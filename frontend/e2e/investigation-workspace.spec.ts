@@ -20,14 +20,14 @@ let observationStart = 0;
 test.beforeEach(() => { observationStart = env.observationErrors.length; });
 test.afterEach(() => { env.hold(false); env.holdChat(false); env.exhaustProviderSteps(false); expect(env.observationErrors.slice(observationStart), 'Authorized observation must not fail storage/revoke the owner').toEqual([]); });
 
-async function login(page: Page, viewer = false, cachedPermissions?: string[]) {
+async function login(page: Page, viewer = false, cachePermissions = true) {
   const actor = viewer ? env.viewer : env.owner;
-  await page.addInitScript(({ token, actor, permissions }) => {
+  await page.addInitScript(({ token, actor, cachePermissions }) => {
     localStorage.setItem('token', token);
     localStorage.setItem('user', JSON.stringify({ id: actor.userId, username: actor.username }));
-    localStorage.setItem('permissions', JSON.stringify(permissions));
+    if (cachePermissions) localStorage.setItem('permissions', JSON.stringify(actor.permissions));
     localStorage.setItem('slide.control.settings.v1:default', JSON.stringify({ locale: 'zh-CN', navCollapsed: true }));
-  }, { token: env.token(actor), actor, permissions: cachedPermissions ?? actor.permissions });
+  }, { token: env.token(actor), actor, cachePermissions });
 }
 async function observed(page: Page) {
   // HTTP history can render before WS authentication/watch establishment.
@@ -472,13 +472,14 @@ test('Profiles loading, unavailable and unconfigured states do not retain facts'
 });
 
 test('no chat:view deep link performs no investigation reads', async ({ page }) => {
-  await login(page, false, []);
+  await login(page, false, false);
   await page.route('**/api/auth/permissions', route => route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }));
   const reads: string[] = [];
   page.on('request', request => { if (request.url().includes('/api/investigations')) reads.push(request.url()); });
   const permissions = page.waitForResponse(r => r.url().endsWith('/api/auth/permissions'));
   await page.goto(`${env.url}/investigations?investigation=${investigationId}`);
   expect(await (await permissions).json()).toEqual([]);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('permissions'))).toBe('[]');
   await expect(page.locator('.shell-nav')).toBeVisible();
   await expect(page.locator('investigations-page')).toHaveCount(0);
   await expect(page.locator('.shell-nav a[href="/workbench"]')).toHaveCount(0);
