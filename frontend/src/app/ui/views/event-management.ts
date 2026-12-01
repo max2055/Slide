@@ -568,6 +568,7 @@ export class EventManagementPage extends LitElement {
   @state() private recordMore = false;
   @state() private eventMembers: AlertMember[] = [];
   @state() private eventLogs: EventLog[] = [];
+  @state() private eventLogsError = '';
   @state() private loading = true;
   @state() private error: string | null = null;
   @state() private loadError: string | null = null;
@@ -925,6 +926,7 @@ export class EventManagementPage extends LitElement {
     this.selectedEvent = event ?? null;
     this.eventMembers = [];
     this.eventLogs = [];
+    this.eventLogsError = '';
     this.detailLoading = true;
     this.detailError = '';
     const detailRead = authFetch(`${API_BASE}/alerts/events/${id}`);
@@ -933,9 +935,14 @@ export class EventManagementPage extends LitElement {
       if (request === this.detailRequest) this._denyDetail();
       return true;
     };
-    const logsRead = authFetch(`${API_BASE}/alerts/events/${id}/logs`)
-      .then(async response => !accessDenied(response) && response.ok ? await response.json() : [])
-      .catch(() => []);
+    const logsRead: Promise<{ ok: true; logs: EventLog[] } | { ok: false; denied?: boolean }> = authFetch(`${API_BASE}/alerts/events/${id}/logs`)
+      .then(async response => {
+        if (accessDenied(response)) return { ok: false as const, denied: true };
+        if (!response.ok) return { ok: false as const };
+        const data = await response.json();
+        return Array.isArray(data) ? { ok: true as const, logs: data } : { ok: false as const };
+      })
+      .catch(() => ({ ok: false as const }));
     try {
       const detailRes = await detailRead;
       if (request !== this.detailRequest) return;
@@ -957,8 +964,16 @@ export class EventManagementPage extends LitElement {
     } finally {
       if (request === this.detailRequest) this.detailLoading = false;
     }
-    const logs = await logsRead;
-    if (request === this.detailRequest && Array.isArray(logs)) this.eventLogs = logs;
+    const logsResult = await logsRead;
+    if (request === this.detailRequest) {
+      if (logsResult.ok) {
+        this.eventLogs = logsResult.logs;
+        this.eventLogsError = '';
+      } else if (!('denied' in logsResult && logsResult.denied)) {
+        this.eventLogs = [];
+        this.eventLogsError = '操作记录读取失败，请重试。';
+      }
+    }
   }
 
   private async _action(action: () => Promise<void>) {
@@ -1308,6 +1323,12 @@ export class EventManagementPage extends LitElement {
       ${this.detailError ? html`<p role="alert" class="error">${this.detailError}
         ${this.detailError.startsWith('读取') ? html`<button class="btn" @click=${() => void this._readDetail(event?.id ?? this.eventId, event ?? undefined)}>重试</button>` : nothing}</p>` : nothing}
       ${event ? html`${this.canViewInvestigations && !historical ? keyed(event.id,html`<div class="record-overview">
+        <div class="record-status" role="region" aria-label="事件状态总览">
+          <span>对象 ${eventTarget(event)}</span>
+          <span>严重度 <app-badge variant=${alertLevelVariant(event.severity)}>${alertLevelLabel(event.severity)}</app-badge></span>
+          <span>聚合事件阶段 ${this._statusBadge(event.status)}</span>
+          <span>发生于 ${this._formatTime(event.created_at)}</span>
+        </div>
         <event-investigation-record .event=${event} .lookup=${true} .full=${true} .allowStart=${true}
           @template-event-closed=${() => void this._action(async () => {})}
           @event-investigation-denied=${() => this._denyDetail()}></event-investigation-record>
@@ -1378,7 +1399,7 @@ export class EventManagementPage extends LitElement {
           <h4>基本信息</h4>
           <div class="detail-row"><span class="label">标题</span><span class="value">${e.title}</span></div>
           <div class="detail-row"><span class="label">状态</span><span class="value">${this._statusBadge(e.status)}</span></div>
-          <div class="detail-row"><span class="label">严重度</span><span class="value" style="color: ${this._severityColor(e.severity)}">${e.severity.toUpperCase()}</span></div>
+          <div class="detail-row"><span class="label">严重度</span><span class="value" style="color: ${this._severityColor(e.severity)}">${alertLevelLabel(e.severity)}</span></div>
           <div class="detail-row"><span class="label">告警数</span><span class="value">${e.alert_count ?? '未知'}</span></div>
           <div class="detail-row"><span class="label">目标</span><span class="value">${eventTarget(e)}</span></div>
           <div class="detail-row"><span class="label">负责人</span><span class="value">${assignee}</span></div>
@@ -1408,9 +1429,13 @@ export class EventManagementPage extends LitElement {
           </div>
         ` : nothing}
 
-        ${this.eventLogs.length > 0 ? html`
-          <div class="detail-section">
-            <h4>操作记录</h4>
+        <div class="detail-section">
+          <h4>操作记录</h4>
+          ${this.eventLogsError ? html`
+            <p class="error" role="alert">${this.eventLogsError}
+              <button class="btn" type="button" @click=${() => void this._readDetail(e.id, e)}>重试</button>
+            </p>
+          ` : this.eventLogs.length > 0 ? html`
             <div class="timeline">
               ${this.eventLogs.map((log) => html`
                 <div class="timeline-item">
@@ -1420,12 +1445,12 @@ export class EventManagementPage extends LitElement {
                 </div>
               `)}
             </div>
-          </div>
-        ` : nothing}
+          ` : html`<p class="muted">暂无操作记录</p>`}
+        </div>
 
         ${['open', 'investigating', 'handled', 'resolved'].includes(e.status) ? html`
           <div class="action-bar">
-            ${e.status === "open" ? html`<button class="btn btn-primary" @click=${this._startInvestigation} ?disabled=${this.actionLoading}>开始调查</button>` : nothing}
+            ${e.status === "open" ? html`<button class="btn btn-primary" @click=${this._startInvestigation} ?disabled=${this.actionLoading}>接手处理（标记调查中）</button>` : nothing}
             <button class="btn" @click=${this._triggerRCA} ?disabled=${this.rcaLoading} style="border-color:var(--accent);color:var(--accent-text);">${this.rcaLoading ? "分析中..." : "AI 根因分析"}</button>
             ${this.rcaResult && this.rcaResult.eventId === Number(this.selectedEvent?.id) ? html`
               <span style="font-size:12px;color:var(--ok);margin-left:8px;">已触发 ${this.rcaResult.analysisIds.length + (this.rcaResult.investigationIds?.length ?? 0)} 个分析</span>

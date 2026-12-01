@@ -8,6 +8,7 @@ import { ChatAcceptanceTimeoutError, type DirectGatewayClient } from "../direct-
 import { normalizeLowercaseStringOrEmpty } from "../string-coerce.ts";
 import type { ChatAttachment, ChatQueueItem } from "../ui-types.ts";
 import { generateUUID } from "../uuid.ts";
+import { isSessionFromUrl } from "../app-settings.ts";
 import { chatSessionHost, registerChatSend, isCurrentChatSession, chatAccessDenial, denyChatSessions, allowChatSession } from '../chat-session-state.ts';
 import {
   formatMissingOperatorReadScopeMessage,
@@ -176,6 +177,23 @@ export async function loadChatHistory(state: ChatState, opts?: { clearNotices?: 
     });
     hydrateChatProjections(state as unknown as Record<string, unknown>, state.chatMessages);
     state.chatThinkingLevel = res.thinkingLevel ?? null;
+    const verifiedSettingsHost = state as ChatState & {
+      settings?: { sessionKey?: string; lastActiveSessionKey?: string; [key: string]: unknown };
+      applySettings?: (next: Record<string, unknown>) => void;
+    };
+    if (
+      isCurrentChatSession(state) &&
+      verifiedSettingsHost.settings &&
+      typeof verifiedSettingsHost.applySettings === "function" &&
+      (verifiedSettingsHost.settings.sessionKey !== sessionKey ||
+        verifiedSettingsHost.settings.lastActiveSessionKey !== sessionKey)
+    ) {
+      verifiedSettingsHost.applySettings({
+        ...verifiedSettingsHost.settings,
+        sessionKey,
+        lastActiveSessionKey: sessionKey,
+      });
+    }
     if (wasDenied) {
       state.lastError = null;
       state.client?.resumeChatObservation?.(sessionKey);
@@ -189,6 +207,33 @@ export async function loadChatHistory(state: ChatState, opts?: { clearNotices?: 
   } catch (err) {
     if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey)) {
       return;
+    }
+    const denial = chatAccessDenial(err);
+    const trackedDeepLink = isSessionFromUrl(state);
+    const isExplicitSessionDeepLink = trackedDeepLink !== undefined
+      ? trackedDeepLink
+      : typeof location !== "undefined" && Boolean(new URLSearchParams(location.search).get("session")?.trim());
+    if (denial && !denial.all) {
+      const settingsHost = state as ChatState & {
+        settings?: { sessionKey?: string; lastActiveSessionKey?: string; [key: string]: unknown };
+        applySettings?: (next: Record<string, unknown>) => void;
+      };
+      if (settingsHost.settings && typeof settingsHost.applySettings === "function") {
+        settingsHost.applySettings({
+          ...settingsHost.settings,
+          ...(settingsHost.settings.sessionKey === sessionKey ? { sessionKey: "" } : {}),
+          ...(settingsHost.settings.lastActiveSessionKey === sessionKey ? { lastActiveSessionKey: "" } : {}),
+        });
+      }
+      if (!isExplicitSessionDeepLink) {
+        allowChatSession(state);
+        state.sessionKey = "";
+        state.chatMessages = [];
+        state.chatThinkingLevel = null;
+        state.lastError = null;
+        state.chatRecoveryNotice = "上次打开的会话已不存在或不可见，已为你切换到新对话。";
+        return;
+      }
     }
     if (clearDeniedChatAccess(state, err)) return;
     if (isMissingOperatorReadScopeError(err)) {

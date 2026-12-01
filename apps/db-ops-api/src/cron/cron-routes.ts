@@ -155,11 +155,11 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
           return reply.code(403).send({ error: '无权以读写级别访问目标实例' });
         }
 
-        // Validate cron expression
+        // Validate cron expression and timezone
         try {
-          new CronJob(body.cron_expr, () => {});
+          new CronJob(body.cron_expr, () => {}, null, false, body.timezone || 'Asia/Shanghai');
         } catch {
-          return reply.code(400).send({ error: '无效的 cron 表达式' });
+          return reply.code(400).send({ error: '无效的 cron 表达式或时区' });
         }
 
         if (body.timeout_seconds !== undefined) validateCronTimeoutSeconds(body.timeout_seconds);
@@ -208,12 +208,12 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
           }
         }
 
-        // Validate cron expression if provided
-        if (body.cron_expr) {
+        // Validate cron expression / timezone if provided
+        if (body.cron_expr || body.timezone !== undefined) {
           try {
-            new CronJob(body.cron_expr, () => {});
+            new CronJob(body.cron_expr || existing.cron_expr, () => {}, null, false, body.timezone || existing.timezone || 'Asia/Shanghai');
           } catch {
-            return reply.code(400).send({ error: '无效的 cron 表达式' });
+            return reply.code(400).send({ error: '无效的 cron 表达式或时区' });
           }
         }
 

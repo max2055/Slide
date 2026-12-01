@@ -1,7 +1,7 @@
 import type { MetricDefinition } from '../../contracts/metrics/index.js';
 import { builtinReleases, canonicalDefinitions } from '../packages/builtins.js';
 import { sealRelease, type ImplementationSpec, type PackageRelease } from '../packages/model.js';
-import { databaseReads, databaseReleases, databaseVersions, implementationId, type DatabaseRead, type Engine } from './catalog.js';
+import { capacityDefinition, databaseReads, databaseReleases, databaseVersions, implementationId, postgres1616Release, vendorLifecycleReleases, type DatabaseRead, type Engine } from './catalog.js';
 
 function field(name: string, id: string, meaning: string, unit: MetricDefinition['unit'] = 'count', float = false) {
   const definition: Extract<MetricDefinition, { category: 'extension' }> = {
@@ -171,4 +171,385 @@ export function diagnosticReleases(): PackageRelease[] {
       extensions: [...new Map([...base.extensions,...specs.flatMap(s=>s.outputs.map(o=>o.definition)).filter((d):d is Extract<MetricDefinition,{category:'extension'}>=>d.category==='extension')].map(d=>[d.id,d])).values()],
       documentation: [...(engine === 'mysql' ? [] : base.documentation), ...specs.map(s => ({collector_id:s.id.split('.').at(-2)!, permissions:s.permissions, discovery:s.discovery}))] });
   }));
+}
+
+const oracle112DiagnosticApplicability = [
+  { attribute: 'db.engine', values: ['oracle'] },
+  { attribute: 'db.version', values: ['11.2'] },
+];
+
+const existingDiagnosticDefinition = (id: string): MetricDefinition => {
+  const found = [...frozenDiagnosticReads, ...compatibilityReads]
+    .flatMap(read => read.fields.map(f => f.definition))
+    .find(def => def.id === id);
+  if (!found) throw new Error(`DIAGNOSTIC_DEFINITION_MISSING:${id}`);
+  return found;
+};
+
+// Additive Oracle 11.2 diagnostic reads verified against Oracle 11g (11.2.0.4.0) V$ views.
+// Never mutates existing 19.3/19.19/11.2 package digests.
+export const oracle112DiagnosticReads: DatabaseRead[] = [
+  {
+    engine: 'oracle', name: 'uptime_11_2', shape: 'array',
+    sql: 'SELECT GREATEST(FLOOR((SYSDATE - STARTUP_TIME) * 86400), 0) FROM V$INSTANCE',
+    permissions: ['CREATE SESSION', 'SELECT V_$INSTANCE'],
+    fields: [{ name: 'uptime', definition: canonicalDefinitions[0] }],
+  },
+  {
+    engine: 'oracle', name: 'sessions_limit_11_2', shape: 'array',
+    sql: "SELECT VALUE FROM V$PARAMETER WHERE NAME = 'sessions'",
+    permissions: ['CREATE SESSION', 'SELECT V_$PARAMETER'],
+    fields: [field('limit', 'oracle.sessions.limit', 'Oracle sessions parameter: configured maximum sessions limit in the bound instance.')],
+  },
+  {
+    engine: 'oracle', name: 'processes_count_11_2', shape: 'array',
+    sql: 'SELECT COUNT(*) FROM V$PROCESS',
+    permissions: ['CREATE SESSION', 'SELECT V_$PROCESS'],
+    fields: [field('processes', 'oracle.processes.count', 'Current V$PROCESS rows in the bound Oracle instance.')],
+  },
+  {
+    engine: 'oracle', name: 'datafiles_count_11_2', shape: 'array',
+    sql: 'SELECT COUNT(*) FROM V$DATAFILE',
+    permissions: ['CREATE SESSION', 'SELECT V_$DATAFILE'],
+    fields: [field('datafiles', 'oracle.datafiles.count', 'Current V$DATAFILE row count in the bound Oracle database.')],
+  },
+  {
+    engine: 'oracle', name: 'datafiles_limit_11_2', shape: 'array',
+    sql: "SELECT VALUE FROM V$PARAMETER WHERE NAME = 'db_files'",
+    permissions: ['CREATE SESSION', 'SELECT V_$PARAMETER'],
+    fields: [field('limit', 'oracle.datafiles.limit', 'Oracle db_files parameter: configured maximum datafiles limit.')],
+  },
+  {
+    engine: 'oracle', name: 'redo_logs_available_11_2', shape: 'array',
+    sql: "SELECT COUNT(*) FROM V$LOG WHERE STATUS IN ('INACTIVE', 'UNUSED')",
+    permissions: ['CREATE SESSION', 'SELECT V_$LOG'],
+    fields: [field('available', 'oracle.redo_logs.available', 'Online redo log groups in V$LOG with INACTIVE or UNUSED status available for log switch.')],
+  },
+  {
+    engine: 'oracle', name: 'pga_bytes_11_2', shape: 'array',
+    sql: "SELECT TO_CHAR(value, 'FM99999999999999999999') FROM V$PGASTAT WHERE NAME='total PGA allocated'",
+    permissions: ['CREATE SESSION', 'SELECT V_$PGASTAT'],
+    fields: [{ name: 'bytes', definition: existingDiagnosticDefinition('oracle.pga.allocated_bytes') }],
+  },
+  {
+    engine: 'oracle', name: 'pga_inuse_bytes_11_2', shape: 'array',
+    sql: "SELECT TO_CHAR(value, 'FM99999999999999999999') FROM V$PGASTAT WHERE NAME='total PGA inuse'",
+    permissions: ['CREATE SESSION', 'SELECT V_$PGASTAT'],
+    fields: [field('bytes', 'oracle.pga.inuse_bytes', 'Total PGA in-use bytes reported by V$PGASTAT in the bound Oracle instance.', 'By')],
+  },
+  {
+    engine: 'oracle', name: 'pga_target_bytes_11_2', shape: 'array',
+    sql: "SELECT TO_CHAR(value, 'FM99999999999999999999') FROM V$PGASTAT WHERE NAME='aggregate PGA target parameter'",
+    permissions: ['CREATE SESSION', 'SELECT V_$PGASTAT'],
+    fields: [field('bytes', 'oracle.pga.target_bytes', 'Aggregate PGA target parameter in bytes reported by V$PGASTAT in the bound Oracle instance.', 'By')],
+  },
+  {
+    engine: 'oracle', name: 'sga_bytes_11_2', shape: 'array',
+    sql: "SELECT TO_CHAR(SUM(value), 'FM99999999999999999999') FROM V$SGA",
+    permissions: ['CREATE SESSION', 'SELECT V_$SGA'],
+    fields: [{ name: 'bytes', definition: existingDiagnosticDefinition('oracle.sga.allocated_bytes') }],
+  },
+  {
+    engine: 'oracle', name: 'active_sessions_11_2', shape: 'array',
+    sql: "SELECT COUNT(*) FROM V$SESSION WHERE STATUS='ACTIVE'",
+    permissions: ['CREATE SESSION', 'SELECT V_$SESSION'],
+    fields: [{ name: 'count', definition: existingDiagnosticDefinition('oracle.sessions.active') }],
+  },
+  {
+    engine: 'oracle', name: 'sga_diagnostics_11_2', shape: 'array',
+    sql: "SELECT (1-SUM(DECODE(NAME,'physical reads',VALUE,0))/NULLIF(SUM(DECODE(NAME,'db block gets',VALUE,'consistent gets',VALUE,0)),0))*100 FROM V$SYSSTAT",
+    permissions: ['CREATE SESSION', 'SELECT V_$SYSSTAT'],
+    fields: [{ name: 'hit', definition: existingDiagnosticDefinition('oracle.buffer_cache.hit_percent') }],
+  },
+  {
+    engine: 'oracle', name: 'library_cache_11_2', shape: 'array',
+    sql: 'SELECT 100*SUM(PINHITS)/NULLIF(SUM(PINS),0) FROM V$LIBRARYCACHE',
+    permissions: ['CREATE SESSION', 'SELECT V_$LIBRARYCACHE'],
+    fields: [{ name: 'hit', definition: existingDiagnosticDefinition('oracle.library_cache.pin_hit_percent') }],
+  },
+  {
+    engine: 'oracle', name: 'blocking_diagnostics_11_2', shape: 'array',
+    sql: 'SELECT COUNT(*) FROM V$LOCK WHERE BLOCK=1',
+    permissions: ['CREATE SESSION', 'SELECT V_$LOCK'],
+    fields: [{ name: 'blocking', definition: existingDiagnosticDefinition('oracle.locks.blocking') }],
+  },
+  {
+    engine: 'oracle', name: 'size_11_2', shape: 'array', cost: 'high',
+    sql: "SELECT TO_CHAR(SUM(BYTES), 'FM99999999999999999999') FROM DBA_DATA_FILES",
+    permissions: ['CREATE SESSION', 'SELECT DBA_DATA_FILES'],
+    fields: [{ name: 'bytes', definition: capacityDefinition('oracle')! }],
+  },
+];
+
+export const oracle112DiagnosticSpecs: ImplementationSpec[] = oracle112DiagnosticReads.map(read => ({
+  id: implementationId(read),
+  method: 'sql',
+  resource_type: 'instance',
+  applicability: oracle112DiagnosticApplicability,
+  outputs: read.fields.map(f => ({ raw_field: f.name, definition: f.definition, input_unit: f.definition.unit })),
+  permissions: read.permissions,
+  discovery: `Bound Oracle 11.2 instance only; fixed SELECT: ${read.sql}`,
+}));
+
+export function oracle112DiagnosticRelease(): PackageRelease {
+  const base = databaseReleases().find(r => r.package.id === 'oracle-representative')!;
+  return sealRelease({
+    package: {
+      id: 'oracle-diagnostics',
+      version: '1.2.0',
+      contract_version: '1.0.0',
+      digest: `sha256:${'0'.repeat(64)}`,
+      resource_type: 'instance',
+      applicability: oracle112DiagnosticApplicability,
+      collectors: oracle112DiagnosticReads.map((read, i) => ({
+        id: read.name,
+        implementation_ref: oracle112DiagnosticSpecs[i].id,
+        method: 'sql' as const,
+        timeout_ms: 5000,
+        estimated_cost: read.cost ?? 'low' as const,
+        mappings: read.fields.map(f => ({
+          metric: { id: f.definition.id, semantic_version: f.definition.semantic_version },
+          raw_field: f.name,
+          input_unit: f.definition.unit,
+          output_unit: f.definition.unit,
+          transform_version: '1.0.0',
+          steps: ['decode', 'normalize'] as Array<'decode' | 'normalize'>,
+        })),
+      })),
+    },
+    extensions: [...new Map(
+      oracle112DiagnosticReads
+        .flatMap(read => read.fields.map(f => f.definition))
+        .filter((d): d is Extract<MetricDefinition, { category: 'extension' }> => d.category === 'extension')
+        .map(d => [d.id, d]),
+    ).values()],
+    derived: [],
+    transforms: [{ id: 'normalize', version: '1.0.0' }],
+    recommendations: base.recommendations,
+    documentation: oracle112DiagnosticSpecs.map((spec, i) => ({
+      collector_id: oracle112DiagnosticReads[i].name,
+      permissions: spec.permissions,
+      discovery: spec.discovery,
+    })),
+  });
+}
+
+const postgres1616DiagnosticApplicability = [
+  { attribute: 'db.engine', values: ['postgresql'] },
+  { attribute: 'db.version', values: ['16.16'] },
+];
+
+// Additive PostgreSQL 16.16 diagnostic reads verified against live PG 16.16.
+// Never mutates existing 16.4 or 16.16 representative package digests.
+export const postgres1616DiagnosticReads: DatabaseRead[] = [
+  {
+    engine: 'postgresql', name: 'uptime_16_16', shape: 'object',
+    sql: "SELECT GREATEST(FLOOR(EXTRACT(EPOCH FROM (now() - pg_postmaster_start_time()))), 0) AS uptime",
+    permissions: ['pg_postmaster_start_time'],
+    fields: [{ name: 'uptime', definition: canonicalDefinitions[0] }],
+  },
+  {
+    engine: 'postgresql', name: 'connections_summary_16_16', shape: 'object',
+    sql: `SELECT
+      COUNT(*) AS total,
+      CASE WHEN BOOL_OR(state IS NULL) THEN NULL ELSE COALESCE(SUM(CASE WHEN state = 'active' THEN 1 ELSE 0 END), 0) END AS active,
+      CASE WHEN BOOL_OR(state IS NULL) THEN NULL ELSE COALESCE(SUM(CASE WHEN state = 'idle' THEN 1 ELSE 0 END), 0) END AS idle,
+      CASE WHEN BOOL_OR(state IS NULL) THEN NULL ELSE COALESCE(SUM(CASE WHEN state = 'idle in transaction' THEN 1 ELSE 0 END), 0) END AS idle_in_transaction,
+      CASE WHEN BOOL_OR(state IS NULL) THEN NULL ELSE COALESCE(SUM(CASE WHEN wait_event IS NOT NULL THEN 1 ELSE 0 END), 0) END AS waiting,
+      100.0 * COUNT(*) / NULLIF(current_setting('max_connections')::numeric, 0) AS total_pct
+      FROM pg_stat_activity WHERE datid IS NOT NULL`,
+    permissions: ['pg_read_all_stats', 'SELECT pg_stat_activity', 'read max_connections'],
+    fields: [
+      field('total', 'postgresql.connections.client_total', 'All client backends in pg_stat_activity with non-NULL datid (does not drop sessions masked by privilege); matches Zabbix pgsql.connections.sum.total.'),
+      field('active', 'postgresql.connections.active', 'Client backends currently in active state in pg_stat_activity; NULL when monitoring role lacks visibility into other roles.'),
+      field('idle', 'postgresql.connections.idle', 'Client backends currently in idle state in pg_stat_activity; NULL when monitoring role lacks visibility into other roles.'),
+      field('idle_in_transaction', 'postgresql.connections.idle_in_transaction', 'Client backends currently in idle in transaction state in pg_stat_activity; NULL when monitoring role lacks visibility into other roles.'),
+      field('waiting', 'postgresql.connections.waiting', 'Client backends currently waiting on any wait_event in pg_stat_activity; NULL when monitoring role lacks visibility into other roles.'),
+      field('total_pct', 'postgresql.connections.used_percent', 'All client connections divided by max_connections as percentage; NULL when max_connections is zero.', '%', true),
+    ],
+  },
+  {
+    engine: 'postgresql', name: 'autovacuum_workers_16_16', shape: 'object',
+    sql: "SELECT CASE WHEN BOOL_OR(state IS NULL) THEN NULL ELSE COUNT(*) FILTER (WHERE state <> 'idle') END AS workers FROM pg_catalog.pg_stat_activity WHERE backend_type = 'autovacuum worker' AND pid <> pg_catalog.pg_backend_pid()",
+    permissions: ['pg_read_all_stats', 'SELECT pg_stat_activity'],
+    fields: [field('workers', 'postgresql.autovacuum.workers', 'Non-idle autovacuum worker processes in pg_stat_activity; NULL when state visibility is insufficient.')],
+  },
+  {
+    engine: 'postgresql', name: 'backends_connected_16_16', shape: 'object',
+    sql: 'SELECT COALESCE(SUM(numbackends), 0) AS backends FROM pg_stat_database',
+    permissions: ['SELECT pg_stat_database'],
+    fields: [field('backends', 'postgresql.backends.connected', 'Sum of connected backends across all databases in pg_stat_database.')],
+  },
+  {
+    engine: 'postgresql', name: 'replication_standbys_16_16', shape: 'object',
+    sql: 'SELECT COUNT(*) AS standbys FROM pg_stat_replication',
+    permissions: ['SELECT pg_stat_replication'],
+    fields: [field('standbys', 'postgresql.replication.standby_count', 'Active streaming replication standbys reported by pg_stat_replication.')],
+  },
+  {
+    engine: 'postgresql', name: 'replication_role_16_16', shape: 'object',
+    sql: 'SELECT pg_is_in_recovery()::int AS in_recovery',
+    permissions: ['pg_is_in_recovery'],
+    fields: [field('in_recovery', 'postgresql.replication.in_recovery', 'PostgreSQL recovery role: 1 when in recovery (standby), 0 when primary.', '1')],
+  },
+  {
+    engine: 'postgresql', name: 'cache_diagnostics_16_16', shape: 'object',
+    sql: 'SELECT 100.0*blks_hit/NULLIF(blks_hit+blks_read,0) AS hit FROM pg_stat_database WHERE datname=current_database()',
+    permissions: ['SELECT pg_stat_database'],
+    fields: [{ name: 'hit', definition: existingDiagnosticDefinition('postgresql.database.block_hit_percent') }],
+  },
+  {
+    engine: 'postgresql', name: 'active_transactions_16_16', shape: 'object',
+    sql: 'SELECT COUNT(*) AS active FROM pg_stat_activity WHERE xact_start IS NOT NULL',
+    permissions: ['SELECT pg_stat_activity'],
+    fields: [{ name: 'active', definition: existingDiagnosticDefinition('postgresql.transactions.active') }],
+  },
+  {
+    engine: 'postgresql', name: 'waiting_locks_16_16', shape: 'object',
+    sql: "SELECT COUNT(*) AS waiting FROM pg_stat_activity WHERE wait_event_type='Lock'",
+    permissions: ['SELECT pg_stat_activity'],
+    fields: [{ name: 'waiting', definition: existingDiagnosticDefinition('postgresql.backends.waiting_for_lock') }],
+  },
+];
+
+export const postgres1616DiagnosticSpecs: ImplementationSpec[] = postgres1616DiagnosticReads.map(read => ({
+  id: implementationId(read),
+  method: 'sql',
+  resource_type: 'instance',
+  applicability: postgres1616DiagnosticApplicability,
+  outputs: read.fields.map(f => ({ raw_field: f.name, definition: f.definition, input_unit: f.definition.unit })),
+  permissions: read.permissions,
+  discovery: `Bound PostgreSQL 16.16 instance only; fixed SELECT: ${read.sql}`,
+}));
+
+export function postgres1616DiagnosticRelease(): PackageRelease {
+  const base = postgres1616Release();
+  return sealRelease({
+    ...base,
+    package: {
+      ...base.package,
+      id: 'postgresql-diagnostics',
+      version: '1.2.0',
+      digest: `sha256:${'0'.repeat(64)}`,
+      applicability: postgres1616DiagnosticApplicability,
+      collectors: [
+        ...base.package.collectors,
+        ...postgres1616DiagnosticReads.map((read, i) => ({
+          id: read.name,
+          implementation_ref: postgres1616DiagnosticSpecs[i].id,
+          method: 'sql' as const,
+          timeout_ms: 5000,
+          estimated_cost: read.cost ?? 'low' as const,
+          mappings: read.fields.map(f => ({
+            metric: { id: f.definition.id, semantic_version: f.definition.semantic_version },
+            raw_field: f.name,
+            input_unit: f.definition.unit,
+            output_unit: f.definition.unit,
+            transform_version: '1.0.0',
+            steps: ['decode', 'normalize'] as Array<'decode' | 'normalize'>,
+          })),
+        })),
+      ],
+    },
+    extensions: [...new Map([
+      ...base.extensions,
+      ...postgres1616DiagnosticReads
+        .flatMap(read => read.fields.map(f => f.definition))
+        .filter((d): d is Extract<MetricDefinition, { category: 'extension' }> => d.category === 'extension'),
+    ].map(d => [d.id, d])).values()],
+    documentation: [
+      ...base.documentation,
+      ...postgres1616DiagnosticSpecs.map((spec, i) => ({
+        collector_id: postgres1616DiagnosticReads[i].name,
+        permissions: spec.permissions,
+        discovery: spec.discovery,
+      })),
+    ],
+  });
+}
+
+const dameng81DiagnosticApplicability = [
+  { attribute: 'db.engine', values: ['dameng'] },
+  { attribute: 'db.version', values: ['8.1'] },
+];
+
+// Additive Dameng 8.1 reads for uptime and allocated datafile bytes.
+// Never mutates existing dameng-representative or dameng-diagnostics@1.0.0/1.1.0 digests.
+export const dameng81DiagnosticReads: DatabaseRead[] = [
+  {
+    engine: 'dameng', name: 'uptime_8_1', shape: 'array',
+    sql: 'SELECT DATEDIFF(SECOND, START_TIME, SYSDATE) FROM V$INSTANCE',
+    permissions: ['SELECT V$INSTANCE'],
+    fields: [{ name: 'uptime', definition: canonicalDefinitions[0] }],
+  },
+  {
+    engine: 'dameng', name: 'size_8_1', shape: 'array', cost: 'high',
+    sql: 'SELECT CAST(SUM(BYTES) AS VARCHAR(20)) FROM DBA_DATA_FILES',
+    permissions: ['SELECT DBA_DATA_FILES'],
+    fields: [{ name: 'bytes', definition: capacityDefinition('dameng')! }],
+  },
+];
+
+export const dameng81DiagnosticSpecs: ImplementationSpec[] = dameng81DiagnosticReads.map(read => ({
+  id: implementationId(read),
+  method: 'sql',
+  resource_type: 'instance',
+  applicability: dameng81DiagnosticApplicability,
+  outputs: read.fields.map(f => ({ raw_field: f.name, definition: f.definition, input_unit: f.definition.unit })),
+  permissions: read.permissions,
+  discovery: `Bound Dameng 8.1 instance only; fixed SELECT: ${read.sql}`,
+}));
+
+export function dameng81DiagnosticRelease(): PackageRelease {
+  const lifecycleBase = vendorLifecycleReleases().find(r => r.package.id === 'dameng-representative')!;
+  const diag11 = diagnosticReleases().find(r => r.package.id === 'dameng-diagnostics' && r.package.version === '1.1.0')!;
+  const extraDiagCollectors = diag11.package.collectors.filter(c =>
+    !c.id.startsWith('dameng-') && c.id !== 'blocking_diagnostics');
+  const extraDiagDocs = diag11.documentation.filter(d =>
+    extraDiagCollectors.some(c => c.id === d.collector_id));
+  return sealRelease({
+    ...lifecycleBase,
+    package: {
+      ...lifecycleBase.package,
+      id: 'dameng-diagnostics',
+      version: '1.2.0',
+      digest: `sha256:${'0'.repeat(64)}`,
+      applicability: dameng81DiagnosticApplicability,
+      collectors: [
+        ...lifecycleBase.package.collectors,
+        ...extraDiagCollectors,
+        ...dameng81DiagnosticReads.map((read, i) => ({
+          id: read.name,
+          implementation_ref: dameng81DiagnosticSpecs[i].id,
+          method: 'sql' as const,
+          timeout_ms: 5000,
+          estimated_cost: read.cost ?? 'low' as const,
+          mappings: read.fields.map(f => ({
+            metric: { id: f.definition.id, semantic_version: f.definition.semantic_version },
+            raw_field: f.name,
+            input_unit: f.definition.unit,
+            output_unit: f.definition.unit,
+            transform_version: '1.0.0',
+            steps: ['decode', 'normalize'] as Array<'decode' | 'normalize'>,
+          })),
+        })),
+      ],
+    },
+    extensions: [...new Map([
+      ...lifecycleBase.extensions,
+      ...diag11.extensions,
+      ...dameng81DiagnosticReads
+        .flatMap(read => read.fields.map(f => f.definition))
+        .filter((d): d is Extract<MetricDefinition, { category: 'extension' }> => d.category === 'extension'),
+    ].map(d => [d.id, d])).values()],
+    documentation: [
+      ...lifecycleBase.documentation,
+      ...extraDiagDocs,
+      ...dameng81DiagnosticSpecs.map((spec, i) => ({
+        collector_id: dameng81DiagnosticReads[i].name,
+        permissions: spec.permissions,
+        discovery: spec.discovery,
+      })),
+    ],
+  });
 }

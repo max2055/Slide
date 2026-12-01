@@ -177,21 +177,26 @@ export class CronManager {
     const lock = await pool.getConnection();
     const lockName = `slide:cron:${run.jobId}`;
     let ownsExecution = false;
+    const lockExecutor = typeof (lock as { execute?: unknown }).execute === 'function' ? lock : undefined;
+    const startRun = () => (lockExecutor ? cronRunStore.start(runId, lockExecutor) : cronRunStore.start(runId));
+    const finishRun = (status: 'cancelled' | 'failed', errorCode?: string) => (
+      lockExecutor ? cronRunStore.finish(runId, status, errorCode, lockExecutor) : cronRunStore.finish(runId, status, errorCode)
+    );
     try {
       const [rows] = await lock.query<any[]>('SELECT GET_LOCK(?, 0) AS acquired', [lockName]);
       if (!rows[0].acquired || this.runningFlags.has(run.jobId)) {
-        if (await cronRunStore.start(runId)) await cronRunStore.finish(runId, 'cancelled', 'CRON_JOB_BUSY');
+        if (await startRun()) await finishRun('cancelled', 'CRON_JOB_BUSY');
         return;
       }
-      if (!await cronRunStore.start(runId)) return;
+      if (!await startRun()) return;
       const config = await this.jobService.getJobById(run.jobId);
-      if (!config) { await cronRunStore.finish(runId, 'failed', 'CRON_JOB_DELETED'); return; }
+      if (!config) { await finishRun('failed', 'CRON_JOB_DELETED'); return; }
       config.output_schema = run.outputSchema;
       const trigger = run.triggeredBy === null ? undefined : await actorContextService.loadActiveActor(run.triggeredBy, undefined, `cron:${runId}`);
       ownsExecution = !this.runningFlags.has(run.jobId);
       await this.executeJob(config, trigger, runId, context);
     } catch (error: any) {
-      await cronRunStore.finish(runId, 'failed', error.message);
+      await finishRun('failed', error.message);
       throw error;
     } finally {
       const release = async () => { try { await lock.query('SELECT RELEASE_LOCK(?)', [lockName]); } finally { lock.release(); } };

@@ -281,10 +281,26 @@ export const ResourceListResponseSchema = Type.Object({
   collectedAt: Type.String(),
   dataQuality: Type.Union([Type.Literal('complete'), Type.Literal('partial'), Type.Literal('empty')]),
 }, { $id: 'ResourceListResponse', additionalProperties: false });
+const ResourceObservationItemSchema = Type.Object({
+  resource: ResourceRefSchema,
+  metricId: Type.String(),
+  dimensions: Type.Optional(Type.Record(Type.String(), Type.String())),
+  value: Type.Union([Type.Number(), Type.Null()]),
+  observedAt: Type.Union([Type.String(), Type.Null()]),
+  validUntil: Type.Union([Type.String(), Type.Null()]),
+  source: Type.String(),
+  quality: Type.Union([Type.Literal('good'), Type.Literal('degraded'), Type.Literal('invalid'), Type.Literal('unknown')]),
+  reason: Type.Optional(Type.String()),
+}, { additionalProperties: false });
 export const ResourceOverviewItemSchema = Type.Object({
   resource: ResourceRefSchema,
   label: Type.String(),
   status: Type.String(),
+  attributes: Type.Optional(Type.Record(Type.String(), Type.Union([Type.String(), Type.Number(), Type.Boolean(), Type.Null()]))),
+  observations: Type.Optional(Type.Array(ResourceObservationItemSchema, { maxItems: 32 })),
+  alertIds: Type.Optional(Type.Array(Type.String())),
+  alertSeverity: Type.Optional(Type.String()),
+  alertsTruncated: Type.Optional(Type.Boolean()),
   quality: Type.Union([Type.Literal('good'), Type.Literal('degraded'), Type.Literal('invalid'), Type.Literal('unknown'), Type.Literal('partial')]),
   freshness: Type.Union([Type.Literal('fresh'), Type.Literal('stale'), Type.Literal('missing')]),
   observedAt: Type.Union([Type.String(), Type.Null()]),
@@ -296,6 +312,9 @@ export const ResourceOverviewItemSchema = Type.Object({
 export const ResourceOverviewResponseSchema = Type.Object({
   schemaVersion: Type.Literal(1), collectedAt: Type.String(),
   dataQuality: Type.Union([Type.Literal('complete'), Type.Literal('partial'), Type.Literal('empty')]),
+  unavailableTypes: Type.Optional(Type.Array(ResourceTypeSchema)),
+  truncated: Type.Optional(Type.Boolean()),
+  limit: Type.Optional(Type.Integer({ minimum: 1 })),
   summary: Type.Object({
     total: Type.Integer({ minimum: 0 }),
     byType: Type.Object({ instance: Type.Integer({ minimum: 0 }), server: Type.Integer({ minimum: 0 }), network_device: Type.Integer({ minimum: 0 }) }, { additionalProperties: false }),
@@ -305,6 +324,11 @@ export const ResourceOverviewResponseSchema = Type.Object({
   }, { additionalProperties: false }),
   items: Type.Array(ResourceOverviewItemSchema, { maxItems: 500 }),
 }, { $id: 'ResourceOverviewResponse', additionalProperties: false });
+export const ResourceSingleOverviewResponseSchema = Type.Object({
+  schemaVersion: Type.Literal(1),
+  collectedAt: Type.String(),
+  item: ResourceOverviewItemSchema,
+}, { $id: 'ResourceSingleOverviewResponse', additionalProperties: false });
 export const ResourceMetricAggregateSchema = Type.Object({
   value: Type.Union([Type.Number(), Type.Null()]),
   resourceCount: Type.Integer({ minimum: 0 }),
@@ -784,6 +808,7 @@ export const PublicApiSchemas = {
   ResourceOverviewItem: ResourceOverviewItemSchema,
   ResourceListResponse: ResourceListResponseSchema,
   ResourceOverviewResponse: ResourceOverviewResponseSchema,
+  ResourceSingleOverviewResponse: ResourceSingleOverviewResponseSchema,
   ResourceMetricAggregate: ResourceMetricAggregateSchema,
   ResourceMetricsSummaryResponse: ResourceMetricsSummaryResponseSchema,
   ResourceAgentDiagnosisResponse: ResourceAgentDiagnosisResponseSchema,
@@ -843,6 +868,7 @@ export type NetworkDeviceRelationsRequest = Static<typeof NetworkDeviceRelations
 export type NetworkDeviceRelationsResponse = Static<typeof NetworkDeviceRelationsResponseSchema>;
 export type ResourceOverviewItem = Static<typeof ResourceOverviewItemSchema>;
 export type ResourceOverviewResponse = Static<typeof ResourceOverviewResponseSchema>;
+export type ResourceSingleOverviewResponse = Static<typeof ResourceSingleOverviewResponseSchema>;
 export type ResourceMetricAggregate = Static<typeof ResourceMetricAggregateSchema>;
 export type ResourceMetricsSummaryResponse = Static<typeof ResourceMetricsSummaryResponseSchema>;
 export type ResourceAgentDiagnosisResponse = Static<typeof ResourceAgentDiagnosisResponseSchema>;

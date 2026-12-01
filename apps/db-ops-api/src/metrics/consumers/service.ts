@@ -27,7 +27,8 @@ export const coreProfiles = {
 export const ConsumerQuerySchema = MetricConsumerQuerySchema
   .refine(q => Boolean(q.from) === Boolean(q.to), 'Both window endpoints are required')
   .refine(q => !q.series || q.history && !q.metric_ids && !q.latest_capacity, 'A single series requires a history query')
-  .refine(q => !q.include_retained_trends || (q.series && q.from && q.to), 'Retained trends require a chart series and window');
+  .refine(q => !q.include_retained_trends || (q.series && q.from && q.to), 'Retained trends require a chart series and window')
+  .refine(q => !q.history_context_only || (q.history && !q.series && !q.metric_ids && !q.latest_capacity), 'History context only requires a history window query');
 export type ConsumerQuery = z.input<typeof ConsumerQuerySchema>;
 /** One page of formal raw observations; the cursor never carries an offset. */
 export const ObservationPageQuerySchema = z.strictObject({
@@ -227,6 +228,27 @@ export class MetricConsumerService {
       && Date.parse(to) - Date.parse(from) <= maxWindowMs, 'QUERY_WINDOW');
     const bucketMs = q.bucket_ms ?? (q.history ? historySampling.interval_ms : windowMs);
     rule(Math.ceil((Date.parse(to) - Date.parse(from)) / bucketMs) <= MAX_BUCKETS, 'QUERY_LIMIT_EXCEEDED');
+    if (q.history && q.history_context_only) {
+      const context = this.store.historyContext
+        ? await this.store.historyContext(q.resource, from, to, [], hasPermission(new Set(actor.permissions), 'alert:view'))
+        : undefined;
+      if (context) context.configurations = [];
+      const live = await this.authorize(actor, q.resource);
+      if (context && !hasPermission(new Set(live.permissions), 'alert:view')) {
+        context.events = [];
+        context.events_readable = false;
+      }
+      return {
+        contract_version: '1.0.0',
+        resource: q.resource,
+        window: { from, to },
+        evaluated_at: now,
+        ...(context ? { history_context: context } : {}),
+        profile: catalog.profile,
+        configuration_revision: catalog.effective?.published_revision ?? null,
+        metrics: [],
+      };
+    }
     const retained = q.history && !q.series && this.store.historyMetrics ? await this.store.historyMetrics(q.resource, from, to) : null;
     const visible = definitions.filter(d => !q.history || retained === null
       || catalog.definitions.some(c => metricKey(c) === metricKey(d)) || retained.some(r => metricKey(r) === metricKey(d)));

@@ -467,7 +467,7 @@ export class NetworkDevicesPage extends LitElement {
       const response = await authFetch(`/api/network-devices/${device.id}/probe`, { method: "POST" });
       const body = await responseBody(response);
       if (!response.ok || body.success === false) throw new Error(String(body.error || "测试失败"));
-      showToast("连接测试成功，指标已刷新", "success");
+      showToast("SNMP 连通性测试成功（正式指标按采集调度更新）", "success");
       await this.loadDevices();
     } catch (error) {
       showToast(error instanceof Error ? error.message : "测试失败", "error");
@@ -535,7 +535,7 @@ export class NetworkDevicesPage extends LitElement {
       actions: html`<div class="actions">
         <button class="btn-sm" type="button" data-resource-detail-id=${device.id} @click=${() => this.navigate(device.id)}>详情</button>
         <button class="btn-sm" type="button" title=${this.canManageDeviceEditor ? "编辑网络设备" : "需要网络设备管理权限"} .disabled=${!this.canManageDeviceEditor} data-resource-edit-id=${device.id} @click=${() => this.canManageDeviceEditor && this.openEdit(device)}>编辑</button>
-        <button class="btn-sm" type="button" @click=${() => this.testDevice(device)} .disabled=${this.testingDeviceId !== null} title=${this.testingDeviceId !== null ? "已有网络设备正在测试，请稍候" : "测试连接"}>${this.testingDeviceId === device.id ? "测试中…" : "测试"}</button>
+        <button class="btn-sm" type="button" @click=${() => this.testDevice(device)} .disabled=${this.testingDeviceId !== null} title=${this.testingDeviceId !== null ? "已有网络设备正在探测，请稍候" : "SNMP 连通性探测（不触发正式指标采集）"}>${this.testingDeviceId === device.id ? "探测中…" : "探测连接"}</button>
         <button class="btn-sm danger" type="button" title=${this.canManageDeviceEditor ? "删除网络设备" : "需要网络设备管理权限"} .disabled=${!this.canManageDeviceEditor} @click=${() => this.confirmDelete(device)}>删除</button>
       </div>`,
     }));
@@ -670,7 +670,7 @@ export class NetworkDevicesPage extends LitElement {
             <input class="resource-search-input" aria-label="搜索网络设备" placeholder="搜索名称、主机、站点、类型、型号、版本、状态（空格组合）" .value=${this.search} @input=${(e: Event) => (this.search = (e.target as HTMLInputElement).value)}>
           </div>
           <select class="resource-filter" aria-label="站点筛选" .value=${this.siteFilter} @change=${(e: Event) => (this.siteFilter = (e.target as HTMLSelectElement).value)}><option value="all" .selected=${this.siteFilter === "all"}>全部站点</option>${sites.map((site) => html`<option value=${site} .selected=${this.siteFilter === site}>${site}</option>`)}</select>
-          <select class="resource-filter" aria-label="状态筛选" .value=${this.statusFilter} @change=${(e: Event) => (this.statusFilter = (e.target as HTMLSelectElement).value)}><option value="all">全部状态</option><option value="online">在线</option><option value="offline">离线</option><option value="unreachable">不可达</option><option value="error">异常</option></select>
+          <select class="resource-filter" aria-label="连接状态（登记）筛选" .value=${this.statusFilter} @change=${(e: Event) => (this.statusFilter = (e.target as HTMLSelectElement).value)}><option value="all">全部连接状态（登记）</option><option value="online">在线</option><option value="offline">离线</option><option value="unreachable">不可达</option><option value="error">异常</option></select>
           <div class="toolbar-actions">
               <button class="btn resource-action" type="button" aria-haspopup="dialog" @click=${this.openColumnSettings} .disabled=${filtered.length === 0}>列设置</button>
             ${this.activeFilterCount > 0 ? html`<button class="btn-ghost resource-filter-reset" type="button" @click=${this.resetFilters}>重置筛选</button>` : nothing}
@@ -682,7 +682,14 @@ export class NetworkDevicesPage extends LitElement {
           <span class="resource-result-count">共 ${filtered.length ? this.searchResultCount : 0} 台网络设备</span>
           ${this.activeFilterCount > 0 ? html`<span class="resource-filter-state">已启用 ${this.activeFilterCount} 项筛选</span>` : html`<span>指标由后台按计划自动采集</span>`}
         </div>
-        ${filtered.length ? html`<resource-metrics-table resourceType="network_device" @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.search} .columns=${this.columns()} .entries=${this.rows()} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this.navigate(e.detail.id)}></resource-metrics-table>` : html`<app-empty-state title="暂无网络设备" description="添加网络设备以开始只读采集。" icon="globe"></app-empty-state>`}
+        ${filtered.length
+          ? html`<resource-metrics-table resourceType="network_device" @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.search} .columns=${this.columns()} .entries=${this.rows()} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this.navigate(e.detail.id)}></resource-metrics-table>`
+          : this.devices.length > 0
+            ? html`<div style="text-align:center;padding-bottom:var(--space-lg);">
+                <app-empty-state title="当前条件无匹配的网络设备" description=${`已纳管 ${this.devices.length} 台网络设备，但当前站点或连接状态筛选无匹配结果。`} icon="search"></app-empty-state>
+                <button class="btn" type="button" @click=${this.resetFilters}>重置筛选</button>
+              </div>`
+            : html`<app-empty-state title="暂无网络设备" description="添加网络设备以开始只读采集。" icon="globe"></app-empty-state>`}
       </app-card>`}
       ${this.renderDeleteDialog()}`}`;
   }

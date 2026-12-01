@@ -278,9 +278,16 @@ export class AgentToolApprovalService {
     action: 'approve' | 'reject',
     note?: string,
     scope?: Exclude<ExecuteCodeApprovalScope, 'none'>,
+    requestedIds?: readonly string[],
   ): Promise<string[]> {
     if (!toolName || toolName === ACTION_APPROVAL_TOOL || toolName.length > 128
       || !Number.isSafeInteger(reviewerId) || reviewerId <= 0) return [];
+    const normalizedRequestedIds = requestedIds === undefined
+      ? undefined
+      : Array.from(new Set(requestedIds.filter((id) => /^\d+$/.test(id))));
+    if (normalizedRequestedIds !== undefined && (normalizedRequestedIds.length === 0 || normalizedRequestedIds.length > 100)) {
+      return [];
+    }
     const executor = this.executor();
     if (!executor.getConnection) throw new Error('AGENT_APPROVAL_STORE_UNAVAILABLE');
     const connection = await executor.getConnection();
@@ -291,12 +298,20 @@ export class AgentToolApprovalService {
         throw new Error('AGENT_APPROVAL_STORE_UNAVAILABLE');
       }
       await connection.beginTransaction();
-      const [rows] = await connection.execute(
-        `SELECT id FROM agent_tool_approvals
-         WHERE tool_name = ? AND tool_name <> 'operations_action_plan' AND status = 'pending' AND expires_at > NOW()
-         ORDER BY id ASC LIMIT 100 FOR UPDATE`,
-        [toolName],
-      );
+      const [rows] = normalizedRequestedIds
+        ? await connection.execute(
+          `SELECT id FROM agent_tool_approvals
+           WHERE tool_name = ? AND tool_name <> 'operations_action_plan' AND status = 'pending' AND expires_at > NOW()
+             AND id IN (${normalizedRequestedIds.map(() => '?').join(', ')})
+           ORDER BY id ASC LIMIT 100 FOR UPDATE`,
+          [toolName, ...normalizedRequestedIds],
+        )
+        : await connection.execute(
+          `SELECT id FROM agent_tool_approvals
+           WHERE tool_name = ? AND tool_name <> 'operations_action_plan' AND status = 'pending' AND expires_at > NOW()
+           ORDER BY id ASC LIMIT 100 FOR UPDATE`,
+          [toolName],
+        );
       const ids = Array.isArray(rows)
         ? rows.map((row) => String(row.id)).filter((id) => /^\d+$/.test(id))
         : [];

@@ -9,7 +9,7 @@ import type { DirectGatewayClient } from '../direct-gateway.ts';
 import { InvestigationsController } from '../controllers/investigations.ts';
 import type { InvestigationRecord } from '../controllers/investigation-api.ts';
 import { resourceLabel } from '../controllers/operations-api.ts';
-import { renderInvestigationDetail, executionLabels, lifecycleLabels } from './investigation-detail.ts';
+import { renderInvestigationDetail, executionLabels, lifecycleLabels, type InvestigationDetailTab } from './investigation-detail.ts';
 import { recordExcerpt } from './record-summary.ts';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import { displayTime } from './diagnosis-presentation.ts';
@@ -59,6 +59,10 @@ export class InvestigationsPage extends LitElement {
   @property({ attribute: false }) permissions: Set<string> | null = null;
   @state() private createOpen = false;
   @state() private evidenceOpen = false;
+  @state() private detailTab: InvestigationDetailTab = 'evidence';
+  @state() private selectedResultVersion: number | null = null;
+  @state() private selectedEvidenceId = '';
+  @state() private selectedGapIndex: number | undefined = undefined;
   @state() private query = new URL(location.href).searchParams.get('query') ?? '';
   @state() private lifecycle = new URL(location.href).searchParams.get('state') ?? '';
   @state() private profile = new URL(location.href).searchParams.get('profile') ?? '';
@@ -163,7 +167,8 @@ export class InvestigationsPage extends LitElement {
     history.replaceState({...history.state, investigationPages:this.loadedPages}, '', location.href);
   }
   private async openInvestigation(id: string, push = true) {
-    this.draft = ''; this.evidenceOpen = false;
+    this.draft = ''; this.evidenceOpen = false; this.detailTab = 'evidence';
+    this.selectedResultVersion = null; this.selectedEvidenceId = ''; this.selectedGapIndex = undefined;
     if (push) { history.replaceState({...history.state, investigationPages:this.loadedPages}, '', location.href); const origin=rememberWorkbenchPosition(id); const url = new URL(location.href); url.searchParams.set('returnTo', origin); url.searchParams.set('investigation', id); history.pushState({workbenchOrigin:origin}, '', url); }
     await this.controller.select(id);
     await this.updateComplete;
@@ -243,7 +248,7 @@ export class InvestigationsPage extends LitElement {
         <p class="workspace-list-count" aria-live="polite">${c.loading ? '正在加载调查…' : c.listError ? '调查列表读取失败' : !c.listLoaded ? '等待读取调查' : c.multiResourceFilter ? `已加载 ${c.list.items.length} 项匹配调查${c.list.nextCursor ? '，可继续加载' : ''}（多资源去重）` : `${c.list.authorizedCounts.total} 项可访问调查`}</p>
       </div>
       <div id="workspace-advanced-filters" class="workspace-filter-advanced" ?hidden=${!this.resourceFilterOpen}>
-        <app-form-field class="workspace-profile" label="Profile 筛选"><select aria-label="Profile 筛选" .value=${this.profile} @change=${(e: Event) => { this.profile = (e.target as HTMLSelectElement).value; void this.filter(); }}><option value="">全部 Profile</option><option value="ops">Ops</option><option value="system">System</option></select></app-form-field>
+        <app-form-field class="workspace-profile" label="调查类型"><select aria-label="调查类型" .value=${this.profile} @change=${(e: Event) => { this.profile = (e.target as HTMLSelectElement).value; void this.filter(); }}><option value="">全部类型</option><option value="ops">资源运维</option><option value="system">平台异常</option></select></app-form-field>
         <h3>按资源名称 / 类型筛选${this.resources.length ? ` · 已选 ${this.resources.length} 项（匹配任一）` : ''}</h3>
         ${this.resourceFilterOpen ? html`<investigation-resource-picker .value=${this.resources} @resource-selection-change=${(e: CustomEvent<{ value: string[] }>) => { this.resources = e.detail.value; void this.filter(); }}></investigation-resource-picker>` : nothing}
         <app-form-field label="高级资源筛选" hint="instance:ID / server:ID / network_device:ID，逗号分隔；与所选资源合并。"><input aria-label="资源筛选" .value=${this.resource} @input=${(e: Event) => this.resource = (e.target as HTMLInputElement).value}></app-form-field>
@@ -251,20 +256,127 @@ export class InvestigationsPage extends LitElement {
     </form>`;
     return html`<style>${sharedBtnStyles.cssText}${workspaceShellStyles}
       investigations-page [hidden] { display:none !important; }
-      investigations-page .investigation-decision { --border:color-mix(in srgb,var(--accent) 24%,var(--bg-elevated)); }
-      investigations-page .investigation-decision .investigation-detail-title { margin:0 0 var(--space-sm); overflow-wrap:anywhere; }
-      investigations-page .investigation-next { border-top:1px solid var(--border); padding-top:var(--space-sm); }
-      investigations-page .workspace-context { min-width:0; }
-      investigations-page .workspace-detail .workspace-context { display:none; }
-      @media(min-width:1101px) { investigations-page .workspace-detail .workspace-context { display:block; } }
-      @media(max-width:1100px) { investigations-page .workspace.workspace-detail { grid-template-columns:minmax(0,1fr); } }
+      investigations-page .investigation-decision { --border:color-mix(in srgb,var(--accent) 20%,var(--border)); }
+      investigations-page .investigation-decision .investigation-detail-title { margin:0; font-size:18px; font-weight:700; line-height:1.35; letter-spacing:-0.015em; color:var(--text-strong); overflow-wrap:anywhere; }
+      investigations-page .inv-hero-top { padding:16px 20px; display:flex; align-items:flex-start; justify-content:space-between; gap:var(--space-md); flex-wrap:wrap; border-bottom:1px solid var(--border); }
+      investigations-page .inv-hero-identity { display:flex; align-items:flex-start; gap:12px; min-width:0; flex:1 1 auto; }
+      investigations-page .inv-back-btn { width:32px; height:32px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--muted-strong); display:inline-flex; align-items:center; justify-content:center; text-decoration:none; flex-shrink:0; margin-top:2px; }
+      investigations-page .inv-back-btn:hover { background:var(--bg-hover); color:var(--text-strong); }
+      investigations-page .inv-title-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+      investigations-page .inv-meta { margin-top:5px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:var(--text-sm); color:var(--muted); }
+      investigations-page .inv-meta a { color:var(--accent-text); text-decoration:none; font-weight:500; }
+      investigations-page .inv-meta a:hover { text-decoration:underline; }
+      investigations-page .inv-hero-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+      investigations-page .inv-version-picker { display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); background:#f8fafc; border:1px solid var(--border); border-radius:var(--radius-sm); padding:3px 4px 3px 10px; }
+      investigations-page .inv-version-picker select { width:auto; max-width:220px; background:var(--input-bg); color:var(--text-strong); font-size:12px; font-weight:500; padding:3px 8px; border:1px solid var(--border-strong); border-radius:4px; }
+      investigations-page .inv-banner { padding:8px 20px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; font-size:12.5px; border-bottom:1px solid var(--border); }
+      investigations-page .inv-banner--warn { background:var(--warn-subtle); color:#92400e; border-bottom-color:#fde68a; }
+      investigations-page .inv-banner--info { background:var(--info-subtle); color:#1e40af; border-bottom-color:#bfdbfe; justify-content:flex-start; }
+      investigations-page .inv-banner-link { border:0; background:transparent; padding:0; color:var(--accent-text); font-size:12.5px; font-weight:600; cursor:pointer; text-decoration:none; }
+      investigations-page .inv-banner-link:hover { text-decoration:underline; }
+      investigations-page .inv-pulse-dot { width:8px; height:8px; border-radius:50%; background:var(--info); flex-shrink:0; }
+      investigations-page .inv-conclusion { padding:18px 20px; display:grid; grid-template-columns:minmax(0,1.75fr) minmax(260px,1fr); gap:20px; align-items:start; }
+      investigations-page .inv-conclusion-main { min-width:0; }
+      investigations-page .inv-conclusion-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px; }
+      investigations-page .inv-section-label { font-size:12px; font-weight:600; color:var(--muted); letter-spacing:0.02em; }
+      investigations-page .investigation-result-summary { margin:0; font-size:14px; line-height:1.7; color:var(--text-strong); max-width:74ch; white-space:pre-wrap; overflow-wrap:anywhere; }
+      investigations-page .inv-alert-text { margin:4px 0 8px; color:var(--danger); font-size:13.5px; }
+      investigations-page .inv-chips { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+      investigations-page .inv-stat-chip { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:6px; border:1px solid var(--border); background:var(--bg-muted); color:var(--text); font-size:12px; font-weight:500; cursor:pointer; }
+      investigations-page .inv-stat-chip:hover { background:var(--bg-hover); }
+      investigations-page .inv-stat-chip--warn { background:var(--warn-subtle); border-color:#fde68a; color:var(--warn); }
+      investigations-page .inv-stat-chip--warn:hover { background:#fef3c7; }
+      investigations-page .inv-stat-chip--muted { background:#f8fafc; color:var(--muted); cursor:default; }
+      investigations-page .inv-stat-chip--muted:hover { background:#f8fafc; }
+      investigations-page .inv-dot { width:6px; height:6px; border-radius:50%; flex-shrink:0; }
+      investigations-page .inv-dot--accent { background:var(--accent); }
+      investigations-page .inv-dot--warn { background:#d97706; }
+      investigations-page .inv-next-box { padding:14px 16px; border-radius:8px; background:#f3f7fc; border:1px solid #d4e3f3; display:flex; flex-direction:column; gap:10px; }
+      investigations-page .inv-next-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+      investigations-page .inv-next-label { font-size:11.5px; font-weight:600; color:var(--accent-text); }
+      investigations-page .inv-next-tag { font-size:11px; font-weight:500; padding:1px 7px; border-radius:4px; background:var(--card); color:var(--muted-strong); border:1px solid var(--border); }
+      investigations-page .inv-next-tag.warn { color:var(--warn); border-color:#fde68a; }
+      investigations-page .inv-next-text { font-size:13.5px; font-weight:600; color:var(--text-strong); line-height:1.45; }
+      investigations-page .inv-next-btn { background:var(--card); border-color:#bfdbfe; color:#1e40af; }
+      investigations-page .inv-next-btn:hover { background:var(--info-subtle); }
+      investigations-page .inv-progress { padding-top:10px; border-top:1px solid #d4e3f3; display:flex; align-items:center; justify-content:space-between; gap:4px; flex-wrap:wrap; font-size:11px; color:var(--muted); }
+      investigations-page .inv-progress .done { color:var(--ok); font-weight:600; }
+      investigations-page .inv-progress .current { color:var(--accent-text); font-weight:600; }
+      investigations-page .inv-progress .sep { color:var(--border-strong); }
+      investigations-page .inv-tabs-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; border-bottom:1px solid var(--border); padding:0 16px; background:#fafbfd; flex-wrap:wrap; }
+      investigations-page .inv-tabs { display:flex; align-items:center; gap:2px; overflow-x:auto; }
+      investigations-page .inv-tabs-hint { font-size:12px; color:var(--muted); padding:6px 4px; }
+      investigations-page .inv-tab { position:relative; border:0; background:transparent; color:var(--muted); font-size:13.5px; font-weight:500; padding:12px 15px; cursor:pointer; white-space:nowrap; display:inline-flex; align-items:center; gap:6px; }
+      investigations-page .inv-tab:hover { color:var(--text-strong); }
+      investigations-page .inv-tab.active { color:var(--accent-text); font-weight:600; }
+      investigations-page .inv-tab.active::after { content:""; position:absolute; left:10px; right:10px; bottom:0; height:2px; background:var(--accent); border-radius:2px 2px 0 0; }
+      investigations-page .inv-tab-count { font-size:11px; padding:1px 6px; border-radius:999px; background:var(--bg-muted); color:var(--muted-strong); font-weight:600; }
+      investigations-page .inv-tab.active .inv-tab-count { background:var(--accent-subtle); color:var(--accent-text); }
+      investigations-page .inv-tab-count.warn { background:var(--warn-subtle); color:var(--warn); }
+      investigations-page .inv-tab-panel { padding:18px 20px; }
+      investigations-page .inv-split-grid { display:grid; grid-template-columns:minmax(0,7fr) minmax(320px,5fr); gap:20px; align-items:start; }
+      investigations-page .inv-analysis-col { display:grid; gap:18px; min-width:0; }
+      investigations-page .inv-evidence-col { min-width:0; }
+      investigations-page .inv-two-col { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; align-items:start; }
+      investigations-page .inv-tab-stack { display:grid; gap:var(--space-md); min-width:0; }
+      investigations-page .inv-gaps-box { border:1px solid #fde68a; border-radius:8px; background:var(--warn-subtle); padding:14px 16px; }
+      investigations-page .inv-gaps-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+      investigations-page .inv-gaps-head h3 { margin:0; font-size:13.5px; font-weight:600; color:#92400e; }
+      investigations-page .inv-gaps-head span { font-size:11.5px; color:var(--warn); }
+      investigations-page .inv-gaps-list { margin:0; padding:0; list-style:none; display:grid; gap:8px; }
+      investigations-page .inv-gaps-list li { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; padding:8px 12px; border-radius:6px; background:rgba(255,255,255,0.85); border:1px solid rgba(253,230,138,0.85); font-size:13px; color:#78350f; line-height:1.5; }
+      investigations-page .inv-gap-action { flex-shrink:0; border:0; background:transparent; padding:0; color:var(--accent-text); font-size:12px; font-weight:600; cursor:pointer; white-space:nowrap; }
+      investigations-page .inv-gap-action:hover { text-decoration:underline; }
+      investigations-page .inv-block-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+      investigations-page .inv-block-head h3 { margin:0; font-size:14px; font-weight:600; color:var(--text-strong); }
+      investigations-page .inv-facts-cards { margin:0; padding:0; list-style:none; display:grid; gap:8px; }
+      investigations-page .inv-facts-cards li { display:flex; align-items:flex-start; gap:10px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--card); }
+      investigations-page .inv-fact-idx { width:20px; height:20px; border-radius:50%; background:var(--info-subtle); color:var(--accent-text); font-size:11px; font-weight:700; display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; margin-top:2px; }
+      investigations-page .inv-fact-body { min-width:0; flex:1 1 auto; }
+      investigations-page .inv-fact-body p { margin:0; font-size:13.5px; color:var(--text-strong); line-height:1.6; }
+      investigations-page .inv-cite-row { margin-top:6px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+      investigations-page .inv-cite-pill { display:inline-flex; align-items:center; padding:1px 8px; border-radius:5px; font-size:11.5px; font-weight:600; color:var(--accent-text); background:var(--accent-subtle); border:1px solid color-mix(in srgb,var(--accent) 22%,transparent); cursor:pointer; transition:all 120ms ease; }
+      investigations-page .inv-cite-pill:hover, investigations-page .inv-cite-pill.active { background:var(--accent); color:#fff; border-color:var(--accent); }
+      investigations-page .inv-cite-pill--support { color:var(--ok-text, var(--ok)); background:var(--ok-subtle); border-color:color-mix(in srgb,var(--ok) 28%,transparent); }
+      investigations-page .inv-cite-pill--support:hover, investigations-page .inv-cite-pill--support.active { background:var(--ok); color:#fff; border-color:var(--ok); }
+      investigations-page .inv-cite-pill--refute { color:var(--danger); background:var(--danger-subtle); border-color:color-mix(in srgb,var(--danger) 30%,transparent); }
+      investigations-page .inv-cite-pill--refute:hover, investigations-page .inv-cite-pill--refute.active { background:var(--danger); color:#fff; border-color:var(--danger); }
+      investigations-page .inv-cite-missing { font-size:11.5px; color:var(--muted); }
+      investigations-page .inv-subgrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; }
+      investigations-page .inv-subpanel { border:1px solid var(--border); border-radius:8px; background:#fafbfd; padding:12px 14px; }
+      investigations-page .inv-subpanel h3 { margin:0 0 10px; font-size:13px; font-weight:600; color:var(--text-strong); }
+      investigations-page .inv-subitems { display:grid; gap:8px; }
+      investigations-page .inv-subitem { padding:8px 10px; border-radius:6px; background:var(--card); border:1px solid var(--border); }
+      investigations-page .inv-subitem-top { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; margin-bottom:4px; }
+      investigations-page .inv-subitem p { margin:0; font-size:12.5px; color:var(--text); line-height:1.55; }
+      investigations-page .inv-rec-list { margin:0; padding:0; list-style:none; display:grid; gap:8px; }
+      investigations-page .inv-rec-list li { display:flex; align-items:flex-start; gap:8px; padding:8px 10px; border-radius:6px; background:var(--card); border:1px solid var(--border); font-size:12.5px; color:var(--text); line-height:1.5; }
+      investigations-page .inv-prio { flex-shrink:0; font-size:11px; font-weight:600; padding:1px 6px; border-radius:4px; }
+      investigations-page .inv-prio.prio-high { background:var(--danger-subtle); color:var(--danger); }
+      investigations-page .inv-prio.prio-mid { background:var(--warn-subtle); color:var(--warn); }
+      investigations-page .inv-prio.prio-low { background:var(--bg-muted); color:var(--muted-strong); }
+      investigations-page .inv-context-fold { border:1px solid var(--border); border-radius:8px; background:#fafbfd; padding:0 14px; }
+      investigations-page .inv-context-fold > summary { padding:10px 0; font-size:13px; font-weight:500; color:var(--muted-strong); }
+      investigations-page .inv-fold-body { padding:0 0 12px; border-top:1px solid var(--border); padding-top:10px; font-size:12.5px; color:var(--text); }
+      investigations-page .inv-continue-box { display:grid; gap:12px; justify-items:stretch; }
+      investigations-page .inv-continue-box app-form-field { width:100%; }
+      investigations-page .inv-continue-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+      investigations-page .inv-tech-dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px 14px; margin:0; padding:12px 14px; border-radius:8px; background:#f8fafc; border:1px solid var(--border); }
+      investigations-page .inv-tech-dl dd { font-family:var(--font-mono,monospace); font-size:12px; color:var(--text-strong); margin:2px 0 0; }
+      investigations-page .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; }
+      investigations-page .workspace-context { min-width:0; display:none; }
+      @media(max-width:1100px) {
+        investigations-page .inv-split-grid, investigations-page .inv-two-col { grid-template-columns:minmax(0,1fr); }
+        investigations-page .inv-tabs-hint { display:none; }
+      }
+      @media(max-width:960px) { investigations-page .inv-conclusion { grid-template-columns:minmax(0,1fr); } }
+      investigations-page .workspace.workspace-detail { grid-template-columns:minmax(0,1fr); }
       investigations-page .investigation-next-actions { display:flex; align-items:center; flex-wrap:wrap; gap:var(--space-sm); }
       investigations-page .investigation-source > summary { padding:var(--space-sm) 0; }
       investigations-page { display:block; min-width:0; }
       investigations-page .workspace { display:grid; grid-template-columns:minmax(180px, 240px) minmax(0, 1fr) minmax(240px, 320px); gap:var(--space-md); align-items:start; }
       investigations-page .workspace.workspace-list { display:block; }
       investigations-page .workspace-list .workspace-main, investigations-page .workspace-list .workspace-context { display:none; }
-      investigations-page .workspace.workspace-detail { grid-template-columns:minmax(0,1.98fr) minmax(280px,1fr); }
       investigations-page .workspace-detail > aside[aria-label="调查导航"] { display:none; }
       investigations-page .workspace > * { min-width:0; }
       investigations-page .workspace-main { display:grid; gap:var(--space-md); }
@@ -340,7 +452,7 @@ export class InvestigationsPage extends LitElement {
       @media(max-width:767px) { investigations-page .workspace { grid-template-columns:minmax(0,1fr); } investigations-page .investigation-list { max-height:220px; overflow:auto; } }
     </style>
     ${!this.canView ? html`<app-empty-state title="无访问权限" description="需要对话读取权限。"></app-empty-state>` : html`
-      ${!c.detail && !c.detailLoading ? html`<div class="workspace-header"><div><h2>调查列表</h2><p>按时间、对象和主要证据缺口查找调查。</p></div><button class="btn-primary" @click=${() => this.createOpen = true}>创建手动调查</button></div>` : nothing}
+      ${!c.detail && !c.detailLoading ? html`<div class="workspace-header"><div><h2>调查列表</h2></div><button class="btn-primary" @click=${() => this.createOpen = true}>+ 新建调查</button></div>` : nothing}
       ${c.error || c.acceptanceUnknown ? html`<div class="workspace-error" role="alert">${c.error || "提交结果尚未确认，请核对原请求。"}${c.acceptanceUnknown ? html`<button class="btn" ?disabled=${c.busy} @click=${() => void c.retryPending()}>核对原请求</button>` : nothing}<button class="btn" @click=${this.reload}>重试读取</button></div>` : nothing}
       ${entryError ? html`<p role="alert">${entryError}</p>` : entry && !c.detail ? html`<investigation-entry
         .context=${entry}
@@ -358,12 +470,31 @@ export class InvestigationsPage extends LitElement {
             ]} .rows=${c.listError ? [] : this.listRows(c.list.items)}></app-data-table>`}
           ${c.list.nextCursor && !c.listError ? html`<div class="investigation-list-footer"><button class="btn" ?disabled=${c.loading} @click=${() => void this.loadMore()}>加载更多调查</button></div>` : nothing}
         </app-card></aside>
-        <section class="workspace-main" aria-label="执行协作">${renderInvestigationDetail(c, { permissions: this.permissions, draft: this.draft, onDraft: v => this.draft = v,
+        <section class="workspace-main" aria-label="执行协作">${renderInvestigationDetail(c, {
+          permissions: this.permissions, draft: this.draft, onDraft: v => this.draft = v,
+          detailTab: this.detailTab, onDetailTab: tab => { this.detailTab = tab; },
+          selectedResultVersion: this.selectedResultVersion,
+          onSelectResultVersion: v => { this.selectedResultVersion = v; },
+          selectedEvidenceId: this.selectedEvidenceId,
+          onSelectEvidence: id => {
+            this.detailTab = 'evidence';
+            this.selectedEvidenceId = id;
+            const ctx = this.querySelector<import('../components/investigation-context.ts').InvestigationContext>('investigation-context');
+            ctx?.showEvidence(id);
+          },
+          selectedGapIndex: this.selectedGapIndex,
+          onJumpToGap: index => {
+            this.selectedGapIndex = index;
+            this.detailTab = 'notes';
+          },
           sourceEvidence: c.detail?.context?.entry && !entryError ? html`<investigation-entry .investigationId=${c.detail.id}
             @investigation-entry-denied=${() => { this.controller.clearSensitive(); this.refreshControllerView(); }}></investigation-entry>` : undefined,
+          contextPanel: c.detail ? keyed(c.detail.id, html`<investigation-context
+            .embedded=${true} .selectedEvidenceId=${this.selectedEvidenceId}
+            .results=${c.results} .evidence=${c.evidence} .evidenceState=${evidenceState}
+            @evidence-select=${(e: CustomEvent<{ id: string }>) => { this.selectedEvidenceId = e.detail.id; }}
+            .onMore=${() => void c.loadResults()}></investigation-context>`) : undefined,
           onContinue: () => void c.continue(this.draft).then(result => { if (result) this.draft = ''; }), onEvidence: () => this.evidenceOpen = true })}</section>
-        <aside class="workspace-context" aria-label="证据成果">${c.detail ? keyed(c.detail.id, html`<investigation-context
-          .results=${c.results} .evidence=${c.evidence} .evidenceState=${evidenceState} .onMore=${() => void c.loadResults()}></investigation-context>`) : nothing}</aside>
       </div>
       ${firstUse ? html`<div class="workspace-start"><app-card class="start-intro"><div class="start-panel">
         <div class="start-signature">${icons.activity}<span>从一个具体问题开始</span></div>

@@ -5,42 +5,42 @@
 
 :root {
   /* Background */
-  --bg: #f8f9fa;
-  --bg-accent: #f1f3f5;
+  --bg: #f4f6f9;
+  --bg-accent: #eef2f6;
   --bg-elevated: #ffffff;
-  --bg-hover: #eceef0;
-  --bg-muted: #eceef0;
-  --bg-content: #f1f3f5;
+  --bg-hover: #e8eef5;
+  --bg-muted: #f1f5f9;
+  --bg-content: #eef2f6;
 
   /* Card / Surface */
   --card: #ffffff;
-  --card-foreground: #1a1a1e;
-  --card-highlight: rgba(0, 0, 0, 0.02);
+  --card-foreground: #0f172a;
+  --card-highlight: rgba(15, 23, 42, 0.02);
   --popover: #ffffff;
-  --popover-foreground: #1a1a1e;
+  --popover-foreground: #0f172a;
 
   /* Panel */
-  --panel: #f8f9fa;
-  --panel-strong: #f1f3f5;
-  --panel-hover: #e6e8eb;
-  --chrome: rgba(248, 249, 250, 0.96);
-  --chrome-strong: rgba(248, 249, 250, 0.98);
+  --panel: #ffffff;
+  --panel-strong: #f8fafc;
+  --panel-hover: #e8eef5;
+  --chrome: rgba(255, 255, 255, 0.94);
+  --chrome-strong: rgba(255, 255, 255, 0.98);
 
   /* Text */
-  --text: #3c3c43;
-  --text-strong: #1a1a1e;
-  --chat-text: #3c3c43;
-  --muted: #606068;
-  --muted-strong: #545458;
+  --text: #334155;
+  --text-strong: #0f172a;
+  --chat-text: #334155;
+  --muted: #566478;
+  --muted-strong: #475569;
   --muted-foreground: var(--muted);
 
   /* Border */
-  --border: #e5e5ea;
-  --border-strong: #d1d1d6;
-  --border-hover: #aeaeb2;
-  --input: #e5e5ea;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --border-hover: #94a3b8;
+  --input: #cbd5e1;
   /* Input surface is separate from the legacy input border token. */
-  --input-bg: var(--bg);
+  --input-bg: #ffffff;
   --ring: var(--accent);
 
   /* Accent - Database blue (D-01) */
@@ -63,19 +63,19 @@
   --accent-2-subtle: rgba(13, 148, 136, 0.08);
 
   /* Semantic */
-  --ok: #166534;
+  --ok: #15803d;
   --ok-foreground: #ffffff;
   --ok-muted: rgba(21, 128, 61, 0.75);
-  --ok-subtle: rgba(21, 128, 61, 0.08);
-  --warn: #92400e;
+  --ok-subtle: #ecfdf3;
+  --warn: #b45309;
   --warn-muted: rgba(180, 83, 9, 0.75);
-  --warn-subtle: rgba(180, 83, 9, 0.08);
+  --warn-subtle: #fffbeb;
   --danger: #b91c1c;
   --danger-foreground: #ffffff;
   --danger-muted: rgba(185, 28, 28, 0.75);
-  --danger-subtle: rgba(220, 38, 38, 0.12);
+  --danger-subtle: #fef2f2;
   --info: #1d4ed8;
-  --info-subtle: rgba(37, 99, 235, 0.08);
+  --info-subtle: #eff6ff;
 
   /* Focus */
   --focus: color-mix(in srgb, var(--accent) 15%, transparent);
@@ -83,13 +83,13 @@
   --focus-glow: 0 0 0 2px var(--bg), 0 0 0 3px var(--ring), 0 0 12px var(--accent-glow);
 
   /* Grid */
-  --grid-line: rgba(0, 0, 0, 0.04);
+  --grid-line: rgba(15, 23, 42, 0.04);
 
   /* Shadows */
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
-  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.06);
-  --shadow-lg: 0 12px 28px rgba(0, 0, 0, 0.08);
-  --shadow-xl: 0 24px 48px rgba(0, 0, 0, 0.1);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.03);
+  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-lg: 0 12px 28px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.05);
+  --shadow-xl: 0 22px 48px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.06);
   --shadow-glow: 0 0 20px var(--accent-glow);
 
   /* Design Tokens - Spacing */

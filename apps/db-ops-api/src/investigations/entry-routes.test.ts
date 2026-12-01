@@ -86,3 +86,54 @@ it('CHIEF alert:view revoked during final event IO must deny preview', async () 
     expect(r.statusCode).toBe(404);
   } finally {await app.close();}
 });
+
+import { MetricConsumerService } from '../metrics/consumers/service.js';
+import { createConfigurationRegistry } from '../metrics/config/registry.js';
+import { MAX_BUCKETS } from '../metrics/query.js';
+
+it('31-day resource entry without metric passes a bounded bucket_ms and succeeds through MetricConsumerService', async () => {
+  const app = Fastify();
+  const actor = { userId: 1, principalKind: 'user', permissions: ['*'], instanceScopes: {}, roles: [] } as any;
+  vi.spyOn(InvestigationAuthorization.prototype, 'authorize').mockResolvedValue({} as never);
+  const store = { transaction: (f: (c: unknown, append: unknown) => unknown) => f({}, vi.fn()), detail: vi.fn() };
+  const bridge = { createOnConnection: vi.fn(), storeFor: () => store };
+  const now = '2026-11-29T10:00:00.000Z';
+  const from = new Date(Date.parse(now) - 31 * 86_400_000).toISOString();
+  const queryStore = {
+    queryWindow: vi.fn().mockResolvedValue([]),
+    readWindow: vi.fn().mockResolvedValue([]),
+    readHistoryWindow: vi.fn().mockResolvedValue([]),
+    inventory: vi.fn().mockResolvedValue(null),
+    dimensions: vi.fn().mockResolvedValue([]),
+    historyDimensions: vi.fn().mockResolvedValue([]),
+    historyMetrics: vi.fn().mockResolvedValue([]),
+    attempts: vi.fn().mockResolvedValue([]),
+  };
+  const consumer = new MetricConsumerService(
+    { assertAccess: vi.fn().mockResolvedValue(undefined), effective: vi.fn().mockResolvedValue(null) } as any,
+    createConfigurationRegistry(),
+    queryStore as any,
+    () => now,
+    { read: vi.fn().mockResolvedValue(null) },
+  );
+  const querySpy = vi.spyOn(consumer, 'query');
+  await registerInvestigationEntryRoutes(app, async r => { (r as any).user = actor; }, bridge as never, consumer, vi.fn().mockResolvedValue(undefined));
+  try {
+    const payload = {
+      schemaVersion: 1,
+      resourceRefs: [{ type: 'server', id: 1, role: 'primary' }],
+      from,
+      to: now,
+      sourceEventIds: [],
+      returnTo: '/server-detail?id=1',
+    };
+    const r = await app.inject({ method: 'POST', url: '/api/investigations/entry-facts', payload });
+    expect(r.statusCode).toBe(200);
+    const callArg = querySpy.mock.calls[0]?.[1] as { bucket_ms?: number };
+    expect(callArg.bucket_ms).toBeTypeOf('number');
+    expect(callArg.bucket_ms!).toBeGreaterThanOrEqual(60_000);
+    expect(callArg.bucket_ms!).toBeLessThanOrEqual(86_400_000);
+    expect(Math.ceil((31 * 86_400_000) / callArg.bucket_ms!)).toBeLessThanOrEqual(MAX_BUCKETS);
+    expect(r.json()).toMatchObject({ modelInvoked: false, facts: [{ resource: { type: 'server', id: 1 } }] });
+  } finally { await app.close(); }
+});

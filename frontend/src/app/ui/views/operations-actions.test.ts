@@ -105,7 +105,9 @@ it.each(['//evil.invalid','/workbench?investigation=restricted'])('explains an i
 it('MAX-683: action-only detail presents missing conclusions and separate outcomes without reading investigations',async()=>{
   api.mockImplementation(url=>Promise.resolve(json(String(url).includes('/unified')?{items:[row()]}:{plan:plan()})));
   const root=await mount();
-  expect(root.querySelector('.plan-title')?.textContent).toContain('未提供绑定结果的结论摘要');
+  expect(root.querySelector('.plan-title')?.textContent).toContain('重启专用演练服务');
+  expect(root.querySelector('.plan-title')?.textContent).toContain('服务器 #501');
+  expect(root.textContent).toContain('未提供绑定结果的结论摘要');
   expect(root.textContent).toContain('具体调查建议未提供');
   expect(root.querySelector('[aria-label="行动结果状态"]')?.textContent).toContain('业务恢复');
   expect(root.querySelector('[aria-label="行动结果状态"]')?.textContent).toContain('未知');

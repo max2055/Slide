@@ -22,7 +22,7 @@ export function readResourceContext() {
       const u = new URL(raw, location.origin);
       if (
         u.origin === location.origin &&
-        /^\/(?:instance-detail|server-detail|network-device-detail)(?:\/|$)/.test(u.pathname)
+        /^\/(?:instance-detail|server-detail|network-device-detail|dashboard)(?:\/|$)/.test(u.pathname)
       )
         returnTo = u.pathname + u.search;
     } catch {}

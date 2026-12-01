@@ -17,9 +17,9 @@ import {
   applyTemplateBinding, collectTemplateBindingNow, getMetricTemplateVersion, listMetricTemplates, metricError, metricRequest,
   probeTemplateBinding, previewTemplateBinding, previewTemplateUnbind, readCollectionStatus, readTemplateBinding, readTemplateCollectTask,
   readTemplateOperation,
-  repinMetricTemplate, statusLabel, trialTemplateBinding, MetricRequestError,
+  statusLabel, trialTemplateBinding, MetricRequestError,
   type CollectionStatus, type PolicyGroup, type TemplateApplyResult, type TemplateBindingStatus,
-  type TemplateCatalogPage, type TemplateCollectResult, type TemplatePin, type TemplatePreview, type TemplateRepinResult,
+  type TemplateCatalogPage, type TemplateCollectResult, type TemplatePin, type TemplatePreview,
   type TemplateSummary, type TemplateUnbindImpact,
   type TemplateTrial, type TemplateTrialSample, type TemplateVersionDetail,
 } from './metric-api.js';
@@ -120,19 +120,19 @@ export function nativeError(error: unknown): string {
     const codes: Record<string, string> = {
       PREFLIGHT_CANONICAL_CONFLICT: '多个模板提供同一指标，不能由后选择的模板覆盖；请取消其中一个模板后再检查。',
       RESOLVE_SETTING_CONFLICT: '所选模板的默认采集设置不一致，请显式设置冲突项后再检查。',
-      PREFLIGHT_VERSION_MISSING: '固定版本不存在，请重新选择。',
-      PREFLIGHT_VERSION_RETIRED: '固定版本已退役，请选择已发布版本。',
-      PREFLIGHT_CONTENT_HASH_MISMATCH: '版本内容与固定校验值不一致，请重新选择版本。',
-      CANDIDATE_RELEASE_UNAVAILABLE: '该版本引用的采集实现未安装，不能应用。',
-      CANDIDATE_IMPLEMENTATION_UNAVAILABLE: '该版本缺少可用的采集实现，不能应用。',
-      CANDIDATE_TEMPLATE_NOT_EXECUTABLE: '该模板版本不适用于当前对象，请选择支持当前版本的模板。',
+      PREFLIGHT_VERSION_MISSING: '所选监控模板不存在或已失效，请重新选择。',
+      PREFLIGHT_VERSION_RETIRED: '所选监控模板已停用，请重新选择可用模板。',
+      PREFLIGHT_CONTENT_HASH_MISMATCH: '监控模板内容已更新，请重新加载并选择模板。',
+      CANDIDATE_RELEASE_UNAVAILABLE: '该模板引用的采集实现未安装，不能应用。',
+      CANDIDATE_IMPLEMENTATION_UNAVAILABLE: '该模板缺少可用的采集实现，不能应用。',
+      CANDIDATE_TEMPLATE_NOT_EXECUTABLE: '该监控模板不适用于当前对象，请选择适配当前对象的模板。',
       CANDIDATE_UNIT_MISMATCH: '模板指标单位与采集实现不一致，不能应用。',
       CANDIDATE_DIMENSION_INVALID: '模板指标维度与采集实现不一致，不能应用。',
       CANDIDATE_METRIC_UNDEFINED: '模板引用了未定义的指标，不能应用。',
       RESOLVE_PARAMETER_TYPE: '参数类型不正确，请检查覆盖值。',
       RESOLVE_PARAMETER_RANGE: '参数超出允许范围，请检查覆盖值。',
       RESOLVE_PARAMETER_UNKNOWN: '参数不属于所选模板，请重新选择模板。',
-      TEMPLATE_BINDING_NOT_EXECUTABLE: '当前固定版本不适用于此对象，不能试采或应用。',
+      TEMPLATE_BINDING_NOT_EXECUTABLE: '当前模板不适用于此对象，不能试采或应用。',
       TEMPLATE_BINDING_BUSY: '此资源正在试采，请稍后再试。',
       TEMPLATE_BINDING_ALREADY_BOUND: '此对象已建立配置绑定，请重新加载后继续。',
       TEMPLATE_BINDING_PROBE_FAILED: '无法从当前对象取得采集能力证据，未写入任何配置；请检查连接与权限后重试。',
@@ -143,29 +143,24 @@ export function nativeError(error: unknown): string {
       TEMPLATE_BINDING_LEGACY_CANDIDATE: '此资源的监控配置尚未完成转换。',
       TEMPLATE_BINDING_RESOURCE_NOT_FOUND: '资源不存在或已被删除。',
       TRANSACTION_BINDING_MISSING: '此资源尚无已发布的基础配置，应用模板需要先建立资源绑定；未写入任何变更。',
-      TRANSACTION_REVISION_CONFLICT: '配置版本已被他人更新，请重新加载后再次检查。',
+      TRANSACTION_REVISION_CONFLICT: '配置已被他人更新，请重新加载后再次检查。',
       TRANSACTION_OPERATION_CONFLICT: '操作键已被另一个意图使用，请重新检查生成新的操作。',
       TRANSACTION_DEPENDENCY_CHANGED: '资源、权限或配置依赖已变化，请重新加载并检查、试采。',
       TRANSACTION_CANCELLED: '操作已取消，未写入变更。',
       TRANSACTION_RECEIPT_EXPIRED: '试采凭证已过期，请重新检查并试采。',
       TRANSACTION_RECEIPT_NOT_FOUND: '找不到对应的试采凭证，请重新试采。',
       TRANSACTION_RECEIPT_INVALID: '试采凭证无效，请重新试采。',
-      TRANSACTION_RECEIPT_MISMATCH: '试采凭证与本次固定版本不一致，请重新试采。',
+      TRANSACTION_RECEIPT_MISMATCH: '试采凭证与当前所选模板不一致，请重新试采。',
       TRANSACTION_RECEIPT_ITEMS_INVALID: '试采凭证的必要项与所选模板不一致，请重新试采。',
       TRANSACTION_RECEIPT_TIME_INVALID: '试采时间不合法，请重新试采。',
       TRANSACTION_BINDING_UNAVAILABLE: '资源绑定暂时不可读，请重新加载后重试。',
       TRANSACTION_BINDING_INVALID: '资源绑定数据无效，未写入任何变更。',
       TRANSACTION_BINDING_IDENTITY: '请求的资源与绑定不一致，未写入任何变更。',
       TEMPLATE_OPERATION_FAILED: '无法确认发布结果，请稍后查询发布结果；不要直接重复发布。',
-      REPIN_TEMPLATE_NOT_FOUND: '模板不存在或已不可读取。',
-      REPIN_VERSION_NOT_FOUND: '模板没有可升级的当前版本。',
-      REPIN_NO_COMPATIBLE_RELEASE: '没有已安装且适用于此对象的采集实现，不能发布兼容版本。',
-      REPIN_SEMANTICS_MISMATCH: '兼容升级会改变指标语义（指标、单位或维度），已拒绝；未发布新版本。',
-      REPIN_PUBLISH_FAILED: '发布兼容版本失败，未写入新版本。',
     };
     if (error.code && codes[error.code]) return codes[error.code];
-    if (error.code && error.code.startsWith('CANDIDATE_')) return '所选固定版本无法在当前对象执行，请检查版本与采集实现。';
-    if (error.code && error.code.startsWith('PREFLIGHT_')) return '所选固定版本校验未通过，请重新选择版本。';
+    if (error.code && error.code.startsWith('CANDIDATE_')) return '所选监控模板无法在当前对象执行，请检查模板与采集实现。';
+    if (error.code && error.code.startsWith('PREFLIGHT_')) return '所选监控模板校验未通过，请重新选择模板。';
     if (error.code && error.code.startsWith('RESOLVE_')) return '参数或模板设置无法解析，请检查覆盖和冲突项。';
   }
   return metricError(error);
@@ -213,6 +208,7 @@ export class NativeTemplateConfiguration extends LitElement {
   @state() private nextCursor: string | null = null;
   @state() private catalogQuery = '';
   @state() private catalogStatus = '';
+  @state() private showAllResourceTemplates = false;
   @state() private catalogError = '';
   @state() private catalogLoading = false;
   private catalogTimer?: ReturnType<typeof setTimeout>;
@@ -246,11 +242,10 @@ export class NativeTemplateConfiguration extends LitElement {
   @state() private trial: TemplateTrial | null = null;
   @state() private step = 0;
   @state() private dirty = false;
+  private draftBaseRevision: number | null = null;
+  @state() private remoteRevisionConflict = false;
   @state() private applyResult: { revision: number; replayed: boolean } | null = null;
   @state() private discardPending = false;
-  @state() private repinTarget: { template_id: string; name: string } | null = null;
-  @state() private repinResult: TemplateRepinResult | null = null;
-  @state() private repinBusy = false;
   private afterDiscard: (() => void) | null = null;
 
   /**
@@ -344,7 +339,7 @@ export class NativeTemplateConfiguration extends LitElement {
 
   private root() { return `${this.resourceType}/${this.resourceId}`; }
   private refKey() { return `${this.resourceType}:${this.resourceId}`; }
-  private baseRevision() { return this.binding?.revision ?? 0; }
+  private baseRevision() { return this.draftBaseRevision ?? this.binding?.revision ?? 0; }
   private canWrite() { return this.canManage && !this.connectionPending; }
   /** The exact intent the current draft would apply; 0 is an unbound resource. */
   private firstBinding() { return this.binding?.source === 'unbound'; }
@@ -360,8 +355,8 @@ export class NativeTemplateConfiguration extends LitElement {
     this.unbindSequence++; this.unbindPins = []; this.unbindImpact = null; this.unbindError = ''; this.unbindBusy = false;
     this.selected = []; this.settings = {}; this.parameters = {}; this.metricToggles = {}; this.groupId = '';
     this.detailError = ''; this.error = ''; this.statusError = ''; this.step = 0; this.dirty = false;
-    // A resource switch closes the re-pin dialog: its result belongs to the old resource.
-    this.repinTarget = null; this.repinResult = null; this.repinBusy = false; this.details = {};
+    this.draftBaseRevision = null; this.remoteRevisionConflict = false;
+    this.details = {};
     this.applyResult = null; this.busy = false;
     this.stopCollectPolling();
     this.collectResult = null; this.collectBusy = false; this.collectError = '';
@@ -370,20 +365,27 @@ export class NativeTemplateConfiguration extends LitElement {
     if (!Number.isSafeInteger(this.resourceId) || this.resourceId <= 0) return;
     this.busy = true;
     try {
-      const [binding, status, groups, page] = await Promise.all([
+      const groupsPromise = metricRequest<{ groups: PolicyGroup[] }>('policy/groups')
+        .then(groups => ({ ok: true as const, groups: groups.groups }))
+        .catch(err => ({ ok: false as const, err }));
+      const [binding, status, page] = await Promise.all([
         readTemplateBinding(this.resourceType, this.resourceId),
         readCollectionStatus(this.resourceType, this.resourceId),
-        metricRequest<{ groups: PolicyGroup[] }>('policy/groups'),
-        listMetricTemplates({ limit: 10 }),
+        listMetricTemplates({ resource_type: this.showAllResourceTemplates ? undefined : this.resourceType, limit: 20 }),
       ]);
       if (generation !== this.generation) return;
       this.binding = binding; this.collection = status; this.canManage = status.can_manage;
-      this.groups = groups.groups;
       this.templates = page.templates; this.nextCursor = page.next_cursor;
       this.names = Object.fromEntries(page.templates.map(entry => [entry.template_id, entry.name]));
       this.seedFromBinding(binding);
       for (const pin of this.selected) void this.ensureDetail(pin);
       this.loaded = true;
+      // Optional policy groups load in parallel without blocking editor interactivity.
+      void groupsPromise.then(result => {
+        if (generation !== this.generation) return;
+        if ('groups' in result) { this.groups = result.groups; this.groupError = ''; }
+        else this.groupError = `策略组列表读取失败（${nativeError(result.err)}）`;
+      });
       // Background recovery lookups never block the editor: a user edit made
       // while one is in flight must be possible and must survive its answer.
       this.busy = false;
@@ -404,6 +406,8 @@ export class NativeTemplateConfiguration extends LitElement {
    * from it would silently drop explicit values on the next save.
    */
   private seedFromBinding(binding: TemplateBindingStatus) {
+    this.draftBaseRevision = binding.revision ?? 0;
+    this.remoteRevisionConflict = false;
     this.selected = binding.template_pins.map(pin => ({ ...pin }));
     const overrides = binding.configuration?.overrides ?? {};
     const { metrics, template_parameters: parameters, ...settings } = overrides as {
@@ -431,9 +435,26 @@ export class NativeTemplateConfiguration extends LitElement {
     const generation = this.generation, request = ++this.statusRequest;
     this.statusError = '';
     try {
-      const status = await readCollectionStatus(this.resourceType, this.resourceId);
+      const [status, latestBinding] = await Promise.all([
+        readCollectionStatus(this.resourceType, this.resourceId),
+        readTemplateBinding(this.resourceType, this.resourceId).catch(() => null),
+      ]);
       if (request !== this.statusRequest || generation !== this.generation || !this.isConnected) return;
       this.collection = status;
+      if (latestBinding) {
+        if (this.dirty) {
+          // Never advance expected_revision under unsaved draft edits; surface conflict instead.
+          if ((latestBinding.revision ?? 0) !== this.baseRevision()) {
+            this.remoteRevisionConflict = true;
+          } else {
+            this.binding = latestBinding;
+          }
+        } else {
+          const revChanged = (latestBinding.revision ?? 0) !== this.baseRevision();
+          this.binding = latestBinding;
+          if (revChanged) this.seedFromBinding(latestBinding);
+        }
+      }
       if (this.terminal(status)) { this.stopPolling(); return; }
       if (++this.pollCount >= 15) { this.pollLimitReached = true; this.stopPolling(); return; }
       if (this.polling) this.schedulePoll();
@@ -461,7 +482,9 @@ export class NativeTemplateConfiguration extends LitElement {
     this.catalogLoading = true; this.catalogError = '';
     try {
       const page: TemplateCatalogPage = await listMetricTemplates({ query: this.catalogQuery.trim() || undefined,
-        status: this.catalogStatus || undefined, cursor: reset ? undefined : this.nextCursor ?? undefined, limit: 10 });
+        status: this.catalogStatus || undefined,
+        resource_type: this.showAllResourceTemplates ? undefined : this.resourceType,
+        cursor: reset ? undefined : this.nextCursor ?? undefined, limit: 20 });
       if (generation !== this.catalogGeneration) return;
       const merged = reset ? page.templates : [...this.templates,
         ...page.templates.filter(entry => !this.templates.some(existing => existing.template_id === entry.template_id))];
@@ -480,7 +503,7 @@ export class NativeTemplateConfiguration extends LitElement {
   private toggleTemplate(template: TemplateSummary, checked: boolean) {
     if (!checked) { this.selected = this.selected.filter(pin => pin.template_id !== template.template_id); this.invalidate(false); return; }
     const versions = this.publishedVersions(template);
-    if (!versions.length) { this.error = '该模板没有已发布版本，不能选择。'; return; }
+    if (!versions.length) { this.error = '该模板尚未配置可用监控项，不能选择。'; return; }
     // The template's own current pointer is the data-driven default, never the
     // first row of the list.
     const current = versions.find(version => version.version === template.current_published_version) ?? versions[versions.length - 1];
@@ -506,56 +529,6 @@ export class NativeTemplateConfiguration extends LitElement {
       if (generation !== this.generation) return;
       this.details = { ...this.details, [key]: detail };
     } catch (error) { if (generation === this.generation) this.detailError = nativeError(error); }
-  }
-
-  /**
-   * An explicit compatible upgrade. It is offered only for a selected template
-   * whose exact version cannot run on this target, and it never happens
-   * implicitly: the user confirms a new immutable version that keeps the old
-   * one. No other resource, pin or current pointer is touched.
-   *
-   * The request publishes a global template version, so its answer is projected
-   * only onto the resource and dialog that asked for it: a delayed response
-   * after a resource switch, a close or a second request is dropped.
-   */
-  private repinOffered(templateId: string) {
-    if (!this.canWrite() || this.repinBusy || !this.selectedPin(templateId)) return false;
-    return (!!this.preview && !this.preview.executable)
-      || (!!this.previewIssue && /^(CANDIDATE_|PREFLIGHT_|RESOLVE_)/.test(this.previewIssue.code));
-  }
-  private openRepin(template: TemplateSummary) {
-    this.repinTarget = { template_id: template.template_id, name: template.name };
-    this.repinResult = null; this.error = '';
-  }
-  private closeRepin() { this.repinTarget = null; this.repinResult = null; }
-  private async runRepin() {
-    const target = this.repinTarget;
-    if (!target || this.repinBusy) return;
-    const generation = this.generation;
-    const resource = this.refKey();
-    const current = () => generation === this.generation && this.refKey() === resource
-      && this.repinTarget?.template_id === target.template_id;
-    this.repinBusy = true; this.error = '';
-    try {
-      const result = await repinMetricTemplate(target.template_id, { type: this.resourceType, id: this.resourceId });
-      if (!current()) return;
-      this.repinResult = result;
-      if (!result.unchanged) {
-        const changed = result as Extract<TemplateRepinResult, { unchanged: false }>;
-        this.selected = this.selected.map(pin => pin.template_id === target.template_id ? { ...changed.pin } : pin);
-        this.names = { ...this.names, [target.template_id]: target.name };
-        this.details = {};
-        void this.ensureDetail(changed.pin);
-        await this.loadCatalog(true);
-        if (!current()) return;
-        // The new version must be checked again; the old trial/pin is invalid.
-        this.invalidate(false);
-        showToast(`已为该模板发布兼容版本 v${changed.to_version}，请重新检查`, 'success');
-      } else {
-        showToast('该模板当前版本已适用于此对象，无需发布新版本', 'info');
-      }
-    } catch (error) { if (current()) this.error = nativeError(error); }
-    finally { if (current()) this.repinBusy = false; }
   }
 
   /* --- overrides ---------------------------------------------------------- */
@@ -1179,61 +1152,67 @@ export class NativeTemplateConfiguration extends LitElement {
     return Array.isArray(values) ? values as Array<Record<string, unknown>> : [];
   }
 
+  private templateTypeRank(template: TemplateSummary): number {
+    const types = template.resource_types ?? [];
+    if (types.includes(this.resourceType)) return 0;
+    if (types.length === 0) return 1;
+    return 2;
+  }
+  private templateTypeBadge(template: TemplateSummary): { label: string; variant: 'ok' | 'muted' | 'warn' } {
+    const types = template.resource_types ?? [];
+    if (types.includes(this.resourceType)) return { label: '适配当前类型', variant: 'ok' };
+    if (types.length === 0) return { label: '类型未识别', variant: 'muted' };
+    const names = types.map(type => type === 'instance' ? '数据库' : type === 'server' ? '服务器' : type === 'network_device' ? '网络设备' : type);
+    return { label: `其他资源：${names.join(' / ')}`, variant: 'warn' };
+  }
+
   private renderCatalog() {
     const selectedIds = new Set(this.selected.map(pin => pin.template_id));
-    return html`<app-card><div class="section-title"><div><span class="eyebrow">固定版本模板</span><h2>选择适合此对象的模板</h2></div>
+    const orderedTemplates = this.showAllResourceTemplates
+      ? [...this.templates].sort((a, b) => this.templateTypeRank(a) - this.templateTypeRank(b))
+      : this.templates;
+    return html`<app-card><div class="section-title"><div><span class="eyebrow">监控模板</span><h2>选择适合此对象的模板</h2></div>
       <app-badge variant=${this.selected.length ? 'ok' : 'muted'}>${this.selected.length ? `已选 ${this.selected.length} 个` : '未选择'}</app-badge></div>
-      <p class="muted">从全部已授权模板中搜索并固定到已发布版本；草稿与已退役版本不能应用。模板内容与对象能力由服务端重新校验。</p>
+      ${this.remoteRevisionConflict ? html`<div class="error" role="alert" style="margin-bottom:var(--space-sm);display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span>服务端配置已被他人更新，当前草稿基于旧版本（R${this.baseRevision()}），直接提交可能触发冲突。请重新加载最新配置后再合并编辑。</span><button class="btn btn-sm" type="button" @click=${() => void this.reloadAll()}>重新加载最新配置</button></div>` : nothing}
+      <p class="muted">默认仅展示适配当前资源类型的模板；勾选“显示全部授权模板”可查看其他资源或类型未识别的模板。模板修改保存后自动同步生效，无需手动选择版本号。</p>
       <div class="fields">
         <app-form-field label="搜索模板名称"><input type="search" aria-label="搜索模板名称" placeholder="输入模板名称" .value=${this.catalogQuery} .disabled=${!this.loaded || this.busy}
           @input=${(event: Event) => this.searchCatalog((event.target as HTMLInputElement).value)}></app-form-field>
-        <app-form-field label="模板状态"><select aria-label="模板状态筛选" .value=${this.catalogStatus} .disabled=${!this.loaded || this.busy}
-          @change=${(event: Event) => this.filterStatus((event.target as HTMLSelectElement).value)}>
-          <option value="">全部状态</option><option value="active">启用</option><option value="deprecated">已弃用</option>
-          <option value="draft">草稿</option><option value="archived">已归档</option></select></app-form-field>
+        <label style="display:flex;align-items:center;gap:var(--space-xs);align-self:end;min-height:var(--control-height);">
+          <input type="checkbox" aria-label="显示全部授权模板" .checked=${this.showAllResourceTemplates} .disabled=${!this.loaded || this.busy}
+            @change=${(event: Event) => { this.showAllResourceTemplates = (event.target as HTMLInputElement).checked; void this.loadCatalog(true); }}>
+          <span>显示全部授权模板</span>
+        </label>
       </div>
       ${this.catalogError ? html`<p class="error" role="alert">${this.catalogError}</p>` : nothing}
       ${this.catalogLoading ? html`<p class="muted" role="status">正在读取模板目录…</p>` : nothing}
-      ${!this.catalogLoading && !this.templates.length ? html`<p class="muted" role="status">没有匹配的模板。</p>` : nothing}
-      <div aria-label="模板列表">${this.templates.map(template => {
-        const pin = this.selectedPin(template.template_id);
+      ${!this.catalogLoading && !orderedTemplates.length ? html`<p class="muted" role="status">没有匹配的模板${!this.showAllResourceTemplates ? '，可勾选“显示全部授权模板”查看其他类型模板' : ''}。</p>` : nothing}
+      <div aria-label="模板列表">${orderedTemplates.map(template => {
         const bound = this.binding?.template_pins.find(entry => entry.template_id === template.template_id);
         const versions = this.publishedVersions(template);
-        const draft = template.status === 'draft' && !versions.length;
+        const ready = versions.length > 0;
+        const typeBadge = this.templateTypeBadge(template);
         return html`<div class="template-row">
           <label><input type="checkbox" aria-label=${`选择模板 ${template.name}`} .checked=${selectedIds.has(template.template_id)}
-            .disabled=${!this.canWrite() || draft || !versions.length}
+            .disabled=${!this.canWrite() || !ready}
             @change=${(event: Event) => this.toggleTemplate(template, (event.target as HTMLInputElement).checked)}></label>
-          <div class="grow"><strong>${template.name}</strong><p class="muted">${template.template_id} · ${label(template.status)} · ${versions.length} 个已发布版本</p>
-            ${bound ? html`<p class="muted">已绑定 v${bound.version}${versions.some(v => v.version === template.current_published_version && v.version > bound.version)
-              ? ` · 可更新至 v${template.current_published_version}` : ''}</p>` : nothing}
-            ${draft ? html`<p class="muted">模板为草稿，未发布，不能应用。</p>` : !versions.length ? html`<p class="muted">模板没有已发布版本，不能应用。</p>` : nothing}</div>
-          ${versions.length ? html`<div class="grow"><app-form-field label=${`已发布版本 · ${template.name}`}>
-            <select aria-label=${`模板版本 ${template.name}`} .value=${String(pin?.version ?? '')} .disabled=${!this.canWrite() || draft}
-              @change=${(event: Event) => this.changeVersion(template, Number((event.target as HTMLSelectElement).value))}>
-              <option value="" disabled .selected=${!pin}>选择已发布版本</option>
-              ${pin && !versions.some(version => version.version === pin.version)
-                ? html`<option value=${pin.version} disabled selected>v${pin.version}（不可重新选择）</option>` : nothing}
-              ${versions.map(version => html`<option value=${version.version}
-                .selected=${pin?.version === version.version}>v${version.version}${version.version === template.current_published_version ? '（当前发布）' : ''}</option>`)}
-            </select></app-form-field></div>` : nothing}
-          ${pin && this.repinOffered(template.template_id) ? html`<div class="grow"><button class="btn btn-sm" .disabled=${this.busy || this.repinBusy}
-            @click=${() => this.openRepin(template)}>为当前对象生成兼容版本</button><p class="muted">只把不适用于当前对象的项目重新固定到已安装实现；旧版本保留。</p></div>` : nothing}
+          <div class="grow"><div style="display:flex;align-items:center;gap:var(--space-xs);flex-wrap:wrap;"><strong>${template.name}</strong><app-badge variant=${typeBadge.variant}>${typeBadge.label}</app-badge></div><p class="muted">${template.template_id}${bound ? ' · 已绑定' : ''}</p>
+            ${!ready ? html`<p class="muted">该模板尚未配置可用监控项，请先在设置 → 监控模板中保存。</p>` : nothing}</div>
         </div>`;
       })}</div>
       ${this.nextCursor ? html`<div class="actions"><button class="btn" .disabled=${this.catalogLoading} @click=${() => void this.loadCatalog(false)}>加载更多模板</button></div>` : nothing}
-      ${this.selected.length ? html`<div class="chips" aria-label="已选择的模板版本">${this.selected.map(pin => html`<span class="chip">${this.names[pin.template_id] ?? pin.template_id} · v${pin.version} · ${pin.content_hash.slice(0, 15)}…
+      ${this.selected.length ? html`<div class="chips" aria-label="已选择的监控模板">${this.selected.map(pin => html`<span class="chip">${this.names[pin.template_id] ?? pin.template_id}
         <button class="btn btn-sm btn-ghost" .disabled=${!this.canWrite()} aria-label=${`移除 ${this.names[pin.template_id] ?? pin.template_id}`}
           @click=${() => { this.selected = this.selected.filter(entry => pinKey(entry) !== pinKey(pin)); this.invalidate(false); }}>移除</button></span>`)}</div>` : nothing}
       ${this.detailError ? html`<p class="error" role="alert">${this.detailError}</p>` : nothing}
       ${this.selected.map(pin => {
         const detail = this.details[pinKey(pin)];
-        return detail ? html`<details><summary>${this.names[pin.template_id] ?? pin.template_id} v${pin.version} 的指标与参数</summary>
+        return detail ? html`<details><summary>${this.names[pin.template_id] ?? pin.template_id} 的指标与参数</summary>
           <div class="scroll"><app-data-table .columns=${[{ key: 'metric', label: '指标' }, { key: 'unit', label: '单位' }, { key: 'release', label: '采集实现' }]}
-            .rows=${detail.items.map(item => ({ metric: `${metricName(item.canonical_metric.id)}（${item.item_id}@${item.version}）`,
+            .rows=${detail.items.map(item => ({ metric: `${metricName(item.canonical_metric.id)}（${item.item_id}）`,
               unit: item.unit, release: `${item.collector_ref.package_release} · ${item.collector_ref.implementation_id}` }))}></app-data-table></div>
           <p class="muted">参数：${Object.keys(detail.parameters.schema).length ? Object.entries(detail.parameters.schema).map(([name, spec]) =>
-            `${name}（${label(spec.type)}）`).join('、') : '无'} · 内容校验 ${detail.content_hash}</p>
+            `${name}（${label(spec.type)}）`).join('、') : '无'}</p>
           <template-trigger-editor .template=${detail} .disabled=${!this.canWrite()||this.busy}
             @trigger-published=${(event:CustomEvent<{pin:TemplatePin}>)=>{this.selected=this.selected.map(p=>p.template_id===pin.template_id?event.detail.pin:p);this.invalidate(false);void this.ensureDetail(event.detail.pin);}}></template-trigger-editor>
           </details>` : nothing;
@@ -1256,7 +1235,7 @@ export class NativeTemplateConfiguration extends LitElement {
               .map(group => html`<option value=${group.id} .selected=${group.id === this.groupId}>${group.label || group.id}</option>`)}</select>
         </app-form-field></div>
       </metric-policy-fields>
-      <p class="muted">对象停用设置优先；修改模板、版本、参数或设置后，之前的试采失效，需要重新检查。</p>
+      <p class="muted">对象停用设置优先；修改模板、参数或设置后，之前的试采失效，需要重新检查。</p>
       ${this.metricRows().length ? html`<h3>组合监控项</h3><ul class="metric-list" aria-label="组合监控项">${this.metricRows().map(row => html`<li>
         <strong>${metricName(row.id)}</strong>
         <select aria-label=${`${metricName(row.id)} 覆盖`} .value=${this.metricToggles[row.key] ?? 'inherit'} .disabled=${!this.canWrite() || this.busy}
@@ -1267,7 +1246,7 @@ export class NativeTemplateConfiguration extends LitElement {
         entry.parameters.map(parameter => {
           const value = this.parameters[entry.pin.template_id]?.[parameter.name] ?? '';
           return html`<div class="parameter-row">
-            <span><strong>${this.names[entry.pin.template_id] ?? entry.pin.template_id} v${entry.pin.version}</strong><br>${parameter.name}</span>
+            <span><strong>${this.names[entry.pin.template_id] ?? entry.pin.template_id}</strong><br>${parameter.name}</span>
             <span>默认 ${String(parameter.default)}</span><span>来源 ${label(parameter.source)}</span><span>最终 ${String(parameter.effective)}</span>
             <span>${parameter.type === 'boolean'
               ? html`<select aria-label=${`覆盖参数 ${parameter.name}`} .value=${value === '' ? '' : String(value)} .disabled=${!this.canWrite() || this.busy}
@@ -1293,21 +1272,21 @@ export class NativeTemplateConfiguration extends LitElement {
           ${this.conflictOverride(conflict)}</p>`)}</div>` : nothing}
       </div>` : nothing}
       ${this.error ? html`<p class="notice error" role="alert">${this.error}</p>` : nothing}
-      ${!this.preview && !this.previewIssue ? html`<p class="muted">选择固定版本后执行“检查配置”，这里会显示每个监控项、单位、采集实现与兼容结论。</p>` : nothing}
+      ${!this.preview && !this.previewIssue ? html`<p class="muted">选择监控模板后执行“检查配置”，这里会显示每个监控项、单位、采集实现与兼容结论。</p>` : nothing}
       ${this.preview ? html`
-        <p role="status">${this.preview.executable ? '所选固定版本对当前对象可执行；试采仍会重新验证连接、权限和样本。' : '所选固定版本不可执行；请处理不兼容项后重新检查。'}
+        <p role="status">${this.preview.executable ? '所选模板对当前对象可执行；试采仍会重新验证连接、权限和样本。' : '所选模板不可执行；请处理不兼容项后重新检查。'}
           预计每小时逻辑读取 ${this.preview.budget.requests_per_hour_estimate} 次，序列上限 ${this.preview.budget.estimated_series_upper_bound}。</p>
         <h3>监控项</h3><div class="scroll"><app-data-table .columns=${[
           { key: 'template', label: '模板' }, { key: 'metric', label: '指标' }, { key: 'unit', label: '单位' }, { key: 'interval', label: '采集周期' },
           { key: 'decision', label: '决策' }, { key: 'capability', label: '能力' }, { key: 'release', label: '来源链' }]}
-          .rows=${this.preview.items.map(item => ({ template: `${this.names[item.template_id] ?? item.template_id} v${item.item_version}`,
+          .rows=${this.preview.items.map(item => ({ template: this.names[item.template_id] ?? item.template_id,
             metric: metricName(item.canonical_metric.id), unit: item.unit,
             interval: `${Number(item.interval_ms ?? this.preview!.settings.interval_ms) / 1000} 秒`,
             decision: label(item.decision), capability: label(item.capability),
             release: `${item.release.id}@${item.release.version} · ${item.collector_id} · ${item.release_ref.split('#')[1]?.slice(0, 12) ?? ''}…` }))}></app-data-table></div>
         ${this.preview.excluded.length ? html`<h3>排除项（显式）</h3><ul aria-label="排除项">${this.preview.excluded.map(item => html`<li>
-          ${this.names[item.template_id] ?? item.template_id} v${item.item_version} · ${metricName(item.metric.id)}：${label(item.reason)}${item.blocking ? '（阻塞应用）' : '（可选排除）'}</li>`)}</ul>` : html`<p class="muted">没有被排除的组合项。</p>`}
-        <h3>版本来源</h3><ul>${this.preview.releases.map(release => html`<li>${release.release.id}@${release.release.version} ·
+          ${this.names[item.template_id] ?? item.template_id} · ${metricName(item.metric.id)}：${label(item.reason)}${item.blocking ? '（阻塞应用）' : '（可选排除）'}</li>`)}</ul>` : html`<p class="muted">没有被排除的组合项。</p>`}
+        <h3>采集实现来源</h3><ul>${this.preview.releases.map(release => html`<li>${release.release.id}@${release.release.version} ·
           ${release.collector_ids.join('、')} · ${release.metric_keys.length} 个指标</li>`)}</ul>
         ${this.preview.releases.some(release => release.applicability.some(check => check.status !== 'supported')) ? html`<div role="status"><strong>兼容性说明</strong>
           <ul>${this.preview.releases.flatMap(release => release.applicability.filter(check => check.status !== 'supported').map(check => html`<li>
@@ -1339,7 +1318,7 @@ export class NativeTemplateConfiguration extends LitElement {
         <ul aria-label="逐项试采结果">${this.trial.items.map(item => {
           const optional = this.trial!.optional_exclusions.some(exclusion => itemKey(exclusion) === itemKey(item));
           const samples = this.trial!.samples.filter(entry => itemKey(entry) === itemKey(item));
-          return html`<li>${this.names[item.template_id] ?? item.template_id} v${item.item_version} · ${metricName(samples[0]?.metric.id ?? item.item_id)}：
+          return html`<li>${this.names[item.template_id] ?? item.template_id} · ${metricName(samples[0]?.metric.id ?? item.item_id)}：
             读取 ${item.phases.read ? '✓' : '✗'} · 转换 ${item.phases.transform ? '✓' : '✗'} · 单位 ${item.phases.unit ? '✓' : '✗'}
             ${optional ? ' · 可选排除' : ''}
             ${samples.length ? html`<ul>${samples.map(sample => {
@@ -1367,7 +1346,7 @@ export class NativeTemplateConfiguration extends LitElement {
     return html`<app-card><div class="section-title"><h2>立即采集（本次任务与样本）</h2>
       ${state ? html`<app-badge variant=${sampled ? 'ok' : state === 'failed' || state === 'unknown' ? 'warn' : 'muted'}>
         ${collectStateLabels[state] ?? state}</app-badge>` : nothing}</div>
-      <p class="muted">立即采集只执行当前已发布的固定模板配置；任务受理、任务完成与样本成功分别显示。结果里的样本只属于这一次任务，不会用其他采集的最新值代替。</p>
+      <p class="muted">立即采集只执行当前已发布的监控模板配置；任务受理、任务完成与样本成功分别显示。结果里的样本只属于这一次任务，不会用其他采集的最新值代替。</p>
       ${!isTemplate ? html`<p class="muted">尚未绑定监控模板，不能立即采集。</p>` : nothing}
       ${isTemplate && this.dirty ? html`<p class="notice" role="status">有未发布的修改：立即采集不会执行这些草稿，只采集当前已发布配置。请先放弃或应用修改。</p>` : nothing}
       ${this.collectStorageError ? html`<p class="notice error" role="alert">${this.collectStorageError}</p>` : nothing}
@@ -1403,21 +1382,28 @@ export class NativeTemplateConfiguration extends LitElement {
 
   private renderStatus() {    const status = this.collection;
     const binding = this.binding;
-    const application = binding?.application;
+    const statusBound = status?.binding.state === 'bound';
+    const applicationStatus = statusBound ? status.binding.application : (binding?.application?.status ?? status?.binding.application ?? null);
+    const appliedRevision = statusBound ? status.binding.applied_revision : (binding?.application?.applied_revision ?? status?.binding.applied_revision ?? null);
+    const publishedRevision = statusBound ? status.binding.published_revision : (binding?.revision ?? status?.binding.published_revision ?? null);
     const stopped = binding?.source === 'template' && binding.template_pins.length === 0
-      && application?.status === 'applied' && application.applied_revision === binding.revision
+      && applicationStatus === 'applied' && appliedRevision === publishedRevision
       && binding.pending?.plan.settings.enabled === false;
-    const pending = application?.status === 'applied' && application.applied_revision === binding?.pending?.target_revision ? null : binding?.pending;
+    const pending = applicationStatus === 'applied' && appliedRevision !== null && appliedRevision === (binding?.pending?.target_revision ?? publishedRevision)
+      ? null : binding?.pending;
+    const firstObserved = status?.formal_visibility.first_observed_at ?? status?.formal_visibility.last_observed_at ?? null;
+    const lastObserved = status?.formal_visibility.last_observed_at ?? null;
     return html`<app-card class="state-card"><span class="eyebrow">当前权威状态</span>
       ${stopped ? html`<app-badge variant="muted">采集已停用</app-badge>` : status ? html`<app-badge variant=${status.formal_visibility.state === 'available' ? 'ok' : 'muted'}>
         ${status.formal_visibility.state === 'pending' ? '等待正式数据' : statusLabel(status.formal_visibility.state)}</app-badge>` : nothing}
       <dl class="facts">
         <div><dt>配置来源</dt><dd>${binding ? (binding.source === 'template' ? '监控模板' : '未绑定') : '未知'}</dd></div>
         <div><dt>保存</dt><dd>${this.dirty ? '有未保存修改' : '无未保存修改'}</dd></div>
-        <div><dt>发布（已提交）</dt><dd>${binding?.revision ?? '—'}${binding?.published_at ? html` · ${new Date(binding.published_at).toLocaleString('zh-CN')}` : nothing}</dd></div>
-        <div><dt>等待应用</dt><dd>${pending ? `目标版本 ${pending.target_revision} · ${new Date(pending.decided_at).toLocaleString('zh-CN')}` : '无待应用版本'}</dd></div>
-        <div><dt>调度应用</dt><dd>${application ? `${statusLabel(application.status)} · 已应用 ${application.applied_revision ?? '—'}` : '未知'}</dd></div>
-        <div><dt>${stopped ? '历史首样本' : '首样本'}</dt><dd>${status?.formal_visibility.last_observed_at ? new Date(status.formal_visibility.last_observed_at).toLocaleString('zh-CN') : status ? '尚未收到正式首样本' : '未知'}</dd></div>
+        <div><dt>发布（已提交）</dt><dd>${publishedRevision ?? '—'}${binding?.published_at ? html` · ${new Date(binding.published_at).toLocaleString('zh-CN')}` : nothing}</dd></div>
+        <div><dt>等待应用</dt><dd>${pending ? `目标配置 ${pending.target_revision} · ${new Date(pending.decided_at).toLocaleString('zh-CN')}` : '无待应用变更'}</dd></div>
+        <div><dt>调度应用</dt><dd>${applicationStatus ? `${statusLabel(applicationStatus)} · 已应用 ${appliedRevision ?? '—'}` : '未知'}</dd></div>
+        <div><dt>${stopped ? '历史首样本' : '首次正式样本'}</dt><dd>${firstObserved ? new Date(firstObserved).toLocaleString('zh-CN') : status ? '尚未收到正式首样本' : '未知'}</dd></div>
+        <div><dt>${stopped ? '历史最近样本' : '最近正式样本'}</dt><dd>${lastObserved ? new Date(lastObserved).toLocaleString('zh-CN') : status ? '尚未收到正式样本' : '未知'}</dd></div>
         <div><dt>${stopped ? '历史正式采集' : '正式采集'}</dt><dd>${status ? statusLabel(status.formal_visibility.state) : '未知'}${status?.formal_visibility.generation ? ` · 第 ${status.formal_visibility.generation} 代` : ''}</dd></div>
       </dl>
       <p class="muted">已发布、等待应用、已应用、等待首样本与正式采集分别确认；配置发布成功或 API 返回 200 不代表健康。</p>
@@ -1436,8 +1422,6 @@ export class NativeTemplateConfiguration extends LitElement {
   }
 
   render() {
-    const repin = this.repinResult && this.repinResult.unchanged === false
-      ? this.repinResult as Extract<TemplateRepinResult, { unchanged: false }> : null;
     return html`<style>${sharedFieldStyles}${collectionFactsStyles}${collectionLayoutStyles}${NativeTemplateConfiguration.componentStyles.map(style => style.cssText).join('')}</style>
       ${!this.loaded && !this.error ? html`<div class="notice" role="status">正在读取采集配置…</div>` : nothing}
       ${this.loaded && !this.canManage ? html`<p class="notice">只读：未获得此资源的管理权限。</p>` : nothing}
@@ -1457,21 +1441,11 @@ export class NativeTemplateConfiguration extends LitElement {
           <button class="btn" .disabled=${this.busy || !this.dirty} @click=${() => this.confirmDiscard(() => void this.reloadAll())}>放弃修改</button>
           <button class="btn btn-refresh" .disabled=${this.busy} @click=${() => this.confirmDiscard(() => void this.reloadAll())}>重新加载配置</button>
         </div>
-        <ol class="steps" aria-label="配置流程">${['选择固定版本', '检查兼容性', '试采', '应用并确认'].map((text, index) => html`<li class=${index < this.step ? 'done' : index === this.step ? 'current' : ''}>${text}</li>`)}</ol>
+        <ol class="steps" aria-label="配置流程">${['选择模板', '检查兼容性', '试采', '应用并确认'].map((text, index) => html`<li class=${index < this.step ? 'done' : index === this.step ? 'current' : ''}>${text}</li>`)}</ol>
         ${this.renderPreview()}
         ${this.trial || this.preview ? this.renderTrial() : nothing}
         ${this.renderStatus()}
         ${this.renderCollect()}` : nothing}
-      <app-dialog .open=${!!this.repinTarget} title="发布兼容模板版本？" @app-dialog-close=${(event: Event) => { event.stopPropagation(); this.closeRepin(); }}>
-        <p>将为模板 ${this.repinTarget?.name ?? ''} 发布一个<strong>新的不可变版本</strong>，只把不适用于当前对象的项目重新固定到已安装且适用于此对象的采集实现。</p>
-        <p class="muted">旧版本保留，不修改已发布版本；不会自动改变本资源或任何其他资源的当前配置。发布后需要重新检查和试采。</p>
-        ${repin ? html`<div role="status"><h3>新版本 ${repin.from_version} → ${repin.to_version}</h3>
-          <p>内容校验 ${repin.content_hash}</p>
-          ${repin.changes.length ? html`<ul>${repin.changes.map(change => html`<li>${change.item_id}：${change.from.release} → ${change.to.release}（${label(change.reason)}）</li>`)}</ul>` : nothing}</div>` : nothing}
-        ${this.repinResult && this.repinResult.unchanged ? html`<p role="status">该模板当前版本已适用于此对象，没有发布新版本。</p>` : nothing}
-        <div slot="footer"><button class="btn" @click=${() => this.closeRepin()}>${this.repinResult ? '关闭' : '取消'}</button>
-          ${this.repinResult ? nothing : html`<button class="btn-primary" .disabled=${this.repinBusy} @click=${() => void this.runRepin()}>${this.repinBusy ? '发布中…' : '确认发布新版本'}</button>`}</div>
-      </app-dialog>
       <app-dialog .open=${this.discardPending} title="放弃未发布的修改？" @app-dialog-close=${(event: Event) => { event.stopPropagation(); this.discardPending = false; this.afterDiscard = null; }}>
         <p>放弃后回到当前已发布的配置；未提交的模板、参数和试采不会写入。</p>
         <div slot="footer"><button class="btn" @click=${() => { this.discardPending = false; this.afterDiscard = null; }}>继续编辑</button>

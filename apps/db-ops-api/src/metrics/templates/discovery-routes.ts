@@ -36,7 +36,18 @@ function previewError(error: unknown): string {
 export async function registerDiscoveryRoutes(app: FastifyInstance, verify: preHandlerHookHandler,
   poolOf: () => Pool | null = () => dbConnection.getPool(), access: CollectorAccess = createAssetCollectorAccess()) {
   const registry = createConfigurationRegistry();
-  const json = (schema: z.ZodType) => { const { $schema: _dialect, ...body } = z.toJSONSchema(schema); return body; };
+  const stripPropertyNames = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const item of node) stripPropertyNames(item); return; }
+    const record = node as Record<string, unknown>;
+    delete record.propertyNames;
+    for (const value of Object.values(record)) stripPropertyNames(value);
+  };
+  const json = (schema: z.ZodType) => {
+    const { $schema: _dialect, ...body } = z.toJSONSchema(schema) as Record<string, unknown>;
+    stripPropertyNames(body);
+    return body;
+  };
   const refusals = Object.fromEntries([400,401,403,404,409,422,503].map(n => [n,{ type:'object',properties:{error:{type:'string'}},required:['error'] }]));
   const pool = () => { const p=poolOf(); requireRule(p,'DISCOVERY_STORE_UNAVAILABLE',503); return p; };
   const authorize = async (request: any, ref: Ref, write: boolean, c?: PoolConnection) => {

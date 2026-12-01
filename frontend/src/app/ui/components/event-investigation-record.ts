@@ -109,7 +109,7 @@ export class EventInvestigationRecord extends LitElement {
     .record-id { font:600 var(--text-sm)/1.5 var(--mono); color:var(--accent-text); }
     .record-title { margin:var(--space-xs) 0; font-size:var(--text-2xl); line-height:1.35; overflow-wrap:anywhere; }
     .meta { color:var(--muted); font-size:var(--text-base); }
-    .states { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); border-block:1px solid var(--border); background:var(--bg); }
+    .states { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); border-block:1px solid var(--border); background:#f8fafc; }
     .states > div { min-width:0; padding:var(--space-sm) var(--space-md); }
     .states > div + div { border-left:1px solid var(--border); }
     dt { color:var(--muted); font-size:var(--text-sm); }
@@ -275,7 +275,7 @@ export class EventInvestigationRecord extends LitElement {
     return investigationEntryHref({
       schemaVersion:1, resourceRefs:[{type:resource.type,id,role:'primary'}], from:new Date(from).toISOString(), to:new Date(to).toISOString(),
       ...(last.dimensions ? {metric:this.rule.metric,dimensions:last.dimensions} : {}),
-      sourceEventIds:[eventId], returnTo:eventDetailUrl(eventId),
+      sourceEventIds:[eventId], returnTo:this.source || eventDetailUrl(eventId),
     });
   }
   private entryLink(link: LinkedInvestigation) {
@@ -337,41 +337,47 @@ export class EventInvestigationRecord extends LitElement {
   }
   private overview(link: LinkedInvestigation | null | undefined) {
     const check = this.metricCheck();
-    const specific = check && this.recovered && link?.state !== 'running';
     const start = link === null ? this.draftHref() : undefined;
-    const fact = this.recovered ? '本次告警已恢复，资源现时健康待确认'
+    const fact = this.recovered ? '告警已恢复'
       : this.telemetry?.episode.manual_close ? '告警已手动关闭'
-      : this.telemetry?.episode.state === 'open' ? '告警尚未记录恢复'
-      : this.event?.source_type === 'template-trigger' ? '告警的触发与恢复证据待核对' : '已记录事件';
-    const gap = this.recovered ? '已记录触发与恢复样本，现有记录未确认恢复后的资源状态。'
-      : link?.state === 'running' ? '本次调查尚未结束，当前结论待确认。'
-      : link?.state === 'insufficient' ? '关联调查的证据不足，具体缺口需查原记录。'
-      : link === null ? '当前无可见的关联调查。'
-      : link?.conclusion ? '历史结论已保存，具体证据缺口需查原记录。'
-      : link ? '关联调查尚无可展示的结论。' : '关联调查状态待确认。';
-    const next = specific ? `核对触发时的${check.metric}采集记录，再看恢复后是否有新样本。`
-      : link?.state === 'running' ? '查看原调查的执行进度。'
-      : link ? '打开原调查，核对现有证据和待确认问题。'
-      : start ? '打开只读调查草稿，核对目标和时间范围。'
-      : this.samples().length ? '先核对告警样本及当时的判定规则。' : '先核对事件详情和关联告警。';
+      : this.telemetry?.episode.state === 'open' ? '告警触发中'
+      : this.event?.source_type === 'template-trigger' ? '监控触发事件' : '已记录事件';
+    const summaryLine = link?.conclusion?.trim()
+      ? link.conclusion.trim()
+      : this.recovered && check
+        ? `${check.metric} 已回落至正常区间，可核对触发与恢复样本。`
+        : this.telemetry?.episode.state === 'open' && check
+          ? `${check.metric} 触发告警条件，尚未恢复。`
+          : '';
+    const realGap = link?.state === 'insufficient' ? '关联调查证据不足，请打开调查补充现场线索。' : '';
+    const next = link?.state === 'running' ? '查看正在执行的调查进度。'
+      : link ? '打开关联调查，查看根因结论与处置建议。'
+      : start ? '发起 AI 调查，自动关联指标与日志定位根因。'
+      : this.samples().length ? '核对触发样本与当时判定规则。' : '查看事件详情与关联记录。';
     return html`<div class="overview">
-      <section aria-label="告警事实与证据缺口">
+      <section aria-label="事实摘要">
         <h4 class="finding">${fact}</h4>
-        <p><strong>证据缺口</strong> ${gap}</p>
-        ${this.telemetry?.evaluation?.state === 'stopped' ? html`<p class="limit">当前评估已停止。</p>` : nothing}
+        ${summaryLine ? html`<p>${summaryLine}</p>` : nothing}
+        ${realGap ? html`<p class="limit"><strong>缺口：</strong>${realGap}</p>` : nothing}
+        ${this.telemetry?.evaluation?.state === 'stopped' ? html`<p class="limit">规则评估已停止。</p>` : nothing}
         ${this.linkLoading ? html`<p role="status">正在读取关联调查…</p>` : this.linkError ? html`<p role="alert" class="subtle-error">${this.linkError}</p>` : nothing}
       </section>
-      <aside class="suggestion" aria-label="建议下一步">
-        <span class="label">建议下一步</span>
+      <aside class="suggestion" aria-label="下一步">
+        <span class="label">下一步</span>
         <h4>${next}</h4>
         <div class="actions">
-          ${link || check ? html`<button class="btn-primary btn-sm" type="button" @click=${() => {this.drawer = 'recommendation';}}>查看建议详情</button>` : nothing}
-          ${start ? html`<a class="btn btn-sm" href=${start}>进入只读调查</a>` : nothing}
-          ${this.linkError && this.lookup ? html`<button class="btn btn-sm btn-refresh" type="button" @click=${() => void this.loadLink()}>重试读取调查</button>` : nothing}
+          ${link ? html`<a class="btn-primary btn-sm" href=${this.investigationHref(link)} @click=${(e: MouseEvent) => {
+            const href = this.investigationHref(link);
+            if (this.openFromQueue) this.openFromQueue(e, href);
+            else openWorkbenchRecord(e, href, `source-event-${readEventId(this.event?.id ?? null)}`);
+          }}>打开调查详情</a>` : nothing}
+          ${start ? html`<a class="btn-primary btn-sm" href=${start}>发起 AI 调查</a>` : nothing}
+          ${check ? html`<button class="btn btn-sm" type="button" @click=${() => {this.drawer = 'recommendation';}}>查看建议详情</button>` : nothing}
+          ${this.linkError && this.lookup ? html`<button class="btn btn-sm btn-refresh" type="button" @click=${() => void this.loadLink()}>重试</button>` : nothing}
         </div>
       </aside>
     </div>
-    ${this.telemetryLoading ? html`<p class="limit" role="status">正在读取正式监控证据…</p>` : this.telemetryError ? html`<p class="limit">${this.telemetryError}</p>` : nothing}
+    ${this.telemetryLoading ? html`<p class="limit" role="status">正在读取监控证据…</p>` : this.telemetryError ? html`<p class="limit">${this.telemetryError}</p>` : nothing}
     ${this.summarySamples()}`;
   }
   private renderDrawer(link: LinkedInvestigation | null | undefined) {
@@ -401,7 +407,7 @@ export class EventInvestigationRecord extends LitElement {
           ${sample.key === 'trigger' ? this.telemetry?.snapshot.opening.samples?.map(item => html`
             <p class="original">${item.id} · ${item.metric.id} · ${item.observed_at}<br>
             ${item.value.value} ${item.unit}${item.window ? html`<br>${item.window.from} — ${item.window.to}` : nothing}</p>`) : nothing}
-        </details><p class="drawer-note">此处展示事件时点的证据。资源现时健康待确认。</p>`
+        </details>`
        : html`
         ${check ? html`<dl class="drawer-facts">
           <dt>关联指标</dt><dd>${[...new Set([check.metric, ...(rule?.inputs ?? []).map(input => metricDisplayName(input.metric.id))])].join('、')}</dd>
@@ -433,8 +439,8 @@ export class EventInvestigationRecord extends LitElement {
     const isTemplate = event.source_type === 'template-trigger';
     const detailHref = eventDetailUrl(id, this.source);
     const mount = this.telemetry?.snapshot.opening.dimensions?.mount ?? this.telemetry?.episode.last.dimensions?.mount;
-    const monitorStatus = this.telemetry?.episode.manual_close ? '已手动关闭' : this.recovered ? '本次告警已恢复' : this.telemetry?.episode.state === 'open' ? '尚无恢复记录'
-      : isTemplate ? this.telemetryLoading ? '读取中' : '待确认' : eventStatusLabels[event.status] ?? '待确认';
+    const monitorStatus = this.telemetry?.episode.manual_close ? '已手动关闭' : this.recovered ? '已恢复' : this.telemetry?.episode.state === 'open' ? '告警中'
+      : isTemplate ? this.telemetryLoading ? '读取中' : '未知' : eventStatusLabels[event.status] ?? '未知';
     const tabs = [
       {id:'overview' as const,label:'概览'},
       ...(event.source_type === 'template-trigger' ? [{id:'evidence' as const,label:`证据${this.samples().length ? `（${this.samples().length}）` : ''}`}] : []),
@@ -445,13 +451,12 @@ export class EventInvestigationRecord extends LitElement {
         ${this.telemetry?.can_manual_close === true ? html`<template-event-close .eventId=${id}
           @template-event-closed=${(event: CustomEvent<Telemetry>) => { this.telemetry = event.detail; this.focusHeading(); }}></template-event-close>` : nothing}`
         : html`<a href=${detailHref}
-          @click=${(event: MouseEvent) => this.openFromQueue?.(event, detailHref)}>打开事件详情</a>`}
+          @click=${(event: MouseEvent) => this.openFromQueue?.(event, detailHref)}>查看事件详情</a>`}
       </div><h3 class="record-title" tabindex="-1">${eventDisplayTitle(event)}</h3>
       <p class="meta">${event.instance_name ? `${event.instance_name} · ` : resource ? html`<a href=${resourceDetailUrl(resource.type,readEventId(resource.id))}>${({instance:'数据库',server:'服务器',network_device:'网络设备'})[resource.type]} #${resource.id}</a> · ` : nothing}${mount ? `挂载点 ${mount} · ` : ''}${displayTime(event.created_at)}</p></header>
       <dl class="states">
-        <div><dt>${isTemplate ? '告警状态' : '事件处理'}</dt><dd class=${this.recovered ? 'ok' : ''}>${monitorStatus}</dd></div>
-        <div><dt>资源现时健康</dt><dd class="warn">待确认</dd></div>
-        <div><dt>AI 调查</dt><dd class="info">${link ? linkedInvestigationLabels[link.state] : this.linkLoading ? '读取中' : link === null ? '暂无可见调查' : '待确认'}</dd></div>
+        <div><dt>${isTemplate ? '告警状态' : '事件状态'}</dt><dd class=${this.recovered ? 'ok' : ''}>${monitorStatus}</dd></div>
+        <div><dt>AI 调查</dt><dd class="info">${link ? linkedInvestigationLabels[link.state] : this.linkLoading ? '读取中' : link === null ? '未发起' : '未知'}</dd></div>
       </dl>
       <nav aria-label="调查内容" class="tabs">
       ${tabs.map(tab => html`<button type="button" aria-pressed=${String(this.tab === tab.id)} @click=${() => {this.tab = tab.id;}}>${tab.label}</button>`)}

@@ -2,9 +2,41 @@ import { LitElement, html, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { investigationApi, investigationErrorText, InvestigationApiError } from '../controllers/investigation-api.ts';
 import { readInvestigationEntry, type InvestigationEntryContext } from '../controllers/investigation-entry.ts';
+import { generateUUID } from '../uuid.ts';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import './app-card.ts';
 import './app-empty-state.ts';
+
+const MAX_INVESTIGATION_WINDOW_MS = 31 * 86400000;
+const COVERAGE_STATE_LABELS: Record<string, string> = {
+  available: '当前已覆盖', covered: '当前已覆盖', unsupported: '当前不支持', disabled: '已停用',
+  not_covered: '未覆盖', unknown: '覆盖状态未知', pending: '待就绪', missing: '未配置',
+};
+const QUALITY_STATUS_LABELS: Record<string, string> = {
+  good: '良好', degraded: '降级', invalid: '无效', unknown: '未知', partial: '部分有效',
+  missing_input: '窗口内缺少输入样本', missing_observation: '缺少观测样本', stale_observation: '样本已过期',
+  none: '正常',
+};
+function safeEntryReturnTo(raw: string | null | undefined): string {
+  if (!raw) return '';
+  try {
+    const u = new URL(raw, location.origin);
+    if (u.origin === location.origin && /^\/(?:instance-detail|server-detail|network-device-detail|dashboard|events|workbench)(?:\/|$)/.test(u.pathname)) {
+      return u.pathname + u.search;
+    }
+  } catch { /* ignore */ }
+  return '';
+}
+function formatQualityText(raw: unknown): string {
+  if (typeof raw === 'string') return QUALITY_STATUS_LABELS[raw] ?? raw;
+  if (raw && typeof raw === 'object') {
+    const obj = raw as { status?: string; reason?: string };
+    const statusText = obj.status ? (QUALITY_STATUS_LABELS[obj.status] ?? obj.status) : '未知';
+    const reasonText = obj.reason && obj.reason !== 'none' ? (QUALITY_STATUS_LABELS[obj.reason] ?? obj.reason) : '';
+    return reasonText ? `${statusText}（${reasonText}）` : statusText;
+  }
+  return '未知';
+}
 
 interface EntryFacts { context: InvestigationEntryContext; facts: any[]; modelInvoked: false; }
 /** No create-on-mount. Every read is authorized by the server; stale responses are discarded. */
@@ -18,6 +50,8 @@ export class InvestigationEntry extends LitElement {
   @state() private saving = false;
   @state() private unknown = false;
   @state() private denied = false;
+  @state() private fallbackReturnTo = '';
+  @state() private oversizedContext: InvestigationEntryContext | null = null;
   private epoch = 0;
   private readOrdinal = 0;
   private scopeSignature = '';
@@ -39,7 +73,7 @@ export class InvestigationEntry extends LitElement {
   }
   private focusRead = () => { if (!this.denied && !this.saving) void this.load(); };
   private visibilityRead = () => { if (document.visibilityState === 'visible') this.focusRead(); };
-  private erase = () => { this.epoch++; this.readOrdinal++; this.value = null; this.context = null; this.pendingContext = null; this.pendingKey = ''; this.unknown = false; this.loading = false; this.saving = false; this.denied = true; this.error = '权限已变化，请返回来源重新确认。'; };
+  private erase = () => { this.epoch++; this.readOrdinal++; this.value = null; this.context = null; this.pendingContext = null; this.pendingKey = ''; this.fallbackReturnTo = ''; this.oversizedContext = null; this.unknown = false; this.loading = false; this.saving = false; this.denied = true; this.error = '权限已变化，请返回来源重新确认。'; };
   protected updated(changed: Map<string, unknown>) {
     if (!changed.has('context') && !changed.has('investigationId') || this.denied) return;
     const signature = JSON.stringify([this.investigationId, this.context]);
@@ -56,26 +90,64 @@ export class InvestigationEntry extends LitElement {
     this.value = null; this.error = investigationErrorText(e);
     if (e instanceof InvestigationApiError && [401, 403, 404].includes(e.status)) {
       this.epoch++; this.readOrdinal++; this.saving = false; this.loading = false;
-      this.denied = true; this.context = null; this.pendingContext = null; this.pendingKey = ''; this.unknown = false;
+      this.denied = true; this.context = null; this.pendingContext = null; this.pendingKey = ''; this.fallbackReturnTo = ''; this.oversizedContext = null; this.unknown = false;
       this.dispatchEvent(new CustomEvent('investigation-entry-denied', { bubbles: true, composed: true }));
     }
   }
+  private shrinkOversizedWindow() {
+    if (!this.oversizedContext) return;
+    const toMs = Date.parse(this.oversizedContext.to);
+    if (!Number.isFinite(toMs)) return;
+    const nextContext: InvestigationEntryContext = {
+      ...this.oversizedContext,
+      from: new Date(toMs - MAX_INVESTIGATION_WINDOW_MS).toISOString(),
+      to: new Date(toMs).toISOString(),
+    };
+    this.oversizedContext = null;
+    try {
+      const url = new URL(location.href);
+      if (url.searchParams.has('entry')) {
+        url.searchParams.set('entry', JSON.stringify(nextContext));
+        history.replaceState({}, '', url);
+      }
+    } catch { /* ignore non-writable history */ }
+    this.context = nextContext;
+  }
   private async load() {
     if (this.denied) return;
-    const epoch = this.epoch, ordinal = ++this.readOrdinal; this.value = null; this.loading = true; this.error = '';
+    const epoch = this.epoch, ordinal = ++this.readOrdinal; this.value = null; this.loading = true; this.error = ''; this.oversizedContext = null;
     try {
+      const requested = this.investigationId ? null : (this.context ?? readInvestigationEntry(location.search));
+      this.fallbackReturnTo = safeEntryReturnTo(requested?.returnTo);
+      if (requested && Number.isFinite(Date.parse(requested.from)) && Number.isFinite(Date.parse(requested.to))
+        && Date.parse(requested.to) - Date.parse(requested.from) > MAX_INVESTIGATION_WINDOW_MS) {
+        this.oversizedContext = requested;
+        this.error = 'AI 事实调查观察窗口上限为 31 天，当前观察窗口已超出限制。';
+        return;
+      }
       const value = this.investigationId
         ? await investigationApi<EntryFacts>(`/${encodeURIComponent(this.investigationId)}/context-facts`)
-        : await investigationApi<EntryFacts>('/entry-facts', { method: 'POST', body: JSON.stringify(this.context ?? readInvestigationEntry(location.search)) });
+        : await investigationApi<EntryFacts>('/entry-facts', { method: 'POST', body: JSON.stringify(requested) });
       if (epoch === this.epoch && ordinal === this.readOrdinal) this.value = value;
     } catch (e) { if (epoch === this.epoch && ordinal === this.readOrdinal) this.fail(e); }
     finally { if (epoch === this.epoch && ordinal === this.readOrdinal) this.loading = false; }
   }
   private async storageKey(context: InvestigationEntryContext) {
     const user = JSON.parse(localStorage.getItem('user') || '{}');
-    const bytes = new TextEncoder().encode(JSON.stringify([user.id ?? null, context]));
-    const hash = await crypto.subtle.digest('SHA-256', bytes);
-    return `slide-investigation-entry:${[...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('')}`;
+    const serialized = JSON.stringify([user.id ?? null, context]);
+    if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+      const bytes = new TextEncoder().encode(serialized);
+      const hash = await crypto.subtle.digest('SHA-256', bytes);
+      return `slide-investigation-entry:${[...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('')}`;
+    }
+    // Deterministic non-secure intranet HTTP fallback (two independent 32-bit FNV-1a lanes).
+    let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+    for (let i = 0; i < serialized.length; i++) {
+      const ch = serialized.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+    }
+    return `slide-investigation-entry:fnv-${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}-${serialized.length}`;
   }
   private async save() {
     if (this.saving || this.denied || !this.value && !this.unknown) return;
@@ -86,7 +158,7 @@ export class InvestigationEntry extends LitElement {
       try {
         const storageKey = await this.storageKey(context);
         if (epoch !== this.epoch) return;
-        this.pendingKey = sessionStorage.getItem(storageKey) || crypto.randomUUID();
+        this.pendingKey = sessionStorage.getItem(storageKey) || generateUUID();
         // Write before send; storage failure must never allow an unrecoverable submission.
         sessionStorage.setItem(storageKey, this.pendingKey);
       } catch { this.error = '无法保存重试标识，请允许会话存储后重试。'; this.pendingKey = ''; this.saving = false; return; }
@@ -111,7 +183,7 @@ export class InvestigationEntry extends LitElement {
   }
   render() {
     const c = this.value?.context;
-    const returnTo = c?.returnTo;
+    const returnTo = c?.returnTo || this.fallbackReturnTo;
     // Server-validated destinations only. Unvalidated link input is never rendered as href.
     return html`<style>${sharedBtnStyles.cssText}
       investigation-entry { display:block; min-width:0; margin-bottom:var(--space-lg); }
@@ -120,6 +192,9 @@ export class InvestigationEntry extends LitElement {
       investigation-entry table { width:100%; border-collapse:collapse; font-size:var(--text-sm); }
       investigation-entry td, investigation-entry th { text-align:left; padding:var(--space-sm); border-bottom:1px solid var(--border); overflow-wrap:anywhere; }
       investigation-entry .entry-table { overflow:auto; max-height:360px; }
+      investigation-entry .coverage-note { color:var(--muted); font-size:var(--text-sm); }
+      investigation-entry details { margin-top:var(--space-xs); }
+      investigation-entry pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:var(--text-xs); }
     </style><app-card><span slot="header">${this.investigationId ? '调查来源与授权事实' : '只读调查草案'}</span>
       ${!this.investigationId ? html`<p>本页仅核对授权事实，尚未进行模型分析。缺少模型不影响查看；审批、执行与恢复验证尚未开始。</p>` : nothing}
       ${this.loading ? html`<p role="status">正在读取原窗口内的事实…</p>` : nothing}
@@ -129,20 +204,33 @@ export class InvestigationEntry extends LitElement {
         <dt>来源事件</dt><dd>${c.sourceEventIds.join('、') || '资源 / 指标历史入口'}</dd>
         ${c.metric ? html`<dt>指标身份</dt><dd>${c.metric.id} · ${c.metric.semantic_version} · ${JSON.stringify(c.dimensions ?? {})}</dd>` : nothing}</dl>
         ${this.value!.facts.map(f => html`<section aria-label="授权事实"><h3>${f.resource.type}:${f.resource.id}</h3>
-          ${f.observations ? html`<p>正式观测共 ${f.total} 条，本页 ${f.observations.length} 条${f.has_more ? '，其余未展示（未扩大查询范围）' : ''}。</p>
-            ${this.rows(f.observations)}` : html`${f.metrics.map((m: any) => html`<h4>${m.definition.id} · ${m.definition.semantic_version}</h4><p>当前覆盖状态：${m.state}。历史质量以观测记录为准。</p>${m.series.map((s: any) => html`<p>维度：${JSON.stringify(s.dimensions)}</p>${this.rows(s.buckets)}`)}`)}
+          ${f.observations ? html`<p>窗口内正式观测共 ${f.total} 条，本页 ${f.observations.length} 条${f.has_more ? '，其余未展示（未扩大查询范围）' : ''}。</p>
+            ${this.rows(f.observations)}` : html`${f.metrics.map((m: any) => {
+              const allBuckets = (m.series ?? []).flatMap((s: any) => s.buckets ?? []);
+              const validCount = allBuckets.filter((b: any) => b.value && 'value' in b.value).length;
+              const missingCount = Math.max(0, allBuckets.length - validCount);
+              const coverageText = COVERAGE_STATE_LABELS[String(m.state ?? '')] ?? String(m.state ?? '未知');
+              return html`<h4>${m.definition.id} · ${m.definition.semantic_version}</h4>
+                <p><strong>窗口内历史观测：</strong>有效 ${validCount} 条，缺失 ${missingCount} 个时间桶（观察窗口 ${c.from} → ${c.to}）。</p>
+                <p class="coverage-note">当前模板配置覆盖：${coverageText}（仅表示当前配置具备采集能力，不代表历史窗口已有观测）。</p>
+                ${m.series.map((s: any) => html`<p class="coverage-note">维度：${Object.keys(s.dimensions ?? {}).length ? Object.entries(s.dimensions).map(([k, v]) => `${k}=${v}`).join('，') : '整体'}</p>${this.rows(s.buckets)}`)}`;
+            })}
             ${!f.metrics.some((m: any) => m.series.some((s: any) => s.buckets.some((b: any) => b.sources?.length))) ? html`<app-empty-state title="窗口内暂无正式观测" description="保留原范围；可返回来源补采集，不推断资源健康或恢复。"></app-empty-state>` : nothing}`}
         </section>`)}
       ` : nothing}
       <div class="entry-actions">
-        ${!this.denied ? html`<button class="btn btn-refresh" ?disabled=${this.loading || this.saving} @click=${this.load}>重试读取</button>` : nothing}
-        ${!this.investigationId && !this.denied ? html`<button class="btn-primary" ?disabled=${this.saving || !this.value && !this.unknown} @click=${this.save}>${this.saving ? '正在保存…' : this.unknown ? '核对原保存请求' : '保存调查草案'}</button>` : nothing}
+        ${this.oversizedContext ? html`<button class="btn-primary" type="button" @click=${() => this.shrinkOversizedWindow()}>缩短为窗口末尾 31 天继续</button>` : nothing}
+        ${!this.denied && !this.oversizedContext ? html`<button class="btn btn-refresh" ?disabled=${this.loading || this.saving} @click=${this.load}>重试读取</button>` : nothing}
+        ${!this.investigationId && !this.denied && !this.oversizedContext ? html`<button class="btn-primary" ?disabled=${this.saving || !this.value && !this.unknown} @click=${this.save}>${this.saving ? '正在保存…' : this.unknown ? '核对原保存请求' : '保存调查草案'}</button>` : nothing}
         ${returnTo ? html`<a class="btn" href=${returnTo}>返回来源</a>` : nothing}
       </div>
     </app-card>`;
   }
   private rows(rows: any[]) {
     if (!rows.length) return html`<app-empty-state title="窗口内暂无正式观测" description="保留查询范围与证据缺口。"></app-empty-state>`;
-    return html`<div class="entry-table" tabindex="0" aria-label="观测表，可滚动"><table><thead><tr><th>时间</th><th>值</th><th>单位</th><th>质量 / 来源</th></tr></thead><tbody>${rows.map(r => html`<tr><td>${r.observed_at ?? r.window?.from ?? r.from ?? r.start}</td><td>${r.value && 'value' in r.value ? r.value.value : '未知'}</td><td>${r.unit ?? ''}</td><td>${JSON.stringify(r.quality ?? r.status ?? 'unknown')} · ${(r.sources ?? []).map((s: any) => s.id).join('、') || '无来源'}</td></tr>`)}</tbody></table></div>`;
+    return html`<div class="entry-table" tabindex="0" aria-label="观测表，可滚动"><table><thead><tr><th>时间</th><th>值</th><th>单位</th><th>质量与来源</th></tr></thead><tbody>${rows.map(r => {
+      const sourceText = (r.sources ?? []).map((s: any) => s.id).join('、');
+      return html`<tr><td>${r.observed_at ?? r.window?.from ?? r.from ?? r.start}</td><td>${r.value && 'value' in r.value ? r.value.value : '缺失'}</td><td>${r.unit ?? ''}</td><td>${formatQualityText(r.quality ?? r.status)} · ${sourceText || '窗口内无正式样本'}<details><summary>技术详情</summary><pre>${JSON.stringify({ quality: r.quality ?? r.status ?? 'unknown', sources: r.sources ?? [] }, null, 2)}</pre></details></td></tr>`;
+    })}</tbody></table></div>`;
   }
 }

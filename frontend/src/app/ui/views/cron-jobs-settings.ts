@@ -131,6 +131,68 @@ function formatDateTime(isoStr: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+const DEFAULT_CRON_TIMEZONE = "Asia/Shanghai";
+const COMMON_CRON_TIMEZONES = [
+  "Asia/Shanghai",
+  "UTC",
+  "Asia/Tokyo",
+  "Asia/Singapore",
+  "Europe/London",
+  "America/New_York",
+  "America/Los_Angeles",
+];
+
+function effectiveTimezone(timezone?: string | null): string {
+  return typeof timezone === "string" && timezone.trim() ? timezone.trim() : DEFAULT_CRON_TIMEZONE;
+}
+
+function formatCronSummary(expr: string, timezone?: string | null): string {
+  const tz = effectiveTimezone(timezone);
+  const parts = expr.trim().split(/\s+/);
+  if (parts.length === 5) {
+    const [min, hour, dom, mon, dow] = parts;
+    const pad = (v: string) => v.padStart(2, "0");
+    if (/^\d+$/.test(min) && /^\d+$/.test(hour) && dom === "*" && mon === "*" && dow === "*") {
+      return `每天 ${pad(hour)}:${pad(min)} ${tz}`;
+    }
+    if (min === "0" && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
+      return `每小时整点 ${tz}`;
+    }
+    if (/^\*\/(\d+)$/.test(min) && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
+      return `每 ${min.slice(2)} 分钟 ${tz}`;
+    }
+    if (/^\d+$/.test(min) && /^\d+$/.test(hour) && dom === "*" && mon === "*" && /^[0-7]$/.test(dow)) {
+      const weekMap: Record<string, string> = { "0": "日", "1": "一", "2": "二", "3": "三", "4": "四", "5": "五", "6": "六", "7": "日" };
+      return `每周${weekMap[dow]} ${pad(hour)}:${pad(min)} ${tz}`;
+    }
+    if (/^\d+$/.test(min) && /^\d+$/.test(hour) && /^\d+$/.test(dom) && mon === "*" && dow === "*") {
+      return `每月 ${dom} 日 ${pad(hour)}:${pad(min)} ${tz}`;
+    }
+  }
+  return `${expr} · ${tz}`;
+}
+
+function formatAbsoluteTimeInTimezone(isoStr: string | null, timezone?: string | null): string {
+  if (!isoStr) return "";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return "";
+  const tz = effectiveTimezone(timezone);
+  try {
+    const formatted = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(d);
+    return `${formatted} ${tz}`;
+  } catch {
+    return `${formatDateTime(isoStr)} ${tz}`;
+  }
+}
+
 type BadgeVariant = "ok" | "danger" | "warn" | "muted";
 const STATUS_VARIANT: Record<string, BadgeVariant> = {
   queued: "muted", unknown: "warn", unconfirmed: "warn", cancelled: "warn", failed: "danger",
@@ -164,6 +226,7 @@ export class CronJobsSettings extends LitElement {
   @state() private formDescription = "";
   @state() private formTaskDescription = "";
   @state() private formCronExpr = "";
+  @state() private formTimezone = DEFAULT_CRON_TIMEZONE;
   @state() private formEnabled = true;
   @state() private formSaving = false;
   @state() private formError: string | null = null;
@@ -206,12 +269,18 @@ export class CronJobsSettings extends LitElement {
   private formGeneration = 0;
   private readonly permissionsChanged = () => {
     this.permissions = readCachedPermissions();
-    if (!this.canManage) this.closeFormDialog();
+    if (!this.canManage) {
+      this.closeFormDialog();
+      this.closeTriggerDialog();
+      this.closeDeleteConfirm();
+    }
     if (!hasSlidePermission(this.permissions, "cron:view")) this.closeLogViewer();
   };
   private readonly sessionExpired = () => {
     this.permissions = new Set<string>();
     this.closeFormDialog();
+    this.closeTriggerDialog();
+    this.closeDeleteConfirm();
     this.closeLogViewer();
   };
   private get canManage() { return hasSlidePermission(this.permissions, "cron:manage"); }
@@ -383,6 +452,7 @@ export class CronJobsSettings extends LitElement {
   }
 
   private async toggleJob(job: CronJobConfig) {
+    if (!this.canManage) return;
     const newEnabled = !job.enabled;
     const prevEnabled = job.enabled;
     job.enabled = newEnabled;
@@ -411,6 +481,7 @@ export class CronJobsSettings extends LitElement {
     this.formDescription = "";
     this.formTaskDescription = "";
     this.formCronExpr = "0 * * * *";
+    this.formTimezone = DEFAULT_CRON_TIMEZONE;
     this.formEnabled = true;
     this.formSaving = false;
     this.formError = null;
@@ -440,12 +511,14 @@ export class CronJobsSettings extends LitElement {
   }
 
   private openEditDialog(job: CronJobConfig) {
+    if (!this.canManage) return;
     this.formGeneration++;
     this.testRunning = false;
     this.formName = job.name;
     this.formDescription = job.description || "";
     this.formTaskDescription = job.task_description;
     this.formCronExpr = job.cron_expr;
+    this.formTimezone = effectiveTimezone(job.timezone);
     this.formEnabled = job.enabled;
     this.formSaving = false;
     this.formError = null;
@@ -539,6 +612,7 @@ export class CronJobsSettings extends LitElement {
         name: this.formName,
         description: this.formDescription,
         cron_expr: this.formCronExpr,
+        timezone: effectiveTimezone(this.formTimezone),
         enabled: this.formEnabled,
       };
       if (this.formTaskType === "agent") {
@@ -568,6 +642,7 @@ export class CronJobsSettings extends LitElement {
   private onDescInput(e: Event) { this.formDescription = (e.target as HTMLInputElement).value; }
   private onTaskDescInput(e: Event) { this.formTaskDescription = (e.target as HTMLInputElement).value; }
   private onCronExprInput(e: Event) { this.formCronExpr = (e.target as HTMLInputElement).value; }
+  private onTimezoneChange(e: Event) { this.formTimezone = (e.target as HTMLSelectElement).value || DEFAULT_CRON_TIMEZONE; }
 
   private onTaskTypeChange(e: Event) {
     this.formTaskType = (e.target as HTMLSelectElement).value as "agent" | "script";
@@ -597,26 +672,16 @@ export class CronJobsSettings extends LitElement {
     if (!this.scriptEditorContent.trim()) { this.testResult = "请先编写 SQL 脚本内容"; return; }
     if (!this.canManage || this.testRunning || this.formSaving) return;
     const generation = this.formGeneration;
-    const scriptId = this.formScriptId;
     const content = this.scriptEditorContent;
-    const targetDbType = this.scriptEditorDbType || "mysql";
     const target = { instance_id: this.formTargetInstanceId, database: this.formTargetDatabase || null };
     this.testRunning = true;
     this.testResult = "执行中...";
     try {
-      if (scriptId) {
-        const updateRes = await authFetch(`/api/cron/scripts/${scriptId}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content, target_db_type: targetDbType }),
-        });
-        if (!updateRes.ok) throw new Error((await updateRes.json().catch(() => ({}))).error || "更新脚本失败");
-        if (generation !== this.formGeneration) return;
-      }
-      const res = await authFetch(scriptId ? `/api/cron/scripts/${scriptId}/test` : "/api/cron/scripts/test", {
+      // Always use the draft test endpoint so testing edits never mutates the saved script.
+      const res = await authFetch("/api/cron/scripts/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(scriptId ? target : { ...target, content }),
+        body: JSON.stringify({ ...target, content }),
       });
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "测试执行失败");
       const data = await res.json();
@@ -628,11 +693,14 @@ export class CronJobsSettings extends LitElement {
     }
   }
 
-  private confirmDelete(job: CronJobConfig) { this.deleteConfirmJob = job; this.deleteConfirmOpen = true; }
+  private confirmDelete(job: CronJobConfig) {
+    if (!this.canManage) return;
+    this.deleteConfirmJob = job; this.deleteConfirmOpen = true;
+  }
   private closeDeleteConfirm() { this.deleteConfirmOpen = false; this.deleteConfirmJob = null; this.deleteDeleting = false; }
 
   private async executeDelete() {
-    if (!this.deleteConfirmJob) return;
+    if (!this.canManage || !this.deleteConfirmJob) return;
     this.deleteDeleting = true;
     try {
       const res = await authFetch(`/api/cron/jobs/${this.deleteConfirmJob.id}`, { method: "DELETE" });
@@ -647,6 +715,7 @@ export class CronJobsSettings extends LitElement {
   }
 
   private openTriggerDialog(job: CronJobConfig) {
+    if (!this.canManage) return;
     this.triggerDialogOpen = true; this.triggerJobId = job.id; this.triggerJobName = job.name;
     this.triggerError = null; this.triggerRunning = false;
   }
@@ -657,14 +726,14 @@ export class CronJobsSettings extends LitElement {
   }
 
   private async confirmTrigger() {
-    if (this.triggerJobId === null) return;
+    if (!this.canManage || this.triggerJobId === null) return;
     const jobId = this.triggerJobId;
     this.triggerRunning = true; this.triggerError = null;
     try {
       await this.runTracker.trigger(jobId);
       if (!this.isConnected) return;
       this.closeTriggerDialog();
-      showToast("已触发执行");
+      showToast("已触发执行，可在「执行记录」中查看最新运行结果");
     } catch (e: any) {
       if (!this.isConnected) return;
       this.triggerError = e.message || "触发失败";
@@ -942,10 +1011,12 @@ export class CronJobsSettings extends LitElement {
                     ` : nothing}
                   </td>
                   <td class="cell-expr">
+                    <div class="cron-schedule-summary" style="font-size:12px;color:var(--text);">${formatCronSummary(job.cron_expr, job.timezone)}</div>
                     <span class="cron-text" title=${job.task_description ? job.task_description : ""}>${job.cron_expr}</span>
                   </td>
                   <td class="cell-next">
-                    <span class="relative-time">${job.enabled ? formatRelativeTime(job.next_run_at) : '—'}</span>
+                    <div class="relative-time">${job.enabled ? formatRelativeTime(job.next_run_at) : '—'}</div>
+                    ${job.enabled && job.next_run_at ? html`<div class="absolute-time" style="font-size:11px;color:var(--muted);white-space:nowrap;">${formatAbsoluteTimeInTimezone(job.next_run_at, job.timezone)}</div>` : nothing}
                   </td>
                   <td class="cell-last">
                     <span class="relative-time">${formatRelativeTime(job.last_run_at)}</span>
@@ -956,14 +1027,17 @@ export class CronJobsSettings extends LitElement {
                   </td>
                   <td class="cell-actions">
                     <div class="row-actions">
-                      <app-toggle compact aria-label=${`启用任务：${job.name}`} .checked=${job.enabled} @change=${() => this.toggleJob(job)} title=${job.enabled ? "已启用" : "已停用"}></app-toggle>
-                      <button class="btn-ghost" @click=${() => this.openTriggerDialog(job)}>执行</button>
-                      <button class="btn-icon" title="编辑" @click=${() => this.openEditDialog(job)}>
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-                      </button>
-                      <button class="btn-icon btn-danger-outline" title="删除" @click=${() => this.confirmDelete(job)}>
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-                      </button>
+                      <app-toggle compact aria-label=${`启用任务：${job.name}`} .checked=${job.enabled} ?disabled=${!this.canManage} @change=${() => this.toggleJob(job)} title=${job.enabled ? "已启用" : "已停用"}></app-toggle>
+                      <button class="btn-ghost" @click=${() => this.openLogViewer(job)}>执行记录</button>
+                      ${this.canManage ? html`
+                        <button class="btn-ghost" @click=${() => this.openTriggerDialog(job)}>执行</button>
+                        <button class="btn-icon" title="编辑" aria-label=${`编辑任务：${job.name}`} @click=${() => this.openEditDialog(job)}>
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                        </button>
+                        <button class="btn-icon btn-danger-outline" title="删除" aria-label=${`删除任务：${job.name}`} @click=${() => this.confirmDelete(job)}>
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                        </button>
+                      ` : nothing}
                     </div>
                   </td>
                 </tr>
@@ -1084,6 +1158,7 @@ export class CronJobsSettings extends LitElement {
           <div class="form-group">
             <label class="form-label">Cron 表达式</label>
             <input aria-label="Cron 表达式" class="form-input form-mono" .value=${this.formCronExpr} @input=${this.onCronExprInput} placeholder="0 9 * * *" />
+            <div class="form-hint">调度预览：${formatCronSummary(this.formCronExpr || "0 * * * *", this.formTimezone)}</div>
             <div class="cron-presets">
               ${CRON_PRESETS.map(p => html`
                 <button class="cron-preset-chip ${this.formCronExpr === p.value ? 'active' : ''}" @click=${() => { this.formCronExpr = p.value; this.requestUpdate(); }}>
@@ -1091,6 +1166,15 @@ export class CronJobsSettings extends LitElement {
                 </button>
               `)}
             </div>
+          </div>
+          <div class="form-group">
+            <label class="form-label">调度时区</label>
+            <select aria-label="调度时区" class="form-input" .value=${effectiveTimezone(this.formTimezone)} @change=${this.onTimezoneChange}>
+              ${Array.from(new Set([...COMMON_CRON_TIMEZONES, effectiveTimezone(this.formTimezone)])).map((tz) => html`
+                <option value=${tz} .selected=${effectiveTimezone(this.formTimezone) === tz}>${tz}</option>
+              `)}
+            </select>
+            <div class="form-hint">Cron 表达式按所选时区解释并计算下次执行时间</div>
           </div>
           <div class="form-group">
             <app-toggle .checked=${this.formEnabled} @change=${(e: CustomEvent) => { this.formEnabled = e.detail; }}>启用</app-toggle>

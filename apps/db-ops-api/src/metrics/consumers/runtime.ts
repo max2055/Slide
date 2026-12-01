@@ -29,7 +29,7 @@ export const consumerStore: ConsumerStore = {
   async attempts(ref) {
     const [rows] = await pool().execute<RowDataPacket[]>(`
       (SELECT payload FROM metric_attempts
-        WHERE JSON_UNQUOTE(JSON_EXTRACT(payload, '$.binding_id')) = ? ORDER BY stored_at DESC LIMIT 100)
+        WHERE binding_id = ? ORDER BY stored_at DESC LIMIT 100)
       UNION ALL
       (SELECT a.payload FROM metric_attempts a JOIN (
         SELECT DISTINCT i.attempt_id FROM metric_policy_bindings b

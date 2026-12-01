@@ -4,10 +4,12 @@ import type { Ref } from "../policy/model.js";
 import { configurationInventory } from "./inventory.js";
 import type { PackagePin } from "../../contracts/metrics/templates.js";
 
+import type { Resource } from "../../contracts/metrics/index.js";
+
 /** Resource manager only (enforced before this reader). SQL/credentials never enter this response. */
-export async function legacyConfigurationMigration(pool: Pool, ref: Ref, currentPackage?: PackagePin) {
+export async function legacyConfigurationMigration(pool: Pool, ref: Ref, currentPackage?: PackagePin, existingInventory?: Resource) {
   if (ref.type !== "instance") return [];
-  const inventory = await configurationInventory(ref),
+  const inventory = existingInventory ?? await configurationInventory(ref),
     engine = String(inventory.attributes["db.engine"]?.value ?? "");
   const [definitions] = await pool.execute<
     RowDataPacket[]

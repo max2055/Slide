@@ -233,33 +233,31 @@ it('a draft template cannot be selected', async () => {
   const element = await mount();
   element.toggleTemplate(element.templates[1], true);
   expect(element.selected).toHaveLength(1); // the binding pin survives, the draft is refused
-  expect(element.error).toContain('没有已发布版本');
+  expect(element.error).toContain('尚未配置可用监控项');
 });
 
-it('MAX245 a template with a working draft can still select its immutable published versions', async () => {
+it('MAX245 a template with a working draft can still be selected without version dropdowns', async () => {
   authFetch.mockImplementation(routes());
   const element=await mount();
   element.templates=element.templates.map((t:any)=>t.template_id==='tpl-mysql'?{...t,status:'draft'}:t);
   await element.updateComplete;
   expect(element.shadowRoot.querySelector('[aria-label="选择模板 MySQL 基础监控"]').disabled).toBe(false);
-  expect(element.shadowRoot.querySelector('[aria-label="模板版本 MySQL 基础监控"] option[value="2"]').disabled).toBe(false);
+  expect(element.shadowRoot.querySelector('[aria-label="模板版本 MySQL 基础监控"]')).toBeNull();
 });
 
-it('selecting a published version directly adds one pin and sends that exact version to preview', async () => {
+it('selecting a template binds its current effective definition without exposing manual version selectors', async () => {
   authFetch.mockImplementation(routes({
     '/template-bindings/instance/1': () => ({ ok: true, json: async () => binding({
       source: 'unbound', revision: null, template_pins: [], pending: null, application: null, effective: null }) }),
   }));
   const element = await mount();
-  const version = element.shadowRoot.querySelector('[aria-label="模板版本 MySQL 基础监控"]') as HTMLSelectElement;
-  version.value = '1';
-  version.dispatchEvent(new Event('change'));
+  expect(element.shadowRoot.querySelector('[aria-label="模板版本 MySQL 基础监控"]')).toBeNull();
+  const checkbox = element.shadowRoot.querySelector('[aria-label="选择模板 MySQL 基础监控"]') as HTMLInputElement;
+  checkbox.checked = true;
+  checkbox.dispatchEvent(new Event('change'));
   await element.updateComplete;
-  expect(element.shadowRoot.querySelector('[aria-label="选择模板 MySQL 基础监控"]').checked).toBe(true);
-  expect(element.selected).toEqual([{ template_id: 'tpl-mysql', version: 1, content_hash: hash('a') }]);
-  expect(authFetch.mock.calls.some(([url]) => url.endsWith('/templates/tpl-mysql/versions/1'))).toBe(true);
-  version.value = '2';
-  version.dispatchEvent(new Event('change'));
+  expect(element.selected).toEqual([{ template_id: 'tpl-mysql', version: 2, content_hash: hash('b') }]);
+  expect(authFetch.mock.calls.some(([url]) => url.endsWith('/templates/tpl-mysql/versions/2'))).toBe(true);
   await element.previewFlow();
   expect(jsonOf('/preview')?.template_pins).toEqual([{ template_id: 'tpl-mysql', version: 2, content_hash: hash('b') }]);
 });
@@ -429,32 +427,6 @@ it('published, pending, applied, first sample and formal collection stay separat
   expect(text).toContain('尚未收到正式首样本');
 });
 
-it('never repins implicitly, and an explicit compatible upgrade moves only this pin', async () => {
-  const nextPin = { template_id: 'tpl-mysql', version: 3, content_hash: hash('e') };
-  authFetch.mockImplementation(routes({
-    '/preview': () => ({ ok: true, json: async () => ({ ...preview(), executable: false }) }),
-    '/repin': () => ({ ok: true, json: async () => ({ unchanged: false, template_id: 'tpl-mysql', from_version: 2, to_version: 3,
-      content_hash: hash('e'), changes: [{ item_id: 'uptime',
-        from: { version: 1, release: 'mysql-basic@1.0.0', implementation_id: 'builtin:mysql.status.v1' },
-        to: { version: 2, release: 'mysql-basic@2.0.0', implementation_id: 'builtin:mysql.status.v2' },
-        reason: 'target_version_incompatible' }], pin: nextPin }) }),
-  }));
-  const element = await mount();
-  await element.previewFlow();
-  expect(element.preview.executable).toBe(false);
-  // Nothing published a version as a side effect of checking.
-  expect(authFetch.mock.calls.some((entry: unknown[]) => String(entry[0]).endsWith('/repin'))).toBe(false);
-  element.openRepin(element.templates[0]);
-  expect(element.repinTarget).toEqual({ template_id: 'tpl-mysql', name: 'MySQL 基础监控' });
-  await element.runRepin();
-  const call = authFetch.mock.calls.find((entry: unknown[]) => String(entry[0]).endsWith('/repin'))!;
-  expect(String(call[0])).toContain('/templates/tpl-mysql/repin');
-  expect(JSON.parse(String((call[1] as RequestInit).body))).toEqual({ resource: { type: 'instance', id: 1 } });
-  expect(element.selected).toEqual([nextPin]);
-  expect(element.repinResult).toMatchObject({ from_version: 2, to_version: 3 });
-  expect(element.preview).toBeNull(); // the new version must be checked again
-});
-
 it('a read-only user cannot select or write', async () => {
   authFetch.mockImplementation(routes());
   authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
@@ -519,39 +491,6 @@ it('a plain reload keeps the stored override set instead of clearing it', async 
   await element.previewFlow();
   const previews = authFetch.mock.calls.filter((entry: unknown[]) => String(entry[0]).endsWith('/preview'));
   expect(JSON.parse(String((previews.at(-1)![1] as RequestInit).body)).overrides).toEqual(configuration.overrides);
-});
-
-it('a delayed re-pin answer never lands on the resource the user switched to', async () => {
-  let release: (() => void) | null = null;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const nextPin = { template_id: 'tpl-mysql', version: 3, content_hash: hash('e') };
-  authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
-    if (url.endsWith('/repin')) {
-      await gate;
-      return { ok: true, json: async () => ({ unchanged: false, template_id: 'tpl-mysql', from_version: 2, to_version: 3,
-        content_hash: hash('e'), changes: [], pin: nextPin }) };
-    }
-    return routes({
-      '/preview': () => ({ ok: true, json: async () => ({ ...preview(), executable: false }) }),
-      '/template-bindings/instance/2': () => ({ ok: true, json: async () => binding({ revision: 7,
-        template_pins: [{ template_id: 'tpl-mysql', version: 1, content_hash: hash('a') }], configuration: { overrides: {}, group_id: null } }) }),
-    })(url, init);
-  });
-  const element = await mount();
-  await element.previewFlow();
-  element.openRepin(element.templates[0]);
-  const pending = element.runRepin();
-  // The operator switches to instance 2 while the publication is still in flight.
-  element.resourceId = 2;
-  for (let i = 0; i < 40 && element.binding?.revision !== 7; i++) await settle();
-  expect(element.selected.map((pin: { version: number }) => pin.version)).toEqual([1]);
-  release!();
-  await pending;
-  for (let i = 0; i < 20; i++) await settle();
-  // The late publication answer belongs to instance 1: it changes nothing here.
-  expect(element.selected.map((pin: { version: number }) => pin.version)).toEqual([1]);
-  expect(element.repinResult).toBeNull();
-  expect(element.repinTarget).toBeNull();
 });
 
 /* --- R2 counterexamples: storage loss and late preview -------------------- */
@@ -1009,4 +948,47 @@ it('MAX238 labels a stopped binding separately from the previous collection gene
   expect(text).toContain('采集已停用');
   expect(text).toContain('历史正式采集');
   expect(text).toContain('不代表当前配置等待应用或产生了新样本');
+});
+
+it('distinguishes matched, unrecognized, and other resource templates and orders matched first when showing all', async () => {
+  const allTemplates = {
+    templates: [
+      { template_id: 'tpl-oracle', name: 'Oracle 11g by ODBC', status: 'active', current_published_version: 1, resource_types: ['instance'], versions: [{ version: 1, content_hash: `sha256:${'1'.repeat(64)}`, status: 'published' }] },
+      { template_id: 'tpl-unknown', name: 'Custom Draftless', status: 'active', current_published_version: 1, resource_types: [], versions: [{ version: 1, content_hash: `sha256:${'2'.repeat(64)}`, status: 'published' }] },
+      { template_id: 'tpl-linux', name: 'Linux by Zabbix agent', status: 'active', current_published_version: 1, resource_types: ['server'], versions: [{ version: 1, content_hash: `sha256:${'3'.repeat(64)}`, status: 'published' }] },
+    ],
+    next_cursor: null,
+  };
+  authFetch.mockImplementation(routes({
+    '/template-bindings/server/1': () => ({ ok: true, json: async () => binding({ template_pins: [] }) }),
+    '/config/resources/server/1/status': () => ({ ok: true, json: async () => collectionStatus('unbound') }),
+    '/config/resources/server/1/recommendations': () => ({ ok: true, json: async () => ({ resource: { type: 'server', id: 1 }, evaluated_at: '2026-10-29T12:00:00.000Z', packages: [] }) }),
+    '/metrics/templates?': (url: string) => ({
+      ok: true,
+      json: async () => url.includes('resource_type=server')
+        ? { templates: [allTemplates.templates[2]], next_cursor: null }
+        : allTemplates,
+    }),
+  }));
+  const element = document.createElement('native-template-configuration') as any;
+  element.resourceType = 'server';
+  element.resourceId = 1;
+  document.body.append(element);
+  for (let i = 0; i < 40 && !element.loaded; i++) await settle();
+  await element.updateComplete;
+  const rowsBefore = [...element.shadowRoot.querySelectorAll('.template-row strong')].map((el: any) => el.textContent);
+  expect(rowsBefore).toEqual(['Linux by Zabbix agent']);
+
+  const toggle = element.shadowRoot.querySelector('input[aria-label="显示全部授权模板"]') as HTMLInputElement;
+  toggle.checked = true;
+  toggle.dispatchEvent(new Event('change'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await element.updateComplete;
+
+  const rowsAfter = [...element.shadowRoot.querySelectorAll('.template-row strong')].map((el: any) => el.textContent);
+  expect(rowsAfter).toEqual(['Linux by Zabbix agent', 'Custom Draftless', 'Oracle 11g by ODBC']);
+  const text = element.shadowRoot.textContent;
+  expect(text).toContain('适配当前类型');
+  expect(text).toContain('类型未识别');
+  expect(text).toContain('其他资源：数据库');
 });

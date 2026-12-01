@@ -64,6 +64,9 @@ it.each([
   expect(root.textContent).toContain("问题条件转假且满足独立恢复条件");
   expect(root.textContent).toContain("停止评估：没有有效指标提供者");
   expect(root.textContent).toContain("资源现时健康");
+  expect(root.textContent).toContain("告警确认状态");
+  expect(root.textContent).toContain("已确认");
+  expect(root.textContent).not.toContain("未知 · 告警确认");
   expect(root.querySelector("template-event-close")).toBeNull();
   expect([...root.querySelectorAll("button")].find((b: any) => b.textContent.includes("确认处理"))!.disabled).toBe(true);
 });

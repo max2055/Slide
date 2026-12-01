@@ -52,6 +52,7 @@ export const TemplateCatalogSchema = z.looseObject({
   templates: z.array(z.looseObject({
     template_id: TemplateIdSchema, name: z.string(), status: z.string(),
     current_published_version: z.number().int().positive().nullable(),
+    resource_types: z.array(ResourceTypeSchema).optional(),
     versions: z.array(z.strictObject({
       version: VersionNumberSchema, content_hash: HashIdSchema, status: TemplateVersionStatusSchema,
     })),

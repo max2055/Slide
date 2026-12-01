@@ -413,13 +413,16 @@ export class HealthScoreTab extends LitElement {
     const [checks, instance, overview, collection] = await Promise.allSettled([
       this.read<HealthChecksResponse>(`${path}/health-checks`, current),
       this.read<unknown>(path, current),
-      this.read<{ items: OverviewItem[] }>('/api/resources/overview', current, false),
+      this.read<{ item?: OverviewItem; items?: OverviewItem[] }>(`/api/resources/instance/${id}/overview`, current, false),
       this.read<{ effective_enabled?: { enabled?: boolean } }>(`/api/metrics/config/resources/instance/${id}/status`, current, false),
     ] as const);
     if (!current()) return;
     const validChecks = checks.status === 'fulfilled' && Array.isArray(checks.value?.checks);
     const validInstance = instance.status === 'fulfilled' && isHealthScoreInstance(instance.value);
-    const validOverview = overview.status === 'fulfilled' && Array.isArray(overview.value?.items);
+    const overviewItem = overview.status === 'fulfilled'
+      ? (overview.value?.item ?? (Array.isArray(overview.value?.items) ? overview.value.items.find(item => item?.resource?.type === 'instance' && item.resource.id === id) : undefined))
+      : undefined;
+    const validOverview = overview.status === 'fulfilled' && (Boolean(overview.value?.item) || Array.isArray(overview.value?.items));
     const enabled = collection.status === 'fulfilled' ? collection.value?.effective_enabled?.enabled : undefined;
 
     this.checksRead = validChecks;
@@ -428,7 +431,7 @@ export class HealthScoreTab extends LitElement {
     this.latestChecksStatus = validChecks ? checks.value.status : 'unknown';
     this.instanceState = validInstance ? instance.value as HealthScoreInstance : null;
     this.healthStatus = this.instanceState?.health_status ?? 'unknown';
-    this.overview = validOverview ? overview.value.items.find(item => item?.resource?.type === 'instance' && item.resource.id === id) ?? null : null;
+    this.overview = validOverview ? overviewItem ?? null : null;
     this.collectionEnabled = typeof enabled === 'boolean' ? enabled : null;
     if (!validChecks || !validInstance || !validOverview || this.collectionEnabled === null) {
       this.evidenceError = '当前评分证据读取失败或无权查看';

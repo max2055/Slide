@@ -1,4 +1,4 @@
-import { LitElement, html, css, type TemplateResult } from 'lit';
+import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
 import { property } from 'lit/decorators.js';
 
 export class StatCard extends LitElement {
@@ -13,24 +13,24 @@ export class StatCard extends LitElement {
     }
 
     .stat-card {
-      display: grid;
-      gap: var(--space-xs);
-      padding: var(--space-md) var(--space-lg);
+      box-sizing: border-box;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 15px 18px;
       border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
+      border-radius: var(--radius-md);
       background: var(--card);
+      box-shadow: var(--shadow-sm);
       text-align: left;
-      transition: border-color var(--duration-normal) var(--ease-out),
-                  box-shadow var(--duration-normal) var(--ease-out),
-                  transform var(--duration-fast) var(--ease-out);
-      animation: rise 0.25s var(--ease-out) backwards;
+      transition: border-color var(--duration-normal, 140ms) var(--ease-out, ease),
+                  box-shadow var(--duration-normal, 140ms) var(--ease-out, ease);
       position: relative;
     }
 
     .stat-card:hover {
       border-color: var(--border-strong);
-      box-shadow: var(--shadow-sm);
-      transform: translateY(-1px);
+      box-shadow: var(--shadow-md);
     }
 
     .stat-card:focus-visible {
@@ -38,20 +38,39 @@ export class StatCard extends LitElement {
       box-shadow: var(--focus-ring);
     }
 
-    .stat-card__label {
-      font-size: var(--text-xs);
-      font-weight: 600;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
+    .stat-card__top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
     }
 
+    .stat-card__label {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--muted-strong);
+      line-height: 1.3;
+    }
+
+    .stat-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
+    .stat-dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-subtle); }
+    .stat-dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-subtle); }
+    .stat-dot.danger { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-subtle); }
+    .stat-dot.info { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-subtle); }
+    .stat-dot.muted { background: var(--muted); box-shadow: 0 0 0 3px var(--bg-muted); }
+
     .stat-card__value {
-      font-size: var(--text-2xl);
+      font-size: 26px;
       font-weight: 700;
-      letter-spacing: -0.03em;
+      letter-spacing: -0.025em;
       line-height: 1.15;
       color: var(--text-strong);
+      font-variant-numeric: tabular-nums;
     }
 
     .stat-card__hint {
@@ -60,8 +79,9 @@ export class StatCard extends LitElement {
       line-height: 1.35;
       display: flex;
       flex-wrap: wrap;
-      gap: var(--space-md);
+      gap: var(--space-sm);
       min-height: 1.35em;
+      font-variant-numeric: tabular-nums;
     }
 
     .stat-card__hint span {
@@ -71,49 +91,6 @@ export class StatCard extends LitElement {
     }
 
     .stat-card__hint .danger { color: var(--danger); }
-
-    .dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      display: inline-block;
-    }
-
-    .dot.ok { background: var(--ok); }
-    .dot.warn { background: var(--warn); }
-    .dot.danger { background: var(--danger); }
-
-    /* Variant indicator dot (left border style) */
-    .stat-card.variant-ok {
-      border-left: 3px solid var(--ok);
-    }
-
-    .stat-card.variant-warn {
-      border-left: 3px solid var(--warn);
-    }
-
-    .stat-card.variant-danger {
-      border-left: 3px solid var(--danger);
-    }
-
-    .stat-card.variant-info {
-      border-left: 3px solid var(--info);
-    }
-
-    .stat-card.variant-muted {
-      border-left: 3px solid var(--muted);
-    }
-
-    @keyframes rise {
-      from {
-        opacity: 0;
-        transform: translateY(8px);
-      }
-      to {
-        opacity: 1;
-        transform: translateY(0);
-      }
-    }
 
     @media (max-width: 640px) {
       .stat-card {
@@ -129,7 +106,10 @@ export class StatCard extends LitElement {
     const variantClass = this.variant ? `variant-${this.variant}` : '';
     return html`
       <div class="stat-card ${variantClass}" part="root">
-        <span class="stat-card__label" part="label">${this.label}</span>
+        <div class="stat-card__top">
+          <span class="stat-card__label" part="label">${this.label}</span>
+          ${this.variant ? html`<span class="stat-dot ${this.variant}" aria-hidden="true"></span>` : nothing}
+        </div>
         <span class="stat-card__value" part="value">${this.value}</span>
         <span class="stat-card__hint" part="hint">${this.hint}</span>
       </div>`;

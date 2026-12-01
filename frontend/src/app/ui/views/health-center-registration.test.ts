@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 describe('health center registration', () => {
   it('loads the custom element from the application entrypoint', () => {
     const appRender = readFileSync(resolve(import.meta.dirname, '../app-render.ts'), 'utf8');
-    expect(appRender).toContain('import "./views/health-center.ts";');
+    expect(appRender).toContain('import("./views/health-center.ts")');
   });
 
   it('renders health as a top-level page and removes it from settings', () => {

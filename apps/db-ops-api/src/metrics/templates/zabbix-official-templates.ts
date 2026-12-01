@@ -64,6 +64,22 @@ export const OFFICIAL_SOURCES: readonly OfficialSource[] = Object.freeze([
     template_uuid: 'ad4c3dad4b7b492685d1fd3bd3a664f9',
     template_name: 'Huawei VRP by SNMP',
   },
+  {
+    category: 'database',
+    packageRoot: 'database',
+    path: 'templates/db/oracle_odbc/template_db_oracle_odbc.yaml',
+    url: `${ZABBIX_REFERENCE.repository}/blob/${ZABBIX_REFERENCE.commit}/templates/db/oracle_odbc/template_db_oracle_odbc.yaml`,
+    template_uuid: '00ade9277d7c41e8b57d638b22d54372',
+    template_name: 'Oracle 11g by ODBC',
+  },
+  {
+    category: 'database',
+    packageRoot: 'database',
+    path: 'templates/db/postgresql_odbc/template_db_postgresql_odbc.yaml',
+    url: `${ZABBIX_REFERENCE.repository}/blob/${ZABBIX_REFERENCE.commit}/templates/db/postgresql_odbc/template_db_postgresql_odbc.yaml`,
+    template_uuid: 'e0a7c3e725c445228b03116dc6114fe9',
+    template_name: 'PostgreSQL 16 by ODBC',
+  },
 ]);
 
 // ---------------------------------------------------------------- upstream shape
@@ -147,6 +163,144 @@ const RULES: Readonly<Record<OfficialCategory, readonly Rule[]>> = Object.freeze
       metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' },
       package: { id: 'mysql-basic', version: '1.0.0' },
       note: 'derived from SHOW GLOBAL STATUS Uptime, the same read-only status source as builtin:mysql.status.v1',
+    },
+    {
+      kind: 'item', key: 'oracle.uptime',
+      metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' },
+      package: { id: 'oracle-diagnostics', version: '1.2.0' },
+      note: 'derived from V$INSTANCE floor((SYSDATE - startup_time)*86400), the same read-only source as builtin:database.oracle.uptime_11_2.v1',
+    },
+    {
+      kind: 'item', key: 'oracle.session_count',
+      metric: { id: 'oracle.sessions.count', semantic_version: '1.0.0' },
+      package: { id: 'oracle-representative', version: '1.4.0' },
+      note: 'derived from SELECT COUNT(*) FROM V$SESSION, identical to builtin:database.oracle.connections_11_2.v1',
+    },
+    {
+      kind: 'item', key: 'oracle.processes_limit',
+      metric: { id: 'oracle.processes.limit', semantic_version: '1.0.0' },
+      package: { id: 'oracle-representative', version: '1.4.0' },
+      note: 'derived from Oracle processes parameter, identical to builtin:database.oracle.limit_11_2.v1',
+    },
+    {
+      kind: 'item', key: 'oracle.session_limit',
+      metric: { id: 'oracle.sessions.limit', semantic_version: '1.0.0' },
+      package: { id: 'oracle-diagnostics', version: '1.2.0' },
+      note: 'derived from Oracle sessions parameter in V$PARAMETER, identical to builtin:database.oracle.sessions_limit_11_2.v1',
+    },
+    {
+      kind: 'item', key: 'oracle.processes_count',
+      metric: { id: 'oracle.processes.count', semantic_version: '1.0.0' },
+      package: { id: 'oracle-diagnostics', version: '1.2.0' },
+      note: 'derived from SELECT COUNT(*) FROM V$PROCESS, identical to builtin:database.oracle.processes_count_11_2.v1',
+    },
+    {
+      kind: 'item', key: 'oracle.db_files_count',
+      metric: { id: 'oracle.datafiles.count', semantic_version: '1.0.0' },
+      package: { id: 'oracle-diagnostics', version: '1.2.0' },
+      note: 'derived from SELECT COUNT(*) FROM V$DATAFILE, identical to builtin:database.oracle.datafiles_count_11_2.v1',
+    },
+    {
+      kind: 'item', key: 'oracle.db_files_limit',
+      metric: { id: 'oracle.datafiles.limit', semantic_version: '1.0.0' },
+      package: { id: 'oracle-diagnostics', version: '1.2.0' },
+      note: 'derived from Oracle db_files parameter in V$PARAMETER, identical to builtin:database.oracle.datafiles_limit_11_2.v1',
+    },
+    {
+      kind: 'item', key: 'oracle.redo_logs_available',
+      metric: { id: 'oracle.redo_logs.available', semantic_version: '1.0.0' },
+      package: { id: 'oracle-diagnostics', version: '1.2.0' },
+      note: "derived from V$LOG where status IN ('INACTIVE', 'UNUSED'), identical to builtin:database.oracle.redo_logs_available_11_2.v1",
+    },
+    {
+      kind: 'item', key: 'oracle.total_pga_allocated',
+      metric: { id: 'oracle.pga.allocated_bytes', semantic_version: '1.0.0' },
+      package: { id: 'oracle-diagnostics', version: '1.2.0' },
+      note: "derived from V$PGASTAT 'total PGA allocated' bytes, identical to builtin:database.oracle.pga_bytes_11_2.v1",
+    },
+    {
+      kind: 'item', key: 'oracle.total_pga_used',
+      metric: { id: 'oracle.pga.inuse_bytes', semantic_version: '1.0.0' },
+      package: { id: 'oracle-diagnostics', version: '1.2.0' },
+      note: "derived from V$PGASTAT 'total PGA inuse' bytes, identical to builtin:database.oracle.pga_inuse_bytes_11_2.v1",
+    },
+    {
+      kind: 'item', key: 'oracle.pga_target',
+      metric: { id: 'oracle.pga.target_bytes', semantic_version: '1.0.0' },
+      package: { id: 'oracle-diagnostics', version: '1.2.0' },
+      note: "derived from V$PGASTAT 'aggregate PGA target parameter' bytes, identical to builtin:database.oracle.pga_target_bytes_11_2.v1",
+    },
+    {
+      kind: 'item', key: 'db.odbc.select[pgsql.uptime,,"Database={$PG.DATABASE};{$PG.CONNSTRING.ODBC}"]',
+      metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' },
+      package: { id: 'postgresql-diagnostics', version: '1.2.0' },
+      note: 'derived from date_part(epoch, now() - pg_postmaster_start_time()), identical to builtin:database.postgresql.uptime_16_16.v1',
+    },
+    {
+      kind: 'prototype', key: 'db.odbc.select[pgsql.db.size,,"Database={#DBNAME};{$PG.CONNSTRING.ODBC}"]',
+      metric: { id: 'postgresql.database.disk_bytes', semantic_version: '1.0.0' },
+      package: { id: 'postgresql-diagnostics', version: '1.2.0' },
+      note: 'derived from pg_database_size(current_database()), identical to builtin:database.postgresql.size_16_16.v1',
+    },
+    {
+      kind: 'item', key: 'pgsql.connections.sum.total',
+      metric: { id: 'postgresql.connections.client_total', semantic_version: '1.0.0' },
+      package: { id: 'postgresql-diagnostics', version: '1.2.0' },
+      note: 'derived from pg_stat_activity WHERE datid IS NOT NULL AND state IS NOT NULL, identical to builtin:database.postgresql.connections_summary_16_16.v1',
+    },
+    {
+      kind: 'item', key: 'pgsql.connections.sum.active',
+      metric: { id: 'postgresql.connections.active', semantic_version: '1.0.0' },
+      package: { id: 'postgresql-diagnostics', version: '1.2.0' },
+      note: "derived from pg_stat_activity state='active', identical to builtin:database.postgresql.connections_summary_16_16.v1",
+    },
+    {
+      kind: 'item', key: 'pgsql.connections.sum.idle',
+      metric: { id: 'postgresql.connections.idle', semantic_version: '1.0.0' },
+      package: { id: 'postgresql-diagnostics', version: '1.2.0' },
+      note: "derived from pg_stat_activity state='idle', identical to builtin:database.postgresql.connections_summary_16_16.v1",
+    },
+    {
+      kind: 'item', key: 'pgsql.connections.sum.idle_in_transaction',
+      metric: { id: 'postgresql.connections.idle_in_transaction', semantic_version: '1.0.0' },
+      package: { id: 'postgresql-diagnostics', version: '1.2.0' },
+      note: "derived from pg_stat_activity state='idle in transaction', identical to builtin:database.postgresql.connections_summary_16_16.v1",
+    },
+    {
+      kind: 'item', key: 'pgsql.connections.sum.waiting',
+      metric: { id: 'postgresql.connections.waiting', semantic_version: '1.0.0' },
+      package: { id: 'postgresql-diagnostics', version: '1.2.0' },
+      note: 'derived from pg_stat_activity wait_event IS NOT NULL, identical to builtin:database.postgresql.connections_summary_16_16.v1',
+    },
+    {
+      kind: 'item', key: 'pgsql.connections.sum.total_pct',
+      metric: { id: 'postgresql.connections.used_percent', semantic_version: '1.0.0' },
+      package: { id: 'postgresql-diagnostics', version: '1.2.0' },
+      note: 'derived from client connections / max_connections * 100, identical to builtin:database.postgresql.connections_summary_16_16.v1',
+    },
+    {
+      kind: 'item', key: 'db.odbc.select[pgsql.autovacuum.count,,"Database={$PG.DATABASE};{$PG.CONNSTRING.ODBC}"]',
+      metric: { id: 'postgresql.autovacuum.workers', semantic_version: '1.0.0' },
+      package: { id: 'postgresql-diagnostics', version: '1.2.0' },
+      note: "derived from pg_stat_activity backend_type='autovacuum worker' AND state<>'idle', identical to builtin:database.postgresql.autovacuum_workers_16_16.v1",
+    },
+    {
+      kind: 'item', key: 'pgsql.dbstat.sum.numbackends',
+      metric: { id: 'postgresql.backends.connected', semantic_version: '1.0.0' },
+      package: { id: 'postgresql-diagnostics', version: '1.2.0' },
+      note: 'derived from SUM(numbackends) in pg_stat_database, identical to builtin:database.postgresql.backends_connected_16_16.v1',
+    },
+    {
+      kind: 'item', key: 'db.odbc.select[pgsql.replication.count,,"Database={$PG.DATABASE};{$PG.CONNSTRING.ODBC}"]',
+      metric: { id: 'postgresql.replication.standby_count', semantic_version: '1.0.0' },
+      package: { id: 'postgresql-diagnostics', version: '1.2.0' },
+      note: 'derived from COUNT(*) FROM pg_stat_replication, identical to builtin:database.postgresql.replication_standbys_16_16.v1',
+    },
+    {
+      kind: 'item', key: 'db.odbc.select[pgsql.replication.recovery_role,,"Database={$PG.DATABASE};{$PG.CONNSTRING.ODBC}"]',
+      metric: { id: 'postgresql.replication.in_recovery', semantic_version: '1.0.0' },
+      package: { id: 'postgresql-diagnostics', version: '1.2.0' },
+      note: 'derived from pg_is_in_recovery()::int, identical to builtin:database.postgresql.replication_role_16_16.v1',
     },
   ],
   server: [
@@ -356,7 +510,11 @@ const MIN_INTERVAL_MS = 1_000;
 const MAX_INTERVAL_MS = 86_400_000;
 
 /** Official credential/DSN macros are metadata, never persisted. */
-const CREDENTIAL_MACROS = new Set(['{$MYSQL.USER}', '{$MYSQL.PASSWORD}', '{$MYSQL.DSN}']);
+const CREDENTIAL_MACROS = new Set([
+  '{$MYSQL.USER}', '{$MYSQL.PASSWORD}', '{$MYSQL.DSN}',
+  '{$ORACLE.USER}', '{$ORACLE.PASSWORD}', '{$ORACLE.HOST}', '{$ORACLE.PORT}', '{$ORACLE.SERVICE}', '{$ORACLE.DRIVER}',
+  '{$PG.USER}', '{$PG.PASSWORD}', '{$PG.CONNSTRING.ODBC}', '{$PG.DATABASE}',
+]);
 
 /**
  * A trigger is convertible only when its whole expression is one comparison

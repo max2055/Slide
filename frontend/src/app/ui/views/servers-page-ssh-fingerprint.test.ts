@@ -58,6 +58,7 @@ describe("servers-page SSH enrollment", () => {
       credential_username: "ops",
       credential_value: "secret",
     });
-    expect(showToast).toHaveBeenCalledWith("连接成功：10.0.0.8:22", "success");
+    expect(showToast).not.toHaveBeenCalled();
+    expect(element._testConnectionMessage).toBe("连接成功：10.0.0.8:22");
   });
 });

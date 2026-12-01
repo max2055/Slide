@@ -155,19 +155,29 @@ export async function registerAgentToolApprovalRoutes(
     preHandler: [verifyToken, requirePermission('approval:approve')],
   }, async (request, reply) => {
     const actor = (request as any).user as ActorContext;
-    const body = request.body as { toolName?: unknown; action?: unknown; note?: unknown; scope?: unknown };
+    const body = request.body as { toolName?: unknown; action?: unknown; note?: unknown; scope?: unknown; approvalIds?: unknown };
     if (typeof body?.toolName !== 'string' || !body.toolName || body.toolName.length > 128
       || (body.action !== 'approve' && body.action !== 'reject')) {
       return reply.code(400).send({ reasonCode: 'AGENT_APPROVAL_BATCH_REVIEW_INVALID' });
     }
+    let requestedIds: string[] | undefined;
+    if (body.approvalIds !== undefined) {
+      if (!Array.isArray(body.approvalIds) || body.approvalIds.length === 0 || body.approvalIds.length > 100
+        || !body.approvalIds.every((id) => typeof id === 'string' && /^\d+$/.test(id))) {
+        return reply.code(400).send({ reasonCode: 'AGENT_APPROVAL_BATCH_REVIEW_INVALID' });
+      }
+      requestedIds = Array.from(new Set(body.approvalIds));
+    }
     try {
-      const approvalIds = await getAgentToolApprovalService().reviewPendingByTool(
-        body.toolName,
-        actor.userId,
-        body.action,
-        typeof body.note === 'string' ? body.note : undefined,
-        body.scope === 'once' || body.scope === 'window' || body.scope === 'session' ? body.scope : undefined,
-      );
+      const scope = body.scope === 'once' || body.scope === 'window' || body.scope === 'session' ? body.scope : undefined;
+      const note = typeof body.note === 'string' ? body.note : undefined;
+      const approvalIds = requestedIds
+        ? await getAgentToolApprovalService().reviewPendingByTool(body.toolName, actor.userId, body.action, note, scope, requestedIds)
+        : await getAgentToolApprovalService().reviewPendingByTool(body.toolName, actor.userId, body.action, note, scope);
+      const reviewedSet = new Set(approvalIds);
+      const results = (requestedIds ?? approvalIds).map((id) => reviewedSet.has(id)
+        ? { id, success: true }
+        : { id, success: false, reasonCode: 'AGENT_APPROVAL_NOT_PENDING' });
       return approvalIds.length > 0
         ? reply.send({
           success: true,
@@ -175,8 +185,12 @@ export async function registerAgentToolApprovalRoutes(
           status: body.action === 'approve' ? 'approved' : 'rejected',
           approvalIds,
           count: approvalIds.length,
+          results,
         })
-        : reply.code(409).send({ reasonCode: 'AGENT_APPROVAL_NOT_PENDING' });
+        : reply.code(409).send({
+          reasonCode: 'AGENT_APPROVAL_NOT_PENDING',
+          ...(requestedIds ? { results } : {}),
+        });
     } catch (error) {
       const reasonCode = error instanceof Error && error.message === 'AGENT_APPROVAL_BATCH_REVIEW_OUTCOME_UNKNOWN'
         ? 'AGENT_APPROVAL_BATCH_REVIEW_OUTCOME_UNKNOWN'

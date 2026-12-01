@@ -1,6 +1,7 @@
 import { LitElement, html, css, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { authFetch } from "../../../api/index.js";
+import { generateUUID } from "../uuid.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
 import "./app-dialog.js";
 import "./app-form-field.js";
@@ -325,7 +326,7 @@ export class TemplateGovernanceView extends LitElement {
               : Number(this.parameterValue);
       }
       await this.mutate(`/api/metrics/templates/${this.template}/draft`, {
-        operation_key: crypto.randomUUID(),
+        operation_key: generateUUID(),
         expected_draft_revision: this.editor.draft.revision,
         aggregate,
       });
@@ -345,7 +346,7 @@ export class TemplateGovernanceView extends LitElement {
     const version = this.editor.versions.find((v: any) => String(v.version) === this.to);
     if (!version) throw Error("请选择已发布目标版本");
     return {
-      operation_key: crypto.randomUUID(),
+      operation_key: generateUUID(),
       pins: [
         {
           template_id: this.template,
@@ -392,7 +393,7 @@ export class TemplateGovernanceView extends LitElement {
     await this.work(async () => {
       await this.mutate(
         `/api/metrics/template-governance/batches/${this.batch.id}/${item.resource.type}/${item.resource.id}`,
-        { action, operation_key: crypto.randomUUID() },
+        { action, operation_key: generateUUID() },
       );
     });
   }
@@ -406,7 +407,7 @@ export class TemplateGovernanceView extends LitElement {
           `/api/metrics/template-governance/batches/${id}/${item.resource.type}/${item.resource.id}`,
           {
             action: item.state === "failed" ? "retry" : "apply",
-            operation_key: crypto.randomUUID(),
+            operation_key: generateUUID(),
           },
         );
         if (this.batch.items.some((i: any) => i.state === "unknown")) break;
@@ -483,14 +484,31 @@ export class TemplateGovernanceView extends LitElement {
   }
   render() {
     const e = this.editor;
-    return html`<h2>模板继承与灰度治理</h2>
+    const selectedKeys = this.selected.size
+      ? [...this.selected]
+      : this.initialResources.map((r) => `${r.type}:${r.id}`);
+    const inventoryMap = new Map(this.inventory.map((r) => [`${r.type}:${r.id}`, r]));
+    return html`<h2>批量绑定监控模板</h2>
       <p>
-        发布固定版本不自动升级资源。先选灰度资源，核对差异；逐项提交后等待真实应用回执，失败保留前版。回退同样需要试采与应用。
+        先确认待绑定资源与目标模板版本，再检查灰度影响并逐项应用；失败保留前版。模板继承与发布维护折叠在下方按需使用。
       </p>
       ${this.error ? html`<p role="alert" class="error">${this.error}</p>` : nothing}${this.notice ? html`<p role="status">${this.notice}</p>` : nothing}${this.busy ? html`<p role="status">正在读取或处理，请稍候…</p>` : nothing}
-      <button class="btn btn-refresh" ?disabled=${this.busy} @click=${() => this.load()}>
-        刷新治理
-      </button>
+      <section aria-label="已选绑定资源" style="margin-block:var(--space-md);padding:var(--space-sm) var(--space-md);border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-elevated, var(--bg));">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm);flex-wrap:wrap;">
+          <strong>已选资源（${selectedKeys.length} 台）</strong>
+          <button class="btn btn-refresh" ?disabled=${this.busy} @click=${() => this.load()}>
+            刷新治理
+          </button>
+        </div>
+        ${selectedKeys.length > 0
+          ? html`<div style="margin-top:var(--space-xs);font-size:13px;color:var(--muted);">
+              ${selectedKeys.map((key) => {
+                const item = inventoryMap.get(key);
+                return item ? `${item.name}（${key}）` : key;
+              }).join("、")}
+            </div>`
+          : html`<p style="margin:var(--space-xs) 0 0;font-size:13px;color:var(--muted);">当前未预选资源，可在下方列表中勾选待绑定资源。</p>`}
+      </section>
       ${this.pending ? html`<button class="btn" ?disabled=${this.busy || this.pending.corrupt} @click=${() => this.work(() => this.send(this.pending))}>按原操作恢复结果</button>` : nothing}
       <div class="toolbar">
         <label
@@ -513,116 +531,27 @@ export class TemplateGovernanceView extends LitElement {
       </div>
       ${
         e
-          ? html`<h3>${e.template.name} · 草稿 ${e.draft.revision}</h3>
-              <label
-                >固定基础版本<select
-                  aria-label="固定基础版本"
-                  .value=${this.base}
-                  ?disabled=${this.busy || !!this.pending || e.builtin || !e.can_manage}
-                  @change=${(ev: any) => (this.base = ev.target.value)}
-                >
-                  <option value="">无基础版本</option>
-                  ${this.catalog.filter((t) => t.template_id !== this.template).flatMap((t) => t.versions.map((v: any) => html`<option value=${JSON.stringify({ template_id: t.template_id, version: v.version })}>${t.name} v${v.version}</option>`))}
-                </select></label
-              >
-              <button
-                class="btn"
-                ?disabled=${this.busy || !!this.pending || e.builtin || !e.can_manage}
-                @click=${() => this.saveInheritance()}
-              >
-                保存基础版本
-              </button>
-              <button
-                class="btn"
-                ?disabled=${this.busy || !!this.pending || !this.base || e.builtin || !e.can_manage}
-                @click=${() => this.saveInheritance(true)}
-              >
-                恢复基础项和参数
-              </button>
-              <details>
-                <summary>参数与项来源（当前保存草稿）</summary>
-                <div class="scroll">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>参数 / 采集项</th>
-                        <th>默认值</th>
-                        <th>来源</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      ${Object.entries(this.inherited?.origins.parameters ?? {}).map(
-                        ([name, source]) =>
-                          html`<tr>
-                            <td>${name}</td>
-                            <td>
-                              ${String(this.inherited.aggregate.parameters.defaults[name] ?? "未配置（需资源覆盖）")}
-                            </td>
-                            <td>${this.sourceName(source)}</td>
-                          </tr>`,
-                      )}${Object.entries(this.inherited?.origins.items ?? {}).map(
-                        ([name, source]) =>
-                          html`<tr>
-                            <td>${name}</td>
-                            <td>采集项</td>
-                            <td>${this.sourceName(source)}</td>
-                          </tr>`,
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </details>
+          ? html`<h3>${e.template.name} · 选择目标版本与灰度影响</h3>
               <div class="toolbar">
                 <label
-                  >覆盖参数<select
-                    aria-label="覆盖参数"
-                    .value=${this.parameter}
-                    @change=${(ev: any) => (this.parameter = ev.target.value)}
+                  >目标模板版本<select
+                    aria-label="灰度目标版本"
+                    .value=${this.to}
+                    @change=${(ev: any) => (this.to = ev.target.value)}
                   >
-                    ${Object.keys(this.inherited?.aggregate.parameters.schema ?? {}).map((k) => html`<option>${k}</option>`)}
+                    ${e.versions.map((v: any) => html`<option value=${v.version}>v${v.version}</option>`)}
                   </select></label
-                ><label
-                  >参数值<input
-                    aria-label="参数值"
-                    .value=${this.parameterValue}
-                    @input=${(ev: any) => (this.parameterValue = ev.target.value)} /></label
-                ><button
-                  class="btn"
-                  ?disabled=${this.busy || !!this.pending || !this.inherited || e.builtin || !e.can_manage}
-                  @click=${() => this.saveInheritance(false, true)}
                 >
-                  保存参数覆盖
+                <button
+                  data-impact
+                  class="btn-primary"
+                  ?disabled=${this.busy || !!this.pending || !this.selected.size || !this.to}
+                  @click=${() => this.checkImpact()}
+                >
+                  检查灰度影响
                 </button>
               </div>
-              <button
-                class="btn-primary"
-                ?disabled=${this.busy || !!this.pending || e.builtin || !e.can_manage}
-                @click=${() => this.work(() => this.mutate(`/api/metrics/templates/${this.template}/publish`, { operation_key: crypto.randomUUID(), expected_revision: e.template.revision, expected_draft_revision: e.draft.revision }))}
-              >
-                发布治理版本
-              </button>
-              <div class="toolbar">
-                ${(["from", "to"] as const).map(
-                  (k) =>
-                    html`<label
-                      >${k === "from" ? "比较起始版本" : "灰度目标版本"}<select
-                        aria-label=${k === "from" ? "比较起始版本" : "灰度目标版本"}
-                        .value=${this[k]}
-                        @change=${(ev: any) => (this[k] = ev.target.value)}
-                      >
-                        ${e.versions.map((v: any) => html`<option value=${v.version}>v${v.version}</option>`)}
-                      </select></label
-                    >`,
-                )}<button
-                  class="btn"
-                  ?disabled=${this.busy || !this.from || !this.to}
-                  @click=${() => this.compare()}
-                >
-                  比较版本与影响
-                </button>
-              </div>
-              ${this.differenceView()}
-              <h3>灰度资源选择</h3>
+              <h4>调整绑定资源范围（已选 ${this.selected.size} 项）</h4>
               ${
                 !this.inventory.length
                   ? html`<p>暂无可管理资源</p>`
@@ -646,14 +575,114 @@ export class TemplateGovernanceView extends LitElement {
                         >`,
                     )
               }
-              <button
-                data-impact
-                class="btn-primary"
-                ?disabled=${this.busy || !!this.pending || !this.selected.size || !this.to}
-                @click=${() => this.checkImpact()}
-              >
-                检查灰度影响
-              </button>`
+              <details style="margin-top:var(--space-md);">
+                <summary>模板继承、参数覆盖与发布维护（草稿 ${e.draft.revision}）</summary>
+                <label
+                  >固定基础版本<select
+                    aria-label="固定基础版本"
+                    .value=${this.base}
+                    ?disabled=${this.busy || !!this.pending || !e.can_manage}
+                    @change=${(ev: any) => (this.base = ev.target.value)}
+                  >
+                    <option value="">无基础版本</option>
+                    ${this.catalog.filter((t) => t.template_id !== this.template).flatMap((t) => t.versions.map((v: any) => html`<option value=${JSON.stringify({ template_id: t.template_id, version: v.version })}>${t.name} v${v.version}</option>`))}
+                  </select></label
+                >
+                <button
+                  class="btn"
+                  ?disabled=${this.busy || !!this.pending || !e.can_manage}
+                  @click=${() => this.saveInheritance()}
+                >
+                  保存基础版本
+                </button>
+                <button
+                  class="btn"
+                  ?disabled=${this.busy || !!this.pending || !this.base || !e.can_manage}
+                  @click=${() => this.saveInheritance(true)}
+                >
+                  恢复基础项和参数
+                </button>
+                <details>
+                  <summary>参数与项来源（当前保存草稿）</summary>
+                  <div class="scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>参数 / 采集项</th>
+                          <th>默认值</th>
+                          <th>来源</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${Object.entries(this.inherited?.origins.parameters ?? {}).map(
+                          ([name, source]) =>
+                            html`<tr>
+                              <td>${name}</td>
+                              <td>
+                                ${String(this.inherited.aggregate.parameters.defaults[name] ?? "未配置（需资源覆盖）")}
+                              </td>
+                              <td>${this.sourceName(source)}</td>
+                            </tr>`,
+                        )}${Object.entries(this.inherited?.origins.items ?? {}).map(
+                          ([name, source]) =>
+                            html`<tr>
+                              <td>${name}</td>
+                              <td>采集项</td>
+                              <td>${this.sourceName(source)}</td>
+                            </tr>`,
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
+                <div class="toolbar">
+                  <label
+                    >覆盖参数<select
+                      aria-label="覆盖参数"
+                      .value=${this.parameter}
+                      @change=${(ev: any) => (this.parameter = ev.target.value)}
+                    >
+                      ${Object.keys(this.inherited?.aggregate.parameters.schema ?? {}).map((k) => html`<option>${k}</option>`)}
+                    </select></label
+                  ><label
+                    >参数值<input
+                      aria-label="参数值"
+                      .value=${this.parameterValue}
+                      @input=${(ev: any) => (this.parameterValue = ev.target.value)} /></label
+                  ><button
+                    class="btn"
+                    ?disabled=${this.busy || !!this.pending || !this.inherited || !e.can_manage}
+                    @click=${() => this.saveInheritance(false, true)}
+                  >
+                    保存参数覆盖
+                  </button>
+                </div>
+                <button
+                  class="btn-primary"
+                  ?disabled=${this.busy || !!this.pending || !e.can_manage}
+                  @click=${() => this.work(() => this.mutate(`/api/metrics/templates/${this.template}/publish`, { operation_key: generateUUID(), expected_revision: e.template.revision, expected_draft_revision: e.draft.revision }))}
+                >
+                  发布治理版本
+                </button>
+                <div class="toolbar">
+                  <label
+                    >比较起始版本<select
+                      aria-label="比较起始版本"
+                      .value=${this.from}
+                      @change=${(ev: any) => (this.from = ev.target.value)}
+                    >
+                      ${e.versions.map((v: any) => html`<option value=${v.version}>v${v.version}</option>`)}
+                    </select></label
+                  ><button
+                    class="btn"
+                    ?disabled=${this.busy || !this.from || !this.to}
+                    @click=${() => this.compare()}
+                  >
+                    比较版本与影响
+                  </button>
+                </div>
+                ${this.differenceView()}
+              </details>`
           : nothing
       }
       ${

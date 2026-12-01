@@ -71,16 +71,124 @@ export class MysqlFormalMetricStore {
 
   /** One accepted observation per known series, independent of any chart window. */
   async latestObservations(ref: Ref, to: string): Promise<NormalizedObservation[]> {
-    const [rows] = await this.pool.execute<RowDataPacket[]>(`SELECT /*+ MAX_EXECUTION_TIME(10000) */ latest.payload
-      FROM metric_rollout candidate
-      JOIN LATERAL (
-        SELECT o.payload ${history} AND p.series_hash = candidate.series_hash AND p.observed_at <= ?
-        ORDER BY p.observed_at DESC, p.observation_id DESC LIMIT 1
-      ) latest ON TRUE
-      WHERE candidate.resource_type = ? AND candidate.resource_id = ? LIMIT 10001`,
-    [sqlTime(to), ref.type, String(ref.id)]);
-    if (rows.length > 10000) throw new Error('QUERY_LIMIT_EXCEEDED');
-    return rows.map(row => decode<NormalizedObservation>(row.payload));
+    const resourceKey = `${ref.type}:${ref.id}`;
+    const hasGetConnection = typeof (this.pool as { getConnection?: unknown }).getConnection === 'function';
+    const connection = hasGetConnection ? await this.pool.getConnection() : null;
+    const exec = connection ?? this.pool;
+    let inTx = false;
+    try {
+      if (connection) {
+        await connection.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        await connection.execute('START TRANSACTION READ ONLY');
+        inTx = true;
+      }
+      const [candidateRes, bindingRes, acceptanceRes] = await Promise.all([
+        exec.execute<RowDataPacket[]>(
+          `SELECT series_hash, read_mode, source, generation, published_revision, applied_revision
+           FROM metric_rollout WHERE resource_type = ? AND resource_id = ? LIMIT 10001`,
+          [ref.type, String(ref.id)],
+        ),
+        exec.execute<RowDataPacket[]>(
+          `SELECT JSON_EXTRACT(payload, '$.binding.revision') AS rev
+           FROM metric_policy_bindings WHERE resource_key = ?`,
+          [resourceKey],
+        ),
+        exec.execute<RowDataPacket[]>(
+          `SELECT revision, generation, evidence
+           FROM metric_source_acceptance WHERE resource_key = ?`,
+          [resourceKey],
+        ),
+      ]);
+      const candidates = candidateRes[0];
+      if (candidates.length > 10000) throw new Error('QUERY_LIMIT_EXCEEDED');
+      if (candidates.length === 0) return [];
+
+      const rawBindingRev = bindingRes[0][0]?.rev;
+      const bindingRevision = rawBindingRev == null ? null : Number(rawBindingRev);
+      const acceptances = acceptanceRes[0].map(row => ({
+        revision: Number(row.revision),
+        generation: Number(row.generation),
+        evidence: row.evidence ? decode<Record<string, unknown>>(row.evidence) : null,
+      }));
+
+      // Group eligible series by their canonical (generation, revision) pair set so
+      // we execute bounded set-based SQL batches instead of one SQL per series.
+      const groups = new Map<string, { pairs: Array<{ generation: number; revision: number }>; seriesHashes: string[] }>();
+      for (const candidate of candidates) {
+        const hash = String(candidate.series_hash);
+        const pairMap = new Map<string, { generation: number; revision: number }>();
+        const addPair = (generation: number, revision: number) => {
+          if (Number.isSafeInteger(generation) && Number.isSafeInteger(revision)) {
+            pairMap.set(`${generation}:${revision}`, { generation, revision });
+          }
+        };
+        const pubRev = Number(candidate.published_revision);
+        const appRev = Number(candidate.applied_revision);
+        if (candidate.read_mode === 'semantic' && candidate.source === 'semantic'
+          && appRev === pubRev && (bindingRevision === null || bindingRevision === pubRev)) {
+          addPair(Number(candidate.generation), pubRev);
+        }
+        for (const acc of acceptances) {
+          const pubs = acc.evidence?.publications;
+          if (pubs == null) {
+            addPair(acc.generation, acc.revision);
+          } else if (typeof pubs === 'object' && !Array.isArray(pubs)) {
+            if (acc.evidence?.accepted_generation != null) {
+              addPair(Number(acc.evidence.accepted_generation), acc.revision);
+            }
+            for (const [genKey, seriesList] of Object.entries(pubs as Record<string, unknown>)) {
+              if (Array.isArray(seriesList) && seriesList.includes(hash)) {
+                addPair(Number(genKey), acc.revision);
+              }
+            }
+          }
+        }
+        if (pairMap.size > 0) {
+          const pairs = [...pairMap.values()].sort((a, b) => a.generation - b.generation || a.revision - b.revision);
+          const groupKey = pairs.map(p => `${p.generation}:${p.revision}`).join(',');
+          const group = groups.get(groupKey) ?? { pairs, seriesHashes: [] };
+          group.seriesHashes.push(hash);
+          groups.set(groupKey, group);
+        }
+      }
+      if (groups.size === 0) return [];
+
+      const toSql = sqlTime(to);
+      const results: NormalizedObservation[] = [];
+      const batchSize = 200;
+      for (const { pairs, seriesHashes } of groups.values()) {
+        const pairClauses = pairs.map(() => '(p.generation = ? AND JSON_EXTRACT(o.payload, \'$.versions.config_revision\') = ?)').join(' OR ');
+        const pairParams = pairs.flatMap(pair => [pair.generation, pair.revision]);
+        for (let i = 0; i < seriesHashes.length; i += batchSize) {
+          const chunk = seriesHashes.slice(i, i + batchSize);
+          const hashPlaceholders = chunk.map(() => '?').join(',');
+          const [rows] = await exec.execute<RowDataPacket[]>(`SELECT /*+ MAX_EXECUTION_TIME(10000) */ payload FROM (
+            SELECT o.payload,
+              ROW_NUMBER() OVER (PARTITION BY p.series_hash ORDER BY p.observed_at DESC, p.observation_id DESC) AS rn
+            FROM metric_publications p
+            JOIN metric_observations o
+              ON o.id = CONVERT(p.observation_id USING ascii) COLLATE ascii_bin
+              AND o.series_hash = CONVERT(p.series_hash USING ascii) COLLATE ascii_bin
+              AND CAST(o.id AS BINARY) = CAST(p.observation_id AS BINARY)
+              AND CAST(o.series_hash AS BINARY) = CAST(p.series_hash AS BINARY)
+            WHERE p.series_hash IN (${hashPlaceholders}) AND p.observed_at <= ?
+              AND o.stage = 'normalized' AND o.payload IS NOT NULL
+              AND (${pairClauses})
+          ) ranked
+          WHERE rn = 1`,
+          [...chunk, toSql, ...pairParams]);
+          for (const row of rows) {
+            if (row?.payload) results.push(decode<NormalizedObservation>(row.payload));
+          }
+        }
+      }
+      return results;
+    } finally {
+      if (connection) {
+        if (inTx) { try { await connection.commit(); } catch { /* ignore read-only commit cleanup */ } }
+        connection.release();
+      }
+    }
   }
 
   async baselineSamples(ref: Ref, definition: MetricDefinition, revision: number, from: string, to: string): Promise<NormalizedObservation[]> {

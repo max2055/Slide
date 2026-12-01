@@ -26,6 +26,7 @@ describe('MAX-558 one click inspection', () => {
   let requests: ReturnType<typeof deferred>[];
   let navigation: ReturnType<typeof vi.fn>;
   beforeEach(() => {
+    localStorage.setItem('permissions', JSON.stringify(['servers:view', 'servers:manage']));
     requests = []; showToast.mockReset(); authFetch.mockReset(); navigation = vi.fn();
     window.addEventListener('slide-navigate', navigation);
     authFetch.mockImplementation(async (url: string) => {
@@ -33,7 +34,7 @@ describe('MAX-558 one click inspection', () => {
         const pending = deferred(); requests.push(pending); return pending.promise;
       }
       if (url.endsWith('/instances')) return response({ instances: [] });
-      if (url === '/api/resources/overview') return response({ items: [] });
+      if (url.endsWith('/overview')) return response({ item: null });
       return response({ id: Number(url.split('/').pop()), host: 'test-host', port: 22, os_type: 'Linux' });
     });
   });
@@ -50,8 +51,15 @@ describe('MAX-558 one click inspection', () => {
     expect(JSON.parse(authFetch.mock.calls.find(([url]) => url.endsWith('/generate'))![1].body)).toEqual({ server_id: 9 });
     requests[0].resolve(response({ id: 123 })); await settle(view);
     expect(navigation).toHaveBeenCalledTimes(1);
-    expect(navigation.mock.calls[0][0].detail).toEqual({ tab: 'reports' });
-    expect(showToast).toHaveBeenCalledExactlyOnceWith('巡检报告已生成', 'success');
+    expect(navigation.mock.calls[0][0].detail).toEqual({ tab: 'reports', reportId: 123 });
+    expect(showToast).toHaveBeenCalledExactlyOnceWith('巡检报告 #123 已生成', 'success');
+  });
+  it('hides generate inspection button for read-only servers:view users', async () => {
+    localStorage.setItem('permissions', JSON.stringify(['servers:view']));
+    const view = await mount();
+    expect(button(view)).toBeUndefined();
+    await view._oneClickInspection();
+    expect(requests).toHaveLength(0);
   });
   it.each(['http', 'network', 'invalid-json'])('shows %s failure and permits explicit retry', async kind => {
     const view = await mount(); button(view).click();
@@ -59,7 +67,7 @@ describe('MAX-558 one click inspection', () => {
     else if (kind === 'invalid-json') requests[0].resolve({ ok: false, json: async () => { throw new Error('json'); } });
     else requests[0].resolve(response({ error: '采集超时' }, false));
     await settle(view);
-    const reason = kind === 'network' ? '连接中断' : kind === 'http' ? '采集超时' : '巡检失败';
+    const reason = kind === 'network' ? '连接中断' : kind === 'http' ? '采集超时' : '生成巡检报告失败';
     expect(view.shadowRoot.querySelector('[role="alert"]').textContent).toContain(reason);
     expect(button(view).disabled).toBe(false); expect(navigation).not.toHaveBeenCalled();
     button(view).click(); await settle(view); expect(requests).toHaveLength(2);

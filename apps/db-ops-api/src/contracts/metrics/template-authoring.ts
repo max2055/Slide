@@ -41,7 +41,17 @@ export const TemplateAuthoringSchemas = {
       by_value_type: z.array(z.object({ type: z.string(), history_ms: z.number(), trends_ms: z.number() })) }), versions: z.array(TemplateVersionSchema), draft: TemplateDraftSchema, builtin: z.boolean(), can_manage: z.boolean() }),
   TemplateAuthoringResult: z.object({ template: TemplateRecordSchema.optional(), draft: TemplateDraftSchema.optional(),
     item: TemplateItemVersionSchema.optional(), auto: TemplateCapabilitySchema.optional(),
-    published: TemplateVersionSchema.optional() }),
+    published: TemplateVersionSchema.optional(),
+    sync_summary: z.object({
+      status: z.enum(['completed', 'partial', 'failed', 'skipped']).optional(),
+      error: z.string().optional(),
+      total: z.number().int().nonnegative(),
+      synced: z.number().int().nonnegative(),
+      skipped: z.array(z.object({
+        resource: z.object({ type: ResourceTypeSchema, id: z.number().int().positive() }),
+        reason: z.string(),
+      })),
+    }).optional() }),
   TemplateCreateRequest: TemplateAuthoringRequests.create,
   TemplateCopyRequest: TemplateAuthoringRequests.copy,
   TemplateNameRequest: TemplateAuthoringRequests.name,

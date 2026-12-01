@@ -7,12 +7,18 @@ const fetchMock = vi.mocked(authFetch);
 const roots: HTMLElement[] = [];
 function page(tab = 'topsql') {
   const el = new InstanceDetailPage() as any;
-  el.instanceId = 1; el.activeTab = tab;
+  el.instanceId = 1;
+  if (tab === 'topsql' || tab === 'sessions') {
+    el.activeTab = 'performance';
+    el.performanceSection = tab;
+  } else {
+    el.activeTab = tab;
+  }
   return el;
 }
 async function text(el: any) {
   const root = document.createElement('div'); roots.push(root); document.body.append(root);
-  render(el.activeTab === 'sessions' ? el._renderSessions() : el._renderTopSQL(), root);
+  render(el.performanceSection === 'sessions' ? el._renderSessions() : el._renderTopSQL(), root);
   await Promise.all(Array.from(root.querySelectorAll('app-empty-state'), (e: any) => e.updateComplete));
   return root.textContent ?? '';
 }

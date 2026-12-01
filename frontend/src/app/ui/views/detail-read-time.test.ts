@@ -10,7 +10,7 @@ const roots: HTMLElement[] = [];
 function detail(kind: string) {
   const el = (kind === 'instance' ? new InstanceDetailPage() : new ServerDetailPage()) as any;
   if (kind === 'instance') el.instanceId = 1; else el.serverId = 1;
-  el.activeTab = 'overview';
+  el.activeTab = 'metrics';
   return el;
 }
 function response(body: unknown, status = 200) { return new Response(JSON.stringify(body), { status }); }
@@ -30,18 +30,18 @@ describe.each(['instance', 'server'])('%s detail read time', kind => {
     await el.refreshCurrentTab();
     expect(el.lastUpdated).toEqual(previous);
   });
-  it('labels the successful detail read separately from resource observation', () => {
+  it('renders a clean detail header without noisy read-time disclaimers', () => {
     const el = detail(kind); el.loading = false;
     const row = { id: 1, host: 'fixture.invalid', status: 'online', health_status: 'unknown' };
     if (kind === 'instance') el.instance = row; else el.server = row;
     el.lastUpdated = new Date('2026-10-14T01:00:00Z');
     const root = document.createElement('div'); roots.push(root); render(el.render(), root);
-    expect(root.querySelector('.last-updated')!.textContent).toContain('详情成功读取');
-    expect(root.querySelector('.last-updated')!.textContent).toContain('非资源观测');
+    expect(root.querySelector('.rd-header')).not.toBeNull();
+    expect(root.textContent).not.toContain('非资源观测');
   });
   it('ignores a refresh response after switching resources', async () => {
     const el = detail(kind); let finish!: (value: Response) => void;
-    fetchMock.mockImplementation((url: string) => url.endsWith('/instances') ? Promise.resolve(response({ instances: [] })) : url === '/api/resources/overview' ? Promise.resolve(response({ items: [] })) : new Promise(resolve => { finish = resolve; }));
+    fetchMock.mockImplementation((url: string) => url.endsWith('/instances') ? Promise.resolve(response({ instances: [] })) : url.endsWith('/overview') ? Promise.resolve(response({ item: null, items: [] })) : new Promise(resolve => { finish = resolve; }));
     const pending = el.refreshCurrentTab();
     if (kind === 'instance') el.instanceId = 2; else { el.serverId = 2; el.contextVersion++; }
     finish(response({ id: 1, host: 'old.invalid' })); await pending;

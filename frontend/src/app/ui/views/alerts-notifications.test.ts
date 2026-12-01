@@ -283,4 +283,46 @@ describe('E14 notification receipt reads', () => {
     ]);
     expect(readFetch).toHaveBeenCalledTimes(1);
   });
+
+  it('renders healthy and restricted anomalous receipts and dead letters with traceable status', async () => {
+    const restrictedReceipt = {
+      id: 'orphan-receipt',
+      alert_id: null,
+      channel_id: null,
+      phase: 'problem',
+      job_state: 'dead_letter',
+      error_code: 'DELIVERY_PAYLOAD_INVALID',
+      restricted: true,
+      restriction_reason: 'DELIVERY_PAYLOAD_INVALID',
+      delivery: null,
+      attempts: [],
+      decisions: [],
+    };
+    const restrictedDeadLetter = {
+      id: 'orphan-dead-letter',
+      type: 'notification.deliver',
+      payload: { alertId: 0, channelId: 0 },
+      attempts: 1,
+      lastError: 'DELIVERY_PAYLOAD_INVALID',
+      createdAt: '2026-11-29T00:00:00Z',
+      restricted: true,
+      restriction_reason: 'DELIVERY_PAYLOAD_INVALID',
+      replayable: false,
+    };
+    receiptFetch.mockImplementation(async () => json([legacyReceipt, restrictedReceipt]));
+    readFetch.mockImplementation(async () => json([job, restrictedDeadLetter]));
+    const element = await view();
+    const root = receiptRoot(element);
+    await vi.waitFor(() => expect(root.querySelectorAll('tbody tr')).toHaveLength(2));
+    expect(root.textContent).toContain('告警 #7');
+    expect(root.textContent).toContain('受限记录');
+    expect(root.textContent).toContain('受限 · 投递负载无效');
+
+    const dlRows = element.shadowRoot!.querySelectorAll('.dead-letter-table tbody tr');
+    expect(dlRows).toHaveLength(2);
+    expect(dlRows[0].querySelector('button')?.textContent?.trim()).toBe('重放');
+    expect(dlRows[1].querySelector('button')).toBeNull();
+    expect(dlRows[1].textContent).toContain('受限 · 投递负载无效');
+    expect(dlRows[1].textContent).toContain('受限不可重放');
+  });
 });

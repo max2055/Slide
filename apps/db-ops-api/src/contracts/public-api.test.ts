@@ -196,6 +196,7 @@ describe('generated public API contract', () => {
       '/api/metrics/templates/{templateId}/repin',
       '/api/metrics/templates/{templateId}/save',
       '/api/metrics/templates/{templateId}/triggers',
+      '/api/metrics/templates/{templateId}/triggers/delete',
       '/api/metrics/templates/{templateId}/versions/{version}',
       '/api/metrics/templates/{templateId}/versions/{version}/triggers',
       '/api/network-devices',
@@ -251,6 +252,7 @@ describe('generated public API contract', () => {
       '/api/resources/{type}/{id}/diagnose',
       '/api/resources/{type}/{id}/diagnose-agent',
       '/api/resources/{type}/{id}/observations',
+      '/api/resources/{type}/{id}/overview',
       '/api/servers/{id}/collect-diagnostics',
       '/api/servers/{id}/diagnostics',
       '/api/servers/{id}/instances',
@@ -344,6 +346,7 @@ describe('generated public API contract', () => {
       '/api/metrics/templates/{templateId}/repin',
       '/api/metrics/templates/{templateId}/save',
       '/api/metrics/templates/{templateId}/triggers',
+      '/api/metrics/templates/{templateId}/triggers/delete',
       '/api/metrics/templates/{templateId}/versions/{version}',
       '/api/metrics/templates/{templateId}/versions/{version}/triggers',
     ]);

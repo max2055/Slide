@@ -67,24 +67,33 @@ export function renderMetricEvidence(
     unit: sample?.unit ?? definition.unit, value: sample?.value ?? null, ...details,
     ...(sample?.sources ? { sources: sample.sources } : {}),
   }, null, 2);
+  const obsId = typeof details.observation_id === 'string' ? details.observation_id : null;
+  const obsAt = typeof details.observed_at === 'string' ? new Date(details.observed_at).toLocaleString('zh-CN', { hour12: false }) : null;
+  const dimSummary = metricDimensionText(dimensions) || '整体';
+  const sourceCount = Array.isArray(sample?.sources) ? sample.sources.length : 0;
   return html`<details class="metric-evidence" @toggle=${options ? (event: Event) => {
     if ((event.currentTarget as HTMLDetailsElement).open) options.onOpen();
   } : nothing}><summary>原始值与来源</summary>
     ${options?.status ?? nothing}
+    <div style="display:grid;gap:var(--space-xs);font-size:var(--text-xs);margin-block:var(--space-xs);">
+      <div><strong>指标</strong>：${definition.id}${definition.semantic_version ? ` @ ${definition.semantic_version}` : ''} · <strong>维度</strong>：${dimSummary}</div>
+      ${obsAt || obsId ? html`<div>${obsAt ? html`<strong>采样时间</strong>：${obsAt}` : nothing}${obsId ? html` · <strong>观测标识</strong>：${obsId}` : nothing}</div>` : nothing}
+      <div><strong>单位</strong>：${sample?.unit ?? definition.unit} · <strong>来源记录</strong>：${sourceCount ? `${sourceCount} 条` : '无额外来源标识'}</div>
+    </div>
     <button class="btn-ghost btn-sm" @click=${async () => {
       try { await navigator.clipboard.writeText(evidence); showToast('已复制指标证据', 'success'); }
       catch { showToast('复制失败，可选择下方内容手动复制', 'error'); }
-    }}>复制证据</button>
-    <pre>${evidence}</pre></details>`;
+    }}>复制完整证据</button>
+    <details style="margin-top:var(--space-xs);"><summary>原始 JSON</summary><pre>${evidence}</pre></details></details>`;
 }
 
 export const metricDimensionText = (dimensions: Record<string, string>) =>
   Object.entries(dimensions).map(([key, value]) => `${key}=${value}`).join(' / ');
 
-export const metricPurpose = (definition: { id: string; unit: string }) => {
-  if (definition.id.includes('uptime')) return '运行时长';
+export const metricPurpose = (definition: { id?: string; unit?: string }) => {
+  if (definition.id?.includes('uptime')) return '运行时长';
   if (definition.unit === 'By') return '存储与字节';
-  if (definition.unit.endsWith('/s')) return '速率';
+  if (definition.unit?.endsWith('/s')) return '速率';
   if (definition.unit === 'count') return '数量';
   return '其他读数';
 };

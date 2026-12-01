@@ -25,11 +25,12 @@ export function evidenceTime(at: unknown): string {
 export type CurrentHealthStatus = 'healthy' | 'warning' | 'critical' | 'unknown' | 'error';
 export function currentHealthStatus(instance: HealthScoreInstanceState | null | undefined, evidence?: OverviewItem | null, now = Date.now()): CurrentHealthStatus {
   if (!instance || instance.hasCredential !== true || ['inactive', 'paused', 'disabled', 'pending_credentials'].includes(instance.status ?? '')) return 'unknown';
-  if (instance.status === 'error') return 'error';
   if (!evidence || !Array.isArray(evidence.gaps) || !Number.isFinite(evidence.unresolvedAlerts)) return 'unknown';
   const state = runState(evidence, now);
-  if (state === 'abnormal' && (['critical', 'error'].includes(evidence.status) || evidence.alertSeverity === 'critical')) return 'critical';
-  return ({ normal: 'healthy', abnormal: 'warning', unavailable: 'critical', unknown: 'unknown' } as const)[state];
+  if (state === 'critical') return 'critical';
+  if (state === 'warning') return 'warning';
+  if (instance.status === 'error') return 'unknown';
+  return state === 'normal' ? 'healthy' : 'unknown';
 }
 
 /** Stored scores become current only with fresh, complete, matching checks. */

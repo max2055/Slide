@@ -4,6 +4,7 @@ import { LitElement, html, nothing, css } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { OperationsResource, authorizedJson, operationLabels, resourceLabel, currentUserId, validRecord, type PlanRecord } from '../controllers/operations-api.ts';
 import { hasSlidePermission } from '../app-settings.ts';
+import { generateUUID } from '../uuid.ts';
 import { resourceDetailUrl } from '../components/resource-investigation-links.ts';
 import { operationsStyles } from './operations-styles.ts';
 import { displayTime } from './diagnosis-presentation.ts';
@@ -176,7 +177,7 @@ export class OperationsActions extends LitElement {
     return {
       plan: html`<div class="plan-list-cell"><strong>${title}</strong><span>${target}</span>
         <small>计划 V${plan.version}${plan.updatedAt ? ` · ${displayTime(plan.updatedAt)}` : ''}</small>
-        ${hasSlidePermission(this.permissions, 'chat:view') ? html`<a href=${`/workbench?investigation=${encodeURIComponent(content.investigationId)}`}>查看来源调查 · 结果 V${content.resultVersion}</a>` : nothing}</div>`,
+        ${hasSlidePermission(this.permissions, 'chat:view') ? html`<a href=${`/workbench?investigation=${encodeURIComponent(content.investigationId)}&resultVersion=${encodeURIComponent(String(content.resultVersion))}&returnTo=${encodeURIComponent(location.pathname + location.search)}`}>查看来源调查 · 结果 V${content.resultVersion}</a>` : nothing}</div>`,
       owner: html`<div class="plan-list-cell">
         ${plan.state === 'pending_approval' ? html`<strong>独立审批人</strong><small>提交者 ${requester}</small>`
           : html`<span>${plan.state === 'draft' ? '提议人' : '提交者'} ${requester}</span>`}
@@ -261,23 +262,49 @@ export class OperationsActions extends LitElement {
   }
   private renderPlan(p:PlanRecord) {
     const c=p.content,own=[c.author.id,c.requester.id].includes(currentUserId() ?? -1),fresh=validRecord(c);
-    return html`<app-card class="decision"><span slot="header">行动判断 · 计划 V${p.version}</span>
-      <h2 class="plan-title" tabindex="-1">当前计划未提供绑定结果的结论摘要</h2>
-      <p>建议下一步：具体调查建议未提供。请先审阅当前版本的参数、依据及审批条件。</p>
+    const actionTitle = c.tool.name === 'restart_demo_service' ? '重启专用演练服务' : '行动计划';
+    const targetName = p.targetName || resourceLabel(c.target);
+    const versionExecutions = (p.executions ?? []).filter(e => e.planVersion === p.version);
+    const latestExecution = versionExecutions[versionExecutions.length - 1];
+    const phaseLabel = !fresh ? '已过期' : p.state === 'pending_approval' ? '待独立审批' : (operationLabels[p.state] || p.state);
+    const phaseVariant = !fresh ? 'warn' : p.state === 'approved' ? 'ok' : p.state === 'pending_approval' ? 'warn' : 'muted';
+    const nextStepText = !fresh
+      ? '计划已超过有效期，不可直接审批或执行；如需继续，请编辑为新计划版本并重新提交。'
+      : p.state === 'draft'
+        ? '当前为草案：请核对目标、预计影响、回退条件与来源依据后，提交独立人工审批。'
+        : p.state === 'pending_approval'
+          ? '当前待独立审批：请由非提交者/作者核对行动条件、回退限制与依据后决定批准或驳回。'
+          : p.state === 'rejected'
+            ? '当前版本已驳回：如需调整后继续，请编辑为新计划版本并重新提交审批。'
+            : p.state === 'approved'
+              ? latestExecution?.state === 'outcome_unknown'
+                ? '原执行结果未知：请先在下方只读核对原执行记录，切勿盲目重试。'
+                : latestExecution?.state === 'succeeded'
+                  ? (p.verificationState === 'verified_recovered' || p.verificationState === 'passed')
+                    ? '当前版本已执行且恢复验证已完成：可核对验证报告确认业务恢复。'
+                    : `已执行待验证：请在 ${c.verifier.observationSeconds} 秒观察窗口内完成恢复验证并核对验证报告。`
+                  : latestExecution?.state === 'running' || latestExecution?.state === 'pending'
+                    ? '当前版本正在执行：请等待执行终态后再进入效果验证。'
+                    : '已批准待执行：当前版本尚未完成执行，请在下方「受控执行」确认并触发执行。'
+              : '请先审阅当前版本的参数、依据及审批条件。';
+    return html`<app-card class="decision"><span slot="header">行动计划 · V${p.version} · <app-badge variant=${phaseVariant}>${phaseLabel}</app-badge> · 风险 ${operationLabels[c.risk] ?? c.risk}</span>
+      <h2 class="plan-title" tabindex="-1">${actionTitle} · ${targetName}</h2>
+      <p><strong>预计影响：</strong>${c.impact}</p>
+      <p><strong>建议下一步：</strong>${nextStepText}</p>
       <div class="toolbar"><button class="btn-primary" @click=${() => this.focusPlanSection('plan-conditions')}>审阅行动条件</button><button class="btn" @click=${() => this.focusPlanSection('plan-evidence')}>核对依据</button></div>
-      <p class="muted">目标：${p.targetName || resourceLabel(c.target)} · 计划更新：${p.updatedAt ? new Date(p.updatedAt).toLocaleString('zh-CN') : '未提供'} · 有效至：${new Date(c.validUntil).toLocaleString('zh-CN')}</p>
+      <p class="muted">计划更新：${p.updatedAt ? new Date(p.updatedAt).toLocaleString('zh-CN') : '未提供'} · 有效至：${new Date(c.validUntil).toLocaleString('zh-CN')}</p>
     </app-card>
-    <dl class="outcome-strip" aria-label="行动结果状态"><div><dt>执行结果</dt><dd>${p.executions?.length ? p.executions.filter(e=>e.planVersion===p.version).map(e=>operationLabels[e.state] || e.state).join('、') || '当前版本未提供执行记录' : '未提供执行记录'}</dd></div><div><dt>恢复验证</dt><dd>${p.verificationState ? operationLabels[p.verificationState] || p.verificationState : '尚未读取验证报告'}</dd></div><div><dt>业务恢复</dt><dd>未知，请核对原执行与观察窗口</dd></div></dl>
+    <dl class="outcome-strip" aria-label="行动结果状态"><div><dt>执行结果</dt><dd>${versionExecutions.length ? versionExecutions.map(e=>operationLabels[e.state] || e.state).join('、') : '当前版本未提供执行记录'}</dd></div><div><dt>恢复验证</dt><dd>${p.verificationState ? operationLabels[p.verificationState] || p.verificationState : '尚未读取验证报告'}</dd></div><div><dt>业务恢复</dt><dd>未知，请核对原执行与观察窗口</dd></div></dl>
     <div class="layout"><div class="stack"><app-card><h3 slot="header" id="plan-evidence" tabindex="-1">判断依据</h3>
-      <p>以下为当前计划绑定的依据引用；未提供事实摘要与限制，不能据此确认根因或恢复。</p>
+      <p>当前计划未提供绑定结果的结论摘要；具体调查建议未提供。以下为当前计划绑定的依据引用，未提供事实摘要与限制，不能据此确认根因或恢复。</p>
       ${c.evidence.length ? c.evidence.map(ref=>html`<dl><dt>证据 ${ref.id} · V${ref.version}</dt><dd>有效至 ${new Date(ref.validUntil).toLocaleString('zh-CN')}</dd><dd>内容标识：${ref.hash}</dd></dl>`) : html`<p>当前计划未提供证据引用。</p>`}
-      ${hasSlidePermission(this.permissions,'chat:view') ? html`<a href=${`/workbench?investigation=${encodeURIComponent(c.investigationId)}`}>读取来源调查，核对结果版本 ${c.resultVersion}</a>` : html`<p>当前身份仅可读取授权行动内容。</p>`}
+      ${hasSlidePermission(this.permissions,'chat:view') ? html`<a href=${`/workbench?investigation=${encodeURIComponent(c.investigationId)}&resultVersion=${encodeURIComponent(String(c.resultVersion))}&returnTo=${encodeURIComponent(`/workbench?workspaceTab=actions&plan=${encodeURIComponent(p.id)}`)}`}>读取来源调查，核对结果版本 ${c.resultVersion}</a>` : html`<p>当前身份仅可读取授权行动内容。</p>`}
     </app-card><app-card><h3 slot="header" id="plan-conditions" tabindex="-1">行动条件 · 重启专用演练服务</h3>
       <div class="toolbar" aria-label="行动步骤"><span>1 确认计划</span><span>2 独立审批</span><span>3 受控执行</span><span>4 效果验证</span></div>
       <dl><dt>目标资源</dt><dd><a href=${resourceDetailUrl(c.target.type,c.target.id)}>${resourceLabel(c.target)}</a></dd><dt>目标服务</dt><dd>${c.parameters.unit}</dd>
       <dt>预计影响</dt><dd>${c.impact}</dd><dt>风险</dt><dd>${operationLabels[c.risk] ?? c.risk}</dd><dt>有效期至</dt><dd>${new Date(c.validUntil).toLocaleString('zh-CN')}</dd><dt>回退能力</dt><dd>${c.rollback.description}</dd></dl>
       <p class="notice warn">重启不能恢复原进程状态。再次重启属于新的行动，需要新计划和新批准。</p>
-      ${hasSlidePermission(this.permissions,'chat:view') ? html`<a href=${`/workbench?investigation=${encodeURIComponent(c.investigationId)}`}>返回来源调查 · 结果版本 ${c.resultVersion}</a>` : nothing}
+      ${hasSlidePermission(this.permissions,'chat:view') ? html`<a href=${`/workbench?investigation=${encodeURIComponent(c.investigationId)}&resultVersion=${encodeURIComponent(String(c.resultVersion))}&returnTo=${encodeURIComponent(`/workbench?workspaceTab=actions&plan=${encodeURIComponent(p.id)}`)}`}>返回来源调查 · 结果版本 ${c.resultVersion}</a>` : nothing}
     </app-card><app-card><span slot="header">执行前置与验证标准</span><ul>${c.preconditions.map(v=>html`<li>${v.kind}：${v.expected}</li>`)}</ul>
       <dl><dt>执行前观测</dt><dd>${c.verifier.beforeSeconds} 秒</dd><dt>就绪等待</dt><dd>${c.verifier.readinessSeconds} 秒</dd><dt>恢复观察</dt><dd>${c.verifier.observationSeconds} 秒 · 每 ${c.verifier.intervalSeconds} 秒采样</dd><dt>额外重启上限</dt><dd>${c.verifier.maxExtraRestarts}</dd></dl>
       <p>执行成功与业务恢复分别判断；缺数据保持无法确认，未改善为验证失败。</p>
@@ -355,7 +382,7 @@ export class OperationsActionOutcome extends LitElement {
   private async execute() {
     if(!this.canExecute||this.blocked||this.execution.locked||this.plan.state!=='approved'||!validRecord(this.plan.content)||!this.approvalId)return;
     this.confirm=false;
-    const result=await this.execution.write<{execution:ExecutionView}>(`/action-plans/${encodeURIComponent(this.plan.id)}/versions/${this.plan.version}/execute`,{approvalId:this.approvalId,requestKey:crypto.randomUUID()});
+    const result=await this.execution.write<{execution:ExecutionView}>(`/action-plans/${encodeURIComponent(this.plan.id)}/versions/${this.plan.version}/execute`,{approvalId:this.approvalId,requestKey:generateUUID()});
     if(result) {this.selected=result.execution.id;this.execution.data=result;this.requestUpdate();}
   }
   private async command(kind:'cancel'|'reconcile') {

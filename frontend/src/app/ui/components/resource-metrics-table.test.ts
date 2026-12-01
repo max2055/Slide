@@ -173,15 +173,27 @@ it('uses formal last_success_at independently of metric transport and last_attem
   expect(table.rows[0].row_number).toBe(1);
 });
 
-it('requires observation evidence for server health and retains expired evidence', async () => {
-  const observedAt = new Date(Date.now() - 600_000).toISOString();
-  const item = { resource: { type: 'server', id: 1 }, status: 'online', observedAt, freshness: 'stale', quality: 'good', gaps: [], unresolvedAlerts: 0 };
-  authFetch.mockImplementation(async (url: string) => url.endsWith('/overview') ? response({ items: [item] }) : response({}, 503));
-  const el = await mount(); el.resourceType = 'server'; el.columns = [{ key: 'health', label: '观测健康' }];
-  await el.updateComplete; await vi.waitFor(() => expect(el.observations.size).toBe(1)); await el.updateComplete;
+it('requires observation evidence for server health and renders the unified 4-state badges', async () => {
+  const freshAt = new Date().toISOString();
+  const staleAt = new Date(Date.now() - 600_000).toISOString();
+  const items = [
+    { resource: { type: 'server', id: 1 }, status: 'online', observedAt: staleAt, freshness: 'stale', quality: 'good', gaps: [], unresolvedAlerts: 0 },
+    { resource: { type: 'server', id: 2 }, status: 'offline', observedAt: freshAt, freshness: 'fresh', quality: 'good', gaps: [], unresolvedAlerts: 0 },
+    { resource: { type: 'server', id: 3 }, status: 'warning', observedAt: freshAt, freshness: 'fresh', quality: 'good', gaps: [], unresolvedAlerts: 1, alertSeverity: 'warning' },
+    { resource: { type: 'server', id: 4 }, status: 'critical', observedAt: staleAt, freshness: 'stale', quality: 'good', gaps: [], unresolvedAlerts: 2, alertSeverity: 'critical' },
+  ];
+  authFetch.mockImplementation(async (url: string) => url.endsWith('/overview') ? response({ items }) : response({}, 503));
+  const el = await mount(4); el.resourceType = 'server'; el.columns = [{ key: 'health', label: '观测健康' }];
+  await el.updateComplete; await vi.waitFor(() => expect(el.observations.size).toBe(4)); await el.updateComplete;
   const table = el.shadowRoot.querySelector('app-data-table'); await table.updateComplete;
-  expect(table.textContent).toContain('未知 · 已过期');
-  expect(table.querySelector('app-badge').getAttribute('variant')).toBe('muted');
+  const badges = [...table.querySelectorAll('app-badge')];
+  const badgeText = (el: Element) => [...el.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent ?? '').join('').trim();
+  expect(badges.map((b: Element) => [b.getAttribute('variant'), badgeText(b)])).toEqual([
+    ['muted', '待确认 · 已过期'],
+    ['ok', '正常'],
+    ['warn', '警告 (1)'],
+    ['danger', '严重告警 (2)'],
+  ]);
   window.dispatchEvent(new Event('slide-permissions-loaded')); await el.updateComplete; await table.updateComplete;
   expect(el.observations.size).toBe(0);
   expect(table.querySelector('.cell-value').getAttribute('aria-label')).toContain('时间未知');

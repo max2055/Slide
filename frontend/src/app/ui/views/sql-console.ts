@@ -12,6 +12,7 @@ import { autocompletion, CompletionContext, type Completion, type CompletionResu
 import { oneDark } from "@codemirror/theme-one-dark";
 import { icons } from "../../../icons.js";
 import { authFetch } from '../../../api/index.js';
+import { hasListPermission } from '../components/resource-list-access.js';
 
 // Dameng DM8 SQL dialect for CodeMirror
 const DamengDialect = SQLDialect.define({
@@ -240,7 +241,17 @@ const OracleDialect = SQLDialect.define({
 
 interface InstanceOption { id: number; name: string; db_type: string; host: string; port: number; }
 interface SchemaObject { schema: string; tables: Array<{ name: string; alias?: string; columns: Array<{ name: string; type: string; nullable: boolean }> }>; }
-interface ExecuteResult { columns?: string[]; rows?: any[]; rowCount?: number; duration_ms?: number; error?: string; }
+interface ExecuteResult {
+  columns?: string[];
+  rows?: any[];
+  rowCount?: number;
+  truncated?: boolean;
+  duration_ms?: number;
+  error?: string;
+  sourceInstanceId?: number;
+  sourceInstanceName?: string;
+  sourceDatabase?: string;
+}
 
 interface HistoryItem {
   id: string;
@@ -268,6 +279,8 @@ interface Tab {
   editorView: EditorView | null;
   editorMountFailed?: boolean;
   result: ExecuteResult | null;
+  error?: string | null;
+  approvalResult?: any | null;
 }
 
 @customElement("sql-console-page")
@@ -312,7 +325,10 @@ export class SqlConsolePage extends LitElement {
     .icon { width: 14px; height: 14px; opacity: 1; }
 
     .results { border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; max-height: 300px; display: flex; flex-direction: column; background: var(--card); }
-    .results-header { padding: var(--space-sm) var(--space-md); font-size: var(--text-sm); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; flex-shrink: 0; }
+    .results-header { padding: var(--space-sm) var(--space-md); font-size: var(--text-sm); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: var(--space-sm); flex-wrap: wrap; flex-shrink: 0; }
+    .results-header-left { display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; }
+    .results-source { font-size: var(--text-xs); color: var(--muted); padding: 2px var(--space-sm); border-radius: var(--radius-sm); background: var(--bg-elevated); border: 1px solid var(--border); }
+    .results-truncated-banner { padding: var(--space-xs) var(--space-md); font-size: var(--text-xs); color: var(--warn-text, var(--text-strong)); background: var(--warn-subtle); border-bottom: 1px solid var(--warn); flex-shrink: 0; }
     .results-scroll { overflow: auto; flex: 1; }
     .results table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
     .results th { position: sticky; top: 0; background: var(--bg-elevated); padding: 0; font-weight: 600; border-bottom: 1px solid var(--border); z-index: 1; }
@@ -391,9 +407,16 @@ export class SqlConsolePage extends LitElement {
   private _instanceListRead?: AbortController;
   private _instanceDetailRead?: AbortController;
   @state() private selectedId = 0;
+  @state() private requestedInstanceId = 0;
+  @state() private requestedInstanceInvalid = false;
+  @state() private requestedInstanceError = '';
+  @state() private returnTo = '';
   @state() private selectedDatabase: string = '';
   @state() private databases: string[] = [];
+  @state() private databasesError = '';
   @state() private schemas: SchemaObject[] = [];
+  @state() private objectsError = '';
+  @state() private reconnecting = false;
   @state() private expandedSchemas = new Set<string>();
   @state() private expandedTables = new Set<string>();
   @state() private error: string | null = null;
@@ -450,6 +473,36 @@ export class SqlConsolePage extends LitElement {
     return this.tabs.find(t => t.id === this.activeTabId);
   }
 
+  private get _canReloadInstance(): boolean {
+    return this.selectedId > 0 && hasListPermission('instance:manage');
+  }
+
+  private async _reconnectSelectedInstance() {
+    if (!this._canReloadInstance || this.reconnecting) return;
+    const id = this.selectedId;
+    this.reconnecting = true;
+    try {
+      const res = await authFetch(`/api/database/instances/${id}/reload`, {
+        method: 'POST',
+        headers: this._headers(),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        this.objectsError = data?.error || `重建连接失败（HTTP ${res.status}）`;
+        return;
+      }
+      if (this.activeTab?.error?.includes('实例未连接')) {
+        this.activeTab.error = null;
+        this.tabs = [...this.tabs];
+      }
+      await this._selectInstance(id);
+    } catch {
+      this.objectsError = '重建连接请求失败，请检查网络或实例配置后重试';
+    } finally {
+      this.reconnecting = false;
+    }
+  }
+
   private get _canQuery(): boolean {
     return !this.instanceListLoading
       && this.instances.some(instance => instance.id === this.selectedId)
@@ -461,10 +514,35 @@ export class SqlConsolePage extends LitElement {
     return t ? { "Content-Type": "application/json", Authorization: `Bearer ${t}` } : { "Content-Type": "application/json" };
   }
 
+  private _readUrlContext() {
+    const params = new URL(location.href).searchParams;
+    const hasInstanceParam = params.has('instanceId');
+    const rawId = params.get('instanceId');
+    const validId = rawId && /^[1-9]\d*$/.test(rawId) && Number.isSafeInteger(Number(rawId)) ? Number(rawId) : 0;
+    this.requestedInstanceId = validId;
+    this.requestedInstanceInvalid = hasInstanceParam && validId === 0;
+    this.requestedInstanceError = this.requestedInstanceInvalid
+      ? 'URL 指定的目标实例参数无效，未自动切换到其他实例，请手动选择目标实例。'
+      : '';
+    const rawReturn = params.get('returnTo');
+    this.returnTo = '';
+    if (rawReturn) {
+      try {
+        const u = new URL(rawReturn, location.origin);
+        if (u.origin === location.origin && /^\/(?:instance-detail|instances-db|dashboard)(?:\/|$)/.test(u.pathname)) {
+          this.returnTo = u.pathname + u.search;
+        }
+      } catch { /* ignore */ }
+    }
+  }
+
   override connectedCallback() {
     super.connectedCallback();
     document.addEventListener("keydown", this._globalKeyHandler);
+    this._readUrlContext();
     this._restoreTabs();
+    if (this.requestedInstanceInvalid) this.selectedId = 0;
+    else if (this.requestedInstanceId > 0) this.selectedId = this.requestedInstanceId;
     void this.loadInstances();
     void this.updateComplete.then(() => {
       if (this.isConnected) this._switchTab(this.activeTabId);
@@ -499,6 +577,9 @@ export class SqlConsolePage extends LitElement {
     if (this.activeTabId !== tabId) {
       this._clearExplain();
       this.activeTabId = tabId;
+      this.sortColumn = null;
+      this.sortDirection = null;
+      this.currentPage = 1;
       this._saveTabs();
     }
 
@@ -842,8 +923,21 @@ export class SqlConsolePage extends LitElement {
       moveFocus = Boolean(retryButton && this.shadowRoot?.activeElement === retryButton);
       this.instances = instances;
       this.instanceListError = '';
-      const restoredId = instances.some(instance => instance.id === this.selectedId) ? this.selectedId : 0;
-      void this._selectInstance(restoredId);
+      if (this.requestedInstanceInvalid) {
+        this.requestedInstanceError = 'URL 指定的目标实例参数无效，未自动切换到其他实例，请手动选择目标实例。';
+        void this._selectInstance(0);
+      } else if (this.requestedInstanceId > 0) {
+        if (instances.some(instance => instance.id === this.requestedInstanceId)) {
+          this.requestedInstanceError = '';
+          void this._selectInstance(this.requestedInstanceId);
+        } else {
+          this.requestedInstanceError = `目标实例 #${this.requestedInstanceId} 不存在、未配置凭据或当前无权访问，未自动切换到其他实例。`;
+          void this._selectInstance(0);
+        }
+      } else {
+        const restoredId = instances.some(instance => instance.id === this.selectedId) ? this.selectedId : 0;
+        void this._selectInstance(restoredId);
+      }
     } catch {
       if (this._instanceListRead !== read) return;
       this.instanceListError = signal.reason?.name === 'TimeoutError'
@@ -876,7 +970,9 @@ export class SqlConsolePage extends LitElement {
     this._refreshDialect();
     this.selectedDatabase = '';
     this.schemas = [];
+    this.objectsError = '';
     this.databases = [];
+    this.databasesError = '';
     this.objectsLoading = Boolean(read);
     if (changed) this._saveTabs();
     if (!read) return;
@@ -890,8 +986,12 @@ export class SqlConsolePage extends LitElement {
           this.schemas = schemas;
           this.expandedSchemas = new Set(schemas.map(s => s.schema));
         }
+      } else if (!signal.aborted) {
+        this.objectsError = res.status === 401 || res.status === 403 ? '无权读取对象目录' : `对象目录读取失败（HTTP ${res.status}）`;
       }
-    } catch { /* */ }
+    } catch {
+      if (!signal.aborted) this.objectsError = '对象目录读取失败，请重试';
+    }
     if (!signal.aborted) this.objectsLoading = false;
   }
 
@@ -900,9 +1000,16 @@ export class SqlConsolePage extends LitElement {
       const res = await authFetch(`/api/database/instances/${id}/databases`, { headers: this._headers(), signal });
       if (res.ok) {
         const databases = await res.json();
-        if (!signal.aborted) this.databases = databases;
+        if (!signal.aborted) {
+          this.databases = databases;
+          this.databasesError = '';
+        }
+      } else if (!signal.aborted) {
+        this.databasesError = res.status === 401 || res.status === 403 ? '无权读取数据库列表' : `数据库列表读取失败（HTTP ${res.status}）`;
       }
-    } catch { /* */ }
+    } catch {
+      if (!signal.aborted) this.databasesError = '数据库列表读取失败，请重试';
+    }
   }
 
   private _toggleSchema(schema: string) {
@@ -930,10 +1037,50 @@ export class SqlConsolePage extends LitElement {
     return /\b(DROP|TRUNCATE|ALTER\s+(TABLE|DATABASE|SCHEMA)|CREATE\s+(TABLE|DATABASE|SCHEMA|INDEX)|GRANT|REVOKE|DELETE\b(?!\s+FROM\s*$)|UPDATE\b(?!\s+\w+\s+SET\s*$)|INSERT\b(?!\s+INTO\s*$))\b/i.test(sql);
   }
 
+  private _formatSourceLabel(instanceName?: string, database?: string, instanceId?: number): string {
+    const inst = instanceName || (instanceId ? `实例 #${instanceId}` : '');
+    if (inst && database) return `${inst} / ${database}`;
+    return inst || database || '';
+  }
+
+  private _setTabError(targetTabId: string, message: string, sourceLabel?: string) {
+    const formatted = sourceLabel ? `[${sourceLabel}] ${message}` : message;
+    const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+    if (targetTab) {
+      targetTab.error = formatted;
+      this.tabs = [...this.tabs];
+    } else if (!this.tabs.length) {
+      this.error = formatted;
+    }
+  }
+
+  private _formatApprovalRejection(data: any, status: number): string {
+    if (typeof data?.error === 'string' && data.error.trim()) return data.error.trim();
+    const reasonCode = typeof data?.reasonCode === 'string' ? data.reasonCode : '';
+    const detail = typeof data?.detail === 'string' && data.detail.trim() ? data.detail.trim() : '';
+    const reasonMap: Record<string, string> = {
+      READ_DOES_NOT_REQUIRE_APPROVAL: '该语句属于只读查询，无需提交变更审批',
+      SQL_STATEMENT_NOT_APPROVABLE: '该语句类型不支持通过 SQL 审批提交',
+      OPERATION_ALREADY_EXISTS: '相同的审批请求已存在，请勿重复提交',
+    };
+    const mapped = reasonMap[reasonCode];
+    if (mapped) return detail ? `${mapped}（${detail}）` : mapped;
+    if (detail) return detail;
+    if (status === 403) return '无权限提交该实例的写操作审批';
+    if (status === 400) return '审批请求参数或语句不符合要求，未提交审批';
+    return `审批提交未成功（HTTP ${status}）`;
+  }
+
   private async _execute() {
     if (!this._canQuery || this.loading) return;
     const sql = this.getSQL().trim();
     if (!sql) return;
+    // Pin execution target (tab, instance, database) at initiation so tab or
+    // instance switches during in-flight execution/approval never misroute results.
+    const targetTabId = this.activeTab?.id ?? '';
+    const targetInstanceId = this.selectedId;
+    const targetInstanceName = this.instances.find(i => i.id === targetInstanceId)?.name || (targetInstanceId ? `实例 #${targetInstanceId}` : '');
+    const targetDatabase = this.selectedDatabase;
     this.loading = true;
     this.sortColumn = null;
     this.sortDirection = null;
@@ -942,43 +1089,94 @@ export class SqlConsolePage extends LitElement {
     this.approvalResult = null;
     if (this.activeTab) {
       this.activeTab.result = null;
+      this.activeTab.error = null;
+      this.activeTab.approvalResult = null;
       this.tabs = [...this.tabs];
     }
 
     if (this.isDangerous(sql)) {
-      await this._submitApproval(sql);
+      await this._submitApproval(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName);
     } else {
-      await this._directExecute(sql);
+      await this._directExecute(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName);
     }
     this.loading = false;
   }
 
-  private async _directExecute(sql: string) {
+  private async _directExecute(
+    sql: string,
+    targetTabId = this.activeTab?.id ?? '',
+    targetInstanceId = this.selectedId,
+    targetDatabase = this.selectedDatabase,
+    targetInstanceName = this.instances.find(i => i.id === targetInstanceId)?.name || '',
+  ) {
+    const sourceLabel = this._formatSourceLabel(targetInstanceName, targetDatabase, targetInstanceId);
     try {
-      const res = await authFetch(`/api/database/instances/${this.selectedId}/execute`, {
-        method: "POST", headers: this._headers(), body: JSON.stringify({ sql, database: this.selectedDatabase || undefined }),
+      const res = await authFetch(`/api/database/instances/${targetInstanceId}/execute`, {
+        method: "POST", headers: this._headers(), body: JSON.stringify({ sql, database: targetDatabase || undefined }),
       });
-      const data = await res.json();
-      if (data.success && this.activeTab) {
-        this.activeTab.result = data;
-        this.tabs = [...this.tabs];
+      const data = await res.json().catch(() => null);
+      const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+      if (res.ok && data?.success) {
+        if (targetTab) {
+          targetTab.result = {
+            ...data,
+            sourceInstanceId: targetInstanceId,
+            sourceInstanceName: targetInstanceName || undefined,
+            sourceDatabase: targetDatabase || undefined,
+          };
+          targetTab.error = null;
+          this.tabs = [...this.tabs];
+        }
         this._loadHistory(true);
       } else {
-        this.error = data.error || "执行失败";
+        this._setTabError(targetTabId, data?.error || (res.ok ? "执行失败" : `执行失败（HTTP ${res.status}）`), sourceLabel);
       }
-    } catch (e: any) { this.error = e.message; }
+    } catch (e: any) {
+      this._setTabError(targetTabId, e?.message || "执行请求异常", sourceLabel);
+    }
   }
 
-  private async _submitApproval(sql: string) {
+  private async _submitApproval(
+    sql: string,
+    targetTabId = this.activeTab?.id ?? '',
+    targetInstanceId = this.selectedId,
+    targetDatabase = this.selectedDatabase,
+    targetInstanceName = this.instances.find(i => i.id === targetInstanceId)?.name || '',
+  ) {
+    const sourceLabel = this._formatSourceLabel(targetInstanceName, targetDatabase, targetInstanceId);
     try {
       const res = await authFetch("/api/approval/submit", {
         method: "POST", headers: this._headers(),
-        body: JSON.stringify({ instance_id: this.selectedId, sql_text: sql, database_name: this.selectedDatabase || undefined }),
+        body: JSON.stringify({ instance_id: targetInstanceId, sql_text: sql, database_name: targetDatabase || undefined }),
       });
-      const data = await res.json();
-      if (data.requires_approval) this.approvalResult = data;
-      else if (data.auto_approved) await this._directExecute(sql);
-    } catch (e: any) { this.error = e.message; }
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        this._setTabError(targetTabId, `未提交审批：${this._formatApprovalRejection(data, res.status)}`, sourceLabel);
+        return;
+      }
+      if (data?.requires_approval) {
+        const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+        const approvalNotice = {
+          ...data,
+          sourceInstanceId: targetInstanceId,
+          sourceInstanceName: targetInstanceName || undefined,
+          sourceDatabase: targetDatabase || undefined,
+        };
+        if (targetTab) {
+          targetTab.approvalResult = approvalNotice;
+          targetTab.error = null;
+          this.tabs = [...this.tabs];
+        } else if (!this.tabs.length) {
+          this.approvalResult = approvalNotice;
+        }
+      } else if (data?.auto_approved) {
+        await this._directExecute(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName);
+      } else {
+        this._setTabError(targetTabId, `未提交审批：${this._formatApprovalRejection(data, res.status)}`, sourceLabel);
+      }
+    } catch (e: any) {
+      this._setTabError(targetTabId, `未提交审批：${e?.message || '网络请求异常'}`, sourceLabel);
+    }
   }
 
   private _formatSQL() {
@@ -1055,9 +1253,13 @@ export class SqlConsolePage extends LitElement {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      const instanceName = this.instances.find(i => i.id === this.selectedId)?.name || 'unknown';
+      const sourceInstanceName = r.sourceInstanceName
+        || (r.sourceInstanceId ? this.instances.find(i => i.id === r.sourceInstanceId)?.name : undefined)
+        || this.instances.find(i => i.id === this.selectedId)?.name
+        || 'unknown';
+      const sourceSegment = r.sourceDatabase ? `${sourceInstanceName}-${r.sourceDatabase}` : sourceInstanceName;
       const timestamp = new Date().toISOString().slice(0, 19).replace(/[:-]/g, '');
-      a.download = `query-result-${instanceName}-${timestamp}.csv`;
+      a.download = `query-result-${sourceSegment}-${timestamp}.csv`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -1405,6 +1607,7 @@ export class SqlConsolePage extends LitElement {
       ` : ''}
 
       <div class="toolbar">
+        ${this.returnTo ? html`<a class="btn" href=${this.returnTo}>返回实例详情</a>` : nothing}
         <select id="sql-instance" aria-label="数据库实例"
                 ?disabled=${this.instanceListLoading || !this.instances.length}
                 @change=${(e: Event) => this._selectInstance(Number((e.target as HTMLSelectElement).value))}>
@@ -1430,6 +1633,9 @@ export class SqlConsolePage extends LitElement {
         <span style="font-size:12px;color:var(--muted)">${instance ? `${instance.db_type?.toUpperCase()} SQL` : ""}</span>
       </div>
 
+      ${this.requestedInstanceError ? html`
+        <app-notice severity="error">${this.requestedInstanceError}</app-notice>
+      ` : nothing}
       ${this.instanceListError ? html`
         <app-notice severity=${this.instanceListLoading ? 'info' : 'error'}>
           ${this.instanceListLoading
@@ -1461,6 +1667,8 @@ export class SqlConsolePage extends LitElement {
           </div>
           ${this.sidebarView === 'schema' ? html`
             <div class="browser-header">${instance?.name || ''}</div>
+            ${this.objectsError ? html`<div class="error-box" role="alert" style="margin:8px;font-size:12px;">${this.objectsError} <button class="btn btn-sm" @click=${() => void this._selectInstance(this.selectedId)}>重试</button>${this._canReloadInstance ? html` <button class="btn btn-sm" ?disabled=${this.reconnecting} @click=${() => void this._reconnectSelectedInstance()}>${this.reconnecting ? '连接中...' : '重建连接'}</button>` : nothing}</div>` : nothing}
+            ${this.databasesError ? html`<div class="error-box" role="alert" style="margin:8px;font-size:12px;">${this.databasesError} <button class="btn btn-sm" @click=${() => void this._selectInstance(this.selectedId)}>重试</button></div>` : nothing}
             ${this.objectsLoading && instance ? html`<div class="loading">加载中...</div>` :
               this.schemas.map(schema => html`
               <div class="tree-node">
@@ -1548,13 +1756,22 @@ export class SqlConsolePage extends LitElement {
               <button class="btn" type="button" @click=${this._retryEditor}>重试初始化</button>
             </app-notice>
           ` : nothing}
-          ${this.approvalResult ? html`
-            <div class="approval-notice">
-              ⚠ 已提交审批 (ID: ${this.approvalResult.request_id}, 风险: ${this.approvalResult.risk_level})
-              ${this.approvalResult.operationId ? html`<div>Operation: ${this.approvalResult.operationId}</div>` : nothing}
-              ${this.approvalResult.ai_recommendation ? ` — AI建议: ${this.approvalResult.ai_recommendation.recommendation}` : ""}
-            </div>` : ""}
-          ${this.error ? html`<div class="error-box">❌ ${this.error}</div>` : ""}
+          ${(() => {
+            const tabApproval = this.activeTab?.approvalResult ?? this.approvalResult;
+            if (!tabApproval) return "";
+            const approvalSource = this._formatSourceLabel(tabApproval.sourceInstanceName, tabApproval.sourceDatabase, tabApproval.sourceInstanceId);
+            return html`
+              <div class="approval-notice">
+                ⚠ 已提交审批 (ID: ${tabApproval.request_id}, 风险: ${tabApproval.risk_level})${approvalSource ? ` · 目标: ${approvalSource}` : ''}
+                ${tabApproval.operationId ? html`<div>Operation: ${tabApproval.operationId}</div>` : nothing}
+                ${tabApproval.ai_recommendation ? ` — AI建议: ${tabApproval.ai_recommendation.recommendation}` : ""}
+              </div>`;
+          })()}
+          ${(() => {
+            const tabError = this.activeTab?.error ?? this.error;
+            const needsReconnect = Boolean(tabError && tabError.includes('实例未连接'));
+            return tabError ? html`<div class="error-box" role="alert">❌ ${tabError}${needsReconnect && this._canReloadInstance ? html` <button class="btn btn-sm" ?disabled=${this.reconnecting} @click=${() => void this._reconnectSelectedInstance()}>${this.reconnecting ? '连接中...' : '重建连接'}</button>` : nothing}</div>` : "";
+          })()}
           ${this.explainData ? html`
             <div class="explain-container">
               ${(() => {
@@ -1601,13 +1818,22 @@ export class SqlConsolePage extends LitElement {
             const end = Math.min(this.currentPage * ps, total);
             const pageRows = allRows.slice(start - 1, end);
             const totalPages = this.pageSize === 'all' ? 1 : Math.max(1, Math.ceil(total / ps));
+            const resultSource = this._formatSourceLabel(r.sourceInstanceName, r.sourceDatabase, r.sourceInstanceId);
+            const isTruncated = r.truncated === true;
             return html`
               <div class="results">
                 <div class="results-header">
-                  <span>✅ ${r.rowCount ?? 0} 行 · ${r.duration_ms ?? 0}ms · ${r.columns?.length ?? 0} 列</span>
+                  <div class="results-header-left">
+                    <span>✅ ${r.rowCount ?? 0} 行 · ${r.duration_ms ?? 0}ms · ${r.columns?.length ?? 0} 列</span>
+                    ${resultSource ? html`<span class="results-source">来源：${resultSource}</span>` : nothing}
+                  </div>
                   <div class="results-header-right">
-                    <button class="btn-export" @click=${this._exportCSV} ?disabled=${total === 0}>
-                      ${icons['download']} 导出 CSV
+                    <button
+                      class="btn-export"
+                      @click=${this._exportCSV}
+                      ?disabled=${total === 0}
+                      title=${isTruncated ? `结果已按 1000 行上限截断，CSV 仅包含已返回的 ${total} 行` : '导出当前查询结果 CSV'}>
+                      ${icons['download']} ${isTruncated ? `导出 CSV（仅前 ${total} 行）` : '导出 CSV'}
                     </button>
                     <span class="page-info">${start}–${end} / ${total} 行</span>
                     <select class="page-size-select" .value=${String(this.pageSize)} @change=${(e: Event) => {
@@ -1628,6 +1854,11 @@ export class SqlConsolePage extends LitElement {
                     ` : ''}
                   </div>
                 </div>
+                ${isTruncated ? html`
+                  <div class="results-truncated-banner" role="status">
+                    结果已达 1000 行返回上限，当前表格与 CSV 导出仅包含前 ${total} 行（非全集），请缩小查询条件后重试。
+                  </div>
+                ` : nothing}
                 <div class="results-scroll">
                   <table>
                     <thead><tr>${(r.columns || []).map(column => {

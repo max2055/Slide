@@ -3,6 +3,7 @@ import { initChatClient } from "./direct-gateway.ts";
 import type { DirectGatewayClient } from "./direct-gateway.ts";
 import { observeTopbar, scheduleChatScroll } from "./app-scroll.ts";
 import {
+  applySettings,
   applySettingsFromUrl,
   detachThemeListener,
   inferBasePath,
@@ -15,7 +16,7 @@ import {
 } from "./app-settings.ts";
 import { loadControlUiBootstrapConfig } from "./controllers/control-ui-bootstrap.ts";
 import { DEFAULT_TAB_OPTIONS, TAB_REQUIRED_PERMISSIONS, type Tab } from "./navigation.ts";
-import type { UiSettings } from "./storage.ts";
+import { syncPreferencesFromServer, type UiSettings } from "./storage.ts";
 import { readCurrentPermissions } from "./permissions.ts";
 
 type LifecycleHost = {
@@ -129,10 +130,7 @@ export async function syncUserPreferences(host: PreferenceHost, applyLandingDefa
   const generation = host.connectGeneration;
   const selectionRevision = getTabSelectionRevision(host);
   const initialUrl = window.location.href;
-  const { syncPreferencesFromServer } = await import('./storage.ts');
   const merged = await syncPreferencesFromServer(initial);
-  // Apply server-synced preferences
-  const { applySettings } = await import('./app-settings.ts');
   // A late bootstrap response must not overwrite edits made while it was loading.
   if (host.settings !== initial || host.connectGeneration !== generation) return;
   const canApplyDefault = applyLandingDefault && getTabSelectionRevision(host) === selectionRevision

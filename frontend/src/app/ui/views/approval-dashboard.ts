@@ -260,12 +260,21 @@ export class ApprovalDashboard extends LitElement {
   @state() private linkedApprovalId: number | null = null;
   @state() private batchDialogOpen: boolean = false;
   @state() private batchIds: number[] = [];
+  @state() private batchSqlItems: Array<{ id: number; target: string; sqlSummary: string; executeAfterApprove: boolean }> = [];
   @state() private batchAction: 'approve' | 'reject' = 'approve';
   @state() private batchNote: string = '';
   @state() private batchLoading: boolean = false;
   @state() private batchError: string | null = null;
   @state() private batchResults: BatchReviewResult[] = [];
   @state() private batchUnknown = false;
+
+  @state() private agentBatchDialogOpen = false;
+  @state() private agentBatchToolName = '';
+  @state() private agentBatchItems: Array<{ id: string; toolName: string; requester: string; target: string; riskLevel: string; scope: string }> = [];
+  @state() private agentBatchLoading = false;
+  @state() private agentBatchError: string | null = null;
+  @state() private agentBatchResults: Array<{ id: string; success: boolean; reasonCode?: string }> = [];
+  @state() private agentBatchUnknown = false;
 
   // --- Detail view state ---
   @state() private events: ApprovalEvent[] = [];
@@ -308,6 +317,7 @@ export class ApprovalDashboard extends LitElement {
     this.detailGeneration++;
     this._destroyCodeMirror();
     if (this.batchDialogOpen) this.resetBatchDialog();
+    if (this.agentBatchDialogOpen) this.resetAgentBatchDialog();
   }
 
   private async loadRequests() {
@@ -357,6 +367,7 @@ export class ApprovalDashboard extends LitElement {
 
   private switchFilter(filter: 'pending' | 'processed') {
     this.resetBatchDialog();
+    this.resetAgentBatchDialog();
     this.filter = filter;
     this.clearSelection();
     this.saveHistoryContext();
@@ -377,20 +388,88 @@ export class ApprovalDashboard extends LitElement {
     }
   }
 
-  private async reviewPendingAgentTool(toolName: string) {
+  private openAgentBatchDialog(toolName: string) {
+    const items = this.agentApprovals
+      .filter((approval) => approval.status === 'pending' && approval.tool_name === toolName)
+      .map((approval) => ({
+        id: String(approval.id),
+        toolName: approval.tool_name,
+        requester: approval.requester_id != null ? String(approval.requester_id) : '未提供',
+        target: this.historyTarget({ kind: 'agent', record: approval }),
+        riskLevel: approval.risk_level || '未提供',
+        scope: approval.scope || 'once',
+      }));
+    if (items.length === 0) return;
+    this.resetAgentBatchDialog();
+    this.agentBatchToolName = toolName;
+    this.agentBatchItems = items;
+    this.agentBatchDialogOpen = true;
+    document.addEventListener('keydown', this._handleEscapeKey);
+  }
+
+  private closeAgentBatchDialog() {
+    if (this.agentBatchLoading) return;
+    const reconcile = this.agentBatchUnknown || this.agentBatchResults.length > 0;
+    this.resetAgentBatchDialog();
+    if (reconcile) void this.loadRequests();
+  }
+
+  private resetAgentBatchDialog() {
+    this.agentBatchLoading = false;
+    this.agentBatchDialogOpen = false;
+    this.agentBatchToolName = '';
+    this.agentBatchItems = [];
+    this.agentBatchError = null;
+    this.agentBatchResults = [];
+    this.agentBatchUnknown = false;
+    if (!this.batchDialogOpen) {
+      document.removeEventListener('keydown', this._handleEscapeKey);
+    }
+  }
+
+  private async confirmAgentBatchReview() {
+    if (!this.agentBatchDialogOpen || this.agentBatchLoading || this.agentBatchResults.length || this.agentBatchUnknown) return;
+    const toolName = this.agentBatchToolName;
+    const approvalIds = this.agentBatchItems.map((item) => item.id);
+    if (!toolName || approvalIds.length === 0) return;
+    this.agentBatchLoading = true;
+    this.agentBatchError = null;
     this.reviewingAgentTools = new Set(this.reviewingAgentTools).add(toolName);
     this.agentApprovalsError = null;
     try {
       const response = await authFetch('/api/agent/approvals/batch-review', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ toolName, action: 'approve', scope: 'once' }),
+        body: JSON.stringify({ toolName, action: 'approve', scope: 'once', approvalIds }),
       });
-      if (!response.ok) throw new Error('batch review failed');
-      await this.loadRequests();
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        if (response.status === 409) {
+          const results = Array.isArray(data?.results)
+            ? data.results
+            : approvalIds.map((id) => ({ id, success: false, reasonCode: data?.reasonCode || 'AGENT_APPROVAL_NOT_PENDING' }));
+          this.agentBatchResults = results;
+          void this.loadRequests();
+          return;
+        }
+        if ([400, 401, 403, 404, 429].includes(response.status)) {
+          this.agentBatchError = data?.error || data?.reasonCode || `批量审批失败（HTTP ${response.status}）`;
+          return;
+        }
+        this.agentBatchUnknown = true;
+        return;
+      }
+      const reviewedIds = new Set<string>(Array.isArray(data?.approvalIds) ? data.approvalIds.map(String) : []);
+      this.agentBatchResults = Array.isArray(data?.results)
+        ? data.results
+        : approvalIds.map((id) => reviewedIds.has(id)
+          ? { id, success: true }
+          : { id, success: false, reasonCode: 'AGENT_APPROVAL_NOT_PENDING' });
+      void this.loadRequests();
     } catch {
-      this.agentApprovalsError = `批量审批 ${toolName} 失败，请刷新后重试`;
+      this.agentBatchUnknown = true;
     } finally {
+      this.agentBatchLoading = false;
       const reviewing = new Set(this.reviewingAgentTools);
       reviewing.delete(toolName);
       this.reviewingAgentTools = reviewing;
@@ -657,12 +736,26 @@ export class ApprovalDashboard extends LitElement {
 
   // --- Batch dialog ---
   private _handleEscapeKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') this._closeBatchDialog();
+    if (e.key === 'Escape') {
+      if (this.agentBatchDialogOpen) this.closeAgentBatchDialog();
+      else if (this.batchDialogOpen) this._closeBatchDialog();
+    }
   };
 
   private _openBatchDialog(ids: number[], action: 'approve' | 'reject') {
     this.resetBatchDialog();
-    this.batchIds = ids;
+    const requestMap = new Map(this.requests.map((r) => [r.id, r]));
+    this.batchIds = [...ids];
+    this.batchSqlItems = ids.map((id) => {
+      const req = requestMap.get(id);
+      const sqlLine = (req?.sql_text || '').replace(/\s+/g, ' ').trim();
+      return {
+        id,
+        target: req ? this.historyTarget({ kind: 'sql', record: req }) : `审批 #${id}`,
+        sqlSummary: sqlLine.length > 80 ? `${sqlLine.slice(0, 80)}…` : (sqlLine || '未提供 SQL'),
+        executeAfterApprove: this.executeAfterApprove[id] !== false,
+      };
+    });
     this.batchAction = action;
     this.batchNote = '';
     this.batchDialogOpen = true;
@@ -683,10 +776,13 @@ export class ApprovalDashboard extends LitElement {
     this.batchLoading = false;
     this.batchDialogOpen = false;
     this.batchIds = [];
+    this.batchSqlItems = [];
     this.batchError = null;
     this.batchResults = [];
     this.batchUnknown = false;
-    document.removeEventListener('keydown', this._handleEscapeKey);
+    if (!this.agentBatchDialogOpen) {
+      document.removeEventListener('keydown', this._handleEscapeKey);
+    }
   }
 
   private async _confirmBatch() {
@@ -696,11 +792,14 @@ export class ApprovalDashboard extends LitElement {
     this.batchLoading = true;
     this.batchError = null;
     try {
+      const executeIds = this.batchSqlItems.length === this.batchIds.length
+        ? this.batchSqlItems.filter((item) => item.executeAfterApprove).map((item) => item.id)
+        : this.batchIds.filter((id) => this.executeAfterApprove[id] !== false);
       const body = {
         ids: this.batchIds,
         action: this.batchAction,
         notes: this.batchNote || undefined,
-        ...(this.batchAction === 'approve' && { execute_ids: this.batchIds.filter(id => this.executeAfterApprove[id] !== false) }),
+        ...(this.batchAction === 'approve' && { execute_ids: executeIds }),
       };
       const res = await authFetch('/api/approval/batch-review', {
         method: 'POST',
@@ -776,7 +875,7 @@ export class ApprovalDashboard extends LitElement {
       }
     }
     return html`
-      <a class="btn" href="/workbench?workspaceTab=actions">行动计划与独立审批</a><div class="page-head"><div><h1>${this.filter === 'processed' ? '审批历史' : '待审批'}</h1><p class="caption">${this.filter === 'processed' ? '先看目标、风险与结果，完整 SQL、分析和错误按需查看。' : '核对 SQL、目标资源与风险后，再决定是否批准及执行。'}</p></div><button aria-busy=${String(this.loading)} class="btn btn-refresh" ?disabled=${this.loading} @click=${this.loadRequests}>刷新</button></div>
+      <div style="display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-sm);margin-bottom:var(--space-sm);"><a class="btn" href="/workbench?workspaceTab=actions">行动计划与独立审批</a><span style="font-size:var(--text-sm);color:var(--muted);">行动计划的版本、执行与恢复验证请在 AI 工作台的「行动计划」页签查看。</span></div><div class="page-head"><div><h1>${this.filter === 'processed' ? '审批历史' : '待审批'}</h1><p class="caption">${this.filter === 'processed' ? '先看目标、风险与结果，完整 SQL、分析和错误按需查看。' : '核对 SQL、目标资源与风险后，再决定是否批准及执行。'}</p></div><button aria-busy=${String(this.loading)} class="btn btn-refresh" ?disabled=${this.loading} @click=${this.loadRequests}>刷新</button></div>
       <div class="tabs" aria-label="审批分类">
         <button class="tab ${this.filter === 'pending' ? 'active' : ''}" aria-pressed=${this.filter === 'pending'} @click=${() => this.switchFilter('pending')}>待审批</button>
         <button class="tab ${this.filter === 'processed' ? 'active' : ''}" aria-pressed=${this.filter === 'processed'} @click=${() => this.switchFilter('processed')}>审批历史</button>
@@ -813,7 +912,7 @@ export class ApprovalDashboard extends LitElement {
                   class="btn agent-batch-approve"
                   aria-busy=${this.reviewingAgentTools.has(approval.tool_name)}
                   .disabled=${this.reviewingAgentTools.has(approval.tool_name)}
-                  @click=${() => this.reviewPendingAgentTool(approval.tool_name)}
+                  @click=${() => this.openAgentBatchDialog(approval.tool_name)}
                 >同工具全部通过 (${pendingAgentToolCounts.get(approval.tool_name)})</button>
               ` : nothing}
               <button class="btn-danger-outline" @click=${() => this.reviewAgentApproval(approval.id, 'reject')}>驳回</button>
@@ -886,6 +985,7 @@ export class ApprovalDashboard extends LitElement {
       `}
       ${this.renderEvidenceDialog()}
       ${this._renderBatchDialog()}
+      ${this._renderAgentBatchDialog()}
       </section>
     `;
   }
@@ -1182,11 +1282,41 @@ export class ApprovalDashboard extends LitElement {
         <button slot="footer" class="btn" @click=${this._closeBatchDialog}>关闭</button>
       </app-dialog>
     `;
+    const totalCount = this.batchIds.length;
+    const executeCount = this.batchAction === 'approve'
+      ? this.batchSqlItems.filter((item) => item.executeAfterApprove).length
+      : 0;
+    const approveOnlyCount = this.batchAction === 'approve' ? totalCount - executeCount : 0;
+    const dialogTitle = this.batchAction === 'reject'
+      ? (totalCount === 1 ? '确认驳回' : '批量驳回')
+      : (totalCount === 1
+        ? (executeCount === 1 ? '确认通过并执行' : '确认通过（仅审批）')
+        : '批量通过');
+    const confirmLabel = this.batchAction === 'reject'
+      ? '确认驳回'
+      : executeCount === 0
+        ? '确认通过（仅审批）'
+        : executeCount === totalCount
+          ? '确认通过并执行'
+          : `确认通过（含 ${executeCount} 项自动执行）`;
     return html`
-      <app-dialog .open=${true} .closable=${!this.batchLoading} .closeOnOverlay=${false} size="md" title="${this.batchAction === 'approve' ? '批量通过' : '批量驳回'}" @app-dialog-close=${this._closeBatchDialog}>
-        <div style="margin-bottom:var(--space-md);font-size:var(--text-md);color:var(--text);">
-          确认对选中的 <strong>${this.batchIds.length}</strong> 项请求执行${this.batchAction === 'approve' ? '通过' : '驳回'}操作？
+      <app-dialog .open=${true} .closable=${!this.batchLoading} .closeOnOverlay=${false} size="md" title=${dialogTitle} @app-dialog-close=${this._closeBatchDialog}>
+        <div style="margin-bottom:var(--space-sm);font-size:var(--text-md);color:var(--text);">
+          ${this.batchAction === 'approve'
+            ? html`共 <strong>${totalCount}</strong> 项 SQL 申请：仅审批 <strong>${approveOnlyCount}</strong> 项，审批并自动执行 <strong>${executeCount}</strong> 项。`
+            : html`确认驳回以下 <strong>${totalCount}</strong> 项 SQL 申请？`}
         </div>
+        ${this.batchSqlItems.length > 0 ? html`
+          <ul style="margin:0 0 var(--space-md) 0;padding-left:18px;max-height:200px;overflow:auto;font-size:var(--text-sm);color:var(--text);display:flex;flex-direction:column;gap:var(--space-xs);">
+            ${this.batchSqlItems.map((item) => html`
+              <li>
+                <strong>#${item.id}</strong> · ${item.target} ·
+                <span>${this.batchAction === 'reject' ? '驳回' : (item.executeAfterApprove ? '审批并自动执行' : '仅审批不执行')}</span>
+                <div style="color:var(--muted);font-family:var(--mono);font-size:var(--text-xs);margin-top:2px;">${item.sqlSummary}</div>
+              </li>
+            `)}
+          </ul>
+        ` : nothing}
         ${this.batchError ? html`<div class="error-box" role="alert">${this.batchError}</div>` : ''}
         <textarea aria-label="审批备注" style="width:100%;min-height:80px;padding:var(--space-sm) var(--space-md);border:1px solid var(--border);border-radius:var(--radius-sm);font-size:var(--text-md);color:var(--text);resize:vertical;box-sizing:border-box;font-family:inherit;"
           placeholder="审批备注（可选）" .value=${this.batchNote}
@@ -1196,7 +1326,57 @@ export class ApprovalDashboard extends LitElement {
           <button class="btn-primary ${this.batchAction === 'approve' ? 'btn-success' : 'btn-danger'}"
             aria-busy=${this.batchLoading}
             @click=${this._confirmBatch} ?disabled=${this.batchLoading}>
-            ${this.batchLoading ? '处理中...' : (this.batchAction === 'approve' ? '确认通过' : '确认驳回')}
+            ${this.batchLoading ? '处理中...' : confirmLabel}
+          </button>
+        </div>
+      </app-dialog>
+    `;
+  }
+
+  private _renderAgentBatchDialog() {
+    if (!this.agentBatchDialogOpen) return nothing;
+    if (this.agentBatchUnknown) return html`
+      <app-dialog .open=${true} .closeOnOverlay=${false} size="md" title="Agent 批量审批结果待确认" @app-dialog-close=${this.closeAgentBatchDialog}>
+        <p role="alert">回执未送达，无法确认批次是否已提交。请勿重复盲目提交，关闭后将重新读取待审批列表，请逐项核对以下原批次申请：</p>
+        <ul style="margin:var(--space-sm) 0;padding-left:18px;font-size:var(--text-sm);color:var(--text);">
+          ${this.agentBatchItems.map((item) => html`<li>#${item.id} · ${item.toolName} · ${item.target}</li>`)}
+        </ul>
+        <button slot="footer" class="btn" @click=${this.closeAgentBatchDialog}>关闭并重新读取</button>
+      </app-dialog>
+    `;
+    if (this.agentBatchResults.length) {
+      const succeeded = this.agentBatchResults.filter((item) => item.success).length;
+      const failed = this.agentBatchResults.length - succeeded;
+      return html`
+        <app-dialog .open=${true} .closeOnOverlay=${false} size="md" title="Agent 批量审批结果" @app-dialog-close=${this.closeAgentBatchDialog}>
+          <div role="status">
+            <p style="margin:0 0 var(--space-sm) 0;">工具 <strong>${this.agentBatchToolName}</strong>：已通过 ${succeeded} 项${failed > 0 ? `，未通过 ${failed} 项` : ''}。</p>
+            <ul style="margin:0;padding-left:18px;font-size:var(--text-sm);display:flex;flex-direction:column;gap:var(--space-xs);">
+              ${this.agentBatchResults.map((item) => html`
+                <li>#${item.id} · ${item.success ? '已通过' : '未处理'}${!item.success && item.reasonCode ? `（${item.reasonCode === 'AGENT_APPROVAL_NOT_PENDING' ? '已不再处于待审批状态或已过期' : item.reasonCode}）` : ''}</li>
+              `)}
+            </ul>
+          </div>
+          <button slot="footer" class="btn" @click=${this.closeAgentBatchDialog}>关闭</button>
+        </app-dialog>
+      `;
+    }
+    return html`
+      <app-dialog .open=${true} .closable=${!this.agentBatchLoading} .closeOnOverlay=${false} size="md" title="确认批量通过 Agent 申请" @app-dialog-close=${this.closeAgentBatchDialog}>
+        <div style="margin-bottom:var(--space-sm);font-size:var(--text-md);color:var(--text);">
+          将仅对以下 <strong>${this.agentBatchItems.length}</strong> 项 <strong>${this.agentBatchToolName}</strong> 待审批申请执行一次性通过（审批期间新增的同类申请不会被包含）：
+        </div>
+        <ul style="margin:0 0 var(--space-md) 0;padding-left:18px;max-height:220px;overflow:auto;font-size:var(--text-sm);color:var(--text);display:flex;flex-direction:column;gap:var(--space-xs);">
+          ${this.agentBatchItems.map((item) => html`
+            <li><strong>#${item.id}</strong> · 目标 ${item.target} · 申请人 ${item.requester} · 风险 ${item.riskLevel}</li>
+          `)}
+        </ul>
+        ${this.agentBatchError ? html`<div class="error-box" role="alert">${this.agentBatchError}</div>` : nothing}
+        <div slot="footer">
+          <button class="btn" @click=${this.closeAgentBatchDialog} ?disabled=${this.agentBatchLoading}>取消</button>
+          <button class="btn-primary btn-success agent-batch-confirm" aria-busy=${this.agentBatchLoading}
+            @click=${this.confirmAgentBatchReview} ?disabled=${this.agentBatchLoading}>
+            ${this.agentBatchLoading ? '处理中...' : `确认通过这 ${this.agentBatchItems.length} 项`}
           </button>
         </div>
       </app-dialog>

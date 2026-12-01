@@ -16,7 +16,7 @@ export const MetricConfigurationStatusSchema = z.strictObject({
   collection: z.strictObject({ state: z.enum(['disabled', 'pending', 'running', 'succeeded', 'failed', 'unknown']),
     last_attempt_at: timestamp, last_success_at: timestamp, in_flight: z.boolean() }),
   formal_visibility: z.strictObject({ state: z.enum(['unbound', 'pending', 'validating', 'available', 'failed']),
-    source: z.enum(['none', 'semantic']), last_observed_at: timestamp, generation: revision,
+    source: z.enum(['none', 'semantic']), first_observed_at: timestamp.optional(), last_observed_at: timestamp, generation: revision,
     freshness: z.enum(['fresh', 'stale', 'unknown']) }),
   coverage: z.array(z.strictObject({ metric, state: z.enum(['covered', 'not_covered', 'unsupported', 'unknown', 'disabled']), reason: z.string().nullable() })),
   legacy_configuration: z.array(z.strictObject({

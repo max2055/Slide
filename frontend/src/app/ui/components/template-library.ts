@@ -1,4 +1,5 @@
 import { LitElement, html, css, nothing } from 'lit';
+import { generateUUID } from '../uuid.ts';
 import { customElement, state } from 'lit/decorators.js';
 import type { TemplateLibrary, TemplateCapabilities, TemplateEditor, TemplateAuthoringResult } from '../../../api/generated/public-api.js';
 import { metricError, metricRequest, MetricRequestError } from './metric-api.js';
@@ -6,7 +7,6 @@ import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
 import { sharedFieldStyles } from '../../styles/shared-field-styles.js';
 import { metricDisplayName } from './metric-display.js';
 import type { AppDialog } from './app-dialog.js';
-import './app-badge.js';
 import './app-data-table.js';
 import './app-dialog.js';
 import './app-empty-state.js';
@@ -23,7 +23,7 @@ const messages: Record<string, string> = {
   TEMPLATE_METRIC_DUPLICATE: '该指标已在模板中',
   TEMPLATE_REVISION_CONFLICT: '模板刚被其他人修改，请返回列表后重新打开',
   TEMPLATE_DRAFT_CONFLICT: '草稿刚被其他人修改，请返回列表后重新打开',
-  TEMPLATE_FORBIDDEN: '没有编辑权限。内置模板可克隆后编辑。',
+  TEMPLATE_FORBIDDEN: '没有编辑权限',
   TEMPLATE_EMPTY: '请先添加一个监控项',
 };
 type Section = 'items' | 'triggers' | 'discovery';
@@ -45,8 +45,9 @@ function itemLabel(item: Item) {
   return item.display_name === item.canonical_metric.id ? metricDisplayName(item.canonical_metric.id) : item.display_name;
 }
 
-function publicationLabel(version?: number | null) {
-  return version ? `已发布 · v${version}` : '草稿';
+function publicationLabel(version?: number | null, itemCount = 0) {
+  if (version) return '已就绪';
+  return itemCount > 0 ? '草稿（待保存生效）' : '待配置监控项';
 }
 
 function duration(ms: number) {
@@ -72,7 +73,6 @@ export class TemplateLibraryPage extends LitElement {
   @state() private section: Section = 'items';
   @state() private search = '';
   @state() private type = '';
-  @state() private origin = '';
   @state() private naming: 'create' | 'copy' | null = null;
   @state() private newName = '';
   @state() private name = '';
@@ -92,6 +92,7 @@ export class TemplateLibraryPage extends LitElement {
   @state() private discard = false;
   @state() private triggerEditing = false;
   @state() private triggerDirty = false;
+  @state() private triggerSelection: { itemId: string; severity: 'warning' | 'critical' } | null = null;
   private afterDiscard: (() => void) | null = null;
   private openerId = '';
   private generation = 0;
@@ -129,7 +130,7 @@ export class TemplateLibraryPage extends LitElement {
     h2 { color: var(--text-strong); font-size: var(--text-lg); }
     .trail { justify-self: start; padding-inline: 0; color: var(--accent); }
     .title-meta { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-sm); margin-top: var(--space-xs); }
-    .filters { display: grid; align-items: end; grid-template-columns: minmax(15rem, 24rem) minmax(8rem, 10rem) minmax(8rem, 10rem) auto; gap: var(--space-md); }
+    .filters { display: grid; align-items: end; grid-template-columns: minmax(15rem, 24rem) minmax(8rem, 10rem) auto; gap: var(--space-md); }
     .filters button { justify-self: start; }
     app-form-field { min-width: 0; }
     input, select {
@@ -197,9 +198,9 @@ export class TemplateLibraryPage extends LitElement {
       const editor = await metricRequest<TemplateEditor>(`templates/${encodeURIComponent(id)}/editor`);
       if (generation !== this.generation) return;
       this.editor = editor;
-      this.editing = editing && editor.can_manage && !editor.builtin;
+      this.editing = editing && editor.can_manage;
       this.section = section;
-      this.triggerEditing = false; this.triggerDirty = false;
+      this.triggerEditing = false; this.triggerDirty = false; this.triggerSelection = null;
       this.name = editor.template.name;
       this.period = Number(editor.draft.aggregate.parameters.defaults.interval_ms ?? editor.default_interval_ms ?? 60000) / 1000;
       this.itemNames = {}; this.dirty = false; this.periodChanged = false; this.adding = false; this.candidate = ''; this.metricSearch = '';
@@ -213,7 +214,7 @@ export class TemplateLibraryPage extends LitElement {
     const id = this.editor?.template.template_id;
     if (action !== 'create' && !id) return;
     const path = action === 'create' ? 'templates' : `templates/${encodeURIComponent(id!)}/${action}`;
-    const intent = { ...body, operation_key: crypto.randomUUID() };
+    const intent = { ...body, operation_key: generateUUID() };
     const generation = this.generation;
     const run = async () => {
       this.busy = true; this.error = '';
@@ -225,7 +226,7 @@ export class TemplateLibraryPage extends LitElement {
       } catch (error) {
         if (generation !== this.generation) return;
         if (error instanceof MetricRequestError && error.status === 401) this.revoked();
-        else if (error instanceof MetricRequestError && error.status === 403 && (action === 'copy' || !this.editor?.builtin)) {
+        else if (error instanceof MetricRequestError && error.status === 403) {
           this.retry = null;
           if (this.editor) this.editor = { ...this.editor, can_manage: false };
           if (this.library) this.library = { ...this.library, can_manage: false };
@@ -245,13 +246,19 @@ export class TemplateLibraryPage extends LitElement {
     if (!action || !name || this.retry || this.busy) return;
     await this.mutate(action, { name }, async result => {
       const template = result.template!;
+      const published = result.published;
       this.naming = null; this.newName = '';
       if (this.library) this.library = { ...this.library, templates: [...this.library.templates,
-        { template, builtin: false, resource_types: [], item_count: 0, trigger_count: 0, discovery_count: 0 }] };
-      this.search = ''; this.type = ''; this.origin = '';
-      await this.open(template.template_id, true);
+        { template, builtin: false, resource_types: [],
+          item_count: published?.aggregate.items.length ?? 0,
+          trigger_count: published?.aggregate.triggers.length ?? 0,
+          discovery_count: published?.aggregate.discovery_rules?.length ?? 0 }] };
+      this.search = ''; this.type = '';
+      await this.open(template.template_id, action === 'create' || !published);
       if (!this.editor || this.editor.template.template_id !== template.template_id) {
-        this.notice = '草稿已创建，可从列表打开。';
+        this.notice = published ? '模板副本已创建，可从列表打开。' : '草稿已创建，可从列表打开。';
+      } else if (action === 'copy' && published) {
+        this.notice = '模板已克隆并就绪';
       }
     });
   }
@@ -424,7 +431,7 @@ export class TemplateLibraryPage extends LitElement {
 
   private save(publish: boolean) {
     const editor = this.editor;
-    if (!editor || !editor.can_manage || editor.builtin || !this.editing || this.busy || this.retry) return;
+    if (!editor || !editor.can_manage || !this.editing || this.busy || this.retry) return;
     if (!this.name.trim() || Object.values(this.itemNames).some(name => !name.trim())) { this.error = messages.TEMPLATE_NAME_EMPTY; return; }
     if (this.periodChanged && (!Number.isInteger(this.period) || this.period < 1 || this.period > 86400)) { this.error = messages.TEMPLATE_INVALID_PERIOD; return; }
     const aggregate = structuredClone(editor.draft.aggregate);
@@ -435,13 +442,31 @@ export class TemplateLibraryPage extends LitElement {
     return this.mutate('save', { name: this.name.trim(), expected_revision: editor.template.revision,
       expected_draft_revision: editor.draft.revision, aggregate, publish,
       item_names: Object.entries(this.itemNames).map(([item_id, display_name]) => ({ item_id, display_name: display_name.trim() })),
-    }, async () => {
+    }, async (result) => {
       // The write is acknowledged. Clear local edits before rereading so a read
       // failure cannot make a saved draft look safe to submit a second time.
       this.editor = null; this.editing = false; this.itemNames = {}; this.dirty = false;
       await this.load();
       if (this.library) await this.open(editor.template.template_id, !publish, this.section);
-      if (this.library) this.notice = publish ? '模板已发布' : '草稿已保存';
+      const typedResult = result as {
+        published?: { version?: number } | null;
+        sync_summary?: {
+          status?: 'completed' | 'partial' | 'failed';
+          error?: string;
+          total: number;
+          synced: number;
+          skipped: Array<{ resource: { type: string; id: number }; reason: string }>;
+        };
+      };
+      if (this.library) {
+        if (!publish) {
+          this.notice = '模板草稿已保存';
+        } else {
+          const version = typedResult.published?.version;
+          const versionPrefix = version ? `模板 v${version} 已发布` : '模板已发布';
+          this.notice = this.formatSyncNotice(versionPrefix, typedResult.sync_summary);
+        }
+      }
     });
   }
 
@@ -527,7 +552,7 @@ export class TemplateLibraryPage extends LitElement {
     const library = this.library;
     const keyword = this.search.trim().toLowerCase();
     const rows = library?.templates.filter(row => (!this.type || row.resource_types.some(type => type === this.type))
-      && (!this.origin || (this.origin === 'builtin') === row.builtin) && row.template.name.toLowerCase().includes(keyword)) ?? [];
+      && row.template.name.toLowerCase().includes(keyword)) ?? [];
     return html`<header class="page-head"><h1 tabindex="-1">监控模板</h1>
       ${library?.can_manage ? html`<button class="btn-primary" ?disabled=${this.busy || !!this.retry}
         @click=${() => this.openNaming('create')}>新建模板</button>` : nothing}</header>
@@ -537,9 +562,6 @@ export class TemplateLibraryPage extends LitElement {
         <app-form-field label="资源类型"><select aria-label="资源类型" .value=${this.type}
           @change=${(e: Event) => this.type = (e.target as HTMLSelectElement).value}><option value="">全部类型</option>
           ${Object.entries(resourceLabels).map(([value, label]) => html`<option value=${value}>${label}</option>`)}</select></app-form-field>
-        <app-form-field label="模板来源"><select aria-label="模板来源" .value=${this.origin}
-          @change=${(e: Event) => this.origin = (e.target as HTMLSelectElement).value}><option value="">全部来源</option>
-          <option value="builtin">内置</option><option value="custom">自定义</option></select></app-form-field>
         <button class="btn btn-refresh" ?disabled=${this.busy || !!this.retry} @click=${this.load}>刷新模板库</button>
       </div>
       ${!this.naming ? this.renderFeedback() : nothing}
@@ -554,12 +576,11 @@ export class TemplateLibraryPage extends LitElement {
             aria-label=${`${row.template.name} ${sections.find(entry => entry.id === section)!.label}`}
             ?disabled=${this.busy || !!this.retry} @click=${() => open(section)}>${value}</button>` : '0';
           return { name: html`<button class="btn-ghost template-name" data-template-id=${id}
-              ?disabled=${this.busy || !!this.retry} @click=${() => open('items')}>${row.template.name}</button>
-              <small>${row.builtin ? '内置' : '自定义'}</small>`,
+              ?disabled=${this.busy || !!this.retry} @click=${() => open('items')}>${row.template.name}</button>`,
             type: row.resource_types.map(type => resourceLabels[type]).join(' / ') || '待配置',
             items: count(row.item_count, 'items'), triggers: count(row.trigger_count, 'triggers'),
             discovery: count(row.discovery_count, 'discovery'),
-            state: publicationLabel(row.template.current_published_version) };
+            state: publicationLabel(row.template.current_published_version, row.item_count) };
         })}></app-data-table>
         ${library ? html`<div class="table-foot">${rows.length === library.templates.length
           ? `共 ${rows.length} 个模板` : `显示 ${rows.length} / ${library.templates.length} 个模板`}</div>` : nothing}</div>` : nothing}`;
@@ -573,12 +594,11 @@ export class TemplateLibraryPage extends LitElement {
     const blocked = this.busy || !!this.retry || !editor.can_manage;
     return html`<button class="btn-ghost trail" ?disabled=${this.busy || !!this.retry} @click=${this.leave}>‹ 返回监控模板</button>
       <header class="page-head"><div><h1 tabindex="-1">${editor.template.name}</h1>
-        <div class="title-meta"><app-badge>${editor.builtin ? '内置' : '自定义'}</app-badge>
-          <span class="muted">${this.editing ? '编辑模板' : publicationLabel(editor.current?.version)}</span></div></div>
+        <div class="title-meta"><span class="muted">${this.editing ? '编辑模板' : publicationLabel(editor.current?.version, this.items.length)}</span></div></div>
         ${!this.editing && !this.triggerEditing && editor.can_manage ? html`<div class="actions">
           <button class="btn" ?disabled=${blocked} @click=${() => this.openNaming('copy')}>克隆</button>
-          ${!editor.builtin ? html`<button class="btn-primary" ?disabled=${blocked}
-            @click=${() => this.open(editor.template.template_id, true, this.section)}>编辑</button>` : nothing}</div>` : nothing}
+          <button class="btn-primary" ?disabled=${blocked}
+            @click=${() => this.open(editor.template.template_id, true, this.section)}>编辑</button></div>` : nothing}
       </header>
       ${!this.naming ? this.renderFeedback() : nothing}
       ${this.editing ? html`<app-form-field class="name-field" label="模板名称"><input aria-label="模板名称" maxlength="128"
@@ -602,8 +622,7 @@ export class TemplateLibraryPage extends LitElement {
       </div>
       ${this.editing ? html`<footer class="edit-footer">
         <button class="btn" ?disabled=${this.busy || !!this.retry} @click=${this.cancelEdit}>取消</button>
-        <button class="btn" ?disabled=${blocked} @click=${() => this.save(false)}>保存草稿</button>
-        <button class="btn-primary" ?disabled=${blocked || !this.items.length} @click=${() => this.save(true)}>保存并发布</button>
+        <button class="btn-primary" ?disabled=${blocked || !this.items.length} @click=${() => this.save(true)}>发布并同步</button>
       </footer>` : nothing}`;
   }
 
@@ -651,22 +670,103 @@ export class TemplateLibraryPage extends LitElement {
     return '使用默认周期';
   }
 
+  private syncReasonLabel(code?: string): string {
+    const labels: Record<string, string> = {
+      RESOURCE_FORBIDDEN: '无资源管理权限',
+      TEMPLATE_BINDING_NOT_EXECUTABLE: '模板与资源不兼容',
+      TEMPLATE_SYNC_SUPERSEDED: '已绑定更新版本',
+      TEMPLATE_ALREADY_SYNCED: '已是当前版本',
+      TEMPLATE_REVISION_CONFLICT: '并发更新冲突',
+      TEMPLATE_SYNC_FAILED: '同步执行异常',
+      AUTH_UNAVAILABLE: '权限校验服务暂不可用',
+    };
+    return code ? (labels[code] ?? code) : '同步状态未知';
+  }
+
+  private formatSyncNotice(
+    actionLabel: string,
+    sync?: {
+      status?: 'completed' | 'partial' | 'failed';
+      error?: string;
+      total: number;
+      synced: number;
+      skipped: Array<{ resource: { type: string; id: number }; reason: string }>;
+    },
+  ): string {
+    if (!sync) {
+      return `${actionLabel}；已绑定资源同步状态待核实（未返回同步汇总）`;
+    }
+    if (sync.status === 'failed') {
+      return `${actionLabel}；已绑定资源同步失败（${this.syncReasonLabel(sync.error)}），同步状态待核实`;
+    }
+    const parts: string[] = [];
+    if (sync.synced > 0) {
+      parts.push(`已下发 ${sync.synced} 个资源（等待应用）`);
+    }
+    if (sync.skipped.length > 0) {
+      const skippedDetails = sync.skipped.map((entry) => {
+        const resLabel = (resourceLabels as Record<string, string>)[entry.resource.type] ?? entry.resource.type;
+        return `${resLabel} #${entry.resource.id}（${this.syncReasonLabel(entry.reason)}）`;
+      });
+      parts.push(`跳过 ${sync.skipped.length} 个资源：${skippedDetails.join('、')}`);
+    }
+    const accounted = sync.synced + sync.skipped.length;
+    const unverified = Math.max(0, sync.total - accounted);
+    if (sync.status === 'partial' || unverified > 0) {
+      const reasonSuffix = sync.error ? `（${this.syncReasonLabel(sync.error)}）` : '';
+      parts.push(unverified > 0 ? `待核实 ${unverified} 个资源${reasonSuffix}` : `部分资源同步状态待核实${reasonSuffix}`);
+    }
+    if (!parts.length) {
+      return sync.total === 0
+        ? `${actionLabel}；当前无已绑定资源需同步`
+        : `${actionLabel}；同步状态待核实`;
+    }
+    return `${actionLabel}；${parts.join('；')}`;
+  }
+
   private renderTriggers(blocked: boolean) {
     const editor = this.editor!;
-    if (!editor.current) return html`<app-empty-state title="还没有触发器"
-      description=${this.editing ? '发布模板后即可为监控项设置告警条件。' : ''}></app-empty-state>`;
+    if (!editor.current) {
+      const draftTriggerCount = editor.draft.aggregate.triggers.length;
+      return draftTriggerCount > 0
+        ? html`<app-empty-state title=${`草稿中已有 ${draftTriggerCount} 个触发器`}
+            description=${this.editing ? '点击下方“发布并同步”发布后，即可查看和编辑这些触发器。' : '该模板尚未发布，点击右上角“编辑”并“发布并同步”后即可查看和编辑触发器。'}></app-empty-state>`
+        : html`<app-empty-state title="还没有触发器"
+            description=${this.editing ? '添加监控项并发布并同步后，即可设置告警触发条件。' : ''}></app-empty-state>`;
+    }
     const version = editor.current;
+    const canStartTriggerEdit = editor.can_manage && (!this.editing || !this.unsaved);
     return html`
       ${this.triggerEditing ? html`<div class="panel-head"><h2>编辑触发器</h2>
         <button class="btn" @click=${() => this.confirmLeave(() => {
-          this.triggerEditing = false; this.triggerDirty = false;
+          this.triggerEditing = false; this.triggerDirty = false; this.triggerSelection = null;
         }, this.triggerDirty)}>取消</button></div>`
-        : !this.editing && !editor.builtin && editor.can_manage ? html`<div class="panel-head"><h2>触发器</h2>
-          <button class="btn-primary" ?disabled=${blocked} @click=${() => this.triggerEditing = true}>编辑触发器</button></div>` : nothing}
-      <template-trigger-editor .template=${version} .readOnly=${!this.triggerEditing} .disabled=${blocked}
+        : canStartTriggerEdit ? html`<div class="panel-head"><h2>触发器</h2>
+          <button class="btn-primary" ?disabled=${blocked} @click=${() => {
+            this.editing = false; this.triggerSelection = null; this.triggerEditing = true;
+          }}>新增/编辑触发器</button></div>` : nothing}
+      <template-trigger-editor .template=${version} .readOnly=${!this.triggerEditing} .canManage=${canStartTriggerEdit}
+        .initialSelection=${this.triggerSelection} .disabled=${blocked}
         @trigger-dirty=${(event: CustomEvent<boolean>) => this.triggerDirty = event.detail}
-        @trigger-published=${async () => { await this.open(editor.template.template_id, false, 'triggers'); this.notice = '触发器已发布'; }}>
+        @trigger-edit-request=${(event: CustomEvent<{ itemId: string; severity: 'warning' | 'critical' }>) => {
+          this.editing = false;
+          this.triggerSelection = event.detail;
+          this.triggerEditing = true;
+        }}
+        @trigger-published=${async (event: CustomEvent<{ sync_summary?: { total: number; synced: number; skipped: Array<{ resource: { type: string; id: number }; reason: string }> } }>) => {
+          await this.load();
+          await this.open(editor.template.template_id, false, 'triggers');
+          this.notice = this.formatSyncNotice('触发器已发布', event.detail?.sync_summary);
+        }}
+        @trigger-deleted=${async (event: CustomEvent<{ outcome?: 'deleted' | 'restored_inherited'; sync_summary?: { total: number; synced: number; skipped: Array<{ resource: { type: string; id: number }; reason: string }> } }>) => {
+          await this.load();
+          await this.open(editor.template.template_id, false, 'triggers');
+          const baseMessage = event.detail?.outcome === 'restored_inherited'
+            ? '已移除本地覆盖，恢复父模板触发器'
+            : '触发器已删除';
+          this.notice = this.formatSyncNotice(baseMessage, event.detail?.sync_summary);
+        }}>
       </template-trigger-editor>
-      ${this.editing ? html`<p class="muted">完成模板编辑后，可单独编辑触发器。</p>` : nothing}`;
+      ${this.editing && this.unsaved ? html`<p class="muted">请先保存当前模板修改，再编辑触发器。</p>` : nothing}`;
   }
 }

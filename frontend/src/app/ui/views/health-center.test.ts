@@ -41,8 +41,37 @@ describe('system health and consistency page', () => {
     const element = await renderPage();
     expect(authFetch).toHaveBeenCalledWith('/api/health/overview');
     expect(element.shadowRoot?.querySelector('h1')?.textContent).toBe('平台自检');
-    expect(element.shadowRoot?.textContent).toContain('显示正常检查（1）');
+    expect(element.shadowRoot?.textContent).toContain('显示通过检查（1）');
     expect(element.shadowRoot?.querySelector('.check-table')).toBeNull();
+  });
+
+  it('keeps deferred checks distinct from passed checks when all checks are deferred', async () => {
+    authFetch.mockImplementation(async (url: string) => url === '/api/platform/observations'
+      ? { ok: false, status: 503 }
+      : {
+        ok: true,
+        json: async () => ({
+          ...overview,
+          summary: { pass: 0, warn: 0, fail: 0, deferred: 3, total: 3 },
+          checks: [1, 2, 3].map(n => ({
+            id: `def_${n}`,
+            category: 'system',
+            label: `推迟检查 ${n}`,
+            status: 'deferred',
+            severity: 'low',
+            summary: `因条件未就绪推迟 #${n}`,
+            recommendation: `待配置完成后复检 #${n}`,
+          })),
+        }),
+      });
+    const element = document.createElement('health-center-page') as HTMLElement & { updateComplete: Promise<unknown> };
+    document.body.append(element);
+    await element.updateComplete;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await element.updateComplete;
+    expect(element.shadowRoot?.textContent).toContain('通过 0 · 推迟 3');
+    expect(element.shadowRoot?.textContent).toContain('显示推迟检查（3）');
+    expect(element.shadowRoot?.textContent).not.toContain('显示正常检查');
   });
 
   it('keeps the last server check timestamp through a failed refresh and retries the same check', async () => {

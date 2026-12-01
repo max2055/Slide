@@ -197,3 +197,21 @@ describe('observation limit contract', () => {
     }
   });
 });
+
+describe('single-resource overview route', () => {
+  it('returns single resource overview and rejects invalid refs', async () => {
+    const app = Fastify(); apps.push(app);
+    const service = new ResourceDiagnosticService({
+      list: async () => [],
+      detail: async (ref) => ({ resource: ref, label: 'kylin', status: 'offline', attributes: { lastCheckAt: null } }),
+      observations: async () => [],
+      relations: async () => [],
+      alerts: async () => [],
+    });
+    await registerResourceRoutes(app, async request => { (request as any).user = actor; }, service);
+    expect((await app.inject('/api/resources/invalid/2/overview')).statusCode).toBe(400);
+    const ok = await app.inject('/api/resources/server/2/overview');
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ schemaVersion: 1, item: { resource: { type: 'server', id: 2 }, status: 'unknown' } });
+  });
+});

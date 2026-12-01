@@ -29,10 +29,35 @@ export async function eventResourceAccess(actor: ActorContext, event: any, write
   );
   return hasEventResourceAccess(actor, event, rows[0]?.payload, write);
 }
-export async function requireEventAccess(request: any, reply: any, id: number, level = 'read-only') {
+export async function requireEventAccess(
+  request: any,
+  reply: any,
+  id: number,
+  level = 'read-only',
+  options?: { identityOnly?: boolean },
+) {
   const actor = await actorContextService.revalidateActor(request.user, request.id);
-  const event = await alertEventService.getEventById(id);
-  if (!event || !(await eventResourceAccess(actor, event, level === 'read-write'))) {
+  let event: any;
+  try {
+    event = options?.identityOnly
+      ? await alertEventService.getEventIdentityById(id)
+      : await alertEventService.getEventById(id, { strict: true });
+  } catch {
+    reply.code(503).send({ error: options?.identityOnly ? 'EVENT_LOGS_UNAVAILABLE' : 'EVENT_READ_UNAVAILABLE' });
+    return null;
+  }
+  if (!event) {
+    reply.code(404).send({ error: '事件未找到' });
+    return null;
+  }
+  let allowed = false;
+  try {
+    allowed = await eventResourceAccess(actor, event, level === 'read-write');
+  } catch {
+    reply.code(503).send({ error: options?.identityOnly ? 'EVENT_LOGS_UNAVAILABLE' : 'EVENT_READ_UNAVAILABLE' });
+    return null;
+  }
+  if (!allowed) {
     reply.code(404).send({ error: '事件未找到' });
     return null;
   }
@@ -95,9 +120,18 @@ export async function registerEventReadRoutes(app: FastifyInstance, verify: preH
           return reply.code(403).send({ error: 'FORBIDDEN' });
         let result: any;
         if (path.startsWith('/:id')) {
-          const event = await requireEventAccess(req, reply, Number(req.params.id));
+          const isLogs = path.endsWith('/logs');
+          const event = await requireEventAccess(req, reply, Number(req.params.id), 'read-only', { identityOnly: isLogs });
           if (!event) return;
-          result = path.endsWith('/logs') ? await alertEventService.getEventLogs(event.id) : event;
+          if (isLogs) {
+            try {
+              result = await alertEventService.getEventLogs(event.id);
+            } catch {
+              return reply.code(503).send({ error: 'EVENT_LOGS_UNAVAILABLE' });
+            }
+          } else {
+            result = event;
+          }
         } else {
           const query = req.query as any;
           let resource: {type:'instance'|'server'|'network_device';id:number}|undefined;
@@ -121,12 +155,11 @@ export async function registerEventReadRoutes(app: FastifyInstance, verify: preH
             result = path === '/stats'
               ? await alertEventService.getEventStats(s.allowed_instance_ids, s.allowed_event_ids, { strict: true })
               : path === '/mttr'
-                ? await alertEventService.getMTTRStats(s.allowed_instance_ids, s.allowed_event_ids)
+                ? await alertEventService.getMTTRStats(s.allowed_instance_ids, s.allowed_event_ids, { strict: true })
                 : path === '/search'
-                  ? await alertEventService.searchEvents({ ...query, ...s, instance_id: instanceId })
+                  ? await alertEventService.searchEvents({ ...query, ...s, instance_id: instanceId, strict: true })
                   : await alertEventService.getEvents({ ...query, ...s, instance_id: instanceId, ...(resource ? { resource, from, to } : {}), strict: true });
           } catch (error) {
-            if (path !== '' && path !== '/stats') throw error;
             req.log.error({ code: 'EVENT_READ_UNAVAILABLE', requestId: req.id }, 'Event list or statistics read failed');
             return reply.code(503).send({ error: 'EVENT_READ_UNAVAILABLE' });
           }

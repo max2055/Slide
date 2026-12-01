@@ -19,6 +19,24 @@ import "./source-settings.js";
 import "./metric-settings.js";
 import "./investigation-profiles.ts";
 import "./investigation-governance.ts";
+import "./llm-config.ts";
+import "./feishu-notification-settings.ts";
+import "./ai-settings.ts";
+import "./agent-sessions.ts";
+import "./legacy-runtime-logs.ts";
+import "./agent-skills.ts";
+import "./agent-tools.ts";
+import "./agent-security-policy.ts";
+import "./agent-sandbox-status.ts";
+import "./prompt-settings.ts";
+import "./scoring-settings.ts";
+import "./session-settings.ts";
+import "./appearance-settings.ts";
+import "./branding-settings.ts";
+import "./users-management.ts";
+import "./rbac-page.ts";
+import "./platform-observations.ts";
+import "./alerts.ts";
 
 @customElement("settings-shell")
 export class SettingsShell extends LitElement {
@@ -459,7 +477,7 @@ export class SettingsShell extends LitElement {
       case "models": return html`<llm-config-page .activeTab=${this.activeView}>
         ${this.renderContentTabs(settingsItemById("models"))}
       </llm-config-page>`;
-      case "prompts": return html`<prompt-settings-page></prompt-settings-page>`;
+      case "prompts": return html`<prompt-settings-page .permissions=${this.permissions}></prompt-settings-page>`;
       case "profiles": return html`<investigation-profiles-page></investigation-profiles-page>`;
       case "policies":
       case "budget":

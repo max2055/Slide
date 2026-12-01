@@ -187,4 +187,30 @@ describe('database instance edit connection validation', () => {
     expect(page.showTestDialog).toBe(true);
     expect(authFetch).not.toHaveBeenCalled();
   });
+
+  it('uses a routable host placeholder without localhost and explains target policy rejections while preserving input', async () => {
+    authFetch.mockResolvedValue(response([]));
+    const page = document.createElement('instances-page') as any;
+    page.loading = false;
+    page._addInstance();
+    document.body.append(page);
+    await page.updateComplete;
+
+    const hostInput = page.shadowRoot.querySelector('input[name="host"]') as HTMLInputElement;
+    expect(hostInput.placeholder).not.toMatch(/localhost/i);
+    expect(hostInput.placeholder).toContain('192.168.1.100');
+
+    expect(normalizeConnectionTestMessage('连接失败：DB_TARGET_ADDRESS_DENIED')).toContain('不允许连接回环地址');
+    expect(normalizeConnectionTestMessage('DB_TARGET_INVALID_HOST')).toContain('不允许使用 localhost');
+
+    page.formData = form({ host: '127.0.0.1' });
+    authFetch.mockResolvedValueOnce(response({ error: 'DB_TARGET_ADDRESS_DENIED' }, false, 400));
+    await page._handleSubmit(false);
+    await page.updateComplete;
+
+    expect(page.saveError).toContain('不允许连接回环地址');
+    expect(page.saveError).toContain('可路由的内网或公网数据库 IP');
+    expect(page.formData.host).toBe('127.0.0.1');
+    expect(page.showAddDialog).toBe(true);
+  });
 });

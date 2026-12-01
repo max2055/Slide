@@ -98,13 +98,37 @@ export class NetworkDeviceCollector {
     const target=await this.store.getDevice(id);
     if(!target)return {success:false,error:'NETWORK_DEVICE_NOT_FOUND'};
     if(!target.collectionEnabled)return {success:false,error:'COLLECTION_DISABLED'};
+    let snmpConfig: SnmpConfig;
     try {
       const authorized=await (this.options.authorizeTarget??authorizeNetworkDeviceTarget)({host:target.host,port:target.snmpPort},this.options.targetPolicy??{});
-      const credentials=await this.store.getCredentials(id);if(!credentials)return {success:false,error:'SNMP_AUTH_FAILED'};
-      const probe=await this.adapter.probe({...toSnmpConfig(target,credentials,authorized.address),timeoutMs:this.options.commandTimeoutMs??15000});
-      if(!probe.reachable)return {success:false,error:'SNMP_RESPONSE_INVALID'};
-      await this.store.updateStatus(id,'online');return {success:true,succeededMetricIds:[]};
-    } catch(error){return {success:false,error:stableError(error)};}
+      const credentials=await this.store.getCredentials(id);
+      if(!credentials){await this.store.updateStatus(id,'error').catch(()=>undefined);return {success:false,error:'SNMP_AUTH_FAILED'};}
+      snmpConfig=toSnmpConfig(target,credentials,authorized.address);
+    } catch(error){
+      const code=stableError(error);
+      // Local target policy, credential lookup, or store failures happen before any remote probe.
+      // Never mark a device unreachable for local policy or platform persistence errors.
+      if(code==='SNMP_TARGET_DENIED'||code==='SNMP_AUTH_FAILED'||code==='SNMP_UNSUPPORTED_SECURITY'){
+        await this.store.updateStatus(id,'error').catch(()=>undefined);
+      }
+      return {success:false,error:code};
+    }
+    let probe: Awaited<ReturnType<typeof this.adapter.probe>>;
+    try {
+      probe=await this.adapter.probe({...snmpConfig,timeoutMs:this.options.commandTimeoutMs??15000});
+    } catch(error){
+      const code=stableError(error);
+      const nextStatus=code==='SNMP_TARGET_DENIED'||code==='SNMP_AUTH_FAILED'||code==='SNMP_UNSUPPORTED_SECURITY'?'error':'unreachable';
+      await this.store.updateStatus(id,nextStatus).catch(()=>undefined);
+      return {success:false,error:code};
+    }
+    if(!probe.reachable){await this.store.updateStatus(id,'unreachable').catch(()=>undefined);return {success:false,error:'SNMP_RESPONSE_INVALID'};}
+    try {
+      await this.store.updateStatus(id,'online');
+    } catch {
+      return {success:false,error:'RESOURCE_STORE_UNAVAILABLE'};
+    }
+    return {success:true,succeededMetricIds:[]};
   }
 }
 

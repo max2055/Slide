@@ -26,6 +26,7 @@ export class CronRunStore {
     const requestHash = hash(params);
     const connection = await this.pool().getConnection();
     const runId = randomUUID();
+    let released = false;
     try {
       await connection.beginTransaction();
       await connection.execute(`INSERT INTO cron_runs (run_id, job_id, triggered_by, request_key, request_hash, output_schema)
@@ -37,9 +38,16 @@ export class CronRunStore {
       await connection.execute(`INSERT INTO workflow_jobs (id, job_type, schema_version, payload, idempotency_key, max_attempts)
         VALUES (?, 'cron.execute', 1, ?, ?, 1) ON DUPLICATE KEY UPDATE id = id`, [id, JSON.stringify({ runId: id }), `cron-run:${id}`]);
       await connection.commit();
+      // Release the transaction connection before reading back via the pool to prevent pool self-deadlock.
+      connection.release();
+      released = true;
       return (await this.get(id))!;
-    } catch (error) { await connection.rollback(); throw error; }
-    finally { connection.release(); }
+    } catch (error) {
+      if (!released) await connection.rollback().catch(() => undefined);
+      throw error;
+    } finally {
+      if (!released) connection.release();
+    }
   }
   async get(runId: string): Promise<CronRun | null> {
     const [rows] = await this.pool().execute<any[]>(`SELECT run_id AS runId, job_id AS jobId, triggered_by AS triggeredBy, status,
@@ -51,8 +59,9 @@ export class CronRunStore {
     const [rows] = await this.pool().execute<any[]>('SELECT run_id FROM cron_runs WHERE request_key = ?', [hash([triggeredBy, jobId, key])]);
     return rows[0] ? this.get(rows[0].run_id) : null;
   }
-  async start(runId: string): Promise<boolean> {
-    const [result] = await this.pool().execute<any>("UPDATE cron_runs SET status = 'running', started_at = NOW(3) WHERE run_id = ? AND status = 'queued'", [runId]);
+  async start(runId: string, executor?: { execute: (sql: string, values?: any) => Promise<[any, any]> }): Promise<boolean> {
+    const target = executor ?? this.pool();
+    const [result] = await target.execute("UPDATE cron_runs SET status = 'running', started_at = NOW(3) WHERE run_id = ? AND status = 'queued'", [runId]);
     return result.affectedRows === 1;
   }
   async bindLog(runId: string, logId: number): Promise<void> {
@@ -92,9 +101,10 @@ export class CronRunStore {
     } catch (error) { await connection.rollback(); throw error; }
     finally { connection.release(); }
   }
-  async finish(runId: string, status: CronRunStatus, errorCode?: string): Promise<void> {
+  async finish(runId: string, status: CronRunStatus, errorCode?: string, executor?: { execute: (sql: string, values?: any) => Promise<[any, any]> }): Promise<void> {
     // A runner result never overwrites a committed business completion.
-    await this.pool().execute(`UPDATE cron_runs SET runner_finished_at = NOW(3),
+    const target = executor ?? this.pool();
+    await target.execute(`UPDATE cron_runs SET runner_finished_at = NOW(3),
       status = IF(completion_hash IS NULL, ?, status), error_code = ? WHERE run_id = ? AND started_at IS NOT NULL`, [status, errorCode ?? null, runId]);
   }
   async recover(): Promise<void> {

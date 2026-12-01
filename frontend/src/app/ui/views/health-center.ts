@@ -465,9 +465,16 @@ export class HealthCenterPage extends LitElement {
     const s = d.summary;
     const countsKnown = s && [s.pass,s.warn,s.fail,s.deferred,s.total].every(n => Number.isInteger(n) && n >= 0);
 
-    // Separate checks: issues (warn/fail) vs normal (pass/deferred)
+    // Separate checks: issues (warn/fail), passed (pass), and deferred (deferred)
     const issueChecks = d.checks.filter(c => c.status === 'warn' || c.status === 'fail');
-    const normalChecks = d.checks.filter(c => c.status === 'pass' || c.status === 'deferred');
+    const passedChecks = d.checks.filter(c => c.status === 'pass');
+    const deferredChecks = d.checks.filter(c => c.status === 'deferred');
+    const secondaryChecks = [...deferredChecks, ...passedChecks];
+    const toggleCollapsedLabel = passedChecks.length > 0 && deferredChecks.length > 0
+      ? `显示通过（${passedChecks.length}）与推迟（${deferredChecks.length}）`
+      : deferredChecks.length > 0
+        ? `显示推迟检查（${deferredChecks.length}）`
+        : `显示通过检查（${passedChecks.length}）`;
 
     return html`
       <div class="scope-note"><strong>自检与平台观测分开判断</strong>下方通过率只描述本次有效一致性检查。运行日志、信号覆盖和版本部署缺口请在平台观测核对；资源健康沿用接口给出的独立维度。</div>
@@ -536,12 +543,12 @@ export class HealthCenterPage extends LitElement {
         </div>
       ` : ''}
 
-      <!-- Normal checks stay collapsed so anomalies remain the primary focus. -->
+      <!-- Passed and deferred checks stay collapsed with separate counts so deferred items are never labeled as passed. -->
       <div class="check-section-header">
-        <h2>通过与推迟的检查项</h2>
+        <h2>通过与推迟的检查项（通过 ${passedChecks.length} · 推迟 ${deferredChecks.length}）</h2>
         <button class="btn-ghost normal-toggle" @click=${() => { this.showNormalChecks = !this.showNormalChecks; }}>
           ${this.showNormalChecks ? icons['chevron-up'] : icons['chevron-down']}
-          ${this.showNormalChecks ? '收起正常检查' : `显示正常检查（${normalChecks.length}）`}
+          ${this.showNormalChecks ? '收起通过与推迟项' : toggleCollapsedLabel}
         </button>
       </div>
       ${this.showNormalChecks ? html`<div class="check-table-scroll" tabindex="0" role="region" aria-label="自检明细，可横向滚动"><table class="check-table">
@@ -550,13 +557,13 @@ export class HealthCenterPage extends LitElement {
             <th class="col-num">#</th>
             <th class="col-cat">分类</th>
             <th class="col-label">检查项</th>
-            <th class="col-summary">结果</th>
+            <th class="col-summary">结果与说明</th>
             <th class="col-status">状态</th>
             <th class="col-risk">风险</th>
           </tr>
         </thead>
         <tbody>
-          ${normalChecks.map((check, i) => {
+          ${secondaryChecks.map((check, i) => {
             const isCapacity = check.id === 'capacity_sum_match' && Array.isArray(check.details);
             const isExpanded = this.expandedChecks.has(check.id);
             return html`
@@ -566,6 +573,7 @@ export class HealthCenterPage extends LitElement {
                 <td class="col-label">${check.label}</td>
                 <td class="col-summary">
                   ${check.summary}
+                  ${check.status === 'deferred' && check.recommendation ? html`<div style="font-size:12px;color:var(--muted);margin-top:4px;">原因/建议：${check.recommendation}</div>` : nothing}
                   ${isCapacity ? html`
                     <br><button class="expand-btn" @click=${() => this._toggleExpand(check.id)}>
                       ${isExpanded ? '收起 ▲' : '展开详情 ▼'}

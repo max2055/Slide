@@ -133,9 +133,27 @@ export class SystemAuditPage extends LitElement {
     }
   `];
 
+  @state() private appliedRange: { startTime?: string; endTime?: string } = {};
+  private scopeTimeOverridden = false;
+
+  private toLocalDateTimeInput(iso?: string): string {
+    if (!iso) return '';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return '';
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
   override connectedCallback(): void {
     super.connectedCallback();
     this.limit = preferencePageSize();
+    const approvalScope = readApprovalAuditScope();
+    const scope = approvalScope ? null : readResourceContext();
+    if (scope) {
+      this.startTime = this.toLocalDateTimeInput(scope.from);
+      this.endTime = this.toLocalDateTimeInput(scope.to);
+      this.scopeTimeOverridden = false;
+    }
     window.addEventListener('slide-settings-applied', this.settingsApplied);
     window.addEventListener('slide-permissions-loaded',this.accessChanged);
     window.addEventListener('slide-session-expired',this.accessChanged);
@@ -175,6 +193,13 @@ export class SystemAuditPage extends LitElement {
         throw new Error('无效资源观察范围');
       }
       const { startTime, endTime, ...filters } = this.appliedFilters;
+      const effectiveStartTime = this.scopeTimeOverridden
+        ? (startTime ? new Date(startTime).toISOString() : undefined)
+        : (scope?.from ?? (startTime ? new Date(startTime).toISOString() : undefined));
+      const effectiveEndTime = this.scopeTimeOverridden
+        ? (endTime ? new Date(endTime).toISOString() : undefined)
+        : (scope?.to ?? (endTime ? new Date(endTime).toISOString() : undefined));
+      this.appliedRange = { startTime: effectiveStartTime, endTime: effectiveEndTime };
       const response = await apiClient.get<{ items: SystemAuditRecord[]; total: number }>('/audit/logs', {
         params: {
           limit: this.limit,
@@ -182,8 +207,8 @@ export class SystemAuditPage extends LitElement {
           ...(approvalScope || {
             ...filters,
             ...(scope?{resource:`${scope.resource.type}:${scope.resource.id}`}:{}),
-            startTime: scope?.from ?? (startTime ? new Date(startTime).toISOString() : undefined),
-            endTime: scope?.to ?? (endTime ? new Date(endTime).toISOString() : undefined),
+            startTime: effectiveStartTime,
+            endTime: effectiveEndTime,
           }),
         },
       });
@@ -209,12 +234,15 @@ export class SystemAuditPage extends LitElement {
   }
 
   private resetFilters(): void {
+    const approvalScope = readApprovalAuditScope();
+    const scope = approvalScope ? null : readResourceContext();
     this.keyword = '';
     this.eventType = '';
     this.result = '';
     this.requestCategory = '';
-    this.startTime = '';
-    this.endTime = '';
+    this.startTime = scope ? this.toLocalDateTimeInput(scope.from) : '';
+    this.endTime = scope ? this.toLocalDateTimeInput(scope.to) : '';
+    this.scopeTimeOverridden = false;
     void this.load(true);
   }
 
@@ -250,7 +278,7 @@ export class SystemAuditPage extends LitElement {
     const pageStart = this.total === 0 ? 0 : this.offset + 1;
     const pageEnd = Math.min(this.offset + this.limit, this.total);
     return html`
-      ${scope?html`<p>资源 ${scope.resource.type}:${scope.resource.id} · ${scope.from} → ${scope.to}。仅匹配结构化资源审计；旧的未标资源记录不推断为空。</p><a class="btn" href=${scope.returnTo}>返回资源详情</a>`:''}
+      ${scope?html`<p>资源 ${scope.resource.type}:${scope.resource.id} · ${this.appliedRange.startTime ?? scope.from ?? '不限'} → ${this.appliedRange.endTime ?? scope.to ?? '不限'}。仅匹配结构化资源审计；旧的未标资源记录不推断为空。</p><a class="btn" href=${scope.returnTo}>返回资源详情</a>`:''}
       ${approvalScope ? html`<p>审批 #${approvalScope.approvalRequestId} · Operation <span class="mono">${approvalScope.operationId}</span></p>
         <a class="btn" href=${`/approval?auditApproval=${approvalScope.approvalRequestId}`}>返回审批详情</a>` : nothing}
       <div class="page-header">
@@ -273,8 +301,8 @@ export class SystemAuditPage extends LitElement {
               <option value="">全部请求</option><option value="business">业务操作</option><option value="background">后台请求</option>
             </select>
           </app-form-field>
-          <app-form-field label="开始时间"><input type="datetime-local" .value=${this.startTime} @input=${(event: Event) => { this.startTime = (event.target as HTMLInputElement).value; }}></app-form-field>
-          <app-form-field label="结束时间"><input type="datetime-local" .value=${this.endTime} @input=${(event: Event) => { this.endTime = (event.target as HTMLInputElement).value; }}></app-form-field>
+          <app-form-field label="开始时间"><input type="datetime-local" .value=${this.startTime} @input=${(event: Event) => { this.startTime = (event.target as HTMLInputElement).value; this.scopeTimeOverridden = true; }}></app-form-field>
+          <app-form-field label="结束时间"><input type="datetime-local" .value=${this.endTime} @input=${(event: Event) => { this.endTime = (event.target as HTMLInputElement).value; this.scopeTimeOverridden = true; }}></app-form-field>
           <button class="btn" type="button" @click=${this.resetFilters}>重置</button>
           <button class="btn-primary" type="button" @click=${() => this.load(true)}>${icons.search} 查询</button>
         </div>`}

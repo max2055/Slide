@@ -19,7 +19,7 @@ for (const boundary of ['capacity', 'history']) {
   it.each(['switch', 'revoke', 'disconnect'])(`rejects ${boundary} body after headers, then %s`, async action => {
     const el = document.createElement('instance-detail-page') as any;
     document.body.append(el); await el.updateComplete;
-    el.instanceId = 1; el.activeTab = 'capacity';
+    el.instanceId = 1; el.activeTab = 'storage'; el.storageSection = 'capacity';
     const body = deferred();
     const json = vi.fn(() => body.promise);
     authFetch.mockImplementation(async (url: string) => {
@@ -43,7 +43,7 @@ for (const boundary of ['capacity', 'history']) {
 
 it('commits current capacity and history after both bodies finish', async () => {
   const el = document.createElement('instance-detail-page') as any;
-  el.instanceId = 1; el.activeTab = 'capacity';
+  el.instanceId = 1; el.activeTab = 'storage'; el.storageSection = 'capacity';
   authFetch.mockImplementation(async (url: string) => ok(url.includes('/history')
     ? { history: [{ total_size_gb: 42, recorded_at: '2026-10-15T00:00:00Z' }] }
     : { total_size_gb: 42 }));
@@ -57,7 +57,7 @@ async function mountServer() {
   authFetch.mockImplementation(async (url: string) => {
     if (url.endsWith('/diagnostics')) throw new Error('Implicit cache-miss collection');
     if (url.endsWith('/instances')) return ok({ instances: [] });
-    if (url === '/api/resources/overview') return ok({ items: [] });
+    if (url.endsWith('/overview')) return ok({ item: null });
     return ok({ id: Number(url.split('/').at(-1)), os_type: 'rhel', host: 'isolated.invalid', status: 'offline' });
   });
   const el = document.createElement('server-detail') as any;
@@ -72,11 +72,11 @@ it('never requests diagnostics on entry, all diagnostic tabs, refresh or resourc
   const tabs = [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
   const selected = () => root.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim();
   expect(el.server.os_type).toBe('rhel');
-  expect(selected()).toBe('日志');
+  expect(selected()).toBe('诊断');
+  expect(el.diagnosticSection).toBe('logs');
   const reads = () => authFetch.mock.calls.filter(([url]) => url === '/api/servers/1').length;
   for (const [key, label] of [
-    ['overview', '概览'], ['diagnostics', '诊断'], ['network', '网络'],
-    ['processes', '进程'], ['services', '服务'], ['logs', '日志'],
+    ['metrics', '指标与趋势'], ['diagnostics', '诊断'], ['related', '关联资源'],
   ]) {
     tabs.find(tab => tab.textContent?.trim() === label)!.click();
     await el.updateComplete;
@@ -84,20 +84,28 @@ it('never requests diagnostics on entry, all diagnostic tabs, refresh or resourc
     expect(new URLSearchParams(location.search).get('detailTab')).toBe(key);
 
     const before = reads();
-    root.querySelector<HTMLButtonElement>('.header .btn-refresh')!.click();
+    root.querySelector<HTMLButtonElement>('.rd-header .btn-refresh')!.click();
     await settle();
     await el.updateComplete;
     expect(reads()).toBe(before + 1);
     expect(selected()).toBe(label);
   }
-  const panel = root.querySelector('server-diagnostic-panel')!;
+  tabs.find(tab => tab.textContent?.trim() === '诊断')!.click();
+  await el.updateComplete;
+  const diagButtons = [...root.querySelectorAll<HTMLButtonElement>('[role="group"] button')];
+  for (const label of ['全部', '网络现场', '进程', '服务', '日志']) {
+    diagButtons.find(btn => btn.textContent?.trim() === label)!.click();
+    await el.updateComplete;
+  }
+  const panel = root.querySelector('server-diagnostic-panel') as any;
+  await panel.updateComplete;
   expect(panel.shadowRoot?.textContent).toContain('未取得近期系统日志，样本数量未知');
   history.replaceState({}, '', '/server-detail?id=2');
   el.serverId = 2;
   await settle();
   await el.updateComplete;
   expect(el.server.id).toBe(2);
-  expect(selected()).toBe('概览');
+  expect(selected()).toBe('指标与趋势');
   expect(el.diagnostics).toBeNull();
   expect(authFetch.mock.calls.filter(([url]) => /diagnostics/.test(url))).toEqual([]);
 });

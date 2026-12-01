@@ -4,7 +4,7 @@ import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
 import "../components/resource-metric-browser.js";
 import "../components/resource-collection-section.js";
-import { freshness, runState, type Overview, type OverviewItem, returnToDashboard } from './dashboard-model.js';
+import { freshness, runState, stateReason, type Overview, type OverviewItem, returnToDashboard } from './dashboard-model.js';
 import { LitElement, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { authFetch } from "../../../api/index.js";
@@ -20,6 +20,7 @@ import type {
   NetworkDeviceInterface,
 } from "../../../api/generated/public-api.js";
 import { showToast } from "../components/app-toast-container.js";
+import { detailStatusBadge, formatObservedAt, resourceDetailHeaderStyles } from "../components/resource-detail-header-styles.js";
 import { metricRequest } from '../components/metric-api.js';
 import { networkDeviceLabel, networkDeviceError } from './network-device-labels.js';
 import "../components/app-badge.js";
@@ -29,7 +30,7 @@ import "../components/app-dialog.js";
 import "../components/app-empty-state.js";
 import "../components/app-form-field.js";
 
-const networkDetailTabs = ["overview", "metrics", "interfaces", "relations", "backups", "collection"] as const;
+const networkDetailTabs = ["metrics", "interfaces", "relations", "backups"] as const;
 type DetailTab = (typeof networkDetailTabs)[number];
 
 const backupTimeZone = '北京时间（UTC+8）';
@@ -64,7 +65,8 @@ export class NetworkDeviceDetail extends LitElement {
   @state() private backups: ConfigBackupSummary[] = [];
   @state() private backupsLoading = false;
   @state() private scheduleLoading = false;
-  @state() private activeTab: DetailTab = 'overview';
+  @state() private activeTab: DetailTab = 'metrics';
+  @state() private showCollectionDialog = false;
   @state() private loading = true;
   @state() private error: string | null = null;
   @state() private backupLoading = false;
@@ -91,6 +93,7 @@ export class NetworkDeviceDetail extends LitElement {
   private onAccessChanged = () => {
     ++this.contextVersion; ++this.interfaceRequest; ++this.overviewRequest;
     this.device = null; this.relations = []; this.backups = []; this.selectedBackup = null; this.backupSchedule = null;
+    this.showCollectionDialog = false;
     this.interfaces = []; this.overview = null; this.lastRead = null; this.loading = false;
     this.interfaceFreshness = new Map();
     this.error = '权限或登录状态已变更，请重新打开资源。';
@@ -119,13 +122,20 @@ export class NetworkDeviceDetail extends LitElement {
 
   private syncDetailTab() {
     const id = this.validId();
-    this.activeTab = id === null ? 'overview' : readDetailTab('network_device', id, networkDetailTabs);
+    const explicit = new URLSearchParams(location.search).get('detailTab');
+    this.showCollectionDialog = explicit === 'collection';
+    if (explicit === 'collection') {
+      this.activeTab = 'metrics';
+      return;
+    }
+    this.activeTab = id === null ? 'metrics' : readDetailTab('network_device', id, networkDetailTabs);
   }
 
   private onPopState = () => {
     const id = detailResourceId('network_device');
     if (id !== null && id === this.validId()) {
-      this.setDetailTab(readDetailTab('network_device', id, networkDetailTabs), true);
+      this.syncDetailTab();
+      if (this.activeTab === 'interfaces') void this.loadInterfaces();
     }
   };
 
@@ -148,7 +158,7 @@ export class NetworkDeviceDetail extends LitElement {
     return body as T;
   }
 
-  async loadContext(): Promise<void> {
+  async loadContext(preserveUiState = false): Promise<void> {
     const id = this.validId();
     if (id === null) {
       this.onAccessChanged();
@@ -156,15 +166,18 @@ export class NetworkDeviceDetail extends LitElement {
       this.error = "网络设备 ID 无效";
       return;
     }
+    const sameDevice = preserveUiState && this.device?.id === id;
     const version = ++this.contextVersion;
-    this.device = null; this.relations = []; this.backups = []; this.backupSchedule = null; this.selectedBackup = null;
-    this.interfaces = []; ++this.interfaceRequest; this.interfacesError = ''; this.interfacesLoading = false;
-    this.interfaceFreshness = new Map();
-    this.interfaceSearch = ''; this.interfaceStatus = ''; this.lastRead = null;
-    this.backupLoading = false; this.selectedBackupLoading = false; this.scheduleSaving = false;
+    if (!sameDevice) {
+      this.device = null; this.relations = []; this.backups = []; this.backupSchedule = null; this.selectedBackup = null;
+      this.interfaces = []; ++this.interfaceRequest; this.interfacesError = ''; this.interfacesLoading = false;
+      this.interfaceFreshness = new Map();
+      this.interfaceSearch = ''; this.interfaceStatus = ''; this.lastRead = null;
+      this.backupLoading = false; this.selectedBackupLoading = false; this.scheduleSaving = false;
+      this.loading = true;
+    }
     void this.loadOverview(id, version);
     if (this.activeTab === 'interfaces') void this.loadInterfaces(id, version);
-    this.loading = true;
     this.error = null;
     try {
       const device = await this.json<NetworkDevice>(`/api/network-devices/${id}`);
@@ -178,6 +191,9 @@ export class NetworkDeviceDetail extends LitElement {
       if (version !== this.contextVersion || id !== this.validId()) return;
       this.relationsError=relations.status==='rejected'?networkDeviceError(relations.reason,'关联资源读取失败'):'';
       this.relations=relations.status==='fulfilled'&&Array.isArray(relations.value.relations)?relations.value.relations:[];
+      if (sameDevice && this.activeTab === 'metrics') {
+        await this.querySelector<import('../components/resource-metric-browser.js').ResourceMetricBrowser>('resource-metric-browser')?.load();
+      }
     } catch (error) {
       if (version === this.contextVersion) this.error = networkDeviceError(error, '无法加载网络设备');
     } finally {
@@ -190,9 +206,9 @@ export class NetworkDeviceDetail extends LitElement {
     const current = () => version === this.contextVersion && id === this.validId() && request === this.overviewRequest;
     this.overview = null; this.overviewError = ''; this.overviewLoading = true;
     try {
-      const body = await this.json<Overview>('/api/resources/overview');
+      const body = await this.json<Overview & { item?: OverviewItem }>(`/api/resources/network_device/${id}/overview`);
       if (!current()) return;
-      const item = body.items?.find(row => row?.resource?.type === 'network_device' && row.resource.id === id);
+      const item = body.item ?? body.items?.find(row => row?.resource?.type === 'network_device' && row.resource.id === id);
       if (item && (!Array.isArray(item.gaps) || typeof item.status !== 'string' || typeof item.quality !== 'string' || !Number.isFinite(item.unresolvedAlerts))) throw new Error('资源概览格式异常');
       this.overview = item ?? null;
       if (!item) this.overviewError = '当前快照未包含此资源，状态无法确认。';
@@ -246,36 +262,27 @@ export class NetworkDeviceDetail extends LitElement {
 
   private renderInterfaces() {
     const rows = this.interfaces.filter(row => (!this.interfaceStatus || row.operStatus === this.interfaceStatus) && `${row.ifName} ${row.ifAlias ?? ''} ${row.ifIndex}`.toLowerCase().includes(this.interfaceSearch.trim().toLowerCase()));
-    const status = (value: string) => ({up:'已启用',down:'已停用',testing:'测试中',unknown:'未知',notPresent:'不存在',lowerLayerDown:'下层链路中断',dormant:'休眠'}[value] ?? value);
+    const adminStatusLabel = (value: string) => ({ up: '已启用', down: '已停用', testing: '测试中', unknown: '未知' }[value] ?? value);
+    const operStatusLabel = (value: string) => ({ up: '链路正常', down: '链路断开', testing: '测试中', unknown: '未知', notPresent: '不存在', lowerLayerDown: '下层链路中断', dormant: '休眠' }[value] ?? value);
     return html`<app-card><h2 slot="header">网络接口</h2><div class="interface-filters">
       <label>名称或别名 <input aria-label="接口名称或别名" .value=${this.interfaceSearch} @input=${(e:Event)=>this.interfaceSearch=(e.target as HTMLInputElement).value}></label>
-      <label>运行状态 <select aria-label="接口运行状态" .value=${this.interfaceStatus} @change=${(e:Event)=>this.interfaceStatus=(e.target as HTMLSelectElement).value}><option value="">全部状态</option>${[...new Set([...this.interfaces.map(row=>row.operStatus), this.interfaceStatus].filter(Boolean))].map(value=>html`<option value=${value}>${status(value)}</option>`)}</select></label>
+      <label>运行状态 <select aria-label="接口运行状态" .value=${this.interfaceStatus} @change=${(e:Event)=>this.interfaceStatus=(e.target as HTMLSelectElement).value}><option value="">全部状态</option>${[...new Set([...this.interfaces.map(row=>row.operStatus), this.interfaceStatus].filter(Boolean))].map(value=>html`<option value=${value}>${operStatusLabel(value)}</option>`)}</select></label>
       <button aria-busy=${String(this.interfacesLoading)} class="btn btn-refresh" ?disabled=${this.interfacesLoading} @click=${()=>this.loadInterfaces()}>${this.interfacesError ? "重试读取接口" : "刷新接口"}</button>
     </div>${!this.interfacesLoading && !this.interfacesError ? html`<p class="meta">显示 ${rows.length} / ${this.interfaces.length} 个已保存接口。实测流量见「指标与趋势」。最后发现时间不代表当前在线。</p>` : nothing}
-      ${this.interfacesError ? html`<p role="alert" class="error">${this.interfacesError}</p>` : this.interfacesLoading ? html`<p role="status">正在读取接口…</p>` : rows.length ? html`<app-data-table tabindex="0" role="region" aria-label="接口列表，可横向滚动" .dense=${true} .columns=${[{key:'name',label:'接口 / 别名'},{key:'status',label:'管理 / 运行状态（发现时）'},{key:'speed',label:'标称容量'},{key:'seen',label:'最后发现'}]}
+      ${this.interfacesError ? html`<p role="alert" class="error">${this.interfacesError}</p>` : this.interfacesLoading ? html`<p role="status">正在读取接口…</p>` : rows.length ? html`<app-data-table tabindex="0" role="region" aria-label="接口列表，可横向滚动" .dense=${true} .columns=${[{key:'name',label:'接口 / 别名'},{key:'status',label:'管理 / 运行状态（发现时）'},{key:'speed',label:'标称容量'},{key:'seen',label:'最后发现'},{key:'actions',label:'操作'}]}
         .rows=${rows.map(row => {
           const state = this.interfaceFreshness.get(row.ifIndex);
           return {
             name: html`<strong>${row.ifName}</strong><div>${row.ifAlias || '无别名'} · #${row.ifIndex}</div>`,
-            status: `${status(row.adminStatus)} / ${status(row.operStatus)}`,
+            status: `${adminStatusLabel(row.adminStatus)} / ${operStatusLabel(row.operStatus)}`,
             speed: row.speedBps === null ? '未知' : `${row.speedBps} bit/s`,
             seen: html`${row.lastSeenAt ? html`<time datetime=${row.lastSeenAt}>${new Date(row.lastSeenAt).toLocaleString('zh-CN')}</time>` : '未知'}
               ${state === 'stale' ? html`<div><app-badge variant="warn">发现记录已过期</app-badge></div>`
                 : state === undefined ? html`<div><app-badge variant="muted">发现时效待确认</app-badge></div>` : nothing}`,
+            actions: html`<button class="btn-ghost" type="button" @click=${() => this.setDetailTab('metrics')}>查看指标</button>`,
           };
         })}></app-data-table>` : html`<app-empty-state title=${this.interfaces.length ? '没有匹配的接口' : '设备没有已保存的接口记录'} description="接口记录缺失不代表设备没有接口，也不能推断设备健康。"></app-empty-state>`}
     </app-card>`;
-  }
-  private renderOverview() {
-    const item = this.overview, state = item ? runState(item) : 'unknown';
-    return html`<div class="overview-grid"><app-card><h2 slot="header">当前需要关注</h2>
-      ${this.overviewLoading ? html`<p role="status">正在读取资源状态与证据…</p>` : nothing}${this.overviewError ? html`<p role="alert">${this.overviewError}</p>` : nothing}
-      <h3>${({normal:'当前观测未提示运行异常',abnormal:'存在需要核对的异常',unavailable:'资源当前不可用',unknown:'当前证据不足以判断运行状态'})[state]}</h3>
-      <p>${item && !item.gaps.includes('ALERTS_UNAVAILABLE') ? `未解决告警 ${item.alertsTruncated ? '至少 ' : ''}${item.unresolvedAlerts} 项。` : '告警证据尚不可用。'} 状态只反映已有观测。</p>
-      <button class="btn" @click=${()=>this.setDetailTab('metrics')}>核对指标与时间范围</button><button class="btn" @click=${()=>this.setDetailTab('interfaces')}>查看接口维度</button>
-      <section><h3>证据缺口</h3><p>${!item ? '尚未取得此资源的证据快照。' : freshness(item)!=='fresh' ? '观测缺失、过期或读取失败，请核对观测时间与监控配置。' : item.quality!=='good' || item.gaps.length ? '当前证据不完整，请核对指标能力、告警与关联关系。' : '当前快照未报告缺口；不代表已覆盖全部信号。'}</p>
-      <button class="btn" @click=${()=>this.setDetailTab('collection')}>查看监控配置</button>${item?.gaps.length ? html`<details><summary>查看缺口原始标识</summary>${item.gaps.join(' · ')}</details>` : nothing}</section>
-    </app-card><app-card><h2 slot="header">资源与能力</h2><dl><dt>设备</dt><dd>${this.device!.host}:${this.device!.snmp_port}</dd><dt>型号</dt><dd>${this.device!.model || '未知'}</dd><dt>最近状态检查（含失败尝试）</dt><dd>${this.device!.last_check_at ? new Date(this.device!.last_check_at).toLocaleString('zh-CN') : '未知'}</dd><dt>可用证据</dt><dd>指标、接口、关联关系、配置备份；以各页实际读取结果为准。</dd></dl></app-card></div>`;
   }
 
   private async loadBackupList() {
@@ -472,11 +479,38 @@ export class NetworkDeviceDetail extends LitElement {
     </app-card>`;
   }
 
+  private closeCollectionDialog(e?: Event) {
+    e?.preventDefault();
+    const section = this.querySelector<import('../components/resource-collection-section.js').ResourceCollectionSection>('resource-collection-section');
+    if (section) section.confirmDiscard(() => { this.showCollectionDialog = false; void this.loadContext(true); });
+    else this.showCollectionDialog = false;
+  }
+
   render() {
     const id = this.validId();
+    const canManage = hasListPermission('network_devices:manage');
+    const alertsHref = id ? `/events?${new URLSearchParams({
+      view: 'aggregate',
+      resource: `network_device:${id}`,
+      from: new Date(Date.now() - 24 * 3600_000).toISOString(),
+      to: new Date().toISOString(),
+      returnTo: location.pathname + location.search,
+    })}` : '';
+    const netState = this.overview ? runState(this.overview) : 'unknown';
+    const badge = detailStatusBadge(netState, this.overview);
+    const observedText = formatObservedAt(this.overview?.observedAt);
+    const vendorLabel = this.device ? [this.device.vendor === 'cisco' ? 'Cisco' : 'Huawei', this.device.model].filter(Boolean).join(' ') : '';
+    const metaParts = this.device ? [
+      `${this.device.host}:${this.device.snmp_port}`,
+      vendorLabel,
+      this.device.os_version || '',
+      observedText ? `最近采集 ${observedText}` : '',
+    ].filter(Boolean) : [];
+    const showStatusNote = netState === 'critical' || netState === 'warning';
     const backupDisabledReason = !hasListPermission('network_devices:backup') ? '需要 network_devices:backup 权限'
       : this.device?.hasSshCredential === false ? '请在配置备份页签查看 SSH 配置要求' : '';
     return html`<style>
+      ${resourceDetailHeaderStyles.cssText}
       network-device-detail { display:block; min-width:0; }
       network-device-detail .overview-grid { display:grid;grid-template-columns:2fr 1fr;gap:var(--space-md); }
       network-device-detail h2 { margin:0;font-size:16px; }
@@ -522,11 +556,37 @@ export class NetworkDeviceDetail extends LitElement {
       network-device-detail .header-actions { width:100%; }
       network-device-detail .header-actions .btn, network-device-detail .header-actions .btn-primary { flex:1; justify-content:center; } }
     </style>
-    ${id === null ? html`<div class="error">网络设备 ID 无效</div>` : this.loading ? html`<div class="loading" role="status">正在加载设备数据…</div>` : this.error ? html`<div class="error" role="alert">${this.error}<br><button class="btn" @click=${this.navigateBack}>返回列表</button><button class="btn" type="button" @click=${this.loadContext}>重试</button></div>` : this.device ? html`<div class="page">
-      <div class="header"><div class="title"><button class="btn-ghost" type="button" @click=${this.navigateBack}>${icons["chevron-left"]} 网络设备</button><h1>${this.device.label || this.device.name}</h1><div class="meta">${this.device.host}:${this.device.snmp_port} · ${this.device.vendor === "cisco" ? "Cisco" : "Huawei"} ${this.device.model || "型号未知"} · ${this.device.os_version || "版本未知"} · 观测于 ${this.overview?.observedAt ? new Date(this.overview.observedAt).toLocaleString('zh-CN') : '未知'}</div><div class="meta">详情成功读取：${this.lastRead ? new Date(this.lastRead).toLocaleString('zh-CN') : '未知'}（非资源观测）</div></div><div class="header-actions"><app-badge variant=${this.overview && ['abnormal','unavailable'].includes(runState(this.overview)) ? 'warn' : 'muted'}>${this.overview ? ({normal:'当前观测未提示异常',abnormal:'异常',unavailable:'不可用',unknown:'待确认'})[runState(this.overview)] : '待确认'}</app-badge><button class="btn btn-refresh" type="button" @click=${this.loadContext} .disabled=${this.backupLoading || this.scheduleSaving}>刷新</button><button class="btn-primary" type="button" @click=${this.captureBackup} .disabled=${this.backupLoading || Boolean(backupDisabledReason)} title=${backupDisabledReason || '立即备份'}>${icons.save} ${this.backupLoading ? "备份中…" : "立即备份"}</button></div></div>
-      <resource-investigation-links resourceType="network_device" .resourceId=${id}></resource-investigation-links>
-      <div class="tabs" @keydown=${detailTabKeydown} role="tablist" aria-label="网络设备详情页签">${networkDetailTabs.map((tab) => html`<button role="tab" aria-selected=${String(this.activeTab === tab)} class="tab ${this.activeTab === tab ? "active" : ""}" type="button" @click=${() => this.setDetailTab(tab)}>${tab === "metrics" ? "指标与趋势" : tab === "collection" ? "监控配置" : tab === "overview" ? "概览" : tab === "interfaces" ? "接口" : tab === "relations" ? "关联资源" : "配置备份"}</button>`)}</div>
-      ${this.activeTab === "collection" ? html`<resource-collection-section resourceType="network_device" .resourceId=${this.validId()}></resource-collection-section>` : this.activeTab === 'overview' ? this.renderOverview() : this.activeTab === 'interfaces' ? this.renderInterfaces() : this.activeTab === 'metrics' ? html`<resource-metric-browser resourceType="network_device" .resourceId=${this.validId()}></resource-metric-browser>` : this.activeTab === "relations" ? this.renderRelations() : html`${this.renderBackupSchedule()}${this.renderBackups()}`}
+    ${id === null ? html`<div class="error">网络设备 ID 无效</div>` : this.loading ? html`<div class="loading" role="status">正在加载设备数据…</div>` : this.error ? html`<div class="error" role="alert">${this.error}<br><button class="btn" @click=${this.navigateBack}>返回列表</button><button class="btn" type="button" @click=${() => this.loadContext(false)}>重试</button></div>` : this.device ? html`<div class="page">
+      <div class="rd-header" style="margin-bottom:0;">
+        <div class="rd-header__top">
+          <div class="rd-header__identity">
+            <button class="rd-back-btn" type="button" @click=${this.navigateBack} title="返回网络设备列表" aria-label="返回列表">${icons["chevron-left"]}</button>
+            <div class="rd-title-block">
+              <div class="rd-title-row">
+                <h1 class="rd-title">${this.device.label || this.device.name}</h1>
+                <app-badge title=${!this.overview && this.overviewError ? this.overviewError : stateReason(this.overview)} variant=${badge.variant}>${badge.label}</app-badge>
+                ${showStatusNote ? html`<span class="rd-status-note">${stateReason(this.overview)}</span>`
+                  : !this.overview && this.overviewError ? html`<span class="rd-status-note" role="status">${this.overviewError}</span>` : nothing}
+                ${this.overview && !this.overview.gaps.includes('ALERTS_UNAVAILABLE') && !this.overview.gaps.includes('ALERTS_FORBIDDEN') && this.overview.unresolvedAlerts > 0 ? html`<a class="btn btn-sm" href=${alertsHref} title="查看该资源近 24 小时相关聚合事件（数量口径为当前全部未解决告警，可能与窗口内聚合事件条数不同）">未解决告警 ${this.overview.alertsTruncated ? '至少 ' : ''}${this.overview.unresolvedAlerts} · 近期事件</a>` : nothing}
+              </div>
+              <div class="rd-meta">${metaParts.join(' · ')}</div>
+            </div>
+          </div>
+          <div class="rd-actions">
+            <button class="btn" type="button" @click=${() => { this.showCollectionDialog = true; }} title=${canManage ? '编辑监控配置' : '查看监控配置（只读）'}>监控配置</button>
+            <button class="btn-primary" type="button" @click=${this.captureBackup} .disabled=${this.backupLoading || Boolean(backupDisabledReason)} title=${backupDisabledReason || '立即备份'}>${icons.save} ${this.backupLoading ? "备份中…" : "立即备份"}</button>
+            <button class="btn btn-refresh" type="button" @click=${() => this.loadContext(true)} .disabled=${this.backupLoading || this.scheduleSaving}>刷新</button>
+          </div>
+        </div>
+        <div class="rd-tabs-bar">
+          <div class="rd-tabs" @keydown=${detailTabKeydown} role="tablist" aria-label="网络设备详情页签">${networkDetailTabs.map((tab) => html`<button role="tab" aria-selected=${String(this.activeTab === tab)} class="rd-tab ${this.activeTab === tab ? "active" : ""}" type="button" @click=${() => this.setDetailTab(tab)}>${tab === "metrics" ? "指标与趋势" : tab === "interfaces" ? "接口" : tab === "relations" ? "关联资源" : "配置备份"}</button>`)}</div>
+          <resource-investigation-links resourceType="network_device" .resourceId=${id}></resource-investigation-links>
+        </div>
+      </div>
+      ${this.activeTab === 'interfaces' ? this.renderInterfaces() : this.activeTab === "relations" ? this.renderRelations() : this.activeTab === 'backups' ? html`${this.renderBackupSchedule()}${this.renderBackups()}` : html`<resource-metric-browser resourceType="network_device" .resourceId=${this.validId()} @open-collection-config=${() => { this.showCollectionDialog = true; }}></resource-metric-browser>`}
+      <app-dialog .open=${this.showCollectionDialog} size="xl" title=${`${this.device.label || this.device.name} · 监控配置`} @app-dialog-close=${(e: Event) => this.closeCollectionDialog(e)}>
+        ${this.showCollectionDialog ? html`<resource-collection-section mode="edit" resourceType="network_device" .resourceId=${id}></resource-collection-section>` : nothing}
+      </app-dialog>
     </div>` : nothing}
     ${this.selectedBackup ? html`<app-dialog .open=${true} size="xl" title=${`配置备份 v${this.selectedBackup.versionNo}`} @app-dialog-close=${() => (this.selectedBackup = null)}><p class="meta">备份时间 ${formatBackupTime(this.selectedBackup.collectedAt)} ${backupTimeZone} · SHA-256 ${this.selectedBackup.contentSha256}</p><pre class="preview">${this.selectedBackup.preview}</pre><div slot="footer"><button class="btn" type="button" @click=${() => (this.selectedBackup = null)}>关闭</button></div></app-dialog>` : nothing}`;
   }

@@ -17,10 +17,11 @@ export const operationsStyles = css`${sharedBtnStyles}
   .toolbar { justify-content:flex-start; margin-bottom:var(--space-md); align-items:end; }
   .toolbar label { flex:1 1 140px; max-width:340px; }
   label { display:grid; gap:var(--space-xs); min-width:0; font-size:var(--text-base); }
-  input,select,textarea { box-sizing:border-box; min-width:0; width:100%; padding:var(--space-sm); border:1px solid var(--border-strong); border-radius:var(--radius-sm); background:var(--input-bg); color:var(--text); font:inherit; }
+  label:has(> input[type=checkbox]) { display:inline-flex; align-items:flex-start; gap:var(--space-sm); cursor:pointer; line-height:1.5; }
+  input,select,textarea { box-sizing:border-box; min-width:0; width:100%; padding:8px 10px; border:1px solid var(--border-strong); border-radius:var(--radius-sm); background:var(--input-bg); color:var(--text); font:inherit; font-size:var(--text-base); }
   input:focus-visible,select:focus-visible,textarea:focus-visible { outline:2px solid var(--ring); outline-offset:2px; }
-  input[type=checkbox] { width:auto; }
-  .check { display:flex; align-items:start; gap:var(--space-sm); }
+  input[type=checkbox] { width:auto; margin:3px 0 0; flex-shrink:0; accent-color:var(--accent); }
+  .check { display:inline-flex; align-items:flex-start; gap:var(--space-sm); cursor:pointer; line-height:1.5; }
   .row { padding:var(--space-md) 0; border-bottom:1px solid var(--border); }
   .row:last-child { border-bottom:0; }
   .row .btn-ghost { white-space:normal; text-align:left; font-size:var(--text-lg); padding-inline:0; }

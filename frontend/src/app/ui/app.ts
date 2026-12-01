@@ -431,7 +431,7 @@ export class SlideApp extends LitElement {
 
   private readonly navigateHandler = (e: Event) => {
     const connectionGeneration = this.connectGeneration;
-    const { tab, id, session, serverId, networkDeviceId, investigationId, editResourceId } = (e as CustomEvent).detail;
+    const { tab, id, session, serverId, networkDeviceId, investigationId, editResourceId, alertId, reportId } = (e as CustomEvent).detail;
     const effectiveServerId = serverId ?? (tab === "server-detail" ? id : undefined);
     const effectiveNetworkDeviceId = networkDeviceId ?? (tab === "network-device-detail" ? id : undefined);
     if (tab) {
@@ -473,6 +473,8 @@ export class SlideApp extends LitElement {
         networkDeviceId: effectiveNetworkDeviceId,
         investigationId,
         editResourceId,
+        alertId,
+        reportId,
       });
       // setTab already created this history entry; enrich it with view context.
       window.history.replaceState({}, "", url);

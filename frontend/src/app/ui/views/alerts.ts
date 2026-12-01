@@ -221,7 +221,21 @@ export class AlertsPage extends LitElement {
       border-bottom: 1px solid var(--border);
       color: var(--text);
       vertical-align: middle;
+      overflow-wrap: anywhere;
     }
+
+    .notifications-stack {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-lg);
+    }
+
+    .dead-letter-table .col-dl-id { width: 24%; }
+    .dead-letter-table .col-dl-ref { width: 12%; }
+    .dead-letter-table .col-dl-attempts { width: 8%; white-space: nowrap; }
+    .dead-letter-table .col-dl-error { width: 28%; }
+    .dead-letter-table .col-dl-time { width: 16%; white-space: nowrap; }
+    .dead-letter-table .col-dl-action { width: 12%; white-space: nowrap; }
 
     .table tbody tr {
       transition: background var(--duration-fast) ease;
@@ -575,10 +589,17 @@ export class AlertsPage extends LitElement {
   @state() private baselineFilterMetric = '';
 
   override firstUpdated() {
-    // Check URL params for auto-filtering from server-detail navigation
+    // Check URL params for auto-filtering from server-detail navigation or direct alert link
     const params = new URLSearchParams(window.location.search);
     const tabParam = params.get("tab");
     const idParam = params.get("id");
+    const alertIdParam = params.get("alertId");
+    if (alertIdParam && /^[1-9]\d*$/.test(alertIdParam)) {
+      const targetAlertId = Number(alertIdParam);
+      if (Number.isSafeInteger(targetAlertId) && targetAlertId > 0) {
+        void this._openAlertById(targetAlertId);
+      }
+    }
     if (tabParam === "alerts" && idParam) {
       // Auto-load servers list to populate the filter dropdown
       authFetch("/api/servers").then(res => {
@@ -590,6 +611,31 @@ export class AlertsPage extends LitElement {
         this.filterTargetType = 'server';
         this.filterServerId = Number(idParam);
       }).catch(() => {});
+    }
+  }
+
+  private async _openAlertById(alertId: number) {
+    const existing = this.alerts.find((a) => a.id === alertId);
+    if (existing) {
+      this._openAlertDetail(existing);
+      return;
+    }
+    try {
+      const res = await authFetch(`/api/alerts?alert_id=${encodeURIComponent(String(alertId))}&limit=1`);
+      if (!res.ok) {
+        showToast(res.status === 403 ? `无权查看告警 #${alertId}` : `定位告警 #${alertId} 失败（HTTP ${res.status}）`, 'error');
+        return;
+      }
+      const data = await res.json();
+      const items: Alert[] = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+      const matched = items.find((a) => Number(a.id) === alertId);
+      if (matched) {
+        this._openAlertDetail(matched);
+      } else {
+        showToast(`未找到告警 #${alertId}，或当前无权查看`, 'error');
+      }
+    } catch {
+      showToast(`定位告警 #${alertId} 失败，请稍后重试`, 'error');
     }
   }
 
@@ -685,7 +731,7 @@ export class AlertsPage extends LitElement {
       case 'baselines':
         return this._renderBaselines();
       case 'notifications':
-        return html`<notification-deliveries></notification-deliveries>${this._renderNotificationRecovery()}`;
+        return html`<div class="notifications-stack"><notification-deliveries></notification-deliveries>${this._renderNotificationRecovery()}</div>`;
       default:
         return this._renderAlertsTab();
     }
@@ -870,6 +916,7 @@ export class AlertsPage extends LitElement {
         @alert-acknowledge=${(e: CustomEvent) => { const a = this.alerts.find(x => x.id === e.detail.id); if (a) this._acknowledge(a); }}
         @alert-rca=${(e: CustomEvent) => { const a = this.alerts.find(x => x.id === e.detail.id); if (a) this._startRCA(a); }}
         @alert-navigate-instance=${(e: CustomEvent) => this._navigateToInstance(e.detail.id)}
+        @alert-navigate-server=${(e: CustomEvent) => this._navigateToServer(e.detail.id)}
         @alert-navigate-network-device=${(e: CustomEvent) => this._navigateToNetworkDevice(e.detail.id)}
         @alert-navigate-chat=${(e: CustomEvent) => this._navigateToChat(e.detail.sessionKey)}
         @alert-create=${() => {
@@ -1013,18 +1060,28 @@ export class AlertsPage extends LitElement {
         ` : this.notificationDeadLetters === null ? html`<div role="status">尚未加载通知死信</div>`
         : this.notificationDeadLetters.length ? html`
           <div class="table-wrap">
-            <table class="table">
-              <thead><tr><th>任务</th><th>告警 / 渠道</th><th>尝试</th><th>失败原因</th><th>创建时间</th><th>操作</th></tr></thead>
-              <tbody>${this.notificationDeadLetters.map((job) => html`
+            <table class="table dead-letter-table">
+              <thead><tr><th class="col-dl-id">任务</th><th class="col-dl-ref">告警 / 渠道</th><th class="col-dl-attempts">尝试</th><th class="col-dl-error">失败原因</th><th class="col-dl-time">创建时间</th><th class="col-dl-action">操作</th></tr></thead>
+              <tbody>${this.notificationDeadLetters.map((job) => {
+                const isRestricted = Boolean((job as any).restricted) || (job as any).replayable === false;
+                const reasonCode = (job as any).restriction_reason as string | undefined;
+                const restrictedLabel = reasonCode === 'DELIVERY_SOURCE_MISSING'
+                  ? '受限 · 业务引用缺失'
+                  : reasonCode === 'DELIVERY_PAYLOAD_INVALID'
+                    ? '受限 · 投递负载无效'
+                    : '受限记录';
+                return html`
                 <tr>
                   <td><code>${job.id}</code></td>
                   <td>${job.payload.alertId ?? '—'} / ${job.payload.channelId ?? '—'}</td>
-                  <td>${job.attempts}</td>
-                  <td>${job.lastError || '—'}</td>
-                  <td>${new Date(job.createdAt).toLocaleString('zh-CN')}</td>
-                  <td><button class="btn-primary" @click=${() => { this.replayingNotification = job; this.notificationReplayReason = ''; }}>重放</button></td>
+                  <td class="col-dl-attempts">${job.attempts}</td>
+                  <td>${isRestricted ? html`<app-badge variant="warn">${restrictedLabel}</app-badge> ${job.lastError || ''}` : (job.lastError || '—')}</td>
+                  <td class="col-dl-time">${new Date(job.createdAt).toLocaleString('zh-CN')}</td>
+                  <td class="col-dl-action">${isRestricted
+                    ? html`<span style="font-size:var(--text-xs);color:var(--muted);">受限不可重放</span>`
+                    : html`<button class="btn-primary" @click=${() => { this.replayingNotification = job; this.notificationReplayReason = ''; }}>重放</button>`}</td>
                 </tr>
-              `)}</tbody>
+              `; })}</tbody>
             </table>
           </div>
         ` : html`<app-empty-state title="没有待重放的通知" description="失败投递达到重试上限后会显示在这里。"></app-empty-state>`}
@@ -1039,8 +1096,16 @@ export class AlertsPage extends LitElement {
   }
 
   private _navigateToInstance(instanceId: number) {
+    if (!Number.isSafeInteger(instanceId) || instanceId <= 0) return;
     window.dispatchEvent(new CustomEvent("slide-navigate", {
       detail: { tab: "instance-detail", id: instanceId },
+    }));
+  }
+
+  private _navigateToServer(serverId: number) {
+    if (!Number.isSafeInteger(serverId) || serverId <= 0) return;
+    window.dispatchEvent(new CustomEvent("slide-navigate", {
+      detail: { tab: "server-detail", serverId },
     }));
   }
 

@@ -61,4 +61,81 @@ describe("alert-list network-device targets", () => {
     next?.click();
     expect(newPage).toBe(1);
   });
+
+  it("navigates valid server targets and hides invalid links/acknowledge on anomalous alert targets", async () => {
+    const element = document.createElement("alert-list") as any;
+    element.alerts = [
+      {
+        id: 10,
+        instance_id: null,
+        server_id: 1,
+        server_name: "Qualification server RCA",
+        target_type: "server",
+        alert_type: "availability",
+        severity: "critical",
+        title: "Server CPU high",
+        message: "cpu 95%",
+        status: "unread",
+        acknowledged: false,
+        created_at: "2026-11-29T00:00:00.000Z",
+      },
+      {
+        id: 11,
+        instance_id: null,
+        instance_name: "实例 #null",
+        server_id: null,
+        target_type: "instance",
+        target_anomaly: "TARGET_MISSING",
+        alert_type: "availability",
+        severity: "warning",
+        title: "Orphan alert",
+        message: "missing ref",
+        status: "unread",
+        acknowledged: false,
+        created_at: "2026-11-29T00:00:00.000Z",
+      },
+      {
+        id: 12,
+        instance_id: 2,
+        server_id: 3,
+        target_type: "unknown",
+        target_anomaly: "TARGET_CONFLICT",
+        alert_type: "availability",
+        severity: "warning",
+        title: "Conflicting alert",
+        message: "multiple refs",
+        status: "unread",
+        acknowledged: false,
+        created_at: "2026-11-29T00:00:00.000Z",
+      },
+    ];
+    element.loading = false;
+    element.total = 3;
+    element.stats = { total: 3, resolved: 0, unread: 3, critical: 1, warning: 2 };
+    let serverDetail: unknown;
+    element.addEventListener("alert-navigate-server", (event: CustomEvent) => { serverDetail = event.detail; });
+    document.body.append(element);
+    await settle(element);
+
+    const rows = element.shadowRoot?.querySelectorAll("tbody tr") ?? [];
+    expect(rows).toHaveLength(3);
+
+    // Valid server row has clickable link + acknowledge button
+    const serverLink = rows[0].querySelector("a.instance-badge") as HTMLElement | null;
+    expect(serverLink?.textContent).toBe("Qualification server RCA");
+    serverLink?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(serverDetail).toEqual({ id: 1 });
+    expect(rows[0].textContent).toContain("确认");
+
+    // Missing target row has no link, no acknowledge button, and explainable status
+    expect(rows[1].querySelector("a.instance-badge")).toBeNull();
+    expect(rows[1].textContent).toContain("目标缺失（历史异常）");
+    expect(rows[1].textContent).not.toContain("实例 #null");
+    expect(rows[1].textContent).not.toContain("确认");
+
+    // Conflicting target row has no link, no acknowledge button, and explainable status
+    expect(rows[2].querySelector("a.instance-badge")).toBeNull();
+    expect(rows[2].textContent).toContain("目标冲突（历史异常）");
+    expect(rows[2].textContent).not.toContain("确认");
+  });
 });

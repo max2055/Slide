@@ -14,7 +14,7 @@ import { canManageResource } from '../../resources/resource-service.js';
 type Effective = Awaited<ReturnType<PolicyService['effective']>>;
 export interface ConfigurationEvidence {
   asset_enabled: boolean; global_enabled: boolean; in_flight: boolean;
-  formal: { state: 'pending' | 'validating' | 'available' | 'failed'; last_observed_at: string | null; generation: number | null };
+  formal: { state: 'pending' | 'validating' | 'available' | 'failed'; first_observed_at?: string | null; last_observed_at: string | null; generation: number | null };
 }
 /**
  * The authoritative facts of a `template-pending` binding. They are read through the
@@ -24,6 +24,7 @@ export interface ConfigurationEvidence {
  */
 export interface TemplateBindingFacts {
   revision: number;
+  effective_revision?: number | null;
   published_at: string;
   application: { status: 'pending' | 'applied' | 'failed'; applied_revision: number | null };
   settings: Settings;
@@ -37,7 +38,7 @@ export interface TemplateBindingFacts {
   }>;
 }
 export interface ConfigurationReader {
-  migration?(ref: Ref, currentPackage?: PackagePin): Promise<NonNullable<MetricConfigurationStatus['legacy_configuration']>>;
+  migration?(ref: Ref, currentPackage?: PackagePin, inventory?: Resource): Promise<NonNullable<MetricConfigurationStatus['legacy_configuration']>>;
   inventory(ref: Ref): Promise<Resource>;
   evidence(ref: Ref, revision: number | null): Promise<ConfigurationEvidence>;
   /** Only a `template-pending` row answers; a legacy row keeps its own reader. */
@@ -80,6 +81,7 @@ export function configurationStatus(ref: Ref, effective: Effective | null, attem
     collection: { state: !enabled ? 'disabled' : evidence.in_flight ? 'running' : failed ? 'failed' : success ? 'succeeded' : effective ? 'pending' : 'unknown',
       last_attempt_at: latest?.started_at ?? null, last_success_at: success?.ended_at ?? null, in_flight: evidence.in_flight },
     formal_visibility: { state: effective ? evidence.formal.state : 'unbound', source: evidence.formal.last_observed_at ? 'semantic' : 'none',
+      ...(evidence.formal.first_observed_at !== undefined ? { first_observed_at: evidence.formal.first_observed_at } : {}),
       last_observed_at: evidence.formal.last_observed_at, generation: evidence.formal.generation, freshness },
     coverage: [...metrics.values()].map(metric => {
       const t = resolved?.metric_templates.find(t => metricKey(t.metric) === metricKey(metric));
@@ -134,6 +136,7 @@ export function templateConfigurationStatus(ref: Ref, facts: TemplateBindingFact
     collection: { state: !enabled ? 'disabled' : evidence.in_flight ? 'running' : failed ? 'failed' : success ? 'succeeded' : 'pending',
       last_attempt_at: latest?.started_at ?? null, last_success_at: success?.ended_at ?? null, in_flight: evidence.in_flight },
     formal_visibility: { state: evidence.formal.state, source: evidence.formal.last_observed_at ? 'semantic' : 'none',
+      ...(evidence.formal.first_observed_at !== undefined ? { first_observed_at: evidence.formal.first_observed_at } : {}),
       last_observed_at: evidence.formal.last_observed_at, generation: evidence.formal.generation, freshness },
     coverage: [...metrics.values()].map(metric => {
       const entry = states.get(metricKey(metric));
@@ -149,38 +152,54 @@ export class MetricConfigurationReader {
     private attempts: (ref: Ref) => Promise<CollectionAttempt[]>, private clock = () => new Date().toISOString()) {}
   async status(actor: ActorContext, ref: Ref) {
     await this.policy.assertAccess(actor, ref, false);
-    let effective: Effective | null = null;
-    const template = this.reader.template ? await this.reader.template(ref) : null;
-    if (!this.reader.template) {
-      try { effective = await this.policy.effective(actor, ref); }
-      catch (error) { if (!(error instanceof PolicyError && error.code === 'POLICY_NOT_FOUND')) throw error; }
-    }
-    const evidence = await this.reader.evidence(ref, template
-      ? template.application.applied_revision ?? template.revision
-      : effective?.published_revision ?? null);
-    const attempts = await this.attempts(ref);
+    const canManage = canManageResource(actor, ref);
+    const readBinding = async (): Promise<{ template: TemplateBindingFacts | null; effective: Effective | null }> => {
+      if (this.reader.template) {
+        return { template: await this.reader.template(ref), effective: null };
+      }
+      try { return { template: null, effective: await this.policy.effective(actor, ref) }; }
+      catch (error) {
+        if (error instanceof PolicyError && error.code === 'POLICY_NOT_FOUND') return { template: null, effective: null };
+        throw error;
+      }
+    };
+    const [{ template, effective }, attempts, inventory] = await Promise.all([
+      readBinding(),
+      this.attempts(ref),
+      this.reader.inventory(ref),
+    ]);
+    const targetRevision = template
+      ? template.application.applied_revision ?? template.effective_revision ?? template.revision
+      : effective?.published_revision ?? null;
+    const currentPackage = template ? undefined : effective?.resolved?.plan.binding.package ?? undefined;
+    const [evidence, legacyMigration] = await Promise.all([
+      this.reader.evidence(ref, targetRevision),
+      canManage && this.reader.migration
+        ? this.reader.migration(ref, currentPackage, inventory)
+        : Promise.resolve(null),
+    ]);
     const result = template
-      ? templateConfigurationStatus(ref, template, attempts, evidence, await this.reader.inventory(ref), canManageResource(actor, ref), this.clock())
-      : configurationStatus(ref, effective, attempts, evidence, await this.reader.inventory(ref), canManageResource(actor, ref), this.clock());
+      ? templateConfigurationStatus(ref, template, attempts, evidence, inventory, canManage, this.clock())
+      : configurationStatus(ref, effective, attempts, evidence, inventory, canManage, this.clock());
     // Pending custom configurations must remain visible; never imply that preserving a row executes it.
-    if(canManageResource(actor,ref)&&this.reader.migration){
-      result.legacy_configuration=(await this.reader.migration(ref, result.binding.package ?? undefined)).map(item=>{
-        const pin=result.binding.package, reviewed=item.package;
+    if (legacyMigration) {
+      result.legacy_configuration = legacyMigration.map(item => {
+        const pin = result.binding.package, reviewed = item.package;
         // Migration review is definition-level; activation belongs to this
         // exact resource/revision/pin. An applied binding does not prove fresh
         // values, complete coverage, or migration of alerts/template macros.
-        const applied=item.kind==='custom_sql' && item.state==='reviewed'
-          && item.code==='CUSTOM_SQL_ACTIVATION_REQUIRED' && reviewed && pin
-          && reviewed.id===pin.id && reviewed.version===pin.version && reviewed.digest===pin.digest
-          && result.binding.application==='applied' && result.binding.published_revision!==null
-          && result.binding.applied_revision===result.binding.published_revision;
-        return applied ? {...item,code:'CUSTOM_SQL_BINDING_APPLIED',actions:[
+        const applied = item.kind === 'custom_sql' && item.state === 'reviewed'
+          && item.code === 'CUSTOM_SQL_ACTIVATION_REQUIRED' && reviewed && pin
+          && reviewed.id === pin.id && reviewed.version === pin.version && reviewed.digest === pin.digest
+          && result.binding.application === 'applied' && result.binding.published_revision !== null
+          && result.binding.applied_revision === result.binding.published_revision;
+        return applied ? { ...item, code: 'CUSTOM_SQL_BINDING_APPLIED', actions: [
           'Exact reviewed package binding is applied to this resource revision',
           'Verify per-metric fresh formal values and quality; binding alone is not coverage acceptance',
           'Review legacy alerts and template macros separately; no automatic migration',
-        ]} : item;
+        ] } : item;
       });
-      if(result.legacy_configuration.some(c=>c.state==='blocked'))result.blockers.push('LEGACY_CONFIGURATION_REVIEW_REQUIRED');
+      if (result.legacy_configuration.some(c => c.state === 'blocked')) result.blockers.push('LEGACY_CONFIGURATION_REVIEW_REQUIRED');
     }
     return MetricConfigurationStatusSchema.parse(result);
   }

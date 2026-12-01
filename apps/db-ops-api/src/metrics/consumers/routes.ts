@@ -33,6 +33,7 @@ export async function registerMetricConsumerRoutes(app: FastifyInstance, verifyT
       if (e instanceof z.ZodError) return reply.code(400).send({ error: 'QUERY_INPUT_INVALID' });
       if (e instanceof Error && e.message === 'QUERY_FORBIDDEN') return reply.code(403).send({ error: e.message });
       if (e instanceof Error && ['QUERY_LIMIT_EXCEEDED', 'QUERY_WINDOW', 'QUERY_SERIES_COUNT'].includes(e.message)) return reply.code(400).send({ error: e.message });
+      console.error('[MetricsConsumer]', op, e instanceof Error ? { name: e.name, message: e.message, code: (e as { code?: unknown }).code } : String(e));
       return reply.code(503).send({ error: 'METRIC_QUERY_UNAVAILABLE' });
     }
   });

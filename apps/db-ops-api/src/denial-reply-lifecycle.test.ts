@@ -791,3 +791,42 @@ it.each([
     expect(send.mock.calls).toEqual([[body]]);
   });
 });
+
+it('completes PUT /api/user/preferences with one JSON response and 200 onResponse audit status', async () => {
+  const { fastify, send } = await setup();
+  const observedStatuses: number[] = [];
+  fastify.addHook('onResponse', async (_request, reply) => { observedStatuses.push(reply.statusCode); });
+  const savePreferences = vi.fn().mockResolvedValue({ success: true });
+  registerInline({ fastify, verifyToken, userPreferenceService: { savePreferences } }, "  fastify.put('/api/user/preferences'");
+  await fastify.listen({ host: '127.0.0.1', port: 0 });
+  await withBoundedHttp(fastify, async signal => {
+    const ok = await fetch(`${fastify.listeningOrigin}/api/user/preferences`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ preferences: { theme: 'light' } }),
+      signal,
+    });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ success: true });
+    expect(savePreferences).toHaveBeenCalledExactlyOnceWith(1, { theme: 'light' });
+
+    const invalidArray = await fetch(`${fastify.listeningOrigin}/api/user/preferences`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ preferences: ['bad'] }),
+      signal,
+    });
+    expect(invalidArray.status).toBe(400);
+    expect(await invalidArray.json()).toEqual({ error: 'preferences 必须是对象' });
+
+    const missingBody = await fetch(`${fastify.listeningOrigin}/api/user/preferences`, {
+      method: 'PUT',
+      signal,
+    });
+    expect(missingBody.status).toBe(400);
+    expect(await missingBody.json()).toEqual({ error: 'preferences 必须是对象' });
+
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(observedStatuses).toEqual([200, 400, 400]);
+  });
+});

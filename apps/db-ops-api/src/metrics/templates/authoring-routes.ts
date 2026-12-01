@@ -15,9 +15,21 @@ import { TemplateError } from './errors.js';
 import { configuredRetention, DEFAULT_TREND_RETENTION_MS } from '../retention.js';
 import { readMetricRetentionConfig } from '../../workflows/metric-retention-handler.js';
 import { parsePackageReleaseRef } from './model.js';
+import { syncBoundResourcesForTemplate } from './auto-sync.js';
 
 const registry = createConfigurationRegistry();
-const json = (schema: z.ZodType) => { const { $schema: _dialect, ...body } = z.toJSONSchema(schema); return body; };
+const stripPropertyNames = (node: unknown): void => {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) { for (const item of node) stripPropertyNames(item); return; }
+  const record = node as Record<string, unknown>;
+  delete record.propertyNames;
+  for (const value of Object.values(record)) stripPropertyNames(value);
+};
+const json = (schema: z.ZodType) => {
+  const { $schema: _dialect, ...body } = z.toJSONSchema(schema) as Record<string, unknown>;
+  stripPropertyNames(body);
+  return body;
+};
 const requirePermission = (actor: ActorContext, write = false) => {
   if (!hasPermission(new Set(actor.permissions), write ? 'metric:manage' : 'metric:view')) throw new TemplateError('TEMPLATE_FORBIDDEN');
 };
@@ -71,7 +83,7 @@ export async function registerTemplateAuthoringRoutes(app: FastifyInstance, veri
           const templates = []; let cursor: string | undefined;
           do {
             const page = await repository.listTemplates({ cursor, limit: 100 });
-            for (const entry of page.items) {
+            const entries = await Promise.all(page.items.map(async (entry) => {
               const template = (await repository.getTemplate(entry.template_id))!;
               const published = template.current_published_version === null ? null
                 : await repository.getVersion(entry.template_id, template.current_published_version);
@@ -81,10 +93,11 @@ export async function registerTemplateAuthoringRoutes(app: FastifyInstance, veri
                 repository.getItemVersion(entry.template_id, ref.item_id, ref.version)));
               const types = new Set(items.filter(Boolean).map(item =>
                 registry.get(parsePackageReleaseRef(item.collector_ref.package_release)).package.resource_type));
-              templates.push({ template, builtin: template.created_by === null, resource_types: [...types],
+              return { template, builtin: template.created_by === null, resource_types: [...types],
                 item_count: aggregate?.items.length ?? 0, trigger_count: aggregate?.triggers.length ?? 0,
-                discovery_count: aggregate?.discovery_rules?.length ?? 0 });
-            }
+                discovery_count: aggregate?.discovery_rules?.length ?? 0 };
+            }));
+            templates.push(...entries);
             cursor = page.next_cursor ?? undefined;
           } while (cursor);
           result = { templates, can_manage: hasPermission(new Set(actor.permissions), 'metric:manage') };
@@ -125,6 +138,7 @@ export async function registerTemplateAuthoringRoutes(app: FastifyInstance, veri
         const [rows] = await connection.execute<any[]>(`SELECT intent_hash,result FROM metric_template_authoring_operations WHERE actor_id=? AND operation_key=? FOR UPDATE`, [actor.userId, operation_key]);
         if (rows[0].intent_hash !== hash) throw new TemplateError('TEMPLATE_REVISION_CONFLICT');
         let result = typeof rows[0].result === 'string' ? JSON.parse(rows[0].result) : rows[0].result;
+        const replayed = Boolean(result);
         if (!result) {
           const repository = new MySqlTemplateRepository(connectionTemplatePool(connection));
           const service = new MetricTemplateService(repository, registry);
@@ -133,8 +147,21 @@ export async function registerTemplateAuthoringRoutes(app: FastifyInstance, veri
           } else {
             const template = await repository.getTemplate(id);
             if (!template) throw new TemplateError('TEMPLATE_NOT_FOUND');
-            if (action !== 'copy' && template.created_by === null) throw new TemplateError('TEMPLATE_FORBIDDEN');
-            if (action === 'copy') result = { template: await service.copy(actor, id, input) };
+            if (action === 'copy') {
+              const copied = await service.copy(actor, id, input);
+              if (template.current_published_version !== null) {
+                const published = await service.publish(actor, copied.template_id, {
+                  expected_revision: copied.revision,
+                  expected_draft_revision: 0,
+                });
+                result = {
+                  template: (await repository.getTemplate(copied.template_id))!,
+                  published: await repository.getVersion(copied.template_id, published.version),
+                };
+              } else {
+                result = { template: copied };
+              }
+            }
             if (action === 'name') result = { template: await service.rename(actor, id, input) };
             if (action === 'item') { const selected = await service.selectMetric(actor, id, input); result = { item: selected.item, auto: selected.auto }; }
             if (action === 'draft') result = { draft: await service.updateDraft(actor, id, input) };
@@ -177,8 +204,35 @@ export async function registerTemplateAuthoringRoutes(app: FastifyInstance, veri
           await connection.execute(`UPDATE metric_template_authoring_operations SET result=? WHERE actor_id=? AND operation_key=?`, [JSON.stringify(result), actor.userId, operation_key]);
         }
         // Includes retries: never return a cached write result after revocation.
-        requirePermission(await actorContextService.revalidateActorOn({ execute: (sql,values) => connection!.execute(sql,values as any) }, actor, actor.requestId, true), true);
-        await connection.commit(); reusable = true;
+        const liveActor = await actorContextService.revalidateActorOn({ execute: (sql,values) => connection!.execute(sql,values as any) }, actor, actor.requestId, true);
+        requirePermission(liveActor, true);
+        await connection.commit();
+        // Release the authoring transaction connection BEFORE fan-out sync so
+        // syncBoundResourcesForTemplate never self-deadlocks on small pools.
+        connection.release();
+        connection = undefined;
+        reusable = false;
+        if (!replayed && (action === 'save' || action === 'publish') && id && result?.published?.version && result?.published?.content_hash) {
+          try {
+            const syncSummary = await syncBoundResourcesForTemplate(
+              pool,
+              liveActor,
+              id,
+              { template_id: id, version: result.published.version, content_hash: result.published.content_hash },
+              registry,
+            );
+            result = { ...result, sync_summary: syncSummary };
+          } catch (syncError) {
+            // Template save already committed; report explicit sync failure rather than omitting summary or failing the save.
+            const code = syncError && typeof syncError === 'object' && 'code' in syncError && typeof (syncError as { code?: unknown }).code === 'string'
+              ? (syncError as { code: string }).code
+              : 'TEMPLATE_SYNC_UNAVAILABLE';
+            result = {
+              ...result,
+              sync_summary: { status: 'failed', error: code, total: 0, synced: 0, skipped: [] },
+            };
+          }
+        }
         return result;
       } catch (error) {
         if (connection) { try { await connection.rollback(); reusable = true; } catch { /* discard */ } }

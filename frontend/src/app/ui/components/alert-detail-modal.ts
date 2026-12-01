@@ -21,11 +21,12 @@ interface Alert {
   id: number;
   template_event_id?: number | null;
   related_event_id?: number | null;
-  instance_id: number;
+  instance_id: number | null;
   instance_name?: string;
-  server_id?: number;
+  server_id?: number | null;
   server_name?: string;
   target_type?: string;
+  target_anomaly?: 'TARGET_CONFLICT' | 'TARGET_MISSING' | null;
   network_device_id?: number | null;
   network_device_name?: string;
   alert_type: string;
@@ -60,16 +61,25 @@ export class AlertDetailModal extends LitElement {
   }
 
   private targetLink(alert: Alert): string | undefined {
-    if (alert.target_type === 'network_device') return alert.network_device_id ? `/network-device-detail?networkDeviceId=${alert.network_device_id}` : undefined;
-    if (alert.target_type === 'server') return alert.server_id ? `/server-detail?id=${alert.server_id}` : undefined;
-    return alert.instance_id ? `/instance-detail?id=${alert.instance_id}` : undefined;
+    if (alert.target_anomaly) return undefined;
+    if (alert.target_type === 'network_device') return alert.network_device_id && alert.network_device_id > 0 ? `/network-device-detail?networkDeviceId=${alert.network_device_id}` : undefined;
+    if (alert.target_type === 'server') return alert.server_id && alert.server_id > 0 ? `/server-detail?id=${alert.server_id}` : undefined;
+    if (alert.target_type === 'instance' || !alert.target_type) return alert.instance_id && alert.instance_id > 0 ? `/instance-detail?id=${alert.instance_id}` : undefined;
+    return undefined;
   }
 
   override render() {
     if (!this.alert || !this.open) return nothing;
     const a = this.alert;
-    const target = a.target_type === 'network_device' ? (a.network_device_name || `网络设备 #${a.network_device_id ?? '—'}`)
-      : a.target_type === 'server' ? (a.server_name || `服务器 #${a.server_id ?? '—'}`) : (a.instance_name || '—');
+    const target = a.target_anomaly === 'TARGET_CONFLICT'
+      ? '目标冲突（历史异常）'
+      : a.target_anomaly === 'TARGET_MISSING'
+        ? '目标缺失（历史异常）'
+        : a.target_type === 'network_device'
+          ? (a.network_device_id ? (a.network_device_name || `网络设备 #${a.network_device_id}`) : '目标缺失（历史异常）')
+          : a.target_type === 'server'
+            ? (a.server_id ? (a.server_name || `服务器 #${a.server_id}`) : '目标缺失（历史异常）')
+            : (a.instance_id ? (a.instance_name || `实例 #${a.instance_id}`) : '目标缺失（历史异常）');
     const targetLink = this.targetLink(a);
     const eventId = a.template_event_id ?? a.related_event_id;
     const isAnalyzing = this.activeRCAAnalysis?.alertId === a.id;
@@ -206,7 +216,25 @@ export class AlertDetailModal extends LitElement {
 
   private _cleanTitle(t: string): string { return t.replace(/^\[(CRITICAL|WARNING|INFO|ERROR)\]\s*/i, ''); }
   private _typeLabel(t: string): string {
-    return ({ health_check_failed: '健康检查', slow_query: '慢查询', connection_pool_exhausted: '连接池', replication_lag: '复制延迟', disk_space_low: '磁盘空间', cpu_high: 'CPU', memory_high: '内存' } as Record<string, string>)[t] || t;
+    const key = String(t ?? '').trim().toLowerCase();
+    return ({
+      availability: '可用性',
+      capacity: '容量',
+      performance: '性能',
+      security: '安全',
+      replication: '复制',
+      backup: '备份',
+      connection: '连接',
+      custom: '自定义',
+      template_trigger: '模板触发',
+      health_check_failed: '健康检查',
+      slow_query: '慢查询',
+      connection_pool_exhausted: '连接池',
+      replication_lag: '复制延迟',
+      disk_space_low: '磁盘空间',
+      cpu_high: 'CPU',
+      memory_high: '内存',
+    } as Record<string, string>)[key] || t;
   }
   private _statusLabel(a: Alert): string {
     return ({ unread: '未读', read: '已读', acknowledged: '已确认', resolved: a.resolved_by === 'auto' ? '自动恢复' : '已恢复', closed: '已关闭' } as Record<string, string>)[a.status] || a.status;

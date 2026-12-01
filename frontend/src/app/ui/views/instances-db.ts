@@ -25,7 +25,7 @@ import type {
   ReplaceInstanceHostsResponse,
 } from "../../../api/generated/public-api.js";
 
-import type { OverviewItem } from './dashboard-model.js';
+import { stateReason, type OverviewItem } from './dashboard-model.js';
 
 interface InstanceFormData {
   name: string;
@@ -58,10 +58,31 @@ export function validateTestConnectionForm(formData: Pick<InstanceFormData, "hos
   return null;
 }
 
+/** Map target-address security policy codes to clear Chinese guidance on allowed addresses. */
+export function normalizeDatabaseTargetPolicyMessage(message: unknown): string | null {
+  const text = String(message ?? "").trim();
+  if (!text) return null;
+  if (/\bDB_TARGET_ADDRESS_DENIED\b/i.test(text)) {
+    return "目标地址被安全策略拒绝：不允许连接回环地址（127.0.0.0/8、::1）、链路本地或云元数据地址，请填写可路由的内网或公网数据库 IP，或解析到允许地址的域名";
+  }
+  if (/\bDB_TARGET_INVALID_HOST\b/i.test(text)) {
+    return "主机地址无效或不被允许：不允许使用 localhost、空白或含路径分隔符的地址，请填写可路由的数据库 IP 或域名";
+  }
+  if (/\bDB_TARGET_DNS_FAILED\b/i.test(text)) {
+    return "无法解析目标主机域名，请核对主机地址或改用可路由的数据库 IP";
+  }
+  if (/\bDB_TARGET_(?:INVALID_PORT|PORT_DENIED)\b/i.test(text)) {
+    return "目标端口无效或被策略拒绝，请填写 1～65535 之间允许访问的端口";
+  }
+  return null;
+}
+
 /** Hide driver-specific authentication wording behind one actionable message. */
 export function normalizeConnectionTestMessage(message: unknown): string {
   const text = String(message ?? "").trim();
   if (!text) return "未知错误";
+  const policyMessage = normalizeDatabaseTargetPolicyMessage(text);
+  if (policyMessage) return policyMessage;
   if (/请输入用户名/i.test(text)) {
     return "请输入用户名";
   }
@@ -603,12 +624,23 @@ export class InstancesPage extends LitElement {
     return currentHealthStatus(instance, this.currentEvidence(instance));
   }
   private renderHealthEvidence(instance: DatabaseInstance) {
-    const observedAt = this.currentEvidence(instance)?.observedAt;
+    const evidence = this.currentEvidence(instance);
+    const status = this.currentStatus(instance);
+    const observedAt = evidence?.observedAt;
     const connection = ({ active: '已启用（可用性需测试）', inactive: '已暂停', paused: '已暂停', disabled: '已停用', pending_credentials: '待补凭据', error: '连接错误' } as Record<string, string>)[instance.status] ?? '未知';
     const age = evidenceTimeState(observedAt);
-    const label = `${this.currentStatus(instance) === 'unknown' ? '未知' : ({ healthy: '健康', warning: '警告', critical: '异常', error: '异常' } as Record<string, string>)[this.currentStatus(instance)]}${age.startsWith('已过期') ? ' · 已过期' : ''}`;
-    const full = `${label}；观测 ${evidenceTime(observedAt)}；${age}；连接配置：${connection}`;
-    return html`<span class="cell-value" tabindex="0" title=${full} aria-label=${full}><span class="truncated">${this._renderStatusBadge(this.currentStatus(instance), label)}</span><span class="full-value" aria-hidden="true">${full}</span></span>`;
+    const evidenceGaps = Array.isArray(evidence?.gaps) ? evidence.gaps : [];
+    const count = evidence && !evidenceGaps.includes('ALERTS_UNAVAILABLE') && !evidenceGaps.includes('ALERTS_FORBIDDEN') && evidence.unresolvedAlerts > 0
+      ? `${evidence.alertsTruncated ? '≥' : ''}${evidence.unresolvedAlerts}`
+      : '';
+    const baseLabel = status === 'healthy' ? '正常'
+      : status === 'warning' ? (count ? `警告 (${count})` : '警告')
+      : status === 'critical' ? (count ? `严重告警 (${count})` : '严重告警')
+      : '待确认';
+    const label = `${baseLabel}${status === 'unknown' && age.startsWith('已过期') ? ' · 已过期' : ''}`;
+    const reason = stateReason(evidence);
+    const full = `${label}；${reason}；观测 ${evidenceTime(observedAt)}；${age}；连接配置：${connection}`;
+    return html`<span class="cell-value" tabindex="0" title=${full} aria-label=${full}><span class="truncated">${this._renderStatusBadge(status, label)}</span><span class="full-value" aria-hidden="true">${full}</span></span>`;
   }
 
 
@@ -765,16 +797,16 @@ export class InstancesPage extends LitElement {
                 全部${listReady ? ` (${this.instances.length})` : ""}
               </button>
               <button class="filter-btn ${this.filter === "healthy" ? "active" : ""}" @click=${() => (this.filter = "healthy")}>
-                <span class="status-dot status-dot-ok"></span> 健康${listReady && this.healthEvidenceReady ? ` (${this.stats.healthy})` : ""}
+                <span class="status-dot status-dot-ok"></span> 正常${listReady && this.healthEvidenceReady ? ` (${this.stats.healthy})` : ""}
               </button>
               <button class="filter-btn ${this.filter === "warning" ? "active" : ""}" @click=${() => (this.filter = "warning")}>
                 <span class="status-dot status-dot-warn"></span> 警告${listReady && this.healthEvidenceReady ? ` (${this.stats.warning})` : ""}
               </button>
               <button class="filter-btn ${this.filter === "critical" ? "active" : ""}" @click=${() => (this.filter = "critical")}>
-                <span class="status-dot status-dot-danger"></span> 异常${listReady && this.healthEvidenceReady ? ` (${this.stats.critical})` : ""}
+                <span class="status-dot status-dot-danger"></span> 严重告警${listReady && this.healthEvidenceReady ? ` (${this.stats.critical})` : ""}
               </button>
               <button class="filter-btn ${this.filter === "unknown" ? "active" : ""}" @click=${() => (this.filter = "unknown")}>
-                未知${listReady && this.healthEvidenceReady ? ` (${this.stats.unknown})` : ""}
+                待确认${listReady && this.healthEvidenceReady ? ` (${this.stats.unknown})` : ""}
               </button>
             </div>
             <div class="toolbar-actions">
@@ -804,7 +836,7 @@ export class InstancesPage extends LitElement {
           <resource-metrics-table resourceType="instance" ?hidden=${!listReady} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.searchQuery}
             .columns=${[{ key: 'name', label: '实例' }, { key: 'address', label: '地址' }, { key: 'version', label: '版本' }, { key: 'health', label: '观测健康' }, { key: 'actions', label: '操作', width: '15rem' }]}
             .entries=${filtered.map(inst => ({ id: inst.id, type: inst.db_type, version: inst.db_version,
-              searchValues: [inst.name, inst.host, this.currentStatus(inst), ({ healthy: "健康", warning: "警告", critical: "异常", error: "异常" } as Record<string, string>)[this.currentStatus(inst)] ?? "未知"],
+              searchValues: [inst.name, inst.host, this.currentStatus(inst), ({ healthy: "正常", warning: "警告", critical: "严重告警", error: "严重告警" } as Record<string, string>)[this.currentStatus(inst)] ?? "待确认"],
               name: html`<span class="resource-name"><button class="btn-ghost" title=${inst.name} @click=${() => this._viewDetail(inst)}>${inst.name}</button><span class="full-value" aria-hidden="true">${inst.name}</span></span>`,
               address: `${inst.host}:${inst.port}`, health: this.renderHealthEvidence(inst),
               actions: html`<div class="actions instance-actions">
@@ -828,11 +860,11 @@ export class InstancesPage extends LitElement {
 
   private _renderStatusBadge(status: string, label?: string) {
     const statusMap: Record<string, { class: string; label: string }> = {
-      healthy: { class: "ok", label: "健康" },
+      healthy: { class: "ok", label: "正常" },
       warning: { class: "warn", label: "警告" },
-      critical: { class: "danger", label: "异常" },
-      unknown: { class: "muted", label: "未知" },
-      error: { class: "danger", label: "异常" },
+      critical: { class: "danger", label: "严重告警" },
+      unknown: { class: "muted", label: "待确认" },
+      error: { class: "danger", label: "严重告警" },
     };
     const s = statusMap[status] || { class: "muted", label: "未知" };
     return html`
@@ -1107,7 +1139,7 @@ export class InstancesPage extends LitElement {
         });
         if (!response.ok) {
           const error = await response.json().catch(() => ({}));
-          throw new Error(error.error || "实例保存失败");
+          throw new Error(normalizeDatabaseTargetPolicyMessage(error.error) || error.error || "实例保存失败");
         }
       } else if (pendingCreatedInstanceId !== null) {
         instanceId = pendingCreatedInstanceId;
@@ -1119,7 +1151,7 @@ export class InstancesPage extends LitElement {
         });
         if (!response.ok) {
           const error = await response.json().catch(() => ({}));
-          throw new Error(error.error || "实例创建失败");
+          throw new Error(normalizeDatabaseTargetPolicyMessage(error.error) || error.error || "实例创建失败");
         }
         const created = await response.json() as { id: number };
         if (!Number.isInteger(created.id) || created.id <= 0) throw new Error("实例创建响应缺少有效 ID");
@@ -1334,8 +1366,8 @@ export class InstancesPage extends LitElement {
         </div>
 
         <div class="form-row">
-          <app-form-field .error=${this.formErrors.host ?? ""} label="主机地址" required .inline=${true}>
-            <input name="host" class="form-input" type="text" .value=${this.formData.host} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("host", e.target.value)} placeholder="如：localhost 或 192.168.1.100" />
+          <app-form-field .error=${this.formErrors.host ?? ""} label="主机地址" hint="请填写可路由的数据库 IP 或域名（不支持 localhost、回环或云元数据地址）" required .inline=${true}>
+            <input name="host" class="form-input" type="text" .value=${this.formData.host} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("host", e.target.value)} placeholder="如：192.168.1.100 或 db.internal.example" />
           </app-form-field>
         </div>
 

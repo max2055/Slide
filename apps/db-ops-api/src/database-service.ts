@@ -192,6 +192,39 @@ class DatabaseService {
   private driverCloses = new WeakMap<object, Promise<void>>();
   private opening = new Map<number, Promise<boolean>>();
   private readonly explainQueues = new Map<number, Promise<void>>();
+  private instanceConfigLoader: ((id: number) => Promise<{ name: string; config: DatabaseConfig } | null>) | null = null;
+  private pendingRegisteredConnections = new Map<number, Promise<boolean>>();
+
+  setInstanceConfigLoader(
+    loader: ((id: number) => Promise<{ name: string; config: DatabaseConfig } | null>) | null,
+  ): void {
+    this.instanceConfigLoader = loader;
+  }
+
+  private async ensureRegisteredConnection(id: number): Promise<boolean> {
+    if (this.connections.has(id)) return true;
+    if (!this.instanceConfigLoader) return false;
+    try { await instanceAccessLifecycle.assertAvailable(id); } catch { return false; }
+    const existing = this.pendingRegisteredConnections.get(id);
+    if (existing) return existing;
+    const task = (async () => {
+      try {
+        const loaded = await this.instanceConfigLoader?.(id);
+        if (!loaded) return false;
+        return await this.addConnection(id, loaded.name, loaded.config);
+      } catch {
+        return false;
+      }
+    })();
+    this.pendingRegisteredConnections.set(id, task);
+    try {
+      return await task;
+    } finally {
+      if (this.pendingRegisteredConnections.get(id) === task) {
+        this.pendingRegisteredConnections.delete(id);
+      }
+    }
+  }
 
   private validateExplainSql(sql: string, dbType: string): string | null {
     const classification = classifySql(sql, dbType);
@@ -3199,8 +3232,13 @@ class DatabaseService {
    */
   async ensureConnectionAlive(id: number): Promise<boolean> {
     try { await instanceAccessLifecycle.assertAvailable(id); } catch { return false; }
-    const conn = this.connections.get(id);
-    if (!conn) return false;
+    let conn = this.connections.get(id);
+    if (!conn) {
+      const established = await this.ensureRegisteredConnection(id);
+      if (!established) return false;
+      conn = this.connections.get(id);
+      if (!conn) return false;
+    }
     // Dameng has one shared session. A disconnected flag, a failed probe and the
     // rebuild that follows stay in one ownership so a waiter cannot enter between them.
     if (conn.db_type === 'dameng') {
@@ -3333,7 +3371,12 @@ class DatabaseService {
   ): Promise<T | null> {
     try { await instanceAccessLifecycle.assertAvailable(id); } catch { return null; }
     let conn = this.connections.get(id);
-    if (!conn) return null;
+    if (!conn) {
+      const established = await this.ensureRegisteredConnection(id);
+      if (!established) return null;
+      conn = this.connections.get(id);
+      if (!conn) return null;
+    }
 
     // 第一步：如果 connected 标记为 false，尝试一次重连
     if (!conn.connected) {

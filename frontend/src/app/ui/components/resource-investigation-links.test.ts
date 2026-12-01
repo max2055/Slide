@@ -27,7 +27,7 @@ it('shows a recoverable error for a successful HTTP response with an invalid lis
   const element=await mount();
   await vi.waitFor(()=>expect(element.shadowRoot.querySelector('[role="alert"]')).not.toBeNull());
   expect(element.shadowRoot.querySelector('app-empty-state')).toBeNull();
-  expect(element.shadowRoot.querySelector('button')?.textContent).toContain('重新加载调查');
+  expect(element.shadowRoot.querySelector('button')?.textContent).toContain('重试加载调查');
 });
 
 it('discards an in-flight response after permission revocation',async()=>{

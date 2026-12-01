@@ -19207,6 +19207,18 @@
           "formal_visibility": {
             "additionalProperties": false,
             "properties": {
+              "first_observed_at": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "freshness": {
                 "enum": [
                   "fresh",
@@ -19398,6 +19410,9 @@
           },
           "history": {
             "default": false,
+            "type": "boolean"
+          },
+          "history_context_only": {
             "type": "boolean"
           },
           "include_retained_trends": {
@@ -28563,9 +28578,22 @@
           "additionalProperties": false,
           "properties": {
             "alert_id": {
-              "exclusiveMinimum": 0,
-              "maximum": 9007199254740991,
-              "type": "integer"
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "alert_title": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "attempts": {
               "items": {
@@ -28611,9 +28639,22 @@
               "type": "array"
             },
             "channel_id": {
-              "exclusiveMinimum": 0,
-              "maximum": 9007199254740991,
-              "type": "integer"
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "channel_name": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "decisions": {
               "items": {
@@ -28765,6 +28806,15 @@
                 "escalation"
               ],
               "type": "string"
+            },
+            "restricted": {
+              "type": "boolean"
+            },
+            "restriction_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -32442,6 +32492,39 @@
         "$id": "ResourceOverviewItem",
         "additionalProperties": false,
         "properties": {
+          "alertIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "alertSeverity": {
+            "type": "string"
+          },
+          "alertsTruncated": {
+            "type": "boolean"
+          },
+          "attributes": {
+            "patternProperties": {
+              "^(.*)$": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "type": "object"
+          },
           "freshness": {
             "anyOf": [
               {
@@ -32502,6 +32585,123 @@
           },
           "label": {
             "type": "string"
+          },
+          "observations": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "dimensions": {
+                  "patternProperties": {
+                    "^(.*)$": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "metricId": {
+                  "type": "string"
+                },
+                "observedAt": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "quality": {
+                  "anyOf": [
+                    {
+                      "const": "good",
+                      "type": "string"
+                    },
+                    {
+                      "const": "degraded",
+                      "type": "string"
+                    },
+                    {
+                      "const": "invalid",
+                      "type": "string"
+                    },
+                    {
+                      "const": "unknown",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "resource": {
+                  "$id": "ResourceRef",
+                  "properties": {
+                    "id": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "type": {
+                      "$id": "ResourceType",
+                      "anyOf": [
+                        {
+                          "const": "instance",
+                          "type": "string"
+                        },
+                        {
+                          "const": "server",
+                          "type": "string"
+                        },
+                        {
+                          "const": "network_device",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "validUntil": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "value": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "resource",
+                "metricId",
+                "value",
+                "observedAt",
+                "validUntil",
+                "source",
+                "quality"
+              ],
+              "type": "object"
+            },
+            "maxItems": 32,
+            "type": "array"
           },
           "observedAt": {
             "anyOf": [
@@ -32622,6 +32822,39 @@
               "$id": "ResourceOverviewItem",
               "additionalProperties": false,
               "properties": {
+                "alertIds": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "alertSeverity": {
+                  "type": "string"
+                },
+                "alertsTruncated": {
+                  "type": "boolean"
+                },
+                "attributes": {
+                  "patternProperties": {
+                    "^(.*)$": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "type": "object"
+                },
                 "freshness": {
                   "anyOf": [
                     {
@@ -32682,6 +32915,123 @@
                 },
                 "label": {
                   "type": "string"
+                },
+                "observations": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "dimensions": {
+                        "patternProperties": {
+                          "^(.*)$": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "metricId": {
+                        "type": "string"
+                      },
+                      "observedAt": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "quality": {
+                        "anyOf": [
+                          {
+                            "const": "good",
+                            "type": "string"
+                          },
+                          {
+                            "const": "degraded",
+                            "type": "string"
+                          },
+                          {
+                            "const": "invalid",
+                            "type": "string"
+                          },
+                          {
+                            "const": "unknown",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "reason": {
+                        "type": "string"
+                      },
+                      "resource": {
+                        "$id": "ResourceRef",
+                        "properties": {
+                          "id": {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "type": {
+                            "$id": "ResourceType",
+                            "anyOf": [
+                              {
+                                "const": "instance",
+                                "type": "string"
+                              },
+                              {
+                                "const": "server",
+                                "type": "string"
+                              },
+                              {
+                                "const": "network_device",
+                                "type": "string"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "id"
+                        ],
+                        "type": "object"
+                      },
+                      "source": {
+                        "type": "string"
+                      },
+                      "validUntil": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "value": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "resource",
+                      "metricId",
+                      "value",
+                      "observedAt",
+                      "validUntil",
+                      "source",
+                      "quality"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 32,
+                  "type": "array"
                 },
                 "observedAt": {
                   "anyOf": [
@@ -32777,6 +33127,10 @@
             "maxItems": 500,
             "type": "array"
           },
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          },
           "schemaVersion": {
             "const": 1,
             "type": "number"
@@ -32852,6 +33206,29 @@
               "impactedResources"
             ],
             "type": "object"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "unavailableTypes": {
+            "items": {
+              "$id": "ResourceType",
+              "anyOf": [
+                {
+                  "const": "instance",
+                  "type": "string"
+                },
+                {
+                  "const": "server",
+                  "type": "string"
+                },
+                {
+                  "const": "network_device",
+                  "type": "string"
+                }
+              ]
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -32860,6 +33237,331 @@
           "dataQuality",
           "summary",
           "items"
+        ],
+        "type": "object"
+      },
+      "ResourceSingleOverviewResponse": {
+        "$id": "ResourceSingleOverviewResponse",
+        "additionalProperties": false,
+        "properties": {
+          "collectedAt": {
+            "type": "string"
+          },
+          "item": {
+            "$id": "ResourceOverviewItem",
+            "additionalProperties": false,
+            "properties": {
+              "alertIds": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "alertSeverity": {
+                "type": "string"
+              },
+              "alertsTruncated": {
+                "type": "boolean"
+              },
+              "attributes": {
+                "patternProperties": {
+                  "^(.*)$": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "freshness": {
+                "anyOf": [
+                  {
+                    "const": "fresh",
+                    "type": "string"
+                  },
+                  {
+                    "const": "stale",
+                    "type": "string"
+                  },
+                  {
+                    "const": "missing",
+                    "type": "string"
+                  }
+                ]
+              },
+              "gaps": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "type": "array"
+              },
+              "impactScope": {
+                "items": {
+                  "$id": "ResourceRef",
+                  "properties": {
+                    "id": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "type": {
+                      "$id": "ResourceType",
+                      "anyOf": [
+                        {
+                          "const": "instance",
+                          "type": "string"
+                        },
+                        {
+                          "const": "server",
+                          "type": "string"
+                        },
+                        {
+                          "const": "network_device",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              "label": {
+                "type": "string"
+              },
+              "observations": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "dimensions": {
+                      "patternProperties": {
+                        "^(.*)$": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "metricId": {
+                      "type": "string"
+                    },
+                    "observedAt": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "quality": {
+                      "anyOf": [
+                        {
+                          "const": "good",
+                          "type": "string"
+                        },
+                        {
+                          "const": "degraded",
+                          "type": "string"
+                        },
+                        {
+                          "const": "invalid",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "resource": {
+                      "$id": "ResourceRef",
+                      "properties": {
+                        "id": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "type": {
+                          "$id": "ResourceType",
+                          "anyOf": [
+                            {
+                              "const": "instance",
+                              "type": "string"
+                            },
+                            {
+                              "const": "server",
+                              "type": "string"
+                            },
+                            {
+                              "const": "network_device",
+                              "type": "string"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "id"
+                      ],
+                      "type": "object"
+                    },
+                    "source": {
+                      "type": "string"
+                    },
+                    "validUntil": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "value": {
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "resource",
+                    "metricId",
+                    "value",
+                    "observedAt",
+                    "validUntil",
+                    "source",
+                    "quality"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 32,
+                "type": "array"
+              },
+              "observedAt": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "quality": {
+                "anyOf": [
+                  {
+                    "const": "good",
+                    "type": "string"
+                  },
+                  {
+                    "const": "degraded",
+                    "type": "string"
+                  },
+                  {
+                    "const": "invalid",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  },
+                  {
+                    "const": "partial",
+                    "type": "string"
+                  }
+                ]
+              },
+              "relationCount": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "resource": {
+                "$id": "ResourceRef",
+                "properties": {
+                  "id": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "type": {
+                    "$id": "ResourceType",
+                    "anyOf": [
+                      {
+                        "const": "instance",
+                        "type": "string"
+                      },
+                      {
+                        "const": "server",
+                        "type": "string"
+                      },
+                      {
+                        "const": "network_device",
+                        "type": "string"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "id"
+                ],
+                "type": "object"
+              },
+              "status": {
+                "type": "string"
+              },
+              "unresolvedAlerts": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "resource",
+              "label",
+              "status",
+              "quality",
+              "freshness",
+              "observedAt",
+              "unresolvedAlerts",
+              "relationCount",
+              "impactScope",
+              "gaps"
+            ],
+            "type": "object"
+          },
+          "schemaVersion": {
+            "const": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "collectedAt",
+          "item"
         ],
         "type": "object"
       },
@@ -36404,6 +37106,78 @@
             ],
             "type": "object"
           },
+          "sync_summary": {
+            "additionalProperties": false,
+            "properties": {
+              "error": {
+                "type": "string"
+              },
+              "skipped": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "reason": {
+                      "type": "string"
+                    },
+                    "resource": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "id": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
+                        "type": {
+                          "enum": [
+                            "instance",
+                            "server",
+                            "network_device"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "id"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "resource",
+                    "reason"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "status": {
+                "enum": [
+                  "completed",
+                  "partial",
+                  "failed",
+                  "skipped"
+                ],
+                "type": "string"
+              },
+              "synced": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total",
+              "synced",
+              "skipped"
+            ],
+            "type": "object"
+          },
           "template": {
             "additionalProperties": false,
             "properties": {
@@ -38418,6 +39192,17 @@
                 },
                 "name": {
                   "type": "string"
+                },
+                "resource_types": {
+                  "items": {
+                    "enum": [
+                      "instance",
+                      "server",
+                      "network_device"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array"
                 },
                 "status": {
                   "type": "string"
@@ -47514,6 +48299,161 @@
         ],
         "type": "object"
       },
+      "TemplateTriggerDelete": {
+        "$id": "TemplateTriggerDelete",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expected_content_hash": {
+            "pattern": "^sha256:[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "expected_version": {
+            "exclusiveMinimum": 0,
+            "maximum": 2147483647,
+            "type": "integer"
+          },
+          "rule_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_version",
+          "expected_content_hash",
+          "rule_id"
+        ],
+        "type": "object"
+      },
+      "TemplateTriggerDeletion": {
+        "$id": "TemplateTriggerDeletion",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "content_hash": {
+            "type": "string"
+          },
+          "deleted_rule_id": {
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "deleted",
+              "restored_inherited"
+            ],
+            "type": "string"
+          },
+          "restored_rule": {
+            "additionalProperties": false,
+            "properties": {
+              "rule_id": {
+                "type": "string"
+              },
+              "scope": {
+                "type": "string"
+              },
+              "version": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "rule_id",
+              "version",
+              "scope"
+            ],
+            "type": "object"
+          },
+          "sync_summary": {
+            "additionalProperties": false,
+            "properties": {
+              "error": {
+                "type": "string"
+              },
+              "skipped": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "reason": {
+                      "type": "string"
+                    },
+                    "resource": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "id": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
+                        "type": {
+                          "enum": [
+                            "instance",
+                            "server",
+                            "network_device"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "id"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "resource",
+                    "reason"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "status": {
+                "enum": [
+                  "completed",
+                  "partial",
+                  "failed",
+                  "skipped"
+                ],
+                "type": "string"
+              },
+              "synced": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total",
+              "synced",
+              "skipped"
+            ],
+            "type": "object"
+          },
+          "template_id": {
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "template_id",
+          "version",
+          "content_hash",
+          "deleted_rule_id"
+        ],
+        "type": "object"
+      },
       "TemplateTriggerPublication": {
         "$defs": {
           "__schema0": {
@@ -48139,6 +49079,78 @@
                 "type": "object"
               }
             ]
+          },
+          "sync_summary": {
+            "additionalProperties": false,
+            "properties": {
+              "error": {
+                "type": "string"
+              },
+              "skipped": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "reason": {
+                      "type": "string"
+                    },
+                    "resource": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "id": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
+                        "type": {
+                          "enum": [
+                            "instance",
+                            "server",
+                            "network_device"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "id"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "resource",
+                    "reason"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "status": {
+                "enum": [
+                  "completed",
+                  "partial",
+                  "failed",
+                  "skipped"
+                ],
+                "type": "string"
+              },
+              "synced": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total",
+              "synced",
+              "skipped"
+            ],
+            "type": "object"
           },
           "template_id": {
             "type": "string"
@@ -53022,6 +54034,14 @@
             "name": "offset",
             "schema": {
               "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "alert_id",
+            "schema": {
+              "minimum": 1,
               "type": "integer"
             }
           },
@@ -58575,6 +59595,70 @@
         ]
       }
     },
+    "/api/metrics/templates/{templateId}/triggers/delete": {
+      "post": {
+        "description": "Remove one trigger rule from the template and publish a new immutable template version in one transaction. Requires live metric:manage reloaded after locks and before commit; CAS refuses unpublished draft edits, stale versions and rules still depended on by other triggers.",
+        "operationId": "deleteTemplateTrigger",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "templateId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TemplateTriggerDelete"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateTriggerDeletion"
+                }
+              }
+            },
+            "description": "Authorized live configuration facts"
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Live resource permission denied"
+          },
+          "404": {
+            "description": "Resource not found"
+          },
+          "409": {
+            "description": "Version or draft conflict"
+          },
+          "422": {
+            "description": "Trigger removal refused"
+          },
+          "503": {
+            "description": "Configuration facts unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/metrics/templates/{templateId}/versions/{version}": {
       "get": {
         "description": "One immutable published version with its composition, items and provenance. Requires metric:view; a missing version is 404, never a synthesized one.",
@@ -62059,6 +63143,52 @@
               }
             },
             "description": "Latest resource observations"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/resources/{type}/{id}/overview": {
+      "get": {
+        "operationId": "getSingleResourceOverview",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "enum": [
+                "instance",
+                "server",
+                "network_device"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceSingleOverviewResponse"
+                }
+              }
+            },
+            "description": "Single-resource state, freshness, alerts and impact scope"
           }
         },
         "security": [

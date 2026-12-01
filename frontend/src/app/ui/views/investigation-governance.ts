@@ -137,6 +137,7 @@ export class InvestigationGovernancePage extends LitElement {
   @state() private draft: BudgetDraft | null = null;
   @state() private budgetLoading = false;
   @state() private budgetSaving = false;
+  @state() private editingBudget = false;
   @state() private budgetError = '';
   @state() private budgetFieldErrors: Partial<Record<BudgetKey, string>> = {};
   private generation = 0;
@@ -505,10 +506,41 @@ export class InvestigationGovernancePage extends LitElement {
     const status = {uninitialized:'尚未初始化冻结预算',matching:'当前配置与冻结预算匹配',conflict:'当前配置与冻结预算冲突，不能视为可准入'};
     const fields: Array<[keyof typeof policy,string]> = [['maxTotalTokensPerDay','全部每日 Token 上限'],['maxAutomaticTokensPerDay','自动每日 Token 上限'],['currency','币种'],['maxCostMicrosPerDay','每日成本上限'],['maxConcurrent','全局并发'],['manualReserved','手动并发保留'],['maxPerResourceConcurrent','每资源并发'],['maxAutomaticRequestsPerHour','自动每小时请求上限']];
     const value = (key: keyof typeof policy, p: typeof policy) => key === 'maxCostMicrosPerDay' ? money(p.maxCostMicrosPerDay,p.currency) : typeof p[key] === 'number' ? fmt(p[key] as number) : p[key];
-    return html`${this.renderBudgetEditor()}<div class="notice ${facts.admissionStatus === 'conflict' ? '' : 'neutral'}" role=${facts.admissionStatus === 'conflict' ? 'alert' : 'status'}><div><strong>${status[facts.admissionStatus]}</strong>${facts.admissionStatus === 'uninitialized' ? '只读查询不会创建预算域，剩余额度尚不可确定。' : '配置一致性不代表具备余额；每次执行仍需准入校验。'}</div></div>
-      <div class="metrics">${stat('全部每日 Token 上限',fmt(policy.maxTotalTokensPerDay),'UTC 日窗口 · 配置额度')}${stat('自动每日 Token 上限',fmt(policy.maxAutomaticTokensPerDay),'包含在全部每日上限中')}${stat('每日成本上限',money(policy.maxCostMicrosPerDay,policy.currency),'按配置费率估算 · 非剩余余额')}</div>
-      <div class="section-head"><h2>预算规则</h2><span class="caption">当前加载配置 · 只读</span></div><app-card data-budget="loader"><div class="definitions-grid"><div><h3>并发与频次</h3>${pairs([['全局并发',`${fmt(policy.maxConcurrent)} 个`],['其中手动保留',`${fmt(policy.manualReserved)} 个`],['每资源并发',`${fmt(policy.maxPerResourceConcurrent)} 个`],['自动每小时请求',`${fmt(policy.maxAutomaticRequestsPerHour)} 次`]])}</div><div><h3>成本与预留</h3>${pairs([['币种',policy.currency],['每日成本上限',money(policy.maxCostMicrosPerDay,policy.currency)],['每执行保留成本',money(facts.reserveCostMicros,policy.currency)],['窗口时区','UTC']])}</div></div><details><summary>查看精确值与配置来源</summary>${pairs([['每日成本上限',exactMoney(policy.maxCostMicrosPerDay,policy.currency)],['每执行保留成本',exactMoney(facts.reserveCostMicros,policy.currency)],['配置来源',facts.policySource === 'settings' ? '有效预算设置' : '部署加载器'],['账本域',`${facts.domain} · 修订 ${facts.admissionRevision}`]])}</details></app-card>
-      <div class="section-head"><h2>持久冻结配置</h2>${badge(facts.admissionStatus === 'conflict' ? '配置冲突' : frozen ? '一致' : '未初始化',facts.admissionStatus === 'conflict' ? 'danger' : frozen ? 'ok' : 'muted')}</div><app-card data-budget="frozen" .compact=${!!frozen}>${frozen ? table([{key:'field',label:'关键字段',width:'40%'},{key:'loader',label:'当前配置',width:'30%'},{key:'persisted',label:'冻结配置',width:'30%'}],fields.map(([key,label]) => ({field:label,loader:value(key,policy),persisted:html`<span class=${policy[key] !== frozen[key] ? 'conflict' : ''}>${value(key,frozen)}${policy[key] !== frozen[key] ? ' · 不一致' : ''}</span>`}))) : html`<app-empty-state icon="clipboard" title="尚无冻结预算" description="预算域尚未初始化。只读刷新不会保留额度或触发调查。"></app-empty-state>`}</app-card>
+    const diffFields = frozen ? fields.filter(([key]) => policy[key] !== frozen[key]) : [];
+    const editorOpen = this.editingBudget || this.budgetDirty() || Boolean(this.budgetError);
+    return html`
+      <div class="section-head">
+        <div>
+          <h2>生效范围与冻结对照</h2>
+          <p class="caption">修改仅影响新执行；在途 Run 继续使用已冻结分配。账本域 ${facts.domain} · 修订 ${facts.admissionRevision} · 窗口时区 UTC。</p>
+        </div>
+        <div class="row">
+          ${this.budget ? badge(this.budget.source === 'settings' ? `持久设置 · v${this.budget.effective.version}` : '当前默认值', this.budget.source === 'settings' ? 'ok' : 'muted') : nothing}
+          ${this.budget ? badge(this.budget.capabilityVerified ? 'Provider 能力已核验' : 'Provider 能力未核验', this.budget.capabilityVerified ? 'ok' : 'warn') : nothing}
+          ${badge(facts.admissionStatus === 'conflict' ? '配置冲突' : frozen ? '一致' : '未初始化', facts.admissionStatus === 'conflict' ? 'danger' : frozen ? 'ok' : 'muted')}
+        </div>
+      </div>
+      <div class="notice ${facts.admissionStatus === 'conflict' ? '' : 'neutral'}" role=${facts.admissionStatus === 'conflict' ? 'alert' : 'status'}>
+        <div>
+          <strong>${status[facts.admissionStatus]}</strong>
+          ${diffFields.length > 0
+            ? html`发现 <strong>${diffFields.length}</strong> 项差异（冲突期间无法视为可准入）：
+              <ul class="rules">${diffFields.map(([key, label]) => html`<li><strong>${label}</strong>：当前值 ${value(key, policy)} ／ 冻结值 ${value(key, frozen!)}</li>`)}</ul>`
+            : facts.admissionStatus === 'uninitialized'
+              ? '只读查询不会创建预算域，剩余额度尚不可确定。'
+              : '配置一致性不代表具备余额；每次执行仍需准入校验。'}
+        </div>
+      </div>
+      <div class="section-head"><h2>持久冻结配置对照</h2>${badge(facts.admissionStatus === 'conflict' ? `差异 ${diffFields.length} 项` : frozen ? '全部一致' : '未初始化', facts.admissionStatus === 'conflict' ? 'danger' : frozen ? 'ok' : 'muted')}</div>
+      <app-card data-budget="frozen" .compact=${!!frozen}>${frozen ? table([{key:'field',label:'关键字段',width:'40%'},{key:'loader',label:'当前配置',width:'30%'},{key:'persisted',label:'冻结配置',width:'30%'}],fields.map(([key,label]) => ({field:label,loader:value(key,policy),persisted:html`<span class=${policy[key] !== frozen[key] ? 'conflict' : ''}>${value(key,frozen)}${policy[key] !== frozen[key] ? ' · 不一致' : ''}</span>`}))) : html`<app-empty-state icon="clipboard" title="尚无冻结预算" description="预算域尚未初始化。只读刷新不会保留额度或触发调查。"></app-empty-state>`}</app-card>
+      <details data-budget="editor-panel" ?open=${editorOpen} @toggle=${(event: Event) => { this.editingBudget = (event.currentTarget as HTMLDetailsElement).open; }}>
+        <summary class="btn" style="display:inline-flex;margin-block:var(--space-md);">编辑预算</summary>
+        ${this.renderBudgetEditor()}
+      </details>
+      <details>
+        <summary>完整预算规则与精确配置值</summary>
+        <app-card data-budget="loader"><div class="definitions-grid"><div><h3>并发与频次</h3>${pairs([['全部每日 Token 上限',fmt(policy.maxTotalTokensPerDay)],['自动每日 Token 上限',fmt(policy.maxAutomaticTokensPerDay)],['全局并发',`${fmt(policy.maxConcurrent)} 个`],['其中手动保留',`${fmt(policy.manualReserved)} 个`],['每资源并发',`${fmt(policy.maxPerResourceConcurrent)} 个`],['自动每小时请求',`${fmt(policy.maxAutomaticRequestsPerHour)} 次`]])}</div><div><h3>成本与精确值</h3>${pairs([['币种',policy.currency],['每日成本上限',exactMoney(policy.maxCostMicrosPerDay,policy.currency)],['每执行保留成本',exactMoney(facts.reserveCostMicros,policy.currency)],['配置来源',facts.policySource === 'settings' ? '有效预算设置' : '部署加载器'],['账本域',`${facts.domain} · 修订 ${facts.admissionRevision}`],['窗口时区','UTC']])}</div></div></app-card>
+      </details>
       <p class="detail-note">额度不等于余额或供应商收费；Profile 上限见调查 Profiles。${facts.automaticTriggerStatus === 'connected' ? '已确认当前配置范围内的持久自动入口证据；每次实时校验权限与预算。' : '尚未观察到持久自动入口证据，不能确认已接入。'}</p>`;
   }
   private renderUsage(facts: InvestigationUsageResponse) {

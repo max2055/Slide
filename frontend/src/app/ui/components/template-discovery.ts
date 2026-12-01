@@ -2,6 +2,7 @@ import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import type { DiscoveryPreview, DiscoveryState, TemplateEditor, TemplateCapabilities } from '../../../api/generated/public-api.js';
 import { apiClient } from '../../../api/index.js';
+import { generateUUID } from '../uuid.ts';
 import { metricRequest, MetricRequestError } from './metric-api.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
 import { sharedFieldStyles } from '../../styles/shared-field-styles.js';
@@ -75,7 +76,7 @@ export class TemplateDiscovery extends LitElement {
     if(!Number.isInteger(this.lost)||this.lost<1||!Number.isInteger(this.retire)||this.retire<this.lost||!Number.isInteger(this.max)||this.max<1||this.max>1000){this.error='请核对等待、退役时间和数量预算';return;}
     const prototypes = this.prototypes(item);
     if (!prototypes.length) return;
-    const rules=[...(this.aggregate.discovery_rules??[]),{rule_id:`discovery_${crypto.randomUUID().replaceAll('-','')}`,name:prototypes.length > 1 ? '文件系统发现' : `${item.display_name}发现`,item_ids:prototypes.map(prototype => prototype.item_id),identity_dimensions:dimensions,timeout_ms:5000,max_instances:this.max,lost_after_ms:this.lost*1000,retire_after_ms:this.retire*1000}];
+    const rules=[...(this.aggregate.discovery_rules??[]),{rule_id:`discovery_${generateUUID().replaceAll('-','')}`,name:prototypes.length > 1 ? '文件系统发现' : `${item.display_name}发现`,item_ids:prototypes.map(prototype => prototype.item_id),identity_dimensions:dimensions,timeout_ms:5000,max_instances:this.max,lost_after_ms:this.lost*1000,retire_after_ms:this.retire*1000}];
     this.dispatchEvent(new CustomEvent('discovery-change',{detail:rules,bubbles:true,composed:true}));this.item='';this.error='';}
   private changeResource(selected:string){
     this.resourceRequests.abort();this.resourceRequests=new AbortController();
@@ -92,7 +93,7 @@ export class TemplateDiscovery extends LitElement {
   private async enumerate(){const c=this.context(),version=this.version;if(!c||!version)return;
     this.busy=true;this.error='';this.preview=null;
     const signature=`${version.content_hash}:${c.selected}`;
-    if(this.operation?.signature!==signature)this.operation={key:`discovery-${crypto.randomUUID()}`,signature};
+    if(this.operation?.signature!==signature)this.operation={key:`discovery-${generateUUID()}`,signature};
     try{const preview=await metricRequest<DiscoveryPreview>(`templates/${version.template_id}/discovery-preview`,{version:version.version,resource:c.resource,operation_key:this.operation.key},c.signal);
       if(this.current(c)){this.preview=preview;await this.loadState();}
     }catch(e){if(this.current(c))this.failure(e);}finally{if(this.current(c))this.busy=false;}}

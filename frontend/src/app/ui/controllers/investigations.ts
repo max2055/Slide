@@ -1,4 +1,5 @@
 import { authFetch } from '../../../api/index.ts';
+import { generateUUID } from '../uuid.ts';
 import { createMessageProjection, reduceMessageProjection, projectionMessageParts } from '../../../../../packages/agent-core/src/message-projection.ts';
 import type { InvestigationStreamEvent } from '../../../api/generated/public-api.ts';
 import type { DirectGatewayClient } from '../direct-gateway.ts';
@@ -264,7 +265,7 @@ export class InvestigationsController {
     const signature = JSON.stringify([path, body]);
     // Until an ambiguous response is resolved, another body must not create a new execution.
     if (this.pending && this.pending.signature !== signature) { this.error = '上一请求接受结果尚未确认，请核对原请求后再修改目标。'; this.update(); return; }
-    this.pending ??= { signature, key: crypto.randomUUID(), path, body: structuredClone(body) };
+    this.pending ??= { signature, key: generateUUID(), path, body: structuredClone(body) };
     const generation = this.generation;
     const pending = this.pending;
     const submission = this.submission = {};

@@ -17,7 +17,7 @@ export class OperationRetryUnavailableError extends Error {}
 const TRANSITIONS: Readonly<Record<OperationState, readonly OperationState[]>> = {
   queued: ['waiting_approval', 'claimed', 'cancelled', 'failed'],
   waiting_approval: ['claimed', 'cancelled'],
-  claimed: ['running', 'succeeded', 'queued', 'unknown', 'cancelled'],
+  claimed: ['waiting_approval', 'running', 'succeeded', 'queued', 'unknown', 'cancelled'],
   running: ['succeeded', 'failed', 'unknown'],
   succeeded: [], failed: [], cancelled: [], unknown: [],
 };

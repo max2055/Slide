@@ -4,20 +4,21 @@ import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
 import "../components/resource-metric-browser.js";
 import "../components/resource-collection-section.js";
-import { freshness, runState, type Overview, type OverviewItem, returnToDashboard } from './dashboard-model.js';
+import { runState, stateReason, type Overview, type OverviewItem, returnToDashboard } from './dashboard-model.js';
 import { LitElement, html, css, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { icons } from "../../../icons.js";
 import "../components/app-badge.js";
 import "../components/app-card.js";
+import "../components/app-dialog.js";
 import "../components/app-empty-state.js";
 import "../components/server-diagnostic-panel.js";
 import { showToast } from "../components/app-toast-container.js";
 import { authFetch } from "../../../api/index.js";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
+import { detailStatusBadge, formatObservedAt, resourceDetailHeaderStyles } from "../components/resource-detail-header-styles.js";
 import type { HostedInstance, HostedInstancesResponse } from "../../../api/generated/public-api.js";
 import type { ServerDiagnosticEvidence, ServerDiagnosticGroup } from "../components/server-diagnostic-panel.js";
-import { SERVER_ENVIRONMENT_OPTIONS } from './server-environment.js';
 
 interface ServerDetail {
   id: number;
@@ -36,22 +37,22 @@ interface ServerDetail {
 }
 
 const serverDetailTabs = [
-  { key: "overview", label: "概览" },
-  { key: "collection", label: "监控配置" },
   { key: "metrics", label: "指标与趋势" },
-  { key: "config", label: "配置" },
   { key: "diagnostics", label: "诊断" },
-  { key: "network", label: "网络" },
-  { key: "processes", label: "进程" },
-  { key: "services", label: "服务" },
-  { key: "logs", label: "日志" },
   { key: "related", label: "关联资源" },
 ];
 const serverDetailTabKeys = serverDetailTabs.map(tab => tab.key);
+const diagnosticGroups: Array<{ key: ServerDiagnosticGroup | null; label: string }> = [
+  { key: null, label: "全部" },
+  { key: "network", label: "网络现场" },
+  { key: "processes", label: "进程" },
+  { key: "services", label: "服务" },
+  { key: "logs", label: "日志" },
+];
 
 @customElement("server-detail")
 export class ServerDetailPage extends LitElement {
-  static override styles = [sharedBtnStyles, css`
+  static override styles = [sharedBtnStyles, resourceDetailHeaderStyles, css`
     :host { display: block; animation: fade-in 0.3s ease-out; }
     @keyframes fade-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
     @keyframes spinner { to { transform: rotate(360deg); } }
@@ -177,6 +178,8 @@ export class ServerDetailPage extends LitElement {
   @state() private diagnostics: ServerDiagnosticEvidence | null = null;
   @state() private diagnosticsError: string | null = null;
   @state() private diagnosticsCollecting = false;
+  @state() private diagnosticSection: ServerDiagnosticGroup | null = null;
+  @state() private showCollectionDialog = false;
   private _navHandler: ((e: any) => void) | null = null;
   private contextVersion = 0;
   private overviewRequest = 0;
@@ -186,6 +189,7 @@ export class ServerDetailPage extends LitElement {
   private onPermissionsChanged = () => {
     ++this.contextVersion; ++this.overviewRequest;
     this.server = null; this.overview = null; this.hostedInstances = []; this.diagnostics = null;
+    this.showCollectionDialog = false;
     this.isInspecting = false; this.inspectionError = "";
     this.loading = false; this.isRefreshing = false; this.diagnosticsCollecting = false; this.diagnosticsError = null;
     this.error = '权限或登录状态已变更，请重新打开资源。';
@@ -195,12 +199,12 @@ export class ServerDetailPage extends LitElement {
     const current = () => version === this.contextVersion && id === this.serverId && request === this.overviewRequest;
     this.overview = null; this.overviewError = ''; this.overviewLoading = true;
     try {
-      const response = await authFetch('/api/resources/overview');
+      const response = await authFetch(`/api/resources/server/${id}/overview`);
       if (!current()) return;
       if (!response.ok) throw new Error([401,403].includes(response.status) ? '无权读取资源概览' : '资源概览读取失败');
-      const body: Overview = await response.json();
+      const body: (Overview & { item?: OverviewItem }) = await response.json();
       if (!current()) return;
-      const item = body.items?.find(row => row?.resource?.type === 'server' && row.resource.id === id);
+      const item = body.item ?? body.items?.find(row => row?.resource?.type === 'server' && row.resource.id === id);
       if (item && (!Array.isArray(item.gaps) || typeof item.status !== 'string' || typeof item.quality !== 'string' || !Number.isFinite(item.unresolvedAlerts))) throw new Error('资源概览格式异常');
       this.overview = item ?? null;
       if (!item) this.overviewError = '当前快照未包含此资源，状态无法确认。';
@@ -222,11 +226,26 @@ export class ServerDetailPage extends LitElement {
     if (id !== null) this.serverId = id;
   }
 
+  private syncTabFromUrl(id: number) {
+    const explicit = new URLSearchParams(location.search).get("detailTab");
+    this.showCollectionDialog = explicit === "collection";
+    if (explicit && ["network", "processes", "services", "logs"].includes(explicit)) {
+      this.activeTab = "diagnostics";
+      this.diagnosticSection = explicit as ServerDiagnosticGroup;
+      return;
+    }
+    if (explicit === "collection") {
+      this.activeTab = "metrics";
+      return;
+    }
+    this.activeTab = readDetailTab("server", id, serverDetailTabKeys);
+  }
+
   override willUpdate(changed: Map<string, unknown>): void {
     if (changed.has("serverId")) {
       const id = this.serverId;
       if (id != null && Number.isInteger(id) && id > 0) {
-        this.activeTab = readDetailTab("server", id, serverDetailTabKeys);
+        this.syncTabFromUrl(id);
         void this.loadServerContext(id);
       } else { this.onPermissionsChanged(); this.error = '服务器 ID 无效'; }
     }
@@ -248,7 +267,7 @@ export class ServerDetailPage extends LitElement {
   private onPopState = () => {
     const id = detailResourceId('server');
     if (id !== null && id === this.serverId) {
-      this._setTab(readDetailTab('server', id, serverDetailTabKeys), true);
+      this.syncTabFromUrl(id);
     }
   };
 
@@ -389,7 +408,7 @@ export class ServerDetailPage extends LitElement {
   }
 
   private async _oneClickInspection() {
-    if (!this.serverId || !this.isConnected || this.isInspecting) return;
+    if (!hasListPermission('servers:manage') || !this.serverId || !this.isConnected || this.isInspecting) return;
     const serverId = this.serverId, version = this.contextVersion;
     const current = () => this.isConnected && version === this.contextVersion && serverId === this.serverId;
     this.isInspecting = true;
@@ -404,15 +423,19 @@ export class ServerDetailPage extends LitElement {
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         if (!current()) return;
-        throw new Error(err.error || '巡检失败');
+        throw new Error(err.error || '生成巡检报告失败');
       }
-      showToast('巡检报告已生成', 'success');
+      const receipt = await res.json().catch(() => null);
+      if (!current()) return;
+      const reportId = Number(receipt?.reportId ?? receipt?.id);
+      const validReportId = Number.isSafeInteger(reportId) && reportId > 0 ? reportId : undefined;
+      showToast(validReportId ? `巡检报告 #${validReportId} 已生成` : '巡检报告已生成', 'success');
       window.dispatchEvent(new CustomEvent("slide-navigate", {
-        detail: { tab: "reports" },
+        detail: validReportId ? { tab: "reports", reportId: validReportId } : { tab: "reports" },
       }));
     } catch (err) {
       if (current()) {
-        this.inspectionError = err instanceof Error ? err.message : '巡检失败';
+        this.inspectionError = err instanceof Error ? err.message : '生成巡检报告失败';
         showToast(this.inspectionError, 'error');
       }
     } finally {
@@ -474,57 +497,86 @@ export class ServerDetailPage extends LitElement {
     }
 
     const observationState = this.observationState();
+    const badge = detailStatusBadge(observationState, this.overview);
+    const canManage = hasListPermission('servers:manage');
+    const alertsHref = `/events?${new URLSearchParams({
+      view: 'aggregate',
+      resource: `server:${this.server.id}`,
+      from: new Date(Date.now() - 24 * 3600_000).toISOString(),
+      to: new Date().toISOString(),
+      returnTo: location.pathname + location.search,
+    })}`;
+    const observedText = formatObservedAt(this.overview?.observedAt);
+    const metaParts = [
+      `${this.server.host}:${this.server.port}`,
+      this.server.os_type || '',
+      this.server.os_version ? `版本 ${this.server.os_version}` : '',
+      observedText ? `最近采集 ${observedText}` : '',
+    ].filter(Boolean);
+    const showStatusNote = observationState === 'critical' || observationState === 'warning';
     return html`
       <div class="page">
-        <div class="header">
-          <div class="header-left">
-            <button class="btn" @click=${this._goBack}>${icons['chevron-left']} 返回列表</button>
-            <div class="title-copy">
-              <h1 class="server-title">${this.server.label || this.server.host}</h1><div class="resource-meta">${this.server.host}:${this.server.port} · ${this.server.os_type} · 版本 ${this.server.os_version || '未知'} · 观测于 ${this.overview?.observedAt ? new Date(this.overview.observedAt).toLocaleString('zh-CN') : '未知'}</div>
-              
+        <div class="rd-header">
+          <div class="rd-header__top">
+            <div class="rd-header__identity">
+              <button class="rd-back-btn" type="button" @click=${this._goBack} title="返回列表" aria-label="返回列表">${icons['chevron-left']}</button>
+              <div class="rd-title-block">
+                <div class="rd-title-row">
+                  <h1 class="rd-title">${this.server.label || this.server.host}</h1>
+                  <app-badge title=${!this.overview && this.overviewError ? this.overviewError : stateReason(this.overview)} variant=${badge.variant}>${badge.label}</app-badge>
+                  ${showStatusNote ? html`<span class="rd-status-note">${stateReason(this.overview)}</span>`
+                    : !this.overview && this.overviewError ? html`<span class="rd-status-note" role="status">${this.overviewError}</span>` : nothing}
+                  ${this.overview && !this.overview.gaps.includes('ALERTS_UNAVAILABLE') && !this.overview.gaps.includes('ALERTS_FORBIDDEN') && this.overview.unresolvedAlerts > 0
+                    ? html`<a class="btn btn-sm" href=${alertsHref} title="查看该资源近 24 小时相关聚合事件（数量口径为当前全部未解决告警，可能与窗口内聚合事件条数不同）">未解决告警 ${this.overview.alertsTruncated ? '至少 ' : ''}${this.overview.unresolvedAlerts} · 近期事件</a>`
+                    : nothing}
+                </div>
+                <div class="rd-meta">${metaParts.join(' · ')}</div>
+              </div>
             </div>
-            <app-badge variant=${['abnormal', 'unavailable'].includes(observationState) ? 'warn' : 'muted'}>
-              ${({ normal: '当前观测未提示异常', abnormal: '异常', unavailable: '不可用', unknown: '待确认' })[observationState]}
-            </app-badge>
+            <div class="rd-actions">
+              ${this.detailReadError ? html`<span class="rd-status-note" role="alert">${this.detailReadError}</span>` : nothing}
+              ${this.inspectionError ? html`<span class="rd-status-note" role="alert">${this.inspectionError}</span>` : nothing}
+              <button class="btn" type="button" @click=${() => { this.showCollectionDialog = true; }} title=${canManage ? '编辑监控配置' : '查看监控配置（只读）'}>监控配置</button>
+              ${canManage ? html`
+                <button class="btn" aria-busy=${String(this.isInspecting)} @click=${() => this._oneClickInspection()} .disabled=${this.isInspecting}>${icons['clipboard']} ${this.isInspecting ? '生成巡检报告中…' : '生成巡检报告'}</button>
+              ` : nothing}
+              <button aria-busy=${String(this.isRefreshing)} class="btn btn-refresh" @click=${this.refreshCurrentTab} .disabled=${this.isRefreshing}>刷新</button>
+            </div>
           </div>
-          <div class="header-right">
-            <span class="last-updated">详情成功读取：${this._formatTimeAgo(this.lastUpdated)}（非资源观测）</span>
-            ${this.detailReadError ? html`<span role="alert">${this.detailReadError}，成功读取时间未更新</span>` : nothing}
-            <button class="btn" aria-busy=${String(this.isInspecting)} @click=${() => this._oneClickInspection()} .disabled=${this.isInspecting}>${icons['clipboard']} ${this.isInspecting ? '巡检中…' : '一键巡检'}</button>
-            ${this.inspectionError ? html`<span role="alert">${this.inspectionError}</span>` : nothing}
-            <button aria-busy=${String(this.isRefreshing)} class="btn btn-refresh" @click=${this.refreshCurrentTab} .disabled=${this.isRefreshing}>
-               刷新
-            </button>
-          </div>
-        </div>
 
-        <resource-investigation-links resourceType="server" .resourceId=${this.serverId ?? this.server.id}></resource-investigation-links>
-        <div class="tabs" @keydown=${detailTabKeydown} role="tablist" aria-label="服务器详情页签">
-          ${serverDetailTabs.map(t => html`
-            <button role="tab" aria-selected=${String(this.activeTab === t.key)} class="tab ${this.activeTab === t.key ? "active" : ""}" @click=${() => this._setTab(t.key)}>
-              ${t.label}
-            </button>
-          `)}
+          <div class="rd-tabs-bar">
+            <div class="rd-tabs" @keydown=${detailTabKeydown} role="tablist" aria-label="服务器详情页签">
+              ${serverDetailTabs.map(t => html`
+                <button role="tab" aria-selected=${String(this.activeTab === t.key)} class="rd-tab ${this.activeTab === t.key ? "active" : ""}" @click=${() => this._setTab(t.key)}>
+                  ${t.label}
+                </button>
+              `)}
+            </div>
+            <resource-investigation-links resourceType="server" .resourceId=${this.serverId ?? this.server.id}></resource-investigation-links>
+          </div>
         </div>
 
         ${this._renderTabContent()}
+        <app-dialog .open=${this.showCollectionDialog} size="xl" title=${`${this.server.label || this.server.host} · 监控配置`} @app-dialog-close=${(e: Event) => this.closeCollectionDialog(e)}>
+          ${this.showCollectionDialog ? html`<resource-collection-section mode="edit" resourceType="server" .resourceId=${this.serverId ?? this.server.id}></resource-collection-section>` : nothing}
+        </app-dialog>
       </div>
     `;
   }
 
+  private closeCollectionDialog(e?: Event) {
+    e?.preventDefault();
+    const section = this.renderRoot.querySelector<import('../components/resource-collection-section.js').ResourceCollectionSection>('resource-collection-section');
+    if (section) section.confirmDiscard(() => { this.showCollectionDialog = false; void this.refreshCurrentTab(); });
+    else this.showCollectionDialog = false;
+  }
+
   private _renderTabContent() {
-    if (this.activeTab === "collection") return html`<resource-collection-section resourceType="server" .resourceId=${this.serverId}></resource-collection-section>`;
     switch (this.activeTab) {
-      case "overview": return this._renderOverview();
-      case "metrics": return html`<resource-metric-browser resourceType="server" .resourceId=${this.serverId}></resource-metric-browser>`;
-      case "config": return this._renderConfig();
-      case "diagnostics": return this._renderDiagnosticSection(null);
-      case "network": return this._renderDiagnosticSection("network");
-      case "processes": return this._renderDiagnosticSection("processes");
-      case "services": return this._renderDiagnosticSection("services");
-      case "logs": return this._renderDiagnosticSection("logs");
+      case "diagnostics": return this._renderDiagnosticSection(this.diagnosticSection);
       case "related": return this._renderRelatedResources();
-      default: return this._renderOverview();
+      case "metrics":
+      default: return html`<resource-metric-browser resourceType="server" .resourceId=${this.serverId} @open-collection-config=${() => { this.showCollectionDialog = true; }}></resource-metric-browser>`;
     }
   }
 
@@ -532,7 +584,18 @@ export class ServerDetailPage extends LitElement {
     const canCollect = hasListPermission('servers:manage');
     return html`
       <app-card>
-        <span slot="header">${section === "network" ? "网络证据" : section === "processes" ? "进程证据" : section === "services" ? "服务证据" : section === "logs" ? "系统日志" : "服务器诊断证据"}</span>
+        <div slot="header" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-sm);width:100%;">
+          <span>服务器现场诊断证据（按需 SSH 快照）</span>
+          <button class="btn-primary btn-sm" type="button" @click=${this.collectDiagnostics} .disabled=${this.diagnosticsCollecting || !canCollect} title=${canCollect ? '主动采集诊断证据' : '需要服务器管理权限'}>
+            ${this.diagnosticsCollecting ? "采集中…" : "采集诊断证据"}
+          </button>
+        </div>
+        <div role="group" aria-label="诊断维度切换" style="display:flex;flex-wrap:wrap;gap:var(--space-xs);margin-bottom:var(--space-md);">
+          ${diagnosticGroups.map(group => html`
+            <button type="button" class=${group.key === section ? 'btn-primary btn-sm' : 'btn btn-sm'} aria-pressed=${String(group.key === section)}
+              @click=${() => { this.diagnosticSection = group.key; }}>${group.label}</button>
+          `)}
+        </div>
         <server-diagnostic-panel
           .evidence=${this.diagnostics}
           .loading=${this.diagnosticsCollecting}
@@ -540,11 +603,6 @@ export class ServerDetailPage extends LitElement {
           .sectionFilter=${section}
           .canCollect=${canCollect}
         ></server-diagnostic-panel>
-        <div slot="footer">
-          ${section ? canCollect ? html`<button class="btn" type="button" @click=${this.openDiagnosticsTab}>去诊断页签采集</button>` : nothing : html`<button class="btn" type="button" @click=${this.collectDiagnostics} .disabled=${this.diagnosticsCollecting || !canCollect} title=${canCollect ? '主动采集诊断证据' : '需要服务器管理权限'}>
-            ${this.diagnosticsCollecting ? "采集中…" : "采集诊断证据"}
-          </button>`}
-        </div>
       </app-card>
     `;
   }
@@ -559,56 +617,7 @@ export class ServerDetailPage extends LitElement {
   }
 
   private observationState() {
-    const item = this.overview;
-    if (!item) return 'unknown';
-    // New server records use offline until a recorded connection check exists.
-    const unchecked = item.status === 'offline' && this.server?.status === 'offline' && this.server.last_check_at === null;
-    return runState(unchecked ? { ...item, status: 'unknown' } : item);
-  }
-
-  private _renderOverview() {
-    const item = this.overview, state = this.observationState();
-    return html`<operations-resource-relations resourceType="server" .resourceId=${this.serverId}></operations-resource-relations><div class="overview-grid">
-      <app-card><h2 slot="header">当前需要关注</h2>
-        ${this.overviewLoading ? html`<p role="status">正在读取资源状态与证据…</p>` : nothing}
-        ${this.overviewError ? html`<p role="alert">${this.overviewError}</p>` : nothing}
-        <section><h3>${({ normal:'当前观测未提示运行异常', abnormal:'存在需要核对的异常', unavailable:'资源当前不可用', unknown:'当前证据不足以判断运行状态' })[state]}</h3>
-          <p>${item && !item.gaps.includes('ALERTS_UNAVAILABLE') ? `未解决告警 ${item.alertsTruncated ? '至少 ' : ''}${item.unresolvedAlerts} 项。` : '告警证据尚不可用。'} 状态只反映已有观测。</p>
-          <button class="btn" @click=${() => this._setTab('metrics')}>核对指标与时间范围</button>
-          <button class="btn" @click=${() => this._setTab('logs')}>查看系统日志证据</button>
-        </section>
-        <section><h3>证据缺口</h3><p>${!item ? '尚未取得此资源的证据快照。' : freshness(item) !== 'fresh' ? '观测缺失、过期或读取失败，请核对观测时间与监控配置。' : item.quality !== 'good' || item.gaps.length ? '当前证据不完整，请核对指标能力、告警与关联关系。' : '当前快照未报告缺口；不代表已覆盖全部信号。'}</p>
-          <button class="btn" @click=${() => this._setTab('collection')}>查看监控配置</button>
-          ${item?.gaps.length ? html`<details><summary>查看缺口原始标识</summary>${item.gaps.join(' · ')}</details>` : nothing}
-        </section>
-      </app-card>
-      <app-card>
-        <span slot="header">服务器状态</span>
-        <div class="status-grid">
-          <div class="status-item">
-            <div class="status-label">操作系统</div>
-            <div class="status-value">${this.server!.os_type}</div>
-          </div>
-          <div class="status-item">
-            <div class="status-label">连接状态（登记值）</div>
-            <div class="status-value">
-              <app-badge variant=${this._statusBadgeVariant(this.server!.status)}>
-                ${this._statusLabel(this.server!.status)}
-              </app-badge>
-            </div>
-          </div>
-          <div class="status-item">
-            <div class="status-label">最近状态检查（含失败尝试）</div>
-            <div class="status-value">${this._formatLastCheck()}</div>
-          </div>
-        </div>
-      </app-card>
-
-      </div><app-card class="hosted-card">
-        <span slot="header">托管数据库实例</span>
-        ${this._renderHostedInstances()}
-      </app-card>
-    `;
+    return this.overview ? runState(this.overview) : 'unknown';
   }
 
   private _renderHostedInstances() {
@@ -680,56 +689,6 @@ export class ServerDetailPage extends LitElement {
       unknown: "未知角色",
     };
     return labels[role] || role;
-  }
-
-  private _renderConfig() {
-    if (!this.server) return nothing;
-
-    return html`
-      <app-card>
-        <span slot="header">服务器配置</span>
-        <div class="config-grid">
-          <div class="config-item">
-            <div class="config-label">主机地址</div>
-            <div class="config-value">${this.server.host}</div>
-          </div>
-          <div class="config-item">
-            <div class="config-label">SSH 端口</div>
-            <div class="config-value">${this.server.port}</div>
-          </div>
-          <div class="config-item">
-            <div class="config-label">标签</div>
-            <div class="config-value">${this.server.label || "--"}</div>
-          </div>
-          <div class="config-item">
-            <div class="config-label">环境</div>
-            <div class="config-value">${SERVER_ENVIRONMENT_OPTIONS.find(option => option.value === (this.server?.environment ?? 'unknown'))?.label ?? '未标注环境'}</div>
-          </div>
-          <div class="config-item">
-            <div class="config-label">操作系统</div>
-            <div class="config-value">${this.server.os_type}</div>
-          </div>
-          <div class="config-item">
-            <div class="config-label">认证方式</div>
-            <div class="config-value">${this.server.credential_type === "password" ? "密码" : "SSH密钥"}</div>
-          </div>
-          <div class="config-item">
-            <div class="config-label">采集状态</div>
-            <div class="config-value">${this.server.collection_enabled ? "已启用" : "已禁用"}</div>
-          </div>
-          <div class="config-item" style="grid-column:1/-1;">
-            <div class="config-label">最近状态检查时间（含失败尝试）</div>
-            <div class="config-value">${this._formatLastCheck()}</div>
-          </div>
-        </div>
-      </app-card>
-    `;
-  }
-
-  private _formatLastCheck(): string {
-    if (!this.server || !this.server.last_check_at) return "尚无检查记录";
-    const d = new Date(this.server.last_check_at);
-    return d.toLocaleString("zh-CN");
   }
 }
 

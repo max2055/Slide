@@ -61,7 +61,6 @@ function collectToolIdsFromAllGroups(chatItems: Array<ChatItem | MessageGroup>):
 
 function renderBackLinks(group: MessageGroup, toolInstanceIds: Set<number>, toolAlertIds: Set<number>): TemplateResult | typeof nothing {
   const linkedInstanceIds = new Set<number>(), linkedAlertIds = new Set<number>();
-  const hasToolData = toolInstanceIds.size > 0 || toolAlertIds.size > 0;
   for (const entry of group.messages) {
     const msg = entry.message as Record<string, unknown>;
     const role = typeof msg.role === "string" ? msg.role : "";
@@ -69,13 +68,15 @@ function renderBackLinks(group: MessageGroup, toolInstanceIds: Set<number>, tool
     const raw = msg.content;
     let content = typeof raw === "string" ? raw : Array.isArray(raw) ? (raw as Array<Record<string, unknown>>).map(c => typeof c.text === "string" ? c.text : "").join("\n") : typeof msg.text === "string" ? msg.text : "";
     let m: RegExpExecArray | null;
-    while ((m = /实例\s*[#:：]?\s*(\d+)/g.exec(content)) !== null) { const id = parseInt(m[1], 10); if (!hasToolData || toolInstanceIds.has(id)) linkedInstanceIds.add(id); }
-    while ((m = /告警\s*[#:：]?\s*(\d+)/g.exec(content)) !== null) { const id = parseInt(m[1], 10); if (!hasToolData || toolAlertIds.has(id)) linkedAlertIds.add(id); }
+    const instanceRegex = /实例\s*[#:：]?\s*(\d+)/g;
+    while ((m = instanceRegex.exec(content)) !== null) { const id = parseInt(m[1], 10); if (toolInstanceIds.has(id)) linkedInstanceIds.add(id); }
+    const alertRegex = /告警\s*[#:：]?\s*(\d+)/g;
+    while ((m = alertRegex.exec(content)) !== null) { const id = parseInt(m[1], 10); if (toolAlertIds.has(id)) linkedAlertIds.add(id); }
   }
   if (linkedInstanceIds.size === 0 && linkedAlertIds.size === 0) return nothing;
   const buttons: TemplateResult[] = [];
   for (const id of linkedInstanceIds) buttons.push(html`<button type="button" class="chat-link-btn" @click=${() => { window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "instance-detail", id } })); }}>查看实例 #${id}</button>`);
-  for (const id of linkedAlertIds) buttons.push(html`<button type="button" class="chat-link-btn" @click=${() => { window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "alerts", id } })); }}>告警 #${id}</button>`);
+  for (const id of linkedAlertIds) buttons.push(html`<button type="button" class="chat-link-btn" @click=${() => { window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "alerts", alertId: id } })); }}>告警 #${id}</button>`);
   return html`<div class="chat-link-row">${buttons}</div>`;
 }
 

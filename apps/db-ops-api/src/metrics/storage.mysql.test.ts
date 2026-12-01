@@ -134,9 +134,12 @@ describe.skipIf(!port)('Metrics isolated MySQL', () => {
     const repaired=new MigrationRunner(fault as unknown as MigrationPool,dir,{[migration.id]:{checksum:migration.checksum,verify:async c=>{
       for(const name of ['observations','attempts','inventory']){
         const [columns]=await c.query(`SHOW FULL COLUMNS FROM metric_v2_${name}`);
-        expect(columns).toEqual((await pool.query<RowDataPacket[]>(`SHOW FULL COLUMNS FROM metric_${name}`))[0].filter(c=>c.Field!=='tombstone'));
+        expect(columns).toEqual((await pool.query<RowDataPacket[]>(`SHOW FULL COLUMNS FROM metric_${name}`))[0]
+          .filter(col => col.Field !== 'tombstone' && !(name === 'attempts' && col.Field === 'binding_id')));
         const [indexes]=await c.query<RowDataPacket[]>(`SHOW INDEX FROM metric_v2_${name}`);
-        const shape=(rows:RowDataPacket[])=>rows.map(({Cardinality:_cardinality,Table:_table,...row})=>({...row,Key_name:String(row.Key_name).replace('metric_v2_','metric_')}));
+        const shape=(rows:RowDataPacket[])=>rows
+          .filter(row => !(name === 'attempts' && String(row.Key_name) === 'idx_metric_attempts_binding_stored'))
+          .map(({Cardinality:_cardinality,Table:_table,...row})=>({...row,Key_name:String(row.Key_name).replace('metric_v2_','metric_')}));
         expect(shape(indexes)).toEqual(shape((await pool.query<RowDataPacket[]>(`SHOW INDEX FROM metric_${name}`))[0]));
       }
     }}});

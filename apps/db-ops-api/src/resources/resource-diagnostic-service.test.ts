@@ -128,7 +128,7 @@ describe('ResourceDiagnosticService', () => {
     { label: 'unavailable alerts', status: 'unknown', quality: 'good', alertsUnavailable: true },
     { label: 'truncated resolved alerts', status: 'unknown', quality: 'good', alertsTruncated: true },
     { label: 'paused resource with recent samples', status: 'unknown', quality: 'good', connection: 'inactive' },
-    { label: 'explicit connection outage without current metrics', status: 'unavailable', quality: 'unknown', connection: 'error', noFormal: true, freshness: 'missing' },
+    { label: 'connection error without current metrics or alerts stays unconfirmed', status: 'unknown', quality: 'unknown', connection: 'error', noFormal: true, freshness: 'missing' },
   ])('derives MySQL overview health from formal evidence: $label', async ({
     status, quality, stored = 'healthy', uptime, connectionQuality, noFormal, freshness = 'fresh',
     severity, alertsUnavailable, alertsTruncated, connection = 'active', compatibilityUnavailable, formalUnavailable,
@@ -276,5 +276,115 @@ describe('observation service limit validation', () => {
     await expect(new ResourceDiagnosticService(deps).getObservations(actor, { type: 'server', id: 3 }, { limit }))
       .rejects.toThrow('OBSERVATION_LIMIT_INVALID');
     expect(deps.observations).not.toHaveBeenCalled();
+  });
+});
+
+describe('single-resource overview and unified 4-state observation health', () => {
+  it('derives healthy for an unchecked offline server once fresh good formal observations exist', async () => {
+    const serverRef = { type: 'server' as const, id: 6 };
+    const now = new Date('2026-11-27T02:00:00.000Z');
+    const deps = dependencies({
+      detail: vi.fn(async () => ({
+        resource: serverRef,
+        label: 'kylin-06',
+        status: 'offline',
+        attributes: { host: '10.0.0.6', lastCheckAt: null, collectionEnabled: true },
+      })),
+      observations: vi.fn(async (ref): Promise<Observation[]> => [
+        { resource: ref, metricId: 'cpu_usage', value: 8.5, observedAt: new Date('2026-11-27T01:59:30.000Z'), validUntil: new Date('2026-11-27T02:04:30.000Z'), source: 'fixture', quality: 'good' },
+        { resource: ref, metricId: 'memory_usage', value: 36.2, observedAt: new Date('2026-11-27T01:59:30.000Z'), validUntil: new Date('2026-11-27T02:04:30.000Z'), source: 'fixture', quality: 'good' },
+      ]),
+    });
+    const result = await new ResourceDiagnosticService(deps).overviewItem(actor, serverRef, now);
+    expect(result.item).toMatchObject({ status: 'healthy', freshness: 'fresh', quality: 'good', unresolvedAlerts: 0 });
+  });
+
+  it('keeps partial semantic-only observations as unknown while surfacing fresh timestamp', async () => {
+    const serverRef = { type: 'server' as const, id: 12 };
+    const now = new Date('2026-11-27T02:00:00.000Z');
+    const deps = dependencies({
+      detail: vi.fn(async () => ({
+        resource: serverRef,
+        label: 'kylin-01',
+        status: 'offline',
+        attributes: { host: '10.0.0.12', lastCheckAt: null },
+      })),
+      observations: vi.fn(async () => []),
+      semantic: vi.fn(async () => ({
+        metrics: [{ series: [{ buckets: [{ observed_at: '2026-11-27T01:59:00.000Z', value: { value: 12.5 } }] }] }],
+      })),
+    });
+    const service = new ResourceDiagnosticService(deps);
+    const result = await service.overviewItem(actor, serverRef, now);
+    expect(result.schemaVersion).toBe(1);
+    expect(result.item.status).toBe('unknown');
+    expect(result.item.freshness).toBe('fresh');
+    expect(result.item.quality).toBe('partial');
+    expect(result.item.observedAt).toBe('2026-11-27T01:59:00.000Z');
+  });
+
+  it('keeps offline servers without observations or alerts as unknown instead of unavailable', async () => {
+    const serverRef = { type: 'server' as const, id: 13 };
+    const deps = dependencies({
+      detail: vi.fn(async () => ({
+        resource: serverRef,
+        label: 'checked-offline',
+        status: 'offline',
+        attributes: { host: '10.0.0.13', lastCheckAt: '2026-11-27T01:55:00.000Z' },
+      })),
+      observations: vi.fn(async () => []),
+    });
+    const result = await new ResourceDiagnosticService(deps).overviewItem(actor, serverRef);
+    expect(result.item.status).toBe('unknown');
+  });
+
+  it('derives warning/critical from active alerts even when observations are missing, and ignores info-only alerts', async () => {
+    const serverRef = { type: 'server' as const, id: 14 };
+    const now = new Date('2026-11-27T02:00:00.000Z');
+    const freshObs = (ref: ResourceRef): Observation[] => [
+      { resource: ref, metricId: 'cpu_usage', value: 15, observedAt: new Date('2026-11-27T01:59:00.000Z'), validUntil: new Date('2026-11-27T02:04:00.000Z'), source: 'fixture', quality: 'good' },
+    ];
+    const crit = await new ResourceDiagnosticService(dependencies({
+      detail: vi.fn(async () => ({ resource: serverRef, label: 'srv-14', status: 'offline', attributes: { host: '10.0.0.14' } })),
+      observations: vi.fn(async () => []),
+      alerts: vi.fn(async () => [{ id: 1, status: 'firing', level: 'critical' }]),
+    })).overviewItem(actor, serverRef, now);
+    expect(crit.item.status).toBe('critical');
+
+    const p0 = await new ResourceDiagnosticService(dependencies({
+      detail: vi.fn(async () => ({ resource: serverRef, label: 'srv-14', status: 'online', attributes: { host: '10.0.0.14' } })),
+      observations: vi.fn(async (ref) => freshObs(ref)),
+      alerts: vi.fn(async () => [{ id: 10, status: 'firing', level: 'p0' }]),
+    })).overviewItem(actor, serverRef, now);
+    expect(p0.item.status).toBe('critical');
+    expect(p0.item.alertSeverity).toBe('p0');
+
+    const warn = await new ResourceDiagnosticService(dependencies({
+      detail: vi.fn(async () => ({ resource: serverRef, label: 'srv-14', status: 'online', attributes: { host: '10.0.0.14' } })),
+      observations: vi.fn(async (ref) => freshObs(ref)),
+      alerts: vi.fn(async () => [{ id: 2, status: 'firing', level: 'warning' }]),
+    })).overviewItem(actor, serverRef, now);
+    expect(warn.item.status).toBe('warning');
+
+    const infoOnly = await new ResourceDiagnosticService(dependencies({
+      detail: vi.fn(async () => ({ resource: serverRef, label: 'srv-14', status: 'online', attributes: { host: '10.0.0.14' } })),
+      observations: vi.fn(async (ref) => freshObs(ref)),
+      alerts: vi.fn(async () => [{ id: 3, status: 'firing', level: 'info' }]),
+    })).overviewItem(actor, serverRef, now);
+    expect(infoOnly.item.status).toBe('healthy');
+
+    const disabled = await new ResourceDiagnosticService(dependencies({
+      detail: vi.fn(async () => ({ resource: serverRef, label: 'srv-14', status: 'online', attributes: { host: '10.0.0.14', collectionEnabled: false } })),
+      observations: vi.fn(async (ref) => freshObs(ref)),
+      alerts: vi.fn(async () => [{ id: 4, status: 'firing', level: 'p0' }]),
+    })).overviewItem(actor, serverRef, now);
+    expect(disabled.item.status).toBe('unknown');
+
+    const unbound = await new ResourceDiagnosticService(dependencies({
+      detail: vi.fn(async () => ({ resource: serverRef, label: 'dameng-6', status: 'active', attributes: { bindingState: 'unbound', templateBound: false } })),
+      observations: vi.fn(async () => []),
+      alerts: vi.fn(async () => [{ id: 5, status: 'acknowledged', level: 'p0' }]),
+    })).overviewItem(actor, serverRef, now);
+    expect(unbound.item.status).toBe('unknown');
   });
 });
