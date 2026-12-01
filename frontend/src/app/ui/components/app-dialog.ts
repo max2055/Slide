@@ -55,6 +55,8 @@ export class AppDialog extends LitElement {
     this._previousFocus = active instanceof HTMLElement ? active : null;
     this._nativeDialog = dialog;
     // Native modal semantics include the composed slot tree and make the background inert.
+    const footer = dialog.querySelector<HTMLSlotElement>('slot[name="footer"]');
+    if (footer) this._syncFooter(footer);
     dialog.showModal();
   }
 
@@ -110,6 +112,11 @@ export class AppDialog extends LitElement {
     }
   }
 
+  private _syncFooter(slot: HTMLSlotElement): void {
+    const container = slot.parentElement;
+    if (container) container.classList.toggle("empty", slot.assignedNodes({ flatten: true }).length === 0);
+  }
+
   private _close(): void {
     // Owners may keep the dialog open while confirming unsaved changes.
     if (this.dispatchEvent(new CustomEvent("app-dialog-close", { bubbles: true, composed: true, cancelable: true }))) {
@@ -145,9 +152,10 @@ export class AppDialog extends LitElement {
           padding: var(--space-xl, 24px);
           animation: fade-in 200ms var(--ease-out) both;
         }
-        .dialog-overlay::backdrop { background: rgba(0, 0, 0, 0.3); }
+        .dialog-overlay::backdrop { background: rgba(15, 23, 42, 0.38); backdrop-filter: blur(2px); }
         .dialog {
           background: var(--card, #fff);
+          border: 1px solid var(--border);
           border-radius: var(--radius-lg);
           box-shadow: var(--shadow-xl);
           width: 100%;
@@ -155,7 +163,8 @@ export class AppDialog extends LitElement {
           max-height: 85vh;
           display: flex;
           flex-direction: column;
-          animation: scale-in 200ms var(--ease-out) both;
+          overflow: hidden;
+          animation: scale-in 180ms var(--ease-out) both;
         }
         .dialog-overlay.end { justify-content:flex-end; padding:0; }
         .end .dialog { height:100%; max-height:100%; border-radius:var(--radius-lg) 0 0 var(--radius-lg); }
@@ -163,12 +172,13 @@ export class AppDialog extends LitElement {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          padding: var(--space-lg) var(--space-xl);
+          padding: 15px 20px;
+          background: #fafbfd;
           border-bottom: 1px solid var(--border);
           flex-shrink: 0;
         }
         .dialog-title {
-          font-size: var(--text-lg, 16px);
+          font-size: 15.5px;
           font-weight: 600;
           color: var(--text-strong);
           line-height: 1.3;
@@ -177,8 +187,8 @@ export class AppDialog extends LitElement {
           display: flex;
           align-items: center;
           justify-content: center;
-          width: 32px;
-          height: 32px;
+          width: 30px;
+          height: 30px;
           flex-shrink: 0;
           background: none;
           border: 1px solid transparent;
@@ -195,7 +205,7 @@ export class AppDialog extends LitElement {
           border-color: var(--border);
         }
         .dialog-body {
-          padding: var(--space-xl);
+          padding: 20px;
           overflow-y: auto;
           flex: 1;
         }
@@ -204,10 +214,12 @@ export class AppDialog extends LitElement {
           align-items: center;
           justify-content: flex-end;
           gap: var(--space-sm);
-          padding: var(--space-lg) var(--space-xl);
+          padding: 13px 20px;
+          background: #f8fafc;
           border-top: 1px solid var(--border);
           flex-shrink: 0;
         }
+        .dialog-footer.empty { display: none; }
       </style>
       <dialog
         class="dialog-overlay ${this.placement === 'end' ? 'end' : ''}"
@@ -238,8 +250,8 @@ export class AppDialog extends LitElement {
           <div class="dialog-body">
             <slot></slot>
           </div>
-          <div class="dialog-footer">
-            <slot name="footer"></slot>
+          <div class="dialog-footer empty">
+            <slot name="footer" @slotchange=${(e: Event) => this._syncFooter(e.currentTarget as HTMLSlotElement)}></slot>
           </div>
         </div>
       </dialog>

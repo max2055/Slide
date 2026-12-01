@@ -1021,7 +1021,6 @@ function renderBackLinks(
   // IDs are pre-computed from ALL groups, not just the current one
   const linkedInstanceIds = new Set<number>();
   const linkedAlertIds = new Set<number>();
-  const hasToolData = toolInstanceIds.size > 0 || toolAlertIds.size > 0;
 
   for (const entry of group.messages) {
     const msg = entry.message as Record<string, unknown>;
@@ -1044,8 +1043,7 @@ function renderBackLinks(
     let m: RegExpExecArray | null;
     while ((m = instanceRegex.exec(content)) !== null) {
       const id = parseInt(m[1], 10);
-      // If no tool data available, link all references (fallback to original behavior)
-      if (!hasToolData || toolInstanceIds.has(id)) {
+      if (toolInstanceIds.has(id)) {
         linkedInstanceIds.add(id);
       }
     }
@@ -1053,7 +1051,7 @@ function renderBackLinks(
     const alertRegex = /告警\s*[#:：]?\s*(\d+)/g;
     while ((m = alertRegex.exec(content)) !== null) {
       const id = parseInt(m[1], 10);
-      if (!hasToolData || toolAlertIds.has(id)) {
+      if (toolAlertIds.has(id)) {
         linkedAlertIds.add(id);
       }
     }
@@ -1091,7 +1089,7 @@ function renderBackLinks(
         @click=${() => {
           window.dispatchEvent(
             new CustomEvent("slide-navigate", {
-              detail: { tab: "alerts", id },
+              detail: { tab: "alerts", alertId: id },
             }),
           );
         }}

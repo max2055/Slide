@@ -1,17 +1,19 @@
-import { detailResourceId, detailTabKeydown, readDetailTab, returnToResourceList, selectDetailTab } from '../components/resource-detail-context.js';
+import { closeDetailCollection, detailResourceId, detailTabKeydown, openDetailCollection, readDetailTab, returnToResourceList, selectDetailTab, syncDetailFromHistory } from '../components/resource-detail-context.js';
 import { hasListPermission } from '../components/resource-list-access.js';
 import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
 import "../components/resource-metric-browser.js";
 import "../components/resource-collection-section.js";
-import { returnToDashboard, freshness, type Overview, type OverviewItem } from './dashboard-model.js';
+import { returnToDashboard, freshness, stateReason, type Overview, type OverviewItem } from './dashboard-model.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
+import { detailStatusBadge, formatObservedAt, resourceDetailHeaderStyles } from '../components/resource-detail-header-styles.js';
 import { LitElement, html, css, nothing } from "lit";
 import { customElement, state } from "lit/decorators.js";
 import { icons } from "../../../icons.js";
 import "../components/metric-chart.js";
 import "../components/app-badge.js";
 import "../components/app-card.js";
+import "../components/app-dialog.js";
 import "../components/app-empty-state.js";
 import "../components/instance-diagnosis-modal.js";
 import "./ai-analysis-result.js";
@@ -32,11 +34,26 @@ type ReadStatus = 'idle' | 'loading' | 'success' | 'error' | 'forbidden' | 'unav
 interface QueryRead { status: ReadStatus; instanceId: number | null; readAt?: number; source?: string; }
 interface CapacityInfo { observed_at?: string; source?: string; scope?: string; total_size_gb?: number; details_unavailable?: boolean; databases?: Array<{ name: string; size_gb: number; table_count?: number }>; tablespaces?: Array<{ name: string; size_gb: number; max_size_gb?: number; usage_percent?: number }>; top_tables: Array<{ name: string; size_gb: number; row_count?: number }>; }
 
-const instanceDetailTabs = ["overview","collection","metrics","topsql","health","sessions","capacity","schema","indexes","sqlaudit","logs","qan","diagnosis"];
+const instanceDetailTabs = ["metrics", "performance", "storage", "logs", "diagnosis"] as const;
+const performanceSections = [
+  { key: "topsql", label: "慢查询" },
+  { key: "qan", label: "查询分析" },
+  { key: "sessions", label: "会话" },
+  { key: "sqlaudit", label: "SQL 审核" },
+] as const;
+const storageSections = [
+  { key: "capacity", label: "容量" },
+  { key: "schema", label: "表结构" },
+  { key: "indexes", label: "索引" },
+] as const;
+const diagnosisSections = [
+  { key: "health", label: "健康评分" },
+  { key: "diagnosis", label: "AI 诊断" },
+] as const;
 
 @customElement("instance-detail-page")
 export class InstanceDetailPage extends LitElement {
-  static override styles = [sharedBtnStyles, css`
+  static override styles = [sharedBtnStyles, resourceDetailHeaderStyles, css`
     :host { display: block; animation: fade-in 0.3s ease-out; }
     @keyframes fade-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
     @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.5} }
@@ -63,6 +80,8 @@ export class InstanceDetailPage extends LitElement {
     .tab { padding:var(--space-md) var(--space-xl);font-size:var(--text-md);font-weight:500;color:var(--muted);background:transparent;border:none;border-bottom:2px solid transparent;cursor:pointer;white-space:nowrap; }
     .tab:hover { color:var(--text); }
     .tab.active { color:var(--accent-text);border-bottom-color:var(--accent); }
+    .subtabs { display:flex;flex-wrap:wrap;gap:var(--space-xs);margin-bottom:var(--space-md); }
+    .subtab-badge { display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:4px;background:var(--accent-solid);color:var(--accent-solid-foreground);border-radius:var(--radius-full);font-size:10px;font-weight:600; }
     .tab-badge { position:absolute;top:8px;right:4px;min-width:16px;height:16px;padding:0 4px;background:var(--accent-solid);color:var(--accent-solid-foreground);border-radius:var(--radius-full);font-size:10px;font-weight:600;display:flex;align-items:center;justify-content:center; }
     .tab { position:relative; }
     .diagnosis-history-list { display:flex;flex-direction:column;gap:var(--space-xs); }
@@ -129,7 +148,10 @@ export class InstanceDetailPage extends LitElement {
 
   @state() private instanceId: number | null = null;
   @state() private instance: InstanceDetail | null = null;
-  @state() private activeTab = 'overview';
+  @state() private activeTab = 'metrics';
+  @state() private performanceSection: 'topsql' | 'qan' | 'sessions' | 'sqlaudit' = 'topsql';
+  @state() private storageSection: 'capacity' | 'schema' | 'indexes' = 'capacity';
+  @state() private diagnosisSection: 'health' | 'diagnosis' = 'health';
   @state() private loading = true;
   @state() private error: string | null = null;
   @state() private slowQueries: SlowQuery[] = [];
@@ -157,7 +179,10 @@ export class InstanceDetailPage extends LitElement {
     const id = detailResourceId('instance');
     if (id === null) return;
     if (id !== this.instanceId) { this.loadFromUrl(); return; }
-    this._setTab(readDetailTab('instance', id, instanceDetailTabs), true);
+    syncDetailFromHistory(this, this.showCollectionDialog, () => {
+      this.syncTabFromUrl(id);
+      void this.loadTabData();
+    });
   };
   private onPermissionsChanged = () => {
     ++this.contextVersion; ++this.overviewRequest;
@@ -178,13 +203,13 @@ export class InstanceDetailPage extends LitElement {
     const request = ++this.overviewRequest, id = this.instanceId;
     this.overview = null; this.overviewError = ''; this.overviewLoading = true;
     try {
-      const response = await authFetch('/api/resources/overview', { refreshAccess });
+      const response = await authFetch(`/api/resources/instance/${id}/overview`, { refreshAccess });
       if (request !== this.overviewRequest || id !== this.instanceId) return;
       if (!response.ok) throw new Error([401, 403].includes(response.status) ? '无权读取资源概览' : '资源概览读取失败');
-      const body: Overview = await response.json();
-      if (!Array.isArray(body.items)) throw new Error('资源概览返回格式异常');
+      const body: (Overview & { item?: OverviewItem }) = await response.json();
+      if (!body.item && !Array.isArray(body.items)) throw new Error('资源概览返回格式异常');
       if (request !== this.overviewRequest || id !== this.instanceId) return;
-      const item = body.items.find(row => row?.resource?.type === 'instance' && row.resource.id === id);
+      const item = body.item ?? body.items.find(row => row?.resource?.type === 'instance' && row.resource.id === id);
       if (item && (!Array.isArray(item.gaps) || !item.gaps.every(gap => typeof gap === 'string')
         || typeof item.status !== 'string' || typeof item.quality !== 'string'
         || !['fresh', 'stale', 'missing'].includes(item.freshness)
@@ -196,6 +221,7 @@ export class InstanceDetailPage extends LitElement {
       if (request === this.overviewRequest) this.overviewError = error instanceof Error ? error.message : '资源概览读取失败';
     } finally { if (request === this.overviewRequest) this.overviewLoading = false; }
   }
+  @state() private showCollectionDialog = false;
   @state() private autoRefresh = true;
   @state() private isRefreshing = false;
   @state() private queryReads: Record<'topsql' | 'sessions', QueryRead> = {
@@ -204,7 +230,9 @@ export class InstanceDetailPage extends LitElement {
   private queryRequests = { topsql: 0, sessions: 0 };
   private queryExpiryTimers: Partial<Record<'topsql' | 'sessions', ReturnType<typeof setTimeout>>> = {};
   private readonly QUERY_MAX_AGE = 60_000;
-  @state() private diagnosisStatus: "idle"|"running"|"completed"|"failed"|"unknown" = "idle";
+  @state() private diagnosisStatus: "idle"|"running"|"completed"|"failed"|"unknown"|"pending_confirmation" = "idle";
+  @state() private diagnosisTaskId: number | null = null;
+  @state() private diagnosisChecking = false;
   @state() private diagnosisResult: any = null;
   @state() private diagnosisError: string | null = null;
   @state() private showDiagnosisResult = false;
@@ -245,11 +273,52 @@ export class InstanceDetailPage extends LitElement {
     super.disconnectedCallback(); this.stopAutoRefresh(); this._stopDiagnosisPolling(); this._resetQueryReads();
   }
 
+  private syncTabFromUrl(id: number) {
+    const params = new URLSearchParams(location.search);
+    const explicit = params.get('detailTab');
+    const explicitSection = params.get('detailSection');
+    this.showCollectionDialog = explicit === 'collection';
+    if (explicit === 'collection') {
+      this.activeTab = 'metrics';
+      return;
+    }
+    if (explicit === 'capacity' || explicit === 'schema' || explicit === 'indexes') {
+      this.activeTab = 'storage';
+      this.storageSection = explicit;
+      return;
+    }
+    if (explicit === 'topsql' || explicit === 'qan' || explicit === 'sessions' || explicit === 'sqlaudit') {
+      this.activeTab = 'performance';
+      this.performanceSection = explicit;
+      return;
+    }
+    if (explicit === 'health') {
+      this.activeTab = 'diagnosis';
+      this.diagnosisSection = 'health';
+      return;
+    }
+    this.activeTab = readDetailTab('instance', id, [...instanceDetailTabs]);
+    if (this.activeTab === 'storage' && explicitSection && ['capacity', 'schema', 'indexes'].includes(explicitSection)) {
+      this.storageSection = explicitSection as 'capacity' | 'schema' | 'indexes';
+    } else if (this.activeTab === 'performance' && explicitSection && ['topsql', 'qan', 'sessions', 'sqlaudit'].includes(explicitSection)) {
+      this.performanceSection = explicitSection as 'topsql' | 'qan' | 'sessions' | 'sqlaudit';
+    } else if (this.activeTab === 'diagnosis' && explicitSection && ['health', 'diagnosis'].includes(explicitSection)) {
+      this.diagnosisSection = explicitSection as 'health' | 'diagnosis';
+    }
+  }
+
+  private writeSectionUrl(section: string) {
+    const u = new URL(location.href);
+    u.searchParams.set('detailTab', this.activeTab);
+    u.searchParams.set('detailSection', section);
+    history.replaceState(history.state, '', u);
+  }
+
   private loadFromUrl() {
     const id = detailResourceId('instance');
     if (id === null) return;
     this.instanceId = id;
-    this.activeTab = readDetailTab('instance', id, instanceDetailTabs);
+    this.syncTabFromUrl(id);
     void this.loadData();
   }
   private startAutoRefresh() {
@@ -316,10 +385,14 @@ export class InstanceDetailPage extends LitElement {
   private async loadTabData(refreshAccess = true) {
     if (!this.instanceId || this.instance?.lifecycle_state === 'deleted') return;
     try {
-
       switch (this.activeTab) {
-        case "overview":
-        case "metrics": {
+        case "metrics":
+        case "logs":
+          break;
+        case "performance": {
+          if (this.performanceSection === 'topsql' || this.performanceSection === 'sessions') {
+            await this._loadQueryData(this.performanceSection, refreshAccess);
+          }
           break;
         }
         case "topsql":
@@ -327,15 +400,42 @@ export class InstanceDetailPage extends LitElement {
           await this._loadQueryData(this.activeTab, refreshAccess);
           break;
         }
+        case "storage": {
+          if (this.storageSection === 'capacity') {
+            await this.loadCapacity(refreshAccess);
+          }
+          break;
+        }
         case "capacity": {
           await this.loadCapacity(refreshAccess);
           break;
         }
-        case "diagnosis":
-          this.loadDiagnosisHistory(refreshAccess);
+        case "diagnosis": {
+          if (this.diagnosisSection === 'diagnosis') {
+            this.loadDiagnosisHistory(refreshAccess);
+          }
           break;
+        }
       }
     } catch {/* ignore tab data errors */}
+  }
+
+  private _setPerformanceSection(section: 'topsql' | 'qan' | 'sessions' | 'sqlaudit') {
+    if (this.performanceSection !== section) {
+      this.performanceSection = section;
+      this.writeSectionUrl(section);
+    }
+    void this.loadTabData();
+  }
+  private _setStorageSection(section: 'capacity' | 'schema' | 'indexes') {
+    this.storageSection = section;
+    this.writeSectionUrl(section);
+    void this.loadTabData();
+  }
+  private _setDiagnosisSection(section: 'health' | 'diagnosis') {
+    this.diagnosisSection = section;
+    this.writeSectionUrl(section);
+    void this.loadTabData();
   }
 
   private _goBack() { if (returnToResourceList('instance')) return; if (returnToDashboard()) return; const u = new URL(window.location.href); u.searchParams.set("tab", "instances-db"); u.searchParams.delete("id"); window.history.pushState({}, "", u); window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "instances-db" } })); }
@@ -440,25 +540,79 @@ export class InstanceDetailPage extends LitElement {
       const data = await res.json();
       if (version !== this.contextVersion) return;
       if (!res.ok && data.status === 'unknown') {
-        this.diagnosisStatus = 'unknown'; this.diagnosisResult = { id: data.analysisId, status: 'unknown' };
+        this.diagnosisStatus = 'unknown'; this.diagnosisTaskId = data.analysisId ?? null; this.diagnosisResult = { id: data.analysisId, status: 'unknown' };
         this.diagnosisError = null; this.showDiagnosisModal = true; return;
       }
       if (!res.ok) throw new Error("提交诊断失败");
-      this.diagnosisStatus = "running"; this.diagnosisError = null; this.showDiagnosisResult = true; this.showDiagnosisModal = true;
+      this.diagnosisStatus = "running"; this.diagnosisTaskId = data.id; this.activeDiagnosisRecord = { id: data.id, status: "running" };
+      this.diagnosisResult = null; this.diagnosisError = null; this.showDiagnosisResult = true; this.showDiagnosisModal = true;
       this._startDiagnosisPolling(data.id);
     } catch (err: any) { if (version !== this.contextVersion) return; this.diagnosisStatus = "failed"; this.diagnosisError = err.message || "提交诊断失败"; this.showDiagnosisResult = true; this.showDiagnosisModal = true; }
+  }
+  private async _checkDiagnosisStatus(analysisId = this.diagnosisTaskId) {
+    if (!analysisId || this.diagnosisChecking) return;
+    const version = this.contextVersion;
+    this.diagnosisChecking = true;
+    this.diagnosisError = null;
+    try {
+      const res = await authFetch(`/api/ai/analysis/status/${analysisId}`);
+      if (!res.ok) throw new Error(`查询任务状态失败（HTTP ${res.status}）`);
+      const data = await res.json();
+      if (version !== this.contextVersion) return;
+      if (!data?.ok || !data?.record) throw new Error("未查询到原任务记录，请稍后重试");
+      const record = data.record;
+      this.activeDiagnosisRecord = record;
+      if (record.status === "completed") {
+        this.diagnosisStatus = "completed";
+        this.diagnosisResult = record;
+        this.diagnosisExecutionTrace = record.execution_trace || null;
+        this._stopDiagnosisPolling();
+        this.loadDiagnosisHistory();
+      } else if (record.status === "running") {
+        this.diagnosisStatus = "running";
+        this.diagnosisExecutionTrace = record.execution_trace || null;
+        this._startDiagnosisPolling(analysisId);
+      } else if (record.status === "unknown") {
+        this.diagnosisStatus = "unknown";
+        this.diagnosisResult = record;
+        this.diagnosisError = null;
+        this._stopDiagnosisPolling();
+        this.loadDiagnosisHistory();
+      } else if (record.status === "failed") {
+        this.diagnosisStatus = "failed";
+        this.diagnosisError = record.error_message || "诊断失败";
+        this._stopDiagnosisPolling();
+      }
+    } catch (err: any) {
+      if (version !== this.contextVersion) return;
+      this.diagnosisError = err?.message || "暂无法读取原任务状态，请稍后重试";
+    } finally {
+      if (version === this.contextVersion) {
+        this.diagnosisChecking = false;
+        this.requestUpdate();
+      }
+    }
   }
   private _startDiagnosisPolling(analysisId: number) {
     const version = this.contextVersion;
     this._stopDiagnosisPolling(); this.diagnosisPollingStart = Date.now();
+    this.diagnosisTaskId = analysisId;
     this.diagnosisPollTimer = setInterval(async () => {
       try {
-        if (Date.now() - this.diagnosisPollingStart > 3 * 60 * 1000) { this._stopDiagnosisPolling(); this.diagnosisStatus = "failed"; this.diagnosisError = "诊断超时"; this.requestUpdate(); return; }
+        if (Date.now() - this.diagnosisPollingStart > 3 * 60 * 1000) {
+          this._stopDiagnosisPolling();
+          this.diagnosisStatus = "pending_confirmation";
+          this.diagnosisError = null;
+          this.activeDiagnosisRecord = { ...(this.activeDiagnosisRecord ?? {}), id: analysisId, status: "running" };
+          this.requestUpdate();
+          return;
+        }
         const res = await authFetch(`/api/ai/analysis/status/${analysisId}`);
         if (!res.ok) return;
         const data = await res.json();
         if (version !== this.contextVersion || !data.ok || !data.record) return;
         const record = data.record;
+        this.activeDiagnosisRecord = record;
         if (record.status === "completed") {
           this.diagnosisStatus = "completed";
           this.diagnosisResult = record;
@@ -552,44 +706,17 @@ export class InstanceDetailPage extends LitElement {
     return date ? date.toLocaleString('zh-CN') : '尚未成功读取';
   }
 
-  private _healthBadge() {
+  private _healthState(): 'normal' | 'warning' | 'critical' | 'unknown' {
     const status = currentHealthStatus(this.instance, this.overview);
-    const labels: Record<string, string> = { healthy:'当前观测健康', warning:'当前观测异常', critical:'当前不可用', error:'连接错误', unknown:'当前健康待确认' };
-    return html`<app-badge variant=${status === 'healthy' ? 'ok' : status === 'unknown' ? 'muted' : 'warn'}>${labels[status]}</app-badge>`;
+    if (status === 'healthy') return 'normal';
+    if (status === 'critical') return 'critical';
+    if (status === 'warning') return 'warning';
+    return 'unknown';
   }
-  private _renderOverview() {
-    const item = this.overview;
-    const status = currentHealthStatus(this.instance, item);
-    const state = ({ healthy: 'normal', warning: 'abnormal', critical: 'abnormal', error: 'unavailable', unknown: 'unknown' } as const)[status];
-    const fresh = item ? freshness(item) : 'missing';
-    const gaps: Record<string, string> = {
-      OBSERVATIONS_UNAVAILABLE:'观测读取失败', ALERTS_UNAVAILABLE:'告警读取失败', RELATIONS_UNAVAILABLE:'关系读取失败',
-      OBSERVATIONS_EMPTY:'尚未取得观测', OBSERVATIONS_EXPIRED:'观测已失效', OBSERVATIONS_STALE:'观测已过期',
-      OBSERVATIONS_FUTURE:'观测时间异常', ALERTS_TRUNCATED:'告警记录不完整', OBSERVATIONS_TRUNCATED:'观测记录不完整',
-    };
-    return html`<operations-resource-relations resourceType="instance" .resourceId=${this.instanceId}></operations-resource-relations><div class="overview-grid">
-      <app-card><h2 slot="header">当前需要关注</h2>
-        ${this.overviewLoading ? html`<p role="status">正在读取资源状态与证据…</p>` : nothing}
-        ${this.overviewError ? html`<p role="alert">${this.overviewError}</p><button class="btn" @click=${() => this.loadOverview()}>重新读取概览</button>` : nothing}
-        <section class="attention"><h3>${({ normal:'当前观测未提示运行异常', abnormal:'存在需要核对的异常', unavailable:'资源当前不可用', unknown:'当前证据不足以判断运行状态' })[state]}</h3>
-          <p>${item && !item.gaps.includes('ALERTS_UNAVAILABLE') ? `未解决告警 ${item.alertsTruncated ? '至少 ' : ''}${item.unresolvedAlerts} 项。` : '尚未取得可用的告警结果。'} 状态只反映已有观测，不能代替完整健康判断。</p>
-          <button class="btn" @click=${() => this._setTab('metrics')}>核对指标与时间范围</button>
-          <button class="btn" @click=${() => this._setTab('logs')}>查看日志与完整事件</button>
-        </section>
-        <section class="attention"><h3>证据缺口</h3>
-          <p>${item ? (item.gaps.length ? item.gaps.map(gap => gaps[gap] ?? '部分证据缺失').join('；') : item.quality !== 'good' ? '当前仅有部分或质量不足的观测，不能推断所有信号完整。' : '当前快照未报告缺口；不代表已覆盖全部信号。') : '尚未取得此资源的证据快照。'}${fresh === 'stale' ? ' 请先核对采集状态和观测时间。' : ''}</p>
-          <button class="btn" @click=${() => this._setTab('collection')}>查看监控配置</button>
-          ${item?.gaps.length ? html`<details class="overview-note"><summary>查看缺口原始标识</summary>${item.gaps.join(' · ')}</details>` : nothing}
-        </section>
-      </app-card>
-      <app-card><h2 slot="header">资源与能力</h2><dl>
-        <dt>类型</dt><dd>${this.instance!.db_type}</dd><dt>环境</dt><dd>${this.instance!.environment || '未设置'}</dd>
-        <dt>连接配置</dt><dd>${this.instance!.status === 'active' ? '已启用（可用性需连接测试）' : this.instance!.status || '未知'}</dd><dt>连接地址</dt><dd>${this.instance!.host}:${this.instance!.port}</dd>
-        <dt>数据库</dt><dd>${this.instance!.database_name || '未指定'}</dd>
-        <dt>观测时间</dt><dd>${item?.observedAt ? new Date(item.observedAt).toLocaleString('zh-CN') : '未知'}</dd>
-        <dt>观测时效</dt><dd>${({ fresh:'新鲜', stale:'过期', missing:'未取得', failed:'读取失败' })[fresh]}</dd>
-      </dl><p class="overview-note">可用观测以指标页的能力与查询结果为准。概览提供方向，完整指标、定义和日志保留在专属页签。</p></app-card>
-    </div>`;
+
+  private _healthBadge() {
+    const badge = detailStatusBadge(this._healthState(), this.overview);
+    return html`<app-badge variant=${badge.variant}>${badge.label}</app-badge>`;
   }
 
   // ---- Render ----
@@ -598,7 +725,7 @@ export class InstanceDetailPage extends LitElement {
     if (this.error) return html`<div class="empty"><div class="empty-state"><div class="empty-title">加载失败</div><button class="btn btn-refresh" @click=${this.loadData}>重试</button><button class="btn" @click=${this._goBack}>返回列表</button><div class="empty-desc">${this.error}</div></div></div>`;
     if (!this.instance) return html`<div class="empty"><div class="empty-state"><div class="empty-title">实例不存在</div></div></div>`;
     if (this.instance.lifecycle_state === 'deleted') {
-      const viewingHistory = this.activeTab === 'metrics' || this.activeTab === 'trend';
+      const viewingHistory = this.activeTab === 'metrics';
       return html`<div class="page">
         <div class="header"><div class="header-left">
           <button class="btn" @click=${this._goBack}>${icons['chevron-left']} 返回列表</button>
@@ -613,39 +740,73 @@ export class InstanceDetailPage extends LitElement {
       </div>`;
     }
 
+    const canManage = hasListPermission('instance:manage');
+    const alertsHref = `/events?${new URLSearchParams({
+      view: 'aggregate',
+      resource: `instance:${this.instanceId}`,
+      from: new Date(Date.now() - 24 * 3600_000).toISOString(),
+      to: new Date().toISOString(),
+      returnTo: location.pathname + location.search,
+    })}`;
+    const healthState = this._healthState();
+    const observedText = formatObservedAt(this.overview?.observedAt);
+    const metaParts = [
+      this.instance.db_type,
+      `${this.instance.host}:${this.instance.port}`,
+      this.instance.db_version ? `版本 ${this.instance.db_version}` : '',
+      observedText ? `最近采集 ${observedText}` : '',
+    ].filter(Boolean);
+    const showStatusNote = healthState === 'critical' || healthState === 'warning';
     return html`
       <div class="page">
-        <div class="header">
-          <div class="header-left">
-            <button class="btn" @click=${this._goBack}>${icons['chevron-left']} 返回列表</button>
-            <div class="title-copy"><h1 class="instance-title">${this.instance.name}</h1><div class="resource-meta">${this.instance.db_type} · ${this.instance.host}:${this.instance.port} · 版本 ${this.instance.db_version || '未知'} · 观测于 ${this.overview?.observedAt ? new Date(this.overview.observedAt).toLocaleString('zh-CN') : '未知'}</div></div>
-            ${this._healthBadge()}
+        <div class="rd-header">
+          <div class="rd-header__top">
+            <div class="rd-header__identity">
+              <button class="rd-back-btn" type="button" @click=${this._goBack} title="返回列表" aria-label="返回列表">${icons['chevron-left']}</button>
+              <div class="rd-title-block">
+                <div class="rd-title-row">
+                  <h1 class="rd-title">${this.instance.name}</h1>
+                  <span title=${!this.overview && this.overviewError ? this.overviewError : stateReason(this.overview)}>${this._healthBadge()}</span>
+                  ${showStatusNote ? html`<span class="rd-status-note">${stateReason(this.overview)}</span>`
+                    : !this.overview && this.overviewError ? html`<span class="rd-status-note" role="status">${this.overviewError}</span>` : nothing}
+                  ${this.overview && !this.overview.gaps.includes('ALERTS_UNAVAILABLE') && !this.overview.gaps.includes('ALERTS_FORBIDDEN') && this.overview.unresolvedAlerts > 0
+                    ? html`<a class="btn btn-sm" href=${alertsHref} title="查看该资源近 24 小时相关聚合事件（数量口径为当前全部未解决告警，可能与窗口内聚合事件条数不同）">未解决告警 ${this.overview.alertsTruncated ? '至少 ' : ''}${this.overview.unresolvedAlerts} · 近期事件</a>`
+                    : nothing}
+                </div>
+                <div class="rd-meta">${metaParts.join(' · ')}</div>
+              </div>
+            </div>
+            <div class="rd-actions">
+              ${this.detailReadError ? html`<span class="rd-status-note" role="alert">${this.detailReadError}</span>` : nothing}
+              <button class="btn" type="button" @click=${() => openDetailCollection(() => { this.showCollectionDialog = true; })} title=${canManage ? '编辑监控配置' : '查看监控配置（只读）'}>监控配置</button>
+              <a class="btn" href=${`/sql-console?instanceId=${this.instanceId}&returnTo=${encodeURIComponent(location.pathname + location.search)}`}>SQL 控制台</a>
+              <button class="btn" @click=${() => { this.showDiagnosisModal = true; if (this.diagnosisStatus === "idle") this._startDiagnosis(); }}
+                style="${this.diagnosisStatus === "running" || this.diagnosisStatus === "pending_confirmation" ? "border-color:var(--warn);color:var(--warn);" : ""}">
+                ${this.diagnosisStatus === "running" ? html`${icons['loader']} 诊断中...`
+                  : this.diagnosisStatus === "pending_confirmation" ? html`${icons['activity']} 诊断结果待确认`
+                  : html`${icons['activity']} 一键诊断`}
+              </button>
+              <button aria-busy=${String(this.isRefreshing)} title=${`详情读取时间：${this._formatTimeAgo(this.lastUpdated)}`} class="btn btn-refresh" @click=${this._manualRefresh} ?disabled=${this.isRefreshing}>刷新</button>
+            </div>
           </div>
-          <div class="header-right">
-            <span class="last-updated">详情成功读取：${this._formatTimeAgo(this.lastUpdated)}（非资源观测）</span>
-            ${this.detailReadError ? html`<span role="alert">${this.detailReadError}，成功读取时间未更新</span>` : nothing}
-            <button class="btn" @click=${() => { this.showDiagnosisModal = true; if (this.diagnosisStatus === "idle") this._startDiagnosis(); }}
-              style="${this.diagnosisStatus === "running" ? "border-color:var(--warn);color:var(--warn);" : ""}">
-              ${this.diagnosisStatus === "running" ? html`${icons['loader']} 诊断中...` : html`${icons['activity']} 一键诊断`}
-            </button>
-            <button aria-busy=${String(this.isRefreshing)} class="btn btn-refresh" @click=${this._manualRefresh} ?disabled=${this.isRefreshing}>
-               刷新
-            </button>
-          </div>
-        </div>
 
-        <resource-investigation-links resourceType="instance" .resourceId=${this.instanceId}></resource-investigation-links>
-      <div class="tabs" @keydown=${detailTabKeydown} role="tablist" aria-label="资源详情页签">
-          ${instanceDetailTabs.map(t => html`
-            <button role="tab" aria-selected=${String(this.activeTab === t || t === "metrics" && this.activeTab === "trend")} class="tab ${(this.activeTab === t || t === "metrics" && this.activeTab === "trend") ? "active" : ""}" @click=${() => this._setTab(t)}>
-              ${({ overview:"概览", collection:"监控配置", metrics:"指标与趋势", topsql:"慢查询", trend:"趋势", health:"健康评分", sessions:"会话", capacity:"容量", schema:"表结构", indexes:"索引", sqlaudit:"SQL 审核", logs:"日志", qan:"查询分析", diagnosis:"AI 诊断" } as Record<string,string>)[t]}
-              ${t === "topsql" && this._queryState('topsql') === 'success' && this.slowQueries.length > 0 ? html`<span class="tab-badge">${this.slowQueries.length}</span>` : ""}
-              ${t === "sessions" && this._queryState('sessions') === 'success' && this.sessions.length > 0 ? html`<span class="tab-badge">${this.sessions.length}</span>` : ""}
-            </button>
-          `)}
+          <div class="rd-tabs-bar">
+            <div class="rd-tabs" @keydown=${detailTabKeydown} role="tablist" aria-label="资源详情页签">
+              ${instanceDetailTabs.map(t => html`
+                <button role="tab" aria-selected=${String(this.activeTab === t)} class="rd-tab ${this.activeTab === t ? "active" : ""}" @click=${() => this._setTab(t)}>
+                  ${({ metrics: "指标与趋势", performance: "性能与 SQL", storage: "对象与容量", logs: "日志", diagnosis: "诊断与评分" } as Record<string, string>)[t]}
+                </button>
+              `)}
+            </div>
+            <resource-investigation-links resourceType="instance" .resourceId=${this.instanceId}></resource-investigation-links>
+          </div>
         </div>
 
         ${this._renderTabContent()}
+
+        <app-dialog .open=${this.showCollectionDialog} size="xl" title=${`${this.instance.name} · 监控配置`} @app-dialog-close=${(e: Event) => this.closeCollectionDialog(e)}>
+          ${this.showCollectionDialog ? html`<resource-collection-section mode="edit" resourceType="instance" .resourceId=${this.instanceId}></resource-collection-section>` : nothing}
+        </app-dialog>
 
         <instance-diagnosis-modal
           .instanceId=${this.instanceId}
@@ -655,9 +816,13 @@ export class InstanceDetailPage extends LitElement {
           .diagnosisRecord=${this.activeDiagnosisRecord}
           .executionTrace=${this.diagnosisExecutionTrace}
           .loading=${this.diagnosisStatus === "running"}
+          .pendingConfirmation=${this.diagnosisStatus === "pending_confirmation"}
+          .checkingStatus=${this.diagnosisChecking}
+          .taskId=${this.diagnosisTaskId}
           .error=${this.diagnosisError}
           @close=${this._closeDiagnosisModal}
           @request-diagnosis=${this._startDiagnosis}
+          @check-diagnosis-status=${() => void this._checkDiagnosisStatus()}
           @continue-in-chat=${this._continueInChat}
         ></instance-diagnosis-modal>
       </div>`;
@@ -688,23 +853,60 @@ export class InstanceDetailPage extends LitElement {
       </app-card>`;
   }
 
+  private closeCollectionDialog(e?: Event) {
+    e?.preventDefault();
+    closeDetailCollection(this, () => { this.showCollectionDialog = false; void this.refreshCurrentTab(); });
+  }
+
   private _renderTabContent() {
-    if (this.activeTab === "collection") return html`<resource-collection-section resourceType="instance" .resourceId=${this.instanceId}></resource-collection-section>`;
     switch (this.activeTab) {
-      case "overview": return this._renderOverview();
+      case "performance":
+        return html`
+          <div class="subtabs" role="group" aria-label="性能与 SQL 分段">
+            ${performanceSections.map(sec => html`
+              <button type="button" class=${this.performanceSection === sec.key ? 'btn-primary btn-sm' : 'btn btn-sm'} aria-pressed=${String(this.performanceSection === sec.key)} @click=${() => this._setPerformanceSection(sec.key)}>
+                ${sec.label}
+                ${sec.key === 'topsql' && this._queryState('topsql') === 'success' && this.slowQueries.length > 0 ? html`<span class="subtab-badge">${this.slowQueries.length}</span>` : nothing}
+                ${sec.key === 'sessions' && this._queryState('sessions') === 'success' && this.sessions.length > 0 ? html`<span class="subtab-badge">${this.sessions.length}</span>` : nothing}
+              </button>
+            `)}
+          </div>
+          ${this.performanceSection === 'topsql' ? this._renderTopSQL()
+            : this.performanceSection === 'qan' ? html`<query-analysis-tab .instanceId=${this.instanceId}></query-analysis-tab>`
+            : this.performanceSection === 'sessions' ? this._renderSessions()
+            : html`<sql-audit-tab .instanceId=${this.instanceId}></sql-audit-tab>`}
+        `;
+      case "storage":
+        return html`
+          <div class="subtabs" role="group" aria-label="对象与容量分段">
+            ${storageSections.map(sec => html`
+              <button type="button" class=${this.storageSection === sec.key ? 'btn-primary btn-sm' : 'btn btn-sm'} aria-pressed=${String(this.storageSection === sec.key)} @click=${() => this._setStorageSection(sec.key)}>
+                ${sec.label}
+              </button>
+            `)}
+          </div>
+          ${this.storageSection === 'capacity' ? this._renderCapacity()
+            : this.storageSection === 'schema' ? html`<schema-management-page .instanceId=${this.instanceId}></schema-management-page>`
+            : html`<index-management-page .instanceId=${this.instanceId}></index-management-page>`}
+        `;
+      case "logs":
+        return html`<database-log-tab .instanceId=${this.instanceId}></database-log-tab>`;
+      case "diagnosis":
+        return html`
+          <div class="subtabs" role="group" aria-label="诊断与评分分段">
+            ${diagnosisSections.map(sec => html`
+              <button type="button" class=${this.diagnosisSection === sec.key ? 'btn-primary btn-sm' : 'btn btn-sm'} aria-pressed=${String(this.diagnosisSection === sec.key)} @click=${() => this._setDiagnosisSection(sec.key)}>
+                ${sec.label}
+              </button>
+            `)}
+          </div>
+          ${this.diagnosisSection === 'health'
+            ? html`<health-score-tab .instanceId=${this.instanceId}></health-score-tab>`
+            : this._renderDiagnosisHistory()}
+        `;
       case "metrics":
-      case "trend": return html`<resource-metric-browser resourceType="instance" .resourceId=${this.instanceId}></resource-metric-browser>`;
-      case "health": return html`<health-score-tab .instanceId=${this.instanceId}></health-score-tab>`;
-      case "topsql": return this._renderTopSQL();
-      case "sessions": return this._renderSessions();
-      case "capacity": return this._renderCapacity();
-      case "schema": return html`<schema-management-page .instanceId=${this.instanceId}></schema-management-page>`;
-      case "indexes": return html`<index-management-page .instanceId=${this.instanceId}></index-management-page>`;
-      case "sqlaudit": return html`<sql-audit-tab .instanceId=${this.instanceId}></sql-audit-tab>`;
-      case "logs": return html`<database-log-tab .instanceId=${this.instanceId}></database-log-tab>`;
-      case "qan": return html`<query-analysis-tab .instanceId=${this.instanceId}></query-analysis-tab>`;
-      case "diagnosis": return this._renderDiagnosisHistory();
-      default: return html`<resource-metric-browser resourceType="instance" .resourceId=${this.instanceId}></resource-metric-browser>`;
+      default:
+        return html`<resource-metric-browser resourceType="instance" .resourceId=${this.instanceId} @open-collection-config=${() => openDetailCollection(() => { this.showCollectionDialog = true; })}></resource-metric-browser>`;
     }
   }
   private _renderTopSQL() {

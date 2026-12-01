@@ -100,7 +100,7 @@ describe('server instance authorization coverage', () => {
     expect(eventReads).toContain("for (const path of ['', '/stats', '/mttr', '/search', '/:id', '/:id/logs'])");
     expect(eventReads).toContain('allowed_event_ids: ids');
     expect(eventReads).toContain('await scope(actor)');
-    expect(eventReads).toContain('await requireEventAccess(req, reply, Number(req.params.id))');
+    expect(eventReads).toContain("await requireEventAccess(req, reply, Number(req.params.id), 'read-only', { identityOnly: isLogs })");
 
   });
 

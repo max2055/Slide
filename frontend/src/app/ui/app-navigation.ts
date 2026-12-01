@@ -7,14 +7,23 @@ type NavigationContext = {
   networkDeviceId?: unknown;
   investigationId?: unknown;
   editResourceId?: unknown;
+  alertId?: unknown;
+  reportId?: unknown;
 };
+
+function positiveIntParam(value: unknown): string | null {
+  const num = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value.trim()) : Number(value);
+  return Number.isSafeInteger(num) && num > 0 ? String(num) : null;
+}
 
 /** Build the URL after a cross-view navigation event without dropping detail context. */
 export function buildNavigationUrl(currentUrl: URL | string, tab: Tab, context: NavigationContext = {}): URL {
-  const { id, session, serverId, networkDeviceId, investigationId, editResourceId } = context;
+  const { id, session, serverId, networkDeviceId, investigationId, editResourceId, alertId, reportId } = context;
   const effectiveServerId = serverId ?? (tab === "server-detail" ? id : undefined);
   const effectiveNetworkDeviceId = networkDeviceId ?? (tab === "network-device-detail" ? id : undefined);
   const effectiveInstanceId = tab === "instance-detail" ? id : undefined;
+  const effectiveAlertId = (tab === "alerts" || tab === "events") ? positiveIntParam(alertId) : null;
+  const effectiveReportId = tab === "reports" ? positiveIntParam(reportId) : null;
   const url = new URL(currentUrl.toString());
 
   const targetId = effectiveNetworkDeviceId ?? effectiveServerId ?? effectiveInstanceId;
@@ -36,6 +45,10 @@ export function buildNavigationUrl(currentUrl: URL | string, tab: Tab, context: 
   else url.searchParams.delete("id");
   if (effectiveNetworkDeviceId) url.searchParams.set("networkDeviceId", String(effectiveNetworkDeviceId));
   else url.searchParams.delete("networkDeviceId");
+  if (effectiveAlertId) url.searchParams.set("alertId", effectiveAlertId);
+  else url.searchParams.delete("alertId");
+  if (effectiveReportId) url.searchParams.set("reportId", effectiveReportId);
+  else url.searchParams.delete("reportId");
   if (session) url.searchParams.set("session", String(session));
   else url.searchParams.delete("session");
   if (tab === 'investigations' && investigationId) url.searchParams.set('investigation', String(investigationId));

@@ -63,10 +63,10 @@ export class MetricStudy extends LitElement {
   private invalidated=false;
   private controller=new AbortController();
   static styles=[sharedBtnStyles,css`
-    :host{display:block;margin-block:var(--space-lg)}
-    .tools{display:flex;gap:var(--space-md);align-items:end;flex-wrap:wrap;margin-block:var(--space-md)}
-    label{display:flex;gap:var(--space-xs);flex-direction:column;color:var(--text)}
-    select,input{font:inherit;max-width:28rem;padding:var(--space-xs);border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);color:var(--text)}
+    :host{display:block;min-width:0;max-width:100%;overflow-x:hidden;margin-block:var(--space-lg)}
+    .tools{display:flex;gap:var(--space-md);align-items:end;flex-wrap:wrap;min-width:0;margin-block:var(--space-md)}
+    label{display:flex;gap:var(--space-xs);flex-direction:column;min-width:0;max-width:100%;color:var(--text)}
+    select,input{box-sizing:border-box;font:inherit;min-width:0;max-width:min(100%,28rem);padding:var(--space-xs);border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);color:var(--text)}
     .table{overflow:auto;max-width:100%} .hint{color:var(--muted)} [role=alert]{color:var(--danger)}
     .reading{white-space:nowrap;font-variant-numeric:tabular-nums}
     pre{white-space:pre-wrap;overflow-wrap:anywhere} button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}

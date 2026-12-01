@@ -47,7 +47,7 @@ test('workbench home, exact records and page-local queue filters on real HTTP', 
   const entry = sidebar.getByRole('link', { name: 'AI 工作台', exact: true });
   const queue = workbench.getByRole('region', { name: '事件队列' });
   const input = queue.getByRole('searchbox', { name: '搜索事件' });
-  const home = workbench.getByRole('heading', { name: '运维工作台', exact: true });
+  const home = workbench.getByRole('heading', { name: '事件队列', exact: true });
   const exactEvent = workbench.getByRole('button', { name: /#72101/ });
   const url = `${env.url}/workbench`;
   await page.goto(url);
@@ -216,7 +216,7 @@ for (const throughInvestigation of [false, true]) {
     const row = queue.getByRole('button', { name: new RegExp(`#${eventId}`) });
     await row.click();
     await expect(row).toHaveAttribute('aria-pressed', 'true');
-    const open = workbench.getByRole('link', { name: '打开事件详情', exact: true });
+    const open = workbench.getByRole('link', { name: '查看事件详情', exact: true });
     const rows = queue.locator('.rows');
     const main = page.locator('main.content');
     await open.focus();

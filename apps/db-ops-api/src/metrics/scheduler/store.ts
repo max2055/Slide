@@ -690,9 +690,32 @@ export class MysqlScheduleStore {
       // Preserve the validated envelope, including a prior formal commit proof.
       // Re-encoding an applied revision as pending rejects the next normal sample.
       await appendConfigurationHistory(c, decoded.payload, 'formal_observation_commit', new Date(now).toISOString(), sampleIds);
+      if (!previous) {
+        const [existingChecks] = await c.execute<RowDataPacket[]>(
+          'SELECT payload FROM metric_source_checks WHERE resource_key=? AND revision=?',
+          [refKey(ref), revision],
+        );
+        previous = existingChecks[0] && decode<SourceCheck>(existingChecks[0].payload);
+      }
+      const batchTimestamps = observations
+        .map(observation => Date.parse(observation.observed_at))
+        .filter(Number.isFinite);
+      const prevFirstMs = typeof (previous as { first_observed_at?: unknown } | undefined)?.first_observed_at === 'string'
+        ? Date.parse((previous as { first_observed_at: string }).first_observed_at) : NaN;
+      const prevLastMs = typeof (previous as { last_observed_at?: unknown } | undefined)?.last_observed_at === 'string'
+        ? Date.parse((previous as { last_observed_at: string }).last_observed_at) : NaN;
+      const batchFirstMs = batchTimestamps.length ? Math.min(...batchTimestamps) : NaN;
+      const batchLastMs = batchTimestamps.length ? Math.max(...batchTimestamps) : NaN;
+      const firstObservedMs = Number.isFinite(prevFirstMs) && (!Number.isFinite(batchFirstMs) || prevFirstMs <= batchFirstMs)
+        ? prevFirstMs : batchFirstMs;
+      const lastObservedMs = Number.isFinite(prevLastMs) && (!Number.isFinite(batchLastMs) || prevLastMs >= batchLastMs)
+        ? prevLastMs : batchLastMs;
       await c.execute(`INSERT INTO metric_source_checks(resource_key,revision,payload,checked_at) VALUES(?,?,?,?)
         ON DUPLICATE KEY UPDATE payload=VALUES(payload),checked_at=VALUES(checked_at)`,
-      [refKey(ref), revision, JSON.stringify({ sample_ids: sampleIds,
+      [refKey(ref), revision, JSON.stringify({
+        sample_ids: sampleIds,
+        ...(Number.isFinite(firstObservedMs) ? { first_observed_at: new Date(firstObservedMs).toISOString() } : {}),
+        ...(Number.isFinite(lastObservedMs) ? { last_observed_at: new Date(lastObservedMs).toISOString() } : {}),
         ...(proof && !complete ? { application_samples: Object.fromEntries(proof) } : {}),
       }), new Date(now)]);
     } else if (proof && previous?.application_samples) {
@@ -710,7 +733,13 @@ export class MysqlScheduleStore {
       await applyItemRetention(c, refKey(ref), [
         ...required.map(item => item.canonical_metric), ...snapshot.plan.excluded.map(item => item.metric),
       ], snapshot.plan.item_retention ?? []);
-      await c.execute('UPDATE metric_policy_bindings SET payload=? WHERE resource_key=?', [appliedPayload,refKey(ref)]);
+      const [updated] = await c.execute<any>(
+        "UPDATE metric_policy_bindings SET payload=? WHERE resource_key=? AND JSON_EXTRACT(payload, '$.binding.revision') = ?",
+        [appliedPayload, refKey(ref), revision],
+      );
+      if (updated && typeof updated.affectedRows === 'number') {
+        rule(updated.affectedRows === 1, 'SCHEDULE_STALE_EXECUTION');
+      }
       live = decodeBindingPayload(appliedPayload) as DecodedTemplateBindingPayload;
     }
     if (live.application.status === 'applied' && live.application.applied_revision === revision) {

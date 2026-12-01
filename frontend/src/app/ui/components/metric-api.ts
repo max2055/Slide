@@ -32,7 +32,7 @@ export interface CollectionStatus {
   binding: { state: 'bound' | 'unbound'; package: Pin | null; published_revision: number | null; applied_revision: number | null; application: string };
   effective_enabled: { enabled: boolean; global_enabled: boolean; asset_enabled: boolean; policy_enabled: boolean; source: string };
   collection: { state: string; last_attempt_at: string | null; last_success_at: string | null; in_flight: boolean };
-  formal_visibility: { state: string; source: string; last_observed_at: string | null; generation: number | null };
+  formal_visibility: { state: string; source: string; first_observed_at?: string | null; last_observed_at: string | null; generation: number | null };
   blockers: string[];
   coverage: Array<{ metric: { id: string; semantic_version: string }; state: string; reason: string | null }>;
 }
@@ -159,7 +159,7 @@ export interface TemplatePin { template_id: string; version: number; content_has
 export interface TemplateVersionSummary { version: number; content_hash: string; status: 'published' | 'retired' }
 export interface TemplateSummary {
   template_id: string; name: string; status: 'draft' | 'active' | 'deprecated' | 'archived';
-  current_published_version: number | null; versions: TemplateVersionSummary[];
+  current_published_version: number | null; resource_types?: string[]; versions: TemplateVersionSummary[];
 }
 export interface TemplateCatalogPage { templates: TemplateSummary[]; next_cursor: string | null }
 export interface TemplateParameterSpec { type: 'number' | 'integer' | 'boolean' | 'string'; min?: number; max?: number }
@@ -303,7 +303,7 @@ const queryString = (params: Record<string, string | number | undefined>) => {
     .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`).join('&');
   return query ? `?${query}` : '';
 };
-export const listMetricTemplates = (params: { query?: string; status?: string; cursor?: string; limit?: number } = {}) =>
+export const listMetricTemplates = (params: { query?: string; status?: string; resource_type?: string; cursor?: string; limit?: number } = {}) =>
   metricRequest<TemplateCatalogPage>(`templates${queryString(params)}`);
 export const getMetricTemplateVersion = (templateId: string, version: number) =>
   metricRequest<TemplateVersionDetail>(`templates/${encodeURIComponent(templateId)}/versions/${version}`);

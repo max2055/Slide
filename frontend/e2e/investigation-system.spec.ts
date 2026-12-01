@@ -33,19 +33,21 @@ test('durable 5xx → official composition/admission/executor/source → WS Work
   await expect(page.locator('system-events-page pre')).toContainText('contentHash');
   await expect(page.locator('system-events-page pre')).not.toContainText('never-store');
   await page.getByRole('link',{name:'打开调查'}).click();
-  await expect(page.locator('.investigation-states')).toContainText('执行完成');
+  await expect(page.locator('.inv-title-row')).toContainText('已完成');
   await expect.poll(() => page.evaluate(() => (document.querySelector('investigations-page') as any)?.controller?.online)).toBe(true);
+  await page.getByRole('tab', { name: /^执行过程/ }).click();
   await expect(page.locator('.investigation-messages')).toContainText('read_source_region');
   const [initialEvidence]=await env.pool.query('SELECT raw_json FROM investigation_evidence WHERE investigation_id=?',[id]);
   const original=JSON.stringify(initialEvidence);expect(original).toContain('fixture-failure');expect(original).toContain('rootCauseVerified');expect(original).toContain('contentHash');
-  await page.reload(); await expect(page.locator('.investigation-states')).toContainText('执行完成');
+  await page.reload(); await expect(page.locator('.inv-title-row')).toContainText('已完成');
   for (let version=2;version<=3;version++) {
+    await page.getByRole('tab', { name: /^补充与协作/ }).click();
     await page.getByRole('textbox',{name:'继续调查',exact:true}).fill(`继续核验原始错误第${version}轮`);
-    await page.getByRole('button',{name:'提交新 Run',exact:true}).click();
+    await page.getByRole('button',{name:'提交新一轮分析',exact:true}).click();
     await expect.poll(async () => {const [rows]=await env.pool.query('SELECT COUNT(*) n FROM investigation_results WHERE investigation_id=?',[id]);return Number(rows[0].n);}).toBe(version);
     const [diagnostic]=await env.pool.query('SELECT state,result_json FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?) ORDER BY created_at',[id]);
     await writeFile(test.info().outputPath('t09-run-diagnostic.json'),JSON.stringify({runs:diagnostic,prompts:env.promptObservations},null,2));
-    await expect(page.locator('.investigation-states')).toContainText('执行完成');
+    await expect(page.locator('.inv-title-row')).toContainText('已完成');
   }
   const [runs]=await env.pool.query('SELECT id,state FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?)',[id]);
   expect(runs).toHaveLength(3);expect(new Set(runs.map((r:any)=>r.id)).size).toBe(3);expect(runs.every((r:any)=>r.state==='completed')).toBe(true);

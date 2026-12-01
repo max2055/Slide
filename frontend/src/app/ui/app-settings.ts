@@ -95,12 +95,9 @@ export function applySettings(host: SettingsHost, next: UiSettings, persist = tr
 }
 
 function applySessionSelection(host: SettingsHost, session: string) {
+  // Keep URL deep-link session selection in memory until history read confirms
+  // the session exists; persisting unverified ?session= params poisons future /chat loads.
   host.sessionKey = session;
-  applySettings(host, {
-    ...host.settings,
-    sessionKey: session,
-    lastActiveSessionKey: session,
-  });
 }
 
 /** Set to true when the token is read from a query string (?token=) instead of a URL fragment. */
@@ -436,10 +433,22 @@ function syncSystemThemeListener(host: SettingsHost) {
   }
 }
 
+const explicitUrlSessions = new WeakMap<object, boolean>();
+
+export function markSessionFromUrl(host: object, explicit: boolean) {
+  explicitUrlSessions.set(host, explicit);
+}
+
+export function isSessionFromUrl(host: object): boolean | undefined {
+  return explicitUrlSessions.get(host);
+}
+
 export function syncTabWithLocation(host: SettingsHost, replace: boolean) {
   if (typeof window === "undefined") {
     return;
   }
+  const initialExplicitSession = Boolean(new URL(window.location.href).searchParams.get("session")?.trim());
+  markSessionFromUrl(host, initialExplicitSession);
   const canonical = canonicalWorkspaceUrl(new URL(window.location.href), host.basePath);
   if (canonical.href !== window.location.href) window.history.replaceState({}, "", canonical);
   const resolved = tabFromPath(window.location.pathname, host.basePath) ?? "chat";
@@ -460,6 +469,7 @@ export function onPopState(host: SettingsHost) {
 
   const url = new URL(window.location.href);
   const session = normalizeOptionalString(url.searchParams.get("session"));
+  markSessionFromUrl(host, Boolean(session));
   if (session) {
     applySessionSelection(host, session);
   }
@@ -497,6 +507,11 @@ function applyTabSelection(
   // Cleanup chat module state when navigating away from chat
   if (prev === "chat" && next !== "chat") {
     resetChatViewState();
+    const deniedHost = host as SettingsHost & { chatAccessDenied?: boolean };
+    if (deniedHost.chatAccessDenied) {
+      host.sessionKey = "";
+      deniedHost.chatAccessDenied = false;
+    }
   }
 
   if (next === "chat") {

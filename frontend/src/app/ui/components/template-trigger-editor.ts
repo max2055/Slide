@@ -3,6 +3,7 @@ import { customElement, property, state } from "lit/decorators.js";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
 import { sharedFieldStyles } from "../../styles/shared-field-styles.js";
 import { metricRequest, metricError, MetricRequestError, type TemplateVersionDetail } from "./metric-api.js";
+import "./app-dialog.js";
 import "./app-form-field.js";
 import "./app-data-table.js";
 import { metricDisplayName, triggerRecoveryModes, type TriggerRecoveryMode } from "./metric-display.js";
@@ -47,6 +48,9 @@ const publicationErrors = new Map([
   ['TRIGGER_DEPENDENCY_SELF', '触发器不能依赖自身。'],
   ['TRIGGER_DEPENDENCY_CYCLE', '所选依赖会形成循环，请调整依赖后再发布。'],
   ['TRIGGER_DEPENDENCY_AMBIGUOUS', '依赖的触发器在当前模板版本中无法唯一确定，请重新选择。'],
+  ['TRIGGER_DEPENDENCY_IN_USE', '该触发器仍被其他触发器依赖，请先解除依赖后再删除。'],
+  ['TRIGGER_INHERITED_IMMUTABLE', '该触发器继承自父模板，不能在子模板直接删除。'],
+  ['TRIGGER_OPEN_EPISODES_EXIST', '该触发器仍有未恢复的活动告警事件，请先待其恢复或关闭后再删除。'],
 ]);
 
 function defaultsFor(metricId: string | undefined, severity: Severity) {
@@ -68,6 +72,8 @@ export class TemplateTriggerEditor extends LitElement {
   @property({ attribute: false }) template: TemplateVersionDetail | null = null;
   @property({ type: Boolean }) disabled = false;
   @property({ type: Boolean }) readOnly = false;
+  @property({ type: Boolean }) canManage = false;
+  @property({ attribute: false }) initialSelection: { itemId: string; severity: Severity } | null = null;
   @state() private item = "";
   @state() private severity: Severity = 'warning';
   @state() private value = fresh();
@@ -75,6 +81,7 @@ export class TemplateTriggerEditor extends LitElement {
   @state() private error = "";
   @state() private rules: any[] = [];
   @state() private ready = false;
+  @state() private deletingRule: any | null = null;
   private generation = 0;
   private baseline = JSON.stringify(this.value);
   static styles = [
@@ -131,6 +138,14 @@ export class TemplateTriggerEditor extends LitElement {
       .error {
         color: var(--danger);
       }
+      .row-actions, .actions {
+        display: flex;
+        align-items: center;
+        gap: var(--space-sm);
+        white-space: nowrap;
+      }
+      .actions { margin-top: var(--space-md); }
+      .danger { color: var(--danger); }
       button:focus-visible,
       select:focus-visible,
       input:focus-visible {
@@ -140,11 +155,18 @@ export class TemplateTriggerEditor extends LitElement {
   ];
   protected updated(changes: Map<string, unknown>) {
     if (changes.has("template")) {
-      if (!this.template?.items.some(item => item.item_id === this.item)) {
+      if (this.initialSelection && this.template?.items.some(item => item.item_id === this.initialSelection!.itemId)) {
+        this.item = this.initialSelection.itemId;
+        this.severity = this.initialSelection.severity;
+      } else if (!this.template?.items.some(item => item.item_id === this.item)) {
         this.item = this.template?.items[0]?.item_id ?? "";
         this.severity = 'warning';
       }
       void this.load();
+    } else if (changes.has("initialSelection") && this.initialSelection && this.ready) {
+      if (this.template?.items.some(item => item.item_id === this.initialSelection!.itemId)) {
+        this.selectItem(this.initialSelection.itemId, this.initialSelection.severity);
+      }
     }
     if (changes.has("readOnly") && this.readOnly && this.ready) this.selectItem(this.item);
     if (changes.has("value") && this.ready && !this.readOnly) {
@@ -358,6 +380,7 @@ export class TemplateTriggerEditor extends LitElement {
               version: result.version,
               content_hash: result.content_hash,
             },
+            sync_summary: result.sync_summary,
           },
           bubbles: true,
           composed: true,
@@ -368,6 +391,58 @@ export class TemplateTriggerEditor extends LitElement {
     } finally {
       this.busy = false;
     }
+  }
+  private get currentRule() {
+    return this.rules.find((r) => r.scope === `item:${this.item}` && (r.severity ?? 'warning') === this.severity) ?? null;
+  }
+  private async confirmDeleteRule() {
+    const t = this.template,
+      rule = this.deletingRule,
+      g = this.generation;
+    if (!t || !rule?.rule_id || this.busy || this.disabled) return;
+    this.busy = true;
+    this.error = "";
+    try {
+      const result = await metricRequest<any>(`templates/${t.template_id}/triggers/delete`, {
+        expected_version: t.version,
+        expected_content_hash: t.content_hash,
+        rule_id: rule.rule_id,
+      });
+      if (!this.isConnected || g !== this.generation) return;
+      this.deletingRule = null;
+      this.dispatchEvent(
+        new CustomEvent("trigger-deleted", {
+          detail: {
+            pin: {
+              template_id: result.template_id,
+              version: result.version,
+              content_hash: result.content_hash,
+            },
+            deleted_rule_id: result.deleted_rule_id,
+            outcome: result.outcome,
+            restored_rule: result.restored_rule,
+            sync_summary: result.sync_summary,
+          },
+          bubbles: true,
+          composed: true,
+        }),
+      );
+    } catch (e) {
+      this.deletingRule = null;
+      this.error = (e instanceof MetricRequestError && e.code ? publicationErrors.get(e.code) : undefined) ?? metricError(e);
+    } finally {
+      this.busy = false;
+    }
+  }
+  private renderDeleteDialog() {
+    const rule = this.deletingRule;
+    return html`<app-dialog .open=${!!rule} title="删除触发器？" .closable=${!this.busy} @app-dialog-close=${() => { if (!this.busy) this.deletingRule = null; }}>
+      ${rule ? html`<p>确定要删除“${this.ruleItemName(rule)} · ${severityName(rule.severity)}”触发器吗？删除后将发布新模板版本并同步至已绑定资源。</p>
+      <div class="actions">
+        <button class="btn" type="button" ?disabled=${this.busy} @click=${() => { this.deletingRule = null; }}>取消</button>
+        <button class="btn-primary" type="button" ?disabled=${this.busy} @click=${() => void this.confirmDeleteRule()}>${this.busy ? "删除中…" : "确认删除"}</button>
+      </div>` : nothing}
+    </app-dialog>`;
   }
   private describeExpression(node: Expression | undefined, defaults: Record<string, unknown>): string {
     if (!node) return '—';
@@ -424,20 +499,48 @@ export class TemplateTriggerEditor extends LitElement {
     if (!this.template) return nothing;
     if (this.readOnly) {
       const dependencyNames = new Map(this.rules.map(rule => [rule.rule_id, `${this.ruleItemName(rule)} · ${severityName(rule.severity)}`]));
+      const columns = [
+        { key: 'item', label: '监控项' },
+        { key: 'severity', label: '级别' },
+        { key: 'problem', label: '触发条件' },
+        { key: 'recovery', label: '恢复条件' },
+        { key: 'dependencies', label: '依赖触发器' },
+        { key: 'manual', label: '允许手动关闭' },
+        ...(this.canManage ? [{ key: 'actions', label: '操作' }] : []),
+      ];
       return html`${this.error ? html`<p class="error" role="alert">${this.error}
-        <button class="btn btn-refresh" @click=${this.load}>重新读取</button></p>`
-        : html`<div class="surface"><app-data-table .loading=${this.busy} .striped=${false}
-          .columns=${[{key:'item',label:'监控项'}, {key:'severity',label:'级别'}, {key:'problem',label:'触发条件'}, {key:'recovery',label:'恢复条件'}, {key:'dependencies',label:'依赖触发器'}, {key:'manual',label:'允许手动关闭'}]}
-          emptyMessage="还没有触发器" .rows=${this.rules.map(rule => ({
-            item: this.ruleItemName(rule),
-            severity: severityName(rule.severity),
-            problem: this.describeExpression(rule.problem, rule.parameters?.defaults ?? {}),
-            recovery: rule.recovery_mode === 'problem_expression' || rule.recovery_mode === 'none'
-              ? triggerRecoveryModes[rule.recovery_mode as TriggerRecoveryMode]
-              : this.describeExpression(rule.recovery, rule.parameters?.defaults ?? {}),
-            dependencies: (rule.dependencies ?? []).map((id: string) => dependencyNames.get(id) ?? id).join('、') || '—',
-            manual: rule.allow_manual_close === true ? '是' : '否',
-          }))}></app-data-table>`}`;
+        <button class="btn btn-refresh" @click=${this.load}>重新读取</button></p>` : nothing}
+        <div class="surface"><app-data-table .loading=${this.busy} .striped=${false}
+          .columns=${columns}
+          emptyMessage="还没有触发器" .rows=${this.rules.map(rule => {
+            const itemId = typeof rule.scope === 'string' && rule.scope.startsWith('item:') ? rule.scope.slice(5) : '';
+            const sev: Severity = rule.severity === 'critical' ? 'critical' : 'warning';
+            return {
+              item: this.ruleItemName(rule),
+              severity: severityName(rule.severity),
+              problem: this.describeExpression(rule.problem, rule.parameters?.defaults ?? {}),
+              recovery: rule.recovery_mode === 'problem_expression' || rule.recovery_mode === 'none'
+                ? triggerRecoveryModes[rule.recovery_mode as TriggerRecoveryMode]
+                : this.describeExpression(rule.recovery, rule.parameters?.defaults ?? {}),
+              dependencies: (rule.dependencies ?? []).map((id: string) => dependencyNames.get(id) ?? id).join('、') || '—',
+              manual: rule.allow_manual_close === true ? '是' : '否',
+              actions: this.canManage ? html`<div class="row-actions">
+                <button class="btn-ghost btn-sm" type="button" aria-label=${`编辑 ${this.ruleItemName(rule)} ${severityName(rule.severity)}触发器`}
+                  ?disabled=${this.disabled || this.busy || !itemId}
+                  @click=${() => {
+                    this.selectItem(itemId, sev);
+                    this.dispatchEvent(new CustomEvent('trigger-edit-request', {
+                      detail: { itemId, severity: sev },
+                      bubbles: true,
+                      composed: true,
+                    }));
+                  }}>编辑</button>
+                <button class="btn-ghost btn-sm danger" type="button" aria-label=${`删除 ${this.ruleItemName(rule)} ${severityName(rule.severity)}触发器`}
+                  ?disabled=${this.disabled || this.busy || !rule.rule_id}
+                  @click=${() => { this.deletingRule = rule; }}>删除</button>
+              </div>` : nothing,
+            };
+          })}></app-data-table></div>${this.renderDeleteDialog()}`;
     }
     return html`<div class="row"><label
         >监控项<select
@@ -510,12 +613,19 @@ export class TemplateTriggerEditor extends LitElement {
         >
         ${this.value.clock.nodata.enabled ? html`<label>缺测持续（秒）<input type="number" min="1" .value=${String((this.value.clock.nodata.after_ms ?? 300000) / 1000)} ?disabled=${this.disabled || this.busy} @change=${(e: Event) => (this.value = { ...this.value, clock: { ...this.value.clock, nodata: { enabled: true, after_ms: Number((e.target as HTMLInputElement).value) * 1000 } } })} /></label>` : nothing}
       </div>
-      ${this.error ? html`<p class="error" role="alert">${this.error}</p>` : nothing}<button
+      ${this.error ? html`<p class="error" role="alert">${this.error}</p>` : nothing}<div class="actions"><button
         class="btn-primary"
         ?disabled=${this.disabled || this.busy || !this.item || !this.ready}
         @click=${() => this.publish()}
       >
         ${this.busy ? "处理中…" : "发布触发器"}
-      </button>`;
+      </button>${this.currentRule ? html`<button
+        class="btn danger"
+        type="button"
+        ?disabled=${this.disabled || this.busy || !this.ready}
+        @click=${() => { this.deletingRule = this.currentRule; }}
+      >
+        删除当前触发器
+      </button>` : nothing}</div>${this.renderDeleteDialog()}`;
   }
 }

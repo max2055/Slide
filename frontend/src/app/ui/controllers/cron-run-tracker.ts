@@ -1,5 +1,6 @@
 import type { CronRunStatus } from '../../../api/generated/public-api.js';
 import { authFetch } from '../../../api/index.js';
+import { generateUUID } from '../uuid.ts';
 
 export interface TrackedCronRun { jobId: number; requestKey: string; runId?: string; status: CronRunStatus | 'unconfirmed'; summary?: string; }
 const active = (status: string) => ['queued', 'running', 'unconfirmed'].includes(status);
@@ -41,7 +42,7 @@ export class CronRunTracker {
   async trigger(jobId: number): Promise<void> {
     if (this.stopped || this.controllers.has(jobId) || this.runs.get(jobId)?.runId && active(this.runs.get(jobId)!.status)) return;
     const previous = this.runs.get(jobId);
-    const run: TrackedCronRun = previous && active(previous.status) ? previous : { jobId, requestKey: crypto.randomUUID(), status: 'unconfirmed' };
+    const run: TrackedCronRun = previous && active(previous.status) ? previous : { jobId, requestKey: generateUUID(), status: 'unconfirmed' };
     const timer = this.timers.get(jobId);
     if (timer !== undefined) { clearTimeout(timer); this.timers.delete(jobId); }
     const controller = new AbortController(); this.controllers.set(jobId, controller);

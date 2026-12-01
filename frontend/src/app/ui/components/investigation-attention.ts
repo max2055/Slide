@@ -1,5 +1,5 @@
 import { LitElement, html, nothing, css } from 'lit';
-import { customElement, property } from 'lit/decorators.js';
+import { customElement, property, state } from 'lit/decorators.js';
 import { OperationsResource, authorizedJson, operationLabels } from '../controllers/operations-api.ts';
 import { operationsStyles } from '../views/operations-styles.ts';
 import './app-card.ts';
@@ -21,7 +21,7 @@ export interface WorkspaceAttentionItem {
   planId:string|null; planVersion:number|null; planHash:string|null; approvalId:string|null; executionId:string|null;
 }
 interface Page {items:WorkspaceAttentionItem[];nextCursor:string|null;unavailable:boolean}
-const labels={continue:'继续原调查',approve:'独立审批当前计划',execute:'核对已批准计划',verify:'核对原执行与效果验证',reconcile:'核对原执行回执'};
+const labels={continue:'继续调查',approve:'审批计划',execute:'核对执行',verify:'确认验证',reconcile:'核对回执'};
 export function attentionUrl(item:WorkspaceAttentionItem) {
   const source=new URL(location.href);
   const returnTo=source.pathname==='/workbench' && source.searchParams.get('workspaceTab')==='home' ? source.pathname+source.search : '/workbench';
@@ -60,15 +60,63 @@ export class InvestigationAttention extends LitElement {
     @media(max-width:950px) { .decision-grid { grid-template-columns:minmax(0,1fr); } }
   `];
   private page=new OperationsResource<Page>(this,undefined,authorizedJson);
-  protected firstUpdated(){void this.load(new URL(location.href).searchParams.get('attentionCursor') ?? undefined,false);}
-  private load(cursor?:string, updateUrl=true){
+  @state() private accumulatedItems: WorkspaceAttentionItem[] = [];
+  @state() private nextCursor: string | null = null;
+  @state() private partialUnavailable = false;
+  @state() private loadingMore = false;
+  @state() private loadMoreError = '';
+  @state() private startedFromCursor = false;
+  private loadGeneration = 0;
+
+  protected firstUpdated(){
+    const initialCursor = new URL(location.href).searchParams.get('attentionCursor') ?? undefined;
+    void this.load(initialCursor, false);
+  }
+
+  private async load(cursor?:string, updateUrl=true){
+    const generation = ++this.loadGeneration;
+    this.loadingMore = false;
+    this.loadMoreError = '';
+    this.startedFromCursor = Boolean(cursor);
     if(updateUrl && location.pathname==='/workbench') {
       const url=new URL(location.href);
       if(cursor) {url.searchParams.set('workspaceTab','home');url.searchParams.set('attentionCursor',cursor);}
       else url.searchParams.delete('attentionCursor');
       history.replaceState(history.state,'',url);
     }
-    return this.page.load(`/api/operations/workspace-attention?limit=20${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`);}
+    this.accumulatedItems = [];
+    this.nextCursor = null;
+    this.partialUnavailable = false;
+    await this.page.load(`/api/operations/workspace-attention?limit=20${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`);
+    if (generation !== this.loadGeneration) return;
+    if (this.page.data && !this.page.error && !this.page.accessInvalidated) {
+      this.accumulatedItems = [...this.page.data.items];
+      this.nextCursor = this.page.data.nextCursor ?? null;
+      this.partialUnavailable = Boolean(this.page.data.unavailable);
+    }
+  }
+
+  private async loadMore() {
+    const cursor = this.nextCursor;
+    if (!cursor || this.loadingMore || this.page.loading || this.page.accessInvalidated) return;
+    const generation = this.loadGeneration;
+    this.loadingMore = true;
+    this.loadMoreError = '';
+    try {
+      const nextPage = await authorizedJson<Page>(`/api/operations/workspace-attention?limit=20&cursor=${encodeURIComponent(cursor)}`);
+      if (generation !== this.loadGeneration || this.page.accessInvalidated) return;
+      const seen = new Set(this.accumulatedItems.map(item => item.investigationId));
+      const appended = nextPage.items.filter(item => !seen.has(item.investigationId));
+      this.accumulatedItems = [...this.accumulatedItems, ...appended];
+      this.nextCursor = nextPage.nextCursor ?? null;
+      this.partialUnavailable = this.partialUnavailable || Boolean(nextPage.unavailable);
+    } catch (error) {
+      if (generation !== this.loadGeneration) return;
+      this.loadMoreError = error instanceof Error && error.message ? error.message : '加载更多待处理事项失败，请重试';
+    } finally {
+      if (generation === this.loadGeneration) this.loadingMore = false;
+    }
+  }
   protected updated() { if(this.page.data && !this.page.loading) restoreWorkbenchPosition(this.shadowRoot!); }
   private facts(item: WorkspaceAttentionItem) {
     return html`<div class="facts">来源调查：${item.title} · V${item.investigationVersion}<br>
@@ -79,44 +127,54 @@ export class InvestigationAttention extends LitElement {
       ${item.reportVersion ? html` · 验证报告 V${item.reportVersion}` : nothing}</div>`;
   }
   render() {
-    const p=this.page, items=p.data?.items ?? [], first=items[0];
-    const conclusion = first?.decisionSummary?.conclusion?.trim() || '尚未提供可靠结论';
-    const recommendation = first?.decisionSummary?.recommendation?.trim() || '暂无可靠建议，请打开原记录核对依据与适用操作。';
-    const shortConclusion = recordExcerpt(conclusion);
-    const shortRecommendation = recordExcerpt(recommendation, 100);
-    return html`<div class="toolbar"><button class="btn btn-refresh" ?disabled=${p.loading||p.accessInvalidated} @click=${()=>this.load()}>刷新待处理事项</button></div>
-      ${p.loading ? html`<p role="status">正在核对原记录…</p>` : nothing}
-      ${p.error ? html`<p role="alert">调查与处置待办清单读取失败。${p.error}</p>` : nothing}
-      ${p.data && !p.loading ? html`
-        ${first ? html`<div class="decision-grid">
-          <app-card class="decision"><span slot="header">当前待跟进</span>
-            <h2>${recordExcerpt(investigationSubject(first.title, first.context?.entry), 80)}</h2>
-            <p class="meta"><app-badge variant="info">${labels[first.kind]}</app-badge>
-              ${first.decisionSummary?.stage ? html`<span>${operationLabels[first.decisionSummary.stage] || '阶段未知'}</span>` : nothing}
-              ${first.resultVersion !== null ? html`<span>已保存结果 V${first.resultVersion}</span>` : html`<span>暂无已保存结果</span>`}
-              ${first.expiresAt ? html`<span>有效期 ${displayTime(first.expiresAt)}</span>` : nothing}
-            </p>
-            <p><strong>当前结论</strong> ${shortConclusion}</p>
-            <p class="next"><strong>建议下一步</strong> ${shortRecommendation}</p>
-            <a class="btn-primary" data-workbench-key=${first.investigationId} @click=${(e:MouseEvent)=>openWorkbenchRecord(e,attentionUrl(first),first.investigationId)} href=${attentionUrl(first)}>查看原记录</a>
-            ${shortConclusion !== conclusion || shortRecommendation !== recommendation ? html`<details><summary>展开完整结论与建议</summary>
-              <p>${conclusion}</p><p>${recommendation}</p></details>` : nothing}
-          </app-card>
-          <app-card><span slot="header">记录来源</span>${this.facts(first)}<p class="muted">结论引用的证据可在原记录核对。</p></app-card>
-        </div>` : html`<app-card><h2>本页没有可处理的事项</h2><p>当前授权范围内没有返回下一步，仍可在完整列表中查找历史记录。</p></app-card>`}
-        ${p.data.unavailable ? html`<p class="notice warn" role="status">部分行动资格暂无法核验；请打开原调查核对，不代表没有待处理行动。</p>` : nothing}
-        <div class="decision-grid">
-          <app-card><span slot="header">其他待跟进事项 · 本页 ${Math.max(0,items.length-1)} 项</span>
-            ${items.slice(1).map(item=>html`<article class="queue-row"><div><h3>${recordExcerpt(item.title, 80)}</h3><p>${recordExcerpt(item.decisionSummary?.conclusion || '尚未提供可靠结论')}</p><div class="meta">调查更新 ${displayTime(item.updatedAt)} · ${labels[item.kind]}</div></div><a data-workbench-key=${item.investigationId} @click=${(e:MouseEvent)=>openWorkbenchRecord(e,attentionUrl(item),item.investigationId)} href=${attentionUrl(item)}>查看原记录</a></article>`)}
-            ${items.length <= 1 ? html`<p class="muted">本页没有其他待跟进事项。</p>` : nothing}
-            <p class="scope">每调查一个当前下一步；不是完整行动清单，不代表全域总量或优先级。</p>
-            ${p.data.nextCursor ? html`<button class="btn" @click=${()=>this.load(p.data!.nextCursor!)}>下一页待处理事项</button>` : nothing}
-          </app-card>
-          <app-card><span slot="header">关联对象与完整列表</span><div class="relations">
-            ${first ? html`<div><b>${first.decisionSummary?.displayName || '目标名称未提供'}</b><p class="muted">${first.decisionSummary?.targetRef ? `server:${first.decisionSummary.targetRef.id}` : '到原记录核对授权资源。'}</p></div><div><b>${first.title}</b><p class="muted">来源调查 · ${first.investigationId}</p></div>` : nothing}
-            <a href="/workbench?workspaceTab=investigations">完整调查列表</a>
-            ${this.canViewActions ? html`<a href="/workbench?workspaceTab=actions">完整行动列表</a>` : nothing}
-          </div></app-card>
-        </div>` : nothing}`;
+    const p=this.page;
+    const hasLoaded = Boolean(p.data) && !p.loading && !p.error && !p.accessInvalidated;
+    const items = hasLoaded ? (this.accumulatedItems.length ? this.accumulatedItems : (p.data?.items ?? [])) : [];
+    const unavailable = hasLoaded && (this.partialUnavailable || Boolean(p.data?.unavailable));
+    const nextCursor = hasLoaded ? (this.nextCursor ?? p.data?.nextCursor ?? null) : null;
+    const statusSummary = p.loading
+      ? '正在加载待处理事项…'
+      : p.error
+        ? '待处理事项读取失败'
+        : !hasLoaded
+          ? '等待读取待处理事项'
+          : items.length > 0
+            ? (nextCursor
+              ? `已加载 ${items.length} 项待处理（还有更多）`
+              : this.startedFromCursor
+                ? `当前范围已加载 ${items.length} 项待处理`
+                : `共 ${items.length} 项待处理`)
+            : unavailable
+              ? '部分待处理事项暂不可核验'
+              : '暂无待处理事项';
+    return html`<div class="toolbar" style="justify-content:space-between;margin-bottom:var(--space-sm);">
+        <span class="facts">${statusSummary}</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <a class="btn-ghost btn-sm" href="/workbench?workspaceTab=investigations">全部调查</a>
+          ${this.canViewActions ? html`<a class="btn-ghost btn-sm" href="/workbench?workspaceTab=actions">全部行动</a>` : nothing}
+          <button class="btn btn-refresh" ?disabled=${p.loading||this.loadingMore||p.accessInvalidated} @click=${()=>this.load()}>刷新</button>
+        </div>
+      </div>
+      ${p.loading ? html`<p role="status">正在加载待处理事项…</p>` : nothing}
+      ${p.error ? html`<p role="alert">待处理事项读取失败：${p.error}</p>` : nothing}
+      ${unavailable ? html`<p class="notice warn" role="status">部分行动状态暂不可核验，请进入对应调查查看。</p>` : nothing}
+      ${hasLoaded ? (items.length ? html`
+        <div>
+          ${items.map(item => html`<article class="queue-row">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <app-badge variant=${item.kind === 'approve' ? 'warn' : 'info'}>${labels[item.kind]}</app-badge>
+                <h3 style="margin:0;">${recordExcerpt(investigationSubject(item.title, item.context?.entry), 80)}</h3>
+                ${item.decisionSummary?.displayName ? html`<span class="facts">${item.decisionSummary.displayName}</span>` : nothing}
+              </div>
+              <p style="margin:4px 0 0;color:var(--text);">${recordExcerpt(item.decisionSummary?.conclusion?.trim() || item.decisionSummary?.recommendation?.trim() || '请打开记录查看详情与下一步操作。', 120)}</p>
+              <div class="meta facts">更新于 ${displayTime(item.updatedAt)}${item.expiresAt ? ` · 有效期至 ${displayTime(item.expiresAt)}` : ''}</div>
+            </div>
+            <a class="btn btn-sm" data-workbench-key=${item.investigationId} @click=${(e:MouseEvent)=>openWorkbenchRecord(e,attentionUrl(item),item.investigationId)} href=${attentionUrl(item)}>${labels[item.kind]}</a>
+          </article>`)}
+          ${this.loadMoreError ? html`<p role="alert" style="margin-top:var(--space-sm);">加载更多失败：${this.loadMoreError}</p>` : nothing}
+          ${nextCursor ? html`<div style="margin-top:var(--space-sm);"><button class="btn btn-sm" ?disabled=${this.loadingMore} @click=${()=>void this.loadMore()}>${this.loadingMore ? '加载中…' : '加载更多'}</button></div>` : nothing}
+        </div>`
+        : unavailable ? nothing : html`<p class="muted" style="margin:0;">当前没有需要跟进的调查或待审批计划。</p>`) : nothing}`;
   }
 }

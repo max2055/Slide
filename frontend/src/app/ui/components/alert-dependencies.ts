@@ -1,6 +1,7 @@
 import { LitElement, html, css } from "lit";
 import { customElement, state } from "lit/decorators.js";
 import { authFetch } from "../../../api/index.js";
+import { generateUUID } from "../uuid.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
 import "./app-dialog.js";
 @customElement("alert-dependencies")
@@ -177,7 +178,7 @@ export class AlertDependencies extends LitElement {
     const intent = {
       id: row.id ?? null,
       body: {
-        operation_key: crypto.randomUUID(),
+        operation_key: generateUUID(),
         expected_revision: row.revision,
         ...(disabled
           ? { disabled: true }
@@ -310,9 +311,14 @@ export class AlertDependencies extends LitElement {
       </div>
       <app-dialog
         .open=${!!d}
+        .closable=${!this.busy}
         title="配置依赖"
-        @app-dialog-close=${() => {
-          if (!this.busy) this.draft = null;
+        @app-dialog-close=${(e: Event) => {
+          if (this.busy) {
+            e.preventDefault();
+            return;
+          }
+          this.draft = null;
         }}
       >
         ${

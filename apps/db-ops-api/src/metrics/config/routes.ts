@@ -20,7 +20,7 @@ export function createTrialStore(pool: () => Pool, registry: PackageRegistry): T
   reserve: ref => new MysqlScheduleStore(pool(), registry).reserve(ref),
   attempts: async ref => {
     const [rows] = await pool().execute<RowDataPacket[]>(`SELECT payload FROM metric_attempts
-      WHERE JSON_UNQUOTE(JSON_EXTRACT(payload, '$.binding_id')) = ? ORDER BY stored_at DESC LIMIT 20`, [refKey(ref)]);
+      WHERE binding_id = ? ORDER BY stored_at DESC LIMIT 20`, [refKey(ref)]);
     return rows.map(r => CollectionAttemptSchema.parse(typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload));
   },
 }; }

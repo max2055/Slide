@@ -52,6 +52,10 @@ export function investigationErrorText(error: unknown): string {
     INVESTIGATION_BUDGET_EXHAUSTED: '调查预算已用尽。', INVESTIGATION_RATE_LIMITED: '调查请求过于频繁，请稍后再试。',
     INVESTIGATION_QUEUE_UNAVAILABLE: '调查服务暂不可用，接受结果尚未确认。请核对原请求。',
     EVIDENCE_EXPIRED: '证据原文已过期，保留元数据和引用。',
+    QUERY_LIMIT_EXCEEDED: '查询时间范围超出采样上限，请缩短观察窗口后重试。',
+    QUERY_WINDOW: '观察时间窗口无效或超出允许范围，请调整后重试。',
+    UNKNOWN_METRIC: '未找到所选指标定义，请返回来源重新确认。',
+    QUERY_INPUT_INVALID: '查询参数无效，请返回来源重新确认。',
   };
   return messages[error.code] ?? (error.status === 401 ? '登录已失效，请重新登录。' : '调查请求失败，请刷新重试。');
 }

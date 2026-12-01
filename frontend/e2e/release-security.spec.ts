@@ -300,7 +300,7 @@ test('concurrent approval reviews execute a write exactly once', async ({ page }
     const eventsResponse = await page.request.get(`/api/operations/${operationId}/events`, { headers });
     expect(eventsResponse.status()).toBe(200);
     expect((await eventsResponse.json()).events.map((event: { reasonCode: string }) => event.reasonCode)).toEqual([
-      'CREATED', 'NEEDS_APPROVAL', 'APPROVAL_CLAIMED', 'APPROVAL_EXECUTION_STARTED', 'APPROVAL_EXECUTION_SUCCEEDED',
+      'CREATED', 'APPROVAL_EVALUATING', 'NEEDS_APPROVAL', 'APPROVAL_CLAIMED', 'APPROVAL_EXECUTION_STARTED', 'APPROVAL_EXECUTION_SUCCEEDED',
     ]);
     const read = await page.request.post(`/api/database/instances/${id}/execute`, {
       headers: { ...headers, 'Idempotency-Key': `qualification-read-${Date.now()}` },

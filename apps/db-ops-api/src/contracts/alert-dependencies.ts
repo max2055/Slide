@@ -43,11 +43,15 @@ export const AlertDependencyCatalog = z.array(
 );
 export const NotificationDeliveryReceipt = z.strictObject({
   id: z.string(),
-  alert_id: z.number().int().positive(),
-  channel_id: z.number().int().positive(),
+  alert_id: z.number().int().positive().nullable(),
+  alert_title: z.string().nullable().optional(),
+  channel_id: z.number().int().positive().nullable(),
+  channel_name: z.string().nullable().optional(),
   phase: z.enum(["problem", "recovery", "escalation"]),
   job_state: z.string(),
   error_code: z.string().nullable(),
+  restricted: z.boolean().optional(),
+  restriction_reason: z.string().nullable().optional(),
   delivery: z
     .strictObject({
       business_key: z.string(),

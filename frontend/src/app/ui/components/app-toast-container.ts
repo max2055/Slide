@@ -40,6 +40,12 @@ export class ToastContainer extends LitElement {
     super.disconnectedCallback();
   }
 
+  private _durationForType(type: ToastType): number {
+    if (type === "error") return 6000;
+    if (type === "warning") return 5000;
+    return 3000;
+  }
+
   addToast(message: string, type: ToastType = "info"): void {
     if (!this.isConnected) return;
     const id = _nextId++;
@@ -48,7 +54,22 @@ export class ToastContainer extends LitElement {
       this._timers.delete(toast.id);
     }
     this._toasts = [{ id, message, type, exiting: false }, ...this._toasts].slice(0, 5);
-    this._timers.set(id, setTimeout(() => this._dismiss(id), 3000));
+    this._startTimer(id, this._durationForType(type));
+  }
+
+  private _startTimer(id: number, delay: number): void {
+    clearTimeout(this._timers.get(id));
+    this._timers.set(id, setTimeout(() => this._dismiss(id), delay));
+  }
+
+  private _pause(id: number): void {
+    clearTimeout(this._timers.get(id));
+    this._timers.delete(id);
+  }
+
+  private _resume(toast: Toast): void {
+    if (toast.exiting || !this.isConnected) return;
+    this._startTimer(toast.id, this._durationForType(toast.type));
   }
 
   private _dismiss(id: number): void {
@@ -161,7 +182,11 @@ export class ToastContainer extends LitElement {
       <div class="toast-container" role="status" aria-live="polite">
         ${this._toasts.map(
           (t) => html`
-            <div class="toast toast--${t.type}${t.exiting ? " toast--exit" : ""}">
+            <div class="toast toast--${t.type}${t.exiting ? " toast--exit" : ""}"
+              @mouseenter=${() => this._pause(t.id)}
+              @mouseleave=${() => this._resume(t)}
+              @focusin=${() => this._pause(t.id)}
+              @focusout=${() => this._resume(t)}>
               <span class="toast__icon">${this._iconForType(t.type)}</span>
               <span class="toast__msg">${t.message}</span>
               <button class="toast__close" @click=${() => this._close(t.id)} aria-label="关闭提示"></button>

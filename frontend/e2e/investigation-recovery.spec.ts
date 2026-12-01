@@ -40,9 +40,9 @@ test('all browser contexts closed: durable completion survives and fresh UI does
   const fresh = await browser.newContext(), restored = await fresh.newPage();
   try {
     await login(restored); await restored.goto(`${env.url}/investigations?investigation=${investigation.id}`);
-    await expect(restored.locator('.investigation-states')).toContainText('执行完成');
-    await expect(restored.locator('.investigation-states')).toContainText('未确认');
-    await restored.reload(); await expect(restored.locator('.investigation-states')).toContainText('执行完成');
+    await expect(restored.locator('.inv-title-row')).toContainText('已完成');
+    await expect(restored.locator('.inv-title-row')).toContainText('未确认');
+    await restored.reload(); await expect(restored.locator('.inv-title-row')).toContainText('已完成');
     expect(env.counts()).toEqual(before);
     await receipt('background-completion', investigation.id);
   } finally { await fresh.close(); }
@@ -57,8 +57,8 @@ test('lost WS plus pruned replay: snapshot keeps canonical message IDs and Run c
   await env.pool.query('DELETE FROM investigation_stream_events WHERE investigation_id=?', [investigation.id]);
   env.disconnectObservers();
   await expect(page.locator('.workspace-error[role=alert]')).toContainText('连接中断');
-  await expect(page.locator('.investigation-states')).toContainText('执行完成', { timeout: 15_000 });
-  await page.reload(); await expect(page.locator('.investigation-states')).toContainText('执行完成');
+  await expect(page.locator('.inv-title-row')).toContainText('已完成', { timeout: 15_000 });
+  await page.reload(); await expect(page.locator('.inv-title-row')).toContainText('已完成');
   const [after] = await env.pool.query('SELECT message_id FROM chat_messages WHERE session_id=? ORDER BY id', [investigation.sessionId]);
   expect(after).toEqual(before); expect(env.counts()).toEqual(counts);
   await expect.poll(() => page.evaluate(() => {
@@ -80,7 +80,7 @@ test('expired evidence raw is 410; metadata, result and narrow UI retain unknown
   expect(purged[0].raw_json).toBeNull(); expect(purged[0].content_hash).toBe(evidence[0].content_hash);
   await page.setViewportSize({ width: 390, height: 900 });
   await page.goto(`${env.url}/investigations?investigation=${investigation.id}`);
-  await expect(page.locator('.investigation-states')).toContainText('未确认');
+  await expect(page.locator('.inv-title-row')).toContainText('未确认');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
   await page.screenshot({ path: test.info().outputPath('expired-evidence-390.png'), fullPage: true });
   await receipt('expired-evidence', investigation.id, { rawStatus: response.status(), contentHash: purged[0].content_hash });
@@ -100,9 +100,9 @@ test('AI unavailable: original system event remains readable and never triggers 
     const [raw] = await env.pool.query('SELECT payload FROM workflow_jobs WHERE id=?', [original.jobId]);
     expect(raw[0].payload.event.sourceEventId).toBe(sourceEventId);
     await login(page); await page.goto(`${env.url}/investigations?investigation=${id}`);
-    await expect(page.locator('.investigation-states')).toContainText('未确认');
+    await expect(page.locator('.inv-title-row')).toContainText('未确认');
     const before = env.counts(); await page.reload();
-    await expect(page.locator('.investigation-states')).toContainText('未确认'); expect(env.counts()).toEqual(before);
+    await expect(page.locator('.inv-title-row')).toContainText('未确认'); expect(env.counts()).toEqual(before);
     const internal = await env.system!.bridge.record({ component: 'agent', sourceEventId: crypto.randomUUID(), occurredAt: new Date().toISOString(),
       correlationId: crypto.randomUUID(), stableErrorCode: 'PROVIDER_DOWN', callsite: 't12:agent', origin: 'workflow' });
     const suppressed = await env.system!.bridge.deliver(internal.jobId);

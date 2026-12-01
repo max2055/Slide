@@ -19,7 +19,14 @@ function store(failAt?: number, commitUnknown = false, rollbackFails = false) {
         if (commitUnknown) throw new Error('commit acknowledgement lost');
         return [{}];
       }
-      if (sql.includes('SELECT id FROM')) return [[{ id: 41 }, { id: 42 }, { id: 43 }]];
+      if (sql.includes('SELECT id FROM')) {
+        const all = [{ id: 41 }, { id: 42 }, { id: 43 }];
+        if (sql.includes('AND id IN') && Array.isArray(values)) {
+          const requested = new Set(values.slice(1).map(String));
+          return [all.filter(row => requested.has(String(row.id)))];
+        }
+        return [all];
+      }
       if (sql.includes('UPDATE agent_tool_approvals')) {
         updates += 1;
         if (updates === failAt) throw new Error('write failed');
@@ -73,5 +80,15 @@ describe('atomic batch reviews', () => {
     await expect(test.service.reviewPendingByTool('execute_code', 9, 'approve')).rejects.toThrow();
     expect(test.connection.destroy).toHaveBeenCalledOnce();
     expect(test.connection.release).not.toHaveBeenCalled();
+  });
+
+  it('approves only explicitly requested IDs and leaves newly added pending approvals untouched', async () => {
+    const test = store();
+    await expect(test.service.reviewPendingByTool('execute_code', 9, 'approve', undefined, 'once', ['41', '42']))
+      .resolves.toEqual(['41', '42']);
+    expect(test.persisted()).toEqual(['41', '42']);
+    const selectCall = test.connection.execute.mock.calls.find(([sql]) => sql.includes('SELECT id FROM'));
+    expect(selectCall?.[0]).toContain('AND id IN (?, ?)');
+    expect(selectCall?.[1]).toEqual(['execute_code', '41', '42']);
   });
 });

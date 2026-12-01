@@ -201,6 +201,13 @@ export const TemplateTriggerPublishSchema = withRecoveryMode({
   clock: TriggerClockPolicySchema,
 }, TriggerExpressionSchema);
 
+/** Remove one trigger rule from the template and publish a new immutable template version. */
+export const TemplateTriggerDeleteSchema = z.strictObject({
+  expected_version: VersionNumberSchema,
+  expected_content_hash: HashIdSchema,
+  rule_id: RuleIdSchema,
+});
+
 /** One parameter after resolution; `source` says which input decided it. */
 export const ResolvedTriggerParameterSchema = z.strictObject({
   name: ParameterNameSchema,

@@ -85,8 +85,9 @@ export class AppDataTable extends LitElement {
           font-size: var(--text-sm);
           font-weight: 600;
           text-align: left;
-          padding: var(--space-md);
-          border-bottom: 2px solid var(--border);
+          padding: 10px var(--space-md);
+          background: var(--panel-strong);
+          border-bottom: 1px solid var(--border);
           color: var(--muted-strong);
           user-select: none;
         }
@@ -123,10 +124,10 @@ export class AppDataTable extends LitElement {
           border-bottom: 1px solid var(--border);
         }
         .data-table.striped tbody tr:nth-child(even) {
-          background: var(--bg-muted);
+          background: var(--card-highlight);
         }
         .data-table tbody tr:hover {
-          background: var(--bg-hover);
+          background: rgba(38, 95, 153, 0.045);
         }
         .data-table.dense th,
         .data-table.dense td {

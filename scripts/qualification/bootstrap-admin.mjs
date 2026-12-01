@@ -74,8 +74,8 @@ async function applyQualificationFixtures(db, passwordHash, options) {
   );
   const serverId = Number(serverInsert.insertId);
   const [alertInsert] = await db.execute(
-    `INSERT INTO alerts (server_id, alert_type, level, title, message, status, metric_name, metric_value, threshold_value)
-     VALUES (?, 'availability', 'critical', ?, 'Qualification browser RCA fixture', 'unread', 'cpu_usage', '95', '80')`,
+    `INSERT INTO alerts (target_type, server_id, alert_type, level, title, message, status, metric_name, metric_value, threshold_value)
+     VALUES ('server', ?, 'availability', 'critical', ?, 'Qualification browser RCA fixture', 'unread', 'cpu_usage', '95', '80')`,
     [serverId, RCA_ALERT_TITLE],
   );
   const alertId = Number(alertInsert.insertId);

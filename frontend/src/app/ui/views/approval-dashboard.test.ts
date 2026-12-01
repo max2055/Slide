@@ -97,7 +97,7 @@ describe('approval dashboard visibility', () => {
     expect(dialog?.textContent).toContain('关联 Operation未提供');
   });
 
-  it('batch approves pending requests for the same Agent tool', async () => {
+  it('batch approves pending requests for the same Agent tool with preview confirmation and explicit approvalIds', async () => {
     const pending = {
       tool_name: 'slide_check_status',
       requester_id: 9,
@@ -111,7 +111,12 @@ describe('approval dashboard visibility', () => {
     };
     authFetch
       .mockResolvedValueOnce(response({ items: [{ ...pending, id: 'agent-1' }, { ...pending, id: 'agent-2' }] }))
-      .mockResolvedValueOnce(response({ success: true, count: 2 }))
+      .mockResolvedValueOnce(response({
+        success: true,
+        count: 2,
+        approvalIds: ['agent-1', 'agent-2'],
+        results: [{ id: 'agent-1', success: true }, { id: 'agent-2', success: true }],
+      }))
       .mockResolvedValueOnce(response({ items: [] }));
 
     const subject = document.createElement('approval-dashboard');
@@ -122,12 +127,56 @@ describe('approval dashboard visibility', () => {
     const button = subject.shadowRoot?.querySelector<HTMLButtonElement>('.agent-batch-approve');
     expect(button?.textContent).toContain('同工具全部通过 (2)');
     button?.click();
+    await (subject as any).updateComplete;
+
+    // Preview confirmation lists the exact snapshotted records before submitting.
+    const confirmBtn = subject.shadowRoot?.querySelector<HTMLButtonElement>('.agent-batch-confirm');
+    expect(confirmBtn?.textContent).toContain('确认通过这 2 项');
+    expect(subject.shadowRoot?.textContent).toContain('#agent-1');
+    expect(subject.shadowRoot?.textContent).toContain('#agent-2');
+    expect(authFetch).toHaveBeenCalledTimes(1);
+
+    confirmBtn?.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
+    await (subject as any).updateComplete;
 
     expect(authFetch).toHaveBeenNthCalledWith(2, '/api/agent/approvals/batch-review', expect.objectContaining({
       method: 'POST',
-      body: JSON.stringify({ toolName: 'slide_check_status', action: 'approve', scope: 'once' }),
+      body: JSON.stringify({
+        toolName: 'slide_check_status',
+        action: 'approve',
+        scope: 'once',
+        approvalIds: ['agent-1', 'agent-2'],
+      }),
     }));
+    expect(subject.shadowRoot?.textContent).toContain('#agent-1 · 已通过');
+    expect(subject.shadowRoot?.textContent).toContain('#agent-2 · 已通过');
+  });
+
+  it('lists targets, approve-only vs auto-execute counts, and action-specific button in SQL confirmation dialog', async () => {
+    const pending = [
+      { id: 10, kind: 'sql', instance_id: 7, sql_text: 'UPDATE orders SET status = 1 WHERE id = 1', risk_level: 'medium', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
+      { id: 11, kind: 'sql', instance_id: 8, sql_text: 'DELETE FROM archive WHERE id = 2', risk_level: 'high', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
+    ];
+    authFetch.mockResolvedValueOnce(response({ items: pending }));
+
+    const subject = document.createElement('approval-dashboard') as any;
+    document.body.append(subject);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await subject.updateComplete;
+
+    // Uncheck auto-execute on #11, keep #10 checked.
+    subject.executeAfterApprove = { 10: true, 11: false };
+    subject._openBatchDialog([10, 11], 'approve');
+    await subject.updateComplete;
+
+    const dialog = subject.shadowRoot?.querySelector('app-dialog');
+    expect(dialog?.textContent).toContain('仅审批 1 项，审批并自动执行 1 项');
+    expect(dialog?.textContent).toContain('#10');
+    expect(dialog?.textContent).toContain('#11');
+    expect(dialog?.textContent).toContain('审批并自动执行');
+    expect(dialog?.textContent).toContain('仅审批不执行');
+    expect(dialog?.textContent).toContain('确认通过（含 1 项自动执行）');
   });
 
   it('shows both SQL batch outcomes and refreshes while keeping the receipt available', async () => {

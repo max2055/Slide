@@ -359,10 +359,51 @@ export class OperationsKnowledge extends LitElement {
         <section><h2>问题与已确认事实</h2><p>${r.content?.symptoms}</p><p>${r.content?.confirmedCause}</p><p class="notice">案例记录历史结论；当前问题仍需独立核验证据。</p></section>
         <section><h2>处理与验证</h2><p>${r.content?.actions}</p><p>${r.content?.actualEffect}</p></section>
         <section><h2>不适用与反面证据</h2><p>${r.content?.counterexamples}</p></section>
-        <section><h2>引用的原始记录</h2>${r.source ? html`<a href=${`/workbench?investigation=${encodeURIComponent(r.source.investigationId)}`}>查看来源调查 · 结果版本 ${r.source.resultVersion}</a><p class="muted">${r.source.evidence.length} 条来源证据，打开原记录时重新检查权限。</p>
-          ${r.source.evidence.map(e=>html`<div class="row"><p>原观测 ${e.observedFrom??'未知'} — ${e.observedTo??'未知'} · 采集 ${e.collectedAt??'未知'}</p>
-          <p class="notice warn">来源完整性：${e.quality?.partial===false?'非部分结果':e.quality?.partial===true?'部分结果':'部分标记未知'} · ${e.quality?.truncated===false?'未截断':e.quality?.truncated===true?'已截断':'截断标记未知'} · ${e.quality?.hasMore===true?'仍有后续数据':e.quality?.hasMore===false?'无后续页':'后续页未知'}</p>
-          <p>分页窗口：offset ${e.page?.offset??'未知'} · limit ${e.page?.limit??'未知'} · 下一窗口 ${e.page?.nextOffset??'未知'}</p></div>`) }` : nothing}</section>`}
+        <section><h2>引用的原始记录</h2>${r.source ? (() => {
+          const evidence = r.source!.evidence;
+          const isComplete = (e: CaseRecord['source'] extends infer S ? S extends { evidence: Array<infer E> } ? E : never : never) =>
+            e.quality?.partial === false && e.quality?.truncated === false && e.quality?.hasMore === false;
+          const abnormal = evidence.filter(e => !isComplete(e));
+          const complete = evidence.filter(e => isComplete(e));
+          const partialCount = abnormal.filter(e => e.quality?.partial === true).length;
+          const truncatedCount = abnormal.filter(e => e.quality?.truncated === true).length;
+          const hasMoreCount = abnormal.filter(e => e.quality?.hasMore === true).length;
+          const unknownCount = abnormal.filter(e => e.quality?.partial == null || e.quality?.truncated == null || e.quality?.hasMore == null).length;
+          const summaryParts: string[] = [];
+          if (partialCount) summaryParts.push(`${partialCount} 条部分结果`);
+          if (truncatedCount) summaryParts.push(`${truncatedCount} 条已截断`);
+          if (hasMoreCount) summaryParts.push(`${hasMoreCount} 条仍有后续数据`);
+          if (unknownCount) summaryParts.push(`${unknownCount} 条完整性标记未知`);
+          const summaryText = abnormal.length
+            ? `${evidence.length} 条来源证据，${summaryParts.join('、')}`
+            : `${evidence.length} 条来源证据，全部完整`;
+          const qualityText = (e: typeof evidence[number]) =>
+            `${e.quality?.partial === false ? '非部分结果' : e.quality?.partial === true ? '部分结果' : '部分标记未知'} · ${e.quality?.truncated === false ? '未截断' : e.quality?.truncated === true ? '已截断' : '截断标记未知'} · ${e.quality?.hasMore === true ? '仍有后续数据' : e.quality?.hasMore === false ? '无后续页' : '后续页未知'}`;
+          const renderItem = (e: typeof evidence[number], idx: number, warn: boolean) => html`
+            <div class="row">
+              <p class=${warn ? 'notice warn' : 'muted'}>证据 #${idx + 1} · 来源完整性：${qualityText(e)}</p>
+              <details>
+                <summary>观测时间与分页参数（采集 ${e.collectedAt ?? '未知'}）</summary>
+                <p>原观测 ${e.observedFrom ?? '未知'} — ${e.observedTo ?? '未知'} · 采集 ${e.collectedAt ?? '未知'}</p>
+                <p>分页窗口：offset ${e.page?.offset ?? '未知'} · limit ${e.page?.limit ?? '未知'} · 下一窗口 ${e.page?.nextOffset ?? '未知'}</p>
+              </details>
+            </div>`;
+          return html`
+            <a href=${`/workbench?investigation=${encodeURIComponent(r.source!.investigationId)}&resultVersion=${encodeURIComponent(String(r.source!.resultVersion))}&returnTo=${encodeURIComponent(location.pathname + location.search)}`}>查看来源调查 · 结果版本 ${r.source!.resultVersion}</a>
+            <p class=${abnormal.length ? 'notice warn' : 'muted'}>${summaryText}；打开原记录时重新检查权限。</p>
+            ${abnormal.length ? html`
+              <div>
+                ${evidence.map((e, idx) => !isComplete(e) ? renderItem(e, idx, true) : nothing)}
+              </div>
+            ` : nothing}
+            ${complete.length ? html`
+              <details ?open=${abnormal.length === 0 && complete.length <= 2}>
+                <summary>查看完整来源证据（${complete.length} 条）</summary>
+                ${evidence.map((e, idx) => isComplete(e) ? renderItem(e, idx, false) : nothing)}
+              </details>
+            ` : nothing}
+          `;
+        })() : nothing}</section>`}
       </app-card><aside class="stack"><app-card><span slot="header">版本与审核</span><dl><dt>当前状态</dt><dd><app-badge variant=${usable ? 'ok' : 'warn'}>${operationLabels[r.state]}</app-badge></dd><dt>内容版本</dt><dd>v${r.version} · 修订 ${r.revision}</dd><dt>作者</dt><dd>#${r.author.id}</dd><dt>有效期</dt><dd>${new Date(r.validUntil).toLocaleString('zh-CN')}</dd></dl>
         <details><summary>不可变引用与技术详情</summary><pre>${JSON.stringify({id:r.id,version:r.version,contentHash:r.contentHash,reason:r.reason},null,2)}</pre></details>
         ${usable ? this.bindView(r) : html`<p class="notice warn">当前版本不能作为可信案例引用。</p>`}

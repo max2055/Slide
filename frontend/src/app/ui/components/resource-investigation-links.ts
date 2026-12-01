@@ -15,20 +15,40 @@ export class ResourceInvestigationLinks extends LitElement {
   @property() resourceType: ResourceType = 'instance';
   @property({ type: Number }) resourceId = 0;
   @state() private items: InvestigationList['items'] = [];
+  @state() private total: number | null = null;
+  @state() private hasMore = false;
   @state() private loading = false;
   @state() private error = '';
   private generation = 0;
-  private invalidate = () => { ++this.generation; this.items = []; this.error = '权限已变更，请重新加载。'; this.loading = false; };
+  private invalidate = () => { ++this.generation; this.items = []; this.total = null; this.hasMore = false; this.error = '权限已变更，请重新加载。'; this.loading = false; };
   static styles = [sharedBtnStyles, css`
-    :host { display:block; min-width:0; margin-bottom:var(--space-md); color:var(--muted); font-size:var(--text-sm); }
-    .related-line { display:flex; align-items:baseline; flex-wrap:wrap; gap:var(--space-sm) var(--space-md); }
-    a { color:var(--accent-text); overflow-wrap:anywhere; }
-    details { min-width:0; max-width:100%; } .latest { max-width:28ch; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-    summary { cursor:pointer; color:var(--text); }
-    ul { margin:var(--space-sm) 0 0; padding-left:var(--space-lg); }
-    li { margin-block:var(--space-xs); }
-    [role=alert] { color:var(--danger); }
-    .btn { white-space:normal; }
+    :host { display:inline-flex; align-items:center; min-width:0; }
+    .ctx-links { display:flex; align-items:center; flex-wrap:wrap; gap:4px; }
+    .ctx-link {
+      display:inline-flex; align-items:center; gap:5px;
+      padding:5px 9px; border-radius:var(--radius-sm);
+      border:1px solid transparent; background:transparent;
+      color:var(--muted-strong); font-size:12.5px; font-weight:500;
+      text-decoration:none; white-space:nowrap; cursor:pointer;
+      transition:background 120ms ease, color 120ms ease;
+    }
+    .ctx-link:hover { background:var(--bg-hover); color:var(--accent-text); }
+    .ctx-link.is-accent {
+      color:var(--accent-text); background:var(--accent-subtle);
+      border-color:color-mix(in srgb, var(--accent) 18%, transparent); font-weight:600;
+    }
+    .ctx-link.is-accent:hover { background:color-mix(in srgb, var(--accent) 14%, transparent); }
+    .ctx-pill {
+      display:inline-flex; align-items:center; justify-content:center;
+      min-width:16px; height:16px; padding:0 5px; border-radius:999px;
+      background:var(--accent); color:#fff; font-size:11px; font-weight:600;
+      font-variant-numeric:tabular-nums;
+    }
+    .ctx-retry {
+      border:0; background:transparent; color:var(--danger); font-size:12px;
+      padding:4px 6px; cursor:pointer; border-radius:var(--radius-sm);
+    }
+    .ctx-retry:hover { background:var(--danger-subtle); }
   `];
   connectedCallback() {
     super.connectedCallback();
@@ -51,26 +71,35 @@ export class ResourceInvestigationLinks extends LitElement {
     this.items = []; this.error = ''; this.loading = true;
     try {
       if (!['instance','server','network_device'].includes(this.resourceType) || !Number.isSafeInteger(this.resourceId) || this.resourceId <= 0) return;
-      const list = await investigationApi<InvestigationList>(`?resource=${this.resourceType}:${this.resourceId}&limit=5`);
+      const list = await investigationApi<InvestigationList & { total?: number; hasMore?: boolean; nextCursor?: string | null }>(`?resource=${this.resourceType}:${this.resourceId}&limit=5`);
       if (!Array.isArray(list?.items)) throw new Error('INVESTIGATION_RESPONSE_INVALID');
-      if (generation === this.generation) this.items = list.items;
+      if (generation === this.generation) {
+        this.items = list.items;
+        this.total = typeof list.total === 'number' && Number.isFinite(list.total) ? list.total : null;
+        this.hasMore = Boolean(list.hasMore || list.nextCursor || (this.total !== null && this.total > list.items.length));
+      }
     } catch (error) { if (generation === this.generation) this.error = investigationErrorText(error); }
     finally { if (generation === this.generation) this.loading = false; }
   }
   private windowChanged = (e: Event) => { const d=(e as CustomEvent).detail;if(d?.type===this.resourceType&&d?.id===this.resourceId){this.requestUpdate();} };
   render() {
-    const range=detailWindow(this.resourceType,this.resourceId);
-    const context={schemaVersion:1 as const,resourceRefs:[{type:this.resourceType,id:this.resourceId,role:'primary' as const}],from:range.from,to:range.to,sourceEventIds:[],returnTo:detailReturnUrl(this.resourceType,this.resourceId,range)};
-    return html`<div class="related-line" role="region" aria-label="资源调查">
-      ${this.loading ? html`<span role="status">正在加载调查…</span>` : this.error ? html`<span role="alert">${this.error}</span>` : this.items.length
-        ? html`<span>关联调查 · 最近 ${this.items.length} 项</span><a class="latest" title=${this.items[0].title} href=${`/workbench?investigation=${encodeURIComponent(this.items[0].id)}`}>${this.items[0].title}</a>${this.items.length > 1 ? html`<details><summary>更多调查</summary><ul>${this.items.slice(1).map(row => html`<li><a href=${`/workbench?investigation=${encodeURIComponent(row.id)}`}>${row.title}</a></li>`)}</ul></details>` : nothing}`
-        : html`<span>暂无可访问的调查</span>`}
-      <a href=${resourceContextUrl(this.resourceType,this.resourceId,'events',range)}>窗口内事件</a>
-      <a href=${resourceContextUrl(this.resourceType,this.resourceId,'audit-center',range)}>操作审计</a>
-      <a href=${investigationEntryHref(context)}>AI 事实调查（未调用模型）</a>
-      <span>观察窗口 ${range.from} → ${range.to}</span>
-      <a href=${`/workbench?resource=${this.resourceType}:${this.resourceId}`}>查看此资源的全部调查</a>
-      ${this.error ? html`<button class="btn" @click=${this.load}>重新加载调查</button>` : nothing}
+    const range = detailWindow(this.resourceType, this.resourceId);
+    const context = {
+      schemaVersion: 1 as const,
+      resourceRefs: [{ type: this.resourceType, id: this.resourceId, role: 'primary' as const }],
+      from: range.from, to: range.to, sourceEventIds: [],
+      returnTo: detailReturnUrl(this.resourceType, this.resourceId, range),
+    };
+    return html`<div class="ctx-links" role="region" aria-label="资源上下文">
+      <a class="ctx-link" href=${resourceContextUrl(this.resourceType, this.resourceId, 'events', range)}>事件</a>
+      <a class="ctx-link" href=${resourceContextUrl(this.resourceType, this.resourceId, 'audit-center', range)}>审计</a>
+      ${!this.loading && !this.error && this.items.length > 0 ? html`
+        <a class="ctx-link" title=${`最近调查：${this.items[0].title}${this.hasMore && this.total === null ? '（仅展示前 5 条）' : ''}`}
+          href=${this.items.length === 1 && !this.hasMore ? `/workbench?investigation=${encodeURIComponent(this.items[0].id)}` : `/workbench?resource=${this.resourceType}:${this.resourceId}`}>
+          <span>调查记录</span><span class="ctx-pill">${this.total !== null ? this.total : this.hasMore ? `${this.items.length}+` : this.items.length}</span>
+        </a>` : nothing}
+      <a class="ctx-link is-accent" href=${investigationEntryHref(context)}>AI 调查</a>
+      ${this.error ? html`<span role="alert" style="display:inline-flex;align-items:center;gap:4px;"><span style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">${this.error}</span><button class="ctx-retry" type="button" title=${this.error} @click=${this.load}>重试加载调查</button></span>` : nothing}
     </div>`;
   }
 }

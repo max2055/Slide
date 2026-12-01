@@ -22,10 +22,15 @@ describe("network-device-detail", () => {
     document.body.append(element);
     await settle(element);
 
-    expect(element.querySelector('resource-metric-browser')).toBeNull();
+    expect(element.querySelector('resource-metric-browser')).not.toBeNull();
     expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/metrics'))).toBe(false);
     expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/interfaces'))).toBe(false);
     expect(element.textContent).not.toContain('兼容采集');
+
+    Array.from(element.querySelectorAll('button[role="tab"]') as NodeListOf<HTMLButtonElement>)
+      .find((button) => button.textContent?.trim() === '关联资源')?.click();
+    await settle(element);
+    expect(element.querySelector('resource-metric-browser')).toBeNull();
   });
   it('saves a changed daily time and disabled switch, then renders the persisted values on reload', async () => {
     const original = authFetch.getMockImplementation()!;
@@ -252,7 +257,7 @@ describe("network-device-detail", () => {
 
     const port = (name: string) => [...element.querySelectorAll('tbody tr')].find(row => row.querySelector('strong')?.textContent === name);
     expect(port('record-old')?.textContent).toContain('发现记录已过期');
-    expect(port('record-old')?.textContent).toContain('已启用 / 已启用');
+    expect(port('record-old')?.textContent).toContain('已启用 / 链路正常');
     expect(port('record-new')?.textContent).not.toContain('发现记录已过期');
     expect(port('record-without-evidence')?.textContent).toContain('发现时效待确认');
   });

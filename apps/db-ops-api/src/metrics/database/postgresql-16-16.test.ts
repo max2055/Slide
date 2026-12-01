@@ -31,6 +31,7 @@ describe('PostgreSQL 16.16 formal collection qualification', () => {
     const detected = await pgPackages();
     expect(detected.filter(item => item.compatibility === 'compatible').map(item => item.release.package)).toEqual([
       expect.objectContaining({ id: packageId, version: '1.1.0' }),
+      expect.objectContaining({ id: 'postgresql-diagnostics', version: '1.2.0' }),
     ]);
     expect(detected.find(item => item.recommended)?.coverage).toContainEqual({
       id: 'postgresql.transactions.commit_total', semantic_version: '1.0.0',

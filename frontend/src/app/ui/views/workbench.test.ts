@@ -82,7 +82,7 @@ it('renders investigation list subjects and outcome states from the authorized l
     expect(row('active')?.cells[3].textContent).toContain('来自上次已保存结果');
     expect(row('active')?.cells[3].textContent).toContain('当前采集样本缺失');
     expect(row('active')?.textContent).not.toContain('历史观测显示使用量回落。');
-    expect(row('failed')?.cells[2].textContent).toContain('执行失败');
+    expect(row('failed')?.cells[2].textContent).toContain('失败');
     expect(row('missing')?.cells[2].textContent).toContain('执行状态未提供');
     expect(row('missing')?.cells[3].textContent).toContain('暂无已保存结果');
     expect(vi.mocked(authFetch).mock.calls.map(([url]) => String(url))).toEqual(['/api/investigations?limit=20']);

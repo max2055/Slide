@@ -167,7 +167,7 @@ export class ServerReportService {
         if (!server) throw new Error(`REPORT_SERVER_NOT_FOUND:${id}`);
         return server;
       }))
-      : (await serverDatabaseService.getAllServers()).filter(server => canReadServer(server.id));
+      : (await serverDatabaseService.getAllServers({ strict: true })).filter(server => canReadServer(server.id));
     if (userActor?.resourceBoundary && !servers.length) throw new PolicyError('POLICY_FORBIDDEN', 403);
 
     // Fetch latest metrics per server

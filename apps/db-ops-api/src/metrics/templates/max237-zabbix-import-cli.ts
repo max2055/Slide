@@ -24,6 +24,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { dbConnection } from '../../db-connection.js';
 import { createBuiltinRegistry } from '../packages/builtins.js';
+import { createConfigurationRegistry } from '../config/registry.js';
 import { createSnmpPackage } from '../snmp/package.js';
 import { MySqlTemplateRepository, type TemplateSqlPool } from './mysql-repository.js';
 import {
@@ -56,7 +57,9 @@ function parseArgs(argv: string[]): Args {
 }
 
 const registryFor = (source: OfficialSource) =>
-  source.packageRoot === 'snmp' ? createSnmpPackage().registry : createBuiltinRegistry();
+  source.packageRoot === 'snmp' ? createSnmpPackage().registry
+    : source.packageRoot === 'database' ? createConfigurationRegistry()
+    : createBuiltinRegistry();
 
 const loadConversions = (args: Args): { converted: ConvertedTemplate[]; head: string } => {
   const head = execFileSync('git', ['-C', args.zabbixRef, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
@@ -132,7 +135,8 @@ async function applyToDatabase(args: Args, converted: ConvertedTemplate[]) {
 
   // 2. Create only the missing accepted tables.
   const [existingRows] = await query(
-    "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE 'metric_template%'",
+    `SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (${EXPECTED_TABLES.map(() => '?').join(',')})`,
+    [...EXPECTED_TABLES],
   );
   const existing = new Set<string>((Array.isArray(existingRows) ? existingRows : []).map((row: any) => String(row.name)));
   const ddlPath = join(args.repoRoot, 'docs/slide/development/MAX-237/t2b/sql/t2b_metric_template_aggregate.sql');
@@ -147,7 +151,8 @@ async function applyToDatabase(args: Args, converted: ConvertedTemplate[]) {
     created.push(table);
   }
   const [afterCreateRows] = await query(
-    "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE 'metric_template%'",
+    `SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (${EXPECTED_TABLES.map(() => '?').join(',')})`,
+    [...EXPECTED_TABLES],
   );
   const afterCreate = new Set<string>((Array.isArray(afterCreateRows) ? afterCreateRows : []).map((row: any) => String(row.name)));
   const missing = EXPECTED_TABLES.filter(table => !afterCreate.has(table));

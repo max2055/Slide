@@ -39,7 +39,7 @@ export class AppCard extends LitElement {
           background: var(--card);
           border: 1px solid var(--border);
           border-radius: var(--radius-md);
-          box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+          box-shadow: var(--shadow-sm);
           overflow: hidden;
         }
         .card--elevated {
@@ -59,7 +59,7 @@ export class AppCard extends LitElement {
           font-size: var(--text-md);
           font-weight: 600;
           color: var(--text-strong);
-          background: var(--bg-elevated);
+          background: #fafbfd;
           border-bottom: 1px solid var(--border);
           padding: var(--space-md) var(--space-lg);
         }

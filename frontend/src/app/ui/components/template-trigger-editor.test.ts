@@ -297,3 +297,63 @@ it("changes AND/OR without dropping nested windows, parameters, recovery or noda
   for (const key of ["problem", "recovery", "parameters", "quality", "clock"])
     expect(body[key]).toEqual(rule[key as keyof typeof rule]);
 });
+
+it("supports row edit request and deleting a trigger rule", async () => {
+  const rule = {
+    rule_id: "trg-delete-1",
+    scope: "item:a",
+    severity: "critical",
+    parameters: { schema: {}, defaults: {} },
+    problem: { node: "compare", select: { aggregation: "last" }, operator: ">", threshold: { kind: "constant", value: 90 } },
+    recovery_mode: "problem_expression",
+    quality: { accepted_quality: ["good"], min_coverage: 1, allow_estimated: false },
+    clock: { stale_after_ms: 120000, nodata: { enabled: false } },
+  };
+  authFetch
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ rules: [rule] }) })
+    .mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        template_id: "tpl",
+        version: 2,
+        content_hash: "sha256:" + "c".repeat(64),
+        deleted_rule_id: "trg-delete-1",
+        sync_summary: { total: 1, synced: 1, skipped: [] },
+      }),
+    });
+  const editor = document.createElement("template-trigger-editor") as any;
+  editor.readOnly = true;
+  editor.canManage = true;
+  editor.template = {
+    template_id: "tpl",
+    version: 1,
+    content_hash: "sha256:" + "a".repeat(64),
+    items: [{ item_id: "a", display_name: "内存使用率", unit: "%" }],
+  };
+  const editReq = vi.fn();
+  const deleted = vi.fn();
+  editor.addEventListener("trigger-edit-request", editReq);
+  editor.addEventListener("trigger-deleted", deleted);
+  document.body.append(editor);
+  await settle();
+  const root: ShadowRoot = editor.shadowRoot;
+  root.querySelector<HTMLButtonElement>('button[aria-label*="编辑 内存使用率"]')?.click();
+  expect(editReq).toHaveBeenCalledOnce();
+  expect(editReq.mock.calls[0][0].detail).toEqual({ itemId: "a", severity: "critical" });
+
+  root.querySelector<HTMLButtonElement>('button[aria-label*="删除 内存使用率"]')?.click();
+  await editor.updateComplete;
+  const confirm = [...root.querySelectorAll<HTMLButtonElement>("app-dialog button")].find(
+    (btn) => btn.textContent?.trim() === "确认删除",
+  )!;
+  confirm.click();
+  await settle();
+  expect(authFetch.mock.calls[1][0]).toBe("/api/metrics/templates/tpl/triggers/delete");
+  expect(JSON.parse(authFetch.mock.calls[1][1].body)).toEqual({
+    expected_version: 1,
+    expected_content_hash: "sha256:" + "a".repeat(64),
+    rule_id: "trg-delete-1",
+  });
+  expect(deleted).toHaveBeenCalledOnce();
+  expect(deleted.mock.calls[0][0].detail.deleted_rule_id).toBe("trg-delete-1");
+});

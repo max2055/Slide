@@ -160,7 +160,7 @@ export class InvestigationCreate extends LitElement {
     const field = (label: string, value: string, setter: (v: string) => void, type = 'text') => html`<app-form-field label=${label}>
       <input aria-label=${label} type=${type} .value=${value} @input=${(e: Event) => setter((e.target as HTMLInputElement).value)}></app-form-field>`;
     return html`<style>${sharedBtnStyles.cssText}
-      investigation-create input, investigation-create textarea, investigation-create select { box-sizing:border-box; width:100%; min-width:0; background:var(--input); color:var(--text); border:1px solid var(--border); border-radius:var(--radius-sm); padding:var(--space-sm); }
+      investigation-create input, investigation-create textarea, investigation-create select { box-sizing:border-box; width:100%; min-width:0; background:var(--input-bg); color:var(--text); border:1px solid var(--border-strong); border-radius:var(--radius-sm); padding:var(--space-sm); }
       investigation-create h3 { font-size:16px; margin:var(--space-lg) 0 var(--space-sm); }
       investigation-create p { font-size:14px; color:var(--muted); }
       investigation-create .create-times { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-md); }

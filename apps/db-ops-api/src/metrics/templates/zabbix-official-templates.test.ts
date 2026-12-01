@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { createConfigurationRegistry } from '../config/registry.js';
 import { createBuiltinRegistry } from '../packages/builtins.js';
 import { createSnmpPackage } from '../snmp/package.js';
 import { InMemoryTemplateRepository } from './repository.js';
@@ -162,5 +163,144 @@ describe('MAX-237 T3 idempotent import through the repository port', () => {
     expect(result.current.source_chain.migration_ref).toContain('zabbix-7.0.21@6542e21f');
     expect(result.current.aggregate.triggers).toEqual([]);
     expect(result.template.status).toBe('active');
+  });
+
+  it('converts and idempotently imports official Zabbix Oracle by ODBC items for Oracle 11.2', async () => {
+    const oracleSource = OFFICIAL_SOURCES.find(entry => entry.template_uuid === '00ade9277d7c41e8b57d638b22d54372')!;
+    expect(oracleSource).toBeDefined();
+    const doc: ZabbixExport = {
+      zabbix_export: {
+        version: '7.0',
+        templates: [{
+          uuid: oracleSource.template_uuid,
+          template: 'Oracle by ODBC',
+          name: 'Oracle by ODBC',
+          items: [
+            item('dde19b79507648bd80a82a0575bf8671', 'Get instance state', 'db.odbc.get[get_instance_state]', { type: 'ODBC' }),
+            item('3c817d2b45fc471aa86771ce1739de6f', 'Uptime', 'oracle.uptime', { type: 'DEPENDENT', units: 's' }),
+            item('3459ae7c82454882a9655db8a83120fd', 'Session count', 'oracle.session_count', { type: 'DEPENDENT' }),
+            item('721c04b5f3ba42d0ae7acceb5876c360', 'Processes limit', 'oracle.processes_limit', { type: 'DEPENDENT' }),
+            item('ebc142a0784041d2bbe982c4d766b98f', 'Sessions limit', 'oracle.session_limit', { type: 'DEPENDENT' }),
+            item('533ae91bb94e4077870aa362a8cea7e5', 'Number of processes', 'oracle.processes_count', { type: 'DEPENDENT' }),
+            item('751fe010337e40a5a12fc24d327ffcee', 'Datafiles count', 'oracle.db_files_count', { type: 'DEPENDENT' }),
+            item('a0e263bf207042058b5d9d2e735e05eb', 'Datafiles limit', 'oracle.db_files_limit', { type: 'DEPENDENT' }),
+            item('65064008eef54657b7b7f2beeba70b0a', 'Redo logs available to switch', 'oracle.redo_logs_available', { type: 'DEPENDENT' }),
+            item('085c097ab3b34f07b262caf80703b469', 'PGA, Total allocated', 'oracle.total_pga_allocated', { type: 'DEPENDENT', units: 'B' }),
+            item('e0e88ce92ece4ca0b776f09dc4ec5039', 'PGA, Total inuse', 'oracle.total_pga_used', { type: 'DEPENDENT', units: 'B' }),
+            item('1f532b6599f34db285b60a8879638d75', 'PGA, Aggregate target parameter', 'oracle.pga_target', { type: 'DEPENDENT', units: 'B' }),
+            item('836e01f5247a468dbf1866a744979376', 'Buffer cache hit ratio', 'oracle.buffer_cache_hit_ratio', { type: 'DEPENDENT', units: '%' }),
+          ],
+          macros: [
+            { macro: '{$ORACLE.USER}', value: 'x' },
+            { macro: '{$ORACLE.PASSWORD}', value: 'x' },
+            { macro: '{$ORACLE.HOST}', value: 'x' },
+            { macro: '{$ORACLE.PORT}', value: '1521' },
+            { macro: '{$ORACLE.SERVICE}', value: 'orcl' },
+            { macro: '{$ORACLE.DRIVER}', value: 'oracle' },
+          ],
+        }],
+      },
+    };
+    const configRegistry = createConfigurationRegistry();
+    const converted = convertOfficialTemplate(doc, oracleSource, configRegistry);
+    expect(converted.items).toHaveLength(11);
+    expect(converted.items.map(entry => entry.metric.id).sort()).toEqual([
+      'db.uptime_seconds',
+      'oracle.datafiles.count',
+      'oracle.datafiles.limit',
+      'oracle.pga.allocated_bytes',
+      'oracle.pga.inuse_bytes',
+      'oracle.pga.target_bytes',
+      'oracle.processes.count',
+      'oracle.processes.limit',
+      'oracle.redo_logs.available',
+      'oracle.sessions.count',
+      'oracle.sessions.limit',
+    ]);
+    expect(converted.unsupported.map(entry => [entry.upstream.key, entry.reason])).toEqual([
+      ['db.odbc.get[get_instance_state]', 'odbc_raw_not_a_metric'],
+      ['oracle.buffer_cache_hit_ratio', 'no_matching_slide_metric'],
+    ]);
+    expect(converted.credential_macros_dropped.sort()).toEqual([
+      '{$ORACLE.DRIVER}', '{$ORACLE.HOST}', '{$ORACLE.PASSWORD}',
+      '{$ORACLE.PORT}', '{$ORACLE.SERVICE}', '{$ORACLE.USER}',
+    ]);
+
+    const repository = new InMemoryTemplateRepository();
+    const first = await importConvertedTemplate(repository, configRegistry, converted, { now: '2026-11-27T08:00:00.000Z' });
+    expect(first.action).toBe('created');
+    expect(first.item_count).toBe(11);
+    expect(first.template.status).toBe('active');
+    const second = await importConvertedTemplate(repository, configRegistry, converted, { now: '2026-11-27T08:05:00.000Z' });
+    expect(second.action).toBe('noop');
+  });
+
+  it('converts and idempotently imports official Zabbix PostgreSQL by ODBC items for PG 16.16', async () => {
+    const pgSource = OFFICIAL_SOURCES.find(entry => entry.template_uuid === 'e0a7c3e725c445228b03116dc6114fe9')!;
+    expect(pgSource).toBeDefined();
+    const doc: ZabbixExport = {
+      zabbix_export: {
+        version: '7.0',
+        templates: [{
+          uuid: pgSource.template_uuid,
+          template: 'PostgreSQL by ODBC',
+          name: 'PostgreSQL by ODBC',
+          items: [
+            item('1d267b6aed064d03b4f464b27c1e897e', 'Get connections sum', 'db.odbc.select[pgsql.connections.sum,,"Database={$PG.DATABASE};{$PG.CONNSTRING.ODBC}"]', { type: 'ODBC' }),
+            item('817c494132044fff88ea4c9fcaacb60a', 'Uptime', 'db.odbc.select[pgsql.uptime,,"Database={$PG.DATABASE};{$PG.CONNSTRING.ODBC}"]', { type: 'ODBC', units: 'uptime' }),
+            item('4d092ed405e2410f9e1a4cdb31249fe0', 'Connections sum: Total', 'pgsql.connections.sum.total', { type: 'DEPENDENT' }),
+            item('5e3e5b6a244c4dfdacc7167196e28d7d', 'Connections sum: Active', 'pgsql.connections.sum.active', { type: 'DEPENDENT' }),
+            item('8b777c5628c4462580f1ae70790fb584', 'Connections sum: Idle', 'pgsql.connections.sum.idle', { type: 'DEPENDENT' }),
+            item('7851bc86735e46a48fd5c82d83ef066a', 'Connections sum: Idle in transaction', 'pgsql.connections.sum.idle_in_transaction', { type: 'DEPENDENT' }),
+            item('7f525a9b9b6a494db660649388b8cb21', 'Connections sum: Waiting', 'pgsql.connections.sum.waiting', { type: 'DEPENDENT' }),
+            item('2b2ca7abb85b4ae1992cbfc6902206a1', 'Connections sum: Total, %', 'pgsql.connections.sum.total_pct', { type: 'DEPENDENT', units: '%' }),
+            item('dd79edeb2d65420fb58d587e411c440f', 'Count of autovacuum workers', 'db.odbc.select[pgsql.autovacuum.count,,"Database={$PG.DATABASE};{$PG.CONNSTRING.ODBC}"]', { type: 'ODBC' }),
+            item('26da7e85356644cdbe4d9efd20e43dd2', 'Dbstat: Backends connected', 'pgsql.dbstat.sum.numbackends', { type: 'DEPENDENT' }),
+            item('d156db3cb35049a88179060583961156', 'Replication: Standby count', 'db.odbc.select[pgsql.replication.count,,"Database={$PG.DATABASE};{$PG.CONNSTRING.ODBC}"]', { type: 'ODBC' }),
+            item('f8205cdd902a4a688b5bcb7f65d8e41d', 'Replication: Recovery role', 'db.odbc.select[pgsql.replication.recovery_role,,"Database={$PG.DATABASE};{$PG.CONNSTRING.ODBC}"]', { type: 'ODBC' }),
+          ],
+          discovery_rules: [{
+            uuid: 'db-disc', name: 'Database discovery', key: 'db.odbc.discovery[pgsql.db.discovery]',
+            item_prototypes: [
+              item('f6bc4dd7f66a4a399a16230b6a7a8f2d', 'DB [{#DBNAME}]: Database size', 'db.odbc.select[pgsql.db.size,,"Database={#DBNAME};{$PG.CONNSTRING.ODBC}"]', { type: 'ODBC', units: 'B' }),
+            ],
+          }],
+          macros: [
+            { macro: '{$PG.USER}', value: 'x' },
+            { macro: '{$PG.PASSWORD}', value: 'x' },
+            { macro: '{$PG.CONNSTRING.ODBC}', value: 'x' },
+            { macro: '{$PG.DATABASE}', value: 'postgres' },
+          ],
+        }],
+      },
+    };
+    const configRegistry = createConfigurationRegistry();
+    const converted = convertOfficialTemplate(doc, pgSource, configRegistry);
+    expect(converted.items).toHaveLength(12);
+    expect(converted.items.map(entry => entry.metric.id).sort()).toEqual([
+      'db.uptime_seconds',
+      'postgresql.autovacuum.workers',
+      'postgresql.backends.connected',
+      'postgresql.connections.active',
+      'postgresql.connections.client_total',
+      'postgresql.connections.idle',
+      'postgresql.connections.idle_in_transaction',
+      'postgresql.connections.used_percent',
+      'postgresql.connections.waiting',
+      'postgresql.database.disk_bytes',
+      'postgresql.replication.in_recovery',
+      'postgresql.replication.standby_count',
+    ]);
+    expect(converted.credential_macros_dropped.sort()).toEqual([
+      '{$PG.CONNSTRING.ODBC}', '{$PG.DATABASE}', '{$PG.PASSWORD}', '{$PG.USER}',
+    ]);
+
+    const repository = new InMemoryTemplateRepository();
+    const first = await importConvertedTemplate(repository, configRegistry, converted, { now: '2026-11-27T09:00:00.000Z' });
+    expect(first.action).toBe('created');
+    expect(first.item_count).toBe(12);
+    expect(first.template.status).toBe('active');
+    const second = await importConvertedTemplate(repository, configRegistry, converted, { now: '2026-11-27T09:05:00.000Z' });
+    expect(second.action).toBe('noop');
   });
 });

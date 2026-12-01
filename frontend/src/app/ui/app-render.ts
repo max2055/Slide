@@ -26,46 +26,12 @@ import "./components/app-badge.ts";
 import "./components/app-empty-state.ts";
 import "./components/app-notice.ts";
 import "./components/app-toast-container.ts";
-import "./views/instances-db.ts";
-import "./views/servers-page.ts";
-import "./views/network-devices-page.ts";
-import "./views/llm-config.ts";
-import "./views/feishu-notification-settings.ts";
-import "./views/ai-settings.ts";
-import "./views/agent-sessions.ts";
-import "./views/legacy-runtime-logs.ts";
-import "./views/agent-skills.ts";
-import "./views/agent-tools.ts";
-import "./views/agent-security-policy.ts";
-import "./views/audit-center.ts";
-import "./views/agent-sandbox-status.ts";
-import "./views/prompt-settings.ts";
-import "./views/scoring-settings.ts";
-import "./views/health-center.ts";
-import "./views/resource-diagnosis.ts";
-import "./views/feedback-page.ts";
-import "./views/alerts.ts";
-import "./views/schema-management.ts";
-import "./views/index-management.ts";
-import "./views/reports.ts";
-import "./views/event-management.ts";
-import "./views/users-management.ts";
-import "./views/rbac-page.ts";
-import "./views/docs-viewer.ts";
-import "./views/settings-shell.ts";
-import "./views/session-settings.ts";
-import "./views/appearance-settings.ts";
-import "./views/branding-settings.ts";
-import "./views/event-center.ts";
-import "./views/platform-status.ts";
-import "./views/platform-observations.ts";
-import "./views/investigations.ts";
-import "./views/workbench.ts";
 import "./components/chat-investigation-convert.ts";
 import { icons } from "../../icons.js";
 import { normalizeBasePath, TAB_GROUPS, TAB_REQUIRED_PERMISSIONS, UTILITY_TABS, subtitleForTab, titleForTab } from "./navigation.ts";
 import { agentLogoUrl } from "./views/agents-utils.ts";
 import { chatSessionHost } from "./chat-session-state.ts";
+import "./views/legacy-runtime-logs.ts";
 import { renderChat } from "./views/chat.ts";
 import { renderCommandPalette } from "./views/command-palette.ts";
 import { renderGatewayUrlConfirmation } from "./views/gateway-url-confirmation.ts";
@@ -106,6 +72,9 @@ const lazyAgents = createLazy(() => import("./views/agents.ts"));
 const lazySessions = createLazy(() => import("./views/sessions.ts"));
 const heavyViewLoaders: Partial<Record<AppViewState["tab"], () => Promise<unknown>>> = {
   dashboard: () => import("./views/dashboard.ts"),
+  "instances-db": () => import("./views/instances-db.ts"),
+  servers: () => import("./views/servers-page.ts"),
+  "network-devices": () => import("./views/network-devices-page.ts"),
   "server-detail": () => import("./views/server-detail.ts"),
   "network-device-detail": () => import("./views/network-device-detail.ts"),
   "instance-detail": () => import("./views/instance-detail.ts"),
@@ -113,6 +82,27 @@ const heavyViewLoaders: Partial<Record<AppViewState["tab"], () => Promise<unknow
   "sql-console": () => import("./views/sql-console.ts"),
   approval: () => import("./views/approval-dashboard.ts"),
   "operations-knowledge": () => import("./views/operations-knowledge.ts"),
+  investigations: () => Promise.all([import("./views/workbench.ts"), import("./views/investigations.ts")]),
+  events: () => Promise.all([import("./views/event-center.ts"), import("./views/alerts.ts"), import("./views/event-management.ts")]),
+  alerts: () => import("./views/alerts.ts"),
+  reports: () => import("./views/reports.ts"),
+  "audit-center": () => import("./views/audit-center.ts"),
+  "health-center": () => Promise.all([import("./views/platform-status.ts"), import("./views/health-center.ts"), import("./views/platform-observations.ts")]),
+  "resource-diagnosis": () => import("./views/resource-diagnosis.ts"),
+  feedback: () => import("./views/feedback-page.ts"),
+  schema: () => import("./views/schema-management.ts"),
+  indexes: () => import("./views/index-management.ts"),
+  docs: () => import("./views/docs-viewer.ts"),
+  settings: () => import("./views/settings-shell.ts"),
+  "metric-registry": () => import("./views/metric-settings.js"),
+  "llm-config": () => import("./views/llm-config.ts"),
+  "ai-settings": () => import("./views/ai-settings.ts"),
+  "scoring-settings": () => import("./views/scoring-settings.ts"),
+  "agent-sessions": () => import("./views/agent-sessions.ts"),
+  "agent-skills": () => import("./views/agent-skills.ts"),
+  "agent-tools": () => import("./views/agent-tools.ts"),
+  users: () => import("./views/users-management.ts"),
+  rbac: () => import("./views/rbac-page.ts"),
 };
 const heavyViews = new Map<AppViewState["tab"], ReturnType<typeof createLazy<unknown>>>();
 
@@ -341,8 +331,9 @@ export function renderApp(state: AppViewState) {
       }
     </style>` : nothing}
     ${renderCommandPalette({
-      permissions: state.userPermissions,
+      permissions: legacyPermissions,
       visibleTabs: state.settings.visibleTabs,
+      visibleTabsConfigured: state.settings.visibleTabsConfigured,
       open: state.paletteOpen,
       query: state.paletteQuery,
       activeIndex: state.paletteActiveIndex,

@@ -35,6 +35,7 @@ import {
 } from './binding-service.js';
 import { CollectNowService } from './collect-now.js';
 import { templatePinOf, RepinError } from './repin.js';
+import { parsePackageReleaseRef } from './model.js';
 import { BindingCandidateError } from '../bindings/compile.js';
 import { BindingPreflightError } from '../bindings/preflight.js';
 import { TemplateResolutionError } from '../bindings/resolve.js';
@@ -70,10 +71,19 @@ const versionParams = { type: 'object', additionalProperties: false, required: [
   properties: { templateId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$' },
     version: { type: 'string', pattern: '^[0-9]+$' } } };
 
+const stripPropertyNames = (node: unknown): void => {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) { for (const item of node) stripPropertyNames(item); return; }
+  const record = node as Record<string, unknown>;
+  delete record.propertyNames;
+  for (const value of Object.values(record)) stripPropertyNames(value);
+};
 const bodyOf = (schema: z.ZodType): Record<string, unknown> => {
   const document = z.toJSONSchema(schema, { unrepresentable: 'throw' }) as Record<string, unknown>;
-  // Fastify's validator only needs the shape; the dialect marker is not a keyword there.
+  // Fastify's validator/serializer only needs the shape; strip $schema and propertyNames
+  // which fast-json-stringify rejects in strict mode.
   const { $schema: _dialect, ...body } = document;
+  stripPropertyNames(body);
   return body;
 };
 
@@ -135,6 +145,7 @@ export async function registerMetricTemplateRoutes(
   app.route({ method: 'GET', url: '/api/metrics/templates', preHandler: [verifyToken],
     schema: { querystring: { type: 'object', additionalProperties: false, properties: {
       query: { type: 'string', maxLength: 128 }, status: { type: 'string', enum: ['draft', 'active', 'deprecated', 'archived'] },
+      resource_type: { type: 'string', enum: ['instance', 'server', 'network_device'] },
       cursor: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$' },
       limit: { type: 'integer', minimum: 1, maximum: 50 } } },
     response: { 200: json('TemplateCatalog'), ...refusals([400, 401, 403, 500, 503]) } },
@@ -146,23 +157,97 @@ export async function registerMetricTemplateRoutes(
     const pool = productionPool();
     if (!pool) return reply.code(503).send({ error: 'TEMPLATE_BINDING_STORE_UNAVAILABLE' });
     const params = (request.query ?? {}) as { query?: string; status?: 'draft' | 'active' | 'deprecated' | 'archived';
+      resource_type?: 'instance' | 'server' | 'network_device';
       cursor?: string; limit?: number };
     try {
       const repository = poolTemplatePort(pool);
-      const page = await repository.listTemplates({
-        query: params.query?.trim() || undefined, status: params.status, cursor: params.cursor, limit: params.limit,
-      });
-      const templates = [];
-      for (const summary of page.items) {
-        const versions = await repository.listVersions(summary.template_id);
-        templates.push({
-          template_id: summary.template_id, name: summary.name, status: summary.status,
-          current_published_version: summary.current_published_version ?? null,
-          versions: versions.map(version => ({ version: version.version, content_hash: version.content_hash,
-            status: version.status })),
+      const requestedLimit = params.limit ?? 20;
+      const templates: Array<{
+        template_id: string;
+        name: string;
+        status: string;
+        current_published_version: number | null;
+        resource_types: Array<'instance' | 'server' | 'network_device'>;
+        versions: Array<{ version: number; content_hash: string; status: string }>;
+      }> = [];
+      let scanCursor = params.cursor;
+      let exhausted = false;
+      while (templates.length <= requestedLimit && !exhausted) {
+        const page = await repository.listTemplates({
+          query: params.query?.trim() || undefined,
+          status: params.status,
+          cursor: scanCursor,
+          limit: params.resource_type ? 50 : Math.min(100, requestedLimit + 1),
         });
+        const ids = page.items.map(summary => summary.template_id);
+        const versionsByTemplate = new Map<string, Array<{ version: number; content_hash: string; status: string; package_composition: unknown }>>();
+        if (ids.length > 0) {
+          const [rows] = await pool.execute<Array<any>>(
+            `SELECT template_id, version, content_hash, status, package_composition
+               FROM metric_template_versions
+              WHERE template_id IN (${ids.map(() => '?').join(',')})
+              ORDER BY template_id ASC, version ASC`,
+            ids,
+          );
+          for (const row of rows) {
+            const tid = String(row.template_id);
+            const list = versionsByTemplate.get(tid) ?? [];
+            list.push({
+              version: Number(row.version),
+              content_hash: String(row.content_hash),
+              status: String(row.status),
+              package_composition: typeof row.package_composition === 'string'
+                ? JSON.parse(row.package_composition) : row.package_composition,
+            });
+            versionsByTemplate.set(tid, list);
+          }
+        }
+        for (const summary of page.items) {
+          const versions = versionsByTemplate.get(summary.template_id) ?? [];
+          const current = versions.find(v => v.version === summary.current_published_version) ?? versions.at(-1);
+          const composition = Array.isArray(current?.package_composition) ? current.package_composition : [];
+          const types = new Set<'instance' | 'server' | 'network_device'>();
+          for (const entry of composition) {
+            if (typeof entry?.release === 'string') {
+              try {
+                const release = registry.get(parsePackageReleaseRef(entry.release));
+                types.add(release.package.resource_type);
+              } catch { /* ignore unknown package */ }
+              continue;
+            }
+            const pkgId = typeof entry?.package?.id === 'string' ? entry.package.id : null;
+            const pkgVer = typeof entry?.package?.version === 'string' ? entry.package.version : null;
+            const pkgDigest = typeof entry?.package?.digest === 'string' ? entry.package.digest : null;
+            if (pkgId && pkgVer && pkgDigest) {
+              try {
+                const release = registry.get({ id: pkgId, version: pkgVer, digest: pkgDigest });
+                types.add(release.package.resource_type);
+              } catch { /* ignore unknown package */ }
+            }
+          }
+          const resourceTypes = [...types];
+          if (params.resource_type && !resourceTypes.includes(params.resource_type)) {
+            continue;
+          }
+          templates.push({
+            template_id: summary.template_id, name: summary.name, status: summary.status,
+            current_published_version: summary.current_published_version ?? null,
+            resource_types: resourceTypes,
+            versions: versions.map(version => ({ version: version.version, content_hash: version.content_hash,
+              status: version.status })),
+          });
+          if (templates.length > requestedLimit) break;
+        }
+        if (!page.next_cursor || templates.length > requestedLimit) {
+          exhausted = true;
+        } else {
+          scanCursor = page.next_cursor;
+        }
       }
-      return { templates, next_cursor: page.next_cursor };
+      const hasMore = templates.length > requestedLimit;
+      const bounded = hasMore ? templates.slice(0, requestedLimit) : templates;
+      const nextCursor = hasMore && bounded.length > 0 ? bounded[bounded.length - 1]!.template_id : null;
+      return { templates: bounded, next_cursor: nextCursor };
     } catch {
       return reply.code(500).send({ error: 'TEMPLATE_LIST_FAILED' });
     }

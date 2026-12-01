@@ -1,6 +1,6 @@
 import { actorContextService, type ActorContext } from '../auth/actor-context.js';
 import { canReadResource, canManageResource } from '../resources/resource-service.js';
-import { rule } from '../metrics/policy/model.js';
+import { PolicyError, rule } from '../metrics/policy/model.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolConnection } from 'mysql2/promise';
 import { dbConnection, encryptData, decryptData } from '../db-connection.js';
@@ -213,16 +213,224 @@ export class MysqlDeliveryStore implements DeliveryGate {
       await this.authorize(c,job,actor,true,true);return {success:true,job_id:jobId,state:'queued'};
     });
   }
-  async list(actor:ActorContext){
-    const [jobs]=await this.pool().execute<any[]>("SELECT id,job_type AS type,payload,state,attempts,last_error FROM workflow_jobs WHERE job_type='notification.deliver' ORDER BY created_at DESC LIMIT 200");
-    const result=[],refs=new Map<string,any>();
-    for(const j of jobs){j.payload=typeof j.payload==='string'?JSON.parse(j.payload):j.payload;
-      try{refs.set(j.id,await this.authorize(this.pool(),j,actor));const state=await this.inspect(j.id,actor);result.push({id:j.id,alert_id:j.payload.alertId,channel_id:j.payload.channelId,phase:j.payload.transition?.phase??'problem',job_state:j.state,attempts:j.attempts,error_code:j.last_error,...state});}
-      catch(e){if((e as any).code!=='DELIVERY_FORBIDDEN')throw e;}
+  private isUnrestrictedAdmin(actor: ActorContext): boolean {
+    return actor.permissions.includes('*') && !actor.resourceBoundary;
+  }
+
+  private parseJobPayload(raw: unknown): Record<string, unknown> | null {
+    try {
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
     }
-    const final=await actorContextService.revalidateActor(actor);
-    rule(final.permissions.includes('*')||final.permissions.includes('notification:view')||final.permissions.includes('admin:*'),'DELIVERY_FORBIDDEN',403);
-    return result.filter(r=>{const ref=refs.get(r.id);return ref?canReadResource(final,ref):final.permissions.includes('*')&&!final.resourceBoundary;});
+  }
+
+  private parsePositiveId(value: unknown): number | null {
+    const num = Number(value);
+    return Number.isSafeInteger(num) && num > 0 ? num : null;
+  }
+
+  private anomalyReason(error: unknown): 'DELIVERY_PAYLOAD_INVALID' | 'DELIVERY_SOURCE_MISSING' | null {
+    if (error instanceof Error && error.message === 'DELIVERY_PAYLOAD_INVALID') return 'DELIVERY_PAYLOAD_INVALID';
+    if (error instanceof PolicyError && error.code === 'DELIVERY_NOT_FOUND') return 'DELIVERY_SOURCE_MISSING';
+    return null;
+  }
+
+  async filterDeadLetters<T extends { id: string; type: string; payload: unknown; attempts: number; lastError: string | null; createdAt: Date | string }>(
+    jobs: T[],
+    actor: ActorContext,
+  ): Promise<Array<T & { payload: Record<string, unknown>; restricted?: boolean; restriction_reason?: string; replayable?: boolean }>> {
+    const initial = await actorContextService.revalidateActor(actor);
+    rule(initial.permissions.includes('*') || initial.permissions.includes('notification:view') || initial.permissions.includes('admin:*'), 'DELIVERY_FORBIDDEN', 403);
+    const refs = new Map<string, { type: 'instance' | 'server' | 'network_device'; id: number } | null>();
+    const visible: Array<T & { payload: Record<string, unknown>; restricted?: boolean; restriction_reason?: string; replayable?: boolean }> = [];
+
+    for (const j of jobs) {
+      const parsedPayload = this.parseJobPayload(j.payload);
+      if (parsedPayload === null) {
+        if (this.isUnrestrictedAdmin(initial)) {
+          refs.set(j.id, null);
+          visible.push({ ...j, payload: {}, restricted: true, restriction_reason: 'DELIVERY_PAYLOAD_INVALID', replayable: false });
+        }
+        continue;
+      }
+      try {
+        const ref = await this.authorize(this.pool(), { type: j.type, payload: parsedPayload }, actor);
+        if (await this.inspect(j.id, actor)) {
+          refs.set(j.id, ref);
+          visible.push({ ...j, payload: parsedPayload });
+        }
+      } catch (e) {
+        if (e instanceof PolicyError && e.status === 403) continue;
+        const reason = this.anomalyReason(e);
+        if (reason) {
+          const live = await actorContextService.revalidateActor(actor);
+          if (this.isUnrestrictedAdmin(live)) {
+            refs.set(j.id, null);
+            visible.push({ ...j, payload: parsedPayload, restricted: true, restriction_reason: reason, replayable: false });
+          }
+          continue;
+        }
+        throw e;
+      }
+    }
+
+    const final = await actorContextService.revalidateActor(actor);
+    rule(final.permissions.includes('*') || final.permissions.includes('notification:view') || final.permissions.includes('admin:*'), 'DELIVERY_FORBIDDEN', 403);
+    return visible.filter(job => {
+      const ref = refs.get(job.id);
+      return ref ? canReadResource(final, ref) : this.isUnrestrictedAdmin(final);
+    });
+  }
+
+  async list(actor: ActorContext, options?: { limit?: number; offset?: number }) {
+    const initial = await actorContextService.revalidateActor(actor);
+    rule(initial.permissions.includes('*') || initial.permissions.includes('notification:view') || initial.permissions.includes('admin:*'), 'DELIVERY_FORBIDDEN', 403);
+    const limit = Number.isSafeInteger(options?.limit) && (options?.limit ?? 0) > 0
+      ? Math.min(options!.limit!, 200)
+      : 200;
+    const offset = Number.isSafeInteger(options?.offset) && (options?.offset ?? 0) >= 0
+      ? options!.offset!
+      : 0;
+    const targetCount = offset + limit;
+    const batchSize = 200;
+    const maxBatches = 50;
+    const result: any[] = [];
+    const refs = new Map<string, any>();
+    let cursorCreatedAt: string | Date | null = null;
+    let cursorId: string | null = null;
+
+    for (let batch = 0; batch < maxBatches && result.length < targetCount; batch++) {
+      const [jobs] = cursorId === null
+        ? await this.pool().execute<any[]>(
+          "SELECT id,job_type AS type,payload,state,attempts,last_error,created_at FROM workflow_jobs WHERE job_type='notification.deliver' ORDER BY created_at DESC, id DESC LIMIT ?",
+          [batchSize],
+        )
+        : await this.pool().execute<any[]>(
+          "SELECT id,job_type AS type,payload,state,attempts,last_error,created_at FROM workflow_jobs WHERE job_type='notification.deliver' AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?",
+          [cursorCreatedAt, cursorCreatedAt, cursorId, batchSize],
+        );
+      if (!jobs.length) break;
+      for (const j of jobs) {
+        const parsedPayload = this.parseJobPayload(j.payload);
+        if (parsedPayload === null) {
+          if (this.isUnrestrictedAdmin(initial)) {
+            refs.set(j.id, null);
+            result.push({
+              id: j.id,
+              alert_id: null,
+              channel_id: null,
+              phase: 'problem',
+              job_state: j.state,
+              error_code: j.last_error ?? 'DELIVERY_PAYLOAD_INVALID',
+              delivery: null,
+              attempts: [],
+              decisions: [],
+              restricted: true,
+              restriction_reason: 'DELIVERY_PAYLOAD_INVALID',
+            });
+            if (result.length >= targetCount) break;
+          }
+          continue;
+        }
+        j.payload = parsedPayload;
+        try {
+          refs.set(j.id, await this.authorize(this.pool(), j, actor));
+          const state = await this.inspect(j.id, actor);
+          if (!state) continue;
+          result.push({
+            id: j.id,
+            alert_id: j.payload.alertId,
+            channel_id: j.payload.channelId,
+            phase: j.payload.transition?.phase ?? 'problem',
+            job_state: j.state,
+            attempts: j.attempts,
+            error_code: j.last_error,
+            ...state,
+          });
+          if (result.length >= targetCount) break;
+        } catch (e) {
+          if ((e as any)?.code === 'DELIVERY_FORBIDDEN') continue;
+          const reason = this.anomalyReason(e);
+          if (reason) {
+            const live = await actorContextService.revalidateActor(actor);
+            if (this.isUnrestrictedAdmin(live)) {
+              const rawPhase = j.payload?.transition && typeof j.payload.transition === 'object'
+                ? (j.payload.transition as Record<string, unknown>).phase
+                : undefined;
+              const phase = rawPhase === 'recovery' || rawPhase === 'escalation' ? rawPhase : 'problem';
+              refs.set(j.id, null);
+              result.push({
+                id: j.id,
+                alert_id: this.parsePositiveId(j.payload.alertId),
+                channel_id: this.parsePositiveId(j.payload.channelId),
+                phase,
+                job_state: j.state,
+                error_code: j.last_error ?? reason,
+                delivery: null,
+                attempts: [],
+                decisions: [],
+                restricted: true,
+                restriction_reason: reason,
+              });
+              if (result.length >= targetCount) break;
+            }
+            continue;
+          }
+          throw e;
+        }
+      }
+      if (jobs.length < batchSize) break;
+      const last = jobs[jobs.length - 1];
+      cursorCreatedAt = last.created_at;
+      cursorId = last.id;
+    }
+
+    const final = await actorContextService.revalidateActor(actor);
+    rule(final.permissions.includes('*') || final.permissions.includes('notification:view') || final.permissions.includes('admin:*'), 'DELIVERY_FORBIDDEN', 403);
+    const authorized = result.filter(r => {
+      const ref = refs.get(r.id);
+      return ref ? canReadResource(final, ref) : this.isUnrestrictedAdmin(final);
+    });
+    const paged = authorized.slice(offset, offset + limit);
+    if (paged.length) {
+      const alertIds = [...new Set(paged.map(r => Number(r.alert_id)).filter(n => Number.isSafeInteger(n) && n > 0))];
+      const channelIds = [...new Set(paged.map(r => Number(r.channel_id)).filter(n => Number.isSafeInteger(n) && n > 0))];
+      const alertTitles = new Map<number, string>();
+      const channelNames = new Map<number, string>();
+      if (alertIds.length) {
+        try {
+          const [alertRows] = await this.pool().execute<any[]>(
+            `SELECT id, title FROM alerts WHERE id IN (${alertIds.map(() => '?').join(', ')})`,
+            alertIds,
+          );
+          for (const row of alertRows) {
+            if (typeof row.title === 'string' && row.title.trim()) alertTitles.set(Number(row.id), row.title.trim());
+          }
+        } catch { /* Optional display label lookup */ }
+      }
+      if (channelIds.length) {
+        try {
+          const [channelRows] = await this.pool().execute<any[]>(
+            `SELECT id, name FROM notification_channels WHERE id IN (${channelIds.map(() => '?').join(', ')})`,
+            channelIds,
+          );
+          for (const row of channelRows) {
+            if (typeof row.name === 'string' && row.name.trim()) channelNames.set(Number(row.id), row.name.trim());
+          }
+        } catch { /* Optional display label lookup */ }
+      }
+      for (const row of paged) {
+        const title = alertTitles.get(Number(row.alert_id));
+        const channelName = channelNames.get(Number(row.channel_id));
+        if (title) row.alert_title = title;
+        if (channelName) row.channel_name = channelName;
+      }
+    }
+    return paged;
   }
 
   async inspect(jobId: string,actor?:ActorContext) {

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import type { ActorContext } from '../../auth/actor-context.js';
 import { hasPermission } from '../../auth/require-permission.js';
-import { TemplateTriggerPublishSchema, TriggerRuleVersionSchema, TRIGGER_LIMITS } from '../../contracts/metrics/triggers.js';
+import { TemplateTriggerDeleteSchema, TemplateTriggerPublishSchema, TriggerRuleVersionSchema, TRIGGER_LIMITS } from '../../contracts/metrics/triggers.js';
 import { metricKey } from '../policy/model.js';
 import { TemplateDraftAggregateSchema } from '../../contracts/metrics/templates.js';
 import { MySqlTemplateRepository } from '../templates/mysql-repository.js';
@@ -49,7 +49,6 @@ export class TriggerPublicationService {
       const repository = new MySqlTemplateRepository(connectionTemplatePool(c));
       const template = await repository.getTemplate(templateId);
       rule(template, 'TEMPLATE_NOT_FOUND', 404);
-      rule(template.created_by !== null, 'TRIGGER_FORBIDDEN', 403);
       rule(template.current_published_version === input.expected_version, 'TEMPLATE_REVISION_CONFLICT', 409);
       const current = await repository.getVersion(templateId, input.expected_version);
       rule(
@@ -175,6 +174,142 @@ export class TriggerPublicationService {
         version: publication.version,
         content_hash: publication.content_hash,
         rule: publishedRule,
+      };
+    } catch (error) {
+      if (!reusable && !commitUnknown) {
+        try {
+          await c.rollback();
+          reusable = true;
+        } catch {
+          /* discard */
+        }
+      }
+      throw error;
+    } finally {
+      if (reusable) c.release();
+      else c.destroy();
+    }
+  }
+
+  async remove(actor: ActorContext, templateId: string, raw: unknown) {
+    const input = TemplateTriggerDeleteSchema.parse(raw);
+    const c = await this.pool.getConnection();
+    let reusable = false,
+      commitUnknown = false;
+    try {
+      await c.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+      await c.beginTransaction();
+      const check = async (locking = true) => {
+        const live = await this.reload(actor, c, locking);
+        rule(hasPermission(new Set(live.permissions), 'metric:manage'), 'TRIGGER_FORBIDDEN', 403);
+        return live;
+      };
+      await check(false);
+      await c.execute('SELECT template_id FROM monitoring_templates WHERE template_id = ? FOR UPDATE', [
+        templateId,
+      ]);
+      const live = await check();
+      const repository = new MySqlTemplateRepository(connectionTemplatePool(c));
+      const template = await repository.getTemplate(templateId);
+      rule(template, 'TEMPLATE_NOT_FOUND', 404);
+      rule(template.current_published_version === input.expected_version, 'TEMPLATE_REVISION_CONFLICT', 409);
+      const current = await repository.getVersion(templateId, input.expected_version);
+      rule(
+        current && current.content_hash === input.expected_content_hash && current.status === 'published',
+        'TEMPLATE_REVISION_CONFLICT',
+        409,
+      );
+      const draft = await repository.getDraft(templateId);
+      rule(draft, 'TEMPLATE_NOT_FOUND', 404);
+      const { package_composition: _composition, ...aggregate } = current.aggregate;
+      const inherited = draft.aggregate.base ? await inheritTemplate(repository, templateId, draft.aggregate) : null;
+      const effective = inherited?.aggregate ?? draft.aggregate;
+      rule(stable({ ...effective, ...discoveryPublication(effective), ...(inherited ? { inheritance: inherited.origins } : {}) })
+        === stable(aggregate), 'TEMPLATE_DRAFT_CONFLICT', 409);
+      const existsInDraft = draft.aggregate.triggers.some(ref => ref.rule_id === input.rule_id);
+      if (!existsInDraft) {
+        const existsInherited = aggregate.triggers.some(ref => ref.rule_id === input.rule_id);
+        rule(false, existsInherited ? 'TRIGGER_INHERITED_IMMUTABLE' : 'TRIGGER_RULE_NOT_FOUND', 422);
+      }
+      const next = TemplateDraftAggregateSchema.parse({
+        ...draft.aggregate,
+        triggers: draft.aggregate.triggers.filter(ref => ref.rule_id !== input.rule_id),
+      });
+      const nextInherited = next.base ? await inheritTemplate(repository, templateId, next) : null;
+      const nextEffectiveTriggers = nextInherited?.aggregate.triggers ?? next.triggers;
+      const restoredInherited = nextEffectiveTriggers.find(ref => ref.rule_id === input.rule_id) ?? null;
+
+      if (!restoredInherited) {
+        const catalog = mysqlTriggerCatalog(c);
+        for (const ref of aggregate.triggers.filter(ref => ref.rule_id !== input.rule_id)) {
+          const existing = await catalog.getVersion(ref.rule_id, ref.version);
+          if (existing?.dependencies?.includes(input.rule_id)) {
+            rule(false, 'TRIGGER_DEPENDENCY_IN_USE', 422);
+          }
+        }
+        // Check cross-resource alert dependencies referencing this rule before deleting.
+        const [depRows] = await c.execute<RowDataPacket[]>(
+          'SELECT id, payload AS dep_payload FROM alert_dependencies FOR SHARE',
+        );
+        for (const row of depRows) {
+          const dep = typeof row.dep_payload === 'string' ? JSON.parse(row.dep_payload) : row.dep_payload;
+          if (!dep || dep.disabled) continue;
+          if (dep.upstream?.rule_id === input.rule_id || dep.downstream?.rule_id === input.rule_id) {
+            rule(false, 'TRIGGER_DEPENDENCY_IN_USE', 422);
+          }
+        }
+        // Block deletion while open episodes exist so rules with manual-close disabled
+        // cannot strand unrecoverable alerts or permanently suppress downstream rules.
+        const [openEpisodes] = await c.execute<RowDataPacket[]>(
+          `SELECT episode_id, payload AS episode_payload FROM metric_trigger_episodes
+           WHERE JSON_UNQUOTE(JSON_EXTRACT(payload, '$.rule_id')) = ?
+             AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.state')) = 'open'
+           LIMIT 1 FOR SHARE`,
+          [input.rule_id],
+        );
+        const hasOpenEpisode = openEpisodes.some(row => {
+          const ep = typeof row.episode_payload === 'string' ? JSON.parse(row.episode_payload) : row.episode_payload;
+          return ep?.state === 'open' && ep?.rule_id === input.rule_id;
+        });
+        rule(!hasOpenEpisode, 'TRIGGER_OPEN_EPISODES_EXIST', 409);
+      }
+
+      const service = new MetricTemplateService(repository, this.registry);
+      const updated = await service.updateDraft(live, templateId, {
+        expected_draft_revision: draft.revision,
+        aggregate: next,
+      });
+      const publication = await service.publish(live, templateId, {
+        expected_draft_revision: updated.revision,
+        expected_revision: template.revision,
+      });
+      await check();
+      await c.execute('INSERT INTO metric_policy_audit(target,payload) VALUES(?,?)', [
+        `template:${templateId}`,
+        JSON.stringify({
+          action: restoredInherited ? 'trigger_override_removed' : 'trigger_deleted',
+          actor_id: actor.userId,
+          rule_id: input.rule_id,
+          ...(restoredInherited ? { restored_rule_version: restoredInherited.version } : {}),
+          template_version: publication.version,
+          request_id: actor.requestId,
+        }),
+      ]);
+      await check();
+      try {
+        await c.commit();
+        reusable = true;
+      } catch {
+        commitUnknown = true;
+        throw new Error('TRIGGER_PUBLICATION_OUTCOME_UNKNOWN');
+      }
+      return {
+        template_id: templateId,
+        version: publication.version,
+        content_hash: publication.content_hash,
+        deleted_rule_id: input.rule_id,
+        outcome: restoredInherited ? ('restored_inherited' as const) : ('deleted' as const),
+        ...(restoredInherited ? { restored_rule: restoredInherited } : {}),
       };
     } catch (error) {
       if (!reusable && !commitUnknown) {

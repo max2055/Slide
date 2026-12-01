@@ -8,7 +8,15 @@ export function registerDeliveryRoutes(app: FastifyInstance, auth: {
   requirePermission: (permission: string) => preHandlerHookHandler;
 }, store: MysqlDeliveryStore = deliveryStore) {
   app.get('/api/notification/deliveries',{preHandler:[auth.verifyToken,auth.requirePermission('notification:view')]},async(req,reply)=>{
-    reply.header('Cache-Control','private, no-store');try{return await store.list((req as any).user);}catch(e){return reply.code(e instanceof PolicyError?e.status:e instanceof ActorAuthenticationError?401:503).send({error:e instanceof PolicyError?e.code:'DELIVERY_QUERY_UNAVAILABLE'});}
+    reply.header('Cache-Control','private, no-store');
+    const q = (req.query ?? {}) as { limit?: string; offset?: string };
+    const limit = q.limit !== undefined ? Number(q.limit) : undefined;
+    const offset = q.offset !== undefined ? Number(q.offset) : undefined;
+    if ((limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0))
+      || (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0))) {
+      return reply.code(400).send({ error: 'DELIVERY_QUERY_INVALID' });
+    }
+    try{return await store.list((req as any).user, limit !== undefined || offset !== undefined ? { limit, offset } : undefined);}catch(e){return reply.code(e instanceof PolicyError?e.status:e instanceof ActorAuthenticationError?401:503).send({error:e instanceof PolicyError?e.code:'DELIVERY_QUERY_UNAVAILABLE'});}
   });
   app.post('/api/notification/jobs/:id/replay',{preHandler:[auth.verifyToken,auth.requirePermission('notification:manage')]},async(req:any,reply)=>{
     const body=req.body;

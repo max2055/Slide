@@ -19,12 +19,6 @@ test('qualification Cron browser tracks a real persisted run through refresh', a
       script_id: scriptId, target_instance_id: null, cron_expr: '0 0 1 1 *', enabled: false,
     } });
     expect(job.status()).toBe(201); jobId = (await job.json()).id;
-    await page.addInitScript(value => localStorage.setItem('token', value), token);
-    // Only the host HTML is a fixture. Every API request hits the real service.
-    await page.route('**/cron-live-fixture', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><body>
-      <cron-jobs-settings></cron-jobs-settings>
-      <script type="module">import '/src/app/styles.css'; import '/src/app/ui/views/cron-jobs-settings.ts';</script>
-      </body></html>` }));
     const posts: string[] = [];
     const polled: string[] = [];
     page.on('request', request => {
@@ -32,7 +26,10 @@ test('qualification Cron browser tracks a real persisted run through refresh', a
       if (path === `/api/cron/jobs/${jobId}/run`) posts.push(path);
       if (path.includes(`/api/cron/jobs/${jobId}/runs/`)) polled.push(path);
     });
-    await page.goto('/cron-live-fixture');
+    await page.goto('/cron-jobs');
+    await page.locator('.login-gate input[autocomplete="username"]').fill('admin');
+    await page.locator('.login-gate input[autocomplete="current-password"]').fill(process.env.QUALIFICATION_ADMIN_PASSWORD!);
+    await page.locator('.login-gate__connect').click();
     const row = page.locator('.table-row').filter({ hasText: 'W14 real Cron run' });
     await expect(row).toBeVisible();
     const acceptance = page.waitForResponse(response => response.url().endsWith(`/api/cron/jobs/${jobId}/run`) && response.request().method() === 'POST');

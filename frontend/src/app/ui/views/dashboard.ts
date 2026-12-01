@@ -12,7 +12,7 @@ import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
 import { permissionMatches } from '../settings-navigation.js';
 import { listTabs } from '../components/resource-detail-context.js';
 import { dashboardStyles } from './dashboard-styles.js';
-import { collectionRisk, compareRisk, freshness, isRisk, latestMetric, metricConfig, resourceKey, resourceTypes, runState, scopedItems, summarize, usableMetric, type Overview, type OverviewItem, type Ref, type ResourceType, type RunState, type Scope } from './dashboard-model.js';
+import { collectionRisk, compareRisk, freshness, healthBadgeInfo, isRisk, latestMetric, metricConfig, resourceKey, resourceTypes, runState, scopedItems, summarize, usableMetric, type Overview, type OverviewItem, type Ref, type ResourceType, type RunState, type Scope } from './dashboard-model.js';
 import '../components/app-card.js';
 import '../components/app-badge.js';
 import '../components/app-data-table.js';
@@ -20,7 +20,6 @@ import '../components/app-empty-state.js';
 import '../components/app-form-field.js';
 import '../../../components/stat-card.js';
 const o = (key: string) => t(`operationsOverview.${key}`);
-const stateVariant = { normal: 'ok', abnormal: 'warn', unavailable: 'danger', unknown: 'muted' };
 type DetailFilter = '' | RunState | 'alerts' | 'collection' | 'fresh' | 'risk' | 'attention';
 interface Capacity { current_total_gb: number | null; trend: Array<{ time: string; total_size_gb: number | null; instance_count?: number; observed_at?: string }> }
 
@@ -38,6 +37,7 @@ export class DashboardPage extends LitElement {
   @state() private selectedRisk = '';
   @state() private loading = false;
   @state() private error = '';
+  @state() private retainedSnapshotAt: string | null = null;
   @state() private permissions = new Set<string>();
   @state() private selectedMetric = '';
   @state() private selectedInstanceId: number | null = null;
@@ -95,8 +95,9 @@ export class DashboardPage extends LitElement {
     this.resourceScope = ['all', ...resourceTypes].includes(scope) ? scope as Scope : 'all';
     this.search = (params.get('q') ?? '').slice(0, 200);
     this.engine = this.resourceScope === 'instance' ? (params.get('engine') ?? '').slice(0, 64) : '';
-    const filter = params.get('state') ?? '';
-    this.detailFilter = ['', 'normal', 'abnormal', 'unavailable', 'unknown', 'alerts', 'collection', 'fresh', 'risk', 'attention'].includes(filter) ? filter as DetailFilter : '';
+    const rawFilter = params.get('state') ?? '';
+    const filter = rawFilter === 'abnormal' || rawFilter === 'unavailable' ? 'attention' : rawFilter;
+    this.detailFilter = ['', 'normal', 'warning', 'critical', 'unknown', 'alerts', 'collection', 'fresh', 'risk', 'attention'].includes(filter) ? filter as DetailFilter : '';
     const detailType = params.get('detailType');
     this.detailType = resourceTypes.includes(detailType as ResourceType) ? detailType as ResourceType : '';
     const page = Number(params.get('page'));
@@ -119,28 +120,44 @@ export class DashboardPage extends LitElement {
   }
   private async loadDashboardData() {
     const version = ++this.overviewVersion;
+    const previousOverview = this.resourceOverview;
     this.loading = true; this.error = '';
     try {
       const response = await authFetch('/api/resources/overview');
-      if (!response.ok) { if (response.status === 403 && version === this.overviewVersion) this.resourceOverview = null; throw new Error(response.status === 403 ? o('permission') : `${o('unavailableData')} (${response.status})`); }
+      if (!response.ok) {
+        if (response.status === 403 && version === this.overviewVersion) {
+          this.resourceOverview = null;
+          this.retainedSnapshotAt = null;
+        }
+        throw new Error(response.status === 403 ? o('permission') : `${o('unavailableData')} (${response.status})`);
+      }
       const data = await response.json();
       if (!Array.isArray(data.items)) throw new Error(o('unavailableData'));
       if (version !== this.overviewVersion) return;
       for (const item of data.items as OverviewItem[]) {
-        const previous = this.resourceOverview?.items.find(old => resourceKey(old.resource) === resourceKey(item.resource));
+        const previous = previousOverview?.items.find(old => resourceKey(old.resource) === resourceKey(item.resource));
         if (item.gaps.includes('ALERTS_UNAVAILABLE') && previous) {
           item.unresolvedAlerts = previous.unresolvedAlerts; item.alertIds = previous.alertIds; item.alertSeverity = previous.alertSeverity; item.alertsObservedAt = previous.alertsObservedAt;
         } else if (!item.gaps.includes('ALERTS_UNAVAILABLE')) item.alertsObservedAt = data.collectedAt;
       }
       const unavailable = data.unavailableTypes ?? [];
       if (unavailable.length) {
-        data.items = [...data.items, ...(this.resourceOverview?.items ?? []).filter(item => unavailable.includes(item.resource.type))];
+        const retainedItems = (previousOverview?.items ?? []).filter(item => unavailable.includes(item.resource.type));
+        data.items = [...data.items, ...retainedItems];
+        this.retainedSnapshotAt = retainedItems.length > 0 ? (previousOverview?.collectedAt ?? null) : null;
         this.error = `${unavailable.map((type: string) => o(type)).join(' / ')}: ${o('unavailableData')}`;
+      } else {
+        this.retainedSnapshotAt = null;
       }
       this.resourceOverview = data;
       this.normalizeSelection();
       await this.loadTrend();
-    } catch (error) { if (version === this.overviewVersion) this.error = error instanceof Error ? error.message : o('failure'); }
+    } catch (error) {
+      if (version === this.overviewVersion) {
+        this.error = error instanceof Error ? error.message : o('failure');
+        this.retainedSnapshotAt = this.resourceOverview ? (this.resourceOverview.collectedAt ?? null) : null;
+      }
+    }
     finally { if (version === this.overviewVersion) this.loading = false; }
   }
   private normalizeSelection() {
@@ -176,6 +193,18 @@ export class DashboardPage extends LitElement {
     if (stamp > Date.now()) return o('timeInvalid');
     return new Date(stamp).toLocaleString();
   }
+  private alertEventsHref(ref: Ref) {
+    const until = new Date();
+    const from = new Date(+until - 24 * 3600_000);
+    const params = new URLSearchParams({
+      view: 'aggregate',
+      resource: `${ref.type}:${ref.id}`,
+      from: from.toISOString(),
+      to: until.toISOString(),
+      returnTo: '/dashboard' + location.search,
+    });
+    return `/events?${params}`;
+  }
   private detailHref(ref: Ref, diagnosis = false) {
     if(diagnosis) {
       const until=new Date(),from=new Date(+until-30*60000);
@@ -202,52 +231,172 @@ export class DashboardPage extends LitElement {
       }));
     } catch { /* Storage is optional. */ }
   }
-  private renderActions(item: OverviewItem) {
-    return html`<div class="actions resource-actions"><a class="btn-ghost" href=${this.detailHref(item.resource, true)} @click=${() => this.savePosition()}>${o('evidence')}</a><details class="more-actions"><summary aria-label=${`${this.label(item)} · ${o('actions')}`}>${o('actions')}</summary><div class="actions"><a class="btn-ghost" href=${this.detailHref(item.resource)} @click=${() => this.savePosition()}>${o('viewResource')}</a>${permissionMatches(this.permissions, 'ai:manage') ? html`<a class="btn-ghost" href=${this.detailHref(item.resource, true)} @click=${() => this.savePosition()}>${o('diagnose')}</a>` : html`<button class="btn-ghost" .disabled=${true} title=${o('noAi')}>${o('diagnose')}</button>`}</div></details></div>`;
+  private evidenceHref(item: OverviewItem): string {
+    if (item.unresolvedAlerts > 0) {
+      const numericAlertIds = (item.alertIds ?? [])
+        .map(id => String(id).trim())
+        .filter(id => /^[1-9]\d*$/.test(id));
+      if (item.unresolvedAlerts === 1 && numericAlertIds.length > 0) {
+        const params = new URLSearchParams({
+          alertId: numericAlertIds[0],
+          returnTo: '/dashboard' + location.search,
+        });
+        return `/alerts?${params}`;
+      }
+      return this.alertEventsHref(item.resource);
+    }
+    return this.detailHref(item.resource);
   }
-  private renderState(item: OverviewItem) { const state = runState(item); return html`<app-badge variant=${stateVariant[state]} title=${`${o('previous')}: ${item.status}`}>${o(state === 'unavailable' && item.resource.type === 'network_device' ? 'unreachable' : state)}</app-badge>`; }
+  private diagnosisHref(item: OverviewItem): string {
+    const until = new Date();
+    // Cover longer-running unresolved alerts (up to 24h) instead of a fixed 30m window.
+    const windowMs = item.unresolvedAlerts > 0 ? 24 * 3600_000 : 30 * 60000;
+    const from = new Date(+until - windowMs);
+    return investigationEntryHref({
+      schemaVersion: 1,
+      resourceRefs: [{ type: item.resource.type, id: item.resource.id, role: 'primary' }],
+      from: from.toISOString(),
+      to: until.toISOString(),
+      sourceEventIds: [],
+      returnTo: '/dashboard' + location.search,
+    });
+  }
+  private renderActions(item: OverviewItem) {
+    return html`<div class="actions resource-actions"><a class="btn-ghost" href=${this.evidenceHref(item)} @click=${() => this.savePosition()}>${o('evidence')}</a><details class="more-actions"><summary aria-label=${`${this.label(item)} · ${o('actions')}`}>${o('actions')}</summary><div class="actions"><a class="btn-ghost" href=${this.detailHref(item.resource)} @click=${() => this.savePosition()}>${o('viewResource')}</a>${permissionMatches(this.permissions, 'ai:manage') ? html`<a class="btn-ghost" href=${this.diagnosisHref(item)} @click=${() => this.savePosition()}>${o('diagnose')}</a>` : html`<button class="btn-ghost" .disabled=${true} title=${o('noAi')}>${o('diagnose')}</button>`}</div></details></div>`;
+  }
+  private renderState(item: OverviewItem) { const info = healthBadgeInfo(item, Date.now(), false); return html`<app-badge variant=${info.variant} title=${info.reason}>${info.label}</app-badge>`; }
   private renderFreshness(item: OverviewItem) { const value = freshness(item); return html`<app-badge variant=${value === 'fresh' ? 'ok' : value === 'stale' ? 'warn' : 'muted'}>${o(value)}</app-badge>`; }
   private alertCount(item: OverviewItem) { return item.gaps.includes('ALERTS_UNAVAILABLE') ? `${o('unavailableData')}${item.alertsObservedAt ? ` (${o('retained')}: ${item.unresolvedAlerts} · ${this.time(item.alertsObservedAt)})` : ''}` : `${item.alertsTruncated ? o('atLeast') + ' ' : ''}${item.unresolvedAlerts}`; }
   private renderKpis(items: OverviewItem[]) {
     const s = summarize(items); const totalIncomplete = this.resourceOverview?.truncated || this.resourceOverview?.unavailableTypes?.some(type => this.resourceScope === 'all' || type === this.resourceScope);
     const cards = [
       { label: o(this.resourceScope === 'all' ? 'resources' : this.resourceScope === 'instance' ? 'instances' : this.resourceScope), value: `${totalIncomplete ? o('atLeast') + ' ' : ''}${s.total}`, hint: o('dedup'), filter: '' },
-      { label: o(this.resourceScope === 'server' ? 'unavailableServers' : this.resourceScope === 'network_device' ? 'unreachableDevices' : this.resourceScope === 'instance' ? 'abnormalInstances' : 'abnormalResources'), value: `${totalIncomplete || s.alertsUnavailable ? o('atLeast') + ' ' : ''}${['server', 'network_device'].includes(this.resourceScope) ? s.unavailable : s.abnormal}`, hint: o('dedup'), filter: ['server', 'network_device'].includes(this.resourceScope) ? 'unavailable' : 'attention' },
+      { label: o(this.resourceScope === 'server' ? 'alertingServers' : this.resourceScope === 'network_device' ? 'alertingDevices' : this.resourceScope === 'instance' ? 'alertingInstances' : 'alertingResources'), value: `${totalIncomplete || s.alertsUnavailable ? o('atLeast') + ' ' : ''}${s.abnormal}`, hint: o('dedup'), filter: 'attention' },
       { label: o('alerts'), value: s.alertsUnavailable ? '—' : `${s.alertsIncomplete || totalIncomplete ? o('atLeast') + ' ' : ''}${s.alerts}`, hint: o(s.alertsUnavailable ? 'alertUnavailable' : 'acknowledged'), filter: 'alerts' },
       { label: o(this.resourceScope === 'all' ? 'collectionRisk' : 'coverage'), value: this.resourceScope === 'all' ? `${totalIncomplete ? o('atLeast') + ' ' : ''}${s.collection}` : !s.total || totalIncomplete ? '—' : `${Math.round(s.fresh / s.total * 100)}%`, hint: `${o('freshCoverage')} ${s.fresh}/${s.total}`, filter: this.resourceScope === 'all' ? 'collection' : 'fresh' },
     ];
-    const variants = [undefined, (['server', 'network_device'].includes(this.resourceScope) ? s.unavailable : s.abnormal) > 0 ? s.unavailable > 0 ? 'danger' : 'warn' : undefined, !s.alertsUnavailable && s.alerts > 0 ? 'warn' : undefined, s.collection > 0 && (this.resourceScope === 'all' || !totalIncomplete) ? 'warn' : undefined];
+    const variants: Array<'ok' | 'warn' | 'danger' | 'info' | undefined> = [
+      'info',
+      s.abnormal > 0
+        ? (s.critical > 0 ? 'danger' : 'warn')
+        : (!totalIncomplete && !s.alertsUnavailable ? 'ok' : undefined),
+      s.alertsUnavailable ? undefined : (s.alerts > 0 ? 'warn' : (!totalIncomplete && !s.alertsIncomplete ? 'ok' : undefined)),
+      s.collection > 0 && (this.resourceScope === 'all' || !totalIncomplete)
+        ? 'warn'
+        : (!totalIncomplete && s.total > 0 ? 'ok' : undefined),
+    ];
     return html`<div class="dashboard__stat-cards">${cards.map((card, index) => html`<stat-card .variant=${variants[index]} aria-pressed=${String(this.detailFilter === card.filter && !this.detailType)} tabindex="0" role="button" aria-label=${`${card.label} ${card.value}`} .label=${card.label} .value=${card.value} .hint=${card.hint} @click=${() => this.selectDetail(card.filter as DetailFilter)} @keydown=${(event: KeyboardEvent) => { if (['Enter', ' '].includes(event.key)) { event.preventDefault(); this.selectDetail(card.filter as DetailFilter); } }}></stat-card>`)}</div>`;
+  }
+  private resourceTag(item: OverviewItem): string {
+    const dbType = typeof item.attributes?.dbType === 'string' && item.attributes.dbType ? item.attributes.dbType.toUpperCase() : '';
+    if (dbType) return dbType;
+    const osType = typeof item.attributes?.osType === 'string' && item.attributes.osType ? item.attributes.osType : '';
+    if (osType) return osType;
+    return o(item.resource.type);
+  }
+  private partialCoverageNote(items: OverviewItem[]): string {
+    const unavailableInScope = (this.resourceOverview?.unavailableTypes ?? []).filter(type => this.resourceScope === 'all' || type === this.resourceScope);
+    const truncated = Boolean(this.resourceOverview?.truncated);
+    if (!unavailableInScope.length && !truncated) return '';
+    const unitFor = (type: ResourceType) => (type === 'instance' ? '个' : '台');
+    const readParts = resourceTypes
+      .filter(type => this.resourceScope === 'all' || type === this.resourceScope)
+      .filter(type => !unavailableInScope.includes(type))
+      .map(type => {
+        const count = items.filter(item => item.resource.type === type).length;
+        return count > 0 ? `${count} ${unitFor(type)}${o(type)}` : '';
+      })
+      .filter(Boolean);
+    const unknownParts = unavailableInScope.map(type => `${o(type)}状态未知`);
+    if (truncated) unknownParts.push('样本未完整覆盖');
+    const segments: string[] = [];
+    if (readParts.length) segments.push(`已读取 ${readParts.join('、')}`);
+    if (unknownParts.length) segments.push(unknownParts.join('、'));
+    return segments.join('，');
   }
   private renderRiskQueue(items: OverviewItem[]) {
     const risks = items.filter(isRisk).sort(compareRisk);
-    return html`<app-card class="risk-panel"><div slot="header" class="toolbar"><h2>${o('riskQueue')} · ${risks.length}</h2><button class="btn-ghost" @click=${() => { this.selectDetail('risk'); this.renderRoot.querySelector('#resource-details')?.scrollIntoView({ block: 'start' }); }}>${o('allRisks')}</button></div>
-      ${risks.length > 5 ? html`<p class="queue-hint metadata">${o('riskPreview').replace('{shown}', '5').replace('{total}', String(risks.length))}</p>` : nothing}${risks.slice(0, 5).map(item => html`<article class=${`risk-row${this.selectedRisk === resourceKey(item.resource) ? ' selected' : ''}`} data-resource=${resourceKey(item.resource)}>
-        <div class="risk-content"><div class="risk-identity"><span aria-hidden="true">${this.icon(item.resource.type)}</span><a class="resource-name" href=${this.detailHref(item.resource)} @click=${() => this.savePosition()}>${this.label(item)}</a>${this.renderState(item)}</div>
-          <div class="risk-reasons metadata">${freshness(item) !== 'fresh' ? this.renderFreshness(item) : collectionRisk(item) ? html`<span>${o('qualityGap')}</span>` : nothing}${item.unresolvedAlerts || item.gaps.includes('ALERTS_UNAVAILABLE') ? html`<span>${o('alerts')}: ${this.alertCount(item)}</span>` : nothing}
-            <details class="risk-observation"><summary aria-label=${`${this.label(item)} · ${o('dataNotes')}`}>${o('dataNotes')}</summary><div class="metadata"><time title=${item.observedAt ?? ''}>${o('observed')}: ${this.time(item.observedAt)}</time><button class="btn-ghost relation-select" aria-pressed=${String(this.selectedRisk === resourceKey(item.resource))} aria-controls="risk-relations" @click=${() => { this.selectedRisk = this.selectedRisk === resourceKey(item.resource) ? '' : resourceKey(item.resource); this.saveUrl(); }}>${o('relations')} ${item.gaps.includes('RELATIONS_UNAVAILABLE') ? '—' : item.impactScope.length}</button></div></details>
-          </div></div>
-        <a class="btn-ghost risk-next" href=${this.detailHref(item.resource, true)} @click=${() => this.savePosition()}>${o('evidence')}<span aria-hidden="true">${icons['arrow-right']}</span></a>
-        </article>`)}
-      ${!risks.length ? html`<app-empty-state title=${o(items.some(item => runState(item) === 'unknown') ? 'unknownHealth' : 'noRisks')} description=${`${o('freshCoverage')} ${summarize(items).fresh}/${items.length}`}></app-empty-state>` : nothing}
+    const coverageNote = this.partialCoverageNote(items);
+    const emptyTitle = coverageNote
+      ? '已读取范围未发现异常（部分资源状态未知）'
+      : o(items.some(item => runState(item) === 'unknown') ? 'unknownHealth' : 'noRisks');
+    const emptyDescription = coverageNote
+      ? `${coverageNote} · ${o('freshCoverage')} ${summarize(items).fresh}/${items.length}`
+      : `${o('freshCoverage')} ${summarize(items).fresh}/${items.length}`;
+    return html`<app-card class="risk-panel">
+      <div slot="header" class="toolbar">
+        <div>
+          <h2>${o('riskQueue')} · ${risks.length}</h2>
+          <div class="card-subtitle">按影响面与告警级别自动排序，可直接查看证据或进入调查</div>
+        </div>
+        <button class="btn-ghost" @click=${() => { this.selectDetail('risk'); this.renderRoot.querySelector('#resource-details')?.scrollIntoView({ block: 'start' }); }}>${o('allRisks')} →</button>
+      </div>
+      ${risks.length > 5 ? html`<p class="queue-hint">${o('riskPreview').replace('{shown}', '5').replace('{total}', String(risks.length))}</p>` : nothing}
+      ${risks.slice(0, 5).map(item => {
+        const fresh = freshness(item);
+        const freshNote = fresh === 'stale' ? '观测已过期' : fresh === 'missing' ? '暂无最新观测' : fresh === 'failed' ? '观测读取失败' : collectionRisk(item) ? o('qualityGap') : '';
+        return html`<article class=${`risk-row${this.selectedRisk === resourceKey(item.resource) ? ' selected' : ''}`} data-resource=${resourceKey(item.resource)}>
+          <div class="risk-content">
+            <div class="risk-identity">
+              <a class="resource-name" href=${this.detailHref(item.resource)} @click=${() => this.savePosition()}>${this.label(item)}</a>
+              ${this.renderState(item)}
+              <app-badge variant="muted">${this.resourceTag(item)}</app-badge>
+            </div>
+            <div class="risk-reasons">
+              ${item.unresolvedAlerts || item.gaps.includes('ALERTS_UNAVAILABLE') ? html`<span>${o('alerts')} ${this.alertCount(item)}</span>` : nothing}
+              ${freshNote ? html`<span>${freshNote}</span>` : nothing}
+              ${item.observedAt ? html`<time title=${item.observedAt}>更新于 ${this.time(item.observedAt)}</time>` : nothing}
+              <button class="risk-meta-btn relation-select" aria-pressed=${String(this.selectedRisk === resourceKey(item.resource))} aria-controls="risk-relations" @click=${() => { this.selectedRisk = this.selectedRisk === resourceKey(item.resource) ? '' : resourceKey(item.resource); this.saveUrl(); }}>${o('relations')} ${item.gaps.includes('RELATIONS_UNAVAILABLE') ? '—' : item.impactScope.length}</button>
+            </div>
+          </div>
+          <a class="risk-next" href=${this.evidenceHref(item)} @click=${() => this.savePosition()}>${o('evidence')}</a>
+        </article>`;
+      })}
+      ${!risks.length ? html`<app-empty-state title=${emptyTitle} description=${emptyDescription}></app-empty-state>` : nothing}
     </app-card>`;
   }
   private renderHealth(items: OverviewItem[]) {
     const s = summarize(items);
-    return html`<app-card class="status-panel"><h2 slot="header">${o('health')}</h2>${resourceTypes.filter(type => this.resourceScope === 'all' || this.resourceScope === type).map(type => {
-      const subset = items.filter(item => item.resource.type === type);
-      const unavailable = this.resourceOverview?.unavailableTypes?.includes(type);
-      const canView = permissionMatches(this.permissions, type === 'instance' ? 'instance:view' : type === 'server' ? 'servers:view' : 'network_devices:view');
-      return html`<div class="health-row"><div class="toolbar"><strong>${o(type)}</strong><small>${subset.length || o(unavailable ? 'unavailableData' : !canView ? 'permission' : this.resourceOverview?.truncated ? 'incomplete' : this.search || this.engine ? 'noMatch' : 'noManaged')}</small></div>${subset.length ? html`<div class="health-bar" aria-hidden="true">${(['normal', 'abnormal', 'unavailable', 'unknown'] as RunState[]).map(state => html`<span class=${state} style=${`width:${subset.filter(item => runState(item) === state).length / subset.length * 100}%`}></span>`)}</div><div class="health-track">${(['normal', 'abnormal', 'unavailable', 'unknown'] as RunState[]).map(state => html`<button class=${`btn-ghost ${state}`} aria-pressed=${String(this.detailFilter === state && this.detailType === type)} @click=${() => this.selectDetail(state, type)}>${o(state === 'unavailable' && type === 'network_device' ? 'unreachable' : state)} ${subset.filter(item => runState(item) === state).length}</button>`)}</div>` : nothing}</div>`;
-    })}<section class="collection-summary" aria-label=${o('collection')}><h2>${o('collection')}</h2><p class="metadata">${o('freshCoverage')} <strong>${s.fresh}/${s.total}</strong> · ${o('collectionRisk')} <strong>${s.collection}</strong></p><details><summary>${o('expandGaps')}</summary><div class="metadata">${['fresh', 'stale', 'missing', 'failed'].map(state => html`<span>${o(state)} ${items.filter(item => freshness(item) === state).length}</span>`)}<span>${o('qualityGap')} ${items.filter(item => item.quality !== 'good').length}</span></div></details></section>
-      ${this.renderRelations(items)}</app-card>`;
+    const states: RunState[] = ['normal', 'warning', 'critical', 'unknown'];
+    return html`<app-card class="status-panel">
+      <div slot="header">
+        <h2>${o('health')}</h2>
+        <div class="card-subtitle">无 Agent 采集实测状态</div>
+      </div>
+      ${resourceTypes.filter(type => this.resourceScope === 'all' || this.resourceScope === type).map(type => {
+        const subset = items.filter(item => item.resource.type === type);
+        const unavailable = this.resourceOverview?.unavailableTypes?.includes(type);
+        const canView = permissionMatches(this.permissions, type === 'instance' ? 'instance:view' : type === 'server' ? 'servers:view' : 'network_devices:view');
+        const counts = states.map(state => ({
+          state,
+          label: o(state),
+          count: subset.filter(item => runState(item) === state).length,
+        }));
+        const shownCounts = counts.filter(entry => entry.state !== 'unknown' || entry.count > 0);
+        return html`<div class="health-row">
+          <div class="health-row__top">
+            <span class="health-row__name">${o(type)}</span>
+            ${subset.length ? html`<div class="health-counts">
+              ${shownCounts.map((entry, idx) => html`${idx > 0 ? html`<span class="health-sep">·</span>` : nothing}<button type="button" class="health-count-btn" aria-pressed=${String(this.detailFilter === entry.state && this.detailType === type)} @click=${() => this.selectDetail(entry.state, type)}>${entry.label} ${entry.count}</button>`)}
+            </div>` : html`<small>${o(unavailable ? 'unavailableData' : !canView ? 'permission' : this.resourceOverview?.truncated ? 'incomplete' : this.search || this.engine ? 'noMatch' : 'noManaged')}</small>`}
+          </div>
+          ${subset.length ? html`<div class="health-bar" aria-hidden="true">${counts.filter(c => c.count > 0).map(c => html`<span class=${c.state} style=${`width:${c.count / subset.length * 100}%`}></span>`)}</div>` : nothing}
+        </div>`;
+      })}
+      ${this.renderRelations(items)}
+      <div slot="footer" class="health-footer">
+        <span>${o('freshCoverage')} <strong>${s.fresh}/${s.total}</strong></span>
+        <span>${o('collectionRisk')} <strong>${s.collection}</strong></span>
+      </div>
+    </app-card>`;
   }
   private renderRelations(items: OverviewItem[]) {
     const selected = items.find(item => resourceKey(item.resource) === this.selectedRisk && isRisk(item));
-    return html`<section id="risk-relations" class="relation-summary" aria-live="polite" aria-label=${o('relations')}>${!selected ? html`<small>${o('selectRisk')}</small>` : html`<h2>${o('relations')}</h2><p class="relation-source"><strong>${this.label(selected)}</strong></p>${selected.gaps.includes('RELATIONS_UNAVAILABLE') ? html`<p role="status">${o('relationUnavailable')}</p>` : !selected.impactScope.length ? html`<p>${o('noRelations')}</p>` : selected.impactScope.map(ref => {
+    if (!selected) return html`<small id="risk-relations" class="relation-summary">${o('selectRisk')}</small>`;
+    return html`<section id="risk-relations" class="relation-summary" aria-live="polite" aria-label=${o('relations')}><h2>${o('relations')}</h2><p class="relation-source"><strong>${this.label(selected)}</strong></p>${selected.gaps.includes('RELATIONS_UNAVAILABLE') ? html`<p role="status">${o('relationUnavailable')}</p>` : !selected.impactScope.length ? html`<p>${o('noRelations')}</p>` : selected.impactScope.map(ref => {
       const item = this.resourceOverview?.items.find(item => resourceKey(item.resource) === resourceKey(ref));
       return html`<p><a href=${this.detailHref(ref, true)} @click=${() => this.savePosition()}>${o(ref.type)} · ${item ? this.label(item) : '#' + ref.id}</a></p>`;
-    })}<p class="metadata">${o('relationHint')}</p><a href=${this.detailHref(selected.resource, true)} @click=${() => this.savePosition()}>${o('evidence')}</a>`}</section>`;
+    })}<p class="metadata">${o('relationHint')}</p><a href=${this.evidenceHref(selected)} @click=${() => this.savePosition()}>${o('evidence')}</a></section>`;
   }
   private metricText(item: OverviewItem, metricId: string): string {
     const metric = latestMetric(item, metricId);
@@ -302,17 +451,17 @@ export class DashboardPage extends LitElement {
       ${this.backupMessage ? html`<p role="status">${this.backupMessage}</p>` : nothing}${this.backup && id === this.backupDevice ? html`<p>${o('savedBackup')} v${this.backup.versionNo} · ${this.time(this.backup.collectedAt)} · ${o(this.backup.redactionStatus === 'failed' ? 'backupRedactionFailed' : this.backup.redactionStatus === 'redacted' ? 'backupRedacted' : 'backupUnredacted')}</p>` : nothing}${id ? html`<a href=${this.detailHref({ type: 'network_device', id })} @click=${() => this.savePosition()}>${o('viewResource')}</a>` : nothing}</app-card>`;
   }
   private renderDetails(items: OverviewItem[]) {
-    const filtered = items.filter(item => (!this.detailType || item.resource.type === this.detailType) && (!this.detailFilter || (this.detailFilter === 'alerts' ? item.unresolvedAlerts > 0 : this.detailFilter === 'collection' ? collectionRisk(item) : this.detailFilter === 'fresh' ? freshness(item) === 'fresh' : this.detailFilter === 'risk' ? isRisk(item) : this.detailFilter === 'attention' ? ['abnormal', 'unavailable'].includes(runState(item)) : runState(item) === this.detailFilter))).sort(compareRisk);
+    const filtered = items.filter(item => (!this.detailType || item.resource.type === this.detailType) && (!this.detailFilter || (this.detailFilter === 'alerts' ? item.unresolvedAlerts > 0 : this.detailFilter === 'collection' ? collectionRisk(item) : this.detailFilter === 'fresh' ? freshness(item) === 'fresh' : this.detailFilter === 'risk' ? isRisk(item) : this.detailFilter === 'attention' ? ['critical', 'warning'].includes(runState(item)) : runState(item) === this.detailFilter))).sort(compareRisk);
     const pages = Math.max(1, Math.ceil(filtered.length / 10)); const page = Math.min(this.page, pages);
     const rows = filtered.slice((page - 1) * 10, page * 10).map(item => ({
       name: html`<a href=${this.detailHref(item.resource)} @click=${() => this.savePosition()}>${this.label(item)}</a><br><small>${o(item.resource.type)} · ${item.attributes?.host ?? resourceKey(item.resource)}</small>`,
       engine: String(item.attributes?.dbType ?? '—'), model: String(item.attributes?.model ?? '—'),
-      status: this.renderState(item), freshness: this.renderFreshness(item), alerts: html`<a class="btn-ghost" href=${this.detailHref(item.resource, true)} @click=${() => this.savePosition()}>${this.alertCount(item)}</a>`,
+      status: this.renderState(item), freshness: this.renderFreshness(item), alerts: html`<a class="btn-ghost" href=${this.alertEventsHref(item.resource)} title="未解决告警数（点击查看近 24 小时相关聚合事件）" @click=${() => this.savePosition()}>${this.alertCount(item)}</a>`,
       cpu: this.metricText(item, 'cpu_usage'), memory: this.metricText(item, 'memory_usage'), disk: this.metricText(item, 'disk_usage'),
       observed: html`<time title=${item.observedAt ?? ''}>${this.time(item.observedAt)}</time>`, actions: this.renderActions(item),
     }));
     const columns = [{ key: 'name', label: o('name') }, ...(this.resourceScope === 'instance' ? [{ key: 'engine', label: o('engine') }] : this.resourceScope === 'network_device' ? [{ key: 'model', label: o('model') }] : []), { key: 'status', label: o('runtime') }, ...(this.resourceScope === 'server' ? [{ key: 'cpu', label: 'CPU' }, { key: 'memory', label: o('memory_usage') }, { key: 'disk', label: o('disk_usage') }] : []), { key: 'freshness', label: o('collected') }, { key: 'alerts', label: o('alerts') }, { key: 'observed', label: o('observed') }, { key: 'actions', label: o('actions') }];
-    return html`<app-card id="resource-details"><div slot="header" class="toolbar"><h2>${o('details')} · ${filtered.length}</h2>${this.detailFilter || this.detailType ? html`<div class="actions"><app-badge>${o('selectedFilter')}: ${o(this.detailFilter === 'attention' ? 'abnormalResources' : this.detailFilter === 'collection' ? 'collectionRisk' : this.detailFilter === 'risk' ? 'riskQueue' : this.detailFilter || this.detailType)}</app-badge><button class="btn-ghost" @click=${() => this.selectDetail('')}>${o('clear')}</button></div>` : nothing}</div><div class="table-scroll" tabindex="0" role="region" aria-label=${o('details')}><app-data-table .columns=${columns} .rows=${rows} .emptyMessage=${o('noMatch')}></app-data-table></div><div slot="footer" class="actions"><button class="btn" .disabled=${page <= 1} @click=${() => { this.page = page - 1; this.saveUrl(); }}>${o('prev')}</button><span>${page}/${pages} ${o('page')}</span><button class="btn" .disabled=${page >= pages} @click=${() => { this.page = page + 1; this.saveUrl(); }}>${o('next')}</button></div></app-card>`;
+    return html`<app-card id="resource-details"><div slot="header" class="toolbar"><h2>${o('details')} · ${filtered.length}</h2>${this.detailFilter || this.detailType ? html`<div class="actions"><app-badge>${o('selectedFilter')}: ${o(this.detailFilter === 'attention' ? 'alertingResources' : this.detailFilter === 'collection' ? 'collectionRisk' : this.detailFilter === 'risk' ? 'riskQueue' : this.detailFilter || this.detailType)}</app-badge><button class="btn-ghost" @click=${() => this.selectDetail('')}>${o('clear')}</button></div>` : nothing}</div><div class="table-scroll" tabindex="0" role="region" aria-label=${o('details')}><app-data-table .columns=${columns} .rows=${rows} .emptyMessage=${o('noMatch')}></app-data-table></div><div slot="footer" class="actions"><button class="btn" .disabled=${page <= 1} @click=${() => { this.page = page - 1; this.saveUrl(); }}>${o('prev')}</button><span>${page}/${pages} ${o('page')}</span><button class="btn" .disabled=${page >= pages} @click=${() => { this.page = page + 1; this.saveUrl(); }}>${o('next')}</button></div></app-card>`;
   }
   private validDates() {
     return /^\d{4}-\d{2}-\d{2}$/.test(this.startDate) && /^\d{4}-\d{2}-\d{2}$/.test(this.endDate) && Number.isFinite(Date.parse(this.startDate)) && Number.isFinite(Date.parse(this.endDate)) && new Date(this.startDate).toISOString().slice(0, 10) === this.startDate && new Date(this.endDate).toISOString().slice(0, 10) === this.endDate && this.startDate <= this.endDate && Date.parse(this.endDate) <= Date.now();
@@ -408,7 +557,7 @@ export class DashboardPage extends LitElement {
     return html`<div class="dashboard-grid"><header class="toolbar"><h1>${o('title')}</h1><div class="metadata"><time title=${this.resourceOverview?.collectedAt ?? ''}>${o('dataTime')}: ${this.time(this.resourceOverview?.collectedAt ?? null)}</time><button class="btn btn-refresh" aria-busy=${String(this.loading)} .disabled=${this.loading} @click=${this.loadDashboardData}>${o(this.loading ? 'refreshing' : 'refresh')}</button></div></header>
       <div class="scope-toolbar"><div class="scope-switch" role="tablist" aria-label=${o('title')}>${(['all', ...resourceTypes] as Scope[]).map((scope, index) => html`<button id=${`scope-${scope}`} class="btn" role="tab" aria-selected=${String(this.resourceScope === scope)} aria-controls="overview-panel" tabindex=${this.resourceScope === scope ? '0' : '-1'} @keydown=${(event: KeyboardEvent) => this.keydownTab(event, index)} @click=${() => this.switchScope(scope)}><span aria-hidden="true">${this.icon(scope)}</span>${o(scope)}</button>`)}</div>
       <div class="filters scope-filters"><app-form-field label=${o('scopeSearch')}><input type="search" placeholder=${o('searchHint')} aria-label=${o('scopeSearch')} .value=${this.search} @input=${(event: Event) => this.changeScopeFilter(event, 'search')}></app-form-field>${this.resourceScope === 'instance' ? html`<app-form-field label=${o('engine')}><select aria-label=${o('engine')} .value=${this.engine} @change=${(event: Event) => this.changeScopeFilter(event, 'engine')}><option value="">${o('allEngines')}</option>${engines.map(engine => html`<option value=${engine} .selected=${live(engine === this.engine)}>${engine} (${scopeInventory.filter(item => String(item.attributes?.dbType ?? 'unknown') === engine).length})</option>`)}</select></app-form-field>` : nothing}${this.search || this.engine ? html`<button class="btn-ghost" @click=${this.clearFilters}>${o('clear')}</button>` : nothing}</div>${this.resourceScope !== 'all' && !noPermission ? html`<a class="btn" href=${`/${listTabs[this.resourceScope]}`}>${o(`${this.resourceScope}List`)}</a>` : nothing}</div>
-      ${this.error ? html`<p class="notice" role="alert">${this.error} ${this.resourceOverview ? o('retained') : ''}<button class="btn" @click=${this.loadDashboardData}>${o('retry')}</button></p>` : nothing}
+      ${this.error ? html`<p class="notice" role="alert">${this.error}${this.retainedSnapshotAt ? ` ${o('retained')}（${this.time(this.retainedSnapshotAt)}）` : ''}<button class="btn" @click=${this.loadDashboardData}>${o('retry')}</button></p>` : nothing}
       ${truncated ? html`<p class="notice">${o('incomplete')}</p>` : nothing}
       <section id="overview-panel" role="tabpanel" aria-labelledby=${`scope-${this.resourceScope}`} class="dashboard-grid">
       ${!this.resourceOverview ? this.loading ? html`<div class="dashboard__stat-cards">${[0, 1, 2, 3].map(() => html`<div class="skeleton"></div>`)}</div><div class="skeleton large"></div>` : html`<app-empty-state title=${o('unavailableData')}></app-empty-state>` : !scopeInventory.length ? html`

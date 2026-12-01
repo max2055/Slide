@@ -391,8 +391,11 @@ export class FeedbackPage extends LitElement {
     this.editorOpen = true;
   }
 
-  private closeEditor(): void {
-    if (this.saving) return;
+  private closeEditor(e?: Event): void {
+    if (this.saving) {
+      e?.preventDefault();
+      return;
+    }
     this.editorOpen = false;
     this.formError = '';
   }
@@ -631,6 +634,7 @@ export class FeedbackPage extends LitElement {
 
       <app-dialog
         .open=${this.editorOpen}
+        .closable=${!this.saving}
         size="md"
         title=${this.editing ? '编辑问题反馈' : '新增问题反馈'}
         .closeOnOverlay=${false}

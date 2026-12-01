@@ -1,4 +1,5 @@
 import { refreshBrandingCache } from "../../src/branding.js";
+import { apiClient } from "../../../api/index.js";
 import { html } from "lit";
 import { t } from "../../i18n/index.ts";
 import type { AppViewState } from "../app-view-state.ts";
@@ -30,7 +31,6 @@ export function renderLoginGate(state: AppViewState) {
     requestUpdate();
     let token: string | null;
     try {
-      const { apiClient } = await import("../../../api/index.js");
       token = await apiClient.directLogin(u, p);
     } catch {
       // Network or server error — backend unreachable, not a credential issue

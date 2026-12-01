@@ -1,6 +1,6 @@
 import { recordSshTrustRequest } from '../security/ssh-trust-audit.js';
 import {canReadIdentity, revalidateIdentityRead} from '../resources/identity-read-access.js';
-import { ActorAuthenticationError } from '../auth/actor-context.js';
+import { ActorAuthenticationError, actorContextService } from '../auth/actor-context.js';
 import { PolicyError } from '../metrics/policy/model.js';
 import { resourceMetricRead } from '../metrics/consumers/resource-api.js';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
@@ -15,7 +15,7 @@ import { HuaweiAdapter } from './huawei-adapter.js';
 import { SnmpClient, SnmpClientError } from './snmp-client.js';
 import { validateNetworkHost, validatePort, validateSnmpV2Credential, validateSnmpV3Credential, validateSshCredential } from '../resources/network-device-types.js';
 import { capabilityService } from '../resources/capability-service.js';
-import { resourceService } from '../resources/resource-service.js';
+import { canManageResource, resourceService } from '../resources/resource-service.js';
 import type { ActorContext } from '../auth/actor-context.js';
 import { hasPermission } from '../auth/require-permission.js';
 import { authorizeNetworkDeviceTarget } from '../security/network-device-target-policy.js';
@@ -175,13 +175,18 @@ export async function registerNetworkDeviceRoutes(
     } catch { return reply.code(500).send({ error: '获取网络设备详情失败' }); }
   });
 
-  fastify.post('/api/network-devices/:id/probe', { preHandler: view }, async (request, reply) => {
+  fastify.post('/api/network-devices/:id/probe', { preHandler: manage }, async (request, reply) => {
     const id = routeId(request);
     if (id === null) return reply.code(400).send({ error: '资源 ID 无效' });
     try {
+      const live = await actorContextService.revalidateActor(actor(request), request.id);
+      if (!canManageResource(live, { type: 'network_device', id })) {
+        return reply.code(403).send({ error: 'RESOURCE_FORBIDDEN' });
+      }
       const result = await collector.collectDevice(id);
       return reply.code(result.success ? 200 : 502).send(result);
     } catch (error) {
+      if (error instanceof ActorAuthenticationError) return reply.code(401).send({ error: 'AUTHENTICATION_REQUIRED' });
       const failure = safeNetworkError(error);
       return reply.code(failure.status).send({ error: failure.error });
     }

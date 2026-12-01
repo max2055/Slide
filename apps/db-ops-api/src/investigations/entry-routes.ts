@@ -34,6 +34,22 @@ export async function checkEntryEvents(actor: ActorContext, context: Investigati
   if (!hasPermission(new Set(actor.permissions), 'alert:view') || !hasPermission(new Set(final.permissions), 'alert:view'))
     throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND');
 }
+const ENTRY_MIN_BUCKET_MS = 60_000;
+const ENTRY_MAX_BUCKET_MS = 86_400_000;
+const ENTRY_TARGET_BUCKETS = 200;
+
+function entryQueryBucketMs(from: string, to: string): number {
+  const spanMs = Date.parse(to) - Date.parse(from);
+  if (!Number.isFinite(spanMs) || spanMs <= 0) return ENTRY_MIN_BUCKET_MS;
+  return Math.min(
+    ENTRY_MAX_BUCKET_MS,
+    Math.max(
+      ENTRY_MIN_BUCKET_MS,
+      Math.ceil(spanMs / ENTRY_TARGET_BUCKETS / ENTRY_MIN_BUCKET_MS) * ENTRY_MIN_BUCKET_MS,
+    ),
+  );
+}
+
 /** Existing Investigation persistence, no admission, queue, Run or provider. */
 export async function registerInvestigationEntryRoutes(app: FastifyInstance, verify: preHandlerHookHandler,
   bridge: InvestigationSessionBridge, metrics = authenticatedMetricConsumerService, events = checkEntryEvents) {
@@ -62,7 +78,7 @@ export async function registerInvestigationEntryRoutes(app: FastifyInstance, ver
       const resource = { type: ref.type, id: ref.id };
       facts.push(context.metric
         ? await metrics.observations(actor, { resource, metric: context.metric, dimensions: context.dimensions ?? {}, from: context.from, to: context.to, limit: 200 })
-        : await metrics.query(actor, { resource, from: context.from, to: context.to, history: true, view: 'core' }));
+        : await metrics.query(actor, { resource, from: context.from, to: context.to, bucket_ms: entryQueryBucketMs(context.from, context.to), history: true, view: 'core' }));
     }
     await events(actor, context);
     await scope(actor, context);

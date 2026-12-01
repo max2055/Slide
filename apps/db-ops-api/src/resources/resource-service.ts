@@ -203,15 +203,16 @@ export class MysqlResourceRelationStore implements ResourceRelationStore {
     const [rows] = ref.type === 'instance'
       ? await this.pool().execute<Array<any>>('SELECT id, name, db_type, environment, host, port, status, health_status FROM database_instances WHERE id = ? LIMIT 1', [ref.id])
       : ref.type === 'server'
-        ? await this.pool().execute<Array<any>>('SELECT id, label, host, port, os_type, status, collection_enabled FROM servers WHERE id = ? LIMIT 1', [ref.id])
-        : await this.pool().execute<Array<any>>('SELECT id, name, label, host, site, vendor, model, os_version, status, collection_enabled FROM network_devices WHERE id = ? LIMIT 1', [ref.id]);
+        ? await this.pool().execute<Array<any>>('SELECT id, label, host, port, os_type, status, last_check_at, collection_enabled FROM servers WHERE id = ? LIMIT 1', [ref.id])
+        : await this.pool().execute<Array<any>>('SELECT id, name, label, host, site, vendor, model, os_version, status, last_check_at, collection_enabled FROM network_devices WHERE id = ? LIMIT 1', [ref.id]);
     const row = rows[0];
     if (!row) return null;
+    const lastCheckAt = row.last_check_at ? new Date(row.last_check_at).toISOString() : null;
     const attributes = ref.type === 'instance'
       ? { dbType: row.db_type, environment: row.environment, host: row.host, port: Number(row.port), healthStatus: row.health_status }
       : ref.type === 'server'
-        ? { host: row.host, port: Number(row.port), osType: row.os_type, collectionEnabled: Boolean(row.collection_enabled) }
-        : { host: row.host, site: row.site, vendor: row.vendor, model: row.model, osVersion: row.os_version, collectionEnabled: Boolean(row.collection_enabled) };
+        ? { host: row.host, port: Number(row.port), osType: row.os_type, lastCheckAt, collectionEnabled: Boolean(row.collection_enabled) }
+        : { host: row.host, site: row.site, vendor: row.vendor, model: row.model, osVersion: row.os_version, lastCheckAt, collectionEnabled: Boolean(row.collection_enabled) };
     return { resource: ref, label: ref.type === 'instance' ? row.name : row.label || row.name || row.host, status: row.status, attributes };
   }
 

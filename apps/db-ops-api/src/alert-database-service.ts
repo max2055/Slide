@@ -10,6 +10,79 @@ import { admitPersistedAlert } from './investigations/automatic-alert-admission.
 const dimensionKey = (dimensions?: Record<string, string> | null) =>
   JSON.stringify(Object.fromEntries(Object.entries(dimensions ?? {}).sort(([a], [b]) => a.localeCompare(b))));
 
+export type ResolvedAlertTargetType = 'instance' | 'server' | 'network_device' | 'unknown';
+export type AlertTargetAnomaly = 'TARGET_CONFLICT' | 'TARGET_MISSING' | null;
+
+export interface ResolvedAlertTarget {
+  target_type: ResolvedAlertTargetType;
+  instance_id: number | null;
+  server_id: number | null;
+  network_device_id: number | null;
+  recovered: boolean;
+  anomaly: AlertTargetAnomaly;
+}
+
+function positiveTargetId(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+/**
+ * Resolve an alert row's effective target from its persisted reference columns.
+ * When exactly one target ID is populated, that target is unambiguous even if
+ * a legacy/default target_type column disagrees. Rows with multiple target IDs
+ * or zero target IDs are explicitly flagged as anomalous instead of fabricating
+ * invalid links such as "实例 #null".
+ */
+export function resolveAlertTarget(row: {
+  target_type?: string | null;
+  instance_id?: unknown;
+  server_id?: unknown;
+  network_device_id?: unknown;
+}): ResolvedAlertTarget {
+  const instance_id = positiveTargetId(row.instance_id);
+  const server_id = positiveTargetId(row.server_id);
+  const network_device_id = positiveTargetId(row.network_device_id);
+  const present: Array<'instance' | 'server' | 'network_device'> = [];
+  if (instance_id !== null) present.push('instance');
+  if (server_id !== null) present.push('server');
+  if (network_device_id !== null) present.push('network_device');
+
+  if (present.length === 1) {
+    const resolvedType = present[0];
+    return {
+      target_type: resolvedType,
+      instance_id,
+      server_id,
+      network_device_id,
+      recovered: Boolean(row.target_type && row.target_type !== resolvedType),
+      anomaly: null,
+    };
+  }
+  if (present.length > 1) {
+    return {
+      target_type: 'unknown',
+      instance_id,
+      server_id,
+      network_device_id,
+      recovered: false,
+      anomaly: 'TARGET_CONFLICT',
+    };
+  }
+  const declared = row.target_type === 'instance' || row.target_type === 'server' || row.target_type === 'network_device'
+    ? row.target_type
+    : 'unknown';
+  return {
+    target_type: declared,
+    instance_id: null,
+    server_id: null,
+    network_device_id: null,
+    recovered: false,
+    anomaly: 'TARGET_MISSING',
+  };
+}
+
 export interface Alert {
   id: number;
   instance_id: number | null;
@@ -173,6 +246,7 @@ class AlertDatabaseService {
    * 获取告警列表
    */
   async getAlerts(options?: {
+    alert_id?: number;
     instance_id?: number;
     /** Only alerts bound to database instances, excluding global/server/network rows. */
     instance_only?: boolean;
@@ -205,6 +279,11 @@ class AlertDatabaseService {
           whereParts.push("(a.target_type = 'instance' OR a.target_type IS NULL) AND a.instance_id IS NOT NULL AND a.server_id IS NULL AND a.network_device_id IS NULL");
         }
 
+        if (options?.alert_id !== undefined) {
+          whereParts.push('a.id = ?');
+          whereParams.push(options.alert_id);
+        }
+
         if (options?.instance_id !== undefined) {
           whereParts.push('a.instance_id = ?');
           whereParams.push(options.instance_id);
@@ -213,9 +292,9 @@ class AlertDatabaseService {
         if (targetScopeEnabled) {
           const targetBranches: string[] = [];
           const targetExpression = {
-            instance: "(a.target_type = 'instance' OR (a.target_type IS NULL AND a.server_id IS NULL AND a.network_device_id IS NULL))",
-            server: "(a.target_type = 'server' OR (a.target_type IS NULL AND a.server_id IS NOT NULL AND a.network_device_id IS NULL))",
-            networkDevice: "(a.target_type = 'network_device' OR (a.target_type IS NULL AND a.network_device_id IS NOT NULL))",
+            instance: "(a.target_type = 'instance' AND a.server_id IS NULL AND a.network_device_id IS NULL OR (a.target_type IS NULL AND a.server_id IS NULL AND a.network_device_id IS NULL) OR (a.instance_id IS NOT NULL AND a.server_id IS NULL AND a.network_device_id IS NULL))",
+            server: "(a.target_type = 'server' AND a.instance_id IS NULL AND a.network_device_id IS NULL OR (a.server_id IS NOT NULL AND a.instance_id IS NULL AND a.network_device_id IS NULL))",
+            networkDevice: "(a.target_type = 'network_device' AND a.instance_id IS NULL AND a.server_id IS NULL OR (a.network_device_id IS NOT NULL AND a.instance_id IS NULL AND a.server_id IS NULL))",
           };
 
           // Callers that do not provide an instance scope retain the historical
@@ -248,6 +327,12 @@ class AlertDatabaseService {
 
           addTargetBranch(options?.allowed_server_ids, targetExpression.server, 'a.server_id');
           addTargetBranch(options?.allowed_network_device_ids, targetExpression.networkDevice, 'a.network_device_id');
+          // Unrestricted callers can inspect historical conflicting multi-target rows for diagnosis.
+          if ((options?.allowed_instance_ids === null || options?.allowed_instance_ids === undefined)
+            && options?.allowed_server_ids === null
+            && options?.allowed_network_device_ids === null) {
+            targetBranches.push('((a.instance_id IS NOT NULL) + (a.server_id IS NOT NULL) + (a.network_device_id IS NOT NULL) > 1)');
+          }
           whereParts.push(targetBranches.length ? `(${targetBranches.join(' OR ')})` : '1=0');
         } else if (options?.allowed_instance_ids !== undefined && options.allowed_instance_ids !== null) {
           // Preserve the legacy behavior for callers that have not opted into
@@ -351,15 +436,18 @@ class AlertDatabaseService {
       }
 
       return {
-        items: rows.map((row: any) => ({
+        items: rows.map((row: any) => {
+        const resolved = resolveAlertTarget(row);
+        return {
         id: row.id,
-        instance_id: row.instance_id,
-        instance_name: row.instance_name || `实例 #${row.instance_id}`,
-        server_id: row.server_id,
-        server_name: row.server_name || (row.server_id ? `服务器 #${row.server_id}` : undefined),
-        target_type: row.target_type || (row.network_device_id ? 'network_device' : row.server_id ? 'server' : 'instance'),
-        network_device_id: row.network_device_id == null ? null : Number(row.network_device_id),
-        network_device_name: row.network_device_name || (row.network_device_id ? `网络设备 #${row.network_device_id}` : undefined),
+        instance_id: resolved.instance_id,
+        instance_name: resolved.instance_id != null ? (row.instance_name || `实例 #${resolved.instance_id}`) : undefined,
+        server_id: resolved.server_id,
+        server_name: resolved.server_id != null ? (row.server_name || `服务器 #${resolved.server_id}`) : undefined,
+        target_type: resolved.target_type,
+        ...(resolved.anomaly ? { target_anomaly: resolved.anomaly } : {}),
+        network_device_id: resolved.network_device_id,
+        network_device_name: resolved.network_device_id != null ? (row.network_device_name || `网络设备 #${resolved.network_device_id}`) : undefined,
         alert_type: row.alert_type,
         severity: row.level,
         title: row.title,
@@ -376,7 +464,7 @@ class AlertDatabaseService {
         metric_value: row.metric_value || null,
         threshold_value: row.threshold_value || null,
         created_at: new Date(row.created_at).toISOString(),
-      })),
+      }; }),
       total,
       unread,
       critical,
@@ -488,9 +576,9 @@ class AlertDatabaseService {
       const [result] = await pool.execute<mysql.ResultSetHeader>(
         `UPDATE alerts a SET a.status = 'acknowledged', a.acknowledged_by = ?, a.acknowledged_at = NOW()
          WHERE a.id = ? AND a.status IN ('unread','read') AND (
-           (a.target_type = 'instance' AND EXISTS (SELECT 1 FROM database_instances d WHERE d.id=a.instance_id AND d.lifecycle_state='available')) OR
-           (a.target_type = 'server' AND EXISTS (SELECT 1 FROM servers s WHERE s.id=a.server_id)) OR
-           (a.target_type = 'network_device' AND EXISTS (SELECT 1 FROM network_devices n WHERE n.id=a.network_device_id))
+           (a.instance_id IS NOT NULL AND a.server_id IS NULL AND a.network_device_id IS NULL AND EXISTS (SELECT 1 FROM database_instances d WHERE d.id=a.instance_id AND d.lifecycle_state='available')) OR
+           (a.server_id IS NOT NULL AND a.instance_id IS NULL AND a.network_device_id IS NULL AND EXISTS (SELECT 1 FROM servers s WHERE s.id=a.server_id)) OR
+           (a.network_device_id IS NOT NULL AND a.instance_id IS NULL AND a.server_id IS NULL AND EXISTS (SELECT 1 FROM network_devices n WHERE n.id=a.network_device_id))
          )`,
         [userId || null, alertId]
       );

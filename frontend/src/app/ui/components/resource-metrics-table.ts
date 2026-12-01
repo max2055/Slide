@@ -7,7 +7,7 @@ import { collectionLabels, collectionState, metricSummary, diskSummary, database
 import { MetricRequestError, readCollectionStatus, statusLabel } from './metric-api.js';
 import type { SemanticResult } from './semantic-metrics.js';
 import type { Column } from './app-data-table.js';
-import { freshness, runState, type OverviewItem } from '../views/dashboard-model.js';
+import { healthBadgeInfo, type OverviewItem } from '../views/dashboard-model.js';
 import { evidenceTime, evidenceTimeState } from '../views/health-score-state.js';
 import './app-data-table.js';
 import './app-dialog.js';
@@ -229,12 +229,9 @@ export class ResourceMetricsTable extends LitElement {
   };
   private health(entry: ResourceEntry) {
     const item = this.observations.get(entry.id);
-    const age = item ? freshness(item) : 'missing';
-    const state = item ? runState(item) : 'unknown';
-    const label = ({ normal: '健康', abnormal: '异常', unavailable: '不可用', unknown: '未知' })[state];
-    const text = `${label}${age === 'stale' ? ' · 已过期' : ''}`;
-    const full = `${text}；观测 ${evidenceTime(item?.observedAt)}；${evidenceTimeState(item?.observedAt)}`;
-    return html`<span class="cell-value" tabindex="0" title=${full} aria-label=${full}><span class="truncated"><app-badge variant=${state === 'normal' ? 'ok' : state === 'unknown' ? 'muted' : 'danger'}>${text}</app-badge></span><span class="full-value" aria-hidden="true">${full}</span></span>`;
+    const info = healthBadgeInfo(item);
+    const full = `${info.label}；${info.reason}；观测 ${evidenceTime(item?.observedAt)}；${evidenceTimeState(item?.observedAt)}`;
+    return html`<span class="cell-value" tabindex="0" title=${full} aria-label=${full}><span class="truncated"><app-badge variant=${info.variant}>${info.label}</app-badge></span><span class="full-value" aria-hidden="true">${full}</span></span>`;
   }
   private get terms() { return this.search.trim().toLowerCase().split(/\s+/).filter(Boolean); }
   private isCollectionTerm(term: string) {

@@ -70,7 +70,7 @@ test('real JWT/HTTP/SQL feedback, human confirmation, closure and revoked read',
   await page.getByText('兼容旧证据标识输入（高级）', { exact: true }).click();
   await page.getByLabel('证据 ID（逗号分隔）', { exact: true }).fill(seed.proof.id);
   await page.getByRole('button', { name: '保存人工记录' }).click();
-  await expect(page.getByRole('list', { name: '人工记录' })).toContainText('确认人 101');
+  await expect(page.getByRole('list', { name: '人工记录' })).toContainText('确认人 #101');
   expect((await fixture.rows('SELECT problem_status FROM investigations WHERE id=?', [seed.inv.id]))[0].problem_status).toBe('unconfirmed');
   await page.getByLabel('记录类型', { exact: true }).selectOption('close');
   await page.getByLabel('业务问题状态', { exact: true }).selectOption('resolved');
@@ -83,7 +83,7 @@ test('real JWT/HTTP/SQL feedback, human confirmation, closure and revoked read',
   await page.getByText('兼容旧证据标识输入（高级）', { exact: true }).click();
   await page.getByLabel('证据 ID（逗号分隔）', { exact: true }).fill(seed.proof.id);
   await page.getByRole('button', { name: '保存人工记录' }).click();
-  await expect(page.getByRole('list', { name: '人工记录' })).toContainText('关闭时业务状态：已验证恢复');
+  await expect(page.getByRole('listitem').filter({ hasText: '关闭调查' })).toContainText('已验证恢复');
   expect((await fixture.rows('SELECT lifecycle,problem_status FROM investigations WHERE id=?', [seed.inv.id]))[0]).toMatchObject({ lifecycle: 'closed', problem_status: 'resolved' });
   await page.screenshot({ path: 'test-results-feedback/feedback-desktop.png', fullPage: true });
   await page.setViewportSize({ width: 375, height: 812 });

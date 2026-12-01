@@ -38,7 +38,7 @@ function successfulLoadResponses() {
     '/health-checks': response(healthyChecks),
     '/collection-capabilities': response([]),
     '/status': response({ effective_enabled: { enabled: true } }),
-    '/api/resources/overview': response({ items: [{ resource: {type: 'instance', id: 7}, status: 'healthy', quality: 'good', freshness: 'fresh', observedAt: healthyInstance.last_health_check_at, gaps: [], unresolvedAlerts: 0 }] }),
+    '/api/resources/instance/7/overview': response({ item: { resource: {type: 'instance', id: 7}, status: 'healthy', quality: 'good', freshness: 'fresh', observedAt: healthyInstance.last_health_check_at, gaps: [], unresolvedAlerts: 0 } }),
     '/api/database/instances/7': response(healthyInstance),
   };
 }
@@ -46,7 +46,7 @@ function successfulLoadResponses() {
 function mockResponses(responses: Record<string, ReturnType<typeof response> | (() => unknown)>) {
   authFetch.mockImplementation(async (url: string | undefined) => {
     const requestUrl = String(url ?? '');
-    const key = requestUrl.endsWith('/status') ? '/status' : requestUrl === '/api/resources/overview' ? requestUrl : requestUrl.includes('/health-history')
+    const key = requestUrl.endsWith('/status') ? '/status' : requestUrl.endsWith('/overview') ? '/api/resources/instance/7/overview' : requestUrl.includes('/health-history')
       ? '/health-history?days=7'
       : requestUrl.includes('/health-checks')
         ? '/health-checks'
@@ -110,7 +110,7 @@ describe('health-score-tab stale score handling', () => {
     else if (scenario === 'empty') responses['/health-checks'] = response({ ...healthyChecks, checks: [] });
     else if (scenario === 'mismatched') responses['/health-checks'] = response({ ...healthyChecks, created_at: '2020-01-01T00:00:00Z' });
     else if (scenario === 'checks-error') responses['/health-checks'] = response({}, false);
-    else responses['/api/resources/overview'] = response({ items: [{ resource: {type: 'instance', id: 7}, status: 'healthy', quality: scenario === 'partial' ? 'partial' : 'good', freshness: scenario === 'stale' ? 'stale' : 'fresh', observedAt: healthyInstance.last_health_check_at, gaps: [], unresolvedAlerts: 0 }] });
+    else responses['/api/resources/instance/7/overview'] = response({ item: { resource: {type: 'instance', id: 7}, status: 'healthy', quality: scenario === 'partial' ? 'partial' : 'good', freshness: scenario === 'stale' ? 'stale' : 'fresh', observedAt: healthyInstance.last_health_check_at, gaps: [], unresolvedAlerts: 0 } });
     mockResponses(responses);
     const element = document.createElement('health-score-tab') as any;
     element.instanceId = 7; document.body.append(element); await settle(element);

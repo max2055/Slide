@@ -25,6 +25,7 @@ export class ResourceCollectionSection extends LitElement {
   @state() private loading = false;
   @state() private events: Array<{ action: string; revision: number; at: string }> = [];
   @state() private eventError = '';
+  @state() private lastCheckedAt: string | null = null;
   editorHistoryKey?: string;
   private generation = 0;
   private readonly accessChanged = () => {
@@ -33,6 +34,7 @@ export class ResourceCollectionSection extends LitElement {
   };
   override connectedCallback() {
     super.connectedCallback();
+    this.editorHistoryKey = window.navigation?.currentEntry?.key;
     window.addEventListener('slide-permissions-loaded', this.accessChanged);
     window.addEventListener('slide-session-expired', this.accessChanged);
   }
@@ -61,12 +63,14 @@ export class ResourceCollectionSection extends LitElement {
     this.events = []; this.eventError = ''; this.triggers = null; this.triggerError = '';
     if (!this.resourceId || this.mode === 'edit') return;
     this.loading = true;
+    // Start independent summary sub-reads in parallel so triggers and audit never queue behind status.
+    void this.loadEvents(generation);
+    void this.loadTriggers(generation);
     try {
       const status = await readCollectionStatus(this.resourceType, this.resourceId);
       if (generation === this.generation) {
         this.status = status;
-        void this.loadEvents(generation);
-        void this.loadTriggers(generation);
+        this.lastCheckedAt = new Date().toISOString();
       }
     } catch (e) { if (generation === this.generation) { this.status = null; this.error = metricError(e); } }
     finally { if (generation === this.generation) this.loading = false; }
@@ -99,7 +103,7 @@ export class ResourceCollectionSection extends LitElement {
         : this.error ? html`<p role="alert">${this.error}</p><button class="btn btn-refresh" @click=${this.load}>重试读取</button>`
         : status ? html`<div class="fact-strip"><div><span>采集模板</span><strong>${status.binding.package ? packageName(status.binding.package.id) : statusLabel(status.binding.state)}</strong><small>模板 ${status.binding.package?.version ?? '—'} · 配置版本 ${status.binding.published_revision ?? '—'}</small></div>
           <div><span>有效采集开关</span><strong>${status.effective_enabled.enabled === null ? '未知' : status.effective_enabled.enabled ? '已启用' : '已停用'}</strong><small>${statusLabel(status.effective_enabled.source)} · ${statusLabel(status.binding.application)}</small></div>
-          <div><span>最近正式样本</span><strong>${observed && Number.isFinite(Date.parse(observed)) ? new Date(observed).toLocaleString('zh-CN') : '尚未就绪'}</strong><small>不使用试采替代正式数据</small></div></div>
+          <div><span>最近正式样本</span><strong>${observed && Number.isFinite(Date.parse(observed)) ? new Date(observed).toLocaleString('zh-CN') : '尚未就绪'}</strong><small>${this.lastCheckedAt ? `状态检查于 ${new Date(this.lastCheckedAt).toLocaleTimeString('zh-CN')}` : '不使用试采替代正式数据'}</small></div></div>
           ${status.blockers.length ? html`<div class="notice" role="status">${status.blockers.map(b => html`<p>${statusLabel(b)}</p>`)}</div>` : nothing}` : html`<p>采集状态未知</p>`}
       ${this.connectionPending && this.resourceId ? html`<p role="status">连接信息尚未保存，请先保存后再检查或修改采集配置。</p>` : nothing}
       <div class="actions"><button class="btn btn-refresh" ?disabled=${this.loading || !this.resourceId} @click=${this.load}>刷新采集状态</button>

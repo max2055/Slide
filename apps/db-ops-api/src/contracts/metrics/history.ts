@@ -11,6 +11,7 @@ export const MetricConsumerQuerySchema = z.strictObject({
   view: z.enum(['core', 'canonical', 'extension', 'all']).default('core'),
   bucket_ms: z.number().int().positive().max(86400000).optional(),
   latest_capacity: z.boolean().default(false), history: z.boolean().default(false),
+  history_context_only: z.boolean().optional(),
   series: z.strictObject({ metric: MetricRefSchema, dimensions: DimensionsSchema }).optional(),
   include_retained_trends: z.literal(true).optional(),
 });

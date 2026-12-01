@@ -38,7 +38,7 @@ it("retains the full network identity when a professional module fails and keeps
   document.body.append(el);
   await settle(el);
   expect(el.textContent).toContain("protected identity");
-  expect(el.querySelectorAll('[role="tab"]')).toHaveLength(6);
+  expect(el.querySelectorAll('[role="tab"]')).toHaveLength(4);
   const backup = [...el.querySelectorAll("button")].find((b: any) =>
     b.textContent.includes("立即备份"),
   ) as HTMLButtonElement;
@@ -51,6 +51,39 @@ it("retains the full network identity when a professional module fails and keeps
   await settle(el);
   expect(el.textContent).not.toContain("protected identity");
   expect(el.querySelector('[role="tablist"]')).toBeNull();
+});
+it("preserves interface filters and open monitoring config dialog when refreshing a network device", async () => {
+  authFetch.mockImplementation(async (url: string) =>
+    url === "/api/network-devices/4"
+      ? response({ id: 4, name: "core-sw", host: "192.0.2.4", vendor: "huawei" })
+      : url.endsWith("/interfaces")
+        ? response({ interfaces: [{ ifIndex: 1, ifName: "GE0/0/1", ifAlias: "uplink", adminStatus: "up", operStatus: "up", speedBps: 1000000000, lastSeenAt: "2026-11-26T00:00:00Z" }] })
+        : url.endsWith("/relations")
+          ? response({ relations: [] })
+          : url.endsWith("/config-backups")
+            ? response({ backups: [] })
+            : url.endsWith("/backup-schedule")
+              ? response({ enabled: false, dailyTime: "01:00", timeZone: "Asia/Shanghai", lastRun: null })
+              : response({ item: null }),
+  );
+  const el = document.createElement("network-device-detail") as any;
+  el.deviceId = 4;
+  document.body.append(el);
+  await settle(el);
+  el.activeTab = "interfaces";
+  el.interfaceSearch = "uplink";
+  el.interfaceStatus = "up";
+  el.showCollectionDialog = true;
+  await settle(el);
+
+  const refreshBtn = el.querySelector(".rd-header .btn-refresh") as HTMLButtonElement;
+  refreshBtn.click();
+  await settle(el);
+
+  expect(el.interfaceSearch).toBe("uplink");
+  expect(el.interfaceStatus).toBe("up");
+  expect(el.showCollectionDialog).toBe(true);
+  expect(el.device?.name).toBe("core-sw");
 });
 it("opens the existing configuration source inside the same resource instead of navigating to the list", async () => {
   authFetch.mockResolvedValue(response({}, 503));

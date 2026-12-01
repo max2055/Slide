@@ -1,8 +1,9 @@
 import { html, nothing } from "lit";
 import { ref } from "lit/directives/ref.js";
 import { t } from "../../i18n/index.ts";
+import { zh_CN } from "../../i18n/locales/zh-CN.ts";
 import { hasSlidePermission } from "../app-settings.ts";
-import { TAB_REQUIRED_PERMISSIONS, type Tab } from "../navigation.ts";
+import { TAB_GROUPS, TAB_REQUIRED_PERMISSIONS, UTILITY_TABS, iconForTab, titleForTab, type Tab } from "../navigation.ts";
 import { icons, type IconName } from "../../../icons.js";
 import { normalizeLowercaseStringOrEmpty } from "../string-coerce.ts";
 
@@ -13,32 +14,73 @@ type PaletteItem = {
   category: "search" | "navigation" | "skills";
   action: string;
   description?: string;
+  aliases?: string[];
 };
 
-// Explicit product allowlist: upstream chat commands do not define Slide capabilities.
-const PRODUCT_DESTINATIONS: Array<[Tab, string, IconName, string?]> = [
-  ['dashboard', '资源总览', 'bar-chart'],
-  ['investigations', 'AI 工作台', 'search'], ['chat', '运维对话', 'file-text'],
-  ['instances-db', '数据库实例', 'database'], ['servers', '服务器', 'monitor'],
-  ['network-devices', '网络设备', 'monitor'],
-  ['sql-console', 'SQL 控制台', 'terminal', '执行受实例权限、SQL 边界与审批约束'],
-  ['events', '事件中心', 'activity'], ['reports', '巡检报告', 'file-text'],
-  ['approval', '审批中心', 'file-text'], ['audit-center', '审计中心', 'search'],
-  ['cron-jobs', '定时任务', 'scroll-text'], ['health-center', '平台健康', 'activity'],
-  ['settings', '个人设置', 'settings'],
+const PALETTE_ALIASES: Partial<Record<Tab, string[]>> = {
+  dashboard: ['资源总览'],
+  investigations: ['调查工作台', 'AI 调查'],
+  chat: ['运维对话'],
+  'instances-db': ['数据库实例'],
+  'sql-console': ['SQL 控制台'],
+  reports: ['巡检报告'],
+  'cron-jobs': ['定时任务'],
+  'health-center': ['平台健康', '平台自检'],
+  settings: ['个人设置', '系统设置'],
+  'operations-knowledge': ['运维知识', '知识库'],
+  feedback: ['反馈'],
+};
+
+const PALETTE_DESCRIPTIONS: Partial<Record<Tab, string>> = {
+  'sql-console': '执行受实例权限、SQL 边界与审批约束',
+};
+
+const SIDEBAR_TABS: readonly Tab[] = [
+  ...TAB_GROUPS.flatMap((group) => group.tabs),
+  ...UTILITY_TABS,
 ];
 
-export function getPaletteItems(permissions: Set<string> | null = null, visibleTabs?: string[]): PaletteItem[] {
+function canAccessPaletteTab(tab: Tab, permissions: Set<string>): boolean {
+  if (tab === 'investigations') {
+    return hasSlidePermission(permissions, 'chat:view') || hasSlidePermission(permissions, 'operations:actions:view');
+  }
+  const required = TAB_REQUIRED_PERMISSIONS[tab];
+  return !required || hasSlidePermission(permissions, required);
+}
+
+export function getPaletteItems(
+  permissions: Set<string> | null = null,
+  visibleTabs?: string[],
+  visibleTabsConfigured = false,
+): PaletteItem[] {
   if (!permissions) return [];
-  return PRODUCT_DESTINATIONS.filter(([tab]) =>
-    (!visibleTabs?.length || visibleTabs.includes(tab)) &&
-    (tab === 'investigations' ? hasSlidePermission(permissions, 'chat:view') || hasSlidePermission(permissions, 'operations:actions:view') : hasSlidePermission(permissions, tab === 'chat' ? 'chat:view' : TAB_REQUIRED_PERMISSIONS[tab]))
-  ).map(([tab, label, icon, description]) => ({ id: `nav-${tab}`, label, icon, category: 'navigation', action: `nav:${tab}`, description }));
+  const restrictVisible = Boolean(visibleTabs && (visibleTabsConfigured || visibleTabs.length > 0));
+  return SIDEBAR_TABS.filter((tab) =>
+    (!restrictVisible || visibleTabs!.includes(tab)) && canAccessPaletteTab(tab, permissions),
+  ).map((tab) => {
+    const zhLabel = (zh_CN.tabs as Record<string, string>)[tab];
+    const activeLabel = titleForTab(tab);
+    const label = zhLabel || activeLabel;
+    const aliases = [
+      ...(PALETTE_ALIASES[tab] ?? []),
+      ...(activeLabel && activeLabel !== label ? [activeLabel] : []),
+    ];
+    return {
+      id: `nav-${tab}`,
+      label,
+      icon: iconForTab(tab),
+      category: 'navigation',
+      action: `nav:${tab}`,
+      description: PALETTE_DESCRIPTIONS[tab],
+      aliases: aliases.length ? aliases : undefined,
+    };
+  });
 }
 
 export type CommandPaletteProps = {
   permissions?: Set<string> | null;
   visibleTabs?: string[];
+  visibleTabsConfigured?: boolean;
   open: boolean;
   query: string;
   activeIndex: number;
@@ -50,7 +92,7 @@ export type CommandPaletteProps = {
 };
 
 function filteredItems(query: string, props: CommandPaletteProps): PaletteItem[] {
-  const items = getPaletteItems(props.permissions, props.visibleTabs);
+  const items = getPaletteItems(props.permissions, props.visibleTabs, props.visibleTabsConfigured);
   if (!query) {
     return items;
   }
@@ -58,7 +100,8 @@ function filteredItems(query: string, props: CommandPaletteProps): PaletteItem[]
   return items.filter(
     (item) =>
       normalizeLowercaseStringOrEmpty(item.label).includes(q) ||
-      normalizeLowercaseStringOrEmpty(item.description).includes(q),
+      normalizeLowercaseStringOrEmpty(item.description).includes(q) ||
+      (item.aliases ?? []).some((alias) => normalizeLowercaseStringOrEmpty(alias).includes(q)),
   );
 }
 
@@ -87,7 +130,7 @@ function restoreFocus() {
 }
 
 function selectItem(item: PaletteItem, props: CommandPaletteProps) {
-  if (!getPaletteItems(props.permissions, props.visibleTabs).some(current => current.id === item.id)) return;
+  if (!getPaletteItems(props.permissions, props.visibleTabs, props.visibleTabsConfigured).some(current => current.id === item.id)) return;
   if (item.action.startsWith("nav:")) {
     props.onNavigate(item.action.slice(4));
   } else {

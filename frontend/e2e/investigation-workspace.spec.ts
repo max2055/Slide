@@ -20,14 +20,14 @@ let observationStart = 0;
 test.beforeEach(() => { observationStart = env.observationErrors.length; });
 test.afterEach(() => { env.hold(false); env.holdChat(false); env.exhaustProviderSteps(false); expect(env.observationErrors.slice(observationStart), 'Authorized observation must not fail storage/revoke the owner').toEqual([]); });
 
-async function login(page: Page, viewer = false) {
+async function login(page: Page, viewer = false, cachePermissions = true) {
   const actor = viewer ? env.viewer : env.owner;
-  await page.addInitScript(({ token, actor }) => {
+  await page.addInitScript(({ token, actor, cachePermissions }) => {
     localStorage.setItem('token', token);
     localStorage.setItem('user', JSON.stringify({ id: actor.userId, username: actor.username }));
-    localStorage.setItem('permissions', JSON.stringify(actor.permissions));
+    if (cachePermissions) localStorage.setItem('permissions', JSON.stringify(actor.permissions));
     localStorage.setItem('slide.control.settings.v1:default', JSON.stringify({ locale: 'zh-CN', navCollapsed: true }));
-  }, { token: env.token(actor), actor });
+  }, { token: env.token(actor), actor, cachePermissions });
 }
 async function observed(page: Page) {
   // HTTP history can render before WS authentication/watch establishment.
@@ -37,11 +37,10 @@ async function observed(page: Page) {
   })).toBe(true);
 }
 async function openProcess(page: Page) {
-  const details = page.locator('details[aria-label="执行过程与技术详情"]');
-  if (!await details.getAttribute('open').then(value => value !== null)) await details.locator('summary').first().click();
+  await page.getByRole('tab', { name: /^执行过程/ }).click();
 }
 async function create(page: Page, title: string) {
-  await page.getByRole('button', { name: '创建手动调查' }).click();
+  await page.getByRole('button', { name: '+ 新建调查' }).click();
   await page.getByText('自定义标题（选填）', { exact: true }).click();
   await page.getByRole('textbox', { name: '调查标题', exact: true }).fill(title);
   await page.getByLabel('常见场景', { exact: true }).selectOption('custom');
@@ -51,7 +50,7 @@ async function create(page: Page, title: string) {
     }
     await page.getByRole('textbox', { name: '资源 ID', exact: true }).fill('101');
   await page.getByRole('button', { name: '提交调查', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '继续调查', exact: true })).toBeVisible();
+  await expect(page.locator('.investigation-detail-title')).toHaveText(title);
   return new URL(page.url()).searchParams.get('investigation')!;
 }
 
@@ -61,6 +60,7 @@ test('create → real tool process → cancel → different Run → versions and
   const previousToolCalls = env.counts().toolCalls;
   env.hold(true); const manualId = await create(page, '手动只读调查');
   await expect.poll(() => env.counts().toolCalls).toBeGreaterThan(previousToolCalls);
+  await openProcess(page);
   await expect(page.locator('investigations-page .investigation-messages')).toContainText('get_instance_summary');
   const [before] = await env.pool.query('SELECT id FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?)', [manualId]);
   // MAX-404 / CI43251717607: cancellation may finish before the next browser
@@ -70,23 +70,24 @@ test('create → real tool process → cancel → different Run → versions and
     const [accepted] = await Promise.all([
       page.waitForResponse(response => response.request().method() === 'POST'
         && response.url().includes(`/investigations/${manualId}/requests/`) && response.url().endsWith('/cancel')),
-      page.getByRole('button', { name: '取消本次执行', exact: true }).click(),
+      page.getByRole('button', { name: '取消分析', exact: true }).click(),
     ]);
     expect(accepted.status()).toBe(202);
     await expect.poll(cancellation.observed).toBe(true);
-    await expect(page.getByRole('button', { name: '等待取消确认', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '等待取消确认', exact: true })).toBeDisabled();
+    await expect(page.getByRole('button', { name: '取消中…', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '取消中…', exact: true })).toBeDisabled();
     const [pending] = await env.pool.query(`SELECT r.cancel_requested_at, run.state FROM investigation_requests r
       JOIN agent_runs run ON run.message_id=r.message_id WHERE run.id=?`, [before[0].id]);
     expect(pending[0].cancel_requested_at).not.toBeNull();
     expect(pending[0].state).toBe('running');
   } finally { cancellation.release(); env.hold(false); }
-  await expect(page.locator('.investigation-states')).toContainText('已取消');
-  await expect(page.locator('.investigation-states')).toContainText('未确认');
-  await expect(page.getByRole('button', { name: '等待取消确认', exact: true })).toHaveCount(0);
+  await expect(page.locator('.inv-title-row')).toContainText('已取消');
+  await expect(page.locator('.inv-title-row')).toContainText('未确认');
+  await expect(page.getByRole('button', { name: '取消中…', exact: true })).toHaveCount(0);
+  await page.getByRole('tab', { name: /^补充与协作/ }).click();
   await page.getByRole('textbox', { name: '继续调查', exact: true }).fill('再次读取合成指标');
-  await page.getByRole('button', { name: '提交新 Run', exact: true }).click();
-  await expect(page.locator('.investigation-states')).toContainText('执行完成');
+  await page.getByRole('button', { name: '提交新一轮分析', exact: true }).click();
+  await expect(page.locator('.inv-title-row')).toContainText('已完成');
   await expect.poll(async () => {
     const [runs] = await env.pool.query('SELECT id,state FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?) ORDER BY created_at', [manualId]);
     return runs.map((r: any) => r.state).sort();
@@ -94,8 +95,9 @@ test('create → real tool process → cancel → different Run → versions and
   const [after] = await env.pool.query('SELECT id FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?)', [manualId]);
   expect(after).toHaveLength(2); expect(after.map((r: any) => r.id)).toContain(before[0].id);
   // Cancelled output is withdrawn, so only completed executions produce versions.
+  await page.getByRole('tab', { name: /^补充与协作/ }).click();
   await page.getByRole('textbox', { name: '继续调查', exact: true }).fill('补充调查以保留第二版结果');
-  await page.getByRole('button', { name: '提交新 Run', exact: true }).click();
+  await page.getByRole('button', { name: '提交新一轮分析', exact: true }).click();
   await expect.poll(async () => {
     const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [manualId]);
     return Number(rows[0].n);
@@ -103,26 +105,29 @@ test('create → real tool process → cancel → different Run → versions and
   const [versions] = await env.pool.query('SELECT version FROM investigation_results WHERE investigation_id=? ORDER BY version', [manualId]);
   expect(versions.map((v: any) => v.version)).toEqual([1, 2]);
   await page.reload();
-  await expect(page.locator('.investigation-states')).toContainText('执行完成');
+  await expect(page.locator('.inv-title-row')).toContainText('已完成');
+  await openProcess(page);
   await expect(page.locator('.investigation-messages')).toContainText('再次读取合成指标');
-  await expect(page.getByRole('button', { name: '提交新 Run' })).toBeDisabled();
-  await expect(page.locator('.workspace-context investigation-context')).toContainText('根因待验证');
+  await page.getByRole('tab', { name: /^补充与协作/ }).click();
+  await expect(page.getByRole('button', { name: '提交新一轮分析' })).toBeDisabled();
+  await expect(page.locator('.inv-conclusion')).toContainText('根因待验证');
 });
 
-test('desktop layout and evidence dialog keyboard focus', async ({ page }) => {
+test('desktop layout and evidence tab keyboard access', async ({ page }) => {
   await login(page);
   await page.goto(`${env.url}/investigations?investigation=${investigationId}`);
   for (const width of [1440, 1366, 1920]) {
     await page.setViewportSize({ width, height: 950 });
+    await page.getByRole('tab', { name: /^补充与协作/ }).click();
     await expect(page.getByRole('textbox', { name: '继续调查', exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(await page.evaluate(() => { const rect = document.querySelector('investigations-page')!.getBoundingClientRect(); const nav = document.querySelector('.shell-nav')!.getBoundingClientRect(); return rect.left >= nav.right && rect.right <= innerWidth; })).toBe(true);
-    if (width >= 1440) await expect(page.locator('.workspace-context')).toBeVisible();
-    else {
-      const trigger = page.getByRole('button', { name: '查看完整结果与证据', exact: true });
-      await trigger.click(); await expect(page.getByRole('dialog', { name: '证据与成果' })).toBeVisible();
-      await page.keyboard.press('Escape'); await expect(trigger).toBeFocused();
-    }
+    const evidenceTab = page.getByRole('tab', { name: /^结论与证据/ });
+    await evidenceTab.focus();
+    await page.keyboard.press('Enter');
+    await expect(evidenceTab).toBeFocused();
+    await expect(evidenceTab).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('investigation-context')).toBeVisible();
     await page.screenshot({ path: test.info().outputPath(`workspace-${width}.png`), fullPage: true });
   }
 });
@@ -149,17 +154,20 @@ test('ordinary Chat sends directly; conversion preserves Session and message IDs
     }
     await page.getByRole('textbox', { name: '资源 ID', exact: true }).fill('101');
   await page.getByRole('button', { name: '提交调查', exact: true }).click();
+  await openProcess(page);
   await expect(page.locator('.investigation-messages')).toContainText('不填调查表，直接提问');
-  await expect(page.locator('.investigation-states')).toContainText('执行完成');
+  await expect(page.locator('.inv-title-row')).toContainText('已完成');
   const id = new URL(page.url()).searchParams.get('investigation');
   const [record] = await env.pool.query('SELECT session_id FROM investigations WHERE id=?', [id]);
   expect(record[0].session_id).toBe(session.session_id);
   const [after] = await env.pool.query('SELECT message_id FROM chat_messages WHERE session_id=? ORDER BY id', [session.session_id]);
   for (const row of messages) expect(after.filter((m: any) => m.message_id === row.message_id)).toHaveLength(1);
-  await page.reload(); await expect(page.locator('.investigation-messages')).toContainText('普通对话合成回答');
+  await page.reload(); await openProcess(page);
+  await expect(page.locator('.investigation-messages')).toContainText('普通对话合成回答');
   await observed(page);
   const counts = env.counts();
   env.disconnectObservers(); await expect(page.locator('.workspace-error[role=alert]')).toContainText('连接中断');
+  await openProcess(page);
   await expect(page.locator('.investigation-messages')).toContainText('普通对话合成回答', { timeout: 15000 });
   const [refreshed] = await env.pool.query('SELECT message_id FROM chat_messages WHERE session_id=? ORDER BY id', [session.session_id]);
   expect(refreshed).toEqual(after); expect(env.counts()).toEqual(counts);
@@ -171,12 +179,14 @@ test('ordinary Chat sends directly; conversion preserves Session and message IDs
 
 test('real WS disconnect hides content, snapshot restores without creating a Run', async ({ page }) => {
   await login(page); await page.goto(`${env.url}/investigations?investigation=${investigationId}`);
+  await openProcess(page);
   await expect(page.locator('.investigation-messages')).toContainText('再次读取合成指标');
   await observed(page);
   const counts = env.counts();
   env.disconnectObservers();
   await expect(page.locator('.workspace-error[role=alert]')).toContainText('连接中断');
   await expect(page.locator('.investigation-messages')).toHaveCount(0);
+  await openProcess(page);
   await expect(page.locator('.investigation-messages')).toContainText('再次读取合成指标', { timeout: 15000 });
   const ids = await page.evaluate(() => { const c = (document.querySelector('investigations-page') as any).controller; return c.snapshot.documents.map((d: any) => d.id); });
   expect(new Set(ids).size).toBe(ids.length); expect(env.counts()).toEqual(counts);
@@ -185,11 +195,13 @@ test('real WS disconnect hides content, snapshot restores without creating a Run
 test('unknown is partial/outcome_unknown; no automatic rerun or recovery claim', async ({ page }) => {
   const id = await env.unknown(), before = env.counts();
   await login(page); await page.goto(`${env.url}/investigations?investigation=${id}`);
-  await expect(page.locator('.investigation-states')).toContainText('结果未知');
-  await expect(page.locator('.investigation-states')).toContainText('未确认');
-  await page.reload(); await expect(page.locator('.investigation-states')).toContainText('结果未知');
+  const stateBadge = page.locator('.inv-title-row app-badge').first();
+  await expect(stateBadge).toHaveText('未知', { useInnerText: true });
+  await expect(page.locator('.inv-title-row')).toContainText('未确认');
+  await page.reload(); await expect(stateBadge).toHaveText('未知', { useInnerText: true });
+  await page.getByRole('tab', { name: /^补充与协作/ }).click();
   await page.getByRole('textbox', { name: '继续调查', exact: true }).fill('未知结果不能继续');
-  await expect(page.getByRole('button', { name: '提交新 Run', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '提交新一轮分析', exact: true })).toBeDisabled();
   expect(env.counts()).toEqual(before);
 });
 
@@ -218,6 +230,7 @@ test('known partial continues through the product HTTP path without changing its
   expect(before.runs[0].state).toBe('partial'); expect(before.ledger[0].state).toBe('settled');
   await login(page); await page.goto(`${env.url}/investigations?investigation=${id}`);
   await observed(page);
+  await page.getByRole('tab', { name: /^补充与协作/ }).click();
   await page.getByRole('textbox', { name: '继续调查', exact: true }).fill('显式继续读取合成指标');
   const button = page.getByRole('button', { name: '从部分结果继续', exact: true });
   await expect(button).toBeEnabled();
@@ -247,10 +260,12 @@ test('known partial continues through the product HTTP path without changing its
 test('viewer cannot append; same-JWT live resource revocation hides content and caches', async ({ page }) => {
   await env.pool.query("INSERT INTO investigation_members (investigation_id,user_id,role,granted_by) VALUES (?,102,'viewer',101)", [investigationId]);
   await login(page, true); await page.goto(`${env.url}/investigations?investigation=${investigationId}`);
+  await openProcess(page);
   await expect(page.locator('.investigation-messages')).toContainText('再次读取合成指标');
   const [before] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_requests WHERE investigation_id=?', [investigationId]);
+  await page.getByRole('tab', { name: /^补充与协作/ }).click();
   await page.getByRole('textbox', { name: '继续调查', exact: true }).fill('viewer 请求');
-  await expect(page.getByRole('button', { name: '提交新 Run' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '提交新一轮分析' })).toBeDisabled();
   const denied = await page.request.post(`${env.url}/api/investigations/${investigationId}/runs`, {
     headers: { Authorization: `Bearer ${env.token(env.viewer)}`, 'Idempotency-Key': crypto.randomUUID() },
     data: { message: 'viewer 请求', expectedVersion: 2 },
@@ -258,7 +273,8 @@ test('viewer cannot append; same-JWT live resource revocation hides content and 
   expect(denied.status()).toBe(403);
   const [after] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_requests WHERE investigation_id=?', [investigationId]);
   expect(after[0].n).toBe(before[0].n);
-  await page.reload(); await expect(page.locator('.investigation-messages')).toContainText('再次读取合成指标');
+  await page.reload(); await openProcess(page);
+  await expect(page.locator('.investigation-messages')).toContainText('再次读取合成指标');
   await env.pool.query('DELETE FROM instance_permissions WHERE user_id=102 AND instance_id=101');
   await expect(page.locator('.investigation-messages')).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => {
@@ -315,7 +331,7 @@ for (const entry of ['creation', 'conversion'] as const) {
     const messageId = crypto.randomUUID();
     if (session) await service.addMessage(env.owner, session.session_id, { messageId, role: 'user', content: '撤权前的原消息' });
     await page.goto(`${env.url}/${session ? `chat?session=${session.session_id}` : 'investigations'}`);
-    await page.getByRole('button', { name: session ? '转为调查' : '创建手动调查', exact: true }).click();
+    await page.getByRole('button', { name: session ? '转为调查' : '+ 新建调查', exact: true }).click();
     await page.getByText('自定义标题（选填）', { exact: true }).click();
     await page.getByLabel('常见场景', { exact: true }).selectOption('custom');
     if (!await page.getByRole('textbox', { name: '资源 ID', exact: true }).isVisible()) {
@@ -456,14 +472,17 @@ test('Profiles loading, unavailable and unconfigured states do not retain facts'
 });
 
 test('no chat:view deep link performs no investigation reads', async ({ page }) => {
-  await login(page);
+  await login(page, false, false);
   await page.route('**/api/auth/permissions', route => route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }));
-  await page.addInitScript(() => localStorage.setItem('permissions', '[]'));
   const reads: string[] = [];
   page.on('request', request => { if (request.url().includes('/api/investigations')) reads.push(request.url()); });
+  const permissions = page.waitForResponse(r => r.url().endsWith('/api/auth/permissions'));
   await page.goto(`${env.url}/investigations?investigation=${investigationId}`);
-  await expect(page.locator('.investigation-messages')).toHaveCount(0);
-  await expect(page.locator('a[href="/investigations"]')).toHaveCount(0);
+  expect(await (await permissions).json()).toEqual([]);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('permissions'))).toBe('[]');
+  await expect(page.locator('.shell-nav')).toBeVisible();
+  await expect(page.locator('investigations-page')).toHaveCount(0);
+  await expect(page.locator('.shell-nav a[href="/workbench"]')).toHaveCount(0);
   expect(reads).toEqual([]);
 });
 
@@ -489,12 +508,13 @@ test('history over 200 canonical facts loads older pages and survives reload', a
   const id = created.investigation.id;
   await expect.poll(async () => { const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [id]); return Number(rows[0].n); }).toBe(1);
   await login(page); await page.goto(`${env.url}/investigations?investigation=${id}`);
+  await openProcess(page);
   await expect(page.locator('.investigation-messages')).toContainText('分页事实 204');
   const loadAll = async () => {
     for (let i = 0; i < 8; i++) {
       const before = await page.evaluate(() => (document.querySelector('investigations-page') as any).controller.historyBefore);
       if (!before) break;
-      await openProcess(page); await page.getByRole('button', { name: '加载更早消息', exact: true }).click();
+      await page.getByRole('button', { name: '加载更早消息', exact: true }).click();
       await expect.poll(() => page.evaluate(() => (document.querySelector('investigations-page') as any).controller.historyBefore)).not.toBe(before);
     }
     await expect(page.locator('.investigation-messages')).toContainText('分页事实 000');
@@ -504,12 +524,14 @@ test('history over 200 canonical facts loads older pages and survives reload', a
   await observed(page);
   env.disconnectObservers();
   await expect(page.locator('.workspace-error[role=alert]')).toContainText('连接中断');
+  await openProcess(page);
   await expect(page.locator('.investigation-messages')).toContainText('分页事实 204', { timeout: 15000 });
-  await openProcess(page); await expect(page.getByRole('button', { name: '加载更早消息', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '加载更早消息', exact: true })).toBeVisible();
   await loadAll();
   const text = await page.locator('.investigation-messages').innerText();
   expect(text.indexOf('分页事实 000')).toBeLessThan(text.indexOf('分页事实 204'));
-  await page.reload(); await expect(page.locator('.investigation-messages')).toContainText('分页事实 204'); await loadAll();
+  await page.reload(); await openProcess(page);
+  await expect(page.locator('.investigation-messages')).toContainText('分页事实 204'); await loadAll();
   const [rows] = await env.pool.query('SELECT COUNT(*) AS n,COUNT(DISTINCT message_id) AS distinct_n FROM chat_messages WHERE session_id=?', [session.session_id]);
   expect(Number(rows[0].n)).toBe(Number(rows[0].distinct_n));
 });
@@ -545,25 +567,28 @@ for (const phase of ['initial', 'reconnect'] as const) {
     });
     try {
       await page.goto(`${env.url}/investigations?investigation=${id}`);
+      await openProcess(page);
       await expect(page.locator('.investigation-messages')).toContainText('延迟分页 204');
       if (phase === 'reconnect') {
         await observed(page);
         env.disconnectObservers(); await expect(page.locator('.workspace-error[role=alert]')).toContainText('连接中断');
+        await openProcess(page);
         await expect(page.locator('.investigation-messages')).toContainText('延迟分页 204', { timeout: 15000 });
       } else await initial!.started;
-      await openProcess(page); await page.getByRole('button', { name: '加载更早消息', exact: true }).click(); await fetched;
+      await page.getByRole('button', { name: '加载更早消息', exact: true }).click(); await fetched;
       const beforeSnapshot = snapshotCount;
       if (initial) initial.release();
       else await page.evaluate(id => (document.querySelector('investigations-page') as any).client.refreshInvestigation(id), id);
       await expect.poll(() => snapshotCount).toBeGreaterThan(beforeSnapshot);
-      await expect.poll(() => page.evaluate(() => (document.querySelector('investigations-page') as any).controller.online)).toBe(true);
+      await expect.poll(() => page.evaluate(() => (document.querySelector('investigations-page') as any)?.controller?.online)).toBe(true);
       releasePage();
       await expect(page.locator('.investigation-messages')).toContainText('延迟分页 000');
       await expect(page.getByRole('button', { name: '加载更早消息', exact: true })).toHaveCount(0);
       const text = await page.locator('.investigation-messages').innerText();
       expect(text.indexOf('延迟分页 000')).toBeLessThan(text.indexOf('延迟分页 204'));
-      await page.reload(); await expect(page.locator('.investigation-messages')).toContainText('延迟分页 204');
-      await openProcess(page); await page.getByRole('button', { name: '加载更早消息', exact: true }).click();
+      await page.reload(); await openProcess(page);
+      await expect(page.locator('.investigation-messages')).toContainText('延迟分页 204');
+      await page.getByRole('button', { name: '加载更早消息', exact: true }).click();
       await expect(page.locator('.investigation-messages')).toContainText('延迟分页 000');
     } finally { initial?.release(); releasePage(); }
   });
@@ -576,10 +601,14 @@ test('expired evidence retains tombstone/hash, raw HTTP 410 and unverified resul
   await env.pool.query('UPDATE investigation_evidence SET expires_at=DATE_SUB(NOW(3), INTERVAL 1 SECOND) WHERE id=?', [evidence.id]);
   await login(page); await page.goto(`${env.url}/investigations?investigation=${investigationId}`);
   await page.setViewportSize({ width: 1600, height: 950 });
-  const context = page.locator('.workspace-context investigation-context');
+  const context = page.locator('.inv-evidence-col investigation-context');
   await expect(context.locator(`[data-evidence="${evidence.id}"]`)).toContainText('原文已过期');
-  await expect(context).toContainText(evidence.content_hash);
-  await expect(context).toContainText('根因待验证');
+  const entry = context.locator(`[data-evidence="${evidence.id}"]`);
+  const disclosure = entry.getByRole('button', { expanded: false });
+  if (await disclosure.isVisible()) await disclosure.click();
+  await entry.getByText('技术标识与哈希', { exact: true }).click();
+  await expect(context.getByText(evidence.content_hash, { exact: true })).toBeVisible();
+  await expect(page.locator('.inv-conclusion')).toContainText('根因待验证');
   const response = await page.request.get(`${env.url}/api/investigations/${investigationId}/evidence/${evidence.id}?raw=true`, {
     headers: { Authorization: `Bearer ${env.token()}` },
   });
@@ -589,7 +618,7 @@ test('expired evidence retains tombstone/hash, raw HTTP 410 and unverified resul
   expect(tombstone.evidence.raw).toBeUndefined(); expect(tombstone.evidence.status).toBe('expired');
   const [stored] = await env.pool.query('SELECT raw_json,expired_at,content_hash FROM investigation_evidence WHERE id=?', [evidence.id]);
   expect(stored[0].raw_json).toBeNull(); expect(stored[0].expired_at).not.toBeNull(); expect(stored[0].content_hash).toBe(evidence.content_hash);
-  await page.reload(); await expect(context).toContainText('原文已过期'); await expect(context).toContainText('根因待验证');
+  await page.reload(); await expect(context).toContainText('原文已过期'); await expect(page.locator('.inv-conclusion')).toContainText('根因待验证');
 });
 
 test('more than 20 durable result versions page, remain after snapshot, and reconnect', async ({ page }) => {
@@ -607,31 +636,33 @@ test('more than 20 durable result versions page, remain after snapshot, and reco
   }
   await login(page); await page.setViewportSize({ width: 1600, height: 950 });
   await page.goto(`${env.url}/investigations?investigation=${id}`);
-  const context = page.locator('.workspace-context investigation-context'), select = context.getByRole('combobox', { name: '结果版本' });
+  const context = page.locator('.inv-hero-actions'), select = context.getByRole('combobox', { name: '结果版本' });
   await expect(select.locator('option')).toHaveCount(20);
-  await context.getByRole('button', { name: '加载更早结果版本', exact: true }).click();
+  await context.getByRole('button', { name: '更早版本', exact: true }).click();
   await expect(select.locator('option')).toHaveCount(22);
   const labels = await select.locator('option').allTextContents(); expect(labels.map(s => Number(s.match(/^V(\d+)/)![1]))).toEqual(Array.from({ length: 22 }, (_, i) => 22 - i));
-  const [versions] = await env.pool.query('SELECT id,run_id FROM investigation_results WHERE investigation_id=? ORDER BY version DESC', [id]);
-  expect(await select.locator('option').evaluateAll(options => options.map(o => (o as HTMLOptionElement).value))).toEqual(versions.map((v: any) => v.id));
+  const [versions] = await env.pool.query('SELECT version,run_id FROM investigation_results WHERE investigation_id=? ORDER BY version DESC', [id]);
+  expect(await select.locator('option').evaluateAll(options => options.map(o => (o as HTMLOptionElement).value))).toEqual(versions.map((v: any) => String(v.version)));
   expect(new Set(versions.map((v: any) => v.run_id)).size).toBe(22);
   const [runs] = await env.pool.query(`SELECT state FROM agent_runs
     WHERE id IN (SELECT run_id FROM investigation_results WHERE investigation_id=?)`, [id]);
   expect(runs).toHaveLength(22);
   expect(runs.every((run: any) => run.state === 'completed')).toBe(true);
-  await select.selectOption(versions.at(-1).id);
+  await select.selectOption(String(versions.at(-1).version));
   // Await actual snapshot refresh HTTP delivery before asserting retained pages.
   const refreshed = page.waitForResponse(response => response.url() === `${env.url}/api/investigations/${id}/results` && response.status() === 200);
   await page.evaluate(id => (document.querySelector('investigations-page') as any).client.refreshInvestigation(id), id);
   await refreshed;
   await expect.poll(() => page.evaluate(() => (document.querySelector('investigations-page') as any).controller.refreshing === undefined)).toBe(true);
-  await expect(select.locator('option')).toHaveCount(22); await expect(select).toHaveValue(versions.at(-1).id);
+  await expect(select.locator('option')).toHaveCount(22); await expect(select).toHaveValue(String(versions.at(-1).version));
   await observed(page);
   env.disconnectObservers(); await expect(page.locator('.workspace-error[role=alert]')).toContainText('连接中断');
-  await expect(select.locator('option')).toHaveCount(20, { timeout: 15000 });
-  await context.getByRole('button', { name: '加载更早结果版本', exact: true }).click(); await expect(select.locator('option')).toHaveCount(22);
+  await expect(page.locator('.inv-conclusion')).toContainText('尚未在已加载列表中找到第 1 版结果', { timeout: 15000 });
+  await page.getByRole('button', { name: '加载更早版本', exact: true }).click();
+  await expect(select.locator('option')).toHaveCount(22);
+  await expect(select).toHaveValue('1');
   await page.reload(); await expect(select.locator('option')).toHaveCount(20);
-  await context.getByRole('button', { name: '加载更早结果版本', exact: true }).click(); await expect(select.locator('option')).toHaveCount(22);
+  await context.getByRole('button', { name: '更早版本', exact: true }).click(); await expect(select.locator('option')).toHaveCount(22);
 });
 
 for (const action of ['revocation', 'selection'] as const) {
@@ -642,7 +673,7 @@ for (const action of ['revocation', 'selection'] as const) {
       await page.goto(`${env.url}/workbench?workspaceTab=investigations`);
       await page.locator(`button[data-investigation="${id}"]`).click();
     } else await page.goto(`${env.url}/investigations?investigation=${id}`);
-    await expect.poll(() => page.evaluate(() => (document.querySelector('investigations-page') as any).controller.online)).toBe(true);
+    await expect.poll(() => page.evaluate(() => (document.querySelector('investigations-page') as any)?.controller?.online)).toBe(true);
     await observed(page);
     let release!: () => void, arrived!: () => void, delivered!: () => void;
     const held = new Promise<void>(resolve => release = resolve), fetched = new Promise<void>(resolve => arrived = resolve), settled = new Promise<void>(resolve => delivered = resolve);
@@ -657,7 +688,8 @@ for (const action of ['revocation', 'selection'] as const) {
       try { await route.fulfill({ response }); } finally { delivered(); }
     });
     try {
-      await openProcess(page); await page.getByRole('button', { name: '加载更早消息', exact: true }).click(); await fetched;
+      await openProcess(page);
+      await page.getByRole('button', { name: '加载更早消息', exact: true }).click(); await fetched;
       if (action === 'revocation') {
         // The create action lives on the list. Seed an unsaved form alongside
         // the pending detail read to exercise both revocation cleanup paths.
@@ -711,14 +743,14 @@ test('MAX-212 partial outcome is readable before collapsed process at desktop si
   expect(statements.some((text: string) => text.includes('失败或被阻止'))).toBe(true);
   expect(statements.join()).not.toContain('执行已停止');
   await login(page); await page.goto(`${env.url}/investigations?investigation=${id}`);
-  const resultSection = page.locator('section[aria-label="本次调查结果"]');
+  const resultSection = page.locator('[aria-label="本次调查结果"]');
   await expect(resultSection).toContainText('已保留');
   await expect(resultSection).toContainText('运行限制');
   await expect(resultSection).not.toContainText('执行已停止');
-  await expect(page.locator('.investigation-states')).toContainText('部分完成');
-  await expect(page.locator('.investigation-states')).toContainText('未确认');
-  const process = page.locator('details[aria-label="执行过程与技术详情"]');
-  await expect(process).not.toHaveAttribute('open', '');
+  await expect(page.locator('.inv-title-row')).toContainText('部分完成');
+  await expect(page.locator('.inv-title-row')).toContainText('未确认');
+  const process = page.getByRole('tab', { name: /^执行过程/ });
+  await expect(process).toHaveAttribute('aria-selected', 'false');
   for (const width of [1366, 1440, 1920]) {
     const theme = 'light';
     await page.setViewportSize({ width, height: 1000 });
@@ -728,14 +760,16 @@ test('MAX-212 partial outcome is readable before collapsed process at desktop si
     await resultSection.scrollIntoViewIfNeeded();
     await page.screenshot({ path: test.info().outputPath(`MAX-212-partial-${width}-${theme}.png`), fullPage: false });
   }
-  const summary = process.locator('summary').first(); await summary.focus(); await page.keyboard.press('Enter');
-  await expect(process).toHaveAttribute('open', ''); await expect(process).toContainText('controlled-fixture');
-  await page.keyboard.press('Enter'); await expect(process).not.toHaveAttribute('open', '');
-  const evidence = page.getByRole('button', { name: '查看完整结果与证据', exact: true });
-  await evidence.click(); await expect(page.getByRole('dialog', { name: '证据与成果' })).toBeVisible();
-  await page.keyboard.press('Escape'); await expect(evidence).toBeFocused();
+  await process.focus(); await page.keyboard.press('Enter');
+  await expect(process).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('.inv-tech-dl')).toContainText('controlled-fixture');
+  const evidence = page.getByRole('tab', { name: /^结论与证据/ });
+  await evidence.focus(); await page.keyboard.press('Enter');
+  await expect(evidence).toBeFocused();
+  await expect(page.locator('investigation-context')).toBeVisible();
   const counts = env.counts(); await page.reload(); await expect(resultSection).toContainText('已保留');
   expect(env.counts()).toEqual(counts);
+  await page.getByRole('tab', { name: /^补充与协作/ }).click();
   await expect(page.locator('investigation-feedback')).toBeVisible();
 });
 
@@ -755,12 +789,12 @@ test('MAX-683 reads three independent long evidence records through authorized H
   const before = env.counts();
   await login(page);await page.goto(`${env.url}/workbench?investigation=${investigationId}`);await observed(page);
   for(const proof of proofs) {
-    const entry=page.locator(`.workspace-context [data-evidence="${proof.id}"]`);
-    const disclosure = entry.locator(':scope > summary');
+    const entry=page.locator(`.inv-evidence-col [data-evidence="${proof.id}"]`);
+    const disclosure = entry.locator('.ev-card-trigger');
     await expect(disclosure).toContainText(proof.source);
-    await disclosure.click();
+    if (await disclosure.getAttribute('aria-expanded') === 'false') await disclosure.click();
     await expect(entry.getByText(/不能推广为真实目标采集结论/)).toBeVisible();
-    await entry.getByText('原始标识与时间',{exact:true}).click();
+    await entry.getByText('技术标识与哈希',{exact:true}).click();
     await expect(entry.getByText(proof.contentHash,{exact:true})).toBeVisible();
     const raw = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/evidence/${proof.id}`)
       && new URL(response.url()).search === '?raw=true');
@@ -809,7 +843,7 @@ test('same-event investigations are distinguishable by recorded time and open re
   await login(page);
   await page.goto(`${env.url}/workbench`);
   await page.getByRole('button', { name: '调查列表', exact: true }).click();
-  const create = page.getByRole('button', { name: '创建手动调查', exact: true });
+  const create = page.getByRole('button', { name: '+ 新建调查', exact: true });
   await create.focus(); await page.keyboard.press('Enter');
   await expect(page.getByRole('dialog', { name: '创建手动调查' })).toBeVisible();
   const form = page.locator('investigation-create');
@@ -828,7 +862,7 @@ test('same-event investigations are distinguishable by recorded time and open re
   await page.locator(`[data-investigation="${later.investigation.id}"]`).focus();
   await page.keyboard.press('Enter');
   await expect(page).toHaveURL(new RegExp(later.investigation.id));
-  await expect(page.getByRole('region', { name: '本次调查结果' })).toContainText('证据缺口待确认');
+  await expect(page.locator('[aria-label="本次调查结果"]')).toContainText('尚未生成分析结果');
   expect(writes).toEqual([]);
   expect(env.counts()).toEqual(before);
 });

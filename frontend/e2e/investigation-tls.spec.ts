@@ -96,7 +96,7 @@ test('trusted HTTPS same-origin WSS authenticates, resumes without replay and wi
     await expect(page.getByRole('log')).toContainText('普通对话合成回答');
     await page.goto(`${env.url}/investigations`);
     expect(await page.evaluate(() => isSecureContext)).toBe(true);
-    await page.getByRole('button', { name: '创建手动调查' }).click();
+    await page.getByRole('button', { name: '+ 新建调查', exact: true }).click();
     await page.getByText('自定义标题（选填）', { exact: true }).click();
     await page.getByRole('textbox', { name: '调查标题', exact: true }).fill('可信 TLS 调查');
     await page.getByLabel('常见场景', { exact: true }).selectOption('custom');
@@ -106,7 +106,7 @@ test('trusted HTTPS same-origin WSS authenticates, resumes without replay and wi
     }
     await page.getByRole('textbox', { name: '资源 ID', exact: true }).fill('101');
     await page.getByRole('button', { name: '提交调查', exact: true }).click();
-    await expect(page.locator('.investigation-states')).toContainText('执行完成');
+    await expect(page.locator('.inv-title-row')).toContainText('已完成');
     const id = new URL(page.url()).searchParams.get('investigation')!; expect(id).toBeTruthy();
     const online = () => page.evaluate(() => (document.querySelector('investigations-page') as any)?.controller?.online === true);
     await expect.poll(online).toBe(true);
@@ -123,8 +123,9 @@ test('trusted HTTPS same-origin WSS authenticates, resumes without replay and wi
     await expect.poll(online, { timeout: 30_000 }).toBe(true);
     await expect.poll(() => sockets.length).toBeGreaterThan(priorSockets);
     expect(env.counts()).toEqual(callsBeforeReconnect); expect(await resultCount()).toBe(1);
+    await page.getByRole('tab', { name: /补充与协作/ }).click();
     await page.getByRole('textbox', { name: '继续调查', exact: true }).fill('再次读取合成指标');
-    await page.getByRole('button', { name: '提交新 Run', exact: true }).click();
+    await page.getByRole('button', { name: '提交新一轮分析', exact: true }).click();
     await expect.poll(resultCount).toBe(2);
     expect(await page.evaluate(async ({ id, token }) => (await fetch(`/api/investigations/${id}`, {
       headers: { Authorization: `Bearer ${token}` },

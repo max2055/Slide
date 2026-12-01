@@ -286,6 +286,166 @@ export class ResourceDiagnosticService {
     };
   }
 
+  private async buildOverviewItem(resource: ResourceDetail, actor: ActorContext, now: Date): Promise<ResourceOverviewItem> {
+    const gaps: string[] = [];
+    const mysql = resource.resource.type === 'instance' && resource.attributes.dbType === 'mysql';
+    const alertReadable = hasPermission(new Set(actor.permissions), 'alert:view');
+    const readObservations = (metricIds?: string[]) => this.dependencies.observations(resource.resource, actor,
+      metricIds ? { limit: metricIds.length, metricIds, now } : { limit: 32 })
+        .then((value) => ({ value, error: false }))
+        .catch(() => ({ value: [] as Observation[], error: true }));
+    const [compatibility, mysqlHealth, alertResult, relationResult] = await Promise.all([
+      readObservations(),
+      mysql ? readObservations(MYSQL_HEALTH_METRICS) : null,
+      alertReadable
+        ? this.dependencies.alerts(resource.resource, actor, MAX_ALERTS)
+            .then((value) => ({ value, error: false }))
+            .catch(() => ({ value: [] as Array<Record<string, unknown>>, error: true }))
+        : Promise.resolve({ value: [] as Array<Record<string, unknown>>, error: false }),
+      this.dependencies.relations(resource.resource, actor)
+        .then((value) => ({ value, error: false }))
+        .catch(() => ({ value: [] as ResourceRelation[], error: true })),
+    ]);
+
+    const observationResult = mysqlHealth ?? compatibility;
+    if (observationResult.error) gaps.push('OBSERVATIONS_UNAVAILABLE');
+    if (mysqlHealth && compatibility.error) gaps.push('COMPATIBILITY_OBSERVATIONS_UNAVAILABLE');
+    if (!alertReadable) gaps.push('ALERTS_FORBIDDEN');
+    else if (alertResult.error) gaps.push('ALERTS_UNAVAILABLE');
+    if (relationResult.error) gaps.push('RELATIONS_UNAVAILABLE');
+
+    const indicators = mysql
+      ? observationResult.value.filter(entry => MYSQL_HEALTH_METRICS.includes(entry.metricId))
+      : observationResult.value;
+    // The oldest required sample governs how long a healthy conclusion remains current.
+    const { observation: observed, expired } = datedObservation(indicators, now.getTime(), mysql ? 'oldest' : 'latest');
+    let observedAt = observed?.observedAt?.toISOString() ?? null;
+    const formalStale = mysql && indicators.some(entry => entry.reason === 'stale_observation');
+    let freshness: ResourceFreshness = !observed
+      ? 'missing'
+      : !expired && !formalStale && now.getTime() - observed.observedAt!.getTime() <= OBSERVATION_FRESHNESS_MS
+        ? 'fresh'
+        : 'stale';
+    let semanticSupplemented = false;
+    if (freshness === 'missing' && !observationResult.error && this.dependencies.semantic) {
+      const semantic = await this.dependencies.semantic(resource.resource, actor).catch(() => null) as {
+        metrics?: Array<{ series?: Array<{ buckets?: Array<{ observed_at?: string | null; freshness?: string; value?: unknown }> }> }>;
+      } | null;
+      const latestSemanticMs = (semantic?.metrics ?? [])
+        .flatMap(metric => metric.series ?? [])
+        .flatMap(series => series.buckets ?? [])
+        .filter(bucket => bucket.value !== null && bucket.value !== undefined)
+        .map(bucket => typeof bucket.observed_at === 'string' ? Date.parse(bucket.observed_at) : NaN)
+        .filter(ms => Number.isFinite(ms) && ms <= now.getTime())
+        .sort((a, b) => b - a)[0];
+      if (latestSemanticMs !== undefined) {
+        observedAt = new Date(latestSemanticMs).toISOString();
+        freshness = now.getTime() - latestSemanticMs <= OBSERVATION_FRESHNESS_MS ? 'fresh' : 'stale';
+        semanticSupplemented = true;
+      }
+    }
+    if (freshness === 'missing') gaps.push('OBSERVATIONS_EMPTY');
+    else if (freshness === 'stale') gaps.push(expired ? 'OBSERVATIONS_EXPIRED' : 'OBSERVATIONS_STALE');
+    const futureObservation = indicators.some((entry) => {
+      const observedAtMs = finiteDateMs(entry.observedAt);
+      return observedAtMs !== null && observedAtMs > now.getTime();
+    });
+    if (futureObservation) gaps.push('OBSERVATIONS_FUTURE');
+    const completeMysqlHealth = !mysql || MYSQL_HEALTH_METRICS.every(id => indicators.some(entry =>
+      entry.metricId === id && entry.value !== null && Number.isFinite(entry.value) && entry.value >= 0));
+
+    const quality = semanticSupplemented
+      ? 'partial' as const
+      : indicators.length === 0
+        ? 'unknown' as const
+        : indicators.some((entry) => entry.quality === 'invalid' || entry.quality === 'degraded')
+          ? 'degraded' as const
+          : !completeMysqlHealth || indicators.some((entry) => entry.quality === 'unknown' || entry.value === null)
+            ? 'partial' as const
+            : 'good' as const;
+    const activeAlerts = [...new Map([...alertResult.value].reverse().filter(activeAlert).map((alert, index) => [String(alert.id ?? `${resource.resource.type}:${resource.resource.id}:unknown:${index}`), alert])).values()];
+    const unresolvedAlerts = activeAlerts.length;
+    if (alertResult.value.length >= MAX_ALERTS) gaps.push('ALERTS_TRUNCATED');
+    if (observationResult.value.length >= 32) gaps.push('OBSERVATIONS_TRUNCATED');
+    const severityOrder = ['p0', 'critical', 'error', 'warning', 'warn', 'info'];
+    const alertSeverity = activeAlerts.map(alert => String(alert.level ?? alert.severity ?? 'info').toLowerCase()).sort((a, b) => (severityOrder.indexOf(a) < 0 ? 9 : severityOrder.indexOf(a)) - (severityOrder.indexOf(b) < 0 ? 9 : severityOrder.indexOf(b)))[0];
+    const bindingState = typeof resource.attributes.bindingState === 'string' ? resource.attributes.bindingState : null;
+    const bindingUnavailable = bindingState === 'unknown';
+    if (bindingUnavailable) gaps.push('BINDING_STATE_UNAVAILABLE');
+    const unboundOrStopped = resource.attributes.templateBound === false
+      || bindingState === 'unbound'
+      || bindingState === 'stopped';
+    const pausedOrDisabled = (resource.resource.type === 'instance'
+      && ['inactive', 'paused', 'disabled', 'pending_credentials'].includes(resource.status))
+      || resource.attributes.collectionEnabled === false;
+    const hasCriticalAlert = alertReadable && !alertResult.error && unresolvedAlerts > 0
+      && (alertSeverity === 'p0' || alertSeverity === 'critical' || alertSeverity === 'error');
+    const hasWarningAlert = alertReadable && !alertResult.error && unresolvedAlerts > 0
+      && (alertSeverity === 'warning' || alertSeverity === 'warn');
+    const allIndicatorsUsable = indicators.length > 0
+      && indicators.every(entry => isUsableMetricObservation(entry, now.getTime()));
+
+    // Unified 4-state Zabbix-aligned observation health model across all resource types:
+    // Gate: unbound template, stopped/paused collection, or unreadable binding state -> unknown (待确认).
+    // Active monitoring: critical (严重告警) > warning (警告) > healthy (正常) > unknown (待确认).
+    // Never derive health from legacy inventory fields like servers.status or lastCheckAt.
+    let status: 'healthy' | 'warning' | 'critical' | 'unknown' = 'unknown';
+    if (unboundOrStopped || pausedOrDisabled || bindingUnavailable) {
+      status = 'unknown';
+    } else if (hasCriticalAlert) {
+      status = 'critical';
+    } else if (hasWarningAlert) {
+      status = 'warning';
+    } else if (
+      !observationResult.error
+      && alertReadable
+      && !alertResult.error
+      && alertResult.value.length < MAX_ALERTS
+      && freshness === 'fresh'
+      && quality === 'good'
+      && !futureObservation
+      && allIndicatorsUsable
+    ) {
+      status = 'healthy';
+    }
+    const impactScope = relationResult.value
+      .map((relation) => relation.source.type === resource.resource.type && relation.source.id === resource.resource.id
+        ? relation.target : relation.source)
+      .filter((candidate) => canReadResource(actor, candidate))
+      .filter((candidate) => !(candidate.type === resource.resource.type && candidate.id === resource.resource.id))
+      .filter((candidate, index, all) => all.findIndex((item) => item.type === candidate.type && item.id === candidate.id) === index)
+      .slice(0, 64);
+
+    return {
+      resource: resource.resource,
+      label: resource.label,
+      status,
+      attributes: resource.attributes,
+      observations: [...(mysqlHealth?.value ?? []), ...compatibility.value].slice(0, 32),
+      alertIds: activeAlerts.map((alert, index) => String(alert.id ?? `${resource.resource.type}:${resource.resource.id}:unknown:${index}`)),
+      alertSeverity,
+      alertsTruncated: alertResult.value.length >= MAX_ALERTS,
+      quality,
+      freshness,
+      observedAt,
+      unresolvedAlerts,
+      relationCount: relationResult.value.length,
+      impactScope,
+      gaps,
+    } satisfies ResourceOverviewItem;
+  }
+
+  async overviewItem(actor: ActorContext, ref: ResourceRef, now = new Date()): Promise<{ schemaVersion: 1; collectedAt: string; item: ResourceOverviewItem }> {
+    validateRef(ref);
+    actor = await this.authorize(actor, [ref]);
+    if (!canReadResource(actor, ref)) throw new Error('RESOURCE_FORBIDDEN');
+    const detail = await this.dependencies.detail(ref, actor);
+    if (!detail) throw new Error('RESOURCE_NOT_FOUND');
+    const item = await this.buildOverviewItem(detail, actor, now);
+    await this.authorize(actor, [ref, ...item.impactScope]);
+    return { schemaVersion: 1, collectedAt: now.toISOString(), item };
+  }
+
   /**
    * Build one bounded, permission-filtered snapshot for the operations
    * dashboard. Every secondary lookup is best-effort: a missing observation,
@@ -296,100 +456,7 @@ export class ResourceDiagnosticService {
     actor = await this.authorize(actor);
     const inventory = await this.dependencies.list(actor) as ResourceDetail[] & { unavailableTypes?: ResourceType[] };
     const resources = [...new Map(inventory.filter(item => canReadResource(actor, item.resource)).map(item => [`${item.resource.type}:${item.resource.id}`, item])).values()].slice(0, MAX_LIST_ITEMS);
-    const items = await mapWithConcurrency(resources, OVERVIEW_CONCURRENCY, async (resource) => {
-      const gaps: string[] = [];
-      const mysql = resource.resource.type === 'instance' && resource.attributes.dbType === 'mysql';
-      const readObservations = (metricIds?: string[]) => this.dependencies.observations(resource.resource, actor,
-        metricIds ? { limit: metricIds.length, metricIds, now } : { limit: 32 })
-          .then((value) => ({ value, error: false }))
-          .catch(() => ({ value: [] as Observation[], error: true }));
-      const [compatibility, mysqlHealth, alertResult, relationResult] = await Promise.all([
-        readObservations(),
-        mysql ? readObservations(MYSQL_HEALTH_METRICS) : null,
-        this.dependencies.alerts(resource.resource, actor, MAX_ALERTS)
-          .then((value) => ({ value, error: false }))
-          .catch(() => ({ value: [] as Array<Record<string, unknown>>, error: true })),
-        this.dependencies.relations(resource.resource, actor)
-          .then((value) => ({ value, error: false }))
-          .catch(() => ({ value: [] as ResourceRelation[], error: true })),
-      ]);
-
-      const observationResult = mysqlHealth ?? compatibility;
-      if (observationResult.error) gaps.push('OBSERVATIONS_UNAVAILABLE');
-      if (mysqlHealth && compatibility.error) gaps.push('COMPATIBILITY_OBSERVATIONS_UNAVAILABLE');
-      if (alertResult.error) gaps.push('ALERTS_UNAVAILABLE');
-      if (relationResult.error) gaps.push('RELATIONS_UNAVAILABLE');
-
-      const indicators = mysql
-        ? observationResult.value.filter(entry => MYSQL_HEALTH_METRICS.includes(entry.metricId))
-        : observationResult.value;
-      // The oldest required sample governs how long a healthy conclusion remains current.
-      const { observation: observed, expired } = datedObservation(indicators, now.getTime(), mysql ? 'oldest' : 'latest');
-      const observedAt = observed?.observedAt?.toISOString() ?? null;
-      const formalStale = mysql && indicators.some(entry => entry.reason === 'stale_observation');
-      const freshness: ResourceFreshness = !observed
-        ? 'missing'
-        : !expired && !formalStale && now.getTime() - observed.observedAt!.getTime() <= OBSERVATION_FRESHNESS_MS
-          ? 'fresh'
-          : 'stale';
-      if (freshness === 'missing') gaps.push('OBSERVATIONS_EMPTY');
-      else if (freshness === 'stale') gaps.push(expired ? 'OBSERVATIONS_EXPIRED' : 'OBSERVATIONS_STALE');
-      const futureObservation = indicators.some((entry) => {
-        const observedAtMs = finiteDateMs(entry.observedAt);
-        return observedAtMs !== null && observedAtMs > now.getTime();
-      });
-      if (futureObservation) gaps.push('OBSERVATIONS_FUTURE');
-      const completeMysqlHealth = !mysql || MYSQL_HEALTH_METRICS.every(id => indicators.some(entry =>
-        entry.metricId === id && entry.value !== null && Number.isFinite(entry.value) && entry.value >= 0));
-
-      const quality = indicators.length === 0
-        ? 'unknown' as const
-        : indicators.some((entry) => entry.quality === 'invalid' || entry.quality === 'degraded')
-          ? 'degraded' as const
-          : !completeMysqlHealth || indicators.some((entry) => entry.quality === 'unknown' || entry.value === null)
-            ? 'partial' as const
-            : 'good' as const;
-      const activeAlerts = [...new Map([...alertResult.value].reverse().filter(activeAlert).map((alert, index) => [String(alert.id ?? `${resource.resource.type}:${resource.resource.id}:unknown:${index}`), alert])).values()];
-      const unresolvedAlerts = activeAlerts.length;
-      if (alertResult.value.length >= MAX_ALERTS) gaps.push('ALERTS_TRUNCATED');
-      if (observationResult.value.length >= 32) gaps.push('OBSERVATIONS_TRUNCATED');
-      const severityOrder = ['critical', 'error', 'warning', 'warn', 'info'];
-      const alertSeverity = activeAlerts.map(alert => String(alert.level ?? alert.severity ?? 'info').toLowerCase()).sort((a, b) => (severityOrder.indexOf(a) < 0 ? 9 : severityOrder.indexOf(a)) - (severityOrder.indexOf(b) < 0 ? 9 : severityOrder.indexOf(b)))[0];
-      let status = resource.resource.type === 'instance' ? String(resource.attributes.healthStatus ?? resource.status ?? 'unknown') : resource.status || 'unknown';
-      if (mysql) {
-        status = 'unknown';
-        if (resource.status === 'error') status = 'unavailable';
-        else if (unresolvedAlerts > 0) status = alertSeverity === 'critical' || alertSeverity === 'error' ? 'critical' : 'warning';
-        else if (resource.status === 'active' && freshness === 'fresh' && quality === 'good' && !futureObservation
-          && indicators.every(entry => isUsableMetricObservation(entry, now.getTime()))
-          && !alertResult.error && alertResult.value.length < MAX_ALERTS) status = 'healthy';
-      }
-      const impactScope = relationResult.value
-        .map((relation) => relation.source.type === resource.resource.type && relation.source.id === resource.resource.id
-          ? relation.target : relation.source)
-        .filter((candidate) => canReadResource(actor, candidate))
-        .filter((candidate) => !(candidate.type === resource.resource.type && candidate.id === resource.resource.id))
-        .filter((candidate, index, all) => all.findIndex((item) => item.type === candidate.type && item.id === candidate.id) === index)
-        .slice(0, 64);
-
-      return {
-        resource: resource.resource,
-        label: resource.label,
-        status,
-        attributes: resource.attributes,
-        observations: [...(mysqlHealth?.value ?? []), ...compatibility.value].slice(0, 32),
-        alertIds: activeAlerts.map((alert, index) => String(alert.id ?? `${resource.resource.type}:${resource.resource.id}:unknown:${index}`)),
-        alertSeverity,
-        alertsTruncated: alertResult.value.length >= MAX_ALERTS,
-        quality,
-        freshness,
-        observedAt,
-        unresolvedAlerts,
-        relationCount: relationResult.value.length,
-        impactScope,
-        gaps,
-      } satisfies ResourceOverviewItem;
-    });
+    const items = await mapWithConcurrency(resources, OVERVIEW_CONCURRENCY, (resource) => this.buildOverviewItem(resource, actor, now));
 
     const byType: Record<ResourceType, number> = { instance: 0, server: 0, network_device: 0 };
     const byStatus: Record<string, number> = {};
@@ -397,7 +464,7 @@ export class ResourceDiagnosticService {
       byType[item.resource.type] += 1;
       byStatus[item.status] = (byStatus[item.status] ?? 0) + 1;
     }
-    await this.authorize(actor, items.map(item => item.resource));
+    await this.authorize(actor, [...items.map(item => item.resource), ...items.flatMap(item => item.impactScope)]);
     const unresolvedAlerts = new Set(items.flatMap(item => item.alertIds)).size;
     const impactedResources = new Set(items.flatMap((item) => item.impactScope.map((ref) => `${ref.type}:${ref.id}`))).size;
     const hasGaps = items.some((item) => item.gaps.length > 0);
@@ -560,10 +627,11 @@ export class ResourceDiagnosticService {
     const collectedAt = new Date().toISOString();
     const resource = await this.dependencies.detail(ref, actor);
     if (!resource) throw new Error('RESOURCE_NOT_FOUND');
+    const alertReadable = hasPermission(new Set(actor.permissions), 'alert:view');
     const [observations, relations, alerts] = await Promise.all([
       this.dependencies.observations(ref, actor, { limit: MAX_OBSERVATIONS }),
       this.dependencies.relations(ref, actor),
-      this.dependencies.alerts(ref, actor, MAX_ALERTS),
+      alertReadable ? this.dependencies.alerts(ref, actor, MAX_ALERTS) : Promise.resolve([]),
     ]);
     const relatedRefs = relations
       .map((relation) => relation.source.type === ref.type && relation.source.id === ref.id ? relation.target : relation.source)
@@ -581,7 +649,7 @@ export class ResourceDiagnosticService {
         if (!relatedResource) return null;
         const [relatedObservations, relatedAlerts] = await Promise.all([
           this.dependencies.observations(relatedRef, actor, { limit: MAX_RELATED_OBSERVATIONS }),
-          this.dependencies.alerts(relatedRef, actor, MAX_RELATED_ALERTS),
+          alertReadable ? this.dependencies.alerts(relatedRef, actor, MAX_RELATED_ALERTS) : Promise.resolve([]),
         ]);
         return {
           resource: relatedResource,
@@ -616,7 +684,8 @@ export class ResourceDiagnosticService {
     }
     if (!observations.length) gaps.push({ scope: 'observation', code: 'OBSERVATIONS_EMPTY' });
     if (!relations.length) gaps.push({ scope: 'relation', code: 'RELATIONS_EMPTY' });
-    if (!alerts.length) gaps.push({ scope: 'alert', code: 'ALERTS_EMPTY' });
+    if (!alertReadable) gaps.push({ scope: 'alert', code: 'ALERTS_FORBIDDEN' });
+    else if (!alerts.length) gaps.push({ scope: 'alert', code: 'ALERTS_EMPTY' });
     let semanticMetrics: unknown;
     if (this.dependencies.semantic) {
       try { semanticMetrics = await this.dependencies.semantic(ref, actor); }
@@ -657,6 +726,79 @@ function shouldQueryResourceType(actor: ActorContext, type: 'server' | 'network_
   return ids.some((id) => Number.isInteger(id) && id > 0);
 }
 
+type BindingState = 'bound' | 'unbound' | 'stopped' | 'unknown';
+
+function parseBindingPayloadState(rawPayload: unknown): BindingState {
+  if (!rawPayload) return 'unbound';
+  let payload: Record<string, any> | null = null;
+  if (typeof rawPayload === 'string') {
+    try { payload = JSON.parse(rawPayload) as Record<string, any>; } catch { return 'unknown'; }
+  } else if (typeof rawPayload === 'object') {
+    payload = rawPayload as Record<string, any>;
+  }
+  if (!payload) return 'unbound';
+  if (payload.envelope === 'template-stopped') return 'stopped';
+  if (
+    payload.policy?.enabled === false
+    || payload.binding?.overrides?.enabled === false
+    || payload.pending?.plan?.settings?.enabled === false
+    || payload.resolved?.settings?.enabled === false
+    || payload.effective?.resolved?.settings?.enabled === false
+    || payload.effective?.resolved?.plan?.settings?.enabled === false
+    || payload.effective?.resolved?.plan?.policy?.enabled === false
+  ) {
+    return 'stopped';
+  }
+  const pins = payload.binding?.template_pins;
+  const hasTemplatePins = Array.isArray(pins) && pins.length > 0;
+  const hasPackage = Boolean(payload.binding?.package?.id);
+  const hasEffective = Boolean(payload.effective?.resolved?.plan?.binding || payload.effective?.resolved?.plan?.releases);
+  return hasTemplatePins || hasPackage || hasEffective ? 'bound' : 'unbound';
+}
+
+async function readBindingStates(refs: ResourceRef[]): Promise<Map<string, BindingState> | null> {
+  if (!refs.length) return new Map();
+  const pool = dbConnection.getPool();
+  if (!pool) return null;
+  const keys = [...new Set(refs.map(ref => `${ref.type}:${ref.id}`))];
+  try {
+    const placeholders = keys.map(() => '?').join(',');
+    const [rows] = await pool.execute<any[]>(
+      `SELECT resource_key, payload FROM metric_policy_bindings WHERE resource_key IN (${placeholders})`,
+      keys,
+    );
+    const map = new Map<string, BindingState>();
+    for (const key of keys) map.set(key, 'unbound');
+    for (const row of rows) map.set(String(row.resource_key), parseBindingPayloadState(row.payload));
+    return map;
+  } catch {
+    return null;
+  }
+}
+
+function attachBindingState(detail: ResourceDetail, states: Map<string, BindingState> | null): ResourceDetail {
+  if (!states) {
+    return {
+      ...detail,
+      attributes: {
+        ...detail.attributes,
+        bindingState: 'unknown',
+        templateBound: null,
+      },
+    };
+  }
+  const key = `${detail.resource.type}:${detail.resource.id}`;
+  const bindingState = states.get(key) ?? 'unbound';
+  return {
+    ...detail,
+    attributes: {
+      ...detail.attributes,
+      bindingState,
+      templateBound: bindingState === 'bound',
+    },
+  };
+}
+
 async function defaultList(actor: ActorContext): Promise<ResourceDetail[]> {
   const unavailableTypes: ResourceType[] = [];
   const failed = (type: ResourceType) => { unavailableTypes.push(type); return []; };
@@ -681,6 +823,7 @@ async function defaultList(actor: ActorContext): Promise<ResourceDetail[]> {
     const dto = publicServerDto(server as unknown as Record<string, unknown>) as Record<string, any>;
     result.push({ resource: ref, label: String(dto.label ?? dto.host ?? `server-${ref.id}`), status: String(dto.status ?? 'unknown'), attributes: {
       host: dto.host ?? null, port: dto.port == null ? null : Number(dto.port), osType: dto.os_type ?? null,
+      lastCheckAt: dto.last_check_at ? new Date(dto.last_check_at).toISOString() : null,
       collectionEnabled: Boolean(dto.collection_enabled),
     } });
   }
@@ -690,10 +833,13 @@ async function defaultList(actor: ActorContext): Promise<ResourceDetail[]> {
     const dto = publicNetworkDeviceDto(device as unknown as Record<string, unknown>) as Record<string, any>;
     result.push({ resource: ref, label: String(dto.label ?? dto.name ?? dto.host ?? `network-device-${ref.id}`), status: String(dto.status ?? 'unknown'), attributes: {
       host: dto.host ?? null, site: dto.site ?? null, vendor: dto.vendor ?? null, model: dto.model ?? null,
+      lastCheckAt: dto.last_check_at ? new Date(dto.last_check_at).toISOString() : null,
       collectionEnabled: Boolean(dto.collection_enabled),
     } });
   }
-  return Object.assign(result, { unavailableTypes });
+  const bindingStates = await readBindingStates(result.map(item => item.resource));
+  const enriched = result.map(item => attachBindingState(item, bindingStates));
+  return Object.assign(enriched, { unavailableTypes });
 }
 
 async function formalObservations(ref: ResourceRef, actor: ActorContext, options: Parameters<ObservationReader>[2] = {}): Promise<Observation[]> {
@@ -713,7 +859,7 @@ async function defaultAlerts(ref: ResourceRef, actor: ActorContext, limit = MAX_
     return Array.isArray(result) ? result : result.items ?? [];
   }
   const pool = dbConnection.getPool();
-  if (!pool) return [];
+  if (!pool) throw new Error('ALERTS_STORE_UNAVAILABLE');
   const [rows] = await pool.execute<any[]>(
     `SELECT id, target_type AS targetType, network_device_id AS networkDeviceId, level, title, message, status, metric_name AS metricName, metric_value AS metricValue, created_at AS createdAt
      FROM alerts WHERE network_device_id = ? ORDER BY created_at DESC LIMIT ${limit}`, [ref.id]);
@@ -723,7 +869,12 @@ async function defaultAlerts(ref: ResourceRef, actor: ActorContext, limit = MAX_
 export const resourceDiagnosticService = new ResourceDiagnosticService({
   semantic: (ref, actor) => metricConsumerService.query(actor, { resource: ref, view: 'core' }),
   list: defaultList,
-  detail: async (ref, actor) => resourceService.detail(actor, ref),
+  detail: async (ref, actor) => {
+    const detail = await resourceService.detail(actor, ref);
+    if (!detail) return null;
+    const bindingStates = await readBindingStates([ref]);
+    return attachBindingState(detail, bindingStates);
+  },
   observations: sourceControlledObservations(operationalSource, formalObservations),
   relations: async (ref, actor) => resourceService.currentRelations(actor, ref),
   alerts: defaultAlerts,

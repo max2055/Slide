@@ -6,17 +6,22 @@ import "./app-card.js";
 import "./app-empty-state.js";
 import "./template-event-evidence.js";
 import { readResourceContext } from "./resource-scope-context.js";
+const MAX_EVENT_WINDOW_MS = 31 * 86400000;
 @customElement("resource-event-context")
 export class ResourceEventContext extends LitElement {
   @state() private value: any = null;
   @state() private error = "";
   @state() private busy = false;
   @state() private offset = 0;
+  @state() private returnTo = "";
+  @state() private windowExceeded: { from: string; to: string } | null = null;
   private generation = 0;
   private erase = () => {
     this.generation++;
     this.value = null;
     this.busy = false;
+    this.returnTo = "";
+    this.windowExceeded = null;
     this.error = "权限已变更，请返回资源重新打开。";
   };
   connectedCallback() {
@@ -31,42 +36,65 @@ export class ResourceEventContext extends LitElement {
     window.removeEventListener("slide-session-expired", this.erase);
     super.disconnectedCallback();
   }
+  private shrinkWindowTo31Days() {
+    if (!this.windowExceeded) return;
+    const toMs = Date.parse(this.windowExceeded.to);
+    if (!Number.isFinite(toMs)) return;
+    const nextFrom = new Date(toMs - MAX_EVENT_WINDOW_MS).toISOString();
+    const url = new URL(location.href);
+    url.searchParams.set("from", nextFrom);
+    url.searchParams.set("to", new Date(toMs).toISOString());
+    history.replaceState(history.state, "", url);
+    this.offset = 0;
+    void this.load();
+  }
   private async load() {
     const g = ++this.generation;
     this.value = null;
     this.error = "";
+    this.windowExceeded = null;
     this.busy = true;
     try {
       const c = readResourceContext();
+      this.returnTo = c?.returnTo ?? "";
       if (!c) throw Error("资源或观察窗口无效，请返回来源。");
-      const r = await authFetch("/api/metrics/query", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          resource: c.resource,
-          view: "all",
-          history: true,
-          from: c.from,
-          to: c.to,
-          bucket_ms: Math.max(60000, Math.ceil((Date.parse(c.to) - Date.parse(c.from)) / 1440)),
+      if (Date.parse(c.to) - Date.parse(c.from) > MAX_EVENT_WINDOW_MS) {
+        this.windowExceeded = { from: c.from, to: c.to };
+        throw Error("窗口内事件查询上限为 31 天，当前观察窗口已超出限制。");
+      }
+      const [r, eventsResponse] = await Promise.all([
+        authFetch("/api/metrics/query", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(15000),
+          body: JSON.stringify({
+            resource: c.resource,
+            view: "core",
+            history: true,
+            history_context_only: true,
+            from: c.from,
+            to: c.to,
+            bucket_ms: 86400000,
+          }),
         }),
-      });
+        authFetch(
+          "/api/alerts/events?" +
+            new URLSearchParams({
+              resource: `${c.resource.type}:${c.resource.id}`,
+              from: c.from,
+              to: c.to,
+              limit: "50",
+              offset: String(this.offset),
+            }),
+          { signal: AbortSignal.timeout(15000) },
+        ),
+      ]);
       if (!r.ok)
         throw Error(r.status === 403 ? "无权读取该资源事件" : `事件读取失败（${r.status}）`);
       const data = await r.json();
       if (g !== this.generation) return;
       if (!data.history_context || !Array.isArray(data.history_context.events))
         throw Error("事件上下文不可用，不能据此判断没有事件");
-      const eventsResponse = await authFetch(
-        "/api/alerts/events?" +
-          new URLSearchParams({
-            resource: `${c.resource.type}:${c.resource.id}`,
-            from: c.from,
-            to: c.to,
-            limit: "50",
-            offset: String(this.offset),
-          }),
-      );
       if (!eventsResponse.ok)
         throw Error(
           eventsResponse.status === 403
@@ -106,7 +134,12 @@ export class ResourceEventContext extends LitElement {
         ${this.busy ? html`<p role="status">正在读取事件与历史规则…</p>` : nothing}${
           this.error
             ? html`<p role="alert">${this.error}</p>
-                <button class="btn btn-refresh" @click=${this.load}>重试</button>`
+                <div style="display:flex;flex-wrap:wrap;gap:var(--space-sm);margin-bottom:var(--space-md);">
+                  ${this.windowExceeded
+                    ? html`<button class="btn-primary" type="button" @click=${() => this.shrinkWindowTo31Days()}>缩短为窗口末尾 31 天继续</button>`
+                    : html`<button class="btn btn-refresh" type="button" @click=${this.load}>重试</button>`}
+                  ${this.returnTo ? html`<a class="btn" href=${this.returnTo}>返回资源详情</a>` : nothing}
+                </div>`
             : nothing
         }
         ${

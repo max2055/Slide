@@ -80,7 +80,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
           { id: "scenes", label: "场景分配", requiredPermission: "llm:view" },
         ],
       },
-      { id: "prompts", label: "提示词管理", path: "/settings/ai/prompts", icon: "book" },
+      { id: "prompts", label: "提示词管理", path: "/settings/ai/prompts", icon: "book", requiredPermission: "ai:view" },
       { id: "profiles", label: "调查 Profiles", path: "/settings/ai/profiles", icon: "bot", requiredPermission: "ai:view" },
       { id: "policies", label: "调查策略", path: "/settings/ai/policies", icon: "bookmark", requiredPermissions: ['ai:view'] },
       { id: "budget", label: "有效预算", path: "/settings/ai/budget", icon: "gauge", requiredPermissions: ['ai:view', 'config:manage'] },

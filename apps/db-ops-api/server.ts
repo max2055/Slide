@@ -73,7 +73,7 @@ import { instanceDatabaseService } from './src/instance-database-service.js';
 import { llmDatabaseService } from './src/llm-database-service.js';
 import { publicLLMProvider } from './src/llm/public-provider.js';
 import { resolveProviderFromBaseUrl, getProvider } from './src/llm/provider-catalog.js';
-import { alertDatabaseService } from './src/alert-database-service.js';
+import { alertDatabaseService, resolveAlertTarget } from './src/alert-database-service.js';
 import { alertRuleTemplateService } from './src/alert-rule-template-service.js';
 import { metricsDatabaseService } from './src/metrics-database-service.js';
 import { metricConsumerService } from './src/metrics/consumers/runtime.js';
@@ -408,6 +408,23 @@ async function start() {
   await llmService.initialize();
 
   await metricRegistry.initialize();
+  databaseService.setInstanceConfigLoader(async (id) => {
+    const instance = await instanceDatabaseService.getInstanceById(id);
+    if (!instance || (instance.lifecycle_state && instance.lifecycle_state !== 'available')) return null;
+    const password = await instanceDatabaseService.getInstancePassword(id);
+    if (!password) return null;
+    return {
+      name: instance.name,
+      config: {
+        host: instance.host,
+        port: instance.port,
+        user: instance.username,
+        password,
+        database: instance.database_name || (instance.db_type === 'postgresql' ? 'postgres' : undefined),
+        db_type: instance.db_type,
+      },
+    };
+  });
   apiInitialized = true;
   };
 
@@ -830,17 +847,18 @@ async function start() {
   fastify.put('/api/user/preferences', { preHandler: [verifyToken] }, async (request, reply) => {
     try {
       const userId = (request as any).user.userId;
-      const { preferences } = request.body as { preferences: Record<string, unknown> };
-      if (!preferences || typeof preferences !== 'object') {
+      const body = request.body as { preferences?: unknown } | null | undefined;
+      const preferences = body && typeof body === 'object' ? body.preferences : undefined;
+      if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences)) {
         return reply.code(400).send({ error: 'preferences 必须是对象' });
       }
-      const result = await userPreferenceService.savePreferences(userId, preferences);
+      const result = await userPreferenceService.savePreferences(userId, preferences as Record<string, unknown>);
       if (!result.success) {
         return reply.code(400).send(result);
       }
-      reply.send(result);
+      return reply.send(result);
     } catch (error: any) {
-      reply.code(500).send({ error: '保存偏好失败：' + error.message });
+      return reply.code(500).send({ error: '保存偏好失败：' + error.message });
     }
   });
 
@@ -1002,15 +1020,27 @@ async function start() {
 
   async function requireAlertAccess(request: any, reply: any, alertId: number, minLevel: 'read-only' | 'read-write' = 'read-only') {
     const alert = await alertDatabaseService.getAlertAccessTarget(alertId);
+    if (!alert) {
+      reply.code(404).send({ error: '告警不存在' });
+      return null;
+    }
     const permissions = new Set<string>(Array.isArray(request.user?.permissions) ? request.user.permissions : []);
-    const targetType = alert?.target_type
-      || (alert?.network_device_id != null ? 'network_device' : alert?.server_id != null ? 'server' : 'instance');
-    const targetAllowed = targetType === 'network_device'
-      ? hasPermission(permissions, minLevel === 'read-only' ? 'network_devices:view' : 'network_devices:manage')
-      : targetType === 'server'
-        ? hasPermission(permissions, minLevel === 'read-only' ? 'servers:view' : 'servers:manage')
-        : true;
-    if (!alert || !targetAllowed || (alert.instance_id != null && !hasInstanceAccess(request.user, alert.instance_id, minLevel))) {
+    const resolved = resolveAlertTarget(alert);
+    const boundary = request.user?.resourceBoundary;
+    const isUnrestrictedAdmin = permissions.has('*') && !boundary;
+    let targetAllowed = false;
+    if (resolved.anomaly) {
+      targetAllowed = isUnrestrictedAdmin;
+    } else if (resolved.target_type === 'network_device') {
+      targetAllowed = hasPermission(permissions, minLevel === 'read-only' ? 'network_devices:view' : 'network_devices:manage')
+        && (!boundary?.networkDeviceIds || boundary.networkDeviceIds.includes(resolved.network_device_id!));
+    } else if (resolved.target_type === 'server') {
+      targetAllowed = hasPermission(permissions, minLevel === 'read-only' ? 'servers:view' : 'servers:manage')
+        && (!boundary?.serverIds || boundary.serverIds.includes(resolved.server_id!));
+    } else if (resolved.target_type === 'instance') {
+      targetAllowed = hasInstanceAccess(request.user, resolved.instance_id!, minLevel);
+    }
+    if (!targetAllowed) {
       reply.code(404).send({ error: '告警不存在' });
       return null;
     }
@@ -1480,6 +1510,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       if (bodyError) return reply.code(400).send(bodyError);
       const result = await instanceDatabaseService.updateInstance(Number(id), data);
       if (result.success) {
+        if (['host', 'port', 'username', 'password', 'database_name', 'db_type'].some(k => data && Object.prototype.hasOwnProperty.call(data, k))) {
+          await databaseService.removeConnection(Number(id)).catch(() => undefined);
+        }
         reply.send({ message: '更新成功' });
       } else {
         reply.code(400).send({ error: result.error });
@@ -1931,13 +1964,26 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         correlationId: user.requestId,
       });
       if (operation.state !== 'queued') return reply.code(409).send({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: operation.id, state: operation.state });
-      const result = await approvalService.submitForApproval({
-        instance_id: targetInstanceId,
-        sql_text: String(sql_text),
-        submitted_by: user.userId,
-        target_database: typeof database_name === 'string' ? database_name : undefined,
-        operation_id: operation.id,
-      });
+      try {
+        // Atomically claim the queued operation before LLM evaluation/insertion so
+        // concurrent replays with the same Idempotency-Key never create duplicate approvals.
+        await operationService.transition(operation.id, 'claimed', 'APPROVAL_EVALUATING', user.userId);
+      } catch {
+        return reply.code(409).send({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: operation.id });
+      }
+      let result: Awaited<ReturnType<typeof approvalService.submitForApproval>>;
+      try {
+        result = await approvalService.submitForApproval({
+          instance_id: targetInstanceId,
+          sql_text: String(sql_text),
+          submitted_by: user.userId,
+          target_database: typeof database_name === 'string' ? database_name : undefined,
+          operation_id: operation.id,
+        });
+      } catch (submitError) {
+        await operationService.transition(operation.id, 'unknown', 'APPROVAL_SUBMIT_FAILED', user.userId).catch(() => undefined);
+        throw submitError;
+      }
       if (result.request_id) await operationService.setApproval(operation.id, result.request_id);
       await operationService.transition(operation.id, 'waiting_approval', 'NEEDS_APPROVAL', user.userId, { approvalRequestId: result.request_id ?? null, commandType: classification.commandType });
       return reply.send({ ...result, operationId: operation.id, correlationId: user.requestId });
@@ -2278,7 +2324,11 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.get('/api/database/instances/:id/databases', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
     const { id } = request.params as any;
     try {
-      const conn = databaseService.getConnection(Number(id));
+      const instanceId = Number(id);
+      if (!databaseService.getConnection(instanceId)) {
+        await databaseService.ensureConnectionAlive(instanceId);
+      }
+      const conn = databaseService.getConnection(instanceId);
       if (!conn) return reply.send([]);
       if (conn.db_type === 'postgresql' && conn.pgClient) {
         const res = await conn.pgClient.query('SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname');
@@ -3735,10 +3785,12 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       if (!notificationWorkflowStore) return reply.code(503).send({ error: '通知工作流尚未就绪' });
       const { limit = '50' } = request.query as { limit?: string };
       try {
-        const jobs=await notificationWorkflowStore.listDeadLetters(Number(limit)),visible=[];
-        for(const j of jobs){try{if(await deliveryStore.inspect(j.id,(request as any).user))visible.push(j);}catch(e){if(!(e instanceof PolicyError&&e.status===403))throw e;}}
+        const jobs = await notificationWorkflowStore.listDeadLetters(Number(limit));
+        const visible = await deliveryStore.filterDeadLetters(jobs, (request as any).user);
         return reply.send(visible);
       } catch (error: any) {
+        if (error instanceof ActorAuthenticationError) return reply.code(401).send({ error: 'DELIVERY_AUTH' });
+        if (error instanceof PolicyError) return reply.code(error.status).send({ error: error.code });
         return reply.code(500).send({ error: error.message });
       }
     },

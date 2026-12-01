@@ -70,6 +70,10 @@ export async function registerAlertListRoute(fastify:FastifyInstance,verifyToken
       const actor = (request as FastifyRequest & { user: ActorContext }).user;
       const permissions = new Set(actor.permissions);
       const q = request.query as any;
+      const alertId = q.alert_id === undefined ? undefined : Number(q.alert_id);
+      if (alertId !== undefined && (!Number.isSafeInteger(alertId) || alertId <= 0)) {
+        return reply.code(400).send({ error: 'alert_id 必须为正整数' });
+      }
       const instanceId = q.instance_id === undefined ? undefined : Number(q.instance_id);
       if (instanceId !== undefined && (!Number.isSafeInteger(instanceId) || instanceId <= 0)) {
         return reply.code(400).send({ error: 'instance_id 必须为正整数' });
@@ -78,6 +82,7 @@ export async function registerAlertListRoute(fastify:FastifyInstance,verifyToken
         return reply.code(403).send({ error: '无权访问该实例' });
       }
       const alerts = await alertDatabaseService.getAlerts({
+        alert_id: alertId,
         instance_id: instanceId,
         allowed_instance_ids: getAccessibleInstanceIds(actor),
         allowed_server_ids: hasPermission(permissions, 'servers:view') ? actor.resourceBoundary?.serverIds ?? null : [],

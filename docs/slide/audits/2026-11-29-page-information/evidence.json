@@ -1,0 +1,169 @@
+{
+  "auditDate": "2026-11-29",
+  "baselineCommit": "a9ca6b27c84165dba15a021d7c4d654956a77633",
+  "worktreeIncludesUncommittedChanges": true,
+  "method": "当前前端经 Vite 加载。桌面浏览器使用隔离会话、合成数据及受控 HTTP/WebSocket 响应。",
+  "browser": "Microsoft Edge 158.0.4370.45",
+  "primaryViewport": [
+    1440,
+    900
+  ],
+  "checks": {
+    "overview": [
+      {
+        "viewport": [
+          1366,
+          768
+        ],
+        "documentWidth": 1366,
+        "selectedAfterClick": "告警资源 6"
+      },
+      {
+        "viewport": [
+          1440,
+          900
+        ],
+        "documentWidth": 1440,
+        "selectedAfterClick": "告警资源 6"
+      },
+      {
+        "viewport": [
+          1920,
+          1080
+        ],
+        "documentWidth": 1920,
+        "selectedAfterClick": "告警资源 6"
+      }
+    ],
+    "navigation": {
+      "visibleSidebarEntries": [
+        "AI 工作台",
+        "对话",
+        "资源概览",
+        "网络设备",
+        "服务器",
+        "数据库",
+        "事件中心",
+        "SQL 工作台",
+        "自动化任务",
+        "报表中心",
+        "可信运维知识",
+        "审批中心",
+        "审计中心",
+        "平台状态",
+        "问题反馈",
+        "设置"
+      ],
+      "matchedOptions": {
+        "资源概览": [],
+        "SQL 工作台": [],
+        "可信运维知识": [],
+        "报表中心": [],
+        "平台状态": [],
+        "自动化任务": [],
+        "问题反馈": [],
+        "SQL 控制台": [
+          "SQL 控制台\n执行受实例权限、SQL 边界与审批约束"
+        ]
+      }
+    },
+    "sqlResultAfterSwitch": {
+      "active": "标签 2",
+      "instance": "样例报表库 (MYSQL @ reports.example.invalid:3306)",
+      "editor": "\n",
+      "result": "样例订单库 A 标签"
+    },
+    "sqlApproval": {
+      "autoExecuteInitiallyChecked": true,
+      "confirmation": "- dialog \"批量通过\":\n  - text: 批量通过\n  - button \"Close dialog\": ×\n  - text: 确认对选中的\n  - strong: \"1\"\n  - text: 项请求执行通过操作？\n  - textbox \"审批备注\":\n    - /placeholder: 审批备注（可选）\n  - button \"取消\"\n  - button \"确认通过\""
+    },
+    "investigation": {
+      "input": {
+        "lifecycle": "closed",
+        "problemStatus": "unconfirmed",
+        "analysisResults": 0
+      },
+      "progress": [
+        "- text: 未开始 已关闭 问题：未确认 资源调查 · 创建于 2026/11/29 12:56:12",
+        "- complementary \"建议下一步\": 建议下一步 已完成闭环 核对事实证据，按需创建处置计划。 ① 证据采集 → ② 形成结论 → ③ 核实/处置 → ④ 关闭验证 ✓"
+      ]
+    },
+    "partialInventory": {
+      "unavailableTypes": [
+        "instance"
+      ],
+      "freshBrowserSession": true,
+      "visible": [
+        "- text: \"数据库: 数据不可用 保留上次成功快照\"",
+        "- button \"告警资源 至少 0\": 告警资源 至少 0 按资源去重",
+        "- button \"未解决告警 至少 0\": 未解决告警 至少 0 包含已确认但未解决",
+        "- button \"采集异常资源 至少 0\": 采集异常资源 至少 0 最近观测有效 1/1",
+        "- text: 当前观测未发现异常 最近观测有效 1/1"
+      ]
+    },
+    "attention503": "- text: 暂无待处理事项\n- link \"全部调查\":\n  - /url: /workbench?workspaceTab=investigations\n- link \"全部行动\":\n  - /url: /workbench?workspaceTab=actions\n- button \"刷新\"\n- alert: 待处理事项读取失败：服务暂不可用，未能确认请求结果。",
+    "cronViewOnlyConfirmation": "- dialog \"手动触发\":\n  - text: 手动触发\n  - button \"Close dialog\": ×\n  - paragraph:\n    - text: 确认立即执行「\n    - strong: 每日维护窗口检查\n    - text: 」？\n  - button \"取消\"\n  - button \"确认执行\"",
+    "executionControl503": "执行控制配置不可用，系统按安全默认值运行。",
+    "caseSourceQuality": {
+      "notices": 11,
+      "complete": 10,
+      "issue": "来源完整性：部分结果 · 未截断 · 无后续页"
+    }
+  },
+  "screenshotsSha256": {
+    "approval.png": "28ecc197a5576a18612f275426fa6f07247b146ae5073470d3103369a2462f46",
+    "closed.png": "f15dad990807a2591b9bb7c46a0f9bd61a98c1e41a48c5cb3b731c2df9382723",
+    "cron.png": "171215217572475f7cf17a2d925e30b101744b9625478cc2b8106ef1563084e3",
+    "knowledge.png": "480367b9e16ae53fcbe3453e4b4deb06c9efdec769f5b029221cdcbbf2db5339",
+    "palette.png": "86400b46d16eb9069ecd1f19390da8c2f2ec3b99a52bea4e612828a85a445c7b",
+    "partial.png": "c9d4a4b6139274f1c3ded23cf979019f847e09283c655ec9103269a3de7ae718",
+    "security.png": "119c82ac5913b5ed9aa6482b125ba19a9b14ca9a833228bb20d54324603a4112",
+    "sql.png": "d42da79794b8eff4b62ca711d538bd1f85c407f53fd489566ffa2f422ff6ddf7"
+  },
+  "citedSourcesSha256": {
+    "apps/db-ops-api/server.ts": "72559eaf19621ec1f2004d27e32874789b1d63e97ca67f4efaec8c49b15df771",
+    "apps/db-ops-api/src/cron/cron-manager.ts": "413ff83c79d595932eda562499d9063f7acdf9975eac59b72e6e0ad823701b9b",
+    "apps/db-ops-api/src/cron/cron-routes.ts": "f4d66f7d7bd4f57474298d1e2322287e31b767105a05c5e77de88520f5c5b4ae",
+    "apps/db-ops-api/src/investigations/workflow.mysql.test.ts": "85ec025e3d8c9175431ec82fdd82da181c60e66f293b0053937eaadd8dcb3829",
+    "apps/db-ops-api/src/metrics/templates/authoring-routes.ts": "dc95fe27a349238d02dbf14440281058b254535fdb99997c563d1733b2d472a6",
+    "apps/db-ops-api/src/metrics/templates/auto-sync.ts": "634a89a38feb51f54670c0eb235f1afa59b69b903aa489b8a1d51a17ad46e164",
+    "apps/db-ops-api/src/report-service.ts": "c80959f758bf0dc636e7ae90723abdbb2d0cc287795de13de4bb3af2cc58f5da",
+    "apps/db-ops-api/src/report-target.ts": "ce648a672aa0bbc47a40c76b49a0a1c78020ed0a5bed465091b3b3d6234d0a68",
+    "apps/db-ops-api/src/security/agent-tool-approval-service.ts": "15a59ac5564a0518f6ae921a1e84006931bcf8a93d74cb8cd4d0a88c5b968afd",
+    "apps/db-ops-api/src/sql-executor.ts": "d49ab52733e217db54c5ed40b4b8114d728ef0d1ac7a78f556c62088618d6391",
+    "apps/db-ops-api/src/workflows/delivery-store.ts": "8fc66c8732a71743b33c9257f8bb5d83f6ba42ee7c6d113b55c36671d7649552",
+    "docs/slide/requirements/current-version-scope.md": "81423bcf6a57d697588f697b9171f514d97d5f7fab446ee0342406579b295f05",
+    "frontend/src/app/i18n/locales/zh-CN.ts": "d0a8d1d2986841f24dd16f94c19b4fd519c113d6c8f4fedb611baf8b9afb193a",
+    "frontend/src/app/ui/app-navigation.ts": "dd436bd72cf1b4ce9785edbc49815a14b978e6960ed68de14963b3bdcae2fe3f",
+    "frontend/src/app/ui/components/instance-diagnosis-modal.ts": "b5a0a0ab7e66bb8122f64ef01d0270b6d4653a6aa79c04e257951ff703e7f50c",
+    "frontend/src/app/ui/components/investigation-attention.ts": "88130ecc6dd1ed6ad5bec994be4091b84be03946a1dea9f048d0f1ff68250898",
+    "frontend/src/app/ui/components/notification-deliveries.ts": "482cf2d203be332b542fbfdbbca9e7d2c93036f3b889c6d405be6cba30d5e7a7",
+    "frontend/src/app/ui/components/resource-metric-browser.ts": "bb2df2d6819430f9dd474cd394b28627a6b9fbd2cadf5c39460514f6dd8804e6",
+    "frontend/src/app/ui/components/resource-metrics-table.ts": "fe768e8da7a0a2c73a59c7d59a53f4b45df82b4736975dab79f3ebafc573f590",
+    "frontend/src/app/ui/components/template-governance.ts": "a33004700e04c5c43a0b149fda9c61bc43461bfb66322d43b99a2619608f1df2",
+    "frontend/src/app/ui/components/template-library.ts": "ac515168306cd9eec61e315f26ff79c12451400d053ce99482c42678cb2e7a01",
+    "frontend/src/app/ui/navigation.ts": "14ce7b77de30ae9ed97fd1c5c15f46da40b751d15b8f28887959237d9b5754a4",
+    "frontend/src/app/ui/settings-navigation.ts": "09ae8e4921f911ce8fb744c6b6a83b4b48d8cfdafdf5fafed89c1470dd75acef",
+    "frontend/src/app/ui/views/agent-security-policy.ts": "85a8322c0cdfc2c4e1a80c1d3a0e5c9be297735f5fde043579e9a452ece1ebef",
+    "frontend/src/app/ui/views/approval-dashboard.ts": "1db1370381f44695d29cb2353fdd14f240d35bc9db3f2ff752a123e53243d48e",
+    "frontend/src/app/ui/views/chat.ts": "fc9e5c7ba56a01abe53f41e25a5506b0c6b6365b7cbbd076ccf4a197b759ad2e",
+    "frontend/src/app/ui/views/command-palette.ts": "e8d007407f0dff1e633c978ecfc344704a936f08c24aad3860ef079624435aa2",
+    "frontend/src/app/ui/views/cron-jobs-settings.ts": "cae99ca7bdcca32753abdb9ac5783190c853bf216aeaed21d9481b56d9d2befc",
+    "frontend/src/app/ui/views/dashboard.ts": "92ea7a4ab470c544051da86691010f24221ec13b5e5aeb8f23c1e46a10ef2848",
+    "frontend/src/app/ui/views/feedback-page.ts": "0f7ff80f71b1a95f36c5122094ddc5168693a77622035ce5bdad689624df5676",
+    "frontend/src/app/ui/views/health-center.ts": "550a184410b69398a890c6bd7d6b8c852c46d457401d159fafe41214ce923ac2",
+    "frontend/src/app/ui/views/instance-detail.ts": "c62f577f3337c86512ca881b8065ca0cd8c11d7b500760741f6c8cb025669dc1",
+    "frontend/src/app/ui/views/investigation-detail.ts": "1f8d82e3579e37d627d8bafb729bd96ce9bcca53afa870eb90e870c864cf0d7a",
+    "frontend/src/app/ui/views/investigation-governance.ts": "7ad6abf41172f9803f5a546a5bee719e592745b543c04a4fb318c3bfc3a3cf15",
+    "frontend/src/app/ui/views/llm-config.ts": "cddf95c702da2adeb43e5f93f80d772604332a51ce26e7a5a2d55928a42b5403",
+    "frontend/src/app/ui/views/network-devices-page.ts": "1ab7b5ad28bf2c6824042ec9552684f38300f61e2fc83537b4da34e5f30580c9",
+    "frontend/src/app/ui/views/operations-actions.ts": "b17046bca7a8a6df57c742816ba9902dce72c2e9b7714ee255961f23af517ca6",
+    "frontend/src/app/ui/views/operations-knowledge.ts": "0091cd8fdd11aac0e6b2eb9ea97ed8717550c033e9888e5587b4e31bb4358f28",
+    "frontend/src/app/ui/views/prompt-settings.ts": "12406048c83421148d1c808fbcb1c84a6ed475b2f0131ba76ed8956b1e0b1154",
+    "frontend/src/app/ui/views/rbac-page.ts": "aaa98b58a411dcb701007a838827b219150a83b8e09e6b8c73d313bcec7f52eb",
+    "frontend/src/app/ui/views/reports.ts": "01edffc88956e8f041b8d83f5f3363d644c4a498f2d0c4857379d776ad75310e",
+    "frontend/src/app/ui/views/server-detail.ts": "5dc930e6eacf40812fab5f1181857f3a0151fea4881edc2475b0ee803e430f3c",
+    "frontend/src/app/ui/views/sql-console.ts": "e4923f36e788e4f88b568ea0d15362bc85d87cc22e4a8504a784252c950aef2b",
+    "frontend/src/app/ui/views/system-audit.ts": "9a000dca059952641755d9c8c3ccf9d3974a3c08260ee20a4efb47afc84e3f9c"
+  }
+}

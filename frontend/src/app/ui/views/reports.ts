@@ -18,7 +18,7 @@ import { readReportDetail, readReportHistory, type Report, type ReportPreviewRes
 
 type ReportTarget = 'instance' | 'server';
 type ReadState = 'loading' | 'ready' | 'error';
-type Preview = { report: Report; trigger: HTMLButtonElement } & (ReportPreviewResult | { state: 'loading' });
+type Preview = { report: Report; trigger?: HTMLButtonElement } & (ReportPreviewResult | { state: 'loading' });
 
 const previewMessages = {
   'no-content': '这份报表未保存正文。可尝试下载原报表。',
@@ -305,8 +305,8 @@ export class ReportsPage extends LitElement {
       font-size: var(--text-sm); font-weight: 600; color: var(--text-strong);
     }
     .field-input {
-      padding: 8px 10px; border: 1px solid var(--border);
-      border-radius: var(--radius-md); background: var(--input);
+      padding: 8px 10px; border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md); background: var(--input-bg);
       color: var(--text); font-size: var(--text-base);
     }
     .cfg-toggle { cursor: pointer; }
@@ -347,13 +347,16 @@ export class ReportsPage extends LitElement {
   @state() private deletingConfig: ReportConfig | null = null;
   @state() private deleting = false;
   @state() private configForm: Partial<ReportConfig> & { instance_id?: number } = {};
+  @state() private configTargetType: ReportTarget = 'instance';
   @state() private saving = false;
+  @state() private highlightedReportId: number | null = null;
+  private pendingReportId: number | null = null;
 
   private reportTypes: ReportType[] = [
-    { type: "health", icon: "activity", title: "健康检查报告", desc: "数据库实例健康状态全面检查" },
-    { type: "performance", icon: "zap", title: "性能分析报告", desc: "SQL 性能分析和索引优化建议" },
-    { type: "slow_query", icon: "clock", title: "慢查询报告", desc: "慢查询日志分析和性能瓶颈识别" },
-    { type: "capacity", icon: "trending-up", title: "容量规划报告", desc: "存储使用趋势和扩容建议" },
+    { type: "health", icon: "activity", title: "健康指标快照报告", desc: "导出数据库实例已采集语义指标明细（含质量、新鲜度、覆盖率与数据来源）" },
+    { type: "performance", icon: "zap", title: "性能指标快照报告", desc: "按当前观察窗口导出实例语义指标明细；如需慢 SQL 明细请生成「慢查询报告」" },
+    { type: "slow_query", icon: "clock", title: "慢查询报告", desc: "基于实例慢查询记录导出 Top 慢 SQL、耗时与执行分布" },
+    { type: "capacity", icon: "trending-up", title: "容量指标快照报告", desc: "按当前观察窗口导出实例语义指标明细（不含自动扩容建议）" },
     { type: "server_health", icon: "server", title: "服务器巡检报告", desc: "检查所选服务器的健康状态并评分" },
   ];
 
@@ -369,6 +372,14 @@ export class ReportsPage extends LitElement {
   }
 
   override firstUpdated() {
+    const rawReportId = new URLSearchParams(window.location.search).get('reportId');
+    if (rawReportId && /^[1-9]\d*$/.test(rawReportId)) {
+      const id = Number(rawReportId);
+      if (Number.isSafeInteger(id) && id > 0) {
+        this.pendingReportId = id;
+        this.highlightedReportId = id;
+      }
+    }
     this.refreshReadData();
     this.loadTargets('instance');
     this.loadTargets('server');
@@ -384,8 +395,17 @@ export class ReportsPage extends LitElement {
       const data = await response.json();
       const rows = scope === 'server' && !Array.isArray(data) ? data?.servers : data;
       if (!Array.isArray(rows)) throw new Error();
-      if (scope === 'instance') this.instances = rows;
-      else this.servers = rows;
+      if (scope === 'instance') {
+        this.instances = rows;
+        if (this.showConfigDialog && !this.editingConfig && this.configTargetType === 'instance' && !this.configForm.instance_id && rows.length > 0) {
+          this.configForm = { ...this.configForm, instance_id: rows[0].id, server_id: undefined };
+        }
+      } else {
+        this.servers = rows;
+        if (this.showConfigDialog && !this.editingConfig && this.configTargetType === 'server' && !this.configForm.server_id && rows.length > 0) {
+          this.configForm = { ...this.configForm, server_id: rows[0].id, instance_id: undefined };
+        }
+      }
       this.targetReads = { ...this.targetReads, [scope]: 'ready' };
     } catch {
       this.targetReads = { ...this.targetReads, [scope]: 'error' };
@@ -452,6 +472,17 @@ export class ReportsPage extends LitElement {
       this.reports = [...new Map(reports.map(report => [report.id, report])).values()];
       this.historyBatch = lastBatch;
       this.historyError = null;
+      if (this.pendingReportId !== null) {
+        const target = this.reports.find(report => report.id === this.pendingReportId);
+        if (target) {
+          this.pendingReportId = null;
+          this.highlightedReportId = target.id;
+          this.selectedTargetType = isServerReport(target) ? 'server' : 'instance';
+          this.historyBrowser.query = '';
+          this.historyBrowser.page = 1;
+          void this._view(target);
+        }
+      }
       if (!append) await this.loadStats();
     } catch (error) {
       if (this.isConnected && this.historyBatch === initialBatch) {
@@ -614,8 +645,8 @@ export class ReportsPage extends LitElement {
                     </thead>
                     <tbody>
                       ${repeat(historyPage.rows, report => report.id, report => html`
-                        <tr>
-                          <td class="report-title">${report.name || report.title}</td>
+                        <tr style=${this.highlightedReportId === report.id ? 'background:var(--accent-subtle);' : ''}>
+                          <td class="report-title">${report.name || report.title} <span style="font-size:11px;color:var(--muted);">#${report.id}</span></td>
                           <td style="text-align:center;"><span class="type-badge">${this._reportTypeLabel(report.type)}</span></td>
                           <td style="text-align:center;">
                             <span class="type-badge" style="font-size:10px;background:${servers ? 'rgba(34,197,94,0.12);color:var(--ok)' : 'rgba(59,130,246,0.12);color:var(--info)'}">${servers ? '服务器' : '实例'}</span>
@@ -658,10 +689,10 @@ export class ReportsPage extends LitElement {
 
   private _reportTypeLabel(type?: string): string {
     const labels: Record<string, string> = {
-      health: "健康检查",
-      performance: "性能分析",
+      health: "健康指标快照",
+      performance: "性能指标快照",
       slow_query: "慢查询",
-      capacity: "容量规划",
+      capacity: "容量指标快照",
       server_health: "服务器巡检",
     };
     return type ? labels[type] || type : '—';
@@ -689,11 +720,12 @@ export class ReportsPage extends LitElement {
   }
 
   private _resetForm() {
+    this.configTargetType = 'instance';
     this.configForm = {
       name: '',
       cron: '',
       type: 'health',
-      instance_id: undefined, server_id: undefined,
+      instance_id: this.instances[0]?.id, server_id: undefined,
       format: 'html',
       notification_channel_ids: [],
       enabled: true,
@@ -708,6 +740,7 @@ export class ReportsPage extends LitElement {
 
   private _openEditDialog(cfg: ReportConfig) {
     this.editingConfig = cfg;
+    this.configTargetType = cfg.server_id || cfg.type === 'server_health' ? 'server' : 'instance';
     this.configForm = { ...cfg };
     this.showConfigDialog = true;
   }
@@ -727,7 +760,7 @@ export class ReportsPage extends LitElement {
     } catch (err: any) {
       cfg.enabled = originalEnabled;
       this.requestUpdate();
-      showToast(`Failed to toggle status: ${err.message}`, 'error');
+      showToast(`更新定时报表状态失败：${err.message}`, 'error');
     }
   }
 
@@ -754,13 +787,34 @@ export class ReportsPage extends LitElement {
 
   private async _saveConfig() {
     const { name, cron, type, instance_id, server_id, format, enabled, notification_channel_ids } = this.configForm;
-    if (!name || !cron || !type || (!!instance_id === !!server_id)) {
-      showToast('Please fill in all required fields', 'warning');
+    const isServerTarget = this.configTargetType === 'server';
+    const isServerType = type === 'server_health';
+    if (isServerTarget !== isServerType) {
+      showToast('报表类型与目标类型不匹配，请重新选择', 'warning');
+      return;
+    }
+    const trimmedName = (name ?? '').trim();
+    const trimmedCron = (cron ?? '').trim();
+    const missing: string[] = [];
+    if (!trimmedName) missing.push('名称');
+    if (!trimmedCron) missing.push('Cron 表达式');
+    if (!type) missing.push('报表类型');
+    if (isServerTarget ? !server_id : !instance_id) {
+      missing.push(isServerTarget ? '服务器' : '数据库实例');
+    }
+    if (missing.length > 0) {
+      showToast(`请完善必填项：${missing.join('、')}`, 'warning');
       return;
     }
     const body = JSON.stringify({
-      name, cron, type, instance_id: instance_id ?? null, server_id: server_id ?? null,
-      format, enabled, notification_channel_ids,
+      name: trimmedName,
+      cron: trimmedCron,
+      type,
+      instance_id: isServerTarget ? null : (instance_id ?? null),
+      server_id: isServerTarget ? (server_id ?? null) : null,
+      format,
+      enabled,
+      notification_channel_ids,
     });
     this.saving = true;
     try {
@@ -788,7 +842,7 @@ export class ReportsPage extends LitElement {
       this.showConfigDialog = false;
       this.loadConfigs();
     } catch (err: any) {
-      showToast(`Failed to save: ${err.message}`, 'error');
+      showToast(`保存定时报表失败：${err.message}`, 'error');
     } finally {
       this.saving = false;
     }
@@ -796,13 +850,20 @@ export class ReportsPage extends LitElement {
 
   private _renderConfigDialogs() {
     const set = (key: keyof ReportConfig, value: unknown) => { this.configForm = { ...this.configForm, [key]: value }; };
+    const isServerTarget = this.configTargetType === 'server';
+    const compatibleTypes = this.reportTypes.filter(t => (t.type === 'server_health') === isServerTarget);
+    const currentType = compatibleTypes.some(t => t.type === this.configForm.type)
+      ? this.configForm.type!
+      : (compatibleTypes[0]?.type ?? (isServerTarget ? 'server_health' : 'health'));
     return html`
       ${this.showConfigDialog ? html`<app-dialog .open=${true} size="md" .closeOnOverlay=${false} title=${this.editingConfig ? '编辑定时报表' : '新建定时报表'} @app-dialog-close=${() => this.showConfigDialog = false}>
         <app-form-field label="名称" required><input class="field-input" .value=${this.configForm.name ?? ''} @input=${(e: Event) => set('name', (e.target as HTMLInputElement).value)}></app-form-field>
         <app-form-field label="Cron 表达式" required hint="例如：0 0 9 * * *"><input class="field-input" .value=${this.configForm.cron ?? ''} @input=${(e: Event) => set('cron', (e.target as HTMLInputElement).value)}></app-form-field>
-        <app-form-field label="报表类型" required><select class="field-input" .value=${this.configForm.type ?? 'health'} @change=${(e: Event) => set('type', (e.target as HTMLSelectElement).value)}>${this.reportTypes.map(t => html`<option value=${t.type}>${t.title}</option>`)}</select></app-form-field>
-        <app-form-field label="目标类型" required><select class="field-input" .value=${this.configForm.server_id ? 'server' : 'instance'} @change=${(e: Event) => { const server = (e.target as HTMLSelectElement).value === 'server'; this.configForm = { ...this.configForm, instance_id: server ? undefined : this.instances[0]?.id, server_id: server ? this.servers[0]?.id : undefined, type: server ? 'server_health' : 'health' }; }}><option value="instance">数据库实例</option><option value="server">服务器</option></select></app-form-field>
-        ${this.configForm.server_id ? html`<app-form-field label="服务器" required><select class="field-input" .value=${String(this.configForm.server_id)} @change=${(e: Event) => set('server_id', Number((e.target as HTMLSelectElement).value))}>${this.servers.map(s => html`<option value=${s.id}>${s.host}</option>`)}</select></app-form-field>` : html`<app-form-field label="数据库实例" required><select class="field-input" .value=${String(this.configForm.instance_id ?? '')} @change=${(e: Event) => set('instance_id', Number((e.target as HTMLSelectElement).value))}>${this.instances.map(i => html`<option value=${i.id}>${i.name}</option>`)}</select></app-form-field>`}
+        <app-form-field label="目标类型" required><select class="field-input" aria-label="定时报表目标类型" .value=${this.configTargetType} @change=${(e: Event) => { const nextTarget = ((e.target as HTMLSelectElement).value === 'server' ? 'server' : 'instance') as ReportTarget; this.configTargetType = nextTarget; const server = nextTarget === 'server'; this.configForm = { ...this.configForm, instance_id: server ? undefined : this.instances[0]?.id, server_id: server ? this.servers[0]?.id : undefined, type: server ? 'server_health' : 'health' }; }}><option value="instance" .selected=${!isServerTarget}>数据库实例</option><option value="server" .selected=${isServerTarget}>服务器</option></select></app-form-field>
+        <app-form-field label="报表类型" required><select class="field-input" aria-label="定时报表类型" .value=${currentType} @change=${(e: Event) => set('type', (e.target as HTMLSelectElement).value)}>${compatibleTypes.map(t => html`<option value=${t.type} .selected=${t.type === currentType}>${t.title}</option>`)}</select></app-form-field>
+        ${isServerTarget
+          ? html`<app-form-field label="服务器" required><select class="field-input" aria-label="定时报表服务器" .value=${String(this.configForm.server_id ?? '')} @change=${(e: Event) => set('server_id', Number((e.target as HTMLSelectElement).value) || undefined)}><option value="">请选择服务器</option>${this.servers.map(s => html`<option value=${s.id} .selected=${s.id === this.configForm.server_id}>${s.host}</option>`)}</select></app-form-field>`
+          : html`<app-form-field label="数据库实例" required><select class="field-input" aria-label="定时报表数据库实例" .value=${String(this.configForm.instance_id ?? '')} @change=${(e: Event) => set('instance_id', Number((e.target as HTMLSelectElement).value) || undefined)}><option value="">请选择数据库实例</option>${this.instances.map(i => html`<option value=${i.id} .selected=${i.id === this.configForm.instance_id}>${i.name}</option>`)}</select></app-form-field>`}
         ${this._renderNotificationChannels(set)}
         <div slot="footer"><button class="btn" @click=${() => this.showConfigDialog = false}>取消</button><button class="btn-primary" ?disabled=${this.saving} @click=${this._saveConfig}>保存</button></div>
       </app-dialog>` : ''}
@@ -900,12 +961,12 @@ export class ReportsPage extends LitElement {
     </p>`;
   }
 
-  private async _view(report: Report, trigger: HTMLButtonElement) {
+  private async _view(report: Report, trigger?: HTMLButtonElement) {
     if (this.preview?.report.id === report.id && this.preview.state === 'loading') return;
     const pending = { report, trigger, state: 'loading' } as const;
     this.preview = pending;
     const result = await readReportDetail(report.id);
-    if (this.isConnected && this.preview === pending && trigger.isConnected) {
+    if (this.isConnected && this.preview === pending && (!trigger || trigger.isConnected)) {
       this.preview = { report, trigger, ...result };
     }
   }

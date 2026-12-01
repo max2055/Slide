@@ -6,6 +6,7 @@ vi.mock('../../../api/index.js', () => ({ authFetch: vi.fn() }));
 // Keep this regression focused on the parent detail DOM and its timers.
 vi.mock('../components/investigation-operation-context.ts', () => ({}));
 vi.mock('../components/resource-investigation-links.js', () => ({}));
+vi.mock('../components/resource-metric-browser.js', () => ({}));
 vi.mock('../components/instance-diagnosis-modal.js', () => ({}));
 
 afterEach(() => {
@@ -16,7 +17,7 @@ afterEach(() => {
 });
 
 describe('detail evidence ages independently of network refresh', () => {
-  it.each(['overview', 'capacity'])('%s downgrades its rendered evidence with auto-refresh off', async tab => {
+  it.each(['metrics', 'storage'])('%s downgrades its rendered evidence with auto-refresh off', async tab => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-10-21T04:00:00Z'));
     window.history.replaceState({}, '', '/');
@@ -39,19 +40,14 @@ describe('detail evidence ages independently of network refresh', () => {
     expect(element.refreshTimer).toBeNull();
 
     const content = () => element.shadowRoot!.textContent as string;
-    expect(content()).toContain('当前观测健康');
-    expect(content()).toContain(tab === 'overview' ? '新鲜' : '新鲜（5分钟内）');
+    expect(content()).toContain('正常');
+    if (tab === 'storage') expect(content()).toContain('新鲜（5分钟内）');
     const refresh = vi.spyOn(element, 'refreshCurrentTab');
     await vi.advanceTimersByTimeAsync(330_000);
     await element.updateComplete;
 
-    expect(content()).toContain('当前健康待确认');
-    expect(content()).not.toContain('当前观测健康');
-    if (tab === 'overview') {
-      expect(content()).toContain('当前证据不足以判断运行状态');
-      expect(content()).toContain('过期');
-      expect(content()).not.toContain('新鲜');
-    } else {
+    expect(content()).toContain('待确认');
+    if (tab === 'storage') {
       expect(content()).toContain('已过期（超过5分钟）');
       expect(content()).not.toContain('新鲜（5分钟内）');
       expect(content()).toContain('0.66 GiB');
@@ -71,10 +67,10 @@ describe('detail evidence ages independently of network refresh', () => {
     element.overview = { ...element.overview, observedAt: new Date().toISOString() };
     element.capacity = { ...element.capacity, observed_at: new Date().toISOString() };
     await element.updateComplete;
-    expect(content()).toContain('当前观测健康');
+    expect(content()).toContain('正常');
     await vi.advanceTimersByTimeAsync(330_000);
     await element.updateComplete;
-    expect(content()).toContain('当前健康待确认');
+    expect(content()).toContain('待确认');
     expect(authFetch).not.toHaveBeenCalled();
   });
 });

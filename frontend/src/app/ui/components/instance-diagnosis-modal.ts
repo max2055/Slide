@@ -13,6 +13,9 @@ export class InstanceDiagnosisModal extends LitElement {
   @property({ type: Boolean }) open = false;
   @property({ type: Object }) diagnosis: any = null;
   @property({ type: Boolean }) loading = false;
+  @property({ type: Boolean }) pendingConfirmation = false;
+  @property({ type: Boolean }) checkingStatus = false;
+  @property({ type: Number }) taskId: number | null = null;
   @property() error: string | null = null;
   @property({ type: Object }) diagnosisRecord: any = null;
   @property({ type: Object }) executionTrace: any = null;
@@ -53,6 +56,13 @@ export class InstanceDiagnosisModal extends LitElement {
   private _requestDiagnosis() {
     this.dispatchEvent(new CustomEvent("request-diagnosis", {
       detail: { instanceId: this.instanceId },
+      bubbles: true, composed: true,
+    }));
+  }
+
+  private _checkDiagnosisStatus() {
+    this.dispatchEvent(new CustomEvent("check-diagnosis-status", {
+      detail: { analysisId: this.taskId ?? this.diagnosisRecord?.id ?? this.diagnosis?.id ?? null },
       bubbles: true, composed: true,
     }));
   }
@@ -107,6 +117,27 @@ export class InstanceDiagnosisModal extends LitElement {
               </div>
             </div>
           `}
+        </div>
+      `;
+    }
+
+    if (this.pendingConfirmation) {
+      const effectiveTaskId = this.taskId ?? this.diagnosisRecord?.id ?? this.diagnosis?.id ?? null;
+      return html`
+        <div class="empty-state" role="status">
+          <div class="empty-title" style="color:var(--warn);">结果待确认</div>
+          <div class="empty-desc">
+            诊断任务${effectiveTaskId ? ` #${effectiveTaskId}` : ''}已由服务端受理，3 分钟内尚未读到终态，后台可能仍在执行或已完成。请通过只读查询核对原任务结果，避免重复发起。
+          </div>
+          ${this.error ? html`<div class="empty-desc" role="alert" style="color:var(--danger);">${this.error}</div>` : nothing}
+          <div style="display:flex;justify-content:center;gap:var(--space-sm);flex-wrap:wrap;">
+            ${effectiveTaskId ? html`
+              <button class="btn-primary" type="button" ?disabled=${this.checkingStatus} @click=${this._checkDiagnosisStatus}>
+                ${this.checkingStatus ? '查询中…' : `查询任务 #${effectiveTaskId} 结果`}
+              </button>
+              <a class="btn" href=${`/resource-diagnosis?resourceType=instance&resourceId=${this.instanceId}&analysisId=${effectiveTaskId}`}>查看原任务详情</a>
+            ` : nothing}
+          </div>
         </div>
       `;
     }

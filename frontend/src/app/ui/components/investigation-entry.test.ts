@@ -84,3 +84,51 @@ it('a live read rejection during save prevents late success from reopening denie
   expect(created).not.toHaveBeenCalled(); expect(view.querySelector('a')).toBeNull();
   expect(view.textContent).not.toContain('db.uptime_seconds'); expect((view as any).saving).toBe(false);
 });
+
+it('shrinks oversized 90-day trend window to 31 days, updates entry URL, loads once, and enables draft save', async () => {
+  const to = '2026-11-29T10:00:00.000Z';
+  const oversized = {
+    schemaVersion: 1 as const,
+    resourceRefs: [{ type: 'server' as const, id: 5, role: 'primary' as const }],
+    from: new Date(Date.parse(to) - 90 * 86_400_000).toISOString(),
+    to,
+    sourceEventIds: [],
+    returnTo: '/server-detail?id=5',
+  };
+  const expectedFrom = new Date(Date.parse(to) - 31 * 86_400_000).toISOString();
+  history.replaceState({}, '', `/workbench?entry=${encodeURIComponent(JSON.stringify(oversized))}`);
+  vi.mocked(investigationApi).mockResolvedValue({
+    context: { ...oversized, from: expectedFrom },
+    facts: [{ resource: { type: 'server', id: 5 }, metrics: [] }],
+    modelInvoked: false,
+  });
+
+  const view = new InvestigationEntry();
+  view.context = structuredClone(oversized);
+  document.body.append(view);
+  await view.updateComplete;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await view.updateComplete;
+
+  expect(vi.mocked(investigationApi)).not.toHaveBeenCalled();
+  expect(view.textContent).toContain('AI 事实调查观察窗口上限为 31 天');
+  const shrinkBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('缩短为窗口末尾 31 天继续')) as HTMLButtonElement;
+  expect(shrinkBtn).toBeTruthy();
+
+  shrinkBtn.click();
+  await view.updateComplete;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await view.updateComplete;
+
+  const calls = vi.mocked(investigationApi).mock.calls.filter(c => c[0] === '/entry-facts');
+  expect(calls).toHaveLength(1);
+  const sent = JSON.parse(String(calls[0][1]?.body));
+  expect(sent.from).toBe(expectedFrom);
+  expect(sent.to).toBe(to);
+  expect(sent.resourceRefs).toEqual(oversized.resourceRefs);
+  expect(JSON.parse(new URLSearchParams(location.search).get('entry')!)).toMatchObject({ from: expectedFrom, to });
+
+  const saveBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('保存调查草案')) as HTMLButtonElement;
+  expect(saveBtn).toBeTruthy();
+  expect(saveBtn.disabled).toBe(false);
+});

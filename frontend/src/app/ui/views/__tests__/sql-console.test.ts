@@ -256,3 +256,35 @@ describe('MAX-538 / #440 cleanup', () => {
     expect(subject.tabs[0]).toMatchObject({ sql: 'select 9', editorView: null });
   });
 });
+
+describe('SQL Console connection recovery entry', () => {
+  it('exposes permission-gated reconnect action and reloads schema after reload succeeds', async () => {
+    const subject = page();
+    subject.instances = [{ id: 12, name: 'new-db', db_type: 'mysql', host: '10.0.0.12', port: 3306 }];
+    subject.selectedId = 12;
+    subject.tabs = [{ id: 'tab-1', name: '查询 1', sql: 'SELECT 1', error: '[new-db] 实例未连接或重连失败', result: null, approvalResult: null, editorView: null }];
+    subject.activeTabId = 'tab-1';
+    subject.objectsError = '对象目录读取失败（HTTP 503）';
+
+    // Without instance:manage permission, recovery action is hidden
+    localStorage.setItem('permissions', JSON.stringify(['instance:view', 'instance:query']));
+    expect(subject._canReloadInstance).toBe(false);
+
+    // With instance:manage permission, recovery action triggers reload and clears stale error
+    localStorage.setItem('permissions', JSON.stringify(['instance:manage', 'instance:query']));
+    expect(subject._canReloadInstance).toBe(true);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/reload')) return Response.json({ success: true });
+      if (url.endsWith('/databases')) return Response.json(['app']);
+      if (url.endsWith('/schema-objects')) return Response.json([{ schema: 'app', tables: [] }]);
+      return Response.json([]);
+    });
+
+    await subject._reconnectSelectedInstance();
+    expect(fetchSpy).toHaveBeenCalledWith('/api/database/instances/12/reload', expect.objectContaining({ method: 'POST' }));
+    expect(subject.tabs[0].error).toBeNull();
+    expect(subject.objectsError).toBe('');
+    expect(subject.databases).toEqual(['app']);
+  });
+});

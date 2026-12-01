@@ -1,18 +1,32 @@
-import { LitElement, html, css } from "lit";
+import { LitElement, html, css, nothing } from "lit";
 import { customElement, state } from "lit/decorators.js";
 import { apiClient, authFetch, SESSION_EXPIRED_EVENT } from "../../../api/index.js";
 import type { NotificationDeliveryList } from "../../../api/generated/public-api.js";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
+import "./app-card.js";
+import "./app-badge.js";
+import "./app-empty-state.js";
 
 type Receipt = NotificationDeliveryList[number];
 type Attempt = Receipt["attempts"][number];
 type ReceiptRow = Pick<Receipt, "id" | "phase" | "job_state"> & {
-  alert_id: number | string;
-  channel_id: number | string;
+  alert_id: number | string | null;
+  alert_title?: string | null;
+  channel_id: number | string | null;
+  channel_name?: string | null;
   error_code?: Receipt["error_code"];
-  delivery?: Pick<NonNullable<Receipt["delivery"]>, "business_key" | "state"> & { error_code?: Receipt["error_code"] } | null;
-  attempts?: (Pick<Attempt, "attempt_number" | "status"> & { error_code?: Attempt["error_code"] })[] | null;
+  restricted?: boolean;
+  restriction_reason?: string | null;
+  delivery?: Pick<NonNullable<Receipt["delivery"]>, "business_key" | "state"> & { error_code?: Receipt["error_code"]; updated_at?: string | null } | null;
+  attempts?: (Pick<Attempt, "attempt_number" | "status"> & { error_code?: Attempt["error_code"]; created_at?: string | null; finished_at?: string | null })[] | null;
 };
+
+function formatAttemptTime(value: string | null | undefined): string {
+  if (!value) return "—";
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return value;
+  return new Date(ms).toLocaleString("zh-CN");
+}
 
 const invalidReceipt = "投递回执格式异常，请稍后重试。";
 const expiredSession = "登录已失效（HTTP 401），请重新登录后重试。";
@@ -33,10 +47,19 @@ function isOptionalErrorCode(value: unknown): value is string | null | undefined
 
 function isReceiptRow(row: unknown): row is ReceiptRow {
   if (!isRecord(row) || typeof row.id !== "string" || !row.id.trim()
-    || !isReceiptReference(row.alert_id) || !isReceiptReference(row.channel_id)
     || (row.phase !== "problem" && row.phase !== "recovery" && row.phase !== "escalation")
     || typeof row.job_state !== "string" || !row.job_state.trim()
     || !isOptionalErrorCode(row.error_code)) return false;
+
+  const isRestricted = row.restricted === true;
+  if (row.restricted !== undefined && typeof row.restricted !== "boolean") return false;
+  if (isRestricted) {
+    if (typeof row.restriction_reason !== "string" || !row.restriction_reason.trim()) return false;
+    if ((row.alert_id !== null && !isReceiptReference(row.alert_id))
+      || (row.channel_id !== null && !isReceiptReference(row.channel_id))) return false;
+  } else {
+    if (!isReceiptReference(row.alert_id) || !isReceiptReference(row.channel_id)) return false;
+  }
 
   // Historical receipts can omit delivery details or attempt history.
   if (row.delivery != null && (!isRecord(row.delivery) || typeof row.delivery.business_key !== "string"
@@ -55,21 +78,132 @@ export class NotificationDeliveries extends LitElement {
       :host {
         display: block;
       }
+      .header-title {
+        display: inline-flex;
+        align-items: center;
+        gap: var(--space-sm);
+      }
+      .header-count {
+        font-size: var(--text-xs);
+        font-weight: 500;
+        color: var(--muted);
+      }
+      .hint {
+        margin: 0 0 var(--space-md);
+        font-size: var(--text-sm);
+        color: var(--muted);
+      }
+      .status-box {
+        padding: var(--space-lg);
+        text-align: center;
+        color: var(--muted);
+        font-size: var(--text-sm);
+      }
+      .error-box {
+        padding: var(--space-md) var(--space-lg);
+        margin-bottom: var(--space-md);
+        border: 1px solid color-mix(in srgb, var(--danger) 25%, transparent);
+        border-radius: var(--radius-md);
+        background: var(--danger-subtle);
+      }
+      .error {
+        margin: 0;
+        color: var(--danger);
+        font-size: var(--text-sm);
+      }
       .scroll {
         overflow: auto;
+        max-height: 420px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
       }
       table {
         width: 100%;
-        border-collapse: collapse;
+        table-layout: fixed;
+        border-collapse: separate;
+        border-spacing: 0;
+        font-size: var(--text-base);
       }
-      td,
       th {
+        position: sticky;
+        top: 0;
+        z-index: 2;
+        padding: var(--space-md);
+        text-align: left;
+        font-weight: 600;
+        font-size: var(--text-xs);
+        color: var(--muted);
+        background: var(--bg-elevated);
+        border-bottom: 2px solid var(--border);
+        white-space: nowrap;
+        letter-spacing: 0.04em;
+      }
+      td {
         padding: var(--space-md);
         text-align: left;
         border-bottom: 1px solid var(--border);
+        color: var(--text);
+        vertical-align: top;
+        overflow-wrap: anywhere;
       }
-      .error {
-        color: var(--danger);
+      tbody tr {
+        transition: background var(--duration-fast) ease;
+      }
+      tbody tr:hover {
+        background: var(--bg-hover);
+      }
+      tbody tr:last-child td {
+        border-bottom: none;
+      }
+      .col-ref { width: 16%; }
+      .col-phase { width: 12%; }
+      .col-result { width: 20%; }
+      .col-detail { width: 52%; }
+      .attempt-summary {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: var(--space-xs);
+        font-size: var(--text-sm);
+        color: var(--text);
+      }
+      .attempt-code {
+        font-family: var(--font-mono, monospace);
+        font-size: var(--text-xs);
+        color: var(--muted);
+      }
+      details.receipt-details {
+        margin-top: var(--space-xs);
+      }
+      details.receipt-details summary {
+        cursor: pointer;
+        font-size: var(--text-xs);
+        color: var(--accent-text);
+        user-select: none;
+        width: fit-content;
+      }
+      details.receipt-details summary:hover {
+        text-decoration: underline;
+      }
+      .receipt-body {
+        margin-top: var(--space-xs);
+        padding: var(--space-sm) var(--space-md);
+        background: var(--bg-elevated);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        font-size: var(--text-xs);
+        color: var(--muted);
+      }
+      .receipt-body p {
+        margin: 0;
+        line-height: 1.6;
+      }
+      .receipt-body p + p {
+        margin-top: 2px;
+      }
+      .receipt-key {
+        font-family: var(--font-mono, monospace);
+        color: var(--text);
       }
     `,
   ];
@@ -180,44 +314,89 @@ export class NotificationDeliveries extends LitElement {
       ROLLOUT_ALERT_STALE: "配置版本已变化",
       DELIVERY_OUTCOME_UNCERTAIN: "投递结果未知",
       LEGACY_DELIVERY: "已有投递记录，未重复发送",
+      DELIVERY_PAYLOAD_INVALID: "受限 · 投递负载无效",
+      DELIVERY_SOURCE_MISSING: "受限 · 业务引用缺失",
     };
     const label = (code: string | null | undefined) => code == null ? "—" : Object.hasOwn(labels, code) ? labels[code] : code;
-    return html`<h3>投递回执</h3>
-      <button class="btn btn-refresh" .disabled=${this.busy} @click=${this.load}>
-        刷新投递回执
-      </button>
-      ${this.busy ? html`<p role="status">加载投递回执…</p>` : this.error ? html`<p role="alert" class="error">${this.error}</p>` : !this.rows.length ? html`<p>暂无可查看的投递回执</p>` : ""}
-      <p>未知结果需先核对原投递。重放沿用原投递身份；维护抑制的历史消息不补发。</p>
-      <div class="scroll">
-        <table>
-          <thead>
-            <tr>
-              <th>问题 / 渠道</th>
-              <th>阶段</th>
-              <th>结果</th>
-              <th>尝试与原因</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${this.rows.map(
-              (r) =>
-                html`<tr>
-                  <td>${r.alert_id} / ${r.channel_id}</td>
-                  <td>${label(r.phase)}</td>
-                  <td>${label(r.delivery?.state ?? r.job_state)}</td>
-                  <td>
-                    ${r.attempts?.length ?? 0} 次 ·
-                    ${label(r.delivery?.error_code ?? r.error_code)}
-                    <details>
-                      <summary>查看回执</summary>
-                      <p>投递身份：${r.delivery?.business_key ?? r.id}</p>
-                      ${(r.attempts ?? []).map((a) => html`<p>${a.attempt_number} · ${label(a.status)} · ${label(a.error_code)}</p>`)}
-                    </details>
-                  </td>
-                </tr>`,
-            )}
-          </tbody>
-        </table>
-      </div>`;
+    const resultVariant = (code: string | null | undefined): "ok" | "warn" | "danger" | "info" | "muted" => {
+      if (code === "sent" || code === "completed") return "ok";
+      if (code === "failed" || code === "dead_letter") return "danger";
+      if (code === "unknown" || code === "retryable") return "warn";
+      if (code === "sending" || code === "ready" || code === "queued") return "info";
+      return "muted";
+    };
+    return html`
+      <app-card variant="default">
+        <div slot="header" class="header-title">
+          <span>投递回执</span>
+          ${!this.busy && !this.error && this.rows.length ? html`<span class="header-count">${this.rows.length} 条</span>` : nothing}
+        </div>
+        <button slot="header" class="btn btn-refresh" .disabled=${this.busy} @click=${this.load}>
+          刷新投递回执
+        </button>
+        <p class="hint">未知结果需先核对原投递。重放沿用原投递身份；维护抑制的历史消息不补发。</p>
+        ${this.busy ? html`<div class="status-box" role="status">加载投递回执…</div>`
+        : this.error ? html`<div role="alert" class="error-box"><p class="error">${this.error}</p></div>`
+        : !this.rows.length ? html`<app-empty-state title="暂无可查看的投递回执" description="通知触发并执行投递后，回执记录将显示在这里。"></app-empty-state>`
+        : html`
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th class="col-ref">告警 / 渠道</th>
+                  <th class="col-phase">阶段</th>
+                  <th class="col-result">结果</th>
+                  <th class="col-time">最近尝试时间</th>
+                  <th class="col-detail">尝试与原因</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${this.rows.map((r) => {
+                  const stateCode = r.delivery?.state ?? r.job_state;
+                  const errCode = r.restriction_reason ?? r.delivery?.error_code ?? r.error_code;
+                  const latestAttempt = r.attempts?.[0];
+                  const latestAttemptTime = latestAttempt?.finished_at ?? latestAttempt?.created_at ?? r.delivery?.updated_at ?? null;
+                  const alertLabel = r.alert_title
+                    ? `${r.alert_title} (#${r.alert_id})`
+                    : r.alert_id != null ? `告警 #${r.alert_id}` : "告警引用缺失";
+                  const channelLabel = r.channel_name
+                    ? `${r.channel_name} (#${r.channel_id})`
+                    : r.channel_id != null ? `渠道 #${r.channel_id}` : "渠道引用缺失";
+                  return html`<tr>
+                    <td>
+                      <div>${alertLabel}</div>
+                      <div style="font-size:12px;color:var(--muted);">${channelLabel}</div>
+                    </td>
+                    <td><app-badge variant="muted">${label(r.phase)}</app-badge></td>
+                    <td>
+                      ${r.restricted
+                        ? html`<app-badge variant="warn">受限记录</app-badge>`
+                        : html`<app-badge variant=${resultVariant(stateCode)}>${label(stateCode)}</app-badge>`}
+                    </td>
+                    <td style="white-space:nowrap;font-size:12px;color:var(--muted);">${formatAttemptTime(latestAttemptTime)}</td>
+                    <td>
+                      <div class="attempt-summary">
+                        <span>${r.attempts?.length ?? 0} 次</span>
+                        <span>·</span>
+                        <span class="attempt-code">${label(errCode)}</span>
+                      </div>
+                      <details class="receipt-details">
+                        <summary>查看回执</summary>
+                        <div class="receipt-body">
+                          <p>投递身份：<span class="receipt-key">${r.delivery?.business_key ?? r.id}</span></p>
+                          ${(r.attempts ?? []).map((a) => {
+                            const attemptTime = a.finished_at ?? a.created_at;
+                            return html`<p>${a.attempt_number} · ${label(a.status)} · ${label(a.error_code)}${attemptTime ? ` · ${formatAttemptTime(attemptTime)}` : ''}</p>`;
+                          })}
+                        </div>
+                      </details>
+                    </td>
+                  </tr>`;
+                })}
+              </tbody>
+            </table>
+          </div>
+        `}
+      </app-card>`;
   }
 }

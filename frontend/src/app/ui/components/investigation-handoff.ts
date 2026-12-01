@@ -1,4 +1,4 @@
-import { LitElement, html, nothing } from 'lit';
+import { LitElement, css, html, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import type { InvestigationRecord } from '../controllers/investigation-api.ts';
 import type { InvestigationResultPage } from '../../../api/generated/public-api.ts';
@@ -29,7 +29,16 @@ export function handoffText(detail: InvestigationRecord, result?: Result): strin
 }
 @customElement('investigation-handoff')
 export class InvestigationHandoff extends LitElement {
-  static styles = operationsStyles;
+  static styles = [operationsStyles, css`
+    .handoff-intro { margin:0 0 12px; font-size:12.5px; color:var(--muted); line-height:1.55; }
+    .handoff-fold { margin:0 0 12px; border:1px solid var(--border); border-radius:8px; background:#fafbfd; padding:0 12px; }
+    .handoff-fold > summary { padding:9px 0; font-size:13px; font-weight:500; color:var(--accent-text); }
+    .handoff-fold pre { margin:0 0 10px; padding:10px 12px; border-radius:6px; background:var(--card); border:1px solid var(--border); font-size:12px; line-height:1.6; max-height:260px; overflow:auto; }
+    .handoff-footer { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    .handoff-plans { margin:0 0 12px; padding:10px 12px; border-radius:8px; background:#f3f7fc; border:1px solid #d4e3f3; }
+    .handoff-plans h3 { margin:0 0 6px; font-size:12.5px; color:var(--accent-text); }
+    .handoff-plans p { margin:4px 0 0; font-size:12.5px; }
+  `];
   @property({attribute:false}) detail?: InvestigationRecord;
   @property({attribute:false}) result?: Result;
   @state() private copied = false;
@@ -74,13 +83,19 @@ export class InvestigationHandoff extends LitElement {
   }
   render() {
     if(!this.detail)return nothing;
-    return html`<app-card><span slot="header">交接草案</span><p>从当前已加载记录整理，交接前核对原始证据与最新行动记录；不会调用模型或发布案例。</p>
-      <button class="btn btn-refresh" ?disabled=${this.actions.locked||this.feedback.locked||this.workflow.locked} @click=${this.readReferences}>读取关联行动与人工记录</button>
-      ${this.actions.loading||this.feedback.loading||this.workflow.loading?html`<p role="status">正在读取原记录…</p>`:nothing}
-      ${this.actions.error?html`<p role="status">${this.actions.error}</p>`:nothing}${this.feedback.error?html`<p role="status">${this.feedback.error}</p>`:nothing}
-      ${this.actions.data?.items.length?html`<section aria-label="原计划待办投影"><h3>关联原计划记录</h3>${this.actions.data.items.filter(p=>['pending_approval','approved'].includes(p.state)).map(p=>html`<p><a href=${`/workbench?workspaceTab=actions&plan=${encodeURIComponent(p.id)}`}>${p.content.resultVersion!==this.result?.version?'旧结果计划，仅供核对':p.state==='pending_approval'?'计划等待独立审批':'计划已批准，请核对原执行与验证状态'} · V${p.version}</a></p>`)}</section>`:nothing}
-      <details><summary>核对交接内容</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${this.text()}</pre></details>
-      <button class="btn" @click=${this.copy}>复制交接草案</button>${this.copied?html`<p role="status">已复制当前草案。</p>`:nothing}
-      ${this.error?html`<p role="alert">${this.error}</p>`:nothing}</app-card>`;
+    return html`<app-card>
+      <span slot="header">交接草案</span>
+      <button slot="header" class="btn btn-refresh" ?disabled=${this.actions.locked||this.feedback.locked||this.workflow.locked} @click=${this.readReferences}>读取关联行动与人工记录</button>
+      <p class="handoff-intro">从当前已加载记录整理，交接前请核对原始证据与最新行动记录；不会调用模型或发布案例。</p>
+      ${this.actions.loading||this.feedback.loading||this.workflow.loading?html`<p class="muted" role="status">正在读取原记录…</p>`:nothing}
+      ${this.actions.error?html`<p class="muted" role="status">${this.actions.error}</p>`:nothing}${this.feedback.error?html`<p class="muted" role="status">${this.feedback.error}</p>`:nothing}
+      ${this.actions.data?.items.length?html`<section class="handoff-plans" aria-label="原计划待办投影"><h3>关联原计划记录</h3>${this.actions.data.items.filter(p=>['pending_approval','approved'].includes(p.state)).map(p=>html`<p><a href=${`/workbench?workspaceTab=actions&plan=${encodeURIComponent(p.id)}`}>${p.content.resultVersion!==this.result?.version?'旧结果计划，仅供核对':p.state==='pending_approval'?'计划等待独立审批':'计划已批准，请核对原执行与验证状态'} · V${p.version}</a></p>`)}</section>`:nothing}
+      <details class="handoff-fold"><summary>核对交接内容</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${this.text()}</pre></details>
+      <div class="handoff-footer">
+        <button class="btn btn-sm" @click=${this.copy}>复制交接草案</button>
+        ${this.copied?html`<span class="muted" role="status">已复制当前草案</span>`:nothing}
+      </div>
+      ${this.error?html`<p role="alert">${this.error}</p>`:nothing}
+    </app-card>`;
   }
 }

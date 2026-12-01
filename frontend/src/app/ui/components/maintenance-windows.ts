@@ -1,6 +1,7 @@
 import { LitElement, html, css } from "lit";
 import { customElement, state } from "lit/decorators.js";
 import { authFetch } from "../../../api/index.js";
+import { generateUUID } from "../uuid.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
 import "./app-dialog.js";
 import "./app-form-field.js";
@@ -183,7 +184,7 @@ export class MaintenanceWindows extends LitElement {
     const intent = {
       id: row.id ?? null,
       body: {
-        operation_key: crypto.randomUUID(),
+        operation_key: generateUUID(),
         expected_revision: row.revision,
         ...(cancel ? { cancel: true } : { value }),
       },
@@ -325,12 +326,15 @@ export class MaintenanceWindows extends LitElement {
       ${!this.busy && !this.rows.length ? html`<p>暂无可查看的维护窗口</p>` : ""}
       <app-dialog
         .open=${!!d}
+        .closable=${!this.busy}
         title=${d?.cancelling ? "确认取消维护" : d?.id ? "编辑维护窗口" : "新建维护窗口"}
-        @app-dialog-close=${() => {
-          if (!this.busy) {
-            this.draft = null;
-            this.impact = false;
+        @app-dialog-close=${(e: Event) => {
+          if (this.busy) {
+            e.preventDefault();
+            return;
           }
+          this.draft = null;
+          this.impact = false;
         }}
       >
         ${

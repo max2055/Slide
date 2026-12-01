@@ -250,11 +250,32 @@ class AlertEventService {
   }
 
   /**
+   * 仅读取事件最小身份字段用于权限前置检查，不读取关联日志，
+   * 并在数据库不可用/查询失败时抛出异常，避免将存储故障误判为 404。
+   */
+  async getEventIdentityById(eventId: number): Promise<{ id: number; instance_id: number | null } | null> {
+    const pool = this.getPool();
+    if (!pool) throw new Error('EVENT_STORE_UNAVAILABLE');
+    const [events] = await pool.execute(
+      'SELECT id, instance_id FROM alert_events WHERE id = ?',
+      [eventId],
+    ) as any;
+    if (!Array.isArray(events) || events.length === 0) return null;
+    return {
+      id: Number(events[0].id),
+      instance_id: events[0].instance_id === null || events[0].instance_id === undefined ? null : Number(events[0].instance_id),
+    };
+  }
+
+  /**
    * 获取事件详情 + 关联告警 + 操作日志
    */
-  async getEventById(eventId: number): Promise<any | null> {
+  async getEventById(eventId: number, options?: { strict?: boolean }): Promise<any | null> {
     const pool = this.getPool();
-    if (!pool) return null;
+    if (!pool) {
+      if (options?.strict) throw new Error('EVENT_STORE_UNAVAILABLE');
+      return null;
+    }
 
     try {
       // 事件详情
@@ -293,6 +314,7 @@ class AlertEventService {
         logs: logs || [],
       };
     } catch (error) {
+      if (options?.strict) throw error;
       console.error('获取事件详情失败:', error);
       return null;
     }
@@ -543,7 +565,11 @@ class AlertEventService {
    * MTTR 统计（仅统计已解决/已关闭的事件）
    * MTTR = 从 created_at 到 resolved_at/closed_at 的时间（分钟）
    */
-  async getMTTRStats(allowedInstanceIds: readonly number[] | null = null, allowedEventIds?: readonly number[]): Promise<{
+  async getMTTRStats(
+    allowedInstanceIds: readonly number[] | null = null,
+    allowedEventIds?: readonly number[],
+    options?: { strict?: boolean },
+  ): Promise<{
     avg_mttr_minutes: number;
     median_mttr_minutes: number;
     p95_mttr_minutes: number;
@@ -551,6 +577,7 @@ class AlertEventService {
   }> {
     const pool = this.getPool();
     if (!pool) {
+      if (options?.strict) throw new Error('EVENT_STORE_UNAVAILABLE');
       return { avg_mttr_minutes: 0, median_mttr_minutes: 0, p95_mttr_minutes: 0, total_resolved: 0 };
     }
 
@@ -591,6 +618,7 @@ class AlertEventService {
         total_resolved: total,
       };
     } catch (error) {
+      if (options?.strict) throw error;
       console.error('获取 MTTR 统计失败:', error);
       return { avg_mttr_minutes: 0, median_mttr_minutes: 0, p95_mttr_minutes: 0, total_resolved: 0 };
     }
@@ -710,9 +738,13 @@ class AlertEventService {
     offset?: number;
     allowed_instance_ids?: readonly number[] | null;
     allowed_event_ids?: readonly number[];
+    strict?: boolean;
   }): Promise<any[]> {
     const pool = this.getPool();
-    if (!pool) return [];
+    if (!pool) {
+      if (query.strict) throw new Error('EVENT_STORE_UNAVAILABLE');
+      return [];
+    }
 
     try {
       let sql = `
@@ -770,6 +802,7 @@ class AlertEventService {
       const [rows] = await pool.execute(sql, params) as any;
       return rows;
     } catch (error) {
+      if (query.strict) throw error;
       console.error('搜索事件失败:', error);
       return [];
     }
@@ -862,7 +895,7 @@ class AlertEventService {
    */
   async getEventLogs(eventId: number): Promise<any[]> {
     const pool = this.getPool();
-    if (!pool) return [];
+    if (!pool) throw new Error('EVENT_LOGS_UNAVAILABLE');
 
     try {
       const [rows] = await pool.execute(
@@ -876,8 +909,9 @@ class AlertEventService {
         ...row,
         note: typeof row.details === 'string' ? row.details : JSON.stringify(row.details),
       }));
-    } catch {
-      return [];
+    } catch (error) {
+      throw new Error(error instanceof Error && error.message === 'EVENT_LOGS_UNAVAILABLE'
+        ? error.message : 'EVENT_LOGS_UNAVAILABLE');
     }
   }
 

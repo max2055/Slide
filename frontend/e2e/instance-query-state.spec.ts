@@ -82,8 +82,8 @@ test('real JWT -> live permissions -> production routes -> MySQL: empty, populat
     const before = await snapshot();
     const start = requests.length;
     const path = `/api/database/instances/991/${kind}`;
-    const tab = view.getByRole('tab', { name: label });
-    await expect(tab).toHaveAttribute('aria-selected', 'true');
+    const tab = view.getByRole('button', { name: label });
+    await expect(tab).toHaveAttribute('aria-pressed', 'true');
     const response = page.waitForResponse(value => new URL(value.url()).pathname === path);
     await tab.click();
     const status = (await response).status();
@@ -95,7 +95,7 @@ test('real JWT -> live permissions -> production routes -> MySQL: empty, populat
     expect(after).toEqual(before);
     return { kind, status, reads, before, after };
   };
-  await view.getByRole('tab', { name: '慢查询', exact: true }).focus(); await page.keyboard.press('Enter');
+  await view.getByRole('tab', { name: '性能与 SQL', exact: true }).focus(); await page.keyboard.press('Enter');
   await expect(view).toContainText('本次查询未返回慢查询记录'); await expect(view).toContainText('MySQL performance_schema');
   await expect(view).toContainText('统计起止时间未知'); await expect(view).not.toContainText('数据库运行良好');
   await capture(page, 'real-mysql-empty-1280-light');
@@ -107,12 +107,12 @@ test('real JWT -> live permissions -> production routes -> MySQL: empty, populat
   const connection = await target;
   const running = connection.query('SELECT SLEEP(4) AS max163_active_session');
   try {
-    await view.getByRole('tab', { name: '会话', exact: true }).click();
+    await view.getByRole('button', { name: '会话', exact: true }).click();
     await expect(view.locator('tbody')).toContainText('max163_active_session'); await expect(view).toContainText('活跃会话快照');
     await capture(page, 'real-mysql-active-session');
   } finally { await running; await connection.end(); }
   const sessionReselect = await reselect('sessions', /^会话/, '活跃会话快照');
-  await view.getByRole('tab', { name: /^慢查询/ }).click();
+  await view.getByRole('button', { name: /^慢查询/ }).click();
 
   const deniedUser = `max163_denied_${randomUUID().replaceAll('-', '').slice(0, 8)}`;
   const deniedPassword = randomUUID();
@@ -121,7 +121,7 @@ test('real JWT -> live permissions -> production routes -> MySQL: empty, populat
   try {
     connections.get(991).pool = deniedPool;
     const sourceRefused = page.waitForResponse(r => r.url().endsWith('/api/database/instances/991/topsql') && r.status() === 424);
-    await view.getByRole('tab', { name: /^慢查询/ }).click();
+    await view.getByRole('button', { name: /^慢查询/ }).click();
     expect(await (await sourceRefused).json()).toEqual({ error: 'SOURCE_PERMISSION_DENIED' });
     await expect(view.getByRole('alert')).toContainText('数据库账号无权读取慢查询统计');
     await expect(view.locator('tbody')).toHaveCount(0);
@@ -131,7 +131,7 @@ test('real JWT -> live permissions -> production routes -> MySQL: empty, populat
   try {
     const denied = page.waitForResponse(r => r.url().endsWith('/api/database/instances/991/topsql') && r.status() === 403);
     // Refreshing the tab goes through the live JWT authorization check.
-    await view.getByRole('tab', { name: /^慢查询/ }).click(); await denied;
+    await view.getByRole('button', { name: /^慢查询/ }).click(); await denied;
     await expect(view.getByRole('alert')).toContainText('无权'); await expect(view.locator('tbody')).toHaveCount(0);
     await capture(page, 'real-permission-revoked');
   } finally { await pool.query("INSERT INTO instance_permissions (user_id,instance_id,access_level) VALUES (991,991,'read-only')"); }
@@ -156,7 +156,10 @@ for (const kind of ['topsql', 'sessions'] as const) for (const [width, theme] of
     await route.fulfill(responses[mode] ?? { status: 200, json: [] });
   });
   const view = await open(page, theme, width);
-  const tab = view.getByRole('tab', { name: kind === 'topsql' ? '慢查询' : '会话', exact: true }); await tab.focus(); await page.keyboard.press('Enter');
+  await view.getByRole('tab', { name: '性能与 SQL', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  const tab = view.getByRole('button', { name: kind === 'topsql' ? '慢查询' : '会话', exact: true });
+  if (kind === 'sessions') { await tab.focus(); await page.keyboard.press('Enter'); }
   await expect(view).toContainText(kind === 'topsql' ? '加载慢查询数据' : '加载会话数据'); await capture(page, `controlled-${kind}-loading-${width}-${theme}`);
   mode = 'empty'; release(); await expect(view).toContainText('本次查询未返回'); await capture(page, `controlled-${kind}-empty-${width}-${theme}`);
   for (const [next, expected] of [

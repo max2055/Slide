@@ -7,6 +7,7 @@ import { displayTime } from '../views/diagnosis-presentation.ts';
 import "./app-data-table.js";
 import "./template-event-close.js";
 import { templateEventSourceLabel } from './template-event-source.js';
+import { hasListPermission } from './resource-list-access.js';
 const condition = (n: any, operands: Map<string, string>): string =>
   n?.node === "compare"
     ? `${n.select.item_id ? `${operands.get(n.select.item_id) ?? n.select.item_id} · ` : ""}${n.select.aggregation}${n.select.window_ms ? `(${n.select.window_ms / 1000}秒)` : ""} ${n.operator} ${n.threshold.value ?? n.threshold.name}`
@@ -195,8 +196,8 @@ export class TemplateEventEvidence extends LitElement {
         <dd>${d.evaluation?.state === 'stopped' ? '停止评估：没有有效指标提供者，原问题事实和恢复状态保留' : d.evaluation?.state === 'active' ? '当前提供者有效' : '当前评估状态待确认'}</dd>
         <dt>资源现时健康</dt>
         <dd>待核对，请查看当前资源。</dd>
-        <dt>处理状态</dt>
-        <dd>${({ open:'开放', investigating:'调查中', handled:'已处理', resolved:'已解决', closed:'已关闭' } as Record<string,string>)[d.processing.status] ?? '未知'} · 处理确认与指标恢复分别记录</dd>
+        <dt>告警确认状态</dt>
+        <dd>${({ unread: '未读（待确认）', read: '已读（待确认）', acknowledged: '已确认', resolved: '已解决', closed: '已关闭' } as Record<string, string>)[d.processing?.status] ?? '待确认'}${d.processing?.acknowledged_at ? ` · 确认于 ${displayTime(d.processing.acknowledged_at)}` : ''} · 告警确认与指标恢复分别记录</dd>
       </dl>
       <details>
         <summary>查看当时规则版本</summary>
@@ -206,7 +207,8 @@ export class TemplateEventEvidence extends LitElement {
       <p>
         <button
           class="btn"
-          ?disabled=${this.busy || Boolean(d.processing.acknowledged_at)}
+          ?disabled=${this.busy || Boolean(d.processing?.acknowledged_at) || !hasListPermission('alert:manage')}
+          title=${hasListPermission('alert:manage') ? '确认处理此告警' : '需要告警管理权限'}
           @click=${() => this.load(true)}
         >
           确认处理

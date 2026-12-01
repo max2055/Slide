@@ -38,10 +38,12 @@ it('shows the current published version in the library and read-only detail', as
   await settle();
   const root = element.shadowRoot!;
   const name = root.querySelector<HTMLButtonElement>('button[data-template-id="custom"]')!;
-  expect(name.closest('tr')?.textContent).toContain('已发布 · v2');
+  expect(name.closest('tr')?.textContent).toContain('已就绪');
+  expect(name.closest('tr')?.textContent).not.toContain('v2');
   name.click();
   await settle();
-  expect(root.querySelector('.title-meta')?.textContent).toContain('已发布 · v2');
+  expect(root.querySelector('.title-meta')?.textContent).toContain('已就绪');
+  expect(root.querySelector('.title-meta')?.textContent).not.toContain('v2');
 });
 
 async function mounted(){
@@ -61,10 +63,14 @@ it('R1 ignores a late editor success after a direct read rejection',async()=>{
  authFetch.mockResolvedValue(new Response('{}',{status:403}));await element.load();release(new Response(JSON.stringify(fixture())));await late;
  expect(element.editor).toBeNull();expect(element.library).toBeNull();
 });
-it('R1 disables writes on permission rejection but preserves built-in business denial and read recovery',async()=>{
- const element=await mounted();authFetch.mockImplementation(()=>Promise.resolve(new Response(JSON.stringify({error:'TEMPLATE_FORBIDDEN'}),{status:403})));
+it('R1 disables writes on permission rejection and allows editing built-in templates when authorized',async()=>{
+ const element=await mounted();
+ element.editor={...fixture(),builtin:true};
+ await element.updateComplete;
+ expect([...element.shadowRoot.querySelectorAll('button')].some((b:HTMLButtonElement)=>b.textContent?.trim()==='编辑')).toBe(true);
+ authFetch.mockImplementation(()=>Promise.resolve(new Response(JSON.stringify({error:'TEMPLATE_FORBIDDEN'}),{status:403})));
  await element.mutate('name',{},()=>{});expect(element.editor.can_manage).toBe(false);expect(element.library.can_manage).toBe(false);expect(element.retry).toBeNull();
- element.editor={...fixture(),builtin:true};await element.mutate('name',{},()=>{});expect(element.editor.can_manage).toBe(true);expect(element.error).toContain('内置模板');
+ element.editor={...fixture(),builtin:true};await element.mutate('name',{},()=>{});expect(element.editor.can_manage).toBe(false);expect(element.error).toContain('编辑权限已变更');
  await element.mutate('copy',{},()=>{});expect(element.editor.can_manage).toBe(false);
 });
 it('keeps edit fields out of the published view and confirms leaving an unsaved edit', async () => {
@@ -202,4 +208,37 @@ it('keeps an acknowledged draft in the list when the first editor read fails', a
   expect(root.querySelector('button[data-template-id="custom"]')).not.toBeNull();
   expect(root.querySelector('[role="alert"]')).not.toBeNull();
   expect(authFetch.mock.calls.filter(([path]) => path.endsWith('/library'))).toHaveLength(1);
+});
+
+it('hides builtin/custom origin clutter and distinguishes unpublished drafts with items/triggers from empty templates', async () => {
+  const draft = fixture();
+  draft.draft.aggregate.triggers = [{ rule_id: 'r1', scope: 'item:item', version: 1 }];
+  authFetch.mockImplementation((path: string) => Promise.resolve(Response.json(path.endsWith('/library')
+    ? {
+        can_manage: true,
+        templates: [
+          { template: draft.template, builtin: true, resource_types: ['instance'], item_count: 1, trigger_count: 1, discovery_count: 0 },
+          { template: { ...draft.template, template_id: 'empty', name: '空模板' }, builtin: false, resource_types: [], item_count: 0, trigger_count: 0, discovery_count: 0 },
+        ],
+      }
+    : { ...draft, builtin: true })));
+  const element = document.createElement('template-library') as TemplateLibraryPage;
+  document.body.append(element);
+  await settle();
+  const root = element.shadowRoot!;
+  expect(root.querySelector('select[aria-label="模板来源"]')).toBeNull();
+  expect(root.textContent).not.toContain('内置');
+  expect(root.textContent).not.toContain('自定义');
+  const draftRow = root.querySelector<HTMLButtonElement>('button[data-template-id="custom"]')!.closest('tr')!;
+  expect(draftRow.textContent).toContain('草稿（待保存生效）');
+  const emptyRow = root.querySelector<HTMLButtonElement>('button[data-template-id="empty"]')!.closest('tr')!;
+  expect(emptyRow.textContent).toContain('待配置监控项');
+
+  root.querySelector<HTMLButtonElement>('button[data-template-id="custom"]')!.click();
+  await settle();
+  expect(root.querySelector('app-badge')).toBeNull();
+  root.querySelector<HTMLButtonElement>('#template-tab-triggers')!.click();
+  await element.updateComplete;
+  expect(root.textContent).toContain('草稿中已有 1 个触发器');
+  expect(root.textContent).not.toContain('还没有触发器');
 });

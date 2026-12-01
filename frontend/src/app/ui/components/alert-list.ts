@@ -36,9 +36,10 @@ interface Alert {
   resolved_at?: string;
   resolved_by?: string;
   created_at: string;
-  server_id?: number;
+  server_id?: number | null;
   server_name?: string;
   target_type?: string;
+  target_anomaly?: 'TARGET_CONFLICT' | 'TARGET_MISSING' | null;
   network_device_id?: number | null;
   network_device_name?: string;
 }
@@ -214,8 +215,29 @@ export class AlertList extends LitElement {
     `;
   }
 
+  private _hasValidTargetId(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+  }
+
+  private _targetAnomaly(alert: Alert): 'TARGET_CONFLICT' | 'TARGET_MISSING' | null {
+    if (alert.target_anomaly === 'TARGET_CONFLICT' || alert.target_anomaly === 'TARGET_MISSING') {
+      return alert.target_anomaly;
+    }
+    if (alert.target_type === 'network_device') {
+      return this._hasValidTargetId(alert.network_device_id) ? null : 'TARGET_MISSING';
+    }
+    if (alert.target_type === 'server') {
+      return this._hasValidTargetId(alert.server_id) ? null : 'TARGET_MISSING';
+    }
+    if (alert.target_type === 'instance' || !alert.target_type) {
+      return this._hasValidTargetId(alert.instance_id) ? null : 'TARGET_MISSING';
+    }
+    return 'TARGET_CONFLICT';
+  }
+
   private _renderRow(alert: Alert) {
     const isActive = alert.status === 'unread' || alert.status === 'read' || alert.status === 'acknowledged';
+    const anomaly = this._targetAnomaly(alert);
     return html`
       <tr class="${alert.severity === 'p0' ? 'critical' : alert.severity}" style="white-space:nowrap;">
         <td style="font-size:var(--text-xs);color:var(--muted);text-align:center;">${alert.id}</td>
@@ -229,20 +251,18 @@ export class AlertList extends LitElement {
           </div>
         </td>
         <td style="text-align:center;">
-          <span class="type-badge" style="font-size:10px;background:${alert.target_type === 'server' ? 'rgba(34,197,94,0.12);color:var(--ok)' : alert.target_type === 'network_device' ? 'rgba(245,158,11,0.14);color:var(--warn)' : 'rgba(59,130,246,0.12);color:var(--info)'}">${alert.target_type === 'server' ? '服务器' : alert.target_type === 'network_device' ? '网络设备' : alert.target_type === 'instance' ? '实例' : '—'}</span>
+          <span class="type-badge" style="font-size:10px;background:${anomaly === 'TARGET_CONFLICT' ? 'rgba(245,158,11,0.14);color:var(--warn)' : alert.target_type === 'server' ? 'rgba(34,197,94,0.12);color:var(--ok)' : alert.target_type === 'network_device' ? 'rgba(245,158,11,0.14);color:var(--warn)' : 'rgba(59,130,246,0.12);color:var(--info)'}">${anomaly === 'TARGET_CONFLICT' ? '目标异常' : alert.target_type === 'server' ? '服务器' : alert.target_type === 'network_device' ? '网络设备' : alert.target_type === 'instance' ? '实例' : '—'}</span>
         </td>
         <td style="text-align:center;">
-          ${alert.target_type === 'network_device'
-            ? (alert.network_device_name
-                ? html`<a href="#" class="instance-badge" title=${alert.target_type === 'network_device' ? alert.network_device_name : alert.instance_name} @click=${(e: Event) => { e.preventDefault(); this._emit('alert-navigate-network-device', { id: alert.network_device_id }); }}>${alert.network_device_name}</a>`
-                : html`<span style="color:var(--muted);">设备 #${alert.network_device_id ?? '—'}</span>`)
+          ${anomaly === 'TARGET_CONFLICT'
+            ? html`<span style="color:var(--warn);font-size:var(--text-xs);" title="历史告警包含多个冲突目标引用">目标冲突（历史异常）</span>`
+            : anomaly === 'TARGET_MISSING'
+            ? html`<span style="color:var(--muted);font-size:var(--text-xs);" title="历史告警缺少有效目标引用">目标缺失（历史异常）</span>`
+            : alert.target_type === 'network_device'
+            ? html`<a href="#" class="instance-badge" title=${alert.network_device_name || `网络设备 #${alert.network_device_id}`} @click=${(e: Event) => { e.preventDefault(); this._emit('alert-navigate-network-device', { id: alert.network_device_id }); }}>${alert.network_device_name || `网络设备 #${alert.network_device_id}`}</a>`
             : alert.target_type === 'server'
-            ? (alert.server_name
-                ? html`<span class="instance-badge" title=${alert.server_name}>${alert.server_name}</span>`
-                : html`<span style="color:var(--muted);">—</span>`)
-            : (alert.instance_name
-                ? html`<a href="#" class="instance-badge" title=${alert.target_type === 'network_device' ? alert.network_device_name : alert.instance_name} @click=${(e: Event) => { e.preventDefault(); this._emit('alert-navigate-instance', { id: alert.instance_id }); }}>${alert.instance_name}</a>`
-                : html`<span style="color:var(--muted);">—</span>`)
+            ? html`<a href="#" class="instance-badge" title=${alert.server_name || `服务器 #${alert.server_id}`} @click=${(e: Event) => { e.preventDefault(); this._emit('alert-navigate-server', { id: alert.server_id }); }}>${alert.server_name || `服务器 #${alert.server_id}`}</a>`
+            : html`<a href="#" class="instance-badge" title=${alert.instance_name || `实例 #${alert.instance_id}`} @click=${(e: Event) => { e.preventDefault(); this._emit('alert-navigate-instance', { id: alert.instance_id }); }}>${alert.instance_name || `实例 #${alert.instance_id}`}</a>`
           }
         </td>
         <td style="text-align:center;"><span class="type-badge" style="font-size:10px;">${this._typeLabel(alert.alert_type)}</span></td>
@@ -253,7 +273,7 @@ export class AlertList extends LitElement {
           <div class="actions" style="flex-wrap:wrap;gap:3px;">
             <button class="btn-sm action-btn" aria-description=${this._cleanTitle(alert.title)}
               @click=${() => this._emit('alert-select', { id: alert.id })}>详情</button>
-            ${alert.status === 'unread' || alert.status === 'read'
+            ${!anomaly && (alert.status === 'unread' || alert.status === 'read')
               ? html`<button class="btn-primary btn-sm action-btn primary" @click=${() => this._emit('alert-acknowledge', { id: alert.id })}>确认</button>`
               : nothing}
             ${isActive && alert.severity !== 'info' ? html`<button class="btn-sm action-btn" @click=${() => this._emit('alert-rca', { id: alert.id })}>AI</button>` : ''}
@@ -304,7 +324,25 @@ export class AlertList extends LitElement {
 
   private _cleanTitle(t: string): string { return t.replace(/^\[(CRITICAL|WARNING|INFO|ERROR)\]\s*/i, ''); }
   private _typeLabel(t: string): string {
-    return ({ health_check_failed: '健康检查', slow_query: '慢查询', connection_pool_exhausted: '连接池', replication_lag: '复制延迟', disk_space_low: '磁盘空间', cpu_high: 'CPU', memory_high: '内存' } as Record<string, string>)[t] || t;
+    const key = String(t ?? '').trim().toLowerCase();
+    return ({
+      availability: '可用性',
+      capacity: '容量',
+      performance: '性能',
+      security: '安全',
+      replication: '复制',
+      backup: '备份',
+      connection: '连接',
+      custom: '自定义',
+      template_trigger: '模板触发',
+      health_check_failed: '健康检查',
+      slow_query: '慢查询',
+      connection_pool_exhausted: '连接池',
+      replication_lag: '复制延迟',
+      disk_space_low: '磁盘空间',
+      cpu_high: 'CPU',
+      memory_high: '内存',
+    } as Record<string, string>)[key] || t;
   }
   private _formatTime(d: string): string { return new Date(d).toLocaleString('zh-CN', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false }); }
 }

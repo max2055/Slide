@@ -605,16 +605,20 @@ export class ServersPage extends LitElement {
       if (result.success) {
         this._testConnectionSuccess = true;
         this._testConnectionMessage = `连接成功：${this._form.host}:${this._form.port}`;
-        showToast(this._testConnectionMessage, "success");
       } else {
         this._testConnectionSuccess = false;
-        this._testConnectionMessage = `连接失败：${result.error || "未知错误"}`;
-        showToast(this._testConnectionMessage, "error");
+        const stageHint = result.error === 'SSH_TRUST_CONFIRMATION_REQUIRED'
+          ? '（主机身份待确认，请核验 SSH 指纹）'
+          : /auth|password|key|permission/i.test(String(result.error ?? ''))
+            ? '（SSH 认证失败，请核对用户名与凭据）'
+            : /timeout|unreachable|econnrefused|ehostunreach|enetunreach/i.test(String(result.error ?? ''))
+              ? '（网络或端口不可达，请检查主机地址、SSH 端口及防火墙）'
+              : '';
+        this._testConnectionMessage = `连接失败：${result.error || "未知错误"}${stageHint}`;
       }
     } catch (err: any) {
       this._testConnectionSuccess = false;
       this._testConnectionMessage = `连接失败：${err.message}`;
-      showToast(this._testConnectionMessage, "error");
     } finally {
       this._testingConnection = false;
     }
@@ -694,7 +698,7 @@ export class ServersPage extends LitElement {
           <div class="actions">
             <button class="btn-sm" data-resource-detail-id=${srv.id} @click=${() => this._navigateToDetail(srv.id)}>详情</button>
             <button class="btn-sm" title=${this.canManageServerEditor ? "编辑服务器" : "需要服务器管理权限"} .disabled=${!this.canManageServerEditor} data-resource-edit-id=${srv.id} @click=${() => this.canManageServerEditor && this._openEditDialog(srv)}>编辑</button>
-            <button class="btn-sm" @click=${() => this._testServer(srv)} .disabled=${!this.canManageServerEditor || this._testingServerId !== null} title=${!this.canManageServerEditor ? "需要服务器管理权限" : this._testingServerId !== null ? "已有服务器正在测试，请稍候" : "测试连接"}>${this._testingServerId === srv.id ? "测试中…" : "测试"}</button>
+            <button class="btn-sm" @click=${() => this._testServer(srv)} .disabled=${!this.canManageServerEditor || this._testingServerId !== null} title=${!this.canManageServerEditor ? "需要服务器管理权限" : this._testingServerId !== null ? "已有服务器正在采集，请稍候" : "主动采集一次 SSH 诊断证据（非表单连通性测试）"}>${this._testingServerId === srv.id ? "采集中…" : "诊断采集"}</button>
             <button class="btn-sm danger" title=${this.canManageServerEditor ? "删除服务器" : "需要服务器管理权限"} .disabled=${!this.canManageServerEditor} @click=${() => this._confirmDelete(srv)}>删除</button>
           </div>`,
       };

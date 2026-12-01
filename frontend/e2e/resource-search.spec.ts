@@ -171,7 +171,7 @@ for (const list of lists) {
         await f.input.fill('alpha 东站'); await check(2);
         await f.host.getByLabel('站点筛选').selectOption('西站'); await check(0);
         await f.input.fill(''); await check(12);
-        await f.host.getByLabel('状态筛选').selectOption('online'); await check(0);
+        await f.host.getByLabel('连接状态（登记）筛选').selectOption('online'); await check(0);
         await f.host.getByLabel('站点筛选').selectOption('all'); await check(13);
         await f.input.fill('alpha'); await check(2);
       } else if (list[3] === 'server') {
@@ -179,7 +179,7 @@ for (const list of lists) {
         await f.input.fill('alpha'); await check(2);
         await f.input.fill(''); await check(13);
       } else {
-        await f.host.locator('.filter-btn').filter({ hasText: '健康' }).click();
+        await f.host.locator('.filter-btn').filter({ hasText: '正常' }).click();
         await f.input.fill('alpha'); await check(2);
         await f.input.fill(''); await check(13);
       }

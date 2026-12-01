@@ -64,7 +64,7 @@ it('network clears old interfaces and backups, rejects delayed bodies on resourc
     if (url.endsWith('/relations')) return ok({relations:[]});
     if (url.endsWith('/config-backups')) return ok({backups:[]});
     if (url.endsWith('/backup-schedule')) return ok({enabled:false,dailyTime:'00:00'});
-    if (url==='/api/resources/overview') return ok({items:[]});
+    if (url.endsWith('/overview')) return ok({item:null});
     return ok({id:Number(url.split('/').at(-1)),name:'fixture',host:'isolated.invalid',vendor:'huawei',status:'unknown'});
   });
   const el=document.createElement('network-device-detail') as any;el.deviceId=1;document.body.append(el);await settle();
@@ -80,7 +80,7 @@ it('server clears diagnostic evidence and rejects late server reads after a swit
   authFetch.mockImplementation(async (url:string)=>{
     if(url==='/api/servers/1') return {ok:true,json:()=>new Promise(resolve=>finish=resolve)};
     if(url.endsWith('/instances')) return ok({instances:[]});
-    if(url==='/api/resources/overview') return ok({items:[]});
+    if(url.endsWith('/overview')) return ok({item:null});
     return ok({id:2,host:'new.invalid',status:'offline',os_type:'Linux'});
   });
   const el=document.createElement('server-detail') as any;el.serverId=1;document.body.append(el);await settle();el.diagnostics={secret:'old'};

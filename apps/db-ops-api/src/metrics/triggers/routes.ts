@@ -14,6 +14,7 @@ import { MySqlTemplateRepository } from '../templates/mysql-repository.js';
 import { TriggerPublicationService } from './publication.js';
 import { mysqlTriggerCatalog } from './persistence.js';
 import { connectionTemplatePool, templateBindingErrorStatus } from '../templates/binding-service.js';
+import { syncBoundResourcesForTemplate } from '../templates/auto-sync.js';
 import { alertEventService } from '../../alert-event-service.js';
 import { canManageResource, canReadResource } from '../../resources/resource-service.js';
 import { verifyTriggerSnapshot } from './compile.js';
@@ -59,16 +60,62 @@ export async function registerTemplateTriggerRoutes(
       .string()
       .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/)
       .parse(req.params.templateId);
+  const syncPublished = async <T extends { template_id: string; version: number; content_hash: string }>(
+    pool: Pool,
+    actor: ActorContext,
+    result: T,
+  ) => {
+    let c: Awaited<ReturnType<Pool['getConnection']>> | undefined;
+    try {
+      c = await pool.getConnection();
+      const liveActor = await reload(actor, c, false);
+      c.release();
+      c = undefined;
+      const syncSummary = await syncBoundResourcesForTemplate(
+        pool,
+        liveActor,
+        result.template_id,
+        { template_id: result.template_id, version: result.version, content_hash: result.content_hash },
+        createConfigurationRegistry(),
+        reload,
+      );
+      return { ...result, sync_summary: syncSummary };
+    } catch (error) {
+      if (c) {
+        try { c.release(); } catch { /* ignore */ }
+      }
+      const code = error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+        ? (error as { code: string }).code
+        : 'TEMPLATE_SYNC_UNAVAILABLE';
+      return {
+        ...result,
+        sync_summary: { status: 'failed' as const, error: code, total: 0, synced: 0, skipped: [] },
+      };
+    }
+  };
   app.post(
     '/api/metrics/templates/:templateId/triggers',
     { preHandler: [verifyToken], bodyLimit: 65536 },
-    handle(async (req, pool, actor) =>
-      new TriggerPublicationService(pool, createConfigurationRegistry(), reload).publish(
+    handle(async (req, pool, actor) => {
+      const result = await new TriggerPublicationService(pool, createConfigurationRegistry(), reload).publish(
         actor,
         template(req),
         req.body,
-      ),
-    ),
+      );
+      return syncPublished(pool, actor, result);
+    }),
+  );
+  app.post(
+    '/api/metrics/templates/:templateId/triggers/delete',
+    { preHandler: [verifyToken], bodyLimit: 16384 },
+    handle(async (req, pool, actor) => {
+      const result = await new TriggerPublicationService(pool, createConfigurationRegistry(), reload).remove(
+        actor,
+        template(req),
+        req.body,
+      );
+      return syncPublished(pool, actor, result);
+    }),
   );
   app.get(
     '/api/metrics/templates/:templateId/versions/:version/triggers',

@@ -12,22 +12,40 @@ beforeEach(() => { authFetch.mockReset(); localStorage.setItem('permissions', '[
 afterEach(() => { document.body.replaceChildren(); history.replaceState({}, '', '/'); });
 
 describe('operations overview semantics', () => {
-  it('separates expired, missing and failed collection from confirmed outages', () => {
-    for (const resource of [item({ freshness: 'stale' }), item({ observedAt: null, freshness: 'missing' }), item({ gaps: ['OBSERVATIONS_UNAVAILABLE'] })]) {
-      expect(runState(resource)).toBe('unknown'); expect(collectionRisk(resource)).toBe(true); expect(isRisk(resource)).toBe(true);
+  it('derives unified 4-state Zabbix-aligned observation health without a separate unavailable state', () => {
+    for (const resource of [
+      item({ freshness: 'stale' }),
+      item({ observedAt: null, freshness: 'missing' }),
+      item({ gaps: ['OBSERVATIONS_UNAVAILABLE'] }),
+      item({ quality: 'partial' }),
+      item({ attributes: { collectionEnabled: false } }),
+    ]) {
+      expect(runState(resource)).toBe('unknown'); expect(isRisk(resource)).toBe(true);
     }
-    const offline = item({ status: 'offline', freshness: 'missing', observedAt: null });
-    expect(runState(offline)).toBe('unavailable');
-    expect(summarize([offline]).unavailable).toBe(1);
-    expect(runState(item({ status: 'active' }))).toBe('unknown');
+    // Unchecked offline server with fresh good observations and no warning+ alerts -> normal
+    expect(runState(item({ status: 'offline', freshness: 'fresh', quality: 'good' }))).toBe('normal');
+    // Offline server without fresh observations or alerts -> unknown (待确认), not unavailable
+    const offlineNoData = item({ status: 'offline', freshness: 'missing', observedAt: null });
+    expect(runState(offlineNoData)).toBe('unknown');
+    expect(summarize([offlineNoData]).unknown).toBe(1);
+    // Future observation -> unknown
     expect(runState(item({ observedAt: new Date(now + 60_000).toISOString() }))).toBe('unknown');
+    // Info-only alert does not downgrade normal; warning/critical take precedence even when stale
+    expect(runState(item({ unresolvedAlerts: 1, alertSeverity: 'info' }))).toBe('normal');
+    expect(runState(item({ unresolvedAlerts: 1, alertSeverity: 'warning', freshness: 'stale' }))).toBe('warning');
+    expect(runState(item({ unresolvedAlerts: 2, alertSeverity: 'critical', freshness: 'missing', observedAt: null }))).toBe('critical');
+    expect(runState(item({ unresolvedAlerts: 1, alertSeverity: 'p0', freshness: 'stale' }))).toBe('critical');
+    // Unbound template or stopped collection stays unknown even with legacy unresolved alerts
+    expect(runState(item({ unresolvedAlerts: 1, alertSeverity: 'p0', attributes: { bindingState: 'unbound', templateBound: false } }))).toBe('unknown');
+    expect(runState(item({ unresolvedAlerts: 1, alertSeverity: 'critical', attributes: { bindingState: 'stopped', templateBound: false } }))).toBe('unknown');
+    expect(runState(item({ unresolvedAlerts: 1, alertSeverity: 'p0', attributes: { collectionEnabled: false } }))).toBe('unknown');
   });
   it('deduplicates resource and alert IDs while retaining acknowledged unresolved counts', () => {
-    const db = item({ resource: { type: 'instance', id: 1 }, unresolvedAlerts: 2, alertIds: ['10', '11'], attributes: { dbType: 'mysql' } });
-    const server = item({ unresolvedAlerts: 1, alertIds: ['10'] });
+    const db = item({ resource: { type: 'instance', id: 1 }, unresolvedAlerts: 2, alertSeverity: 'warning', alertIds: ['10', '11'], attributes: { dbType: 'mysql' } });
+    const server = item({ unresolvedAlerts: 1, alertSeverity: 'critical', alertIds: ['10'] });
     const overview = { collectedAt: '', dataQuality: 'complete', items: [db, server, db] };
-    expect(summarize(scopedItems(overview, 'all'))).toMatchObject({ total: 2, alerts: 2, abnormal: 2 });
-    expect(summarize(scopedItems(overview, 'server'))).toMatchObject({ total: 1, alerts: 1 });
+    expect(summarize(scopedItems(overview, 'all'))).toMatchObject({ total: 2, alerts: 2, abnormal: 2, critical: 1, warning: 1 });
+    expect(summarize(scopedItems(overview, 'server'))).toMatchObject({ total: 1, alerts: 1, critical: 1 });
     expect(scopedItems(overview, 'instance', '', 'postgresql')).toHaveLength(0);
     expect(scopedItems(overview, 'all', 'host')).toHaveLength(2);
   });
@@ -44,10 +62,14 @@ describe('operations overview semantics', () => {
     expect(latestMetric(resource, 'cpu_usage')?.value).toBeNull();
     expect(freshness(item({ observedAt: new Date(now - 600_000).toISOString() }))).toBe('stale');
   });
-  it('uses per-device valid reachability and prioritizes explicit outages', () => {
-    const down = item({ resource: { type: 'network_device', id: 2 }, observations: [metric(0, { metricId: 'device_reachability' })] });
+  it('prioritizes critical alerts over warning alerts and missing observations', () => {
+    const crit = item({ resource: { type: 'network_device', id: 2 }, unresolvedAlerts: 1, alertSeverity: 'critical', freshness: 'missing', observedAt: null });
+    const warn = item({ resource: { type: 'server', id: 3 }, unresolvedAlerts: 1, alertSeverity: 'warning' });
     const missing = item({ freshness: 'missing', observedAt: null });
-    expect(runState(down)).toBe('unavailable'); expect(compareRisk(down, missing)).toBeLessThan(0);
+    expect(runState(crit)).toBe('critical');
+    expect(runState(warn)).toBe('warning');
+    expect(compareRisk(crit, warn)).toBeLessThan(0);
+    expect(compareRisk(warn, missing)).toBeLessThan(0);
   });
   it('only accepts same-origin dashboard return targets', () => {
     expect(safeDashboardReturn('/dashboard?scope=server&page=2')).toBe('/dashboard?scope=server&page=2');
@@ -125,10 +147,10 @@ describe('dashboard behavior', () => {
     expect(dashboard._formatBytes(2.71)).toBe('2.71 GB');
   });
   it('KPI filters do not alter baseline counts or trigger analysis requests', async () => {
-    authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [item(), item({ resource: { type: 'server', id: 2 }, status: 'offline' })] }) });
+    authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [item(), item({ resource: { type: 'server', id: 2 }, unresolvedAlerts: 1, alertSeverity: 'critical', alertIds: ['1'] })] }) });
     const dashboard = document.createElement('dashboard-page') as any;
     document.body.append(dashboard); await new Promise(done => setTimeout(done, 0)); await dashboard.updateComplete;
-    dashboard.selectDetail('unavailable'); await dashboard.updateComplete;
+    dashboard.selectDetail('critical'); await dashboard.updateComplete;
     expect(dashboard._visibleResourceItems()).toHaveLength(2);
     expect(dashboard.shadowRoot.querySelector('app-data-table').rows).toHaveLength(1);
     expect(authFetch.mock.calls.every(([, options]) => !options?.method)).toBe(true);
@@ -202,21 +224,21 @@ describe('compact overview selection', () => {
   it('clears a selected risk when a refreshed snapshot or engine filter hides it', async () => {
     const dashboard = document.createElement('dashboard-page') as any;
     dashboard.selectedRisk = 'server:1';
-    dashboard.resourceOverview = { items: [item({ status: 'offline' })] };
+    dashboard.resourceOverview = { items: [item({ unresolvedAlerts: 1, alertSeverity: 'critical', alertIds: ['1'] })] };
     dashboard.normalizeSelection(); expect(dashboard.selectedRisk).toBe('server:1');
     authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [item()] }) });
     await dashboard.loadDashboardData();
     expect(dashboard.selectedRisk).toBe(''); expect(location.search).not.toContain('risk=');
     dashboard.resourceScope = 'instance'; dashboard.engine = 'postgresql'; dashboard.selectedRisk = 'instance:1';
-    dashboard.resourceOverview = { items: [item({ resource: { type: 'instance', id: 1 }, status: 'offline', attributes: { dbType: 'mysql' } })] };
+    dashboard.resourceOverview = { items: [item({ resource: { type: 'instance', id: 1 }, unresolvedAlerts: 1, alertSeverity: 'critical', attributes: { dbType: 'mysql' } })] };
     dashboard.normalizeSelection(); expect(dashboard.selectedRisk).toBe('');
   });
   it('uses semantic KPI variants only for known nonzero risk and reflects detail selection', async () => {
-    authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [item({ status: 'offline', freshness: 'stale', unresolvedAlerts: 1, alertIds: ['1'] })] }) });
+    authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [item({ freshness: 'stale', unresolvedAlerts: 1, alertSeverity: 'critical', alertIds: ['1'] })] }) });
     const dashboard = document.createElement('dashboard-page') as any;
     document.body.append(dashboard); await new Promise(done => setTimeout(done, 0)); await dashboard.updateComplete;
     const cards = dashboard.shadowRoot.querySelectorAll('stat-card');
-    expect([...cards].map((card: any) => card.variant)).toEqual([undefined, 'danger', 'warn', 'warn']);
+    expect([...cards].map((card: any) => card.variant)).toEqual(['info', 'danger', 'warn', 'warn']);
     cards[2].click(); await dashboard.updateComplete;
     expect(cards[2].getAttribute('aria-pressed')).toBe('true');
     dashboard.resourceOverview = { items: [item({ gaps: ['ALERTS_UNAVAILABLE'] })] }; await dashboard.updateComplete;
@@ -248,9 +270,9 @@ describe('overview evidence hierarchy', () => {
     expect(root.querySelector('#resource-details').parentElement.id).toBe('overview-panel');
     const risk = root.querySelector('.risk-row');
     expect(risk.querySelectorAll('a')).toHaveLength(2);
-    expect(risk.querySelector('.risk-next').href).toContain('/workbench?entry=');
+    expect(risk.querySelector('.risk-next').href).toContain('/events?view=aggregate&resource=server%3A1');
     expect(risk.querySelector('time').title).toBe(item().observedAt);
-    expect(risk.querySelector('details').open).toBe(false);
+    expect(risk.querySelector('details')).toBeNull();
     risk.querySelector('.relation-select').click(); await dashboard.updateComplete;
     expect(root.querySelector('#risk-relations').textContent).toContain('#9');
     const table = root.querySelector('app-data-table'); await table.updateComplete;

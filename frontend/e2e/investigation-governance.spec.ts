@@ -98,6 +98,7 @@ test('real unconfigured policies, uninitialized effective budget and empty persi
     await expect(page).toHaveURL(policyUrl);
   }
   await read(page, 'budget'); await expect(view(page)).toContainText('尚未初始化冻结预算');
+  await view(page).getByText('编辑预算', { exact: true }).click();
   await expect(view(page)).toContainText('有效预算（可编辑）');
   await expect(view(page)).toContainText('当前默认值');
   await expect(view(page).locator('[data-budget="editor"]')).toContainText('运行时分配');
@@ -154,10 +155,11 @@ test('R2 real durable governance visual evidence at both widths and themes', asy
       await page.locator('slide-app').evaluate((e: any, theme) => e.applySettings({ ...e.settings, themeMode: theme }), theme);
       await expect(page.locator('html')).toHaveAttribute('data-theme-mode', theme);
       await expect(view(page).getByRole('button', { name: /^刷新/ })).toBeEnabled();
-      if (kind === 'budget') await expect(view(page).locator('[data-budget="editor"]')).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await page.screenshot({ path: `${output}/${kind}-durable-${width}-${theme}-real-service.png`, fullPage: true, animations: 'disabled' });
       if (kind === 'budget') {
+        await view(page).getByText('编辑预算', { exact: true }).click();
+        await expect(view(page).locator('[data-budget="editor"]')).toBeVisible();
         await view(page).locator('[data-budget="editor"]').scrollIntoViewIfNeeded();
         await page.screenshot({ path: `${output}/budget-editor-${width}-${theme}-real-service.png`, fullPage: true, animations: 'disabled' });
         await view(page).locator('[data-budget="frozen"]').scrollIntoViewIfNeeded();

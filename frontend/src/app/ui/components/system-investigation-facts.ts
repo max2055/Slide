@@ -1,6 +1,7 @@
 import { LitElement, html, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { authFetch } from '../../../api/index.ts';
+import { generateUUID } from '../uuid.ts';
 import type { SystemInvestigationFacts, SystemVerification } from '../../../api/generated/public-api.ts';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import './app-card.ts';
@@ -66,7 +67,7 @@ export class SystemInvestigationFactsElement extends LitElement {
     const g = this.generation;
     const investigationId = this.investigationId;
     const current = () => g === this.generation && investigationId === this.investigationId && this.isConnected;
-    const pending = this.pending ?? { eventId, key: crypto.randomUUID(), expectedVersion: this.version };
+    const pending = this.pending ?? { eventId, key: generateUUID(), expectedVersion: this.version };
     if (pending.eventId !== eventId) return;
     this.pending = pending; this.busy = true; this.error = '';
     try {

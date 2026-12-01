@@ -33,7 +33,6 @@ const mount = async (type = 'instance') => {
   const element = new ResourceMetricBrowser();
   element.resourceType = type; element.resourceId = 1;
   document.body.append(element);
-  await waitForText(element, '最新采集数据');
   await vi.waitFor(() => expect(element.shadowRoot!.querySelector('app-data-table')).not.toBeNull());
   return element;
 };
@@ -41,6 +40,7 @@ const mount = async (type = 'instance') => {
 beforeEach(() => {
   history.replaceState({}, '', '/instance-detail');
   authFetch.mockImplementation(async (path, options) => {
+    if (!options?.body) return response({ attempts: [] });
     const body = JSON.parse(options.body);
     if (path.endsWith('/latest')) return response({ resource: body, evaluated_at: at, metrics: [counter, textMetric] });
     const window = { from: body.from, to: body.to };
@@ -64,7 +64,7 @@ it.each(['instance', 'server', 'network_device'])('starts %s at the same exact-v
   expect(element.shadowRoot!.querySelector('time')?.getAttribute('datetime')).toBe(at);
   expect(element.shadowRoot!.textContent).toContain('0 次');
   expect(button(element, '图形')).toBeDefined();
-  expect(button(element, '历史记录')).toBeDefined();
+  expect(button(element, '历史')).toBeDefined();
 });
 
 it('switches the exact series from graph to raw values and maintains the same custom window and page cursor', async () => {
@@ -72,8 +72,8 @@ it('switches the exact series from graph to raw values and maintains the same cu
   button(element, '图形').click();
   await vi.waitFor(() => expect(element.shadowRoot!.querySelector('metric-chart')).not.toBeNull());
   expect(calls('query')[0]).toMatchObject({ series: { metric: metricRef, dimensions }, history: true, include_retained_trends: true });
-  button(element, '查看采集详情').click();
-  await waitForText(element, '第 1 页 · 按采样时间升序');
+  button(element, '原始值').click();
+  await waitForText(element, '第 1 页');
   expect(calls('observations')[0]).toMatchObject({ metric: metricRef, dimensions,
     from: calls('query')[0].from, to: calls('query')[0].to });
 
@@ -86,7 +86,7 @@ it('switches the exact series from graph to raw values and maintains the same cu
   const window = calls('observations').at(-1)!;
   expect(window.cursor).toBeUndefined();
   expect(Date.parse(window.to) - Date.parse(window.from)).toBe(15 * 60_000);
-  button(element, '返回指标列表').click();
+  button(element, '← 返回指标列表').click();
   await vi.waitFor(() => expect(element.shadowRoot!.activeElement).toBe(button(element, '图形')));
 });
 
@@ -102,7 +102,7 @@ it('plots retained mean and bounds alongside detail, while long windows stay cha
     ] }] }] });
   });
   button(element, '图形').click();
-  await waitForText(element, '含保留趋势的桶显示平均值');
+  await vi.waitFor(() => expect(element.shadowRoot!.querySelector('metric-chart')).not.toBeNull());
   const chart = element.shadowRoot!.querySelector('metric-chart') as unknown as { series: unknown };
   expect(chart.series).toMatchObject([{ data: [4.5, null, 0], min: [1, null, null], max: [8, null, null], showIsolatedPoints: true }]);
   const select = element.shadowRoot!.querySelector('select')!;
@@ -110,8 +110,8 @@ it('plots retained mean and bounds alongside detail, while long windows stay cha
   await vi.waitFor(() => expect(calls('query')).toHaveLength(2));
   const beforeSwitch = calls('query').at(-1)!;
   expect(Date.parse(beforeSwitch.to) - Date.parse(beforeSwitch.from)).toBe(90 * 86_400_000);
-  button(element, '查看采集详情').click();
-  await waitForText(element, '数值查询最长 31 天');
+  button(element, '原始值').click();
+  await waitForText(element, '原始值查询最长支持 31 天');
   expect(calls('observations')).toHaveLength(0);
 });
 
@@ -127,7 +127,7 @@ it('plots trend evidence at a failed detail bucket as markers and keeps the deta
     ] }] }] });
   });
   button(element, '图形').click();
-  await waitForText(element, '含保留趋势的桶显示平均值');
+  await vi.waitFor(() => expect(element.shadowRoot!.querySelector('metric-chart')).not.toBeNull());
   const chart = element.shadowRoot!.querySelector('metric-chart') as unknown as { series: unknown };
   expect(chart.series).toMatchObject([{ data: [null, null] },
     { data: [4.5, null], min: [1, null], max: [8, null], pointsOnly: true }]);
@@ -146,13 +146,14 @@ it.each([{ value_type: 'float64', visible: true }, { value_type: 'uint64', visib
     ] }] }] });
   });
   button(element, '图形').click();
-  await waitForText(element, visible ? '含保留趋势的桶显示平均值' : '该时段没有可绘制的数值');
+  if (visible) await vi.waitFor(() => expect(element.shadowRoot!.querySelector('metric-chart')).not.toBeNull());
+  else await waitForText(element, '该时段暂无趋势数据');
   expect(Boolean(element.shadowRoot!.querySelector('metric-chart'))).toBe(visible);
 });
 
 it('uses text history with time filtering and renders characters as text', async () => {
   const element = await mount();
-  button(element, '历史记录').click();
+  button(element, '历史').click();
   await waitForText(element, '<log>\n设备恢复');
   const select = element.shadowRoot!.querySelector('select')!;
   select.value = 'custom'; select.dispatchEvent(new Event('change'));
@@ -183,7 +184,7 @@ it('shows large byte counts exactly in the raw value column', async () => {
     const { from, to, resource, metric, dimensions } = JSON.parse(options.body);
     return response({ resource, metric, dimensions, window: { from, to }, observations: [sample], total: 1, has_more: false });
   });
-  button(element, '查看采集详情').click();
+  button(element, '原始值').click();
   await vi.waitFor(() => expect(element.shadowRoot!.querySelector('tbody .number')?.textContent).toBe('9007199254740993 B'));
 });
 
@@ -196,7 +197,7 @@ it('rejects a raw page for a different dimension even when the window matches', 
     return response({ resource, metric, dimensions: { target: 'other' }, window: { from, to },
       observations: [{ ...counter.series[0], value: { encoding: 'uint64', value: '8675309' } }], total: 1, has_more: false });
   });
-  button(element, '查看采集详情').click();
+  button(element, '原始值').click();
   await vi.waitFor(() => expect(element.shadowRoot!.querySelector('[role="alert"]')?.textContent ?? '').toContain('指标历史'));
   expect(element.shadowRoot!.textContent).not.toContain('8675309');
 });
@@ -212,11 +213,40 @@ it('shows a structured histogram without changing exact count strings', async ()
     const { from, to, resource, metric, dimensions } = JSON.parse(options.body);
     return response({ resource, metric, dimensions, window: { from, to }, observations: [sample], total: 1, has_more: false });
   });
-  button(element, '历史记录').click();
+  button(element, '历史').click();
   await waitForText(element, '查看结构化值');
   const details = [...element.shadowRoot!.querySelectorAll('tbody details')].find(node => node.textContent?.includes('查看结构化值'));
   expect(JSON.parse(details!.querySelector('pre')!.textContent!)).toEqual(sample.value);
   expect(calls('query')).toHaveLength(0);
+});
+
+it('supports Zabbix-style multi-metric trend comparison with auto unit layout', async () => {
+  const m2 = {
+    definition: { id: 'mysql.innodb.buffer_pool_hit', semantic_version: '1.0.0', kind: 'gauge', value_type: 'float64', unit: '%', meaning: 'hit' },
+    state: 'available',
+    series: [{ dimensions: {}, observed_at: at, value: { encoding: 'float64', value: 96.9 }, unit: '%', quality: { status: 'good' }, freshness: 'fresh', accuracy: 'exact' }],
+  };
+  authFetch.mockImplementation(async (path, options) => {
+    if (!options?.body) return response({ attempts: [] });
+    const body = JSON.parse(options.body);
+    if (path.endsWith('/latest')) return response({ resource: body, evaluated_at: at, metrics: [counter, m2] });
+    const window = { from: body.from, to: body.to };
+    const isM2 = body.series?.metric?.id === m2.definition.id;
+    return response({ resource: body.resource, window, metrics: [{
+      definition: isM2 ? m2.definition : counter.definition,
+      series: [{ dimensions: isM2 ? {} : dimensions, buckets: [{ value: { encoding: 'float64', value: isM2 ? 96.9 : 1 }, unit: isM2 ? '%' : 'count', quality: { status: 'good' }, window }] }],
+    }] });
+  });
+  const element = await mount();
+  expect(element.shadowRoot!.querySelector('semantic-metrics')).toBeNull();
+  const checkboxes = [...element.shadowRoot!.querySelectorAll<HTMLInputElement>('input.compare-checkbox')];
+  expect(checkboxes.length).toBe(2);
+  checkboxes.forEach(cb => { cb.checked = true; cb.dispatchEvent(new Event('change')); });
+  await element.updateComplete;
+  const compareBtn = [...element.shadowRoot!.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('对比趋势图 (2)'))!;
+  expect(compareBtn.disabled).toBe(false);
+  compareBtn.click();
+  await vi.waitFor(() => expect(element.shadowRoot!.querySelectorAll('.facet-grid metric-chart')).toHaveLength(2));
 });
 
 it('does not show a late history reply after the authorization context changes', async () => {

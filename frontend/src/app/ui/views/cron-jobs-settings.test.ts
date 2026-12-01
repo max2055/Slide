@@ -20,7 +20,8 @@ async function submit(page: Page, id = 42) {
 }
 describe('Cron exact run tracking', () => {
   beforeEach(() => {
-    vi.useFakeTimers(); localStorage.clear(); authFetch.mockReset(); showToast.mockReset();
+    vi.useFakeTimers(); localStorage.clear(); localStorage.setItem('permissions', JSON.stringify(['cron:view', 'cron:manage']));
+    authFetch.mockReset(); showToast.mockReset();
     authFetch.mockImplementation(async (url: string) => {
       if (url === '/api/cron/jobs') return response([job]);
       if (url.endsWith('/run')) { const jobId = Number(url.split('/')[4]); return response({ jobId, runId: `run-${jobId}`, status: 'queued' }, 202); }
@@ -85,7 +86,7 @@ describe('Cron exact run tracking', () => {
     expect(page.triggerError).toBe('无执行权限');
     await vi.advanceTimersByTimeAsync(3000);
     expect(authFetch.mock.calls.some(([url]) => url.includes('/runs'))).toBe(false);
-    await submit(page); expect(showToast).toHaveBeenCalledWith('已触发执行');
+    await submit(page); expect(showToast).toHaveBeenCalledWith('已触发执行，可在「执行记录」中查看最新运行结果');
   });
   it('marks historical success as legacy runner semantics without inventing business completion', async () => {
     const page = await mount();
@@ -278,13 +279,36 @@ describe('Cron creation, display and draft script testing', () => {
     expect(authFetch).toHaveBeenCalledWith('/api/cron/scripts/test', expect.objectContaining({ method: 'POST', body: JSON.stringify({ instance_id: 9, database: 'inspection', content: 'SELECT 1' }) }));
     expect(page.formScriptId).toBeNull(); page.closeFormDialog(); expect(authFetch).toHaveBeenCalledTimes(1);
   });
-  it('updates a saved script and then tests that same ID', async () => {
+  it('tests an edited saved script via draft endpoint without mutating the saved script', async () => {
     const page = await draft(); page.formScriptId = 77; authFetch.mockResolvedValue(response({ success: true }));
-    await page.onTestExecute(); expect(authFetch.mock.calls.map(([url, options]) => [url, options.method])).toEqual([['/api/cron/scripts/77', 'PUT'], ['/api/cron/scripts/77/test', 'POST']]);
+    await page.onTestExecute();
+    expect(authFetch.mock.calls.map(([url, options]) => [url, options.method])).toEqual([['/api/cron/scripts/test', 'POST']]);
+    expect(page.formScriptId).toBe(77);
   });
-  it('does not test a saved script when its update fails', async () => {
-    const page = await draft(); page.formScriptId = 77; authFetch.mockResolvedValue(response({ error: '更新失败' }, 403));
-    await page.onTestExecute(); expect(authFetch).toHaveBeenCalledTimes(1); expect(page.testResult).toContain('更新失败'); expect(page.testRunning).toBe(false);
+  it('surfaces draft test failure without saving edits when user cancels', async () => {
+    const page = await draft(); page.formScriptId = 77; authFetch.mockResolvedValue(response({ error: '语法错误' }, 400));
+    await page.onTestExecute();
+    expect(authFetch).toHaveBeenCalledTimes(1);
+    expect(authFetch).toHaveBeenCalledWith('/api/cron/scripts/test', expect.objectContaining({ method: 'POST' }));
+    expect(page.testResult).toContain('语法错误'); expect(page.testRunning).toBe(false);
+    page.closeFormDialog();
+    expect(authFetch).toHaveBeenCalledTimes(1);
+  });
+  it('hides write actions for read-only cron:view users and displays schedule timezone', async () => {
+    localStorage.setItem('permissions', JSON.stringify(['cron:view']));
+    authFetch.mockResolvedValueOnce(response([
+      { ...job, id: 1, name: 'UTC 任务', cron_expr: '0 9 * * *', timezone: 'UTC', next_run_at: '2026-10-04T09:00:00Z' },
+      { ...job, id: 2, name: '上海任务', cron_expr: '0 9 * * *', timezone: 'Asia/Shanghai', next_run_at: '2026-10-04T01:00:00Z' },
+    ]));
+    const page = await mount();
+    const text = page.shadowRoot!.textContent ?? '';
+    expect(text).toContain('每天 09:00 UTC');
+    expect(text).toContain('每天 09:00 Asia/Shanghai');
+    expect(text).toContain('执行记录');
+    const buttons = [...page.shadowRoot!.querySelectorAll('button')].map(b => b.textContent?.trim());
+    expect(buttons).not.toContain('执行');
+    page.openTriggerDialog(job);
+    expect(page.triggerDialogOpen).toBe(false);
   });
   it('prevents duplicate requests and ignores stale results after close/reopen', async () => {
     const page = await draft(); let finish!: (value: unknown) => void;

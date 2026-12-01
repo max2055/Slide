@@ -1,4 +1,4 @@
-import { LitElement, html, nothing } from 'lit';
+import { LitElement, css, html, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { OperationsResource, operationLabels, resourceLabel, type RelationGraph, type BaselineRecord, type ResourceRef, type AttentionPage } from '../controllers/operations-api.ts';
 import { resourceDetailUrl } from './resource-investigation-links.ts';
@@ -80,7 +80,12 @@ export class OperationsBehaviorBaseline extends LitElement {
 
 @customElement('investigation-operation-context')
 export class InvestigationOperationContext extends LitElement {
-  static styles = operationsStyles;
+  static styles = [operationsStyles, css`
+    :host { display:grid; gap:var(--space-md); }
+    .op-intro { margin:0 0 12px; font-size:12.5px; color:var(--muted); line-height:1.55; }
+    .op-note { margin:10px 0 0; font-size:12px; color:var(--muted); line-height:1.5; }
+    .op-toolbar { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+  `];
   @property() investigationId = '';
   @property({ type:Number }) resultVersion = 0;
   @property({ attribute:false }) resources: ResourceRef[] = [];
@@ -105,25 +110,26 @@ export class InvestigationOperationContext extends LitElement {
   }
   render() {
     const a = this.attention;
-    return html`<app-card><span slot="header">案例参考与行动</span><p>历史案例是参考材料，与当前事实分开核对。创建计划不会获得执行许可。</p>
-      <div class="toolbar"><a class="btn" href=${`/operations-knowledge?sourceInvestigation=${encodeURIComponent(this.investigationId)}`}>查找可信案例</a>
-        ${this.resultVersion ? html`<a class="btn" href=${`/operations-knowledge?sourceInvestigation=${encodeURIComponent(this.investigationId)}&resultVersion=${this.resultVersion}`}>从当前结果整理案例</a>` : nothing}
-        <a class="btn" href=${`/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(this.investigationId)}${this.resultVersion ? `&resultVersion=${this.resultVersion}` : ''}`}>查看行动计划</a></div>
-      ${this.resultVersion ? this.resources.filter(ref => ref.type === 'server').map(ref => html`<a class="btn"
-        href=${`/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(this.investigationId)}&resultVersion=${this.resultVersion}&targetId=${ref.id}`}>为服务器 ${ref.id} 整理当前结果的行动草案</a>`) : nothing}
-      <p class="muted">行动仅限专用工具、不可变计划与独立人工批准；后续仍需显式执行及效果验证。</p>
-    </app-card><app-card><span slot="header">关联事项与解释</span><p>按资源、当前时间窗口与可信关系关联，不将相关性解释为根因。</p>
-      <button class="btn" ?disabled=${a.locked || !this.resources.length || this.resources.length > 20} @click=${this.computeAttention}>评估当前关联事项</button>
-      ${a.writing || a.loading ? html`<p role="status">正在读取关联事项…</p>` : nothing}${a.error ? html`<p role="alert">${a.error}</p>` : nothing}
+    return html`<app-card><span slot="header">案例参考与行动</span><p class="op-intro">历史案例仅作参考材料，与当前事实分开核对；创建计划不代表获得执行许可。</p>
+      <div class="op-toolbar"><a class="btn btn-sm" href=${`/operations-knowledge?sourceInvestigation=${encodeURIComponent(this.investigationId)}`}>查找可信案例</a>
+        ${this.resultVersion ? html`<a class="btn btn-sm" href=${`/operations-knowledge?sourceInvestigation=${encodeURIComponent(this.investigationId)}&resultVersion=${this.resultVersion}`}>从当前结果整理案例</a>` : nothing}
+        <a class="btn btn-sm" href=${`/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(this.investigationId)}${this.resultVersion ? `&resultVersion=${this.resultVersion}` : ''}`}>查看行动计划</a>
+        ${this.resultVersion ? this.resources.filter(ref => ref.type === 'server').map(ref => html`<a class="btn btn-sm"
+          href=${`/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(this.investigationId)}&resultVersion=${this.resultVersion}&targetId=${ref.id}`}>为服务器 ${ref.id} 整理行动草案</a>`) : nothing}
+      </div>
+      <p class="op-note">行动仅限专用工具、不可变计划与独立人工批准；后续仍需显式执行及效果验证。</p>
+    </app-card><app-card><span slot="header">关联事项与解释</span><p class="op-intro">按资源、当前时间窗口与可信关系关联，不将相关性解释为根因。</p>
+      <div class="op-toolbar"><button class="btn btn-sm" ?disabled=${a.locked || !this.resources.length || this.resources.length > 20} @click=${this.computeAttention}>评估当前关联事项</button></div>
+      ${a.writing || a.loading ? html`<p class="muted" role="status">正在读取关联事项…</p>` : nothing}${a.error ? html`<p role="alert">${a.error}</p>` : nothing}
       ${a.mutationUnknown ? html`<p class="notice warn">关联快照保存结果未知，当前页面不重发。</p>` : nothing}
-      ${a.data ? html`<p class="muted">${a.data.from} — ${a.data.until} · ${a.data.authorizedCounts.total} 项可访问关联组</p>${a.data.partial ? html`<p class="notice warn">部分数据不可用，排序与影响范围仍有缺口。</p>` : nothing}
+      ${a.data ? html`<p class="muted" style="margin-top:10px;">${a.data.from} — ${a.data.until} · ${a.data.authorizedCounts.total} 项可访问关联组</p>${a.data.partial ? html`<p class="notice warn">部分数据不可用，排序与影响范围仍有缺口。</p>` : nothing}
         ${a.data.items.length ? a.data.items.map(group => html`<div class="row"><div class="row-head"><strong>${group.eventIds.length} 个关联事件 · ${operationLabels[group.severity] ?? group.severity}</strong><app-badge variant="warn">${group.currentValidity === 'current' ? '规则关联' : '有效性未知'}</app-badge></div>
           <p>已知分数 / 可能上界：${group.score.lower}–${group.score.upper} · 评分覆盖率 ${(group.score.coverage*100).toFixed(0)}%</p>
           <details><summary>关联理由与评分缺口</summary><p>关联不等于根因；未知分项不重分配权重。</p><pre>${JSON.stringify({reasons:group.reasons,components:group.score.components,missing:group.missing,ruleVersion:a.data!.ruleVersion},null,2)}</pre></details>
           ${group.investigationIds.map(id => html`<a href=${`/workbench?investigation=${encodeURIComponent(id)}`}>打开关联调查</a> `)}</div>`)
           : html`<app-empty-state title="当前窗口暂无关联事件" description="没有匹配记录不代表无异常。"></app-empty-state>`}
-        ${a.data.items.length&&!a.data.nextCursor?html`<label>人工关联或拆分依据<textarea aria-label="人工关联或拆分依据" maxlength="1000" .value=${this.overrideReason} ?disabled=${a.locked} @input=${(e:Event)=>this.overrideReason=(e.target as HTMLTextAreaElement).value}></textarea></label><p class="muted">人工覆盖不改变原事件事实，保留原规则分组与理由。</p><div class="toolbar"><button class="btn" ?disabled=${a.locked||!this.overrideReason.trim()} @click=${()=>this.override(false)}>人工关联当前全部事件</button><button class="btn" ?disabled=${a.locked||!this.overrideReason.trim()} @click=${()=>this.override(true)}>人工拆分为独立事件</button></div>`:nothing}
-        ${a.data.nextCursor ? html`<button class="btn" ?disabled=${a.loading} @click=${() => void a.load(`/attention/${encodeURIComponent(a.data!.id)}?version=${a.data!.version}&cursor=${encodeURIComponent(a.data!.nextCursor!)}`)}>下一页关联事项</button>` : nothing}` : nothing}
+        ${a.data.items.length&&!a.data.nextCursor?html`<label>人工关联或拆分依据<textarea aria-label="人工关联或拆分依据" maxlength="1000" .value=${this.overrideReason} ?disabled=${a.locked} @input=${(e:Event)=>this.overrideReason=(e.target as HTMLTextAreaElement).value}></textarea></label><p class="muted">人工覆盖不改变原事件事实，保留原规则分组与理由。</p><div class="op-toolbar"><button class="btn btn-sm" ?disabled=${a.locked||!this.overrideReason.trim()} @click=${()=>this.override(false)}>人工关联当前全部事件</button><button class="btn btn-sm" ?disabled=${a.locked||!this.overrideReason.trim()} @click=${()=>this.override(true)}>人工拆分为独立事件</button></div>`:nothing}
+        ${a.data.nextCursor ? html`<button class="btn btn-sm" ?disabled=${a.loading} @click=${() => void a.load(`/attention/${encodeURIComponent(a.data!.id)}?version=${a.data!.version}&cursor=${encodeURIComponent(a.data!.nextCursor!)}`)}>下一页关联事项</button>` : nothing}` : nothing}
     </app-card>`;
   }
 }

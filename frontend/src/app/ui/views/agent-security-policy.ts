@@ -106,7 +106,10 @@ export class AgentSecurityPolicyPage extends LitElement {
   @state() private historyError = '';
   private historyRequest = 0;
   @state() private executionConfig: AgentExecutionConfig | null = null;
+  @state() private executionConfigLoading = false;
+  @state() private executionConfigError = '';
   @state() private executionConfigSaving = false;
+  @state() private catalogError = '';
   @state() private loading = true;
   @state() private saving = false;
 
@@ -174,29 +177,40 @@ export class AgentSecurityPolicyPage extends LitElement {
 
   private async load(): Promise<void> {
     this.loading = true;
+    await Promise.all([this.loadCatalog(), this.loadExecutionConfig()]);
+    this.loading = false;
+  }
+
+  private async loadCatalog(): Promise<void> {
+    this.catalogError = '';
     try {
       this.catalog = await apiClient.get<SecurityCatalogResponse>('/agent/security/policies');
       this.selectedAgentId = this.selectedAgentId || this.catalog.agents[0]?.id || '';
       this.applyPolicy();
       void this.loadHistory();
-      await this.loadExecutionConfig();
     } catch {
+      this.catalogError = '策略目录读取失败，当前权限边界未核实。';
       showToast('加载 Agent 安全策略失败', 'error');
-    } finally {
-      this.loading = false;
     }
   }
 
   private async loadExecutionConfig(): Promise<void> {
     if (!hasPermission('admin:*')) {
       this.executionConfig = null;
+      this.executionConfigError = '';
+      this.executionConfigLoading = false;
       return;
     }
+    this.executionConfigLoading = true;
+    this.executionConfigError = '';
     try {
       this.executionConfig = await apiClient.get<AgentExecutionConfig>('/agent/security/config');
     } catch {
       this.executionConfig = null;
+      this.executionConfigError = '执行控制接口读取失败，当前状态未核实，无法确认执行审批与受限网络开关。';
       showToast('加载 Agent 执行控制失败', 'error');
+    } finally {
+      this.executionConfigLoading = false;
     }
   }
 
@@ -357,11 +371,12 @@ export class AgentSecurityPolicyPage extends LitElement {
           <button aria-busy=${String(this.loading)} class="btn btn-refresh" title="刷新" aria-label="刷新" @click=${this.load} .disabled=${this.loading || this.saving}>刷新</button>
         </div>
       </div>
-      ${this.loading || !this.policy || !this.catalog ? html`<div class="skeleton"></div>` : html`
+      ${this.loading ? html`<div class="skeleton"></div>` : html`
         <div class="layout">
           ${isAdmin ? html`<app-card>
             <span slot="header" class="card-title">${icons.shield} Agent 执行控制</span>
-            ${this.executionConfig ? html`<div class="control-list">
+            ${this.executionConfigLoading ? html`<div class="empty-block" role="status">正在读取执行控制配置…</div>`
+              : this.executionConfig ? html`<div class="control-list">
               <div class="control-row">
                 <div class="control-copy"><strong>执行审批</strong><span>关闭后绕过 Agent 工具执行审批（包括代码执行和数据库发现）；用户权限、沙箱隔离和审计仍然保留。</span></div>
                 <label class="toggle" title=${this.executionConfig.approvalEnabled ? '关闭执行审批' : '开启执行审批'}>
@@ -376,8 +391,35 @@ export class AgentSecurityPolicyPage extends LitElement {
                   <span class="toggle-track"></span>
                 </label>
               </div>
-            </div>` : html`<div class="empty-block">执行控制配置不可用，系统按安全默认值运行。</div>`}
+            </div>` : html`<div class="empty-block" role="alert">
+              <div class="row-between">
+                <span>${this.executionConfigError || '执行控制配置当前状态未核实，无法确认执行审批与受限网络开关。'}</span>
+                <button type="button" class="btn btn-sm" @click=${() => void this.loadExecutionConfig()}>重试读取执行控制</button>
+              </div>
+            </div>`}
           </app-card>` : nothing}
+          ${this.catalogError && (!this.policy || !this.catalog) ? html`
+            <app-card>
+              <span slot="header" class="card-title">${icons.shield} Agent 策略目录</span>
+              <div class="empty-block" role="alert">
+                <div class="row-between">
+                  <span>${this.catalogError}</span>
+                  <button type="button" class="btn btn-sm" @click=${() => void this.load()}>重试加载策略目录</button>
+                </div>
+              </div>
+            </app-card>
+          ` : !this.policy || !this.catalog ? html`
+            <app-card>
+              <span slot="header" class="card-title">${icons.shield} Agent 策略目录</span>
+              <div class="empty-block" role="status">当前未读取到可用的 Agent 策略，请稍后刷新重试。</div>
+            </app-card>
+          ` : html`
+          ${this.catalogError ? html`<div class="empty-block" role="alert">
+            <div class="row-between">
+              <span>${this.catalogError}（下方保留上次已读取内容）</span>
+              <button type="button" class="btn btn-sm" @click=${() => void this.load()}>重试加载策略目录</button>
+            </div>
+          </div>` : nothing}
           <div class="settings-editor">
             ${isAdmin ? html`<div class="settings-editor-actions" role="group" aria-label="策略保存">
               <div class="settings-editor-status">
@@ -420,6 +462,7 @@ export class AgentSecurityPolicyPage extends LitElement {
             </app-card>
           </div>
           ${hasPermission('audit:view') ? html`<app-card role="region" aria-labelledby="agent-policy-history-title"><span slot="header" id="agent-policy-history-title" class="card-title">${icons.activity} 策略变更记录</span>${this.historyError ? html`<div role="alert">${this.historyError}</div><button class="btn" @click=${() => this.loadHistory()}>重试加载变更记录</button>` : html`${this.historyLoading ? html`<p role="status">正在加载策略变更记录…</p>` : nothing}<app-data-table .columns=${[{ key: 'version', label: '版本' }, { key: 'changeNote', label: '变更说明' }, { key: 'actor', label: '操作者' }, { key: 'createdAt', label: '时间' }]} .rows=${this.historyRows()} .loading=${this.historyLoading} emptyMessage="暂无策略变更"></app-data-table>`}</app-card>` : nothing}
+          `}
         </div>
       `}
     `;

@@ -20,6 +20,7 @@ for (const kind of ['roles', 'permissions'] as const) {
       });
       await page.route('**/rbac-delete-fixture', route => route.fulfill({ contentType: 'text/html', body:
         `<html><body><app-toast-container></app-toast-container><${kind === 'roles' ? 'role-management-tab' : 'permission-management-tab'}></${kind === 'roles' ? 'role-management-tab' : 'permission-management-tab'}><script type="module">import "/src/app/styles.css"; import "/src/app/ui/components/app-toast-container.ts"; import "/src/app/ui/views/rbac-page.ts";</script></body></html>` }));
+      await page.clock.install();
       await page.goto('/rbac-delete-fixture');
       const row = page.getByRole('row').filter({ hasText: '可重试对象' });
       const remove = row.getByRole('button', { name: '删除', exact: true });
@@ -38,7 +39,8 @@ for (const kind of ['roles', 'permissions'] as const) {
       expect(deletes).toBe(1);
       await page.screenshot({ path: info.outputPath('delete-failure.png') });
       // Transient notification expires without replacing the table.
-      await expect(page.locator('.toast--error')).toHaveCount(0, { timeout: 6000 });
+      await page.clock.runFor(6500);
+      await expect(page.locator('.toast--error')).toHaveCount(0);
       await expect(row).toBeVisible();
       // Retry via the keyboard, including the existing destructive confirmation.
       await remove.focus();

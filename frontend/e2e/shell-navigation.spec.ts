@@ -85,7 +85,7 @@ test('permission revocation still hides restricted shell entries after breadcrum
 for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
   test(`investigation detail stays inside the shell when scrolling past the end at ${width}×${height}`, async ({ page }) => {
     const detail = {
-      id: 'scroll-check', sessionId: 'scroll-session', title: '调查详情滚动验证', goal: '核对已保存的调查',
+      id: 'scroll-check', sessionId: 'scroll-session', title: '调查详情滚动验证', goal: Array.from({ length: 45 }, (_, index) => `核对采样记录 ${index + 1} 的时间、资源与证据来源。`).join('\n'),
       profileId: 'ops', version: 1, lifecycle: 'open', problemStatus: 'unconfirmed', activeRequestId: null,
       resources: [], owner: { kind: 'user', id: 1 }, createdAt: '2026-11-20T00:00:00Z', updatedAt: '2026-11-20T00:00:00Z',
     };
@@ -103,15 +103,21 @@ for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
     await page.goto(`/workbench?investigation=${detail.id}`);
     await expect(page.getByRole('heading', { name: detail.title })).toBeVisible();
     const main = page.locator('main.content');
-    const lastButton = main.getByRole('button', { name: '提交新 Run' });
-    await expect(lastButton).not.toBeInViewport();
+    const goal = main.locator('details[aria-label="调查目标"]');
+    await goal.locator('summary').click();
+    const goalEndVisible = () => goal.locator('p').evaluate(paragraph => {
+      const bottom = paragraph.getBoundingClientRect().bottom;
+      const viewport = paragraph.closest('main')!.getBoundingClientRect();
+      return bottom >= viewport.top && bottom <= viewport.bottom;
+    });
+    expect(await goalEndVisible()).toBe(false);
     const scrollAmount = await main.evaluate(el => el.scrollHeight);
     await main.hover({ position: { x: 10, y: 50 } });
     await page.mouse.wheel(0, scrollAmount);
     await expect.poll(() => main.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThanOrEqual(1);
-    await expect(lastButton).toBeInViewport({ ratio: 1 });
-    const bottomGap = await lastButton.evaluate(button => {
-      const card = button.closest('app-card')!;
+    await expect.poll(goalEndVisible).toBe(true);
+    const bottomGap = await goal.evaluate(element => {
+      const card = element.closest('app-card')!;
       const main = card.closest('main')!;
       return main.getBoundingClientRect().bottom - card.getBoundingClientRect().bottom
         - parseFloat(getComputedStyle(main).paddingBottom);
@@ -127,7 +133,7 @@ for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
         documentHeight: document.scrollingElement!.scrollHeight, viewport: innerHeight,
       }));
       expect(bounds).toEqual({ windowY: 0, shellTop: 0, shellBottom: height, documentHeight: height, viewport: height });
-      await expect(lastButton).toBeInViewport({ ratio: 1 });
+      await expect.poll(goalEndVisible).toBe(true);
     }
   });
 }

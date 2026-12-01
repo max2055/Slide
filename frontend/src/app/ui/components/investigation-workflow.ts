@@ -1,10 +1,12 @@
-import {LitElement,html,nothing} from 'lit';
+import {LitElement,css,html,nothing} from 'lit';
 import {customElement,property,state} from 'lit/decorators.js';
 import {investigationApi,InvestigationApiError,investigationErrorText} from '../controllers/investigation-api.ts';
 import {operationsStyles} from '../views/operations-styles.ts';
+import {displayTime} from '../views/diagnosis-presentation.ts';
 import type {InvestigationCreateRequest} from '../../../api/generated/public-api.ts';
 import {currentUserId} from '../controllers/operations-api.ts';
-import './app-card.ts';import './app-form-field.ts';
+import { generateUUID } from '../uuid.ts';
+import './app-card.ts';import './app-badge.ts';import './app-form-field.ts';
 export interface WorkflowPage {
   canOperate?:boolean;investigationId:string;version:number;scopeVersion:string;resources:InvestigationCreateRequest['resourceRefs'];
   suggestions:Array<{relationId:string;version:number;hash:string;resource:{type:'instance'|'server'|'network_device';id:number};origin:string;state:string;relationType:string;observedAt:string;validUntil:string|null}>;
@@ -14,7 +16,23 @@ const labels={recovered:'恢复',not_improved:'未改善',insufficient_evidence:
 const localDate=(value:string)=>value?new Date(Date.parse(value)-new Date(value).getTimezoneOffset()*60000).toISOString().slice(0,23):'';
 @customElement('investigation-workflow')
 export class InvestigationWorkflowView extends LitElement {
-  static styles=operationsStyles;
+  static styles=[operationsStyles, css`
+    .wf-intro { margin:0 0 14px; font-size:12.5px; color:var(--muted); line-height:1.55; }
+    .wf-sections { display:grid; gap:14px; }
+    .wf-section { padding:12px 14px; border:1px solid var(--border); border-radius:8px; background:#fafbfd; display:grid; gap:10px; }
+    .wf-section h3 { margin:0; font-size:13px; font-weight:600; color:var(--text-strong); }
+    .wf-section p { margin:0; font-size:12.5px; color:var(--muted-strong); line-height:1.55; }
+    .wf-scope-list { margin:0; padding:0; list-style:none; display:flex; flex-wrap:wrap; gap:8px; }
+    .wf-scope-item { display:inline-flex; align-items:center; gap:8px; padding:5px 10px; border-radius:6px; border:1px solid var(--border); background:var(--card); font-size:12.5px; color:var(--text-strong); }
+    .wf-scope-ref { font-family:var(--font-mono,monospace); font-weight:600; font-size:12px; }
+    .wf-confirm-bar { padding-top:10px; border-top:1px solid var(--border); display:grid; gap:10px; justify-items:start; }
+    .wf-time-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+    .wf-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .wf-receipt { border:1px solid var(--border); border-radius:6px; background:var(--card); padding:0 12px; }
+    .wf-receipt > summary { padding:8px 0; font-size:12.5px; font-weight:500; color:var(--text-strong); }
+    .wf-receipt pre { margin:8px 0 10px; padding:8px 10px; border-radius:6px; background:#0f172a; color:#f1f5f9; font-size:11.5px; max-height:220px; overflow:auto; }
+    @media(max-width:720px) { .wf-time-grid { grid-template-columns:minmax(0,1fr); } }
+  `];
   @property() investigationId='';
   @property({type:Number}) version=0;
   @property({attribute:false}) eventIds:number[]=[];
@@ -66,7 +84,7 @@ export class InvestigationWorkflowView extends LitElement {
       if(kind==='scope'&&(!this.scopeConfirmed||!this.selected.length&&!this.removed.length)||kind==='retest'&&(!this.retestConfirmed||!this.eventId||!this.from||!this.to))return;
       const body=kind==='scope'?{expectedVersion:this.version,confirmed:true,add:this.data.suggestions.filter(s=>this.selected.includes(s.relationId)).map(s=>({relationId:s.relationId,version:s.version,hash:s.hash})),remove:this.data.resources.filter(r=>this.removed.includes(`${r.type}:${r.id}`)).map(({type,id})=>({type,id}))}
         :{expectedVersion:this.version,eventId:this.eventId,from:this.from,to:this.to,confirmed:true};
-      this.pending={kind,body,key:crypto.randomUUID()};
+      this.pending={kind,body,key:generateUUID()};
       try{sessionStorage.setItem(this.storageKey(),JSON.stringify(this.pending));}catch{this.pending=null;this.error='无法保存原请求标识，未提交。';return;}
     }
     const pending=this.pending,epoch=this.epoch;this.busy=true;this.error='';
@@ -79,23 +97,55 @@ export class InvestigationWorkflowView extends LitElement {
     }finally{if(epoch===this.epoch)this.busy=false;}
   }
   render(){const locked=this.busy||!!this.pending||this.readonly||this.accessWithdrawn||this.data?.canOperate===false||this.active,d=this.data;
-    return html`<app-card><span slot="header">关联范围与无行动复测</span><p>确认范围后只影响后续调查。复测读取原事件规则和后续正式观测，不执行行动、不关闭事件。</p>
-      ${this.error?html`<p role="alert">${this.error}</p>`:nothing}${this.loading?html`<p role="status">正在核对原记录…</p>`:nothing}
-      <button class="btn btn-refresh" ?disabled=${this.busy} @click=${()=>this.load()}>刷新范围与复测记录</button>
-      ${d?html`<h3>当前调查范围</h3><ul>${d.resources.map(r=>html`<li>${r.type}:${r.id} · ${r.role==='primary'?'主对象':html`<label><input aria-label=${`移除关联对象 ${r.type}:${r.id}`} type="checkbox" .checked=${this.removed.includes(`${r.type}:${r.id}`)} ?disabled=${locked} @change=${(e:Event)=>{const key=`${r.type}:${r.id}`;this.removed=(e.target as HTMLInputElement).checked?[...this.removed,key]:this.removed.filter(k=>k!==key);this.scopeConfirmed=false;}}>下一范围移除此关联对象</label>`}</li>`)}</ul>
-        <h3>有来源的关联建议</h3>${d.suggestions.length?d.suggestions.map(s=>html`<app-form-field label=${`${s.resource.type}:${s.resource.id}`} hint=${`来源：${s.origin} · ${s.relationType} · ${s.state==='confirmed'?'关系已确认':'建议关系，纳入不代表事实确认'} · ${s.observedAt}`}><label><input aria-label=${`纳入关联对象 ${s.resource.type}:${s.resource.id}`} type="checkbox" .checked=${this.selected.includes(s.relationId)} ?disabled=${locked} @change=${(e:Event)=>{this.selected=(e.target as HTMLInputElement).checked?[...this.selected,s.relationId]:this.selected.filter(k=>k!==s.relationId);this.scopeConfirmed=false;}}>纳入下一调查范围</label></app-form-field>`):html`<p>没有可用的授权关联建议，不自动添加对象。</p>`}
-        ${d.partial?html`<p>仅展示当前有界关联页，不推定已枚举全部关系。</p>`:nothing}
-        <label><input aria-label="确认关联范围变化" type="checkbox" .checked=${this.scopeConfirmed} ?disabled=${locked} @change=${(e:Event)=>this.scopeConfirmed=(e.target as HTMLInputElement).checked}>确认所选加入/移除；原请求与结果保留，旧批准不适用于新范围。</label>
-        <button class="btn-primary" ?disabled=${this.busy||this.readonly||this.accessWithdrawn||this.data?.canOperate===false||this.active||!this.pending&&(!this.scopeConfirmed||!this.selected.length&&!this.removed.length)||!!this.pending&&this.pending.kind!=='scope'} @click=${()=>this.send('scope')}>${this.pending?.kind==='scope'?'核对原范围提交':'保存确认的范围'}</button>
-        <h3>无行动复测</h3>${this.eventIds.length?html`
-          <app-form-field label="原事件规则"><select aria-label="原事件规则" .value=${String(this.eventId)} ?disabled=${locked} @change=${(e:Event)=>{this.eventId=Number((e.target as HTMLSelectElement).value);this.retestConfirmed=false;}}>${this.eventIds.map(id=>html`<option value=${id}>原事件 ${id} 的固定规则</option>`)}</select></app-form-field>
-          <button class="btn" ?disabled=${locked} @click=${()=>{this.window();this.retestConfirmed=false;}}>使用原窗口之后至现在</button>
-          ${(['from','to'] as const).map(field=>html`<app-form-field label=${field==='from'?'复测开始时间':'复测结束时间'}><input aria-label=${field==='from'?'复测开始时间':'复测结束时间'} type="datetime-local" step="0.001" .value=${localDate(this[field])} ?disabled=${locked} @input=${(e:Event)=>{const value=(e.target as HTMLInputElement).value;this[field]=value&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():'';this.retestConfirmed=false;}}></app-form-field>`)}
-          <p>绝对窗口：${this.from} — ${this.to}。额外关联对象、缺测或不完整数据仍为证据不足。</p>
-          <label><input aria-label="确认无行动复测窗口" type="checkbox" .checked=${this.retestConfirmed} ?disabled=${locked} @change=${(e:Event)=>this.retestConfirmed=(e.target as HTMLInputElement).checked}>确认读取此后续窗口；调查恢复状态与原事件状态分别保留。</label>
-          <button class="btn-primary" ?disabled=${this.busy||this.readonly||this.accessWithdrawn||this.data?.canOperate===false||this.active||!this.pending&&!this.retestConfirmed||!!this.pending&&this.pending.kind!=='retest'} @click=${()=>this.send('retest')}>${this.pending?.kind==='retest'?'核对原复测提交':'按后续观测复测'}</button>`:html`<p>未关联可核验的原资源事件规则；此处不凭空设置阈值。平台异常使用其原异常复测入口。</p>`}
-        ${this.active?html`<p role="status">本轮执行中，范围与复测等待其结束；正式采集和事件保持原状态。</p>`:nothing}
-        <h3>原范围与复测回执</h3>${d.receipts.length?d.receipts.map(r=>html`<details><summary>${r.kind==='scope'?'范围确认':`${labels[r.conclusion as keyof typeof labels]??'待核对'}（观测结论，人工确认另记）`} · 调查 V${r.version} · ${r.createdAt}</summary><p>${r.from??''} — ${r.to??''}；${r.observations?.length??0}条观测</p>${r.gaps?.map(g=>html`<p>${g}</p>`)}<pre style="white-space:pre-wrap;overflow-wrap:anywhere">${JSON.stringify(r,null,2)}</pre></details>`):html`<p>暂无范围或复测回执；分析结束不代表恢复。</p>`}
-        ${d.nextBefore?html`<button class="btn" ?disabled=${this.loading} @click=${()=>this.load(d.nextBefore!)}>加载更早范围与复测记录</button>`:nothing}`:nothing}</app-card>`;
+    const hasEditableScope = Boolean(d && (d.suggestions.length > 0 || d.resources.some(r => r.role !== 'primary') || this.pending?.kind === 'scope'));
+    return html`<app-card>
+      <span slot="header">关联范围与无行动复测</span>
+      <button slot="header" class="btn btn-refresh" ?disabled=${this.busy} @click=${()=>this.load()}>刷新范围与复测记录</button>
+      <p class="wf-intro">确认范围后只影响后续调查；无行动复测读取原事件规则与后续正式观测，不执行变更、不关闭事件。</p>
+      ${this.error?html`<p role="alert">${this.error}</p>`:nothing}${this.loading?html`<p class="muted" role="status">正在核对原记录…</p>`:nothing}
+      ${d?html`<div class="wf-sections">
+        <section class="wf-section">
+          <h3>当前调查范围</h3>
+          <ul class="wf-scope-list">${d.resources.map(r=>html`<li class="wf-scope-item">
+            <span class="wf-scope-ref">${r.type}:${r.id}</span>
+            ${r.role==='primary'?html`<app-badge variant="info">主对象</app-badge>`:html`<label class="check"><input aria-label=${`移除关联对象 ${r.type}:${r.id}`} type="checkbox" .checked=${this.removed.includes(`${r.type}:${r.id}`)} ?disabled=${locked} @change=${(e:Event)=>{const key=`${r.type}:${r.id}`;this.removed=(e.target as HTMLInputElement).checked?[...this.removed,key]:this.removed.filter(k=>k!==key);this.scopeConfirmed=false;}}>下一范围移除此关联对象</label>`}
+          </li>`)}</ul>
+          ${d.suggestions.length?html`
+            <h3 style="margin-top:4px;">有来源的关联建议</h3>
+            ${d.suggestions.map(s=>html`<app-form-field label=${`${s.resource.type}:${s.resource.id}`} hint=${`来源：${s.origin} · ${s.relationType} · ${s.state==='confirmed'?'关系已确认':'建议关系，纳入不代表事实确认'} · ${displayTime(s.observedAt)}`}><label class="check"><input aria-label=${`纳入关联对象 ${s.resource.type}:${s.resource.id}`} type="checkbox" .checked=${this.selected.includes(s.relationId)} ?disabled=${locked} @change=${(e:Event)=>{this.selected=(e.target as HTMLInputElement).checked?[...this.selected,s.relationId]:this.selected.filter(k=>k!==s.relationId);this.scopeConfirmed=false;}}>纳入下一调查范围</label></app-form-field>`)}
+          `:html`<p>暂无可用的授权关联建议，不自动添加对象。</p>`}
+          ${d.partial?html`<p>仅展示当前有界关联页，不推定已枚举全部关系。</p>`:nothing}
+          ${hasEditableScope ? html`
+            <div class="wf-confirm-bar">
+              <label class="check"><input aria-label="确认关联范围变化" type="checkbox" .checked=${this.scopeConfirmed} ?disabled=${locked} @change=${(e:Event)=>this.scopeConfirmed=(e.target as HTMLInputElement).checked}><span>确认所选加入/移除；原请求与结果保留，旧批准不适用于新范围。</span></label>
+              <button class="btn-primary btn-sm" ?disabled=${this.busy||this.readonly||this.accessWithdrawn||this.data?.canOperate===false||this.active||!this.pending&&(!this.scopeConfirmed||!this.selected.length&&!this.removed.length)||!!this.pending&&this.pending.kind!=='scope'} @click=${()=>this.send('scope')}>${this.pending?.kind==='scope'?'核对原范围提交':'保存确认的范围'}</button>
+            </div>
+          ` : nothing}
+        </section>
+
+        <section class="wf-section">
+          <h3>无行动复测</h3>
+          ${this.eventIds.length?html`
+            <app-form-field label="原事件规则"><select aria-label="原事件规则" .value=${String(this.eventId)} ?disabled=${locked} @change=${(e:Event)=>{this.eventId=Number((e.target as HTMLSelectElement).value);this.retestConfirmed=false;}}>${this.eventIds.map(id=>html`<option value=${id}>原事件 ${id} 的固定规则</option>`)}</select></app-form-field>
+            <div class="wf-time-grid">
+              ${(['from','to'] as const).map(field=>html`<app-form-field label=${field==='from'?'复测开始时间':'复测结束时间'}><input aria-label=${field==='from'?'复测开始时间':'复测结束时间'} type="datetime-local" step="0.001" .value=${localDate(this[field])} ?disabled=${locked} @input=${(e:Event)=>{const value=(e.target as HTMLInputElement).value;this[field]=value&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():'';this.retestConfirmed=false;}}></app-form-field>`)}
+            </div>
+            <p class="muted">复测窗口：${displayTime(this.from)} — ${displayTime(this.to)}（缺测或不完整数据仍记为证据不足）</p>
+            <label class="check"><input aria-label="确认无行动复测窗口" type="checkbox" .checked=${this.retestConfirmed} ?disabled=${locked} @change=${(e:Event)=>this.retestConfirmed=(e.target as HTMLInputElement).checked}><span>确认读取此后续窗口；调查恢复状态与原事件状态分别保留。</span></label>
+            <div class="wf-actions">
+              <button class="btn-primary btn-sm" ?disabled=${this.busy||this.readonly||this.accessWithdrawn||this.data?.canOperate===false||this.active||!this.pending&&!this.retestConfirmed||!!this.pending&&this.pending.kind!=='retest'} @click=${()=>this.send('retest')}>${this.pending?.kind==='retest'?'核对原复测提交':'按后续观测复测'}</button>
+              <button class="btn btn-sm" ?disabled=${locked} @click=${()=>{this.window();this.retestConfirmed=false;}}>使用原窗口之后至现在</button>
+            </div>
+          `:html`<p>未关联可核验的原资源事件规则；此处不凭空设置阈值。平台异常请使用其原异常复测入口。</p>`}
+          ${this.active?html`<p role="status">本轮执行中，范围与复测等待其结束；正式采集和事件保持原状态。</p>`:nothing}
+        </section>
+
+        <section class="wf-section">
+          <h3>原范围与复测回执</h3>
+          ${d.receipts.length?d.receipts.map(r=>html`<details class="wf-receipt"><summary>${r.kind==='scope'?'范围确认':`${labels[r.conclusion as keyof typeof labels]??'待核对'}（观测结论，人工确认另记）`} · 调查 V${r.version} · ${displayTime(r.createdAt)}</summary><p>${r.from&&r.to?`${displayTime(r.from)} — ${displayTime(r.to)} · `:''}${r.observations?.length??0} 条观测</p>${r.gaps?.map(g=>html`<p>${g}</p>`)}<pre style="white-space:pre-wrap;overflow-wrap:anywhere">${JSON.stringify(r,null,2)}</pre></details>`):html`<p>暂无范围或复测回执；分析结束不代表业务已恢复。</p>`}
+          ${d.nextBefore?html`<div><button class="btn btn-sm" ?disabled=${this.loading} @click=${()=>this.load(d.nextBefore!)}>加载更早范围与复测记录</button></div>`:nothing}
+        </section>
+      </div>`:nothing}
+    </app-card>`;
   }
 }

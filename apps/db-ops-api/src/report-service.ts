@@ -38,9 +38,9 @@ const TEMPLATE_DIR = path.resolve(process.cwd(), 'src/templates/reports');
 type InstanceMetricReportType = Extract<ReportType, 'health' | 'performance' | 'capacity'>;
 
 const metricReportLabels: Record<InstanceMetricReportType, string> = {
-  health: '健康检查报告',
-  performance: '性能分析报告',
-  capacity: '容量规划报告',
+  health: '健康指标快照报告',
+  performance: '性能指标快照报告',
+  capacity: '容量指标快照报告',
 };
 
 function metricReportActor(instanceId: number): ActorContext {
@@ -83,6 +83,13 @@ function generateSemanticMetricHTML(
         <td colspan="7">${ejs.escapeXML(metric.state)}</td>
       </tr>`]);
 
+  const windowText = semantic.window?.from && semantic.window?.to
+    ? `${semantic.window.from} ~ ${semantic.window.to}`
+    : '最近可用观测窗口';
+  const profileText = semantic.profile?.id
+    ? `${semantic.profile.id}${semantic.profile.version ? `（版本 ${semantic.profile.version}）` : ''}`
+    : '当前生效指标配置';
+
   return `<!DOCTYPE html>
 <html>
 <head>
@@ -100,7 +107,10 @@ function generateSemanticMetricHTML(
   <h1>${ejs.escapeXML(title)}</h1>
   <p><strong>实例:</strong> ${ejs.escapeXML(instanceName)}</p>
   <p><strong>生成时间:</strong> ${ejs.escapeXML(generatedAt)}</p>
-  <p><strong>来源契约:</strong> Metrics ${ejs.escapeXML(semantic.contract_version)}</p>
+  <p><strong>评估时间:</strong> ${ejs.escapeXML(semantic.evaluated_at || generatedAt)}</p>
+  <p><strong>观察范围:</strong> ${ejs.escapeXML(windowText)}</p>
+  <p><strong>指标配置与来源契约:</strong> ${ejs.escapeXML(profileText)} · Metrics ${ejs.escapeXML(semantic.contract_version)}</p>
+  <p><strong>产物说明:</strong> 本报告输出所选实例已采集的语义指标明细（含质量状态、新鲜度、覆盖率与数据来源），不包含 SQL 索引优化或扩容自动建议；如需慢 SQL 明细请生成「慢查询报告」。</p>
   <table>
     <thead><tr><th>指标</th><th>单位</th><th>维度</th><th>值</th><th>质量</th><th>原因</th><th>新鲜度</th><th>覆盖率</th><th>来源</th></tr></thead>
     <tbody>${rows.join('')}</tbody>
@@ -377,7 +387,7 @@ class ReportService {
 
       // 收集慢查询数据
       assertWorkflowActive();
-      const slowQueries = await metricsDatabaseService.getSlowQueries(instanceId, topN, { preserveUnknownDurations: true });
+      const slowQueries = await metricsDatabaseService.getSlowQueries(instanceId, topN, { preserveUnknownDurations: true, strict: true });
 
       // 生成 HTML 内容
       const generatedAt = new Date().toISOString();
