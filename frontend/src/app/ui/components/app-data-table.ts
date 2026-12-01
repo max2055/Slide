@@ -86,7 +86,7 @@ export class AppDataTable extends LitElement {
           font-weight: 600;
           text-align: left;
           padding: 10px var(--space-md);
-          background: #f8fafc;
+          background: var(--panel-strong);
           border-bottom: 1px solid var(--border);
           color: var(--muted-strong);
           user-select: none;
@@ -124,7 +124,7 @@ export class AppDataTable extends LitElement {
           border-bottom: 1px solid var(--border);
         }
         .data-table.striped tbody tr:nth-child(even) {
-          background: #fafcfe;
+          background: var(--card-highlight);
         }
         .data-table tbody tr:hover {
           background: rgba(38, 95, 153, 0.045);

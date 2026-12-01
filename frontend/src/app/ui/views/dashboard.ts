@@ -346,7 +346,7 @@ export class DashboardPage extends LitElement {
               ${item.unresolvedAlerts || item.gaps.includes('ALERTS_UNAVAILABLE') ? html`<span>${o('alerts')} ${this.alertCount(item)}</span>` : nothing}
               ${freshNote ? html`<span>${freshNote}</span>` : nothing}
               ${item.observedAt ? html`<time title=${item.observedAt}>更新于 ${this.time(item.observedAt)}</time>` : nothing}
-              ${item.impactScope.length > 0 ? html`<button class="risk-meta-btn relation-select" aria-pressed=${String(this.selectedRisk === resourceKey(item.resource))} aria-controls="risk-relations" @click=${() => { this.selectedRisk = this.selectedRisk === resourceKey(item.resource) ? '' : resourceKey(item.resource); this.saveUrl(); }}>关联 ${item.impactScope.length} 项</button>` : nothing}
+              <button class="risk-meta-btn relation-select" aria-pressed=${String(this.selectedRisk === resourceKey(item.resource))} aria-controls="risk-relations" @click=${() => { this.selectedRisk = this.selectedRisk === resourceKey(item.resource) ? '' : resourceKey(item.resource); this.saveUrl(); }}>${o('relations')} ${item.gaps.includes('RELATIONS_UNAVAILABLE') ? '—' : item.impactScope.length}</button>
             </div>
           </div>
           <a class="risk-next" href=${this.evidenceHref(item)} @click=${() => this.savePosition()}>${o('evidence')}</a>
@@ -392,7 +392,7 @@ export class DashboardPage extends LitElement {
   }
   private renderRelations(items: OverviewItem[]) {
     const selected = items.find(item => resourceKey(item.resource) === this.selectedRisk && isRisk(item));
-    if (!selected) return nothing;
+    if (!selected) return html`<small id="risk-relations" class="relation-summary">${o('selectRisk')}</small>`;
     return html`<section id="risk-relations" class="relation-summary" aria-live="polite" aria-label=${o('relations')}><h2>${o('relations')}</h2><p class="relation-source"><strong>${this.label(selected)}</strong></p>${selected.gaps.includes('RELATIONS_UNAVAILABLE') ? html`<p role="status">${o('relationUnavailable')}</p>` : !selected.impactScope.length ? html`<p>${o('noRelations')}</p>` : selected.impactScope.map(ref => {
       const item = this.resourceOverview?.items.find(item => resourceKey(item.resource) === resourceKey(ref));
       return html`<p><a href=${this.detailHref(ref, true)} @click=${() => this.savePosition()}>${o(ref.type)} · ${item ? this.label(item) : '#' + ref.id}</a></p>`;

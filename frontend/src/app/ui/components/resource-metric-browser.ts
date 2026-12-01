@@ -711,7 +711,7 @@ export class ResourceMetricBrowser extends LitElement {
     const validIdentity = Boolean(point.observation_id && Number.isFinite(Date.parse(point.observed_at)));
     const status = !validIdentity ? html`<p>该读数缺少观测标识，暂无法读取来源。</p>`
       : evidence?.state === 'loading' ? html`<p role="status">正在读取来源…</p>`
-      : evidence?.state === 'missing' ? html`<p role="status">原始来源记录已超出保留期。</p>`
+      : evidence?.state === 'missing' ? html`<p role="status">此正式观测的来源不可读。</p>`
       : evidence?.state === 'error' ? html`<p class="error" role="alert">${evidence.message}</p>
         <button class="btn" @click=${() => void this.readLatestEvidence(row)}>重试</button>` : nothing;
     return renderMetricEvidence(row.metric.definition, row.dimensions, sample, {

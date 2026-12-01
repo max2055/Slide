@@ -16,8 +16,9 @@ test('workspace feedback uses actual results, HTTP revisions and live WS revocat
     localStorage.setItem('slide.control.settings.v1', JSON.stringify({ locale: 'zh-CN', navCollapsed: true }));
   }, { token: env.token(), actor: env.owner });
   await page.goto(`${env.url}/investigations?investigation=${id}`);
+  await page.getByRole('tab', { name: /^补充与协作/ }).click();
   const form = page.locator('investigation-feedback');
-  await expect(form).toContainText('当前结果版本 1');
+  await expect(form).toContainText('当前结果版本 V1');
   await expect(form.getByRole('button', { name: '保存人工记录' })).toBeEnabled();
   await form.getByLabel('反馈评价', { exact: true }).selectOption('incorrect');
   await form.getByLabel('反馈与处理依据', { exact: true }).fill('保留反面证据，模型根因未经验证');
@@ -34,7 +35,7 @@ test('workspace feedback uses actual results, HTTP revisions and live WS revocat
   await form.getByLabel('外部处理时间', { exact: true }).fill('2026-10-11T00:00');
   await form.getByRole('button', { name: '保存人工记录' }).click();
   await expect(form.getByRole('list', { name: '人工记录' })).toContainText('外部处理记录');
-  await expect(page.locator('.investigation-states')).toContainText('未确认');
+  await expect(page.locator('.inv-title-row')).toContainText('未确认');
   await form.getByLabel('记录类型', { exact: true }).selectOption('close');
   await form.getByLabel('业务问题状态', { exact: true }).selectOption('resolved');
   await form.getByLabel('反馈与处理依据', { exact: true }).fill('没有恢复依据不能关闭');
@@ -42,7 +43,8 @@ test('workspace feedback uses actual results, HTTP revisions and live WS revocat
   await expect(form.getByRole('alert')).toContainText('证据 ID');
   expect((await env.pool.query('SELECT lifecycle,problem_status FROM investigations WHERE id=?', [id]))[0][0])
     .toMatchObject({ lifecycle: 'waiting', problem_status: 'unconfirmed' });
-  await page.reload(); await expect(form.getByRole('list', { name: '人工记录' })).toContainText('判断有误');
+  await page.reload(); await page.getByRole('tab', { name: /^补充与协作/ }).click();
+  await expect(form.getByRole('list', { name: '人工记录' })).toContainText('判断有误');
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: test.info().outputPath('feedback-workspace.png'), fullPage: true });

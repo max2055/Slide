@@ -42,7 +42,7 @@ test('MAX243 real 503 → durable event → no-model System draft → three veri
   await expect(page.getByRole('heading',{name:'平台异常'})).toBeVisible();
   await page.getByRole('button',{name:'打开只读调查',exact:true}).focus(); await page.keyboard.press('Enter');
   await expect(page.locator('system-investigation-facts')).toContainText('HTTP_503');
-  await expect(page.locator('.investigation-states')).toContainText('尚未执行');
+  await expect(page.locator('.inv-title-row')).toContainText('未开始');
   await expect.poll(() => page.evaluate(() => (document.querySelector('investigations-page') as any)?.controller?.online)).toBe(true);
   const id = new URL(page.url()).searchParams.get('investigation')!;
   expect(id).toBeTruthy();
@@ -73,7 +73,7 @@ test('MAX243 real 503 → durable event → no-model System draft → three veri
   await expect(page.locator('system-investigation-facts')).toContainText('仍有失败信号');
   expect(retryKeys).toHaveLength(2); expect(retryKeys[1]).toBe(retryKeys[0]);
   await page.unroute(verificationPath);
-  await expect(page.locator('.investigation-states')).toContainText('处理中');
+  await expect(page.locator('.inv-title-row')).toContainText('处理中');
   // A changed deployment cannot serve as same-deployment recovery evidence.
   env.setSystemFailureStatus(200);
   const originalCommit = process.env.SLIDE_COMMIT_SHA!;
@@ -82,7 +82,7 @@ test('MAX243 real 503 → durable event → no-model System draft → three veri
   process.env.SLIDE_COMMIT_SHA = originalCommit;
   await page.getByRole('button',{name:'复测原异常',exact:true}).click();
   await expect(page.locator('system-investigation-facts')).toContainText('证据不足，状态未知');
-  await expect(page.locator('.investigation-states')).toContainText('未确认');
+  await expect(page.locator('.inv-title-row')).toContainText('未确认');
   // Return to the original version: old mismatching evidence remains a gap.
   await fetch(`${env.apiUrl}/fixture/system-failure?private=never-store`);
   const detail = await (await api(`/api/investigations/${id}`)).json();
@@ -111,7 +111,7 @@ test('MAX243 real 503 → durable event → no-model System draft → three veri
   const recovery = await (await api(`/api/platform/system-events/${second}/verifications`, { investigationId:next.id,expectedVersion:1 },crypto.randomUUID())).json();
   expect(recovery).toMatchObject({ conclusion:'recovered',gaps:[],originalHash:expect.any(String),modelInvoked:false });
   await page.goto(`${env.url}/investigations?investigation=${next.id}`);
-  await expect(page.locator('.investigation-states')).toContainText('已验证恢复');
+  await expect(page.locator('.inv-title-row')).toContainText('已恢复');
   await expect(page.locator('system-investigation-facts')).toContainText('后续观测支持恢复');
   for (const [width,height] of [[1440,900],[1366,768],[1920,1080]]) {
     await page.setViewportSize({width,height});
@@ -131,6 +131,8 @@ test('MAX243 real 503 → durable event → no-model System draft → three veri
   // R2: a real mounted component switches investigations while POST A is pending.
   // Its late denial must not clear B or release B's in-flight verification.
   const aDetail = await (await api(`/api/investigations/${id}`)).json();
+  await page.goto(`${env.url}/workbench?investigation=${id}`);
+  await expect(page.locator('system-investigation-facts')).toContainText(eventId);
   await page.evaluate(({id,version}) => {
     const el = document.createElement('system-investigation-facts') as any;
     el.id='race-facts';el.investigationId=id;el.version=version;document.body.append(el);

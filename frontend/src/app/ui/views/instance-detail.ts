@@ -1,4 +1,4 @@
-import { detailResourceId, detailTabKeydown, readDetailTab, returnToResourceList, selectDetailTab } from '../components/resource-detail-context.js';
+import { closeDetailCollection, detailResourceId, detailTabKeydown, openDetailCollection, readDetailTab, returnToResourceList, selectDetailTab, syncDetailFromHistory } from '../components/resource-detail-context.js';
 import { hasListPermission } from '../components/resource-list-access.js';
 import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
@@ -179,8 +179,10 @@ export class InstanceDetailPage extends LitElement {
     const id = detailResourceId('instance');
     if (id === null) return;
     if (id !== this.instanceId) { this.loadFromUrl(); return; }
-    this.syncTabFromUrl(id);
-    void this.loadTabData();
+    syncDetailFromHistory(this, this.showCollectionDialog, () => {
+      this.syncTabFromUrl(id);
+      void this.loadTabData();
+    });
   };
   private onPermissionsChanged = () => {
     ++this.contextVersion; ++this.overviewRequest;
@@ -419,8 +421,10 @@ export class InstanceDetailPage extends LitElement {
   }
 
   private _setPerformanceSection(section: 'topsql' | 'qan' | 'sessions' | 'sqlaudit') {
-    this.performanceSection = section;
-    this.writeSectionUrl(section);
+    if (this.performanceSection !== section) {
+      this.performanceSection = section;
+      this.writeSectionUrl(section);
+    }
     void this.loadTabData();
   }
   private _setStorageSection(section: 'capacity' | 'schema' | 'indexes') {
@@ -774,7 +778,7 @@ export class InstanceDetailPage extends LitElement {
             </div>
             <div class="rd-actions">
               ${this.detailReadError ? html`<span class="rd-status-note" role="alert">${this.detailReadError}</span>` : nothing}
-              <button class="btn" type="button" @click=${() => { this.showCollectionDialog = true; }} title=${canManage ? '编辑监控配置' : '查看监控配置（只读）'}>监控配置</button>
+              <button class="btn" type="button" @click=${() => openDetailCollection(() => { this.showCollectionDialog = true; })} title=${canManage ? '编辑监控配置' : '查看监控配置（只读）'}>监控配置</button>
               <a class="btn" href=${`/sql-console?instanceId=${this.instanceId}&returnTo=${encodeURIComponent(location.pathname + location.search)}`}>SQL 控制台</a>
               <button class="btn" @click=${() => { this.showDiagnosisModal = true; if (this.diagnosisStatus === "idle") this._startDiagnosis(); }}
                 style="${this.diagnosisStatus === "running" || this.diagnosisStatus === "pending_confirmation" ? "border-color:var(--warn);color:var(--warn);" : ""}">
@@ -782,7 +786,7 @@ export class InstanceDetailPage extends LitElement {
                   : this.diagnosisStatus === "pending_confirmation" ? html`${icons['activity']} 诊断结果待确认`
                   : html`${icons['activity']} 一键诊断`}
               </button>
-              <button aria-busy=${String(this.isRefreshing)} class="btn btn-refresh" @click=${this._manualRefresh} ?disabled=${this.isRefreshing}>刷新</button>
+              <button aria-busy=${String(this.isRefreshing)} title=${`详情读取时间：${this._formatTimeAgo(this.lastUpdated)}`} class="btn btn-refresh" @click=${this._manualRefresh} ?disabled=${this.isRefreshing}>刷新</button>
             </div>
           </div>
 
@@ -851,9 +855,7 @@ export class InstanceDetailPage extends LitElement {
 
   private closeCollectionDialog(e?: Event) {
     e?.preventDefault();
-    const section = this.renderRoot.querySelector<import('../components/resource-collection-section.js').ResourceCollectionSection>('resource-collection-section');
-    if (section) section.confirmDiscard(() => { this.showCollectionDialog = false; void this.refreshCurrentTab(); });
-    else this.showCollectionDialog = false;
+    closeDetailCollection(this, () => { this.showCollectionDialog = false; void this.refreshCurrentTab(); });
   }
 
   private _renderTabContent() {
@@ -904,7 +906,7 @@ export class InstanceDetailPage extends LitElement {
         `;
       case "metrics":
       default:
-        return html`<resource-metric-browser resourceType="instance" .resourceId=${this.instanceId} @open-collection-config=${() => { this.showCollectionDialog = true; }}></resource-metric-browser>`;
+        return html`<resource-metric-browser resourceType="instance" .resourceId=${this.instanceId} @open-collection-config=${() => openDetailCollection(() => { this.showCollectionDialog = true; })}></resource-metric-browser>`;
     }
   }
   private _renderTopSQL() {

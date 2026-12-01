@@ -19,6 +19,7 @@ const fixtureEntries = Array.from({ length: 25 }, (_, i) => ({
   os_type: 'linux', os_version: i === 1 ? null : 'Ubuntu 24.04 LTS', model: i === 1 ? null : 'C9300-48T',
   status: 'online', health_status: 'healthy', hasCredential: true, username: 'readonly', snmp_port: 161, ssh_port: 22, vendor: 'cisco', site: '测试站点',
 }));
+const probeLabels = { instance: '测试', server: '诊断采集', network_device: '探测连接' };
 const listViewPermissions = ['instance:view', 'servers:view', 'network_devices:view'];
 async function listResponses(page: Page, restricted = false) {
   const permissions = restricted ? listViewPermissions : ['*'];
@@ -46,6 +47,9 @@ async function listResponses(page: Page, restricted = false) {
       status.collection.last_attempt_at = '2026-10-21T05:06:07Z';
       return route.fulfill({ json: status });
     }
+    if (p === '/api/metrics/latest') return route.fulfill({ json: {
+      resource: route.request().postDataJSON(), evaluated_at: new Date().toISOString(), metrics: [],
+    } });
     if (p === '/api/metrics/query') {
       const resource = route.request().postDataJSON().resource;
       const metric = { definition: { id: 'mysql.tables.estimated_allocated_bytes', unit: 'By', meaning: '隔离构造的表和索引分配空间' }, observed_at: '2026-10-20T03:00:00Z', state: resource.id === 1002 ? 'not_configured' : 'available', series: resource.id === 1002 ? [] : [{ dimensions: {}, buckets: [{ value: { encoding: 'uint64', value: resource.id === 1001 ? '8192' : '0' }, unit: 'By', coverage: 1, quality: { status: 'good' }, freshness: resource.id === 1003 ? 'stale' : 'fresh' }] }] };
@@ -204,7 +208,7 @@ for (const width of [375, 768, 1440]) for (const theme of ['light', 'dark']) tes
     const grid = table.locator('app-data-table');
     await expect(grid.locator('tbody tr')).toHaveCount(20);
     await expect(grid.locator('th')).toHaveText(['选择', '序号', identity, '地址', version, '观测健康', '采集状态', '最近成功采集', '操作']);
-    await expect(grid.locator('tbody tr').first().locator('.actions button')).toHaveText(['详情', '编辑', '测试', '删除']);
+    await expect(grid.locator('tbody tr').first().locator('.actions button')).toHaveText(['详情', '编辑', probeLabels[type], '删除']);
     await expect(table.locator('.actions details, .mobile-resources')).toHaveCount(0);
     await expect(grid.locator('tbody tr').first().locator('td').nth(6)).toContainText('采集中');
     await expect(grid.locator('tbody tr').nth(1).locator('td').nth(6)).toContainText('失败');
@@ -287,14 +291,14 @@ for (const [tag, file, , type] of lists) test(`${type} four direct actions and p
   await expect(actions().getByRole('button', { name: '删除', exact: true })).toBeFocused();
   const probe = type === 'instance' ? '/api/database/instances/1001/test-connection' : type === 'server' ? '/api/servers/1001/collect-diagnostics' : '/api/network-devices/1001/probe';
   await page.route(`**${probe}`, route => route.fulfill({ status: 503, json: { success: false, error: '隔离测试：目标暂不可达' } }));
-  await actions().getByRole('button', { name: '测试', exact: true }).click();
+  await actions().getByRole('button', { name: probeLabels[type], exact: true }).click();
   if (type === 'instance') {
     const testDialog = page.locator('app-dialog').filter({ has: page.getByRole('dialog', { name: /测试连接/ }) });
     await testDialog.getByLabel('密码', { exact: true }).fill('isolated-test-password');
     await testDialog.getByRole('button', { name: '测试连接', exact: true }).click();
     await expect(testDialog).toContainText('隔离测试：目标暂不可达');
     await page.keyboard.press('Escape');
-    await expect(actions().getByRole('button', { name: '测试', exact: true })).toBeFocused();
+    await expect(actions().getByRole('button', { name: probeLabels[type], exact: true })).toBeFocused();
   } else await expect(page.locator('app-toast-container')).toContainText('隔离测试：目标暂不可达');
   expect(writes.filter(path => !path.endsWith('/query'))).toEqual([probe]);
   await page.route('**/api/auth/permissions', route => route.fulfill({ json: listViewPermissions }));
@@ -304,7 +308,7 @@ for (const [tag, file, , type] of lists) test(`${type} four direct actions and p
   }, listViewPermissions);
   await expect(actions().getByRole('button', { name: '编辑', exact: true })).toBeDisabled();
   await expect(actions().getByRole('button', { name: '删除', exact: true })).toBeDisabled();
-  await expect(actions().getByRole('button', { name: '测试', exact: true })).toBeEnabled({ enabled: type === 'network_device' });
+  await expect(actions().getByRole('button', { name: probeLabels[type], exact: true })).toBeEnabled({ enabled: type === 'network_device' });
   await expect(actions().getByRole('button', { name: '详情', exact: true })).toBeEnabled();
   await page.screenshot({ path: info.outputPath(`${file}-restricted-isolated.png`), fullPage: true });
 });
@@ -419,7 +423,7 @@ test('preview, failed and empty trials, invalidation, publish and application', 
   const stateFacts = page.locator('.state-card dl.facts');
 
   await page.getByRole('checkbox', { name: '选择模板 ' + templateName }).check();
-  await expect(page.getByRole('combobox', { name: '模板版本 ' + templateName })).toHaveValue('1');
+  await expect(page.getByLabel('已选择的监控模板').getByRole('button', { name: '移除 ' + templateName })).toBeVisible();
   await check.click();
   await expect(trial).toBeEnabled();
   const candidate = { expected_revision: 0, template_pins: [pin], overrides: {}, group_id: null };
@@ -452,7 +456,7 @@ test('preview, failed and empty trials, invalidation, publish and application', 
   await trial.click();
   await publish.click();
   await expect(page.getByText('配置已提交，目标版本 1', { exact: false })).toBeVisible();
-  await expect(stateFacts.getByText('目标版本 1', { exact: false })).toBeVisible();
+  await expect(stateFacts.getByText('目标配置 1', { exact: false })).toBeVisible();
   await expect(stateFacts.getByText('尚未收到正式首样本', { exact: true })).toBeVisible();
   expect(writes).toHaveLength(1);
   expect(new Set(receipts).size).toBe(4);
@@ -460,7 +464,7 @@ test('preview, failed and empty trials, invalidation, publish and application', 
 
   applied = true;
   await page.getByRole('button', { name: '重新加载配置', exact: true }).click();
-  await expect(stateFacts.getByText('无待应用版本', { exact: true })).toBeVisible();
+  await expect(stateFacts.getByText('无待应用变更', { exact: true })).toBeVisible();
   await expect(stateFacts.getByText('已应用 · 已应用 1', { exact: true })).toBeVisible();
   await expect(stateFacts.getByText('尚未收到正式首样本', { exact: true })).toBeVisible();
   await expect(stateFacts.getByText('待样本', { exact: true })).toBeVisible();
@@ -505,7 +509,7 @@ const metricsFixture = (from: string, to: string) => metricReadings.map((item, i
     unit: item.unit, kind: 'gauge', value_type: item.encoding };
   const point = {
     dimensions: { scope: 'primary' }, unit: item.unit, value: { encoding: item.encoding, value: item.value }, observed_at: from,
-    quality: { status: 'good', reason: 'none' }, freshness: index === 1 ? 'stale' : 'fresh', accuracy: 'exact',
+    quality: { status: 'good', reason: 'none' }, freshness: index === 1 || index === 3 ? 'stale' : 'fresh', accuracy: 'exact',
     sources: [{ source: { collector_id: 'controlled-fixture' } }],
   };
   const bucket = { ...point, coverage: 1, window: { from, to } };
@@ -552,8 +556,9 @@ for (const [resourceType, width, height] of [['instance', 1366, 768], ['server',
     const browser = page.locator('resource-metric-browser');
     const table = browser.locator('app-data-table').first();
     for (const { reading } of metricReadings) await expect(table.getByText(reading, { exact: true })).toBeVisible();
-    await expect(table.getByText('旧值', { exact: true })).toBeVisible();
-    await browser.getByText('进阶分析与采集证据', { exact: true }).click();
+    await expect(table.getByRole('row').filter({ hasText: '5.25 GiB' }).getByText('旧值', { exact: true })).toBeVisible();
+    await expect(table.getByRole('row').filter({ hasText: '13 个连接' }).getByText('采集失败', { exact: true })).toBeVisible();
+    await browser.getByRole('button', { name: '历史研究', exact: true }).click();
     const metrics = browser.locator('semantic-metrics');
     const summary = metrics.getByRole('region', { name: '窗口内最近可用值' });
     for (const { reading } of metricReadings) {
@@ -574,7 +579,7 @@ for (const [resourceType, width, height] of [['instance', 1366, 768], ['server',
       const actions = metrics.getByRole('group', { name: '所选指标操作' });
       await actions.getByRole('combobox').selectOption({ label: 'MySQL 每秒语句数 · scope=primary' });
       await actions.getByText('原始值与来源', { exact: true }).click();
-      await actions.getByRole('button', { name: '复制证据' }).click();
+      await actions.getByRole('button', { name: '复制完整证据' }).click();
       const copied = JSON.parse(await page.evaluate(() => navigator.clipboard.readText()));
       expect(copied).toMatchObject({ metric: 'mysql.queries.per_second', semantic_version: '1.0.0', dimensions: { scope: 'primary' },
         unit: 'count/s', value: { encoding: 'float64', value: 6.774611940888977 }, sources: [{ source: { collector_id: 'controlled-fixture' } }] });
@@ -803,7 +808,7 @@ for (const outcome of ['503', 'late success'] as const) {
     await page.getByRole('link', { name: '数据库', exact: true }).click();
     await page.locator(`button[data-resource-detail-id="${resource.id}"]`).click();
     await page.getByRole('tab', { name: '指标与趋势', exact: true }).click();
-    await page.getByText('进阶分析与采集证据', { exact: true }).click();
+    await page.getByRole('button', { name: '历史研究', exact: true }).click();
     const study = page.locator('metric-study');
     const choices = study.getByRole('combobox', { name: '历史研究指标' });
     const rule = study.getByRole('combobox', { name: '历史回放规则' });
@@ -952,7 +957,7 @@ for (const item of detailLocationCases) {
     expect(await checkOverflow()).toBe(true);
     if (item.type === 'network_device') {
       await toolbar.getByLabel('站点筛选').selectOption('测试站点');
-      await toolbar.getByLabel('状态筛选').selectOption('online');
+      await toolbar.getByLabel('连接状态（登记）筛选').selectOption('online');
     }
     const next = table.getByRole('button', { name: '下一页', exact: true });
     await expect(next).toBeEnabled();
@@ -968,44 +973,47 @@ for (const item of detailLocationCases) {
     const detail = page.locator(item.view);
     await page.keyboard.press('Enter');
     const selected = detail.getByRole('tab', { name: item.label, exact: true });
-    const overview = detail.getByRole('tab', { name: '概览', exact: true });
-    await expect(overview).toHaveAttribute('aria-selected', 'true');
+    const defaultTab = detail.getByRole('tab', { name: '指标与趋势', exact: true });
+    await expect(defaultTab).toHaveAttribute('aria-selected', 'true');
     await expect(detail.getByRole('heading', { name: fixtureEntries[20].name })).toBeVisible();
-    await expect(detail.getByRole('button', { name: '监控配置', exact: true })).toHaveCount(0);
+    const openConfig = detail.getByRole('button', { name: '监控配置', exact: true });
+    await expect(openConfig).toBeVisible();
     const historySnapshot = () => page.evaluate(() => ({
       url: location.href, length: history.length, index: navigation.currentEntry?.index,
       entries: navigation.entries().map(({ key, url }) => ({ key, url })),
     }));
-    const overviewHistory = await historySnapshot();
-    const config = detail.getByRole('tab', { name: '监控配置', exact: true });
-    await detail.getByRole('button', { name: '查看监控配置', exact: true }).click();
-    await expect(config).toHaveAttribute('aria-selected', 'true');
+    const defaultTabHistory = await historySnapshot();
+    const config = detail.getByRole('dialog', { name: fixtureEntries[20].name + ' · 监控配置', exact: true });
+    await openConfig.click();
+    await expect(config).toBeVisible();
     await expect(detail.locator('resource-collection-section')).toHaveJSProperty('resourceId', 1021);
-    await detail.getByRole('button', { name: '修改模板与参数', exact: true }).click();
     const group = detail.getByRole('combobox', { name: '策略组', exact: true });
     await group.selectOption('draft-group');
     const configHistory = await historySnapshot();
-    expect(configHistory.length).toBe(overviewHistory.length + 1);
+    expect(configHistory.length).toBe(defaultTabHistory.length + 1);
     const discard = detail.getByRole('dialog', { name: '放弃未发布的修改？' });
     await page.goBack();
     await expect(discard).toBeVisible();
     await detail.getByRole('button', { name: '继续编辑', exact: true }).click();
     await expect(discard).toBeHidden();
-    await expect(config).toHaveAttribute('aria-selected', 'true');
+    await expect(config).toBeVisible();
     await expect(group).toHaveValue('draft-group');
     await expect.poll(historySnapshot).toEqual(configHistory);
     await page.goBack();
     await expect(discard).toBeVisible();
     await detail.getByRole('button', { name: '放弃修改并继续', exact: true }).click();
-    await expect(overview).toHaveAttribute('aria-selected', 'true');
+    await expect(config).toBeHidden();
+    await expect(defaultTab).toHaveAttribute('aria-selected', 'true');
     const afterDiscard = await historySnapshot();
-    expect(afterDiscard).toEqual({ ...configHistory, url: overviewHistory.url, index: overviewHistory.index });
+    expect(afterDiscard).toEqual({ ...configHistory, url: defaultTabHistory.url, index: defaultTabHistory.index });
     await page.goForward();
-    await expect(config).toHaveAttribute('aria-selected', 'true');
+    await expect(config).toBeVisible();
     expect(await historySnapshot()).toEqual(configHistory);
-    await expect(group).toHaveCount(0);
-    await page.goBack();
-    await expect(overview).toHaveAttribute('aria-selected', 'true');
+    await expect(group).toHaveValue('');
+    await config.getByRole('button', { name: 'Close dialog', exact: true }).click();
+    await expect(config).toBeHidden();
+    await expect.poll(historySnapshot).toEqual(afterDiscard);
+    await expect(defaultTab).toHaveAttribute('aria-selected', 'true');
     await selected.focus();
     await page.keyboard.press('Enter');
     await expect(selected).toHaveAttribute('aria-selected', 'true');
@@ -1014,7 +1022,7 @@ for (const item of detailLocationCases) {
     expect(share.searchParams.get(item.idKey)).toBe('1021');
     expect(share.searchParams.get('detailTab')).toBe(item.key);
     await page.goBack();
-    await expect(overview).toHaveAttribute('aria-selected', 'true');
+    await expect(defaultTab).toHaveAttribute('aria-selected', 'true');
     await page.goForward();
     await expect(selected).toHaveAttribute('aria-selected', 'true');
     const copy = await context.newPage();
@@ -1054,9 +1062,20 @@ for (const item of detailLocationCases) {
       expect(restored.searchParams.get(key)).toBe(legacy.searchParams.get(key));
     }
 
+    const directConfig = new URL(share);
+    directConfig.searchParams.set('detailTab', 'collection');
+    await copy.goto(directConfig.href);
+    const directDialog = copyDetail.getByRole('dialog', { name: fixtureEntries[20].name + ' · 监控配置', exact: true });
+    await expect(directDialog).toBeVisible();
+    await directDialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+    await expect(directDialog).toBeHidden();
+    directConfig.searchParams.delete('detailTab');
+    await expect(copy).toHaveURL(directConfig.href);
+    await expect(metrics).toHaveAttribute('aria-selected', 'true');
+
     legacy.searchParams.set('detailTab', 'unrecognized');
     await copy.goto(legacy.href);
-    await expect(copyDetail.getByRole('tab', { name: '概览', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await expect(copyDetail.getByRole('tab', { name: '指标与趋势', exact: true })).toHaveAttribute('aria-selected', 'true');
     const forbidden = () => copy.locator(item.view).getByRole('tab');
     await copy.route(`**${item.api}/1021`, route => route.fulfill({ status: 403, json: {} }));
     const denial = copy.waitForResponse(response => response.url().endsWith(`${item.api}/1021`) && response.status() === 403);
@@ -1066,18 +1085,18 @@ for (const item of detailLocationCases) {
     await expect(copyDetail.getByRole('heading', { name: fixtureEntries[20].name })).toHaveCount(0);
     await copy.close();
 
-    await detail.getByRole('button', { name: item.type === 'network_device' ? '网络设备' : '返回列表', exact: true }).click();
+    await detail.getByRole('button', { name: '返回列表', exact: true }).click();
     await expect(search).toHaveValue(item.filter);
     if (item.type === 'network_device') {
       await expect(toolbar.getByLabel('站点筛选')).toHaveValue('测试站点');
-      await expect(toolbar.getByLabel('状态筛选')).toHaveValue('online');
+      await expect(toolbar.getByLabel('连接状态（登记）筛选')).toHaveValue('online');
     }
     await expect(table).toContainText('第 2 页');
     await expect(row).toBeFocused();
     await expect.poll(() => scroll.evaluate(el => el.scrollLeft)).toBe(position.left);
     await expect.poll(() => pageScroller.evaluate(el => el.scrollTop)).toBe(position.top);
     await row.press('Enter');
-    await expect(overview).toHaveAttribute('aria-selected', 'true');
+    await expect(defaultTab).toHaveAttribute('aria-selected', 'true');
     await page.goBack();
     await expect(search).toHaveValue(item.filter);
     await expect(table).toContainText('第 2 页');
@@ -1094,7 +1113,7 @@ for (const item of detailLocationCases) {
     await info.attach('MAX-726 result', { contentType: 'application/json', body: Buffer.from(JSON.stringify({
       resource: item.type, browser: page.context().browser()?.version(), viewport: page.viewportSize(),
       detailTab: item.key, defaultOverflow, narrowOverflow, position, writes,
-      discardHistory: { overview: overviewHistory, config: configHistory, afterDiscard },
+      discardHistory: { defaultTab: defaultTabHistory, config: configHistory, afterDiscard },
     }, null, 2)) });
   });
 }
@@ -1145,47 +1164,46 @@ for (const readOnly of [false, true]) {
     const panel = detail.locator('server-diagnostic-panel');
     const tab = (name: string) => detail.getByRole('tab', { name, exact: true });
     const refresh = detail.getByRole('button', { name: '刷新', exact: true });
+    const dimension = (name: string) => detail.getByRole('group', { name: '诊断维度切换' }).getByRole('button', { name, exact: true });
+    await tab('诊断').click();
     for (const [name, evidence] of [
-      ['网络', '网卡流量、错误与丢包和监听端口'], ['进程', 'CPU 占用较高的进程样本'],
+      ['网络现场', '网卡流量、错误与丢包和监听端口'], ['进程', 'CPU 占用较高的进程样本'],
       ['服务', '运行中的服务状态'], ['日志', '近期系统日志'],
     ]) {
-      await tab(name).click();
+      await dimension(name).click();
       await expect(panel.getByText(new RegExp(`未取得${evidence}，样本数量未知`))).toBeVisible();
       const read = page.waitForResponse(response => new URL(response.url()).pathname === '/api/servers/1002');
       await refresh.click();
       await read;
-      await expect(tab(name)).toHaveAttribute('aria-selected', 'true');
+      await expect(dimension(name)).toHaveAttribute('aria-pressed', 'true');
     }
     expect(requests).toEqual([]);
     await page.screenshot({ path: info.outputPath('server-no-snapshot.png') });
     const collect = detail.getByRole('button', { name: '采集诊断证据', exact: true });
     if (readOnly) {
       await expect(panel.getByText(/请联系有服务器管理权限/)).toBeVisible();
-      await expect(detail.getByRole('button', { name: '去诊断页签采集' })).toHaveCount(0);
-      await tab('诊断').click();
       await expect(collect).toBeDisabled();
       expect(requests).toEqual([]);
       return;
     }
-    const move = detail.getByRole('button', { name: '去诊断页签采集' });
-    await move.focus();
+    await dimension('全部').focus();
     await page.keyboard.press('Enter');
-    await expect(tab('诊断')).toBeFocused();
+    await expect(dimension('全部')).toHaveAttribute('aria-pressed', 'true');
     expect(requests).toEqual([]);
     await collect.click();
     await expect(panel.getByRole('alert')).toContainText('测试诊断采集失败');
     await collect.click();
     await expect(panel.getByText('已显示 1 条样本', { exact: true })).toBeVisible();
-    await tab('网络').click();
+    await dimension('网络现场').click();
     await expect(panel.getByText(/未取得网卡流量与丢包，样本数量未知/)).toBeVisible();
     await expect(panel.getByRole('cell', { name: '443', exact: true })).toBeVisible();
     await expect(panel.getByText('已显示 1 条样本', { exact: true })).toBeVisible();
     await page.screenshot({ path: info.outputPath('server-partial-snapshot.png') });
-    await tab('日志').click();
+    await dimension('日志').click();
     await expect(panel.getByText('样本数量未知', { exact: true })).toBeVisible();
     await refresh.click();
-    await expect(tab('日志')).toHaveAttribute('aria-selected', 'true');
-    await tab('诊断').click();
+    await expect(dimension('日志')).toHaveAttribute('aria-pressed', 'true');
+    await dimension('全部').click();
     await collect.click();
     await expect(panel.getByRole('alert')).toContainText('仍显示上次采集的快照');
     await expect(panel.getByRole('cell', { name: '443', exact: true })).toBeVisible();

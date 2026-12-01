@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 test('tracks concurrent exact Cron runs, keeps queued distinct from legacy success, restores after refresh and cleans up on navigation', async ({ page }, testInfo) => {
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(() => localStorage.setItem('permissions', JSON.stringify(['cron:view', 'cron:manage'])));
   const jobs = [1, 2].map(id => ({ id, name: `任务${id}`, cron_expr: '* * * * *', enabled: true, last_result: 'success' }));
   const states = new Map([[1, 'queued'], [2, 'running']]);
   const posts: string[] = []; const polls: string[] = []; let offline = false;

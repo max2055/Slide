@@ -34,6 +34,7 @@ export class ResourceCollectionSection extends LitElement {
   };
   override connectedCallback() {
     super.connectedCallback();
+    this.editorHistoryKey = window.navigation?.currentEntry?.key;
     window.addEventListener('slide-permissions-loaded', this.accessChanged);
     window.addEventListener('slide-session-expired', this.accessChanged);
   }

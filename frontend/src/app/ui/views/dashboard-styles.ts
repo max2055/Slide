@@ -64,7 +64,7 @@ export const dashboardStyles = css`
   /* KPI Stat Cards */
   .dashboard__stat-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
   stat-card { min-width: 0; cursor: pointer; font-variant-numeric: tabular-nums; }
-  stat-card::part(root) { height: 100%; }
+  stat-card::part(root) { height: 100%; padding-block: 11px; gap: 6px; }
   stat-card[aria-pressed='true']::part(root) {
     border-color: var(--accent);
     background: linear-gradient(180deg, rgba(38, 95, 153, 0.04) 0%, #ffffff 100%);

@@ -124,30 +124,31 @@ for (const kind of ['instance', 'server'] as const) for (const [width, height] o
   const view = page.locator(kind === 'server' ? 'server-detail' : 'instance-detail-page');
   if (kind === 'instance') await view.evaluate((el: any) => { el.autoRefresh = false; el.stopAutoRefresh(); });
   await view.getByRole('tab', { name: '指标与趋势', exact: true }).click();
-  const metrics = view.locator('resource-metric-browser'), header = view.locator('.last-updated');
+  const metrics = view.locator('resource-metric-browser');
+  const refresh = view.locator('.rd-actions').getByRole('button', { name: '刷新', exact: true });
   const metricId = definitionFor(kind).id;
   const metricName = kind === 'instance' ? '数据库运行时长' : '文件系统已用空间';
-  await metrics.getByRole('searchbox', { name: '筛选指标' }).fill(metricId);
+  await metrics.getByRole('searchbox', { name: '搜索指标' }).fill(metricId);
   const metricRow = metrics.getByRole('row').filter({ has: page.getByText(metricName, { exact: true }) });
   const time = metricRow.locator('time');
   const evidence = (state: string) => capture(page, `${kind}-${state}-${width}`);
   await expect(time).toHaveAttribute('datetime', sampledAt);
-  await expect(metricRow).toContainText('旧值'); await expect(header).toContainText('非资源观测');
+  await expect(metricRow).toContainText('旧值'); await expect(refresh).toHaveAttribute('title', /详情读取时间：.+/);
   await evidence('stale');
-  const firstRead = await header.textContent();
+  const firstRead = await refresh.getAttribute('title');
   await page.clock.fastForward(2000);
-  const refresh = view.getByRole('button', { name: '刷新', exact: true }); await refresh.focus(); await page.keyboard.press('Enter');
-  await expect(header).not.toHaveText(firstRead!); await expect(refresh).toBeEnabled();
+  await refresh.focus(); await page.keyboard.press('Enter');
+  await expect(refresh).not.toHaveAttribute('title', firstRead!); await expect(refresh).toBeEnabled();
   await expect(time).toHaveAttribute('datetime', sampledAt); await expect(metricRow).toContainText('旧值');
   await evidence('refreshed-still-stale');
-  const successfulRead = await header.textContent();
+  const successfulRead = await refresh.getAttribute('title');
   const path = kind === 'instance' ? '**/api/database/instances/992' : '**/api/servers/992';
   let release!: () => void;
   await page.route(path, async route => { await new Promise<void>(resolve => release = resolve); await route.fulfill({ status: 500, body: '{}' }); });
   await page.clock.fastForward(2000); await refresh.click(); await expect(refresh).toBeDisabled();
-  await expect(header).toHaveText(successfulRead!); await evidence('loading');
-  release(); await expect(view.getByRole('alert').filter({ hasText: '成功读取时间未更新' })).toContainText('成功读取时间未更新'); await expect(refresh).toBeEnabled();
-  await expect(header).toHaveText(successfulRead!); await expect(time).toHaveAttribute('datetime', sampledAt);
+  await expect(refresh).toHaveAttribute('title', successfulRead!); await evidence('loading');
+  release(); await expect(view.locator('.rd-actions').getByRole('alert')).toContainText('详情读取失败'); await expect(refresh).toBeEnabled();
+  await expect(refresh).toHaveAttribute('title', successfulRead!); await expect(time).toHaveAttribute('datetime', sampledAt);
   await evidence('detail-failed');
   await page.unroute(path);
   // New accepted evidence changes observed_at and freshness together; server values are controlled, not SSH acceptance.
@@ -164,7 +165,7 @@ for (const kind of ['instance', 'server'] as const) for (const [width, height] o
   await refresh.click(); await expect(refresh).toBeEnabled(); await expect(time).toHaveCount(0);
   await expect(metricRow).toContainText('暂无采样'); await evidence('unknown');
   await page.route('**/api/metrics/latest', route => route.fulfill({ status: 403, body: '{}' }));
-  await metrics.getByRole('button', { name: '刷新指标' }).click(); await expect(metrics.getByRole('alert')).toContainText('权限');
+  await metrics.getByRole('button', { name: '刷新', exact: true }).click(); await expect(metrics.getByRole('alert')).toContainText('权限');
   await expect(metricRow).toHaveCount(0); await expect(metrics.locator('time')).toHaveCount(0);
   await evidence('metrics-forbidden');
   await page.unroute('**/api/metrics/latest');
@@ -204,21 +205,23 @@ test('MAX-719 reads exact old observation evidence outside the chart window', as
   const openMetric = () => metrics.getByRole('button', { name: /^图形 · 文件系统已用空间/ }).click();
   await openMetric();
   const defaultRead = page.waitForResponse(r => r.url().endsWith('/api/metrics/observations') && r.ok());
-  await metrics.getByRole('button', { name: '查看采集详情' }).click();
+  await metrics.getByRole('button', { name: '原始值', exact: true }).click();
   expect((await (await defaultRead).json()).observations).toEqual([]);
   const evidence = metrics.locator('.metric-evidence');
   await page.route(observations, route => route.fulfill({ status: 503, json: {} }));
   await evidence.getByText('原始值与来源', { exact: true }).click();
-  await expect(evidence.getByRole('alert')).toContainText('最近正式值来源服务暂不可用（503）');
+  await expect(evidence.getByRole('alert')).toContainText('采样来源服务暂不可用（503）');
   await page.unroute(observations);
   const exactRead = page.waitForResponse(r => r.url().endsWith('/api/metrics/observations') && r.ok());
-  await evidence.getByRole('button', { name: '重试读取来源' }).click();
+  await evidence.getByRole('button', { name: '重试', exact: true }).click();
   const response = await exactRead;
   expect(response.request().postDataJSON()).toMatchObject({
     resource: { type: 'server', id: 992 }, metric: old.metric, dimensions: old.dimensions,
     from: oldAt, to: new Date(Date.parse(oldAt) + 1).toISOString(),
   });
   expect((await response.json()).observations.map((point: any) => point.id)).toEqual([old.id, sameTime.id].sort());
+  await evidence.getByText('原始 JSON', { exact: true }).click();
+  await expect(evidence.locator('pre')).toBeVisible();
   await expect(evidence.locator('pre')).toContainText('same-time-original');
   expect(JSON.parse((await evidence.locator('pre').textContent())!)).toMatchObject({
     metric: definition.id, semantic_version: definition.semantic_version, dimensions: old.dimensions,

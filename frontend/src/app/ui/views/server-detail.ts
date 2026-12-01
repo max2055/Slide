@@ -1,4 +1,4 @@
-import { detailResourceId, detailTabKeydown, readDetailTab, returnToResourceList, selectDetailTab } from '../components/resource-detail-context.js';
+import { closeDetailCollection, detailResourceId, detailTabKeydown, openDetailCollection, readDetailTab, returnToResourceList, selectDetailTab, syncDetailFromHistory } from '../components/resource-detail-context.js';
 import { hasListPermission } from '../components/resource-list-access.js';
 import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
@@ -267,7 +267,7 @@ export class ServerDetailPage extends LitElement {
   private onPopState = () => {
     const id = detailResourceId('server');
     if (id !== null && id === this.serverId) {
-      this.syncTabFromUrl(id);
+      syncDetailFromHistory(this, this.showCollectionDialog, () => this.syncTabFromUrl(id));
     }
   };
 
@@ -536,11 +536,11 @@ export class ServerDetailPage extends LitElement {
             <div class="rd-actions">
               ${this.detailReadError ? html`<span class="rd-status-note" role="alert">${this.detailReadError}</span>` : nothing}
               ${this.inspectionError ? html`<span class="rd-status-note" role="alert">${this.inspectionError}</span>` : nothing}
-              <button class="btn" type="button" @click=${() => { this.showCollectionDialog = true; }} title=${canManage ? '编辑监控配置' : '查看监控配置（只读）'}>监控配置</button>
+              <button class="btn" type="button" @click=${() => openDetailCollection(() => { this.showCollectionDialog = true; })} title=${canManage ? '编辑监控配置' : '查看监控配置（只读）'}>监控配置</button>
               ${canManage ? html`
                 <button class="btn" aria-busy=${String(this.isInspecting)} @click=${() => this._oneClickInspection()} .disabled=${this.isInspecting}>${icons['clipboard']} ${this.isInspecting ? '生成巡检报告中…' : '生成巡检报告'}</button>
               ` : nothing}
-              <button aria-busy=${String(this.isRefreshing)} class="btn btn-refresh" @click=${this.refreshCurrentTab} .disabled=${this.isRefreshing}>刷新</button>
+              <button aria-busy=${String(this.isRefreshing)} title=${`详情读取时间：${this._formatTimeAgo(this.lastUpdated)}`} class="btn btn-refresh" @click=${this.refreshCurrentTab} .disabled=${this.isRefreshing}>刷新</button>
             </div>
           </div>
 
@@ -566,9 +566,7 @@ export class ServerDetailPage extends LitElement {
 
   private closeCollectionDialog(e?: Event) {
     e?.preventDefault();
-    const section = this.renderRoot.querySelector<import('../components/resource-collection-section.js').ResourceCollectionSection>('resource-collection-section');
-    if (section) section.confirmDiscard(() => { this.showCollectionDialog = false; void this.refreshCurrentTab(); });
-    else this.showCollectionDialog = false;
+    closeDetailCollection(this, () => { this.showCollectionDialog = false; void this.refreshCurrentTab(); });
   }
 
   private _renderTabContent() {
@@ -576,7 +574,7 @@ export class ServerDetailPage extends LitElement {
       case "diagnostics": return this._renderDiagnosticSection(this.diagnosticSection);
       case "related": return this._renderRelatedResources();
       case "metrics":
-      default: return html`<resource-metric-browser resourceType="server" .resourceId=${this.serverId} @open-collection-config=${() => { this.showCollectionDialog = true; }}></resource-metric-browser>`;
+      default: return html`<resource-metric-browser resourceType="server" .resourceId=${this.serverId} @open-collection-config=${() => openDetailCollection(() => { this.showCollectionDialog = true; })}></resource-metric-browser>`;
     }
   }
 

@@ -153,9 +153,14 @@ for (const mode of ['light', 'dark']) {
     await page.locator('#contrast-matrix').evaluate(e => e.remove());
     await expect(page.getByRole('button', { name: '不可用操作' })).toBeDisabled();
     await expect(page.locator('metric-chart canvas')).toBeVisible();
-    await expect.poll(() => page.locator('metric-chart').evaluate((e: any) => e._chart?.getOption().xAxis?.[0].axisLabel.color)).toBe(mode === 'light' ? '#606068' : '#a1a1aa');
+    const axisColor = () => page.locator('metric-chart').evaluate((e: any) => e._chart?.getOption().xAxis?.[0].axisLabel.color);
+    const mutedColor = () => page.locator('metric-chart').evaluate(e => getComputedStyle(e).getPropertyValue('--muted').trim());
+    const originalColor = await mutedColor();
+    await expect.poll(axisColor).toBe(originalColor);
     await page.screenshot({ path: testInfo.outputPath(`components-${mode}.png`), fullPage: true });
     await page.evaluate(mode => { document.documentElement.dataset.themeMode = mode === 'light' ? 'dark' : 'light'; }, mode);
-    await expect.poll(() => page.locator('metric-chart').evaluate((e: any) => e._chart.getOption().xAxis[0].axisLabel.color)).toBe(mode === 'light' ? '#a1a1aa' : '#606068');
+    const switchedColor = await mutedColor();
+    expect(switchedColor).not.toBe(originalColor);
+    await expect.poll(axisColor).toBe(switchedColor);
   });
 }

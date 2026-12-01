@@ -95,7 +95,7 @@ test('报告详情区分空正文和读取失败，预览关闭后回到筛选�
   const search = view.getByRole('searchbox', { name: '搜索报表历史' });
   await search.fill('合成数据库');
   await view.getByRole('button', { name: '报表历史：下一页' }).click();
-  const row = view.getByRole('row').filter({ has: page.getByRole('cell', { name: '合成数据库报告 29', exact: true }) });
+  const row = view.getByRole('row').filter({ has: page.getByRole('cell', { name: '合成数据库报告 29 #29', exact: true }) });
   const read = row.getByRole('button', { name: /^(重试)?查看$/ });
   await read.evaluate(element => element.scrollIntoView({ block: 'center' }));
   const rowTop = () => row.evaluate(element => element.getBoundingClientRect().top);
@@ -151,7 +151,7 @@ test('MAX-718：键盘可读到长报表末尾，关闭后回到历史原位', a
   await view.getByRole('button', { name: '报表历史：下一页' }).click();
   const pageNumber = view.getByText('第 2 / 2 页');
   await expect(pageNumber).toBeVisible();
-  const row = view.getByRole('row').filter({ has: page.getByRole('cell', { name: '合成数据库报告 29', exact: true }) });
+  const row = view.getByRole('row').filter({ has: page.getByRole('cell', { name: '合成数据库报告 29 #29', exact: true }) });
   const trigger = row.getByRole('button', { name: '查看', exact: true });
   await trigger.evaluate(element => element.scrollIntoView({ block: 'center' }));
   const rowTop = () => row.evaluate(element => element.getBoundingClientRect().top);
@@ -225,7 +225,7 @@ test('历史 503 只影响历史，恢复后可核对计划和数据库、服务
   await expect(view.getByRole('cell', { name: '合成计划' })).toBeVisible();
   const target = view.getByRole('combobox', { name: '生成报表的数据库实例' });
   await target.selectOption('7');
-  await expect(view.getByRole('button', { name: '生成健康检查报告' })).toBeEnabled();
+  await expect(view.getByRole('button', { name: '生成健康指标快照报告' })).toBeEnabled();
   await expect(view.getByRole('button', { name: '生成服务器巡检报告' })).toHaveCount(0);
   await view.getByRole('button', { name: '新建计划' }).click();
   const config = view.locator('app-dialog');
@@ -236,14 +236,14 @@ test('历史 503 只影响历史，恢复后可核对计划和数据库、服务
   failHistory = false;
   const beforeRetry = calls.length;
   await view.getByRole('button', { name: '重试历史' }).click();
-  await expect(view.getByRole('cell', { name: '合成数据库报告 1', exact: true })).toBeVisible();
+  await expect(view.getByRole('cell', { name: '合成数据库报告 1 #1', exact: true })).toBeVisible();
   await expect(view.getByRole('button', { name: '刷新历史' })).toBeEnabled();
   expect(calls.slice(beforeRetry)).toEqual(['GET /api/reports', 'GET /api/reports/stats']);
   await expect(view.getByRole('cell', { name: '合成全量巡检' })).toHaveCount(0);
 
   const types = view.getByRole('group', { name: '报表目标类型' });
   await types.getByRole('button', { name: '服务器', exact: true }).click();
-  await expect(view.getByRole('cell', { name: '合成数据库报告 1', exact: true })).toHaveCount(0);
+  await expect(view.getByRole('cell', { name: '合成数据库报告 1 #1', exact: true })).toHaveCount(0);
   await expect(view.getByRole('cell', { name: '合成全量巡检' })).toBeVisible();
   await expect(view.getByRole('button', { name: '生成慢查询报告' })).toHaveCount(0);
   const servers = view.getByRole('combobox', { name: '生成报表的服务器' });

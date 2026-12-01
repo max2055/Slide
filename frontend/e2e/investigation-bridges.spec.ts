@@ -68,10 +68,10 @@ for (const metric of ["cpu_usage", "slow_queries"])
     const value = await (await response).json();
     expect(value.investigationId).toBe(receipt.investigationId);
     await expect(page.locator("investigations-page")).toBeVisible();
-    await expect(page.locator(".investigation-states")).toContainText("执行完成");
+    await expect(page.locator(".inv-title-row")).toContainText("已完成");
     expect(new URL(page.url()).searchParams.get("investigation")).toBe(receipt.investigationId);
     await page.reload();
-    await expect(page.locator(".investigation-states")).toContainText("执行完成");
+    await expect(page.locator(".inv-title-row")).toContainText("已完成");
     const [rows] = await env.pool.query(
       "SELECT COUNT(*) n FROM investigation_requests WHERE investigation_id=?",
       [receipt.investigationId],
@@ -119,19 +119,19 @@ test("flag rollback while real controlled tool is running leaves new job owner i
     const [old] = await env.pool.query("SELECT id FROM ai_analysis WHERE related_id=?", [alert]);
     expect(old).toHaveLength(0);
     await page.goto(`${env.url}/investigations?investigation=${receipt.investigationId}`);
-    await expect(page.locator(".investigation-states")).toContainText("运行中");
+    await expect(page.locator(".inv-title-row")).toContainText("调查中");
     // Source access grants read authority only; the UI now refuses before sending.
     const [requests] = await env.pool.query("SELECT id FROM investigation_requests WHERE investigation_id=?", [receipt.investigationId]);
     const refused = await page.request.post(`${env.url}/api/investigations/${receipt.investigationId}/requests/${requests[0].id}/cancel`, {
       headers: { Authorization: `Bearer ${env.token(env.owner)}` },
     });
     expect(refused.status()).toBe(403);
-    await expect(page.getByRole("button", { name: "取消本次执行", exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "取消分析", exact: true })).toBeDisabled();
     await env.pool.query(
       "UPDATE investigation_requests SET cancel_requested_at=NOW() WHERE investigation_id=?",
       [receipt.investigationId],
     );
-    await expect(page.locator(".investigation-states")).toContainText("已取消");
+    await expect(page.locator(".inv-title-row")).toContainText("已取消");
   } finally {
     env.hold(false);
     env.bridgeFlags.opsAuto = true;
@@ -156,13 +156,18 @@ test("old SQL/health/diagnosis results link lazily, render read-only and never c
     const link = await response.json();
     await page.goto(`${env.url}/investigations?investigation=${link.id}`);
     const original = page.locator(".legacy-analysis-result");
-    const disclosure = page.getByText("展开历史调查原文", { exact: true });
-    await expect(page.getByText("历史记录只保存了自由文本，未记录结构化证据缺口。", { exact: true })).toBeVisible();
+    const disclosure = page.getByText(/^历史分析原文（#/);
+    await expect(page.getByText("历史记录仅保留自由文本摘要，可在下方展开查看。", { exact: true })).toBeVisible();
+    await expect(original).toBeVisible();
+    await disclosure.click();
     await expect(original).not.toBeVisible();
     await disclosure.click();
     await expect(original).toHaveText(`原 ${kind} 历史报告`);
-    await expect(page.getByRole("button", { name: "提交新 Run", exact: true })).toBeDisabled();
+    await page.getByRole('tab', { name: /^补充与协作/ }).click();
+    await expect(page.getByRole("button", { name: "提交新一轮分析", exact: true })).toBeDisabled();
     await page.reload();
+    await expect(original).toBeVisible();
+    await disclosure.click();
     await expect(original).not.toBeVisible();
     await disclosure.focus();
     await page.keyboard.press("Enter");
@@ -197,7 +202,7 @@ test("same JWT real SQL revoke makes the alert link and Workspace deep link unre
   });
   expect(linked.status()).toBe(202);
   await page.goto(`${env.url}/investigations?investigation=${receipt.investigationId}`);
-  await expect(page.locator(".investigation-states")).toBeVisible();
+  await expect(page.locator(".inv-title-row")).toBeVisible();
   await env.pool.query("DELETE FROM instance_permissions WHERE user_id=101 AND instance_id=101");
   const response = await page.request.post(`${env.url}/api/alerts/${alert}/investigation`, {
     headers: { authorization: `Bearer ${env.token()}` },

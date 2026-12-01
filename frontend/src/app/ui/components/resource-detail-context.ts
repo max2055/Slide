@@ -31,6 +31,40 @@ export function readDetailTab<T extends string>(type: DetailResourceType, id: nu
   return tabs.find(tab => tab === selected) ?? tabs[0];
 }
 
+export function openDetailCollection(show: () => void) {
+  const url = new URL(location.href);
+  if (url.searchParams.get("detailTab") !== "collection") {
+    url.searchParams.set("detailTab", "collection");
+    history.pushState({ ...history.state, openedCollectionDialog: true }, "", url);
+  }
+  show();
+}
+
+export function closeDetailCollection(host: HTMLElement, close: () => void) {
+  const section = (host.shadowRoot ?? host).querySelector("resource-collection-section") as
+    import("./resource-collection-section.js").ResourceCollectionSection | null;
+  const finish = () => {
+    const url = new URL(location.href);
+    close();
+    if (url.searchParams.get("detailTab") !== "collection") return;
+    if (history.state?.openedCollectionDialog) history.back();
+    else {
+      // A direct configuration link has no in-app opener to return to.
+      url.searchParams.delete("detailTab");
+      history.replaceState(history.state, "", url);
+    }
+  };
+  if (section) section.confirmDiscard(finish);
+  else finish();
+}
+
+export function syncDetailFromHistory(host: HTMLElement, collectionOpen: boolean, apply: () => void) {
+  if (collectionOpen) {
+    const tab = new URLSearchParams(location.search).get("detailTab") ?? "metrics";
+    selectDetailTab(host, "collection", tab, apply, true);
+  } else apply();
+}
+
 const approvedDetailEntries = new WeakMap<HTMLElement, string>();
 
 export function selectDetailTab(host: HTMLElement, active: string, tab: string, apply: () => void, fromHistory = false) {

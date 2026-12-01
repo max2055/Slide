@@ -1,4 +1,4 @@
-import { detailResourceId, detailTabKeydown, readDetailTab, returnToResourceList, selectDetailTab } from '../components/resource-detail-context.js';
+import { closeDetailCollection, detailResourceId, detailTabKeydown, openDetailCollection, readDetailTab, returnToResourceList, selectDetailTab, syncDetailFromHistory } from '../components/resource-detail-context.js';
 import { hasListPermission } from '../components/resource-list-access.js';
 import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
@@ -134,8 +134,10 @@ export class NetworkDeviceDetail extends LitElement {
   private onPopState = () => {
     const id = detailResourceId('network_device');
     if (id !== null && id === this.validId()) {
-      this.syncDetailTab();
-      if (this.activeTab === 'interfaces') void this.loadInterfaces();
+      syncDetailFromHistory(this, this.showCollectionDialog, () => {
+        this.syncDetailTab();
+        if (this.activeTab === 'interfaces') void this.loadInterfaces();
+      });
     }
   };
 
@@ -481,9 +483,7 @@ export class NetworkDeviceDetail extends LitElement {
 
   private closeCollectionDialog(e?: Event) {
     e?.preventDefault();
-    const section = this.querySelector<import('../components/resource-collection-section.js').ResourceCollectionSection>('resource-collection-section');
-    if (section) section.confirmDiscard(() => { this.showCollectionDialog = false; void this.loadContext(true); });
-    else this.showCollectionDialog = false;
+    closeDetailCollection(this, () => { this.showCollectionDialog = false; void this.loadContext(true); });
   }
 
   render() {
@@ -573,7 +573,7 @@ export class NetworkDeviceDetail extends LitElement {
             </div>
           </div>
           <div class="rd-actions">
-            <button class="btn" type="button" @click=${() => { this.showCollectionDialog = true; }} title=${canManage ? '编辑监控配置' : '查看监控配置（只读）'}>监控配置</button>
+            <button class="btn" type="button" @click=${() => openDetailCollection(() => { this.showCollectionDialog = true; })} title=${canManage ? '编辑监控配置' : '查看监控配置（只读）'}>监控配置</button>
             <button class="btn-primary" type="button" @click=${this.captureBackup} .disabled=${this.backupLoading || Boolean(backupDisabledReason)} title=${backupDisabledReason || '立即备份'}>${icons.save} ${this.backupLoading ? "备份中…" : "立即备份"}</button>
             <button class="btn btn-refresh" type="button" @click=${() => this.loadContext(true)} .disabled=${this.backupLoading || this.scheduleSaving}>刷新</button>
           </div>
@@ -583,7 +583,7 @@ export class NetworkDeviceDetail extends LitElement {
           <resource-investigation-links resourceType="network_device" .resourceId=${id}></resource-investigation-links>
         </div>
       </div>
-      ${this.activeTab === 'interfaces' ? this.renderInterfaces() : this.activeTab === "relations" ? this.renderRelations() : this.activeTab === 'backups' ? html`${this.renderBackupSchedule()}${this.renderBackups()}` : html`<resource-metric-browser resourceType="network_device" .resourceId=${this.validId()} @open-collection-config=${() => { this.showCollectionDialog = true; }}></resource-metric-browser>`}
+      ${this.activeTab === 'interfaces' ? this.renderInterfaces() : this.activeTab === "relations" ? this.renderRelations() : this.activeTab === 'backups' ? html`${this.renderBackupSchedule()}${this.renderBackups()}` : html`<resource-metric-browser resourceType="network_device" .resourceId=${this.validId()} @open-collection-config=${() => openDetailCollection(() => { this.showCollectionDialog = true; })}></resource-metric-browser>`}
       <app-dialog .open=${this.showCollectionDialog} size="xl" title=${`${this.device.label || this.device.name} · 监控配置`} @app-dialog-close=${(e: Event) => this.closeCollectionDialog(e)}>
         ${this.showCollectionDialog ? html`<resource-collection-section mode="edit" resourceType="network_device" .resourceId=${id}></resource-collection-section>` : nothing}
       </app-dialog>

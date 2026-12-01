@@ -29,7 +29,7 @@ test('creates the first Cron job, cancels, retains failures and recreates after 
   await expect(page.getByText('权限已撤销', { exact: true })).toBeVisible();
   fail = false; await page.getByRole('button', { name: '创建任务', exact: true }).click();
   await expect(page.locator('.table-row')).toContainText('首次创建');
-  await page.getByRole('button', { name: '删除', exact: true }).click();
+  await page.getByRole('button', { name: '删除任务：首次创建', exact: true }).click();
   await page.getByRole('button', { name: '确认删除', exact: true }).click();
   await expect(page.getByText('暂无定时任务', { exact: true })).toBeVisible();
   await create.click(); await expect(page.getByLabel('任务名称', { exact: true })).toBeVisible();

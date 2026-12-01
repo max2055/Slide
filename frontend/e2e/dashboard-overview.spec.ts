@@ -68,7 +68,7 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
         if (name === '综合态势') { const first = (await view.locator('.risk-row').first().boundingBox())!; expect(first.y + first.height).toBeLessThan(viewport.height); }
         if (viewport.width === 1440 && name === '综合态势') {
           const last = (await view.locator('.risk-row').nth(4).boundingBox())!; expect(last.y + last.height).toBeLessThan(900);
-          const quality = (await view.locator('.collection-summary').boundingBox())!; expect(quality.y + quality.height).toBeLessThan(900);
+          const quality = (await view.locator('.health-footer').boundingBox())!; expect(quality.y + quality.height).toBeLessThan(900);
         }
       }
       if (name !== '综合态势') await expect(view.getByRole('combobox', { name: '指标', exact: true })).toHaveValue(name === '网络设备' ? 'device_uptime_seconds' : 'cpu_usage');
@@ -91,14 +91,36 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
   });
 }
 
-test('evidence opens bounded workspace facts without analysis and return restores scope', async ({ page }) => {
+test('alert evidence links the matching alert and diagnosis opens bounded workspace facts without analysis', async ({ page }) => {
   const control = await fixture(page); await page.goto('/dashboard?scope=server&q=Payments');
   const view = page.locator('dashboard-page'); await expect(view.locator('.risk-row').first()).toBeVisible();
-  await view.locator('.risk-row').first().getByRole('link', { name: '查看证据', exact: true }).click();
+  const evidence = view.locator('.risk-row').first().getByRole('link', { name: '查看证据', exact: true });
+  const alertWrites: string[] = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith('/api/alerts') && request.method() !== 'GET') alertWrites.push(path);
+  });
+  await page.route(url => url.pathname === '/api/alerts' && url.searchParams.get('alert_id') === '2', route =>
+    route.fulfill({ json: { items: [{ id: 2, target_type: 'server', server_id: 11, server_name: 'Payments host',
+      title: 'Payments host CPU 告警', message: 'CPU 超过阈值', alert_type: 'threshold', severity: 'critical',
+      status: 'read', acknowledged: false, created_at: new Date().toISOString() }] } }));
+  await evidence.click();
+  await expect(page.getByRole('dialog', { name: '告警详情' })).toBeVisible();
+  await expect(page.locator('alert-detail-modal').getByText('Payments host CPU 告警', { exact: true })).toBeVisible();
+  const alertUrl = new URL(page.url());
+  expect(alertUrl.pathname).toBe('/alerts');
+  expect(alertUrl.searchParams.get('alertId')).toBe('2');
+  expect(alertUrl.searchParams.get('returnTo')).toBe('/dashboard?scope=server&q=Payments');
+  expect(alertWrites).toEqual([]);
+  await page.goBack();
+  await expect(view.getByRole('searchbox')).toHaveValue('Payments');
+  const actions = view.locator('#resource-details tbody tr').filter({ has: page.getByRole('link', { name: 'Payments host', exact: true }) }).locator('.more-actions');
+  await actions.locator('summary').click();
+  await actions.getByRole('link', { name: '只读诊断', exact: true }).click();
   await expect(page).toHaveURL(/\/workbench\?entry=/);
   const entry = JSON.parse(new URL(page.url()).searchParams.get('entry')!);
   expect(entry.resourceRefs).toEqual([{ type: 'server', id: 11, role: 'primary' }]);
-  expect(Date.parse(entry.to) - Date.parse(entry.from)).toBe(30 * 60_000);
+  expect(Date.parse(entry.to) - Date.parse(entry.from)).toBe(24 * 60 * 60_000);
   expect(entry.returnTo).toBe('/dashboard?scope=server&q=Payments');
   const workspace = page.locator('investigation-entry');
   await expect(workspace).toContainText('尚未进行模型分析');
@@ -135,7 +157,7 @@ for (const mode of ['light', 'dark']) {
     await view.getByRole('tab', { name: '数据库', exact: true }).click();
     await expect(view.locator('.trend-chart-container')).toBeVisible();
     await view.evaluate((element: any) => { element.scrollingParent().scrollTop = 0; });
-    const ratios = await view.locator('.resource-name, .risk-observation time, .collection-summary h2, .collection-summary .metadata, stat-card .stat-card__hint, stat-card .stat-card__label, .risk-row app-badge').evaluateAll(elements => elements.map(element => {
+    const ratios = await view.locator('.resource-name, .risk-reasons time, .status-panel h2, .health-footer, stat-card .stat-card__hint, stat-card .stat-card__label, .risk-row app-badge').evaluateAll(elements => elements.map(element => {
       const luminance = (rgb: number[]) => rgb.map(value => { const v = value / 255; return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }).reduce((sum, value, i) => sum + value * [.2126, .7152, .0722][i], 0);
       const canvas = document.createElement('canvas'); const ctx = canvas.getContext('2d')!;
       const color = (value: string) => { ctx.fillStyle = value; ctx.fillRect(0, 0, 1, 1); return Array.from(ctx.getImageData(0, 0, 1, 1).data).slice(0, 3); };
@@ -163,7 +185,7 @@ for (const type of ['server', 'network_device']) {
     await view.locator('.risk-row').first().locator('.resource-name').click();
     const detail = page.locator(type === 'server' ? 'server-detail' : 'network-device-detail');
     await expect(detail).toContainText(type === 'server' ? '10.0.0.2' : 'Core switch');
-    await detail.getByRole('button', { name: type === 'server' ? '返回列表' : '网络设备', exact: true }).click();
+    await detail.getByRole('button', { name: '返回列表', exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`dashboard\\?scope=${type}`));
     await expect(page.locator('dashboard-page stat-card')).toHaveCount(4);
   });
@@ -174,7 +196,6 @@ for (const relations of ['empty', 'failed'] as const) {
     const control = await fixture(page, { relations }); await page.goto('/dashboard');
     const view = page.locator('dashboard-page'); const row = view.locator('.risk-row').first();
     await expect(view.locator('#risk-relations')).toContainText('选择风险');
-    await row.locator('summary').click();
     await row.getByRole('button', { name: /关联资源/ }).click();
     await expect(row).toHaveClass(/selected/);
     await expect(row.getByRole('button', { name: /关联资源/ })).toHaveAttribute('aria-pressed', 'true');
@@ -200,7 +221,8 @@ test('long risk names wrap without hiding actions', async ({ page }) => {
   for (const row of await rows.all()) {
     await expect(row.getByRole('link', { name: '查看证据', exact: true })).toBeVisible();
     await expect(row.locator('.resource-name')).toBeVisible();
-    await row.locator('summary').focus(); await page.keyboard.press('Enter');
+    await row.getByRole('button', { name: /关联资源/ }).focus(); await page.keyboard.press('Enter');
+    await expect(row).toHaveClass(/selected/);
     await expect(row.locator('time')).toBeVisible();
     await expect(row.getByRole('button', { name: /关联资源/ })).toBeVisible();
     expect(await row.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
@@ -240,7 +262,7 @@ test('risk actions and full-width evidence table preserve keyboard access', asyn
   await fixture(page, { permissions: ['servers:view'] }); await page.setViewportSize({ width: 1440, height: 900 }); await page.goto('/dashboard');
   const view = page.locator('dashboard-page'); const row = view.locator('.risk-row').first();
   await expect(row.getByRole('link')).toHaveCount(2); // resource name and the next action
-  await expect(row.locator('.risk-reasons')).toContainText('未解决告警: 1');
+  await expect(row.locator('.risk-reasons')).toContainText('未解决告警 1');
   const table = view.locator('#resource-details');
   const bounds = await view.evaluate(element => ({ page: element.getBoundingClientRect().width, table: element.shadowRoot!.querySelector('#resource-details')!.getBoundingClientRect().width }));
   expect(bounds.table).toBeCloseTo(bounds.page, 0);
@@ -298,7 +320,7 @@ test('R1.1 typography and user density across the viewport and theme matrix', as
       const font = (selector: string) => parseFloat(getComputedStyle(root.querySelector(selector)!).fontSize);
       return { title: font('h1'), section: font('h2'), body: font('.resource-name'), auxiliary: font('.metadata'), rowHeight: root.querySelector('.risk-row')!.getBoundingClientRect().height, accent: getComputedStyle(element).getPropertyValue('--accent').trim() };
     });
-    if (density === 'standard') { expect(sizes.title).toBe(width === 390 ? 22 : 24); expect(sizes.section).toBe(16); expect(sizes.body).toBe(14); expect(sizes.auxiliary).toBe(12); }
+    if (density === 'standard') { expect(sizes.title).toBe(width === 390 ? 18 : 21); expect(sizes.section).toBe(14.5); expect(sizes.body).toBe(14); expect(sizes.auxiliary).toBe(12.5); }
     if (width >= 1280 && density === 'standard') expect(sizes.rowHeight).toBeLessThan(85);
     measurements.push({ viewport: page.viewportSize(), mode, density, source: 'controlled overview responses in real application shell', ...sizes });
     await view.evaluate((element: any) => { element.scrollingParent().scrollTop = 0; });
@@ -316,7 +338,7 @@ test('MAX-726 resource overview links the risk queue and type-specific managemen
   await expect(view.getByRole('heading', { name: '资源概览', exact: true })).toBeVisible({ timeout: 5_000 });
   await expect(view.locator('.risk-row')).toHaveCount(5);
   await expect(view).toContainText('显示前 5 项 / 共 6 项');
-  await view.getByRole('button', { name: '查看全部', exact: true }).click();
+  await view.getByRole('button', { name: /^查看全部/ }).click();
   await expect(view.locator('#resource-details').locator('tbody tr')).toHaveCount(6);
   const scroller = page.locator('main.content');
   const link = view.locator('#resource-details').getByRole('link', { name: 'Payments host', exact: true });

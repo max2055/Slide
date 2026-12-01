@@ -55,6 +55,8 @@ export class AppDialog extends LitElement {
     this._previousFocus = active instanceof HTMLElement ? active : null;
     this._nativeDialog = dialog;
     // Native modal semantics include the composed slot tree and make the background inert.
+    const footer = dialog.querySelector<HTMLSlotElement>('slot[name="footer"]');
+    if (footer) this._syncFooter(footer);
     dialog.showModal();
   }
 
@@ -110,8 +112,7 @@ export class AppDialog extends LitElement {
     }
   }
 
-  private _onFooterSlotChange(e: Event): void {
-    const slot = e.target as HTMLSlotElement;
+  private _syncFooter(slot: HTMLSlotElement): void {
     const container = slot.parentElement;
     if (container) container.classList.toggle("empty", slot.assignedNodes({ flatten: true }).length === 0);
   }
@@ -250,7 +251,7 @@ export class AppDialog extends LitElement {
             <slot></slot>
           </div>
           <div class="dialog-footer empty">
-            <slot name="footer" @slotchange=${this._onFooterSlotChange}></slot>
+            <slot name="footer" @slotchange=${(e: Event) => this._syncFooter(e.currentTarget as HTMLSlotElement)}></slot>
           </div>
         </div>
       </dialog>

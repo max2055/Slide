@@ -31,22 +31,27 @@ for(const type of ['instance','server','network_device'] as const)test(`${type}:
   const card=page.getByRole('row').filter({hasText:`${type} 资源往返夹具`});
   await expect(card).toBeVisible();
   await card.getByRole('button',{name:'AI',exact:true}).click();
-  await expect(page.locator('.investigation-states')).toContainText('执行完成',{timeout:90_000});
+  await expect(page.locator('.inv-title-row')).toContainText('已完成',{timeout:90_000});
   const id=new URL(page.url()).searchParams.get('investigation')!;expect(id).toBeTruthy();receipts[type]={alert:row.insertId,investigation:id};
   const again=await page.request.post(`${env.url}/api/alerts/${row.insertId}/investigation`,{headers:{authorization:`Bearer ${env.token()}`},data:{}});
   expect(again.status()).toBe(202);expect((await again.json()).investigationId).toBe(id);
-  await expect(page.locator('investigation-context .evidence-entry').first()).toBeAttached();
+  await expect(page.locator('investigation-context [data-evidence]').first()).toBeAttached();
+  await page.getByRole('tab', { name: /^执行过程/ }).click();
   await expect(page.locator('.investigation-messages')).toContainText('get_resource_observations');
   await expect.poll(()=>page.evaluate(()=>{const c=(document.querySelector('investigations-page') as any)?.controller;return c?.online===true;})).toBe(true);
   // The SQL context is also exposed by the authenticated formal detail route.
   const response=await page.request.get(`${env.url}/api/investigations/${id}`,{headers:{authorization:`Bearer ${env.token()}`}});
   expect((await response.json()).context).toMatchObject({subject:{kind:'resource',resource:{type,id:101}},from,to:observedAt});
+  await page.getByRole('tab', { name: /^补充与协作/ }).click();
   await page.getByRole('textbox',{name:'继续调查',exact:true}).fill(`${type}:101 请调用 get_resource_observations（resourceType=${type}，resourceId=101）再次读取本资源观测；缺指标不推断设备正常或宕机。`);
-  await page.getByRole('button',{name:'提交新 Run',exact:true}).click();
+  await page.getByRole('button',{name:'提交新一轮分析',exact:true}).click();
   await expect.poll(async()=>{const [rows]=await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?',[id]);return Number(rows[0].n);},{timeout:90_000}).toBe(2);
-  await expect(page.locator('.investigation-states')).toContainText('执行完成',{timeout:90_000});
-  await page.getByRole('link',{name:`返回原资源 ${type}:101`,exact:true}).click();
-  const links=page.locator('resource-investigation-links');await expect(links.getByRole('link',{name:`${type} 资源往返夹具`,exact:true})).toBeVisible();
+  await expect(page.locator('.inv-title-row')).toContainText('已完成',{timeout:90_000});
+  await page.getByRole('link',{name:`${type}:101`,exact:true}).click();
+  const links=page.locator('resource-investigation-links');
+  const record=links.getByRole('link',{name:/^调查记录/});
+  await expect(record).toHaveAttribute('href', `/workbench?investigation=${id}`);
+  await expect(record).toHaveAttribute('title', `最近调查：${type} 资源往返夹具`);
   for(const width of [1440,1024,390]){
     await page.setViewportSize({width,height:950});
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
@@ -65,8 +70,8 @@ for(const type of ['instance','server','network_device'] as const)test(`${type}:
   }).toBe(true);
   await page.evaluate(()=>delete document.documentElement.dataset.sidebarPosition);
   const before=env.counts();
-  await links.getByRole('link',{name:`${type} 资源往返夹具`,exact:true}).click();
-  await expect(page.locator('.investigation-states')).toContainText('执行完成',{timeout:90_000});
+  await record.click();
+  await expect(page.locator('.inv-title-row')).toContainText('已完成',{timeout:90_000});
   expect(new URL(page.url()).searchParams.get('investigation')).toBe(id);expect(env.counts()).toEqual(before);
   const [runs]=await env.pool.query('SELECT state FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?)',[id]);
   expect(runs).toHaveLength(2);expect(runs.every((r:any)=>r.state==='completed')).toBe(true);
@@ -84,7 +89,7 @@ for(const type of ['instance','server','network_device'] as const)test(`${type}:
 test('same JWT revocation blocks source/deep link/evidence/WS and every required scope',async({page})=>{
   await login(page);const id=receipts.network_device.investigation;
   await page.goto(`${env.url}/investigations?investigation=${id}`);
-  await page.locator('details[aria-label="执行过程与技术详情"] > summary').click();
+  await page.getByRole('tab', { name: /^执行过程/ }).click();
   await expect(page.locator('.investigation-messages')).toBeVisible();
   await expect.poll(()=>page.evaluate(()=>(document.querySelector('investigations-page') as any)?.controller?.online)).toBe(true);
   const multi=await env.bridge.create(env.owner,{title:'全部必需 scope',goal:'不得越权',profileId:'ops',profileVersion:1,resources:[{type:'instance',id:101,role:'primary'},{type:'network_device',id:101,role:'related'}],idempotencyKey:crypto.randomUUID()});

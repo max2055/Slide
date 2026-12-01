@@ -42,11 +42,9 @@ for (const width of [390, 1280]) for (const canBackup of [true, false]) {
       </body></html>` }));
     await page.goto('/network-schedule-fixture');
     await expect(page.getByRole('heading', { name: '测试交换机' })).toBeVisible();
-    await expect(page.getByRole('heading', { name: '当前需要关注' })).toBeVisible();
-    await expect(page.locator('resource-metric-browser')).toHaveCount(0);
-    await page.getByRole('tab', { name: '指标与趋势', exact: true }).click();
+    await expect(page.getByRole('tab', { name: '指标与趋势', exact: true })).toHaveAttribute('aria-selected', 'true');
     const metrics = page.locator('resource-metric-browser');
-    await expect(metrics.getByRole('heading', { name: '最新采集数据' })).toBeVisible();
+    await expect(metrics.getByRole('columnheader', { name: '最新值' })).toBeVisible();
     await expect(metrics.getByText('25 %', { exact: true })).toBeVisible();
     await expect(metrics.locator('time')).toHaveAttribute('datetime', '2026-09-18T00:00:00Z');
     await page.getByRole('tab', { name: '配置备份', exact: true }).click();
