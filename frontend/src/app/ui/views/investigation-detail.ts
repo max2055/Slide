@@ -235,11 +235,11 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           ${sortedResults.length > 0 && result ? html`
             <label class="inv-version-picker">
               <span>结果版本</span>
-              <select aria-label="结果版本" .value=${String(result.version)} @change=${(e: Event) => {
+              <select aria-label="结果版本" @change=${(e: Event) => {
                 const v = Number((e.target as HTMLSelectElement).value);
                 if (Number.isSafeInteger(v) && v > 0) options.onSelectResultVersion?.(v);
               }}>
-                ${sortedResults.map(row => html`<option value=${String(row.version)}>V${row.version}${row.version === latestResult?.version ? '（最新）' : '（历史）'} · ${displayTime(row.result.createdAt)}</option>`)}
+                ${sortedResults.map(row => html`<option value=${String(row.version)} .selected=${row.version === result.version}>V${row.version}${row.version === latestResult?.version ? '（最新）' : '（历史）'} · ${displayTime(row.result.createdAt)}</option>`)}
               </select>
             </label>
           ` : nothing}
