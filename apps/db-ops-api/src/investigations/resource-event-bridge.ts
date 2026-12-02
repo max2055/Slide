@@ -45,5 +45,5 @@ export function alertInvestigationInput(alert: DatabaseAlertSource) {
   const context = { subject, ...(observation.from && observation.to ? { from: observation.from, to: observation.to } : {}) };
   const facts = JSON.stringify({ resource, observation });
   return { resource, observation, context, facts,
-    message: `${alert.title}\n${alert.message}\n持久告警观测：${facts}\n缺指标、未知或过期观测不能证明正常或设备宕机；只读调查，根因待验证。`.slice(0, 2_000) };
+    message: `${alert.title}\n${alert.message}\n触发窗口持久化告警快照(observationWindowKind=alert_trigger_snapshot)：${facts}\n请区分触发窗口、背景对比窗与复测窗，以及候选规则快照标志（applied/effective）与实时执行状态；缺指标、未知或过期观测不能证明正常或设备宕机；只读调查，根因待验证。`.slice(0, 2_000) };
 }

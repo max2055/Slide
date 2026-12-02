@@ -5,7 +5,7 @@ import { Value } from '@sinclair/typebox/value';
 import { evidenceHash, redactEvidence } from '../analysis/analysis-evidence.js';
 import { InvestigationResultSchema, validateInvestigationResult, readInvestigationResult, type InvestigationResult } from './contracts.js';
 import { InvestigationStoreError, type AdmissionInvestigation } from './store.js';
-import { executionSummary } from './execution-summary.js';
+import { executionSummary, contextDispatchStatus, contextStopKind, contextRecommendation, stopExplanation } from './execution-summary.js';
 import { InvestigationObservationDatabase, appendObservation, observationRows, decode,
   invalidObservation, absentObservation, type ResultBinding } from './observation-db.js';
 
@@ -90,7 +90,9 @@ export class InvestigationResultStore extends InvestigationObservationDatabase {
     const subject = snapshot.context?.subject ?? (primary ? { kind: 'resource', resource: { type: primary.type, id: primary.id } } : null);
     if (!subject) throw invalidObservation();
     const [latest] = await observationRows(c, 'SELECT COALESCE(MAX(version), 0) AS version FROM investigation_results WHERE investigation_id = ?', [investigation.id]);
-    const evidence = await observationRows(c, `SELECT id, metadata_json, expires_at, expired_at FROM investigation_evidence
+    const evidence = await observationRows(c, `SELECT id, metadata_json,
+      CAST(raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document, expires_at, expired_at
+      FROM investigation_evidence
       WHERE investigation_id = ? AND request_id = ? AND run_id = ? ORDER BY id LIMIT 100`,
     [binding.investigationId, binding.requestId, binding.runId]);
     await this.putOnConnection(c, actor, investigation, binding, source, Number(latest.version), executionSummary(run, subject, evidence));
@@ -121,6 +123,39 @@ export class InvestigationResultStore extends InvestigationObservationDatabase {
         const view = this.view(row);
         // Expired references remain historical tombstones, never new proof.
         await this.authorizedBindings(c, actor, investigation, view, resultEvidenceIds(view.result));
+        // Project authoritative dispatchStatus and reconcile stale/generic text for legacy/unknown CONTEXT_UNRECOVERABLE results on read.
+        if (view.result.execution?.reasonCode === 'CONTEXT_UNRECOVERABLE'
+          && (view.result.execution.dispatchStatus === undefined || view.result.execution.dispatchStatus === 'unknown')) {
+          const [runRow] = await observationRows(c, 'SELECT result_json FROM agent_runs WHERE id = ? LIMIT 1', [view.runId]);
+          const runJson = runRow ? decode(runRow.result_json) : null;
+          const exec = runJson?.investigationExecution;
+          const stopKind = contextStopKind(exec);
+          const dispatchStatus = contextDispatchStatus(exec);
+          let summary = view.result.summary;
+          let recommendations = view.result.recommendations;
+          const suffix = summary.includes('\n') ? summary.slice(summary.indexOf('\n')) : '';
+          const isGenericLegacy = summary.startsWith('执行未完成，请核对停止原因与已保留的检查记录');
+          const contradictsNotSent = stopKind !== 'pre_request' && summary.includes('模型请求未发送');
+          const needsUnknownReconcile = (stopKind === 'unknown' || stopKind === 'dispatched_unknown_usage')
+            && !summary.includes('此前已发送模型请求，但存在未确认回执或未知用量')
+            && (stopKind === 'dispatched_unknown_usage' || !summary.includes('存在未确认的模型回执或未知用量'));
+          if (isGenericLegacy || contradictsNotSent || needsUnknownReconcile) {
+            const reconciledRec = contextRecommendation(stopKind);
+            summary = `${stopExplanation('CONTEXT_UNRECOVERABLE', exec)}。${suffix}`;
+            recommendations = recommendations?.length
+              ? recommendations.map((rec, idx) => idx === 0 ? { ...rec, action: reconciledRec } : rec)
+              : [{ action: reconciledRec, priority: 'medium' }];
+          }
+          view.result = {
+            ...view.result,
+            summary,
+            recommendations,
+            execution: {
+              ...view.result.execution,
+              dispatchStatus,
+            },
+          };
+        }
         items.push(view);
       }
       return { items, nextBefore: rows.length > limit ? items.at(-1)!.version : null };

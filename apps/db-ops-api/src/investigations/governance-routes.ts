@@ -21,14 +21,18 @@ export async function registerInvestigationGovernanceRoutes(app: FastifyInstance
       schema: { response: { 200: schema, 400: errorSchema, 401: errorSchema, 403: errorSchema, 503: errorSchema } },
     }, async (request, reply) => {
       const q = request.query as Record<string, unknown>;
-      if (Object.keys(q).some(key => kind !== 'usage' || !['limit', 'offset'].includes(key))
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (Object.keys(q).some(key => kind !== 'usage' || !['limit', 'offset', 'requestId'].includes(key))
         || kind === 'usage' && (q.limit !== undefined && (typeof q.limit !== 'string' || !/^[1-9]\d?$/.test(q.limit) || Number(q.limit) > 50)
-          || q.offset !== undefined && (typeof q.offset !== 'string' || !/^(0|[1-9]\d{0,5})$/.test(q.offset) || Number(q.offset) > 200_000))) {
+          || q.offset !== undefined && (typeof q.offset !== 'string' || !/^(0|[1-9]\d{0,5})$/.test(q.offset) || Number(q.offset) > 200_000)
+          || q.requestId !== undefined && (typeof q.requestId !== 'string' || !uuidPattern.test(q.requestId)))) {
         return reply.code(400).send({ error: 'INVESTIGATION_INPUT_INVALID' });
       }
       try {
         const actor = (request as unknown as { user: ActorContext }).user;
-        return kind === 'usage' ? await store.usage(actor, Number(q.limit ?? 20), Number(q.offset ?? 0)) : await store[kind](actor);
+        return kind === 'usage'
+          ? await store.usage(actor, Number(q.limit ?? 20), Number(q.offset ?? 0), typeof q.requestId === 'string' ? q.requestId.toLowerCase() : undefined)
+          : await store[kind](actor);
       } catch (error) {
         const status = error instanceof ActorAuthenticationError ? 401
           : error instanceof GovernanceReadError && error.code === 'GOVERNANCE_FORBIDDEN' ? 403 : 503;

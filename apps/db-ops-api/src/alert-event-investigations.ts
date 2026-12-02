@@ -14,7 +14,13 @@ import { InvestigationStoreError } from './investigations/store.js';
 const authorization = new InvestigationAuthorization(actorContextService);
 const results = new InvestigationResultStore(undefined, authorization);
 
-interface EventIdentity { id: number; instance_id: number | null; episode: unknown; }
+interface EventIdentity {
+  id: number;
+  instance_id: number | null;
+  server_id?: number | null;
+  network_device_id?: number | null;
+  episode: unknown;
+}
 type EventAccess = (actor: ActorContext, event: EventIdentity) => boolean;
 type EventConnection = PoolConnection & AuthorityExecutor;
 
@@ -25,10 +31,16 @@ function has(actor: ActorContext, permission: string) {
 }
 
 async function eventIdentities(c: PoolConnection, ids: readonly number[]): Promise<EventIdentity[]> {
-  const rows = await observationRows(c, `SELECT e.id, e.instance_id, p.payload AS episode
+  const rows = await observationRows(c, `SELECT e.id, e.instance_id, e.server_id, e.network_device_id, p.payload AS episode
     FROM alert_events e LEFT JOIN metric_trigger_episodes p ON p.event_id = e.id
     WHERE e.id IN (${ids.map(() => '?').join(',')})`, [...ids]);
-  return rows.map(row => ({ id: Number(row.id), instance_id: row.instance_id, episode: row.episode }));
+  return rows.map(row => ({
+    id: Number(row.id),
+    instance_id: row.instance_id === null || row.instance_id === undefined ? null : Number(row.instance_id),
+    server_id: row.server_id === null || row.server_id === undefined ? null : Number(row.server_id),
+    network_device_id: row.network_device_id === null || row.network_device_id === undefined ? null : Number(row.network_device_id),
+    episode: row.episode,
+  }));
 }
 
 async function linkedCandidates(c: PoolConnection, caller: ActorContext, ids: readonly number[]) {
@@ -139,12 +151,24 @@ export async function readEventInvestigations(actor: ActorContext, ids: readonly
     if (events.length && [caller, initial].every(value => has(value, 'chat:view'))) {
       const candidates = await linkedCandidates(c, caller, events.map(event => event.id));
       const byInvestigation = new Map<string, LinkedEventInvestigation>();
+      const eventCandidates = new Map<number, NonNullable<LinkedEventInvestigation>[]>();
       for (const row of candidates) {
         const eventId = Number(row.event_id), id = String(row.investigation_id);
-        if (projections.has(eventId)) continue;
         if (!byInvestigation.has(id)) byInvestigation.set(id, await readProjection(c, caller, id));
         const projection = byInvestigation.get(id);
-        if (projection) projections.set(eventId, projection);
+        if (projection) {
+          const list = eventCandidates.get(eventId) ?? [];
+          list.push(projection);
+          eventCandidates.set(eventId, list);
+        }
+      }
+      const rank = (state: ProjectionState) => state === 'completed' ? 3 : state === 'not_started' ? 1 : 2;
+      for (const [eventId, list] of eventCandidates) {
+        let best = list[0];
+        for (const item of list.slice(1)) {
+          if (rank(item.state) > rank(best.state)) best = item;
+        }
+        projections.set(eventId, best);
       }
     }
     // Content and evidence checks above hold shared authority locks. Re-read

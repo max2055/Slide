@@ -256,6 +256,8 @@ class AlertDatabaseService {
     allowed_network_device_ids?: readonly number[] | null;
     server_id?: number;
     status?: string;
+    active_only?: boolean;
+    since?: Date;
     level?: string;
     limit?: number;
     offset?: number;
@@ -348,6 +350,15 @@ class AlertDatabaseService {
         if (options?.server_id !== undefined) {
           whereParts.push('a.server_id = ?');
           whereParams.push(options.server_id);
+        }
+
+        if (includeStatusAndLevel && options?.active_only) {
+          whereParts.push("(a.status IS NULL OR a.status NOT IN ('resolved', 'closed'))");
+        }
+
+        if (includeStatusAndLevel && options?.since) {
+          whereParts.push('a.created_at >= ?');
+          whereParams.push(options.since);
         }
 
         if (includeStatusAndLevel && options?.status) {

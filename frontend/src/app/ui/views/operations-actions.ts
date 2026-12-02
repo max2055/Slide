@@ -15,7 +15,9 @@ import '../components/app-empty-state.ts';
 import '../components/app-dialog.ts';
 import '../components/app-form-field.ts';
 import '../components/app-data-table.ts';
-import type { InvestigationRecord } from '../controllers/investigation-api.ts';
+import type { InvestigationRecord, InvestigationEvidence } from '../controllers/investigation-api.ts';
+import { resultEvidenceIdsOf } from '../controllers/investigations.ts';
+import type { InvestigationResult } from '../../../api/generated/public-api.ts';
 import '../components/investigation-feedback.ts';
 
 interface PlanApproval { id: number | string; status: string; args_redacted: unknown; tool_name: string }
@@ -351,7 +353,7 @@ export class OperationsActions extends LitElement {
 interface ExecutionView { id:string; version:number; planId:string; planVersion:number; operationId:string; state:string; sentAt:string|null; receipt:unknown; errorCode:string|null; cancelRequestedAt:string|null }
 interface ReportView {planId:string;planVersion:number;id:string;version:number;contentHash:string;state:string;reason:string|null;executionId:string;investigationId:string;resultVersion:number;investigationVersion:number;
   observedFrom:string|null;observedUntil:string|null;validUntil:string;missingSamples:number;evidence:Array<{id:string}>;before:unknown[];readiness:unknown[];observation:unknown[]}
-interface OutcomeInvestigation {id:string;version:number;lifecycle:string;activeRequestId:string|null;latestResult:{id:string;version:number}|null}
+interface OutcomeInvestigation {id:string;version:number;lifecycle:string;activeRequestId:string|null;latestResult:{id:string;version:number;result?:InvestigationResult}|null}
 /** Explicit commands only. Reading a receipt never enqueues another action. */
 @customElement('operations-action-outcome')
 export class OperationsActionOutcome extends LitElement {
@@ -365,18 +367,33 @@ export class OperationsActionOutcome extends LitElement {
   @state() private selected='';
   @state() private confirm=false;
   @state() private reportVersion=0;
+  @state() private evidenceList: InvestigationEvidence[] = [];
   private execution=new OperationsResource<{execution:ExecutionView}>(this,()=>{this.confirm=false;});
   private report=new OperationsResource<{verification:ReportView}>(this);
-  private investigation=new OperationsResource<OutcomeInvestigation>(this,()=>{},authorizedJson);
+  private investigation=new OperationsResource<OutcomeInvestigation>(this,()=>{this.evidenceList=[];},authorizedJson);
   protected willUpdate(changed:Map<string,unknown>) {
-    if(changed.has('plan')) {this.execution.reset();this.report.reset();this.investigation.reset();this.selected='';this.reportVersion=0;this.confirm=false;}
+    if(changed.has('plan')) {this.execution.reset();this.report.reset();this.investigation.reset();this.selected='';this.reportVersion=0;this.confirm=false;this.evidenceList=[];}
   }
   private async read(id=this.selected) {
-    if(!id)return;this.selected=id;this.reportVersion=0;this.report.reset();
+    if(!id)return;this.selected=id;this.reportVersion=0;this.report.reset();this.evidenceList=[];
     const result=await this.execution.load(`/action-executions/${encodeURIComponent(id)}`);
     if(result && result.execution.planId===this.plan.id) {
       await this.report.load(`/action-executions/${encodeURIComponent(id)}/verification`);
-      if(this.selected===id && this.canReadInvestigation)await this.investigation.load(`/api/investigations/${encodeURIComponent(this.plan.content.investigationId)}`);
+      if(this.selected===id && this.canReadInvestigation){
+        const inv = await this.investigation.load(`/api/investigations/${encodeURIComponent(this.plan.content.investigationId)}`);
+        const resIds = resultEvidenceIdsOf(inv?.latestResult?.result);
+        const planEvIds = this.plan.content.evidence.map(e => e.id);
+        const allIds = [...new Set([...resIds, ...planEvIds])];
+        if (inv && allIds.length > 0 && this.selected === id) {
+          try {
+            const loaded = await Promise.all(allIds.map(eid =>
+              authorizedJson<InvestigationEvidence>(`/api/investigations/${encodeURIComponent(inv.id)}/evidence/${encodeURIComponent(eid)}`)));
+            if (this.selected === id && this.investigation.data?.id === inv.id) this.evidenceList = loaded;
+          } catch {
+            if (this.selected === id) this.evidenceList = [];
+          }
+        }
+      }
     } else if(result) this.execution.invalidate('执行不属于当前计划版本。');
   }
   private async execute() {
@@ -428,7 +445,7 @@ export class OperationsActionOutcome extends LitElement {
       ${!valid?html`<p class="notice warn">此报告不能直接用于当前调查结案。历史版本、过期、调查重开或结果变化需重新核验。</p>`:nothing}
       <div class="toolbar"><label>报告历史版本<input aria-label="报告历史版本" type="number" min="1" max=${r.version} .value=${String(this.reportVersion||r.version)} @input=${(event:Event)=>this.reportVersion=Number((event.target as HTMLInputElement).value)}></label><button class="btn" ?disabled=${this.report.locked} @click=${()=>this.history(this.reportVersion||r.version)}>读取历史报告</button><button class="btn btn-refresh" ?disabled=${x.loading||x.writing} @click=${()=>this.read()}>读取最新报告</button></div>
       <details><summary>报告摘要、证据与逐窗采样</summary><pre>${JSON.stringify(r,null,2)}</pre></details>
-      ${valid&&inv?.latestResult?html`<investigation-feedback .investigationId=${inv.id} .resultId=${inv.latestResult.id} .resultVersion=${inv.latestResult.version} .investigationVersion=${inv.version} .activeRequest=${!!inv.activeRequestId} .actionReport=${r} .readonly=${!this.canExecute} @investigation-feedback-saved=${()=>void this.read()}></investigation-feedback>`:nothing}`:html`<app-empty-state title="尚无可用验证报告" description="缺数据时保持无法确认恢复，不提供虚构结案依据。"></app-empty-state>`}
+      ${valid&&inv?.latestResult?html`<investigation-feedback .evidence=${this.evidenceList} .resultEvidenceIds=${resultEvidenceIdsOf(inv.latestResult.result)} .investigationId=${inv.id} .resultId=${inv.latestResult.id} .resultVersion=${inv.latestResult.version} .investigationVersion=${inv.version} .activeRequest=${!!inv.activeRequestId} .actionReport=${r} .readonly=${!this.canExecute} @investigation-feedback-saved=${()=>void this.read()}></investigation-feedback>`:nothing}`:html`<app-empty-state title="尚无可用验证报告" description="缺数据时保持无法确认恢复，不提供虚构结案依据。"></app-empty-state>`}
       ${this.investigation.error?html`<p role="alert">${this.investigation.error}</p>`:nothing}${this.canExecute&&inv&&['closed','archived'].includes(inv.lifecycle)?html`<p>重开后旧恢复确认失效。</p><button class="btn" ?disabled=${this.investigation.locked} @click=${this.reopen}>重新打开调查并使旧确认失效</button>`:nothing}
     </app-card><app-dialog .open=${this.confirm} title="确认执行当前批准版本" @app-dialog-close=${()=>this.confirm=false}><p>${resourceLabel(this.plan.content.target)} · ${this.plan.content.parameters.unit} · v${this.plan.version}</p><p>${this.plan.content.impact}</p>${approvalConditions(this.plan)}<p class="notice warn">${this.plan.content.rollback.description}</p><div slot="footer"><button class="btn" @click=${()=>this.confirm=false}>取消</button><button class="btn-primary" ?disabled=${this.blocked||x.locked} @click=${this.execute}>确认执行一次</button></div></app-dialog>`;
   }

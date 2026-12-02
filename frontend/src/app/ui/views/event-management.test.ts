@@ -414,6 +414,7 @@ describe('current-page event filter counts', () => {
       const path = String(url);
       if (!path.includes('/alerts/events?')) return Response.json({});
       listRequests.push(path);
+      if (path.includes('severity=warning') && path.includes('keyword=')) return Response.json({ items: [], total: 0 });
       const items = path.includes('offset=50') ? secondPage : firstPage;
       return Response.json({ items, total: 51 });
     });
@@ -424,7 +425,7 @@ describe('current-page event filter counts', () => {
     const summary = () => root.querySelector('.event-list-info[role="status"]')?.textContent?.replace(/\s+/g, ' ').trim();
     await vi.waitFor(() => expect(summary()).toBe('本页命中 50 条 · 当前状态可见事件共 51 条'));
 
-    const search = root.querySelector<HTMLInputElement>('[aria-label="搜索本页事件"]')!;
+    const search = root.querySelector<HTMLInputElement>('[aria-label="搜索全部可见事件"]')!;
     search.value = '磁盘';
     search.dispatchEvent(new Event('input'));
     await page.updateComplete;
@@ -435,14 +436,14 @@ describe('current-page event filter counts', () => {
     await vi.waitFor(() => expect(summary()).toBe('本页命中 1 条 · 当前状态可见事件共 51 条'));
     expect(root.querySelectorAll('.event-item')).toHaveLength(1);
 
-    const severity = root.querySelector<HTMLSelectElement>('[aria-label="本页严重度"]')!;
+    const severity = root.querySelector<HTMLSelectElement>('[aria-label="严重度筛选"]')!;
     severity.value = 'warning';
     severity.dispatchEvent(new Event('change'));
-    await page.updateComplete;
-    expect(summary()).toBe('本页命中 0 条 · 当前状态可见事件共 51 条');
+    await vi.waitFor(() => expect(summary()).toBe('本页命中 0 条 · 当前状态可见事件共 0 条'));
     expect(listRequests).toEqual([
       '/api/alerts/events?limit=50&offset=0&status=open,investigating,handled',
-      '/api/alerts/events?limit=50&offset=50&status=open,investigating,handled',
+      '/api/alerts/events?limit=50&offset=50&keyword=%E7%A3%81%E7%9B%98&status=open,investigating,handled',
+      '/api/alerts/events?limit=50&offset=0&severity=warning&keyword=%E7%A3%81%E7%9B%98&status=open,investigating,handled',
     ]);
   });
 });

@@ -406,10 +406,11 @@ interface ExecutionState {
   allocationRunId?: string;
   usage: BudgetUsage;
   usageUnknown: boolean;
+  providerAttempts?: number;
   provider: { id: string; inputHash: string; messageId: string | null; sourceRequestId?: string; status: 'sent' | 'received'; purpose?:'summary'; sourceHash?:string; response?: LLMResponse } | null;
   lastSummaryReceipt?: unknown;
   lastProviderReceipt?: unknown;
-  provenance?: { modelVersion: string; promptVersion: string; providerId?: number; routeVersion?: string; inputHash?: string };
+  provenance?: { modelVersion: string; promptVersion: string; toolVersions?: Record<string, string>; providerId?: number; routeVersion?: string; inputHash?: string };
   runtimeContext?: import('./runtime-configuration.js').InvestigationRuntimeContext;
   /** Effective Profile limits frozen at the first execution of this Run. */
   profileBudget?: Readonly<InvestigationProfile['budget']>;
@@ -1041,6 +1042,7 @@ export class InvestigationExecutor {
           receipt = await readReceipt(c);
           if (s.provider) throw new Error('INVESTIGATION_PROVIDER_UNKNOWN');
           if (s.provenance && !s.provenance.inputHash) s.provenance.inputHash = hash(input);
+          s.providerAttempts = (s.providerAttempts ?? 0) + 1;
           s.provider = { ...(identity ? {purpose:'summary' as const, sourceHash:identity.sourceHash}:{}), id, inputHash: hash(input), ...(identity ? {} : {sourceRequestId: modelSourceRequestId}), messageId: identity ? null : modelMessageId ?? null, status: 'sent' };
         });
         // The entire execution allocation stays sent through all subsequent
@@ -1083,6 +1085,7 @@ export class InvestigationExecutor {
             const result = decode(rows[0].result_json), next: ExecutionState = result.investigationExecution;
             if (next.provider?.id !== id || next.fencingToken !== context.fencingToken) throw new Error('INVESTIGATION_PROVIDER_UNKNOWN');
             next.provider = null;
+            next.providerAttempts = Math.max(0, (next.providerAttempts ?? 1) - 1);
             await c.query('UPDATE agent_runs SET result_json=? WHERE id=?', [JSON.stringify(result), run.id]);
             state = next;
           });
@@ -1213,6 +1216,10 @@ export class InvestigationExecutor {
               await update(async (s, c) => {
                 if (name === 'search_case_references') await this.cases.retain(c, investigationId, result);
                 s.tools[toolId] = { name, inputHash: hash(args), status: 'returned', result };
+                if (s.provenance) {
+                  s.provenance.toolVersions ??= {};
+                  s.provenance.toolVersions[name] = 'builtin:1.0.0';
+                }
               });
               return contextToolResult(result, toolId);
             } catch (error) {
@@ -1255,6 +1262,33 @@ export class InvestigationExecutor {
         modelMessageId = ctx.messageId;
         modelSourceRequestId = ctx.sourceRequestId;
       };
+      const crossRunResumeCheckpoint = (() => {
+        if (checkpoint) return checkpoint;
+        const priorSummary = access.checkpoint?.context_summary_v1 as any;
+        if (!priorSummary || typeof priorSummary !== 'object') return undefined;
+        try {
+          const sourceEnd = Number(priorSummary.sourceEnd);
+          const sourceHash = priorSummary.sourceHash;
+          const originalSourceIds = priorSummary.originalSourceIds;
+          if (!Number.isSafeInteger(sourceEnd) || sourceEnd <= 0 || typeof sourceHash !== 'string') return undefined;
+          const prefix = initialMessages.slice(0, sourceEnd);
+          if (prefix.length !== sourceEnd) return undefined;
+          const prefixIds = prefix.flatMap((m) => (m.id ? [m.id] : []));
+          if (Array.isArray(originalSourceIds) && JSON.stringify(prefixIds) !== JSON.stringify(originalSourceIds)) {
+            return undefined;
+          }
+          // Preserve durable summary across follow-up turns when immutable history prefix matches (ignoring UI messageParts).
+          const prefixHash = createHash('sha256')
+            .update(JSON.stringify(prefix.map(({ messageParts: _parts, ...fact }) => fact)))
+            .digest('hex');
+          if (prefixHash !== sourceHash) {
+            return undefined;
+          }
+          return { context_summary_v1: priorSummary };
+        } catch {
+          return undefined;
+        }
+      })();
       const result = await new AgentRunner(provider).run({
         runtimeRunId: run.id,
         initialMessages,
@@ -1282,7 +1316,7 @@ export class InvestigationExecutor {
         signal: control.signal,
         sessionKey: access.sessionId,
         idempotencyKey: `investigation:${requestId}`,
-        resumeCheckpoint: checkpoint,
+        resumeCheckpoint: crossRunResumeCheckpoint,
         recoveryLimits: { total: 0, empty: 0, continuation: 0, stream: 0, repetition: 0, context: 0 },
         // System uses deterministic history references; do not attempt an
         // unbudgeted summary at the soft watermark. The hard context cap stays.

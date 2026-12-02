@@ -5,6 +5,7 @@ import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
 import "./app-card.js";
 import "./app-empty-state.js";
 import "./template-event-evidence.js";
+import { eventDetailUrl } from "../controllers/event-investigation-api.js";
 import { readResourceContext } from "./resource-scope-context.js";
 const MAX_EVENT_WINDOW_MS = 31 * 86400000;
 @customElement("resource-event-context")
@@ -160,6 +161,9 @@ export class ResourceEventContext extends LitElement {
                                 <p>
                                   发生于 ${e.created_at} · ${e.resolved_at || "尚未恢复"} ·
                                   ${e.description || "未提供说明"}
+                                </p>
+                                <p>
+                                  <a class="btn" href=${eventDetailUrl(Number(e.id), `${location.pathname}${location.search}`)}>查看事件详情 ↗</a>
                                 </p>
                                 ${v.history.events.some((h: any) => h.event_id === e.id) ? html`<template-event-evidence .eventId=${e.id}></template-event-evidence>` : html`<p>此记录未关联模板规则快照；不使用当前规则回填。</p>`}
                               </details>`,

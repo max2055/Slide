@@ -70,13 +70,45 @@ describe('list_active_alerts boundary scenarios', () => {
       success: true, data: { total: 1, alerts: [{ id: 10 }] },
     });
     expect(alertService.getAlerts).toHaveBeenCalledWith({ allowed_instance_ids: [10], instance_only: true,
-      level: undefined, limit: 1, strict: true });
+      active_only: true, level: undefined, limit: 1, strict: true });
+  });
+
+  it('excludes resolved and closed alerts from active totals and reports them separately', async () => {
+    alertService.getAlerts.mockResolvedValue({
+      items: [
+        { id: 1, instance_id: 10, severity: 'warning', status: 'open', created_at: '2026-09-08T10:00:00Z' },
+        { id: 2, instance_id: 10, severity: 'critical', status: 'resolved', created_at: '2026-09-08T09:00:00Z' },
+        { id: 3, instance_id: 10, severity: 'warning', status: 'closed', created_at: '2026-09-08T08:00:00Z' },
+      ],
+      total: 3,
+    });
+    const scoped = { ...actor, roles: ['viewer'], permissions: ['alert:view'], instanceScopes: { 10: 'read-only' } };
+    const res = await listActiveAlertsTool.handler({}, { actor: scoped });
+    expect(res).toMatchObject({
+      success: true,
+      data: { total: 1, excluded_inactive_count: 2, alerts: [{ id: 1, status: 'open' }] },
+    });
+    expect(res.summary).toContain('找到 1 条活跃告警');
+    expect(res.summary).toContain('已排除 2 条已解决或已关闭记录');
   });
 
   it('pushes an empty scope for a disjoint task boundary', async () => {
     await listActiveAlertsTool.handler({}, { actor: { ...actor, roles: ['viewer'], permissions: ['alert:view'],
       instanceScopes: { 10: 'read-only' }, resourceBoundary: { instanceIds: [20] } } });
     expect(alertService.getAlerts).toHaveBeenCalledWith(expect.objectContaining({ allowed_instance_ids: [] }));
+  });
+
+  it('preserves true active total when limit truncates the returned page', async () => {
+    alertService.getAlerts.mockResolvedValue({
+      items: [{ id: 1, instance_id: 10, severity: 'warning', status: 'open', created_at: '2026-09-08T10:00:00Z' }],
+      total: 2,
+    });
+    const res = await listActiveAlertsTool.handler({ limit: 1 }, { actor });
+    expect(res).toMatchObject({
+      success: true,
+      data: { total: 2, alerts: [{ id: 1, status: 'open' }] },
+    });
+    expect(res.summary).toContain('找到 2 条活跃告警（当前返回 1 条）');
   });
 
   it('leaves global admins unrestricted unless a task boundary is present', async () => {

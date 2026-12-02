@@ -80,3 +80,59 @@ it('reads only the allowed servers in an all-target report and refuses an explic
   await expect(service.generateReport([71], scoped)).rejects.toMatchObject({ code: 'POLICY_FORBIDDEN', status: 403 });
   expect(getServer).not.toHaveBeenCalled();
 });
+
+it('reads linux.filesystem.used_ratio and refuses to report healthy when disk mount metrics are missing', async () => {
+  const now = new Date('2026-11-30T12:00:00.000Z');
+  vi.spyOn(dbConnection, 'getPool').mockReturnValue({} as NonNullable<ReturnType<typeof dbConnection.getPool>>);
+  vi.spyOn(serverDatabaseService, 'getAllServers').mockResolvedValue([
+    { id: 1, host: 'with-disk.invalid', status: 'online', last_check_at: now.toISOString() } as unknown as ServerRow,
+    { id: 2, host: 'no-disk.invalid', status: 'online', last_check_at: now.toISOString() } as unknown as ServerRow,
+  ]);
+  vi.spyOn(metricRead, 'resourceMetricRead').mockImplementation(async (_actor, ref) => {
+    const baseMetrics = [
+      { metric_id: 'linux.cpu.user_system_percent', dimensions: {}, value: { value: 12 }, quality: { status: 'good' }, freshness: 'fresh', recorded_at: now.toISOString() },
+      { metric_id: 'linux.memory.used_percent', dimensions: {}, value: { value: 30 }, quality: { status: 'good' }, freshness: 'fresh', recorded_at: now.toISOString() },
+    ];
+    if (ref.id === 1) {
+      baseMetrics.push({ metric_id: 'linux.filesystem.used_ratio', dimensions: { mount: '/' }, value: { value: 0.4 }, quality: { status: 'good' }, freshness: 'fresh', recorded_at: now.toISOString() });
+    }
+    return { metrics: baseMetrics, semantic_metrics: undefined } as unknown as Awaited<ReturnType<typeof metricRead.resourceMetricRead>>;
+  });
+
+  const service = new ServerReportService(() => now);
+  const report = await service.generateReport();
+  const withDisk = report.servers.find((s) => s.host === 'with-disk.invalid')!;
+  const noDisk = report.servers.find((s) => s.host === 'no-disk.invalid')!;
+
+  expect(withDisk.metrics_summary.disk_usage_pct).toBe(40);
+  expect(withDisk.health_status).toBe('healthy');
+
+  expect(noDisk.metrics_summary.disk_usage_pct).toBeNull();
+  expect(noDisk.health_status).toBe('warning');
+});
+
+it('scores multi-mount disk by worst mount usage so a 99% full mount marks host critical', async () => {
+  const now = new Date('2026-11-30T12:00:00.000Z');
+  vi.spyOn(dbConnection, 'getPool').mockReturnValue({} as NonNullable<ReturnType<typeof dbConnection.getPool>>);
+  vi.spyOn(serverDatabaseService, 'getAllServers').mockResolvedValue([
+    { id: 3, host: 'full-mount.invalid', status: 'online', last_check_at: now.toISOString() } as unknown as ServerRow,
+  ]);
+  vi.spyOn(metricRead, 'resourceMetricRead').mockResolvedValue({
+    metrics: [
+      { metric_id: 'linux.cpu.user_system_percent', dimensions: {}, value: { value: 5 }, quality: { status: 'good' }, freshness: 'fresh', recorded_at: now.toISOString() },
+      { metric_id: 'linux.memory.used_percent', dimensions: {}, value: { value: 10 }, quality: { status: 'good' }, freshness: 'fresh', recorded_at: now.toISOString() },
+      { metric_id: 'linux.filesystem.used_ratio', dimensions: { mount: '/boot' }, value: { value: 0.01 }, quality: { status: 'good' }, freshness: 'fresh', recorded_at: now.toISOString() },
+      { metric_id: 'linux.filesystem.used_ratio', dimensions: { mount: '/data' }, value: { value: 0.99 }, quality: { status: 'good' }, freshness: 'fresh', recorded_at: now.toISOString() },
+    ],
+    semantic_metrics: undefined,
+  } as unknown as Awaited<ReturnType<typeof metricRead.resourceMetricRead>>);
+
+  const service = new ServerReportService(() => now);
+  const report = await service.generateReport();
+  const host = report.servers[0]!;
+  expect(host.disk_score).toBe(20);
+  expect(host.metrics_summary.disk_usage_pct).toBe(99);
+  expect(host.health_status).toBe('critical');
+  expect(report.healthy_count).toBe(0);
+  expect(report.critical_count).toBe(1);
+});

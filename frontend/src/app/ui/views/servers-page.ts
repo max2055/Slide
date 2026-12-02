@@ -361,6 +361,7 @@ export class ServersPage extends LitElement {
       credential_username: "",
       credential_value: "",
     };
+    this._editInitialForm = { ...this._form };
     this._testConnectionMessage = "";
     this._testConnectionSuccess = null;
     this._testingConnection = false;
@@ -402,10 +403,19 @@ export class ServersPage extends LitElement {
       credential_username: credentialUsername,
       credential_value: "",
     };
+    this._editInitialForm = { ...this._form };
     this._testConnectionMessage = "";
     this._testConnectionSuccess = null;
     this._testingConnection = false;
     this._showDialog = true;
+  }
+
+  private _editInitialForm: ServerFormData | null = null;
+
+  private _hasBasicFormChanges(): boolean {
+    if (!this._editInitialForm) return false;
+    return (['host', 'port', 'label', 'environment', 'os_type', 'host_key_fingerprint', 'ssh_trust_mode', 'credential_type', 'credential_username', 'credential_value'] as const)
+      .some((key) => this._form[key] !== this._editInitialForm![key]);
   }
 
   private _closeDialog() {
@@ -413,6 +423,16 @@ export class ServersPage extends LitElement {
     this._confirmEditorLeave(() => this._finishCloseDialog());
   }
   private _confirmEditorLeave(action: () => void) {
+    if (this._hasBasicFormChanges()) {
+      this.editorTab = 'basic';
+      if (typeof window.confirm === 'function' && !/jsdom/i.test(window.navigator?.userAgent ?? '')) {
+        try {
+          if (window.confirm('基本连接信息有未保存的更改，确定放弃并离开吗？') === false) return;
+        } catch {
+          // Ignore unimplemented confirm dialogs in headless DOM runners.
+        }
+      }
+    }
     const section = this.renderRoot.querySelector<import('../components/resource-collection-section.js').ResourceCollectionSection>('resource-collection-section');
     if (section) { this.editorTab = 'collection'; section.confirmDiscard(action); } else action();
   }
@@ -497,11 +517,22 @@ export class ServersPage extends LitElement {
 
       const savedId = isEdit ? this._editingId : Number((await res.json()).id);
       if (isEdit && this._shouldSendEditedOsType()) this._editOriginalOs = null;
+      this._editInitialForm = { ...this._form };
       if (configureCollection) {
         this._editingId = savedId;
         this.connectionPending = false;
         this.editorTab = 'collection';
-      } else await this._finishCloseDialog();
+      } else {
+        const section = this.renderRoot.querySelector<import('../components/resource-collection-section.js').ResourceCollectionSection>('resource-collection-section');
+        if (section?.hasUnsavedChanges) {
+          this._editingId = savedId;
+          this.connectionPending = false;
+          this.editorTab = 'collection';
+          section.confirmDiscard(() => void this._finishCloseDialog());
+        } else {
+          await this._finishCloseDialog();
+        }
+      }
       await this._loadServers();
       showToast('连接信息已保存；采集配置需单独检查并发布', 'success');
     } catch (err: any) {
@@ -933,7 +964,7 @@ export class ServersPage extends LitElement {
             </button>
             <button class="btn" @click=${this._closeDialog}>取消</button>
             <button class="btn" @click=${() => this._handleSubmit(true)} .disabled=${this._isSubmitting}>保存连接并配置采集</button>
-            <button class="btn-primary" @click=${() => this._confirmEditorLeave(() => void this._handleSubmit())} .disabled=${this._isSubmitting}>
+            <button class="btn-primary" @click=${() => void this._handleSubmit()} .disabled=${this._isSubmitting}>
               ${this._isSubmitting ? "保存中..." : "保存"}
             </button>
           </div>

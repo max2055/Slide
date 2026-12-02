@@ -5155,11 +5155,20 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     try {
       const { id } = request.params as any;
       if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
+      const rawKey = request.headers['idempotency-key'];
+      let idempotencyKey: string | undefined;
+      if (rawKey !== undefined) {
+        if (typeof rawKey !== 'string' || !rawKey.trim() || rawKey.length > 255) {
+          return reply.code(400).send({ error: 'INVALID_IDEMPOTENCY_KEY' });
+        }
+        idempotencyKey = rawKey.trim();
+      }
       const check = strictBody(request.body as Record<string, unknown>,
           ['note'], 'POST /api/alerts/events/:id/note');
         if (check.error) return reply.code(400).send(check.error);
         const { note } = check.body as { note: string };
-      const result = await alertEventService.addHandlerNote(Number(id), note, (request as any).user.userId);
+      const result = await alertEventService.addHandlerNote(Number(id), note, (request as any).user.userId, idempotencyKey);
+      if (!result.success && result.conflict) return reply.code(409).send(result);
       return reply.send(result);
     } catch (error: any) {
       return reply.code(500).send({ error: error.message });

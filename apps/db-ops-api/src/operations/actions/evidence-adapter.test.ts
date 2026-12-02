@@ -4,6 +4,10 @@ import { createHash } from 'node:crypto';
 import {
   ActionEvidenceAdapter,
   evaluateActionEffect,
+  extractActionCheckPath,
+  extractActionCheckPathAndQuery,
+  isQualifiedActionCheckEndpoint,
+  normalizeActionCheckEndpoint,
   type VerificationDefinition,
   type HealthSample,
 } from './evidence-adapter.js';
@@ -131,5 +135,80 @@ describe('B13 deterministic effects (synthetic)', () => {
     });
     expect((await adapter.sample(new Date().toISOString())).sample).toBeNull();
     expect(reads).toBe(1);
+  });
+  it('separates collector endpoint from sample check identity and enforces derived check on subsequent samples', async () => {
+    const at = new Date(10_000).toISOString();
+    const adapter = new ActionEvidenceAdapter(definition, {
+      history: async () => [],
+      sample: async () => ({ ...health(at), endpoint: '/health/api' }),
+    });
+    expect(adapter.verifiedCheck).toBeNull();
+    expect((await adapter.sample(at, { endpoint: '/health/api' })).sample?.endpoint).toBe('/health/api');
+    const mismatched = new ActionEvidenceAdapter(definition, {
+      history: async () => [],
+      sample: async () => ({ ...health(at), endpoint: '/health/worker' }),
+    });
+    expect((await mismatched.sample(at, { endpoint: '/health/api' })).sample).toBeNull();
+    const omittedSample = new ActionEvidenceAdapter(definition, {
+      history: async () => [],
+      sample: async () => health(at),
+    });
+    expect((await omittedSample.sample(at, { endpoint: '/health/api' })).sample).toBeNull();
+    expect(
+      () => new ActionEvidenceAdapter({ ...definition, endpoint: '/health/api' }, {
+        endpoint: '/health/worker',
+        history: async () => [],
+        sample: async () => null,
+      }),
+    ).toThrow('OPERATIONS_PRECONDITION_FAILED');
+  });
+  it('R14-2: normalizes full URLs preserving distinct ports/hosts/schemes and rejects mismatched port samples', async () => {
+    expect(normalizeActionCheckEndpoint('http://127.0.0.1:18081/health/api/')).toBe('http://127.0.0.1:18081/health/api');
+    expect(normalizeActionCheckEndpoint('http://127.0.0.1:18082/health/api')).toBe('http://127.0.0.1:18082/health/api');
+    expect(normalizeActionCheckEndpoint('http://127.0.0.1:18081/health/api')).not.toBe(
+      normalizeActionCheckEndpoint('http://127.0.0.1:18082/health/api'),
+    );
+    expect(extractActionCheckPath('http://127.0.0.1:18081/health/api/')).toBe('/health/api');
+    expect(extractActionCheckPath(':18082/health/api/')).toBe('/health/api');
+
+    const at = new Date(10_000).toISOString();
+    const portAAdapter = new ActionEvidenceAdapter(
+      { ...definition, endpoint: 'http://127.0.0.1:18081/health/api' },
+      {
+        history: async () => [],
+        sample: async () => ({ ...health(at), endpoint: 'http://127.0.0.1:18082/health/api' }),
+      },
+    );
+    expect((await portAAdapter.sample(at)).sample).toBeNull();
+    const matched = portAAdapter.checked({ ...health(at), endpoint: 'http://127.0.0.1:18081/health/api/' }, at);
+    expect(matched).not.toBeNull();
+    expect(normalizeActionCheckEndpoint(matched!.endpoint!)).toBe('http://127.0.0.1:18081/health/api');
+  });
+  it('R15-2: reconciles qualified and matching relative endpoint across verifier sources while rejecting conflicting paths or ports', () => {
+    expect(isQualifiedActionCheckEndpoint('http://127.0.0.1:18081/health/api')).toBe(true);
+    expect(isQualifiedActionCheckEndpoint(':18081/health/api')).toBe(true);
+    expect(isQualifiedActionCheckEndpoint('/health/api')).toBe(false);
+    expect(extractActionCheckPathAndQuery('http://127.0.0.1:18081/health/api/?live=1')).toBe('/health/api?live=1');
+    expect(extractActionCheckPathAndQuery(':18081/health/api/')).toBe('/health/api');
+
+    const reconciled = new ActionEvidenceAdapter(
+      { ...definition, endpoint: 'http://127.0.0.1:18081/health/api' },
+      { endpoint: '/health/api/', history: async () => [], sample: async () => null },
+    );
+    expect(reconciled.verifiedCheck).toEqual({ endpoint: 'http://127.0.0.1:18081/health/api' });
+
+    expect(
+      () => new ActionEvidenceAdapter(
+        { ...definition, endpoint: 'http://127.0.0.1:18081/health/api' },
+        { endpoint: '/health/worker', history: async () => [], sample: async () => null },
+      ),
+    ).toThrow('OPERATIONS_PRECONDITION_FAILED');
+
+    expect(
+      () => new ActionEvidenceAdapter(
+        { ...definition, endpoint: 'http://127.0.0.1:18081/health/api' },
+        { endpoint: 'http://127.0.0.1:18082/health/api', history: async () => [], sample: async () => null },
+      ),
+    ).toThrow('OPERATIONS_PRECONDITION_FAILED');
   });
 });

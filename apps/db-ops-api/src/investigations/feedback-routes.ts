@@ -26,7 +26,9 @@ export async function registerInvestigationFeedbackRoutes(app: FastifyInstance, 
           if (typeof key !== 'string') throw invalidObservation();
           return await store.add(actor, id, key, request.body);
         } catch (error) {
-          if (error instanceof InvestigationStoreError) return reply.code(error.statusCode).send({ error: error.code });
+          if (error instanceof InvestigationStoreError) {
+            return reply.code(error.statusCode).send({ error: error.code, ...(error.detail ? { detail: error.detail } : {}) });
+          }
           request.log.error({ code: 'INVESTIGATION_QUEUE_UNAVAILABLE', requestId: request.id }, 'Investigation feedback unavailable');
           return reply.code(503).send({ error: 'INVESTIGATION_QUEUE_UNAVAILABLE' });
         }

@@ -6,7 +6,7 @@ import { openWorkbenchRecord, returnToWorkbench } from '../workbench-position.ts
 import { workspaceReturnTo } from '../workbench-routing.ts';
 import { html, nothing, type TemplateResult } from 'lit';
 import { investigationSubject, recordExcerpt } from './record-summary.ts';
-import { investigationMessages, type InvestigationsController } from '../controllers/investigations.ts';
+import { investigationMessages, resultEvidenceIdsOf, type InvestigationsController } from '../controllers/investigations.ts';
 import { messagePartsRenderRows, messagePartsToolOutputs } from '../chat/message-normalizer.ts';
 import { renderMessageGroup } from '../chat/grouped-render.ts';
 import { displayTime } from './diagnosis-presentation.ts';
@@ -27,10 +27,65 @@ export const executionLabels: Record<string, string> = {
 export const lifecycleLabels = { open: '进行中', waiting: '待处理', closed: '已关闭', archived: '已归档' };
 const stopLabels: Record<string, string> = {
   INVESTIGATION_TOOL_WINDOW_LIMIT: '时间范围超出工具上限，已保留部分结果。',
+  INVESTIGATION_PROVIDER_UNKNOWN: '模型请求回执未知；已停止且不会自动重放。',
+  CONTEXT_UNRECOVERABLE: '执行前上下文预算校验未通过（模型请求未发送，本次未消耗额度）。',
   MAX_TOOL_CALLS: '已达到工具调用上限。', MAX_MODEL_STEPS: '已达到分析步骤上限。',
   RUN_DEADLINE: '已达到单次分析时限。', RECOVERY_LIMIT: '已达到重试次数上限。',
   CANCELLED_BY_ACTOR: '用户已取消分析。', RUNTIME_RESPONSE_READY: '分析已完成。',
 };
+
+function formatStopReason(
+  result: import('../../../api/generated/public-api.ts').InvestigationResultPage['items'][number] | undefined,
+  reconciliation?: import('../controllers/investigation-api.ts').InvestigationRecord['lastRequestReconciliation'],
+): string {
+  const code = result?.result.execution?.reasonCode;
+  if (!code) return '—';
+  if (code === 'CONTEXT_UNRECOVERABLE') {
+    const summaryText = result?.result.summary ?? '';
+    const usageStatus = result?.result.provenance?.usageStatus;
+    const dispatchStatus = result?.result.execution?.dispatchStatus;
+    const recMatches = Boolean(reconciliation && reconciliation.runId === result?.runId);
+    const recUnknown = recMatches && (reconciliation!.usageStatus === 'partial'
+      || reconciliation!.resolution === 'outcome_unknown'
+      || Boolean(reconciliation!.pendingOperationId));
+    const recPositiveTokens = recMatches && Boolean(reconciliation!.knownUsage
+      && (reconciliation!.knownUsage.inputTokens + reconciliation!.knownUsage.outputTokens) > 0);
+    const hasUnknownUsage = recUnknown || usageStatus === 'partial'
+      || summaryText.includes('存在未确认回执或未知用量')
+      || summaryText.includes('存在未确认的模型回执或未知用量');
+    if (hasUnknownUsage) {
+      if (dispatchStatus === 'dispatched' || summaryText.includes('此前已发送模型请求')) {
+        return '后续上下文预算校验未通过（此前已发送模型请求，但存在未确认回执或未知用量，请先核对账本）。';
+      }
+      return '上下文预算校验未通过（存在未确认的模型回执或未知用量，请先核对账本）。';
+    }
+    if (dispatchStatus === 'dispatched' || recPositiveTokens
+      || summaryText.includes('此前已发生的模型调用与用量已按实结算')
+      || summaryText.includes('后续上下文预算校验未通过')) {
+      return '后续上下文预算校验未通过（此前已发生的模型调用与用量已按实结算）。';
+    }
+    if (dispatchStatus === 'not_sent') {
+      return '执行前上下文预算校验未通过（模型请求未发送，本次未消耗额度）。';
+    }
+    if (summaryText.includes('历史记录缺少执行与用量明细') || usageStatus === 'unavailable') {
+      return '上下文预算校验未通过（缺少执行与用量明细，无法确认是否已发送请求）。';
+    }
+    return '上下文预算校验未通过（历史结果未记录发送状态，无法确认是否已发送请求）。';
+  }
+  return stopLabels[code] ?? code;
+}
+
+function messageTimestampMs(message: Record<string, unknown>, fallbackIso?: string): number {
+  const parts = message.messageParts as { createdAt?: string; legacy?: { timestamp?: unknown; createdAt?: unknown } } | undefined;
+  for (const candidate of [message.timestamp, message.createdAt, parts?.createdAt, parts?.legacy?.timestamp, parts?.legacy?.createdAt, fallbackIso]) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) return candidate;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      const parsed = Date.parse(candidate);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return 0;
+}
 const problemLabels = { unconfirmed: '未确认', in_progress: '处理中', resolved: '已恢复', not_applicable: '不适用' };
 const verificationLabels: Record<string, { label: string; variant: 'ok' | 'info' | 'warn' | 'muted' }> = {
   unverified: { label: '根因待验证', variant: 'warn' },
@@ -89,7 +144,9 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
     : latestResult;
   const requestedVersionMissing = requestedResultVersion !== null && !result && !controller.detailLoading;
   const isHistorical = Boolean(result && latestResult && result.version !== latestResult.version);
-  const returnTo = workspaceReturnTo(new URL(location.href).searchParams.get('returnTo')) || '/workbench?workspaceTab=investigations';
+  const returnTo = workspaceReturnTo(new URL(location.href).searchParams.get('returnTo'))
+    || workspaceReturnTo(detail.context?.entry?.returnTo)
+    || '/workbench?workspaceTab=investigations';
   const latestVersionHref = (() => {
     if (!isHistorical && !requestedVersionMissing) return null;
     if (!latestResult) return null;
@@ -181,8 +238,11 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   };
 
   // Progress steps: keep investigation lifecycle, problem recovery status, and retest receipt distinct.
+  const analysisRejected = Boolean(result && (result.result.execution?.reasonCode === 'INVESTIGATION_ANALYSIS_REJECTED'
+    || result.result.summary?.startsWith('模型最终输出未通过')));
   const step1Done = evidenceList.length > 0 || Boolean(result);
-  const step2Done = Boolean(result);
+  const step2Done = Boolean(result && !analysisRejected
+    && ((result.result.claims ?? []).length > 0 || result.result.execution?.state === 'completed'));
   const step3Active = step2Done && !lifecycleEnded && !recoveryVerified;
   const step4Done = recoveryVerified;
   const step4Label = recoveryVerified
@@ -201,13 +261,22 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
       ? (recoveryVerified ? '已归档（已验证恢复）' : '已归档（未验证恢复）')
     : detail.lifecycle === 'closed'
       ? (recoveryVerified ? '已验证恢复并关闭' : '已关闭（未验证恢复）')
+    : execution === 'unknown' ? '回执未知 · 待对账'
+    : !result && !detail.legacyAnalysis ? '待开始分析'
     : recoveryVerified ? '已验证恢复（待关闭）'
     : gap ? '需先补齐缺口'
     : '可进入处置';
   const nextTagWarn = !active && (
-    (lifecycleEnded && !recoveryVerified)
+    execution === 'unknown'
+    || (lifecycleEnded && !recoveryVerified)
     || (!lifecycleEnded && !recoveryVerified && Boolean(gap))
   );
+  const reconciliation = detail.lastRequestReconciliation;
+  const canViewGovernanceUsage = hasSlidePermission(options.permissions ?? null, 'ai:view')
+    && hasSlidePermission(options.permissions ?? null, 'config:manage');
+  const unknownBlocker = execution === 'unknown' || reconciliation?.resolution === 'outcome_unknown';
+
+  const displayExecution = isHistorical && result?.result.execution ? result.result.execution.state : execution;
 
   return html`
     <!-- Zone 1: Top Context Bar & Decision Hero -->
@@ -218,7 +287,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           <div style="min-width:0;">
             <div class="inv-title-row">
               <h2 class="investigation-detail-title" tabindex="-1">${investigationSubject(detail.title, detail.context?.entry)}</h2>
-              <app-badge variant=${executionBadgeVariant(execution)}>${execution ? executionLabels[execution] ?? '未知' : '未开始'}</app-badge>
+              <app-badge variant=${executionBadgeVariant(displayExecution)}>${displayExecution ? executionLabels[displayExecution] ?? '未知' : '未开始'}</app-badge>
               <app-badge variant="muted">${lifecycleLabels[detail.lifecycle]}</app-badge>
               ${detail.problemStatus !== 'not_applicable' ? html`<app-badge variant=${detail.problemStatus === 'resolved' ? 'ok' : 'warn'}>问题：${problemLabels[detail.problemStatus]}</app-badge>` : nothing}
             </div>
@@ -244,12 +313,14 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             </label>
           ` : nothing}
           ${controller.results.nextBefore ? html`<button class="btn btn-sm" type="button" @click=${() => void controller.loadResults()}>更早版本</button>` : nothing}
-          <button aria-busy=${String(controller.busy)} class="btn btn-refresh" ?disabled=${controller.busy} @click=${() => void controller.select(detail.id)}>刷新</button>
+          <button aria-busy=${String(controller.busy)} class="btn btn-refresh" ?disabled=${controller.busy} @click=${() => void controller.select(detail.id, requestedResultVersion)}>刷新</button>
           ${!active && !result && !detail.legacyAnalysis && !lifecycleEnded ? html`<button class="btn-primary btn-sm"
             ?disabled=${controller.busy || controller.operationForbidden || controller.acceptanceUnknown || controller.continuationUnavailable || !controller.online}
             @click=${() => void controller.continue(detail.goal)}>开始分析</button>` : nothing}
           ${active ? html`<button class="btn btn-sm" ?disabled=${controller.busy || controller.operationForbidden || controller.cancelRequested || !controller.online}
             @click=${() => void controller.cancel()}>${controller.cancelRequested ? '取消中…' : '取消分析'}</button>` : nothing}
+          ${lifecycleEnded && !active && !controller.operationForbidden && controller.online ? html`<button class="btn btn-sm" type="button" ?disabled=${controller.busy}
+            @click=${() => void controller.reopen()}>重新打开调查</button>` : nothing}
           ${!active && (result || detail.legacyAnalysis) && canViewActions ? html`<a class="btn-primary btn-sm" href=${actionsHref}>创建行动计划</a>` : nothing}
         </div>
       </div>
@@ -260,6 +331,22 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           ${options.onSelectResultVersion
             ? html`<button type="button" class="inv-banner-link" @click=${() => options.onSelectResultVersion?.(latestResult.version)}>切换到最新版（V${latestResult.version}）→</button>`
             : latestVersionHref ? html`<a class="inv-banner-link" href=${latestVersionHref}>切换到最新版</a>` : nothing}
+        </div>
+      ` : nothing}
+
+      ${unknownBlocker || (reconciliation && reconciliation.usageStatus !== 'available') ? html`
+        <div class="inv-banner inv-banner--warn" role="status">
+          <span>
+            ${unknownBlocker
+              ? '上一次模型请求回执状态未知，系统已锁定继续提交（不会自动重放以免重复扣费）。'
+              : '最近一次请求的用量回执处于部分/未完全确认状态。'}
+            ${reconciliation ? html` requestId: <code>${reconciliation.requestId}</code>` : nothing}
+            ${reconciliation?.pendingOperationId ? html` · 待决操作: <code>${reconciliation.pendingOperationId}</code>` : nothing}
+            ${reconciliation?.knownUsage ? html` · 已知小计（输入 ${reconciliation.knownUsage.inputTokens} / 输出 ${reconciliation.knownUsage.outputTokens}）` : nothing}
+          </span>
+          ${reconciliation && canViewGovernanceUsage
+            ? html`<a class="inv-banner-link" href=${`/settings/ai/usage?requestId=${encodeURIComponent(reconciliation.requestId)}`}>前往用量对账 →</a>`
+            : nothing}
         </div>
       ` : nothing}
 
@@ -295,11 +382,11 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             <p class="investigation-result-summary">${summaryPreview || '暂无结论摘要'}</p>
             ${summaryPreview !== summary ? html`<details class="investigation-full-result"><summary>展开完整结论</summary><p class="investigation-result-summary">${summary}</p></details>` : nothing}
             <div class="inv-chips">
-              ${factsCount > 0 ? html`<button type="button" class="inv-stat-chip" @click=${() => setTab('evidence')}><span class="inv-dot inv-dot--accent"></span>${factsCount} 条核验事实</button>` : nothing}
+              <button type="button" class="inv-stat-chip" @click=${() => setTab('evidence')}><span class="inv-dot inv-dot--accent"></span>本版引用 ${factsCount} 条事实</button>
               ${gap ? html`<button type="button" class="inv-stat-chip inv-stat-chip--warn" @click=${() => jumpToGap(0)}><span class="inv-dot inv-dot--warn"></span>缺口：${recordExcerpt(gap, 72)}</button>` : nothing}
-              ${evidenceList.length > 0 ? html`<span class="inv-stat-chip inv-stat-chip--muted">${evidenceList.length} 条证据（${availEvidenceCount} 可用 · ${expiredEvidenceCount} 原文已过期）</span>` : nothing}
+              ${evidenceList.length > 0 ? html`<span class="inv-stat-chip inv-stat-chip--muted">调查累计 ${evidenceList.length} 条证据（${availEvidenceCount} 可用 · ${expiredEvidenceCount} 原文已过期）</span>` : nothing}
               ${result.result.execution?.reasonCode && result.result.execution.reasonCode !== 'RUNTIME_RESPONSE_READY'
-                ? html`<app-badge variant="muted">${stopLabels[result.result.execution.reasonCode] ?? result.result.execution.reasonCode}</app-badge>` : nothing}
+                ? html`<app-badge variant="muted">${formatStopReason(result, reconciliation)}</app-badge>` : nothing}
             </div>
           ` : html`
             <p role="status" class="muted" style="margin:4px 0 0;">${active ? '正在收集指标与日志证据…'
@@ -478,7 +565,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
               <investigation-workflow .investigationId=${detail.id} .version=${detail.version} .eventIds=${detail.context?.entry?.sourceEventIds ?? []} .originUntil=${detail.context?.to ?? ''} .active=${active} .readonly=${controller.operationForbidden || !controller.online || controller.acceptanceUnknown || ['closed', 'archived'].includes(detail.lifecycle)} @investigation-workflow-saved=${() => void controller.refreshAfterWorkflow()}></investigation-workflow>
             </div>
             <div class="inv-tab-stack">
-              <investigation-handoff .detail=${detail} .result=${result}></investigation-handoff>
+              <investigation-handoff .detail=${detail} .result=${result} .results=${controller.results.items} .historyMessages=${messages}></investigation-handoff>
               <investigation-operation-context .investigationId=${detail.id} .resultVersion=${result?.version ?? 0} .resources=${detail.resources}></investigation-operation-context>
             </div>
           </div>
@@ -499,13 +586,15 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
                   <div class="inv-continue-actions">
                     <button class="btn-primary btn-sm" ?disabled=${active || controller.continuationUnavailable || controller.busy || controller.operationForbidden || controller.acceptanceUnknown || !controller.online || !options.draft.trim() || detail.lifecycle === 'archived' || detail.lifecycle === 'closed'}
                       @click=${options.onContinue}>${execution === 'partial' ? '从部分结果继续' : '提交新一轮分析'}</button>
+                    ${unknownBlocker ? html`<span class="muted" role="status">存在未决模型请求回执${reconciliation?.requestId ? ` (${reconciliation.requestId})` : ''}，需先核对账本后才可继续。</span>` : nothing}
                   </div>
                 </div>
               </app-card>
             </div>
             <div class="inv-tab-stack">
-              <investigation-feedback .evidence=${controller.evidence} .investigationId=${detail.id} .resultId=${result?.id ?? ''}
-                .resultVersion=${result?.version ?? 0} .investigationVersion=${detail.version}
+              <investigation-feedback .evidence=${controller.evidence} .resultEvidenceIds=${resultEvidenceIdsOf(result?.result)} .investigationId=${detail.id} .resultId=${result?.id ?? ''}
+                .resultVersion=${result?.version ?? 0} .investigationVersion=${detail.version} .lifecycle=${detail.lifecycle}
+                .onReopen=${() => void controller.reopen()}
                 .activeRequest=${active} .readonly=${controller.operationForbidden || !controller.online}
                 @investigation-feedback-saved=${() => void controller.refreshFacts()}></investigation-feedback>
             </div>
@@ -516,20 +605,37 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
               <div><dt>会话标识</dt><dd>${detail.sessionId}</dd></div>
               ${result ? html`
                 <div><dt>分析标识</dt><dd>${result.runId}</dd></div>
-                <div><dt>停止原因</dt><dd>${result.result.execution?.reasonCode ? (stopLabels[result.result.execution.reasonCode] ?? result.result.execution.reasonCode) : '—'}</dd></div>
+                <div><dt>停止原因</dt><dd>${formatStopReason(result, reconciliation)}</dd></div>
                 <div><dt>模型配置</dt><dd>${result.result.provenance.modelVersion === 'unavailable' ? '—' : result.result.provenance.modelVersion}</dd></div>
                 <div><dt>提示词版本</dt><dd>${result.result.provenance.promptVersion === 'unavailable' ? '—' : result.result.provenance.promptVersion}</dd></div>
                 <div><dt>用量记录</dt><dd>${({ available: '可用', unavailable: '不可用', partial: '部分可用' })[result.result.provenance.usageStatus] ?? '—'}</dd></div>
               ` : nothing}
             </dl>
             ${controller.historyBefore ? html`<div><button class="btn btn-sm" @click=${() => void controller.loadHistory()}>加载更早消息</button></div>` : nothing}
-            <div class="investigation-messages" aria-label="调查消息">
-              ${messages.length ? messages.flatMap((message, i) => (messagePartsRenderRows(message, tools) ?? [{ partId: null, message }]).map(row =>
-                renderMessageGroup({ kind: 'group', role: String(row.message.role ?? 'assistant'), key: row.partId ?? message.id ?? String(i),
-                  messages: [{ message: row.message, key: row.partId ?? message.id }], timestamp: 0, isStreaming: false },
-                { showReasoning: false, showToolCalls: true, autoExpandToolCalls: false, assistantAttachmentAuthToken: apiClient.getToken() })))
-                : html`<app-empty-state title="暂无过程消息"></app-empty-state>`}
-            </div>
+            ${(() => {
+              const runMatched = Boolean(result?.runId) && messages.some(m => m.runId === result!.runId);
+              const anyRunScoped = messages.some(m => typeof m.runId === 'string' && m.runId.length > 0);
+              const missingScopedRun = Boolean(result?.runId) && !runMatched && anyRunScoped;
+              const filteredMessages = runMatched
+                ? messages.filter(m => m.runId === result!.runId)
+                : missingScopedRun ? [] : messages;
+              const filteredTools = messagePartsToolOutputs(filteredMessages);
+              const scopedNote = result?.runId && runMatched && filteredMessages.length !== messages.length
+                ? html`<p class="muted" style="margin:0;">当前仅展示结果 V${result.version}（Run ${result.runId}）对应的 ${filteredMessages.length} 条执行记录（共 ${messages.length} 条会话历史）。</p>`
+                : nothing;
+              return html`
+                ${scopedNote}
+                ${missingScopedRun ? html`<app-empty-state title=${`尚未加载第 ${result!.version} 版过程消息`} description=${controller.historyBefore ? `已加载的会话消息属于其他执行轮次；点击「加载更早消息」以定位 Run ${result!.runId}。` : `未在已保留的会话历史中找到 Run ${result!.runId} 的执行消息。`}></app-empty-state>` : html`
+                  <div class="investigation-messages" aria-label="调查消息">
+                    ${filteredMessages.length ? filteredMessages.flatMap((message, i) => (messagePartsRenderRows(message, filteredTools) ?? [{ partId: null, message }]).map(row =>
+                      renderMessageGroup({ kind: 'group', role: String(row.message.role ?? 'assistant'), key: row.partId ?? message.id ?? String(i),
+                        messages: [{ message: row.message, key: row.partId ?? message.id }], timestamp: messageTimestampMs(row.message, result?.result.createdAt ?? detail.createdAt), isStreaming: false },
+                      { showReasoning: false, showToolCalls: true, autoExpandToolCalls: false, assistantAttachmentAuthToken: apiClient.getToken() })))
+                      : html`<app-empty-state title="暂无过程消息"></app-empty-state>`}
+                  </div>
+                `}
+              `;
+            })()}
           </div>
         `}
       </div>

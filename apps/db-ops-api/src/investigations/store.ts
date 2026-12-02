@@ -10,9 +10,11 @@ import { OutboxService, type TransactionConnection, type TransactionPool, type O
 type ErrorCode = keyof typeof INVESTIGATION_ERROR_STATUS;
 export class InvestigationStoreError extends Error {
   readonly statusCode: number;
-  constructor(readonly code: ErrorCode, cause?: unknown) {
+  readonly detail?: string;
+  constructor(readonly code: ErrorCode, cause?: unknown, detail?: string) {
     super(code, { cause });
     this.statusCode = INVESTIGATION_ERROR_STATUS[code];
+    if (detail) this.detail = detail;
   }
 }
 export type InvestigationActor = { kind: 'user' | 'service'; id: number };
@@ -378,7 +380,7 @@ export class MysqlInvestigationStore {
       throw error;
     }
     return !(profileId && record.profileId !== profileId || resource && !record.resources.some(ref => ref.type === resource.type && ref.id === resource.id)
-      || query && !`${record.title} ${record.goal}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
+      || query && !`${record.id} ${record.title} ${record.goal}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
   }
 
   async patch(actor: InvestigationActor, id: string, patch: InvestigationPatch): Promise<InvestigationRecord> {
@@ -397,9 +399,35 @@ export class MysqlInvestigationStore {
         throw new InvestigationStoreError('INVESTIGATION_ACTIVE_REQUEST');
       const reopening = ['closed', 'archived'].includes(record.lifecycle)
         && patch.lifecycle !== undefined && ['open', 'waiting'].includes(patch.lifecycle);
-      await connection.execute(`UPDATE investigations SET title = ?, goal = ?, lifecycle = ?, problem_status = ?, version = version + 1 WHERE id = ?`,
-        [patch.title ?? record.title, patch.goal ?? record.goal, patch.lifecycle ?? record.lifecycle,
-          reopening ? 'unconfirmed' : record.problemStatus, id]);
+      const nextLifecycle = patch.lifecycle ?? record.lifecycle;
+      const nextVersion = record.version + 1;
+      await connection.execute(`UPDATE investigations SET title = ?, goal = ?, lifecycle = ?, problem_status = ?, version = ? WHERE id = ?`,
+        [patch.title ?? record.title, patch.goal ?? record.goal, nextLifecycle,
+          reopening ? 'unconfirmed' : record.problemStatus, nextVersion, id]);
+      if (reopening) {
+        const [clock] = await select(connection, 'SELECT CURRENT_TIMESTAMP(3) AS now', []);
+        const reopenedAt = new Date(clock?.now ?? Date.now()).toISOString();
+        await connection.execute('INSERT INTO investigation_stream_heads (investigation_id) VALUES (?) ON DUPLICATE KEY UPDATE sequence = sequence', [id]);
+        const [head] = await select(connection, 'SELECT sequence FROM investigation_stream_heads WHERE investigation_id = ? FOR UPDATE', [id]);
+        const sequence = Number(head?.sequence ?? 0) + 1;
+        const reopenEvent = {
+          schemaVersion: 1,
+          investigationId: id,
+          sequence,
+          type: 'investigation.changed',
+          occurredAt: reopenedAt,
+          payload: {
+            version: nextVersion,
+            lifecycle: nextLifecycle,
+            problemStatus: 'unconfirmed',
+          },
+        };
+        await connection.execute(
+          'INSERT INTO investigation_stream_events (investigation_id, sequence, source_key, event_json, occurred_at) VALUES (?, ?, ?, ?, ?)',
+          [id, sequence, Buffer.from(`reopen:${nextVersion}`), JSON.stringify(reopenEvent), new Date(reopenedAt)],
+        );
+        await connection.execute('UPDATE investigation_stream_heads SET sequence = ? WHERE investigation_id = ?', [sequence, id]);
+      }
       return this.load(connection, id, 'UPDATE');
     });
   }
@@ -491,10 +519,24 @@ export class MysqlInvestigationStore {
     if (row.active_request_id) throw new InvestigationStoreError('INVESTIGATION_ACTIVE_REQUEST');
     if (investigation.version !== input.expectedVersion) throw new InvestigationStoreError('VERSION_CONFLICT');
     if (['closed', 'archived'].includes(investigation.lifecycle)) throw new InvestigationStoreError('INVESTIGATION_OPERATION_FORBIDDEN');
-    const [latestRun] = await select(connection, `SELECT r.state FROM agent_runs r JOIN investigation_requests q
-      ON r.idempotency_key=CONCAT('investigation:',q.id) WHERE q.investigation_id=? ORDER BY q.accepted_version DESC LIMIT 1 FOR UPDATE`, [investigation.id]);
+    const [latestRun] = await select(connection, `SELECT r.state, r.result_json, l.state AS ledger_state
+      FROM investigation_requests q
+      LEFT JOIN agent_runs r ON CAST(r.idempotency_key AS BINARY)=CAST(CONCAT('investigation:',q.id) AS BINARY)
+      LEFT JOIN investigation_budget_ledger l ON l.request_id=q.id
+      WHERE q.investigation_id=? ORDER BY q.accepted_version DESC LIMIT 1 FOR UPDATE`, [investigation.id]);
     if (input.continuationOf) await assertKnownPartial(connection, investigation.id, input.continuationOf);
-    else if (latestRun?.state === 'partial') throw new InvestigationStoreError('VERSION_CONFLICT');
+    else if (latestRun) {
+      const exec = latestRun.result_json ? (typeof latestRun.result_json === 'string' ? JSON.parse(latestRun.result_json) : latestRun.result_json)?.investigationExecution : undefined;
+      const runningTool = Object.values(exec?.tools ?? {}).some((t: any) => t?.status === 'running');
+      const unresolvedProvider = Boolean(exec?.usageUnknown) || exec?.provider != null || runningTool
+        || latestRun.ledger_state === 'sent' || latestRun.ledger_state === 'unknown';
+      if (latestRun.state !== 'completed' && unresolvedProvider) {
+        throw new InvestigationStoreError('INVESTIGATION_PROVIDER_UNKNOWN');
+      }
+      if (latestRun.state === 'partial') {
+        throw new InvestigationStoreError('VERSION_CONFLICT');
+      }
+    }
     if (input.supplement) {
       const [base] = await select(connection, `SELECT id, version, result_json FROM investigation_results
         WHERE investigation_id = ? ORDER BY version DESC LIMIT 1 FOR UPDATE`, [investigation.id]);

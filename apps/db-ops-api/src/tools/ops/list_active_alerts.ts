@@ -60,31 +60,43 @@ export const listActiveAlertsTool: AnyAgentTool = {
         return { success: false, status: 'error', error: 'limit 必须为 1-100 的整数', errorCode: 'INVALID_ARGUMENTS' };
       }
 
-      // 在 LIMIT 前应用当前权限与任务边界的交集；只查询绑定数据库实例的告警。
+      // 在 LIMIT 前应用当前权限与任务边界的交集；只查询绑定数据库实例的活跃告警（排除 resolved/closed）。
       const result = await alertDatabaseService.getAlerts({
         allowed_instance_ids: getAccessibleInstanceIds(context.actor),
         instance_only: true,
+        active_only: true,
+        ...(sinceDate ? { since: sinceDate } : {}),
         level: severity,
         limit,
         strict: true,
       });
       const alerts = Array.isArray(result) ? result : result?.items;
       if (!Array.isArray(alerts)) throw new Error('ALERTS_UNAVAILABLE');
+      const rawTotal = !Array.isArray(result) && Number.isSafeInteger(Number(result?.total))
+        ? Number(result.total) : null;
 
-      // 应用 since 时间过滤（getAlerts 不支持 since 参数，在此做内存过滤）
+      // 应用 since 时间过滤（兼容未在 SQL 层按 since 过滤的替身或旧实现）
       let filtered = alerts;
       if (sinceDate) {
         filtered = alerts.filter((a: any) => {
-            const createdAt = new Date(a.created_at);
-            return createdAt >= sinceDate;
+          const createdAt = new Date(a.created_at);
+          return createdAt >= sinceDate;
         });
       }
 
       // RBAC 过滤：根据用户权限缩小可见告警范围
       filtered = filtered.filter((a: any) => hasInstanceAccess(context.actor, Number(a.instance_id)));
 
+      const inactiveStatuses = new Set(['resolved', 'closed']);
+      const activeAlerts = filtered.filter((a: any) => !a.status || !inactiveStatuses.has(String(a.status).toLowerCase()));
+      const excludedInactiveCount = filtered.length - activeAlerts.length;
+      const postFilteredCount = alerts.length - activeAlerts.length;
+      const total = rawTotal !== null && postFilteredCount === 0
+        ? Math.max(activeAlerts.length, rawTotal)
+        : activeAlerts.length;
+
       // 返回摘要数据
-      const summaries = filtered.map((a: any) => ({
+      const summaries = activeAlerts.map((a: any) => ({
         id: a.id,
         level: a.severity || a.level,
         title: a.title,
@@ -98,10 +110,15 @@ export const listActiveAlertsTool: AnyAgentTool = {
         success: true,
         status: 'success',
         data: {
-          total: summaries.length,
+          total,
+          ...(excludedInactiveCount > 0 ? { excluded_inactive_count: excludedInactiveCount } : {}),
           alerts: summaries,
         },
-        summary: `找到 ${summaries.length} 条活跃告警`,
+        summary: excludedInactiveCount > 0
+          ? `找到 ${total} 条活跃告警（已排除 ${excludedInactiveCount} 条已解决或已关闭记录）`
+          : total > summaries.length
+            ? `找到 ${total} 条活跃告警（当前返回 ${summaries.length} 条）`
+            : `找到 ${total} 条活跃告警`,
       };
     } catch (error: any) {
       return {

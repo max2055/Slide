@@ -104,3 +104,385 @@ it('labels superseded human verification as history instead of current recovery 
   await (view as any).load();await view.updateComplete;
   expect(view.textContent).toContain('验证依据已被后续记录取代或失效');
 });
+it('renders persisted faultVerifications provenance in feedback history safely',async()=>{
+  const view=await form();
+  const ver={method:'复做锁定操作',from:'2026-01-01T00:00:00.000Z',to:'2026-01-01T00:05:00.000Z',evidenceIds:['proof-a'],
+    faultVerifications:[{faultEvidenceIds:['fail-text','fail-struct'],proofEvidenceIds:['proof-a'],basis:'同一 A:1 锁故障双回执'}],
+    verifiedBy:101,verifiedAt:'2026-01-01T00:05:01.000Z',status:'human_confirmed' as const};
+  vi.mocked(investigationApi).mockResolvedValueOnce({items:[{...record,command:{resultId:'result-one',resultVersion:1,expectedVersion:2,note:'核验 A:1',kind:'recovery',verification:{method:ver.method,from:ver.from,to:ver.to,evidenceIds:ver.evidenceIds,faultVerifications:ver.faultVerifications}},verification:ver}],nextBefore:null});
+  await (view as any).load();await view.updateComplete;
+  expect(view.textContent).toContain('fail-text, fail-struct');
+  expect(view.textContent).toContain('proof-a');
+  expect(view.textContent).toContain('同一 A:1 锁故障双回执');
+});
+it('builds faultVerifications linking multiple original failures to a recovery proof with basis from the workbench form', async () => {
+  const view = await form();
+  const future = new Date(Date.now() + 3600_000).toISOString();
+  view.evidence = [
+    { id: 'e-text', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:1', summary: '原生驱动锁错误', resources: [], observedFrom: null, observedTo: null, collectedAt: '2026-01-01T00:00:00.000Z', contentHash: 'a'.repeat(64), expiresAt: future, status: 'available' },
+    { id: 'e-struct', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:2', summary: '结构化锁失败', resources: [], observedFrom: '2026-01-01T00:00:00.000Z', observedTo: '2026-01-01T00:01:00.000Z', collectedAt: '2026-01-01T00:01:00.000Z', contentHash: 'b'.repeat(64), expiresAt: future, status: 'available' },
+    { id: 'e-ok', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:3', summary: '解锁后复测 committed/settled', resources: [], observedFrom: '2026-01-01T00:02:00.000Z', observedTo: '2026-01-01T00:05:00.000Z', collectedAt: '2026-01-01T00:05:00.000Z', contentHash: 'c'.repeat(64), expiresAt: future, status: 'available' },
+  ];
+  view.resultEvidenceIds = ['e-text', 'e-struct'];
+  (view as any).kind = 'recovery';
+  await view.updateComplete;
+  const select = view.querySelector<HTMLSelectElement>('[aria-label="验证证据"]')!;
+  select.value = 'e-ok';
+  select.dispatchEvent(new Event('change'));
+  await view.updateComplete;
+  const addBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('添加故障关联'))!;
+  addBtn.click();
+  await view.updateComplete;
+  // Result-referenced failure candidates only (e-ok excluded)
+  expect(view.querySelector('[aria-label="原失败证据 e-text"]')).not.toBeNull();
+  expect(view.querySelector('[aria-label="原失败证据 e-struct"]')).not.toBeNull();
+  expect(view.querySelector('[aria-label="原失败证据 e-ok"]')).toBeNull();
+  // Missing basis when multiple failures selected is blocked client-side before HTTP
+  view.querySelector<HTMLInputElement>('[aria-label="原失败证据 e-text"]')!.click();
+  view.querySelector<HTMLInputElement>('[aria-label="原失败证据 e-struct"]')!.click();
+  await view.updateComplete;
+  const callsBeforeInvalid = vi.mocked(investigationApi).mock.calls.length;
+  await (view as any).submit();
+  await view.updateComplete;
+  expect(vi.mocked(investigationApi).mock.calls.length).toBe(callsBeforeInvalid);
+  expect(view.querySelector('[role=alert]')!.textContent).toContain('关联依据');
+  // Fill basis and submit
+  const basisInput = view.querySelector<HTMLInputElement>('[aria-label="故障关联依据 #1"]')!;
+  basisInput.value = '同一 A:1 锁故障双回执';
+  basisInput.dispatchEvent(new Event('input'));
+  await view.updateComplete;
+  vi.mocked(investigationApi).mockResolvedValueOnce({
+    ...record,
+    verification: { method: '人工核对所选观测证据', from: '2026-01-01T00:02:00.000Z', to: '2026-01-01T00:05:00.000Z', evidenceIds: ['e-ok'], faultVerifications: [{ faultEvidenceIds: ['e-text', 'e-struct'], proofEvidenceIds: ['e-ok'], basis: '同一 A:1 锁故障双回执' }], verifiedBy: 101, verifiedAt: '2026-01-01T00:05:01.000Z', status: 'human_confirmed' },
+  });
+  await (view as any).submit();
+  await view.updateComplete;
+  const submittedBody = JSON.parse(vi.mocked(investigationApi).mock.calls.at(-1)![1]!.body as string);
+  expect(submittedBody.verification.evidenceIds).toEqual(['e-ok']);
+  expect(submittedBody.verification.faultVerifications).toEqual([
+    { faultEvidenceIds: ['e-text', 'e-struct'], proofEvidenceIds: ['e-ok'], basis: '同一 A:1 锁故障双回执' },
+  ]);
+  expect(view.textContent).toContain('e-text, e-struct');
+});
+it('supports multi-fault linkage and unions per-fault proofs into verification.evidenceIds', async () => {
+  const view = await form();
+  const future = new Date(Date.now() + 3600_000).toISOString();
+  view.evidence = [
+    { id: 'f1', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:1', summary: 'A 失败', resources: [], observedFrom: null, observedTo: null, collectedAt: '2026-01-01T00:00:00.000Z', contentHash: 'a'.repeat(64), expiresAt: future, status: 'available' },
+    { id: 'f2', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:2', summary: 'B 失败', resources: [], observedFrom: null, observedTo: null, collectedAt: '2026-01-01T00:00:00.000Z', contentHash: 'b'.repeat(64), expiresAt: future, status: 'available' },
+    { id: 'ok1', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:3', summary: 'A 恢复', resources: [], observedFrom: '2026-01-01T00:02:00.000Z', observedTo: '2026-01-01T00:05:00.000Z', collectedAt: '2026-01-01T00:05:00.000Z', contentHash: 'c'.repeat(64), expiresAt: future, status: 'available' },
+    { id: 'ok2', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:4', summary: 'B 恢复', resources: [], observedFrom: '2026-01-01T00:02:00.000Z', observedTo: '2026-01-01T00:05:00.000Z', collectedAt: '2026-01-01T00:05:00.000Z', contentHash: 'd'.repeat(64), expiresAt: future, status: 'available' },
+  ];
+  view.resultEvidenceIds = ['f1', 'f2'];
+  (view as any).kind = 'close';
+  (view as any).problemStatus = 'resolved';
+  await view.updateComplete;
+  const addBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('添加故障关联'))!;
+  addBtn.click();
+  addBtn.click();
+  await view.updateComplete;
+  const groups = view.querySelectorAll('[data-fault-link-index]');
+  groups[0].querySelector<HTMLInputElement>('[aria-label="原失败证据 f1"]')!.click();
+  groups[0].querySelector<HTMLInputElement>('[aria-label="复测证据 ok1"]')!.click();
+  groups[1].querySelector<HTMLInputElement>('[aria-label="原失败证据 f2"]')!.click();
+  groups[1].querySelector<HTMLInputElement>('[aria-label="复测证据 ok2"]')!.click();
+  await view.updateComplete;
+  vi.mocked(investigationApi).mockResolvedValueOnce(record);
+  await (view as any).submit();
+  const body = JSON.parse(vi.mocked(investigationApi).mock.calls.at(-1)![1]!.body as string);
+  expect(body.verification.evidenceIds.sort()).toEqual(['ok1', 'ok2']);
+  expect(body.verification.faultVerifications).toEqual([
+    { faultEvidenceIds: ['f1'], proofEvidenceIds: ['ok1'] },
+    { faultEvidenceIds: ['f2'], proofEvidenceIds: ['ok2'] },
+  ]);
+});
+it('displays server INVESTIGATION_INPUT_INVALID detail naming missing fault verification', async () => {
+  const view = await form();
+  vi.mocked(investigationApi).mockRejectedValueOnce(
+    new InvestigationApiError(400, 'INVESTIGATION_INPUT_INVALID', '以下故障缺少匹配的成功复测、行动报告或明确核验关联：e-export。'),
+  );
+  await (view as any).submit();
+  await view.updateComplete;
+  expect(view.querySelector('[role=alert]')!.textContent).toContain('e-export');
+});
+it('excludes expired evidence from proof selection while keeping authorized failure options intact', async () => {
+  const view = await form();
+  const future = new Date(Date.now() + 3600_000).toISOString();
+  const past = new Date(Date.now() - 3600_000).toISOString();
+  view.evidence = [
+    { id: 'f-expired', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:1', summary: '已过期失败', resources: [], observedFrom: null, observedTo: null, collectedAt: '2026-01-01T00:00:00.000Z', contentHash: 'a'.repeat(64), expiresAt: past, status: 'expired', failureReceipt: true },
+    { id: 'p-valid', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:2', summary: '有效复测', resources: [], observedFrom: '2026-01-01T00:02:00.000Z', observedTo: '2026-01-01T00:05:00.000Z', collectedAt: '2026-01-01T00:05:00.000Z', contentHash: 'b'.repeat(64), expiresAt: future, status: 'available' },
+  ];
+  view.resultEvidenceIds = ['f-expired'];
+  (view as any).kind = 'recovery';
+  await view.updateComplete;
+  const addBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('添加故障关联'))!;
+  addBtn.click();
+  await view.updateComplete;
+  expect(view.querySelector('[aria-label="验证证据"] option[value="f-expired"]')).toBeNull();
+  expect(view.querySelector('[aria-label="复测证据 f-expired"]')).toBeNull();
+  expect(view.querySelector('[aria-label="复测证据 p-valid"]')).not.toBeNull();
+});
+it('R11-3: updates auto window when swapping P-other -> P-A with disjoint P-B, clears on last removal, and warns/syncs on manual override', async () => {
+  const view = await form();
+  const future = new Date(Date.now() + 3600_000).toISOString();
+  view.evidence = [
+    { id: 'fa', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:1', summary: 'A 失败', resources: [], observedFrom: null, observedTo: null, collectedAt: '2026-01-01T00:00:00.000Z', contentHash: 'a'.repeat(64), expiresAt: future, status: 'available' },
+    { id: 'fb', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:2', summary: 'B 失败', resources: [], observedFrom: null, observedTo: null, collectedAt: '2026-01-01T00:00:00.000Z', contentHash: 'b'.repeat(64), expiresAt: future, status: 'available' },
+    { id: 'p-other', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:3', summary: 'P-other 更早时段', resources: [], observedFrom: '2026-01-01T00:01:00.000Z', observedTo: '2026-01-01T00:02:00.000Z', collectedAt: '2026-01-01T00:02:00.000Z', contentHash: 'c'.repeat(64), expiresAt: future, status: 'available' },
+    { id: 'p-a', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:4', summary: 'P-A 正确复测', resources: [], observedFrom: '2026-01-01T00:04:00.000Z', observedTo: '2026-01-01T00:05:00.000Z', collectedAt: '2026-01-01T00:05:00.000Z', contentHash: 'd'.repeat(64), expiresAt: future, status: 'available' },
+    { id: 'p-b', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:5', summary: 'P-B 正确复测', resources: [], observedFrom: '2026-01-01T00:06:00.000Z', observedTo: '2026-01-01T00:07:00.000Z', collectedAt: '2026-01-01T00:07:00.000Z', contentHash: 'e'.repeat(64), expiresAt: future, status: 'available' },
+  ];
+  view.resultEvidenceIds = ['fa', 'fb'];
+  (view as any).kind = 'close';
+  (view as any).problemStatus = 'resolved';
+  await view.updateComplete;
+  const addBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('添加故障关联'))!;
+  addBtn.click();
+  addBtn.click();
+  await view.updateComplete;
+  const groups = view.querySelectorAll('[data-fault-link-index]');
+  groups[0].querySelector<HTMLInputElement>('[aria-label="原失败证据 fa"]')!.click();
+  groups[0].querySelector<HTMLInputElement>('[aria-label="复测证据 p-other"]')!.click();
+  await view.updateComplete;
+  expect((view as any).from).toBe('2026-01-01T00:01:00.000Z');
+  expect((view as any).to).toBe('2026-01-01T00:02:00.000Z');
+
+  // Swap P-other -> P-A in group 1 and add disjoint P-B in group 2 -> window must move off P-other!
+  groups[0].querySelector<HTMLInputElement>('[aria-label="复测证据 p-other"]')!.click();
+  groups[0].querySelector<HTMLInputElement>('[aria-label="复测证据 p-a"]')!.click();
+  groups[1].querySelector<HTMLInputElement>('[aria-label="原失败证据 fb"]')!.click();
+  groups[1].querySelector<HTMLInputElement>('[aria-label="复测证据 p-b"]')!.click();
+  await view.updateComplete;
+  expect((view as any).from).toBe('2026-01-01T00:04:00.000Z');
+  expect((view as any).to).toBe('2026-01-01T00:05:00.000Z');
+
+  // Manual edit preserved across proof removal + shows mismatch warning + one-click sync recovers
+  const fromInput = view.querySelector<HTMLInputElement>('input[aria-label="观察开始时间"]')!;
+  fromInput.value = '2026-01-01T00:01:00.000';
+  fromInput.dispatchEvent(new Event('input'));
+  await view.updateComplete;
+  expect(view.querySelector('[role=status]')?.textContent).toContain('未被所选复测证据的观测时段覆盖');
+  // 400 error retains manual selection & inputs
+  vi.mocked(investigationApi).mockRejectedValueOnce(new InvestigationApiError(400, 'INVESTIGATION_INPUT_INVALID', '时间窗口不匹配'));
+  await (view as any).submit();
+  await view.updateComplete;
+  expect((view as any).faultLinks).toHaveLength(2);
+  expect(view.querySelector('[role=alert]')?.textContent).toContain('时间窗口不匹配');
+  // Sync button restores exact window from current proofs and clears manual lock
+  const syncBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('同步所选证据窗口'))!;
+  syncBtn.click();
+  await view.updateComplete;
+  expect((view as any).from).toBe('2026-01-01T00:04:00.000Z');
+  expect((view as any).to).toBe('2026-01-01T00:05:00.000Z');
+
+  // Removing all fault links clears auto window
+  while (true) {
+    const rmBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.trim() === '移除');
+    if (!rmBtn) break;
+    rmBtn.click();
+    await view.updateComplete;
+  }
+  expect((view as any).from).toBe('');
+  expect((view as any).to).toBe('');
+});
+it('R11-4: lists zero fault candidates when current result has no evidence references and clears drafts across result switches', async () => {
+  const view = await form();
+  const future = new Date(Date.now() + 3600_000).toISOString();
+  view.evidence = Array.from({ length: 5 }, (_, idx) => ({
+    id: `hist-${idx + 1}`,
+    investigationId: 'one',
+    requestId: 'q',
+    runId: 'run',
+    source: 'tool:1',
+    summary: `V1 历史条目 #${idx + 1}`,
+    resources: [],
+    observedFrom: null,
+    observedTo: null,
+    collectedAt: '2026-01-01T00:00:00.000Z',
+    contentHash: 'a'.repeat(64),
+    expiresAt: future,
+    status: 'available' as const,
+  }));
+  // Switch to V2 with zero evidence references
+  vi.mocked(investigationApi).mockResolvedValueOnce({ items: [], nextBefore: null });
+  view.resultId = 'result-two';
+  view.resultVersion = 2;
+  view.resultEvidenceIds = [];
+  await view.updateComplete;
+  await Promise.resolve();
+  (view as any).kind = 'recovery';
+  await view.updateComplete;
+
+  expect(view.textContent).toContain('当前结果没有可关联的原失败证据');
+  const addBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('添加故障关联')) as HTMLButtonElement;
+  expect(addBtn.disabled).toBe(true);
+  expect(view.querySelector('[aria-label="原失败证据 hist-1"]')).toBeNull();
+  expect(view.querySelector('[aria-label^="原失败证据 ID"]')).toBeNull();
+
+  // Switching to V3 with referenced failure allows linkage, then switching back to unreferenced V4 clears draft
+  vi.mocked(investigationApi).mockResolvedValueOnce({ items: [], nextBefore: null });
+  view.resultId = 'result-three';
+  view.resultVersion = 3;
+  view.resultEvidenceIds = ['hist-1'];
+  await view.updateComplete;
+  await Promise.resolve();
+  (view as any).kind = 'recovery';
+  await view.updateComplete;
+  const addBtnV3 = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('添加故障关联')) as HTMLButtonElement;
+  expect(addBtnV3.disabled).toBe(false);
+  addBtnV3.click();
+  await view.updateComplete;
+  expect(view.querySelector('[aria-label="原失败证据 hist-1"]')).not.toBeNull();
+
+  vi.mocked(investigationApi).mockResolvedValueOnce({ items: [], nextBefore: null });
+  view.resultId = 'result-four';
+  view.resultVersion = 4;
+  view.resultEvidenceIds = [];
+  await view.updateComplete;
+  await Promise.resolve();
+  (view as any).kind = 'recovery';
+  await view.updateComplete;
+  expect(view.querySelectorAll('[data-fault-link-index]')).toHaveLength(0);
+  expect(view.textContent).toContain('当前结果没有可关联的原失败证据');
+
+  // Unconfirmed closure remains valid on unreferenced V4
+  (view as any).kind = 'close';
+  (view as any).problemStatus = 'unconfirmed';
+  await view.updateComplete;
+  vi.mocked(investigationApi).mockResolvedValueOnce(record);
+  await (view as any).submit();
+  const body = JSON.parse(vi.mocked(investigationApi).mock.calls.at(-1)![1]!.body as string);
+  expect(body).toMatchObject({ kind: 'close', lifecycle: 'closed', problemStatus: 'unconfirmed' });
+});
+it('R12-3: switching top evidence select preserves manual W-manual window, warns on mismatch, and syncs on request', async () => {
+  const view = await form();
+  const future = new Date(Date.now() + 3600_000).toISOString();
+  view.evidence = [
+    { id: 'f-text', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:1', summary: '原文失败', resources: [], observedFrom: null, observedTo: null, collectedAt: '2026-01-01T00:00:00.000Z', contentHash: 'a'.repeat(64), expiresAt: future, status: 'available', failureReceipt: true },
+    { id: 'f-struct', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:2', summary: '结构化失败', resources: [], observedFrom: null, observedTo: null, collectedAt: '2026-01-01T00:00:00.000Z', contentHash: 'b'.repeat(64), expiresAt: future, status: 'available', failureReceipt: true },
+    { id: 'p1', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:3', summary: 'P1 较早复测', resources: [], observedFrom: '2026-01-01T00:01:00.000Z', observedTo: '2026-01-01T00:05:00.000Z', collectedAt: '2026-01-01T00:05:00.000Z', contentHash: 'c'.repeat(64), expiresAt: future, status: 'available', failureReceipt: false },
+    { id: 'p2', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:4', summary: 'P2 较晚复测', resources: [], observedFrom: '2026-01-01T00:10:00.000Z', observedTo: '2026-01-01T00:15:00.000Z', collectedAt: '2026-01-01T00:15:00.000Z', contentHash: 'd'.repeat(64), expiresAt: future, status: 'available', failureReceipt: false },
+  ];
+  view.resultEvidenceIds = ['f-text', 'f-struct'];
+  (view as any).kind = 'recovery';
+  await view.updateComplete;
+
+  const topSelect = view.querySelector<HTMLSelectElement>('[aria-label="验证证据"]')!;
+  topSelect.value = 'p1';
+  topSelect.dispatchEvent(new Event('change'));
+  await view.updateComplete;
+  expect((view as any).from).toBe('2026-01-01T00:01:00.000Z');
+  expect((view as any).to).toBe('2026-01-01T00:05:00.000Z');
+
+  // Manually narrow both from & to inside P1 (W-manual)
+  const fromInput = view.querySelector<HTMLInputElement>('input[aria-label="观察开始时间"]')!;
+  const toInput = view.querySelector<HTMLInputElement>('input[aria-label="观察结束时间"]')!;
+  const wFrom = '2026-01-01T00:02:00.000Z';
+  const wTo = '2026-01-01T00:03:00.000Z';
+  const localFmt = (isoStr: string) => {
+    const d = new Date(isoStr);
+    return new Date(+d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 23);
+  };
+  fromInput.value = localFmt(wFrom);
+  fromInput.dispatchEvent(new Event('input'));
+  toInput.value = localFmt(wTo);
+  toInput.dispatchEvent(new Event('input'));
+  await view.updateComplete;
+
+  // Switch top dropdown directly from P1 -> disjoint P2: W-manual MUST stay intact & mismatch warning must appear!
+  topSelect.value = 'p2';
+  topSelect.dispatchEvent(new Event('change'));
+  await view.updateComplete;
+  expect(new Date((view as any).from).toISOString()).toBe(wFrom);
+  expect(new Date((view as any).to).toISOString()).toBe(wTo);
+  expect(view.querySelector('[role=status]')?.textContent).toContain('未被所选复测证据的观测时段覆盖');
+
+  // Submitting before syncing keeps W-manual on the outgoing request & preserves form on 400
+  vi.mocked(investigationApi).mockRejectedValueOnce(new InvestigationApiError(400, 'INVESTIGATION_INPUT_INVALID', '观测窗口越界'));
+  await (view as any).submit();
+  await view.updateComplete;
+  const firstSent = JSON.parse(vi.mocked(investigationApi).mock.calls.at(-1)![1]!.body as string);
+  expect(firstSent.verification.evidenceIds).toEqual(['p2']);
+  expect(firstSent.verification.from).toBe(wFrom);
+  expect(firstSent.verification.to).toBe(wTo);
+  expect(view.querySelector('[role=alert]')?.textContent).toContain('观测窗口越界');
+
+  // Click explicit sync button -> updates cleanly to P2 window
+  const syncBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('同步所选证据窗口'))!;
+  syncBtn.click();
+  await view.updateComplete;
+  expect((view as any).from).toBe('2026-01-01T00:10:00.000Z');
+  expect((view as any).to).toBe('2026-01-01T00:15:00.000Z');
+  expect(view.querySelector('[role=status]')).toBeNull();
+});
+it('R12-4: excludes successful receipts referenced by current result from fault candidates and keeps empty link groups on parent re-render', async () => {
+  const view = await form();
+  const future = new Date(Date.now() + 3600_000).toISOString();
+  view.evidence = [
+    { id: 'e-text', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:1', summary: 'A 原文失败', resources: [], observedFrom: null, observedTo: null, collectedAt: '2026-01-01T00:00:00.000Z', contentHash: 'a'.repeat(64), expiresAt: future, status: 'available', failureReceipt: true },
+    { id: 'e-struct', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:2', summary: 'A 结构化失败', resources: [], observedFrom: null, observedTo: null, collectedAt: '2026-01-01T00:00:00.000Z', contentHash: 'b'.repeat(64), expiresAt: future, status: 'available', failureReceipt: true },
+    { id: 'p-other', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:3', summary: '另一行已成功回执 settled', resources: [], observedFrom: '2026-01-01T00:01:00.000Z', observedTo: '2026-01-01T00:02:00.000Z', collectedAt: '2026-01-01T00:02:00.000Z', contentHash: 'c'.repeat(64), expiresAt: future, status: 'available', failureReceipt: false },
+    { id: 'p-a', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:4', summary: 'P-A 成功复测', resources: [], observedFrom: '2026-01-01T00:03:00.000Z', observedTo: '2026-01-01T00:04:00.000Z', collectedAt: '2026-01-01T00:04:00.000Z', contentHash: 'd'.repeat(64), expiresAt: future, status: 'available', failureReceipt: false },
+  ];
+  view.resultEvidenceIds = ['e-text', 'e-struct', 'p-other'];
+  (view as any).kind = 'recovery';
+  await view.updateComplete;
+
+  const addBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('添加故障关联'))!;
+  addBtn.click();
+  await view.updateComplete;
+  expect(view.querySelectorAll('[data-fault-link-index]')).toHaveLength(1);
+
+  // Parent re-render passing a new array with the exact same IDs must NOT wipe the empty link group!
+  view.resultEvidenceIds = ['e-text', 'e-struct', 'p-other'];
+  await view.updateComplete;
+  expect(view.querySelectorAll('[data-fault-link-index]')).toHaveLength(1);
+
+  // p-other must be excluded from original-failure checkboxes while remaining in proof candidates
+  expect(view.querySelector('[aria-label="原失败证据 e-text"]')).not.toBeNull();
+  expect(view.querySelector('[aria-label="原失败证据 e-struct"]')).not.toBeNull();
+  expect(view.querySelector('[aria-label="原失败证据 p-other"]')).toBeNull();
+  expect(view.querySelector('[aria-label="复测证据 p-other"]')).not.toBeNull();
+  expect(view.querySelector('[aria-label="复测证据 p-a"]')).not.toBeNull();
+});
+it('R13-3: expired successful receipt S-C and unclassified expired items stay excluded from both fault and proof menus', async () => {
+  const view = await form();
+  const future = new Date(Date.now() + 3600_000).toISOString();
+  const past = new Date(Date.now() - 3600_000).toISOString();
+  const makeBase = () => [
+    { id: 'f-text', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:1', summary: 'A 原文失败', resources: [], observedFrom: null, observedTo: null, collectedAt: '2026-01-01T00:00:00.000Z', contentHash: 'a'.repeat(64), expiresAt: future, status: 'available' as const, failureReceipt: true },
+    { id: 'f-struct', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:2', summary: 'A 结构化失败', resources: [], observedFrom: null, observedTo: null, collectedAt: '2026-01-01T00:00:00.000Z', contentHash: 'b'.repeat(64), expiresAt: future, status: 'available' as const, failureReceipt: true },
+    { id: 'p-a', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:4', summary: 'P-A 有效复测', resources: [], observedFrom: '2026-01-01T00:03:00.000Z', observedTo: '2026-01-01T00:04:00.000Z', collectedAt: '2026-01-01T00:04:00.000Z', contentHash: 'd'.repeat(64), expiresAt: future, status: 'available' as const, failureReceipt: false },
+  ];
+
+  // Before S-C expiry: excluded from original failures, available in proofs
+  view.evidence = [
+    ...makeBase(),
+    { id: 's-c', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:3', summary: 'C 成功回执 settled', resources: [], observedFrom: '2026-01-01T00:01:00.000Z', observedTo: '2026-01-01T00:02:00.000Z', collectedAt: '2026-01-01T00:02:00.000Z', contentHash: 'c'.repeat(64), expiresAt: future, status: 'available', failureReceipt: false },
+  ];
+  view.resultEvidenceIds = ['f-text', 'f-struct', 's-c'];
+  (view as any).kind = 'recovery';
+  await view.updateComplete;
+  const addBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('添加故障关联'))!;
+  addBtn.click();
+  await view.updateComplete;
+  expect(view.querySelector('[aria-label="原失败证据 s-c"]')).toBeNull();
+  expect(view.querySelector('[aria-label="复测证据 s-c"]')).not.toBeNull();
+
+  // After S-C expires (retained failureReceipt: false AND unclassified expired fallback): excluded from BOTH menus
+  view.evidence = [
+    ...makeBase(),
+    { id: 's-c', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:3', summary: 'C 成功回执已过期', resources: [], observedFrom: '2026-01-01T00:01:00.000Z', observedTo: '2026-01-01T00:02:00.000Z', collectedAt: '2026-01-01T00:02:00.000Z', contentHash: 'c'.repeat(64), expiresAt: past, status: 'expired', failureReceipt: false },
+    { id: 's-c-unclassified', investigationId: 'one', requestId: 'q', runId: 'run', source: 'tool:5', summary: '历史缺分类已过期回执', resources: [], observedFrom: '2026-01-01T00:01:00.000Z', observedTo: '2026-01-01T00:02:00.000Z', collectedAt: '2026-01-01T00:02:00.000Z', contentHash: 'e'.repeat(64), expiresAt: past, status: 'expired' },
+  ];
+  view.resultEvidenceIds = ['f-text', 'f-struct', 's-c', 's-c-unclassified'];
+  await view.updateComplete;
+  expect(view.querySelector('[aria-label="原失败证据 s-c"]')).toBeNull();
+  expect(view.querySelector('[aria-label="复测证据 s-c"]')).toBeNull();
+  expect(view.querySelector('[aria-label="原失败证据 s-c-unclassified"]')).toBeNull();
+  expect(view.querySelector('[aria-label="复测证据 s-c-unclassified"]')).toBeNull();
+  expect(view.querySelector('[aria-label="原失败证据 f-text"]')).not.toBeNull();
+  expect(view.querySelector('[aria-label="原失败证据 f-struct"]')).not.toBeNull();
+  expect(view.querySelector('[aria-label="复测证据 p-a"]')).not.toBeNull();
+});

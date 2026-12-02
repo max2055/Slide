@@ -16,6 +16,7 @@ import { workspaceReturnTo } from '../workbench-routing.ts';
 import { generateUUID } from '../uuid.ts';
 import { returnToWorkbench } from '../workbench-position.ts';
 import { eventDetailUrl, eventDisplayTitle, readEventId } from '../controllers/event-investigation-api.ts';
+import { hasSlidePermission } from '../app-settings.ts';
 import { ALERT_LEVELS, alertLevelLabel, alertLevelVariant } from '../alert-levels.js';
 import { readCachedPermissions } from '../permissions.ts';
 
@@ -118,6 +119,7 @@ function eventTarget(event: AlertEvent) {
 interface AlertEvent {
   id: string;
   title: string;
+  description?: string;
   source_type?: string;
   status: string;
   severity: string;
@@ -579,6 +581,7 @@ export class EventManagementPage extends LitElement {
   @state() private filterSeverity = "all";
   @state() private filterSearch = "";
   @state() private noteText = "";
+  @state() private noteAckUnknown = false;
   @state() private recoveryVerificationReason = "";
   @state() private actionLoading = false;
   @state() private showPostmortemForm = false;
@@ -587,10 +590,31 @@ export class EventManagementPage extends LitElement {
   @state() private rcaResult: { analysisIds: number[]; sessionKeys: string[]; investigationIds?: string[]; eventId: number } | null = null;
   @state() private eventsPage = 0;
   @state() private eventsTotal: number | null = null;
+  @state() private permissions: Set<string> | null = null;
   private readonly eventsPageSize = 50;
+  private noteIdempotency: { eventId: string; note: string; key: string } | null = null;
+  private searchTimer: number | null = null;
+  private permissionsHandler = (event: Event) => {
+    const perms = (event as CustomEvent<{ permissions?: string[] }>).detail?.permissions;
+    if (Array.isArray(perms)) this.permissions = new Set(perms);
+  };
+  private get canManageEvents(): boolean {
+    return hasSlidePermission(this.permissions, 'alert:manage');
+  }
+  private get hasUnsavedDrafts(): boolean {
+    return Boolean(this.noteText.trim() || this.recoveryVerificationReason.trim() || this.postmortemText.trim());
+  }
   private returnToList = (event?: KeyboardEvent) => {
-    if (event && (event.key !== 'Escape' || event.defaultPrevented
-      || event.composedPath().some(target => target instanceof HTMLDialogElement))) return;
+    if (event) {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const inEditable = event.composedPath().some((target) =>
+        target instanceof HTMLDialogElement
+        || target instanceof HTMLInputElement
+        || target instanceof HTMLTextAreaElement
+        || target instanceof HTMLSelectElement
+        || (target instanceof HTMLElement && target.isContentEditable));
+      if (inEditable || this.hasUnsavedDrafts) return;
+    }
     if (this.canReturnToList) {
       event?.preventDefault();
       history.back();
@@ -606,13 +630,17 @@ export class EventManagementPage extends LitElement {
   override disconnectedCallback() {
     this.listRequest++; this.detailRequest++;
     this.listReadController?.abort();
+    if (this.searchTimer !== null) { window.clearTimeout(this.searchTimer); this.searchTimer = null; }
     window.removeEventListener('keydown', this.returnToList);
+    window.removeEventListener('slide-permissions-loaded', this.permissionsHandler);
     super.disconnectedCallback();
   }
 
   override connectedCallback() {
     super.connectedCallback();
+    this.permissions = readCachedPermissions();
     window.addEventListener('keydown', this.returnToList);
+    window.addEventListener('slide-permissions-loaded', this.permissionsHandler);
     // Restore persisted RCA result
     try {
       const saved = localStorage.getItem('event_rca_result');
@@ -681,10 +709,28 @@ export class EventManagementPage extends LitElement {
   private loadedListScope = '';
   private listPosition?: EventListPosition;
 
-  private get listScope() { return `${this.activeListTab}:${this.eventsPage}`; }
+  private get listScope() {
+    return `${this.activeListTab}:${this.eventsPage}:${this.filterSeverity}:${this.filterSearch.trim()}`;
+  }
 
   private get listPositionKey() {
     return JSON.stringify([this.listScope, this.filterSeverity, this.filterSearch]);
+  }
+
+  private _scheduleFilterReload(immediate = false) {
+    if (this.searchTimer !== null) {
+      window.clearTimeout(this.searchTimer);
+      this.searchTimer = null;
+    }
+    this.eventsPage = 0;
+    if (immediate) {
+      void this._loadEvents();
+      return;
+    }
+    this.searchTimer = window.setTimeout(() => {
+      this.searchTimer = null;
+      void this._loadEvents();
+    }, 250);
   }
 
   private _listScroller() {
@@ -740,14 +786,21 @@ export class EventManagementPage extends LitElement {
     if (position.focusId) {
       const target = this._eventRow(position.focusId);
       if (!target) clearEventListReturn();
-      (target ?? this.renderRoot.querySelector<HTMLInputElement>('input[aria-label="搜索本页事件"]'))
+      (target ?? this.renderRoot.querySelector<HTMLInputElement>('input[aria-label="搜索全部可见事件"]'))
         ?.focus({ preventScroll: true });
     }
   }
 
   private async _readEventList(signal: AbortSignal) {
     const offset = this.eventsPage * this.eventsPageSize;
-    const res = await authFetch(`${API_BASE}/alerts/events?limit=${this.eventsPageSize}&offset=${offset}&status=${EVENT_GROUPS[this.activeListTab].status}`, { cache: 'no-store', signal });
+    const params = new URLSearchParams({
+      limit: String(this.eventsPageSize),
+      offset: String(offset),
+    });
+    if (this.filterSeverity !== 'all') params.set('severity', this.filterSeverity);
+    if (this.filterSearch.trim()) params.set('keyword', this.filterSearch.trim());
+    const statusParam = `status=${EVENT_GROUPS[this.activeListTab].status}`;
+    const res = await authFetch(`${API_BASE}/alerts/events?${params.toString()}&${statusParam}`, { cache: 'no-store', signal });
     if (res.status === 401 || res.status === 403) throw new EventListAccessError('无权访问事件');
     if (!res.ok) throw new Error(`事件加载失败: ${res.status}`);
     const data = await res.json();
@@ -864,6 +917,8 @@ export class EventManagementPage extends LitElement {
 
   private _resetDrafts() {
     this.noteText = '';
+    this.noteAckUnknown = false;
+    this.noteIdempotency = null;
     this.postmortemText = '';
     this.recoveryVerificationReason = '';
     this.showPostmortemForm = false;
@@ -995,6 +1050,14 @@ export class EventManagementPage extends LitElement {
     }
   }
 
+  private async _readMutationError(res: Response): Promise<string> {
+    if (res.status === 401 || res.status === 403) {
+      return '无权执行此操作（需要 alert:manage 或对应资源写权限），已保留当前草稿';
+    }
+    const body = await res.json().catch(() => null);
+    return body?.error || `HTTP ${res.status}`;
+  }
+
   private async _startInvestigation() {
     const eventId = this.selectedEvent?.id;
     if (!eventId) { this.error = "未选择事件"; return; }
@@ -1004,7 +1067,7 @@ export class EventManagementPage extends LitElement {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ note: "开始调查" }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await this._readMutationError(res));
     });
   }
 
@@ -1014,16 +1077,39 @@ export class EventManagementPage extends LitElement {
     const request = this.detailRequest;
     const draft = this.noteText;
     const note = draft.trim();
+    const idKey = this.noteIdempotency && this.noteIdempotency.eventId === String(eventId) && this.noteIdempotency.note === note
+      ? this.noteIdempotency.key
+      : generateUUID();
+    this.noteIdempotency = { eventId: String(eventId), note, key: idKey };
     await this._action(async () => {
-      const res = await authFetch(`${API_BASE}/alerts/events/${eventId}/note`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ note }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      let res: Response;
+      try {
+        res = await authFetch(`${API_BASE}/alerts/events/${eventId}/note`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Idempotency-Key": idKey },
+          body: JSON.stringify({ note }),
+        });
+      } catch {
+        if (request === this.detailRequest) this.noteAckUnknown = true;
+        throw new Error('备注提交网络超时或连接中断，回执未知；已保留草稿与幂等键，点击「重试添加备注」不会重复记录。');
+      }
+      if (res.status >= 500) {
+        if (request === this.detailRequest) this.noteAckUnknown = true;
+        throw new Error(`备注提交服务暂未确认 (${res.status})，回执未知；已保留草稿与幂等键，点击「重试添加备注」不会重复记录。`);
+      }
+      if (!res.ok) {
+        if (res.status !== 409) this.noteIdempotency = null;
+        this.noteAckUnknown = false;
+        throw new Error(await this._readMutationError(res));
+      }
       const result = await res.json();
       if (result.success === false) throw new Error(result.error || "保存失败");
-      if (request === this.detailRequest && String(this.selectedEvent?.id) === String(eventId) && this.noteText === draft) this.noteText = "";
+      if (request === this.detailRequest && String(this.selectedEvent?.id) === String(eventId)) {
+        this.noteAckUnknown = false;
+        this.noteIdempotency = null;
+        if (this.noteText === draft) this.noteText = "";
+        showToast(result.deduplicated ? '已确认此前备注提交（未重复记录）' : '备注已添加', 'success');
+      }
     });
   }
 
@@ -1046,7 +1132,7 @@ export class EventManagementPage extends LitElement {
       const res = await authFetch(`${API_BASE}/alerts/events/${eventId}/rca`, {
         method: "POST",
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await this._readMutationError(res));
       const data = await res.json();
       if (request !== this.detailRequest) return;
       const result = { ...data, eventId: Number(eventId) };
@@ -1069,7 +1155,7 @@ export class EventManagementPage extends LitElement {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ resolution_notes: "已解决" }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await this._readMutationError(res));
     });
   }
 
@@ -1080,10 +1166,7 @@ export class EventManagementPage extends LitElement {
       const res = await authFetch(`${API_BASE}/alerts/events/${eventId}/close`, {
         method: "POST",
       });
-      if (!res.ok) {
-        const body = await res.json().catch(() => null);
-        throw new Error(body?.error || `HTTP ${res.status}`);
-      }
+      if (!res.ok) throw new Error(await this._readMutationError(res));
     });
   }
 
@@ -1099,10 +1182,7 @@ export class EventManagementPage extends LitElement {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason }),
       });
-      if (!res.ok) {
-        const body = await res.json().catch(() => null);
-        throw new Error(body?.error || `HTTP ${res.status}`);
-      }
+      if (!res.ok) throw new Error(await this._readMutationError(res));
       if (request === this.detailRequest && String(this.selectedEvent?.id) === String(eventId)) {
         if (this.recoveryVerificationReason === draft) this.recoveryVerificationReason = '';
         showToast('人工恢复确认已记录，可以关闭事件', 'success');
@@ -1122,7 +1202,7 @@ export class EventManagementPage extends LitElement {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ postmortem }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await this._readMutationError(res));
       const result = await res.json();
       if (result.success === false) throw new Error(result.error || "保存失败");
       if (request === this.detailRequest && String(this.selectedEvent?.id) === String(eventId) && this.postmortemText === draft) {
@@ -1133,6 +1213,7 @@ export class EventManagementPage extends LitElement {
   }
 
   private _getFilteredEvents(): AlertEvent[] {
+    if (this.loadedListScope === this.listScope) return this.events;
     let result = this.events;
     if (this.filterSeverity !== "all") {
       result = result.filter((e) => e.severity === this.filterSeverity);
@@ -1142,11 +1223,24 @@ export class EventManagementPage extends LitElement {
       result = result.filter((e) =>
         `#${e.id}`.includes(q) ||
         e.title.toLowerCase().includes(q) ||
+        (e.description && e.description.toLowerCase().includes(q)) ||
         (e.root_cause && e.root_cause.toLowerCase().includes(q)) ||
         eventTarget(e).toLowerCase().includes(q)
       );
     }
     return result;
+  }
+
+  private _statusLabel(status: string): string {
+    const labelMap: Record<string, string> = {
+      open: "开放",
+      investigating: "调查中",
+      handled: "已处理",
+      resolved: "已解决",
+      closed: "已关闭",
+      reviewed: "已审阅（历史）",
+    };
+    return labelMap[status] || `未归类（${status || '空状态'}）`;
   }
 
   private _statusBadge(status: string) {
@@ -1157,15 +1251,50 @@ export class EventManagementPage extends LitElement {
       resolved: "ok",
       closed: "muted",
     };
-    const labelMap: Record<string, string> = {
-      open: "开放",
-      investigating: "调查中",
-      handled: "已处理",
-      resolved: "已解决",
-      closed: "已关闭",
-      reviewed: "已审阅（历史）",
-    };
-    return html`<app-badge variant=${variantMap[status] || "muted"}>${labelMap[status] || `未归类（${status || '空状态'}）`}</app-badge>`;
+    return html`<app-badge variant=${variantMap[status] || "muted"}>${this._statusLabel(status)}</app-badge>`;
+  }
+
+  private _formatLogEntry(log: EventLog): { title: string; summary: string; actor: string; raw?: string } {
+    const actor = log.actor?.trim() || '系统';
+    let parsed: Record<string, any> | null = null;
+    if (log.note) {
+      try {
+        const value = JSON.parse(log.note);
+        if (value && typeof value === 'object') parsed = value as Record<string, any>;
+      } catch { /* plain text note */ }
+    }
+    const raw = log.note && parsed ? JSON.stringify(parsed, null, 2) : undefined;
+    if (log.action === 'status_changed') {
+      const fromText = parsed?.from ? this._statusLabel(String(parsed.from)) : '原状态';
+      const toText = parsed?.to ? this._statusLabel(String(parsed.to)) : '新状态';
+      if (parsed?.action === 'manual_recovery_confirmed') {
+        return { title: '人工确认恢复', summary: `依据：${parsed.reason || '未填写'}`, actor, raw };
+      }
+      if (parsed?.action === 'investigation_started') {
+        return { title: '接手处理', summary: `状态由「${fromText}」转为「${toText}」`, actor, raw };
+      }
+      if (parsed?.action === 'trigger_manually_closed') {
+        return { title: '手动关闭模板事件', summary: `状态由「${fromText}」转为「${toText}」`, actor, raw };
+      }
+      const noteDetail = parsed?.resolution_notes ? `（${parsed.resolution_notes}）` : '';
+      return { title: '状态变更', summary: `${fromText} → ${toText}${noteDetail}`, actor, raw };
+    }
+    if (log.action === 'resolved') {
+      return { title: '事件已解决', summary: parsed?.resolution_notes ? String(parsed.resolution_notes) : '事件已标记解决', actor, raw };
+    }
+    if (log.action === 'note_added') {
+      if (typeof parsed?.note === 'string') return { title: '添加备注', summary: parsed.note, actor, raw };
+      if (parsed?.action === 'assigned') return { title: '指派处理人', summary: `已分配给用户 #${parsed.user_id ?? ''}`, actor, raw };
+      if (parsed?.action === 'rca_triggered') return { title: '发起 AI 根因分析', summary: `关联分析 ${(parsed.investigation_ids?.length ?? 0) + (parsed.analysis_ids?.length ?? 0)} 项`, actor, raw };
+      if (parsed?.action === 'updated') return { title: '更新事件信息', summary: '已更新事件属性', actor, raw };
+      if (parsed?.action === 'trigger_acknowledged') return { title: '确认模板告警', summary: parsed.reason ? String(parsed.reason) : '已确认规则触发记录', actor, raw };
+      return { title: '处理备注', summary: log.note || '已记录操作', actor, raw };
+    }
+    if (log.action === 'postmortem_added') {
+      const text = typeof parsed?.postmortem === 'string' ? parsed.postmortem : (log.note || '');
+      return { title: '添加复盘总结', summary: text, actor, raw };
+    }
+    return { title: log.action, summary: log.note || '', actor, raw };
   }
 
   private _severityColor(severity: string): string {
@@ -1236,30 +1365,39 @@ export class EventManagementPage extends LitElement {
         ${this._renderGroups()}
         ${this.activeListTab === 'other' ? html`<p class="scope-note">这里保留未归入活跃或已解决的历史状态，可按事件编号打开原记录核对。</p>` : nothing}
 
-        <p class="scope-note">搜索和严重度仅筛选本页；分页总数为当前分组的可见记录数。</p>
+        <p class="scope-note">搜索和严重度在全部可见事件中筛选；分页总数为当前条件下的可见记录数。</p>
         <div class="filter-bar">
           <div class="search-bar">
             <input
               type="text"
-              aria-label="搜索本页事件"
-              placeholder="搜索本页编号、标题、目标或根因"
+              aria-label="搜索全部可见事件"
+              placeholder="跨页搜索编号、标题、目标或根因"
               .value=${this.filterSearch}
-              @input=${(e: Event) => { this.filterSearch = (e.target as HTMLInputElement).value; }}
+              @input=${(e: Event) => {
+                this.filterSearch = (e.target as HTMLInputElement).value;
+                this._scheduleFilterReload(false);
+              }}
+              @keydown=${(e: KeyboardEvent) => {
+                if (e.key === 'Enter') this._scheduleFilterReload(true);
+              }}
             />
           </div>
-          <select aria-label="本页严重度" .value=${this.filterSeverity} @change=${(e: Event) => { this.filterSeverity = (e.target as HTMLSelectElement).value; }}>
+          <select aria-label="严重度筛选" .value=${this.filterSeverity} @change=${(e: Event) => {
+            this.filterSeverity = (e.target as HTMLSelectElement).value;
+            this._scheduleFilterReload(true);
+          }}>
             <option value="all">全部严重度</option>
             ${ALERT_LEVELS.map(level => html`<option value=${level} ?selected=${this.filterSeverity === level}>${alertLevelLabel(level)}</option>`)}
           </select>
           <span class="event-list-info" role="status">
             ${this.listLoading ? (this.loadedListScope ? '正在加载事件…' : '正在加载事件') : this.loadError ? nothing : html`
-              本页命中 ${filtered.length} 条 · ${this.eventsTotal === null ? '当前分组总量未知' : `当前状态可见事件共 ${this.eventsTotal} 条`}
+              本页命中 ${filtered.length} 条 · ${this.eventsTotal === null ? '当前状态总量未知' : `当前状态可见事件共 ${this.eventsTotal} 条`}
             `}
           </span>
         </div>
         </div>
 
-        ${this.loadedListScope !== this.listScope || this.events.length === 0
+        ${!this.loadedListScope.startsWith(`${this.activeListTab}:`) || this.events.length === 0
           ? this.listLoading && !this.loadedListScope ? html`<div class="skeleton-block" style="height:300px" aria-hidden="true"></div>`
             : this.loadError || this.listLoading ? nothing : html`
               <div class="empty-state">
@@ -1437,21 +1575,29 @@ export class EventManagementPage extends LitElement {
             </p>
           ` : this.eventLogs.length > 0 ? html`
             <div class="timeline">
-              ${this.eventLogs.map((log) => html`
-                <div class="timeline-item">
-                  <span class="timeline-time">${this._formatTime(log.created_at)}</span>
-                  <span class="timeline-action">${log.action}</span>
-                  ${log.note ? html`<span class="timeline-note">${log.note}</span>` : nothing}
-                </div>
-              `)}
+              ${this.eventLogs.map((log) => {
+                const entry = this._formatLogEntry(log);
+                return html`
+                  <div class="timeline-item">
+                    <span class="timeline-time">${this._formatTime(log.created_at)}</span>
+                    <span class="timeline-action">${entry.title} · 操作人：${entry.actor}</span>
+                    ${entry.summary ? html`<span class="timeline-note">${entry.summary}</span>` : nothing}
+                    ${entry.raw ? html`<details style="font-size:var(--text-xs);color:var(--muted);margin-top:4px;"><summary>技术详情</summary><pre style="margin:4px 0 0;white-space:pre-wrap;">${entry.raw}</pre></details>` : nothing}
+                  </div>
+                `;
+              })}
             </div>
           ` : html`<p class="muted">暂无操作记录</p>`}
         </div>
 
-        ${['open', 'investigating', 'handled', 'resolved'].includes(e.status) ? html`
+        ${['open', 'investigating', 'handled', 'resolved'].includes(e.status) ? (() => {
+          const readOnly = this.permissions !== null && !this.canManageEvents;
+          const gateTitle = readOnly ? '需要事件管理权限（alert:manage）' : '';
+          return html`
+          ${readOnly ? html`<p class="scope-note" role="status">当前账号仅具备事件只读权限（缺少 alert:manage），不可修改状态、发起分析或提交备注。</p>` : nothing}
           <div class="action-bar">
-            ${e.status === "open" ? html`<button class="btn btn-primary" @click=${this._startInvestigation} ?disabled=${this.actionLoading}>接手处理（标记调查中）</button>` : nothing}
-            <button class="btn" @click=${this._triggerRCA} ?disabled=${this.rcaLoading} style="border-color:var(--accent);color:var(--accent-text);">${this.rcaLoading ? "分析中..." : "AI 根因分析"}</button>
+            ${e.status === "open" ? html`<button class="btn btn-primary" title=${gateTitle} @click=${this._startInvestigation} ?disabled=${this.actionLoading || readOnly}>接手处理（标记调查中）</button>` : nothing}
+            <button class="btn" title=${gateTitle} @click=${this._triggerRCA} ?disabled=${this.rcaLoading || readOnly} style="border-color:var(--accent);color:var(--accent-text);">${this.rcaLoading ? "分析中..." : "AI 根因分析"}</button>
             ${this.rcaResult && this.rcaResult.eventId === Number(this.selectedEvent?.id) ? html`
               <span style="font-size:12px;color:var(--ok);margin-left:8px;">已触发 ${this.rcaResult.analysisIds.length + (this.rcaResult.investigationIds?.length ?? 0)} 个分析</span>
               ${this.rcaResult.sessionKeys.map((sk: string) => html`
@@ -1460,30 +1606,40 @@ export class EventManagementPage extends LitElement {
               ${this.rcaResult.investigationIds?.map(id => html`<a class="btn" href=${`/workbench?investigation=${id}`}>打开调查</a>`)}
               <button class="btn" style="font-size:var(--text-xs);margin-left:var(--space-sm);padding:var(--space-xs) var(--space-sm);" @click=${this._clearRCAResult}>清除</button>
             ` : nothing}
-            <button class="btn" @click=${() => { this.showPostmortemForm = !this.showPostmortemForm; }} ?disabled=${this.actionLoading}>添加复盘</button>
-            ${e.source_type!=='template-trigger' && ["open", "investigating", "handled"].includes(e.status) ? html`<button class="btn btn-primary" @click=${this._resolveEvent} ?disabled=${this.actionLoading}>标记解决</button>` : nothing}
+            <button class="btn" title=${gateTitle} @click=${() => { this.showPostmortemForm = !this.showPostmortemForm; }} ?disabled=${this.actionLoading || readOnly}>添加复盘</button>
+            ${e.source_type!=='template-trigger' && ["open", "investigating", "handled"].includes(e.status) ? html`<button class="btn btn-primary" title=${gateTitle} @click=${this._resolveEvent} ?disabled=${this.actionLoading || readOnly}>标记解决</button>` : nothing}
             ${e.status === "resolved" && !e.verification_passed_at ? html`
               <textarea
                 class="note-input"
                 aria-label="人工恢复确认依据"
                 maxlength="1024"
-                placeholder="填写人工检查的依据、结果与原因后确认恢复"
+                ?readonly=${readOnly}
+                placeholder=${readOnly ? '仅具备只读权限，不可填写恢复确认' : '填写人工检查的依据、结果与原因后确认恢复'}
                 .value=${this.recoveryVerificationReason}
                 @input=${(event: Event) => { this.recoveryVerificationReason = (event.target as HTMLTextAreaElement).value; }}
               ></textarea>
-              <button class="btn-primary" @click=${this._verifyRecovery} .disabled=${this.actionLoading || !this.recoveryVerificationReason.trim()}>人工确认恢复</button>
+              <button class="btn-primary" title=${gateTitle} @click=${this._verifyRecovery} .disabled=${this.actionLoading || readOnly || !this.recoveryVerificationReason.trim()}>人工确认恢复</button>
             ` : nothing}
-            ${e.status === "resolved" && e.verification_passed_at ? html`<button class="btn-primary btn-danger" @click=${this._closeEvent} ?disabled=${this.actionLoading}>关闭事件</button>` : nothing}
+            ${e.status === "resolved" && e.verification_passed_at ? html`<button class="btn-primary btn-danger" title=${gateTitle} @click=${this._closeEvent} ?disabled=${this.actionLoading || readOnly}>关闭事件</button>` : nothing}
           </div>
           <div class="action-bar" style="border-top: none; padding-top: 0; margin-top: var(--space-sm);">
             <textarea
               class="note-input"
               aria-label="事件备注"
-              placeholder="添加备注..."
+              ?readonly=${readOnly}
+              placeholder=${readOnly ? '仅具备只读权限，不可添加备注' : '添加备注...'}
               .value=${this.noteText}
-              @input=${(e: Event) => { this.noteText = (e.target as HTMLTextAreaElement).value; }}
+              @input=${(e: Event) => {
+                this.noteText = (e.target as HTMLTextAreaElement).value;
+                if (this.noteAckUnknown && this.noteIdempotency?.note !== this.noteText.trim()) {
+                  this.noteAckUnknown = false;
+                }
+              }}
             ></textarea>
-            <button class="btn" @click=${this._addNote} ?disabled=${this.actionLoading || !this.noteText.trim()}>添加备注</button>
+            <button class="btn" title=${gateTitle} @click=${this._addNote} ?disabled=${this.actionLoading || readOnly || !this.noteText.trim()}>
+              ${this.noteAckUnknown ? '重试添加备注' : '添加备注'}
+            </button>
+            ${this.noteAckUnknown ? html`<span class="scope-note" role="status">上一次备注请求未确认回执；点击「重试添加备注」将沿用同一幂等键发送。</span>` : nothing}
           </div>
 
           ${this.showPostmortemForm ? html`
@@ -1491,18 +1647,20 @@ export class EventManagementPage extends LitElement {
               <textarea
                 class="note-input"
                 aria-label="事件复盘"
+                ?readonly=${readOnly}
                 placeholder="输入复盘内容（支持 Markdown）..."
                 style="min-height: 120px;"
                 .value=${this.postmortemText}
                 @input=${(e: Event) => { this.postmortemText = (e.target as HTMLTextAreaElement).value; }}
               ></textarea>
               <div style="margin-top: var(--space-sm); display: flex; gap: var(--space-sm);">
-                <button class="btn btn-primary" @click=${this._addPostmortem} ?disabled=${this.actionLoading || !this.postmortemText.trim()}>提交复盘</button>
+                <button class="btn btn-primary" title=${gateTitle} @click=${this._addPostmortem} ?disabled=${this.actionLoading || readOnly || !this.postmortemText.trim()}>提交复盘</button>
                 <button class="btn" @click=${() => { this.showPostmortemForm = false; this.postmortemText = ""; }}>取消</button>
               </div>
             </div>
           ` : nothing}
-        ` : nothing}
+        `;
+        })() : nothing}
       </div>
     `;
   }

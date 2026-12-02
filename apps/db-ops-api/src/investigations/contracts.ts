@@ -49,6 +49,7 @@ export const InvestigationStatesSchema = Type.Object({
 export const INVESTIGATION_ERROR_STATUS = Object.freeze({
   INVESTIGATION_INPUT_INVALID: 400, INVESTIGATION_OPERATION_FORBIDDEN: 403, INVESTIGATION_NOT_FOUND: 404,
   INVESTIGATION_ACTIVE_REQUEST: 409, INVESTIGATION_SESSION_ALREADY_LINKED: 409,
+  INVESTIGATION_PROVIDER_UNKNOWN: 409,
   VERSION_CONFLICT: 409, IDEMPOTENCY_PAYLOAD_MISMATCH: 409,
   PROFILE_SUBJECT_UNSUPPORTED: 422, INVESTIGATION_BUDGET_EXHAUSTED: 429, INVESTIGATION_RATE_LIMITED: 429,
   INVESTIGATION_QUEUE_UNAVAILABLE: 503, EVIDENCE_EXPIRED: 410,
@@ -99,6 +100,7 @@ export const InvestigationResultSchema = Type.Object({
   recoveryVerification: Type.Optional(InvestigationRecoveryVerificationSchema),
   execution: Type.Optional(Type.Object({ state: text(32), stopReason: text(128), reasonCode: text(128),
     source: Type.Union([Type.Literal('runtime'), Type.Literal('tool_receipt'), Type.Literal('checkpoint'), Type.Literal('legacy')]),
+    dispatchStatus: Type.Optional(Type.Union([Type.Literal('not_sent'), Type.Literal('dispatched'), Type.Literal('unknown')])),
   }, strict)),
   provenance: Type.Object({
     modelVersion: text(256), promptVersion: text(256), toolVersions: Type.Record(text(128), text(128), { maxProperties: 100 }),

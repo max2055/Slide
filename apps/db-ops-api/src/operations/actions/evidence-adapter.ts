@@ -5,6 +5,85 @@ import { OperationsError, operationsContentHash, type ActionPlanVersion } from '
 import { actionConfigHash } from './executor.js';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
+export function normalizeActionCheckEndpoint(value: string): string {
+  const trimmed = value.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const cleanPath = parsed.pathname.length > 1 && parsed.pathname.endsWith('/')
+        ? parsed.pathname.slice(0, -1)
+        : parsed.pathname;
+      return `${parsed.origin.toLowerCase()}${cleanPath}${parsed.search}`;
+    } catch {
+      return trimmed.length > 1 && trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+    }
+  }
+  return trimmed.length > 1 && trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+}
+export function isQualifiedActionCheckEndpoint(value: string): boolean {
+  const normalized = normalizeActionCheckEndpoint(value);
+  return /^https?:\/\//i.test(normalized) || /^:\d+\//.test(normalized);
+}
+export function extractActionCheckPathAndQuery(value: string): string {
+  const normalized = normalizeActionCheckEndpoint(value);
+  if (/^https?:\/\//i.test(normalized)) {
+    try {
+      const parsed = new URL(normalized);
+      const cleanPath = parsed.pathname.length > 1 && parsed.pathname.endsWith('/')
+        ? parsed.pathname.slice(0, -1)
+        : parsed.pathname;
+      return `${cleanPath}${parsed.search}`;
+    } catch {
+      // fall through
+    }
+  }
+  const portPrefixed = /^:\d+(\/.*)$/.exec(normalized);
+  const pathAndQuery = portPrefixed ? portPrefixed[1] : normalized;
+  const queryIdx = pathAndQuery.indexOf('?');
+  const path = queryIdx >= 0 ? pathAndQuery.slice(0, queryIdx) : pathAndQuery;
+  const query = queryIdx >= 0 ? pathAndQuery.slice(queryIdx) : '';
+  const cleanPath = path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path;
+  return `${cleanPath}${query}`;
+}
+export function reconcileActionCheckEndpoints(
+  values: Iterable<string>,
+): { endpoint?: string; conflict: boolean } {
+  const normalized = [...values].map(v => normalizeActionCheckEndpoint(v)).filter(Boolean);
+  const uniqueQualified = new Set(normalized.filter(isQualifiedActionCheckEndpoint));
+  const uniqueRelative = new Set(normalized.filter(v => !isQualifiedActionCheckEndpoint(v)));
+  if (uniqueQualified.size > 1) return { conflict: true };
+  if (uniqueQualified.size === 1) {
+    const [onlyQualified] = [...uniqueQualified];
+    const expectedPathAndQuery = extractActionCheckPathAndQuery(onlyQualified);
+    for (const rel of uniqueRelative) {
+      if (rel !== expectedPathAndQuery) return { conflict: true };
+    }
+    return { endpoint: onlyQualified, conflict: false };
+  }
+  if (uniqueRelative.size > 1) return { conflict: true };
+  return { endpoint: uniqueRelative.size === 1 ? [...uniqueRelative][0] : undefined, conflict: false };
+}
+export function extractActionCheckPath(value: string): string {
+  const trimmed = value.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const pathname = new URL(trimmed).pathname;
+      return pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
+    } catch {
+      // fall through
+    }
+  }
+  const portPrefixed = /^:\d+(\/.*)$/.exec(trimmed);
+  const path = portPrefixed ? portPrefixed[1] : trimmed;
+  return path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path;
+}
+export function normalizeActionCheckOperation(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+export interface ActionVerifiedCheck {
+  endpoint?: string;
+  operation?: string;
+}
 export const healthSampleSchema = z.strictObject({
   at: z.iso.datetime({ precision: 3 }),
   serverId: z.number().int().positive(),
@@ -18,6 +97,8 @@ export const healthSampleSchema = z.strictObject({
   mainPid: z.number().int().nonnegative(),
   httpStatus: z.number().int(),
   restarts: z.number().int().nonnegative(),
+  endpoint: z.string().min(1).max(256).optional(),
+  operation: z.string().min(1).max(128).optional(),
 });
 export type HealthSample = z.infer<typeof healthSampleSchema>;
 export interface VerificationDefinition {
@@ -34,15 +115,35 @@ export interface VerificationDefinition {
   intervalSeconds: 10;
   maxExtraRestarts: 0;
   requireAllHealthy: true;
+  endpoint?: string;
+  operation?: string;
 }
 export interface ActionHealthSource {
   /** Fixed trusted target only. History is collected independently before dispatch. */
+  readonly endpoint?: string;
+  readonly operation?: string;
   history(from: string, until: string): Promise<readonly unknown[]>;
   sample(): Promise<unknown>;
 }
 export interface SampleSlot {
   at: string;
   sample: HealthSample | null;
+}
+export function deriveUniformCheck(slots: readonly SampleSlot[]): ActionVerifiedCheck | null {
+  const present = slots.map((slot) => slot.sample).filter((s): s is HealthSample => s !== null);
+  if (present.length === 0) return null;
+  let endpoint: string | undefined;
+  if (present.every((s) => typeof s.endpoint === 'string' && s.endpoint.trim().length > 0)) {
+    const unique = new Set(present.map((s) => normalizeActionCheckEndpoint(s.endpoint!)));
+    if (unique.size === 1) endpoint = [...unique][0];
+  }
+  let operation: string | undefined;
+  if (present.every((s) => typeof s.operation === 'string' && s.operation.trim().length > 0)) {
+    const unique = new Set(present.map((s) => normalizeActionCheckOperation(s.operation!)));
+    if (unique.size === 1) operation = [...unique][0];
+  }
+  if (!endpoint && !operation) return null;
+  return { ...(endpoint ? { endpoint } : {}), ...(operation ? { operation } : {}) };
 }
 export interface ActionReportReference {
   id: string;
@@ -52,6 +153,7 @@ export interface ActionReportReference {
 export class ActionEvidenceAdapter {
   readonly definition: Readonly<VerificationDefinition>;
   readonly definitionHash: string;
+  readonly verifiedCheck: Readonly<ActionVerifiedCheck> | null;
   constructor(
     definition: VerificationDefinition,
     private readonly source: ActionHealthSource,
@@ -59,6 +161,8 @@ export class ActionEvidenceAdapter {
   ) {
     this.definition = Object.freeze(structuredClone(definition));
     this.definitionHash = operationsContentHash(this.definition);
+    let registeredEndpoint: string | undefined;
+    let registeredOperation: string | undefined;
     // Existing P10 packages pin the exact verifier file bytes. Preserve that identity.
     if (definitionBytes) {
       let registered: Record<string, unknown>;
@@ -85,7 +189,31 @@ export class ActionEvidenceAdapter {
       )
         throw new OperationsError('OPERATIONS_PRECONDITION_FAILED');
       this.definitionHash = createHash('sha256').update(definitionBytes).digest('hex');
+      if (typeof registered.endpoint === 'string' && registered.endpoint.trim()) {
+        registeredEndpoint = registered.endpoint;
+      }
+      if (typeof registered.operation === 'string' && registered.operation.trim()) {
+        registeredOperation = registered.operation;
+      }
     }
+    const configuredEndpoints = [definition.endpoint, registeredEndpoint, source.endpoint]
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+    const reconciledEndpoints = reconcileActionCheckEndpoints(configuredEndpoints);
+    if (reconciledEndpoints.conflict) throw new OperationsError('OPERATIONS_PRECONDITION_FAILED');
+    const checkEndpoint = reconciledEndpoints.endpoint;
+    const configuredOperations = [definition.operation, registeredOperation, source.operation]
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+      .map(value => normalizeActionCheckOperation(value));
+    const uniqueOperations = new Set(configuredOperations);
+    if (uniqueOperations.size > 1) throw new OperationsError('OPERATIONS_PRECONDITION_FAILED');
+    const checkOperation = uniqueOperations.size === 1 ? [...uniqueOperations][0] : undefined;
+    this.verifiedCheck =
+      checkEndpoint || checkOperation
+        ? Object.freeze({
+            ...(checkEndpoint ? { endpoint: checkEndpoint } : {}),
+            ...(checkOperation ? { operation: checkOperation } : {}),
+          })
+        : null;
   }
   assertPlan(plan: ActionPlanVersion): void {
     const v = plan.content.verifier,
@@ -112,11 +240,31 @@ export class ActionEvidenceAdapter {
     )
       throw new OperationsError('OPERATIONS_PRECONDITION_FAILED');
   }
-  checked(value: unknown, at: string): HealthSample | null {
+  checked(
+    value: unknown,
+    at: string,
+    expectedCheck?: Readonly<ActionVerifiedCheck> | null,
+    requireSampleCheck = false,
+  ): HealthSample | null {
     const p = healthSampleSchema.safeParse(value),
       d = this.definition;
     if (!p.success) return null;
     const s = p.data;
+    const effectiveCheck = this.verifiedCheck ?? expectedCheck ?? null;
+    if (effectiveCheck?.endpoint) {
+      if (s.endpoint) {
+        if (normalizeActionCheckEndpoint(s.endpoint) !== effectiveCheck.endpoint) return null;
+      } else if (requireSampleCheck) {
+        return null;
+      }
+    }
+    if (effectiveCheck?.operation) {
+      if (s.operation) {
+        if (normalizeActionCheckOperation(s.operation) !== effectiveCheck.operation) return null;
+      } else if (requireSampleCheck) {
+        return null;
+      }
+    }
     // Slots never accept stale/future observations or another target/configuration.
     if (
       Math.abs(Date.parse(s.at) - Date.parse(at)) > 1000 ||
@@ -139,7 +287,7 @@ export class ActionEvidenceAdapter {
       return { at, sample: found.length === 1 ? found[0] : null };
     });
   }
-  async sample(at: string): Promise<SampleSlot> {
+  async sample(at: string, expectedCheck?: Readonly<ActionVerifiedCheck> | null): Promise<SampleSlot> {
     // A failed read is missing evidence, never permission to execute/retry an action.
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const started = performance.now();
@@ -150,7 +298,14 @@ export class ActionEvidenceAdapter {
           timeout = setTimeout(() => resolve(null), 1000);
         }),
       ]);
-      return { at, sample: performance.now() - started > 1000 ? null : this.checked(value, at) };
+      const requireSampleCheck = !this.verifiedCheck && Boolean(expectedCheck);
+      return {
+        at,
+        sample:
+          performance.now() - started > 1000
+            ? null
+            : this.checked(value, at, expectedCheck, requireSampleCheck),
+      };
     } catch {
       return { at, sample: null };
     } finally {

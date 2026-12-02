@@ -1120,6 +1120,10 @@ export class NativeTemplateConfiguration extends LitElement {
     });
   }
 
+  get hasUnsavedChanges(): boolean {
+    return this.dirty;
+  }
+
   confirmDiscard(action: () => void) {
     if (!this.dirty) { action(); return; }
     this.afterDiscard = action; this.discardPending = true;

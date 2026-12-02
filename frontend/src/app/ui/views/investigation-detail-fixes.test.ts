@@ -1,0 +1,398 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { html, render } from 'lit';
+import { renderInvestigationDetail } from './investigation-detail.ts';
+import { handoffText } from '../components/investigation-handoff.ts';
+import { InvestigationApiError, investigationErrorText } from '../controllers/investigation-api.ts';
+import { workspaceReturnTo } from '../workbench-routing.ts';
+
+afterEach(() => {
+  document.body.replaceChildren();
+  window.history.replaceState({}, '', '/workbench');
+  vi.restoreAllMocks();
+});
+
+function makeController(overrides: Record<string, unknown> = {}) {
+  return {
+    busy: false,
+    detailLoading: false,
+    forbidden: false,
+    operationForbidden: false,
+    acceptanceUnknown: false,
+    continuationUnavailable: false,
+    online: true,
+    cancelRequested: false,
+    evidence: [],
+    history: [],
+    historyBefore: null,
+    snapshot: null,
+    results: { items: [], nextBefore: null },
+    select: vi.fn(),
+    loadResults: vi.fn(),
+    loadHistory: vi.fn(),
+    continue: vi.fn(),
+    cancel: vi.fn(),
+    reopen: vi.fn(),
+    refreshFacts: vi.fn(),
+    refreshAfterWorkflow: vi.fn(),
+    detail: {
+      id: 'inv-1',
+      sessionId: 'sess-1',
+      title: 'MySQL Lock Alert',
+      goal: 'Check active lock waits',
+      profileId: 'ops',
+      version: 3,
+      lifecycle: 'open',
+      problemStatus: 'unconfirmed',
+      activeRequestId: null,
+      resources: [{ type: 'instance', id: 1, role: 'primary' }],
+      owner: { kind: 'user', id: 1 },
+      canOperate: true,
+      derivedRunState: 'partial',
+      createdAt: '2026-11-30T10:00:00.000Z',
+      updatedAt: '2026-11-30T10:05:00.000Z',
+      context: {
+        entry: {
+          sourceEventIds: [12],
+          returnTo: '/events?view=aggregate&eventId=12',
+        },
+      },
+      lastRequestReconciliation: {
+        requestId: '11111111-1111-4111-8111-111111111111',
+        runId: 'run-1',
+        state: 'partial',
+        resolution: 'outcome_unknown',
+        pendingOperationId: 'prov-op-99',
+        usageStatus: 'partial',
+        knownUsage: { inputTokens: 800, cachedInputTokens: 100, outputTokens: 250 },
+        reasonCode: 'INVESTIGATION_PROVIDER_UNKNOWN',
+      },
+    },
+    ...overrides,
+  } as any;
+}
+
+describe('investigation-detail audit fixes', () => {
+  it('keeps step 2 unfinished on partial/unknown results, exposes reconciliation info, and preserves entry returnTo', () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const controller = makeController({
+      results: {
+        items: [{
+          id: 'res-1',
+          version: 1,
+          requestId: '11111111-1111-4111-8111-111111111111',
+          runId: 'run-1',
+          result: {
+            schemaVersion: 2,
+            subject: { kind: 'resource', resource: { type: 'instance', id: 1 } },
+            summary: '执行结果尚未确认',
+            facts: [],
+            claims: [],
+            hypotheses: [],
+            unresolvedQuestions: [],
+            recommendations: [],
+            problemStatus: 'unconfirmed',
+            rootCauseVerification: { status: 'unverified' },
+            execution: { state: 'partial', stopReason: 'error', reasonCode: 'INVESTIGATION_PROVIDER_UNKNOWN', source: 'runtime' },
+            provenance: { modelVersion: 'deepseek', promptVersion: 'ops@1', toolVersions: {}, usageStatus: 'partial' },
+            createdAt: '2026-11-30T10:02:00.000Z',
+          },
+        }],
+        nextBefore: null,
+      },
+    });
+    controller.detail.derivedRunState = 'unknown';
+
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']),
+      draft: '',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+    }), container);
+
+    const text = container.textContent ?? '';
+    expect(text).not.toContain('② 形成结论 ✓');
+    expect(text).toContain('回执未知 · 待对账');
+    expect(text).toContain('11111111-1111-4111-8111-111111111111');
+    expect(text).toContain('prov-op-99');
+    expect(text).toContain('输入 800');
+
+    const backLink = container.querySelector<HTMLAnchorElement>('.inv-back-btn');
+    expect(backLink?.getAttribute('href')).toBe('/events?view=aggregate&eventId=12');
+    const usageLink = container.querySelector<HTMLAnchorElement>('a[href*="/settings/ai/usage?requestId="]');
+    expect(usageLink?.getAttribute('href')).toContain('11111111-1111-4111-8111-111111111111');
+  });
+
+  it('exposes reopen action on closed investigation with zero action plans and triggers controller.reopen', () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const controller = makeController();
+    controller.detail.lifecycle = 'closed';
+
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']),
+      draft: '',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+    }), container);
+
+    const reopenButtons = Array.from(container.querySelectorAll('button')).filter((btn) => btn.textContent?.includes('重新打开调查'));
+    expect(reopenButtons.length).toBeGreaterThan(0);
+    reopenButtons[0].click();
+    expect(controller.reopen).toHaveBeenCalledOnce();
+  });
+
+  it('filters process tab messages to the selected result runId and supports latestValidResult in handoffText', () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const controller = makeController({
+      history: [
+        { id: 'm1', role: 'assistant', runId: 'run-1', content: 'Run 1 message only', timestamp: '2026-11-30T10:01:00.000Z' },
+        { id: 'm2', role: 'assistant', runId: 'run-2', content: 'Run 2 message hidden', timestamp: '2026-11-30T10:03:00.000Z' },
+      ],
+      results: {
+        items: [{
+          id: 'res-1',
+          version: 1,
+          requestId: 'req-1',
+          runId: 'run-1',
+          result: {
+            schemaVersion: 2,
+            subject: { kind: 'resource', resource: { type: 'instance', id: 1 } },
+            summary: 'Run 1 valid conclusion',
+            facts: [{ statement: 'Observed wait', evidenceIds: ['ev-1'] }],
+            claims: [{ statement: 'Lock contention', kind: 'inference', supportingEvidenceIds: ['ev-1'], contradictingEvidenceIds: [] }],
+            hypotheses: [],
+            unresolvedQuestions: [],
+            recommendations: [],
+            problemStatus: 'unconfirmed',
+            rootCauseVerification: { status: 'unverified' },
+            execution: { state: 'completed', stopReason: 'completed', reasonCode: 'RUNTIME_RESPONSE_READY', source: 'runtime' },
+            provenance: { modelVersion: 'deepseek', promptVersion: 'ops@1', toolVersions: { query_metrics: '1.0.0' }, usageStatus: 'available' },
+            createdAt: '2026-11-30T10:02:00.000Z',
+          },
+        }],
+        nextBefore: null,
+      },
+    });
+
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']),
+      draft: '',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+      detailTab: 'process',
+    }), container);
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('Run 1 message only');
+    expect(text).not.toContain('Run 2 message hidden');
+    expect(text).not.toContain('7:30');
+
+    const handoff = handoffText(controller.detail, undefined, controller.results.items[0]);
+    expect(handoff).toContain('Run 1 valid conclusion');
+    expect(investigationErrorText(new InvestigationApiError(409, 'INVESTIGATION_PROVIDER_UNKNOWN'))).toContain('模型请求回执仍未确认');
+  });
+
+  it('preserves requestedResultVersion on refresh, isolates missing historical run messages, keeps /server-detail returnTo, and avoids false invalid-version disclaimer in handoff', () => {
+    expect(workspaceReturnTo('/server-detail?id=7')).toBe('/server-detail?id=7');
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const v1 = {
+      id: 'res-1', version: 1, requestId: 'req-1', runId: 'run-1',
+      result: {
+        schemaVersion: 2, subject: { kind: 'resource', resource: { type: 'server', id: 7 } },
+        summary: 'V1 valid root analysis', facts: [{ statement: 'F1', evidenceIds: ['ev-1'] }],
+        claims: [{ statement: 'C1 confirmed observation', kind: 'inference', supportingEvidenceIds: ['ev-1'], contradictingEvidenceIds: [] }],
+        hypotheses: [{ statement: 'H1 hypothesis', status: 'unknown', supportingEvidenceIds: [], contradictingEvidenceIds: [] }],
+        unresolvedQuestions: [], recommendations: [], problemStatus: 'unconfirmed',
+        rootCauseVerification: { status: 'unverified' },
+        execution: { state: 'completed', stopReason: 'completed', reasonCode: 'RUNTIME_RESPONSE_READY', source: 'runtime' },
+        provenance: { modelVersion: 'deepseek', promptVersion: 'ops@1', toolVersions: {}, usageStatus: 'available' },
+        createdAt: '2026-11-30T10:00:00.000Z',
+      },
+    };
+    const v2 = { ...v1, id: 'res-2', version: 2, requestId: 'req-2', runId: 'run-2', result: { ...v1.result, summary: 'V2 latest summary' } };
+    const controller = makeController({
+      results: { items: [v2, v1], nextBefore: null },
+      history: [{ id: 'm22', runId: 'run-2', role: 'assistant', content: 'V22 only message' }],
+      historyBefore: 'cursor-1',
+    });
+
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']),
+      draft: '',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+      selectedResultVersion: 1,
+      detailTab: 'process',
+    }), container);
+
+    expect(container.textContent).not.toContain('V22 only message');
+    const emptyState = container.querySelector('app-empty-state') as any;
+    expect(emptyState?.title).toBe('尚未加载第 1 版过程消息');
+    container.querySelector<HTMLButtonElement>('.btn-refresh')!.click();
+    expect(controller.select).toHaveBeenCalledWith('inv-1', 1);
+
+    const histHandoff = handoffText(controller.detail, v1 as any, v2 as any);
+    expect(histHandoff).not.toContain('当前选中版本 V1 无有效定论');
+    expect(histHandoff).toContain('C1 confirmed observation');
+    expect(histHandoff).toContain('H1 hypothesis');
+    expect(histHandoff).toContain('/workbench?investigation=inv-1&resultVersion=1');
+  });
+
+  it('distinguishes pre-request (0-call available), post-usage, unknown/partial, and legacy CONTEXT_UNRECOVERABLE stop reasons in process tab', () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const makeCtxController = (
+      summary: string,
+      usageStatus: 'unavailable' | 'partial' | 'available',
+      reconciliation?: Record<string, unknown> | null,
+      dispatchStatus?: 'not_sent' | 'dispatched' | 'unknown',
+    ) => {
+      const controller = makeController({
+        results: {
+          items: [{
+            id: 'res-ctx', version: 1, requestId: 'req-ctx', runId: 'run-ctx',
+            result: {
+              schemaVersion: 2, subject: { kind: 'resource', resource: { type: 'instance', id: 1 } },
+              summary, facts: [], claims: [], hypotheses: [], unresolvedQuestions: [], recommendations: [],
+              problemStatus: 'unconfirmed', rootCauseVerification: { status: 'unverified' },
+              execution: {
+                state: 'failed', stopReason: 'error', reasonCode: 'CONTEXT_UNRECOVERABLE', source: 'runtime',
+                ...(dispatchStatus ? { dispatchStatus } : {}),
+              },
+              provenance: { modelVersion: 'deepseek', promptVersion: 'ops@1', toolVersions: {}, usageStatus },
+              createdAt: '2026-11-30T10:00:00.000Z',
+            },
+          }],
+          nextBefore: null,
+        },
+      });
+      controller.detail.lastRequestReconciliation = reconciliation === undefined ? null : reconciliation;
+      return controller;
+    };
+
+    // 1. Pre-request 0-call (backend emits dispatchStatus: 'not_sent' and usageStatus: 'available' with 0 known tokens).
+    render(renderInvestigationDetail(makeCtxController(
+      '执行前上下文预算校验未通过（模型请求未发送，本次未消耗模型额度）。',
+      'available',
+      {
+        requestId: 'req-ctx', runId: 'run-ctx', state: 'failed', resolution: 'failed',
+        usageStatus: 'available',
+        knownUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+        reasonCode: 'CONTEXT_UNRECOVERABLE',
+      },
+      'not_sent',
+    ), {
+      permissions: new Set(['*']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {}, detailTab: 'process',
+    }), container);
+    expect(container.textContent).toContain('模型请求未发送，本次未消耗额度');
+    expect(container.textContent).not.toContain('此前已发生的模型调用与用量已按实结算');
+
+    // 1b. R4-saved zero-token dispatched result whose legacy summary falsely wrote "模型请求未发送":
+    // neither with dispatchStatus='dispatched' nor without dispatchStatus may 停止原因 display "模型请求未发送".
+    const readDisplayedStopReason = () => [...container.querySelectorAll('dt')]
+      .find(el => el.textContent?.trim() === '停止原因')?.nextElementSibling?.textContent?.trim() ?? '';
+
+    render(renderInvestigationDetail(makeCtxController(
+      '执行前上下文预算校验未通过（模型请求未发送，本次未消耗模型额度）；请新建分支调查或精简历史线索后重试。',
+      'available',
+      null,
+      'dispatched',
+    ), {
+      permissions: new Set(['*']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {}, detailTab: 'process',
+    }), container);
+    expect(readDisplayedStopReason()).toContain('此前已发生的模型调用与用量已按实结算');
+    expect(readDisplayedStopReason()).not.toContain('模型请求未发送');
+
+    render(renderInvestigationDetail(makeCtxController(
+      '执行前上下文预算校验未通过（模型请求未发送，本次未消耗模型额度）；请新建分支调查或精简历史线索后重试。',
+      'available',
+      null,
+    ), {
+      permissions: new Set(['*']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {}, detailTab: 'process',
+    }), container);
+    expect(readDisplayedStopReason()).toContain('无法确认是否已发送请求');
+    expect(readDisplayedStopReason()).not.toContain('模型请求未发送');
+
+    // 2. Post-usage (>=1 settled call).
+    render(renderInvestigationDetail(makeCtxController(
+      '后续上下文预算校验未通过，执行已中止（此前已发生的模型调用与用量已按实结算）。',
+      'available',
+      {
+        requestId: 'req-ctx', runId: 'run-ctx', state: 'failed', resolution: 'failed',
+        usageStatus: 'available',
+        knownUsage: { inputTokens: 3000, cachedInputTokens: 0, outputTokens: 20 },
+        reasonCode: 'CONTEXT_UNRECOVERABLE',
+      },
+    ), {
+      permissions: new Set(['*']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {}, detailTab: 'process',
+    }), container);
+    expect(container.textContent).toContain('此前已发生的模型调用与用量已按实结算');
+    expect(container.textContent).not.toContain('模型请求未发送，本次未消耗额度');
+
+    // 3. Unknown / partial usage (with confirmed dispatch: must state BOTH dispatched AND unknown usage).
+    render(renderInvestigationDetail(makeCtxController(
+      '后续上下文预算校验未通过，执行已中止（此前已发送模型请求，但存在未确认回执或未知用量，请先核对账本记录，勿自动重放）。',
+      'partial',
+      {
+        requestId: 'req-ctx', runId: 'run-ctx', state: 'failed', resolution: 'outcome_unknown',
+        usageStatus: 'partial',
+        knownUsage: { inputTokens: 800, cachedInputTokens: 0, outputTokens: 0 },
+        reasonCode: 'CONTEXT_UNRECOVERABLE',
+      },
+      'dispatched',
+    ), {
+      permissions: new Set(['*']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {}, detailTab: 'process',
+    }), container);
+    expect(readDisplayedStopReason()).toContain('此前已发送模型请求');
+    expect(readDisplayedStopReason()).toContain('存在未确认回执或未知用量');
+    expect(readDisplayedStopReason()).not.toContain('模型请求未发送');
+    expect(readDisplayedStopReason()).not.toContain('已按实结算');
+
+    // 4. Legacy record missing execution details.
+    render(renderInvestigationDetail(makeCtxController(
+      '历史记录缺少执行与用量明细，无法确认是否已发送模型请求。',
+      'unavailable',
+      null,
+    ), {
+      permissions: new Set(['*']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {}, detailTab: 'process',
+    }), container);
+    expect(container.textContent).toContain('缺少执行与用量明细');
+    expect(container.textContent).not.toContain('模型请求未发送');
+    expect(container.textContent).not.toContain('已按实结算');
+
+    // 5. Pre-upgrade generic summary (usageStatus: 'available', no explicit dispatch sentence):
+    // ordinary viewer and unrelated reconciliation must NOT falsely display "模型请求未发送".
+    render(renderInvestigationDetail(makeCtxController(
+      '执行未完成，请核对停止原因与已保留的检查记录。\n已保留 0 项检查记录；根因与业务恢复尚未验证。',
+      'available',
+      null,
+    ), {
+      permissions: new Set(['*']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {}, detailTab: 'process',
+    }), container);
+    expect(container.textContent).toContain('无法确认是否已发送请求');
+    expect(container.textContent).not.toContain('模型请求未发送');
+
+    render(renderInvestigationDetail(makeCtxController(
+      '执行未完成，请核对停止原因与已保留的检查记录。\n已保留 0 项检查记录；根因与业务恢复尚未验证。',
+      'available',
+      {
+        requestId: 'req-other', runId: 'run-other', state: 'failed', resolution: 'failed',
+        usageStatus: 'available',
+        knownUsage: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 3000 },
+        reasonCode: 'CONTEXT_UNRECOVERABLE',
+      },
+    ), {
+      permissions: new Set(['*']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {}, detailTab: 'process',
+    }), container);
+    expect(container.textContent).toContain('无法确认是否已发送请求');
+    expect(container.textContent).not.toContain('模型请求未发送');
+  });
+});

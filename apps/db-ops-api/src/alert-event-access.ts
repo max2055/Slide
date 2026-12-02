@@ -11,13 +11,37 @@ import { EventInvestigationAccessError, readEventInvestigations } from './alert-
 import { MAX_EVENT_INVESTIGATION_IDS } from './contracts/event-investigation.js';
 const parse = (v: any) => (typeof v === 'string' ? JSON.parse(v) : v);
 
-function hasEventResourceAccess(actor: ActorContext, event: {instance_id: number | null}, episode: unknown, write = false) {
+function hasResourceScopePermission(actor: ActorContext, permission: 'servers:view' | 'network_devices:view') {
+  const [resource] = permission.split(':');
+  return actor.permissions.includes('*')
+    || actor.permissions.includes(permission)
+    || actor.permissions.includes(`${resource}:*`);
+}
+
+export function hasEventResourceAccess(
+  actor: ActorContext,
+  event: { instance_id: number | null; server_id?: number | null; network_device_id?: number | null },
+  episode: unknown,
+  write = false,
+) {
   if (episode !== null && episode !== undefined) {
     const r = parse(episode).resource;
     const ref = RefSchema.parse({ ...r, id: Number(r.id) });
     return write ? canManageResource(actor, ref) : canReadResource(actor, ref);
   }
-  return event.instance_id !== null && hasInstanceAccess(actor, Number(event.instance_id), write ? 'read-write' : 'read-only');
+  const targets = [
+    event.instance_id !== null && event.instance_id !== undefined ? 'instance' : null,
+    event.server_id !== null && event.server_id !== undefined ? 'server' : null,
+    event.network_device_id !== null && event.network_device_id !== undefined ? 'network_device' : null,
+  ].filter(Boolean);
+  if (targets.length !== 1) return false;
+  if (event.instance_id !== null && event.instance_id !== undefined) {
+    return hasInstanceAccess(actor, Number(event.instance_id), write ? 'read-write' : 'read-only');
+  }
+  const ref = event.server_id !== null && event.server_id !== undefined
+    ? { type: 'server' as const, id: Number(event.server_id) }
+    : { type: 'network_device' as const, id: Number(event.network_device_id) };
+  return write ? canManageResource(actor, ref) : canReadResource(actor, ref);
 }
 
 export async function eventResourceAccess(actor: ActorContext, event: any, write = false) {
@@ -73,7 +97,18 @@ async function scope(actor: ActorContext) {
       return canReadResource(actor, RefSchema.parse({ ...r, id: Number(r.id) }));
     })
     .map((row) => Number(row.event_id));
-  return { allowed_instance_ids: getAccessibleInstanceIds(actor), allowed_event_ids: ids };
+  const allowed_server_ids = hasResourceScopePermission(actor, 'servers:view')
+    ? (actor.resourceBoundary ? actor.resourceBoundary.serverIds : null)
+    : [];
+  const allowed_network_device_ids = hasResourceScopePermission(actor, 'network_devices:view')
+    ? (actor.resourceBoundary ? actor.resourceBoundary.networkDeviceIds : null)
+    : [];
+  return {
+    allowed_instance_ids: getAccessibleInstanceIds(actor),
+    allowed_event_ids: ids,
+    allowed_server_ids,
+    allowed_network_device_ids,
+  };
 }
 
 function eventInvestigationIds(request: FastifyRequest, batch: boolean): number[] | null {
@@ -151,11 +186,17 @@ export async function registerEventReadRoutes(app: FastifyInstance, verify: preH
           try {
             // Exact authorized resource filtering replaces global instance scope
             // and preserves legacy server/network event identities.
-            const s = resource ? { allowed_instance_ids: null, allowed_event_ids: undefined } : await scope(actor);
+            const s = resource
+              ? { allowed_instance_ids: null, allowed_event_ids: undefined, allowed_server_ids: undefined, allowed_network_device_ids: undefined }
+              : await scope(actor);
             result = path === '/stats'
-              ? await alertEventService.getEventStats(s.allowed_instance_ids, s.allowed_event_ids, { strict: true })
+              ? await alertEventService.getEventStats(s.allowed_instance_ids, s.allowed_event_ids, {
+                strict: true, allowed_server_ids: s.allowed_server_ids, allowed_network_device_ids: s.allowed_network_device_ids,
+              })
               : path === '/mttr'
-                ? await alertEventService.getMTTRStats(s.allowed_instance_ids, s.allowed_event_ids, { strict: true })
+                ? await alertEventService.getMTTRStats(s.allowed_instance_ids, s.allowed_event_ids, {
+                  strict: true, allowed_server_ids: s.allowed_server_ids, allowed_network_device_ids: s.allowed_network_device_ids,
+                })
                 : path === '/search'
                   ? await alertEventService.searchEvents({ ...query, ...s, instance_id: instanceId, strict: true })
                   : await alertEventService.getEvents({ ...query, ...s, instance_id: instanceId, ...(resource ? { resource, from, to } : {}), strict: true });

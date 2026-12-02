@@ -537,6 +537,16 @@ export function syncUrlWithTab(host: SettingsHost, tab: Tab, replace: boolean) {
   const activeEventContext = tab === 'events' && currentPath === targetPath
     && url.searchParams.get('view') === 'aggregate' && url.searchParams.get('eventList') === 'active';
   if (tab !== 'investigations' && !activeEventContext) url.searchParams.delete('investigation');
+  if (!replace && url.searchParams.has('resource')) {
+    url.searchParams.delete('resource');
+    url.searchParams.delete('from');
+    url.searchParams.delete('to');
+    url.searchParams.delete('returnTo');
+    if (url.searchParams.get('view') === 'events') url.searchParams.delete('view');
+  }
+  if (!replace && tab === 'events' && url.searchParams.get('tab') === 'events') {
+    url.searchParams.delete('tab');
+  }
 
   if (tab === "chat" && host.sessionKey) {
     url.searchParams.set("session", host.sessionKey);
@@ -551,6 +561,7 @@ export function syncUrlWithTab(host: SettingsHost, tab: Tab, replace: boolean) {
   }
 
   updateBrowserHistory(url, replace);
+  if (!replace) window.dispatchEvent(new CustomEvent('slide-url-sync'));
 }
 
 export function syncUrlWithSessionKey(host: SettingsHost, sessionKey: string, replace: boolean) {
