@@ -224,7 +224,10 @@ describe.skipIf(!enabled)('authorized real collectors to existing events', () =>
       agents.get(target.id)!.getMib().setScalarValue('uptime',6000);
       const recovered = await collect('recover');
       expect(recovered).toHaveLength(1);
-      expect(recovered[0].payload).toMatchObject({ state: 'closed', recovery_count: 1 });
+      expect(recovered[0]).toMatchObject({
+        event_id: opened[0].event_id,
+        payload: { episode_id: opened[0].payload.episode_id, state: 'closed', recovery_count: 1, last: { value: 60 } },
+      });
       result.history = await call('GET', `/api/metrics/template-events/${opened[0].event_id}`);
       result.event = await call('GET', `/api/alerts/events/${opened[0].event_id}`);
       result.logs = await call('GET', `/api/alerts/events/${opened[0].event_id}/logs`);
@@ -249,14 +252,19 @@ describe.skipIf(!enabled)('authorized real collectors to existing events', () =>
           const errors: string[] = [];
           page.on('pageerror', e => errors.push(e.message));
           await page.addInitScript(t => { (globalThis as any).localStorage.setItem('token', t); (globalThis as any).localStorage.setItem('permissions', JSON.stringify(['*'])); }, token);
-          await page.goto(`${url}/e2e/fixtures/max239-snmp-flow.html?view=aggregate`);
+          const fixtureUrl = `${url}/e2e/fixtures/max239-snmp-flow.html?view=aggregate`;
+          await page.goto(fixtureUrl);
           const events = page.locator('event-management-page');
           await events.getByRole('button', { name: /^已解决/ }).click();
-          await events.getByText(`模板事件：${target.metric}`, { exact: true }).first().click();
+          await events.getByRole('button', { name: `查看事件 #${opened[0].event_id} 详情`, exact: true }).click();
+          await events.getByText('更多事件记录与操作', { exact: true }).click();
           const facts = events.locator('template-event-evidence');
           await facts.getByText('查看触发与恢复证据', { exact: true }).click();
-          await browserExpect(facts.getByText(result.history.episode.episode_id, { exact: true })).toBeVisible();
-          await browserExpect(facts.getByText('已恢复', { exact: false }).first()).toBeVisible();
+          const episode = recovered[0].payload;
+          await browserExpect(facts.getByText(episode.episode_id, { exact: true })).toBeVisible();
+          await browserExpect(facts.getByText('本次阈值已恢复', { exact: true })).toBeVisible();
+          await browserExpect(facts.locator('dt:text-is("本次末次值 / 判定时间") + dd')).toHaveText(`${episode.last.value} / ${episode.last.at}`);
+          await browserExpect(facts.locator('dt:text-is("恢复次数 / 时间") + dd')).toHaveText(`${episode.recovery_count} / ${episode.closed_at}`);
           for (const size of [{ width:1440,height:900 },{ width:1366,height:768 },{ width:1920,height:1080 }]) {
             await page.setViewportSize(size); await facts.scrollIntoViewIfNeeded();
             await page.screenshot({ path: join(output, `snmp-v${target.protocol}-${size.width}x${size.height}.png`), fullPage: true });
@@ -264,6 +272,14 @@ describe.skipIf(!enabled)('authorized real collectors to existing events', () =>
           }
           await facts.getByRole('button', { name: '刷新', exact: true }).focus();
           expect(await facts.getByRole('button', { name: '刷新', exact: true }).evaluate(e => e === (e.getRootNode() as any).activeElement)).toBe(true);
+          // #1046: initialize the browser fixture from the test identity's actual permissions.
+          const deniedPage = await browser.newPage({ storageState: {
+            cookies: [], origins: [{ origin: url, localStorage: [{ name: 'permissions', value: '[]' }] }],
+          } });
+          await deniedPage.goto(fixtureUrl);
+          await browserExpect(deniedPage.getByText('无访问权限', { exact: true })).toBeVisible();
+          await browserExpect(deniedPage.locator('event-management-page')).toHaveCount(0);
+          result.browser.permissionDenied = true;
           expect(errors).toEqual([]); result.browser.passed = true;
         } finally {
           await browser?.close();
