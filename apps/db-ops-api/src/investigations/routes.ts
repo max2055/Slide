@@ -1,3 +1,4 @@
+import { hasPermission } from '../auth/require-permission.js';
 import { registerInvestigationEntryRoutes } from './entry-routes.js';
 import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest, FastifyReply, preHandlerHookHandler } from 'fastify';
@@ -138,7 +139,50 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
     const canOperate = await workflow.canOperate(actor, id);
     const legacyAnalysis = await legacy.read(actor, id);
     const sourceEventIds = await automaticSourceEventIds(actor, record);
+    let lastRequestReconciliation: {
+      requestId: string; runId: string | null; state: string; resolution: string | null;
+      pendingOperationId: string | null; usageStatus: 'available' | 'partial' | 'unavailable';
+      knownUsage: { inputTokens: number; cachedInputTokens: number; outputTokens: number } | null;
+      reasonCode: string | null;
+    } | null = null;
+    const targetRequestId = record.activeRequestId ?? run?.requestId ?? null;
+    const actorPermissions = new Set(actor.permissions);
+    const canReadGovernanceUsage = hasPermission(actorPermissions, 'ai:view') && hasPermission(actorPermissions, 'config:manage');
+    if (targetRequestId && canReadGovernanceUsage) {
+      const pool = dbConnection.getPool();
+      if (pool) {
+        const [runRows] = await pool.execute<any[]>(
+          `SELECT id, state, result_json FROM agent_runs WHERE CAST(idempotency_key AS BINARY) = CAST(? AS BINARY) LIMIT 1`,
+          [`investigation:${targetRequestId}`],
+        );
+        const ar = runRows[0];
+        if (ar) {
+          const decoded = typeof ar.result_json === 'string' ? JSON.parse(ar.result_json) : ar.result_json;
+          const exec = decoded?.investigationExecution;
+          const usage = exec?.usage;
+          const hasSubtotal = Boolean(usage && (Number(usage.inputTokens ?? 0) + Number(usage.outputTokens ?? 0)) > 0);
+          const pending = Boolean(exec?.provider) || Object.values(exec?.tools ?? {}).some((t: any) => t?.status === 'running');
+          const usageStatus: 'available' | 'partial' | 'unavailable' = exec && !exec.usageUnknown && !pending
+            ? 'available' : hasSubtotal ? 'partial' : 'unavailable';
+          lastRequestReconciliation = {
+            requestId: targetRequestId,
+            runId: String(ar.id),
+            state: String(ar.state),
+            resolution: decoded?.resolution?.kind ?? (pending ? 'outcome_unknown' : null),
+            pendingOperationId: exec?.provider?.sourceRequestId ?? exec?.provider?.id ?? null,
+            usageStatus,
+            knownUsage: usage ? {
+              inputTokens: Number(usage.inputTokens ?? 0),
+              cachedInputTokens: Number(usage.cachedInputTokens ?? 0),
+              outputTokens: Number(usage.outputTokens ?? 0),
+            } : null,
+            reasonCode: decoded?.resolution?.reasonCode ?? exec?.terminal?.reasonCode ?? null,
+          };
+        }
+      }
+    }
     return { ...record, canOperate, legacyAnalysis, ...(sourceEventIds.length ? { sourceEventIds } : {}),
+      ...(lastRequestReconciliation ? { lastRequestReconciliation } : {}),
       derivedRunState: run ? run.resolution === 'outcome_unknown' ? 'unknown' : run.state : record.activeRequestId ? 'queued' : null,
       latestResult: results.items[0] ?? null, watermark: snapshot.watermark };
   });

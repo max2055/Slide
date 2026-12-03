@@ -9533,6 +9533,10 @@
             "type": "string"
           },
           {
+            "const": "INVESTIGATION_PROVIDER_UNKNOWN",
+            "type": "string"
+          },
+          {
             "const": "VERSION_CONFLICT",
             "type": "string"
           },
@@ -9581,6 +9585,9 @@
           "expiryReason": {
             "const": "RETENTION_EXPIRED",
             "type": "string"
+          },
+          "failureReceipt": {
+            "type": "boolean"
           },
           "id": {
             "maxLength": 128,
@@ -9677,6 +9684,10 @@
           },
           "summary": {
             "maxLength": 2000,
+            "type": "string"
+          },
+          "toolName": {
+            "maxLength": 64,
             "type": "string"
           }
         },
@@ -9924,6 +9935,46 @@
                               "type": "array",
                               "uniqueItems": true
                             },
+                            "faultVerifications": {
+                              "items": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "basis": {
+                                    "maxLength": 2000,
+                                    "minLength": 1,
+                                    "pattern": "\\S",
+                                    "type": "string"
+                                  },
+                                  "faultEvidenceIds": {
+                                    "items": {
+                                      "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                                      "type": "string"
+                                    },
+                                    "maxItems": 100,
+                                    "minItems": 1,
+                                    "type": "array",
+                                    "uniqueItems": true
+                                  },
+                                  "proofEvidenceIds": {
+                                    "items": {
+                                      "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                                      "type": "string"
+                                    },
+                                    "maxItems": 100,
+                                    "minItems": 0,
+                                    "type": "array",
+                                    "uniqueItems": true
+                                  }
+                                },
+                                "required": [
+                                  "faultEvidenceIds"
+                                ],
+                                "type": "object"
+                              },
+                              "maxItems": 50,
+                              "minItems": 1,
+                              "type": "array"
+                            },
                             "from": {
                               "maxLength": 32,
                               "minLength": 1,
@@ -10025,6 +10076,46 @@
                               "minItems": 0,
                               "type": "array",
                               "uniqueItems": true
+                            },
+                            "faultVerifications": {
+                              "items": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "basis": {
+                                    "maxLength": 2000,
+                                    "minLength": 1,
+                                    "pattern": "\\S",
+                                    "type": "string"
+                                  },
+                                  "faultEvidenceIds": {
+                                    "items": {
+                                      "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                                      "type": "string"
+                                    },
+                                    "maxItems": 100,
+                                    "minItems": 1,
+                                    "type": "array",
+                                    "uniqueItems": true
+                                  },
+                                  "proofEvidenceIds": {
+                                    "items": {
+                                      "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                                      "type": "string"
+                                    },
+                                    "maxItems": 100,
+                                    "minItems": 0,
+                                    "type": "array",
+                                    "uniqueItems": true
+                                  }
+                                },
+                                "required": [
+                                  "faultEvidenceIds"
+                                ],
+                                "type": "object"
+                              },
+                              "maxItems": 50,
+                              "minItems": 1,
+                              "type": "array"
                             },
                             "from": {
                               "maxLength": 32,
@@ -10161,6 +10252,46 @@
                               "type": "array",
                               "uniqueItems": true
                             },
+                            "faultVerifications": {
+                              "items": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "basis": {
+                                    "maxLength": 2000,
+                                    "minLength": 1,
+                                    "pattern": "\\S",
+                                    "type": "string"
+                                  },
+                                  "faultEvidenceIds": {
+                                    "items": {
+                                      "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                                      "type": "string"
+                                    },
+                                    "maxItems": 100,
+                                    "minItems": 1,
+                                    "type": "array",
+                                    "uniqueItems": true
+                                  },
+                                  "proofEvidenceIds": {
+                                    "items": {
+                                      "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                                      "type": "string"
+                                    },
+                                    "maxItems": 100,
+                                    "minItems": 0,
+                                    "type": "array",
+                                    "uniqueItems": true
+                                  }
+                                },
+                                "required": [
+                                  "faultEvidenceIds"
+                                ],
+                                "type": "object"
+                              },
+                              "maxItems": 50,
+                              "minItems": 1,
+                              "type": "array"
+                            },
                             "from": {
                               "maxLength": 32,
                               "minLength": 1,
@@ -10293,6 +10424,46 @@
                       "minItems": 0,
                       "type": "array",
                       "uniqueItems": true
+                    },
+                    "faultVerifications": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "basis": {
+                            "maxLength": 2000,
+                            "minLength": 1,
+                            "pattern": "\\S",
+                            "type": "string"
+                          },
+                          "faultEvidenceIds": {
+                            "items": {
+                              "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                              "type": "string"
+                            },
+                            "maxItems": 100,
+                            "minItems": 1,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "proofEvidenceIds": {
+                            "items": {
+                              "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                              "type": "string"
+                            },
+                            "maxItems": 100,
+                            "minItems": 0,
+                            "type": "array",
+                            "uniqueItems": true
+                          }
+                        },
+                        "required": [
+                          "faultEvidenceIds"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 50,
+                      "minItems": 1,
+                      "type": "array"
                     },
                     "from": {
                       "maxLength": 32,
@@ -10564,6 +10735,46 @@
                         "type": "array",
                         "uniqueItems": true
                       },
+                      "faultVerifications": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "basis": {
+                              "maxLength": 2000,
+                              "minLength": 1,
+                              "pattern": "\\S",
+                              "type": "string"
+                            },
+                            "faultEvidenceIds": {
+                              "items": {
+                                "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                                "type": "string"
+                              },
+                              "maxItems": 100,
+                              "minItems": 1,
+                              "type": "array",
+                              "uniqueItems": true
+                            },
+                            "proofEvidenceIds": {
+                              "items": {
+                                "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                                "type": "string"
+                              },
+                              "maxItems": 100,
+                              "minItems": 0,
+                              "type": "array",
+                              "uniqueItems": true
+                            }
+                          },
+                          "required": [
+                            "faultEvidenceIds"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 50,
+                        "minItems": 1,
+                        "type": "array"
+                      },
                       "from": {
                         "maxLength": 32,
                         "minLength": 1,
@@ -10665,6 +10876,46 @@
                         "minItems": 0,
                         "type": "array",
                         "uniqueItems": true
+                      },
+                      "faultVerifications": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "basis": {
+                              "maxLength": 2000,
+                              "minLength": 1,
+                              "pattern": "\\S",
+                              "type": "string"
+                            },
+                            "faultEvidenceIds": {
+                              "items": {
+                                "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                                "type": "string"
+                              },
+                              "maxItems": 100,
+                              "minItems": 1,
+                              "type": "array",
+                              "uniqueItems": true
+                            },
+                            "proofEvidenceIds": {
+                              "items": {
+                                "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                                "type": "string"
+                              },
+                              "maxItems": 100,
+                              "minItems": 0,
+                              "type": "array",
+                              "uniqueItems": true
+                            }
+                          },
+                          "required": [
+                            "faultEvidenceIds"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 50,
+                        "minItems": 1,
+                        "type": "array"
                       },
                       "from": {
                         "maxLength": 32,
@@ -10801,6 +11052,46 @@
                         "type": "array",
                         "uniqueItems": true
                       },
+                      "faultVerifications": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "basis": {
+                              "maxLength": 2000,
+                              "minLength": 1,
+                              "pattern": "\\S",
+                              "type": "string"
+                            },
+                            "faultEvidenceIds": {
+                              "items": {
+                                "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                                "type": "string"
+                              },
+                              "maxItems": 100,
+                              "minItems": 1,
+                              "type": "array",
+                              "uniqueItems": true
+                            },
+                            "proofEvidenceIds": {
+                              "items": {
+                                "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                                "type": "string"
+                              },
+                              "maxItems": 100,
+                              "minItems": 0,
+                              "type": "array",
+                              "uniqueItems": true
+                            }
+                          },
+                          "required": [
+                            "faultEvidenceIds"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 50,
+                        "minItems": 1,
+                        "type": "array"
+                      },
                       "from": {
                         "maxLength": 32,
                         "minLength": 1,
@@ -10933,6 +11224,46 @@
                 "minItems": 0,
                 "type": "array",
                 "uniqueItems": true
+              },
+              "faultVerifications": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "basis": {
+                      "maxLength": 2000,
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "type": "string"
+                    },
+                    "faultEvidenceIds": {
+                      "items": {
+                        "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                        "type": "string"
+                      },
+                      "maxItems": 100,
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "proofEvidenceIds": {
+                      "items": {
+                        "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                        "type": "string"
+                      },
+                      "maxItems": 100,
+                      "minItems": 0,
+                      "type": "array",
+                      "uniqueItems": true
+                    }
+                  },
+                  "required": [
+                    "faultEvidenceIds"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 50,
+                "minItems": 1,
+                "type": "array"
               },
               "from": {
                 "maxLength": 32,
@@ -11173,6 +11504,46 @@
                     "type": "array",
                     "uniqueItems": true
                   },
+                  "faultVerifications": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "basis": {
+                          "maxLength": 2000,
+                          "minLength": 1,
+                          "pattern": "\\S",
+                          "type": "string"
+                        },
+                        "faultEvidenceIds": {
+                          "items": {
+                            "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
+                        },
+                        "proofEvidenceIds": {
+                          "items": {
+                            "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "minItems": 0,
+                          "type": "array",
+                          "uniqueItems": true
+                        }
+                      },
+                      "required": [
+                        "faultEvidenceIds"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 50,
+                    "minItems": 1,
+                    "type": "array"
+                  },
                   "from": {
                     "maxLength": 32,
                     "minLength": 1,
@@ -11274,6 +11645,46 @@
                     "minItems": 0,
                     "type": "array",
                     "uniqueItems": true
+                  },
+                  "faultVerifications": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "basis": {
+                          "maxLength": 2000,
+                          "minLength": 1,
+                          "pattern": "\\S",
+                          "type": "string"
+                        },
+                        "faultEvidenceIds": {
+                          "items": {
+                            "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
+                        },
+                        "proofEvidenceIds": {
+                          "items": {
+                            "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "minItems": 0,
+                          "type": "array",
+                          "uniqueItems": true
+                        }
+                      },
+                      "required": [
+                        "faultEvidenceIds"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 50,
+                    "minItems": 1,
+                    "type": "array"
                   },
                   "from": {
                     "maxLength": 32,
@@ -11409,6 +11820,46 @@
                     "minItems": 0,
                     "type": "array",
                     "uniqueItems": true
+                  },
+                  "faultVerifications": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "basis": {
+                          "maxLength": 2000,
+                          "minLength": 1,
+                          "pattern": "\\S",
+                          "type": "string"
+                        },
+                        "faultEvidenceIds": {
+                          "items": {
+                            "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
+                        },
+                        "proofEvidenceIds": {
+                          "items": {
+                            "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$",
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "minItems": 0,
+                          "type": "array",
+                          "uniqueItems": true
+                        }
+                      },
+                      "required": [
+                        "faultEvidenceIds"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 50,
+                    "minItems": 1,
+                    "type": "array"
                   },
                   "from": {
                     "maxLength": 32,
@@ -14132,6 +14583,22 @@
           "execution": {
             "additionalProperties": false,
             "properties": {
+              "dispatchStatus": {
+                "anyOf": [
+                  {
+                    "const": "not_sent",
+                    "type": "string"
+                  },
+                  {
+                    "const": "dispatched",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  }
+                ]
+              },
               "reasonCode": {
                 "maxLength": 128,
                 "minLength": 1,
@@ -14815,6 +15282,22 @@
                     "execution": {
                       "additionalProperties": false,
                       "properties": {
+                        "dispatchStatus": {
+                          "anyOf": [
+                            {
+                              "const": "not_sent",
+                              "type": "string"
+                            },
+                            {
+                              "const": "dispatched",
+                              "type": "string"
+                            },
+                            {
+                              "const": "unknown",
+                              "type": "string"
+                            }
+                          ]
+                        },
                         "reasonCode": {
                           "maxLength": 128,
                           "minLength": 1,
@@ -16766,6 +17249,182 @@
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
+          },
+          "reconciliation": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "chargedCostMicros": {
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "chargedTokens": {
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "createdAt": {
+                    "type": "string"
+                  },
+                  "currency": {
+                    "pattern": "^[A-Z]{3}$",
+                    "type": "string"
+                  },
+                  "knownUsage": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "cachedInputTokens": {
+                            "maximum": 9007199254740991,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "inputTokens": {
+                            "maximum": 9007199254740991,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "outputTokens": {
+                            "maximum": 9007199254740991,
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "inputTokens",
+                          "cachedInputTokens",
+                          "outputTokens"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "mode": {
+                    "anyOf": [
+                      {
+                        "const": "automatic",
+                        "type": "string"
+                      },
+                      {
+                        "const": "manual",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "operationId": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "pendingOperationId": {
+                    "anyOf": [
+                      {
+                        "maxLength": 256,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "providerPending": {
+                    "type": "boolean"
+                  },
+                  "requestId": {
+                    "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                    "type": "string"
+                  },
+                  "reservedCostMicros": {
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "reservedTokens": {
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "settledAt": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "state": {
+                    "anyOf": [
+                      {
+                        "const": "reserved",
+                        "type": "string"
+                      },
+                      {
+                        "const": "sent",
+                        "type": "string"
+                      },
+                      {
+                        "const": "settled",
+                        "type": "string"
+                      },
+                      {
+                        "const": "unknown",
+                        "type": "string"
+                      },
+                      {
+                        "const": "cancelled",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "usageStatus": {
+                    "anyOf": [
+                      {
+                        "const": "available",
+                        "type": "string"
+                      },
+                      {
+                        "const": "partial",
+                        "type": "string"
+                      },
+                      {
+                        "const": "unavailable",
+                        "type": "string"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "requestId",
+                  "operationId",
+                  "state",
+                  "mode",
+                  "currency",
+                  "reservedTokens",
+                  "chargedTokens",
+                  "reservedCostMicros",
+                  "chargedCostMicros",
+                  "usageStatus",
+                  "knownUsage",
+                  "providerPending",
+                  "pendingOperationId",
+                  "settledAt",
+                  "createdAt"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "reservedTokens": {
             "maximum": 9007199254740991,
@@ -53268,6 +53927,22 @@
               "execution": {
                 "additionalProperties": false,
                 "properties": {
+                  "dispatchStatus": {
+                    "anyOf": [
+                      {
+                        "const": "not_sent",
+                        "type": "string"
+                      },
+                      {
+                        "const": "dispatched",
+                        "type": "string"
+                      },
+                      {
+                        "const": "unknown",
+                        "type": "string"
+                      }
+                    ]
+                  },
                   "reasonCode": {
                     "maxLength": 128,
                     "minLength": 1,

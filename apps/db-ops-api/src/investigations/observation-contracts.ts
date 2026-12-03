@@ -7,9 +7,10 @@ const utc = Type.String({ format: 'date-time' });
 const resource = Type.Object({ type: Type.Union([Type.Literal('instance'), Type.Literal('server'), Type.Literal('network_device')]), id: Type.Integer({ minimum: 1 }) }, strict);
 export const InvestigationEvidenceSchema = Type.Object({
   id, investigationId: id, requestId: id, runId: id, source: Type.String({ maxLength: 128 }), summary: Type.String({ maxLength: 2000 }),
+  toolName: Type.Optional(Type.String({ maxLength: 64 })),
   resources: Type.Array(resource, { maxItems: 20 }), observedFrom: Type.Union([utc, Type.Null()]), observedTo: Type.Union([utc, Type.Null()]), collectedAt: utc,
   contentHash: Type.String({ pattern: '^[a-f0-9]{64}$' }), expiresAt: utc, status: Type.Union([Type.Literal('available'), Type.Literal('expired')]),
-  expiryReason: Type.Optional(Type.Literal('RETENTION_EXPIRED')), raw: Type.Optional(Type.Unknown()),
+  expiryReason: Type.Optional(Type.Literal('RETENTION_EXPIRED')), failureReceipt: Type.Optional(Type.Boolean()), raw: Type.Optional(Type.Unknown()),
 }, { $id: 'InvestigationEvidence', ...strict });
 export const InvestigationReplaySchema = Type.Object({ events: Type.Array(InvestigationStreamEventSchema, { maxItems: 200 }), nextCursor: ordinal,
   hasMore: Type.Boolean(), replayRequired: Type.Boolean(), watermark: ordinal, code: Type.Optional(Type.Literal('replay_required')) }, { $id: 'InvestigationReplay', ...strict });

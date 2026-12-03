@@ -133,6 +133,9 @@ function inspectionNote(server: ServerReportEntry): string {
   if (server.reachability_score === 0) {
     return server.health_status === 'unknown' ? '最近连接检查失败，缺少有效采集样本' : '最近连接检查失败';
   }
+  if (server.health_status === 'warning' && server.metrics_fresh && server.metrics_summary.disk_usage_pct === null) {
+    return '缺少磁盘挂载指标，不判定为健康';
+  }
   return server.health_status === 'unknown' ? '缺少有效采集样本' : '';
 }
 
@@ -176,9 +179,30 @@ export class ServerReportService {
     for (const server of servers) {
       // Get latest metric values
       const semantic=await resourceMetricRead(userActor ?? {userId:0,username:'server-report',roles:[],permissions:['servers:view'],instanceScopes:{},sessionVersion:0,requestId:`server-report:${server.id}`},{type:'server',id:server.id}, {}, userActor ? metricConsumerService : internalMetricConsumerService);
-      const aliases:Record<string,string>={'linux.cpu.user_system_percent':'cpu_usage','linux.memory.used_percent':'memory_usage'};
-      const rows=semantic.metrics.filter(r=>aliases[r.metric_id]&&Object.keys(r.dimensions).length===0&&r.quality.status==='good'&&r.freshness==='fresh')
-        .flatMap(r=>r.value&&'value'in r.value?[{metric_name:aliases[r.metric_id],metric_value:r.value.value,dimensions:r.dimensions,recorded_at:r.recorded_at}]:[]);
+      const scalarAliases:Record<string,string>={
+        'linux.cpu.user_system_percent':'cpu_usage',
+        'linux.memory.used_percent':'memory_usage',
+        'linux.load.one_minute':'load_1min',
+      };
+      const rows=semantic.metrics.filter(r=>r.quality.status==='good'&&r.freshness==='fresh')
+        .flatMap(r=>{
+          if(!r.value||!('value'in r.value))return [];
+          const val=Number(r.value.value);
+          if(scalarAliases[r.metric_id]&&Object.keys(r.dimensions).length===0){
+            return [{metric_name:scalarAliases[r.metric_id],metric_value:val,dimensions:r.dimensions,recorded_at:r.recorded_at}];
+          }
+          if(r.metric_id==='linux.filesystem.used_ratio'&&r.dimensions?.mount){
+            const pct=val<=1?Math.round(val*10000)/100:val;
+            return [{metric_name:'disk_usage',metric_value:pct,dimensions:r.dimensions,recorded_at:r.recorded_at}];
+          }
+          if(r.metric_id==='linux.network.events_total'&&(r.dimensions?.event==='errors'||r.dimensions?.event==='drops')){
+            return [{metric_name:r.dimensions.event==='errors'?'network_rx_errors':'network_rx_drops',metric_value:val,dimensions:r.dimensions,recorded_at:r.recorded_at}];
+          }
+          if(r.metric_id==='linux.block.io_time_ms_total'){
+            return [{metric_name:'disk_io_time_ms',metric_value:val,dimensions:r.dimensions,recorded_at:r.recorded_at}];
+          }
+          return [];
+        });
       const metrics: Record<string, number> = {};
       const diskMetrics: { mount: string; value: number }[] = [];
       let networkErrors = 0;
@@ -221,11 +245,11 @@ export class ServerReportService {
       const cpu_score = scorePercentile(metrics.cpu_usage ?? null);
       const memory_score = scorePercentile(metrics.memory_usage ?? null);
 
-      // Disk: avg across mount points
+      // Disk: score by worst mount usage so one nearly-full mount is never masked by empty mounts.
       let disk_score = 0;
-      if (diskMetrics.length > 0) {
-        const avgDisk = diskMetrics.reduce((s, m) => s + m.value, 0) / diskMetrics.length;
-        disk_score = scorePercentile(avgDisk);
+      const maxDisk = diskMetrics.length > 0 ? Math.max(...diskMetrics.map(m => m.value)) : null;
+      if (maxDisk !== null) {
+        disk_score = scorePercentile(maxDisk);
       }
 
       const load_score = scoreLoad(metrics.load_1min ?? null);
@@ -247,8 +271,16 @@ export class ServerReportService {
       const overall_score = knownWeight > 0 && hasHealthEvidence
         ? Math.round(weighted.reduce((sum, [score, weight]) => score === null ? sum : sum + score * weight, 0) / knownWeight)
         : 0;
-      const health_status: ServerReportEntry['health_status'] = !hasHealthEvidence || knownWeight === 0
+      const rawStatus: ServerReportEntry['health_status'] = !hasHealthEvidence || knownWeight === 0
         ? 'unknown' : overall_score >= 80 ? 'healthy' : overall_score >= 60 ? 'warning' : 'critical';
+      // Missing disk mount observations cannot confirm healthy; critical/warning mount pressure caps status.
+      const health_status: ServerReportEntry['health_status'] = rawStatus === 'healthy' && diskMetrics.length === 0
+        ? 'warning'
+        : maxDisk !== null && maxDisk >= 90
+          ? 'critical'
+          : maxDisk !== null && maxDisk >= 80 && rawStatus === 'healthy'
+            ? 'warning'
+            : rawStatus;
 
       serverEntries.push({
         semantic_metrics: semantic.semantic_metrics,
@@ -269,10 +301,7 @@ export class ServerReportService {
         metrics_summary: {
           cpu_usage_pct: metrics.cpu_usage ?? null,
           memory_usage_pct: metrics.memory_usage ?? null,
-          disk_usage_pct:
-            diskMetrics.length > 0
-              ? Math.round(diskMetrics.reduce((s, m) => s + m.value, 0) / diskMetrics.length * 100) / 100
-              : null,
+          disk_usage_pct: maxDisk !== null ? Math.round(maxDisk * 100) / 100 : null,
           load_1min: metrics.load_1min ?? null,
           network_errors: networkSeen ? networkErrors : null,
           network_drops: networkSeen ? networkDrops : null,
@@ -292,8 +321,8 @@ export class ServerReportService {
 
     for (const entry of serverEntries) {
       if (entry.health_status === 'unknown') unknown_count++;
-      else if (entry.overall_score >= 80) healthy_count++;
-      else if (entry.overall_score >= 60) warning_count++;
+      else if (entry.health_status === 'healthy') healthy_count++;
+      else if (entry.health_status === 'warning') warning_count++;
       else critical_count++;
     }
 

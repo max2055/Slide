@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { RegisteredActionEnvironment, readProtectedActionFile } from '../action-environment.js';
 import { OperationsError, operationsContentHash } from '../contracts.js';
 import { RestartDemoServiceAdapter } from './adapters/restart-demo-service.js';
-import { ActionEvidenceAdapter, type ActionHealthSource } from './evidence-adapter.js';
+import { ActionEvidenceAdapter, normalizeActionCheckEndpoint, normalizeActionCheckOperation, type ActionHealthSource, type ActionVerifiedCheck } from './evidence-adapter.js';
 import type { ActionAdapter } from './executor.js';
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -17,9 +17,15 @@ const unavailable = () => new OperationsError('OPERATIONS_DEPENDENCY_UNAVAILABLE
 /** Bounded, read-only collector protocol. History must already exist; never
  * backfill observations or derive service health from the executor's exit code. */
 export class HttpActionHealthSource implements ActionHealthSource {
-  constructor(private readonly base: URL) {
+  readonly collectorUrl: string;
+  readonly endpoint?: string;
+  readonly operation?: string;
+  constructor(private readonly base: URL, check?: ActionVerifiedCheck) {
     if (base.username || base.password || base.search || base.hash
       || !(base.protocol === 'https:' || (base.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(base.hostname)))) throw unavailable();
+    this.collectorUrl = base.toString();
+    if (check?.endpoint?.trim()) this.endpoint = normalizeActionCheckEndpoint(check.endpoint);
+    if (check?.operation?.trim()) this.operation = normalizeActionCheckOperation(check.operation);
   }
   private async read(mode: string, from?: string, until?: string): Promise<unknown> {
     const url = new URL(this.base);
@@ -68,10 +74,18 @@ export async function loadActionRuntimePorts(env: Env) {
     const { manifest, target, adapter } = await loadActionAdapter(env, true);
     const bytes = Buffer.from(await readProtectedActionFile(env.OPERATIONS_ACTION_VERIFIER_FILE, 16_384));
     if (createHash('sha256').update(bytes).digest('hex') !== manifest.verifier.definitionHash) throw unavailable();
-    const health = z.strictObject({ url: z.url() }).parse(JSON.parse(await readProtectedActionFile(env.OPERATIONS_ACTION_HEALTH_FILE, 4096)));
+    const health = z.strictObject({
+      url: z.url(),
+      endpoint: z.string().min(1).max(256).optional(),
+      operation: z.string().min(1).max(128).optional(),
+    }).parse(JSON.parse(await readProtectedActionFile(env.OPERATIONS_ACTION_HEALTH_FILE, 4096)));
+    const sourceCheck: ActionVerifiedCheck | undefined =
+      health.endpoint || health.operation
+        ? { ...(health.endpoint ? { endpoint: health.endpoint } : {}), ...(health.operation ? { operation: health.operation } : {}) }
+        : undefined;
     const evidence = new ActionEvidenceAdapter({ ...manifest.verifier, serverId: target.serverId,
       configHash: operationsContentHash(target), helperHash: target.helperHash, unitHash: target.unitHash,
-      hostFingerprint: target.hostFingerprint }, new HttpActionHealthSource(new URL(health.url)), bytes);
+      hostFingerprint: target.hostFingerprint }, new HttpActionHealthSource(new URL(health.url), sourceCheck), bytes);
     return { adapter, evidence };
   } catch { throw unavailable(); }
 }

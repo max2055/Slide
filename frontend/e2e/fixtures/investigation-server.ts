@@ -361,6 +361,11 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
       },
       failProvider: (value: boolean) => providerUnavailable = value,
       hold: (value: boolean) => holdTools = value,
+      pauseWorker: async () => {
+        paused = true;
+        await current;
+        return () => { paused = false; };
+      },
       exhaustProviderSteps: (value: boolean) => exhaustProviderSteps = value,
       unknown: async () => {
         paused = true; await current;

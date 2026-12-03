@@ -1,11 +1,23 @@
 import { authFetch } from '../../../api/index.ts';
 import { generateUUID } from '../uuid.ts';
 import { createMessageProjection, reduceMessageProjection, projectionMessageParts } from '../../../../../packages/agent-core/src/message-projection.ts';
-import type { InvestigationStreamEvent } from '../../../api/generated/public-api.ts';
+import type { InvestigationStreamEvent, InvestigationResult } from '../../../api/generated/public-api.ts';
 import type { DirectGatewayClient } from '../direct-gateway.ts';
 import { investigationApi, InvestigationApiError, investigationErrorText, factMessages, type InvestigationMessage,
   type InvestigationRecord, type InvestigationList, type InvestigationSnapshot, type FactPage,
   type InvestigationAccepted, type InvestigationCreateRequest, type InvestigationEvidence, type InvestigationResultPage } from './investigation-api.ts';
+
+export function resultEvidenceIdsOf(result?: InvestigationResult | null): string[] {
+  if (!result) return [];
+  return [...new Set([
+    ...(result.facts ?? []).flatMap(f => f.evidenceIds ?? []),
+    ...(result.claims ?? []).flatMap(c => [...(c.supportingEvidenceIds ?? []), ...(c.contradictingEvidenceIds ?? [])]),
+    ...(result.hypotheses ?? []).flatMap(h => [...(h.supportingEvidenceIds ?? []), ...(h.contradictingEvidenceIds ?? [])]),
+    ...(result.rootCauseVerification?.status && result.rootCauseVerification.status !== 'unverified'
+      ? (result.rootCauseVerification.evidenceIds ?? []) : []),
+    ...(result.recoveryVerification?.evidenceIds ?? []),
+  ].filter((eid): eid is string => typeof eid === 'string' && eid.length > 0))];
+}
 
 export type WorkspaceResourceType = 'instance' | 'server' | 'network_device';
 export const workspaceResourceLabels: Record<WorkspaceResourceType, string> = { instance: '数据库实例', server: '服务器', network_device: '网络设备' };
@@ -66,7 +78,8 @@ export function investigationMessages(snapshot: InvestigationSnapshot | null, hi
     for (const id of new Set(projection.parts.map(row => row.messageId))) {
       const factId = projection.parts.find(row => row.messageId === id)?.factMessageId ?? id;
       const saved = messages.get(factId);
-      const doc = projectionMessageParts(projection, id, { id: factId, role: 'assistant', content: '' });
+      const doc = projectionMessageParts(projection, id, { id: factId, role: 'assistant', content: '',
+        turnId: saved?.runId === projection.runId ? saved?.messageParts?.turnId : undefined });
       messages.set(factId, { ...saved, id: doc.id, role: doc.role, runId: doc.runId, messageParts: doc });
     }
   }
@@ -76,6 +89,18 @@ export function investigationMessages(snapshot: InvestigationSnapshot | null, hi
   const ordered = firstShared < 0 ? [...history.map(m => m.id), ...documents.map(d => d.id)]
     : [...history.slice(0, firstShared).map(m => m.id), ...documents.map(d => d.id), ...history.slice(firstShared).map(m => m.id)];
   return [...new Set([...ordered, ...messages.keys()])].map(id => messages.get(id)!);
+}
+
+export function investigationRunMessages(messages: InvestigationMessage[], runId: string): InvestigationMessage[] {
+  const promptIds = new Set<string>();
+  for (const message of messages) {
+    const doc = message.messageParts;
+    if (doc?.runId === runId && (doc.role === 'assistant' || doc.role === 'tool') && doc.turnId) promptIds.add(doc.turnId);
+  }
+  // The stored user prompt can have a legacy run ID. Canonical output links
+  // to that prompt by document ID, even when the rest of its history is paged out.
+  return messages.filter(message => message.runId === runId || (message.role === 'user'
+    && typeof message.runId === 'string' && message.runId.startsWith('legacy_run_') && promptIds.has(message.id)));
 }
 
 export class InvestigationsController {
@@ -155,7 +180,7 @@ export class InvestigationsController {
     this.results = { items: [], nextBefore: null }; this.detailLoading = false; this.online = false; this.cancelRequested = false;
     this.update();
   }
-  async select(id: string) {
+  async select(id: string, targetResultVersion?: number | null) {
     this.unsubscribe?.(); this.unsubscribe = undefined;
     const generation = ++this.generation; this.id = id;
     this.detail = null; this.snapshot = null; this.history = []; this.evidence = []; this.historyBefore = null;
@@ -169,8 +194,21 @@ export class InvestigationsController {
       if (generation !== this.generation || this.disposed) return;
       this.detail = detail; this.operationForbidden=detail.canOperate===false; this.history = factMessages(facts); this.historyBefore = facts.nextBefore; this.results = results;
       this.unsubscribe = this.client?.observeInvestigation(id, event => this.receive(event, generation));
+      if (targetResultVersion && Number.isSafeInteger(targetResultVersion) && targetResultVersion > 0) {
+        await this.ensureResultVersion(targetResultVersion, generation);
+      }
     } catch (error) { if (generation === this.generation) this.fail(error); }
     finally { if (generation === this.generation) { this.detailLoading = false; this.update(); } }
+  }
+  async ensureResultVersion(version: number, expectedGeneration = this.generation) {
+    if (!Number.isSafeInteger(version) || version <= 0) return;
+    let guard = 0;
+    while (guard++ < 25 && expectedGeneration === this.generation && !this.disposed
+      && !this.results.items.some(item => item.version === version) && this.results.nextBefore) {
+      const beforeCursor = this.results.nextBefore;
+      await this.loadResults();
+      if (this.results.nextBefore === beforeCursor) break;
+    }
   }
   private receive(event: Record<string, unknown>, generation: number) {
     if (generation !== this.generation || this.disposed) return;
@@ -215,11 +253,13 @@ export class InvestigationsController {
     const id = this.id;
     const epoch = this.contentEpoch, ordinal = ++this.refreshOrdinal;
     try {
-      const [detail, results, facts, evidence] = await Promise.all([
+      const [detail, results, facts] = await Promise.all([
         investigationApi<InvestigationRecord>(`/${id}`), investigationApi<InvestigationResultPage>(`/${id}/results`),
         investigationApi<FactPage>(`/${id}/facts`),
-        Promise.all((this.snapshot?.evidenceIds ?? []).map(eid => investigationApi<InvestigationEvidence>(`/${id}/evidence/${eid}`))),
       ]);
+      const latestRes = (results.items[0]?.result ?? (detail as InvestigationRecord & { latestResult?: { result?: InvestigationResult } }).latestResult?.result) ?? null;
+      const evidenceIds = [...new Set([...(this.snapshot?.evidenceIds ?? []), ...resultEvidenceIdsOf(latestRes)])];
+      const evidence = await Promise.all(evidenceIds.map(eid => investigationApi<InvestigationEvidence>(`/${id}/evidence/${eid}`)));
       if (generation !== this.generation || epoch !== this.contentEpoch || ordinal !== this.refreshOrdinal || this.disposed) return;
       this.detail = detail; this.operationForbidden=detail.canOperate===false; this.evidence = evidence;
       this.results = this.results.items.length ? {
@@ -319,5 +359,29 @@ export class InvestigationsController {
     if (!this.detail?.activeRequestId || this.cancelRequested) return;
     const result = await this.submit(`/${this.id}/requests/${this.detail.activeRequestId}/cancel`, {});
     if (result) { this.cancelRequested = true; this.update(); }
+  }
+  async reopen() {
+    const detail = this.detail;
+    if (!detail || detail.activeRequestId || !['closed', 'archived'].includes(detail.lifecycle) || this.busy || this.disposed) return;
+    const generation = this.generation;
+    this.busy = true; this.error = ''; this.update();
+    try {
+      await investigationApi(`/${detail.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ expectedVersion: detail.version, lifecycle: 'open' }),
+      });
+      if (generation !== this.generation || this.disposed) return;
+      await Promise.all([this.refreshFacts(generation), this.loadList()]);
+    } catch (error) {
+      if (generation === this.generation) {
+        if (error instanceof InvestigationApiError && error.code === 'INVESTIGATION_OPERATION_FORBIDDEN') {
+          this.operationForbidden = true;
+          this.error = investigationErrorText(error);
+          this.update();
+        } else this.fail(error);
+      }
+    } finally {
+      if (generation === this.generation && !this.disposed) { this.busy = false; this.update(); }
+    }
   }
 }

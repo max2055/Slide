@@ -18,7 +18,14 @@ import {
 } from './plan-store.js';
 import { actionConfigHash, checkedActionReceipt } from './executor.js';
 import type { ExecutionRecord } from './execution-store.js';
-import type { ActionReportReference, SampleSlot } from './evidence-adapter.js';
+import {
+  deriveUniformCheck,
+  normalizeActionCheckEndpoint,
+  normalizeActionCheckOperation,
+  type ActionReportReference,
+  type ActionVerifiedCheck,
+  type SampleSlot,
+} from './evidence-adapter.js';
 
 export interface VerificationReport extends ActionVerificationReport {
   registeredAt: string;
@@ -27,6 +34,7 @@ export interface VerificationReport extends ActionVerificationReport {
   executionSentAt: string | null;
   planHash: string;
   definitionHash: string;
+  verifiedCheck?: ActionVerifiedCheck;
   before: SampleSlot[];
   readiness: SampleSlot[];
   observation: SampleSlot[];
@@ -172,7 +180,7 @@ export class ActionVerificationStore {
       throw new OperationsError('OPERATIONS_VERSION_CONFLICT');
     if (
       previous &&
-      [
+      ([
         'id',
         'executionId',
         'planId',
@@ -187,7 +195,9 @@ export class ActionVerificationStore {
         'investigationVersion',
         'requestId',
         'validUntil',
-      ].some((k) => (previous as any)[k] !== (value as any)[k])
+      ].some((k) => (previous as any)[k] !== (value as any)[k]) ||
+        operationsContentHash(previous.verifiedCheck ?? null) !==
+          operationsContentHash(value.verifiedCheck ?? null))
     )
       throw fail();
     if (
@@ -336,6 +346,7 @@ export class ActionVerificationStore {
     )
       throw fail();
     checkedActionReceipt(binding.execution.receipt, binding.execution, binding.plan);
+    const verifiedPlanEvidenceIds: string[] = [];
     for (const evidence of binding.plan.content.evidence) {
       const [e] = await planRows(
         c,
@@ -344,12 +355,54 @@ export class ActionVerificationStore {
       );
       if (!e || e.expired_at || +new Date(e.expires_at) <= +now || e.content_hash !== evidence.hash)
         throw fail();
+      verifiedPlanEvidenceIds.push(evidence.id);
     }
     // Config identity is still the one bound to the original approved plan.
     if (
       report.before.some((s) => s.sample && s.sample.configHash !== actionConfigHash(binding.plan))
     )
       throw fail();
-    return { report, resource: binding.plan.content.target };
+    const allSlots = [...report.before, ...report.readiness, ...report.observation];
+    const presentSamples = allSlots
+      .map((slot) => slot.sample)
+      .filter((s): s is NonNullable<typeof s> => s !== null);
+    if (report.verifiedCheck?.endpoint) {
+      const expectedEp = normalizeActionCheckEndpoint(report.verifiedCheck.endpoint);
+      if (
+        presentSamples.some(
+          (s) =>
+            typeof s.endpoint === 'string' &&
+            s.endpoint.trim().length > 0 &&
+            normalizeActionCheckEndpoint(s.endpoint) !== expectedEp,
+        )
+      )
+        throw fail();
+    }
+    if (report.verifiedCheck?.operation) {
+      const expectedOp = normalizeActionCheckOperation(report.verifiedCheck.operation);
+      if (
+        presentSamples.some(
+          (s) =>
+            typeof s.operation === 'string' &&
+            s.operation.trim().length > 0 &&
+            normalizeActionCheckOperation(s.operation) !== expectedOp,
+        )
+      )
+        throw fail();
+    }
+    const observedCheck = deriveUniformCheck(allSlots);
+    const verifiedEndpointRaw = report.verifiedCheck?.endpoint ?? observedCheck?.endpoint ?? null;
+    const verifiedOperationRaw = report.verifiedCheck?.operation ?? observedCheck?.operation ?? null;
+    const verifiedCheck = {
+      endpoint: verifiedEndpointRaw ? normalizeActionCheckEndpoint(verifiedEndpointRaw) : null,
+      operation: verifiedOperationRaw ? normalizeActionCheckOperation(verifiedOperationRaw) : null,
+    };
+    return {
+      report,
+      resource: binding.plan.content.target,
+      plan: binding.plan.content,
+      verifiedPlanEvidenceIds,
+      verifiedCheck,
+    };
   }
 }

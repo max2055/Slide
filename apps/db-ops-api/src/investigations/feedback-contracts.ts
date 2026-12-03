@@ -3,14 +3,19 @@ import { Value } from '@sinclair/typebox/value';
 import { InvestigationProblemStatusSchema } from './contracts.js';
 import { instant, invalidObservation } from './observation-db.js';
 import type { InvestigationFeedbackRequest, FeedbackVerification } from './feedback-types.js';
-export type { InvestigationFeedbackRequest, InvestigationFeedbackRecord, FeedbackVerification } from './feedback-types.js';
+export type { InvestigationFeedbackRequest, InvestigationFeedbackRecord, FeedbackVerification, FeedbackFaultVerification } from './feedback-types.js';
 
 const strict = { additionalProperties: false } as const;
 const text = (maxLength: number) => Type.String({ minLength: 1, maxLength, pattern: '\\S' });
 const version = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 const uuid = Type.String({ pattern: '^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$' });
 const refs = (minItems = 1) => Type.Array(uuid, { minItems, maxItems: 100, uniqueItems: true });
-const verification = Type.Object({ method: text(2000), from: text(32), to: text(32), evidenceIds: refs(0), actionReport: Type.Optional(Type.Object({ id: uuid, version, hash: Type.String({ pattern: '^[a-f0-9]{64}$' }) }, strict)) }, strict);
+const faultVerification = Type.Object({
+  faultEvidenceIds: refs(1),
+  proofEvidenceIds: Type.Optional(refs(0)),
+  basis: Type.Optional(text(2000)),
+}, strict);
+const verification = Type.Object({ method: text(2000), from: text(32), to: text(32), evidenceIds: refs(0), actionReport: Type.Optional(Type.Object({ id: uuid, version, hash: Type.String({ pattern: '^[a-f0-9]{64}$' }) }, strict)), faultVerifications: Type.Optional(Type.Array(faultVerification, { minItems: 1, maxItems: 50 })) }, strict);
 const common = { resultId: uuid, resultVersion: version, expectedVersion: version, note: text(4000) };
 
 /** Human feedback never modifies an immutable machine result or publishes knowledge.
@@ -45,8 +50,19 @@ export function validateFeedback(value: unknown, now = Date.now()): Investigatio
   if (!Value.Check(InvestigationFeedbackRequestSchema, value)) throw invalidObservation();
   if (value.kind === 'handling' && (!instant(value.performedAt) || Date.parse(value.performedAt) > now)) throw invalidObservation();
   if ('verification' in value && value.verification) {
-    const { from, to, evidenceIds, actionReport } = value.verification;
+    const { from, to, evidenceIds, actionReport, faultVerifications } = value.verification;
     if (!evidenceIds.length && !actionReport || actionReport && !['close', 'recovery'].includes(value.kind)) throw invalidObservation();
+    if (faultVerifications) {
+      if (!['close', 'recovery'].includes(value.kind)) throw invalidObservation();
+      const proofSet = new Set(evidenceIds);
+      for (const link of faultVerifications) {
+        const linkedProofs = link.proofEvidenceIds ?? [];
+        if (linkedProofs.length === 0 && !actionReport) throw invalidObservation();
+        if (linkedProofs.some(id => !proofSet.has(id))) throw invalidObservation();
+        if (link.faultEvidenceIds.some(id => proofSet.has(id))) throw invalidObservation();
+        if (link.faultEvidenceIds.length > 1 && !link.basis) throw invalidObservation();
+      }
+    }
     if (!instant(from) || !instant(to) || Date.parse(from) >= Date.parse(to) || Date.parse(to) > now) throw invalidObservation();
   }
   if (value.kind === 'close' && (value.problemStatus === 'resolved') !== !!value.verification) throw invalidObservation();

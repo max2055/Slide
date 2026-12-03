@@ -44,6 +44,10 @@ export class ResourceCollectionSection extends LitElement {
     this.editing = true;
   }
 
+  get hasUnsavedChanges(): boolean {
+    return Boolean(this.renderRoot.querySelector<MetricConfiguration>('metric-configuration')?.hasUnsavedChanges);
+  }
+
   confirmDiscard(action: () => void) {
     const editor = this.renderRoot.querySelector<MetricConfiguration>('metric-configuration');
     if (editor) editor.confirmDiscard(action); else action();

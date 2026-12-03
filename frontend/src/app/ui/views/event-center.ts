@@ -26,17 +26,20 @@ export class EventCenterPage extends LitElement {
   @state() private activeView: EventCenterView = "active";
   @state() private eventId = 0;
   @state() private eventReturnTo = '';
+  @state() private hasResourceContext = false;
   private readonly popStateHandler = () => this.syncFromLocation();
 
   override connectedCallback() {
     super.connectedCallback();
     window.addEventListener("popstate", this.popStateHandler);
+    window.addEventListener("slide-url-sync", this.popStateHandler);
     window.addEventListener('slide-permissions-loaded', this.authority);
     this.syncFromLocation();
   }
 
   override disconnectedCallback() {
     window.removeEventListener("popstate", this.popStateHandler);
+    window.removeEventListener("slide-url-sync", this.popStateHandler);
     window.removeEventListener('slide-permissions-loaded', this.authority);
     super.disconnectedCallback();
   }
@@ -67,6 +70,7 @@ export class EventCenterPage extends LitElement {
 
   private syncFromLocation() {
     const params = new URL(window.location.href).searchParams;
+    this.hasResourceContext = params.has('resource');
     const requested = params.get('view');
     const eventId = params.get('eventId');
     this.eventId = requested === 'aggregate' && eventId && /^[1-9]\d*$/.test(eventId) && Number.isSafeInteger(Number(eventId)) ? Number(eventId) : 0;
@@ -80,19 +84,23 @@ export class EventCenterPage extends LitElement {
   }
 
   private selectView(view: EventCenterView) {
+    this.hasResourceContext = false;
     this.activeView = view;
     this.eventId = 0;
     this.eventReturnTo = '';
     const url = new URL(window.location.href);
     url.searchParams.set("view", view);
     url.searchParams.delete("tab");
+    url.searchParams.delete("resource");
+    url.searchParams.delete("from");
+    url.searchParams.delete("to");
     url.searchParams.delete('eventId');
     url.searchParams.delete('returnTo');
     window.history.pushState({}, "", url);
   }
 
   override render() {
-    if (new URLSearchParams(location.search).has('resource')) return html`<resource-event-context></resource-event-context>`;
+    if (this.hasResourceContext || new URLSearchParams(location.search).has('resource')) return html`<resource-event-context></resource-event-context>`;
     if (this.activeView === 'aggregate' && this.permissions === null) return html`<p role="status">正在确认访问权限</p>`;
     if (this.activeView === 'aggregate' && !hasSlidePermission(this.permissions, 'alert:view')) return html`<app-empty-state title="无访问权限"></app-empty-state>`;
     return html`

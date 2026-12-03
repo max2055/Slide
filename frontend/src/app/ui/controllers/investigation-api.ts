@@ -14,6 +14,12 @@ export interface InvestigationRecord {
   derivedRunState?: InvestigationExecutionState | null; createdAt: string; updatedAt: string;
   context?: {from?:string;to?:string;entry?:{sourceEventIds:number[];returnTo:string}};
   sourceEventIds?: number[];
+  lastRequestReconciliation?: {
+    requestId: string; runId: string | null; state: string; resolution: string | null;
+    pendingOperationId: string | null; usageStatus: 'available' | 'partial' | 'unavailable';
+    knownUsage: { inputTokens: number; cachedInputTokens: number; outputTokens: number } | null;
+    reasonCode: string | null;
+  } | null;
   legacyAnalysis?: { analysisId: number; status: string; legacy: true; readOnly: true;
     view: { kind: string; summary: string; rootCauseVerification: { status: 'unverified' }; value: unknown } } | null;
 }
@@ -31,22 +37,25 @@ export interface FactPage { documents: MessageParts[]; nextBefore: string | null
 export type InvestigationMessage = Record<string, unknown> & { id: string; messageParts?: MessageParts };
 export const factMessages = (page: FactPage): InvestigationMessage[] => page.documents.map(doc => ({ ...doc.legacy, id: doc.id, role: doc.role, runId: doc.runId, messageParts: doc }));
 export class InvestigationApiError extends Error {
-  constructor(readonly status: number, readonly code: string) { super(code); }
+  constructor(readonly status: number, readonly code: string, readonly detail?: string) { super(code); }
 }
 export async function investigationApi<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await authFetch(`/api/investigations${path}`, { ...options, cache: 'no-store',
     headers: { 'Content-Type': 'application/json', ...options.headers } });
   if (!response.ok) {
     const value = await response.json().catch(() => ({}));
-    throw new InvestigationApiError(response.status, value.error ?? `HTTP_${response.status}`);
+    const detail = typeof value.detail === 'string' && value.detail.trim() ? value.detail.trim() : undefined;
+    throw new InvestigationApiError(response.status, value.error ?? `HTTP_${response.status}`, detail);
   }
   return response.json() as Promise<T>;
 }
 export function investigationErrorText(error: unknown): string {
   if (!(error instanceof InvestigationApiError)) return '连接失败，结果尚未确认。请重试核对原请求。';
+  if (error.code === 'INVESTIGATION_INPUT_INVALID' && error.detail) return error.detail;
   const messages: Record<string, string> = {
     INVESTIGATION_NOT_FOUND: '调查不存在或已无访问权限。', INVESTIGATION_OPERATION_FORBIDDEN: '当前用户没有调查操作权限。',
     VERSION_CONFLICT: '调查已更新，请刷新后再操作。', INVESTIGATION_ACTIVE_REQUEST: '已有执行进行中，请等待结束后继续。',
+    INVESTIGATION_PROVIDER_UNKNOWN: '上一次分析的模型请求回执仍未确认，暂不可继续提交新一轮分析；请记录 requestId 后前往「用量与成本」核对，不要重复发送。',
     INVESTIGATION_SESSION_ALREADY_LINKED: '此对话已关联调查，请从工作台打开原调查。',
     INVESTIGATION_INPUT_INVALID: '请检查目标、资源和时间范围。', PROFILE_SUBJECT_UNSUPPORTED: '该 Profile 不支持此调查对象。',
     INVESTIGATION_BUDGET_EXHAUSTED: '调查预算已用尽。', INVESTIGATION_RATE_LIMITED: '调查请求过于频繁，请稍后再试。',

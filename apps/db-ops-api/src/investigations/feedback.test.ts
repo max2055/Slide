@@ -31,4 +31,39 @@ describe('T11 human feedback contracts', () => {
     expect(coversRecoveryWindow(verification, [{ observedFrom: verification.to, observedTo: verification.to, collectedAt: verification.to }])).toBe(false);
     expect(coversRecoveryWindow(verification, [{ observedFrom: verification.from, observedTo: verification.to, collectedAt: verification.to }])).toBe(true);
   });
+  it('validates explicit faultVerifications linkage rules on recovery and close', () => {
+    const fault1 = randomUUID(), fault2 = randomUUID(), proof1 = randomUUID(), otherProof = randomUUID();
+    const actionReport = { id: randomUUID(), version: 1, hash: 'a'.repeat(64) };
+    const recValid = validateFeedback({
+      ...base, kind: 'recovery',
+      verification: { ...verification, evidenceIds: [proof1], faultVerifications: [{ faultEvidenceIds: [fault1], proofEvidenceIds: [proof1] }] },
+    });
+    expect(recValid.kind).toBe('recovery');
+    const closeSameFault = validateFeedback({
+      ...base, kind: 'close', lifecycle: 'closed', problemStatus: 'resolved',
+      verification: {
+        ...verification, evidenceIds: [proof1],
+        faultVerifications: [{ faultEvidenceIds: [fault1, fault2], proofEvidenceIds: [proof1], basis: '同一行锁的旧文本与结构化双回执' }],
+      },
+    });
+    expect(closeSameFault.kind).toBe('close');
+    const actionLink = validateFeedback({
+      ...base, kind: 'close', lifecycle: 'closed', problemStatus: 'resolved',
+      verification: {
+        ...verification, evidenceIds: [], actionReport,
+        faultVerifications: [{ faultEvidenceIds: [fault1], proofEvidenceIds: [] }],
+      },
+    });
+    expect(actionLink.kind).toBe('close');
+    for (const bad of [
+      { kind: 'root_cause', verification: { ...verification, evidenceIds: [proof1], faultVerifications: [{ faultEvidenceIds: [fault1], proofEvidenceIds: [proof1] }] } },
+      { kind: 'recovery', verification: { ...verification, evidenceIds: [proof1], faultVerifications: [{ faultEvidenceIds: [fault1, fault2], proofEvidenceIds: [proof1] }] } },
+      { kind: 'recovery', verification: { ...verification, evidenceIds: [proof1], faultVerifications: [{ faultEvidenceIds: [fault1], proofEvidenceIds: [otherProof] }] } },
+      { kind: 'recovery', verification: { ...verification, evidenceIds: [proof1], faultVerifications: [{ faultEvidenceIds: [proof1], proofEvidenceIds: [proof1] }] } },
+      { kind: 'recovery', verification: { ...verification, evidenceIds: [proof1], faultVerifications: [{ faultEvidenceIds: [fault1], proofEvidenceIds: [] }] } },
+      { kind: 'recovery', verification: { ...verification, evidenceIds: [proof1], faultVerifications: [] } },
+    ]) {
+      expect(() => validateFeedback({ ...base, ...bad })).toThrow('INVESTIGATION_INPUT_INVALID');
+    }
+  });
 });

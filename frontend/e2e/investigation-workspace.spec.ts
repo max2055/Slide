@@ -54,7 +54,7 @@ async function create(page: Page, title: string) {
   return new URL(page.url()).searchParams.get('investigation')!;
 }
 
-test('create → real tool process → cancel → different Run → versions and refresh', async ({ page }) => {
+test('in-flight tool cancellation leaves an unknown receipt and blocks a new Run', async ({ page }) => {
   await login(page); await page.goto(`${env.url}/investigations`);
   await expect(page.getByText('共享浏览器场景', { exact: false })).toBeVisible();
   const previousToolCalls = env.counts().toolCalls;
@@ -62,14 +62,19 @@ test('create → real tool process → cancel → different Run → versions and
   await expect.poll(() => env.counts().toolCalls).toBeGreaterThan(previousToolCalls);
   await openProcess(page);
   await expect(page.locator('investigations-page .investigation-messages')).toContainText('get_instance_summary');
-  const [before] = await env.pool.query('SELECT id FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?)', [manualId]);
+  const [runs] = await env.pool.query('SELECT id FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?)', [manualId]);
+  expect(runs).toHaveLength(1);
+  const [requests] = await env.pool.query('SELECT id FROM investigation_requests WHERE investigation_id=?', [manualId]);
+  expect(requests).toHaveLength(1);
+  const runId = runs[0].id;
+  const requestId = requests[0].id;
   // MAX-404 / CI43251717607: cancellation may finish before the next browser
   // poll. Hold real tool settlement to assert pending UI, then release it.
   const cancellation = env.delayToolCancellation();
   try {
     const [accepted] = await Promise.all([
       page.waitForResponse(response => response.request().method() === 'POST'
-        && response.url().includes(`/investigations/${manualId}/requests/`) && response.url().endsWith('/cancel')),
+        && new URL(response.url()).pathname === `/api/investigations/${manualId}/requests/${requestId}/cancel`),
       page.getByRole('button', { name: '取消分析', exact: true }).click(),
     ]);
     expect(accepted.status()).toBe(202);
@@ -77,39 +82,119 @@ test('create → real tool process → cancel → different Run → versions and
     await expect(page.getByRole('button', { name: '取消中…', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '取消中…', exact: true })).toBeDisabled();
     const [pending] = await env.pool.query(`SELECT r.cancel_requested_at, run.state FROM investigation_requests r
-      JOIN agent_runs run ON run.message_id=r.message_id WHERE run.id=?`, [before[0].id]);
+      JOIN agent_runs run ON run.message_id=r.message_id WHERE run.id=?`, [runId]);
     expect(pending[0].cancel_requested_at).not.toBeNull();
     expect(pending[0].state).toBe('running');
   } finally { cancellation.release(); env.hold(false); }
   await expect(page.locator('.inv-title-row')).toContainText('已取消');
   await expect(page.locator('.inv-title-row')).toContainText('未确认');
   await expect(page.getByRole('button', { name: '取消中…', exact: true })).toHaveCount(0);
+  await expect.poll(async () => {
+    const [ledger] = await env.pool.query('SELECT state FROM investigation_budget_ledger WHERE request_id=?', [requestId]);
+    return ledger[0]?.state;
+  }).toBe('unknown');
+  const [terminal] = await env.pool.query('SELECT state, result_json FROM agent_runs WHERE id=?', [runId]);
+  expect(terminal[0].state).toBe('cancelled');
+  const result = typeof terminal[0].result_json === 'string' ? JSON.parse(terminal[0].result_json) : terminal[0].result_json;
+  expect(Object.values(result.investigationExecution.tools)).toEqual([
+    expect.objectContaining({ name: 'get_instance_summary', status: 'running' }),
+  ]);
+  const [investigations] = await env.pool.query('SELECT version, active_request_id FROM investigations WHERE id=?', [manualId]);
+  expect(investigations[0].active_request_id).toBeNull();
+  const counts = env.counts();
+  // PR #1112: verify admission still refuses an unresolved tool receipt after the Run is cancelled.
+  const denied = await page.request.post(`${env.url}/api/investigations/${manualId}/runs`, {
+    headers: { Authorization: `Bearer ${env.token()}`, 'Idempotency-Key': crypto.randomUUID() },
+    data: { message: '再次读取合成指标', expectedVersion: Number(investigations[0].version) },
+  });
+  expect(denied.status()).toBe(409);
+  expect(await denied.json()).toMatchObject({ error: 'INVESTIGATION_PROVIDER_UNKNOWN' });
+  const [afterRequests] = await env.pool.query('SELECT id FROM investigation_requests WHERE investigation_id=?', [manualId]);
+  const [afterRuns] = await env.pool.query('SELECT id FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?)', [manualId]);
+  const [afterResults] = await env.pool.query('SELECT id FROM investigation_results WHERE investigation_id=?', [manualId]);
+  expect(afterRequests).toEqual(requests);
+  expect(afterRuns).toEqual(runs);
+  expect(afterResults).toEqual([]);
+  expect(env.counts()).toEqual(counts);
+});
+
+test('queued cancellation permits a new Run and keeps result versions separate after refresh', async ({ page }) => {
+  await login(page); await page.goto(`${env.url}/investigations`);
+  const resumeWorker = await env.pauseWorker();
+  let id: string, cancelledRequestId: string;
+  try {
+    const counts = env.counts();
+    id = await create(page, '排队取消后重新分析');
+    await observed(page);
+    const [requests] = await env.pool.query('SELECT id, job_id FROM investigation_requests WHERE investigation_id=?', [id]);
+    expect(requests).toHaveLength(1);
+    const request = requests[0];
+    cancelledRequestId = request.id;
+    const [queued] = await env.pool.query('SELECT state, attempts FROM workflow_jobs WHERE id=?', [request.job_id]);
+    expect(queued).toEqual([{ state: 'queued', attempts: 0 }]);
+    const [accepted] = await Promise.all([
+      page.waitForResponse(response => response.request().method() === 'POST'
+        && new URL(response.url()).pathname === `/api/investigations/${id}/requests/${cancelledRequestId}/cancel`),
+      page.getByRole('button', { name: '取消分析', exact: true }).click(),
+    ]);
+    expect(accepted.status()).toBe(202);
+    const [cancelled] = await env.pool.query('SELECT state, attempts FROM workflow_jobs WHERE id=?', [request.job_id]);
+    expect(cancelled).toEqual([{ state: 'cancelled', attempts: 0 }]);
+    const [intent] = await env.pool.query('SELECT cancel_requested_at FROM investigation_requests WHERE id=?', [cancelledRequestId]);
+    expect(intent[0].cancel_requested_at).not.toBeNull();
+    const [runs] = await env.pool.query('SELECT id FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?)', [id]);
+    expect(runs).toHaveLength(0);
+    const [ledger] = await env.pool.query('SELECT state, sent_at FROM investigation_budget_ledger WHERE request_id=?', [cancelledRequestId]);
+    expect(ledger).toEqual([]);
+    expect(env.counts()).toEqual(counts);
+  } finally { resumeWorker(); }
+  // A queued cancellation never creates a Run or result. Read the new detail version before admitting again.
+  await page.reload();
+  await observed(page);
   await page.getByRole('tab', { name: /^补充与协作/ }).click();
-  await page.getByRole('textbox', { name: '继续调查', exact: true }).fill('再次读取合成指标');
-  await page.getByRole('button', { name: '提交新一轮分析', exact: true }).click();
+  const firstPrompt = '再次读取合成指标';
+  const secondPrompt = '补充调查以保留第二版结果';
+  const draft = page.getByRole('textbox', { name: '继续调查', exact: true });
+  const submit = page.getByRole('button', { name: '提交新一轮分析', exact: true });
+  await draft.fill(firstPrompt);
+  const [admitted] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'POST'
+      && new URL(response.url()).pathname === `/api/investigations/${id}/runs`),
+    submit.click(),
+  ]);
+  expect(admitted.status()).toBe(202);
+  const firstRequestId = (await admitted.json()).requestId;
+  expect(firstRequestId).toBeTruthy();
+  expect(firstRequestId).not.toBe(cancelledRequestId);
   await expect(page.locator('.inv-title-row')).toContainText('已完成');
-  await expect.poll(async () => {
-    const [runs] = await env.pool.query('SELECT id,state FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?) ORDER BY created_at', [manualId]);
-    return runs.map((r: any) => r.state).sort();
-  }).toEqual(['cancelled', 'completed']);
-  const [after] = await env.pool.query('SELECT id FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?)', [manualId]);
-  expect(after).toHaveLength(2); expect(after.map((r: any) => r.id)).toContain(before[0].id);
-  // Cancelled output is withdrawn, so only completed executions produce versions.
+  const [firstRun] = await env.pool.query('SELECT state FROM agent_runs WHERE idempotency_key=?', [`investigation:${firstRequestId}`]);
+  expect(firstRun).toEqual([{ state: 'completed' }]);
   await page.getByRole('tab', { name: /^补充与协作/ }).click();
-  await page.getByRole('textbox', { name: '继续调查', exact: true }).fill('补充调查以保留第二版结果');
-  await page.getByRole('button', { name: '提交新一轮分析', exact: true }).click();
+  await draft.fill(secondPrompt);
+  await submit.click();
   await expect.poll(async () => {
-    const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [manualId]);
+    const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [id]);
     return Number(rows[0].n);
   }).toBe(2);
-  const [versions] = await env.pool.query('SELECT version FROM investigation_results WHERE investigation_id=? ORDER BY version', [manualId]);
+  const [versions] = await env.pool.query('SELECT version, request_id, run_id FROM investigation_results WHERE investigation_id=? ORDER BY version', [id]);
   expect(versions.map((v: any) => v.version)).toEqual([1, 2]);
+  expect(versions[0].request_id).toBe(firstRequestId);
+  expect(versions[1].run_id).not.toBe(versions[0].run_id);
   await page.reload();
   await expect(page.locator('.inv-title-row')).toContainText('已完成');
+  const version = page.getByRole('combobox', { name: '结果版本' });
+  await expect(version).toHaveValue('2');
   await openProcess(page);
-  await expect(page.locator('.investigation-messages')).toContainText('再次读取合成指标');
+  const process = page.locator('.investigation-messages');
+  await expect(process).toContainText(secondPrompt);
+  await expect(process).not.toContainText(firstPrompt);
+  await version.selectOption('1');
+  await expect(version).toHaveValue('1');
+  await openProcess(page);
+  await expect(process).toContainText(firstPrompt);
+  await expect(process).not.toContainText(secondPrompt);
   await page.getByRole('tab', { name: /^补充与协作/ }).click();
-  await expect(page.getByRole('button', { name: '提交新一轮分析' })).toBeDisabled();
+  await expect(submit).toBeDisabled();
   await expect(page.locator('.inv-conclusion')).toContainText('根因待验证');
 });
 
@@ -133,14 +218,18 @@ test('desktop layout and evidence tab keyboard access', async ({ page }) => {
 });
 
 test('ordinary Chat sends directly; conversion preserves Session and message IDs', async ({ page }) => {
+  const chatPrompt = '不填调查表，直接提问';
+  const chatReply = '普通对话合成回答';
+  const investigationPrompt = '关联原消息，再读取指标';
   await login(page);
   const session = await (await import('../../apps/db-ops-api/src/chat-database-service.js')).chatDatabaseService.createSession(env.owner, { title: '普通对话' });
   await page.goto(`${env.url}/chat?session=${session.session_id}`);
   await expect(page.locator('.agent-chat__input textarea')).toBeEnabled();
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  await page.locator('.agent-chat__input textarea').fill('不填调查表，直接提问');
+  await page.locator('.agent-chat__input textarea').fill(chatPrompt);
   await page.getByRole('button', { name: '发送消息', exact: true }).click();
-  await expect(page.getByRole('log')).toContainText('普通对话合成回答');
+  await expect(page.getByRole('log')).toContainText(chatPrompt);
+  await expect(page.getByRole('log')).toContainText(chatReply);
   await expect(page.getByRole('button', { name: '转为调查', exact: true })).toBeEnabled();
   const [messages] = await env.pool.query('SELECT message_id FROM chat_messages WHERE session_id=? ORDER BY id', [session.session_id]);
   expect(messages.length).toBeGreaterThan(1);
@@ -148,27 +237,40 @@ test('ordinary Chat sends directly; conversion preserves Session and message IDs
   await page.getByText('自定义标题（选填）', { exact: true }).click();
   await page.getByRole('textbox', { name: '调查标题', exact: true }).fill('对话关联调查');
   await page.getByLabel('常见场景', { exact: true }).selectOption('custom');
-  await page.getByRole('textbox', { name: '调查目标', exact: true }).fill('关联原消息，再读取指标');
+  await page.getByRole('textbox', { name: '调查目标', exact: true }).fill(investigationPrompt);
   if (!await page.getByRole('textbox', { name: '资源 ID', exact: true }).isVisible()) {
       await page.getByText('高级：按资源标识补充', { exact: true }).click();
     }
     await page.getByRole('textbox', { name: '资源 ID', exact: true }).fill('101');
   await page.getByRole('button', { name: '提交调查', exact: true }).click();
   await openProcess(page);
-  await expect(page.locator('.investigation-messages')).toContainText('不填调查表，直接提问');
   await expect(page.locator('.inv-title-row')).toContainText('已完成');
   const id = new URL(page.url()).searchParams.get('investigation');
   const [record] = await env.pool.query('SELECT session_id FROM investigations WHERE id=?', [id]);
   expect(record[0].session_id).toBe(session.session_id);
   const [after] = await env.pool.query('SELECT message_id FROM chat_messages WHERE session_id=? ORDER BY id', [session.session_id]);
   for (const row of messages) expect(after.filter((m: any) => m.message_id === row.message_id)).toHaveLength(1);
+  const verifyScopedProcess = async () => {
+    const process = page.locator('.investigation-messages');
+    await expect(process).toContainText(investigationPrompt);
+    await expect(process).not.toContainText(chatPrompt);
+    await expect(process).not.toContainText(chatReply);
+    const response = await page.request.get(`${env.url}/api/investigations/${id}/facts`, {
+      headers: { Authorization: `Bearer ${env.token()}` },
+    });
+    expect(response.status()).toBe(200);
+    const facts = (await response.json()).documents as Array<{ id: string; legacy: { content: string } }>;
+    const originalFacts = facts.filter(fact => messages.some((row: any) => row.message_id === fact.id));
+    expect(originalFacts.map(fact => fact.id)).toEqual(messages.map((row: any) => row.message_id));
+    expect(originalFacts.map(fact => fact.legacy.content)).toEqual(expect.arrayContaining([chatPrompt, chatReply]));
+  };
   await page.reload(); await openProcess(page);
-  await expect(page.locator('.investigation-messages')).toContainText('普通对话合成回答');
+  await verifyScopedProcess();
   await observed(page);
   const counts = env.counts();
   env.disconnectObservers(); await expect(page.locator('.workspace-error[role=alert]')).toContainText('连接中断');
   await openProcess(page);
-  await expect(page.locator('.investigation-messages')).toContainText('普通对话合成回答', { timeout: 15000 });
+  await verifyScopedProcess();
   const [refreshed] = await env.pool.query('SELECT message_id FROM chat_messages WHERE session_id=? ORDER BY id', [session.session_id]);
   expect(refreshed).toEqual(after); expect(env.counts()).toEqual(counts);
   for (const row of messages) {
@@ -503,35 +605,48 @@ test('history over 200 canonical facts loads older pages and survives reload', a
   const session = await service.createSession(env.owner, { title: '分页历史' });
   for (let i = 0; i < 205; i++) await service.addMessage(env.owner, session.session_id, { messageId: crypto.randomUUID(), role: 'user', content: `分页事实 ${String(i).padStart(3, '0')}` });
   const created = await env.bridge.create(env.owner, { title: '分页关联调查', goal: '只读分页验证', sessionId: session.session_id, profileId: 'ops', profileVersion: 1,
-    resources: [{ type: 'instance', id: 101, role: 'primary' }], context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } }, idempotencyKey: crypto.randomUUID() },
-    { message: '读取合成指标', idempotencyKey: crypto.randomUUID() });
+    resources: [{ type: 'instance', id: 101, role: 'primary' }], context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } }, idempotencyKey: crypto.randomUUID() });
   const id = created.investigation.id;
-  await expect.poll(async () => { const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [id]); return Number(rows[0].n); }).toBe(1);
   await login(page); await page.goto(`${env.url}/investigations?investigation=${id}`);
   await openProcess(page);
-  await expect(page.locator('.investigation-messages')).toContainText('分页事实 204');
+  const timeline = page.locator('.investigation-messages');
+  const olderMessages = page.getByRole('button', { name: '加载更早消息', exact: true });
+  const expectedFacts = Array.from({ length: 205 }, (_, i) => `分页事实 ${String(i).padStart(3, '0')}`);
   const loadAll = async () => {
     for (let i = 0; i < 8; i++) {
       const before = await page.evaluate(() => (document.querySelector('investigations-page') as any).controller.historyBefore);
       if (!before) break;
-      await page.getByRole('button', { name: '加载更早消息', exact: true }).click();
+      await olderMessages.click();
       await expect.poll(() => page.evaluate(() => (document.querySelector('investigations-page') as any).controller.historyBefore)).not.toBe(before);
     }
-    await expect(page.locator('.investigation-messages')).toContainText('分页事实 000');
-    await expect(page.getByRole('button', { name: '加载更早消息', exact: true })).toHaveCount(0);
+    await expect(olderMessages).toHaveCount(0);
   };
-  await loadAll();
+  const verifyHistory = async () => {
+    await expect(timeline).toContainText('分页事实 204', { timeout: 15000 });
+    await expect(timeline).not.toContainText('分页事实 000');
+    await expect(olderMessages).toBeVisible();
+    await loadAll();
+    expect((await timeline.innerText()).match(/分页事实 \d{3}/g)).toEqual(expectedFacts);
+  };
+  await verifyHistory();
   await observed(page);
   env.disconnectObservers();
   await expect(page.locator('.workspace-error[role=alert]')).toContainText('连接中断');
   await openProcess(page);
-  await expect(page.locator('.investigation-messages')).toContainText('分页事实 204', { timeout: 15000 });
-  await expect(page.getByRole('button', { name: '加载更早消息', exact: true })).toBeVisible();
-  await loadAll();
-  const text = await page.locator('.investigation-messages').innerText();
-  expect(text.indexOf('分页事实 000')).toBeLessThan(text.indexOf('分页事实 204'));
+  await verifyHistory();
   await page.reload(); await openProcess(page);
-  await expect(page.locator('.investigation-messages')).toContainText('分页事实 204'); await loadAll();
+  await verifyHistory();
+
+  // A result scopes the same retained history to its Run after pagination.
+  await env.bridge.admit(env.owner, { investigationId: id, expectedVersion: created.investigation.version,
+    message: '读取合成指标', idempotencyKey: crypto.randomUUID() });
+  await expect.poll(async () => { const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [id]); return Number(rows[0].n); }).toBe(1);
+  await page.reload(); await openProcess(page);
+  await expect(timeline).toContainText('读取合成指标');
+  await expect(olderMessages).toBeVisible();
+  await loadAll();
+  await expect(timeline).toContainText('读取合成指标');
+  await expect(timeline).not.toContainText('分页事实');
   const [rows] = await env.pool.query('SELECT COUNT(*) AS n,COUNT(DISTINCT message_id) AS distinct_n FROM chat_messages WHERE session_id=?', [session.session_id]);
   expect(Number(rows[0].n)).toBe(Number(rows[0].distinct_n));
 });
@@ -661,7 +776,14 @@ test('more than 20 durable result versions page, remain after snapshot, and reco
   await page.getByRole('button', { name: '加载更早版本', exact: true }).click();
   await expect(select.locator('option')).toHaveCount(22);
   await expect(select).toHaveValue('1');
-  await page.reload(); await expect(select.locator('option')).toHaveCount(20);
+  await expect(page).toHaveURL(/resultVersion=1(?:&|$)/);
+  await page.reload();
+  await expect(select.locator('option')).toHaveCount(22);
+  await expect(select).toHaveValue('1');
+  await expect(page.locator('.inv-conclusion')).toContainText('指定结果（第 1 版）');
+  await page.goto(`${env.url}/investigations?investigation=${id}`);
+  await expect(select.locator('option')).toHaveCount(20);
+  await expect(select).toHaveValue('22');
   await context.getByRole('button', { name: '更早版本', exact: true }).click(); await expect(select.locator('option')).toHaveCount(22);
 });
 

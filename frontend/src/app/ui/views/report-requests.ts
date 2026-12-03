@@ -15,8 +15,8 @@ export interface Report {
 }
 
 export type ReportPreviewResult =
-  | { state: 'ready'; content: string }
-  | { state: 'no-content' | 'empty-response' | 'not-found' | 'forbidden' | 'unavailable' };
+  | { state: 'ready'; content: string; report?: Partial<Report> }
+  | { state: 'no-content' | 'empty-response' | 'not-found' | 'forbidden' | 'unavailable'; report?: Partial<Report> };
 
 export async function readReportDetail(id: number): Promise<ReportPreviewResult> {
   try {
@@ -28,8 +28,18 @@ export async function readReportDetail(id: number): Promise<ReportPreviewResult>
     const body = await response.text();
     if (!body.trim()) return { state: 'empty-response' };
     const detail = JSON.parse(body);
-    if (detail?.content === null || detail?.content === '') return { state: 'no-content' };
-    if (typeof detail?.content === 'string') return { state: 'ready', content: detail.content };
+    const meta: Partial<Report> | undefined = detail && typeof detail === 'object' ? {
+      ...(typeof detail.name === 'string' ? { name: detail.name } : {}),
+      ...(typeof detail.title === 'string' ? { title: detail.title } : {}),
+      ...(typeof detail.type === 'string' ? { type: detail.type } : {}),
+      ...(typeof detail.target_type === 'string' ? { target_type: detail.target_type } : {}),
+      ...(detail.server_id !== undefined ? { server_id: detail.server_id } : {}),
+      ...(typeof detail.server_name === 'string' ? { server_name: detail.server_name } : {}),
+      ...(typeof detail.instance_name === 'string' ? { instance_name: detail.instance_name } : {}),
+      ...(typeof detail.format === 'string' ? { format: detail.format } : {}),
+    } : undefined;
+    if (detail?.content === null || detail?.content === '') return { state: 'no-content', ...(meta ? { report: meta } : {}) };
+    if (typeof detail?.content === 'string') return { state: 'ready', content: detail.content, ...(meta ? { report: meta } : {}) };
   } catch {
     // Keep transport and parse errors out of the report UI.
   }

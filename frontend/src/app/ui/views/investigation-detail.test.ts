@@ -96,17 +96,29 @@ it('pins exact requested resultVersion and refuses silent fallback to latest ver
    results:{items:[
      {version:1,runId:'r1',result:{summary:'V1 结论',facts:[],unresolvedQuestions:[],recommendations:[],provenance:{modelVersion:'m1',promptVersion:'1',promptHash:'h1'}}},
      {version:2,runId:'r2',result:{summary:'V2 最新结论',facts:[],unresolvedQuestions:[],recommendations:[],provenance:{modelVersion:'m2',promptVersion:'1',promptHash:'h2'}}},
-   ],loading:false},history:[],snapshot:null,
+   ],loading:false},history:[
+     {id:'message-1',role:'user',runId:'r1',content:'V1 执行消息'},
+     {id:'message-2',role:'user',runId:'r2',content:'V2 执行消息'},
+   ],snapshot:null,
  };
  const root=container();
- const options={draft:'',onDraft:()=>{},onContinue:()=>{},onEvidence:()=>{}};
+ const options={draft:'',onDraft:()=>{},onContinue:()=>{},onEvidence:()=>{},detailTab:'process' as const};
  render(renderInvestigationDetail(c,options),root);
  expect(root.textContent).toContain('V1 结论');
  expect(root.textContent).not.toContain('V2 最新结论');
  expect(root.textContent).toContain('切换到最新版');
+ expect(root.querySelector('.investigation-messages')?.textContent).toContain('V1 执行消息');
+ expect(root.textContent).not.toContain('V2 执行消息');
 
  history.replaceState({}, '', '/workbench?investigation=inv-1&resultVersion=9');
  render(renderInvestigationDetail(c,options),root);
  expect(root.textContent).toContain('未找到第 9 版结果');
  expect(root.textContent).not.toContain('V2 最新结论');
+ expect(root.querySelector('.investigation-messages')).toBeNull();
+
+ history.replaceState({}, '', '/workbench?investigation=inv-1&resultVersion=1');
+ c.history = [{id:'legacy',role:'user',content:'没有执行标识的旧会话消息'}];
+ render(renderInvestigationDetail(c,options),root);
+ expect(root.querySelector('app-empty-state[title="尚未加载第 1 版过程消息"]')).not.toBeNull();
+ expect(root.textContent).not.toContain('没有执行标识的旧会话消息');
 });

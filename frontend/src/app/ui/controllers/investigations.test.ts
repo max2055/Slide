@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { createMessageProjection } from '../../../../../packages/agent-core/src/message-projection.ts';
-import { applyInvestigationEvent, investigationMessages, InvestigationsController } from './investigations.ts';
+import { applyInvestigationEvent, investigationMessages, investigationRunMessages, InvestigationsController } from './investigations.ts';
 import { InvestigationApiError, investigationApi, type InvestigationSnapshot } from './investigation-api.ts';
 vi.mock('./investigation-api.ts', async importOriginal => ({ ...await importOriginal<object>(), investigationApi: vi.fn() }));
 const api = vi.mocked(investigationApi);
@@ -105,6 +105,22 @@ it('overlapping history and snapshots preserve canonical order and IDs', () => {
   value.documents = ['older', 'middle', 'latest'].map(id => ({ id, role: 'user', parts: [], legacy: { id, role: 'user', content: id } })) as any;
   expect(investigationMessages(value, [{ id: 'middle' }, { id: 'latest' }]).map(m => m.id)).toEqual(['older', 'middle', 'latest']);
   expect(investigationMessages(value, [{ id: 'before' }, { id: 'middle' }, { id: 'latest' }, { id: 'newer' }]).map(m => m.id)).toEqual(['before', 'older', 'middle', 'latest', 'newer']);
+});
+it('uses the persisted turn link to include just the legacy prompt for a selected Run', () => {
+  const value = snapshot();
+  value.documents = [
+    { id: 'earlier-prompt', role: 'user', runId: 'legacy_run_earlier', turnId: 'legacy_turn_earlier' },
+    { id: 'earlier-answer', role: 'assistant', runId: 'earlier-run', turnId: 'earlier-prompt' },
+    { id: 'prompt', role: 'user', runId: 'legacy_run_prompt', turnId: 'legacy_turn_prompt' },
+    { id: 'answer', role: 'assistant', runId: 'run', turnId: 'prompt' },
+  ].map(doc => ({ ...doc, version: 1, source: 'fact', status: 'completed', durable: { kind: 'mysql', reference: doc.id },
+    parts: [], legacy: { id: doc.id, role: doc.role, content: doc.id } })) as InvestigationSnapshot['documents'];
+  value.projection.runs.run.parts = [{ messageId: 'stream-answer', factMessageId: 'answer',
+    part: { id: 'answer-text', type: 'text', text: 'answer', source: 'fact', status: 'partial' } }];
+  const timeline = investigationMessages(value);
+  expect(investigationRunMessages(timeline, 'run').map(m => m.id)).toEqual(['prompt', 'answer']);
+  expect(investigationRunMessages(timeline, 'earlier-run').map(m => m.id)).toEqual(['earlier-prompt', 'earlier-answer']);
+  expect(investigationRunMessages(timeline, 'missing-run')).toEqual([]);
 });
 it('an older concurrent result page cannot duplicate versions or rewind a cursor', async () => {
   const releases: Array<(v: any) => void> = [];

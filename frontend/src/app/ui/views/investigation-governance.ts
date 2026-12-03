@@ -140,10 +140,13 @@ export class InvestigationGovernancePage extends LitElement {
   @state() private editingBudget = false;
   @state() private budgetError = '';
   @state() private budgetFieldErrors: Partial<Record<BudgetKey, string>> = {};
+  @state() private requestLookup = '';
+  @state() private requestLookupError = '';
   private generation = 0;
   private invalidate() {
     this.generation++; this.dialog = ''; this.group = null; this.facts = null; this.loading = false; this.error = ''; this.offset = 0;
     this.budget = null; this.draft = null; this.budgetLoading = false; this.budgetSaving = false; this.budgetError = ''; this.budgetFieldErrors = {};
+    this.requestLookupError = '';
   }
   private sessionExpired = () => { this.permissions = new Set(); this.invalidate(); this.forbidden = true; };
   private permissionsChanged = (event: Event) => {
@@ -156,6 +159,8 @@ export class InvestigationGovernancePage extends LitElement {
   private get allowed() { return canAccessSettingsItem(settingsItemById(this.kind)!, this.permissions); }
   connectedCallback() {
     super.connectedCallback();
+    const initialRequestId = typeof window !== 'undefined' ? new URL(window.location.href).searchParams.get('requestId')?.trim() : '';
+    if (initialRequestId) this.requestLookup = initialRequestId;
     window.addEventListener('slide-session-expired', this.sessionExpired);
     window.addEventListener('slide-permissions-loaded', this.permissionsChanged);
   }
@@ -174,7 +179,14 @@ export class InvestigationGovernancePage extends LitElement {
     const generation = this.generation, kind = this.kind;
     this.loading = true;
     try {
-      const query = kind === 'usage' ? `?limit=${this.limit}&offset=${offset}` : '';
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const reqId = this.requestLookup.trim();
+      if (kind === 'usage' && reqId && !uuidPattern.test(reqId)) {
+        this.requestLookupError = '请输入有效的请求 UUID（如 xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx）。';
+      }
+      const query = kind === 'usage'
+        ? `?limit=${this.limit}&offset=${offset}${reqId && uuidPattern.test(reqId) ? `&requestId=${encodeURIComponent(reqId)}` : ''}`
+        : '';
       const response = await authFetch(`/api/investigation-${kind}${query}`, { cache: 'no-store' });
       if (generation !== this.generation || !this.isConnected) return;
       if (!response.ok) {
@@ -544,8 +556,41 @@ export class InvestigationGovernancePage extends LitElement {
       <p class="detail-note">额度不等于余额或供应商收费；Profile 上限见调查 Profiles。${facts.automaticTriggerStatus === 'connected' ? '已确认当前配置范围内的持久自动入口证据；每次实时校验权限与预算。' : '尚未观察到持久自动入口证据，不能确认已接入。'}</p>`;
   }
   private renderUsage(facts: InvestigationUsageResponse) {
+    const rec = (facts as InvestigationUsageResponse & {
+      reconciliation?: {
+        requestId: string; operationId: string; state: keyof typeof stateLabels; mode: 'automatic' | 'manual';
+        currency: string; reservedTokens: number; chargedTokens: number; reservedCostMicros: number; chargedCostMicros: number;
+        usageStatus: 'available' | 'partial' | 'unavailable';
+        knownUsage: { inputTokens: number; cachedInputTokens: number; outputTokens: number } | null;
+        providerPending: boolean; pendingOperationId: string | null; settledAt: string | null; createdAt: string;
+      } | null;
+    }).reconciliation;
     return html`<div class="metrics four">${stat('已知结算 Token',fmt(facts.settledTokens),`${fmt(facts.knownUsageCount)} 条已知用量`)}${stat('当前保留 Token',fmt(facts.outstandingTokens),'未释放的额度保留')}${stat('未知 / 待返回',`${fmt(facts.unknownUsageCount)} / ${fmt(facts.pendingUsageCount)}`,'不能当作零用量或零费用')}${stat('预留记录',fmt(facts.total),`${fmt(facts.groupCount)} 个账本分组`)}</div>
       ${facts.unknownUsageCount || facts.pendingUsageCount || facts.items.some(item => item.unknownCostCount) ? html`<div class="notice"><div><strong>${fmt(facts.unknownUsageCount)} 条用量未知，${fmt(facts.pendingUsageCount)} 条待返回</strong>未知用量、待返回用量和缺费率仍保留额度，不能当作零费用。</div></div>` : nothing}
+      <div class="section-head"><div><h2>按请求 ID 核对单笔账本（对账）</h2><p class="caption">用于未知回执或待结算请求的逐笔核对（只读，不触发重放或自动结算）</p></div></div>
+      <app-card>
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;">
+          <input type="text" aria-label="对账请求 ID" placeholder="输入 requestId (UUID)..." style="min-width:290px;padding:6px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);"
+            .value=${this.requestLookup} @input=${(e: Event) => { this.requestLookup = (e.target as HTMLInputElement).value; this.requestLookupError = ''; }}
+            @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter') void this.load(this.offset); }}>
+          <button type="button" class="btn-primary btn-sm" @click=${() => void this.load(this.offset)}>查询对账</button>
+          ${this.requestLookup ? html`<button type="button" class="btn-ghost btn-sm" @click=${() => { this.requestLookup = ''; this.requestLookupError = ''; void this.load(this.offset); }}>清除</button>` : nothing}
+        </div>
+        ${this.requestLookupError ? html`<p role="alert" style="color:var(--danger);margin:8px 0 0;">${this.requestLookupError}</p>` : nothing}
+        ${rec === null ? html`<p class="caption" role="status" style="margin:8px 0 0;">未找到对应 requestId 的账本预留记录。</p>`
+          : rec ? html`<div style="margin-top:12px;">${pairs([
+            ['requestId', rec.requestId],
+            ['operationId', rec.operationId],
+            ['账本状态', stateLabels[rec.state] ?? rec.state],
+            ['用量状态', rec.usageStatus === 'available' ? '完整可用' : rec.usageStatus === 'partial' ? '部分已知小计（待对账）' : '未获得用量'],
+            ['Provider 待决状态', rec.providerPending ? `存在待决调用${rec.pendingOperationId ? ` (${rec.pendingOperationId})` : ''}` : '无待决调用'],
+            [rec.state === 'settled' ? '预留 / 已扣减 Token' : '预留 / 当前占用 Token', rec.state === 'settled'
+              ? `${fmt(rec.reservedTokens)} / ${fmt(rec.chargedTokens)}`
+              : `${fmt(rec.reservedTokens)} / ${fmt(rec.chargedTokens)}（未结算）`],
+            ['已知用量小计', rec.knownUsage ? `输入 ${fmt(rec.knownUsage.inputTokens)}（含缓存 ${fmt(rec.knownUsage.cachedInputTokens)}）· 输出 ${fmt(rec.knownUsage.outputTokens)}` : '暂未返回'],
+            ['创建时间 / 结算时间', `${rec.createdAt} / ${rec.settledAt ?? '尚未结算'}`],
+          ])}</div>` : nothing}
+      </app-card>
       <div class="section-head"><div><h2>账本分组</h2><p class="caption">全部历史 · 全局管理汇总 · 按币种、状态及触发方式分组</p></div><button class="btn-ghost" @click=${() => { this.dialog = 'ledger'; }}>查看汇总口径</button></div>
       <app-card .compact=${true}>${facts.items.length ? table([{key:'currency',label:'币种',width:'12%'},{key:'state',label:'账本状态',width:'22%'},{key:'mode',label:'触发方式',width:'14%'},{key:'count',label:'记录数',width:'12%'},{key:'cost',label:'已知结算估算',width:'22%'},{key:'action',label:'详情',width:'18%'}],facts.items.map(item => ({currency:item.currency,state:badge(stateLabels[item.state],item.unknownUsageCount || item.pendingUsageCount || item.unknownCostCount ? 'warn' : item.knownUsageCount ? 'ok' : 'muted'),mode:item.mode === 'manual' ? '手动' : '自动',count:fmt(item.count),cost:item.knownUsageCount > 0 && item.state === 'settled' && item.unknownCostCount < item.knownUsageCount ? html`${money(item.estimatedSettledCostMicros,item.currency)}${item.unknownCostCount ? html`<div class="entity-sub">部分已知估算 · ${fmt(item.unknownCostCount)} 条缺费率</div>` : nothing}` : '—',action:html`<button class="link" data-usage-group=${`${item.currency}/${item.state}/${item.mode}`} @click=${() => { this.group = item; this.dialog = 'group'; }}>查看分组 →</button>`}))) : html`<div class="empty-space"><app-empty-state icon="bar-chart" title=${facts.total === 0 ? '暂无持久用量' : '当前页暂无分组'} description="当前返回为空；未知用量会另行标记，不视为零费用。"></app-empty-state></div>`}
       <div class="paging"><span>当前分组 ${facts.items.length ? this.offset + 1 : 0}–${this.offset + facts.items.length} / ${facts.groupCount}</span><div class="row"><label>每页分组 <select aria-label="每页分组" .value=${String(this.limit)} @change=${(event: Event) => { this.limit = Number((event.target as HTMLSelectElement).value); void this.load(); }}>${[5,20,50].map(limit => html`<option value=${limit} .selected=${this.limit === limit}>${limit}</option>`)}</select></label><button class="btn-ghost" ?disabled=${this.offset === 0} @click=${() => this.load(Math.max(0,this.offset-this.limit))}>上一组页</button><button class="btn-ghost" ?disabled=${facts.nextOffset === null} @click=${() => this.load(facts.nextOffset!)}>下一组页</button></div></div></app-card>

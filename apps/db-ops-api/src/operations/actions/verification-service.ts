@@ -4,6 +4,7 @@ import { OperationsError, operationsContentHash } from '../contracts.js';
 import { checkedActionReceipt } from './executor.js';
 import {
   ActionEvidenceAdapter,
+  deriveUniformCheck,
   evaluateActionEffect,
   healthy,
   type SampleSlot,
@@ -67,6 +68,7 @@ export class ActionVerificationService {
       )
         throw new OperationsError('OPERATIONS_PRECONDITION_FAILED');
       const validity = Math.min(...b.plan.content.evidence.map((e) => Date.parse(e.validUntil)));
+      const verifiedCheck = this.evidence.verifiedCheck ?? deriveUniformCheck(before);
       return this.store.append(c, {
         id: executionId,
         version: 1,
@@ -80,6 +82,7 @@ export class ActionVerificationService {
         verifierHash: operationsContentHash(b.plan.content.verifier),
         definitionHash: this.evidence.definitionHash,
         planHash: b.plan.contentHash,
+        ...(verifiedCheck ? { verifiedCheck } : {}),
         evidence: [],
         missingSamples: before.filter((s) => !s.sample).length,
         reason: null,
@@ -189,7 +192,7 @@ export class ActionVerificationService {
       const slot: SampleSlot =
         this.time.now() - step.nextAt! > 1000
           ? { at, sample: null }
-          : await this.evidence.sample(at);
+          : await this.evidence.sample(at, step.report!.verifiedCheck ?? null);
       await this.store.plans.transaction(async (c) => {
         const b = await this.store.binding(c, actor, executionId),
           latest = await this.store.latest(c, executionId);

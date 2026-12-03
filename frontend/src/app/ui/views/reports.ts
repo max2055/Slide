@@ -473,15 +473,23 @@ export class ReportsPage extends LitElement {
       this.historyBatch = lastBatch;
       this.historyError = null;
       if (this.pendingReportId !== null) {
-        const target = this.reports.find(report => report.id === this.pendingReportId);
+        const targetId = this.pendingReportId;
+        this.pendingReportId = null;
+        const target = this.reports.find(report => report.id === targetId);
+        this.highlightedReportId = target?.id ?? targetId;
         if (target) {
-          this.pendingReportId = null;
-          this.highlightedReportId = target.id;
           this.selectedTargetType = isServerReport(target) ? 'server' : 'instance';
-          this.historyBrowser.query = '';
-          this.historyBrowser.page = 1;
-          void this._view(target);
         }
+        this.historyBrowser.query = '';
+        this.historyBrowser.page = 1;
+        void this._view(target ?? {
+          id: targetId,
+          type: 'health',
+          name: `报表 #${targetId}`,
+          format: 'html',
+          status: 'completed',
+          created_at: new Date().toISOString(),
+        });
       }
       if (!append) await this.loadStats();
     } catch (error) {
@@ -600,6 +608,8 @@ export class ReportsPage extends LitElement {
   private _renderHistory() {
     const servers = this.selectedTargetType === 'server';
     const scope = servers ? '服务器' : '数据库实例';
+    const scopedReports = this.reports.filter(report => isServerReport(report) === servers);
+    const historyPage = this.historyBrowser.select(scopedReports, row => `${row.name || row.title || ''} ${row.instance_name || ''} ${row.server_name || ''} ${row.id}`, row => `${row.name || row.title || ''} ${row.id}`);
     const content = this.historyError
       ? html`<div class="list-browser">
           <span role="alert">${this.historyError.message}</span>
@@ -608,18 +618,37 @@ export class ReportsPage extends LitElement {
         </div>`
       : this.historyBatch === 0
         ? html`<div role="status" class="loading">正在读取报表历史…</div>`
-        : this._renderHistoryList(servers, scope);
+        : this._renderHistoryList(servers, scope, scopedReports, historyPage);
+    const visibleOnCurrentPage = !this.historyError && this.historyBatch > 0
+      && historyPage.rows.some(report => report.id === this.preview?.report.id);
+    const detachedPreview = this.preview && this.preview.state !== 'ready' && !visibleOnCurrentPage
+      ? this.preview : null;
+    const detachedBanner = detachedPreview ? html`
+      <div class="list-browser" role=${detachedPreview.state === 'loading' || detachedPreview.state === 'no-content' ? 'status' : 'alert'}>
+        <span>${detachedPreview.state === 'loading'
+          ? `正在读取报表 #${detachedPreview.report.id} 正文…`
+          : `报表 #${detachedPreview.report.id}：${previewMessages[detachedPreview.state]}`}</span>
+        ${detachedPreview.state === 'empty-response' || detachedPreview.state === 'unavailable'
+          ? html`<button class="btn btn-sm" @click=${() => void this._view(detachedPreview.report)}>重试查看</button>` : ''}
+        ${detachedPreview.state !== 'loading'
+          ? html`<button class="btn btn-sm" @click=${() => void this._closePreview()}>关闭提示</button>` : ''}
+      </div>
+    ` : '';
     return html`
       <app-card variant="default">
         <div slot="header">${icons['file-text']} 历史报告 <span>· ${scope}</span></div>
+        ${detachedBanner}
         ${content}
       </app-card>
     `;
   }
 
-  private _renderHistoryList(servers: boolean, scope: string) {
-    const scopedReports = this.reports.filter(report => isServerReport(report) === servers);
-    const historyPage = this.historyBrowser.select(scopedReports, row => `${row.name || row.title || ''} ${row.instance_name || ''} ${row.server_name || ''} ${row.id}`, row => `${row.name || row.title || ''} ${row.id}`);
+  private _renderHistoryList(
+    servers: boolean,
+    scope: string,
+    scopedReports: Report[],
+    historyPage: { rows: Report[]; total: number },
+  ) {
     const hasMore = this.historyTotal === null || this.reports.length < this.historyTotal;
     return html`
           ${renderListBrowser(this.historyBrowser, historyPage.total, scopedReports.length, "报表历史", () => this.requestUpdate(), "已载入（仅检索已载入历史）")}
@@ -908,6 +937,14 @@ export class ReportsPage extends LitElement {
       const receipt = await response.json();
       const reportId = isServer ? receipt?.reportId : receipt?.id;
       if (!Number.isSafeInteger(reportId) || reportId <= 0) throw new Error('REPORT_GENERATION_UNCONFIRMED');
+      this.pendingReportId = reportId;
+      this.highlightedReportId = reportId;
+      this.selectedTargetType = isServer ? 'server' : 'instance';
+      this.historyBrowser.query = '';
+      this.historyBrowser.page = 1;
+      const nextUrl = new URL(window.location.href);
+      nextUrl.searchParams.set('reportId', String(reportId));
+      window.history.replaceState(window.history.state, '', nextUrl);
       showToast('报表已生成。', 'success');
       await this.refreshReadData();
     } catch {
@@ -963,17 +1000,32 @@ export class ReportsPage extends LitElement {
 
   private async _view(report: Report, trigger?: HTMLButtonElement) {
     if (this.preview?.report.id === report.id && this.preview.state === 'loading') return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('reportId') !== String(report.id)) {
+      url.searchParams.set('reportId', String(report.id));
+      window.history.replaceState(window.history.state, '', url);
+    }
+    this.highlightedReportId = report.id;
     const pending = { report, trigger, state: 'loading' } as const;
     this.preview = pending;
     const result = await readReportDetail(report.id);
-    if (this.isConnected && this.preview === pending && (!trigger || trigger.isConnected)) {
-      this.preview = { report, trigger, ...result };
+    if (this.isConnected && this.preview === pending) {
+      const mergedReport: Report = result.report ? { ...report, ...result.report } : report;
+      if (result.report && !this.reports.some(r => r.id === mergedReport.id)) {
+        this.selectedTargetType = isServerReport(mergedReport) ? 'server' : 'instance';
+      }
+      this.preview = { ...result, report: mergedReport, trigger: trigger?.isConnected ? trigger : undefined };
     }
   }
 
   private async _closePreview() {
     const trigger = this.preview?.trigger;
     this.preview = null;
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('reportId')) {
+      url.searchParams.delete('reportId');
+      window.history.replaceState(window.history.state, '', url);
+    }
     await this.updateComplete;
     if (trigger?.isConnected) trigger.focus({ preventScroll: true });
   }

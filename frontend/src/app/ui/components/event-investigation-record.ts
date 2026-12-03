@@ -456,7 +456,7 @@ export class EventInvestigationRecord extends LitElement {
       <p class="meta">${event.instance_name ? `${event.instance_name} · ` : resource ? html`<a href=${resourceDetailUrl(resource.type,readEventId(resource.id))}>${({instance:'数据库',server:'服务器',network_device:'网络设备'})[resource.type]} #${resource.id}</a> · ` : nothing}${mount ? `挂载点 ${mount} · ` : ''}${displayTime(event.created_at)}</p></header>
       <dl class="states">
         <div><dt>${isTemplate ? '告警状态' : '事件状态'}</dt><dd class=${this.recovered ? 'ok' : ''}>${monitorStatus}</dd></div>
-        <div><dt>AI 调查</dt><dd class="info">${link ? linkedInvestigationLabels[link.state] : this.linkLoading ? '读取中' : link === null ? '未发起' : '未知'}</dd></div>
+        <div><dt>AI 调查</dt><dd class="info">${link ? linkedInvestigationLabels[link.state] : this.linkLoading ? '读取中' : link === null ? '暂无你可查看的关联调查' : '未知'}</dd></div>
       </dl>
       <nav aria-label="调查内容" class="tabs">
       ${tabs.map(tab => html`<button type="button" aria-pressed=${String(this.tab === tab.id)} @click=${() => {this.tab = tab.id;}}>${tab.label}</button>`)}

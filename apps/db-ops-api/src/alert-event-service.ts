@@ -138,11 +138,49 @@ class AlertEventService {
     return dbConnection.getPool();
   }
 
-  private instanceScope(column: string, allowedInstanceIds?: readonly number[] | null, allowedEventIds?: readonly number[]): { sql: string; params: number[] } {
-    if (allowedEventIds !== undefined) {
-      const legacy=this.instanceScope(column,allowedInstanceIds);
-      const id=column.replace('instance_id','id');
-      return {sql:` AND ((${column} IS NOT NULL ${legacy.sql} AND NOT EXISTS (SELECT 1 FROM metric_trigger_episodes te WHERE te.event_id=${id})) OR ${allowedEventIds.length ? `${id} IN (${allowedEventIds.map(()=>'?').join(',')})` : 'FALSE'})`,params:[...legacy.params,...allowedEventIds]};
+  private targetBranch(
+    column: string,
+    otherColumns: readonly string[],
+    allowedIds: readonly number[] | null | undefined,
+    exclusive = true,
+  ): { sql: string; params: number[] } | null {
+    if (allowedIds === undefined) return null;
+    if (Array.isArray(allowedIds) && allowedIds.length === 0) return null;
+    const exclusiveSql = exclusive ? ` AND ${otherColumns.map(col => `${col} IS NULL`).join(' AND ')}` : '';
+    if (allowedIds === null) return { sql: `(${column} IS NOT NULL${exclusiveSql})`, params: [] };
+    return {
+      sql: `(${column} IN (${allowedIds.map(() => '?').join(', ')})${exclusiveSql})`,
+      params: [...allowedIds],
+    };
+  }
+
+  private instanceScope(
+    column: string,
+    allowedInstanceIds?: readonly number[] | null,
+    allowedEventIds?: readonly number[],
+    allowedServerIds?: readonly number[] | null,
+    allowedNetworkDeviceIds?: readonly number[] | null,
+  ): { sql: string; params: number[] } {
+    const serverCol = column.replace('instance_id', 'server_id');
+    const netCol = column.replace('instance_id', 'network_device_id');
+    const targetAware = allowedServerIds !== undefined || allowedNetworkDeviceIds !== undefined;
+    if (allowedEventIds !== undefined || targetAware) {
+      const id = column.replace('instance_id', 'id');
+      const branches = [
+        this.targetBranch(column, [serverCol, netCol], allowedInstanceIds === undefined ? null : allowedInstanceIds, targetAware),
+        this.targetBranch(serverCol, [column, netCol], allowedServerIds, true),
+        this.targetBranch(netCol, [column, serverCol], allowedNetworkDeviceIds, true),
+      ].filter((branch): branch is { sql: string; params: number[] } => branch !== null);
+      const legacySql = branches.length ? branches.map(b => b.sql).join(' OR ') : 'FALSE';
+      const legacyParams = branches.flatMap(b => b.params);
+      const episodeClause = allowedEventIds !== undefined
+        ? (allowedEventIds.length ? ` OR ${id} IN (${allowedEventIds.map(() => '?').join(',')})` : '')
+        : '';
+      const episodeParams = allowedEventIds !== undefined ? [...allowedEventIds] : [];
+      return {
+        sql: ` AND (((${legacySql}) AND NOT EXISTS (SELECT 1 FROM metric_trigger_episodes te WHERE te.event_id=${id}))${episodeClause})`,
+        params: [...legacyParams, ...episodeParams],
+      };
     }
     if (allowedInstanceIds === undefined || allowedInstanceIds === null) return { sql: '', params: [] };
     if (allowedInstanceIds.length === 0) return { sql: ' AND 1 = 0', params: [] };
@@ -160,6 +198,8 @@ class AlertEventService {
     instance_id?: number;
     allowed_instance_ids?: readonly number[] | null;
     allowed_event_ids?: readonly number[];
+    allowed_server_ids?: readonly number[] | null;
+    allowed_network_device_ids?: readonly number[] | null;
     status?: string;
     severity?: string;
     keyword?: string;
@@ -186,16 +226,25 @@ class AlertEventService {
       }
       if (typeof options?.keyword === 'string' && options.keyword.trim()) {
         // LIKE text uses an explicit escape so percent and underscore in metric IDs remain literal.
-        const pattern = '%' + options.keyword.trim().slice(0, 100).replace(/[!%_]/g, char => '!' + char) + '%';
-        where += " AND (e.title LIKE ? ESCAPE '!' OR e.description LIKE ? ESCAPE '!' OR EXISTS(SELECT 1 FROM database_instances di WHERE di.id=e.instance_id AND di.name LIKE ? ESCAPE '!'))";
-        params.push(pattern, pattern, pattern);
+        const trimmed = options.keyword.trim().slice(0, 100);
+        const numericId = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
+        const pattern = '%' + trimmed.replace(/[!%_]/g, char => '!' + char) + '%';
+        const idMatch = /^[1-9]\d*$/.test(numericId) ? ' OR e.id = ?' : '';
+        where += ` AND (e.title LIKE ? ESCAPE '!' OR e.description LIKE ? ESCAPE '!' OR EXISTS(SELECT 1 FROM database_instances di WHERE di.id=e.instance_id AND di.name LIKE ? ESCAPE '!') OR EXISTS(SELECT 1 FROM servers sv WHERE sv.id=e.server_id AND (sv.label LIKE ? ESCAPE '!' OR sv.host LIKE ? ESCAPE '!')) OR EXISTS(SELECT 1 FROM network_devices nd WHERE nd.id=e.network_device_id AND (nd.label LIKE ? ESCAPE '!' OR nd.name LIKE ? ESCAPE '!'))${idMatch})`;
+        params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, ...(idMatch ? [Number(numericId)] : []));
       }
 
       if (options?.instance_id !== undefined) {
         where += ' AND e.instance_id = ?';
         params.push(options.instance_id);
       }
-      const listScope = this.instanceScope('e.instance_id', options?.allowed_instance_ids, options?.allowed_event_ids);
+      const listScope = this.instanceScope(
+        'e.instance_id',
+        options?.allowed_instance_ids,
+        options?.allowed_event_ids,
+        options?.allowed_server_ids,
+        options?.allowed_network_device_ids,
+      );
       where += listScope.sql;
       params.push(...listScope.params);
       if (options?.status) {
@@ -217,10 +266,16 @@ class AlertEventService {
 
       let sql = `
         SELECT e.*, COUNT(DISTINCT m.alert_id) AS alert_count,
-               d.name AS instance_name
+               d.name AS instance_name,
+               COALESCE(s.label, s.host) AS server_name,
+               COALESCE(nd.label, nd.name) AS network_device_name,
+               u.username AS assignee
         FROM alert_events e
         LEFT JOIN alert_event_members m ON e.id = m.event_id
         LEFT JOIN database_instances d ON e.instance_id = d.id
+        LEFT JOIN servers s ON e.server_id = s.id
+        LEFT JOIN network_devices nd ON e.network_device_id = nd.id
+        LEFT JOIN users u ON e.assigned_to = u.id
         ${where}
         GROUP BY e.id ORDER BY e.created_at DESC, e.id DESC
         LIMIT ?
@@ -253,17 +308,19 @@ class AlertEventService {
    * 仅读取事件最小身份字段用于权限前置检查，不读取关联日志，
    * 并在数据库不可用/查询失败时抛出异常，避免将存储故障误判为 404。
    */
-  async getEventIdentityById(eventId: number): Promise<{ id: number; instance_id: number | null } | null> {
+  async getEventIdentityById(eventId: number): Promise<{ id: number; instance_id: number | null; server_id: number | null; network_device_id: number | null } | null> {
     const pool = this.getPool();
     if (!pool) throw new Error('EVENT_STORE_UNAVAILABLE');
     const [events] = await pool.execute(
-      'SELECT id, instance_id FROM alert_events WHERE id = ?',
+      'SELECT id, instance_id, server_id, network_device_id FROM alert_events WHERE id = ?',
       [eventId],
     ) as any;
     if (!Array.isArray(events) || events.length === 0) return null;
     return {
       id: Number(events[0].id),
       instance_id: events[0].instance_id === null || events[0].instance_id === undefined ? null : Number(events[0].instance_id),
+      server_id: events[0].server_id === null || events[0].server_id === undefined ? null : Number(events[0].server_id),
+      network_device_id: events[0].network_device_id === null || events[0].network_device_id === undefined ? null : Number(events[0].network_device_id),
     };
   }
 
@@ -280,9 +337,15 @@ class AlertEventService {
     try {
       // 事件详情
       const [events] = await pool.execute(
-        `SELECT e.*, d.name AS instance_name
+        `SELECT e.*, d.name AS instance_name,
+                COALESCE(s.label, s.host) AS server_name,
+                COALESCE(nd.label, nd.name) AS network_device_name,
+                u.username AS assignee
          FROM alert_events e
          LEFT JOIN database_instances d ON e.instance_id = d.id
+         LEFT JOIN servers s ON e.server_id = s.id
+         LEFT JOIN network_devices nd ON e.network_device_id = nd.id
+         LEFT JOIN users u ON e.assigned_to = u.id
          WHERE e.id = ?`,
         [eventId]
       ) as any;
@@ -421,22 +484,54 @@ class AlertEventService {
   }
 
   /**
-   * 开始调查
+   * 开始调查（接手处理并记录负责人）
    */
   async startInvestigation(eventId: number, userId?: number): Promise<{ success: boolean; error?: string }> {
-    return this._transitionStatus(eventId, 'investigating', userId, { action: 'investigation_started' });
+    return this._transitionStatus(eventId, 'investigating', userId, { action: 'investigation_started', assigned_to: userId });
   }
 
   /**
-   * 添加处理记录
+   * 添加处理记录（支持 Idempotency-Key 去重）
    */
-  async addHandlerNote(eventId: number, note: string, userId?: number): Promise<{ success: boolean; error?: string }> {
+  async addHandlerNote(
+    eventId: number,
+    note: string,
+    userId?: number,
+    idempotencyKey?: string,
+  ): Promise<{ success: boolean; error?: string; deduplicated?: boolean; conflict?: boolean }> {
     const pool = this.getPool();
     if (!pool) return { success: false, error: '数据库未连接' };
 
     try {
-      await this._logEvent(eventId, 'note_added', userId, { note, user_id: userId });
-      return { success: true };
+      if (!idempotencyKey) {
+        await this._logEvent(eventId, 'note_added', userId, { note, user_id: userId });
+        return { success: true };
+      }
+      let deduplicated = false;
+      let conflict = false;
+      const result = await this._withEventLock(eventId, async (connection) => {
+        const [existing] = await connection.execute<mysql.RowDataPacket[]>(
+          `SELECT details FROM alert_event_logs
+           WHERE event_id = ? AND action = 'note_added' AND actor_id <=> ?
+             AND JSON_UNQUOTE(JSON_EXTRACT(details, '$.client_request_id')) = ?
+           LIMIT 1`,
+          [eventId, userId || null, idempotencyKey],
+        );
+        if (existing.length > 0) {
+          const parsed = typeof existing[0].details === 'string' ? JSON.parse(existing[0].details) : existing[0].details;
+          if (parsed?.note !== note) {
+            conflict = true;
+            throw new Error('幂等键已用于其他备注内容');
+          }
+          deduplicated = true;
+          return;
+        }
+        await this._logEvent(eventId, 'note_added', userId, {
+          note, user_id: userId, client_request_id: idempotencyKey,
+        }, connection);
+      });
+      if (!result.success) return { ...result, ...(conflict ? { conflict: true } : {}) };
+      return deduplicated ? { success: true, deduplicated: true } : { success: true };
     } catch (error: any) {
       return { success: false, error: error.message };
     }
@@ -568,7 +663,11 @@ class AlertEventService {
   async getMTTRStats(
     allowedInstanceIds: readonly number[] | null = null,
     allowedEventIds?: readonly number[],
-    options?: { strict?: boolean },
+    options?: {
+      strict?: boolean;
+      allowed_server_ids?: readonly number[] | null;
+      allowed_network_device_ids?: readonly number[] | null;
+    },
   ): Promise<{
     avg_mttr_minutes: number;
     median_mttr_minutes: number;
@@ -583,7 +682,13 @@ class AlertEventService {
 
     try {
       // 获取所有已解决/已关闭事件的 MTTR 值
-      const scope = this.instanceScope('instance_id', allowedInstanceIds, allowedEventIds);
+      const scope = this.instanceScope(
+        'instance_id',
+        allowedInstanceIds,
+        allowedEventIds,
+        options?.allowed_server_ids,
+        options?.allowed_network_device_ids,
+      );
       const [rows] = await pool.execute(
         `SELECT TIMESTAMPDIFF(MINUTE, created_at, COALESCE(resolved_at, updated_at)) AS mttr_minutes
          FROM alert_events
@@ -738,6 +843,8 @@ class AlertEventService {
     offset?: number;
     allowed_instance_ids?: readonly number[] | null;
     allowed_event_ids?: readonly number[];
+    allowed_server_ids?: readonly number[] | null;
+    allowed_network_device_ids?: readonly number[] | null;
     strict?: boolean;
   }): Promise<any[]> {
     const pool = this.getPool();
@@ -749,10 +856,16 @@ class AlertEventService {
     try {
       let sql = `
         SELECT e.*, COUNT(DISTINCT m.alert_id) AS alert_count,
-               d.name AS instance_name
+               d.name AS instance_name,
+               COALESCE(s.label, s.host) AS server_name,
+               COALESCE(nd.label, nd.name) AS network_device_name,
+               u.username AS assignee
         FROM alert_events e
         LEFT JOIN alert_event_members m ON e.id = m.event_id
         LEFT JOIN database_instances d ON e.instance_id = d.id
+        LEFT JOIN servers s ON e.server_id = s.id
+        LEFT JOIN network_devices nd ON e.network_device_id = nd.id
+        LEFT JOIN users u ON e.assigned_to = u.id
         WHERE 1=1
       `;
       const params: any[] = [];
@@ -766,7 +879,13 @@ class AlertEventService {
         sql += ' AND e.instance_id = ?';
         params.push(query.instance_id);
       }
-      const searchScope = this.instanceScope('e.instance_id', query.allowed_instance_ids, query.allowed_event_ids);
+      const searchScope = this.instanceScope(
+        'e.instance_id',
+        query.allowed_instance_ids,
+        query.allowed_event_ids,
+        query.allowed_server_ids,
+        query.allowed_network_device_ids,
+      );
       sql += searchScope.sql;
       params.push(...searchScope.params);
       if (query.status) {
@@ -814,7 +933,11 @@ class AlertEventService {
   async getEventStats(
     allowedInstanceIds: readonly number[] | null = null,
     allowedEventIds?: readonly number[],
-    options?: { strict?: boolean },
+    options?: {
+      strict?: boolean;
+      allowed_server_ids?: readonly number[] | null;
+      allowed_network_device_ids?: readonly number[] | null;
+    },
   ): Promise<{
     total: number; open: number; investigating: number;
     handled: number; resolved: number; closed: number;
@@ -826,7 +949,13 @@ class AlertEventService {
     }
 
     try {
-      const scope = this.instanceScope('instance_id', allowedInstanceIds, allowedEventIds);
+      const scope = this.instanceScope(
+        'instance_id',
+        allowedInstanceIds,
+        allowedEventIds,
+        options?.allowed_server_ids,
+        options?.allowed_network_device_ids,
+      );
       const [rows] = await pool.execute(
         `SELECT
           COUNT(*) AS total,
@@ -885,7 +1014,11 @@ class AlertEventService {
     if (!Number.isSafeInteger(userId) || !userId || userId < 1) return { success: false, error: '缺少有效操作者' };
     return this._withEventLock(eventId, async (connection, event) => {
       if (!VALID_STATUS_TRANSITIONS[event.status]?.includes(newStatus)) throw new Error(`不允许从当前状态转换到 ${newStatus}（重复操作或流转冲突）`);
-      await connection.execute('UPDATE alert_events SET status = ? WHERE id = ?', [newStatus, eventId]);
+      if (newStatus === 'investigating') {
+        await connection.execute('UPDATE alert_events SET status = ?, assigned_to = ? WHERE id = ?', [newStatus, userId, eventId]);
+      } else {
+        await connection.execute('UPDATE alert_events SET status = ? WHERE id = ?', [newStatus, eventId]);
+      }
       await this._logEvent(eventId, 'status_changed', userId, { from: event.status, to: newStatus, ...details }, connection);
     });
   }
@@ -899,14 +1032,16 @@ class AlertEventService {
 
     try {
       const [rows] = await pool.execute(
-        `SELECT id, event_id, action, actor_id, details, created_at
-         FROM alert_event_logs
-         WHERE event_id = ?
-         ORDER BY created_at ASC`,
+        `SELECT l.id, l.event_id, l.action, l.actor_id, l.details, l.created_at, u.username AS actor_name
+         FROM alert_event_logs l
+         LEFT JOIN users u ON l.actor_id = u.id
+         WHERE l.event_id = ?
+         ORDER BY l.created_at ASC`,
         [eventId]
       ) as any;
       return rows.map((row: any) => ({
         ...row,
+        actor: row.actor_name || (row.actor_id ? `用户 #${row.actor_id}` : undefined),
         note: typeof row.details === 'string' ? row.details : JSON.stringify(row.details),
       }));
     } catch (error) {

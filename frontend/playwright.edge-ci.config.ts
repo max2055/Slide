@@ -1,6 +1,6 @@
 import { defineConfig, devices } from '@playwright/test';
 
-// Edge runs only the four critical paths; the full matrix stays on Chromium.
+// Edge runs the critical paths; the full matrix stays on Chromium.
 // Login needs the managed qualification origin (same contract as the default
 // config); the investigation cases own their isolated SQL/HTTP/WS/Vite fixture
 // and only need T06_TEST_MYSQL_PORT. The trusted TLS case launches its own
@@ -16,7 +16,8 @@ export default defineConfig({
   testMatch: ['release-critical-paths.spec.ts', 'investigation-workspace.spec.ts', 'investigation-tls.spec.ts'],
   grep: [
     /qualification login authenticates through REST and enters the application/,
-    /create → real tool process → cancel → different Run → versions and refresh/,
+    /in-flight tool cancellation leaves an unknown receipt and blocks a new Run/,
+    /queued cancellation permits a new Run and keeps result versions separate after refresh/,
     /real WS disconnect hides content, snapshot restores without creating a Run/,
     /trusted HTTPS same-origin WSS authenticates, resumes without replay and withdraws revoked content/,
   ],

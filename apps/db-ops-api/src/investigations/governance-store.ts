@@ -527,7 +527,7 @@ export class InvestigationGovernanceStore {
       this.effectiveBudget.saveInTransaction(c, current, input, context));
   }
 
-  usage(caller: ActorContext, limit = 20, offset = 0): Promise<InvestigationUsageResponse> {
+  usage(caller: ActorContext, limit = 20, offset = 0, requestId?: string): Promise<InvestigationUsageResponse> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 50 || !Number.isInteger(offset) || offset < 0 || offset > 200_000)
       throw new GovernanceReadError('GOVERNANCE_FORBIDDEN');
     return this.read(caller, true, async c => {
@@ -579,6 +579,57 @@ export class InvestigationGovernanceStore {
         estimatedSettledCostMicros: number(g.estimated_cost), unknownCostCount: number(g.unknown_cost),
       }));
       result.nextOffset = offset + result.items.length < groups.length ? offset + result.items.length : null;
+      if (requestId) {
+        const [reqRows, runRows] = await Promise.all([
+          rows(c, `SELECT l.request_id, l.operation_id, l.state, l.mode,
+            JSON_UNQUOTE(JSON_EXTRACT(d.policy_snapshot, '$.currency')) AS currency,
+            l.reserved_tokens, l.charged_tokens, l.reserved_cost_micros, l.charged_cost_micros,
+            l.usage_snapshot, l.settled_at, l.created_at
+            FROM investigation_budget_ledger l
+            JOIN investigation_budget_domains d ON d.domain_key = l.domain_key
+            WHERE l.request_id = ?
+            ORDER BY l.created_at DESC LIMIT 1`, [requestId]),
+          rows(c, `SELECT result_json FROM agent_runs
+            WHERE CAST(idempotency_key AS BINARY) = CAST(? AS BINARY)
+            LIMIT 1`, [`investigation:${requestId}`]),
+        ]);
+        const r = reqRows[0];
+        if (!r) {
+          result.reconciliation = null;
+        } else {
+          const exec = runRows[0]?.result_json ? json(runRows[0].result_json)?.investigationExecution : undefined;
+          const usageSnap = r.usage_snapshot ? json(r.usage_snapshot) : exec?.usage ?? null;
+          const hasKnown = usageSnap && Number(usageSnap.inputTokens ?? 0) + Number(usageSnap.outputTokens ?? 0) >= 0 && r.usage_snapshot !== null;
+          const providerPending = Boolean(exec?.provider) || r.state === 'sent';
+          const usageStatus: 'available' | 'partial' | 'unavailable' = hasKnown && !exec?.usageUnknown && !providerPending
+            ? 'available'
+            : usageSnap && (Number(usageSnap.inputTokens ?? 0) + Number(usageSnap.outputTokens ?? 0)) > 0
+              ? 'partial' : 'unavailable';
+          const opRaw = Buffer.isBuffer(r.operation_id) ? r.operation_id.toString('utf8') : String(r.operation_id);
+          const pendingOperationId = exec?.provider?.sourceRequestId ?? exec?.provider?.id ?? null;
+          result.reconciliation = {
+            requestId: String(r.request_id),
+            operationId: opRaw,
+            state: r.state,
+            mode: r.mode,
+            currency: String(r.currency),
+            reservedTokens: number(r.reserved_tokens),
+            chargedTokens: number(r.charged_tokens ?? 0),
+            reservedCostMicros: number(r.reserved_cost_micros),
+            chargedCostMicros: number(r.charged_cost_micros ?? 0),
+            usageStatus,
+            knownUsage: usageSnap ? {
+              inputTokens: number(usageSnap.inputTokens ?? 0),
+              cachedInputTokens: number(usageSnap.cachedInputTokens ?? 0),
+              outputTokens: number(usageSnap.outputTokens ?? 0),
+            } : null,
+            providerPending,
+            pendingOperationId: typeof pendingOperationId === 'string' && pendingOperationId.trim() ? pendingOperationId.slice(0, 256) : null,
+            settledAt: r.settled_at ? new Date(r.settled_at).toISOString() : null,
+            createdAt: new Date(r.created_at).toISOString(),
+          };
+        }
+      }
       return result;
     });
   }

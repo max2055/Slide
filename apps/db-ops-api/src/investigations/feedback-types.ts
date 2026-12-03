@@ -1,5 +1,6 @@
 /** Transport-only types for the T11 registration port. No server IO dependency. */
-export interface FeedbackVerification { method: string; from: string; to: string; evidenceIds: string[]; actionReport?: { id: string; version: number; hash: string }; }
+export interface FeedbackFaultVerification { faultEvidenceIds: string[]; proofEvidenceIds?: string[]; basis?: string; }
+export interface FeedbackVerification { method: string; from: string; to: string; evidenceIds: string[]; actionReport?: { id: string; version: number; hash: string }; faultVerifications?: FeedbackFaultVerification[]; }
 interface FeedbackBinding { resultId: string; resultVersion: number; expectedVersion: number; note: string; }
 export type InvestigationFeedbackRequest = FeedbackBinding & (
   | { kind: 'rating'; rating: 'helpful' | 'unhelpful' | 'incorrect' }

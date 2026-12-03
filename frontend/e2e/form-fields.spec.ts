@@ -321,8 +321,8 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
     await page.screenshot({ path: info.outputPath('alert-filters-focus.png') });
 
     await page.getByRole('tab', { name: '聚合事件', exact: true }).click();
-    await expect(page.getByRole('textbox', { name: '搜索本页事件', exact: true })).toBeVisible();
-    await expect(page.getByRole('combobox', { name: '本页严重度', exact: true })).toBeVisible();
+    await expect(page.getByRole('textbox', { name: '搜索全部可见事件', exact: true })).toBeVisible();
+    await expect(page.getByRole('combobox', { name: '严重度筛选', exact: true })).toBeVisible();
   });
 
   for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {

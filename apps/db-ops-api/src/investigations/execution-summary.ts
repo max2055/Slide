@@ -25,8 +25,78 @@ export function investigationStop(value: any): InvestigationStop {
   return { stopReason, reasonCode: codes[stopReason] ?? 'INVESTIGATION_RUNTIME_PARTIAL', source: value.stopReason ? 'runtime' : 'legacy' };
 }
 
-export function stopExplanation(code: string): string {
+function hasExecutionAccounting(execution?: any): boolean {
+  if (!execution || typeof execution !== 'object' || Array.isArray(execution)) return false;
+  return execution.schemaVersion === 1
+    || 'usage' in execution
+    || 'usageUnknown' in execution
+    || 'provider' in execution
+    || 'providerAttempts' in execution
+    || 'tools' in execution
+    || 'lastProviderReceipt' in execution
+    || 'lastSummaryReceipt' in execution;
+}
+
+export type ContextStopKind = 'legacy' | 'unknown' | 'dispatched_unknown_usage' | 'after_usage' | 'pre_request';
+
+function hasConfirmedDispatch(execution?: any): boolean {
+  if (!hasExecutionAccounting(execution)) return false;
+  const hasAnyTool = Boolean(execution.tools && Object.values(execution.tools).some((t: any) => t?.status === 'returned' || t?.status === 'running'));
+  return Boolean(
+    Number(execution.providerAttempts ?? 0) > 0
+    || execution.provider != null
+    || Boolean(execution.lastProviderReceipt)
+    || Boolean(execution.lastSummaryReceipt)
+    || hasAnyTool
+    || Number(execution.usage?.inputTokens ?? 0) > 0
+    || Number(execution.usage?.outputTokens ?? 0) > 0
+    || Number(execution.usage?.cachedInputTokens ?? 0) > 0,
+  );
+}
+
+export function contextStopKind(execution?: any): ContextStopKind {
+  if (!hasExecutionAccounting(execution)) return 'legacy';
+  const hasRunningTool = Boolean(execution.tools && Object.values(execution.tools).some((t: any) => t?.status === 'running'));
+  const dispatched = hasConfirmedDispatch(execution);
+  if (execution.usageUnknown || execution.provider != null || hasRunningTool) {
+    return dispatched ? 'dispatched_unknown_usage' : 'unknown';
+  }
+  return dispatched ? 'after_usage' : 'pre_request';
+}
+
+export function contextDispatchStatus(execution?: any): 'not_sent' | 'dispatched' | 'unknown' {
+  const kind = contextStopKind(execution);
+  if (kind === 'pre_request') return 'not_sent';
+  if (kind === 'after_usage' || kind === 'dispatched_unknown_usage') return 'dispatched';
+  return 'unknown';
+}
+
+export function contextRecommendation(kind: ContextStopKind): string {
+  if (kind === 'dispatched_unknown_usage') {
+    return '此前已向模型发起请求且存在未确认回执或未知用量；请先核对账本对账记录，不要自动重放。';
+  }
+  if (kind === 'unknown') {
+    return '本轮存在未确认的模型回执或未知用量；请先核对账本对账记录，不要自动重放。';
+  }
+  if (kind === 'legacy') {
+    return '历史记录缺少执行与用量明细；请核对原执行记录后再决定是否新建调查。';
+  }
+  if (kind === 'after_usage') {
+    return '本轮部分步骤已调用模型；请核对已保留的检查记录与用量，或新建调查继续。';
+  }
+  return '此轮未向模型发起请求；请新建调查或减少历史上下文负担后再提交。';
+}
+
+export function stopExplanation(code: string, execution?: any): string {
   if (code === 'INVESTIGATION_TOOL_WINDOW_LIMIT') return '工具请求的时间范围超过调查限制，执行已停止';
+  if (code === 'CONTEXT_UNRECOVERABLE') {
+    const kind = contextStopKind(execution);
+    if (kind === 'legacy') return '上下文预算校验未通过，执行已中止（历史记录缺少执行与用量明细，无法确认是否已发送模型请求）；请新建分支调查或精简历史线索后重试';
+    if (kind === 'dispatched_unknown_usage') return '后续上下文预算校验未通过，执行已中止（此前已发送模型请求，但存在未确认回执或未知用量，请先核对账本记录，勿自动重放）；请新建分支调查或精简历史线索后重试';
+    if (kind === 'unknown') return '上下文预算校验未通过，执行已中止（存在未确认的模型回执或未知用量，请先核对账本记录，勿自动重放）；请新建分支调查或精简历史线索后重试';
+    if (kind === 'after_usage') return '后续上下文预算校验未通过，执行已中止（此前已发生的模型调用与用量已按实结算）；请新建分支调查或精简历史线索后重试';
+    return '执行前上下文预算校验未通过（模型请求未发送，本次未消耗模型额度）；请新建分支调查或精简历史线索后重试';
+  }
   if (/UNKNOWN/.test(code)) return '执行结果尚未确认；原请求不会自动重放';
   if (/CANCEL/.test(code)) return '执行已取消，未确认的结果不会发布';
   if (/DEADLINE|TIMEOUT/.test(code)) return '执行达到时间限制，后续检查未完成';
@@ -49,6 +119,49 @@ export function toolReceiptSummary(name: string | undefined, raw: any): string {
   return `${label}已返回${raw?.status === 'warning' ? '（存在证据缺口）' : ''}。${typeof raw?.summary === 'string' ? `工具报告：${raw.summary.slice(0, 1000)}` : '具体观测见关联证据。'}`;
 }
 
+function resolveToolVersions(execution: any, available: readonly any[]): Record<string, string> {
+  const versions: Record<string, string> = {};
+  const recorded = execution?.provenance?.toolVersions;
+  if (recorded && typeof recorded === 'object') {
+    for (const [name, version] of Object.entries(recorded)) {
+      if (typeof version === 'string' && version.trim() && !/^(unknown|unavailable)$/i.test(version)) {
+        versions[name] = version.trim();
+      }
+    }
+  }
+  if (!Object.keys(versions).length && execution?.tools && typeof execution.tools === 'object') {
+    for (const entry of Object.values(execution.tools as Record<string, any>)) {
+      if (typeof entry?.name === 'string' && entry.name.trim()
+        && typeof entry?.version === 'string' && entry.version.trim()
+        && !/^(unknown|unavailable)$/i.test(entry.version)) {
+        versions[entry.name.trim()] = entry.version.trim();
+      }
+    }
+  }
+  if (!Object.keys(versions).length && available.length > 0) {
+    for (const row of available) {
+      const meta = decode(row.metadata_json);
+      const src = typeof meta?.source === 'string' ? meta.source : '';
+      if (src.startsWith('tool:') && typeof meta?.toolName === 'string' && meta.toolName.trim()
+        && typeof meta?.toolVersion === 'string' && meta.toolVersion.trim()
+        && !/^(unknown|unavailable)$/i.test(meta.toolVersion)) {
+        versions[meta.toolName.trim().slice(0, 64)] = meta.toolVersion.trim();
+      }
+    }
+  }
+  return versions;
+}
+
+function resolveUsageStatus(execution: any): 'available' | 'unavailable' | 'partial' {
+  if (!hasExecutionAccounting(execution)) return 'unavailable';
+  const hasRunningTool = Boolean(execution.tools && Object.values(execution.tools).some((t: any) => t?.status === 'running'));
+  const pendingOrUnknown = Boolean(execution.usageUnknown || execution.provider || hasRunningTool);
+  if (!pendingOrUnknown) return 'available';
+  const usage = execution.usage;
+  const hasKnownSubtotal = usage && Number(usage.totalTokens ?? (Number(usage.inputTokens ?? 0) + Number(usage.outputTokens ?? 0))) > 0;
+  return hasKnownSubtotal ? 'partial' : 'unavailable';
+}
+
 /** Deterministic receipt summary; tool reports are attributed observations,
  * never model-generated root causes. Expired evidence cannot become new facts. */
 export function executionSummary(run: any, subject: InvestigationResult['subject'], evidence: any[]): InvestigationResult {
@@ -57,14 +170,17 @@ export function executionSummary(run: any, subject: InvestigationResult['subject
   const reasonCode = result.resolution?.reasonCode ?? terminal?.reasonCode ?? (run.state === 'completed' ? 'RUNTIME_RESPONSE_READY' : 'INVESTIGATION_RUNTIME_PARTIAL');
   const available = evidence.filter(e => !e.expired_at && (!e.expires_at || new Date(e.expires_at).getTime() > Date.now())).slice(0, 100);
   const facts = available.map(e => ({ statement: String(decode(e.metadata_json).summary).slice(0, 4000), evidenceIds: [e.id] }));
-  const analysis = run.state === 'completed' && typeof result.event?.finalContent === 'string'
+  const parsedAnalysis = run.state === 'completed' && typeof result.event?.finalContent === 'string'
     ? modelAnalysis(result.event.finalContent, available) : null;
+  // Never publish free-form numeric assertions or causal conclusions when this execution has zero valid evidence.
+  const analysis = available.length > 0 ? parsedAnalysis : null;
   // Never display a rejected candidate as a published analysis. The original
   // terminal event remains immutable; its hash makes this rejection auditable.
   const rejected = run.state === 'completed' && !analysis;
+  const ctxStopKind = reasonCode === 'CONTEXT_UNRECOVERABLE' ? contextStopKind(execution) : null;
   const summary = run.state === 'completed'
     ? analysis?.summary ?? `${rejectedAnalysisPrefix}原始输出 SHA256：${responseHash(result.event?.finalContent ?? null)}。`
-    : `${stopExplanation(reasonCode)}。`;
+    : `${stopExplanation(reasonCode, execution)}。`;
   return {
     schemaVersion: 2, subject,
     summary: `${summary}\n已保留 ${facts.length} 项检查记录；根因与业务恢复尚未验证。`,
@@ -74,16 +190,20 @@ export function executionSummary(run: any, subject: InvestigationResult['subject
       ...(run.state === 'completed' ? [] : ['本次未完成后续分析；执行部分完成与业务问题未解决分别记录。'])],
     recommendations: [{ action: reasonCode === 'INVESTIGATION_TOOL_WINDOW_LIMIT'
       ? '按当前时间缩小只读检查窗口，核对采集状态和有效观测；需要时提交新的调查请求。'
+      : reasonCode === 'CONTEXT_UNRECOVERABLE'
+        ? contextRecommendation(ctxStopKind!)
       : /UNKNOWN/.test(reasonCode) ? '先核对原请求及用量，不重放结果未知的模型或工具调用。'
       : '核对证据覆盖、采集时间和检查失败项；需要时提交新的只读调查，保留原执行记录。', priority: 'medium' }],
     execution: { state: run.state, stopReason: terminal?.stopReason ?? (run.state === 'completed' ? 'completed' : 'unknown'),
-      reasonCode: rejected ? rejectedAnalysisCode : reasonCode, source: terminal?.source ?? 'legacy' },
+      reasonCode: rejected ? rejectedAnalysisCode : reasonCode, source: terminal?.source ?? 'legacy',
+      ...(reasonCode === 'CONTEXT_UNRECOVERABLE' ? { dispatchStatus: contextDispatchStatus(execution) } : {}) },
     provenance: { modelVersion: execution?.provenance?.modelVersion ?? 'unavailable',
-      promptVersion: execution?.provenance?.promptVersion ?? 'unavailable', toolVersions: {}, runtimeRunId: run.id,
+      promptVersion: execution?.provenance?.promptVersion ?? 'unavailable',
+      toolVersions: resolveToolVersions(execution, available), runtimeRunId: run.id,
       ...(execution?.provenance?.providerId === undefined ? {} : { providerId: execution.provenance.providerId }),
       ...(execution?.provenance?.routeVersion ? { routeVersion: execution.provenance.routeVersion } : {}),
       ...(execution?.provenance?.inputHash ? { inputHash: execution.provenance.inputHash } : {}),
-      usageStatus: execution && !execution.usageUnknown ? 'available' : 'unavailable' },
+      usageStatus: resolveUsageStatus(execution) },
     ...(analysis ?? {}),
     createdAt: new Date(run.finished_at).toISOString(),
   };

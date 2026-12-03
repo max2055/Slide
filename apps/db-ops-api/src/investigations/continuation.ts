@@ -20,14 +20,21 @@ export async function assertKnownPartial(c: TransactionConnection, investigation
     [previous.runId, `investigation:${previous.requestId}`]);
   const execution = decode(run?.result_json)?.investigationExecution;
   const snapshot = decode(request.request_snapshot), payload = decode(job?.payload);
+  const allocations = await rows('SELECT * FROM investigation_budget_ledger WHERE request_id=? FOR UPDATE', [previous.requestId]);
+  const pendingLedger = allocations.length === 1
+    && ['sent', 'unknown'].includes(String(allocations[0].state))
+    && !allocations[0].settled_at;
+  if (execution && (execution.usageUnknown !== false || execution.provider !== null
+    || Object.values(execution.tools ?? {}).some((t: any) => t.status === 'running'))) {
+    if (pendingLedger) throw new InvestigationStoreError('INVESTIGATION_PROVIDER_UNKNOWN');
+    conflict();
+  }
   if (!job || payload?.investigationId !== investigationId || payload.requestId !== previous.requestId
     || run?.session_id !== snapshot?.sessionId || Number(run?.actor_id) !== Number(request.actor_id)
     || Number(execution?.fencingToken) !== Number(job.fencing_token) || !['completed', 'dead_letter'].includes(job.state) || job.lease_owner !== null || job.lease_expires_at !== null
     || run?.state !== 'partial' || run.message_id !== request.message_id || !execution
     || execution.requestId !== previous.requestId || execution.jobId !== request.job_id
-    || execution.usageUnknown !== false || execution.provider !== null || !execution.tools
-    || Object.values(execution.tools).some((t: any) => t.status !== 'returned')
-    || decode(run.result_json)?.completionPending) conflict();
+    || !execution.tools || decode(run.result_json)?.completionPending) conflict();
   const results = await rows(consumedByRequestId
     ? 'SELECT * FROM investigation_results WHERE investigation_id=? AND version=? FOR UPDATE'
     : 'SELECT * FROM investigation_results WHERE investigation_id=? ORDER BY version DESC LIMIT 1 FOR UPDATE',
@@ -35,7 +42,6 @@ export async function assertKnownPartial(c: TransactionConnection, investigation
   const result = results[0];
   if (!result || result.request_id !== previous.requestId || result.run_id !== previous.runId
     || Number(result.version) !== previous.resultVersion) conflict();
-  const allocations = await rows('SELECT * FROM investigation_budget_ledger WHERE request_id=? FOR UPDATE', [previous.requestId]);
   if (allocations.length !== 1 || !allocations[0].settled_at) conflict();
   const allocation = allocations[0];
   if (allocation.state === 'settled') {

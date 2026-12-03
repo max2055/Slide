@@ -167,10 +167,21 @@ export class InvestigationsPage extends LitElement {
     history.replaceState({...history.state, investigationPages:this.loadedPages}, '', location.href);
   }
   private async openInvestigation(id: string, push = true) {
+    const currentUrl = new URL(location.href);
+    const rawVersion = !push ? currentUrl.searchParams.get('resultVersion') : null;
+    const initialVersion = rawVersion && /^[1-9]\d*$/.test(rawVersion) ? Number(rawVersion) : null;
     this.draft = ''; this.evidenceOpen = false; this.detailTab = 'evidence';
-    this.selectedResultVersion = null; this.selectedEvidenceId = ''; this.selectedGapIndex = undefined;
-    if (push) { history.replaceState({...history.state, investigationPages:this.loadedPages}, '', location.href); const origin=rememberWorkbenchPosition(id); const url = new URL(location.href); url.searchParams.set('returnTo', origin); url.searchParams.set('investigation', id); history.pushState({workbenchOrigin:origin}, '', url); }
-    await this.controller.select(id);
+    this.selectedResultVersion = initialVersion; this.selectedEvidenceId = ''; this.selectedGapIndex = undefined;
+    if (push) {
+      history.replaceState({...history.state, investigationPages:this.loadedPages}, '', location.href);
+      const origin=rememberWorkbenchPosition(id);
+      const url = new URL(location.href);
+      url.searchParams.set('returnTo', origin);
+      url.searchParams.set('investigation', id);
+      url.searchParams.delete('resultVersion');
+      history.pushState({workbenchOrigin:origin}, '', url);
+    }
+    await this.controller.select(id, initialVersion);
     await this.updateComplete;
     if (this.isConnected && this.controller.detail?.id === id) {
       const previousFocus = history.state?.workbenchPosition?.key;
@@ -474,7 +485,16 @@ export class InvestigationsPage extends LitElement {
           permissions: this.permissions, draft: this.draft, onDraft: v => this.draft = v,
           detailTab: this.detailTab, onDetailTab: tab => { this.detailTab = tab; },
           selectedResultVersion: this.selectedResultVersion,
-          onSelectResultVersion: v => { this.selectedResultVersion = v; },
+          onSelectResultVersion: v => {
+            this.selectedResultVersion = v;
+            const url = new URL(location.href);
+            if (v && Number.isSafeInteger(v) && v > 0) url.searchParams.set('resultVersion', String(v));
+            else url.searchParams.delete('resultVersion');
+            if (url.href !== location.href) history.replaceState(history.state, '', url);
+            if (v && !c.results.items.some(item => item.version === v) && c.results.nextBefore) {
+              void c.ensureResultVersion(v);
+            }
+          },
           selectedEvidenceId: this.selectedEvidenceId,
           onSelectEvidence: id => {
             this.detailTab = 'evidence';

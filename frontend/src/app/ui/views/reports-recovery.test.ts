@@ -97,3 +97,97 @@ it.each([
   expect(authFetch).toHaveBeenCalledTimes(2);
   expect(showToast).toHaveBeenLastCalledWith('报表已生成。', 'success');
 });
+
+it('shows detached preview error banner and retry action when a 503 report is on page 2+ (not visible on current page)', async () => {
+  const element = await page();
+  element.selectedTargetType = 'server';
+  element.historyBatch = 1;
+  element.historyTotal = 30;
+  element.reports = Array.from({ length: 30 }, (_, idx) => ({
+    id: 200 - idx,
+    name: `Server Report ${200 - idx}`,
+    type: 'server_health',
+    status: 'completed',
+    created_at: '2026-12-01T00:00:00.000Z',
+  }));
+  await element.updateComplete;
+
+  // ListBrowser sorts ascending by name (`Server Report 171`..`Server Report 200`),
+  // so Report #200 (`element.reports[0]`) is on page 2, not rendered on page 1 (25 rows/page).
+  const page2Report = element.reports[0];
+  vi.mocked(authFetch).mockResolvedValueOnce(new Response(JSON.stringify({ error: 'unavailable' }), { status: 503 }));
+  await element._view(page2Report);
+  await element.updateComplete;
+
+  const alert = element.shadowRoot.querySelector('[role="alert"]');
+  expect(alert).not.toBeNull();
+  expect(alert.textContent).toContain(`#${page2Report.id}`);
+  const retryBtn = [...alert.querySelectorAll('button')].find((btn: HTMLButtonElement) => btn.textContent?.includes('重试查看')) as HTMLButtonElement | undefined;
+  expect(retryBtn).toBeDefined();
+
+  vi.mocked(authFetch).mockResolvedValueOnce(Response.json({ id: page2Report.id, content: '# Report 200 OK' }));
+  retryBtn!.click();
+  await Promise.resolve();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await element.updateComplete;
+  expect(authFetch).toHaveBeenCalledTimes(2);
+  expect(element.preview?.state).toBe('ready');
+});
+
+it('settles in-flight report preview (both 503 retryable banner and 200 dialog) when user switches pages mid-request', async () => {
+  const element = await page();
+  element.selectedTargetType = 'server';
+  element.historyBatch = 1;
+  element.historyTotal = 30;
+  element.reports = Array.from({ length: 30 }, (_, idx) => ({
+    id: 100 + idx,
+    name: `Report ${String(100 + idx).padStart(3, '0')}`,
+    type: 'server_health',
+    status: 'completed',
+    created_at: '2026-12-01T00:00:00.000Z',
+  }));
+  await element.updateComplete;
+
+  // 1. Click "查看" on a page-1 row, then switch to page 2 while request is pending, then resolve 503.
+  const page1Trigger = element.shadowRoot.querySelector('tbody button') as HTMLButtonElement;
+  expect(page1Trigger).not.toBeNull();
+  let resolveFetch!: (res: Response) => void;
+  vi.mocked(authFetch).mockImplementationOnce(() => new Promise<Response>(resolve => { resolveFetch = resolve; }));
+  const pending503 = element._view(element.reports[0], page1Trigger);
+  await element.updateComplete;
+
+  // Navigate to page 2 so page1Trigger is disconnected from DOM.
+  element.historyBrowser.page = 2;
+  element.requestUpdate();
+  await element.updateComplete;
+  expect(page1Trigger.isConnected).toBe(false);
+
+  resolveFetch(new Response(JSON.stringify({ error: 'TEMPORARY_UNAVAILABLE' }), { status: 503 }));
+  await pending503;
+  await element.updateComplete;
+
+  expect(element.preview?.state).toBe('unavailable');
+  const alert = element.shadowRoot.querySelector('[role="alert"]');
+  expect(alert).not.toBeNull();
+  expect(alert.textContent).toContain('#100');
+  const retryBtn = [...alert.querySelectorAll('button')].find((btn: HTMLButtonElement) => btn.textContent?.includes('重试查看')) as HTMLButtonElement | undefined;
+  expect(retryBtn).toBeDefined();
+
+  // Navigate back to page 1: button is unlocked and clickable again.
+  element.historyBrowser.page = 1;
+  element.requestUpdate();
+  await element.updateComplete;
+  const restoredTrigger = element.shadowRoot.querySelector('tbody button') as HTMLButtonElement;
+  expect(restoredTrigger.disabled).toBe(false);
+
+  // 2. Same mid-request page switch resolving 200 opens preview dialog instead of sticking in loading.
+  vi.mocked(authFetch).mockImplementationOnce(() => new Promise<Response>(resolve => { resolveFetch = resolve; }));
+  const pending200 = element._view(element.reports[0], restoredTrigger);
+  element.historyBrowser.page = 2;
+  element.requestUpdate();
+  await element.updateComplete;
+  resolveFetch(Response.json({ id: 100, content: '<h1>Report 100</h1>' }));
+  await pending200;
+  await element.updateComplete;
+  expect(element.preview?.state).toBe('ready');
+});

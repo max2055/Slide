@@ -129,6 +129,26 @@ export const InvestigationBudgetResponseSchema = Type.Object({
   admissionRevision: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   policySource: Type.Union([Type.Literal('settings'), Type.Literal('configuration')]),
 }, { ...strict, $id: 'InvestigationBudgetResponse' });
+export const InvestigationUsageReconciliationSchema = Type.Object({
+  requestId: Type.String({ pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }),
+  operationId: Type.String({ minLength: 1, maxLength: 256 }),
+  state: Type.Union(['reserved', 'sent', 'settled', 'unknown', 'cancelled'].map(value => Type.Literal(value))),
+  mode: Type.Union([Type.Literal('automatic'), Type.Literal('manual')]),
+  currency: Type.String({ pattern: '^[A-Z]{3}$' }),
+  reservedTokens: count,
+  chargedTokens: count,
+  reservedCostMicros: count,
+  chargedCostMicros: count,
+  usageStatus: Type.Union([Type.Literal('available'), Type.Literal('partial'), Type.Literal('unavailable')]),
+  knownUsage: Type.Union([Type.Object({
+    inputTokens: count, cachedInputTokens: count, outputTokens: count,
+  }, strict), Type.Null()]),
+  providerPending: Type.Boolean(),
+  pendingOperationId: Type.Union([Type.String({ minLength: 1, maxLength: 256 }), Type.Null()]),
+  settledAt: Type.Union([Type.String(), Type.Null()]),
+  createdAt: Type.String(),
+}, strict);
+
 export const InvestigationUsageResponseSchema = Type.Object({
   schemaVersion: Type.Literal(1), accessScope: Type.Literal('global_config_management'),
   window: Type.Literal('all_history'), costSemantics: Type.Literal('rate_estimate_not_provider_invoice'),
@@ -148,6 +168,7 @@ export const InvestigationUsageResponseSchema = Type.Object({
     reservedCostMicros: count, outstandingCostMicros: count, estimatedSettledCostMicros: count,
     unknownCostCount: count,
   }, strict), { maxItems: 50 }), nextOffset: nullableCount,
+  reconciliation: Type.Optional(Type.Union([InvestigationUsageReconciliationSchema, Type.Null()])),
 }, { ...strict, $id: 'InvestigationUsageResponse' });
 
 const effectiveBudgetDocument = Type.Object({
