@@ -88,7 +88,9 @@ test('real history representative: compact long data, independent filters, evide
   const dialog = view.locator('app-dialog'); await expect(dialog.getByRole('heading', { name: '完整 SQL', exact: true })).toBeVisible();
   await expect(dialog.locator('pre').nth(0)).toHaveText(longSql); await expect(dialog).toContainText(longReason); await expect(dialog).toContainText(longError);
   await capture(page, 'detail-full-evidence-desktop');
-  await dialog.locator('summary').click(); await expect(dialog).toContainText('MAX177_EVENT_RAW');
+  await dialog.getByText('原始审批与事件证据', { exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(dialog.getByText('MAX177_EVENT_RAW')).toBeVisible();
   await dialog.getByRole('button', { name: '关闭', exact: true }).last().focus(); await page.keyboard.press('Tab');
   expect(await dialog.evaluate(element => { let active: Element | null = document.activeElement; while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement; return element.shadowRoot?.contains(active) || element.contains(active); })).toBe(true);
   for (const width of [768, 390]) {
@@ -106,7 +108,9 @@ test('real history representative: compact long data, independent filters, evide
   await expect(consumedAgent).toContainText('结果待确认');
   await consumedAgent.getByRole('button', { name: '查看证据：MAX177_agent', exact: true }).click();
   await expect(dialog.getByText('结果待确认', { exact: true })).toBeVisible();
-  await dialog.getByText('原始审批证据', { exact: true }).click();
+  await dialog.getByText('原始审批证据', { exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(dialog.locator('pre')).toBeVisible();
   const agentEvidence = JSON.parse(await dialog.locator('pre').innerText());
   expect(agentEvidence).toMatchObject({ tool_name: 'MAX177_agent', status: 'consumed', used_count: 1 });
   expect(agentEvidence).not.toHaveProperty('execution_result');

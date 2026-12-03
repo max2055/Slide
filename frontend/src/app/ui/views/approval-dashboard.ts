@@ -130,7 +130,7 @@ export class ApprovalDashboard extends LitElement {
     .table-scroll { overflow-x: auto; }
     app-data-table { min-width: 860px; }
     .history-detail { color: var(--accent-text); }
-    .history-summary { display: block; max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; font-weight: 500; }
+    .history-summary { display: block; max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; line-height: 1.5; font-weight: 500; }
     .history-target { display: block; max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .pagination { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--space-md); padding: var(--space-md) var(--space-lg); border-top: 1px solid var(--border); font-size: 12px; }
     .pagination > div { display: flex; gap: var(--space-sm); align-items: center; }
