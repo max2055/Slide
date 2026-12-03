@@ -254,8 +254,8 @@ export class ChatDatabaseService {
     return this.authorizeSession(actor, sessionId, 'read');
   }
 
-  async getSessionMetadata(actor: ActorContext, sessionId: string): Promise<Record<string, unknown> | null> {
-    const session = await this.authorizeSession(actor, sessionId, 'read');
+  async getSessionMetadata(actor: ActorContext, sessionId: string, action: 'read' | 'append' = 'read'): Promise<Record<string, unknown> | null> {
+    const session = await this.authorizeSession(actor, sessionId, action);
     if (!session.metadata) return null;
     return typeof session.metadata === 'string'
       ? JSON.parse(session.metadata) as Record<string, unknown>
