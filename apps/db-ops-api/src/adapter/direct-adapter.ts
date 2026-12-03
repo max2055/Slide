@@ -1304,9 +1304,8 @@ export class DirectAdapter implements IAgentEngine {
     let session: Session;
     try { session = this.sessionManager.getOrCreate(cacheKey); }
     catch (error) { if (!_actor) throw error; session = new Session(cacheKey); }
-    const sessMeta = _actor ? await chatDatabaseService.getSessionMetadata(_actor, sessionKey) : null;
+    const sessMeta = _actor ? await chatDatabaseService.getSessionMetadata(_actor, sessionKey, 'append') : null;
     if (_actor) {
-      await chatDatabaseService.authorizeSession(_actor, sessionKey, 'append');
       const page = await canonicalStore.getPage(_actor, sessionKey, 1000);
       session.messages = [];
       session.appendFacts(page.messages);
