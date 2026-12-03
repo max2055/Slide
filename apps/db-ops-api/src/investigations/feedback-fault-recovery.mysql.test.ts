@@ -17,11 +17,12 @@ describe.skipIf(!port)('R9 fault-linked recovery verification real MySQL/JWT/HTT
   beforeAll(async () => {
     f = await startFeedbackFixture(port);
     targetDb = `t11_r9_target_${process.pid}_${randomUUID().replaceAll('-', '')}`;
+    const password = process.env.T11_TEST_MYSQL_PASSWORD ?? '';
     const config = {
       host: '127.0.0.1',
       port,
       user: 'root',
-      password: process.env.T11_TEST_MYSQL_PASSWORD ?? '',
+      password,
       timezone: 'Z',
     };
     adminPool = mysql.createPool(config);

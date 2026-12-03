@@ -5,7 +5,7 @@ import {
   extractActionCheckPathAndQuery,
   isQualifiedActionCheckEndpoint,
   normalizeActionCheckEndpoint,
-  reconcileActionCheckEndpoints,
+  normalizeActionCheckOperation,
 } from '../operations/actions/evidence-adapter.js';
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolConnection } from 'mysql2/promise';
@@ -18,11 +18,12 @@ import { InvestigationStoreError, type AdmissionInvestigation } from './store.js
 import {
   decodeRawDocument,
   extractOperationIdentity,
+  extractRawEndpointPaths,
   hasFailureSignal,
   isFailedEvidenceReceipt,
   normalizeExact,
-  normalizeLower,
   normalizeStoredFaultIdentity,
+  reconcileEvidenceCheckEndpoint,
   type OperationIdentity,
 } from './evidence-classification.js';
 import { InvestigationObservationDatabase, observationRows, appendObservation, decode, invalidObservation, absentObservation } from './observation-db.js';
@@ -66,75 +67,6 @@ function isConnectivityProbe(meta: any, raw: any): boolean {
     if (typeof obj.operation === 'string' && /\b(?:SELECT\s+1|connectivity|health\s*check|ping|liveness|readiness)\b/i.test(obj.operation)) return true;
   }
   return false;
-}
-function extractEndpointContext(obj: Record<string, unknown>): { portNum: number; host: string | null; scheme: string } | null {
-  const rawPort = obj.port;
-  const portNum = typeof rawPort === 'number'
-    ? rawPort
-    : typeof rawPort === 'string' && /^\d+$/.test(rawPort.trim())
-      ? Number(rawPort.trim())
-      : NaN;
-  if (!Number.isSafeInteger(portNum) || portNum <= 0 || portNum > 65535) return null;
-  const host = normalizeLower(obj.host);
-  const scheme = normalizeLower(obj.scheme ?? obj.protocol) ?? 'http';
-  return { portNum, host, scheme };
-}
-function extractRawEndpointPaths(
-  value: unknown,
-  depth = 0,
-  out: string[] = [],
-  inheritedCtx: { portNum: number; host: string | null; scheme: string } | null = null,
-): string[] {
-  if (depth > 4 || !value || typeof value !== 'object') return out;
-  if (Array.isArray(value)) {
-    for (const item of value) extractRawEndpointPaths(item, depth + 1, out, inheritedCtx);
-    return out;
-  }
-  const obj = value as Record<string, unknown>;
-  const targetObj = obj.target && typeof obj.target === 'object' && !Array.isArray(obj.target)
-    ? obj.target as Record<string, unknown>
-    : null;
-  const effectiveCtx = extractEndpointContext(obj)
-    ?? (targetObj ? extractEndpointContext(targetObj) : null)
-    ?? inheritedCtx;
-  for (const key of ['endpoint', 'path', 'route', 'url', 'probeUrl', 'checkUrl', 'healthUrl']) {
-    const val = obj[key];
-    if (typeof val === 'string' && val.trim()) {
-      let norm = normalizeActionCheckEndpoint(val);
-      if (norm.startsWith('/') && effectiveCtx) {
-        norm = effectiveCtx.host
-          ? normalizeActionCheckEndpoint(`${effectiveCtx.scheme}://${effectiveCtx.host}:${effectiveCtx.portNum}${norm}`)
-          : `:${effectiveCtx.portNum}${norm}`;
-      }
-      out.push(norm);
-    }
-  }
-  for (const nestedKey of ['target', 'data', 'result', 'output', 'receipt', 'detail', 'check']) {
-    if (nestedKey in obj) extractRawEndpointPaths(obj[nestedKey], depth + 1, out, effectiveCtx);
-  }
-  return out;
-}
-function collectEmbeddedQualifiedUrls(value: unknown, depth = 0, out: string[] = []): string[] {
-  if (depth > 4 || value === null || value === undefined) return out;
-  if (typeof value === 'string') {
-    const matches = value.match(/https?:\/\/[^\s"'<>),;\]}]+/gi);
-    if (matches) {
-      for (const m of matches) {
-        const norm = normalizeActionCheckEndpoint(m);
-        if (isQualifiedActionCheckEndpoint(norm)) out.push(norm);
-      }
-    }
-    return out;
-  }
-  if (typeof value !== 'object') return out;
-  if (Array.isArray(value)) {
-    for (const item of value) collectEmbeddedQualifiedUrls(item, depth + 1, out);
-    return out;
-  }
-  for (const val of Object.values(value as Record<string, unknown>)) {
-    collectEmbeddedQualifiedUrls(val, depth + 1, out);
-  }
-  return out;
 }
 function collectRawSignalStrings(value: unknown, depth = 0, out: string[] = []): string[] {
   if (depth > 4 || value === null || value === undefined) return out;
@@ -345,12 +277,29 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
         const invalidFault = (detail: string) => new InvestigationStoreError('INVESTIGATION_INPUT_INVALID', undefined, detail);
         type FaultRecord = {
           evidenceId: string;
+          originalCollection: string | null;
           structured: boolean;
           identity: OperationIdentity;
           resources: Set<string>;
           structuredKey: string | null;
           meta: any;
           raw: unknown;
+        };
+        const originalCollectionKey = (row: any, meta: any): string | null => {
+          const sourceKey = Buffer.isBuffer(row.source_key) ? row.source_key.toString('utf8') : row.source_key;
+          const collectionId = typeof meta?.collectionId === 'string' ? meta.collectionId
+            : typeof sourceKey === 'string' && sourceKey.startsWith('canonical-tool:') ? sourceKey.slice('canonical-tool:'.length) : null;
+          if (!collectionId || typeof row.run_id !== 'string' || typeof meta?.toolName !== 'string') return null;
+          return JSON.stringify([row.run_id, collectionId, meta.toolName, [...evidenceResourceKeys(meta)].sort()]);
+        };
+        const endpointsByCollection = new Map<string, string[]>();
+        const conflictingCollections = new Set<string>();
+        const qualifiedPathsByResource = new Map<string, Set<string>>();
+        const evidenceCheck = (fault: FaultRecord) => {
+          const collection = fault.originalCollection;
+          if (collection && conflictingCollections.has(collection)) return { conflict: true, endpoint: undefined };
+          return reconcileEvidenceCheckEndpoint(fault.identity, fault.raw, fault.meta?.endpoint,
+            collection ? endpointsByCollection.get(collection) : undefined);
         };
         const makeStructuredKey = (identity: OperationIdentity, resources: ReadonlySet<string>): string =>
           `${identity.resourceId ?? ''}|${identity.operation ?? ''}|${identity.schema ?? ''}|${identity.table ?? ''}|${identity.rowId ?? ''}|${identity.endpoint ?? ''}|${identity.targetKey ?? ''}|${[...resources].sort().join(',')}`;
@@ -371,13 +320,15 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
               || identity.operation !== null
               || identity.schema !== null
               || identity.targetKey !== null
-              || identity.endpoint !== null;
+              || identity.endpoint !== null
+              || identity.checkEndpointConflict === true;
             if (identity.endpoint === null && typeof existingMeta?.endpoint === 'string' && existingMeta.endpoint.trim()) {
               identity.endpoint = normalizeActionCheckEndpoint(existingMeta.endpoint);
             }
             const resources = evidenceResourceKeys(existingMeta);
             faults.push({
               evidenceId: String(row.id),
+              originalCollection: originalCollectionKey(row, existingMeta),
               structured,
               identity,
               resources,
@@ -388,6 +339,28 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
           }
           return faults;
         };
+        const hasQualifiedPath = (fault: FaultRecord, endpoint?: string): boolean => {
+          const path = endpoint === undefined ? undefined : extractActionCheckPathAndQuery(endpoint);
+          return [...fault.resources, ...(fault.identity.resourceId ? [fault.identity.resourceId] : [])]
+            .some(resource => {
+              const paths = qualifiedPathsByResource.get(resource);
+              return path === undefined ? Boolean(paths?.size) : paths?.has(path);
+            });
+        };
+        const isUnlocatedHealthFault = (fault: FaultRecord): boolean =>
+          fault.identity.schema === null && fault.identity.table === null && fault.identity.rowId === null
+          && (fault.identity.resourceId?.startsWith('server:') || [...fault.resources].some(resource => resource.startsWith('server:')))
+          && (fault.identity.operation
+            ? SERVICE_HEALTH_OPERATION.test(fault.identity.operation.replace(/[_-]+/g, ' '))
+            : hasServiceHealthSignal(fault.raw, fault.meta));
+        const matchesIndependentCheck = (meta: any, raw: unknown, fault: FaultRecord, candidate: OperationIdentity): boolean => {
+          const original = evidenceCheck(fault);
+          const retest = reconcileEvidenceCheckEndpoint(candidate, raw, meta?.endpoint);
+          if (original.conflict || retest.conflict || (original.endpoint && original.endpoint !== retest.endpoint)) return false;
+          const endpoint = original.endpoint ?? retest.endpoint;
+          if (!endpoint) return !isUnlocatedHealthFault(fault) || !hasQualifiedPath(fault);
+          return Boolean(original.endpoint && isQualifiedActionCheckEndpoint(original.endpoint)) || !hasQualifiedPath(fault, endpoint);
+        };
         const matchesStructuredFault = (meta: any, raw: unknown, fault: FaultRecord): boolean => {
           const candidate = extractOperationIdentity(raw);
           if (fault.identity.resourceId !== null && candidate.resourceId !== fault.identity.resourceId) return false;
@@ -395,9 +368,11 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
           if (fault.identity.schema !== null && candidate.schema !== fault.identity.schema) return false;
           if (fault.identity.table !== null && candidate.table !== fault.identity.table) return false;
           if (fault.identity.rowId !== null && candidate.rowId !== fault.identity.rowId) return false;
-          if (fault.identity.endpoint !== null && candidate.endpoint !== fault.identity.endpoint) return false;
+          if (!matchesIndependentCheck(meta, raw, fault, candidate)) return false;
           if (fault.identity.table === null && fault.identity.rowId === null
-            && fault.identity.targetKey !== null && candidate.targetKey !== fault.identity.targetKey) return false;
+            && fault.identity.targetKey !== null && candidate.targetKey !== fault.identity.targetKey
+            && !(evidenceCheck(fault).endpoint && isHealthCheckTarget(fault.identity.targetKey)
+              && isHealthCheckTarget(candidate.targetKey))) return false;
           if (fault.resources.size > 0) {
             const candResources = evidenceResourceKeys(meta);
             for (const resourceKey of fault.resources) {
@@ -407,26 +382,32 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
           return true;
         };
         const matchesUnidentifiedResourceScope = (meta: any, raw: unknown, fault: FaultRecord): boolean => {
+          const candidate = extractOperationIdentity(raw);
+          if (!matchesIndependentCheck(meta, raw, fault, candidate)) return false;
           if (fault.resources.size > 0) {
             const candResources = evidenceResourceKeys(meta);
             for (const resourceKey of fault.resources) {
               if (!candResources.has(resourceKey)) return false;
             }
-            const candidate = extractOperationIdentity(raw);
             if (candidate.resourceId !== null && !fault.resources.has(candidate.resourceId)) return false;
           }
           return true;
         };
-        const structuredFaultsConflict = (a: FaultRecord, b: FaultRecord): boolean => {
+        const isHealthCheckTarget = (target: string | null): target is string =>
+          target !== null && (target.startsWith('/') || isQualifiedActionCheckEndpoint(target))
+          && HEALTH_ENDPOINT.test(extractActionCheckPath(target));
+        const structuredFaultsConflict = (a: FaultRecord, b: FaultRecord, sameActionCheck: boolean): boolean => {
           if (!a.structured || !b.structured) return false;
           if (a.identity.resourceId !== null && b.identity.resourceId !== null && a.identity.resourceId !== b.identity.resourceId) return true;
           if (a.identity.operation !== null && b.identity.operation !== null && a.identity.operation !== b.identity.operation) return true;
           if (a.identity.schema !== null && b.identity.schema !== null && a.identity.schema !== b.identity.schema) return true;
           if (a.identity.table !== null && b.identity.table !== null && a.identity.table !== b.identity.table) return true;
           if (a.identity.rowId !== null && b.identity.rowId !== null && a.identity.rowId !== b.identity.rowId) return true;
-          if (a.identity.endpoint !== null && b.identity.endpoint !== null && a.identity.endpoint !== b.identity.endpoint) return true;
+          if (!sameActionCheck && a.identity.endpoint !== null && b.identity.endpoint !== null
+            && a.identity.endpoint !== b.identity.endpoint) return true;
           if (a.identity.table === null && a.identity.rowId === null && b.identity.table === null && b.identity.rowId === null
-            && a.identity.targetKey !== null && b.identity.targetKey !== null && a.identity.targetKey !== b.identity.targetKey) return true;
+            && a.identity.targetKey !== null && b.identity.targetKey !== null && a.identity.targetKey !== b.identity.targetKey
+            && !(sameActionCheck && isHealthCheckTarget(a.identity.targetKey) && isHealthCheckTarget(b.identity.targetKey))) return true;
           return false;
         };
         // Anchor fault identity directly to the failed operational evidence referenced by the current result version
@@ -435,7 +416,7 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
         const resultRows = resultRefIds.length > 0
           ? await observationRows(
               c,
-              `SELECT id, metadata_json, CAST(raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document
+              `SELECT id, run_id, source_key, metadata_json, CAST(raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document
                FROM investigation_evidence
                WHERE investigation_id = ? AND id IN (${resultRefIds.map(() => '?').join(', ')}) FOR SHARE`,
               [investigationId, ...resultRefIds],
@@ -443,6 +424,76 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
           : [];
         const resultFaults = extractFaultRecords(resultRows);
         const resultFaultById = new Map(resultFaults.map(fault => [fault.evidenceId, fault]));
+        const fallbackStructured = resultFaults.length === 0 && command.kind === 'close'
+          ? extractFaultRecords(await observationRows(c, `SELECT id, run_id, source_key, metadata_json,
+                CAST(raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document
+                FROM investigation_evidence WHERE investigation_id = ? ORDER BY id ASC LIMIT 200 FOR SHARE`, [investigationId]))
+            .filter(fault => fault.structured)
+          : [];
+        const closureFaults = resultFaults.length ? resultFaults : fallbackStructured;
+        const verifiedCheckEndpoint = actionProof?.verifiedCheck.endpoint ?? null;
+        const relativeActionCheck = verifiedCheckEndpoint !== null && !isQualifiedActionCheckEndpoint(verifiedCheckEndpoint);
+        const legacyCollections = new Set(closureFaults
+          .filter(fault => fault.originalCollection && evidenceCheck(fault).endpoint?.startsWith('/'))
+          .map(fault => fault.originalCollection!));
+        const hasUnqualifiedHealthFault = closureFaults.some(fault => {
+          const endpoint = evidenceCheck(fault).endpoint;
+          return endpoint === undefined ? isUnlocatedHealthFault(fault)
+            : endpoint.startsWith('/') && isHealthCheckTarget(endpoint);
+        });
+        const useCheckCatalog = relativeActionCheck || hasUnqualifiedHealthFault;
+        const invEvidenceRows = useCheckCatalog || legacyCollections.size > 0 ? await observationRows(
+          c,
+          `SELECT run_id, source_key, metadata_json, CAST(raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document
+             FROM investigation_evidence WHERE investigation_id = ? FOR SHARE`,
+          [investigationId],
+        ) : [];
+        const registerQualifiedEndpoint = (candidate: unknown, resources: Iterable<string>): void => {
+          if (typeof candidate !== 'string' || !isQualifiedActionCheckEndpoint(candidate)) return;
+          const path = extractActionCheckPathAndQuery(candidate);
+          for (const resource of resources) {
+            const paths = qualifiedPathsByResource.get(resource) ?? new Set<string>();
+            paths.add(path);
+            qualifiedPathsByResource.set(resource, paths);
+          }
+        };
+        for (const row of invEvidenceRows) {
+          const meta = decode(row.metadata_json);
+          const raw = decodeRawDocument(row.raw_document);
+          const identity = raw === null || raw === undefined
+            ? normalizeStoredFaultIdentity(meta?.faultIdentity) : extractOperationIdentity(raw);
+          if (useCheckCatalog) {
+            const scope = identity.resourceId ? [identity.resourceId] : evidenceResourceKeys(meta);
+            for (const endpoint of [identity.endpoint, meta?.endpoint, ...extractRawEndpointPaths(raw)]) {
+              registerQualifiedEndpoint(endpoint, scope);
+            }
+          }
+          const collection = originalCollectionKey(row, meta);
+          if (!collection || !legacyCollections.has(collection) || !isFailedEvidenceReceipt(meta, raw)) continue;
+          const check = reconcileEvidenceCheckEndpoint(identity, raw, meta?.endpoint);
+          if (check.conflict) {
+            conflictingCollections.add(collection);
+          } else if (check.endpoint && isQualifiedActionCheckEndpoint(check.endpoint)) {
+            const known = endpointsByCollection.get(collection) ?? [];
+            known.push(check.endpoint);
+            endpointsByCollection.set(collection, known);
+          }
+        }
+        if (useCheckCatalog) {
+          const rows = await observationRows(c,
+            'SELECT conclusion FROM action_verification_reports WHERE investigation_id = ? FOR SHARE', [investigationId]);
+          for (const row of rows) {
+            const report = decode(row.conclusion);
+            const samples = [report?.before, report?.readiness, report?.observation]
+              .flatMap(slots => Array.isArray(slots) ? slots.map(slot => slot?.sample) : []);
+            for (const sample of samples) {
+              if (typeof sample?.serverId !== 'number') continue;
+              const resource = [`server:${sample.serverId}`];
+              registerQualifiedEndpoint(sample.endpoint, resource);
+              registerQualifiedEndpoint(report.verifiedCheck?.endpoint, resource);
+            }
+          }
+        }
         const hasBasicHealthShape = (fault: FaultRecord): { valid: boolean; endpointPaths: string[] } => {
           const endpointPaths = [
             ...(fault.identity.endpoint ? [fault.identity.endpoint] : []),
@@ -462,17 +513,6 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
             }
           }
           return { valid: true, endpointPaths };
-        };
-        const extractEvidenceTrustedEndpoint = (fault: FaultRecord): string | null => {
-          const candidates: string[] = [];
-          if (fault.identity.endpoint) candidates.push(fault.identity.endpoint);
-          candidates.push(...extractRawEndpointPaths(fault.raw));
-          if (typeof fault.meta?.endpoint === 'string' && fault.meta.endpoint.trim()) {
-            candidates.push(normalizeActionCheckEndpoint(fault.meta.endpoint));
-          }
-          if (candidates.length === 0) return null;
-          const reconciled = reconcileActionCheckEndpoints(candidates);
-          return reconciled.conflict ? null : (reconciled.endpoint ?? null);
         };
         const isHealthObjectFault = (fault: FaultRecord): boolean => {
           if (typeof fault.raw === 'string') return false;
@@ -517,110 +557,31 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
             ? [...actionProof.verifiedPlanEvidenceIds, ...actionProof.report.evidence.map(e => e.id)]
             : [],
         );
-        const boundFaults = [...boundFaultIds]
-          .map(fid => resultFaultById.get(fid))
-          .filter((fault): fault is FaultRecord => Boolean(fault));
-        const verifiedCheckEndpoint = actionProof?.verifiedCheck.endpoint ?? null;
+        const boundFaults = closureFaults.filter(fault => boundFaultIds.has(fault.evidenceId));
         const verifiedCheckOperation = actionProof?.verifiedCheck.operation ?? null;
-        const qualifiedEndpointsByPath = new Map<string, Set<string>>();
-        const registerQualifiedEndpoint = (candidate: string | null | undefined, scopeResource?: string | null): void => {
-          if (!candidate || typeof candidate !== 'string' || !candidate.trim()) return;
-          const norm = normalizeActionCheckEndpoint(candidate);
-          if (!isQualifiedActionCheckEndpoint(norm)) return;
-          if (scopeResource && actionProof && scopeResource !== `${actionProof.resource.type}:${actionProof.resource.id}`) return;
-          const pathAndQuery = extractActionCheckPathAndQuery(norm);
-          let set = qualifiedEndpointsByPath.get(pathAndQuery);
-          if (!set) {
-            set = new Set<string>();
-            qualifiedEndpointsByPath.set(pathAndQuery, set);
-          }
-          set.add(norm);
-        };
-        if (actionProof && verifiedCheckEndpoint !== null && isQualifiedActionCheckEndpoint(verifiedCheckEndpoint)) {
-          const actionResourceKey = `${actionProof.resource.type}:${actionProof.resource.id}`;
-          registerQualifiedEndpoint(verifiedCheckEndpoint);
-          const invEvidenceRows = await observationRows(
-            c,
-            `SELECT metadata_json, CAST(raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document
-             FROM investigation_evidence WHERE investigation_id = ? FOR SHARE`,
-            [investigationId],
-          );
-          for (const evRow of invEvidenceRows) {
-            const evMeta = decode(evRow.metadata_json);
-            const evRaw = decodeRawDocument(evRow.raw_document ?? evRow.raw_json);
-            const evResources = evidenceResourceKeys(evMeta);
-            const evIdentity = evRaw !== null && evRaw !== undefined
-              ? extractOperationIdentity(evRaw)
-              : normalizeStoredFaultIdentity(evMeta?.faultIdentity);
-            if (evResources.size > 0 && !evResources.has(actionResourceKey)) continue;
-            if (evIdentity.resourceId !== null && evIdentity.resourceId !== actionResourceKey) continue;
-            registerQualifiedEndpoint(evIdentity.endpoint);
-            registerQualifiedEndpoint(normalizeStoredFaultIdentity(evMeta?.faultIdentity).endpoint);
-            if (typeof evMeta?.endpoint === 'string' && evMeta.endpoint.trim()) {
-              registerQualifiedEndpoint(evMeta.endpoint);
-            }
-            for (const rawEp of extractRawEndpointPaths(evRaw)) registerQualifiedEndpoint(rawEp);
-            for (const urlStr of collectEmbeddedQualifiedUrls(evRaw)) registerQualifiedEndpoint(urlStr);
-            if (typeof evMeta?.summary === 'string') {
-              for (const urlStr of collectEmbeddedQualifiedUrls(evMeta.summary)) registerQualifiedEndpoint(urlStr);
-            }
-          }
-          const invReportRows = await observationRows(
-            c,
-            'SELECT conclusion FROM action_verification_reports WHERE investigation_id = ? FOR SHARE',
-            [investigationId],
-          );
-          for (const repRow of invReportRows) {
-            const rep = decode(repRow.conclusion);
-            if (!rep || typeof rep !== 'object') continue;
-            const slots = [
-              ...(Array.isArray(rep.before) ? rep.before : []),
-              ...(Array.isArray(rep.readiness) ? rep.readiness : []),
-              ...(Array.isArray(rep.observation) ? rep.observation : []),
-            ];
-            const firstServerId = slots.find((s: any) => typeof s?.sample?.serverId === 'number')?.sample?.serverId;
-            if (typeof firstServerId === 'number' && `server:${firstServerId}` !== actionResourceKey) continue;
-            if (typeof rep.verifiedCheck?.endpoint === 'string') registerQualifiedEndpoint(rep.verifiedCheck.endpoint);
-            for (const slot of slots) {
-              if (typeof slot?.sample?.endpoint === 'string') {
-                const sampleScope = typeof slot.sample.serverId === 'number' ? `server:${slot.sample.serverId}` : null;
-                registerQualifiedEndpoint(slot.sample.endpoint, sampleScope);
-              }
-            }
-          }
-        }
         const verifiedMatchingStructuredKeys = new Set<string>();
         if (actionProof && verifiedCheckEndpoint !== null) {
           for (const bf of boundFaults) {
             if (!isHealthObjectFault(bf)) continue;
-            const bfEndpoint = extractEvidenceTrustedEndpoint(bf);
+            const bfEndpoint = evidenceCheck(bf).endpoint;
             if (bfEndpoint === verifiedCheckEndpoint && bf.structuredKey) {
               verifiedMatchingStructuredKeys.add(bf.structuredKey);
             }
           }
         }
-        const matchesVerifiedActionEndpoint = (fault: FaultRecord, faultEndpoint: string, targetVerifiedEndpoint: string): boolean => {
-          if (faultEndpoint === targetVerifiedEndpoint) return true;
-          if (
-            faultEndpoint.startsWith('/')
-            && isQualifiedActionCheckEndpoint(targetVerifiedEndpoint)
-            && extractActionCheckPathAndQuery(targetVerifiedEndpoint) === faultEndpoint
-            && boundFaultIds.has(fault.evidenceId)
-          ) {
-            const known = qualifiedEndpointsByPath.get(faultEndpoint);
-            const hasCompetingBoundHealthFault = boundFaults.some(
-              other => other.evidenceId !== fault.evidenceId
-                && isHealthObjectFault(other)
-                && structuredFaultsConflict(fault, other),
-            );
-            return Boolean(
-              known
-              && known.size === 1
-              && known.has(targetVerifiedEndpoint)
-              && !hasCompetingBoundHealthFault,
-            );
-          }
-          return false;
+        const matchesLegacyHealthBaseline = (
+          proof: NonNullable<typeof actionProof>, fault: FaultRecord, endpoint: string,
+        ): boolean => {
+          const from = Date.parse(fault.meta?.observedFrom);
+          const to = Date.parse(fault.meta?.observedTo);
+          const rawStatus = fault.raw && typeof fault.raw === 'object' && 'httpStatus' in fault.raw
+            ? fault.raw.httpStatus : null;
+          return boundFaultIds.has(fault.evidenceId)
+            && !hasQualifiedPath(fault, endpoint)
+            && proof.report.before.some(({ sample }) => sample
+              && sample.httpStatus >= 400 && Date.parse(sample.at) >= from && Date.parse(sample.at) <= to
+              && (typeof rawStatus !== 'number' || sample.httpStatus === rawStatus)
+              && (!sample.endpoint || normalizeActionCheckEndpoint(sample.endpoint) === endpoint));
         };
         const hasPassedFullHealthObservation = (proof: typeof actionProof): boolean =>
           Boolean(proof
@@ -637,38 +598,42 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
             && (fault.identity.schema !== null || fault.identity.table !== null || fault.identity.rowId !== null)) {
             return false;
           }
-          const targetIsHealthEndpoint = fault.identity.targetKey !== null
-            && (fault.identity.targetKey.startsWith('/') || /^https?:\/\//i.test(fault.identity.targetKey))
-            && HEALTH_ENDPOINT.test(extractActionCheckPath(fault.identity.targetKey));
+          const targetIsHealthEndpoint = isHealthCheckTarget(fault.identity.targetKey);
           if (fault.identity.targetKey !== null && actionUnit !== null
             && !targetIsHealthEndpoint
             && fault.identity.targetKey !== actionUnit && fault.identity.targetKey !== actionResourceKey) {
             return false;
           }
           if (!hasBasicHealthShape(fault).valid) return false;
-          const faultEndpoint = extractEvidenceTrustedEndpoint(fault);
-          if (targetIsHealthEndpoint && (verifiedCheckEndpoint === null
-            || !matchesVerifiedActionEndpoint(fault, normalizeActionCheckEndpoint(fault.identity.targetKey!), verifiedCheckEndpoint))) {
-            return false;
-          }
+          const check = evidenceCheck(fault);
+          if (check.conflict || verifiedCheckEndpoint === null) return false;
+          const qualified = isQualifiedActionCheckEndpoint(verifiedCheckEndpoint);
+          const matchesEndpoint = check.endpoint === verifiedCheckEndpoint
+            && (qualified || matchesLegacyHealthBaseline(proof, fault, verifiedCheckEndpoint));
           if (isHealthObjectFault(fault)) {
             const boundOrMatched = boundFaultIds.has(fault.evidenceId)
               || (fault.structuredKey !== null && verifiedMatchingStructuredKeys.has(fault.structuredKey));
             if (!boundOrMatched) return false;
-            if (verifiedCheckEndpoint === null || faultEndpoint === null) return false;
-            if (verifiedCheckOperation !== null && fault.identity.operation !== null
-              && fault.identity.operation !== verifiedCheckOperation) {
+            const faultOperation = fault.identity.operation && normalizeActionCheckOperation(fault.identity.operation);
+            if (verifiedCheckOperation !== null && faultOperation !== null && faultOperation !== verifiedCheckOperation) {
               return false;
             }
-            return matchesVerifiedActionEndpoint(fault, faultEndpoint, verifiedCheckEndpoint);
+            if (matchesEndpoint) return true;
+            // Historical receipts without a path require a registered relative check,
+            // exact operation and resource, and a failing sample in their original window.
+            return check.endpoint === undefined && !qualified
+              && faultOperation !== null && proof.report.verifiedCheck?.operation === verifiedCheckOperation
+              && verifiedCheckOperation === faultOperation
+              && proof.report.before.every(({ sample }) => !sample?.operation)
+              && (fault.identity.resourceId === actionResourceKey || fault.resources.has(actionResourceKey))
+              && matchesLegacyHealthBaseline(proof, fault, verifiedCheckEndpoint);
           }
           // Unstructured legacy plaintext fault: require explicit linkage, direct binding, full 30x200
           // observation, and verified endpoint parity with the action verifier.
           if (!explicitlyLinked || fault.structured) return false;
           if (!boundFaultIds.has(fault.evidenceId)) return false;
           if (!hasPassedFullHealthObservation(proof)) return false;
-          if (verifiedCheckEndpoint === null || faultEndpoint === null) return false;
-          return matchesVerifiedActionEndpoint(fault, faultEndpoint, verifiedCheckEndpoint);
+          return matchesEndpoint;
         };
         const validateFaultLink = (
           link: FeedbackFaultVerification,
@@ -683,12 +648,14 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
             if (!fault) return false;
             linkedFaults.push(fault);
           }
+          const proofIds = link.proofEvidenceIds ?? [];
+          const usesActionCheck = proofIds.length === 0;
+          if (usesActionCheck && !linkedFaults.every(fault => matchesActionProof(currentActionProof, fault, true))) return false;
           for (let i = 0; i < linkedFaults.length; i++) {
             for (let j = i + 1; j < linkedFaults.length; j++) {
-              if (structuredFaultsConflict(linkedFaults[i], linkedFaults[j])) return false;
+              if (structuredFaultsConflict(linkedFaults[i], linkedFaults[j], usesActionCheck)) return false;
             }
           }
-          const proofIds = link.proofEvidenceIds ?? [];
           if (proofIds.length > 0) {
             for (const pid of proofIds) {
               const entry = proofMap.get(pid);
@@ -703,8 +670,7 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
             }
             return true;
           }
-          if (!currentActionProof) return false;
-          return linkedFaults.every(fault => matchesActionProof(currentActionProof, fault, true));
+          return true;
         };
         // Validate any explicit fault-to-proof associations declared on this recovery or close command immediately.
         for (const link of submittedVerification.faultVerifications ?? []) {
@@ -828,17 +794,18 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
           } else {
             // Fallback for legacy results that do not directly cite failed evidence: enforce structured baselines
             // captured on this investigation if any exist.
-            const fallbackStructured = extractFaultRecords(await observationRows(c, `SELECT id, metadata_json,
-                CAST(raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document
-                FROM investigation_evidence WHERE investigation_id = ? ORDER BY id ASC LIMIT 200 FOR SHARE`, [investigationId]))
-              .filter(fault => fault.structured);
             const seenKeys = new Set<string>();
-            const baselineFaults: FaultRecord[] = [];
-            for (const baseline of fallbackStructured) {
-              if (!baseline.structuredKey || seenKeys.has(baseline.structuredKey)) continue;
-              seenKeys.add(baseline.structuredKey);
-              baselineFaults.push(baseline);
-            }
+            const baselineFaults = fallbackStructured.filter(fault => {
+              const check = evidenceCheck(fault);
+              const unqualified = check.endpoint === undefined ? isUnlocatedHealthFault(fault)
+                : !isQualifiedActionCheckEndpoint(check.endpoint);
+              const key = check.conflict || unqualified
+                ? fault.evidenceId
+                : makeStructuredKey({ ...fault.identity, endpoint: check.endpoint ?? null }, fault.resources);
+              if (seenKeys.has(key)) return false;
+              seenKeys.add(key);
+              return true;
+            });
             if (baselineFaults.length > 0) {
               const uncovered = baselineFaults.filter(fault =>
                 !matchesActionProof(actionProof, fault, false)

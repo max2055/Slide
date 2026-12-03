@@ -21,6 +21,7 @@ import { ActionExecutionStore } from './execution-store.js';
 import { ActionExecutor, consumeActionInvocation } from './executor.js';
 import {
   ActionEvidenceAdapter,
+  type ActionVerifiedCheck,
   type HealthSample,
   type VerificationDefinition,
 } from './evidence-adapter.js';
@@ -45,6 +46,7 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
   let owner: typeof f.owner, reviewer: typeof f.owner;
   let ssh: Awaited<ReturnType<typeof startHelperSshFixture>>, useSsh = false;
   let preflightError: string | undefined;
+  let onActionSent: (() => void) | undefined;
   let onSample: (() => Promise<void>) | undefined;
   const definition: VerificationDefinition = {
     id: 'demo-health',
@@ -218,7 +220,7 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
     },
   });
   const postClose = (
-    s: Awaited<ReturnType<typeof seed>>,
+    s: { inv: { id: string } },
     body: Record<string, unknown>,
     key = randomUUID(),
   ) =>
@@ -280,6 +282,7 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
           sends++;
           if (useSsh) return ssh.adapter.execute(i);
           consumeActionInvocation(i);
+          onActionSent?.();
           return {
             protocol: 1,
             operationId: i.operationId,
@@ -318,6 +321,7 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
     ssh.loseReceipt(false);
     sends = 0; preflightError = undefined;
     probeCount = 0;
+    onActionSent = undefined;
     onSample = undefined;
     sampleEndpoint = '/health';
     owner = await f.contexts.loadActiveActor(101);
@@ -2897,11 +2901,11 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
       ]);
     }
   }, 30_000);
-  it('R15-2: unambiguously bound legacy relative /health/api closes cleanly (200) while competing ports keep 400', async () => {
+  const startHttpPortScenarios = async () => {
     let portAAlive = false;
     let portBAlive = false;
     let currentExecInvocation = '1'.repeat(32);
-    let collectorSamplesIncludeEndpoint = false;
+    let collectorSampleEndpoint: string | undefined;
 
     const serverA = createServer((req, res) => {
       if (req.url === '/health/api') {
@@ -2926,6 +2930,25 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
     const urlA = `http://127.0.0.1:${(serverA.address() as { port: number }).port}/health/api`;
     const urlB = `http://127.0.0.1:${(serverB.address() as { port: number }).port}/health/api`;
 
+    const readProbe = async (at: number) => {
+      const response = await fetch(urlA);
+      return {
+        at: new Date(at).toISOString(),
+        serverId: 101,
+        configHash: definition.configHash,
+        helperHash: definition.helperHash,
+        unitHash: definition.unitHash,
+        hostFingerprint: definition.hostFingerprint,
+        invocationId: currentExecInvocation,
+        active: true,
+        running: true,
+        mainPid: 123,
+        httpStatus: response.status,
+        restarts: 0,
+        ...(collectorSampleEndpoint ? { endpoint: collectorSampleEndpoint } : {}),
+      };
+    };
+    let capturedHistory: Awaited<ReturnType<typeof readProbe>>[] = [];
     const collectorHttp = createServer(async (req, res) => {
       const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (reqUrl.pathname !== '/action-health') {
@@ -2934,43 +2957,15 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
       }
       const modeParam = reqUrl.searchParams.get('mode');
       if (modeParam === 'history') {
-        const fromMs = Date.parse(reqUrl.searchParams.get('from') ?? '');
+        const from = reqUrl.searchParams.get('from') ?? '';
+        const until = reqUrl.searchParams.get('until') ?? '';
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(Array.from({ length: 13 }, (_, idx) => ({
-          at: new Date(fromMs + idx * 10_000).toISOString(),
-          serverId: 101,
-          configHash: definition.configHash,
-          helperHash: definition.helperHash,
-          unitHash: definition.unitHash,
-          hostFingerprint: definition.hostFingerprint,
-          invocationId: '1'.repeat(32),
-          active: true,
-          running: true,
-          mainPid: 123,
-          httpStatus: 503,
-          restarts: 0,
-          ...(collectorSamplesIncludeEndpoint ? { endpoint: urlA } : {}),
-        }))));
+        res.end(JSON.stringify(capturedHistory.filter(sample => sample.at >= from && sample.at <= until)));
         return;
       }
       if (modeParam === 'sample') {
-        const probeRes = await fetch(urlA);
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({
-          at: new Date(now).toISOString(),
-          serverId: 101,
-          configHash: definition.configHash,
-          helperHash: definition.helperHash,
-          unitHash: definition.unitHash,
-          hostFingerprint: definition.hostFingerprint,
-          invocationId: currentExecInvocation,
-          active: true,
-          running: true,
-          mainPid: 123,
-          httpStatus: probeRes.status,
-          restarts: 0,
-          ...(collectorSamplesIncludeEndpoint ? { endpoint: urlA } : {}),
-        }));
+        res.end(JSON.stringify(await readProbe(now)));
         return;
       }
       res.writeHead(400).end();
@@ -2980,16 +2975,25 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
     const collectorUrl = `http://127.0.0.1:${(collectorHttp.address() as { port: number }).port}/action-health`;
 
     const setupScenario = async (opts: {
+      faultProbe?: string;
+      collectionId?: string;
       faultEndpoint?: string;
+      retainOriginalAddress?: boolean;
       faultRaw: unknown;
-      samplesWithEndpoint: boolean;
-      sourceBoundCheck?: { endpoint: string };
-      extraEvidences?: Array<{ summary: string; raw: unknown; inResultFacts?: boolean }>;
+      sampleEndpoint?: string;
+      sourceBoundCheck?: ActionVerifiedCheck;
+      extraEvidences?: Array<{
+        summary: string; raw: unknown; probe?: string; collectionId?: string; inResultFacts?: boolean; inPlan?: boolean;
+      }>;
     }) => {
       now = new Date().getTime();
       portAAlive = false;
+      portBAlive = false;
       currentExecInvocation = '1'.repeat(32);
-      collectorSamplesIncludeEndpoint = opts.samplesWithEndpoint;
+      collectorSampleEndpoint = opts.sampleEndpoint;
+      const original = await fetch(opts.faultProbe ?? urlA);
+      expect(original.status).toBe(503);
+      const originalAddress = opts.retainOriginalAddress ? original.url : opts.faultEndpoint;
       await f.rows('DELETE FROM action_dispatch_locks');
       const created = await f.bridge.create(owner, {
         idempotencyKey: randomUUID(),
@@ -3009,7 +3013,8 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
       const primaryFault = await f.evidence.put(owner, binding, randomUUID(), {
         source: `tool:${randomUUID()}`,
         toolName: 'check_service_health',
-        ...(opts.faultEndpoint ? { endpoint: opts.faultEndpoint } : {}),
+        collectionId: opts.collectionId,
+        ...(originalAddress ? { endpoint: originalAddress } : {}),
         summary: 'API 检查返回 503',
         resources: [{ type: 'server', id: 101 }],
         observedFrom: new Date(now - 120_000).toISOString(),
@@ -3017,11 +3022,17 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
         collectedAt: new Date(now).toISOString(),
         raw: opts.faultRaw,
       });
-      const extras = [] as Array<{ id: string; inResultFacts: boolean }>;
+      const extras = [] as Array<{
+        id: string; contentHash: string; expiresAt: string; inResultFacts?: boolean; inPlan?: boolean;
+      }>;
       for (const extra of opts.extraEvidences ?? []) {
+        const independent = extra.probe ? await fetch(extra.probe) : null;
+        if (independent) expect(independent.status).toBe(503);
         const cap = await f.evidence.put(owner, binding, randomUUID(), {
           source: `tool:${randomUUID()}`,
           toolName: 'check_service_health',
+          collectionId: extra.collectionId,
+          ...(independent ? { endpoint: independent.url } : {}),
           summary: extra.summary,
           resources: [{ type: 'server', id: 101 }],
           observedFrom: new Date(now - 120_000).toISOString(),
@@ -3029,7 +3040,10 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
           collectedAt: new Date(now).toISOString(),
           raw: extra.raw,
         });
-        extras.push({ id: cap.id, inResultFacts: Boolean(extra.inResultFacts) });
+        extras.push({
+          id: cap.id, contentHash: cap.contentHash, expiresAt: cap.expiresAt,
+          inResultFacts: extra.inResultFacts, inPlan: extra.inPlan,
+        });
       }
       const resRec = await f.results.put(owner, binding, randomUUID(), 0, {
         schemaVersion: 2,
@@ -3037,7 +3051,7 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
         summary: 'API /health/api 返回 503',
         facts: [
           { statement: 'API 503 故障', evidenceIds: [primaryFault.id] },
-          ...extras.filter(e => e.inResultFacts).map((e, i) => ({ statement: `附加独立故障 #${i + 1}`, evidenceIds: [e.id] })),
+          ...extras.filter(e => e.inResultFacts).map((e, i) => ({ statement: `附加故障回执 #${i + 1}`, evidenceIds: [e.id] })),
         ],
         hypotheses: [], claims: [], rootCauseVerification: { status: 'unverified' },
         unresolvedQuestions: [], recommendations: [], problemStatus: 'unconfirmed',
@@ -3065,7 +3079,9 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
           target: { type: 'server', id: 101 },
           tool: { name: 'restart_demo_service', version: '1', hash: definition.helperHash },
           parameters: { unit: 'slide-action-demo.service' },
-          evidence: [{ id: primaryFault.id, version: 1, hash: primaryFault.contentHash, validUntil: primaryFault.expiresAt }],
+          evidence: [primaryFault, ...extras.filter(e => e.inPlan)].map(evidence => ({
+            id: evidence.id, version: 1, hash: evidence.contentHash, validUntil: evidence.expiresAt,
+          })),
           relations: [], baselines: [],
           preconditions: [{ kind: 'target_config_hash', expected: definition.configHash }],
           risk: 'medium', impact: 'Controlled health recovery', policyVersion: '1',
@@ -3090,26 +3106,78 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
         now: () => now,
         until: async (at) => { now = Math.max(now, at); },
       });
+      // Populate the collector's history before registration on the controlled test clock.
+      capturedHistory = [];
+      const registeredAt = now;
+      for (let offset = -120_000; offset <= 0; offset += 10_000) {
+        now = registeredAt + offset;
+        capturedHistory.push(await readProbe(now));
+      }
       await localService.prepare(reviewer, execution.id);
-      await executor.run(execution.id, 'r15-2');
-      currentExecInvocation = '2'.repeat(32);
-      portAAlive = true;
+      onActionSent = () => {
+        currentExecInvocation = '2'.repeat(32);
+        portAAlive = true;
+      };
+      try {
+        await executor.run(execution.id, 'r15-2');
+      } finally {
+        onActionSent = undefined;
+      }
       now = Date.parse((await executions.get(reviewer, execution.id)).sentAt!);
       const finalReport = await localService.run(reviewer, execution.id);
       expect(finalReport.state).toBe('passed');
       expect(finalReport.missingSamples).toBe(0);
-      return { inv, resRec, primaryFault, extras, finalReport };
+      return { inv, binding, resRec, primaryFault, original, extras, executionId: execution.id, finalReport };
     };
+    const closeFromAction = async (scenario: Awaited<ReturnType<typeof setupScenario>>) => {
+      const response = await fetch(`${apiUrl}/api/operations/action-executions/${scenario.executionId}/verification`, {
+        headers: { authorization: `Bearer ${signAccessToken(reviewer, f.secret)}` },
+      });
+      expect(response.status).toBe(200);
+      const { verification: report } = await response.json() as { verification: typeof scenario.finalReport };
+      expect(report).toMatchObject({
+        id: scenario.finalReport.id,
+        version: scenario.finalReport.version,
+        contentHash: scenario.finalReport.contentHash,
+        state: 'passed',
+      });
+      return {
+        resultId: scenario.resRec.id,
+        resultVersion: scenario.resRec.version,
+        expectedVersion: report.investigationVersion,
+        kind: 'close',
+        lifecycle: 'closed',
+        problemStatus: 'resolved',
+        note: '提交行动恢复结果',
+        verification: {
+          method: '核对通过的行动报告',
+          from: report.observedFrom!,
+          to: report.observedUntil!,
+          evidenceIds: [],
+          actionReport: { id: report.id, version: report.version, hash: report.contentHash },
+        },
+      };
+    };
+    const closeProbes = async () => {
+      for (const server of [collectorHttp, serverA, serverB]) server.closeAllConnections();
+      await Promise.all([collectorHttp, serverA, serverB].map(server =>
+        new Promise<void>(done => server.close(() => done())),
+      ));
+    };
+    const restorePortB = () => { portBAlive = true; };
+    return { urlA, urlB, setupScenario, closeFromAction, restorePortB, closeProbes };
+  };
 
+  it('R15-2: unambiguously bound legacy relative /health/api closes cleanly (200) while competing ports keep 400', async () => {
+    const { urlA, urlB, setupScenario, closeProbes } = await startHttpPortScenarios();
     try {
       expect((await fetch(urlA)).status).toBe(503);
       expect((await fetch(urlB)).status).toBe(503);
 
       // 1. Positive (legacy-with-bound-check): legacy relative fault + legacy samples omitting endpoint, trusted full-URL binding -> 200 closed/resolved
       const legBound = await setupScenario({
-        faultEndpoint: '/health/api',
+        retainOriginalAddress: true,
         faultRaw: { serverId: 101, unit: 'slide-action-demo.service', endpoint: '/health/api', operation: 'api readiness', httpStatus: 503, status: 'failed' },
-        samplesWithEndpoint: false,
         sourceBoundCheck: { endpoint: urlA },
       });
       expect(legBound.finalReport.verifiedCheck).toEqual({ endpoint: urlA });
@@ -3140,7 +3208,6 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
       const ambigCase = await setupScenario({
         faultEndpoint: '/health/api',
         faultRaw: { serverId: 101, unit: 'slide-action-demo.service', endpoint: '/health/api', operation: 'api readiness', httpStatus: 503, status: 'failed' },
-        samplesWithEndpoint: false,
         sourceBoundCheck: { endpoint: urlA },
         extraEvidences: [{
           summary: `同机另存独立检查 ${urlB} 仍返回 503`,
@@ -3199,7 +3266,7 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
       const unboundRelCase = await setupScenario({
         faultEndpoint: urlA,
         faultRaw: { serverId: 101, unit: 'slide-action-demo.service', url: urlA, operation: 'api readiness', httpStatus: 503, status: 'failed' },
-        samplesWithEndpoint: true,
+        sampleEndpoint: urlA,
         sourceBoundCheck: { endpoint: urlA },
         extraEvidences: [{
           summary: '另一份未纳入计划的旧相对路径 /health/api 503',
@@ -3227,11 +3294,11 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
       expect(unboundReject.json().detail).toContain(unboundRelCase.extras[0].id);
 
       // 4. Table Row 3 controls:
-      // 4a. Samples carry endpoint + unambiguous relative fault -> 200
+      // 4a. Both the original collection metadata and new samples carry the endpoint -> 200
       const withSampleEp = await setupScenario({
-        faultEndpoint: '/health/api',
+        retainOriginalAddress: true,
         faultRaw: { serverId: 101, unit: 'slide-action-demo.service', endpoint: '/health/api', operation: 'api readiness', httpStatus: 503, status: 'failed' },
-        samplesWithEndpoint: true,
+        sampleEndpoint: urlA,
       });
       const closeSampleEp = await postClose({ inv: withSampleEp.inv } as any, {
         resultId: withSampleEp.resRec.id,
@@ -3255,7 +3322,6 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
       const noTrustCase = await setupScenario({
         faultEndpoint: urlA,
         faultRaw: { serverId: 101, unit: 'slide-action-demo.service', url: urlA, operation: 'api readiness', httpStatus: 503, status: 'failed' },
-        samplesWithEndpoint: false,
       });
       expect(noTrustCase.finalReport.verifiedCheck).toBeUndefined();
       const noTrustClose = await postClose({ inv: noTrustCase.inv } as any, {
@@ -3278,9 +3344,8 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
 
       // 4c. Legacy plaintext with trusted /health/api & full-URL verifier (unambiguous single port): direct 400, explicit 200
       const legTextCase = await setupScenario({
-        faultEndpoint: '/health/api',
+        retainOriginalAddress: true,
         faultRaw: 'Error: 503 Service Unavailable',
-        samplesWithEndpoint: false,
         sourceBoundCheck: { endpoint: urlA },
       });
       const legTextVer = {
@@ -3322,14 +3387,302 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
       expect((await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [legTextCase.inv.id]))[0])
         .toMatchObject({ lifecycle: 'closed', problem_status: 'resolved' });
     } finally {
-      collectorHttp.closeAllConnections();
-      serverA.closeAllConnections();
-      serverB.closeAllConnections();
-      await Promise.all([
-        new Promise<void>(done => collectorHttp.close(() => done())),
-        new Promise<void>(done => serverA.close(() => done())),
-        new Promise<void>(done => serverB.close(() => done())),
-      ]);
+      await closeProbes();
+    }
+  }, 30_000);
+
+  const legacyPortFailure = {
+    serverId: 101, unit: 'slide-action-demo.service', endpoint: '/health/api',
+    operation: 'api readiness', httpStatus: 503, status: 'failed',
+  };
+
+  it.each([
+    { label: 'R15 old capture has only a path', originalAtB: false, includeA: false },
+    { label: 'R16 two A receipts have no shared original capture', originalAtB: false, includeA: true },
+    { label: 'R16 a B receipt accompanies an independently collected A receipt', originalAtB: true, includeA: true },
+  ])('$label: a qualified action and plan references do not establish the original check', async ({ originalAtB, includeA }) => {
+    const { urlA, urlB, setupScenario, closeFromAction, closeProbes } = await startHttpPortScenarios();
+    try {
+      const scenario = await setupScenario({
+        faultProbe: originalAtB ? urlB : urlA,
+        faultRaw: legacyPortFailure,
+        sourceBoundCheck: { endpoint: urlA, operation: legacyPortFailure.operation },
+        extraEvidences: includeA ? [{
+          summary: '独立采集端口 A 的失败回执',
+          raw: legacyPortFailure,
+          probe: urlA,
+          inResultFacts: true,
+          inPlan: true,
+        }] : [],
+      });
+      expect((await fetch(urlA)).status).toBe(200);
+      expect((await fetch(urlB)).status).toBe(503);
+      const command = await closeFromAction(scenario);
+      for (const verification of [command.verification, {
+        ...command.verification,
+        faultVerifications: [{
+          faultEvidenceIds: [scenario.primaryFault.id, ...scenario.extras.map(receipt => receipt.id)],
+          basis: '按批准计划关联故障回执',
+        }],
+      }]) {
+        const response = await postClose(scenario, { ...command, verification });
+        expect(response.statusCode, response.body).toBe(400);
+        expect(response.json().detail).toContain(scenario.primaryFault.id);
+      }
+      expect((await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [scenario.inv.id]))[0])
+        .toMatchObject({ lifecycle: 'open', problem_status: 'unconfirmed' });
+      expect((await f.feedback.list(owner, scenario.inv.id)).items).toHaveLength(0);
+    } finally {
+      await closeProbes();
+    }
+  }, 30_000);
+
+  it.each([
+    { label: 'relative report with a separate qualified B receipt', relativeReport: true },
+    { label: 'qualified A report without an original check binding', relativeReport: false },
+  ])('R16 P1: $label cannot close the still-failing port B', async ({ relativeReport }) => {
+    const { urlA, urlB, setupScenario, closeFromAction, restorePortB, closeProbes } = await startHttpPortScenarios();
+    try {
+      const collectionId = randomUUID();
+      const scenario = await setupScenario({
+        faultProbe: urlB,
+        collectionId,
+        faultEndpoint: legacyPortFailure.endpoint,
+        faultRaw: legacyPortFailure,
+        sampleEndpoint: relativeReport ? legacyPortFailure.endpoint : urlA,
+        extraEvidences: relativeReport ? [{
+          summary: '调查目录中的端口 B 独立失败回执',
+          collectionId,
+          raw: { ...legacyPortFailure, endpoint: urlB },
+        }] : [],
+      });
+      expect(scenario.finalReport.verifiedCheck).toEqual({
+        endpoint: relativeReport ? legacyPortFailure.endpoint : urlA,
+      });
+      expect((await fetch(urlA)).status).toBe(200);
+      expect((await fetch(urlB)).status).toBe(503);
+
+      const command = await closeFromAction(scenario);
+      const actionLink = {
+        faultEvidenceIds: [scenario.primaryFault.id], proofEvidenceIds: [],
+        basis: '使用端口 A 的报告核验旧相对路径回执',
+      };
+      const explicitVerification = { ...command.verification, faultVerifications: [actionLink] };
+      const { lifecycle: _lifecycle, problemStatus: _problemStatus, ...recoveryCommand } = command;
+      for (const request of [
+        command,
+        { ...command, verification: explicitVerification },
+        { ...recoveryCommand, kind: 'recovery', verification: explicitVerification },
+      ]) {
+        const response = await postClose(scenario, request);
+        expect(response.statusCode, response.body).toBe(400);
+        expect(response.json()).toMatchObject({ error: 'INVESTIGATION_INPUT_INVALID' });
+        expect(response.json().detail).toContain(scenario.primaryFault.id);
+      }
+      expect((await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [scenario.inv.id]))[0])
+        .toMatchObject({ lifecycle: 'open', problem_status: 'unconfirmed' });
+      expect((await f.feedback.list(owner, scenario.inv.id)).items).toHaveLength(0);
+      expect((await fetch(urlB)).status).toBe(503);
+
+      // Recreate a saved recovery link accepted by the previous validator, then reuse its exact report.
+      const recorded = await postClose(scenario, { ...recoveryCommand, kind: 'recovery' });
+      expect(recorded.statusCode, recorded.body).toBe(200);
+      const { id: recoveryId, version } = recorded.json();
+      const savedLinks = JSON.stringify([actionLink]);
+      await f.rows(`UPDATE investigation_feedback
+        SET command_json=JSON_SET(command_json,'$.verification.faultVerifications',CAST(? AS JSON)),
+          verification_json=JSON_SET(verification_json,'$.faultVerifications',CAST(? AS JSON))
+        WHERE id=? AND investigation_id=?`, [savedLinks, savedLinks, recoveryId, scenario.inv.id]);
+      const closeAfterRecovery = await postClose(scenario, { ...command, expectedVersion: version });
+      expect(closeAfterRecovery.statusCode, closeAfterRecovery.body).toBe(400);
+      expect(closeAfterRecovery.json().detail).toContain(scenario.primaryFault.id);
+      expect((await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [scenario.inv.id]))[0])
+        .toMatchObject({ lifecycle: 'open', problem_status: 'unconfirmed' });
+      const beforeRetest = await f.feedback.list(owner, scenario.inv.id);
+      expect(beforeRetest.items.map(item => item.command.kind)).toEqual(['recovery']);
+      expect(beforeRetest.items[0].verification?.faultVerifications).toEqual([actionLink]);
+
+      const collectRetest = async (endpoint: string, includeAddress = true) => {
+        const from = new Date(now).toISOString();
+        const retest = await fetch(endpoint);
+        expect(retest.status).toBe(200);
+        const to = new Date(++now).toISOString();
+        const proof = await f.evidence.put(owner, scenario.binding, randomUUID(), {
+          source: `tool:${randomUUID()}`,
+          toolName: 'check_service_health',
+          ...(includeAddress ? { endpoint: retest.url } : {}),
+          summary: '独立复测返回 HTTP 200',
+          resources: [{ type: 'server', id: 101 }],
+          observedFrom: from,
+          observedTo: to,
+          collectedAt: to,
+          raw: { ...legacyPortFailure, httpStatus: retest.status, status: 'ok', ok: true },
+        });
+        return { id: proof.id, from, to };
+      };
+      for (const includeAddress of [true, false]) {
+        const wrong = await collectRetest(urlA, includeAddress);
+        const wrongVerification = {
+          method: '仅复测端口 A', from: wrong.from, to: wrong.to, evidenceIds: [wrong.id],
+        };
+        for (const verification of [wrongVerification, {
+          ...wrongVerification,
+          faultVerifications: [{ faultEvidenceIds: [scenario.primaryFault.id], proofEvidenceIds: [wrong.id] }],
+        }]) {
+          const rejected = await postClose(scenario, { ...command, expectedVersion: version, verification });
+          expect(rejected.statusCode, rejected.body).toBe(400);
+          expect(rejected.json()).toMatchObject({ error: 'INVESTIGATION_INPUT_INVALID' });
+        }
+      }
+      expect((await fetch(urlB)).status).toBe(503);
+
+      if (!relativeReport) await f.evidence.put(owner, scenario.binding, randomUUID(), {
+        source: `tool:${randomUUID()}`,
+        toolName: 'check_service_health',
+        collectionId,
+        endpoint: scenario.original.url,
+        summary: '补录同一次原始采集的完整地址',
+        resources: scenario.primaryFault.resources,
+        observedFrom: scenario.primaryFault.observedFrom,
+        observedTo: scenario.primaryFault.observedTo,
+        collectedAt: scenario.primaryFault.collectedAt,
+        raw: { ...legacyPortFailure, httpStatus: scenario.original.status },
+      });
+      restorePortB();
+      const proof = await collectRetest(urlB);
+      const retestLink = {
+        faultEvidenceIds: [scenario.primaryFault.id], proofEvidenceIds: [proof.id],
+        basis: '复测原先返回 HTTP 503 的端口 B',
+      };
+      const resolved = await postClose(scenario, {
+        ...command,
+        expectedVersion: version,
+        verification: {
+          method: '独立复测端口 B 恢复', from: proof.from, to: proof.to,
+          evidenceIds: [proof.id], faultVerifications: [retestLink],
+        },
+      });
+      expect(resolved.statusCode, resolved.body).toBe(200);
+      expect((await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [scenario.inv.id]))[0])
+        .toMatchObject({ lifecycle: 'closed', problem_status: 'resolved' });
+      const closed = (await f.feedback.list(owner, scenario.inv.id)).items.filter(item => item.command.kind === 'close');
+      expect(closed).toHaveLength(1);
+      expect(closed[0].verification).toMatchObject({ evidenceIds: [proof.id], faultVerifications: [retestLink] });
+    } finally {
+      await closeProbes();
+    }
+  }, 30_000);
+
+  it.each([
+    { label: 'direct close', explicitLink: false },
+    { label: 'explicit grouped fault link', explicitLink: true },
+  ])('R16 P2: old and new receipts for port A support $label', async ({ explicitLink }) => {
+    const { urlA, urlB, setupScenario, closeFromAction, closeProbes } = await startHttpPortScenarios();
+    try {
+      const collectionId = randomUUID();
+      const scenario = await setupScenario({
+        faultProbe: urlA,
+        collectionId,
+        faultEndpoint: legacyPortFailure.endpoint,
+        faultRaw: legacyPortFailure,
+        sampleEndpoint: urlA,
+        extraEvidences: [{
+          summary: '同一端口 A 保留完整入口的失败回执',
+          collectionId,
+          raw: { ...legacyPortFailure, endpoint: urlA },
+          inResultFacts: true,
+          inPlan: true,
+        }],
+      });
+      expect(scenario.finalReport.verifiedCheck).toEqual({ endpoint: urlA });
+      expect((await fetch(urlA)).status).toBe(200);
+      expect((await fetch(urlB)).status).toBe(503);
+      const command = await closeFromAction(scenario);
+      const verification = explicitLink ? {
+        ...command.verification,
+        faultVerifications: [{
+          faultEvidenceIds: [scenario.primaryFault.id, scenario.extras[0].id],
+          proofEvidenceIds: [], basis: '原采集地址确认两个失败回执均来自端口 A',
+        }],
+      } : command.verification;
+      const resolved = await postClose(scenario, { ...command, verification });
+      expect(resolved.statusCode, resolved.body).toBe(200);
+      expect((await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [scenario.inv.id]))[0])
+        .toMatchObject({ lifecycle: 'closed', problem_status: 'resolved' });
+      const history = await f.feedback.list(owner, scenario.inv.id);
+      expect(history.items).toHaveLength(1);
+      expect(history.items[0]).toMatchObject({ command: { kind: 'close' }, verification });
+    } finally {
+      await closeProbes();
+    }
+  }, 30_000);
+
+  it.each(['read', 'maintenance'] as const)('R16 P1: check conflicts survive %s evidence expiry', async (purge) => {
+    const { urlA, urlB, setupScenario, closeFromAction, closeProbes } = await startHttpPortScenarios();
+    try {
+      const faultA = { ...legacyPortFailure, endpoint: urlA };
+      const scenario = await setupScenario({
+        faultRaw: faultA,
+        sampleEndpoint: urlA,
+        extraEvidences: [{
+          summary: '顶层和嵌套回执的检查地址冲突',
+          raw: { ...faultA, receipt: { endpoint: urlB, httpStatus: 503 } },
+          inResultFacts: true,
+        }],
+      });
+      const affected = scenario.extras[0].id;
+      const command = await closeFromAction(scenario);
+      const assertStillOpen = async () => {
+        const rejected = await postClose(scenario, command);
+        expect(rejected.statusCode, rejected.body).toBe(400);
+        expect(rejected.json().detail).toContain(affected);
+        expect((await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [scenario.inv.id]))[0])
+          .toMatchObject({ lifecycle: 'open', problem_status: 'unconfirmed' });
+        expect((await f.feedback.list(owner, scenario.inv.id)).items).toHaveLength(0);
+      };
+      await assertStillOpen();
+      await f.rows('UPDATE investigation_evidence SET expires_at=DATE_SUB(NOW(3), INTERVAL 1 DAY) WHERE id=?', [affected]);
+      if (purge === 'maintenance') expect(await f.evidence.purgeExpired(200)).toBeGreaterThan(0);
+      expect(await f.evidence.get(owner, scenario.inv.id, affected, true)).toMatchObject({
+        status: 'expired', failureReceipt: true,
+      });
+      expect((await fetch(urlB)).status).toBe(503);
+      await assertStillOpen();
+    } finally {
+      await closeProbes();
+    }
+  }, 30_000);
+
+  it('R16 P1: unlocated old failure and unlocated retest cannot override the observed port boundary', async () => {
+    const { urlA, urlB, setupScenario, closeFromAction, closeProbes } = await startHttpPortScenarios();
+    try {
+      const { endpoint: _endpoint, ...unlocated } = legacyPortFailure;
+      const scenario = await setupScenario({ faultProbe: urlB, faultRaw: unlocated, sampleEndpoint: urlA });
+      const command = await closeFromAction(scenario);
+      const from = new Date(now).toISOString();
+      const checked = await fetch(urlA);
+      const to = new Date(++now).toISOString();
+      expect(checked.status).toBe(200);
+      const retest = await f.evidence.put(owner, scenario.binding, randomUUID(), {
+        source: `tool:${randomUUID()}`, toolName: 'check_service_health',
+        summary: '复测返回 HTTP 200', resources: [{ type: 'server', id: 101 }],
+        observedFrom: from, observedTo: to, collectedAt: to,
+        raw: { ...unlocated, httpStatus: checked.status, status: 'ok', ok: true },
+      });
+      const verification = { method: '复测未记录地址', from, to, evidenceIds: [retest.id] };
+      for (const candidate of [verification, {
+        ...verification,
+        faultVerifications: [{ faultEvidenceIds: [scenario.primaryFault.id], proofEvidenceIds: [retest.id] }],
+      }]) {
+        const response = await postClose(scenario, { ...command, verification: candidate });
+        expect(response.statusCode, response.body).toBe(400);
+      }
+      expect((await fetch(urlB)).status).toBe(503);
+      expect((await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [scenario.inv.id]))[0])
+        .toMatchObject({ lifecycle: 'open', problem_status: 'unconfirmed' });
+      expect((await f.feedback.list(owner, scenario.inv.id)).items).toHaveLength(0);
+    } finally {
+      await closeProbes();
     }
   }, 30_000);
 });

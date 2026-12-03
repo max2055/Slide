@@ -1,4 +1,5 @@
 import {
+  isQualifiedActionCheckEndpoint,
   normalizeActionCheckEndpoint,
   reconcileActionCheckEndpoints,
 } from '../operations/actions/evidence-adapter.js';
@@ -14,6 +15,7 @@ export interface OperationIdentity {
   rowId: string | null;
   targetKey: string | null;
   endpoint: string | null;
+  checkEndpointConflict?: true;
 }
 
 export function normalizeLower(value: unknown): string | null {
@@ -191,11 +193,73 @@ export function extractOperationIdentity(raw: unknown): OperationIdentity {
   return { resourceId, operation, schema, table, rowId, targetKey, endpoint };
 }
 
+function extractEndpointContext(obj: Record<string, unknown>): { portNum: number; host: string | null; scheme: string } | null {
+  const rawPort = obj.port;
+  const portNum = typeof rawPort === 'number'
+    ? rawPort
+    : typeof rawPort === 'string' && /^\d+$/.test(rawPort.trim())
+      ? Number(rawPort.trim())
+      : NaN;
+  if (!Number.isSafeInteger(portNum) || portNum <= 0 || portNum > 65535) return null;
+  const host = normalizeLower(obj.host);
+  const scheme = normalizeLower(obj.scheme ?? obj.protocol) ?? 'http';
+  return { portNum, host, scheme };
+}
+export function extractRawEndpointPaths(
+  value: unknown,
+  depth = 0,
+  out: string[] = [],
+  inheritedCtx: { portNum: number; host: string | null; scheme: string } | null = null,
+): string[] {
+  if (depth > 4 || !value || typeof value !== 'object') return out;
+  if (Array.isArray(value)) {
+    for (const item of value) extractRawEndpointPaths(item, depth + 1, out, inheritedCtx);
+    return out;
+  }
+  const obj = value as Record<string, unknown>;
+  const targetObj = obj.target && typeof obj.target === 'object' && !Array.isArray(obj.target)
+    ? obj.target as Record<string, unknown>
+    : null;
+  const effectiveCtx = extractEndpointContext(obj)
+    ?? (targetObj ? extractEndpointContext(targetObj) : null)
+    ?? inheritedCtx;
+  for (const key of ['endpoint', 'path', 'route', 'url', 'probeUrl', 'checkUrl', 'healthUrl']) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim()) {
+      let norm = normalizeActionCheckEndpoint(val);
+      if (norm.startsWith('/') && effectiveCtx) {
+        norm = effectiveCtx.host
+          ? normalizeActionCheckEndpoint(`${effectiveCtx.scheme}://${effectiveCtx.host}:${effectiveCtx.portNum}${norm}`)
+          : `:${effectiveCtx.portNum}${norm}`;
+      }
+      out.push(norm);
+    }
+  }
+  for (const nestedKey of ['target', 'data', 'result', 'output', 'receipt', 'detail', 'check']) {
+    if (nestedKey in obj) extractRawEndpointPaths(obj[nestedKey], depth + 1, out, effectiveCtx);
+  }
+  return out;
+}
+export function reconcileEvidenceCheckEndpoint(
+  identity: OperationIdentity,
+  raw: unknown,
+  storedEndpoint?: unknown,
+  relatedEndpoints: readonly string[] = [],
+): { endpoint?: string; conflict: boolean } {
+  if (identity.checkEndpointConflict) return { conflict: true };
+  const candidates = [...extractRawEndpointPaths(raw), ...relatedEndpoints];
+  if (identity.endpoint) candidates.push(identity.endpoint);
+  const target = identity.targetKey;
+  if (target && (target.startsWith('/') || isQualifiedActionCheckEndpoint(target))) candidates.push(target);
+  if (typeof storedEndpoint === 'string') candidates.push(storedEndpoint);
+  return reconcileActionCheckEndpoints(candidates);
+}
+
 export function extractStoredFaultIdentity(raw: unknown, meta?: any): OperationIdentity | null {
   const identity = extractOperationIdentity(raw);
-  if (identity.endpoint === null && typeof meta?.endpoint === 'string' && meta.endpoint.trim()) {
-    identity.endpoint = normalizeActionCheckEndpoint(meta.endpoint);
-  }
+  const check = reconcileEvidenceCheckEndpoint(identity, raw, meta?.endpoint);
+  identity.endpoint = check.endpoint ?? null;
+  if (check.conflict) identity.checkEndpointConflict = true;
   if (
     identity.resourceId === null
     && identity.operation === null
@@ -204,6 +268,7 @@ export function extractStoredFaultIdentity(raw: unknown, meta?: any): OperationI
     && identity.rowId === null
     && identity.targetKey === null
     && identity.endpoint === null
+    && !identity.checkEndpointConflict
   ) {
     return null;
   }
@@ -224,6 +289,7 @@ export function normalizeStoredFaultIdentity(value: unknown): OperationIdentity 
     rowId: normalizeRawKey(obj.rowId),
     targetKey: normalizeExact(obj.targetKey),
     endpoint: rawEndpoint ? normalizeActionCheckEndpoint(rawEndpoint) : null,
+    ...(obj.checkEndpointConflict === true ? { checkEndpointConflict: true } : {}),
   };
 }
 

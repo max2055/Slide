@@ -9,11 +9,11 @@ import { InvestigationObservationDatabase, appendObservation, observationRows, d
   invalidObservation, absentObservation, isId, type ResultBinding } from './observation-db.js';
 
 export interface EvidenceInput {
-  source: string; summary: string; toolName?: string; endpoint?: string;
+  source: string; summary: string; toolName?: string; endpoint?: string; collectionId?: string;
   resources: Array<Pick<InvestigationResource, 'type' | 'id'>>;
   observedFrom: string | null; observedTo: string | null; collectedAt: string; raw: unknown;
 }
-export interface InvestigationEvidence extends Omit<EvidenceInput, 'raw' | 'endpoint'>, ResultBinding {
+export interface InvestigationEvidence extends Omit<EvidenceInput, 'raw' | 'endpoint' | 'collectionId'>, ResultBinding {
   id: string; contentHash: string; expiresAt: string; status: 'available' | 'expired';
   expiryReason?: 'RETENTION_EXPIRED'; failureReceipt?: boolean; raw?: unknown;
 }
@@ -22,6 +22,7 @@ export function prepareEvidence(input: EvidenceInput): Omit<EvidenceInput, 'raw'
   if (!input || ![input.source, input.summary].every(v => typeof v === 'string' && !!v.trim())
     || input.source.length > 128 || input.summary.length > 2_000
     || (input.endpoint !== undefined && (typeof input.endpoint !== 'string' || !input.endpoint.trim() || input.endpoint.trim().length > 256))
+    || (input.collectionId !== undefined && (typeof input.collectionId !== 'string' || !input.collectionId.trim() || input.collectionId.length > 240))
     || !instant(input.collectedAt) || (input.observedFrom === null) !== (input.observedTo === null)
     || input.observedFrom !== null && (!instant(input.observedFrom) || !instant(input.observedTo!)
       || Date.parse(input.observedFrom) > Date.parse(input.observedTo!) || Date.parse(input.observedTo!) > Date.parse(input.collectedAt))
@@ -36,6 +37,7 @@ export function prepareEvidence(input: EvidenceInput): Omit<EvidenceInput, 'raw'
   return { source: input.source, summary: redactEvidence(input.summary) as string,
     ...(typeof input.toolName === 'string' && input.toolName.trim() ? { toolName: input.toolName.trim().slice(0, 64) } : {}),
     ...(typeof input.endpoint === 'string' && input.endpoint.trim() ? { endpoint: input.endpoint.trim().slice(0, 256) } : {}),
+    ...(input.collectionId === undefined ? {} : { collectionId: input.collectionId }),
     resources: input.resources.map(r => ({ type: r.type, id: r.id })).sort((a, b) => a.type.localeCompare(b.type) || a.id - b.id),
     observedFrom: input.observedFrom, observedTo: input.observedTo, collectedAt: input.collectedAt,
     raw, contentHash: evidenceHash(raw) };
@@ -97,7 +99,7 @@ export class InvestigationEvidenceStore extends InvestigationObservationDatabase
     }
     const id = randomUUID(), expiresAt = new Date(Date.parse(prepared.collectedAt) + 7 * 86_400_000);
     const { raw, contentHash, ...metadata } = prepared;
-    const { endpoint: _internalEndpoint, ...publicMeta } = metadata;
+    const { endpoint: _internalEndpoint, collectionId: _internalCollectionId, ...publicMeta } = metadata;
     const failureReceipt = isFailedEvidenceReceipt(metadata, raw);
     const faultIdentity = failureReceipt ? extractStoredFaultIdentity(raw, metadata) : null;
     const expired = expiresAt.getTime() <= Date.now();
@@ -125,7 +127,8 @@ export class InvestigationEvidenceStore extends InvestigationObservationDatabase
   private view(row: any): InvestigationEvidence {
     const expired = row.expired_at !== null || new Date(row.expires_at).getTime() <= Date.now();
     const meta = decode(row.metadata_json);
-    const { endpoint: _internalEndpoint, faultIdentity: _internalFaultIdentity, failureReceipt: storedFailureReceipt, ...publicMeta } = meta && typeof meta === 'object' ? meta : {};
+    const { endpoint: _internalEndpoint, collectionId: _internalCollectionId, faultIdentity: _internalFaultIdentity,
+      failureReceipt: storedFailureReceipt, ...publicMeta } = meta && typeof meta === 'object' ? meta : {};
     let failureReceipt: boolean | undefined = typeof storedFailureReceipt === 'boolean' ? storedFailureReceipt : undefined;
     if (!expired) {
       const parsed = this.parseRawFromRow(row);
@@ -143,11 +146,11 @@ export class InvestigationEvidenceStore extends InvestigationObservationDatabase
     const hasStoredIdentity = meta?.faultIdentity !== undefined && meta?.faultIdentity !== null;
     let derivedFlag: boolean | undefined = hasStoredFlag ? meta.failureReceipt : undefined;
     let derivedIdentity = hasStoredIdentity ? meta.faultIdentity : undefined;
-    if (!hasStoredFlag || (derivedFlag !== false && !hasStoredIdentity)) {
+    if (derivedFlag !== false) {
       const parsed = this.parseRawFromRow(row);
       if (parsed.present) {
         if (!hasStoredFlag) derivedFlag = isFailedEvidenceReceipt(meta, parsed.value);
-        if (derivedFlag === true && !hasStoredIdentity) {
+        if (derivedFlag === true) {
           derivedIdentity = extractStoredFaultIdentity(parsed.value, meta) ?? undefined;
         }
       }
@@ -159,7 +162,7 @@ export class InvestigationEvidenceStore extends InvestigationObservationDatabase
       metadataExpr = `JSON_SET(${metadataExpr}, '$.failureReceipt', CAST(? AS JSON))`;
       params.push(JSON.stringify(derivedFlag));
     }
-    if (!hasStoredIdentity && derivedFlag === true && derivedIdentity !== undefined) {
+    if (derivedFlag === true && derivedIdentity !== undefined) {
       metadataExpr = `JSON_SET(${metadataExpr}, '$.faultIdentity', CAST(? AS JSON))`;
       params.push(JSON.stringify(derivedIdentity));
     }
