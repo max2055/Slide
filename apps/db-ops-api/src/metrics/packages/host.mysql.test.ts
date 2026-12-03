@@ -6,6 +6,7 @@ import { MigrationRunner } from '../../migrations/runner.js';
 import type { MigrationPool } from '../../migrations/types.js';
 import serverMetricProvider, { parseProcDiskstatsExact, parseProcNetDevExact } from '../../server-metric-provider.js';
 import sshSessionPool from '../../ssh-session-pool.js';
+import { encode, rational } from '../arithmetic.js';
 import { SemanticQueryService } from '../query.js';
 import { MysqlMetricStorage } from '../storage.js';
 import { isHostBlockDevice, type Transport } from './adapters.js';
@@ -123,11 +124,26 @@ describe.skipIf(!mysqlPort || !sshPort || !sshPassword)('Linux host SSH to V2 My
         metric: observation!.metric, dimensions: observation!.dimensions };
       const stored = await storage.queryWindow(series, observedAt, secondAt);
       expect(stored[0].value).toEqual(observation!.value);
+      expect(stored.map(point => point.observed_at)).toEqual([observedAt, secondAt]);
+      const [first, last] = stored;
+      if (first.value?.encoding !== 'uint64' || last.value?.encoding !== 'uint64') {
+        throw new Error(`Expected two uint64 samples for ${metricId}`);
+      }
+      const delta = BigInt(last.value.value) - BigInt(first.value.value);
+      const elapsedMs = BigInt(Date.parse(last.observed_at) - Date.parse(first.observed_at));
+      expect(delta).toBeGreaterThanOrEqual(0n);
+      // #1045: the real sampling interval can produce a rate that rounds to float64.
+      const expected = encode(rational(delta * 1000n, elapsedMs), 'float64');
       const [rate] = await new SemanticQueryService(storage, async () => true).query({
         definition, series: [series], from: observedAt, to: secondAt, now: secondAt,
         interval_ms: 60_000, max_gap_ms: 300_000, stale_after_ms: 120_000, mode: 'rate', space: 'none',
       });
-      expect(rate).toMatchObject({ quality: { status: 'good' } });
+      expect(rate).toMatchObject({
+        coverage: 1, value: expected.value,
+        accuracy: expected.exact ? 'exact' : 'estimated',
+        quality: expected.exact ? { status: 'good', reason: 'none' } : { status: 'partial', reason: 'precision_loss' },
+        sources: [{ id: first.id }, { id: last.id }],
+      });
       expect(rate.value?.encoding).toBe('float64');
       expect((rate.value as { value: number }).value).toBeGreaterThanOrEqual(0);
     }
