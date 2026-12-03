@@ -268,6 +268,14 @@ describe('chat ownership repository boundary', () => {
     ]);
   });
 
+  it('requires owner access for metadata used to start a chat turn', async () => {
+    const metadata = { thinkingLevel: 'high' };
+    pool.sessions[0].metadata = metadata;
+    await expect(service.getSessionMetadata(owner, 'owner-session', 'append')).resolves.toEqual(metadata);
+    await expect(service.getSessionMetadata(reader, 'owner-session')).resolves.toEqual(metadata);
+    await expect(service.getSessionMetadata(reader, 'owner-session', 'append')).rejects.toThrow('Chat session not found');
+  });
+
   it.each([
     ['owner', owner, true],
     ['read share', reader, true],

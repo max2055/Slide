@@ -52,6 +52,8 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
   let startupLoop: ReturnType<typeof performance.eventLoopUtilization> | undefined;
   let startupUsage: object | undefined;
   let failure: unknown; let cleanupFailure: unknown;
+  let startupArmed = false;
+  let requests = 0; let executions = 0;
   const service = chatDatabaseService as any;
   const originals: Array<() => void> = [];
   const secrets: string[] = [];
@@ -60,7 +62,7 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
     for (const method of methods) {
       const original = target[method]; originals.push(() => { target[method] = original; });
       target[method] = async function (...args: any[]) {
-        const span = startupStart !== undefined && startupEnd === undefined
+        const span = startupArmed && startupEnd === undefined
           ? { stage: method, start: performance.now(), end: undefined as number | undefined } : undefined;
         if (span) stages.push(span);
         try { return await original.apply(this, args); }
@@ -68,7 +70,7 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
       };
     }
   };
-  observeCalls(service, ['addMessage', 'getMessages', 'authorizeSession', 'getSessionMetadata']);
+  observeCalls(service, ['addMessage', 'updateSessionStats', 'getMessages', 'authorizeSession', 'getSessionMetadata']);
   try {
     await connection.query(`CREATE DATABASE \`${schema}\``);
     Object.assign(process.env, { DB_NAME: schema, AGENT_WS_PORT: '0', AGENT_WS_HOST: '127.0.0.1',
@@ -103,7 +105,6 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
     await expect(page.locator('#fixture')).toHaveAttribute('data-authenticated', 'true');
     const { session } = await identity.createSession(token);
     await pool.query('CREATE TABLE fixture_tool_effects (tool_id INT PRIMARY KEY)');
-    let requests = 0; let executions = 0;
     const tools = new ToolRegistry();
     tools.register({ name: 'fixture_query', description: 'isolated SELECT fixture', parameters: { type: 'object', properties: { index: { type: 'integer' } }, required: ['index'] }, readOnly: true, concurrencySafe: true, exclusive: false,
       execute: async (args, ctx) => {
@@ -194,11 +195,33 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
       await page.waitForFunction(() => (window as any).live.gateway.isConnected());
     };
     await mount();
+    startupArmed = true;
     await page.evaluate(() => (window as any).live.gateway.request('chat.send', { sessionKey: (window as any).live.host.sessionKey, message: '检查 fixture 数据库状态' }));
+    // Capture both browser timestamps while the original connection is still
+    // available, even if the subsequent tool count or refresh check fails.
+    const startup = await page.waitForFunction(() => {
+      const received = (window as any).live.received as Array<{ at: number; event: any }>;
+      const accepted = received.find(({ event }) => event.type === 'run.started');
+      if (!accepted) return null;
+      const waiting = received.find(({ at, event }) => at >= accepted.at && (
+        event.snapshot?.phase === 'waiting_model'
+        || event.projection?.operations.some((op: any) => op.type === 'run.status' && op.phase === 'waiting_model')
+      ));
+      return waiting ? { browserAcceptedAt: accepted.at, browserWaitingAt: waiting.at } : null;
+    }, undefined, { timeout: 15_000 });
+    const boundary = await startup.jsonValue();
+    if (!boundary) throw new Error('Missing startup boundary');
+    const { browserAcceptedAt, browserWaitingAt } = boundary;
+    const acceptedToActualMs = browserWaitingAt - browserAcceptedAt;
+    await writeFile(test.info().outputPath('MAX-129-startup-boundary.json'), JSON.stringify({
+      acceptedToActualMs, browserAcceptedAt, browserWaitingAt,
+      serverFrames: serverTimings.filter((s: any) => s.type === 'run.started' || s.phase === 'waiting_model'),
+      sourceHead: spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(),
+    }, null, 2));
     await expect.poll(() => executions, { timeout: 30_000 }).toBe(100);
     await expect.poll(() => Boolean(releaseTool)).toBe(true);
     await expect(page.locator('.chat-tool-msg-collapse')).toHaveCount(100, { timeout: 15000 });
-    const before = await page.evaluate(() => ({ samples: (window as any).live.samples, received: (window as any).live.received }));
+    const before = await page.evaluate(() => ({ samples: (window as any).live.samples }));
     const uninterrupted = { parts: [...raw.parts], legacy: [...raw.legacy] };
     await page.screenshot({ path: test.info().outputPath('MAX-129-live-tools.png'), fullPage: true });
     await page.evaluate(() => (window as any).live.gateway.disconnect());
@@ -208,7 +231,7 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
     await expect.poll(async () => page.evaluate(() => (window as any).live.host.chatMessageProjection?.parts.filter((p: any) => p.part.type === 'text').map((p: any) => p.part.text).join(''))).toBe(body);
     releaseTool();
     await expect.poll(async () => page.evaluate(() => (window as any).live.projection?.terminal), { timeout: 15000 }).toBe('completed');
-    const after = await page.evaluate(() => ({ samples: (window as any).live.samples, received: (window as any).live.received, projection: (window as any).live.projection }));
+    const after = await page.evaluate(() => ({ samples: (window as any).live.samples, projection: (window as any).live.projection }));
     expect(after.projection.durable).toBeTruthy();
     const [messages] = await pool.query<any[]>('SELECT content FROM chat_messages WHERE session_id = ? AND role = ?', [session.session_id, 'assistant']);
     expect(messages).toHaveLength(1); expect(messages[0].content).toContain(final.content);
@@ -230,16 +253,6 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
     const old = metrics(uninterrupted.legacy); const reduction = 1 - parts.bodyBytes / old.bodyBytes;
     expect(parts.bodyBytes).toBeGreaterThanOrEqual(100_000);
     expect(reduction).toBeGreaterThanOrEqual(.8);
-    const accepted = before.received.find((s: any) => s.event.type === 'run.started');
-    const actual = before.received.find((s: any) => s.event.snapshot?.phase === 'waiting_model' || s.event.projection?.operations.some((op: any) => op.type === 'run.status' && op.phase === 'waiting_model'));
-    const acceptedToActualMs = actual.at - accepted.at;
-    // Preserve boundary clocks even when the unchanged performance gate fails.
-    // Browser and server clocks are independent; compare durations, not epochs.
-    await writeFile(test.info().outputPath('MAX-129-startup-boundary.json'), JSON.stringify({
-      acceptedToActualMs, browserAcceptedAt: accepted.at, browserWaitingAt: actual.at,
-      serverFrames: serverTimings.filter((s: any) => s.type === 'run.started' || s.phase === 'waiting_model'),
-      sourceHead: spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(),
-    }, null, 2));
     expect(acceptedToActualMs).toBeGreaterThanOrEqual(0); expect(acceptedToActualMs).toBeLessThanOrEqual(100);
     const samples = [...before.samples, ...after.samples].filter(s => s.type.startsWith('stream.'));
     const p95 = (values: number[]) => [...values].sort((a,b) => a-b)[Math.ceil(values.length*.95)-1];
@@ -298,7 +311,7 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
       await writeFile(test.info().outputPath('MAX-279-startup-diagnostics.json'), JSON.stringify({
         environment, loadAfter: loadavg(), startupStart, startupEnd,
         startupMs: startupStart !== undefined && startupEnd !== undefined ? startupEnd - startupStart : null,
-        startupUsage, stages, cleanup, serverFrames: serverTimings.filter((s: any) => s.type === 'run.started' || s.phase === 'waiting_model'),
+        startupUsage, stages, executions, requests, cleanup, serverFrames: serverTimings.filter((s: any) => s.type === 'run.started' || s.phase === 'waiting_model'),
         failed: failure !== undefined, primaryFailure: failure === undefined ? undefined : describe(failure),
         cleanupFailed: errors.length > 0, cleanupFailures: errors.map(describe),
       }, null, 2));
