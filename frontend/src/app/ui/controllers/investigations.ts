@@ -78,7 +78,8 @@ export function investigationMessages(snapshot: InvestigationSnapshot | null, hi
     for (const id of new Set(projection.parts.map(row => row.messageId))) {
       const factId = projection.parts.find(row => row.messageId === id)?.factMessageId ?? id;
       const saved = messages.get(factId);
-      const doc = projectionMessageParts(projection, id, { id: factId, role: 'assistant', content: '' });
+      const doc = projectionMessageParts(projection, id, { id: factId, role: 'assistant', content: '',
+        turnId: saved?.runId === projection.runId ? saved?.messageParts?.turnId : undefined });
       messages.set(factId, { ...saved, id: doc.id, role: doc.role, runId: doc.runId, messageParts: doc });
     }
   }
@@ -88,6 +89,18 @@ export function investigationMessages(snapshot: InvestigationSnapshot | null, hi
   const ordered = firstShared < 0 ? [...history.map(m => m.id), ...documents.map(d => d.id)]
     : [...history.slice(0, firstShared).map(m => m.id), ...documents.map(d => d.id), ...history.slice(firstShared).map(m => m.id)];
   return [...new Set([...ordered, ...messages.keys()])].map(id => messages.get(id)!);
+}
+
+export function investigationRunMessages(messages: InvestigationMessage[], runId: string): InvestigationMessage[] {
+  const promptIds = new Set<string>();
+  for (const message of messages) {
+    const doc = message.messageParts;
+    if (doc?.runId === runId && (doc.role === 'assistant' || doc.role === 'tool') && doc.turnId) promptIds.add(doc.turnId);
+  }
+  // The stored user prompt can have a legacy run ID. Canonical output links
+  // to that prompt by document ID, even when the rest of its history is paged out.
+  return messages.filter(message => message.runId === runId || (message.role === 'user'
+    && typeof message.runId === 'string' && message.runId.startsWith('legacy_run_') && promptIds.has(message.id)));
 }
 
 export class InvestigationsController {

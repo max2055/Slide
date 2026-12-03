@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { createServer, type ViteDevServer } from 'vite';
 import { resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { startFeedbackFixture } from '../../apps/db-ops-api/src/investigations/feedback-test-fixture.ts';
 
 async function localObservedTime(page: Page, value: string): Promise<string> {
@@ -81,8 +82,39 @@ test('real JWT/HTTP/SQL feedback, human confirmation, closure and revoked read',
   await page.getByLabel('观察开始时间', { exact: true }).fill(await localObservedTime(page, seed.verification.from));
   await page.getByLabel('观察结束时间', { exact: true }).fill(await localObservedTime(page, seed.verification.to));
   await page.getByText('兼容旧证据标识输入（高级）', { exact: true }).click();
-  await page.getByLabel('证据 ID（逗号分隔）', { exact: true }).fill(seed.proof.id);
-  await page.getByRole('button', { name: '保存人工记录' }).click();
+  const proofId = page.getByLabel('证据 ID（逗号分隔）', { exact: true });
+  await proofId.fill(seed.proof.id);
+  const submitClose = async () => {
+    const response = page.waitForResponse(item => item.request().method() === 'POST'
+      && new URL(item.url()).pathname === `/api/investigations/${seed.inv.id}/feedback`);
+    await page.getByRole('button', { name: '保存人工记录' }).click();
+    return response;
+  };
+  const stale = await submitClose();
+  expect(stale.status()).toBe(409);
+  expect(await stale.json()).toMatchObject({ error: 'VERSION_CONFLICT' });
+  expect((await fixture.rows('SELECT problem_status FROM investigations WHERE id=?', [seed.inv.id]))[0].problem_status).toBe('unconfirmed');
+
+  // The incorrect rating supersedes earlier recovery evidence. Record a new
+  // controlled operation result for both resources before retrying the closure.
+  const [{ now }] = await fixture.rows('SELECT CURRENT_TIMESTAMP(3) AS now');
+  const observedTo = new Date(now).toISOString();
+  const observedFrom = new Date(Date.parse(observedTo) - 1000).toISOString();
+  const fresh = await fixture.evidence.put(fixture.owner, seed.binding, randomUUID(), {
+    source: 'controlled-operation-retest',
+    summary: '反证提交后，受控业务操作复测成功',
+    resources: seed.proof.resources,
+    observedFrom,
+    observedTo,
+    collectedAt: observedTo,
+    raw: { operation: 'controlled operation', status: 'succeeded' },
+  });
+  await page.getByLabel('观察开始时间', { exact: true }).fill(await localObservedTime(page, observedFrom));
+  await page.getByLabel('观察结束时间', { exact: true }).fill(await localObservedTime(page, observedTo));
+  await proofId.fill(fresh.id);
+  const closed = await submitClose();
+  expect(closed.status()).toBe(200);
+  expect(await closed.json()).toMatchObject({ verification: { evidenceIds: [fresh.id] } });
   await expect(page.getByRole('listitem').filter({ hasText: '关闭调查' })).toContainText('已验证恢复');
   expect((await fixture.rows('SELECT lifecycle,problem_status FROM investigations WHERE id=?', [seed.inv.id]))[0]).toMatchObject({ lifecycle: 'closed', problem_status: 'resolved' });
   await page.screenshot({ path: 'test-results-feedback/feedback-desktop.png', fullPage: true });

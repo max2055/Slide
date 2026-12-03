@@ -6,7 +6,7 @@ import { openWorkbenchRecord, returnToWorkbench } from '../workbench-position.ts
 import { workspaceReturnTo } from '../workbench-routing.ts';
 import { html, nothing, type TemplateResult } from 'lit';
 import { investigationSubject, recordExcerpt } from './record-summary.ts';
-import { investigationMessages, resultEvidenceIdsOf, type InvestigationsController } from '../controllers/investigations.ts';
+import { investigationMessages, investigationRunMessages, resultEvidenceIdsOf, type InvestigationsController } from '../controllers/investigations.ts';
 import { messagePartsRenderRows, messagePartsToolOutputs } from '../chat/message-normalizer.ts';
 import { renderMessageGroup } from '../chat/grouped-render.ts';
 import { displayTime } from './diagnosis-presentation.ts';
@@ -133,7 +133,6 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   const execution = currentRun ? currentRun.resolution === 'outcome_unknown' ? 'unknown' : currentRun.state : detail.derivedRunState;
   const active = !!detail.activeRequestId;
   const messages = investigationMessages(controller.snapshot, controller.history);
-  const tools = messagePartsToolOutputs(messages);
   const sortedResults = [...controller.results.items].sort((a, b) => b.version - a.version);
   const latestResult = sortedResults[0];
   const rawResultVersion = new URL(location.href).searchParams.get('resultVersion');
@@ -611,21 +610,18 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
                 <div><dt>用量记录</dt><dd>${({ available: '可用', unavailable: '不可用', partial: '部分可用' })[result.result.provenance.usageStatus] ?? '—'}</dd></div>
               ` : nothing}
             </dl>
-            ${controller.historyBefore ? html`<div><button class="btn btn-sm" @click=${() => void controller.loadHistory()}>加载更早消息</button></div>` : nothing}
+            ${!requestedVersionMissing && controller.historyBefore ? html`<div><button class="btn btn-sm" @click=${() => void controller.loadHistory()}>加载更早消息</button></div>` : nothing}
             ${(() => {
-              const runMatched = Boolean(result?.runId) && messages.some(m => m.runId === result!.runId);
-              const anyRunScoped = messages.some(m => typeof m.runId === 'string' && m.runId.length > 0);
-              const missingScopedRun = Boolean(result?.runId) && !runMatched && anyRunScoped;
-              const filteredMessages = runMatched
-                ? messages.filter(m => m.runId === result!.runId)
-                : missingScopedRun ? [] : messages;
+              if (requestedVersionMissing) return nothing;
+              const filteredMessages = result?.runId ? investigationRunMessages(messages, result.runId) : messages;
+              const missingScopedRun = result?.runId && !filteredMessages.length;
               const filteredTools = messagePartsToolOutputs(filteredMessages);
-              const scopedNote = result?.runId && runMatched && filteredMessages.length !== messages.length
+              const scopedNote = result?.runId && filteredMessages.length && filteredMessages.length !== messages.length
                 ? html`<p class="muted" style="margin:0;">当前仅展示结果 V${result.version}（Run ${result.runId}）对应的 ${filteredMessages.length} 条执行记录（共 ${messages.length} 条会话历史）。</p>`
                 : nothing;
               return html`
                 ${scopedNote}
-                ${missingScopedRun ? html`<app-empty-state title=${`尚未加载第 ${result!.version} 版过程消息`} description=${controller.historyBefore ? `已加载的会话消息属于其他执行轮次；点击「加载更早消息」以定位 Run ${result!.runId}。` : `未在已保留的会话历史中找到 Run ${result!.runId} 的执行消息。`}></app-empty-state>` : html`
+                ${missingScopedRun ? html`<app-empty-state title=${`尚未加载第 ${result!.version} 版过程消息`} description=${controller.historyBefore ? `已加载的会话消息中没有此执行轮次的记录，点击「加载更早消息」以定位 Run ${result!.runId}。` : `未在已保留的会话历史中找到 Run ${result!.runId} 的执行消息。`}></app-empty-state>` : html`
                   <div class="investigation-messages" aria-label="调查消息">
                     ${filteredMessages.length ? filteredMessages.flatMap((message, i) => (messagePartsRenderRows(message, filteredTools) ?? [{ partId: null, message }]).map(row =>
                       renderMessageGroup({ kind: 'group', role: String(row.message.role ?? 'assistant'), key: row.partId ?? message.id ?? String(i),
