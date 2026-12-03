@@ -32,20 +32,22 @@
 
 ## 复现与回退
 
-前提：Docker、Node >=20、pnpm 11.19.0、Playwright Chromium。根目录执行：
+前提：本机 Docker、Node >=20、pnpm 11.19.0、Playwright Chromium。根目录执行：
 
 ```bash
 pnpm install --frozen-lockfile
 bash scripts/qualification/run-metrics-rollout.sh
 ```
 
-脚本创建专用 MySQL/Linux 容器、随机 loopback 端口和 `max*_<pid>` 隔离数据库；不读取应用 .env。失败退出即停止，不跳过门禁；退出清理本次容器。重新生成的证据位于本目录。
+脚本创建专用 MySQL 8.0 与 Alpine 3.22 SSH 容器，随机分配 loopback 端口，各实库测试创建自己的数据库。它通过本次运行的夹具配置启用 MySQL、SSH、模拟 SNMP 和 Chromium 验收。需要额外授权资源的用例保留各自的启用入口。退出时清理本次容器及其匿名卷。
+
+每次运行在 `outputs/` 下创建一个 `metrics-rollout.*` 证据目录，设置 `METRICS_ROLLOUT_OUTPUT_DIR` 可指定其父目录。`metrics.json` 和 `docs.json` 记录各用例结果，浏览器截图位于 `slide-metric-consumers-evidence/`，数据库、Host、SNMP 与容量 JSON 位于证据目录根部。三个桌面视口各须保存正常、503 保留值和 403 清除数据的截图。`status.txt` 分别记录测试、证据采集与清理状态。指标测试失败时保留其原退出码，文档门禁不启动。
 
 已执行的回退场景可单独重复（端口必须指向上述同类隔离 MySQL，禁止生产）：
 
 ```bash
-METRICS_V2_TEST_MYSQL_PORT=<isolated-port> pnpm --filter slide-api exec vitest run src/metrics-v2/rollout/control.mysql.test.ts -t 'serializes competing switches'
-METRICS_V2_TEST_MYSQL_PORT=<isolated-port> pnpm --filter slide-api exec vitest run src/metrics-v2/rollout/capacity.mysql.test.ts
+METRICS_TEST_MYSQL_PORT=<isolated-port> pnpm --filter slide-api exec vitest run src/metrics/rollout/control.mysql.test.ts -t 'serializes competing switches'
+METRICS_TEST_MYSQL_PORT=<isolated-port> pnpm --filter slide-api exec vitest run src/metrics/rollout/capacity.mysql.test.ts
 ```
 
 内部切换顺序：停止旧来源新增任务并收敛在途工作；`control.switch(series, expectedGeneration, {source, read, package: oldPin, revision: newRevision})` 原子递增来源代次并重置 applied；部署指定包的 Worker 后 `control.applied(series, ticket)` 确认同 revision；再恢复采集。回退也必须使用更高 revision/代次，CAS 冲突立即停止。切回 legacy 读模式保留其真实旧时间；无 V2→旧列伪造、无 DROP、无历史重算。测试对比切换前后观测行数/内容不变。
