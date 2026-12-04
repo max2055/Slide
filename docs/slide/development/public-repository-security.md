@@ -23,7 +23,7 @@
 
 执行环境注入 `SLIDE_TEST_RESOURCE_MANIFEST`，值为仓库外私有 JSON 文件的绝对路径。公开材料只使用逻辑资源名：`slide-platform`、`mysql-test`、`pg-test`、`oracle-test`、`dameng-test`、`linux-test`、`model-test`。端点、账号、容器、所有者、占用和验证记录保留在私有 manifest 中。
 
-版本 1 的 `resources` 按逻辑名索引，每条记录必须有 `kind` 和 `owner`。数据库记录引用 `profilesFile` 和 `profile`，沿用既有连接文件；VM 记录包含私有端点、端口、账号和 `passwordFile` 引用；模型记录引用 `envFile` 与 `budgetLedger`。不把解密后的秘密复制到 manifest，不新建预算账本。
+版本 1 的 `resources` 按逻辑名索引，每条记录必须有 `kind` 和 `owner`。数据库记录引用 `profilesFile` 和 `profile`，沿用既有连接文件。VM 记录包含私有端点、端口、账号和 `passwordFile` 引用。模型记录引用 `envFile`。旧 manifest 可以保留 `budgetLedger` 字段，资源检查入口忽略该字段。解密后的秘密仅在内存中使用。资源选择和模型调试规则见[真实资源测试](real-resource-testing.md#调试真实-llm)。
 
 ```bash
 node scripts/qualification/test-resource-manifest.mjs --real --resource slide-platform
@@ -67,9 +67,9 @@ node --test scripts/ci/*.test.mjs
 ## 后续检查点与停止条件
 
 1. A：按最新 main、真实配置和远端 ref 建立分类清单；补齐产物内容、LFS、二进制及历史覆盖，记录未知项。
-2. B：完成持久注入与实际驱动验收后，才能清理公共入口并逐一迁移历史脚本。保留原账本和加密数据。
+2. B：完成持久注入与实际驱动验收后，才能清理公共入口并逐一迁移历史脚本。保留原有加密数据。
 3. C：先完成隔离环境演练、消费者对账、活动任务协调和独立复核，再切换 JWT、平台库及达梦。逐步记录未知回执，禁止盲目重放。新认证成功、旧认证失效、登录权限、采集及数据可读性均须实测。
 4. D：清理当前文件与发布排除项，归类扫描基线，复扫最终发布物；合成测试使用运行时生成的虚构材料，不把其当作运行默认凭据。
 5. E/F：先使有效秘密失效，再准备历史处置预演及协作恢复方案。历史改写、强推、远端引用删除必须另行获批；未经用户明确接受的历史延期保持未完成。最终 main 候选 CI、独立复核和业务验收分别记录。
 
-遇到未核清的活动消费者、私有注入缺失、未知操作结果或授权外操作，只停止相关切换步骤并交接。原加密密钥、模型配置和共享预算不因本任务自行重置；没有新增泄漏证据时，不扩大轮换范围。
+遇到未核清的活动消费者、私有注入缺失、未知操作结果或授权外操作，只停止相关切换步骤并交接。保留原加密密钥和模型配置。没有新增泄漏证据时，不扩大轮换范围。

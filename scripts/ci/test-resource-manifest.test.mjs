@@ -69,10 +69,20 @@ test('VM and model references use same private-file checks', t => {
   const secret = path.join(f.root, 'secret');
   writeFileSync(secret, fixtureSecret, { mode: 0o600 });
   f.manifest.resources.vm = { kind: 'vm', owner: 'fixture', host: 'localhost', port: 22, user: 'fixture', passwordFile: secret };
-  f.manifest.resources.model = { kind: 'model', owner: 'fixture', envFile: secret, budgetLedger: secret };
+  f.manifest.resources.model = { kind: 'model', owner: 'fixture', envFile: secret };
   f.save();
   assert.equal(loadTestResource({ ...f.options, resource: 'vm' }).password, fixtureSecret);
   assert.equal(loadTestResource({ ...f.options, resource: 'model' }).kind, 'model');
   chmodSync(secret, 0o644);
   assert.throws(() => loadTestResource({ ...f.options, resource: 'model' }), /RESOURCE_FILE_UNSAFE_OR_UNREADABLE/);
+});
+
+test('model entries from older manifests work without accessing the former ledger', t => {
+  const f = fixture(t);
+  f.manifest.resources['model-test'] = {
+    kind: 'model', owner: 'fixture', envFile: f.profilesFile,
+    budgetLedger: path.join(f.root, 'missing-ledger'),
+  };
+  f.save();
+  assert.equal(loadTestResource({ ...f.options, resource: 'model-test' }).envFile, f.profilesFile);
 });

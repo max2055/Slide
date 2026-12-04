@@ -1,22 +1,26 @@
 # CI execution policy
 
-The `CI` workflow always runs for pull requests, main pushes, manual dispatch and
-daily at 18:23 UTC (02:23 Asia/Shanghai). Workflow-level path filtering is not used.
+The [CI workflow](../../.github/workflows/ci.yml) runs for PRs targeting main,
+main pushes, manual dispatch and daily at 18:23 UTC. The `plan` job applies
+source policy and scans for new secrets before selecting jobs. Its Actions
+summary shows the selection for that run.
 
-| Candidate | Base checks and source security | Browser + real SQL-backed UI | Full API/MySQL + recovery | Rootless security + capacity + packaging |
-| --- | --- | --- | --- | --- |
-| Documentation-only PR | Yes | No | No | No |
-| Frontend source/E2E/public assets PR | Yes | Yes | No | No |
-| Ordinary backend implementation PR | Yes | Yes | Yes | No |
-| Cross-cutting or unknown paths, empty diff | Yes | Yes | Yes | Yes |
-| main push, nightly, manual | Yes | Yes | Yes | Yes |
+Each PR uses its full diff from the merge base, including old and new paths for
+renames. The selector maps changed paths to required jobs and its tests cover
+the boundaries illustrated below. [Selector](./plan.mjs) · [Selection tests](./plan.test.mjs)
 
-Cross-cutting paths include CI/qualification scripts, dependency files, frontend
-configuration, Agent Core, sandbox controller, API entry points, migrations,
-authentication, security, lifecycle, contracts, tools and Investigation/adapter
-implementation. A PR uses its complete base/head diff, including deleted and
-renamed paths. Classification errors fail planning and therefore fail the gate.
-Basic checks remain enabled even for documentation-only PRs.
+| A PR changes only this path | Selected work after planning |
+| --- | --- |
+| `docs/slide/README.md` | Security checks and final result checks. The four base code jobs are skipped. |
+| `frontend/src/app/styles/layout.css` | Security, base code jobs, browser tests and real SQL-backed browser qualification. |
+| `apps/db-ops-api/src/workflows/outbox-service.ts` | Security, base code jobs, full API/MySQL and recovery. |
+| `apps/db-ops-api/src/metrics/storage.ts` | The same checks as the workflow example, plus browser and SQL-backed browser qualification. |
+| `apps/db-ops-api/src/alert-evaluator.ts` | Full candidate, including rootless sandbox, rollout capacity and packaging. |
+
+The base code jobs are `backend`, `frontend`, `agent-core` and `sandbox-controller`.
+Mixed changes combine their selections. A cross-cutting or unclassified code path,
+generated contract JSON or an empty diff selects the full candidate. Main pushes,
+scheduled runs and manual runs also select the full candidate.
 
 ## Coverage ownership
 
@@ -43,7 +47,9 @@ Basic checks remain enabled even for documentation-only PRs.
 - Runtime MySQL qualification retains its distinct runtime checks. The extra
   Vitest suites from the standalone wrapper are already part of the full API
   candidate; CI uses `--runtime-only`. Related backend changes always select API.
-- `security` owns dependency audit and source secret scanning once. Rootless CI
+- `security` owns the production dependency audit and the production-source
+  secret scan. The `plan` job separately checks for newly introduced secrets
+  across all text paths, including documentation and tests. Rootless CI
   uses `--runtime-only` for security tests, deployment checks and real sandbox
   execution. Standalone rootless and release-security commands keep all scans.
 - Recovery scripts retain their separate process/container failure scenarios,

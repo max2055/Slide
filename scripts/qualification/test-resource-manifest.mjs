@@ -64,10 +64,8 @@ export function loadTestResource({ enabled = false, resource, env = process.env,
     if (!password) throw new ResourceManifestError('RESOURCE_SECRET_EMPTY');
     return { ...selected, password };
   }
-  // This validates readability only. Model routing/decryption and budget locking
-  // remain the responsibility of the existing application and shared ledger.
+  // The application resolves the scene model and decrypts its credentials.
   restrictedFile(selected.envFile, repository);
-  restrictedFile(selected.budgetLedger, repository);
   return selected;
 }
 
