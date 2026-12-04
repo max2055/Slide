@@ -5,7 +5,7 @@
  * Run: npx vitest run packages/agent-core/src/__tests__/session.test.ts
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Session, SessionManager, AutoCompact } from "../session.js";
 import { microcompact } from '../runtime/context-manager.js';
 import type { SessionEntry } from "../session.js";
@@ -233,10 +233,13 @@ describe("SessionManager", () => {
   });
 
   it("getOrCreate returns same session for same key", () => {
+    const load = vi.spyOn(manager, "_load");
     const s1 = manager.getOrCreate("test-key");
     const s2 = manager.getOrCreate("test-key");
     expect(s1).toBe(s2);
     expect(s1.key).toBe("test-key");
+    expect(s1.messages).toEqual([]);
+    expect(load).toHaveBeenCalledExactlyOnceWith("test-key");
   });
 
   it("getOrCreate creates new session for different keys", () => {
