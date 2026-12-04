@@ -70,7 +70,7 @@ it('R11 finishes nonempty and empty query analytics JSON through asynchronous on
       expect(sent).toHaveBeenLastCalledWith(JSON.stringify(expected));
     }
     expect((await app.inject({ url })).statusCode).toBe(403);
-    expect(analytics.mock.calls).toEqual([[25, 5], [25, 5]]);
+    expect(analytics.mock.calls).toEqual([[25, 5, expect.any(Function)], [25, 5, expect.any(Function)]]);
   } finally { await app.close(); }
 });
 

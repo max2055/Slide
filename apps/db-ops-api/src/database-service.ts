@@ -86,6 +86,25 @@ function classifyQuerySourceIssue(error: unknown): QueryReadIssue {
   return 'read-failed';
 }
 
+const qanConnectionErrors = new Set([
+  'ORA-00028', 'ORA-01012', 'ORA-03113', 'ORA-03114', 'ORA-03135', 'ORA-12170',
+  'NJS-003', 'NJS-500', 'NJS-501', 'NJS-510', 'NJS-511', 'NJS-518', 'DPI-1010', 'DPI-1080',
+  'ETIMEDOUT', 'EPIPE', 'ENOTFOUND',
+]);
+
+function classifyQanReadError(error: unknown): QueryReadIssue {
+  const driver = error as { errCode?: number; code?: string; errorNum?: number } | null;
+  let code = driver?.code;
+  if (!code && typeof driver?.errorNum === 'number') code = `ORA-${String(driver.errorNum).padStart(5, '0')}`;
+  if (!code && error instanceof Error) code = error.message.match(/^(ORA-\d{5}|NJS-\d{3}|DPI-\d{4})\b/)?.[1];
+  if (driver?.errCode === -5504 || driver?.errCode === -551 || code === 'ORA-01031') return 'source-forbidden';
+  if (driver?.errCode === -2106 || driver?.errCode === 6001 || driver?.errCode === 6060 ||
+      code === 'ORA-00942' || qanConnectionErrors.has(code) || /^ORA-125\d{2}$/.test(code ?? '')) return 'source-unavailable';
+  const issue = classifyQuerySourceIssue(error);
+  // The driver was reached. A lost connection is a source failure on this read.
+  return issue === 'not-connected' ? 'source-unavailable' : issue;
+}
+
 export interface RealtimeMetrics {
   cpu_usage: number;
   memory_usage: number | null;
@@ -1585,33 +1604,29 @@ class DatabaseService {
    */
   private async getOracleQueryAnalytics(conn: DatabaseConnection, limit: number): Promise<any[] | null> {
     if (!conn.oracleConnection) return null;
-    try {
-      const result = await conn.oracleConnection.execute(
-        `SELECT * FROM (
-           SELECT
-             sql_text as fingerprint,
-             executions as calls,
-             ROUND(elapsed_time / NULLIF(executions, 0) / 1000, 2) as avg_time_ms,
-             ROUND(elapsed_time / 1000, 2) as total_time_ms,
-             buffer_gets as rows_examined
-           FROM V$SQLAREA
-           WHERE executions > 0 AND sql_text IS NOT NULL
-           ORDER BY elapsed_time DESC
-         ) WHERE ROWNUM <= :limit`,
-        [limit]
-      );
-      return (result.rows || []).map((r: any) => ({
-        fingerprint: (r[0] || '').substring(0, 200),
-        calls: r[1] || 0,
-        avg_time_ms: r[2] || 0,
-        max_time_ms: 0,
-        total_time_ms: r[3] || 0,
-        rows_examined: r[4] || 0,
-      }));
-    } catch (error) {
-      console.error(`获取 Oracle QAN 失败：${conn.id}`, error);
-      return [];
-    }
+    const result = await conn.oracleConnection.execute(
+      `SELECT * FROM (
+         SELECT
+           sql_text as fingerprint,
+           executions as calls,
+           ROUND(elapsed_time / NULLIF(executions, 0) / 1000, 2) as avg_time_ms,
+           ROUND(elapsed_time / 1000, 2) as total_time_ms,
+           buffer_gets as rows_examined
+         FROM V$SQLAREA
+         WHERE executions > 0 AND sql_text IS NOT NULL
+         ORDER BY elapsed_time DESC
+       ) WHERE ROWNUM <= :limit`,
+      [limit]
+    );
+    if (!Array.isArray(result.rows)) throw new Error('QAN_ROWS_MISSING');
+    return result.rows.map((r: any) => ({
+      fingerprint: (r[0] || '').substring(0, 200),
+      calls: r[1] || 0,
+      avg_time_ms: r[2] || 0,
+      max_time_ms: 0,
+      total_time_ms: r[3] || 0,
+      rows_examined: r[4] || 0,
+    }));
   }
 
   /**
@@ -1619,33 +1634,29 @@ class DatabaseService {
    */
   private async getDamengQueryAnalytics(conn: DatabaseConnection, limit: number): Promise<any[] | null> {
     if (!conn.dmConnection) return null;
-    try {
-      const result = await conn.dmConnection.execute(`
-        SELECT
-          TOP_SQL_TEXT as fingerprint,
-          COUNT(*) as calls,
-          ROUND(AVG(TIME_USED) / 1000, 2) as avg_time_ms,
-          ROUND(MAX(TIME_USED) / 1000, 2) as max_time_ms,
-          ROUND(SUM(TIME_USED) / 1000, 2) as total_time_ms,
-          0 as rows_examined
-        FROM V$SQL_HISTORY
-        WHERE TIME_USED > 0 AND TOP_SQL_TEXT IS NOT NULL
-        GROUP BY TOP_SQL_TEXT
-        ORDER BY SUM(TIME_USED) DESC
-        FETCH FIRST :limit ROWS ONLY
-      `, { limit });
-      return (result.rows || []).map((r: any) => ({
-        fingerprint: (r[0] || '').substring(0, 200),
-        calls: r[1] || 0,
-        avg_time_ms: r[2] || 0,
-        max_time_ms: r[3] || 0,
-        total_time_ms: r[4] || 0,
-        rows_examined: r[5] || 0,
-      }));
-    } catch (error) {
-      console.error(`获取达梦 QAN 失败：${conn.id}`, error);
-      return [];
-    }
+    const result = await conn.dmConnection.execute(`
+      SELECT
+        TOP_SQL_TEXT as fingerprint,
+        COUNT(*) as calls,
+        ROUND(AVG(TIME_USED) / 1000, 2) as avg_time_ms,
+        ROUND(MAX(TIME_USED) / 1000, 2) as max_time_ms,
+        ROUND(SUM(TIME_USED) / 1000, 2) as total_time_ms,
+        0 as rows_examined
+      FROM V$SQL_HISTORY
+      WHERE TIME_USED > 0 AND TOP_SQL_TEXT IS NOT NULL
+      GROUP BY TOP_SQL_TEXT
+      ORDER BY SUM(TIME_USED) DESC
+      FETCH FIRST :limit ROWS ONLY
+    `, { limit });
+    if (!Array.isArray(result.rows)) throw new Error('QAN_ROWS_MISSING');
+    return result.rows.map((r: any) => ({
+      fingerprint: (r[0] || '').substring(0, 200),
+      calls: r[1] || 0,
+      avg_time_ms: r[2] || 0,
+      max_time_ms: r[3] || 0,
+      total_time_ms: r[4] || 0,
+      rows_examined: r[5] || 0,
+    }));
   }
 
   /**
@@ -2486,7 +2497,7 @@ class DatabaseService {
   /**
    * 查询性能分析（QAN）— 按指纹聚合的 TOP N 查询
    */
-  async getQueryAnalytics(id: number, limit: number = 20): Promise<Array<{
+  async getQueryAnalytics(id: number, limit: number = 20, onReadError?: (issue: QueryReadIssue) => void): Promise<Array<{
     fingerprint: string;
     sql_text?: string | null;
     calls: number;
@@ -2547,13 +2558,17 @@ class DatabaseService {
           // pg_stat_statements contains normalized SQL with unbound $n parameters.
           return result.rows.map(r => ({ ...r, fingerprint: r.fingerprint || '', sql_text: null }));
         } else if (conn.db_type === 'oracle' && conn.oracleConnection) {
-          return this.getOracleQueryAnalytics(conn, limit);
+          return await this.getOracleQueryAnalytics(conn, limit);
         } else if (conn.db_type === 'dameng' && conn.dmConnection) {
-          return this.getDamengQueryAnalytics(conn, limit);
+          return await this.getDamengQueryAnalytics(conn, limit);
         }
         return null;
       } catch (error) {
-        console.error(`获取 QAN 数据失败：${id}`, error);
+        const issue = classifyQanReadError(error);
+        console.error(`获取 QAN 数据失败：${id}`, issue);
+        if (conn.db_type === 'oracle' || conn.db_type === 'dameng') {
+          onReadError?.(issue);
+        }
         return null;
       }
     }, 'getQueryAnalytics');

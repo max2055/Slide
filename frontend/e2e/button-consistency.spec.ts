@@ -1,6 +1,8 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page, type TestInfo } from '@playwright/test';
 
-test('shared controls: document/shadow parity, appearance, density, focus and busy states', async ({ page }, testInfo) => {
+test.use({ viewport: { width: 1440, height: 900 }, colorScheme: 'light' });
+
+test.beforeEach(async ({ page }) => {
   await page.route('**/button-gallery', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head></head><body></body></html>' }));
   await page.goto('/button-gallery');
   await page.evaluate(async () => {
@@ -16,34 +18,49 @@ test('shared controls: document/shadow parity, appearance, density, focus and bu
     document.querySelector('#shadow')!.attachShadow({ mode: 'open' }).innerHTML = `<style>${sharedBtnStyles.cssText}.samples{display:flex;align-items:center;gap:8px;flex-wrap:wrap}</style><div class="samples">${markup}</div>`;
     (document.querySelector('#select') as any).options = [{ value: 20, label: '20 条' }];
   });
-  const metrics: unknown[] = [];
-  for (const width of [1440, 390]) for (const mode of ['light', 'dark']) for (const density of ['compact', 'standard', 'comfortable']) {
-    await page.setViewportSize({ width, height: 900 });
-    await page.evaluate(async ({ mode, density }) => {
-      document.documentElement.dataset.themeMode = mode;
-      const { applyDensity } = await import('/src/app/ui/density.ts'); applyDensity(density as any);
-    }, { mode, density });
-    const styles = await page.evaluate(() => {
-      const read = (root: ParentNode) => [...root.querySelectorAll('button')].map(el => {
-        const s = getComputedStyle(el), icon = getComputedStyle(el, '::before');
-        return { height: el.getBoundingClientRect().height, font: s.fontSize, padding: s.padding, radius: s.borderRadius, color: s.color, bg: s.backgroundColor, border: s.borderColor, opacity: s.opacity, icon: icon.maskImage, iconSize: icon.width };
-      });
-      return { light: read(document.querySelector('#light')!), shadow: read(document.querySelector('#shadow')!.shadowRoot!) };
+});
+
+async function checkControlStyles(page: Page, testInfo: TestInfo, width: number, mode: string, density: string) {
+  await page.setViewportSize({ width, height: 900 });
+  await page.evaluate(async ({ mode, density }) => {
+    document.documentElement.dataset.themeMode = mode;
+    const { applyDensity } = await import('/src/app/ui/density.ts'); applyDensity(density as any);
+  }, { mode, density });
+  const styles = await page.evaluate(() => {
+    const read = (root: ParentNode) => [...root.querySelectorAll('button')].map(el => {
+      const s = getComputedStyle(el), icon = getComputedStyle(el, '::before');
+      return { height: el.getBoundingClientRect().height, font: s.fontSize, padding: s.padding, radius: s.borderRadius, color: s.color, bg: s.backgroundColor, border: s.borderColor, opacity: s.opacity, icon: icon.maskImage, iconSize: icon.width };
     });
-    expect(styles.light).toEqual(styles.shadow);
-    expect(styles.light[1].icon).toContain('data:image/svg+xml');
-    expect(styles.light[1].iconSize).toBe('16px');
-    expect(styles.light[1].bg).toBe('rgba(0, 0, 0, 0)');
-    expect(styles.light[1].border).toBe('rgba(0, 0, 0, 0)');
-    expect(styles.light[0].height).toBe(styles.light[1].height);
-    expect(styles.light[1].height).toBe(styles.light[2].height);
-    expect(styles.light[3].height).toBeLessThanOrEqual(styles.light[1].height);
-    expect(styles.light[6].opacity).toBe('0.45');
-    if (width === 390) expect(styles.light.every(s => s.height >= 44)).toBe(true);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    metrics.push({ width, mode, density, ...styles });
-    await page.screenshot({ path: testInfo.outputPath(`controls-${width}-${mode}-${density}.png`), fullPage: true, animations: 'disabled' });
+    return { light: read(document.querySelector('#light')!), shadow: read(document.querySelector('#shadow')!.shadowRoot!) };
+  });
+  expect(styles.light).toEqual(styles.shadow);
+  expect(styles.light[1].icon).toContain('data:image/svg+xml');
+  expect(styles.light[1].iconSize).toBe('16px');
+  expect(styles.light[1].bg).toBe('rgba(0, 0, 0, 0)');
+  expect(styles.light[1].border).toBe('rgba(0, 0, 0, 0)');
+  expect(styles.light[0].height).toBe(styles.light[1].height);
+  expect(styles.light[1].height).toBe(styles.light[2].height);
+  expect(styles.light[3].height).toBeLessThanOrEqual(styles.light[1].height);
+  expect(styles.light[6].opacity).toBe('0.45');
+  if (width === 390) expect(styles.light.every(s => s.height >= 44)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await testInfo.attach('computed-control-metrics.json', { body: JSON.stringify({ width, mode, density, ...styles }, null, 2), contentType: 'application/json' });
+  await page.screenshot({ path: testInfo.outputPath(`controls-${width}-${mode}-${density}.png`), fullPage: true, animations: 'disabled' });
+}
+
+for (const width of [1440, 390]) {
+  for (const mode of ['light', 'dark']) {
+    for (const density of ['compact', 'standard', 'comfortable']) {
+      const desktopDefault = width === 1440 && mode === 'light' && density === 'standard';
+      const tag = desktopDefault ? [] : ['@visual-compat'];
+      test(`document and Shadow DOM buttons at ${width}px, ${mode}, ${density}`, { tag }, async ({ page }, testInfo) => {
+        await checkControlStyles(page, testInfo, width, mode, density);
+      });
+    }
   }
+}
+
+test('custom palette and border radius reach both DOM roots', { tag: '@visual-compat' }, async ({ page }) => {
   // A palette override must reach both DOM types, and hover must preserve primary text color.
   await page.evaluate(async () => {
     const { applyButtonPalette } = await import('/src/app/ui/btn-palette.ts');
@@ -66,14 +83,24 @@ test('shared controls: document/shadow parity, appearance, density, focus and bu
     const primary = root.locator('.btn-primary'); await primary.hover();
     await expect(primary).toHaveCSS('color', 'rgb(255, 255, 255)');
   }
-  // Native keyboard activation and disabled behavior remain intact for a text action.
+});
+
+test('desktop refresh supports keyboard activation, focus and busy feedback', async ({ page }) => {
+  for (const root of [page.locator('#light'), page.locator('#shadow')]) {
+    const refresh = root.locator('.btn-refresh').first();
+    await refresh.focus();
+    await expect(refresh).toBeFocused();
+    expect(await refresh.evaluate(el => getComputedStyle(el).outlineStyle)).toBe('solid');
+  }
   const refresh = page.locator('#light .btn-refresh').first();
   await refresh.evaluate(el => { el.addEventListener('click', () => el.setAttribute('data-activated', 'true')); });
   await refresh.focus(); await page.keyboard.press('Enter');
   await expect(refresh).toHaveAttribute('data-activated', 'true');
   await expect(page.locator('#light [aria-busy]')).toBeDisabled();
   expect(await page.locator('#shadow [aria-busy]').evaluate(el => getComputedStyle(el, '::before').animationName)).toBe('button-refresh-spin');
+});
+
+test('busy feedback respects forced colors and reduced motion', { tag: '@visual-compat' }, async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce', forcedColors: 'active' });
   expect(await page.locator('#shadow [aria-busy]').evaluate(el => getComputedStyle(el, '::before').animationName)).toBe('none');
-  await testInfo.attach('computed-control-metrics.json', { body: JSON.stringify(metrics, null, 2), contentType: 'application/json' });
 });

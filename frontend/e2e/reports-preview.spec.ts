@@ -174,7 +174,14 @@ test('MAX-718：键盘可读到长报表末尾，关闭后回到历史原位', a
   await expect(frame).toBeFocused();
   await expect(frame).toHaveCSS('outline-style', 'solid');
   await page.keyboard.press('PageDown');
-  await expect.poll(scrollTop).toBeGreaterThan(0);
+  // Let Chromium finish the PageDown scroll before sending the next key.
+  let previousTop = 0;
+  await expect.poll(async () => {
+    const top = await scrollTop();
+    const settled = top > 0 && top === previousTop;
+    previousTop = top;
+    return settled;
+  }).toBe(true);
   await page.keyboard.press('End');
   await expect(end).toBeInViewport();
   await expect.poll(() => documentBody.evaluate(body => {

@@ -1,7 +1,8 @@
 import { expect, test } from '@playwright/test';
 
 for (const width of [390, 1280]) for (const canBackup of [true, false]) {
-  test(`Chinese device detail and persistent backup settings at ${width}px (${canBackup ? 'backup permission' : 'read only'})`, async ({ page }, testInfo) => {
+  const tag = width === 390 ? ['@visual-compat'] : [];
+  test(`Chinese device detail and persistent backup settings at ${width}px (${canBackup ? 'backup permission' : 'read only'})`, { tag }, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 900 });
     // This fixture mounts the detail directly, bypassing the app's permission bootstrap.
     await page.addInitScript(canBackup => {

@@ -66,7 +66,8 @@ const row = (name: string, sql_text: string | null = `SELECT '${name}'`) => ({ f
 test('real JWT, live permissions, production QAN/EXPLAIN handlers and MySQL sample', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const view = await open(page);
-  const target = view.locator('tbody tr:has(.fingerprint[title*="max537_sample"])'); await expect(target).toHaveCount(1);
+  const target = view.locator(`tbody tr:has(.fingerprint[title*="${schema}"][title*="CROSS JOIN"])`);
+  await expect(target).toHaveCount(1);
   const explain = page.waitForResponse(r => r.url().includes('/explain?'));
   await target.focus(); await page.keyboard.press('Enter'); const res = await explain;
   expect(new URL(res.url()).searchParams.get('sql')).toBe(sample); expect(res.status()).toBe(200);
@@ -129,8 +130,8 @@ test('old completion cannot clear current loading or restore a plan after switch
     const old = page.waitForResponse(r => decodeURIComponent(r.url()).includes("SELECT 'A'")); gates[0].release(); await old;
     await expect(view).toContainText('加载执行计划'); await expect(view).not.toContainText('OBSOLETE');
     await view.evaluate((el: any) => { el.instanceId = 99538; });
-    await expect(view).toContainText('点击左侧查询查看执行计划');
+    await expect(view).toContainText('选择左侧查询查看执行计划');
     const previousInstance = page.waitForResponse(r => r.url().includes('/explain?')); gates[1].release(); await previousInstance;
-    await expect(view).toContainText('点击左侧查询查看执行计划'); await expect(view).not.toContainText('OBSOLETE');
+    await expect(view).toContainText('选择左侧查询查看执行计划'); await expect(view).not.toContainText('OBSOLETE');
   } finally { gates.forEach(g => g.release()); }
 });

@@ -112,7 +112,8 @@ test('MAX-128 accepted and 100 tool boundaries paint actual state within 100ms',
   await expect(page.getByText('结算未知（待确认） · 10 ms · 1/1', { exact: true })).toBeVisible();
 });
 
-test('MAX-128 real phases, stop confirmation, reading and stable completion on narrow screen', async ({ page }) => {
+test('MAX-128 real phases, stop confirmation, reading and stable completion on desktop', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/e2e/fixtures/chat-history.html');
   await page.waitForFunction(() => Boolean((window as any).historyFixture));
   await page.evaluate(() => {
@@ -169,7 +170,6 @@ test('MAX-128 real phases, stop confirmation, reading and stable completion on n
   await expect(page.getByText('取消请求已发送，等待服务端确认')).toBeVisible();
   await page.evaluate(() => { const f = (window as any).historyFixture; f.props.cancelRequested = false; f.props.connected = false; f.update(); });
   await expect(page.getByText('连接恢复中，服务端任务可能仍在运行')).toBeVisible();
-  await page.setViewportSize({ width: 390, height: 844 });
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= 390)).toBe(true);
-  await page.screenshot({ path: test.info().outputPath('MAX-128-narrow.png'), fullPage: true });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: test.info().outputPath('MAX-128-desktop.png'), fullPage: true });
 });

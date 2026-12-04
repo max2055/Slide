@@ -56,7 +56,8 @@ for (const [name, modelId] of [['deepseek', 'deepseek-flash'], ['stepfun', 'step
   });
 }
 
-for (const width of [390, 1280]) test(`loads models, applies parameters and saves the selected model at ${width}px`, async ({ page }, testInfo) => {
+for (const width of [390, 1280]) test(`loads models, applies parameters and saves the selected model at ${width}px`,
+  { tag: width === 390 ? ['@visual-compat'] : [] }, async ({ page }, testInfo) => {
   await page.setViewportSize({ width, height: 900 });
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -114,7 +115,8 @@ for (const width of [390, 1280]) test(`loads models, applies parameters and save
   expect(errors).toEqual([]);
 });
 
-for (const width of [390, 1280]) test(`scene assignments persist and report invalid bindings at ${width}px`, async ({ page }, testInfo) => {
+for (const width of [390, 1280]) test(`scene assignments persist and report invalid bindings at ${width}px`,
+  { tag: width === 390 ? ['@visual-compat'] : [] }, async ({ page }, testInfo) => {
   await page.setViewportSize({ width, height: 900 });
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));

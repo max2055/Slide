@@ -4,8 +4,8 @@ import { pathToFileURL } from 'node:url';
 
 export const selections = ['api', 'browser', 'integration', 'recovery', 'sandbox', 'rollout', 'artifact', 'code'];
 
-// Markdown and planning notes cannot change runtime behaviour. Contract JSON under
-// docs/ is not documentation for this purpose: it is generated API/metrics output.
+// Keep nested documentation paths explicit: Markdown can also be runtime input.
+const governanceDocs = new Set(['frontend/AGENTS.md', 'scripts/ci/README.md']);
 const docOnly = /^(?:docs\/.*\.mdx?$|(?:README|AGENTS|CLAUDE)\.md$|LICENSE$|\.planning\/)/i;
 // Shared boundaries: any change here keeps the complete candidate.
 const crossCutting = /(?:security|authorization|permission|credential|sandbox|approval|auth\/|adapter\/|websocket|(?:^|\/)ws\/|investigations\/|migrations\/|(?:^|\/)sql\/|contracts\/|db-connection|worker-startup|lifecycle\/)/i;
@@ -24,7 +24,7 @@ export function planChecks(eventName, paths = []) {
   const full = () => Object.assign(plan, Object.fromEntries(selections.map(key => [key, true])));
   if (eventName !== 'pull_request' || paths.length === 0) return full();
   for (const path of paths) {
-    if (docOnly.test(path)) continue;
+    if (docOnly.test(path) || governanceDocs.has(path)) continue;
     // Unknown or cross-cutting paths never shrink the candidate.
     if (crossCutting.test(path)) return full();
     if (/^frontend\/(?:src|e2e|public)\//.test(path)) {
