@@ -9,7 +9,7 @@ const sourceFailure = {
   'read-failed': { status: 502, error: 'SOURCE_READ_FAILED' },
 } as const;
 
-function queryFailure(reply: FastifyReply, issue: QueryReadIssue, connectionMessage: string) {
+export function queryFailure(reply: FastifyReply, issue: QueryReadIssue, connectionMessage: string) {
   if (issue === 'not-connected') return reply.code(404).send({ error: connectionMessage });
   const { status, error } = sourceFailure[issue];
   return reply.code(status).send({ error });

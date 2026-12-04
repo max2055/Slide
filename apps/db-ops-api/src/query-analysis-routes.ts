@@ -1,8 +1,9 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import { requirePermission } from './auth/require-permission.js';
 import { requireInstanceAccess } from './auth/require-instance-access.js';
-import { databaseService } from './database-service.js';
+import { databaseService, type QueryReadIssue } from './database-service.js';
 import { instanceDatabaseService } from './instance-database-service.js';
+import { queryFailure } from './instance-query-routes.js';
 import { classifySql } from './sql-validator.js';
 import { sensitiveOperationRateLimitConfig } from './security/http-security.js';
 
@@ -14,13 +15,14 @@ export async function registerQueryAnalysisRoutes(fastify: FastifyInstance, veri
       const { id } = request.params as any;
       const query = request.query as any;
       const limit = Math.min(parseInt(query.limit || '20') || 20, 100);
-      const data = await databaseService.getQueryAnalytics(Number(id), limit);
-      if (!data) {
-        return reply.code(404).send({ error: '无法获取 QAN 数据，实例可能未连接或数据库不支持' });
+      let issue: QueryReadIssue = 'not-connected';
+      const data = await databaseService.getQueryAnalytics(Number(id), limit, value => { issue = value; });
+      if (data === null) {
+        return queryFailure(reply, issue, '无法获取 QAN 数据，实例可能未连接或数据库不支持');
       }
       return reply.send(data);
-    } catch (error: any) {
-      reply.code(500).send({ error: '获取 QAN 数据失败：' + error.message });
+    } catch {
+      return queryFailure(reply, 'read-failed', '');
     }
   });
 
