@@ -67,7 +67,7 @@ export function requiredJobs(plan) {
 export function validateResults(plan, needs, includeRelease = true) {
   if (needs?.plan?.result !== 'success') throw new Error('CI planning did not succeed');
   const jobs = requiredJobs(plan);
-  if (includeRelease) jobs['release-artifact'] = true;
+  if (includeRelease) jobs['release-artifact'] = plan.artifact;
   const failures = [];
   for (const [name, selected] of Object.entries(jobs)) {
     const expected = selected ? 'success' : 'skipped';
