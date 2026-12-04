@@ -528,10 +528,10 @@ jobs:
         if: matrix.group == 'scenarios-authority'
         run: bash scripts/qualification/run-investigation-bridges.sh
       - name: Instance removal, connection release and retry in isolated MySQL
-        if: matrix.group == 'scenarios-authority'
+        if: matrix.group == 'scenarios-authority' && needs.plan.outputs.api != 'true'
         run: bash scripts/qualification/run-instance-removal.sh
       - name: Analysis dispatch crashes, unknown billing windows and revoked authority
-        if: matrix.group == 'scenarios-delivery'
+        if: matrix.group == 'scenarios-delivery' && needs.plan.outputs.api != 'true'
         run: bash scripts/qualification/run-analysis-recovery.sh
       - name: Metrics retention through production workflow assembly and isolated MySQL
         if: matrix.group == 'scenarios-delivery'
@@ -540,7 +540,7 @@ jobs:
         if: matrix.group == 'scenarios-delivery'
         run: bash scripts/qualification/run-v23-source.sh
       - name: Event lifecycle transactions, conflict and manual confirmation in isolated MySQL
-        if: matrix.group == 'scenarios-delivery'
+        if: matrix.group == 'scenarios-delivery' && needs.plan.outputs.api != 'true'
         run: bash scripts/qualification/run-alert-event-transitions.sh
 
   # These modes each provision a disposable MySQL server and consume no artifacts
