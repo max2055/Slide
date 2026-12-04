@@ -9,7 +9,10 @@ const provider = { id: 1, name: 'primary', display_name: 'Primary', enabled: tru
   default_model: 'base', models_supported: [{ id: 'fast' }, { id: 'reasoning' }], supports_function_call: true,
   supports_vision: false, context_window: 8192, deployment_type: 'api', api_format: 'openai-completions' } as any;
 const binding = { scene: 'sql_analysis' as const, provider_id: 1, model: 'fast' };
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 describe('scene routing', () => {
   it('checks selected model capabilities, including explicit tool rejection', () => {
@@ -46,25 +49,48 @@ describe('scene routing', () => {
   it('does not treat configuration read failure as no binding', async () => {
     await expect(resolveSceneModel({ getAllProviders: async () => [provider], getSceneBindings: async () => { throw new Error('offline'); } }, 'chat')).rejects.toThrow('offline');
   });
-  it('shares resolution between tracked/streaming service and Agent and observes edits immediately', async () => {
-    vi.spyOn(llmDatabaseService, 'getAllProviders').mockResolvedValue([provider]);
+  it('shares resolution between tracked/streaming service and Agent and observes binding edits and removal', async () => {
+    const boundProvider = { ...provider, is_default: false, api_base_url: 'https://scene.invalid/v1' };
+    const defaultProvider = { ...provider, id: 2, name: 'global', default_model: 'global-model', api_base_url: 'https://default.invalid/v1' };
+    vi.spyOn(llmDatabaseService, 'getAllProviders').mockResolvedValue([boundProvider, defaultProvider]);
     const bindings = vi.spyOn(llmDatabaseService, 'getSceneBindings').mockResolvedValue([binding]);
     vi.spyOn(llmDatabaseService, 'getProviderApiKey').mockResolvedValue('test-key');
-    const call = vi.spyOn(llmService as any, 'callLLM').mockResolvedValue({ success: true, content: 'ok', model: 'fast' });
-    const stream = vi.spyOn(llmService as any, 'callOpenAIStream').mockResolvedValue('ok');
-    await llmService.chatWithTracking([], { purpose: 'sql_analysis' });
-    expect(call.mock.calls[0][2]).toMatchObject({ model: 'fast' });
-    const streamed = await llmService.chatWithStreaming([], { purpose: 'sql_analysis', onChunk: vi.fn() });
-    expect(stream.mock.calls[0][2]).toMatchObject({ model: 'fast' });
-    expect(streamed.model).toBe('fast');
-    expect((await createConfiguredAgentProvider(llmDatabaseService, 'sql_analysis')).getDefaultModel()).toBe('fast');
+    const request = vi.fn(async (_url: string, init?: RequestInit) => {
+      const { model, stream } = JSON.parse(String(init?.body));
+      if (stream) {
+        return new Response('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n', {
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return Response.json({ model, choices: [{ message: { content: 'ok' } }] });
+    });
+    vi.stubGlobal('fetch', request);
+
+    const purpose = 'sql_analysis';
+    const onChunk = vi.fn();
+    expect(await llmService.chatWithTracking([], { purpose })).toMatchObject({ success: true, provider: 'primary', model: 'fast' });
+    expect(await llmService.chatWithStreaming([], { purpose, onChunk })).toMatchObject({ success: true, provider: 'primary', model: 'fast' });
+    expect(onChunk).toHaveBeenCalledWith('ok');
+    expect((await createConfiguredAgentProvider(llmDatabaseService, purpose)).getDefaultModel()).toBe('fast');
+
     bindings.mockResolvedValue([{ ...binding, model: 'reasoning' }]);
-    expect((await createConfiguredAgentProvider(llmDatabaseService, 'sql_analysis')).getDefaultModel()).toBe('reasoning');
+    expect(await llmService.chatWithTracking([], { purpose })).toMatchObject({ success: true, provider: 'primary', model: 'reasoning' });
+    expect((await createConfiguredAgentProvider(llmDatabaseService, purpose)).getDefaultModel()).toBe('reasoning');
+
+    bindings.mockResolvedValue([]);
+    expect(await llmService.chatWithTracking([], { purpose })).toMatchObject({ success: true, provider: 'global', model: 'global-model' });
+    expect((await createConfiguredAgentProvider(llmDatabaseService, purpose)).getDefaultModel()).toBe('global-model');
+
     bindings.mockResolvedValue([{ ...binding, provider_id: 999 }]);
-    expect(await llmService.chatWithTracking([], { purpose: 'sql_analysis' })).toMatchObject({ success: false, error: expect.stringContaining('已删除') });
-    const invalid = await createConfiguredAgentProvider(llmDatabaseService, 'sql_analysis');
+    expect(await llmService.chatWithTracking([], { purpose })).toMatchObject({ success: false, error: expect.stringContaining('已删除') });
+    const invalid = await createConfiguredAgentProvider(llmDatabaseService, purpose);
     await expect(invalid.chat([], [])).rejects.toThrow('已删除');
-    expect(call).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls.map(([url, init]) => [url, JSON.parse(String(init?.body)).model])).toEqual([
+      ['https://scene.invalid/v1/chat/completions', 'fast'],
+      ['https://scene.invalid/v1/chat/completions', 'fast'],
+      ['https://scene.invalid/v1/chat/completions', 'reasoning'],
+      ['https://default.invalid/v1/chat/completions', 'global-model'],
+    ]);
   });
   it('persists only references, supports clearing, and propagates read failures', async () => {
     const execute = vi.fn().mockResolvedValue([[binding]]);
