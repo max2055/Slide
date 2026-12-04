@@ -45,25 +45,16 @@ class MetricDatabaseService {
   }
 
   /**
-   * 获取所有指标定义
+   * 获取所有指标定义。查询失败时抛出异常，空数组表示查询成功但无记录。
    */
-  async getAllMetrics(strict = false): Promise<MetricDefinitionRow[]> {
+  async getAllMetrics(): Promise<MetricDefinitionRow[]> {
     const pool = this.getPool();
-    if (!pool) {
-      if (strict) throw new Error('METRIC_STORE_UNAVAILABLE');
-      return [];
-    }
+    if (!pool) throw new Error('METRIC_STORE_UNAVAILABLE');
 
-    try {
-      const [rows] = await pool.execute(
-        'SELECT * FROM metric_definitions ORDER BY id'
-      ) as any;
-      return rows as MetricDefinitionRow[];
-    } catch (error) {
-      if (strict) throw error;
-      console.error('获取指标定义列表失败:', error);
-      return [];
-    }
+    const [rows] = await pool.execute<(mysql.RowDataPacket & MetricDefinitionRow)[]>(
+      'SELECT * FROM metric_definitions ORDER BY id',
+    );
+    return rows;
   }
 
   /**

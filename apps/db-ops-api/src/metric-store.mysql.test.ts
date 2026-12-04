@@ -25,7 +25,6 @@ describe.skipIf(process.env.METRIC_STORE_MYSQL !== 'true')('#333/#334 metric sto
   const registry = new MetricRegistry();
   const secret = randomBytes(32).toString('hex');
   let token: string;
-  const refreshSchedule = vi.fn();
   const put = (id: string, body: unknown, auth: string | null = token) => fetch(`${base}/api/metrics/registry/${id}`, {
     method: 'PUT', headers: { 'content-type': 'application/json', ...(auth ? { authorization: `Bearer ${auth}` } : {}) }, body: JSON.stringify(body),
   });
@@ -55,14 +54,14 @@ describe.skipIf(process.env.METRIC_STORE_MYSQL !== 'true')('#333/#334 metric sto
     await pool.execute("INSERT INTO user_roles(user_id,role_id) SELECT ?,id FROM roles WHERE name='dba'", [user.insertId]);
     token = jwt.sign({ userId: user.insertId, sessionVersion: 1 }, secret);
     const verifyToken = createVerifyToken(secret, new ActorContextService(() => ({ execute: (sql, values) => pool.execute(sql, values as any) })));
-    // Execute the actual server.ts route and target parser, without starting unrelated workers.
+    // Register the production metric registry routes without starting unrelated workers.
     const source = readFileSync(resolve(import.meta.dirname, '../server.ts'), 'utf8');
-    const parser = source.slice(source.indexOf('  const metricTargetType ='), source.indexOf("  fastify.get('/api/metrics/registry'"));
-    const start = source.indexOf("  fastify.put('/api/metrics/registry/:id'");
-    const route = source.slice(start, source.indexOf("  fastify.delete('/api/metrics/registry/:id'", start));
-    const compiled = ts.transpileModule(parser + route, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
-    new Function('fastify', 'verifyToken', 'requirePermission', 'metricDatabaseService', 'metricRegistry', 'monitorCollector', compiled)(
-      app, verifyToken, requirePermission, metricDatabaseService, registry, { refreshSchedule },
+    const start = source.indexOf('  const metricTargetType =');
+    const end = source.indexOf("  fastify.post('/api/metrics/generate-sql'", start);
+    const routes = source.slice(start, end);
+    const compiled = ts.transpileModule(routes, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
+    new Function('fastify', 'verifyToken', 'requirePermission', 'metricDatabaseService', 'metricRegistry', compiled)(
+      app, verifyToken, requirePermission, metricDatabaseService, registry,
     );
     base = await app.listen({ host: '127.0.0.1', port: 0 });
   }, 60000);
@@ -82,7 +81,6 @@ describe.skipIf(process.env.METRIC_STORE_MYSQL !== 'true')('#333/#334 metric sto
     expect(responses.map(response => response.status)).toEqual(Array(12).fill(404));
     await Promise.all(responses.map(response => response.arrayBuffer()));
     expect((await pool.query<any[]>("SELECT * FROM metric_definitions WHERE id='missing_id'"))[0]).toEqual([]);
-    expect(refreshSchedule).not.toHaveBeenCalled();
   });
 
   it('round-trips all predefined metadata after empty-store seeding and reload', async () => {
@@ -135,6 +133,37 @@ describe.skipIf(process.env.METRIC_STORE_MYSQL !== 'true')('#333/#334 metric sto
     const response = await put('cpu_usage', { name: 'x'.repeat(101), default_interval: 42 });
     expect(response.status).toBe(400); await response.arrayBuffer();
     expect(await metricDatabaseService.getMetricById('cpu_usage')).toEqual(before);
+  });
+
+  it('reads back a created, updated and deleted metric immediately over HTTP', async () => {
+    const metric = {
+      id: 'custom_write_read', target_type: 'server', name: 'Custom test metric', unit: 'count',
+      db_types: [], aggregation: 'last', default_interval: 60,
+    };
+    const path = `${metric.id}?target_type=${metric.target_type}`;
+    const headers = { authorization: `Bearer ${token}` };
+    const created = await fetch(`${base}/api/metrics/registry`, {
+      method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(metric),
+    });
+    expect(created.status).toBe(201);
+    expect(await created.json()).toMatchObject({ success: true });
+    const afterCreate = await fetch(`${base}/api/metrics/registry/${path}`, { headers });
+    expect(afterCreate.status).toBe(200);
+    expect(await afterCreate.json()).toMatchObject(metric);
+
+    const updated = await put(path, { default_interval: 90, is_collected: false });
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({ success: true });
+    const afterUpdate = await fetch(`${base}/api/metrics/registry/${path}`, { headers });
+    expect(afterUpdate.status).toBe(200);
+    expect(await afterUpdate.json()).toMatchObject({ ...metric, default_interval: 90, is_collected: false });
+
+    const deleted = await fetch(`${base}/api/metrics/registry/${path}`, { method: 'DELETE', headers });
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toMatchObject({ success: true });
+    const afterDelete = await fetch(`${base}/api/metrics/registry/${path}`, { headers });
+    expect(afterDelete.status).toBe(404);
+    await afterDelete.arrayBuffer();
   });
 
   it('enforces real JWT authentication and live database permission revocation', async () => {

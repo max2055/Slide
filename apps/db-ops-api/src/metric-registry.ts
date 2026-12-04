@@ -50,12 +50,12 @@ export class MetricRegistry {
    */
   async initialize(): Promise<void> {
     try {
-      let rows = await metricDatabaseService.getAllMetrics(true);
+      let rows = await metricDatabaseService.getAllMetrics();
       console.log(`[MetricRegistry] initialize: DB returned ${rows.length} rows`);
       if (rows.length === 0) {
         console.log('[MetricRegistry] DB empty, seeding predefined metrics...');
         await this._seedPredefinedToDB();
-        rows = await metricDatabaseService.getAllMetrics(true);
+        rows = await metricDatabaseService.getAllMetrics();
         console.log(`[MetricRegistry] after seed: ${rows.length} rows`);
       }
       // Load DB rows into memory, then fill gaps with predefined defaults

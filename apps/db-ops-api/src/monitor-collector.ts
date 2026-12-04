@@ -18,48 +18,78 @@ async function enabled(id:number):Promise<boolean>{
     return binding.kind === 'template_pending' && binding.pending.plan.settings.enabled;
   } catch { return false; }
 }
+
+export interface SlowQueryCollectionResult {
+  succeeded: number;
+  failed: number;
+  unknownWrites: number;
+  emptySources: number;
+  unavailableSources: number;
+  enumerationFailed: boolean;
+}
+
 class MonitorCollector {
   start(_config?:unknown):void {}
   stop():void {}
   async stopInstance(id:number):Promise<void>{await instanceAccessLifecycle.drain(id);}
-  refreshSchedule():void {}
   getStatus(){return {running:false,heartbeatMs:10000,schedule:[],owner:'MetricScheduler'};}
-  async collectSlowQueriesNow() {
+  async collectSlowQueriesNow(): Promise<SlowQueryCollectionResult> {
+    const outcome = {
+      succeeded: 0, failed: 0, unknownWrites: 0, emptySources: 0, unavailableSources: 0, enumerationFailed: false,
+    };
+    assertWorkflowActive();
+    let instances: Awaited<ReturnType<typeof instanceDatabaseService.getAllInstances>>;
     try {
-      const instances = await instanceDatabaseService.getAllInstances();
-      if (instances.length === 0) return;
-      for (const instance of instances) {
-        try {
-          if (!await enabled(instance.id)) continue;
-          assertWorkflowActive();
-          const slowQueries = await databaseService.getSlowQueries(instance.id);
-          if (slowQueries && slowQueries.length > 0) {
-            for (const query of slowQueries) {
-              const sqlHash = crypto.createHash('md5').update(query.sql_text).digest('hex');
-              await instanceAccessLifecycle.assertAvailable(instance.id);
-              if (!await enabled(instance.id)) break;
-              assertWorkflowActive();
-              await metricsDatabaseService.recordSlowQuery({
-                instance_id: instance.id,
-                sql_text: query.sql_text,
-                sql_hash: sqlHash,
-                avg_time_ms: query.avg_time_ms,
-                max_time_ms: query.max_time_ms,
-                min_time_ms: query.min_time_ms ?? null,
-                execution_count: query.execution_count,
-                total_time_ms: query.total_time_ms ?? query.avg_time_ms * query.execution_count,
-              });
-            }
-            console.log(`📊 [${instance.name}] 采集 ${slowQueries.length} 条慢查询`);
-          }
-        } catch (error) {
-          assertWorkflowActive();
-          console.error(`采集实例 ${instance.name} 慢查询失败:`, error);
-        }
-      }
-    } catch (error) {
-      console.error('慢查询采集失败:', error);
+      instances = await instanceDatabaseService.getAllInstances();
+    } catch {
+      assertWorkflowActive();
+      outcome.enumerationFailed = true;
+      return outcome;
     }
+    assertWorkflowActive();
+
+    for (const instance of instances) {
+      try {
+        const collect = await enabled(instance.id);
+        assertWorkflowActive();
+        if (!collect) continue;
+        const slowQueries = await databaseService.getSlowQueries(instance.id);
+        assertWorkflowActive();
+        if (slowQueries === null) {
+          outcome.unavailableSources++;
+          continue;
+        }
+        if (slowQueries.length === 0) outcome.emptySources++;
+
+        for (const query of slowQueries) {
+          const write = await enabled(instance.id);
+          assertWorkflowActive();
+          if (!write) break;
+          const saved = await instanceAccessLifecycle.track(instance.id, async () => {
+            await instanceAccessLifecycle.assertAvailable(instance.id);
+            assertWorkflowActive();
+            return metricsDatabaseService.recordSlowQuery({
+              instance_id: instance.id,
+              sql_text: query.sql_text,
+              sql_hash: crypto.createHash('md5').update(query.sql_text).digest('hex'),
+              avg_time_ms: query.avg_time_ms,
+              max_time_ms: query.max_time_ms,
+              min_time_ms: query.min_time_ms ?? null,
+              execution_count: query.execution_count,
+              total_time_ms: query.total_time_ms ?? query.avg_time_ms * query.execution_count,
+            });
+          });
+          if (saved.success) outcome.succeeded++;
+          else if (saved.outcomeUnknown) outcome.unknownWrites++;
+          else outcome.failed++;
+          assertWorkflowActive();
+        }
+      } catch {
+        assertWorkflowActive();
+        outcome.unavailableSources++;
+      }
+    }
+    return outcome;
   }
 
   async collectCapacity() {

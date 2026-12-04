@@ -4816,7 +4816,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         return;
       }
       await metricRegistry.refreshFromDB();
-      monitorCollector.refreshSchedule();
       reply.code(201).send(result);
     } catch (error: any) {
       reply.code(500).send({ error: error.message });
@@ -4846,7 +4845,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         return;
       }
       await metricRegistry.refreshFromDB();
-      monitorCollector.refreshSchedule();
       reply.send(result);
     } catch (error: any) {
       reply.code(500).send({ error: error.message });
@@ -4879,7 +4877,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         return;
       }
       await metricRegistry.refreshFromDB();
-      monitorCollector.refreshSchedule();
       reply.send({ success: true });
     } catch (error: any) {
       reply.code(500).send({ error: error.message });
