@@ -49,8 +49,15 @@ Basic checks remain enabled even for documentation-only PRs.
 - Recovery scripts retain their separate process/container failure scenarios,
   split into five independent groups; they are not removed merely because some
   test files overlap the API suite.
+- The `scenarios-delivery` recovery group covers analysis dispatch recovery,
+  metric retention, source-job leases and alert-event transitions. Webhook
+  recovery has separate test fixtures.
 - Packaging still performs a build with its traceable build ID and the rollback
   drill. It runs for full candidates, including packaging/CI changes on PRs.
+
+Use `pnpm --filter slide-frontend test:browser` for ordinary desktop browser
+regressions. The historical `run-MAX-*.sh` browser wrappers are opt-in
+qualification entry points with their own fixtures.
 
 ## Failure propagation
 
