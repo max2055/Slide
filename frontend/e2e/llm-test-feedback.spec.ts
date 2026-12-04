@@ -7,13 +7,14 @@ test.beforeEach(async ({ page }) => {
 });
 
 for (const width of [1440, 390]) {
+  const tag = width === 1440 ? [] : ['@visual-compat'];
   for (const [name, result] of [
     ['success', { success: true, message: '连接成功' }],
     ['authentication', { success: false, error: '认证失败：HTTP 401，请检查 API Key。' }],
     ['balance', { success: false, error: '余额不足：HTTP 402，请充值后重试。' }],
     ['network', { success: false, error: '网络失败：ECONNRESET，请检查网络及 Base URL。' }],
   ] as const) {
-    test(`connection feedback stays below the button: ${name} at ${width}px`, async ({ page }, testInfo) => {
+    test(`connection feedback stays below the button: ${name} at ${width}px`, { tag }, async ({ page }, testInfo) => {
       await page.setViewportSize({ width, height: 900 });
       const errors: string[] = []; page.on('pageerror', e => errors.push(e.message));
       let finish!: () => void;

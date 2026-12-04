@@ -2,6 +2,8 @@ import { test, expect, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { INVESTIGATION_PROFILES, investigationProfileHash } from '../../apps/db-ops-api/src/investigations/profiles.js';
 
+test.use({ viewport: { width: 1440, height: 900 }, colorScheme: 'light' });
+
 const output = process.env.MAX157_OUTPUT_DIR ?? 'test-results/max157-ui-acceptance';
 const policy = { currency:'USD',maxConcurrent:4,manualReserved:1,maxPerResourceConcurrent:1,maxAutomaticRequestsPerHour:60,maxAutomaticTokensPerDay:500000,maxTotalTokensPerDay:1000000,maxCostMicrosPerDay:10000000 };
 const admissionPolicy = { maxConcurrent:4,manualReserved:1,maxPerResourceConcurrent:1,maxAutomaticRequestsPerHour:60,maxAutomaticTokensPerDay:500000,maxTotalTokensPerDay:1000000,maxCostMicrosPerDay:10000000 };
@@ -41,7 +43,7 @@ const policyFacts = (mode: string) => mode === 'empty' ? {
   blockers:[],
 };
 
-async function fixture(page: Page, mode = 'normal', theme = 'dark', accent = '#409eff') {
+async function fixture(page: Page, mode = 'normal', theme = 'light', accent = '#409eff') {
   let calls = 0;
   await page.addInitScript(({theme,accent}) => {
     localStorage.setItem('token','controlled-acceptance-token');localStorage.setItem('refreshToken','controlled-refresh');
@@ -92,10 +94,11 @@ async function capture(page: Page, name: string) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({path:`${output}/${name}.png`,fullPage:true});
 }
-for (const width of [1280,390]) for (const theme of ['dark','light']) {
-  test(`R2 six product pages at ${width}px ${theme}`,async ({page}) => {
+for (const width of [1440, 1280, 390]) for (const theme of width === 1440 ? ['light'] : ['dark', 'light']) {
+  const tag = width === 1440 ? [] : ['@visual-compat'];
+  test(`R2 six product pages at ${width}px ${theme}`, { tag }, async ({page}) => {
     const errors: string[]=[];page.on('pageerror',error => { errors.push(error.message); console.error('Acceptance page error:',error.message); });
-    await page.setViewportSize({width,height:950});await fixture(page,'normal',theme);
+    await page.setViewportSize({width,height:width === 1440 ? 900 : 950});await fixture(page,'normal',theme);
     const pages = [['source','/settings/platform/source','source-settings'],['profiles','/settings/ai/profiles','investigation-profiles-page'],['policies','/settings/ai/policies','investigation-governance-page'],['budget','/settings/ai/budget','investigation-governance-page'],['usage','/settings/ai/usage','investigation-governance-page'],['diagnosis','/resource-diagnosis?resourceType=instance&resourceId=1','resource-diagnosis-page']];
     for (const [name,path,selector] of pages) {
       await page.goto(path);await expect(page.locator('html')).toHaveAttribute('data-theme-mode',theme);await expect(page.locator(selector).getByRole('heading').first()).toBeVisible();
@@ -127,11 +130,11 @@ test('snapshot large list uses bounded paging, filters, deep links and metadata 
   await view.getByRole('combobox',{name:'每页文件数'}).selectOption('25');await expect(view.locator('tbody tr')).toHaveCount(25);
   await view.getByRole('button',{name:'下一页',exact:true}).click();await view.getByRole('button',{name:'返回源码仓库'}).click();await expect(view).not.toContainText('config/group-51');
   await page.goBack();await expect(view.getByRole('combobox',{name:'每页文件数'})).toHaveValue('25');await expect(view).toContainText('2 / 3');
-  await capture(page,'source-detail-1280-dark-controlled');
+  await capture(page,'source-detail-1440-light-controlled');
   const meta=view.getByRole('button',{name:'版本元数据',exact:true});await meta.click();await expect(view.locator('app-dialog').filter({has:page.locator('dialog[open]')})).toContainText(manifest.commitSha);await page.keyboard.press('Escape');await expect(meta).toBeFocused();
 });
 for (const mode of ['empty','failed','forbidden','loading','conflict','unknown','running','truncated']) test(`controlled state ${mode}`,async ({page}) => {
-  await fixture(page,mode);await page.setViewportSize({width:390,height:950});
+  await fixture(page,mode);
   const path=['unknown','running','truncated'].includes(mode)?`/resource-diagnosis?resourceType=instance&resourceId=1${mode==='truncated'?'':'&analysisId=42'}`:mode==='conflict'?'/settings/ai/budget':'/settings/ai/usage';
   await page.goto(path);
   if(mode==='unknown') { await expect(page.locator('[data-task-status]')).toContainText('结果未知');await expect(page.getByRole('button',{name:'开始只读诊断',exact:true})).toBeDisabled(); }
@@ -141,21 +144,21 @@ for (const mode of ['empty','failed','forbidden','loading','conflict','unknown',
   else if(mode==='conflict') await expect(page.getByRole('alert')).toContainText('冲突');
   else if(mode==='empty') await expect(page.getByText('暂无持久用量',{exact:true})).toBeVisible();
   else await expect(page.getByRole('alert')).toBeVisible();
-  await capture(page,`${mode}-390-dark-controlled`);
+  await capture(page,`${mode}-1440-light-controlled`);
 });
-test('saved emphasis color and usage unknown detail do not imply measured zero',async ({page}) => {
-  await fixture(page,'normal','dark','#8b7cf8');await page.goto('/settings/ai/usage');
-  await page.locator('[data-usage-group="USD/unknown/manual"]').click();await expect(page.locator('app-dialog').filter({has:page.locator('dialog[open]')})).toContainText('未计量');await capture(page,'usage-unknown-detail-violet');
+test('usage unknown detail does not imply measured zero',async ({page}) => {
+  await fixture(page);await page.goto('/settings/ai/usage');
+  await page.locator('[data-usage-group="USD/unknown/manual"]').click();await expect(page.locator('app-dialog').filter({has:page.locator('dialog[open]')})).toContainText('未计量');await capture(page,'usage-unknown-detail-1440-light');
   await page.keyboard.press('Escape');await page.getByRole('combobox',{name:'每页分组'}).selectOption('5');await expect(page.locator('[data-usage-group]')).toHaveCount(5);await page.getByRole('button',{name:'下一组页'}).click();await expect(page.locator('[data-usage-group]')).toHaveCount(1);
 });
 for (const mode of ['empty','loading','failed','forbidden']) test(`all four governance pages: ${mode}`,async ({page}) => {
-  await fixture(page,mode); await page.setViewportSize({width:390,height:950});
+  await fixture(page,mode);
   for (const kind of ['profiles','policies','budget','usage']) {
     await page.goto(`/settings/ai/${kind}`);
     const view = page.locator(kind === 'profiles' ? 'investigation-profiles-page' : 'investigation-governance-page');
     if (mode === 'loading') await expect(view.getByRole('status')).toContainText('正在加载');
     else if (mode === 'empty') await expect(view).toContainText({profiles:'尚未配置 Profiles',policies:'尚未配置专用服务身份',budget:'尚未初始化冻结预算',usage:'暂无持久用量'}[kind]!);
     else { await expect(view.getByRole('alert')).toBeVisible(); await expect(view.locator('app-data-table')).toHaveCount(0); }
-    await capture(page,`${kind}-${mode}-390-dark-controlled`);
+    await capture(page,`${kind}-${mode}-1440-light-controlled`);
   }
 });

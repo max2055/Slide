@@ -39,8 +39,10 @@ async function contrast(locator: Locator, pseudo: string | null = null) {
   }, pseudo);
 }
 
-async function fixture(page: Page, mode: string) {
-  await page.emulateMedia({ colorScheme: mode as 'light' | 'dark' });
+test.use({ viewport: { width: 1440, height: 900 } });
+
+async function fixture(page: Page, mode: 'light' | 'dark') {
+  await page.emulateMedia({ colorScheme: mode });
   await page.addInitScript(mode => {
     localStorage.setItem('token', 'fixture-token');
     localStorage.setItem('permissions', '["*"]');
@@ -63,14 +65,19 @@ async function fixture(page: Page, mode: string) {
   });
 }
 
-for (const mode of ['light', 'dark']) {
-  test(`navigation readability and states: ${mode}`, async ({ page }, testInfo) => {
-    await page.setViewportSize({ width: 1440, height: 1000 });
-    await fixture(page, mode);
-    await page.goto('/dashboard');
-    const nav = page.locator('.nav-item[href="/instances-db"]').first();
-    await expect(nav).toBeVisible();
-    await expect(page.locator('html')).toHaveAttribute('data-theme-mode', mode);
+async function openDashboard(page: Page, mode: 'light' | 'dark') {
+  await fixture(page, mode);
+  await page.goto('/dashboard');
+  const nav = page.locator('.nav-item[href="/instances-db"]').first();
+  await expect(nav).toBeVisible();
+  await expect(page.locator('html')).toHaveAttribute('data-theme-mode', mode);
+  return nav;
+}
+
+for (const mode of ['light', 'dark'] as const) {
+  const tag = mode === 'dark' ? ['@visual-compat'] : [];
+  test(`desktop navigation readability and states: ${mode}`, { tag }, async ({ page }, testInfo) => {
+    const nav = await openDashboard(page, mode);
     for (const state of ['default', 'hover', 'focus']) {
       if (state === 'hover') await nav.hover();
       if (state === 'focus') { await page.mouse.move(900, 0); await nav.focus(); }
@@ -82,10 +89,18 @@ for (const mode of ['light', 'dark']) {
     expect(await nav.evaluate(e => getComputedStyle(e).boxShadow)).not.toBe('none');
     await page.locator('.sidebar-nav').evaluate(e => { e.scrollTop = 0; });
     await page.screenshot({ path: testInfo.outputPath(`navigation-${mode}.png`), fullPage: true });
-    // Desktop icon rail and mobile drawer use the same actual shell controls.
     await page.locator('.sidebar .nav-collapse-toggle').click();
     await expect(page.locator('.sidebar')).toHaveClass(/sidebar--collapsed/);
     expect(await contrast(nav.locator('.nav-item__icon'))).toBeGreaterThanOrEqual(3);
+    await nav.press('Enter');
+    await expect(page).toHaveURL(/\/instances-db(?:\?|$)/);
+    await expect(page.locator('instances-page')).toBeVisible();
+  });
+
+  test(`390px keyboard navigation drawer: ${mode}`, { tag: '@visual-compat' }, async ({ page }, testInfo) => {
+    const nav = await openDashboard(page, mode);
+    await page.locator('.sidebar .nav-collapse-toggle').click();
+    await expect(page.locator('.sidebar')).toHaveClass(/sidebar--collapsed/);
     await page.setViewportSize({ width: 390, height: 844 });
     // Keyboard activation also checks the drawer remains accessible at narrow widths.
     await page.locator('.topbar-nav-toggle').focus();
@@ -95,7 +110,7 @@ for (const mode of ['light', 'dark']) {
     await page.screenshot({ path: testInfo.outputPath(`navigation-mobile-${mode}.png`), fullPage: true });
   });
 
-  test(`shared content contrast and live chart theme: ${mode}`, async ({ page }, testInfo) => {
+  test(`shared content contrast and live chart theme: ${mode}`, { tag }, async ({ page }, testInfo) => {
     // Component gallery contains explicitly labelled sample data and real production components/styles.
     await page.route('**/readability-fixture', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head></head><body></body></html>' }));
     await page.goto('/readability-fixture');
@@ -158,9 +173,14 @@ for (const mode of ['light', 'dark']) {
     const originalColor = await mutedColor();
     await expect.poll(axisColor).toBe(originalColor);
     await page.screenshot({ path: testInfo.outputPath(`components-${mode}.png`), fullPage: true });
-    await page.evaluate(mode => { document.documentElement.dataset.themeMode = mode === 'light' ? 'dark' : 'light'; }, mode);
-    const switchedColor = await mutedColor();
-    expect(switchedColor).not.toBe(originalColor);
-    await expect.poll(axisColor).toBe(switchedColor);
+    if (mode === 'dark') {
+      for (const nextMode of ['light', 'dark']) {
+        const previousColor = await mutedColor();
+        await page.evaluate(value => { document.documentElement.dataset.themeMode = value; }, nextMode);
+        const switchedColor = await mutedColor();
+        expect(switchedColor).not.toBe(previousColor);
+        await expect.poll(axisColor).toBe(switchedColor);
+      }
+    }
   });
 }

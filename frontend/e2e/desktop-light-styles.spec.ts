@@ -1,6 +1,8 @@
 import { expect, test, type Locator } from '@playwright/test';
 import { writeFile } from 'node:fs/promises';
 
+test.use({ viewport: { width: 1440, height: 900 }, colorScheme: 'light' });
+
 // Production shell/chat rendering; remote services return controlled sample data.
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
@@ -66,7 +68,7 @@ for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
   });
 }
 
-test('#636 preserves the existing narrow-screen auto minimum', async ({ page }) => {
+test('#636 preserves the existing 760px auto minimum', { tag: '@visual-compat' }, async ({ page }) => {
   await page.setViewportSize({ width: 760, height: 900 });
   await expect(page.locator('.topbar')).toHaveCSS('min-height', 'auto');
 });

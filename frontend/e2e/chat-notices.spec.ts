@@ -19,7 +19,8 @@ for (const width of [1440, 390]) {
       await expect(page.locator('notice-fixture .chat')).toBeVisible();
     });
     for (const [name, message, source, severity] of cases) {
-      test(`${name} shows exactly one actionable reason`, async ({ page }, info) => {
+      const tag = width === 1440 ? [] : ['@visual-compat'];
+      test(`${name} shows exactly one actionable reason`, { tag }, async ({ page }, info) => {
         await page.evaluate(({ message, source }) => (window as any).noticeFixture.error(message, source), { message, source });
         await expect(page.locator('app-notice')).toHaveCount(1);
         await expect(page.getByText(message, { exact: severity !== 'warning' })).toHaveCount(1);

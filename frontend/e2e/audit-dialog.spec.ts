@@ -21,8 +21,9 @@ async function fixture(page: import('@playwright/test').Page) {
   await expect(page.locator('#outer').getByRole('dialog', { name: 'Outer', exact: true })).toBeVisible();
 }
 
-for (const theme of ['light', 'dark']) for (const width of [390, 1280]) {
-  test(`modal contains keyboard focus and fits ${theme} ${width}`, async ({ page }, testInfo) => {
+for (const theme of ['light', 'dark']) for (const width of [390, 1280, 1440]) {
+  const tag = width === 1440 && theme === 'light' ? [] : ['@visual-compat'];
+  test(`modal contains keyboard focus and fits ${theme} ${width}`, { tag }, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 800 }); await fixture(page);
     await page.evaluate(t => document.documentElement.dataset.themeMode = t, theme);
     const outer = page.locator('#outer'); const first = outer.getByRole('button', { name: 'Close dialog', exact: true }).first();

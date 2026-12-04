@@ -179,8 +179,9 @@ for (const scenario of ['empty', 'partial', 'invalid', 'forbidden', 'failed']) {
   });
 }
 
-for (const mode of [{ theme: 'light', width: 1280 }, { theme: 'dark', width: 390 }]) {
-  test(`scoring percentages and validation remain readable ${mode.theme} ${mode.width}`, async ({ page }, info) => {
+for (const mode of [{ theme: 'light', width: 1440 }, { theme: 'light', width: 1280 }, { theme: 'dark', width: 390 }]) {
+  const tag = mode.width === 1440 ? [] : ['@visual-compat'];
+  test(`scoring percentages and validation remain readable ${mode.theme} ${mode.width}`, { tag }, async ({ page }, info) => {
     await page.setViewportSize({ width: mode.width, height: 800 });
     await page.route('**/api/scoring/config', route => route.fulfill({ json: { availability: .345, performance: .35, capacity: .2, security: .1 } }));
     await harness(page, '<scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
@@ -201,8 +202,9 @@ test('same-name scoring forms remain isolated in their existing shadow roots', a
   await expect(forms.nth(0).getByRole('slider', { name: '可用性', exact: true })).not.toBeFocused();
 });
 
-for (const mode of [{ theme: 'light', width: 1280 }, { theme: 'dark', width: 390 }]) {
-  test(`existing field layout remains usable ${mode.theme} ${mode.width}`, async ({ page }, info) => {
+for (const mode of [{ theme: 'light', width: 1440 }, { theme: 'light', width: 1280 }, { theme: 'dark', width: 390 }]) {
+  const tag = mode.width === 1440 ? [] : ['@visual-compat'];
+  test(`existing field layout remains usable ${mode.theme} ${mode.width}`, { tag }, async ({ page }, info) => {
     await page.setViewportSize({ width: mode.width, height: 800 });
     await harness(page, '<app-form-field label="资源名称" hint="保留现有名称" inline><input value="业务数据库"></app-form-field>');
     await page.evaluate(theme => { document.documentElement.dataset.themeMode = theme; }, mode.theme);

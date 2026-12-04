@@ -1,7 +1,8 @@
 import { expect, test } from '@playwright/test';
 
 for (const width of [1280, 390]) for (const status of [200, 403, 503]) {
-  test(`MAX-157 invalidation: sync with old details open then manifest ${status} at ${width}`, async ({ page }, testInfo) => {
+  const tag = width === 390 ? ['@visual-compat'] : [];
+  test(`MAX-157 invalidation: sync with old details open then manifest ${status} at ${width}`, { tag }, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 950 });
     await page.addInitScript(() => localStorage.setItem('permissions', '["admin:*"]'));
     const old = { releaseId: 'old-snapshot', commitSha: 'a'.repeat(40), files: [{ path: 'src/private-old.ts', digest: 'private-old-digest', bytes: 20 }], repository: { ref: 'main' } };
@@ -90,7 +91,8 @@ for (const width of [390, 1280]) test(`HTTP repository sync retains warned files
   expect(errors).toEqual([]);
 });
 
-for (const provider of ['gitlab', 'github']) for (const width of [390, 1440]) test(`${provider} saves, reloads, overrides and deletes sync token at ${width}px`, async ({ page }) => {
+for (const provider of ['gitlab', 'github']) for (const width of [390, 1440]) test(`${provider} saves, reloads, overrides and deletes sync token at ${width}px`,
+  { tag: width === 390 ? ['@visual-compat'] : [] }, async ({ page }) => {
   await page.setViewportSize({ width, height: 1000 });
   await page.addInitScript(() => localStorage.setItem('permissions', JSON.stringify(['admin:*'])));
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));

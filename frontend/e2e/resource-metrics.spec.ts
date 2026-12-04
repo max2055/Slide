@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Locator } from '@playwright/test';
 import { writeFile } from 'node:fs/promises';
 import type { TemplateBindingRequest, TemplateBindingStatus, TemplatePreview, TemplateTrial } from '../src/app/ui/components/metric-api.js';
 import { collectionStatus } from '../src/app/ui/components/metric-test-fixtures.js';
@@ -84,8 +84,16 @@ async function visibleFullValue(target: import('@playwright/test').Locator) {
   })).toBe(true);
   return tip;
 }
+async function showAllColumns(page: Page, table: Locator) {
+  await page.getByRole('button', { name: '列设置', exact: true }).click();
+  const columns = table.locator('app-dialog[title="列设置"]');
+  await expect(columns.getByRole('dialog', { name: '列设置', exact: true })).toBeVisible();
+  for (const option of await columns.getByRole('checkbox').all()) await option.check();
+  await columns.getByRole('button', { name: '完成', exact: true }).click();
+}
 for (const width of [375, 768, 1440]) for (const theme of ['light', 'dark']) {
-  test(`capacity help keyboard contrast ${width} ${theme}`, async ({ page }, info) => {
+  const tag = width === 1440 && theme === 'light' ? [] : ['@visual-compat'];
+  test(`capacity help keyboard contrast ${width} ${theme}`, { tag }, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 1000 });
     await listResponses(page);
     await fixture(page, '<instances-page></instances-page>', 'views/instances-db');
@@ -121,7 +129,7 @@ for (const width of [375, 768, 1440]) for (const theme of ['light', 'dark']) {
     await page.keyboard.press('Escape');
     await expect(help).toBeFocused();
   });
-  test(`full text keyboard clipping ${width} ${theme}`, async ({ page }, info) => {
+  test(`full text keyboard clipping ${width} ${theme}`, { tag }, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 1000 });
     await listResponses(page);
     // Explicitly constructed 239-character value; no production asset is edited.
@@ -131,13 +139,7 @@ for (const width of [375, 768, 1440]) for (const theme of ['light', 'dark']) {
     await page.evaluate(theme => { document.documentElement.dataset.themeMode = theme; }, theme);
     const table = page.locator('resource-metrics-table');
     await expect(table.locator('tbody tr')).toHaveCount(3);
-    if (width === 1440) {
-      await page.getByRole('button', { name: '列设置', exact: true }).click();
-      const columns = table.locator('app-dialog[title="列设置"]');
-      await expect(columns.getByRole('dialog', { name: '列设置', exact: true })).toBeVisible();
-      for (const option of await columns.getByRole('checkbox').all()) await option.check();
-      await columns.getByRole('button', { name: '完成', exact: true }).click();
-    }
+    if (width === 1440) await showAllColumns(page, table);
     for (const index of [0, 2]) {
       const row = table.locator('tbody tr').nth(index);
       const name = row.locator('.resource-name');
@@ -158,17 +160,15 @@ for (const width of [375, 768, 1440]) for (const theme of ['light', 'dark']) {
       // Keyboard reading retains priority over unrelated hover previews.
       await row.locator('td').nth(5).locator('.cell-value').hover();
       await expect(addressTip).toBeVisible();
-      if (width < 1440) {
-        // A pending keyboard scroll can finish after focus enters the cell.
-        await region.evaluate(el => { el.scrollTo({ left: el.scrollWidth, behavior: 'instant' }); });
-        await expect.poll(() => region.evaluate(el => el.scrollLeft)).toBeGreaterThan(100);
-        await visibleFullValue(value);
-        await expect.poll(() => addressTip.evaluate(el => {
-          const gap = parseFloat(getComputedStyle(el).paddingTop);
-          const anchor = el.parentElement!.getBoundingClientRect(), r = el.getBoundingClientRect();
-          return Math.abs(r.left - Math.max(gap, Math.min(anchor.left, innerWidth - r.width - gap)));
-        })).toBeLessThanOrEqual(1);
-      }
+      // A pending keyboard scroll can finish after focus enters the cell.
+      await region.evaluate(el => { el.scrollTo({ left: el.scrollWidth, behavior: 'instant' }); });
+      await expect.poll(() => region.evaluate(el => el.scrollLeft)).toBeGreaterThan(100);
+      await visibleFullValue(value);
+      await expect.poll(() => addressTip.evaluate(el => {
+        const gap = parseFloat(getComputedStyle(el).paddingTop);
+        const anchor = el.parentElement!.getBoundingClientRect(), r = el.getBoundingClientRect();
+        return Math.abs(r.left - Math.max(gap, Math.min(anchor.left, innerWidth - r.width - gap)));
+      })).toBeLessThanOrEqual(1);
       await page.screenshot({ path: info.outputPath(`full-address-row-${index}.png`), fullPage: true });
       await page.keyboard.press('Escape');
       await expect(addressTip).toBeHidden(); await expect(value).toBeFocused();
@@ -198,7 +198,8 @@ for (const width of [375, 768, 1440]) for (const theme of ['light', 'dark']) {
   });
 }
 
-for (const width of [375, 768, 1440]) for (const theme of ['light', 'dark']) test(`three lists ${width} ${theme}`, async ({ page }, info) => {
+for (const width of [375, 768, 1440]) for (const theme of ['light', 'dark']) test(`three lists ${width} ${theme}`,
+  { tag: width === 1440 && theme === 'light' ? [] : ['@visual-compat'] }, async ({ page }, info) => {
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message)); await page.setViewportSize({ width, height: 1000 });
   await listResponses(page);
   for (const [tag, file, , type, identity, version] of lists) {
@@ -231,9 +232,10 @@ for (const width of [375, 768, 1440]) for (const theme of ['light', 'dark']) tes
     expect(new Set(ys).size).toBe(1);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: info.outputPath(`${file}-${width}-${theme}-isolated.png`), fullPage: true });
-    const scroll = table.getByRole('region', { name: /^资源表格/ });
+    if (width === 1440) await showAllColumns(page, table);
+    const scroll = table.getByRole('region', { name: '资源表格，可横向滚动', exact: true });
     await scroll.focus(); await page.keyboard.press('ArrowRight');
-    if (width < 1440) await expect.poll(() => scroll.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+    await expect.poll(() => scroll.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
     // Full text is available on focus, and long strings do not increase row height.
     const address = grid.locator('tbody tr').first().locator('td').nth(3).locator('.cell-value');
     await address.focus(); await expect(address.locator('.full-value')).toBeVisible();

@@ -51,7 +51,8 @@ async function fixture(page: Page, options: { emptyNetwork?: boolean; overviewFa
 }
 
 for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900 }, { width: 1920, height: 1080 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
-  test(`four professional views and responsive layout at ${viewport.width}`, async ({ page }, testInfo) => {
+  const tag = viewport.width >= 1280 ? [] : ['@visual-compat'];
+  test(`four professional views and responsive layout at ${viewport.width}`, { tag }, async ({ page }, testInfo) => {
     await page.setViewportSize(viewport); const control = await fixture(page);
     const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
     await page.goto('/dashboard'); const view = page.locator('dashboard-page');
@@ -150,7 +151,8 @@ test('empty, no match, retained partial failure and keyboard tabs', async ({ pag
 });
 
 for (const mode of ['light', 'dark']) {
-  test(`theme ${mode} remains readable and keyboard-operable`, async ({ page }, testInfo) => {
+  const tag = mode === 'light' ? [] : ['@visual-compat'];
+  test(`theme ${mode} remains readable and keyboard-operable`, { tag }, async ({ page }, testInfo) => {
     await fixture(page); await page.goto('/dashboard');
     const view = page.locator('dashboard-page'); await expect(view.locator('stat-card')).toHaveCount(4);
     await page.evaluate(mode => document.documentElement.setAttribute('data-theme-mode', mode), mode);
@@ -305,29 +307,35 @@ test('loading, successful empty snapshot, unknown data and revoked access remain
   await page.screenshot({ path: testInfo.outputPath('controlled-initial-failure.png') });
 });
 
-test('R1.1 typography and user density across the viewport and theme matrix', async ({ page }, testInfo) => {
-  await fixture(page); await page.goto('/dashboard'); const view = page.locator('dashboard-page'); await expect(view.locator('.risk-row')).toHaveCount(5);
-  const measurements = [];
-  for (const width of [1280, 1440, 768, 390]) for (const mode of ['light', 'dark']) for (const density of ['compact', 'standard', 'comfortable']) {
-    await page.setViewportSize({ width, height: width === 1280 ? 720 : 900 });
-    await page.evaluate(async ({ mode, density }) => {
-      document.documentElement.dataset.themeMode = mode;
-      const { applyDensity } = await import('/src/app/ui/density.ts'); applyDensity(density as any);
-    }, { mode, density });
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    const sizes = await view.evaluate(element => {
-      const root = element.shadowRoot!;
-      const font = (selector: string) => parseFloat(getComputedStyle(root.querySelector(selector)!).fontSize);
-      return { title: font('h1'), section: font('h2'), body: font('.resource-name'), auxiliary: font('.metadata'), rowHeight: root.querySelector('.risk-row')!.getBoundingClientRect().height, accent: getComputedStyle(element).getPropertyValue('--accent').trim() };
-    });
-    if (density === 'standard') { expect(sizes.title).toBe(width === 390 ? 18 : 21); expect(sizes.section).toBe(14.5); expect(sizes.body).toBe(14); expect(sizes.auxiliary).toBe(12.5); }
-    if (width >= 1280 && density === 'standard') expect(sizes.rowHeight).toBeLessThan(85);
-    measurements.push({ viewport: page.viewportSize(), mode, density, source: 'controlled overview responses in real application shell', ...sizes });
-    await view.evaluate((element: any) => { element.scrollingParent().scrollTop = 0; });
-    await page.screenshot({ path: testInfo.outputPath(`controlled-${width}-${mode}-${density}.png`), animations: 'disabled' });
-  }
-  await writeFile(testInfo.outputPath('layout-measurements.json'), JSON.stringify(measurements, null, 2));
-});
+for (const { name, widths, themes, densities, tag } of [
+  { name: 'R1.1 desktop typography and row height', widths: [1440], themes: ['light'], densities: ['standard'], tag: [] },
+  { name: 'R1.1 historical viewport, theme and density combinations', widths: [1280, 1440, 768, 390],
+    themes: ['light', 'dark'], densities: ['compact', 'standard', 'comfortable'], tag: ['@visual-compat'] },
+]) {
+  test(name, { tag }, async ({ page }, testInfo) => {
+    await fixture(page); await page.goto('/dashboard'); const view = page.locator('dashboard-page'); await expect(view.locator('.risk-row')).toHaveCount(5);
+    const measurements = [];
+    for (const width of widths) for (const mode of themes) for (const density of densities) {
+      await page.setViewportSize({ width, height: width === 1280 ? 720 : 900 });
+      await page.evaluate(async ({ mode, density }) => {
+        document.documentElement.dataset.themeMode = mode;
+        const { applyDensity } = await import('/src/app/ui/density.ts'); applyDensity(density as any);
+      }, { mode, density });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      const sizes = await view.evaluate(element => {
+        const root = element.shadowRoot!;
+        const font = (selector: string) => parseFloat(getComputedStyle(root.querySelector(selector)!).fontSize);
+        return { title: font('h1'), section: font('h2'), body: font('.resource-name'), auxiliary: font('.metadata'), rowHeight: root.querySelector('.risk-row')!.getBoundingClientRect().height, accent: getComputedStyle(element).getPropertyValue('--accent').trim() };
+      });
+      if (density === 'standard') { expect(sizes.title).toBe(width === 390 ? 18 : 21); expect(sizes.section).toBe(14.5); expect(sizes.body).toBe(14); expect(sizes.auxiliary).toBe(12.5); }
+      if (width >= 1280 && density === 'standard') expect(sizes.rowHeight).toBeLessThan(85);
+      measurements.push({ viewport: page.viewportSize(), mode, density, source: 'controlled overview responses in real application shell', ...sizes });
+      await view.evaluate((element: any) => { element.scrollingParent().scrollTop = 0; });
+      await page.screenshot({ path: testInfo.outputPath(`controlled-${width}-${mode}-${density}.png`), animations: 'disabled' });
+    }
+    await writeFile(testInfo.outputPath('layout-measurements.json'), JSON.stringify(measurements, null, 2));
+  });
+}
 
 test('MAX-726 resource overview links the risk queue and type-specific management', async ({ page }) => {
   const control = await fixture(page);
