@@ -419,8 +419,8 @@ export class SessionManager {
       if (first) this.cache.delete(first);
     }
 
-    // Try loading from disk (with repair for corrupted files)
-    const loaded = this._load(sessionKey) ?? this._repair(sessionKey);
+    // Loading also repairs corrupted files.
+    const loaded = this._load(sessionKey);
     if (loaded) {
       // Run auto-compaction check
       const session = loaded;

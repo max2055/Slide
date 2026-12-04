@@ -1,5 +1,5 @@
 /**
- * MySQLProvider — extracts MySQL metric queries from database-service.ts getMySQLMetrics
+ * MySQLProvider — its queries originated in the former getMySQLMetrics method.
  *
  * Each collect() call handles ONE metric by metricDef.id, returns a single scalar.
  * Delta counters use metric-specific baselines on the connection.

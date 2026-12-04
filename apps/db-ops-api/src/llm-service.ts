@@ -1,8 +1,7 @@
 import { resolveSceneModel } from './llm/scene-routing.js';
 import { createServiceProviderClient } from './llm/provider-connection.js';
 /**
- * LLM 服务模块 - 重构版
- * 纯数据库驱动，支持用量追踪和智能路由
+ * LLM 服务模块，按场景解析模型并追踪用量。
  */
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
@@ -172,81 +171,6 @@ export class LLMService {
       enabled: p.enabled,
       is_default: p.is_default,
     }));
-  }
-
-  /**
-   * 智能选择 Provider
-   */
-  selectProvider(options: {
-    requiresFunctionCall?: boolean;
-    requiresVision?: boolean;
-    minContextWindow?: number;
-    preferredName?: string;
-  }): LLMProvider | null {
-    const providers = Array.from(this.providers.values()).filter(p => p.enabled);
-
-    if (providers.length === 0) {
-      return null;
-    }
-
-    // 如果指定了首选且可用，直接使用
-    if (options.preferredName) {
-      const preferred = providers.find(p => p.name === options.preferredName);
-      if (preferred && this.meetsRequirements(preferred, options)) {
-        return preferred;
-      }
-    }
-
-    // 默认 Provider 优先
-    if (this.defaultProviderName) {
-      const defaultProvider = providers.find(p => p.name === this.defaultProviderName);
-      if (defaultProvider && this.meetsRequirements(defaultProvider, options)) {
-        return defaultProvider;
-      }
-    }
-
-    // 筛选满足要求的 Provider
-    const candidates = providers.filter(p => this.meetsRequirements(p, options));
-
-    if (candidates.length === 0) {
-      return providers[0]; // 没有满足要求的，返回第一个
-    }
-
-    // 按性价比排序（简单策略：本地 > 云 > API）
-    const typePriority = { local: 1, cloud: 2, api: 3 };
-    candidates.sort((a, b) => {
-      const priorityDiff = typePriority[a.deployment_type] - typePriority[b.deployment_type];
-      if (priorityDiff !== 0) return priorityDiff;
-      // 同类型按成本排序
-      const costA = (a.input_cost_per_1k + a.output_cost_per_1k) / 2;
-      const costB = (b.input_cost_per_1k + b.output_cost_per_1k) / 2;
-      return costA - costB;
-    });
-
-    return candidates[0];
-  }
-
-  /**
-   * 检查 Provider 是否满足要求
-   */
-  private meetsRequirements(
-    provider: LLMProvider,
-    options: {
-      requiresFunctionCall?: boolean;
-      requiresVision?: boolean;
-      minContextWindow?: number;
-    }
-  ): boolean {
-    if (options.requiresFunctionCall && !provider.supports_function_call) {
-      return false;
-    }
-    if (options.requiresVision && !provider.supports_vision) {
-      return false;
-    }
-    if (options.minContextWindow && provider.context_window < options.minContextWindow) {
-      return false;
-    }
-    return true;
   }
 
   /**

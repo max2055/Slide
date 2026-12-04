@@ -1,5 +1,5 @@
 /**
- * PostgreSQLProvider — extracts PostgreSQL metric queries from getPostgreSQLMetrics
+ * PostgreSQLProvider — its queries originated in the former getPostgreSQLMetrics method.
  *
  * Each collect() call handles ONE metric by metricDef.id.
  * Delta counters use metric-specific baselines on the connection.

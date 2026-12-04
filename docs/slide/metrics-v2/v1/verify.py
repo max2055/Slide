@@ -65,10 +65,6 @@ def snapshot():
     end = src.index('\nexport interface SlowQuery', start)
     realtime = [{'id': m.group(1), **location(path, src, start + m.start())}
                 for m in re.finditer(r'^  (\w+)\??:', src[start:end], re.M)]
-    # Include fields emitted but omitted from the explicit TypeScript interface.
-    for field in ['threads_running', 'threads_connected', 'bytes_received', 'bytes_sent']:
-        match = re.search(rf'^        {field}:', src, re.M)
-        realtime.append({'id': field, **location(path, src, match.start())})
     references = []
     pattern = re.compile(r'metrics_history|server_metrics|network_device_observations|'
                          r'getRealtimeMetrics|getHistoricalMetrics|/metrics(?:/|`|\?)|'

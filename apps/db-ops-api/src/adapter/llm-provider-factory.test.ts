@@ -121,7 +121,7 @@ describe('configured provider consistency', () => {
   it('does not select another protocol for an unsupported format', () => {
     expect(() => createServiceProviderClient({ ...config, api_format: 'google-generative-ai' }, 'key')).toThrow('LLM_API_FORMAT_UNSUPPORTED');
   });
-  it.each(['disabled', 'read failure', 'invalid config'])('discards the old service client after %s', async mode => {
+  it.each(['disabled', 'read failure', 'invalid config'])('removes stale configuration from the available providers after %s', async mode => {
     vi.spyOn(llmDatabaseService, 'getEnabledProviders').mockResolvedValue([config]);
     vi.spyOn(llmDatabaseService, 'getProviderApiKey').mockResolvedValue('key');
     expect(await llmService.initialize()).toBe(true);
@@ -130,7 +130,6 @@ describe('configured provider consistency', () => {
     else read.mockResolvedValue({ ...config, enabled: mode !== 'disabled', api_format: mode === 'invalid config' ? 'unsupported' : config.api_format });
     expect(await llmService.configureProvider(config.name)).toBe(false);
     expect(llmService.getAvailableProviders()).toEqual([]);
-    expect(llmService.selectProvider({ preferredName: config.name })).toBeNull();
   });
   it.each(['getAllProviders', 'getEnabledProviders', 'getDefaultProvider', 'getProviderByName', 'getProviderById', 'getProvidersByDeploymentType'] as const)('%s distinguishes database failure from missing configuration', async method => {
     const error = new Error('driver detail');

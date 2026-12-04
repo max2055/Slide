@@ -1,5 +1,5 @@
 /**
- * OracleProvider — extracts Oracle metric queries from getOracleMetrics
+ * OracleProvider — its queries originated in the former getOracleMetrics method.
  *
  * Each collect() call handles ONE metric by metricDef.id.
  * Delta counters use metric-specific baselines on the connection.
