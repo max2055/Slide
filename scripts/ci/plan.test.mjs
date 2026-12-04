@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
@@ -67,6 +67,18 @@ test('documentation matching is anchored to complete file names', () => {
   }
   for (const path of ['docs/x.md', 'docs/nested/x.mdx', 'README.md', 'AGENTS.md', 'CLAUDE.md', 'LICENSE', '.planning/notes.md']) {
     assert.deepEqual(selected(planChecks('pull_request', [path])), [], path);
+  }
+});
+
+test('only the two nested governance documents get the ordinary documentation plan', () => {
+  const docsPlan = planChecks('pull_request', ['AGENTS.md']);
+  for (const path of ['frontend/AGENTS.md', 'scripts/ci/README.md']) {
+    assert.deepEqual(planChecks('pull_request', [path]), docsPlan, path);
+    assert.deepEqual(selected(planChecks('pull_request', [path, 'apps/db-ops-api/src/auth/permissions.ts'])), full);
+    assert.deepEqual(selected(planChecks('pull_request', [path + '.ts'])), full);
+  }
+  for (const path of ['scripts/ci/sub/README.md', 'apps/db-ops-api/.agents/skills/tool/SKILL.md', 'docs/contracts/x.json']) {
+    assert.deepEqual(selected(planChecks('pull_request', [path])), full, path);
   }
 });
 
@@ -142,9 +154,10 @@ test('CLI handles deletion, renaming and filenames containing newlines using the
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
   try {
     git('init', '-q'); git('config', 'user.email', 'ci@example.invalid'); git('config', 'user.name', 'CI test');
-    writeFileSync(resolve(cwd, 'old-code.ts'), 'code'); git('add', '.'); git('commit', '-qm', 'base');
+    writeFileSync(resolve(cwd, 'old\ncode.ts'), 'code'); git('add', '.'); git('commit', '-qm', 'base');
     const base = git('rev-parse', 'HEAD');
-    git('mv', 'old-code.ts', 'README.md'); writeFileSync(resolve(cwd, 'new\ncode.ts'), 'code');
+    mkdirSync(resolve(cwd, 'frontend'));
+    git('mv', 'old\ncode.ts', 'frontend/AGENTS.md');
     git('add', '.'); git('commit', '-qm', 'head');
     const event = resolve(cwd, 'event.json'), output = resolve(cwd, 'output');
     writeFileSync(event, JSON.stringify({ pull_request: { base: { sha: base }, head: { sha: git('rev-parse', 'HEAD') } } }));
