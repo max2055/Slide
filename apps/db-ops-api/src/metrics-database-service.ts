@@ -4,6 +4,7 @@
 import mysql from 'mysql2/promise';
 import { dbConnection } from './db-connection';
 import { withLegacyMetricWrite } from './metrics/rollout/legacy-write-fence.js';
+import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
 import { assertWorkflowActive } from './workflows/execution-context.js';
 
 export interface FaultDiagnosis {
@@ -201,6 +202,7 @@ class MetricsDatabaseService {
         [data.instance_id, data.sql_hash]
       ) as any;
 
+      await instanceAccessLifecycle.assertAvailable(data.instance_id);
       assertWorkflowActive();
       if (existing && existing.length > 0) {
         // 更新现有记录

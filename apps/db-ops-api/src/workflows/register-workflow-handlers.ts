@@ -58,6 +58,7 @@ export function registerWorkflowHandlers(registry: JobRegistry, deps: WorkflowHa
       return;
     }
     const result = await collectSlowQueriesNow();
+    signal.throwIfAborted();
     const incomplete = result.enumerationFailed || result.unavailableSources > 0 || result.failed > 0 || result.unknownWrites > 0;
     const status = incomplete ? (result.succeeded > 0 ? 'partial' : 'failure') : 'success';
     const evidence = { jobId: job.id, status, ...result };

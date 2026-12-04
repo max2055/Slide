@@ -51,8 +51,9 @@ class MonitorCollector {
 
     for (const instance of instances) {
       try {
-        if (!await enabled(instance.id)) continue;
+        const collect = await enabled(instance.id);
         assertWorkflowActive();
+        if (!collect) continue;
         const slowQueries = await databaseService.getSlowQueries(instance.id);
         assertWorkflowActive();
         if (slowQueries === null) {
@@ -62,7 +63,9 @@ class MonitorCollector {
         if (slowQueries.length === 0) outcome.emptySources++;
 
         for (const query of slowQueries) {
-          if (!await enabled(instance.id)) break;
+          const write = await enabled(instance.id);
+          assertWorkflowActive();
+          if (!write) break;
           const saved = await instanceAccessLifecycle.track(instance.id, async () => {
             await instanceAccessLifecycle.assertAvailable(instance.id);
             assertWorkflowActive();

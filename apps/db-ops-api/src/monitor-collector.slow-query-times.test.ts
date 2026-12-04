@@ -97,4 +97,29 @@ describe('#1119 slow-query collection outcomes', () => {
     await expect(monitorCollector.collectSlowQueriesNow()).resolves.toMatchObject({ succeeded: 1, unavailableSources: 1 });
     expect(save).toHaveBeenCalledTimes(1);
   });
+
+  it('preserves cancellation if the last policy lookup returns disabled', async () => {
+    source(rows);
+    const controller = new AbortController();
+    const reason = new Error('cancelled during policy lookup');
+    vi.mocked(dbConnection.getPool).mockReturnValue({ execute: async () => {
+      controller.abort(reason);
+      return [[{ payload: '{}' }], []];
+    } } as never);
+    await expect(workflowExecution.run({ workerId: 'fixture', fencingToken: 1, signal: controller.signal },
+      () => monitorCollector.collectSlowQueriesNow())).rejects.toBe(reason);
+    expect(databaseService.getSlowQueries).not.toHaveBeenCalled();
+  });
+
+  it('prevents a mutation if the instance is withdrawn during the slow-query lookup', async () => {
+    const execute = vi.fn(async (_sql: string) => [[{ id: 1 }]]);
+    vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute } as never);
+    vi.spyOn(instanceAccessLifecycle, 'assertAvailable').mockRejectedValue(new Error('INSTANCE_REMOVED'));
+    await expect(metricsDatabaseService.recordSlowQuery({
+      instance_id: 996, sql_text: 'select fixture', sql_hash: 'fixture', avg_time_ms: 100,
+      min_time_ms: null, max_time_ms: null, execution_count: 4, total_time_ms: 400,
+    })).resolves.toEqual({ success: false, error: 'SLOW_QUERY_RECORD_FAILED' });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute.mock.lastCall?.[0]).toMatch(/^SELECT id FROM slow_queries/);
+  });
 });
