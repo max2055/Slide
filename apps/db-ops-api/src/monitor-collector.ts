@@ -32,7 +32,6 @@ class MonitorCollector {
   start(_config?:unknown):void {}
   stop():void {}
   async stopInstance(id:number):Promise<void>{await instanceAccessLifecycle.drain(id);}
-  refreshSchedule():void {}
   getStatus(){return {running:false,heartbeatMs:10000,schedule:[],owner:'MetricScheduler'};}
   async collectSlowQueriesNow(): Promise<SlowQueryCollectionResult> {
     const outcome = {

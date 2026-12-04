@@ -45,9 +45,10 @@ it('repairs legacy metadata while retaining settings and explicit overrides acro
 
 it('seeds the complete predefined metadata on an empty store', async () => {
   const registry = new MetricRegistry();
-  vi.spyOn(metricDatabaseService, 'getAllMetrics').mockResolvedValue([]);
+  const read = vi.spyOn(metricDatabaseService, 'getAllMetrics').mockResolvedValue([]);
   const create = vi.spyOn(metricDatabaseService, 'createMetric').mockResolvedValue({ success: true });
   await registry.initialize();
+  expect(read).toHaveBeenCalledTimes(2);
   expect(create).toHaveBeenCalledWith(expect.objectContaining({ id: 'cpu_usage', threshold_template: { warning: 80, error: 90, critical: 95 } }), true);
   expect(create).toHaveBeenCalledWith(expect.objectContaining({ id: 'network_rx_errors', target_type: 'server', value_type: 'counter', category: 'server', higher_is_worse: true }), true);
 });

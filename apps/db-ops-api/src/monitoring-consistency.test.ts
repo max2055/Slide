@@ -17,11 +17,13 @@ it('prevents cross-device counter contamination', async () => {
 it('prevents fallback replacing disabled operator settings', async () => {
   const registry = new MetricRegistry();
   const get = vi.spyOn(metricDatabaseService, 'getAllMetrics');
+  const seed = vi.spyOn(metricDatabaseService, 'createMetric').mockResolvedValue({ success: true });
   get.mockResolvedValue([{ ...registry.getById('connections'), is_builtin: true, is_collected: false, default_interval: 123 }] as any);
   await registry.initialize();
   expect(registry.getById('connections')?.is_collected).toBe(false);
   get.mockRejectedValue(new Error('database unavailable'));
   await registry.refreshFromDB();
+  expect(seed).not.toHaveBeenCalled();
   expect(registry.getById('connections')?.is_collected).toBe(false);
   expect(registry.getById('connections')?.default_interval).toBe(123);
 });

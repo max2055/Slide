@@ -1,19 +1,42 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const execute = vi.hoisted(() => vi.fn());
+const { execute, getPool } = vi.hoisted(() => ({ execute: vi.fn(), getPool: vi.fn() }));
 
 vi.mock('./db-connection', () => ({
   dbConnection: {
-    getPool: () => ({ execute }),
+    getPool,
     isConnected: () => true,
   },
 }));
 
 import { metricDatabaseService } from './metric-database-service.js';
 
+beforeEach(() => {
+  execute.mockReset();
+  getPool.mockReset().mockReturnValue({ execute });
+});
+
+describe('MetricDatabaseService registry reads', () => {
+  it('rejects when the database pool is unavailable', async () => {
+    getPool.mockReturnValue(null);
+    await expect(metricDatabaseService.getAllMetrics()).rejects.toThrow('METRIC_STORE_UNAVAILABLE');
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('propagates a read failure', async () => {
+    const failure = new Error('fixture query failed');
+    execute.mockRejectedValue(failure);
+    await expect(metricDatabaseService.getAllMetrics()).rejects.toBe(failure);
+  });
+
+  it('returns no rows for a successful read of an empty table', async () => {
+    execute.mockResolvedValue([[]]);
+    await expect(metricDatabaseService.getAllMetrics()).resolves.toEqual([]);
+  });
+});
+
 describe('MetricDatabaseService target identity', () => {
   beforeEach(() => {
-    execute.mockReset();
     execute.mockResolvedValue([{ affectedRows: 1 }]);
   });
 
@@ -51,7 +74,6 @@ describe('MetricDatabaseService target identity', () => {
 
 // #333: unknown client ids must never become undeletable builtin definitions.
 describe('missing metric updates', () => {
-  beforeEach(() => { execute.mockReset(); });
   it('rejects concurrent missing ids without any insert', async () => {
     execute.mockImplementation(async (sql: string) => sql.startsWith('UPDATE') ? [{ affectedRows: 0 }] : [[]]);
     const results = await Promise.all(Array.from({ length: 8 }, () => metricDatabaseService.updateMetric('unknown', { name: 'test' })));
