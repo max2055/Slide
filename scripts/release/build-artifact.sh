@@ -35,6 +35,10 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
   (cd "$package_staging" && shasum -a 256 "$artifact" > "$artifact.sha256")
 fi
+if [[ -d "$output_dir/$artifact" || -d "$output_dir/$artifact.sha256" ]]; then
+  printf 'RELEASE_OUTPUT_CONFLICT: expected file destinations for %s and its checksum\n' "$artifact" >&2
+  exit 1
+fi
 mv -f "$package_staging/$artifact" "$package_staging/$artifact.sha256" "$output_dir/"
 printf 'Release artifact %s is %d bytes (maximum %d)\n' "$artifact" "$artifact_bytes" "$max_artifact_bytes" >&2
 printf '%s\n' "$output_dir/$artifact"

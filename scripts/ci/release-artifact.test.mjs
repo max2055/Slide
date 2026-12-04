@@ -111,3 +111,14 @@ test('release preserves the previous archive and checksum on oversize or checksu
   assertPrevious();
   assert.deepEqual(readdirSync(tmp), []);
 });
+
+test('release leaves the previous archive in place if the checksum destination is a directory', t => {
+  const { build, output } = fixture(t);
+  writeFileSync(join(output, archiveName), 'previous release');
+  mkdirSync(join(output, checksumName));
+  const result = build(1024);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /RELEASE_OUTPUT_CONFLICT/);
+  assert.equal(readFileSync(join(output, archiveName), 'utf8'), 'previous release');
+  assert.deepEqual(readdirSync(output).sort(), [archiveName, checksumName]);
+});
