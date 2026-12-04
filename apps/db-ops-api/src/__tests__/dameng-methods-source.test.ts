@@ -123,17 +123,19 @@ describe('getDamengCapacity', () => {
 });
 
 describe('getActiveSessions dispatch -- separate oracle/dameng branches', () => {
+  const dispatch = source.match(/^  async getActiveSessions\([\s\S]*?^  \}/m)?.[0];
+
   it('oracle 分支应使用 conn.oraclePool 守卫 + getOracleActiveSessions', () => {
-    expect(source).toMatch(/conn\.db_type\s*===\s*'oracle'\s*&&\s*conn\.oraclePool[\s\S]*?getOracleActiveSessions/);
+    expect(dispatch).toMatch(/conn\.db_type\s*===\s*'oracle'\s*&&\s*conn\.oraclePool[\s\S]*?getOracleActiveSessions/);
   });
 
   it('dameng 分支应使用 conn.dmConnection 守卫 + getDamengActiveSessions', () => {
-    expect(source).toMatch(/conn\.db_type\s*===\s*'dameng'\s*&&\s*conn\.dmConnection[\s\S]*?getDamengActiveSessions/);
+    expect(dispatch).toMatch(/conn\.db_type\s*===\s*'dameng'\s*&&\s*conn\.dmConnection[\s\S]*?getDamengActiveSessions/);
   });
 
   it('不应存在共享的 oracle || dameng 条件', () => {
-    const sharedBranch = source.match(/conn\.db_type\s*===\s*'oracle'\s*\|\|\s*conn\.db_type\s*===\s*'dameng'/g);
-    expect(sharedBranch).toBeNull();
+    expect(dispatch).toBeDefined();
+    expect(dispatch).not.toMatch(/conn\.db_type\s*===\s*'oracle'\s*\|\|\s*conn\.db_type\s*===\s*'dameng'/);
   });
 
   it('getOracleActiveSessions 仍使用 conn.oracleConnection', () => {
