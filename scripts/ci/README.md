@@ -54,15 +54,16 @@ Basic checks remain enabled even for documentation-only PRs.
 
 ## Failure propagation
 
-`release-artifact` always validates every selected check before optional packaging.
-`ci-gate` always runs after it and validates all results again, including packaging.
-Selected checks must succeed; unselected checks must be explicitly skipped.
-Missing, failed, cancelled or unexpectedly skipped results fail the gate. Invalid
-planning also fails it. A packaging failure cannot leave a successful final gate.
+`release-artifact` runs when planning succeeds and selects packaging. It
+validates every selected upstream check before building the package or running
+the rollback drill. For candidates without packaging, GitHub skips the job and
+`ci-gate` performs the only final validation.
 
-Use `ci-gate` as the required check when configuring branch protection. This PR
-does not change repository settings; no active ruleset or branch protection was
-configured when the policy was introduced.
+`ci-gate` always runs after the selected checks settle. It requires success
+from every selected job and an explicit skip from every unselected job,
+including `release-artifact`. Missing, failed, cancelled or unexpectedly skipped
+results, and invalid planning, fail the gate. GitHub branch protection on
+`main` requires `ci-gate`.
 
 ## Validation contract
 

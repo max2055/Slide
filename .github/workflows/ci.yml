@@ -639,7 +639,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-rollout-qualification, rootless-sandbox-qualification]
-    if: always()
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.artifact == 'true'
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -654,16 +654,12 @@ jobs:
           CI_SELECTION: ${{ needs.plan.outputs.selection }}
           CI_NEEDS: ${{ toJSON(needs) }}
         run: node scripts/ci/check-gate.mjs --checks-only
-      - if: needs.plan.outputs.artifact == 'true'
-        run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile
       - name: Build traceable release artifact
-        if: needs.plan.outputs.artifact == 'true'
         run: pnpm release:artifact
       - name: Exercise atomic rollback
-        if: needs.plan.outputs.artifact == 'true'
         run: pnpm release:rollback-drill "$(find .artifacts -name 'slide-*.tar.gz' -type f | head -1)"
       - uses: actions/upload-artifact@v4
-        if: needs.plan.outputs.artifact == 'true'
         with:
           name: slide-${{ github.sha }}
           path: |

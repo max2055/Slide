@@ -105,7 +105,9 @@ test('workflow modules keep the recovery qualification regardless of file name',
 });
 
 function results(plan) {
-  return { plan: { result: 'success' }, ...Object.fromEntries(Object.entries(requiredJobs(plan)).map(([name, wanted]) => [name, { result: wanted ? 'success' : 'skipped' }])), 'release-artifact': { result: 'success' } };
+  const checks = Object.fromEntries(Object.entries(requiredJobs(plan)).map(([name, wanted]) =>
+    [name, { result: wanted ? 'success' : 'skipped' }]));
+  return { plan: { result: 'success' }, ...checks, 'release-artifact': { result: plan.artifact ? 'success' : 'skipped' } };
 }
 
 test('the gate accepts only intentional skips and successful selected checks', () => {
@@ -147,6 +149,26 @@ test('release precheck validates every check before a package is built', () => {
   assert.throws(() => validateResults(plan, needs));
   needs['investigation-api-qualification'].result = 'failure';
   assert.throws(() => validateResults(plan, needs, false));
+});
+
+test('the final gate CLI validates the release state on both candidate paths', () => {
+  const gate = (plan, needs, ...args) => execFileSync(process.execPath, [resolve('scripts/ci/check-gate.mjs'), ...args], {
+    env: { ...process.env, CI_SELECTION: JSON.stringify(plan), CI_NEEDS: JSON.stringify(needs) },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const docs = planChecks('pull_request', ['docs/guide.md']);
+  const docsNeeds = results(docs);
+  assert.doesNotThrow(() => gate(docs, docsNeeds));
+  assert.throws(() => gate(docs, { ...docsNeeds, security: { result: 'failure' } }), /security: expected success, got failure/);
+  assert.throws(() => gate(docs, { ...docsNeeds, 'release-artifact': { result: 'success' } }), /release-artifact: expected skipped/);
+
+  const release = planChecks('push');
+  const releaseNeeds = results(release);
+  delete releaseNeeds['release-artifact'];
+  assert.doesNotThrow(() => gate(release, releaseNeeds, '--checks-only'));
+  assert.throws(() => gate(release, releaseNeeds), /release-artifact: expected success, got missing/);
+  assert.throws(() => gate(release, { ...releaseNeeds, 'release-artifact': { result: 'skipped' } }), /release-artifact: expected success, got skipped/);
 });
 
 test('CLI handles deletion, renaming and filenames containing newlines using the full PR range', () => {
