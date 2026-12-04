@@ -63,16 +63,17 @@ it.each([
   let transactionDenied = false;
   const close = vi.fn(async () => {});
   const execute = vi.fn(async (sql: string) => {
+    expect(client.callTimeout).toBe(5000);
     if (sql === 'SET TRANSACTION READ ONLY') return {};
     if (sql === 'SELECT COUNT(*) FROM V$SESSION') return { rows: [['7']] };
     if (sql === "SELECT VALUE FROM V$PARAMETER WHERE NAME = 'processes'") return { rows: [['64']] };
-    if (sql.includes(`SYS_CONTEXT('USERENV','${identity}')`) && sql.includes('FROM V$SYSSTAT s CROSS JOIN V$INSTANCE i')) {
+    if (sql.includes(`SYS_CONTEXT('USERENV','${identity}')`) && sql.includes("FROM V$SYSSTAT s CROSS JOIN V$INSTANCE i WHERE s.NAME = 'user commits'")) {
       if (transactionDenied) throw Object.assign(new Error('fixture private details'), { code: 'ORA-01031' });
       return { rows: [[commits, startup, 'fixture-instance', databaseIdentity]] };
     }
     throw new Error('UNEXPECTED_SQL');
   });
-  const client = { close, execute };
+  const client = { close, execute, callTimeout: 0 };
   const connection = { id: 9112, db_type: 'oracle', oracleConnection: { oracleServerVersionString: version },
     oraclePool: { getConnection: async () => client } } as unknown as DatabaseConnection;
   const run = (seconds: number, states?: PackageExecution['states']) => {

@@ -2,7 +2,7 @@
  * Dameng Methods -- source structure tests for Dameng-specific methods
  *
  * Verifies:
- * - getDamengMetrics, checkDamengHealth, getDamengSlowQueries, getDamengExplainPlan
+ * - checkDamengHealth, getDamengSlowQueries, getDamengExplainPlan
  *   all use conn.dmConnection guards and conn.dmConnection.execute()
  * - getDamengActiveSessions method exists with V$SESSIONS query
  * - getDamengCapacity method exists with DBA_DATA_FILES / DBA_SEGMENTS queries
@@ -15,26 +15,6 @@ import path from 'path';
 
 const DB_SERVICE_PATH = path.resolve(__dirname, '../database-service.ts');
 const source = fs.readFileSync(DB_SERVICE_PATH, 'utf-8');
-
-describe('getDamengMetrics Guard + Execute', () => {
-  it('getDamengMetrics 守卫应检查 conn.dmConnection', () => {
-    expect(source).toContain('getDamengMetrics(conn: DatabaseConnection');
-    // The guard is: if (!conn.dmConnection) return null;
-    const methodSection = source.match(/private async getDamengMetrics[\s\S]*?\n  \}/);
-    expect(methodSection).not.toBeNull();
-    expect(methodSection![0]).toContain('!conn.dmConnection');
-  });
-
-  it('getDamengMetrics 应使用 conn.dmConnection.execute()', () => {
-    const methodSection = source.match(/private async getDamengMetrics[\s\S]*?\n  \}/);
-    const executeCount = (methodSection![0].match(/conn\.dmConnection\.execute/g) || []).length;
-    expect(executeCount).toBeGreaterThanOrEqual(8);
-  });
-
-  it('getDamengMetrics 查询 V$SESSIONS', () => {
-    expect(source).toMatch(/getDamengMetrics[\s\S]*?V\$SESSIONS/);
-  });
-});
 
 describe('getDamengSlowQueries Guard + Execute', () => {
   it('getDamengSlowQueries 守卫应检查 conn.dmConnection', () => {

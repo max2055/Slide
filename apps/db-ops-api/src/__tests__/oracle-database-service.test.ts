@@ -1,7 +1,6 @@
 /**
  * Oracle Database Service -- source structure tests
  *
- * GAP-05: Verify getOracleMetrics() uses 'user commits' (not 'commit workcount')
  * GAP-06: Verify checkOracleHealth() has try/catch DBA fallback
  * GAP-07: Verify addConnection uses createPool() with pool defaults, removeConnection closes pool
  *
@@ -14,30 +13,6 @@ import path from 'path';
 
 const DB_SERVICE_PATH = path.resolve(__dirname, '../database-service.ts');
 const source = fs.readFileSync(DB_SERVICE_PATH, 'utf-8');
-
-describe('GAP-05 / WR-01: getOracleMetrics() uses "user commits"', () => {
-  it('SQL 查询中 CASE WHEN 使用 "user commits"', () => {
-    // Line ~835: SUM(CASE WHEN NAME = 'user commits' THEN VALUE ELSE 0 END) as commits
-    const caseWhenMatch = source.match(/CASE\s+WHEN\s+NAME\s*=\s*'user\s+commits'/g);
-    expect(caseWhenMatch).not.toBeNull();
-    expect(caseWhenMatch!.length).toBeGreaterThanOrEqual(1);
-  });
-
-  it('WHERE IN 子句包含 "user commits"', () => {
-    const whereInMatch = source.match(/WHERE\s+NAME\s+IN\s*\([\s\S]*?'user\s+commits'[\s\S]*?\)/);
-    expect(whereInMatch).not.toBeNull();
-  });
-
-  it('不应包含已废弃的 "commit workcount"', () => {
-    expect(source).not.toContain("'commit workcount'");
-  });
-
-  it('"user commits" 应出现至少 2 次（CASE WHEN + WHERE IN）', () => {
-    const matches = source.match(/'user\s+commits'/g);
-    expect(matches).not.toBeNull();
-    expect(matches!.length).toBeGreaterThanOrEqual(2);
-  });
-});
 
 describe('GAP-06 / WR-02: checkOracleHealth() try/catch DBA fallback', () => {
   it('checkOracleHealth 方法应包含 try/catch 包裹的 DBA 表空间查询（带 [OracleHealth] 标记）', () => {
@@ -84,23 +59,6 @@ describe('GAP-07 / D-14: Oracle pool management', () => {
     expect(closed).toEqual(['session', 'pool']);
     expect(oraclePool.close).toHaveBeenCalledWith(0);
     expect(service.getConnection(9)).toBeNull();
-  });
-});
-
-describe('Oracle realtime metrics query timeout', () => {
-  const methodSource = source.match(
-    /private async getOracleMetrics[\s\S]*?\n  \}\n\n  \/\*\*\n   \* 获取达梦/
-  )?.[0] || '';
-
-  it('sets a per-round-trip timeout for all metric queries', () => {
-    expect(source).toContain('const ORACLE_METRICS_QUERY_TIMEOUT_MS = 5_000;');
-    expect(methodSource).toContain('connection.callTimeout = ORACLE_METRICS_QUERY_TIMEOUT_MS;');
-    expect(methodSource).not.toContain('conn.oracleConnection.execute');
-  });
-
-  it('restores the connection timeout even when a query fails', () => {
-    expect(methodSource).toContain('const previousCallTimeout = connection.callTimeout;');
-    expect(methodSource).toMatch(/finally\s*\{\s*connection\.callTimeout = previousCallTimeout;/);
   });
 });
 

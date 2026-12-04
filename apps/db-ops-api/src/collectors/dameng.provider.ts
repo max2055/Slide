@@ -1,5 +1,5 @@
 /**
- * DamengProvider — extracts Dameng metric queries from getDamengMetrics
+ * DamengProvider — its queries originated in the former getDamengMetrics method.
  *
  * Each collect() call handles ONE metric by metricDef.id.
  * QPS/TPS use metric-specific counter baselines on the connection.

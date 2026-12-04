@@ -66,10 +66,6 @@ describe('Dameng: removeConnection()', () => {
 });
 
 describe('Dameng: 调度器守卫使用 conn.dmConnection', () => {
-  it('getRealtimeMetrics dameng 守卫使用 conn.dmConnection', () => {
-    expect(source).toMatch(/conn\.db_type\s*===\s*'dameng'\s*&&\s*conn\.dmConnection/);
-  });
-
   it('getSlowQueries dameng 守卫使用 conn.dmConnection', () => {
     // Find all matches
     const matches = source.match(/conn\.db_type\s*===\s*'dameng'\s*&&\s*conn\.dmConnection/g);
