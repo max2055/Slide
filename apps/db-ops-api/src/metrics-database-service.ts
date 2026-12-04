@@ -4,6 +4,7 @@
 import mysql from 'mysql2/promise';
 import { dbConnection } from './db-connection';
 import { withLegacyMetricWrite } from './metrics/rollout/legacy-write-fence.js';
+import { assertWorkflowActive } from './workflows/execution-context.js';
 
 export interface FaultDiagnosis {
   id: number;
@@ -186,12 +187,13 @@ class MetricsDatabaseService {
     schema_name?: string;
     user_name?: string;
     host_name?: string;
-  }): Promise<{ success: boolean; queryId?: number; error?: string }> {
+  }): Promise<{ success: boolean; queryId?: number; error?: string; outcomeUnknown?: true }> {
     const pool = this.getPool();
     if (!pool) {
       return { success: false, error: '数据库未连接' };
     }
 
+    let attemptedWrite = false;
     try {
       // 检查是否已存在
       const [existing] = await pool.execute(
@@ -199,9 +201,11 @@ class MetricsDatabaseService {
         [data.instance_id, data.sql_hash]
       ) as any;
 
+      assertWorkflowActive();
       if (existing && existing.length > 0) {
         // 更新现有记录
-        await pool.execute(
+        attemptedWrite = true;
+        const [updated] = await pool.execute<mysql.ResultSetHeader>(
           `UPDATE slow_queries SET
            avg_time_ms = ?, max_time_ms = ?, min_time_ms = ?,
            execution_count = execution_count + ?,
@@ -221,9 +225,12 @@ class MetricsDatabaseService {
             data.sql_hash,
           ]
         );
-        return { success: true, queryId: existing[0].id };
+        return updated.affectedRows === 0
+          ? { success: false, error: 'SLOW_QUERY_ROW_MISSING' }
+          : { success: true, queryId: existing[0].id };
       } else {
         // 插入新记录
+        attemptedWrite = true;
         const [result] = await pool.execute(
           `INSERT INTO slow_queries
            (instance_id, sql_text, sql_hash, avg_time_ms, max_time_ms, min_time_ms,
@@ -250,9 +257,13 @@ class MetricsDatabaseService {
 
         return { success: true, queryId: result.insertId };
       }
-    } catch (error: any) {
-      console.error('记录慢查询失败:', error);
-      return { success: false, error: error.message };
+    } catch (error) {
+      const response = error as { errno?: number; sqlState?: string } | null;
+      // A driver disconnect after sending a write may leave the commit outcome unknown.
+      if (attemptedWrite && !(Number.isInteger(response?.errno) && typeof response?.sqlState === 'string')) {
+        return { success: false, error: 'SLOW_QUERY_WRITE_OUTCOME_UNKNOWN', outcomeUnknown: true };
+      }
+      return { success: false, error: 'SLOW_QUERY_RECORD_FAILED' };
     }
   }
 

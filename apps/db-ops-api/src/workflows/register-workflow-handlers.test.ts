@@ -207,6 +207,32 @@ it('does not invent native completion when a handler returns no evidence', async
   expect(await h.registry.executeWithResult({ id: 'run', type: 'capacity.collect', payload: {}, attempts: 1, maxAttempts: 1, fencingToken: 7 }, h.context)).toBeUndefined();
 });
 
+it('logs actual slow-query results for the worker and skips writes on lease takeover', async () => {
+  const h = setup();
+  const next = vi.fn(async () => {});
+  const collect = vi.fn(async () => ({
+    succeeded: 2, failed: 1, unknownWrites: 0, emptySources: 0, unavailableSources: 0, enumerationFailed: false,
+  }));
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const registry = new JobRegistry();
+  registerWorkflowHandlers(registry, { ...h.deps, workflowStore: { enqueue: next },
+    monitorCollector: { ...h.deps.monitorCollector, collectSlowQueriesNow: collect } });
+  const type = 'diagnostic.slow-queries';
+  const job = { id: 'slow-query-collection-fixture', type, payload: {}, attempts: 1, maxAttempts: 3, fencingToken: 7 };
+  await registry.execute(job, h.context);
+  expect(collect).toHaveBeenCalledOnce();
+  expect(next).toHaveBeenCalledBefore(collect);
+  expect(warn).toHaveBeenCalledWith('[SlowQueryCollection]', expect.objectContaining({
+    jobId: job.id, status: 'partial', succeeded: 2, failed: 1,
+  }));
+  await registry.execute({ ...job, attempts: 2 }, h.context);
+  expect(collect).toHaveBeenCalledOnce();
+  expect(next).toHaveBeenCalledTimes(2);
+  expect(warn).toHaveBeenLastCalledWith('[SlowQueryCollection]', {
+    jobId: job.id, status: 'unknown', reason: 'PREVIOUS_ATTEMPT_OUTCOME_UNKNOWN',
+  });
+});
+
 it('keeps a successor and propagates every one of five consecutive scan failures (#396)', async () => {
   const h = setup();
   h.actions.pending.mockRejectedValue(new Error('SCAN_UNAVAILABLE'));
