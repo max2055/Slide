@@ -112,7 +112,11 @@ jobs:
       - run: pnpm --filter slide-api typecheck
       - name: Test native recovery audit policies
         run: node --test tests/qualification/*.test.mjs
+      - name: Verify runtime qualification index
+        if: github.event_name == 'pull_request'
+        run: pnpm qualification:matrix --runtime-only
       - name: Verify qualification coverage
+        if: github.event_name != 'pull_request'
         run: pnpm qualification:matrix
       - name: Run tests when not covered by the full MySQL candidate
         if: needs.plan.outputs.api != 'true'
