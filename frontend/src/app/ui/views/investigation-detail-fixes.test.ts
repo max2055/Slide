@@ -124,6 +124,34 @@ describe('investigation-detail audit fixes', () => {
     expect(usageLink?.getAttribute('href')).toContain('11111111-1111-4111-8111-111111111111');
   });
 
+  it('offers clarification and leaves evidence and conclusion steps unfinished (#1122)', () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const controller = makeController({
+      results: { items: [{ id: 'clarification', version: 1, runId: 'run-1', result: {
+        summary: '现有证据不足，无法判断资源健康、根因或恢复。',
+        facts: [], claims: [], hypotheses: [], recommendations: [],
+        unresolvedQuestions: ['请补充告警发生时间。'],
+        execution: { state: 'completed', reasonCode: 'INVESTIGATION_CLARIFICATION_ONLY' },
+        createdAt: '2026-11-30T10:02:00.000Z',
+      } }], nextBefore: null },
+    });
+    controller.detail.derivedRunState = 'completed';
+    controller.detail.lastRequestReconciliation = null;
+    const onJumpToGap = vi.fn();
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {}, onJumpToGap,
+    }), container);
+
+    expect(container.querySelector('.inv-title-row')?.textContent).toContain('待补充线索');
+    expect(container.querySelector('.inv-conclusion-head')?.textContent).toContain('待补充线索');
+    expect(container.querySelector('.inv-progress')?.textContent).not.toMatch(/证据采集 ✓|形成结论 ✓/);
+    expect(container.querySelector('.inv-hero-actions')?.textContent).not.toContain('创建行动计划');
+    expect(container.textContent).toContain('请补充告警发生时间。');
+    container.querySelector<HTMLButtonElement>('.inv-next-btn')?.click();
+    expect(onJumpToGap).toHaveBeenCalledWith(0);
+  });
+
   it('exposes reopen action on closed investigation with zero action plans and triggers controller.reopen', () => {
     const container = document.createElement('div');
     document.body.append(container);

@@ -28,6 +28,7 @@ export const lifecycleLabels = { open: '进行中', waiting: '待处理', closed
 const stopLabels: Record<string, string> = {
   INVESTIGATION_TOOL_WINDOW_LIMIT: '时间范围超出工具上限，已保留部分结果。',
   INVESTIGATION_PROVIDER_UNKNOWN: '模型请求回执未知；已停止且不会自动重放。',
+  INVESTIGATION_CLARIFICATION_ONLY: '已保留待澄清事项。',
   CONTEXT_UNRECOVERABLE: '执行前上下文预算校验未通过（模型请求未发送，本次未消耗额度）。',
   MAX_TOOL_CALLS: '已达到工具调用上限。', MAX_MODEL_STEPS: '已达到分析步骤上限。',
   RUN_DEADLINE: '已达到单次分析时限。', RECOVERY_LIMIT: '已达到重试次数上限。',
@@ -169,6 +170,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
       @click=${(e: MouseEvent) => openWorkbenchRecord(e, url, key)}>查看事件 #${id}</a>`;
   };
 
+  const clarificationOnly = result?.result.execution?.reasonCode === 'INVESTIGATION_CLARIFICATION_ONLY';
   const summary = result?.result.summary || '';
   const summaryPreview = summary ? recordExcerpt(summary, 280) : '';
   const gaps = (result?.result.unresolvedQuestions ?? []).filter(q => q.trim());
@@ -191,7 +193,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
     : recoveryVerified
       ? '已取得恢复验证回执，可在「行动计划与验证」核对复测依据后关闭调查。'
     : firstRecommendation && Array.from(firstRecommendation.trim()).length <= 120 ? firstRecommendation
-    : gap ? '补充关键线索后重新分析，再决定后续处置。' : '核对事实证据，按需创建处置计划。';
+    : clarificationOnly || gap ? '补充关键线索后重新分析，再决定后续处置。' : '核对事实证据，按需创建处置计划。';
 
   const canViewActions = hasSlidePermission(options.permissions ?? null, 'operations:actions:view');
   const activeTab: InvestigationDetailTab = options.detailTab ?? 'evidence';
@@ -239,8 +241,8 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   // Progress steps: keep investigation lifecycle, problem recovery status, and retest receipt distinct.
   const analysisRejected = Boolean(result && (result.result.execution?.reasonCode === 'INVESTIGATION_ANALYSIS_REJECTED'
     || result.result.summary?.startsWith('模型最终输出未通过')));
-  const step1Done = evidenceList.length > 0 || Boolean(result);
-  const step2Done = Boolean(result && !analysisRejected
+  const step1Done = !clarificationOnly && (evidenceList.length > 0 || Boolean(result));
+  const step2Done = Boolean(result && !analysisRejected && !clarificationOnly
     && ((result.result.claims ?? []).length > 0 || result.result.execution?.state === 'completed'));
   const step3Active = step2Done && !lifecycleEnded && !recoveryVerified;
   const step4Done = recoveryVerified;
@@ -263,12 +265,12 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
     : execution === 'unknown' ? '回执未知 · 待对账'
     : !result && !detail.legacyAnalysis ? '待开始分析'
     : recoveryVerified ? '已验证恢复（待关闭）'
-    : gap ? '需先补齐缺口'
+    : clarificationOnly || gap ? '需先补齐缺口'
     : '可进入处置';
   const nextTagWarn = !active && (
     execution === 'unknown'
     || (lifecycleEnded && !recoveryVerified)
-    || (!lifecycleEnded && !recoveryVerified && Boolean(gap))
+    || (!lifecycleEnded && !recoveryVerified && (clarificationOnly || Boolean(gap)))
   );
   const reconciliation = detail.lastRequestReconciliation;
   const canViewGovernanceUsage = hasSlidePermission(options.permissions ?? null, 'ai:view')
@@ -276,6 +278,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   const unknownBlocker = execution === 'unknown' || reconciliation?.resolution === 'outcome_unknown';
 
   const displayExecution = isHistorical && result?.result.execution ? result.result.execution.state : execution;
+  const displayClarification = clarificationOnly && displayExecution === 'completed';
 
   return html`
     <!-- Zone 1: Top Context Bar & Decision Hero -->
@@ -286,7 +289,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           <div style="min-width:0;">
             <div class="inv-title-row">
               <h2 class="investigation-detail-title" tabindex="-1">${investigationSubject(detail.title, detail.context?.entry)}</h2>
-              <app-badge variant=${executionBadgeVariant(displayExecution)}>${displayExecution ? executionLabels[displayExecution] ?? '未知' : '未开始'}</app-badge>
+              <app-badge variant=${displayClarification ? 'warn' : executionBadgeVariant(displayExecution)}>${displayClarification ? '待补充线索' : displayExecution ? executionLabels[displayExecution] ?? '未知' : '未开始'}</app-badge>
               <app-badge variant="muted">${lifecycleLabels[detail.lifecycle]}</app-badge>
               ${detail.problemStatus !== 'not_applicable' ? html`<app-badge variant=${detail.problemStatus === 'resolved' ? 'ok' : 'warn'}>问题：${problemLabels[detail.problemStatus]}</app-badge>` : nothing}
             </div>
@@ -320,7 +323,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             @click=${() => void controller.cancel()}>${controller.cancelRequested ? '取消中…' : '取消分析'}</button>` : nothing}
           ${lifecycleEnded && !active && !controller.operationForbidden && controller.online ? html`<button class="btn btn-sm" type="button" ?disabled=${controller.busy}
             @click=${() => void controller.reopen()}>重新打开调查</button>` : nothing}
-          ${!active && (result || detail.legacyAnalysis) && canViewActions ? html`<a class="btn-primary btn-sm" href=${actionsHref}>创建行动计划</a>` : nothing}
+          ${!active && !clarificationOnly && (result || detail.legacyAnalysis) && canViewActions ? html`<a class="btn-primary btn-sm" href=${actionsHref}>创建行动计划</a>` : nothing}
         </div>
       </div>
 
@@ -352,7 +355,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
       ${active ? html`
         <div class="inv-banner inv-banner--info" role="status">
           <span class="inv-pulse-dot" aria-hidden="true"></span>
-          <span>${result ? '新一轮分析执行中，以下保留上一版结论供对照。' : '分析进行中，正在收集指标与只读工具证据…'}</span>
+          <span>${result ? (clarificationOnly ? '新一轮分析执行中，以下保留上一版澄清事项。' : '新一轮分析执行中，以下保留上一版结论供对照。') : '分析进行中，正在收集指标与只读工具证据…'}</span>
           ${controller.cancelRequested ? html`<span class="muted">已发送取消请求，等待收尾…</span>` : nothing}
         </div>
       ` : nothing}
@@ -360,7 +363,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
       <div class="inv-conclusion" aria-label="本次调查结果">
         <div class="inv-conclusion-main">
           <div class="inv-conclusion-head">
-            <span class="inv-section-label">${requestedResultVersion !== null ? `指定结果（第 ${requestedResultVersion} 版）` : '根因结论'}</span>
+            <span class="inv-section-label">${requestedResultVersion !== null ? `指定结果（第 ${requestedResultVersion} 版）` : clarificationOnly ? '待补充线索' : '根因结论'}</span>
             ${result ? html`<app-badge variant=${verifyMeta.variant}>${verifyMeta.label}</app-badge>` : nothing}
           </div>
 
@@ -558,14 +561,14 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             <div class="inv-tab-stack">
               ${canViewActions ? html`<app-card aria-label="行动与验证">
                 <span slot="header">关联行动计划</span>
-                <a slot="header" class="btn-primary btn-sm" href=${actionsHref}>整理行动计划</a>
+                ${clarificationOnly ? nothing : html`<a slot="header" class="btn-primary btn-sm" href=${actionsHref}>整理行动计划</a>`}
                 <investigation-action-list .investigationId=${detail.id}></investigation-action-list>
               </app-card>` : html`<app-card><span slot="header">关联行动计划</span><p class="muted" style="margin:0;">当前账号无行动计划查看权限。</p></app-card>`}
               <investigation-workflow .investigationId=${detail.id} .version=${detail.version} .eventIds=${detail.context?.entry?.sourceEventIds ?? []} .originUntil=${detail.context?.to ?? ''} .active=${active} .readonly=${controller.operationForbidden || !controller.online || controller.acceptanceUnknown || ['closed', 'archived'].includes(detail.lifecycle)} @investigation-workflow-saved=${() => void controller.refreshAfterWorkflow()}></investigation-workflow>
             </div>
             <div class="inv-tab-stack">
               <investigation-handoff .detail=${detail} .result=${result} .results=${controller.results.items} .historyMessages=${messages}></investigation-handoff>
-              <investigation-operation-context .investigationId=${detail.id} .resultVersion=${result?.version ?? 0} .resources=${detail.resources}></investigation-operation-context>
+              <investigation-operation-context .investigationId=${detail.id} .resultVersion=${clarificationOnly ? 0 : result?.version ?? 0} .resources=${detail.resources}></investigation-operation-context>
             </div>
           </div>
         ` : activeTab === 'notes' ? html`

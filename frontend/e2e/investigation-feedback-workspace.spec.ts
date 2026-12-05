@@ -2,6 +2,10 @@ import { test, expect, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { startInvestigationServer } from './fixtures/investigation-server.ts';
 import type { InvestigationsPage } from '../src/app/ui/views/investigations.ts';
+import { AgentRunService } from '../../apps/db-ops-api/src/adapter/agent-run-service.js';
+import { CanonicalStore } from '../../apps/db-ops-api/src/adapter/canonical-store.js';
+import { InvestigationAuthorization } from '../../apps/db-ops-api/src/investigations/authorization.js';
+import { MysqlWorkflowStore } from '../../apps/db-ops-api/src/workflows/worker-runtime.js';
 
 let env: Awaited<ReturnType<typeof startInvestigationServer>>;
 test.beforeAll(async () => { env = await startInvestigationServer(); });
@@ -22,6 +26,89 @@ async function createInvestigation(title: string, start = false) {
   }, start ? { message: '读取合成指标', idempotencyKey: randomUUID() } : undefined);
   return investigation;
 }
+
+test('#1122: workspace displays a zero-evidence clarification without marking a conclusion', async ({ page }) => {
+  const id = (await createInvestigation('零证据澄清实页')).id;
+  const gap = '请提供告警发生时间及相关服务器名称。';
+  const summary = '当前证据不足，无法判断资源状态与恢复情况。';
+  const priorSummary = '已读取一次只读日志观测。';
+  const counts = env.counts();
+  const resumeWorker = await env.pauseWorker();
+  const authorization = new InvestigationAuthorization(env.contexts);
+  const runs = new AgentRunService(() => env.pool, authorization);
+  const canonical = new CanonicalStore(() => env.pool, authorization);
+  const jobs = new MysqlWorkflowStore(() => env.pool);
+  const workerId = 't06-clarification-fixture';
+
+  try {
+    for (const withEvidence of [true, false]) {
+      const [[record]] = await env.pool.query('SELECT version,session_id FROM investigations WHERE id=?', [id]);
+      const { requestId } = await env.bridge.admit(env.owner, { investigationId: id,
+        expectedVersion: Number(record.version), idempotencyKey: randomUUID(), message: '核对调查线索' });
+      const job = await jobs.claim(workerId, 60, { types: ['investigation.execute'], exclude: false });
+      if (!job) throw new Error('Clarification fixture did not claim its investigation job');
+      const [[request]] = await env.pool.query('SELECT message_id,job_id FROM investigation_requests WHERE id=?', [requestId]);
+      expect(job.id).toBe(request.job_id);
+      const { run } = await runs.claim(env.owner.userId, record.session_id, request.message_id, `investigation:${requestId}`);
+      const binding = { investigationId: id, requestId, runId: run.id, jobId: job.id, workerId, fencingToken: job.fencingToken };
+      if (withEvidence) {
+        await env.bridge.observationServices().evidence.put(env.owner, binding, randomUUID(), {
+          source: 'tool:fixture-observation', summary: priorSummary, resources: [{ type: 'instance', id: 101 }],
+          observedFrom: null, observedTo: null, collectedAt: new Date().toISOString(), raw: { observation: 'fixture log read' },
+        });
+      }
+      // Inject the terminal answer at the durable completion boundary, without a provider call.
+      const finalContent = JSON.stringify({ analysisVersion: 1, summary: withEvidence ? priorSummary : summary,
+        claims: withEvidence ? [{ statement: priorSummary, supportingToolCallIds: ['fixture-observation'], contradictingToolCallIds: [] }] : [],
+        hypotheses: [], recommendations: [], unresolvedQuestions: withEvidence ? [] : [gap] });
+      const connection = await env.pool.getConnection();
+      try {
+        await connection.beginTransaction();
+        await runs.stageInvestigationCompletion(connection, canonical, env.owner, binding, { type: 'complete', stopReason: 'completed', finalContent });
+        await runs.recoverInvestigationCompletion(connection, canonical, env.owner, binding);
+        await connection.commit();
+      } catch (error) {
+        await connection.rollback();
+        throw error;
+      } finally {
+        connection.release();
+      }
+      expect(await jobs.complete(job.id, workerId, job.fencingToken)).toBe(true);
+    }
+  } finally {
+    resumeWorker();
+  }
+
+  await login(page);
+  const response = page.waitForResponse(item => item.request().method() === 'GET'
+    && new URL(item.url()).pathname === `/api/investigations/${id}/results`);
+  await page.goto(`${env.url}/workbench?investigation=${id}`);
+  const results = await response;
+  expect(results.status()).toBe(200);
+  expect((await results.json()).items).toMatchObject([
+    { version: 2, result: { summary, facts: [], claims: [], execution: { reasonCode: 'INVESTIGATION_CLARIFICATION_ONLY' } } },
+    { version: 1, result: { summary: priorSummary } },
+  ]);
+  await expect(page.locator('.inv-title-row').getByText('待补充线索', { exact: true })).toBeVisible();
+  const gaps = page.getByRole('region', { name: '待核实缺口' });
+  await expect(gaps.getByText(gap, { exact: true })).toBeVisible();
+  const conclusion = page.locator('[aria-label="调查闭环进度"]').getByText('② 形成结论', { exact: true });
+  await expect(conclusion).toBeVisible();
+  await expect(conclusion).not.toHaveClass('done');
+  await gaps.getByRole('button', { name: '立即补充' }).click();
+  await expect(page.getByRole('tab', { name: /^补充与协作/ })).toHaveAttribute('aria-selected', 'true');
+
+  await page.getByRole('tab', { name: '行动计划与验证' }).click();
+  const handoff = page.locator('investigation-handoff');
+  await handoff.getByText('核对交接内容', { exact: true }).click();
+  const draft = handoff.locator('pre');
+  await expect(draft).toContainText(`待澄清事项：${summary}`);
+  await expect(draft).toContainText(`最近一条有效结论见 V1：${priorSummary}`);
+  await page.getByRole('combobox', { name: '结果版本' }).selectOption('1');
+  await expect(draft).toContainText(`当前判断（原结果）：${priorSummary}`);
+  await expect(draft).not.toContainText('最新有效结论另有 V2');
+  expect(env.counts()).toEqual(counts);
+});
 
 test('#1122: reopening in the workspace refreshes the same result verification', async ({ page, request }) => {
   const { id } = await createInvestigation('原地重开并核对旧验证', true);

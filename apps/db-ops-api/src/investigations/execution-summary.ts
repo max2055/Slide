@@ -170,10 +170,9 @@ export function executionSummary(run: any, subject: InvestigationResult['subject
   const reasonCode = result.resolution?.reasonCode ?? terminal?.reasonCode ?? (run.state === 'completed' ? 'RUNTIME_RESPONSE_READY' : 'INVESTIGATION_RUNTIME_PARTIAL');
   const available = evidence.filter(e => !e.expired_at && (!e.expires_at || new Date(e.expires_at).getTime() > Date.now())).slice(0, 100);
   const facts = available.map(e => ({ statement: String(decode(e.metadata_json).summary).slice(0, 4000), evidenceIds: [e.id] }));
-  const parsedAnalysis = run.state === 'completed' && typeof result.event?.finalContent === 'string'
+  const analysis = run.state === 'completed' && typeof result.event?.finalContent === 'string'
     ? modelAnalysis(result.event.finalContent, available) : null;
-  // Never publish free-form numeric assertions or causal conclusions when this execution has zero valid evidence.
-  const analysis = available.length > 0 ? parsedAnalysis : null;
+  const clarificationOnly = Boolean(analysis) && available.length === 0;
   // Never display a rejected candidate as a published analysis. The original
   // terminal event remains immutable; its hash makes this rejection auditable.
   const rejected = run.state === 'completed' && !analysis;
@@ -195,7 +194,7 @@ export function executionSummary(run: any, subject: InvestigationResult['subject
       : /UNKNOWN/.test(reasonCode) ? '先核对原请求及用量，不重放结果未知的模型或工具调用。'
       : '核对证据覆盖、采集时间和检查失败项；需要时提交新的只读调查，保留原执行记录。', priority: 'medium' }],
     execution: { state: run.state, stopReason: terminal?.stopReason ?? (run.state === 'completed' ? 'completed' : 'unknown'),
-      reasonCode: rejected ? rejectedAnalysisCode : reasonCode, source: terminal?.source ?? 'legacy',
+      reasonCode: rejected ? rejectedAnalysisCode : clarificationOnly ? 'INVESTIGATION_CLARIFICATION_ONLY' : reasonCode, source: terminal?.source ?? 'legacy',
       ...(reasonCode === 'CONTEXT_UNRECOVERABLE' ? { dispatchStatus: contextDispatchStatus(execution) } : {}) },
     provenance: { modelVersion: execution?.provenance?.modelVersion ?? 'unavailable',
       promptVersion: execution?.provenance?.promptVersion ?? 'unavailable',

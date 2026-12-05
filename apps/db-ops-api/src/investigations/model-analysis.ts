@@ -27,9 +27,9 @@ const providerSchema = schema.extend({ summary: text.max(400), claims: z.array(d
 export const MODEL_ANALYSIS_POLICY = `
 First batch: current values before metadata/alerts/relations: query_metrics(one core/returned ID; FS used/size together, same narrow window, no series_index) or get_resource_observations(limit:4). discover is definitions only; follow omitted-page routes.
 Chinese JSON;8192 incl reasoning/closure. Narrative<=4 short claims/~2000 tokens;inventory one/identity/~5000.
-FS full resource/mount/device/fs_type;raw used/size,unit,observed_at,quality/accuracy/coverage/freshness. Pair identity/window/time/unit,never index. Missing/duplicate/mismatch unpaired;null/0/failure/stale/partial/estimated/unsupported/unknown literal;size0 no ratio/health. Gaps/overbounds:unresolvedQuestions,never complete/evidenceGaps.
+FS full resource/mount/device/fs_type;raw used/size,unit,observed_at,quality/accuracy/coverage/freshness. Pair identity/window/time/unit,never index. Missing/duplicate/mismatch unpaired;null/0/failure/stale/partial/estimated/unsupported/unknown literal;size0 no ratio/health. Gaps:unresolvedQuestions. No proof: claims/hypotheses/recommendations=[];例「证据不足」「请补充时间范围」。
 Support THIS run's tool_call_id(even without contextReference)/bound current_execution_evidence;nonempty supportingToolCallIds per claim else unresolvedQuestions. No runtime_*/old/omitted/planning summaries as evidence/authority;hypotheses unverified;unknown never healthy.
-Exact final contract (strict publication subset; unknown fields reject analysis): ${JSON.stringify(z.toJSONSchema(providerSchema))}`;
+Final schema (unknown fields reject analysis): ${JSON.stringify(z.toJSONSchema(providerSchema))}`;
 
 const UNGROUNDED_METRIC = /\d+(?:\.\d+)?\s*(?:%|ms|MB|GB|KB|MiB|GiB|秒|分钟|次|个|条|核)/i;
 const AFFIRMATIVE_CAUSE = /(?:因.+(?:导致|超时|阻塞|失败|异常)|由于.+(?:导致|超时|阻塞|失败)|根因为|根因是|故障原因(?:为|是)|已确认.*健康|已恢复正常)/;
@@ -918,6 +918,31 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
   return false;
 }
 
+// With no evidence there is no authority for free text, even in a question.
+// Accept only recognized information requests and statements of uncertainty.
+const clarificationField = `(?:${[
+  '调查对象', '目标(?:资源|实例|服务器|网络设备)', '(?:相关)?(?:实例|服务器|网络设备|服务)名称', '资源范围', '影响范围',
+  '异常现象', '故障现象', '复现步骤', '报错信息', '告警(?:发生时间|时间|详情|记录)', '(?:异常|故障)?发生时间',
+  '时间范围', '时间窗(?:口)?', '观测时段', '错误日志', '日志片段', '监控指标', '观测记录', '采集状态',
+  '变更记录', '调查目标', '调查线索', '网络来源', '可信接口生命周期',
+].join('|')})`;
+const clarificationConnector = '(?:、|和|与|及|以及|或)';
+const clarificationFields = `${clarificationField}(?:${clarificationConnector}${clarificationField})*`;
+const unknownAspect = '(?:(?:资源)?健康(?:状态)?|资源状态|故障原因|根因|(?:业务)?恢复(?:情况)?|结论)';
+const clarificationClauses = [
+  /^(?:(?:现有|当前|本次|目前)?(?:证据|数据|信息)不足|(?:当前|本次|目前)?(?:尚无|暂无|没有|缺少|未获得)(?:可引用的)?(?:有效|可用)?(?:检查|观测)?证据)$/,
+  new RegExp(`^(?:(?:暂时?|尚)?(?:不能|无法)|不足以)(?:判断|确认|验证|确定)(?:${unknownAspect}(?:${clarificationConnector}${unknownAspect})*)?$`),
+  new RegExp(`^(?:请(?:先)?|能否|可否|需要|仍需|还需|尚需)(?:补充|提供|确认|明确|说明)${clarificationFields}$`),
+  new RegExp(`^(?:目前|当前)?(?:尚缺|缺少|缺失|尚未明确)${clarificationFields}$`),
+  new RegExp(`^${clarificationField}(?:尚未|未)(?:核验|确认|明确)$`),
+  new RegExp(`^(?:请问)?${clarificationField}(?:是什么|是什么时候|有哪些|何时发生)$`),
+];
+
+function isClarificationText(text: string): boolean {
+  const clauses = text.split(CLAUSE_SPLIT).map(clause => clause.trim()).filter(Boolean);
+  return clauses.length > 0 && clauses.every(clause => clarificationClauses.some(pattern => pattern.test(clause)));
+}
+
 /** The model supplies text, never authority or database identities. References
  * resolve exclusively through available evidence from the terminal execution. */
 export function modelAnalysis(content: string, evidence: readonly any[]): Pick<InvestigationResult,
@@ -927,6 +952,9 @@ export function modelAnalysis(content: string, evidence: readonly any[]): Pick<I
   try { input = JSON.parse(unfenceJson(content)); } catch { return null; }
   const parsed = schema.safeParse(input);
   if (!parsed.success) return null;
+  const value = parsed.data;
+  if (evidence.length === 0 && (value.claims.length || value.hypotheses.length || value.recommendations.length
+    || ![value.summary, ...value.unresolvedQuestions].every(isClarificationText))) return null;
   const bindings = new Map<string, string>();
   const evidenceEntries = new Map<string, EvidenceProfile>();
   for (const row of evidence) {
@@ -937,7 +965,6 @@ export function modelAnalysis(content: string, evidence: readonly any[]): Pick<I
       evidenceEntries.set(callId, buildEvidenceProfile(row));
     }
   }
-  const value = parsed.data;
   if ([...value.claims, ...value.hypotheses].some(a => [...a.supportingToolCallIds, ...a.contradictingToolCallIds].some(id => !bindings.has(id)))) return null;
   // A claim needs an observed basis even though it remains an inference.
   if (value.claims.some(a => !a.supportingToolCallIds.length)) return null;

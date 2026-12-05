@@ -1,11 +1,18 @@
-import mysql, { type Pool } from 'mysql2/promise';
+import mysql, { type Pool, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 import Fastify from 'fastify';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { transpileModule } from 'typescript';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MigrationRunner } from './migrations/runner.js';
 import type { MigrationPool } from './migrations/types.js';
 import { strictBody } from './utils/strict-body.js';
+import { actorContextService, signAccessToken, type ActorContext } from './auth/actor-context.js';
+import { createVerifyToken } from './auth-middleware.js';
+import { registerEventReadRoutes } from './alert-event-access.js';
+import { compileTriggerSnapshot } from './metrics/triggers/compile.js';
+import { nextTriggerEpisode } from './metrics/triggers/episode.js';
+import { hashOf } from './metrics/triggers/model.js';
 
 const connection = vi.hoisted(() => ({ pool: null as Pool | null }));
 vi.mock('./db-connection', () => ({ dbConnection: { getPool: () => connection.pool } }));
@@ -251,5 +258,115 @@ describe.skipIf(!port)('event transitions / isolated MySQL', () => {
     const [findings] = await pool.query<any[]>(sql);
     expect(findings.map(f => f.finding)).toEqual(['closed_without_close_log', 'confirmation_basis_or_actor_missing', 'confirmation_log_missing_or_mismatched', 'resolved_without_resolution_log']);
     expect(await snapshot()).toEqual(legacy);
+  });
+
+  it('#1122 searches template events by the authorized target name across pages', async () => {
+    const addServer = async (port: number, label = 'Rack_17 server') => (await pool.execute<ResultSetHeader>(
+      "INSERT INTO servers (host, port, label, os_type, credential_type, credential_encrypted) VALUES ('events-node.invalid', ?, ?, 'Other', 'key', 'fixture')",
+      [port, label],
+    ))[0].insertId;
+    const addDevice = async (host: string) => (await pool.execute<ResultSetHeader>(
+      "INSERT INTO network_devices (name, host) VALUES ('Rack_17 switch', ?)", [host],
+    ))[0].insertId;
+    const serverId = await addServer(22);
+    const deniedServerId = await addServer(2222);
+    const differentLabelServerId = await addServer(2223, 'RackX17 server');
+    const deviceId = await addDevice('events-switch.invalid');
+    const deniedDeviceId = await addDevice('other-switch.invalid');
+    const openTemplateEvent = async (type: 'server' | 'network_device', id: number) => {
+      const resource = { type, id: String(id) };
+      const item = { template_id: 'event-search', item_id: 'metric', item_version: 1 };
+      const metric = { id: type === 'server' ? 'linux.cpu.user_system_percent' : 'snmp.agent.uptime_seconds', semantic_version: '1.0.0' };
+      const unit = type === 'server' ? '%' : 's';
+      const identity = { resource, rule_id: 'test-threshold', version: 1, body_hash: hashOf('test-threshold'), scope: 'item:metric' };
+      const snapshot = compileTriggerSnapshot({
+        kind: 'trigger_candidate', internal: true, persisted: false, applied: false, effective: false, status: 'candidate',
+        resource, config_revision: 1, plan_identity: hashOf(resource),
+        templates: [{ template_id: item.template_id, version: 1, content_hash: hashOf(item) }],
+        rules: [{
+          rule_id: identity.rule_id, version: identity.version, body_hash: identity.body_hash, scope: identity.scope, item, metric, unit,
+          dimensions: {}, decision: 'collect', parameters: [],
+          problem: { node: 'compare', select: { aggregation: 'last' }, operator: '>', threshold: { kind: 'constant', value: 80 } },
+          recovery_mode: 'problem_expression',
+          quality: { accepted_quality: ['good'], min_coverage: 1, allow_estimated: false },
+          clock: { stale_after_ms: 1000, nodata: { enabled: false } },
+        }],
+      });
+      const episode = nextTriggerEpisode({
+        identity, previous: null, evaluation: {
+          rule: { rule_id: identity.rule_id, version: 1 }, scope: identity.scope, item, metric,
+          business: 'problem', quality: 'good', problem_open: true, recovery: false, nodata: false, reason: 'problem',
+          value: 91, dimensions: {}, series_count: 1, evaluated_at: new Date().toISOString(),
+        },
+      });
+      if (!episode) throw new Error('Expected open template episode');
+      const writer = await pool.getConnection();
+      try {
+        await writer.beginTransaction();
+        await service.persistTemplateTransition(writer, null, episode, snapshot, { sample_ids: [], attempt_ids: [], unit, dimensions: {}, samples: [] });
+        await writer.commit();
+      } catch (error) {
+        await writer.rollback();
+        throw error;
+      } finally { writer.release(); }
+      const [[event]] = await pool.execute<RowDataPacket[]>(
+        'SELECT e.id, e.server_id, e.network_device_id FROM metric_trigger_episodes ep JOIN alert_events e ON e.id = ep.event_id WHERE ep.episode_id = ?',
+        [episode.episode_id],
+      );
+      expect(event).toMatchObject({ server_id: null, network_device_id: null });
+      return Number(event.id);
+    };
+    const serverEvent = await openTemplateEvent('server', serverId);
+    const deviceEvent = await openTemplateEvent('network_device', deviceId);
+    const deniedServerEvent = await openTemplateEvent('server', deniedServerId);
+    const deniedDeviceEvent = await openTemplateEvent('network_device', deniedDeviceId);
+    const legacy = (await pool.execute<ResultSetHeader>(
+      "INSERT INTO alert_events(event_id, title, severity, status, server_id) VALUES (UUID(), 'Legacy server event', 'critical', 'handled', ?)", [serverId],
+    ))[0].insertId;
+    const otherLabel = (await pool.execute<ResultSetHeader>(
+      "INSERT INTO alert_events(event_id, title, severity, server_id) VALUES (UUID(), 'Other legacy server event', 'warning', ?)", [differentLabelServerId],
+    ))[0].insertId;
+
+    const [user] = await pool.execute<ResultSetHeader>("INSERT INTO users(username,password_hash) VALUES('event-search-reader','fixture')");
+    const [role] = await pool.execute<ResultSetHeader>("INSERT INTO roles(name) VALUES('event-search-reader')");
+    await pool.execute("INSERT INTO role_permissions(role_id, permission_id) SELECT ?, id FROM permissions WHERE code IN ('alert:view', 'servers:view', 'network_devices:view')", [role.insertId]);
+    await pool.execute('INSERT INTO user_roles(user_id, role_id) VALUES (?, ?)', [user.insertId, role.insertId]);
+    const actor = await actorContextService.loadActiveActor(user.insertId);
+    const secret = randomUUID();
+    const verifyToken = createVerifyToken(secret);
+    const app = Fastify();
+    await registerEventReadRoutes(app, async (request, reply) => {
+      await verifyToken(request, reply);
+      const authenticated = (request as typeof request & { user?: ActorContext }).user;
+      if (authenticated && request.headers['x-test-restrict-resources'] === '1') {
+        (request as typeof request & { user: ActorContext }).user = { ...authenticated,
+          resourceBoundary: { instanceIds: [], serverIds: [serverId, differentLabelServerId], networkDeviceIds: [deviceId] } };
+      }
+    });
+    const search = async (keyword: string, extra: Record<string, string> = {}, restricted = true) => {
+      const query = new URLSearchParams({ keyword, ...extra });
+      const response = await app.inject({ method: 'GET', url: `/api/alerts/events?${query}`, headers: {
+        authorization: `Bearer ${signAccessToken(actor, secret)}`, ...(restricted ? { 'x-test-restrict-resources': '1' } : {}),
+      } });
+      expect(response.statusCode, response.body).toBe(200);
+      const { items, total } = response.json<{ items: Array<{ id: number }>; total: number }>();
+      return { ids: items.map(row => Number(row.id)), total: Number(total) };
+    };
+    try {
+      const pages = [];
+      for (const offset of ['0', '1', '2', '3']) pages.push(await search('Rack_17', { limit: '1', offset }));
+      expect(pages.map(page => page.total)).toEqual([3, 3, 3, 3]);
+      expect(pages.flatMap(page => page.ids)).toEqual([legacy, deviceEvent, serverEvent]);
+      expect(pages[3].ids).toEqual([]);
+      expect(await search('Rack_17 server', { severity: 'warning', status: 'open' })).toEqual({ ids: [serverEvent], total: 1 });
+      expect(await search('events-node.invalid')).toEqual({ ids: [otherLabel, legacy, serverEvent], total: 3 });
+      expect(await search('Rack_17 switch')).toEqual({ ids: [deviceEvent], total: 1 });
+      expect(await search('Rack_17', {}, false)).toEqual({ ids: [legacy, deniedDeviceEvent, deniedServerEvent, deviceEvent, serverEvent], total: 5 });
+      // A historical denormalized target cannot override the episode's authorized resource.
+      await pool.execute('UPDATE alert_events SET server_id=? WHERE id=?', [serverId, deviceEvent]);
+      const window = { from: new Date(Date.now() - 60_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() };
+      expect(await search('events-node.invalid', { ...window, resource: `server:${serverId}` })).toEqual({ ids: [legacy, serverEvent], total: 2 });
+      expect(await search('Rack_17 switch', { ...window, resource: `network_device:${deviceId}` })).toEqual({ ids: [deviceEvent], total: 1 });
+    } finally { await app.close(); }
   });
 });

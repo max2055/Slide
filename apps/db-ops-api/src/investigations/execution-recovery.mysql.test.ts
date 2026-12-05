@@ -1484,6 +1484,41 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     expect(providerCalls).toBe(2); expect(toolCalls).toBe(1);
     expect((await rows('SELECT result_json FROM investigation_results WHERE run_id=?', [binding.runId]))[0].result_json).toEqual(saved);
   });
+  it.each(['clarification', 'unverified claim'])('reads zero-evidence %s through the authorized results API (#1122)', async (kind) => {
+    const clarification = '请补充调查对象和告警发生时间。';
+    const unwanted = '当前连接均健康。';
+    const finalContent = JSON.stringify({
+      analysisVersion: 1, summary: '现有证据不足，无法判断资源健康、根因或恢复。',
+      claims: [], hypotheses: [], recommendations: [],
+      unresolvedQuestions: [clarification, ...(kind === 'unverified claim' ? [unwanted] : [])],
+    });
+    const executor = fixture({ toolCalls: false, finalContent });
+    expect(await execute(executor)).toMatchObject({ state: 'completed' });
+    expect(await rows('SELECT id FROM investigation_evidence WHERE run_id=?', [binding.runId])).toEqual([]);
+    expect([providerCalls, toolCalls]).toEqual([1, 0]);
+
+    const app = Fastify(), secret = 'clarification-synthetic-jwt-secret';
+    await registerInvestigationRoutes(app, createVerifyToken(secret, contexts), bridge);
+    try {
+      const response = await app.inject({ method: 'GET', url: `/api/investigations/${binding.investigationId}/results`,
+        headers: { authorization: `Bearer ${signAccessToken(owner, secret)}` } });
+      expect(response.statusCode).toBe(200);
+      const [saved] = response.json().items;
+      expect(saved).toMatchObject({ runId: binding.runId, version: 1,
+        result: { facts: [], claims: [], hypotheses: [], problemStatus: 'unconfirmed', rootCauseVerification: { status: 'unverified' } } });
+      if (kind === 'clarification') {
+        expect(saved.result).toMatchObject({ summary: '现有证据不足，无法判断资源健康、根因或恢复。',
+          unresolvedQuestions: [clarification], recommendations: [], execution: { state: 'completed', reasonCode: 'INVESTIGATION_CLARIFICATION_ONLY' } });
+      } else {
+        expect(saved.result.execution.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+        expect(response.body).not.toContain(unwanted);
+      }
+      const [run] = await rows('SELECT result_json FROM agent_runs WHERE id=?', [binding.runId]);
+      expect(run.result_json.event.finalContent).toBe(finalContent);
+    } finally {
+      await app.close();
+    }
+  });
   it.each(['extra-field', 'truncated', 'unknown-reference', 'empty-basis', 'wrong-type', 'oversized'])('persists explicit rejected analysis %s without publishing assertions or replay', async mode => {
     const answer: any = { analysisVersion: 1, summary: '候选判断', claims: [{ statement: '待核验', supportingToolCallIds: ['summary-call'], contradictingToolCallIds: [] }],
       hypotheses: [], unresolvedQuestions: ['证据缺口'], recommendations: [] };

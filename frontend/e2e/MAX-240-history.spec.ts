@@ -21,6 +21,7 @@ import { PolicyService } from '../../apps/db-ops-api/src/metrics/policy/service.
 import { MysqlPolicyStore } from '../../apps/db-ops-api/src/metrics/policy/store.ts';
 import { admin } from '../../apps/db-ops-api/src/metrics/policy/test-support.ts';
 import { RolloutControl } from '../../apps/db-ops-api/src/metrics/rollout/control.ts';
+import { upgradeMonitoringBindings } from '../../apps/db-ops-api/src/metrics/templates/upgrade-bindings.ts';
 
 // MAX240-HISTORY-UI browser acceptance: real production server, real JWT/password login,
 // an isolated task-owned MySQL schema on a non-3306 port, and a controlled formal history
@@ -609,6 +610,167 @@ test('internal server report reads remain available without a user session ident
     expect(await response.text()).toContain('report.fixture.invalid');
     await writeFile(`${output}/internal-report.json`, JSON.stringify({ status: response.status(), taskServerIncluded: true, modelCalls }));
   } finally { await pool.query('DELETE FROM servers WHERE id=8402'); }
+});
+
+test('server reports score fresh formal mount pressure and show network rates and missing I/O', async ({ request }) => {
+  const api = `http://127.0.0.1:${process.env.MAX240_TEST_API_PORT}`;
+  const headers = { Authorization: `Bearer ${await authenticatedToken(request)}` };
+  const server = { type: 'server' as const, id: 8403 };
+  const host = 'inspection.fixture.invalid';
+  const resourceKey = `server:${server.id}`;
+  await pool.execute(`INSERT INTO servers (id,host,label,os_type,credential_type,credential_encrypted,collection_enabled)
+    VALUES (?,?,'MAX240 formal report','linux','password','unused',0)`, [server.id, host]);
+  try {
+    const registry = createConfigurationRegistry();
+    const store = new MysqlPolicyStore(() => pool);
+    const policy = new PolicyService(store, registry, { exists: async () => true, inventory: async () => ({
+      type: server.type, id: String(server.id),
+      attributes: { 'os.family': { value: 'linux', observed_at: iso(Date.now()), source: 'fixture' } },
+    }) });
+    const release = registry.list().find(r => r.package.id === 'linux-host' && r.package.version === '1.1.0')!;
+    const { id, version, digest } = release.package;
+    const pin = { id, version, digest };
+    await policy.changeBinding(admin as any, server, { expected_revision: 0, package: pin, overrides: {
+      interval_ms: { mode: 'set', value: 12 * MINUTE },
+      timeout_ms: { mode: 'set', value: 5000 },
+      stale_after_ms: { mode: 'set', value: 25 * MINUTE },
+      max_counter_gap_ms: { mode: 'set', value: 25 * MINUTE },
+    } }, true);
+    expect(await upgradeMonitoringBindings(pool, registry)).toBe(1);
+    const revision = 2;
+    const control = new RolloutControl(pool);
+    const publish = async (rows: NormalizedObservation[]) => {
+      for (const series of new Map(rows.map(row => [seriesHash(row), row])).values()) {
+        await control.initialize(series, { source: 'semantic', read: 'semantic', revision, package: pin });
+        await control.applied(series, { source: 'semantic', generation: 1, revision });
+      }
+      await seed(rows);
+    };
+    const now = Date.now();
+    const observation = (id: string, ms: number, amount: number, dimensions: Record<string, string> = {}) => {
+      const definition = release.extensions.find(d => d.id === id)!;
+      const collector = release.package.collectors.find(c => c.mappings.some(m => m.metric.id === id));
+      const counter = definition.kind === 'counter';
+      return identify({ ...fixture, resource_type: server.type, resource_id: String(server.id), dimensions,
+        metric: { id, semantic_version: definition.semantic_version }, unit: definition.unit,
+        observed_at: iso(ms), collected_at: iso(ms), stored_at: iso(ms),
+        value: counter ? { encoding: 'uint64', value: String(amount) } : { encoding: 'float64', value: amount },
+        production: collector ? 'measured' : 'derived',
+        source: { binding_id: resourceKey, metric_binding_id: id,
+          collector_id: collector?.id ?? 'derived:linux-filesystem-used-ratio', attempt_id: `max240-report-${ms}` },
+        versions: { ...fixture.versions, package_id: pin.id, package_version: pin.version, config_revision: revision },
+        ...(counter ? { counter: { start_at: iso(now - HOUR), bits: '64' } } : {}),
+      });
+    };
+    const mount = (path: string, ms: number, ratio: number) => observation('linux.filesystem.used_ratio', ms, ratio, {
+      mount: path, device: `/dev${path}`, fs_type: 'ext4',
+    });
+    const events = (event: 'error' | 'drop', direction: 'in' | 'out', ms: number, value: number) => observation('linux.network.events_total', ms, value, {
+      interface: 'eth0', direction, event,
+    });
+    const get = async (path: string) => {
+      const response = await request.get(`${api}${path}`, { headers });
+      expect(response.status(), await response.text()).toBe(200);
+      return response;
+    };
+    const inspect = async () => {
+      const response = await request.post(`${api}/api/servers/reports/generate`, { headers, data: { server_id: server.id } });
+      expect(response.status(), await response.text()).toBe(200);
+      const { reportId } = await response.json();
+      const report = await (await get(`/api/reports/${reportId}`)).json();
+      expect(report).toMatchObject({ id: reportId, server_id: server.id, status: 'completed', type: 'server_health',
+        data: { server_count: 1, servers: [expect.objectContaining({ host })] } });
+      return report;
+    };
+    const intervalStart = now - 90_000, intervalEnd = now - 30_000;
+    await publish([
+      observation('linux.cpu.user_system_percent', now - 15_000, 23),
+      observation('linux.load.one_minute', now - 15_000, 1),
+      mount('/old', now - 6 * MINUTE, 0.96),
+      observation('linux.block.io_time_ms_total', now - 15_000, 25_000, { device: 'sda' }),
+      events('error', 'in', intervalStart, 200),
+      events('error', 'in', intervalEnd, 200),
+      events('drop', 'in', intervalStart, 42),
+      events('drop', 'in', intervalEnd, 42),
+      events('error', 'out', intervalStart, 1000),
+    ]);
+    const formal = await (await get(`/api/servers/${server.id}/metrics`)).json();
+    expect(formal.metrics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ metric_id: 'linux.filesystem.used_ratio', dimensions: { mount: '/old', device: '/dev/old', fs_type: 'ext4' },
+        value: { encoding: 'float64', value: 0.96 }, freshness: 'fresh', recorded_at: iso(now - 6 * MINUTE) }),
+      expect.objectContaining({ metric_id: 'linux.cpu.user_system_percent', freshness: 'fresh', value: { encoding: 'float64', value: 23 } }),
+    ]));
+    expect(formal.semantic_metrics.metrics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ definition: expect.objectContaining({ id: 'linux.block.io_time_ms_total' }),
+        state: 'query_operation_unavailable', series: [] }),
+    ]));
+    const withoutMount = await inspect();
+    expect(withoutMount.data.warning_count).toBe(1);
+    expect(withoutMount.data.critical_count).toBe(0);
+    const stale = withoutMount.data.servers[0];
+    expect(stale.health_status).toBe('warning');
+    expect(stale.metrics_fresh).toBe(true);
+    expect(stale.network_score).toBeNull();
+    expect(stale.io_score).toBeNull();
+    expect(stale.metrics_summary).toMatchObject({ cpu_usage_pct: 23, disk_usage_pct: null, load_1min: 1,
+      disk_io_time_ms: null, network_errors_per_second: 0, network_drops_per_second: 0 });
+
+    await publish([
+      mount('/data', now - 10_000, 0.94),
+      mount('/root', now - 10_000, 0.41),
+      events('drop', 'out', intervalStart, 106),
+      events('drop', 'out', intervalEnd, 106),
+    ]);
+    // The transmit error series was already registered with its baseline.
+    await seed([events('error', 'out', intervalEnd, 1030)]);
+    const report = await inspect();
+    const entry = report.data.servers[0];
+    expect(report.data.critical_count).toBe(1);
+    expect(entry.health_status).toBe('critical');
+    expect(entry.disk_score).toBe(20);
+    expect(entry.network_score).toBe(20);
+    expect(entry.io_score).toBeNull();
+    expect(entry.metrics_summary).toMatchObject({ disk_usage_pct: 94, network_errors_per_second: 0.5, network_drops_per_second: 0,
+      network_errors: null, network_drops: null, disk_io_time_ms: null });
+    for (const format of ['html', 'md']) {
+      const response = await get(`/api/servers/reports?format=${format}`);
+      expect(response.headers()['content-type']).toContain(format === 'html' ? 'text/html' : 'text/markdown');
+      const content = await response.text();
+      expect(content).toContain(host);
+      expect(content).toContain('1 台服务器存在严重问题');
+      expect(content).toContain('94%');
+      expect(content).toContain('错误 0.5 次/秒');
+      expect(content).toContain('丢包 0 次/秒');
+      expect(content).toContain('缺少有效 I/O 样本');
+      expect(content).not.toContain('96%');
+    }
+    expect(report.content).toContain('94%');
+    expect(report.content).toContain('缺少有效 I/O 样本');
+    expect(report.content).not.toContain('96%');
+    expect(await (await get(`/api/reports/${report.id}/download?format=html`)).text()).toBe(report.content);
+
+    const legacy = { ...stale.metrics_summary, network_errors: 3, network_drops: 2, disk_io_time_ms: 200 };
+    delete legacy.network_errors_per_second;
+    delete legacy.network_drops_per_second;
+    const historicalContent = '<p>MAX240 历史巡检报告</p>';
+    const historicalData = { ...withoutMount.data, servers: [{ ...stale, network_score: 60, io_score: 80, metrics_summary: legacy }] };
+    const [historical] = await pool.execute(`INSERT INTO reports (name,type,format,server_id,content,data,status)
+      VALUES ('MAX240 历史巡检报告','server_health','html',?,?,?,'completed')`,
+    [server.id, historicalContent, JSON.stringify(historicalData)]);
+    const historicalPath = `/api/reports/${historical.insertId}`;
+    const savedHistory = await (await get(historicalPath)).json();
+    expect(savedHistory.data.servers[0].metrics_summary).toEqual(legacy);
+    expect(await (await get(`${historicalPath}/download?format=html`)).text()).toBe(historicalContent);
+    await writeFile(`${output}/formal-server-report.json`, JSON.stringify({
+      formalMountRecordedAt: iso(now - 6 * MINUTE), withoutMount: stale.metrics_summary, partialNetworkScore: stale.network_score,
+      persisted: { id: report.id, status: entry.health_status, networkScore: entry.network_score, summary: entry.metrics_summary },
+      historical: { id: savedHistory.id, counts: [legacy.network_errors, legacy.network_drops] }, modelCalls,
+    }, null, 2));
+  } finally {
+    await pool.execute('DELETE FROM reports WHERE server_id=?', [server.id]);
+    await pool.execute('DELETE FROM metric_policy_bindings WHERE resource_key=?', [resourceKey]);
+    await pool.execute('DELETE FROM servers WHERE id=?', [server.id]);
+  }
 });
 
 test('maintenance revisions from real HTTP remain half-open and visible in the same history context', async ({ page, request }) => {

@@ -210,7 +210,7 @@ export class MetricConsumerService {
     return { resource: ref, evaluated_at: now, metrics };
   }
 
-  async query(actor: ActorContext, input: unknown) {
+  async query(actor: ActorContext, input: unknown, latestRateMetrics: readonly string[] = []) {
     const q = ConsumerQuerySchema.parse(input), now = this.clock();
     actor = await this.authorize(actor, q.resource);
     const catalog = await this.discover(actor, q.resource);
@@ -334,7 +334,7 @@ export class MetricConsumerService {
           }
           const buckets = q.history && this.configurationAt
             ? await aggregateHistory(request, await (queryStore.readWindow ? queryStore.readWindow(series, from, to) : queryStore.queryWindow(series, from, to)), configurationAt)
-            : await service.query(request);
+            : await service.query(request, !q.history && latestRateMetrics.includes(id) ? 'latest_complete' : 'bucket');
           metric.series.push({ dimensions: dimension, buckets });
         }
       }

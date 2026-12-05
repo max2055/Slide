@@ -8,6 +8,7 @@ import { operationsStyles } from '../views/operations-styles.ts';
 import './app-card.ts';
 
 type Result = InvestigationResultPage['items'][number];
+const isClarificationOnly = (result: Result) => result.result.execution?.reasonCode === 'INVESTIGATION_CLARIFICATION_ONLY';
 /** A projection of persisted records. No model, new fact, case publication or lifecycle write. */
 export function handoffText(detail: InvestigationRecord, result?: Result, latestValidResult?: Result): string {
   const lines = [`调查交接草案：${detail.title}`, `来源调查：${detail.id} · 调查版本 ${detail.version}`,
@@ -22,13 +23,18 @@ export function handoffText(detail: InvestigationRecord, result?: Result, latest
   const r = effective.result;
   lines.push(`原调查链接：/workbench?investigation=${encodeURIComponent(detail.id)}&resultVersion=${effective.version}`);
   if (result && latestValidResult && latestValidResult.version !== result.version) {
-    const selectedRejected = result.result.execution?.reasonCode === 'INVESTIGATION_ANALYSIS_REJECTED'
+    const selectedWithoutConclusion = isClarificationOnly(result) || result.result.execution?.reasonCode === 'INVESTIGATION_ANALYSIS_REJECTED'
       || ((result.result.claims ?? []).length === 0 && result.result.execution?.state !== 'completed');
-    if (selectedRejected) {
+    if (selectedWithoutConclusion) {
       lines.push(`当前选中版本 V${result.version} 无有效定论，最近一条有效结论见 V${latestValidResult.version}：${latestValidResult.result.summary}`);
     } else {
       lines.push(`说明：当前选中历史结果 V${result.version}，最新有效结论另有 V${latestValidResult.version}。`);
     }
+  }
+  if (isClarificationOnly(effective)) {
+    return [...lines, `结果 V${effective.version}：${effective.id} · Run ${effective.runId}`, `保存时间：${r.createdAt}`,
+      `待澄清事项：${r.summary}`, ...(r.unresolvedQuestions ?? []).map(question => `- ${question}`),
+      '当前证据不足，根因与恢复仍待核实。'].join('\n');
   }
   const claims = r.claims ?? [];
   const hypotheses = r.hypotheses ?? [];
@@ -119,7 +125,7 @@ export class InvestigationHandoff extends LitElement {
     const plans=this.actions.data,records=this.feedback.data;
     const validConcluded = [...this.results]
       .sort((a, b) => b.version - a.version)
-      .find(item => item.result.execution?.reasonCode !== 'INVESTIGATION_ANALYSIS_REJECTED'
+      .find(item => !isClarificationOnly(item) && item.result.execution?.reasonCode !== 'INVESTIGATION_ANALYSIS_REJECTED'
         && ((item.result.claims ?? []).length > 0 || item.result.execution?.state === 'completed'));
     const humanMeasurements = (records?.items ?? [])
       .filter(r => r.command.note?.trim() || r.verification)
