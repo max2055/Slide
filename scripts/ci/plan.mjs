@@ -52,11 +52,13 @@ export function requiredJobs(plan) {
   }
   if (plan.integration && !plan.browser) throw new Error('Integration requires browser checks');
   if (plan.rollout && !plan.api) throw new Error('Rollout requires the full SQL candidate');
+  if (plan.packedCode !== undefined && typeof plan.packedCode !== 'boolean') throw new Error('Invalid CI packed code selection');
   if (!plan.code && [plan.api, plan.browser, plan.integration, plan.recovery, plan.sandbox, plan.rollout, plan.artifact].some(Boolean)) {
     throw new Error('Documentation-only selection cannot require code checks');
   }
   return {
-    backend: plan.code, frontend: plan.code, 'agent-core': plan.code, 'sandbox-controller': plan.code, security: true,
+    backend: plan.code, frontend: plan.code, 'agent-core': plan.code && !plan.packedCode,
+    'sandbox-controller': plan.code && !plan.packedCode, security: true,
     browser: plan.browser, 'browser-qualification': plan.integration, 'browser-edge-qualification': plan.integration,
     'investigation-workspace-qualification': plan.integration,
     'recovery-qualification': plan.recovery, 'investigation-api-qualification': plan.api,
@@ -90,6 +92,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     paths = execFileSync('git', ['diff', '--name-only', '--no-renames', '-z', `${base}...${head}`, '--'], { encoding: 'utf8' }).split('\0').filter(Boolean);
   }
   const plan = planChecks(eventName, paths);
+  plan.packedCode = plan.code && process.env.CI_PACK_CODE === 'true';
   requiredJobs(plan);
   const output = [`selection=${JSON.stringify(plan)}`, ...Object.entries(plan).map(([key, value]) => `${key}=${value}`)].join('\n') + '\n';
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, output);

@@ -20,6 +20,7 @@ export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"
 controller_pid=''
+nonce_start_pid=''
 mysql_container="slide-t12-nonce-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 # The SQL fixture uses the runner's separate stock daemon. Only sandbox jobs
 # use DOCKER_HOST/rootless; neither daemon socket is mounted into those jobs.
@@ -30,6 +31,8 @@ cleanup() {
   set +e
   if [[ -n "$controller_pid" ]]; then kill -TERM "$controller_pid" 2>/dev/null || true; wait "$controller_pid" || true; fi
   docker ps -aq --filter name=slide-sandbox- | xargs -r docker rm -f > "$out/job-cleanup.log" 2>&1
+  # Finish a pending launch before inspecting the fixture by name.
+  if [[ -n "$nonce_start_pid" ]]; then wait "$nonce_start_pid" || result=1; fi
   if "${fixture_docker[@]}" inspect "$mysql_container" >/dev/null 2>&1; then
     "${fixture_docker[@]}" stop --timeout 10 "$mysql_container" > "$out/nonce-cleanup.log" 2>&1
     "${fixture_docker[@]}" rm -v "$mysql_container" >> "$out/nonce-cleanup.log" 2>&1
@@ -61,6 +64,13 @@ task_codename="$(. /etc/os-release && printf '%s' "$VERSION_CODENAME")"
 printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' "$(dpkg --print-architecture)" "$task_codename" | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
 sudo apt-get update -qq
 sudo apt-get install -y uidmap dbus-user-session slirp4netns docker-ce-rootless-extras
+# Once host packages are installed, the stock daemon can pull and initialize
+# the nonce database while the separate rootless daemon is being started.
+if [[ "${CI_BENCHMARK_LEGACY:-false}" != true ]]; then
+  "${fixture_docker[@]}" run --detach --pull=always --name "$mysql_container" \
+    -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -p 127.0.0.1::3306 mysql:8.4 > "$out/nonce-startup.log" 2>&1 &
+  nonce_start_pid=$!
+fi
 sudo loginctl enable-linger "$(id -un)"
 sudo mkdir -p /etc/systemd/system/user@.service.d
 printf '[Service]\nDelegate=yes\n' | sudo tee /etc/systemd/system/user@.service.d/slide-qualification.conf >/dev/null
@@ -82,7 +92,7 @@ docker info --format '{{json .SecurityOptions}}' | tee "$out/security-options.js
 docker info --format '{{json .SecurityOptions}}' | grep -q rootless
 
 for image in node:24-alpine python:3.12-alpine; do docker pull "$image"; done
-"${fixture_docker[@]}" pull mysql:8.4
+if [[ -z "$nonce_start_pid" ]]; then "${fixture_docker[@]}" pull mysql:8.4; fi
 "${fixture_docker[@]}" info --format '{{json .SecurityOptions}}' > "$out/nonce-daemon-security-options.json"
 node_image="$(docker image inspect node:24-alpine --format '{{index .RepoDigests 0}}')"
 python_image="$(docker image inspect python:3.12-alpine --format '{{index .RepoDigests 0}}')"
@@ -91,7 +101,14 @@ printf '%s\n' "$SANDBOX_IMAGES" > "$out/runtime-images.json"
 export SANDBOX_CONTROLLER_SECRET="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')"
 export SANDBOX_NONCE_DB_PASSWORD="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')"
 export SANDBOX_NONCE_DB_HOST=127.0.0.1 SANDBOX_NONCE_DB_NAME=t12_nonce SANDBOX_NONCE_DB_USER=t12_controller
-"${fixture_docker[@]}" run -d --name "$mysql_container" -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -p 127.0.0.1::3306 mysql:8.4 >/dev/null
+if [[ -n "$nonce_start_pid" ]]; then
+  nonce_start_code=0
+  wait "$nonce_start_pid" || nonce_start_code=$?
+  nonce_start_pid=''
+  if (( nonce_start_code != 0 )); then cat "$out/nonce-startup.log" >&2; exit "$nonce_start_code"; fi
+else
+  "${fixture_docker[@]}" run -d --name "$mysql_container" -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -p 127.0.0.1::3306 mysql:8.4 >/dev/null
+fi
 export SANDBOX_NONCE_DB_PORT="$("${fixture_docker[@]}" port "$mysql_container" 3306/tcp | awk -F: 'NR==1 {print $NF}')"
 ready=0
 for _ in $(seq 1 90); do

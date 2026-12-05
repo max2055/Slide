@@ -77,28 +77,75 @@ export function inspectKnownValues(file, text, values) {
     .map(line => ({ path: file, line, rule: 'known-value' }));
 }
 
-export function scanRepository({ cwd = process.cwd(), base, head, knownValues = [] } = {}) {
-  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'buffer', maxBuffer: 128 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+const gitBufferLimit = 128 * 1024 * 1024;
+
+function* committedFiles(runGit, ref, batch) {
+  const entries = runGit(['ls-tree', '-rlz', ref]).toString().split('\0').filter(Boolean);
+  const blobs = [];
+  let bytes = 0;
+  function* readBatch() {
+    if (!blobs.length) return;
+    const buffer = runGit(['cat-file', '--batch'], Buffer.from(blobs.map(blob => `${blob.id}\n`).join('')));
+    let offset = 0;
+    for (const { file, id, size } of blobs) {
+      const lineEnd = buffer.indexOf(10, offset);
+      if (lineEnd < 0 || buffer.toString('ascii', offset, lineEnd) !== `${id} blob ${size}`) {
+        throw new Error('INVALID_GIT_BLOB_HEADER');
+      }
+      offset = lineEnd + 1 + size;
+      if (buffer[offset] !== 10) throw new Error('INVALID_GIT_BLOB_LENGTH');
+      yield [file, buffer.subarray(lineEnd + 1, offset)];
+      offset++;
+    }
+    if (offset !== buffer.length) throw new Error('UNEXPECTED_GIT_BLOB_DATA');
+    blobs.length = 0;
+    bytes = 0;
+  }
+  for (const entry of entries) {
+    const separator = entry.indexOf('\t');
+    const file = entry.slice(separator + 1);
+    const [, type, id, length] = entry.slice(0, separator).trim().split(/\s+/);
+    const size = Number(length);
+    if (!batch || type !== 'blob' || size >= gitBufferLimit - 128) {
+      yield* readBatch();
+      yield [file, runGit(['show', `${ref}:${file}`])];
+      continue;
+    }
+    if (!Number.isSafeInteger(size) || size < 0 || !/^[a-f0-9]+$/.test(id)) throw new Error('INVALID_GIT_TREE_ENTRY');
+    const responseSize = size + 128;
+    if (bytes + responseSize > gitBufferLimit / 2 || blobs.length === 128) yield* readBatch();
+    blobs.push({ file, id, size });
+    bytes += responseSize;
+  }
+  yield* readBatch();
+}
+
+export function scanRepository({ cwd = process.cwd(), base, head, knownValues = [], batch = true } = {}) {
+  const runGit = (args, input) => execFileSync('git', args, {
+    cwd, input, encoding: 'buffer', maxBuffer: gitBufferLimit, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const git = (...args) => runGit(args);
   const commit = ref => git('rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`).toString().trim();
   if (head && !base) throw new Error('BASE_REQUIRED');
   const baseCommit = base ? commit(base) : undefined;
   const headCommit = head ? commit(head) : undefined;
   const treePaths = ref => git('ls-tree', '-r', '--name-only', '-z', ref).toString().split('\0').filter(Boolean);
-  const paths = headCommit ? treePaths(headCommit) : [...new Set(git('ls-files', '--cached', '--others', '--exclude-standard', '-z').toString().split('\0').filter(Boolean))];
   const oldPaths = new Set(baseCommit ? treePaths(baseCommit) : []);
   const findings = [];
   const binaryPaths = [];
   let textFiles = 0;
-  for (const file of paths) {
-    let bytes;
-    if (headCommit) bytes = git('show', `${headCommit}:${file}`);
-    else {
+  function* workingFiles() {
+    const paths = new Set(git('ls-files', '--cached', '--others', '--exclude-standard', '-z').toString().split('\0').filter(Boolean));
+    for (const file of paths) {
       try {
         if (!lstatSync(`${cwd}/${file}`).isFile()) throw new Error('NON_REGULAR_SCAN_INPUT');
-        bytes = readFileSync(`${cwd}/${file}`);
+        yield [file, readFileSync(`${cwd}/${file}`)];
       }
       catch (error) { if (error.code === 'ENOENT') continue; throw error; }
     }
+  }
+  const files = headCommit ? committedFiles(runGit, headCommit, batch) : workingFiles();
+  for (const [file, bytes] of files) {
     if (bytes.includes(0)) { binaryPaths.push(file); continue; }
     textFiles++;
     const text = bytes.toString('utf8');
@@ -131,7 +178,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (![2, 4].includes(args.length) || args[0] !== '--base' || (args.length === 4 && args[2] !== '--head')) throw new Error();
       base = args[1]; head = args[3];
     }
-    const result = scanRepository({ base, head, knownValues });
+    const result = scanRepository({ base, head, knownValues, batch: process.env.CI_BENCHMARK_LEGACY !== 'true' });
     // Structured output contains positions and fingerprints only, never matches.
     console.log(JSON.stringify(result, null, 2));
     process.exitCode = result.findings.length ? 1 : 0;

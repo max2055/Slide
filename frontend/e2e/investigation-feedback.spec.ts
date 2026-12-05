@@ -20,7 +20,8 @@ let fixture: Awaited<ReturnType<typeof startFeedbackFixture>>, vite: ViteDevServ
 test.beforeAll(async () => {
   fixture = await startFeedbackFixture(Number(process.env.T11_TEST_MYSQL_PORT));
   const api = await fixture.app.listen({ host: '127.0.0.1', port: 0 });
-  vite = await createServer({ root: resolve('.'), configFile: false, server: { host: '127.0.0.1', port: 0, proxy: { '/api': api } },
+  vite = await createServer({ root: resolve('.'), configFile: false, cacheDir: process.env.QUALIFICATION_VITE_CACHE_DIR,
+    server: { host: '127.0.0.1', port: 0, proxy: { '/api': api } },
     plugins: [{ name: 'feedback-test-page', configureServer(server) {
       server.middlewares.use('/t11-feedback', (_request, response) => {
         response.setHeader('Content-Type', 'text/html');
@@ -117,11 +118,12 @@ test('real JWT/HTTP/SQL feedback, human confirmation, closure and revoked read',
   expect(await closed.json()).toMatchObject({ verification: { evidenceIds: [fresh.id] } });
   await expect(page.getByRole('listitem').filter({ hasText: '关闭调查' })).toContainText('已验证恢复');
   expect((await fixture.rows('SELECT lifecycle,problem_status FROM investigations WHERE id=?', [seed.inv.id]))[0]).toMatchObject({ lifecycle: 'closed', problem_status: 'resolved' });
-  await page.screenshot({ path: 'test-results-feedback/feedback-desktop.png', fullPage: true });
+  const output = process.env.QUALIFICATION_BROWSER_OUTPUT_DIR ?? 'test-results-feedback';
+  await page.screenshot({ path: `${output}/feedback-desktop.png`, fullPage: true });
   await page.setViewportSize({ width: 375, height: 812 });
   await expect(page.getByRole('button', { name: '保存人工记录' })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-  await page.screenshot({ path: 'test-results-feedback/feedback-mobile.png', fullPage: true });
+  await page.screenshot({ path: `${output}/feedback-mobile.png`, fullPage: true });
   await fixture.rows('DELETE FROM instance_permissions WHERE user_id=101 AND instance_id=102');
   const response = await page.evaluate(async id => fetch(`/api/investigations/${id}/feedback`, { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } }).then(r => r.status), seed.inv.id);
   expect(response).toBe(404);

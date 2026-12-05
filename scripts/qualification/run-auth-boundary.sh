@@ -20,8 +20,13 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 if [[ "$stable" -lt 3 ]]; then echo "isolated authorization MySQL unavailable" >&2; exit 1; fi
+# These test files migrate different schemas on the same MySQL server. On a
+# runner shared by several qualifications their instance-wide migration lock
+# can exceed its deadline while other files are still initializing.
+vitest_options=(run)
+if [[ "${RECOVERY_SERIAL_MIGRATIONS:-false}" == true ]]; then vitest_options+=(--no-file-parallelism); fi
 AUTH_TEST_MYSQL_PORT="$port" AUTH_TEST_MYSQL_PASSWORD=qualification-test-password \
-  pnpm --filter slide-api exec vitest run src/auth/instance-boundary.mysql.test.ts \
+  pnpm --filter slide-api exec vitest "${vitest_options[@]}" src/auth/instance-boundary.mysql.test.ts \
     src/auth/require-instance-access.test.ts src/auth/security-boundaries.test.ts src/auth/chat-routes.test.ts \
     src/investigations/authorization.test.ts src/investigations/session-bridge.test.ts src/investigations/routes.test.ts \
     src/investigations/profile-routes.test.ts src/investigations/governance.mysql.test.ts

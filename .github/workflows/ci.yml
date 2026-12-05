@@ -1,4 +1,5 @@
 name: CI
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || 'optimized') || '' }}
 
 on:
   pull_request:
@@ -6,6 +7,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: Run the original scheduling on this same commit for comparison
+        type: boolean
+        default: false
   schedule:
     - cron: '23 18 * * *' # Daily 02:23 Asia/Shanghai
 
@@ -33,6 +39,7 @@ jobs:
       rollout: ${{ steps.select.outputs.rollout }}
       artifact: ${{ steps.select.outputs.artifact }}
       code: ${{ steps.select.outputs.code }}
+      packed-code: ${{ steps.select.outputs.packedCode }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,12 +63,15 @@ jobs:
           POLICY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           POLICY_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           POLICY_PR: ${{ github.event_name == 'pull_request' }}
+          CI_BENCHMARK_LEGACY: ${{ inputs.baseline == true }}
         run: |
           base="${POLICY_BASE:-HEAD^}"
           if [[ "$POLICY_PR" == true ]]; then base="$(git merge-base "$base" "$POLICY_HEAD")"; fi
           node scripts/ci/check-secrets.mjs --base "$base" --head "$POLICY_HEAD"
       - name: Select required qualification
         id: select
+        env:
+          CI_PACK_CODE: ${{ inputs.baseline != true }}
         run: node scripts/ci/plan.mjs
 
   security:
@@ -82,6 +92,26 @@ jobs:
         run: pnpm security:audit
       - name: Scan production source for committed secrets
         run: pnpm security:scan
+      - name: Run Agent Core and controller checks in parallel on this runner
+        if: needs.plan.outputs.packed-code == 'true'
+        run: |
+          (
+            set -e
+            pnpm --filter agent-core typecheck
+            pnpm --filter agent-core test
+            bash scripts/qualification/run-agent-runtime.sh --mode deterministic
+          ) &
+          agent=$!
+          (
+            set -e
+            pnpm --filter slide-sandbox-controller typecheck
+            pnpm --filter slide-sandbox-controller test
+          ) &
+          controller=$!
+          result=0
+          wait "$agent" || result=1
+          wait "$controller" || result=1
+          exit "$result"
       - name: Audit development dependencies (nightly, non-blocking)
         if: github.event_name == 'schedule'
         continue-on-error: true
@@ -149,7 +179,7 @@ jobs:
   agent-core:
     runs-on: ubuntu-latest
     needs: plan
-    if: needs.plan.outputs.code == 'true'
+    if: needs.plan.outputs.code == 'true' && needs.plan.outputs.packed-code == 'false'
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -169,7 +199,7 @@ jobs:
   sandbox-controller:
     runs-on: ubuntu-latest
     needs: plan
-    if: needs.plan.outputs.code == 'true'
+    if: needs.plan.outputs.code == 'true' && needs.plan.outputs.packed-code == 'false'
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -204,7 +234,12 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter slide-frontend exec playwright install --with-deps chromium
+      - name: Install Chromium on the baseline runner
+        if: inputs.baseline == true
+        run: pnpm --filter slide-frontend exec playwright install --with-deps chromium
+      - name: Verify the hosted Chromium environment
+        if: inputs.baseline != true
+        run: bash scripts/qualification/install-ci-chromium.sh
       # node:test stays outside Vitest's src/**/*.test.ts collection.
       # Run from frontend so Vite's root matches the config directory. Node 24
       # (.nvmrc) strips the Playwright config TypeScript. Chromium is the install above.
@@ -216,7 +251,23 @@ jobs:
         if: matrix.shard == 1
         working-directory: frontend
         run: node --experimental-strip-types --test playwright.parts-output-isolation.test.mjs
-      - run: pnpm --filter slide-frontend test:browser --shard=${{ matrix.shard }}/2
+      - name: Run the original audit shard
+        if: inputs.baseline == true
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ github.workspace }}/frontend/test-results-audit/shard-${{ matrix.shard }}/results.json
+        run: pnpm --filter slide-frontend test:browser --shard=${{ matrix.shard }}/2 --reporter=list,json
+      - name: Run two isolated audit shards on this runner
+        if: inputs.baseline != true
+        env:
+          BROWSER_LEG: ${{ matrix.shard }}
+        run: bash scripts/qualification/run-browser-shards.sh audit "$BROWSER_LEG"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-audit-${{ github.sha }}-leg-${{ matrix.shard }}
+          path: frontend/test-results-audit/shard-*/results.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Streaming reading and phase regression
         if: matrix.shard == 1
         run: pnpm --filter slide-frontend exec playwright test streaming-render.spec.ts --config playwright.streaming.config.ts --grep 'real phases'
@@ -226,6 +277,10 @@ jobs:
     needs: plan
     if: needs.plan.outputs.integration == 'true'
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(inputs.baseline == true && '["legacy"]' || '["tls-auth","sql-cron","runtime","feedback-streaming","bootstrap","bootstrap-upgrade"]') }}
     services:
       mysql:
         image: mysql:8.4
@@ -236,7 +291,7 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
           --health-interval=10s --health-timeout=5s --health-retries=10
       postgres:
-        image: postgres:16
+        image: ${{ (matrix.group == 'legacy' || matrix.group == 'sql-cron') && 'postgres:16' || '' }}
         env:
           POSTGRES_PASSWORD: qualification-test-password
           POSTGRES_DB: slide_qualification_pg
@@ -271,17 +326,45 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Verify the browser and NSS tooling for this group
+        if: matrix.group != 'legacy' && matrix.group != 'bootstrap' && matrix.group != 'bootstrap-upgrade'
+        env:
+          CI_BROWSER_GROUP: ${{ matrix.group }}
+        run: |
+          if [[ "$CI_BROWSER_GROUP" == 'tls-auth' ]] && ! command -v certutil >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y libnss3-tools
+          fi
+          bash scripts/qualification/install-ci-chromium.sh
+      - name: Run the isolated browser qualification group
+        if: matrix.group != 'legacy'
+        env:
+          CI_BROWSER_GROUP: ${{ matrix.group }}
+          CI_FULL_API: ${{ needs.plan.outputs.api }}
+          T06_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
+          T06_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
+          T11_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
+          T11_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
+          BOOTSTRAP_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
+          BOOTSTRAP_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
+        run: |
+          ingress=$(node -e 'const ips = Object.values(require("node:os").networkInterfaces()).flat(); const addr = ips.find(ip => ip.family === "IPv4" && !ip.internal); if (!addr) process.exit(1); console.log(addr.address)')
+          export QUALIFICATION_MYSQL_HOST="$ingress" QUALIFICATION_PG_HOST="$ingress"
+          bash scripts/qualification/run-browser-qualification.sh "$CI_BROWSER_GROUP"
       - name: Install isolated trusted TLS browser prerequisites
+        if: matrix.group == 'legacy'
         run: |
           sudo apt-get update
           sudo apt-get install -y libnss3-tools
           pnpm --filter slide-frontend exec playwright install --with-deps chromium
       - name: Trusted HTTPS same-origin WSS, messages, reconnect and revocation
+        if: matrix.group == 'legacy'
         env:
           T06_TEST_MYSQL_PORT: '3306'
           T06_TEST_MYSQL_PASSWORD: qualification-test-password
         run: pnpm --filter slide-frontend exec playwright test --config playwright.investigation-tls.config.ts
       - name: Bind database targets to the runner-owned service ingress
+        if: matrix.group == 'legacy'
         # New managed targets reject loopback. Both database services publish
         # their test ports on this disposable runner.
         run: |
@@ -296,6 +379,7 @@ jobs:
           appendFileSync(process.env.GITHUB_ENV, `QUALIFICATION_PG_HOST=${ingress.address}\n`);
           NODE
       - name: Login, authorization and persistent Agent cancellation
+        if: matrix.group == 'legacy'
         run: >-
           pnpm --filter slide-frontend exec playwright test
           release-critical-paths.spec.ts release-security.spec.ts agent-cancellation.spec.ts
@@ -305,12 +389,14 @@ jobs:
       # Each invocation owns a fresh managed API and its login rate-limit store.
       # Keep all R4 scenarios without sharing the earlier login burst or weakening auth.
       - name: SQL editor, boundary and approval browser qualification
+        if: matrix.group == 'legacy'
         run: >-
           pnpm --filter slide-frontend exec playwright test release-security.spec.ts sql-console-entry.spec.ts
           --grep 'direct SQL execution|concurrent approval reviews|approval cancellation and retry|SQL workbench editor'
           --workers=1
 
       - name: Production administrator bootstrap and upgrade regression
+        if: matrix.group == 'legacy'
         env:
           BOOTSTRAP_TEST_MYSQL_PORT: '3306'
           BOOTSTRAP_TEST_MYSQL_PASSWORD: qualification-test-password
@@ -319,14 +405,18 @@ jobs:
           pnpm --filter slide-api exec tsx tests/bootstrap-http.acceptance.ts
 
       - name: Runtime MySQL transaction and WebSocket qualification
+        if: matrix.group == 'legacy'
         run: bash scripts/qualification/run-agent-runtime.sh --mode mysql --runtime-only
       - name: Cron browser, real authenticated routes and durable completion
+        if: matrix.group == 'legacy'
         run: pnpm --filter slide-frontend exec playwright test cron-live.spec.ts --workers=1
       - name: Runtime candidate isolation and history
+        if: matrix.group == 'legacy'
         run: |
           node --experimental-vm-modules --test frontend/playwright.agent-runtime.config.test.mjs
           pnpm --filter slide-frontend exec playwright test agent-runtime.spec.ts --config playwright.agent-runtime.config.ts --workers=1
       - name: Feedback evaluation and runtime qualification
+        if: matrix.group == 'legacy'
         env:
           T11_TEST_MYSQL_PORT: '3306'
           T11_TEST_MYSQL_PASSWORD: qualification-test-password
@@ -335,22 +425,23 @@ jobs:
         run: |
           pnpm --filter slide-api exec tsx --test ../../tests/qualification/investigation-eval.test.ts ../../tests/qualification/investigation-real-eval.test.ts ../../tests/qualification/investigation-quality.test.ts ../../tests/qualification/investigation-runtime.mysql.test.ts
       - name: Feedback SQL when not covered by the full MySQL candidate
-        if: needs.plan.outputs.api != 'true'
+        if: matrix.group == 'legacy' && needs.plan.outputs.api != 'true'
         env:
           T11_TEST_MYSQL_PORT: '3306'
           T11_TEST_MYSQL_PASSWORD: qualification-test-password
         run: pnpm --filter slide-api exec vitest run src/investigations/feedback.mysql.test.ts src/investigations/feedback.production.mysql.test.ts
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (matrix.group == 'legacy' || matrix.group == 'tls-auth')
         with:
           name: investigation-qualification-${{ github.sha }}
           path: frontend/test-results-investigation-tls/
           include-hidden-files: true
           retention-days: 30
       - name: Streaming real MySQL, WebSocket, Gateway, UI and refresh
+        if: matrix.group == 'legacy'
         run: pnpm --filter slide-frontend exec playwright test --config playwright.streaming-live.config.ts
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (matrix.group == 'legacy' || matrix.group == 'feedback-streaming')
         with:
           name: streaming-qualification-${{ github.sha }}
           path: frontend/test-results-streaming-live/
@@ -374,6 +465,14 @@ jobs:
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
           --health-interval=10s --health-timeout=5s --health-retries=10
+      query-mysql:
+        image: ${{ inputs.baseline != true && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: qualification-test-password
+        ports: ['13306:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
+          --health-interval=10s --health-timeout=5s --health-retries=10
     env:
       DB_HOST: 127.0.0.1
       DB_PORT: '3306'
@@ -394,17 +493,53 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Install Chromium, Microsoft Edge and the isolated NSS trust tooling
+        if: inputs.baseline == true
         run: |
           sudo apt-get update
           sudo apt-get install -y libnss3-tools
           pnpm --filter slide-frontend exec playwright install --with-deps chromium
           pnpm --filter slide-frontend exec playwright install --with-deps msedge
       - name: "Edge critical paths: login, investigation terminal state, trusted HTTPS/WSS"
+        if: inputs.baseline == true
         env:
           T06_TEST_MYSQL_PORT: '3306'
           T06_TEST_MYSQL_PASSWORD: qualification-test-password
           SLIDE_TLS_BROWSER_CHANNEL: msedge
         run: pnpm --filter slide-frontend exec playwright test --config playwright.edge-ci.config.ts
+      - name: Instance query states with live MySQL and permissions
+        if: inputs.baseline == true
+        env:
+          MAX163_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
+          MAX163_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
+        run: pnpm --filter slide-frontend exec playwright test --config playwright.instance-query.config.ts
+      - name: Run Edge and instance-query in separate MySQL fixtures
+        if: inputs.baseline != true
+        env:
+          T06_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
+          T06_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
+          SLIDE_TLS_BROWSER_CHANNEL: msedge
+          MAX163_TEST_MYSQL_PORT: '13306'
+          MAX163_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
+        run: |
+          if ! command -v certutil >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y libnss3-tools
+          fi
+          bash scripts/qualification/install-ci-chromium.sh
+          if ! pnpm --filter slide-frontend exec node --input-type=module -e \
+            'import { chromium } from "@playwright/test"; const browser = await chromium.launch({ channel: "msedge" }); await browser.close();'; then
+            pnpm --filter slide-frontend exec playwright install --with-deps msedge
+          fi
+          QUALIFICATION_VITE_CACHE_DIR="$RUNNER_TEMP/edge-vite" \
+            pnpm --filter slide-frontend exec playwright test --config playwright.edge-ci.config.ts &
+          edge=$!
+          QUALIFICATION_VITE_CACHE_DIR="$RUNNER_TEMP/instance-query-vite" \
+            pnpm --filter slide-frontend exec playwright test --config playwright.instance-query.config.ts &
+          query=$!
+          result=0
+          wait "$edge" || result=1
+          wait "$query" || result=1
+          exit "$result"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -412,17 +547,12 @@ jobs:
           path: frontend/test-results-edge-critical/
           include-hidden-files: true
           retention-days: 30
-      - name: Instance query states with live MySQL and permissions
-        env:
-          MAX163_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
-          MAX163_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
-        run: pnpm --filter slide-frontend exec playwright test --config playwright.instance-query.config.ts
 
   # The investigation workspace specs own their isolated servers and fixture.
   # Running them beside the managed qualification steps cuts the former
   # single-job wall time roughly in half; the two jobs share no runtime state.
-  # Playwright shards the 79 tests across two runners so a slow spec cannot
-  # hold the whole job.
+  # The two runners each host two isolated Playwright processes. The baseline
+  # uses the original two shards for a same-commit comparison.
   investigation-workspace-qualification:
     runs-on: ubuntu-24.04
     needs: plan
@@ -452,14 +582,29 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Install Chromium for the workspace fixture
+        if: inputs.baseline == true
         run: pnpm --filter slide-frontend exec playwright install --with-deps chromium
+      - name: Verify the hosted Chromium environment
+        if: inputs.baseline != true
+        run: bash scripts/qualification/install-ci-chromium.sh
       - name: Investigation workspace real SQL, JWT, HTTP, WS and browser acceptance
+        if: inputs.baseline == true
         env:
           T06_TEST_MYSQL_PORT: '3306'
           T06_TEST_MYSQL_PASSWORD: qualification-test-password
           T11_TEST_MYSQL_PORT: '3306'
           T11_TEST_MYSQL_PASSWORD: qualification-test-password
-        run: pnpm --filter slide-frontend exec playwright test --config playwright.investigation.config.ts --shard=${{ matrix.shard }}/2
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ github.workspace }}/frontend/test-results-investigation/shard-${{ matrix.shard }}/results.json
+        run: pnpm --filter slide-frontend exec playwright test --config playwright.investigation.config.ts --shard=${{ matrix.shard }}/2 --reporter=list,json
+      - name: Run two isolated investigation workspace shards on this runner
+        if: inputs.baseline != true
+        env:
+          BROWSER_LEG: ${{ matrix.shard }}
+          T06_TEST_MYSQL_PORT: '3306'
+          T06_TEST_MYSQL_PASSWORD: qualification-test-password
+          T11_TEST_MYSQL_PORT: '3306'
+          T11_TEST_MYSQL_PASSWORD: qualification-test-password
+        run: bash scripts/qualification/run-browser-shards.sh workspace "$BROWSER_LEG"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -469,10 +614,9 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-  # The recovery scripts each provision their own disposable MySQL/PostgreSQL
-  # containers with unique names and ports; the groups share no runtime state.
-  # Keep the original script order inside every group. Splitting the former
-  # environment/scenarios pair five ways removes their serial long poles.
+  # Recovery scripts own their disposable containers. The four optimized legs
+  # run independent scenarios together, retaining order inside each scenario.
+  # The five original legs remain available for a same-commit baseline.
   recovery-qualification:
     runs-on: ubuntu-latest
     needs: plan
@@ -481,7 +625,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [environment-startup, environment-recovery, environment-stability, scenarios-authority, scenarios-delivery]
+        group: ${{ fromJSON(inputs.baseline == true && '["environment-startup","environment-recovery","environment-stability","scenarios-authority","scenarios-delivery"]' || '["startup","recovery","stability","scenarios"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -492,6 +636,12 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Run isolated recovery scenarios on this runner
+        if: inputs.baseline != true
+        env:
+          RECOVERY_GROUP: ${{ matrix.group }}
+          RECOVERY_FULL_API: ${{ needs.plan.outputs.api }}
+        run: bash scripts/qualification/run-recovery-group.sh "$RECOVERY_GROUP"
       - name: Empty database and repeat startup
         if: matrix.group == 'environment-startup'
         run: bash scripts/qualification/run-environment.sh bootstrap-upgrade
@@ -508,7 +658,7 @@ jobs:
         if: matrix.group == 'environment-recovery'
         run: bash scripts/qualification/run-report-recovery.sh
       - uses: actions/upload-artifact@v4
-        if: always() && matrix.group == 'environment-recovery'
+        if: always() && (matrix.group == 'environment-recovery' || matrix.group == 'recovery')
         with:
           name: recovery-initialization-${{ github.sha }}
           path: .qualification/report-recovery/
@@ -543,12 +693,9 @@ jobs:
         if: matrix.group == 'scenarios-delivery' && needs.plan.outputs.api != 'true'
         run: bash scripts/qualification/run-alert-event-transitions.sh
 
-  # These modes each provision a disposable MySQL server and consume no artifacts
-  # from the unit jobs. Keep serial test workers within each isolated server.
-  # Eight hash-ordered shards cover the ordinary suite; the largest file gets a
-  # dedicated shard so it cannot stack behind another slow file in one leg.
-  # Every leg still uses its own isolated MySQL pair (the exec leg needs only
-  # the 8.4 server), so the isolated-database contract is unchanged.
+  # Each optimized leg runs two duration-balanced serial workers, each with its
+  # own disposable server. The baseline retains eight Vitest shards and the
+  # dedicated execution recovery leg.
   investigation-api-qualification:
     runs-on: ubuntu-24.04
     needs: plan
@@ -557,7 +704,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, exec]
+        shard: ${{ fromJSON(inputs.baseline == true && '[1,2,3,4,5,6,7,8,"exec"]' || '[1,2,3,4,5,6,7,8,9]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -569,11 +716,19 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Install browser for API suites with Chromium coverage
+        if: inputs.baseline == true
         run: pnpm --filter slide-frontend exec playwright install --with-deps chromium
       - name: Full API candidate against isolated MySQL (shard ${{ matrix.shard }})
+        if: inputs.baseline == true
         env:
           T12_API_SHARD: ${{ matrix.shard }}
         run: T12_OUTPUT_DIR="$GITHUB_WORKSPACE/.qualification/t12/api-shard-${{ matrix.shard }}" bash scripts/qualification/run-investigation-rollout.sh --api
+      - name: Run independently isolated API workers in this leg
+        if: inputs.baseline != true
+        env:
+          API_LEG: ${{ matrix.shard }}
+          T12_OUTPUT_DIR: ${{ github.workspace }}/.qualification/t12/api-shard-${{ matrix.shard }}
+        run: node scripts/qualification/run-api-matrix.mjs "$API_LEG" 9
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -625,6 +780,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Real rootless controller, nonce MySQL and runtime security gate
+        env:
+          CI_BENCHMARK_LEGACY: ${{ inputs.baseline == true }}
         run: bash scripts/qualification/run-rootless-sandbox.sh --runtime-only
       - uses: actions/upload-artifact@v4
         if: always()

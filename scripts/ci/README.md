@@ -17,7 +17,9 @@ the boundaries illustrated below. [Selector](./plan.mjs) · [Selection tests](./
 | `apps/db-ops-api/src/metrics/storage.ts` | The same checks as the workflow example, plus browser and SQL-backed browser qualification. |
 | `apps/db-ops-api/src/alert-evaluator.ts` | Full candidate, including rootless sandbox, rollout capacity and packaging. |
 
-The base code jobs are `backend`, `frontend`, `agent-core` and `sandbox-controller`.
+The base code checks cover the backend, frontend, Agent Core and sandbox
+controller. The default schedule runs the last two on the `security` runner
+when code checks are selected. A failure in either fails that job and the gate.
 Mixed changes combine their selections. A cross-cutting or unclassified code path,
 generated contract JSON or an empty diff selects the full candidate. Main pushes,
 scheduled runs and manual runs also select the full candidate.
@@ -27,16 +29,18 @@ scheduled runs and manual runs also select the full candidate.
 - `backend` owns the ordinary API suite when the full MySQL candidate is not
   selected. Otherwise `investigation-api-qualification` runs the complete suite,
   including the ordinary tests and all enabled SQL gates. They never both run
-  the same full API suite in one workflow. The suite is split into eight
-  `--shard=<i>/8` legs plus one `exec` leg dedicated to
-  `execution-recovery.mysql.test.ts`; each leg has its own isolated MySQL (the
-  `exec` leg needs only the 8.4 server). The union of the legs is the same
-  complete candidate as the former single job.
+  the same full API suite in one workflow. Each matrix leg runs two serial
+  Vitest processes with separate MySQL servers. Their assignments come from
+  the full Vitest inventory and historical file timings. Execution recovery
+  cases are assigned to independent groups. Each worker verifies its result
+  file against its assigned inventory, and starts MySQL 9.6 or Chromium when
+  its assigned tests use them.
 - `investigation-workspace-qualification` owns the Investigation browser
-  configuration, including both feedback specs, split into two Playwright
-  shards. `browser` runs the frontend audit matrix in two Playwright shards
-  (the streaming regression stays on shard 1). `browser-qualification` owns
-  TLS/login/runtime/cron/candidate-isolation/streaming.
+  configuration, including both feedback specs. That suite and the `browser`
+  audit each run four Playwright shards on two runners. The streaming audit
+  regression stays on the first runner. `browser-qualification` owns
+  TLS/login/runtime/cron/candidate-isolation/streaming and the production
+  administrator initialization and upgrade scenarios, grouped by fixture.
   `browser-edge-qualification` owns Edge critical paths and instance-query.
   Feedback evaluation/runtime qualification remains; its SQL files run
   separately only when the full API candidate is not selected.
@@ -52,18 +56,22 @@ scheduled runs and manual runs also select the full candidate.
   across all text paths, including documentation and tests. Rootless CI
   uses `--runtime-only` for security tests, deployment checks and real sandbox
   execution. Standalone rootless and release-security commands keep all scans.
-- Recovery scripts retain their separate process/container failure scenarios,
-  split into five independent groups; they are not removed merely because some
-  test files overlap the API suite.
-- The `scenarios-delivery` recovery group covers analysis dispatch recovery,
-  metric retention, source-job leases and alert-event transitions. Webhook
-  recovery has separate test fixtures.
+- Recovery scripts retain their separate process/container failure scenarios.
+  Four runners group independent work with separate disposable fixtures.
+  Analysis dispatch recovery, alert-event transitions and instance removal
+  run there only when the full MySQL API suite is absent.
 - Packaging still performs a build with its traceable build ID and the rollback
   drill. It runs for full candidates, including packaging/CI changes on PRs.
 
 Use `pnpm --filter slide-frontend test:browser` for ordinary desktop browser
 regressions. The historical `run-MAX-*.sh` browser wrappers are opt-in
 qualification entry points with their own fixtures.
+
+To compare schedules on one commit, dispatch `CI` twice on the same ref, once
+with `baseline=true` and once with the default `baseline=false`. Wait for each
+run before dispatching the next so they use the runner pool independently.
+Both runs execute the full candidate, including its publication and rollback
+gate. Use the Actions run SHA and job timestamps when comparing results.
 
 ## Failure propagation
 

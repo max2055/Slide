@@ -10,17 +10,23 @@ import mysql from 'mysql2/promise';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { trackBootstrapProcess } from './bootstrap-process.js';
+const scenario = process.argv[2] ?? 'all';
+assert(process.argv.length <= 3 && ['all', 'invalid-config', 'fresh-install', 'legacy-upgrade', 'legacy-takeover'].includes(scenario),
+  'Expected one bootstrap scenario: all, invalid-config, fresh-install, legacy-upgrade, or legacy-takeover');
 const port = Number(process.env.BOOTSTRAP_TEST_MYSQL_PORT);
 assert(port, 'Dedicated BOOTSTRAP_TEST_MYSQL_PORT required');
 const root = resolve('../..');
-const output = resolve(root, 'outputs/max267-http');
-mkdirSync(output, { recursive: true });
+const outputRoot = resolve(root, 'outputs/max267-http');
+mkdirSync(outputRoot, { recursive: true });
+const output = scenario === 'all' ? outputRoot : mkdtempSync(join(outputRoot, `${scenario}-`));
 const config = { host: '127.0.0.1', port, user: 'root', password: process.env.BOOTSTRAP_TEST_MYSQL_PASSWORD ?? '' };
 const admin = mysql.createPool(config);
 const database = `max267_http_${randomUUID().replaceAll('-', '')}`;
 const freePort = () => new Promise<number>(done => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = (s.address() as any).port; s.close(() => done(p)); }); });
 const httpPort = await freePort(), wsPort = await freePort();
+const originDirectory = mkdtempSync(join(tmpdir(), 'slide-bootstrap-origins-'));
 const env = { ...process.env, NODE_ENV: 'production', DB_HOST: config.host, DB_PORT: String(port), DB_USER: 'root', DB_PASSWORD: config.password, DB_NAME: database,
+ ...(scenario === 'all' ? {} : { AGENT_WORKSPACE: join(originDirectory, 'agent') }),
  JWT_SECRET_KEY: '\n' + randomBytes(32).toString('hex') + '\n', ENCRYPTION_KEY: randomBytes(32).toString('base64'), INITIAL_ADMIN_USERNAME: 'operator', INITIAL_ADMIN_PASSWORD: 'synthetic-operator-password', PORT: String(httpPort), AGENT_WS_HOST: '127.0.0.1', AGENT_WS_PORT: String(wsPort), PROMPT_HOT_RELOAD: 'false', CORS_ORIGINS: `http://127.0.0.1:${httpPort}` };
 let sequence = 0;
 let applicationReady = false;
@@ -78,12 +84,9 @@ async function permissions(token: string, expected: number) {
   assert.equal(r.status, expected, 'JWT with live actor checks');
   console.log(`HTTP JWT/live permissions: ${r.status}`);
 }
-await admin.query(`CREATE DATABASE ${database}`);
 let pool = mysql.createPool({ ...config, database });
-const originDirectory = mkdtempSync(join(tmpdir(), 'slide-bootstrap-origins-'));
-let businessError: unknown;
-try {
-  assert.equal(await completed(launch(['init-db'])), 0);
+
+async function assertInvalidJwtStartups() {
   for (const [name, value] of [
     ['missing', undefined], ['empty', ''], ['spaces', ' '.repeat(32)],
     ['tabs/newlines', '\t\r\n '.repeat(8)], ['Unicode whitespace', '\u00a0\u2003\u2028\u3000'.repeat(8)],
@@ -103,6 +106,9 @@ try {
     await stop();
     console.log(`MAX-266 JWT ${name}: nonzero exit, no HTTP listener, no secret disclosure: PASS`);
   }
+}
+
+async function assertFreshInstall() {
   // Startup constructs a provider but this test never invokes it. Keep all endpoints local.
   await pool.query("UPDATE llm_providers SET enabled=0,is_default=0");
   await pool.query("UPDATE llm_providers SET enabled=1,is_default=1,supports_function_call=1,api_format='openai-completions',api_base_url='http://127.0.0.1:9' WHERE name='ollama'");
@@ -119,11 +125,38 @@ try {
   await start(); await login('operator', env.INITIAL_ADMIN_PASSWORD, 200); await stop();
   assert.deepEqual((await pool.query('SELECT migration_id,checksum,status FROM app_schema_migrations ORDER BY migration_id'))[0], ledger);
   console.log('Production init-db, start, restart and ledger preservation: PASS');
+}
+
+async function assertInvalidAdminStartup() {
+  let listenerSeen = false;
+  const invalid = launch(['start'], { INITIAL_ADMIN_PASSWORD: '' });
+  for (let attempt = 0; invalid.exitCode === null && invalid.signalCode === null && attempt < 1200; attempt++) {
+    try { await fetch(`${base}/api/health`); listenerSeen = true; } catch {}
+    await delay(50);
+  }
+  assert.notEqual(invalid.exitCode, null, 'invalid startup must terminate');
+  assert.notEqual(invalid.exitCode, 0); assert.equal(listenerSeen, false);
+  await stop();
+  console.log('Invalid production bootstrap config: nonzero exit, HTTP listener never available: PASS');
+}
+
+let businessError: unknown;
+try {
+  await admin.query(`CREATE DATABASE ${database}`);
+  if (scenario === 'all' || scenario === 'invalid-config' || scenario === 'fresh-install') {
+    assert.equal(await completed(launch(['init-db'])), 0);
+  }
+  if (scenario === 'all' || scenario === 'invalid-config') await assertInvalidJwtStartups();
+  if (scenario === 'all' || scenario === 'fresh-install') await assertFreshInstall();
   for (const takeover of [false, true]) {
-    await pool.end();
-    await admin.query(`DROP DATABASE ${database}`);
-    await admin.query(`CREATE DATABASE ${database}`);
-    pool = mysql.createPool({ ...config, database });
+    const upgradeScenario = takeover ? 'legacy-takeover' : 'legacy-upgrade';
+    if (scenario !== 'all' && scenario !== upgradeScenario) continue;
+    if (scenario === 'all') {
+      await pool.end();
+      await admin.query(`DROP DATABASE ${database}`);
+      await admin.query(`CREATE DATABASE ${database}`);
+      pool = mysql.createPool({ ...config, database });
+    }
     assert.equal(await completed(launch(['init-db'], { NODE_ENV: 'development' })), 0);
     await pool.query("UPDATE llm_providers SET enabled=0,is_default=0");
     await pool.query("UPDATE llm_providers SET enabled=1,is_default=1,supports_function_call=1,api_format='openai-completions',api_base_url='http://127.0.0.1:9' WHERE name='ollama'");
@@ -297,16 +330,7 @@ try {
     console.log('Upgrade: proven development seed credentials and both prior sessions rejected: PASS');
     if (takeover) console.log('Cross-session init-db --baseline: old cutoff excluded both seeds; missing and cutoff-only classifications blocked before HTTP startup; complete classification preserved the adopted ledger: PASS');
   }
-  let listenerSeen = false;
-  const invalid = launch(['start'], { INITIAL_ADMIN_PASSWORD: '' });
-  for (let attempt = 0; invalid.exitCode === null && invalid.signalCode === null && attempt < 1200; attempt++) {
-    try { await fetch(`${base}/api/health`); listenerSeen = true; } catch {}
-    await delay(50);
-  }
-  assert.notEqual(invalid.exitCode, null, 'invalid startup must terminate');
-  assert.notEqual(invalid.exitCode, 0); assert.equal(listenerSeen, false);
-  await stop();
-  console.log('Invalid production bootstrap config: nonzero exit, HTTP listener never available: PASS');
+  if (scenario === 'all' || scenario === 'invalid-config') await assertInvalidAdminStartup();
 } catch (error) {
   businessError = error;
   throw error;

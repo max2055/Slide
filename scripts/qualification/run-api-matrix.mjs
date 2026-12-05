@@ -1,0 +1,93 @@
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { buildApiPlan, executionRecovery, testNamePattern, verifyWorkerReport } from './api-matrix-plan.mjs';
+
+const root = resolve(import.meta.dirname, '../..');
+const apiRoot = resolve(root, 'apps/db-ops-api');
+const wrapper = resolve(import.meta.dirname, 'run-investigation-rollout.sh');
+const children = new Set();
+
+function run(command, args, extraEnv) {
+  return new Promise((done, fail) => {
+    const child = spawn(command, args, { cwd: root, stdio: 'inherit', env: { ...process.env, ...extraEnv }, detached: true });
+    children.add(child);
+    child.once('error', fail);
+    child.once('close', (code, signal) => {
+      children.delete(child);
+      if (code === 0) done();
+      else fail(new Error(`${command} ${args[0]} failed (${signal ?? code})`));
+    });
+  });
+}
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => {
+    process.exitCode = signal === 'SIGINT' ? 130 : 143;
+    for (const child of children) {
+      if (child.pid) {
+        try { process.kill(-child.pid, signal); }
+        catch (error) { if (error.code !== 'ESRCH') throw error; }
+      }
+    }
+  });
+}
+
+const readJson = file => JSON.parse(readFileSync(file, 'utf8'));
+
+async function installChromium(statusFile) {
+  try {
+    await run('bash', [resolve(import.meta.dirname, 'install-ci-chromium.sh')]);
+    writeFileSync(statusFile, 'ready\n');
+  } catch (error) {
+    writeFileSync(statusFile, 'failed\n');
+    throw error;
+  }
+}
+
+async function runWorker(worker, output, browserStatus) {
+  const directory = resolve(output, `worker-${worker.id}`);
+  console.log(`API worker ${worker.id}: ${worker.files.length} files, ${worker.recoveryTests?.length ?? 0} recovery cases, MySQL 9.6=${worker.mysql96}, Chromium=${worker.chromium}`);
+  await run('bash', [wrapper, '--api-worker', ...worker.files.map(file => resolve(apiRoot, file))], {
+    T12_OUTPUT_DIR: directory,
+    T12_API_MYSQL96: worker.mysql96 ? '1' : '0',
+    T12_API_CHROMIUM_STATUS: worker.chromium ? browserStatus : '',
+    T12_API_RECOVERY_PATTERN: worker.recoveryTests ? testNamePattern(worker.recoveryTests) : '',
+  });
+  if (worker.files.length) verifyWorkerReport(apiRoot, readJson(resolve(directory, 'api.json')), worker.files);
+  if (worker.recoveryTests) verifyWorkerReport(apiRoot, readJson(resolve(directory, 'recovery.json')), [executionRecovery], worker.recoveryTests);
+}
+
+async function main() {
+  const [leg, legCount] = process.argv.slice(2).map(Number);
+  const workersPerLeg = Number(process.env.T12_API_WORKERS_PER_LEG ?? 2);
+  if (process.argv.length !== 4 || !Number.isSafeInteger(leg) || !Number.isSafeInteger(legCount) ||
+      leg < 1 || leg > legCount || legCount > 24 || ![1, 2, 3].includes(workersPerLeg)) {
+    throw new Error('Usage: node scripts/qualification/run-api-matrix.mjs <leg> <leg-count>');
+  }
+  const base = resolve(root, process.env.T12_OUTPUT_DIR || '.qualification/t12/api-matrix');
+  mkdirSync(base, { recursive: true });
+  const output = mkdtempSync(resolve(base, `leg-${leg}-`));
+  const filesPath = resolve(output, 'file-inventory.json');
+  const recoveryPath = resolve(output, 'recovery-inventory.json');
+  const vitest = ['--filter', 'slide-api', 'exec', 'vitest', 'list'];
+  await Promise.all([
+    run('pnpm', [...vitest, '--filesOnly', '--json', filesPath]),
+    run('pnpm', [...vitest, resolve(apiRoot, executionRecovery), '--json', recoveryPath], { AGENT_RUN_TEST_MYSQL_PORT: '1', T04_BROWSER_TEST: '1' }),
+  ]);
+  const legs = buildApiPlan(apiRoot, readJson(filesPath), readJson(recoveryPath), legCount, workersPerLeg);
+  const workers = legs[leg - 1];
+  writeFileSync(resolve(output, 'selection.json'), `${JSON.stringify({ leg, legCount, workers }, null, 2)}\n`);
+  const browserStatus = resolve(output, 'chromium-status');
+  const commands = workers.map(worker => runWorker(worker, output, browserStatus));
+  if (workers.some(worker => worker.chromium)) commands.push(installChromium(browserStatus));
+  const results = await Promise.allSettled(commands);
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      console.error(result.reason.message);
+      process.exitCode ||= 1;
+    }
+  }
+}
+
+main().catch(error => { console.error(error.message); process.exitCode ||= 1; });

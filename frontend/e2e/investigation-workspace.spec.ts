@@ -501,7 +501,8 @@ test('Profiles settings consumes readonly facts, responds to live SQL rejection 
     for (const width of [1440, 1366, 1920]) {
       await page.setViewportSize({ width, height: 950 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await page.screenshot({ path: `test-results/t06-profiles-${width}.png`, fullPage: true });
+      const output = process.env.QUALIFICATION_BROWSER_OUTPUT_DIR ?? 'test-results';
+      await page.screenshot({ path: `${output}/t06-profiles-${width}.png`, fullPage: true });
     }
     await env.pool.query("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=101 AND p.code='ai:view'");
     const denied = page.waitForResponse(r => r.url().endsWith('/api/investigation-profiles'));

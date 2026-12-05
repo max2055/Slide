@@ -16,14 +16,19 @@ import { dbConnection } from '../../apps/db-ops-api/src/db-connection.js';
 const exec = promisify(execFile);
 const root = resolve(import.meta.dirname, '../..');
 const api = join(root, 'apps/db-ops-api');
+const scenario = process.argv[2] ?? 'all';
+if (process.argv.length > 3 || !['all', 'startup', 'database-recovery', 'compose'].includes(scenario)) {
+  console.error('Usage: startup-readiness.test.ts [all|startup|database-recovery|compose]');
+  process.exit(64);
+}
 const directory = await mkdtemp(join(tmpdir(), 'slide-w07-'));
 const container = `slide-w07-${process.pid}`;
 const composeProject = `slide-w07-flags-${process.pid}`;
 const children: Array<{ child: ChildProcess; output: () => string; exit: Promise<unknown> }> = [];
 const events: string[] = [];
-const fakeProvider = createHttpServer((_request, response) => { response.writeHead(503, { 'content-type': 'application/json' }); response.end(JSON.stringify({ error: 'QUALIFICATION_MODEL_DISABLED' })); });
-fakeProvider.listen(0, '127.0.0.1'); await once(fakeProvider, 'listening');
-const fakeProviderPort = (fakeProvider.address() as { port: number }).port;
+let fakeProvider: ReturnType<typeof createHttpServer> | undefined;
+let mysqlRequested = false;
+let composeArgs: string[] | undefined;
 let pool: ReturnType<typeof mysql.createPool> | undefined;
 let lock: Awaited<ReturnType<typeof mysql.createConnection>> | undefined;
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -45,8 +50,11 @@ async function probe(port: number, path = '/api/health/ready') {
 async function stop(process: typeof children[number]) {
   if (process.child.exitCode !== null || process.child.signalCode !== null) return;
   process.child.kill('SIGTERM');
-  await Promise.race([process.exit, delay(12_000).then(() => { if (process.child.exitCode === null && process.child.signalCode === null) process.child.kill('SIGKILL'); })]);
-  await process.exit;
+  const forceStop = setTimeout(() => {
+    if (process.child.exitCode === null && process.child.signalCode === null) process.child.kill('SIGKILL');
+  }, 12_000);
+  try { await process.exit; }
+  finally { clearTimeout(forceStop); }
 }
 function start(env: NodeJS.ProcessEnv) {
   let output = '';
@@ -55,7 +63,8 @@ function start(env: NodeJS.ProcessEnv) {
   const run = { child, output: () => output, exit: once(child, 'exit') }; children.push(run); return run;
 }
 
-try {
+async function initializeMySQL() {
+  mysqlRequested = true;
   await exec('docker', ['run', '-d', '--name', container, '--memory', '512m', '-e', 'MYSQL_ALLOW_EMPTY_PASSWORD=yes', '-p', '127.0.0.1::3306', 'mysql:8.4',
     '--innodb-buffer-pool-size=32M', '--performance-schema=OFF', '--max-connections=60']);
   const mapped = (await exec('docker', ['port', container, '3306/tcp'])).stdout.trim();
@@ -63,6 +72,9 @@ try {
   pool = mysql.createPool({ host: '127.0.0.1', port, user: 'root', password: '' });
   let stable = 0;
   await waitFor(async () => { try { await pool!.query('SELECT 1'); return ++stable >= 4; } catch { stable = 0; return false; } }, 'disposable MySQL', 60_000);
+  fakeProvider = createHttpServer((_request, response) => { response.writeHead(503, { 'content-type': 'application/json' }); response.end(JSON.stringify({ error: 'QUALIFICATION_MODEL_DISABLED' })); });
+  fakeProvider.listen(0, '127.0.0.1'); await once(fakeProvider, 'listening');
+  const fakeProviderPort = (fakeProvider.address() as { port: number }).port;
   const env = { ...process.env, DB_HOST: '127.0.0.1', DB_PORT: String(port), DB_USER: 'root', DB_PASSWORD: '', DB_NAME: 'db_ops_ai_qualification_w07',
     JWT_SECRET_KEY: 'qualification-jwt-key-at-least-32-bytes', ENCRYPTION_KEY: 'qualification-e2e-key-32-bytes!!',
     AGENT_APPROVAL_HMAC_KEY: 'qualification-approval-key-at-least-32-bytes',
@@ -77,6 +89,10 @@ try {
   // Pool connections must all use the test database (USE affects only one).
   await pool.end(); pool = mysql.createPool({ host: '127.0.0.1', port, user: 'root', password: '', database: 'db_ops_ai_qualification_w07' });
   await pool.query("UPDATE llm_providers SET api_base_url = ? WHERE name = 'deepseek'", [`http://127.0.0.1:${fakeProviderPort}/v1`]);
+  return { env, pool, port };
+}
+
+async function verifyStartup(env: NodeJS.ProcessEnv, pool: ReturnType<typeof mysql.createPool>, port: number) {
   lock = await mysql.createConnection({ host: '127.0.0.1', port, user: 'root', password: '', database: 'db_ops_ai_qualification_w07' });
   // Delay an actual API dependency, without a production-only delay switch.
   await lock.query('LOCK TABLES agent_security_policies WRITE');
@@ -151,7 +167,9 @@ try {
   await initFailure.exit; assert.equal(initFailure.child.exitCode, 1);
   const [afterFailure] = await pool.query<any[]>('SELECT owner_id FROM worker_leases'); assert.equal(afterFailure.length, 0);
   events.push('missing Memory workspace and partial engine initialization fail explicitly; lease released');
+}
 
+async function verifyDatabaseRecovery(env: NodeJS.ProcessEnv, pool: ReturnType<typeof mysql.createPool>) {
   // Prove dispatch health separately from the control database's SELECT health.
   await pool.query("CREATE USER 'w07_worker'@'%' IDENTIFIED BY 'qualification-worker-password'");
   const [tables] = await pool.query<any[]>('SHOW TABLES');
@@ -182,7 +200,9 @@ try {
   assert.equal(dbLoss.child.exitCode, null);
   assert.equal((dbLoss.output().match(/Agent Engine 已启动/g) ?? []).length, 2);
   events.push('database paused: bounded readiness 503, liveness 200, workers drained; database resumes: same process ready with a new engine generation');
+}
 
+async function verifyCompose() {
   // Render only fake configuration, then use Compose itself to launch a probe container.
   const configFile = join(directory, 'compose.env');
   const example = await readFile(join(root, 'deploy/.env.production.example'), 'utf8');
@@ -191,7 +211,7 @@ try {
     .replace('SLIDE_MEMORY_WORKSPACE_ID=', 'SLIDE_MEMORY_WORKSPACE_ID=qualification-private-workspace')
     .replace('SLIDE_MEMORY_RETRIEVAL_MAX_COUNT=5', 'SLIDE_MEMORY_RETRIEVAL_MAX_COUNT=3')
     .replace('SLIDE_MEMORY_RETRIEVAL_MAX_TOKENS=4096', 'SLIDE_MEMORY_RETRIEVAL_MAX_TOKENS=512'));
-  const composeArgs = ['compose', '-p', composeProject, '--env-file', configFile, '--project-directory', directory, '-f', join(root, 'compose.production.yaml')];
+  composeArgs = ['compose', '-p', composeProject, '--env-file', configFile, '--project-directory', directory, '-f', join(root, 'compose.production.yaml')];
   const rendered = JSON.parse((await exec('docker', [...composeArgs, 'config', '--format', 'json'], { maxBuffer: 8 * 1024 * 1024 })).stdout);
   const keys = ['METRICS_COLLECTION_ENABLED', 'SLIDE_MEMORY_PIPELINE_ENABLED', 'SLIDE_MEMORY_WORKSPACE_ID', 'SLIDE_MEMORY_RETRIEVAL_MAX_COUNT', 'SLIDE_MEMORY_RETRIEVAL_MAX_TOKENS'];
   const expected = Object.fromEntries(keys.map(key => [key, rendered.services.api.environment[key]]));
@@ -203,18 +223,27 @@ try {
   const output = await exec('docker', [...composeArgs, '-f', override, 'run', '--rm', '--no-deps', 'api'], { maxBuffer: 8 * 1024 * 1024 });
   assert.deepEqual(JSON.parse(output.stdout.trim()), expected);
   events.push('fake Compose render + actual Compose test container received all five enabled Memory/metrics settings');
+}
+
+try {
+  if (scenario !== 'compose') {
+    const { env, pool, port } = await initializeMySQL();
+    if (scenario !== 'database-recovery') await verifyStartup(env, pool, port);
+    if (scenario !== 'startup') await verifyDatabaseRecovery(env, pool);
+  }
+  if (scenario === 'all' || scenario === 'compose') await verifyCompose();
   console.log(JSON.stringify({ result: 'passed', events, processes: children.map(p => p.child.pid), cwd: api,
     head: (await exec('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim(), productionDataTouched: false }, null, 2));
 } catch (error) {
   console.error(JSON.stringify({ completed: events, processes: children.map(p => ({ pid: p.child.pid, exitCode: p.child.exitCode, output: p.output().slice(-6000) })) }, null, 2));
   throw error;
 } finally {
-  await exec('docker', ['unpause', container]).catch(() => {});
+  if (mysqlRequested) await exec('docker', ['unpause', container]).catch(() => {});
   await lock?.query('UNLOCK TABLES').catch(() => {}); await lock?.end().catch(() => {});
   await Promise.all(children.map(stop)); await pool?.end().catch(() => {});
-  await exec('docker', ['compose', '-p', composeProject, '--env-file', join(directory, 'compose.env'), '--project-directory', directory,
-    '-f', join(root, 'compose.production.yaml'), 'down']).catch(() => {});
-  await exec('docker', ['rm', '-f', '-v', container]).catch(() => {});
-  await new Promise<void>(resolve => fakeProvider.close(() => resolve()));
+  if (composeArgs) await exec('docker', [...composeArgs, 'down']).catch(() => {});
+  if (mysqlRequested) await exec('docker', ['rm', '-f', '-v', container]).catch(() => {});
+  const provider = fakeProvider;
+  if (provider) await new Promise<void>(resolve => provider.close(() => resolve()));
   await rm(directory, { recursive: true, force: true });
 }

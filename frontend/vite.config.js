@@ -9,6 +9,7 @@ const agentWsProxyTarget = process.env.VITE_AGENT_WS_PROXY_TARGET || 'http://loc
 
 export default defineConfig({
   plugins: [],
+  cacheDir: process.env.QUALIFICATION_VITE_CACHE_DIR,
   optimizeDeps: {
     // Pre-bundle the editor entries together before the lazy routes can load them.
     include: [

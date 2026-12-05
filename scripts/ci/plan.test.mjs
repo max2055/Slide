@@ -124,6 +124,16 @@ test('the gate accepts only intentional skips and successful selected checks', (
   }
 });
 
+test('packed Agent Core and controller checks require the combined security job to succeed', () => {
+  const plan = { ...planChecks('push'), packedCode: true };
+  const needs = results(plan);
+  assert.equal(needs['agent-core'].result, 'skipped');
+  assert.equal(needs['sandbox-controller'].result, 'skipped');
+  assert.doesNotThrow(() => validateResults(plan, needs));
+  assert.throws(() => validateResults(plan, { ...needs, security: { result: 'failure' } }), /security: expected success/);
+  assert.throws(() => validateResults({ ...plan, packedCode: false }, needs), /agent-core: expected success/);
+});
+
 test('the gate rejects a skipped recovery qualification the selector requires', () => {
   for (const path of ['apps/db-ops-api/src/workflows/outbox-service.ts', 'apps/db-ops-api/src/workflows/report-occurrence-store.ts',
     'apps/db-ops-api/src/new-module/code.ts']) {

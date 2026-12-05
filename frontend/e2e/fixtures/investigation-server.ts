@@ -240,7 +240,10 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
             hashWithStoredPayloadSequence: evidenceHash(input), hashWithOriginalPayloadSequence: evidenceHash({ ...input, payload: { ...input.payload, sequence: 0 } }), expectedHash };
         }) };
         observationErrors.push(diagnostic);
-        await writeFile(resolve('test-results/t06-observation-error.json'), JSON.stringify(diagnostic, null, 2));
+        const output = process.env.QUALIFICATION_BROWSER_OUTPUT_DIR;
+        await mkdir(output ?? 'test-results', { recursive: true });
+        const path = output ? resolve(output, `t06-observation-error-${schema}.json`) : resolve('test-results/t06-observation-error.json');
+        await writeFile(path, JSON.stringify(diagnostic, null, 2));
         console.error('T06 replay failure', JSON.stringify(diagnostic));
       } else if (e.code !== 'INVESTIGATION_NOT_FOUND') observationErrors.push({ phase: 'replay', code: e.code, stack: e.stack });
       throw e;
