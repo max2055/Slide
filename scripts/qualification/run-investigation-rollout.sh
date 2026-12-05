@@ -64,16 +64,24 @@ if [[ "$mode" == --api-worker ]]; then
 elif [[ "$mode" == --full || "$mode" == --api ]]; then
   [[ "${T12_API_SHARD:-}" == exec ]] || needs_operations=1
 fi
+mysql_storage=(--memory=768m)
+if [[ "$mode" == --api-worker && "${SLIDE_CI_FIXTURE_FAST:-}" == 1 ]]; then
+  # API workers own these servers and discard their data during cleanup.
+  # Keep InnoDB, binlogging and commit settings identical while speeding up DDL
+  # and fsync on the disposable data directory. Application restarts still use
+  # the same live MySQL server and exercise the persisted rows.
+  mysql_storage=(--memory=1024m --tmpfs /var/lib/mysql:rw,size=640m)
+fi
 # Start both disposable servers before waiting so their image pulls and
 # initialization overlap instead of adding two sequential startup costs.
 # Keep exited containers until the trap has captured their state and logs.
 # The same trap removes only these task-owned names, including successful runs.
 primary_requested=1
-docker run --detach --name "$container" --memory=768m --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:8.4 --innodb-buffer-pool-size=67108864 --table-open-cache=128 --table-definition-cache=512 --mysqlx=0 >/dev/null &
+docker run --detach --name "$container" "${mysql_storage[@]}" --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:8.4 --innodb-buffer-pool-size=67108864 --table-open-cache=128 --table-definition-cache=512 --mysqlx=0 >/dev/null &
 primary_start=$!
 if [[ "$needs_operations" == 1 ]]; then
   operations_requested=1
-  docker run --detach --name "$operations_container" --memory=768m --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:9.6 --innodb-buffer-pool-size=67108864 --table-open-cache=128 --table-definition-cache=512 --mysqlx=0 >/dev/null &
+  docker run --detach --name "$operations_container" "${mysql_storage[@]}" --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:9.6 --innodb-buffer-pool-size=67108864 --table-open-cache=128 --table-definition-cache=512 --mysqlx=0 >/dev/null &
   operations_start=$!
 fi
 primary_code=0; wait "$primary_start" || primary_code=$?

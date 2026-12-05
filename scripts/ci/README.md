@@ -76,6 +76,13 @@ run before dispatching the next so they use the runner pool independently.
 Both runs execute the full candidate, including its publication and rollback
 gate. Use the Actions run SHA and job timestamps when comparing results.
 
+To measure the API and Workspace fixture changes and updated Audit weights on
+standard GitHub runners, dispatch the same commit with `baseline=false` and
+`fixture_baseline=true` for the previous configuration. Dispatch it again with
+`fixture_baseline=false` after the first run finishes. Use an empty
+`extra_runner_prefix` for both runs. Audit still assigns entire spec files and
+verifies the selected test IDs from its Playwright reports.
+
 The `codex/ci-full-latency` benchmark branch also accepts a one-use
 `extra_runner_prefix` for a manually dispatched optimized candidate. The
 frontend and security jobs request the matching suffix labels. Register the

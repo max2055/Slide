@@ -1,5 +1,5 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || (inputs.extra_runner_prefix != '' && 'isolated runners' || 'optimized')) || '' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.extra_runner_prefix != '' && 'isolated runners' || inputs.fixture_baseline == true && 'fixture baseline' || 'optimized') || '' }}
 
 on:
   pull_request:
@@ -10,6 +10,10 @@ on:
     inputs:
       baseline:
         description: Run the original scheduling on this same commit for comparison
+        type: boolean
+        default: false
+      fixture_baseline:
+        description: Use the previous fixtures and browser shard weights on the current schedule
         type: boolean
         default: false
       extra_runner_prefix:
@@ -320,6 +324,7 @@ jobs:
         if: inputs.baseline != true
         env:
           BROWSER_LEG: ${{ matrix.shard }}
+          SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
         run: bash scripts/qualification/run-browser-shards.sh audit "$BROWSER_LEG"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -647,9 +652,12 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2]
+    env:
+      WORKSPACE_MYSQL_CONTAINER: slide-ci-workspace-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+      WORKSPACE_MYSQL_PASSWORD: qualification-test-password
     services:
       mysql:
-        image: mysql:8.4
+        image: ${{ (inputs.baseline == true || inputs.fixture_baseline == true) && 'mysql:8.4' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: qualification-test-password
         ports: ['3306:3306']
@@ -666,12 +674,16 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+        if: inputs.baseline == true || inputs.fixture_baseline == true
       - name: Install Chromium for the workspace fixture
         if: inputs.baseline == true
         run: pnpm --filter slide-frontend exec playwright install --with-deps chromium
       - name: Verify the hosted Chromium environment
-        if: inputs.baseline != true
+        if: inputs.baseline != true && inputs.fixture_baseline == true
         run: bash scripts/qualification/install-ci-chromium.sh
+      - name: Prepare Workspace dependencies and MySQL in parallel
+        if: inputs.baseline != true && inputs.fixture_baseline != true
+        run: bash scripts/ci/prepare-workspace-fixtures.sh
       - name: Investigation workspace real SQL, JWT, HTTP, WS and browser acceptance
         if: inputs.baseline == true
         env:
@@ -685,11 +697,26 @@ jobs:
         if: inputs.baseline != true
         env:
           BROWSER_LEG: ${{ matrix.shard }}
-          T06_TEST_MYSQL_PORT: '3306'
+          SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
           T06_TEST_MYSQL_PASSWORD: qualification-test-password
-          T11_TEST_MYSQL_PORT: '3306'
           T11_TEST_MYSQL_PASSWORD: qualification-test-password
-        run: bash scripts/qualification/run-browser-shards.sh workspace "$BROWSER_LEG"
+        run: |
+          if [[ "$SLIDE_CI_FIXTURE_FAST" == '1' ]]; then
+            : "${WORKSPACE_MYSQL_PORT:?Missing disposable Workspace MySQL port}"
+          fi
+          export T06_TEST_MYSQL_PORT="${WORKSPACE_MYSQL_PORT:-3306}"
+          export T11_TEST_MYSQL_PORT="$T06_TEST_MYSQL_PORT"
+          bash scripts/qualification/run-browser-shards.sh workspace "$BROWSER_LEG"
+      - name: Remove the disposable Workspace MySQL service
+        if: always() && inputs.baseline != true && inputs.fixture_baseline != true
+        run: |
+          container_id="$(docker ps -aq --filter "name=^/${WORKSPACE_MYSQL_CONTAINER}$")"
+          if [[ -n "$container_id" ]]; then
+            result=0
+            docker container stop --time 5 "$container_id" || result=1
+            docker container rm --volumes "$container_id" || result=1
+            exit "$result"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -822,6 +849,7 @@ jobs:
         if: inputs.baseline != true
         env:
           API_LEG: ${{ matrix.shard }}
+          SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
           T12_API_WORKERS_PER_LEG: '3'
           T12_OUTPUT_DIR: ${{ github.workspace }}/.qualification/t12/api-shard-${{ matrix.shard }}
         run: node scripts/qualification/run-api-matrix.mjs "$API_LEG" 6

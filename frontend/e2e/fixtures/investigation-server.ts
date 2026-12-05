@@ -25,6 +25,7 @@ import { authDatabaseService } from '../../../apps/db-ops-api/src/auth-database-
 import { registerChatRoutes } from '../../../apps/db-ops-api/src/chat-routes.js';
 import { InvestigationAuthorization } from '../../../apps/db-ops-api/src/investigations/authorization.js';
 import { InvestigationSessionBridge, investigationBudgetConfiguration } from '../../../apps/db-ops-api/src/investigations/session-bridge.js';
+import type { InvestigationAcceptance } from '../../../apps/db-ops-api/src/investigations/store.js';
 import { registerInvestigationFeedbackRoutes } from '../../../apps/db-ops-api/src/investigations/feedback-routes.js';
 import { registerInvestigationRoutes } from '../../../apps/db-ops-api/src/investigations/routes.js';
 import { registerInvestigationProfileRoutes } from '../../../apps/db-ops-api/src/investigations/profile-routes.js';
@@ -54,6 +55,8 @@ import { SourceManagementService } from '../../../apps/db-ops-api/src/platform/s
 export async function startInvestigationServer(optionsInput: { attentionPilot?: boolean; databaseAlertPilot?: boolean; systemPilot?: boolean; systemAutomatic?: boolean; resourcePilot?: boolean; uiAcceptance?: boolean; syntheticPromptTokens?: number; realProvider?: LLMProvider; tls?: { key: Buffer; cert: Buffer } } = {}) {
   const port = Number(process.env.T06_TEST_MYSQL_PORT);
   if (!port) throw new Error('T06_TEST_MYSQL_PORT is required: use an isolated MySQL 8.4 fixture, never production');
+  const fastFixture = process.env.SLIDE_CI_FIXTURE_FAST === '1';
+  const shardCache = fastFixture && process.env.QUALIFICATION_VITE_CACHE_DIR;
   const require = createRequire(resolve('../apps/db-ops-api/package.json'));
   const mysql = require('mysql2/promise');
   const bcrypt = require('bcrypt');
@@ -74,6 +77,9 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
   let adapter: DirectAdapter | undefined, vite: Awaited<ReturnType<typeof createServer>> | undefined;
   let worker: WorkerRuntime | undefined, timer: ReturnType<typeof setInterval> | undefined;
   let current: Promise<unknown> | undefined;
+  let fixtureJob: Promise<InvestigationAcceptance> | undefined, closing = false;
+  const watchTicks = new Set<Promise<void>>();
+  let pauseWatchTicks = false;
   let system: SystemComposition | undefined;
   let systemFailureStatus = 503;
   const sourceEnvKeys = ['SLIDE_SOURCE_ROOT','SLIDE_SOURCE_SIGNING_KEY','SLIDE_RELEASE_ID','SLIDE_COMMIT_SHA','SLIDE_SOURCE_DIGEST','SLIDE_RELEASE_MANIFEST'];
@@ -90,10 +96,14 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
   const workspace = resolve('.qualification/t06-workspace', schema);
   await mkdir(workspace, { recursive: true });
   const close = async () => {
+    closing = true;
     toolCancellationGate?.release();
     if (timer) clearInterval(timer);
     await system?.close();
     await worker?.shutdown(); await current;
+    // The test owns the explicit job error. Drain it before closing its pool.
+    await Promise.allSettled([fixtureJob]);
+    await Promise.allSettled(watchTicks);
     await vite?.close(); await adapter?.dispose(); await app.close();
     (dbConnection as any).getPool = originalPool; (chatDatabaseService as any).pool = originalChatPool;
     await pool.end();
@@ -249,6 +259,15 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
       throw e;
     } };
     const watch = new InvestigationWatchService(stream, 50);
+    if (fastFixture) {
+      const tick = watch.tick.bind(watch);
+      watch.tick = async () => {
+        if (closing || pauseWatchTicks) return;
+        const active = tick();
+        watchTicks.add(active);
+        try { await active; } finally { watchTicks.delete(active); }
+      };
+    }
     adapter = new DirectAdapter({ tools, toolsForActor: () => tools, llmProvider: provider(), providerForPurpose: async () => provider(),
       investigationExecutor: executor, actorContextService: contexts, investigationWatchService: watch, workspace });
     await adapter.start();
@@ -326,10 +345,53 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
       if (current || paused) return;
       current = worker!.runOnce((job, context) => registry.execute(job, context)).catch(e => workerErrors.push(String(e))).finally(() => current = undefined);
     }, 50);
+    const runFixtureJob = async (
+      admit: () => Promise<InvestigationAcceptance>,
+      { quietWatch = false, observe }: { quietWatch?: boolean; observe?: (accepted: InvestigationAcceptance) => Promise<void> } = {},
+    ) => {
+      if (!fastFixture) {
+        const accepted = await admit();
+        await observe?.(accepted);
+        return accepted;
+      }
+      if (closing || paused || pauseWatchTicks) throw new Error('Fixture job requires an active worker and watch');
+      // Pagination seeds own the next job. Keep normal timed delivery for all
+      // jobs admitted through the browser and all cancellation probes.
+      paused = true;
+      pauseWatchTicks = quietWatch;
+      fixtureJob = (async () => {
+        await current;
+        if (quietWatch) await Promise.all(watchTicks);
+        if (closing) throw new Error('Fixture closed before job admission');
+        const accepted = await admit();
+        let claimedId: string | undefined;
+        const receipt = observe?.(accepted);
+        const run = worker!.runOnce((job, context) => {
+          claimedId = job.id;
+          return registry.execute(job, context);
+        });
+        const [observation, settlement] = await Promise.allSettled([receipt, run]);
+        if (observation.status === 'rejected') throw observation.reason;
+        if (settlement.status === 'rejected') throw settlement.reason;
+        if (claimedId !== accepted.jobId || settlement.value !== 'completed') {
+          throw new Error(`Fixture job ${accepted.jobId} did not complete: claimed ${claimedId ?? 'none'}, outcome ${settlement.value}`);
+        }
+        return accepted;
+      })();
+      try {
+        return await fixtureJob;
+      } finally {
+        fixtureJob = undefined;
+        pauseWatchTicks = false;
+        paused = false;
+      }
+    };
     vite = await createServer({ root: resolve('.'), configFile: resolve('vite.config.js'),
-      // Parallel fixture servers must not invalidate one another's optimized dependencies.
-      cacheDir: resolve(workspace, '.vite'),
+      // The wrapper gives each sequential shard its own cache. Keep the
+      // component-only feedback server's different Vite config separate.
+      cacheDir: shardCache ? resolve(shardCache, 'investigation') : resolve(workspace, '.vite'),
       define: { 'import.meta.env.VITE_AGENT_WS_URL': '""' }, server: { host: '127.0.0.1', port: 0, strictPort: false, https: optionsInput.tls,
+        ...(fastFixture ? { watch: null, hmr: false } : {}),
         proxy: { '/api': { target: apiUrl, changeOrigin: true },
           '/__slide': { target: `http://127.0.0.1:${wsServer.address().port}`, changeOrigin: true },
           '/agent-ws': { target: `http://127.0.0.1:${wsServer.address().port}`, ws: true, changeOrigin: true } } } });
@@ -337,7 +399,7 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
     const address = vite.httpServer!.address() as { port: number };
     const currentOwner = optionsInput.databaseAlertPilot ? await contexts.loadActiveActor(101) : owner;
     const currentViewer = optionsInput.databaseAlertPilot ? await contexts.loadActiveActor(102) : viewer;
-    return { url: `${optionsInput.tls ? 'https' : 'http'}://127.0.0.1:${address.port}`, pool, bridge, stream, contexts, owner: currentOwner, viewer: currentViewer, adapter, workerErrors, observationErrors, close,
+    return { url: `${optionsInput.tls ? 'https' : 'http'}://127.0.0.1:${address.port}`, pool, bridge, stream, contexts, owner: currentOwner, viewer: currentViewer, adapter, workerErrors, observationErrors, close, runFixtureJob,
       bridgeFlags, rca, alertBridge: pilotBridge,
       system,systemServiceId,apiUrl,setSystemFailureStatus: (status: number) => { systemFailureStatus = status; },promptObservations,systemConsumption,ownerPassword,
       token: (actor = currentOwner) => signAccessToken(actor, secret), counts: () => ({ toolCalls, providerCalls }),

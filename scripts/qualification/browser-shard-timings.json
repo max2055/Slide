@@ -45,6 +45,11 @@
     "users-roles-real.spec.ts": 0.0,
     "users-roles.spec.ts": 3.8
   },
+  "recentAudit": {
+    "resource-diagnosis.spec.ts": 114.7,
+    "resource-metrics.spec.ts": 129.5,
+    "resource-search.spec.ts": 57.0
+  },
   "workspace": {
     "MAX-243-platform.spec.ts": 10.9,
     "attention.spec.ts": 28.2,

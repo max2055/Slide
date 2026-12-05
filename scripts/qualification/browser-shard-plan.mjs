@@ -34,7 +34,10 @@ if (mode === 'plan') {
     files.get(file).push(id);
   }
   const overhead = suite === 'workspace' ? 6 : 1;
-  const ranked = [...files].map(([file, ids]) => ({ file, ids, seconds: (timings[suite][file] ?? ids.length * 2) + overhead }));
+  const recentAudit = suite === 'audit' && process.env.SLIDE_CI_FIXTURE_FAST === '1' ? timings.recentAudit : {};
+  const ranked = [...files].map(([file, ids]) => ({
+    file, ids, seconds: (recentAudit[file] ?? timings[suite][file] ?? ids.length * 2) + overhead,
+  }));
   ranked.sort((a, b) => b.seconds - a.seconds || a.file.localeCompare(b.file, 'en'));
   const shards = Array.from({ length: Number(count) }, () => ({ seconds: 0, files: [], ids: [] }));
   // Keep each file with its existing hooks on one worker. Every discovered file
