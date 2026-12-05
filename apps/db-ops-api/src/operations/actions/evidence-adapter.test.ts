@@ -163,13 +163,13 @@ describe('B13 deterministic effects (synthetic)', () => {
     ).toThrow('OPERATIONS_PRECONDITION_FAILED');
   });
   it('R14-2: normalizes full URLs preserving distinct ports/hosts/schemes and rejects mismatched port samples', async () => {
-    expect(normalizeActionCheckEndpoint('http://127.0.0.1:18081/health/api/')).toBe('http://127.0.0.1:18081/health/api');
+    expect(normalizeActionCheckEndpoint('http://127.0.0.1:18081/health/api/')).toBe('http://127.0.0.1:18081/health/api/');
     expect(normalizeActionCheckEndpoint('http://127.0.0.1:18082/health/api')).toBe('http://127.0.0.1:18082/health/api');
     expect(normalizeActionCheckEndpoint('http://127.0.0.1:18081/health/api')).not.toBe(
       normalizeActionCheckEndpoint('http://127.0.0.1:18082/health/api'),
     );
-    expect(extractActionCheckPath('http://127.0.0.1:18081/health/api/')).toBe('/health/api');
-    expect(extractActionCheckPath(':18082/health/api/')).toBe('/health/api');
+    expect(extractActionCheckPath('http://127.0.0.1:18081/health/api/')).toBe('/health/api/');
+    expect(extractActionCheckPath(':18082/health/api/')).toBe('/health/api/');
 
     const at = new Date(10_000).toISOString();
     const portAAdapter = new ActionEvidenceAdapter(
@@ -180,22 +180,21 @@ describe('B13 deterministic effects (synthetic)', () => {
       },
     );
     expect((await portAAdapter.sample(at)).sample).toBeNull();
-    const matched = portAAdapter.checked({ ...health(at), endpoint: 'http://127.0.0.1:18081/health/api/' }, at);
-    expect(matched).not.toBeNull();
-    expect(normalizeActionCheckEndpoint(matched!.endpoint!)).toBe('http://127.0.0.1:18081/health/api');
+    expect(portAAdapter.checked({ ...health(at), endpoint: 'http://127.0.0.1:18081/health/api/' }, at)).toBeNull();
+    expect(portAAdapter.checked({ ...health(at), endpoint: 'http://127.0.0.1:18081/health/api' }, at)).not.toBeNull();
   });
   it('R15-2: reconciles qualified and matching relative endpoint across verifier sources while rejecting conflicting paths or ports', () => {
     expect(isQualifiedActionCheckEndpoint('http://127.0.0.1:18081/health/api')).toBe(true);
     expect(isQualifiedActionCheckEndpoint(':18081/health/api')).toBe(true);
     expect(isQualifiedActionCheckEndpoint('/health/api')).toBe(false);
-    expect(extractActionCheckPathAndQuery('http://127.0.0.1:18081/health/api/?live=1')).toBe('/health/api?live=1');
-    expect(extractActionCheckPathAndQuery(':18081/health/api/')).toBe('/health/api');
+    expect(extractActionCheckPathAndQuery('http://127.0.0.1:18081/health/api/?live=1')).toBe('/health/api/?live=1');
+    expect(extractActionCheckPathAndQuery(':18081/health/api/')).toBe('/health/api/');
 
     const reconciled = new ActionEvidenceAdapter(
-      { ...definition, endpoint: 'http://127.0.0.1:18081/health/api' },
+      { ...definition, endpoint: 'http://127.0.0.1:18081/health/api/' },
       { endpoint: '/health/api/', history: async () => [], sample: async () => null },
     );
-    expect(reconciled.verifiedCheck).toEqual({ endpoint: 'http://127.0.0.1:18081/health/api' });
+    expect(reconciled.verifiedCheck).toEqual({ endpoint: 'http://127.0.0.1:18081/health/api/' });
 
     expect(
       () => new ActionEvidenceAdapter(
@@ -210,5 +209,21 @@ describe('B13 deterministic effects (synthetic)', () => {
         { endpoint: 'http://127.0.0.1:18082/health/api', history: async () => [], sample: async () => null },
       ),
     ).toThrow('OPERATIONS_PRECONDITION_FAILED');
+  });
+
+  it('keeps a pending report check binding when the configured sampler changes (#1122)', async () => {
+    const at = new Date(10_000).toISOString();
+    const expected = { endpoint: '/health/api', operation: 'readiness' };
+    const legacySample = health(at);
+    const adapter = (check: { endpoint?: string; operation?: string }, sample: HealthSample = legacySample) =>
+      new ActionEvidenceAdapter(definition, { ...check, history: async () => [], sample: async () => sample });
+
+    expect((await adapter(expected).sample(at, expected)).sample).toEqual(legacySample);
+    expect((await adapter({ ...expected, endpoint: '/health/worker' }).sample(at, expected)).sample).toBeNull();
+    expect((await adapter({ ...expected, operation: 'liveness' }).sample(at, expected)).sample).toBeNull();
+    expect((await adapter({ operation: expected.operation }).sample(at, expected)).sample).toBeNull();
+    const identifiedSample = { ...legacySample, endpoint: expected.endpoint };
+    expect((await adapter({ operation: expected.operation }, identifiedSample).sample(at, expected)).sample)
+      .toEqual(identifiedSample);
   });
 });

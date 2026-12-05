@@ -468,6 +468,70 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
         .problem_status,
     ).toBe('unconfirmed');
   });
+  it.each([
+    { label: 'unchanged sampler', endpoint: '/health', state: 'passed', canClose: true },
+    { label: 'changed sampler', endpoint: '/health/secondary', state: 'inconclusive', canClose: false },
+    { label: 'old pending report without original identity', endpoint: '/health', state: 'inconclusive', canClose: false, legacy: 'pending' },
+    { label: 'old pending report with retained baseline identity', endpoint: '/health', state: 'passed', canClose: true, legacy: 'pending', identifiedSamples: true },
+    { label: 'old passed report without original identity', endpoint: '/health', state: 'passed', canClose: false, legacy: 'completed' },
+    { label: 'old passed report with retained sample identity', endpoint: '/health', state: 'passed', canClose: true, legacy: 'completed', identifiedSamples: true },
+  ])('#1122: $label preserves the binding required for closure', async ({ endpoint, state, canClose, legacy, identifiedSamples }) => {
+    const originalEndpoint = '/health';
+    const s = await seed();
+    sampleEndpoint = identifiedSamples ? originalEndpoint : undefined;
+    const verificationFor = (check: string) => new ActionVerificationService(
+      reports,
+      new ActionEvidenceAdapter(definition, {
+        endpoint: check,
+        history: async from => Array.from({ length: 13 }, (_, i) => health(Date.parse(from) + i * 10_000, true)),
+        sample: async () => (await fetch(healthUrl)).json(),
+      }),
+      { now: () => now, until: async at => { now = Math.max(now, at); } },
+    );
+    const asLegacy = async (report: Awaited<ReturnType<typeof reports.get>>) => {
+      const { contentHash: _hash, exactCheckEndpoint, ...legacyContent } = report;
+      expect(exactCheckEndpoint).toBe(originalEndpoint);
+      await f.rows('UPDATE action_verification_reports SET conclusion=?, content_hash=? WHERE id=? AND version=?', [
+        JSON.stringify(legacyContent), operationsContentHash(legacyContent), report.id, report.version,
+      ]);
+      return reports.get(reviewer, s.execution.id);
+    };
+    const first = await verificationFor(originalEndpoint).prepare(reviewer, s.execution.id);
+    expect(first.verifiedCheck).toEqual({ endpoint: originalEndpoint });
+    if (legacy === 'pending') {
+      await asLegacy(first);
+      sampleEndpoint = undefined;
+    }
+    await executor.run(s.execution.id, 'p08-resume-check');
+    now = Date.parse((await executions.get(reviewer, s.execution.id)).sentAt!);
+    const completed = await verificationFor(endpoint).run(reviewer, s.execution.id);
+    const final = legacy === 'completed' ? await asLegacy(completed) : completed;
+    expect(final).toMatchObject({ state, verifiedCheck: { endpoint: originalEndpoint } });
+    expect(await reports.get(reviewer, s.execution.id)).toMatchObject({
+      state, version: final.version, contentHash: final.contentHash,
+    });
+    if (!canClose) {
+      const command = closeCommand(s, final);
+      const close = await postClose(s, {
+        ...command,
+        verification: {
+          ...command.verification,
+          from: final.observedFrom ?? final.readiness[0]?.at ?? first.registeredAt,
+          to: final.observedUntil ?? final.readiness.at(-1)?.at ?? new Date(Date.parse(first.registeredAt) + 1000).toISOString(),
+        },
+      });
+      expect(close.statusCode, close.body).toBe(400);
+      expect((await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [s.inv.id]))[0])
+        .toMatchObject({ lifecycle: 'open', problem_status: 'unconfirmed' });
+      expect((await f.feedback.list(owner, s.inv.id)).items).toHaveLength(0);
+    } else {
+      const close = await postClose(s, closeCommand(s, final));
+      expect(close.statusCode, close.body).toBe(200);
+      expect(close.json().verification.actionReport).toEqual({ id: final.id, version: final.version, hash: final.contentHash });
+      expect((await f.feedback.list(owner, s.inv.id)).items).toHaveLength(1);
+    }
+  });
+
   it('rejects registration after dispatch and never fabricates historical observations', async () => {
     const s = await seed();
     await executor.run(s.execution.id, 'p08');
@@ -754,6 +818,76 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
       verification: { ...command.verification, evidenceIds: [okProof.id] },
     });
     expect(closed.statusCode, closed.body).toBe(200);
+    expect((await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [s.inv.id]))[0])
+      .toMatchObject({ lifecycle: 'closed', problem_status: 'resolved' });
+  });
+  it('#1122: a post-reopen action report cannot reuse a separate pre-reopen retest', async () => {
+    const s = await seed();
+    const captureNginx = (outcome: 'failed' | 'succeeded', from: string, to: string, collectedAt = to) =>
+      f.evidence.put(owner, s.binding, randomUUID(), {
+        source: `tool:${randomUUID()}`,
+        toolName: 'check_service',
+        summary: outcome === 'failed' ? 'nginx.service 故障' : 'nginx.service 复测通过',
+        resources: [{ type: 'server', id: 101 }],
+        observedFrom: from,
+        observedTo: to,
+        collectedAt,
+        raw: { serverId: 101, operation: 'restart nginx.service', target: 'nginx.service', outcome },
+      });
+    const nginxFailure = await captureNginx('failed', new Date(now - 40_000).toISOString(), new Date(now - 30_000).toISOString());
+    const oldRetestFrom = new Date(now - 5000).toISOString();
+    const oldRetestTo = new Date(now - 1000).toISOString();
+    const oldRetest = await captureNginx('succeeded', oldRetestFrom, oldRetestTo);
+    await f.rows(
+      `UPDATE investigation_results SET result_json = JSON_SET(result_json, '$.facts', CAST(? AS JSON)) WHERE id = ?`,
+      [JSON.stringify([
+        { statement: 'demo service unhealthy', evidenceIds: [s.proof.id] },
+        { statement: 'nginx.service failed', evidenceIds: [nginxFailure.id] },
+      ]), s.result.id],
+    );
+    const [initial] = await f.rows('SELECT version FROM investigations WHERE id=?', [s.inv.id]);
+    const closed = await postClose(s, {
+      resultId: s.result.id, resultVersion: s.result.version, expectedVersion: Number(initial.version),
+      kind: 'close', lifecycle: 'closed', problemStatus: 'unconfirmed', note: '保留历史复测，未确认全部故障恢复',
+    });
+    expect(closed.statusCode, closed.body).toBe(200);
+    const store = new MysqlInvestigationStore(() => f.pool, f.authorization.forActor(owner));
+    const reopened = await store.patch({ kind: 'user', id: 101 }, s.inv.id, {
+      expectedVersion: closed.json().version, lifecycle: 'open',
+    });
+    const [boundary] = await f.rows(
+      'SELECT occurred_at FROM investigation_stream_events WHERE investigation_id=? AND source_key=?',
+      [s.inv.id, Buffer.from(`reopen:${reopened.version}`)],
+    );
+    const reopenedAt = new Date(boundary.occurred_at).getTime();
+    expect(Date.parse(oldRetestTo)).toBeLessThan(reopenedAt);
+
+    const { final } = await observe(s);
+    expect(final.state).toBe('passed');
+    expect(final.investigationVersion).toBe(reopened.version);
+    const command = closeCommand(s, final);
+    expect(Date.parse(command.verification.from)).toBeGreaterThanOrEqual(reopenedAt);
+
+    const stale = await postClose(s, {
+      ...command, verification: { ...command.verification, evidenceIds: [oldRetest.id] },
+    });
+    expect(stale.statusCode, stale.body).toBe(409);
+    expect(stale.json().error).toBe('VERSION_CONFLICT');
+
+    const rereadRetest = await captureNginx('succeeded', oldRetestFrom, oldRetestTo, command.verification.to);
+    const reread = await postClose(s, {
+      ...command, verification: { ...command.verification, evidenceIds: [rereadRetest.id] },
+    });
+    expect(reread.statusCode, reread.body).toBe(409);
+    expect(reread.json().error).toBe('VERSION_CONFLICT');
+    expect((await f.rows('SELECT version, lifecycle, problem_status FROM investigations WHERE id=?', [s.inv.id]))[0])
+      .toMatchObject({ version: reopened.version, lifecycle: 'open', problem_status: 'unconfirmed' });
+
+    const newRetest = await captureNginx('succeeded', command.verification.from, command.verification.to);
+    const resolved = await postClose(s, {
+      ...command, verification: { ...command.verification, evidenceIds: [newRetest.id] },
+    });
+    expect(resolved.statusCode, resolved.body).toBe(200);
     expect((await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [s.inv.id]))[0])
       .toMatchObject({ lifecycle: 'closed', problem_status: 'resolved' });
   });
@@ -2293,35 +2427,37 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
       ]);
     }
   }, 30_000);
-  it('R14-2 Group B: same path /health/api across two distinct ports never lets port-A report close port-B fault; matching probes close 200', async () => {
+  it.each([
+    { label: 'R14-2 Group B distinct ports', separatePorts: true },
+    { label: '#1122 distinct trailing-slash paths', separatePorts: false },
+  ])('$label: action confirmation must match the failed HTTP check', async ({ separatePorts }) => {
     let portAAlive = false;
     let portBAlive = false;
     let currentExecInvocation = '1'.repeat(32);
-
-    const serverA = createServer((req, res) => {
-      if (req.url === '/health/api') {
-        res.writeHead(portAAlive ? 200 : 503, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: portAAlive, httpStatus: portAAlive ? 200 : 503 }));
-        return;
-      }
-      res.writeHead(404).end();
-    });
-    const serverB = createServer((req, res) => {
-      if (req.url === '/health/api') {
-        res.writeHead(portBAlive ? 200 : 503, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: portBAlive, httpStatus: portBAlive ? 200 : 503 }));
-        return;
-      }
-      res.writeHead(404).end();
-    });
-    serverA.listen(0, '127.0.0.1');
-    serverB.listen(0, '127.0.0.1');
-    await Promise.all([once(serverA, 'listening'), once(serverB, 'listening')]);
+    const pathA = '/health/api';
+    const pathB = separatePorts ? pathA : `${pathA}/`;
+    const targetServer = (match: (path: string | undefined) => boolean | undefined) =>
+      createServer((req, res) => {
+        const healthy = match(req.url);
+        if (healthy === undefined) {
+          res.writeHead(404).end();
+          return;
+        }
+        const httpStatus = healthy ? 200 : 503;
+        res.writeHead(httpStatus, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: healthy, httpStatus }));
+      });
+    const serverA = targetServer(path =>
+      path === pathA ? portAAlive : !separatePorts && path === pathB ? portBAlive : undefined);
+    const serverB = separatePorts ? targetServer(path => path === pathB ? portBAlive : undefined) : serverA;
+    const targets = [...new Set([serverA, serverB])];
+    await Promise.all(targets.map(server => new Promise<void>(done => server.listen(0, '127.0.0.1', done))));
     const portA = (serverA.address() as { port: number }).port;
     const portB = (serverB.address() as { port: number }).port;
-    const urlA = `http://127.0.0.1:${portA}/health/api`;
-    const urlB = `http://127.0.0.1:${portB}/health/api`;
-    expect(portA).not.toBe(portB);
+    const urlA = `http://127.0.0.1:${portA}${pathA}`;
+    const urlB = `http://127.0.0.1:${portB}${pathB}`;
+    expect(portA !== portB).toBe(separatePorts);
+    expect(urlA).not.toBe(urlB);
 
     const collectorHttp = createServer(async (req, res) => {
       const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -2592,17 +2728,17 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
         },
       });
       expect(closeAPos.statusCode, closeAPos.body).toBe(200);
+      expect(closeAPos.json().verification.actionReport).toEqual({
+        id: aCase.finalReport.id, version: aCase.finalReport.version, hash: aCase.finalReport.contentHash,
+      });
+      expect((await f.feedback.list(owner, aCase.inv.id)).items).toHaveLength(1);
       expect((await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [aCase.inv.id]))[0])
         .toMatchObject({ lifecycle: 'closed', problem_status: 'resolved' });
     } finally {
-      collectorHttp.closeAllConnections();
-      serverA.closeAllConnections();
-      serverB.closeAllConnections();
-      await Promise.all([
-        new Promise<void>(done => collectorHttp.close(() => done())),
-        new Promise<void>(done => serverA.close(() => done())),
-        new Promise<void>(done => serverB.close(() => done())),
-      ]);
+      await Promise.all([collectorHttp, ...targets].map(server => new Promise<void>(done => {
+        server.closeAllConnections();
+        server.close(() => done());
+      })));
     }
   }, 30_000);
   it('R15-1: API report sharing generic operation name "service readiness" never closes still-failing worker (direct or explicit)', async () => {
