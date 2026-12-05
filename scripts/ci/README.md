@@ -83,6 +83,15 @@ standard GitHub runners, dispatch the same commit with `baseline=false` and
 `extra_runner_prefix` for both runs. Audit still assigns entire spec files and
 verifies the selected test IDs from its Playwright reports.
 
+To compare API scheduling, initialization and worker assignments, keep
+`baseline=false` and `fixture_baseline=false` in both runs and switch only
+`api_schedule_baseline` from `true` to `false`. Keep `extra_runner_prefix` empty
+and wait for the first run to finish. When the full plan selects rootless
+qualification, the optimized schedule holds the six browser qualification jobs
+until it settles. Workspace, Audit and the other first-wave checks can run
+alongside the API jobs. Both modes run the same browser qualification steps and
+validate the result of the selected job in both release checks.
+
 The `codex/ci-full-latency` benchmark branch also accepts a one-use
 `extra_runner_prefix` for a manually dispatched optimized candidate. The
 frontend and security jobs request the matching suffix labels. Register the

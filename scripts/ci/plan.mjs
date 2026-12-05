@@ -20,7 +20,7 @@ const workerPath = /(?:worker|schedul)/i;
 const workflowPath = /^apps\/db-ops-api\/src\/workflows\//;
 
 export function planChecks(eventName, paths = []) {
-  const plan = Object.fromEntries(selections.map(key => [key, false]));
+  const plan = { ...Object.fromEntries(selections.map(key => [key, false])), prioritizeApi: false };
   const full = () => Object.assign(plan, Object.fromEntries(selections.map(key => [key, true])));
   if (eventName !== 'pull_request' || paths.length === 0) return full();
   for (const path of paths) {
@@ -53,13 +53,16 @@ export function requiredJobs(plan) {
   if (plan.integration && !plan.browser) throw new Error('Integration requires browser checks');
   if (plan.rollout && !plan.api) throw new Error('Rollout requires the full SQL candidate');
   if (plan.packedCode !== undefined && typeof plan.packedCode !== 'boolean') throw new Error('Invalid CI packed code selection');
+  if (typeof plan.prioritizeApi !== 'boolean') throw new Error('Invalid priority for API qualification');
   if (!plan.code && [plan.api, plan.browser, plan.integration, plan.recovery, plan.sandbox, plan.rollout, plan.artifact].some(Boolean)) {
     throw new Error('Documentation-only selection cannot require code checks');
   }
   return {
     backend: plan.code, frontend: plan.code, 'agent-core': plan.code && !plan.packedCode,
     'sandbox-controller': plan.code && !plan.packedCode, security: true,
-    browser: plan.browser, 'browser-qualification': plan.integration, 'browser-edge-qualification': plan.integration,
+    browser: plan.browser, 'browser-edge-qualification': plan.integration,
+    'browser-qualification': plan.integration && plan.prioritizeApi,
+    'browser-qualification-baseline': plan.integration && !plan.prioritizeApi,
     'investigation-workspace-qualification': plan.integration,
     'recovery-qualification': plan.recovery, 'investigation-api-qualification': plan.api,
     'investigation-rollout-qualification': plan.rollout, 'rootless-sandbox-qualification': plan.sandbox,
@@ -93,6 +96,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   const plan = planChecks(eventName, paths);
   plan.packedCode = plan.code && process.env.CI_PACK_CODE === 'true';
+  plan.prioritizeApi = process.env.CI_PRIORITIZE_API === 'true';
   requiredJobs(plan);
   const output = [`selection=${JSON.stringify(plan)}`, ...Object.entries(plan).map(([key, value]) => `${key}=${value}`)].join('\n') + '\n';
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, output);

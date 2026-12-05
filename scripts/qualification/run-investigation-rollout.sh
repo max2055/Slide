@@ -76,12 +76,16 @@ fi
 # initialization overlap instead of adding two sequential startup costs.
 # Keep exited containers until the trap has captured their state and logs.
 # The same trap removes only these task-owned names, including successful runs.
+mysql_run=(docker run --detach)
+if [[ "$mode" == --api-worker && "${SLIDE_CI_API_SCHEDULE_FAST:-}" == 1 && "${T12_API_IMAGES_PREFETCHED:-}" == 1 ]]; then
+  mysql_run+=(--pull=never)
+fi
 primary_requested=1
-docker run --detach --name "$container" "${mysql_storage[@]}" --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:8.4 --innodb-buffer-pool-size=67108864 --table-open-cache=128 --table-definition-cache=512 --mysqlx=0 >/dev/null &
+"${mysql_run[@]}" --name "$container" "${mysql_storage[@]}" --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:8.4 --innodb-buffer-pool-size=67108864 --table-open-cache=128 --table-definition-cache=512 --mysqlx=0 >/dev/null &
 primary_start=$!
 if [[ "$needs_operations" == 1 ]]; then
   operations_requested=1
-  docker run --detach --name "$operations_container" "${mysql_storage[@]}" --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:9.6 --innodb-buffer-pool-size=67108864 --table-open-cache=128 --table-definition-cache=512 --mysqlx=0 >/dev/null &
+  "${mysql_run[@]}" --name "$operations_container" "${mysql_storage[@]}" --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:9.6 --innodb-buffer-pool-size=67108864 --table-open-cache=128 --table-definition-cache=512 --mysqlx=0 >/dev/null &
   operations_start=$!
 fi
 primary_code=0; wait "$primary_start" || primary_code=$?

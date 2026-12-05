@@ -1,5 +1,5 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.extra_runner_prefix != '' && 'isolated runners' || inputs.fixture_baseline == true && 'fixture baseline' || 'optimized') || '' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.extra_runner_prefix != '' && 'isolated runners' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || 'optimized') || '' }}
 
 on:
   pull_request:
@@ -13,7 +13,11 @@ on:
         type: boolean
         default: false
       fixture_baseline:
-        description: Use the previous fixtures and browser shard weights on the current schedule
+        description: Use the previous fixtures and browser shard weights
+        type: boolean
+        default: false
+      api_schedule_baseline:
+        description: Use the previous API startup schedule and worker assignments
         type: boolean
         default: false
       extra_runner_prefix:
@@ -47,6 +51,7 @@ jobs:
       rollout: ${{ steps.select.outputs.rollout }}
       artifact: ${{ steps.select.outputs.artifact }}
       code: ${{ steps.select.outputs.code }}
+      prioritizeApi: ${{ steps.select.outputs.prioritizeApi }}
     steps:
       - name: Validate isolated runner benchmark scope
         if: inputs.extra_runner_prefix != ''
@@ -116,6 +121,7 @@ jobs:
         id: select
         env:
           CI_PACK_CODE: ${{ inputs.baseline != true }}
+          CI_PRIORITIZE_API: ${{ inputs.baseline != true && inputs.api_schedule_baseline != true }}
         run: node scripts/ci/plan.mjs
 
   security:
@@ -339,14 +345,16 @@ jobs:
 
   browser-qualification:
     runs-on: ubuntu-24.04
-    needs: plan
-    if: needs.plan.outputs.integration == 'true'
+    # Hold these six legs until a first-wave runner is free. The sandbox result
+    # is checked separately by the release precheck and the final gate.
+    needs: [plan, rootless-sandbox-qualification]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.integration == 'true' && needs.plan.outputs.prioritizeApi == 'true' }}
     timeout-minutes: 25
-    strategy:
+    strategy: &browser-qualification-strategy
       fail-fast: false
       matrix:
         group: ${{ fromJSON(inputs.baseline == true && '["legacy"]' || '["tls-auth","sql-cron","runtime","feedback-streaming","bootstrap","bootstrap-upgrade"]') }}
-    services:
+    services: &browser-qualification-services
       mysql:
         image: mysql:8.4
         env:
@@ -372,7 +380,7 @@ jobs:
         options: >-
           --health-cmd="pg_isready -U postgres -d slide_qualification_pg"
           --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
-    env:
+    env: &browser-qualification-env
       DB_HOST: 127.0.0.1
       DB_PORT: '3306'
       DB_USER: root
@@ -389,7 +397,7 @@ jobs:
       QUALIFICATION_CANCELLATION_E2E: '1'
       QUALIFICATION_CRON_E2E: '1'
       PLAYWRIGHT_MANAGED_ENV: '1'
-    steps:
+    steps: &browser-qualification-steps
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
@@ -521,6 +529,16 @@ jobs:
           path: frontend/test-results-streaming-live/
           include-hidden-files: true
           retention-days: 30
+
+  browser-qualification-baseline:
+    runs-on: ubuntu-24.04
+    needs: plan
+    if: needs.plan.outputs.integration == 'true' && needs.plan.outputs.prioritizeApi == 'false'
+    timeout-minutes: 25
+    strategy: *browser-qualification-strategy
+    services: *browser-qualification-services
+    env: *browser-qualification-env
+    steps: *browser-qualification-steps
 
   # Edge and instance-query need the same MySQL service but no browser state
   # from the job above. Splitting them keeps the browser critical path below
@@ -835,7 +853,7 @@ jobs:
         if: inputs.baseline == true
         run: pnpm install --frozen-lockfile
       - name: Install dependencies and prefetch the shared MySQL image
-        if: inputs.baseline != true
+        if: inputs.baseline != true && needs.plan.outputs.prioritizeApi != 'true'
         run: bash scripts/qualification/install-ci-mysql-dependencies.sh
       - name: Install browser for API suites with Chromium coverage
         if: inputs.baseline == true
@@ -850,6 +868,7 @@ jobs:
         env:
           API_LEG: ${{ matrix.shard }}
           SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
+          SLIDE_CI_API_SCHEDULE_FAST: ${{ needs.plan.outputs.prioritizeApi == 'true' && '1' || '' }}
           T12_API_WORKERS_PER_LEG: '3'
           T12_OUTPUT_DIR: ${{ github.workspace }}/.qualification/t12/api-shard-${{ matrix.shard }}
         run: node scripts/qualification/run-api-matrix.mjs "$API_LEG" 6
@@ -919,7 +938,7 @@ jobs:
   release-artifact:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-rollout-qualification, rootless-sandbox-qualification]
+    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-qualification-baseline, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-rollout-qualification, rootless-sandbox-qualification]
     if: always() && needs.plan.result == 'success' && needs.plan.outputs.artifact == 'true'
     steps:
       - uses: actions/checkout@v4
@@ -961,7 +980,7 @@ jobs:
   ci-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
+    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-qualification-baseline, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
     if: always()
     steps:
       - uses: actions/checkout@v4

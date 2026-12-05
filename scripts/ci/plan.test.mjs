@@ -134,6 +134,27 @@ test('packed Agent Core and controller checks require the combined security job 
   assert.throws(() => validateResults({ ...plan, packedCode: false }, needs), /agent-core: expected success/);
 });
 
+test('API priority keeps exactly one browser qualification required for each full schedule', () => {
+  for (const prioritizeApi of [false, true]) {
+    const plan = { ...planChecks('workflow_dispatch'), prioritizeApi };
+    const needs = results(plan);
+    const selected = prioritizeApi ? 'browser-qualification' : 'browser-qualification-baseline';
+    const unselected = prioritizeApi ? 'browser-qualification-baseline' : 'browser-qualification';
+    assert.equal(needs[selected].result, 'success');
+    assert.equal(needs[unselected].result, 'skipped');
+    assert.doesNotThrow(() => validateResults(plan, needs));
+    assert.equal(needs['rootless-sandbox-qualification'].result, 'success');
+    assert.throws(() => validateResults(plan, { ...needs, [selected]: { result: 'failure' } }), /browser-qualification/);
+    assert.throws(() => validateResults(plan, { ...needs, [selected]: { result: 'skipped' } }), /browser-qualification/);
+    assert.throws(() => validateResults(plan, { ...needs, [unselected]: { result: 'success' } }), /browser-qualification/);
+    assert.throws(() => validateResults(plan, { ...needs, 'rootless-sandbox-qualification': { result: 'failure' } }), /rootless-sandbox-qualification/);
+  }
+  const frontend = { ...planChecks('pull_request', ['frontend/src/app.ts']), prioritizeApi: true };
+  assert.equal(results(frontend)['browser-qualification'].result, 'success');
+  assert.equal(results(frontend)['rootless-sandbox-qualification'].result, 'skipped');
+  assert.throws(() => requiredJobs({ ...frontend, prioritizeApi: 'true' }), /Invalid priority/);
+});
+
 test('the gate rejects a skipped recovery qualification the selector requires', () => {
   for (const path of ['apps/db-ops-api/src/workflows/outbox-service.ts', 'apps/db-ops-api/src/workflows/report-occurrence-store.ts',
     'apps/db-ops-api/src/new-module/code.ts']) {
