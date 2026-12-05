@@ -33,6 +33,7 @@ test('a claimed job can finish, lose its lease or record a failed check', () => 
   assert.equal(localResult([frontend], 'offline', 10_000), 'disconnected');
   assert.equal(localResult([{ ...frontend, conclusion: 'success' }], 'offline', 10_000), 'finished');
   assert.equal(localResult([{ ...frontend, conclusion: 'failure' }], 'offline', 10_000), 'failed');
+  assert.equal(localResult([{ ...frontend, steps: [{ conclusion: 'failure' }] }], 'offline', 10_000), 'failed');
 });
 
 test('only a local candidate that has not entered packaging can be replayed', () => {

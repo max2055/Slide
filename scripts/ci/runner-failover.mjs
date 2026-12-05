@@ -20,7 +20,8 @@ export function runnerLease(statuses, session, now = Date.now()) {
 }
 
 export function localResult(jobs, lease, elapsed) {
-  const failed = jobs.find(job => job.conclusion === 'failure' && !['release-artifact', 'ci-gate'].includes(job.name));
+  const failed = jobs.some(job => !['release-artifact', 'ci-gate'].includes(job.name) &&
+    (job.conclusion === 'failure' || job.steps.some(step => step.conclusion === 'failure')));
   if (failed) return 'failed';
   const frontend = jobs.find(job => job.name === 'frontend' && job.runner_name?.startsWith('slide-failover-'));
   if (frontend?.conclusion === 'success') return 'finished';
@@ -82,12 +83,9 @@ async function main() {
     return runnerLease(await api(`commits/${sha}/statuses?per_page=100`), session);
   }
 
-  async function candidate() {
-    return api(`git/ref/heads/${branch}`);
-  }
-
   async function dispatch(mode) {
-    if ((await candidate()).object.sha !== sha) throw new Error('The authorized branch moved; CI dispatch refused.');
+    const ref = await api(`git/ref/heads/${branch}`);
+    if (ref.object.sha !== sha) throw new Error('The authorized branch moved; CI dispatch refused.');
     const response = await api('actions/workflows/ci.yml/dispatches', {
       method: 'POST',
       body: {

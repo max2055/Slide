@@ -52,7 +52,7 @@ jobs:
       github.ref == 'refs/heads/codex/ci-runner-failover' && github.actor == github.repository_owner &&
       inputs.failover_mode == 'automatic'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       actions: write
       contents: read
