@@ -89,6 +89,23 @@ frontend and security jobs request the matching suffix labels. Register the
 isolated runners for that run and commit. The full candidate and final gate
 collect the results from those jobs alongside the GitHub-hosted jobs.
 
+The `codex/ci-runner-failover` branch supports a repository-owner dispatch with
+`failover_mode=automatic` and a fresh `failover_session` of 24 lowercase hex
+characters. Its hosted coordinator watches a full CI run on the same commit.
+An isolated one-use Runner named and labeled `slide-failover-<session>` can
+take `frontend`. Keep the Runner tied to the experimental workflow and commit.
+On A, run `scripts/ci/runner-a-heartbeat.sh <session> <runner-id> <commit-sha>`
+from the trusted host while the container of that name is active. The reporter
+uses the host operator's existing GitHub CLI authentication. The hosted
+coordinator reads the owner's commit status and uses the workflow's own token.
+
+The coordinator selects hosted CI if A is unavailable or busy. An unclaimed job
+or lost heartbeat triggers a bounded cancellation and a hosted run when GitHub
+confirms the first candidate has ended without entering packaging or recording
+a test failure. Each candidate uses this workflow's existing jobs and checks.
+The new inputs only apply to owner dispatches on the isolated branch. Regular
+PR checks stay on GitHub's hosted runners.
+
 ## Failure propagation
 
 `release-artifact` runs when planning succeeds and selects packaging. It

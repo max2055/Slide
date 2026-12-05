@@ -1,5 +1,5 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.extra_runner_prefix != '' && 'isolated runners' || inputs.fixture_baseline == true && 'fixture baseline' || 'optimized') || '' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.failover_mode != '' && inputs.failover_mode || inputs.baseline == true && 'baseline' || inputs.extra_runner_prefix != '' && 'isolated runners' || inputs.fixture_baseline == true && 'fixture baseline' || 'optimized') || '' }}
 
 on:
   pull_request:
@@ -20,6 +20,18 @@ on:
         description: Optional one-use runner prefix for the isolated benchmark
         type: string
         default: ''
+      failover_mode:
+        description: Use automatic on the isolated failover branch
+        type: string
+        default: ''
+      failover_session:
+        description: One-use failover session ID (24 lowercase hexadecimal characters)
+        type: string
+        default: ''
+      failover_sha:
+        description: Exact commit selected by the failover coordinator
+        type: string
+        default: ''
   schedule:
     - cron: '23 18 * * *' # Daily 02:23 Asia/Shanghai
 
@@ -34,7 +46,35 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 jobs:
+  runner-route:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'max2055/Slide' &&
+      github.ref == 'refs/heads/codex/ci-runner-failover' && github.actor == github.repository_owner &&
+      inputs.failover_mode == 'automatic'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: write
+      contents: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - name: Route the full candidate and verify its outcome
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAILOVER_SESSION: ${{ inputs.failover_session }}
+        run: node scripts/ci/runner-failover.mjs
+
   plan:
+    if: >-
+      !(github.event_name == 'workflow_dispatch' && github.repository == 'max2055/Slide' &&
+      github.ref == 'refs/heads/codex/ci-runner-failover' && github.actor == github.repository_owner &&
+      inputs.failover_mode == 'automatic')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -48,6 +88,21 @@ jobs:
       artifact: ${{ steps.select.outputs.artifact }}
       code: ${{ steps.select.outputs.code }}
     steps:
+      - name: Validate the failover candidate
+        if: inputs.failover_mode != '' || inputs.failover_session != '' || inputs.failover_sha != ''
+        env:
+          FAILOVER_MODE: ${{ inputs.failover_mode }}
+          FAILOVER_SESSION: ${{ inputs.failover_session }}
+          FAILOVER_SHA: ${{ inputs.failover_sha }}
+          LEGACY_ROUTE: ${{ inputs.baseline == true || inputs.fixture_baseline == true || inputs.extra_runner_prefix != '' }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REPOSITORY" != max2055/Slide ||
+                "$GITHUB_REF" != refs/heads/codex/ci-runner-failover || "$GITHUB_ACTOR" != 'github-actions[bot]' ||
+                ! "$FAILOVER_MODE" =~ ^(local|hosted)$ || ! "$FAILOVER_SESSION" =~ ^[a-f0-9]{24}$ ||
+                "$FAILOVER_SHA" != "$GITHUB_SHA" || "$LEGACY_ROUTE" == true ]]; then
+            echo 'Invalid or stale failover candidate.' >&2
+            exit 1
+          fi
       - name: Validate isolated runner benchmark scope
         if: inputs.extra_runner_prefix != ''
         env:
@@ -197,7 +252,13 @@ jobs:
         run: pnpm --filter slide-api test
 
   frontend:
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/ci-full-latency' && inputs.baseline != true && inputs.extra_runner_prefix != '' && format('{0}-frontend', inputs.extra_runner_prefix) || 'ubuntu-latest' }}
+    runs-on: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.repository == 'max2055/Slide' &&
+          github.ref == 'refs/heads/codex/ci-runner-failover' && inputs.failover_mode == 'local' &&
+          format('slide-failover-{0}', inputs.failover_session) ||
+          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/ci-full-latency' &&
+          inputs.baseline != true && inputs.extra_runner_prefix != '' &&
+          format('{0}-frontend', inputs.extra_runner_prefix) || 'ubuntu-latest' }}
     needs: plan
     if: needs.plan.outputs.code == 'true'
     timeout-minutes: 15
@@ -962,7 +1023,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
-    if: always()
+    if: >-
+      always() && !(github.event_name == 'workflow_dispatch' && github.repository == 'max2055/Slide' &&
+      github.ref == 'refs/heads/codex/ci-runner-failover' && github.actor == github.repository_owner &&
+      inputs.failover_mode == 'automatic')
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
