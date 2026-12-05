@@ -6,7 +6,7 @@
 
 |文件|用途 / 来源|边界|
 |---|---|---|
-|[implementation-baseline.md](implementation-baseline.md)|父任务原文实施基线v1.1，原附件`01a12b4b-3bf1-7cbd-a1ca-bd15936b5e1a`|按原文保留历史方案和A01–A18；本机绝对路径仅作历史引用，当前入口见本索引；不是已实现能力|
+|[implementation-baseline.md](implementation-baseline.md)|父任务实施基线 v1.1，原附件 `01a12b4b-3bf1-7cbd-a1ca-bd15936b5e1a`|保留历史方案和 A01–A18。需求来源见 [AI 运维产品方向](product-direction.md)，原始附件见本页校验说明。|
 |[menu-addendum.md](menu-addendum.md)|父任务菜单决定，原附件`01a12b4b-3e7c-770e-80a1-6389c1c2b7e6`|T06复用现有路由/权限/共享组件；System/Ops是Profile；V2/V3入口隐藏|
 |[prototype.html](prototype.html)|原单文件原型，原附件`01a12b4b-42e1-730d-9a90-9da3a1d614a2`|可离线打开；所有数据/模型/权限/持久化均为演示；V3为future预览|
 |[prototype-verification.input.json](evidence/prototype-verification.input.json)|原资料包24项Chromium原型检查记录|原设计验证记录，非R00重新验证；未证明真实业务、Safari或Firefox|
@@ -21,6 +21,10 @@
 |[t01-validation.md](t01-validation.md)、[结果](evidence/t01-baseline-results.json)|T01 当前验收和逐文件测试基线、失败分类|不替代 T12 真实链路与最终 gate；CI/合并证据见任务交付|
 
 原型截图和图册仍在资料包：`outputs/2026-10-11-ai-workspace/screens/01-attention.png`至`13-mobile-evidence.png`、`review.html`。这些路径指**下载解包后的相对路径**；不要假设存在作者本机的outputs目录。资料包没有完整的原型构建/验证源脚本，本仓库交付仅承诺已生成HTML可取用，不凭原README提到的build.mjs/verify.mjs宣称可重建。
+
+## 原始实施基线校验
+
+输入来源账本中 `implementation-baseline.md` 的 SHA-256 对应收录时的原始附件。可从[固定提交中的实施基线](https://github.com/max2055/Slide/blob/d0401ebd143e8ac89811a0640aeb363d82e668cf/docs/slide/ai-native-operations/implementation-baseline.md)取回原始字节，与[输入来源账本](evidence/input-provenance.json)核对。仓库当前版本已将需求来源改为仓库内链接，原始校验记录保留。
 
 ## 原附件的CLI取用
 
