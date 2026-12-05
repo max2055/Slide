@@ -10,7 +10,7 @@
 
 ## 1. 执行契约与结论
 
-- 原报告：[202610011354-全面代码审计.md](</Users/max/Library/Mobile Documents/iCloud~md~obsidian/Documents/Obsidian Vault/39-Slide/04-过程文档/202610011354-全面代码审计.md>)，已全文阅读。
+- 原报告为 2026-10-01 的《全面代码审计》。本方案在通读原报告后，逐项记录了 18 项发现的复核结论与整改安排。后续实施和验收见 [MAX-107 整改收口记录](../../slide/audits/2026-10-04-max107-closeout.md)。
 - 审计基线：`56ba779b4f35f3bea963340b16cec692aa967d4f`；本次复核：`main@7916d44f3fb4ca82a1a2735298efa441b4c4550f`，日期 2026-10-03。
 - 当前代码根目录：`/Users/max/Coding/40-Slide`。原报告链接指向 `40-Slide-main-runtime`；本次依据当前 main 源码核实，不能据此推定正在运行的服务已采用相同代码或配置。
 - 本次范围：10 项主要发现、8 项其他发现、审计后同一问题边界内的相关变更、整改与验收设计。

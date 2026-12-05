@@ -10,7 +10,7 @@
 
 **版本 / 日期：** 评审稿 v1.0 / 2026-10-11（Asia/Shanghai）。
 
-**需求来源：** `/Users/max/Library/Mobile Documents/iCloud~md~obsidian/Documents/Obsidian Vault/39-Slide/02-设计/202610111800-Slide 产品演进方向与 AI-Native Operations 建设需求.md`，已完整阅读。
+**需求来源** 2026-10-11 的产品演进需求。沿用的原则见 [AI 运维产品方向](../../slide/ai-native-operations/product-direction.md)。评审后的工程方案见 [V1.1 实施基线](../../slide/ai-native-operations/implementation-baseline.md)。
 
 **代码基线：** `/Users/max/Coding/40-Slide`，HEAD `fb0766d6`。参考近期合并 #142 源码错误分类、#141 Provider 字段对齐，以及工作区现有实现。工作区已有用户修改；本次仅新增评审材料和独立原型。
 
