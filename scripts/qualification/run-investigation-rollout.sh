@@ -85,22 +85,29 @@ if [[ "$needs_operations" == 1 ]]; then
 fi
 if [[ "$primary_code" != 0 || "$operations_code" != 0 ]]; then exit 1; fi
 port="$(docker port "$container" 3306/tcp | awk -F: 'NR==1 {print $NF}')"
-probe=(pnpm --filter slide-api exec node "$startup")
-if [[ "$mode" == --api-worker ]]; then probe=(node "$startup"); fi
-ready=0
-for attempt in $(seq 1 60); do
-  if "${probe[@]}" probe "$T12_OUTPUT_DIR" "$port" primary "$attempt"; then ready=1; break; fi
-  sleep 1
-done
-if [[ "$ready" != 1 ]]; then echo 'Isolated T12 MySQL unavailable' >&2; exit 1; fi
 if [[ "$needs_operations" == 1 ]]; then
   operations_port="$(docker port "$operations_container" 3306/tcp | awk -F: 'NR==1 {print $NF}')"
-  operations_ready=0
-  for attempt in $(seq 1 60); do
-    if "${probe[@]}" probe "$T12_OUTPUT_DIR" "$operations_port" operations "$attempt"; then operations_ready=1; break; fi
-    sleep 1
-  done
-  if [[ "$operations_ready" != 1 ]]; then echo 'Isolated Operations MySQL9.6 unavailable' >&2; exit 1; fi
+fi
+if [[ "$mode" == --api-worker ]]; then
+  probe_ports=("$port")
+  if [[ "$needs_operations" == 1 ]]; then probe_ports+=("$operations_port"); fi
+  node "$startup" wait-for-mysql "$T12_OUTPUT_DIR" "${probe_ports[@]}"
+else
+  wait_for_mysql() {
+    local target_port="$1" label="$2" attempt
+    for attempt in $(seq 1 60); do
+      if pnpm --filter slide-api exec node "$startup" probe "$T12_OUTPUT_DIR" "$target_port" "$label" "$attempt"; then return 0; fi
+      sleep 1
+    done
+    return 1
+  }
+  if ! wait_for_mysql "$port" primary; then echo 'Isolated T12 MySQL unavailable' >&2; exit 1; fi
+  if [[ "$needs_operations" == 1 ]] && ! wait_for_mysql "$operations_port" operations; then
+    echo 'Isolated Operations MySQL9.6 unavailable' >&2
+    exit 1
+  fi
+fi
+if [[ "$needs_operations" == 1 ]]; then
   export OPERATIONS_TEST_MYSQL_PORT="$operations_port" OPERATIONS_TEST_MYSQL_PASSWORD=''
   export OPERATIONS_TEST_MYSQL_CONTAINER="$operations_container"
 fi

@@ -29,15 +29,15 @@ scheduled runs and manual runs also select the full candidate.
 - `backend` owns the ordinary API suite when the full MySQL candidate is not
   selected. Otherwise `investigation-api-qualification` runs the complete suite,
   including the ordinary tests and all enabled SQL gates. They never both run
-  the same full API suite in one workflow. Each matrix leg runs two serial
+  the same full API suite in one workflow. Each matrix leg runs three serial
   Vitest processes with separate MySQL servers. Their assignments come from
   the full Vitest inventory and historical file timings. Execution recovery
   cases are assigned to independent groups. Each worker verifies its result
   file against its assigned inventory, and starts MySQL 9.6 or Chromium when
   its assigned tests use them.
 - `investigation-workspace-qualification` owns the Investigation browser
-  configuration, including both feedback specs. That suite and the `browser`
-  audit each run four Playwright shards on two runners. The streaming audit
+  configuration, including both feedback specs. That suite runs four Playwright
+  shards and the `browser` audit runs six, each on two runners. The streaming audit
   regression stays on the first runner. `browser-qualification` owns
   TLS/login/runtime/cron/candidate-isolation/streaming and the production
   administrator initialization and upgrade scenarios, grouped by fixture.
@@ -60,8 +60,11 @@ scheduled runs and manual runs also select the full candidate.
   Four runners group independent work with separate disposable fixtures.
   Analysis dispatch recovery, alert-event transitions and instance removal
   run there only when the full MySQL API suite is absent.
-- Packaging still performs a build with its traceable build ID and the rollback
-  drill. It runs for full candidates, including packaging/CI changes on PRs.
+- The frontend check can prepare a build with the candidate's traceable build
+  ID. Packaging verifies that build belongs to the same commit, assembles the
+  release after all upstream checks pass, and runs the rollback drill before
+  uploading the release. It runs for full candidates, including packaging/CI
+  changes on PRs.
 
 Use `pnpm --filter slide-frontend test:browser` for ordinary desktop browser
 regressions. The historical `run-MAX-*.sh` browser wrappers are opt-in
