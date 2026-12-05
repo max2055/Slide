@@ -78,6 +78,9 @@ including `release-artifact`. Missing, failed, cancelled or unexpectedly skipped
 results, and invalid planning, fail the gate. GitHub branch protection on
 `main` requires `ci-gate`.
 
+Before reporting or changing branch protection for `main`, verify the effective
+rules on GitHub.
+
 ## Validation contract
 
 Run `node --test scripts/ci/*.test.mjs` for selection, failure propagation,
