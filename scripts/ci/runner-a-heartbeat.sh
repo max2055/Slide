@@ -17,7 +17,7 @@ name="slide-failover-$session"
 context="slide-ci/runner-a/$session"
 report() {
   gh api --method POST "repos/$repo/statuses/$sha" \
-    -f "context=$context" -f 'state=pending' -f "description=$1" --silent
+    -f "context=$context" -f 'state=success' -f "description=$1" --silent
 }
 while [[ "$(docker inspect "$name" --format '{{.State.Running}} {{.State.Paused}}' 2>/dev/null || true)" == 'true false' ]]; do
   if state="$(gh api "repos/$repo/actions/runners/$runner_id" \

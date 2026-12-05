@@ -7,7 +7,7 @@ const now = Date.parse('2026-01-01T00:00:00Z');
 const status = {
   context: `slide-ci/runner-a/${session}`,
   creator: { login: 'max2055' },
-  state: 'pending',
+  state: 'success',
   description: 'idle',
   created_at: new Date(now - 1000).toISOString(),
 };
@@ -17,6 +17,7 @@ test('only a fresh status by the trusted owner may select A', () => {
   assert.equal(runnerLease([{ ...status, description: 'busy' }, status], session, now), 'busy');
   assert.equal(runnerLease([{ ...status, description: 'offline' }, status], session, now), 'offline');
   assert.equal(runnerLease([{ ...status, creator: { login: 'contributor' } }], session, now), 'offline');
+  assert.equal(runnerLease([{ ...status, state: 'pending' }], session, now), 'offline');
   assert.equal(runnerLease([status], 'wrong-session', now), 'offline');
   assert.equal(runnerLease([status], session, now + 46_000), 'offline');
 });

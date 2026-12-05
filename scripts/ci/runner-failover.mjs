@@ -10,12 +10,13 @@ const pollMs = 10_000;
 const leaseMs = 45_000;
 const pickupMs = 120_000;
 const fullRunMs = 25 * 60_000;
+const cancellationMs = 7 * 60_000;
 
 export function runnerLease(statuses, session, now = Date.now()) {
   const matching = statuses.find(status =>
     status.context === `slide-ci/runner-a/${session}` && status.creator?.login === owner);
   const age = now - Date.parse(matching?.created_at);
-  if (matching?.state !== 'pending' || !(age >= 0 && age <= leaseMs)) return 'offline';
+  if (matching?.state !== 'success' || !(age >= 0 && age <= leaseMs)) return 'offline';
   return ['idle', 'busy'].includes(matching.description) ? matching.description : 'offline';
 }
 
@@ -130,9 +131,12 @@ async function main() {
     await api(`actions/runs/${id}/cancel`, { method: 'POST', conflicts: true });
     const started = Date.now();
     let forced = false;
-    while (Date.now() - started < 5 * 60_000) {
+    // The service may take five minutes to terminate an unreachable runner.
+    // Read its state once more after the budget, since the final poll may straddle it.
+    while (true) {
       const state = await snapshot(id);
       if (state.run.status === 'completed') return state;
+      if (Date.now() - started >= cancellationMs) break;
       if (!forced && Date.now() - started >= 60_000) {
         await api(`actions/runs/${id}/force-cancel`, { method: 'POST', conflicts: true });
         forced = true;
