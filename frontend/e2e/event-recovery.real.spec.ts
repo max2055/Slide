@@ -1,5 +1,56 @@
 import { test, expect } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
 test.skip(process.env.EVENT_REAL_TEST !== '1', 'Explicit isolated MySQL required');
+
+test('#1122 reads back a committed note after a lost response and preserves the edited draft', async ({ page }) => {
+ const login = await page.request.post('/api/auth/login', { data: { username: 'admin', password: process.env.INITIAL_ADMIN_PASSWORD } });
+ expect(login.status()).toBe(200);
+ const { token } = await login.json();
+ await page.goto('/');
+ await page.evaluate(async token => {
+  document.querySelector('slide-app')?.remove();
+  localStorage.setItem('token', token);
+  await import('/src/app/ui/views/event-management.ts');
+  const event = document.createElement('event-management-page') as HTMLElement & { eventId: number };
+  event.eventId = 55;
+  document.body.replaceChildren(event);
+ }, token);
+ const original = `原备注 ${randomUUID()}`;
+ const edited = `新草稿 ${randomUUID()}`;
+ const requests: Array<{ key: string | undefined; note: string }> = [];
+ let written!: () => void;
+ let dropResponse!: () => void;
+ const committed = new Promise<void>(resolve => { written = resolve; });
+ const holdResponse = new Promise<void>(resolve => { dropResponse = resolve; });
+ await page.route('**/api/alerts/events/55/note', async route => {
+  requests.push({ key: route.request().headers()['idempotency-key'], note: route.request().postDataJSON().note });
+  if (requests.length !== 1) return route.continue();
+  const response = await route.fetch({ maxRetries: 0 });
+  expect(response.ok()).toBe(true);
+  expect(await response.json()).toMatchObject({ success: true });
+  written();
+  await holdResponse;
+  await route.abort('connectionreset');
+ });
+ const note = page.getByRole('textbox', { name: '事件备注' });
+ await note.fill(original);
+ await page.getByRole('button', { name: '添加备注', exact: true }).click();
+ try {
+  await committed;
+  await expect(page.getByText('正在提交原备注。')).toBeVisible();
+  await note.fill(edited);
+ } finally { dropResponse(); }
+ await expect(page.getByText(/备注.*回执未知/).first()).toBeVisible();
+ await page.getByRole('button', { name: '核对上次备注', exact: true }).click();
+ await expect(page.locator('.timeline-note').filter({ hasText: original })).toHaveCount(1);
+ await expect(note).toHaveValue(edited);
+ expect(requests).toEqual([{ key: expect.any(String), note: original }]);
+ const logs = await page.request.get('/api/alerts/events/55/logs', { headers: { authorization: `Bearer ${token}` } });
+ expect(logs.ok()).toBe(true);
+ expect((await logs.json()).filter((log: { note: string; action: string }) =>
+  log.action === 'note_added' && JSON.parse(log.note).client_request_id === requests[0].key)).toHaveLength(1);
+});
+
 test('MAX-572 real load retry, failed write context, empty-event RCA and corrupt cache', async ({ page }) => {
  const login = await page.request.post('/api/auth/login', { data: { username: 'admin', password: process.env.INITIAL_ADMIN_PASSWORD } });
  expect(login.status()).toBe(200);

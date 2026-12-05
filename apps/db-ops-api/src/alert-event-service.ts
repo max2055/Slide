@@ -498,7 +498,7 @@ class AlertEventService {
     note: string,
     userId?: number,
     idempotencyKey?: string,
-  ): Promise<{ success: boolean; error?: string; deduplicated?: boolean; conflict?: boolean }> {
+  ): Promise<{ success: boolean; error?: string; deduplicated?: boolean; conflict?: boolean; outcomeUnknown?: true }> {
     const pool = this.getPool();
     if (!pool) return { success: false, error: '数据库未连接' };
 
@@ -529,7 +529,7 @@ class AlertEventService {
         await this._logEvent(eventId, 'note_added', userId, {
           note, user_id: userId, client_request_id: idempotencyKey,
         }, connection);
-      });
+      }, { reportUnknownCommit: true });
       if (!result.success) return { ...result, ...(conflict ? { conflict: true } : {}) };
       return deduplicated ? { success: true, deduplicated: true } : { success: true };
     } catch (error: any) {
@@ -981,10 +981,12 @@ class AlertEventService {
   private async _withEventLock(
     eventId: number,
     operation: (connection: mysql.PoolConnection, event: any) => Promise<void>,
-  ): Promise<{ success: boolean; error?: string }> {
+    options?: { reportUnknownCommit?: boolean },
+  ): Promise<{ success: boolean; error?: string; outcomeUnknown?: true }> {
     const pool = this.getPool();
     if (!pool) return { success: false, error: '数据库未连接' };
     let connection: mysql.PoolConnection | undefined;
+    let committing = false;
     try {
       connection = await pool.getConnection();
       await connection.beginTransaction();
@@ -992,13 +994,14 @@ class AlertEventService {
       if (!events.length) throw new Error('事件不存在');
       await operation(connection, events[0]);
       assertWorkflowActive();
+      committing = true;
       await connection.commit();
       return { success: true };
     } catch (error: any) {
       if (connection) {
         try { await connection.rollback(); } catch { connection.destroy(); }
       }
-      return { success: false, error: error.message };
+      return { success: false, error: error.message, ...(committing && options?.reportUnknownCommit ? { outcomeUnknown: true } : {}) };
     } finally {
       connection?.release();
     }

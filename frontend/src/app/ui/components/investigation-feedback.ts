@@ -62,8 +62,9 @@ export class InvestigationFeedback extends LitElement {
   @state() private accessWithdrawn = false;
   private epoch = 0;
   private historyEpoch = 0;
+  private lifecycleEpoch = 0;
   private autoWindowSource: string | null = null;
-  private pending: { body: InvestigationFeedbackRequest; key: string } | null = null;
+  private pending: { body: InvestigationFeedbackRequest; key: string; lifecycleEpoch: number } | null = null;
   createRenderRoot() { return this; }
   private erase() {
     this.useActionReport=false; this.epoch++; this.historyEpoch++; this.pending = null; this.items = []; this.nextBefore = null;
@@ -88,12 +89,17 @@ export class InvestigationFeedback extends LitElement {
       this.faultLinks = this.faultLinks.map(link => ({ ...link, useActionReport: false }));
       this.syncAutoWindow();
     }
-    if (changed.has('investigationId')) { this.erase(); this.accessWithdrawn = false; if (this.investigationId) void this.load(); }
-    else if (changed.has('resultId') || changed.has('resultVersion')) {
+    if (changed.has('investigationId')) {
+      this.erase(); this.accessWithdrawn = false; if (this.investigationId) void this.load();
+      return;
+    }
+    if (changed.has('resultId') || changed.has('resultVersion')) {
       if (changed.get('resultId') !== undefined || changed.get('resultVersion') !== undefined) {
         this.erase(); if (!this.accessWithdrawn && this.investigationId) void this.load();
       }
-    } else if (changed.has('resultEvidenceIds')) {
+      return;
+    }
+    if (changed.has('resultEvidenceIds')) {
       const prev = changed.get('resultEvidenceIds') as string[] | undefined;
       const sameRefs = Boolean(prev)
         && prev!.length === this.resultEvidenceIds.length
@@ -109,12 +115,14 @@ export class InvestigationFeedback extends LitElement {
         this.faultLinks = nextLinks;
         this.syncAutoWindow();
       }
-    } else if (changed.has('lifecycle')) {
-      const prevLifecycle = changed.get('lifecycle');
-      if (typeof prevLifecycle === 'string' && ['closed', 'archived'].includes(prevLifecycle)
-        && ['open', 'waiting'].includes(this.lifecycle) && !this.accessWithdrawn && this.investigationId) {
-        void this.load();
-      }
+    }
+    const prevLifecycle = changed.get('lifecycle');
+    if (typeof prevLifecycle === 'string' && ['closed', 'archived'].includes(prevLifecycle)
+      && ['open', 'waiting'].includes(this.lifecycle) && !this.accessWithdrawn && this.investigationId) {
+      this.lifecycleEpoch++;
+      this.items = [];
+      this.nextBefore = null;
+      void this.load();
     }
   }
   private selectedProofIds(): string[] {
@@ -268,7 +276,7 @@ export class InvestigationFeedback extends LitElement {
     this.error = investigationErrorText(error);
   }
   private async load(more = false) {
-    if (this.accessWithdrawn || this.loading) return;
+    if (this.accessWithdrawn || (this.loading && more)) return;
     const epoch = this.epoch, historyEpoch = ++this.historyEpoch; this.loading = true;
     try {
       const page = await investigationApi<{ items: InvestigationFeedbackRecord[]; nextBefore: number | null }>(
@@ -345,17 +353,18 @@ export class InvestigationFeedback extends LitElement {
         else if (this.kind === 'close') body = { ...base, kind: 'close', lifecycle: 'closed', problemStatus: this.problemStatus as 'not_applicable' | 'resolved' | 'unconfirmed' | 'in_progress', ...(verification ? { verification } : {}) };
         else body = { ...base, kind: this.kind, verification: verification! };
       } catch { this.error = '请填写有效时间窗口、验证方法与证据 ID。'; return; }
-      this.pending = { body, key: generateUUID() };
+      this.pending = { body, key: generateUUID(), lifecycleEpoch: this.lifecycleEpoch };
     }
     const epoch = this.epoch, pending = this.pending;
     this.busy = true;
     try {
       const record = await investigationApi<InvestigationFeedbackRecord>(`/${encodeURIComponent(this.investigationId)}/feedback`, {
         method: 'POST', headers: { 'Idempotency-Key': pending.key }, body: JSON.stringify(pending.body) });
-      if (epoch !== this.epoch) return;
+      if (epoch !== this.epoch || this.pending !== pending) return;
+      this.pending = null; this.note = ''; this.method = ''; this.ids = ''; this.from = ''; this.to = ''; this.fromManual = false; this.toManual = false; this.autoWindowSource = null; this.performedAt = ''; this.faultLinks = []; this.useActionReport = false;
+      if (pending.lifecycleEpoch !== this.lifecycleEpoch) return;
       this.investigationVersion = record.version;
       this.historyEpoch++; this.loading = false;
-      this.pending = null; this.note = ''; this.method = ''; this.ids = ''; this.from = ''; this.to = ''; this.fromManual = false; this.toManual = false; this.autoWindowSource = null; this.performedAt = ''; this.faultLinks = []; this.useActionReport = false;
       this.items = [record, ...this.items.filter(item => item.id !== record.id)];
       this.dispatchEvent(new CustomEvent('investigation-feedback-saved', { bubbles: true, composed: true, detail: record }));
     } catch (error) {

@@ -86,4 +86,24 @@ describe('legacy server & network_device event access and note idempotency', () 
     const conflict = await alertEventService.addHandlerNote(55, '不同内容', 7, 'key-1');
     expect(conflict).toMatchObject({ success: false, conflict: true });
   });
+
+  it('#1122 reports a lost COMMIT acknowledgement as unknown and finds the original note on explicit retry', async () => {
+    const event = { id: 55, status: 'open' };
+    const details = JSON.stringify({ note: '首次备注', user_id: 7, client_request_id: 'original-key' });
+    mockConn.execute
+      .mockResolvedValueOnce([[event]])
+      .mockResolvedValueOnce([[]])
+      .mockResolvedValueOnce([{}]);
+    mockConn.commit.mockRejectedValueOnce(new Error('connection lost during COMMIT'));
+
+    const lost = await alertEventService.addHandlerNote(55, '首次备注', 7, 'original-key');
+    expect(lost).toMatchObject({ success: false, outcomeUnknown: true });
+    expect(mockConn.commit).toHaveBeenCalledTimes(1);
+    expect(mockConn.execute).toHaveBeenCalledTimes(3);
+
+    mockConn.execute.mockResolvedValueOnce([[event]]).mockResolvedValueOnce([[{ details }]]);
+    const retry = await alertEventService.addHandlerNote(55, '首次备注', 7, 'original-key');
+    expect(retry).toEqual({ success: true, deduplicated: true });
+    expect(mockConn.execute.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO alert_event_logs'))).toHaveLength(1);
+  });
 });

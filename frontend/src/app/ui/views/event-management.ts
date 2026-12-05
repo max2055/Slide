@@ -16,6 +16,7 @@ import { workspaceReturnTo } from '../workbench-routing.ts';
 import { generateUUID } from '../uuid.ts';
 import { returnToWorkbench } from '../workbench-position.ts';
 import { eventDetailUrl, eventDisplayTitle, readEventId } from '../controllers/event-investigation-api.ts';
+import { currentUserId } from '../controllers/operations-api.ts';
 import { hasSlidePermission } from '../app-settings.ts';
 import { ALERT_LEVELS, alertLevelLabel, alertLevelVariant } from '../alert-levels.js';
 import { readCachedPermissions } from '../permissions.ts';
@@ -170,8 +171,21 @@ interface EventLog {
   id: number;
   action: string;
   actor?: string;
+  actor_id?: number | null;
   note?: string;
   created_at: string;
+}
+
+type EventNoteSubmission = { eventId: string; actorId: number; draft: string; note: string; key: string };
+type EventNoteState = { submission: EventNoteSubmission | null; draft: string; sending: boolean; checked: boolean };
+const eventNoteStates = new Map<string, EventNoteState>();
+const EVENT_NOTE_CHANGED = 'slide-event-note-changed';
+
+function eventLogDetails(log: EventLog): Record<string, any> | null {
+  try {
+    const value = JSON.parse(log.note ?? 'null');
+    return value && typeof value === 'object' ? value : null;
+  } catch { return null; }
 }
 
 @customElement("event-management-page")
@@ -581,7 +595,8 @@ export class EventManagementPage extends LitElement {
   @state() private filterSeverity = "all";
   @state() private filterSearch = "";
   @state() private noteText = "";
-  @state() private noteAckUnknown = false;
+  @state() private savedNote: EventNoteState | null = null;
+  private savedNoteKey: string | null = null;
   @state() private recoveryVerificationReason = "";
   @state() private actionLoading = false;
   @state() private showPostmortemForm = false;
@@ -592,17 +607,21 @@ export class EventManagementPage extends LitElement {
   @state() private eventsTotal: number | null = null;
   @state() private permissions: Set<string> | null = null;
   private readonly eventsPageSize = 50;
-  private noteIdempotency: { eventId: string; note: string; key: string } | null = null;
   private searchTimer: number | null = null;
   private permissionsHandler = (event: Event) => {
     const perms = (event as CustomEvent<{ permissions?: string[] }>).detail?.permissions;
-    if (Array.isArray(perms)) this.permissions = new Set(perms);
+    if (Array.isArray(perms)) {
+      this.permissions = new Set(perms);
+      if (this.savedNoteKey !== this._eventNoteKey()) this._restoreEventNote();
+    }
   };
+  private get pendingNote() { return this.savedNote?.submission ?? null; }
+  private get noteRetryReady() { return this.savedNote?.checked ?? false; }
   private get canManageEvents(): boolean {
     return hasSlidePermission(this.permissions, 'alert:manage');
   }
   private get hasUnsavedDrafts(): boolean {
-    return Boolean(this.noteText.trim() || this.recoveryVerificationReason.trim() || this.postmortemText.trim());
+    return Boolean(this.pendingNote || this.noteText.trim() || this.recoveryVerificationReason.trim() || this.postmortemText.trim());
   }
   private returnToList = (event?: KeyboardEvent) => {
     if (event) {
@@ -633,6 +652,7 @@ export class EventManagementPage extends LitElement {
     if (this.searchTimer !== null) { window.clearTimeout(this.searchTimer); this.searchTimer = null; }
     window.removeEventListener('keydown', this.returnToList);
     window.removeEventListener('slide-permissions-loaded', this.permissionsHandler);
+    window.removeEventListener(EVENT_NOTE_CHANGED, this.eventNoteChanged);
     super.disconnectedCallback();
   }
 
@@ -641,6 +661,7 @@ export class EventManagementPage extends LitElement {
     this.permissions = readCachedPermissions();
     window.addEventListener('keydown', this.returnToList);
     window.addEventListener('slide-permissions-loaded', this.permissionsHandler);
+    window.addEventListener(EVENT_NOTE_CHANGED, this.eventNoteChanged);
     // Restore persisted RCA result
     try {
       const saved = localStorage.getItem('event_rca_result');
@@ -917,8 +938,8 @@ export class EventManagementPage extends LitElement {
 
   private _resetDrafts() {
     this.noteText = '';
-    this.noteAckUnknown = false;
-    this.noteIdempotency = null;
+    this.savedNote = null;
+    this.savedNoteKey = null;
     this.postmortemText = '';
     this.recoveryVerificationReason = '';
     this.showPostmortemForm = false;
@@ -976,9 +997,13 @@ export class EventManagementPage extends LitElement {
 
   private async _readDetail(id: string | number, event?: AlertEvent) {
     const request = ++this.detailRequest;
-    if (this.detailKey !== String(id)) { this._resetDrafts(); this.recordMore = false; }
+    if (this.detailKey !== String(id)) {
+      this._resetDrafts();
+      this.recordMore = false;
+    }
     this.detailKey = String(id);
     this.selectedEvent = event ?? null;
+    if (this.savedNoteKey !== this._eventNoteKey()) this._restoreEventNote();
     this.eventMembers = [];
     this.eventLogs = [];
     this.eventLogsError = '';
@@ -1073,43 +1098,153 @@ export class EventManagementPage extends LitElement {
 
   private async _addNote() {
     const eventId = this.selectedEvent?.id;
-    if (!eventId || !this.noteText.trim()) return;
-    const request = this.detailRequest;
+    const scope = this._eventNoteKey();
+    if (!eventId || !this.noteText.trim() || this.actionLoading) return;
+    const actorId = currentUserId();
+    if (!scope || actorId === null) {
+      this.error = '请登录后提交备注，已保留当前草稿。';
+      return;
+    }
+    if (eventNoteStates.get(scope)?.submission) return;
     const draft = this.noteText;
-    const note = draft.trim();
-    const idKey = this.noteIdempotency && this.noteIdempotency.eventId === String(eventId) && this.noteIdempotency.note === note
-      ? this.noteIdempotency.key
-      : generateUUID();
-    this.noteIdempotency = { eventId: String(eventId), note, key: idKey };
+    await this._sendNote(scope, { eventId: String(eventId), actorId, draft, note: draft.trim(), key: generateUUID() });
+  }
+
+  private _eventNoteKey() {
+    const actorId = currentUserId();
+    const eventId = this.detailKey || this.selectedEvent?.id;
+    return actorId && eventId ? `${actorId}:${eventId}` : null;
+  }
+
+  private eventNoteChanged = (event: Event) => {
+    if ((event as CustomEvent<string>).detail === this._eventNoteKey()) this._restoreEventNote();
+  };
+
+  private _restoreEventNote() {
+    const scope = this._eventNoteKey();
+    this.savedNoteKey = scope;
+    this.savedNote = scope ? eventNoteStates.get(scope) ?? null : null;
+    this.noteText = this.savedNote?.draft ?? '';
+  }
+
+  private _saveEventNote(scope: string, state: EventNoteState) {
+    if (state.submission || state.draft) eventNoteStates.set(scope, state);
+    else eventNoteStates.delete(scope);
+    if (scope === this._eventNoteKey()) this._restoreEventNote();
+    window.dispatchEvent(new CustomEvent(EVENT_NOTE_CHANGED, { detail: scope }));
+  }
+
+  private _editNote(draft: string) {
+    this.noteText = draft;
+    const scope = this._eventNoteKey();
+    const saved = scope ? eventNoteStates.get(scope) : undefined;
+    if (scope && saved) this._saveEventNote(scope, { ...saved, draft });
+  }
+
+  private async _checkPendingNote() {
+    const pending = this.pendingNote;
+    const scope = this._eventNoteKey();
+    if (!scope || !pending || this.actionLoading || this.savedNote?.sending || currentUserId() !== pending.actorId) return;
+    const request = this.detailRequest;
+    const current = () => request === this.detailRequest && scope === this._eventNoteKey() && this.pendingNote === pending;
+    const allowRetry = () => {
+      const saved = eventNoteStates.get(scope);
+      if (saved?.submission === pending) this._saveEventNote(scope, { ...saved, checked: true });
+    };
+    this.actionLoading = true;
+    this.error = null;
+    try {
+      const response = await authFetch(`${API_BASE}/alerts/events/${pending.eventId}/logs`, {
+        cache: 'no-store', signal: AbortSignal.timeout(EVENT_READ_TIMEOUT),
+      });
+      if (!response.ok) throw new Error(await this._readMutationError(response));
+      const logs: EventLog[] = await response.json();
+      if (!Array.isArray(logs)) throw new Error('操作记录返回格式异常');
+      if (!current()) return;
+      this.eventLogs = logs;
+      this.eventLogsError = '';
+      const confirmed = logs.some(log => {
+        if (log?.action !== 'note_added' || log.actor_id !== pending.actorId) return false;
+        const details = eventLogDetails(log);
+        return details?.client_request_id === pending.key && details.note === pending.note;
+      });
+      if (confirmed) this._completeNote(scope, pending, true);
+      else allowRetry();
+    } catch (error) {
+      if (current()) {
+        allowRetry();
+        this.error = `上次备注仍未确认：${error instanceof Error ? error.message : '操作记录读取失败'}`;
+      }
+    } finally {
+      this.actionLoading = false;
+    }
+  }
+
+  private async _retryPendingNote() {
+    const pending = this.pendingNote;
+    const scope = this._eventNoteKey();
+    if (!scope || !this.noteRetryReady || !pending || this.actionLoading) return;
+    if (currentUserId() !== pending.actorId) {
+      this.error = '请使用原提交账号核对或重试备注。';
+      return;
+    }
+    await this._sendNote(scope, pending);
+  }
+
+  private _completeNote(scope: string, submission: EventNoteSubmission, confirmedEarlier: boolean) {
+    const saved = eventNoteStates.get(scope);
+    if (saved?.submission !== submission) return;
+    const draft = saved.draft === submission.draft ? '' : saved.draft;
+    this._saveEventNote(scope, { submission: null, draft, sending: false, checked: false });
+    if (scope === this._eventNoteKey()) showToast(confirmedEarlier ? '已确认此前备注提交' : '备注已添加', 'success');
+  }
+
+  private async _sendNote(scope: string, submission: EventNoteSubmission) {
+    const { eventId, key, note } = submission;
+    const previous = eventNoteStates.get(scope);
+    if (previous?.sending) return;
+    const retry = previous?.submission === submission;
+    this._saveEventNote(scope, { submission, draft: this.noteText, sending: true, checked: false });
+    const rejected = () => {
+      const saved = eventNoteStates.get(scope);
+      if (saved?.submission === submission) this._saveEventNote(scope, {
+        ...saved, submission: retry ? submission : null, sending: false, checked: retry,
+      });
+    };
+    const unknown = () => {
+      const saved = eventNoteStates.get(scope);
+      if (saved?.submission === submission) this._saveEventNote(scope, { ...saved, sending: false });
+      return new Error('备注提交回执未知，请先核对操作记录。');
+    };
     await this._action(async () => {
+      if (scope !== this._eventNoteKey()) {
+        rejected();
+        throw new Error('请使用原提交账号提交或重试备注。');
+      }
       let res: Response;
       try {
         res = await authFetch(`${API_BASE}/alerts/events/${eventId}/note`, {
           method: "POST",
-          headers: { "Content-Type": "application/json", "Idempotency-Key": idKey },
+          refreshAccess: false,
+          headers: { "Content-Type": "application/json", "Idempotency-Key": key },
           body: JSON.stringify({ note }),
+          signal: AbortSignal.timeout(EVENT_READ_TIMEOUT),
         });
       } catch {
-        if (request === this.detailRequest) this.noteAckUnknown = true;
-        throw new Error('备注提交网络超时或连接中断，回执未知；已保留草稿与幂等键，点击「重试添加备注」不会重复记录。');
+        throw unknown();
       }
-      if (res.status >= 500) {
-        if (request === this.detailRequest) this.noteAckUnknown = true;
-        throw new Error(`备注提交服务暂未确认 (${res.status})，回执未知；已保留草稿与幂等键，点击「重试添加备注」不会重复记录。`);
-      }
+      if (res.status >= 500 || res.status === 408) throw unknown();
       if (!res.ok) {
-        if (res.status !== 409) this.noteIdempotency = null;
-        this.noteAckUnknown = false;
+        rejected();
         throw new Error(await this._readMutationError(res));
       }
-      const result = await res.json();
-      if (result.success === false) throw new Error(result.error || "保存失败");
-      if (request === this.detailRequest && String(this.selectedEvent?.id) === String(eventId)) {
-        this.noteAckUnknown = false;
-        this.noteIdempotency = null;
-        if (this.noteText === draft) this.noteText = "";
-        showToast(result.deduplicated ? '已确认此前备注提交（未重复记录）' : '备注已添加', 'success');
+      const result = await res.json().catch(() => null);
+      if (result?.success === false) {
+        rejected();
+        throw new Error(result.error || '保存失败');
       }
+      if (result?.success !== true) throw unknown();
+      this._completeNote(scope, submission, result.deduplicated === true);
     });
   }
 
@@ -1256,13 +1391,7 @@ export class EventManagementPage extends LitElement {
 
   private _formatLogEntry(log: EventLog): { title: string; summary: string; actor: string; raw?: string } {
     const actor = log.actor?.trim() || '系统';
-    let parsed: Record<string, any> | null = null;
-    if (log.note) {
-      try {
-        const value = JSON.parse(log.note);
-        if (value && typeof value === 'object') parsed = value as Record<string, any>;
-      } catch { /* plain text note */ }
-    }
+    const parsed = eventLogDetails(log);
     const raw = log.note && parsed ? JSON.stringify(parsed, null, 2) : undefined;
     if (log.action === 'status_changed') {
       const fromText = parsed?.from ? this._statusLabel(String(parsed.from)) : '原状态';
@@ -1629,17 +1758,16 @@ export class EventManagementPage extends LitElement {
               ?readonly=${readOnly}
               placeholder=${readOnly ? '仅具备只读权限，不可添加备注' : '添加备注...'}
               .value=${this.noteText}
-              @input=${(e: Event) => {
-                this.noteText = (e.target as HTMLTextAreaElement).value;
-                if (this.noteAckUnknown && this.noteIdempotency?.note !== this.noteText.trim()) {
-                  this.noteAckUnknown = false;
-                }
-              }}
+              @input=${(e: Event) => this._editNote((e.target as HTMLTextAreaElement).value)}
             ></textarea>
-            <button class="btn" title=${gateTitle} @click=${this._addNote} ?disabled=${this.actionLoading || readOnly || !this.noteText.trim()}>
-              ${this.noteAckUnknown ? '重试添加备注' : '添加备注'}
-            </button>
-            ${this.noteAckUnknown ? html`<span class="scope-note" role="status">上一次备注请求未确认回执；点击「重试添加备注」将沿用同一幂等键发送。</span>` : nothing}
+            ${this.pendingNote ? html`
+              <button class="btn" type="button" @click=${this._checkPendingNote} ?disabled=${this.actionLoading || this.savedNote?.sending}>核对上次备注</button>
+              ${this.noteRetryReady ? html`<button class="btn" type="button" title=${gateTitle}
+                @click=${this._retryPendingNote} ?disabled=${this.actionLoading || readOnly}>重试原备注</button>` : nothing}
+              <span class="scope-note" role="status">${this.savedNote?.sending ? '正在提交原备注。'
+                : this.noteRetryReady ? '仍未确认原备注。重试会使用原内容，保留当前草稿。' : '上一次备注回执未知，核对后可提交新草稿。'}</span>
+            ` : html`<button class="btn" title=${gateTitle} @click=${this._addNote}
+              ?disabled=${this.actionLoading || readOnly || !this.noteText.trim()}>添加备注</button>`}
           </div>
 
           ${this.showPostmortemForm ? html`
