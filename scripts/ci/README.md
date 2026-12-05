@@ -76,6 +76,12 @@ run before dispatching the next so they use the runner pool independently.
 Both runs execute the full candidate, including its publication and rollback
 gate. Use the Actions run SHA and job timestamps when comparing results.
 
+The `codex/ci-full-latency` benchmark branch also accepts a one-use
+`extra_runner_prefix` for a manually dispatched optimized candidate. The
+frontend and security jobs request the matching suffix labels. Register the
+isolated runners for that run and commit. The full candidate and final gate
+collect the results from those jobs alongside the GitHub-hosted jobs.
+
 ## Failure propagation
 
 `release-artifact` runs when planning succeeds and selects packaging. It

@@ -1,5 +1,5 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || 'optimized') || '' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || (inputs.extra_runner_prefix != '' && 'isolated runners' || 'optimized')) || '' }}
 
 on:
   pull_request:
@@ -12,6 +12,10 @@ on:
         description: Run the original scheduling on this same commit for comparison
         type: boolean
         default: false
+      extra_runner_prefix:
+        description: Optional one-use runner prefix for the isolated benchmark
+        type: string
+        default: ''
   schedule:
     - cron: '23 18 * * *' # Daily 02:23 Asia/Shanghai
 
@@ -40,6 +44,19 @@ jobs:
       artifact: ${{ steps.select.outputs.artifact }}
       code: ${{ steps.select.outputs.code }}
     steps:
+      - name: Validate isolated runner benchmark scope
+        if: inputs.extra_runner_prefix != ''
+        env:
+          SLIDE_RUNNER_PREFIX: ${{ inputs.extra_runner_prefix }}
+          SLIDE_BASELINE: ${{ inputs.baseline == true }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ||
+                "$GITHUB_REF" != refs/heads/codex/ci-full-latency ||
+                "$SLIDE_BASELINE" == true ||
+                ! "$SLIDE_RUNNER_PREFIX" =~ ^slide-jit-[0-9a-f]{24}$ ]]; then
+            echo 'The isolated runner benchmark requires the authorized CI branch and a one-use runner prefix.' >&2
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -98,7 +115,7 @@ jobs:
         run: node scripts/ci/plan.mjs
 
   security:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/ci-full-latency' && inputs.baseline != true && inputs.extra_runner_prefix != '' && format('{0}-security', inputs.extra_runner_prefix) || 'ubuntu-latest' }}
     timeout-minutes: 15
     needs: plan
     steps:
@@ -176,7 +193,7 @@ jobs:
         run: pnpm --filter slide-api test
 
   frontend:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/ci-full-latency' && inputs.baseline != true && inputs.extra_runner_prefix != '' && format('{0}-frontend', inputs.extra_runner_prefix) || 'ubuntu-latest' }}
     needs: plan
     if: needs.plan.outputs.code == 'true'
     timeout-minutes: 15
