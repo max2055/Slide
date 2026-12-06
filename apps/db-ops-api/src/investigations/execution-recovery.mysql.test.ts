@@ -2221,11 +2221,13 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     context: { workerId: binding.workerId, fencingToken: binding.fencingToken },
   });
   async function child(crash?: string, allowFailure = false, outputLength = false) {
+    const compileCache = process.env.T12_RECOVERY_CHILD_COMPILE_CACHE;
     const worker = fork(fileURLToPath(new URL('./execution-recovery-child.ts', import.meta.url)), [], {
       execArgv: ['--import', import.meta.resolve('tsx')],
       silent: true,
       env: {
         ...process.env,
+        ...(compileCache ? { NODE_COMPILE_CACHE: compileCache } : {}),
         // MAX-684: the crash harness signs its own HTTP receipt after restart.
         // Supply a task key even when the invoking shell has no application env.
         JWT_SECRET_KEY: 't04-crash-fixture-jwt-key-at-least-32-bytes',

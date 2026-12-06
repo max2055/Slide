@@ -857,7 +857,7 @@ jobs:
           SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
           SLIDE_CI_API_SCHEDULE_FAST: ${{ needs.plan.outputs.prioritizeApi == 'true' && '1' || '' }}
           SLIDE_CI_API_FIXTURE_V2: ${{ inputs.api_leg2_baseline != true && '1' || '' }}
-          NODE_COMPILE_CACHE: ${{ inputs.api_leg2_baseline != true && format('{0}/api-compile-cache', runner.temp) || '' }}
+          T12_RECOVERY_CHILD_COMPILE_CACHE: ${{ inputs.api_leg2_baseline != true && format('{0}/execution-recovery-compile-cache', runner.temp) || '' }}
           T12_API_WORKERS_PER_LEG: '3'
           T12_OUTPUT_DIR: ${{ github.workspace }}/.qualification/t12/api-shard-${{ matrix.shard }}
         run: node scripts/qualification/run-api-matrix.mjs "$API_LEG" 6
