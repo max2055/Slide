@@ -448,8 +448,8 @@ test('preview, failed and empty trials, invalidation, publish and application', 
   await expect(publish).toBeEnabled();
   const enabled = page.getByRole('switch', { name: '启用此对象采集' });
   await enabled.uncheck();
-  await expect(trial).toBeDisabled();
-  await expect(publish).toBeDisabled();
+  await expect(page.getByRole('button', { name: '核对停用配置', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '保存但不启用', exact: true })).toBeDisabled();
   await enabled.check();
   await expect(trial).toBeDisabled();
   await expect(publish).toBeDisabled();

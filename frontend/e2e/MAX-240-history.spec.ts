@@ -54,7 +54,7 @@ const point = (ms: number, value: number, tag: string) => identify({ ...fixture,
   source: { ...fixture.source, attempt_id: `max240-ui-${tag}` } });
 const inventory = () => ({ type: 'instance' as const, id: String(RESOURCE_ID), attributes: {
   'db.engine': { value: 'mysql', observed_at: iso(Date.now()), source: 'fixture' },
-  'db.version': { value: '9.6.0', observed_at: iso(Date.now()), source: 'fixture' } } });
+  'db.version': { value: '8.4.0', observed_at: iso(Date.now()), source: 'fixture' } } });
 
 async function seed(rows: NormalizedObservation[]) {
   for (let i = 0; i < rows.length; i += 200) {
@@ -85,7 +85,7 @@ test.beforeAll(async () => {
   await pool.query('INSERT INTO role_permissions (role_id,permission_id) SELECT 8401,id FROM permissions');
   await pool.query('INSERT INTO user_roles (user_id,role_id) VALUES (8401,8401)');
   await pool.execute(`INSERT INTO database_instances (id,name,environment,db_type,host,port,username,password_encrypted,db_version,status)
-    VALUES (?,?,?,?,?,?,?,?,?,?)`, [RESOURCE_ID, 'MAX240 历史验收实例', 'testing', 'mysql', 'history.fixture.invalid', 3306, 'fixture', 'unused', '9.6.0', 'active']);
+    VALUES (?,?,?,?,?,?,?,?,?,?)`, [RESOURCE_ID, 'MAX240 历史验收实例', 'testing', 'mysql', 'history.fixture.invalid', 3306, 'fixture', 'unused', '8.4.0', 'active']);
 
   // Model traffic is forbidden: a local guard answers every provider call with 503.
   modelGuard = createHttpServer((_request, response) => { modelCalls++; response.writeHead(503); response.end('MODEL_CALL_FORBIDDEN'); });
@@ -97,7 +97,7 @@ test.beforeAll(async () => {
   const registry = createConfigurationRegistry();
   const policy = new PolicyService(new MysqlPolicyStore(() => pool), registry,
     { exists: async () => true, inventory: async () => inventory() });
-  const pin = registry.list().find(r => r.package.id === 'mysql-basic' && r.package.version === '2.0.0')!.package;
+  const pin = registry.list().find(r => r.package.id === 'mysql-basic' && r.package.version === '1.0.0')!.package;
   await policy.changeBinding(admin as any, { type: 'instance', id: RESOURCE_ID }, { expected_revision: 0,
     package: { id: pin.id, version: pin.version, digest: pin.digest },
     overrides: { interval_ms: { mode: 'set', value: MINUTE }, timeout_ms: { mode: 'set', value: 5000 } } }, true);
@@ -584,7 +584,7 @@ test('old sampling settings survive a current-period change through production h
   try {
     const registry = createConfigurationRegistry();
     const policies = new PolicyService(new MysqlPolicyStore(() => pool), registry, { exists: async () => true, inventory: async () => inventory() });
-    const pin = registry.list().find(r => r.package.id === 'mysql-basic' && r.package.version === '2.0.0')!.package;
+    const pin = registry.list().find(r => r.package.id === 'mysql-basic' && r.package.version === '1.0.0')!.package;
     await policies.changeBinding(admin as any, body.resource, { expected_revision: 1, package: { id: pin.id, version: pin.version, digest: pin.digest },
       overrides: { interval_ms: { mode: 'set', value: 300000 }, timeout_ms: { mode: 'set', value: 5000 }, stale_after_ms: { mode: 'set', value: 900000 }, max_counter_gap_ms: { mode: 'set', value: 900000 } } }, true);
     const oldConfiguration = await request.get(`${api}/api/metrics/configuration-history/instance/${RESOURCE_ID}/1`, { headers });

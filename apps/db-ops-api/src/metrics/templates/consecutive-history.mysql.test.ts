@@ -8,6 +8,8 @@ import { dbConnection } from '../../db-connection.js';
 import { actorContextService } from '../../auth/actor-context.js';
 import { createConfigurationRegistry } from '../config/registry.js';
 import { configurationInventory } from '../config/inventory.js';
+import { mysqlCounterTransport } from '../config/mysql-counter.js';
+import { pin } from '../policy/test-support.js';
 import { MySqlTemplateRepository } from '../templates/mysql-repository.js';
 import { MetricTemplateService } from '../templates/service.js';
 import { TemplateBindingService } from '../templates/binding-service.js';
@@ -32,7 +34,7 @@ describe.skipIf(!port)('MAX238 applied-envelope consecutive collection', () => {
     await pool.execute("INSERT IGNORE INTO permissions(code,name,resource,action) VALUES('*','fixture','*','*')");
     await pool.execute("INSERT IGNORE INTO user_roles(user_id,role_id) SELECT 1,id FROM roles WHERE name='admin'");
     await pool.execute("INSERT IGNORE INTO role_permissions(role_id,permission_id) SELECT r.id,p.id FROM roles r,permissions p WHERE r.name='admin' AND p.code='*'");
-    await pool.execute("INSERT INTO database_instances(id,name,environment,db_type,db_version,host,port,username,password_encrypted,status,lifecycle_state) VALUES(1,'fixture','testing','mysql','9.6','fixture.invalid',1,'fixture','','active','available')");
+    await pool.execute("INSERT INTO database_instances(id,name,environment,db_type,db_version,host,port,username,password_encrypted,status,lifecycle_state) VALUES(1,'fixture','testing','mysql','8.4.0','fixture.invalid',1,'fixture','','active','available')");
     await pool.execute("INSERT INTO instance_permissions(user_id,instance_id,access_level) VALUES(1,1,'admin')");
   },180000);
   afterAll(async () => { vi.restoreAllMocks(); await pool?.end(); if(owned) await owned.drop(); await root?.end(); },60000);
@@ -41,8 +43,12 @@ describe.skipIf(!port)('MAX238 applied-envelope consecutive collection', () => {
     const ref = { type:'instance' as const,id:1 };
     const registry = createConfigurationRegistry();
     const inventory = configurationInventory;
+    const transport = mysqlCounterTransport(async () => ({ rows: [
+      { Variable_name:'Uptime',Value:'95' }, { Variable_name:'Queries',Value:'100' },
+      { Variable_name:'Uptime_since_flush_status',Value:'95' },
+    ] }));
     const access = { resolve:async () => ({ resource:await inventory(ref),credential_ref:'credential:fixture',evidence:{},
-      resolve:async () => ({ method:'sql',pool:{ query:async () => [[{Variable_name:'Uptime',Value:'95'},{Variable_name:'Queries',Value:'100'}],[]] } }) }) };
+      resolve:async () => transport }) };
     const reload = (a: typeof actor) => actorContextService.revalidateActor(a);
     const reloadOn = (a: typeof actor,c: any) => actorContextService.revalidateActorOn(c,a,a.requestId,true);
     const service = new TemplateBindingService({ pool:() => pool,registry,access:access as never,inventory,reload,reloadOn,reloadOnLocked:reloadOn });
@@ -50,8 +56,7 @@ describe.skipIf(!port)('MAX238 applied-envelope consecutive collection', () => {
     const repository = new MySqlTemplateRepository(pool as never);
     const templates = new MetricTemplateService(repository,registry);
     const t = await templates.create(actor as never,{name:'MAX238 consecutive'});
-    const pkg = registry.list().map(e => e.package).find(p => p.id==='mysql-basic' && p.version==='2.0.0')!;
-    const selected = await templates.selectMetric(actor as never,t.template_id,{package:{id:pkg.id,version:pkg.version,digest:pkg.digest},metric:{id:'db.uptime_seconds',semantic_version:'1.0.0'}});
+    const selected = await templates.selectMetric(actor as never,t.template_id,{package:pin,metric:{id:'db.uptime_seconds',semantic_version:'1.0.0'}});
     const draft = (await repository.getDraft(t.template_id))!;
     const aggregate = structuredClone(draft.aggregate); aggregate.items=[{item_id:selected.item.item_id,version:selected.item.version}];
     await repository.updateDraft(t.template_id,draft.revision,{aggregate,updated_by:1,updated_at:new Date().toISOString()});

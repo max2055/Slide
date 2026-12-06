@@ -40,9 +40,12 @@ export interface TemplateScheduleItem {
   resource_key: string;
   decoded: DecodedTemplateBindingPayload;
 }
-/** A scan separates legal legacy rows, executable template rows and refused rows. */
+/** A scan separates executable plans, saved disabled templates and refused rows. */
 export interface ScheduleScan {
-  published: Published[]; templates: TemplateScheduleItem[]; rejected: Array<{ resource_key: string; code: string }>;
+  published: Published[];
+  templates: TemplateScheduleItem[];
+  hasDisabledTemplates: boolean;
+  rejected: Array<{ resource_key: string; code: string }>;
 }
 /** One template execution snapshot; the plan is the pending revision's exact plan. */
 export interface TemplateExecutionSnapshot {
@@ -150,6 +153,11 @@ async function collectIntentDigest(c: PoolConnection, ref: Ref, decoded: Decoded
   })).digest('hex')}`;
 }
 
+function isSavedDisabledTemplate({ binding, pending: { plan } }: DecodedTemplateBindingPayload): boolean {
+  return binding.template_pins.length > 0 && binding.overrides.enabled === 'disable'
+    && !plan.settings.enabled && !plan.executable && plan.releases.every(release => release.steps.length === 0);
+}
+
 /** Short transactions share the policy publication lock. Never hold a transaction during remote IO. */
 export class MysqlScheduleStore {
   constructor(readonly pool: Pool, private readonly registry: PackageRegistry,
@@ -162,13 +170,17 @@ export class MysqlScheduleStore {
   async scan(): Promise<ScheduleScan> {
     const [rows] = await this.pool.query<RowDataPacket[]>('SELECT resource_key, payload FROM metric_policy_bindings ORDER BY resource_key');
     const published: Published[] = [], templates: TemplateScheduleItem[] = [], rejected: ScheduleScan['rejected'] = [];
+    let hasDisabledTemplates = false;
     for (const row of rows) {
       try {
         const stored = readStoredBinding(row.payload);
         if (stored.source === 'template') {
-          // Only an executable pending plan is a collection candidate; a disabled
-          // or blocked resolution is reported and never compiled as a package.
-          if (!stored.template.pending.plan.executable) {
+          if (isSavedDisabledTemplate(stored.template)) {
+            hasDisabledTemplates = true;
+            continue;
+          }
+          const plan = stored.template.pending.plan;
+          if (!plan.executable || !plan.settings.enabled) {
             rejected.push({ resource_key: String(row.resource_key), code: 'TEMPLATE_PLAN_NOT_EXECUTABLE' });
           } else templates.push({ resource_key: String(row.resource_key), decoded: stored.template });
         } else published.push(stored.published);
@@ -176,14 +188,14 @@ export class MysqlScheduleStore {
         rejected.push({ resource_key: String(row.resource_key), code: bindingReadCode(error) ?? 'BINDING_ROW_UNREADABLE' });
       }
     }
-    return { published, templates, rejected };
+    return { published, templates, hasDisabledTemplates, rejected };
   }
   /** An all-or-nothing legacy view for callers that must not skip a non-legacy row. */
   async list(): Promise<Published[]> {
     const scan = await this.scan();
     if (scan.rejected.length) throw new Error(scan.rejected[0].code);
     // An all-or-nothing legacy view must not silently skip a template row.
-    if (scan.templates.length) throw new Error(TEMPLATE_BINDING_UNSUPPORTED);
+    if (scan.templates.length || scan.hasDisabledTemplates) throw new Error(TEMPLATE_BINDING_UNSUPPORTED);
     return scan.published;
   }
   private async transaction<T>(fn: (c: PoolConnection) => Promise<T>): Promise<T> {
@@ -406,12 +418,12 @@ export class MysqlScheduleStore {
   async enqueueTemplate(item: TemplateScheduleItem, now: number): Promise<boolean> {
     const { decoded } = item;
     const plan = decoded.pending.plan;
+    if (!plan.executable || !plan.settings.enabled) return false;
     const ref = decoded.binding.resource;
     const revision = decoded.binding.revision;
     const intervals = planIntervals(plan);
     if (!intervals.length) return false;
     const intervalMs = Math.min(...intervals);
-    if (!plan.settings.enabled) return false;
     if (ref.type === 'instance') {
       try { await instanceAccessLifecycle.assertAvailable(ref.id); } catch { return false; }
     }
@@ -421,6 +433,7 @@ export class MysqlScheduleStore {
     return this.transaction(async c => {
       const current = await this.currentTemplate(c, ref);
       if (!current || current.binding.revision !== revision) return false;
+      if (!current.pending.plan.executable || !current.pending.plan.settings.enabled) return false;
       if (!await assetCollectionEnabled(c, ref, true)) return false;
       const [rows] = await c.execute<RowDataPacket[]>('SELECT * FROM metric_schedule WHERE resource_key = ? FOR UPDATE', [refKey(ref)]);
       const row = rows[0];
@@ -463,6 +476,8 @@ export class MysqlScheduleStore {
       if (!await assetCollectionEnabled(c, ref, true)) return null;
       const decoded = await this.currentTemplate(c, ref);
       if (!decoded || decoded.binding.revision !== revision) return null;
+      const plan = decoded.pending.plan;
+      if (!plan.executable || !plan.settings.enabled) return null;
       const [jobs] = await c.execute<RowDataPacket[]>(`SELECT id FROM workflow_jobs WHERE id = ? AND state = 'running'
         AND lease_owner = ? AND fencing_token = ? AND lease_expires_at > NOW() FOR UPDATE`,
       [job.id, ctx.workerId, ctx.fencingToken]);
@@ -472,7 +487,6 @@ export class MysqlScheduleStore {
         [refKey(ref), revision, job.id]);
       if (schedule.length !== 1) return null;
       rule(now >= Date.parse(decoded.published_at), 'SCHEDULE_APPLICATION_TIME');
-      const plan = decoded.pending.plan;
       const cadence = schedule[0].cadence ? decode<TemplateCadence>(schedule[0].cadence) : null;
       const releases = cadence ? selectDueReleases(plan, cadence, this.registry) : plan.releases;
       rule(releases.some(release => release.steps.length > 0), 'SCHEDULE_NO_DUE_ITEMS');
@@ -507,6 +521,7 @@ export class MysqlScheduleStore {
     if (!await assetCollectionEnabled(c, ref, true)) return null;
     const current = await this.currentTemplate(c, ref);
     if (!current || current.binding.revision !== revision) return null;
+    if (!current.pending.plan.executable || !current.pending.plan.settings.enabled) return null;
     if (!await holdsJobLease(c, job, ctx)) return null;
     const [schedule] = await c.execute<RowDataPacket[]>(
       'SELECT job_id FROM metric_schedule WHERE resource_key = ? AND revision = ? AND job_id = ?',
@@ -887,6 +902,7 @@ export class MysqlScheduleStore {
       const decoded = await this.currentTemplate(c, input.ref);
       rule(decoded !== null, 'COLLECT_BINDING_NOT_TEMPLATE', 409);
       const plan = decoded!.pending.plan;
+      rule(!isSavedDisabledTemplate(decoded!), 'COLLECT_BINDING_DISABLED', 409);
       rule(plan.executable, 'COLLECT_PLAN_NOT_EXECUTABLE', 409);
       rule(plan.settings.enabled, 'COLLECT_BINDING_DISABLED', 409);
       const revision = decoded!.binding.revision;
@@ -1017,6 +1033,7 @@ export class MysqlScheduleStore {
     if (!await assetCollectionEnabled(c, ref, true)) return false;
     const current = await this.currentTemplate(c, ref);
     if (!current || current.binding.revision !== revision) return false;
+    if (!current.pending.plan.executable || !current.pending.plan.settings.enabled) return false;
     if (!await holdsJobLease(c, job, ctx)) return false;
     const [rows] = await c.execute<RowDataPacket[]>(
       "SELECT id, intent_digest FROM metric_collect_requests WHERE id = ? AND job_id = ? AND state IN ('accepted','running') FOR UPDATE",

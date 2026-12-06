@@ -18,7 +18,7 @@ describe.skipIf(!port)('legacy alert migration (MAX-243)', () => {
   const seed = async () => {
     await pool.execute(`INSERT INTO database_instances
       (id, name, host, port, username, password_encrypted, db_type, db_version, status)
-      VALUES (1, 'MAX-243 fixture', '127.0.0.1', 3306, 'fixture', '', 'mysql', '9.6.0', 'active')`);
+      VALUES (1, 'MAX-243 fixture', '127.0.0.1', 3306, 'fixture', '', 'mysql', '8.4.0', 'active')`);
     await pool.execute(`INSERT INTO metric_templates (id, name, db_type, macro_defaults, enabled)
       VALUES (1, 'MySQL-生产模板', 'mysql', ?, TRUE)`, [JSON.stringify({ qps_warning: 3000, qps_error: 8000,
         qps_critical: 15000, disk_warning: 80, disk_error: 90, disk_critical: 95 })]);

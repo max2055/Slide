@@ -641,6 +641,12 @@ class MysqlTransactionHost implements BindingApplicationHost {
       return this.rejectedWrite(error, valid);
     }
 
+    // Enabling a saved disabled binding has just acquired exact candidate evidence.
+    // Persist it with the revision so trigger staging and the final authorization
+    // read the same capabilities after the CAS changes the base row.
+    const enablesSavedTemplate = valid.plan.settings.enabled && decoded?.kind === 'template_pending'
+      && decoded.binding.template_pins.length > 0 && decoded.binding.overrides.enabled === 'disable'
+      && !decoded.pending.plan.settings.enabled;
     let casResult: unknown;
     try {
       if (decoded === null) {
@@ -649,7 +655,7 @@ class MysqlTransactionHost implements BindingApplicationHost {
         casResult = await this.connection.execute(MYSQL_BINDING_HOST_SQL.bindingInsert, [
           bytes(valid.resource_key), payloadText, valid.binding.group_id, JSON.stringify(valid.capabilities),
         ]);
-      } else if (this.inputs.persistCandidateCapabilities) {
+      } else if (this.inputs.persistCandidateCapabilities || enablesSavedTemplate) {
         casResult = await this.connection.execute(MYSQL_BINDING_HOST_SQL.bindingUpdateWithCapabilities, [
           payloadText, valid.binding.group_id, JSON.stringify(valid.capabilities), bytes(valid.resource_key), valid.base_revision,
         ]);
@@ -678,13 +684,19 @@ class MysqlTransactionHost implements BindingApplicationHost {
     }
 
     const handle: { status: 'staged' } = { status: 'staged' };
-    try {
-      if (valid.plan.triggers.some(entry => entry.refs.length) && !this.inputs.stageTriggers) {
-        throw new Error('TRIGGER_SNAPSHOT_UNAVAILABLE');
+    const savesDisabledTemplate = valid.binding.template_pins.length > 0
+      && valid.binding.overrides.enabled === 'disable' && !valid.plan.settings.enabled;
+    // Trigger readers can discover the newest staged rules. A disabled publication
+    // stores its pins and settings without adding candidate rules to that catalog.
+    if (!savesDisabledTemplate) {
+      try {
+        if (valid.plan.triggers.some(entry => entry.refs.length) && !this.inputs.stageTriggers) {
+          throw new Error('TRIGGER_SNAPSHOT_UNAVAILABLE');
+        }
+        await this.inputs.stageTriggers?.(valid.target_revision, valid.resolution_identity);
+      } catch {
+        return this.reject('UNAVAILABLE');
       }
-      await this.inputs.stageTriggers?.(valid.target_revision, valid.resolution_identity);
-    } catch {
-      return this.reject('UNAVAILABLE');
     }
     this.staged = { handle, target_revision: valid.target_revision, redeemed: false };
     return handle;

@@ -41,7 +41,7 @@ const output = process.env.MAX239_EVIDENCE_DIR!;
 const nonce = process.env.MAX239_RUN_NONCE ?? generateRunNonce();
 const json = (v: any) => typeof v === 'string' ? JSON.parse(v) : v;
 const targets = [
-  { type: 'instance' as const, id: 1, metric: 'db.uptime_seconds', package: 'mysql-basic', version: '2.0.0' },
+  { type: 'instance' as const, id: 1, metric: 'db.uptime_seconds', package: 'mysql-basic', version: '1.0.0' },
   { type: 'server' as const, id: 3, metric: 'linux.uptime.seconds', package: 'linux-basic', version: '1.0.0' },
 ];
 
@@ -137,6 +137,12 @@ describe.skipIf(!enabled)('authorized real collectors to existing events', () =>
     evidence.targets.push(result);
     try {
       const ref = { type: target.type, id: target.id };
+      if (target.type === 'instance') {
+        const version = await databaseService.detectVersion(target.id);
+        expect(version, 'MAX-239 managed target must report MySQL 8.4').toMatch(/^8\.4\./);
+        await pool.execute('UPDATE database_instances SET db_version=? WHERE id=?', [version, target.id]);
+        result.target_version = version;
+      }
       const access = await createAssetCollectorAccess().resolve(ref);
       const pkg = registry.list().map(r => r.package).find(p => p.id === target.package && p.version === target.version)!;
       expect(pkg).toBeTruthy();

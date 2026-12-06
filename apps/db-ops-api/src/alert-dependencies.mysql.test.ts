@@ -23,6 +23,7 @@ import { MaintenanceIntervals } from "./maintenance-intervals.js";
 import { registerMaintenanceRoutes } from "./maintenance-routes.js";
 import { assetCollectionEnabled } from "./metrics/config/effective-state.js";
 import { configurationInventory } from "./metrics/config/inventory.js";
+import { MysqlCounterDiscovery, mysqlCounterTransport } from "./metrics/config/mysql-counter.js";
 import { createConfigurationRegistry } from "./metrics/config/registry.js";
 import { MetricScheduler } from "./metrics/scheduler/service.js";
 import { MysqlScheduleStore } from "./metrics/scheduler/store.js";
@@ -136,7 +137,7 @@ it.skipIf(process.env.MAX244_DEPENDENCIES !== "1")(
       );
       await pool.query("INSERT INTO user_roles(user_id,role_id) VALUES(701,701),(702,701)");
       await pool.query(
-        "INSERT INTO database_instances(id,name,environment,db_type,db_version,host,port,database_name,username,password_encrypted,status,lifecycle_state) VALUES(701,'上游 A','testing','mysql','9.6','fixture.invalid',1,'dep-701','fixture','','active','available'),(702,'下游 B','testing','mysql','9.6','fixture.invalid',1,'dep-702','fixture','','active','available'),(703,'无权 C','testing','mysql','9.6','fixture.invalid',1,'dep-703','fixture','','active','available')",
+        "INSERT INTO database_instances(id,name,environment,db_type,db_version,host,port,database_name,username,password_encrypted,status,lifecycle_state) VALUES(701,'上游 A','testing','mysql','8.4','fixture.invalid',1,'dep-701','fixture','','active','available'),(702,'下游 B','testing','mysql','8.4','fixture.invalid',1,'dep-702','fixture','','active','available'),(703,'无权 C','testing','mysql','8.4','fixture.invalid',1,'dep-703','fixture','','active','available')",
       );
       await pool.query(
         "INSERT INTO instance_permissions(user_id,instance_id,access_level) VALUES(701,701,'read-write'),(701,702,'read-write'),(702,701,'read-write')",
@@ -200,21 +201,14 @@ it.skipIf(process.env.MAX244_DEPENDENCIES !== "1")(
           resource: await inventory(r),
           credential_ref: "credential:fixture",
           evidence: {},
-          resolve: async () => ({
-            method: "sql",
-            pool: {
-              query: async () => {
-                reads++;
-                return [
-                  [
-                    { Variable_name: "Uptime", Value: String(values.get(r.id)) },
-                    { Variable_name: "Queries", Value: "100" },
-                  ],
-                  [],
-                ];
-              },
-            },
-          }),
+          resolve: async () => mysqlCounterTransport(async () => {
+            reads++;
+            return { rows: [
+              { Variable_name: "Uptime", Value: String(values.get(r.id)) },
+              { Variable_name: "Queries", Value: "100" },
+              { Variable_name: "Uptime_since_flush_status", Value: "0" },
+            ] };
+          }, new MysqlCounterDiscovery(() => new Date(now).toISOString())),
         }),
       };
       const reload = (a: typeof actor) => actorContextService.revalidateActor(a),
@@ -238,7 +232,7 @@ it.skipIf(process.env.MAX244_DEPENDENCIES !== "1")(
         pkg = registry
           .list()
           .map((v) => v.package)
-          .find((v) => v.id === "mysql-basic" && v.version === "2.0.0")!;
+          .find((v) => v.id === "mysql-basic" && v.version === "1.0.0")!;
       const selected = await templates.selectMetric(actor, template.template_id, {
         item_id: "uptime",
         package: { id: pkg.id, version: pkg.version, digest: pkg.digest },

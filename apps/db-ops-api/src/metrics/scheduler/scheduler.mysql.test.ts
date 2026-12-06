@@ -17,6 +17,7 @@ import { MysqlScheduleStore, GLOBAL_CONCURRENCY } from './store.js';
 import { MetricScheduler, type CollectorAccess } from './service.js';
 import { RolloutControl } from '../rollout/control.js';
 import { configurationInventory } from '../config/inventory.js';
+import { MysqlCounterDiscovery, mysqlCounterTransport } from '../config/mysql-counter.js';
 import { dbConnection } from '../../db-connection.js';
 
 const fixture = JSON.parse(readFileSync(new URL('../../../../../docs/slide/metrics-v2/scheduler/fixtures.json', import.meta.url), 'utf8'));
@@ -76,16 +77,23 @@ describe.skipIf(!port)('scheduler isolated MySQL + existing Worker', () => {
     let sqlReads = 0;
     try {
       await pool.query('DELETE FROM metric_inventory');
-      await pool.query("INSERT INTO database_instances (id,name,host,port,username,password_encrypted,db_type,db_version,status) VALUES (1,'clock fixture','127.0.0.1',?,'root','unused','mysql','9.6.0','active')", [port]);
-      const p = packages.list().find(r => r.package.id === 'mysql-basic' && r.package.version === '2.0.0')!.package;
-      await policies.changeBinding(admin, ref, { expected_revision: 0, package: { id: p.id, version: p.version, digest: p.digest } }, true);
+      const [[{ version }]] = await root.query<mysql.RowDataPacket[]>('SELECT VERSION() AS version');
+      expect(version).toMatch(/^8\.4\./);
+      await pool.query("INSERT INTO database_instances (id,name,host,port,username,password_encrypted,db_type,db_version,status) VALUES (1,'clock fixture','127.0.0.1',?,'root','unused','mysql',?,'active')", [port, version]);
+      await policies.changeBinding(admin, ref, { expected_revision: 0, package: pin,
+        overrides: { metrics: { 'mysql.queries.total@1.0.0': 'disable', 'mysql.queries.per_second@1.0.0': 'disable' } } }, true);
+      const transport = mysqlCounterTransport(async (sql, timeout) => {
+        sqlReads++;
+        const [rows] = await root.query({ sql, timeout });
+        return { rows };
+      }, new MysqlCounterDiscovery(() => new Date(now).toISOString()));
       const delayed: CollectorAccess = { resolve: async r => {
         // The real fallback stamps attributes during its asynchronous SQL read.
         const value = await configurationInventory(r);
         expect(Date.parse(value.attributes['db.version'].observed_at)).toBeGreaterThan(now);
         now = Date.now();
         return { resource: value, credential_ref: 'credential:clock-fixture', evidence: {},
-          resolve: async () => ({ method: 'sql', pool: { query: async options => { sqlReads++; return root.query(options); } } }) };
+          resolve: async () => transport };
       } };
       const scheduler = MetricScheduler.forLegacyPackages(store, packages, delayed, () => now);
       const registry = new JobRegistry(); scheduler.register(registry);

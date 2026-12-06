@@ -41,6 +41,6 @@ R1 回归使用真实隔离 MySQL 的授权到期、生产主体重载及原事�
 
 纯规则：`pnpm --filter slide-api exec vitest run src/operations/attention`。
 
-真实 SQL/JWT/监听 HTTP：设置隔离 MySQL 的 `OPERATIONS_TEST_MYSQL_PORT`（可选 `OPERATIONS_TEST_MYSQL_PASSWORD`），运行同一命令。suite 使用完整正式迁移和真实生产 ingest、P02/P04、ACL、JWT、事务；输入事件、关系证明及长期基线窗口明确为 synthetic。新 suite 也接受现有 CI 的 `AGENT_RUN_TEST_MYSQL_PORT` / `AGENT_RUN_TEST_MYSQL_PASSWORD`，无需改动 P10 所有的共享 CI 文件。两种端口均未设置时SQL suite显式跳过。全 Operations 模块应使用 MySQL9.6，以覆盖 P04 已有真实 mysql-basic 来源门槛。
+真实 SQL/JWT/监听 HTTP 使用隔离的 MySQL 8.4。设置 `OPERATIONS_TEST_MYSQL_PORT`（可选 `OPERATIONS_TEST_MYSQL_PASSWORD`），运行同一命令。测试覆盖正式迁移、生产事件接入、P02/P04、ACL、JWT 和事务。输入事件、关系证明及长期基线窗口均为合成数据。也可以使用 `AGENT_RUN_TEST_MYSQL_PORT` 和 `AGENT_RUN_TEST_MYSQL_PASSWORD`。两种端口均未设置时跳过 SQL 用例。
 
 回退关闭 attention 新计算/override，保留所有原事件、调查、版本、成员索引和outbox；不DROP、不重放、不改原owner。P05无需连接VM、安装helper、目标动作或产品LLM。前端/视觉集成由P09，正式共享装配由P10，父任务独立审查与实际merge/main包含性仍是合入门槛。合成窗口不计14/28天，真实数据资格由P12继续核验。

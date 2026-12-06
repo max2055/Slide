@@ -51,7 +51,7 @@ try {
   });
   await new Promise((resolve, reject) => { ssh.once('error', reject); ssh.listen(ports.ssh, host, resolve); });
   docker(['run', '-d', '--name', container, '--label', 'slide.task=MAX-209-shutdown', '--memory', '768m', '-e', 'MYSQL_ROOT_PASSWORD',
-    '-e', 'MYSQL_ROOT_HOST=%', '-p', `127.0.0.1:${ports.db}:3306`, 'mysql:latest', '--innodb-buffer-pool-size=64M', '--performance-schema=OFF']); created = true;
+    '-e', 'MYSQL_ROOT_HOST=%', '-p', `127.0.0.1:${ports.db}:3306`, 'mysql:8.4', '--innodb-buffer-pool-size=64M', '--performance-schema=OFF']); created = true;
   await until(async () => { const c = await mysql.createConnection({ host: '127.0.0.1', port: ports.db, user: 'root', password, connectTimeout: 1000 }); await c.end(); return true; });
   init = start(['--import', 'tsx', 'init-db.ts'], 'init'); assert.equal(await exited(init, 90000), true); assert.equal(init.exitCode, 0);
   pool = await mysql.createConnection({ host: '127.0.0.1', port: ports.db, user: 'root', password, database: env.DB_NAME, timezone: 'Z' });

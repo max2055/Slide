@@ -1,4 +1,4 @@
-FROM quay.io/centos/centos:stream9@sha256:4fdfb367402535024cd7703a67e4549ca3b0a0ee05081e06d89e24dce3a3827a
+FROM quay.io/centos/centos:stream9@sha256:11518b98d8191980149b4dbcfa32a58d220e2aae07837cc8e4186be19cb0c0d2
 RUN dnf -y install openssh-server net-snmp procps-ng iproute python3 util-linux systemd rsyslog \
     && dnf clean all \
     && useradd -m -G systemd-journal fixture \

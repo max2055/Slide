@@ -409,21 +409,10 @@ export class TemplateBindingService {
     connection: Pick<BindingSqlConnection, 'execute'>, ref: Ref, candidate: ResourceBindingCandidate,
     actorId: number, capabilityContext: CapabilityContext = 'binding',
   ): Promise<TrustedContext> {
-    let resource = await this.inventory(ref);
+    const resource = await this.inventory(ref);
     if (!resource) fail('TEMPLATE_BINDING_RESOURCE_NOT_FOUND', 404);
     const isDameng = resource!.attributes['db.engine']?.value === 'dameng';
     const damengTarget = isDameng ? getDamengTarget(resource!) : undefined;
-    if (damengTarget) {
-      resource!.attributes['db.version'] = {
-        value: damengTarget.version, observed_at: this.now().toISOString(), source: 'connection_handshake',
-      };
-    } else if (isDameng) {
-      // A configured version alone cannot qualify a Dameng template for an
-      // endpoint whose current handshake is unknown.
-      const attributes = { ...resource!.attributes };
-      delete attributes['db.version'];
-      resource = { ...resource!, attributes };
-    }
     let group: unknown = null;
     if (candidate.group_id) {
       const [rows] = await connection.execute('SELECT payload FROM metric_policy_groups WHERE id = ?', [candidate.group_id]) as unknown as [RowDataPacket[], unknown];
@@ -436,12 +425,18 @@ export class TemplateBindingService {
     catch { throw new CapabilityEvidenceError('CAPABILITY_EVIDENCE_UNAVAILABLE'); }
     if (targetIdentity === null) fail('TEMPLATE_BINDING_RESOURCE_NOT_FOUND', 404);
     if (damengTarget) rule(targetIdentity === damengTarget.identity && damengTarget.isConnected(), 'TRANSACTION_DEPENDENCY_CHANGED', 409);
+
+    // An explicit pinned save validates the configuration without relying on
+    // capabilities from an older binding or doing a bootstrap probe.
+    if (candidate.template_pins.length > 0 && candidate.overrides.enabled === 'disable') {
+      return { resource: resource!, group, capabilities: [], targetIdentity, at: this.now().toISOString() };
+    }
     const [caps] = await connection.execute('SELECT capabilities, payload FROM metric_policy_bindings WHERE resource_key = ?',
       [refKey(ref)]) as unknown as [RowDataPacket[], unknown];
-    // Existing binding facts carry no resolved Dameng endpoint. Use current
-    // candidate evidence for Dameng edits as well as rollout and activation.
-    const stopped = candidate.template_pins.length > 0 && caps[0] && this.usesRebindEvidence(caps[0].payload, candidate.revision);
-    const capabilities = capabilityContext === 'binding' && caps[0] && !stopped && !isDameng
+    // Ordinary active edits use the binding's capabilities. Rollout, enabling
+    // a disabled binding and first activation use exact candidate evidence.
+    const rebind = candidate.template_pins.length > 0 && caps[0] && this.usesRebindEvidence(caps[0].payload, candidate.revision);
+    const capabilities = capabilityContext === 'binding' && caps[0] && !rebind && !isDameng
       ? decode(caps[0].capabilities)
       : await this.bootstrapCapabilities(connection, ref, candidate, actorId, targetIdentity, capabilityContext === 'probe');
     return { resource: resource!, group, capabilities, targetIdentity, damengTarget, at: this.now().toISOString() };
@@ -652,8 +647,8 @@ export class TemplateBindingService {
   }
 
   private usesRebindEvidence(payload: unknown, revision: number): boolean {
-    if (this.isStoppedBinding(payload, revision)) return true;
     const decoded = decodeBindingPayload(payload);
+    if (this.isDisabledBinding(decoded, revision)) return true;
     // The host has staged this rebind on its own locked connection. Keep using
     // the same candidate evidence through trigger staging and final authorization.
     return decoded.kind === 'template_pending' && decoded.binding.revision === revision + 1
@@ -662,11 +657,11 @@ export class TemplateBindingService {
       && !decoded.effective.plan.settings.enabled && decoded.effective.plan.releases.length === 0;
   }
 
-  private isStoppedBinding(payload: unknown, revision: number): boolean {
-    const decoded = decodeBindingPayload(payload);
+  private isDisabledBinding(decoded: ReturnType<typeof decodeBindingPayload>, revision: number): boolean {
     return decoded.kind === 'template_pending' && decoded.binding.revision === revision
-      && decoded.binding.template_pins.length === 0 && decoded.application.status === 'applied'
-      && decoded.application.applied_revision === revision && !decoded.pending.plan.settings.enabled;
+      && decoded.binding.overrides.enabled === 'disable' && !decoded.pending.plan.settings.enabled
+      && (decoded.binding.template_pins.length > 0
+        || (decoded.application.status === 'applied' && decoded.application.applied_revision === revision));
   }
 
   /**
@@ -698,9 +693,10 @@ export class TemplateBindingService {
       const [bound] = await executor.execute(
         'SELECT payload AS stopped_payload FROM metric_policy_bindings WHERE resource_key = ? LIMIT 1', [refKey(ref)],
       ) as [RowDataPacket[], unknown];
-      if (!bound[0] || this.isStoppedBinding(bound[0].stopped_payload, candidate.revision)) return;
-      if (!rollout && !context.damengTarget) fail('TEMPLATE_BINDING_ALREADY_BOUND', 409);
+      if (!bound[0]) return;
       const active = decodeBindingPayload(bound[0].stopped_payload);
+      if (this.isDisabledBinding(active, candidate.revision)) return;
+      if (!rollout && !context.damengTarget) fail('TEMPLATE_BINDING_ALREADY_BOUND', 409);
       rule(active.kind === 'template_pending' && active.binding.revision === candidate.revision,
         'TEMPLATE_BINDING_ALREADY_BOUND', 409);
     };
@@ -908,7 +904,7 @@ export class TemplateBindingService {
       await this.assertDamengDecision(ref, context);
       results.push({ release_ref: release.release_ref, result });
     }
-    return { results, access };
+    return results;
   }
 
   async trial(actor: ActorContext, ref: Ref, body: unknown, rollout = false): Promise<TemplateTrialResult> {
@@ -917,8 +913,8 @@ export class TemplateBindingService {
     const receiptId = (body as { receipt_id?: unknown }).receipt_id;
     if (typeof receiptId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(receiptId)) fail('TEMPLATE_BINDING_INPUT_INVALID');
     const { context, resolution, plan } = await this.resolve(ref, candidate, actor.userId, rollout ? 'candidate' : 'binding');
-    const stopped = candidate.template_pins.length === 0 && candidate.overrides.enabled === 'disable';
-    if (!stopped && (!plan.executable || (context.resource.attributes['db.engine']?.value === 'dameng' && !context.damengTarget))) {
+    const disabled = candidate.overrides.enabled === 'disable' && !plan.settings.enabled;
+    if (!disabled && (!plan.executable || (context.resource.attributes['db.engine']?.value === 'dameng' && !context.damengTarget))) {
       fail('TEMPLATE_BINDING_NOT_EXECUTABLE', 422);
     }
 
@@ -934,10 +930,10 @@ export class TemplateBindingService {
       await this.assertAccess(current, ref, true, executor);
       await this.assertDamengDecision(ref, context, executor);
     };
-    let executed: Awaited<ReturnType<TemplateBindingService['execute']>>;
+    let results: Awaited<ReturnType<TemplateBindingService['execute']>>;
     try {
       await authorize();
-      executed = stopped ? { results: [], access: null as never } : await this.execute(ref, context, plan, candidate.revision, authorize);
+      results = disabled ? [] : await this.execute(ref, context, plan, candidate.revision, authorize);
     } finally {
       await reservation!.release();
     }
@@ -949,7 +945,7 @@ export class TemplateBindingService {
     type Observation = PackageResult['observations'][number]['observation'];
     const observations = new Map<string, Observation[]>();
     const attemptIds = new Map<string, string[]>();
-    for (const { release_ref, result } of executed.results) {
+    for (const { release_ref, result } of results) {
       for (const { observation } of result.observations) {
         const key = `${release_ref}|${observation.source.collector_id}|${metricKey(observation.metric)}`;
         const series = observations.get(key) ?? [];
@@ -1003,13 +999,14 @@ export class TemplateBindingService {
       };
     });
 
-    const decisions = executed.results.map(entry => entry.result.decision);
+    const decisions = results.map(entry => entry.result.decision);
     const diagnostics = {
       trial: true as const, persisted: false as const,
-      decision: decisions.length === 0 ? 'unsupported' as const
+      decision: disabled && candidate.template_pins.length > 0 ? 'disabled' as const
+        : decisions.length === 0 ? 'unsupported' as const
         : decisions.every(value => value === 'attempted') ? 'attempted' as const : decisions[0],
-      samples, attempts: executed.results.flatMap(entry => entry.result.attempts),
-      releases: executed.results.map(entry => ({ release_ref: entry.release_ref, decision: entry.result.decision })),
+      samples, attempts: results.flatMap(entry => entry.result.attempts),
+      releases: results.map(entry => ({ release_ref: entry.release_ref, decision: entry.result.decision })),
     };
     // A diagnostic result still describes every attempted phase. Only a trial
     // with a valid sample for every required item can authorize publication.
@@ -1139,7 +1136,8 @@ export class TemplateBindingService {
             items.push({ template_id: item.template_id, item_id: item.item_id, item_version: item.item_version });
           }
         }
-        if (items.length === 0 && !(candidate.template_pins.length === 0 && candidate.overrides.enabled === 'disable')) throw new Error('TEMPLATE_BINDING_NOT_EXECUTABLE');
+        const disabled = candidate.overrides.enabled === 'disable' && !outcome.settings.enabled;
+        if (items.length === 0 && !disabled) throw new Error('TEMPLATE_BINDING_NOT_EXECUTABLE');
         return items;
       },
       templateVersions: () => versions,

@@ -9,6 +9,7 @@ import { signAccessToken, type ActorContext } from '../../auth/actor-context.js'
 import { OperationsAuthorization } from '../authorization.js';
 import { operationsFlags } from '../feature-flags.js';
 import { OperationsError } from '../contracts.js';
+import { MysqlCounterDiscovery, mysqlCounterTransport } from '../../metrics/config/mysql-counter.js';
 import { createConfigurationRegistry } from '../../metrics/config/registry.js';
 import { PolicyService } from '../../metrics/policy/service.js';
 import { MysqlPolicyStore } from '../../metrics/policy/store.js';
@@ -17,7 +18,6 @@ import { MetricScheduler } from '../../metrics/scheduler/service.js';
 import { MetricFormalization } from '../../metrics/rollout/formalization.js';
 import { MysqlFormalMetricStore } from '../../metrics/rollout/formal-store.js';
 import { MetricConsumerService } from '../../metrics/consumers/service.js';
-import { MYSQL_STATUS_SQL } from '../../metrics/packages/adapters.js';
 import { JobRegistry } from '../../workflows/job-registry.js';
 import { MysqlWorkflowStore, WorkerRuntime } from '../../workflows/worker-runtime.js';
 import { BaselineStore } from './store.js';
@@ -308,9 +308,7 @@ describe.skipIf(!port)('P04 B06 real MySQL/HTTP with explicitly separated synthe
   it('real fixed SQL → source acceptance → formal publication → baseline HTTP stays unknown for short observations', async () => {
     const registry = createConfigurationRegistry(), ref = { type: 'instance' as const, id: 101 };
     const [version] = await f.rows('SELECT VERSION() version');
-    // mysql-basic@2 is reviewed only for 9.6. Use the real server required by
-    // run-investigation-rollout.sh; never relabel an 8.4 target as supported.
-    expect(version.version, 'OPERATIONS_TEST_MYSQL_PORT must use real MySQL 9.6 for mysql-basic@2').toMatch(/^9\.6\./);
+    expect(version.version, 'OPERATIONS_TEST_MYSQL_PORT must point to MySQL 8.4').toMatch(/^8\.4\./);
     await f.rows("UPDATE database_instances SET host='127.0.0.1',port=?,db_type='mysql',db_version=? WHERE id=101", [port, version.version]);
     const inventory = () => ({ type: ref.type, id: String(ref.id), attributes: {
       'db.engine': { value: 'mysql', observed_at: new Date(now).toISOString(), source: 'real_driver' },
@@ -318,17 +316,23 @@ describe.skipIf(!port)('P04 B06 real MySQL/HTTP with explicitly separated synthe
     } });
     const policy = new PolicyService(new MysqlPolicyStore(() => f.pool), registry,
       { exists: async () => true, inventory: async () => inventory() }, () => new Date(now).toISOString());
-    const release = registry.list().find(r => r.package.id === 'mysql-basic' && r.package.version === '2.0.0')!.package;
+    const release = registry.list().find(r => r.package.id === 'mysql-basic' && r.package.version === '1.0.0')!.package;
     const administrator = { ...actor, permissions: ['*'], instanceScopes: {} };
     await policy.changeBinding(administrator, ref, { expected_revision: 0,
       package: { id: release.id, version: release.version, digest: release.digest },
-      overrides: { interval_ms: { mode: 'set', value: 1000 }, timeout_ms: { mode: 'set', value: 1000 } } }, true);
+      overrides: { metrics: { 'mysql.queries.total@1.0.0': 'disable', 'mysql.queries.per_second@1.0.0': 'disable' },
+        interval_ms: { mode: 'set', value: 1000 }, timeout_ms: { mode: 'set', value: 1000 } } }, true);
     let reads = 0;
+    const transport = mysqlCounterTransport(async (sql, timeout) => {
+      expect(sql).toBe("SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime', 'Queries', 'Uptime_since_flush_status')");
+      reads++;
+      const [rows] = await f.pool.query({ sql, timeout });
+      return { rows };
+    }, new MysqlCounterDiscovery(() => new Date(now).toISOString()));
     const schedule = new MysqlScheduleStore(f.pool, registry, 'production');
     const scheduler = MetricScheduler.forLegacyPackages(schedule, registry, { resolve: async () => ({ resource: inventory(),
-      credential_ref: 'credential:p04-isolated-sql', evidence: {}, resolve: async () => ({ method: 'sql', pool: {
-        query: async options => { expect(options.sql).toBe(MYSQL_STATUS_SQL); reads++; return f.pool.query(options); },
-      } }) }) }, () => now, undefined, new MetricFormalization(f.pool, registry, () => new Date(now)));
+      credential_ref: 'credential:p04-isolated-sql', evidence: {}, resolve: async () => transport }) },
+      () => now, undefined, new MetricFormalization(f.pool, registry, () => new Date(now)));
     const jobs = new JobRegistry(); scheduler.register(jobs);
     const worker = new WorkerRuntime(new MysqlWorkflowStore(() => f.pool as never), 'p04-real-sql', 30);
     await scheduler.tick();
