@@ -26,12 +26,13 @@ import { InvestigationExecutor } from './executor.js';
 import { MysqlWorkflowStore } from '../workflows/worker-runtime.js';
 import { ToolRegistry, type LLMProvider } from '@slide/agent-core';
 
-// Always a run-owned mysql:8.4, formal migrations, TCP HTTP/JWT and independent
-// process recovery. No skip, external Provider request or production DB access.
+// A unique schema on disposable MySQL 8.4, with formal migrations, TCP HTTP/JWT
+// and independent process recovery.
 describe('T09 System durable facts, real MySQL/JWT/HTTP', () => {
   const database = `t09_${process.pid}_${randomUUID().replaceAll('-', '')}`;
   const secret = randomUUID();
-  let container: string; let port: number; let admin: Pool; let pool: Pool;
+  let container: string | undefined; let port: number; let admin: Pool; let pool: Pool;
+  let databaseCreated = false;
   let contexts: ActorContextService; let authorization: InvestigationAuthorization;
   let actor: ActorContext; let serviceId: number; let roleId: number;
   let ledger: MysqlInvestigationBudgetLedger; let bridge: MysqlSystemEventBridge;
@@ -55,17 +56,27 @@ describe('T09 System durable facts, real MySQL/JWT/HTTP', () => {
   const facts = () => bridge.readFacts(actor, target, { from, to, component: 'api' });
 
   beforeAll(async () => {
-    container = `slide-t09-${process.pid}-${randomUUID()}`;
-    execFileSync('docker', ['run', '--detach', '--rm', '--name', container, '--env', 'MYSQL_ALLOW_EMPTY_PASSWORD=yes',
-      '--publish', '127.0.0.1::3306', 'mysql:8.4'], { stdio: 'pipe' });
-    port = Number(execFileSync('docker', ['port', container, '3306/tcp'], { encoding: 'utf8' }).trim().split(':').at(-1));
+    const workerPort = process.env.SYSTEM_EVENT_BRIDGE_TEST_MYSQL_PORT;
+    if (workerPort === undefined) {
+      container = `slide-t09-${process.pid}-${randomUUID()}`;
+      execFileSync('docker', ['run', '--detach', '--rm', '--name', container, '--env', 'MYSQL_ALLOW_EMPTY_PASSWORD=yes',
+        '--publish', '127.0.0.1::3306', 'mysql:8.4'], { stdio: 'pipe' });
+      port = Number(execFileSync('docker', ['port', container, '3306/tcp'], { encoding: 'utf8' }).trim().split(':').at(-1));
+    } else {
+      port = Number(workerPort);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('SYSTEM_EVENT_BRIDGE_TEST_MYSQL_PORT must be a valid TCP port');
+      }
+    }
     const options = { host: '127.0.0.1', port, user: 'root', password: '', timezone: 'Z' };
     admin = mysql.createPool(options);
     const deadline = Date.now() + 45_000;
     for (;;) { try { await admin.query('SELECT 1'); break; } catch (error) {
       if (Date.now() > deadline) throw error; await new Promise(resolve => setTimeout(resolve, 500));
     } }
-    await admin.query(`CREATE DATABASE ${database}`); pool = mysql.createPool({ ...options, database, connectionLimit: 12 });
+    await admin.query(`CREATE DATABASE ${database}`);
+    databaseCreated = true;
+    pool = mysql.createPool({ ...options, database, connectionLimit: 12 });
     await new MigrationRunner(pool).run(); await new MigrationRunner(pool).run();
     contexts = new ActorContextService(() => pool as never); authorization = new InvestigationAuthorization(contexts);
     serviceId = await provisionInvestigationServiceIdentity(pool as never, 't09');
@@ -107,9 +118,18 @@ describe('T09 System durable facts, real MySQL/JWT/HTTP', () => {
     from = new Date(now - 60_000).toISOString(); to = new Date(now + 60_000).toISOString();
   });
   afterAll(async () => {
-    try { if (publisher) { await publisher.drain(); uninstall(); } await app?.close(); await pool?.end();
-      if (admin) { await admin.query(`DROP DATABASE IF EXISTS ${database}`); await admin.end(); }
-    } finally { if (container) execFileSync('docker', ['stop', '--time', '10', container], { stdio: 'pipe' }); }
+    try {
+      if (publisher) { await publisher.drain(); uninstall(); }
+      await app?.close();
+    } finally {
+      try {
+        await pool?.end();
+        if (databaseCreated) await admin.query(`DROP DATABASE IF EXISTS ${database}`);
+      } finally {
+        try { await admin?.end(); }
+        finally { if (container) execFileSync('docker', ['stop', '--time', '10', container], { stdio: 'pipe' }); }
+      }
+    }
   }, 30_000);
 
   it.each([

@@ -1,5 +1,5 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || 'optimized') || '' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || inputs.api_leg2_baseline == true && 'API leg 2 baseline' || 'optimized') || '' }}
 
 on:
   pull_request:
@@ -18,6 +18,10 @@ on:
         default: false
       api_schedule_baseline:
         description: Use the previous API queue and image preparation schedule
+        type: boolean
+        default: false
+      api_leg2_baseline:
+        description: Use the previous API worker resource assignments and fixtures
         type: boolean
         default: false
   schedule:
@@ -852,6 +856,8 @@ jobs:
           API_LEG: ${{ matrix.shard }}
           SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
           SLIDE_CI_API_SCHEDULE_FAST: ${{ needs.plan.outputs.prioritizeApi == 'true' && '1' || '' }}
+          SLIDE_CI_API_FIXTURE_V2: ${{ inputs.api_leg2_baseline != true && '1' || '' }}
+          NODE_COMPILE_CACHE: ${{ inputs.api_leg2_baseline != true && format('{0}/api-compile-cache', runner.temp) || '' }}
           T12_API_WORKERS_PER_LEG: '3'
           T12_OUTPUT_DIR: ${{ github.workspace }}/.qualification/t12/api-shard-${{ matrix.shard }}
         run: node scripts/qualification/run-api-matrix.mjs "$API_LEG" 6

@@ -22,7 +22,7 @@ import { JobRegistry } from '../workflows/job-registry.js';
 import { createInvestigationWorkflowHandler } from './workflow-handler.js';
 import { DirectAdapter } from '../adapter/direct-adapter.js';
 import { randomUUID } from 'node:crypto';
-import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
+import mysql, { type Connection, type Pool, type RowDataPacket } from 'mysql2/promise';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import { MigrationRunner } from '../migrations/runner.js';
 import { INVESTIGATION_EFFECTIVE_BUDGET_KEY } from './effective-budget.js';
@@ -43,6 +43,7 @@ const port = Number(process.env.AGENT_RUN_TEST_MYSQL_PORT);
 describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () => {
   const database = `inv_execution_${process.pid}_${randomUUID().replaceAll('-', '')}`;
   let admin: Pool, pool: Pool, canonical: CanonicalStore, contexts: ActorContextService;
+  let fixtureResetConnection: Connection | undefined;
   let bridge: InvestigationSessionBridge,
     owner: ActorContext,
     operator: ActorContext,
@@ -153,12 +154,32 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     await pool.query(
       "INSERT INTO database_instances (id, name, host, port, database_name, username, password_encrypted) VALUES (101, 'one', 'fixture.invalid', 3306, 'recovery-101', 'fixture', 'unused'), (103, 'two', 'fixture.invalid', 3306, 'recovery-103', 'fixture', 'unused')",
     );
+    if (process.env.SLIDE_CI_API_FIXTURE_V2 === '1') {
+      fixtureResetConnection = await mysql.createConnection({ ...config, database, multipleStatements: true });
+      await fixtureResetConnection.query("SET time_zone='+00:00'");
+    }
     canonical = new CanonicalStore(() => pool as never, new InvestigationAuthorization(contexts));
     bridge = new InvestigationSessionBridge(() => pool, new InvestigationAuthorization(contexts), {domain:'test-investigation',policy});
   }, 60_000);
+
+  type FixtureStatement = [sql: string, values?: unknown[]];
+  async function resetFixture(statements: FixtureStatement[]) {
+    if (fixtureResetConnection) {
+      // Only fixed fixture SQL uses this connection. MySQL runs each statement in order with autocommit.
+      await fixtureResetConnection.query(
+        statements.map(([sql]) => sql).join(';\n'),
+        statements.flatMap(([, values]) => values ?? []),
+      );
+      return;
+    }
+    for (const [sql, values] of statements) await pool.query(sql, values);
+  }
+
   beforeEach(async () => {
-    await pool.query("UPDATE users SET status='active' WHERE id IN (101,102,104)");
-    await pool.query('DELETE FROM system_config WHERE config_key = ?', [INVESTIGATION_EFFECTIVE_BUDGET_KEY]);
+    const statements: FixtureStatement[] = [
+      ["UPDATE users SET status='active' WHERE id IN (101,102,104)"],
+      ['DELETE FROM system_config WHERE config_key = ?', [INVESTIGATION_EFFECTIVE_BUDGET_KEY]],
+    ];
     for (const table of ['investigation_results','investigation_evidence','investigation_stream_events','investigation_stream_heads','investigation_observed_sources',
       'investigation_event_links',
       'operational_events',
@@ -183,15 +204,16 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       'instance_permissions',
       'user_roles',
     ])
-      await pool.query(`DELETE FROM ${table}`);
+      statements.push([`DELETE FROM ${table}`]);
     for (const id of [101, 102, 104, serviceId]) {
-      await pool.query('INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)', [id, roleId]);
+      statements.push(['INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)', [id, roleId]]);
       for (const instance of [101, 103])
-        await pool.query(
+        statements.push([
           "INSERT INTO instance_permissions (user_id, instance_id, access_level) VALUES (?, ?, 'read-only')",
           [id, instance],
-        );
+        ]);
     }
+    await resetFixture(statements);
     const secret = randomUUID();
     owner = await contexts.authenticateAccessToken(
       signAccessToken(await contexts.loadActiveActor(101), secret),
@@ -206,10 +228,14 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     await admit(owner);
   });
   afterAll(async () => {
-    await pool?.end();
-    if (admin) {
-      await admin.query(`DROP DATABASE IF EXISTS ${database}`);
-      await admin.end();
+    try {
+      await fixtureResetConnection?.end();
+    } finally {
+      await pool?.end();
+      if (admin) {
+        await admin.query(`DROP DATABASE IF EXISTS ${database}`);
+        await admin.end();
+      }
     }
   });
   let providerCalls = 0,
@@ -327,12 +353,11 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       context: { workerId: binding.workerId, fencingToken: binding.fencingToken, signal: new AbortController().signal },
     });
   beforeEach(async () => {
-    for (const table of [
-      'investigation_budget_resources',
-      'investigation_budget_ledger',
-      'investigation_budget_domains',
-    ])
-      await pool.query(`DELETE FROM ${table}`);
+    await resetFixture([
+      ['DELETE FROM investigation_budget_resources'],
+      ['DELETE FROM investigation_budget_ledger'],
+      ['DELETE FROM investigation_budget_domains'],
+    ]);
   });
   const ledger = () => new MysqlInvestigationBudgetLedger(() => pool, policy);
 

@@ -143,6 +143,10 @@ if [[ "$mode" == --full || "$mode" == --api || "$mode" == --api-worker ]]; then
     export "${prefix}_TEST_MYSQL_PORT=$port" "${prefix}_TEST_MYSQL_PASSWORD="
   done
 fi
+if [[ "$mode" == --api-worker && "${SLIDE_CI_API_FIXTURE_V2:-}" == 1 ]]; then
+  # T09 creates a separate schema and can use this worker's verified MySQL.
+  export SYSTEM_EVENT_BRIDGE_TEST_MYSQL_PORT="$port"
+fi
 export JWT_SECRET_KEY="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')"
 run_gate() {
   local name="$1" code=0; shift

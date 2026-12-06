@@ -116,6 +116,14 @@ also require syntax validation; a local policy test is not a full GitHub candida
 The final selected candidate must pass before merge, as required by the project
 [quality gates](../../docs/slide/development/quality-gates.md).
 
+For a same-commit comparison of API worker fixtures, dispatch `ci.yml` twice
+against the same ref with `api_leg2_baseline=true` and `api_leg2_baseline=false`.
+Run them in sequence so that both runs have access to the standard runner pool.
+Keep the other dispatch inputs at their defaults. Both runs select the full
+candidate, including packaging, rollback, and `ci-gate`. Compare the API
+artifacts for the file and test identity union, and use job timestamps to
+distinguish runner wait from execution time.
+
 ## Incremental source policy
 
 `pnpm ci:source-policy` checks added lines relative to HEAD, including staged,

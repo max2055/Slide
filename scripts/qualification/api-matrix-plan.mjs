@@ -5,6 +5,7 @@ const executionRecovery = 'src/investigations/execution-recovery.mysql.test.ts';
 const recoverySuite = 'T04 investigation workflow execution / real MySQL';
 const recoveryListPrefix = `${recoverySuite} > `;
 const recoveryBrowser = `${recoverySuite} real Chromium closes authenticated HTTP/WS while Workflow keeps executing`;
+const operationsSchema = 'src/operations/schema.mysql.test.ts';
 const timings = JSON.parse(readFileSync(new URL('./api-matrix-timings.json', import.meta.url)));
 
 function filePath(apiRoot, name) {
@@ -30,7 +31,38 @@ function distribute(items, buckets, add) {
   }
 }
 
-export function buildApiPlan(apiRoot, inventory, recoveryInventory, legCount, workersPerLeg) {
+function needsChromium(file, source, env) {
+  // These suites already guard their browser cases with explicit opt-ins.
+  if (env.SLIDE_CI_API_FIXTURE_V2 === '1') {
+    if (file === 'src/metrics/templates/snmp-trigger-flow.mysql.test.ts') {
+      return env.MAX239_SNMP_FLOW === '1';
+    }
+    if (file === 'src/network-devices/network-device-credentials.mysql.test.ts') {
+      return env.MAX601_MYSQL === '1' && env.MAX601_BROWSER === '1';
+    }
+  }
+  return /playwright|chromium|T04_BROWSER_TEST/i.test(source);
+}
+
+function relocateOperationsSchema(items, workers) {
+  const schema = items.find(item => item.file === operationsSchema);
+  if (!schema?.mysql96 || schema.chromium) return;
+  const source = workers.find(worker => worker.recoveryTests && worker.files.includes(operationsSchema));
+  if (!source) return;
+  const operationsFiles = new Set(items.filter(item => item.mysql96).map(item => item.file));
+  if (source.files.filter(file => operationsFiles.has(file)).length !== 1) return;
+  const [target] = workers.filter(worker => worker !== source && worker.mysql96)
+    .sort((a, b) => a.seconds - b.seconds || a.id - b.id);
+  if (!target) return;
+
+  source.files = source.files.filter(file => file !== operationsSchema);
+  source.seconds -= schema.seconds;
+  source.mysql96 = false;
+  target.files.push(operationsSchema);
+  target.seconds += schema.seconds;
+}
+
+export function buildApiPlan(apiRoot, inventory, recoveryInventory, legCount, workersPerLeg, env = process.env) {
   const files = unique(inventory.map(({ file }) => filePath(apiRoot, file)), 'Vitest API files');
   if (!files.includes(executionRecovery)) throw new Error(`Missing ${executionRecovery} from API discovery`);
   const recoveryNames = unique(recoveryInventory.map(({ name, file }) => {
@@ -46,7 +78,7 @@ export function buildApiPlan(apiRoot, inventory, recoveryInventory, legCount, wo
   const items = files.filter(file => file !== executionRecovery).map(file => {
     const source = readFileSync(resolve(apiRoot, file), 'utf8');
     const mysql96 = /OPERATIONS_TEST_MYSQL_(?:PORT|CONTAINER)/.test(source);
-    const chromium = /playwright|chromium|T04_BROWSER_TEST/i.test(source);
+    const chromium = needsChromium(file, source, env);
     const defaultSeconds = /\.mysql\.test\.ts$/.test(file) ? 2.5 : 1.25;
     return { file, mysql96, chromium, seconds: timings.files[file] ?? defaultSeconds };
   });
@@ -83,6 +115,9 @@ export function buildApiPlan(apiRoot, inventory, recoveryInventory, legCount, wo
     const column = index % legCount;
     legs[row % 2 ? legCount - 1 - column : column].push(worker);
   });
+  // Keep the recovery groups and leg assignments stable while reducing the
+  // number of workers that wait for an Operations server.
+  if (env.SLIDE_CI_API_FIXTURE_V2 === '1') relocateOperationsSchema(items, workers);
   return legs;
 }
 
