@@ -171,6 +171,24 @@ test('first-wave API execution is required instead of the planned matrix for ful
   assert.throws(() => requiredJobs({ ...plan, latencyFast: false }), /Invalid first-wave/);
 });
 
+test('first-wave frontend and browsers replace their planned jobs without removing a release requirement', () => {
+  const full = { ...planChecks('workflow_dispatch'), prioritizeApi: true, latencyFast: true, apiEarly: true };
+  for (const firstWave of [false, true]) {
+    const plan = { ...full, fixtureReuse: firstWave, firstWave };
+    const needs = results(plan);
+    assert.doesNotThrow(() => validateResults(plan, needs, false));
+    for (const pair of [['frontend', 'frontend-early'], ['browser', 'browser-audit-early'],
+      ['investigation-workspace-qualification', 'investigation-workspace-early']]) {
+      const [selected, skipped] = firstWave ? pair.slice().reverse() : pair;
+      assert.equal(needs[selected].result, 'success');
+      assert.equal(needs[skipped].result, 'skipped');
+      assert.throws(() => validateResults(plan, { ...needs, [selected]: { result: 'cancelled' } }, false), /expected success/);
+      assert.throws(() => validateResults(plan, { ...needs, [skipped]: { result: 'success' } }, false), /expected skipped/);
+    }
+  }
+  assert.throws(() => requiredJobs({ ...full, firstWave: true }), /Invalid first-wave frontend/);
+});
+
 test('the gate rejects a skipped recovery qualification the selector requires', () => {
   for (const path of ['apps/db-ops-api/src/workflows/outbox-service.ts', 'apps/db-ops-api/src/workflows/report-occurrence-store.ts',
     'apps/db-ops-api/src/new-module/code.ts']) {

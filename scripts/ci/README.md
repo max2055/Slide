@@ -36,7 +36,10 @@ scheduled runs and manual runs also select the full candidate.
   MySQL 8.4 server for both API and Operations tests and verifies its result
   file against its assigned inventory. The runner installs Chromium when an
   assigned test needs it. It pulls the MySQL image once and overlaps the pull
-  with dependency installation.
+  with dependency installation. Selected final-schema suites restore a clean
+  migration template from that disposable server into a separate schema per
+  fixture. The original migration, upgrade, and recovery scenarios still run
+  through their own entry points.
 - `investigation-workspace-qualification` owns the Investigation browser
   configuration, including both feedback specs. Workspace and the `browser`
   audit each run eight Playwright shards on four runners. Independent long
@@ -45,6 +48,9 @@ scheduled runs and manual runs also select the full candidate.
   streaming audit regression stays on the first runner. `browser-qualification` owns
   TLS/login/runtime/cron/candidate-isolation/streaming and the production
   administrator initialization and upgrade scenarios, grouped by fixture.
+  Four runners share setup within each browser qualification group. Runtime
+  and upgrade, and SQL/Cron and feedback/streaming, each prepare dependencies,
+  Chromium and the MySQL image once while keeping separate databases.
   `browser-edge-qualification` owns Edge critical paths and instance-query.
   Feedback evaluation/runtime qualification remains; its SQL files run
   separately only when the full API candidate is not selected.
@@ -102,11 +108,21 @@ checksum, rollback drill and final gate. Measure runner queue with job
 `created_at` to `started_at` and keep dependency wait separate.
 
 On main, nightly and manual latency runs, the full API matrix starts alongside
-planning because those events always require it. PRs still select API coverage
-from their changed paths. The release gate checks the selected API matrix and
-the result of planning. When using the older fixture or API scheduling
+planning because those events always require it. The fixture reuse schedule
+also starts frontend, Audit and Workspace in that wave. PRs still select work
+from their changed paths. The release gate checks the selected jobs and the
+result of planning. When using the older fixture or API scheduling
 comparisons above, set `latency_baseline=true` in both runs to hold the newer
 shard counts and scheduling constant.
+
+To measure fixture reuse and first-wave scheduling, dispatch the same commit
+first with `fixture_reuse_baseline=true` and then with it set to `false` after
+the first run completes. Keep every other comparison input off in both runs.
+The control keeps the ten-leg API plan, six browser qualification runners and
+the previous initialization and job ordering. Both runs execute the release
+precheck, archive checksum verification, rollback drill, and final gate.
+The frontend observation-detail test uses the same native toggle and fixture
+in both runs.
 
 ## Failure propagation
 

@@ -27,6 +27,13 @@ case "${1:-}" in
   tls-auth|runtime|feedback-streaming|bootstrap) mysql_ports=(3306) ;;
   sql-cron|bootstrap-upgrade) mysql_ports=(3306 13306) ;;
   edge) mysql_ports=(3306 13306 23306) ;;
+  runtime-upgrade|sql-cron-feedback)
+    if [[ "${SLIDE_CI_FIXTURE_REUSE:-}" != 1 ]]; then
+      echo 'Grouped browser qualification requires SLIDE_CI_FIXTURE_REUSE=1' >&2
+      exit 64
+    fi
+    mysql_ports=(3306 13306 23306)
+    ;;
   *) echo 'Expected an isolated browser qualification group.' >&2; exit 64 ;;
 esac
 group="$1"
@@ -103,7 +110,7 @@ prepare_dependencies &
 pids=("$!")
 prepare_mysql &
 pids+=("$!")
-if [[ "$group" == sql-cron ]]; then
+if [[ "$group" == sql-cron || "$group" == sql-cron-feedback ]]; then
   (docker pull postgres:16 && wait_postgres) &
   pids+=("$!")
 fi

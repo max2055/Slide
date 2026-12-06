@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import mysql, { type Pool, type PoolOptions, type RowDataPacket } from 'mysql2/promise';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadMigrations, MigrationRunner } from '../migrations/runner.js';
+import { initializeMysqlFixtureSchema } from '../testing/mysql-schema-fixture.js';
 import { OutboxService, type TransactionConnection, type TransactionPool } from '../workflows/outbox-service.js';
 import { investigationBudgetConfiguration } from './session-bridge.js';
 import { INVESTIGATION_PROFILES, investigationProfileHash } from './profiles.js';
@@ -45,8 +46,7 @@ describe('durable investigation budget, real MySQL and formal migrations', () =>
     if (!connected) throw new Error('Isolated budget MySQL unavailable; gate has NOT passed');
     await admin.query(`CREATE DATABASE ${database}`);
     pool = mysql.createPool({ ...options, database });
-    await new MigrationRunner(pool).run();
-    await new MigrationRunner(pool).run();
+    await initializeMysqlFixtureSchema(pool, { ...options, database }, true);
     await pool.execute("INSERT IGNORE INTO users (id, username, password_hash, email) VALUES (1, 'budget-fixture', 'not-a-login-hash', 'budget@example.invalid')");
   }, 120_000);
   beforeEach(async () => {

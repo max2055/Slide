@@ -60,17 +60,27 @@ export function requiredJobs(plan) {
   if ((plan.apiEarly !== undefined && typeof plan.apiEarly !== 'boolean') || (plan.apiEarly && (!plan.api || !plan.latencyFast))) {
     throw new Error('Invalid first-wave API qualification');
   }
+  if ((plan.fixtureReuse !== undefined && typeof plan.fixtureReuse !== 'boolean') || (plan.fixtureReuse && !plan.latencyFast)) {
+    throw new Error('Invalid CI fixture reuse selection');
+  }
+  if ((plan.firstWave !== undefined && typeof plan.firstWave !== 'boolean') ||
+      (plan.firstWave && (!plan.code || !plan.artifact || !plan.fixtureReuse || !plan.apiEarly || !plan.integration))) {
+    throw new Error('Invalid first-wave frontend and browser checks');
+  }
   if (!plan.code && [plan.api, plan.browser, plan.integration, plan.recovery, plan.sandbox, plan.rollout, plan.artifact].some(Boolean)) {
     throw new Error('Documentation-only selection cannot require code checks');
   }
   return {
-    backend: plan.code, frontend: plan.code, 'agent-core': plan.code && !plan.packedCode,
+    backend: plan.code, frontend: plan.code && !plan.firstWave, 'frontend-early': plan.firstWave === true,
+    'agent-core': plan.code && !plan.packedCode,
     'sandbox-controller': plan.code && !plan.packedCode, security: true,
-    browser: plan.browser, 'browser-edge-qualification': plan.integration,
+    browser: plan.browser && !plan.firstWave, 'browser-audit-early': plan.firstWave === true,
+    'browser-edge-qualification': plan.integration,
     'browser-qualification': plan.integration && plan.prioritizeApi && !plan.latencyFast,
     'browser-qualification-baseline': plan.integration && !plan.prioritizeApi,
     'browser-qualification-early': plan.integration && plan.latencyFast === true,
-    'investigation-workspace-qualification': plan.integration,
+    'investigation-workspace-qualification': plan.integration && !plan.firstWave,
+    'investigation-workspace-early': plan.firstWave === true,
     'recovery-qualification': plan.recovery, 'investigation-api-qualification': plan.api && !plan.apiEarly,
     'investigation-api-early': plan.api && plan.apiEarly === true,
     'investigation-rollout-qualification': plan.rollout, 'rootless-sandbox-qualification': plan.sandbox,
@@ -107,6 +117,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   plan.prioritizeApi = process.env.CI_PRIORITIZE_API === 'true';
   plan.latencyFast = process.env.CI_LATENCY_FAST === 'true';
   plan.apiEarly = plan.api && plan.latencyFast && eventName !== 'pull_request';
+  plan.fixtureReuse = plan.latencyFast && process.env.CI_FIXTURE_REUSE === 'true';
+  plan.firstWave = plan.fixtureReuse && plan.apiEarly && plan.artifact && plan.integration;
   requiredJobs(plan);
   const output = [`selection=${JSON.stringify(plan)}`, ...Object.entries(plan).map(([key, value]) => `${key}=${value}`)].join('\n') + '\n';
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, output);

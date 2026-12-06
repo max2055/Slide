@@ -1,5 +1,4 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { html } from 'lit';
 import { AppBadge } from './app-badge.js';
 const { authFetch } = vi.hoisted(() => ({ authFetch: vi.fn() }));
 vi.mock('../../../api/index.js', () => ({ authFetch }));
@@ -237,11 +236,11 @@ it('renders non-scalar buckets as records instead of forcing a line or a gap', a
   expect(el.shadowRoot!.textContent).toContain('非标量记录 1');
 });
 it('bounds the observation detail: no bucket rows by default and at most 200 after opening', async () => {
-  // MAX-382 CI recovery: jsdom reassigns slots across the whole metrics shadow
-  // tree for each of 600 light-DOM badge style/slot renders. Keep real metrics,
-  // table, badge elements/attributes/text; omit only badge decoration here.
+  // The view supplies the badge hosts, variants and text. Skip the badge-only
+  // Lit updates here because even empty templates add 600 light-DOM mutations.
   // Other tests and MAX-240-history.spec.ts retain the actual badge renderer.
-  vi.spyOn(AppBadge.prototype, 'render').mockReturnValue(html``);
+  const badgeLifecycle = AppBadge.prototype as unknown as { performUpdate(): void };
+  vi.spyOn(badgeLifecycle, 'performUpdate').mockImplementation(() => {});
   const buckets = Array.from({ length: 10_080 }, (_, i) => bucketAt(i));
   authFetch.mockResolvedValue(ok(withBuckets(buckets)));
   const el = await mount(); await el.updateComplete;
@@ -249,7 +248,12 @@ it('bounds the observation detail: no bucket rows by default and at most 200 aft
   expect(el.shadowRoot!.textContent).toContain('共 10080 个');
   expect(el.shadowRoot!.querySelectorAll('.bucket-row')).toHaveLength(0);
   const details = [...el.shadowRoot!.querySelectorAll('details')].find(d => d.querySelector('summary')?.textContent?.includes('时间桶明细'))!;
-  details.open = true; details.dispatchEvent(new Event('toggle')); await el.updateComplete; await settle();
+  const toggled = new Promise<void>(resolve => {
+    details.addEventListener('toggle', () => resolve(), { once: true });
+  });
+  details.open = true;
+  await toggled;
+  await el.updateComplete;
   expect(el.shadowRoot!.querySelectorAll('.bucket-row')).toHaveLength(200);
   expect(el.shadowRoot!.textContent).toContain('仅渲染最近 200 个时间桶');
   const rows = [...el.shadowRoot!.querySelectorAll('.bucket-row')];

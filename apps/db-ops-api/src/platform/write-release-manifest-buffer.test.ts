@@ -26,13 +26,18 @@ async function commitEntries(entries: Array<{ path: string; content: Buffer | st
   const directory = await mkdtemp(join(tmpdir(), 'slide-manifest-buffer-'));
   git(directory, ['init', '-b', 'main']);
   const lines: string[] = [];
+  const objectIds = process.env.SLIDE_CI_FIXTURE_REUSE === '1' ? new Map<Buffer | string, string>() : undefined;
   for (const entry of entries) {
-    // Large synchronous stdin writes can stall the macOS child-process pipe.
-    // Keep the exact boundary bytes, but let Git read a regular fixture file.
-    const blob = join(directory, '.git', 'fixture-blob');
-    const large = Buffer.byteLength(entry.content) > 1024 * 1024;
-    if (large) await writeFile(blob, entry.content);
-    const sha = git(directory, large ? ['hash-object', '-w', blob] : ['hash-object', '-w', '--stdin'], large ? undefined : entry.content, 1024 * 1024).trim();
+    let sha = objectIds?.get(entry.content);
+    if (!sha) {
+      // Large synchronous stdin writes can stall the macOS child-process pipe.
+      // Keep the exact boundary bytes, but let Git read a regular fixture file.
+      const blob = join(directory, '.git', 'fixture-blob');
+      const large = Buffer.byteLength(entry.content) > 1024 * 1024;
+      if (large) await writeFile(blob, entry.content);
+      sha = git(directory, large ? ['hash-object', '-w', blob] : ['hash-object', '-w', '--stdin'], large ? undefined : entry.content, 1024 * 1024).trim();
+      objectIds?.set(entry.content, sha);
+    }
     lines.push(`100644 ${sha}\t${entry.path}`);
   }
   git(directory, ['update-index', '--index-info'], `${lines.join('\n')}\n`);

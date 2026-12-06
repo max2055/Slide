@@ -1,5 +1,5 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || inputs.latency_baseline == true && 'latency baseline' || 'optimized') || '' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || inputs.latency_baseline == true && 'latency baseline' || inputs.fixture_reuse_baseline == true && 'fixture reuse baseline' || 'optimized') || '' }}
 
 on:
   pull_request:
@@ -22,6 +22,10 @@ on:
         default: false
       latency_baseline:
         description: Use the pre-latency schedule on this same commit for comparison
+        type: boolean
+        default: false
+      fixture_reuse_baseline:
+        description: Use the prior ten-leg schedule and fixtures on this commit for comparison
         type: boolean
         default: false
   schedule:
@@ -54,6 +58,8 @@ jobs:
       prioritizeApi: ${{ steps.select.outputs.prioritizeApi }}
       latencyFast: ${{ steps.select.outputs.latencyFast }}
       apiEarly: ${{ steps.select.outputs.apiEarly }}
+      fixtureReuse: ${{ steps.select.outputs.fixtureReuse }}
+      firstWave: ${{ steps.select.outputs.firstWave }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -112,6 +118,7 @@ jobs:
           CI_PACK_CODE: ${{ inputs.baseline != true }}
           CI_PRIORITIZE_API: ${{ inputs.baseline != true && inputs.api_schedule_baseline != true }}
           CI_LATENCY_FAST: ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true }}
+          CI_FIXTURE_REUSE: ${{ inputs.fixture_reuse_baseline != true }}
         run: node scripts/ci/plan.mjs
 
   security:
@@ -195,9 +202,12 @@ jobs:
   frontend:
     runs-on: ubuntu-latest
     needs: plan
-    if: needs.plan.outputs.code == 'true'
+    if: needs.plan.outputs.code == 'true' && needs.plan.outputs.firstWave != 'true'
     timeout-minutes: 15
-    steps:
+    env:
+      CI_FRONTEND_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast }}
+      CI_BUILD_RELEASE_FRONTEND: ${{ needs.plan.outputs.artifact }}
+    steps: &frontend-steps
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
@@ -208,19 +218,19 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Typecheck
-        if: needs.plan.outputs.latencyFast != 'true'
+        if: env.CI_FRONTEND_LATENCY_FAST != 'true'
         run: pnpm --filter slide-frontend typecheck
       - name: Run tests
-        if: needs.plan.outputs.latencyFast != 'true'
+        if: env.CI_FRONTEND_LATENCY_FAST != 'true'
         run: pnpm --filter slide-frontend test
       - name: Fixture cleanup contract (controlled fake Docker)
-        if: needs.plan.outputs.latencyFast != 'true'
+        if: env.CI_FRONTEND_LATENCY_FAST != 'true'
         run: bash frontend/e2e/max238-fixture-cleanup.test.sh
       - name: Build
-        if: needs.plan.outputs.latencyFast != 'true' && (inputs.baseline == true || needs.plan.outputs.artifact != 'true')
+        if: env.CI_FRONTEND_LATENCY_FAST != 'true' && (inputs.baseline == true || env.CI_BUILD_RELEASE_FRONTEND != 'true')
         run: pnpm --filter slide-frontend build
       - name: Build the release frontend once for this commit
-        if: needs.plan.outputs.latencyFast != 'true' && inputs.baseline != true && needs.plan.outputs.artifact == 'true'
+        if: env.CI_FRONTEND_LATENCY_FAST != 'true' && inputs.baseline != true && env.CI_BUILD_RELEASE_FRONTEND == 'true'
         env:
           VITE_SLIDE_BUILD_ID: ${{ github.sha }}
         run: |
@@ -230,9 +240,8 @@ jobs:
           cp -R frontend/dist "$staging/dist"
           printf '%s\n' "$VITE_SLIDE_BUILD_ID" > "$staging/commit"
       - name: Run frontend tests alongside typecheck and build
-        if: needs.plan.outputs.latencyFast == 'true'
+        if: env.CI_FRONTEND_LATENCY_FAST == 'true'
         env:
-          CI_BUILD_RELEASE_FRONTEND: ${{ needs.plan.outputs.artifact }}
           VITE_SLIDE_BUILD_ID: ${{ github.sha }}
         run: |
           pnpm --filter slide-frontend test &
@@ -255,7 +264,7 @@ jobs:
           wait "$build" || result=1
           exit "$result"
       - uses: actions/upload-artifact@v4
-        if: inputs.baseline != true && needs.plan.outputs.artifact == 'true'
+        if: inputs.baseline != true && env.CI_BUILD_RELEASE_FRONTEND == 'true'
         with:
           name: prepared-frontend-${{ github.sha }}
           path: ${{ runner.temp }}/slide-frontend/
@@ -263,6 +272,17 @@ jobs:
           include-hidden-files: true
           overwrite: true
           retention-days: 30
+
+  # Main, nightly, and manual full runs always need the frontend release build.
+  # Let it obtain a runner alongside the early API matrix.
+  frontend-early:
+    runs-on: ubuntu-latest
+    if: &fixture-reuse-first-wave github.event_name != 'pull_request' && inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true && inputs.fixture_reuse_baseline != true
+    timeout-minutes: 15
+    env:
+      CI_FRONTEND_LATENCY_FAST: 'true'
+      CI_BUILD_RELEASE_FRONTEND: 'true'
+    steps: *frontend-steps
 
   agent-core:
     runs-on: ubuntu-latest
@@ -306,13 +326,15 @@ jobs:
     # Keep Playwright 1.60 browser jobs on its supported Ubuntu release (MAX-579).
     runs-on: ubuntu-24.04
     needs: plan
-    if: needs.plan.outputs.browser == 'true'
+    if: needs.plan.outputs.browser == 'true' && needs.plan.outputs.firstWave != 'true'
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.latencyFast == 'true' && '[1,2,3,4]' || '[1,2]') }}
-    steps:
+    env:
+      SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
+    steps: &browser-audit-steps
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
@@ -327,8 +349,6 @@ jobs:
         run: pnpm --filter slide-frontend exec playwright install --with-deps chromium
       - name: Verify the hosted Chromium environment
         if: inputs.baseline != true
-        env:
-          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
         run: bash scripts/qualification/install-ci-chromium.sh
       # node:test stays outside Vitest's src/**/*.test.ts collection.
       # Run from frontend so Vite's root matches the config directory. Node 24
@@ -351,7 +371,6 @@ jobs:
         env:
           BROWSER_LEG: ${{ matrix.shard }}
           SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
-          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
         run: |
           if [[ "$SLIDE_CI_LATENCY_FAST" != 1 || "$BROWSER_LEG" != 1 ]]; then
             bash scripts/qualification/run-browser-shards.sh audit "$BROWSER_LEG"
@@ -374,8 +393,20 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Streaming reading and phase regression
-        if: matrix.shard == 1 && needs.plan.outputs.latencyFast != 'true'
+        if: matrix.shard == 1 && env.SLIDE_CI_LATENCY_FAST != '1'
         run: pnpm --filter slide-frontend exec playwright test streaming-render.spec.ts --config playwright.streaming.config.ts --grep 'real phases'
+
+  browser-audit-early:
+    runs-on: ubuntu-24.04
+    if: *fixture-reuse-first-wave
+    timeout-minutes: 15
+    strategy: &first-wave-browser-shards
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      SLIDE_CI_LATENCY_FAST: '1'
+    steps: *browser-audit-steps
 
   browser-qualification:
     runs-on: ubuntu-24.04
@@ -416,6 +447,7 @@ jobs:
           --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
     env: &browser-qualification-env
       SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
+      SLIDE_CI_FIXTURE_REUSE: ${{ needs.plan.outputs.fixtureReuse == 'true' && '1' || '' }}
       DB_HOST: 127.0.0.1
       DB_PORT: '3306'
       DB_USER: root
@@ -464,6 +496,7 @@ jobs:
           CI_BROWSER_GROUP: ${{ matrix.group }}
           CI_FULL_API: ${{ needs.plan.outputs.api }}
           CI_BROWSER_SECOND_MYSQL_PORT: '13306'
+          CI_BROWSER_THIRD_MYSQL_PORT: '23306'
           T06_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
           T06_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
           T11_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
@@ -564,7 +597,7 @@ jobs:
         if: matrix.group == 'legacy'
         run: pnpm --filter slide-frontend exec playwright test --config playwright.streaming-live.config.ts
       - uses: actions/upload-artifact@v4
-        if: always() && (matrix.group == 'legacy' || matrix.group == 'feedback-streaming')
+        if: always() && (matrix.group == 'legacy' || matrix.group == 'feedback-streaming' || matrix.group == 'sql-cron-feedback')
         with:
           name: streaming-qualification-${{ github.sha }}
           path: frontend/test-results-streaming-live/
@@ -589,7 +622,10 @@ jobs:
     needs: plan
     if: needs.plan.outputs.integration == 'true' && needs.plan.outputs.latencyFast == 'true'
     timeout-minutes: 25
-    strategy: *browser-qualification-strategy
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.plan.outputs.fixtureReuse == 'true' && '["bootstrap","tls-auth","runtime-upgrade","sql-cron-feedback"]' || '["tls-auth","sql-cron","runtime","feedback-streaming","bootstrap","bootstrap-upgrade"]') }}
     services: *browser-qualification-services
     env: *browser-qualification-env
     steps: *browser-qualification-steps
@@ -728,15 +764,16 @@ jobs:
   investigation-workspace-qualification:
     runs-on: ubuntu-24.04
     needs: plan
-    if: needs.plan.outputs.integration == 'true'
+    if: needs.plan.outputs.integration == 'true' && needs.plan.outputs.firstWave != 'true'
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.latencyFast == 'true' && '[1,2,3,4]' || '[1,2]') }}
-    env:
+    env: &workspace-env
       WORKSPACE_MYSQL_CONTAINER: slide-ci-workspace-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
       WORKSPACE_MYSQL_PASSWORD: qualification-test-password
+      SLIDE_CI_LATENCY_FAST: ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true && '1' || '' }}
     services:
       mysql:
         image: ${{ (inputs.baseline == true || inputs.fixture_baseline == true) && 'mysql:8.4' || '' }}
@@ -746,7 +783,7 @@ jobs:
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
           --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
-    steps:
+    steps: &workspace-steps
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
@@ -765,8 +802,6 @@ jobs:
         run: bash scripts/qualification/install-ci-chromium.sh
       - name: Prepare Workspace dependencies and MySQL in parallel
         if: inputs.baseline != true && inputs.fixture_baseline != true
-        env:
-          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
         run: bash scripts/ci/prepare-workspace-fixtures.sh
       - name: Investigation workspace real SQL, JWT, HTTP, WS and browser acceptance
         if: inputs.baseline == true
@@ -782,7 +817,6 @@ jobs:
         env:
           BROWSER_LEG: ${{ matrix.shard }}
           SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
-          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
           T06_TEST_MYSQL_PASSWORD: qualification-test-password
           T11_TEST_MYSQL_PASSWORD: qualification-test-password
         run: |
@@ -811,6 +845,14 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 30
+
+  investigation-workspace-early:
+    runs-on: ubuntu-24.04
+    if: *fixture-reuse-first-wave
+    timeout-minutes: 20
+    strategy: *first-wave-browser-shards
+    env: *workspace-env
+    steps: *workspace-steps
 
   # Recovery scripts own their disposable containers. The four optimized legs
   # run independent scenarios together, retaining order inside each scenario.
@@ -941,6 +983,7 @@ jobs:
           SLIDE_CI_API_SCHEDULE_FAST: ${{ inputs.api_schedule_baseline != true && '1' || '' }}
           SLIDE_CI_API_BUDGET_FAST: ${{ strategy.job-total == 10 && '1' || '' }}
           SLIDE_CI_LATENCY_FAST: ${{ strategy.job-total == 10 && '1' || '' }}
+          SLIDE_CI_FIXTURE_REUSE: ${{ strategy.job-total == 10 && inputs.fixture_reuse_baseline != true && '1' || '' }}
           T12_API_WORKERS_PER_LEG: '3'
           T12_OUTPUT_DIR: ${{ github.workspace }}/.qualification/t12/api-shard-${{ matrix.shard }}
         run: node scripts/qualification/run-api-matrix.mjs "$API_LEG" "$API_LEG_COUNT"
@@ -1019,7 +1062,7 @@ jobs:
   release-artifact:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification]
+    needs: [plan, security, backend, frontend, frontend-early, agent-core, sandbox-controller, browser, browser-audit-early, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-edge-qualification, investigation-workspace-qualification, investigation-workspace-early, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification]
     if: always() && needs.plan.result == 'success' && needs.plan.outputs.artifact == 'true'
     steps:
       - uses: actions/checkout@v4
@@ -1077,7 +1120,7 @@ jobs:
   ci-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
+    needs: [plan, security, backend, frontend, frontend-early, agent-core, sandbox-controller, browser, browser-audit-early, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-edge-qualification, investigation-workspace-qualification, investigation-workspace-early, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
     if: always()
     steps:
       - uses: actions/checkout@v4

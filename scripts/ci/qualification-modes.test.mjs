@@ -20,7 +20,14 @@ case "$1" in
       *-authorization) echo 127.0.0.1:33308 ;;
       *) echo 127.0.0.1:33306 ;;
     esac ;;
-  inspect) echo '{"status":"running","running":true,"oomKilled":false,"exitCode":0,"memoryBytes":805306368}' ;;
+  create)
+    while [ "$#" -gt 0 ] && [ "$1" != --publish ]; do shift; done
+    if [ "$#" -gt 1 ]; then printf '%064d\\n' "\${2%%:*}"; fi ;;
+  inspect)
+    case "$3" in
+      *slide.ci.browser*) printf '%s-%s\\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" ;;
+      *) echo '{"status":"running","running":true,"oomKilled":false,"exitCode":0,"memoryBytes":805306368}' ;;
+    esac ;;
   rm) exit "\${CI_STUB_CLEANUP_EXIT:-0}" ;;
 esac
 `,
@@ -41,6 +48,13 @@ case "$*" in
   *"bootstrap-http.acceptance.ts fresh-install")
     printf 'bootstrap fresh port=%s tmp=%s\\n' "$BOOTSTRAP_TEST_MYSQL_PORT" "$TMPDIR" >> "$CI_TRACE"
     exit "\${CI_STUB_FRESH_BOOTSTRAP_EXIT:-0}" ;;
+  *"agent-runtime.ts mysql"*|*"bootstrap-http.acceptance.ts legacy-"*|*"sql-console-entry.spec.ts"*|*"cron-live.spec.ts"*|*"investigation-runtime.mysql.test.ts"*|*"playwright.streaming-live.config.ts"*)
+    printf 'browser fixture db=%s bootstrap=%s t06=%s t11=%s pg=%s frontend=%s %s\\n' \
+      "$DB_PORT" "$BOOTSTRAP_TEST_MYSQL_PORT" "$T06_TEST_MYSQL_PORT" "$T11_TEST_MYSQL_PORT" \
+      "$QUALIFICATION_PG_PORT" "$QUALIFICATION_FRONTEND_PORT" "$*" >> "$CI_TRACE"
+    if [ -n "$CI_STUB_BROWSER_FAIL" ]; then
+      case "$*" in *"$CI_STUB_BROWSER_FAIL"*) exit 23 ;; esac
+    fi ;;
   *"exec vitest run"*"src/operations/source-package/"*)
     printf 'Source package port=%s %s\\n' "$V23_SOURCE_TEST_MYSQL_PORT" "$*" >> "$CI_TRACE" ;;
   "--filter slide-api test "*)
@@ -118,6 +132,58 @@ test('optimized bootstrap isolates both scenarios and retains the first failure'
   const baseline = run(script, ['bootstrap'], { ...env, SLIDE_CI_LATENCY_FAST: '', CI_STUB_INVALID_BOOTSTRAP_EXIT: '0' });
   assert.equal(baseline.status, 0, baseline.stderr);
   assert.match(baseline.trace, /bootstrap invalid port=3306[^\n]*\npnpm [^\n]+fresh-install\nbootstrap fresh port=3306/);
+}));
+
+test('grouped browser qualification prepares one toolchain and image set, then cleans owned containers', () => harness((run, directory) => {
+  const script = 'scripts/ci/prepare-browser-databases.sh';
+  const env = {
+    RUNNER_TEMP: directory, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', DB_PASSWORD: 'fixture',
+    QUALIFICATION_PG_PASSWORD: 'test', QUALIFICATION_PG_DATABASE: 'fixture',
+    SLIDE_CI_FIXTURE_REUSE: '1',
+  };
+  for (const [group, postgres] of [['runtime-upgrade', false], ['sql-cron-feedback', true]]) {
+    const result = run(script, [group], env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal([...result.trace.matchAll(/^pnpm install --frozen-lockfile$/gm)].length, 1);
+    assert.equal([...result.trace.matchAll(/playwright install --only-shell chromium/g)].length, 1);
+    assert.equal([...result.trace.matchAll(/^docker pull mysql:8.4$/gm)].length, 1);
+    for (const port of [3306, 13306, 23306]) assert.match(result.trace, new RegExp(`--publish ${port}:3306 mysql:8.4`));
+    assert.equal(result.trace.includes('--publish 15432:5432 postgres:16'), postgres);
+    const cleanup = run(script, ['cleanup'], env);
+    assert.equal(cleanup.status, 0, cleanup.stderr);
+    assert.equal([...cleanup.trace.matchAll(/^docker rm --force --volumes [0-9]{64}$/gm)].length, postgres ? 4 : 3);
+  }
+  const oldSchedule = run(script, ['sql-cron-feedback'], { ...env, SLIDE_CI_FIXTURE_REUSE: '' });
+  assert.equal(oldSchedule.status, 64);
+  assert.equal(oldSchedule.trace, '');
+}));
+
+test('grouped browser runs preserve dedicated database targets and fail if either group fails', () => harness((run, directory) => {
+  const script = 'scripts/qualification/run-browser-qualification.sh';
+  const env = {
+    RUNNER_TEMP: directory, SLIDE_CI_FIXTURE_REUSE: '1', CI_FULL_API: 'false',
+    DB_PORT: '3306', DB_PASSWORD: 'fixture', BOOTSTRAP_TEST_MYSQL_PORT: '3306',
+    CI_BROWSER_SECOND_MYSQL_PORT: '13306', CI_BROWSER_THIRD_MYSQL_PORT: '23306',
+    QUALIFICATION_PG_PORT: '15432',
+  };
+  const runtime = run(script, ['runtime-upgrade'], { ...env, CI_STUB_BROWSER_FAIL: 'agent-runtime.ts mysql' });
+  assert.equal(runtime.status, 23, runtime.stderr);
+  assert.match(runtime.stdout, /Runtime: exit 23; Bootstrap upgrade: exit 0/);
+  assert.match(runtime.trace, /browser fixture db=3306[^\n]*agent-runtime.ts mysql/);
+  assert.match(runtime.trace, /browser fixture db=13306 bootstrap=13306[^\n]*legacy-upgrade/);
+  assert.match(runtime.trace, /browser fixture db=13306 bootstrap=23306[^\n]*legacy-takeover/);
+
+  const browser = run(script, ['sql-cron-feedback'], { ...env, CI_STUB_BROWSER_FAIL: 'playwright.streaming-live.config.ts' });
+  assert.equal(browser.status, 23, browser.stderr);
+  assert.match(browser.stdout, /SQL and Cron: exit 0; Feedback and streaming: exit 23/);
+  assert.match(browser.trace, /browser fixture db=3306[^\n]*pg=15432 frontend=53000[^\n]*sql-console-entry.spec.ts/);
+  assert.match(browser.trace, /browser fixture db=13306[^\n]*pg= frontend=53004[^\n]*cron-live.spec.ts/);
+  assert.match(browser.trace, /browser fixture db=23306[^\n]*t06=23306 t11=23306 pg= [^\n]*investigation-runtime.mysql.test.ts/);
+  assert.match(browser.trace, /browser fixture db=23306[^\n]*t06=23306 t11=23306 pg= [^\n]*playwright.streaming-live.config.ts/);
+
+  const unowned = run(script, ['sql-cron-feedback'], { ...env, CI_BROWSER_THIRD_MYSQL_PORT: '13306' });
+  assert.equal(unowned.status, 2);
+  assert.equal(unowned.trace, '');
 }));
 
 test('rollout-only preserves capacity qualification and cleanup without repeating SQL/browser suites', () => harness(run => {

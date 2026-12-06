@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { ToolRegistry, Session, checkpointFacts, migrateMessageParts, acknowledgeMessageParts, type SessionEntry, type LLMProvider } from '@slide/agent-core';
 import { hydrateMessageProjection } from '@slide/agent-core/message-projection';
 import { buildToolPreview, boundedToolValue } from '@slide/agent-core/tool-stream';
-import { MigrationRunner } from '../../migrations/runner.js';
+import { initializeMysqlFixtureSchema } from '../../testing/mysql-schema-fixture.js';
 import { ActorContextService, signAccessToken, type ActorContext } from '../../auth/actor-context.js';
 import { dbConnection } from '../../db-connection.js';
 import { chatDatabaseService } from '../../chat-database-service.js';
@@ -27,7 +27,7 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     admin = mysql.createPool(options);
     await admin.query(`CREATE DATABASE ${database}`);
     pool = mysql.createPool({ ...options, database, connectionLimit: 10 });
-    await new MigrationRunner(pool).run();
+    await initializeMysqlFixtureSchema(pool, { ...options, database });
     await pool.query("INSERT INTO users (id, username, password_hash) VALUES (7, 'fact-owner', 'not-a-login'), (8, 'other-owner', 'not-a-login')");
     await pool.query("INSERT INTO roles (name) VALUES ('chat-fixture')");
     await pool.query("INSERT INTO role_permissions (role_id, permission_id) SELECT r.id, p.id FROM roles r CROSS JOIN permissions p WHERE r.name = 'chat-fixture' AND p.code = 'chat:view'");
