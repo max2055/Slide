@@ -415,6 +415,7 @@ jobs:
           --health-cmd="pg_isready -U postgres -d slide_qualification_pg"
           --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
     env: &browser-qualification-env
+      SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
       DB_HOST: 127.0.0.1
       DB_PORT: '3306'
       DB_USER: root
@@ -462,7 +463,6 @@ jobs:
         env:
           CI_BROWSER_GROUP: ${{ matrix.group }}
           CI_FULL_API: ${{ needs.plan.outputs.api }}
-          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
           CI_BROWSER_SECOND_MYSQL_PORT: '13306'
           T06_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
           T06_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
