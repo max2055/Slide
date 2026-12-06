@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdir, writeFile } from 'node:fs/promises';
 import Fastify from 'fastify';
-import mysql, { type Pool } from 'mysql2/promise';
+import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import { chromium, expect as browserExpect, type Browser } from '@playwright/test';
 import { createServer, type ViteDevServer } from '../../../../../frontend/node_modules/vite/dist/node/index.js';
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
@@ -39,7 +39,10 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
   let templatePin: TemplatePin;
   const bindingPath = 'template-bindings/instance/1';
   const configurationPath = 'config/resources/instance/1';
+  const stoppedBindingPath = 'template-bindings/instance/2';
+  const stoppedConfigurationPath = 'config/resources/instance/2';
   const targetRows = [{ Variable_name: 'Uptime', Value: '1000' }, { Variable_name: 'Queries', Value: '9007199254740993' }];
+  const accessedTargets: number[] = [];
   const candidate = () => ({ expected_revision: 0, template_pins: [templatePin], group_id: 'fixture', overrides: {} });
 
   async function publishFixtureTemplate() {
@@ -77,15 +80,19 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
     poolSpy = vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool);
     vi.stubEnv('METRICS_COLLECTION_ENABLED', 'true');
     await pool.execute(`INSERT INTO database_instances(id,name,host,port,username,password_encrypted,db_type,db_version,status)
-      VALUES(1,'isolated flow target','127.0.0.1',3306,'fixture','','mysql','8.0.46','active')`);
-    const policy = new PolicyService(new MysqlPolicyStore(() => pool), registry, { exists: async ref => ref.id === 1, inventory: configurationInventory });
-    const access: CollectorAccess = { resolve: async ref => ({
-      resource: await configurationInventory(ref), credential_ref: 'credential:isolated-target',
-      evidence: { counter: { bits: '64', start_at: new Date(Date.now() - 1000_000).toISOString() } },
-      // Only the target transport is controlled. The template and policy routes
-      // perform real checks, persistence, CAS and collector decoding.
-      resolve: async () => ({ method: 'sql', pool: { query: async () => [remoteHasRows ? targetRows : [], []] } }),
-    }) };
+      VALUES(1,'isolated flow target','flow.fixture.invalid',1,'fixture','','mysql','8.4','active'),
+        (2,'stopped flow target','stopped.fixture.invalid',1,'fixture','','mysql','8.4','active')`);
+    const policy = new PolicyService(new MysqlPolicyStore(() => pool), registry, { exists: async ref => ref.id === 1 || ref.id === 2, inventory: configurationInventory });
+    const access: CollectorAccess = { resolve: async ref => {
+      accessedTargets.push(ref.id);
+      return {
+        resource: await configurationInventory(ref), credential_ref: 'credential:isolated-target',
+        evidence: { counter: { bits: '64', start_at: new Date(Date.now() - 1000_000).toISOString() } },
+        // Only the target transport is controlled. The template and policy routes
+        // perform real checks, persistence, CAS and collector decoding.
+        resolve: async () => ({ method: 'sql', pool: { query: async () => [remoteHasRows ? targetRows : [], []] } }),
+      };
+    } };
     const service = new MetricConfigurationService(policy, registry, createTrialStore(() => pool, registry), access,
       configurationReader(() => pool));
     templatePin = await publishFixtureTemplate();
@@ -107,6 +114,18 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
     if (root) { await root.query(`DROP DATABASE IF EXISTS ${database}`); await root.end(); }
   });
   const post = (path: string, body: unknown) => fetch(`${base}/api/metrics/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  async function okJson(response: Response) {
+    expect(response.status, await response.clone().text()).toBe(200);
+    return response.json();
+  }
+  const read = async (path: string) => okJson(await fetch(`${base}/api/metrics/${path}`));
+  const postOk = async (path: string, body: unknown) => okJson(await post(path, body));
+  async function expectNoFormalRows() {
+    for (const table of ['metric_observations', 'metric_attempts', 'metric_publications', 'alerts', 'alert_events', 'notification_records']) {
+      const [rows] = await pool.query<RowDataPacket[]>(`SELECT COUNT(*) AS n FROM ${table}`);
+      expect(Number(rows[0].n), table).toBe(0);
+    }
+  }
   it('reads real configuration evidence and recommendations before first binding', async () => {
     const response = await fetch(`${base}/api/metrics/config/resources/instance/1/status`);
     expect(response.status).toBe(200);
@@ -121,7 +140,37 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
     const { packages } = await recommendations.json() as any;
     expect(packages.some((p: any) => p.recommended && p.compatibility === 'compatible')).toBe(true);
   });
-  it('select → inherited preview → trial → concurrent publish / 409 → pending and no formal observations', async () => {
+  it('stops one binding without remote access, then independently trials and enables another resource', async () => {
+    const initial = { ...candidate(), group_id: null };
+    await postOk(`${stoppedBindingPath}/probe`, initial);
+    const initialReceipt = 'api-config-before-stop';
+    await postOk(`${stoppedBindingPath}/trial`, { ...initial, receipt_id: initialReceipt });
+    expect(await postOk(`${stoppedBindingPath}/apply`, { ...initial, receipt_id: initialReceipt, caller_key: initialReceipt }))
+      .toMatchObject({ kind: 'committed', revision: 1 });
+    expect(accessedTargets).toContain(2);
+    accessedTargets.length = 0;
+
+    const stopped = { expected_revision: 1, template_pins: [], group_id: null, overrides: { enabled: 'disable' } };
+    expect(await postOk(`${stoppedBindingPath}/preview`, stopped)).toMatchObject({ executable: false, settings: { enabled: false } });
+    const stoppedReceipt = 'api-config-stopped-trial';
+    expect(await postOk(`${stoppedBindingPath}/trial`, { ...stopped, receipt_id: stoppedReceipt }))
+      .toMatchObject({ persisted: false, receipt_id: stoppedReceipt, samples: [], attempts: [] });
+    expect(await postOk(`${stoppedBindingPath}/apply`, { ...stopped, receipt_id: stoppedReceipt, caller_key: 'api-config-stopped' }))
+      .toMatchObject({ kind: 'committed', revision: 2 });
+    const stoppedBinding = await read(stoppedBindingPath);
+    expect(stoppedBinding).toMatchObject({
+      source: 'template', revision: 2, template_pins: [], configuration: { overrides: { enabled: 'disable' } },
+      application: { status: 'applied', applied_revision: 2 }, pending: { plan: { settings: { enabled: false } } },
+    });
+    const stoppedStatus = await read(`${stoppedConfigurationPath}/status`);
+    expect(stoppedStatus).toMatchObject({
+      binding: { state: 'bound', application: 'applied', published_revision: 2, applied_revision: 2 },
+      effective_enabled: { global_enabled: true, asset_enabled: true, policy_enabled: false, enabled: false, source: 'resource' },
+      collection: { state: 'disabled' },
+    });
+    expect(accessedTargets).toEqual([]);
+    await expectNoFormalRows();
+
     const catalog = await (await fetch(`${base}/api/metrics/config/catalog`)).json() as any;
     expect(catalog.packages.length).toBeGreaterThan(4);
     expect((await post('policy/groups/fixture/publish', { expected_revision: 0, overrides: { interval_ms: { mode: 'set', value: 30000 } } })).status).toBe(200);
@@ -131,7 +180,10 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
     const preview = await (await post(`${bindingPath}/preview`, intent)).json() as any;
     expect(preview).toMatchObject({ executable: true, settings: { interval_ms: 30000 } });
     const receipt_id = 'api-config-trial';
-    expect((await post(`${bindingPath}/trial`, { ...intent, receipt_id })).status).toBe(200);
+    expect(await postOk(`${bindingPath}/trial`, { ...intent, receipt_id })).toMatchObject({ persisted: false, receipt_id,
+      samples: expect.arrayContaining([expect.objectContaining({ value: expect.anything(), quality: { status: 'good', reason: 'none' } })]),
+    });
+    await expectNoFormalRows();
     const results = await Promise.all(['api-config-first', 'api-config-second'].map(caller_key =>
       post(`${bindingPath}/apply`, { ...intent, receipt_id, caller_key })));
     expect(results.map(r => r.status).sort()).toEqual([200, 409]);
@@ -148,9 +200,12 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
       expect.objectContaining({ metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' }, state: 'covered' }),
     ]));
     expect(status.blockers).toEqual(expect.arrayContaining(['APPLICATION_PENDING', 'AWAITING_SAMPLE']));
-    for (const table of ['metric_observations', 'metric_attempts']) {
-      const [rows] = await pool.query<any[]>(`SELECT COUNT(*) AS n FROM ${table}`); expect(Number(rows[0].n)).toBe(0);
-    }
+    expect(await read(stoppedBindingPath)).toEqual(stoppedBinding);
+    expect(await read(`${stoppedConfigurationPath}/status`)).toMatchObject({
+      effective_enabled: { policy_enabled: false, enabled: false }, collection: { state: 'disabled' },
+    });
+    expect(new Set(accessedTargets)).toEqual(new Set([1]));
+    await expectNoFormalRows();
   });
   it('reads persisted recent attempts only for the authorized resource, bounded to 20', async () => {
     const storage = new MysqlMetricStorage(pool);
