@@ -339,8 +339,8 @@ export class TemplateBindingService {
 
   private now(): Date { return (this.deps.clock ?? (() => new Date()))(); }
 
-  private inventory(ref: Ref): Promise<Resource | null> {
-    return (this.deps.inventory ?? configurationInventory)(ref);
+  private inventory(ref: Ref, damengVersion: 'handshake' | 'configured' = 'handshake'): Promise<Resource | null> {
+    return this.deps.inventory ? this.deps.inventory(ref) : configurationInventory(ref, undefined, damengVersion);
   }
 
   /** Read authorization uses the accepted resource relation; write needs manage. */
@@ -409,10 +409,11 @@ export class TemplateBindingService {
     connection: Pick<BindingSqlConnection, 'execute'>, ref: Ref, candidate: ResourceBindingCandidate,
     actorId: number, capabilityContext: CapabilityContext = 'binding',
   ): Promise<TrustedContext> {
-    const resource = await this.inventory(ref);
+    const disabled = candidate.overrides.enabled === 'disable';
+    const resource = await this.inventory(ref, disabled ? 'configured' : 'handshake');
     if (!resource) fail('TEMPLATE_BINDING_RESOURCE_NOT_FOUND', 404);
     const isDameng = resource!.attributes['db.engine']?.value === 'dameng';
-    const damengTarget = isDameng ? getDamengTarget(resource!) : undefined;
+    const damengTarget = isDameng && !disabled ? getDamengTarget(resource!) : undefined;
     let group: unknown = null;
     if (candidate.group_id) {
       const [rows] = await connection.execute('SELECT payload FROM metric_policy_groups WHERE id = ?', [candidate.group_id]) as unknown as [RowDataPacket[], unknown];
@@ -426,11 +427,8 @@ export class TemplateBindingService {
     if (targetIdentity === null) fail('TEMPLATE_BINDING_RESOURCE_NOT_FOUND', 404);
     if (damengTarget) rule(targetIdentity === damengTarget.identity && damengTarget.isConnected(), 'TRANSACTION_DEPENDENCY_CHANGED', 409);
 
-    // An explicit pinned save validates the configuration without relying on
-    // capabilities from an older binding or doing a bootstrap probe.
-    if (candidate.template_pins.length > 0 && candidate.overrides.enabled === 'disable') {
-      return { resource: resource!, group, capabilities: [], targetIdentity, at: this.now().toISOString() };
-    }
+    // An explicit disable saves the configured target without depending on a live handshake or capability evidence.
+    if (disabled) return { resource: resource!, group, capabilities: [], targetIdentity, at: this.now().toISOString() };
     const [caps] = await connection.execute('SELECT capabilities, payload FROM metric_policy_bindings WHERE resource_key = ?',
       [refKey(ref)]) as unknown as [RowDataPacket[], unknown];
     // Ordinary active edits use the binding's capabilities. Rollout, enabling

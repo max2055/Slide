@@ -57,7 +57,9 @@ async function readDamengTarget(ref: Ref, row: RowDataPacket): Promise<DamengTar
 }
 
 /** Known resource metadata only; this is not proof of remote permissions or lifecycle. */
-export async function configurationInventory(ref: Ref, executor?: Pool | PoolConnection): Promise<Resource> {
+export async function configurationInventory(
+  ref: Ref, executor?: Pool | PoolConnection, damengVersion: 'handshake' | 'configured' = 'handshake',
+): Promise<Resource> {
   const pool = executor ?? dbConnection.getPool(); rule(pool, 'POLICY_STORE_UNAVAILABLE', 503);
   const inventory = await new MysqlMetricStorage(pool as Pool).inventory(ref.type, String(ref.id));
   const resource: Resource = { type: ref.type, id: String(ref.id), attributes: {...inventory?.attributes} };
@@ -72,7 +74,7 @@ export async function configurationInventory(ref: Ref, executor?: Pool | PoolCon
     delete resource.attributes['db.engine'];delete resource.attributes['db.version'];
     const instance = rows[0];
     add('db.engine', instance?.db_type);
-    if (instance?.db_type === 'dameng') {
+    if (instance?.db_type === 'dameng' && damengVersion === 'handshake') {
       // Both applicability and execution depend on the version verified for
       // this endpoint and credential. Saved metadata can outlive either.
       const target = await readDamengTarget(ref, instance);

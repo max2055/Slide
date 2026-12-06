@@ -14,6 +14,7 @@ import { MigrationRunner } from '../../migrations/runner.js';
 import { registerHttpSecurity } from '../../security/http-security.js';
 import { JobRegistry } from '../../workflows/job-registry.js';
 import { MysqlWorkflowStore, WorkerRuntime } from '../../workflows/worker-runtime.js';
+import { decodeBindingPayload } from '../bindings/persistence-codec.js';
 import { createAssetCollectorAccess } from '../config/access.js';
 import { createConfigurationRegistry } from '../config/registry.js';
 import { MetricFormalization } from '../rollout/formalization.js';
@@ -28,6 +29,7 @@ import { MetricTemplateService } from './service.js';
 const driver = vi.hoisted(() => ({
   versions: new Map<string, string>(),
   reads: [] as string[],
+  statements: [] as string[],
 }));
 vi.mock('dmdb', () => ({
   default: {
@@ -38,6 +40,7 @@ vi.mock('dmdb', () => ({
       return {
         version,
         async execute(sql: string) {
+          driver.statements.push(sql);
           if (sql === 'SELECT 1 FROM DUAL' || sql === 'SET TRANSACTION READ ONLY') return { rows: [[1]] };
           if (sql !== 'SELECT DATEDIFF(SECOND, START_TIME, SYSDATE) FROM V$INSTANCE') throw new Error('Unexpected fixture read');
           driver.reads.push(address);
@@ -158,6 +161,7 @@ describe.skipIf(!port)('MAX-738 Dameng endpoint identity through formal template
     await pool.query('UPDATE database_instances SET db_version = NULL WHERE id = 738');
     await connect(first);
     driver.reads.length = 0;
+    driver.statements.length = 0;
   }, 30_000);
 
   afterEach(() => { afterDecision = undefined; });
@@ -233,6 +237,48 @@ describe.skipIf(!port)('MAX-738 Dameng endpoint identity through formal template
     expect(await call('probe')).toEqual({ status: 422, data: { error: 'TEMPLATE_BINDING_PROBE_FAILED' } });
     await expect(createAssetCollectorAccess(true).resolve({ type: 'instance', id: 738 })).rejects.toThrow('connection_error');
     expect(driver.reads).toEqual([]);
+  });
+
+  it.each([
+    { path: 'remove all pins', keepPin: false, disconnect: false, decision: 'unsupported' },
+    { path: 'save pinned configuration', keepPin: true, disconnect: true, decision: 'disabled' },
+  ])('can $path with a disabled receipt and no target SQL', async ({ keepPin, disconnect, decision }) => {
+    const scenario = keepPin ? 'disable-pinned' : 'disable-unpin';
+    const initialReceipt = `${scenario}-initial`;
+    expect((await call('probe')).status).toBe(200);
+    expect((await call('trial', { receipt_id: initialReceipt })).status).toBe(200);
+    expect(await call('apply', { receipt_id: initialReceipt, caller_key: initialReceipt }))
+      .toMatchObject({ status: 200, data: { revision: 1 } });
+    const beforeEvidence = await savedEvidence();
+    driver.statements.length = 0;
+
+    const disabled = { expected_revision: 1, template_pins: keepPin ? [pin] : [], overrides: { enabled: 'disable' } };
+    expect(await call('preview', disabled)).toMatchObject({
+      status: 200, data: { revision: 1, executable: false, settings: { enabled: false } },
+    });
+    expect(await call('trial', { ...disabled, receipt_id: scenario })).toMatchObject({
+      status: 200, data: { decision, receipt_id: scenario, samples: [], attempts: [] },
+    });
+    expect(driver.statements).toEqual([]);
+    if (disconnect) {
+      await databaseService.removeConnection(738);
+      await pool.execute('UPDATE database_instances SET host = ? WHERE id = 738', ['changed-dameng.max738.invalid']);
+      expect(await call('apply', { ...disabled, receipt_id: scenario, caller_key: `${scenario}-changed-config` }))
+        .toEqual({ status: 422, data: { error: 'TRANSACTION_RECEIPT_MISMATCH' } });
+      await pool.execute('UPDATE database_instances SET host = ? WHERE id = 738', [host]);
+    }
+    expect(await call('apply', { ...disabled, receipt_id: scenario, caller_key: scenario }))
+      .toMatchObject({ status: 200, data: { revision: 2 } });
+
+    const [[row]] = await pool.query<RowDataPacket[]>(
+      'SELECT payload FROM metric_policy_bindings WHERE resource_key = ?', ['instance:738']);
+    expect(decodeBindingPayload(row.payload)).toMatchObject({
+      kind: 'template_pending',
+      binding: { revision: 2, template_pins: disabled.template_pins, overrides: disabled.overrides },
+      pending: { plan: { settings: { enabled: false } } },
+    });
+    expect(driver.statements).toEqual([]);
+    expect(await savedEvidence()).toEqual(beforeEvidence);
   });
 
   it('requires a fresh probe at a new address reporting the same version and rejects the old receipt', async () => {
