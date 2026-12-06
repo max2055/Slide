@@ -2,6 +2,7 @@ import { appendFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 const require = createRequire(new URL('../../apps/db-ops-api/package.json', import.meta.url));
@@ -47,6 +48,18 @@ export async function probe(port, connect, queryTimeout = 10_000) {
   return { ready: !error, elapsedMs: Math.round(performance.now() - started), ...(error ? { error: driverError(error) } : {}) };
 }
 
+export function waitForMysql(targets, connect, onAttempt, retryDelay = () => delay(1_000)) {
+  return Promise.all(targets.map(async ({ port, label }) => {
+    for (let attempt = 1; attempt <= 60; attempt++) {
+      const result = await probe(port, connect);
+      onAttempt({ label, attempt, ...result });
+      if (result.ready) return true;
+      if (attempt < 60) await retryDelay();
+    }
+    return false;
+  }));
+}
+
 function docker(args) {
   const result = spawnSync('docker', args, { encoding: 'utf8', timeout: 10_000, maxBuffer: 128 * 1024 });
   return { code: result.status ?? 1, stdout: (result.stdout ?? '') + (args[0] === 'logs' ? result.stderr ?? '' : '') };
@@ -77,6 +90,22 @@ export async function main(args) {
     const result = await probe(port, mysql.createConnection);
     record(directory, { event: 'readiness', label, attempt: Number(attempt), node: process.version, ...result });
     return result.ready ? 0 : 1;
+  }
+  if (action === 'wait-for-mysql') {
+    if (rest.length < 1 || rest.length > 2) throw new Error('Invalid T12 probe targets');
+    const labels = ['primary', 'operations'];
+    const targets = rest.map((value, i) => {
+      const port = Number(value);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid T12 probe port');
+      return { port, label: labels[i] };
+    });
+    const mysql = require('mysql2/promise');
+    const ready = await waitForMysql(targets, mysql.createConnection, attempt => {
+      record(directory, { event: 'readiness', node: process.version, ...attempt });
+    });
+    if (!ready[0]) console.error('Isolated T12 MySQL unavailable');
+    if (ready[1] === false) console.error('Isolated Operations MySQL9.6 unavailable');
+    return ready.every(Boolean) ? 0 : 1;
   }
   if (action === 'snapshot') return snapshot(rest[0], directory, rest[1]);
   if (action === 'stage') {

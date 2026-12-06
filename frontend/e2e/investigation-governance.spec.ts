@@ -286,7 +286,8 @@ for (const width of [1600, 1024, 390]) {
       await page.keyboard.press('Enter'); await response;
       await expect.poll(() => view(page).evaluate((e: any) => e.facts !== null)).toBe(true);
     }
-    await page.screenshot({ path: `test-results/t06-governance-${width}.png`, fullPage: true });
+    const output = process.env.QUALIFICATION_BROWSER_OUTPUT_DIR ?? 'test-results';
+    await page.screenshot({ path: `${output}/t06-governance-${width}.png`, fullPage: true });
   });
 }
 

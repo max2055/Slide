@@ -14,10 +14,20 @@ staging="$(mktemp -d "${TMPDIR:-/tmp}/slide-release.XXXXXX")"
 temporary_dirs=("$staging")
 trap 'rm -rf "${temporary_dirs[@]}"' EXIT
 
-VITE_SLIDE_BUILD_ID="$commit" pnpm --filter slide-frontend build
+frontend_dist=frontend/dist
+if [[ -n "${RELEASE_PREPARED_FRONTEND:-}" ]]; then
+  frontend_dist="$RELEASE_PREPARED_FRONTEND/dist"
+  if [[ ! -f "$frontend_dist/index.html" || ! -f "$RELEASE_PREPARED_FRONTEND/commit" ||
+        "$(cat "$RELEASE_PREPARED_FRONTEND/commit")" != "$commit" ]]; then
+    echo 'RELEASE_PREPARED_FRONTEND_INVALID: expected a frontend build for this commit.' >&2
+    exit 1
+  fi
+else
+  VITE_SLIDE_BUILD_ID="$commit" pnpm --filter slide-frontend build
+fi
 mkdir -p "$staging/slide/frontend"
 git archive HEAD | tar -xf - -C "$staging/slide"
-cp -R frontend/dist "$staging/slide/frontend/dist"
+cp -R "$frontend_dist" "$staging/slide/frontend/dist"
 pnpm --filter slide-api exec tsx ../../scripts/release/write-release-manifest.ts "$staging/slide/RELEASE.json" "$version" "$commit"
 
 mkdir -p "$output_dir"

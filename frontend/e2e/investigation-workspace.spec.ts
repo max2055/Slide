@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { startInvestigationServer } from './fixtures/investigation-server.ts';
+import type { InvestigationAcceptance } from '../../apps/db-ops-api/src/investigations/store.js';
 
 test.describe.configure({ mode: 'default' });
 let env: Awaited<ReturnType<typeof startInvestigationServer>>;
@@ -38,6 +39,18 @@ async function observed(page: Page) {
 }
 async function openProcess(page: Page) {
   await page.getByRole('tab', { name: /^执行过程/ }).click();
+}
+async function attachJobState(accepted: InvestigationAcceptance) {
+  const [rows] = await env.pool.query(`SELECT w.state AS job_state, w.attempts,
+      ar.state AS run_state, JSON_UNQUOTE(JSON_EXTRACT(ar.result_json, '$.resolution.reasonCode')) AS run_reason,
+      r.cancel_requested_at IS NOT NULL AS cancellation_requested
+    FROM investigation_requests r JOIN workflow_jobs w ON w.id=r.job_id
+    LEFT JOIN agent_runs ar ON ar.idempotency_key=CONCAT('investigation:', r.id) AND ar.session_id=?
+    WHERE r.id=?`, [accepted.sessionId, accepted.requestId]);
+  await test.info().attach('pagination-job-state', {
+    contentType: 'application/json',
+    body: JSON.stringify({ jobId: accepted.jobId, requestId: accepted.requestId, state: rows[0] }),
+  });
 }
 async function create(page: Page, title: string) {
   await page.getByRole('button', { name: '+ 新建调查' }).click();
@@ -501,7 +514,8 @@ test('Profiles settings consumes readonly facts, responds to live SQL rejection 
     for (const width of [1440, 1366, 1920]) {
       await page.setViewportSize({ width, height: 950 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await page.screenshot({ path: `test-results/t06-profiles-${width}.png`, fullPage: true });
+      const output = process.env.QUALIFICATION_BROWSER_OUTPUT_DIR ?? 'test-results';
+      await page.screenshot({ path: `${output}/t06-profiles-${width}.png`, fullPage: true });
     }
     await env.pool.query("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=101 AND p.code='ai:view'");
     const denied = page.waitForResponse(r => r.url().endsWith('/api/investigation-profiles'));
@@ -636,15 +650,27 @@ test('history over 200 canonical facts loads older pages and survives reload', a
   await verifyHistory();
   await page.reload(); await openProcess(page);
   await verifyHistory();
+  if (process.env.SLIDE_CI_FIXTURE_FAST === '1') await observed(page);
 
   // A result scopes the same retained history to its Run after pagination.
-  await env.bridge.admit(env.owner, { investigationId: id, expectedVersion: created.investigation.version,
-    message: '读取合成指标', idempotencyKey: crypto.randomUUID() });
-  // Wait for the real worker to persist the Run before reading the result-scoped history.
-  await expect.poll(async () => {
-    const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [id]);
-    return Number(rows[0].n);
-  }, { timeout: 15_000 }).toBe(1);
+  // The fixture's 50 ms replay locks the same Session as the executor.
+  // All live history checks above have finished before arranging the result.
+  await env.runFixtureJob(() => env.bridge.admit(env.owner, { investigationId: id, expectedVersion: created.investigation.version,
+    message: '读取合成指标', idempotencyKey: crypto.randomUUID() }), {
+    quietWatch: true,
+    observe: async accepted => {
+      try {
+        // Wait for the real worker to persist the Run before reading the result-scoped history.
+        await expect.poll(async () => {
+          const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [id]);
+          return Number(rows[0].n);
+        }, { timeout: 15_000 }).toBe(1);
+      } catch (error) {
+        await attachJobState(accepted).catch(attachmentError => console.error('Unable to capture pagination job state', attachmentError));
+        throw error;
+      }
+    },
+  });
   await page.reload(); await openProcess(page);
   await expect(timeline).toContainText('读取合成指标');
   await expect(olderMessages).toBeVisible();
@@ -742,15 +768,19 @@ test('expired evidence retains tombstone/hash, raw HTTP 410 and unverified resul
 
 test('more than 20 durable result versions page, remain after snapshot, and reconnect', async ({ page }) => {
   test.setTimeout(120_000);
-  const created = await env.bridge.create(env.owner, { title: '成果版本分页', goal: '只读多版本', profileId: 'ops', profileVersion: 1,
-    resources: [{ type: 'instance', id: 101, role: 'primary' }], context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } },
-    idempotencyKey: crypto.randomUUID() }, { message: '合成版本 1', idempotencyKey: crypto.randomUUID() });
-  const id = created.investigation.id;
+  const first = await env.runFixtureJob(async () => {
+    const created = await env.bridge.create(env.owner, { title: '成果版本分页', goal: '只读多版本', profileId: 'ops', profileVersion: 1,
+      resources: [{ type: 'instance', id: 101, role: 'primary' }], context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } },
+      idempotencyKey: crypto.randomUUID() }, { message: '合成版本 1', idempotencyKey: crypto.randomUUID() });
+    if (!created.acceptance) throw new Error('Version 1 fixture request was not accepted');
+    return created.acceptance;
+  });
+  const id = first.investigationId;
   for (let version = 1; version <= 22; version++) {
     await expect.poll(async () => { const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [id]); return Number(rows[0].n); }).toBe(version);
     if (version < 22) {
       const [rows] = await env.pool.query('SELECT version FROM investigations WHERE id=?', [id]);
-      await env.bridge.admit(env.owner, { investigationId: id, expectedVersion: Number(rows[0].version), message: `合成版本 ${version + 1}`, idempotencyKey: crypto.randomUUID() });
+      await env.runFixtureJob(() => env.bridge.admit(env.owner, { investigationId: id, expectedVersion: Number(rows[0].version), message: `合成版本 ${version + 1}`, idempotencyKey: crypto.randomUUID() }));
     }
   }
   await login(page); await page.setViewportSize({ width: 1600, height: 950 });

@@ -76,6 +76,31 @@ test('known-value CLI reports inherited matches and fails without exposing value
   assert.ok(!result.stdout.includes(value) && !result.stderr.includes(value));
 });
 
+test('batch reads keep commit paths, binary classification, and finding multiplicity', t => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'slide-batch-scan-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git('init', '-q');
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  const filename = 'line\nbreak.md';
+  writeFileSync(path.join(cwd, filename), `${api}\n`);
+  writeFileSync(path.join(cwd, 'image.bin'), Buffer.from([0, 10, 255]));
+  git('add', '.');
+  git('commit', '-qm', 'baseline');
+  writeFileSync(path.join(cwd, filename), `${api}\n${api}\n`);
+  writeFileSync(path.join(cwd, 'copied.md'), `${api}\n`);
+  git('add', '.');
+  git('commit', '-qm', 'candidate');
+  const options = { cwd, base: 'HEAD^', head: 'HEAD', knownValues: [api] };
+  const report = scanRepository(options);
+  assert.deepEqual(report, scanRepository({ ...options, batch: false }));
+  assert.deepEqual(report.binaryPaths, ['image.bin']);
+  assert.deepEqual(report.findings.filter(finding => finding.rule === 'api-key').map(({ path, line }) => [path, line]), [
+    ['copied.md', 1], [filename, 2],
+  ]);
+});
+
 test('invalid refs fail closed and never print source or native errors', () => {
   const result = spawnSync(process.execPath, ['scripts/ci/check-secrets.mjs', '--base', 'missing-ref'], { encoding: 'utf8' });
   assert.equal(result.status, 2);

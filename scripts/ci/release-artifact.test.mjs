@@ -50,7 +50,7 @@ esac`);
     output,
     tmp,
     stub,
-    build(bytes) {
+    build(bytes, env = {}) {
       return spawnSync('bash', [join(scripts, 'build-artifact.sh')], {
         cwd: root,
         encoding: 'utf8',
@@ -62,6 +62,7 @@ esac`);
           RELEASE_VERSION: 'boundary-test',
           RELEASE_TEST_BYTES: String(bytes),
           RELEASE_TEST_NODE: process.execPath,
+          ...env,
         },
       });
     },
@@ -99,6 +100,28 @@ test('release rejects an archive one byte over the limit and leaves no output', 
   assert.match(result.stderr, /RELEASE_ARTIFACT_TOO_LARGE.*300000001.*300000000/);
   assert.deepEqual(readdirSync(output), []);
   assert.deepEqual(readdirSync(tmp), []);
+});
+
+test('release reuses only a complete frontend prepared for the current commit', t => {
+  const { build, output, stub } = fixture(t);
+  const prepared = join(output, '..', 'prepared frontend');
+  mkdirSync(join(prepared, 'dist'), { recursive: true });
+  writeFileSync(join(prepared, 'dist', 'index.html'), 'test frontend');
+  writeFileSync(join(prepared, 'commit'), `${'1'.repeat(40)}\n`);
+  const env = { RELEASE_PREPARED_FRONTEND: prepared };
+  const mismatched = build(1024, env);
+  assert.notEqual(mismatched.status, 0);
+  assert.match(mismatched.stderr, /RELEASE_PREPARED_FRONTEND_INVALID/);
+  assert.deepEqual(readdirSync(output), []);
+  writeFileSync(join(prepared, 'commit'), `${'0'.repeat(40)}\n`);
+  stub('pnpm', `case "$2" in
+  slide-frontend) exit 63 ;;
+  slide-api) printf '{}\\n' > "$6" ;;
+  *) exit 99 ;;
+esac`);
+  const reused = build(1024, env);
+  assert.equal(reused.status, 0, reused.stderr);
+  assert.deepEqual(readdirSync(output).sort(), [archiveName, checksumName]);
 });
 
 test('release preserves the previous archive and checksum on oversize or checksum failure', t => {

@@ -3,7 +3,15 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 mode="${1:---full}"
-case "$mode" in --full|--integration|--api|--rollout) ;; *) echo 'Use --full, --integration, --api or --rollout' >&2; exit 64 ;; esac
+case "$mode" in --full|--integration|--api|--api-worker|--rollout) ;; *) echo 'Use --full, --integration, --api or --rollout' >&2; exit 64 ;; esac
+if [[ "$mode" == --api-worker ]]; then
+  shift
+  if [[ ! "${T12_API_MYSQL96:-}" =~ ^[01]$ || ( "$#" == 0 && -z "${T12_API_RECOVERY_PATTERN:-}" ) ]]; then
+    echo 'API worker requires an explicit resource assignment and at least one file or recovery case' >&2
+    exit 64
+  fi
+  unset OPERATIONS_TEST_MYSQL_PORT OPERATIONS_TEST_MYSQL_PASSWORD OPERATIONS_TEST_MYSQL_CONTAINER
+fi
 if [[ -n "${T12_API_SHARD:-}" && "$mode" != --api ]]; then
   echo 'T12_API_SHARD is only valid with --api' >&2
   exit 64
@@ -48,22 +56,36 @@ trap 'exit 143' TERM
 # The existing representative package is qualified on MySQL8.4. Operations'
 # reviewed formal mysql-basic source requires real 9.6. Keep both real gates;
 # do not fake versions or widen an unreviewed package's applicability. The
-# dedicated execution-recovery shard runs no Operations suite, so it skips the
-# second server (and its image pull) entirely.
+# dedicated execution-recovery shard and workers without Operations tests
+# need only the first server.
 needs_operations=0
-if [[ "$mode" == --full || "$mode" == --api ]]; then
+if [[ "$mode" == --api-worker ]]; then
+  needs_operations="$T12_API_MYSQL96"
+elif [[ "$mode" == --full || "$mode" == --api ]]; then
   [[ "${T12_API_SHARD:-}" == exec ]] || needs_operations=1
+fi
+mysql_storage=(--memory=768m)
+if [[ "$mode" == --api-worker && "${SLIDE_CI_FIXTURE_FAST:-}" == 1 ]]; then
+  # API workers own these servers and discard their data during cleanup.
+  # Keep InnoDB, binlogging and commit settings identical while speeding up DDL
+  # and fsync on the disposable data directory. Application restarts still use
+  # the same live MySQL server and exercise the persisted rows.
+  mysql_storage=(--memory=1024m --tmpfs /var/lib/mysql:rw,size=640m)
 fi
 # Start both disposable servers before waiting so their image pulls and
 # initialization overlap instead of adding two sequential startup costs.
 # Keep exited containers until the trap has captured their state and logs.
 # The same trap removes only these task-owned names, including successful runs.
+mysql_run=(docker run --detach)
+if [[ "$mode" == --api-worker && "${SLIDE_CI_API_SCHEDULE_FAST:-}" == 1 && "${T12_API_IMAGES_PREFETCHED:-}" == 1 ]]; then
+  mysql_run+=(--pull=never)
+fi
 primary_requested=1
-docker run --detach --name "$container" --memory=768m --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:8.4 --innodb-buffer-pool-size=67108864 --table-open-cache=128 --table-definition-cache=512 --mysqlx=0 >/dev/null &
+"${mysql_run[@]}" --name "$container" "${mysql_storage[@]}" --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:8.4 --innodb-buffer-pool-size=67108864 --table-open-cache=128 --table-definition-cache=512 --mysqlx=0 >/dev/null &
 primary_start=$!
 if [[ "$needs_operations" == 1 ]]; then
   operations_requested=1
-  docker run --detach --name "$operations_container" --memory=768m --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:9.6 --innodb-buffer-pool-size=67108864 --table-open-cache=128 --table-definition-cache=512 --mysqlx=0 >/dev/null &
+  "${mysql_run[@]}" --name "$operations_container" "${mysql_storage[@]}" --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:9.6 --innodb-buffer-pool-size=67108864 --table-open-cache=128 --table-definition-cache=512 --mysqlx=0 >/dev/null &
   operations_start=$!
 fi
 primary_code=0; wait "$primary_start" || primary_code=$?
@@ -75,20 +97,29 @@ if [[ "$needs_operations" == 1 ]]; then
 fi
 if [[ "$primary_code" != 0 || "$operations_code" != 0 ]]; then exit 1; fi
 port="$(docker port "$container" 3306/tcp | awk -F: 'NR==1 {print $NF}')"
-ready=0
-for attempt in $(seq 1 60); do
-  if pnpm --filter slide-api exec node "$startup" probe "$T12_OUTPUT_DIR" "$port" primary "$attempt"; then ready=1; break; fi
-  sleep 1
-done
-if [[ "$ready" != 1 ]]; then echo 'Isolated T12 MySQL unavailable' >&2; exit 1; fi
 if [[ "$needs_operations" == 1 ]]; then
   operations_port="$(docker port "$operations_container" 3306/tcp | awk -F: 'NR==1 {print $NF}')"
-  operations_ready=0
-  for attempt in $(seq 1 60); do
-    if pnpm --filter slide-api exec node "$startup" probe "$T12_OUTPUT_DIR" "$operations_port" operations "$attempt"; then operations_ready=1; break; fi
-    sleep 1
-  done
-  if [[ "$operations_ready" != 1 ]]; then echo 'Isolated Operations MySQL9.6 unavailable' >&2; exit 1; fi
+fi
+if [[ "$mode" == --api-worker ]]; then
+  probe_ports=("$port")
+  if [[ "$needs_operations" == 1 ]]; then probe_ports+=("$operations_port"); fi
+  node "$startup" wait-for-mysql "$T12_OUTPUT_DIR" "${probe_ports[@]}"
+else
+  wait_for_mysql() {
+    local target_port="$1" label="$2" attempt
+    for attempt in $(seq 1 60); do
+      if pnpm --filter slide-api exec node "$startup" probe "$T12_OUTPUT_DIR" "$target_port" "$label" "$attempt"; then return 0; fi
+      sleep 1
+    done
+    return 1
+  }
+  if ! wait_for_mysql "$port" primary; then echo 'Isolated T12 MySQL unavailable' >&2; exit 1; fi
+  if [[ "$needs_operations" == 1 ]] && ! wait_for_mysql "$operations_port" operations; then
+    echo 'Isolated Operations MySQL9.6 unavailable' >&2
+    exit 1
+  fi
+fi
+if [[ "$needs_operations" == 1 ]]; then
   export OPERATIONS_TEST_MYSQL_PORT="$operations_port" OPERATIONS_TEST_MYSQL_PASSWORD=''
   export OPERATIONS_TEST_MYSQL_CONTAINER="$operations_container"
 fi
@@ -103,7 +134,7 @@ export BUDGET_TEST_MYSQL_PORT="$port" BUDGET_TEST_MYSQL_PASSWORD=''
 export TRIGGER_TEST_MYSQL_PORT="$port" TRIGGER_TEST_MYSQL_PASSWORD=''
 export T08_TEST_MYSQL_PORT="$port" T08_TEST_MYSQL_PASSWORD=''
 export T11_TEST_MYSQL_PORT="$port" T11_TEST_MYSQL_PASSWORD=''
-if [[ "$mode" == --full || "$mode" == --api ]]; then
+if [[ "$mode" == --full || "$mode" == --api || "$mode" == --api-worker ]]; then
   # The full API candidate enables all existing MySQL gates on this exclusive
   # server. Suites requiring other resources still need their own fixtures.
   export MAX684_ACCEPTANCE=1 MAX684_MYSQL_HOST="$DB_HOST" MAX684_MYSQL_PORT="$DB_PORT"
@@ -120,6 +151,24 @@ run_gate() {
   if [[ "$code" != 0 ]]; then tail -60 "$T12_OUTPUT_DIR/$name.log"; return "$code"; fi
   tail -8 "$T12_OUTPUT_DIR/$name.log"
 }
+if [[ "$mode" == --api-worker ]]; then
+  if [[ -n "${T12_API_CHROMIUM_STATUS:-}" ]]; then
+    while [[ ! -s "$T12_API_CHROMIUM_STATUS" ]]; do sleep 1; done
+    if [[ "$(cat "$T12_API_CHROMIUM_STATUS")" != ready ]]; then
+      echo 'Chromium installation failed for API worker' >&2
+      exit 1
+    fi
+  fi
+  api_args=(--maxWorkers=1 --reporter=default --reporter=json)
+  if [[ "$#" != 0 ]]; then
+    run_gate api pnpm --filter slide-api test "${api_args[@]}" --outputFile="$T12_OUTPUT_DIR/api.json" "$@"
+  fi
+  if [[ -n "${T12_API_RECOVERY_PATTERN:-}" ]]; then
+    run_gate recovery pnpm --filter slide-api test "${api_args[@]}" --outputFile="$T12_OUTPUT_DIR/recovery.json" \
+      --testNamePattern "$T12_API_RECOVERY_PATTERN" "$root/apps/db-ops-api/src/investigations/execution-recovery.mysql.test.ts"
+  fi
+  exit 0
+fi
 if [[ "$mode" == --api ]]; then
   # CI splits this suite into eight parallel shards, each against its own
   # isolated MySQL pair, plus one dedicated shard for the largest test file.

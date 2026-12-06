@@ -17,6 +17,7 @@ cd "$root"
 api_port="${QUALIFICATION_API_PORT:-3003}"
 ws_port="${QUALIFICATION_WS_PORT:-28890}"
 frontend_port="${QUALIFICATION_FRONTEND_PORT:-5175}"
+database_name="${QUALIFICATION_MANAGED_DB_NAME:-db_ops_ai_qualification}"
 
 qualification_encryption_key='qualification-e2e-key-32-bytes!!'
 # REST and WebSocket auth must share an explicit key, including on clean CI hosts.
@@ -334,19 +335,19 @@ if [[ "${SERVE_E2E_FUNCTION_PROBE:-}" == "node-gap" ]]; then
   gap_probe node-gap 3 "$SERVE_E2E_NODE" --input-type=module -e 'import { spawn } from "node:child_process"; import { writeFileSync } from "node:fs"; const child = spawn("/bin/sleep", ["60"], { stdio: "ignore" }); writeFileSync(process.env.SERVE_E2E_DIR + "/child", String(child.pid)); child.unref(); process.exit(3);'
 fi
 
-QUALIFICATION_DB_NAME=db_ops_ai_qualification \
+QUALIFICATION_DB_NAME="$database_name" \
   pnpm --filter slide-api exec node ../../scripts/qualification/reset-e2e-db.mjs
 
-DB_NAME=db_ops_ai_qualification \
+DB_NAME="$database_name" \
   pnpm --filter slide-api exec tsx init-db.ts
 
-QUALIFICATION_DB_NAME=db_ops_ai_qualification \
+QUALIFICATION_DB_NAME="$database_name" \
 QUALIFICATION_ADMIN_PASSWORD="${QUALIFICATION_ADMIN_PASSWORD:?QUALIFICATION_ADMIN_PASSWORD is required}" \
 ENCRYPTION_KEY="$qualification_encryption_key" \
   pnpm --filter slide-api exec node ../../scripts/qualification/bootstrap-admin.mjs
 
 if [[ -n "${QUALIFICATION_DEEPSEEK_API_KEY:-}" ]]; then
-  DB_NAME=db_ops_ai_qualification ENCRYPTION_KEY="$qualification_encryption_key" \
+  DB_NAME="$database_name" ENCRYPTION_KEY="$qualification_encryption_key" \
     pnpm --filter slide-api exec tsx ../../scripts/qualification/configure-deepseek.ts
 fi
 
@@ -356,11 +357,11 @@ if [[ "${QUALIFICATION_CANCELLATION_E2E:-0}" == "1" ]]; then
   start_service node scripts/qualification/cancellable-openai-server.mjs
   llm_pid="$service_pid"
   record_service_tree
-  DB_NAME=db_ops_ai_qualification ENCRYPTION_KEY="$qualification_encryption_key" \
+  DB_NAME="$database_name" ENCRYPTION_KEY="$qualification_encryption_key" \
     pnpm --filter slide-api exec tsx ../../scripts/qualification/configure-cancellable-provider.ts
 fi
 
-PORT="$api_port" AGENT_WS_PORT="$ws_port" DB_NAME=db_ops_ai_qualification \
+PORT="$api_port" AGENT_WS_PORT="$ws_port" DB_NAME="$database_name" \
 JWT_SECRET_KEY="$qualification_jwt_secret" \
 ENCRYPTION_KEY="$qualification_encryption_key" \
   start_service bash -c 'cd apps/db-ops-api && exec node --import tsx server.ts'
