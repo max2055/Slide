@@ -34,7 +34,8 @@ scheduled runs and manual runs also select the full candidate.
   the full Vitest inventory and historical file timings. Execution recovery
   cases are assigned to independent groups. Each worker verifies its result
   file against its assigned inventory, and starts MySQL 9.6 or Chromium when
-  its assigned tests use them.
+  its assigned tests use them. The default schedule pulls each required MySQL
+  image once per runner and overlaps the 8.4 pull with dependency installation.
 - `investigation-workspace-qualification` owns the Investigation browser
   configuration, including both feedback specs. That suite runs four Playwright
   shards and the `browser` audit runs six, each on two runners. The streaming audit
@@ -79,24 +80,17 @@ gate. Use the Actions run SHA and job timestamps when comparing results.
 To measure the API and Workspace fixture changes and updated Audit weights on
 standard GitHub runners, dispatch the same commit with `baseline=false` and
 `fixture_baseline=true` for the previous configuration. Dispatch it again with
-`fixture_baseline=false` after the first run finishes. Use an empty
-`extra_runner_prefix` for both runs. Audit still assigns entire spec files and
-verifies the selected test IDs from its Playwright reports.
+`fixture_baseline=false` after the first run finishes. Audit assigns entire spec
+files and verifies the selected test IDs from its Playwright reports.
 
-To compare API scheduling, initialization and worker assignments, keep
+To compare API scheduling and image preparation, keep
 `baseline=false` and `fixture_baseline=false` in both runs and switch only
-`api_schedule_baseline` from `true` to `false`. Keep `extra_runner_prefix` empty
-and wait for the first run to finish. When the full plan selects rootless
-qualification, the optimized schedule holds the six browser qualification jobs
-until it settles. Workspace, Audit and the other first-wave checks can run
-alongside the API jobs. Both modes run the same browser qualification steps and
-validate the result of the selected job in both release checks.
-
-The `codex/ci-full-latency` benchmark branch also accepts a one-use
-`extra_runner_prefix` for a manually dispatched optimized candidate. The
-frontend and security jobs request the matching suffix labels. Register the
-isolated runners for that run and commit. The full candidate and final gate
-collect the results from those jobs alongside the GitHub-hosted jobs.
+`api_schedule_baseline` from `true` to `false`. Wait for the first run to finish.
+Both modes use the same API worker assignments and standard hosted runners.
+When the full plan selects rootless qualification, the optimized schedule holds
+the six browser qualification jobs until it settles. Workspace, Audit and the
+other first-wave checks can run alongside the API jobs. Both modes run the same
+browser qualification steps and validate the selected job in both release checks.
 
 ## Failure propagation
 

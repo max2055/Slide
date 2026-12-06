@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { buildApiPlan, executionRecovery, testNamePattern, verification, verifyWorkerReport } from './api-matrix-plan.mjs';
+import { buildApiPlan, executionRecovery, testNamePattern, verifyWorkerReport } from './api-matrix-plan.mjs';
 import { startApiSetup } from './api-matrix-setup.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -69,13 +69,8 @@ async function installChromium(statusFile) {
 async function runWorker(worker, output, browserStatus, setup) {
   await setup?.imagesForWorker(worker);
   const directory = resolve(output, `worker-${worker.id}`);
-  const selectors = worker.files.flatMap(file => {
-    const absolute = resolve(apiRoot, file);
-    return file === verification && worker.verification ?
-      worker.verification.lines.map(line => `${absolute}:${line}`) : [absolute];
-  });
-  console.log(`API worker ${worker.id}: ${worker.files.length} files, ${worker.recoveryTests?.length ?? 0} recovery cases, ${worker.verification?.cases.length ?? 0} partitioned action verification cases, MySQL 9.6=${worker.mysql96}, Chromium=${worker.chromium}`);
-  await run('bash', [wrapper, '--api-worker', ...selectors], {
+  console.log(`API worker ${worker.id}: ${worker.files.length} files, ${worker.recoveryTests?.length ?? 0} recovery cases, MySQL 9.6=${worker.mysql96}, Chromium=${worker.chromium}`);
+  await run('bash', [wrapper, '--api-worker', ...worker.files.map(file => resolve(apiRoot, file))], {
     T12_OUTPUT_DIR: directory,
     T12_API_MYSQL96: worker.mysql96 ? '1' : '0',
     T12_API_CHROMIUM_STATUS: worker.chromium ? browserStatus : '',
@@ -83,7 +78,7 @@ async function runWorker(worker, output, browserStatus, setup) {
     T12_API_IMAGES_PREFETCHED: setup ? '1' : '0',
   });
   if (worker.files.length) {
-    verifyWorkerReport(apiRoot, readJson(resolve(directory, 'api.json')), worker.files, worker.verification?.cases, verification);
+    verifyWorkerReport(apiRoot, readJson(resolve(directory, 'api.json')), worker.files);
   }
   if (worker.recoveryTests) verifyWorkerReport(apiRoot, readJson(resolve(directory, 'recovery.json')), [executionRecovery], worker.recoveryTests);
 }
@@ -99,34 +94,16 @@ async function main() {
   mkdirSync(base, { recursive: true });
   const output = mkdtempSync(resolve(base, `leg-${leg}-`));
   const filesPath = resolve(output, 'file-inventory.json');
+  const recoveryPath = resolve(output, 'recovery-inventory.json');
   const vitest = ['--filter', 'slide-api', 'exec', 'vitest', 'list'];
-  const hostedSchedule = process.env.SLIDE_CI_API_SCHEDULE_FAST === '1';
-  const casesPath = resolve(output, hostedSchedule ? 'case-inventory.json' : 'recovery-inventory.json');
-  const recoveryFile = resolve(apiRoot, executionRecovery);
-  const verificationFile = resolve(apiRoot, verification);
-  const caseInventories = new Map([[recoveryFile, []]]);
-  const caseEnv = { AGENT_RUN_TEST_MYSQL_PORT: '1', T04_BROWSER_TEST: '1' };
-  if (hostedSchedule) {
-    caseInventories.set(verificationFile, []);
-    caseEnv.OPERATIONS_TEST_MYSQL_PORT = '1';
-  }
-  const caseOptions = hostedSchedule ? ['--includeTaskLocation'] : [];
-  const setup = hostedSchedule ? startApiSetup(run, output) : null;
+  const setup = process.env.SLIDE_CI_API_SCHEDULE_FAST === '1' ? startApiSetup(run, output) : null;
   try {
     await setup?.dependencies();
     await Promise.all([
       run('pnpm', [...vitest, '--filesOnly', '--json', filesPath]),
-      run('pnpm', [...vitest, ...caseInventories.keys(), ...caseOptions, '--json', casesPath], caseEnv),
+      run('pnpm', [...vitest, resolve(apiRoot, executionRecovery), '--json', recoveryPath], { AGENT_RUN_TEST_MYSQL_PORT: '1', T04_BROWSER_TEST: '1' }),
     ]);
-    for (const entry of readJson(casesPath)) {
-      const inventory = caseInventories.get(resolve(apiRoot, entry.file));
-      if (!inventory) throw new Error('Unexpected file in API case discovery');
-      inventory.push(entry);
-    }
-    const legs = buildApiPlan(apiRoot, readJson(filesPath), caseInventories.get(recoveryFile), legCount, workersPerLeg, {
-      hostedSchedule,
-      verificationInventory: caseInventories.get(verificationFile),
-    });
+    const legs = buildApiPlan(apiRoot, readJson(filesPath), readJson(recoveryPath), legCount, workersPerLeg);
     const workers = legs[leg - 1];
     writeFileSync(resolve(output, 'selection.json'), `${JSON.stringify({ leg, legCount, workers }, null, 2)}\n`);
     const browserStatus = resolve(output, 'chromium-status');
