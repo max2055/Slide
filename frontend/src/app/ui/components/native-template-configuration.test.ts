@@ -32,7 +32,7 @@ const catalog = (next: string | null = null) => ({ next_cursor: next, templates:
 const detail = (templateId = 'tpl-mysql', version = 2) => ({ template_id: templateId, version, status: 'published',
   content_hash: hash('b'), items: [{ item_id: 'uptime', version: 1, display_name: 'Uptime',
     canonical_metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' }, unit: 's', dimensions: {},
-    collector_ref: { package_release: 'mysql-basic@2.0.0#sha256:' + 'c'.repeat(64), implementation_id: 'builtin:mysql.status.v2' } }],
+    collector_ref: { package_release: 'mysql-basic@1.0.0#sha256:' + 'c'.repeat(64), implementation_id: 'builtin:mysql.status.v1' } }],
   parameters: { schema: { timeout: { type: 'number', min: 1, max: 30 } }, defaults: { timeout: 5 } },
   source_chain: {}, published_at: '2026-10-29T12:00:00.000Z' });
 const preview = () => ({ template: true, resource: { type: 'instance', id: 1 }, revision: 5, resolution_identity: hash('a'),
@@ -40,13 +40,13 @@ const preview = () => ({ template: true, resource: { type: 'instance', id: 1 }, 
     max_counter_gap_ms: 300000, max_rows: 100, max_concurrency: 1, max_series_per_resource: 100 },
   parameters: [{ pin: { template_id: 'tpl-mysql', version: 2, content_hash: hash('b') },
     parameters: [{ name: 'timeout', type: 'number', default: 5, override: null, effective: 5, source: 'default' }] }],
-  releases: [{ release: { id: 'mysql-basic', version: '2.0.0', digest: hash('c') }, release_ref: 'mysql-basic@2.0.0#' + hash('c'),
+  releases: [{ release: { id: 'mysql-basic', version: '1.0.0', digest: hash('c') }, release_ref: 'mysql-basic@1.0.0#' + hash('c'),
     interval_ms: 60000, timeout_ms: 5000, collector_ids: ['mysql-status'], metric_keys: ['db.uptime_seconds@1.0.0'],
-    requests_per_hour_estimate: 60, applicability: [{ attribute: 'db.version', value: '9.6', supported_values: ['9.6'], status: 'supported' }] }],
+    requests_per_hour_estimate: 60, applicability: [{ attribute: 'db.version', value: '8.4', supported_values: ['5.7', '8.0', '8.4'], status: 'supported' }] }],
   items: [{ template_id: 'tpl-mysql', item_id: 'uptime', item_version: 1,
     canonical_metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' }, unit: 's', dimensions: {},
-    release: { id: 'mysql-basic', version: '2.0.0', digest: hash('c') }, release_ref: 'mysql-basic@2.0.0#' + hash('c'),
-    collector_id: 'mysql-status', implementation_id: 'builtin:mysql.status.v2', enabled: true, decision: 'collect', capability: 'supported' }],
+    release: { id: 'mysql-basic', version: '1.0.0', digest: hash('c') }, release_ref: 'mysql-basic@1.0.0#' + hash('c'),
+    collector_id: 'mysql-status', implementation_id: 'builtin:mysql.status.v1', enabled: true, decision: 'collect', capability: 'supported' }],
   excluded: [], budget: { estimated_series_upper_bound: 1, max_series_per_resource: 100, requests_per_hour_estimate: 60 },
   plan: {} });
 const trial = () => ({ trial: true, persisted: false, decision: 'attempted', receipt_id: 'trial-1', expires_at: '2026-10-29T12:10:00.000Z',
@@ -56,7 +56,7 @@ const trial = () => ({ trial: true, persisted: false, decision: 'attempted', rec
     value: 78602, unit: 's', observed_at: '2026-10-29T12:00:01.000Z', quality: { status: 'good' },
     read: { collector_id: 'mysql-status', attempt_ids: ['a'], status: 'succeeded' }, transform: { version: '2' },
     unit_check: { input_unit: 's', output_unit: 's' } }], attempts: [{ collector_id: 'mysql-status', status: 'succeeded' }],
-  releases: [{ release_ref: 'mysql-basic@2.0.0#' + hash('c'), decision: 'attempted' }] });
+  releases: [{ release_ref: 'mysql-basic@1.0.0#' + hash('c'), decision: 'attempted' }] });
 
 const routes = (overrides: Record<string, (url: string, init?: RequestInit) => unknown> = {}) => async (url: string, init?: RequestInit) => {
   const method = init?.method ?? 'GET';

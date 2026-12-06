@@ -22,9 +22,8 @@ import { admin } from '../policy/test-support.js';
  * MAX-238 formal-trial-history package. The disposable schema (METRICS_TEST_MYSQL_PORT) is
  * published through the existing PolicyService.changeBinding for two real targets (instance 1
  * mysql3306 and server 3 192.168.49.130:22), then each resource runs the existing
- * MetricConfigurationService.trial (trialCurrent) through createAssetCollectorAccess(), the same
- * service construction as unified.real.test.ts without preserveDiscovery. No worker runs, nothing
- * is activated, and no collection is scheduled. The test proves, with existing fields:
+ * MetricConfigurationService.trial (trialCurrent) through createAssetCollectorAccess() with
+ * discovery preservation disabled. The test checks the results of the read-only trial:
  *
  *   1. each trial is a truly finished read: persisted=false and samples+attempts is not empty;
  *   2. the disposable schema holds zero stage='normalized' observations and zero

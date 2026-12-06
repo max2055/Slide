@@ -13,37 +13,50 @@ import {SourceSnapshotCapture} from './source-shadow.js';
 import {MetricFormalization} from './formalization.js';
 import {MetricConsumerService} from '../consumers/service.js';
 import {MysqlFormalMetricStore} from './formal-store.js';
-import {admin} from '../policy/test-support.js';
-import {MYSQL_STATUS_SQL} from '../packages/adapters.js';
+import {admin,pin} from '../policy/test-support.js';
+import {MysqlCounterDiscovery,mysqlCounterTransport} from '../config/mysql-counter.js';
 import {sealRelease} from '../packages/model.js';
 import {execFileSync} from 'node:child_process';
 import {writeFileSync} from 'node:fs';
 import {evaluateMetric} from '../consumers/evaluation.js';
 
 const port=Number(process.env.METRICS_TEST_MYSQL_PORT);
+const uptimeOnly={'mysql.queries.total@1.0.0':'disable','mysql.queries.per_second@1.0.0':'disable'} as const;
 describe.skipIf(!port)('real MySQL measurement → source acceptance → formal API',()=>{
   const database=`max189_formal_${process.pid}`,ref={type:'instance' as const,id:1},registry=createConfigurationRegistry();
   let root:Pool,pool:Pool,policy:PolicyService,store:MysqlScheduleStore,scheduler:MetricScheduler,worker:WorkerRuntime,jobs:JobRegistry;
-  let now:number,reads:number;
+  let transport:ReturnType<typeof mysqlCounterTransport>;
+  let now:number,reads:number,version:string,createdSchema=false;
   const inventory=()=>({type:'instance' as const,id:'1',attributes:{
     'db.engine':{value:'mysql',observed_at:new Date(now).toISOString(),source:'actual_driver'},
-    'db.version':{value:'9.6.0',observed_at:new Date(now).toISOString(),source:'fixture_applicability'},
+    'db.version':{value:version,observed_at:new Date(now).toISOString(),source:'actual_driver'},
   }});
   beforeAll(async()=>{
     root=mysql.createPool({host:'127.0.0.1',port,user:'root',password:'',timezone:'Z'});
-    await root.query(`CREATE DATABASE ${database}`);pool=mysql.createPool({host:'127.0.0.1',port,user:'root',password:'',database,timezone:'Z',connectionLimit:16});
+    const [[server]]=await root.query<mysql.RowDataPacket[]>('SELECT VERSION() AS version');
+    version=server.version;expect(version).toMatch(/^8\.4\./);
+    await root.query(`CREATE DATABASE ${database}`);createdSchema=true;
+    pool=mysql.createPool({host:'127.0.0.1',port,user:'root',password:'',database,timezone:'Z',connectionLimit:16});
     await new MigrationRunner(pool as unknown as MigrationPool).run();
   },120000);
-  afterAll(async()=>{await pool?.end();if(root){await root.query(`DROP DATABASE ${database}`);await root.end();}});
+  afterAll(async()=>{
+    await pool?.end();
+    if(root){try{if(createdSchema)await root.query(`DROP DATABASE ${database}`);}finally{await root.end();}}
+  });
   beforeEach(async()=>{
     for(const table of ['metric_source_checks','metric_source_acceptance','metric_rollout_events','metric_rollout_resources','metric_rollout','metric_publications','metric_schedule','metric_schedule_events','metric_policy_bindings','metric_policy_audit','metric_observations','metric_attempts','workflow_jobs','database_instances']) await pool.query(`DELETE FROM ${table}`);
     now=Date.now();reads=0;
-    await pool.query("INSERT INTO database_instances (id,name,host,port,username,password_encrypted,db_type,db_version,status) VALUES (1,'real-sql','127.0.0.1',?,'root','fixture','mysql','9.6.0','active')",[port]);
+    transport=mysqlCounterTransport(async(sql,timeout)=>{
+      reads++;
+      expect(sql).toBe("SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime', 'Queries', 'Uptime_since_flush_status')");
+      const [rows]=await root.query({sql,timeout});
+      return {rows};
+    },new MysqlCounterDiscovery(()=>new Date(now).toISOString()));
+    await pool.query("INSERT INTO database_instances (id,name,host,port,username,password_encrypted,db_type,db_version,status) VALUES (1,'real-sql','127.0.0.1',?,'root','fixture','mysql',?,'active')",[port,version]);
     policy=new PolicyService(new MysqlPolicyStore(()=>pool),registry,{exists:async()=>true,inventory:async()=>inventory()},()=>new Date(now).toISOString());
-    const p=registry.list().find(r=>r.package.id==='mysql-basic'&&r.package.version==='2.0.0')!.package;
-    await policy.changeBinding(admin,ref,{expected_revision:0,package:{id:p.id,version:p.version,digest:p.digest},overrides:{interval_ms:{mode:'set',value:1000},timeout_ms:{mode:'set',value:1000}}},true);
+    await policy.changeBinding(admin,ref,{expected_revision:0,package:pin,overrides:{interval_ms:{mode:'set',value:1000},timeout_ms:{mode:'set',value:1000},metrics:uptimeOnly}},true);
     store=new MysqlScheduleStore(pool,registry,'production');
-    scheduler=MetricScheduler.forLegacyPackages(store,registry,{resolve:async()=>({resource:inventory(),credential_ref:'credential:local-test',evidence:{},resolve:async()=>({method:'sql',pool:{query:async options=>{reads++;expect(options.sql).toBe(MYSQL_STATUS_SQL);return root.query(options);}}})})},()=>now,undefined,new MetricFormalization(pool,registry,()=>new Date(now)));
+    scheduler=MetricScheduler.forLegacyPackages(store,registry,{resolve:async()=>({resource:inventory(),credential_ref:'credential:local-test',evidence:{},resolve:async()=>transport})},()=>now,undefined,new MetricFormalization(pool,registry,()=>new Date(now)));
     jobs=new JobRegistry();scheduler.register(jobs);worker=new WorkerRuntime(new MysqlWorkflowStore(()=>pool as never),'max189-formal-worker',30);
   });
   const cycle=async()=>{now+=1001;await scheduler.tick();await pool.query("UPDATE workflow_jobs SET available_at=DATE_SUB(NOW(),INTERVAL 1 SECOND) WHERE state='queued'");return worker.runOnce((j,ctx)=>jobs.execute(j,ctx),now);};
@@ -52,11 +65,11 @@ describe.skipIf(!port)('real MySQL measurement → source acceptance → formal 
     const started=Date.now(); now=started-120000;
     policy=new PolicyService(new MysqlPolicyStore(()=>pool),registry,{exists:async()=>true,inventory:async r=>({...inventory(),id:String(r.id)})},()=>new Date(now).toISOString());
     for(let id=1;id<=3;id++){
-      if(id>1)await pool.query("INSERT INTO database_instances (id,name,host,port,database_name,username,password_encrypted,db_type,db_version,status) VALUES (?,?,'127.0.0.1',?,?,'root','fixture','mysql','9.6.0','active')",[id,`load-${id}`,port,`load-${id}`]);
-      await policy.changeBinding(admin,{...ref,id},{expected_revision:id===1?1:0,...(id===1?{}:{package:(await policy.binding(admin,ref)).binding.package}),overrides:{interval_ms:{mode:'set',value:60000},timeout_ms:{mode:'set',value:1000}}},true);
+      if(id>1)await pool.query("INSERT INTO database_instances (id,name,host,port,database_name,username,password_encrypted,db_type,db_version,status) VALUES (?,?,'127.0.0.1',?,?,'root','fixture','mysql',?,'active')",[id,`load-${id}`,port,`load-${id}`,version]);
+      await policy.changeBinding(admin,{...ref,id},{expected_revision:id===1?1:0,package:pin,overrides:{interval_ms:{mode:'set',value:60000},timeout_ms:{mode:'set',value:1000},metrics:uptimeOnly}},true);
     }
     const LoadFormalization=(await import(process.env.METRICS_LOAD_FORMALIZATION ?? './formalization.js')).MetricFormalization as typeof MetricFormalization;
-    scheduler=MetricScheduler.forLegacyPackages(store,registry,{resolve:async r=>({resource:{...inventory(),id:String(r.id)},credential_ref:'credential:load',evidence:{},resolve:async()=>({method:'sql',pool:{query:async options=>{reads++;return root.query(options);}}})})},()=>now,undefined,new LoadFormalization(pool,registry,()=>new Date(now)));
+    scheduler=MetricScheduler.forLegacyPackages(store,registry,{resolve:async r=>({resource:{...inventory(),id:String(r.id)},credential_ref:'credential:load',evidence:{},resolve:async()=>transport})},()=>now,undefined,new LoadFormalization(pool,registry,()=>new Date(now)));
     jobs=new JobRegistry();scheduler.register(jobs);
     const run=async()=>{
       const t=Date.now();await scheduler.tick();

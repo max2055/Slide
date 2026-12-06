@@ -38,7 +38,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # Ports are allocated by Docker; no existing DB, .env, or application process is used.
-mysql_id="$(docker create --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:8.0)"
+mysql_id="$(docker create --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:8.4)"
 host_id="$(docker create --publish 127.0.0.1::22 alpine:3.22 sh -c \
   'apk add --no-cache openssh procps util-linux coreutils && ssh-keygen -A && adduser -D fixture && echo fixture:isolated-fixture | chpasswd && exec /usr/sbin/sshd -D -e')"
 docker start "$mysql_id" "$host_id" >/dev/null

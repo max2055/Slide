@@ -45,10 +45,9 @@ export function buildApiPlan(apiRoot, inventory, recoveryInventory, legCount, wo
 
   const items = files.filter(file => file !== executionRecovery).map(file => {
     const source = readFileSync(resolve(apiRoot, file), 'utf8');
-    const mysql96 = /OPERATIONS_TEST_MYSQL_(?:PORT|CONTAINER)/.test(source);
     const chromium = /playwright|chromium|T04_BROWSER_TEST/i.test(source);
     const defaultSeconds = /\.mysql\.test\.ts$/.test(file) ? 2.5 : 1.25;
-    return { file, mysql96, chromium, seconds: timings.files[file] ?? defaultSeconds };
+    return { file, chromium, seconds: timings.files[file] ?? defaultSeconds };
   });
   const recoveryBuckets = groups(3, () => ({ seconds: 8, cases: [], chromium: false }));
   const recoveryItems = recoveryNames.map(name => ({ name, seconds: timings.executionRecovery[name.slice(recoverySuite.length + 1)] ?? 0.55 }));
@@ -58,7 +57,7 @@ export function buildApiPlan(apiRoot, inventory, recoveryInventory, legCount, wo
     bucket.chromium ||= item.name === recoveryBrowser;
   });
 
-  const workers = groups(legCount * workersPerLeg, index => ({ id: index + 1, seconds: 0, files: [], mysql96: false, chromium: false }));
+  const workers = groups(legCount * workersPerLeg, index => ({ id: index + 1, seconds: 0, files: [], chromium: false }));
   if (workers.length < recoveryBuckets.length) throw new Error('API matrix requires at least three workers');
   const peakWork = new Map();
   recoveryBuckets.forEach((recovery, index) => {
@@ -69,7 +68,6 @@ export function buildApiPlan(apiRoot, inventory, recoveryInventory, legCount, wo
   items.sort((a, b) => b.seconds - a.seconds || a.file.localeCompare(b.file, 'en'));
   distribute(items, workers, (worker, item) => {
     worker.files.push(item.file);
-    worker.mysql96 ||= item.mysql96;
     worker.chromium ||= item.chromium;
     peakWork.set(worker.id, Math.max(peakWork.get(worker.id) ?? 0, item.seconds));
   });

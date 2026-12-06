@@ -11,11 +11,11 @@ import { MetricScheduler } from '../../metrics/scheduler/service.js';
 import { MysqlScheduleStore } from '../../metrics/scheduler/store.js';
 import { MetricFormalization } from '../../metrics/rollout/formalization.js';
 import { MysqlFormalMetricStore } from '../../metrics/rollout/formal-store.js';
+import { mysqlCounterTransport } from '../../metrics/config/mysql-counter.js';
 import { createConfigurationRegistry } from '../../metrics/config/registry.js';
 import { PolicyService } from '../../metrics/policy/service.js';
 import { MysqlPolicyStore } from '../../metrics/policy/store.js';
 import { admin } from '../../metrics/policy/test-support.js';
-import { MYSQL_STATUS_SQL } from '../../metrics/packages/adapters.js';
 import { SourceControl, claimSourceJob } from './control.js';
 import { sourceTestConfig } from './config.fixture.js';
 import { auditFixture } from './audit.fixture.js';
@@ -258,20 +258,27 @@ describe.skipIf(!port)('V23 foreground source control on isolated MySQL', () => 
   }, 10000);
   it('uses exact claims to run production collection, raw lineage, formal acceptance and publication (actual local SQL)', async () => {
     const c = control(), packages = createConfigurationRegistry(), ref = { type: 'instance' as const, id: 101 };
+    const [[{ version }]] = await root.query<RowDataPacket[]>('SELECT VERSION() AS version');
+    expect(version, 'V23_SOURCE_TEST_MYSQL_PORT must point to MySQL 8.4').toMatch(/^8\.4\./);
     const inventory = () => ({ type: 'instance' as const, id: '101', attributes: {
-      'db.engine': { value: 'mysql', observed_at: new Date().toISOString(), source: 'synthetic_local_sql' },
-      'db.version': { value: '9.6.0', observed_at: new Date().toISOString(), source: 'synthetic_local_sql' } } });
-    await pool.query("INSERT INTO database_instances(id,name,host,port,username,password_encrypted,db_type,status) VALUES(101,'local only','127.0.0.1',?,'root','unused','mysql','active')", [port]);
+      'db.engine': { value: 'mysql', observed_at: new Date().toISOString(), source: 'real_driver' },
+      'db.version': { value: version, observed_at: new Date().toISOString(), source: 'real_driver' } } });
+    await pool.query("INSERT INTO database_instances(id,name,host,port,username,password_encrypted,db_type,db_version,status) VALUES(101,'local only','127.0.0.1',?,'root','unused','mysql',?,'active')", [port, version]);
     const policies = new PolicyService(new MysqlPolicyStore(() => pool), packages, { exists: async () => true, inventory: async () => inventory() });
-    const pin = packages.list().find(r => r.package.id === 'mysql-basic' && r.package.version === '2.0.0')!.package;
+    const pin = packages.list().find(r => r.package.id === 'mysql-basic' && r.package.version === '1.0.0')!.package;
     await policies.changeBinding(admin, ref, { expected_revision: 0, package: { id: pin.id, version: pin.version, digest: pin.digest },
-      overrides: { interval_ms: { mode: 'set', value: 1000 }, timeout_ms: { mode: 'set', value: 1000 } } }, true);
+      overrides: { metrics: { 'mysql.queries.total@1.0.0': 'disable', 'mysql.queries.per_second@1.0.0': 'disable' },
+        interval_ms: { mode: 'set', value: 1000 }, timeout_ms: { mode: 'set', value: 1000 } } }, true);
     let reads = 0;
+    const transport = mysqlCounterTransport(async (sql, timeout) => {
+      expect(sql).toBe("SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime', 'Queries', 'Uptime_since_flush_status')");
+      reads++;
+      const [rows] = await root.query({ sql, timeout });
+      return { rows };
+    });
     const scheduler = MetricScheduler.forLegacyPackages(new MysqlScheduleStore(pool, packages, 'production'), packages, {
-      resolve: async () => ({ resource: inventory(), credential_ref: 'credential:local-only', evidence: {},
-        resolve: async () => ({ method: 'sql', pool: { query: async options => {
-          expect(options.sql).toBe(MYSQL_STATUS_SQL); reads++; return root.query(options);
-        } } }) }) }, Date.now, undefined, new MetricFormalization(pool, packages));
+      resolve: async () => ({ resource: inventory(), credential_ref: 'credential:local-only', evidence: {}, resolve: async () => transport }),
+    }, Date.now, undefined, new MetricFormalization(pool, packages));
     const registry = new JobRegistry(); scheduler.register(registry);
     try {
       await c.open();

@@ -32,10 +32,11 @@ scheduled runs and manual runs also select the full candidate.
   the same full API suite in one workflow. Each matrix leg runs three serial
   Vitest processes with separate MySQL servers. Their assignments come from
   the full Vitest inventory and historical file timings. Execution recovery
-  cases are assigned to independent groups. Each worker verifies its result
-  file against its assigned inventory, and starts MySQL 9.6 or Chromium when
-  its assigned tests use them. The default schedule pulls each required MySQL
-  image once per runner and overlaps the 8.4 pull with dependency installation.
+  cases are assigned to independent groups. Each worker runs one isolated
+  MySQL 8.4 server for both API and Operations tests and verifies its result
+  file against its assigned inventory. The runner installs Chromium when an
+  assigned test needs it. It pulls the MySQL image once and overlaps the pull
+  with dependency installation.
 - `investigation-workspace-qualification` owns the Investigation browser
   configuration, including both feedback specs. That suite runs four Playwright
   shards and the `browser` audit runs six, each on two runners. The streaming audit

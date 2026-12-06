@@ -23,9 +23,8 @@ import { QualitySchema } from '../../contracts/metrics/observations.js';
  * MAX-238 formal-partial-explanation package. The disposable schema (METRICS_TEST_MYSQL_PORT) is
  * published through the existing PolicyService.changeBinding for two real targets (instance 1
  * mysql3306 and server 3 192.168.49.130:22), then each resource runs the existing
- * MetricConfigurationService.trial (trialCurrent) through createAssetCollectorAccess(), the same
- * service construction as unified.real.test.ts without preserveDiscovery. No worker runs, nothing
- * is activated, and no collection is scheduled. Using existing fields, the test proves:
+ * MetricConfigurationService.trial (trialCurrent) through createAssetCollectorAccess() with
+ * discovery preservation disabled. The test checks the quality of the read-only trial samples:
  *
  *   1. the two trials together return at least one truly non-good sample;
  *   2. every non-good sample is its own object with metric.id, quality.status

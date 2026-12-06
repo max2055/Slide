@@ -67,12 +67,11 @@ async function installChromium(statusFile) {
 }
 
 async function runWorker(worker, output, browserStatus, setup) {
-  await setup?.imagesForWorker(worker);
+  await setup?.mysqlImage();
   const directory = resolve(output, `worker-${worker.id}`);
-  console.log(`API worker ${worker.id}: ${worker.files.length} files, ${worker.recoveryTests?.length ?? 0} recovery cases, MySQL 9.6=${worker.mysql96}, Chromium=${worker.chromium}`);
+  console.log(`API worker ${worker.id}: ${worker.files.length} files, ${worker.recoveryTests?.length ?? 0} recovery cases, Chromium=${worker.chromium}`);
   await run('bash', [wrapper, '--api-worker', ...worker.files.map(file => resolve(apiRoot, file))], {
     T12_OUTPUT_DIR: directory,
-    T12_API_MYSQL96: worker.mysql96 ? '1' : '0',
     T12_API_CHROMIUM_STATUS: worker.chromium ? browserStatus : '',
     T12_API_RECOVERY_PATTERN: worker.recoveryTests ? testNamePattern(worker.recoveryTests) : '',
     T12_API_IMAGES_PREFETCHED: setup ? '1' : '0',
