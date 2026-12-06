@@ -122,6 +122,22 @@ describe('database instance edit connection validation', () => {
   it('does not relabel a database privilege error as invalid credentials', () => {
     expect(normalizeConnectionTestMessage('连接失败：Access denied for user to database'))
       .toBe('连接失败：Access denied for user to database');
+    expect(normalizeConnectionTestMessage('连接失败：ORA-01045: user MONQUERY lacks CREATE SESSION privilege; logon denied'))
+      .toBe('连接失败：ORA-01045: user MONQUERY lacks CREATE SESSION privilege; logon denied');
+  });
+
+  it('preserves Oracle driver mode, client load, and target connection errors without relabeling them as auth errors (MAX-737)', () => {
+    const thinMode = '连接失败：ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE: Oracle 11g requires Thick mode.';
+    const clientLoad = '连接失败：ORACLE_THICK_MODE_UNAVAILABLE: Oracle Instant Client is not available. Details: DPI-1047: /opt/oracle/build-1045/libclntsh.so';
+    const invalidMode = '连接失败：ORACLE_DRIVER_MODE_INVALID: Unsupported NODE_ORACLEDB_DRIVER_MODE="thik".';
+    const targetRefused = '连接失败：NJS-503: connection to host 203.0.113.15 port 1045 could not be established';
+    const targetService = '连接失败：ORA-12514: TNS:listener does not currently know of service requested';
+
+    expect(normalizeConnectionTestMessage(thinMode)).toBe(thinMode);
+    expect(normalizeConnectionTestMessage(clientLoad)).toBe(clientLoad);
+    expect(normalizeConnectionTestMessage(invalidMode)).toBe(invalidMode);
+    expect(normalizeConnectionTestMessage(targetRefused)).toBe(targetRefused);
+    expect(normalizeConnectionTestMessage(targetService)).toBe(targetService);
   });
 
   it('does not send an edited instance test request when the password is empty', async () => {

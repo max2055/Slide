@@ -8,7 +8,7 @@ import { dbConnection, encryptData, decryptData, needsEncryptionMigration } from
 import { assertCredentialUsable, CredentialRotationRequiredError } from './credential-rotation.js';
 import { assertCreatableDatabaseType } from './adapters/capability-matrix.js';
 import { authorizeDatabaseTarget } from './security/database-target-policy.js';
-import { ensureOracleClientReady, formatOracleConnectionError, initializeOracleClient } from './oracle-client.js';
+import { ensureOracleClientReady, formatOracleConnectionError, initializeOracleClient, isOracleClientError } from './oracle-client.js';
 import { withTimeout } from './promise-timeout.js';
 
 initializeOracleClient();
@@ -74,9 +74,15 @@ const DATABASE_AUTH_ERROR_CODES = new Set([
   '2501',
 ]);
 
-function normalizeConnectionErrorCode(value: unknown): string {
+function normalizeConnectionErrorCode(value: unknown, field?: string): string {
   const code = String(value ?? '').trim().toUpperCase();
+  if (!code) return '';
   // node-oracledb exposes errorNum as a number while its message uses ORA-xxxxx.
+  // Normalize all numeric Oracle errorNum values to ORA-xxxxx so ORA-01045
+  // (missing CREATE SESSION privilege) never collides with MySQL errno 1045.
+  if (field === 'errorNum' && /^\d+$/.test(code)) {
+    return `ORA-${code.padStart(5, '0')}`;
+  }
   return ['1017', '24415', '28000', '28001'].includes(code)
     ? `ORA-${code.padStart(5, '0')}`
     : code;
@@ -85,8 +91,8 @@ function normalizeConnectionErrorCode(value: unknown): string {
 function getConnectionErrorText(error: unknown): { code: string; codes: string[]; message: string } {
   if (error && typeof error === 'object') {
     const record = error as Record<string, unknown>;
-    const codes = ['code', 'errCode', 'errorNum', 'errno', 'sqlState']
-      .map((field) => normalizeConnectionErrorCode(record[field]))
+    const codes = (['code', 'errCode', 'errorNum', 'errno', 'sqlState'] as const)
+      .map((field) => normalizeConnectionErrorCode(record[field], field))
       .filter(Boolean);
     return {
       code: codes[0] ?? '',
@@ -105,7 +111,7 @@ function isMissingUsernameError(error: unknown): boolean {
 function isDatabaseAuthenticationError(error: unknown): boolean {
   const { codes, message } = getConnectionErrorText(error);
   if (codes.some((code) => DATABASE_AUTH_ERROR_CODES.has(code))) return true;
-  return /access\s+denied\s+for\s+user[\s\S]*using\s+password|password\s+authentication\s+failed|authentication\s+failed|invalid\s+(?:credentials|username\/password|user(?:name)?\s*\/\s*password)|(?:ora-(?:01017|28000|28001)|28p0[12]|er_access_denied(?:_no_password)?_error|er_account_has_been_locked|er_user_access_denied_for_user_account_blocked_by_password_lock|\b(?:3118|3955|1698|1045)\b)|用户名或密码错误|认证失败|登录失败/i.test(message)
+  return /access\s+denied\s+for\s+user[\s\S]*using\s+password|password\s+authentication\s+failed|authentication\s+failed|invalid\s+(?:credentials|username\/password|user(?:name)?\s*\/\s*password)|(?:ora-(?:01017|28000|28001)|28p0[12]|er_access_denied(?:_no_password)?_error|er_account_has_been_locked|er_user_access_denied_for_user_account_blocked_by_password_lock|(?<!port\s)\b(?:3118|3955|1698|1045)\b)|用户名或密码错误|认证失败|登录失败/i.test(message)
     || /(?:^|[^\d])-2501(?:\D|$)/i.test(message);
 }
 
@@ -153,6 +159,7 @@ function duplicateKeyText(error: unknown): string {
 }
 
 export function formatDatabaseConnectionError(error: unknown, dbType: string, hasUsername: boolean): string {
+  if (dbType === 'oracle' && isOracleClientError(error)) return formatOracleConnectionError(error);
   if (isMissingUsernameError(error)) return hasUsername ? '用户名或密码错误' : '请输入用户名';
   if (isDatabaseAuthenticationError(error)) return '用户名或密码错误';
   return dbType === 'oracle' ? formatOracleConnectionError(error) : getConnectionErrorText(error).message;
@@ -837,7 +844,8 @@ class InstanceDatabaseService {
         const oracledb = oracledbMod.default;
 
         // D-13: TCPS 加密连接
-        const connectString = `(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=${pinnedHost})(PORT=${config.port}))(CONNECT_DATA=(SERVICE_NAME=${config.database || 'ORCL'})))`;
+        const serviceName = config.database?.trim() || 'ORCL';
+        const connectString = `(DESCRIPTION=(CONNECT_TIMEOUT=10)(TRANSPORT_CONNECT_TIMEOUT=5)(ADDRESS=(PROTOCOL=TCP)(HOST=${pinnedHost})(PORT=${config.port}))(CONNECT_DATA=(SERVICE_NAME=${serviceName})))`;
 
         const testPool = guard(await oracledb.createPool({
           user: config.username,
@@ -851,6 +859,7 @@ class InstanceDatabaseService {
 
         const connection = await testPool.getConnection();
         own(() => connection.close());
+        connection.callTimeout = 5_000;
         await connection.execute('SELECT 1 FROM DUAL');
 
         return { success: true, message: `连接成功：${config.host}:${config.port}` };

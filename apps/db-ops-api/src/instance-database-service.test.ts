@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   createPool: vi.fn(),
+  oracleCreatePool: vi.fn(),
+  ensureOracleClientReady: vi.fn(),
   getPool: vi.fn(() => null),
   encryptData: vi.fn((value: string) => `encrypted:${value}`),
   decryptData: vi.fn((value: string) => value),
@@ -12,6 +14,24 @@ vi.mock('mysql2/promise', () => ({
   createPool: mocks.createPool,
   default: { createPool: mocks.createPool },
 }));
+
+vi.mock('oracledb', () => ({
+  default: {
+    thin: true,
+    oracleClientVersion: 0,
+    oracleClientVersionString: '',
+    initOracleClient: vi.fn(),
+    createPool: mocks.oracleCreatePool,
+  },
+}));
+
+vi.mock('./oracle-client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./oracle-client.js')>();
+  return {
+    ...actual,
+    ensureOracleClientReady: mocks.ensureOracleClientReady,
+  };
+});
 
 vi.mock('./db-connection.js', () => ({
   dbConnection: {
@@ -253,5 +273,141 @@ describe('instance database connection test credential errors', () => {
       username: 'monquery',
       password: '',
     });
+  });
+});
+
+describe('Oracle 11g connection test classification and lifecycle (MAX-737)', () => {
+  const oracleConfig = {
+    db_type: 'oracle',
+    host: '203.0.113.15',
+    port: 1522,
+    username: 'monquery',
+    password: 'secret',
+    database: 'orcl',
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.ensureOracleClientReady.mockImplementation(() => undefined);
+  });
+
+  it('succeeds against Oracle when Thick mode is ready and closes connection before pool', async () => {
+    const events: string[] = [];
+    const connection = {
+      callTimeout: 0,
+      execute: vi.fn(async (sql: string) => {
+        events.push(`execute:${sql}`);
+        return { rows: [[1]] };
+      }),
+      close: vi.fn(async () => { events.push('close:connection'); }),
+    };
+    const pool = {
+      getConnection: vi.fn(async () => connection),
+      close: vi.fn(async () => { events.push('close:pool'); }),
+    };
+    mocks.oracleCreatePool.mockResolvedValue(pool);
+
+    const result = await instanceDatabaseService.testConnection({
+      ...oracleConfig,
+      database: '  orcl  ',
+    });
+
+    expect(result).toEqual({ success: true, message: '连接成功：203.0.113.15:1522' });
+    expect(mocks.ensureOracleClientReady).toHaveBeenCalledTimes(1);
+    expect(mocks.oracleCreatePool).toHaveBeenCalledWith(expect.objectContaining({
+      connectString: '(DESCRIPTION=(CONNECT_TIMEOUT=10)(TRANSPORT_CONNECT_TIMEOUT=5)(ADDRESS=(PROTOCOL=TCP)(HOST=203.0.113.15)(PORT=1522))(CONNECT_DATA=(SERVICE_NAME=orcl)))',
+    }));
+    expect(connection.callTimeout).toBe(5_000);
+    expect(events).toEqual(['execute:SELECT 1 FROM DUAL', 'close:connection', 'close:pool']);
+  });
+
+  it('reports ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE when driver mode is Thin against Oracle 11g', async () => {
+    const closePool = vi.fn(async () => undefined);
+    mocks.oracleCreatePool.mockResolvedValue({
+      getConnection: vi.fn().mockRejectedValue(
+        new Error('NJS-138: connections to this database server version are not supported by node-oracledb in Thin mode'),
+      ),
+      close: closePool,
+    });
+
+    const result = await instanceDatabaseService.testConnection(oracleConfig);
+
+    expect(result.success).toBe(false);
+    expect(result.message).toContain('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE');
+    expect(result.message).not.toContain('ORACLE_THICK_MODE_UNAVAILABLE');
+    expect(result.message).not.toContain('用户名或密码错误');
+    expect(closePool).toHaveBeenCalledWith(0);
+  });
+
+  it('reports ORACLE_THICK_MODE_UNAVAILABLE without opening a pool or misclassifying numeric paths as auth errors', async () => {
+    mocks.ensureOracleClientReady.mockImplementation(() => {
+      throw new Error(
+        'ORACLE_THICK_MODE_UNAVAILABLE: DPI-1047: Cannot locate a 64-bit Oracle Client library: "/opt/oracle/build-1045/libclntsh.dylib" (incompatible architecture)',
+      );
+    });
+
+    const result = await instanceDatabaseService.testConnection(oracleConfig);
+
+    expect(result.success).toBe(false);
+    expect(result.message).toContain('ORACLE_THICK_MODE_UNAVAILABLE');
+    expect(result.message).toContain('DPI-1047');
+    expect(result.message.match(/ORACLE_THICK_MODE_UNAVAILABLE/g)).toHaveLength(1);
+    expect(result.message).not.toContain('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE');
+    expect(result.message).not.toContain('用户名或密码错误');
+    expect(mocks.oracleCreatePool).not.toHaveBeenCalled();
+  });
+
+  it('reports ORACLE_DRIVER_MODE_INVALID distinctly from client load and target failures', async () => {
+    mocks.ensureOracleClientReady.mockImplementation(() => {
+      throw new Error('ORACLE_DRIVER_MODE_INVALID: Unsupported NODE_ORACLEDB_DRIVER_MODE="thik". Expected "thick" or "thin".');
+    });
+
+    const result = await instanceDatabaseService.testConnection(oracleConfig);
+
+    expect(result.success).toBe(false);
+    expect(result.message).toContain('ORACLE_DRIVER_MODE_INVALID');
+    expect(result.message).not.toContain('ORACLE_THICK_MODE_UNAVAILABLE');
+    expect(result.message).not.toContain('用户名或密码错误');
+    expect(mocks.oracleCreatePool).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: 'no listener', error: Object.assign(new Error('ORA-12541: TNS:no listener'), { errorNum: 12541 }) },
+    { label: 'unknown service', error: Object.assign(new Error('ORA-12514: TNS:listener does not currently know of service requested'), { errorNum: 12514 }) },
+    { label: 'host unreachable', error: Object.assign(new Error('ORA-12543: TNS:destination host unreachable'), { errorNum: 12543 }) },
+    { label: 'connect timeout', error: Object.assign(new Error('ORA-12170: TNS:Connect timeout occurred'), { errorNum: 12170 }) },
+    { label: 'port 1045 refused', error: new Error('NJS-503: connection to host 203.0.113.15 port 1045 could not be established') },
+    { label: 'missing CREATE SESSION privilege', error: Object.assign(new Error('ORA-01045: user MONQUERY lacks CREATE SESSION privilege; logon denied'), { errorNum: 1045 }) },
+  ])('keeps Oracle target/privilege failure ($label) distinct from driver mode, client load, and invalid credentials', async ({ error }) => {
+    const closePool = vi.fn(async () => undefined);
+    mocks.oracleCreatePool.mockResolvedValue({
+      getConnection: vi.fn().mockRejectedValue(error),
+      close: closePool,
+    });
+
+    const result = await instanceDatabaseService.testConnection(oracleConfig);
+
+    expect(result).toEqual({ success: false, message: `连接失败：${error.message}` });
+    expect(result.message).not.toContain('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE');
+    expect(result.message).not.toContain('ORACLE_THICK_MODE_UNAVAILABLE');
+    expect(result.message).not.toContain('用户名或密码错误');
+    expect(closePool).toHaveBeenCalledWith(0);
+  });
+
+  it.each([
+    Object.assign(new Error('ORA-01017: invalid username/password; logon denied'), { errorNum: 1017 }),
+    Object.assign(new Error('ORA-28000: the account is locked'), { errorNum: 28000 }),
+    Object.assign(new Error('ORA-28001: the password has expired'), { errorNum: 28001 }),
+  ])('normalizes Oracle authentication failure ($message) without confusing it with driver mode', async (error) => {
+    const closePool = vi.fn(async () => undefined);
+    mocks.oracleCreatePool.mockResolvedValue({
+      getConnection: vi.fn().mockRejectedValue(error),
+      close: closePool,
+    });
+
+    const result = await instanceDatabaseService.testConnection(oracleConfig);
+
+    expect(result).toEqual({ success: false, message: '连接失败：用户名或密码错误' });
+    expect(closePool).toHaveBeenCalledWith(0);
   });
 });

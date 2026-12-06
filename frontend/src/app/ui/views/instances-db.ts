@@ -83,10 +83,13 @@ export function normalizeConnectionTestMessage(message: unknown): string {
   if (!text) return "未知错误";
   const policyMessage = normalizeDatabaseTargetPolicyMessage(text);
   if (policyMessage) return policyMessage;
+  if (/\bORACLE_(?:LEGACY_SERVER_REQUIRES_THICK_MODE|THICK_MODE_UNAVAILABLE|DRIVER_MODE_INVALID)\b/i.test(text)) {
+    return text;
+  }
   if (/请输入用户名/i.test(text)) {
     return "请输入用户名";
   }
-  if (/(?:ora-(?:01017|24415|28000|28001)|missing\s+or\s+null\s+username|access denied for user[\s\S]*using password|password authentication failed|authentication failed|invalid (?:credentials|username\/?password)|\b(?:er_access_denied(?:_no_password)?_error|er_account_has_been_locked|er_user_access_denied_for_user_account_blocked_by_password_lock|28p0[12]|2800[01]|3118|3955|1698|1045)\b|(?:^|[^\d])-2501(?:\D|$)|用户名或密码错误|认证失败|登录失败)/i.test(text)) {
+  if (/(?:ora-(?:01017|24415|28000|28001)|missing\s+or\s+null\s+username|access denied for user[\s\S]*using password|password authentication failed|authentication failed|invalid (?:credentials|username\/?password)|\b(?:er_access_denied(?:_no_password)?_error|er_account_has_been_locked|er_user_access_denied_for_user_account_blocked_by_password_lock|28p0[12]|2800[01]|(?<!port\s)(?:3118|3955|1698|1045))\b|(?:^|[^\d])-2501(?:\D|$)|用户名或密码错误|认证失败|登录失败)/i.test(text)) {
     return "用户名或密码错误";
   }
   if (/请输入密码/i.test(text)) return "请输入密码";
