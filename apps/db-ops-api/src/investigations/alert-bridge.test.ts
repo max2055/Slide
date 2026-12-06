@@ -72,7 +72,7 @@ describe('T08 database alert single owner / formal MySQL + JWT + HTTP', () => {
   });
   it('automatic admission follows the effective policy in its rotated ledger domain', async () => {
     const admissionPolicy = { maxConcurrent: 3, manualReserved: 0, maxPerResourceConcurrent: 3, maxAutomaticRequestsPerHour: 9,
-      maxAutomaticTokensPerDay: 1_000_000, maxTotalTokensPerDay: 1_000_000, maxCostMicrosPerDay: 10_000_000 };
+      maxAutomaticTokensPerDay: 1_000_000, maxTotalTokensPerDay: 1_000_000 };
     await f.pool.query("REPLACE INTO system_config (config_key,config_value,value_type) VALUES (?,?,'json')",
       [INVESTIGATION_EFFECTIVE_BUDGET_KEY, JSON.stringify({ schemaVersion: 1, version: 1,
         runtime: { contextWindowTokens: 32768, outputTokens: 4096, summaryOutputTokens: 4096, maxExecutionTokens: 32768 },
@@ -85,7 +85,7 @@ describe('T08 database alert single owner / formal MySQL + JWT + HTTP', () => {
       expect(ledger[0]).toMatchObject({ domain: 'investigation-v1:v2', state: 'reserved' });
       const [domain] = await f.pool.query<any[]>('SELECT policy_snapshot FROM investigation_budget_domains WHERE domain_key=?', ['investigation-v1:v2']);
       expect(typeof domain[0].policy_snapshot === 'string' ? JSON.parse(domain[0].policy_snapshot) : domain[0].policy_snapshot)
-        .toEqual({ currency: 'USD', ...admissionPolicy });
+        .toEqual(admissionPolicy);
     } finally {
       await f.pool.query('DELETE FROM system_config WHERE config_key=?', [INVESTIGATION_EFFECTIVE_BUDGET_KEY]);
     }

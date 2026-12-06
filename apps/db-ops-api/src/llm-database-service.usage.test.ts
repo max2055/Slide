@@ -21,16 +21,19 @@ describe('recordUsage transaction lifecycle (#524)', () => {
     return { connection, pool };
   }
 
-  it('uses a single transaction and database time, excluding anonymous users', async () => {
+  it('uses a single transaction and database time, excluding anonymous users and omitting monetary cost writes', async () => {
     const { connection, pool } = fixture();
     expect(await llmDatabaseService.recordUsage(record)).toEqual({ success: true });
     expect(pool.getConnection).toHaveBeenCalledTimes(1);
     expect(connection.beginTransaction).toHaveBeenCalledTimes(1);
     const calls = connection.execute.mock.calls as unknown as [string, unknown[]][];
     expect(calls[1][0]).toContain('ON DUPLICATE KEY UPDATE');
+    expect(calls[1][0]).toContain('total_cost_usd');
+    expect(calls[2][0]).toContain('NULL');
     expect(calls[2][1][3]).toBeNull();
-    expect(calls[2][1][14]).toBe('2026-11-13 00:00:00');
-    expect(calls[4][1].slice(6, 8)).toEqual([0, 1]);
+    expect(calls[2][1][13]).toBe('2026-11-13 00:00:00');
+    expect(calls[4][0]).not.toContain('total_cost_usd');
+    expect(calls[4][1].slice(5, 7)).toEqual([0, 1]);
     expect(connection.commit).toHaveBeenCalledTimes(1);
     expect(connection.release).toHaveBeenCalledTimes(1);
     expect(connection.rollback).not.toHaveBeenCalled();

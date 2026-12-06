@@ -16,7 +16,6 @@ export interface LLMUsage {
   input_tokens: number;
   output_tokens: number;
   total_tokens: number;
-  cost_usd: number;
 }
 
 export interface LLMResponse {
@@ -209,13 +208,10 @@ export class LLMService {
 
       const duration_ms = Date.now() - startTime;
 
-      // 计算成本
       const input_tokens = result.usage?.input_tokens || 0;
       const output_tokens = result.usage?.output_tokens || 0;
-      const cost_usd = (input_tokens / 1000) * provider.input_cost_per_1k +
-                       (output_tokens / 1000) * provider.output_cost_per_1k;
 
-      // 记录用量
+      // 记录用量（仅记录 Token 与运行状态，不做货币折算）
       if (options.sessionId) {
         await llmDatabaseService.recordUsage({
           provider_id: provider.id,
@@ -226,7 +222,6 @@ export class LLMService {
           instance_id: options.instanceId,
           input_tokens,
           output_tokens,
-          cost_usd,
           duration_ms,
           status: result.success ? 'success' : 'error',
           error_message: result.error || null,
@@ -242,7 +237,6 @@ export class LLMService {
           input_tokens,
           output_tokens,
           total_tokens: input_tokens + output_tokens,
-          cost_usd,
         },
       };
     } catch (error: any) {
@@ -259,7 +253,6 @@ export class LLMService {
           instance_id: options.instanceId,
           input_tokens: 0,
           output_tokens: 0,
-          cost_usd: 0,
           duration_ms,
           status: 'error',
           error_message: error.message,
@@ -372,11 +365,9 @@ export class LLMService {
 
       const duration_ms = Date.now() - startTime;
 
-      // 计算成本（估算）
+      // 流式 Token 估算（不做货币折算）
       const input_tokens = Math.ceil(messages.reduce((acc, m) => acc + m.content.length / 4, 0));
       const output_tokens = Math.ceil(content.length / 4);
-      const cost_usd = (input_tokens / 1000) * provider.input_cost_per_1k +
-                       (output_tokens / 1000) * provider.output_cost_per_1k;
 
       return {
         success: true,
@@ -388,7 +379,6 @@ export class LLMService {
           input_tokens,
           output_tokens,
           total_tokens: input_tokens + output_tokens,
-          cost_usd,
         },
       };
     } catch (error: any) {
@@ -545,7 +535,7 @@ export class LLMService {
   ): Promise<{
     success: boolean;
     content?: string;
-    usage: { input_tokens: number; output_tokens: number; total_tokens: number; cost_usd: number };
+    usage: { input_tokens: number; output_tokens: number; total_tokens: number };
     model?: string;
     error?: string;
   }> {
@@ -567,7 +557,6 @@ export class LLMService {
         input_tokens: response.usage.input_tokens,
         output_tokens: response.usage.output_tokens,
         total_tokens: response.usage.input_tokens + response.usage.output_tokens,
-        cost_usd: 0,
       },
       model: response.model,
     };
@@ -583,7 +572,7 @@ export class LLMService {
   ): Promise<{
     success: boolean;
     content?: string;
-    usage: { input_tokens: number; output_tokens: number; total_tokens: number; cost_usd: number };
+    usage: { input_tokens: number; output_tokens: number; total_tokens: number };
     model?: string;
     error?: string;
   }> {
@@ -606,7 +595,6 @@ export class LLMService {
         input_tokens: response.usage?.prompt_tokens || 0,
         output_tokens: response.usage?.completion_tokens || 0,
         total_tokens: (response.usage?.prompt_tokens || 0) + (response.usage?.completion_tokens || 0),
-        cost_usd: 0,
       },
       model: response.model,
     };
@@ -622,7 +610,7 @@ export class LLMService {
   ): Promise<{
     success: boolean;
     content?: string;
-    usage: { input_tokens: number; output_tokens: number; total_tokens: number; cost_usd: number };
+    usage: { input_tokens: number; output_tokens: number; total_tokens: number };
     model?: string;
     error?: string;
   }> {
@@ -663,7 +651,6 @@ export class LLMService {
         input_tokens: result.prompt_eval_count || 0,
         output_tokens: result.eval_count || 0,
         total_tokens: (result.prompt_eval_count || 0) + (result.eval_count || 0),
-        cost_usd: 0,
       },
       model: result.model,
     };

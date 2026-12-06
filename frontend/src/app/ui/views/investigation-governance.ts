@@ -21,7 +21,7 @@ type BudgetKey = keyof BudgetDraft;
 const RUNTIME_KEYS = ['contextWindowTokens', 'outputTokens', 'summaryOutputTokens', 'maxExecutionTokens'] as const;
 const PROFILE_KEYS = ['deadlineMs', 'maxToolCalls', 'maxProviderAttempts', 'maxRows', 'maxBytes', 'maxWindowMs'] as const;
 const ADMISSION_KEYS = ['maxConcurrent', 'manualReserved', 'maxPerResourceConcurrent', 'maxAutomaticRequestsPerHour',
-  'maxAutomaticTokensPerDay', 'maxTotalTokensPerDay', 'maxCostMicrosPerDay'] as const;
+  'maxAutomaticTokensPerDay', 'maxTotalTokensPerDay'] as const;
 const BUDGET_FIELDS: Array<{ key: BudgetKey; label: string; hint: string; min: number; max: number }> = [
   { key: 'contextWindowTokens', label: '上下文窗口', hint: 'tokens；不得超过 Provider 上下文窗口，且至少比输出/摘要上限大 1024。', min: 1, max: 1_000_000 },
   { key: 'outputTokens', label: '普通输出上限', hint: 'tokens；不得超过 Provider 最大输出。', min: 1, max: 1_000_000 },
@@ -39,9 +39,8 @@ const BUDGET_FIELDS: Array<{ key: BudgetKey; label: string; hint: string; min: n
   { key: 'maxAutomaticRequestsPerHour', label: '自动每小时请求', hint: '自动触发每 UTC 小时最多准入的请求数。', min: 1, max: 1_000 },
   { key: 'maxAutomaticTokensPerDay', label: '自动每日 Token 上限', hint: '自动通道每日 Token 上限，不得超过全部每日上限。', min: 1, max: 1_000_000_000 },
   { key: 'maxTotalTokensPerDay', label: '全部每日 Token 上限', hint: '手动与自动合计的每日 Token 上限，且不得低于单次执行上限。', min: 1, max: 1_000_000_000 },
-  { key: 'maxCostMicrosPerDay', label: '每日成本上限（百万分之一货币单位）', hint: '按配置费率估算的每日成本上限；1,000,000 个计量单位等于 1 货币单位。', min: 1, max: 1_000_000_000_000 },
 ];
-const titles = { policies: '调查策略', budget: '有效预算', usage: '用量与成本' };
+const titles = { policies: '调查策略', budget: '有效预算', usage: 'Token 用量' };
 const stateLabels = { reserved: '未发送保留', sent: '已发送待用量', settled: '已结算', unknown: '结果未知保留', cancelled: '发送前取消' };
 type PolicyFacts = InvestigationPoliciesResponse;
 type PolicyBlocker = PolicyFacts['blockers'][number];
@@ -58,7 +57,6 @@ const admissionReasonLabels: Record<PolicyFacts['budget']['admissionReasons'][nu
   AUTOMATIC_FREQUENCY: '自动每小时请求已达上限',
   AUTOMATIC_DAILY_TOKENS: '自动每日 Token 余额不足以容纳一次预留',
   TOTAL_DAILY_TOKENS: '全部每日 Token 余额不足以容纳一次预留',
-  DAILY_COST: '每日成本余额不足以容纳一次预留',
   GLOBAL_CONCURRENCY: '全局并发当前已满（瞬时）',
   MANUAL_CAPACITY_RESERVED: '自动通道并发当前已满（手动保留容量，瞬时）',
   RESOURCE_CONCURRENCY: '已配置资源并发当前均已满（瞬时）' };
@@ -84,7 +82,7 @@ const blockerLabels: Record<PolicyBlocker['code'], string> = {
   BUDGET_UNAVAILABLE: '预算配置不可用',
   BUDGET_UNINITIALIZED: '预算域尚未初始化，自动准入无法保留额度',
   BUDGET_CONFLICT: '当前配置与冻结预算冲突，不能视为可准入',
-  BUDGET_QUOTA_REACHED: '当天额度、频次或成本余额不足以容纳下一次自动预留',
+  BUDGET_QUOTA_REACHED: '当天额度或频次余额不足以容纳下一次自动预留',
   BUDGET_CAPACITY_REACHED: '当前并发快照没有可用槽位（瞬时事实）',
   ENTRY_NOT_OBSERVED: '尚未观察到持久自动入口证据，不能确认已接线',
 };
@@ -118,8 +116,6 @@ const remediationPaths: Partial<Record<PolicyBlocker['remediation'], string>> = 
   user_permissions: '/settings/access/users?view=accounts',
 };
 const masterStatusLabels = { persisted: '已保存配置', defaulted: '未保存，使用默认值', invalid: '配置无效' } as const;
-const money = (value: number, currency: string) => `${currency} ${(value / 1_000_000).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
-const exactMoney = (value: number, currency: string) => `${currency} ${(value / 1_000_000).toFixed(6)}（${fmt(value)} × 10⁻⁶ 货币单位）`;
 
 @customElement('investigation-governance-page')
 export class InvestigationGovernancePage extends LitElement {
@@ -323,8 +319,7 @@ export class InvestigationGovernancePage extends LitElement {
             maxProviderAttempts: draft.maxProviderAttempts, maxRows: draft.maxRows, maxBytes: draft.maxBytes, maxWindowMs: draft.maxWindowMs },
           admissionPolicy: { maxConcurrent: draft.maxConcurrent, manualReserved: draft.manualReserved,
             maxPerResourceConcurrent: draft.maxPerResourceConcurrent, maxAutomaticRequestsPerHour: draft.maxAutomaticRequestsPerHour,
-            maxAutomaticTokensPerDay: draft.maxAutomaticTokensPerDay, maxTotalTokensPerDay: draft.maxTotalTokensPerDay,
-            maxCostMicrosPerDay: draft.maxCostMicrosPerDay },
+            maxAutomaticTokensPerDay: draft.maxAutomaticTokensPerDay, maxTotalTokensPerDay: draft.maxTotalTokensPerDay },
         }) });
       const body = await response.json().catch(() => ({}));
       if (generation !== this.generation) return;
@@ -501,7 +496,6 @@ export class InvestigationGovernancePage extends LitElement {
       <app-card><div class="definitions-grid"><div>${pairs([['冻结策略', budgetLabels[facts.budget.status]],
             ['下一次自动预留', facts.budget.status !== 'matching' ? '无法判断' : facts.budget.quotaReached || facts.budget.capacityReached ? '当前会被拒绝' : '当前可容纳'],
             ['每次预留 Token', fmt(facts.budget.reserveTokens)],
-            ['每次预留成本', `${fmt(facts.budget.reserveCostMicros)} 个百万分之一货币单位`],
             ['准入原因', facts.budget.admissionReasons.length ? facts.budget.admissionReasons.map(reason => admissionReasonLabels[reason]).join('；') : '无']])}
           <p class="caption">按当前自动准入的同一预留量比较；并发原因为瞬时快照，不保证未来发送一定成功。只读汇总，不创建域或保留额度。</p></div>
         <div><h3>处理路径</h3><p class="caption">未初始化时首次准入才会创建账本域；本页刷新不会创建或保留额度。</p>
@@ -516,8 +510,8 @@ export class InvestigationGovernancePage extends LitElement {
   private renderBudget(facts: InvestigationBudgetResponse) {
     const policy = facts.policy, frozen = facts.persistedPolicy;
     const status = {uninitialized:'尚未初始化冻结预算',matching:'当前配置与冻结预算匹配',conflict:'当前配置与冻结预算冲突，不能视为可准入'};
-    const fields: Array<[keyof typeof policy,string]> = [['maxTotalTokensPerDay','全部每日 Token 上限'],['maxAutomaticTokensPerDay','自动每日 Token 上限'],['currency','币种'],['maxCostMicrosPerDay','每日成本上限'],['maxConcurrent','全局并发'],['manualReserved','手动并发保留'],['maxPerResourceConcurrent','每资源并发'],['maxAutomaticRequestsPerHour','自动每小时请求上限']];
-    const value = (key: keyof typeof policy, p: typeof policy) => key === 'maxCostMicrosPerDay' ? money(p.maxCostMicrosPerDay,p.currency) : typeof p[key] === 'number' ? fmt(p[key] as number) : p[key];
+    const fields: Array<[keyof typeof policy,string]> = [['maxTotalTokensPerDay','全部每日 Token 上限'],['maxAutomaticTokensPerDay','自动每日 Token 上限'],['maxConcurrent','全局并发'],['manualReserved','手动并发保留'],['maxPerResourceConcurrent','每资源并发'],['maxAutomaticRequestsPerHour','自动每小时请求上限']];
+    const value = (key: keyof typeof policy, p: typeof policy) => fmt(p[key]);
     const diffFields = frozen ? fields.filter(([key]) => policy[key] !== frozen[key]) : [];
     const editorOpen = this.editingBudget || this.budgetDirty() || Boolean(this.budgetError);
     return html`
@@ -551,22 +545,14 @@ export class InvestigationGovernancePage extends LitElement {
       </details>
       <details>
         <summary>完整预算规则与精确配置值</summary>
-        <app-card data-budget="loader"><div class="definitions-grid"><div><h3>并发与频次</h3>${pairs([['全部每日 Token 上限',fmt(policy.maxTotalTokensPerDay)],['自动每日 Token 上限',fmt(policy.maxAutomaticTokensPerDay)],['全局并发',`${fmt(policy.maxConcurrent)} 个`],['其中手动保留',`${fmt(policy.manualReserved)} 个`],['每资源并发',`${fmt(policy.maxPerResourceConcurrent)} 个`],['自动每小时请求',`${fmt(policy.maxAutomaticRequestsPerHour)} 次`]])}</div><div><h3>成本与精确值</h3>${pairs([['币种',policy.currency],['每日成本上限',exactMoney(policy.maxCostMicrosPerDay,policy.currency)],['每执行保留成本',exactMoney(facts.reserveCostMicros,policy.currency)],['配置来源',facts.policySource === 'settings' ? '有效预算设置' : '部署加载器'],['账本域',`${facts.domain} · 修订 ${facts.admissionRevision}`],['窗口时区','UTC']])}</div></div></app-card>
+        <app-card data-budget="loader"><div class="definitions-grid"><div><h3>并发与频次</h3>${pairs([['全部每日 Token 上限',fmt(policy.maxTotalTokensPerDay)],['自动每日 Token 上限',fmt(policy.maxAutomaticTokensPerDay)],['全局并发',`${fmt(policy.maxConcurrent)} 个`],['其中手动保留',`${fmt(policy.manualReserved)} 个`],['每资源并发',`${fmt(policy.maxPerResourceConcurrent)} 个`],['自动每小时请求',`${fmt(policy.maxAutomaticRequestsPerHour)} 次`]])}</div><div><h3>配置来源与域</h3>${pairs([['配置来源',facts.policySource === 'settings' ? '有效预算设置' : '部署加载器'],['账本域',`${facts.domain} · 修订 ${facts.admissionRevision}`],['窗口时区','UTC']])}</div></div></app-card>
       </details>
       <p class="detail-note">额度不等于余额或供应商收费；Profile 上限见调查 Profiles。${facts.automaticTriggerStatus === 'connected' ? '已确认当前配置范围内的持久自动入口证据；每次实时校验权限与预算。' : '尚未观察到持久自动入口证据，不能确认已接入。'}</p>`;
   }
   private renderUsage(facts: InvestigationUsageResponse) {
-    const rec = (facts as InvestigationUsageResponse & {
-      reconciliation?: {
-        requestId: string; operationId: string; state: keyof typeof stateLabels; mode: 'automatic' | 'manual';
-        currency: string; reservedTokens: number; chargedTokens: number; reservedCostMicros: number; chargedCostMicros: number;
-        usageStatus: 'available' | 'partial' | 'unavailable';
-        knownUsage: { inputTokens: number; cachedInputTokens: number; outputTokens: number } | null;
-        providerPending: boolean; pendingOperationId: string | null; settledAt: string | null; createdAt: string;
-      } | null;
-    }).reconciliation;
-    return html`<div class="metrics four">${stat('已知结算 Token',fmt(facts.settledTokens),`${fmt(facts.knownUsageCount)} 条已知用量`)}${stat('当前保留 Token',fmt(facts.outstandingTokens),'未释放的额度保留')}${stat('未知 / 待返回',`${fmt(facts.unknownUsageCount)} / ${fmt(facts.pendingUsageCount)}`,'不能当作零用量或零费用')}${stat('预留记录',fmt(facts.total),`${fmt(facts.groupCount)} 个账本分组`)}</div>
-      ${facts.unknownUsageCount || facts.pendingUsageCount || facts.items.some(item => item.unknownCostCount) ? html`<div class="notice"><div><strong>${fmt(facts.unknownUsageCount)} 条用量未知，${fmt(facts.pendingUsageCount)} 条待返回</strong>未知用量、待返回用量和缺费率仍保留额度，不能当作零费用。</div></div>` : nothing}
+    const rec = facts.reconciliation;
+    return html`<div class="metrics four">${stat('已知结算 Token',fmt(facts.settledTokens),`${fmt(facts.knownUsageCount)} 条已知用量`)}${stat('当前保留 Token',fmt(facts.outstandingTokens),'未释放的额度保留')}${stat('未知 / 待返回',`${fmt(facts.unknownUsageCount)} / ${fmt(facts.pendingUsageCount)}`,'不能当作零用量')}${stat('预留记录',fmt(facts.total),`${fmt(facts.groupCount)} 个账本分组`)}</div>
+      ${facts.unknownUsageCount || facts.pendingUsageCount ? html`<div class="notice"><div><strong>${fmt(facts.unknownUsageCount)} 条用量未知，${fmt(facts.pendingUsageCount)} 条待返回</strong>未知用量或待返回用量仍保留 Token 额度，不能当作零用量。</div></div>` : nothing}
       <div class="section-head"><div><h2>按请求 ID 核对单笔账本（对账）</h2><p class="caption">用于未知回执或待结算请求的逐笔核对（只读，不触发重放或自动结算）</p></div></div>
       <app-card>
         <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;">
@@ -591,11 +577,10 @@ export class InvestigationGovernancePage extends LitElement {
             ['创建时间 / 结算时间', `${rec.createdAt} / ${rec.settledAt ?? '尚未结算'}`],
           ])}</div>` : nothing}
       </app-card>
-      <div class="section-head"><div><h2>账本分组</h2><p class="caption">全部历史 · 全局管理汇总 · 按币种、状态及触发方式分组</p></div><button class="btn-ghost" @click=${() => { this.dialog = 'ledger'; }}>查看汇总口径</button></div>
-      <app-card .compact=${true}>${facts.items.length ? table([{key:'currency',label:'币种',width:'12%'},{key:'state',label:'账本状态',width:'22%'},{key:'mode',label:'触发方式',width:'14%'},{key:'count',label:'记录数',width:'12%'},{key:'cost',label:'已知结算估算',width:'22%'},{key:'action',label:'详情',width:'18%'}],facts.items.map(item => ({currency:item.currency,state:badge(stateLabels[item.state],item.unknownUsageCount || item.pendingUsageCount || item.unknownCostCount ? 'warn' : item.knownUsageCount ? 'ok' : 'muted'),mode:item.mode === 'manual' ? '手动' : '自动',count:fmt(item.count),cost:item.knownUsageCount > 0 && item.state === 'settled' && item.unknownCostCount < item.knownUsageCount ? html`${money(item.estimatedSettledCostMicros,item.currency)}${item.unknownCostCount ? html`<div class="entity-sub">部分已知估算 · ${fmt(item.unknownCostCount)} 条缺费率</div>` : nothing}` : '—',action:html`<button class="link" data-usage-group=${`${item.currency}/${item.state}/${item.mode}`} @click=${() => { this.group = item; this.dialog = 'group'; }}>查看分组 →</button>`}))) : html`<div class="empty-space"><app-empty-state icon="bar-chart" title=${facts.total === 0 ? '暂无持久用量' : '当前页暂无分组'} description="当前返回为空；未知用量会另行标记，不视为零费用。"></app-empty-state></div>`}
+      <div class="section-head"><div><h2>账本分组</h2><p class="caption">全部历史 · 全局管理汇总 · 按状态及触发方式分组</p></div><button class="btn-ghost" @click=${() => { this.dialog = 'ledger'; }}>查看汇总口径</button></div>
+      <app-card .compact=${true}>${facts.items.length ? table([{key:'state',label:'账本状态',width:'24%'},{key:'mode',label:'触发方式',width:'14%'},{key:'count',label:'记录数',width:'12%'},{key:'settled',label:'已知结算 Token',width:'18%'},{key:'outstanding',label:'当前保留 Token',width:'16%'},{key:'action',label:'详情',width:'16%'}],facts.items.map(item => ({state:badge(stateLabels[item.state],item.unknownUsageCount || item.pendingUsageCount ? 'warn' : item.knownUsageCount ? 'ok' : 'muted'),mode:item.mode === 'manual' ? '手动' : '自动',count:fmt(item.count),settled:item.knownUsageCount > 0 ? fmt(item.settledTokens) : '—',outstanding:fmt(item.outstandingTokens),action:html`<button class="link" data-usage-group=${`${item.state}/${item.mode}`} @click=${() => { this.group = item; this.dialog = 'group'; }}>查看分组 →</button>`}))) : html`<div class="empty-space"><app-empty-state icon="bar-chart" title=${facts.total === 0 ? '暂无持久用量' : '当前页暂无分组'} description="当前返回为空；未知用量会另行标记，不视为零用量。"></app-empty-state></div>`}
       <div class="paging"><span>当前分组 ${facts.items.length ? this.offset + 1 : 0}–${this.offset + facts.items.length} / ${facts.groupCount}</span><div class="row"><label>每页分组 <select aria-label="每页分组" .value=${String(this.limit)} @change=${(event: Event) => { this.limit = Number((event.target as HTMLSelectElement).value); void this.load(); }}>${[5,20,50].map(limit => html`<option value=${limit} .selected=${this.limit === limit}>${limit}</option>`)}</select></label><button class="btn-ghost" ?disabled=${this.offset === 0} @click=${() => this.load(Math.max(0,this.offset-this.limit))}>上一组页</button><button class="btn-ghost" ?disabled=${facts.nextOffset === null} @click=${() => this.load(facts.nextOffset!)}>下一组页</button></div></div></app-card>
-      ${facts.costs.length ? html`<div class="section-head"><h2>成本与额度</h2><span class="caption">不同币种独立展示</span></div><app-card .compact=${true}>${table([{key:'currency',label:'币种',width:'18%'},{key:'known',label:'已知结算估算',width:'28%'},{key:'held',label:'当前保留成本',width:'27%'},{key:'historical',label:'历史预留成本',width:'27%'}],facts.costs.map(cost => ({currency:cost.currency,known:money(cost.estimatedSettledCostMicros,cost.currency),held:money(cost.outstandingCostMicros,cost.currency),historical:money(cost.reservedCostMicros,cost.currency)})))}</app-card>` : nothing}
-      <p class="detail-note">费用为配置费率估算，非供应商实收；已知数值只覆盖可计量部分。输入 Token 包含缓存输入，不重复相加。按百万分之一货币单位计量的精确值在汇总及分组详情中保留。</p>`;
+      <p class="detail-note">输入 Token 包含缓存输入，不重复相加。未知或待返回用量保留预留 Token 额度，不按零用量统计。</p>`;
   }
   private renderDialog() {
     let title = '', body: unknown = nothing;
@@ -610,10 +595,10 @@ export class InvestigationGovernancePage extends LitElement {
         ['预算', budgetLabels[facts.budget.status]], ['执行模式', '只读']])}<p class="detail-note">主体、全部必需资源、工具策略和预算均逐次实时核验。缺少当前配置范围内的持久自动接管证据时不会宣称已接线；内部调查事件仅持久化，不触发自身调查。</p><details><summary>策略技术标识</summary><pre>${JSON.stringify(facts, null, 2)}</pre></details>`;
     } else if (this.dialog === 'ledger' && this.facts && this.kind === 'usage') {
       const facts = this.facts as InvestigationUsageResponse; title = '持久账本 · 汇总口径';
-      body = html`<div data-usage="totals">${pairs([['额度预留记录总数',fmt(facts.total)],['分组总数',fmt(facts.groupCount)],...Object.entries(stateLabels).map(([key,label]): [string,unknown] => [label,fmt(facts.counts[key as keyof typeof stateLabels])]),['已知用量数',fmt(facts.knownUsageCount)],['未知用量数',fmt(facts.unknownUsageCount)],['待返回用量数',fmt(facts.pendingUsageCount)],['历史预留 Token',fmt(facts.reservedTokens)],['当前保留 Token',fmt(facts.outstandingTokens)],['已知结算 Token',fmt(facts.settledTokens)]])}</div><p class="detail-note">发送前取消不代表供应商返回零用量。未知、待返回或缺费率部分未计入已知估算。</p><details><summary>精确成本值</summary>${facts.costs.map(cost => html`<div data-currency=${cost.currency}>${pairs([['币种',cost.currency],['历史预留成本',exactMoney(cost.reservedCostMicros,cost.currency)],['当前保留成本',exactMoney(cost.outstandingCostMicros,cost.currency)],['已知结算估算',exactMoney(cost.estimatedSettledCostMicros,cost.currency)]])}</div>`)}</details>`;
+      body = html`<div data-usage="totals">${pairs([['额度预留记录总数',fmt(facts.total)],['分组总数',fmt(facts.groupCount)],...Object.entries(stateLabels).map(([key,label]): [string,unknown] => [label,fmt(facts.counts[key as keyof typeof stateLabels])]),['已知用量数',fmt(facts.knownUsageCount)],['未知用量数',fmt(facts.unknownUsageCount)],['待返回用量数',fmt(facts.pendingUsageCount)],['历史预留 Token',fmt(facts.reservedTokens)],['当前保留 Token',fmt(facts.outstandingTokens)],['已知结算 Token',fmt(facts.settledTokens)]])}</div><p class="detail-note">发送前取消不代表供应商返回零用量。未知或待返回部分未计入已知结算小计。</p>`;
     } else if (this.dialog === 'group' && this.group) {
-      const item = this.group; title = `${item.currency} · ${stateLabels[item.state]} · ${item.mode === 'manual' ? '手动' : '自动'}`;
-      body = html`${pairs([['额度预留记录数',fmt(item.count)],['已知 / 未知 / 待返回用量数',`${fmt(item.knownUsageCount)} / ${fmt(item.unknownUsageCount)} / ${fmt(item.pendingUsageCount)}`],['已知输入 Token 小计',item.knownUsageCount ? fmt(item.knownInputTokens) : '未计量'],['其中缓存输入',item.knownUsageCount ? fmt(item.knownCachedInputTokens) : '未计量'],['已知输出 Token 小计',item.knownUsageCount ? fmt(item.knownOutputTokens) : '未计量'],['历史预留 / 当前保留 Token',`${fmt(item.reservedTokens)} / ${fmt(item.outstandingTokens)}`],['已知结算 Token',fmt(item.settledTokens)],['未知成本数（含缺费率）',fmt(item.unknownCostCount)]])}<p class="detail-note">${item.state === 'cancelled' ? '发送前取消未发送，不代表供应商返回零用量。' : '已知 Token 仅为小计；未知、待返回或缺费率部分未计入已知估算。'} 输入 Token 包含缓存输入，不重复相加。</p><details><summary>精确成本值</summary>${pairs([['历史预留成本',exactMoney(item.reservedCostMicros,item.currency)],['当前保留成本',exactMoney(item.outstandingCostMicros,item.currency)],['已知结算估算',item.knownUsageCount && item.unknownCostCount < item.knownUsageCount ? exactMoney(item.estimatedSettledCostMicros,item.currency) : '未计量']])}</details>`;
+      const item = this.group; title = `${stateLabels[item.state]} · ${item.mode === 'manual' ? '手动' : '自动'}`;
+      body = html`${pairs([['额度预留记录数',fmt(item.count)],['已知 / 未知 / 待返回用量数',`${fmt(item.knownUsageCount)} / ${fmt(item.unknownUsageCount)} / ${fmt(item.pendingUsageCount)}`],['已知输入 Token 小计',item.knownUsageCount ? fmt(item.knownInputTokens) : '未计量'],['其中缓存输入',item.knownUsageCount ? fmt(item.knownCachedInputTokens) : '未计量'],['已知输出 Token 小计',item.knownUsageCount ? fmt(item.knownOutputTokens) : '未计量'],['历史预留 / 当前保留 Token',`${fmt(item.reservedTokens)} / ${fmt(item.outstandingTokens)}`],['已知结算 Token',fmt(item.settledTokens)]])}<p class="detail-note">${item.state === 'cancelled' ? '发送前取消未发送，不代表供应商返回零用量。' : '已知 Token 仅为小计；未知或待返回部分未计入已知结算小计。'} 输入 Token 包含缓存输入，不重复相加。</p>`;
     }
     return html`<app-dialog .open=${!!this.dialog} size="xl" .title=${title} @app-dialog-close=${() => { this.dialog = ''; }}>${body}<div slot="footer"><button class="btn" @click=${() => { this.dialog = ''; }}>关闭</button></div></app-dialog>`;
   }

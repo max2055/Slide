@@ -215,14 +215,12 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
   let providerCalls = 0,
     toolCalls = 0;
   const policy = {
-    currency: 'USD',
     maxConcurrent: 4,
     manualReserved: 1,
     maxPerResourceConcurrent: 4,
     maxAutomaticRequestsPerHour: 20,
     maxAutomaticTokensPerDay: 256000,
     maxTotalTokensPerDay: 1000000,
-    maxCostMicrosPerDay: 10000000,
   };
   function fixture(
     options: {
@@ -306,9 +304,7 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       toolsForActor: () => (options.liveToolsRejected && registries++ > 0 ? new ToolRegistry() : tools),
       budget: {
         domain: 'test-investigation',
-        policy,
-        reserveCostMicros: 1000000,
-        prices: { input: 100, cachedInput: 50, output: 200 },
+        policy: { ...policy },
       },
     });
   }
@@ -363,7 +359,7 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ id: 'local', choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify({
         analysisVersion: 1, summary: '离线持久化验证，未证明目标健康。', claims: [], hypotheses: [], unresolvedQuestions: ['真实模型语义未验收。'], recommendations: [],
-      }) }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 20 } }));
+      }) }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, prompt_tokens_details: { cached_tokens: 8 }, completion_tokens: 20 } }));
     });
     await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
     const actual = new OpenAIProvider({ apiKey: 'offline-unused', model: 'local-readonly',
@@ -371,7 +367,7 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       baseURL: `http://127.0.0.1:${(server.address() as any).port}/v1` });
     const executor = new InvestigationExecutor({ pool: () => pool, authorization: new InvestigationAuthorization(contexts),
       providerForPurpose: async () => actual, toolsForActor: () => new ToolRegistry(),
-      budget: { domain: 'test-investigation', policy, reserveCostMicros: 1000000 } });
+      budget: { domain: 'test-investigation', policy } });
     const registry = new JobRegistry();
     const policies = new PolicyService(new MysqlPolicyStore(() => pool), packages,
       { exists: async () => true, inventory: async r => resource(r.id) }, () => new Date(now).toISOString());
@@ -412,6 +408,11 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       log.mockRestore();
     }
     expect((await rows('SELECT state FROM agent_runs WHERE id=?', [binding.runId]))[0].state).toBe('completed');
+    expect((await rows(`SELECT state, charged_tokens, charged_cost_micros, cost_status, usage_snapshot
+      FROM investigation_budget_ledger WHERE request_id=?`, [binding.requestId]))[0]).toMatchObject({
+      state: 'settled', charged_tokens: 40, charged_cost_micros: null, cost_status: 'not_applicable',
+      usage_snapshot: { inputTokens: 20, cachedInputTokens: 8, outputTokens: 20 },
+    });
     expect(sends).toBe(1);
     await expect(execute(executor)).rejects.toThrow('INVESTIGATION_FENCE_LOST');
     expect(await queue.claim('after-completion', 30, { types: ['investigation.execute'], exclude: false })).toBeNull();
@@ -566,7 +567,7 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
         await pool.execute("UPDATE users SET session_version=session_version-1 WHERE id=?", [serviceId]);
         expect(await snapshot()).toEqual(before);
         const refusedBridge = new InvestigationSessionBridge(() => pool, new InvestigationAuthorization(contexts),
-          { domain: 'test-continuation-refusal', policy: { ...policy, maxCostMicrosPerDay: 1 } });
+          { domain: 'test-continuation-refusal', policy: { ...policy, maxAutomaticTokensPerDay: 1, maxTotalTokensPerDay: 1 } });
         await expect(refusedBridge.admit(owner, { investigationId: binding.investigationId, message: 'budget must refuse',
           expectedVersion: Number(inv.version), idempotencyKey: randomUUID(), continuationOf: previous }))
           .rejects.toThrow('INVESTIGATION_BUDGET_EXHAUSTED');
@@ -653,7 +654,7 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
         const [result] = await rows('SELECT * FROM investigation_results WHERE investigation_id=? ORDER BY version DESC LIMIT 1', [binding.investigationId]);
         const previous = { requestId: binding.requestId, runId: run.id, resultVersion: Number(result.version) };
         const records = await bridge.storeFor(owner).transaction(c => assertKnownPartial(c, binding.investigationId, previous));
-        expect(records.allocation).toMatchObject({ state: 'cancelled', sent_at: null, charged_tokens: 0, cost_status: 'known', usage_snapshot: null, settlement_hash: null });
+        expect(records.allocation).toMatchObject({ state: 'cancelled', sent_at: null, charged_tokens: 0, charged_cost_micros: null, cost_status: 'not_applicable', usage_snapshot: null, settlement_hash: null });
         const sourceId = randomUUID(), operationId = randomUUID();
         await queue.enqueue({ id: sourceId, type: 'qualification.source', schemaVersion: 1,
           payload: { operationId, phase: 'investigate' }, idempotencyKey: `v23-source:${operationId}`, maxAttempts: 1 });
@@ -708,8 +709,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
         cooldownMs: 60000,
         criticalSingle: true,
         reserveTokens,
-        reserveCostMicros: 1000000,
-        prices: { input: 100, cachedInput: 50, output: 200 },
       },
     };
     const ingest = new MysqlOperationalEventIngest(
@@ -788,7 +787,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       expect(await ledger().read(admitted.id)).toMatchObject({
         state: 'cancelled',
         chargedTokens: 0,
-        chargedCostMicros: 0,
       });
     } finally {
       await app.close();
@@ -810,7 +808,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
         mode: 'manual',
         profile: INVESTIGATION_PROFILES.ops,
         reserveTokens: 32000,
-        reserveCostMicros: 1000000,
       });
     return request;
   }
@@ -866,7 +863,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       expect(await ledger().read(allocation.id)).toMatchObject({
         state: 'cancelled',
         chargedTokens: 0,
-        chargedCostMicros: 0,
       });
       expect((await httpCancel(request)).statusCode).toBe(202);
       expect(await cancelSnapshot(request)).toEqual(original);
@@ -884,7 +880,8 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
         expect(state.allocations[0]).toMatchObject({
           state: 'cancelled',
           charged_tokens: 0,
-          charged_cost_micros: 0,
+          charged_cost_micros: null,
+          cost_status: 'not_applicable',
         });
     },
   );
@@ -926,7 +923,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       expect(after).toMatchObject({
         state: ['settled', 'cancelled'].includes(state) ? state : 'unknown',
         chargedTokens: before.chargedTokens,
-        chargedCostMicros: before.chargedCostMicros,
       });
       expect((await rows('SELECT state FROM agent_runs WHERE id=?', [binding.runId]))[0].state).toBe(
         'running',
@@ -946,7 +942,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       expect(await ledger().read(allocation.id)).toMatchObject({
         state: 'unknown',
         chargedTokens: 32000,
-        chargedCostMicros: 1000000,
       });
     },
   );
@@ -1061,8 +1056,12 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     const committed = await cancelSnapshot(request);
     expect(committed.allocations[0]).toMatchObject({
       state: 'cancelled',
+      sent_at: null,
       charged_tokens: 0,
-      charged_cost_micros: 0,
+      charged_cost_micros: null,
+      cost_status: 'not_applicable',
+      usage_snapshot: null,
+      settlement_hash: null,
     });
     expect((await httpCancel(request)).statusCode).toBe(202);
     expect(await cancelSnapshot(request)).toEqual(committed);
@@ -1094,9 +1093,9 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     const result = await ledger().read(allocation.id);
     if (sent.status === 'fulfilled') {
       expect(sent.value.dispatchAllowed).toBe(true);
-      expect(result).toMatchObject({ state: 'unknown', chargedTokens: 32000, chargedCostMicros: 1000000 });
+      expect(result).toMatchObject({ state: 'unknown', chargedTokens: 32000 });
     } else {
-      expect(result).toMatchObject({ state: 'cancelled', chargedTokens: 0, chargedCostMicros: 0 });
+      expect(result).toMatchObject({ state: 'cancelled', chargedTokens: 0 });
     }
   });
   it.each(['lease', 'fence'])(
@@ -1139,7 +1138,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       mode: 'manual',
       profile: INVESTIGATION_PROFILES.ops,
       reserveTokens: 32000,
-      reserveCostMicros: budget.reserveCostMicros,
     });
     expect(reserved.accepted).toBe(true);
     const secret = randomUUID(),
@@ -1157,7 +1155,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
         expect(await productionLedger.read(reserved.reservation.id)).toMatchObject({
           state: 'cancelled',
           chargedTokens: 0,
-          chargedCostMicros: 0,
         });
     } finally {
       await app.close();
@@ -1239,8 +1236,8 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       operation_id: `request:${binding.requestId}`,
       state: 'settled',
       charged_tokens: 60,
-      charged_cost_micros: 1,
-      cost_status: 'known',
+      charged_cost_micros: null,
+      cost_status: 'not_applicable',
     });
     expect(providerCalls).toBe(2);
     expect(toolCalls).toBe(1);
@@ -1367,7 +1364,7 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
   });
   it('activates a rotated admission policy for new Runs while an in-flight Run keeps its original domain', async () => {
     const admissionPolicy = { maxConcurrent: 2, manualReserved: 1, maxPerResourceConcurrent: 2,
-      maxAutomaticRequestsPerHour: 7, maxAutomaticTokensPerDay: 900_000, maxTotalTokensPerDay: 900_000, maxCostMicrosPerDay: 8_000_000 };
+      maxAutomaticRequestsPerHour: 7, maxAutomaticTokensPerDay: 900_000, maxTotalTokensPerDay: 900_000 };
     const stored = { schemaVersion: 1, version: 1,
       runtime: { contextWindowTokens: 32768, outputTokens: 4096, summaryOutputTokens: 4096, maxExecutionTokens: 32768 },
       profileLimits: { deadlineMs: 600_000, maxToolCalls: 36, maxProviderAttempts: 8, maxRows: 200, maxBytes: 128_000, maxWindowMs: 3_600_000 },
@@ -1388,7 +1385,7 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       .toEqual([{ domain: 'test-investigation:v2', state: 'settled', charged_tokens: 60 }]);
     const [oldDomain] = await rows('SELECT policy_snapshot FROM investigation_budget_domains WHERE domain_key=?', ['test-investigation:v2']);
     expect(typeof oldDomain.policy_snapshot === 'string' ? JSON.parse(oldDomain.policy_snapshot) : oldDomain.policy_snapshot)
-      .toEqual({ currency: 'USD', ...admissionPolicy });
+      .toEqual(admissionPolicy);
     expect(await rows('SELECT domain_key FROM investigation_budget_domains WHERE domain_key=?', ['test-investigation:v3'])).toHaveLength(0);
     const settled = await rows('SELECT * FROM investigation_budget_ledger');
     // A brand-new admission after the rotation resolves the new revision.
@@ -1399,7 +1396,7 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     expect(await rows('SELECT * FROM investigation_budget_ledger WHERE request_id <> ?', [binding.requestId])).toEqual(settled);
     const [newDomain] = await rows('SELECT policy_snapshot FROM investigation_budget_domains WHERE domain_key=?', ['test-investigation:v3']);
     expect(typeof newDomain.policy_snapshot === 'string' ? JSON.parse(newDomain.policy_snapshot) : newDomain.policy_snapshot)
-      .toEqual({ currency: 'USD', ...rotated.admission.policy });
+      .toEqual(rotated.admission.policy);
   }, 30_000);
   it('settles a metered length terminal through core checkpoint, durable result and a fresh executor without replay', async () => {
     const b9 = JSON.parse((await import('node:fs')).readFileSync(new URL('./fixtures/ops-output-b9-20261022.json', import.meta.url), 'utf8'));
@@ -1608,7 +1605,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     expect(await ledger().read(admitted.id)).toMatchObject({
       state: 'unknown',
       chargedTokens: 32000,
-      chargedCostMicros: 1000000,
     });
     await execute(executor);
     expect(providerCalls).toBe(0);
@@ -1647,7 +1643,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     expect(await ledger().read(admitted.id)).toMatchObject({
       state: 'cancelled',
       chargedTokens: 0,
-      chargedCostMicros: 0,
     });
   });
   it('receipt mutated during tool I/O is revalidated before the next provider intent', async () => {
@@ -1710,7 +1705,7 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       Object.assign(policy, saved);
     }
   });
-  it('trusted manual request with receipt reuses original token/cost allocation and its request operation', async () => {
+  it('trusted manual request with receipt reuses original Token allocation and its request operation', async () => {
     const receipt = await tx((c) =>
       ledger().reserveExecutionInTransaction(c, {
         requestId: binding.requestId,
@@ -1718,8 +1713,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
         mode: 'manual',
         profile: INVESTIGATION_PROFILES.ops,
         reserveTokens: 32000,
-        reserveCostMicros: 1000000,
-        prices: { input: 100, cachedInput: 50, output: 200 },
       }),
     );
     expect(receipt.accepted).toBe(true);
@@ -1784,7 +1777,7 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     const ledger = (
       await rows('SELECT *, CAST(operation_id AS CHAR) AS operation_id FROM investigation_budget_ledger')
     )[0];
-    expect(ledger).toMatchObject({ state: 'settled', charged_tokens: 60, cost_status: 'known' });
+    expect(ledger).toMatchObject({ state: 'settled', charged_tokens: 60, charged_cost_micros: null, cost_status: 'not_applicable' });
     expect(ledger.usage_snapshot).toEqual({ inputTokens: 40, cachedInputTokens: 10, outputTokens: 20 });
     const before = await rows('SELECT * FROM agent_canonical_facts');
     expect((await execute(executor)).state).toBe('completed');
@@ -1796,8 +1789,8 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     expect(terminal.error).toBeNull();
     expect(terminal.state).toBe('completed');
     expect(
-      (await rows('SELECT state, charged_tokens, charged_cost_micros FROM investigation_budget_ledger'))[0],
-    ).toMatchObject({ state: 'unknown', charged_tokens: 32000, charged_cost_micros: 1000000 });
+      (await rows('SELECT state, charged_tokens, charged_cost_micros, cost_status FROM investigation_budget_ledger'))[0],
+    ).toMatchObject({ state: 'unknown', charged_tokens: 32000, charged_cost_micros: null, cost_status: 'not_applicable' });
   });
   it('provider exception after intent never retries and remains partial/unknown without refund', async () => {
     const executor = fixture({
@@ -1869,8 +1862,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
           mode: 'automatic',
           profile: INVESTIGATION_PROFILES.ops,
           reserveTokens: 32000,
-          reserveCostMicros: 1000000,
-          prices: { input: 100, cachedInput: 50, output: 200 },
         }),
       );
     expect((await execute(fixture())).state).toBe('completed');
@@ -1909,9 +1900,11 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     expect(toolCalls).toBe(mode === 'keep' ? 1 : 0);
   });
   it('budget rejection prevents any model/tool call and releases active request', async () => {
-    policy.maxCostMicrosPerDay = 1;
+    policy.maxAutomaticTokensPerDay = 1;
+    policy.maxTotalTokensPerDay = 1;
     const executor = fixture();
-    policy.maxCostMicrosPerDay = 10000000;
+    policy.maxAutomaticTokensPerDay = 256000;
+    policy.maxTotalTokensPerDay = 1000000;
     {
       expect((await execute(executor)).state).toBe('failed');
       expect(providerCalls).toBe(0);
@@ -2300,7 +2293,6 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       expect(await ledger().read(allocation.id)).toMatchObject({
         state: 'unknown',
         chargedTokens: 32000,
-        chargedCostMicros: 1000000,
       });
       expect(
         await store.claim('after-crash-cancel', 60, { types: ['investigation.execute'], exclude: false }),

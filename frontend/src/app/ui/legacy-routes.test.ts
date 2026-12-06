@@ -45,7 +45,7 @@ describe('retired route compatibility', () => {
   it.each([[], ['llm:view'], ['ai:view'], ['config:manage']].map(permissions => ({ permissions })))(
     'explains missing usage access without an inaccessible action (%j)', async ({ permissions }) => {
       const notice = await open('/llm-usage', permissions);
-      expect(notice?.textContent).toContain('当前账号无权访问调查用量与成本');
+      expect(notice?.textContent).toContain('当前账号无权访问调查 Token 用量');
       expect(notice?.querySelector('a')).toBeNull();
     },
   );

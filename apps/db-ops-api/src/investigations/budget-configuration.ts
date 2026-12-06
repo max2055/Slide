@@ -5,12 +5,10 @@ import type { BudgetPolicy } from './budget-ledger.js';
  * no durable setting exists. */
 export const DEFAULT_MAX_TOTAL_TOKENS_PER_DAY = 5_000_000;
 export const DEFAULT_MAX_AUTOMATIC_TOKENS_PER_DAY = 5_000_000;
-export const DEFAULT_MAX_COST_MICROS_PER_DAY = 10_000_000;
 
 export interface InvestigationBudgetConfiguration {
   maxExecutionTokens?: number;
   domain: string;
-  reserveCostMicros: number;
   policy: BudgetPolicy;
 }
 
@@ -30,9 +28,7 @@ export function investigationBudgetConfiguration(env: NodeJS.ProcessEnv = proces
   const domain = env.INVESTIGATION_BUDGET_DOMAIN ?? 'investigation-v1';
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(domain)) throw new Error('INVESTIGATION_BUDGET_DOMAIN');
   return { ...(maxExecutionTokens === undefined ? {} : { maxExecutionTokens }), domain,
-    reserveCostMicros: Number(env.INVESTIGATION_RESERVED_COST_MICROS ?? 1_000_000),
-    policy: { currency: 'USD', maxConcurrent: 4, manualReserved: 1, maxPerResourceConcurrent: 2,
+    policy: { maxConcurrent: 4, manualReserved: 1, maxPerResourceConcurrent: 2,
       maxAutomaticRequestsPerHour: 20, maxAutomaticTokensPerDay,
-      maxTotalTokensPerDay: DEFAULT_MAX_TOTAL_TOKENS_PER_DAY,
-      maxCostMicrosPerDay: Number(env.INVESTIGATION_DAILY_COST_MICROS ?? DEFAULT_MAX_COST_MICROS_PER_DAY) } };
+      maxTotalTokensPerDay: DEFAULT_MAX_TOTAL_TOKENS_PER_DAY } };
 }

@@ -5,10 +5,10 @@ import { INVESTIGATION_PROFILES, investigationProfileHash } from '../../apps/db-
 test.use({ viewport: { width: 1440, height: 900 }, colorScheme: 'light' });
 
 const output = process.env.MAX157_OUTPUT_DIR ?? 'test-results/max157-ui-acceptance';
-const policy = { currency:'USD',maxConcurrent:4,manualReserved:1,maxPerResourceConcurrent:1,maxAutomaticRequestsPerHour:60,maxAutomaticTokensPerDay:500000,maxTotalTokensPerDay:1000000,maxCostMicrosPerDay:10000000 };
-const admissionPolicy = { maxConcurrent:4,manualReserved:1,maxPerResourceConcurrent:1,maxAutomaticRequestsPerHour:60,maxAutomaticTokensPerDay:500000,maxTotalTokensPerDay:1000000,maxCostMicrosPerDay:10000000 };
-const group = { state:'settled',mode:'manual',currency:'USD',count:2,knownUsageCount:2,unknownUsageCount:0,pendingUsageCount:0,knownInputTokens:12000,knownCachedInputTokens:4000,knownOutputTokens:6000,reservedTokens:64000,outstandingTokens:0,settledTokens:18000,reservedCostMicros:200000,outstandingCostMicros:0,estimatedSettledCostMicros:140000,unknownCostCount:0 };
-const groups = [group,{...group,state:'unknown',knownUsageCount:0,unknownUsageCount:2,knownInputTokens:0,knownCachedInputTokens:0,knownOutputTokens:0,settledTokens:0,outstandingTokens:64000,outstandingCostMicros:200000,estimatedSettledCostMicros:0},...Array.from({length:4},(_,i) => ({...group,currency:i % 2 ? 'EUR':'USD',state:['sent','reserved','cancelled','settled'][i]}))];
+const policy = { maxConcurrent:4,manualReserved:1,maxPerResourceConcurrent:1,maxAutomaticRequestsPerHour:60,maxAutomaticTokensPerDay:500000,maxTotalTokensPerDay:1000000 };
+const admissionPolicy = { maxConcurrent:4,manualReserved:1,maxPerResourceConcurrent:1,maxAutomaticRequestsPerHour:60,maxAutomaticTokensPerDay:500000,maxTotalTokensPerDay:1000000 };
+const group = { state:'settled',mode:'manual',count:2,knownUsageCount:2,unknownUsageCount:0,pendingUsageCount:0,knownInputTokens:12000,knownCachedInputTokens:4000,knownOutputTokens:6000,reservedTokens:64000,outstandingTokens:0,settledTokens:18000 };
+const groups = [group,{...group,state:'unknown',knownUsageCount:0,unknownUsageCount:2,knownInputTokens:0,knownCachedInputTokens:0,knownOutputTokens:0,settledTokens:0,outstandingTokens:64000},...(['sent','reserved','cancelled'] as const).map(state => ({...group,state})),{...group,state:'settled',mode:'automatic'}];
 const manifest = {releaseId:'source-acceptance',commitSha:'8bdd8a3c09ae5d9f5e5436f6f26153bdcddb6737',treeDigest:'a'.repeat(64),signature:'acceptance-signature',repository:{origin:'https://github.com',ref:'main'},completeness:'partial',verification:{status:'repository-unbound',reason:'SOURCE_DEPLOYMENT_UNKNOWN'},files:Array.from({length:1971},(_,i) => ({path:`packages/agent-core/src/collectors/group-${Math.floor(i/50)+1}/resource-collector-${i+1}.ts`,bytes:1248+i*13,digest:'b'.repeat(64)})),skippedFiles:Array.from({length:123},(_,i) => ({path:`config/group-${i+1}/config-${i+1}.json`,reason:i % 2 ? 'SOURCE_BINARY_FILE':'SOURCE_SYMLINK_SKIPPED'})),warnings:[{path:'src/retained.ts',reason:'SOURCE_LARGE_FILE'}]};
 // Controlled policy facts only; the real API/UI contract is exercised by the
 // T06 Playwright spec against an isolated MySQL service.
@@ -24,7 +24,7 @@ const policyFacts = (mode: string) => mode === 'empty' ? {
   entry:{status:'not_connected',observedReceiptCount:0,lastObservedAt:null,witnessTypes:[]},
   receipts:{total:0,accepted:0,suppressed:0,pending:0,unknown:0,lastStatus:null,lastReason:null,lastAttemptAt:null},
   execution:{observed:0,accepted:0,running:0,completed:0,failed:0,partial:0,timed_out:0,cancelled:0,suppressed:0,unknown:0,lastStatus:null,lastAt:null},
-  budget:{status:'uninitialized',quotaReached:false,capacityReached:false,reserveTokens:32000,reserveCostMicros:100000,admissionReasons:[]},
+  budget:{status:'uninitialized',quotaReached:false,capacityReached:false,reserveTokens:32000,admissionReasons:[]},
   blockers:[{code:'SERVICE_IDENTITY_NOT_CONFIGURED',layer:'configuration',remediation:'deployment_environment'},
     {code:'RESOURCE_SCOPE_NOT_CONFIGURED',layer:'configuration',remediation:'deployment_environment'},
     {code:'INVESTIGATION_SWITCH_DISABLED',layer:'switch',remediation:'deployment_environment'}],
@@ -39,7 +39,7 @@ const policyFacts = (mode: string) => mode === 'empty' ? {
   entry:{status:'connected',observedReceiptCount:1,lastObservedAt:'2026-10-25T00:00:00.000Z',witnessTypes:['database']},
   receipts:{total:1,accepted:1,suppressed:0,pending:0,unknown:0,lastStatus:'accepted',lastReason:null,lastAttemptAt:'2026-10-25T00:00:00.000Z'},
   execution:{observed:1,accepted:0,running:0,completed:1,failed:0,partial:0,timed_out:0,cancelled:0,suppressed:0,unknown:0,lastStatus:'completed',lastAt:'2026-10-25T00:05:00.000Z'},
-  budget:{status:'matching',quotaReached:false,capacityReached:false,reserveTokens:32000,reserveCostMicros:100000,admissionReasons:[]},
+  budget:{status:'matching',quotaReached:false,capacityReached:false,reserveTokens:32000,admissionReasons:[]},
   blockers:[],
 };
 
@@ -63,7 +63,7 @@ async function fixture(page: Page, mode = 'normal', theme = 'light', accent = '#
     if (path === '/api/platform/source/manifest') body = manifest;
     if (path === '/api/investigation-profiles') body = {items:Object.values(INVESTIGATION_PROFILES).map(profile => ({profile,profileHash:investigationProfileHash(profile),toolAvailability:'not_evaluated',outputSchemaId:'InvestigationResult'}))};
     if (path === '/api/investigation-policies') body = policyFacts(mode);
-    if (path === '/api/investigation-budget') body = {source:'investigationBudgetConfiguration',policy,reserveCostMicros:100000,persistedPolicy:mode === 'empty'?null:{...policy,maxTotalTokensPerDay:mode === 'conflict'?800000:policy.maxTotalTokensPerDay},admissionStatus:mode === 'empty'?'uninitialized':mode === 'conflict'?'conflict':'matching',automaticTriggerStatus:'connected',domain:'investigation-v1',admissionRevision:1,policySource:'configuration'};
+    if (path === '/api/investigation-budget') body = {source:'investigationBudgetConfiguration',policy,persistedPolicy:mode === 'empty'?null:{...policy,maxTotalTokensPerDay:mode === 'conflict'?800000:policy.maxTotalTokensPerDay},admissionStatus:mode === 'empty'?'uninitialized':mode === 'conflict'?'conflict':'matching',automaticTriggerStatus:'connected',domain:'investigation-v1',admissionRevision:1,policySource:'configuration'};
     if (path === '/api/investigation-budget/effective') {
       const runtime = {contextWindowTokens:1000000,outputTokens:16384,summaryOutputTokens:16384,maxExecutionTokens:1000000};
       const profileLimits = {deadlineMs:600000,maxToolCalls:36,maxProviderAttempts:8,maxRows:200,maxBytes:128000,maxWindowMs:3600000};
@@ -75,7 +75,7 @@ async function fixture(page: Page, mode = 'normal', theme = 'light', accent = '#
         capabilityVerified:true,
         admission:{domain:'investigation-v1',revision:1,source:mode === 'empty'?'defaults':'settings'}};
     }
-    if (path === '/api/investigation-usage') { const offset = Number(url.searchParams.get('offset') ?? 0),limit = Number(url.searchParams.get('limit') ?? 20); body = {total:mode === 'empty'?0:12,groupCount:mode === 'empty'?0:6,counts:{reserved:2,sent:2,settled:4,unknown:2,cancelled:2},knownUsageCount:4,unknownUsageCount:2,pendingUsageCount:2,reservedTokens:384000,outstandingTokens:192000,settledTokens:36000,costs:mode === 'empty'?[]:[{currency:'USD',reservedCostMicros:1200000,outstandingCostMicros:600000,estimatedSettledCostMicros:280000}],items:mode === 'empty'?[]:groups.slice(offset,offset+limit),nextOffset:mode !== 'empty' && offset+limit<groups.length?offset+limit:null}; }
+    if (path === '/api/investigation-usage') { const offset = Number(url.searchParams.get('offset') ?? 0),limit = Number(url.searchParams.get('limit') ?? 20); body = {total:mode === 'empty'?0:12,groupCount:mode === 'empty'?0:6,counts:{reserved:2,sent:2,settled:4,unknown:2,cancelled:2},knownUsageCount:4,unknownUsageCount:2,pendingUsageCount:2,reservedTokens:384000,outstandingTokens:192000,settledTokens:36000,items:mode === 'empty'?[]:groups.slice(offset,offset+limit),nextOffset:mode !== 'empty' && offset+limit<groups.length?offset+limit:null}; }
     if (path === '/api/resources') body = {items:[{resource:{type:'instance',id:1},label:'订单数据库',status:'online',attributes:{}}]};
     if (path.endsWith('/evidence')) body = {generatedAt:new Date().toISOString(),facts:mode === 'empty'?[]:Array.from({length:4},(_,i) => ({id:`evidence-${i}`,kind:'observation',status:'fact',quality:i===3?'degraded':'good',observedAt:i===3?'2020-01-01T00:00:00Z':new Date().toISOString(),validUntil:i===3?'2020-01-01T01:00:00Z':new Date(Date.now()+300000).toISOString(),source:'metrics',correlationId:'controlled-correlation',payload:{metricId:['cpu','disk_usage','connections','memory_usage'][i],value:i===3?null:[92.4,57.1,410][i]}})),inferences:[],hypotheses:[],gaps:mode === 'empty'?['OBSERVATIONS_EMPTY']:['EVIDENCE_STALE'],truncated:mode==='truncated'};
     if (path.endsWith('/diagnose-agent')) { calls++;body={analysisId:42,status:'queued'}; }
@@ -148,7 +148,7 @@ for (const mode of ['empty','failed','forbidden','loading','conflict','unknown',
 });
 test('usage unknown detail does not imply measured zero',async ({page}) => {
   await fixture(page);await page.goto('/settings/ai/usage');
-  await page.locator('[data-usage-group="USD/unknown/manual"]').click();await expect(page.locator('app-dialog').filter({has:page.locator('dialog[open]')})).toContainText('未计量');await capture(page,'usage-unknown-detail-1440-light');
+  await page.locator('[data-usage-group="unknown/manual"]').click();await expect(page.locator('app-dialog').filter({has:page.locator('dialog[open]')})).toContainText('未计量');await capture(page,'usage-unknown-detail-1440-light');
   await page.keyboard.press('Escape');await page.getByRole('combobox',{name:'每页分组'}).selectOption('5');await expect(page.locator('[data-usage-group]')).toHaveCount(5);await page.getByRole('button',{name:'下一组页'}).click();await expect(page.locator('[data-usage-group]')).toHaveCount(1);
 });
 for (const mode of ['empty','loading','failed','forbidden']) test(`all four governance pages: ${mode}`,async ({page}) => {

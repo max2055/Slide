@@ -101,6 +101,27 @@ describe('known terminal partial and complete inherited source chain', () => {
     await expect(f.check()).resolves.toEqual(f.parts[0]);
     expect(f.parts).toEqual(before); expect(f.counters.writes).toBe(0);
   });
+  it('accepts cancelled Token reservations and preserves historical monetary fields in the source audit', async () => {
+    const modern = fixture();
+    const mp = modern.parts[0];
+    mp.allocation.reserved_cost_micros = null as any;
+    mp.allocation.charged_cost_micros = null as any;
+    mp.allocation.cost_status = 'not_applicable';
+    delete (mp.allocation.reservation_snapshot as any).reserveCostMicros;
+    modern.rehash();
+    await expect(modern.check()).resolves.toEqual(mp);
+    await expect(modern.record()).resolves.toBeTypeOf('string');
+    expect(modern.counters).toEqual({ writes: 1, commits: 1, rollbacks: 0 });
+
+    const legacy = fixture(), lp = legacy.parts[0];
+    lp.allocation.charged_cost_micros = 1000;
+    lp.allocation.cost_status = 'reserved';
+    legacy.rehash();
+    await expect(legacy.check()).resolves.toEqual(lp);
+    lp.allocation.charged_cost_micros = 2000;
+    await expect(legacy.record()).rejects.toThrow('AUDIT_PARTIAL_BINDING');
+    expect(legacy.counters.writes).toBe(0);
+  });
   it('retains exact settled usage matching', async () => {
     const f = fixture(), p = f.parts[0];
     Object.assign(p.allocation, { state: 'settled', sent_at: new Date(), usage_snapshot: zero(), settlement_hash: 'b'.repeat(64) });
@@ -110,8 +131,8 @@ describe('known terminal partial and complete inherited source chain', () => {
   });
   const mutations: Record<string, (p: ReturnType<typeof partial>) => void> = {
     sent: p => { p.allocation.sent_at = new Date() as any; },
-    charged: p => { p.allocation.charged_tokens = 1; }, cost: p => { p.allocation.charged_cost_micros = 1; },
-    unknownCost: p => { p.allocation.cost_status = 'unknown'; }, unknownUsage: p => { p.run.result_json.investigationExecution.usageUnknown = true; },
+    charged: p => { p.allocation.charged_tokens = 1; },
+    unknownUsage: p => { p.run.result_json.investigationExecution.usageUnknown = true; },
     usage: p => { p.run.result_json.investigationExecution.usage.inputTokens = 1; },
     cache: p => { p.run.result_json.investigationExecution.usage.cachedInputTokens = 1; },
     output: p => { p.run.result_json.investigationExecution.usage.outputTokens = 1; },

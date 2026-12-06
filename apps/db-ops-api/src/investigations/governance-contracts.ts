@@ -7,9 +7,9 @@ const nullableCount = Type.Union([count, Type.Null()]);
 const isoInstant = '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{3})?Z$';
 const states = Type.Object({ reserved: count, sent: count, settled: count, unknown: count, cancelled: count }, strict);
 export const InvestigationBudgetPolicySchema = Type.Object({
-  currency: Type.String({ pattern: '^[A-Z]{3}$' }), maxConcurrent: count, manualReserved: count,
+  maxConcurrent: count, manualReserved: count,
   maxPerResourceConcurrent: count, maxAutomaticRequestsPerHour: count,
-  maxAutomaticTokensPerDay: count, maxTotalTokensPerDay: count, maxCostMicrosPerDay: count,
+  maxAutomaticTokensPerDay: count, maxTotalTokensPerDay: count,
 }, strict);
 
 // Read-only automatic-analysis facts. Configuration completeness, switches,
@@ -26,10 +26,10 @@ export const InvestigationPolicyBlockerCodeSchema = Type.Union([
   Type.Literal('BUDGET_UNINITIALIZED'), Type.Literal('BUDGET_CONFLICT'), Type.Literal('BUDGET_QUOTA_REACHED'),
   Type.Literal('BUDGET_CAPACITY_REACHED'), Type.Literal('ENTRY_NOT_OBSERVED'),
 ]);
-// Reasons a new automatic reservation would be refused right now. Quota and
-// cost limits are durable; concurrency reasons are an instantaneous snapshot.
+// Reasons a new automatic reservation would be refused right now. Token and
+// frequency limits are durable; concurrency reasons are an instantaneous snapshot.
 export const InvestigationAdmissionReasonSchema = Type.Union([
-  Type.Literal('AUTOMATIC_DAILY_TOKENS'), Type.Literal('TOTAL_DAILY_TOKENS'), Type.Literal('DAILY_COST'),
+  Type.Literal('AUTOMATIC_DAILY_TOKENS'), Type.Literal('TOTAL_DAILY_TOKENS'),
   Type.Literal('AUTOMATIC_FREQUENCY'), Type.Literal('GLOBAL_CONCURRENCY'), Type.Literal('MANUAL_CAPACITY_RESERVED'),
   Type.Literal('RESOURCE_CONCURRENCY'),
 ]);
@@ -105,8 +105,8 @@ export const InvestigationPoliciesResponseSchema = Type.Object({
     // check could not be evaluated, not that a new request would be accepted.
     quotaReached: Type.Boolean(),
     capacityReached: Type.Boolean(),
-    reserveTokens: count, reserveCostMicros: count,
-    admissionReasons: Type.Array(InvestigationAdmissionReasonSchema, { maxItems: 7 }),
+    reserveTokens: count,
+    admissionReasons: Type.Array(InvestigationAdmissionReasonSchema, { maxItems: 6 }),
   }, strict),
   automaticAnalysisStatus: Type.Union([Type.Literal('available'), Type.Literal('unverified'), Type.Literal('blocked')]),
   blockers: Type.Array(Type.Object({
@@ -120,7 +120,7 @@ export const InvestigationPoliciesResponseSchema = Type.Object({
 }, { ...strict, $id: 'InvestigationPoliciesResponse' });
 export const InvestigationBudgetResponseSchema = Type.Object({
   schemaVersion: Type.Literal(1), source: Type.Literal('investigationBudgetConfiguration'),
-  policy: InvestigationBudgetPolicySchema, reserveCostMicros: count,
+  policy: InvestigationBudgetPolicySchema,
   persistedPolicy: Type.Union([InvestigationBudgetPolicySchema, Type.Null()]),
   admissionStatus: Type.Union([Type.Literal('uninitialized'), Type.Literal('matching'), Type.Literal('conflict')]),
   automaticTriggerStatus: Type.Union([Type.Literal('not_connected'), Type.Literal('connected')]), window: Type.Literal('UTC_admission_day_and_hour'),
@@ -134,11 +134,8 @@ export const InvestigationUsageReconciliationSchema = Type.Object({
   operationId: Type.String({ minLength: 1, maxLength: 256 }),
   state: Type.Union(['reserved', 'sent', 'settled', 'unknown', 'cancelled'].map(value => Type.Literal(value))),
   mode: Type.Union([Type.Literal('automatic'), Type.Literal('manual')]),
-  currency: Type.String({ pattern: '^[A-Z]{3}$' }),
   reservedTokens: count,
   chargedTokens: count,
-  reservedCostMicros: count,
-  chargedCostMicros: count,
   usageStatus: Type.Union([Type.Literal('available'), Type.Literal('partial'), Type.Literal('unavailable')]),
   knownUsage: Type.Union([Type.Object({
     inputTokens: count, cachedInputTokens: count, outputTokens: count,
@@ -151,22 +148,18 @@ export const InvestigationUsageReconciliationSchema = Type.Object({
 
 export const InvestigationUsageResponseSchema = Type.Object({
   schemaVersion: Type.Literal(1), accessScope: Type.Literal('global_config_management'),
-  window: Type.Literal('all_history'), costSemantics: Type.Literal('rate_estimate_not_provider_invoice'),
+  window: Type.Literal('all_history'),
   tokenSemantics: Type.Literal('input_includes_cached_input'),
   total: count, counts: states, knownUsageCount: count, unknownUsageCount: count, pendingUsageCount: count,
   reservedTokens: count, outstandingTokens: count, settledTokens: count,
-  costs: Type.Array(Type.Object({ currency: Type.String({ pattern: '^[A-Z]{3}$' }),
-    reservedCostMicros: count, outstandingCostMicros: count, estimatedSettledCostMicros: count }, strict)),
   groupCount: count,
   items: Type.Array(Type.Object({
     state: Type.Union(['reserved', 'sent', 'settled', 'unknown', 'cancelled'].map(value => Type.Literal(value))),
     mode: Type.Union([Type.Literal('automatic'), Type.Literal('manual')]),
-    currency: Type.String({ pattern: '^[A-Z]{3}$' }), count,
+    count,
     knownUsageCount: count, unknownUsageCount: count, pendingUsageCount: count,
     knownInputTokens: count, knownCachedInputTokens: count, knownOutputTokens: count,
     reservedTokens: count, outstandingTokens: count, settledTokens: count,
-    reservedCostMicros: count, outstandingCostMicros: count, estimatedSettledCostMicros: count,
-    unknownCostCount: count,
   }, strict), { maxItems: 50 }), nextOffset: nullableCount,
   reconciliation: Type.Optional(Type.Union([InvestigationUsageReconciliationSchema, Type.Null()])),
 }, { ...strict, $id: 'InvestigationUsageResponse' });

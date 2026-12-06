@@ -73,15 +73,15 @@ test('usage destination: real empty/data/unknown/failure, controlled loading, li
   await env.pool.query("INSERT INTO investigation_requests (id,investigation_id,actor_kind,actor_id,idempotency_key,request_hash,request_snapshot,job_id,accepted_version) VALUES (?,?,'user',101,?,?,?,?,1)",
     [request, investigation, request, 'b'.repeat(64), JSON.stringify({ profileId: 'ops', profileVersion: 1, authority: { profileHash: investigationProfileHash(INVESTIGATION_PROFILES.ops) } }), randomUUID()]);
   const ledger = new MysqlInvestigationBudgetLedger(() => env.pool, config.policy);
-  const allocation = await ledger.reserve({ requestId: request, operationId: 'legacy-read-test', domain: config.domain, mode: 'manual', profile: INVESTIGATION_PROFILES.ops, reserveTokens: 1000, reserveCostMicros: 2000 });
+  const allocation = await ledger.reserve({ requestId: request, operationId: 'legacy-read-test', domain: config.domain, mode: 'manual', profile: INVESTIGATION_PROFILES.ops, reserveTokens: 1000 });
   if (!allocation.accepted) throw new Error('Fixture reservation denied');
-  await usage(page).getByRole('button', { name: '刷新用量与成本' }).click();
+  await usage(page).getByRole('button', { name: '刷新Token 用量' }).click();
   await expect(usage(page).locator('[data-usage-group]')).toHaveCount(1);
   await expect(usage(page)).toContainText('未发送保留');
   await page.screenshot({ path: info.outputPath('usage-real-data.png'), fullPage: true, animations: 'disabled' });
   await ledger.markSent(allocation.reservation.id);
   await ledger.settle(allocation.reservation.id, null);
-  await usage(page).getByRole('button', { name: '刷新用量与成本' }).click();
+  await usage(page).getByRole('button', { name: '刷新Token 用量' }).click();
   await expect(usage(page)).toContainText('1 条用量未知');
   await expect(usage(page).locator('[data-usage-group]')).toHaveCount(1);
   await page.screenshot({ path: info.outputPath('usage-real-unknown.png'), fullPage: true, animations: 'disabled' });
@@ -89,7 +89,7 @@ test('usage destination: real empty/data/unknown/failure, controlled loading, li
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   await page.route('**/api/investigation-usage?**', async route => { await gate; await route.continue(); });
-  await usage(page).getByRole('button', { name: '刷新用量与成本' }).click();
+  await usage(page).getByRole('button', { name: '刷新Token 用量' }).click();
   await expect(usage(page).getByRole('status')).toContainText('正在加载');
   await page.screenshot({ path: info.outputPath('usage-controlled-loading.png'), fullPage: true, animations: 'disabled' });
   release();
@@ -97,20 +97,20 @@ test('usage destination: real empty/data/unknown/failure, controlled loading, li
   await page.unroute('**/api/investigation-usage?**');
 
   env.governanceStorage(false);
-  await usage(page).getByRole('button', { name: '刷新用量与成本' }).click();
+  await usage(page).getByRole('button', { name: '刷新Token 用量' }).click();
   await expect(usage(page).getByRole('alert')).toContainText('暂不可用');
   env.governanceStorage(true);
-  await usage(page).getByRole('button', { name: '刷新用量与成本' }).click();
+  await usage(page).getByRole('button', { name: '刷新Token 用量' }).click();
   await expect(usage(page)).toContainText('1 条用量未知');
 
   await env.pool.query('DELETE FROM role_permissions WHERE role_id=103');
-  await usage(page).getByRole('button', { name: '刷新用量与成本' }).click();
+  await usage(page).getByRole('button', { name: '刷新Token 用量' }).click();
   await expect(usage(page).getByRole('alert')).toContainText('无权访问');
   // Startup fetches live permissions when no cache exists. The preceding 403
   // verifies server enforcement even while the old caller cache still grants access.
   await page.addInitScript(() => localStorage.removeItem('permissions'));
   await page.goto(`${env.url}/llm-usage`);
-  await expect(notice(page)).toContainText('当前账号无权访问调查用量与成本');
+  await expect(notice(page)).toContainText('当前账号无权访问调查 Token 用量');
   await expect(notice(page).getByRole('link')).toHaveCount(0);
   await page.screenshot({ path: info.outputPath('usage-real-denied.png'), fullPage: true, animations: 'disabled' });
 });

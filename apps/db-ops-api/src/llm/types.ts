@@ -68,8 +68,6 @@ export interface LLMUsageRecord {
   outputTokens: number;
   /** 总 tokens */
   totalTokens: number;
-  /** 成本（USD） */
-  costUsd: number;
   /** 调用时间戳 */
   timestamp: number;
   /** 调用目的 */
@@ -90,7 +88,6 @@ export interface LLMResponse {
     input_tokens: number;
     output_tokens: number;
     total_tokens: number;
-    cost_usd: number;
   };
   model?: string;
   provider?: string;

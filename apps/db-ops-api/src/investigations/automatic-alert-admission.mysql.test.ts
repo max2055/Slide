@@ -62,9 +62,10 @@ describe('MAX-225 automatic alert admission', () => {
     expect((await restarted.dispatch(alert,'auto',undefined,f.old)).investigationId).toBe(first.investigationId);
     expect(await f.count('workflow_jobs')).toBe(1); expect(f.oldCalls()).toBe(0);
   });
-  it('automatic budget refusal records a reason without another job or legacy fallback', async () => {
+  it('automatic budget refusal records a reason without another job or legacy fallback (including legacy maxCostMicrosPerDay config)', async () => {
     await config({enabled:true});
     const key = INVESTIGATION_EFFECTIVE_BUDGET_KEY;
+    // Legacy persisted document containing maxCostMicrosPerDay stays readable and enforces capacity without error.
     await f.pool.query("REPLACE INTO system_config (config_key,config_value) VALUES (?,?)",[key,JSON.stringify({schemaVersion:1,version:1,
       runtime:{contextWindowTokens:32768,outputTokens:4096,summaryOutputTokens:4096,maxExecutionTokens:32768},
       profileLimits:{deadlineMs:600000,maxToolCalls:36,maxProviderAttempts:8,maxRows:200,maxBytes:128000,maxWindowMs:3600000},

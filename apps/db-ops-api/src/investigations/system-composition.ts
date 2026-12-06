@@ -4,7 +4,7 @@ import { ActorContextService, type ActorContext } from '../auth/actor-context.js
 import { sourceManagementService } from '../platform/source-management-service.js';
 import { SystemFailurePublisher, installSystemFailurePublisher } from '../platform/system-failure-publisher.js';
 import { InvestigationAuthorization, freezeInvestigationCaller } from './authorization.js';
-import { MysqlInvestigationBudgetLedger, type BudgetPrices } from './budget-ledger.js';
+import { MysqlInvestigationBudgetLedger } from './budget-ledger.js';
 import { MysqlOperationalEventIngest } from './event-ingest.js';
 import { investigationBudgetConfiguration } from './session-bridge.js';
 import { MysqlSystemEventBridge, type SystemComponent } from './system-event-bridge.js';
@@ -27,12 +27,12 @@ export async function createSystemComposition(poolProvider: () => Pool | null, o
   configuration?: ReturnType<typeof systemInvestigationConfiguration>;
   contexts?: ActorContextService;
   source?: SystemToolOptions['source'];
-  budget?: ReturnType<typeof investigationBudgetConfiguration> & { prices?: BudgetPrices };
+  budget?: ReturnType<typeof investigationBudgetConfiguration>;
 } = {}) {
   const config = options.configuration ?? systemInvestigationConfiguration();
   const contexts = options.contexts ?? new ActorContextService();
   const authorization = new InvestigationAuthorization(contexts);
-  const budget: ReturnType<typeof investigationBudgetConfiguration> & { prices?: BudgetPrices } = options.budget ?? investigationBudgetConfiguration();
+  const budget = options.budget ?? investigationBudgetConfiguration();
   const bindings: TriggerBinding[] = [];
   if (config.enabled) {
     const pool = poolProvider(); if (!pool) throw new Error('SYSTEM_STORE_UNAVAILABLE');
@@ -49,7 +49,7 @@ export async function createSystemComposition(poolProvider: () => Pool | null, o
       policy: { id: `system-${component}`, version: 1, domain: budget.domain, actor: ceiling,
         profileId: 'system', profileVersion: 1, resources: [], component, kinds: ['system.failure'],
         threshold: 1, windowMs: 300_000, cooldownMs: 600_000, criticalSingle: true,
-        reserveTokens: 32_000, reserveCostMicros: budget.reserveCostMicros, prices: budget.prices },
+        reserveTokens: 32_000 },
     });
   }
   const ledger = new MysqlInvestigationBudgetLedger(poolProvider, budget.policy);

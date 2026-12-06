@@ -84,7 +84,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       { id: "profiles", label: "调查 Profiles", path: "/settings/ai/profiles", icon: "bot", requiredPermission: "ai:view" },
       { id: "policies", label: "调查策略", path: "/settings/ai/policies", icon: "bookmark", requiredPermissions: ['ai:view'] },
       { id: "budget", label: "有效预算", path: "/settings/ai/budget", icon: "gauge", requiredPermissions: ['ai:view', 'config:manage'] },
-      { id: "usage", label: "用量与成本", path: "/settings/ai/usage", icon: "chart", requiredPermissions: ['ai:view', 'config:manage'] },
+      { id: "usage", label: "Token 用量", path: "/settings/ai/usage", icon: "chart", requiredPermissions: ['ai:view', 'config:manage'] },
       { id: "sessions", label: "Agent 会话", path: "/settings/ai/sessions", icon: "clipboard", requiredPermission: "ai:view" },
       {
         id: "capabilities",

@@ -22,7 +22,7 @@ const policies = {
   execution: { observed: 0, accepted: 0, running: 0, completed: 0, failed: 0, partial: 0, timed_out: 0, cancelled: 0, suppressed: 0, unknown: 0,
     lastStatus: null, lastAt: null },
   budget: { status: 'uninitialized', quotaReached: false, capacityReached: false, reserveTokens: 32000,
-    reserveCostMicros: 1000000, admissionReasons: [] },
+    admissionReasons: [] },
   automaticAnalysisStatus: 'blocked',
   blockers: [
     { code: 'SERVICE_IDENTITY_NOT_CONFIGURED', layer: 'configuration', remediation: 'deployment_environment' },
@@ -156,10 +156,10 @@ it.each([401, 403, 503])('HTTP %s clears old facts instead of showing fake curre
   expect(element.shadowRoot!.textContent).toContain(status === 401 ? '登录已失效' : status === 403 ? '无权访问' : '暂不可用');
 });
 const admissionPolicy = { maxConcurrent: 4, manualReserved: 1, maxPerResourceConcurrent: 2, maxAutomaticRequestsPerHour: 20,
-  maxAutomaticTokensPerDay: 5000000, maxTotalTokensPerDay: 5000000, maxCostMicrosPerDay: 10000000 };
+  maxAutomaticTokensPerDay: 5000000, maxTotalTokensPerDay: 5000000 };
 const budgetFacts = { schemaVersion: 1, source: 'investigationBudgetConfiguration',
-  policy: { currency: 'USD', ...admissionPolicy },
-  reserveCostMicros: 1000000, persistedPolicy: null, admissionStatus: 'uninitialized', automaticTriggerStatus: 'not_connected',
+  policy: { ...admissionPolicy },
+  persistedPolicy: null, admissionStatus: 'uninitialized', automaticTriggerStatus: 'not_connected',
   window: 'UTC_admission_day_and_hour', profileLimitsSource: '/api/investigation-profiles',
   domain: 'investigation-v1:v2', admissionRevision: 2, policySource: 'settings' };
 const runtime = { contextWindowTokens: 1000000, outputTokens: 393216, summaryOutputTokens: 393216, maxExecutionTokens: 1000000 };
@@ -265,6 +265,39 @@ it('ignores duplicate saves and discards a late save response after session expi
   expect(element.shadowRoot!.querySelector('[data-budget="editor"]')).toBeNull();
   expect((element as any).budget).toBeNull();
   expect(showToast).not.toHaveBeenCalled();
+});
+it('renders token-only usage groups and single-request reconciliation without monetary fields', async () => {
+  const usageFacts = {
+    schemaVersion: 1, total: 3, groupCount: 2,
+    counts: { reserved: 0, sent: 0, settled: 2, unknown: 1, cancelled: 0 },
+    knownUsageCount: 2, unknownUsageCount: 1, pendingUsageCount: 0,
+    reservedTokens: 3000, outstandingTokens: 1000, settledTokens: 120,
+    items: [
+      { state: 'settled', mode: 'manual', count: 2, knownUsageCount: 2, unknownUsageCount: 0, pendingUsageCount: 0,
+        knownInputTokens: 100, knownCachedInputTokens: 40, knownOutputTokens: 20, reservedTokens: 2000, outstandingTokens: 0, settledTokens: 120 },
+      { state: 'unknown', mode: 'automatic', count: 1, knownUsageCount: 0, unknownUsageCount: 1, pendingUsageCount: 0,
+        knownInputTokens: 0, knownCachedInputTokens: 0, knownOutputTokens: 0, reservedTokens: 1000, outstandingTokens: 1000, settledTokens: 0 },
+    ],
+    nextOffset: null,
+    reconciliation: {
+      requestId: '00000000-0000-4000-8000-000000000001', operationId: 'request:00000000-0000-4000-8000-000000000001',
+      state: 'settled', mode: 'manual', reservedTokens: 1000, chargedTokens: 120, usageStatus: 'available',
+      knownUsage: { inputTokens: 100, cachedInputTokens: 40, outputTokens: 20 },
+      providerPending: false, pendingOperationId: null,
+      settledAt: '2026-10-25T00:01:00.000Z', createdAt: '2026-10-25T00:00:00.000Z',
+    },
+  };
+  vi.mocked(authFetch).mockResolvedValue(new Response(JSON.stringify(usageFacts)));
+  const element = await mount('usage');
+  await vi.waitFor(() => expect((element as any).facts).not.toBeNull());
+  await element.updateComplete;
+  const text = element.shadowRoot!.textContent!;
+  expect(text).toContain('120');
+  expect(text).toContain('1,000');
+  expect(text).not.toContain('精确成本值');
+  expect(text).not.toContain('缺费率');
+  expect(element.shadowRoot!.querySelector('[data-usage-group="settled/manual"]')).not.toBeNull();
+  expect(element.shadowRoot!.querySelector('[data-usage-group="unknown/automatic"]')).not.toBeNull();
 });
 it.each(['slide-session-expired', 'slide-permissions-loaded', 'disconnect', 'kind', 'refresh'] as const)('%s rejects a delayed successful read', async boundary => {
   const deliveries: Array<(response: Response) => void> = [];

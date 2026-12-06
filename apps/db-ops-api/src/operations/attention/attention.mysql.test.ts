@@ -52,9 +52,9 @@ describe.skipIf(!port)('P05 B08 production MySQL/JWT/listening HTTP (synthetic i
     const binding = { source: 'p05-trusted-fixture', verified: true, allowedOrigins: ['collector' as const],
       policy: { id: 'p05', version: 1, domain: 'p05-no-admission', actor: serviceActor, profileId: 'ops' as const, profileVersion: 1,
         resources: [101, 102, 104].map(id => ({ ...ref(id), role: 'primary' as const })), kinds: ['failure'], threshold: 10000,
-        windowMs: 300_000, cooldownMs: 600_000, criticalSingle: false, reserveTokens: 100, reserveCostMicros: 100 } };
-    const ledger = new MysqlInvestigationBudgetLedger(() => f.pool, { currency: 'USD', maxConcurrent: 1, manualReserved: 0, maxPerResourceConcurrent: 1,
-      maxAutomaticRequestsPerHour: 1, maxAutomaticTokensPerDay: 100, maxTotalTokensPerDay: 100, maxCostMicrosPerDay: 100 });
+        windowMs: 300_000, cooldownMs: 600_000, criticalSingle: false, reserveTokens: 100 } };
+    const ledger = new MysqlInvestigationBudgetLedger(() => f.pool, { maxConcurrent: 1, manualReserved: 0, maxPerResourceConcurrent: 1,
+      maxAutomaticRequestsPerHour: 1, maxAutomaticTokensPerDay: 100, maxTotalTokensPerDay: 100 });
     const result = await new MysqlOperationalEventIngest(() => f.pool, binding, ledger, f.authorization, f.bridge).ingest(event);
     expect(result.disposition).toBe('suppressed'); expect(result.suppressionReason).toBe('BELOW_THRESHOLD'); return result.eventId;
   };
