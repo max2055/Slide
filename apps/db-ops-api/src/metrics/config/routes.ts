@@ -1,28 +1,23 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
-import type { Pool, RowDataPacket } from 'mysql2/promise';
+import type { Pool } from 'mysql2/promise';
 import { z } from 'zod';
 import type { ActorContext } from '../../auth/actor-context.js';
 import { actorContextService, ActorAuthenticationError } from '../../auth/actor-context.js';
 import { dbConnection } from '../../db-connection.js';
 import { createConfigurationRegistry } from '../config/registry.js';
-import { PolicyError, RefSchema, refKey, rule } from '../policy/model.js';
+import { PolicyError, RefSchema, rule } from '../policy/model.js';
 import { policyService } from '../policy/service.js';
 import { MysqlScheduleStore } from '../scheduler/store.js';
 import { MetricConfigurationService, type TrialStore } from './service.js';
 import type { PackageRegistry } from '../packages/model.js';
-import { CollectionAttemptSchema } from '../../contracts/metrics/index.js';
 import { trialAccess } from './access.js';
-import { configurationReader } from './status-store.js';
+import { configurationReader, readRecentConfigurationAttempts } from './status-store.js';
 
 const registry = createConfigurationRegistry();
 const pool = () => { const p = dbConnection.getPool(); rule(p, 'POLICY_STORE_UNAVAILABLE', 503); return p; };
 export function createTrialStore(pool: () => Pool, registry: PackageRegistry): TrialStore { return {
   reserve: ref => new MysqlScheduleStore(pool(), registry).reserve(ref),
-  attempts: async ref => {
-    const [rows] = await pool().execute<RowDataPacket[]>(`SELECT payload FROM metric_attempts
-      WHERE binding_id = ? ORDER BY stored_at DESC LIMIT 20`, [refKey(ref)]);
-    return rows.map(r => CollectionAttemptSchema.parse(typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload));
-  },
+  attempts: ref => readRecentConfigurationAttempts(pool(), ref),
 }; }
 export const metricConfigurationService = new MetricConfigurationService(policyService, registry, createTrialStore(pool, registry), trialAccess, configurationReader(pool),
   actor => actorContextService.revalidateActor(actor, actor.requestId));

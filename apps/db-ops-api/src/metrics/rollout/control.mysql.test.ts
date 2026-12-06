@@ -36,7 +36,8 @@ describe.skipIf(!port)('isolated formal rollout and alert replay', () => {
   afterAll(async () => { await pool?.end(); if (root) { await root.query(`DROP DATABASE IF EXISTS ${database}`); await root.end(); } });
   beforeEach(async () => {
     for (const table of ['metric_alert_transitions', 'metric_alert_state', 'alerts', 'metric_rollout', 'metric_publications',
-      'metric_observations', 'metric_item_retention', 'metric_trend_receipts', 'metric_retained_trends']) await pool.query(`DELETE FROM ${table}`);
+      'metric_observations', 'metric_item_retention', 'metric_trend_receipts', 'metric_retained_trends',
+      'metric_policy_bindings']) await pool.query(`DELETE FROM ${table}`);
     await pool.query("UPDATE database_instances SET name = 'isolated' WHERE id = 1");
     await control.initialize(series, target); await control.applied(series, ticket);
   });
@@ -57,6 +58,30 @@ describe.skipIf(!port)('isolated formal rollout and alert replay', () => {
     expect(await formal.sourceState(ref)).toBe('pending');
     await control.applied(series, { source: 'legacy', generation: 3, revision: 3 });
     expect(await formal.sourceState(ref)).toBe('pending');
+  });
+  it('reads PostgreSQL health evidence only from the active source for the applied revision', async () => {
+    const formal = new MysqlFormalMetricStore(pool);
+    const ref = { type: 'instance' as const, id: 1 };
+    await control.switch(series, 1, { ...target, source: 'semantic', read: 'semantic', revision: 2 });
+    const appliedTicket = { source: 'semantic', generation: 2, revision: 2 };
+    await control.applied(series, appliedTicket);
+    const accepted = observation(1, 2);
+    await control.publish(accepted, definition, appliedTicket);
+    await storage.write(observation(2, 2), definition); // Normalized data alone carries no publication authority.
+    const asOf = observation(3, 2).observed_at;
+    const read = (revision: number) => formal.latestAppliedObservation(ref, series, asOf, revision);
+    expect(await read(2)).toBeNull();
+
+    // The new publication is pending while revision 2 still owns the active source.
+    await pool.execute(`INSERT INTO metric_policy_bindings (resource_key, payload, capabilities)
+      VALUES ('instance:1', ?, JSON_ARRAY())`, [JSON.stringify({ binding: { revision: 3 }, application: { applied_revision: 2 } })]);
+    expect(await read(2)).toMatchObject({ id: accepted.id, versions: { config_revision: 2 } });
+    expect(await read(3)).toBeNull();
+    expect(await formal.latestAppliedObservation(ref, series, series.observed_at, 2)).toBeNull();
+
+    await control.switch(series, 2, { ...target, revision: 3 });
+    expect(await read(2)).toBeNull();
+    expect(await storage.evidence(accepted.id)).toMatchObject({ status: 'available' });
   });
   it.each(['semantic', 'legacy'] as const)('MAX-519: %s first sample and rollback ignore the prior revision clock', async source => {
     const legacyWrite = vi.fn(async (c: import('mysql2/promise').PoolConnection) => {

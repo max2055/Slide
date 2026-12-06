@@ -1,12 +1,18 @@
-import { CapabilitySchema } from '../../contracts/metrics/index.js';
+import { CapabilitySchema, CollectionAttemptSchema } from '../../contracts/metrics/index.js';
 import { legacyConfigurationMigration } from './migration.js';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
-import { metricKey, PolicyError, refKey } from '../policy/model.js';
+import { metricKey, PolicyError, refKey, type Ref } from '../policy/model.js';
 import { assetCollectionEnabled } from './effective-state.js';
 import { configurationInventory } from './inventory.js';
 import { metricCollectionEnabled } from '../scheduler/lifecycle.js';
 import { decodeBindingPayload } from '../bindings/persistence-codec.js';
 import type { ConfigurationReader } from './status.js';
+
+export async function readRecentConfigurationAttempts(pool: Pool, ref: Ref) {
+  const [rows] = await pool.execute<RowDataPacket[]>(`SELECT payload FROM metric_attempts
+    WHERE binding_id = ? ORDER BY stored_at DESC LIMIT 20`, [refKey(ref)]);
+  return rows.map(row => CollectionAttemptSchema.parse(typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload));
+}
 
 export function configurationReader(pool: () => Pool): ConfigurationReader {
   return {
