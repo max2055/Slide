@@ -166,18 +166,20 @@ test('SQL workbench editor restores comment drafts from the operations menu and 
     await secondTab.click();
     await expect(editor).toHaveText(secondDraft);
 
-    // Fail the next state construction in the real application, including in the built app.
-    await workbench.evaluate(element => {
-      const prototype = Object.getPrototypeOf(element);
-      const sqlLanguage = prototype._sqlLanguage;
+    await away.click();
+    await expect(workbench).toHaveCount(0);
+    await page.setViewportSize({ width: 1366, height: 768 });
+    // Arm the mount failure after the previous editor and its instance reads
+    // are disposed. A dialect refresh on that editor can consume the fault.
+    await page.evaluate(() => {
+      const prototype = customElements.get('sql-console-page')?.prototype;
+      const sqlLanguage = prototype?._sqlLanguage;
+      if (typeof sqlLanguage !== 'function') throw new Error('SQL editor fault injection hook is unavailable');
       prototype._sqlLanguage = () => {
         prototype._sqlLanguage = sqlLanguage;
         throw new Error('Controlled SQL editor initialization failure');
       };
     });
-    await away.click();
-    await expect(workbench).toHaveCount(0);
-    await page.setViewportSize({ width: 1366, height: 768 });
     await menu.click();
     await expect(activeTab).toHaveText('标签 2');
     await expect(workbench.getByRole('alert')).toContainText('SQL 编辑器初始化失败');

@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 full_api="${RECOVERY_FULL_API:-false}"
+fast="${SLIDE_CI_LATENCY_FAST:-}"
 if [[ "$#" != 1 || ( "$full_api" != true && "$full_api" != false ) ]]; then
   echo 'Usage: RECOVERY_FULL_API=true|false bash scripts/qualification/run-recovery-group.sh {startup|recovery|stability|scenarios}' >&2
   exit 64
@@ -65,10 +66,18 @@ case "$1" in
     ;;
   stability)
     start_lane stability
-    start_lane backup-restore metric-retention
+    if [[ "$full_api" == true && "$fast" == 1 ]]; then
+      echo '[recovery] full MySQL API candidate owns metric-retention'
+      start_lane backup-restore
+    else
+      start_lane backup-restore metric-retention
+    fi
     ;;
   scenarios)
-    if [[ "$full_api" == true ]]; then
+    if [[ "$full_api" == true && "$fast" == 1 ]]; then
+      echo '[recovery] full MySQL API candidate owns auth-boundary and investigation-bridges'
+      start_lane v23-source
+    elif [[ "$full_api" == true ]]; then
       start_lane auth-boundary
       start_lane investigation-bridges
       start_lane v23-source

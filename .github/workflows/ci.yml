@@ -1,5 +1,5 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || 'optimized') || '' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || inputs.latency_baseline == true && 'latency baseline' || 'optimized') || '' }}
 
 on:
   pull_request:
@@ -18,6 +18,10 @@ on:
         default: false
       api_schedule_baseline:
         description: Use the previous API queue and image preparation schedule
+        type: boolean
+        default: false
+      latency_baseline:
+        description: Use the pre-latency schedule on this same commit for comparison
         type: boolean
         default: false
   schedule:
@@ -48,6 +52,7 @@ jobs:
       artifact: ${{ steps.select.outputs.artifact }}
       code: ${{ steps.select.outputs.code }}
       prioritizeApi: ${{ steps.select.outputs.prioritizeApi }}
+      latencyFast: ${{ steps.select.outputs.latencyFast }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -105,6 +110,7 @@ jobs:
         env:
           CI_PACK_CODE: ${{ inputs.baseline != true }}
           CI_PRIORITIZE_API: ${{ inputs.baseline != true && inputs.api_schedule_baseline != true }}
+          CI_LATENCY_FAST: ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true }}
         run: node scripts/ci/plan.mjs
 
   security:
@@ -201,16 +207,19 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Typecheck
+        if: needs.plan.outputs.latencyFast != 'true'
         run: pnpm --filter slide-frontend typecheck
       - name: Run tests
+        if: needs.plan.outputs.latencyFast != 'true'
         run: pnpm --filter slide-frontend test
       - name: Fixture cleanup contract (controlled fake Docker)
+        if: needs.plan.outputs.latencyFast != 'true'
         run: bash frontend/e2e/max238-fixture-cleanup.test.sh
       - name: Build
-        if: inputs.baseline == true || needs.plan.outputs.artifact != 'true'
+        if: needs.plan.outputs.latencyFast != 'true' && (inputs.baseline == true || needs.plan.outputs.artifact != 'true')
         run: pnpm --filter slide-frontend build
       - name: Build the release frontend once for this commit
-        if: inputs.baseline != true && needs.plan.outputs.artifact == 'true'
+        if: needs.plan.outputs.latencyFast != 'true' && inputs.baseline != true && needs.plan.outputs.artifact == 'true'
         env:
           VITE_SLIDE_BUILD_ID: ${{ github.sha }}
         run: |
@@ -219,6 +228,31 @@ jobs:
           mkdir -p "$staging"
           cp -R frontend/dist "$staging/dist"
           printf '%s\n' "$VITE_SLIDE_BUILD_ID" > "$staging/commit"
+      - name: Run frontend tests alongside typecheck and build
+        if: needs.plan.outputs.latencyFast == 'true'
+        env:
+          CI_BUILD_RELEASE_FRONTEND: ${{ needs.plan.outputs.artifact }}
+          VITE_SLIDE_BUILD_ID: ${{ github.sha }}
+        run: |
+          pnpm --filter slide-frontend test &
+          tests=$!
+          (
+            set -e
+            pnpm --filter slide-frontend typecheck
+            bash frontend/e2e/max238-fixture-cleanup.test.sh
+            pnpm --filter slide-frontend build
+            if [[ "$CI_BUILD_RELEASE_FRONTEND" == true ]]; then
+              staging="$RUNNER_TEMP/slide-frontend"
+              mkdir -p "$staging"
+              cp -R frontend/dist "$staging/dist"
+              printf '%s\n' "$VITE_SLIDE_BUILD_ID" > "$staging/commit"
+            fi
+          ) &
+          build=$!
+          result=0
+          wait "$tests" || result=1
+          wait "$build" || result=1
+          exit "$result"
       - uses: actions/upload-artifact@v4
         if: inputs.baseline != true && needs.plan.outputs.artifact == 'true'
         with:
@@ -276,7 +310,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: ${{ fromJSON(needs.plan.outputs.latencyFast == 'true' && '[1,2,3,4]' || '[1,2]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -292,6 +326,8 @@ jobs:
         run: pnpm --filter slide-frontend exec playwright install --with-deps chromium
       - name: Verify the hosted Chromium environment
         if: inputs.baseline != true
+        env:
+          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
         run: bash scripts/qualification/install-ci-chromium.sh
       # node:test stays outside Vitest's src/**/*.test.ts collection.
       # Run from frontend so Vite's root matches the config directory. Node 24
@@ -309,11 +345,12 @@ jobs:
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ github.workspace }}/frontend/test-results-audit/shard-${{ matrix.shard }}/results.json
         run: pnpm --filter slide-frontend test:browser --shard=${{ matrix.shard }}/2 --reporter=list,json
-      - name: Run two isolated audit shards on this runner
+      - name: Run isolated audit shards on this runner
         if: inputs.baseline != true
         env:
           BROWSER_LEG: ${{ matrix.shard }}
           SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
+          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
         run: bash scripts/qualification/run-browser-shards.sh audit "$BROWSER_LEG"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -331,7 +368,7 @@ jobs:
     # Hold these six legs until a first-wave runner is free. The sandbox result
     # is checked separately by the release precheck and the final gate.
     needs: [plan, rootless-sandbox-qualification]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.integration == 'true' && needs.plan.outputs.prioritizeApi == 'true' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.integration == 'true' && needs.plan.outputs.prioritizeApi == 'true' && needs.plan.outputs.latencyFast != 'true' }}
     timeout-minutes: 25
     strategy: &browser-qualification-strategy
       fail-fast: false
@@ -339,7 +376,7 @@ jobs:
         group: ${{ fromJSON(inputs.baseline == true && '["legacy"]' || '["tls-auth","sql-cron","runtime","feedback-streaming","bootstrap","bootstrap-upgrade"]') }}
     services: &browser-qualification-services
       mysql:
-        image: mysql:8.4
+        image: ${{ needs.plan.outputs.latencyFast != 'true' && 'mysql:8.4' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: qualification-test-password
         ports: ['3306:3306']
@@ -347,7 +384,7 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
           --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
       second-mysql:
-        image: ${{ (matrix.group == 'bootstrap-upgrade' || matrix.group == 'sql-cron') && 'mysql:8.4' || '' }}
+        image: ${{ needs.plan.outputs.latencyFast != 'true' && (matrix.group == 'bootstrap-upgrade' || matrix.group == 'sql-cron') && 'mysql:8.4' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: qualification-test-password
         ports: ['13306:3306']
@@ -355,7 +392,7 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
           --health-interval=2s --health-timeout=5s --health-retries=50
       postgres:
-        image: ${{ (matrix.group == 'legacy' || matrix.group == 'sql-cron') && 'postgres:16' || '' }}
+        image: ${{ needs.plan.outputs.latencyFast != 'true' && (matrix.group == 'legacy' || matrix.group == 'sql-cron') && 'postgres:16' || '' }}
         env:
           POSTGRES_PASSWORD: qualification-test-password
           POSTGRES_DB: slide_qualification_pg
@@ -390,8 +427,14 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+        if: needs.plan.outputs.latencyFast != 'true'
+      - name: Prepare browser databases and dependencies in parallel
+        if: needs.plan.outputs.latencyFast == 'true'
+        env:
+          CI_BROWSER_GROUP: ${{ matrix.group }}
+        run: bash scripts/ci/prepare-browser-databases.sh "$CI_BROWSER_GROUP"
       - name: Verify the browser and NSS tooling for this group
-        if: matrix.group != 'legacy' && matrix.group != 'bootstrap' && matrix.group != 'bootstrap-upgrade'
+        if: needs.plan.outputs.latencyFast != 'true' && matrix.group != 'legacy' && matrix.group != 'bootstrap' && matrix.group != 'bootstrap-upgrade'
         env:
           CI_BROWSER_GROUP: ${{ matrix.group }}
         run: |
@@ -512,11 +555,24 @@ jobs:
           path: frontend/test-results-streaming-live/
           include-hidden-files: true
           retention-days: 30
+      - name: Remove the temporary browser databases
+        if: always() && needs.plan.outputs.latencyFast == 'true'
+        run: bash scripts/ci/prepare-browser-databases.sh cleanup
 
   browser-qualification-baseline:
     runs-on: ubuntu-24.04
     needs: plan
     if: needs.plan.outputs.integration == 'true' && needs.plan.outputs.prioritizeApi == 'false'
+    timeout-minutes: 25
+    strategy: *browser-qualification-strategy
+    services: *browser-qualification-services
+    env: *browser-qualification-env
+    steps: *browser-qualification-steps
+
+  browser-qualification-early:
+    runs-on: ubuntu-24.04
+    needs: plan
+    if: needs.plan.outputs.integration == 'true' && needs.plan.outputs.latencyFast == 'true'
     timeout-minutes: 25
     strategy: *browser-qualification-strategy
     services: *browser-qualification-services
@@ -533,7 +589,7 @@ jobs:
     timeout-minutes: 20
     services:
       mysql:
-        image: mysql:8.4
+        image: ${{ needs.plan.outputs.latencyFast != 'true' && 'mysql:8.4' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: qualification-test-password
         ports: ['3306:3306']
@@ -541,7 +597,7 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
           --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
       query-mysql:
-        image: ${{ inputs.baseline != true && 'mysql:8.4' || '' }}
+        image: ${{ inputs.baseline != true && needs.plan.outputs.latencyFast != 'true' && 'mysql:8.4' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: qualification-test-password
         ports: ['13306:3306']
@@ -549,7 +605,7 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
           --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
       edge-fixture-mysql:
-        image: ${{ inputs.baseline != true && 'mysql:8.4' || '' }}
+        image: ${{ inputs.baseline != true && needs.plan.outputs.latencyFast != 'true' && 'mysql:8.4' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: qualification-test-password
         ports: ['23306:3306']
@@ -575,6 +631,10 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+        if: needs.plan.outputs.latencyFast != 'true'
+      - name: Prepare Edge databases and dependencies in parallel
+        if: needs.plan.outputs.latencyFast == 'true'
+        run: bash scripts/ci/prepare-browser-databases.sh edge
       - name: Install Chromium, Microsoft Edge and the isolated NSS trust tooling
         if: inputs.baseline == true
         run: |
@@ -604,15 +664,18 @@ jobs:
           MAX163_TEST_MYSQL_PORT: '13306'
           MAX163_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
           CI_EDGE_FIXTURE_MYSQL_PORT: '23306'
+          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
         run: |
-          if ! command -v certutil >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y libnss3-tools
-          fi
-          bash scripts/qualification/install-ci-chromium.sh
-          if ! pnpm --filter slide-frontend exec node --input-type=module -e \
-            'import { chromium } from "@playwright/test"; const browser = await chromium.launch({ channel: "msedge" }); await browser.close();'; then
-            pnpm --filter slide-frontend exec playwright install --with-deps msedge
+          if [[ "$SLIDE_CI_LATENCY_FAST" != 1 ]]; then
+            if ! command -v certutil >/dev/null; then
+              sudo apt-get update
+              sudo apt-get install -y libnss3-tools
+            fi
+            bash scripts/qualification/install-ci-chromium.sh
+            if ! pnpm --filter slide-frontend exec node --input-type=module -e \
+              'import { chromium } from "@playwright/test"; const browser = await chromium.launch({ channel: "msedge" }); await browser.close();'; then
+              pnpm --filter slide-frontend exec playwright install --with-deps msedge
+            fi
           fi
           QUALIFICATION_CANCELLATION_E2E=0 QUALIFICATION_VITE_CACHE_DIR="$RUNNER_TEMP/edge-login-vite" \
             pnpm --filter slide-frontend exec playwright test --config playwright.edge-ci.config.ts \
@@ -638,6 +701,9 @@ jobs:
           path: frontend/test-results-edge-critical/
           include-hidden-files: true
           retention-days: 30
+      - name: Remove the temporary Edge databases
+        if: always() && needs.plan.outputs.latencyFast == 'true'
+        run: bash scripts/ci/prepare-browser-databases.sh cleanup
 
   # The investigation workspace specs own their isolated servers and fixture.
   # Running them beside the managed qualification steps cuts the former
@@ -652,7 +718,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: ${{ fromJSON(needs.plan.outputs.latencyFast == 'true' && '[1,2,3,4]' || '[1,2]') }}
     env:
       WORKSPACE_MYSQL_CONTAINER: slide-ci-workspace-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
       WORKSPACE_MYSQL_PASSWORD: qualification-test-password
@@ -684,6 +750,8 @@ jobs:
         run: bash scripts/qualification/install-ci-chromium.sh
       - name: Prepare Workspace dependencies and MySQL in parallel
         if: inputs.baseline != true && inputs.fixture_baseline != true
+        env:
+          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
         run: bash scripts/ci/prepare-workspace-fixtures.sh
       - name: Investigation workspace real SQL, JWT, HTTP, WS and browser acceptance
         if: inputs.baseline == true
@@ -694,11 +762,12 @@ jobs:
           T11_TEST_MYSQL_PASSWORD: qualification-test-password
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ github.workspace }}/frontend/test-results-investigation/shard-${{ matrix.shard }}/results.json
         run: pnpm --filter slide-frontend exec playwright test --config playwright.investigation.config.ts --shard=${{ matrix.shard }}/2 --reporter=list,json
-      - name: Run two isolated investigation workspace shards on this runner
+      - name: Run isolated investigation workspace shards on this runner
         if: inputs.baseline != true
         env:
           BROWSER_LEG: ${{ matrix.shard }}
           SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
+          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
           T06_TEST_MYSQL_PASSWORD: qualification-test-password
           T11_TEST_MYSQL_PASSWORD: qualification-test-password
         run: |
@@ -759,6 +828,7 @@ jobs:
         env:
           RECOVERY_GROUP: ${{ matrix.group }}
           RECOVERY_FULL_API: ${{ needs.plan.outputs.api }}
+          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
         run: bash scripts/qualification/run-recovery-group.sh "$RECOVERY_GROUP"
       - name: Empty database and repeat startup
         if: matrix.group == 'environment-startup'
@@ -822,7 +892,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(inputs.baseline == true && '[1,2,3,4,5,6,7,8,"exec"]' || '[1,2,3,4,5,6]') }}
+        shard: ${{ fromJSON(inputs.baseline == true && '[1,2,3,4,5,6,7,8,"exec"]' || needs.plan.outputs.latencyFast == 'true' && '[1,2,3,4,5,6,7,8,9,10]' || '[1,2,3,4,5,6]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -850,11 +920,14 @@ jobs:
         if: inputs.baseline != true
         env:
           API_LEG: ${{ matrix.shard }}
+          API_LEG_COUNT: ${{ needs.plan.outputs.latencyFast == 'true' && '10' || '6' }}
           SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
           SLIDE_CI_API_SCHEDULE_FAST: ${{ needs.plan.outputs.prioritizeApi == 'true' && '1' || '' }}
+          SLIDE_CI_API_BUDGET_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
+          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
           T12_API_WORKERS_PER_LEG: '3'
           T12_OUTPUT_DIR: ${{ github.workspace }}/.qualification/t12/api-shard-${{ matrix.shard }}
-        run: node scripts/qualification/run-api-matrix.mjs "$API_LEG" 6
+        run: node scripts/qualification/run-api-matrix.mjs "$API_LEG" "$API_LEG_COUNT"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -921,17 +994,18 @@ jobs:
   release-artifact:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-qualification-baseline, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-rollout-qualification, rootless-sandbox-qualification]
+    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-rollout-qualification, rootless-sandbox-qualification]
     if: always() && needs.plan.result == 'success' && needs.plan.outputs.artifact == 'true'
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
+        if: needs.plan.outputs.latencyFast != 'true'
         with:
           version: 11.19.0
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-          cache: pnpm
+          cache: ${{ needs.plan.outputs.latencyFast != 'true' && 'pnpm' || '' }}
       - name: Require all selected checks before packaging
         env:
           CI_SELECTION: ${{ needs.plan.outputs.selection }}
@@ -943,12 +1017,27 @@ jobs:
           name: prepared-frontend-${{ github.sha }}
           path: ${{ runner.temp }}/slide-frontend
       - run: pnpm install --frozen-lockfile
+        if: needs.plan.outputs.latencyFast != 'true'
       - name: Build traceable release artifact
         env:
           RELEASE_PREPARED_FRONTEND: ${{ inputs.baseline != true && format('{0}/slide-frontend', runner.temp) || '' }}
-        run: pnpm release:artifact
+          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
+        run: |
+          if [[ "$SLIDE_CI_LATENCY_FAST" == 1 ]]; then
+            bash scripts/release/build-artifact.sh
+          else
+            pnpm release:artifact
+          fi
       - name: Exercise atomic rollback
-        run: pnpm release:rollback-drill "$(find .artifacts -name 'slide-*.tar.gz' -type f | head -1)"
+        env:
+          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
+        run: |
+          artifact="$(find .artifacts -name 'slide-*.tar.gz' -type f | head -1)"
+          if [[ "$SLIDE_CI_LATENCY_FAST" == 1 ]]; then
+            bash scripts/release/rollback-drill.sh "$artifact"
+          else
+            pnpm release:rollback-drill "$artifact"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: slide-${{ github.sha }}
@@ -963,7 +1052,7 @@ jobs:
   ci-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-qualification-baseline, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
+    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
     if: always()
     steps:
       - uses: actions/checkout@v4

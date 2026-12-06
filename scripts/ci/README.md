@@ -29,17 +29,19 @@ scheduled runs and manual runs also select the full candidate.
 - `backend` owns the ordinary API suite when the full MySQL candidate is not
   selected. Otherwise `investigation-api-qualification` runs the complete suite,
   including the ordinary tests and all enabled SQL gates. They never both run
-  the same full API suite in one workflow. Each matrix leg runs three serial
-  Vitest processes with separate MySQL servers. Their assignments come from
-  the full Vitest inventory and historical file timings. Execution recovery
-  cases are assigned to independent groups. Each worker runs one isolated
+  the same full API suite in one workflow. Ten matrix legs each run three
+  isolated Vitest processes in parallel. Their assignments use the full Vitest
+  inventory and historical wall times. Execution recovery and selected long
+  suites split by exact test name. Each worker runs one isolated
   MySQL 8.4 server for both API and Operations tests and verifies its result
   file against its assigned inventory. The runner installs Chromium when an
   assigned test needs it. It pulls the MySQL image once and overlaps the pull
   with dependency installation.
 - `investigation-workspace-qualification` owns the Investigation browser
-  configuration, including both feedback specs. That suite runs four Playwright
-  shards and the `browser` audit runs six, each on two runners. The streaming audit
+  configuration, including both feedback specs. Workspace and the `browser`
+  audit each run eight Playwright shards on four runners. Independent long
+  cases split by Playwright test ID, and each shard verifies its assigned IDs.
+  The streaming audit
   regression stays on the first runner. `browser-qualification` owns
   TLS/login/runtime/cron/candidate-isolation/streaming and the production
   administrator initialization and upgrade scenarios, grouped by fixture.
@@ -61,7 +63,10 @@ scheduled runs and manual runs also select the full candidate.
 - Recovery scripts retain their separate process/container failure scenarios.
   Four runners group independent work with separate disposable fixtures.
   Analysis dispatch recovery, alert-event transitions and instance removal
-  run there only when the full MySQL API suite is absent.
+  run there only when the full MySQL API suite is absent. The latency schedule
+  also uses full API results for the overlapping authorization, investigation
+  bridges and metric retention suites. The API reports verify that the
+  transferred cases ran, and V23 source still runs with its own MySQL fixtures.
 - The frontend check can prepare a build with the candidate's traceable build
   ID. Packaging verifies that build belongs to the same commit, assembles the
   release after all upstream checks pass, and runs the rollback drill before
@@ -88,10 +93,13 @@ To compare API scheduling and image preparation, keep
 `baseline=false` and `fixture_baseline=false` in both runs and switch only
 `api_schedule_baseline` from `true` to `false`. Wait for the first run to finish.
 Both modes use the same API worker assignments and standard hosted runners.
-When the full plan selects rootless qualification, the optimized schedule holds
-the six browser qualification jobs until it settles. Workspace, Audit and the
-other first-wave checks can run alongside the API jobs. Both modes run the same
-browser qualification steps and validate the selected job in both release checks.
+Use `latency_baseline=true` with the other comparison inputs off to measure
+the previous six-leg API schedule, two-runner Audit and Workspace and
+rootless-before-browser scheduling. Run the same commit again with
+`latency_baseline=false` after the first run settles to measure the latency
+schedule. Both runs require the same coverage, database versions, release
+checksum, rollback drill and final gate. Measure runner queue with job
+`created_at` to `started_at` and keep dependency wait separate.
 
 ## Failure propagation
 

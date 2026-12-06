@@ -11,11 +11,32 @@ function harness(work) {
   const trace = resolve(directory, 'trace');
   writeFileSync(trace, '');
   const stubs = {
-    docker: '#!/bin/sh\nprintf "docker %s\\n" "$*" >> "$CI_TRACE"\ncase "$1" in port) echo 127.0.0.1:33306;; inspect) echo \'{"status":"running","running":true,"oomKilled":false,"exitCode":0,"memoryBytes":805306368}\';; rm) exit "${CI_STUB_CLEANUP_EXIT:-0}";; esac\n',
+    docker: `#!/bin/sh
+printf "docker %s\\n" "$*" >> "$CI_TRACE"
+case "$1" in
+  port)
+    case "$2" in
+      *-runtime) echo 127.0.0.1:33307 ;;
+      *-authorization) echo 127.0.0.1:33308 ;;
+      *) echo 127.0.0.1:33306 ;;
+    esac ;;
+  inspect) echo '{"status":"running","running":true,"oomKilled":false,"exitCode":0,"memoryBytes":805306368}' ;;
+  rm) exit "\${CI_STUB_CLEANUP_EXIT:-0}" ;;
+esac
+`,
+    node: `#!/bin/sh
+if [ "$1" = "scripts/qualification/t12-startup.mjs" ] && [ "$2" = "wait-for-mysql" ]; then
+  printf 'MySQL readiness port=%s\\n' "$4" >> "$CI_TRACE"
+  exit 0
+fi
+exec "$CI_REAL_NODE" "$@"
+`,
     pnpm: `#!/bin/sh
 printf "pnpm %s\\n" "$*" >> "$CI_TRACE"
 case "$*" in
   *"exec node -e"*|*"exec node --input-type=module -e"*|*"t12-startup.mjs probe "*) exit 0 ;;
+  *"exec vitest run"*"src/operations/source-package/"*)
+    printf 'Source package port=%s %s\\n' "$V23_SOURCE_TEST_MYSQL_PORT" "$*" >> "$CI_TRACE" ;;
   "--filter slide-api test "*)
     if [ "$MAX684_ACCEPTANCE" = 1 ] && [ "$MAX684_MYSQL_HOST" = 127.0.0.1 ] &&
        [ "$MAX684_MYSQL_PORT" = 33306 ] && [ "$MAX684_MYSQL_USER" = root ] &&
@@ -36,7 +57,7 @@ exit "\${CI_STUB_EXIT:-0}"
   const run = (script, args, extra = {}) => {
     writeFileSync(trace, '');
     const result = spawnSync('bash', [resolve(root, script), ...args], { cwd: root, encoding: 'utf8',
-      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, CI_TRACE: trace,
+      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, CI_TRACE: trace, CI_REAL_NODE: process.execPath,
         T12_OUTPUT_DIR: resolve(directory, 'reports'), GITHUB_ACTIONS: 'false', ...extra } });
     // Runtime qualification creates its own ignored log; remove only this run's file.
     const log = result.stdout?.match(/log=(\.qualification\/runtime\/[^\s]+\.log)/)?.[1];
@@ -160,4 +181,16 @@ test('source qualification propagates test failure and still cleans up its conta
   assert.equal(result.status, 23, result.stderr);
   assert.match(result.trace, /vitest run --no-file-parallelism/);
   assert.match(result.trace, /docker stop slide-v23-source-ci-/);
+}));
+
+test('fast source qualification gives each suite a distinct ready MySQL 8.4 fixture and waits for cleanup', () => harness(run => {
+  const result = run('scripts/qualification/run-v23-source.sh', [], { SLIDE_CI_LATENCY_FAST: '1', CI_STUB_EXIT: '23' });
+  assert.equal(result.status, 23, result.stderr);
+  for (const [name, port] of [['control', '33306'], ['runtime', '33307'], ['authorization', '33308']]) {
+    assert.match(result.trace, new RegExp(`MySQL readiness port=${port}`));
+    assert.match(result.trace, new RegExp(`Source package port=${port} .*source-package/${name}\\.mysql\\.test\\.ts`));
+    assert.match(result.trace, new RegExp(`docker run .*-${name}.* mysql:8\\.4`));
+    assert.match(result.trace, new RegExp(`docker stop slide-v23-source-ci-[0-9]+-[0-9]+-${name}`));
+  }
+  assert.equal((result.trace.match(/pnpm .*exec vitest run/g) ?? []).length, 3);
 }));

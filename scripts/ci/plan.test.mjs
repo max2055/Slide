@@ -135,24 +135,30 @@ test('packed Agent Core and controller checks require the combined security job 
 });
 
 test('API priority keeps exactly one browser qualification required for each full schedule', () => {
-  for (const prioritizeApi of [false, true]) {
-    const plan = { ...planChecks('workflow_dispatch'), prioritizeApi };
+  const schedules = [
+    { prioritizeApi: false, latencyFast: false, selected: 'browser-qualification-baseline' },
+    { prioritizeApi: true, latencyFast: false, selected: 'browser-qualification' },
+    { prioritizeApi: true, latencyFast: true, selected: 'browser-qualification-early' },
+  ];
+  for (const { prioritizeApi, latencyFast, selected } of schedules) {
+    const plan = { ...planChecks('workflow_dispatch'), prioritizeApi, latencyFast };
     const needs = results(plan);
-    const selected = prioritizeApi ? 'browser-qualification' : 'browser-qualification-baseline';
-    const unselected = prioritizeApi ? 'browser-qualification-baseline' : 'browser-qualification';
     assert.equal(needs[selected].result, 'success');
-    assert.equal(needs[unselected].result, 'skipped');
+    for (const { selected: unselected } of schedules.filter(schedule => schedule.selected !== selected)) {
+      assert.equal(needs[unselected].result, 'skipped');
+      assert.throws(() => validateResults(plan, { ...needs, [unselected]: { result: 'success' } }), /browser-qualification/);
+    }
     assert.doesNotThrow(() => validateResults(plan, needs));
     assert.equal(needs['rootless-sandbox-qualification'].result, 'success');
     assert.throws(() => validateResults(plan, { ...needs, [selected]: { result: 'failure' } }), /browser-qualification/);
     assert.throws(() => validateResults(plan, { ...needs, [selected]: { result: 'skipped' } }), /browser-qualification/);
-    assert.throws(() => validateResults(plan, { ...needs, [unselected]: { result: 'success' } }), /browser-qualification/);
     assert.throws(() => validateResults(plan, { ...needs, 'rootless-sandbox-qualification': { result: 'failure' } }), /rootless-sandbox-qualification/);
   }
   const frontend = { ...planChecks('pull_request', ['frontend/src/app.ts']), prioritizeApi: true };
   assert.equal(results(frontend)['browser-qualification'].result, 'success');
   assert.equal(results(frontend)['rootless-sandbox-qualification'].result, 'skipped');
   assert.throws(() => requiredJobs({ ...frontend, prioritizeApi: 'true' }), /Invalid priority/);
+  assert.throws(() => requiredJobs({ ...frontend, prioritizeApi: false, latencyFast: true }), /Invalid CI latency schedule/);
 });
 
 test('the gate rejects a skipped recovery qualification the selector requires', () => {

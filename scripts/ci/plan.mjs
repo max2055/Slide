@@ -54,6 +54,9 @@ export function requiredJobs(plan) {
   if (plan.rollout && !plan.api) throw new Error('Rollout requires the full SQL candidate');
   if (plan.packedCode !== undefined && typeof plan.packedCode !== 'boolean') throw new Error('Invalid CI packed code selection');
   if (typeof plan.prioritizeApi !== 'boolean') throw new Error('Invalid priority for API qualification');
+  if ((plan.latencyFast !== undefined && typeof plan.latencyFast !== 'boolean') || (plan.latencyFast && !plan.prioritizeApi)) {
+    throw new Error('Invalid CI latency schedule');
+  }
   if (!plan.code && [plan.api, plan.browser, plan.integration, plan.recovery, plan.sandbox, plan.rollout, plan.artifact].some(Boolean)) {
     throw new Error('Documentation-only selection cannot require code checks');
   }
@@ -61,8 +64,9 @@ export function requiredJobs(plan) {
     backend: plan.code, frontend: plan.code, 'agent-core': plan.code && !plan.packedCode,
     'sandbox-controller': plan.code && !plan.packedCode, security: true,
     browser: plan.browser, 'browser-edge-qualification': plan.integration,
-    'browser-qualification': plan.integration && plan.prioritizeApi,
+    'browser-qualification': plan.integration && plan.prioritizeApi && !plan.latencyFast,
     'browser-qualification-baseline': plan.integration && !plan.prioritizeApi,
+    'browser-qualification-early': plan.integration && plan.latencyFast === true,
     'investigation-workspace-qualification': plan.integration,
     'recovery-qualification': plan.recovery, 'investigation-api-qualification': plan.api,
     'investigation-rollout-qualification': plan.rollout, 'rootless-sandbox-qualification': plan.sandbox,
@@ -97,6 +101,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const plan = planChecks(eventName, paths);
   plan.packedCode = plan.code && process.env.CI_PACK_CODE === 'true';
   plan.prioritizeApi = process.env.CI_PRIORITIZE_API === 'true';
+  plan.latencyFast = process.env.CI_LATENCY_FAST === 'true';
   requiredJobs(plan);
   const output = [`selection=${JSON.stringify(plan)}`, ...Object.entries(plan).map(([key, value]) => `${key}=${value}`)].join('\n') + '\n';
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, output);

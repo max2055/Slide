@@ -3,8 +3,10 @@ set -euo pipefail
 
 suite="${1:-}"
 leg="${2:-}"
-if [[ $# != 2 || ! "$leg" =~ ^[12]$ || ! "$suite" =~ ^(audit|workspace)$ ]]; then
-  echo 'Usage: run-browser-shards.sh audit|workspace 1|2' >&2
+legs=2
+if [[ "${SLIDE_CI_LATENCY_FAST:-}" == 1 ]]; then legs=4; fi
+if [[ $# != 2 || ! "$leg" =~ ^[1-4]$ || "$leg" -gt "$legs" || ! "$suite" =~ ^(audit|workspace)$ ]]; then
+  echo "Usage: run-browser-shards.sh audit|workspace 1..$legs" >&2
   exit 2
 fi
 
@@ -17,14 +19,16 @@ if [[ "$suite" == audit ]]; then
   command=(pnpm --filter slide-frontend test:browser)
   workers=3
   audit_base_port="${AUDIT_BROWSER_PORT:-5186}"
-  if [[ ! "$audit_base_port" =~ ^[1-9][0-9]{0,4}$ ]] || (( audit_base_port > 65530 )); then
-    echo 'AUDIT_BROWSER_PORT must allow six consecutive valid ports' >&2
-    exit 2
-  fi
 else
   output_root="$PWD/frontend/test-results-investigation"
   command=(pnpm --filter slide-frontend exec playwright test --config playwright.investigation.config.ts)
   workers=2
+fi
+if (( legs == 4 )); then workers=2; fi
+shards="$((legs * workers))"
+if [[ "$suite" == audit ]] && { [[ ! "$audit_base_port" =~ ^[1-9][0-9]{0,4}$ ]] || (( audit_base_port > 65536 - shards )); }; then
+  echo "AUDIT_BROWSER_PORT must allow $shards consecutive valid ports" >&2
+  exit 2
 fi
 
 inventory="$scratch/inventory.json"
@@ -33,7 +37,7 @@ PLAYWRIGHT_JSON_OUTPUT_FILE="$inventory" "${command[@]}" --list --reporter=json 
   exit 1
 }
 planner=scripts/qualification/browser-shard-plan.mjs
-node "$planner" plan "$suite" "$((workers * 2))" "$inventory" "$scratch"
+node "$planner" plan "$suite" "$shards" "$inventory" "$scratch"
 
 run_shard() (
   shard="$1"

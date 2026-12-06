@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { test } from 'node:test';
-import { buildApiPlan, executionRecovery, testNamePattern, verifyWorkerReport } from '../qualification/api-matrix-plan.mjs';
+import { budgetCaseSuites, budgetRequiredFiles, buildApiPlan, buildBudgetApiPlan, executionRecovery, testNamePattern, verifyWorkerReport } from '../qualification/api-matrix-plan.mjs';
 
 const suite = 'T04 investigation workflow execution / real MySQL';
 const browser = 'real Chromium closes authenticated HTTP/WS while Workflow keeps executing';
@@ -47,6 +47,35 @@ test('duration-balanced API jobs preserve the full inventory and allocate verifi
   assert.throws(() => buildApiPlan(root, inventory, cases.slice(1), 2, 2), /live Chromium execution recovery case/);
 });
 
+test('the faster schedule assigns each whole file and split case once', t => {
+  const { root, inventory, cases } = fixture(t);
+  const regularFiles = inventory.filter(({ file }) => file !== resolve(root, executionRecovery)).map(({ file }) => file.slice(root.length + 1));
+  const extraSuites = budgetCaseSuites.filter(({ file }) => file !== executionRecovery);
+  const requiredSuites = budgetRequiredFiles.map(file => ({ file, groups: 1 }));
+  for (const { file, groups } of [...extraSuites, ...requiredSuites]) {
+    const path = resolve(root, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, '');
+    inventory.push({ file: path });
+    for (let index = 0; index < groups; index++) cases.push({ file: path, name: `Parent > Nested > case ${index}` });
+  }
+
+  const plan = buildBudgetApiPlan(root, inventory, cases, 5, 3);
+  const workers = plan.flat();
+  const ordinary = workers.flatMap(worker => worker.files).sort();
+  assert.deepEqual(ordinary, [...regularFiles, ...budgetRequiredFiles].sort());
+  const actual = [];
+  for (const { caseSelection, requiredCases = {} } of workers) {
+    if (caseSelection) actual.push(...caseSelection.names.map(name => [resolve(root, caseSelection.file), name]));
+    for (const [file, names] of Object.entries(requiredCases)) actual.push(...names.map(name => [resolve(root, file), name]));
+  }
+  assert.deepEqual(actual.sort(), cases.map(({ file, name }) => [file, name.replaceAll(' > ', ' ')]).sort());
+  assert.equal(workers.find(worker => worker.caseSelection?.names.includes(`${suite} ${browser}`)).chromium, true);
+  assert.deepEqual(buildBudgetApiPlan(root, inventory.slice().reverse(), cases.slice().reverse(), 5, 3), plan);
+  assert.throws(() => buildBudgetApiPlan(root, inventory, [...cases, cases[0]], 5, 3), /Duplicate entries/);
+  assert.throws(() => buildBudgetApiPlan(root, inventory, cases.filter(({ file }) => file !== cases.at(-1).file), 5, 3), /Missing API qualification cases/);
+});
+
 test('recovery filters match exact literal test names and the report must prove they ran', t => {
   const { root } = fixture(t);
   const name = `${suite} recovers [lease] after (lost) receipt`;
@@ -60,9 +89,22 @@ test('recovery filters match exact literal test names and the report must prove 
     assertionResults: [{ fullName: name, status: 'passed' }, { fullName: otherCase, status: 'skipped' }],
   };
   const report = { success: true, testResults: [result] };
-  verifyWorkerReport(root, report, [executionRecovery], [name]);
+  verifyWorkerReport(root, report, [executionRecovery], { [executionRecovery]: [name] });
   assert.throws(() => verifyWorkerReport(root, report, ['tests/other.test.ts']), /file selection mismatch/);
-  assert.throws(() => verifyWorkerReport(root, report, [executionRecovery], [otherCase]), /assigned case selection/);
+  assert.throws(() => verifyWorkerReport(root, report, [executionRecovery], { [executionRecovery]: [otherCase] }), /assigned case selection/);
   result.assertionResults[1].status = 'passed';
-  assert.throws(() => verifyWorkerReport(root, report, [executionRecovery], [name]), /assigned case selection/);
+  assert.throws(() => verifyWorkerReport(root, report, [executionRecovery], { [executionRecovery]: [name] }), /assigned case selection/);
+});
+
+test('a passing worker with a skipped case in a recovery suite fails coverage verification', t => {
+  const { root } = fixture(t);
+  const file = budgetRequiredFiles[0];
+  const ordinary = 'tests/other.test.ts';
+  const report = { success: true, testResults: [
+    { name: resolve(root, ordinary), assertionResults: [] },
+    { name: resolve(root, file), assertionResults: [{ fullName: 'required case', status: 'skipped' }] },
+  ] };
+  assert.throws(() => verifyWorkerReport(root, report, [ordinary, file], { [file]: ['required case'] }), /assigned case selection/);
+  report.testResults[1].assertionResults[0].status = 'passed';
+  verifyWorkerReport(root, report, [ordinary, file], { [file]: ['required case'] });
 });

@@ -6,7 +6,11 @@ mode="${1:---full}"
 case "$mode" in --full|--integration|--api|--api-worker|--rollout) ;; *) echo 'Use --full, --integration, --api or --rollout' >&2; exit 64 ;; esac
 if [[ "$mode" == --api-worker ]]; then
   shift
-  if [[ "$#" == 0 && -z "${T12_API_RECOVERY_PATTERN:-}" ]]; then
+  if [[ -n "${T12_API_CASE_FILE:-}" && -z "${T12_API_CASE_PATTERN:-}" || -z "${T12_API_CASE_FILE:-}" && -n "${T12_API_CASE_PATTERN:-}" ]]; then
+    echo 'API worker case file and case pattern must be supplied together' >&2
+    exit 64
+  fi
+  if [[ "$#" == 0 && -z "${T12_API_RECOVERY_PATTERN:-}" && -z "${T12_API_CASE_FILE:-}" ]]; then
     echo 'API worker requires at least one file or recovery case' >&2
     exit 64
   fi
@@ -125,6 +129,10 @@ if [[ "$mode" == --api-worker ]]; then
   if [[ -n "${T12_API_RECOVERY_PATTERN:-}" ]]; then
     run_gate recovery pnpm --filter slide-api test "${api_args[@]}" --outputFile="$T12_OUTPUT_DIR/recovery.json" \
       --testNamePattern "$T12_API_RECOVERY_PATTERN" "$root/apps/db-ops-api/src/investigations/execution-recovery.mysql.test.ts"
+  fi
+  if [[ -n "${T12_API_CASE_FILE:-}" ]]; then
+    run_gate cases pnpm --filter slide-api test "${api_args[@]}" --outputFile="$T12_OUTPUT_DIR/cases.json" \
+      --testNamePattern "$T12_API_CASE_PATTERN" "$T12_API_CASE_FILE"
   fi
   exit 0
 fi
