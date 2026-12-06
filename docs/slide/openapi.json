@@ -58318,7 +58318,7 @@
     },
     "/api/metrics/template-bindings/{type}/{id}/apply": {
       "post": {
-        "description": "Stages one pending binding revision through the accepted host: live authorization (re-read after the policy lock), CAS on the trusted revision, operation key and audit in one transaction. An already committed caller key replays its receipt without a second revision; an unknown outcome must be looked up, never resent. A committed staging is reported as pending application until a fenced worker applies it.",
+        "description": "Publishes a binding revision through the accepted host: live authorization (re-read after the policy lock), CAS on the trusted revision, operation key and audit in one transaction. An already committed caller key replays its receipt without a second revision. Look up an unknown outcome using the original key. An enabled revision stays pending until a fenced worker applies it. Saving selected pins with collection disabled preserves the pins and leaves collection disabled.",
         "operationId": "applyMetricTemplateBinding",
         "parameters": [
           {
@@ -58753,7 +58753,7 @@
     },
     "/api/metrics/template-bindings/{type}/{id}/probe": {
       "post": {
-        "description": "Bootstrap capability acquisition for an unbound resource: one bounded read-only probe through already registered implementations, pinned versions and a trusted applicable target. It persists the observed capability facts under the exact resource, pins, credential reference, base revision and candidate intent, never a binding, revision, receipt, audit or applied marker. A bound resource is 409: its published capabilities stay authoritative. Requires live management permission, re-read after the resource lock and after every remote read and persistence wait; failures persist nothing.",
+        "description": "Acquires capabilities for an unbound resource or when enabling the exact current disabled revision. The bounded read-only probe uses registered implementations, pinned versions and a trusted applicable target. It stores observed capabilities for the exact resource, pins, credential reference, base revision and candidate intent. The probe writes no binding, revision, receipt, audit or applied marker. Active bindings and stale bound revisions return 409. Requires live management permission, re-read after the resource lock and after every remote read and persistence wait. Failed probes do not store evidence.",
         "operationId": "probeMetricTemplateBindingCapabilities",
         "parameters": [
           {
@@ -58813,7 +58813,7 @@
             "description": "Resource not found"
           },
           "409": {
-            "description": "Resource already bound or probe busy"
+            "description": "Active binding, stale bound revision or busy probe"
           },
           "422": {
             "description": "No implementable item or the probe failed; nothing was stored"
@@ -58831,7 +58831,7 @@
     },
     "/api/metrics/template-bindings/{type}/{id}/trial": {
       "post": {
-        "description": "Real read-only collection of the plan through the accepted collector access, written only as a v2 trial receipt: never a formal observation, history row or alert. Live permission is re-read after the resource lock and before any remote request. Busy is 409; a mandatory item that was not proven read/transform/unit is an explicit optional exclusion, never a pass.",
+        "description": "Trials an executable plan through real read-only collection. Checking an explicitly disabled configuration does not contact the target. A v2 receipt for an enabled plan requires valid read, transform and unit evidence and a good sample for every required item. A receipt for a disabled configuration authorizes only that exact configuration. Trials write no formal observations, history or alerts. Live permission is re-read after the resource lock and before every remote request.",
         "operationId": "trialMetricTemplateBinding",
         "parameters": [
           {
