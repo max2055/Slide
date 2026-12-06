@@ -4,6 +4,7 @@ import mysql from 'mysql2/promise';
 import { createConnection } from 'node:net';
 import dmdb from 'dmdb';
 import type { DatabaseConnection } from '../../database-service.js';
+import { getDamengServerVersion } from '../../dameng-server-version.js';
 import { authorizeDatabaseTarget } from '../../security/database-target-policy.js';
 import { AdapterError, type Transport } from '../packages/adapters.js';
 import { bindDatabaseDriver } from '../database/collector.js';
@@ -14,7 +15,10 @@ import { vendorCounterTransport, type VendorCounterState } from './vendor-counte
 const vendorCounters = new WeakMap<DatabaseConnection, VendorCounterState>();
 
 /** Fixed package reads only. Dedicated sessions prevent trial timeouts changing a shared session. */
-export function trialDatabaseTransport(connection: DatabaseConnection, mysqlCounters?: MysqlCounterDiscovery): Transport {
+export function trialDatabaseTransport(
+  connection: DatabaseConnection, mysqlCounters?: MysqlCounterDiscovery,
+  damengTarget?: { address: string; version: string; isConnected(): boolean },
+): Transport {
   const execute = (sql: string, timeout: number) => instanceAccessLifecycle.track(connection.id, async () => {
     await instanceAccessLifecycle.assertAvailable(connection.id);
     if (connection.db_type === 'oracle' && connection.oraclePool) {
@@ -55,12 +59,20 @@ export function trialDatabaseTransport(connection: DatabaseConnection, mysqlCoun
       finally { await close(); }
     }
     if (connection.db_type === 'dameng') {
+      // Use the authorized literal address for the socket and reject an address
+      // or version change before running any SQL based on the prior handshake.
+      if (damengTarget && (target.address !== damengTarget.address || !damengTarget.isConnected())) {
+        throw new AdapterError('connection_error');
+      }
       const client = await dmdb.getConnection({ user: config.user, password: config.password,
         connectString: `${target.address}:${target.port}`, schema: config.database || undefined,
         connectTimeout: timeout, socketTimeout: timeout, sessionTimeout: Math.ceil(timeout / 1000), loginEncrypt: false });
       const close = instanceAccessLifecycle.ownTemporary(connection.id, () => client.close());
       try {
         await instanceAccessLifecycle.assertAvailable(connection.id);
+        if (damengTarget && (!damengTarget.isConnected() || getDamengServerVersion(client)?.trim() !== damengTarget.version)) {
+          throw new AdapterError('connection_error');
+        }
         await client.execute('SET TRANSACTION READ ONLY');
         return await client.execute(sql);
       }

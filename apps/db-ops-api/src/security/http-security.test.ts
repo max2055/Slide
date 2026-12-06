@@ -71,6 +71,22 @@ describe('HTTP security boundary', () => {
     await fastify.close();
   });
 
+  it('preserves only fixed capability evidence refusals and strips storage details', async () => {
+    const fastify = Fastify();
+    await registerHttpSecurity(fastify, { NODE_ENV: 'test' });
+    fastify.get<{ Params: { code: string } }>('/evidence-failure/:code', async (request, reply) =>
+      reply.code(503).send({ error: request.params.code, detail: 'internal detail' }));
+    const publicCodes = ['CAPABILITY_EVIDENCE_EXPIRED', 'CAPABILITY_EVIDENCE_INVALID',
+      'CAPABILITY_EVIDENCE_UNAVAILABLE', 'CAPABILITY_EVIDENCE_COMMIT_UNKNOWN'];
+    try {
+      for (const code of [...publicCodes, 'CAPABILITY_EVIDENCE_UNKNOWN']) {
+        const response = await fastify.inject({ method: 'GET', url: `/evidence-failure/${code}` });
+        expect(response.statusCode).toBe(503);
+        expect(response.json()).toEqual({ error: publicCodes.includes(code) ? code : 'INTERNAL_ERROR' });
+      }
+    } finally { await fastify.close(); }
+  });
+
   it('enforces the explicit body limit', async () => {
     const fastify = await app();
     const response = await fastify.inject({ method: 'POST', url: '/echo', payload: { value: 'x'.repeat(API_BODY_LIMIT) } });

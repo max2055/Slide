@@ -676,9 +676,11 @@ export class NativeTemplateConfiguration extends LitElement {
     if (this.busy || !this.canWrite() || (!this.selected.length && this.settings.enabled !== 'disable')) return;
     const generation = this.generation;
     const draft = this.draftVersion;
+    const candidate = this.requestBody();
     // Every answer belongs to the exact draft that asked for it. A late response
     // for an older edit must not clear the stale marker or re-enable the trial.
-    const current = () => generation === this.generation && draft === this.draftVersion;
+    const current = () => generation === this.generation && draft === this.draftVersion
+      && candidate.expected_revision === this.baseRevision();
     this.busy = true; this.error = ''; this.previewIssue = null;
     let probeFailure: unknown = null;
     try {
@@ -688,9 +690,11 @@ export class NativeTemplateConfiguration extends LitElement {
         && this.binding.application?.status === 'applied'
         && this.binding.application.applied_revision === this.binding.revision
         && this.binding.pending?.plan.settings.enabled === false;
-      if ((this.firstBinding() || stopped || this.savedWithoutEnabling()) && this.settings.enabled !== 'disable') {
+      const canProbe = this.settings.enabled !== 'disable';
+      let probeAttempted = canProbe && (this.firstBinding() || stopped || this.savedWithoutEnabling());
+      if (probeAttempted) {
         try {
-          await probeTemplateBinding(this.resourceType, this.resourceId, this.requestBody());
+          await probeTemplateBinding(this.resourceType, this.resourceId, candidate);
         } catch (error) {
           // Losing the bootstrap race is not a failure: the preview reads the
           // now-published binding capabilities instead. Any other probe failure
@@ -699,7 +703,32 @@ export class NativeTemplateConfiguration extends LitElement {
         }
         if (!current()) return;
       }
-      const preview = await previewTemplateBinding(this.resourceType, this.resourceId, this.requestBody());
+      let preview: TemplatePreview;
+      try {
+        preview = await previewTemplateBinding(this.resourceType, this.resourceId, candidate);
+      } catch (error) {
+        if (!current()) return;
+        if (!canProbe || probeAttempted || !(error instanceof MetricRequestError)
+          || !['CAPABILITY_EVIDENCE_EXPIRED', 'CAPABILITY_EVIDENCE_INVALID'].includes(error.code ?? '')) throw error;
+        probeAttempted = true;
+        await probeTemplateBinding(this.resourceType, this.resourceId, candidate);
+        if (!current()) return;
+        preview = await previewTemplateBinding(this.resourceType, this.resourceId, candidate);
+      }
+      if (!current()) return;
+      // Applied Dameng bindings qualify the current endpoint and draft. A new
+      // binding revision or endpoint may need a probe even when it already collects.
+      const dameng = preview.releases.some(release => release.applicability.some(check =>
+        check.attribute === 'db.engine' && check.value === 'dameng'));
+      const blockers = preview.excluded.filter(item => item.blocking);
+      if (canProbe && !probeAttempted && dameng && !preview.executable && blockers.length
+        && blockers.every(item => item.reason === 'capability_unknown')) {
+        try {
+          await probeTemplateBinding(this.resourceType, this.resourceId, candidate);
+          if (!current()) return;
+          preview = await previewTemplateBinding(this.resourceType, this.resourceId, candidate);
+        } catch (error) { probeFailure = error; }
+      }
       if (!current()) return;
       this.preview = preview; this.previewStale = false; this.trial = null; this.step = 1;
       this.dirty = true;

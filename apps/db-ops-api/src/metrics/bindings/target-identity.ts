@@ -31,22 +31,36 @@ const digest = (ref: Ref, fields: Record<string, unknown>): string =>
     format: TARGET_IDENTITY_FORMAT, resource: `${ref.type}:${ref.id}`, ...fields,
   })).digest('hex')}`;
 
+type DamengEndpoint = { address: string; version: string };
+
+function databaseTargetFields(row: Record<string, unknown>, dameng?: DamengEndpoint): Record<string, unknown> {
+  return {
+    host: text(row.host), port: text(row.port), username: text(row.username),
+    db_type: text(row.db_type), database_name: text(row.database_name),
+    credential_type: 'password', credential: text(row.password_encrypted),
+    ...(row.db_type === 'dameng' ? {
+      configured_version: text(row.db_version), resolved_address: dameng?.address ?? null,
+      handshake_version: dameng?.version ?? null,
+    } : {}),
+  };
+}
+
+export function damengTargetIdentity(ref: Ref, row: Record<string, unknown>, endpoint: DamengEndpoint): string {
+  return digest(ref, databaseTargetFields(row, endpoint));
+}
+
 /** The exact row that decides which remote target and credential a read used. */
 async function targetFields(
-  executor: TargetIdentityExecutor, ref: Ref,
+  executor: TargetIdentityExecutor, ref: Ref, dameng?: DamengEndpoint,
 ): Promise<Record<string, unknown> | null> {
   if (ref.type === 'instance') {
     const [rows] = await executor.execute(
-      `SELECT host, port, username, db_type, database_name, password_encrypted
+      `SELECT host, port, username, db_type, database_name, password_encrypted${dameng ? ', db_version' : ''}
          FROM database_instances WHERE id = ?`, [ref.id],
     ) as unknown as [Array<Record<string, unknown>>, unknown];
     const row = rows?.[0];
     if (!row) return null;
-    return {
-      host: text(row.host), port: text(row.port), username: text(row.username),
-      db_type: text(row.db_type), database_name: text(row.database_name),
-      credential_type: 'password', credential: text(row.password_encrypted),
-    };
+    return databaseTargetFields(row, dameng);
   }
   if (ref.type === 'server') {
     const [rows] = await executor.execute(
@@ -87,8 +101,8 @@ async function targetFields(
  * propagates, so an unreadable row is never treated as an unchanged target.
  */
 export async function trustedTargetIdentity(
-  executor: TargetIdentityExecutor, ref: Ref,
+  executor: TargetIdentityExecutor, ref: Ref, dameng?: DamengEndpoint,
 ): Promise<string | null> {
-  const fields = await targetFields(executor, ref);
+  const fields = await targetFields(executor, ref, dameng);
   return fields === null ? null : digest(ref, fields);
 }

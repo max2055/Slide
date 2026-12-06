@@ -37,7 +37,7 @@ import { type PackageRegistry, stable } from '../packages/model.js';
 import {
   canManageResource, canReadResource, MysqlResourceRelationStore, type ResourceRelationStore,
 } from '../../resources/resource-service.js';
-import { configurationInventory } from '../config/inventory.js';
+import { configurationInventory, getDamengTarget } from '../config/inventory.js';
 import type { CollectorAccess } from '../scheduler/service.js';
 import { MysqlScheduleStore } from '../scheduler/store.js';
 import { PolicyError, RefSchema, metricKey, refKey, rule, type Ref } from '../policy/model.js';
@@ -46,7 +46,7 @@ import {
   readCapabilityEvidence, writeCapabilityEvidence, type CapabilityEvidenceExecutor,
   type CapabilityEvidenceIdentity,
 } from '../bindings/capability-evidence.js';
-import { trustedTargetIdentity } from '../bindings/target-identity.js';
+import { trustedTargetIdentity, type TargetIdentityExecutor } from '../bindings/target-identity.js';
 import { MysqlPolicyStore } from '../policy/store.js';
 import type { TemplateVersionReadPort } from '../bindings/preflight.js';
 import {
@@ -318,6 +318,7 @@ interface TrustedContext {
   capabilities: unknown;
   /** The exact target + credential version these facts belong to. */
   targetIdentity: string;
+  damengTarget?: ReturnType<typeof getDamengTarget>;
   at: string;
 }
 
@@ -338,8 +339,8 @@ export class TemplateBindingService {
 
   private now(): Date { return (this.deps.clock ?? (() => new Date()))(); }
 
-  private inventory(ref: Ref): Promise<Resource | null> {
-    return (this.deps.inventory ?? configurationInventory)(ref);
+  private inventory(ref: Ref, damengVersion: 'handshake' | 'configured' = 'handshake'): Promise<Resource | null> {
+    return this.deps.inventory ? this.deps.inventory(ref) : configurationInventory(ref, undefined, damengVersion);
   }
 
   /** Read authorization uses the accepted resource relation; write needs manage. */
@@ -408,8 +409,11 @@ export class TemplateBindingService {
     connection: Pick<BindingSqlConnection, 'execute'>, ref: Ref, candidate: ResourceBindingCandidate,
     actorId: number, capabilityContext: CapabilityContext = 'binding',
   ): Promise<TrustedContext> {
-    const resource = await this.inventory(ref);
+    const disabled = candidate.overrides.enabled === 'disable';
+    const resource = await this.inventory(ref, disabled ? 'configured' : 'handshake');
     if (!resource) fail('TEMPLATE_BINDING_RESOURCE_NOT_FOUND', 404);
+    const isDameng = resource!.attributes['db.engine']?.value === 'dameng';
+    const damengTarget = isDameng && !disabled ? getDamengTarget(resource!) : undefined;
     let group: unknown = null;
     if (candidate.group_id) {
       const [rows] = await connection.execute('SELECT payload FROM metric_policy_groups WHERE id = ?', [candidate.group_id]) as unknown as [RowDataPacket[], unknown];
@@ -418,24 +422,35 @@ export class TemplateBindingService {
     // The exact target/credential version these facts belong to; a rewritten
     // target or a rotated credential is a different identity, never the same facts.
     let targetIdentity: string | null;
-    try { targetIdentity = await trustedTargetIdentity(connection, ref); }
+    try { targetIdentity = await trustedTargetIdentity(connection, ref, damengTarget); }
     catch { throw new CapabilityEvidenceError('CAPABILITY_EVIDENCE_UNAVAILABLE'); }
     if (targetIdentity === null) fail('TEMPLATE_BINDING_RESOURCE_NOT_FOUND', 404);
+    if (damengTarget) rule(targetIdentity === damengTarget.identity && damengTarget.isConnected(), 'TRANSACTION_DEPENDENCY_CHANGED', 409);
 
-    // An explicit pinned save validates the configuration without relying on
-    // capabilities from an older binding or doing a bootstrap probe.
-    if (candidate.template_pins.length > 0 && candidate.overrides.enabled === 'disable') {
-      return { resource: resource!, group, capabilities: [], targetIdentity, at: this.now().toISOString() };
-    }
+    // An explicit disable saves the configured target without depending on a live handshake or capability evidence.
+    if (disabled) return { resource: resource!, group, capabilities: [], targetIdentity, at: this.now().toISOString() };
     const [caps] = await connection.execute('SELECT capabilities, payload FROM metric_policy_bindings WHERE resource_key = ?',
       [refKey(ref)]) as unknown as [RowDataPacket[], unknown];
     // Ordinary active edits use the binding's capabilities. Rollout, enabling
     // a disabled binding and first activation use exact candidate evidence.
     const rebind = candidate.template_pins.length > 0 && caps[0] && this.usesRebindEvidence(caps[0].payload, candidate.revision);
-    const capabilities = capabilityContext === 'binding' && caps[0] && !rebind
+    const capabilities = capabilityContext === 'binding' && caps[0] && !rebind && !isDameng
       ? decode(caps[0].capabilities)
       : await this.bootstrapCapabilities(connection, ref, candidate, actorId, targetIdentity, capabilityContext === 'probe');
-    return { resource: resource!, group, capabilities, targetIdentity, at: this.now().toISOString() };
+    return { resource: resource!, group, capabilities, targetIdentity, damengTarget, at: this.now().toISOString() };
+  }
+
+  private async assertDamengDecision(ref: Ref, context: TrustedContext, executor?: TargetIdentityExecutor): Promise<void> {
+    const target = context.damengTarget;
+    if (!target) return;
+    rule(await target.isCurrent(), 'TRANSACTION_DEPENDENCY_CHANGED', 409);
+    let identity: string | null;
+    try {
+      identity = await trustedTargetIdentity(executor ?? {
+        execute: (sql, values) => this.pool().execute(sql, values as any[]),
+      }, ref, target);
+    } catch { throw new CapabilityEvidenceError('CAPABILITY_EVIDENCE_UNAVAILABLE'); }
+    rule(identity === target.identity && target.isConnected(), 'TRANSACTION_DEPENDENCY_CHANGED', 409);
   }
 
   /** The exact evidence identity a bootstrap probe writes for this candidate. */
@@ -661,24 +676,29 @@ export class TemplateBindingService {
   async probe(actor: ActorContext, ref: Ref, body: unknown, rollout = false): Promise<TemplateProbeResult> {
     await this.assertAccess(actor, ref, true);
     const candidate = this.candidate(ref, body);
-    // The public probe handles first binding or a disabled revision. A rollout
-    // can probe its next candidate without changing the active revision.
-    const [bound] = await this.pool().execute(
-      'SELECT payload AS stopped_payload FROM metric_policy_bindings WHERE resource_key = ? LIMIT 1', [refKey(ref)],
-    ) as unknown as [RowDataPacket[], unknown];
-    if (bound[0]) {
-      const current = decodeBindingPayload(bound[0].stopped_payload);
-      if (!this.isDisabledBinding(current, candidate.revision)) {
-        rule(rollout && current.kind === 'template_pending' && current.binding.revision === candidate.revision,
-          'TEMPLATE_BINDING_ALREADY_BOUND', 409);
-      }
-    }
-
     // Parameters/settings come from the exact pins; capabilities still come only
     // from the real probe below. The request cannot report support. Stored
     // evidence is read for the storage-error distinction only: an expired or
     // corrupt row must never stop the explicit re-probe that replaces it.
     const { context, resolution } = await this.resolve(ref, candidate, actor.userId, 'probe');
+    if (context.resource.attributes['db.engine']?.value === 'dameng' && !context.damengTarget) {
+      fail('TEMPLATE_BINDING_PROBE_FAILED', 422);
+    }
+    // Active Dameng revisions can explicitly qualify a new endpoint without
+    // replacing the binding. The revision must still match at persistence.
+    const reader: TargetIdentityExecutor = { execute: (sql, values) => this.pool().execute(sql, values as any[]) };
+    const assertProbeRevision = async (executor: TargetIdentityExecutor) => {
+      const [bound] = await executor.execute(
+        'SELECT payload AS stopped_payload FROM metric_policy_bindings WHERE resource_key = ? LIMIT 1', [refKey(ref)],
+      ) as [RowDataPacket[], unknown];
+      if (!bound[0]) return;
+      const active = decodeBindingPayload(bound[0].stopped_payload);
+      if (this.isDisabledBinding(active, candidate.revision)) return;
+      if (!rollout && !context.damengTarget) fail('TEMPLATE_BINDING_ALREADY_BOUND', 409);
+      rule(active.kind === 'template_pending' && active.binding.revision === candidate.revision,
+        'TEMPLATE_BINDING_ALREADY_BOUND', 409);
+    };
+    await assertProbeRevision(reader);
     const selection = this.probeSelection(resolution);
     if (selection.length === 0) fail('TEMPLATE_BINDING_NOT_EXECUTABLE', 422);
 
@@ -690,15 +710,20 @@ export class TemplateBindingService {
     const authorizeOn = async (executor?: Pick<BindingSqlConnection, 'execute'>) => {
       const current = executor ? await this.liveOn(actor, executor) : await this.live(actor);
       await this.assertAccess(current, ref, true, executor);
+      if (context.damengTarget) {
+        await assertProbeRevision(executor ?? reader);
+        await this.assertDamengDecision(ref, context, executor);
+      }
     };
     let executed: Array<{ release_ref: string; result: PackageResult }>;
     try {
       await authorize();
-      executed = await this.probeExecute(ref, resolution, selection, authorize);
+      executed = await this.probeExecute(ref, context, resolution, selection, authorize);
     } finally {
       await reservation.release();
     }
     await authorize();
+    await this.assertDamengDecision(ref, context);
 
     const capabilities = this.probeCapabilities(ref, resolution, executed);
     // Nothing observed, or every observed fact is unknown, proves no support: a
@@ -760,15 +785,18 @@ export class TemplateBindingService {
    */
   private async probeExecute(
     ref: Ref,
+    context: TrustedContext,
     resolution: ResolvedTemplateBinding,
     selection: ReturnType<TemplateBindingService['probeSelection']>,
     authorize: () => Promise<void>,
   ): Promise<Array<{ release_ref: string; result: PackageResult }>> {
-    const access = await this.deps.access.resolve(ref);
+    const access = await this.deps.access.resolve(ref, context.damengTarget ? context.resource : undefined);
     if (access.resource.type !== ref.type || access.resource.id !== String(ref.id)) {
       fail('TEMPLATE_BINDING_PROBE_FAILED', 422);
     }
     await authorize();
+    await this.assertDamengDecision(ref, context);
+    if (context.damengTarget) rule(getDamengTarget(access.resource) === context.damengTarget, 'TRANSACTION_DEPENDENCY_CHANGED', 409);
     const settings = resolution.settings;
     const results: Array<{ release_ref: string; result: PackageResult }> = [];
     for (const entry of selection) {
@@ -788,6 +816,7 @@ export class TemplateBindingService {
       });
       // After the IO, before another release can reach the target.
       await authorize();
+      await this.assertDamengDecision(ref, context);
       results.push({ release_ref: entry.release_ref, result });
     }
     return results;
@@ -840,13 +869,15 @@ export class TemplateBindingService {
    * release at a time through the existing runner, restricted to the plan's own
    * collector and metric selection; nothing is persisted.
    */
-  private async execute(ref: Ref, plan: TemplateCollectionPlan, revision: number,
+  private async execute(ref: Ref, context: TrustedContext, plan: TemplateCollectionPlan, revision: number,
     authorize: () => Promise<void>) {
-    const access = await this.deps.access.resolve(ref);
+    const access = await this.deps.access.resolve(ref, context.damengTarget ? context.resource : undefined);
     if (access.resource.type !== ref.type || access.resource.id !== String(ref.id)) fail('TEMPLATE_BINDING_TRIAL_FAILED', 422);
     // Resolving the credential may have waited; the grant that read it is not
     // necessarily the grant that issues the first request.
     await authorize();
+    await this.assertDamengDecision(ref, context);
+    if (context.damengTarget) rule(getDamengTarget(access.resource) === context.damengTarget, 'TRANSACTION_DEPENDENCY_CHANGED', 409);
     const settings = plan.settings;
     const results: Array<{ release_ref: string; result: PackageResult }> = [];
     for (const release of plan.releases) {
@@ -868,6 +899,7 @@ export class TemplateBindingService {
       });
       // After the IO, before any further release can reach the target.
       await authorize();
+      await this.assertDamengDecision(ref, context);
       results.push({ release_ref: release.release_ref, result });
     }
     return results;
@@ -880,7 +912,9 @@ export class TemplateBindingService {
     if (typeof receiptId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(receiptId)) fail('TEMPLATE_BINDING_INPUT_INVALID');
     const { context, resolution, plan } = await this.resolve(ref, candidate, actor.userId, rollout ? 'candidate' : 'binding');
     const disabled = candidate.overrides.enabled === 'disable' && !plan.settings.enabled;
-    if (!plan.executable && !disabled) fail('TEMPLATE_BINDING_NOT_EXECUTABLE', 422);
+    if (!disabled && (!plan.executable || (context.resource.attributes['db.engine']?.value === 'dameng' && !context.damengTarget))) {
+      fail('TEMPLATE_BINDING_NOT_EXECUTABLE', 422);
+    }
 
     const reservation = await new MysqlScheduleStore(this.pool(), this.deps.registry).reserve(ref);
     if (!reservation) fail('TEMPLATE_BINDING_BUSY', 409);
@@ -892,17 +926,19 @@ export class TemplateBindingService {
     const authorizeOn = async (executor?: Pick<BindingSqlConnection, 'execute'>) => {
       const current = executor ? await this.liveOn(actor, executor) : await this.live(actor);
       await this.assertAccess(current, ref, true, executor);
+      await this.assertDamengDecision(ref, context, executor);
     };
     let results: Awaited<ReturnType<TemplateBindingService['execute']>>;
     try {
       await authorize();
-      results = disabled ? [] : await this.execute(ref, plan, candidate.revision, authorize);
+      results = disabled ? [] : await this.execute(ref, context, plan, candidate.revision, authorize);
     } finally {
       await reservation!.release();
     }
     // The receipt is the persisted result of those reads: never write it on a
     // grant that no longer holds.
     await authorize();
+    await this.assertDamengDecision(ref, context);
 
     type Observation = PackageResult['observations'][number]['observation'];
     const observations = new Map<string, Observation[]>();

@@ -23,6 +23,7 @@ import { MigrationRunner } from '../../migrations/runner.js';
 import type { MigrationPool } from '../../migrations/types.js';
 import { dbConnection, encryptData } from '../../db-connection.js';
 import { databaseService } from '../../database-service.js';
+import { registerHttpSecurity } from '../../security/http-security.js';
 import { createConfigurationRegistry } from '../config/registry.js';
 import { createAssetCollectorAccess } from '../config/access.js';
 import { MySqlTemplateRepository } from './mysql-repository.js';
@@ -190,6 +191,7 @@ describe.skipIf(!enabled)('first binding on a real MySQL platform and read-only 
       reload: async () => admin, inventory: undefined,
     });
     app = Fastify();
+    await registerHttpSecurity(app, { NODE_ENV: 'test' });
     await registerMetricTemplateRoutes(app, async request => {
       (request as unknown as { user?: ActorContext }).user = admin;
     }, service);
