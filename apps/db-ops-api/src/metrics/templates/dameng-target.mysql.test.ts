@@ -2,6 +2,7 @@
  * transactions; only the driver sessions and fixture hostname lookup are synthetic. */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { promises as dns } from 'node:dns';
+import { setTimeout as delay } from 'node:timers/promises';
 import Fastify from 'fastify';
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,8 +12,14 @@ import { databaseService } from '../../database-service.js';
 import { dbConnection, encryptData } from '../../db-connection.js';
 import { MigrationRunner } from '../../migrations/runner.js';
 import { registerHttpSecurity } from '../../security/http-security.js';
+import { JobRegistry } from '../../workflows/job-registry.js';
+import { MysqlWorkflowStore, WorkerRuntime } from '../../workflows/worker-runtime.js';
 import { createAssetCollectorAccess } from '../config/access.js';
 import { createConfigurationRegistry } from '../config/registry.js';
+import { MetricFormalization } from '../rollout/formalization.js';
+import { MysqlFormalMetricStore } from '../rollout/formal-store.js';
+import { MetricScheduler } from '../scheduler/service.js';
+import { MysqlScheduleStore } from '../scheduler/store.js';
 import { TemplateBindingService } from './binding-service.js';
 import { MySqlTemplateRepository } from './mysql-repository.js';
 import { registerMetricTemplateRoutes } from './routes.js';
@@ -27,7 +34,7 @@ vi.mock('dmdb', () => ({
     async getConnection({ connectString }: { connectString: string }) {
       const address = connectString.split(':')[0];
       const version = driver.versions.get(address);
-      if (!version) throw new Error('Unexpected fixture address');
+      if (version === undefined) throw new Error('Unexpected fixture address');
       return {
         version,
         async execute(sql: string) {
@@ -180,13 +187,52 @@ describe.skipIf(!port)('MAX-738 Dameng endpoint identity through formal template
     expect(await savedReceipts()).toEqual(beforeReceipts);
   });
 
-  it('uses the same verified handshake for applicability and the SQL session when stored metadata differs', async () => {
+  it('publishes the first scheduled sample using the verified handshake when stored metadata differs', async () => {
     await pool.query("UPDATE database_instances SET db_version = '7.0' WHERE id = 738");
     expect((await call('probe')).status).toBe(200);
     expect(await call('trial', { receipt_id: 'verified-version' })).toMatchObject({
       status: 200, data: { receipt_id: 'verified-version', samples: [{ quality: { status: 'good' } }] },
     });
-    expect(driver.reads).toEqual([first, first]);
+    expect(await call('apply', { receipt_id: 'verified-version', caller_key: 'verified-apply' }))
+      .toMatchObject({ status: 200, data: { revision: 1 } });
+    const formalization = new MetricFormalization(pool, registry);
+    const scheduler = new MetricScheduler(new MysqlScheduleStore(pool, registry, 'production'), registry,
+      createAssetCollectorAccess(true), Date.now, undefined, formalization);
+    const jobs = new JobRegistry();
+    scheduler.register(jobs);
+    const worker = new WorkerRuntime(new MysqlWorkflowStore(() => pool as never), 'max738-dameng', 30);
+    if (await scheduler.tick() === 0) {
+      const [[schedule]] = await pool.query<RowDataPacket[]>('SELECT next_due_ms FROM metric_schedule WHERE resource_key = ?', ['instance:738']);
+      await delay(Math.max(0, Number(schedule.next_due_ms) - Date.now()) + 25);
+      expect(await scheduler.tick()).toBe(1);
+    }
+    // The queue compares a millisecond enqueue time against SQL NOW().
+    // Wait for the first eligible claim without replaying a failed attempt.
+    let outcome: Awaited<ReturnType<WorkerRuntime['runOnce']>> = 'idle';
+    for (let index = 0; outcome === 'idle' && index < 20; index++) {
+      outcome = await worker.runOnce((job, context) => jobs.execute(job, context));
+      if (outcome === 'idle') await delay(100);
+    }
+    expect(outcome).toBe('completed');
+    const [written] = await pool.query<RowDataPacket[]>(`SELECT id FROM metric_observations
+      WHERE stage = 'normalized' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.resource_id')) = '738'`);
+    expect(written).toHaveLength(1);
+    const ref = { type: 'instance' as const, id: 738 };
+    await formalization.reconcile(ref, 1);
+    const [sample] = await new MysqlFormalMetricStore(pool).latestObservations(ref, new Date().toISOString());
+    expect(sample).toMatchObject({ metric: { id: 'db.uptime_seconds' }, unit: 's',
+      id: written[0].id, quality: { status: 'good' }, versions: { config_revision: 1 } });
+    expect(sample.value).not.toBeNull();
+    expect(driver.reads).toEqual([first, first, first]);
+  }, 20_000);
+
+  it('refuses an unverifiable handshake despite a supported saved version', async () => {
+    await pool.query("UPDATE database_instances SET db_version = '8.1.3.62' WHERE id = 738");
+    await connect(first, '');
+    expect(await call('preview')).toMatchObject({ status: 200, data: { executable: false } });
+    expect(await call('probe')).toEqual({ status: 422, data: { error: 'TEMPLATE_BINDING_PROBE_FAILED' } });
+    await expect(createAssetCollectorAccess(true).resolve({ type: 'instance', id: 738 })).rejects.toThrow('connection_error');
+    expect(driver.reads).toEqual([]);
   });
 
   it('requires a fresh probe at a new address reporting the same version and rejects the old receipt', async () => {

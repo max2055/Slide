@@ -109,6 +109,34 @@ const disabledPreview = (retainPins = true) => {
 const disabledTrial = (receiptId: string) => ({ ...trial(), decision: 'disabled', receipt_id: receiptId,
   items: [], samples: [], attempts: [], releases: [] });
 
+it('MAX-738 checks a bound Dameng candidate again when the current revision has no capability evidence', async () => {
+  const checked = preview();
+  const item = checked.items[0];
+  const missingEvidence = {
+    ...checked, executable: false,
+    releases: checked.releases.map(release => ({ ...release, applicability: [
+      { attribute: 'db.engine', value: 'dameng', supported_values: ['dameng'], status: 'supported' },
+    ] })),
+    excluded: [{ pin: binding().template_pins[0], template_id: item.template_id, item_id: item.item_id,
+      item_version: item.item_version, release: item.release, metric: item.canonical_metric,
+      decision: 'capability_unknown', reason: 'capability_unknown', blocking: true }],
+  };
+  let probed = false;
+  authFetch.mockImplementation(routes({
+    '/preview': () => ({ ok: true, json: async () => probed ? checked : missingEvidence }),
+    '/probe': () => { probed = true; return { ok: true, json: async () => ({ capabilities: [] }) }; },
+  }));
+  const element = await mount();
+  await element.previewFlow();
+  const calls = authFetch.mock.calls.filter(entry => /\/(preview|probe)$/.test(String(entry[0])));
+  expect(calls.map(([url]) => String(url).split('/').at(-1))).toEqual(['preview', 'probe', 'preview']);
+  expect(jsonOf('/probe')).toEqual(jsonOf('/preview'));
+  expect(jsonOf('/probe').expected_revision).toBe(5);
+  expect(element.binding.revision).toBe(5);
+  expect(element.trialReady()).toBe(true);
+  expect(jsonOf('/apply')).toBeNull();
+});
+
 it('MAX238 saves a pinned disabled draft only with a disabled receipt and leaves collection stopped', async () => {
   const current = binding();
   const candidate = { expected_revision: 5, template_pins: current.template_pins, overrides: { enabled: 'disable' }, group_id: null };

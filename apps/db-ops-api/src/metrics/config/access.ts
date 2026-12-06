@@ -104,14 +104,16 @@ export function createAssetCollectorAccess(preserveDiscovery = false): Collector
       return createHash('sha256').update(JSON.stringify(value)).digest('hex');
     };
     const initialIdentity = await identity();
+    const resource = damengInventory ?? await configurationInventory(ref);
+    const isDameng = resource.attributes['db.engine']?.value === 'dameng';
+    const damengTarget = isDameng ? getDamengTarget(resource) : undefined;
+    if ((isDameng || damengInventory) && !damengTarget) throw new AdapterError('connection_error');
     const assertCurrent = async () => {
       if (ref.type === 'instance') await instanceAccessLifecycle.assertAvailable(ref.id);
       if (preserveDiscovery) await assertAssetCollectionEnabled(pool, ref);
       if (!await assets.exists(ref) || await identity() !== initialIdentity) throw new AdapterError('permission_denied');
+      if (damengTarget && !damengTarget.isConnected()) throw new AdapterError('connection_error');
     };
-    const resource = damengInventory ?? await configurationInventory(ref);
-    const damengTarget = resource.attributes['db.engine']?.value === 'dameng' ? getDamengTarget(resource) : undefined;
-    if (damengInventory && !damengTarget) throw new AdapterError('connection_error');
     let snmp: SnmpDiscovery | undefined;
     if (ref.type === 'network_device') {
       const store = new MysqlNetworkDeviceCollectionStore();

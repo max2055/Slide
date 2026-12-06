@@ -15,14 +15,14 @@ afterEach(() => {
 
 it.each([
   { description: 'matching live connection', stored: null, expected: '8.1.3.62' },
-  { description: 'stored version', stored: '8.2.0', expected: '8.2.0' },
+  { description: 'stored version disagrees with the handshake', stored: '8.2.0', expected: '8.1.3.62' },
   { description: 'rotated credential', stored: null, password: 'different', expected: undefined },
   { description: 'edited target', stored: null, host: 'changed.invalid', expected: undefined },
   { description: 'same hostname on another authorized address', stored: null, address: '192.0.2.8', expected: undefined },
   { description: 'target no longer authorized', stored: null, denied: true, expected: undefined },
   { description: 'handshake without a known address', stored: null, missingAddress: true, expected: undefined },
   { description: 'disconnected driver', stored: null, disconnected: true, expected: undefined },
-  { description: 'missing handshake', stored: null, handshake: '', expected: undefined },
+  { description: 'stored version without a verified handshake', stored: '8.2.0', handshake: '', expected: undefined },
   { description: 'replaced connection', stored: null, replaced: true, expected: undefined },
 ])('uses trusted Dameng version metadata for $description', async ({
   stored, expected, password = 'fixture', host = 'dameng.invalid', disconnected, handshake, replaced,
@@ -50,7 +50,7 @@ it.each([
 
   const result = await configurationInventory({ type: 'instance', id: 7 });
   expect(result.attributes['db.version']?.value).toBe(expected);
-  if (expected) expect(result.attributes['db.version']?.source).toBe(stored ? 'resource_configuration' : 'connection_handshake');
+  if (expected) expect(result.attributes['db.version']?.source).toBe('connection_handshake');
   expect(execute).toHaveBeenCalledTimes(1);
   if (password !== 'fixture') expect(authorize).not.toHaveBeenCalled();
 });

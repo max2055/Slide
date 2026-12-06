@@ -72,13 +72,16 @@ export async function configurationInventory(ref: Ref, executor?: Pool | PoolCon
     delete resource.attributes['db.engine'];delete resource.attributes['db.version'];
     const instance = rows[0];
     add('db.engine', instance?.db_type);
-    add('db.version', instance?.db_version);
     if (instance?.db_type === 'dameng') {
+      // Both applicability and execution depend on the version verified for
+      // this endpoint and credential. Saved metadata can outlive either.
       const target = await readDamengTarget(ref, instance);
       if (target) {
         damengTargets.set(resource, target);
-        if (!instance.db_version) add('db.version', target.version, 'connection_handshake');
+        add('db.version', target.version, 'connection_handshake');
       }
+    } else {
+      add('db.version', instance?.db_version);
     }
   } else if (ref.type === 'server') {
     const [rows] = await pool.execute<RowDataPacket[]>('SELECT os_type FROM servers WHERE id = ?', [ref.id]);
