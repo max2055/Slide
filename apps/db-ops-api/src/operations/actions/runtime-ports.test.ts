@@ -58,10 +58,10 @@ describe('P11 protected runtime configuration and bounded read-only collector', 
     expect(source.collectorUrl).toContain('/action-health');
     expect(source.endpoint).toBeUndefined();
     const scopedSource = new HttpActionHealthSource(new URL(`http://127.0.0.1:${(server.address() as any).port}/action-health`), { endpoint: 'https://127.0.0.1/health/api/' });
-    expect(scopedSource.endpoint).toBe('https://127.0.0.1/health/api');
+    expect(scopedSource.endpoint).toBe('https://127.0.0.1/health/api/');
     const portASource = new HttpActionHealthSource(new URL(`http://127.0.0.1:${(server.address() as any).port}/action-health`), { endpoint: 'http://127.0.0.1:18081/health/api/' });
     const portBSource = new HttpActionHealthSource(new URL(`http://127.0.0.1:${(server.address() as any).port}/action-health`), { endpoint: 'http://127.0.0.1:18082/health/api' });
-    expect(portASource.endpoint).toBe('http://127.0.0.1:18081/health/api');
+    expect(portASource.endpoint).toBe('http://127.0.0.1:18081/health/api/');
     expect(portBSource.endpoint).toBe('http://127.0.0.1:18082/health/api');
     expect(portASource.endpoint).not.toBe(portBSource.endpoint);
     try {

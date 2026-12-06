@@ -1,5 +1,5 @@
 import type { InvestigationResult } from './contracts.js';
-import { modelAnalysis } from './model-analysis.js';
+import { isZeroEvidenceClarification, modelAnalysis } from './model-analysis.js';
 import { responseHash } from '@slide/agent-core';
 
 const decode = (value: any) => typeof value === 'string' ? JSON.parse(value) : value;
@@ -172,8 +172,9 @@ export function executionSummary(run: any, subject: InvestigationResult['subject
   const facts = available.map(e => ({ statement: String(decode(e.metadata_json).summary).slice(0, 4000), evidenceIds: [e.id] }));
   const parsedAnalysis = run.state === 'completed' && typeof result.event?.finalContent === 'string'
     ? modelAnalysis(result.event.finalContent, available) : null;
-  // Never publish free-form numeric assertions or causal conclusions when this execution has zero valid evidence.
-  const analysis = available.length > 0 ? parsedAnalysis : null;
+  // A structurally valid response can only be published without receipts as a clarification.
+  const clarificationOnly = available.length === 0 && parsedAnalysis !== null && isZeroEvidenceClarification(parsedAnalysis);
+  const analysis = available.length > 0 || clarificationOnly ? parsedAnalysis : null;
   // Never display a rejected candidate as a published analysis. The original
   // terminal event remains immutable; its hash makes this rejection auditable.
   const rejected = run.state === 'completed' && !analysis;
@@ -195,7 +196,7 @@ export function executionSummary(run: any, subject: InvestigationResult['subject
       : /UNKNOWN/.test(reasonCode) ? '先核对原请求及用量，不重放结果未知的模型或工具调用。'
       : '核对证据覆盖、采集时间和检查失败项；需要时提交新的只读调查，保留原执行记录。', priority: 'medium' }],
     execution: { state: run.state, stopReason: terminal?.stopReason ?? (run.state === 'completed' ? 'completed' : 'unknown'),
-      reasonCode: rejected ? rejectedAnalysisCode : reasonCode, source: terminal?.source ?? 'legacy',
+      reasonCode: rejected ? rejectedAnalysisCode : clarificationOnly ? 'INVESTIGATION_CLARIFICATION_ONLY' : reasonCode, source: terminal?.source ?? 'legacy',
       ...(reasonCode === 'CONTEXT_UNRECOVERABLE' ? { dispatchStatus: contextDispatchStatus(execution) } : {}) },
     provenance: { modelVersion: execution?.provenance?.modelVersion ?? 'unavailable',
       promptVersion: execution?.provenance?.promptVersion ?? 'unavailable',

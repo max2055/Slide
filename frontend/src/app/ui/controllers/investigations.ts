@@ -123,7 +123,7 @@ export class InvestigationsController {
     try {await this.refreshFacts();} finally {if(generation===this.generation){this.workflowRefreshing=false;this.update();}}
   }
   private unsubscribe?: () => void;
-  private submission?: object;
+  private submission?: { kind: 'request' | 'reopen' };
   private pending?: { signature: string; key: string; path: string; body: unknown };
   get acceptanceUnknown() { return !!this.pending && !this.busy; }
   private filters = '';
@@ -174,13 +174,18 @@ export class InvestigationsController {
     } catch (error) { if (generation === this.listGeneration) { this.fail(error); this.listError = investigationErrorText(error); } }
     finally { if (generation === this.listGeneration) { this.loading = false; this.update(); } }
   }
+  private releaseReopen() {
+    if (this.submission?.kind === 'reopen') { this.submission = undefined; this.busy = false; }
+  }
   deselect() {
+    this.releaseReopen();
     this.generation++; this.contentEpoch++; this.id = ''; this.unsubscribe?.(); this.unsubscribe = undefined;
     this.detail = null; this.snapshot = null; this.history = []; this.evidence = []; this.historyBefore = null;
     this.results = { items: [], nextBefore: null }; this.detailLoading = false; this.online = false; this.cancelRequested = false;
     this.update();
   }
   async select(id: string, targetResultVersion?: number | null) {
+    if (id !== this.id) this.releaseReopen();
     this.unsubscribe?.(); this.unsubscribe = undefined;
     const generation = ++this.generation; this.id = id;
     this.detail = null; this.snapshot = null; this.history = []; this.evidence = []; this.historyBefore = null;
@@ -308,7 +313,7 @@ export class InvestigationsController {
     this.pending ??= { signature, key: generateUUID(), path, body: structuredClone(body) };
     const generation = this.generation;
     const pending = this.pending;
-    const submission = this.submission = {};
+    const submission = this.submission = { kind: 'request' };
     this.busy = true; this.error = ''; this.update();
     try {
       const result = await investigationApi<T>(path, { method: 'POST', headers: { 'Idempotency-Key': this.pending.key }, body: JSON.stringify(body) });
@@ -364,6 +369,7 @@ export class InvestigationsController {
     const detail = this.detail;
     if (!detail || detail.activeRequestId || !['closed', 'archived'].includes(detail.lifecycle) || this.busy || this.disposed) return;
     const generation = this.generation;
+    const submission = this.submission = { kind: 'reopen' };
     this.busy = true; this.error = ''; this.update();
     try {
       await investigationApi(`/${detail.id}`, {
@@ -381,7 +387,7 @@ export class InvestigationsController {
         } else this.fail(error);
       }
     } finally {
-      if (generation === this.generation && !this.disposed) { this.busy = false; this.update(); }
+      if (this.submission === submission) { this.submission = undefined; this.busy = false; this.update(); }
     }
   }
 }

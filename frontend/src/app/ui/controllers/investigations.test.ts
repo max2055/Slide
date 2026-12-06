@@ -143,6 +143,75 @@ it('switching selection during a submission does not leave the new view permanen
   expect(c.busy).toBe(false); expect(c.detail?.id).toBe('two');
 });
 
+it('switching away frees a pending reopen and its late success leaves the new POST busy (#1122)', async () => {
+  let releaseReopen!: (value: unknown) => void;
+  let releaseSubmission!: (value: unknown) => void;
+  api.mockImplementation((path, options) => {
+    if (options?.method === 'PATCH') return new Promise(resolve => releaseReopen = resolve);
+    if (options?.method === 'POST') return new Promise(resolve => releaseSubmission = resolve);
+    return Promise.resolve(path.endsWith('/facts') ? { documents: [], nextBefore: null }
+      : path.endsWith('/results') ? { items: [], nextBefore: null }
+      : path === '/one' ? { id: 'one', version: 2, lifecycle: 'closed' } : { id: 'two', version: 3 });
+  });
+
+  const c = new InvestigationsController(() => {}, null);
+  await c.select('one');
+  const reopening = c.reopen();
+  expect(c.busy).toBe(true);
+  c.deselect();
+  expect(c.busy).toBe(false);
+  await c.select('two');
+  const submission = c.continue('继续调查另一条记录');
+  expect(api.mock.calls.at(-1)).toEqual(['/two/runs', expect.objectContaining({ method: 'POST' })]);
+  expect(c.busy).toBe(true);
+
+  releaseReopen({ id: 'one', version: 3, lifecycle: 'open' });
+  await reopening;
+  expect(c.busy).toBe(true);
+  expect(c.detail?.id).toBe('two');
+  releaseSubmission({ requestId: 'second-request' });
+  await submission;
+  expect(c.busy).toBe(false);
+});
+
+it('a previous reopen rejection leaves the new POST and its unknown receipt protected (#1122)', async () => {
+  let rejectReopen!: (error: Error) => void;
+  let rejectSubmission!: (error: Error) => void;
+  api.mockImplementation((path, options) => {
+    if (options?.method === 'PATCH') return new Promise((_resolve, reject) => rejectReopen = reject);
+    if (options?.method === 'POST') return new Promise((_resolve, reject) => rejectSubmission = reject);
+    return Promise.resolve(path.endsWith('/facts') ? { documents: [], nextBefore: null }
+      : path.endsWith('/results') ? { items: [], nextBefore: null }
+      : { id: path.slice(1), version: 3, lifecycle: path === '/one' ? 'closed' : 'open' });
+  });
+
+  const c = new InvestigationsController(() => {}, null);
+  await c.select('one');
+  const reopening = c.reopen();
+  await c.select('one');
+  expect(c.busy).toBe(true);
+  await c.select('two');
+  const submission = c.continue('继续调查另一条记录');
+  expect(api.mock.calls.at(-1)).toEqual(['/two/runs', expect.objectContaining({ method: 'POST' })]);
+
+  rejectReopen(new InvestigationApiError(404, 'INVESTIGATION_NOT_FOUND'));
+  await reopening;
+  expect(c.busy).toBe(true);
+  expect(c.detail?.id).toBe('two');
+  expect(c.error).toBe('');
+  expect(c.forbidden).toBe(false);
+
+  // Selection does not release a normal admission request or its unknown receipt.
+  await c.select('three');
+  expect(c.busy).toBe(true);
+  rejectSubmission(new InvestigationApiError(503, 'INVESTIGATION_QUEUE_UNAVAILABLE'));
+  await submission;
+  expect(c.busy).toBe(false);
+  expect(c.acceptanceUnknown).toBe(true);
+  await c.continue('尝试在另一条调查提交');
+  expect(api.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(1);
+});
+
 function observationClient(receive: (callback: (event: any) => void) => void) {
   return { observeInvestigation: (_id: string, callback: (event: any) => void) => { receive(callback); return () => {}; } } as any;
 }

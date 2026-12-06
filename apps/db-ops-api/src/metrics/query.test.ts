@@ -62,6 +62,26 @@ describe('semantic V2 reducer', () => {
     expect(aggregate(q, [withoutEvidence])[0]).toMatchObject({ value: null, quality: { reason: 'gap' } });
   });
 
+  it('reads the latest completed counter interval without a future point or crossing a newer reset (#1122)', async () => {
+    const definition = { ...counter, aggregation: { ...counter.aggregation, min_coverage: 1 } };
+    const reading = (seconds: number, value: number, start = 0) => point(definition, seconds,
+      { encoding: 'uint64', value: String(value) }, { counter: { start_at: stamp(start), bits: '64' } });
+    let rows = [reading(0, 100), reading(10, 105)];
+    const service = new SemanticQueryService({ queryWindow: async () => rows, inventory: async () => null }, async () => true);
+    const request = { ...query(definition, 'rate', 0, 19), now: stamp(19) };
+    expect((await service.query(request))[0].value).toBeNull();
+
+    rows.push(reading(20, 9000));
+    const [complete] = await service.query(request, 'latest_complete');
+    expect(complete).toMatchObject({
+      value: { encoding: 'float64', value: 0.5 }, coverage: 1, observed_at: stamp(10),
+      window: { from: stamp(0), to: stamp(10) }, freshness: 'fresh',
+    });
+
+    rows = [reading(0, 100), reading(10, 105), reading(12, 0, 12)];
+    expect((await service.query(request, 'latest_complete'))[0].value).toBeNull();
+  });
+
   it('plots explicit counter snapshots without changing their original unit or filling gaps', () => {
     const points = [point(counter, 0, { encoding: 'uint64', value: '320' }, { counter: { bits: '64', start_at: stamp(0) } }),
       point(counter, 20, { encoding: 'uint64', value: '0' }, { counter: { bits: '64', start_at: stamp(20) } })];

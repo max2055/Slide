@@ -1,4 +1,5 @@
 import {
+  extractActionCheckPathAndQuery,
   isQualifiedActionCheckEndpoint,
   normalizeActionCheckEndpoint,
   reconcileActionCheckEndpoints,
@@ -15,6 +16,7 @@ export interface OperationIdentity {
   rowId: string | null;
   targetKey: string | null;
   endpoint: string | null;
+  endpointExact?: true;
   checkEndpointConflict?: true;
 }
 
@@ -240,25 +242,44 @@ export function extractRawEndpointPaths(
   }
   return out;
 }
+function withoutTerminalSlashes(endpoint: string): string {
+  const queryAt = endpoint.indexOf('?');
+  const path = queryAt === -1 ? endpoint : endpoint.slice(0, queryAt);
+  return path.replace(/\/+$/, '') + (queryAt === -1 ? '' : endpoint.slice(queryAt));
+}
+
 export function reconcileEvidenceCheckEndpoint(
   identity: OperationIdentity,
   raw: unknown,
   storedEndpoint?: unknown,
   relatedEndpoints: readonly string[] = [],
-): { endpoint?: string; conflict: boolean } {
+): { endpoint?: string; conflict: boolean; legacyEndpointUnresolved?: true } {
   if (identity.checkEndpointConflict) return { conflict: true };
+  const legacyEndpoint = raw == null && !identity.endpointExact ? identity.endpoint : null;
   const candidates = [...extractRawEndpointPaths(raw), ...relatedEndpoints];
-  if (identity.endpoint) candidates.push(identity.endpoint);
+  if (identity.endpoint && !legacyEndpoint) candidates.push(identity.endpoint);
   const target = identity.targetKey;
-  if (target && (target.startsWith('/') || isQualifiedActionCheckEndpoint(target))) candidates.push(target);
+  if (target && (isQualifiedActionCheckEndpoint(target) || (!legacyEndpoint && target.startsWith('/')))) candidates.push(target);
   if (typeof storedEndpoint === 'string') candidates.push(storedEndpoint);
-  return reconcileActionCheckEndpoints(candidates);
+  const check = reconcileActionCheckEndpoints(candidates);
+  if (!legacyEndpoint || check.conflict) return check;
+  // Older normalized-only values may have lost the terminal slash. Use them
+  // to check retained provenance, never to choose an exact endpoint.
+  if (!check.endpoint) return { conflict: true, legacyEndpointUnresolved: true };
+  if (isQualifiedActionCheckEndpoint(legacyEndpoint) && !isQualifiedActionCheckEndpoint(check.endpoint)) {
+    return withoutTerminalSlashes(extractActionCheckPathAndQuery(legacyEndpoint)) === withoutTerminalSlashes(check.endpoint)
+      ? { conflict: true, legacyEndpointUnresolved: true }
+      : { conflict: true };
+  }
+  const candidate = isQualifiedActionCheckEndpoint(legacyEndpoint) ? check.endpoint : extractActionCheckPathAndQuery(check.endpoint);
+  return withoutTerminalSlashes(legacyEndpoint) === withoutTerminalSlashes(candidate) ? check : { conflict: true };
 }
 
 export function extractStoredFaultIdentity(raw: unknown, meta?: any): OperationIdentity | null {
   const identity = extractOperationIdentity(raw);
   const check = reconcileEvidenceCheckEndpoint(identity, raw, meta?.endpoint);
   identity.endpoint = check.endpoint ?? null;
+  if (check.endpoint) identity.endpointExact = true;
   if (check.conflict) identity.checkEndpointConflict = true;
   if (
     identity.resourceId === null
@@ -289,6 +310,7 @@ export function normalizeStoredFaultIdentity(value: unknown): OperationIdentity 
     rowId: normalizeRawKey(obj.rowId),
     targetKey: normalizeExact(obj.targetKey),
     endpoint: rawEndpoint ? normalizeActionCheckEndpoint(rawEndpoint) : null,
+    ...(rawEndpoint && obj.endpointExact === true ? { endpointExact: true } : {}),
     ...(obj.checkEndpointConflict === true ? { checkEndpointConflict: true } : {}),
   };
 }

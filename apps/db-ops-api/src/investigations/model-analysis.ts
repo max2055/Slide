@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { unfenceJson } from '@slide/agent-core';
+import { migrateReference } from '../metrics/consumers/migration.js';
 import type { InvestigationResult } from './contracts.js';
 
 const text = z.string().trim().min(1).max(2000);
@@ -26,9 +27,9 @@ const providerSchema = schema.extend({ summary: text.max(400), claims: z.array(d
 export const MODEL_ANALYSIS_POLICY = `
 First batch: current values before metadata/alerts/relations: query_metrics(one core/returned ID; FS used/size together, same narrow window, no series_index) or get_resource_observations(limit:4). discover is definitions only; follow omitted-page routes.
 Chinese JSON;8192 incl reasoning/closure. Narrative<=4 short claims/~2000 tokens;inventory one/identity/~5000.
-FS full resource/mount/device/fs_type;raw used/size,unit,observed_at,quality/accuracy/coverage/freshness. Pair identity/window/time/unit,never index. Missing/duplicate/mismatch unpaired;null/0/failure/stale/partial/estimated/unsupported/unknown literal;size0 no ratio/health. Gaps/overbounds:unresolvedQuestions,never complete/evidenceGaps.
+FS full resource/mount/device/fs_type;raw used/size,unit,observed_at,quality/accuracy/coverage/freshness. Pair identity/window/time/unit,never index. Missing/duplicate/mismatch unpaired;null/0/failure/stale/partial/estimated/unsupported/unknown literal;size0 no ratio/health. Gaps:unresolvedQuestions. No proof: claims/hypotheses/recommendations=[];例「证据不足」「请补充时间范围」。
 Support THIS run's tool_call_id(even without contextReference)/bound current_execution_evidence;nonempty supportingToolCallIds per claim else unresolvedQuestions. No runtime_*/old/omitted/planning summaries as evidence/authority;hypotheses unverified;unknown never healthy.
-Exact final contract (strict publication subset; unknown fields reject analysis): ${JSON.stringify(z.toJSONSchema(providerSchema))}`;
+Final schema (unknown fields reject analysis): ${JSON.stringify(z.toJSONSchema(providerSchema))}`;
 
 const UNGROUNDED_METRIC = /\d+(?:\.\d+)?\s*(?:%|ms|MB|GB|KB|MiB|GiB|秒|分钟|次|个|条|核)/i;
 const AFFIRMATIVE_CAUSE = /(?:因.+(?:导致|超时|阻塞|失败|异常)|由于.+(?:导致|超时|阻塞|失败)|根因为|根因是|故障原因(?:为|是)|已确认.*健康|已恢复正常)/;
@@ -67,7 +68,7 @@ const FAULT_PATTERNS: ReadonlyArray<{ kind: FaultKind; claim: RegExp; evidence: 
 
 const METRIC_DOMAINS: ReadonlyArray<{ kind: string; claim: RegExp; evidence: RegExp }> = [
   { kind: 'cpu', claim: /(?:\bcpu\b|处理器|核(?:心)?(?:使用|利用)率)/i, evidence: /(?:\bcpu\b|processor|load_?avg|user_?pct|sys_?pct|iowait|处理器)/i },
-  { kind: 'memory', claim: /(?:内存(?:使用|利用|占用|耗尽|溢出)|(?:\bmem(?:ory)?\b)[^，。；\n]{0,12}(?:usage|util|used|pct|%))/i, evidence: /(?:\bmem(?:ory)?\b|ram|swap|rss|heap|buffer_pool|内存)/i },
+  { kind: 'memory', claim: /(?:内存|\bmem(?:ory)?\b)/i, evidence: /(?:\bmem(?:ory)?\b|ram|swap|rss|heap|buffer_pool|内存)/i },
   { kind: 'disk_io', claim: /(?:\biops\b|磁盘\s*I\/?O|读写延迟)/i, evidence: /(?:\biops\b|disk_?io|read_?ops|write_?ops|await|磁盘\s*I\/?O)/i },
   { kind: 'network', claim: /(?:网络(?:带宽|吞吐|丢包|延迟)|丢包率)/i, evidence: /(?:network|net_?rx|net_?tx|packet|drop|bandwidth|nic|网络|丢包|带宽)/i },
   { kind: 'qps_tps', claim: /\b(?:qps|tps)\b/i, evidence: /\b(?:qps|tps|queries_per_sec|transactions_per_sec)\b/i },
@@ -119,11 +120,22 @@ interface ScopedTargetInfo {
   numbers: number[];
 }
 
+interface ObservedMetric {
+  id: string;
+  sourceId: string;
+  series: string;
+  version: string | undefined;
+  scopes: ReadonlyMap<string, string>;
+  value: number;
+  unit: string | undefined;
+}
+
 interface EvidenceProfile {
   hasContent: boolean;
   positiveFaults: Set<FaultKind>;
   negatedFaults: Set<FaultKind>;
   metricDomains: Set<string>;
+  observations: ObservedMetric[];
   numbers: Set<number>;
   durationsMs: number[];
   bytes: number[];
@@ -139,6 +151,7 @@ function createEmptyProfile(): EvidenceProfile {
     positiveFaults: new Set<FaultKind>(),
     negatedFaults: new Set<FaultKind>(),
     metricDomains: new Set<string>(),
+    observations: [],
     numbers: new Set<number>(),
     durationsMs: [],
     bytes: [],
@@ -277,6 +290,74 @@ function extractStructuredNumericValue(raw: unknown): number {
     if (typeof inner === 'string' && /^-?\d+(?:\.\d+)?$/.test(inner.trim())) return Number(inner.trim());
   }
   return Number.NaN;
+}
+
+function recordObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void {
+  const envelope = recordObject(raw);
+  if (!envelope || envelope.success === false) return;
+  const payload = recordObject(envelope.data) ?? envelope;
+  const add = (id: unknown, version: unknown, resource: unknown, dimensions: unknown, rawValue: unknown, unit: unknown, sourceId = id) => {
+    if (typeof id !== 'string' || !id) return;
+    const value = extractStructuredNumericValue(rawValue);
+    if (Number.isFinite(value)) recordMetricDomainsFromText(id.replace(/_/g, ' '), profile);
+    const ref = recordObject(resource);
+    const dims = Object.entries(recordObject(dimensions) ?? {})
+      .sort(([a], [b]) => a.localeCompare(b));
+    const scope = new Map<string, string>();
+    if (typeof ref?.type === 'string' && typeof ref.id === 'number') {
+      scope.set('resource', `${ref.type}:${ref.id}`);
+    }
+    for (const [name, label] of dims) {
+      if (typeof label === 'string' && label) scope.set(`dimension:${name}`, label);
+    }
+    profile.observations.push({
+      id: id.toLowerCase(),
+      sourceId: typeof sourceId === 'string' ? sourceId.toLowerCase() : id.toLowerCase(),
+      series: JSON.stringify([id.toLowerCase(), [...scope]]),
+      version: typeof version === 'string' ? version : undefined,
+      scopes: scope,
+      value,
+      unit: typeof unit === 'string' ? unit : undefined,
+    });
+  };
+
+  // Keep unavailable named series, so their definitions cannot borrow numbers from another metric.
+  for (const item of Array.isArray(payload.metrics) ? payload.metrics : []) {
+    const definition = recordObject(item?.definition);
+    if (!definition) continue;
+    const series = Array.isArray(item.series) && item.series.length ? item.series : [{}];
+    for (const row of series) {
+      const buckets = Array.isArray(row?.buckets) && row.buckets.length ? row.buckets : [{}];
+      for (const bucket of buckets) {
+        add(definition.id, definition.semantic_version, payload.resource, row?.dimensions,
+          bucket?.value, bucket?.unit ?? definition.unit);
+      }
+    }
+  }
+  for (const row of Array.isArray(payload.observations) ? payload.observations : []) {
+    if (typeof row?.metricId !== 'string') continue;
+    const resource = row.resource ?? payload.resource;
+    // The compatibility DTO returns the requested alias. Use the existing server mapping
+    // so its percent observations still agree with the same canonical metric from query_metrics.
+    const id = resource?.type === 'server' && Number.isSafeInteger(resource.id)
+      ? migrateReference(resource, '', row.metricId.replace(/^server_/, '')).metric_id ?? row.metricId
+      : row.metricId;
+    const unit = id.endsWith('_percent') ? '%' : undefined;
+    add(id, undefined, resource, row.dimensions, row.value, unit, row.metricId);
+  }
+  const serverId = recordObject(envelope.details)?.server_id;
+  if (typeof serverId === 'number') {
+    for (const rows of [payload.latest, payload.history]) {
+      for (const row of Array.isArray(rows) ? rows : []) {
+        add(row?.metric_name, undefined, { type: 'server', id: serverId }, row?.dimensions, row?.metric_value, row?.unit);
+      }
+    }
+  }
 }
 
 function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, targetScope?: ScopedTargetInfo, depth = 0): void {
@@ -450,6 +531,7 @@ function buildEvidenceProfile(row: any): EvidenceProfile {
   if (rawObj !== undefined && rawObj !== null) {
     profile.hasContent = true;
     walkStructuredEvidence(rawObj, profile);
+    recordMetricObservations(rawObj, profile);
   }
   if (typeof metadata?.summary === 'string' && metadata.summary.trim().length > 0) {
     profile.hasContent = true;
@@ -471,6 +553,7 @@ function mergeProfiles(entries: readonly EvidenceProfile[]): EvidenceProfile {
     for (const f of entry.positiveFaults) merged.positiveFaults.add(f);
     for (const f of entry.negatedFaults) merged.negatedFaults.add(f);
     for (const d of entry.metricDomains) merged.metricDomains.add(d);
+    merged.observations.push(...entry.observations);
     for (const n of entry.numbers) merged.numbers.add(n);
     merged.durationsMs.push(...entry.durationsMs);
     merged.bytes.push(...entry.bytes);
@@ -492,14 +575,14 @@ function mergeProfiles(entries: readonly EvidenceProfile[]): EvidenceProfile {
   return merged;
 }
 
-function findMentionedTargets(clause: string, targets: Map<string, ScopedTargetInfo>): Array<{ info: ScopedTargetInfo; index: number; end: number }> {
-  const lower = clause.toLowerCase();
-  const candidates: Array<{ info: ScopedTargetInfo; index: number; end: number }> = [];
+function findMentionedTargets<T extends { name: string }>(clause: string, targets: ReadonlyMap<string, T>, exactCase = false): Array<{ info: T; index: number; end: number }> {
+  const searchable = exactCase ? clause : clause.toLowerCase();
+  const candidates: Array<{ info: T; index: number; end: number }> = [];
   // Match longer target names first so `/boot/efi` wins over `/boot` and `/`, and never match `/` inside paths or fractions.
   const ordered = [...targets.values()].sort((a, b) => b.name.length - a.name.length);
   for (const info of ordered) {
     if (info.name === '/') {
-      const m = /(?:^|[\s=根(（])(\/)(?=$|[\s,，。；;:（(）)])/.exec(lower);
+      const m = /(?:^|[\s=根(（])(\/)(?=$|[\s,，。；;:（(）)])/.exec(searchable);
       if (m) {
         const idx = m.index + m[0].indexOf('/');
         candidates.push({ info, index: idx, end: idx + 1 });
@@ -507,13 +590,13 @@ function findMentionedTargets(clause: string, targets: Map<string, ScopedTargetI
       continue;
     }
     let from = 0;
-    while (from < lower.length) {
-      const idx = lower.indexOf(info.name, from);
+    while (from < searchable.length) {
+      const idx = searchable.indexOf(info.name, from);
       if (idx < 0) break;
       const end = idx + info.name.length;
       const isPathLike = info.name.startsWith('/') || /^[a-z0-9._/-]+$/i.test(info.name);
-      const leftOk = !isPathLike || idx === 0 || !/[a-z0-9_/-]/i.test(lower[idx - 1]);
-      const rightOk = !isPathLike || end === lower.length || !/[a-z0-9_/-]/i.test(lower[end]);
+      const leftOk = !isPathLike || idx === 0 || !/[a-z0-9_/-]/i.test(searchable[idx - 1]);
+      const rightOk = !isPathLike || end === searchable.length || !/[a-z0-9_/-]/i.test(searchable[end]);
       if (leftOk && rightOk) {
         candidates.push({ info, index: idx, end });
         break;
@@ -522,7 +605,7 @@ function findMentionedTargets(clause: string, targets: Map<string, ScopedTargetI
     }
   }
   candidates.sort((a, b) => a.index - b.index || (b.end - b.index) - (a.end - a.index));
-  const deduped: Array<{ info: ScopedTargetInfo; index: number; end: number }> = [];
+  const deduped: Array<{ info: T; index: number; end: number }> = [];
   for (const hit of candidates) {
     if (deduped.some(prev => hit.index >= prev.index && hit.end <= prev.end)) continue;
     deduped.push(hit);
@@ -552,6 +635,123 @@ function isGroundedInPool(n: number, pool: readonly number[], isPercent: boolean
   return false;
 }
 
+function withoutTimeAndVersion(text: string): string {
+  return text
+    .replace(/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?(?:[–—-]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?/g, m => ' '.repeat(m.length))
+    .replace(/\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b/g, m => ' '.repeat(m.length))
+    .replace(/\b[vV]\d+(?:\.\d+)*\b/g, m => ' '.repeat(m.length));
+}
+
+function matchesMetricValue(sample: ObservedMetric, value: number, unit: string): boolean {
+  if (!Number.isFinite(sample.value)) return false;
+  const statedUnit = /^(?:次\s*[/／]\s*秒|次每秒)$/.test(unit) ? 'count/s' : unit.toLowerCase();
+  if (!statedUnit || statedUnit === sample.unit?.toLowerCase()) return approxEqual(value, sample.value);
+  if (!sample.unit) return false;
+  const durationUnit = /^(?:ms|毫秒|seconds?|secs?|s|秒|minutes?|mins?|min|分钟)$/i;
+  if (durationUnit.test(unit) && durationUnit.test(sample.unit)) {
+    return approxEqual(durationToMs(value, unit), durationToMs(sample.value, sample.unit));
+  }
+  const bytesUnit = /^(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|By|bytes|B)$/i;
+  if (bytesUnit.test(unit) && bytesUnit.test(sample.unit)) {
+    return byteSizeToBytes(value, unit).some(a => byteSizeToBytes(sample.value, sample.unit!).some(b => approxEqual(a, b, 0.015)));
+  }
+  return false;
+}
+
+// Return the positions of grounded numeric assertions. Once a clause names a metric,
+// its numbers must come from that metric and series, never the receipt's general number pool.
+function matchMetricAssertions(clause: string, samples: readonly ObservedMetric[]): Set<number> | null {
+  const accepted = new Set<number>();
+  if (!samples.length) return accepted;
+  const ids = new Map(samples.flatMap(s => [[s.id, s.id], [s.sourceId, s.id]]));
+  const namespaces = new Set(samples.filter(s => s.id.includes('.')).map(s => s.id.split('.')[0]));
+  const named = [...clause.toLowerCase().matchAll(/[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*/g)]
+    .filter(m => {
+      const [namespace, ...parts] = m[0].split('.');
+      return ids.has(m[0]) || parts.length > 0 && (namespaces.has(namespace) || parts.length >= 2 && m[0].includes('_'));
+    });
+  const anchors = named.map(m => ({ index: m.index, matches: (id: string) => id === (ids.get(m[0]) ?? m[0]) }));
+  const cpuTime = /\bsteal\b|窃取/.test(clause.toLowerCase()) ? /steal/i
+    : /\biowait\b|I\/?O\s*等待/i.test(clause) ? /iowait/i : null;
+  for (const domain of METRIC_DOMAINS) {
+    for (const m of clause.matchAll(new RegExp(domain.claim, 'gi'))) {
+      if (named.some(n => n.index <= m.index && m.index < n.index + n[0].length)) continue;
+      anchors.push({ index: m.index, matches: id => {
+        if (domain.kind === 'cpu') {
+          return (cpuTime ?? /^(?:cpu_usage|.*\.cpu\.(?:user_system_percent|usage_percent|utilization_percent))$/i).test(id);
+        }
+        return domain.evidence.test(id) || domain.evidence.test(id.replace(/_/g, ' '));
+      } });
+    }
+  }
+  if (!anchors.length) return accepted;
+  anchors.sort((a, b) => a.index - b.index);
+
+  const scopes = new Map<string, { name: string; keys: Set<string> }>();
+  const addScope = (key: string, name: string) => {
+    if (!scopes.has(name)) scopes.set(name, { name, keys: new Set() });
+    scopes.get(name)!.keys.add(key);
+  };
+  for (const sample of samples) {
+    for (const [key, name] of sample.scopes) {
+      if (key !== 'resource') addScope(key, `${key.slice('dimension:'.length)}=${name}`);
+      if (!/^\d+$/.test(name)) addScope(key, name);
+    }
+  }
+  // Explicit resource references and key=value dimensions cannot silently select another scope.
+  const dimensionKeys = new Set(samples.flatMap(s => [...s.scopes.keys()]));
+  for (const m of clause.matchAll(/\b(?:instance|server|network_device):\d+\b/g)) {
+    addScope('resource', m[0]);
+    dimensionKeys.add('resource');
+  }
+  for (const m of clause.matchAll(/\b([a-z][\w-]*)=([\w./:-]+)/g)) {
+    const key = `dimension:${m[1]}`;
+    if (dimensionKeys.has(key)) addScope(key, m[0]);
+  }
+  const mount = 'dimension:mount', device = 'dimension:device';
+  if (dimensionKeys.has(mount) || dimensionKeys.has(device)) {
+    for (const m of clause.matchAll(/(?:^|[\s=(（`])\/(?:[^\s，。；,;)）`]+)/g)) {
+      const path = m[0].slice(m[0].indexOf('/'));
+      if (!scopes.has(path)) {
+        const key = path.startsWith('/dev/') && dimensionKeys.has(device) ? device : mount;
+        addScope(key, path);
+        dimensionKeys.add(key);
+      }
+    }
+  }
+  for (const m of clause.matchAll(/\bcore\d+(?![\w.-])/gi)) {
+    addScope('dimension:cpu', m[0]);
+    dimensionKeys.add('dimension:cpu');
+  }
+  const scopeHits = findMentionedTargets(clause, scopes, true);
+  const numericText = withoutTimeAndVersion(clause).split('');
+  for (const { index, end } of scopeHits) numericText.fill(' ', index, end);
+  const values = [...numericText.join('').matchAll(/(?<![\w.:/-])(-?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?))(?:\s*(%|(?:[TGMK]i?B|bit|By|byte[s]?|B|count)\/s|次\s*[/／]\s*秒|次每秒|count|ms|毫秒|seconds?|secs?|s|秒|minutes?|mins?|min|分钟|[TGMK]i?B|By|bytes|B))?(?![\w:/-]|\.\d)/gi)];
+  const respectively = /分别|依次|respectively/i.test(clause);
+  for (const [ordinal, m] of values.entries()) {
+    const anchor = respectively && anchors.length === values.length ? anchors[ordinal]
+      : anchors.findLast(a => a.index <= m.index) ?? anchors[0];
+    if (isNegatedBefore(clause, anchor.index)) continue;
+    const selectedScopes = new Map<string, string>();
+    for (const key of dimensionKeys) {
+      const hits = scopeHits.filter(hit => hit.info.keys.has(key));
+      const hit = respectively && hits.length === values.length ? hits[ordinal]
+        : hits.findLast(h => h.index <= m.index) ?? (hits.length === 1 ? hits[0] : undefined);
+      if (hit) selectedScopes.set(key, hit.info.name);
+    }
+    const candidates = samples.filter(sample => anchor.matches(sample.id) && [...selectedScopes].every(([key, label]) => {
+      const actual = sample.scopes.get(key);
+      return actual !== undefined && (label === actual || label === `${key.slice('dimension:'.length)}=${actual}`
+        || key === 'dimension:cpu' && label.toLowerCase() === `core${actual}`);
+    }));
+    if (new Set(candidates.map(s => s.series)).size !== 1
+      || new Set(candidates.flatMap(s => s.version ? [s.version] : [])).size > 1
+      || !candidates.some(s => matchesMetricValue(s, parseNumericToken(m[1]), m[2] ?? ''))) return null;
+    accepted.add(m.index);
+  }
+  return accepted;
+}
+
 function violatesEvidenceGrounding(statement: string, entries: readonly EvidenceProfile[]): boolean {
   if (!entries.length) return false;
   const merged = mergeProfiles(entries);
@@ -567,6 +767,8 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
 
   for (const clause of clauses) {
     if (UNCERTAINTY_MARKER.test(clause)) continue;
+    const scopedNumbers = matchMetricAssertions(clause, merged.observations);
+    if (!scopedNumbers) return true;
     const mentionedTargets = findMentionedTargets(clause, merged.targets);
     const isRespectively = /(?:分别|依次|respectively)/i.test(clause);
     const resolveOwner = (index: number, ordinal: number, totalValues: number): ScopedTargetInfo | null => {
@@ -616,6 +818,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
     if (durations.length > 0 && merged.durationsMs.length > 0) {
       for (let i = 0; i < durations.length; i++) {
         const d = durations[i];
+        if (scopedNumbers.has(d.index)) continue;
         if (!merged.durationsMs.some(obs => approxEqual(d.ms, obs))) return true;
         const owner = resolveOwner(d.index, i, durations.length);
         if (owner && owner.durationsMs.length > 0) {
@@ -631,6 +834,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
     if (byteSizes.length > 0 && merged.bytes.length > 0) {
       for (let i = 0; i < byteSizes.length; i++) {
         const b = byteSizes[i];
+        if (scopedNumbers.has(b.index)) continue;
         if (!b.bytes.some(cand => merged.bytes.some(obs => approxEqual(cand, obs, 0.015)))) return true;
         const owner = resolveOwner(b.index, i, byteSizes.length);
         if (owner && owner.bytes.length > 0) {
@@ -674,13 +878,13 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
     }
 
     // 6. General ungrounded number check (runs even when evidence has zero numbers!).
-    let scrubbed = clause
-      .replace(/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?(?:[–—-]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?/g, ' ')
-      .replace(/\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b/g, ' ')
-      .replace(/\b[vV]\d+(?:\.\d+)*\b/g, ' ');
+    let scrubbed = withoutTimeAndVersion(clause);
+    const maskNumber = (index: number, end: number) => {
+      scrubbed = scrubbed.slice(0, index) + ' '.repeat(end - index) + scrubbed.slice(end);
+    };
     for (const d of durations) {
       if (merged.durationsMs.some(obs => approxEqual(d.ms, obs))) {
-        scrubbed = scrubbed.replace(clause.slice(d.index, d.end), ' ');
+        maskNumber(d.index, d.end);
       }
     }
     for (const b of byteSizes) {
@@ -688,7 +892,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
         && b.bytes.some(cand => merged.bytes.some(obs => approxEqual(cand, obs, 0.015)));
       const rawBytesMatch = b.bytes.some(cand => [...merged.numbers].some(obs => approxEqual(cand, obs, 0.015)));
       if (bytesMatch || rawBytesMatch) {
-        scrubbed = scrubbed.replace(clause.slice(b.index, b.end), ' ');
+        maskNumber(b.index, b.end);
       }
     }
     const remainingNums = [...scrubbed.matchAll(/(?<![a-zA-Z0-9_:-])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(%?)(?![a-zA-Z0-9_-])/g)];
@@ -700,6 +904,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       if (!Number.isFinite(n)) continue;
       // Ignore numeric path segments such as `/run/user/991` that appear inside a path token.
       const matchStart = m.index ?? 0;
+      if (scopedNumbers.has(matchStart) || scopedNumbers.has(matchStart - 1) && scrubbed[matchStart - 1] === '-') continue;
       const beforeChar = matchStart > 0 ? scrubbed[matchStart - 1] : '';
       if (beforeChar === '/' && matchStart >= 2 && /[a-zA-Z_-]/.test(scrubbed[matchStart - 2])) continue;
       const owner = resolveOwner(matchStart, i, remainingNums.length);
@@ -713,15 +918,47 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
   return false;
 }
 
+// With no evidence there is no authority for free text, even in a question.
+// Accept only recognized information requests and statements of uncertainty.
+const clarificationField = `(?:${[
+  '调查对象', '目标(?:资源|实例|服务器|网络设备)', '(?:相关)?(?:实例|服务器|网络设备|服务)名称', '资源范围', '影响范围',
+  '异常现象', '故障现象', '复现步骤', '报错信息', '告警(?:发生时间|时间|详情|记录)', '(?:异常|故障)?发生时间',
+  '时间范围', '时间窗(?:口)?', '观测时段', '错误日志', '日志片段', '监控指标', '观测记录', '采集状态',
+  '变更记录', '调查目标', '调查线索', '网络来源', '可信接口生命周期',
+].join('|')})`;
+const clarificationConnector = '(?:、|和|与|及|以及|或)';
+const clarificationFields = `${clarificationField}(?:${clarificationConnector}${clarificationField})*`;
+const unknownAspect = '(?:(?:资源)?健康(?:状态)?|资源状态|故障原因|根因|(?:业务)?恢复(?:情况)?|结论)';
+const clarificationClauses = [
+  /^(?:(?:现有|当前|本次|目前)?(?:证据|数据|信息)不足|(?:当前|本次|目前)?(?:尚无|暂无|没有|缺少|未获得)(?:可引用的)?(?:有效|可用)?(?:检查|观测)?证据)$/,
+  new RegExp(`^(?:(?:暂时?|尚)?(?:不能|无法)|不足以)(?:判断|确认|验证|确定)(?:${unknownAspect}(?:${clarificationConnector}${unknownAspect})*)?$`),
+  new RegExp(`^(?:请(?:先)?|能否|可否|需要|仍需|还需|尚需)(?:补充|提供|确认|明确|说明)${clarificationFields}$`),
+  new RegExp(`^(?:目前|当前)?(?:尚缺|缺少|缺失|尚未明确)${clarificationFields}$`),
+  new RegExp(`^${clarificationField}(?:尚未|未)(?:核验|确认|明确)$`),
+  new RegExp(`^(?:请问)?${clarificationField}(?:是什么|是什么时候|有哪些|何时发生)$`),
+];
+
+function isClarificationText(text: string): boolean {
+  const clauses = text.split(CLAUSE_SPLIT).map(clause => clause.trim()).filter(Boolean);
+  return clauses.length > 0 && clauses.every(clause => clarificationClauses.some(pattern => pattern.test(clause)));
+}
+
+type ModelAnalysis = Pick<InvestigationResult, 'summary' | 'claims' | 'hypotheses' | 'unresolvedQuestions' | 'recommendations'>;
+
+export function isZeroEvidenceClarification(analysis: ModelAnalysis): boolean {
+  return analysis.claims.length === 0 && analysis.hypotheses.length === 0 && analysis.recommendations.length === 0
+    && [analysis.summary, ...analysis.unresolvedQuestions].every(isClarificationText);
+}
+
 /** The model supplies text, never authority or database identities. References
  * resolve exclusively through available evidence from the terminal execution. */
-export function modelAnalysis(content: string, evidence: readonly any[]): Pick<InvestigationResult,
-  'summary' | 'claims' | 'hypotheses' | 'unresolvedQuestions' | 'recommendations'> | null {
+export function modelAnalysis(content: string, evidence: readonly any[]): ModelAnalysis | null {
   let input: unknown;
   if (Buffer.byteLength(content) > 128_000) return null;
   try { input = JSON.parse(unfenceJson(content)); } catch { return null; }
   const parsed = schema.safeParse(input);
   if (!parsed.success) return null;
+  const value = parsed.data;
   const bindings = new Map<string, string>();
   const evidenceEntries = new Map<string, EvidenceProfile>();
   for (const row of evidence) {
@@ -732,7 +969,6 @@ export function modelAnalysis(content: string, evidence: readonly any[]): Pick<I
       evidenceEntries.set(callId, buildEvidenceProfile(row));
     }
   }
-  const value = parsed.data;
   if ([...value.claims, ...value.hypotheses].some(a => [...a.supportingToolCallIds, ...a.contradictingToolCallIds].some(id => !bindings.has(id)))) return null;
   // A claim needs an observed basis even though it remains an inference.
   if (value.claims.some(a => !a.supportingToolCallIds.length)) return null;

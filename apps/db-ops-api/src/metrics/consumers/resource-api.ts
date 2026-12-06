@@ -7,7 +7,8 @@ import { metricConsumerService } from './runtime.js';
 /** Old resource routes forward to the same formal query, preserving its complete evidence. */
 export async function resourceMetricRead(actor: ActorContext, resource: Ref,
   options: { from?: string; to?: string; bucket_ms?: number; metric_ids?: string[] } = {},
-  service: Pick<typeof metricConsumerService, 'discover' | 'query'> = metricConsumerService) {
+  service: Pick<typeof metricConsumerService, 'discover' | 'query'> = metricConsumerService,
+  latestRateMetrics?: readonly string[]) {
   let ids = options.metric_ids;
   if (ids?.length) {
     const catalog = await service.discover(actor, resource);
@@ -18,8 +19,10 @@ export async function resourceMetricRead(actor: ActorContext, resource: Ref,
       return mapped;
     });
   }
-  const semantic = await service.query(actor, { resource, view: 'all', ...options,
-    ...(ids ? { metric_ids: ids } : {}) });
+  const query = { resource, view: 'all', ...options, ...(ids ? { metric_ids: ids } : {}) };
+  const semantic = latestRateMetrics?.length
+    ? await service.query(actor, query, latestRateMetrics)
+    : await service.query(actor, query);
   const metrics = semantic.metrics.flatMap(metric => metric.series.flatMap(series =>
     series.buckets.filter(bucket => bucket.observed_at).map(bucket => ({
       metric_id: metric.definition.id, semantic_version: metric.definition.semantic_version,

@@ -17,7 +17,8 @@ describe('server report target scope', () => {
     expect(report.server_count).toBe(1);
     expect(all).not.toHaveBeenCalled();
     expect(byId).toHaveBeenCalledExactlyOnceWith(2);
-    expect(query).toHaveBeenCalledWith(expect.anything(),expect.objectContaining({resource:{type:'server',id:2}}));
+    expect(query).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ resource: { type: 'server', id: 2 } }),
+      ['linux.network.events_total']);
     expect(query).toHaveBeenCalledTimes(1);
     expect(execute).not.toHaveBeenCalled();
     vi.restoreAllMocks();

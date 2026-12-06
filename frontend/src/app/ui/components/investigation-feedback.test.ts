@@ -2,7 +2,7 @@ import { afterEach, it, expect, vi } from 'vitest';
 import { InvestigationFeedback } from './investigation-feedback.ts';
 import { investigationApi, InvestigationApiError } from '../controllers/investigation-api.ts';
 vi.mock('../controllers/investigation-api.ts', async original => ({ ...await original<object>(), investigationApi: vi.fn() }));
-afterEach(() => { document.body.replaceChildren(); vi.clearAllMocks(); });
+afterEach(() => { document.body.replaceChildren(); vi.mocked(investigationApi).mockReset(); });
 const record = { id: 'audit', version: 3, investigationId: 'one', actorId: 101, createdAt: '2026-01-01T00:00:00.000Z',
   command: { resultId: 'result-one', resultVersion: 1, expectedVersion: 2, kind: 'rating', rating: 'incorrect', note: '<script>unsafe()</script>' }, staleResult: false, references: [] };
 async function form() {
@@ -102,6 +102,70 @@ it('labels superseded human verification as history instead of current recovery 
   const view=await form();
   vi.mocked(investigationApi).mockResolvedValueOnce({items:[{...record,staleVerification:true}],nextBefore:null});
   await (view as any).load();await view.updateComplete;
+  expect(view.textContent).toContain('验证依据已被后续记录取代或失效');
+});
+it.each(['closed', 'archived'])('refreshes %s feedback on reopen with the same result evidence (#1122)', async lifecycle => {
+  const view = await form();
+  view.lifecycle = lifecycle;
+  view.resultEvidenceIds = ['same-evidence'];
+  const verification = { ...record, command: { ...record.command, kind: 'recovery' }, staleVerification: false };
+  vi.mocked(investigationApi).mockResolvedValueOnce({ items: [verification], nextBefore: 3 });
+  await (view as any).load();
+  await view.updateComplete;
+  expect(view.querySelector('.feedback-history')!.textContent).toContain('unsafe');
+  expect(view.textContent).not.toContain('验证依据已被后续记录取代或失效');
+
+  let releaseOldPage!: (value: unknown) => void;
+  vi.mocked(investigationApi).mockImplementationOnce(() => new Promise(resolve => releaseOldPage = resolve));
+  const oldPage = (view as any).load(true);
+  vi.mocked(investigationApi).mockResolvedValueOnce({
+    items: [{ ...verification, staleVerification: true }], nextBefore: null,
+  });
+  view.lifecycle = 'open';
+  view.resultEvidenceIds = ['same-evidence'];
+  view.investigationVersion++;
+  await view.updateComplete;
+  await Promise.resolve();
+  await view.updateComplete;
+  releaseOldPage({ items: [{ ...verification, id: 'older' }], nextBefore: null });
+  await oldPage;
+  await view.updateComplete;
+
+  expect(vi.mocked(investigationApi).mock.calls.at(-1)).toEqual(['/one/feedback']);
+  expect(view.querySelectorAll('.feedback-history li')).toHaveLength(1);
+  expect(view.textContent).toContain('验证依据已被后续记录取代或失效');
+  expect(view.querySelector('textarea')!.value).toBe('sensitive draft');
+});
+it('an accepted pre-reopen feedback response cannot replace the current feedback read (#1122)', async () => {
+  const view = await form();
+  view.lifecycle = 'closed';
+  view.resultEvidenceIds = ['same-evidence'];
+  await view.updateComplete;
+
+  let releasePost!: (value: unknown) => void;
+  let releaseHistory!: (value: unknown) => void;
+  const post = new Promise(resolve => releasePost = resolve);
+  const history = new Promise(resolve => releaseHistory = resolve);
+  vi.mocked(investigationApi).mockReturnValueOnce(post).mockReturnValueOnce(history);
+  const pending = (view as any).submit();
+  view.lifecycle = 'open';
+  view.resultEvidenceIds = ['same-evidence'];
+  view.investigationVersion = 4;
+  await view.updateComplete;
+
+  releasePost(record);
+  await pending;
+  await view.updateComplete;
+  expect(view.investigationVersion).toBe(4);
+  expect(view.querySelector('textarea')!.value).toBe('');
+  expect(view.querySelectorAll('.feedback-history li')).toHaveLength(0);
+  expect(view.textContent).toContain('正在加载人工记录');
+
+  releaseHistory({ items: [record, { ...record, id: 'verified', staleVerification: true,
+    command: { ...record.command, kind: 'recovery' } }], nextBefore: null });
+  await history;
+  await view.updateComplete;
+  expect(view.querySelectorAll('.feedback-history li')).toHaveLength(2);
   expect(view.textContent).toContain('验证依据已被后续记录取代或失效');
 });
 it('renders persisted faultVerifications provenance in feedback history safely',async()=>{

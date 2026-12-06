@@ -83,6 +83,7 @@ export class ActionVerificationService {
         definitionHash: this.evidence.definitionHash,
         planHash: b.plan.contentHash,
         ...(verifiedCheck ? { verifiedCheck } : {}),
+        ...(verifiedCheck?.endpoint ? { exactCheckEndpoint: verifiedCheck.endpoint } : {}),
         evidence: [],
         missingSamples: before.filter((s) => !s.sample).length,
         reason: null,
@@ -151,6 +152,19 @@ export class ActionVerificationService {
               missingSamples: Math.max(1, report.missingSamples),
             }),
           };
+        const exactEndpoint = report.exactCheckEndpoint ?? (report.verifiedCheck?.endpoint
+          ? deriveUniformCheck([...report.before, ...report.readiness, ...report.observation])?.endpoint
+          : undefined);
+        if (report.verifiedCheck?.endpoint && !exactEndpoint) {
+          return {
+            done: await save({
+              state: 'inconclusive',
+              reason: 'MISSING_SAMPLES',
+              missingSamples: Math.max(1, report.missingSamples),
+            }),
+          };
+        }
+        const expectedCheck = exactEndpoint ? { ...report.verifiedCheck, endpoint: exactEndpoint } : report.verifiedCheck;
         const ready = report.readiness.find(
           (s) => s.sample && healthy(s.sample) && s.sample.invocationId === receipt.after,
         );
@@ -179,7 +193,7 @@ export class ActionVerificationService {
         }
         const kind = ready ? ('observation' as const) : ('readiness' as const);
         const nextAt = (ready ? Date.parse(ready.at) : sent) + (report[kind].length + 1) * 10_000;
-        return { report, kind, nextAt };
+        return { report, kind, nextAt, expectedCheck };
       });
       if (step.done) return step.done;
       await this.time.until(step.nextAt!);
@@ -192,7 +206,7 @@ export class ActionVerificationService {
       const slot: SampleSlot =
         this.time.now() - step.nextAt! > 1000
           ? { at, sample: null }
-          : await this.evidence.sample(at, step.report!.verifiedCheck ?? null);
+          : await this.evidence.sample(at, step.expectedCheck);
       await this.store.plans.transaction(async (c) => {
         const b = await this.store.binding(c, actor, executionId),
           latest = await this.store.latest(c, executionId);
@@ -204,6 +218,7 @@ export class ActionVerificationService {
           ...content(latest),
           state: 'observing',
           version: latest.version + 1,
+          ...(step.expectedCheck?.endpoint ? { exactCheckEndpoint: step.expectedCheck.endpoint } : {}),
           [kind]: [...latest[kind], slot],
           missingSamples,
           executionSentAt: b.execution.sentAt,

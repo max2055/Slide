@@ -3,6 +3,7 @@ import { PolicyError } from './metrics/policy/model.js';
 import { metricConsumerService } from './metrics/consumers/runtime.js';
 import { internalMetricConsumerService } from './metrics/consumers/runtime.js';
 import { resourceMetricRead } from './metrics/consumers/resource-api.js';
+import type { ConsumerMetric } from './metrics/consumers/service.js';
 import { canReadResource } from './resources/resource-service.js';
 import { assertWorkflowActive } from './workflows/execution-context.js';
 /**
@@ -42,6 +43,8 @@ export interface ServerReportEntry {
     load_1min: number | null;
     network_errors: number | null;
     network_drops: number | null;
+    network_errors_per_second?: number | null;
+    network_drops_per_second?: number | null;
     disk_io_time_ms: number | null;
   };
 }
@@ -60,6 +63,10 @@ export type ReportFormat = 'html' | 'md';
 
 // ── Scoring helpers ─────────────────────────────────────────────────────────────
 
+const REPORT_MAX_SAMPLE_AGE_MS = 5 * 60_000;
+const WARNING_NETWORK_EVENTS_PER_SECOND = 10 / 60;
+const NETWORK_EVENT_METRIC = 'linux.network.events_total';
+
 /**
  * Score a percentage-based metric (cpu, memory):
  * <50% → 100, 50-80% → 60, >80% → 20
@@ -71,27 +78,54 @@ function scorePercentile(value: number | null): number {
   return 20;
 }
 
-export function scoreNetwork(errors: number | null, drops: number | null): number | null {
-  if (errors === null && drops === null) return null;
-  const total = (errors ?? 0) + (drops ?? 0);
+/** The warning band allows up to 10 events per minute at the observed rate. */
+export function scoreNetwork(errorsPerSecond: number | null, dropsPerSecond: number | null): number | null {
+  if (errorsPerSecond === null || dropsPerSecond === null) return null;
+  const total = errorsPerSecond + dropsPerSecond;
   if (total <= 0) return 100;
-  if (total <= 10) return 60;
+  // Summing float64 rates at the exact threshold can round just above it.
+  if (total <= WARNING_NETWORK_EVENTS_PER_SECOND + 1e-12) return 60;
   return 20;
+}
+
+function reportNetwork(metric: ConsumerMetric | undefined, current: (timestamp: number) => boolean) {
+  const interfaces = new Set<string>();
+  const acceptedSeries = new Set<string>();
+  const intervals = new Set<string>();
+  let errorsPerSecond: number | null = null;
+  let dropsPerSecond: number | null = null;
+  let recordedAt: number | null = null;
+
+  for (const { dimensions, buckets } of metric?.series ?? []) {
+    const { interface: name, direction, event } = dimensions;
+    if (!name || (direction !== 'in' && direction !== 'out') || (event !== 'error' && event !== 'drop')) continue;
+    interfaces.add(name);
+    const bucket = buckets.at(-1);
+    if (!bucket || bucket.unit !== 'count/s' || bucket.freshness !== 'fresh' || bucket.coverage !== 1
+      || !bucket.value || bucket.value.encoding !== 'float64') continue;
+    const rounded = bucket.quality.status === 'partial' && bucket.quality.reason === 'precision_loss';
+    const timestamp = Date.parse(bucket.observed_at ?? '');
+    const value = bucket.value.value;
+    if ((bucket.quality.status !== 'good' && !rounded) || !current(timestamp) || !Number.isFinite(value) || value < 0) continue;
+    const key = JSON.stringify([name, direction, event]);
+    if (acceptedSeries.has(key)) continue;
+    acceptedSeries.add(key);
+    intervals.add(JSON.stringify([bucket.window.from, bucket.window.to]));
+    if (event === 'error') errorsPerSecond = (errorsPerSecond ?? 0) + value;
+    else dropsPerSecond = (dropsPerSecond ?? 0) + value;
+    recordedAt = Math.max(recordedAt ?? timestamp, timestamp);
+  }
+
+  // Each known interface contributes receive/transmit errors and drops over one common interval.
+  if (intervals.size !== 1) return { errorsPerSecond: null, dropsPerSecond: null, recordedAt: null, score: null };
+  const complete = acceptedSeries.size === interfaces.size * 4;
+  return { errorsPerSecond, dropsPerSecond, recordedAt, score: complete ? scoreNetwork(errorsPerSecond, dropsPerSecond) : null };
 }
 
 export function scoreReachability(status: string): number | null {
   if (status === 'online') return 100;
   if (status === 'offline' || status === 'error' || status === 'unreachable') return 0;
   return null;
-}
-
-export function scoreIo(load: number | null, ioTimeMs: number | null): number | null {
-  const scores: number[] = [];
-  if (load !== null) scores.push(scoreLoad(load));
-  if (ioTimeMs !== null) {
-    scores.push(ioTimeMs <= 100 ? 100 : ioTimeMs <= 1000 ? 60 : 20);
-  }
-  return scores.length ? scores.reduce((sum, value) => sum + value, 0) / scores.length : null;
 }
 
 /**
@@ -120,11 +154,21 @@ function reportScores(server: ServerReportEntry) {
   const dimension = (value: number | null, score: number, unit = '%') => server.metrics_fresh && value !== null
     ? { score, measurement: `${value}${unit}` }
     : { score: null, measurement: null };
+  const errors = metrics.network_errors_per_second;
+  const drops = metrics.network_drops_per_second;
+  const rates = [
+    errors != null ? `错误 ${errors} 次/秒` : null,
+    drops != null ? `丢包 ${drops} 次/秒` : null,
+  ].filter(Boolean);
   return {
     cpu: dimension(metrics.cpu_usage_pct, server.cpu_score),
     memory: dimension(metrics.memory_usage_pct, server.memory_score),
     disk: dimension(metrics.disk_usage_pct, server.disk_score),
     load: dimension(metrics.load_1min, server.load_score, ''),
+    network: { score: server.metrics_fresh ? server.network_score : null,
+      measurement: server.metrics_fresh && rates.length
+        ? `${server.network_score === null ? '部分观测 ' : ''}${rates.join('，')}` : null },
+    io: { score: null, measurement: '缺少有效 I/O 样本' },
     overall: server.health_status === 'unknown' ? null : server.overall_score,
   };
 }
@@ -173,98 +217,63 @@ export class ServerReportService {
       : (await serverDatabaseService.getAllServers({ strict: true })).filter(server => canReadServer(server.id));
     if (userActor?.resourceBoundary && !servers.length) throw new PolicyError('POLICY_FORBIDDEN', 403);
 
-    // Fetch latest metrics per server
+    // Fetch latest metrics per server.
     const serverEntries: ServerReportEntry[] = [];
 
     for (const server of servers) {
-      // Get latest metric values
-      const semantic=await resourceMetricRead(userActor ?? {userId:0,username:'server-report',roles:[],permissions:['servers:view'],instanceScopes:{},sessionVersion:0,requestId:`server-report:${server.id}`},{type:'server',id:server.id}, {}, userActor ? metricConsumerService : internalMetricConsumerService);
-      const scalarAliases:Record<string,string>={
-        'linux.cpu.user_system_percent':'cpu_usage',
-        'linux.memory.used_percent':'memory_usage',
-        'linux.load.one_minute':'load_1min',
-      };
-      const rows=semantic.metrics.filter(r=>r.quality.status==='good'&&r.freshness==='fresh')
-        .flatMap(r=>{
-          if(!r.value||!('value'in r.value))return [];
-          const val=Number(r.value.value);
-          if(scalarAliases[r.metric_id]&&Object.keys(r.dimensions).length===0){
-            return [{metric_name:scalarAliases[r.metric_id],metric_value:val,dimensions:r.dimensions,recorded_at:r.recorded_at}];
-          }
-          if(r.metric_id==='linux.filesystem.used_ratio'&&r.dimensions?.mount){
-            const pct=val<=1?Math.round(val*10000)/100:val;
-            return [{metric_name:'disk_usage',metric_value:pct,dimensions:r.dimensions,recorded_at:r.recorded_at}];
-          }
-          if(r.metric_id==='linux.network.events_total'&&(r.dimensions?.event==='errors'||r.dimensions?.event==='drops')){
-            return [{metric_name:r.dimensions.event==='errors'?'network_rx_errors':'network_rx_drops',metric_value:val,dimensions:r.dimensions,recorded_at:r.recorded_at}];
-          }
-          if(r.metric_id==='linux.block.io_time_ms_total'){
-            return [{metric_name:'disk_io_time_ms',metric_value:val,dimensions:r.dimensions,recorded_at:r.recorded_at}];
-          }
-          return [];
-        });
-      const metrics: Record<string, number> = {};
-      const diskMetrics: { mount: string; value: number }[] = [];
-      let networkErrors = 0;
-      let networkDrops = 0;
-      let networkSeen = false;
-      let diskIoTime: number | null = null;
-      let latestRecordedAt: Date | null = null;
-
-      for (const row of rows) {
-        const name: string = row.metric_name;
-        if (row.metric_value === null || row.metric_value === undefined) continue;
-        const value = Number(row.metric_value);
-        const recordedAt = row.recorded_at ? new Date(row.recorded_at) : null;
-        if (recordedAt && !Number.isNaN(recordedAt.getTime()) && (!latestRecordedAt || recordedAt > latestRecordedAt)) latestRecordedAt = recordedAt;
-
-        if (name === 'cpu_usage') {
-          metrics.cpu_usage = value;
-        } else if (name === 'memory_usage') {
-          metrics.memory_usage = value;
-        } else if (name === 'load_1min') {
-          metrics.load_1min = value;
-        } else if (name === 'disk_usage' || name.startsWith('disk_usage_')) {
-          const dimensions = typeof row.dimensions === 'string' ? JSON.parse(row.dimensions) : row.dimensions;
-          diskMetrics.push({
-            mount: dimensions?.mount || name.replace('disk_usage_', ''),
-            value,
-          });
-        } else if (name === 'network_rx_errors' || name === 'network_tx_errors') {
-          networkErrors += value;
-          networkSeen = true;
-        } else if (name === 'network_rx_drops' || name === 'network_tx_drops') {
-          networkDrops += value;
-          networkSeen = true;
-        } else if (name === 'disk_io_time_ms') {
-          diskIoTime = (diskIoTime ?? 0) + value;
+      const semantic = await resourceMetricRead(userActor ?? {
+        userId: 0, username: 'server-report', roles: [], permissions: ['servers:view'], instanceScopes: {},
+        sessionVersion: 0, requestId: `server-report:${server.id}`,
+      }, { type: 'server', id: server.id }, {}, userActor ? metricConsumerService : internalMetricConsumerService, [NETWORK_EVENT_METRIC]);
+      const now = this.now().getTime();
+      const current = (timestamp: number) => Number.isFinite(timestamp) && timestamp <= now && now - timestamp <= REPORT_MAX_SAMPLE_AGE_MS;
+      const latest = new Map<string, (typeof semantic.metrics)[number]>();
+      for (const row of semantic.metrics) {
+        const identity = JSON.stringify([row.metric_id, Object.entries(row.dimensions).sort()]);
+        const earlier = latest.get(identity);
+        if (!earlier || Date.parse(row.recorded_at ?? '') > Date.parse(earlier.recorded_at ?? '')) latest.set(identity, row);
+      }
+      let cpu: number | null = null;
+      let memory: number | null = null;
+      let load: number | null = null;
+      let maxDisk: number | null = null;
+      let latestRecordedAt: number | null = null;
+      for (const row of latest.values()) {
+        const timestamp = Date.parse(row.recorded_at ?? '');
+        if (!current(timestamp) || row.freshness !== 'fresh' || row.quality.status !== 'good'
+          || !row.value || !('value' in row.value)) continue;
+        const value = Number(row.value.value);
+        if (!Number.isFinite(value) || value < 0) continue;
+        const singleton = Object.keys(row.dimensions).length === 0;
+        if (row.metric_id === 'linux.cpu.user_system_percent' && row.unit === '%' && singleton) {
+          cpu = value;
+        } else if (row.metric_id === 'linux.memory.used_percent' && row.unit === '%' && singleton) {
+          memory = value;
+        } else if (row.metric_id === 'linux.load.one_minute' && row.unit === '1' && singleton) {
+          load = value;
+        } else if (row.metric_id === 'linux.filesystem.used_ratio' && row.unit === '1' && row.dimensions.mount && value <= 1) {
+          maxDisk = Math.max(maxDisk ?? 0, value * 100);
+        } else {
+          continue;
         }
+        latestRecordedAt = Math.max(latestRecordedAt ?? timestamp, timestamp);
       }
 
-      // Compute dimension scores
-      const cpu_score = scorePercentile(metrics.cpu_usage ?? null);
-      const memory_score = scorePercentile(metrics.memory_usage ?? null);
-
-      // Disk: score by worst mount usage so one nearly-full mount is never masked by empty mounts.
-      let disk_score = 0;
-      const maxDisk = diskMetrics.length > 0 ? Math.max(...diskMetrics.map(m => m.value)) : null;
-      if (maxDisk !== null) {
-        disk_score = scorePercentile(maxDisk);
-      }
-
-      const load_score = scoreLoad(metrics.load_1min ?? null);
-      const checkedAt=server.last_check_at?new Date(server.last_check_at).getTime():NaN;
-      const reachability_score = Number.isFinite(checkedAt)&&checkedAt<=this.now().getTime()&&this.now().getTime()-checkedAt<=300000?scoreReachability(server.status):null;
-      const network_score = scoreNetwork(networkSeen ? networkErrors : null, networkSeen ? networkDrops : null);
-      const io_score = scoreIo(metrics.load_1min ?? null, diskIoTime);
-      const fresh = latestRecordedAt !== null && this.now().getTime() - latestRecordedAt.getTime() <= 5 * 60 * 1000;
+      const cpu_score = scorePercentile(cpu);
+      const memory_score = scorePercentile(memory);
+      const disk_score = scorePercentile(maxDisk);
+      const load_score = scoreLoad(load);
+      const checkedAt = server.last_check_at ? new Date(server.last_check_at).getTime() : NaN;
+      const reachability_score = current(checkedAt) ? scoreReachability(server.status) : null;
+      const network = reportNetwork(semantic.semantic_metrics?.metrics.find(metric => metric.definition.id === NETWORK_EVENT_METRIC), current);
+      if (network.recordedAt !== null) latestRecordedAt = Math.max(latestRecordedAt ?? network.recordedAt, network.recordedAt);
       const weighted: Array<[number | null, number]> = [
         [reachability_score, 30],
-        [fresh && metrics.cpu_usage !== undefined ? cpu_score : null, 12.5],
-        [fresh && metrics.memory_usage !== undefined ? memory_score : null, 12.5],
-        [fresh && diskMetrics.length > 0 ? disk_score : null, 20],
-        [fresh ? network_score : null, 15],
-        [fresh ? io_score : null, 10],
+        [cpu !== null ? cpu_score : null, 12.5],
+        [memory !== null ? memory_score : null, 12.5],
+        [maxDisk !== null ? disk_score : null, 20],
+        [network.score, 15],
+        [load !== null ? load_score : null, 10],
       ];
       const knownWeight = weighted.reduce((sum, [score, weight]) => score === null ? sum : sum + weight, 0);
       const hasHealthEvidence = weighted.slice(1).some(([score]) => score !== null);
@@ -274,7 +283,7 @@ export class ServerReportService {
       const rawStatus: ServerReportEntry['health_status'] = !hasHealthEvidence || knownWeight === 0
         ? 'unknown' : overall_score >= 80 ? 'healthy' : overall_score >= 60 ? 'warning' : 'critical';
       // Missing disk mount observations cannot confirm healthy; critical/warning mount pressure caps status.
-      const health_status: ServerReportEntry['health_status'] = rawStatus === 'healthy' && diskMetrics.length === 0
+      const health_status: ServerReportEntry['health_status'] = rawStatus === 'healthy' && maxDisk === null
         ? 'warning'
         : maxDisk !== null && maxDisk >= 90
           ? 'critical'
@@ -292,20 +301,23 @@ export class ServerReportService {
         disk_score,
         load_score,
         reachability_score,
-        network_score,
-        io_score,
+        network_score: network.score,
+        io_score: null,
         health_status,
-        metrics_fresh: fresh,
-        metrics_recorded_at: latestRecordedAt?.toISOString() ?? null,
+        metrics_fresh: latestRecordedAt !== null,
+        metrics_recorded_at: latestRecordedAt === null ? null : new Date(latestRecordedAt).toISOString(),
         overall_score,
         metrics_summary: {
-          cpu_usage_pct: metrics.cpu_usage ?? null,
-          memory_usage_pct: metrics.memory_usage ?? null,
+          cpu_usage_pct: cpu,
+          memory_usage_pct: memory,
           disk_usage_pct: maxDisk !== null ? Math.round(maxDisk * 100) / 100 : null,
-          load_1min: metrics.load_1min ?? null,
-          network_errors: networkSeen ? networkErrors : null,
-          network_drops: networkSeen ? networkDrops : null,
-          disk_io_time_ms: diskIoTime,
+          load_1min: load,
+          network_errors: null,
+          network_drops: null,
+          network_errors_per_second: network.errorsPerSecond,
+          network_drops_per_second: network.dropsPerSecond,
+          // Normal metric reads have no comparable disk-busy measurement for a report score.
+          disk_io_time_ms: null,
         },
       });
     }
@@ -327,7 +339,7 @@ export class ServerReportService {
     }
 
     const reportData: ReportData = {
-      generated_at: new Date().toISOString(),
+      generated_at: this.now().toISOString(),
       server_count: serverEntries.length,
       healthy_count,
       warning_count,
@@ -377,11 +389,10 @@ export class ServerReportService {
     const { generated_at, server_count, healthy_count, warning_count, critical_count, unknown_count, servers } = reportData;
     const genDate = new Date(generated_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
 
-    const scoreCell = (score: number | null, measurement?: string | null) => score === null
-      ? '<td class="score score-unavailable">未评分</td>'
-      : `<td class="score score-${scoreClass(score)}">${score}${measurement ? `<br><small>${measurement}</small>` : ''}</td>`;
+    const scoreCell = (score: number | null, measurement?: string | null) =>
+      `<td class="score score-${score === null ? 'unavailable' : scoreClass(score)}">${score ?? '未评分'}${measurement ? `<br><small>${measurement}</small>` : ''}</td>`;
     const rows = servers.map(s => {
-      const { cpu, memory, disk, load, overall } = reportScores(s);
+      const { cpu, memory, disk, load, network, io, overall } = reportScores(s);
       const note = inspectionNote(s);
       return `
       <tr>
@@ -392,6 +403,8 @@ export class ServerReportService {
         ${scoreCell(disk.score, disk.measurement)}
         ${scoreCell(load.score, load.measurement)}
         ${scoreCell(overall)}
+        ${scoreCell(network.score, network.measurement)}
+        ${scoreCell(io.score, io.measurement)}
       </tr>`;
     }).join('\n');
 
@@ -496,10 +509,12 @@ export class ServerReportService {
           <th>磁盘</th>
           <th>负载</th>
           <th>综合评分</th>
+          <th>网络</th>
+          <th>磁盘 I/O</th>
         </tr>
       </thead>
       <tbody>
-        ${rows || '<tr><td colspan="7" style="text-align:center;color:#999;">暂无可用的服务器数据</td></tr>'}
+        ${rows || '<tr><td colspan="9" style="text-align:center;color:#999;">暂无可用的服务器数据</td></tr>'}
       </tbody>
     </table>
 
@@ -537,11 +552,11 @@ export class ServerReportService {
     }
 
     md += `## 服务器详情\n\n`;
-    md += `| 服务器 | 标签 | 状态 | CPU评分 | 内存评分 | 磁盘评分 | 负载评分 | 综合评分 | CPU% | 内存% | 磁盘% | 负载 |\n`;
-    md += `| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n`;
+    md += `| 服务器 | 标签 | 状态 | CPU评分 | 内存评分 | 磁盘评分 | 负载评分 | 综合评分 | CPU% | 内存% | 磁盘% | 负载 | 网络 | 磁盘 I/O |\n`;
+    md += `| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n`;
 
     for (const s of servers) {
-      const { cpu, memory, disk, load, overall } = reportScores(s);
+      const { cpu, memory, disk, load, network, io, overall } = reportScores(s);
       const note = inspectionNote(s);
       const statusIcon =
         s.status === 'online'
@@ -551,7 +566,8 @@ export class ServerReportService {
           : s.status === 'error'
           ? '🔴'
           : '⚫';
-      md += `| ${s.host} | ${s.label || '-'} | ${statusIcon} ${s.status}${note ? `（${note}）` : ''} | ${cpu.score ?? '未评分'} | ${memory.score ?? '未评分'} | ${disk.score ?? '未评分'} | ${load.score ?? '未评分'} | **${overall ?? '未评分'}** | ${cpu.measurement ?? '—'} | ${memory.measurement ?? '—'} | ${disk.measurement ?? '—'} | ${load.measurement ?? '—'} |\n`;
+      const networkText = `${network.score ?? '未评分'}${network.measurement ? `（${network.measurement}）` : ''}`;
+      md += `| ${s.host} | ${s.label || '-'} | ${statusIcon} ${s.status}${note ? `（${note}）` : ''} | ${cpu.score ?? '未评分'} | ${memory.score ?? '未评分'} | ${disk.score ?? '未评分'} | ${load.score ?? '未评分'} | **${overall ?? '未评分'}** | ${cpu.measurement ?? '—'} | ${memory.measurement ?? '—'} | ${disk.measurement ?? '—'} | ${load.measurement ?? '—'} | ${networkText} | 未评分（${io.measurement}） |\n`;
     }
 
     md += `\n---\n*由 Slide 服务器健康巡检系统自动生成 — ${genDate}*\n`;

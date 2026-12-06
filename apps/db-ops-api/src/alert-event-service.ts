@@ -215,22 +215,37 @@ class AlertEventService {
     try {
       let where = 'WHERE 1=1';
       const params: any[] = [];
-      if(options?.resource){const ref=options.resource;
-        const column={instance:'instance_id',server:'server_id',network_device:'network_device_id'}[ref.type];
-        where+=` AND (e.${column}=? OR EXISTS(SELECT 1 FROM metric_trigger_episodes te WHERE te.event_id=e.id AND te.resource_key=?))`;
-        params.push(ref.id,`${ref.type}:${ref.id}`);
+      const keyword = typeof options?.keyword === 'string' ? options.keyword.trim().slice(0, 100) : '';
+      const episodeJoin = options?.resource || keyword
+        ? 'LEFT JOIN metric_trigger_episodes target_episode ON target_episode.event_id = e.id' : '';
+      const targetColumns = { instance: 'instance_id', server: 'server_id', network_device: 'network_device_id' };
+      const episodeResourceId = "(target_episode.payload->>'$.resource.id')";
+      // Episode authorization uses payload.resource. A template row's legacy
+      // columns may be empty, so use those columns only for events without an episode.
+      const targetId = (type: keyof typeof targetColumns) => `(CASE
+        WHEN target_episode.event_id IS NULL THEN e.${targetColumns[type]}
+        WHEN target_episode.payload->>'$.resource.type' = '${type}'
+          AND ${episodeResourceId} REGEXP '^[1-9][0-9]{0,15}$' THEN CAST(${episodeResourceId} AS UNSIGNED)
+        END)`;
+      if (options?.resource) {
+        where += ` AND ${targetId(options.resource.type)} = ?`;
+        params.push(options.resource.id);
       }
       if (options?.from && options?.to) {
         where += ' AND e.created_at < ? AND (e.resolved_at IS NULL OR e.resolved_at > ?)';
         params.push(new Date(options.to), new Date(options.from));
       }
-      if (typeof options?.keyword === 'string' && options.keyword.trim()) {
+      if (keyword) {
         // LIKE text uses an explicit escape so percent and underscore in metric IDs remain literal.
-        const trimmed = options.keyword.trim().slice(0, 100);
-        const numericId = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
-        const pattern = '%' + trimmed.replace(/[!%_]/g, char => '!' + char) + '%';
+        const numericId = keyword.startsWith('#') ? keyword.slice(1) : keyword;
+        const pattern = '%' + keyword.replace(/[!%_]/g, char => '!' + char) + '%';
         const idMatch = /^[1-9]\d*$/.test(numericId) ? ' OR e.id = ?' : '';
-        where += ` AND (e.title LIKE ? ESCAPE '!' OR e.description LIKE ? ESCAPE '!' OR EXISTS(SELECT 1 FROM database_instances di WHERE di.id=e.instance_id AND di.name LIKE ? ESCAPE '!') OR EXISTS(SELECT 1 FROM servers sv WHERE sv.id=e.server_id AND (sv.label LIKE ? ESCAPE '!' OR sv.host LIKE ? ESCAPE '!')) OR EXISTS(SELECT 1 FROM network_devices nd WHERE nd.id=e.network_device_id AND (nd.label LIKE ? ESCAPE '!' OR nd.name LIKE ? ESCAPE '!'))${idMatch})`;
+        where += ` AND (e.title LIKE ? ESCAPE '!' OR e.description LIKE ? ESCAPE '!'
+          OR EXISTS (SELECT 1 FROM database_instances di WHERE di.id = ${targetId('instance')} AND di.name LIKE ? ESCAPE '!')
+          OR EXISTS (SELECT 1 FROM servers sv WHERE sv.id = ${targetId('server')}
+            AND (sv.label LIKE ? ESCAPE '!' OR sv.host LIKE ? ESCAPE '!'))
+          OR EXISTS (SELECT 1 FROM network_devices nd WHERE nd.id = ${targetId('network_device')}
+            AND (nd.label LIKE ? ESCAPE '!' OR nd.name LIKE ? ESCAPE '!'))${idMatch})`;
         params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, ...(idMatch ? [Number(numericId)] : []));
       }
 
@@ -271,6 +286,7 @@ class AlertEventService {
                COALESCE(nd.label, nd.name) AS network_device_name,
                u.username AS assignee
         FROM alert_events e
+        ${episodeJoin}
         LEFT JOIN alert_event_members m ON e.id = m.event_id
         LEFT JOIN database_instances d ON e.instance_id = d.id
         LEFT JOIN servers s ON e.server_id = s.id
@@ -292,7 +308,7 @@ class AlertEventService {
 
       // Get total count for pagination (always needed since we apply default limit)
       const [countRows] = await pool.query(
-        `SELECT COUNT(DISTINCT e.id) AS total FROM alert_events e ${where}`, params,
+        `SELECT COUNT(DISTINCT e.id) AS total FROM alert_events e ${episodeJoin} ${where}`, params,
       ) as any;
       const total = countRows[0]?.total ?? 0;
 
@@ -498,7 +514,7 @@ class AlertEventService {
     note: string,
     userId?: number,
     idempotencyKey?: string,
-  ): Promise<{ success: boolean; error?: string; deduplicated?: boolean; conflict?: boolean }> {
+  ): Promise<{ success: boolean; error?: string; deduplicated?: boolean; conflict?: boolean; outcomeUnknown?: true }> {
     const pool = this.getPool();
     if (!pool) return { success: false, error: '数据库未连接' };
 
@@ -529,7 +545,7 @@ class AlertEventService {
         await this._logEvent(eventId, 'note_added', userId, {
           note, user_id: userId, client_request_id: idempotencyKey,
         }, connection);
-      });
+      }, { reportUnknownCommit: true });
       if (!result.success) return { ...result, ...(conflict ? { conflict: true } : {}) };
       return deduplicated ? { success: true, deduplicated: true } : { success: true };
     } catch (error: any) {
@@ -981,10 +997,12 @@ class AlertEventService {
   private async _withEventLock(
     eventId: number,
     operation: (connection: mysql.PoolConnection, event: any) => Promise<void>,
-  ): Promise<{ success: boolean; error?: string }> {
+    options?: { reportUnknownCommit?: boolean },
+  ): Promise<{ success: boolean; error?: string; outcomeUnknown?: true }> {
     const pool = this.getPool();
     if (!pool) return { success: false, error: '数据库未连接' };
     let connection: mysql.PoolConnection | undefined;
+    let committing = false;
     try {
       connection = await pool.getConnection();
       await connection.beginTransaction();
@@ -992,13 +1010,14 @@ class AlertEventService {
       if (!events.length) throw new Error('事件不存在');
       await operation(connection, events[0]);
       assertWorkflowActive();
+      committing = true;
       await connection.commit();
       return { success: true };
     } catch (error: any) {
       if (connection) {
         try { await connection.rollback(); } catch { connection.destroy(); }
       }
-      return { success: false, error: error.message };
+      return { success: false, error: error.message, ...(committing && options?.reportUnknownCommit ? { outcomeUnknown: true } : {}) };
     } finally {
       connection?.release();
     }

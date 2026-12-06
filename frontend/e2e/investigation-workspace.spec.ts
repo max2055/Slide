@@ -640,7 +640,11 @@ test('history over 200 canonical facts loads older pages and survives reload', a
   // A result scopes the same retained history to its Run after pagination.
   await env.bridge.admit(env.owner, { investigationId: id, expectedVersion: created.investigation.version,
     message: '读取合成指标', idempotencyKey: crypto.randomUUID() });
-  await expect.poll(async () => { const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [id]); return Number(rows[0].n); }).toBe(1);
+  // Wait for the real worker to persist the Run before reading the result-scoped history.
+  await expect.poll(async () => {
+    const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [id]);
+    return Number(rows[0].n);
+  }, { timeout: 15_000 }).toBe(1);
   await page.reload(); await openProcess(page);
   await expect(timeline).toContainText('读取合成指标');
   await expect(olderMessages).toBeVisible();
