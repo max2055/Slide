@@ -84,10 +84,12 @@ function normalizeConnectionErrorCode(value: unknown, field?: string): string {
   const code = String(value ?? '').trim().toUpperCase();
   if (!code) return '';
   // node-oracledb exposes errorNum as a number while its message uses ORA-xxxxx.
-  // Normalize all numeric Oracle errorNum values to ORA-xxxxx so ORA-01045
-  // (missing CREATE SESSION privilege) never collides with MySQL errno 1045.
+  // Normalize positive numeric Oracle errorNum values to ORA-xxxxx so ORA-01045
+  // (missing CREATE SESSION privilege) never collides with MySQL errno 1045 and
+  // errorNum=0 on NJS/DPI client errors never produces a bogus ORA-00000 code.
   if (field === 'errorNum' && /^\d+$/.test(code)) {
-    return `ORA-${code.padStart(5, '0')}`;
+    const numeric = Number(code);
+    return numeric > 0 ? `ORA-${code.padStart(5, '0')}` : '';
   }
   return ['1017', '24415', '28000', '28001'].includes(code)
     ? `ORA-${code.padStart(5, '0')}`
@@ -109,13 +111,28 @@ function getConnectionErrorText(error: unknown): { code: string; codes: string[]
   return { code: '', codes: [], message: String(error) };
 }
 
-function isMissingUsernameError(error: unknown): boolean {
-  const { codes, message } = getConnectionErrorText(error);
-  return codes.includes('ORA-24415') || /missing\s+or\s+null\s+username/i.test(message);
-}
+const DATABASE_EXPLICIT_NON_AUTH_CODE_PATTERN =
+  /^(?:NJS-5\d{2}|ORA-(?:01045|0311[34]|03135|12\d{3})|DPI-10(?:10|80)|DB_TARGET_[A-Z0-9_]+|ER_DBACCESS_DENIED_ERROR|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE)$/i;
+
+const DATABASE_EXPLICIT_NON_AUTH_LEADING_MESSAGE_PATTERN =
+  /^(?:连接失败[：:]\s*)?(?:NJS-5\d{2}|ORA-(?:01045|0311[34]|03135|12\d{3})|DPI-10(?:10|80)|DB_TARGET_[A-Z0-9_]+|ER_DBACCESS_DENIED_ERROR|(?:connect\s+)?(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE))(?=$|[\s:：,.)\]])/i;
 
 const DATABASE_EXPLICIT_NON_AUTH_ERROR_PATTERN =
   /\b(?:NJS-5\d{2}|ORA-(?:01045|0311[34]|03135|12\d{3})|DPI-10(?:10|80)|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE)\b/i;
+
+function hasExplicitNonAuthPrimaryCode(codes: readonly string[], message: string): boolean {
+  if (codes.some((code) => DATABASE_EXPLICIT_NON_AUTH_CODE_PATTERN.test(code))) {
+    return true;
+  }
+  return DATABASE_EXPLICIT_NON_AUTH_LEADING_MESSAGE_PATTERN.test(message.trim());
+}
+
+function isMissingUsernameError(error: unknown): boolean {
+  const { codes, message } = getConnectionErrorText(error);
+  if (codes.includes('ORA-24415')) return true;
+  if (hasExplicitNonAuthPrimaryCode(codes, message)) return false;
+  return /missing\s+or\s+null\s+username/i.test(message);
+}
 
 const DATABASE_EXPLICIT_AUTH_MESSAGE_PATTERN =
   /access\s+denied\s+for\s+user[\s\S]*using\s+password|password\s+authentication\s+failed|authentication\s+failed|invalid\s+(?:credentials|username\/password|user(?:name)?\s*\/\s*password)|(?:ora-(?:01017|28000|28001)|28p0[12]|er_access_denied(?:_no_password)?_error|er_account_has_been_locked|er_user_access_denied_for_user_account_blocked_by_password_lock)|用户名或密码错误|认证失败|登录失败/i;
@@ -126,13 +143,11 @@ const DATABASE_NUMERIC_AUTH_MESSAGE_PATTERN =
 function isDatabaseAuthenticationError(error: unknown): boolean {
   const { codes, message } = getConnectionErrorText(error);
   if (codes.some((code) => DATABASE_AUTH_ERROR_CODES.has(code))) return true;
+  if (hasExplicitNonAuthPrimaryCode(codes, message)) return false;
   if (DATABASE_EXPLICIT_AUTH_MESSAGE_PATTERN.test(message) || /(?:^|[^\d])-2501(?:\D|$)/i.test(message)) {
     return true;
   }
-  if (
-    codes.some((code) => DATABASE_EXPLICIT_NON_AUTH_ERROR_PATTERN.test(code))
-    || DATABASE_EXPLICIT_NON_AUTH_ERROR_PATTERN.test(message)
-  ) {
+  if (DATABASE_EXPLICIT_NON_AUTH_ERROR_PATTERN.test(message)) {
     return false;
   }
   return DATABASE_NUMERIC_AUTH_MESSAGE_PATTERN.test(message);
@@ -189,6 +204,28 @@ export function formatDatabaseConnectionError(error: unknown, dbType: string, ha
 }
 
 class InstanceDatabaseService {
+  private readonly pendingDeferredCleanups = new Set<Promise<void>>();
+
+  private trackDeferredCleanup(cleanup: Promise<void>): void {
+    this.pendingDeferredCleanups.add(cleanup);
+    const release = () => {
+      this.pendingDeferredCleanups.delete(cleanup);
+    };
+    cleanup.then(release, release);
+  }
+
+  /** @internal Exposed for regression tests verifying deferred teardown completes without leaking handles. */
+  getPendingDeferredCleanupCount(): number {
+    return this.pendingDeferredCleanups.size;
+  }
+
+  /** @internal Exposed for regression tests awaiting deferred teardown after a late driver unwind. */
+  async waitForDeferredCleanups(): Promise<void> {
+    while (this.pendingDeferredCleanups.size > 0) {
+      await Promise.allSettled([...this.pendingDeferredCleanups]);
+    }
+  }
+
   /**
    * 获取数据库连接池
    */
@@ -878,30 +915,111 @@ class InstanceDatabaseService {
           poolMax: 1,
           poolTimeout: 10,
         }));
-        own(() => testPool.close(0));
 
-        const connection = await testPool.getConnection();
-        own(() => connection.close());
+        let connection: {
+          callTimeout?: number;
+          execute: (sql: string) => Promise<unknown>;
+          close: () => Promise<void>;
+          breakExecution?: () => Promise<void>;
+          break?: () => Promise<void>;
+        } | undefined;
+        let probeSettled = true;
+        let probeFinished: Promise<void> = Promise.resolve();
+        let connectionClosed = false;
+        let poolClosed = false;
+
+        // Keep Oracle session and pool teardown strictly ordered (connection -> pool)
+        // and gated on any active execute() settling so node-oracledb's serialized
+        // close() lock cannot deadlock or close the pool ahead of the session.
+        const closeOracle = own(async () => {
+          if (!probeSettled) {
+            await probeFinished;
+          }
+          let closeError: unknown;
+          if (connection && !connectionClosed) {
+            try {
+              await connection.close();
+              connectionClosed = true;
+            } catch (error) {
+              closeError = error;
+            }
+          }
+          if (!poolClosed) {
+            try {
+              await testPool.close(0);
+              poolClosed = true;
+            } catch (error) {
+              closeError ??= error;
+            }
+          }
+          if (closeError !== undefined) throw closeError;
+        });
+
+        connection = await testPool.getConnection();
         if (supportsOracleCallTimeout(oracledb)) {
           connection.callTimeout = 5_000;
           await connection.execute('SELECT 1 FROM DUAL');
         } else {
           // Pre-18.1 Oracle Thick clients (e.g. 12.2) cannot assign callTimeout
           // without throwing DPI-1050; bound the probe externally and break OCI
-          // execution on timeout so cleanup still closes the session and pool.
+          // execution on timeout. If break hangs or rejects while execute() still
+          // holds node-oracledb's per-connection serialization lock, detach
+          // synchronous teardown so the HTTP response stays bounded and recycle
+          // connection -> pool once execute() finally settles.
+          const probePromise = connection.execute('SELECT 1 FROM DUAL');
+          probeSettled = false;
+          probeFinished = probePromise.then(
+            () => { probeSettled = true; },
+            () => { probeSettled = true; },
+          );
           try {
             await withTimeout(
-              connection.execute('SELECT 1 FROM DUAL'),
+              probePromise,
               5_000,
               'Oracle connection probe timed out',
             );
           } catch (error) {
             if (error instanceof Error && error.message === 'Oracle connection probe timed out') {
-              const interruptible = connection as { breakExecution?: () => Promise<void>; break?: () => Promise<void> };
-              const breakFn = interruptible.breakExecution ?? interruptible.break;
-              const breakCall = breakFn?.call(connection);
-              if (breakCall) {
-                await withTimeout(breakCall, 2_000, 'Oracle breakExecution timed out').catch(() => undefined);
+              const breakFn = connection.breakExecution ?? connection.break;
+              let breakFailed = !breakFn;
+              const breakFinished = breakFn
+                ? Promise.resolve()
+                  .then(() => breakFn.call(connection))
+                  .then(
+                    () => undefined,
+                    () => { breakFailed = true; },
+                  )
+                : Promise.resolve();
+
+              let graceTimer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                await Promise.race([
+                  probeFinished,
+                  breakFinished.then(() => (breakFailed ? undefined : new Promise<void>(() => undefined))),
+                  new Promise<void>((resolve) => {
+                    graceTimer = setTimeout(resolve, 2_000);
+                    graceTimer.unref?.();
+                  }),
+                ]);
+              } finally {
+                if (graceTimer) clearTimeout(graceTimer);
+              }
+
+              if (!probeSettled) {
+                const cleanupIndex = cleanups.indexOf(closeOracle);
+                if (cleanupIndex >= 0) cleanups.splice(cleanupIndex, 1);
+
+                const runDeferredCleanup = async () => {
+                  try {
+                    await closeOracle();
+                  } catch {
+                    // Best-effort deferred teardown; never emit unhandledRejection.
+                  }
+                };
+                const deferredCleanup = instanceId === undefined
+                  ? runDeferredCleanup()
+                  : instanceAccessLifecycle.track(instanceId, runDeferredCleanup);
+                this.trackDeferredCleanup(deferredCleanup);
               }
             }
             throw error;

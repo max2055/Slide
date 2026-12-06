@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   formatOracleConnectionError,
@@ -6,6 +7,12 @@ import {
   ORACLE_CALL_TIMEOUT_MIN_CLIENT_VERSION,
   supportsOracleCallTimeout,
 } from './oracle-client.js';
+
+const requireFromHere = createRequire(import.meta.url);
+const realOracleErrors = requireFromHere('oracledb/lib/errors.js') as {
+  ERR_INVALID_SERVICE_NAME: number;
+  getErr: (...args: unknown[]) => Error & { code?: string };
+};
 
 async function loadOracleClientWithMockDriver(initialThin = true) {
   vi.resetModules();
@@ -69,6 +76,26 @@ describe('Oracle client compatibility diagnostics', () => {
     ]) {
       expect(isOracleClientError(new Error(raw))).toBe(false);
       expect(formatOracleConnectionError(new Error(raw))).toBe(raw);
+    }
+  });
+
+  it('preserves primary NJS-518 errors even when the invalid service name contains NJS-138, DPI-1047, or ORA-01017 (MAX-737 review)', () => {
+    for (const serviceName of ['NJS-138', 'DPI-1047', 'ORA-01017', 'ORACLE_THICK_MODE_UNAVAILABLE']) {
+      const driverError = realOracleErrors.getErr(
+        realOracleErrors.ERR_INVALID_SERVICE_NAME,
+        serviceName,
+        '203.0.113.15',
+        '1522',
+        'conn123==',
+      );
+      expect(driverError.code).toBe('NJS-518');
+      expect(isOracleClientError(driverError)).toBe(false);
+      expect(formatOracleConnectionError(driverError)).toBe(driverError.message);
+
+      // Plain message-only errors without a structured .code must also keep primary NJS-518 intact.
+      const plainMessageError = new Error(driverError.message);
+      expect(isOracleClientError(plainMessageError)).toBe(false);
+      expect(formatOracleConnectionError(plainMessageError)).toBe(driverError.message);
     }
   });
 

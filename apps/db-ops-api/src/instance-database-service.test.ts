@@ -1,4 +1,54 @@
+import { createRequire } from 'node:module';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const requireFromHere = createRequire(import.meta.url);
+const RealOracleConnection = requireFromHere('oracledb/lib/connection.js') as new () => {
+  _impl?: Record<string, unknown>;
+  callTimeout: number;
+  execute: (sql: string) => Promise<unknown>;
+  breakExecution: () => Promise<void>;
+  break: () => Promise<void>;
+  close: () => Promise<void>;
+};
+const RealOracleConnectionImpl = requireFromHere('oracledb/lib/impl/connection.js') as new () => {
+  _inProgress: boolean;
+  execute?: (...args: unknown[]) => Promise<unknown>;
+  breakExecution?: () => Promise<void>;
+  close?: (...args: unknown[]) => Promise<void>;
+  setCallTimeout?: (value: number) => void;
+};
+const realOracleErrors = requireFromHere('oracledb/lib/errors.js') as {
+  ERR_INVALID_SERVICE_NAME: number;
+  getErr: (...args: unknown[]) => Error & { code?: string };
+};
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createRealOracle610Connection(handlers: {
+  execute: () => Promise<unknown>;
+  breakExecution: () => Promise<void>;
+  close: () => Promise<void>;
+  setCallTimeout?: (value: number) => void;
+}) {
+  const impl = new RealOracleConnectionImpl();
+  impl.execute = vi.fn(handlers.execute);
+  impl.breakExecution = vi.fn(handlers.breakExecution);
+  impl.close = vi.fn(handlers.close);
+  if (handlers.setCallTimeout) {
+    impl.setCallTimeout = vi.fn(handlers.setCallTimeout);
+  }
+  const connection = new RealOracleConnection();
+  connection._impl = impl as unknown as Record<string, unknown>;
+  return { connection, impl };
+}
 
 const mocks = vi.hoisted(() => ({
   createPool: vi.fn(),
@@ -46,6 +96,7 @@ vi.mock('./db-connection.js', () => ({
 }));
 
 import { instanceDatabaseService } from './instance-database-service.js';
+import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
 
 const validConfig = {
   db_type: 'mysql',
@@ -365,29 +416,207 @@ describe('Oracle 11g connection test classification and lifecycle (MAX-737)', ()
     expect(events).toEqual(['execute:SELECT 1 FROM DUAL', 'close:connection', 'close:pool']);
   });
 
-  it('bounds probe wait and recycles resources on pre-18.1 Thick client timeout (MAX-737 review)', async () => {
+  it('interrupts and synchronously recycles connection before pool when breakExecution unwinds execute() on real node-oracledb@6.10.0 wrapper (MAX-737 review)', async () => {
     vi.useFakeTimers();
-    mocks.oracleDriver.thin = false;
-    mocks.oracleDriver.oracleClientVersion = 1202000100;
-    const events: string[] = [];
-    const connection = {
-      execute: vi.fn(() => new Promise(() => undefined)),
-      breakExecution: vi.fn(async () => { events.push('breakExecution'); }),
-      close: vi.fn(async () => { events.push('close:connection'); }),
-    };
-    const pool = {
-      getConnection: vi.fn(async () => connection),
-      close: vi.fn(async () => { events.push('close:pool'); }),
-    };
-    mocks.oracleCreatePool.mockResolvedValue(pool);
+    try {
+      mocks.oracleDriver.thin = false;
+      mocks.oracleDriver.oracleClientVersion = 1202000100;
+      const events: string[] = [];
+      const execDeferred = createDeferred<Record<string, unknown>>();
+      const { connection } = createRealOracle610Connection({
+        execute: () => execDeferred.promise,
+        breakExecution: async () => {
+          events.push('breakExecution');
+          execDeferred.reject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }));
+        },
+        close: async () => { events.push('close:connection'); },
+      });
+      const pool = {
+        getConnection: vi.fn(async () => connection),
+        close: vi.fn(async () => { events.push('close:pool'); }),
+      };
+      mocks.oracleCreatePool.mockResolvedValue(pool);
 
-    const pending = instanceDatabaseService.testConnection(oracleConfig);
-    await vi.advanceTimersByTimeAsync(5_000);
-    const result = await pending;
-    vi.useRealTimers();
+      const pending = instanceDatabaseService.testConnection(oracleConfig);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const result = await pending;
 
-    expect(result).toEqual({ success: false, message: '连接失败：Oracle connection probe timed out' });
-    expect(events).toEqual(['breakExecution', 'close:connection', 'close:pool']);
+      expect(result).toEqual({ success: false, message: '连接失败：Oracle connection probe timed out' });
+      expect(events).toEqual(['breakExecution', 'close:connection', 'close:pool']);
+      expect(connection._impl).toBeUndefined();
+      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { entry: 'testConnection', useRegistered: false },
+    { entry: 'testRegisteredConnection', useRegistered: true },
+  ])('returns within bounded timeout when breakExecution hangs on real node-oracledb@6.10.0 wrapper ($entry), then closes connection before pool once execute() finishes (MAX-737 review)', async ({ useRegistered }) => {
+    vi.useFakeTimers();
+    try {
+      mocks.oracleDriver.thin = false;
+      mocks.oracleDriver.oracleClientVersion = 1202000100;
+      const events: string[] = [];
+      const execDeferred = createDeferred<Record<string, unknown>>();
+      const { connection, impl } = createRealOracle610Connection({
+        execute: () => execDeferred.promise,
+        breakExecution: () => {
+          events.push('breakExecution:hang');
+          return new Promise<void>(() => undefined);
+        },
+        close: async () => { events.push('close:connection'); },
+      });
+      const pool = {
+        getConnection: vi.fn(async () => connection),
+        close: vi.fn(async () => { events.push('close:pool'); }),
+      };
+      mocks.oracleCreatePool.mockResolvedValue(pool);
+      if (useRegistered) {
+        mocks.getPool.mockReturnValue({
+          execute: vi.fn().mockResolvedValue([[{
+            id: 738,
+            db_type: 'oracle',
+            host: '203.0.113.15',
+            port: 1522,
+            username: 'monquery',
+            database_name: 'orcl',
+            lifecycle_state: 'available',
+          }], undefined]),
+        });
+      }
+
+      let settled = false;
+      const pending = (
+        useRegistered
+          ? instanceDatabaseService.testRegisteredConnection(738, 'secret')
+          : instanceDatabaseService.testConnection(oracleConfig)
+      ).then((res) => {
+        settled = true;
+        return res;
+      });
+
+      // 5s probe timeout + 2s break grace must complete without deadlocking on serialized close().
+      await vi.advanceTimersByTimeAsync(7_000);
+      expect(settled).toBe(true);
+      await expect(pending).resolves.toEqual({
+        success: false,
+        message: '连接失败：Oracle connection probe timed out',
+      });
+      // execute() still holds node-oracledb's per-connection lock, so close() has not run yet.
+      expect(impl._inProgress).toBe(true);
+      expect(events).toEqual(['breakExecution:hang']);
+      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(1);
+
+      let lifecycleDrained = false;
+      const drainPromise = useRegistered
+        ? instanceAccessLifecycle.drain(738).then(() => { lifecycleDrained = true; })
+        : Promise.resolve();
+      if (useRegistered) {
+        await Promise.resolve();
+        expect(lifecycleDrained).toBe(false);
+      }
+
+      // Once execute() finally unwinds, deferred teardown closes connection strictly before pool.
+      execDeferred.reject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }));
+      await Promise.all([instanceDatabaseService.waitForDeferredCleanups(), drainPromise]);
+
+      expect(events).toEqual(['breakExecution:hang', 'close:connection', 'close:pool']);
+      expect(impl._inProgress).toBe(false);
+      expect(connection._impl).toBeUndefined();
+      expect(pool.close).toHaveBeenCalledWith(0);
+      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(0);
+      if (useRegistered) {
+        expect(lifecycleDrained).toBe(true);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { entry: 'testConnection', useRegistered: false },
+    { entry: 'testRegisteredConnection', useRegistered: true },
+  ])('returns within bounded timeout when breakExecution rejects on real node-oracledb@6.10.0 wrapper ($entry), then closes connection before pool once execute() finishes (MAX-737 review)', async ({ useRegistered }) => {
+    vi.useFakeTimers();
+    try {
+      mocks.oracleDriver.thin = false;
+      mocks.oracleDriver.oracleClientVersion = 1202000100;
+      const events: string[] = [];
+      const execDeferred = createDeferred<Record<string, unknown>>();
+      const { connection, impl } = createRealOracle610Connection({
+        execute: () => execDeferred.promise,
+        breakExecution: async () => {
+          events.push('breakExecution:reject');
+          throw new Error('DPI-1010: not connected');
+        },
+        close: async () => { events.push('close:connection'); },
+      });
+      const pool = {
+        getConnection: vi.fn(async () => connection),
+        close: vi.fn(async () => { events.push('close:pool'); }),
+      };
+      mocks.oracleCreatePool.mockResolvedValue(pool);
+      if (useRegistered) {
+        mocks.getPool.mockReturnValue({
+          execute: vi.fn().mockResolvedValue([[{
+            id: 740,
+            db_type: 'oracle',
+            host: '203.0.113.15',
+            port: 1522,
+            username: 'monquery',
+            database_name: 'orcl',
+            lifecycle_state: 'available',
+          }], undefined]),
+        });
+      }
+
+      let settled = false;
+      const pending = (
+        useRegistered
+          ? instanceDatabaseService.testRegisteredConnection(740, 'secret')
+          : instanceDatabaseService.testConnection(oracleConfig)
+      ).then((res) => {
+        settled = true;
+        return res;
+      });
+
+      // Rejected breakExecution exits immediately at the 5s probe deadline without waiting out the 2s grace window.
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).toBe(true);
+      await expect(pending).resolves.toEqual({
+        success: false,
+        message: '连接失败：Oracle connection probe timed out',
+      });
+      expect(impl._inProgress).toBe(true);
+      expect(events).toEqual(['breakExecution:reject']);
+      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(1);
+
+      let lifecycleDrained = false;
+      const drainPromise = useRegistered
+        ? instanceAccessLifecycle.drain(740).then(() => { lifecycleDrained = true; })
+        : Promise.resolve();
+      if (useRegistered) {
+        await Promise.resolve();
+        expect(lifecycleDrained).toBe(false);
+      }
+
+      // Even when execute() later resolves instead of rejecting, connection closes strictly before pool.
+      execDeferred.resolve({ rows: [[1]] });
+      await Promise.all([instanceDatabaseService.waitForDeferredCleanups(), drainPromise]);
+
+      expect(events).toEqual(['breakExecution:reject', 'close:connection', 'close:pool']);
+      expect(impl._inProgress).toBe(false);
+      expect(connection._impl).toBeUndefined();
+      expect(pool.close).toHaveBeenCalledWith(0);
+      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(0);
+      if (useRegistered) {
+        expect(lifecycleDrained).toBe(true);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reports ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE when driver mode is Thin against Oracle 11g', async () => {
@@ -501,6 +730,59 @@ describe('Oracle 11g connection test classification and lifecycle (MAX-737)', ()
     const authResult = await instanceDatabaseService.testRegisteredConnection(737, 'wrong');
     expect(authResult).toEqual({ success: false, message: '连接失败：用户名或密码错误' });
     expect(closeAuthPool).toHaveBeenCalledWith(0);
+  });
+
+  it.each([
+    { label: 'Service "ORA-01017"', serviceName: 'ORA-01017' },
+    { label: 'Service "NJS-138"', serviceName: 'NJS-138' },
+    { label: 'Service "ORA-24415"', serviceName: 'ORA-24415' },
+  ])('preserves real node-oracledb@6.10.0 NJS-518 primary error ($label) on both testConnection and testRegisteredConnection (MAX-737 review)', async ({ serviceName }) => {
+    const njs518 = realOracleErrors.getErr(
+      realOracleErrors.ERR_INVALID_SERVICE_NAME,
+      serviceName,
+      '203.0.113.15',
+      '1522',
+      'conn518==',
+    );
+    expect(njs518.code).toBe('NJS-518');
+
+    const closeDirectPool = vi.fn(async () => undefined);
+    mocks.oracleCreatePool.mockResolvedValueOnce({
+      getConnection: vi.fn().mockRejectedValue(njs518),
+      close: closeDirectPool,
+    });
+    const directResult = await instanceDatabaseService.testConnection({
+      ...oracleConfig,
+      database: serviceName,
+    });
+    expect(directResult).toEqual({ success: false, message: `连接失败：${njs518.message}` });
+    expect(directResult.message).not.toContain('用户名或密码错误');
+    expect(directResult.message).not.toContain('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE');
+    expect(directResult.message).not.toContain('请输入用户名');
+    expect(closeDirectPool).toHaveBeenCalledWith(0);
+
+    mocks.getPool.mockReturnValue({
+      execute: vi.fn().mockResolvedValue([[{
+        id: 739,
+        db_type: 'oracle',
+        host: '203.0.113.15',
+        port: 1522,
+        username: 'monquery',
+        database_name: serviceName,
+        lifecycle_state: 'available',
+      }], undefined]),
+    });
+    const closeRegisteredPool = vi.fn(async () => undefined);
+    mocks.oracleCreatePool.mockResolvedValueOnce({
+      getConnection: vi.fn().mockRejectedValue(new Error(njs518.message)),
+      close: closeRegisteredPool,
+    });
+    const registeredResult = await instanceDatabaseService.testRegisteredConnection(739, 'secret');
+    expect(registeredResult).toEqual({ success: false, message: `连接失败：${njs518.message}` });
+    expect(registeredResult?.message).not.toContain('用户名或密码错误');
+    expect(registeredResult?.message).not.toContain('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE');
+    expect(registeredResult?.message).not.toContain('请输入用户名');
+    expect(closeRegisteredPool).toHaveBeenCalledWith(0);
   });
 
   it.each([

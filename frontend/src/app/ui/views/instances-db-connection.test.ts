@@ -165,6 +165,35 @@ describe('database instance edit connection validation', () => {
     expect(page.listTestMessage).toBe('用户名或密码错误');
   });
 
+  it('preserves real node-oracledb@6.10.0 NJS-518 primary errors containing ORA-01017 or NJS-138 across both connection-test entries (MAX-737 review)', async () => {
+    const njs518WithOra01017 =
+      '连接失败：NJS-518: cannot connect to Oracle Database. Service "ORA-01017" is not registered with the listener at host 203.0.113.15 port 1522. (CONNECTION_ID=abc123==)';
+    const njs518WithNjs138 =
+      '连接失败：NJS-518: cannot connect to Oracle Database. Service "NJS-138" is not registered with the listener at host 203.0.113.15 port 1522. (CONNECTION_ID=def456==)';
+
+    expect(normalizeConnectionTestMessage(njs518WithOra01017)).toBe(njs518WithOra01017);
+    expect(normalizeConnectionTestMessage(njs518WithNjs138)).toBe(njs518WithNjs138);
+
+    const page = document.createElement('instances-page') as any;
+    for (const [serviceName, rawMessage] of [
+      ['ORA-01017', njs518WithOra01017],
+      ['NJS-138', njs518WithNjs138],
+    ] as const) {
+      page.formData = form({ database_name: serviceName });
+      authFetch.mockResolvedValueOnce(response({ success: false, message: rawMessage }));
+      await page._handleTestConnection();
+      expect(page.testStatus).toBe('error');
+      expect(page.testMessage).toBe(rawMessage);
+
+      page.testingInstance = { ...existingInstance, database_name: serviceName };
+      page.testPassword = 'secret';
+      authFetch.mockResolvedValueOnce(response({ success: false, message: rawMessage }));
+      await page._handleListTestConnection();
+      expect(page.listTestStatus).toBe('error');
+      expect(page.listTestMessage).toBe(rawMessage);
+    }
+  });
+
   it('does not send an edited instance test request when the password is empty', async () => {
     const page = document.createElement('instances-page') as any;
     page._editInstance(existingInstance);

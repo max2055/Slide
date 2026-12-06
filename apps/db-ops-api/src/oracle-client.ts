@@ -4,9 +4,47 @@ import oracledb from 'oracledb';
 // - DPI-1047 / DPI-1072: Instant Client missing, incompatible arch, or unsupported version
 // - NJS-045 / NJS-067: Thick mode native binary cannot be loaded / missing
 // - NJS-118: Thick mode cannot be enabled because a Thin mode connection was already created
-const ORACLE_CLIENT_LOAD_ERROR_PATTERN = /\b(?:DPI-1047|DPI-1072|NJS-045|NJS-067|NJS-118|ORACLE_THICK_MODE_UNAVAILABLE)\b/;
-const ORACLE_LEGACY_THIN_ERROR_PATTERN = /\b(?:NJS-138|ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE)\b/;
-const ORACLE_DRIVER_MODE_INVALID_PATTERN = /\bORACLE_DRIVER_MODE_INVALID\b/;
+const ORACLE_CLIENT_LOAD_CODES = new Set([
+  'DPI-1047',
+  'DPI-1072',
+  'NJS-045',
+  'NJS-067',
+  'NJS-118',
+  'ORACLE_THICK_MODE_UNAVAILABLE',
+]);
+
+const ORACLE_LEGACY_THIN_CODES = new Set([
+  'NJS-138',
+  'ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE',
+]);
+
+const ORACLE_DRIVER_MODE_INVALID_CODES = new Set([
+  'ORACLE_DRIVER_MODE_INVALID',
+]);
+
+const PRIMARY_ORACLE_CODE_VALUE_PATTERN =
+  /^(?:ORACLE_(?:LEGACY_SERVER_REQUIRES_THICK_MODE|THICK_MODE_UNAVAILABLE|DRIVER_MODE_INVALID)|NJS-\d{3}|DPI-\d{4}|ORA-\d{5})$/i;
+
+const LEADING_ORACLE_CODE_PATTERN =
+  /^(?:连接失败[：:]\s*)?(ORACLE_(?:LEGACY_SERVER_REQUIRES_THICK_MODE|THICK_MODE_UNAVAILABLE|DRIVER_MODE_INVALID)|NJS-\d{3}|DPI-\d{4}|ORA-\d{5})(?=$|[\s:：,.)\]])/i;
+
+function extractPrimaryOracleErrorCode(error: unknown): string | null {
+  if (error && typeof error === 'object') {
+    const record = error as { code?: unknown; errorNum?: unknown };
+    if (typeof record.code === 'string') {
+      const code = record.code.trim().toUpperCase();
+      if (PRIMARY_ORACLE_CODE_VALUE_PATTERN.test(code)) {
+        return code;
+      }
+    }
+    if (typeof record.errorNum === 'number' && Number.isInteger(record.errorNum) && record.errorNum > 0) {
+      return `ORA-${String(record.errorNum).padStart(5, '0')}`;
+    }
+  }
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  const match = message.trim().match(LEADING_ORACLE_CODE_PATTERN);
+  return match ? match[1].toUpperCase() : null;
+}
 
 /**
  * node-oracledb supports connection.callTimeout natively in Thin mode and in
@@ -115,24 +153,27 @@ export function getOracleClientStatus(env: NodeJS.ProcessEnv = process.env): Ora
 }
 
 export function isOracleClientError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return ORACLE_LEGACY_THIN_ERROR_PATTERN.test(message)
-    || ORACLE_CLIENT_LOAD_ERROR_PATTERN.test(message)
-    || ORACLE_DRIVER_MODE_INVALID_PATTERN.test(message);
+  const code = extractPrimaryOracleErrorCode(error);
+  if (!code) return false;
+  return ORACLE_LEGACY_THIN_CODES.has(code)
+    || ORACLE_CLIENT_LOAD_CODES.has(code)
+    || ORACLE_DRIVER_MODE_INVALID_CODES.has(code);
 }
 
 export function formatOracleConnectionError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (ORACLE_DRIVER_MODE_INVALID_PATTERN.test(message)) {
+  const code = extractPrimaryOracleErrorCode(error);
+  if (!code) return message;
+  if (ORACLE_DRIVER_MODE_INVALID_CODES.has(code)) {
     return message;
   }
-  if (message.includes('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE')) {
+  if (code === 'ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE') {
     return message;
   }
-  if (message.includes('NJS-138')) {
+  if (code === 'NJS-138') {
     return 'ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE: Oracle 11g requires Thick mode. Configure NODE_ORACLEDB_DRIVER_MODE=thick, install Oracle Instant Client 19c or compatible, and set NODE_ORACLEDB_CLIENT_LIB_DIR (or LD_LIBRARY_PATH/DYLD_LIBRARY_PATH).';
   }
-  if (ORACLE_CLIENT_LOAD_ERROR_PATTERN.test(message)) {
+  if (ORACLE_CLIENT_LOAD_CODES.has(code)) {
     if (message.startsWith('ORACLE_THICK_MODE_UNAVAILABLE: Oracle Instant Client is not available.')) {
       return message;
     }
