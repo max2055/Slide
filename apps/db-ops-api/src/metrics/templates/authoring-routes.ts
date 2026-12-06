@@ -66,7 +66,7 @@ export async function registerTemplateAuthoringRoutes(app: FastifyInstance, veri
           const id = (request.params as { templateId: string }).templateId;
           const detail = await service.detail(actor, id);
           const draft = await repository.getDraft(id);
-          const draftItems = await Promise.all((draft?.aggregate.items ?? []).map(ref => repository.getItemVersion(id, ref.item_id, ref.version)));
+          const draftItems = await repository.getItemVersions(id, draft?.aggregate.items ?? []);
           const policy = configuredRetention();
           const mode = readMetricRetentionConfig()?.mode;
           const trends = policy.trendMs ?? DEFAULT_TREND_RETENTION_MS;
@@ -75,29 +75,29 @@ export async function registerTemplateAuthoringRoutes(app: FastifyInstance, veri
             by_value_type: [...new Set([...Object.keys(policy.valueTypeMs ?? {}), ...Object.keys(policy.trendValueTypeMs ?? {})])]
               .map(type => ({ type, history_ms: policy.valueTypeMs?.[type] ?? policy.historyMs,
                 trends_ms: policy.trendValueTypeMs?.[type] ?? trends })) };
-          const applicable = new Set((detail.current?.items ?? draftItems.filter(Boolean)).map(item =>
+          const applicable = new Set((detail.current?.items ?? draftItems).map(item =>
             registry.get(parsePackageReleaseRef(item.collector_ref.package_release)).recommendations.interval_ms));
-          result = { ...detail, retention, default_interval_ms: applicable.size === 1 ? [...applicable][0] : null, items: draftItems.filter(Boolean), versions: await Promise.all(detail.versions.map(v => repository.getVersion(id, v.version))), draft, builtin: detail.template.created_by === null,
+          result = { ...detail, retention, default_interval_ms: applicable.size === 1 ? [...applicable][0] : null, items: draftItems,
+            versions: await repository.listVersionSnapshots(id), draft, builtin: detail.template.created_by === null,
             can_manage: hasPermission(new Set(actor.permissions), 'metric:manage') };
         } else {
           const templates = []; let cursor: string | undefined;
           do {
-            const page = await repository.listTemplates({ cursor, limit: 100 });
-            const entries = await Promise.all(page.items.map(async (entry) => {
-              const template = (await repository.getTemplate(entry.template_id))!;
+            const page = await repository.listTemplateRecords({ cursor, limit: 100 });
+            // Keep at most one connection checked out per library request.
+            for (const template of page.items) {
+              const id = template.template_id;
               const published = template.current_published_version === null ? null
-                : await repository.getVersion(entry.template_id, template.current_published_version);
-              const draft = published ? null : await repository.getDraft(entry.template_id);
+                : await repository.getVersion(id, template.current_published_version);
+              const draft = published ? null : await repository.getDraft(id);
               const aggregate = published?.aggregate ?? draft?.aggregate;
-              const items = published?.items ?? await Promise.all((aggregate?.items ?? []).map(ref =>
-                repository.getItemVersion(entry.template_id, ref.item_id, ref.version)));
-              const types = new Set(items.filter(Boolean).map(item =>
+              const items = published?.items ?? await repository.getItemVersions(id, draft?.aggregate.items ?? []);
+              const types = new Set(items.map(item =>
                 registry.get(parsePackageReleaseRef(item.collector_ref.package_release)).package.resource_type));
-              return { template, builtin: template.created_by === null, resource_types: [...types],
+              templates.push({ template, builtin: template.created_by === null, resource_types: [...types],
                 item_count: aggregate?.items.length ?? 0, trigger_count: aggregate?.triggers.length ?? 0,
-                discovery_count: aggregate?.discovery_rules?.length ?? 0 };
-            }));
-            templates.push(...entries);
+                discovery_count: aggregate?.discovery_rules?.length ?? 0 });
+            }
             cursor = page.next_cursor ?? undefined;
           } while (cursor);
           result = { templates, can_manage: hasPermission(new Set(actor.permissions), 'metric:manage') };
