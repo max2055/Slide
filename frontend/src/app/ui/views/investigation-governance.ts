@@ -40,7 +40,7 @@ const BUDGET_FIELDS: Array<{ key: BudgetKey; label: string; hint: string; min: n
   { key: 'maxAutomaticTokensPerDay', label: '自动每日 Token 上限', hint: '自动通道每日 Token 上限，不得超过全部每日上限。', min: 1, max: 1_000_000_000 },
   { key: 'maxTotalTokensPerDay', label: '全部每日 Token 上限', hint: '手动与自动合计的每日 Token 上限，且不得低于单次执行上限。', min: 1, max: 1_000_000_000 },
 ];
-const titles = { policies: '调查策略', budget: '有效预算', usage: '用量与成本' };
+const titles = { policies: '调查策略', budget: '有效预算', usage: 'Token 用量' };
 const stateLabels = { reserved: '未发送保留', sent: '已发送待用量', settled: '已结算', unknown: '结果未知保留', cancelled: '发送前取消' };
 type PolicyFacts = InvestigationPoliciesResponse;
 type PolicyBlocker = PolicyFacts['blockers'][number];

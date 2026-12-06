@@ -446,8 +446,8 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
     const legacyBudget = await (await read('budget')).json();
     expect(Value.Check(InvestigationGovernanceSchemas.InvestigationBudgetResponse, legacyBudget)).toBe(true);
     expect(legacyBudget).toMatchObject({ policy: currentConfig.policy, persistedPolicy: currentConfig.policy, admissionStatus: 'matching' });
-    expect('currency' in legacyBudget.persistedPolicy).toBe(false);
-    expect('maxCostMicrosPerDay' in legacyBudget.persistedPolicy).toBe(false);
+    expect(legacyBudget).not.toHaveProperty('persistedPolicy.currency');
+    expect(legacyBudget).not.toHaveProperty('persistedPolicy.maxCostMicrosPerDay');
   });
   it('returns durable five-state token facts across legacy currencies and single-request reconciliation, with no read-side writes', async () => {
     // Settle/release first to respect the REAL shared resource concurrency=2.

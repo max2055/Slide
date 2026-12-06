@@ -661,7 +661,7 @@ describe('durable investigation budget, real MySQL and formal migrations', () =>
       const settled = await service.settle(inflightId, { inputTokens: 100, cachedInputTokens: 40, outputTokens: 20 });
       expect(settled).toMatchObject({ id: inflightId, state: 'settled', chargedTokens: 120 });
       const [settledRaw] = await upgraded.query<RowDataPacket[]>('SELECT reserved_cost_micros, charged_cost_micros, cost_status FROM investigation_budget_ledger WHERE id = ?', [inflightId]);
-      expect(settledRaw[0]).toEqual({ reserved_cost_micros: '2000', charged_cost_micros: null, cost_status: 'not_applicable' });
+      expect(settledRaw[0]).toEqual({ reserved_cost_micros: '2000', charged_cost_micros: '2000', cost_status: 'reserved' });
 
       // Idempotent settle(unknownId, null) leaves historical unknown monetary fields untouched.
       await service.settle(unknownId, null);
@@ -669,7 +669,7 @@ describe('durable investigation budget, real MySQL and formal migrations', () =>
       expect(unknownAfter[0]).toEqual({ reserved_cost_micros: '2000', charged_cost_micros: '2000', cost_status: 'unknown' });
 
       // Mutating a retained Token/concurrency limit still throws BUDGET_POLICY_CONFLICT.
-      const mutated = new MysqlInvestigationBudgetLedger(() => upgraded, { ...upgradedPolicy, maxAutomaticTokensPerDay: 9_999 });
+      const mutated = new MysqlInvestigationBudgetLedger(() => upgraded, { ...upgradedPolicy, maxAutomaticTokensPerDay: 3_000 });
       await expect(mutated.reserve({ requestId: (await seedRequest(6, 'manual')).requestId, operationId: 'initial', domain: legacyDomain,
         mode: 'manual', profile: INVESTIGATION_PROFILES.ops, reserveTokens: 10 })).rejects.toMatchObject({ code: 'BUDGET_POLICY_CONFLICT' });
 

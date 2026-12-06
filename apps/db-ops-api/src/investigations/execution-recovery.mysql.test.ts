@@ -359,7 +359,7 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ id: 'local', choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify({
         analysisVersion: 1, summary: '离线持久化验证，未证明目标健康。', claims: [], hypotheses: [], unresolvedQuestions: ['真实模型语义未验收。'], recommendations: [],
-      }) }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 20 } }));
+      }) }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, prompt_tokens_details: { cached_tokens: 8 }, completion_tokens: 20 } }));
     });
     await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
     const actual = new OpenAIProvider({ apiKey: 'offline-unused', model: 'local-readonly',
@@ -408,6 +408,11 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       log.mockRestore();
     }
     expect((await rows('SELECT state FROM agent_runs WHERE id=?', [binding.runId]))[0].state).toBe('completed');
+    expect((await rows(`SELECT state, charged_tokens, charged_cost_micros, cost_status, usage_snapshot
+      FROM investigation_budget_ledger WHERE request_id=?`, [binding.requestId]))[0]).toMatchObject({
+      state: 'settled', charged_tokens: 40, charged_cost_micros: null, cost_status: 'not_applicable',
+      usage_snapshot: { inputTokens: 20, cachedInputTokens: 8, outputTokens: 20 },
+    });
     expect(sends).toBe(1);
     await expect(execute(executor)).rejects.toThrow('INVESTIGATION_FENCE_LOST');
     expect(await queue.claim('after-completion', 30, { types: ['investigation.execute'], exclude: false })).toBeNull();
@@ -1051,8 +1056,12 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     const committed = await cancelSnapshot(request);
     expect(committed.allocations[0]).toMatchObject({
       state: 'cancelled',
+      sent_at: null,
       charged_tokens: 0,
-      charged_cost_micros: 0,
+      charged_cost_micros: null,
+      cost_status: 'not_applicable',
+      usage_snapshot: null,
+      settlement_hash: null,
     });
     expect((await httpCancel(request)).statusCode).toBe(202);
     expect(await cancelSnapshot(request)).toEqual(committed);
@@ -1696,7 +1705,7 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
       Object.assign(policy, saved);
     }
   });
-  it('trusted manual request with receipt reuses original token/cost allocation and its request operation', async () => {
+  it('trusted manual request with receipt reuses original Token allocation and its request operation', async () => {
     const receipt = await tx((c) =>
       ledger().reserveExecutionInTransaction(c, {
         requestId: binding.requestId,

@@ -577,17 +577,17 @@ export function renderApp(state: AppViewState) {
                 icon="info"
                 title=${legacyUsage ? "旧版 LLM 用量页面已停用" : "旧版配置页面已停用"}
                 description=${legacyUsage
-                  ? "调查用量与成本已在设置中心提供，仅统计调查持久账本，不代表全部模型调用。"
+                  ? "调查 Token 用量已在设置中心提供，仅统计调查持久账本，不代表全部模型调用。"
                   : "当前平台使用设置中心管理各项配置，请从设置中心选择需要的设置。"}
               ></app-empty-state>
               <div class="empty-state-actions">
                 ${!legacyUsage || canViewUsage
                   ? html`<a class="btn" href=${`${basePath}${legacyUsage ? "/settings/ai/usage" : "/settings"}`}>
-                      ${legacyUsage ? "查看调查用量与成本" : "打开设置中心"}
+                      ${legacyUsage ? "查看调查 Token 用量" : "打开设置中心"}
                     </a>`
                   : html`<p class="muted" role="status">${legacyPermissions === null
                       ? "正在确认访问权限，请稍后再试。"
-                      : "当前账号无权访问调查用量与成本，请联系管理员。"}</p>`}
+                      : "当前账号无权访问调查 Token 用量，请联系管理员。"}</p>`}
               </div>
             </section>`
           : nothing}

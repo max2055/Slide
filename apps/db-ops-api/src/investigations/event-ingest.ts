@@ -84,7 +84,14 @@ export class MysqlOperationalEventIngest {
           [triggerKey, p.id, p.version, scopeHash, fingerprint, policyHash, sqlTime(now), sqlTime(now)]);
           const [aggregate] = await rows(connection, `SELECT *, DATE_FORMAT(window_started_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS window_time
             FROM investigation_trigger_keys WHERE trigger_key = ? FOR UPDATE`, [triggerKey]);
-          if (!(await this.triggerPolicyMatches(connection, aggregate, policyHash))) throw new EventIngestError('TRIGGER_POLICY_CONFLICT');
+          const frozenPolicyHash = aggregate.token_policy_hash ?? aggregate.policy_hash;
+          if (frozenPolicyHash !== policyHash) {
+            if (aggregate.token_policy_hash != null || !(await this.matchesLegacyTriggerPolicy(connection, aggregate)))
+              throw new EventIngestError('TRIGGER_POLICY_CONFLICT');
+            // Keep the verified binding even after a successor replaces the first
+            // request. The aggregate row is already locked in this transaction.
+            await connection.execute('UPDATE investigation_trigger_keys SET token_policy_hash = ? WHERE trigger_key = ?', [policyHash, triggerKey]);
+          }
           const exclusion = policyExclusion(event, this.binding);
           const reset = Date.parse(now) - Date.parse(aggregate.window_time) >= p.windowMs;
           const windowCount = (reset ? 0 : Number(aggregate.window_count)) + (exclusion ? 0 : 1);
@@ -181,8 +188,7 @@ export class MysqlOperationalEventIngest {
    * verify that exact hash from its durable ledger snapshot (or pre-upgrade
    * default when no legacy reservation exists) while rejecting any real policy
    * mutation. */
-  private async triggerPolicyMatches(connection: TransactionConnection, aggregate: RowDataPacket, policyHash: string): Promise<boolean> {
-    if (aggregate.policy_hash === policyHash) return true;
+  private async matchesLegacyTriggerPolicy(connection: TransactionConnection, aggregate: RowDataPacket): Promise<boolean> {
     const positiveInt = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0;
     const nonNegativeInt = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
     if (aggregate.first_request_id) {
@@ -206,6 +212,9 @@ export class MysqlOperationalEventIngest {
       }
     }
     const candidates = new Set<number>([1_000_000]);
+    // Old keys without an admission receipt only stored a hash. Operators
+    // with a customized pre-upgrade reserve can retain its original value for
+    // this verification. New admissions do not read it.
     const envReserve = Number(process.env.INVESTIGATION_RESERVED_COST_MICROS);
     if (positiveInt(envReserve)) candidates.add(envReserve);
     for (const reserveCostMicros of candidates) {

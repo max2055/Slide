@@ -52,13 +52,8 @@ export async function assertKnownPartial(c: TransactionConnection, investigation
     // a usage settlement. Accept only that exact, durably known zero-send path;
     // neither cancellation nor a missing usage snapshot alone proves it safe.
     const receipt = snapshot?.budgetReceipt, reservation = decode(allocation.reservation_snapshot);
-    const costValid = (allocation.cost_status === 'not_applicable' && allocation.charged_cost_micros === null)
-      || (allocation.cost_status === 'known' && allocation.charged_cost_micros != null && Number(allocation.charged_cost_micros) === 0);
-    const reservedCostValid = allocation.reserved_cost_micros == null
-      ? reservation?.reserveCostMicros === undefined
-      : Number(allocation.reserved_cost_micros) === reservation?.reserveCostMicros;
     if (allocation.state !== 'cancelled' || allocation.sent_at !== null
-      || !costValid || Number(allocation.charged_tokens) !== 0
+      || Number(allocation.charged_tokens) !== 0
       || allocation.charged_tokens == null
       || allocation.usage_snapshot !== null || allocation.settlement_hash !== null
       || !isDeepStrictEqual(execution.usage, { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 })
@@ -76,8 +71,7 @@ export async function assertKnownPartial(c: TransactionConnection, investigation
       || !reservation || reservation.requestId !== previous.requestId || reservation.operationId !== receipt.operationId
       || reservation.domain !== receipt.domain || reservation.mode !== receipt.mode
       || Number(allocation.reserved_tokens) !== execution.reservedTokens
-      || reservation.reserveTokens !== execution.reservedTokens
-      || !reservedCostValid) conflict();
+      || reservation.reserveTokens !== execution.reservedTokens) conflict();
   }
   const used = await rows(`SELECT id FROM investigation_requests WHERE investigation_id=?
     AND JSON_UNQUOTE(JSON_EXTRACT(request_snapshot,'$.continuationOf.requestId'))=? LIMIT 2 FOR UPDATE`,

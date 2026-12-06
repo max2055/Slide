@@ -180,8 +180,6 @@ function verifyExistingCommandHash(existing: RowDataPacket, input: BudgetReserva
       || !integer(rawPrices.input) || !integer(rawPrices.cachedInput) || !integer(rawPrices.output))
       throw new BudgetLedgerError('BUDGET_CONFLICT');
     prices = { input: rawPrices.input, cachedInput: rawPrices.cachedInput, output: rawPrices.output };
-    const maximum = (BigInt(input.reserveTokens) * BigInt(Math.max(prices.input, prices.cachedInput, prices.output)) + 999_999n) / 1_000_000n;
-    if (maximum > BigInt(stored.reserveCostMicros)) throw new BudgetLedgerError('BUDGET_CONFLICT');
   }
   const legacyCanonical = {
     requestId: input.requestId,
@@ -417,14 +415,14 @@ export class MysqlInvestigationBudgetLedger {
     return this.mutateInTransaction(connection, id, async (c, row) => {
       if (['settled', 'cancelled', 'unknown'].includes(row.state)) return;
       if (!['reserved', 'sent'].includes(row.state)) throw new BudgetLedgerError('BUDGET_TRANSITION_INVALID');
-      await c.execute("UPDATE investigation_budget_ledger SET state = 'unknown', charged_cost_micros = NULL, cost_status = 'not_applicable' WHERE id = ?", [id]);
+      await c.execute("UPDATE investigation_budget_ledger SET state = 'unknown' WHERE id = ?", [id]);
     });
   }
   private async cancelReserved(connection: TransactionConnection, row: RowDataPacket): Promise<void> {
     if (row.state === 'cancelled') return;
     if (row.state !== 'reserved') throw new BudgetLedgerError('BUDGET_TRANSITION_INVALID');
     await connection.execute(`UPDATE investigation_budget_ledger SET state = 'cancelled', charged_tokens = 0,
-      charged_cost_micros = NULL, cost_status = 'not_applicable', settled_at = UTC_TIMESTAMP(3) WHERE id = ?`, [row.id]);
+      settled_at = UTC_TIMESTAMP(3) WHERE id = ?`, [row.id]);
   }
   /** Trusted terminal receipt only. A per-provider-turn receipt must NOT release
    * an execution's concurrency slot or remaining allocation. */
@@ -439,12 +437,12 @@ export class MysqlInvestigationBudgetLedger {
       if (!['sent', 'unknown'].includes(row.state)) throw new BudgetLedgerError('BUDGET_TRANSITION_INVALID');
       if (value === null) {
         if (row.state === 'unknown') return;
-        await connection.execute("UPDATE investigation_budget_ledger SET state = 'unknown', charged_cost_micros = NULL, cost_status = 'not_applicable' WHERE id = ?", [id]);
+        await connection.execute("UPDATE investigation_budget_ledger SET state = 'unknown' WHERE id = ?", [id]);
         return;
       }
       const measured = measuredBudget(value);
       await connection.execute(`UPDATE investigation_budget_ledger SET state = 'settled', charged_tokens = ?,
-        charged_cost_micros = NULL, cost_status = 'not_applicable', usage_snapshot = ?, settlement_hash = ?, settled_at = UTC_TIMESTAMP(3) WHERE id = ?`,
+        usage_snapshot = ?, settlement_hash = ?, settled_at = UTC_TIMESTAMP(3) WHERE id = ?`,
       [measured.tokens, JSON.stringify(value), settlementHash, id]);
     });
   }

@@ -52,7 +52,7 @@ async function login(page: Page, permissions = fullPermissions, theme = 'light')
 const view = (page: Page) => page.locator('investigation-governance-page');
 async function read(page: Page, kind: string) {
   await page.goto(`${env.url}/settings/ai/${kind}`);
-  await expect(view(page).getByRole('heading', { name: { policies: '调查策略', budget: '有效预算', usage: '用量与成本' }[kind], exact: true })).toBeVisible();
+  await expect(view(page).getByRole('heading', { name: { policies: '调查策略', budget: '有效预算', usage: 'Token 用量' }[kind], exact: true })).toBeVisible();
 }
 async function snapshot() {
   const result: Record<string, unknown> = {};
@@ -188,7 +188,7 @@ for (const kind of ['policies', 'budget', 'usage']) {
     await login(page); await read(page, kind); await expect.poll(() => view(page).evaluate((e: any) => e.facts !== null)).toBe(true);
     await grant(kind === 'policies' ? basePermissions : [...basePermissions, 'ai:view']);
     const response = page.waitForResponse(r => r.url().includes(`/api/investigation-${kind}`) && r.status() === 403);
-    await view(page).getByRole('button', { name: `刷新${{ policies: '调查策略', budget: '有效预算', usage: '用量与成本' }[kind]}` }).click(); await response;
+    await view(page).getByRole('button', { name: `刷新${{ policies: '调查策略', budget: '有效预算', usage: 'Token 用量' }[kind]}` }).click(); await response;
     await expect(view(page).getByRole('alert')).toContainText('无权访问'); expect(await view(page).evaluate((e: any) => e.facts)).toBeNull();
     await grant(); await view(page).getByRole('button', { name: /^刷新/ }).click();
     await expect.poll(() => view(page).evaluate((e: any) => e.facts !== null)).toBe(true);
@@ -198,17 +198,17 @@ test('real storage unavailability HTTP503 removes old usage and retry recovers',
   await login(page); await read(page, 'usage'); await expect(view(page).getByRole('button', { name: '查看汇总口径' })).toBeVisible();
   env.governanceStorage(false);
   const failed = page.waitForResponse(r => r.url().includes('/api/investigation-usage') && r.status() === 503);
-  await view(page).getByRole('button', { name: '刷新用量与成本' }).click(); await failed;
+  await view(page).getByRole('button', { name: '刷新Token 用量' }).click(); await failed;
   await expect(view(page).getByRole('alert')).toContainText('暂不可用'); await expect(view(page).locator('[data-usage-group]')).toHaveCount(0);
   expect(await view(page).evaluate((e: any) => e.facts)).toBeNull(); env.governanceStorage(true);
-  await view(page).getByRole('button', { name: '刷新用量与成本' }).click(); await expect(view(page).locator('[data-usage-group]')).toHaveCount(6);
+  await view(page).getByRole('button', { name: '刷新Token 用量' }).click(); await expect(view(page).locator('[data-usage-group]')).toHaveCount(6);
 });
 test('SQL Session revocation sends real HTTP401 and erases displayed facts', async ({ page }) => {
   await login(page); await read(page, 'usage'); await expect(view(page).locator('[data-usage-group]')).toHaveCount(6);
   await page.evaluate(() => { (window as any).governanceOriginal = document.querySelector('settings-shell')?.shadowRoot?.querySelector('investigation-governance-page'); });
   await env.pool.query('UPDATE users SET session_version=session_version+1 WHERE id=103');
   const rejected = page.waitForResponse(r => r.url().includes('/api/investigation-usage') && r.status() === 401);
-  await view(page).getByRole('button', { name: '刷新用量与成本' }).click(); await rejected;
+  await view(page).getByRole('button', { name: '刷新Token 用量' }).click(); await rejected;
   await expect.poll(() => page.evaluate(() => (window as any).governanceOriginal.facts)).toBeNull();
   await expect(view(page).locator('[data-usage-group]')).toHaveCount(0);
 });
@@ -231,7 +231,7 @@ for (const boundary of ['revocation', 'http-rejection', 'refresh', 'selection', 
       try { await route.fulfill({ response }); } finally { delivered(); }
     });
     try {
-      const button = boundary === 'pagination' ? view(page).getByRole('combobox', { name: '每页分组' }) : view(page).getByRole('button', { name: '刷新用量与成本' });
+      const button = boundary === 'pagination' ? view(page).getByRole('combobox', { name: '每页分组' }) : view(page).getByRole('button', { name: '刷新Token 用量' });
       if (boundary === 'pagination') await button.selectOption('5'); else await button.click(); await fetched;
       if (boundary === 'revocation') {
         await grant(basePermissions);

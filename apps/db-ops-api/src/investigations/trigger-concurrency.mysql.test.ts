@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import mysql, { type Pool, type PoolOptions, type RowDataPacket } from 'mysql2/promise';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MigrationRunner, loadMigrations } from '../migrations/runner.js';
 import { ActorContextService, signAccessToken, type ActorContext } from '../auth/actor-context.js';
 import { InvestigationAuthorization, provisionInvestigationServiceIdentity } from './authorization.js';
@@ -358,24 +358,36 @@ try { const ledger = new MysqlInvestigationBudgetLedger(() => pool, config.quota
     expect(successor.disposition).toBe('accepted');
     expect(successor.previousInvestigationId).toBe(first.investigationId);
     expect(await count('investigations')).toBe(2);
+    expect(await port.ingest(event())).toMatchObject({ disposition: 'linked', investigationId: successor.investigationId });
+    expect(await count('workflow_jobs')).toBe(2);
+    expect((await all('investigation_trigger_keys'))[0]).toMatchObject({ policy_hash: legacyHash, token_policy_hash: expect.any(String) });
+    await expect(ingest({ reserveTokens: 90 }).ingest(event())).rejects.toMatchObject({ code: 'TRIGGER_POLICY_CONFLICT' });
+  });
 
-    // 5. Pre-upgrade below-threshold key (first_request_id IS NULL, legacy default reserveCostMicros = 1_000_000)
-    //    reaches threshold after upgrade, accepts a post-upgrade request, and continues linking without conflict.
-    const lowBinding = binding({ version: 2 });
-    const lowPort = ingest({ version: 2 });
-    expect((await lowPort.ingest(event({ severity: 'error' }))).suppressionReason).toBe('BELOW_THRESHOLD');
-    expect((await lowPort.ingest(event({ severity: 'error' }))).suppressionReason).toBe('BELOW_THRESHOLD');
-    await pool.execute(
-      'UPDATE investigation_trigger_keys SET policy_hash = ? WHERE policy_version = 2',
-      [legacyTriggerPolicyHash(lowBinding, { reserveCostMicros: 1_000_000 })],
-    );
-    const admitted = await lowPort.ingest(event({ severity: 'error' }));
-    expect(admitted.disposition).toBe('accepted');
-    const linkedAfterUpgrade = await lowPort.ingest(event({ severity: 'error' }));
-    expect(linkedAfterUpgrade.disposition).toBe('linked');
-    expect(linkedAfterUpgrade.investigationId).toBe(admitted.investigationId);
-    await expect(ingest({ version: 2, reserveTokens: 90 }).ingest(event({ severity: 'error' })))
-      .rejects.toMatchObject({ code: 'TRIGGER_POLICY_CONFLICT' });
+  it.each([1_000_000, 847_000])('upgrades a legacy below-threshold key without an admission receipt (old reserve %i)', async reserveCostMicros => {
+    const port = ingest();
+    expect((await port.ingest(event({ severity: 'error' }))).suppressionReason).toBe('BELOW_THRESHOLD');
+    expect((await port.ingest(event({ severity: 'error' }))).suppressionReason).toBe('BELOW_THRESHOLD');
+    const legacyHash = legacyTriggerPolicyHash(binding(), { reserveCostMicros });
+    await pool.execute('UPDATE investigation_trigger_keys SET policy_hash = ?', [legacyHash]);
+    expect((await all('investigation_trigger_keys'))[0]).toMatchObject({ first_request_id: null, token_policy_hash: null });
+    const third = event({ severity: 'error' });
+    vi.stubEnv('INVESTIGATION_RESERVED_COST_MICROS', undefined);
+    try {
+      if (reserveCostMicros !== 1_000_000) {
+        await expect(port.ingest(third)).rejects.toMatchObject({ code: 'TRIGGER_POLICY_CONFLICT' });
+        expect(await count('operational_events')).toBe(2);
+        vi.stubEnv('INVESTIGATION_RESERVED_COST_MICROS', String(reserveCostMicros));
+      }
+      const admitted = await port.ingest(third);
+      expect(admitted.disposition).toBe('accepted');
+      expect((await all('investigation_trigger_keys'))[0]).toMatchObject({ policy_hash: legacyHash, token_policy_hash: expect.any(String) });
+      vi.stubEnv('INVESTIGATION_RESERVED_COST_MICROS', undefined);
+      expect(await ingest().ingest(event({ severity: 'error' }))).toMatchObject({ disposition: 'linked', investigationId: admitted.investigationId });
+      await expect(ingest({ reserveTokens: 90 }).ingest(event({ severity: 'error' })))
+        .rejects.toMatchObject({ code: 'TRIGGER_POLICY_CONFLICT' });
+      expect(await count('workflow_jobs')).toBe(1);
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('formal fresh/repeat/pre116 upgrade and retained application rollback preserve events and unknown receipts', async () => {
