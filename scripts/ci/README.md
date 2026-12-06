@@ -101,6 +101,13 @@ schedule. Both runs require the same coverage, database versions, release
 checksum, rollback drill and final gate. Measure runner queue with job
 `created_at` to `started_at` and keep dependency wait separate.
 
+On main, nightly and manual latency runs, the full API matrix starts alongside
+planning because those events always require it. PRs still select API coverage
+from their changed paths. The release gate checks the selected API matrix and
+the result of planning. When using the older fixture or API scheduling
+comparisons above, set `latency_baseline=true` in both runs to hold the newer
+shard counts and scheduling constant.
+
 ## Failure propagation
 
 `release-artifact` runs when planning succeeds and selects packaging. It

@@ -40,6 +40,7 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
   let templatePin: TemplatePin;
   const bindingPath = 'template-bindings/instance/1';
   const configurationPath = 'config/resources/instance/1';
+  const settingsPath = '/settings/monitoring/metrics';
   const savedBindingPath = 'template-bindings/instance/2';
   const savedConfigurationPath = 'config/resources/instance/2';
   const targetRows = [{ Variable_name: 'Uptime', Value: '1000' }, { Variable_name: 'Queries', Value: '9007199254740993' }];
@@ -109,8 +110,23 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
       pool: () => pool, registry, access, reload: async actor => actor,
     }));
     base = await app.listen({ host: '127.0.0.1', port: 0 });
-    vite = await createServer({ configFile: false, root: fileURLToPath(new URL('../../../../../frontend', import.meta.url)),
-      server: { host: '127.0.0.1', port: 0, proxy: { '/api': base } }, logLevel: 'error' });
+    vite = await createServer({
+      configFile: false, root: fileURLToPath(new URL('../../../../../frontend', import.meta.url)),
+      server: { host: '127.0.0.1', port: 0, proxy: { '/api': base }, watch: null, hmr: false }, logLevel: 'error',
+      plugins: [{
+        name: 'metric-settings-fixture',
+        configureServer(server) {
+          server.middlewares.use((request, _response, next) => {
+            // The settings shell uses the product URL. Keep serving this
+            // fixture and its test permissions when the browser reloads it.
+            if (request.method === 'GET' && request.url?.split('?', 1)[0] === settingsPath) {
+              request.url = '/e2e/fixtures/metrics-config.html?mode=settings';
+            }
+            next();
+          });
+        },
+      }],
+    });
     await vite.listen(); const address = vite.httpServer!.address() as { port: number }; web = `http://127.0.0.1:${address.port}`;
     browser = await chromium.launch({ headless: true });
   }, 120000);
@@ -345,7 +361,7 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
 
     const settings = await browser.newPage();
     try {
-      await settings.goto(`${web}/e2e/fixtures/metrics-config.html?mode=settings`);
+      await settings.goto(`${web}${settingsPath}?view=packages`);
       await browserExpect(settings.locator('metric-settings')).toBeVisible();
       await browserExpect(settings.locator('template-library')).toHaveCount(1);
       await browserExpect(settings.locator('template-governance')).toHaveCount(0);

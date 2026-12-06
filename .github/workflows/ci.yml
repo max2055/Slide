@@ -53,6 +53,7 @@ jobs:
       code: ${{ steps.select.outputs.code }}
       prioritizeApi: ${{ steps.select.outputs.prioritizeApi }}
       latencyFast: ${{ steps.select.outputs.latencyFast }}
+      apiEarly: ${{ steps.select.outputs.apiEarly }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -351,7 +352,20 @@ jobs:
           BROWSER_LEG: ${{ matrix.shard }}
           SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
           SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
-        run: bash scripts/qualification/run-browser-shards.sh audit "$BROWSER_LEG"
+        run: |
+          if [[ "$SLIDE_CI_LATENCY_FAST" != 1 || "$BROWSER_LEG" != 1 ]]; then
+            bash scripts/qualification/run-browser-shards.sh audit "$BROWSER_LEG"
+            exit
+          fi
+          bash scripts/qualification/run-browser-shards.sh audit "$BROWSER_LEG" &
+          audit=$!
+          pnpm --filter slide-frontend exec playwright test streaming-render.spec.ts \
+            --config playwright.streaming.config.ts --grep 'real phases' &
+          streaming=$!
+          result=0
+          wait "$audit" || result=1
+          wait "$streaming" || result=1
+          exit "$result"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -360,7 +374,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Streaming reading and phase regression
-        if: matrix.shard == 1
+        if: matrix.shard == 1 && needs.plan.outputs.latencyFast != 'true'
         run: pnpm --filter slide-frontend exec playwright test streaming-render.spec.ts --config playwright.streaming.config.ts --grep 'real phases'
 
   browser-qualification:
@@ -780,13 +794,14 @@ jobs:
       - name: Remove the disposable Workspace MySQL service
         if: always() && inputs.baseline != true && inputs.fixture_baseline != true
         run: |
-          container_id="$(docker ps -aq --filter "name=^/${WORKSPACE_MYSQL_CONTAINER}$")"
-          if [[ -n "$container_id" ]]; then
-            result=0
+          result=0
+          for name in "$WORKSPACE_MYSQL_CONTAINER" "${WORKSPACE_MYSQL_CONTAINER}-2"; do
+            container_id="$(docker ps -aq --filter "name=^/$name$")"
+            if [[ -z "$container_id" ]]; then continue; fi
             docker container stop --time 5 "$container_id" || result=1
             docker container rm --volumes "$container_id" || result=1
-            exit "$result"
-          fi
+          done
+          exit "$result"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -887,13 +902,13 @@ jobs:
   investigation-api-qualification:
     runs-on: ubuntu-24.04
     needs: plan
-    if: needs.plan.outputs.api == 'true'
+    if: needs.plan.outputs.api == 'true' && needs.plan.outputs.apiEarly != 'true'
     timeout-minutes: 40
-    strategy:
+    strategy: &api-qualification-strategy
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(inputs.baseline == true && '[1,2,3,4,5,6,7,8,"exec"]' || needs.plan.outputs.latencyFast == 'true' && '[1,2,3,4,5,6,7,8,9,10]' || '[1,2,3,4,5,6]') }}
-    steps:
+        shard: ${{ fromJSON(inputs.baseline == true && '[1,2,3,4,5,6,7,8,"exec"]' || (inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true) && '[1,2,3,4,5,6,7,8,9,10]' || '[1,2,3,4,5,6]') }}
+    steps: &api-qualification-steps
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
@@ -906,7 +921,7 @@ jobs:
         if: inputs.baseline == true
         run: pnpm install --frozen-lockfile
       - name: Install dependencies and prefetch the shared MySQL image
-        if: inputs.baseline != true && needs.plan.outputs.prioritizeApi != 'true'
+        if: inputs.baseline != true && inputs.api_schedule_baseline == true
         run: bash scripts/qualification/install-ci-mysql-dependencies.sh
       - name: Install browser for API suites with Chromium coverage
         if: inputs.baseline == true
@@ -920,11 +935,11 @@ jobs:
         if: inputs.baseline != true
         env:
           API_LEG: ${{ matrix.shard }}
-          API_LEG_COUNT: ${{ needs.plan.outputs.latencyFast == 'true' && '10' || '6' }}
+          API_LEG_COUNT: ${{ strategy.job-total }}
           SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
-          SLIDE_CI_API_SCHEDULE_FAST: ${{ needs.plan.outputs.prioritizeApi == 'true' && '1' || '' }}
-          SLIDE_CI_API_BUDGET_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
-          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
+          SLIDE_CI_API_SCHEDULE_FAST: ${{ inputs.api_schedule_baseline != true && '1' || '' }}
+          SLIDE_CI_API_BUDGET_FAST: ${{ strategy.job-total == 10 && '1' || '' }}
+          SLIDE_CI_LATENCY_FAST: ${{ strategy.job-total == 10 && '1' || '' }}
           T12_API_WORKERS_PER_LEG: '3'
           T12_OUTPUT_DIR: ${{ github.workspace }}/.qualification/t12/api-shard-${{ matrix.shard }}
         run: node scripts/qualification/run-api-matrix.mjs "$API_LEG" "$API_LEG_COUNT"
@@ -936,6 +951,15 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
+
+  # Main, nightly and manual runs already require the full API candidate.
+  # Release still requires successful planning, source checks and all tests.
+  investigation-api-early:
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' && inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true
+    timeout-minutes: 40
+    strategy: *api-qualification-strategy
+    steps: *api-qualification-steps
 
   investigation-rollout-qualification:
     runs-on: ubuntu-latest
@@ -994,7 +1018,7 @@ jobs:
   release-artifact:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-rollout-qualification, rootless-sandbox-qualification]
+    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification]
     if: always() && needs.plan.result == 'success' && needs.plan.outputs.artifact == 'true'
     steps:
       - uses: actions/checkout@v4
@@ -1052,7 +1076,7 @@ jobs:
   ci-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
+    needs: [plan, security, backend, frontend, agent-core, sandbox-controller, browser, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-edge-qualification, investigation-workspace-qualification, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
     if: always()
     steps:
       - uses: actions/checkout@v4

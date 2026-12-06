@@ -161,6 +161,16 @@ test('API priority keeps exactly one browser qualification required for each ful
   assert.throws(() => requiredJobs({ ...frontend, prioritizeApi: false, latencyFast: true }), /Invalid CI latency schedule/);
 });
 
+test('first-wave API execution is required instead of the planned matrix for full latency runs', () => {
+  const plan = { ...planChecks('push'), prioritizeApi: true, latencyFast: true, apiEarly: true };
+  const needs = results(plan);
+  assert.equal(needs['investigation-api-early'].result, 'success');
+  assert.equal(needs['investigation-api-qualification'].result, 'skipped');
+  assert.doesNotThrow(() => validateResults(plan, needs));
+  assert.throws(() => validateResults(plan, { ...needs, 'investigation-api-early': { result: 'failure' } }), /investigation-api-early/);
+  assert.throws(() => requiredJobs({ ...plan, latencyFast: false }), /Invalid first-wave/);
+});
+
 test('the gate rejects a skipped recovery qualification the selector requires', () => {
   for (const path of ['apps/db-ops-api/src/workflows/outbox-service.ts', 'apps/db-ops-api/src/workflows/report-occurrence-store.ts',
     'apps/db-ops-api/src/new-module/code.ts']) {

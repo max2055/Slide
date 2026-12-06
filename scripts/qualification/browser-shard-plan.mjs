@@ -5,7 +5,12 @@ import { join } from 'node:path';
 const timings = JSON.parse(readFileSync(new URL('./browser-shard-timings.json', import.meta.url), 'utf8'));
 const latencyOptimized = process.env.SLIDE_CI_LATENCY_FAST === '1';
 // These Audit files only use test-local browser and output state.
-const independentAuditFiles = new Set(['resource-diagnosis.spec.ts', 'resource-metrics.spec.ts']);
+const independentAuditFiles = new Set([
+  'max157-ui.spec.ts',
+  'resource-diagnosis.spec.ts',
+  'resource-metrics.spec.ts',
+  'resource-search.spec.ts',
+]);
 const workspaceFile = 'investigation-workspace.spec.ts';
 // Each pagination case creates its own Session/Investigation. Keep the
 // remaining cases together on their original shared beforeAll fixture.
@@ -109,7 +114,7 @@ if (mode === 'plan') {
   });
   ranked.sort((a, b) => b.seconds - a.seconds || a.selectors[0].localeCompare(b.selectors[0], 'en'));
   const shards = Array.from({ length: Number(count) }, () => ({ seconds: 0, selectors: [], ids: [] }));
-  // Tests with shared file hooks stay together. Every collected test goes
+  // Tests that share fixture state stay together. Every collected test goes
   // into one shard, including new tests that have no historical timing.
   for (const { selectors, ids, seconds } of ranked) {
     const shard = shards.reduce((lightest, current) => current.seconds < lightest.seconds ? current : lightest);

@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const planner = fileURLToPath(new URL('../qualification/browser-shard-plan.mjs', import.meta.url));
+const wrapper = fileURLToPath(new URL('../qualification/run-browser-shards.sh', import.meta.url));
 const spec = (file, title) => ({ file, title, id: `${file}:${title}`, tests: [{ projectName: 'chromium' }] });
 const fileSuite = (file, ...titles) => ({ title: file, specs: titles.map(title => spec(file, title)) });
 const testId = ({ id }) => JSON.stringify(['chromium', id]);
@@ -65,4 +66,15 @@ test('optimized Workspace keeps shared fixture cases together and isolates only 
   const [first, second, history, versions] = workspace.specs.map(item => shards.find(shard => shard.ids.includes(testId(item))));
   assert.equal(first, second);
   assert.equal(new Set([first, history, versions]).size, 3);
+});
+
+test('optimized Workspace rejects missing or shared MySQL ports before launching tests', () => {
+  for (const secondPort of ['', '3306']) {
+    const result = spawnSync('bash', [wrapper, 'workspace', '2'], {
+      encoding: 'utf8',
+      env: { ...process.env, SLIDE_CI_LATENCY_FAST: '1', T06_TEST_MYSQL_PORT: '3306', WORKSPACE_SECOND_MYSQL_PORT: secondPort },
+    });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /two distinct MySQL ports/);
+  }
 });

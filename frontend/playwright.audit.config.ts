@@ -10,7 +10,7 @@ testMatch: ['gateway-url-confirmation.spec.ts', 'shell-navigation.spec.ts', 'llm
   timeout: 30_000,
   workers: 2,
   use: { baseURL: `http://127.0.0.1:${port}`, trace: 'retain-on-failure' },
-  webServer: {
+  webServer: process.env.AUDIT_VITE_EXTERNAL === '1' ? undefined : {
     command: `node node_modules/vite/bin/vite.js --host 127.0.0.1 --port ${port} --strictPort`,
     url: `http://127.0.0.1:${port}`,
     reuseExistingServer: false,
