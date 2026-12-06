@@ -12,9 +12,11 @@ import { networkDeviceDatabaseService } from '../network-devices/network-device-
 import { alertDatabaseService } from '../alert-database-service.js';
 import { publicInstanceDto, publicNetworkDeviceDto, publicServerDto } from '../security/public-dto.js';
 import { observationService } from './observation-service.js';
+import { readPostgresqlHealth, type PostgresqlHealthEvidence } from './postgresql-health.js';
 
 export interface ResourceDiagnosticDependencies {
   semantic?(ref: ResourceRef, actor: ActorContext): Promise<unknown>;
+  postgresqlHealth?(ref: ResourceRef, now: Date): Promise<PostgresqlHealthEvidence>;
   list(actor: ActorContext): Promise<ResourceDetail[]>;
   detail(ref: ResourceRef, actor: ActorContext): Promise<ResourceDetail | null>;
   observations(ref: ResourceRef, actor: ActorContext, options?: { metricIds?: string[]; limit?: number; now?: Date }): Promise<Observation[]>;
@@ -289,14 +291,20 @@ export class ResourceDiagnosticService {
   private async buildOverviewItem(resource: ResourceDetail, actor: ActorContext, now: Date): Promise<ResourceOverviewItem> {
     const gaps: string[] = [];
     const mysql = resource.resource.type === 'instance' && resource.attributes.dbType === 'mysql';
+    const postgresql = resource.resource.type === 'instance' && resource.attributes.dbType === 'postgresql';
     const alertReadable = hasPermission(new Set(actor.permissions), 'alert:view');
     const readObservations = (metricIds?: string[]) => this.dependencies.observations(resource.resource, actor,
       metricIds ? { limit: metricIds.length, metricIds, now } : { limit: 32 })
         .then((value) => ({ value, error: false }))
         .catch(() => ({ value: [] as Observation[], error: true }));
-    const [compatibility, mysqlHealth, alertResult, relationResult] = await Promise.all([
+    const [compatibility, mysqlHealth, postgresqlHealth, alertResult, relationResult] = await Promise.all([
       readObservations(),
       mysql ? readObservations(MYSQL_HEALTH_METRICS) : null,
+      postgresql && this.dependencies.postgresqlHealth
+        ? this.dependencies.postgresqlHealth(resource.resource, now)
+            .then(evidence => ({ ...evidence, error: false }))
+            .catch(() => ({ value: [] as Observation[], gaps: [] as string[], error: true }))
+        : null,
       alertReadable
         ? this.dependencies.alerts(resource.resource, actor, MAX_ALERTS)
             .then((value) => ({ value, error: false }))
@@ -307,9 +315,11 @@ export class ResourceDiagnosticService {
         .catch(() => ({ value: [] as ResourceRelation[], error: true })),
     ]);
 
-    const observationResult = mysqlHealth ?? compatibility;
+    const engineHealth = mysqlHealth ?? postgresqlHealth;
+    const observationResult = engineHealth ?? compatibility;
+    if (postgresqlHealth) gaps.push(...postgresqlHealth.gaps);
     if (observationResult.error) gaps.push('OBSERVATIONS_UNAVAILABLE');
-    if (mysqlHealth && compatibility.error) gaps.push('COMPATIBILITY_OBSERVATIONS_UNAVAILABLE');
+    if (engineHealth && compatibility.error) gaps.push('COMPATIBILITY_OBSERVATIONS_UNAVAILABLE');
     if (!alertReadable) gaps.push('ALERTS_FORBIDDEN');
     else if (alertResult.error) gaps.push('ALERTS_UNAVAILABLE');
     if (relationResult.error) gaps.push('RELATIONS_UNAVAILABLE');
@@ -318,16 +328,18 @@ export class ResourceDiagnosticService {
       ? observationResult.value.filter(entry => MYSQL_HEALTH_METRICS.includes(entry.metricId))
       : observationResult.value;
     // The oldest required sample governs how long a healthy conclusion remains current.
-    const { observation: observed, expired } = datedObservation(indicators, now.getTime(), mysql ? 'oldest' : 'latest');
+    const { observation: observed, expired } = datedObservation(indicators, now.getTime(), engineHealth ? 'oldest' : 'latest');
     let observedAt = observed?.observedAt?.toISOString() ?? null;
     const formalStale = mysql && indicators.some(entry => entry.reason === 'stale_observation');
+    const postgresqlExpired = postgresqlHealth && indicators.some(entry => entry.validUntil && entry.validUntil <= now);
     let freshness: ResourceFreshness = !observed
       ? 'missing'
-      : !expired && !formalStale && now.getTime() - observed.observedAt!.getTime() <= OBSERVATION_FRESHNESS_MS
+      : !expired && !formalStale && !postgresqlExpired
+          && (postgresqlHealth || now.getTime() - observed.observedAt!.getTime() <= OBSERVATION_FRESHNESS_MS)
         ? 'fresh'
         : 'stale';
     let semanticSupplemented = false;
-    if (freshness === 'missing' && !observationResult.error && this.dependencies.semantic) {
+    if (!postgresqlHealth && freshness === 'missing' && !observationResult.error && this.dependencies.semantic) {
       const semantic = await this.dependencies.semantic(resource.resource, actor).catch(() => null) as {
         metrics?: Array<{ series?: Array<{ buckets?: Array<{ observed_at?: string | null; freshness?: string; value?: unknown }> }> }>;
       } | null;
@@ -345,7 +357,10 @@ export class ResourceDiagnosticService {
       }
     }
     if (freshness === 'missing') gaps.push('OBSERVATIONS_EMPTY');
-    else if (freshness === 'stale') gaps.push(expired ? 'OBSERVATIONS_EXPIRED' : 'OBSERVATIONS_STALE');
+    else if (freshness === 'stale') gaps.push(expired || postgresqlExpired ? 'OBSERVATIONS_EXPIRED' : 'OBSERVATIONS_STALE');
+    if (postgresqlHealth && observed && indicators.some(entry => entry.reason === 'missing_observation')) {
+      gaps.push('OBSERVATIONS_INCOMPLETE');
+    }
     const futureObservation = indicators.some((entry) => {
       const observedAtMs = finiteDateMs(entry.observedAt);
       return observedAtMs !== null && observedAtMs > now.getTime();
@@ -360,7 +375,8 @@ export class ResourceDiagnosticService {
         ? 'unknown' as const
         : indicators.some((entry) => entry.quality === 'invalid' || entry.quality === 'degraded')
           ? 'degraded' as const
-          : !completeMysqlHealth || indicators.some((entry) => entry.quality === 'unknown' || entry.value === null)
+          : !completeMysqlHealth || postgresqlHealth?.gaps.includes('CORE_METRICS_NOT_COVERED')
+              || indicators.some((entry) => entry.quality === 'unknown' || entry.value === null)
             ? 'partial' as const
             : 'good' as const;
     const activeAlerts = [...new Map([...alertResult.value].reverse().filter(activeAlert).map((alert, index) => [String(alert.id ?? `${resource.resource.type}:${resource.resource.id}:unknown:${index}`), alert])).values()];
@@ -398,6 +414,7 @@ export class ResourceDiagnosticService {
       status = 'warning';
     } else if (
       !observationResult.error
+      && !postgresqlHealth?.gaps.length
       && alertReadable
       && !alertResult.error
       && alertResult.value.length < MAX_ALERTS
@@ -421,7 +438,7 @@ export class ResourceDiagnosticService {
       label: resource.label,
       status,
       attributes: resource.attributes,
-      observations: [...(mysqlHealth?.value ?? []), ...compatibility.value].slice(0, 32),
+      observations: [...(engineHealth?.value ?? []), ...compatibility.value].slice(0, 32),
       alertIds: activeAlerts.map((alert, index) => String(alert.id ?? `${resource.resource.type}:${resource.resource.id}:unknown:${index}`)),
       alertSeverity,
       alertsTruncated: alertResult.value.length >= MAX_ALERTS,
@@ -868,6 +885,11 @@ async function defaultAlerts(ref: ResourceRef, actor: ActorContext, limit = MAX_
 
 export const resourceDiagnosticService = new ResourceDiagnosticService({
   semantic: (ref, actor) => metricConsumerService.query(actor, { resource: ref, view: 'core' }),
+  postgresqlHealth: (ref, now) => {
+    const pool = dbConnection.getPool();
+    if (!pool) return Promise.reject(new Error('METRIC_STORE_UNAVAILABLE'));
+    return readPostgresqlHealth(pool, ref, now);
+  },
   list: defaultList,
   detail: async (ref, actor) => {
     const detail = await resourceService.detail(actor, ref);
