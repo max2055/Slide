@@ -593,16 +593,16 @@ describe.skipIf(!port)('R9 fault-linked recovery verification real MySQL/JWT/HTT
     {
       const c = await setupCase();
       const [sampleEv] = await f.rows('SELECT expires_at FROM investigation_evidence WHERE investigation_id=? LIMIT 1', [c.s.inv.id]);
-      for (let i = 0; i < 210; i++) {
+      const dummyEvidence = Array.from({ length: 210 }, (_, i) => {
         const dummyId = `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`;
-        await f.rows(
-          `INSERT INTO investigation_evidence (id, investigation_id, request_id, run_id, source_key, payload_hash, content_hash, metadata_json, raw_json, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [dummyId, c.s.inv.id, c.s.binding.requestId, c.s.binding.runId, Buffer.from(`dummy:${i}`),
-            `h${i}`, `c${i}`, JSON.stringify({ source: `tool:dummy-${i}`, toolName: 'query_metrics', summary: 'ok', resources: [{ type: 'instance', id: 101 }, { type: 'instance', id: 102 }] }),
-            JSON.stringify({ metric: 'cpu', value: i }), sampleEv.expires_at],
-        );
-      }
+        return [dummyId, c.s.inv.id, c.s.binding.requestId, c.s.binding.runId, Buffer.from(`dummy:${i}`),
+          `h${i}`, `c${i}`, JSON.stringify({ source: `tool:dummy-${i}`, toolName: 'query_metrics', summary: 'ok', resources: [{ type: 'instance', id: 101 }, { type: 'instance', id: 102 }] }),
+          JSON.stringify({ metric: 'cpu', value: i }), sampleEv.expires_at];
+      });
+      await f.rows(
+        `INSERT INTO investigation_evidence (id, investigation_id, request_id, run_id, source_key, payload_hash, content_hash, metadata_json, raw_json, expires_at)
+         VALUES ?`, [dummyEvidence],
+      );
       const lateFailId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
       await f.rows(
         `INSERT INTO investigation_evidence (id, investigation_id, request_id, run_id, source_key, payload_hash, content_hash, metadata_json, raw_json, expires_at)
@@ -686,6 +686,58 @@ describe.skipIf(!port)('R9 fault-linked recovery verification real MySQL/JWT/HTT
       expect(cheatExpiredFault.statusCode).toBe(400);
     }
   });
+  it.each(['none', 'metadata', 'target', 'collection', 'raw before purge'] as const)(
+    '#1122: an expired legacy endpoint needs exact provenance from %s before restored closure', async provenance => {
+      const c = await setupCase();
+      const from = new Date(Date.now() - 10_000).toISOString();
+      const to = new Date(Date.now() - 1000).toISOString();
+      const trimmedEndpoint = 'https://service.invalid/status/export';
+      const exactEndpoint = `${trimmedEndpoint}/`;
+      const receipt = { instanceId: 101, operation: 'export archive', observedFrom: from, observedTo: to };
+      const failed = await c.capture('archive_export', {
+        ...receipt, endpoint: exactEndpoint, outcome: 'failed',
+      });
+      await c.bindFacts([{ statement: '原导出检查失败', evidenceIds: [failed] }]);
+      await f.rows(`UPDATE investigation_evidence
+        SET metadata_json=JSON_REMOVE(JSON_SET(metadata_json, '$.faultIdentity.endpoint', ?), '$.faultIdentity.endpointExact'),
+            expires_at=DATE_SUB(NOW(3), INTERVAL 1 DAY)
+        WHERE id=?`, [trimmedEndpoint, failed]);
+      if (provenance === 'metadata' || provenance === 'target') {
+        const field = provenance === 'metadata' ? '$.endpoint' : '$.faultIdentity.targetKey';
+        await f.rows('UPDATE investigation_evidence SET metadata_json=JSON_SET(metadata_json, ?, ?) WHERE id=?',
+          [field, exactEndpoint, failed]);
+      }
+      if (provenance === 'collection') {
+        const sibling = await c.capture('archive_export', { ...receipt, endpoint: exactEndpoint, outcome: 'failed' });
+        await f.rows("UPDATE investigation_evidence SET metadata_json=JSON_SET(metadata_json, '$.collectionId', ?) WHERE id IN (?,?)",
+          [randomUUID(), failed, sibling]);
+      }
+      if (provenance === 'raw before purge') await f.evidence.get(f.owner, c.s.inv.id, failed, true);
+      else await f.rows('UPDATE investigation_evidence SET raw_json=NULL, expired_at=NOW(3) WHERE id=?', [failed]);
+
+      const close = (evidenceId: string) => c.post({
+        ...c.s.base, kind: 'close', lifecycle: 'closed', problemStatus: 'resolved',
+        verification: { method: '复做原导出检查', from, to, evidenceIds: [evidenceId] },
+      });
+      const differentPath = await c.capture('archive_export', { ...receipt, endpoint: trimmedEndpoint, outcome: 'succeeded' });
+      const mismatched = await close(differentPath);
+      expect(mismatched.statusCode, mismatched.body).toBe(400);
+      expect(mismatched.json().detail).toContain(failed);
+      expect(await c.state()).toMatchObject({ lifecycle: 'open', problemStatus: 'unconfirmed' });
+
+      const matchingPath = await c.capture('archive_export', { ...receipt,
+        ...(provenance === 'target' ? { target: exactEndpoint } : {}), endpoint: exactEndpoint, outcome: 'succeeded' });
+      const matched = await close(matchingPath);
+      expect(matched.statusCode, matched.body).toBe(provenance === 'none' ? 400 : 200);
+      if (provenance === 'none') {
+        const manual = await c.post({ ...c.s.base, kind: 'close', lifecycle: 'closed', problemStatus: 'unconfirmed' });
+        expect(manual.statusCode, manual.body).toBe(200);
+        expect(await c.state()).toMatchObject({ lifecycle: 'closed', problemStatus: 'unconfirmed' });
+      } else {
+        expect(await c.state()).toMatchObject({ lifecycle: 'closed', problemStatus: 'resolved' });
+      }
+    },
+  );
   it('R14-1: expired original fault retains failureReceipt and faultIdentity across read-triggered and background purge', async () => {
     const runExpiredFaultFlow = async (purgeMode: 'get_raw_read' | 'purge_expired') => {
       const from = new Date(Date.now() - 120_000).toISOString();

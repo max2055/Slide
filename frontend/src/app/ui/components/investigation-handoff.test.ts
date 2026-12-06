@@ -10,6 +10,25 @@ it('projects versioned facts, evidence, counterevidence and missing data without
  const text=handoffText(detail,result);expect(text).toContain('结果 V3');expect(text).toContain('proof');expect(text).toContain('counter');expect(text).toContain('缺后续观测');expect(text).toContain('不作恢复证明');
  expect(handoffText(detail)).toContain('暂无已保存结果');
 });
+it('retains a completed clarification as a gap and names only an older conclusion as valid (#1122)', async () => {
+  const clarification = { ...result, result: { ...result.result, summary: '现有证据不足。',
+    facts: [], claims: [], hypotheses: [], recommendations: [], unresolvedQuestions: ['请补充告警发生时间。'],
+    execution: { state: 'completed', reasonCode: 'INVESTIGATION_CLARIFICATION_ONLY' } } };
+  const prior = { ...result, id: 'prior', version: 2, result: { ...result.result,
+    summary: '上轮发现响应失败', execution: { state: 'completed', reasonCode: 'RUNTIME_RESPONSE_READY' } } };
+  const view = new InvestigationHandoff();
+  view.detail = detail; view.result = clarification; view.results = [prior, clarification];
+  document.body.append(view);
+  await view.updateComplete;
+  const draft = view.shadowRoot!.querySelector('pre')!;
+  expect(draft.textContent).toContain('待澄清事项：现有证据不足。');
+  expect(draft.textContent).toContain('请补充告警发生时间。');
+  expect(draft.textContent).toContain('最近一条有效结论见 V2：上轮发现响应失败');
+  expect(draft.textContent).not.toContain('当前判断（原结果）：现有证据不足。');
+  view.result = prior;
+  await view.updateComplete;
+  expect(draft.textContent).not.toContain('最新有效结论另有 V3');
+});
 it('renders untrusted summary as text and clears the projection when parent access is withdrawn',async()=>{
  const view=new InvestigationHandoff();view.detail=detail;view.result=result;document.body.append(view);await view.updateComplete;
  expect(view.shadowRoot!.querySelector('script')).toBeNull();expect(view.shadowRoot!.textContent).toContain('<script>');

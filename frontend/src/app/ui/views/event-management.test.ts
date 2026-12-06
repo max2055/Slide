@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../../api/index.js', () => ({ authFetch: vi.fn(async (url: string) =>
   url.startsWith('/api/metrics/template-events/')
     // These fixtures are legacy events, so the production evidence API returns
@@ -143,14 +143,116 @@ describe('manual recovery confirmation', () => {
 
 // MAX-584 / #657 and #656: preserve drafts and reject stale responses.
 describe('event interaction recovery', () => {
-  afterEach(() => { vi.clearAllMocks(); document.body.replaceChildren(); });
-  const response = (body: unknown, ok = true) => ({ ok, status: ok ? 200 : 500, json: async () => body }) as Response;
+  let actorId = 7000;
+  let previousToken: string | null;
+  const signIn = (id: number) => localStorage.setItem('token', `header.${btoa(JSON.stringify({ userId: id }))}.signature`);
+  beforeEach(() => { previousToken = localStorage.getItem('token'); signIn(++actorId); });
+  afterEach(() => {
+    vi.mocked(authFetch).mockReset();
+    document.body.replaceChildren();
+    if (previousToken === null) localStorage.removeItem('token');
+    else localStorage.setItem('token', previousToken);
+  });
+  const response = (body: unknown, ok = true, status = ok ? 200 : 500) => ({ ok, status, json: async () => body }) as Response;
   function pageWithDraft() {
     const page = new EventManagementPage() as any;
     Object.assign(page, { selectedEvent: { id: '1' }, noteText: ' note ', postmortemText: ' review ', showPostmortemForm: true,
       _loadEvents: async () => {}, _selectEvent: async () => {} });
     return page;
   }
+  it('#1122 blocks a new note while the original outcome is unknown, even after editing', async () => {
+    const page = pageWithDraft();
+    const api = vi.mocked(authFetch);
+    api.mockRejectedValueOnce(new Error('connection lost'));
+    api.mockResolvedValue(response([]));
+    await page._addNote();
+    page._editNote('edited draft');
+    await page._addNote();
+    expect(api.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(1);
+    expect(page.noteText).toBe('edited draft');
+  });
+  it('#1122 explicitly retries the original payload and key after an inconclusive readback', async () => {
+    const page = pageWithDraft();
+    const api = vi.mocked(authFetch);
+    api.mockResolvedValueOnce(response({ success: false, error: 'NOTE_OUTCOME_UNKNOWN' }, false, 503));
+    await page._addNote();
+    const first = api.mock.calls[0][1]!;
+    expect(first).toMatchObject({ refreshAccess: false });
+    const key = new Headers(first.headers).get('Idempotency-Key');
+    page._editNote('edited draft');
+    await page._retryPendingNote();
+    expect(api).toHaveBeenCalledTimes(1);
+
+    api.mockResolvedValueOnce(response([{
+      action: 'note_added', actor_id: actorId + 1, note: JSON.stringify({ client_request_id: key, note: 'note' }),
+    }]));
+    await page._checkPendingNote();
+    expect(String(api.mock.calls[1][0])).toMatch(/\/events\/1\/logs$/);
+    expect(api).toHaveBeenCalledTimes(2);
+    expect(page.noteText).toBe('edited draft');
+    expect(page.pendingNote).not.toBeNull();
+
+    window.addEventListener('slide-event-note-changed', () => signIn(actorId + 1), { once: true });
+    await page._retryPendingNote();
+    expect(api).toHaveBeenCalledTimes(2);
+    signIn(actorId);
+    page._restoreEventNote();
+    expect(page.pendingNote.key).toBe(key);
+    expect(page.noteText).toBe('edited draft');
+
+    api.mockResolvedValueOnce(response({ success: true, deduplicated: true }));
+    await page._retryPendingNote();
+    const retry = api.mock.calls[2][1]!;
+    expect(retry).toMatchObject({ refreshAccess: false });
+    expect(new Headers(retry.headers).get('Idempotency-Key')).toBe(key);
+    expect(retry.body).toBe(first.body);
+    expect(page.pendingNote).toBeNull();
+    expect(page.noteText).toBe('edited draft');
+  });
+  it('#1122 restores an in-flight note and edited draft only for the same event and actor', async () => {
+    const api = vi.mocked(authFetch);
+    let interrupt!: (error: Error) => void;
+    const notePosts = () => api.mock.calls.filter(([, request]) => request?.method === 'POST');
+    api.mockImplementation(async (url, options) => options?.method === 'POST'
+      ? new Promise<Response>((_, reject) => { interrupt = reject; })
+      : String(url).endsWith('/logs') ? response([]) : response({ id: String(url).split('/').at(-1) }));
+    const page = pageWithDraft();
+    document.body.append(page);
+    const sending = page._addNote();
+    const original = notePosts()[0][1]!;
+    page._editNote('new draft during submission');
+    page._clearDetail();
+    page.remove();
+
+    const reopened = pageWithDraft();
+    document.body.append(reopened);
+    await reopened._readDetail('2');
+    expect(reopened.noteText).toBe('');
+    expect(reopened.pendingNote).toBeNull();
+    signIn(actorId + 1000);
+    await reopened._readDetail('1');
+    expect(reopened.noteText).toBe('');
+    expect(reopened.pendingNote).toBeNull();
+    signIn(actorId);
+    await reopened._readDetail('1');
+    expect(reopened.noteText).toBe('new draft during submission');
+    expect(reopened.savedNote.sending).toBe(true);
+    await reopened._addNote();
+    expect(notePosts()).toHaveLength(1);
+
+    interrupt(new Error('connection lost'));
+    await sending;
+    expect(reopened.savedNote.sending).toBe(false);
+    expect(reopened.pendingNote.note).toBe('note');
+    await reopened._checkPendingNote();
+    expect(notePosts()).toHaveLength(1);
+    api.mockResolvedValueOnce(response({ success: true, deduplicated: true }));
+    await reopened._retryPendingNote();
+    const retry = notePosts()[1][1]!;
+    expect(new Headers(retry.headers).get('Idempotency-Key')).toBe(new Headers(original.headers).get('Idempotency-Key'));
+    expect(retry.body).toBe(original.body);
+    expect(reopened.noteText).toBe('new draft during submission');
+  });
   it.each(['note', 'postmortem'])('preserves %s while pending and on failure, then clears on success', async kind => {
     const page = pageWithDraft();
     const field = kind === 'note' ? 'noteText' : 'postmortemText';
@@ -159,11 +261,11 @@ describe('event interaction recovery', () => {
     vi.mocked(authFetch).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     const pending = page[method]();
     expect(page[field]).toBe(kind === 'note' ? ' note ' : ' review ');
-    finish(response({}, false));
+    finish(kind === 'note' ? response({ error: 'write rejected' }, false, 400) : response({}, false));
     await pending;
     expect(page[field]).toBe(kind === 'note' ? ' note ' : ' review ');
     expect(page.showPostmortemForm).toBe(true);
-    vi.mocked(authFetch).mockResolvedValueOnce(response({}));
+    vi.mocked(authFetch).mockResolvedValueOnce(response({ success: true }));
     await page[method]();
     expect(page[field]).toBe('');
     const options = vi.mocked(authFetch).mock.calls.at(-1)![1]!;
@@ -183,7 +285,7 @@ describe('event interaction recovery', () => {
     vi.mocked(authFetch).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     const pending = page._addPostmortem();
     page.postmortemText = 'new draft';
-    finish(response({}));
+    finish(response({ success: true }));
     await pending;
     expect(page.postmortemText).toBe('new draft');
     expect(page.showPostmortemForm).toBe(true);
@@ -196,7 +298,7 @@ describe('event interaction recovery', () => {
     const pending = page[kind === 'note' ? '_addNote' : '_addPostmortem']();
     page.selectedEvent = { id: '2' };
     // Even identical drafts must belong to the currently selected event.
-    finish(response({}));
+    finish(response({ success: true }));
     await pending;
     expect(page[field]).toBe(kind === 'note' ? ' note ' : ' review ');
     expect(page.showPostmortemForm).toBe(true);

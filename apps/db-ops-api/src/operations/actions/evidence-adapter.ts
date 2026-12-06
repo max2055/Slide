@@ -10,15 +10,12 @@ export function normalizeActionCheckEndpoint(value: string): string {
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
-      const cleanPath = parsed.pathname.length > 1 && parsed.pathname.endsWith('/')
-        ? parsed.pathname.slice(0, -1)
-        : parsed.pathname;
-      return `${parsed.origin.toLowerCase()}${cleanPath}${parsed.search}`;
+      return `${parsed.origin.toLowerCase()}${parsed.pathname}${parsed.search}`;
     } catch {
-      return trimmed.length > 1 && trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+      return trimmed;
     }
   }
-  return trimmed.length > 1 && trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+  return trimmed;
 }
 export function isQualifiedActionCheckEndpoint(value: string): boolean {
   const normalized = normalizeActionCheckEndpoint(value);
@@ -29,21 +26,12 @@ export function extractActionCheckPathAndQuery(value: string): string {
   if (/^https?:\/\//i.test(normalized)) {
     try {
       const parsed = new URL(normalized);
-      const cleanPath = parsed.pathname.length > 1 && parsed.pathname.endsWith('/')
-        ? parsed.pathname.slice(0, -1)
-        : parsed.pathname;
-      return `${cleanPath}${parsed.search}`;
+      return `${parsed.pathname}${parsed.search}`;
     } catch {
       // fall through
     }
   }
-  const portPrefixed = /^:\d+(\/.*)$/.exec(normalized);
-  const pathAndQuery = portPrefixed ? portPrefixed[1] : normalized;
-  const queryIdx = pathAndQuery.indexOf('?');
-  const path = queryIdx >= 0 ? pathAndQuery.slice(0, queryIdx) : pathAndQuery;
-  const query = queryIdx >= 0 ? pathAndQuery.slice(queryIdx) : '';
-  const cleanPath = path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path;
-  return `${cleanPath}${query}`;
+  return /^:\d+(\/.*)$/.exec(normalized)?.[1] ?? normalized;
 }
 export function reconcileActionCheckEndpoints(
   values: Iterable<string>,
@@ -64,18 +52,7 @@ export function reconcileActionCheckEndpoints(
   return { endpoint: uniqueRelative.size === 1 ? [...uniqueRelative][0] : undefined, conflict: false };
 }
 export function extractActionCheckPath(value: string): string {
-  const trimmed = value.trim();
-  if (/^https?:\/\//i.test(trimmed)) {
-    try {
-      const pathname = new URL(trimmed).pathname;
-      return pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
-    } catch {
-      // fall through
-    }
-  }
-  const portPrefixed = /^:\d+(\/.*)$/.exec(trimmed);
-  const path = portPrefixed ? portPrefixed[1] : trimmed;
-  return path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path;
+  return extractActionCheckPathAndQuery(value).split('?', 1)[0];
 }
 export function normalizeActionCheckOperation(value: string): string {
   return value.trim().replace(/\s+/g, ' ').toLowerCase();
@@ -244,27 +221,23 @@ export class ActionEvidenceAdapter {
     value: unknown,
     at: string,
     expectedCheck?: Readonly<ActionVerifiedCheck> | null,
-    requireSampleCheck = false,
   ): HealthSample | null {
     const p = healthSampleSchema.safeParse(value),
       d = this.definition;
     if (!p.success) return null;
     const s = p.data;
-    const effectiveCheck = this.verifiedCheck ?? expectedCheck ?? null;
-    if (effectiveCheck?.endpoint) {
-      if (s.endpoint) {
-        if (normalizeActionCheckEndpoint(s.endpoint) !== effectiveCheck.endpoint) return null;
-      } else if (requireSampleCheck) {
-        return null;
-      }
-    }
-    if (effectiveCheck?.operation) {
-      if (s.operation) {
-        if (normalizeActionCheckOperation(s.operation) !== effectiveCheck.operation) return null;
-      } else if (requireSampleCheck) {
-        return null;
-      }
-    }
+    // Respect the pending report's binding even if deployment-side sampler
+    // configuration changes. A missing sample field needs the same binding
+    // from the current configuration.
+    const configuredEndpoint = this.verifiedCheck?.endpoint;
+    const endpoint = expectedCheck?.endpoint ?? configuredEndpoint;
+    if (endpoint && configuredEndpoint && endpoint !== configuredEndpoint) return null;
+    if (endpoint && (s.endpoint ? normalizeActionCheckEndpoint(s.endpoint) !== endpoint : !configuredEndpoint)) return null;
+
+    const configuredOperation = this.verifiedCheck?.operation;
+    const operation = expectedCheck?.operation ?? configuredOperation;
+    if (operation && configuredOperation && operation !== configuredOperation) return null;
+    if (operation && (s.operation ? normalizeActionCheckOperation(s.operation) !== operation : !configuredOperation)) return null;
     // Slots never accept stale/future observations or another target/configuration.
     if (
       Math.abs(Date.parse(s.at) - Date.parse(at)) > 1000 ||
@@ -298,13 +271,12 @@ export class ActionEvidenceAdapter {
           timeout = setTimeout(() => resolve(null), 1000);
         }),
       ]);
-      const requireSampleCheck = !this.verifiedCheck && Boolean(expectedCheck);
       return {
         at,
         sample:
           performance.now() - started > 1000
             ? null
-            : this.checked(value, at, expectedCheck, requireSampleCheck),
+            : this.checked(value, at, expectedCheck),
       };
     } catch {
       return { at, sample: null };

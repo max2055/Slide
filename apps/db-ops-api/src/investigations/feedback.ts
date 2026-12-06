@@ -234,10 +234,14 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
         if (command.kind === 'recovery' || command.kind === 'close') {
           if (reopenCutoffMs > 0) {
             const preReopenWindow = Date.parse(command.verification.to) <= reopenCutoffMs;
-            const preReopenEvidence = !command.verification.actionReport && metadata.some(m => {
+            // An action report has its own epoch check. It cannot refresh independently submitted evidence.
+            const preReopenEvidence = metadata.some(m => {
               const collectedMs = typeof m.collectedAt === 'string' ? Date.parse(m.collectedAt) : NaN;
               if (!Number.isFinite(collectedMs)) return true;
-              return (reopenedAtMs > 0 && collectedMs < reopenedAtMs) || (priorCloseMs > 0 && collectedMs <= priorCloseMs);
+              const observedToMs = typeof m.observedTo === 'string' ? Date.parse(m.observedTo) : NaN;
+              return (reopenedAtMs > 0 && collectedMs < reopenedAtMs)
+                || (priorCloseMs > 0 && collectedMs <= priorCloseMs)
+                || observedToMs <= reopenCutoffMs;
             });
             if (preReopenWindow || preReopenEvidence) throw new InvestigationStoreError('VERSION_CONFLICT');
           }
@@ -403,8 +407,11 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
           if (a.identity.schema !== null && b.identity.schema !== null && a.identity.schema !== b.identity.schema) return true;
           if (a.identity.table !== null && b.identity.table !== null && a.identity.table !== b.identity.table) return true;
           if (a.identity.rowId !== null && b.identity.rowId !== null && a.identity.rowId !== b.identity.rowId) return true;
-          if (!sameActionCheck && a.identity.endpoint !== null && b.identity.endpoint !== null
-            && a.identity.endpoint !== b.identity.endpoint) return true;
+          if (!sameActionCheck) {
+            const endpointA = evidenceCheck(a).endpoint;
+            const endpointB = evidenceCheck(b).endpoint;
+            if (endpointA && endpointB && endpointA !== endpointB) return true;
+          }
           if (a.identity.table === null && a.identity.rowId === null && b.identity.table === null && b.identity.rowId === null
             && a.identity.targetKey !== null && b.identity.targetKey !== null && a.identity.targetKey !== b.identity.targetKey
             && !(sameActionCheck && isHealthCheckTarget(a.identity.targetKey) && isHealthCheckTarget(b.identity.targetKey))) return true;
@@ -433,9 +440,11 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
         const closureFaults = resultFaults.length ? resultFaults : fallbackStructured;
         const verifiedCheckEndpoint = actionProof?.verifiedCheck.endpoint ?? null;
         const relativeActionCheck = verifiedCheckEndpoint !== null && !isQualifiedActionCheckEndpoint(verifiedCheckEndpoint);
-        const legacyCollections = new Set(closureFaults
-          .filter(fault => fault.originalCollection && evidenceCheck(fault).endpoint?.startsWith('/'))
-          .map(fault => fault.originalCollection!));
+        const legacyCollections = new Set(closureFaults.flatMap(fault => {
+          if (!fault.originalCollection) return [];
+          const check = evidenceCheck(fault);
+          return check.legacyEndpointUnresolved || check.endpoint?.startsWith('/') ? [fault.originalCollection] : [];
+        }));
         const hasUnqualifiedHealthFault = closureFaults.some(fault => {
           const endpoint = evidenceCheck(fault).endpoint;
           return endpoint === undefined ? isUnlocatedHealthFault(fault)
@@ -462,16 +471,16 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
           const raw = decodeRawDocument(row.raw_document);
           const identity = raw === null || raw === undefined
             ? normalizeStoredFaultIdentity(meta?.faultIdentity) : extractOperationIdentity(raw);
+          const check = reconcileEvidenceCheckEndpoint(identity, raw, meta?.endpoint);
           if (useCheckCatalog) {
             const scope = identity.resourceId ? [identity.resourceId] : evidenceResourceKeys(meta);
-            for (const endpoint of [identity.endpoint, meta?.endpoint, ...extractRawEndpointPaths(raw)]) {
+            for (const endpoint of [check.endpoint, identity.endpoint, meta?.endpoint, ...extractRawEndpointPaths(raw)]) {
               registerQualifiedEndpoint(endpoint, scope);
             }
           }
           const collection = originalCollectionKey(row, meta);
           if (!collection || !legacyCollections.has(collection) || !isFailedEvidenceReceipt(meta, raw)) continue;
-          const check = reconcileEvidenceCheckEndpoint(identity, raw, meta?.endpoint);
-          if (check.conflict) {
+          if (check.conflict && !check.legacyEndpointUnresolved) {
             conflictingCollections.add(collection);
           } else if (check.endpoint && isQualifiedActionCheckEndpoint(check.endpoint)) {
             const known = endpointsByCollection.get(collection) ?? [];

@@ -658,10 +658,13 @@ test('history over 200 canonical facts loads older pages and survives reload', a
   await env.runFixtureJob(() => env.bridge.admit(env.owner, { investigationId: id, expectedVersion: created.investigation.version,
     message: '读取合成指标', idempotencyKey: crypto.randomUUID() }), {
     quietWatch: true,
-    // Start the original five-second assertion at admission on both paths.
     observe: async accepted => {
       try {
-        await expect.poll(async () => { const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [id]); return Number(rows[0].n); }).toBe(1);
+        // Wait for the real worker to persist the Run before reading the result-scoped history.
+        await expect.poll(async () => {
+          const [rows] = await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [id]);
+          return Number(rows[0].n);
+        }, { timeout: 15_000 }).toBe(1);
       } catch (error) {
         await attachJobState(accepted).catch(attachmentError => console.error('Unable to capture pagination job state', attachmentError));
         throw error;

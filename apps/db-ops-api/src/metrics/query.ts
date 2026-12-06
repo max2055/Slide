@@ -409,11 +409,26 @@ export function aggregate(q: SemanticQuery, data: Point[][], denominators?: Poin
   return result;
 }
 
+function latestCompleteRate(q: SemanticQuery, rows: Point[]): SemanticBucket[] {
+  const points = unique(rows).filter(point => time(point) <= Date.parse(q.to));
+  const newest = points.at(-1);
+  const interval = counterIntervals(q, points).at(-1);
+  // A new baseline after a reset or invalid sample must not reuse the previous rate.
+  if (!interval || interval.point !== newest || time(interval.point) < Date.parse(q.from)) return aggregate(q, [[]]);
+  const { prior, point, elapsed } = interval;
+  const [bucket] = aggregate({
+    ...q, from: prior.observed_at, to: point.observed_at, bucket_ms: elapsed,
+  }, [[prior, point]]);
+  return [{
+    ...bucket, observed_at: point.observed_at, freshness: freshness(point.observed_at, q.now, q.stale_after_ms),
+  }];
+}
+
 /** Authorization is checked on every resource/metric series before any storage read. */
 export class SemanticQueryService {
   constructor(private readonly store: QueryStore, private readonly authorize: (series: Series) => Promise<boolean>,
     private readonly authorizeInventory?: (type: Resource['type'], id: string) => Promise<boolean>) {}
-  async query(q: SemanticQuery): Promise<SemanticBucket[]> {
+  async query(q: SemanticQuery, rateWindow: 'bucket' | 'latest_complete' = 'bucket'): Promise<SemanticBucket[]> {
     validateQuery(q);
     const refs = q.series.flatMap(s => q.mode === 'ratio' ? [q.numerator!, q.denominator!].map(d => ({ ...s, metric: { id: d.id, semantic_version: d.semantic_version } })) : [s]);
     for (const ref of refs) if (!await this.authorize(ref)) throw new Error('QUERY_FORBIDDEN');
@@ -422,7 +437,11 @@ export class SemanticQueryService {
       const series = { ...s, metric: { id: definition.id, semantic_version: definition.semantic_version } };
       return this.store.readWindow ? this.store.readWindow(series, q.from, q.to) : this.store.queryWindow(series, q.from, q.to);
     }));
-    return aggregate(q, await fetch(q.mode === 'ratio' ? q.numerator! : q.definition), q.mode === 'ratio' ? await fetch(q.denominator!) : undefined);
+    const data = await fetch(q.mode === 'ratio' ? q.numerator! : q.definition);
+    if (rateWindow === 'latest_complete' && q.mode === 'rate' && q.space === 'none' && data.length === 1) {
+      return latestCompleteRate(q, data[0]);
+    }
+    return aggregate(q, data, q.mode === 'ratio' ? await fetch(q.denominator!) : undefined);
   }
   async inventory(type: Resource['type'], id: string): Promise<Resource | null> {
     if (!this.authorizeInventory || !await this.authorizeInventory(type, id)) throw new Error('QUERY_FORBIDDEN');

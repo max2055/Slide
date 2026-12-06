@@ -5166,6 +5166,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         const { note } = check.body as { note: string };
       const result = await alertEventService.addHandlerNote(Number(id), note, (request as any).user.userId, idempotencyKey);
       if (!result.success && result.conflict) return reply.code(409).send(result);
+      if (result.outcomeUnknown) return reply.code(503).send({ success: false, error: 'NOTE_OUTCOME_UNKNOWN' });
       return reply.send(result);
     } catch (error: any) {
       return reply.code(500).send({ error: error.message });

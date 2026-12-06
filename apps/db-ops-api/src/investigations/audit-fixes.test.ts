@@ -402,5 +402,59 @@ describe('investigation executionSummary audit fixes', () => {
       }],
     };
     expect(runWith(queryMetricsRaw, '已获取标准指标，请按定义解释数值', '本次窗口起始复制延迟为 120 秒，末次为 5 秒。').execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+
+    const metric = (id: string, values: Array<{ value: number; dimensions: Record<string, string> }>, unit = '%') => ({
+      state: 'available',
+      definition: { id, unit },
+      series: values.map(({ value, dimensions }) => ({
+        dimensions,
+        buckets: [{ unit, value: { value, encoding: 'float64' }, observed_at: '2026-12-01T08:34:17.331Z' }],
+      })),
+    });
+    const cpu = 'linux.cpu.user_system_percent';
+    const memory = 'linux.memory.used_percent';
+    const typed = { resource: { type: 'server', id: 1 }, metrics: [
+      metric(cpu, [{ value: 40, dimensions: {} }]),
+      metric(memory, [{ value: 82, dimensions: {} }]),
+    ] };
+    expect(runWith(typed, '已获取标准指标。', 'CPU 和内存使用率分别为 40% 和 82%。').execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+    expect(runWith(typed, '已获取标准指标。', 'CPU 40%，内存 82%。').execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+    expect(runWith(typed, '已获取标准指标。', 'CPU 使用率为 82%。').execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(runWith(typed, '已获取标准指标。', 'CPU 使用率为 40%。', 'CPU 使用率为 82%。').execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(runWith(typed, '已获取标准指标。', 'CPU 为 40 次/秒。').execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(runWith(typed, '已获取标准指标。', 'CPU is 40 MB/s.').execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(runWith(typed, '已获取标准指标。', 'linux.cpu.steal_percent 为 40%。').execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(runWith(typed, '已获取标准指标。', 'custom.cpu.load_percent 为 40%。').execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(runWith(typed, '已获取标准指标。', 'CPU steal 为 40%。').execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(runWith(typed, '已获取标准指标。', 'server:1 的 CPU 为 40%。').execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+    expect(runWith(typed, '已获取标准指标。', 'server:2 的 CPU 为 40%。').execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    const perCore = { ...typed, metrics: [metric(cpu, [
+      { value: 40, dimensions: { cpu: 'core0' } },
+      { value: 82, dimensions: { cpu: 'core1' } },
+    ])] };
+    expect(runWith(perCore, '已获取分核指标。', 'core0 的 CPU 使用率为 40%。').execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+    expect(runWith(perCore, '已获取分核指标。', 'core0 的 CPU 使用率为 82%。').execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(runWith(perCore, '已获取分核指标。', 'core2 的 CPU 使用率为 40%。').execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    const filesystem = 'host.filesystem.used_bytes';
+    const filesystemStats = { ...typed, metrics: [metric(filesystem, [
+      { value: 40_000_000_000, dimensions: { mount: '/Data' } },
+      { value: 82_000_000_000, dimensions: { mount: '/data' } },
+    ], 'By')] };
+    expect(runWith(filesystemStats, '已获取挂载点指标。', `/Data 的 ${filesystem} 为 40 GB。`).execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+    expect(runWith(filesystemStats, '已获取挂载点指标。', `/Data 的 ${filesystem} 为 82 GB。`).execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    const singleMount = { ...typed, metrics: [metric(filesystem, [{ value: 82_000_000_000, dimensions: { mount: '/data' } }], 'By')] };
+    expect(runWith(singleMount, '已获取挂载点指标。', `/backup 的 ${filesystem} 为 82 GB。`).execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    const steal = metric('linux.cpu.steal_percent', [{ value: 82, dimensions: {} }]);
+    const sameDomain = { ...typed, metrics: [typed.metrics[0], steal] };
+    expect(runWith(sameDomain, '已获取分项指标。', `${cpu} 为 40%。`).execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+    expect(runWith(sameDomain, '已获取分项指标。', `${cpu} 为 82%。`).execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(runWith({ ...typed, metrics: [steal] }, '已获取 CPU 窃取时间。', 'CPU 使用率为 82%。').execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    const observations = { resource: typed.resource, observations: [
+      { resource: typed.resource, metricId: 'cpu_usage', value: 40 },
+      { resource: typed.resource, metricId: 'memory_usage', value: 82 },
+    ] };
+    expect(runWith(observations, '已获取服务器观测。', 'CPU 使用率为 40%。').execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+    expect(runWith(observations, '已获取服务器观测。', 'CPU 使用率为 82%。').execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(runWith({ ...typed, ...observations }, '已获取同资源的两种指标回执。', 'CPU 使用率为 40%。').execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
   });
 });

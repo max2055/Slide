@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { investigationStop, executionSummary, toolReceiptSummary } from './execution-summary.js';
+import { modelAnalysis } from './model-analysis.js';
 import { validateMachineResult } from './result-schema.js';
 const subject = { kind: 'resource', resource: { type: 'instance', id: 1 } };
 const run = { id: 'run', state: 'partial', finished_at: '2026-10-21T02:00:30.000Z', result_json: {
@@ -47,6 +48,50 @@ describe('durable investigation execution summary', () => {
     expect(published.unresolvedQuestions.join()).toContain('未发布');
     expect(published.facts).toHaveLength(1);
     expect(terminal.result_json.event.finalContent).toBe(mode === 'truncated' ? '{"analysisVersion":1' : JSON.stringify(value));
+  });
+  const clarification = { analysisVersion: 1, summary: '现有证据不足，无法判断资源健康、根因或恢复。',
+    claims: [], hypotheses: [], recommendations: [],
+    unresolvedQuestions: ['请补充调查对象和告警发生时间。', '尚缺监控指标。'] };
+  it('publishes a clarification-only result without evidence (#1122)', () => {
+    const result = executionSummary(completedAnalysis(clarification), subject as any, []);
+    expect(result).toMatchObject({ summary: clarification.summary, unresolvedQuestions: clarification.unresolvedQuestions,
+      facts: [], claims: [], hypotheses: [], recommendations: [], rootCauseVerification: { status: 'unverified' },
+      problemStatus: 'unconfirmed', execution: { state: 'completed', reasonCode: 'INVESTIGATION_CLARIFICATION_ONLY' } });
+    expect(validateMachineResult(result, new Set()).ok).toBe(true);
+  });
+  it('publishes natural requests and uncertainty phrasing without evidence (#1122)', () => {
+    const summary = '当前证据不足，无法判断资源状态与恢复情况。';
+    const unresolvedQuestions = ['请提供告警发生时间及相关服务器名称。'];
+    const result = executionSummary(completedAnalysis({ ...clarification, summary, unresolvedQuestions }), subject as any, []);
+    expect(result).toMatchObject({ summary, unresolvedQuestions, claims: [], hypotheses: [], recommendations: [],
+      execution: { reasonCode: 'INVESTIGATION_CLARIFICATION_ONLY' } });
+  });
+  it('separates offline response parsing from publication when evidence has expired (#1122)', () => {
+    const candidate = { ...clarification, summary: '服务工作如常。' };
+    expect(modelAnalysis(JSON.stringify(candidate), [])?.summary).toBe(candidate.summary);
+    const expired = [{ ...analysisEvidence[0], expires_at: '2026-01-01T00:00:00.000Z' }];
+    const result = executionSummary(completedAnalysis(candidate), subject as any, expired);
+    expect(result.facts).toEqual([]);
+    expect(result.execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(result.summary).not.toContain(candidate.summary);
+  });
+  it.each([
+    ['claim after natural wording', { summary: '当前证据不足，无法判断资源状态与恢复情况，但 CPU 为 82%。' }],
+    ['claim after a natural request', { unresolvedQuestions: ['请提供告警发生时间及相关服务器名称，相关服务器均已恢复。'] }],
+    ['health', { summary: '服务工作如常。' }],
+    ['root cause', { summary: '问题源于连接池耗尽。' }],
+    ['metric posed as a question', { unresolvedQuestions: ['CPU 使用率是否高于 80%？'] }],
+    ['claim after a valid prefix', { unresolvedQuestions: ['请补充调查对象，数据库服务已恢复。'] }],
+    ['recommendation disguised as a gap', { unresolvedQuestions: ['请重启数据库服务。'] }],
+    ['recommendation', { recommendations: [{ action: '扩充连接池后继续。', priority: 'medium' }] }],
+    ['assertion outside the facts list', { hypotheses: [{ statement: '线路抖动', supportingToolCallIds: [], contradictingToolCallIds: [] }] }],
+  ])('rejects zero-evidence %s without publishing candidate content (#1122)', (_kind, patch) => {
+    const result = executionSummary(completedAnalysis({ ...clarification, ...patch }), subject as any, []);
+    expect(result.summary).toContain('模型最终输出未通过');
+    expect(result.execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(result.unresolvedQuestions).not.toEqual(clarification.unresolvedQuestions);
+    expect([result.facts, result.claims, result.hypotheses]).toEqual([[], [], []]);
+    expect(result.problemStatus).toBe('unconfirmed');
   });
   it('preserves the exact fatal tool receipt when Runtime omits resolution', () => {
     expect(investigationStop({ stopReason: 'tool_error', error: 'Error: Error: INVESTIGATION_TOOL_WINDOW_LIMIT' }))

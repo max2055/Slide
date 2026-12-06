@@ -35,6 +35,7 @@ export interface VerificationReport extends ActionVerificationReport {
   planHash: string;
   definitionHash: string;
   verifiedCheck?: ActionVerifiedCheck;
+  exactCheckEndpoint?: string;
   before: SampleSlot[];
   readiness: SampleSlot[];
   observation: SampleSlot[];
@@ -200,6 +201,11 @@ export class ActionVerificationStore {
           operationsContentHash(value.verifiedCheck ?? null))
     )
       throw fail();
+    if (previous && previous.exactCheckEndpoint !== value.exactCheckEndpoint) {
+      const previousEndpoint = previous.exactCheckEndpoint
+        ?? deriveUniformCheck([...previous.before, ...previous.readiness, ...previous.observation])?.endpoint;
+      if (!value.exactCheckEndpoint || previousEndpoint !== value.exactCheckEndpoint) throw fail();
+    }
     if (
       value.before.length !== 13 ||
       value.readiness.length > 6 ||
@@ -366,8 +372,13 @@ export class ActionVerificationStore {
     const presentSamples = allSlots
       .map((slot) => slot.sample)
       .filter((s): s is NonNullable<typeof s> => s !== null);
+    const observedCheck = deriveUniformCheck(allSlots);
+    // An old registered endpoint may have lost its trailing slash. Only
+    // original matching samples can recover the path from such a report.
+    const verifiedEndpointRaw = report.exactCheckEndpoint ?? observedCheck?.endpoint ?? null;
     if (report.verifiedCheck?.endpoint) {
-      const expectedEp = normalizeActionCheckEndpoint(report.verifiedCheck.endpoint);
+      if (!verifiedEndpointRaw) throw fail();
+      const expectedEp = normalizeActionCheckEndpoint(verifiedEndpointRaw);
       if (
         presentSamples.some(
           (s) =>
@@ -390,8 +401,6 @@ export class ActionVerificationStore {
       )
         throw fail();
     }
-    const observedCheck = deriveUniformCheck(allSlots);
-    const verifiedEndpointRaw = report.verifiedCheck?.endpoint ?? observedCheck?.endpoint ?? null;
     const verifiedOperationRaw = report.verifiedCheck?.operation ?? observedCheck?.operation ?? null;
     const verifiedCheck = {
       endpoint: verifiedEndpointRaw ? normalizeActionCheckEndpoint(verifiedEndpointRaw) : null,
