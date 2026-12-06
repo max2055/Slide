@@ -40,7 +40,6 @@ test('duration-balanced API jobs preserve the full inventory and allocate verifi
   assert.equal(recovery.length, 3);
   assert.deepEqual(recovery.flatMap(worker => worker.recoveryTests).sort(), titles.map(title => `${suite} ${title}`).sort());
   for (const worker of workers) {
-    assert.equal(worker.mysql96, worker.files.includes('src/operations/fixtures.mysql.test.ts'));
     assert.equal(worker.chromium, worker.files.includes('tests/browser.test.ts') || Boolean(worker.recoveryTests?.includes(`${suite} ${browser}`)));
   }
   assert.deepEqual(buildApiPlan(root, inventory.slice().reverse(), cases.slice().reverse(), 2, 2), plan);

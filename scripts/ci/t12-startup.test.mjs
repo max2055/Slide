@@ -34,40 +34,32 @@ test('MAX251: query failure closes the connected driver; close failure destroys 
   assert.equal((await probe(1234, async () => ({ query: async () => {}, end: async () => {} }))).ready, true);
 });
 
-test('API readiness probes overlap and each retains its own attempts and outcome', async () => {
-  const primary = Promise.withResolvers();
-  const targets = [{ port: 1234, label: 'primary' }, { port: 5678, label: 'operations' }];
-  const started = [], attempts = [];
-  let operationsConnects = 0;
-  const ready = waitForMysql(targets, async ({ port }) => {
-    started.push(port);
-    if (port === 1234) await primary.promise;
-    if (port === 5678 && ++operationsConnects === 1) throw { code: 'ECONNREFUSED' };
+test('API readiness retains a transient failure and the later successful probe', async () => {
+  const attempts = [];
+  let connects = 0;
+  const ready = await waitForMysql(1234, async ({ port }) => {
+    assert.equal(port, 1234);
+    if (++connects === 1) throw { code: 'ECONNREFUSED' };
     return { query: async () => {}, end: async () => {} };
   }, row => attempts.push(row), async () => {});
-  assert.deepEqual(started, [1234, 5678]);
-  primary.resolve();
-  assert.deepEqual(await ready, [true, true]);
-  assert.deepEqual(attempts.filter(row => row.label === 'operations').map(row => [row.attempt, row.ready, row.error?.code]), [
+  assert.equal(ready, true);
+  assert.deepEqual(attempts.map(row => [row.attempt, row.ready, row.error?.code]), [
     [1, false, 'ECONNREFUSED'], [2, true, undefined],
   ]);
-  assert.equal(attempts.filter(row => row.label === 'primary').length, 1);
+  assert.ok(attempts.every(row => row.label === 'primary'));
 });
 
 test('API readiness fails an exhausted target while retaining its final failure', async () => {
-  const targets = [{ port: 1234, label: 'primary' }, { port: 5678, label: 'operations' }];
   const attempts = [];
   let retries = 0;
-  const ready = await waitForMysql(targets, async ({ port }) => {
-    if (port === 5678) throw { code: 'ECONNREFUSED' };
-    return { query: async () => {}, end: async () => {} };
+  const ready = await waitForMysql(1234, async () => {
+    throw { code: 'ECONNREFUSED' };
   }, row => attempts.push(row), async () => { retries++; });
-  assert.deepEqual(ready, [true, false]);
+  assert.equal(ready, false);
   assert.equal(retries, 59);
-  const failed = attempts.filter(row => row.label === 'operations');
-  assert.equal(failed.length, 60);
-  assert.equal(failed.at(-1).attempt, 60);
-  assert.equal(failed.at(-1).error.code, 'ECONNREFUSED');
+  assert.equal(attempts.length, 60);
+  assert.equal(attempts.at(-1).attempt, 60);
+  assert.equal(attempts.at(-1).error.code, 'ECONNREFUSED');
 });
 
 test('MAX251: snapshot rejects shared identities and persists only allowed state', () => {
@@ -95,7 +87,7 @@ function shellScenario(scenario, mode = '--rollout') {
   writeFileSync(join(bin, 'docker'), `#!/bin/bash
 case "$1" in
  run) while [[ "$1" != --name ]]; do shift; done; name="$2"; touch "$FIXTURE/$name"; echo "$name";;
- port) [[ "$2" == *-operations ]] && echo '127.0.0.1:43211' || echo '127.0.0.1:43210';;
+ port) echo '127.0.0.1:43210';;
  inspect) echo '{"status":"exited","running":false,"oomKilled":false,"exitCode":2,"memoryBytes":805306368}';;
  logs) [[ "$SCENARIO" == observation-failure ]] && exit 5; echo '[MY-000067] unknown variable'; echo 'password=never-expose' >&2;;
  stop) exit 0;;
@@ -122,22 +114,22 @@ exec "$REAL_NODE" "$@"
   const args = mode === '--api-worker' ? [mode, 'tests/fixture.test.ts'] : [mode];
   const result = spawnSync('bash', [resolve('scripts/qualification/run-investigation-rollout.sh'), ...args], {
     env: { ...process.env, PATH: `${bin}:${dirname(process.execPath)}:${process.env.PATH}`, FIXTURE: dir,
-      REAL_NODE: process.execPath, SCENARIO: scenario, T12_API_MYSQL96: '1', T12_OUTPUT_DIR: output }, encoding: 'utf8', timeout: 30_000,
+      REAL_NODE: process.execPath, SCENARIO: scenario, T12_OUTPUT_DIR: output }, encoding: 'utf8', timeout: 30_000,
   });
   return { dir, result, rows: readFileSync(join(output, 'startup.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) };
 }
 
-test('API worker probes both isolated servers before qualification and preserves their failure evidence', () => {
+test('API worker probes its isolated server before qualification and preserves failure evidence', () => {
   const { dir, result, rows } = shellScenario('readiness-failure', '--api-worker');
   try {
     assert.equal(result.status, 1, result.stderr);
-    assert.equal(readFileSync(join(dir, 'probe-ports'), 'utf8'), '43210\n43211\n');
+    assert.equal(readFileSync(join(dir, 'probe-ports'), 'utf8'), '43210\n');
     assert.equal(existsSync(join(dir, 'business-started')), false);
     for (const cleanup of rows.filter(row => row.event === 'cleanup')) {
       const snapshot = rows.find(row => row.event === 'container-snapshot' && row.container === cleanup.container);
       assert.ok(snapshot && rows.indexOf(snapshot) < rows.indexOf(cleanup));
     }
-    assert.equal(rows.filter(row => row.event === 'cleanup').length, 2);
+    assert.equal(rows.filter(row => row.event === 'cleanup').length, 1);
     assert.equal(rows.find(row => row.stage === 'test-exit').code, 1);
     assert.equal(rows.find(row => row.stage === 'cleanup-exit').code, 0);
   } finally { rmSync(dir, { recursive: true, force: true }); }

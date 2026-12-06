@@ -21,6 +21,9 @@ case "$*" in
        [ "$MAX684_MYSQL_PORT" = 33306 ] && [ "$MAX684_MYSQL_USER" = root ] &&
        [ "\${MAX684_MYSQL_PASSWORD-unset}" = "" ]; then
       printf '%s\\n' 'MAX-684 required on isolated MySQL' >> "$CI_TRACE"
+    fi
+    if [ "$OPERATIONS_TEST_MYSQL_PORT" = "$DB_PORT" ] && [ "$OPERATIONS_TEST_MYSQL_PASSWORD" = "" ]; then
+      printf 'Operations fixture %s port %s\\n' "$OPERATIONS_TEST_MYSQL_CONTAINER" "$OPERATIONS_TEST_MYSQL_PORT" >> "$CI_TRACE"
     fi ;;
 esac
 exit "\${CI_STUB_EXIT:-0}"
@@ -69,12 +72,17 @@ test('sharded API keeps the largest file in a dedicated self-contained exec leg'
   assert.equal(shard.status, 0, shard.stderr);
   assert.match(shard.trace, /slide-api test .*--shard=3\/8 --exclude \*\*\/execution-recovery\.mysql\.test\.ts/);
   assert.match(shard.trace, /MAX-684 required on isolated MySQL/);
-  assert.match(shard.trace, /mysql:9\.6/);
+  const starts = shard.trace.split('\n').filter(line => line.startsWith('docker run '));
+  assert.equal(starts.length, 1);
+  assert.match(starts[0], /--name slide-t12-\d+-\d+ .* mysql:8\.4 /);
+  const container = starts[0].match(/--name (\S+)/)[1];
+  assert.ok(shard.trace.includes('Operations fixture ' + container + ' port 33306'));
   const exec = run('scripts/qualification/run-investigation-rollout.sh', ['--api'], { T12_API_SHARD: 'exec' });
   assert.equal(exec.status, 0, exec.stderr);
   assert.match(exec.trace, /slide-api test .*src\/investigations\/execution-recovery\.mysql\.test\.ts/);
   assert.doesNotMatch(exec.trace, /--shard=/);
-  assert.doesNotMatch(exec.trace, /mysql:9\.6/);
+  assert.equal(exec.trace.split('\n').filter(line => line.startsWith('docker run ')).length, 1);
+  assert.match(exec.trace, /docker run .* mysql:8\.4 /);
   const invalid = run('scripts/qualification/run-investigation-rollout.sh', ['--api'], { T12_API_SHARD: '9' });
   assert.equal(invalid.status, 64);
   assert.equal(invalid.trace, '');

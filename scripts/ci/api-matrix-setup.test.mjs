@@ -25,39 +25,18 @@ function setupFixture(t, { blockEvidence = false } = {}) {
   return { setup, calls, primary, install, stages };
 }
 
-test('API setup skips the Operations pull when no worker uses it', async t => {
+test('API setup overlaps dependency installation with a single MySQL image pull', async t => {
   const { setup, calls, primary, install, stages } = setupFixture(t);
-  const ordinary = setup.imagesForWorker({ mysql96: false });
+  const workers = [setup.mysqlImage(), setup.mysqlImage()];
 
   install.resolve();
   await setup.dependencies();
   primary.resolve();
-  await ordinary;
+  await Promise.all(workers);
   assert.deepEqual(await setup.complete(), []);
   assert.equal(calls.size, 2);
   assert.deepEqual(stages().map(({ stage, code }) => [stage, code]), [
     ['install-dependencies', 0], ['pull-mysql-8.4', 0],
-  ]);
-});
-
-test('Operations workers share one pull while ordinary workers wait only for the primary image', async t => {
-  const { setup, calls, primary, install, stages } = setupFixture(t);
-  const ordinary = setup.imagesForWorker({ mysql96: false });
-  const operationsWorkers = [setup.imagesForWorker({ mysql96: true }), setup.imagesForWorker({ mysql96: true })];
-  assert.deepEqual([...calls.keys()], ['docker pull mysql:8.4', 'pnpm install --frozen-lockfile', 'docker pull mysql:9.6']);
-
-  install.resolve();
-  await setup.dependencies();
-  primary.resolve();
-  await ordinary;
-
-  const failure = new Error('MySQL 9.6 pull failed');
-  const operationsFailed = operationsWorkers.map(worker => assert.rejects(worker, failure));
-  calls.get('docker pull mysql:9.6').reject(failure);
-  await Promise.all(operationsFailed);
-  assert.deepEqual(await setup.complete(), []);
-  assert.deepEqual(stages().map(({ stage, code }) => [stage, code]), [
-    ['install-dependencies', 0], ['pull-mysql-8.4', 0], ['pull-mysql-9.6', 1],
   ]);
 });
 
@@ -81,7 +60,7 @@ test('failed dependency installation and primary image pull fail their consumers
   const pullError = new Error('MySQL 8.4 pull failed');
   const installError = new Error('pnpm install failed');
   const dependencies = assert.rejects(setup.dependencies(), installError);
-  const worker = assert.rejects(setup.imagesForWorker({ mysql96: false }), pullError);
+  const worker = assert.rejects(setup.mysqlImage(), pullError);
 
   primary.reject(pullError);
   install.reject(installError);

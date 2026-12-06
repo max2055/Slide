@@ -26,4 +26,4 @@ P10 用平台 pool 装配 `BaselineStore`、`registerBaselineRoutes(app, verifyT
 
 纯算法和适配反例：`pnpm --filter slide-api exec vitest run src/operations/baselines/calculator.test.ts src/operations/baselines/source-adapter.test.ts`。
 
-真实 SQL/JWT/HTTP：为隔离的 MySQL 9.6 设置 `OPERATIONS_TEST_MYSQL_PORT`（可选 `OPERATIONS_TEST_MYSQL_PASSWORD`），运行 `pnpm --filter slide-api exec vitest run src/operations/baselines --maxWorkers=1`。测试专属数据库由 fixture 建立和清理；不连接生产库。`P04_REAL_REPORT` 可指定证据 JSON 路径（相对 API cwd）。9.6 是当前 mysql-basic 包的实际支持版本，不能伪造目标版本用 8.4 替代真实来源验收。P10 的 CI 装配需保留此真实来源 gate；未设端口时 SQL suite 明确跳过。
+真实 SQL/JWT/HTTP 使用隔离的 MySQL 8.4。设置 `OPERATIONS_TEST_MYSQL_PORT`（可选 `OPERATIONS_TEST_MYSQL_PASSWORD`），运行 `pnpm --filter slide-api exec vitest run src/operations/baselines --maxWorkers=1`。夹具建立和清理专属测试库。真实来源用例读取服务器版本，通过 `mysql-basic@1.0.0` 与 MySQL 状态采集器验证正式发布和基线查询。`P04_REAL_REPORT` 可指定证据 JSON 路径（相对 API 工作目录）。未设置端口时跳过 SQL 用例。

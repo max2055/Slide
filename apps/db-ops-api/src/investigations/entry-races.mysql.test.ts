@@ -52,7 +52,7 @@ describe.skipIf(!port || port === 3306)('MAX242 final entry boundaries over real
     await pool.query("INSERT INTO roles(id,name) VALUES(8422,'max242-race-reader')");
     await pool.query("INSERT INTO role_permissions(role_id,permission_id) SELECT 8422,id FROM permissions WHERE code IN ('chat:view','instance:view','metric:view','alert:view')");
     await pool.query('INSERT INTO user_roles(user_id,role_id) VALUES(8422,8422)');
-    await pool.query("INSERT INTO database_instances(id,name,host,port,username,password_encrypted,db_type,db_version) VALUES(8422,'race evidence','fixture.invalid',3306,'fixture','unused','mysql','9.6.0')");
+    await pool.query("INSERT INTO database_instances(id,name,host,port,username,password_encrypted,db_type,db_version) VALUES(8422,'race evidence','fixture.invalid',3306,'fixture','unused','mysql','8.4.0')");
     await pool.query("INSERT INTO instance_permissions(user_id,instance_id,access_level) VALUES(8422,8422,'read-only')");
     const event = await alertEventService.createEvent({ event_id: randomUUID(), title: 'Controlled source event', instance_id: resourceId, severity: 'warning' });
     expect(event.success).toBe(true);

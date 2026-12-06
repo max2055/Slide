@@ -12,7 +12,7 @@ import { MysqlMetricStorage, seriesHash } from '../storage.js';
 import { createConfigurationRegistry } from '../config/registry.js';
 import { PolicyService } from '../policy/service.js';
 import { MysqlPolicyStore } from '../policy/store.js';
-import { admin } from '../policy/test-support.js';
+import { admin, pin } from '../policy/test-support.js';
 import { MetricConsumerService, type ConsumerStore } from '../consumers/service.js';
 import { registerMetricConsumerRoutes } from '../consumers/routes.js';
 import { RolloutControl } from './control.js';
@@ -34,7 +34,7 @@ describe.skipIf(!port)('formal 24h history window over MySQL and the real HTTP e
   const seeded: NormalizedObservation[] = [], excluded: NormalizedObservation[] = [];
   const inventory = () => ({ type: 'instance' as const, id: '1', attributes: {
     'db.engine': { value: 'mysql', observed_at: new Date().toISOString(), source: 'fixture' },
-    'db.version': { value: '9.6.0', observed_at: new Date().toISOString(), source: 'fixture' } } });
+    'db.version': { value: '8.4.0', observed_at: new Date().toISOString(), source: 'fixture' } } });
   const iso = (ms: number) => new Date(ms).toISOString();
   const sqlTime = (value: string) => new Date(value).toISOString().slice(0, 23).replace('T', ' ');
   const fixture = sample('db.uptime_seconds');
@@ -67,9 +67,8 @@ describe.skipIf(!port)('formal 24h history window over MySQL and the real HTTP e
     const registry = createConfigurationRegistry();
     const policy = new PolicyService(new MysqlPolicyStore(() => pool), registry,
       { exists: async () => true, inventory: async () => inventory() });
-    const pin = registry.list().find(r => r.package.id === 'mysql-basic' && r.package.version === '2.0.0')!.package;
     await policy.changeBinding(admin, ref, { expected_revision: 0,
-      package: { id: pin.id, version: pin.version, digest: pin.digest },
+      package: pin,
       overrides: { interval_ms: { mode: 'set', value: 60_000 }, timeout_ms: { mode: 'set', value: 5000 } } }, true);
     const store: ConsumerStore = {
       readHistoryWindow: (...args) => formal.readHistoryWindow(...args),
@@ -89,8 +88,7 @@ describe.skipIf(!port)('formal 24h history window over MySQL and the real HTTP e
     definition = (await consumer.discover(admin, ref)).definitions.find(d => d.id === 'db.uptime_seconds')!;
     series = { resource_type: 'instance', resource_id: '1',
       metric: { id: definition.id, semantic_version: definition.semantic_version }, dimensions: {} };
-    await control.initialize(series, { source: 'semantic', read: 'semantic', revision: 1,
-      package: { id: pin.id, version: pin.version, digest: pin.digest } });
+    await control.initialize(series, { source: 'semantic', read: 'semantic', revision: 1, package: pin });
     await control.applied(series, { source: 'semantic', generation: 1, revision: 1 });
 
     to = Math.floor(Date.now() / MINUTE) * MINUTE; from = to - DAY;

@@ -1,28 +1,29 @@
 import { expect, test, type Page } from '@playwright/test';
 import { collectionStatus } from '../src/app/ui/components/metric-test-fixtures.js';
 
-// R1 layout/interaction evidence uses controlled API responses; live business
-// acceptance is deliberately kept in max190-real-collection.spec.ts.
-const pack = { package: { id: 'mysql-basic', version: '2.0.0', digest: 'mysql96', resource_type: 'instance',
-  applicability: [{ attribute: 'db.version', values: ['9.6'] }], collectors: [{ mappings: [{ metric: { id: 'db.uptime_seconds' } }] }] },
+// R1 layout and interaction evidence uses controlled API responses.
+const dbVersion = '8.4.0';
+const supportedVersions = ['5.7', '8.0', '8.4'];
+const pack = { package: { id: 'mysql-basic', version: '1.0.0', digest: 'mysql-basic-1.0.0', resource_type: 'instance',
+  applicability: [{ attribute: 'db.version', values: supportedVersions }], collectors: [{ mappings: [{ metric: { id: 'db.uptime_seconds' } }] }] },
   documentation: [], derived: [], recommendations: { enabled: true, interval_ms: 60000 } };
 const resolved = { settings: { enabled: true, interval_ms: 60000 }, sources: {}, metric_sources: {}, metric_templates: [] };
 async function setup(page: Page, theme: string, tag = '<instances-page></instances-page>') {
   const status = collectionStatus(); status.binding.package = pack.package; status.formal_visibility.state = 'pending';
   status.blockers = ['AWAITING_SAMPLE']; status.coverage = [
     { metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' }, state: 'covered', reason: null },
-    { metric: { id: 'mysql.tables.estimated_allocated_bytes', semantic_version: '1.0.0' }, state: 'unsupported', reason: 'VERSION_UNSUPPORTED' },
+    { metric: { id: 'mysql.tables.estimated_allocated_bytes', semantic_version: '1.0.0' }, state: 'not_covered', reason: 'PACKAGE_NOT_COVERED' },
   ];
   const writes: unknown[] = [];
   await page.route('**/api/**', route => {
     const path = new URL(route.request().url()).pathname;
     if (!path.startsWith('/api/')) return route.continue();
-    if (path === '/api/database/instances') return route.fulfill({ json: [{ id: 1, name: 'mysql-3306', db_type: 'mysql', db_version: '9.6.0', host: '192.0.2.30', port: 3306, username: 'collector', health_status: 'unknown' }] });
+    if (path === '/api/database/instances') return route.fulfill({ json: [{ id: 1, name: 'mysql-3306', db_type: 'mysql', db_version: dbVersion, host: '192.0.2.30', port: 3306, username: 'collector', health_status: 'unknown' }] });
     if (path.endsWith('/hosts')) return route.fulfill({ json: { hosts: [] } });
     if (path === '/api/resources') return route.fulfill({ json: { items: [] } });
     if (path.endsWith('/catalog')) return route.fulfill({ json: { packages: [pack], metrics: [] } });
     if (path.endsWith('/recommendations')) return route.fulfill({ json: { packages: [{ release: pack, compatibility: 'compatible', recommended: true,
-      checks: [{ attribute: 'db.version', value: '9.6.0', supported_values: ['9.6'], status: 'supported' }], coverage: [{ id: 'db.uptime_seconds' }], missing_core_metrics: ['mysql.tables.estimated_allocated_bytes'] }] } });
+      checks: [{ attribute: 'db.version', value: dbVersion, supported_values: supportedVersions, status: 'supported' }], coverage: [{ id: 'db.uptime_seconds' }], missing_core_metrics: ['mysql.tables.estimated_allocated_bytes'] }] } });
     if (path.endsWith('/status')) return route.fulfill({ json: status });
     if (path.endsWith('/groups')) return route.fulfill({ json: { groups: [{ id: 'production', label: '核心数据库', revision: 1 }] } });
     if (path.endsWith('/access')) return route.fulfill({ json: { can_manage: true } });
@@ -48,9 +49,9 @@ for (const width of [390, 1440]) for (const theme of ['light', 'dark']) test(`R1
   await expect(page.getByRole('heading', { name: '编辑数据库实例', exact: true })).toBeFocused();
   await page.getByRole('tab', { name: '监控与采集', exact: true }).click();
   const editor = page.locator('metric-configuration');
-  await expect(editor.getByLabel('采集包 / 模板版本')).toHaveValue('mysql96');
+  await expect(editor.getByLabel('采集包 / 模板版本')).toHaveValue(pack.package.digest);
   await expect(editor.locator('.state-card')).toContainText('MySQL 基础采集');
-  await expect(editor.locator('.coverage-table')).toContainText('版本不支持');
+  await expect(editor.locator('.coverage-table')).toContainText('当前模板未覆盖');
   const grid = await editor.locator('.edit-grid').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length);
   expect(grid).toBe(width > 1100 ? 2 : 1);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

@@ -47,6 +47,7 @@ node scripts/ci/check-secrets.mjs --base HEAD
 ```
 
 - 默认前端地址 `http://localhost:5173`、后端地址 `http://localhost:3000`、Agent WebSocket 地址 `ws://127.0.0.1:28888/ws`；实际地址以运行配置为准。
+- 仓库默认部署、CI 和真实 MySQL 测试使用 8.4。MySQL 测试容器使用 `mysql:8.4` 或固定的 8.4 补丁版本。采集验收使用适用于真实 8.4 的来源包和实际服务端版本。
 - 用上述命令本地启动后端时，dotenv 从 `apps/db-ops-api/.env` 加载配置。部署也可直接注入进程环境变量。数据库连接以 [db-connection.ts](apps/db-ops-api/src/db-connection.ts) 为准；JWT、加密密钥及生产初始化管理员要求以 [security-config.ts](apps/db-ops-api/src/config/security-config.ts) 为准。真实密码或密钥不得写入规则、任务、日志或版本库。
 - 模型配置以 [llm-provider-factory.ts](apps/db-ops-api/src/adapter/llm-provider-factory.ts) 和场景路由为准，不通过旧环境变量绕过已停用的 Provider。配置示例与实际加载、校验代码冲突时以代码为准。
 - 排查运行行为或停止服务前，核对 **PID → 端口 → cwd → 启动命令 → 分支/Commit → 日志文件**。确认进程属于当前任务后优先优雅停止，不按端口直接强杀其他工作树的服务。

@@ -26,7 +26,7 @@ async function startApi(name:string){
   return apiProcess;
 }
 const schedulerOnly=process.env.MAX175_SCHEDULER_ONLY==='1';
-const report:any={version:1,schedulerOnly,mode:'production Fastify/JWT/worker/scheduler/Agent; isolated MySQL 9.6',checks:{},http:[]};
+const report:any={version:1,schedulerOnly,mode:'production Fastify/JWT/worker/scheduler/Agent; isolated MySQL 8.4',checks:{},http:[]};
 async function save(){await writeFile(`${output}/formal-chain-${process.pid}.json`,JSON.stringify(report,null,2));}
 async function request(path:string,body?:any,authorization=token,method=body===undefined?'GET':'POST') {
   const r=await fetch(api+path,{method,headers:{'Content-Type':'application/json',...(authorization?{Authorization:`Bearer ${authorization}`}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
@@ -39,7 +39,7 @@ test.beforeAll(async()=>{
   report.candidate=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
   report.main=execFileSync('git',['rev-parse','origin/main'],{encoding:'utf8'}).trim();
   expect(execFileSync('docker',['inspect','slide-max175-mysql','--format','{{.State.Status}}'],{encoding:'utf8'}).trim()).toBe('exited');
-  execFileSync('docker',['run','-d','--name',targetName,'--publish',`${targetHost}:33176:3306`,'--env','MYSQL_ROOT_PASSWORD','--env','MYSQL_ROOT_HOST','mysql:9.6'],{env:{...process.env,MYSQL_ROOT_PASSWORD:targetRoot,MYSQL_ROOT_HOST:'%'},stdio:'pipe'});targetStarted=true;
+  execFileSync('docker',['run','-d','--name',targetName,'--publish',`${targetHost}:33176:3306`,'--env','MYSQL_ROOT_PASSWORD','--env','MYSQL_ROOT_HOST','mysql:8.4'],{env:{...process.env,MYSQL_ROOT_PASSWORD:targetRoot,MYSQL_ROOT_HOST:'%'},stdio:'pipe'});targetStarted=true;
   report.targetStartup={container:targetName,host:targetHost,port:33176,errors:[]};await save();
   await expect.poll(async()=>{try{const c=await mysql.createConnection({host:targetHost,port:33176,user:'root',password:targetRoot,connectTimeout:1000});await c.end();return true;}catch(e:any){report.targetStartup.errors.push({at:new Date().toISOString(),code:e.code});await save();return false;}},{timeout:180000}).toBe(true);
   targetPool=mysql.createPool({host:targetHost,port:33176,user:'root',password:targetRoot});
@@ -56,7 +56,7 @@ test.beforeAll(async()=>{
   await targetPool.query('CREATE USER ?@\'%\' IDENTIFIED BY ?',[reader,readerPassword]);
   await targetPool.query(`GRANT SELECT,SHOW VIEW ON ${dataSchema}.* TO ?@'%'`,[reader]);
   await targetPool.query("GRANT PROCESS,REPLICATION CLIENT ON *.* TO ?@'%'",[reader]);
-  report.target={host:targetHost,port:33176,container:targetName,image:'mysql:9.6',readonlyUser:reader};
+  report.target={host:targetHost,port:33176,container:targetName,image:'mysql:8.4',readonlyUser:reader};
   // SELECT-only source access; copy existing selected provider unchanged into the disposable database.
   const sharedEnv=dotenv.parse(await readFile('/Users/max/Coding/40-Slide/apps/db-ops-api/.env','utf8'));
   const shared=await mysql.createConnection({host:sharedEnv.DB_HOST,port:Number(sharedEnv.DB_PORT??3306),user:sharedEnv.DB_USER,password:sharedEnv.DB_PASSWORD,database:sharedEnv.DB_NAME});
@@ -107,7 +107,7 @@ test.afterAll(async()=>{
   expect(created.status).toBe(200);instanceId=created.value.id;report.resource={type:'instance',id:instanceId,dataSchema,readonlyUser:reader};
   const connected=await request(`/api/database/instances/${instanceId}/reload`,{});report.connection=connected;expect(connected.status).toBe(200);expect(connected.value.success).toBe(true);
   const catalog=(await request('/api/metrics/config/catalog')).value;
-  const pkg=catalog.packages.find((r:any)=>r.package.id==='mysql-basic'&&r.package.version==='2.0.0').package;const pin={id:pkg.id,version:pkg.version,digest:pkg.digest};
+  const pkg=catalog.packages.find((r:any)=>r.package.id==='mysql-basic'&&r.package.version==='1.0.0').package;const pin={id:pkg.id,version:pkg.version,digest:pkg.digest};
   const policy=`/api/metrics/policy/resources/instance/${instanceId}`;
   const overrides={enabled:'enable',interval_ms:{mode:'set',value:5000},timeout_ms:{mode:'set',value:5000}};
   report.invalidBinding=await request(policy+'/publish',{expected_revision:0,package:pin,overrides:{interval_ms:{mode:'set',value:0}}});expect(report.invalidBinding.status).toBe(400);

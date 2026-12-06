@@ -39,7 +39,7 @@ const revoked: ActorContext = { ...admin, permissions: [] };
 const resource = {
   type: 'instance' as const, id: '1', attributes: {
     'db.engine': { value: 'mysql', observed_at: AT, source: 'resource_configuration' },
-    'db.version': { value: '9.6.0', observed_at: AT, source: 'resource_configuration' },
+    'db.version': { value: '8.4.0', observed_at: AT, source: 'resource_configuration' },
   },
 };
 const registry = createBuiltinRegistry();
@@ -55,7 +55,7 @@ describe.skipIf(!port)('re-pin publication authorization on isolated MySQL', () 
 
   const repository = () => new MySqlTemplateRepository(pool as unknown as TemplateSqlPool);
 
-  /** Version 1 pins mysql-basic@1.0.0, which does not apply to 9.6. */
+  /** The saved template pins mysql-basic@2.0.0, which does not apply to 8.4. */
   async function seed() {
     for (const table of TABLES) await pool.query(`DELETE FROM ${table}`);
     const templates = new MetricTemplateService(repository(), registry,
@@ -64,7 +64,7 @@ describe.skipIf(!port)('re-pin publication authorization on isolated MySQL', () 
     await templates.create(maintenance, { name: 'MySQL by ODBC' });
     const component = await templates.selectMetric(maintenance, TEMPLATE_ID, {
       item_id: ITEM_ID, display_name: 'Uptime',
-      package: { id: 'mysql-basic', version: '1.0.0', digest: digest('1.0.0') },
+      package: { id: 'mysql-basic', version: '2.0.0', digest: digest('2.0.0') },
       metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' },
     });
     const draft = (await repository().getDraft(TEMPLATE_ID))!;
@@ -190,6 +190,7 @@ describe.skipIf(!port)('re-pin publication authorization on isolated MySQL', () 
       expect(after.versions).toEqual([1, 2]);
       expect(after.template.current_published_version).toBe(2);
       const version = await repository().getVersion(TEMPLATE_ID, 2);
+      expect(version!.items[0].collector_ref.package_release).toBe(`mysql-basic@1.0.0#${digest('1.0.0')}`);
       expect(version!.source_chain.actor_id).toBe(admin.userId);
       expect(version!.source_chain.request_id).toBe(admin.requestId);
     } finally { await server.close(); }

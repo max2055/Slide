@@ -700,6 +700,39 @@ describe('MySQL binding host', () => {
     expect((await outcomeOf(db, { stageTriggers: stage })).outcome.kind).toBe('replay');
     expect(stage).toHaveBeenCalledTimes(1);
   });
+
+  it('saves disabled pins without staging trigger evidence and stores fresh capabilities on enable', async () => {
+    const disabled = candidate({ overrides: { ...candidate().overrides, enabled: 'disable' } });
+    const db = await seededDb({ receipt: receiptV2({
+      candidate_digest: await digestFor(disabled), resolution_identity: await identityFor(disabled),
+      items: [], optional_exclusions: [alphaRef, betaRef],
+    }) });
+    const stage = vi.fn(async () => undefined);
+
+    const saved = await outcomeOf(db, { stageTriggers: stage }, request({ candidate: disabled }));
+    expect(saved.outcome).toMatchObject({ kind: 'committed', revision: 5 });
+    expect(stage).not.toHaveBeenCalled();
+    const savedRow = db.bindings.get(RESOURCE_KEY)!;
+    expect(decodeBindingPayload(savedRow.payload)).toMatchObject({
+      binding: { template_pins: disabled.template_pins, overrides: disabled.overrides },
+      pending: { plan: { executable: false, settings: { enabled: false } } },
+      application: { status: 'pending', applied_revision: 4 },
+    });
+    expect(JSON.parse(savedRow.capabilities)).toEqual([{ kept: true }]);
+
+    const enabled = candidate({ revision: 5 });
+    db.receipts.set('receipt-2', receiptV2({
+      receipt_id: 'receipt-2', base_revision: 5, target_revision: 6,
+      candidate_digest: bindingCandidateDigest(await compileFor(enabled), 6, DEP),
+      resolution_identity: await identityFor(enabled),
+    }));
+    const applied = await outcomeOf(db, { stageTriggers: stage },
+      request({ candidate: enabled, receipt_id: 'receipt-2', caller_key: 'caller-2' }));
+    expect(applied.outcome).toMatchObject({ kind: 'committed', revision: 6 });
+    expect(stage).toHaveBeenCalledExactlyOnceWith(6, await identityFor(enabled));
+    expect(JSON.parse(db.bindings.get(RESOURCE_KEY)!.capabilities)).toEqual(supported(alpha, beta));
+  });
+
   it('accepts a real mysql2 pool and connection as the narrow injected port', () => {
     // Compile-time assignments only: no connection is created, nothing is imported at runtime.
     const toPool = (pool: Pool): BindingSqlPool => pool;

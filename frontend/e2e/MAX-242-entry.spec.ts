@@ -50,7 +50,7 @@ const point = (ms: number, value: number, tag: string) => identify({ ...fixture,
   source: { ...fixture.source, attempt_id: `max242-ui-${tag}` } });
 const inventory = () => ({ type: 'instance' as const, id: String(RESOURCE_ID), attributes: {
   'db.engine': { value: 'mysql', observed_at: iso(Date.now()), source: 'fixture' },
-  'db.version': { value: '9.6.0', observed_at: iso(Date.now()), source: 'fixture' } } });
+  'db.version': { value: '8.4.0', observed_at: iso(Date.now()), source: 'fixture' } } });
 
 async function seed(rows: NormalizedObservation[]) {
   for (let i = 0; i < rows.length; i += 200) {
@@ -81,7 +81,7 @@ test.beforeAll(async () => {
   await pool.query('INSERT INTO role_permissions (role_id,permission_id) SELECT 8401,id FROM permissions');
   await pool.query('INSERT INTO user_roles (user_id,role_id) VALUES (8401,8401)');
   await pool.execute(`INSERT INTO database_instances (id,name,environment,db_type,host,port,username,password_encrypted,db_version,status)
-    VALUES (?,?,?,?,?,?,?,?,?,?)`, [RESOURCE_ID, 'MAX242 历史验收实例', 'testing', 'mysql', 'history.fixture.invalid', 3306, 'fixture', 'unused', '9.6.0', 'active']);
+    VALUES (?,?,?,?,?,?,?,?,?,?)`, [RESOURCE_ID, 'MAX242 历史验收实例', 'testing', 'mysql', 'history.fixture.invalid', 3306, 'fixture', 'unused', '8.4.0', 'active']);
 
   await pool.execute("INSERT INTO users(id,username,password_hash) VALUES(8402,'max242-other',?)", [hash]);
   await pool.query("INSERT INTO roles(id,name) VALUES(8402,'max242-bounded-reader')");
@@ -101,7 +101,7 @@ test.beforeAll(async () => {
   const registry = createConfigurationRegistry();
   const policy = new PolicyService(new MysqlPolicyStore(() => pool), registry,
     { exists: async () => true, inventory: async () => inventory() });
-  const pin = registry.list().find(r => r.package.id === 'mysql-basic' && r.package.version === '2.0.0')!.package;
+  const pin = registry.list().find(r => r.package.id === 'mysql-basic' && r.package.version === '1.0.0')!.package;
   await policy.changeBinding(admin as any, { type: 'instance', id: RESOURCE_ID }, { expected_revision: 0,
     package: { id: pin.id, version: pin.version, digest: pin.digest },
     overrides: { interval_ms: { mode: 'set', value: MINUTE }, timeout_ms: { mode: 'set', value: 5000 } } }, true);

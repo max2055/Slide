@@ -48,16 +48,14 @@ export async function probe(port, connect, queryTimeout = 10_000) {
   return { ready: !error, elapsedMs: Math.round(performance.now() - started), ...(error ? { error: driverError(error) } : {}) };
 }
 
-export function waitForMysql(targets, connect, onAttempt, retryDelay = () => delay(1_000)) {
-  return Promise.all(targets.map(async ({ port, label }) => {
-    for (let attempt = 1; attempt <= 60; attempt++) {
-      const result = await probe(port, connect);
-      onAttempt({ label, attempt, ...result });
-      if (result.ready) return true;
-      if (attempt < 60) await retryDelay();
-    }
-    return false;
-  }));
+export async function waitForMysql(port, connect, onAttempt, retryDelay = () => delay(1_000)) {
+  for (let attempt = 1; attempt <= 60; attempt++) {
+    const result = await probe(port, connect);
+    onAttempt({ label: 'primary', attempt, ...result });
+    if (result.ready) return true;
+    if (attempt < 60) await retryDelay();
+  }
+  return false;
 }
 
 function docker(args) {
@@ -66,7 +64,7 @@ function docker(args) {
 }
 
 export function snapshot(container, directory, phase, execute = docker) {
-  if (!/^slide-t12-[0-9]+-[0-9]+(?:-operations)?$/.test(container)) throw new Error('Invalid T12 container identity');
+  if (!/^slide-t12-[0-9]+-[0-9]+$/.test(container)) throw new Error('Invalid T12 container identity');
   // Never request full inspect, Config.Env, State.Error or Docker stderr.
   const state = execute(['inspect', '--format', '{"status":{{json .State.Status}},"running":{{json .State.Running}},"oomKilled":{{json .State.OOMKilled}},"exitCode":{{json .State.ExitCode}},"memoryBytes":{{json .HostConfig.Memory}}}', container]);
   const logs = execute(['logs', '--tail', '80', container]);
@@ -92,20 +90,14 @@ export async function main(args) {
     return result.ready ? 0 : 1;
   }
   if (action === 'wait-for-mysql') {
-    if (rest.length < 1 || rest.length > 2) throw new Error('Invalid T12 probe targets');
-    const labels = ['primary', 'operations'];
-    const targets = rest.map((value, i) => {
-      const port = Number(value);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid T12 probe port');
-      return { port, label: labels[i] };
-    });
+    const port = Number(rest[0]);
+    if (rest.length !== 1 || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid T12 probe port');
     const mysql = require('mysql2/promise');
-    const ready = await waitForMysql(targets, mysql.createConnection, attempt => {
+    const ready = await waitForMysql(port, mysql.createConnection, attempt => {
       record(directory, { event: 'readiness', node: process.version, ...attempt });
     });
-    if (!ready[0]) console.error('Isolated T12 MySQL unavailable');
-    if (ready[1] === false) console.error('Isolated Operations MySQL9.6 unavailable');
-    return ready.every(Boolean) ? 0 : 1;
+    if (!ready) console.error('Isolated T12 MySQL unavailable');
+    return ready ? 0 : 1;
   }
   if (action === 'snapshot') return snapshot(rest[0], directory, rest[1]);
   if (action === 'stage') {

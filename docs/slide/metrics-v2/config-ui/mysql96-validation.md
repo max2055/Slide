@@ -1,5 +1,7 @@
 # MAX-156：MySQL 9.6 采集绑定验证
 
+> 本文记录历史验收。现行 CI 和 MySQL 测试使用 8.4，本文的 9.6 专项命令已退役。见 [CI 规则](../../../../scripts/ci/README.md)。
+
 ## 交付范围
 
 `mysql-basic@2.0.0` 是显式选择的独立不可变版本，仅适用于 MySQL 9.6，提供 `db.uptime_seconds`。既有 `mysql-basic@1.0.0`、`1.1.0` 及其他包保持原 digest 和行为，不自动升级现有绑定。

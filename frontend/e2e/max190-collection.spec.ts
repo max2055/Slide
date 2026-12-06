@@ -2,12 +2,14 @@ import { expect, test, type Page } from '@playwright/test';
 import { collectionStatus } from '../src/app/ui/components/metric-test-fixtures.js';
 
 // Controlled exceptional-state evidence. Normal live collection is validated separately.
-const pack = { package: { id: 'mysql-basic', version: '2.0.0', digest: 'mysql96', resource_type: 'instance', applicability: [] },
+const supportedVersions = ['5.7', '8.0', '8.4'];
+const pack = { package: { id: 'mysql-basic', version: '1.1.0', digest: 'mysql-basic-1.1.0', resource_type: 'instance',
+  applicability: [{ attribute: 'db.version', values: supportedVersions }] },
   documentation: [], derived: [], recommendations: { enabled: true, interval_ms: 60000 } };
-const old = { ...pack, package: { ...pack.package, digest: 'mysql8', version: '1.1.0' } };
+const old = { ...pack, package: { ...pack.package, digest: 'mysql-basic-1.0.0', version: '1.0.0' } };
 const recommendations = { resource: { type: 'instance', id: 1 }, evaluated_at: '2026-10-16T00:00:00Z', packages: [old, pack].map((release, i) => ({
-  release, compatibility: i ? 'compatible' : 'incompatible', recommended: !!i,
-  checks: [{ attribute: 'db.version', value: '9.6.0', supported_values: i ? ['9.6'] : ['5.7', '8.0', '8.4'], status: i ? 'supported' : 'unsupported' }],
+  release, compatibility: 'compatible', recommended: !!i,
+  checks: [{ attribute: 'db.version', value: '8.4.0', supported_values: supportedVersions, status: 'supported' }],
   coverage: [{ id: 'db.uptime_seconds', semantic_version: '1.0.0' }], missing_core_metrics: [],
 })) };
 const resolved = { settings: { enabled: true, interval_ms: 60000 }, sources: {}, metric_sources: {}, metric_templates: [] };
@@ -16,7 +18,7 @@ type Scenario = typeof scenarios[number];
 
 async function setup(page: Page, scenario: Scenario, theme: string) {
   const status = collectionStatus(scenario === 'unbound' ? 'unbound' : 'bound');
-  status.binding.package = scenario === 'unbound' ? null : pack.package;
+  status.binding.package = scenario === 'unbound' ? null : scenario === 'partial' ? old.package : pack.package;
   status.coverage = [{ metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' }, state: 'covered', reason: null }];
   if (scenario === 'partial') status.coverage.push({ metric: { id: 'mysql.tables.estimated_allocated_bytes', semantic_version: '1.0.0' }, state: 'not_covered', reason: 'PACKAGE_NOT_COVERED' });
   if (scenario === 'unknown') { status.formal_visibility.state = 'pending'; status.blockers = ['CAPABILITY_UNKNOWN', 'AWAITING_SAMPLE']; status.collection.state = 'unknown'; }
@@ -40,7 +42,7 @@ async function setup(page: Page, scenario: Scenario, theme: string) {
     if (path.endsWith('/activate')) return route.fulfill({ json: { published: true, status } });
     if (path.endsWith('/effective')) return route.fulfill({ json: { resolved } });
     return scenario === 'unbound' ? route.fulfill({ status: 404, json: { error: 'POLICY_NOT_FOUND' } })
-      : route.fulfill({ json: { binding: { package: pack.package, revision: 1, group_id: null, overrides: { interval_ms: { mode: 'set', value: 30000 } } }, resolved, application: { status: 'applied', applied_revision: 1 } } });
+      : route.fulfill({ json: { binding: { package: status.binding.package, revision: 1, group_id: null, overrides: { interval_ms: { mode: 'set', value: 30000 } } }, resolved, application: { status: 'applied', applied_revision: 1 } } });
   });
   await page.route('**/max190-fixture', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><html lang="zh-CN" data-theme="claw" data-theme-mode="${theme}"><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body style="margin:0;padding:16px;background:var(--bg);color:var(--text)">
     <main style="max-width:1100px;margin:auto"><resource-collection-section resourceid="1"></resource-collection-section></main><app-toast-container></app-toast-container>
@@ -77,7 +79,7 @@ for (const width of [390, 1440]) for (const theme of ['light', 'dark']) test(`au
     if (!path.startsWith('/api/')) return route.continue();
     if (path === '/api/resources') return route.fulfill({ json: { items: [{ resource: { type: 'instance', id: 1 }, label: 'MySQL 采集验收', attributes: { host: 'db.example' } }] } });
     if (path.endsWith('/audit')) return route.fulfill({ status: state === 'forbidden' ? 403 : 200, json: state === 'normal'
-      ? [{ action: 'binding.publish', revision: 7, at: '2026-10-16T08:00:00Z', configuration: { package: { id: 'mysql-basic', version: '2.0.0' }, overrides: { enabled: 'enable' } } }]
+      ? [{ action: 'binding.publish', revision: 7, at: '2026-10-16T08:00:00Z', configuration: { package: { id: pack.package.id, version: pack.package.version }, overrides: { enabled: 'enable' } } }]
       : state === 'empty' ? [] : {} });
     return route.fulfill({ json: path.endsWith('/groups') ? { groups: [] } : { packages: [], metrics: [] } });
   });

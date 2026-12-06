@@ -12,6 +12,7 @@ import Fastify from 'fastify';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { MigrationRunner } from '../../migrations/runner.js';
 import { dbConnection } from '../../db-connection.js';
+import { mysqlCounterTransport } from '../../metrics/config/mysql-counter.js';
 import { createConfigurationRegistry } from '../../metrics/config/registry.js';
 import { PolicyService } from '../../metrics/policy/service.js';
 import { MysqlPolicyStore } from '../../metrics/policy/store.js';
@@ -25,13 +26,17 @@ import { collectSource, evaluateSource, assertSourceInventory, sourceHostClock }
 const port = Number(process.env.V23_SOURCE_TEST_MYSQL_PORT ?? 0);
 describe.skipIf(!port)('source package production orchestration (synthetic SSH/local SQL)', () => {
   const database = `slide_v23_source_${randomBytes(8).toString('hex')}`;
-  let root: Pool, pool: Pool;
+  let root: Pool, pool: Pool, mysqlVersion: string;
   const config = () => ({ ...sourceTestConfig(), database, maxMetricJobs: 8 });
   const rows = async (sql: string, values: any[] = []) => (await pool.execute<RowDataPacket[]>(sql, values))[0];
   const inventory = (type: 'server' | 'instance', id: number): Resource => ({ type, id: String(id), attributes:
-    Object.fromEntries(Object.entries(type === 'server' ? { 'os.family': 'linux' } : { 'db.engine': 'mysql', 'db.version': '9.6.0' })
-      .map(([key, value]) => [key, { value, observed_at: new Date().toISOString(), source: 'synthetic_transport' }])) });
+    Object.fromEntries(Object.entries(type === 'server' ? { 'os.family': 'linux' } : { 'db.engine': 'mysql', 'db.version': mysqlVersion })
+      .map(([key, value]) => [key, { value, observed_at: new Date().toISOString(), source: type === 'server' ? 'synthetic_transport' : 'real_driver' }])) });
   const sample = JSON.parse(readFileSync(new URL('../../../../../docs/slide/metrics-v2/host/fixtures.json', import.meta.url), 'utf8')).samples[0];
+  const mysqlTransport = mysqlCounterTransport(async (sql, timeout) => {
+    const [rows] = await root.query({ sql, timeout });
+    return { rows };
+  });
   const access: CollectorAccess = { resolve: async ref => ({ resource: inventory(ref.type as 'server' | 'instance', ref.id),
     credential_ref: 'credential:synthetic-local-only', evidence: {}, resolve: async () => ref.type === 'server'
       ? { method: 'ssh', client: {} as never, pool: { execCommands: async (_client, commands) => commands.map(command => {
@@ -43,9 +48,12 @@ describe.skipIf(!port)('source package production orchestration (synthetic SSH/l
         else throw new Error('unexpected synthetic SSH command');
         return { stdout, stderr: '', exitCode: 0, signal: null, truncated: false };
       }) } }
-      : { method: 'sql', pool: { query: options => root.query(options) } } }) };
+      : mysqlTransport }) };
   beforeAll(async () => {
     root = mysql.createPool({ host: '127.0.0.1', port, user: 'root', password: '', timezone: 'Z' });
+    const [[{ version }]] = await root.query<RowDataPacket[]>('SELECT VERSION() AS version');
+    expect(version, 'V23_SOURCE_TEST_MYSQL_PORT must point to MySQL 8.4').toMatch(/^8\.4\./);
+    mysqlVersion = version;
     await root.query(`CREATE DATABASE ${database}`);
     pool = mysql.createPool({ host: '127.0.0.1', port, user: 'root', password: '', database, timezone: 'Z', connectionLimit: 16 });
     pool.on('connection', c => c.query("SET time_zone='+00:00'"));
@@ -58,17 +66,18 @@ describe.skipIf(!port)('source package production orchestration (synthetic SSH/l
     await rows("INSERT INTO role_permissions(role_id,permission_id) SELECT 102,id FROM permissions WHERE code IN ('chat:view','instance:view','servers:view','metric:view','alert:view','config:view')");
     await rows('INSERT INTO user_roles(user_id,role_id) VALUES(101,101),(102,102)');
     await rows("INSERT INTO servers(id,host,port,label,credential_type,credential_encrypted,host_key_fingerprint,os_type,collection_enabled) VALUES(3,'192.168.49.130',22,'synthetic only','password','unused',?,'rhel',1)", [config().target.hostFingerprint]);
-    await rows("INSERT INTO database_instances(id,name,host,port,username,password_encrypted,db_type,status) VALUES(101,'local only','127.0.0.1',3308,'unused','unused','mysql','active')");
+    await rows("INSERT INTO database_instances(id,name,host,port,username,password_encrypted,db_type,db_version,status) VALUES(101,'local only','127.0.0.1',3308,'unused','unused','mysql',?,'active')", [mysqlVersion]);
     await rows("INSERT INTO instance_permissions(user_id,instance_id,access_level) VALUES(101,101,'read-write'),(102,101,'read-only')");
     const packages = createConfigurationRegistry();
     const policies = new PolicyService(new MysqlPolicyStore(() => pool), packages,
       { exists: async () => true, inventory: async ref => inventory(ref.type as 'server' | 'instance', ref.id) });
-    for (const [type, id, packageId, version] of [['server', 3, 'linux-host', '1.0.0'], ['instance', 101, 'mysql-basic', '2.0.0']] as const) {
-      const release = packages.list().find(p => p.package.id === packageId && p.package.version === version)!;
+    for (const [type, id, packageId] of [['server', 3, 'linux-host'], ['instance', 101, 'mysql-basic']] as const) {
+      const release = packages.list().find(p => p.package.id === packageId && p.package.version === '1.0.0')!;
       const pin = release.package;
       const metrics = type === 'server' ? Object.fromEntries(pin.collectors.flatMap(c => c.mappings)
         .filter(m => !['host.filesystem.used_bytes', 'host.filesystem.size_bytes', 'linux.filesystem.used_ratio'].includes(m.metric.id))
-        .map(m => [`${m.metric.id}@${m.metric.semantic_version}`, 'disable'])) : {};
+        .map(m => [`${m.metric.id}@${m.metric.semantic_version}`, 'disable']))
+        : { 'mysql.queries.total@1.0.0': 'disable' as const, 'mysql.queries.per_second@1.0.0': 'disable' as const };
       await policies.changeBinding(admin, { type, id }, { expected_revision: 0,
         package: { id: pin.id, version: pin.version, digest: pin.digest }, overrides: { metrics,
           interval_ms: { mode: 'set', value: 1000 }, timeout_ms: { mode: 'set', value: 1000 } } }, true);
@@ -79,7 +88,10 @@ describe.skipIf(!port)('source package production orchestration (synthetic SSH/l
   afterAll(async () => {
     vi.doUnmock('../../investigations/alert-bridge.js');
     vi.restoreAllMocks(); await pool?.end();
-    if (root) { await root.query(`DROP DATABASE ${database}`); await root.end(); }
+    if (root) {
+      try { if (pool) await root.query(`DROP DATABASE ${database}`); }
+      finally { await root.end(); }
+    }
   });
   it('collects both targets through the production path, then admits one formal alert/event/request without dispatch', async () => {
     // Regress slow cold loading without changing the production implementation,
