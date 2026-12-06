@@ -617,6 +617,23 @@ describe('legacy readers refuse a stored template row (shared fence)', () => {
     return { db, store };
   };
 
+  it('keeps saved disabled pins out of scheduler candidates and legacy readers', async () => {
+    const disabled = candidate({ overrides: { ...candidate().overrides, enabled: 'disable' } });
+    const db = new FakeDatabase();
+    db.seed();
+    db.receipts.set('receipt-1', await boundReceipt({
+      candidate_digest: await digestFor(disabled), resolution_identity: await identityFor(disabled),
+      items: [], optional_exclusions: [alphaRef, betaRef],
+    }));
+    const { store, pool } = makeStore(db);
+    expect(await store.templateGateway().apply(request({ candidate: disabled })))
+      .toMatchObject({ kind: 'committed', revision: 5 });
+
+    const schedulerStore = new MysqlScheduleStore(asPool(pool), fixtureRegistry());
+    expect(await schedulerStore.scan()).toEqual({ published: [], templates: [], hasDisabledTemplates: true, rejected: [] });
+    expect(await rejection(schedulerStore.list())).toBe(TEMPLATE_BINDING_UNSUPPORTED);
+  });
+
   it('fences policy reads, writes, report paths and audits with zero writes', async () => {
     const { db, store } = await seedApplied();
     const policy = policyOf(store);

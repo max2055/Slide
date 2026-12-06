@@ -343,6 +343,11 @@ export class NativeTemplateConfiguration extends LitElement {
   private canWrite() { return this.canManage && !this.connectionPending; }
   /** The exact intent the current draft would apply; 0 is an unbound resource. */
   private firstBinding() { return this.binding?.source === 'unbound'; }
+  private savedWithoutEnabling() {
+    const binding = this.binding;
+    return binding?.source === 'template' && binding.template_pins.length > 0
+      && binding.configuration?.overrides.enabled === 'disable' && binding.pending?.plan.settings.enabled === false;
+  }
   private currentPending() { return this.pendingFor(this.intentIdentity()); }
 
   private async load() {
@@ -677,14 +682,13 @@ export class NativeTemplateConfiguration extends LitElement {
     this.busy = true; this.error = ''; this.previewIssue = null;
     let probeFailure: unknown = null;
     try {
-      // An unbound or explicitly stopped resource needs fresh capability facts through a
-      // real bounded read-only probe before asking for the preview. Save-only
-      // (explicitly disabled) needs no capability evidence.
+      // First binding and re-enabling a disabled configuration need fresh
+      // capability evidence. An explicitly disabled draft needs no target read.
       const stopped = this.binding?.source === 'template' && this.binding.template_pins.length === 0
         && this.binding.application?.status === 'applied'
         && this.binding.application.applied_revision === this.binding.revision
         && this.binding.pending?.plan.settings.enabled === false;
-      if ((this.firstBinding() || stopped) && this.settings.enabled !== 'disable') {
+      if ((this.firstBinding() || stopped || this.savedWithoutEnabling()) && this.settings.enabled !== 'disable') {
         try {
           await probeTemplateBinding(this.resourceType, this.resourceId, this.requestBody());
         } catch (error) {
@@ -699,17 +703,20 @@ export class NativeTemplateConfiguration extends LitElement {
       if (!current()) return;
       this.preview = preview; this.previewStale = false; this.trial = null; this.step = 1;
       this.dirty = true;
-      if (!preview.executable) this.error = probeFailure
+      if (!preview.executable && !this.saveOnly()) this.error = probeFailure
         ? nativeError(probeFailure)
         : '当前固定版本对此外对象的采集不可执行；请解决下方标记的不兼容项。';
     } catch (error) {
       if (current()) this.flowError(error);
     } finally { if (generation === this.generation) this.busy = false; }
   }
-  private trialReady() { return !!this.preview && (this.preview.executable || (!this.selected.length && this.settings.enabled === 'disable')) && !this.previewStale && !this.busy; }
+  private trialReady() { return !!this.preview && (this.preview.executable || this.saveOnly()) && !this.previewStale && !this.busy; }
   private trialPassed() { return nativeTrialPassed(this.trial); }
-  private saveOnly() { return !!this.preview && this.preview.settings.enabled === false; }
-  private applyReady() { return !!this.trial?.receipt_id && !this.previewStale && (this.trialPassed() || this.saveOnly()); }
+  private saveOnly() { return this.settings.enabled === 'disable' && this.preview?.settings.enabled === false; }
+  private applyReady() {
+    return !!this.trial?.receipt_id && !this.previewStale
+      && (this.saveOnly() ? this.selected.length === 0 || this.trial.decision === 'disabled' : this.trialPassed());
+  }
   private async runTrial() {
     if (!this.trialReady()) return;
     const generation = this.generation;
@@ -955,10 +962,12 @@ export class NativeTemplateConfiguration extends LitElement {
   private async handleApplyResult(result: TemplateApplyResult, key: string, generation: number) {
     if (result.kind === 'committed' || result.kind === 'replay') {
       const revision = result.kind === 'committed' ? result.revision : result.target_revision;
+      const savedDisabled = this.saveOnly() && this.selected.length > 0;
       this.settleIntent(key);
       this.dirty = false;
       this.trial = null; this.preview = null; this.previewStale = false;
-      showToast(result.kind === 'committed' ? '配置已发布，正在确认应用与正式数据状态' : '上次发布已提交，未重复执行', 'success');
+      showToast(result.kind === 'replay' ? '上次发布已提交，未重复执行'
+        : savedDisabled ? '配置已保存，采集保持停用' : '配置已发布，正在确认应用与正式数据状态', 'success');
       const resource = this.refKey();
       await this.load();
       if (this.refKey() !== resource || !this.loaded) return;
@@ -1079,6 +1088,7 @@ export class NativeTemplateConfiguration extends LitElement {
       await this.queryCollect(this.generation, stored.key, principal, false);
       return;
     }
+    if (this.savedWithoutEnabling()) return;
     const key = this.collectPendingKey ?? stored?.key
       ?? `collect-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     if (!stored && !this.collectPendingKey && !this.persistCollect(principal, key, revision)) {
@@ -1266,8 +1276,9 @@ export class NativeTemplateConfiguration extends LitElement {
   }
 
   private renderPreview() {
+    const saveOnly = this.saveOnly();
     return html`<app-card><div class="section-title"><h2>检查：组合项、兼容性与冲突</h2>
-      ${this.preview ? html`<app-badge variant=${this.preview.executable && !this.previewStale ? 'ok' : 'warn'}>${this.previewStale ? '需重新检查' : this.preview.executable ? '可试采' : '不可执行'}</app-badge>` : nothing}</div>
+      ${this.preview ? html`<app-badge variant=${(this.preview.executable || saveOnly) && !this.previewStale ? 'ok' : 'warn'}>${this.previewStale ? '需重新检查' : saveOnly ? '可核对停用配置' : this.preview.executable ? '可试采' : '不可执行'}</app-badge>` : nothing}</div>
       ${this.previewIssue ? html`<div class="notice error" role="alert"><p>${this.previewIssue.message}</p><p class="muted">错误码：${this.previewIssue.code}</p>
         ${this.previewIssue.code === 'PREFLIGHT_CANONICAL_CONFLICT' ? html`<ul>${this.conflictRows().map(conflict => html`<li>${String((conflict.canonical_metric as { id?: string })?.id ?? '指标')} 同时由
           ${((conflict.providers as Array<{ template_id: string; item_id: string }>) ?? []).map(provider => `${provider.template_id}/${provider.item_id}`).join('、')} 提供；请取消其中一个模板。</li>`)}</ul>` : nothing}
@@ -1278,7 +1289,8 @@ export class NativeTemplateConfiguration extends LitElement {
       ${this.error ? html`<p class="notice error" role="alert">${this.error}</p>` : nothing}
       ${!this.preview && !this.previewIssue ? html`<p class="muted">选择监控模板后执行“检查配置”，这里会显示每个监控项、单位、采集实现与兼容结论。</p>` : nothing}
       ${this.preview ? html`
-        <p role="status">${this.preview.executable ? '所选模板对当前对象可执行；试采仍会重新验证连接、权限和样本。' : '所选模板不可执行；请处理不兼容项后重新检查。'}
+        <p role="status">${saveOnly ? '采集已在此配置中停用。核对时不会读取目标。'
+          : this.preview.executable ? '所选模板对当前对象可执行；试采仍会重新验证连接、权限和样本。' : '所选模板不可执行；请处理不兼容项后重新检查。'}
           预计每小时逻辑读取 ${this.preview.budget.requests_per_hour_estimate} 次，序列上限 ${this.preview.budget.estimated_series_upper_bound}。</p>
         <h3>监控项</h3><div class="scroll"><app-data-table .columns=${[
           { key: 'template', label: '模板' }, { key: 'metric', label: '指标' }, { key: 'unit', label: '单位' }, { key: 'interval', label: '采集周期' },
@@ -1313,9 +1325,10 @@ export class NativeTemplateConfiguration extends LitElement {
   }
 
   private renderTrial() {
-    return html`<app-card><div class="section-title"><h2>试采：逐项读取、转换、单位与样本</h2>
-      ${this.trial ? html`<app-badge variant=${this.trialPassed() ? 'ok' : 'warn'}>${this.trialPassed() ? '试采通过' : label(this.trial.decision)}</app-badge>` : nothing}</div>
-      ${!this.trial ? html`<p class="muted">检查通过后执行试采；试采直接读取目标，只写试用凭证，不写正式历史、事件或通知。</p>` : html`
+    return html`<app-card><div class="section-title"><h2>${this.saveOnly() && this.selected.length ? '停用配置核对' : '试采：逐项读取、转换、单位与样本'}</h2>
+      ${this.trial ? html`<app-badge variant=${this.trialPassed() || this.trial.decision === 'disabled' ? 'ok' : 'warn'}>${this.trialPassed() ? '试采通过' : label(this.trial.decision)}</app-badge>` : nothing}</div>
+      ${!this.trial ? html`<p class="muted">${this.saveOnly() ? '核对停用配置后可以保存，核对只签发本次配置的凭证。'
+        : '检查通过后执行试采；试采直接读取目标，只写试用凭证，不写正式历史、事件或通知。'}</p>` : html`
         <p role="status">${this.trial.decision === 'disabled' ? '已按停用配置验证，不执行采集。' : this.trialPassed()
           ? '有效样本门禁通过；正式数据仍需等待应用后的真实采集。'
           : '试采未满足启用门禁：必要项必须读取、转换、单位校验全部通过并返回有效值；可选项排除见下。'}</p>
@@ -1342,6 +1355,7 @@ export class NativeTemplateConfiguration extends LitElement {
 
   private renderCollect() {
     const isTemplate = this.binding?.source === 'template';
+    const savedDisabled = this.savedWithoutEnabling();
     const state = this.collectResult?.state;
     const task = this.collectResult?.task;
     const samples = this.collectResult?.samples ?? [];
@@ -1352,15 +1366,16 @@ export class NativeTemplateConfiguration extends LitElement {
         ${collectStateLabels[state] ?? state}</app-badge>` : nothing}</div>
       <p class="muted">立即采集只执行当前已发布的监控模板配置；任务受理、任务完成与样本成功分别显示。结果里的样本只属于这一次任务，不会用其他采集的最新值代替。</p>
       ${!isTemplate ? html`<p class="muted">尚未绑定监控模板，不能立即采集。</p>` : nothing}
+      ${savedDisabled ? html`<p class="muted">采集已停用，启用后可立即采集。</p>` : nothing}
       ${isTemplate && this.dirty ? html`<p class="notice" role="status">有未发布的修改：立即采集不会执行这些草稿，只采集当前已发布配置。请先放弃或应用修改。</p>` : nothing}
       ${this.collectStorageError ? html`<p class="notice error" role="alert">${this.collectStorageError}</p>` : nothing}
       ${this.collectError ? html`<p class="notice error" role="alert">${this.collectError}</p>` : nothing}
       <div class="actions">
-        <button class="btn-primary" .disabled=${this.busy || this.collectBusy || !this.canWrite() || this.dirty || !isTemplate || !!pending}
+        <button class="btn-primary" .disabled=${this.busy || this.collectBusy || !this.canWrite() || this.dirty || !isTemplate || savedDisabled || !!pending}
           @click=${() => void this.collectNow()}>${this.collectBusy ? '采集中…' : '立即采集'}</button>
         ${pending ? html`<button class="btn" .disabled=${this.collectBusy}
           @click=${() => this.queryPendingCollect()}>查询本次任务</button>` : nothing}
-        ${pending ? html`<button class="btn" .disabled=${this.collectBusy}
+        ${pending ? html`<button class="btn" .disabled=${this.collectBusy || savedDisabled}
           @click=${() => void this.collectNow()}>重试同一请求</button>` : nothing}
       </div>
       ${task ? html`<dl class="facts">
@@ -1393,25 +1408,28 @@ export class NativeTemplateConfiguration extends LitElement {
     const stopped = binding?.source === 'template' && binding.template_pins.length === 0
       && applicationStatus === 'applied' && appliedRevision === publishedRevision
       && binding.pending?.plan.settings.enabled === false;
+    const savedDisabled = this.savedWithoutEnabling();
+    const disabled = stopped || savedDisabled;
     const pending = applicationStatus === 'applied' && appliedRevision !== null && appliedRevision === (binding?.pending?.target_revision ?? publishedRevision)
       ? null : binding?.pending;
     const firstObserved = status?.formal_visibility.first_observed_at ?? status?.formal_visibility.last_observed_at ?? null;
     const lastObserved = status?.formal_visibility.last_observed_at ?? null;
     return html`<app-card class="state-card"><span class="eyebrow">当前权威状态</span>
-      ${stopped ? html`<app-badge variant="muted">采集已停用</app-badge>` : status ? html`<app-badge variant=${status.formal_visibility.state === 'available' ? 'ok' : 'muted'}>
+      ${disabled ? html`<app-badge variant="muted">采集已停用</app-badge>` : status ? html`<app-badge variant=${status.formal_visibility.state === 'available' ? 'ok' : 'muted'}>
         ${status.formal_visibility.state === 'pending' ? '等待正式数据' : statusLabel(status.formal_visibility.state)}</app-badge>` : nothing}
       <dl class="facts">
         <div><dt>配置来源</dt><dd>${binding ? (binding.source === 'template' ? '监控模板' : '未绑定') : '未知'}</dd></div>
         <div><dt>保存</dt><dd>${this.dirty ? '有未保存修改' : '无未保存修改'}</dd></div>
         <div><dt>发布（已提交）</dt><dd>${publishedRevision ?? '—'}${binding?.published_at ? html` · ${new Date(binding.published_at).toLocaleString('zh-CN')}` : nothing}</dd></div>
-        <div><dt>等待应用</dt><dd>${pending ? `目标配置 ${pending.target_revision} · ${new Date(pending.decided_at).toLocaleString('zh-CN')}` : '无待应用变更'}</dd></div>
+        <div><dt>等待应用</dt><dd>${savedDisabled ? '停用配置已保存' : pending ? `目标配置 ${pending.target_revision} · ${new Date(pending.decided_at).toLocaleString('zh-CN')}` : '无待应用变更'}</dd></div>
         <div><dt>调度应用</dt><dd>${applicationStatus ? `${statusLabel(applicationStatus)} · 已应用 ${appliedRevision ?? '—'}` : '未知'}</dd></div>
-        <div><dt>${stopped ? '历史首样本' : '首次正式样本'}</dt><dd>${firstObserved ? new Date(firstObserved).toLocaleString('zh-CN') : status ? '尚未收到正式首样本' : '未知'}</dd></div>
-        <div><dt>${stopped ? '历史最近样本' : '最近正式样本'}</dt><dd>${lastObserved ? new Date(lastObserved).toLocaleString('zh-CN') : status ? '尚未收到正式样本' : '未知'}</dd></div>
-        <div><dt>${stopped ? '历史正式采集' : '正式采集'}</dt><dd>${status ? statusLabel(status.formal_visibility.state) : '未知'}${status?.formal_visibility.generation ? ` · 第 ${status.formal_visibility.generation} 代` : ''}</dd></div>
+        <div><dt>${disabled ? '历史首样本' : '首次正式样本'}</dt><dd>${firstObserved ? new Date(firstObserved).toLocaleString('zh-CN') : status ? '尚未收到正式首样本' : '未知'}</dd></div>
+        <div><dt>${disabled ? '历史最近样本' : '最近正式样本'}</dt><dd>${lastObserved ? new Date(lastObserved).toLocaleString('zh-CN') : status ? '尚未收到正式样本' : '未知'}</dd></div>
+        <div><dt>${disabled ? '历史正式采集' : '正式采集'}</dt><dd>${status ? statusLabel(status.formal_visibility.state) : '未知'}${status?.formal_visibility.generation ? ` · 第 ${status.formal_visibility.generation} 代` : ''}</dd></div>
       </dl>
       <p class="muted">已发布、等待应用、已应用、等待首样本与正式采集分别确认；配置发布成功或 API 返回 200 不代表健康。</p>
       ${stopped ? html`<p class="muted" role="status">当前配置已停止采集；历史正式采集保留停止前采集代次的状态，不代表当前配置等待应用或产生了新样本。</p>` : nothing}
+      ${savedDisabled ? html`<p class="muted" role="status">所选模板已保存。启用采集前需重新检查配置和试采。</p>` : nothing}
       ${status ? renderCollectionStatus(status) : html`<p>采集状态未知</p>`}
       ${this.applyResult ? html`<p role="status">${this.applyResult.replayed ? '已确认上次发布提交' : '配置已提交'}，目标版本 ${this.applyResult.revision}；应用与正式数据状态以左侧事实为准。</p>` : nothing}
       ${this.unresolved.length ? html`<p class="notice" role="status">上次发布结果尚未确认：请求可能仍在处理或结果未知。请查询发布结果，确认前不要重复发布。
@@ -1426,6 +1444,8 @@ export class NativeTemplateConfiguration extends LitElement {
   }
 
   render() {
+    const disabledDraft = this.settings.enabled === 'disable';
+    const verifyDisabled = disabledDraft && this.selected.length > 0;
     return html`<style>${sharedFieldStyles}${collectionFactsStyles}${collectionLayoutStyles}${NativeTemplateConfiguration.componentStyles.map(style => style.cssText).join('')}</style>
       ${!this.loaded && !this.error ? html`<div class="notice" role="status">正在读取采集配置…</div>` : nothing}
       ${this.loaded && !this.canManage ? html`<p class="notice">只读：未获得此资源的管理权限。</p>` : nothing}
@@ -1439,13 +1459,14 @@ export class NativeTemplateConfiguration extends LitElement {
         <div class="actions">
           <button class="btn" .disabled=${this.busy || !this.canWrite() || (!this.selected.length && this.settings.enabled !== 'disable')}
             @click=${() => void this.previewFlow()}>检查配置</button>
-          <button class="btn" .disabled=${this.busy || !this.canWrite() || !this.trialReady()} @click=${() => void this.runTrial()}>试采</button>
+          <button class="btn" .disabled=${this.busy || !this.canWrite() || !this.trialReady()} @click=${() => void this.runTrial()}>${verifyDisabled ? '核对停用配置' : '试采'}</button>
           <button class="btn-primary" .disabled=${this.busy || !this.canWrite() || (!this.currentPending() && !this.applyReady())}
-            @click=${() => void this.applyFlow()}>${this.currentPending() ? '查询发布结果' : !this.selected.length && this.settings.enabled === 'disable' ? '确认移除全部模板并停止采集' : this.firstBinding() ? '首次绑定并启用' : '应用并启用'}</button>
+            @click=${() => void this.applyFlow()}>${this.currentPending() ? '查询发布结果' : verifyDisabled ? '保存但不启用'
+              : disabledDraft ? '确认移除全部模板并停止采集' : this.firstBinding() ? '首次绑定并启用' : '应用并启用'}</button>
           <button class="btn" .disabled=${this.busy || !this.dirty} @click=${() => this.confirmDiscard(() => void this.reloadAll())}>放弃修改</button>
           <button class="btn btn-refresh" .disabled=${this.busy} @click=${() => this.confirmDiscard(() => void this.reloadAll())}>重新加载配置</button>
         </div>
-        <ol class="steps" aria-label="配置流程">${['选择模板', '检查兼容性', '试采', '应用并确认'].map((text, index) => html`<li class=${index < this.step ? 'done' : index === this.step ? 'current' : ''}>${text}</li>`)}</ol>
+        <ol class="steps" aria-label="配置流程">${['选择模板', '检查兼容性', verifyDisabled ? '核对停用配置' : '试采', verifyDisabled ? '保存配置' : '应用并确认'].map((text, index) => html`<li class=${index < this.step ? 'done' : index === this.step ? 'current' : ''}>${text}</li>`)}</ol>
         ${this.renderPreview()}
         ${this.trial || this.preview ? this.renderTrial() : nothing}
         ${this.renderStatus()}

@@ -91,6 +91,73 @@ const jsonOf = (suffix: string) => {
   const call = authFetch.mock.calls.find((entry: unknown[]) => String(entry[0]).endsWith(suffix));
   return call ? JSON.parse(String((call[1] as RequestInit).body)) : null;
 };
+const flowButton = (element: HTMLElement, label: string) => {
+  const button = Array.from(element.shadowRoot!.querySelectorAll('button'))
+    .find(button => button.textContent?.trim() === label);
+  expect(button, label).toBeDefined();
+  return button!;
+};
+const collectionSwitch = (element: HTMLElement) => element.shadowRoot!
+  .querySelector('metric-policy-fields')!.shadowRoot!.querySelector<HTMLInputElement>('input[role="switch"]')!;
+const disabledPreview = (retainPins = true) => {
+  const base = preview();
+  return { ...base, executable: false, settings: { ...base.settings, enabled: false }, releases: [],
+    parameters: retainPins ? base.parameters : [],
+    items: retainPins ? base.items.map(item => ({ ...item, enabled: false, decision: 'disabled' })) : [],
+    budget: { ...base.budget, estimated_series_upper_bound: 0, requests_per_hour_estimate: 0 } };
+};
+const disabledTrial = (receiptId: string) => ({ ...trial(), decision: 'disabled', receipt_id: receiptId,
+  items: [], samples: [], attempts: [], releases: [] });
+
+it('MAX238 saves a pinned disabled draft only with a disabled receipt and leaves collection stopped', async () => {
+  const current = binding();
+  const candidate = { expected_revision: 5, template_pins: current.template_pins, overrides: { enabled: 'disable' }, group_id: null };
+  let returnDisabledReceipt = false;
+  let committed = false;
+  authFetch.mockImplementation(routes({
+    '/template-bindings/instance/1': () => ({ ok: true, json: async () => committed ? binding({
+      revision: 6, configuration: { group_id: null, overrides: candidate.overrides },
+      pending: { ...current.pending, base_revision: 5, target_revision: 6,
+        plan: { ...current.pending.plan, settings: { ...current.pending.plan.settings, enabled: false } } },
+    }) : current }),
+    '/preview': () => ({ ok: true, json: async () => disabledPreview() }),
+    '/trial': (_url, init) => {
+      const { receipt_id } = JSON.parse(String(init?.body));
+      return { ok: true, json: async () => returnDisabledReceipt ? disabledTrial(receipt_id) : { ...trial(), receipt_id } };
+    },
+    '/apply': () => {
+      committed = true;
+      return { ok: true, json: async () => ({ kind: 'committed', revision: 6 }) };
+    },
+  }));
+  const element = await mount();
+  expect(collectionSwitch(element).checked).toBe(true);
+  collectionSwitch(element).click();
+  await element.previewFlow(); await element.updateComplete;
+
+  expect(jsonOf('/probe')).toBeNull();
+  expect(jsonOf('/preview')).toEqual(candidate);
+  expect(flowButton(element, '核对停用配置').disabled).toBe(false);
+  expect(flowButton(element, '保存但不启用').disabled).toBe(true);
+  expect(element.shadowRoot.querySelector('[role="alert"]')).toBeNull();
+
+  await element.runTrial(); await element.updateComplete;
+  expect(jsonOf('/trial')).toEqual({ ...candidate, receipt_id: expect.any(String) });
+  expect(flowButton(element, '保存但不启用').disabled).toBe(true);
+  await element.applyFlow();
+  expect(jsonOf('/apply')).toBeNull();
+
+  returnDisabledReceipt = true;
+  await element.runTrial(); await element.updateComplete;
+  expect(element.trial).toMatchObject({ decision: 'disabled', samples: [], attempts: [] });
+  expect(flowButton(element, '保存但不启用').disabled).toBe(false);
+  const receiptId = element.trial.receipt_id;
+  await element.applyFlow(); await element.updateComplete;
+  expect(jsonOf('/apply')).toEqual({ ...candidate, receipt_id: receiptId, caller_key: expect.any(String) });
+  expect(element.selected).toEqual(candidate.template_pins);
+  expect(element.shadowRoot.querySelector('.state-card app-badge').textContent).toContain('采集已停用');
+  expect(flowButton(element, '立即采集').disabled).toBe(true);
+});
 
 it('MAX238 rebind sends canonically ordered pins regardless of selection order', async () => {
   authFetch.mockImplementation(routes());
@@ -122,6 +189,47 @@ it('MAX238 rebind probes the exact stopped revision before previewing an enabled
   expect(jsonOf('/probe').expected_revision).toBe(5);
   const urls = authFetch.mock.calls.map(call => String(call[0]));
   expect(urls.findIndex(url => url.endsWith('/probe'))).toBeLessThan(urls.findIndex(url => url.endsWith('/preview')));
+});
+
+it('MAX238 re-enabling a saved disabled binding with pins requires a fresh probe and a good trial sample', async () => {
+  const saved = binding({ configuration: { group_id: null, overrides: { enabled: 'disable' } } });
+  saved.pending.plan.settings.enabled = false;
+  let good = false;
+  authFetch.mockImplementation(routes({
+    '/template-bindings/instance/1': () => ({ ok: true, json: async () => saved }),
+    '/probe': () => ({ ok: true, json: async () => ({ probed: true }) }),
+    '/trial': (_url, init) => {
+      const base = trial();
+      const { receipt_id } = JSON.parse(String(init?.body));
+      return { ok: true, json: async () => ({ ...base, receipt_id,
+        samples: good ? base.samples : [{ ...base.samples[0], quality: { status: 'partial' } }],
+      }) };
+    },
+  }));
+  const element = await mount();
+  expect(collectionSwitch(element).checked).toBe(false);
+  collectionSwitch(element).click();
+  await element.previewFlow(); await element.updateComplete;
+
+  const candidate = { expected_revision: 5, template_pins: saved.template_pins, overrides: { enabled: 'enable' }, group_id: null };
+  const checkRequests = authFetch.mock.calls.map(([url]) => String(url)).filter(url => /\/(?:probe|preview)$/.test(url));
+  expect(checkRequests).toEqual(['/api/metrics/template-bindings/instance/1/probe', '/api/metrics/template-bindings/instance/1/preview']);
+  expect(jsonOf('/probe')).toEqual(candidate);
+  expect(jsonOf('/preview')).toEqual(candidate);
+  expect(flowButton(element, '试采').disabled).toBe(false);
+  expect(flowButton(element, '应用并启用').disabled).toBe(true);
+
+  await element.runTrial(); await element.updateComplete;
+  expect(flowButton(element, '应用并启用').disabled).toBe(true);
+  await element.applyFlow();
+  expect(jsonOf('/apply')).toBeNull();
+
+  good = true;
+  await element.runTrial(); await element.updateComplete;
+  expect(flowButton(element, '应用并启用').disabled).toBe(false);
+  const receiptId = element.trial.receipt_id;
+  await element.applyFlow();
+  expect(jsonOf('/apply')).toEqual({ ...candidate, receipt_id: receiptId, caller_key: expect.any(String) });
 });
 
 it('previews selected published pins without applying and keeps the draft on cancel', async () => {
@@ -922,8 +1030,13 @@ it('an unconfirmed collection response is resolved by querying the same key, nev
   expect(element.collectPendingKey).toBeNull();
 });
 
-it('MAX238 carries last-pin removal into an explicit stopped draft without writing', async () => {
-  authFetch.mockImplementation(routes());
+it('MAX238 carries last-pin removal into a stopped draft and publishes through the existing confirmation', async () => {
+  authFetch.mockImplementation(routes({
+    '/preview': () => ({ ok: true, json: async () => disabledPreview(false) }),
+    '/trial': (_url, init) => ({ ok: true, json: async () => ({
+      ...disabledTrial(JSON.parse(String(init?.body)).receipt_id), decision: 'unsupported',
+    }) }),
+  }));
   const element = await mount();
   const pin = binding().template_pins[0];
   element.unbindImpact = { revision: 5, removed_pins: [pin], remaining_pins: [], removed_items: [],
@@ -931,10 +1044,22 @@ it('MAX238 carries last-pin removal into an explicit stopped draft without writi
   await element.updateComplete;
   const button = [...element.shadowRoot.querySelectorAll('button')].find((b: any) => b.textContent.includes('将移除结果带入配置')) as HTMLButtonElement;
   button.click(); await element.updateComplete;
-  expect(element.requestBody()).toEqual({ expected_revision: 5, template_pins: [], overrides: { enabled: 'disable' }, group_id: null });
+  const candidate = { expected_revision: 5, template_pins: [], overrides: { enabled: 'disable' }, group_id: null };
+  expect(element.requestBody()).toEqual(candidate);
   expect(element.trial).toBeNull();
   expect(element.preview).toBeNull();
-  expect(authFetch.mock.calls.some((entry: unknown[]) => String(entry[0]).endsWith('/apply'))).toBe(false);
+  expect(jsonOf('/apply')).toBeNull();
+
+  await element.previewFlow(); await element.updateComplete;
+  expect(jsonOf('/probe')).toBeNull();
+  expect(jsonOf('/preview')).toEqual(candidate);
+  expect(flowButton(element, '试采').disabled).toBe(false);
+  expect(flowButton(element, '确认移除全部模板并停止采集').disabled).toBe(true);
+  await element.runTrial(); await element.updateComplete;
+  expect(flowButton(element, '确认移除全部模板并停止采集').disabled).toBe(false);
+  const receiptId = element.trial.receipt_id;
+  await element.applyFlow();
+  expect(jsonOf('/apply')).toEqual({ ...candidate, receipt_id: receiptId, caller_key: expect.any(String) });
 });
 
 

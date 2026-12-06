@@ -1,8 +1,10 @@
 # MAX-238：一次性库上证明可以保存而不启用，也可以走绑定→检查→测试→应用并启用
 
-当前常规回归使用一次性 MySQL 8.4 平台库和注入的采集传输，通过模板绑定 HTTP 接口覆盖两个资源。实例 2 先绑定，再移除模板并停止采集。测试断言停止期间不访问目标，且实例 1 完成检查、试采和启用后，实例 2 仍保留相同的停用修订。正式观测、采集尝试、发布和告警表均为空。[常规测试](../../../../apps/db-ops-api/src/metrics/config/flow.mysql.test.ts)
+当前常规回归通过模板绑定 HTTP 接口和浏览器覆盖保留固定模板的禁用保存。实例 2 发布禁用修订时保持待应用，未访问采集目标。实例 1 独立完成检查、试采和启用时，实例 2 的固定模板和修订保持不变。正式观测、采集尝试、发布和告警表均为空。[常规测试](../../../../apps/db-ops-api/src/metrics/config/flow.mysql.test.ts)
 
-保留固定模板同时保存为禁用配置仍缺当前模板接口的覆盖。当前接口对带模板的禁用候选拒绝试采，移除全部模板的停止操作适用于已有绑定。下文及对应 JSON 保存 2026-10-28 的单采集包流程证据。[历史证据 JSON](flow-or-save-20261028.json) · [专项测试源码快照](https://github.com/max2055/Slide/blob/1c12e1f3b88ce3fa563ec7e429a7d832aae88cf3/apps/db-ops-api/src/metrics/config/flow-or-save.mysql.test.ts)
+实例 2 重新启用时须重新探测并试采。禁用核对凭证无法用于启用，重新探测后的试采从独立连接的隔离 MySQL 8.4.13 读到两项良好样本。实例版本取自该目标连接的 `SELECT VERSION()`。浏览器复核了禁用保存后模板仍选中、立即采集不可用。
+
+旧专项测试已从常规测试目录归档到固定 Git 提交。下文和原 JSON 保存 2026-10-28 的单采集包流程证据，所列命令对应当时的源码和环境。[历史证据 JSON](flow-or-save-20261028.json) · [归档测试源码](https://github.com/max2055/Slide/blob/1c12e1f3b88ce3fa563ec7e429a7d832aae88cf3/apps/db-ops-api/src/metrics/config/flow-or-save.mysql.test.ts)
 
 2026-10-28。本包在 `METRICS_TEST_MYSQL_PORT` 的一次性库上，用现有 `recommendations`、现有 `status`、现有 `PolicyService.changeBinding`、现有 `MetricConfigurationService.trial` 与现有 `activate`，证明验收句「流程为绑定→检查→测试→应用并启用，也可保存不启用」。两条演示用一次性库里的两个不同实例行，因此前一条留下的绑定不会被后一条冲掉。当前模型每个资源仍然只有一个 pin；没有新做多模板保存，没有改状态 blocker 枚举，没有改 `activate` 的启用谓词。
 

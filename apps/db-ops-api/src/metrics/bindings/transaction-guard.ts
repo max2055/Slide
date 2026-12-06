@@ -1010,14 +1010,18 @@ async function verifyTemplateResolution(
   // The plan's own identity must be the resolution identity; a drift is a defect.
   if (plan.identity !== identity) throw new BindingTransactionError('TRANSACTION_RESOLUTION_INVALID');
 
-  const stopped = compiled.binding.template_pins.length === 0 && compiled.binding.overrides.enabled === 'disable';
-  if (!resolution.settings.enabled && !stopped) throw new BindingTransactionError('TRANSACTION_RESOLUTION_DISABLED');
+  const disabled = !resolution.settings.enabled && compiled.binding.overrides.enabled === 'disable';
+  if (!resolution.settings.enabled && !disabled) throw new BindingTransactionError('TRANSACTION_RESOLUTION_DISABLED');
   const blocking = resolution.excluded
     .filter(entry => entry.blocking)
     .map(entry => ({ template_id: entry.template_id, item_id: entry.item_id, item_version: entry.item_version }))
     .sort(compareItem);
   if (blocking.length > 0) throw new BindingTransactionError('TRANSACTION_RESOLUTION_BLOCKED', blocking);
-  if (!stopped && (!plan.executable || !plan.releases.some(entry => entry.steps.length > 0))) {
+  const hasCollectionSteps = plan.releases.some(entry => entry.steps.length > 0);
+  if (disabled && (plan.executable || hasCollectionSteps)) {
+    throw new BindingTransactionError('TRANSACTION_RESOLUTION_INVALID');
+  }
+  if (!disabled && (!plan.executable || !hasCollectionSteps)) {
     throw new BindingTransactionError('TRANSACTION_RESOLUTION_EMPTY');
   }
 
@@ -1043,9 +1047,9 @@ async function verifyTemplateResolution(
  *   all agree; otherwise it is a collision. Unknown operations are only looked up.
  *   A committed operation still needs a reproducible resolution identity: if the
  *   current B2C blocks or drifts, it is a stable rejection, never a synthetic replay.
- * - A non-executable resolution (disabled, blocking unsupported/unknown item or
- *   empty plan) is never staged for enable, and receipt single use is proven by a
- *   complete exact lookup.
+ * - Enabling requires an executable, unblocked plan. An explicit resource
+ *   disable may stage a plan with no collection steps. Receipt single use is
+ *   proven by a complete exact lookup in either case.
  * - A new prepared decision also needs the trusted context time not to be in the
  *   future and every capability the plan actually uses to satisfy
  *   `evaluated_at <= trusted now < valid_until`; a valid receipt never substitutes
