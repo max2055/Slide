@@ -59,6 +59,20 @@ export const LEGACY_MIGRATION_CHECKSUMS: Readonly<Record<string, readonly { reco
       currentChecksum: '8ff16ebc799d13c22cde6c44a645bbf4702c1af708d66bd1aa37be40f04f517f',
     }),
   ]),
+  // Earlier deployments used VARCHAR(128) for binding_id. Migration 174
+  // widens the generated column while preserving the historical ledger.
+  '172_metric_attempts_binding_index.sql': Object.freeze([
+    Object.freeze({
+      recordedChecksum: 'beee107877c5b3e6d6746fe5839ad61691922bcc70d3b344667a5b4c7b7448aa',
+      currentChecksum: 'ebdd12b607800dcbcd83f841def90cc838ccbcd7e838a3b71b336693b4b555a5',
+    }),
+  ]),
+  '173_metric_attempts_binding_comment.sql': Object.freeze([
+    Object.freeze({
+      recordedChecksum: '5dd2b88b558aa1239ed2f89aa1b6ac2a737d5dd008592861170a7e7e436ac673',
+      currentChecksum: 'ff6a675ee49acccc9d5b20c811edf2b8127f5a14402e27b900349312161b9b5c',
+    }),
+  ]),
 });
 
 export function isMigrationChecksumAccepted(

@@ -223,6 +223,8 @@ describe('MigrationRunner', () => {
     ['070_network_device_resource_foundation.sql', 'b8e1da4a29ff2a47b0703ab4d95746e41812b4bf4d5f46ca293292f816c10583', '5ca1ec5c8f2c2d40a09cb5e5375eb4ab98851dc7a30eefef077011091ae4cc1b'],
     ['071_v010_infrastructure_assistant.sql', '2a070214f68fbc1fd760d1708b3b39d5376d226495a0df5d77c32fb96fd4763f', 'a5e7b11e17674530e818fb21aa626236153065bf7ce66a4af609314bb7aa923c'],
     ['072_agent_execution_controls.sql', 'ddedfc2c11ce30af437a40867959a5e3dfc966e04bddae5ea3b4c2eaeab2335c', '8ff16ebc799d13c22cde6c44a645bbf4702c1af708d66bd1aa37be40f04f517f'],
+    ['172_metric_attempts_binding_index.sql', 'beee107877c5b3e6d6746fe5839ad61691922bcc70d3b344667a5b4c7b7448aa', 'ebdd12b607800dcbcd83f841def90cc838ccbcd7e838a3b71b336693b4b555a5'],
+    ['173_metric_attempts_binding_comment.sql', '5dd2b88b558aa1239ed2f89aa1b6ac2a737d5dd008592861170a7e7e436ac673', 'ff6a675ee49acccc9d5b20c811edf2b8127f5a14402e27b900349312161b9b5c'],
   ];
 
   it.each(historicalChecksums)('pins both sides of the historical exception for %s', (id, old, target) => {
