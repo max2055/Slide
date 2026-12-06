@@ -58,24 +58,46 @@ export function validateTestConnectionForm(formData: Pick<InstanceFormData, "hos
   return null;
 }
 
+const CONNECTION_FAILURE_PREFIX_PATTERN = /^连接失败[：:]\s*/;
+
+function stripConnectionFailurePrefix(text: string): string {
+  return text.replace(CONNECTION_FAILURE_PREFIX_PATTERN, "").trim();
+}
+
 /** Map target-address security policy codes to clear Chinese guidance on allowed addresses. */
 export function normalizeDatabaseTargetPolicyMessage(message: unknown): string | null {
   const text = String(message ?? "").trim();
   if (!text) return null;
-  if (/\bDB_TARGET_ADDRESS_DENIED\b/i.test(text)) {
+  const body = stripConnectionFailurePrefix(text);
+  if (/^DB_TARGET_ADDRESS_DENIED(?=$|[\s:：,.)\]])/i.test(body)) {
     return "目标地址被安全策略拒绝：不允许连接回环地址（127.0.0.0/8、::1）、链路本地或云元数据地址，请填写可路由的内网或公网数据库 IP，或解析到允许地址的域名";
   }
-  if (/\bDB_TARGET_INVALID_HOST\b/i.test(text)) {
+  if (/^DB_TARGET_INVALID_HOST(?=$|[\s:：,.)\]])/i.test(body)) {
     return "主机地址无效或不被允许：不允许使用 localhost、空白或含路径分隔符的地址，请填写可路由的数据库 IP 或域名";
   }
-  if (/\bDB_TARGET_DNS_FAILED\b/i.test(text)) {
+  if (/^DB_TARGET_DNS_FAILED(?=$|[\s:：,.)\]])/i.test(body)) {
     return "无法解析目标主机域名，请核对主机地址或改用可路由的数据库 IP";
   }
-  if (/\bDB_TARGET_(?:INVALID_PORT|PORT_DENIED)\b/i.test(text)) {
+  if (/^DB_TARGET_(?:INVALID_PORT|PORT_DENIED)(?=$|[\s:：,.)\]])/i.test(body)) {
     return "目标端口无效或被策略拒绝，请填写 1～65535 之间允许访问的端口";
   }
   return null;
 }
+
+const ORACLE_CLIENT_DIAGNOSTIC_LEADING_PATTERN =
+  /^ORACLE_(?:LEGACY_SERVER_REQUIRES_THICK_MODE|THICK_MODE_UNAVAILABLE|DRIVER_MODE_INVALID)(?=$|[\s:：,.)\]])/i;
+
+const EXPLICIT_NON_AUTH_PRIMARY_LEADING_PATTERN =
+  /^(?:NJS-5\d{2}|ORA-(?:01045|0311[34]|03135|12\d{3})|DPI-10(?:10|80)|ER_DBACCESS_DENIED_ERROR|(?:connect\s+)?(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE))(?=$|[\s:：,.)\]])/i;
+
+const EXPLICIT_NON_AUTH_CONNECTION_ERROR_PATTERN =
+  /\b(?:NJS-5\d{2}|ORA-(?:01045|0311[34]|03135|12\d{3})|DPI-10(?:10|80)|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE)\b/i;
+
+const EXPLICIT_AUTH_ERROR_PATTERN =
+  /(?:ora-(?:01017|24415|28000|28001)|missing\s+or\s+null\s+username|access denied for user[\s\S]*using password|password authentication failed|authentication failed|invalid (?:credentials|username\/?password)|\b(?:er_access_denied(?:_no_password)?_error|er_account_has_been_locked|er_user_access_denied_for_user_account_blocked_by_password_lock|28p0[12])\b|(?:^|[^\d])-2501(?:\D|$)|用户名或密码错误|认证失败|登录失败)/i;
+
+const NUMERIC_AUTH_CODE_PATTERN =
+  /(?:^|[\[(]|(?:sqlstate|errno|error|err|code)\s*[:=#]?\s*)(?:2800[01]|3118|3955|1698|1045)(?=$|[\]):,\s])/i;
 
 /** Hide driver-specific authentication wording behind one actionable message. */
 export function normalizeConnectionTestMessage(message: unknown): string {
@@ -83,13 +105,23 @@ export function normalizeConnectionTestMessage(message: unknown): string {
   if (!text) return "未知错误";
   const policyMessage = normalizeDatabaseTargetPolicyMessage(text);
   if (policyMessage) return policyMessage;
-  if (/请输入用户名/i.test(text)) {
+  const body = stripConnectionFailurePrefix(text);
+  if (ORACLE_CLIENT_DIAGNOSTIC_LEADING_PATTERN.test(body)) {
+    return text;
+  }
+  if (EXPLICIT_NON_AUTH_PRIMARY_LEADING_PATTERN.test(body)) {
+    return text;
+  }
+  if (/请输入用户名/i.test(body)) {
     return "请输入用户名";
   }
-  if (/(?:ora-(?:01017|24415|28000|28001)|missing\s+or\s+null\s+username|access denied for user[\s\S]*using password|password authentication failed|authentication failed|invalid (?:credentials|username\/?password)|\b(?:er_access_denied(?:_no_password)?_error|er_account_has_been_locked|er_user_access_denied_for_user_account_blocked_by_password_lock|28p0[12]|2800[01]|3118|3955|1698|1045)\b|(?:^|[^\d])-2501(?:\D|$)|用户名或密码错误|认证失败|登录失败)/i.test(text)) {
+  if (EXPLICIT_AUTH_ERROR_PATTERN.test(body)) {
     return "用户名或密码错误";
   }
-  if (/请输入密码/i.test(text)) return "请输入密码";
+  if (!EXPLICIT_NON_AUTH_CONNECTION_ERROR_PATTERN.test(body) && NUMERIC_AUTH_CODE_PATTERN.test(body)) {
+    return "用户名或密码错误";
+  }
+  if (/请输入密码/i.test(body)) return "请输入密码";
   return text;
 }
 

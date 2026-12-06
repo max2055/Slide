@@ -122,6 +122,76 @@ describe('database instance edit connection validation', () => {
   it('does not relabel a database privilege error as invalid credentials', () => {
     expect(normalizeConnectionTestMessage('连接失败：Access denied for user to database'))
       .toBe('连接失败：Access denied for user to database');
+    expect(normalizeConnectionTestMessage('连接失败：ORA-01045: user MONQUERY lacks CREATE SESSION privilege; logon denied'))
+      .toBe('连接失败：ORA-01045: user MONQUERY lacks CREATE SESSION privilege; logon denied');
+  });
+
+  it('preserves Oracle driver mode, client load, and multiline port-refused network errors without relabeling them as auth errors (MAX-737)', async () => {
+    const thinMode = '连接失败：ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE: Oracle 11g requires Thick mode.';
+    const clientLoad = '连接失败：ORACLE_THICK_MODE_UNAVAILABLE: Oracle Instant Client is not available. Details: DPI-1047: /opt/oracle/build-1045/libclntsh.so';
+    const invalidMode = '连接失败：ORACLE_DRIVER_MODE_INVALID: Unsupported NODE_ORACLEDB_DRIVER_MODE="thik".';
+    const multilinePort1045 = '连接失败：NJS-503: connection to host 203.0.113.15 port 1045 could not be established. (CONNECTION_ID=abc123==)\nconnect ECONNREFUSED 203.0.113.15:1045';
+    const port28000 = '连接失败：connect ECONNREFUSED 203.0.113.15:28000';
+    const targetService = '连接失败：ORA-12514: TNS:listener does not currently know of service requested';
+
+    expect(normalizeConnectionTestMessage(thinMode)).toBe(thinMode);
+    expect(normalizeConnectionTestMessage(clientLoad)).toBe(clientLoad);
+    expect(normalizeConnectionTestMessage(invalidMode)).toBe(invalidMode);
+    expect(normalizeConnectionTestMessage(multilinePort1045)).toBe(multilinePort1045);
+    expect(normalizeConnectionTestMessage(port28000)).toBe(port28000);
+    expect(normalizeConnectionTestMessage(targetService)).toBe(targetService);
+    expect(normalizeConnectionTestMessage('连接失败：ERROR 1045 (28000): Access denied')).toBe('用户名或密码错误');
+    expect(normalizeConnectionTestMessage('连接失败：1045')).toBe('用户名或密码错误');
+
+    // Both add/edit and registered-list connection test entries preserve full multiline network errors
+    // while continuing to map ORA-01017 to credential failure.
+    const page = document.createElement('instances-page') as any;
+    page.formData = form({ port: 1045 });
+    authFetch.mockResolvedValueOnce(response({ success: false, message: multilinePort1045 }));
+    await page._handleTestConnection();
+    expect(page.testStatus).toBe('error');
+    expect(page.testMessage).toBe(multilinePort1045);
+
+    page.testingInstance = { ...existingInstance, port: 1045 };
+    page.testPassword = 'secret';
+    authFetch.mockResolvedValueOnce(response({ success: false, message: multilinePort1045 }));
+    await page._handleListTestConnection();
+    expect(page.listTestStatus).toBe('error');
+    expect(page.listTestMessage).toBe(multilinePort1045);
+
+    authFetch.mockResolvedValueOnce(response({ success: false, message: '连接失败：ORA-01017: invalid username/password; logon denied' }));
+    await page._handleListTestConnection();
+    expect(page.listTestStatus).toBe('error');
+    expect(page.listTestMessage).toBe('用户名或密码错误');
+  });
+
+  it('preserves real node-oracledb@6.10.0 NJS-518 primary errors containing ORA-01017 or NJS-138 across both connection-test entries (MAX-737 review)', async () => {
+    const njs518WithOra01017 =
+      '连接失败：NJS-518: cannot connect to Oracle Database. Service "ORA-01017" is not registered with the listener at host 203.0.113.15 port 1522. (CONNECTION_ID=abc123==)';
+    const njs518WithNjs138 =
+      '连接失败：NJS-518: cannot connect to Oracle Database. Service "NJS-138" is not registered with the listener at host 203.0.113.15 port 1522. (CONNECTION_ID=def456==)';
+
+    expect(normalizeConnectionTestMessage(njs518WithOra01017)).toBe(njs518WithOra01017);
+    expect(normalizeConnectionTestMessage(njs518WithNjs138)).toBe(njs518WithNjs138);
+
+    const page = document.createElement('instances-page') as any;
+    for (const [serviceName, rawMessage] of [
+      ['ORA-01017', njs518WithOra01017],
+      ['NJS-138', njs518WithNjs138],
+    ] as const) {
+      page.formData = form({ database_name: serviceName });
+      authFetch.mockResolvedValueOnce(response({ success: false, message: rawMessage }));
+      await page._handleTestConnection();
+      expect(page.testStatus).toBe('error');
+      expect(page.testMessage).toBe(rawMessage);
+
+      page.testingInstance = { ...existingInstance, database_name: serviceName };
+      page.testPassword = 'secret';
+      authFetch.mockResolvedValueOnce(response({ success: false, message: rawMessage }));
+      await page._handleListTestConnection();
+      expect(page.listTestStatus).toBe('error');
+      expect(page.listTestMessage).toBe(rawMessage);
+    }
   });
 
   it('does not send an edited instance test request when the password is empty', async () => {
