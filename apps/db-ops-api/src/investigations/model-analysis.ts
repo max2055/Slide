@@ -943,18 +943,22 @@ function isClarificationText(text: string): boolean {
   return clauses.length > 0 && clauses.every(clause => clarificationClauses.some(pattern => pattern.test(clause)));
 }
 
+type ModelAnalysis = Pick<InvestigationResult, 'summary' | 'claims' | 'hypotheses' | 'unresolvedQuestions' | 'recommendations'>;
+
+export function isZeroEvidenceClarification(analysis: ModelAnalysis): boolean {
+  return analysis.claims.length === 0 && analysis.hypotheses.length === 0 && analysis.recommendations.length === 0
+    && [analysis.summary, ...analysis.unresolvedQuestions].every(isClarificationText);
+}
+
 /** The model supplies text, never authority or database identities. References
  * resolve exclusively through available evidence from the terminal execution. */
-export function modelAnalysis(content: string, evidence: readonly any[]): Pick<InvestigationResult,
-  'summary' | 'claims' | 'hypotheses' | 'unresolvedQuestions' | 'recommendations'> | null {
+export function modelAnalysis(content: string, evidence: readonly any[]): ModelAnalysis | null {
   let input: unknown;
   if (Buffer.byteLength(content) > 128_000) return null;
   try { input = JSON.parse(unfenceJson(content)); } catch { return null; }
   const parsed = schema.safeParse(input);
   if (!parsed.success) return null;
   const value = parsed.data;
-  if (evidence.length === 0 && (value.claims.length || value.hypotheses.length || value.recommendations.length
-    || ![value.summary, ...value.unresolvedQuestions].every(isClarificationText))) return null;
   const bindings = new Map<string, string>();
   const evidenceEntries = new Map<string, EvidenceProfile>();
   for (const row of evidence) {

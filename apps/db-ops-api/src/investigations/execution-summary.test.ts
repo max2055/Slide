@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { investigationStop, executionSummary, toolReceiptSummary } from './execution-summary.js';
+import { modelAnalysis } from './model-analysis.js';
 import { validateMachineResult } from './result-schema.js';
 const subject = { kind: 'resource', resource: { type: 'instance', id: 1 } };
 const run = { id: 'run', state: 'partial', finished_at: '2026-10-21T02:00:30.000Z', result_json: {
@@ -64,6 +65,15 @@ describe('durable investigation execution summary', () => {
     const result = executionSummary(completedAnalysis({ ...clarification, summary, unresolvedQuestions }), subject as any, []);
     expect(result).toMatchObject({ summary, unresolvedQuestions, claims: [], hypotheses: [], recommendations: [],
       execution: { reasonCode: 'INVESTIGATION_CLARIFICATION_ONLY' } });
+  });
+  it('separates offline response parsing from publication when evidence has expired (#1122)', () => {
+    const candidate = { ...clarification, summary: '服务工作如常。' };
+    expect(modelAnalysis(JSON.stringify(candidate), [])?.summary).toBe(candidate.summary);
+    const expired = [{ ...analysisEvidence[0], expires_at: '2026-01-01T00:00:00.000Z' }];
+    const result = executionSummary(completedAnalysis(candidate), subject as any, expired);
+    expect(result.facts).toEqual([]);
+    expect(result.execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(result.summary).not.toContain(candidate.summary);
   });
   it.each([
     ['claim after natural wording', { summary: '当前证据不足，无法判断资源状态与恢复情况，但 CPU 为 82%。' }],

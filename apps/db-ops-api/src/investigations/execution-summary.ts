@@ -1,5 +1,5 @@
 import type { InvestigationResult } from './contracts.js';
-import { modelAnalysis } from './model-analysis.js';
+import { isZeroEvidenceClarification, modelAnalysis } from './model-analysis.js';
 import { responseHash } from '@slide/agent-core';
 
 const decode = (value: any) => typeof value === 'string' ? JSON.parse(value) : value;
@@ -170,9 +170,11 @@ export function executionSummary(run: any, subject: InvestigationResult['subject
   const reasonCode = result.resolution?.reasonCode ?? terminal?.reasonCode ?? (run.state === 'completed' ? 'RUNTIME_RESPONSE_READY' : 'INVESTIGATION_RUNTIME_PARTIAL');
   const available = evidence.filter(e => !e.expired_at && (!e.expires_at || new Date(e.expires_at).getTime() > Date.now())).slice(0, 100);
   const facts = available.map(e => ({ statement: String(decode(e.metadata_json).summary).slice(0, 4000), evidenceIds: [e.id] }));
-  const analysis = run.state === 'completed' && typeof result.event?.finalContent === 'string'
+  const parsedAnalysis = run.state === 'completed' && typeof result.event?.finalContent === 'string'
     ? modelAnalysis(result.event.finalContent, available) : null;
-  const clarificationOnly = Boolean(analysis) && available.length === 0;
+  // A structurally valid response can only be published without receipts as a clarification.
+  const clarificationOnly = available.length === 0 && parsedAnalysis !== null && isZeroEvidenceClarification(parsedAnalysis);
+  const analysis = available.length > 0 || clarificationOnly ? parsedAnalysis : null;
   // Never display a rejected candidate as a published analysis. The original
   // terminal event remains immutable; its hash makes this rejection auditable.
   const rejected = run.state === 'completed' && !analysis;
