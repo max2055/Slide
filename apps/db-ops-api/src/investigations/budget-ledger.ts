@@ -9,17 +9,19 @@ import { investigationProfileHash } from './profiles.js';
 /** Internal trusted service ports only: caller owns live authority, lease/fence
  * and dispatch. No HTTP/model may supply a domain, policy, Profile or lane. */
 export interface BudgetPolicy {
-  currency: string;
   maxConcurrent: number;
   manualReserved: number;
   maxPerResourceConcurrent: number;
   maxAutomaticRequestsPerHour: number;
   maxAutomaticTokensPerDay: number;
   maxTotalTokensPerDay: number;
+}
+/** Legacy persisted domain snapshot written before monetary accounting retired.
+ * Read/verification only; never written for new domains or used for settlement. */
+export interface LegacyBudgetPolicy extends BudgetPolicy {
+  currency: string;
   maxCostMicrosPerDay: number;
 }
-/** Integer micro currency units per million tokens. Currency is fixed per domain. */
-export interface BudgetPrices { input: number; cachedInput: number; output: number }
 /** Tokens a single automatic alert admission reserves up front. Read-side
  * readiness uses this same value, never a second, rosier policy. */
 export const AUTOMATIC_ALERT_RESERVE_TOKENS = 32_000;
@@ -35,18 +37,16 @@ export interface BudgetReservationInput {
   profile: Readonly<InvestigationProfile>;
   reserveTokens: number;
   executionAllocation?: FrozenExecutionAllocation;
-  reserveCostMicros: number;
-  prices?: BudgetPrices;
 }
 export type BudgetState = 'reserved' | 'sent' | 'unknown' | 'settled' | 'cancelled';
 export interface BudgetReservation {
   id: string; requestId: string; operationId: string; domain: string; state: BudgetState;
-  reservedTokens: number; reservedCostMicros: number; chargedTokens: number; chargedCostMicros: number;
-  costStatus: 'reserved' | 'known' | 'unknown'; usage: BudgetUsage | null;
+  reservedTokens: number; chargedTokens: number;
+  usage: BudgetUsage | null;
 }
 export type BudgetSuppression = 'GLOBAL_CONCURRENCY' | 'MANUAL_CAPACITY_RESERVED' | 'RESOURCE_CONCURRENCY'
   | 'REQUEST_ACTIVE' | 'REQUEST_TOKEN_LIMIT' | 'REQUEST_ATTEMPT_LIMIT' | 'AUTOMATIC_FREQUENCY'
-  | 'AUTOMATIC_DAILY_TOKENS' | 'TOTAL_DAILY_TOKENS' | 'DAILY_COST';
+  | 'AUTOMATIC_DAILY_TOKENS' | 'TOTAL_DAILY_TOKENS';
 export type BudgetAdmission = { accepted: true; reused: boolean; reservation: BudgetReservation }
   | { accepted: false; reason: BudgetSuppression };
 export class BudgetLedgerError extends Error {
@@ -66,59 +66,143 @@ const exactNumber = (value: unknown): number => {
   if (!integer(number)) throw new BudgetLedgerError('BUDGET_STORE_UNAVAILABLE');
   return number;
 };
-async function select(connection: TransactionConnection, sql: string, values: unknown[] = []): Promise<RowDataPacket[]> {
+const POLICY_KEYS = ['maxConcurrent', 'manualReserved', 'maxPerResourceConcurrent',
+  'maxAutomaticRequestsPerHour', 'maxAutomaticTokensPerDay', 'maxTotalTokensPerDay'] as const;
+const LEGACY_POLICY_KEYS = ['currency', ...POLICY_KEYS, 'maxCostMicrosPerDay'] as const;
+const LEGACY_RESERVATION_KEYS = new Set(['requestId', 'operationId', 'domain', 'mode', 'profile',
+  'reserveTokens', 'reserveCostMicros', 'prices', 'executionAllocation']);
+
+async function select(connection: Pick<TransactionConnection, 'execute'>, sql: string, values: unknown[] = []): Promise<RowDataPacket[]> {
   return (await connection.execute(sql, values) as [RowDataPacket[], unknown])[0];
-}
-function pricesSnapshot(prices: BudgetPrices): BudgetPrices {
-  if (!prices || ![prices.input, prices.cachedInput, prices.output].every(value => integer(value))) throw invalid();
-  return { input: prices.input, cachedInput: prices.cachedInput, output: prices.output };
 }
 export function budgetUsage(usage: BudgetUsage): BudgetUsage {
   if (!usage || ![usage.inputTokens, usage.cachedInputTokens, usage.outputTokens].every(value => integer(value))
     || usage.cachedInputTokens > usage.inputTokens || !integer(usage.inputTokens + usage.outputTokens)) throw invalid();
   return { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };
 }
-export function measuredBudget(usage: BudgetUsage, prices?: BudgetPrices): { tokens: number; costMicros: number | null } {
+export function measuredBudget(usage: BudgetUsage): { tokens: number } {
   const value = budgetUsage(usage);
-  if (!prices) return { tokens: value.inputTokens + value.outputTokens, costMicros: null };
-  const rate = pricesSnapshot(prices);
-  const numerator = BigInt(value.inputTokens - value.cachedInputTokens) * BigInt(rate.input)
-    + BigInt(value.cachedInputTokens) * BigInt(rate.cachedInput) + BigInt(value.outputTokens) * BigInt(rate.output);
-  const costMicros = Number((numerator + 999_999n) / 1_000_000n);
-  if (!integer(costMicros)) throw invalid();
-  return { tokens: value.inputTokens + value.outputTokens, costMicros };
+  return { tokens: value.inputTokens + value.outputTokens };
 }
 function policySnapshot(policy: BudgetPolicy): BudgetPolicy {
-  if (!policy || !/^[A-Z]{3}$/.test(policy.currency) || ![policy.maxConcurrent, policy.maxPerResourceConcurrent, policy.maxAutomaticRequestsPerHour,
-    policy.maxAutomaticTokensPerDay, policy.maxTotalTokensPerDay, policy.maxCostMicrosPerDay].every(value => integer(value, 1))
+  if (!policy || ![policy.maxConcurrent, policy.maxPerResourceConcurrent, policy.maxAutomaticRequestsPerHour,
+    policy.maxAutomaticTokensPerDay, policy.maxTotalTokensPerDay].every(value => integer(value, 1))
     || !integer(policy.manualReserved) || policy.manualReserved > policy.maxConcurrent
     || policy.maxAutomaticTokensPerDay > policy.maxTotalTokensPerDay) throw invalid();
-  return { currency: policy.currency, maxConcurrent: policy.maxConcurrent, manualReserved: policy.manualReserved,
+  return { maxConcurrent: policy.maxConcurrent, manualReserved: policy.manualReserved,
     maxPerResourceConcurrent: policy.maxPerResourceConcurrent, maxAutomaticRequestsPerHour: policy.maxAutomaticRequestsPerHour,
-    maxAutomaticTokensPerDay: policy.maxAutomaticTokensPerDay, maxTotalTokensPerDay: policy.maxTotalTokensPerDay,
-    maxCostMicrosPerDay: policy.maxCostMicrosPerDay };
+    maxAutomaticTokensPerDay: policy.maxAutomaticTokensPerDay, maxTotalTokensPerDay: policy.maxTotalTokensPerDay };
+}
+export function parseStoredDomainPolicy(value: unknown): { policy: BudgetPolicy; legacy: LegacyBudgetPolicy | null } | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  const isCurrent = keys.length === POLICY_KEYS.length && POLICY_KEYS.every(field => Object.hasOwn(record, field));
+  const isLegacy = keys.length === LEGACY_POLICY_KEYS.length && LEGACY_POLICY_KEYS.every(field => Object.hasOwn(record, field));
+  if (!isCurrent && !isLegacy) return null;
+  let tokenPolicy: BudgetPolicy;
+  try { tokenPolicy = policySnapshot(record as unknown as BudgetPolicy); }
+  catch { return null; }
+  if (!isLegacy) return { policy: tokenPolicy, legacy: null };
+  if (typeof record.currency !== 'string' || !/^[A-Z]{3}$/.test(record.currency) || !integer(record.maxCostMicrosPerDay, 1))
+    return null;
+  // Reconstruct the exact pre-MAX-741 key order so hash verification stays
+  // stable after MySQL JSON normalizes stored object keys.
+  const legacy: LegacyBudgetPolicy = {
+    currency: record.currency,
+    maxConcurrent: tokenPolicy.maxConcurrent,
+    manualReserved: tokenPolicy.manualReserved,
+    maxPerResourceConcurrent: tokenPolicy.maxPerResourceConcurrent,
+    maxAutomaticRequestsPerHour: tokenPolicy.maxAutomaticRequestsPerHour,
+    maxAutomaticTokensPerDay: tokenPolicy.maxAutomaticTokensPerDay,
+    maxTotalTokensPerDay: tokenPolicy.maxTotalTokensPerDay,
+    maxCostMicrosPerDay: record.maxCostMicrosPerDay,
+  };
+  return { policy: tokenPolicy, legacy };
+}
+export function domainPolicyMatches(row: { policy_hash: string; policy_snapshot: unknown }, expected: BudgetPolicy): boolean {
+  const parsed = parseStoredDomainPolicy(json(row.policy_snapshot));
+  if (!parsed || !isDeepStrictEqual(parsed.policy, expected)) return false;
+  return row.policy_hash === hash(parsed.legacy ?? parsed.policy);
+}
+export function verifiedLegacyDomainPolicy(
+  row: { policy_hash: string; policy_snapshot: unknown } | undefined,
+  expected: BudgetPolicy,
+): LegacyBudgetPolicy | undefined {
+  if (!row) return undefined;
+  const parsed = parseStoredDomainPolicy(json(row.policy_snapshot));
+  if (!parsed?.legacy || !isDeepStrictEqual(parsed.policy, expected)) return undefined;
+  return row.policy_hash === hash(parsed.legacy) ? parsed.legacy : undefined;
+}
+export async function loadVerifiedLegacyDomainPolicy(
+  connection: Pick<TransactionConnection, 'execute'>,
+  domain: string,
+  expected: BudgetPolicy,
+): Promise<LegacyBudgetPolicy | undefined> {
+  if (!key(domain)) return undefined;
+  const [row] = await select(connection, 'SELECT policy_hash, policy_snapshot FROM investigation_budget_domains WHERE domain_key = ?', [domain]);
+  return verifiedLegacyDomainPolicy(row as { policy_hash: string; policy_snapshot: unknown } | undefined, expected);
 }
 function reservationInput(input: BudgetReservationInput, executionTokenLimit?: number): BudgetReservationInput {
-  if (!input || !uuid.test(input.requestId) || !key(input.operationId) || !key(input.domain)
+  const raw = input as BudgetReservationInput & { reserveCostMicros?: unknown; prices?: unknown };
+  if (!input || raw.reserveCostMicros !== undefined || raw.prices !== undefined
+    || !uuid.test(input.requestId) || !key(input.operationId) || !key(input.domain)
     || !['automatic', 'manual'].includes(input.mode) || !validateInvestigationProfile(input.profile).ok
-    || !integer(input.reserveTokens, 1) || input.reserveTokens > (executionTokenLimit ?? input.profile.budget.maxTokens)
-    || !integer(input.reserveCostMicros, 1)) throw invalid();
+    || !integer(input.reserveTokens, 1) || input.reserveTokens > (executionTokenLimit ?? input.profile.budget.maxTokens)) throw invalid();
   for (const value of Object.values(input.profile.budget)) if (!integer(value, 1)) throw invalid();
   // Copy before the first await: caller mutation cannot change a frozen command.
-  const prices = input.prices ? pricesSnapshot(input.prices) : undefined;
-  if (prices) {
-    const maximum = (BigInt(input.reserveTokens) * BigInt(Math.max(prices.input, prices.cachedInput, prices.output)) + 999_999n) / 1_000_000n;
-    if (maximum > BigInt(input.reserveCostMicros)) throw invalid();
-  }
   return { requestId: input.requestId, operationId: input.operationId, domain: input.domain, mode: input.mode,
-    profile: structuredClone(input.profile), reserveTokens: input.reserveTokens, reserveCostMicros: input.reserveCostMicros,
-    ...(prices ? { prices } : {}), ...(input.executionAllocation ? { executionAllocation: input.executionAllocation } : {}) };
+    profile: structuredClone(input.profile), reserveTokens: input.reserveTokens,
+    ...(input.executionAllocation ? { executionAllocation: input.executionAllocation } : {}) };
+}
+function verifyExistingCommandHash(existing: RowDataPacket, input: BudgetReservationInput): string {
+  const currentHash = hash(input);
+  if (existing.command_hash === currentHash) return currentHash;
+  // Historical receipts written before MAX-741 included reserveCostMicros and
+  // optional prices in command_hash. Verify their exact pre-upgrade hash for
+  // reuse only; legacy prices never participate in new settlements.
+  const stored = json<Record<string, unknown>>(existing.reservation_snapshot);
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)
+    || !Object.hasOwn(stored, 'reserveCostMicros')
+    || Object.keys(stored).some(field => !LEGACY_RESERVATION_KEYS.has(field))
+    || !integer(stored.reserveCostMicros, 1)) throw new BudgetLedgerError('BUDGET_CONFLICT');
+  if (stored.requestId !== input.requestId || stored.operationId !== input.operationId
+    || stored.domain !== input.domain || stored.mode !== input.mode
+    || !isDeepStrictEqual(stored.profile, input.profile)
+    || stored.reserveTokens !== input.reserveTokens
+    || !isDeepStrictEqual(stored.executionAllocation ?? undefined, input.executionAllocation ?? undefined))
+    throw new BudgetLedgerError('BUDGET_CONFLICT');
+  let prices: { input: number; cachedInput: number; output: number } | undefined;
+  if (stored.prices !== undefined) {
+    const rawPrices = stored.prices as Record<string, unknown>;
+    if (!rawPrices || typeof rawPrices !== 'object' || Array.isArray(rawPrices)
+      || Object.keys(rawPrices).length !== 3
+      || !integer(rawPrices.input) || !integer(rawPrices.cachedInput) || !integer(rawPrices.output))
+      throw new BudgetLedgerError('BUDGET_CONFLICT');
+    prices = { input: rawPrices.input, cachedInput: rawPrices.cachedInput, output: rawPrices.output };
+    const maximum = (BigInt(input.reserveTokens) * BigInt(Math.max(prices.input, prices.cachedInput, prices.output)) + 999_999n) / 1_000_000n;
+    if (maximum > BigInt(stored.reserveCostMicros)) throw new BudgetLedgerError('BUDGET_CONFLICT');
+  }
+  const legacyCanonical = {
+    requestId: input.requestId,
+    operationId: input.operationId,
+    domain: input.domain,
+    mode: input.mode,
+    profile: input.profile,
+    reserveTokens: input.reserveTokens,
+    reserveCostMicros: stored.reserveCostMicros,
+    ...(prices ? { prices } : {}),
+    ...(input.executionAllocation ? { executionAllocation: input.executionAllocation } : {}),
+  };
+  const legacyHash = hash(legacyCanonical);
+  if (existing.command_hash !== legacyHash) throw new BudgetLedgerError('BUDGET_CONFLICT');
+  return legacyHash;
 }
 function record(row: RowDataPacket): BudgetReservation {
   return { id: row.id, requestId: row.request_id, operationId: row.operation_id.toString(), domain: row.domain_key.toString(), state: row.state,
-    reservedTokens: exactNumber(row.reserved_tokens), reservedCostMicros: exactNumber(row.reserved_cost_micros),
-    chargedTokens: exactNumber(row.charged_tokens), chargedCostMicros: exactNumber(row.charged_cost_micros),
-    costStatus: row.cost_status, usage: row.usage_snapshot == null ? null : json(row.usage_snapshot) };
+    reservedTokens: exactNumber(row.reserved_tokens),
+    chargedTokens: exactNumber(row.charged_tokens),
+    usage: row.usage_snapshot == null ? null : json(row.usage_snapshot) };
 }
 
 export class MysqlInvestigationBudgetLedger {
@@ -133,11 +217,12 @@ export class MysqlInvestigationBudgetLedger {
     this.policy = Object.freeze(policySnapshot(policy));
     this.taskExecution = taskExecution && taskExecutionConfiguration(taskExecution, taskExecution.authority?.domain ?? 'qualification.max222.ledger', this.policy);
   }
-  private input(value: BudgetReservationInput, executionTokenLimit = this.executionTokenLimit): BudgetReservationInput {
+  private input(value: BudgetReservationInput, executionTokenLimit = this.executionTokenLimit,
+    legacyDomainPolicy?: LegacyBudgetPolicy): BudgetReservationInput {
     const allocation = value.executionAllocation && readExecutionAllocation(value.executionAllocation, {
       requestId: value.requestId, investigationId: value.executionAllocation.investigationId,
       domain: value.domain, mode: value.mode, profile: value.profile,
-    }, this.policy, this.taskExecution);
+    }, this.policy, this.taskExecution, legacyDomainPolicy);
     if (allocation && value.reserveTokens !== allocation.configuration.maxTotalTokens) throw invalid();
     return reservationInput({ ...value, ...(allocation ? { executionAllocation: allocation } : {}) },
       allocation?.configuration.maxTotalTokens ?? executionTokenLimit);
@@ -147,30 +232,39 @@ export class MysqlInvestigationBudgetLedger {
   async prepareDomainInTransaction(connection: TransactionConnection, domain: string): Promise<void> {
     if (!key(domain)) throw invalid();
     const row = await this.lockDomain(connection, domain, true);
-    if (row.policy_hash !== hash(this.policy)) throw new BudgetLedgerError('BUDGET_POLICY_CONFLICT');
+    if (!domainPolicyMatches(row as { policy_hash: string; policy_snapshot: unknown }, this.policy))
+      throw new BudgetLedgerError('BUDGET_POLICY_CONFLICT');
   }
   /** Shared admission/executor contract. Both manual and automatic consumers
    * use this SAME request operation, never execution:<runId>. Live authority,
    * lease and Runtime limits remain the consumer's responsibility. */
   async reserveExecutionInTransaction(connection: TransactionConnection,
     value: Omit<BudgetReservationInput, 'operationId'>, executionTokenLimit = this.executionTokenLimit): Promise<BudgetAdmission> {
-    const input = this.input({ ...value, operationId: `request:${value.requestId}` }, executionTokenLimit);
+    return this._reserveExecutionInTransaction(connection, value, executionTokenLimit);
+  }
+  private async _reserveExecutionInTransaction(connection: TransactionConnection,
+    value: Omit<BudgetReservationInput, 'operationId'>, executionTokenLimit = this.executionTokenLimit,
+    legacyDomainPolicy?: LegacyBudgetPolicy): Promise<BudgetAdmission> {
+    const legacy = legacyDomainPolicy ?? (value.executionAllocation
+      ? await loadVerifiedLegacyDomainPolicy(connection, value.domain, this.policy) : undefined);
+    const input = this.input({ ...value, operationId: `request:${value.requestId}` }, executionTokenLimit, legacy);
     await select(connection, 'SELECT id FROM investigation_requests WHERE id = ? FOR UPDATE', [input.requestId]);
-    const result = await this.reserveInTransaction(connection, input, executionTokenLimit);
-    if (!result.accepted) return result;
+    const outcome = await this._reserveInTransaction(connection, input, executionTokenLimit, legacy);
+    if (!outcome.admission.accepted) return outcome.admission;
     const [request] = await select(connection, 'SELECT request_snapshot FROM investigation_requests WHERE id = ? FOR UPDATE', [input.requestId]);
     const snapshot = json<Record<string, unknown>>(request.request_snapshot);
-    const receipt = { schemaVersion: 1, requestId: input.requestId, reservationId: result.reservation.id,
-      operationId: input.operationId, domain: input.domain, mode: input.mode, commandHash: hash(input),
+    const receipt = { schemaVersion: 1, requestId: input.requestId, reservationId: outcome.admission.reservation.id,
+      operationId: input.operationId, domain: input.domain, mode: input.mode, commandHash: outcome.commandHash,
       ...(input.executionAllocation ? { executionAllocationHash: input.executionAllocation.hash } : {}) };
     if (snapshot.budgetReceipt) {
       const previous = snapshot.budgetReceipt as typeof receipt;
       if (Object.keys(previous).length !== Object.keys(receipt).length
-        || Object.entries(receipt).some(([key, value]) => previous[key as keyof typeof receipt] !== value)) throw new BudgetLedgerError('BUDGET_CONFLICT');
+        || Object.entries(receipt).some(([field, expectedValue]) => previous[field as keyof typeof receipt] !== expectedValue))
+        throw new BudgetLedgerError('BUDGET_CONFLICT');
     }
     if (!snapshot.budgetReceipt) await connection.execute('UPDATE investigation_requests SET request_snapshot = ? WHERE id = ?',
       [JSON.stringify({ ...snapshot, budgetReceipt: receipt }), input.requestId]);
-    return result;
+    return outcome.admission;
   }
   reserveExecution(value: Omit<BudgetReservationInput, 'operationId'>, executionTokenLimit = this.executionTokenLimit): Promise<BudgetAdmission> {
     const input = this.input({ ...value, operationId: `request:${value.requestId}` }, executionTokenLimit);
@@ -187,19 +281,27 @@ export class MysqlInvestigationBudgetLedger {
     const snapshot = request && json<{ budgetReceipt?: { reservationId: string; operationId: string; domain: string; mode: string; commandHash: string } }>(request.request_snapshot);
     if (!snapshot?.budgetReceipt) throw new BudgetLedgerError('BUDGET_REQUEST_INVALID');
     if (snapshot.budgetReceipt.domain !== ceiling.domain || snapshot.budgetReceipt.mode !== ceiling.mode) throw new BudgetLedgerError('BUDGET_CONFLICT');
-    await this.lockDomain(connection, ceiling.domain);
+    const domainRow = await this.lockDomain(connection, ceiling.domain);
+    const legacyPolicy = verifiedLegacyDomainPolicy(domainRow as { policy_hash: string; policy_snapshot: unknown }, this.policy);
     const [row] = await select(connection, 'SELECT * FROM investigation_budget_ledger WHERE id = ? AND request_id = ? FOR UPDATE',
       [snapshot.budgetReceipt.reservationId, requestId]);
     if (!row) throw new BudgetLedgerError('BUDGET_REQUEST_INVALID');
-    const stored = json<BudgetReservationInput>(row.reservation_snapshot);
-    if (stored.domain !== ceiling.domain || stored.mode !== ceiling.mode || !isDeepStrictEqual(stored.profile, ceiling.profile)
-      || stored.operationId !== `request:${requestId}` || stored.requestId !== requestId) throw new BudgetLedgerError('BUDGET_CONFLICT');
+    const stored = json<Record<string, unknown>>(row.reservation_snapshot);
+    if (!stored || stored.domain !== ceiling.domain || stored.mode !== ceiling.mode || !isDeepStrictEqual(stored.profile, ceiling.profile)
+      || stored.operationId !== `request:${requestId}` || stored.requestId !== requestId || !integer(stored.reserveTokens, 1))
+      throw new BudgetLedgerError('BUDGET_CONFLICT');
     // A stored receipt was admitted under its original configuration. A later
     // ceiling change must not invalidate settlement; the exact stored command
-    // hash still has to match. mysql JSON normalizes key order, so rebuild the
-    // resolved Profile and fixed-order prices before reusing it.
+    // hash (current or legacy) still has to match.
     const limit = Math.max(executionTokenLimit ?? 0, stored.reserveTokens);
-    const result = await this.reserveExecutionInTransaction(connection, { ...stored, profile: ceiling.profile }, limit);
+    const result = await this._reserveExecutionInTransaction(connection, {
+      requestId,
+      domain: ceiling.domain,
+      mode: ceiling.mode,
+      profile: ceiling.profile,
+      reserveTokens: stored.reserveTokens,
+      ...(stored.executionAllocation !== undefined ? { executionAllocation: stored.executionAllocation as FrozenExecutionAllocation } : {}),
+    }, limit, legacyPolicy);
     if (result.accepted === false || !result.reused || result.reservation.id !== row.id) throw new BudgetLedgerError('BUDGET_CONFLICT');
     return result.reservation;
   }
@@ -207,7 +309,13 @@ export class MysqlInvestigationBudgetLedger {
    * No model dispatch or nested transaction; caller persists suppressions. */
   async reserveInTransaction(connection: TransactionConnection, value: BudgetReservationInput,
     executionTokenLimit = this.executionTokenLimit): Promise<BudgetAdmission> {
-    const input = this.input(value, executionTokenLimit);
+    const legacy = value.executionAllocation
+      ? await loadVerifiedLegacyDomainPolicy(connection, value.domain, this.policy) : undefined;
+    return (await this._reserveInTransaction(connection, value, executionTokenLimit, legacy)).admission;
+  }
+  private async _reserveInTransaction(connection: TransactionConnection, value: BudgetReservationInput,
+    executionTokenLimit = this.executionTokenLimit, legacyDomainPolicy?: LegacyBudgetPolicy): Promise<{ admission: BudgetAdmission; commandHash: string }> {
+    const input = this.input(value, executionTokenLimit, legacyDomainPolicy);
     const [request] = await select(connection, 'SELECT investigation_id, request_snapshot, execution_domain FROM investigation_requests WHERE id = ? FOR SHARE', [input.requestId]);
     if (!request) throw new BudgetLedgerError('BUDGET_REQUEST_INVALID');
     const snapshot = json<{ executionAllocation?: FrozenExecutionAllocation; profileId?: string; profileVersion?: number; authority?: { profileHash?: string };
@@ -215,7 +323,8 @@ export class MysqlInvestigationBudgetLedger {
     if (snapshot.profileId !== input.profile.id || snapshot.profileVersion !== input.profile.version
       || snapshot.authority?.profileHash !== investigationProfileHash(input.profile)) throw new BudgetLedgerError('BUDGET_REQUEST_INVALID');
     const allocation = readExecutionAllocation(snapshot.executionAllocation, { requestId: input.requestId,
-      investigationId: request.investigation_id, domain: input.domain, executionDomain: request.execution_domain?.toString() ?? null, mode: input.mode, profile: input.profile }, this.policy, this.taskExecution);
+      investigationId: request.investigation_id, domain: input.domain, executionDomain: request.execution_domain?.toString() ?? null, mode: input.mode, profile: input.profile },
+    this.policy, this.taskExecution, legacyDomainPolicy);
     if (!isDeepStrictEqual(allocation, input.executionAllocation)) throw new BudgetLedgerError('BUDGET_CONFLICT');
     const resources = await select(connection, `SELECT resource_type, resource_id FROM investigation_resources
       WHERE investigation_id = ? ORDER BY resource_type, resource_id FOR SHARE`, [request.investigation_id]);
@@ -227,27 +336,30 @@ export class MysqlInvestigationBudgetLedger {
     const [existing] = await select(connection, 'SELECT * FROM investigation_budget_ledger WHERE request_id = ? AND operation_id = ? FOR UPDATE', [input.requestId, input.operationId]);
     const commandHash = hash(input);
     if (existing) {
-      if (existing.command_hash !== commandHash || existing.request_budget_hash !== requestHash) throw new BudgetLedgerError('BUDGET_CONFLICT');
+      if (existing.request_budget_hash !== requestHash) throw new BudgetLedgerError('BUDGET_CONFLICT');
+      const verifiedCommandHash = verifyExistingCommandHash(existing, input);
       // A stored receipt keeps its original domain policy: settlement/retry
       // remains possible after a rotation, which never rewrites old charges.
-      return { accepted: true, reused: true, reservation: record(existing) };
+      return { admission: { accepted: true, reused: true, reservation: record(existing) }, commandHash: verifiedCommandHash };
     }
     // Only a NEW allocation must match the frozen domain policy. A rotated
     // policy uses a new domain; the old domain stays read-only, never rewritten.
-    if (domainRow.policy_hash !== hash(this.policy)) throw new BudgetLedgerError('BUDGET_POLICY_CONFLICT');
+    if (!domainPolicyMatches(domainRow as { policy_hash: string; policy_snapshot: unknown }, this.policy))
+      throw new BudgetLedgerError('BUDGET_POLICY_CONFLICT');
     const previous = await select(connection, 'SELECT * FROM investigation_budget_ledger WHERE request_id = ? FOR UPDATE', [input.requestId]);
     if (previous.some(row => row.request_budget_hash !== requestHash)) throw new BudgetLedgerError('BUDGET_CONFLICT');
-    const refuse = (reason: BudgetSuppression): BudgetAdmission => ({ accepted: false, reason });
+    const refuse = (reason: BudgetSuppression): { admission: BudgetAdmission; commandHash: string } =>
+      ({ admission: { accepted: false, reason }, commandHash });
     if (previous.some(row => ['reserved', 'sent', 'unknown'].includes(row.state))) return refuse('REQUEST_ACTIVE');
     if (previous.length >= input.profile.budget.maxProviderAttempts) return refuse('REQUEST_ATTEMPT_LIMIT');
     if (previous.reduce((sum, row) => sum + BigInt(row.charged_tokens), 0n) + BigInt(input.reserveTokens) > BigInt(input.executionAllocation?.configuration.maxTotalTokens ?? executionTokenLimit ?? input.profile.budget.maxTokens)) return refuse('REQUEST_TOKEN_LIMIT');
     const [time] = await select(connection, "SELECT DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%d') AS day, DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%d %H:00:00') AS hour");
     // Domain lock serializes every mutation. FOR UPDATE is a current read, even
     // when this caller already established an earlier REPEATABLE READ snapshot.
-    const rows = await select(connection, `SELECT request_id, mode, state, cost_status, budget_day, budget_hour,
-      charged_tokens, charged_cost_micros, DATE_FORMAT(budget_day, '%Y-%m-%d') AS day,
+    const rows = await select(connection, `SELECT request_id, mode, state, budget_day, budget_hour,
+      charged_tokens, DATE_FORMAT(budget_day, '%Y-%m-%d') AS day,
       DATE_FORMAT(budget_hour, '%Y-%m-%d %H:00:00') AS hour FROM investigation_budget_ledger
-      WHERE domain_key = ? AND (state IN ${active} OR cost_status = 'unknown' OR budget_day = ?) FOR UPDATE`, [input.domain, time.day]);
+      WHERE domain_key = ? AND (state IN ${active} OR budget_day = ?) FOR UPDATE`, [input.domain, time.day]);
     const running = rows.filter(row => ['reserved', 'sent', 'unknown'].includes(row.state));
     if (running.length >= this.policy.maxConcurrent) return refuse('GLOBAL_CONCURRENCY');
     if (input.mode === 'automatic' && running.filter(row => row.mode === 'automatic').length >= this.policy.maxConcurrent - this.policy.manualReserved) return refuse('MANUAL_CAPACITY_RESERVED');
@@ -263,17 +375,15 @@ export class MysqlInvestigationBudgetLedger {
     const tokens = (lane?: string) => tokenRows.filter(row => !lane || row.mode === lane).reduce((sum, row) => sum + BigInt(row.charged_tokens), 0n);
     if (input.mode === 'automatic' && tokens('automatic') + BigInt(input.reserveTokens) > BigInt(this.policy.maxAutomaticTokensPerDay)) return refuse('AUTOMATIC_DAILY_TOKENS');
     if (tokens() + BigInt(input.reserveTokens) > BigInt(this.policy.maxTotalTokensPerDay)) return refuse('TOTAL_DAILY_TOKENS');
-    const costs = rows.filter(row => row.day === time.day || row.state === 'reserved' || row.state === 'sent' || row.cost_status === 'unknown')
-      .reduce((sum, row) => sum + BigInt(row.charged_cost_micros), 0n);
-    if (costs + BigInt(input.reserveCostMicros) > BigInt(this.policy.maxCostMicrosPerDay)) return refuse('DAILY_COST');
     const id = randomUUID();
     await connection.execute(`INSERT INTO investigation_budget_ledger (id, request_id, operation_id, domain_key, mode,
       command_hash, request_budget_hash, reservation_snapshot, reserved_tokens, reserved_cost_micros,
-      charged_tokens, charged_cost_micros, budget_day, budget_hour) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      charged_tokens, charged_cost_micros, cost_status, budget_day, budget_hour)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, 'not_applicable', ?, ?)`,
     [id, input.requestId, input.operationId, input.domain, input.mode, commandHash, requestHash, JSON.stringify(input),
-      input.reserveTokens, input.reserveCostMicros, input.reserveTokens, input.reserveCostMicros, time.day, time.hour]);
+      input.reserveTokens, input.reserveTokens, time.day, time.hour]);
     for (const resourceKey of resourceKeys) await connection.execute('INSERT INTO investigation_budget_resources (reservation_id, resource_key) VALUES (?, ?)', [id, resourceKey]);
-    return { accepted: true, reused: false, reservation: await this.readInTransaction(connection, id) };
+    return { admission: { accepted: true, reused: false, reservation: await this.readInTransaction(connection, id) }, commandHash };
   }
   async reserve(input: BudgetReservationInput): Promise<BudgetAdmission> {
     // Validate/copy synchronously before transaction acquisition.
@@ -301,20 +411,20 @@ export class MysqlInvestigationBudgetLedger {
     return this.mutateInTransaction(connection, id, (c, row) => this.cancelReserved(c, row));
   }
   /** Cancellation of an unowned retry is NOT proof of unsent execution. Keep
-   * original token/cost/concurrency until a trusted terminal receipt resolves it.
+   * original token/concurrency allowance until a trusted terminal receipt resolves it.
    * Known settlements and previous cancellations are immutable here. */
   retainUnknownInTransaction(connection: TransactionConnection, id: string): Promise<BudgetReservation> {
     return this.mutateInTransaction(connection, id, async (c, row) => {
-      if (['settled', 'cancelled'].includes(row.state)) return;
-      if (!['reserved', 'sent', 'unknown'].includes(row.state)) throw new BudgetLedgerError('BUDGET_TRANSITION_INVALID');
-      await c.execute("UPDATE investigation_budget_ledger SET state = 'unknown', cost_status = 'unknown' WHERE id = ?", [id]);
+      if (['settled', 'cancelled', 'unknown'].includes(row.state)) return;
+      if (!['reserved', 'sent'].includes(row.state)) throw new BudgetLedgerError('BUDGET_TRANSITION_INVALID');
+      await c.execute("UPDATE investigation_budget_ledger SET state = 'unknown', charged_cost_micros = NULL, cost_status = 'not_applicable' WHERE id = ?", [id]);
     });
   }
   private async cancelReserved(connection: TransactionConnection, row: RowDataPacket): Promise<void> {
     if (row.state === 'cancelled') return;
     if (row.state !== 'reserved') throw new BudgetLedgerError('BUDGET_TRANSITION_INVALID');
     await connection.execute(`UPDATE investigation_budget_ledger SET state = 'cancelled', charged_tokens = 0,
-      charged_cost_micros = 0, cost_status = 'known', settled_at = UTC_TIMESTAMP(3) WHERE id = ?`, [row.id]);
+      charged_cost_micros = NULL, cost_status = 'not_applicable', settled_at = UTC_TIMESTAMP(3) WHERE id = ?`, [row.id]);
   }
   /** Trusted terminal receipt only. A per-provider-turn receipt must NOT release
    * an execution's concurrency slot or remaining allocation. */
@@ -328,14 +438,14 @@ export class MysqlInvestigationBudgetLedger {
       }
       if (!['sent', 'unknown'].includes(row.state)) throw new BudgetLedgerError('BUDGET_TRANSITION_INVALID');
       if (value === null) {
-        await connection.execute("UPDATE investigation_budget_ledger SET state = 'unknown', cost_status = 'unknown' WHERE id = ?", [id]);
+        if (row.state === 'unknown') return;
+        await connection.execute("UPDATE investigation_budget_ledger SET state = 'unknown', charged_cost_micros = NULL, cost_status = 'not_applicable' WHERE id = ?", [id]);
         return;
       }
-      const snapshot = json<BudgetReservationInput>(row.reservation_snapshot);
-      const measured = measuredBudget(value, snapshot.prices);
+      const measured = measuredBudget(value);
       await connection.execute(`UPDATE investigation_budget_ledger SET state = 'settled', charged_tokens = ?,
-        charged_cost_micros = ?, cost_status = ?, usage_snapshot = ?, settlement_hash = ?, settled_at = UTC_TIMESTAMP(3) WHERE id = ?`,
-      [measured.tokens, measured.costMicros ?? row.reserved_cost_micros, measured.costMicros === null ? 'unknown' : 'known', JSON.stringify(value), settlementHash, id]);
+        charged_cost_micros = NULL, cost_status = 'not_applicable', usage_snapshot = ?, settlement_hash = ?, settled_at = UTC_TIMESTAMP(3) WHERE id = ?`,
+      [measured.tokens, JSON.stringify(value), settlementHash, id]);
     });
   }
   async read(id: string): Promise<BudgetReservation> {
@@ -350,11 +460,11 @@ export class MysqlInvestigationBudgetLedger {
   private async lockDomain(connection: TransactionConnection, domain: string, create = false): Promise<RowDataPacket> {
     if (create) await connection.execute(`INSERT INTO investigation_budget_domains (domain_key, policy_hash, policy_snapshot)
       VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE domain_key = domain_key`, [domain, hash(this.policy), JSON.stringify(this.policy)]);
-    const [row] = await select(connection, 'SELECT policy_hash FROM investigation_budget_domains WHERE domain_key = ? FOR UPDATE', [domain]);
+    const [row] = await select(connection, 'SELECT policy_hash, policy_snapshot FROM investigation_budget_domains WHERE domain_key = ? FOR UPDATE', [domain]);
     if (!row) throw new BudgetLedgerError('BUDGET_NOT_FOUND');
-    // Settlement must remain possible after config changes; frozen prices live
-    // on the row. The caller decides whether a NEW allocation needs the policy
-    // hash check; an existing receipt stays reusable in its own domain.
+    // Settlement must remain possible after config changes; the caller decides
+    // whether a NEW allocation needs the policy hash check, while an existing
+    // receipt stays reusable in its own domain.
     return row;
   }
   private async mutate(id: string, work: (connection: TransactionConnection, row: RowDataPacket) => Promise<void>): Promise<BudgetReservation> {

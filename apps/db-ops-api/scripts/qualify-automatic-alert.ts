@@ -124,10 +124,6 @@ async function runRealModelSegment(fixture: Fixture, alertId: number, alertReque
   const key = decryptData(stored.api_key_encrypted!); // memory only, never recorded
   const ceiling = Math.min(stored.max_tokens!, 4096);
   assert(Number.isSafeInteger(ceiling) && ceiling > 0, 'MODEL_OUTPUT_CEILING_INVALID');
-  const prices = { input: Math.ceil(stored.input_cost_per_1k * 1_000_000_000),
-    cachedInput: Math.ceil(stored.input_cost_per_1k * 1_000_000_000),
-    output: Math.ceil(stored.output_cost_per_1k * 1_000_000_000) };
-  assert(prices.input > 0 && prices.output > 0, 'MODEL_PRICES_INVALID');
   const raw = await createConfiguredAgentProvider({ getAllProviders: async () => [stored],
     getSceneBindings: async () => bindings, getProviderApiKey: async name => { assert.equal(name, stored.name); return key; } },
     'fault_diagnosis', true, false);
@@ -255,7 +251,7 @@ async function runRealModelSegment(fixture: Fixture, alertId: number, alertReque
     workspace: process.env.MAX225_RUNTIME_WORKSPACE ?? '.qualification/max225-real' });
   adapter.configureInvestigationExecutor(new InvestigationExecutor({ pool: () => fixture.pool,
     authorization: fixture.authorization, providerForPurpose: async () => provider, toolsForActor: toolsFrom as never,
-    runtimeContext: investigationRuntimeConfiguration(), budget: { ...budget, prices } }));
+    runtimeContext: investigationRuntimeConfiguration(), budget }));
   const jobs = new JobRegistry();
   jobs.register('investigation.execute', createInvestigationWorkflowHandler(async () => adapter));
   let state: string | null = null, error: string | null = null;
@@ -273,7 +269,7 @@ async function runRealModelSegment(fixture: Fixture, alertId: number, alertReque
   const runs = await query('SELECT id,state,result_json FROM agent_runs');
   const results = await query('SELECT result_json FROM investigation_results');
   const toolEvidence = await query('SELECT id,metadata_json FROM investigation_evidence');
-  const allocation = await query('SELECT state,charged_tokens,charged_cost_micros,usage_snapshot,cost_status FROM investigation_budget_ledger WHERE request_id=?', [alertRequestId]);
+  const allocation = await query('SELECT state,charged_tokens,usage_snapshot FROM investigation_budget_ledger WHERE request_id=?', [alertRequestId]);
   const messages = await query("SELECT role,content FROM chat_messages WHERE role='assistant' ORDER BY id");
   // Record the durable execution state before asserting, so a partial run
   // still leaves an auditable reason instead of only an assertion message.

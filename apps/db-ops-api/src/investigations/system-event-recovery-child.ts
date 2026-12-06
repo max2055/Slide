@@ -29,7 +29,7 @@ try {
         const executor = new InvestigationExecutor({ pool: () => pool, authorization,
           systemToolsForInvestigation: composition.toolsForInvestigation, toolsForActor: () => new ToolRegistry(),
           providerForPurpose: async () => { throw new Error('RECOVERY_MUST_NOT_DISPATCH_PROVIDER'); },
-          budget: { domain: 'system-test', policy: input.quota, reserveCostMicros: 100 } });
+          budget: { domain: 'system-test', policy: input.quota } });
         const run = await executor.execute({ ...input.execute, context: { ...input.execute.context, signal: new AbortController().signal } });
         const [results] = await pool.query<any[]>('SELECT result_json FROM investigation_results WHERE investigation_id = ?', [input.investigationId]);
         const [evidence] = await pool.query<any[]>('SELECT id FROM investigation_evidence WHERE investigation_id = ?', [input.investigationId]);

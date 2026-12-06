@@ -50,7 +50,7 @@ describe.skipIf(!port)('MAX-175 bounded executor evidence / isolated MySQL, cont
     const tools = new ToolRegistry(); tools.register({ name: 'get_instance_summary', description: 'Readonly fixture',
       parameters: { type: 'object', properties: { instance_id: { type: 'number' } } }, readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => value });
     const executor = new InvestigationExecutor({ pool: () => pool, authorization, providerForPurpose: async () => provider, toolsForActor: () => tools,
-      budget: { domain: 'max175-evidence', policy: investigationBudgetConfiguration().policy, reserveCostMicros: 1000000 } });
+      budget: { domain: 'max175-evidence', policy: investigationBudgetConfiguration().policy } });
     const terminal = await executor.execute({ investigationId: created.investigation.id, requestId, job,
       context: { workerId: 'max175-evidence', fencingToken: job.fencingToken, signal: new AbortController().signal } });
     expect(terminal, JSON.stringify(terminal)).toMatchObject({ state: 'completed' });

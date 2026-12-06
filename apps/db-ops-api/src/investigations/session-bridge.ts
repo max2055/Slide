@@ -4,7 +4,7 @@ import { InvestigationEffectiveBudgetService, resolveAdmissionConfiguration, typ
 import { investigationBudgetConfiguration, type InvestigationBudgetConfiguration } from './budget-configuration.js';
 import { assertContinuationDeadline } from './continuation.js';
 import { isDeepStrictEqual } from 'node:util';
-import { MysqlInvestigationBudgetLedger, type BudgetPolicy } from './budget-ledger.js';
+import { loadVerifiedLegacyDomainPolicy, MysqlInvestigationBudgetLedger, type BudgetPolicy } from './budget-ledger.js';
 import { resolveInvestigationProfile } from './profiles.js';
 import { randomUUID } from 'node:crypto';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
@@ -35,7 +35,6 @@ export class InvestigationSessionBridge {
   private readonly chat: ChatDatabaseService;
   private readonly ledger: MysqlInvestigationBudgetLedger;
   private readonly budgetDomain: string;
-  private readonly reserveCostMicros: number;
   private readonly maxExecutionTokens?: number;
   private readonly taskExecution?: Readonly<TaskExecutionConfiguration>;
   private readonly budgetPolicy: BudgetPolicy;
@@ -43,15 +42,13 @@ export class InvestigationSessionBridge {
   private readonly effectiveBudget: InvestigationEffectiveBudgetService;
   constructor(private readonly poolProvider: () => Pool | null,
     private readonly authorization = new InvestigationAuthorization(),
-    cancellationBudget: { domain: string; policy: BudgetPolicy; reserveCostMicros?: number; maxExecutionTokens?: number; taskExecution?: TaskExecutionConfiguration } = investigationBudgetConfiguration()) {
+    cancellationBudget: { domain: string; policy: BudgetPolicy; maxExecutionTokens?: number; taskExecution?: TaskExecutionConfiguration } = investigationBudgetConfiguration()) {
     this.budgetPolicy = Object.freeze(structuredClone(cancellationBudget.policy));
     this.taskExecution = cancellationBudget.taskExecution && taskExecutionConfiguration(cancellationBudget.taskExecution, cancellationBudget.domain, this.budgetPolicy);
     this.chat = new ChatDatabaseService(poolProvider, authorization);
     this.budgetDomain = cancellationBudget.domain;
-    this.reserveCostMicros = cancellationBudget.reserveCostMicros ?? investigationBudgetConfiguration().reserveCostMicros;
     this.maxExecutionTokens = cancellationBudget.maxExecutionTokens;
     this.baseConfiguration = Object.freeze({ domain: cancellationBudget.domain, policy: this.budgetPolicy,
-      reserveCostMicros: this.reserveCostMicros,
       ...(cancellationBudget.maxExecutionTokens === undefined ? {} : { maxExecutionTokens: cancellationBudget.maxExecutionTokens }) });
     this.effectiveBudget = new InvestigationEffectiveBudgetService(poolProvider, undefined, undefined,
       () => this.baseConfiguration);
@@ -179,10 +176,11 @@ export class InvestigationSessionBridge {
       if (this.taskExecution?.id === 'MAX-222/task-v1' || request.execution_domain != null) {
         try {
           const snapshot = typeof request.request_snapshot === 'string' ? JSON.parse(request.request_snapshot) : request.request_snapshot;
+          const legacyPolicy = await loadVerifiedLegacyDomainPolicy(connection, this.budgetDomain, this.budgetPolicy);
           readExecutionAllocation(snapshot.executionAllocation, { requestId: acceptance.requestId, investigationId: acceptance.investigationId,
             domain: this.budgetDomain, mode: snapshot.actor.kind === 'service' ? 'automatic' : 'manual',
             profile: resolveInvestigationProfile(snapshot.profileId, snapshot.profileVersion),
-            executionDomain: request.execution_domain?.toString() ?? null }, this.budgetPolicy, this.taskExecution);
+            executionDomain: request.execution_domain?.toString() ?? null }, this.budgetPolicy, this.taskExecution, legacyPolicy);
         } catch {
           throw new InvestigationStoreError('INVESTIGATION_OPERATION_FORBIDDEN');
         }
@@ -246,8 +244,7 @@ export class InvestigationSessionBridge {
       const reservation = await ledger.reserveExecutionInTransaction(connection, { requestId: acceptance.requestId,
         domain: admission?.domain ?? this.budgetDomain, mode: 'automatic', profile,
         reserveTokens: executionAllocation?.configuration.maxTotalTokens ?? executionTokenLimit ?? profile.budget.maxTokens,
-        ...(executionAllocation ? { executionAllocation } : {}),
-        reserveCostMicros: this.reserveCostMicros }, executionTokenLimit);
+        ...(executionAllocation ? { executionAllocation } : {}) }, executionTokenLimit);
       if (!reservation.accepted) throw new InvestigationStoreError('INVESTIGATION_BUDGET_EXHAUSTED');
     }
     await assertContinuationDeadline(connection, command.continuationOf?.notAfter);

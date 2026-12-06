@@ -58,17 +58,14 @@ const testConfig = {
 if (!Number.isSafeInteger(testConfig.port) || testConfig.port <= 0)
   throw Error("ISOLATED_MYSQL_REQUIRED");
 const policy = {
-  currency: "USD",
   maxConcurrent: 4,
   manualReserved: 1,
   maxPerResourceConcurrent: 4,
   maxAutomaticRequestsPerHour: 20,
   maxAutomaticTokensPerDay: 256000,
   maxTotalTokensPerDay: 1000000,
-  maxCostMicrosPerDay: 10000000,
 };
 let pool: Pool;
-let prices: { input: number; cachedInput: number; output: number };
 let toolCalls = 0;
 
 async function configuredProvider(
@@ -85,14 +82,6 @@ async function configuredProvider(
     assert.equal(p.api_base_url, "https://api.deepseek.com/v1");
     assert.equal(p.api_format, "openai-completions");
     assert(p.api_key_encrypted);
-    // USD / 1k tokens -> micro USD / million tokens. No cached rate is
-    // configured, so use the full input rate as a conservative estimate.
-    prices = {
-      input: Math.ceil(p.input_cost_per_1k * 1_000_000_000),
-      cachedInput: Math.ceil(p.input_cost_per_1k * 1_000_000_000),
-      output: Math.ceil(p.output_cost_per_1k * 1_000_000_000),
-    };
-    assert(prices.input > 0 && prices.output > 0);
     // Read-only service + existing decrypt function; getProviderApiKey may migrate legacy
     // ciphertext, so do not call that mutating helper against shared configuration.
     provider = await createConfiguredAgentProvider(
@@ -122,7 +111,6 @@ async function configuredProvider(
         supportsTools: capabilities.supportsTools,
         outputCeiling: p.max_tokens,
         sharedOutputCeiling: stored.max_tokens,
-        prices,
         scene: "isolated in-memory fault_diagnosis binding",
         sharedWrites: 0,
       },
@@ -242,7 +230,7 @@ function executor(provider: LLMProvider, tools: ToolRegistry) {
       return provider;
     },
     toolsForActor: () => tools,
-    budget: { domain: "t04-authorized-real", policy, reserveCostMicros: 1000000, prices },
+    budget: { domain: "t04-authorized-real", policy },
   });
 }
 const rows = async (sql: string, values: unknown[] = []) =>
@@ -334,7 +322,7 @@ async function main() {
     };
     const snapshot = async (requestId: string) => {
       const allocation = await rows(
-        "SELECT id,state,charged_tokens,charged_cost_micros,usage_snapshot,cost_status FROM investigation_budget_ledger WHERE request_id=?",
+        "SELECT id,state,charged_tokens,usage_snapshot FROM investigation_budget_ledger WHERE request_id=?",
         [requestId],
       );
       assert.equal(allocation.length, 1);
@@ -358,7 +346,6 @@ async function main() {
     record({ scenario: "normal", result, ...state, toolCalls });
     assert.equal(result.state, "completed", "Real provider did not complete; stop dependent sends");
     assert.equal(state.allocation.state, "settled");
-    assert.equal(state.allocation.cost_status, "known");
     assert.equal(toolCalls, 1);
     const facts = await rows("SELECT entry_json FROM agent_canonical_facts");
     assert(facts.length >= 2 && !JSON.stringify(facts).includes("must-redact"));
@@ -402,7 +389,6 @@ async function main() {
     assert.equal(cancelled.state, "cancelled");
     assert.equal(cancelledState.allocation.state, "unknown");
     assert.equal(Number(cancelledState.allocation.charged_tokens), 32000);
-    assert.equal(Number(cancelledState.allocation.charged_cost_micros), 1000000);
     const cancelSends = readSends(journal).length;
     await executeJob(cancel.job, await configuredProvider("replay"));
     assert.equal(readSends(journal).length, cancelSends);
@@ -462,7 +448,6 @@ async function main() {
     assert.equal(recovered.state, "partial");
     assert.equal(recoveredState.allocation.state, "unknown");
     assert.equal(Number(recoveredState.allocation.charged_tokens), 32000);
-    assert.equal(Number(recoveredState.allocation.charged_cost_micros), 1000000);
     assert.equal(readSends(journal).length, crashSends);
     await executeJob(next, await configuredProvider("replay"));
     assert.equal(readSends(journal).length, crashSends);
@@ -472,7 +457,7 @@ async function main() {
       remaining: 6 - readSends(journal).length,
       facts: facts.length,
       realTargetDevice: false,
-      actualProviderCharge: "unavailable; ledger cost is configured estimate",
+      monetaryAccounting: "disabled",
     });
   } finally {
     await app.close();

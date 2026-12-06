@@ -25,6 +25,28 @@ export const INVESTIGATION_EFFECTIVE_BUDGET_KEY = 'investigation.effective_budge
 /** Admission quota plus its monotonic ledger-domain revision. The revision only
  * advances when the policy changes, so a quota edit can never rewrite an
  * existing domain snapshot or its historical ledger. */
+const StoredInvestigationAdmissionPolicySchema = Type.Object({
+  maxConcurrent: integer(1, 64),
+  manualReserved: integer(0, 64),
+  maxPerResourceConcurrent: integer(1, 64),
+  maxAutomaticRequestsPerHour: integer(1, 1_000),
+  maxAutomaticTokensPerDay: integer(1, 1_000_000_000),
+  maxTotalTokensPerDay: integer(1, 1_000_000_000),
+  // Legacy settings written before MAX-741 remain readable without rotating domains.
+  maxCostMicrosPerDay: Type.Optional(integer(1, 1_000_000_000_000)),
+}, strict);
+const StoredInvestigationEffectiveBudgetSchema = Type.Object({
+  schemaVersion: Type.Literal(1),
+  version: integer(1, Number.MAX_SAFE_INTEGER),
+  runtime: InvestigationRuntimeAllocationSchema,
+  profileLimits: InvestigationProfileLimitsSchema,
+  admission: Type.Optional(Type.Object({
+    revision: integer(1, Number.MAX_SAFE_INTEGER),
+    policy: StoredInvestigationAdmissionPolicySchema,
+  }, strict)),
+  updatedAt: at(),
+  updatedBy: Type.Optional(integer(1, Number.MAX_SAFE_INTEGER)),
+}, strict);
 export const InvestigationEffectiveAdmissionSchema = Type.Object({
   revision: integer(1, Number.MAX_SAFE_INTEGER),
   policy: InvestigationAdmissionPolicySchema,
@@ -108,11 +130,10 @@ function defaultRuntime(capability?: InvestigationProviderCapacity): Investigati
   return { contextWindowTokens: window, outputTokens: output, summaryOutputTokens: output,
     maxExecutionTokens: 1_000_000 };
 }
-function admissionPolicyFrom(policy: BudgetPolicy): InvestigationAdmissionPolicy {
+function admissionPolicyFrom(policy: BudgetPolicy | Static<typeof StoredInvestigationAdmissionPolicySchema>): InvestigationAdmissionPolicy {
   return { maxConcurrent: policy.maxConcurrent, manualReserved: policy.manualReserved,
     maxPerResourceConcurrent: policy.maxPerResourceConcurrent, maxAutomaticRequestsPerHour: policy.maxAutomaticRequestsPerHour,
-    maxAutomaticTokensPerDay: policy.maxAutomaticTokensPerDay, maxTotalTokensPerDay: policy.maxTotalTokensPerDay,
-    maxCostMicrosPerDay: policy.maxCostMicrosPerDay };
+    maxAutomaticTokensPerDay: policy.maxAutomaticTokensPerDay, maxTotalTokensPerDay: policy.maxTotalTokensPerDay };
 }
 function defaultAdmission(policy: BudgetPolicy): InvestigationEffectiveAdmission {
   return { revision: 1, policy: admissionPolicyFrom(policy) };
@@ -132,7 +153,7 @@ export function resolveAdmissionConfiguration(stored: InvestigationEffectiveBudg
   const admission = stored?.admission;
   if (!admission) return { domain: base.domain, policy: { ...base.policy }, revision: 1, source: 'defaults' };
   return { domain: admissionDomain(base.domain, admission.revision),
-    policy: { currency: base.policy.currency, ...admission.policy }, revision: admission.revision, source: 'settings' };
+    policy: { ...admission.policy }, revision: admission.revision, source: 'settings' };
 }
 function withAdmission(budget: InvestigationEffectiveBudget, base: BudgetPolicy): InvestigationEffectiveBudget {
   return budget.admission ? budget : { ...budget, admission: defaultAdmission(base) };
@@ -144,8 +165,17 @@ export function defaultEffectiveBudget(capability?: InvestigationProviderCapacit
 }
 
 export function assertEffectiveBudget(value: unknown): InvestigationEffectiveBudget {
-  if (!Value.Check(InvestigationEffectiveBudgetSchema, value)) throw invalid();
-  const budget = value as InvestigationEffectiveBudget;
+  if (!Value.Check(StoredInvestigationEffectiveBudgetSchema, value)) throw invalid();
+  const stored = value as Static<typeof StoredInvestigationEffectiveBudgetSchema>;
+  const budget: InvestigationEffectiveBudget = {
+    schemaVersion: stored.schemaVersion,
+    version: stored.version,
+    runtime: { ...stored.runtime },
+    profileLimits: { ...stored.profileLimits },
+    ...(stored.admission ? { admission: { revision: stored.admission.revision, policy: admissionPolicyFrom(stored.admission.policy) } } : {}),
+    updatedAt: stored.updatedAt,
+    ...(stored.updatedBy !== undefined ? { updatedBy: stored.updatedBy } : {}),
+  };
   assertRelations(budget.runtime, budget.admission);
   return budget;
 }

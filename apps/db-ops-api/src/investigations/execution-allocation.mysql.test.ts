@@ -36,8 +36,7 @@ describe.skipIf(process.env.FROZEN_ALLOCATION_MYSQL !== '1')('frozen task alloca
   const taskExecution:TaskExecutionConfiguration=formal ? {...MAX222_OFFLINE_EXECUTION,id:'MAX-222/task-v1',authority:{
     taskId:'01a15ece-1c94-76b9-b2c0-91b83981e9ba',ownerRunId,gateId,domain,sourceHash:sha(bytes),
   }} : MAX222_OFFLINE_EXECUTION;
-  const budget = {domain,policy,reserveCostMicros:1000000,
-    prices:{input:1,cachedInput:1,output:1}, taskExecution};
+  const budget = {domain,policy,taskExecution};
   let admin:Pool, pool:Pool, contexts:ActorContextService, authorization:InvestigationAuthorization;
   let app:ReturnType<typeof Fastify>, baseURL:string, token:string, mysqlPort:number;
   const rows = async(sql:string, params:any[]=[]) => (await pool.query<RowDataPacket[]>(sql,params))[0];
@@ -370,7 +369,7 @@ describe.skipIf(process.env.FROZEN_ALLOCATION_MYSQL !== '1')('frozen task alloca
       await pool.query("UPDATE investigation_requests SET request_snapshot=JSON_REMOVE(request_snapshot,'$.executionAllocation') WHERE id=?",[accepted.body.requestId]);
       const defaults=investigationBudgetConfiguration();
       const legacy=new MysqlInvestigationBudgetLedger(()=>pool,defaults.policy);
-      await expect(legacy.reserveExecution({requestId:accepted.body.requestId,domain:defaults.domain,mode:'manual',profile:INVESTIGATION_PROFILES.ops,reserveTokens:32000,reserveCostMicros:1})).rejects.toThrow('INVESTIGATION_ALLOCATION_INVALID');
+      await expect(legacy.reserveExecution({requestId:accepted.body.requestId,domain:defaults.domain,mode:'manual',profile:INVESTIGATION_PROFILES.ops,reserveTokens:32000})).rejects.toThrow('INVESTIGATION_ALLOCATION_INVALID');
       expect(await rows('SELECT * FROM investigation_budget_ledger')).toHaveLength(0);
     });
   }
@@ -413,8 +412,8 @@ describe.skipIf(process.env.FROZEN_ALLOCATION_MYSQL !== '1')('frozen task alloca
   it('uses the same isolated daily policy for admission, unknown charge and recovery without erasing history',async()=>{
     const a=await admit(),requestId=a.body.requestId;
     const snapshot=decode((await rows('SELECT request_snapshot FROM investigation_requests WHERE id=?',[requestId]))[0].request_snapshot);
-    const admission=await ledger().reserveExecution({requestId,domain:budget.domain,mode:'manual',profile:INVESTIGATION_PROFILES.ops,reserveTokens:1200000,reserveCostMicros:1000000,
-      prices:budget.prices,executionAllocation:snapshot.executionAllocation});
+    const admission=await ledger().reserveExecution({requestId,domain:budget.domain,mode:'manual',profile:INVESTIGATION_PROFILES.ops,reserveTokens:1200000,
+      executionAllocation:snapshot.executionAllocation});
     expect(admission.accepted).toBe(true);if(admission.accepted === false)throw Error(admission.reason);
     await ledger().markSent(admission.reservation.id);await ledger().settle(admission.reservation.id,null);
     const prior=await rows('SELECT * FROM investigation_budget_ledger');
@@ -426,8 +425,8 @@ describe.skipIf(process.env.FROZEN_ALLOCATION_MYSQL !== '1')('frozen task alloca
       save('gate-single-request',{secondStatus:b.status,prior,requests:1});return;
     }
     const bs=decode((await rows('SELECT request_snapshot FROM investigation_requests WHERE id=?',[b.body.requestId]))[0].request_snapshot);
-    const blocked=await ledger().reserveExecution({requestId:b.body.requestId,domain:budget.domain,mode:'manual',profile:INVESTIGATION_PROFILES.ops,reserveTokens:1200000,reserveCostMicros:1000000,
-      prices:budget.prices,executionAllocation:bs.executionAllocation});
+    const blocked=await ledger().reserveExecution({requestId:b.body.requestId,domain:budget.domain,mode:'manual',profile:INVESTIGATION_PROFILES.ops,reserveTokens:1200000,
+      executionAllocation:bs.executionAllocation});
     expect(blocked).toEqual({accepted:false,reason:'TOTAL_DAILY_TOKENS'});
     expect(await rows('SELECT * FROM investigation_budget_ledger')).toEqual(prior);
     expect(prior[0].state).toBe('unknown');expect(Number(prior[0].charged_tokens)).toBe(1200000);

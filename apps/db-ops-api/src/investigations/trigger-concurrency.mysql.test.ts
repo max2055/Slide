@@ -13,7 +13,7 @@ import { INVESTIGATION_PROFILES } from './profiles.js';
 import { InvestigationSessionBridge } from './session-bridge.js';
 import { MysqlOperationalEventIngest } from './event-ingest.js';
 import { validateOperationalEvent } from './contracts.js';
-import type { EventInput, TriggerBinding } from './trigger-policy.js';
+import { legacyTriggerPolicyHash, triggerIdentity, normalizeEvent, type EventInput, type TriggerBinding } from './trigger-policy.js';
 import { OutboxService, type TransactionPool } from '../workflows/outbox-service.js';
 
 // Real MySQL, complete formal migrations, no skip and no Provider or producer hook.
@@ -22,15 +22,14 @@ describe('T07-B durable event/admission concurrency, real MySQL', () => {
   let actor: ActorContext; let contexts: ActorContextService; let authorization: InvestigationAuthorization;
   let bridge: InvestigationSessionBridge; let serviceId: number; let roleId: number;
   const database = `t07b_${process.pid}_${randomUUID().replaceAll('-', '')}`;
-  const quota: BudgetPolicy = { currency: 'USD', maxConcurrent: 100, manualReserved: 1, maxPerResourceConcurrent: 100,
-    maxAutomaticRequestsPerHour: 100, maxAutomaticTokensPerDay: 1_000_000, maxTotalTokensPerDay: 2_000_000, maxCostMicrosPerDay: 1_000_000 };
+  const quota: BudgetPolicy = { maxConcurrent: 100, manualReserved: 1, maxPerResourceConcurrent: 100,
+    maxAutomaticRequestsPerHour: 100, maxAutomaticTokensPerDay: 1_000_000, maxTotalTokensPerDay: 2_000_000 };
   const ledger = (change: Partial<BudgetPolicy> = {}) => new MysqlInvestigationBudgetLedger(() => pool, { ...quota, ...change });
   const binding = (change: Partial<TriggerBinding['policy']> = {}, sourceChange: Partial<Omit<TriggerBinding, 'policy'>> = {}): TriggerBinding => ({
     source: 't07b-collector', verified: true, allowedOrigins: ['collector', 'investigation_engine', 'workflow', 'user_operation'], ...sourceChange,
     policy: { id: 'latency', version: 1, domain: 'isolated-t07b-domain', actor, profileId: 'ops', profileVersion: 1,
       resources: [{ type: 'instance', id: 101, role: 'primary' }], kinds: ['failure'], threshold: 3, windowMs: 300_000,
-      cooldownMs: 600_000, criticalSingle: true, reserveTokens: 100, reserveCostMicros: 100,
-      prices: { input: 1_000_000, cachedInput: 1_000_000, output: 1_000_000 }, ...change } });
+      cooldownMs: 600_000, criticalSingle: true, reserveTokens: 100, ...change } });
   const ingest = (change: Partial<TriggerBinding['policy']> = {}, service = ledger(), sourceChange: Partial<Omit<TriggerBinding, 'policy'>> = {}) =>
     new MysqlOperationalEventIngest(() => pool, binding(change, sourceChange), service, authorization, bridge);
   const event = (change: Partial<EventInput> = {}): EventInput => ({ schemaVersion: 1, sourceEventId: randomUUID(), kind: 'failure',
@@ -162,8 +161,7 @@ describe('T07-B durable event/admission concurrency, real MySQL', () => {
   }, 30_000);
 
   it.each([['manual capacity', { maxConcurrent: 1, manualReserved: 1 }, 'MANUAL_CAPACITY_RESERVED'],
-    ['daily tokens', { maxAutomaticTokensPerDay: 50 }, 'AUTOMATIC_DAILY_TOKENS'],
-    ['daily cost', { maxCostMicrosPerDay: 50 }, 'DAILY_COST']] as const)('%s refusal persists queryable event without orphan allocations', async (_name, limits, reason) => {
+    ['daily tokens', { maxAutomaticTokensPerDay: 50 }, 'AUTOMATIC_DAILY_TOKENS']] as const)('%s refusal persists queryable event without orphan allocations', async (_name, limits, reason) => {
     const port = ingest({}, ledger(limits)); const result = await port.ingest(event());
     expect(result.suppressionReason).toBe(reason);
     const persisted = await port.get(result.eventId);
@@ -178,7 +176,7 @@ describe('T07-B durable event/admission concurrency, real MySQL', () => {
     const service = ledger({ maxConcurrent: 2, manualReserved: 1 });
     const first = await ingest({}, service).ingest(event());
     const input = { requestId: first.requestId!, domain: binding().policy.domain, mode: 'automatic' as const, profile: INVESTIGATION_PROFILES.ops,
-      reserveTokens: 100, reserveCostMicros: 100, prices: binding().policy.prices };
+      reserveTokens: 100 };
     const copies = await Promise.all(Array.from({ length: 100 }, () => service.reserveExecution(input)));
     expect(copies.every(result => result.accepted && result.reused)).toBe(true);
     expect(new Set(copies.map(value => accepted(value).id)).size).toBe(1); expect(await count('investigation_budget_ledger')).toBe(1);
@@ -273,7 +271,7 @@ try { const ledger = new MysqlInvestigationBudgetLedger(() => pool, config.quota
     const output = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], { encoding: 'utf8',
       env: { ...process.env, T07_CHILD: JSON.stringify({ options: { ...options, database }, quota, binding: binding(), eventId: first.eventId, reservationId: reservation.id }) } });
     const child = JSON.parse(output.trim().split('\n').at(-1)!);
-    expect(child.event.requestId).toBe(first.requestId); expect(child.reservation).toMatchObject({ state: 'unknown', chargedTokens: 100, chargedCostMicros: 100, costStatus: 'unknown' });
+    expect(child.event.requestId).toBe(first.requestId); expect(child.reservation).toMatchObject({ state: 'unknown', chargedTokens: 100 });
     const attempts = await Promise.all(Array.from({ length: 20 }, () => ledger().markSent(reservation.id)));
     expect(attempts.every(value => !value.dispatchAllowed)).toBe(true);
     await Promise.all(Array.from({ length: 20 }, () => ledger().settle(reservation.id, { inputTokens: 40, cachedInputTokens: 20, outputTokens: 10 })));
@@ -317,6 +315,71 @@ try { const ledger = new MysqlInvestigationBudgetLedger(() => pool, config.quota
       const result = await port.ingest(input); expect(result.suppressionReason).toBe(reason);
     }
     expect(await count('operational_events')).toBe(4); for (const name of allocations) expect(await count(name)).toBe(0);
+  });
+
+  it('pre-MAX-741 legacy trigger keys accept same-fingerprint events without TRIGGER_POLICY_CONFLICT while rejecting real mutations', async () => {
+    const port = ingest();
+    const firstDelivery = event({ sourceEventId: 'legacy-delivery-1' });
+    const first = await port.ingest(firstDelivery);
+    expect(first.disposition).toBe('accepted');
+
+    // Rewrite trigger key and ledger reservation_snapshot to exact pre-MAX-741 shapes
+    // (including legacy reserveCostMicros + prices).
+    const legacyPrices = { input: 1_000_000, cachedInput: 500_000, output: 2_000_000 };
+    const legacyHash = legacyTriggerPolicyHash(binding(), { reserveCostMicros: 100, prices: legacyPrices });
+    const [ledgerRow] = await all('investigation_budget_ledger');
+    const prevSnapshot = typeof ledgerRow.reservation_snapshot === 'string'
+      ? JSON.parse(ledgerRow.reservation_snapshot) : ledgerRow.reservation_snapshot;
+    await pool.execute(
+      'UPDATE investigation_budget_ledger SET reservation_snapshot = ?, reserved_cost_micros = 100, charged_cost_micros = 100, cost_status = ? WHERE id = ?',
+      [JSON.stringify({ ...prevSnapshot, reserveCostMicros: 100, prices: legacyPrices }), 'reserved', ledgerRow.id],
+    );
+    await pool.execute('UPDATE investigation_trigger_keys SET policy_hash = ?', [legacyHash]);
+
+    // 1. Exact redelivery stays deduplicated.
+    const redelivery = await port.ingest(firstDelivery);
+    expect(redelivery.duplicate).toBe(true);
+    expect(redelivery.investigationId).toBe(first.investigationId);
+
+    // 2. New same-fingerprint event links to open investigation without TRIGGER_POLICY_CONFLICT or extra job.
+    const linked = await port.ingest(event());
+    expect(linked.disposition).toBe('linked');
+    expect(linked.investigationId).toBe(first.investigationId);
+    expect(await count('workflow_jobs')).toBe(1);
+
+    // 3. Real policy mutation (reserveTokens changed) on the same version still fails closed.
+    await expect(ingest({ reserveTokens: 90 }).ingest(event())).rejects.toMatchObject({ code: 'TRIGGER_POLICY_CONFLICT' });
+
+    // 4. Closed investigation enters cooldown, then accepts a successor linked to predecessor.
+    await pool.execute("UPDATE investigations SET active_request_id = NULL, lifecycle = 'closed' WHERE id = ?", [first.investigationId]);
+    expect((await port.ingest(event())).suppressionReason).toBe('COOLDOWN');
+    await expireCooldown();
+    const successor = await port.ingest(event());
+    expect(successor.disposition).toBe('accepted');
+    expect(successor.previousInvestigationId).toBe(first.investigationId);
+    expect(await count('investigations')).toBe(2);
+
+    // 5. Pre-upgrade below-threshold key (first_request_id IS NULL, legacy default reserveCostMicros = 1_000_000)
+    //    reaches threshold after upgrade, accepts a post-upgrade request, and continues linking without conflict.
+    const lowBinding = binding({ version: 2 });
+    const lowPort = ingest({ version: 2 });
+    const lowEvent = event({ severity: 'error' });
+    const lowNorm = normalizeEvent(lowEvent, lowBinding, 'low-id', '2026-10-12T12:00:00Z');
+    const lowIdentity = triggerIdentity(lowNorm, lowBinding);
+    await pool.execute(
+      `INSERT INTO investigation_trigger_keys (policy_id, policy_version, fingerprint, domain_key, policy_hash,
+        window_started_at, window_event_count, event_count, first_event_id, last_event_id)
+        VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(3), 2, 2, ?, ?)`,
+      [lowBinding.policy.id, lowBinding.policy.version, lowIdentity.fingerprint, lowBinding.policy.domain,
+        legacyTriggerPolicyHash(lowBinding, { reserveCostMicros: 1_000_000 }), randomUUID(), randomUUID()],
+    );
+    const admitted = await lowPort.ingest(lowEvent);
+    expect(admitted.disposition).toBe('accepted');
+    const linkedAfterUpgrade = await lowPort.ingest(event({ severity: 'error' }));
+    expect(linkedAfterUpgrade.disposition).toBe('linked');
+    expect(linkedAfterUpgrade.investigationId).toBe(admitted.investigationId);
+    await expect(ingest({ version: 2, reserveTokens: 90 }).ingest(event({ severity: 'error' })))
+      .rejects.toMatchObject({ code: 'TRIGGER_POLICY_CONFLICT' });
   });
 
   it('formal fresh/repeat/pre116 upgrade and retained application rollback preserve events and unknown receipts', async () => {

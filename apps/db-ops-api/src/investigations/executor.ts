@@ -33,8 +33,8 @@ import { InvestigationCaseReferences } from './case-references.js';
 import {
   MysqlInvestigationBudgetLedger,
   budgetUsage,
+  loadVerifiedLegacyDomainPolicy,
   type BudgetPolicy,
-  type BudgetPrices,
   type BudgetUsage,
   type BudgetReservation,
 } from './budget-ledger.js';
@@ -383,7 +383,7 @@ export interface InvestigationExecutorOptions extends InvestigationRuntimeDepend
   effectiveBudget?: Pick<InvestigationEffectiveBudgetService, 'readStored'>;
   authorization?: InvestigationAuthorization;
   systemToolsForInvestigation?: (actor: ActorContext, snapshot: Readonly<Record<string, any>>) => ToolRegistry;
-  budget: { policy: BudgetPolicy; domain: string; reserveCostMicros: number; prices?: BudgetPrices; maxExecutionTokens?: number; taskExecution?: TaskExecutionConfiguration };
+  budget: { policy: BudgetPolicy; domain: string; maxExecutionTokens?: number; taskExecution?: TaskExecutionConfiguration };
 }
 export function investigationContextLimits(providerWindow: number | undefined, inputLimit?: number) {
   if (inputLimit !== undefined && (!Number.isSafeInteger(inputLimit) || inputLimit < 1 || inputLimit > 100_000)) {
@@ -825,9 +825,11 @@ export class InvestigationExecutor {
           // domain) keeps its domain across later policy rotations. Only a
           // brand-new manual reservation resolves the current admission policy.
           const domain = executionDomain ?? receiptDomain ?? activeAdmission!.domain;
+          const legacyPolicy = requestSnapshot?.executionAllocation
+            ? await loadVerifiedLegacyDomainPolicy(c, domain, this.options.budget.policy) : undefined;
           const allocation = readExecutionAllocation(requestSnapshot?.executionAllocation, { requestId,
             investigationId, profile, domain, executionDomain,
-            mode }, this.options.budget.policy, this.options.budget.taskExecution);
+            mode }, this.options.budget.policy, this.options.budget.taskExecution, legacyPolicy);
           const runProfileBudget = allocation ? profile.budget : effectiveProfileBudget;
           let reservation: BudgetReservation;
           if (mode === 'automatic' || receipt) {
@@ -844,8 +846,6 @@ export class InvestigationExecutor {
               profile,
               reserveTokens: allocation?.configuration.maxTotalTokens ?? executionTokenLimit ?? profile.budget.maxTokens,
               ...(allocation ? { executionAllocation: allocation } : {}),
-              reserveCostMicros: this.options.budget.reserveCostMicros,
-              prices: this.options.budget.prices,
             }, executionTokenLimit);
             if (admission.accepted === false) throw new Error(`INVESTIGATION_BUDGET_${admission.reason}`);
             reservation = admission.reservation;
@@ -876,10 +876,15 @@ export class InvestigationExecutor {
           return initial;
         });
       }
-      const frozenAllocation = readExecutionAllocation(decode(access.request.request_snapshot)?.executionAllocation, {
-        requestId, investigationId, profile, domain: domainOf(access.request), executionDomain: access.request.execution_domain?.toString() ?? null,
+      const accessSnapshot = decode(access.request.request_snapshot);
+      const accessDomain = domainOf(access.request);
+      const accessLegacyPolicy = accessSnapshot?.executionAllocation
+        ? await this.transaction((c) => loadVerifiedLegacyDomainPolicy(c, accessDomain, this.options.budget.policy))
+        : undefined;
+      const frozenAllocation = readExecutionAllocation(accessSnapshot?.executionAllocation, {
+        requestId, investigationId, profile, domain: accessDomain, executionDomain: access.request.execution_domain?.toString() ?? null,
         mode: actor.principalKind === 'service' ? 'automatic' : 'manual',
-      }, this.options.budget.policy, this.options.budget.taskExecution);
+      }, this.options.budget.policy, this.options.budget.taskExecution, accessLegacyPolicy);
       if (allocationHash(frozenAllocation ?? null) !== allocationHash(state.executionAllocation ?? null)
         || frozenAllocation && (state.allocationRunId !== run.id || state.reservedTokens !== frozenAllocation.configuration.maxTotalTokens))
         throw new Error('INVESTIGATION_ALLOCATION_INVALID');
@@ -906,10 +911,14 @@ export class InvestigationExecutor {
       });
       const readReceipt = async (c: InvestigationConnection) => {
         const current = await this.canonical.lockInvestigationExecution(c, actor, binding);
-        const currentAllocation = readExecutionAllocation(decode(current.request.request_snapshot)?.executionAllocation, {
-          requestId, investigationId, profile, domain: domainOf(current.request), executionDomain: current.request.execution_domain?.toString() ?? null,
+        const currentSnapshot = decode(current.request.request_snapshot);
+        const currentDomain = domainOf(current.request);
+        const currentLegacyPolicy = currentSnapshot?.executionAllocation
+          ? await loadVerifiedLegacyDomainPolicy(c, currentDomain, this.options.budget.policy) : undefined;
+        const currentAllocation = readExecutionAllocation(currentSnapshot?.executionAllocation, {
+          requestId, investigationId, profile, domain: currentDomain, executionDomain: current.request.execution_domain?.toString() ?? null,
           mode: actor.principalKind === 'service' ? 'automatic' : 'manual',
-        }, this.options.budget.policy, this.options.budget.taskExecution);
+        }, this.options.budget.policy, this.options.budget.taskExecution, currentLegacyPolicy);
         const currentState = decode(current.run.result_json)?.investigationExecution;
         if (allocationHash(currentAllocation ?? null) !== allocationHash(frozenAllocation ?? null)
           || allocationHash(currentState?.executionAllocation ?? null) !== allocationHash(frozenAllocation ?? null)

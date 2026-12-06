@@ -6,7 +6,7 @@ const binding: TriggerBinding = { source: 'isolated-collector', verified: true, 
     username: 'slide-investigation-test', roles: [], permissions: ['chat:view', 'instance:view'], sessionVersion: 1,
     instanceScopes: { 1: 'read-only' }, requestId: 'fixture', resourceBoundary: { instanceIds: [1], serverIds: [], networkDeviceIds: [] } },
     profileId: 'ops', profileVersion: 1, resources: [{ type: 'instance', id: 1, role: 'primary' }], kinds: ['failure'],
-    threshold: 3, windowMs: 300_000, cooldownMs: 600_000, criticalSingle: true, reserveTokens: 100, reserveCostMicros: 100 } };
+    threshold: 3, windowMs: 300_000, cooldownMs: 600_000, criticalSingle: true, reserveTokens: 100 } };
 const input: EventInput = { schemaVersion: 1, sourceEventId: 'delivery', kind: 'failure', subject: { kind: 'resource', resource: { type: 'instance', id: 1 } },
   occurredAt: '2026-10-12T12:00:00Z', severity: 'error', summary: 'Read-only failure', origin: 'collector', stableErrorCode: 'TIMEOUT', callsite: 'collector.ts:read' };
 const event = (change: Partial<EventInput> = {}) => normalizeEvent({ ...input, ...change }, binding, 'event', '2026-10-12T12:01:00Z');
@@ -40,5 +40,7 @@ describe('trusted trigger policy and canonical event envelope', () => {
     const frozen = freezeTriggerBinding(binding);
     expect(Object.isFrozen(frozen.policy.actor.resourceBoundary?.instanceIds)).toBe(true);
     expect(() => freezeTriggerBinding({ ...binding, policy: { ...binding.policy, reserveTokens: 32_001 } })).toThrow();
+    expect(() => freezeTriggerBinding({ ...binding, policy: { ...binding.policy, reserveCostMicros: 100 } as any })).toThrow();
+    expect(() => freezeTriggerBinding({ ...binding, policy: { ...binding.policy, prices: { input: 1, cachedInput: 1, output: 1 } } as any })).toThrow();
   });
 });

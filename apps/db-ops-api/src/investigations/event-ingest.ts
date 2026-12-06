@@ -7,7 +7,7 @@ import { InvestigationStoreError, type AdmissionInvestigation } from './store.js
 import { MysqlInvestigationBudgetLedger, type BudgetSuppression } from './budget-ledger.js';
 import { validateOperationalEvent, type OperationalEvent } from './contracts.js';
 import { resolveInvestigationProfile } from './profiles.js';
-import { EventIngestError, freezeTriggerBinding, normalizeEvent, policyExclusion, scopeSupported, stableHash, triggerIdentity,
+import { EventIngestError, freezeTriggerBinding, legacyTriggerPolicyHash, normalizeEvent, policyExclusion, scopeSupported, stableHash, triggerIdentity,
   type EventInput, type TriggerBinding, type TriggerSuppression } from './trigger-policy.js';
 
 export interface EventReceipt {
@@ -84,7 +84,7 @@ export class MysqlOperationalEventIngest {
           [triggerKey, p.id, p.version, scopeHash, fingerprint, policyHash, sqlTime(now), sqlTime(now)]);
           const [aggregate] = await rows(connection, `SELECT *, DATE_FORMAT(window_started_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS window_time
             FROM investigation_trigger_keys WHERE trigger_key = ? FOR UPDATE`, [triggerKey]);
-          if (aggregate.policy_hash !== policyHash) throw new EventIngestError('TRIGGER_POLICY_CONFLICT');
+          if (!(await this.triggerPolicyMatches(connection, aggregate, policyHash))) throw new EventIngestError('TRIGGER_POLICY_CONFLICT');
           const exclusion = policyExclusion(event, this.binding);
           const reset = Date.parse(now) - Date.parse(aggregate.window_time) >= p.windowMs;
           const windowCount = (reset ? 0 : Number(aggregate.window_count)) + (exclusion ? 0 : 1);
@@ -148,8 +148,7 @@ export class MysqlOperationalEventIngest {
             if (!created.acceptance) throw new EventIngestError('EVENT_STORE_UNAVAILABLE');
             const budget = await this.ledger.reserveExecutionInTransaction(connection,
               { requestId: created.acceptance.requestId, domain: p.domain, mode: 'automatic',
-                profile: resolveInvestigationProfile(p.profileId, p.profileVersion), reserveTokens: p.reserveTokens,
-                reserveCostMicros: p.reserveCostMicros, ...(p.prices ? { prices: p.prices } : {}) });
+                profile: resolveInvestigationProfile(p.profileId, p.profileVersion), reserveTokens: p.reserveTokens });
             if (budget.accepted === false) {
               await control.query('ROLLBACK TO SAVEPOINT event_admission');
               return outcome('suppressed', budget.reason);
@@ -175,6 +174,44 @@ export class MysqlOperationalEventIngest {
         throw error;
       }
     }
+  }
+
+  /** Verify a trigger key's stored policy_hash. A pre-MAX-741 row hashed the
+   * same non-monetary policy plus reserveCostMicros (and optional prices);
+   * verify that exact hash from its durable ledger snapshot (or pre-upgrade
+   * default when no legacy reservation exists) while rejecting any real policy
+   * mutation. */
+  private async triggerPolicyMatches(connection: TransactionConnection, aggregate: RowDataPacket, policyHash: string): Promise<boolean> {
+    if (aggregate.policy_hash === policyHash) return true;
+    const positiveInt = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0;
+    const nonNegativeInt = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
+    if (aggregate.first_request_id) {
+      const [ledger] = await rows(connection,
+        'SELECT reservation_snapshot FROM investigation_budget_ledger WHERE request_id = ? AND operation_id = ? LIMIT 1',
+        [aggregate.first_request_id, `request:${aggregate.first_request_id}`]);
+      const snapshot = ledger?.reservation_snapshot ? parse<Record<string, unknown>>(ledger.reservation_snapshot) : undefined;
+      if (snapshot && Object.hasOwn(snapshot, 'reserveCostMicros')) {
+        if (!positiveInt(snapshot.reserveCostMicros)) return false;
+        let prices: { input: number; cachedInput: number; output: number } | undefined;
+        if (snapshot.prices !== undefined) {
+          const raw = snapshot.prices as Record<string, unknown>;
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length !== 3
+            || !nonNegativeInt(raw.input) || !nonNegativeInt(raw.cachedInput) || !nonNegativeInt(raw.output)) return false;
+          prices = { input: raw.input, cachedInput: raw.cachedInput, output: raw.output };
+        }
+        return aggregate.policy_hash === legacyTriggerPolicyHash(this.binding, {
+          reserveCostMicros: snapshot.reserveCostMicros,
+          ...(prices ? { prices } : {}),
+        });
+      }
+    }
+    const candidates = new Set<number>([1_000_000]);
+    const envReserve = Number(process.env.INVESTIGATION_RESERVED_COST_MICROS);
+    if (positiveInt(envReserve)) candidates.add(envReserve);
+    for (const reserveCostMicros of candidates) {
+      if (aggregate.policy_hash === legacyTriggerPolicyHash(this.binding, { reserveCostMicros })) return true;
+    }
+    return false;
   }
 
   private async authorizeSubject(connection: TransactionConnection, event: ReturnType<typeof normalizeEvent>) {

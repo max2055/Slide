@@ -101,6 +101,43 @@ describe('known terminal partial and complete inherited source chain', () => {
     await expect(f.check()).resolves.toEqual(f.parts[0]);
     expect(f.parts).toEqual(before); expect(f.counters.writes).toBe(0);
   });
+  it('accepts post-MAX-741 null-cost cancelled allocations and hybrid legacy-reserved cancellations while rejecting tampered cost fields', async () => {
+    // Post-MAX-741 cancelled allocation: reserved_cost_micros = null, charged_cost_micros = null, cost_status = 'not_applicable'
+    const modern = fixture();
+    const mp = modern.parts[0];
+    mp.allocation.reserved_cost_micros = null as any;
+    mp.allocation.charged_cost_micros = null as any;
+    mp.allocation.cost_status = 'not_applicable';
+    delete (mp.allocation.reservation_snapshot as any).reserveCostMicros;
+    modern.rehash();
+    await expect(modern.check()).resolves.toEqual(mp);
+    await expect(modern.record()).resolves.toBeTypeOf('string');
+    expect(modern.counters).toEqual({ writes: 1, commits: 1, rollbacks: 0 });
+
+    // Hybrid: reserved pre-upgrade (reserved_cost_micros = 1000) and cancelled post-upgrade (charged_cost_micros = null, cost_status = 'not_applicable')
+    const hybrid = fixture();
+    const hp = hybrid.parts[0];
+    hp.allocation.charged_cost_micros = null as any;
+    hp.allocation.cost_status = 'not_applicable';
+    hybrid.rehash();
+    await expect(hybrid.check()).resolves.toEqual(hp);
+
+    // Tampering cost_status or reserved/charged cost on a post-MAX-741 cancelled row fails closed.
+    for (const tamper of [
+      (a: any) => { a.cost_status = 'reserved'; },
+      (a: any) => { a.cost_status = 'unknown'; },
+      (a: any) => { a.charged_cost_micros = 1; },
+      (a: any) => { a.reserved_cost_micros = 1000; },
+    ]) {
+      const f = fixture();
+      f.parts[0].allocation.reserved_cost_micros = null as any;
+      f.parts[0].allocation.charged_cost_micros = null as any;
+      f.parts[0].allocation.cost_status = 'not_applicable';
+      delete (f.parts[0].allocation.reservation_snapshot as any).reserveCostMicros;
+      tamper(f.parts[0].allocation);
+      await expect(f.check()).rejects.toThrow('VERSION_CONFLICT');
+    }
+  });
   it('retains exact settled usage matching', async () => {
     const f = fixture(), p = f.parts[0];
     Object.assign(p.allocation, { state: 'settled', sent_at: new Date(), usage_snapshot: zero(), settlement_hash: 'b'.repeat(64) });

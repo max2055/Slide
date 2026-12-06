@@ -5,7 +5,7 @@ const coverage = (overrides: Partial<AutomaticAnalysisInput['resourceCoverage'][
   ({ type: 'database' as const, status: 'covered' as const, configuredCount: 1, existingCount: 1, permittedCount: 1,
     typePermission: true, ...overrides });
 const budget = (overrides: Partial<AutomaticAnalysisInput['budget']> = {}): AutomaticAnalysisInput['budget'] =>
-  ({ status: 'matching', quotaReached: false, capacityReached: false, reserveTokens: 32_000, reserveCostMicros: 1_000_000,
+  ({ status: 'matching', quotaReached: false, capacityReached: false, reserveTokens: 32_000,
     admissionReasons: [], ...overrides });
 const entry = (overrides: Partial<AutomaticAnalysisInput['entry']> = {}): AutomaticAnalysisInput['entry'] =>
   ({ status: 'connected', observedReceiptCount: 1, lastObservedAt: '2026-10-26T00:00:00.000Z', witnessTypes: ['database'], ...overrides });

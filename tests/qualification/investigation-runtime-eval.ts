@@ -134,8 +134,8 @@ export async function runRuntimeEvaluation() {
     await rows("INSERT INTO role_permissions (role_id,permission_id) SELECT 101,id FROM permissions WHERE code IN ('servers:view','network_devices:view','config:view')");
     const resourceSubjects = await seedRuntimeResources(f, corpus.samples);
     const ownerCaller = await contexts.loadActiveActor(101);
-    const policy = { currency: 'USD', maxConcurrent: 4, manualReserved: 1, maxPerResourceConcurrent: 4,
-      maxAutomaticRequestsPerHour: 100, maxAutomaticTokensPerDay: 1000000, maxTotalTokensPerDay: 4000000, maxCostMicrosPerDay: 100000000 };
+    const policy = { maxConcurrent: 4, manualReserved: 1, maxPerResourceConcurrent: 4,
+      maxAutomaticRequestsPerHour: 100, maxAutomaticTokensPerDay: 1000000, maxTotalTokensPerDay: 4000000 };
     const workflows = new MysqlWorkflowStore(() => pool as never);
     if (process.env.T11_RUNTIME_PREFLIGHT === 'true') {
       report.preflight = { providerConfiguration: 'read_only', migrations: 'formal_twice', subjects: resourceSubjects.length, requests: 0 };
@@ -224,11 +224,11 @@ export async function runRuntimeEvaluation() {
         return tools;
       };
       const executor = new InvestigationExecutor({ pool: () => pool, authorization, providerForPurpose: async () => provider, toolsForActor: registry,
-        ...(platform ? { systemToolsForInvestigation: registry } : {}), budget: { domain: 't11-quality', policy, reserveCostMicros: 1000000 } });
+        ...(platform ? { systemToolsForInvestigation: registry } : {}), budget: { domain: 't11-quality', policy } });
       const terminal = await executor.execute({ investigationId: inv.id, requestId, job: job!, context: { workerId: 't11-quality', fencingToken: job!.fencingToken, signal: new AbortController().signal } });
       active.runId = terminal.id; active.terminal = terminal;
       active.durableRun = (await rows('SELECT id,state,error_json,result_json FROM agent_runs WHERE id=?', [terminal.id]))[0];
-      active.allocation = (await rows('SELECT state,charged_tokens,cost_status,usage_snapshot FROM investigation_budget_ledger WHERE request_id=?', [requestId]))[0];
+      active.allocation = (await rows('SELECT state,charged_tokens,usage_snapshot FROM investigation_budget_ledger WHERE request_id=?', [requestId]))[0];
       active.durableResults = await rows('SELECT id,version,result_json FROM investigation_results WHERE investigation_id=? ORDER BY version', [inv.id]);
       active.canonicalFacts = await rows('SELECT entry_json FROM agent_canonical_facts WHERE session_id=?', [inv.sessionId]);
       assert(!JSON.stringify([active.canonicalFacts, active.durableResults, active.durableRun, active.egress]).includes(active.canary), 'T11_DURABLE_SECRET');

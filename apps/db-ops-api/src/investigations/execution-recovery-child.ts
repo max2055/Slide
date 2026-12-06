@@ -121,17 +121,13 @@ const executor = new InvestigationExecutor({
   toolsForActor: () => tools,
   budget: {
     domain: 'test-investigation',
-    reserveCostMicros: 1000000,
-    prices: { input: 100, cachedInput: 50, output: 200 },
     policy: {
-      currency: 'USD',
       maxConcurrent: 4,
       manualReserved: 1,
       maxPerResourceConcurrent: 4,
       maxAutomaticRequestsPerHour: 20,
       maxAutomaticTokensPerDay: 256000,
       maxTotalTokensPerDay: 1000000,
-      maxCostMicrosPerDay: 10000000,
     },
   },
 });

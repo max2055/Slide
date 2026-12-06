@@ -73,7 +73,7 @@ test('usage destination: real empty/data/unknown/failure, controlled loading, li
   await env.pool.query("INSERT INTO investigation_requests (id,investigation_id,actor_kind,actor_id,idempotency_key,request_hash,request_snapshot,job_id,accepted_version) VALUES (?,?,'user',101,?,?,?,?,1)",
     [request, investigation, request, 'b'.repeat(64), JSON.stringify({ profileId: 'ops', profileVersion: 1, authority: { profileHash: investigationProfileHash(INVESTIGATION_PROFILES.ops) } }), randomUUID()]);
   const ledger = new MysqlInvestigationBudgetLedger(() => env.pool, config.policy);
-  const allocation = await ledger.reserve({ requestId: request, operationId: 'legacy-read-test', domain: config.domain, mode: 'manual', profile: INVESTIGATION_PROFILES.ops, reserveTokens: 1000, reserveCostMicros: 2000 });
+  const allocation = await ledger.reserve({ requestId: request, operationId: 'legacy-read-test', domain: config.domain, mode: 'manual', profile: INVESTIGATION_PROFILES.ops, reserveTokens: 1000 });
   if (!allocation.accepted) throw new Error('Fixture reservation denied');
   await usage(page).getByRole('button', { name: '刷新用量与成本' }).click();
   await expect(usage(page).locator('[data-usage-group]')).toHaveCount(1);

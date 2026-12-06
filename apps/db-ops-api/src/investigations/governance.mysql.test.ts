@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import mysql, { type Pool, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -99,13 +99,14 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
     if (admin) { await admin.query(`DROP DATABASE IF EXISTS ${database}`); await admin.end(); }
   });
 
-  async function reserve(state: 'reserved' | 'sent' | 'unknown' | 'settled' | 'cancelled', prices = true, currency = 'USD',
-    mode: 'manual' | 'automatic' = 'manual', resourceId = 9181) {
+  async function reserve(state: 'reserved' | 'sent' | 'unknown' | 'settled' | 'cancelled', domainOverride?: string,
+    mode: 'manual' | 'automatic' = 'manual', resourceId = 9181,
+    usage: { inputTokens: number; cachedInputTokens: number; outputTokens: number } = { inputTokens: 100, cachedInputTokens: 40, outputTokens: 50 }) {
     const investigation = randomUUID();
     const request = randomUUID();
     const config = investigationBudgetConfiguration();
-    const domain = currency === 'USD' ? config.domain : `fixture-${currency}`;
-    const ledger = new MysqlInvestigationBudgetLedger(() => pool, { ...config.policy, currency });
+    const domain = domainOverride ?? config.domain;
+    const ledger = new MysqlInvestigationBudgetLedger(() => pool, config.policy);
     await pool.execute("INSERT INTO chat_sessions (session_id, user_id, title) VALUES (?, 102, 'private-prompt-secret')", [investigation]);
     await pool.execute(`INSERT INTO investigations (id, title, goal, profile_id, profile_version, session_id, owner_kind, owner_id, scope_version)
       VALUES (?, 'private-resource-secret', 'event-request-secret', 'ops', 1, ?, 'user', 102, ?)`, [investigation, investigation, 'a'.repeat(64)]);
@@ -117,16 +118,14 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
       request_hash, request_snapshot, job_id, accepted_version) VALUES (?, ?, 'user', 102, ?, ?, ?, ?, 1)`,
     [request, investigation, request, 'b'.repeat(64), JSON.stringify({ profileId: 'ops', profileVersion: 1, authority: { profileHash: investigationProfileHash(INVESTIGATION_PROFILES.ops) }, secret: 'request-snapshot-secret' }), randomUUID()]);
     const allocation = await ledger.reserve({ requestId: request, operationId: 'fixture', domain, mode,
-      profile: INVESTIGATION_PROFILES.ops, reserveTokens: 1000, reserveCostMicros: 2000,
-      ...(prices ? { prices: { input: 1_000_000, cachedInput: 100_000, output: 2_000_000 } } : {}) });
-    // Worst-case reserve must cover all-output prices.
+      profile: INVESTIGATION_PROFILES.ops, reserveTokens: 1000 });
     expect(allocation.accepted).toBe(true);
     if (allocation.accepted === false) throw new Error(allocation.reason);
     if (state === 'cancelled') await ledger.cancelUnsent(allocation.reservation.id);
     if (['sent', 'unknown', 'settled'].includes(state)) await ledger.markSent(allocation.reservation.id);
     if (state === 'unknown') await ledger.settle(allocation.reservation.id, null);
-    if (state === 'settled') await ledger.settle(allocation.reservation.id, { inputTokens: 100, cachedInputTokens: 40, outputTokens: 50 });
-    return allocation.reservation.id;
+    if (state === 'settled') await ledger.settle(allocation.reservation.id, usage);
+    return { reservationId: allocation.reservation.id, requestId: request, investigationId: investigation };
   }
   async function snapshot() {
     const result: Record<string, unknown> = {};
@@ -232,7 +231,7 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
       execution: { observed: 0, accepted: 0, running: 0, completed: 0, failed: 0, cancelled: 0, suppressed: 0, unknown: 0,
         lastStatus: null, lastAt: null },
       budget: { status: 'uninitialized', quotaReached: false, capacityReached: false, reserveTokens: 32_000,
-        reserveCostMicros: currentConfig.reserveCostMicros, admissionReasons: [] },
+        admissionReasons: [] },
       resourceCoverage: [
         { type: 'database', status: 'not_configured', configuredCount: 0, existingCount: 0, permittedCount: 0, typePermission: false },
         { type: 'server', status: 'not_configured', configuredCount: 0, existingCount: 0, permittedCount: 0, typePermission: false },
@@ -298,7 +297,7 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
         execution: { observed: 1, accepted: 0, running: 0, completed: 1, failed: 0, partial: 0, timed_out: 0,
           cancelled: 0, suppressed: 0, unknown: 0, lastStatus: 'completed' },
         budget: { status: 'matching', quotaReached: false, capacityReached: false, reserveTokens: 32_000,
-          reserveCostMicros: currentConfig.reserveCostMicros, admissionReasons: [] },
+          admissionReasons: [] },
         resourceCoverage: [
           { type: 'database', status: 'covered', configuredCount: 1, existingCount: 1, permittedCount: 1, typePermission: true },
           { type: 'server', status: 'covered', configuredCount: 1, existingCount: 1, permittedCount: 1, typePermission: true },
@@ -378,10 +377,10 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
       await pool.execute("UPDATE investigation_budget_ledger SET charged_tokens = 1000, mode = 'manual' WHERE id = ?", [settled[0].id]);
 
       // Concurrency is an instantaneous admission fact and must be visible.
-      await reserve('reserved', true, 'USD', 'automatic', 9201);
-      await reserve('reserved', true, 'USD', 'automatic', 9202);
-      await reserve('reserved', true, 'USD', 'automatic', 9203);
-      await reserve('reserved', false, 'USD', 'manual', 9204);
+      await reserve('reserved', undefined, 'automatic', 9201);
+      await reserve('reserved', undefined, 'automatic', 9202);
+      await reserve('reserved', undefined, 'automatic', 9203);
+      await reserve('reserved', undefined, 'manual', 9204);
       const capacity = await (await read('policies')).json() as InvestigationPoliciesResponse;
       expect(capacity.budget).toMatchObject({ status: 'matching', quotaReached: false, capacityReached: true });
       expect(capacity.budget.admissionReasons).toEqual(expect.arrayContaining(['GLOBAL_CONCURRENCY', 'MANUAL_CAPACITY_RESERVED']));
@@ -425,7 +424,7 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
   it('reads the existing effective loader and marks uninitialized/matching/conflict without writes', async () => {
     let response = await read('budget');
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ policy: currentConfig.policy, reserveCostMicros: currentConfig.reserveCostMicros,
+    expect(await response.json()).toMatchObject({ policy: currentConfig.policy,
       persistedPolicy: null, admissionStatus: 'uninitialized', automaticTriggerStatus: 'not_connected' });
     expect(Number((await pool.query<RowDataPacket[]>('SELECT COUNT(*) AS n FROM investigation_budget_domains'))[0][0].n)).toBe(0);
     await reserve('settled');
@@ -438,34 +437,75 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
     expect(await (await read('budget')).json()).toMatchObject({ policy: currentConfig.policy, admissionStatus: 'conflict', persistedPolicy: { maxConcurrent: 4 } });
     expect(await snapshot()).toEqual(before);
   });
-  it('returns durable five-state facts, unknown allowances, inclusive cached tokens and estimated costs, with no read-side writes', async () => {
+  it('returns durable five-state token facts across legacy currencies and single-request reconciliation, with no read-side writes', async () => {
     // Settle/release first to respect the REAL shared resource concurrency=2.
-    await reserve('settled'); await reserve('cancelled'); await reserve('settled', false);
-    await reserve('unknown'); await reserve('sent');
-    // The third active row needs its own resource footprint; use a second domain
-    // but quotas are per domain as designed.
-    await reserve('reserved', true, 'EUR');
+    const settledOne = await reserve('settled', undefined, 'manual', 9181, { inputTokens: 100, cachedInputTokens: 40, outputTokens: 20 });
+    await reserve('cancelled');
+    const settledZero = await reserve('settled', 'fixture-EUR', 'manual', 9181, { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 });
+    const unknownRow = await reserve('unknown');
+    const sentRow = await reserve('sent');
+    // The third active row uses a legacy EUR domain with historical monetary snapshot
+    // to prove cross-currency historical domains merge cleanly into Token totals.
+    await reserve('reserved', 'fixture-EUR');
+    const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical)
+      : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value as Record<string, unknown>)
+        .filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, canonical(v)])) : value;
+    const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
+    const legacyEurPolicy = { currency: 'EUR', ...currentConfig.policy, maxCostMicrosPerDay: 10_000_000 };
+    await pool.execute('UPDATE investigation_budget_domains SET policy_hash = ?, policy_snapshot = ? WHERE domain_key = ?',
+      [sha(legacyEurPolicy), JSON.stringify(legacyEurPolicy), 'fixture-EUR']);
+    await pool.execute("UPDATE investigation_budget_ledger SET reserved_cost_micros = 2000, charged_cost_micros = 164, cost_status = 'known' WHERE id = ?",
+      [settledOne.reservationId]);
+    await pool.execute("UPDATE investigation_budget_ledger SET reserved_cost_micros = 2000, charged_cost_micros = 2000, cost_status = 'unknown' WHERE id = ?",
+      [unknownRow.reservationId]);
+
     const before = await snapshot();
     const response = await read();
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('private, no-store');
     const body = await response.json() as InvestigationUsageResponse;
     expect([...Value.Errors(InvestigationGovernanceSchemas.InvestigationUsageResponse, body)]).toEqual([]);
-    expect(body).toMatchObject({ total: 6, counts: { reserved: 1, sent: 1, settled: 2, unknown: 1, cancelled: 1 },
-      knownUsageCount: 2, unknownUsageCount: 1, pendingUsageCount: 1, reservedTokens: 6000, outstandingTokens: 3000, settledTokens: 300 });
-    expect(body.costs).toEqual([{ currency: 'EUR', reservedCostMicros: 2000, outstandingCostMicros: 2000, estimatedSettledCostMicros: 0 },
-      { currency: 'USD', reservedCostMicros: 10000, outstandingCostMicros: 6000, estimatedSettledCostMicros: 164 }]);
+    expect(body).toMatchObject({ total: 6, groupCount: 5, counts: { reserved: 1, sent: 1, settled: 2, unknown: 1, cancelled: 1 },
+      knownUsageCount: 2, unknownUsageCount: 1, pendingUsageCount: 1, reservedTokens: 6000, outstandingTokens: 3000, settledTokens: 120 });
+    expect('costs' in body).toBe(false);
     expect(body.items.find(row => row.state === 'unknown')).toMatchObject({ knownUsageCount: 0, unknownUsageCount: 1,
-      outstandingTokens: 1000, outstandingCostMicros: 2000, estimatedSettledCostMicros: 0, unknownCostCount: 1 });
-    expect(body.items.find(row => row.state === 'settled')).toMatchObject({ knownUsageCount: 2, unknownCostCount: 1,
-      knownInputTokens: 200, knownCachedInputTokens: 80, knownOutputTokens: 100, settledTokens: 300,
-      outstandingCostMicros: 2000, estimatedSettledCostMicros: 164 });
+      outstandingTokens: 1000, settledTokens: 0 });
+    expect(body.items.find(row => row.state === 'settled')).toMatchObject({ count: 2, knownUsageCount: 2,
+      knownInputTokens: 100, knownCachedInputTokens: 40, knownOutputTokens: 20, settledTokens: 120, outstandingTokens: 0 });
     expect(body.items.find(row => row.state === 'cancelled')).toMatchObject({ knownUsageCount: 0, unknownUsageCount: 0,
-      outstandingTokens: 0, outstandingCostMicros: 0, estimatedSettledCostMicros: 0 });
+      outstandingTokens: 0, settledTokens: 0 });
     expect(body.items.find(row => row.state === 'sent')).toMatchObject({ pendingUsageCount: 1, knownUsageCount: 0 });
     const serialized = JSON.stringify(body);
-    expect(serialized).not.toMatch(/private-owner|private-prompt-secret|private-resource-secret|event-request-secret|request-snapshot-secret|9181|9182|actor|password|operationId|domain_key|investigationId|requestId|reservationId/);
+    expect(serialized).not.toMatch(/private-owner|private-prompt-secret|private-resource-secret|event-request-secret|request-snapshot-secret|9181|9182|actor|password|operationId|domain_key|investigationId|requestId|reservationId|costMicros|currency/i);
     for (const prompt of Object.values(INVESTIGATION_PROMPTS)) expect(serialized).not.toContain(prompt);
+
+    // Single-request reconciliation verifies known Token subtotal (100 in / 40 cached / 20 out => 120),
+    // true zero distinct from missing receipt, pending operationId, and unknown status.
+    const settledCheck = await (await read('usage', `?requestId=${settledOne.requestId}`)).json() as InvestigationUsageResponse;
+    expect([...Value.Errors(InvestigationGovernanceSchemas.InvestigationUsageResponse, settledCheck)]).toEqual([]);
+    expect(settledCheck.reconciliation).toMatchObject({
+      requestId: settledOne.requestId, status: 'known', receiptCount: 1, knownUsageCount: 1, unknownUsageCount: 0, pendingUsageCount: 0,
+      knownInputTokens: 100, knownCachedInputTokens: 40, knownOutputTokens: 20, settledTokens: 120, chargedTokens: 120, outstandingTokens: 0,
+      pendingOperationId: null,
+    });
+    const zeroCheck = await (await read('usage', `?requestId=${settledZero.requestId}`)).json() as InvestigationUsageResponse;
+    expect(zeroCheck.reconciliation).toMatchObject({
+      requestId: settledZero.requestId, status: 'known', receiptCount: 1, knownUsageCount: 1, settledTokens: 0, chargedTokens: 0,
+    });
+    const missingId = randomUUID();
+    const missingCheck = await (await read('usage', `?requestId=${missingId}`)).json() as InvestigationUsageResponse;
+    expect(missingCheck.reconciliation).toMatchObject({
+      requestId: missingId, status: 'missing', receiptCount: 0, knownUsageCount: 0, settledTokens: 0, chargedTokens: 0,
+    });
+    const sentCheck = await (await read('usage', `?requestId=${sentRow.requestId}`)).json() as InvestigationUsageResponse;
+    expect(sentCheck.reconciliation).toMatchObject({
+      requestId: sentRow.requestId, status: 'pending', pendingUsageCount: 1, outstandingTokens: 1000, pendingOperationId: 'fixture',
+    });
+    const unknownCheck = await (await read('usage', `?requestId=${unknownRow.requestId}`)).json() as InvestigationUsageResponse;
+    expect(unknownCheck.reconciliation).toMatchObject({
+      requestId: unknownRow.requestId, status: 'unknown', unknownUsageCount: 1, chargedTokens: 1000, outstandingTokens: 1000,
+    });
+
     await read('policies'); await read('budget'); await read('usage', '?limit=1&offset=1');
     expect(await snapshot()).toEqual(before);
     // A new read service instance recovers exclusively from durable facts.
@@ -546,7 +586,7 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
     }
   });
   it('reports invalid effective configuration as unavailable and detects frozen hash conflicts', async () => {
-    currentConfig = { ...currentConfig, reserveCostMicros: 0 };
+    currentConfig = { ...currentConfig, policy: { ...currentConfig.policy, maxConcurrent: 0 } };
     await denied(503, 'budget');
     currentConfig = investigationBudgetConfiguration();
     await reserve('settled');
@@ -560,8 +600,7 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
   const loaderPolicy = investigationBudgetConfiguration().policy;
   const admissionPolicy = { maxConcurrent: loaderPolicy.maxConcurrent, manualReserved: loaderPolicy.manualReserved,
     maxPerResourceConcurrent: loaderPolicy.maxPerResourceConcurrent, maxAutomaticRequestsPerHour: loaderPolicy.maxAutomaticRequestsPerHour,
-    maxAutomaticTokensPerDay: loaderPolicy.maxAutomaticTokensPerDay, maxTotalTokensPerDay: loaderPolicy.maxTotalTokensPerDay,
-    maxCostMicrosPerDay: loaderPolicy.maxCostMicrosPerDay };
+    maxAutomaticTokensPerDay: loaderPolicy.maxAutomaticTokensPerDay, maxTotalTokensPerDay: loaderPolicy.maxTotalTokensPerDay };
   const effectiveBody = { expectedVersion: 0,
     runtime: { contextWindowTokens: 1_000_000, outputTokens: 393_216, summaryOutputTokens: 393_216, maxExecutionTokens: 1_000_000 },
     profileLimits: { deadlineMs: 600_000, maxToolCalls: 36, maxProviderAttempts: 8, maxRows: 200, maxBytes: 128_000, maxWindowMs: 3_600_000 },
@@ -601,7 +640,7 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
       admission: { domain: 'investigation-v1:v2', revision: 2, source: 'settings' } });
     const facts = await (await read('budget')).json();
     expect(Value.Check(InvestigationGovernanceSchemas.InvestigationBudgetResponse, facts)).toBe(true);
-    expect(facts).toMatchObject({ policy: { ...rotated.admissionPolicy, currency: 'USD' }, domain: 'investigation-v1:v2',
+    expect(facts).toMatchObject({ policy: rotated.admissionPolicy, domain: 'investigation-v1:v2',
       admissionRevision: 2, policySource: 'settings', admissionStatus: 'uninitialized', persistedPolicy: null });
     // Runtime/Profile-only edits never rotate.
     const runtimeOnly = await effective({ ...effectiveBody, expectedVersion: 1,

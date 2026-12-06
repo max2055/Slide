@@ -8195,10 +8195,6 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "currency": {
-                    "pattern": "^[A-Z]{3}$",
-                    "type": "string"
-                  },
                   "manualReserved": {
                     "maximum": 9007199254740991,
                     "minimum": 0,
@@ -8219,11 +8215,6 @@
                     "minimum": 0,
                     "type": "integer"
                   },
-                  "maxCostMicrosPerDay": {
-                    "maximum": 9007199254740991,
-                    "minimum": 0,
-                    "type": "integer"
-                  },
                   "maxPerResourceConcurrent": {
                     "maximum": 9007199254740991,
                     "minimum": 0,
@@ -8236,14 +8227,12 @@
                   }
                 },
                 "required": [
-                  "currency",
                   "maxConcurrent",
                   "manualReserved",
                   "maxPerResourceConcurrent",
                   "maxAutomaticRequestsPerHour",
                   "maxAutomaticTokensPerDay",
-                  "maxTotalTokensPerDay",
-                  "maxCostMicrosPerDay"
+                  "maxTotalTokensPerDay"
                 ],
                 "type": "object"
               },
@@ -8255,10 +8244,6 @@
           "policy": {
             "additionalProperties": false,
             "properties": {
-              "currency": {
-                "pattern": "^[A-Z]{3}$",
-                "type": "string"
-              },
               "manualReserved": {
                 "maximum": 9007199254740991,
                 "minimum": 0,
@@ -8279,11 +8264,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "maxCostMicrosPerDay": {
-                "maximum": 9007199254740991,
-                "minimum": 0,
-                "type": "integer"
-              },
               "maxPerResourceConcurrent": {
                 "maximum": 9007199254740991,
                 "minimum": 0,
@@ -8296,14 +8276,12 @@
               }
             },
             "required": [
-              "currency",
               "maxConcurrent",
               "manualReserved",
               "maxPerResourceConcurrent",
               "maxAutomaticRequestsPerHour",
               "maxAutomaticTokensPerDay",
-              "maxTotalTokensPerDay",
-              "maxCostMicrosPerDay"
+              "maxTotalTokensPerDay"
             ],
             "type": "object"
           },
@@ -8323,11 +8301,6 @@
             "const": "/api/investigation-profiles",
             "type": "string"
           },
-          "reserveCostMicros": {
-            "maximum": 9007199254740991,
-            "minimum": 0,
-            "type": "integer"
-          },
           "schemaVersion": {
             "const": 1,
             "type": "number"
@@ -8345,7 +8318,6 @@
           "schemaVersion",
           "source",
           "policy",
-          "reserveCostMicros",
           "persistedPolicy",
           "admissionStatus",
           "automaticTriggerStatus",
@@ -8846,11 +8818,6 @@
                         "minimum": 1,
                         "type": "integer"
                       },
-                      "maxCostMicrosPerDay": {
-                        "maximum": 1000000000000,
-                        "minimum": 1,
-                        "type": "integer"
-                      },
                       "maxPerResourceConcurrent": {
                         "maximum": 64,
                         "minimum": 1,
@@ -8868,8 +8835,7 @@
                       "maxPerResourceConcurrent",
                       "maxAutomaticRequestsPerHour",
                       "maxAutomaticTokensPerDay",
-                      "maxTotalTokensPerDay",
-                      "maxCostMicrosPerDay"
+                      "maxTotalTokensPerDay"
                     ],
                     "type": "object"
                   },
@@ -9018,11 +8984,6 @@
                         "minimum": 1,
                         "type": "integer"
                       },
-                      "maxCostMicrosPerDay": {
-                        "maximum": 1000000000000,
-                        "minimum": 1,
-                        "type": "integer"
-                      },
                       "maxPerResourceConcurrent": {
                         "maximum": 64,
                         "minimum": 1,
@@ -9040,8 +9001,7 @@
                       "maxPerResourceConcurrent",
                       "maxAutomaticRequestsPerHour",
                       "maxAutomaticTokensPerDay",
-                      "maxTotalTokensPerDay",
-                      "maxCostMicrosPerDay"
+                      "maxTotalTokensPerDay"
                     ],
                     "type": "object"
                   },
@@ -12157,10 +12117,6 @@
                       "type": "string"
                     },
                     {
-                      "const": "DAILY_COST",
-                      "type": "string"
-                    },
-                    {
                       "const": "AUTOMATIC_FREQUENCY",
                       "type": "string"
                     },
@@ -12178,7 +12134,7 @@
                     }
                   ]
                 },
-                "maxItems": 7,
+                "maxItems": 6,
                 "type": "array"
               },
               "capacityReached": {
@@ -12186,11 +12142,6 @@
               },
               "quotaReached": {
                 "type": "boolean"
-              },
-              "reserveCostMicros": {
-                "maximum": 9007199254740991,
-                "minimum": 0,
-                "type": "integer"
               },
               "reserveTokens": {
                 "maximum": 9007199254740991,
@@ -12223,7 +12174,6 @@
               "quotaReached",
               "capacityReached",
               "reserveTokens",
-              "reserveCostMicros",
               "admissionReasons"
             ],
             "type": "object"
@@ -17003,44 +16953,6 @@
             "const": "global_config_management",
             "type": "string"
           },
-          "costs": {
-            "items": {
-              "additionalProperties": false,
-              "properties": {
-                "currency": {
-                  "pattern": "^[A-Z]{3}$",
-                  "type": "string"
-                },
-                "estimatedSettledCostMicros": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "outstandingCostMicros": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "reservedCostMicros": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                }
-              },
-              "required": [
-                "currency",
-                "reservedCostMicros",
-                "outstandingCostMicros",
-                "estimatedSettledCostMicros"
-              ],
-              "type": "object"
-            },
-            "type": "array"
-          },
-          "costSemantics": {
-            "const": "rate_estimate_not_provider_invoice",
-            "type": "string"
-          },
           "counts": {
             "additionalProperties": false,
             "properties": {
@@ -17093,15 +17005,6 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "currency": {
-                  "pattern": "^[A-Z]{3}$",
-                  "type": "string"
-                },
-                "estimatedSettledCostMicros": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                },
                 "knownCachedInputTokens": {
                   "maximum": 9007199254740991,
                   "minimum": 0,
@@ -17134,22 +17037,12 @@
                     }
                   ]
                 },
-                "outstandingCostMicros": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                },
                 "outstandingTokens": {
                   "maximum": 9007199254740991,
                   "minimum": 0,
                   "type": "integer"
                 },
                 "pendingUsageCount": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "reservedCostMicros": {
                   "maximum": 9007199254740991,
                   "minimum": 0,
                   "type": "integer"
@@ -17188,11 +17081,6 @@
                     }
                   ]
                 },
-                "unknownCostCount": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                },
                 "unknownUsageCount": {
                   "maximum": 9007199254740991,
                   "minimum": 0,
@@ -17202,7 +17090,6 @@
               "required": [
                 "state",
                 "mode",
-                "currency",
                 "count",
                 "knownUsageCount",
                 "unknownUsageCount",
@@ -17212,11 +17099,7 @@
                 "knownOutputTokens",
                 "reservedTokens",
                 "outstandingTokens",
-                "settledTokens",
-                "reservedCostMicros",
-                "outstandingCostMicros",
-                "estimatedSettledCostMicros",
-                "unknownCostCount"
+                "settledTokens"
               ],
               "type": "object"
             },
@@ -17255,21 +17138,12 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "chargedCostMicros": {
-                    "maximum": 9007199254740991,
-                    "minimum": 0,
-                    "type": "integer"
-                  },
                   "chargedTokens": {
                     "maximum": 9007199254740991,
                     "minimum": 0,
                     "type": "integer"
                   },
                   "createdAt": {
-                    "type": "string"
-                  },
-                  "currency": {
-                    "pattern": "^[A-Z]{3}$",
                     "type": "string"
                   },
                   "knownUsage": {
@@ -17341,11 +17215,6 @@
                     "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                     "type": "string"
                   },
-                  "reservedCostMicros": {
-                    "maximum": 9007199254740991,
-                    "minimum": 0,
-                    "type": "integer"
-                  },
                   "reservedTokens": {
                     "maximum": 9007199254740991,
                     "minimum": 0,
@@ -17407,11 +17276,8 @@
                   "operationId",
                   "state",
                   "mode",
-                  "currency",
                   "reservedTokens",
                   "chargedTokens",
-                  "reservedCostMicros",
-                  "chargedCostMicros",
                   "usageStatus",
                   "knownUsage",
                   "providerPending",
@@ -17463,7 +17329,6 @@
           "schemaVersion",
           "accessScope",
           "window",
-          "costSemantics",
           "tokenSemantics",
           "total",
           "counts",
@@ -17473,7 +17338,6 @@
           "reservedTokens",
           "outstandingTokens",
           "settledTokens",
-          "costs",
           "groupCount",
           "items",
           "nextOffset"
@@ -56243,7 +56107,7 @@
     },
     "/api/investigation-usage": {
       "get": {
-        "description": "Readonly governance facts. Requires live ai:view AND config:manage (global configuration management, not resource-scoped access). Same-connection live identity reload before count/page; bounded delegated and service identities denied. All responses private, no-store. All-history persisted ledger AGGREGATES ONLY, grouped by currency/state/mode; no individual ledger or resource identifiers. Offset pagination of groups after authorization, total counts reservations and groupCount counts groups; concurrent writes can shift pages. Counts cover every state. Costs grouped by currency, rate estimates only, never provider invoices. Input includes cached input; unknown or missing rates retain allowance, not zero.",
+        "description": "Readonly governance facts. Requires live ai:view AND config:manage (global configuration management, not resource-scoped access). Same-connection live identity reload before count/page; bounded delegated and service identities denied. All responses private, no-store. All-history persisted ledger AGGREGATES ONLY, grouped by state/mode (with optional requestId reconciliation); default aggregates contain no individual ledger or resource identifiers. Offset pagination of groups after authorization, total counts reservations and groupCount counts groups; concurrent writes can shift pages. Counts cover every state. Token-only accounting without monetary conversion; input includes cached input, and unknown or pending usage retains token allowance rather than zero.",
         "operationId": "getInvestigationUsage",
         "parameters": [
           {
