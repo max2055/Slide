@@ -222,11 +222,13 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
     expect(await reused.json()).toMatchObject({ error: 'TRANSACTION_RECEIPT_MISMATCH' });
     expect(await read(savedBindingPath)).toEqual(savedBinding);
     const freshTrial = await postOk(`${savedBindingPath}/trial`, { ...enabled, receipt_id: receipt });
-    expect(freshTrial).toMatchObject({ persisted: false, decision: 'attempted', receipt_id: receipt });
-    expect(freshTrial.samples).toHaveLength(2);
-    expect(freshTrial.samples).toEqual(expect.arrayContaining(['db.uptime_seconds', 'mysql.queries.total'].map(id =>
-      expect.objectContaining({ metric: { id, semantic_version: '1.0.0' }, value: expect.anything(),
-        quality: { status: 'good', reason: 'none' } }))));
+    expect(freshTrial).toMatchObject({
+      persisted: false, decision: 'attempted', receipt_id: receipt,
+      samples: expect.arrayContaining(['db.uptime_seconds', 'mysql.queries.total'].map(id =>
+        expect.objectContaining({ metric: { id, semantic_version: '1.0.0' }, value: expect.anything(),
+          quality: { status: 'good', reason: 'none' } }))),
+    });
+    expect(freshTrial).toHaveProperty('samples.length', 2);
     expect(await postOk(`${savedBindingPath}/apply`, { ...enabled, receipt_id: receipt, caller_key: receipt }))
       .toMatchObject({ kind: 'committed', revision: 2 });
     expect(await read(savedBindingPath)).toMatchObject({ revision: 2, template_pins: [templatePin],
