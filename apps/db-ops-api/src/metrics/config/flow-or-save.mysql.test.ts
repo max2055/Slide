@@ -49,8 +49,8 @@ describe.skipIf(!port || !envFile)('MAX-238 a resource can be saved without enab
   let configured: Record<string, string>;
   let poolSpy: ReturnType<typeof vi.spyOn>;
   let target: { id: number; name: string; host: string; port: number; username: string; database_name: string | null };
-  let targetPassword = '';
-  let targetVersion = '';
+  let password = '';
+  let targetVersion: string;
   const evidence: Record<string, unknown> = {};
   const query = async (target: Pool, sql: string, values: unknown[] = []) =>
     (await target.query<RowDataPacket[]>(sql, values as never))[0];
@@ -95,11 +95,18 @@ describe.skipIf(!port || !envFile)('MAX-238 a resource can be saved without enab
     target = row as typeof target;
     // The authorized managed target, pinned before any copy or connection.
     expect(target).toMatchObject({ id: 1, name: 'mysql3306', port: 3306, status: 'active', lifecycle_state: 'available' });
-    const [version] = await query(source, 'SELECT VERSION() AS version');
-    targetVersion = String(version.version);
     // Copy the credential into this package's disposable instance 2 only; never print or store it.
-    targetPassword = decryptData(String(row.password_encrypted), configured.ENCRYPTION_KEY);
-    expect(typeof targetPassword === 'string' && targetPassword.length > 0).toBe(true);
+    password = decryptData(String(row.password_encrypted), configured.ENCRYPTION_KEY);
+    expect(typeof password === 'string' && password.length > 0).toBe(true);
+    const managed = await mysql.createConnection({ host: target.host, port: target.port, user: target.username,
+      password, database: target.database_name || 'mysql', connectTimeout: 5_000 });
+    try {
+      const [[version]] = await managed.query<RowDataPacket[]>({ sql: 'SELECT VERSION() AS version', timeout: 5_000 });
+      expect(version?.version, 'MAX-238 managed target must report MySQL 8.4').toMatch(/^8\.4\./);
+      targetVersion = version.version;
+    } finally {
+      await managed.end();
+    }
 
     root = mysql.createPool({ host: '127.0.0.1', port, user: 'root', password: '' });
     await root.query(`CREATE DATABASE ${database}`);
@@ -110,12 +117,15 @@ describe.skipIf(!port || !envFile)('MAX-238 a resource can be saved without enab
     // Instance 1 only ever holds a saved binding: blank credential, no target connection.
     await pool.execute(`INSERT INTO database_instances
       (id,name,environment,db_type,host,port,username,password_encrypted,database_name,db_version,status,lifecycle_state)
-      VALUES (1,'flow-save-only','production','mysql','127.0.0.1',3306,'fixture','','fixture','8.0.46','active','available')`);
+      VALUES (1,'flow-save-only','production','mysql','127.0.0.1',3306,'fixture','','fixture','8.4','active','available')`);
     // Instance 2 is the managed mysql3306 target copied into the disposable schema.
     await pool.execute(`INSERT INTO database_instances
       (id,name,environment,db_type,host,port,username,password_encrypted,database_name,db_version,status,lifecycle_state)
-      VALUES (2,'mysql3306','production','mysql',?,3306,?,?,?,?, 'active','available')`,
-      [target.host, target.username, encryptData(targetPassword, configured.ENCRYPTION_KEY), target.database_name || 'mysql', '8.0.46']);
+      VALUES (2,'mysql3306','production','mysql',?,?,?,?,?,?,'active','available')`,
+      [target.host, target.port, target.username, encryptData(password, configured.ENCRYPTION_KEY), target.database_name || 'mysql', targetVersion]);
+    const copiedVersion = (await one('SELECT db_version FROM database_instances WHERE id=?', [flowRef.id])).db_version;
+    expect(copiedVersion).toBe(targetVersion);
+    evidence.version_probe = { resource: 'instance:2', server_version: targetVersion, disposable_row_db_version: copiedVersion };
 
     packages = createConfigurationRegistry();
     policies = new PolicyService(new MysqlPolicyStore(() => pool), packages,
@@ -194,7 +204,7 @@ describe.skipIf(!port || !envFile)('MAX-238 a resource can be saved without enab
       expect(flowCompatible.length).toBeGreaterThan(0);
       const flowPin = pinOf(flowCompatible[0].release);
       expect(await databaseService.addConnection(2, 'MAX238 flow target', { host: target.host, port: target.port,
-        user: target.username, password: targetPassword, database: target.database_name || 'mysql', db_type: 'mysql' })).toBe(true);
+        user: target.username, password, database: target.database_name || 'mysql', db_type: 'mysql' })).toBe(true);
 
       const published = await policies.changeBinding(admin, flowRef, { expected_revision: 0, package: flowPin }, true);
       expect(published.published).toBe(true);
@@ -248,7 +258,7 @@ describe.skipIf(!port || !envFile)('MAX-238 a resource can be saved without enab
       evidence.flow = {
         resource: 'instance:2',
         target: { name: 'mysql3306', host: target.host, port: target.port, server_version: targetVersion,
-          disposable_row_db_version: '8.0.46' },
+          disposable_row_db_version: targetVersion },
         pin: flowPin,
         check: { binding_state: check.binding.state, published_revision: check.binding.published_revision,
           applied_revision: check.binding.applied_revision, application: check.binding.application,

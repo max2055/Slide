@@ -96,10 +96,15 @@ test.beforeAll(async () => {
   await expect.poll(async () => { try { const c = await mysql.createConnection({ host:'127.0.0.1',port:33175,user:'root' }); await c.end(); return true; } catch { return false; } }, { timeout:30_000 }).toBe(true);
   await writeFile(`${output}/migration.log`, execFileSync(process.execPath, ['--import','tsx','init-db.ts'], {cwd:apiCwd,env,encoding:'utf8'}));
   pool = mysql.createPool({ host:'127.0.0.1',port:33175,user:'root',database:schema,timezone:'Z' });
+  // The registered target and its collector below use this same task-owned server.
+  const [versionRows] = await pool.query('SELECT VERSION() AS version');
+  const mysqlVersion = versionRows[0]?.version;
+  expect(mysqlVersion, 'MAX-175 collector target must report MySQL 8.4').toMatch(/^8\.4\./);
+  metadata.mysql_version = mysqlVersion;
   await pool.query('UPDATE llm_providers SET enabled=0');
   await pool.query("UPDATE users SET password_hash=?,status='active' WHERE username='admin'", [await bcrypt.hash(password,10)]);
   await pool.query("INSERT IGNORE INTO user_roles(user_id,role_id) SELECT u.id,r.id FROM users u JOIN roles r ON r.name='admin' WHERE u.username='admin'");
-  const [instance] = await pool.query("INSERT INTO database_instances(name,db_type,host,port,username,password_encrypted,status,health_status) VALUES ('MAX-175 真实隔离 MySQL','mysql','127.0.0.1',33175,'root',?,'inactive','unknown')", [encryptData('',encryption)]);
+  const [instance] = await pool.query("INSERT INTO database_instances(name,db_type,host,port,username,password_encrypted,db_version,status,health_status) VALUES ('MAX-175 真实隔离 MySQL','mysql','127.0.0.1',33175,'root',?,?,'inactive','unknown')", [encryptData('',encryption), mysqlVersion]);
   instanceId = instance.insertId;
   const [server] = await pool.query("INSERT INTO servers(host,port,label,os_type,credential_type,credential_encrypted,status,collection_enabled) VALUES ('127.0.0.1',22175,'MAX-175 真实 CentOS Stream 9 容器','centos','password',?,'offline',0)", [encryptData(JSON.stringify({username:'fixture',password}),encryption)]);
   serverId = server.insertId;
@@ -120,7 +125,7 @@ test.beforeAll(async () => {
   };
   const discovery = new SnmpDiscovery();
   const jobs = [
-    {type:'instance' as const,id:instanceId,pin:pins['mysql-representative'],attributes:{'db.engine':'mysql','db.version':'8.4'},transport:bindMySql(pool),evidence:{},collector_ids:['mysql-connections','mysql-limit','mysql-size']},
+    {type:'instance' as const,id:instanceId,pin:pins['mysql-representative'],attributes:{'db.engine':'mysql','db.version':mysqlVersion},transport:bindMySql(pool),evidence:{},collector_ids:['mysql-connections','mysql-limit','mysql-size']},
     {type:'server' as const,id:serverId,pin:pins['linux-host'],attributes:{'os.family':'linux'},transport:{method:'ssh',client:ssh,pool:{execCommands:execute}} as Transport,evidence:{},collector_ids:['linux-host-gauges','linux-filesystem']},
     {type:'network_device' as const,id:networkId,pin:pins['snmp-standard'],attributes:{'snmp.version':2},transport:snmp,evidence:{snmp:discovery}},
   ];
