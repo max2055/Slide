@@ -110,22 +110,22 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
       pool: () => pool, registry, access, reload: async actor => actor,
     }));
     base = await app.listen({ host: '127.0.0.1', port: 0 });
+    const settingsFixture = {
+      name: 'metric-settings-fixture',
+      configureServer(server: ViteDevServer) {
+        server.middlewares.use((request, _response, next) => {
+          // Keep the fixture and its test permissions on product URL reloads.
+          if (request.method === 'GET' && request.url?.split('?', 1)[0] === settingsPath) {
+            request.url = '/e2e/fixtures/metrics-config.html?mode=settings';
+          }
+          next();
+        });
+      },
+    };
     vite = await createServer({
       configFile: false, root: fileURLToPath(new URL('../../../../../frontend', import.meta.url)),
       server: { host: '127.0.0.1', port: 0, proxy: { '/api': base }, watch: null, hmr: false }, logLevel: 'error',
-      plugins: [{
-        name: 'metric-settings-fixture',
-        configureServer(server) {
-          server.middlewares.use((request, _response, next) => {
-            // The settings shell uses the product URL. Keep serving this
-            // fixture and its test permissions when the browser reloads it.
-            if (request.method === 'GET' && request.url?.split('?', 1)[0] === settingsPath) {
-              request.url = '/e2e/fixtures/metrics-config.html?mode=settings';
-            }
-            next();
-          });
-        },
-      }],
+      plugins: [settingsFixture],
     });
     await vite.listen(); const address = vite.httpServer!.address() as { port: number }; web = `http://127.0.0.1:${address.port}`;
     browser = await chromium.launch({ headless: true });
