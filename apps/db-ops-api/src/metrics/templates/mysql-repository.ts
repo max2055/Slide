@@ -783,6 +783,19 @@ export class MySqlTemplateRepository implements TemplateRepository {
   }
 
   async listTemplates(query: TemplateListQuery): Promise<TemplateListPage> {
+    return this.readTemplatePage(query, 'template_id, name, status, current_published_version, revision',
+      row => this.summaryFromRow(row));
+  }
+
+  async listTemplateRecords(query: TemplateListQuery) {
+    return this.readTemplatePage(query, TEMPLATE_SELECT, row => this.templateFromRow(row));
+  }
+
+  private async readTemplatePage<T extends { template_id: string }>(
+    query: TemplateListQuery,
+    columns: string,
+    fromRow: (row: Row) => T,
+  ): Promise<{ items: T[]; next_cursor: string | null }> {
     const limit = Math.min(Math.max(query.limit ?? 20, 1), 100);
     const conditions: string[] = [];
     const values: unknown[] = [];
@@ -802,13 +815,12 @@ export class MySqlTemplateRepository implements TemplateRepository {
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     return this.withConnection(async connection => {
       const [result] = await connection.execute(
-        `SELECT template_id, name, status, current_published_version, revision
-           FROM monitoring_templates ${where}
+        `SELECT ${columns} FROM monitoring_templates ${where}
           ORDER BY template_id ASC LIMIT ${limit + 1}`,
         values,
       );
       const rows = rowsOf(result);
-      const page = rows.slice(0, limit).map(row => this.summaryFromRow(row));
+      const page = rows.slice(0, limit).map(fromRow);
       return {
         items: page,
         next_cursor: rows.length > limit ? page[page.length - 1]!.template_id : null,
@@ -834,6 +846,28 @@ export class MySqlTemplateRepository implements TemplateRepository {
         [templateId, itemId, version],
       ));
       return row ? this.itemFromRow(row) : null;
+    });
+  }
+
+  async getItemVersions(templateId: string, refs: TemplateDraft['aggregate']['items']): Promise<TemplateItemVersion[]> {
+    if (refs.length === 0) return [];
+    const keys = refs.map(({ item_id, version }) => ({ item_id, version }));
+    return this.withConnection(async connection => {
+      const [result] = await connection.execute(
+        `SELECT ${itemSelect('items.')}
+           FROM JSON_TABLE(?, '$[*]' COLUMNS (
+             position FOR ORDINALITY,
+             item_id VARCHAR(64) PATH '$.item_id',
+             version INT PATH '$.version'
+           )) AS refs
+           JOIN metric_template_item_versions AS items
+             ON items.template_id = ?
+            AND items.item_id = CONVERT(refs.item_id USING utf8mb4) COLLATE utf8mb4_bin
+            AND items.version = refs.version
+          ORDER BY refs.position`,
+        [JSON.stringify(keys), templateId],
+      );
+      return rowsOf(result).map(row => this.itemFromRow(row));
     });
   }
 
@@ -901,6 +935,16 @@ export class MySqlTemplateRepository implements TemplateRepository {
         content_hash: String(row.content_hash) as HashId,
         status: row.status as TemplateVersionSummary['status'],
       }));
+    });
+  }
+
+  async listVersionSnapshots(templateId: string): Promise<TemplateVersion[]> {
+    return this.withConnection(async connection => {
+      const [result] = await connection.execute(
+        `SELECT ${VERSION_SELECT} FROM metric_template_versions WHERE template_id = ? ORDER BY version ASC`,
+        [templateId],
+      );
+      return rowsOf(result).map(row => this.versionFromRow(row));
     });
   }
 

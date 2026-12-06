@@ -29,12 +29,17 @@ describe('trusted investigation cumulative allocation configuration', () => {
       policy:{maxAutomaticTokensPerDay:1000000,maxTotalTokensPerDay:5000000,maxConcurrent:4,manualReserved:1} });
     expect(investigationProfileHash(INVESTIGATION_PROFILES.ops)).toBe(before);
   });
-  it('keeps the relaxed default automatic daily policy and domain', () => {
+  it('keeps the relaxed default automatic daily policy and domain without monetary settings', () => {
     vi.stubEnv('INVESTIGATION_AUTOMATIC_DAILY_TOKENS', undefined);
     vi.stubEnv('INVESTIGATION_BUDGET_DOMAIN', undefined);
-    vi.stubEnv('INVESTIGATION_DAILY_COST_MICROS', undefined);
-    expect(investigationBudgetConfiguration()).toMatchObject({domain:'investigation-v1',
-      policy:{maxAutomaticTokensPerDay:5000000,maxTotalTokensPerDay:5000000,maxCostMicrosPerDay:10000000}});
+    vi.stubEnv('INVESTIGATION_DAILY_COST_MICROS', '999999999');
+    vi.stubEnv('INVESTIGATION_RESERVED_COST_MICROS', 'not-a-number');
+    const configured = investigationBudgetConfiguration();
+    expect(configured).toMatchObject({ domain: 'investigation-v1',
+      policy: { maxAutomaticTokensPerDay: 5000000, maxTotalTokensPerDay: 5000000 } });
+    expect('maxCostMicrosPerDay' in configured.policy).toBe(false);
+    expect('currency' in configured.policy).toBe(false);
+    expect('reserveCostMicros' in configured).toBe(false);
   });
   it.each(['0','-1','5000001','1.5','Infinity',''])('rejects invalid automatic daily quota %s', value => {
     vi.stubEnv('INVESTIGATION_AUTOMATIC_DAILY_TOKENS', value);

@@ -45,12 +45,26 @@ export interface ConfigurationReader {
   template?(ref: Ref): Promise<TemplateBindingFacts | null>;
 }
 
+export function configurationAttempts(attempts: CollectionAttempt[], revision: number | undefined) {
+  const current = attempts.filter(attempt => attempt.config_revision === revision)
+    .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at));
+  const latest = current[0];
+  return {
+    latest,
+    success: current.find(attempt => attempt.status === 'succeeded'),
+    failed: latest && ['failed', 'partial', 'cancelled'].includes(latest.status),
+  };
+}
+
+function templateEvidenceRevision(facts: TemplateBindingFacts): number {
+  return facts.application.applied_revision ?? facts.effective_revision ?? facts.revision;
+}
+
 export function configurationStatus(ref: Ref, effective: Effective | null, attempts: CollectionAttempt[],
   evidence: ConfigurationEvidence, inventory: Resource, canManage: boolean, at: string): MetricConfigurationStatus {
   const resolved = effective?.resolved, policyEnabled = resolved?.settings.enabled ?? false;
   const enabled = evidence.global_enabled && evidence.asset_enabled && policyEnabled;
-  const current = attempts.filter(a => a.config_revision === effective?.published_revision).sort((a,b) => b.started_at.localeCompare(a.started_at));
-  const latest = current[0], success = current.find(a => a.status === 'succeeded');
+  const { latest, success, failed } = configurationAttempts(attempts, effective?.published_revision);
   const blockers: MetricConfigurationStatus['blockers'] = [];
   if (!effective) blockers.push('UNBOUND');
   if (!evidence.global_enabled) blockers.push('GLOBAL_COLLECTION_DISABLED');
@@ -60,7 +74,6 @@ export function configurationStatus(ref: Ref, effective: Effective | null, attem
   if (effective?.application.status === 'failed') blockers.push('APPLICATION_FAILED');
   if (resolved?.applicability.some(c => c.status === 'unsupported')) blockers.push('PACKAGE_INCOMPATIBLE');
   if (resolved?.metric_templates.some(t => t.enabled && t.capability.status === 'unknown')) blockers.push('CAPABILITY_UNKNOWN');
-  const failed = latest && ['failed', 'partial', 'cancelled'].includes(latest.status);
   if (failed) blockers.push('COLLECTION_FAILED');
   if (effective && evidence.formal.state === 'validating') blockers.push('SOURCE_VALIDATION_PENDING');
   if (effective && evidence.formal.state === 'failed') blockers.push('SOURCE_VALIDATION_FAILED');
@@ -102,9 +115,7 @@ export function templateConfigurationStatus(ref: Ref, facts: TemplateBindingFact
   evidence: ConfigurationEvidence, inventory: Resource, canManage: boolean, at: string): MetricConfigurationStatus {
   const policyEnabled = facts.settings.enabled === true;
   const enabled = evidence.global_enabled && evidence.asset_enabled && policyEnabled;
-  const effectiveRevision = facts.application.applied_revision ?? facts.revision;
-  const current = attempts.filter(a => a.config_revision === effectiveRevision).sort((a,b) => b.started_at.localeCompare(a.started_at));
-  const latest = current[0], success = current.find(a => a.status === 'succeeded');
+  const { latest, success, failed } = configurationAttempts(attempts, templateEvidenceRevision(facts));
   const blockers: MetricConfigurationStatus['blockers'] = [];
   if (!evidence.global_enabled) blockers.push('GLOBAL_COLLECTION_DISABLED');
   if (!evidence.asset_enabled) blockers.push('ASSET_COLLECTION_DISABLED');
@@ -113,7 +124,6 @@ export function templateConfigurationStatus(ref: Ref, facts: TemplateBindingFact
   if (facts.application.status === 'failed') blockers.push('APPLICATION_FAILED');
   if (facts.metrics.some(m => m.capability === 'unsupported')) blockers.push('PACKAGE_INCOMPATIBLE');
   if (facts.metrics.some(m => m.capability === 'unknown')) blockers.push('CAPABILITY_UNKNOWN');
-  const failed = latest && ['failed', 'partial', 'cancelled'].includes(latest.status);
   if (failed) blockers.push('COLLECTION_FAILED');
   if (evidence.formal.state === 'validating') blockers.push('SOURCE_VALIDATION_PENDING');
   if (evidence.formal.state === 'failed') blockers.push('SOURCE_VALIDATION_FAILED');
@@ -149,7 +159,7 @@ export function templateConfigurationStatus(ref: Ref, facts: TemplateBindingFact
 
 export class MetricConfigurationReader {
   constructor(private policy: PolicyService, private registry: PackageRegistry, private reader: ConfigurationReader,
-    private attempts: (ref: Ref) => Promise<CollectionAttempt[]>, private clock = () => new Date().toISOString()) {}
+    private attempts: (ref: Ref, revision: number) => Promise<CollectionAttempt[]>, private clock = () => new Date().toISOString()) {}
   async status(actor: ActorContext, ref: Ref) {
     await this.policy.assertAccess(actor, ref, false);
     const canManage = canManageResource(actor, ref);
@@ -163,16 +173,16 @@ export class MetricConfigurationReader {
         throw error;
       }
     };
-    const [{ template, effective }, attempts, inventory] = await Promise.all([
+    const [{ template, effective }, inventory] = await Promise.all([
       readBinding(),
-      this.attempts(ref),
       this.reader.inventory(ref),
     ]);
     const targetRevision = template
-      ? template.application.applied_revision ?? template.effective_revision ?? template.revision
+      ? templateEvidenceRevision(template)
       : effective?.published_revision ?? null;
     const currentPackage = template ? undefined : effective?.resolved?.plan.binding.package ?? undefined;
-    const [evidence, legacyMigration] = await Promise.all([
+    const [attempts, evidence, legacyMigration] = await Promise.all([
+      targetRevision === null ? [] : this.attempts(ref, targetRevision),
       this.reader.evidence(ref, targetRevision),
       canManage && this.reader.migration
         ? this.reader.migration(ref, currentPackage, inventory)

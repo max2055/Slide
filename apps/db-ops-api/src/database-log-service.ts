@@ -491,7 +491,6 @@ ${logContent}
         const usage = {
           input_tokens: llmResult.usage?.input_tokens || 0,
           output_tokens: llmResult.usage?.output_tokens || 0,
-          cost_usd: llmResult.usage?.cost_usd || 0,
           provider: llmResult.provider || 'unknown',
           model: llmResult.model || 'unknown',
         };

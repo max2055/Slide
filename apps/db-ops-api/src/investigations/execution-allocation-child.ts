@@ -22,7 +22,7 @@ process.once('message', async (input: any) => {
     pool = mysql.createPool({ host:'127.0.0.1',port:input.port,user:'root',password:'',database:input.database,timezone:'Z',connectionLimit:6 });
     const contexts = new ActorContextService(()=>pool as never), authorization = new InvestigationAuthorization(contexts);
     const budget={domain:input.domain,policy:{...investigationBudgetConfiguration().policy,maxAutomaticTokensPerDay:1200000,maxTotalTokensPerDay:1200000},
-      reserveCostMicros:1000000,maxExecutionTokens:128000,taskExecution:input.taskExecution};
+      maxExecutionTokens:128000,taskExecution:input.taskExecution};
     if(input.taskExecution) taskExecutionConfiguration(input.taskExecution,input.domain,budget.policy);
     const bridge=new InvestigationSessionBridge(()=>pool!,authorization,budget);
     app=Fastify();

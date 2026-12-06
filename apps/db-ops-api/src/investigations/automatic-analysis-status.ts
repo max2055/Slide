@@ -64,7 +64,7 @@ export function deriveAutomaticAnalysisFacts(input: AutomaticAnalysisInput): Aut
   if (input.budget.status === 'unavailable') block('BUDGET_UNAVAILABLE', 'budget', 'budget_settings');
   else if (input.budget.status === 'uninitialized') block('BUDGET_UNINITIALIZED', 'budget', 'budget_settings');
   else if (input.budget.status === 'conflict') block('BUDGET_CONFLICT', 'budget', 'budget_settings');
-  // Daily/hourly/cost limits and the instantaneous concurrency snapshot are
+  // Daily/hourly token limits and the instantaneous concurrency snapshot are
   // distinct refusal reasons; a reserve that no longer fits is a quota fact.
   if (input.budget.quotaReached) block('BUDGET_QUOTA_REACHED', 'budget', 'budget_settings');
   if (input.budget.capacityReached) block('BUDGET_CAPACITY_REACHED', 'budget', 'budget_settings');

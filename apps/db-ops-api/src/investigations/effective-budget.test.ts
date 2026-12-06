@@ -13,11 +13,10 @@ const capability: InvestigationProviderCapacity = {
 const actor = { userId: 7, username: 'admin', roles: ['admin'], permissions: ['ai:view', 'config:manage'],
   sessionVersion: 1, instanceScopes: {}, requestId: 'request-1' } as ActorContext;
 const runtime = { contextWindowTokens: 1_000_000, outputTokens: 393_216, summaryOutputTokens: 393_216, maxExecutionTokens: 1_000_000 };
-const basePolicy: BudgetPolicy = { currency: 'USD', maxConcurrent: 4, manualReserved: 1, maxPerResourceConcurrent: 2,
-  maxAutomaticRequestsPerHour: 20, maxAutomaticTokensPerDay: 5_000_000, maxTotalTokensPerDay: 5_000_000,
-  maxCostMicrosPerDay: 10_000_000 };
+const basePolicy: BudgetPolicy = { maxConcurrent: 4, manualReserved: 1, maxPerResourceConcurrent: 2,
+  maxAutomaticRequestsPerHour: 20, maxAutomaticTokensPerDay: 5_000_000, maxTotalTokensPerDay: 5_000_000 };
 const admissionPolicy = { maxConcurrent: 4, manualReserved: 1, maxPerResourceConcurrent: 2, maxAutomaticRequestsPerHour: 20,
-  maxAutomaticTokensPerDay: 5_000_000, maxTotalTokensPerDay: 5_000_000, maxCostMicrosPerDay: 10_000_000 };
+  maxAutomaticTokensPerDay: 5_000_000, maxTotalTokensPerDay: 5_000_000 };
 const input = (change: Partial<typeof admissionPolicy> = {}) => ({ expectedVersion: 0, runtime,
   profileLimits: CONSERVATIVE_PROFILE_LIMITS, admissionPolicy: { ...admissionPolicy, ...change } });
 const now = () => '2026-10-25T00:00:00.000Z';
@@ -40,7 +39,7 @@ function fixture(initial?: unknown, source: 'configuration' | 'conservative-fall
   };
   const service = new InvestigationEffectiveBudgetService(() => pool as any,
     async () => source === 'configuration' ? capability : { ...capability, maxOutputTokens: undefined, source }, now,
-    () => ({ domain: 'investigation-v1', policy: basePolicy, reserveCostMicros: 1_000_000 }));
+    () => ({ domain: 'investigation-v1', policy: basePolicy }));
   return { service, connection, pool, audits, get stored() { return stored; } };
 }
 
@@ -109,11 +108,43 @@ describe('investigation effective budget', () => {
   it('treats a legacy document without admission as revision 1 and adds it on save', async () => {
     const previous = { schemaVersion: 1, version: 4, runtime, profileLimits: CONSERVATIVE_PROFILE_LIMITS, updatedAt: now() };
     const { service } = fixture(previous);
-    expect(resolveAdmissionConfiguration(previous as any, { domain: 'investigation-v1', policy: basePolicy, reserveCostMicros: 1_000_000 }))
+    expect(resolveAdmissionConfiguration(previous as any, { domain: 'investigation-v1', policy: basePolicy }))
       .toMatchObject({ domain: 'investigation-v1', revision: 1, source: 'defaults', policy: basePolicy });
     expect((await service.get()).budget.admission).toEqual({ revision: 1, policy: admissionPolicy });
     const saved = await service.save(actor, { ...input(), expectedVersion: 4 });
     expect(saved.admission?.revision).toBe(1);
+  });
+
+  it('reads a legacy persisted document with maxCostMicrosPerDay without rotating the domain', async () => {
+    const legacyDocument = {
+      schemaVersion: 1, version: 3, runtime, profileLimits: CONSERVATIVE_PROFILE_LIMITS,
+      admission: { revision: 2, policy: { ...admissionPolicy, maxCostMicrosPerDay: 10_000_000 } },
+      updatedAt: now(),
+    };
+    const { service, stored: _unused, audits } = fixture(legacyDocument);
+    const loaded = await service.get();
+    expect(loaded.source).toBe('settings');
+    expect(loaded.budget.admission).toEqual({ revision: 2, policy: admissionPolicy });
+    expect('maxCostMicrosPerDay' in loaded.budget.admission!.policy).toBe(false);
+    expect(resolveAdmissionConfiguration(loaded.budget, { domain: 'investigation-v1', policy: basePolicy }))
+      .toEqual({ domain: 'investigation-v1:v2', revision: 2, source: 'settings', policy: admissionPolicy });
+
+    // Saving unchanged 6 admission fields (removing legacy maxCostMicrosPerDay) keeps revision 2.
+    const kept = await service.save(actor, { ...input(), expectedVersion: 3,
+      runtime: { ...runtime, outputTokens: 100_000, summaryOutputTokens: 100_000 } });
+    expect(kept.admission).toEqual({ revision: 2, policy: admissionPolicy });
+    expect(JSON.parse(String(audits[0][4])).rotation).toBeNull();
+
+    // Mutating a retained Token field still rotates revision 2 -> 3.
+    const rotated = await service.save(actor, {
+      ...input({ maxAutomaticTokensPerDay: 4_000_000 }),
+      expectedVersion: 4,
+    });
+    expect(rotated.admission?.revision).toBe(3);
+    expect(JSON.parse(String(audits[1][4])).rotation).toMatchObject({
+      previousRevision: 2, revision: 3,
+      previousDomain: 'investigation-v1:v2', domain: 'investigation-v1:v3',
+    });
   });
 
   it('rejects a stale version and leaves the stored document untouched', async () => {

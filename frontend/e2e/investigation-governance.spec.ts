@@ -33,8 +33,8 @@ test.beforeEach(async ({ page }, info) => {
   // and Playwright's fresh worker after a failure. Never rely on an earlier test.
   for (const table of ['investigation_budget_resources', 'investigation_budget_ledger', 'investigation_budget_domains', 'investigation_requests', 'investigation_resources', 'investigations', 'chat_sessions']) await env.pool.query(`DELETE FROM ${table}`);
   if (!info.title.startsWith('real unconfigured')) {
-    await reserve('settled'); await reserve('cancelled'); await reserve('settled', false);
-    await reserve('unknown'); await reserve('sent'); await reserve('reserved', true, 'EUR'); await reserve('settled', true, 'EUR');
+    await reserve('settled', 'manual'); await reserve('cancelled', 'manual'); await reserve('settled', 'manual', 't06-EUR');
+    await reserve('unknown', 'manual'); await reserve('sent', 'manual'); await reserve('reserved', 'manual', 't06-EUR'); await reserve('settled', 'automatic', 't06-EUR');
   }
 });
 test.afterEach(async () => { env.governanceStorage(true); await grant(); expect(pageErrors).toEqual([]); });
@@ -52,7 +52,7 @@ async function login(page: Page, permissions = fullPermissions, theme = 'light')
 const view = (page: Page) => page.locator('investigation-governance-page');
 async function read(page: Page, kind: string) {
   await page.goto(`${env.url}/settings/ai/${kind}`);
-  await expect(view(page).getByRole('heading', { name: { policies: '调查策略', budget: '有效预算', usage: '用量与成本' }[kind], exact: true })).toBeVisible();
+  await expect(view(page).getByRole('heading', { name: { policies: '调查策略', budget: '有效预算', usage: 'Token 用量' }[kind], exact: true })).toBeVisible();
 }
 async function snapshot() {
   const result: Record<string, unknown> = {};
@@ -61,17 +61,16 @@ async function snapshot() {
   }
   return result;
 }
-async function reserve(state: 'reserved' | 'sent' | 'unknown' | 'settled' | 'cancelled', prices = true, currency = 'USD') {
+async function reserve(state: 'reserved' | 'sent' | 'unknown' | 'settled' | 'cancelled', mode: 'manual' | 'automatic' = 'manual', domainOverride?: string) {
   const investigation = randomUUID(), request = randomUUID(), config = investigationBudgetConfiguration();
   await env.pool.query("INSERT INTO chat_sessions (session_id,user_id,title) VALUES (?,101,'private governance fixture')", [investigation]);
   await env.pool.query("INSERT INTO investigations (id,title,goal,profile_id,profile_version,session_id,owner_kind,owner_id,scope_version) VALUES (?,'private fact','private goal','ops',1,?,'user',101,?)", [investigation, investigation, 'a'.repeat(64)]);
   await env.pool.query("INSERT INTO investigation_resources VALUES (?,'instance',9181,'primary')", [investigation]);
   await env.pool.query("INSERT INTO investigation_requests (id,investigation_id,actor_kind,actor_id,idempotency_key,request_hash,request_snapshot,job_id,accepted_version) VALUES (?,?,'user',101,?,?,?,?,1)",
     [request, investigation, request, 'b'.repeat(64), JSON.stringify({ profileId: 'ops', profileVersion: 1, authority: { profileHash: investigationProfileHash(INVESTIGATION_PROFILES.ops) } }), randomUUID()]);
-  const ledger = new MysqlInvestigationBudgetLedger(() => env.pool, { ...config.policy, currency });
-  const allocation = await ledger.reserve({ requestId: request, operationId: 'governance-browser-fixture', domain: currency === 'USD' ? config.domain : `t06-${currency}`, mode: 'manual',
-    profile: INVESTIGATION_PROFILES.ops, reserveTokens: 1000, reserveCostMicros: 2000,
-    ...(prices ? { prices: { input: 1_000_000, cachedInput: 100_000, output: 2_000_000 } } : {}) });
+  const ledger = new MysqlInvestigationBudgetLedger(() => env.pool, config.policy);
+  const allocation = await ledger.reserve({ requestId: request, operationId: 'governance-browser-fixture', domain: domainOverride ?? config.domain, mode,
+    profile: INVESTIGATION_PROFILES.ops, reserveTokens: 1000 });
   expect(allocation.accepted).toBe(true); if (!allocation.accepted) throw new Error('Fixture reservation denied');
   if (state === 'cancelled') await ledger.cancelUnsent(allocation.reservation.id);
   if (['sent', 'unknown', 'settled'].includes(state)) await ledger.markSent(allocation.reservation.id);
@@ -107,23 +106,19 @@ test('real unconfigured policies, uninitialized effective budget and empty persi
   await read(page, 'usage'); await expect(view(page).locator('app-empty-state')).toHaveAttribute('title', '暂无持久用量');
   expect(await snapshot()).toEqual(before);
 });
-test('real durable five-state/mixed-rate/two-currency facts use grouped paging and inclusive cached input', async ({ page }) => {
+test('real durable five-state/multi-domain token facts use grouped paging and inclusive cached input', async ({ page }) => {
   const before = await snapshot(); await login(page); await read(page, 'usage');
   await view(page).getByRole('button', { name: '查看汇总口径' }).click();
   const totals = view(page).locator('[data-usage="totals"]');
   await expect(totals).toContainText('额度预留记录总数7'); await expect(totals).toContainText('分组总数6');
   await expect(totals).toContainText('已知用量数3'); await expect(totals).toContainText('未知用量数1'); await expect(totals).toContainText('待返回用量数1');
-  await view(page).getByText('精确成本值', { exact: true }).click();
-  await expect(view(page).locator('[data-currency="USD"]')).toContainText('USD 0.000164（164 × 10⁻⁶ 货币单位）');
-  await expect(view(page).locator('[data-currency="USD"]')).toContainText('USD 0.006000（6,000 × 10⁻⁶ 货币单位）');
-  await expect(view(page).locator('[data-currency="EUR"]')).toContainText('EUR 0.000164（164 × 10⁻⁶ 货币单位）');
   await page.keyboard.press('Escape');
-  await view(page).locator('[data-usage-group="USD/settled/manual"]').click();
+  await view(page).locator('[data-usage-group="settled/manual"]').click();
   const settled = view(page).locator('app-dialog');
   await expect(settled).toContainText('已知输入 Token 小计200'); await expect(settled).toContainText('其中缓存输入80');
-  await expect(settled).toContainText('已知输出 Token 小计100'); await expect(settled).toContainText('未知成本数（含缺费率）1');
+  await expect(settled).toContainText('已知输出 Token 小计100'); await expect(settled).toContainText('已知结算 Token300');
   await page.keyboard.press('Escape');
-  await expect(view(page)).toContainText('非供应商实收'); await expect(view(page)).toContainText('不能当作零费用');
+  await expect(view(page)).not.toContainText('精确成本值');
   await view(page).getByRole('combobox', { name: '每页分组' }).selectOption('5');
   await expect(view(page).locator('[data-usage-group]')).toHaveCount(5); await expect(view(page)).toContainText('当前分组 1–5 / 6');
   await view(page).getByRole('button', { name: '下一组页' }).click();
@@ -166,9 +161,7 @@ test('R2 real durable governance visual evidence at both widths and themes', asy
         await page.screenshot({ path: `${output}/budget-frozen-${width}-${theme}-real-service.png`, fullPage: true, animations: 'disabled' });
       }
       if (kind === 'usage') {
-        await view(page).getByRole('heading', { name: '成本与额度' }).scrollIntoViewIfNeeded();
-        await page.screenshot({ path: `${output}/usage-costs-${width}-${theme}-real-service.png`, fullPage: true, animations: 'disabled' });
-        await view(page).locator('[data-usage-group="USD/unknown/manual"]').click();
+        await view(page).locator('[data-usage-group="unknown/manual"]').click();
         await expect(view(page).locator('app-dialog')).toContainText('未计量');
         await page.screenshot({ path: `${output}/usage-detail-${width}-${theme}-real-service.png`, fullPage: true, animations: 'disabled' });
         await page.keyboard.press('Escape');
@@ -195,29 +188,29 @@ for (const kind of ['policies', 'budget', 'usage']) {
     await login(page); await read(page, kind); await expect.poll(() => view(page).evaluate((e: any) => e.facts !== null)).toBe(true);
     await grant(kind === 'policies' ? basePermissions : [...basePermissions, 'ai:view']);
     const response = page.waitForResponse(r => r.url().includes(`/api/investigation-${kind}`) && r.status() === 403);
-    await view(page).getByRole('button', { name: `刷新${{ policies: '调查策略', budget: '有效预算', usage: '用量与成本' }[kind]}` }).click(); await response;
+    await view(page).getByRole('button', { name: `刷新${{ policies: '调查策略', budget: '有效预算', usage: 'Token 用量' }[kind]}` }).click(); await response;
     await expect(view(page).getByRole('alert')).toContainText('无权访问'); expect(await view(page).evaluate((e: any) => e.facts)).toBeNull();
     await grant(); await view(page).getByRole('button', { name: /^刷新/ }).click();
     await expect.poll(() => view(page).evaluate((e: any) => e.facts !== null)).toBe(true);
   });
 }
-test('real storage unavailability HTTP503 removes old costs and retry recovers', async ({ page }) => {
+test('real storage unavailability HTTP503 removes old usage and retry recovers', async ({ page }) => {
   await login(page); await read(page, 'usage'); await expect(view(page).getByRole('button', { name: '查看汇总口径' })).toBeVisible();
   env.governanceStorage(false);
   const failed = page.waitForResponse(r => r.url().includes('/api/investigation-usage') && r.status() === 503);
-  await view(page).getByRole('button', { name: '刷新用量与成本' }).click(); await failed;
-  await expect(view(page).getByRole('alert')).toContainText('暂不可用'); await expect(view(page).locator('[data-currency]')).toHaveCount(0);
+  await view(page).getByRole('button', { name: '刷新Token 用量' }).click(); await failed;
+  await expect(view(page).getByRole('alert')).toContainText('暂不可用'); await expect(view(page).locator('[data-usage-group]')).toHaveCount(0);
   expect(await view(page).evaluate((e: any) => e.facts)).toBeNull(); env.governanceStorage(true);
-  await view(page).getByRole('button', { name: '刷新用量与成本' }).click(); await expect(view(page).locator('[data-usage-group]')).toHaveCount(6);
+  await view(page).getByRole('button', { name: '刷新Token 用量' }).click(); await expect(view(page).locator('[data-usage-group]')).toHaveCount(6);
 });
 test('SQL Session revocation sends real HTTP401 and erases displayed facts', async ({ page }) => {
   await login(page); await read(page, 'usage'); await expect(view(page).locator('[data-usage-group]')).toHaveCount(6);
   await page.evaluate(() => { (window as any).governanceOriginal = document.querySelector('settings-shell')?.shadowRoot?.querySelector('investigation-governance-page'); });
   await env.pool.query('UPDATE users SET session_version=session_version+1 WHERE id=103');
   const rejected = page.waitForResponse(r => r.url().includes('/api/investigation-usage') && r.status() === 401);
-  await view(page).getByRole('button', { name: '刷新用量与成本' }).click(); await rejected;
+  await view(page).getByRole('button', { name: '刷新Token 用量' }).click(); await rejected;
   await expect.poll(() => page.evaluate(() => (window as any).governanceOriginal.facts)).toBeNull();
-  await expect(view(page).locator('[data-currency]')).toHaveCount(0);
+  await expect(view(page).locator('[data-usage-group]')).toHaveCount(0);
 });
 for (const boundary of ['revocation', 'http-rejection', 'refresh', 'selection', 'disconnect', 'pagination'] as const) {
   test(`delayed real HTTP200 cannot restore facts after ${boundary}`, async ({ page }) => {
@@ -238,7 +231,7 @@ for (const boundary of ['revocation', 'http-rejection', 'refresh', 'selection', 
       try { await route.fulfill({ response }); } finally { delivered(); }
     });
     try {
-      const button = boundary === 'pagination' ? view(page).getByRole('combobox', { name: '每页分组' }) : view(page).getByRole('button', { name: '刷新用量与成本' });
+      const button = boundary === 'pagination' ? view(page).getByRole('combobox', { name: '每页分组' }) : view(page).getByRole('button', { name: '刷新Token 用量' });
       if (boundary === 'pagination') await button.selectOption('5'); else await button.click(); await fetched;
       if (boundary === 'revocation') {
         await grant(basePermissions);
@@ -270,7 +263,7 @@ for (const boundary of ['revocation', 'http-rejection', 'refresh', 'selection', 
       if (boundary === 'selection') { expect(facts).toMatchObject({ configurationStatus: 'not_configured' }); }
       else if (boundary === 'pagination') { expect(facts.items).toHaveLength(1); await expect(view(page)).toContainText('当前分组 6–6 / 6'); }
       else expect(facts).toBeNull();
-      if (boundary !== 'pagination') await expect(view(page).locator('[data-currency]')).toHaveCount(0);
+      if (boundary !== 'pagination') await expect(view(page).locator('[data-usage-group]')).toHaveCount(0);
     } finally { release(); await done; }
   });
 }

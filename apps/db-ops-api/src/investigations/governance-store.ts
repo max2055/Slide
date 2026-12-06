@@ -1,16 +1,15 @@
-import { createHash } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
-import { Value } from '@sinclair/typebox/value';
 import { ActorContextService, ActorAuthenticationError, type ActorContext } from '../auth/actor-context.js';
 import { isValidInvestigationServiceIdentity } from '../auth/investigation-service-identity.js';
 import { hasPermission } from '../auth/require-permission.js';
 import { DEFAULT_CONFIG } from '../ai-analysis-config-service.js';
 import { freezeInvestigationCaller } from './authorization.js';
-import { MysqlInvestigationBudgetLedger, AUTOMATIC_ALERT_RESERVE_TOKENS, type BudgetPolicy } from './budget-ledger.js';
+import {
+  MysqlInvestigationBudgetLedger, AUTOMATIC_ALERT_RESERVE_TOKENS, domainPolicyMatches, parseStoredDomainPolicy,
+  type BudgetPolicy,
+} from './budget-ledger.js';
 import { investigationBudgetConfiguration } from './session-bridge.js';
-import { InvestigationBudgetPolicySchema, type InvestigationPoliciesResponse, type InvestigationBudgetResponse,
-  type InvestigationUsageResponse } from './governance-contracts.js';
+import type { InvestigationPoliciesResponse, InvestigationBudgetResponse, InvestigationUsageResponse } from './governance-contracts.js';
 import { databaseAlertPilotConfiguration, investigationBridgeFlags } from './bridge-flags.js';
 import { deriveAutomaticAnalysisFacts, type ScopeStatus } from './automatic-analysis-status.js';
 import { InvestigationEffectiveBudgetError, InvestigationEffectiveBudgetService, resolveAdmissionConfiguration,
@@ -34,12 +33,9 @@ const bigint = (value: unknown): bigint => {
 };
 const json = (value: any) => typeof value === 'string' ? JSON.parse(value) : value;
 const policy = (value: unknown): BudgetPolicy => {
-  if (!Value.Check(InvestigationBudgetPolicySchema, value)) throw unavailable();
-  const p = value as BudgetPolicy;
-  return { currency: p.currency, maxConcurrent: p.maxConcurrent, manualReserved: p.manualReserved,
-    maxPerResourceConcurrent: p.maxPerResourceConcurrent, maxAutomaticRequestsPerHour: p.maxAutomaticRequestsPerHour,
-    maxAutomaticTokensPerDay: p.maxAutomaticTokensPerDay, maxTotalTokensPerDay: p.maxTotalTokensPerDay,
-    maxCostMicrosPerDay: p.maxCostMicrosPerDay };
+  const parsed = parseStoredDomainPolicy(value);
+  if (!parsed) throw unavailable();
+  return parsed.policy;
 };
 async function rows(c: PoolConnection, sql: string, values: unknown[] = []) {
   return (await c.execute<RowDataPacket[]>(sql, values as never))[0];
@@ -57,7 +53,7 @@ const ALERT_COLUMN = { database: 'instance_id', server: 'server_id', network_dev
 const RESOURCE_KEY_PREFIX = { database: 'instance', server: 'server', network_device: 'network_device' } as const;
 type ResourceType = keyof typeof RESOURCE_PERMISSION;
 type ResourceIds = Record<ResourceType, number[]>;
-const QUOTA_REASONS = ['AUTOMATIC_FREQUENCY', 'AUTOMATIC_DAILY_TOKENS', 'TOTAL_DAILY_TOKENS', 'DAILY_COST'] as const;
+const QUOTA_REASONS = ['AUTOMATIC_FREQUENCY', 'AUTOMATIC_DAILY_TOKENS', 'TOTAL_DAILY_TOKENS'] as const;
 const CAPACITY_REASONS = ['GLOBAL_CONCURRENCY', 'MANUAL_CAPACITY_RESERVED', 'RESOURCE_CONCURRENCY'] as const;
 /** Only alerts whose resource is in the currently configured scope can say
  * anything about that scope; global history never stands in for it. */
@@ -416,22 +412,19 @@ export class InvestigationGovernanceStore {
    * longer fits. Concurrency reasons are an instantaneous observation. */
   private async budgetFacts(c: PoolConnection, ids: ResourceIds): Promise<InvestigationPoliciesResponse['budget']> {
     const base = { quotaReached: false, capacityReached: false, reserveTokens: AUTOMATIC_ALERT_RESERVE_TOKENS,
-      reserveCostMicros: 0, admissionReasons: [] as InvestigationPoliciesResponse['budget']['admissionReasons'] };
+      admissionReasons: [] as InvestigationPoliciesResponse['budget']['admissionReasons'] };
     try {
       const config = this.configuration();
-      if (!Number.isSafeInteger(config.reserveCostMicros) || config.reserveCostMicros < 1)
-        return { status: 'unavailable', ...base, reserveCostMicros: 0 };
-      base.reserveCostMicros = config.reserveCostMicros;
+      new MysqlInvestigationBudgetLedger(this.poolProvider, config.policy);
       const admission = resolveAdmissionConfiguration(await this.effectiveBudget.readStoredFrom(c), config);
       const [domain] = await rows(c, 'SELECT policy_snapshot, policy_hash FROM investigation_budget_domains WHERE domain_key = ?',
         [admission.domain]);
       if (!domain) return { status: 'uninitialized', ...base };
-      const persisted = policy(json(domain.policy_snapshot));
-      const matching = isDeepStrictEqual(persisted, admission.policy)
-        && domain.policy_hash === createHash('sha256').update(JSON.stringify(admission.policy)).digest('hex');
+      policy(json(domain.policy_snapshot));
+      const matching = domainPolicyMatches(domain as { policy_hash: string; policy_snapshot: unknown }, admission.policy);
       if (!matching) return { status: 'conflict', ...base };
-      const admissionReasons = await this.admissionReasons(c, admission.domain, admission.policy, config.reserveCostMicros, ids);
-      return { status: 'matching', reserveTokens: base.reserveTokens, reserveCostMicros: base.reserveCostMicros,
+      const admissionReasons = await this.admissionReasons(c, admission.domain, admission.policy, ids);
+      return { status: 'matching', reserveTokens: base.reserveTokens,
         quotaReached: admissionReasons.some(reason => (QUOTA_REASONS as readonly string[]).includes(reason)),
         capacityReached: admissionReasons.some(reason => (CAPACITY_REASONS as readonly string[]).includes(reason)),
         admissionReasons };
@@ -443,15 +436,14 @@ export class InvestigationGovernanceStore {
 
   /** Same comparisons as MysqlInvestigationBudgetLedger.reserve for one
    * automatic request on a configured resource. No row is written. */
-  private async admissionReasons(c: PoolConnection, domain: string, admission: BudgetPolicy, reserveCostMicros: number,
+  private async admissionReasons(c: PoolConnection, domain: string, admission: BudgetPolicy,
     ids: ResourceIds): Promise<InvestigationPoliciesResponse['budget']['admissionReasons']> {
     const [usage] = await rows(c, `SELECT
       COUNT(DISTINCT CASE WHEN mode = 'automatic' AND budget_hour = DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%d %H:00:00') THEN request_id END) AS auto_hour,
       COUNT(DISTINCT CASE WHEN state IN ('reserved','sent','unknown') THEN id END) AS running,
       COUNT(DISTINCT CASE WHEN state IN ('reserved','sent','unknown') AND mode = 'automatic' THEN id END) AS running_auto,
       COALESCE(SUM(CASE WHEN mode = 'automatic' AND (budget_day = UTC_DATE() OR state IN ('reserved','sent','unknown')) THEN charged_tokens ELSE 0 END), 0) AS auto_tokens,
-      COALESCE(SUM(CASE WHEN budget_day = UTC_DATE() OR state IN ('reserved','sent','unknown') THEN charged_tokens ELSE 0 END), 0) AS total_tokens,
-      COALESCE(SUM(CASE WHEN budget_day = UTC_DATE() OR state IN ('reserved','sent') OR cost_status = 'unknown' THEN charged_cost_micros ELSE 0 END), 0) AS total_cost
+      COALESCE(SUM(CASE WHEN budget_day = UTC_DATE() OR state IN ('reserved','sent','unknown') THEN charged_tokens ELSE 0 END), 0) AS total_tokens
       FROM investigation_budget_ledger WHERE domain_key = ?`, [domain]);
     const reserve = BigInt(AUTOMATIC_ALERT_RESERVE_TOKENS);
     const reasons: InvestigationPoliciesResponse['budget']['admissionReasons'] = [];
@@ -461,7 +453,6 @@ export class InvestigationGovernanceStore {
     if (bigint(usage?.auto_hour) >= BigInt(admission.maxAutomaticRequestsPerHour)) push('AUTOMATIC_FREQUENCY');
     if (bigint(usage?.auto_tokens) + reserve > BigInt(admission.maxAutomaticTokensPerDay)) push('AUTOMATIC_DAILY_TOKENS');
     if (bigint(usage?.total_tokens) + reserve > BigInt(admission.maxTotalTokensPerDay)) push('TOTAL_DAILY_TOKENS');
-    if (bigint(usage?.total_cost) + BigInt(reserveCostMicros) > BigInt(admission.maxCostMicrosPerDay)) push('DAILY_COST');
     if (bigint(usage?.running) >= BigInt(admission.maxConcurrent)) push('GLOBAL_CONCURRENCY');
     if (bigint(usage?.running_auto) >= BigInt(Math.max(0, admission.maxConcurrent - admission.manualReserved)))
       push('MANUAL_CAPACITY_RESERVED');
@@ -494,7 +485,6 @@ export class InvestigationGovernanceStore {
       // Constructor validates the same effective configuration as execution;
       // it does not initialize a domain or perform any SQL.
       new MysqlInvestigationBudgetLedger(this.poolProvider, config.policy);
-      if (!Number.isSafeInteger(config.reserveCostMicros) || config.reserveCostMicros < 1) throw unavailable();
       // The durable setting wins, and its revision names the domain new
       // admissions target. Reading never creates that domain.
       const admission = resolveAdmissionConfiguration(await this.effectiveBudget.readStoredFrom(c), config);
@@ -509,8 +499,9 @@ export class InvestigationGovernanceStore {
       const entry = await this.entryFacts(c, masterSwitch, flags.opsAuto, pilotEnvironment().ids);
       const automaticTriggerStatus = entry.entry.status === 'connected' ? 'connected' as const : 'not_connected' as const;
       return { schemaVersion: 1, source: 'investigationBudgetConfiguration', policy: configured,
-        reserveCostMicros: number(config.reserveCostMicros), persistedPolicy: persisted,
-        admissionStatus: persisted === null ? 'uninitialized' : isDeepStrictEqual(persisted, configured) && domain.policy_hash === createHash('sha256').update(JSON.stringify(configured)).digest('hex') ? 'matching' : 'conflict',
+        persistedPolicy: persisted,
+        admissionStatus: persisted === null ? 'uninitialized'
+          : domainPolicyMatches(domain as { policy_hash: string; policy_snapshot: unknown }, configured) ? 'matching' : 'conflict',
         automaticTriggerStatus,
         window: 'UTC_admission_day_and_hour', profileLimitsSource: '/api/investigation-profiles',
         domain: admission.domain, admissionRevision: admission.revision,
@@ -531,62 +522,49 @@ export class InvestigationGovernanceStore {
     if (!Number.isInteger(limit) || limit < 1 || limit > 50 || !Number.isInteger(offset) || offset < 0 || offset > 200_000)
       throw new GovernanceReadError('GOVERNANCE_FORBIDDEN');
     return this.read(caller, true, async c => {
-      const groups = await rows(c, `SELECT JSON_UNQUOTE(JSON_EXTRACT(d.policy_snapshot, '$.currency')) AS currency, l.state, l.mode,
+      const groups = await rows(c, `SELECT l.state, l.mode,
         COUNT(*) AS n, SUM(l.usage_snapshot IS NOT NULL) AS known_usage,
         SUM(l.usage_snapshot IS NULL AND l.state IN ('unknown','settled')) AS unknown_usage,
         SUM(l.usage_snapshot IS NULL AND l.state = 'sent') AS pending_usage,
-        SUM(l.cost_status = 'unknown') AS unknown_cost,
         SUM(COALESCE(JSON_EXTRACT(l.usage_snapshot, '$.inputTokens'), 0)) AS known_input,
         SUM(COALESCE(JSON_EXTRACT(l.usage_snapshot, '$.cachedInputTokens'), 0)) AS known_cached_input,
         SUM(COALESCE(JSON_EXTRACT(l.usage_snapshot, '$.outputTokens'), 0)) AS known_output,
         SUM(l.reserved_tokens) AS reserved_tokens,
         SUM(IF(l.state IN ('reserved','sent','unknown'), l.charged_tokens, 0)) AS outstanding_tokens,
-        SUM(IF(l.state = 'settled', l.charged_tokens, 0)) AS settled_tokens,
-        SUM(l.reserved_cost_micros) AS reserved_cost,
-        SUM(IF(l.state IN ('reserved','sent','unknown') OR l.state = 'settled' AND l.cost_status = 'unknown', l.charged_cost_micros, 0)) AS outstanding_cost,
-        SUM(IF(l.state = 'settled' AND l.cost_status = 'known', l.charged_cost_micros, 0)) AS estimated_cost
-        FROM investigation_budget_ledger l JOIN investigation_budget_domains d ON d.domain_key = l.domain_key
-        GROUP BY currency, l.state, l.mode ORDER BY currency, l.state, l.mode`);
+        SUM(IF(l.state = 'settled', l.charged_tokens, 0)) AS settled_tokens
+        FROM investigation_budget_ledger l
+        GROUP BY l.state, l.mode ORDER BY l.state, l.mode`);
       const result: InvestigationUsageResponse = { schemaVersion: 1, accessScope: 'global_config_management', window: 'all_history',
-        costSemantics: 'rate_estimate_not_provider_invoice', tokenSemantics: 'input_includes_cached_input',
+        tokenSemantics: 'input_includes_cached_input',
         total: 0, counts: { reserved: 0, sent: 0, settled: 0, unknown: 0, cancelled: 0 },
         knownUsageCount: 0, unknownUsageCount: 0, pendingUsageCount: 0, reservedTokens: 0, outstandingTokens: 0, settledTokens: 0,
-        costs: [], items: [], groupCount: groups.length, nextOffset: null };
+        items: [], groupCount: groups.length, nextOffset: null };
       for (const g of groups) {
-        if (!/^[A-Z]{3}$/.test(g.currency) || !Object.hasOwn(result.counts, g.state)) throw unavailable();
+        if (!Object.hasOwn(result.counts, g.state)) throw unavailable();
         const n = number(g.n);
         result.total = number(result.total + n);
         result.counts[g.state as keyof typeof result.counts] = number(result.counts[g.state as keyof typeof result.counts] + n);
         for (const [property, column] of [['knownUsageCount', 'known_usage'], ['unknownUsageCount', 'unknown_usage'],
           ['pendingUsageCount', 'pending_usage'], ['reservedTokens', 'reserved_tokens'], ['outstandingTokens', 'outstanding_tokens'],
           ['settledTokens', 'settled_tokens']] as const) result[property] = number(result[property] + number(g[column]));
-        let cost = result.costs.find(cost => cost.currency === g.currency);
-        if (!cost) { cost = { currency: g.currency, reservedCostMicros: 0, outstandingCostMicros: 0, estimatedSettledCostMicros: 0 }; result.costs.push(cost); }
-        cost.reservedCostMicros = number(cost.reservedCostMicros + number(g.reserved_cost));
-        cost.outstandingCostMicros = number(cost.outstandingCostMicros + number(g.outstanding_cost));
-        cost.estimatedSettledCostMicros = number(cost.estimatedSettledCostMicros + number(g.estimated_cost));
       }
       // Management authorizes GLOBAL AGGREGATES only. No investigation,
       // actor, resource, request or individual reservation identifiers escape.
       // Each SQL group retains unknown/pending counts alongside known subtotals;
       // COALESCE computes the known subtotal, never substitutes unknown usage.
       result.items = groups.slice(offset, offset + limit).map(g => ({
-        state: g.state, mode: g.mode, currency: g.currency, count: number(g.n),
+        state: g.state, mode: g.mode, count: number(g.n),
         knownUsageCount: number(g.known_usage), unknownUsageCount: number(g.unknown_usage), pendingUsageCount: number(g.pending_usage),
         knownInputTokens: number(g.known_input), knownCachedInputTokens: number(g.known_cached_input), knownOutputTokens: number(g.known_output),
         reservedTokens: number(g.reserved_tokens), outstandingTokens: number(g.outstanding_tokens), settledTokens: number(g.settled_tokens),
-        reservedCostMicros: number(g.reserved_cost), outstandingCostMicros: number(g.outstanding_cost),
-        estimatedSettledCostMicros: number(g.estimated_cost), unknownCostCount: number(g.unknown_cost),
       }));
       result.nextOffset = offset + result.items.length < groups.length ? offset + result.items.length : null;
       if (requestId) {
         const [reqRows, runRows] = await Promise.all([
           rows(c, `SELECT l.request_id, l.operation_id, l.state, l.mode,
-            JSON_UNQUOTE(JSON_EXTRACT(d.policy_snapshot, '$.currency')) AS currency,
-            l.reserved_tokens, l.charged_tokens, l.reserved_cost_micros, l.charged_cost_micros,
+            l.reserved_tokens, l.charged_tokens,
             l.usage_snapshot, l.settled_at, l.created_at
             FROM investigation_budget_ledger l
-            JOIN investigation_budget_domains d ON d.domain_key = l.domain_key
             WHERE l.request_id = ?
             ORDER BY l.created_at DESC LIMIT 1`, [requestId]),
           rows(c, `SELECT result_json FROM agent_runs
@@ -612,11 +590,8 @@ export class InvestigationGovernanceStore {
             operationId: opRaw,
             state: r.state,
             mode: r.mode,
-            currency: String(r.currency),
             reservedTokens: number(r.reserved_tokens),
             chargedTokens: number(r.charged_tokens ?? 0),
-            reservedCostMicros: number(r.reserved_cost_micros),
-            chargedCostMicros: number(r.charged_cost_micros ?? 0),
             usageStatus,
             knownUsage: usageSnap ? {
               inputTokens: number(usageSnap.inputTokens ?? 0),

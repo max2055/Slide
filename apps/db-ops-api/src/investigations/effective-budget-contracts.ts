@@ -20,7 +20,6 @@ export const INVESTIGATION_EFFECTIVE_BUDGET_LIMITS = Object.freeze({
   maxAutomaticRequestsPerHour: { min: 1, max: 1_000 },
   maxAutomaticTokensPerDay: { min: 1, max: 1_000_000_000 },
   maxTotalTokensPerDay: { min: 1, max: 1_000_000_000 },
-  maxCostMicrosPerDay: { min: 1, max: 1_000_000_000_000 },
 });
 
 export const InvestigationRuntimeAllocationSchema = Type.Object({
@@ -46,7 +45,6 @@ export const InvestigationAdmissionPolicySchema = Type.Object({
   maxAutomaticRequestsPerHour: integer(1, 1_000),
   maxAutomaticTokensPerDay: integer(1, 1_000_000_000),
   maxTotalTokensPerDay: integer(1, 1_000_000_000),
-  maxCostMicrosPerDay: integer(1, 1_000_000_000_000),
 }, strict);
 
 export type InvestigationRuntimeAllocation = Static<typeof InvestigationRuntimeAllocationSchema>;

@@ -53,7 +53,7 @@ export async function registerContextFixture(f:any, verify:any, actor:any) {
     serviceActor={...await f.contexts.loadInvestigationActorFrom(connection,serviceId,'service',1),resourceBoundary:{instanceIds:[101],serverIds:[501],networkDeviceIds:[601]}};
     await connection.commit();
   } catch(error){await connection.rollback();throw error;}finally{connection.release();}
-  const binding={source:'max202-synthetic-collector',verified:true,allowedOrigins:['collector'],policy:{id:'max202-no-admission',version:1,domain:'max202-ui',actor:serviceActor,profileId:'ops',profileVersion:1,resources:refs.map(r=>({...r,role:'primary'})),kinds:['failure'],threshold:10000,windowMs:300000,cooldownMs:600000,criticalSingle:false,reserveTokens:100,reserveCostMicros:100}};
+  const binding={source:'max202-synthetic-collector',verified:true,allowedOrigins:['collector'],policy:{id:'max202-no-admission',version:1,domain:'max202-ui',actor:serviceActor,profileId:'ops',profileVersion:1,resources:refs.map(r=>({...r,role:'primary'})),kinds:['failure'],threshold:10000,windowMs:300000,cooldownMs:600000,criticalSingle:false,reserveTokens:100}};
   const ingester=new MysqlOperationalEventIngest(()=>f.pool,binding as never,ledger,f.authorization,f.bridge);
   for(let i=0;i<2;i++)await ingester.ingest({schemaVersion:1,sourceEventId:randomUUID(),kind:'failure',subject:{kind:'resource',resource:refs[0]},occurredAt:new Date(Date.now()-1000-i*1000).toISOString(),severity:'error',summary:'SYNTHETIC browser correlation only',origin:'collector',stableErrorCode:'UI_SYNTHETIC',callsite:'max202.fixture'});
   return {baseline};

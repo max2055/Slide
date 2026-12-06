@@ -222,7 +222,7 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
     };
     const executor = new InvestigationExecutor({ pool: () => pool, authorization, toolsForActor: () => tools, providerForPurpose: async () => provider(),
       ...(system ? {systemToolsForInvestigation:system.toolsForInvestigation} : {}),
-      budget: { domain: 't06-synthetic', policy: investigationBudgetConfiguration().policy, reserveCostMicros: 1000000, prices: { input: 100, cachedInput: 50, output: 200 } } });
+      budget: { domain: 't06-synthetic', policy: investigationBudgetConfiguration().policy } });
     const stream = new InvestigationStreamStore(() => pool, authorization);
     const snapshot = stream.snapshot.bind(stream);
     let snapshotGate: { id: string; arrived: () => void; wait: Promise<void> } | undefined;

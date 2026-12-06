@@ -12,7 +12,7 @@ const sqlTime = (at: string) => new Date(at).toISOString().slice(0, 23).replace(
 // Publication keys are utf8mb4; observation keys are ascii_bin. Convert only the
 // publication side to keep observation PRIMARY lookups. Byte equality also rejects
 // lossy conversion, case folding and trailing-space aliases of evidence identities.
-const formal = `FROM metric_publications p
+const currentPublication = `FROM metric_publications p
   JOIN metric_observations o ON o.id = CONVERT(p.observation_id USING ascii) COLLATE ascii_bin
     AND o.series_hash = CONVERT(p.series_hash USING ascii) COLLATE ascii_bin
     AND CAST(o.id AS BINARY) = CAST(p.observation_id AS BINARY)
@@ -21,9 +21,10 @@ const formal = `FROM metric_publications p
   WHERE r.read_mode = 'semantic' AND r.applied_revision = r.published_revision
   AND r.source = 'semantic' AND p.generation = r.generation
   AND JSON_EXTRACT(o.payload, '$.versions.config_revision') = r.published_revision
-  AND NOT EXISTS (SELECT 1 FROM metric_policy_bindings b WHERE b.resource_key = CONCAT(r.resource_type, ':', r.resource_id)
-    AND JSON_EXTRACT(b.payload, '$.binding.revision') <> r.published_revision)
   AND o.stage = 'normalized' AND o.payload IS NOT NULL`;
+const formal = `${currentPublication}
+  AND NOT EXISTS (SELECT 1 FROM metric_policy_bindings b WHERE b.resource_key = CONCAT(r.resource_type, ':', r.resource_id)
+    AND JSON_EXTRACT(b.payload, '$.binding.revision') <> r.published_revision)`;
 
 /** An accepted publication remains history after a reconfiguration or retirement.
  * Acceptance matches BOTH generation and observation revision. A publication alone
@@ -211,6 +212,18 @@ export class MysqlFormalMetricStore {
       AND JSON_EXTRACT(o.payload, '$.versions.config_revision') = ? AND p.observed_at < ?
       ORDER BY p.observed_at DESC, p.observation_id DESC LIMIT 1`,
     [ref.type, String(ref.id), definition.id, definition.semantic_version, revision, sqlTime(to)]);
+    return rows.length ? decode<NormalizedObservation>(rows[0].payload) : null;
+  }
+
+  /** One active, accepted series from the applied plan, even if a newer plan is pending. */
+  async latestAppliedObservation(ref: Ref, series: Series, to: string, revision: number): Promise<NormalizedObservation | null> {
+    const [rows] = await this.pool.execute<RowDataPacket[]>(`SELECT o.payload ${currentPublication}
+      AND p.series_hash = ? AND r.resource_type = ? AND r.resource_id = ? AND r.published_revision = ?
+      AND p.observed_at <= ?
+      AND EXISTS (SELECT 1 FROM metric_policy_bindings b WHERE b.resource_key = ?
+        AND JSON_EXTRACT(b.payload, '$.application.applied_revision') = r.published_revision)
+      ORDER BY p.observed_at DESC, p.observation_id DESC LIMIT 1`,
+    [seriesHash(series), ref.type, String(ref.id), revision, sqlTime(to), `${ref.type}:${ref.id}`]);
     return rows.length ? decode<NormalizedObservation>(rows[0].payload) : null;
   }
 

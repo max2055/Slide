@@ -1,3 +1,7 @@
+/**
+ * Slide - Database Operations API Server
+ */
+import 'dotenv/config';
 import { drainWorkers } from './src/lifecycle/drain-workers.js';
 import { registerIndexRoutes } from './src/index-routes.js';
 import { recordSshTrustRequest } from './src/security/ssh-trust-audit.js';
@@ -32,10 +36,6 @@ import { LLMConfigurationError, resolveSceneModel } from './src/llm/scene-routin
 import { registerModelDiscoveryRoutes } from './src/llm/model-discovery.js';
 import { registerConnectionTestRoutes } from './src/llm/connection-test-routes.js';
 import { capacityInstanceIds } from './src/capacity-scope.js';
-/**
- * Slide - Database Operations API Server
- */
-import 'dotenv/config';
 import { reportAttachmentDisposition } from './src/report-download.js';
 import { randomUUID } from 'node:crypto';
 import { createFatalProcessHandler } from './src/security/fatal-process.js';
@@ -81,6 +81,7 @@ import { resourceMetricRead } from './src/metrics/consumers/resource-api.js';
 import { PolicyError } from './src/metrics/policy/model.js';
 import { metricConfigurationService } from './src/metrics/config/routes.js';
 import { databaseService } from './src/database-service.js';
+import { getOracleClientStatus, initializeOracleClient } from './src/oracle-client.js';
 import { llmService } from './src/llm-service.js';
 import { dbConnection } from './src/db-connection.js';
 import { bindApiListener } from './src/config/api-listen.js';
@@ -5432,6 +5433,17 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     throw error;
   }
   if (recovery.state === 'standby') console.warn('[WorkerStartup] WORKER_LEASE_UNAVAILABLE: API-only standby; D1 does not auto-promote');
+  initializeOracleClient();
+  const oracleStatus = getOracleClientStatus();
+  console.log(
+    `[Oracle] Runtime status: mode=${oracleStatus.mode}`
+    + (oracleStatus.clientVersionString ? ` client=${oracleStatus.clientVersionString}` : '')
+    + (oracleStatus.configurationError
+      ? ' status=ORACLE_DRIVER_MODE_INVALID'
+      : oracleStatus.initializationError
+        ? ' status=ORACLE_THICK_MODE_UNAVAILABLE'
+        : ''),
+  );
   console.log(`🚀 服务器已启动：http://localhost:${port}`);
 }
 

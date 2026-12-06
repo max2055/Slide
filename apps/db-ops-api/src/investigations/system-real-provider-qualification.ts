@@ -47,7 +47,7 @@ const sentToolContents: string[] = [];
 async function configuredProvider() {
   const shared = mysql.createPool({ host: process.env.DB_HOST, port: Number(process.env.DB_PORT ?? 3306),
     user: process.env.DB_USER, password: process.env.DB_PASSWORD, database: process.env.DB_NAME ?? 'db_ops_ai' });
-  let provider: LLMProvider, prices: { input: number; cachedInput: number; output: number };
+  let provider: LLMProvider;
   try {
     // Service delegates SELECTs to this checked executor. No legacy credential migration.
     const select = { execute: async (sql: string, values?: any[]) => {
@@ -62,15 +62,12 @@ async function configuredProvider() {
     const p = stored;
     assert(Number.isSafeInteger(p.max_tokens) && p.max_tokens! > 0, 'T09_PROVIDER_OUTPUT_INVALID');
     const key = decryptData(p.api_key_encrypted!); // memory only; never print/persist.
-    prices = { input: Math.ceil(p.input_cost_per_1k * 1_000_000_000),
-      cachedInput: Math.ceil(p.input_cost_per_1k * 1_000_000_000), output: Math.ceil(p.output_cost_per_1k * 1_000_000_000) };
-    assert(prices.input > 0 && prices.output > 0);
     provider = await createConfiguredAgentProvider({ getAllProviders: async () => [p],
       getSceneBindings: async () => bindings, getProviderApiKey: async name => { assert.equal(name, p.name); return key; } },
       'fault_diagnosis', true, false);
     assert.equal(provider.getDefaultModel(), 'deepseek-flash');
     record({ configuration: { provider: p.name, model: provider.getDefaultModel(), outputCeiling: p.max_tokens,
-      sharedOutputCeiling: stored.max_tokens, scene: 'fault_diagnosis via existing default route', sharedWrites: 0, prices,
+      sharedOutputCeiling: stored.max_tokens, scene: 'fault_diagnosis via existing default route', sharedWrites: 0,
       authorization: SYSTEM_STANDING_AUTHORIZATION, baseline: initial.entries[0], historicalRequests: initial.cumulativeRequests, historicalStopped: true } });
     const client = (provider as any).client as { fetch: typeof fetch; maxRetries: number };
     assert.equal(client.maxRetries, 0);
@@ -122,17 +119,17 @@ async function configuredProvider() {
       if (result.finishReason === 'error') { stopSystemSends(journal, 'PROVIDER_RUNTIME_ERROR'); throw Error('T09_PROVIDER_RUNTIME_ERROR'); }
       return result;
     }, chatStream: async () => { throw Error('T09_REAL_STREAM_NOT_AUTHORIZED'); } };
-  return { provider: bounded, prices: prices! };
+  return { provider: bounded };
 }
 
 async function main() {
-  const { provider, prices } = await configuredProvider(); // no ping/model call
+  const { provider } = await configuredProvider(); // no ping/model call
   const container = `slide-t09-real-${process.pid}-${randomUUID()}`;
   const database = `t09_real_${randomUUID().replaceAll('-', '')}`;
   let admin: Pool | undefined, pool: Pool | undefined, composition: SystemComposition | undefined, adapter: DirectAdapter | undefined;
   let started = false; const app = Fastify();
-  const policy = { currency: 'USD', maxConcurrent: 4, manualReserved: 1, maxPerResourceConcurrent: 4,
-    maxAutomaticRequestsPerHour: 20, maxAutomaticTokensPerDay: 128000, maxTotalTokensPerDay: 256000, maxCostMicrosPerDay: 10000000 };
+  const policy = { maxConcurrent: 4, manualReserved: 1, maxPerResourceConcurrent: 4,
+    maxAutomaticRequestsPerHour: 20, maxAutomaticTokensPerDay: 128000, maxTotalTokensPerDay: 256000 };
   try {
     execFileSync('docker', ['run', '--detach', '--rm', '--name', container, '--env', 'MYSQL_ALLOW_EMPTY_PASSWORD=yes',
       '--publish', '127.0.0.1::3306', 'mysql:8.4'], { stdio: 'pipe' }); started = true;
@@ -165,7 +162,7 @@ async function main() {
       SLIDE_RELEASE_MANIFEST: '', SLIDE_RELEASE_ID: 'fixture-release', SLIDE_COMMIT_SHA: commitSha, SLIDE_SOURCE_DIGEST: manifest.treeDigest });
     composition = await createSystemComposition(() => pool!, { contexts, source: new SourceManagementService(() => pool as never),
       configuration: { enabled: true, automatic: true, serviceUserId: serviceId },
-      budget: { domain: 'system-test', policy, reserveCostMicros: 1000000, prices } });
+      budget: { domain: 'system-test', policy } });
     const input = { component: 'api' as const, sourceEventId: randomUUID(), correlationId: randomUUID(),
       occurredAt: new Date(Date.now() - 2 * 3600000).toISOString(), stableErrorCode: 'SYNTHETIC_TIMEOUT',
       callsite: 'src/system-fixture.ts:qualifyFailure', origin: 'user_operation' as const, httpStatus: 500,
@@ -196,7 +193,7 @@ async function main() {
     }, workspace: resolve(artifacts, 'runtime') });
     adapter.configureInvestigationExecutor(new InvestigationExecutor({ pool: () => pool!, authorization,
       systemToolsForInvestigation: composition.toolsForInvestigation, toolsForActor: () => tools,
-      providerForPurpose: async () => provider, budget: { domain: 'system-test', policy, reserveCostMicros: 1000000, prices } }));
+      providerForPurpose: async () => provider, budget: { domain: 'system-test', policy } }));
     const registry = new JobRegistry(); registry.register('investigation.execute', createInvestigationWorkflowHandler(async () => adapter!));
     // A real SQL completion fault AFTER the provider response forces durable repair,
     // never a repeated model request. This is an expected storage failure only.
@@ -230,7 +227,7 @@ async function main() {
     const results = await query('SELECT result_json FROM investigation_results');
     const chatMessages = await query('SELECT role,content,message_id FROM chat_messages ORDER BY id');
     const toolEvidence = await query('SELECT raw_json FROM investigation_evidence');
-    const ledger = await query('SELECT state,charged_tokens,usage_snapshot,cost_status,charged_cost_micros FROM investigation_budget_ledger');
+    const ledger = await query('SELECT state,charged_tokens,usage_snapshot FROM investigation_budget_ledger');
     record({ recovery: first, replay, providerReplayDelta: readSystemJournal(journal).requests - before, results, toolEvidence, ledger, chatMessages });
     const entries = (await query('SELECT entry_json FROM agent_canonical_facts ORDER BY turn_sequence,ordinal'))
       .map(r => typeof r.entry_json === 'string' ? JSON.parse(r.entry_json) : r.entry_json);
@@ -262,7 +259,7 @@ async function main() {
     stopSystemSends(journal, 'QUALIFICATION_COMPLETED');
     record({ completed: true, requests: usage.requests, cumulativeRequests: usage.cumulativeRequests, cumulativeTokens: usage.cumulativeTokens, usage: usage.usage,
       consumedTools: names, syntheticTargetAndSource: true, realProvider: 'deepseek/deepseek-flash',
-      actualProviderCharge: 'unavailable; ledger cost uses configured estimate', familyAgentTokenTelemetry: 'unavailable' });
+      monetaryAccounting: 'disabled', familyAgentTokenTelemetry: 'unavailable' });
   } finally {
     await adapter?.dispose(); await composition?.close(); await app.close(); await pool?.end();
     if (admin) { await admin.query(`DROP DATABASE IF EXISTS ${database}`); await admin.end(); }

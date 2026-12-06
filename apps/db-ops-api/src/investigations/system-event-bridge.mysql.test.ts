@@ -38,14 +38,13 @@ describe('T09 System durable facts, real MySQL/JWT/HTTP', () => {
   let app: FastifyInstance; let address: string; let publisher: SystemFailurePublisher; let uninstall: () => void;
   let target: string;
   let from: string, to: string;
-  const quota: BudgetPolicy = { currency: 'USD', maxConcurrent: 20, manualReserved: 1, maxPerResourceConcurrent: 20,
-    maxAutomaticRequestsPerHour: 20, maxAutomaticTokensPerDay: 100_000, maxTotalTokensPerDay: 200_000, maxCostMicrosPerDay: 100_000 };
+  const quota: BudgetPolicy = { maxConcurrent: 20, manualReserved: 1, maxPerResourceConcurrent: 20,
+    maxAutomaticRequestsPerHour: 20, maxAutomaticTokensPerDay: 100_000, maxTotalTokensPerDay: 200_000 };
   const binding = (component = 'api'): TriggerBinding => ({ source: `slide.system.${component}`, verified: true,
     allowedOrigins: ['user_operation', 'collector', 'workflow', 'investigation_engine'],
     policy: { id: `system-${component}`, version: 1, domain: 'system-test', actor, profileId: 'system', profileVersion: 1,
       resources: [], component, kinds: ['system.failure'], threshold: 1, windowMs: 300_000, cooldownMs: 600_000,
-      criticalSingle: true, reserveTokens: 100, reserveCostMicros: 100,
-      prices: { input: 1_000_000, cachedInput: 1_000_000, output: 1_000_000 } } });
+      criticalSingle: true, reserveTokens: 100 } });
   const build = () => new MysqlSystemEventBridge(() => pool, ['api', 'collector', 'queue', 'agent'].map(binding),
     b => new MysqlOperationalEventIngest(() => pool, b, ledger, authorization), authorization);
   const failure = (extra: Partial<SystemFailure> = {}): SystemFailure => ({ component: 'api', sourceEventId: randomUUID(),
@@ -152,8 +151,7 @@ describe('T09 System durable facts, real MySQL/JWT/HTTP', () => {
   it('seven-day backlog executes real System tools and repairs canonical completion in a new process without another Provider call', async () => {
     const composition = await createSystemComposition(() => pool, { contexts,
       configuration: { enabled: true, automatic: true, serviceUserId: serviceId },
-      budget: { domain: 'system-test', policy: quota, reserveCostMicros: 100,
-        prices: { input: 100, cachedInput: 50, output: 200 } } });
+      budget: { domain: 'system-test', policy: quota } });
     let calls = 0;
     const input = failure({ occurredAt: new Date(Date.now() - 7 * 24 * 3_600_000).toISOString() });
     const final = { content: '持久原始事实已读取；日志窗口有缺口，根因待验证。', finishReason: 'stop', toolCalls: [],
@@ -184,7 +182,7 @@ describe('T09 System durable facts, real MySQL/JWT/HTTP', () => {
       const executor = new InvestigationExecutor({ pool: () => pool, authorization,
         systemToolsForInvestigation: composition.toolsForInvestigation,
         toolsForActor: () => new ToolRegistry(), providerForPurpose: async () => provider,
-        budget: { domain: 'system-test', policy: quota, reserveCostMicros: 100 } });
+        budget: { domain: 'system-test', policy: quota } });
       await pool.query(`CREATE TRIGGER t09_completion_failure BEFORE UPDATE ON agent_runs FOR EACH ROW
         BEGIN IF NEW.state = 'completed' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'T09_COMPLETION_STORAGE_FAILURE'; END IF; END`);
       try { await expect(executor.execute(command)).rejects.toThrow('T09_COMPLETION_STORAGE_FAILURE'); }
@@ -220,8 +218,7 @@ describe('T09 System durable facts, real MySQL/JWT/HTTP', () => {
   it('configured output cap admits real System facts and governs provider dispatch within the unchanged context ceiling', async () => {
     const composition = await createSystemComposition(() => pool, { contexts,
       configuration: { enabled: true, automatic: true, serviceUserId: serviceId },
-      budget: { domain: 'system-test', policy: quota, reserveCostMicros: 100,
-        prices: { input: 100, cachedInput: 50, output: 200 } } });
+      budget: { domain: 'system-test', policy: quota } });
     let calls = 0;
     const provider: LLMProvider = {
       getDefaultModel: () => 'controlled-small-output',
@@ -246,7 +243,7 @@ describe('T09 System durable facts, real MySQL/JWT/HTTP', () => {
       const job = await new MysqlWorkflowStore(() => pool as never).claim(workerId, 120, { types: ['investigation.execute'], exclude: false });
       const executor = new InvestigationExecutor({ pool: () => pool, authorization,
         systemToolsForInvestigation: composition.toolsForInvestigation, toolsForActor: () => new ToolRegistry(),
-        providerForPurpose: async () => provider, budget: { domain: 'system-test', policy: quota, reserveCostMicros: 100 } });
+        providerForPurpose: async () => provider, budget: { domain: 'system-test', policy: quota } });
       const run = await executor.execute({ investigationId: accepted.investigationId!, requestId: accepted.requestId!, job: job!,
         context: { workerId, fencingToken: job!.fencingToken, signal: new AbortController().signal } });
       expect(run.state).toBe('completed'); expect(calls).toBe(2);
@@ -273,7 +270,7 @@ describe('T09 System durable facts, real MySQL/JWT/HTTP', () => {
       vi.stubEnv('SLIDE_COMMIT_SHA', commitSha); vi.stubEnv('SLIDE_SOURCE_DIGEST', manifest.treeDigest);
       composition = await createSystemComposition(() => pool, { contexts, source: new SourceManagementService(() => pool as never),
         configuration: { enabled: true, automatic: true, serviceUserId: serviceId },
-        budget: { domain: 'system-test', policy: quota, reserveCostMicros: 100 } });
+        budget: { domain: 'system-test', policy: quota } });
       const input = failure({ occurredAt: new Date(Date.now() - 2 * 3600000).toISOString(),
         stableErrorCode: 'SYNTHETIC_TIMEOUT', callsite: 'src/system-fixture.ts:qualifyFailure' });
       const saved = await composition.bridge.record(input), accepted = await composition.bridge.deliver(saved.jobId);
@@ -302,7 +299,7 @@ describe('T09 System durable facts, real MySQL/JWT/HTTP', () => {
       const job = await store.claim(workerId, 120, { types: ['investigation.execute'], exclude: false }); expect(job).toBeTruthy();
       const executor = new InvestigationExecutor({ pool: () => pool, authorization,
         systemToolsForInvestigation: composition.toolsForInvestigation, toolsForActor: () => new ToolRegistry(),
-        providerForPurpose: async () => provider, budget: { domain: 'system-test', policy: quota, reserveCostMicros: 100 } });
+        providerForPurpose: async () => provider, budget: { domain: 'system-test', policy: quota } });
       const command = { investigationId: accepted.investigationId!, requestId: accepted.requestId!, job: job!,
         context: { workerId, fencingToken: job!.fencingToken, signal: new AbortController().signal } };
       await pool.query(`CREATE TRIGGER t09_context_completion_failure BEFORE UPDATE ON agent_runs FOR EACH ROW
@@ -362,7 +359,7 @@ describe('T09 System durable facts, real MySQL/JWT/HTTP', () => {
     await publisher.drain(); uninstall();
     const composed = await createSystemComposition(() => pool, { contexts,
       configuration: { enabled: true, automatic: false, serviceUserId: serviceId },
-      budget: { domain: 'system-test', policy: quota, reserveCostMicros: 100 } });
+      budget: { domain: 'system-test', policy: quota } });
     composed.install();
     try {
       await fetch(address + '/fixture/failure'); await composed.publisher!.drain();

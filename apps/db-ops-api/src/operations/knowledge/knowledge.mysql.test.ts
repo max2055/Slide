@@ -27,10 +27,6 @@ describe.skipIf(!port)('P03 B01-B03 real MySQL and HTTP (synthetic cohort)', () 
   let author: ActorContext, reviewer: ActorContext, reader: ActorContext, base: string;
   let source: Awaited<ReturnType<typeof f.seed>>, candidate: CandidateInput;
   const canary = 'P03_PRIVATE_CANARY_89b1';
-  // Trusted synthetic price snapshot: exercise real settlement without charging
-  // an unknown-price full reservation for every deterministic provider fixture.
-  const syntheticBudget = () => ({ ...investigationBudgetConfiguration(),
-    prices: { input: 1_000_000, cachedInput: 500_000, output: 1_000_000 } });
   let enabled = true;
   const ref = (item: any) => ({ id: item.id, version: item.version, contentHash: item.contentHash });
   const request = async (path: string, method = 'GET', body?: unknown, actor = author) => {
@@ -172,7 +168,7 @@ describe.skipIf(!port)('P03 B01-B03 real MySQL and HTTP (synthetic cohort)', () 
       // production's separate 10240-token summary has its own SDK coverage.
       ...(mode === 'summary' ? {runtimeContext:{summaryMaxTokens:2048}} : {}),
       providerForPurpose: async () => provider, toolsForActor: () => new ToolRegistry(), ...(mode === 'default' ? {} : { caseReferences: cases }),
-      budget: syntheticBudget() });
+      budget: investigationBudgetConfiguration() });
     const command = { investigationId, requestId: acceptance.requestId, job: job!,
       context: { workerId: 'b18-case-worker', fencingToken: job!.fencingToken, signal: new AbortController().signal } };
     let recoveredJob = job, recoveredOwner = 'b18-case-worker';
@@ -199,7 +195,7 @@ describe.skipIf(!port)('P03 B01-B03 real MySQL and HTTP (synthetic cohort)', () 
       expect(recoveredJob!.fencingToken).toBeGreaterThan(job!.fencingToken);
     }
     const recovered = mode === 'recovery' ? new InvestigationExecutor({ pool: () => f.pool, authorization:f.authorization,
-      providerForPurpose:async()=>provider, toolsForActor:()=>new ToolRegistry(),caseReferences:new InvestigationCaseReferences(service),budget:syntheticBudget() }) : executor;
+      providerForPurpose:async()=>provider, toolsForActor:()=>new ToolRegistry(),caseReferences:new InvestigationCaseReferences(service),budget:investigationBudgetConfiguration() }) : executor;
     const run = await recovered.execute({...command,job:recoveredJob!,context:{...command.context,workerId:recoveredOwner,fencingToken:recoveredJob!.fencingToken}});
     await worker.complete(recoveredJob!.id, recoveredOwner, recoveredJob!.fencingToken);
     return { run, sent, summaries, summaryOptions, investigationId, cases, executor, job:recoveredJob, acceptance };
@@ -282,10 +278,11 @@ describe.skipIf(!port)('P03 B01-B03 real MySQL and HTTP (synthetic cohort)', () 
       expect(execution.usage).toMatchObject({ inputTokens: 20, cachedInputTokens: 5, outputTokens: 10 });
     }
     expect(durable.state).toBe(result.run.state);
-    const [allocation] = await f.rows('SELECT state,charged_tokens,cost_status,usage_snapshot FROM investigation_budget_ledger WHERE request_id=?', [result.acceptance.requestId]);
+    const [allocation] = await f.rows(`SELECT state,charged_tokens,cost_status,reserved_cost_micros,charged_cost_micros,usage_snapshot
+      FROM investigation_budget_ledger WHERE request_id=?`, [result.acceptance.requestId]);
     expect(allocation.state).toBe('settled');
     expect(Number(allocation.charged_tokens)).toBe(30);
-    expect(allocation.cost_status).toBe('known');
+    expect(allocation).toMatchObject({ cost_status: 'not_applicable', reserved_cost_micros: null, charged_cost_micros: null });
     expect(allocation.usage_snapshot).toMatchObject({ inputTokens: 20, cachedInputTokens: 5, outputTokens: 10 });
   });
 

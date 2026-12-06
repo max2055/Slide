@@ -53,8 +53,8 @@ export async function assertKnownPartial(c: TransactionConnection, investigation
     // neither cancellation nor a missing usage snapshot alone proves it safe.
     const receipt = snapshot?.budgetReceipt, reservation = decode(allocation.reservation_snapshot);
     if (allocation.state !== 'cancelled' || allocation.sent_at !== null
-      || allocation.cost_status !== 'known' || Number(allocation.charged_tokens) !== 0
-      || Number(allocation.charged_cost_micros) !== 0 || allocation.charged_tokens == null || allocation.charged_cost_micros == null
+      || Number(allocation.charged_tokens) !== 0
+      || allocation.charged_tokens == null
       || allocation.usage_snapshot !== null || allocation.settlement_hash !== null
       || !isDeepStrictEqual(execution.usage, { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 })
       || typeof execution.tools !== 'object' || Array.isArray(execution.tools)
@@ -71,8 +71,7 @@ export async function assertKnownPartial(c: TransactionConnection, investigation
       || !reservation || reservation.requestId !== previous.requestId || reservation.operationId !== receipt.operationId
       || reservation.domain !== receipt.domain || reservation.mode !== receipt.mode
       || Number(allocation.reserved_tokens) !== execution.reservedTokens
-      || reservation.reserveTokens !== execution.reservedTokens
-      || Number(allocation.reserved_cost_micros) !== reservation.reserveCostMicros) conflict();
+      || reservation.reserveTokens !== execution.reservedTokens) conflict();
   }
   const used = await rows(`SELECT id FROM investigation_requests WHERE investigation_id=?
     AND JSON_UNQUOTE(JSON_EXTRACT(request_snapshot,'$.continuationOf.requestId'))=? LIMIT 2 FOR UPDATE`,

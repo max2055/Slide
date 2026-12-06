@@ -4,7 +4,6 @@ import { freezeInvestigationCaller } from './authorization.js';
 import { validateOperationalEvent, type OperationalEvent } from './contracts.js';
 import { resolveInvestigationProfile } from './profiles.js';
 import type { InvestigationResource } from './store.js';
-import type { BudgetPrices } from './budget-ledger.js';
 
 export class EventIngestError extends Error {
   constructor(readonly code: 'EVENT_INPUT_INVALID' | 'EVENT_DELIVERY_CONFLICT' | 'TRIGGER_POLICY_CONFLICT' | 'EVENT_STORE_UNAVAILABLE') { super(code); }
@@ -25,7 +24,7 @@ export interface TriggerBinding {
     component?: string;
     threshold: number; windowMs: number; cooldownMs: number;
     criticalSingle: boolean;
-    reserveTokens: number; reserveCostMicros: number; prices?: BudgetPrices;
+    reserveTokens: number;
   };
 }
 export type TriggerSuppression = 'ORIGIN_LOOP' | 'UNVERIFIED_SOURCE' | 'KIND_UNSUPPORTED' | 'STATUS_EXCLUDED'
@@ -39,12 +38,13 @@ export function stableHash(value: unknown): string {
 const text = (value: unknown, max = 128): value is string => typeof value === 'string' && !!value.trim() && Buffer.byteLength(value) <= max;
 const positive = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0;
 export function freezeTriggerBinding(value: TriggerBinding): TriggerBinding {
-  const p = value?.policy;
+  const p = value?.policy as (TriggerBinding['policy'] & { reserveCostMicros?: unknown; prices?: unknown }) | undefined;
   if (!value || !text(value.source) || typeof value.verified !== 'boolean' || !Array.isArray(value.allowedOrigins)
     || !value.allowedOrigins.length || value.allowedOrigins.some(origin => !['collector', 'workflow', 'user_operation', 'investigation_engine'].includes(origin))
-    || !p || !text(p.id) || !text(p.domain) || !positive(p.version) || !positive(p.threshold) || p.threshold > 10_000
+    || !p || p.reserveCostMicros !== undefined || p.prices !== undefined
+    || !text(p.id) || !text(p.domain) || !positive(p.version) || !positive(p.threshold) || p.threshold > 10_000
     || !positive(p.windowMs) || !positive(p.cooldownMs) || p.windowMs > 3_600_000 || p.cooldownMs > 86_400_000
-    || typeof p.criticalSingle !== 'boolean' || !positive(p.reserveTokens) || !positive(p.reserveCostMicros)
+    || typeof p.criticalSingle !== 'boolean' || !positive(p.reserveTokens)
     || !Array.isArray(p.kinds) || !p.kinds.length || p.kinds.some(kind => !text(kind))
     || !Array.isArray(p.resources) || p.resources.length > 20
     || p.resources.some(ref => !ref || !['instance', 'server', 'network_device'].includes(ref.type) || !positive(ref.id) || ref.id > 4_294_967_295
@@ -55,11 +55,9 @@ export function freezeTriggerBinding(value: TriggerBinding): TriggerBinding {
   const profile = resolveInvestigationProfile(p.profileId, p.profileVersion);
   if (p.reserveTokens > profile.budget.maxTokens || (p.profileId === 'system' ? !text(p.component) || !!p.resources.length : !p.resources.length || p.component !== undefined))
     throw new EventIngestError('EVENT_INPUT_INVALID');
-  if (p.prices && Object.values(p.prices).some(rate => !Number.isSafeInteger(rate) || rate < 0)) throw new EventIngestError('EVENT_INPUT_INVALID');
   return Object.freeze({ source: value.source, verified: value.verified, allowedOrigins: Object.freeze([...value.allowedOrigins]),
     policy: Object.freeze({ ...p, actor: freezeInvestigationCaller(p.actor), kinds: Object.freeze([...p.kinds].sort()),
-      resources: Object.freeze(p.resources.map(ref => Object.freeze({ ...ref })).sort((a, b) => a.type.localeCompare(b.type) || a.id - b.id)),
-      ...(p.prices ? { prices: Object.freeze({ ...p.prices }) } : {}) }) });
+      resources: Object.freeze(p.resources.map(ref => Object.freeze({ ...ref })).sort((a, b) => a.type.localeCompare(b.type) || a.id - b.id)) }) });
 }
 export function normalizeEvent(input: EventInput, binding: TriggerBinding, id: string, receivedAt: string): OperationalEvent & Pick<EventInput, 'stableErrorCode' | 'callsite' | 'httpStatus'> {
   if (!input || !text(input.stableErrorCode) || !text(input.callsite, 512)
@@ -97,4 +95,25 @@ export function triggerIdentity(event: ReturnType<typeof normalizeEvent>, bindin
   const policyHash = stableHash({ ...p, actor: { id: p.actor.userId, sessionVersion: p.actor.sessionVersion,
     permissions: p.actor.permissions, instanceScopes: p.actor.instanceScopes, boundary: p.actor.resourceBoundary } });
   return { scopeHash, fingerprint, policyHash };
+}
+/** Legacy pre-MAX-741 policy hash reconstruction for verifying an existing
+ * investigation_trigger_keys row whose policy_hash included monetary fields.
+ * Never used to write new trigger keys; real non-monetary mutations still fail. */
+export function legacyTriggerPolicyHash(
+  binding: TriggerBinding,
+  legacy: { reserveCostMicros: number; prices?: { input: number; cachedInput: number; output: number } },
+): string {
+  const p = binding.policy;
+  return stableHash({
+    ...p,
+    reserveCostMicros: legacy.reserveCostMicros,
+    ...(legacy.prices ? { prices: legacy.prices } : {}),
+    actor: {
+      id: p.actor.userId,
+      sessionVersion: p.actor.sessionVersion,
+      permissions: p.actor.permissions,
+      instanceScopes: p.actor.instanceScopes,
+      boundary: p.actor.resourceBoundary,
+    },
+  });
 }

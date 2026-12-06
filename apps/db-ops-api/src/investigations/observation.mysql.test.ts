@@ -356,7 +356,7 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
     const tools=new ToolRegistry();tools.register({name:'get_instance_summary',description:'Readonly fixture',parameters:{type:'object',properties:{instance_id:{type:'number'}}},readOnly:true,concurrencySafe:true,exclusive:false,
       execute:async()=>{toolCalls++;return {success:true,qps:null,password:'fake-secret',sql:"SELECT * FROM t WHERE email='private-value'"};}});
     const executor=new InvestigationExecutor({pool:()=>pool,authorization,providerForPurpose:async()=>provider,toolsForActor:()=>tools,
-      budget:{domain:'t05-controlled-fixture',policy:investigationBudgetConfiguration().policy,reserveCostMicros:1000000,prices:{input:100,cachedInput:50,output:200}}});
+      budget:{domain:'t05-controlled-fixture',policy:investigationBudgetConfiguration().policy}});
     return {executor,counts:()=>({providerCalls,toolCalls})};
   }
   const completionCommand=()=>({investigationId:inv.id,requestId:binding.requestId,
@@ -375,7 +375,7 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
       parameters: { type: 'object', properties: {} }, readOnly: true, concurrencySafe: true, exclusive: false,
       execute: async () => ({ success: true, data: { observations: [] } }) });
     const executor = new InvestigationExecutor({ pool: () => pool, authorization, providerForPurpose: async () => provider,
-      toolsForActor: () => tools, budget: { domain: 't05-controlled-fixture', policy: investigationBudgetConfiguration().policy, reserveCostMicros: 1000000 } });
+      toolsForActor: () => tools, budget: { domain: 't05-controlled-fixture', policy: investigationBudgetConfiguration().policy } });
     if (mode !== 'normal') {
       const control = new AbortController(), persist = (executor as any).persistCheckpoint.bind(executor);
       (executor as any).persistCheckpoint = async (...args: any[]) => {
@@ -425,7 +425,7 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
       // Exercise the Run fuse independently of context compaction, including
       // the additional durable error receipt on the recovery path.
       runtimeContext: {contextWindowTokens:32768,summaryMaxTokens:2048},
-      toolsForActor: () => tools, budget: { domain: 't05-controlled-fixture', policy: investigationBudgetConfiguration().policy, reserveCostMicros: 1000000 } });
+      toolsForActor: () => tools, budget: { domain: 't05-controlled-fixture', policy: investigationBudgetConfiguration().policy } });
     if (mode !== 'normal') {
       const control = new AbortController(), persist = (executor as any).persistCheckpoint.bind(executor);
       (executor as any).persistCheckpoint = async (...args: any[]) => {

@@ -91,7 +91,8 @@ export interface LLMUsageRecord {
   input_tokens: number;
   output_tokens: number;
   total_tokens: number;
-  cost_usd: number;
+  /** Historical monetary column retained read-only; new records write NULL. */
+  cost_usd: number | null;
   duration_ms: number;
   status: 'success' | 'error';
   error_message: string | null;
@@ -109,7 +110,8 @@ export interface LLMUsageDailyStats {
   total_input_tokens: number;
   total_output_tokens: number;
   total_tokens: number;
-  total_cost_usd: number;
+  /** Historical monetary column retained read-only; new writes leave it untouched or NULL. */
+  total_cost_usd: number | null;
   failed_requests: number;
   avg_duration_ms: number;
   unique_users: number;
@@ -613,7 +615,7 @@ class LLMDatabaseService {
   }
 
   /**
-   * 记录用量
+   * 记录用量（仅记录 Token 与运行事实；新写入不再折算或写入货币金额，并保留既有历史金额列）
    */
   async recordUsage(record: {
     provider_id: number;
@@ -624,7 +626,6 @@ class LLMDatabaseService {
     instance_id?: number | null;
     input_tokens: number;
     output_tokens: number;
-    cost_usd?: number;
     duration_ms?: number;
     status?: 'success' | 'error';
     error_message?: string | null;
@@ -640,7 +641,6 @@ class LLMDatabaseService {
       connection = await pool.getConnection();
       await connection.beginTransaction();
       const total_tokens = record.input_tokens + record.output_tokens;
-      const cost = record.cost_usd ?? 0;
       const duration = record.duration_ms ?? 0;
       const status = record.status ?? 'success';
       const error = record.error_message ?? null;
@@ -652,18 +652,19 @@ class LLMDatabaseService {
       );
       const { recorded_at: recordedAt, usage_date: today } = clock[0];
       // 在插入明细及建立一致性快照之前锁住本桶，串行化同日/Provider/模型写入。
+      // 新建日桶将历史金额列置 NULL（金额不适用）；既有历史桶保持原值不改写。
       await connection.execute(
-        `INSERT INTO llm_usage_daily_stats (provider_id, provider_name, model, date)
-         VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id`,
+        `INSERT INTO llm_usage_daily_stats (provider_id, provider_name, model, date, total_cost_usd)
+         VALUES (?, ?, ?, ?, NULL) ON DUPLICATE KEY UPDATE id = id`,
         [record.provider_id, record.provider_name, record.model, today],
       );
 
-      // 插入用量记录
+      // 插入用量记录（cost_usd 显式为 NULL，不写 0 伪装零成本）
       await connection.execute(
         `INSERT INTO llm_usage_records
          (provider_id, provider_name, model, user_id, session_id, instance_id,
           input_tokens, output_tokens, total_tokens, cost_usd, duration_ms, status, error_message, purpose, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
         [
           record.provider_id,
           record.provider_name,
@@ -674,7 +675,6 @@ class LLMDatabaseService {
           record.input_tokens,
           record.output_tokens,
           total_tokens,
-          cost,
           duration,
           status,
           error,
@@ -697,10 +697,10 @@ class LLMDatabaseService {
            total_requests = total_requests + 1,
            total_input_tokens = total_input_tokens + ?,
            total_output_tokens = total_output_tokens + ?,
-           total_tokens = total_tokens + ?, total_cost_usd = total_cost_usd + ?,
+           total_tokens = total_tokens + ?,
            failed_requests = failed_requests + ?, unique_users = ?, unique_sessions = ?
          WHERE provider_id = ? AND model = ? AND date = ?`,
-        [duration, record.input_tokens, record.output_tokens, total_tokens, cost,
+        [duration, record.input_tokens, record.output_tokens, total_tokens,
           status === 'error' ? 1 : 0, counts[0].unique_users, counts[0].unique_sessions,
           record.provider_id, record.model, today],
       );
@@ -772,7 +772,7 @@ class LLMDatabaseService {
   }
 
   /**
-   * 获取总用量和成本统计
+   * 获取总用量统计（仅 Token 维度）
    */
   async getUsageSummary(options: {
     start_date?: string;
@@ -781,7 +781,6 @@ class LLMDatabaseService {
     total_requests: number;
     total_input_tokens: number;
     total_output_tokens: number;
-    total_cost_usd: number;
     unique_providers: number;
     unique_models: number;
   }> {
@@ -791,7 +790,6 @@ class LLMDatabaseService {
         total_requests: 0,
         total_input_tokens: 0,
         total_output_tokens: 0,
-        total_cost_usd: 0,
         unique_providers: 0,
         unique_models: 0,
       };
@@ -817,7 +815,6 @@ class LLMDatabaseService {
           COUNT(*) as total_requests,
           COALESCE(SUM(input_tokens), 0) as total_input_tokens,
           COALESCE(SUM(output_tokens), 0) as total_output_tokens,
-          COALESCE(SUM(cost_usd), 0) as total_cost_usd,
           COUNT(DISTINCT provider_id) as unique_providers,
           COUNT(DISTINCT model) as unique_models
          FROM llm_usage_records ${whereClause}`,
@@ -829,7 +826,6 @@ class LLMDatabaseService {
         total_requests: row.total_requests,
         total_input_tokens: row.total_input_tokens,
         total_output_tokens: row.total_output_tokens,
-        total_cost_usd: row.total_cost_usd,
         unique_providers: row.unique_providers,
         unique_models: row.unique_models,
       };
@@ -839,7 +835,6 @@ class LLMDatabaseService {
         total_requests: 0,
         total_input_tokens: 0,
         total_output_tokens: 0,
-        total_cost_usd: 0,
         unique_providers: 0,
         unique_models: 0,
       };
@@ -847,7 +842,7 @@ class LLMDatabaseService {
   }
 
   /**
-   * 获取 Provider 用量排名
+   * 获取 Provider Token 用量排名
    */
   async getProviderUsageRanking(options: {
     start_date?: string;
@@ -858,7 +853,6 @@ class LLMDatabaseService {
     provider_name: string;
     total_requests: number;
     total_tokens: number;
-    total_cost_usd: number;
     percentage: number;
   }>> {
     const pool = this.getPool();
@@ -885,24 +879,22 @@ class LLMDatabaseService {
           provider_id,
           provider_name,
           COUNT(*) as total_requests,
-          SUM(total_tokens) as total_tokens,
-          SUM(cost_usd) as total_cost_usd
+          COALESCE(SUM(total_tokens), 0) as total_tokens
          FROM llm_usage_records ${whereClause}
          GROUP BY provider_id, provider_name
-         ORDER BY total_cost_usd DESC
+         ORDER BY total_tokens DESC
          ${limitClause}`,
         values
       ) as any;
 
-      const total = rows.reduce((sum: number, r: any) => sum + r.total_cost_usd, 0);
+      const total = rows.reduce((sum: number, r: any) => sum + Number(r.total_tokens || 0), 0);
 
       return rows.map((r: any) => ({
         provider_id: r.provider_id,
         provider_name: r.provider_name,
         total_requests: r.total_requests,
-        total_tokens: r.total_tokens,
-        total_cost_usd: r.total_cost_usd,
-        percentage: total > 0 ? (r.total_cost_usd / total) * 100 : 0,
+        total_tokens: Number(r.total_tokens || 0),
+        percentage: total > 0 ? (Number(r.total_tokens || 0) / total) * 100 : 0,
       }));
     } catch (error) {
       console.error('获取 Provider 用量排名失败:', error);
