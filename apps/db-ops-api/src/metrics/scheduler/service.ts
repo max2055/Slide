@@ -46,7 +46,7 @@ const Payload = z.strictObject({ resource: RefSchema, revision: z.number().int()
 const CollectNowPayload = Payload.extend({ request_id: z.string().uuid() });
 export interface CollectorAccess {
   /** Must authorize this exact resource and resolve only its own credential reference. */
-  resolve(ref: Ref): Promise<Pick<PackageExecution, 'resolve' | 'evidence'> & {
+  resolve(ref: Ref, damengInventory?: Resource): Promise<Pick<PackageExecution, 'resolve' | 'evidence'> & {
     credential_ref: string; resource: Resource; assertCurrent?: () => Promise<void>;
   }>;
 }

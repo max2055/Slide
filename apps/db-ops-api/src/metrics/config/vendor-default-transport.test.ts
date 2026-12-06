@@ -48,7 +48,8 @@ it.each([
   native.version.mockReturnValue(sessionVersion);
   const connection = { id: 901, db_type: 'dameng', config: { host: 'dameng.invalid', port: 5236 },
     damengHandshakeAddress: '192.0.2.7', damengServerVersion: '8.1.3.62' } as DatabaseConnection;
-  const transport = trialDatabaseTransport(connection, undefined, connection.damengServerVersion);
+  const transport = trialDatabaseTransport(connection, undefined,
+    { address: '192.0.2.7', version: '8.1.3.62', isConnected: () => true });
   if (transport.method !== 'sql') throw new Error('Expected a SQL transport');
   const query = transport.pool.query({ sql: 'SELECT 1 FROM DUAL', timeout: 1000 });
 

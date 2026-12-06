@@ -16,7 +16,8 @@ const vendorCounters = new WeakMap<DatabaseConnection, VendorCounterState>();
 
 /** Fixed package reads only. Dedicated sessions prevent trial timeouts changing a shared session. */
 export function trialDatabaseTransport(
-  connection: DatabaseConnection, mysqlCounters?: MysqlCounterDiscovery, handshakeVersion?: string,
+  connection: DatabaseConnection, mysqlCounters?: MysqlCounterDiscovery,
+  damengTarget?: { address: string; version: string; isConnected(): boolean },
 ): Transport {
   const execute = (sql: string, timeout: number) => instanceAccessLifecycle.track(connection.id, async () => {
     await instanceAccessLifecycle.assertAvailable(connection.id);
@@ -60,15 +61,16 @@ export function trialDatabaseTransport(
     if (connection.db_type === 'dameng') {
       // Use the authorized literal address for the socket and reject an address
       // or version change before running any SQL based on the prior handshake.
-      if (handshakeVersion && (target.address !== connection.damengHandshakeAddress
-        || connection.damengServerVersion?.trim() !== handshakeVersion)) throw new AdapterError('connection_error');
+      if (damengTarget && (target.address !== damengTarget.address || !damengTarget.isConnected())) {
+        throw new AdapterError('connection_error');
+      }
       const client = await dmdb.getConnection({ user: config.user, password: config.password,
         connectString: `${target.address}:${target.port}`, schema: config.database || undefined,
         connectTimeout: timeout, socketTimeout: timeout, sessionTimeout: Math.ceil(timeout / 1000), loginEncrypt: false });
       const close = instanceAccessLifecycle.ownTemporary(connection.id, () => client.close());
       try {
         await instanceAccessLifecycle.assertAvailable(connection.id);
-        if (handshakeVersion && getDamengServerVersion(client)?.trim() !== handshakeVersion) {
+        if (damengTarget && (!damengTarget.isConnected() || getDamengServerVersion(client)?.trim() !== damengTarget.version)) {
           throw new AdapterError('connection_error');
         }
         await client.execute('SET TRANSACTION READ ONLY');

@@ -43,15 +43,14 @@ it.each([
   vi.spyOn(MysqlMetricStorage.prototype, 'inventory').mockResolvedValue({ attributes: {
     'db.version': { value: 'stale', observed_at: '2026-01-01T00:00:00.000Z', source: 'old-observation' },
   } } as never);
-  const execute = vi.fn()
-    .mockResolvedValueOnce([[{ db_type: 'dameng', db_version: stored }]])
-    .mockResolvedValueOnce([[{ host, port: 5236, username: 'fixture', database_name: null,
-      password_encrypted: encryptData(password) }]]);
+  const execute = vi.fn().mockResolvedValueOnce([[{ db_type: 'dameng', db_version: stored,
+    lifecycle_state: 'available', host, port: 5236, username: 'fixture', database_name: null,
+    password_encrypted: encryptData(password) }]]);
   vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute } as never);
 
   const result = await configurationInventory({ type: 'instance', id: 7 });
   expect(result.attributes['db.version']?.value).toBe(expected);
   if (expected) expect(result.attributes['db.version']?.source).toBe(stored ? 'resource_configuration' : 'connection_handshake');
-  if (stored || disconnected || handshake === '' || missingAddress) expect(execute).toHaveBeenCalledTimes(1);
+  expect(execute).toHaveBeenCalledTimes(1);
   if (password !== 'fixture') expect(authorize).not.toHaveBeenCalled();
 });

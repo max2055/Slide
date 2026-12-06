@@ -8,7 +8,7 @@ import { MysqlNetworkDeviceCollectionStore, toSnmpConfig } from '../../network-d
 import { SnmpClient } from '../../network-devices/snmp-client.js';
 import { authorizeNetworkDeviceTarget } from '../../security/network-device-target-policy.js';
 import { dbConnection } from '../../db-connection.js';
-import { configurationInventory } from './inventory.js';
+import { configurationInventory, getDamengTarget } from './inventory.js';
 import { bindSnmp, AdapterError } from '../packages/adapters.js';
 import type { CollectorAccess } from '../scheduler/service.js';
 import { RefSchema, rule } from '../policy/model.js';
@@ -73,7 +73,7 @@ export function createAssetCollectorAccess(preserveDiscovery = false): Collector
  const mysqlCounters = new MysqlCounterDiscoveryCache();
  const assets = new MysqlResourceRelationStore();
  return {
-  async resolve(ref) {
+  async resolve(ref, damengInventory) {
     ref = RefSchema.parse(ref);
     if (ref.type === 'instance') await instanceAccessLifecycle.assertAvailable(ref.id);
     const pool = dbConnection.getPool(); rule(pool, 'POLICY_STORE_UNAVAILABLE', 503);
@@ -109,7 +109,9 @@ export function createAssetCollectorAccess(preserveDiscovery = false): Collector
       if (preserveDiscovery) await assertAssetCollectionEnabled(pool, ref);
       if (!await assets.exists(ref) || await identity() !== initialIdentity) throw new AdapterError('permission_denied');
     };
-    const resource = await configurationInventory(ref);
+    const resource = damengInventory ?? await configurationInventory(ref);
+    const damengTarget = resource.attributes['db.engine']?.value === 'dameng' ? getDamengTarget(resource) : undefined;
+    if (damengInventory && !damengTarget) throw new AdapterError('connection_error');
     let snmp: SnmpDiscovery | undefined;
     if (ref.type === 'network_device') {
       const store = new MysqlNetworkDeviceCollectionStore();
@@ -137,10 +139,8 @@ export function createAssetCollectorAccess(preserveDiscovery = false): Collector
             || connection.config.user !== instance.username || connection.db_type !== instance.db_type
             || (connection.config.database || undefined) !== (instance.database_name || (instance.db_type === 'postgresql' ? 'postgres' : undefined))
             || connection.config.password !== password) throw new AdapterError('permission_denied');
-          const version = resource.attributes['db.version'];
-          const handshakeVersion = version?.source === 'connection_handshake' && typeof version.value === 'string'
-            ? version.value : undefined;
-          return trialDatabaseTransport(connection, mysqlCounters.get(ref.id, initialIdentity), handshakeVersion);
+          if (damengTarget && !damengTarget.isConnected()) throw new AdapterError('connection_error');
+          return trialDatabaseTransport(connection, mysqlCounters.get(ref.id, initialIdentity), damengTarget);
         }
         if (ref.type === 'server' && method === 'ssh') {
           if (!approvedServer) throw new AdapterError('permission_denied');
