@@ -436,6 +436,18 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
     currentConfig = { ...currentConfig, policy: { ...currentConfig.policy, maxConcurrent: 5 } };
     expect(await (await read('budget')).json()).toMatchObject({ policy: currentConfig.policy, admissionStatus: 'conflict', persistedPolicy: { maxConcurrent: 4 } });
     expect(await snapshot()).toEqual(before);
+
+    // Pre-MAX-741 8-field domain snapshot (with currency & maxCostMicrosPerDay) matches without domain rotation.
+    currentConfig = investigationBudgetConfiguration();
+    const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+    const legacyPolicy = { currency: 'USD', ...currentConfig.policy, maxCostMicrosPerDay: 10_000_000 };
+    await pool.execute('UPDATE investigation_budget_domains SET policy_hash = ?, policy_snapshot = ? WHERE domain_key = ?',
+      [sha(legacyPolicy), JSON.stringify(legacyPolicy), currentConfig.domain]);
+    const legacyBudget = await (await read('budget')).json();
+    expect(Value.Check(InvestigationGovernanceSchemas.InvestigationBudgetResponse, legacyBudget)).toBe(true);
+    expect(legacyBudget).toMatchObject({ policy: currentConfig.policy, persistedPolicy: currentConfig.policy, admissionStatus: 'matching' });
+    expect('currency' in legacyBudget.persistedPolicy).toBe(false);
+    expect('maxCostMicrosPerDay' in legacyBudget.persistedPolicy).toBe(false);
   });
   it('returns durable five-state token facts across legacy currencies and single-request reconciliation, with no read-side writes', async () => {
     // Settle/release first to respect the REAL shared resource concurrency=2.
@@ -447,10 +459,7 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
     // The third active row uses a legacy EUR domain with historical monetary snapshot
     // to prove cross-currency historical domains merge cleanly into Token totals.
     await reserve('reserved', 'fixture-EUR');
-    const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical)
-      : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value as Record<string, unknown>)
-        .filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, canonical(v)])) : value;
-    const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
+    const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
     const legacyEurPolicy = { currency: 'EUR', ...currentConfig.policy, maxCostMicrosPerDay: 10_000_000 };
     await pool.execute('UPDATE investigation_budget_domains SET policy_hash = ?, policy_snapshot = ? WHERE domain_key = ?',
       [sha(legacyEurPolicy), JSON.stringify(legacyEurPolicy), 'fixture-EUR']);
@@ -480,34 +489,54 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
     for (const prompt of Object.values(INVESTIGATION_PROMPTS)) expect(serialized).not.toContain(prompt);
 
     // Single-request reconciliation verifies known Token subtotal (100 in / 40 cached / 20 out => 120),
-    // true zero distinct from missing receipt, pending operationId, and unknown status.
+    // true zero distinct from missing receipt (null), pending operationId, and unknown status.
     const settledCheck = await (await read('usage', `?requestId=${settledOne.requestId}`)).json() as InvestigationUsageResponse;
     expect([...Value.Errors(InvestigationGovernanceSchemas.InvestigationUsageResponse, settledCheck)]).toEqual([]);
     expect(settledCheck.reconciliation).toMatchObject({
-      requestId: settledOne.requestId, status: 'known', receiptCount: 1, knownUsageCount: 1, unknownUsageCount: 0, pendingUsageCount: 0,
-      knownInputTokens: 100, knownCachedInputTokens: 40, knownOutputTokens: 20, settledTokens: 120, chargedTokens: 120, outstandingTokens: 0,
-      pendingOperationId: null,
+      requestId: settledOne.requestId, operationId: 'fixture', state: 'settled', mode: 'manual',
+      reservedTokens: 1000, chargedTokens: 120, usageStatus: 'available',
+      knownUsage: { inputTokens: 100, cachedInputTokens: 40, outputTokens: 20 },
+      providerPending: false, pendingOperationId: null,
     });
     const zeroCheck = await (await read('usage', `?requestId=${settledZero.requestId}`)).json() as InvestigationUsageResponse;
     expect(zeroCheck.reconciliation).toMatchObject({
-      requestId: settledZero.requestId, status: 'known', receiptCount: 1, knownUsageCount: 1, settledTokens: 0, chargedTokens: 0,
+      requestId: settledZero.requestId, state: 'settled', chargedTokens: 0, usageStatus: 'available',
+      knownUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }, providerPending: false,
     });
     const missingId = randomUUID();
     const missingCheck = await (await read('usage', `?requestId=${missingId}`)).json() as InvestigationUsageResponse;
-    expect(missingCheck.reconciliation).toMatchObject({
-      requestId: missingId, status: 'missing', receiptCount: 0, knownUsageCount: 0, settledTokens: 0, chargedTokens: 0,
-    });
+    expect(missingCheck.reconciliation).toBeNull();
     const sentCheck = await (await read('usage', `?requestId=${sentRow.requestId}`)).json() as InvestigationUsageResponse;
     expect(sentCheck.reconciliation).toMatchObject({
-      requestId: sentRow.requestId, status: 'pending', pendingUsageCount: 1, outstandingTokens: 1000, pendingOperationId: 'fixture',
+      requestId: sentRow.requestId, operationId: 'fixture', state: 'sent', chargedTokens: 1000, usageStatus: 'unavailable',
+      knownUsage: null, providerPending: true, pendingOperationId: null,
     });
     const unknownCheck = await (await read('usage', `?requestId=${unknownRow.requestId}`)).json() as InvestigationUsageResponse;
     expect(unknownCheck.reconciliation).toMatchObject({
-      requestId: unknownRow.requestId, status: 'unknown', unknownUsageCount: 1, chargedTokens: 1000, outstandingTokens: 1000,
+      requestId: unknownRow.requestId, state: 'unknown', chargedTokens: 1000, usageStatus: 'unavailable',
+      knownUsage: null, providerPending: false, pendingOperationId: null,
     });
 
     await read('policies'); await read('budget'); await read('usage', '?limit=1&offset=1');
     expect(await snapshot()).toEqual(before);
+
+    // When an agent_runs row records a pending provider operation + partial prior-turn tokens,
+    // single-request reconciliation reports usageStatus='partial' and pendingOperationId.
+    const [sentReqRow] = await rows('SELECT message_id FROM investigation_requests WHERE id = ?', [sentRow.requestId]);
+    await pool.execute(
+      `INSERT INTO agent_runs (id, actor_id, session_id, message_id, idempotency_key, state, result_json, expires_at)
+       VALUES (?, 102, ?, ?, ?, 'running', ?, DATE_ADD(NOW(), INTERVAL 1 HOUR))`,
+      [randomUUID(), sentRow.investigationId, sentReqRow.message_id ?? randomUUID(), `investigation:${sentRow.requestId}`,
+        JSON.stringify({ investigationExecution: { provider: { id: 'op-pending-1', status: 'sent' }, usage: { inputTokens: 100, cachedInputTokens: 40, outputTokens: 20 } } })],
+    );
+    const pendingWithRun = await (await read('usage', `?requestId=${sentRow.requestId}`)).json() as InvestigationUsageResponse;
+    expect(pendingWithRun.reconciliation).toMatchObject({
+      requestId: sentRow.requestId, state: 'sent', usageStatus: 'partial',
+      knownUsage: { inputTokens: 100, cachedInputTokens: 40, outputTokens: 20 },
+      providerPending: true, pendingOperationId: 'op-pending-1',
+    });
+    await pool.execute('DELETE FROM agent_runs WHERE idempotency_key = ?', [`investigation:${sentRow.requestId}`]);
+
     // A new read service instance recovers exclusively from durable facts.
     const actor = await contexts.loadActiveActor(101);
     expect(await new InvestigationGovernanceStore(() => pool, () => currentConfig, contexts).usage(actor)).toEqual(body);

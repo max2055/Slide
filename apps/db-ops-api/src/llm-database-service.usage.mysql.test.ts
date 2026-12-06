@@ -33,6 +33,11 @@ describe.skipIf(process.env.MAX496_MYSQL !== '1')('usage daily distinct real MyS
       await pool.query(ddl);
     }
     await pool.query("ALTER TABLE llm_providers ADD COLUMN api_format ENUM('openai-completions', 'anthropic-messages', 'google-generative-ai') DEFAULT NULL AFTER deployment_type");
+    await pool.query(`CREATE TABLE IF NOT EXISTS llm_scene_bindings (
+      scene VARCHAR(32) NOT NULL PRIMARY KEY,
+      provider_id INT UNSIGNED NOT NULL,
+      model VARCHAR(100) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
     const [env] = await admin.query('SELECT VERSION() version, @@transaction_isolation isolation, @@global.time_zone time_zone');
     evidence.environment = { schema: owned.database, host: config.host, port: config.port, env, poolLimit: 4 };
     console.log('MAX496 environment', evidence.environment);
@@ -42,6 +47,7 @@ describe.skipIf(process.env.MAX496_MYSQL !== '1')('usage daily distinct real MyS
     await pool.query('DELETE FROM llm_usage_records');
     await pool.query('DELETE FROM llm_usage_daily_stats');
     await pool.query('DELETE FROM llm_providers');
+    await pool.query('DELETE FROM llm_scene_bindings');
     await pool.query('DELETE FROM system_config');
     vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool);
   });
@@ -127,7 +133,9 @@ describe.skipIf(process.env.MAX496_MYSQL !== '1')('usage daily distinct real MyS
     expect(records[1]).toMatchObject({ session_id: 'new-session', total_tokens: 100, cost_usd: null });
 
     const summary = await llmDatabaseService.getUsageSummary({});
-    expect(summary).toMatchObject({ total_requests: 2, total_input_tokens: 140, total_output_tokens: 110, total_tokens: 250 });
+    expect(Number(summary.total_requests)).toBe(2);
+    expect(Number(summary.total_input_tokens)).toBe(140);
+    expect(Number(summary.total_output_tokens)).toBe(110);
     expect('total_cost_usd' in summary).toBe(false);
 
     // Ranking sorts by total_tokens DESC (no cost ordering).

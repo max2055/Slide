@@ -13,7 +13,7 @@ import { INVESTIGATION_PROFILES } from './profiles.js';
 import { InvestigationSessionBridge } from './session-bridge.js';
 import { MysqlOperationalEventIngest } from './event-ingest.js';
 import { validateOperationalEvent } from './contracts.js';
-import { legacyTriggerPolicyHash, triggerIdentity, normalizeEvent, type EventInput, type TriggerBinding } from './trigger-policy.js';
+import { legacyTriggerPolicyHash, type EventInput, type TriggerBinding } from './trigger-policy.js';
 import { OutboxService, type TransactionPool } from '../workflows/outbox-service.js';
 
 // Real MySQL, complete formal migrations, no skip and no Provider or producer hook.
@@ -363,17 +363,13 @@ try { const ledger = new MysqlInvestigationBudgetLedger(() => pool, config.quota
     //    reaches threshold after upgrade, accepts a post-upgrade request, and continues linking without conflict.
     const lowBinding = binding({ version: 2 });
     const lowPort = ingest({ version: 2 });
-    const lowEvent = event({ severity: 'error' });
-    const lowNorm = normalizeEvent(lowEvent, lowBinding, 'low-id', '2026-10-12T12:00:00Z');
-    const lowIdentity = triggerIdentity(lowNorm, lowBinding);
+    expect((await lowPort.ingest(event({ severity: 'error' }))).suppressionReason).toBe('BELOW_THRESHOLD');
+    expect((await lowPort.ingest(event({ severity: 'error' }))).suppressionReason).toBe('BELOW_THRESHOLD');
     await pool.execute(
-      `INSERT INTO investigation_trigger_keys (policy_id, policy_version, fingerprint, domain_key, policy_hash,
-        window_started_at, window_event_count, event_count, first_event_id, last_event_id)
-        VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(3), 2, 2, ?, ?)`,
-      [lowBinding.policy.id, lowBinding.policy.version, lowIdentity.fingerprint, lowBinding.policy.domain,
-        legacyTriggerPolicyHash(lowBinding, { reserveCostMicros: 1_000_000 }), randomUUID(), randomUUID()],
+      'UPDATE investigation_trigger_keys SET policy_hash = ? WHERE policy_version = 2',
+      [legacyTriggerPolicyHash(lowBinding, { reserveCostMicros: 1_000_000 })],
     );
-    const admitted = await lowPort.ingest(lowEvent);
+    const admitted = await lowPort.ingest(event({ severity: 'error' }));
     expect(admitted.disposition).toBe('accepted');
     const linkedAfterUpgrade = await lowPort.ingest(event({ severity: 'error' }));
     expect(linkedAfterUpgrade.disposition).toBe('linked');

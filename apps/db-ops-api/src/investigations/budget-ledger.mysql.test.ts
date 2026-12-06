@@ -524,17 +524,7 @@ describe('durable investigation budget, real MySQL and formal migrations', () =>
   }, 120_000);
 
   it('pre-175 legacy domain, historical costs, and in-flight receipts upgrade cleanly without domain rotation', async () => {
-    const canonical = (value: unknown): unknown => {
-      if (Array.isArray(value)) return value.map(canonical);
-      if (value && typeof value === 'object') {
-        return Object.fromEntries(Object.entries(value as Record<string, unknown>)
-          .filter(([, entry]) => entry !== undefined)
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([key, entry]) => [key, canonical(entry)]));
-      }
-      return value;
-    };
-    const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
+    const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
     const prior = await mkdtemp(join(tmpdir(), 'budget-pre175-'));
     const upgradeDatabase = `${database}_pre175`;
@@ -615,7 +605,7 @@ describe('durable investigation budget, real MySQL and formal migrations', () =>
       const inflightSnap = {
         requestId: inflightReq.requestId, operationId: `request:${inflightReq.requestId}`, domain: legacyDomain,
         mode: 'manual', profile: inflightReq.profile, reserveTokens: 1_000, reserveCostMicros: 2_000,
-        prices: { input: 2_000_000, cachedInput: 500_000, output: 8_000_000 },
+        prices: { input: 1_000_000, cachedInput: 500_000, output: 2_000_000 },
       };
       const inflightCmdHash = sha(inflightSnap);
       await upgraded.execute(`INSERT INTO investigation_budget_ledger (id, request_id, operation_id, domain_key, mode,

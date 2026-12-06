@@ -280,10 +280,11 @@ it('renders token-only usage groups and single-request reconciliation without mo
     ],
     nextOffset: null,
     reconciliation: {
-      requestId: '00000000-0000-4000-8000-000000000001', status: 'known', receiptCount: 1,
-      knownUsageCount: 1, unknownUsageCount: 0, pendingUsageCount: 0,
-      knownInputTokens: 100, knownCachedInputTokens: 40, knownOutputTokens: 20,
-      reservedTokens: 1000, outstandingTokens: 0, settledTokens: 120, chargedTokens: 120, pendingOperationId: null,
+      requestId: '00000000-0000-4000-8000-000000000001', operationId: 'request:00000000-0000-4000-8000-000000000001',
+      state: 'settled', mode: 'manual', reservedTokens: 1000, chargedTokens: 120, usageStatus: 'available',
+      knownUsage: { inputTokens: 100, cachedInputTokens: 40, outputTokens: 20 },
+      providerPending: false, pendingOperationId: null,
+      settledAt: '2026-10-25T00:01:00.000Z', createdAt: '2026-10-25T00:00:00.000Z',
     },
   };
   vi.mocked(authFetch).mockResolvedValue(new Response(JSON.stringify(usageFacts)));
