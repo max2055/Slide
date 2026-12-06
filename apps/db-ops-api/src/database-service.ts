@@ -40,6 +40,7 @@ export interface DatabaseConnection {
   oraclePool: oracledb.Pool | null;  // Oracle 连接池
   dmConnection: dmdb.Connection | null;  // 达梦数据库连接
   damengServerVersion?: string;
+  damengHandshakeAddress?: string;
   connected: boolean;
   db_type: string;  // 数据库类型
   collectorDeltaCounters?: Record<string, { value: number; timestamp: number }>;
@@ -387,6 +388,7 @@ class DatabaseService {
           oraclePool: null,
           dmConnection,
           damengServerVersion: getDamengServerVersion(driverConnection),
+          damengHandshakeAddress: target.address,
           connected: true,
           db_type: 'dameng',
         });

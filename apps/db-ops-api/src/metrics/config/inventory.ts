@@ -1,16 +1,19 @@
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
 import type { Resource } from '../../contracts/metrics/index.js';
 import { normalizeServerOs } from '../../server-os-profile.js';
-import { databaseService } from '../../database-service.js';
 import { dbConnection, decryptData } from '../../db-connection.js';
 import { assertCredentialUsable } from '../../credential-rotation.js';
+import { authorizeDatabaseTarget } from '../../security/database-target-policy.js';
 import { MysqlMetricStorage } from '../storage.js';
 import { type Ref, rule } from '../policy/model.js';
 
 async function readConnectedDamengVersion(pool: Pool | PoolConnection, id: number): Promise<string | undefined> {
+  // The connection registry also depends on metric policy. Load it only on the
+  // missing-version path so standalone policy processes can initialize first.
+  const { databaseService } = await import('../../database-service.js');
   const connection = databaseService.getConnection(id);
   const version = connection?.damengServerVersion?.trim();
-  if (connection?.db_type !== 'dameng' || !connection.connected || !version
+  if (connection?.db_type !== 'dameng' || !connection.connected || !connection.damengHandshakeAddress || !version
     || version.length > 64 || !/^\d+(?:\.\d+)+$/.test(version)) return undefined;
 
   // A cached handshake belongs to one target and credential. An asset edit or
@@ -25,10 +28,14 @@ async function readConnectedDamengVersion(pool: Pool | PoolConnection, id: numbe
   try {
     const password = decryptData(target.password_encrypted);
     assertCredentialUsable(password);
-    if (password === config.password && databaseService.getConnection(id) === connection && connection.connected) {
+    if (password !== config.password) return undefined;
+    const authorized = await authorizeDatabaseTarget({ host: config.host, port: config.port, dbType: 'dameng' },
+      { allowManagedLoopback: true, allowManagedPort: true });
+    if (authorized.address === connection.damengHandshakeAddress
+      && databaseService.getConnection(id) === connection && connection.connected) {
       return version;
     }
-  } catch { /* No usable credential means no trusted version. */ }
+  } catch { /* No usable credential or authorized target means no trusted version. */ }
 }
 
 /** Known resource metadata only; this is not proof of remote permissions or lifecycle. */

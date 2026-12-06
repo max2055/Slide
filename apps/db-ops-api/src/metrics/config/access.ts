@@ -137,7 +137,10 @@ export function createAssetCollectorAccess(preserveDiscovery = false): Collector
             || connection.config.user !== instance.username || connection.db_type !== instance.db_type
             || (connection.config.database || undefined) !== (instance.database_name || (instance.db_type === 'postgresql' ? 'postgres' : undefined))
             || connection.config.password !== password) throw new AdapterError('permission_denied');
-          return trialDatabaseTransport(connection, mysqlCounters.get(ref.id, initialIdentity));
+          const version = resource.attributes['db.version'];
+          const handshakeVersion = version?.source === 'connection_handshake' && typeof version.value === 'string'
+            ? version.value : undefined;
+          return trialDatabaseTransport(connection, mysqlCounters.get(ref.id, initialIdentity), handshakeVersion);
         }
         if (ref.type === 'server' && method === 'ssh') {
           if (!approvedServer) throw new AdapterError('permission_denied');
