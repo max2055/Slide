@@ -7,6 +7,10 @@ import { randomBytes } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { startFeedbackFixture } from '../investigations/feedback-test-fixture.js';
+import { createConfigurationRegistry } from '../metrics/config/registry.js';
+import { RegisteredCapabilityCatalog } from '../metrics/templates/catalog.js';
+import { emptyDraftAggregate, templateContentHash } from '../metrics/templates/model.js';
+import { MySqlTemplateRepository } from '../metrics/templates/mysql-repository.js';
 
 const port = Number(process.env.OPERATIONS_TEST_MYSQL_PORT ?? process.env.AGENT_RUN_TEST_MYSQL_PORT ?? 0);
 describe.skipIf(!port)('P10 actual server process registration', () => {
@@ -33,15 +37,98 @@ describe.skipIf(!port)('P10 actual server process registration', () => {
       while (!output.includes('服务器已启动') && Date.now() < deadline && child.exitCode === null) await new Promise(resolve => setTimeout(resolve, 50));
       expect(output, 'actual server must finish API-only initialization').toContain('WORKER_LEASE_UNAVAILABLE');
       const headers = { Authorization: `Bearer ${fixture.tokens.owner}` };
+      const read = (path: string) => fetch(`http://127.0.0.1:${httpPort}${path}`, { headers });
+      const libraryPath = '/api/metrics/templates/library';
+      const readLibrary = () => read(libraryPath);
+      const empty = await readLibrary();
+      expect(empty.status).toBe(200);
+      expect(await empty.json()).toEqual({ templates: [], can_manage: false });
+
+      const repository = new MySqlTemplateRepository(fixture.pool);
+      const now = '2026-11-01T00:00:00.000Z';
+      const candidates = new RegisteredCapabilityCatalog(createConfigurationRegistry()).candidates();
+      const candidate = candidates.find(candidate => candidate.resource_type === 'server')!;
+      const create = async (id: string, name: string, actor: number | null, metrics: typeof candidates) => {
+        const input = metrics.map((metric, index) => ({
+          template_id: id, item_id: `item-${String(index).padStart(3, '0')}`, display_name: metric.display_name_default,
+          canonical_metric: metric.metric, unit: metric.unit, dimensions: {},
+          collector_ref: { package_release: metric.package_release, implementation_id: metric.implementation_id },
+          params_default: {}, source_chain: { actor_id: actor, request_id: 'server-composition', base: null,
+            created_at: now, published_at: now, retired_at: null, migration_ref: null },
+        }));
+        const aggregate = { ...emptyDraftAggregate(id),
+          items: input.map(item => ({ item_id: item.item_id, version: 1 })) };
+        const items = await repository.create({
+          template_id: id, name, status: 'draft', current_published_version: null,
+          revision: 0, created_by: actor, created_at: now, updated_at: now,
+        }, { template_id: id, revision: 0, aggregate, published_version: null, updated_by: actor, updated_at: now }, input);
+        return { items, aggregate };
+      };
+      const builtin = await create('builtin-library', '内置测试模板', null, [candidate]);
+      const packageComposition = [{ release: candidate.package_release, items: ['item-000'] }];
+      const aggregate = { ...builtin.aggregate, package_composition: packageComposition };
+      await repository.publish({
+        templateId: 'builtin-library', expectedTemplateRevision: 0, expectedDraftRevision: 0,
+        contentHash: templateContentHash(aggregate), aggregate, items: builtin.items, packageComposition,
+        sourceChain: builtin.items[0].source_chain, publishedAt: now, draftUpdatedAt: now, actorId: null,
+      });
+      const distinctMetrics = [...new Map(candidates.map(metric => [metric.metric.id, metric])).values()];
+      // MAX-740: one draft exceeds the production pool's 10 connections + 100 waiters.
+      const draftMetrics = [
+        ...distinctMetrics.filter(metric => metric.resource_type === 'instance').slice(0, 96),
+        ...distinctMetrics.filter(metric => metric.resource_type === 'server').slice(0, 16),
+      ];
+      expect(draftMetrics).toHaveLength(112);
+      const custom = await create('custom-library', '自定义测试模板', 101, draftMetrics);
+      await repository.putItemVersion({ ...custom.items[0], display_name: '未纳入草稿的新版本' });
+      const populated = await readLibrary();
+      expect(populated.status, await populated.clone().text()).toBe(200);
+      const library = await populated.json();
+      expect(library).toMatchObject({ can_manage: false, templates: [
+        { template: { template_id: 'builtin-library', current_published_version: 1 }, builtin: true,
+          item_count: 1, trigger_count: 0, discovery_count: 0, resource_types: ['server'] },
+        { template: { template_id: 'custom-library', current_published_version: null }, builtin: false,
+          item_count: 112, trigger_count: 0, discovery_count: 0, resource_types: ['instance', 'server'] },
+      ] });
+      const editor = await read('/api/metrics/templates/custom-library/editor');
+      expect(editor.status).toBe(200);
+      const editorBody = await editor.json() as { items: Array<{ item_id: string; version: number }> };
+      expect(editorBody.items.map(({ item_id, version }) => ({ item_id, version }))).toEqual(custom.aggregate.items);
+      const resourceCatalog = await read('/api/metrics/templates?resource_type=server');
+      expect(resourceCatalog.status).toBe(200);
+      expect(await resourceCatalog.json()).toMatchObject({ templates: [
+        { template_id: 'builtin-library', current_published_version: 1, resource_types: ['server'],
+          versions: [{ version: 1 }] },
+      ] });
+      await fixture.rows('RENAME TABLE metric_template_item_versions TO offline_template_item_versions');
+      try {
+        const unavailable = await readLibrary();
+        expect(unavailable.status).toBe(503);
+        expect(await unavailable.json()).toEqual({ error: 'INTERNAL_ERROR' });
+      } finally {
+        await fixture.rows('RENAME TABLE offline_template_item_versions TO metric_template_item_versions');
+      }
+      const recovered = await readLibrary();
+      expect(recovered.status).toBe(200);
+      expect(await recovered.json()).toEqual(library);
+      const createTemplate = () => fetch(`http://127.0.0.1:${httpPort}/api/metrics/templates`, {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '授权创建的模板', operation_key: 'composition-create-template' }),
+      });
+      expect((await createTemplate()).status).toBe(403);
+      await fixture.rows("INSERT INTO role_permissions(role_id,permission_id) SELECT 101,id FROM permissions WHERE code='metric:manage'");
+      expect(await (await readLibrary()).json()).toMatchObject({ can_manage: true });
+      expect((await createTemplate()).status).toBe(200);
+      await fixture.rows("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=101 AND p.code='metric:manage'");
+
       // MAX-245 publication regression: exercise the production registrations,
       // including MAX-241's resource read route, with live grants and real schema.
       const metricPaths = [
-        '/api/metrics/templates/library',
+        libraryPath,
         '/api/metrics/templates/capabilities',
         '/api/metrics/discovery/instance/101',
         '/api/metrics/template-bindings/instance/101/effective-triggers',
       ];
-      const read = (path: string) => fetch(`http://127.0.0.1:${httpPort}${path}`, { headers });
       for (const path of metricPaths) {
         const result = await read(path);
         expect(result.status, `${path}: ${await result.text()}`).toBe(200);
