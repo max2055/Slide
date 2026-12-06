@@ -8,7 +8,13 @@ import { dbConnection, encryptData, decryptData, needsEncryptionMigration } from
 import { assertCredentialUsable, CredentialRotationRequiredError } from './credential-rotation.js';
 import { assertCreatableDatabaseType } from './adapters/capability-matrix.js';
 import { authorizeDatabaseTarget } from './security/database-target-policy.js';
-import { ensureOracleClientReady, formatOracleConnectionError, initializeOracleClient, isOracleClientError } from './oracle-client.js';
+import {
+  ensureOracleClientReady,
+  formatOracleConnectionError,
+  initializeOracleClient,
+  isOracleClientError,
+  supportsOracleCallTimeout,
+} from './oracle-client.js';
 import { withTimeout } from './promise-timeout.js';
 
 initializeOracleClient();
@@ -108,11 +114,28 @@ function isMissingUsernameError(error: unknown): boolean {
   return codes.includes('ORA-24415') || /missing\s+or\s+null\s+username/i.test(message);
 }
 
+const DATABASE_EXPLICIT_NON_AUTH_ERROR_PATTERN =
+  /\b(?:NJS-5\d{2}|ORA-(?:01045|0311[34]|03135|12\d{3})|DPI-10(?:10|80)|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE)\b/i;
+
+const DATABASE_EXPLICIT_AUTH_MESSAGE_PATTERN =
+  /access\s+denied\s+for\s+user[\s\S]*using\s+password|password\s+authentication\s+failed|authentication\s+failed|invalid\s+(?:credentials|username\/password|user(?:name)?\s*\/\s*password)|(?:ora-(?:01017|28000|28001)|28p0[12]|er_access_denied(?:_no_password)?_error|er_account_has_been_locked|er_user_access_denied_for_user_account_blocked_by_password_lock)|用户名或密码错误|认证失败|登录失败/i;
+
+const DATABASE_NUMERIC_AUTH_MESSAGE_PATTERN =
+  /(?:^|[\[(]|(?:sqlstate|errno|error|err|code)\s*[:=#]?\s*)(?:2800[01]|3118|3955|1698|1045)(?=$|[\]):,\s])/i;
+
 function isDatabaseAuthenticationError(error: unknown): boolean {
   const { codes, message } = getConnectionErrorText(error);
   if (codes.some((code) => DATABASE_AUTH_ERROR_CODES.has(code))) return true;
-  return /access\s+denied\s+for\s+user[\s\S]*using\s+password|password\s+authentication\s+failed|authentication\s+failed|invalid\s+(?:credentials|username\/password|user(?:name)?\s*\/\s*password)|(?:ora-(?:01017|28000|28001)|28p0[12]|er_access_denied(?:_no_password)?_error|er_account_has_been_locked|er_user_access_denied_for_user_account_blocked_by_password_lock|(?<!port\s)\b(?:3118|3955|1698|1045)\b)|用户名或密码错误|认证失败|登录失败/i.test(message)
-    || /(?:^|[^\d])-2501(?:\D|$)/i.test(message);
+  if (DATABASE_EXPLICIT_AUTH_MESSAGE_PATTERN.test(message) || /(?:^|[^\d])-2501(?:\D|$)/i.test(message)) {
+    return true;
+  }
+  if (
+    codes.some((code) => DATABASE_EXPLICIT_NON_AUTH_ERROR_PATTERN.test(code))
+    || DATABASE_EXPLICIT_NON_AUTH_ERROR_PATTERN.test(message)
+  ) {
+    return false;
+  }
+  return DATABASE_NUMERIC_AUTH_MESSAGE_PATTERN.test(message);
 }
 
 function isBlankStoredCredential(value: unknown): boolean {
@@ -859,8 +882,31 @@ class InstanceDatabaseService {
 
         const connection = await testPool.getConnection();
         own(() => connection.close());
-        connection.callTimeout = 5_000;
-        await connection.execute('SELECT 1 FROM DUAL');
+        if (supportsOracleCallTimeout(oracledb)) {
+          connection.callTimeout = 5_000;
+          await connection.execute('SELECT 1 FROM DUAL');
+        } else {
+          // Pre-18.1 Oracle Thick clients (e.g. 12.2) cannot assign callTimeout
+          // without throwing DPI-1050; bound the probe externally and break OCI
+          // execution on timeout so cleanup still closes the session and pool.
+          try {
+            await withTimeout(
+              connection.execute('SELECT 1 FROM DUAL'),
+              5_000,
+              'Oracle connection probe timed out',
+            );
+          } catch (error) {
+            if (error instanceof Error && error.message === 'Oracle connection probe timed out') {
+              const interruptible = connection as { breakExecution?: () => Promise<void>; break?: () => Promise<void> };
+              const breakFn = interruptible.breakExecution ?? interruptible.break;
+              const breakCall = breakFn?.call(connection);
+              if (breakCall) {
+                await withTimeout(breakCall, 2_000, 'Oracle breakExecution timed out').catch(() => undefined);
+              }
+            }
+            throw error;
+          }
+        }
 
         return { success: true, message: `连接成功：${config.host}:${config.port}` };
       }

@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   formatOracleConnectionError,
   isOracleClientError,
+  ORACLE_CALL_TIMEOUT_MIN_CLIENT_VERSION,
+  supportsOracleCallTimeout,
 } from './oracle-client.js';
 
 async function loadOracleClientWithMockDriver(initialThin = true) {
@@ -39,8 +41,8 @@ describe('Oracle client compatibility diagnostics', () => {
     'DPI-1047: Cannot locate a 64-bit Oracle Client library: mach-o file, but is an incompatible architecture',
     'DPI-1072: the Oracle Client library version is unsupported',
     'NJS-045: cannot load a node-oracledb Thick mode binary for Node.js',
-    'NJS-077: Oracle Client library cannot be loaded because a Thin mode connection has already been created',
-    'NJS-125: invalid value for libDir',
+    'NJS-067: a pre-built node-oracledb Thick mode binary was not found for darwin-arm64',
+    'NJS-118: node-oracledb Thick mode cannot be enabled because a Thin mode connection has already been created',
   ])('classifies Instant Client load failure (%s) as ORACLE_THICK_MODE_UNAVAILABLE without double prefixing', (rawMessage) => {
     const wrapped = new Error(`ORACLE_THICK_MODE_UNAVAILABLE: ${rawMessage}`);
     expect(isOracleClientError(new Error(rawMessage))).toBe(true);
@@ -62,11 +64,23 @@ describe('Oracle client compatibility diagnostics', () => {
       'ORA-12170: TNS:Connect timeout occurred',
       'ORA-01017: invalid username/password; logon denied',
       'ORA-01045: user MONQUERY lacks CREATE SESSION privilege; logon denied',
+      'NJS-125: "connectString" cannot be empty or undefined. Bequeath connections are not supported in Thin mode',
       'NJS-503: connection to host 192.0.2.10 port 1522 could not be established',
     ]) {
       expect(isOracleClientError(new Error(raw))).toBe(false);
       expect(formatOracleConnectionError(new Error(raw))).toBe(raw);
     }
+  });
+
+  it('gates connection.callTimeout support on Thin mode or Oracle Client 18.1+ (MAX-737 review)', () => {
+    expect(ORACLE_CALL_TIMEOUT_MIN_CLIENT_VERSION).toBe(1801000000);
+    expect(supportsOracleCallTimeout({ thin: true, oracleClientVersion: 0 })).toBe(true);
+    expect(supportsOracleCallTimeout({ thin: false, oracleClientVersion: 1801000000 })).toBe(true);
+    expect(supportsOracleCallTimeout({ thin: false, oracleClientVersion: 1916000000 })).toBe(true);
+    expect(supportsOracleCallTimeout({ thin: false, oracleClientVersion: 1202000100 })).toBe(false);
+    expect(supportsOracleCallTimeout({ thin: false, oracleClientVersion: 1800000000 })).toBe(false);
+    expect(supportsOracleCallTimeout({ thin: false, oracleClientVersion: 0 })).toBe(false);
+    expect(supportsOracleCallTimeout({ thin: false, oracleClientVersion: undefined as unknown as number })).toBe(false);
   });
 
   it('does not latch Thin mode before dotenv/runtime config loads Thick mode settings (MAX-737)', async () => {

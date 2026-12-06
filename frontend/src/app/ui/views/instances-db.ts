@@ -77,19 +77,34 @@ export function normalizeDatabaseTargetPolicyMessage(message: unknown): string |
   return null;
 }
 
+const ORACLE_CLIENT_DIAGNOSTIC_PATTERN =
+  /\bORACLE_(?:LEGACY_SERVER_REQUIRES_THICK_MODE|THICK_MODE_UNAVAILABLE|DRIVER_MODE_INVALID)\b/i;
+
+const EXPLICIT_NON_AUTH_CONNECTION_ERROR_PATTERN =
+  /\b(?:NJS-5\d{2}|ORA-(?:01045|0311[34]|03135|12\d{3})|DPI-10(?:10|80)|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE)\b/i;
+
+const EXPLICIT_AUTH_ERROR_PATTERN =
+  /(?:ora-(?:01017|24415|28000|28001)|missing\s+or\s+null\s+username|access denied for user[\s\S]*using password|password authentication failed|authentication failed|invalid (?:credentials|username\/?password)|\b(?:er_access_denied(?:_no_password)?_error|er_account_has_been_locked|er_user_access_denied_for_user_account_blocked_by_password_lock|28p0[12])\b|(?:^|[^\d])-2501(?:\D|$)|用户名或密码错误|认证失败|登录失败)/i;
+
+const NUMERIC_AUTH_CODE_PATTERN =
+  /(?:^|连接失败[：:]\s*|[\[(]|(?:sqlstate|errno|error|err|code)\s*[:=#]?\s*)(?:2800[01]|3118|3955|1698|1045)(?=$|[\]):,\s])/i;
+
 /** Hide driver-specific authentication wording behind one actionable message. */
 export function normalizeConnectionTestMessage(message: unknown): string {
   const text = String(message ?? "").trim();
   if (!text) return "未知错误";
   const policyMessage = normalizeDatabaseTargetPolicyMessage(text);
   if (policyMessage) return policyMessage;
-  if (/\bORACLE_(?:LEGACY_SERVER_REQUIRES_THICK_MODE|THICK_MODE_UNAVAILABLE|DRIVER_MODE_INVALID)\b/i.test(text)) {
+  if (ORACLE_CLIENT_DIAGNOSTIC_PATTERN.test(text)) {
     return text;
   }
   if (/请输入用户名/i.test(text)) {
     return "请输入用户名";
   }
-  if (/(?:ora-(?:01017|24415|28000|28001)|missing\s+or\s+null\s+username|access denied for user[\s\S]*using password|password authentication failed|authentication failed|invalid (?:credentials|username\/?password)|\b(?:er_access_denied(?:_no_password)?_error|er_account_has_been_locked|er_user_access_denied_for_user_account_blocked_by_password_lock|28p0[12]|2800[01]|(?<!port\s)(?:3118|3955|1698|1045))\b|(?:^|[^\d])-2501(?:\D|$)|用户名或密码错误|认证失败|登录失败)/i.test(text)) {
+  if (EXPLICIT_AUTH_ERROR_PATTERN.test(text)) {
+    return "用户名或密码错误";
+  }
+  if (!EXPLICIT_NON_AUTH_CONNECTION_ERROR_PATTERN.test(text) && NUMERIC_AUTH_CODE_PATTERN.test(text)) {
     return "用户名或密码错误";
   }
   if (/请输入密码/i.test(text)) return "请输入密码";

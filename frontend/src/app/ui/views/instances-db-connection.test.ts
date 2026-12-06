@@ -126,18 +126,43 @@ describe('database instance edit connection validation', () => {
       .toBe('连接失败：ORA-01045: user MONQUERY lacks CREATE SESSION privilege; logon denied');
   });
 
-  it('preserves Oracle driver mode, client load, and target connection errors without relabeling them as auth errors (MAX-737)', () => {
+  it('preserves Oracle driver mode, client load, and multiline port-refused network errors without relabeling them as auth errors (MAX-737)', async () => {
     const thinMode = '连接失败：ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE: Oracle 11g requires Thick mode.';
     const clientLoad = '连接失败：ORACLE_THICK_MODE_UNAVAILABLE: Oracle Instant Client is not available. Details: DPI-1047: /opt/oracle/build-1045/libclntsh.so';
     const invalidMode = '连接失败：ORACLE_DRIVER_MODE_INVALID: Unsupported NODE_ORACLEDB_DRIVER_MODE="thik".';
-    const targetRefused = '连接失败：NJS-503: connection to host 203.0.113.15 port 1045 could not be established';
+    const multilinePort1045 = '连接失败：NJS-503: connection to host 203.0.113.15 port 1045 could not be established. (CONNECTION_ID=abc123==)\nconnect ECONNREFUSED 203.0.113.15:1045';
+    const port28000 = '连接失败：connect ECONNREFUSED 203.0.113.15:28000';
     const targetService = '连接失败：ORA-12514: TNS:listener does not currently know of service requested';
 
     expect(normalizeConnectionTestMessage(thinMode)).toBe(thinMode);
     expect(normalizeConnectionTestMessage(clientLoad)).toBe(clientLoad);
     expect(normalizeConnectionTestMessage(invalidMode)).toBe(invalidMode);
-    expect(normalizeConnectionTestMessage(targetRefused)).toBe(targetRefused);
+    expect(normalizeConnectionTestMessage(multilinePort1045)).toBe(multilinePort1045);
+    expect(normalizeConnectionTestMessage(port28000)).toBe(port28000);
     expect(normalizeConnectionTestMessage(targetService)).toBe(targetService);
+    expect(normalizeConnectionTestMessage('连接失败：ERROR 1045 (28000): Access denied')).toBe('用户名或密码错误');
+    expect(normalizeConnectionTestMessage('连接失败：1045')).toBe('用户名或密码错误');
+
+    // Both add/edit and registered-list connection test entries preserve full multiline network errors
+    // while continuing to map ORA-01017 to credential failure.
+    const page = document.createElement('instances-page') as any;
+    page.formData = form({ port: 1045 });
+    authFetch.mockResolvedValueOnce(response({ success: false, message: multilinePort1045 }));
+    await page._handleTestConnection();
+    expect(page.testStatus).toBe('error');
+    expect(page.testMessage).toBe(multilinePort1045);
+
+    page.testingInstance = { ...existingInstance, port: 1045 };
+    page.testPassword = 'secret';
+    authFetch.mockResolvedValueOnce(response({ success: false, message: multilinePort1045 }));
+    await page._handleListTestConnection();
+    expect(page.listTestStatus).toBe('error');
+    expect(page.listTestMessage).toBe(multilinePort1045);
+
+    authFetch.mockResolvedValueOnce(response({ success: false, message: '连接失败：ORA-01017: invalid username/password; logon denied' }));
+    await page._handleListTestConnection();
+    expect(page.listTestStatus).toBe('error');
+    expect(page.listTestMessage).toBe('用户名或密码错误');
   });
 
   it('does not send an edited instance test request when the password is empty', async () => {

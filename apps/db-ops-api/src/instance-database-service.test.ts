@@ -3,6 +3,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   createPool: vi.fn(),
   oracleCreatePool: vi.fn(),
+  oracleDriver: {
+    thin: true,
+    oracleClientVersion: 0,
+    oracleClientVersionString: '',
+    initOracleClient: vi.fn(),
+  },
   ensureOracleClientReady: vi.fn(),
   getPool: vi.fn(() => null),
   encryptData: vi.fn((value: string) => `encrypted:${value}`),
@@ -16,13 +22,9 @@ vi.mock('mysql2/promise', () => ({
 }));
 
 vi.mock('oracledb', () => ({
-  default: {
-    thin: true,
-    oracleClientVersion: 0,
-    oracleClientVersionString: '',
-    initOracleClient: vi.fn(),
+  default: Object.assign(mocks.oracleDriver, {
     createPool: mocks.oracleCreatePool,
-  },
+  }),
 }));
 
 vi.mock('./oracle-client.js', async (importOriginal) => {
@@ -288,10 +290,20 @@ describe('Oracle 11g connection test classification and lifecycle (MAX-737)', ()
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.useRealTimers();
+    mocks.oracleDriver.thin = false;
+    mocks.oracleDriver.oracleClientVersion = 1916000000;
+    mocks.oracleDriver.oracleClientVersionString = '19.16.0.0.0';
     mocks.ensureOracleClientReady.mockImplementation(() => undefined);
   });
 
-  it('succeeds against Oracle when Thick mode is ready and closes connection before pool', async () => {
+  it.each([
+    { label: 'Thin mode', thin: true, clientVersion: 0 },
+    { label: 'Thick 18.1 exact boundary', thin: false, clientVersion: 1801000000 },
+    { label: 'Thick 19.16', thin: false, clientVersion: 1916000000 },
+  ])('sets callTimeout=5000 when supported ($label) and closes connection before pool', async ({ thin, clientVersion }) => {
+    mocks.oracleDriver.thin = thin;
+    mocks.oracleDriver.oracleClientVersion = clientVersion;
     const events: string[] = [];
     const connection = {
       callTimeout: 0,
@@ -319,6 +331,63 @@ describe('Oracle 11g connection test classification and lifecycle (MAX-737)', ()
     }));
     expect(connection.callTimeout).toBe(5_000);
     expect(events).toEqual(['execute:SELECT 1 FROM DUAL', 'close:connection', 'close:pool']);
+  });
+
+  it('does not write callTimeout on pre-18.1 Thick clients (e.g. 12.2) and keeps probe and cleanup intact (MAX-737 review)', async () => {
+    mocks.oracleDriver.thin = false;
+    mocks.oracleDriver.oracleClientVersion = 1202000100;
+    const events: string[] = [];
+    const callTimeoutSetter = vi.fn(() => {
+      throw new Error('DPI-1050: Oracle Client library is at version 12.2 but version 18.1 or higher is needed');
+    });
+    const connection: Record<string, unknown> = {
+      execute: vi.fn(async (sql: string) => {
+        events.push(`execute:${sql}`);
+        return { rows: [[1]] };
+      }),
+      close: vi.fn(async () => { events.push('close:connection'); }),
+    };
+    Object.defineProperty(connection, 'callTimeout', {
+      configurable: true,
+      get: () => 0,
+      set: callTimeoutSetter,
+    });
+    const pool = {
+      getConnection: vi.fn(async () => connection),
+      close: vi.fn(async () => { events.push('close:pool'); }),
+    };
+    mocks.oracleCreatePool.mockResolvedValue(pool);
+
+    const result = await instanceDatabaseService.testConnection(oracleConfig);
+
+    expect(result).toEqual({ success: true, message: '连接成功：203.0.113.15:1522' });
+    expect(callTimeoutSetter).not.toHaveBeenCalled();
+    expect(events).toEqual(['execute:SELECT 1 FROM DUAL', 'close:connection', 'close:pool']);
+  });
+
+  it('bounds probe wait and recycles resources on pre-18.1 Thick client timeout (MAX-737 review)', async () => {
+    vi.useFakeTimers();
+    mocks.oracleDriver.thin = false;
+    mocks.oracleDriver.oracleClientVersion = 1202000100;
+    const events: string[] = [];
+    const connection = {
+      execute: vi.fn(() => new Promise(() => undefined)),
+      breakExecution: vi.fn(async () => { events.push('breakExecution'); }),
+      close: vi.fn(async () => { events.push('close:connection'); }),
+    };
+    const pool = {
+      getConnection: vi.fn(async () => connection),
+      close: vi.fn(async () => { events.push('close:pool'); }),
+    };
+    mocks.oracleCreatePool.mockResolvedValue(pool);
+
+    const pending = instanceDatabaseService.testConnection(oracleConfig);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const result = await pending;
+    vi.useRealTimers();
+
+    expect(result).toEqual({ success: false, message: '连接失败：Oracle connection probe timed out' });
+    expect(events).toEqual(['breakExecution', 'close:connection', 'close:pool']);
   });
 
   it('reports ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE when driver mode is Thin against Oracle 11g', async () => {
@@ -376,7 +445,9 @@ describe('Oracle 11g connection test classification and lifecycle (MAX-737)', ()
     { label: 'unknown service', error: Object.assign(new Error('ORA-12514: TNS:listener does not currently know of service requested'), { errorNum: 12514 }) },
     { label: 'host unreachable', error: Object.assign(new Error('ORA-12543: TNS:destination host unreachable'), { errorNum: 12543 }) },
     { label: 'connect timeout', error: Object.assign(new Error('ORA-12170: TNS:Connect timeout occurred'), { errorNum: 12170 }) },
-    { label: 'port 1045 refused', error: new Error('NJS-503: connection to host 203.0.113.15 port 1045 could not be established') },
+    { label: 'port 1045 refused (real multiline NJS-503)', error: Object.assign(new Error('NJS-503: connection to host 203.0.113.15 port 1045 could not be established. (CONNECTION_ID=abc123==)\nconnect ECONNREFUSED 203.0.113.15:1045'), { code: 'NJS-503' }) },
+    { label: 'port 3118 refused (ECONNREFUSED)', error: Object.assign(new Error('connect ECONNREFUSED 203.0.113.15:3118'), { code: 'ECONNREFUSED' }) },
+    { label: 'port 28000 refused (ECONNREFUSED)', error: Object.assign(new Error('connect ECONNREFUSED 203.0.113.15:28000'), { code: 'ECONNREFUSED' }) },
     { label: 'missing CREATE SESSION privilege', error: Object.assign(new Error('ORA-01045: user MONQUERY lacks CREATE SESSION privilege; logon denied'), { errorNum: 1045 }) },
   ])('keeps Oracle target/privilege failure ($label) distinct from driver mode, client load, and invalid credentials', async ({ error }) => {
     const closePool = vi.fn(async () => undefined);
@@ -392,6 +463,44 @@ describe('Oracle 11g connection test classification and lifecycle (MAX-737)', ()
     expect(result.message).not.toContain('ORACLE_THICK_MODE_UNAVAILABLE');
     expect(result.message).not.toContain('用户名或密码错误');
     expect(closePool).toHaveBeenCalledWith(0);
+  });
+
+  it('preserves full multiline NJS-503 port 1045 network failure on testRegisteredConnection while keeping ORA-01017 as auth failure (MAX-737 review)', async () => {
+    const metadataPool = {
+      execute: vi.fn().mockResolvedValue([[{
+        id: 737,
+        db_type: 'oracle',
+        host: '203.0.113.15',
+        port: 1045,
+        username: 'monquery',
+        database_name: 'orcl',
+        lifecycle_state: 'available',
+      }], undefined]),
+    };
+    mocks.getPool.mockReturnValue(metadataPool);
+    const njs503 = Object.assign(
+      new Error('NJS-503: connection to host 203.0.113.15 port 1045 could not be established. (CONNECTION_ID=xyz==)\nconnect ECONNREFUSED 203.0.113.15:1045'),
+      { code: 'NJS-503' },
+    );
+    const closeNetworkPool = vi.fn(async () => undefined);
+    mocks.oracleCreatePool.mockResolvedValueOnce({
+      getConnection: vi.fn().mockRejectedValue(njs503),
+      close: closeNetworkPool,
+    });
+
+    const networkResult = await instanceDatabaseService.testRegisteredConnection(737, 'secret');
+    expect(networkResult).toEqual({ success: false, message: `连接失败：${njs503.message}` });
+    expect(closeNetworkPool).toHaveBeenCalledWith(0);
+
+    const closeAuthPool = vi.fn(async () => undefined);
+    mocks.oracleCreatePool.mockResolvedValueOnce({
+      getConnection: vi.fn().mockRejectedValue(Object.assign(new Error('ORA-01017: invalid username/password; logon denied'), { errorNum: 1017 })),
+      close: closeAuthPool,
+    });
+
+    const authResult = await instanceDatabaseService.testRegisteredConnection(737, 'wrong');
+    expect(authResult).toEqual({ success: false, message: '连接失败：用户名或密码错误' });
+    expect(closeAuthPool).toHaveBeenCalledWith(0);
   });
 
   it.each([
