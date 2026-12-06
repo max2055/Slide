@@ -991,11 +991,36 @@ class InstanceDatabaseService {
                   )
                 : Promise.resolve();
 
+              // Always detach synchronous finally teardown on probe timeout and start
+              // the single ordered cleanup chain (wait probeFinished -> connection.close()
+              // -> testPool.close(0)) under tracking so the HTTP response stays bounded
+              // within the 7s budget (5s probe + 2s teardown grace) even when execute(),
+              // connection.close(), or testPool.close(0) stalls.
+              const cleanupIndex = cleanups.indexOf(closeOracle);
+              if (cleanupIndex >= 0) cleanups.splice(cleanupIndex, 1);
+
+              const runOrderedCleanup = async () => {
+                try {
+                  await closeOracle();
+                } catch {
+                  // Best-effort deferred teardown; ownTemporary retains failed handles
+                  // for removal retry while avoiding unhandledRejection.
+                }
+              };
+              const trackedCleanup = instanceId === undefined
+                ? runOrderedCleanup()
+                : instanceAccessLifecycle.track(instanceId, runOrderedCleanup);
+              this.trackDeferredCleanup(trackedCleanup);
+
               let graceTimer: ReturnType<typeof setTimeout> | undefined;
               try {
                 await Promise.race([
-                  probeFinished,
-                  breakFinished.then(() => (breakFailed ? undefined : new Promise<void>(() => undefined))),
+                  trackedCleanup,
+                  breakFinished.then(() => (
+                    breakFailed && !probeSettled
+                      ? undefined
+                      : new Promise<void>(() => undefined)
+                  )),
                   new Promise<void>((resolve) => {
                     graceTimer = setTimeout(resolve, 2_000);
                     graceTimer.unref?.();
@@ -1003,23 +1028,6 @@ class InstanceDatabaseService {
                 ]);
               } finally {
                 if (graceTimer) clearTimeout(graceTimer);
-              }
-
-              if (!probeSettled) {
-                const cleanupIndex = cleanups.indexOf(closeOracle);
-                if (cleanupIndex >= 0) cleanups.splice(cleanupIndex, 1);
-
-                const runDeferredCleanup = async () => {
-                  try {
-                    await closeOracle();
-                  } catch {
-                    // Best-effort deferred teardown; never emit unhandledRejection.
-                  }
-                };
-                const deferredCleanup = instanceId === undefined
-                  ? runDeferredCleanup()
-                  : instanceAccessLifecycle.track(instanceId, runDeferredCleanup);
-                this.trackDeferredCleanup(deferredCleanup);
               }
             }
             throw error;

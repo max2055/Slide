@@ -619,6 +619,138 @@ describe('Oracle 11g connection test classification and lifecycle (MAX-737)', ()
     }
   });
 
+  it.each([
+    { entry: 'testConnection', useRegistered: false, slowTarget: 'connection' as const, instanceId: undefined },
+    { entry: 'testConnection', useRegistered: false, slowTarget: 'pool' as const, instanceId: undefined },
+    { entry: 'testRegisteredConnection', useRegistered: true, slowTarget: 'connection' as const, instanceId: 742 },
+    { entry: 'testRegisteredConnection', useRegistered: true, slowTarget: 'pool' as const, instanceId: 743 },
+  ])('returns within 7s budget on pre-18.1 probe timeout when execute() exits at 6s while $slowTarget close is slow ($entry), then recycles connection before pool and drains lifecycle (MAX-737 review)', async ({ useRegistered, slowTarget, instanceId }) => {
+    vi.useFakeTimers();
+    const execDeferred = createDeferred<Record<string, unknown>>();
+    const closeConnDeferred = createDeferred<void>();
+    const closePoolDeferred = createDeferred<void>();
+    try {
+      mocks.oracleDriver.thin = false;
+      mocks.oracleDriver.oracleClientVersion = 1202000100;
+      const events: string[] = [];
+      const { connection, impl } = createRealOracle610Connection({
+        execute: () => execDeferred.promise,
+        breakExecution: () => {
+          events.push('breakExecution:hang');
+          return new Promise<void>(() => undefined);
+        },
+        close: async () => {
+          events.push('close:connection:start');
+          if (slowTarget === 'connection') {
+            await closeConnDeferred.promise;
+          }
+          events.push('close:connection:end');
+        },
+      });
+      const pool = {
+        getConnection: vi.fn(async () => connection),
+        close: vi.fn(async () => {
+          events.push('close:pool:start');
+          if (slowTarget === 'pool') {
+            await closePoolDeferred.promise;
+          }
+          events.push('close:pool:end');
+        }),
+      };
+      mocks.oracleCreatePool.mockResolvedValue(pool);
+      if (useRegistered && instanceId !== undefined) {
+        mocks.getPool.mockReturnValue({
+          execute: vi.fn().mockResolvedValue([[{
+            id: instanceId,
+            db_type: 'oracle',
+            host: '203.0.113.15',
+            port: 1522,
+            username: 'monquery',
+            database_name: 'orcl',
+            lifecycle_state: 'available',
+          }], undefined]),
+        });
+      }
+
+      let settled = false;
+      const pending = (
+        useRegistered && instanceId !== undefined
+          ? instanceDatabaseService.testRegisteredConnection(instanceId, 'secret')
+          : instanceDatabaseService.testConnection(oracleConfig)
+      ).then((res) => {
+        settled = true;
+        return res;
+      });
+
+      // t = 5s: probe times out and breakExecution starts (and hangs).
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(events).toEqual(['breakExecution:hang']);
+      expect(settled).toBe(false);
+
+      // t = 6s: execute() unwinds inside the 2s grace window while close() stalls.
+      await vi.advanceTimersByTimeAsync(1_000);
+      execDeferred.reject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(false);
+
+      // t = 7s: total 7s budget expires — connection test must return timeout error
+      // without blocking on slow connection.close() or pool.close(0).
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(settled).toBe(true);
+      await expect(pending).resolves.toEqual({
+        success: false,
+        message: '连接失败：Oracle connection probe timed out',
+      });
+      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(1);
+      if (slowTarget === 'connection') {
+        expect(events).toEqual(['breakExecution:hang', 'close:connection:start']);
+        expect(pool.close).not.toHaveBeenCalled();
+      } else {
+        expect(events).toEqual([
+          'breakExecution:hang',
+          'close:connection:start',
+          'close:connection:end',
+          'close:pool:start',
+        ]);
+      }
+
+      let lifecycleDrained = false;
+      const drainPromise = useRegistered && instanceId !== undefined
+        ? instanceAccessLifecycle.drain(instanceId).then(() => { lifecycleDrained = true; })
+        : Promise.resolve();
+      if (useRegistered) {
+        await vi.advanceTimersByTimeAsync(23_000);
+        expect(lifecycleDrained).toBe(false);
+        expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(1);
+      }
+
+      // Release slow teardown at t = 30s and verify strict connection -> pool completion and lifecycle drain.
+      closeConnDeferred.resolve();
+      closePoolDeferred.resolve();
+      await Promise.all([instanceDatabaseService.waitForDeferredCleanups(), drainPromise]);
+
+      expect(events).toEqual([
+        'breakExecution:hang',
+        'close:connection:start',
+        'close:connection:end',
+        'close:pool:start',
+        'close:pool:end',
+      ]);
+      expect(impl._inProgress).toBe(false);
+      expect(connection._impl).toBeUndefined();
+      expect(pool.close).toHaveBeenCalledWith(0);
+      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(0);
+      if (useRegistered) {
+        expect(lifecycleDrained).toBe(true);
+      }
+    } finally {
+      execDeferred.resolve({});
+      closeConnDeferred.resolve();
+      closePoolDeferred.resolve();
+      vi.useRealTimers();
+    }
+  });
+
   it('reports ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE when driver mode is Thin against Oracle 11g', async () => {
     const closePool = vi.fn(async () => undefined);
     mocks.oracleCreatePool.mockResolvedValue({
