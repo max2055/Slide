@@ -6,8 +6,6 @@ import type { CollectionAttempt, Resource } from '../contracts/metrics/index.js'
 import {
   decodeBindingPayload, encodeTemplateAppliedPayload, encodeTemplatePendingPayload,
 } from '../metrics/bindings/persistence-codec.js';
-import { buildTemplateCollectionPlan } from '../metrics/bindings/plan.js';
-import { resolveTemplateBinding } from '../metrics/bindings/resolve.js';
 import { createConfigurationRegistry } from '../metrics/config/registry.js';
 import { registerMetricConfigurationRoutes } from '../metrics/config/routes.js';
 import { MetricConfigurationService } from '../metrics/config/service.js';
@@ -18,8 +16,8 @@ import { MemoryPolicyStore, admin, testResources } from '../metrics/policy/test-
 import { PolicyService } from '../metrics/policy/service.js';
 import { seriesHash } from '../metrics/storage.js';
 import { InMemoryTemplateRepository } from '../metrics/templates/repository.js';
-import { MetricTemplateService } from '../metrics/templates/service.js';
 import { readPostgresqlHealth } from './postgresql-health.js';
+import { activity, clients, commits, publishPostgresqlHealthFixture, registeredPostgresqlRelease, uptime } from './postgresql-health.test-support.js';
 import {
   ResourceDiagnosticService, sourceControlledObservations, type ResourceOverviewItem, type ResourceOverviewResult,
 } from './resource-diagnostic-service.js';
@@ -27,21 +25,15 @@ import { registerResourceRoutes } from './resource-routes.js';
 import type { Observation, ResourceDetail } from './types.js';
 
 const ref = { type: 'instance', id: 1 } as const;
-const uptime = 'db.uptime_seconds';
-const clients = 'postgresql.connections.client_total';
 const observedAt = '2026-11-25T07:10:14.167Z';
 const at = (offset: number) => new Date(Date.parse(observedAt) + offset).toISOString();
 const registry = createConfigurationRegistry();
-const { id, version, digest } = registry.list().find(entry => entry.package.id === 'postgresql-diagnostics'
-  && entry.package.version === '1.2.0')!.package;
-const release = { id, version, digest };
-
 afterEach(() => vi.useRealTimers());
 
 async function fixture(options: {
   age?: number; clientAge?: number; uptimeInterval?: number; selected?: readonly string[]; missing?: 'all' | 'client'; pending?: boolean;
   clientRevision?: number; attempt?: 'failed' | 'partial' | 'cancelled'; attemptRevision?: number;
-  alerts?: 'forbidden' | 'unavailable' | 'warning' | 'critical'; stopped?: boolean;
+  alerts?: 'forbidden' | 'unavailable' | 'warning' | 'critical'; stopped?: boolean; family?: 'diagnostics' | 'representative';
 } = {}) {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date(at(options.age ?? 1_000)));
@@ -51,36 +43,10 @@ async function fixture(options: {
     'db.engine': { value: 'postgresql', observed_at: at(-2_000), source: 'fixture' },
     'db.version': { value: '16.16', observed_at: at(-2_000), source: 'fixture' },
   } };
-  const repository = new InMemoryTemplateRepository();
-  const templates = new MetricTemplateService(repository, registry, { now: () => at(-1000) });
-  const template = await templates.create(admin, { name: 'PostgreSQL health fixture' });
-  const selected = options.selected ?? [uptime, clients];
-  const items = await Promise.all(selected.map(metricId => templates.selectMetric(admin, template.template_id, {
-    package: release, metric: { id: metricId, semantic_version: '1.0.0' },
-  })));
-  const draft = (await repository.getDraft(template.template_id))!;
-  const updated = await templates.updateDraft(admin, template.template_id, {
-    expected_draft_revision: draft.revision, aggregate: { ...draft.aggregate,
-      items: items.map(({ item }) => ({ item_id: item.item_id, version: item.version,
-        ...(item.canonical_metric.id === uptime && options.uptimeInterval ? { interval_ms: options.uptimeInterval } : {}),
-      })).sort((a, b) => a.item_id.localeCompare(b.item_id)),
-    },
-  });
-  const published = await templates.publish(admin, template.template_id, {
-    expected_revision: template.revision, expected_draft_revision: updated.revision,
-  });
-  const binding = { resource: ref, revision: 1, package: null, group_id: null,
-    overrides: {},
-    template_pins: [{ template_id: template.template_id, version: published.version, content_hash: published.content_hash }] };
-  const resolution = await resolveTemplateBinding({ ...binding, revision: 0 }, {
-    resource: inventory, group: null, at: at(-1_000),
-    capabilities: items.map(({ item }) => ({ resource_id: '1', metric: item.canonical_metric,
-      method: 'sql', status: 'supported', evaluated_at: at(-2_000), valid_until: at(600_000),
-      basis: [{ kind: 'permission', evidence: 'fixed_read_succeeded' }],
-    })),
-  }, repository, registry);
-  if (resolution.kind !== 'template_resolution') throw new Error('Expected a template resolution');
-  const plan = buildTemplateCollectionPlan(resolution);
+  const release = registeredPostgresqlRelease(registry, options.family ?? 'diagnostics');
+  const { binding, plan } = await publishPostgresqlHealthFixture(
+    new InMemoryTemplateRepository(), registry, release, inventory, options.selected ?? [uptime, clients], at(-1_000), options.uptimeInterval,
+  );
   const bindings = plan.releases.flatMap(entry => entry.steps.flatMap(step => step.items.map(item => ({
     metric: item.canonical_metric, source: { kind: 'collector' as const, collector_id: step.collector_id },
     capability: item.capability, enabled: true, release: entry.release, interval_ms: item.interval_ms,
@@ -91,6 +57,7 @@ async function fixture(options: {
       const point = sample(uptime);
       return identify({
         ...point, resource_id: String(ref.id), metric, observed_at: time, collected_at: time, stored_at: time,
+        ...(metric.id === commits ? { dimensions: { database: 'fixture' }, counter: { bits: '64', start_at: at(-120_000) } } : {}),
         unit: metric.id === uptime ? 's' : 'count',
         value: metric.id === uptime ? { encoding: 'float64', value: 3600 } : { encoding: 'uint64', value: '3' },
         source: { binding_id: 'instance:1', metric_binding_id: metric.id, collector_id: source.collector_id, attempt_id: 'attempt-1' },
@@ -156,7 +123,7 @@ async function fixture(options: {
     }),
   });
   const config = new MetricConfigurationService(policy, registry, {
-    reserve: async () => null, attempts: resource => readRecentConfigurationAttempts(pool, resource),
+    reserve: async () => null, attempts: (resource, revision) => readRecentConfigurationAttempts(pool, resource, revision),
   }, { resolve: async () => { throw new Error('unexpected collection'); } }, {
     inventory: async () => inventory,
     template: async () => ({ revision: options.pending ? 2 : 1, published_at: observedAt,
@@ -206,12 +173,31 @@ it('MAX-739 reads both registered metrics and confirms healthy PostgreSQL on bot
   }
 });
 
+it('MAX-739 confirms representative package health with its registered all-backend count', async () => {
+  expect(registry.get(registeredPostgresqlRelease(registry, 'representative')).package.collectors
+    .flatMap(collector => collector.mappings.map(mapping => mapping.metric.id))).not.toContain(uptime);
+  const api = await fixture({ family: 'representative', selected: [activity] });
+  try {
+    const result = await api.read<{ observations: Observation[] }>(`/api/resources/instance/1/observations?metricIds=connections,${activity}`);
+    expect(result.observations.map(({ metricId, value }) => ({ metricId, value }))).toEqual([
+      { metricId: 'connections', value: 3 }, { metricId: activity, value: 3 },
+    ]);
+    const overview = await api.overview();
+    expect(overview.observations).toContainEqual(expect.objectContaining({ metricId: activity, value: 3, quality: 'good' }));
+    expect(overview).toMatchObject({ status: 'healthy', freshness: 'fresh', quality: 'good', gaps: [] });
+  } finally {
+    await api.close();
+  }
+});
+
 it.each([
   { name: 'a template with only the uptime core item', options: { selected: [uptime] }, health: ['healthy', 'fresh', 'good'], gaps: [] },
   { name: 'a template without any core item', options: { selected: ['postgresql.connections.idle'] },
     health: ['unknown', 'missing', 'unknown'], gaps: ['CORE_METRICS_NOT_COVERED', 'OBSERVATIONS_EMPTY'] },
-  { name: 'a template with connections but without uptime', options: { selected: [clients] },
-    health: ['unknown', 'fresh', 'partial'], gaps: ['CORE_METRICS_NOT_COVERED'] },
+  { name: 'a diagnostic template with only its client connection core item', options: { selected: [clients] },
+    health: ['healthy', 'fresh', 'good'], gaps: [] },
+  { name: 'a representative template with only a cumulative counter', options: { family: 'representative', selected: [commits] },
+    health: ['unknown', 'missing', 'unknown'], gaps: ['CORE_METRICS_NOT_COVERED', 'OBSERVATIONS_EMPTY'] },
   { name: 'all samples missing', options: { missing: 'all' }, health: ['unknown', 'missing', 'partial'], gaps: ['OBSERVATIONS_EMPTY'], blocker: 'AWAITING_SAMPLE' },
   { name: 'one core sample missing', options: { missing: 'client' }, health: ['unknown', 'fresh', 'partial'], gaps: ['OBSERVATIONS_INCOMPLETE'] },
   { name: 'the client sample belongs to another revision', options: { clientRevision: 2 }, health: ['unknown', 'fresh', 'partial'], gaps: ['OBSERVATIONS_INCOMPLETE'] },

@@ -8,9 +8,20 @@ import { metricCollectionEnabled } from '../scheduler/lifecycle.js';
 import { decodeBindingPayload } from '../bindings/persistence-codec.js';
 import type { ConfigurationReader } from './status.js';
 
-export async function readRecentConfigurationAttempts(pool: Pool, ref: Ref) {
-  const [rows] = await pool.execute<RowDataPacket[]>(`SELECT payload FROM metric_attempts
-    WHERE binding_id = ? ORDER BY stored_at DESC LIMIT 20`, [refKey(ref)]);
+/** Keep the history page and the two receipts used for a revision's status independent. */
+export async function readRecentConfigurationAttempts(pool: Pool, ref: Ref, revision?: number) {
+  const key = refKey(ref);
+  const currentRevision = `FROM metric_attempts WHERE binding_id = ? AND JSON_EXTRACT(payload, '$.config_revision') = ?`;
+  const newestFirst = `ORDER BY
+    CAST(REPLACE(REPLACE(payload->>'$.started_at', 'T', ' '), 'Z', '') AS DATETIME(3)) DESC,
+    stored_at DESC, id DESC LIMIT 1`;
+  const [rows] = revision === undefined
+    ? await pool.execute<RowDataPacket[]>(`SELECT payload FROM metric_attempts
+        WHERE binding_id = ? ORDER BY stored_at DESC LIMIT 20`, [key])
+    : await pool.execute<RowDataPacket[]>(`(SELECT payload, 0 AS priority ${currentRevision} ${newestFirst})
+        UNION ALL
+        (SELECT payload, 1 AS priority ${currentRevision} AND payload->>'$.status' = 'succeeded' ${newestFirst})
+        ORDER BY priority`, [key, revision, key, revision]);
   return rows.map(row => CollectionAttemptSchema.parse(typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload));
 }
 

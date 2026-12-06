@@ -17,7 +17,8 @@ import { MetricConfigurationReader, type ConfigurationReader } from './status.js
 
 export interface TrialStore {
   reserve(ref: Ref): Promise<{ release(): Promise<void>; connection: { ping(): Promise<unknown> } } | null>;
-  attempts(ref: Ref): Promise<CollectionAttempt[]>;
+  /** A revision requests its latest attempt and last success. Omission requests recent history. */
+  attempts(ref: Ref, revision?: number): Promise<CollectionAttempt[]>;
 }
 export interface ActivationGuard {
   candidate?: string;
@@ -35,7 +36,7 @@ export class MetricConfigurationService {
   }
   private statusReader() {
     rule(this.reader, 'CONFIGURATION_STATUS_UNAVAILABLE', 503);
-    return new MetricConfigurationReader(this.policy, this.registry, this.reader, ref => this.store.attempts(ref));
+    return new MetricConfigurationReader(this.policy, this.registry, this.reader, (ref, revision) => this.store.attempts(ref, revision));
   }
   async migration(actor: ActorContext, ref: Ref) {
     await this.policy.assertAccess(actor, ref, true);

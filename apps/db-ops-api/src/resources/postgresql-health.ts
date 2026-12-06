@@ -7,9 +7,8 @@ import { MysqlFormalMetricStore } from '../metrics/rollout/formal-store.js';
 import { metricTiming } from '../metrics/timing.js';
 import type { Observation, ResourceRef } from './types.js';
 
-const UPTIME = 'db.uptime_seconds';
 // Diagnostic client connections and the legacy all-backends count are independent series.
-const CORE_METRICS = new Set([UPTIME, 'postgresql.connections.client_total', 'postgresql.activity.count']);
+const CORE_METRICS = new Set(['db.uptime_seconds', 'postgresql.connections.client_total', 'postgresql.activity.count']);
 
 export interface PostgresqlHealthEvidence {
   value: Observation[];
@@ -56,10 +55,10 @@ export async function readPostgresqlHealth(pool: Pool, ref: ResourceRef, now: Da
       if (point.value.encoding !== 'float64' && !Number.isSafeInteger(scalar)) return { ...result, reason: 'precision_loss' };
       return { ...result, value: scalar, quality: 'good', reason: undefined };
     })),
-    readRecentConfigurationAttempts(pool, ref),
+    readRecentConfigurationAttempts(pool, ref, revision),
   ]);
   const gaps: string[] = [];
-  if (!items.some(({ item }) => item.canonical_metric.id === UPTIME)) gaps.push('CORE_METRICS_NOT_COVERED');
+  if (!items.length) gaps.push('CORE_METRICS_NOT_COVERED');
   if (configurationAttempts(attempts, revision).failed) gaps.push('COLLECTION_FAILED');
   return { value, gaps };
 }

@@ -17,7 +17,7 @@ const registry = createConfigurationRegistry();
 const pool = () => { const p = dbConnection.getPool(); rule(p, 'POLICY_STORE_UNAVAILABLE', 503); return p; };
 export function createTrialStore(pool: () => Pool, registry: PackageRegistry): TrialStore { return {
   reserve: ref => new MysqlScheduleStore(pool(), registry).reserve(ref),
-  attempts: ref => readRecentConfigurationAttempts(pool(), ref),
+  attempts: (ref, revision) => readRecentConfigurationAttempts(pool(), ref, revision),
 }; }
 export const metricConfigurationService = new MetricConfigurationService(policyService, registry, createTrialStore(pool, registry), trialAccess, configurationReader(pool),
   actor => actorContextService.revalidateActor(actor, actor.requestId));
