@@ -30,6 +30,9 @@ case "${1:-}" in
   *) echo 'Expected an isolated browser qualification group.' >&2; exit 64 ;;
 esac
 group="$1"
+if [[ "$group" == bootstrap && "${SLIDE_CI_LATENCY_FAST:-}" == 1 ]]; then
+  mysql_ports+=(13306)
+fi
 mkdir -p "$state"
 export MYSQL_ROOT_PASSWORD="${DB_PASSWORD:?}"
 

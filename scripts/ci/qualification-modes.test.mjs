@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
@@ -35,6 +35,12 @@ exec "$CI_REAL_NODE" "$@"
 printf "pnpm %s\\n" "$*" >> "$CI_TRACE"
 case "$*" in
   *"exec node -e"*|*"exec node --input-type=module -e"*|*"t12-startup.mjs probe "*) exit 0 ;;
+  *"bootstrap-http.acceptance.ts invalid-config")
+    printf 'bootstrap invalid port=%s tmp=%s\\n' "$BOOTSTRAP_TEST_MYSQL_PORT" "$TMPDIR" >> "$CI_TRACE"
+    exit "\${CI_STUB_INVALID_BOOTSTRAP_EXIT:-0}" ;;
+  *"bootstrap-http.acceptance.ts fresh-install")
+    printf 'bootstrap fresh port=%s tmp=%s\\n' "$BOOTSTRAP_TEST_MYSQL_PORT" "$TMPDIR" >> "$CI_TRACE"
+    exit "\${CI_STUB_FRESH_BOOTSTRAP_EXIT:-0}" ;;
   *"exec vitest run"*"src/operations/source-package/"*)
     printf 'Source package port=%s %s\\n' "$V23_SOURCE_TEST_MYSQL_PORT" "$*" >> "$CI_TRACE" ;;
   "--filter slide-api test "*)
@@ -64,8 +70,55 @@ exit "\${CI_STUB_EXIT:-0}"
     if (log) rmSync(resolve(root, log), { force: true });
     return { ...result, trace: readFileSync(trace, 'utf8') };
   };
-  try { work(run); } finally { rmSync(directory, { recursive: true, force: true }); }
+  try { work(run, directory); } finally { rmSync(directory, { recursive: true, force: true }); }
 }
+
+test('optimized bootstrap uses two temporary MySQL services and baseline keeps one', () => harness((run, directory) => {
+  const script = 'scripts/ci/prepare-browser-databases.sh';
+  const env = { RUNNER_TEMP: directory, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', DB_PASSWORD: 'fixture' };
+  const fast = run(script, ['bootstrap'], { ...env, SLIDE_CI_LATENCY_FAST: '1' });
+  assert.equal(fast.status, 0, fast.stderr);
+  assert.match(fast.trace, /--publish 3306:3306 mysql:8.4/);
+  assert.match(fast.trace, /--publish 13306:3306 mysql:8.4/);
+  const baseline = run(script, ['bootstrap'], { ...env, SLIDE_CI_LATENCY_FAST: '' });
+  assert.equal(baseline.status, 0, baseline.stderr);
+  assert.match(baseline.trace, /--publish 3306:3306 mysql:8.4/);
+  assert.doesNotMatch(baseline.trace, /--publish 13306:3306 mysql:8.4/);
+}));
+
+test('optimized bootstrap isolates both scenarios and retains the first failure', () => harness((run, directory) => {
+  const script = 'scripts/qualification/run-browser-qualification.sh';
+  const env = {
+    RUNNER_TEMP: directory,
+    SLIDE_CI_LATENCY_FAST: '1',
+    BOOTSTRAP_TEST_MYSQL_PORT: '3306',
+    CI_BROWSER_SECOND_MYSQL_PORT: '13306',
+    CI_STUB_INVALID_BOOTSTRAP_EXIT: '7',
+  };
+  const result = run(script, ['bootstrap'], env);
+  assert.equal(result.status, 7, result.stderr);
+  assert.match(result.stdout, /Invalid configuration: exit 7; Fresh installation: exit 0/);
+  const invalidScratch = result.trace.match(/^bootstrap invalid port=3306 tmp=(.+)$/m)?.[1];
+  const freshScratch = result.trace.match(/^bootstrap fresh port=13306 tmp=(.+)$/m)?.[1];
+  assert(invalidScratch && freshScratch);
+  assert.notEqual(invalidScratch, freshScratch);
+  assert(!existsSync(invalidScratch));
+  assert(!existsSync(freshScratch));
+
+  const freshFailed = run(script, ['bootstrap'], {
+    ...env, CI_STUB_INVALID_BOOTSTRAP_EXIT: '0', CI_STUB_FRESH_BOOTSTRAP_EXIT: '8',
+  });
+  assert.equal(freshFailed.status, 8);
+  assert.match(freshFailed.stdout, /Invalid configuration: exit 0; Fresh installation: exit 8/);
+
+  const shared = run(script, ['bootstrap'], { ...env, CI_BROWSER_SECOND_MYSQL_PORT: '3306' });
+  assert.equal(shared.status, 2);
+  assert.equal(shared.trace, '');
+
+  const baseline = run(script, ['bootstrap'], { ...env, SLIDE_CI_LATENCY_FAST: '', CI_STUB_INVALID_BOOTSTRAP_EXIT: '0' });
+  assert.equal(baseline.status, 0, baseline.stderr);
+  assert.match(baseline.trace, /bootstrap invalid port=3306[^\n]*\npnpm [^\n]+fresh-install\nbootstrap fresh port=3306/);
+}));
 
 test('rollout-only preserves capacity qualification and cleanup without repeating SQL/browser suites', () => harness(run => {
   const result = run('scripts/qualification/run-investigation-rollout.sh', ['--rollout']);

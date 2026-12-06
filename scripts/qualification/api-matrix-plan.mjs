@@ -7,10 +7,10 @@ const recoveryListPrefix = `${recoverySuite} > `;
 const recoveryBrowser = `${recoverySuite} real Chromium closes authenticated HTTP/WS while Workflow keeps executing`;
 const timings = JSON.parse(readFileSync(new URL('./api-matrix-timings.json', import.meta.url)));
 export const budgetCaseSuites = [
-  { file: executionRecovery, groups: 5, setupSeconds: 10 },
-  { file: 'src/investigations/alert-bridge-pool.test.ts', groups: 3, setupSeconds: 3 },
-  { file: 'src/operations/actions/verification.mysql.test.ts', groups: 3, setupSeconds: 14 },
-  { file: 'src/operations/action-readiness.mysql.test.ts', groups: 2, setupSeconds: 3 },
+  { file: executionRecovery, groups: 5, setupSeconds: 13 },
+  { file: 'src/investigations/alert-bridge-pool.test.ts', groups: 3, setupSeconds: 4 },
+  { file: 'src/operations/actions/verification.mysql.test.ts', groups: 3, setupSeconds: 11 },
+  { file: 'src/operations/action-readiness.mysql.test.ts', groups: 2, setupSeconds: 2.5 },
 ];
 // The faster schedule makes the API job the sole owner of these recovery
 // suites. Alert bridge pool coverage is already enforced in its split groups.
@@ -146,9 +146,9 @@ export function buildBudgetApiPlan(apiRoot, inventory, caseInventory, legCount, 
   const items = files.filter(file => !splitFiles.has(file)).map(file => {
     const source = readFileSync(resolve(apiRoot, file), 'utf8');
     const chromium = /playwright|chromium|T04_BROWSER_TEST/i.test(source);
-    // The reference reports include test and hook time. Account separately
-    // for the time each isolated Vitest file spends importing its modules.
-    const seconds = (timings.budgetFiles[file] ?? 0.6) + 0.85;
+    // The JSON file spans exclude some initialization. The ten-leg reference
+    // had 1.38s of additional Vitest time per isolated file at the median.
+    const seconds = (timings.budgetFiles[file] ?? 0.6) + 1.4;
     return { file, chromium, seconds };
   });
   items.sort((a, b) => b.seconds - a.seconds || a.file.localeCompare(b.file, 'en'));
@@ -162,7 +162,26 @@ export function buildBudgetApiPlan(apiRoot, inventory, caseInventory, legCount, 
     peakWork.set(worker.id, Math.max(peakWork.get(worker.id) ?? 0, item.seconds));
   });
   if (workers.some(worker => !worker.files.length && !worker.caseSelection)) throw new Error('API matrix assigned an empty worker');
-  return arrangeLegs(workers, legCount, peakWork);
+  return arrangeBudgetLegs(workers, legCount, workersPerLeg, peakWork);
+}
+
+function arrangeBudgetLegs(workers, legCount, workersPerLeg, peakWork) {
+  const legs = groups(legCount, () => ({ workers: [], load: 0, chromium: 0 }));
+  // Weight both total work and long individual operations competing for CPU.
+  const weight = worker => worker.seconds + (peakWork.get(worker.id) ?? 0) / 2;
+  workers.sort((a, b) => weight(b) - weight(a) || a.id - b.id);
+  for (const worker of workers) {
+    const score = leg => worker.chromium ? leg.chromium : 0;
+    const leg = legs.filter(candidate => candidate.workers.length < workersPerLeg)
+      .reduce((best, candidate) => {
+        const preference = score(candidate) - score(best) || candidate.load - best.load;
+        return preference < 0 ? candidate : best;
+      });
+    leg.workers.push(worker);
+    leg.load += weight(worker);
+    leg.chromium += Number(worker.chromium);
+  }
+  return legs.map(leg => leg.workers);
 }
 
 function arrangeLegs(workers, legCount, peakWork) {

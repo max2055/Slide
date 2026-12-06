@@ -41,8 +41,8 @@ scheduled runs and manual runs also select the full candidate.
   configuration, including both feedback specs. Workspace and the `browser`
   audit each run eight Playwright shards on four runners. Independent long
   cases split by Playwright test ID, and each shard verifies its assigned IDs.
-  The streaming audit
-  regression stays on the first runner. `browser-qualification` owns
+  The two Workspace processes use separate disposable MySQL servers. The
+  streaming audit regression stays on the first runner. `browser-qualification` owns
   TLS/login/runtime/cron/candidate-isolation/streaming and the production
   administrator initialization and upgrade scenarios, grouped by fixture.
   `browser-edge-qualification` owns Edge critical paths and instance-query.

@@ -24,6 +24,15 @@ wait_for_pair() {
   return "$second_status"
 }
 
+cleanup_bootstrap_scratch() {
+  local result=$?
+  if ! rm -rf "$bootstrap_scratch"; then
+    echo 'Could not clean up bootstrap qualification scratch directories' >&2
+    if (( result == 0 )); then result=1; fi
+  fi
+  exit "$result"
+}
+
 run_managed_browser() (
   local name="$1" first_port="$2"
   shift 2
@@ -93,10 +102,27 @@ case "${1:-}" in
     ;;
   bootstrap)
     : "${BOOTSTRAP_TEST_MYSQL_PORT:?Dedicated BOOTSTRAP_TEST_MYSQL_PORT required}"
+    if [[ "${SLIDE_CI_LATENCY_FAST:-}" == 1 ]]; then
+      require_separate_mysql "$BOOTSTRAP_TEST_MYSQL_PORT"
+    fi
     pnpm --filter slide-api exec vitest run \
       src/config/security-config.test.ts src/migrations/production-bootstrap.mysql.test.ts
-    "${bootstrap[@]}" invalid-config
-    "${bootstrap[@]}" fresh-install
+    if [[ "${SLIDE_CI_LATENCY_FAST:-}" == 1 ]]; then
+      # Each scenario allocates its own schema and listener ports.
+      bootstrap_scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/slide-bootstrap.XXXXXX")"
+      trap cleanup_bootstrap_scratch EXIT
+      mkdir -p "$bootstrap_scratch/invalid" "$bootstrap_scratch/fresh"
+      TMPDIR="$bootstrap_scratch/invalid" "${bootstrap[@]}" invalid-config &
+      invalid_pid=$!
+      TMPDIR="$bootstrap_scratch/fresh" BOOTSTRAP_TEST_MYSQL_PORT="$CI_BROWSER_SECOND_MYSQL_PORT" \
+      BOOTSTRAP_TEST_MYSQL_PASSWORD="${CI_BROWSER_SECOND_MYSQL_PASSWORD-${BOOTSTRAP_TEST_MYSQL_PASSWORD:-}}" \
+        "${bootstrap[@]}" fresh-install &
+      fresh_pid=$!
+      wait_for_pair 'Invalid configuration' "$invalid_pid" 'Fresh installation' "$fresh_pid"
+    else
+      "${bootstrap[@]}" invalid-config
+      "${bootstrap[@]}" fresh-install
+    fi
     ;;
   bootstrap-upgrade)
     require_separate_mysql "${BOOTSTRAP_TEST_MYSQL_PORT:-}"

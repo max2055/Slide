@@ -9,7 +9,12 @@ cd "$(dirname "$0")/../.."
 prepare_mysql() {
   local container="$1" port_variable="$2"
   local check mapping port started=$SECONDS
-  docker run --detach --name "$container" \
+  local mysql_run=(docker run --detach --name "$container")
+  if [[ "${SLIDE_CI_LATENCY_FAST:-}" == 1 ]]; then
+    # Keep MySQL's settings and app restart coverage on a disposable data directory.
+    mysql_run+=(--memory=1536m --tmpfs /var/lib/mysql:rw,size=768m)
+  fi
+  "${mysql_run[@]}" \
     --env MYSQL_ROOT_PASSWORD="$WORKSPACE_MYSQL_PASSWORD" \
     --publish 127.0.0.1::3306 mysql:8.4 >/dev/null || return
 

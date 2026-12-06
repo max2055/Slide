@@ -462,6 +462,7 @@ jobs:
         env:
           CI_BROWSER_GROUP: ${{ matrix.group }}
           CI_FULL_API: ${{ needs.plan.outputs.api }}
+          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
           CI_BROWSER_SECOND_MYSQL_PORT: '13306'
           T06_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
           T06_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
@@ -722,8 +723,8 @@ jobs:
   # The investigation workspace specs own their isolated servers and fixture.
   # Running them beside the managed qualification steps cuts the former
   # single-job wall time roughly in half; the two jobs share no runtime state.
-  # The two runners each host two isolated Playwright processes. The baseline
-  # uses the original two shards for a same-commit comparison.
+  # Each runner hosts two isolated Playwright processes. The latency baseline
+  # retains the previous two-runner schedule for a same-commit comparison.
   investigation-workspace-qualification:
     runs-on: ubuntu-24.04
     needs: plan

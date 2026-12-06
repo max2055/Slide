@@ -62,6 +62,8 @@ test('the faster schedule assigns each whole file and split case once', t => {
 
   const plan = buildBudgetApiPlan(root, inventory, cases, 5, 3);
   const workers = plan.flat();
+  assert.ok(plan.every(leg => leg.length === 3));
+  assert.equal(plan.filter(leg => leg.some(worker => worker.chromium)).length, 2);
   const ordinary = workers.flatMap(worker => worker.files).sort();
   assert.deepEqual(ordinary, [...regularFiles, ...budgetRequiredFiles].sort());
   const actual = [];
