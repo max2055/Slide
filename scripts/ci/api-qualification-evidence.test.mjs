@@ -21,7 +21,7 @@ function fixture(t) {
   const files = securityQualificationFiles();
   const legs = Array.from({ length: qualificationLegCount }, () => [{ requiredCases: {} }]);
   files.forEach((file, index) => {
-    legs[index % qualificationLegCount][0].requiredCases[file] = ['first case', 'second case'];
+    legs[index % qualificationLegCount][0].requiredCases[file] = ['parameterized case', 'parameterized case'];
   });
   legs[1][0].caseSelection = { file: executionRecovery, names: [queueName, 'other case in the split recovery suite'] };
   const evidence = legs.map((_, index) => apiQualificationEvidence(legs, index + 1, files, env));

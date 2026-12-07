@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
-import { planChecks, requiredJobs, selections, validateResults } from './plan.mjs';
+import { layoutChanged, planChecks, requiredJobs, selections, validateResults } from './plan.mjs';
 
 const selected = plan => Object.keys(plan).filter(key => plan[key]).sort();
 const full = [...selections].sort();
@@ -320,4 +320,10 @@ test('only a declaration-only chat stylesheet PR selects the three desktop brows
       assert.equal(requiredJobs(plan).backend, true);
     }
   } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('inline Lit layouts include the extended desktop matrix', () => {
+  for (const file of ['frontend/src/app/ui/components/resource-metrics-table.ts', 'frontend/src/app/ui/views/instance-detail.ts',
+    'frontend/src/app/styles/layout.css', 'frontend/src/components/stat-card.ts']) assert.equal(layoutChanged([file]), true, file);
+  assert.equal(layoutChanged(['apps/db-ops-api/src/investigations/store.ts']), false);
 });

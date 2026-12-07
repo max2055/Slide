@@ -91,9 +91,9 @@ test('the faster schedule assigns each whole file and split case once', t => {
   const extra = 'tests/other.test.ts';
   const extraCase = { file: resolve(root, extra), name: 'Security > policy test' };
   assert.throws(() => buildBudgetApiPlan(root, inventory, cases, 5, 3, [extra]), /Missing API qualification cases/);
-  const qualification = buildBudgetApiPlan(root, inventory, [...cases, extraCase], 5, 3, [extra]);
+  const qualification = buildBudgetApiPlan(root, inventory, [...cases, extraCase, extraCase], 5, 3, [extra]);
   const owner = qualification.flat().find(worker => worker.files.includes(extra));
-  assert.deepEqual(owner.requiredCases[extra], ['Security policy test']);
+  assert.deepEqual(owner.requiredCases[extra], ['Security > policy test', 'Security > policy test']);
 });
 
 test('recovery filters match exact literal test names and the report must prove they ran', t => {
@@ -127,4 +127,26 @@ test('a passing worker with a skipped case in a recovery suite fails coverage ve
   assert.throws(() => verifyWorkerReport(root, report, [ordinary, file], { [file]: ['required case'] }), /assigned case selection/);
   report.testResults[1].assertionResults[0].status = 'passed';
   verifyWorkerReport(root, report, [ordinary, file], { [file]: ['required case'] });
+});
+
+test('a whole-file qualification report must pass every occurrence of a parameterized case', t => {
+  const { root } = fixture(t);
+  const file = 'tests/other.test.ts';
+  const title = 'same > display name';
+  const ancestorTitles = ['Security'];
+  const fullName = 'Security same > display name';
+  const name = 'Security > same > display name';
+  const result = { name: resolve(root, file),
+    assertionResults: [
+      { fullName, title, ancestorTitles, status: 'passed' },
+      { fullName, title, ancestorTitles, status: 'skipped' },
+    ] };
+  const report = { success: true, testResults: [result] };
+  const expected = { [file]: [name, name] };
+  assert.throws(() => verifyWorkerReport(root, report, [file], expected, [file]), /assigned case selection/);
+  result.assertionResults[1].status = 'passed';
+  verifyWorkerReport(root, report, [file], expected, [file]);
+  assert.throws(() => verifyWorkerReport(root, report, [file], { [file]: [name] }, [file]), /assigned case selection/);
+  assert.throws(() => verifyWorkerReport(root, report, [file], { [file]: [name.replace('same >', 'same'), name] }, [file]),
+    /assigned case selection/);
 });

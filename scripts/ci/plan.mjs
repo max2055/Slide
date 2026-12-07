@@ -37,7 +37,7 @@ export function narrowChatStylePatch(patch) {
 
 export function layoutChanged(paths) {
   return paths.some(path => path.startsWith('frontend/') && (
-    /(?:\.css$|[-/]styles?[-.])/.test(path) || /(?:resource-search|investigation-governance|instance-query|instances-db|servers-page|network-devices-page|playwright\.)/.test(path)
+    /^frontend\/src\/(?:app\/ui|components)\//.test(path) || /(?:\.css$|[-/]styles?[-.])/.test(path) || /(?:resource-search|investigation-governance|instance-query|instances-db|servers-page|network-devices-page|playwright\.)/.test(path)
   ));
 }
 

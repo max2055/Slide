@@ -67,7 +67,7 @@ async function installChromium(statusFile) {
   }
 }
 
-async function runWorker(worker, output, browserStatus, setup) {
+async function runWorker(worker, output, browserStatus, setup, qualificationFiles) {
   await setup?.mysqlImage();
   const directory = resolve(output, `worker-${worker.id}`);
   const caseFile = worker.caseSelection?.file ?? (worker.recoveryTests ? executionRecovery : undefined);
@@ -85,7 +85,7 @@ async function runWorker(worker, output, browserStatus, setup) {
     ...(process.env.SLIDE_CI_SCHEMA_EFFICIENCY === '1' ? { SLIDE_CI_SCHEMA_FIXTURE_USES: String(schemaFixtureUses(worker)) } : {}),
   });
   if (worker.files.length) {
-    verifyWorkerReport(apiRoot, readJson(resolve(directory, 'api.json')), worker.files, worker.requiredCases);
+    verifyWorkerReport(apiRoot, readJson(resolve(directory, 'api.json')), worker.files, worker.requiredCases, qualificationFiles);
   }
   if (caseFile) {
     const report = readJson(resolve(directory, recovery ? 'recovery.json' : 'cases.json'));
@@ -132,7 +132,7 @@ async function main() {
     if (reuseQualification) evidence = apiQualificationEvidence(legs, leg, qualificationFiles);
     writeFileSync(resolve(output, 'selection.json'), `${JSON.stringify({ leg, legCount, workers }, null, 2)}\n`);
     const browserStatus = resolve(output, 'chromium-status');
-    const commands = workers.map(worker => runWorker(worker, output, browserStatus, setup));
+    const commands = workers.map(worker => runWorker(worker, output, browserStatus, setup, qualificationFiles));
     if (workers.some(worker => worker.chromium)) commands.push(installChromium(browserStatus));
     const results = await Promise.allSettled(commands);
     for (const result of results) {

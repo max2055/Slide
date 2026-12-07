@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { requiresRolloutCapacity, touchesRolloutCapacity } from './rollout-capacity.mjs';
+import { verifyRolloutScope, requiresRolloutCapacity, touchesRolloutCapacity } from './rollout-capacity.mjs';
 
 const docs = 'docs/slide/development/quality-gates.md';
 const css = 'frontend/src/app/styles/chat/layout.css';
@@ -71,4 +71,18 @@ test('product dependencies and paths that cannot be classified require capacity'
   for (const paths of [undefined, [], Array(1), css]) {
     assert.equal(requiresRolloutCapacity({ eventName: 'push', paths }), true);
   }
+});
+
+test('a release package requires full-scale evidence from its own SHA', () => {
+  const sha = 'a'.repeat(40);
+  const check = { name: '10000 investigations / 100000 events capacity and list latency',
+    status: 'passed', evidence: { seededInvestigations: 10000, seededEvents: 100000, list: { samples: 3 } } };
+  const report = { status: 'passed', sourceCommit: sha, capacity: { mode: 'full', status: 'passed' }, checks: [check] };
+  const routine = { ...report, capacity: { mode: 'standard', status: 'not-selected' }, checks: [] };
+  assert.doesNotThrow(() => verifyRolloutScope(report, sha, true));
+  assert.doesNotThrow(() => verifyRolloutScope(routine, sha, false));
+  assert.throws(() => verifyRolloutScope(routine, sha, true));
+  assert.throws(() => verifyRolloutScope(report, 'b'.repeat(40), true));
+  assert.throws(() => verifyRolloutScope({ ...report, checks: [] }, sha, true));
+  assert.throws(() => verifyRolloutScope({ ...report, checks: [{ ...check, evidence: { ...check.evidence, list: { samples: 1 } } }] }, sha, true));
 });

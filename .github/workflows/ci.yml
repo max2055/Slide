@@ -1067,6 +1067,7 @@ jobs:
           else
             bash scripts/qualification/run-investigation-rollout.sh --rollout
           fi
+          node scripts/ci/rollout-capacity.mjs .qualification/t12/rollout.json "$RUN_CAPACITY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

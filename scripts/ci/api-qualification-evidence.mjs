@@ -34,10 +34,16 @@ function plannedCases(workers, files) {
   const cases = [];
   for (const { requiredCases = {}, caseSelection } of workers) {
     for (const [file, names] of Object.entries(requiredCases)) {
-      if (files.includes(file)) cases.push(...names.map(name => [file, name]));
+      if (!files.includes(file)) continue;
+      const occurrences = new Map();
+      for (const name of names) {
+        const occurrence = (occurrences.get(name) ?? 0) + 1;
+        occurrences.set(name, occurrence);
+        cases.push([file, name, occurrence]);
+      }
     }
     if (caseSelection?.file === executionRecovery && caseSelection.names.includes(boundedQueueCase)) {
-      cases.push([executionRecovery, boundedQueueCase]);
+      cases.push([executionRecovery, boundedQueueCase, 1]);
     }
   }
   return cases;
@@ -48,10 +54,11 @@ function qualificationDigest(cases, files) {
   const seenFiles = new Set();
   const entries = new Set();
   for (const entry of cases) {
-    if (!Array.isArray(entry) || entry.length !== 2) throw new Error('Invalid API qualification case');
-    const [file, name] = entry;
+    if (!Array.isArray(entry) || entry.length !== 3) throw new Error('Invalid API qualification case');
+    const [file, name, occurrence] = entry;
     if (!allowed.has(file) || typeof name !== 'string' || !name.trim() ||
-        (file === executionRecovery && name !== boundedQueueCase)) {
+        !Number.isSafeInteger(occurrence) || occurrence < 1 ||
+        (file === executionRecovery && (name !== boundedQueueCase || occurrence !== 1))) {
       throw new Error('Unexpected API qualification case');
     }
     const key = JSON.stringify(entry);
