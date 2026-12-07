@@ -14,10 +14,37 @@ import { MetricTemplateService } from './service.js';
 import { TemplateError } from './errors.js';
 import { configuredRetention, DEFAULT_TREND_RETENTION_MS } from '../retention.js';
 import { readMetricRetentionConfig } from '../../workflows/metric-retention-handler.js';
-import { parsePackageReleaseRef } from './model.js';
+import { packageReleaseRef, parsePackageReleaseRef, type TemplateItemVersion } from './model.js';
 import { syncBoundResourcesForTemplate } from './auto-sync.js';
 
 const registry = createConfigurationRegistry();
+const installed = registry.list().map(({ package: pin, recommendations }) => ({
+  id: pin.id, ref: packageReleaseRef(pin), resourceType: pin.resource_type, interval: recommendations.interval_ms,
+}));
+const releasesByPin = new Map(installed.map(release => [release.ref, release]));
+// The registry enforces one resource type across releases of a package ID.
+const resourceTypesByPackage = new Map(installed.map(release => [release.id, release.resourceType]));
+
+function inspectItemReleases(items: TemplateItemVersion[]) {
+  const resourceTypes = new Set<typeof installed[number]['resourceType']>();
+  const intervals = new Set<number>();
+  const unavailable = new Map<string, { id: string; version: string }>();
+  for (const ref of new Set(items.map(item => item.collector_ref.package_release))) {
+    const release = releasesByPin.get(ref);
+    if (release) {
+      resourceTypes.add(release.resourceType);
+      intervals.add(release.interval);
+      continue;
+    }
+    const { id, version } = parsePackageReleaseRef(ref); // The repository validates the stored reference shape.
+    unavailable.set(`${id}@${version}`, { id, version });
+    const type = resourceTypesByPackage.get(id);
+    if (type) resourceTypes.add(type);
+  }
+  const defaultInterval = !unavailable.size && intervals.size === 1 ? [...intervals][0] : null;
+  return { resourceTypes: [...resourceTypes], defaultInterval, unavailable };
+}
+
 const stripPropertyNames = (node: unknown): void => {
   if (!node || typeof node !== 'object') return;
   if (Array.isArray(node)) { for (const item of node) stripPropertyNames(item); return; }
@@ -75,9 +102,12 @@ export async function registerTemplateAuthoringRoutes(app: FastifyInstance, veri
             by_value_type: [...new Set([...Object.keys(policy.valueTypeMs ?? {}), ...Object.keys(policy.trendValueTypeMs ?? {})])]
               .map(type => ({ type, history_ms: policy.valueTypeMs?.[type] ?? policy.historyMs,
                 trends_ms: policy.trendValueTypeMs?.[type] ?? trends })) };
-          const applicable = new Set((detail.current?.items ?? draftItems).map(item =>
-            registry.get(parsePackageReleaseRef(item.collector_ref.package_release)).recommendations.interval_ms));
-          result = { ...detail, retention, default_interval_ms: applicable.size === 1 ? [...applicable][0] : null, items: draftItems,
+          const draftReleases = inspectItemReleases(draftItems);
+          const publishedReleases = detail.current && inspectItemReleases(detail.current.items);
+          const unavailable = new Map([...(publishedReleases?.unavailable ?? []), ...draftReleases.unavailable]);
+          result = { ...detail, retention,
+            default_interval_ms: (publishedReleases ?? draftReleases).defaultInterval,
+            ...(unavailable.size ? { unavailable_releases: [...unavailable.values()] } : {}), items: draftItems,
             versions: await repository.listVersionSnapshots(id), draft, builtin: detail.template.created_by === null,
             can_manage: hasPermission(new Set(actor.permissions), 'metric:manage') };
         } else {
@@ -92,9 +122,9 @@ export async function registerTemplateAuthoringRoutes(app: FastifyInstance, veri
               const draft = published ? null : await repository.getDraft(id);
               const aggregate = published?.aggregate ?? draft?.aggregate;
               const items = published?.items ?? await repository.getItemVersions(id, draft?.aggregate.items ?? []);
-              const types = new Set(items.map(item =>
-                registry.get(parsePackageReleaseRef(item.collector_ref.package_release)).package.resource_type));
-              templates.push({ template, builtin: template.created_by === null, resource_types: [...types],
+              const { resourceTypes, unavailable } = inspectItemReleases(items);
+              templates.push({ template, builtin: template.created_by === null, resource_types: resourceTypes,
+                ...(unavailable.size ? { unavailable_releases: [...unavailable.values()] } : {}),
                 item_count: aggregate?.items.length ?? 0, trigger_count: aggregate?.triggers.length ?? 0,
                 discovery_count: aggregate?.discovery_rules?.length ?? 0 });
             }

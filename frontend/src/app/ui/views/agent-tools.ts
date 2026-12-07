@@ -1,8 +1,8 @@
-import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { apiClient } from '../../../api/index.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
+import { sharedFieldStyles } from '../../styles/shared-field-styles.ts';
 import type { Column } from '../components/app-data-table.js';
 import '../components/app-card.js';
 import '../components/app-data-table.js';
@@ -36,7 +36,7 @@ export function listError(error: unknown, subject: string): string {
     : `${subject}失败，请重试。`;
 }
 
-export const agentListStyles = css`
+const agentListStyles = css`
   :host { display: block; min-width: 0; color: var(--text); font-size: 14px; }
   * { box-sizing: border-box; }
   .page-header { display:flex; align-items:start; justify-content:space-between; gap:var(--space-md); margin-bottom:var(--space-xl); }
@@ -45,8 +45,8 @@ export const agentListStyles = css`
   p { margin:var(--space-xs) 0; }
   .caption, .sub { font-size:12px; color:var(--muted); line-height:1.6; }
   .toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:var(--space-sm); margin-bottom:var(--space-md); }
-  input, select { font:inherit; min-height:38px; min-width:0; max-width:100%; padding:var(--space-sm); border:1px solid var(--border); border-radius:var(--radius-sm); color:var(--text); background:var(--card); }
-  input { flex:1 1 260px; max-width:400px; }
+  input, select { font:inherit; min-height:38px; min-width:0; max-width:100%; padding-block:var(--space-sm); padding-inline-start:var(--space-sm); border:1px solid var(--border); border-radius:var(--radius-sm); color:var(--text); background-color:var(--card); }
+  input { flex:1 1 260px; max-width:400px; padding-inline-end:var(--space-sm); }
   input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
   app-card::part(footer) { display:none; }
   .table-scroll { overflow-x:auto; min-width:0; }
@@ -74,6 +74,8 @@ export const agentListStyles = css`
 
 /** A bounded client-side view of endpoints that return their full authorized list. */
 export abstract class AgentListPage<T> extends LitElement {
+  static styles = [sharedFieldStyles, sharedBtnStyles, agentListStyles];
+
   @state() protected items: T[] = [];
   @state() protected loading = true;
   @state() protected error = '';
@@ -165,7 +167,6 @@ export class AgentToolsPage extends AgentListPage<Tool> {
   protected collection = 'tools';
   protected subject = '读取工具清单';
   @state() private selected: Tool | null = null;
-  static styles = [sharedFieldStyles, sharedBtnStyles, agentListStyles];
   protected clearDetails() { this.selected = null; }
   render() {
     const selected = this.selected;
