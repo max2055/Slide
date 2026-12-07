@@ -141,10 +141,10 @@ export function buildApiPlan(apiRoot, inventory, recoveryInventory, legCount, wo
   return arrangeLegs(workers, legCount, peakWork);
 }
 
-export function buildBudgetApiPlan(apiRoot, inventory, caseInventory, legCount, workersPerLeg) {
+export function buildBudgetApiPlan(apiRoot, inventory, caseInventory, legCount, workersPerLeg, extraRequiredFiles = []) {
   const files = unique(inventory.map(({ file }) => filePath(apiRoot, file)), 'Vitest API files');
   const splitFiles = new Set(budgetCaseSuites.map(suite => suite.file));
-  const casesByFile = new Map([...splitFiles, ...budgetRequiredFiles].map(file => [file, []]));
+  const casesByFile = new Map([...splitFiles, ...budgetRequiredFiles, ...extraRequiredFiles].map(file => [file, []]));
   for (const { name, file } of caseInventory) {
     const path = filePath(apiRoot, file);
     const cases = casesByFile.get(path);

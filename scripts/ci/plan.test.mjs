@@ -280,3 +280,44 @@ test('CLI handles deletion, renaming and filenames containing newlines using the
     assert.throws(() => execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs')], { cwd, env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_EVENT_PATH: event, GITHUB_STEP_SUMMARY: '' }, stdio: 'pipe' }));
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
+
+test('only a declaration-only chat stylesheet PR selects the three desktop browser checks with frontend and security', () => {
+  const cwd = mkdtempSync(resolve(tmpdir(), 'slide-chat-style-pr-'));
+  const css = 'frontend/src/app/styles/chat/text.css';
+  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  try {
+    git('init', '-q');
+    git('config', 'user.email', 'ci@example.invalid');
+    git('config', 'user.name', 'CI test');
+    mkdirSync(resolve(cwd, 'frontend/src/app/styles/chat'), { recursive: true });
+    const original = '.chat-text {\n  line-height: 1.5;\n}\n';
+    writeFileSync(resolve(cwd, css), original);
+    git('add', '.'); git('commit', '-qm', 'base');
+    const base = git('rev-parse', 'HEAD');
+    function select(content, { baseline = false, extra } = {}) {
+      git('reset', '--hard', base);
+      writeFileSync(resolve(cwd, css), content);
+      if (extra) writeFileSync(resolve(cwd, extra), '');
+      git('add', '.'); git('commit', '-qm', 'candidate');
+      const event = resolve(cwd, '.git/event.json');
+      writeFileSync(event, JSON.stringify({ pull_request: { base: { sha: base }, head: { sha: git('rev-parse', 'HEAD') } } }));
+      const out = execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs')], { cwd, encoding: 'utf8',
+        env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_EVENT_PATH: event,
+          GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '', CI_SCOPE_BASELINE: baseline ? '1' : '', CI_PACK_CODE: 'true' } });
+      return JSON.parse(out.split('\n')[0].slice('selection='.length));
+    }
+    const change = original.replace('1.5', '1.6');
+    const page = select(change);
+    assert.equal(page.pageStyleOnly, true);
+    assert.deepEqual(Object.entries(requiredJobs(page)).filter(([, enabled]) => enabled).map(([job]) => job), ['frontend', 'security']);
+    assert.doesNotThrow(() => validateResults(page, results(page)));
+    assert.throws(() => validateResults(page, { ...results(page), frontend: { result: 'skipped' } }), /frontend/);
+    for (const plan of [select(change, { baseline: true }), select(change.replace('.chat-text', 'body')), select(change.replace('}', '  display: none;\n}')),
+      select(original + '@import "layout.css";\n'), select(change, { extra: 'pnpm-lock.yaml' })]) {
+      assert.ok(!plan.pageStyleOnly);
+      assert.equal(plan.browser, true);
+      assert.equal(plan.integration, true);
+      assert.equal(requiredJobs(plan).backend, true);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});

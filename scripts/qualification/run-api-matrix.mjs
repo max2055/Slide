@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { apiQualificationEvidence, qualificationLegCount, securityQualificationFiles, writeApiQualificationEvidence } from '../ci/api-qualification-evidence.mjs';
 import { budgetCaseSuites, budgetRequiredFiles, buildApiPlan, buildBudgetApiPlan, executionRecovery, schemaFixtureUses, testNamePattern, verifyWorkerReport } from './api-matrix-plan.mjs';
 import { startApiSetup } from './api-matrix-setup.mjs';
 
@@ -104,10 +105,18 @@ async function main() {
   const output = mkdtempSync(resolve(base, `leg-${leg}-`));
   const filesPath = resolve(output, 'file-inventory.json');
   const budgetFast = process.env.SLIDE_CI_API_BUDGET_FAST === '1';
+  const reuseQualification = process.env.CI_SCOPE_REUSE_API_QUALIFICATION === '1' && process.env.CI_SCOPE_BASELINE !== '1';
+  if (reuseQualification && (!budgetFast || legCount !== qualificationLegCount)) {
+    throw new Error(`API qualification reuse requires the full ${qualificationLegCount}-leg API schedule`);
+  }
+  const qualificationFiles = reuseQualification ? securityQualificationFiles() : [];
   const casesPath = resolve(output, budgetFast ? 'case-inventory.json' : 'recovery-inventory.json');
-  const caseFiles = budgetFast ? [...budgetCaseSuites.map(({ file }) => file), ...budgetRequiredFiles] : [executionRecovery];
+  const caseFiles = budgetFast
+    ? [...new Set([...budgetCaseSuites.map(({ file }) => file), ...budgetRequiredFiles, ...qualificationFiles])]
+    : [executionRecovery];
   const vitest = ['--filter', 'slide-api', 'exec', 'vitest', 'list'];
   const setup = process.env.SLIDE_CI_API_SCHEDULE_FAST === '1' ? startApiSetup(run, output) : null;
+  let evidence;
   try {
     await setup?.dependencies();
     await Promise.all([
@@ -118,8 +127,9 @@ async function main() {
       }),
     ]);
     const plan = budgetFast ? buildBudgetApiPlan : buildApiPlan;
-    const legs = plan(apiRoot, readJson(filesPath), readJson(casesPath), legCount, workersPerLeg);
+    const legs = plan(apiRoot, readJson(filesPath), readJson(casesPath), legCount, workersPerLeg, qualificationFiles);
     const workers = legs[leg - 1];
+    if (reuseQualification) evidence = apiQualificationEvidence(legs, leg, qualificationFiles);
     writeFileSync(resolve(output, 'selection.json'), `${JSON.stringify({ leg, legCount, workers }, null, 2)}\n`);
     const browserStatus = resolve(output, 'chromium-status');
     const commands = workers.map(worker => runWorker(worker, output, browserStatus, setup));
@@ -135,6 +145,7 @@ async function main() {
       for (const error of await setup.complete()) reportFailure(error);
     }
   }
+  if (evidence && !process.exitCode) writeApiQualificationEvidence(base, evidence);
 }
 
 main().catch(reportFailure);

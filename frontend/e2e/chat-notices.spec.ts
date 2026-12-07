@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { includeLegacyViewports } from './fixtures/browser-scope.ts';
 
 const cases = [
   ['balance', '余额不足，请充值后重试', 'run', 'error'],
@@ -10,7 +11,7 @@ const cases = [
   ['cold', '连接已恢复；仅恢复已保存边界，未保存的流尾部可能丢失。', 'cold', 'warning'],
   ['truncated', '恢复快照仅保留本轮尾部和结果预览；完整已保存内容请查看聊天历史。', 'truncated', 'warning'],
 ];
-for (const width of [1440, 390]) {
+for (const width of includeLegacyViewports ? [1440, 390] : [1440]) {
   test.describe(`notices ${width}px`, () => {
     test.beforeEach(async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });

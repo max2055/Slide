@@ -12,12 +12,13 @@ the boundaries illustrated below. [Selector](./plan.mjs) · [Selection tests](./
 | A PR changes only this path | Selected work after planning |
 | --- | --- |
 | `docs/slide/README.md` | Security checks and final result checks. The four base code jobs are skipped. |
+| Existing declaration values only in `frontend/src/app/styles/chat/text.css` | Security, frontend typecheck, build and unit tests, plus the chat text browser suite at 1366×768, 1440×900 and 1920×1080. Selector/import changes or mixed paths use the ordinary planner. |
 | `frontend/src/app/styles/layout.css` | Security, base code jobs, browser tests and real SQL-backed browser qualification. |
 | `apps/db-ops-api/src/workflows/outbox-service.ts` | Security, base code jobs, full API/MySQL and recovery. |
 | `apps/db-ops-api/src/metrics/storage.ts` | The same checks as the workflow example, plus browser and SQL-backed browser qualification. |
 | `apps/db-ops-api/src/alert-evaluator.ts` | Full candidate, including rootless sandbox, rollout capacity and packaging. |
 
-The base code checks cover the backend, frontend, Agent Core and sandbox
+Except for the page-only stylesheet route, base code checks cover the backend, frontend, Agent Core and sandbox
 controller. The default schedule runs the last two on the `security` runner
 when code checks are selected. A failure in either fails that job and the gate.
 Mixed changes combine their selections. A cross-cutting or unclassified code path,
@@ -55,7 +56,10 @@ scheduled runs and manual runs also select the full candidate.
   Feedback evaluation/runtime qualification remains; its SQL files run
   separately only when the full API candidate is not selected.
 - `investigation-rollout-qualification` owns the 10k duplicate / 100k event capacity
-  fixture. Its `--rollout` mode does not repeat SQL or browser suites. The former
+  fixture. Standalone `--rollout`, nightly and the manual release candidate use the original
+  10,000 investigations and 100,000 events. Routine rollout still exercises real
+  authorized pagination, independent 10,000-event idempotency and rollout controls.
+  Its `--rollout` mode does not repeat SQL or browser suites. The former
   31-file / 575-test SQL stage is covered by the full API candidate (verified
   against run 38677311260's raw API report).
 - Runtime MySQL qualification retains its distinct runtime checks. The extra
@@ -131,6 +135,41 @@ baseline inputs off. Both runs retain the ten-leg API, four groups of
 managed browser qualification, first-wave frontend and browser checks,
 independent migration and recovery qualification, rollback, and release
 gate. Compare wall time and the sum of job durations before packaging.
+
+## Desktop scope and same-commit comparisons
+
+Normal desktop coverage uses 1440×900 light for complete business flows. Resource
+search also checks keyboard and control reachability at 1366×768 and table layout
+at 1920×1080. Access revocation, stale responses, session recovery, source
+credentials and Edge TLS still block the candidate. Layout changes exercise the
+extended layout checks. The manual layout profile additionally collects the
+historical mobile and theme variants.
+
+The ten-leg full API run can own the shared bounded-queue scenario and the
+security unit suite. Each leg verifies its assigned Vitest report and writes a
+small case manifest. The release precheck verifies their combined case inventory,
+successful owners, workflow run and commit. A candidate without packaging
+verifies the same evidence at the final gate. The standalone recovery and
+rootless qualification entry points keep their own checks, including the real
+sandbox and deployment qualification.
+
+Dispatch the following profiles **sequentially on the same commit** using the
+workflow's `scope_profile` input. Leave the older baseline inputs off.
+
+| Profile | Coverage and output |
+| --- | --- |
+| `previous` | Prior coverage and duplicate qualification, with the earlier default browser inventory. Full capacity and release checks. |
+| `release` (default) | Current desktop and API ownership policy, full capacity, rollback drill and release artifact. |
+| `routine` | Benchmark the ordinary rollout path with the same full job graph and rollback drill. The artifact is named `ci-rehearsal-<sha>`. |
+| `layout` | Release checks plus the extended browser layout and historical compatibility matrix. |
+
+Main pushes still run all job families. Their diff determines whether to include
+capacity. Investigation list, authorization, SQL, migration, driver, fixture and
+unclassified changes keep full-scale qualification. Nightly and release
+candidates always require it. Only runs with full-scale qualification produce
+the `slide-<sha>` Actions artifact. For a rehearsal-only main build, dispatch
+`release` on the shipping commit to produce its qualified package.
+Both 10,000-event idempotency checks keep their original scale.
 
 ## Failure propagation
 

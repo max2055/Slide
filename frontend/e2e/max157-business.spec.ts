@@ -6,6 +6,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startInvestigationServer } from './fixtures/investigation-server.ts';
+import { desktopViewport, includeLegacyViewports, scopeBaseline } from './fixtures/browser-scope.ts';
 
 // Product UI -> JWT + live SQL authorization -> formal routes/services.
 // SQL resource observations and local HTTP Git are fixtures; no model/SSH/SNMP.
@@ -184,8 +185,12 @@ test('live reader permissions filter resources, retain evidence browsing and rev
   } finally { await env.pool.query("INSERT INTO role_permissions (role_id,permission_id) SELECT 103,id FROM permissions WHERE code='ai:view'"); }
 });
 
-for (const width of [1280, 390]) for (const theme of ['dark', 'light']) test(`real profiles/governance/source/diagnosis pages ${width}px ${theme}`, async ({ page }) => {
-  await login(page, theme); await page.setViewportSize({ width, height: 950 });
+const pageLayouts = [
+  ...(scopeBaseline ? [] : [{ ...desktopViewport, theme: 'light' }]),
+  ...(includeLegacyViewports ? [1280, 390].flatMap(width => ['dark', 'light'].map(theme => ({ width, height: 950, theme }))) : []),
+];
+for (const { width, height, theme } of pageLayouts) test(`real profiles/governance/source/diagnosis pages ${width}px ${theme}`, async ({ page }) => {
+  await login(page, theme); await page.setViewportSize({ width, height });
   for (const [name, path, selector] of [
     ['profiles', '/settings/ai/profiles', 'investigation-profiles-page'], ['policies', '/settings/ai/policies', 'investigation-governance-page'],
     ['budget', '/settings/ai/budget', 'investigation-governance-page'], ['usage', '/settings/ai/usage', 'investigation-governance-page'],

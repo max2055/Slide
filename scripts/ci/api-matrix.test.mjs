@@ -87,6 +87,13 @@ test('the faster schedule assigns each whole file and split case once', t => {
   assert.deepEqual(buildBudgetApiPlan(root, inventory.slice().reverse(), cases.slice().reverse(), 5, 3), plan);
   assert.throws(() => buildBudgetApiPlan(root, inventory, [...cases, cases[0]], 5, 3), /Duplicate entries/);
   assert.throws(() => buildBudgetApiPlan(root, inventory, cases.filter(({ file }) => file !== cases.at(-1).file), 5, 3), /Missing API qualification cases/);
+
+  const extra = 'tests/other.test.ts';
+  const extraCase = { file: resolve(root, extra), name: 'Security > policy test' };
+  assert.throws(() => buildBudgetApiPlan(root, inventory, cases, 5, 3, [extra]), /Missing API qualification cases/);
+  const qualification = buildBudgetApiPlan(root, inventory, [...cases, extraCase], 5, 3, [extra]);
+  const owner = qualification.flat().find(worker => worker.files.includes(extra));
+  assert.deepEqual(owner.requiredCases[extra], ['Security policy test']);
 });
 
 test('recovery filters match exact literal test names and the report must prove they ran', t => {

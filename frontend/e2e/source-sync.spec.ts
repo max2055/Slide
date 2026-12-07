@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { desktopViewport, includeLegacyViewports, scopeBaseline } from './fixtures/browser-scope.ts';
 
 for (const width of [1280, 390]) for (const status of [200, 403, 503]) {
   const tag = width === 390 ? ['@visual-compat'] : [];
@@ -38,7 +39,8 @@ for (const width of [1280, 390]) for (const status of [200, 403, 503]) {
   });
 }
 
-for (const width of [390, 1280]) test(`HTTP repository sync retains warned files and clears credentials at ${width}px`, async ({ page }) => {
+const syncWidths = [...(scopeBaseline ? [] : [desktopViewport.width]), ...(includeLegacyViewports ? [390, 1280] : [])];
+for (const width of syncWidths) test(`HTTP repository sync retains warned files and clears credentials at ${width}px`, async ({ page }) => {
   await page.setViewportSize({ width, height: 900 });
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));

@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
+import { desktopViewport, includeLegacyViewports, scopeBaseline } from './fixtures/browser-scope.ts';
 
-for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
+const diagnosisViewports = includeLegacyViewports ? [desktopViewport, { width: 375, height: 812 }] : [desktopViewport];
+for (const viewport of diagnosisViewports) {
   test(`resource evidence deep links and missing evidence at ${viewport.width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize(viewport);
     const errors: string[] = [];
@@ -225,9 +227,14 @@ async function diagnosisFixture(page: Page, options: { permissions?: string[]; s
   return state;
 }
 
-for (const width of [1280, 390]) {
+const invalidationViewports = [
+  ...(scopeBaseline ? [] : [desktopViewport]),
+  ...(includeLegacyViewports ? [{ width: 1280, height: 950 }, { width: 390, height: 950 }] : []),
+];
+for (const viewport of invalidationViewports) {
+  const { width } = viewport;
   test(`MAX-157 invalidation: displayed evaluation and nested readers are removed on revocation at ${width}`, async ({ page }, testInfo) => {
-    await page.setViewportSize({ width, height: 950 }); await diagnosisFixture(page);
+    await page.setViewportSize(viewport); await diagnosisFixture(page);
     await page.goto('/resource-diagnosis?resourceType=instance&resourceId=1&diagnosisTab=evaluation');
     const view = page.locator('resource-diagnosis-page');
     await expect(view.locator('resource-evaluation')).toContainText('CPU 使用率上限');
@@ -250,7 +257,7 @@ for (const width of [1280, 390]) {
     await page.screenshot({ path: testInfo.outputPath(`revoked-evaluation-${width}.png`), fullPage: true });
   });
   test(`MAX-157 invalidation: delayed evaluation cannot return after revocation at ${width}`, async ({ page }) => {
-    await page.setViewportSize({ width, height: 950 }); await diagnosisFixture(page);
+    await page.setViewportSize(viewport); await diagnosisFixture(page);
     let release!: () => void; const delayed = new Promise<void>(resolve => { release = resolve; }); let requested = false;
     await page.route('**/api/resources/instance/1/evaluation', async route => {
       requested = true; await delayed;
@@ -265,7 +272,7 @@ for (const width of [1280, 390]) {
   });
   for (const failure of [403, 503, 'network']) for (const tab of ['evidence', 'evaluation', 'relations', 'result']) {
     test(`MAX-157 invalidation: ${tab} refresh ${failure} clears facts and retains task at ${width}`, async ({ page }, testInfo) => {
-      await page.setViewportSize({ width, height: 950 }); const state = await diagnosisFixture(page);
+      await page.setViewportSize(viewport); const state = await diagnosisFixture(page);
       state.status = 'unknown';
       await page.goto('/resource-diagnosis?resourceType=instance&resourceId=1&analysisId=42&diagnosisTab=' + tab);
       const view = page.locator('resource-diagnosis-page');
@@ -301,7 +308,7 @@ for (const width of [1280, 390]) {
   }
 }
 
-for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
+for (const viewport of diagnosisViewports) {
   test(`business diagnosis, keyboard and accessible task states at ${viewport.width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize(viewport);
     const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));

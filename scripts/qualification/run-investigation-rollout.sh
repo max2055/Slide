@@ -3,7 +3,12 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 mode="${1:---full}"
-case "$mode" in --full|--integration|--api|--api-worker|--rollout) ;; *) echo 'Use --full, --integration, --api or --rollout' >&2; exit 64 ;; esac
+case "$mode" in --full|--integration|--api|--api-worker|--rollout|--rollout-standard) ;; *) echo 'Use --full, --integration, --api, --rollout or --rollout-standard' >&2; exit 64 ;; esac
+rollout_args=(pnpm --filter slide-api exec tsx ../../tests/qualification/investigation-rollout.ts)
+if [[ "$mode" == --rollout-standard ]]; then
+  if [[ "$#" != 1 ]]; then echo '--rollout-standard does not take additional arguments' >&2; exit 64; fi
+  if [[ "${CI_SCOPE_BASELINE:-}" != 1 ]]; then rollout_args+=(--standard); fi
+fi
 if [[ "$mode" == --api-worker ]]; then
   shift
   if [[ -n "${T12_API_CASE_FILE:-}" && -z "${T12_API_CASE_PATTERN:-}" || -z "${T12_API_CASE_FILE:-}" && -n "${T12_API_CASE_PATTERN:-}" ]]; then
@@ -151,9 +156,9 @@ if [[ "$mode" == --api ]]; then
   run_gate api pnpm --filter slide-api test "${api_args[@]}"
   exit 0
 fi
-run_gate rollout pnpm --filter slide-api exec tsx ../../tests/qualification/investigation-rollout.ts
+run_gate rollout "${rollout_args[@]}"
 # CI owns SQL and browser coverage in separate jobs; standalone modes retain it.
-if [[ "$mode" == --rollout ]]; then exit 0; fi
+if [[ "$mode" == --rollout || "$mode" == --rollout-standard ]]; then exit 0; fi
 if [[ "$mode" == --full ]]; then
   run_gate agent-core pnpm --filter @slide/agent-core test
   run_gate api pnpm --filter slide-api test --maxWorkers=1

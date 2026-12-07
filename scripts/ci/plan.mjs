@@ -2,6 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
+import { requiresRolloutCapacity, touchesRolloutCapacity } from './rollout-capacity.mjs';
+
 export const selections = ['api', 'browser', 'integration', 'recovery', 'sandbox', 'rollout', 'artifact', 'code'];
 
 // Keep nested documentation paths explicit: Markdown can also be runtime input.
@@ -19,10 +21,33 @@ const workerPath = /(?:worker|schedul)/i;
 // file name mentions neither worker nor scheduling.
 const workflowPath = /^apps\/db-ops-api\/src\/workflows\//;
 
-export function planChecks(eventName, paths = []) {
+// Only declaration edits in this existing page stylesheet can take the short PR route.
+const chatTextStyle = 'frontend/src/app/styles/chat/text.css';
+export function narrowChatStylePatch(patch) {
+  if (/^(?:old mode|new mode|new file mode|deleted file mode) /m.test(patch)) return false;
+  const properties = { '+': [], '-': [] };
+  for (const line of patch.split('\n')) {
+    if (!/^[+-]/.test(line) || /^(?:\+\+\+ |--- )/.test(line)) continue;
+    const declaration = /^[+-]\s+([a-z][a-z-]*):\s*[^{};@\\/]+;\s*$/.exec(line);
+    if (!declaration || /url\s*\(/i.test(line)) return false;
+    properties[line[0]].push(declaration[1]);
+  }
+  return properties['+'].length > 0 && properties['+'].sort().join(',') === properties['-'].sort().join(',');
+}
+
+export function layoutChanged(paths) {
+  return paths.some(path => path.startsWith('frontend/') && (
+    /(?:\.css$|[-/]styles?[-.])/.test(path) || /(?:resource-search|investigation-governance|instance-query|instances-db|servers-page|network-devices-page|playwright\.)/.test(path)
+  ));
+}
+
+export function planChecks(eventName, paths = [], { localStyle = false } = {}) {
   const plan = { ...Object.fromEntries(selections.map(key => [key, false])), prioritizeApi: false };
   const full = () => Object.assign(plan, Object.fromEntries(selections.map(key => [key, true])));
   if (eventName !== 'pull_request' || paths.length === 0) return full();
+  if (localStyle && paths.length === 1 && paths[0] === chatTextStyle) {
+    return { ...plan, code: true, pageStyleOnly: true };
+  }
   for (const path of paths) {
     if (docOnly.test(path) || governanceDocs.has(path)) continue;
     // Unknown or cross-cutting paths never shrink the candidate.
@@ -50,6 +75,15 @@ export function requiredJobs(plan) {
   for (const key of selections) {
     if (typeof plan?.[key] !== 'boolean') throw new Error(`Invalid CI selection: ${key}`);
   }
+  if (plan.pageStyleOnly !== undefined && (typeof plan.pageStyleOnly !== 'boolean' ||
+      (plan.pageStyleOnly && (!plan.code || plan.packedCode || selections.some(key => key !== 'code' && plan[key]))))) {
+    throw new Error('Invalid page stylesheet qualification');
+  }
+  for (const key of ['rolloutCapacity', 'reuseApiQualification', 'layoutMatrix']) {
+    if (plan[key] !== undefined && typeof plan[key] !== 'boolean') throw new Error(`Invalid CI selection: ${key}`);
+  }
+  if (plan.reuseApiQualification && (!plan.api || !plan.latencyFast)) throw new Error('Invalid API qualification reuse');
+  if (plan.rolloutCapacity && !plan.rollout) throw new Error('Capacity qualification requires rollout');
   if (plan.integration && !plan.browser) throw new Error('Integration requires browser checks');
   if (plan.rollout && !plan.api) throw new Error('Rollout requires the full SQL candidate');
   if (plan.packedCode !== undefined && typeof plan.packedCode !== 'boolean') throw new Error('Invalid CI packed code selection');
@@ -75,9 +109,9 @@ export function requiredJobs(plan) {
     throw new Error('Documentation-only selection cannot require code checks');
   }
   return {
-    backend: plan.code, frontend: plan.code && !plan.firstWave, 'frontend-early': plan.firstWave === true,
-    'agent-core': plan.code && !plan.packedCode,
-    'sandbox-controller': plan.code && !plan.packedCode, security: true,
+    backend: plan.code && !plan.pageStyleOnly, frontend: plan.code && !plan.firstWave, 'frontend-early': plan.firstWave === true,
+    'agent-core': plan.code && !plan.packedCode && !plan.pageStyleOnly,
+    'sandbox-controller': plan.code && !plan.packedCode && !plan.pageStyleOnly, security: true,
     browser: plan.browser && !plan.firstWave, 'browser-audit-early': plan.firstWave === true,
     'browser-edge-qualification': plan.integration,
     'browser-qualification': plan.integration && plan.prioritizeApi && !plan.latencyFast,
@@ -107,6 +141,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const eventName = process.env.GITHUB_EVENT_NAME;
   if (!eventName) throw new Error('GITHUB_EVENT_NAME is required');
   let paths = [];
+  let range;
   if (eventName === 'pull_request') {
     const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
     const base = event.pull_request?.base?.sha;
@@ -114,16 +149,43 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (![base, head].every(sha => typeof sha === 'string' && /^[a-f0-9]{40,64}$/.test(sha))) {
       throw new Error('Missing or invalid pull request commit range');
     }
-    paths = execFileSync('git', ['diff', '--name-only', '--no-renames', '-z', `${base}...${head}`, '--'], { encoding: 'utf8' }).split('\0').filter(Boolean);
+    range = `${base}...${head}`;
+  } else if (eventName === 'push') {
+    const { before, after } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+    if ([before, after].every(sha => /^[a-f0-9]{40}$/.test(sha) && !/^0+$/.test(sha))) range = `${before}..${after}`;
   }
-  const plan = planChecks(eventName, paths);
-  plan.packedCode = plan.code && process.env.CI_PACK_CODE === 'true';
+  if (range) {
+    try {
+      paths = execFileSync('git', ['diff', '--name-only', '--no-renames', '-z', range, '--'], { encoding: 'utf8' }).split('\0').filter(Boolean);
+    } catch (error) {
+      if (eventName !== 'push') throw error;
+      // An unavailable before-commit (for example a force-push) requires full qualification.
+    }
+  }
+  const baseline = process.env.CI_SCOPE_BASELINE === '1';
+  const layoutMatrix = !baseline && (process.env.CI_LAYOUT_MATRIX === '1' ||
+    (['push', 'pull_request'].includes(eventName) && (paths.length === 0 || layoutChanged(paths))));
+  if (process.argv.includes('--layout-env')) {
+    appendFileSync(process.env.GITHUB_ENV, `CI_LAYOUT_MATRIX=${layoutMatrix ? '1' : ''}\n`);
+    process.exit(0);
+  }
+  const localStyle = !baseline && eventName === 'pull_request' && paths.length === 1 && paths[0] === chatTextStyle &&
+    narrowChatStylePatch(execFileSync('git', ['diff', '--no-ext-diff', '--unified=0', range, '--', chatTextStyle], { encoding: 'utf8' }));
+  const plan = planChecks(eventName, paths, { localStyle });
+  const capacity = requiresRolloutCapacity({ eventName, paths, baseline, ref: process.env.GITHUB_REF || '', benchmark: process.env.CI_ROUTINE_DISPATCH === '1' });
+  if (capacity && !baseline && eventName === 'pull_request' && touchesRolloutCapacity(paths)) {
+    plan.api = plan.rollout = true;
+  }
+  plan.rolloutCapacity = plan.rollout && capacity;
+  plan.layoutMatrix = layoutMatrix;
+  plan.packedCode = plan.code && !plan.pageStyleOnly && process.env.CI_PACK_CODE === 'true';
   plan.prioritizeApi = process.env.CI_PRIORITIZE_API === 'true';
   plan.latencyFast = process.env.CI_LATENCY_FAST === 'true';
   plan.apiEarly = plan.api && plan.latencyFast && eventName !== 'pull_request';
   plan.fixtureReuse = plan.latencyFast && process.env.CI_FIXTURE_REUSE === 'true';
   plan.schemaEfficiency = plan.fixtureReuse && process.env.CI_SCHEMA_EFFICIENCY === 'true';
   plan.firstWave = plan.fixtureReuse && plan.apiEarly && plan.artifact && plan.integration;
+  plan.reuseApiQualification = !baseline && plan.api && plan.latencyFast;
   requiredJobs(plan);
   const output = [`selection=${JSON.stringify(plan)}`, ...Object.entries(plan).map(([key, value]) => `${key}=${value}`)].join('\n') + '\n';
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, output);

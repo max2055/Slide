@@ -6,6 +6,11 @@ if [[ "$scenario" != "bootstrap-upgrade" && "$scenario" != "failover" && "$scena
   echo "usage: $0 {bootstrap-upgrade|failover|backup-restore|stability}" >&2
   exit 64
 fi
+shift
+if (( $# > 0 )) && [[ "$scenario" != stability || "$#" != 1 || "$1" != --reuse-api-bounded-queue ]]; then
+  echo 'Unexpected environment qualification arguments' >&2
+  exit 64
+fi
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
@@ -88,7 +93,7 @@ if [[ "$scenario" == "backup-restore" ]]; then
 fi
 if [[ "$scenario" == "stability" ]]; then
   DB_HOST=127.0.0.1 DB_PORT="$port" DB_USER=root DB_PASSWORD="$password" DB_NAME="$database" \
-    pnpm --filter slide-api exec tsx ../../tests/qualification/assert-stability.ts
+    pnpm --filter slide-api exec tsx ../../tests/qualification/assert-stability.ts "$@"
 fi
 
 echo "qualification $scenario passed: database=$database"

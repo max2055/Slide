@@ -14,7 +14,14 @@ run_step() {
     startup-readiness) pnpm --filter slide-api exec tsx ../../tests/qualification/startup-readiness.test.ts startup ;;
     database-recovery) pnpm --filter slide-api exec tsx ../../tests/qualification/startup-readiness.test.ts database-recovery ;;
     compose) pnpm --filter slide-api exec tsx ../../tests/qualification/startup-readiness.test.ts compose ;;
-    bootstrap-upgrade|failover|backup-restore|stability) bash scripts/qualification/run-environment.sh "$1" ;;
+    bootstrap-upgrade|failover|backup-restore) bash scripts/qualification/run-environment.sh "$1" ;;
+    stability)
+      if [[ "$full_api" == true && "$fast" == 1 && "${CI_SCOPE_REUSE_API_QUALIFICATION:-}" == 1 && "${CI_SCOPE_BASELINE:-}" != 1 ]]; then
+        bash scripts/qualification/run-environment.sh stability --reuse-api-bounded-queue
+      else
+        bash scripts/qualification/run-environment.sh stability
+      fi
+      ;;
     auth-boundary) RECOVERY_SERIAL_MIGRATIONS=true bash scripts/qualification/run-auth-boundary.sh ;;
     *) bash "scripts/qualification/run-$1.sh" ;;
   esac

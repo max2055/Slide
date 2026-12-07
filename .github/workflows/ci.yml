@@ -1,5 +1,5 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || inputs.latency_baseline == true && 'latency baseline' || inputs.fixture_reuse_baseline == true && 'fixture reuse baseline' || inputs.schema_efficiency_baseline == true && 'schema and browser baseline' || 'optimized') || '' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || inputs.latency_baseline == true && 'latency baseline' || inputs.fixture_reuse_baseline == true && 'fixture reuse baseline' || inputs.schema_efficiency_baseline == true && 'schema and browser baseline' || inputs.scope_profile == 'previous' && 'scope baseline' || inputs.scope_profile == 'routine' && 'routine scope' || inputs.scope_profile == 'layout' && 'layout matrix' || 'optimized') || '' }}
 
 on:
   pull_request:
@@ -32,8 +32,18 @@ on:
         description: Use the previous schema, Edge, and Workspace setup on this commit for comparison
         type: boolean
         default: false
+      scope_profile:
+        description: Qualification scope on this commit
+        type: choice
+        default: release
+        options: [release, previous, routine, layout]
   schedule:
     - cron: '23 18 * * *' # Daily 02:23 Asia/Shanghai
+
+env:
+  CI_SCOPE_BASELINE: ${{ (inputs.scope_profile == 'previous' || inputs.baseline == true || inputs.fixture_baseline == true || inputs.api_schedule_baseline == true || inputs.latency_baseline == true || inputs.fixture_reuse_baseline == true || inputs.schema_efficiency_baseline == true) && '1' || '' }}
+  CI_LAYOUT_MATRIX: ${{ inputs.scope_profile == 'layout' && '1' || '' }}
+  CI_VISUAL_COMPAT: ${{ inputs.scope_profile == 'layout' && '1' || '' }}
 
 permissions:
   contents: read
@@ -65,6 +75,10 @@ jobs:
       fixtureReuse: ${{ steps.select.outputs.fixtureReuse }}
       schemaEfficiency: ${{ steps.select.outputs.schemaEfficiency }}
       firstWave: ${{ steps.select.outputs.firstWave }}
+      pageStyleOnly: ${{ steps.select.outputs.pageStyleOnly }}
+      layoutMatrix: ${{ steps.select.outputs.layoutMatrix }}
+      rolloutCapacity: ${{ steps.select.outputs.rolloutCapacity }}
+      reuseApiQualification: ${{ steps.select.outputs.reuseApiQualification }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,6 +134,7 @@ jobs:
       - name: Select required qualification
         id: select
         env:
+          CI_ROUTINE_DISPATCH: ${{ inputs.scope_profile == 'routine' && '1' || '' }}
           CI_PACK_CODE: ${{ inputs.baseline != true }}
           CI_PRIORITIZE_API: ${{ inputs.baseline != true && inputs.api_schedule_baseline != true }}
           CI_LATENCY_FAST: ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true }}
@@ -174,7 +189,7 @@ jobs:
     # Exercise supervisor lifecycle on the supported ARM64 target (MAX-572).
     runs-on: ubuntu-24.04-arm
     needs: plan
-    if: needs.plan.outputs.code == 'true'
+    if: needs.plan.outputs.code == 'true' && needs.plan.outputs.pageStyleOnly != 'true'
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -269,6 +284,13 @@ jobs:
           wait "$tests" || result=1
           wait "$build" || result=1
           exit "$result"
+      - name: Check chat text, controls and focus at all three desktop sizes
+        if: needs.plan.outputs.pageStyleOnly == 'true'
+        env:
+          SLIDE_CI_LATENCY_FAST: '1'
+        run: |
+          bash scripts/qualification/install-ci-chromium.sh
+          pnpm --filter slide-frontend exec playwright test --config playwright.audit.config.ts chat-text-presentation.spec.ts
       - uses: actions/upload-artifact@v4
         if: inputs.baseline != true && env.CI_BUILD_RELEASE_FRONTEND == 'true'
         with:
@@ -293,7 +315,7 @@ jobs:
   agent-core:
     runs-on: ubuntu-latest
     needs: plan
-    if: needs.plan.outputs.code == 'true' && fromJSON(needs.plan.outputs.selection).packedCode != true
+    if: needs.plan.outputs.code == 'true' && needs.plan.outputs.pageStyleOnly != 'true' && fromJSON(needs.plan.outputs.selection).packedCode != true
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -313,7 +335,7 @@ jobs:
   sandbox-controller:
     runs-on: ubuntu-latest
     needs: plan
-    if: needs.plan.outputs.code == 'true' && fromJSON(needs.plan.outputs.selection).packedCode != true
+    if: needs.plan.outputs.code == 'true' && needs.plan.outputs.pageStyleOnly != 'true' && fromJSON(needs.plan.outputs.selection).packedCode != true
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -342,6 +364,23 @@ jobs:
       SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
     steps: &browser-audit-steps
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && '2' || '1' }}
+      - &select-browser-layout
+        name: Select the affected browser layout matrix
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        env:
+          PLANNED_LAYOUT: ${{ needs.plan.outputs.layoutMatrix }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          if [[ "$PLANNED_LAYOUT" == true ]]; then
+            echo 'CI_LAYOUT_MATRIX=1' >> "$GITHUB_ENV"
+          elif [[ -z "$PLANNED_LAYOUT" ]]; then
+            if [[ "$PUSH_BASE" =~ ^[0-9a-f]{40}$ ]] && ! git cat-file -e "$PUSH_BASE^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$PUSH_BASE" || echo 'Unavailable push base; checking the full layout matrix.'
+            fi
+            node scripts/ci/plan.mjs --layout-env
+          fi
       - uses: pnpm/action-setup@v4
         with:
           version: 11.19.0
@@ -680,6 +719,9 @@ jobs:
       PLAYWRIGHT_MANAGED_ENV: '1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && '2' || '1' }}
+      - *select-browser-layout
       - uses: pnpm/action-setup@v4
         with:
           version: 11.19.0
@@ -765,6 +807,9 @@ jobs:
           --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
     steps: &workspace-steps
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && '2' || '1' }}
+      - *select-browser-layout
       - uses: pnpm/action-setup@v4
         with:
           version: 11.19.0
@@ -865,6 +910,7 @@ jobs:
         if: inputs.baseline != true
         env:
           RECOVERY_GROUP: ${{ matrix.group }}
+          CI_SCOPE_REUSE_API_QUALIFICATION: ${{ needs.plan.outputs.reuseApiQualification == 'true' && '1' || '' }}
           RECOVERY_FULL_API: ${{ needs.plan.outputs.api }}
           SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
         run: bash scripts/qualification/run-recovery-group.sh "$RECOVERY_GROUP"
@@ -957,6 +1003,7 @@ jobs:
       - name: Run independently isolated API workers in this leg
         if: inputs.baseline != true
         env:
+          CI_SCOPE_REUSE_API_QUALIFICATION: ${{ strategy.job-total == 10 && env.CI_SCOPE_BASELINE != '1' && '1' || '' }}
           API_LEG: ${{ matrix.shard }}
           API_LEG_COUNT: ${{ strategy.job-total }}
           SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
@@ -968,6 +1015,16 @@ jobs:
           T12_API_WORKERS_PER_LEG: '3'
           T12_OUTPUT_DIR: ${{ github.workspace }}/.qualification/t12/api-shard-${{ matrix.shard }}
         run: node scripts/qualification/run-api-matrix.mjs "$API_LEG" "$API_LEG_COUNT"
+      - name: Upload passed cases assigned to this API leg
+        if: strategy.job-total == 10 && env.CI_SCOPE_BASELINE != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-qualification-evidence-${{ github.sha }}-${{ matrix.shard }}
+          path: .qualification/t12/api-shard-${{ matrix.shard }}/qualification-evidence/leg-${{ matrix.shard }}.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -1001,8 +1058,15 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Investigation rollout, 10k duplicates and capacity
-        run: bash scripts/qualification/run-investigation-rollout.sh --rollout
+      - name: Investigation rollout and 10k duplicate deliveries
+        env:
+          RUN_CAPACITY: ${{ needs.plan.outputs.rolloutCapacity }}
+        run: |
+          if [[ "$RUN_CAPACITY" == false ]]; then
+            bash scripts/qualification/run-investigation-rollout.sh --rollout-standard
+          else
+            bash scripts/qualification/run-investigation-rollout.sh --rollout
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -1030,6 +1094,7 @@ jobs:
       - name: Real rootless controller, nonce MySQL and runtime security gate
         env:
           CI_BENCHMARK_LEGACY: ${{ inputs.baseline == true }}
+          CI_SCOPE_REUSE_API_QUALIFICATION: ${{ needs.plan.outputs.reuseApiQualification == 'true' && '1' || '' }}
         run: bash scripts/qualification/run-rootless-sandbox.sh --runtime-only
       - uses: actions/upload-artifact@v4
         if: always()
@@ -1055,8 +1120,16 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: ${{ needs.plan.outputs.latencyFast != 'true' && 'pnpm' || '' }}
+      - name: Download this run's API case evidence
+        if: needs.plan.outputs.reuseApiQualification == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: api-qualification-evidence-${{ github.sha }}-*
+          path: ${{ runner.temp }}/api-qualification-evidence
+          merge-multiple: true
       - name: Require all selected checks before packaging
         env:
+          CI_API_QUALIFICATION_EVIDENCE_DIR: ${{ runner.temp }}/api-qualification-evidence
           CI_SELECTION: ${{ needs.plan.outputs.selection }}
           CI_NEEDS: ${{ toJSON(needs) }}
         run: node scripts/ci/check-gate.mjs --checks-only
@@ -1089,7 +1162,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: slide-${{ github.sha }}
+          name: ${{ needs.plan.outputs.rolloutCapacity == 'true' && 'slide' || 'ci-rehearsal' }}-${{ github.sha }}
           path: |
             .artifacts/*.tar.gz
             .artifacts/*.sha256
@@ -1108,8 +1181,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
+      - name: Download this run's API case evidence
+        if: needs.plan.outputs.reuseApiQualification == 'true' && needs.plan.outputs.artifact != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: api-qualification-evidence-${{ github.sha }}-*
+          path: ${{ runner.temp }}/api-qualification-evidence
+          merge-multiple: true
       - name: Validate selected checks and release result
         env:
+          CI_API_QUALIFICATION_EVIDENCE_DIR: ${{ runner.temp }}/api-qualification-evidence
           CI_SELECTION: ${{ needs.plan.outputs.selection }}
           CI_NEEDS: ${{ toJSON(needs) }}
         run: node scripts/ci/check-gate.mjs
