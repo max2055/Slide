@@ -36,9 +36,9 @@ it.each([
   for (let index = 0; index < 5; index++) update();
   expect(fetch).toHaveBeenCalledOnce();
   expect(root.textContent).toContain('可以开始对话');
-  root.querySelector<HTMLButtonElement>('.agent-chat__suggestion')!.click();
-  expect(onDraftChange).toHaveBeenCalledWith('查看实例运行状态');
-  expect(onSend).toHaveBeenCalledOnce();
+  root.querySelector<HTMLButtonElement>('.agent-chat__suggestions button')!.click();
+  expect(onDraftChange).toHaveBeenCalledWith('数据库连接数有异常吗？');
+  expect(onSend).not.toHaveBeenCalled();
   const input = root.querySelector<HTMLTextAreaElement>('textarea')!;
   input.value = '继续提问';
   input.dispatchEvent(new Event('input', { bubbles: true }));

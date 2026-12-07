@@ -25,7 +25,9 @@ import { TemplateBindingService, type TemplateBindingDeps } from './binding-serv
 import { registerMetricTemplateRoutes } from './routes.js';
 import { MysqlScheduleStore } from '../scheduler/store.js';
 import { MYSQL_BINDING_HOST_SQL } from '../bindings/mysql-host.js';
-import { encodeTemplatePendingPayload } from '../bindings/persistence-codec.js';
+import { decodeBindingPayload, encodeTemplateAppliedPayload, encodeTemplatePendingPayload } from '../bindings/persistence-codec.js';
+import type { TemplateCollectionPlan } from '../bindings/plan.js';
+import { configurationHistoryRecord } from '../policy/configuration-history.js';
 import type { ResourceBindingCandidate } from '../../contracts/metrics/templates.js';
 import { TRIAL_RECEIPT_INSERT_SQL } from '../bindings/trial-receipt-writer.js';
 import * as packageRunner from '../packages/runner.js';
@@ -96,6 +98,7 @@ const state = vi.hoisted(() => {
     operations: [] as Array<Record<string, unknown>>,
     /** One stored binding payload the status read returns; `null` is an unbound resource. */
     bindingPayload: null as string | null,
+    configurationHistory: [] as unknown[],
   };
 });
 
@@ -178,6 +181,9 @@ function fakeConnection() {
       if (key === normalize(MYSQL_BINDING_HOST_SQL.bindingRead)) {
         return state.bindingPayload === null ? [[], []] : [[{ payload: state.bindingPayload }], []];
       }
+      if (key.startsWith('SELECT payload FROM metric_policy_audit') && key.includes('$.configuration_history')) {
+        return [state.configurationHistory.map(payload => ({ payload })), []];
+      }
       if (key === normalize(MYSQL_BINDING_HOST_SQL.receiptRead)) {
         const receiptId = params[0] as string;
         const stored = state.receipts.get(receiptId) ?? pending.get(receiptId);
@@ -229,6 +235,7 @@ const reset = () => {
   state.statements = []; state.order = []; state.relationExists = true;
   state.receipts.clear(); state.beforeGetConnection = null; state.beforeInsert = null;
   state.operations = []; state.operationActors = []; state.bindingPayload = null;
+  state.configurationHistory = [];
   state.resolutionReleases = [];
   state.issue = state.issueDefault;
   pool = newPool();
@@ -236,14 +243,14 @@ const reset = () => {
 };
 
 describe('template binding status — the stored configuration', () => {
-  const storedPayload = (overrides: Record<string, unknown>, groupId: string | null): string => {
+  const storedPayload = (overrides: Record<string, unknown>, groupId: string | null, plan = state.plan as unknown as TemplateCollectionPlan): string => {
     const binding = {
       resource: { type: 'instance', id: 1 }, package: null, group_id: groupId, overrides,
       revision: 5, template_pins: [PIN],
     } as ResourceBindingCandidate;
     return encodeTemplatePendingPayload({
       binding, base_revision: 4, target_revision: 5, resolution_identity: HASH,
-      plan: state.plan as never, decided_at: AT, operation_key: 'op-238-status',
+      plan, decided_at: AT, operation_key: 'op-238-status',
       applied_revision: null, previous_resolution_identity: null, previous_effective: null, published_at: AT,
     });
   };
@@ -274,6 +281,99 @@ describe('template binding status — the stored configuration', () => {
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ source: 'unbound', revision: null, application: null,
       template_pins: [], pending: null, configuration: null, effective: null, published_at: null });
+  });
+
+  it('reports the prior applied template and cadence while a new version is pending', async () => {
+    reset();
+    const previousPin = { ...PIN, template_id: 'tpl-applied', content_hash: `sha256:${'c'.repeat(64)}` };
+    const previousPlan = { ...state.plan, settings: { ...state.plan.settings, interval_ms: 90000 },
+      parameters: [{ pin: previousPin, parameters: [] }] };
+    state.bindingPayload = encodeTemplatePendingPayload({
+      binding: { resource: { type: 'instance', id: 1 }, package: null, group_id: null,
+        overrides: {}, revision: 5, template_pins: [PIN] },
+      base_revision: 4, target_revision: 5, resolution_identity: HASH, plan: state.plan as never,
+      decided_at: AT, operation_key: 'op-238-effective-status', applied_revision: 4, previous_resolution_identity: HASH,
+      previous_effective: { source: 'template', revision: 4, resolution_identity: HASH, plan: previousPlan as never }, published_at: AT,
+    });
+    const response = await ask();
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ revision: 5, application: { status: 'pending', applied_revision: 4 }, template_pins: [PIN],
+      effective: { revision: 4, resolution_identity: HASH, template_pins: [previousPin], interval_ms: 90000,
+        configuration: { settings: { interval_ms: 90000 }, setting_sources: {} } } });
+    expect(response.json().effective.configuration).not.toHaveProperty('group_id');
+  });
+
+  it('reads configuration origins for the previous applied revision from its verified audit', async () => {
+    reset();
+    const previousPin = { ...PIN, version: 2 };
+    const previousIdentity = `sha256:${'d'.repeat(64)}`;
+    const metric = { id: 'db.uptime_seconds', semantic_version: '1.0.0' };
+    const parameter = { name: 'interval_ms', type: 'integer', default: 60000, override: 90000, effective: 90000, source: 'override' } as const;
+    const settings = { ...state.plan.settings, interval_ms: 90000 };
+    const previousPlan = { ...state.plan, identity: previousIdentity, revision: 3, settings,
+      parameters: [{ pin: previousPin, parameters: [parameter] }],
+      excluded: [{ pin: previousPin, template_id: previousPin.template_id, item_id: 'uptime', item_version: 1,
+        release: { id: 'mysql-basic', version: '1.0.0', digest: HASH }, metric, decision: 'disabled',
+        reason: 'metric_disabled', blocking: false,
+        capability: { resource_id: '1', metric, status: 'supported', method: 'sql',
+          basis: [{ kind: 'resource', evidence: 'fixture' }], evaluated_at: AT, valid_until: AT },
+      }],
+    } as unknown as TemplateCollectionPlan;
+    const historical = encodeTemplatePendingPayload({
+      binding: { resource: { type: 'instance', id: 1 }, package: null, group_id: 'prior-group',
+        overrides: { interval_ms: { mode: 'set', value: 90000 }, metrics: { 'db.uptime_seconds@1.0.0': 'disable' } },
+        revision: 4, template_pins: [previousPin] },
+      base_revision: 3, target_revision: 4, resolution_identity: previousIdentity, plan: previousPlan,
+      decided_at: AT, operation_key: 'op-238-history-status', applied_revision: null, previous_resolution_identity: null,
+      previous_effective: null, published_at: AT,
+    });
+    state.configurationHistory = [configurationHistoryRecord(historical, 'publication', AT)];
+    state.bindingPayload = encodeTemplatePendingPayload({
+      binding: { resource: { type: 'instance', id: 1 }, package: null, group_id: 'next-group', overrides: { enabled: 'disable' },
+        revision: 5, template_pins: [PIN] },
+      base_revision: 4, target_revision: 5, resolution_identity: HASH, plan: state.plan as never,
+      decided_at: AT, operation_key: 'op-238-next-status', applied_revision: 4, previous_resolution_identity: previousIdentity,
+      previous_effective: { source: 'template', revision: 4, resolution_identity: previousIdentity, plan: { ...previousPlan, revision: 4 } },
+      published_at: AT,
+    });
+    const response = await ask();
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ configuration: { group_id: 'next-group' }, effective: { configuration: {
+      settings, setting_sources: { interval_ms: 'resource' }, group_id: 'prior-group',
+      metrics: [{ metric, decision: 'disabled', reason: 'metric_disabled', override: 'disable', source: 'resource' }],
+      parameters: [{ pin: previousPin, parameters: [parameter] }],
+    } } });
+    expect(response.json().effective.configuration.setting_sources).toEqual({ interval_ms: 'resource' });
+    expect(state.statements.some(sql => sql.includes('metric_policy_groups') || isWrite(sql))).toBe(false);
+  });
+
+  it('reads known defaults and explicit overrides of a currently applied revision without querying history', async () => {
+    reset();
+    const parameters = [{ pin: PIN, parameters: [{ name: 'interval_ms', type: 'integer' as const, default: 60000,
+      override: null, effective: 60000, source: 'default' as const }] }];
+    const plan = { ...state.plan, settings: { ...state.plan.settings, enabled: true }, parameters } as unknown as TemplateCollectionPlan;
+    const decoded = decodeBindingPayload(storedPayload({ enabled: 'enable' }, null, plan));
+    if (decoded.kind !== 'template_pending') throw new Error('expected native binding');
+    state.bindingPayload = encodeTemplateAppliedPayload(decoded, { at: AT, sample_ids: ['sample'], attempt_ids: ['attempt'] });
+    const response = await ask();
+    expect(response.statusCode).toBe(200);
+    expect(response.json().effective).toMatchObject({ source: 'template', revision: 5, configuration: {
+      settings: { interval_ms: 60000, enabled: true }, group_id: null, parameters,
+      setting_sources: { enabled: 'resource', interval_ms: 'template', timeout_ms: 'package', max_concurrency: 'platform' },
+    } });
+    expect(state.statements.some(sql => sql.includes('metric_policy_audit') || sql.includes('metric_policy_groups') || isWrite(sql))).toBe(false);
+  });
+
+  it('leaves origins unknown when old overrides cannot be parsed', async () => {
+    reset();
+    const plan = { ...state.plan, parameters: [{ pin: PIN, parameters: [] }] } as unknown as TemplateCollectionPlan;
+    const decoded = decodeBindingPayload(storedPayload({ interval_ms: 90000 }, null, plan));
+    if (decoded.kind !== 'template_pending') throw new Error('expected native binding');
+    state.bindingPayload = encodeTemplateAppliedPayload(decoded, { at: AT, sample_ids: ['sample'], attempt_ids: ['attempt'] });
+    const response = await ask();
+    expect(response.statusCode).toBe(200);
+    expect(response.json().effective.configuration).toMatchObject({ group_id: null, settings: { interval_ms: 60000 } });
+    expect(response.json().effective.configuration.setting_sources).toEqual({});
   });
 });
 

@@ -396,7 +396,7 @@ export class TemplateGovernance {
           const refreshCapability = status.source === 'template'
             && (action === 'retry' || stable(status.template_pins) !== stable(item.candidate.template_pins));
           if (status.source === 'unbound' || refreshCapability) {
-            await this.binding.probe(actor, ref, body, refreshCapability);
+            await this.binding.probe(actor, ref, body);
           }
           await this.binding.preview(actor, ref, body);
           await this.binding.trial(actor, ref, body, refreshCapability);

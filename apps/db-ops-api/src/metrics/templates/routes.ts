@@ -15,7 +15,7 @@
  * with the shared resource relation store, and every rejection is one stable code.
  */
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
-import type { Pool } from 'mysql2/promise';
+import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { z } from 'zod';
 import type { ActorContext } from '../../auth/actor-context.js';
 import { ActorAuthenticationError, actorContextService } from '../../auth/actor-context.js';
@@ -35,13 +35,96 @@ import {
 } from './binding-service.js';
 import { CollectNowService } from './collect-now.js';
 import { templatePinOf, RepinError } from './repin.js';
-import { parsePackageReleaseRef } from './model.js';
+import { canonicalKey, packageReleaseRef, parsePackageReleaseRef, type TemplateVersion } from './model.js';
+import { configuredRetention, DEFAULT_TREND_RETENTION_MS } from '../retention.js';
 import { BindingCandidateError } from '../bindings/compile.js';
 import { BindingPreflightError } from '../bindings/preflight.js';
 import { TemplateResolutionError } from '../bindings/resolve.js';
 
 const registry = createConfigurationRegistry();
 const productionPool = (): Pool | null => dbConnection.getPool();
+const releases = new Map(registry.list().map(release => [packageReleaseRef(release.package), release]));
+
+const compositionEntrySchema = z.union([
+  z.object({ release: z.string() }),
+  z.object({ package: z.object({ id: z.string(), version: z.string(), digest: z.string() }) }),
+]);
+function decodeComposition(value: unknown) {
+  const entries: unknown = typeof value === 'string' ? JSON.parse(value) : value;
+  if (!Array.isArray(entries)) return [];
+  return entries.map(entry => {
+    const parsed = compositionEntrySchema.safeParse(entry);
+    if (!parsed.success) return undefined;
+    return releases.get('release' in parsed.data ? parsed.data.release : packageReleaseRef(parsed.data.package));
+  });
+}
+
+const resourceTypesOf = (composition: ReturnType<typeof decodeComposition>) =>
+  [...new Set(composition.flatMap(release => release ? [release.package.resource_type] : []))];
+
+function defaultIntervalOf(explicit: number | null, composition: ReturnType<typeof decodeComposition>) {
+  if (explicit !== null) return explicit;
+  const periods = new Set(composition.map(release => release?.recommendations.interval_ms ?? null));
+  return periods.size === 1 ? [...periods][0] ?? null : null;
+}
+
+function catalogInteger(value: unknown): number | null {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) return null;
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number >= 0 ? number : null;
+}
+
+function buildVersionDetail(version: TemplateVersion) {
+  const composition = decodeComposition(version.package_composition);
+  const parameter = version.aggregate.parameters.defaults.interval_ms;
+  const explicitInterval = typeof parameter === 'number' && Number.isSafeInteger(parameter) && parameter > 0 ? parameter : null;
+  const itemRefs = new Map(version.aggregate.items.map(item => [item.item_id, item]));
+  const definitionsByRelease = new Map<string, Map<string, ReturnType<typeof registry.catalog>[number]>>();
+  let retention: ReturnType<typeof configuredRetention> | null = null;
+  try { retention = configuredRetention(); } catch { /* Invalid platform configuration leaves defaults unknown. */ }
+
+  return {
+    template_id: version.template_id, version: version.version, status: version.status,
+    content_hash: version.content_hash, package_composition: version.package_composition,
+    resource_types: resourceTypesOf(composition), default_interval_ms: defaultIntervalOf(explicitInterval, composition),
+    trigger_refs: version.aggregate.triggers, discovery_rules: version.aggregate.discovery_rules ?? [],
+    items: version.items.map(item => {
+      const ref = itemRefs.get(item.item_id);
+      const releaseRef = item.collector_ref.package_release;
+      const release = releases.get(releaseRef);
+      const key = canonicalKey(item.canonical_metric);
+      const collector = release?.package.collectors.find(candidate => candidate.implementation_ref === item.collector_ref.implementation_id
+        && candidate.mappings.some(mapping => canonicalKey(mapping.metric) === key));
+      let definitions = definitionsByRelease.get(releaseRef);
+      if (release && !definitions) {
+        definitions = new Map(registry.catalog(parsePackageReleaseRef(releaseRef)).map(definition => [canonicalKey(definition), definition]));
+        definitionsByRelease.set(releaseRef, definitions);
+      }
+      const valueType = definitions?.get(key)?.value_type;
+      const packageInterval = release?.recommendations.interval_ms;
+      const historyDefault = retention && (valueType ? retention.valueTypeMs?.[valueType] ?? retention.historyMs
+        : Object.keys(retention.valueTypeMs ?? {}).length === 0 ? retention.historyMs : null);
+      const trendsDefault = retention && (valueType ? retention.trendValueTypeMs?.[valueType] ?? retention.trendMs ?? DEFAULT_TREND_RETENTION_MS
+        : Object.keys(retention.trendValueTypeMs ?? {}).length === 0 ? retention.trendMs ?? DEFAULT_TREND_RETENTION_MS : null);
+      const tier = (configured: number | undefined, fallback: number | null) => ({
+        duration_ms: configured ?? fallback,
+        source: configured !== undefined ? 'item' : fallback !== null ? 'platform' : 'unknown',
+      });
+      return {
+        item_id: item.item_id, version: item.version, display_name: item.display_name,
+        canonical_metric: item.canonical_metric, unit: item.unit, dimensions: item.dimensions,
+        collector_ref: item.collector_ref, collector_method: collector?.method ?? null,
+        interval_ms: ref?.interval_ms ?? explicitInterval ?? packageInterval ?? null,
+        interval_source: ref?.interval_ms !== undefined ? 'item' : explicitInterval !== null ? 'template'
+          : packageInterval !== undefined ? 'package' : 'unknown',
+        retention_policy: { history: tier(ref?.retention?.history_ms, historyDefault), trends: tier(ref?.retention?.trends_ms, trendsDefault) },
+      };
+    }),
+    parameters: version.aggregate.parameters,
+    source_chain: version.source_chain,
+    published_at: version.published_at,
+  };
+}
 
 /** The generated JSON schema of one public component; the route and OpenAPI share it. */
 const json = (name: keyof typeof metricJsonSchemas): Record<string, unknown> => metricJsonSchemas[name] as Record<string, unknown>;
@@ -162,6 +245,8 @@ export async function registerMetricTemplateRoutes(
     try {
       const repository = poolTemplatePort(pool);
       const requestedLimit = params.limit ?? 20;
+      type CatalogVersion = { version: number; content_hash: string; status: string; package_composition: unknown;
+        item_count: unknown; trigger_count: unknown; discovery_count: unknown; interval_ms: unknown };
       const templates: Array<{
         template_id: string;
         name: string;
@@ -169,6 +254,8 @@ export async function registerMetricTemplateRoutes(
         current_published_version: number | null;
         resource_types: Array<'instance' | 'server' | 'network_device'>;
         versions: Array<{ version: number; content_hash: string; status: string }>;
+        current_version_summary: { version: number; item_count: number | null; trigger_count: number | null;
+          discovery_count: number | null; default_interval_ms: number | null } | null;
       }> = [];
       let scanCursor = params.cursor;
       let exhausted = false;
@@ -180,52 +267,37 @@ export async function registerMetricTemplateRoutes(
           limit: params.resource_type ? 50 : Math.min(100, requestedLimit + 1),
         });
         const ids = page.items.map(summary => summary.template_id);
-        const versionsByTemplate = new Map<string, Array<{ version: number; content_hash: string; status: string; package_composition: unknown }>>();
+        const versionsByTemplate = new Map<string, CatalogVersion[]>();
         if (ids.length > 0) {
-          const [rows] = await pool.execute<Array<any>>(
-            `SELECT template_id, version, content_hash, status, package_composition
+          const [rows] = await pool.execute<Array<RowDataPacket & CatalogVersion & { template_id: string }>>(
+            `SELECT template_id, version, content_hash, status, package_composition,
+                    CASE WHEN JSON_TYPE(JSON_EXTRACT(aggregate, '$.items')) = 'ARRAY'
+                      THEN JSON_LENGTH(aggregate, '$.items') END AS item_count,
+                    CASE WHEN JSON_TYPE(JSON_EXTRACT(aggregate, '$.triggers')) = 'ARRAY'
+                      THEN JSON_LENGTH(aggregate, '$.triggers') END AS trigger_count,
+                    CASE WHEN JSON_TYPE(JSON_EXTRACT(aggregate, '$.discovery_rules')) = 'ARRAY'
+                      THEN JSON_LENGTH(aggregate, '$.discovery_rules')
+                      WHEN JSON_TYPE(aggregate) = 'OBJECT' AND JSON_EXTRACT(aggregate, '$.discovery_rules') IS NULL
+                      THEN 0 END AS discovery_count,
+                    CASE WHEN JSON_TYPE(JSON_EXTRACT(aggregate, '$.parameters.defaults.interval_ms')) = 'INTEGER'
+                      THEN JSON_UNQUOTE(JSON_EXTRACT(aggregate, '$.parameters.defaults.interval_ms')) END AS interval_ms
                FROM metric_template_versions
               WHERE template_id IN (${ids.map(() => '?').join(',')})
               ORDER BY template_id ASC, version ASC`,
             ids,
           );
           for (const row of rows) {
-            const tid = String(row.template_id);
+            const tid = row.template_id;
             const list = versionsByTemplate.get(tid) ?? [];
-            list.push({
-              version: Number(row.version),
-              content_hash: String(row.content_hash),
-              status: String(row.status),
-              package_composition: typeof row.package_composition === 'string'
-                ? JSON.parse(row.package_composition) : row.package_composition,
-            });
+            list.push(row);
             versionsByTemplate.set(tid, list);
           }
         }
         for (const summary of page.items) {
           const versions = versionsByTemplate.get(summary.template_id) ?? [];
           const current = versions.find(v => v.version === summary.current_published_version) ?? versions.at(-1);
-          const composition = Array.isArray(current?.package_composition) ? current.package_composition : [];
-          const types = new Set<'instance' | 'server' | 'network_device'>();
-          for (const entry of composition) {
-            if (typeof entry?.release === 'string') {
-              try {
-                const release = registry.get(parsePackageReleaseRef(entry.release));
-                types.add(release.package.resource_type);
-              } catch { /* ignore unknown package */ }
-              continue;
-            }
-            const pkgId = typeof entry?.package?.id === 'string' ? entry.package.id : null;
-            const pkgVer = typeof entry?.package?.version === 'string' ? entry.package.version : null;
-            const pkgDigest = typeof entry?.package?.digest === 'string' ? entry.package.digest : null;
-            if (pkgId && pkgVer && pkgDigest) {
-              try {
-                const release = registry.get({ id: pkgId, version: pkgVer, digest: pkgDigest });
-                types.add(release.package.resource_type);
-              } catch { /* ignore unknown package */ }
-            }
-          }
-          const resourceTypes = [...types];
+          const composition = decodeComposition(current?.package_composition);
+          const resourceTypes = resourceTypesOf(composition);
           if (params.resource_type && !resourceTypes.includes(params.resource_type)) {
             continue;
           }
@@ -233,6 +305,11 @@ export async function registerMetricTemplateRoutes(
             template_id: summary.template_id, name: summary.name, status: summary.status,
             current_published_version: summary.current_published_version ?? null,
             resource_types: resourceTypes,
+            current_version_summary: current ? {
+              version: current.version, item_count: catalogInteger(current.item_count),
+              trigger_count: catalogInteger(current.trigger_count), discovery_count: catalogInteger(current.discovery_count),
+              default_interval_ms: defaultIntervalOf(catalogInteger(current.interval_ms) || null, composition),
+            } : null,
             versions: versions.map(version => ({ version: version.version, content_hash: version.content_hash,
               status: version.status })),
           });
@@ -266,20 +343,11 @@ export async function registerMetricTemplateRoutes(
       const params = request.params as { templateId: string; version: string };
       if (!/^\d+$/.test(params.version)) return reply.code(400).send({ error: 'TEMPLATE_BINDING_INPUT_INVALID' });
       try {
-        const version = await poolTemplatePort(pool).getVersion(params.templateId, Number(params.version));
+        const repository = poolTemplatePort(pool);
+        const version = await repository.getVersion(params.templateId, Number(params.version));
         if (!version) return reply.code(404).send({ error: 'TEMPLATE_VERSION_NOT_FOUND' });
-        return {
-          template_id: version.template_id, version: version.version, status: version.status,
-          content_hash: version.content_hash, package_composition: version.package_composition,
-          items: version.items.map(item => ({
-            item_id: item.item_id, version: item.version, display_name: item.display_name,
-            canonical_metric: item.canonical_metric, unit: item.unit, dimensions: item.dimensions,
-            collector_ref: item.collector_ref,
-          })),
-          parameters: version.aggregate.parameters,
-          source_chain: version.source_chain,
-          published_at: version.published_at,
-        };
+        const template = await repository.getTemplate(params.templateId);
+        return { ...buildVersionDetail(version), template_name: template?.name };
       } catch {
         return reply.code(500).send({ error: 'TEMPLATE_VERSION_FAILED' });
       }

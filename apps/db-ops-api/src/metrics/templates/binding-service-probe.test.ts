@@ -4,14 +4,15 @@
  * The resource has no binding row. What is proven here is the *order and shape*
  * of the real seam: the exact pinned collectors are read once per release through
  * the accepted runner, the live grant is re-read before/after the reads, and only
- * then is one evidence row written. A refusal, a failed read or a bound resource
- * writes nothing. The real database/read-only target chain is proven separately.
+ * then is one evidence row written. A refusal or failed read writes nothing.
+ * Candidates against a bound resource are fenced to its exact native revision.
  */
 import { describe, expect, it, vi } from 'vitest';
 import type { ActorContext } from '../../auth/actor-context.js';
 import type { Pool } from 'mysql2/promise';
 import type { ResourceBindingCandidate } from '../../contracts/metrics/templates.js';
-import { TemplateBindingService } from './binding-service.js';
+import type { Capability, NormalizedObservation } from '../../contracts/metrics/index.js';
+import { TemplateBindingService, type TemplateBindingDeps } from './binding-service.js';
 import { encodeTemplatePendingPayload, encodeTemplateStoppedPayload } from '../bindings/persistence-codec.js';
 import { PolicyError } from '../policy/model.js';
 
@@ -31,6 +32,9 @@ const state = vi.hoisted(() => ({
   liveCalls: 0,
   liveRevokedAfter: Number.POSITIVE_INFINITY,
   resolved: null as unknown,
+  bindingCapabilities: [] as Capability[],
+  resolvedCapabilities: [] as Capability[],
+  beforeFinalCandidateRead: null as (() => Promise<void>) | null,
 }));
 
 vi.mock('../packages/runner.js', () => ({
@@ -41,11 +45,14 @@ vi.mock('../packages/runner.js', () => ({
 }));
 vi.mock('../bindings/resolve.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../bindings/resolve.js')>();
-  return { ...actual, resolveTemplateBinding: async () => state.resolved };
+  return { ...actual, resolveTemplateBinding: async (_candidate: unknown, context: { capabilities: Capability[] }) => {
+    state.resolvedCapabilities = context.capabilities;
+    return state.resolved;
+  } };
 });
 vi.mock('../bindings/plan.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../bindings/plan.js')>();
-  return { ...actual, buildTemplateCollectionPlan: () => ({}) };
+  return { ...actual, buildTemplateCollectionPlan: () => ({ releases: [] }) };
 });
 vi.mock('../scheduler/store.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../scheduler/store.js')>();
@@ -61,6 +68,10 @@ const admin: ActorContext = {
   instanceScopes: { 11: 'admin' }, requestId: 'req-max238-probe',
 };
 const resource = { type: 'instance' as const, id: '11', attributes: {} };
+const server = { type: 'server' as const, id: '11', attributes: {} };
+const filesystemRelease = { id: 'linux-filesystem-discovery', version: '2.0.0', digest: hash('d') };
+const filesystemUsed = { id: 'linux.filesystem.discovered_used_bytes', semantic_version: '1.0.0' };
+const filesystemInodes = { id: 'linux.filesystem.discovered_inode_available_percent', semantic_version: '1.0.0' };
 const capability = () => ({
   resource_id: '11', metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' }, status: 'supported' as const, method: 'sql' as const,
   basis: [{ kind: 'method' as const, evidence: 'fixed_read_succeeded' }], evaluated_at: AT,
@@ -102,13 +113,35 @@ const resolution = () => ({
   excluded: [], executable: false,
 });
 
-function storedBinding(stopped = false) {
+const filesystemCapability = (metric: Capability['metric']): Capability => ({ ...capability(), metric, method: 'ssh' });
+
+function filesystemResolution(metrics: Capability['metric'][], version = filesystemRelease.version) {
+  const base = resolution();
+  const release = { ...filesystemRelease, version };
+  const release_ref = `${release.id}@${release.version}#${release.digest}`;
+  const collector = { ...base.releases[0].collectors[0], release, release_ref, collector_id: 'dynamic-members',
+    implementation_id: `builtin:linux.filesystem-discovery.v${version === '1.0.0' ? '1' : '2'}`, method: 'ssh' };
+  return { ...base, resource: server, revision: 1, releases: [{ ...base.releases[0], release, release_ref,
+    collectors: [{ ...collector, items: metrics.map((metric, index) => ({ ...collector.items[0], item_id: `fs-${index}`,
+      canonical_metric: metric, unit: metric.id === filesystemUsed.id ? 'By' : '%', release, release_ref,
+      collector_id: collector.collector_id, implementation_id: collector.implementation_id, method: collector.method })) }],
+  }] };
+}
+
+const filesystemObservation = (metric: Capability['metric'], value: NormalizedObservation['value'],
+  quality: NormalizedObservation['quality'] = { status: 'good', reason: 'none' }) => ({
+  resource_type: 'server', resource_id: '11', metric, unit: metric.id === filesystemUsed.id ? 'By' : '%', value, quality,
+  source: { collector_id: 'dynamic-members' },
+  versions: { package_id: filesystemRelease.id, package_version: filesystemRelease.version, config_revision: 1 },
+});
+
+function storedBinding(stopped = false, type: 'instance' | 'server' = 'instance') {
   const payload = encodeTemplatePendingPayload({
-    binding: { resource: { type: 'instance', id: 11 }, revision: 1, package: null, group_id: null,
+    binding: { resource: { type, id: 11 }, revision: 1, package: null, group_id: null,
       template_pins: stopped ? [] : [PIN], overrides: stopped ? { enabled: 'disable' } : {} },
     base_revision: 0, target_revision: 1, resolution_identity: hash('a'),
     plan: { kind: 'template_collection_plan', internal: true, persisted: false, applied: false,
-      executable: !stopped, identity: hash('a'), resource: { type: 'instance', id: '11' }, revision: 0,
+      executable: !stopped, identity: hash('a'), resource: { type, id: '11' }, revision: 0,
       settings: { ...resolution().settings, enabled: !stopped }, parameters: [], triggers: [], releases: [], excluded: [],
       budget: { estimate: true, request_unit: 'logical_reads', estimated_series_upper_bound: 0,
         max_series_per_resource: 100, requests_per_hour_estimate: 0 } } as never,
@@ -118,11 +151,27 @@ function storedBinding(stopped = false) {
   return stopped ? encodeTemplateStoppedPayload(payload) : payload;
 }
 
-function fakePool() {
+function fakePool(type: 'instance' | 'server') {
+  const stagedEvidence = new Map<string, unknown>();
+  let evidenceReadBack = false;
+  const bindingRow = () => state.bound ? [{ stopped_payload: storedBinding(state.stopped, type) }] : [];
+  const targetRow = (sql: string) => {
+    if (/^SELECT host, port, username, db_type, database_name, password_encrypted FROM database_instances/.test(sql)) {
+      return [{ host: '127.0.0.1', port: 13421, username: 'target_ro', db_type: 'mysql',
+        database_name: 'slide_target', password_encrypted: state.credentialVersion }];
+    }
+    if (/^SELECT host, port, credential_type, ssh_trust_mode, host_key_fingerprint, credential_encrypted FROM servers/.test(sql)) {
+      return [{ host: '127.0.0.1', port: 2222, credential_type: 'password', credential_encrypted: state.credentialVersion }];
+    }
+  };
   const connection = {
     async beginTransaction() { return undefined; },
-    async commit() { return undefined; },
-    async rollback() { return undefined; },
+    async commit() {
+      for (const [key, row] of stagedEvidence) state.evidenceRows.set(key, row);
+      stagedEvidence.clear();
+      evidenceReadBack = false;
+    },
+    async rollback() { stagedEvidence.clear(); evidenceReadBack = false; },
     release() { return undefined; },
     destroy() { return undefined; },
     async execute(sql: string, params: unknown[] = []): Promise<[unknown, unknown]> {
@@ -130,30 +179,33 @@ function fakePool() {
       if (/^SET TRANSACTION ISOLATION LEVEL READ COMMITTED$/i.test(key)) return [{}, []];
       if (/^INSERT INTO metric_capability_evidence/.test(key)) {
         state.evidenceWrites.push({ sql: key, params });
-        state.evidenceRows.set(String(params[0]), JSON.parse(String(params[1])) as unknown);
+        stagedEvidence.set(String(params[0]), JSON.parse(String(params[1])) as unknown);
         return [{ affectedRows: 1 }, []];
       }
       if (/^SELECT payload FROM metric_capability_evidence/.test(key)) {
         if (state.evidenceQueryFails) throw new Error('driver detail');
-        return [state.evidenceRows.has(String(params[0])) ? [{ payload: JSON.stringify(state.evidenceRows.get(String(params[0]))) }] : [], []];
+        const evidenceKey = String(params[0]);
+        const evidence = stagedEvidence.get(evidenceKey) ?? state.evidenceRows.get(evidenceKey);
+        if (stagedEvidence.has(evidenceKey)) evidenceReadBack = true;
+        return [evidence ? [{ payload: JSON.stringify(evidence) }] : [], []];
       }
-      if (/^SELECT host, port, username, db_type, database_name, password_encrypted FROM database_instances/.test(key)) {
-        return [[{ host: '127.0.0.1', port: 13421, username: 'target_ro', db_type: 'mysql',
-          database_name: 'slide_target', password_encrypted: state.credentialVersion }], []];
+      const target = targetRow(key);
+      if (target) return [target, []];
+      if (/^SELECT payload AS stopped_payload FROM metric_policy_bindings/.test(key)) {
+        if (evidenceReadBack) await state.beforeFinalCandidateRead?.();
+        return [bindingRow(), []];
       }
-      if (/^SELECT payload AS stopped_payload FROM metric_policy_bindings/.test(key)) return [state.bound ? [{ stopped_payload: storedBinding(state.stopped) }] : [], []];
       throw new Error(`unexpected ${key}`);
     },
   };
   return {
     async execute(sql: string, params: unknown[] = []): Promise<[unknown, unknown]> {
       const key = sql.replace(/\s+/g, ' ').trim();
-      if (/^SELECT host, port, username, db_type, database_name, password_encrypted FROM database_instances/.test(key)) {
-        return [[{ host: '127.0.0.1', port: 13421, username: 'target_ro', db_type: 'mysql',
-          database_name: 'slide_target', password_encrypted: state.credentialVersion }], []];
-      }
-      if (/^SELECT payload AS stopped_payload FROM metric_policy_bindings/.test(key)) return [state.bound ? [{ stopped_payload: storedBinding(state.stopped) }] : [], []];
-      if (/^SELECT capabilities, payload FROM metric_policy_bindings/.test(key)) return [state.bound ? [{ capabilities: [], payload: storedBinding(state.stopped) }] : [], []];
+      const target = targetRow(key);
+      if (target) return [target, []];
+      if (/^SELECT payload AS stopped_payload FROM metric_policy_bindings/.test(key)) return [bindingRow(), []];
+      if (/^SELECT capabilities, payload FROM metric_policy_bindings/.test(key)) return [state.bound
+        ? [{ capabilities: state.bindingCapabilities, payload: storedBinding(state.stopped, type) }] : [], []];
       if (/^SELECT payload FROM metric_capability_evidence/.test(key)) {
         if (state.evidenceQueryFails) throw new Error('driver detail');
         return [state.evidenceRows.has(String(params[0])) ? [{ payload: JSON.stringify(state.evidenceRows.get(String(params[0]))) }] : [], []];
@@ -164,20 +216,23 @@ function fakePool() {
   } as unknown as Pool;
 }
 
-function service(overrides: { access?: () => Promise<unknown>; live?: () => Promise<ActorContext> } = {}) {
-  const pool = fakePool();
+function service(overrides: { access?: () => Promise<unknown>; live?: () => Promise<ActorContext>;
+  liveOn?: TemplateBindingDeps['reloadOn']; resource?: typeof resource | typeof server } = {}) {
+  const target = overrides.resource ?? resource;
+  const pool = fakePool(target.type);
   return new TemplateBindingService({
     pool: () => pool,
     registry: {} as never,
-    access: { resolve: overrides.access ?? (async () => ({ resource, credential_ref: 'credential:asset-instance-11',
+    access: { resolve: overrides.access ?? (async () => ({ resource: target, credential_ref: `credential:asset-${target.type}-11`,
       evidence: {}, resolve: async () => { throw new Error('not used'); } })) } as never,
     clock: () => new Date(AT),
-    inventory: async () => ({ ...resource, attributes: {} }) as never,
+    inventory: async () => ({ ...target, attributes: {} }) as never,
     reload: overrides.live ?? (async () => {
       state.liveCalls++;
       if (state.liveCalls > state.liveRevokedAfter) throw new PolicyError('TEMPLATE_BINDING_FORBIDDEN', 403);
       return admin;
     }),
+    reloadOn: overrides.liveOn,
     relations: { exists: async () => true } as never,
   });
 }
@@ -189,6 +244,8 @@ describe('bootstrap probe wiring', () => {
     state.runs = []; state.bound = false; state.stopped = false; state.evidenceWrites = []; state.evidenceRows.clear();
     state.credentialVersion = 'fixture-ciphertext-v1'; state.evidenceQueryFails = false;
     state.liveCalls = 0; state.liveRevokedAfter = Number.POSITIVE_INFINITY;
+    state.bindingCapabilities = []; state.resolvedCapabilities = [];
+    state.beforeFinalCandidateRead = null;
     state.resolved = resolution();
     state.runResult = () => ({ decision: 'attempted', observations: [], attempts: [], capabilities: [capability()] });
   };
@@ -213,7 +270,7 @@ describe('bootstrap probe wiring', () => {
     expect(state.evidenceWrites).toHaveLength(1);
   });
 
-  it('a bound resource never gets bootstrap evidence', async () => {
+  it('a bound resource never gets evidence for a stale revision', async () => {
     reset(); state.bound = true;
     await expect(service().probe(admin, { type: 'instance', id: 11 }, body()))
       .rejects.toMatchObject({ code: 'TEMPLATE_BINDING_ALREADY_BOUND' });
@@ -221,21 +278,118 @@ describe('bootstrap probe wiring', () => {
     expect(state.evidenceWrites).toHaveLength(0);
   });
 
-  it('a rollout can probe only the exact active revision without replacing its binding', async () => {
+  it('a native candidate can probe the exact active revision without replacing its binding', async () => {
     reset(); state.bound = true;
     const binding = service();
     const ref = { type: 'instance' as const, id: 11 };
-    await expect(binding.probe(admin, ref, body(), true))
+    await expect(binding.probe(admin, ref, body()))
       .rejects.toMatchObject({ code: 'TEMPLATE_BINDING_ALREADY_BOUND' });
     expect(state.runs).toHaveLength(0);
 
     const input = { ...body(), expected_revision: 1 };
-    await expect(binding.probe(admin, ref, input))
-      .rejects.toMatchObject({ code: 'TEMPLATE_BINDING_ALREADY_BOUND' });
-    const candidate = await binding.probe(admin, ref, input, true);
+    const candidate = await binding.probe(admin, ref, input);
     expect(candidate.revision).toBe(1);
     expect(state.runs).toHaveLength(1);
     expect(state.evidenceWrites).toHaveLength(1);
+  });
+
+  it('resolves an active edit with the exact probe evidence and keeps the binding facts for a different draft', async () => {
+    reset(); state.bound = true;
+    const oldCapability = { ...capability(), metric: { id: 'db.old_metric', semantic_version: '1.0.0' } };
+    state.bindingCapabilities = [oldCapability];
+    const binding = service();
+    const ref = { type: 'instance' as const, id: 11 };
+    const input = { ...body(), expected_revision: 1 };
+    await binding.preview(admin, ref, input);
+    expect(state.resolvedCapabilities).toEqual([oldCapability]);
+
+    await binding.probe(admin, ref, input);
+    await binding.preview(admin, ref, input);
+    expect(state.resolvedCapabilities).toEqual([capability()]);
+    expect(state.bindingCapabilities).toEqual([oldCapability]);
+
+    await binding.preview(admin, ref, { ...input, overrides: { interval_ms: { mode: 'set', value: 30000 } } });
+    expect(state.resolvedCapabilities).toEqual([oldCapability]);
+    await binding.preview({ ...admin, userId: 9 }, ref, input);
+    expect(state.resolvedCapabilities).toEqual([oldCapability]);
+  });
+
+  it.each(['1.0.0', '2.0.0'])('records missing filesystem samples for exact release %s instead of falling back to old support', async version => {
+    reset(); state.bound = true;
+    const staleSupport = filesystemCapability(filesystemUsed);
+    state.bindingCapabilities = [staleSupport];
+    state.resolved = filesystemResolution([filesystemUsed], version);
+    state.runResult = () => ({ decision: 'attempted', observations: [], attempts: [], capabilities: [staleSupport] });
+    const binding = service({ resource: server });
+    const ref = { type: 'server' as const, id: 11 };
+    const input = { ...body(), expected_revision: 1 };
+
+    const result = await binding.probe(admin, ref, input);
+    expect(result.capabilities).toEqual([{ ...staleSupport, status: 'unknown',
+      basis: [...staleSupport.basis, { kind: 'method', evidence: 'filesystem_sample_unavailable' }] }]);
+    expect(state.evidenceRows.size).toBe(1);
+    expect(state.bindingCapabilities).toEqual([staleSupport]);
+    await binding.preview(admin, ref, input);
+    expect(state.resolvedCapabilities).toEqual(result.capabilities);
+  });
+
+  it('accepts a real zero filesystem value and keeps btrfs-only inode evidence unknown', async () => {
+    reset(); state.bound = true;
+    state.resolved = filesystemResolution([filesystemUsed, filesystemInodes]);
+    const used = filesystemCapability(filesystemUsed), inodes = filesystemCapability(filesystemInodes);
+    const validInode = filesystemObservation(filesystemInodes, { encoding: 'float64', value: 12 });
+    state.runResult = () => ({ decision: 'attempted', attempts: [], capabilities: [used, inodes, { ...inodes, method: 'sql' }],
+      observations: [
+        filesystemObservation(filesystemUsed, { encoding: 'uint64', value: '0' }),
+        filesystemObservation(filesystemInodes, null, { status: 'unknown', reason: 'not_applicable' }),
+        { ...validInode, metric: { ...filesystemInodes, semantic_version: '2.0.0' } },
+        { ...validInode, source: { collector_id: 'different-collector' } },
+        { ...validInode, versions: { ...validInode.versions, package_version: '1.0.0' } },
+      ].map(observation => ({ observation })),
+    });
+    const binding = service({ resource: server });
+    const result = await binding.probe(admin, { type: 'server', id: 11 }, { ...body(), expected_revision: 1 });
+    expect(result.capabilities).toEqual([
+      { ...inodes, status: 'unknown', basis: [...inodes.basis, { kind: 'method', evidence: 'filesystem_sample_unavailable' }] }, used,
+    ]);
+  });
+
+  it('preserves explicit unsupported and unknown filesystem facts beside a usable sample', async () => {
+    reset(); state.bound = true;
+    const total = { id: 'linux.filesystem.discovered_total_bytes', semantic_version: '1.0.0' };
+    state.resolved = filesystemResolution([filesystemUsed, filesystemInodes, total]);
+    const used = filesystemCapability(filesystemUsed);
+    const unsupported = { ...filesystemCapability(filesystemInodes), status: 'unsupported' as const };
+    const unknown = { ...filesystemCapability(total), status: 'unknown' as const };
+    state.runResult = () => ({ decision: 'attempted', attempts: [], capabilities: [used, unsupported, unknown],
+      observations: [{ observation: filesystemObservation(filesystemUsed, { encoding: 'uint64', value: '9000' }) }],
+    });
+    const result = await service({ resource: server }).probe(admin, { type: 'server', id: 11 }, { ...body(), expected_revision: 1 });
+    expect(result.capabilities).toEqual([unsupported, unknown, used]);
+  });
+
+  it('discards a probe when the binding revision changes during the read', async () => {
+    reset();
+    state.runResult = () => {
+      state.bound = true;
+      return { decision: 'attempted', observations: [], attempts: [], capabilities: [capability()] };
+    };
+    await expect(service().probe(admin, { type: 'instance', id: 11 }, body()))
+      .rejects.toMatchObject({ code: 'TEMPLATE_BINDING_ALREADY_BOUND' });
+    expect(state.runs).toHaveLength(1);
+    expect(state.evidenceWrites).toHaveLength(0);
+  });
+
+  it('discards read evidence when the credential changes during the probe', async () => {
+    reset(); state.bound = true;
+    state.runResult = () => {
+      state.credentialVersion = 'fixture-ciphertext-v2';
+      return { decision: 'attempted', observations: [], attempts: [], capabilities: [capability()] };
+    };
+    await expect(service().probe(admin, { type: 'instance', id: 11 }, { ...body(), expected_revision: 1 }))
+      .rejects.toMatchObject({ code: 'TRANSACTION_DEPENDENCY_CHANGED' });
+    expect(state.runs).toHaveLength(1);
+    expect(state.evidenceWrites).toHaveLength(0);
   });
 
   it('a failed credential/target read stores nothing', async () => {
@@ -254,6 +408,23 @@ describe('bootstrap probe wiring', () => {
       .rejects.toBeInstanceOf(PolicyError);
     expect(state.runs).toHaveLength(1);
     expect(state.evidenceWrites).toHaveLength(0);
+  });
+
+  it('rolls evidence back when management is revoked during the final post-readback revision check', async () => {
+    reset(); state.bound = true;
+    let liveActor = admin;
+    state.beforeFinalCandidateRead = vi.fn(async () => {
+      await Promise.resolve();
+      liveActor = { ...admin, permissions: [], instanceScopes: {} };
+    });
+    const reloadOn = vi.fn<NonNullable<TemplateBindingDeps['reloadOn']>>(async () => liveActor);
+    const binding = service({ liveOn: reloadOn });
+    await expect(binding.probe(admin, { type: 'instance', id: 11 }, { ...body(), expected_revision: 1 }))
+      .rejects.toMatchObject({ code: 'TEMPLATE_BINDING_FORBIDDEN' });
+    expect(state.beforeFinalCandidateRead).toHaveBeenCalledOnce();
+    expect(reloadOn.mock.calls.at(-1)?.[1]).toBe(reloadOn.mock.calls[0]?.[1]);
+    expect(state.evidenceWrites).toHaveLength(1);
+    expect(state.evidenceRows.size).toBe(0);
   });
 
   it('an all-unknown read is a probe refusal that stores nothing', async () => {

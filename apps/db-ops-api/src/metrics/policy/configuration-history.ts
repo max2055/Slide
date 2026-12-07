@@ -1,4 +1,5 @@
 import { HistoricalSettingsSchema, ConfigurationAtSchema, type ConfigurationAt } from '../../contracts/metrics/configuration-history.js';
+import type { HashId } from '../../contracts/metrics/templates.js';
 /** Historical configuration uses the existing append-only policy audit, never current defaults. */
 import { createHash } from 'node:crypto';
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
@@ -70,12 +71,11 @@ export async function appendConfigurationHistory(c: Pick<PoolConnection, 'execut
   await c.execute('INSERT INTO metric_policy_audit (target, payload) VALUES (?, ?)', [record.target, JSON.stringify(record)]);
 }
 
-/** Caller holds the policy + live actor locks through return/commit. No fallback to current binding. */
-export async function readConfigurationHistory(c: Pick<PoolConnection, 'execute'>, ref: Ref, revision: number): Promise<ConfigurationAt> {
+async function readConfigurationSnapshots(c: Pick<PoolConnection, 'execute'>, ref: Ref, revision: number) {
   const [rows] = await c.execute<RowDataPacket[]>(`SELECT payload FROM metric_policy_audit
     WHERE target = ? AND JSON_EXTRACT(payload, '$.revision') = ?
       AND JSON_EXTRACT(payload, '$.configuration_history') IS NOT NULL ORDER BY id`, [refKey(ref), revision]);
-  if (!rows.length) return { resource: ref, revision, state: 'unknown' as const, reason: 'snapshot_not_recorded' as const };
+  if (!rows.length) return null;
   try {
     const records = rows.map(row => {
       const outer = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
@@ -101,12 +101,30 @@ export async function readConfigurationHistory(c: Pick<PoolConnection, 'execute'
     if (templateIdentities.size !== 1) throw new Error();
     const effective = records.filter(entry => entry.record.basis !== 'publication');
     const chosen = effective[0] ?? records[0];
-    const intervals = chosen.decoded.kind === 'template_pending' ? itemIntervals(chosen.decoded.pending.plan.releases) : null;
-    return ConfigurationAtSchema.parse({ resource: ref, revision, state: effective.length ? 'effective' as const : 'published' as const,
-      settings: chosen.settings, ...(intervals?.size ? { item_intervals_ms: Object.fromEntries(intervals) } : {}),
-      snapshot_digest: chosen.record.digest,
-      published_at: chosen.decoded.kind === 'template_pending' ? chosen.decoded.published_at : chosen.decoded.payload.published_at,
-      evidence: effective.map(({ record }) => ({ basis: record.basis, at: record.at, sample_ids: record.sample_ids })),
-      resolution_identity: chosen.decoded.kind === 'template_pending' ? chosen.decoded.pending.resolution_identity : null });
+    return { chosen, effective };
   } catch { throw new PolicyError('CONFIGURATION_HISTORY_INVALID', 409); }
+}
+
+/** Caller has independently proved that this exact revision and identity took effect. */
+export async function readArchivedTemplateBinding(c: Pick<PoolConnection, 'execute'>, ref: Ref, revision: number, identity: HashId) {
+  const snapshot = (await readConfigurationSnapshots(c, ref, revision))?.chosen;
+  const archived = snapshot?.decoded;
+  return archived?.kind === 'template_pending' && archived.pending.resolution_identity === identity
+    ? { binding: archived.binding, settings: snapshot.settings } : undefined;
+}
+
+/** Caller holds the policy + live actor locks through return/commit. No fallback to current binding. */
+export async function readConfigurationHistory(c: Pick<PoolConnection, 'execute'>, ref: Ref, revision: number): Promise<ConfigurationAt> {
+  const snapshot = await readConfigurationSnapshots(c, ref, revision);
+  if (!snapshot) return { resource: ref, revision, state: 'unknown', reason: 'snapshot_not_recorded' };
+  const { chosen, effective } = snapshot;
+  const intervals = chosen.decoded.kind === 'template_pending' ? itemIntervals(chosen.decoded.pending.plan.releases) : null;
+  const result = ConfigurationAtSchema.safeParse({ resource: ref, revision, state: effective.length ? 'effective' : 'published',
+    settings: chosen.settings, ...(intervals?.size ? { item_intervals_ms: Object.fromEntries(intervals) } : {}),
+    snapshot_digest: chosen.record.digest,
+    published_at: chosen.decoded.kind === 'template_pending' ? chosen.decoded.published_at : chosen.decoded.payload.published_at,
+    evidence: effective.map(({ record }) => ({ basis: record.basis, at: record.at, sample_ids: record.sample_ids })),
+    resolution_identity: chosen.decoded.kind === 'template_pending' ? chosen.decoded.pending.resolution_identity : null });
+  if (!result.success) throw new PolicyError('CONFIGURATION_HISTORY_INVALID', 409);
+  return result.data;
 }

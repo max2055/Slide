@@ -383,14 +383,18 @@ test('preview, failed and empty trials, invalidation, publish and application', 
       if (writes.length) {
         status.binding = { ...status.binding, package: null, application: applied ? 'applied' : 'pending', applied_revision: applied ? 1 : null };
         status.formal_visibility = { state: hasFormalSample ? 'available' : applied ? 'waiting_sample' : 'pending',
-          source: hasFormalSample ? 'semantic' : 'none', last_observed_at: hasFormalSample ? at : null, generation: hasFormalSample ? 1 : null };
+          source: hasFormalSample ? 'semantic' : 'none', first_observed_at: hasFormalSample ? at : null,
+          last_observed_at: hasFormalSample ? at : null, generation: hasFormalSample ? 1 : null };
       }
       return route.fulfill({ json: status });
     }
     if (path === bindingPath + '/probe' || path === bindingPath + '/preview') {
       const action = path.endsWith('/probe') ? 'probe' : 'preview';
-      checks.push({ action, body: request.postDataJSON() });
-      return route.fulfill({ json: action === 'preview' ? preview : { template: true, resource, revision: 0,
+      const body = request.postDataJSON() as TemplateBindingRequest;
+      checks.push({ action, body });
+      const result = body.overrides?.enabled === 'disable'
+        ? { ...preview, executable: false, settings: { ...settings, enabled: false } } : preview;
+      return route.fulfill({ json: action === 'preview' ? result : { template: true, resource, revision: 0,
         probed_at: at, expires_at: expires, capabilities: [{ resource_id: '1', metric, status: 'supported', method: 'sql',
           basis: [{ kind: 'method', evidence: 'mysql-status' }], evaluated_at: at, valid_until: expires }] } });
     }
@@ -404,7 +408,8 @@ test('preview, failed and empty trials, invalidation, publish and application', 
         samples: outcome === 'sampled' ? [{ ...itemRef, metric, value: 60, unit: 's', observed_at: at, quality: { status: 'good' },
           read: { collector_id: 'mysql-status', attempt_ids: ['trial-attempt'], status: 'succeeded' }, transform: { version: '1' },
           unit_check: { input_unit: 's', output_unit: 's' } }] : [],
-        attempts: [{ collector_id: 'mysql-status', status: passed ? 'succeeded' : 'failed', ...(!passed && { error: '目标采集失败' }) }],
+        attempts: [{ id: `template-trial:instance:1:0:${releaseRef}:mysql-status`, collector_id: 'mysql-status',
+          status: passed ? 'succeeded' : 'failed', error: passed ? null : 'timeout' }],
         releases: [{ release_ref: releaseRef, decision: 'attempted' }],
       };
       return route.fulfill({ json: trial });
@@ -421,60 +426,176 @@ test('preview, failed and empty trials, invalidation, publish and application', 
   await fixture(page, '<metric-configuration resourceid="1"></metric-configuration>', 'components/metric-configuration');
   const check = page.getByRole('button', { name: '检查配置', exact: true });
   const trial = page.getByRole('button', { name: '试采', exact: true });
-  const publish = page.getByRole('button', { name: '首次绑定并启用', exact: true });
-  const stateFacts = page.locator('.state-card dl.facts');
+  const retry = page.getByRole('button', { name: '重新试采', exact: true });
+  const publish = page.getByRole('button', { name: '应用并启用', exact: true });
+  const viewTrial = page.getByRole('button', { name: '查看试采结果', exact: true });
+  const trialResult = page.locator('template-trial-result-dialog');
+  const viewRun = page.getByRole('button', { name: '查看采集运行', exact: true });
+  const run = page.locator('app-dialog[title="采集运行"]');
+  const firstSample = page.locator('dl.facts > div').filter({ hasText: '首次正式样本' });
 
   await page.getByRole('checkbox', { name: '选择模板 ' + templateName }).check();
-  await expect(page.getByLabel('已选择的监控模板').getByRole('button', { name: '移除 ' + templateName })).toBeVisible();
+  await expect(page.getByText('已选 1 个模板', { exact: true })).toBeVisible();
   await check.click();
   await expect(trial).toBeEnabled();
   const candidate = { expected_revision: 0, template_pins: [pin], overrides: {}, group_id: null };
   expect(checks).toEqual([{ action: 'probe', body: candidate }, { action: 'preview', body: candidate }]);
   await trial.click();
-  await expect(page.getByRole('alert').filter({ hasText: '采集尝试错误' })).toContainText('目标采集失败');
-  await expect(publish).toBeDisabled();
+  await viewTrial.click();
+  await expect(trialResult.getByRole('dialog', { name: '试采结果', exact: true })).toBeVisible();
+  await expect(trialResult.getByRole('cell', { name: '采集器读取超时', exact: true })).toBeVisible();
+  await trialResult.getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(publish).toHaveCount(0);
 
   outcome = 'empty';
-  await trial.click();
-  await expect(page.getByText('采集尝试错误', { exact: true })).toHaveCount(0);
-  await expect(page.getByText('试采未满足启用门禁', { exact: false })).toBeVisible();
-  await expect(page.getByText('本次返回 0 个样本', { exact: false })).toBeVisible();
-  await expect(publish).toBeDisabled();
+  await retry.click();
+  await viewTrial.click();
+  await expect(trialResult.getByText('采集器读取超时', { exact: true })).toHaveCount(0);
+  await expect(trialResult.getByText('试采未通过', { exact: true })).toBeVisible();
+  await expect(trialResult.getByRole('cell', { name: '未返回样本', exact: true })).toBeVisible();
+  await expect(trialResult.locator('time')).toHaveCount(0);
+  await trialResult.getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(publish).toHaveCount(0);
   expect(writes).toHaveLength(0);
 
   outcome = 'sampled';
-  await trial.click();
-  await expect(page.getByText('试采通过', { exact: true })).toBeVisible();
+  await retry.click();
+  await viewTrial.click();
+  await expect(trialResult.getByText('试采通过', { exact: true })).toBeVisible();
+  await expect(trialResult.getByRole('cell', { name: '60', exact: true })).toBeVisible();
+  await trialResult.getByRole('button', { name: '关闭', exact: true }).click();
   await expect(publish).toBeEnabled();
-  const enabled = page.getByRole('switch', { name: '启用此对象采集' });
+  const enabled = page.getByRole('checkbox', { name: '启用此资源采集', exact: true });
   await enabled.uncheck();
-  await expect(page.getByRole('button', { name: '核对停用配置', exact: true })).toBeDisabled();
-  await expect(page.getByRole('button', { name: '保存但不启用', exact: true })).toBeDisabled();
+  await expect(trial).toHaveCount(0);
+  await expect(publish).toHaveCount(0);
+  await check.click();
+  const verifyDisabled = page.getByRole('button', { name: '核对停用配置', exact: true });
+  await expect(verifyDisabled).toBeEnabled();
+  await expect(page.getByRole('button', { name: '保存但不启用', exact: true })).toHaveCount(0);
+  expect(checks.at(-1)).toEqual({ action: 'preview', body: { ...candidate, overrides: { enabled: 'disable' } } });
+  expect(checks.filter(entry => entry.action === 'probe')).toHaveLength(1);
   await enabled.check();
-  await expect(trial).toBeDisabled();
-  await expect(publish).toBeDisabled();
+  await expect(verifyDisabled).toHaveCount(0);
+  await expect(trial).toHaveCount(0);
+  await expect(publish).toHaveCount(0);
   expect(writes).toHaveLength(0);
   await check.click();
   await trial.click();
   await publish.click();
-  await expect(page.getByText('配置已提交，目标版本 1', { exact: false })).toBeVisible();
-  await expect(stateFacts.getByText('目标配置 1', { exact: false })).toBeVisible();
-  await expect(stateFacts.getByText('尚未收到正式首样本', { exact: true })).toBeVisible();
+  await expect(page.getByText('配置已提交', { exact: true })).toBeVisible();
+  await expect(page.getByText('配置已发布，等待应用', { exact: true })).toBeVisible();
+  await expect(firstSample).toHaveCount(0);
   expect(writes).toHaveLength(1);
   expect(new Set(receipts).size).toBe(4);
   expect(writes[0]).toMatchObject({ ...candidate, overrides: { enabled: 'enable' }, receipt_id: receipts.at(-1), caller_key: expect.any(String) });
 
+  await viewRun.click();
+  await expect(run.getByRole('dialog', { name: '采集运行', exact: true })).toBeVisible();
+  await expect(run.getByText('发布 1 · 应用 —', { exact: true })).toBeVisible();
   applied = true;
-  await page.getByRole('button', { name: '重新加载配置', exact: true }).click();
-  await expect(stateFacts.getByText('无待应用变更', { exact: true })).toBeVisible();
-  await expect(stateFacts.getByText('已应用 · 已应用 1', { exact: true })).toBeVisible();
-  await expect(stateFacts.getByText('尚未收到正式首样本', { exact: true })).toBeVisible();
-  await expect(stateFacts.getByText('待样本', { exact: true })).toBeVisible();
+  await run.getByRole('button', { name: '刷新状态', exact: true }).click();
+  await expect(run.getByText('发布 1 · 应用 1', { exact: true })).toBeVisible();
+  await expect(run.getByText('待样本', { exact: true })).toBeVisible();
+  await run.getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(page.getByText('等待第一批正式数据', { exact: true })).toBeVisible();
+  await expect(page.getByText('配置已应用', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '已应用', exact: true })).toBeDisabled();
+  await expect(firstSample).toHaveCount(0);
   hasFormalSample = true;
-  await page.getByRole('button', { name: '刷新状态', exact: true }).click();
-  await expect(stateFacts.getByText('正式可用 · 第 1 代', { exact: true })).toBeVisible();
-  await expect(stateFacts.getByText('尚未收到正式首样本', { exact: true })).toHaveCount(0);
+  await viewRun.click();
+  await run.getByRole('button', { name: '刷新状态', exact: true }).click();
+  await expect(run.getByText('正式可用', { exact: true })).toBeVisible();
+  await run.getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(page.getByText('已收到正式样本', { exact: true })).toBeVisible();
+  await expect(firstSample.locator('time')).toHaveAttribute('datetime', at);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+test('configuration check distinguishes unverified and unsupported items and hides technical identifiers', async ({ page }) => {
+  const hash = (digit: string) => 'sha256:' + digit.repeat(64);
+  const templateName = 'Linux 文件系统';
+  const resource = { type: 'server', id: 1 };
+  const pin = { template_id: 'tpl-linux-filesystem', version: 1, content_hash: hash('b') };
+  const release = { id: 'linux-filesystem', version: '1.0.0', digest: hash('c') };
+  const releaseRef = `${release.id}@${release.version}#${release.digest}`;
+  const collector = 'linux-filesystem-collector';
+  const monitors = [
+    { itemId: 'used', metricId: 'linux.filesystem.discovered_used_bytes', name: '文件系统已用空间',
+      decision: 'capability_unknown', capability: 'unknown', reason: 'capability_unknown', label: '暂未验证' },
+    { itemId: 'total', metricId: 'linux.filesystem.discovered_total_bytes', name: '文件系统总空间',
+      decision: 'unsupported', capability: 'unsupported', reason: 'capability_unsupported', label: '当前资源不支持' },
+  ] as const;
+  const items = monitors.map(monitor => ({
+    template_id: pin.template_id, item_id: monitor.itemId, item_version: 1,
+    canonical_metric: { id: monitor.metricId, semantic_version: '1.0.0' },
+    unit: 'By', dimensions: {}, release, release_ref: releaseRef, collector_id: collector,
+    implementation_id: 'builtin:linux.filesystem', enabled: true, decision: monitor.decision, capability: monitor.capability,
+  }));
+  const status = collectionStatus('bound');
+  const at = status.evaluated_at;
+  status.resource = resource;
+  status.binding.package = null;
+  const binding: TemplateBindingStatus = {
+    source: 'template', revision: 1, application: { status: 'applied', applied_revision: 1, reported_at: at, error_code: null },
+    template_pins: [pin], configuration: { overrides: {}, group_id: null }, pending: null,
+    effective: { revision: 1, resolution_identity: hash('a') }, published_at: at,
+  };
+  const preview: TemplatePreview = {
+    template: true, resource, revision: 1, resolution_identity: hash('d'), executable: false,
+    settings: { enabled: true, interval_ms: 60000 }, parameters: [],
+    releases: [{ release, release_ref: releaseRef, interval_ms: 60000, timeout_ms: 5000,
+      collector_ids: [], metric_keys: [], requests_per_hour_estimate: 0, applicability: [] }],
+    items,
+    excluded: items.map(({ template_id, item_id, item_version, release, canonical_metric, decision }, index) => ({
+      pin, template_id, item_id, item_version, release, metric: canonical_metric, decision, reason: monitors[index].reason, blocking: true,
+    })),
+    budget: { estimated_series_upper_bound: 1, max_series_per_resource: 100, requests_per_hour_estimate: 0 }, plan: {},
+  };
+  const bindingPath = '/api/metrics/template-bindings/server/1';
+  const operations: string[] = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'POST' && path.startsWith(bindingPath + '/')) operations.push(path.slice(bindingPath.length + 1));
+  });
+  await listResponses(page);
+  await page.route(/\/api\/metrics\/templates(?:\?|$)/, route => route.fulfill({ json: { next_cursor: null, templates: [{
+    template_id: pin.template_id, name: templateName, status: 'active', resource_types: ['server'],
+    current_published_version: pin.version, versions: [{ version: pin.version, content_hash: pin.content_hash, status: 'published' }],
+  }] } }));
+  await page.route(`**/api/metrics/templates/${pin.template_id}/versions/1`, route => route.fulfill({ json: {
+    ...pin, status: 'published', published_at: at, parameters: { schema: {}, defaults: {} }, source_chain: {},
+    items: items.map(item => ({ item_id: item.item_id, version: item.item_version, display_name: item.canonical_metric.id,
+      canonical_metric: item.canonical_metric, unit: item.unit, dimensions: item.dimensions,
+      collector_ref: { package_release: item.release_ref, implementation_id: item.implementation_id } })),
+  } }));
+  await page.route('**/api/metrics/config/resources/server/1/status', route => route.fulfill({ json: status }));
+  await page.route(`**${bindingPath}`, route => route.fulfill({ json: binding }));
+  await page.route(`**${bindingPath}/preview`, route => route.fulfill({ json: preview }));
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await fixture(page, '<metric-configuration resourcetype="server" resourceid="1"></metric-configuration>', 'components/metric-configuration');
+  await page.getByRole('button', { name: '检查配置', exact: true }).click();
+  await page.getByRole('button', { name: '查看检查结果', exact: true }).click();
+  const dialog = page.locator('app-dialog[title="配置检查结果"]');
+  await expect(dialog.getByRole('dialog', { name: '配置检查结果', exact: true })).toBeVisible();
+  await expect(dialog.getByText('有监控项需要处理', { exact: true })).toBeVisible();
+  await expect(dialog.getByText('需要处理的监控项', { exact: true })).toBeVisible();
+  await expect(dialog.getByText('暂时无法试采', { exact: false })).toBeVisible();
+  for (const monitor of monitors) {
+    const row = dialog.getByRole('row').filter({ has: page.getByText(monitor.name, { exact: true }) });
+    await expect(row.getByRole('cell', { name: monitor.label, exact: true })).toBeVisible();
+  }
+  const technical = dialog.locator('details').filter({ has: page.getByText('技术详情', { exact: true }) });
+  await expect(technical).toHaveJSProperty('open', false);
+  const identifiers = [...monitors.map(monitor => monitor.metricId), collector];
+  for (const id of identifiers) await expect(dialog.getByText(id).filter({ visible: true }).first()).toBeHidden();
+  await technical.getByText('技术详情', { exact: true }).click();
+  for (const id of identifiers) await expect(technical.getByText(id).filter({ visible: true }).first()).toBeVisible();
+  await expect(dialog.getByRole('button', { name: '开始试采', exact: true })).toHaveCount(0);
+  await dialog.getByRole('button', { name: '返回配置', exact: true }).click();
+  await expect(page.getByRole('button', { name: '试采', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '应用并启用', exact: true })).toHaveCount(0);
+  expect(operations).toEqual(['preview']);
 });
 test('shows an empty network device list', async ({ page }) => {
   await page.route('**/api/**', route => { const p = new URL(route.request().url()).pathname; if (!p.startsWith('/api/')) return route.fallback(); return route.fulfill({ json: p.endsWith('/catalog') ? { packages: [], metrics: [] } : p === '/api/resources' ? { items: [{ resource: { type: 'instance', id: 1 }, label: '订单数据库' }] } : [] }); });
@@ -890,6 +1011,7 @@ const detailLocationCases = [
 for (const item of detailLocationCases) {
   test(`MAX-726 ${item.type} restores inventory and shares the detail tab`, async ({ page, context }, info) => {
     await page.setViewportSize({ width: item.width, height: item.height });
+    const templateName = '已关联测试模板';
     const writes: string[] = [];
     context.on('request', request => {
       const path = new URL(request.url()).pathname;
@@ -913,10 +1035,12 @@ for (const item of detailLocationCases) {
       if (item.type === 'server') {
         await tab.route('**/api/servers/1021/instances', route => route.fulfill({ json: { instances: [] } }));
       }
-      await tab.route('**/api/metrics/policy/groups', route => route.fulfill({ json: {
-        groups: [{ id: 'draft-group', label: '待发布策略组' }],
+      const pin = { template_id: 'history-template', version: 1, content_hash: 'sha256:' + 'a'.repeat(64) };
+      await tab.route(/\/api\/metrics\/templates(?:\?|$)/, route => route.fulfill({ json: {
+        templates: [{ template_id: pin.template_id, name: templateName, status: 'active', resource_types: [item.type],
+          current_published_version: pin.version, versions: [{ version: pin.version, content_hash: pin.content_hash, status: 'published' }] }],
+        next_cursor: null,
       } }));
-      const pin = { template_id: 'history-template', version: 1, content_hash: 'history-fixture' };
       await tab.route(`**/api/metrics/template-bindings/${item.type}/1021`, route => route.fulfill({ json: {
         source: 'template', revision: 1, configuration: { group_id: null, overrides: {} },
         template_pins: [pin], pending: null,
@@ -989,8 +1113,10 @@ for (const item of detailLocationCases) {
     await openConfig.click();
     await expect(config).toBeVisible();
     await expect(detail.locator('resource-collection-section')).toHaveJSProperty('resourceId', 1021);
-    const group = detail.getByRole('combobox', { name: '策略组', exact: true });
-    await group.selectOption('draft-group');
+    const template = detail.getByRole('checkbox', { name: '选择模板 ' + templateName, exact: true });
+    await expect(template).toBeChecked();
+    await template.uncheck();
+    await expect(template).not.toBeChecked();
     const configHistory = await historySnapshot();
     expect(configHistory.length).toBe(defaultTabHistory.length + 1);
     const discard = detail.getByRole('dialog', { name: '放弃未发布的修改？' });
@@ -999,7 +1125,7 @@ for (const item of detailLocationCases) {
     await detail.getByRole('button', { name: '继续编辑', exact: true }).click();
     await expect(discard).toBeHidden();
     await expect(config).toBeVisible();
-    await expect(group).toHaveValue('draft-group');
+    await expect(template).not.toBeChecked();
     await expect.poll(historySnapshot).toEqual(configHistory);
     await page.goBack();
     await expect(discard).toBeVisible();
@@ -1011,7 +1137,7 @@ for (const item of detailLocationCases) {
     await page.goForward();
     await expect(config).toBeVisible();
     expect(await historySnapshot()).toEqual(configHistory);
-    await expect(group).toHaveValue('');
+    await expect(template).toBeChecked();
     await config.getByRole('button', { name: 'Close dialog', exact: true }).click();
     await expect(config).toBeHidden();
     await expect.poll(historySnapshot).toEqual(afterDiscard);

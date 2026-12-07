@@ -200,6 +200,28 @@ describe.skipIf(!port)('formal raw observation pages over MySQL and the real HTT
       quality: { status: 'unknown', reason: 'source_error' }, unit: 's' }]);
   });
 
+  it('finds one accepted result for each series and ignores a publication linked to the wrong series', async () => {
+    const second = observation(to + 1500, 3, 'latest-other-series', {
+      metric: { id: 'mysql.connections.limit', semantic_version: '1.0.0' }, unit: 'count',
+      value: { encoding: 'uint64', value: '3' }, versions: formalVersions,
+    });
+    const primary = observation(to + 2500, 8, 'latest-primary-series', { versions: formalVersions });
+    const wrongSeries = observation(to + 3500, 14, 'latest-mislinked', { versions: formalVersions });
+    const target = await control.current(series);
+    await control.initialize(second, { source: 'semantic', read: 'semantic', revision: ticket.revision, package: target.package });
+    await control.applied(second, ticket);
+    await seed([second, primary]);
+    await seed([wrongSeries], { publication: 'none' });
+    await pool.execute('INSERT INTO metric_publications (observation_id, series_hash, generation, observed_at) VALUES (?, ?, ?, ?)',
+      [wrongSeries.id, seriesHash(second), ticket.generation, sqlTime(wrongSeries.observed_at)]);
+
+    const result = await post('latest', ref);
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    const rows = LatestMetricObservationsSchema.parse(result.body).metrics.flatMap(metric => metric.series);
+    expect(new Set(rows.map(row => row.observation_id))).toEqual(new Set([primary.id, second.id]));
+    await pool.execute('DELETE FROM metric_publications WHERE observation_id = ?', [wrongSeries.id]);
+  });
+
   it('MAX-719: identifies the selected out-of-window observation among same-millisecond formal publications', async () => {
     const observedAt = now() - 120 * MINUTE;
     // Publish the lower ID first so the existing descending ID tie-break changes the selected row.

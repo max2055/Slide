@@ -92,13 +92,12 @@ const jsonOf = (suffix: string) => {
   return call ? JSON.parse(String((call[1] as RequestInit).body)) : null;
 };
 const flowButton = (element: HTMLElement, label: string) => {
-  const button = Array.from(element.shadowRoot!.querySelectorAll('button'))
-    .find(button => button.textContent?.trim() === label);
-  expect(button, label).toBeDefined();
+  const button = element.shadowRoot!.querySelector<HTMLButtonElement>('.flow-next');
+  expect(button?.textContent?.trim()).toBe(label);
   return button!;
 };
 const collectionSwitch = (element: HTMLElement) => element.shadowRoot!
-  .querySelector('metric-policy-fields')!.shadowRoot!.querySelector<HTMLInputElement>('input[role="switch"]')!;
+  .querySelector<HTMLInputElement>('.catalog-footer input[type="checkbox"]')!;
 const disabledPreview = (retainPins = true) => {
   const base = preview();
   return { ...base, executable: false, settings: { ...base.settings, enabled: false }, releases: [],
@@ -166,12 +165,11 @@ it('MAX238 saves a pinned disabled draft only with a disabled receipt and leaves
   expect(jsonOf('/probe')).toBeNull();
   expect(jsonOf('/preview')).toEqual(candidate);
   expect(flowButton(element, '核对停用配置').disabled).toBe(false);
-  expect(flowButton(element, '保存但不启用').disabled).toBe(true);
   expect(element.shadowRoot.querySelector('[role="alert"]')).toBeNull();
 
   await element.runTrial(); await element.updateComplete;
   expect(jsonOf('/trial')).toEqual({ ...candidate, receipt_id: expect.any(String) });
-  expect(flowButton(element, '保存但不启用').disabled).toBe(true);
+  expect(flowButton(element, '核对停用配置').disabled).toBe(false);
   await element.applyFlow();
   expect(jsonOf('/apply')).toBeNull();
 
@@ -184,8 +182,26 @@ it('MAX238 saves a pinned disabled draft only with a disabled receipt and leaves
   expect(jsonOf('/apply')).toEqual({ ...candidate, receipt_id: receiptId, caller_key: expect.any(String) });
   expect(element.selected).toEqual(candidate.template_pins);
   expect(element.shadowRoot.querySelector('.state-card app-badge').textContent).toContain('采集已停用');
-  expect(flowButton(element, '立即采集').disabled).toBe(true);
+  getButton(element.shadowRoot, '查看采集运行').click();
+  await element.updateComplete;
+  expect(getButton(element.shadowRoot, '立即采集').disabled).toBe(true);
 });
+
+const getButton = (root: ShadowRoot, name: string) => [...root.querySelectorAll('button')]
+  .find(button => button.textContent?.trim() === name)!;
+const setTemplate = (element: any, name: string, checked: boolean) => {
+  const input = element.shadowRoot.querySelector(`input[aria-label="选择模板 ${name}"]`) as HTMLInputElement;
+  input.checked = checked;
+  input.dispatchEvent(new Event('change'));
+};
+const trialDialog = async (element: any): Promise<ShadowRoot> => {
+  await element.updateComplete;
+  getButton(element.shadowRoot, '查看试采结果').click();
+  await element.updateComplete;
+  const dialog = element.shadowRoot.querySelector('template-trial-result-dialog');
+  await dialog.updateComplete;
+  return dialog.shadowRoot;
+};
 
 it('MAX238 rebind sends canonically ordered pins regardless of selection order', async () => {
   authFetch.mockImplementation(routes());
@@ -245,10 +261,9 @@ it('MAX238 re-enabling a saved disabled binding with pins requires a fresh probe
   expect(jsonOf('/probe')).toEqual(candidate);
   expect(jsonOf('/preview')).toEqual(candidate);
   expect(flowButton(element, '试采').disabled).toBe(false);
-  expect(flowButton(element, '应用并启用').disabled).toBe(true);
 
   await element.runTrial(); await element.updateComplete;
-  expect(flowButton(element, '应用并启用').disabled).toBe(true);
+  expect(flowButton(element, '重新试采').disabled).toBe(false);
   await element.applyFlow();
   expect(jsonOf('/apply')).toBeNull();
 
@@ -260,55 +275,107 @@ it('MAX238 re-enabling a saved disabled binding with pins requires a fresh probe
   expect(jsonOf('/apply')).toEqual({ ...candidate, receipt_id: receiptId, caller_key: expect.any(String) });
 });
 
-it('previews selected published pins without applying and keeps the draft on cancel', async () => {
-  const pin = binding().template_pins[0];
-  authFetch.mockImplementation(routes({ '/unbind-preview': () => ({ ok: true, json: async () => ({
-    resource: { type: 'instance', id: 1 }, revision: 5, resolution_identity: hash('a'), removed_pins: [pin], remaining_pins: [],
-    removed_items: [{ pin, template_id: pin.template_id, item_id: 'uptime', item_version: 1,
-      canonical_metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' }, unit: 's', dimensions: {},
-      snapshot_decision: 'disabled', loses_provider: true, remaining_providers: [] }], triggers: [], configuration: { group_id: null, overrides: {} },
-    history: 'retained', rule_effect: 'references_only_unknown',
-  }) }) }));
+it.each([true, false])('rechecks an active binding with unverified metrics after one exact candidate probe (%s)', async probePassed => {
+  const checked = preview();
+  const item = checked.items[0];
+  const unverified = { ...checked, executable: false, items: [{ ...item, decision: 'capability_unknown', capability: 'unknown' }],
+    excluded: [{ pin: binding().template_pins[0], template_id: item.template_id, item_id: item.item_id, item_version: item.item_version,
+      release: item.release, metric: item.canonical_metric, decision: 'capability_unknown', reason: 'capability_unknown', blocking: true }] };
+  let probed = false;
+  authFetch.mockImplementation(routes({
+    '/preview': () => ({ ok: true, json: async () => probed ? checked : unverified }),
+    '/probe': () => {
+      probed = probePassed;
+      return probePassed ? { ok: true, json: async () => ({}) }
+        : { ok: false, status: 422, json: async () => ({ error: 'TEMPLATE_BINDING_PROBE_FAILED' }) };
+    },
+  }));
   const element = await mount();
+  await element.previewFlow();
+  const checkCalls = authFetch.mock.calls.filter(entry => /\/(preview|probe)$/.test(String(entry[0])));
+  const methods = checkCalls.map(entry => String(entry[0]).split('/').at(-1));
+  expect(methods).toEqual(probePassed ? ['preview', 'probe', 'preview'] : ['preview', 'probe']);
+  const body = JSON.parse(String(checkCalls[0][1]?.body));
+  expect(body.expected_revision).toBe(5);
+  for (const [, init] of checkCalls) expect(JSON.parse(String(init?.body))).toEqual(body);
+  expect(element.trialReady()).toBe(probePassed);
+  expect(element.binding.revision).toBe(5);
+  expect(jsonOf('/apply')).toBeNull();
+});
+
+it('refreshes expired candidate evidence once before trying the check again', async () => {
+  let refreshed = false;
+  authFetch.mockImplementation(routes({
+    '/preview': () => refreshed ? { ok: true, json: async () => preview() }
+      : { ok: false, status: 503, json: async () => ({ error: 'CAPABILITY_EVIDENCE_EXPIRED' }) },
+    '/probe': () => { refreshed = true; return { ok: true, json: async () => ({}) }; },
+  }));
+  const element = await mount();
+  await element.previewFlow();
+  expect(authFetch.mock.calls.filter(entry => String(entry[0]).endsWith('/probe'))).toHaveLength(1);
+  expect(authFetch.mock.calls.filter(entry => String(entry[0]).endsWith('/preview'))).toHaveLength(2);
+  expect(element.trialReady()).toBe(true);
+});
+
+it('confirms a published removal only on apply and keeps the draft on cancel', async () => {
+  const pin = binding().template_pins[0];
+  authFetch.mockImplementation(routes({
+    '/preview': () => ({ ok: true, json: async () => ({
+      ...preview(), executable: false, settings: { ...preview().settings, enabled: false },
+    }) }),
+    '/trial': () => ({ ok: true, json: async () => ({ ...trial(), decision: 'disabled', items: [], samples: [] }) }),
+    '/unbind-preview': () => ({ ok: true, json: async () => ({
+      revision: 5, removed_pins: [pin], remaining_pins: [], removed_items: [], triggers: [], history: 'retained',
+    }) }),
+  }));
+  const element = await mount();
+  setTemplate(element, 'MySQL 基础监控', false);
   const draft = JSON.stringify(element.requestBody());
-  element.unbindPins = [pin.template_id];
-  await element.inspectUnbind(); await element.updateComplete;
+  expect(jsonOf('/unbind-preview')).toBeNull();
+  expect(element.removalOpen).toBe(false);
+  await element.previewFlow(); await element.runTrial();
+  await element.beginApply(); await element.updateComplete;
   expect(jsonOf('/unbind-preview')).toEqual({ expected_revision: 5, expected_identity: hash('a'), remove_pins: [pin] });
-  expect(element.shadowRoot.textContent).toContain('没有剩余固定模板引用此指标');
-  expect(element.shadowRoot.textContent).toContain('disabled');
-  const cancel = [...element.shadowRoot.querySelectorAll('button')].find((button: any) => button.textContent.includes('取消预览')) as HTMLButtonElement;
-  cancel.click(); await element.updateComplete;
-  expect(element.unbindImpact).toBeNull();
+  expect(element.removalOpen).toBe(true);
+  expect(element.shadowRoot.textContent).toContain('按现有留存规则继续保留');
+  getButton(element.shadowRoot, '返回编辑').click();
+  expect(element.removalOpen).toBe(false);
   expect(JSON.stringify(element.requestBody())).toBe(draft);
-  expect(authFetch.mock.calls.some((entry: unknown[]) => String(entry[0]).endsWith('/apply'))).toBe(false);
+  expect(jsonOf('/apply')).toBeNull();
+  await element.beginApply(); await element.updateComplete;
+  getButton(element.shadowRoot, '确认并应用').click();
+  expect(jsonOf('/apply')).toMatchObject(JSON.parse(draft));
+});
+
+it('does not restore settled apply intents as unknown after a confirmed publication', async () => {
+  authFetch.mockImplementation(routes());
+  const element = await mount();
+  await element.previewFlow(); await element.runTrial(); await element.applyFlow();
+  await element.updateComplete;
+  expect(element.applyResult).toMatchObject({ revision: 6, replayed: false });
+  expect(element.unresolved).toEqual([]);
+  expect(element.shadowRoot.querySelector('.state-card').textContent).not.toContain('上次发布结果尚未确认');
+  expect(authFetch.mock.calls.some(entry => String(entry[0]).includes('/operations/'))).toBe(false);
 });
 
 it('rechecks a partial removal with overrides only for metrics and templates still provided', async () => {
   const remaining = binding().template_pins[0];
   const removed = { template_id: 'tpl-extra', version: 1, content_hash: hash('c') };
-  const lostMetric = 'db.uptime_seconds';
-  const sharedMetric = 'mysql.connections.limit';
-  const item = (id: string, losesProvider: boolean) => ({
-    pin: removed, template_id: removed.template_id, item_id: id, item_version: 1,
-    canonical_metric: { id, semantic_version: '1.0.0' }, unit: 'count', dimensions: {},
-    snapshot_decision: 'disabled', loses_provider: losesProvider, remaining_providers: losesProvider ? [] : [{
-      pin: remaining, template_id: remaining.template_id, item_id: id, unit: 'count', dimensions: {}, snapshot_decision: 'disabled',
-    }],
+  const lostMetric = 'mysql.processlist.count';
+  const sharedMetric = 'db.uptime_seconds';
+  const item = (id: string) => ({
+    ...detail().items[0], item_id: id, canonical_metric: { id, semantic_version: '1.0.0' },
   });
   authFetch.mockImplementation(routes({
     '/template-bindings/instance/1': () => ({ ok: true, json: async () => binding({ template_pins: [remaining, removed] }) }),
-    '/unbind-preview': () => ({ ok: true, json: async () => ({ revision: 5, removed_pins: [removed], remaining_pins: [remaining],
-      removed_items: [item(lostMetric, true), item(sharedMetric, false)], triggers: [], configuration: {},
+    '/templates/tpl-extra/versions/1': () => ({ ok: true, json: async () => ({
+      ...detail(removed.template_id, removed.version), items: [item(lostMetric), item(sharedMetric)],
     }) }),
   }));
   const element = await mount();
   element.metricToggles = { [`${lostMetric}@1.0.0`]: 'disable', [`${sharedMetric}@1.0.0`]: 'disable' };
   element.parameters = { [remaining.template_id]: { timeout: 8 }, [removed.template_id]: { timeout: 9 } };
-  element.unbindPins = [removed.template_id];
-  await element.inspectUnbind(); await element.updateComplete;
-  const carry = [...element.shadowRoot.querySelectorAll('button')]
-    .find((button: HTMLButtonElement) => button.textContent?.includes('将移除结果带入配置')) as HTMLButtonElement;
-  carry.click();
+  setTemplate(element, 'tpl-extra', false);
   await element.previewFlow();
   expect(jsonOf('/preview')).toMatchObject({ template_pins: [remaining], overrides: {
     metrics: { [`${sharedMetric}@1.0.0`]: 'disable' }, template_parameters: { [remaining.template_id]: { timeout: 8 } },
@@ -320,14 +387,17 @@ it('discards a late unbind preview after changing resource or session', async ()
   let resolve!: (value: unknown) => void;
   authFetch.mockImplementation(routes({ '/unbind-preview': () => new Promise(r => { resolve = r; }) }));
   const element = await mount();
-  element.unbindPins = ['tpl-mysql'];
-  const pending = element.inspectUnbind();
+  setTemplate(element, 'MySQL 基础监控', false);
+  element.preview = { ...preview(), settings: { ...preview().settings, enabled: false } };
+  element.trial = { ...trial(), decision: 'disabled' };
+  const pending = element.beginApply();
   element.resourceId = 2; await element.updateComplete;
   signedIn(8);
   resolve({ ok: true, json: async () => ({ removed_items: [], remaining_pins: [], triggers: [] }) });
   await pending; await element.updateComplete;
   expect(element.unbindImpact).toBeNull();
   expect(element.unbindError).toBe('');
+  expect(element.removalOpen).toBe(false);
 });
 
 it('does not preselect a template or a first-row default version', async () => {
@@ -415,7 +485,7 @@ it('an unbound resource can check the first binding at base revision 0', async (
   const body = JSON.parse(String((call[1] as RequestInit).body));
   expect(body.expected_revision).toBe(0);
   expect(fresh.preview).not.toBeNull();
-  expect(fresh.shadowRoot.textContent).toContain('首次绑定并启用');
+  expect(getButton(fresh.shadowRoot, '试采').disabled).toBe(false);
 });
 
 it('preview carries the exact fixed version, parameters and settings; a change invalidates the trial', async () => {
@@ -430,7 +500,7 @@ it('preview carries the exact fixed version, parameters and settings; a change i
     overrides: { enabled: 'enable', template_parameters: { 'tpl-mysql': { timeout: 9 } } } });
   await element.runTrial();
   expect(nativeTrialPassed(element.trial)).toBe(true);
-  element.changeParameter('tpl-mysql', 'timeout', '7', 'number');
+  element.changeSettings({ ...element.settings, enabled: 'disable' });
   expect(element.trial).toBeNull();
   expect(element.previewStale).toBe(true);
   await element.applyFlow();
@@ -442,9 +512,10 @@ it('renders the encoded observation value, never "[object Object]"', async () =>
     samples: [{ ...trial().samples[0], value: { encoding: 'float64', value: 78602 } }] }) }) }));
   const element = await mount();
   await element.previewFlow(); await element.runTrial();
-  const text = element.shadowRoot.textContent;
-  expect(text).toContain('值 78602 s');
-  expect(text).not.toContain('[object Object]');
+  const root = await trialDialog(element);
+  expect(root.querySelector('td:nth-child(3)')?.textContent).toBe('78,602');
+  expect(root.querySelector('td:nth-child(4)')?.textContent).toBe('秒');
+  expect(root.textContent).not.toContain('[object Object]');
 });
 
 it('shows each interface sample and its quality while one good dimension qualifies the item', async () => {
@@ -457,11 +528,12 @@ it('shows each interface sample and its quality while one good dimension qualifi
     ] }) }) }));
   const element = await mount();
   await element.previewFlow(); await element.runTrial();
-  const rows = element.shadowRoot.querySelectorAll('ul[aria-label="逐项试采结果"] li ul li');
+  const root = await trialDialog(element);
+  const rows = root.querySelectorAll('tbody tr');
   expect(rows).toHaveLength(2);
-  expect(rows[0].textContent).toContain('if_index=1 · 值 — s');
-  expect(rows[0].textContent).toContain('质量 unknown (source_error)');
-  expect(rows[1].textContent).toContain('if_index=2 · 值 0 s');
+  expect(rows[0].querySelector('td:nth-child(3)')?.textContent).toBe('—');
+  expect(rows[0].querySelector('td:last-child')?.textContent).toContain('数据源错误');
+  expect(rows[1].querySelector('td:nth-child(3)')?.textContent).toBe('0');
   expect(nativeTrialPassed(element.trial)).toBe(true);
 });
 
@@ -520,7 +592,7 @@ it('a commit-unknown intent survives an edit, a reload and a switch, and is only
   expect(stored).toHaveLength(1);
   const key = stored[0].key;
   // An edit invalidates the trial but is not a draft: the unknown stays.
-  element.changeParameter('tpl-mysql', 'timeout', '9', 'number');
+  element.changeSettings({ ...element.settings, enabled: 'enable' });
   expect(element.unresolved).toHaveLength(1);
   // "Reload" / "discard" must query the original key, never forget it.
   element.discardChanges();
@@ -551,16 +623,40 @@ it('a late apply answer for a resource the user already left is not projected on
   await pending;
   for (let i = 0; i < 40 && !element.loaded; i++) await settle();
   expect(element.applyResult).toBeNull();
-  expect(element.step).toBe(0);
+  expect(element.preview).toBeNull();
 });
 
-it('published, pending, applied, first sample and formal collection stay separate facts', async () => {
-  authFetch.mockImplementation(routes());
+it('shows a first sample only for the newly applied revision', async () => {
+  const timestamp = '2026-10-29T12:01:00.000Z';
+  const effective = { revision: 4, resolution_identity: hash('c'),
+    template_pins: [{ template_id: 'tpl-retained', version: 1, content_hash: hash('a') }], interval_ms: 60000 };
+  let storedBinding = binding({ effective });
+  const status = collectionStatus();
+  Object.assign(status.binding, { published_revision: 4, applied_revision: 4 });
+  Object.assign(status.formal_visibility, { first_observed_at: '2026-10-29T11:59:00.000Z',
+    last_observed_at: '2026-10-29T11:59:00.000Z', source: 'semantic' });
+  authFetch.mockImplementation(routes({
+    '/template-bindings/instance/1': () => ({ ok: true, json: async () => storedBinding }),
+    '/config/resources/instance/1/status': () => ({ ok: true, json: async () => status }),
+  }));
   const element = await mount();
-  const text = element.shadowRoot.textContent;
-  for (const fact of ['保存', '发布（已提交）', '等待应用', '调度应用', '首样本', '正式采集']) expect(text).toContain(fact);
-  expect(text).toContain('API 返回 200 不代表健康');
-  expect(text).toContain('尚未收到正式首样本');
+  const current = () => element.shadowRoot.querySelector('.state-card');
+  expect(current().textContent).toContain('配置已发布，等待应用');
+  expect(current().textContent).toContain('tpl-retained');
+  expect(current().querySelector('time')).toBeNull();
+  expect(element.terminal(status)).toBe(false);
+
+  storedBinding = binding({ effective: null, application: { status: 'applied', applied_revision: 5 } });
+  Object.assign(status.binding, { published_revision: 5, applied_revision: 5 });
+  Object.assign(status.formal_visibility, { first_observed_at: null, last_observed_at: null, state: 'pending' });
+  await element.refreshStatus(); await element.updateComplete;
+  expect(current().textContent).toContain('等待第一批正式数据');
+  expect(current().querySelector('time')).toBeNull();
+
+  Object.assign(status.formal_visibility, { first_observed_at: timestamp, last_observed_at: timestamp, state: 'available' });
+  await element.refreshStatus(); await element.updateComplete;
+  expect(current().textContent).toContain('已收到正式样本');
+  expect(current().querySelector('time').getAttribute('datetime')).toBe(timestamp);
 });
 
 it('a read-only user cannot select or write', async () => {
@@ -597,9 +693,9 @@ it('seeds every stored override and sends an unedited setting back unchanged', a
   expect(element.parameters).toEqual({ 'tpl-mysql': { timeout: 9 } });
   expect(element.groupId).toBe('web');
 
-  // Editing exactly one parameter changes exactly that parameter.
-  await element.previewFlow();
-  element.changeParameter('tpl-mysql', 'timeout', '11', 'number');
+  // Opening the read-only settings and rechecking the association keeps all stored values.
+  getButton(element.shadowRoot, '查看采集运行').click();
+  await element.updateComplete;
   await element.previewFlow();
   const previews = authFetch.mock.calls.filter((entry: unknown[]) => String(entry[0]).endsWith('/preview'));
   const body = JSON.parse(String((previews.at(-1)![1] as RequestInit).body));
@@ -607,8 +703,45 @@ it('seeds every stored override and sends an unedited setting back unchanged', a
   expect(body.overrides).toEqual({
     enabled: { mode: 'set', value: false }, interval_ms: { mode: 'set', value: 30000 },
     metrics: { 'db.uptime_seconds@1.0.0': 'disable' },
-    template_parameters: { 'tpl-mysql': { timeout: 11 } },
+    template_parameters: { 'tpl-mysql': { timeout: 9 } },
   });
+});
+
+it('shows the applied policy read-only while a different revision is waiting to apply', async () => {
+  const pin = binding().template_pins[0];
+  const effective = {
+    revision: 4, resolution_identity: hash('c'), template_pins: [pin], interval_ms: 45000,
+    configuration: {
+      group_id: 'applied-group',
+      settings: { ...preview().settings, interval_ms: 45000, timeout_ms: 2250 },
+      setting_sources: { interval_ms: 'resource', timeout_ms: 'group' },
+      metrics: [{ metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' }, decision: 'disabled', override: 'disable' }],
+      parameters: [{ pin, parameters: [{ name: 'timeout', type: 'number', default: 5, override: 9, effective: 9, source: 'override' }] }],
+    },
+  };
+  authFetch.mockImplementation(routes({
+    '/template-bindings/instance/1': () => ({ ok: true, json: async () => binding({
+      configuration: { group_id: 'pending-group', overrides: {} }, effective,
+    }) }),
+  }));
+  const element = await mount();
+  const root = element.shadowRoot as ShadowRoot;
+  expect(root.textContent).not.toContain('资源高级设置');
+  expect(root.textContent).not.toContain('高级参数');
+  getButton(root, '查看采集运行').click();
+  await element.updateComplete;
+  const policy = root.querySelector('.policy-summary')!;
+  expect(policy.textContent).toContain('applied-group');
+  expect(policy.textContent).not.toContain('pending-group');
+  const settingRow = (name: string) => [...policy.querySelectorAll('tbody tr')]
+    .find(row => row.firstElementChild?.textContent?.trim() === name);
+  expect(settingRow('默认采集周期')?.textContent).toMatch(/45 秒\s*本资源覆盖/);
+  expect(settingRow('采集超时')?.textContent).toMatch(/2250 毫秒\s*策略组 · applied-group/);
+  expect(settingRow('样本过期阈值')?.textContent).toContain('来源待确认');
+  expect(policy.textContent).toContain('MySQL 基础监控 · timeout');
+  expect(policy.textContent).toContain('本资源覆盖 · 配置为停用');
+  expect(policy.querySelectorAll('input, select, button')).toHaveLength(0);
+  expect(authFetch.mock.calls.some(entry => entry[1]?.method === 'POST')).toBe(false);
 });
 
 it('a plain reload keeps the stored override set instead of clearing it', async () => {
@@ -715,15 +848,13 @@ it('R3: a committed answer for an old intent never clears edits made before the 
   await element.applyFlow();
   expect(element.unresolved).toHaveLength(1);
   // A new edit that exists *before* the recovery query starts.
-  element.changeSettings({ interval_ms: { mode: 'set', value: 70000 } });
-  element.changeParameter('tpl-mysql', 'timeout', '9', 'number');
+  element.changeSettings({ enabled: 'enable' });
   expect(element.dirty).toBe(true);
   // "Query the publication result" for the old key.
   const record = JSON.parse(JSON.stringify(element.unresolved[0]));
   await element.lookup(record.key, element.generation, null, true);
   // The old committed row only settles the old intent: the newer draft survives.
-  expect(element.settings).toEqual({ interval_ms: { mode: 'set', value: 70000 } });
-  expect(element.parameters).toEqual({ 'tpl-mysql': { timeout: 9 } });
+  expect(element.settings).toEqual({ enabled: 'enable' });
   expect(element.dirty).toBe(true);
   expect(element.unresolved).toHaveLength(0);
   expect(element.applyResult).toBeNull();
@@ -985,6 +1116,7 @@ it('manual collection sends the published revision and shows only this task\'s s
     return base(url, init);
   });
   const element = await mount();
+  getButton(element.shadowRoot, '查看采集运行').click();
   await element.collectNow();
   for (let i = 0; i < 30 && element.collectResult?.state !== 'completed'; i++) await new Promise(resolve => setTimeout(resolve, 100));
   expect(polls).toBeGreaterThan(0);
@@ -1033,6 +1165,7 @@ it('a refresh queries the stored key instead of starting a second collection', a
 it('a failed storage write refuses the request before it is sent', async () => {
   authFetch.mockImplementation(routes());
   const element = await mount();
+  getButton(element.shadowRoot, '查看采集运行').click();
   const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('QuotaExceededError'); });
   try {
     await element.collectNow();
@@ -1058,49 +1191,55 @@ it('an unconfirmed collection response is resolved by querying the same key, nev
   expect(element.collectPendingKey).toBeNull();
 });
 
-it('MAX238 carries last-pin removal into a stopped draft and publishes through the existing confirmation', async () => {
+it('MAX238 unchecking the last template checks the stopped draft without writing before confirmation', async () => {
+  const pin = binding().template_pins[0];
   authFetch.mockImplementation(routes({
     '/preview': () => ({ ok: true, json: async () => disabledPreview(false) }),
     '/trial': (_url, init) => ({ ok: true, json: async () => ({
       ...disabledTrial(JSON.parse(String(init?.body)).receipt_id), decision: 'unsupported',
     }) }),
+    '/unbind-preview': () => ({ ok: true, json: async () => ({
+      revision: 5, removed_pins: [pin], remaining_pins: [], removed_items: [], triggers: [], history: 'retained',
+    }) }),
   }));
   const element = await mount();
-  const pin = binding().template_pins[0];
-  element.unbindImpact = { revision: 5, removed_pins: [pin], remaining_pins: [], removed_items: [],
-    triggers: [], configuration: { group_id: null, overrides: {} } };
-  await element.updateComplete;
-  const button = [...element.shadowRoot.querySelectorAll('button')].find((b: any) => b.textContent.includes('将移除结果带入配置')) as HTMLButtonElement;
-  button.click(); await element.updateComplete;
+  setTemplate(element, 'MySQL 基础监控', false);
   const candidate = { expected_revision: 5, template_pins: [], overrides: { enabled: 'disable' }, group_id: null };
   expect(element.requestBody()).toEqual(candidate);
   expect(element.trial).toBeNull();
   expect(element.preview).toBeNull();
+  expect(jsonOf('/unbind-preview')).toBeNull();
   expect(jsonOf('/apply')).toBeNull();
 
   await element.previewFlow(); await element.updateComplete;
   expect(jsonOf('/probe')).toBeNull();
   expect(jsonOf('/preview')).toEqual(candidate);
-  expect(flowButton(element, '试采').disabled).toBe(false);
-  expect(flowButton(element, '确认移除全部模板并停止采集').disabled).toBe(true);
+  expect(flowButton(element, '核对停用配置').disabled).toBe(false);
   await element.runTrial(); await element.updateComplete;
-  expect(flowButton(element, '确认移除全部模板并停止采集').disabled).toBe(false);
+  expect(flowButton(element, '应用配置').disabled).toBe(false);
   const receiptId = element.trial.receipt_id;
-  await element.applyFlow();
+  await element.beginApply(); await element.updateComplete;
+  expect(element.removalOpen).toBe(true);
+  expect(jsonOf('/apply')).toBeNull();
+  getButton(element.shadowRoot, '确认并应用').click();
   expect(jsonOf('/apply')).toEqual({ ...candidate, receipt_id: receiptId, caller_key: expect.any(String) });
 });
-
 
 it('MAX238 labels a stopped binding separately from the previous collection generation', async () => {
   const stopped = binding(); stopped.template_pins = [];
   stopped.application = { ...stopped.application, status: 'applied', applied_revision: 5 };
   stopped.pending.plan.settings.enabled = false;
-  authFetch.mockImplementation(routes({ '/template-bindings/instance/1': () => ({ ok: true, json: async () => stopped }) }));
+  const status = collectionStatus();
+  Object.assign(status.binding, { published_revision: 5, applied_revision: 5 });
+  Object.assign(status.formal_visibility, { first_observed_at: '2026-10-29T11:59:00.000Z', last_observed_at: '2026-10-29T11:59:00.000Z' });
+  authFetch.mockImplementation(routes({
+    '/template-bindings/instance/1': () => ({ ok: true, json: async () => stopped }),
+    '/config/resources/instance/1/status': () => ({ ok: true, json: async () => status }),
+  }));
   const element = await mount(); await element.updateComplete;
-  const text = element.shadowRoot.textContent;
-  expect(text).toContain('采集已停用');
-  expect(text).toContain('历史正式采集');
-  expect(text).toContain('不代表当前配置等待应用或产生了新样本');
+  const current = element.shadowRoot.querySelector('.state-card');
+  expect(current.textContent).toContain('采集已停用');
+  expect(current.querySelector('time')).toBeNull();
 });
 
 it('distinguishes matched, unrecognized, and other resource templates and orders matched first when showing all', async () => {
@@ -1129,7 +1268,7 @@ it('distinguishes matched, unrecognized, and other resource templates and orders
   document.body.append(element);
   for (let i = 0; i < 40 && !element.loaded; i++) await settle();
   await element.updateComplete;
-  const rowsBefore = [...element.shadowRoot.querySelectorAll('.template-row strong')].map((el: any) => el.textContent);
+  const rowsBefore = [...element.shadowRoot.querySelectorAll('.table-name')].map((el: any) => el.textContent);
   expect(rowsBefore).toEqual(['Linux by Zabbix agent']);
 
   const toggle = element.shadowRoot.querySelector('input[aria-label="显示全部授权模板"]') as HTMLInputElement;
@@ -1138,10 +1277,9 @@ it('distinguishes matched, unrecognized, and other resource templates and orders
   await new Promise(resolve => setTimeout(resolve, 0));
   await element.updateComplete;
 
-  const rowsAfter = [...element.shadowRoot.querySelectorAll('.template-row strong')].map((el: any) => el.textContent);
+  const rowsAfter = [...element.shadowRoot.querySelectorAll('.table-name')].map((el: any) => el.textContent);
   expect(rowsAfter).toEqual(['Linux by Zabbix agent', 'Custom Draftless', 'Oracle 11g by ODBC']);
   const text = element.shadowRoot.textContent;
-  expect(text).toContain('适配当前类型');
   expect(text).toContain('类型未识别');
   expect(text).toContain('其他资源：数据库');
 });

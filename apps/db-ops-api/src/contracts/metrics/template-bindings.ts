@@ -15,6 +15,7 @@ import {
 } from './templates.js';
 import { RefSchema } from '../../metrics/policy/model.js';
 import { DimensionsSchema } from './definitions.js';
+import { DiscoveryRuleSchema } from './discovery.js';
 
 const Timestamp = z.iso.datetime();
 const ResourceTypeSchema = z.enum(['instance', 'server', 'network_device']);
@@ -46,6 +47,10 @@ const ResolvedParameterSchema = z.strictObject({
 const ResolvedParametersSchema = z.strictObject({
   pin: TemplatePinSchema, parameters: z.array(ResolvedParameterSchema),
 });
+const DefaultIntervalSchema = z.number().int().positive().nullable();
+const RetentionTierSchema = z.strictObject({
+  duration_ms: z.number().int().nonnegative().nullable(), source: z.enum(['item', 'platform', 'unknown']),
+});
 
 /** The catalog: persisted template identities and their immutable version heads. */
 export const TemplateCatalogSchema = z.looseObject({
@@ -53,6 +58,13 @@ export const TemplateCatalogSchema = z.looseObject({
     template_id: TemplateIdSchema, name: z.string(), status: z.string(),
     current_published_version: z.number().int().positive().nullable(),
     resource_types: z.array(ResourceTypeSchema).optional(),
+    current_version_summary: z.strictObject({
+      version: VersionNumberSchema,
+      item_count: z.number().int().nonnegative().nullable(),
+      trigger_count: z.number().int().nonnegative().nullable(),
+      discovery_count: z.number().int().nonnegative().nullable(),
+      default_interval_ms: DefaultIntervalSchema,
+    }).nullable().optional(),
     versions: z.array(z.strictObject({
       version: VersionNumberSchema, content_hash: HashIdSchema, status: TemplateVersionStatusSchema,
     })),
@@ -61,17 +73,26 @@ export const TemplateCatalogSchema = z.looseObject({
   next_cursor: z.string().nullable(),
 });
 
-/** One immutable version exactly as stored, with its composition and provenance. */
+/** Immutable version content with read-time resource, cadence and retention metadata. */
 export const TemplateVersionDetailSchema = z.looseObject({
   template_id: TemplateIdSchema,
+  template_name: z.string().optional(),
   version: VersionNumberSchema,
   status: TemplateVersionStatusSchema,
   content_hash: HashIdSchema,
   package_composition: z.array(PackageCompositionEntrySchema),
+  resource_types: z.array(ResourceTypeSchema).optional(),
+  default_interval_ms: DefaultIntervalSchema.optional(),
+  trigger_refs: z.array(z.strictObject({ rule_id: z.string(), version: VersionNumberSchema, scope: z.string() })).optional(),
+  discovery_rules: z.array(DiscoveryRuleSchema).optional(),
   items: z.array(z.looseObject({
     item_id: z.string(), version: VersionNumberSchema, display_name: z.string(),
     canonical_metric: MetricRefOutSchema, unit: z.string(), dimensions: z.record(z.string(), z.string()),
     collector_ref: z.looseObject({ package_release: z.string(), implementation_id: z.string() }),
+    collector_method: z.enum(['sql', 'ssh', 'snmp']).nullable().optional(),
+    interval_ms: DefaultIntervalSchema.optional(),
+    interval_source: z.enum(['item', 'template', 'package', 'unknown']).optional(),
+    retention_policy: z.strictObject({ history: RetentionTierSchema, trends: RetentionTierSchema }).optional(),
   })),
   parameters: TemplateParametersSchema,
   source_chain: SourceChainSchema,
@@ -161,6 +182,28 @@ export const TemplateBindingConfigurationSchema = z.strictObject({
   overrides: z.looseObject({}),
   group_id: z.string().nullable(),
 });
+const EffectiveSourceLayerSchema = z.enum(['resource', 'group', 'template', 'package', 'platform']);
+const EffectiveSettingSourcesSchema = z.strictObject({
+  enabled: EffectiveSourceLayerSchema, interval_ms: EffectiveSourceLayerSchema, timeout_ms: EffectiveSourceLayerSchema,
+  stale_after_ms: EffectiveSourceLayerSchema, max_counter_gap_ms: EffectiveSourceLayerSchema, max_rows: EffectiveSourceLayerSchema,
+  max_concurrency: EffectiveSourceLayerSchema, max_series_per_resource: EffectiveSourceLayerSchema,
+}).partial();
+export const TemplateEffectiveConfigurationSchema = z.strictObject({
+  settings: SettingsSchema,
+  setting_sources: EffectiveSettingSourcesSchema,
+  /** Omitted when the applied revision has no matching configuration record. */
+  group_id: z.string().nullable().optional(),
+  metrics: z.array(z.strictObject({
+    metric: MetricRefOutSchema,
+    decision: z.enum(['collect', 'derive', 'disabled', 'unsupported', 'capability_unknown']).nullable(),
+    reason: z.enum(['settings_disabled', 'metric_disabled', 'capability_unsupported', 'capability_unknown']).optional(),
+    override: z.enum(['enable', 'disable']).optional(),
+    source: z.enum(['resource', 'group', 'package']).optional(),
+  })),
+  parameters: z.array(ResolvedParametersSchema),
+});
+export type TemplateEffectiveConfiguration = z.infer<typeof TemplateEffectiveConfigurationSchema>;
+
 export const TemplateBindingStatusSchema = z.looseObject({
   source: z.enum(['template', 'unbound']),
   revision: z.number().int().nonnegative().nullable(),
@@ -174,8 +217,12 @@ export const TemplateBindingStatusSchema = z.looseObject({
   pending: TemplatePendingSchema.nullable(),
   /** The stored per-resource configuration; null when this resource has no row. */
   configuration: TemplateBindingConfigurationSchema.nullable(),
-  /** `resolution_identity` is null when the previous effective snapshot came from a package row. */
-  effective: z.strictObject({ revision: z.number().int(), resolution_identity: z.string().nullable() }).nullable(),
+  /** An applied snapshot has independent configuration and provenance. */
+  effective: z.strictObject({ revision: z.number().int(), resolution_identity: z.string().nullable(),
+    source: z.enum(['template', 'package']).optional(),
+    template_pins: z.array(TemplatePinSchema).optional(), interval_ms: z.number().int().positive().optional(),
+    configuration: TemplateEffectiveConfigurationSchema.optional(),
+  }).nullable(),
   published_at: Timestamp.nullable(),
 });
 

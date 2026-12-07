@@ -1062,6 +1062,26 @@
   margin: 0;
 }
 
+.agent-chat__greeting {
+  color: var(--text);
+  font-size: var(--text-lg);
+  line-height: 1.6;
+}
+
+.agent-chat__greeting p {
+  margin: 0;
+}
+
+.agent-chat__examples {
+  display: grid;
+  gap: var(--space-sm);
+}
+
+.agent-chat__examples .agent-chat__suggestions {
+  max-width: 42rem;
+  margin-top: 0;
+}
+
 .agent-chat__hint kbd {
   display: inline-block;
   padding: 1px 6px;

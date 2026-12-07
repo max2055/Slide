@@ -187,7 +187,7 @@ for (const [width, height, greetingFails] of [[1440, 900, true], [1366, 768, tru
   test(`MAX-723 idle chat through menu at ${width}×${height}`, async ({ page }, info) => {
     await page.setViewportSize({ width, height });
     const { sockets, sends, input, send, welcome, uncertainty, authenticate } = await enterChatFromMenu(page, greetingFails);
-    const suggestion = welcome.getByRole('button', { name: '查看实例运行状态' });
+    const suggestion = welcome.getByRole('button', { name: '数据库连接数有异常吗？' });
     const attach = page.getByRole('button', { name: '添加附件' });
     const model = page.getByRole('combobox', { name: '模型', exact: true });
     const ready = greetingFails ? '可以开始对话' : '欢迎使用 Slide';

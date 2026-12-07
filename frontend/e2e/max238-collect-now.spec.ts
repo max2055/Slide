@@ -29,15 +29,17 @@ type TaskView = {
 test('real browser: 立即采集 shows the task and the sample this task committed', async ({ page }) => {
   await page.goto('/e2e/fixtures/max238-collect-now.html');
   const host = page.locator('native-template-configuration');
-  await expect(host.getByText('立即采集（本次任务与样本）')).toBeVisible();
-  const collect = host.getByRole('button', { name: '立即采集' });
+  await host.getByRole('button', { name: '查看采集运行', exact: true }).click();
+  const run = host.locator('app-dialog[title="采集运行"]');
+  await expect(run.getByRole('heading', { name: '立即采集（本次任务与样本）', exact: true })).toBeVisible();
+  const collect = run.getByRole('button', { name: '立即采集', exact: true });
   await expect(collect).toBeEnabled();
-  await expect(host.getByText('尚未建立原生模板配置')).toHaveCount(0);
+  await expect(run.getByText('尚未绑定监控模板，不能立即采集。', { exact: true })).toHaveCount(0);
 
   await collect.click();
-  await expect(host.getByText('任务已完成', { exact: true })).toBeVisible({ timeout: 60_000 });
-  await expect(host.getByText('已写入本次正式样本')).toBeVisible();
-  await expect(host.getByText('本次样本')).toBeVisible();
+  await expect(run.getByText('任务已完成', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await expect(run.getByText('已写入本次正式样本')).toBeVisible();
+  await expect(run.getByRole('heading', { name: '本次样本', exact: true })).toBeVisible();
 
   const view = await (await fetch(`${api}/__test/latest`)).json() as TaskView;
   expect(view.task, JSON.stringify(view)).not.toBeNull();
@@ -76,22 +78,28 @@ test('lost HTTP response and page reload recover the original collection task', 
   });
   await page.goto('/e2e/fixtures/max238-collect-now.html');
   const host = page.locator('native-template-configuration');
-  await host.getByRole('button', { name: '立即采集' }).click();
+  const viewRun = host.getByRole('button', { name: '查看采集运行', exact: true });
+  const run = host.locator('app-dialog[title="采集运行"]');
+  await viewRun.click();
+  await run.getByRole('button', { name: '立即采集', exact: true }).click();
   await expect.poll(() => key).not.toBe('');
   await page.reload();
-  await expect(host.getByText('任务已完成', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await viewRun.click();
+  await expect(run.getByText('任务已完成', { exact: true })).toBeVisible({ timeout: 60_000 });
   const view = await (await fetch(`${api}/__test/task?key=${encodeURIComponent(key)}`)).json() as TaskView;
   expect(view.task?.caller_key).toBe(key);
   expect(view.task?.outcome).toBe('sampled');
   const sample = view.task!.samples[0]!;
   expect(view.formal.some(entry => entry.id === sample.id)).toBe(true);
-  await host.getByText('样本身份（不可变 ID）').click();
-  await expect(host.getByText(sample.id, { exact: false })).toBeVisible();
+  await run.getByText('样本身份（不可变 ID）').click();
+  await expect(run.getByText(sample.id, { exact: false })).toBeVisible();
 });
 
 test('collection action remains reachable at the supported desktop sizes', async ({ page }) => {
   await page.goto('/e2e/fixtures/max238-collect-now.html');
-  const collect = page.locator('native-template-configuration').getByRole('button', { name: '立即采集' });
+  const host = page.locator('native-template-configuration');
+  await host.getByRole('button', { name: '查看采集运行', exact: true }).click();
+  const collect = host.locator('app-dialog[title="采集运行"]').getByRole('button', { name: '立即采集', exact: true });
   for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
     await page.setViewportSize({ width, height });
     await collect.scrollIntoViewIfNeeded();
@@ -120,10 +128,11 @@ test('a delayed real task lookup cannot leak its key to a different resource', a
   });
   await page.goto('/e2e/fixtures/max238-collect-now.html');
   const host = page.locator('native-template-configuration');
-  await host.getByRole('button', { name: '立即采集' }).click();
+  await host.getByRole('button', { name: '查看采集运行', exact: true }).click();
+  await host.locator('app-dialog[title="采集运行"]').getByRole('button', { name: '立即采集', exact: true }).click();
   await expect.poll(() => lookupStarted).toBe(true);
   await host.evaluate((element: any) => { element.resourceId = 2; });
-  await expect(host.getByText('尚未建立原生模板配置')).toBeVisible();
+  await expect(host.getByText('未关联模板', { exact: true })).toBeVisible();
   const response = page.waitForResponse(result => result.url().includes(`/instance/1/collect/${key}`));
   release();
   expect((await response).ok()).toBe(true);

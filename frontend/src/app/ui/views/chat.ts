@@ -1107,10 +1107,9 @@ function renderBackLinks(
 }
 
 const WELCOME_SUGGESTIONS = [
-  "查看实例运行状态",
-  "列出活跃告警",
-  "分析慢查询 SQL",
-  "查看运维概览",
+  "数据库连接数有异常吗？",
+  "哪些服务器磁盘快满了？",
+  "交换机最近有哪些告警？",
 ];
 
 function renderWelcomeState(props: ChatProps, connectionLabel: string, requestUpdate: () => void): TemplateResult {
@@ -1145,10 +1144,8 @@ function renderWelcomeState(props: ChatProps, connectionLabel: string, requestUp
       <h2>${name}</h2>
       ${props.connected && _agentGreeting
         ? html`
-            <div class="agent-chat__badges">
-              <div class="agent-chat__badge agent-chat__badge--greeting">
-                ${unsafeHTML(toSanitizedMarkdownHtml(_agentGreeting!))}
-              </div>
+            <div class="agent-chat__greeting">
+              ${unsafeHTML(toSanitizedMarkdownHtml(_agentGreeting))}
             </div>`
         : html`
             <div class="agent-chat__badges">
@@ -1157,22 +1154,26 @@ function renderWelcomeState(props: ChatProps, connectionLabel: string, requestUp
               </span>
             </div>
             ${props.connected ? html`<p class="agent-chat__hint">在下方输入消息，输入 <kbd>/</kbd> 查看命令</p>` : nothing}`}
-      <div class="agent-chat__suggestions">
-        ${WELCOME_SUGGESTIONS.map(
-          (text) => html`
-            <button
-              type="button"
-              class="agent-chat__suggestion"
-              ?disabled=${!props.connected}
-              @click=${() => {
-                props.onDraftChange(text);
-                props.onSend();
-              }}
-            >
-              ${text}
-            </button>
-          `,
-        )}
+      <div class="agent-chat__examples" role="group" aria-label="示例问题">
+        <p class="agent-chat__hint">示例问题</p>
+        <div class="agent-chat__suggestions">
+          ${WELCOME_SUGGESTIONS.map(
+            (text) => html`
+              <button
+                type="button"
+                class="btn btn-sm"
+                ?disabled=${!props.connected}
+                @click=${(event: MouseEvent) => {
+                  props.onDraftChange(text);
+                  const chat = (event.currentTarget as HTMLButtonElement).closest(".chat");
+                  chat?.querySelector<HTMLTextAreaElement>(".agent-chat__input textarea")?.focus();
+                }}
+              >
+                ${text}
+              </button>
+            `,
+          )}
+        </div>
       </div>
     </div>
   `;
