@@ -2,10 +2,12 @@ import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { dbConnection } from '../../db-connection.js';
 import { createConfigurationRegistry } from '../config/registry.js';
+import { emptyDraftAggregate, packageReleaseRef, type TemplateVersion } from './model.js';
+import { MySqlTemplateRepository } from './mysql-repository.js';
 import { registerMetricTemplateRoutes } from './routes.js';
 
 describe('GET /api/metrics/templates pagination & resource_type filtering', () => {
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
   it('paginates 30 matching server templates interspersed with non-matching types without dropping records', async () => {
     const registry = createConfigurationRegistry();
@@ -83,6 +85,10 @@ describe('GET /api/metrics/templates pagination & resource_type filtering', () =
             content_hash: `sha256:${'a'.repeat(64)}`,
             status: 'published',
             package_composition: JSON.stringify(row.composition),
+            item_count: 1,
+            trigger_count: '1',
+            discovery_count: 0,
+            interval_ms: row.template_id === 'tpl-001-a-server' ? '180000' : null,
           }));
         return [versionRows, []];
       }
@@ -114,6 +120,10 @@ describe('GET /api/metrics/templates pagination & resource_type filtering', () =
       expect(fullBody.templates).toHaveLength(30);
       expect(fullBody.next_cursor).toBeNull();
       expect(fullBody.templates.every((t: any) => t.resource_types.includes('server'))).toBe(true);
+      expect(fullBody.templates[0].current_version_summary).toEqual({ version: 1, item_count: 1,
+        trigger_count: 1, discovery_count: 0, default_interval_ms: 180000 });
+      expect(fullBody.templates[1].current_version_summary.default_interval_ms).toBe(serverPkg.recommendations.interval_ms);
+      expect(execute.mock.calls.filter(([sql]) => sql.includes('FROM metric_template_versions'))).toHaveLength(2);
 
       const page1Res = await app.inject({ method: 'GET', url: '/api/metrics/templates?resource_type=server&limit=20' });
       expect(page1Res.statusCode).toBe(200);
@@ -133,6 +143,66 @@ describe('GET /api/metrics/templates pagination & resource_type filtering', () =
       const pagedIds = [...page1.templates, ...page2.templates].map((t: any) => t.template_id);
       const fullIds = fullBody.templates.map((t: any) => t.template_id);
       expect(pagedIds).toEqual(fullIds);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('returns the fixed-version cadence, item retention sources and discovery and trigger references to a viewer', async () => {
+    const registry = createConfigurationRegistry();
+    const release = registry.list().find(r => r.package.id === 'linux-host')!;
+    const canonical_metric = { id: 'host.filesystem.used_bytes', semantic_version: '1.0.0' };
+    const collector = release.package.collectors.find(entry => entry.mappings.some(mapping => mapping.metric.id === canonical_metric.id))!;
+    const valueType = registry.catalog(release.package).find(entry => entry.id === canonical_metric.id)!.value_type;
+    const template_id = 'tpl-linux';
+    const published_at = '2026-01-02T00:00:00.000Z';
+    const source_chain = { actor_id: null, request_id: 'catalog-fixture', base: null,
+      created_at: published_at, published_at, retired_at: null, migration_ref: null };
+    const composition = [{ release: packageReleaseRef(release.package), items: ['space'] }];
+    const discovery = { rule_id: 'filesystems', name: '文件系统发现', item_ids: ['space'], identity_dimensions: ['mount'],
+      timeout_ms: 5000, max_instances: 32, lost_after_ms: 300000, retire_after_ms: 86400000 };
+    const trigger = { rule_id: 'space-warning', version: 2, scope: 'item:space' };
+    const version: TemplateVersion = {
+      template_id, version: 3, status: 'published', content_hash: `sha256:${'a'.repeat(64)}`,
+      package_composition: composition, source_chain, published_at, retired_at: null,
+      aggregate: {
+        ...emptyDraftAggregate(template_id), package_composition: composition,
+        items: [{ item_id: 'space', version: 1, interval_ms: 120000, retention: { trends_ms: 0 } }],
+        triggers: [trigger], discovery_rules: [discovery],
+        parameters: { schema: { interval_ms: { type: 'integer' } }, defaults: { interval_ms: 45000 } },
+      },
+      items: [{ template_id, item_id: 'space', version: 1, display_name: '文件系统已用空间', canonical_metric,
+        unit: 'By', dimensions: { mount: '*', device: '*', fs_type: '*' }, collector_ref: {
+          package_release: composition[0].release, implementation_id: collector.implementation_ref,
+        }, params_default: {}, source_chain }],
+    };
+    vi.stubEnv('METRICS_RETENTION_ENABLED', 'true');
+    vi.stubEnv('METRICS_RETENTION_RAW_MS', '86400000');
+    vi.stubEnv('METRICS_RETENTION_HISTORY_MS', '2592000000');
+    vi.stubEnv('METRICS_RETENTION_ATTEMPT_MS', '86400000');
+    vi.stubEnv('METRICS_RETENTION_VALUE_TYPES_JSON', JSON.stringify({ [valueType]: 604800000 }));
+    vi.stubEnv('METRICS_RETENTION_TREND_MS', undefined);
+    vi.stubEnv('METRICS_RETENTION_TREND_VALUE_TYPES_JSON', undefined);
+    vi.spyOn(dbConnection, 'getPool').mockReturnValue({} as NonNullable<ReturnType<typeof dbConnection.getPool>>);
+    const readVersion = vi.spyOn(MySqlTemplateRepository.prototype, 'getVersion').mockResolvedValue(version);
+    vi.spyOn(MySqlTemplateRepository.prototype, 'getTemplate').mockResolvedValue({ template_id, name: 'Linux 文件系统',
+      current_published_version: 4, status: 'active', revision: 4, created_by: null,
+      created_at: published_at, updated_at: published_at });
+
+    const app = Fastify();
+    await registerMetricTemplateRoutes(app, async (request) => {
+      Object.assign(request, { user: { permissions: ['metric:view'] } });
+    });
+    try {
+      const response = await app.inject(`/api/metrics/templates/${template_id}/versions/3`);
+      expect(response.statusCode).toBe(200);
+      expect(readVersion).toHaveBeenCalledWith(template_id, 3);
+      expect(response.json()).toMatchObject({ template_name: 'Linux 文件系统', version: 3, resource_types: ['server'],
+        default_interval_ms: 45000, discovery_rules: [discovery], trigger_refs: [trigger],
+        items: [{ collector_method: 'ssh', interval_ms: 120000, interval_source: 'item', retention_policy: {
+          history: { duration_ms: 604800000, source: 'platform' }, trends: { duration_ms: 0, source: 'item' },
+        } }],
+      });
     } finally {
       await app.close();
     }

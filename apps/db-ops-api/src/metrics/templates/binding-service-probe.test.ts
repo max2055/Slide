@@ -4,13 +4,14 @@
  * The resource has no binding row. What is proven here is the *order and shape*
  * of the real seam: the exact pinned collectors are read once per release through
  * the accepted runner, the live grant is re-read before/after the reads, and only
- * then is one evidence row written. A refusal, a failed read or a bound resource
- * writes nothing. The real database/read-only target chain is proven separately.
+ * then is one evidence row written. A refusal or failed read writes nothing.
+ * Candidates against a bound resource are fenced to its exact native revision.
  */
 import { describe, expect, it, vi } from 'vitest';
 import type { ActorContext } from '../../auth/actor-context.js';
 import type { Pool } from 'mysql2/promise';
 import type { ResourceBindingCandidate } from '../../contracts/metrics/templates.js';
+import type { Capability } from '../../contracts/metrics/index.js';
 import { TemplateBindingService } from './binding-service.js';
 import { encodeTemplatePendingPayload, encodeTemplateStoppedPayload } from '../bindings/persistence-codec.js';
 import { PolicyError } from '../policy/model.js';
@@ -31,6 +32,8 @@ const state = vi.hoisted(() => ({
   liveCalls: 0,
   liveRevokedAfter: Number.POSITIVE_INFINITY,
   resolved: null as unknown,
+  bindingCapabilities: [] as Capability[],
+  resolvedCapabilities: [] as Capability[],
 }));
 
 vi.mock('../packages/runner.js', () => ({
@@ -41,11 +44,14 @@ vi.mock('../packages/runner.js', () => ({
 }));
 vi.mock('../bindings/resolve.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../bindings/resolve.js')>();
-  return { ...actual, resolveTemplateBinding: async () => state.resolved };
+  return { ...actual, resolveTemplateBinding: async (_candidate: unknown, context: { capabilities: Capability[] }) => {
+    state.resolvedCapabilities = context.capabilities;
+    return state.resolved;
+  } };
 });
 vi.mock('../bindings/plan.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../bindings/plan.js')>();
-  return { ...actual, buildTemplateCollectionPlan: () => ({}) };
+  return { ...actual, buildTemplateCollectionPlan: () => ({ releases: [] }) };
 });
 vi.mock('../scheduler/store.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../scheduler/store.js')>();
@@ -153,7 +159,8 @@ function fakePool() {
           database_name: 'slide_target', password_encrypted: state.credentialVersion }], []];
       }
       if (/^SELECT payload AS stopped_payload FROM metric_policy_bindings/.test(key)) return [state.bound ? [{ stopped_payload: storedBinding(state.stopped) }] : [], []];
-      if (/^SELECT capabilities, payload FROM metric_policy_bindings/.test(key)) return [state.bound ? [{ capabilities: [], payload: storedBinding(state.stopped) }] : [], []];
+      if (/^SELECT capabilities, payload FROM metric_policy_bindings/.test(key)) return [state.bound
+        ? [{ capabilities: state.bindingCapabilities, payload: storedBinding(state.stopped) }] : [], []];
       if (/^SELECT payload FROM metric_capability_evidence/.test(key)) {
         if (state.evidenceQueryFails) throw new Error('driver detail');
         return [state.evidenceRows.has(String(params[0])) ? [{ payload: JSON.stringify(state.evidenceRows.get(String(params[0]))) }] : [], []];
@@ -189,6 +196,7 @@ describe('bootstrap probe wiring', () => {
     state.runs = []; state.bound = false; state.stopped = false; state.evidenceWrites = []; state.evidenceRows.clear();
     state.credentialVersion = 'fixture-ciphertext-v1'; state.evidenceQueryFails = false;
     state.liveCalls = 0; state.liveRevokedAfter = Number.POSITIVE_INFINITY;
+    state.bindingCapabilities = []; state.resolvedCapabilities = [];
     state.resolved = resolution();
     state.runResult = () => ({ decision: 'attempted', observations: [], attempts: [], capabilities: [capability()] });
   };
@@ -213,7 +221,7 @@ describe('bootstrap probe wiring', () => {
     expect(state.evidenceWrites).toHaveLength(1);
   });
 
-  it('a bound resource never gets bootstrap evidence', async () => {
+  it('a bound resource never gets evidence for a stale revision', async () => {
     reset(); state.bound = true;
     await expect(service().probe(admin, { type: 'instance', id: 11 }, body()))
       .rejects.toMatchObject({ code: 'TEMPLATE_BINDING_ALREADY_BOUND' });
@@ -221,21 +229,64 @@ describe('bootstrap probe wiring', () => {
     expect(state.evidenceWrites).toHaveLength(0);
   });
 
-  it('a rollout can probe only the exact active revision without replacing its binding', async () => {
+  it('a native candidate can probe the exact active revision without replacing its binding', async () => {
     reset(); state.bound = true;
     const binding = service();
     const ref = { type: 'instance' as const, id: 11 };
-    await expect(binding.probe(admin, ref, body(), true))
+    await expect(binding.probe(admin, ref, body()))
       .rejects.toMatchObject({ code: 'TEMPLATE_BINDING_ALREADY_BOUND' });
     expect(state.runs).toHaveLength(0);
 
     const input = { ...body(), expected_revision: 1 };
-    await expect(binding.probe(admin, ref, input))
-      .rejects.toMatchObject({ code: 'TEMPLATE_BINDING_ALREADY_BOUND' });
-    const candidate = await binding.probe(admin, ref, input, true);
+    const candidate = await binding.probe(admin, ref, input);
     expect(candidate.revision).toBe(1);
     expect(state.runs).toHaveLength(1);
     expect(state.evidenceWrites).toHaveLength(1);
+  });
+
+  it('resolves an active edit with the exact probe evidence and keeps the binding facts for a different draft', async () => {
+    reset(); state.bound = true;
+    const oldCapability = { ...capability(), metric: { id: 'db.old_metric', semantic_version: '1.0.0' } };
+    state.bindingCapabilities = [oldCapability];
+    const binding = service();
+    const ref = { type: 'instance' as const, id: 11 };
+    const input = { ...body(), expected_revision: 1 };
+    await binding.preview(admin, ref, input);
+    expect(state.resolvedCapabilities).toEqual([oldCapability]);
+
+    await binding.probe(admin, ref, input);
+    await binding.preview(admin, ref, input);
+    expect(state.resolvedCapabilities).toEqual([capability()]);
+    expect(state.bindingCapabilities).toEqual([oldCapability]);
+
+    await binding.preview(admin, ref, { ...input, overrides: { interval_ms: { mode: 'set', value: 30000 } } });
+    expect(state.resolvedCapabilities).toEqual([oldCapability]);
+    await binding.preview({ ...admin, userId: 9 }, ref, input);
+    expect(state.resolvedCapabilities).toEqual([oldCapability]);
+  });
+
+  it('discards a probe when the binding revision changes during the read', async () => {
+    reset();
+    state.runResult = () => {
+      state.bound = true;
+      return { decision: 'attempted', observations: [], attempts: [], capabilities: [capability()] };
+    };
+    await expect(service().probe(admin, { type: 'instance', id: 11 }, body()))
+      .rejects.toMatchObject({ code: 'TEMPLATE_BINDING_ALREADY_BOUND' });
+    expect(state.runs).toHaveLength(1);
+    expect(state.evidenceWrites).toHaveLength(0);
+  });
+
+  it('discards read evidence when the credential changes during the probe', async () => {
+    reset(); state.bound = true;
+    state.runResult = () => {
+      state.credentialVersion = 'fixture-ciphertext-v2';
+      return { decision: 'attempted', observations: [], attempts: [], capabilities: [capability()] };
+    };
+    await expect(service().probe(admin, { type: 'instance', id: 11 }, { ...body(), expected_revision: 1 }))
+      .rejects.toMatchObject({ code: 'TRANSACTION_DEPENDENCY_CHANGED' });
+    expect(state.runs).toHaveLength(1);
+    expect(state.evidenceWrites).toHaveLength(0);
   });
 
   it('a failed credential/target read stores nothing', async () => {

@@ -163,28 +163,31 @@ export class MysqlFormalMetricStore {
 
     const toSql = sqlTime(to);
     const results: NormalizedObservation[] = [];
-    const batchSize = 200;
     for (const { pairs, seriesHashes } of groups.values()) {
       const pairClauses = pairs.map(() => '(p.generation = ? AND JSON_EXTRACT(o.payload, \'$.versions.config_revision\') = ?)').join(' OR ');
       const pairParams = pairs.flatMap(pair => [pair.generation, pair.revision]);
-      for (let i = 0; i < seriesHashes.length; i += batchSize) {
-        const chunk = seriesHashes.slice(i, i + batchSize);
-        const hashPlaceholders = chunk.map(() => '?').join(',');
-        const [rows] = await connection.execute<RowDataPacket[]>(`SELECT /*+ MAX_EXECUTION_TIME(10000) */ payload FROM (
-          SELECT o.payload,
-            ROW_NUMBER() OVER (PARTITION BY p.series_hash ORDER BY p.observed_at DESC, p.observation_id DESC) AS rn
-          FROM metric_publications p
-          JOIN metric_observations o
+      // One constant-series top-1 lookup can walk the publication index backward
+      // and stop at the first accepted sample. A window over an IN list can scan
+      // and sort the entire publication history before emitting any result.
+      // InnoDB adds observation_id (the primary key) to the secondary index.
+      const latestForSeries = `(SELECT o.payload
+          FROM metric_publications p FORCE INDEX (idx_metric_publication_window)
+          STRAIGHT_JOIN metric_observations o
             ON o.id = CONVERT(p.observation_id USING ascii) COLLATE ascii_bin
             AND o.series_hash = CONVERT(p.series_hash USING ascii) COLLATE ascii_bin
             AND CAST(o.id AS BINARY) = CAST(p.observation_id AS BINARY)
             AND CAST(o.series_hash AS BINARY) = CAST(p.series_hash AS BINARY)
-          WHERE p.series_hash IN (${hashPlaceholders}) AND p.observed_at <= ?
+          WHERE p.series_hash = ? AND p.observed_at <= ?
             AND o.stage = 'normalized' AND o.payload IS NOT NULL
             AND (${pairClauses})
-        ) ranked
-        WHERE rn = 1`,
-        [...chunk, toSql, ...pairParams]);
+          ORDER BY p.observed_at DESC, p.observation_id DESC LIMIT 1)`;
+      // Keep statements bounded when many historical revisions are accepted.
+      const batchSize = Math.max(1, Math.min(100, Math.floor(10_000 / (pairParams.length + 2))));
+      for (let i = 0; i < seriesHashes.length; i += batchSize) {
+        const chunk = seriesHashes.slice(i, i + batchSize);
+        const [rows] = await connection.execute<RowDataPacket[]>(`SELECT /*+ MAX_EXECUTION_TIME(10000) */ payload FROM (
+          ${chunk.map(() => latestForSeries).join(' UNION ALL ')}
+        ) latest`, chunk.flatMap(hash => [hash, toSql, ...pairParams]));
         for (const row of rows) {
           if (row?.payload) results.push(decode<NormalizedObservation>(row.payload));
         }

@@ -75,7 +75,7 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
       if (name !== '综合态势') await expect(view.getByRole('combobox', { name: '指标', exact: true })).toHaveValue(name === '网络设备' ? 'device_uptime_seconds' : 'cpu_usage');
       if (name === '服务器') { await expect(view).not.toContainText('Orders MySQL'); await expect(view).toContainText('Payments host'); }
       if (name === '网络设备') {
-        const rank = view.locator('.metric-row').first();
+        const rank = view.locator('.metric-ranking tbody tr').first();
         await expect(rank).toContainText('14 s');
         await view.getByRole('combobox', { name: '指标', exact: true }).selectOption('device_cpu_percent');
         await expect(rank).toContainText('28%');

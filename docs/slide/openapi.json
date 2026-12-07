@@ -39297,6 +39297,321 @@
               {
                 "additionalProperties": false,
                 "properties": {
+                  "configuration": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "group_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "metrics": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "decision": {
+                              "anyOf": [
+                                {
+                                  "enum": [
+                                    "collect",
+                                    "derive",
+                                    "disabled",
+                                    "unsupported",
+                                    "capability_unknown"
+                                  ],
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "metric": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "id": {
+                                  "type": "string"
+                                },
+                                "semantic_version": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "semantic_version"
+                              ],
+                              "type": "object"
+                            },
+                            "override": {
+                              "enum": [
+                                "enable",
+                                "disable"
+                              ],
+                              "type": "string"
+                            },
+                            "reason": {
+                              "enum": [
+                                "settings_disabled",
+                                "metric_disabled",
+                                "capability_unsupported",
+                                "capability_unknown"
+                              ],
+                              "type": "string"
+                            },
+                            "source": {
+                              "enum": [
+                                "resource",
+                                "group",
+                                "package"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "metric",
+                            "decision"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "parameters": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "parameters": {
+                              "items": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "default": {
+                                    "type": [
+                                      "number",
+                                      "string",
+                                      "boolean",
+                                      "null"
+                                    ]
+                                  },
+                                  "effective": {
+                                    "type": [
+                                      "number",
+                                      "string",
+                                      "boolean"
+                                    ]
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "override": {
+                                    "type": [
+                                      "number",
+                                      "string",
+                                      "boolean",
+                                      "null"
+                                    ]
+                                  },
+                                  "source": {
+                                    "enum": [
+                                      "default",
+                                      "override"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": {
+                                    "enum": [
+                                      "number",
+                                      "integer",
+                                      "boolean",
+                                      "string"
+                                    ],
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "name",
+                                  "type",
+                                  "default",
+                                  "override",
+                                  "effective",
+                                  "source"
+                                ],
+                                "type": "object"
+                              },
+                              "type": "array"
+                            },
+                            "pin": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "content_hash": {
+                                  "pattern": "^sha256:[a-f0-9]{64}$",
+                                  "type": "string"
+                                },
+                                "template_id": {
+                                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                                  "type": "string"
+                                },
+                                "version": {
+                                  "exclusiveMinimum": 0,
+                                  "maximum": 2147483647,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "template_id",
+                                "version",
+                                "content_hash"
+                              ],
+                              "type": "object"
+                            }
+                          },
+                          "required": [
+                            "pin",
+                            "parameters"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "setting_sources": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "enabled": {
+                            "enum": [
+                              "resource",
+                              "group",
+                              "template",
+                              "package",
+                              "platform"
+                            ],
+                            "type": "string"
+                          },
+                          "interval_ms": {
+                            "enum": [
+                              "resource",
+                              "group",
+                              "template",
+                              "package",
+                              "platform"
+                            ],
+                            "type": "string"
+                          },
+                          "max_concurrency": {
+                            "enum": [
+                              "resource",
+                              "group",
+                              "template",
+                              "package",
+                              "platform"
+                            ],
+                            "type": "string"
+                          },
+                          "max_counter_gap_ms": {
+                            "enum": [
+                              "resource",
+                              "group",
+                              "template",
+                              "package",
+                              "platform"
+                            ],
+                            "type": "string"
+                          },
+                          "max_rows": {
+                            "enum": [
+                              "resource",
+                              "group",
+                              "template",
+                              "package",
+                              "platform"
+                            ],
+                            "type": "string"
+                          },
+                          "max_series_per_resource": {
+                            "enum": [
+                              "resource",
+                              "group",
+                              "template",
+                              "package",
+                              "platform"
+                            ],
+                            "type": "string"
+                          },
+                          "stale_after_ms": {
+                            "enum": [
+                              "resource",
+                              "group",
+                              "template",
+                              "package",
+                              "platform"
+                            ],
+                            "type": "string"
+                          },
+                          "timeout_ms": {
+                            "enum": [
+                              "resource",
+                              "group",
+                              "template",
+                              "package",
+                              "platform"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "settings": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "enabled": {
+                            "type": "boolean"
+                          },
+                          "interval_ms": {
+                            "type": "number"
+                          },
+                          "max_concurrency": {
+                            "type": "number"
+                          },
+                          "max_counter_gap_ms": {
+                            "type": "number"
+                          },
+                          "max_rows": {
+                            "type": "number"
+                          },
+                          "max_series_per_resource": {
+                            "type": "number"
+                          },
+                          "stale_after_ms": {
+                            "type": "number"
+                          },
+                          "timeout_ms": {
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "enabled",
+                          "interval_ms",
+                          "timeout_ms",
+                          "stale_after_ms",
+                          "max_counter_gap_ms",
+                          "max_rows",
+                          "max_concurrency",
+                          "max_series_per_resource"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "settings",
+                      "setting_sources",
+                      "metrics",
+                      "parameters"
+                    ],
+                    "type": "object"
+                  },
+                  "interval_ms": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
                   "resolution_identity": {
                     "type": [
                       "string",
@@ -39307,6 +39622,40 @@
                     "maximum": 9007199254740991,
                     "minimum": -9007199254740991,
                     "type": "integer"
+                  },
+                  "source": {
+                    "enum": [
+                      "template",
+                      "package"
+                    ],
+                    "type": "string"
+                  },
+                  "template_pins": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "content_hash": {
+                          "pattern": "^sha256:[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "template_id": {
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                          "type": "string"
+                        },
+                        "version": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 2147483647,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "template_id",
+                        "version",
+                        "content_hash"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
                   }
                 },
                 "required": [
@@ -39707,6 +40056,79 @@
                       "exclusiveMinimum": 0,
                       "maximum": 9007199254740991,
                       "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "current_version_summary": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "default_interval_ms": {
+                          "anyOf": [
+                            {
+                              "exclusiveMinimum": 0,
+                              "maximum": 9007199254740991,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "discovery_count": {
+                          "anyOf": [
+                            {
+                              "maximum": 9007199254740991,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "item_count": {
+                          "anyOf": [
+                            {
+                              "maximum": 9007199254740991,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "trigger_count": {
+                          "anyOf": [
+                            {
+                              "maximum": 9007199254740991,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "version": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 2147483647,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "version",
+                        "item_count",
+                        "trigger_count",
+                        "discovery_count",
+                        "default_interval_ms"
+                      ],
+                      "type": "object"
                     },
                     {
                       "type": "null"
@@ -47129,6 +47551,321 @@
                         {
                           "additionalProperties": false,
                           "properties": {
+                            "configuration": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "group_id": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "metrics": {
+                                  "items": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "decision": {
+                                        "anyOf": [
+                                          {
+                                            "enum": [
+                                              "collect",
+                                              "derive",
+                                              "disabled",
+                                              "unsupported",
+                                              "capability_unknown"
+                                            ],
+                                            "type": "string"
+                                          },
+                                          {
+                                            "type": "null"
+                                          }
+                                        ]
+                                      },
+                                      "metric": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "id": {
+                                            "type": "string"
+                                          },
+                                          "semantic_version": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [
+                                          "id",
+                                          "semantic_version"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "override": {
+                                        "enum": [
+                                          "enable",
+                                          "disable"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "reason": {
+                                        "enum": [
+                                          "settings_disabled",
+                                          "metric_disabled",
+                                          "capability_unsupported",
+                                          "capability_unknown"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "source": {
+                                        "enum": [
+                                          "resource",
+                                          "group",
+                                          "package"
+                                        ],
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "metric",
+                                      "decision"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "type": "array"
+                                },
+                                "parameters": {
+                                  "items": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "parameters": {
+                                        "items": {
+                                          "additionalProperties": false,
+                                          "properties": {
+                                            "default": {
+                                              "type": [
+                                                "number",
+                                                "string",
+                                                "boolean",
+                                                "null"
+                                              ]
+                                            },
+                                            "effective": {
+                                              "type": [
+                                                "number",
+                                                "string",
+                                                "boolean"
+                                              ]
+                                            },
+                                            "name": {
+                                              "type": "string"
+                                            },
+                                            "override": {
+                                              "type": [
+                                                "number",
+                                                "string",
+                                                "boolean",
+                                                "null"
+                                              ]
+                                            },
+                                            "source": {
+                                              "enum": [
+                                                "default",
+                                                "override"
+                                              ],
+                                              "type": "string"
+                                            },
+                                            "type": {
+                                              "enum": [
+                                                "number",
+                                                "integer",
+                                                "boolean",
+                                                "string"
+                                              ],
+                                              "type": "string"
+                                            }
+                                          },
+                                          "required": [
+                                            "name",
+                                            "type",
+                                            "default",
+                                            "override",
+                                            "effective",
+                                            "source"
+                                          ],
+                                          "type": "object"
+                                        },
+                                        "type": "array"
+                                      },
+                                      "pin": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "content_hash": {
+                                            "pattern": "^sha256:[a-f0-9]{64}$",
+                                            "type": "string"
+                                          },
+                                          "template_id": {
+                                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                                            "type": "string"
+                                          },
+                                          "version": {
+                                            "exclusiveMinimum": 0,
+                                            "maximum": 2147483647,
+                                            "type": "integer"
+                                          }
+                                        },
+                                        "required": [
+                                          "template_id",
+                                          "version",
+                                          "content_hash"
+                                        ],
+                                        "type": "object"
+                                      }
+                                    },
+                                    "required": [
+                                      "pin",
+                                      "parameters"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "type": "array"
+                                },
+                                "setting_sources": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "enabled": {
+                                      "enum": [
+                                        "resource",
+                                        "group",
+                                        "template",
+                                        "package",
+                                        "platform"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "interval_ms": {
+                                      "enum": [
+                                        "resource",
+                                        "group",
+                                        "template",
+                                        "package",
+                                        "platform"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "max_concurrency": {
+                                      "enum": [
+                                        "resource",
+                                        "group",
+                                        "template",
+                                        "package",
+                                        "platform"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "max_counter_gap_ms": {
+                                      "enum": [
+                                        "resource",
+                                        "group",
+                                        "template",
+                                        "package",
+                                        "platform"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "max_rows": {
+                                      "enum": [
+                                        "resource",
+                                        "group",
+                                        "template",
+                                        "package",
+                                        "platform"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "max_series_per_resource": {
+                                      "enum": [
+                                        "resource",
+                                        "group",
+                                        "template",
+                                        "package",
+                                        "platform"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "stale_after_ms": {
+                                      "enum": [
+                                        "resource",
+                                        "group",
+                                        "template",
+                                        "package",
+                                        "platform"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "timeout_ms": {
+                                      "enum": [
+                                        "resource",
+                                        "group",
+                                        "template",
+                                        "package",
+                                        "platform"
+                                      ],
+                                      "type": "string"
+                                    }
+                                  },
+                                  "type": "object"
+                                },
+                                "settings": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "enabled": {
+                                      "type": "boolean"
+                                    },
+                                    "interval_ms": {
+                                      "type": "number"
+                                    },
+                                    "max_concurrency": {
+                                      "type": "number"
+                                    },
+                                    "max_counter_gap_ms": {
+                                      "type": "number"
+                                    },
+                                    "max_rows": {
+                                      "type": "number"
+                                    },
+                                    "max_series_per_resource": {
+                                      "type": "number"
+                                    },
+                                    "stale_after_ms": {
+                                      "type": "number"
+                                    },
+                                    "timeout_ms": {
+                                      "type": "number"
+                                    }
+                                  },
+                                  "required": [
+                                    "enabled",
+                                    "interval_ms",
+                                    "timeout_ms",
+                                    "stale_after_ms",
+                                    "max_counter_gap_ms",
+                                    "max_rows",
+                                    "max_concurrency",
+                                    "max_series_per_resource"
+                                  ],
+                                  "type": "object"
+                                }
+                              },
+                              "required": [
+                                "settings",
+                                "setting_sources",
+                                "metrics",
+                                "parameters"
+                              ],
+                              "type": "object"
+                            },
+                            "interval_ms": {
+                              "exclusiveMinimum": 0,
+                              "maximum": 9007199254740991,
+                              "type": "integer"
+                            },
                             "resolution_identity": {
                               "type": [
                                 "string",
@@ -47139,6 +47876,40 @@
                               "maximum": 9007199254740991,
                               "minimum": -9007199254740991,
                               "type": "integer"
+                            },
+                            "source": {
+                              "enum": [
+                                "template",
+                                "package"
+                              ],
+                              "type": "string"
+                            },
+                            "template_pins": {
+                              "items": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "content_hash": {
+                                    "pattern": "^sha256:[a-f0-9]{64}$",
+                                    "type": "string"
+                                  },
+                                  "template_id": {
+                                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                                    "type": "string"
+                                  },
+                                  "version": {
+                                    "exclusiveMinimum": 0,
+                                    "maximum": 2147483647,
+                                    "type": "integer"
+                                  }
+                                },
+                                "required": [
+                                  "template_id",
+                                  "version",
+                                  "content_hash"
+                                ],
+                                "type": "object"
+                              },
+                              "type": "array"
                             }
                           },
                           "required": [
@@ -51283,6 +52054,84 @@
             "pattern": "^sha256:[a-f0-9]{64}$",
             "type": "string"
           },
+          "default_interval_ms": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "discovery_rules": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "identity_dimensions": {
+                  "items": {
+                    "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                    "type": "string"
+                  },
+                  "maxItems": 8,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "item_ids": {
+                  "items": {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                    "type": "string"
+                  },
+                  "maxItems": 32,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "lost_after_ms": {
+                  "maximum": 2592000000,
+                  "minimum": 1000,
+                  "type": "integer"
+                },
+                "max_instances": {
+                  "maximum": 1000,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "name": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "retire_after_ms": {
+                  "maximum": 31536000000,
+                  "minimum": 1000,
+                  "type": "integer"
+                },
+                "rule_id": {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                },
+                "timeout_ms": {
+                  "maximum": 30000,
+                  "minimum": 100,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "rule_id",
+                "name",
+                "item_ids",
+                "identity_dimensions",
+                "timeout_ms",
+                "max_instances",
+                "lost_after_ms",
+                "retire_after_ms"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "items": {
             "items": {
               "additionalProperties": {},
@@ -51302,6 +52151,21 @@
                     "semantic_version"
                   ],
                   "type": "object"
+                },
+                "collector_method": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "sql",
+                        "ssh",
+                        "snmp"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "collector_ref": {
                   "additionalProperties": {},
@@ -51331,8 +52195,99 @@
                 "display_name": {
                   "type": "string"
                 },
+                "interval_ms": {
+                  "anyOf": [
+                    {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "interval_source": {
+                  "enum": [
+                    "item",
+                    "template",
+                    "package",
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
                 "item_id": {
                   "type": "string"
+                },
+                "retention_policy": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "history": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "duration_ms": {
+                          "anyOf": [
+                            {
+                              "maximum": 9007199254740991,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "source": {
+                          "enum": [
+                            "item",
+                            "platform",
+                            "unknown"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "duration_ms",
+                        "source"
+                      ],
+                      "type": "object"
+                    },
+                    "trends": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "duration_ms": {
+                          "anyOf": [
+                            {
+                              "maximum": 9007199254740991,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "source": {
+                          "enum": [
+                            "item",
+                            "platform",
+                            "unknown"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "duration_ms",
+                        "source"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "history",
+                    "trends"
+                  ],
+                  "type": "object"
                 },
                 "unit": {
                   "type": "string"
@@ -51439,6 +52394,17 @@
             "format": "date-time",
             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
             "type": "string"
+          },
+          "resource_types": {
+            "items": {
+              "enum": [
+                "instance",
+                "server",
+                "network_device"
+              ],
+              "type": "string"
+            },
+            "type": "array"
           },
           "source_chain": {
             "additionalProperties": false,
@@ -51622,6 +52588,34 @@
           "template_id": {
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
             "type": "string"
+          },
+          "template_name": {
+            "type": "string"
+          },
+          "trigger_refs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "rule_id": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                },
+                "version": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 2147483647,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "rule_id",
+                "version",
+                "scope"
+              ],
+              "type": "object"
+            },
+            "type": "array"
           },
           "version": {
             "exclusiveMinimum": 0,
@@ -58120,7 +59114,7 @@
     },
     "/api/metrics/template-bindings/{type}/{id}": {
       "get": {
-        "description": "Binding source, pending template plan, application status, effective revision and pins as independent facts. Requires read access to the resource; a failure never becomes \"unbound\".",
+        "description": "Binding source, pending template plan, application status and effective snapshot. The effective configuration comes from the actual applied revision and reports settings, item decisions, parameters and known origins independently of the published selection. Missing historical provenance is omitted. Requires read access to the resource; a failure never becomes \"unbound\".",
         "operationId": "getMetricTemplateBinding",
         "parameters": [
           {
@@ -58617,7 +59611,7 @@
     },
     "/api/metrics/template-bindings/{type}/{id}/probe": {
       "post": {
-        "description": "Acquires capabilities for an unbound resource or when enabling the exact current disabled revision. The bounded read-only probe uses registered implementations, pinned versions and a trusted applicable target. It stores observed capabilities for the exact resource, pins, credential reference, base revision and candidate intent. The probe writes no binding, revision, receipt, audit or applied marker. Active bindings and stale bound revisions return 409. Requires live management permission, re-read after the resource lock and after every remote read and persistence wait. Failed probes do not store evidence.",
+        "description": "Bounded read-only capability acquisition for a first binding or an exact current native binding revision. Registered implementations use the pinned versions and trusted target. Observed capabilities are stored for the exact resource, pins, target and credential identity, base revision, actor and candidate intent. The probe does not write a binding, revision, receipt, audit or applied marker. Requires live management permission throughout. Failed probes do not store evidence.",
         "operationId": "probeMetricTemplateBindingCapabilities",
         "parameters": [
           {
@@ -58677,7 +59671,7 @@
             "description": "Resource not found"
           },
           "409": {
-            "description": "Active binding, stale bound revision or busy probe"
+            "description": "Revision mismatch, legacy binding, changed target identity or probe busy"
           },
           "422": {
             "description": "No implementable item or the probe failed; nothing was stored"
@@ -59413,7 +60407,7 @@
     },
     "/api/metrics/templates": {
       "get": {
-        "description": "Persisted native template identities and their immutable versions, filtered by a name search and template status. `next_cursor` is the opaque forward cursor; a page never silently truncates the catalog. Requires metric:view; read-only, private/no-store.",
+        "description": "Persisted native template identities and their immutable versions. The version summary reports stored item, trigger and discovery counts and the default period for the published head, or latest version when there is no head. A null period means there is no verified shared default. Requires metric:view; read-only, private/no-store.",
         "operationId": "listMetricTemplates",
         "parameters": [
           {
@@ -59433,6 +60427,18 @@
                 "active",
                 "deprecated",
                 "archived"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resource_type",
+            "schema": {
+              "enum": [
+                "instance",
+                "server",
+                "network_device"
               ],
               "type": "string"
             }
@@ -60200,7 +61206,7 @@
     },
     "/api/metrics/templates/{templateId}/versions/{version}": {
       "get": {
-        "description": "One immutable published version with its composition, items and provenance. Requires metric:view; a missing version is 404, never a synthesized one.",
+        "description": "One immutable published or retired version with its items, discovery rules, trigger references and provenance. Collector metadata and platform retention defaults are resolved at read time. Requires metric:view; a missing version is 404.",
         "operationId": "getMetricTemplateVersion",
         "parameters": [
           {

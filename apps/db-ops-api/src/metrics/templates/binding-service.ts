@@ -1,4 +1,4 @@
-import { readConfigurationHistory } from '../policy/configuration-history.js';
+import { readArchivedTemplateBinding, readConfigurationHistory } from '../policy/configuration-history.js';
 import { discoveryBudget } from './discovery-store.js';
 /**
  * MAX-238 / COLLECTION-DISPLAY-E2E-R1 — production entry for a fixed-pin
@@ -32,6 +32,7 @@ import {
   type HashId, type ResourceBindingCandidate, type TemplatePin,
 } from '../../contracts/metrics/templates.js';
 import type { Capability } from '../../contracts/metrics/index.js';
+import { MetricRefSchema } from '../../contracts/metrics/definitions.js';
 import { checkApplicability, type ApplicabilityCheck } from '../packages/applicability.js';
 import { type PackageRegistry, stable } from '../packages/model.js';
 import {
@@ -40,7 +41,8 @@ import {
 import { configurationInventory, getDamengTarget } from '../config/inventory.js';
 import type { CollectorAccess } from '../scheduler/service.js';
 import { MysqlScheduleStore } from '../scheduler/store.js';
-import { PolicyError, RefSchema, metricKey, refKey, rule, type Ref } from '../policy/model.js';
+import { OverridesSchema, PolicyError, RefSchema, metricKey, refKey, rule, type Ref, type Resolved } from '../policy/model.js';
+import { SETTINGS_KEYS, type SettingsKey } from '../policy/resolver.js';
 import {
   CAPABILITY_EVIDENCE_TTL_MS, CapabilityEvidenceError, probeIntentDigest,
   readCapabilityEvidence, writeCapabilityEvidence, type CapabilityEvidenceExecutor,
@@ -63,7 +65,7 @@ import { MySqlTemplateRepository, type TemplateSqlConnection, type TemplateSqlPo
 import type { TemplateRepository } from './repository.js';
 import { repinTemplateVersion, type RepinResult } from './repin.js';
 import { runPackage, type PackageResult } from '../packages/runner.js';
-import { TemplateUnbindPreviewRequestSchema } from '../../contracts/metrics/template-bindings.js';
+import { TemplateUnbindPreviewRequestSchema, type TemplateEffectiveConfiguration } from '../../contracts/metrics/template-bindings.js';
 import { analyzeUnbindImpact } from '../bindings/unbind-impact.js';
 import { resolveTriggerRules } from '../triggers/resolve.js';
 import { compileTriggerSnapshot } from '../triggers/compile.js';
@@ -204,12 +206,94 @@ export interface TemplateBindingStatus {
    * so an unedited field cannot be silently reset.
    */
   configuration: { overrides: Record<string, unknown>; group_id: string | null } | null;
-  effective: { revision: number; resolution_identity: string } | null;
+  effective: { revision: number; resolution_identity: string | null; source?: 'template' | 'package'; template_pins?: TemplatePin[];
+    interval_ms?: number; configuration?: TemplateEffectiveConfiguration } | null;
   published_at: string | null;
 }
 
 const hash = (value: unknown): HashId => `sha256:${createHash('sha256').update(stable(value)).digest('hex')}`;
 const decode = <T>(value: T | string): T => typeof value === 'string' ? JSON.parse(value) as T : value;
+
+type EffectiveMetric = TemplateEffectiveConfiguration['metrics'][number];
+type EffectiveSource = NonNullable<TemplateEffectiveConfiguration['setting_sources'][SettingsKey]>;
+
+/** Origins provable from the exact resource overrides and persisted native plan. */
+function effectiveTemplateConfiguration(plan: TemplateCollectionPlan, binding?: ResourceBindingCandidate): TemplateEffectiveConfiguration {
+  const { template_parameters: _parameters, ...rawOverrides } = binding?.overrides ?? {};
+  const parsedOverrides = OverridesSchema.safeParse(rawOverrides);
+  const overrides = parsedOverrides.data ?? {};
+  const groupId = binding?.group_id;
+  const noGroup = groupId === null && parsedOverrides.success;
+  const settingSources: TemplateEffectiveConfiguration['setting_sources'] = {};
+  const cadences = plan.parameters.flatMap(({ parameters }) => parameters.filter(parameter => parameter.name === 'interval_ms'));
+  const timeoutSources = new Set(plan.releases.flatMap(release => release.steps.flatMap(step =>
+    step.timeout_ms === plan.settings.timeout_ms ? [step.timeout_source.layer] : [])));
+
+  for (const key of SETTINGS_KEYS) {
+    let source: EffectiveSource | undefined;
+    const overridden = key === 'enabled'
+      ? overrides.enabled === (plan.settings.enabled ? 'enable' : 'disable')
+      : overrides[key]?.mode === 'set' && overrides[key].value === plan.settings[key];
+    if (overridden) source = 'resource';
+    else if (key === 'timeout_ms' && timeoutSources.size === 1) source = [...timeoutSources][0];
+    else if (noGroup) {
+      if (!plan.parameters.length || key === 'max_concurrency' || key === 'max_series_per_resource') source = 'platform';
+      else if (key === 'interval_ms' && cadences.some(parameter => parameter.effective === plan.settings.interval_ms)) source = 'template';
+      else source = 'package';
+    }
+    if (source) settingSources[key] = source;
+  }
+
+  const metrics = new Map<string, EffectiveMetric>();
+  for (const item of plan.excluded) {
+    metrics.set(metricKey(item.metric), { metric: item.metric, decision: item.decision, reason: item.reason });
+  }
+  for (const release of plan.releases) {
+    for (const key of release.metric_keys) {
+      const [id, semantic_version] = key.split('@');
+      const metric = MetricRefSchema.safeParse({ id, semantic_version });
+      if (metric.success && metricKey(metric.data) === key && metrics.get(key)?.decision !== 'collect') {
+        metrics.set(key, { metric: metric.data, decision: 'derive' });
+      }
+    }
+    for (const item of release.steps.flatMap(step => step.items)) {
+      metrics.set(metricKey(item.canonical_metric), { metric: item.canonical_metric, decision: 'collect' });
+    }
+  }
+  for (const [key, override] of Object.entries(overrides.metrics ?? {})) {
+    if (override === 'inherit') continue;
+    const item = metrics.get(key);
+    const [id, semantic_version] = key.split('@');
+    metrics.set(key, { ...(item ?? { metric: { id, semantic_version }, decision: null }), override, source: 'resource' });
+  }
+  for (const item of metrics.values()) {
+    if (item.source) continue;
+    if (noGroup) item.source = 'package';
+    else if (groupId && parsedOverrides.success && item.reason === 'metric_disabled') item.source = 'group';
+  }
+  return { settings: plan.settings, setting_sources: settingSources,
+    ...(groupId === undefined ? {} : { group_id: groupId }),
+    metrics: [...metrics.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, metric]) => metric),
+    parameters: plan.parameters,
+  };
+}
+
+/** The legacy effective snapshot already stores every setting and item's origin. */
+function effectivePackageConfiguration(resolved: Resolved, ref: Ref): TemplateEffectiveConfiguration {
+  const settingSources = Object.fromEntries(SETTINGS_KEYS.map(key => [key, resolved.sources[key].layer]));
+  return {
+    settings: resolved.settings, setting_sources: settingSources,
+    group_id: resolved.plan.binding.policy_id === `resource:${refKey(ref)}` ? null : resolved.plan.binding.policy_id,
+    metrics: resolved.metric_templates.map(item => {
+      const layer = resolved.metric_sources[metricKey(item.metric)]?.layer;
+      return { metric: item.metric, decision: item.decision,
+        ...(layer === 'resource' || layer === 'group' || layer === 'package' ? { source: layer } : {}),
+        ...(layer === 'resource' ? { override: item.enabled ? 'enable' as const : 'disable' as const } : {}),
+      };
+    }),
+    parameters: [],
+  };
+}
 
 /** The accepted collector access derives exactly this non-secret reference from the resource. */
 const credentialReference = (ref: Ref): string => `credential:asset-${ref.type}-${ref.id}`;
@@ -319,6 +403,8 @@ interface TrustedContext {
   /** The exact target + credential version these facts belong to. */
   targetIdentity: string;
   damengTarget?: ReturnType<typeof getDamengTarget>;
+  /** Verified evidence from a read of the exact candidate, independent of the binding's existing cache. */
+  probedCandidate?: boolean;
   at: string;
 }
 
@@ -431,13 +517,17 @@ export class TemplateBindingService {
     if (disabled) return { resource: resource!, group, capabilities: [], targetIdentity, at: this.now().toISOString() };
     const [caps] = await connection.execute('SELECT capabilities, payload FROM metric_policy_bindings WHERE resource_key = ?',
       [refKey(ref)]) as unknown as [RowDataPacket[], unknown];
-    // Ordinary active edits use the binding's capabilities. Rollout, enabling
-    // a disabled binding and first activation use exact candidate evidence.
+    // An ordinary active edit may reuse the binding's facts when its exact
+    // evidence row is absent. Dameng, reactivation and rollout use evidence
+    // for the exact candidate only. A partial probe never inherits old facts.
     const rebind = candidate.template_pins.length > 0 && caps[0] && this.usesRebindEvidence(caps[0].payload, candidate.revision);
-    const capabilities = capabilityContext === 'binding' && caps[0] && !rebind && !isDameng
-      ? decode(caps[0].capabilities)
-      : await this.bootstrapCapabilities(connection, ref, candidate, actorId, targetIdentity, capabilityContext === 'probe');
-    return { resource: resource!, group, capabilities, targetIdentity, damengTarget, at: this.now().toISOString() };
+    const reuseBinding = capabilityContext === 'binding' && caps[0] && !rebind && !isDameng;
+    const evidence = candidate.template_pins.length === 0 ? null : await this.candidateCapabilities(
+      connection, ref, candidate, actorId, targetIdentity, capabilityContext === 'probe',
+    );
+    const capabilities = evidence ?? (reuseBinding ? decode(caps[0].capabilities) : []);
+    return { resource: resource!, group, capabilities, targetIdentity, damengTarget,
+      probedCandidate: evidence !== null, at: this.now().toISOString() };
   }
 
   private async assertDamengDecision(ref: Ref, context: TrustedContext, executor?: TargetIdentityExecutor): Promise<void> {
@@ -453,7 +543,7 @@ export class TemplateBindingService {
     rule(identity === target.identity && target.isConnected(), 'TRANSACTION_DEPENDENCY_CHANGED', 409);
   }
 
-  /** The exact evidence identity a bootstrap probe writes for this candidate. */
+  /** The exact evidence identity a bounded probe writes for this candidate. */
   private evidenceIdentity(
     ref: Ref, candidate: ResourceBindingCandidate, actorId: number, targetIdentity: string,
   ): CapabilityEvidenceIdentity {
@@ -468,7 +558,7 @@ export class TemplateBindingService {
   }
 
   /**
-   * Read bootstrap evidence for an unbound resource. A missing row is the only
+   * Read evidence for this exact candidate. A missing row is the only
    * "nothing was probed" answer; expired/corrupted evidence is a refusal, never
    * an implicit absence that would let a later step pretend it was verified.
    *
@@ -478,20 +568,20 @@ export class TemplateBindingService {
    * unreadable store is still a failure, and an old row is never re-dated or
    * promoted to support.
    */
-  private async bootstrapCapabilities(
+  private async candidateCapabilities(
     connection: Pick<BindingSqlConnection, 'execute'>, ref: Ref, candidate: ResourceBindingCandidate,
     actorId: number, targetIdentity: string, recover: boolean,
-  ): Promise<Capability[]> {
+  ): Promise<Capability[] | null> {
     try {
       const record = await readCapabilityEvidence(
         connection as { execute: CapabilityEvidenceExecutor['execute'] },
         this.evidenceIdentity(ref, candidate, actorId, targetIdentity), this.now().getTime(),
       );
-      return record === null ? [] : record.capabilities;
+      return record?.capabilities ?? null;
     } catch (error) {
       if (recover && error instanceof CapabilityEvidenceError
         && (error.code === 'CAPABILITY_EVIDENCE_EXPIRED' || error.code === 'CAPABILITY_EVIDENCE_INVALID')) {
-        return [];
+        return null;
       }
       throw error;
     }
@@ -662,8 +752,22 @@ export class TemplateBindingService {
         || (decoded.application.status === 'applied' && decoded.application.applied_revision === revision));
   }
 
+  private async assertProbeRevision(executor: Pick<BindingSqlConnection, 'execute'>, candidate: ResourceBindingCandidate) {
+    const [rows] = await executor.execute(
+      'SELECT payload AS stopped_payload FROM metric_policy_bindings WHERE resource_key = ? LIMIT 1', [refKey(candidate.resource)],
+    ) as unknown as [RowDataPacket[], unknown];
+    if (!rows[0]) {
+      rule(candidate.revision === 0, 'TRANSACTION_REVISION_CONFLICT', 409);
+      return;
+    }
+    const active = decodeBindingPayload(rows[0].stopped_payload);
+    rule(active.kind === 'template_pending' && active.binding.revision === candidate.revision
+      && refKey(active.binding.resource) === refKey(candidate.resource),
+      'TEMPLATE_BINDING_ALREADY_BOUND', 409);
+  }
+
   /**
-   * Capability acquisition for an unbound or explicitly stopped resource.
+   * Capability acquisition for an exact first binding or native revision.
    *
    * This is deliberately not the formal trial: it only runs bounded read-only
    * requests through already registered implementations, pinned versions and a
@@ -673,9 +777,15 @@ export class TemplateBindingService {
    * activation predicate still decides whether the resulting preview/trial may
    * enable anything.
    */
-  async probe(actor: ActorContext, ref: Ref, body: unknown, rollout = false): Promise<TemplateProbeResult> {
+  async probe(actor: ActorContext, ref: Ref, body: unknown): Promise<TemplateProbeResult> {
     await this.assertAccess(actor, ref, true);
     const candidate = this.candidate(ref, body);
+    const pool = this.pool();
+    const reader: Pick<BindingSqlConnection, 'execute'> = {
+      execute: (sql, values) => pool.execute(sql, values as any[]) as Promise<[unknown, unknown]>,
+    };
+    await this.assertProbeRevision(reader, candidate);
+
     // Parameters/settings come from the exact pins; capabilities still come only
     // from the real probe below. The request cannot report support. Stored
     // evidence is read for the storage-error distinction only: an expired or
@@ -684,40 +794,34 @@ export class TemplateBindingService {
     if (context.resource.attributes['db.engine']?.value === 'dameng' && !context.damengTarget) {
       fail('TEMPLATE_BINDING_PROBE_FAILED', 422);
     }
-    // Active Dameng revisions can explicitly qualify a new endpoint without
-    // replacing the binding. The revision must still match at persistence.
-    const reader: TargetIdentityExecutor = { execute: (sql, values) => this.pool().execute(sql, values as any[]) };
-    const assertProbeRevision = async (executor: TargetIdentityExecutor) => {
-      const [bound] = await executor.execute(
-        'SELECT payload AS stopped_payload FROM metric_policy_bindings WHERE resource_key = ? LIMIT 1', [refKey(ref)],
-      ) as [RowDataPacket[], unknown];
-      if (!bound[0]) return;
-      const active = decodeBindingPayload(bound[0].stopped_payload);
-      if (this.isDisabledBinding(active, candidate.revision)) return;
-      if (!rollout && !context.damengTarget) fail('TEMPLATE_BINDING_ALREADY_BOUND', 409);
-      rule(active.kind === 'template_pending' && active.binding.revision === candidate.revision,
-        'TEMPLATE_BINDING_ALREADY_BOUND', 409);
-    };
-    await assertProbeRevision(reader);
     const selection = this.probeSelection(resolution);
     if (selection.length === 0) fail('TEMPLATE_BINDING_NOT_EXECUTABLE', 422);
 
     const reservation = await new MysqlScheduleStore(this.pool(), this.deps.registry).reserve(ref);
     if (!reservation) fail('TEMPLATE_BINDING_BUSY', 409);
     const authorize = async () => { await this.assertAccess(await this.live(actor), ref, true); };
+    const verifyCandidate = async (executor: Pick<BindingSqlConnection, 'execute'>) => {
+      await this.assertProbeRevision(executor, candidate);
+      if (context.damengTarget) {
+        await this.assertDamengDecision(ref, context, executor);
+        return;
+      }
+      let currentIdentity: string | null;
+      try { currentIdentity = await trustedTargetIdentity(executor, ref); }
+      catch { throw new CapabilityEvidenceError('CAPABILITY_EVIDENCE_UNAVAILABLE'); }
+      rule(currentIdentity === context.targetIdentity, 'TRANSACTION_DEPENDENCY_CHANGED', 409);
+    };
     // Evidence persistence runs on the writer's own connection; the live grant is
     // re-read there after every wait (admission, pool, row lock, commit).
     const authorizeOn = async (executor?: Pick<BindingSqlConnection, 'execute'>) => {
       const current = executor ? await this.liveOn(actor, executor) : await this.live(actor);
       await this.assertAccess(current, ref, true, executor);
-      if (context.damengTarget) {
-        await assertProbeRevision(executor ?? reader);
-        await this.assertDamengDecision(ref, context, executor);
-      }
+      await verifyCandidate(executor ?? reader);
     };
     let executed: Array<{ release_ref: string; result: PackageResult }>;
     try {
       await authorize();
+      await verifyCandidate(reader);
       executed = await this.probeExecute(ref, context, resolution, selection, authorize);
     } finally {
       await reservation.release();
@@ -1076,9 +1180,10 @@ export class TemplateBindingService {
   private trustedInputs(connection: BindingSqlConnection, actor: ActorContext, candidate: ResourceBindingCandidate, callerKey: string,
     capabilityContext: CapabilityContext, onAuthError?: (error: unknown) => void): TrustedBindingInputs {
     const versions = new MySqlTemplateRepository(connectionTemplatePool(connection));
+    let persistCandidateCapabilities = capabilityContext === 'candidate';
     return {
       requireGoodTrialSamples: true,
-      persistCandidateCapabilities: capabilityContext === 'candidate',
+      get persistCandidateCapabilities() { return persistCandidateCapabilities; },
       stageTriggers: async (targetRevision, resolutionIdentity) => {
         const live = await this.contextOn(connection, candidate.resource, candidate, actor.userId, capabilityContext);
         const resolved = await resolveTemplateBinding(candidate, live, versions, this.deps.registry);
@@ -1112,6 +1217,7 @@ export class TemplateBindingService {
       applicationContext: async resource => {
         const target = RefSchema.parse({ type: resource.type, id: Number(resource.id) });
         const context = await this.contextOn(connection, target, candidate, actor.userId, capabilityContext);
+        persistCandidateCapabilities = capabilityContext === 'candidate' || context.probedCandidate === true;
         return { resource: context.resource, group: context.group, capabilities: context.capabilities, at: context.at,
           actor_id: actor.userId };
       },
@@ -1214,7 +1320,8 @@ export class TemplateBindingService {
   /** Read one binding row through the shared codec; a template row keeps its own shape. */
   async status(actor: ActorContext, ref: Ref): Promise<TemplateBindingStatus> {
     await this.assertAccess(actor, ref, false);
-    const [rows] = await this.pool().execute<RowDataPacket[]>(
+    const pool = this.pool();
+    const [rows] = await pool.execute<RowDataPacket[]>(
       'SELECT payload FROM metric_policy_bindings WHERE resource_key = ?', [refKey(ref)]);
     if (!rows[0]) {
       return { source: 'unbound', revision: null, application: null, template_pins: [], pending: null,
@@ -1223,12 +1330,38 @@ export class TemplateBindingService {
     const decoded = decodeBindingPayload(rows[0].payload);
     const configuration = { overrides: decoded.binding.overrides, group_id: decoded.binding.group_id };
     if (decoded.kind !== 'template_pending') throw new PolicyError('POLICY_BINDING_INVALID', 409);
+    const effective = decoded.effective;
+    let effectiveStatus: TemplateBindingStatus['effective'] = null;
+    if (effective?.source === 'template') {
+      const pins = effective.plan.parameters.map(entry => entry.pin);
+      const sameRevision = effective.revision === decoded.binding.revision
+        && effective.resolution_identity === decoded.pending.resolution_identity;
+      let appliedBinding: ResourceBindingCandidate | undefined;
+      if (sameRevision) appliedBinding = decoded.binding;
+      else {
+        // Applied values remain available from the carried plan if a historical
+        // row predates the audit, is unreadable, or does not match this identity.
+        try {
+          const archive = await readArchivedTemplateBinding(pool, ref, effective.revision, effective.resolution_identity);
+          if (archive && stable(archive.settings) === stable(effective.plan.settings)
+            && stable(archive.binding.template_pins) === stable(pins)) appliedBinding = archive.binding;
+        } catch { /* No historical binding facts to project. */ }
+        await this.assertAccess(await this.live(actor), ref, false);
+      }
+      effectiveStatus = { source: 'template', revision: effective.revision, resolution_identity: effective.resolution_identity,
+        template_pins: pins, interval_ms: effective.plan.settings.interval_ms,
+        configuration: effectiveTemplateConfiguration(effective.plan, appliedBinding),
+      };
+    } else if (effective) {
+      // The shared codec validates `resolved` as the authoritative legacy shape.
+      effectiveStatus = { source: 'package', revision: effective.revision, resolution_identity: null,
+        configuration: effectivePackageConfiguration(effective.resolved as unknown as Resolved, ref),
+      };
+    }
     return {
       source: 'template', revision: decoded.pending.target_revision, application: decoded.application,
       template_pins: decoded.binding.template_pins, pending: decoded.pending, configuration,
-      effective: decoded.effective
-        ? { revision: decoded.effective.revision, resolution_identity: decoded.effective.resolution_identity }
-        : null,
+      effective: effectiveStatus,
       published_at: decoded.published_at,
     };
   }
