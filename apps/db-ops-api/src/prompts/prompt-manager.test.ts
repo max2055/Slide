@@ -387,8 +387,18 @@ describe('PromptManager persistent version directory', () => {
       const manager = new PromptManager();
       expect(manager.getVersionsDir()).toBe(join(workspace, 'prompts'));
       await manager.initialize();
-      await expect(manager.createVersion('alert-rca', 'runtime version')).resolves.toMatchObject({ version: 3 });
-      await expect(readFile(join(workspace, 'prompts', 'alert-rca-v3.md'), 'utf-8')).resolves.toBe('runtime version');
+
+      for (const type of ['alert-rca', 'fault-diagnosis']) {
+        expect(manager.getTypeInfo(type)?.versions.map(entry => entry.version)).toEqual([1, 2, 3]);
+        expect(manager.getActiveVersion(type)).toBe(2);
+      }
+      await expect(manager.setActiveVersion('alert-rca', 3)).resolves.toBe(true);
+      expect(manager.getPrompt('alert-rca')).toBe(manager.getVersionContent('alert-rca', 3));
+      expect(manager.getActiveVersion('fault-diagnosis')).toBe(2);
+      expect(manager.getActiveVersion('topsql-analysis')).toBe(2);
+
+      await expect(manager.createVersion('alert-rca', 'runtime version')).resolves.toMatchObject({ version: 4 });
+      await expect(readFile(join(workspace, 'prompts', 'alert-rca-v4.md'), 'utf-8')).resolves.toBe('runtime version');
     } finally {
       if (previous === undefined) delete process.env.AGENT_WORKSPACE;
       else process.env.AGENT_WORKSPACE = previous;
