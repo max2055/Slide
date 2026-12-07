@@ -284,14 +284,15 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
       await page.goto(`${web}/e2e/fixtures/metrics-config.html`);
       const selected = page.getByRole('checkbox', { name: `选择模板 ${templateName}` });
       await selected.check();
-      await page.getByText('高级覆盖 · 按需设置，默认继承模板', { exact: true }).click();
-      await page.getByLabel('采集开关', { exact: true }).selectOption('disable');
+      await page.getByRole('checkbox', { name: '启用此资源采集', exact: true }).uncheck();
       expect(await pageAction(page, '检查配置', 'preview')).toMatchObject({ executable: false, settings: { enabled: false } });
-      expect(await pageAction(page, '核对停用配置', 'trial')).toMatchObject({ decision: 'disabled', samples: [] });
+      expect(await pageAction(page, '核对停用配置', 'trial')).toMatchObject({ decision: 'disabled', samples: [], attempts: [] });
       expect(await pageAction(page, '保存但不启用', 'apply')).toMatchObject({ kind: 'committed', revision: 1 });
       await browserExpect(page.getByText('采集已停用', { exact: true })).toBeVisible();
       await browserExpect(selected).toBeChecked();
-      await browserExpect(page.getByRole('button', { name: '立即采集', exact: true })).toBeDisabled();
+      await page.getByRole('button', { name: '查看采集运行', exact: true }).click();
+      const run = page.locator('app-dialog[title="采集运行"]');
+      await browserExpect(run.getByRole('button', { name: '立即采集', exact: true })).toBeDisabled();
       expect(accessedTargets).toHaveLength(accessCount);
     } finally { await page.close(); }
   });
@@ -301,15 +302,23 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
     await mkdir(artifacts, { recursive: true });
     for (const width of [1440, 375]) {
       await pool.query("DELETE FROM metric_policy_bindings WHERE resource_key = 'instance:1'");
+      // Store an existing policy and resource override through the same API as a disabled binding.
+      const overrides = { timeout_ms: { mode: 'set', value: 4000 } };
+      const saved = { ...candidate(), overrides: { ...overrides, enabled: 'disable' } };
+      const receipt_id = `fixture-browser-disabled-${width}`;
+      expect(await postOk(`${bindingPath}/trial`, { ...saved, receipt_id }))
+        .toMatchObject({ decision: 'disabled', samples: [], attempts: [] });
+      expect(await postOk(`${bindingPath}/apply`, { ...saved, receipt_id, caller_key: receipt_id }))
+        .toMatchObject({ kind: 'committed', revision: 1 });
       const page = await browser.newPage({ viewport: { width, height: 1000 } });
       try {
         const principal = Buffer.from(JSON.stringify({ userId: admin.userId })).toString('base64url');
         await page.addInitScript(`localStorage.setItem('token', 'fixture.${principal}.fixture')`);
         await page.goto(`${web}/e2e/fixtures/metrics-config.html`);
-        await page.getByRole('checkbox', { name: `选择模板 ${templateName}` }).check();
-        await page.getByLabel('策略组', { exact: true }).selectOption('fixture');
+        await browserExpect(page.getByRole('checkbox', { name: `选择模板 ${templateName}` })).toBeChecked();
+        await page.getByRole('checkbox', { name: '启用此资源采集', exact: true }).check();
         const preview = await pageAction(page, '检查配置', 'preview');
-        expect(preview).toMatchObject({ executable: true, settings: { interval_ms: 30000 } });
+        expect(preview).toMatchObject({ executable: true, settings: { interval_ms: 30000, timeout_ms: 4000 } });
         const trial = await pageAction(page, '试采', 'trial');
         expect(trial).toMatchObject({ trial: true, persisted: false, decision: 'attempted' });
         expect(trial.items).toHaveLength(2);
@@ -319,13 +328,29 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
           expect.objectContaining({ metric: { id: 'mysql.queries.total', semantic_version: '1.0.0' },
             value: { encoding: 'uint64', value: '9007199254740993' }, quality: { status: 'good', reason: 'none' } }),
         ]));
-        await browserExpect(page.getByRole('list', { name: '逐项试采结果' })).toBeVisible();
+        await page.getByRole('button', { name: '查看试采结果', exact: true }).click();
+        const trialResult = page.locator('template-trial-result-dialog');
+        await browserExpect(trialResult.getByRole('dialog', { name: '试采结果', exact: true })).toBeVisible();
+        await browserExpect(trialResult.getByRole('cell', { name: '9,007,199,254,740,993', exact: true })).toBeVisible();
+        await trialResult.getByRole('button', { name: '关闭', exact: true }).click();
         await writeFile(join(artifacts, `trial-${width}.json`), JSON.stringify(trial, null, 2));
-        expect(await pageAction(page, '首次绑定并启用', 'apply')).toMatchObject({ kind: 'committed', revision: 1 });
-        await browserExpect(page.getByText('配置已提交，目标版本 1', { exact: false })).toBeVisible();
-        await browserExpect(page.getByText('尚未收到正式首样本', { exact: true })).toBeVisible();
+        expect(await pageAction(page, '应用并启用', 'apply')).toMatchObject({ kind: 'committed', revision: 2 });
+        expect(await read(bindingPath)).toMatchObject({
+          revision: 2, template_pins: [templatePin], configuration: { group_id: 'fixture', overrides: { ...overrides, enabled: 'enable' } },
+        });
+        await browserExpect(page.getByText('配置已提交', { exact: true })).toBeVisible();
+        await browserExpect(page.getByText('配置已发布，等待应用', { exact: true })).toBeVisible();
+        await browserExpect(page.getByText('首次正式样本', { exact: true })).toHaveCount(0);
         expect(await page.locator('body').innerText()).not.toContain('credential:isolated-target');
-        expect(await page.evaluate('document.documentElement.scrollWidth <= innerWidth')).toBe(true);
+        const layout = await page.evaluate(() => {
+          const stack = document.querySelector('metric-configuration')?.shadowRoot?.querySelector('.configuration-stack');
+          const catalog = stack?.querySelector('.scroll[aria-label="模板列表"]');
+          return { document: document.documentElement.scrollWidth, viewport: innerWidth,
+            track: stack ? getComputedStyle(stack).gridTemplateColumns : null,
+            catalog: catalog?.clientWidth, catalogContent: catalog?.scrollWidth };
+        });
+        expect(layout.document, JSON.stringify(layout)).toBeLessThanOrEqual(layout.viewport);
+        if (width === 375) expect(layout.catalogContent, JSON.stringify(layout)).toBeGreaterThan(layout.catalog!);
         await page.screenshot({ path: join(artifacts, `${width}.png`), fullPage: true });
       } finally { await page.close(); }
     }
@@ -362,19 +387,24 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
   }
 
   it('keeps application disabled when template trial returns no valid samples', async () => {
+    const bindingBefore = await read(bindingPath);
     const page = await browser.newPage();
     try {
       await page.goto(`${web}/e2e/fixtures/metrics-config.html`);
       await pageAction(page, '检查配置', 'preview');
       const complete = await pageAction(page, '试采', 'trial');
       expect(complete.samples).toHaveLength(2);
-      await browserExpect(page.getByText('试采通过', { exact: true })).toBeVisible();
+      await browserExpect(page.getByText('试采通过', { exact: false })).toBeVisible();
       await browserExpect(page.getByRole('button', { name: '应用并启用', exact: true })).toBeEnabled();
       remoteHasRows = false;
-      const invalid = await pageAction(page, '试采', 'trial');
+      await page.getByRole('button', { name: '查看检查结果', exact: true }).click();
+      await pageAction(page, '重新检查配置', 'preview');
+      const invalid = await pageAction(page, '开始试采', 'trial');
       expect(invalid.samples.some((sample: any) => sample.value !== null && sample.quality.status === 'good')).toBe(false);
-      await browserExpect(page.getByText('试采未满足启用门禁', { exact: false })).toBeVisible();
-      await browserExpect(page.getByRole('button', { name: '应用并启用', exact: true })).toBeDisabled();
+      expect(invalid.receipt_id).toBe('');
+      await browserExpect(page.getByText('试采未通过，请查看原因后重试', { exact: true })).toBeVisible();
+      await browserExpect(page.getByRole('button', { name: '应用并启用', exact: true })).toHaveCount(0);
+      expect(await read(bindingPath)).toEqual(bindingBefore);
     } finally { remoteHasRows = true; await page.close(); }
   }, 30000);
 });

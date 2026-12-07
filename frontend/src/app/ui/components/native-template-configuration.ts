@@ -335,7 +335,7 @@ export class NativeTemplateConfiguration extends LitElement {
     input[type=checkbox]{width:auto;min-width:auto;padding:0;margin:0;accent-color:var(--accent)}
     .table-name{overflow-wrap:anywhere}
     .flow-bar p{margin:0}.flow-bar .actions{margin:0}
-    .configuration-stack,.run-details{display:grid;gap:var(--space-md)}
+    .configuration-stack,.run-details{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-md)}
     .state-card .actions{margin:0}
     .run-details app-card{margin:0}
     .policy-caption{margin-bottom:var(--space-sm)}

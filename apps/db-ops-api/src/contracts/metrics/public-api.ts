@@ -281,7 +281,7 @@ export const metricPublicPaths = {
     responses: { '200': response('TemplateOperationState'), ...errors } } },
   '/api/metrics/template-bindings/{type}/{id}/probe': { post: { operationId: 'probeMetricTemplateBindingCapabilities',
     security: [{ bearerAuth: [] }], parameters,
-    description: 'Bounded read-only capability acquisition for a first binding or an exact current native binding revision. Registered implementations use the pinned versions and trusted target. Observed capabilities are stored for the exact resource, pins, target and credential identity, base revision, actor and candidate intent. The probe does not write a binding, revision, receipt, audit or applied marker. Requires live management permission throughout. Failed probes do not store evidence.',
+    description: 'Bounded read-only capability acquisition for a first binding or an exact current native binding revision. Registered implementations use the pinned versions and trusted target. Observed capabilities are stored for the exact resource, pins, target and credential identity, base revision, actor and candidate intent. A successful filesystem read without an applicable sample records unknown capability for that item. The probe does not write a binding, revision, receipt, audit or applied marker. Requires live management permission throughout. Failed probes do not store evidence.',
     requestBody: { required: true, content: { 'application/json': { schema: schema('TemplateBindingRequest') } } },
     responses: { '200': response('TemplateProbeResponse'), ...errors,
       '409': { description: 'Revision mismatch, legacy binding, changed target identity or probe busy' }, '422': { description: 'No implementable item or the probe failed; nothing was stored' } } } },

@@ -93,6 +93,8 @@ export class TemplateBindingError extends Error {
 
 /** The receipt lifetime the issuer stamps; the guard rejects at/after expiry. */
 export const TRIAL_RECEIPT_TTL_MS = 600_000;
+const FILESYSTEM_SAMPLE_UNAVAILABLE = 'filesystem_sample_unavailable';
+const filesystemDiscoveryImplementations = new Set(['builtin:linux.filesystem-discovery.v1', 'builtin:linux.filesystem-discovery.v2']);
 
 const fail = (code: TemplateBindingErrorCode, status = 400): never => { throw new TemplateBindingError(code, status); };
 
@@ -814,9 +816,12 @@ export class TemplateBindingService {
     // Evidence persistence runs on the writer's own connection; the live grant is
     // re-read there after every wait (admission, pool, row lock, commit).
     const authorizeOn = async (executor?: Pick<BindingSqlConnection, 'execute'>) => {
-      const current = executor ? await this.liveOn(actor, executor) : await this.live(actor);
-      await this.assertAccess(current, ref, true, executor);
+      const readActor = () => executor ? this.liveOn(actor, executor) : this.live(actor);
+      await this.assertAccess(await readActor(), ref, true, executor);
       await verifyCandidate(executor ?? reader);
+      // The candidate checks can wait on MySQL or target identity. Re-read the
+      // grant after them, with no further candidate IO before returning.
+      if (!canManageResource(await readActor(), ref)) fail('TEMPLATE_BINDING_FORBIDDEN', 403);
     };
     let executed: Array<{ release_ref: string; result: PackageResult }>;
     try {
@@ -830,9 +835,11 @@ export class TemplateBindingService {
     await this.assertDamengDecision(ref, context);
 
     const capabilities = this.probeCapabilities(ref, resolution, executed);
-    // Nothing observed, or every observed fact is unknown, proves no support: a
-    // connection/parse failure is never stored as if something had been probed.
-    if (capabilities.length === 0 || capabilities.every(capability => capability.status === 'unknown')) {
+    // A successful filesystem read without a usable sample is evidence about
+    // this candidate. Keep it so old support cannot fill that gap next time.
+    // Unknown caused solely by a failed read still stores no evidence.
+    if (!capabilities.some(capability => capability.status !== 'unknown'
+      || capability.basis.some(entry => entry.evidence === FILESYSTEM_SAMPLE_UNAVAILABLE))) {
       fail('TEMPLATE_BINDING_PROBE_FAILED', 422);
     }
     const probedAt = this.now().toISOString();
@@ -932,22 +939,32 @@ export class TemplateBindingService {
     resolution: ResolvedTemplateBinding,
     executed: Array<{ release_ref: string; result: PackageResult }>,
   ): Capability[] {
-    const wanted = new Map<string, true>();
+    const wanted = new Map<string, ResolvedTemplateItem>();
     for (const release of resolution.releases) {
       for (const collector of release.collectors) {
         for (const item of collector.items) {
           if (item.decision === 'disabled' || item.decision === 'unsupported') continue;
-          wanted.set(`${metricKey(item.canonical_metric)}|${item.method}`, true);
+          wanted.set(`${release.release_ref}|${metricKey(item.canonical_metric)}|${item.method}`, item);
         }
       }
     }
     const seen = new Map<string, Capability>();
-    for (const { result } of executed) {
+    for (const { release_ref, result } of executed) {
       for (const capability of result.capabilities) {
         if (capability.resource_id !== String(ref.id)) continue;
         const key = `${metricKey(capability.metric)}|${capability.method}`;
-        if (!wanted.has(key)) continue;
-        seen.set(key, capability);
+        const item = wanted.get(`${release_ref}|${key}`);
+        if (!item) continue;
+        if (capability.status === 'supported' && filesystemDiscoveryImplementations.has(item.implementation_id)
+          && !result.observations.some(({ observation }) => observation.resource_type === ref.type
+            && observation.resource_id === String(ref.id) && observation.source.collector_id === item.collector_id
+            && observation.versions.package_id === item.release.id && observation.versions.package_version === item.release.version
+            && observation.versions.config_revision === Math.max(resolution.revision, 1)
+            && metricKey(observation.metric) === metricKey(item.canonical_metric) && observation.unit === item.unit
+            && observation.value != null && observation.quality.status === 'good')) {
+          seen.set(key, { ...capability, status: 'unknown',
+            basis: [...capability.basis, { kind: 'method', evidence: FILESYSTEM_SAMPLE_UNAVAILABLE }] });
+        } else seen.set(key, capability);
       }
     }
     return [...seen.values()].sort((left, right) =>
