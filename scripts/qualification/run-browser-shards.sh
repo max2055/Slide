@@ -5,7 +5,14 @@ suite="${1:-}"
 leg="${2:-}"
 legs=2
 if [[ "${SLIDE_CI_LATENCY_FAST:-}" == 1 ]]; then legs=4; fi
-if [[ $# != 2 || ! "$leg" =~ ^[1-4]$ || "$leg" -gt "$legs" || ! "$suite" =~ ^(audit|workspace)$ ]]; then
+workspace_plan=0
+prepare_plan=0
+if [[ "$suite" == workspace && "${SLIDE_CI_SCHEMA_EFFICIENCY:-}" == 1 ]]; then
+  workspace_plan=1
+  if [[ "$leg" == prepare ]]; then prepare_plan=1; fi
+fi
+if [[ $# != 2 || ! "$suite" =~ ^(audit|workspace)$ ]] ||
+  { (( prepare_plan == 0 )) && [[ ! "$leg" =~ ^[1-4]$ || "$leg" -gt "$legs" ]]; }; then
   echo "Usage: run-browser-shards.sh audit|workspace 1..$legs" >&2
   exit 2
 fi
@@ -38,7 +45,7 @@ if [[ "$suite" == audit ]] && { [[ ! "$audit_base_port" =~ ^[1-9][0-9]{0,4}$ ]] 
   echo "AUDIT_BROWSER_PORT must allow $shards consecutive valid ports" >&2
   exit 2
 fi
-if [[ "$suite" == workspace && "$legs" -eq 4 ]]; then
+if [[ "$suite" == workspace && "$legs" -eq 4 && "$prepare_plan" -eq 0 ]]; then
   primary_mysql_port="${T06_TEST_MYSQL_PORT:-}"
   second_mysql_port="${WORKSPACE_SECOND_MYSQL_PORT:-}"
   if [[ ! "$primary_mysql_port" =~ ^[1-9][0-9]{0,4}$ || ! "$second_mysql_port" =~ ^[1-9][0-9]{0,4}$ ]] ||
@@ -48,13 +55,33 @@ if [[ "$suite" == workspace && "$legs" -eq 4 ]]; then
   fi
 fi
 
-inventory="$scratch/inventory.json"
-PLAYWRIGHT_JSON_OUTPUT_FILE="$inventory" "${command[@]}" --list --reporter=json >"$scratch/discovery.log" 2>&1 || {
-  cat "$scratch/discovery.log" >&2
-  exit 1
-}
 planner=scripts/qualification/browser-shard-plan.mjs
-node "$planner" plan "$suite" "$shards" "$inventory" "$scratch"
+plan_dir="$scratch"
+if (( workspace_plan == 1 )); then
+  plan_dir="${WORKSPACE_BROWSER_PLAN_DIR:-}"
+  if [[ ! -d "$plan_dir" ]]; then
+    echo 'Workspace browser plan directory is missing' >&2
+    exit 2
+  fi
+fi
+if (( workspace_plan == 1 && prepare_plan == 0 )); then
+  if [[ ! -s "$plan_dir/shard-count" || "$(<"$plan_dir/shard-count")" != "$shards" ]]; then
+    echo 'Workspace browser plan is missing or was prepared for a different shard count' >&2
+    exit 2
+  fi
+  echo 'Using the Workspace browser plan collected during fixture preparation'
+else
+  inventory="$plan_dir/inventory.json"
+  PLAYWRIGHT_JSON_OUTPUT_FILE="$inventory" "${command[@]}" --list --reporter=json >"$plan_dir/discovery.log" 2>&1 || {
+    cat "$plan_dir/discovery.log" >&2
+    exit 1
+  }
+  node "$planner" plan "$suite" "$shards" "$inventory" "$plan_dir"
+  if (( prepare_plan == 1 )); then
+    printf '%s\n' "$shards" > "$plan_dir/shard-count"
+    exit 0
+  fi
+fi
 
 if [[ "$suite" == audit && "$legs" -eq 4 ]]; then
   # Each Playwright process has its own browser contexts and output path.
@@ -95,12 +122,12 @@ run_shard() (
     if (( shard != first )); then mysql_port="$second_mysql_port"; fi
     export T06_TEST_MYSQL_PORT="$mysql_port" T11_TEST_MYSQL_PORT="$mysql_port"
   fi
-  "${command[@]}" --test-list="$scratch/shard-$shard.list" --workers=1 --output="$output" --reporter=line,json
+  "${command[@]}" --test-list="$plan_dir/shard-$shard.list" --workers=1 --output="$output" --reporter=line,json
   if [[ ! -s "$PLAYWRIGHT_JSON_OUTPUT_FILE" ]]; then
     printf '%s shard %d did not write its JSON results\n' "$suite" "$shard" >&2
     exit 1
   fi
-  node "$planner" verify "$scratch/shard-$shard.ids.json" "$PLAYWRIGHT_JSON_OUTPUT_FILE"
+  node "$planner" verify "$plan_dir/shard-$shard.ids.json" "$PLAYWRIGHT_JSON_OUTPUT_FILE"
 )
 
 first="$(((leg - 1) * workers + 1))"

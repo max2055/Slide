@@ -189,6 +189,32 @@ test('first-wave frontend and browsers replace their planned jobs without removi
   assert.throws(() => requiredJobs({ ...full, firstWave: true }), /Invalid first-wave frontend/);
 });
 
+test('schema and browser setup comparison preserves the full first-wave gate selection', () => {
+  const measure = (enabled, reuse = true) => {
+    const output = execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs')], {
+      env: {
+        ...process.env, GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '',
+        CI_PACK_CODE: 'true', CI_PRIORITIZE_API: 'true', CI_LATENCY_FAST: 'true',
+        CI_FIXTURE_REUSE: String(reuse), CI_SCHEMA_EFFICIENCY: String(enabled),
+      },
+      encoding: 'utf8',
+    });
+    return JSON.parse(output.split('\n').find(line => line.startsWith('selection=')).slice('selection='.length));
+  };
+  const baseline = measure(false);
+  const optimized = measure(true);
+  assert.equal(baseline.schemaEfficiency, false);
+  assert.equal(optimized.schemaEfficiency, true);
+  assert.equal(optimized.firstWave, true);
+  assert.deepEqual(requiredJobs(optimized), requiredJobs(baseline));
+  assert.doesNotThrow(() => validateResults(optimized, results(optimized)));
+  for (const job of ['browser-edge-qualification', 'investigation-workspace-early', 'recovery-qualification']) {
+    assert.throws(() => validateResults(optimized, { ...results(optimized), [job]: { result: 'skipped' } }), /expected success/);
+  }
+  assert.equal(measure(true, false).schemaEfficiency, false);
+  assert.throws(() => requiredJobs({ ...optimized, fixtureReuse: false }), /Invalid CI schema and browser setup/);
+});
+
 test('the gate rejects a skipped recovery qualification the selector requires', () => {
   for (const path of ['apps/db-ops-api/src/workflows/outbox-service.ts', 'apps/db-ops-api/src/workflows/report-occurrence-store.ts',
     'apps/db-ops-api/src/new-module/code.ts']) {

@@ -3,10 +3,21 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { test } from 'node:test';
-import { budgetCaseSuites, budgetRequiredFiles, buildApiPlan, buildBudgetApiPlan, executionRecovery, testNamePattern, verifyWorkerReport } from '../qualification/api-matrix-plan.mjs';
+import { budgetCaseSuites, budgetRequiredFiles, buildApiPlan, buildBudgetApiPlan, executionRecovery, schemaFixtureUses, testNamePattern, verifyWorkerReport } from '../qualification/api-matrix-plan.mjs';
 
 const suite = 'T04 investigation workflow execution / real MySQL';
 const browser = 'real Chromium closes authenticated HTTP/WS while Workflow keeps executing';
+
+test('schema fixture reuse accounts for whole suites and selected cases on the same worker', () => {
+  const alertPool = 'src/investigations/alert-bridge-pool.test.ts';
+  const verification = 'src/operations/actions/verification.mysql.test.ts';
+  const query = 'src/metrics/query.mysql.test.ts';
+  assert.equal(schemaFixtureUses({ files: ['src/investigations/store.mysql.test.ts'] }), 0);
+  assert.equal(schemaFixtureUses({ files: [query] }), 1);
+  assert.equal(schemaFixtureUses({ files: [alertPool] }), 13);
+  assert.equal(schemaFixtureUses({ files: [query], caseSelection: { file: alertPool, names: ['one', 'two'] } }), 3);
+  assert.equal(schemaFixtureUses({ files: [query], caseSelection: { file: verification, names: ['one', 'two'] } }), 2);
+});
 
 function fixture(t) {
   const root = mkdtempSync(resolve(tmpdir(), 'slide-api-plan-'));

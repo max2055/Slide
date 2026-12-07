@@ -57,9 +57,38 @@ prepare_databases() {
   return "$status"
 }
 
+prepare_dependencies() {
+  pnpm install --frozen-lockfile || return
+  if [[ "${SLIDE_CI_SCHEMA_EFFICIENCY:-}" != 1 ]]; then
+    bash scripts/qualification/install-ci-chromium.sh
+    return
+  fi
+
+  local chromium planner status=0
+  bash scripts/qualification/install-ci-chromium.sh &
+  chromium=$!
+  WORKSPACE_BROWSER_PLAN_DIR="$workspace_plan_dir" SLIDE_CI_FIXTURE_FAST=1 \
+    bash scripts/qualification/run-browser-shards.sh workspace prepare &
+  planner=$!
+  wait "$chromium" || status=1
+  wait "$planner" || status=1
+  return "$status"
+}
+
+workspace_plan_dir=''
+if [[ "${SLIDE_CI_SCHEMA_EFFICIENCY:-}" == 1 ]]; then
+  workspace_plan_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/slide-workspace-browser-plan.XXXXXX")"
+fi
 prepare_databases &
 mysql=$!
 result=0
-(pnpm install --frozen-lockfile && bash scripts/qualification/install-ci-chromium.sh) || result=1
+prepare_dependencies || result=1
 wait "$mysql" || result=1
+if [[ -n "$workspace_plan_dir" ]]; then
+  if (( result == 0 )); then
+    printf 'WORKSPACE_BROWSER_PLAN_DIR=%s\n' "$workspace_plan_dir" >> "$GITHUB_ENV"
+  else
+    rm -rf "$workspace_plan_dir"
+  fi
+fi
 exit "$result"

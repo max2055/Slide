@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import mysql, { type RowDataPacket } from 'mysql2/promise';
 import Fastify from 'fastify';
 import { MigrationRunner } from '../migrations/runner.js';
+import { initializeEfficientMysqlFixtureSchema } from '../testing/mysql-schema-fixture.js';
 import { ActorContextService, signAccessToken } from '../auth/actor-context.js';
 import { createVerifyToken } from '../auth-middleware.js';
 import { InvestigationAuthorization } from './authorization.js';
@@ -15,7 +16,7 @@ import { registerInvestigationFeedbackRoutes } from './feedback-routes.js';
 /** Only the fixture supplies synthetic evidence/terminal facts. Persistence,
  * migrations, actor grants, JWT and HTTP use the actual production modules.
  * No provider, worker, external target or production DB is contacted. */
-export async function startFeedbackFixture(port: number) {
+export async function startFeedbackFixture(port: number, { reuseSchema = false } = {}) {
   if (!port) throw new Error('T11_TEST_MYSQL_PORT required; use an isolated MySQL fixture');
   const database = `t11_feedback_${process.pid}_${randomUUID().replaceAll('-', '')}`;
   const secret = randomUUID();
@@ -31,8 +32,11 @@ export async function startFeedbackFixture(port: number) {
     await admin.query(`DROP DATABASE ${database}`); await admin.end();
   };
   try {
-    await new MigrationRunner(pool).run();
-    await new MigrationRunner(pool).run();
+    if (reuseSchema) await initializeEfficientMysqlFixtureSchema(pool, { ...config, database }, true);
+    else {
+      await new MigrationRunner(pool).run();
+      await new MigrationRunner(pool).run();
+    }
     await rows("INSERT INTO users (id,username,password_hash) VALUES (101,'t11-owner','no-login'),(102,'t11-viewer','no-login'),(103,'t11-operator','no-login')");
     await rows("INSERT INTO roles (id,name) VALUES (101,'t11-readonly')");
     await rows("INSERT INTO role_permissions (role_id,permission_id) SELECT 101,id FROM permissions WHERE code IN ('chat:view','instance:view','metric:view','alert:view')");

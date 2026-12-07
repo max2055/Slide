@@ -4,8 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { MigrationRunner } from '../../migrations/runner.js';
-import type { MigrationPool } from '../../migrations/types.js';
+import { initializeEfficientMysqlFixtureSchema } from '../../testing/mysql-schema-fixture.js';
 import { dbConnection } from '../../db-connection.js';
 import type { ActorContext } from '../../auth/actor-context.js';
 import { configurationInventory } from './inventory.js';
@@ -100,7 +99,7 @@ describe.skipIf(!port)('MAX-238 conflict, concurrent revision, stale test and pe
     await root.query(`CREATE DATABASE ${database}`);
     pool = mysql.createPool({ ...config, database, connectionLimit: 20, timezone: 'Z' });
     pool2 = mysql.createPool({ ...config, database, connectionLimit: 20, timezone: 'Z' });
-    await new MigrationRunner(pool as unknown as MigrationPool).run();
+    await initializeEfficientMysqlFixtureSchema(pool, { ...config, database });
     poolSpy = vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool);
 
     // One authorized resource row with empty credentials: no collection path is ever called.

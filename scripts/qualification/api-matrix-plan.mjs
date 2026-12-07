@@ -6,12 +6,51 @@ const recoverySuite = 'T04 investigation workflow execution / real MySQL';
 const recoveryListPrefix = `${recoverySuite} > `;
 const recoveryBrowser = `${recoverySuite} real Chromium closes authenticated HTTP/WS while Workflow keeps executing`;
 const timings = JSON.parse(readFileSync(new URL('./api-matrix-timings.json', import.meta.url)));
+const alertBridgePool = 'src/investigations/alert-bridge-pool.test.ts';
 export const budgetCaseSuites = [
   { file: executionRecovery, groups: 5, setupSeconds: 13 },
-  { file: 'src/investigations/alert-bridge-pool.test.ts', groups: 3, setupSeconds: 4 },
+  { file: alertBridgePool, groups: 3, setupSeconds: 4 },
   { file: 'src/operations/actions/verification.mysql.test.ts', groups: 3, setupSeconds: 11 },
   { file: 'src/operations/action-readiness.mysql.test.ts', groups: 2, setupSeconds: 2.5 },
 ];
+
+// Only suites that use the migrated schema fixture can amortize its dump.
+// Most prepare one schema in beforeAll. The pool suite creates one per case.
+const singleSchemaSuites = new Set([
+  'src/adapter/__tests__/canonical-store.mysql.test.ts',
+  'src/alert-event-transitions.mysql.test.ts',
+  'src/alerts/filesystem-ratio-alert-lifecycle.mysql.test.ts',
+  'src/investigations/alert-bridge.test.ts',
+  'src/investigations/budget-ledger.mysql.test.ts',
+  'src/investigations/feedback.mysql.test.ts',
+  'src/investigations/legacy-analysis-bridge.test.ts',
+  'src/investigations/resource-event-bridge.test.ts',
+  'src/investigations/session-bridge.test.ts',
+  'src/metrics/config/apply-idempotency-r2.mysql.test.ts',
+  'src/metrics/config/apply-idempotency-r3.mysql.test.ts',
+  'src/metrics/config/conflict-cas.mysql.test.ts',
+  'src/metrics/query.mysql.test.ts',
+  'src/network-devices/network-device-alert-evaluator.mysql.test.ts',
+  'src/operations/actions/verification.mysql.test.ts',
+  'src/server-alert-business.mysql.test.ts',
+  'src/server-alert-isolation.mysql.test.ts',
+  'tests/event-aggregation-admission.mysql.test.ts',
+  'tests/event-center-reads.mysql.test.ts',
+]);
+
+function fileSchemaUses(file) {
+  if (file === alertBridgePool) return 13;
+  if (file === 'src/investigations/automatic-alert-admission.mysql.test.ts') return 2;
+  return Number(singleSchemaSuites.has(file));
+}
+
+export function schemaFixtureUses(worker) {
+  const ordinary = worker.files.reduce((total, file) => total + fileSchemaUses(file), 0);
+  const selection = worker.caseSelection;
+  const selected = selection?.file === alertBridgePool ? selection.names.length : fileSchemaUses(selection?.file);
+  return ordinary + selected;
+}
+
 // The faster schedule makes the API job the sole owner of these recovery
 // suites. Alert bridge pool coverage is already enforced in its split groups.
 export const budgetRequiredFiles = [

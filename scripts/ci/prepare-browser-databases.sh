@@ -40,13 +40,19 @@ group="$1"
 if [[ "$group" == bootstrap && "${SLIDE_CI_LATENCY_FAST:-}" == 1 ]]; then
   mysql_ports+=(13306)
 fi
+mysql_create=(docker create --label "slide.ci.browser=$owner" --env MYSQL_ROOT_PASSWORD)
+if [[ "$group" == edge && "${SLIDE_CI_SCHEMA_EFFICIENCY:-}" == 1 ]]; then
+  mysql_ports+=(33306)
+  # These containers live for a single browser run. Keep MySQL's normal
+  # settings while avoiding runner disk writes during repeated schema setup.
+  mysql_create+=(--tmpfs /var/lib/mysql:rw,size=512m)
+fi
 mkdir -p "$state"
 export MYSQL_ROOT_PASSWORD="${DB_PASSWORD:?}"
 
 wait_mysql() {
   local port="$1" id check
-  id="$(docker create --label "slide.ci.browser=$owner" --env MYSQL_ROOT_PASSWORD \
-    --publish "$port:3306" mysql:8.4)" || return
+  id="$("${mysql_create[@]}" --publish "$port:3306" mysql:8.4)" || return
   printf '%s\n' "$id" > "$state/mysql-$port.id"
   docker start "$id" >/dev/null || return
   for ((check=0; check<60; check++)); do

@@ -124,6 +124,14 @@ precheck, archive checksum verification, rollback drill, and final gate.
 The frontend observation-detail test uses the same native toggle and fixture
 in both runs.
 
+To measure the subsequent API schema, Edge, and Workspace optimizations,
+dispatch the same commit first with `schema_efficiency_baseline=true` and
+then with it set to `false` after the first run completes. Keep the earlier
+baseline inputs off. Both runs retain the ten-leg API, four groups of
+managed browser qualification, first-wave frontend and browser checks,
+independent migration and recovery qualification, rollback, and release
+gate. Compare wall time and the sum of job durations before packaging.
+
 ## Failure propagation
 
 `release-artifact` runs when planning succeeds and selects packaging. It

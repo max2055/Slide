@@ -231,7 +231,7 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
       payload: body,
     });
   beforeAll(async () => {
-    f = await startFeedbackFixture(port);
+    f = await startFeedbackFixture(port, { reuseSchema: true });
     ssh = await startHelperSshFixture(101);
     definition.configHash = ssh.configHash;
     definition.hostFingerprint = ssh.target.hostFingerprint;

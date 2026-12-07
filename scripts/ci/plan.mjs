@@ -63,6 +63,10 @@ export function requiredJobs(plan) {
   if ((plan.fixtureReuse !== undefined && typeof plan.fixtureReuse !== 'boolean') || (plan.fixtureReuse && !plan.latencyFast)) {
     throw new Error('Invalid CI fixture reuse selection');
   }
+  if ((plan.schemaEfficiency !== undefined && typeof plan.schemaEfficiency !== 'boolean') ||
+      (plan.schemaEfficiency && !plan.fixtureReuse)) {
+    throw new Error('Invalid CI schema and browser setup selection');
+  }
   if ((plan.firstWave !== undefined && typeof plan.firstWave !== 'boolean') ||
       (plan.firstWave && (!plan.code || !plan.artifact || !plan.fixtureReuse || !plan.apiEarly || !plan.integration))) {
     throw new Error('Invalid first-wave frontend and browser checks');
@@ -118,6 +122,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   plan.latencyFast = process.env.CI_LATENCY_FAST === 'true';
   plan.apiEarly = plan.api && plan.latencyFast && eventName !== 'pull_request';
   plan.fixtureReuse = plan.latencyFast && process.env.CI_FIXTURE_REUSE === 'true';
+  plan.schemaEfficiency = plan.fixtureReuse && process.env.CI_SCHEMA_EFFICIENCY === 'true';
   plan.firstWave = plan.fixtureReuse && plan.apiEarly && plan.artifact && plan.integration;
   requiredJobs(plan);
   const output = [`selection=${JSON.stringify(plan)}`, ...Object.entries(plan).map(([key, value]) => `${key}=${value}`)].join('\n') + '\n';

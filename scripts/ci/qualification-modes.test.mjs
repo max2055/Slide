@@ -48,6 +48,13 @@ case "$*" in
   *"bootstrap-http.acceptance.ts fresh-install")
     printf 'bootstrap fresh port=%s tmp=%s\\n' "$BOOTSTRAP_TEST_MYSQL_PORT" "$TMPDIR" >> "$CI_TRACE"
     exit "\${CI_STUB_FRESH_BOOTSTRAP_EXIT:-0}" ;;
+  *"playwright.edge-ci.config.ts"*|*"playwright.instance-query.config.ts"*)
+    printf 'Edge fixture managed=%s db=%s t06=%s query=%s json=%s %s\\n' \
+      "$PLAYWRIGHT_MANAGED_ENV" "$DB_PORT" "$T06_TEST_MYSQL_PORT" "$MAX163_TEST_MYSQL_PORT" \
+      "$PLAYWRIGHT_JSON_OUTPUT_FILE" "$*" >> "$CI_TRACE"
+    if [ -n "$CI_STUB_BROWSER_FAIL" ]; then
+      case "$*" in *"$CI_STUB_BROWSER_FAIL"*) exit 23 ;; esac
+    fi ;;
   *"agent-runtime.ts mysql"*|*"bootstrap-http.acceptance.ts legacy-"*|*"sql-console-entry.spec.ts"*|*"cron-live.spec.ts"*|*"investigation-runtime.mysql.test.ts"*|*"playwright.streaming-live.config.ts"*)
     printf 'browser fixture db=%s bootstrap=%s t06=%s t11=%s pg=%s frontend=%s %s\\n' \
       "$DB_PORT" "$BOOTSTRAP_TEST_MYSQL_PORT" "$T06_TEST_MYSQL_PORT" "$T11_TEST_MYSQL_PORT" \
@@ -71,6 +78,7 @@ exit "\${CI_STUB_EXIT:-0}"
 `,
   };
   stubs.sleep = '#!/bin/sh\nexit 0\n';
+  stubs.certutil = '#!/bin/sh\nexit 0\n';
   for (const [name, content] of Object.entries(stubs)) {
     writeFileSync(resolve(directory, name), content); chmodSync(resolve(directory, name), 0o755);
   }
@@ -98,6 +106,49 @@ test('optimized bootstrap uses two temporary MySQL services and baseline keeps o
   assert.equal(baseline.status, 0, baseline.stderr);
   assert.match(baseline.trace, /--publish 3306:3306 mysql:8.4/);
   assert.doesNotMatch(baseline.trace, /--publish 13306:3306 mysql:8.4/);
+}));
+
+test('Edge preparation limits independent temporary MySQL storage to schema efficiency mode', () => harness((run, directory) => {
+  const script = 'scripts/ci/prepare-browser-databases.sh';
+  const env = { RUNNER_TEMP: directory, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', DB_PASSWORD: 'fixture' };
+  const baseline = run(script, ['edge'], { ...env, SLIDE_CI_SCHEMA_EFFICIENCY: '' });
+  assert.equal(baseline.status, 0, baseline.stderr);
+  for (const port of [3306, 13306, 23306]) assert.match(baseline.trace, new RegExp(`--publish ${port}:3306 mysql:8.4`));
+  assert.doesNotMatch(baseline.trace, /--publish 33306:3306|--tmpfs/);
+
+  const optimized = run(script, ['edge'], { ...env, SLIDE_CI_SCHEMA_EFFICIENCY: '1' });
+  assert.equal(optimized.status, 0, optimized.stderr);
+  for (const port of [3306, 13306, 23306, 33306]) {
+    assert.match(optimized.trace, new RegExp(`--tmpfs /var/lib/mysql:rw,size=512m --publish ${port}:3306 mysql:8.4`));
+  }
+  const cleanup = run(script, ['cleanup'], env);
+  assert.equal(cleanup.status, 0, cleanup.stderr);
+  assert.equal([...cleanup.trace.matchAll(/^docker rm --force --volumes [0-9]{64}$/gm)].length, 4);
+}));
+
+test('Edge process split keeps browsers, test files, database targets and reports isolated', () => harness((run, directory) => {
+  const script = 'scripts/ci/run-edge-qualification.sh';
+  const env = {
+    RUNNER_TEMP: directory, DB_PORT: '3306', PLAYWRIGHT_MANAGED_ENV: '1',
+    CI_EDGE_FIXTURE_MYSQL_PORT: '23306', MAX163_TEST_MYSQL_PORT: '13306', SLIDE_CI_LATENCY_FAST: '1',
+  };
+  const baseline = run(script, [], { ...env, SLIDE_CI_SCHEMA_EFFICIENCY: '' });
+  assert.equal(baseline.status, 0, baseline.stderr);
+  assert.match(baseline.trace, /Edge fixture managed=0 db=3306 t06=23306 query=13306 json=\S+\/investigation\/results\.json .*investigation-workspace\.spec\.ts investigation-tls\.spec\.ts/);
+  assert.equal([...baseline.trace.matchAll(/^Edge fixture /gm)].length, 3);
+
+  const optimized = run(script, [], { ...env, SLIDE_CI_SCHEMA_EFFICIENCY: '1', CI_STUB_BROWSER_FAIL: 'investigation-tls.spec.ts' });
+  assert.equal(optimized.status, 1, optimized.stderr);
+  assert.match(optimized.stdout, /Edge qualification tls exit=23/);
+  assert.match(optimized.trace, /Edge fixture managed=1 db=3306 .* json=\S+\/login\/results\.json .*release-critical-paths\.spec\.ts/);
+  assert.match(optimized.trace, /Edge fixture managed=0 db=3306 t06=23306 query=13306 json=\S+\/workspace\/results\.json .*investigation-workspace\.spec\.ts/);
+  assert.match(optimized.trace, /Edge fixture managed=0 db=3306 t06=33306 query=13306 json=\S+\/tls\/results\.json .*investigation-tls\.spec\.ts/);
+  assert.match(optimized.trace, /Edge fixture managed=1 db=3306 .*query=13306 json=\S+\/instance-query\/results\.json .*playwright\.instance-query\.config\.ts/);
+  assert.equal([...optimized.trace.matchAll(/^Edge fixture /gm)].length, 4);
+
+  const shared = run(script, [], { ...env, SLIDE_CI_SCHEMA_EFFICIENCY: '1', CI_EDGE_TLS_MYSQL_PORT: '23306' });
+  assert.equal(shared.status, 2);
+  assert.equal(shared.trace, '');
 }));
 
 test('optimized bootstrap isolates both scenarios and retains the first failure', () => harness((run, directory) => {

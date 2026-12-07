@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { budgetCaseSuites, budgetRequiredFiles, buildApiPlan, buildBudgetApiPlan, executionRecovery, testNamePattern, verifyWorkerReport } from './api-matrix-plan.mjs';
+import { budgetCaseSuites, budgetRequiredFiles, buildApiPlan, buildBudgetApiPlan, executionRecovery, schemaFixtureUses, testNamePattern, verifyWorkerReport } from './api-matrix-plan.mjs';
 import { startApiSetup } from './api-matrix-setup.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -81,6 +81,7 @@ async function runWorker(worker, output, browserStatus, setup) {
     T12_API_CASE_FILE: caseFile && !recovery ? resolve(apiRoot, caseFile) : '',
     T12_API_CASE_PATTERN: caseFile && !recovery ? testNamePattern(caseNames) : '',
     T12_API_IMAGES_PREFETCHED: setup ? '1' : '0',
+    ...(process.env.SLIDE_CI_SCHEMA_EFFICIENCY === '1' ? { SLIDE_CI_SCHEMA_FIXTURE_USES: String(schemaFixtureUses(worker)) } : {}),
   });
   if (worker.files.length) {
     verifyWorkerReport(apiRoot, readJson(resolve(directory, 'api.json')), worker.files, worker.requiredCases);

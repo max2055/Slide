@@ -1,5 +1,5 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || inputs.latency_baseline == true && 'latency baseline' || inputs.fixture_reuse_baseline == true && 'fixture reuse baseline' || 'optimized') || '' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || inputs.latency_baseline == true && 'latency baseline' || inputs.fixture_reuse_baseline == true && 'fixture reuse baseline' || inputs.schema_efficiency_baseline == true && 'schema and browser baseline' || 'optimized') || '' }}
 
 on:
   pull_request:
@@ -26,6 +26,10 @@ on:
         default: false
       fixture_reuse_baseline:
         description: Use the prior ten-leg schedule and fixtures on this commit for comparison
+        type: boolean
+        default: false
+      schema_efficiency_baseline:
+        description: Use the previous schema, Edge, and Workspace setup on this commit for comparison
         type: boolean
         default: false
   schedule:
@@ -59,6 +63,7 @@ jobs:
       latencyFast: ${{ steps.select.outputs.latencyFast }}
       apiEarly: ${{ steps.select.outputs.apiEarly }}
       fixtureReuse: ${{ steps.select.outputs.fixtureReuse }}
+      schemaEfficiency: ${{ steps.select.outputs.schemaEfficiency }}
       firstWave: ${{ steps.select.outputs.firstWave }}
     steps:
       - uses: actions/checkout@v4
@@ -119,6 +124,7 @@ jobs:
           CI_PRIORITIZE_API: ${{ inputs.baseline != true && inputs.api_schedule_baseline != true }}
           CI_LATENCY_FAST: ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true }}
           CI_FIXTURE_REUSE: ${{ inputs.fixture_reuse_baseline != true }}
+          CI_SCHEMA_EFFICIENCY: ${{ inputs.schema_efficiency_baseline != true }}
         run: node scripts/ci/plan.mjs
 
   security:
@@ -630,9 +636,8 @@ jobs:
     env: *browser-qualification-env
     steps: *browser-qualification-steps
 
-  # Edge and instance-query need the same MySQL service but no browser state
-  # from the job above. Splitting them keeps the browser critical path below
-  # the API shard ceiling instead of stacking both slow steps in one job.
+  # Edge and instance-query own isolated MySQL services and browser state.
+  # Keep the Edge-specific tooling and reports together on one runner.
   browser-edge-qualification:
     runs-on: ubuntu-24.04
     needs: plan
@@ -664,6 +669,7 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
           --health-interval=2s --health-timeout=5s --health-retries=50
     env:
+      SLIDE_CI_SCHEMA_EFFICIENCY: ${{ needs.plan.outputs.schemaEfficiency == 'true' && '1' || '' }}
       DB_HOST: 127.0.0.1
       DB_PORT: '3306'
       DB_USER: root
@@ -715,36 +721,9 @@ jobs:
           MAX163_TEST_MYSQL_PORT: '13306'
           MAX163_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
           CI_EDGE_FIXTURE_MYSQL_PORT: '23306'
+          CI_EDGE_TLS_MYSQL_PORT: '33306'
           SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
-        run: |
-          if [[ "$SLIDE_CI_LATENCY_FAST" != 1 ]]; then
-            if ! command -v certutil >/dev/null; then
-              sudo apt-get update
-              sudo apt-get install -y libnss3-tools
-            fi
-            bash scripts/qualification/install-ci-chromium.sh
-            if ! pnpm --filter slide-frontend exec node --input-type=module -e \
-              'import { chromium } from "@playwright/test"; const browser = await chromium.launch({ channel: "msedge" }); await browser.close();'; then
-              pnpm --filter slide-frontend exec playwright install --with-deps msedge
-            fi
-          fi
-          QUALIFICATION_CANCELLATION_E2E=0 QUALIFICATION_VITE_CACHE_DIR="$RUNNER_TEMP/edge-login-vite" \
-            pnpm --filter slide-frontend exec playwright test --config playwright.edge-ci.config.ts \
-            release-critical-paths.spec.ts --output=test-results-edge-critical/login &
-          login=$!
-          PLAYWRIGHT_MANAGED_ENV=0 T06_TEST_MYSQL_PORT="$CI_EDGE_FIXTURE_MYSQL_PORT" \
-            QUALIFICATION_VITE_CACHE_DIR="$RUNNER_TEMP/edge-fixture-vite" \
-            pnpm --filter slide-frontend exec playwright test --config playwright.edge-ci.config.ts \
-            investigation-workspace.spec.ts investigation-tls.spec.ts --output=test-results-edge-critical/investigation &
-          fixtures=$!
-          QUALIFICATION_VITE_CACHE_DIR="$RUNNER_TEMP/instance-query-vite" \
-            pnpm --filter slide-frontend exec playwright test --config playwright.instance-query.config.ts &
-          query=$!
-          result=0
-          wait "$login" || result=1
-          wait "$fixtures" || result=1
-          wait "$query" || result=1
-          exit "$result"
+        run: bash scripts/ci/run-edge-qualification.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -774,6 +753,7 @@ jobs:
       WORKSPACE_MYSQL_CONTAINER: slide-ci-workspace-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
       WORKSPACE_MYSQL_PASSWORD: qualification-test-password
       SLIDE_CI_LATENCY_FAST: ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true && '1' || '' }}
+      SLIDE_CI_SCHEMA_EFFICIENCY: ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true && inputs.fixture_reuse_baseline != true && inputs.schema_efficiency_baseline != true && '1' || '' }}
     services:
       mysql:
         image: ${{ (inputs.baseline == true || inputs.fixture_baseline == true) && 'mysql:8.4' || '' }}
@@ -984,6 +964,7 @@ jobs:
           SLIDE_CI_API_BUDGET_FAST: ${{ strategy.job-total == 10 && '1' || '' }}
           SLIDE_CI_LATENCY_FAST: ${{ strategy.job-total == 10 && '1' || '' }}
           SLIDE_CI_FIXTURE_REUSE: ${{ strategy.job-total == 10 && inputs.fixture_reuse_baseline != true && '1' || '' }}
+          SLIDE_CI_SCHEMA_EFFICIENCY: ${{ strategy.job-total == 10 && inputs.fixture_reuse_baseline != true && inputs.schema_efficiency_baseline != true && '1' || '' }}
           T12_API_WORKERS_PER_LEG: '3'
           T12_OUTPUT_DIR: ${{ github.workspace }}/.qualification/t12/api-shard-${{ matrix.shard }}
         run: node scripts/qualification/run-api-matrix.mjs "$API_LEG" "$API_LEG_COUNT"

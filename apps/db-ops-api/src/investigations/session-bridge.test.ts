@@ -4,7 +4,7 @@ import bcrypt from 'bcrypt';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { MigrationRunner } from '../migrations/runner.js';
+import { initializeEfficientMysqlFixtureSchema } from '../testing/mysql-schema-fixture.js';
 import { ActorContextService, signAccessToken, type ActorContext } from '../auth/actor-context.js';
 import { createVerifyToken } from '../auth-middleware.js';
 import { AuthDatabaseService } from '../auth-database-service.js';
@@ -55,7 +55,7 @@ describe.skipIf(!port)('T03-B real MySQL/JWT authorization and atomic Session br
     admin = mysql.createPool(options);
     await admin.query(`CREATE DATABASE ${database}`);
     pool = mysql.createPool({ ...options, database, connectionLimit: 12 });
-    await new MigrationRunner(pool).run();
+    await initializeEfficientMysqlFixtureSchema(pool, { ...options, database });
     await pool.execute("INSERT INTO users (id, username, password_hash) VALUES (101, 't03-owner', 'not-a-login-hash'), (102, 't03-member', 'not-a-login-hash')");
     serviceId = await withConnection(c => provisionInvestigationServiceIdentity(c, 'ops-test'));
     const [role] = await pool.execute<mysql.ResultSetHeader>("INSERT INTO roles (name) VALUES ('t03-diagnostic')");
