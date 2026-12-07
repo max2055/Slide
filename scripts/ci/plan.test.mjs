@@ -215,6 +215,37 @@ test('schema and browser setup comparison preserves the full first-wave gate sel
   assert.throws(() => requiredJobs({ ...optimized, fixtureReuse: false }), /Invalid CI schema and browser setup/);
 });
 
+test('full release schedules keep every gate when runtime and the short Audit leg trade places', () => {
+  const measure = early => {
+    const output = execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs')], {
+      env: {
+        GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/candidate',
+        CI_PACK_CODE: 'true', CI_PRIORITIZE_API: 'true', CI_LATENCY_FAST: 'true',
+        CI_FIXTURE_REUSE: 'true', CI_SCHEMA_EFFICIENCY: 'true', CI_RUNTIME_UPGRADE_EARLY: String(early),
+      },
+      encoding: 'utf8',
+    });
+    return JSON.parse(output.split('\n')[0].slice('selection='.length));
+  };
+  const baseline = measure(false);
+  const optimized = measure(true);
+  assert.equal(baseline.runtimeUpgradeEarly, false);
+  assert.deepEqual(optimized, { ...baseline, runtimeUpgradeEarly: true });
+  for (const key of ['firstWave', 'rolloutCapacity', 'reuseApiQualification', 'artifact']) assert.equal(optimized[key], true, key);
+  const expected = requiredJobs(baseline);
+  assert.equal(expected.browser, false);
+  assert.equal(expected['browser-runtime-upgrade'], false);
+  assert.deepEqual(requiredJobs(optimized), { ...expected, browser: true, 'browser-runtime-upgrade': true });
+  for (const job of ['browser-runtime-upgrade', 'browser', 'browser-audit-early', 'browser-qualification-early']) {
+    for (const includeRelease of [true, false]) {
+      for (const result of ['skipped', 'failure', 'cancelled']) {
+        assert.throws(() => validateResults(optimized, { ...results(optimized), [job]: { result } }, includeRelease), /expected success/);
+      }
+    }
+  }
+  assert.throws(() => requiredJobs({ ...optimized, firstWave: false }), /Invalid first-wave runtime/);
+});
+
 test('the gate rejects a skipped recovery qualification the selector requires', () => {
   for (const path of ['apps/db-ops-api/src/workflows/outbox-service.ts', 'apps/db-ops-api/src/workflows/report-occurrence-store.ts',
     'apps/db-ops-api/src/new-module/code.ts']) {

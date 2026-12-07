@@ -14,7 +14,11 @@ test('schema fixture reuse accounts for whole suites and selected cases on the s
   const query = 'src/metrics/query.mysql.test.ts';
   assert.equal(schemaFixtureUses({ files: ['src/investigations/store.mysql.test.ts'] }), 0);
   assert.equal(schemaFixtureUses({ files: [query] }), 1);
+  const finalSchemas = { files: ['src/operations/knowledge/knowledge.mysql.test.ts', 'src/investigations/feedback.production.mysql.test.ts'] };
+  assert.equal(schemaFixtureUses(finalSchemas), 2);
+  assert.equal(schemaFixtureUses(finalSchemas, 'baseline'), 0);
   assert.equal(schemaFixtureUses({ files: [alertPool] }), 13);
+  assert.equal(schemaFixtureUses({ files: [alertPool], requiredCases: { [alertPool]: ['one', 'two'] } }), 2);
   assert.equal(schemaFixtureUses({ files: [query], caseSelection: { file: alertPool, names: ['one', 'two'] } }), 3);
   assert.equal(schemaFixtureUses({ files: [query], caseSelection: { file: verification, names: ['one', 'two'] } }), 2);
 });
@@ -76,7 +80,8 @@ test('the faster schedule assigns each whole file and split case once', t => {
   assert.ok(plan.every(leg => leg.length === 3));
   assert.equal(plan.filter(leg => leg.some(worker => worker.chromium)).length, 2);
   const ordinary = workers.flatMap(worker => worker.files).sort();
-  assert.deepEqual(ordinary, [...regularFiles, ...budgetRequiredFiles].sort());
+  assert.deepEqual(ordinary, [...regularFiles, ...budgetRequiredFiles,
+    'src/investigations/alert-bridge-pool.test.ts', 'src/operations/action-readiness.mysql.test.ts'].sort());
   const actual = [];
   for (const { caseSelection, requiredCases = {} } of workers) {
     if (caseSelection) actual.push(...caseSelection.names.map(name => [resolve(root, caseSelection.file), name]));
@@ -85,6 +90,11 @@ test('the faster schedule assigns each whole file and split case once', t => {
   assert.deepEqual(actual.sort(), cases.map(({ file, name }) => [file, name.replaceAll(' > ', ' ')]).sort());
   assert.equal(workers.find(worker => worker.caseSelection?.names.includes(`${suite} ${browser}`)).chromium, true);
   assert.deepEqual(buildBudgetApiPlan(root, inventory.slice().reverse(), cases.slice().reverse(), 5, 3), plan);
+  const previous = buildBudgetApiPlan(root, inventory, cases, 5, 3, 'baseline').flat();
+  assert.equal(previous.filter(worker => worker.caseSelection).length, 13);
+  assert.deepEqual(previous.flatMap(worker => worker.files).sort(), [...regularFiles, ...budgetRequiredFiles].sort());
+  assert.equal(workers.filter(worker => worker.caseSelection).length, 7);
+  assert.throws(() => buildBudgetApiPlan(root, inventory, cases, 5, 3, 'unknown'), /strategy/);
   assert.throws(() => buildBudgetApiPlan(root, inventory, [...cases, cases[0]], 5, 3), /Duplicate entries/);
   assert.throws(() => buildBudgetApiPlan(root, inventory, cases.filter(({ file }) => file !== cases.at(-1).file), 5, 3), /Missing API qualification cases/);
 });

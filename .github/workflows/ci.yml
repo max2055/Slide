@@ -1,5 +1,5 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || inputs.latency_baseline == true && 'latency baseline' || inputs.fixture_reuse_baseline == true && 'fixture reuse baseline' || inputs.schema_efficiency_baseline == true && 'schema and browser baseline' || inputs.scope_profile == 'previous' && 'scope baseline' || inputs.scope_profile == 'routine' && 'routine scope' || inputs.scope_profile == 'layout' && 'layout matrix' || 'optimized') || '' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || inputs.latency_baseline == true && 'latency baseline' || inputs.fixture_reuse_baseline == true && 'fixture reuse baseline' || inputs.schema_efficiency_baseline == true && 'schema and browser baseline' || inputs.runner_schedule_baseline == true && 'runner schedule baseline' || inputs.scope_profile == 'previous' && 'scope baseline' || inputs.scope_profile == 'routine' && 'routine scope' || inputs.scope_profile == 'layout' && 'layout matrix' || 'optimized') || '' }}
 
 on:
   pull_request:
@@ -30,6 +30,10 @@ on:
         default: false
       schema_efficiency_baseline:
         description: Use the previous schema, Edge, and Workspace setup on this commit for comparison
+        type: boolean
+        default: false
+      runner_schedule_baseline:
+        description: Use the previous runner schedule and API worker assignments on this commit
         type: boolean
         default: false
       scope_profile:
@@ -75,6 +79,7 @@ jobs:
       fixtureReuse: ${{ steps.select.outputs.fixtureReuse }}
       schemaEfficiency: ${{ steps.select.outputs.schemaEfficiency }}
       firstWave: ${{ steps.select.outputs.firstWave }}
+      runtimeUpgradeEarly: ${{ steps.select.outputs.runtimeUpgradeEarly }}
       pageStyleOnly: ${{ steps.select.outputs.pageStyleOnly }}
       layoutMatrix: ${{ steps.select.outputs.layoutMatrix }}
       rolloutCapacity: ${{ steps.select.outputs.rolloutCapacity }}
@@ -134,6 +139,8 @@ jobs:
       - name: Select required qualification
         id: select
         env:
+          # Only events with unconditional full qualification can start runtime before planning.
+          CI_RUNTIME_UPGRADE_EARLY: &runtime-upgrade-early ${{ github.event_name != 'pull_request' && inputs.runner_schedule_baseline != true && inputs.scope_profile != 'previous' && inputs.schema_efficiency_baseline != true && inputs.fixture_reuse_baseline != true && inputs.latency_baseline != true && inputs.api_schedule_baseline != true && inputs.fixture_baseline != true && inputs.baseline != true }}
           CI_ROUTINE_DISPATCH: ${{ inputs.scope_profile == 'routine' && '1' || '' }}
           CI_PACK_CODE: ${{ inputs.baseline != true }}
           CI_PRIORITIZE_API: ${{ inputs.baseline != true && inputs.api_schedule_baseline != true }}
@@ -226,6 +233,7 @@ jobs:
     if: needs.plan.outputs.code == 'true' && needs.plan.outputs.firstWave != 'true'
     timeout-minutes: 15
     env:
+      CI_PAGE_STYLE_ONLY: ${{ needs.plan.outputs.pageStyleOnly }}
       CI_FRONTEND_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast }}
       CI_BUILD_RELEASE_FRONTEND: ${{ needs.plan.outputs.artifact }}
     steps: &frontend-steps
@@ -285,7 +293,7 @@ jobs:
           wait "$build" || result=1
           exit "$result"
       - name: Check chat text, controls and focus at all three desktop sizes
-        if: needs.plan.outputs.pageStyleOnly == 'true'
+        if: env.CI_PAGE_STYLE_ONLY == 'true'
         env:
           SLIDE_CI_LATENCY_FAST: '1'
         run: |
@@ -354,14 +362,15 @@ jobs:
     # Keep Playwright 1.60 browser jobs on its supported Ubuntu release (MAX-579).
     runs-on: ubuntu-24.04
     needs: plan
-    if: needs.plan.outputs.browser == 'true' && needs.plan.outputs.firstWave != 'true'
+    if: needs.plan.outputs.browser == 'true' && (needs.plan.outputs.firstWave != 'true' || needs.plan.outputs.runtimeUpgradeEarly == 'true')
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.plan.outputs.latencyFast == 'true' && '[1,2,3,4]' || '[1,2]') }}
+        shard: ${{ fromJSON(needs.plan.outputs.runtimeUpgradeEarly == 'true' && '[3]' || needs.plan.outputs.latencyFast == 'true' && '[1,2,3,4]' || '[1,2]') }}
     env:
       SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
+      PLANNED_LAYOUT: ${{ needs.plan.outputs.layoutMatrix }}
     steps: &browser-audit-steps
       - uses: actions/checkout@v4
         with:
@@ -370,7 +379,6 @@ jobs:
         name: Select the affected browser layout matrix
         if: github.event_name == 'push' || github.event_name == 'pull_request'
         env:
-          PLANNED_LAYOUT: ${{ needs.plan.outputs.layoutMatrix }}
           PUSH_BASE: ${{ github.event.before }}
         run: |
           if [[ "$PLANNED_LAYOUT" == true ]]; then
@@ -445,15 +453,17 @@ jobs:
     runs-on: ubuntu-24.04
     if: *fixture-reuse-first-wave
     timeout-minutes: 15
-    strategy: &first-wave-browser-shards
+    strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        # Audit leg 3 takes the planned browser slot so runtime-upgrade fits in the first 20 jobs.
+        shard: ${{ fromJSON((inputs.runner_schedule_baseline == true || inputs.schema_efficiency_baseline == true || inputs.scope_profile == 'previous') && '[1,2,3,4]' || '[1,2,4]') }}
     env:
       SLIDE_CI_LATENCY_FAST: '1'
     steps: *browser-audit-steps
 
   browser-qualification:
+    name: browser-qualification (${{ matrix.group }})
     runs-on: ubuntu-24.04
     # Hold these six legs until a first-wave runner is free. The sandbox result
     # is checked separately by the release precheck and the final gate.
@@ -464,6 +474,12 @@ jobs:
       fail-fast: false
       matrix:
         group: ${{ fromJSON(inputs.baseline == true && '["legacy"]' || '["tls-auth","sql-cron","runtime","feedback-streaming","bootstrap","bootstrap-upgrade"]') }}
+        # Pass the selected mode to each group. The unconditional runtime group
+        # uses the same steps with its known full-candidate settings.
+        include: &planned-browser-mode
+          - latencyFast: ${{ needs.plan.outputs.latencyFast }}
+            fixtureReuse: ${{ needs.plan.outputs.fixtureReuse }}
+            fullApi: ${{ needs.plan.outputs.api }}
     services: &browser-qualification-services
       mysql:
         image: ${{ needs.plan.outputs.latencyFast != 'true' && 'mysql:8.4' || '' }}
@@ -491,8 +507,8 @@ jobs:
           --health-cmd="pg_isready -U postgres -d slide_qualification_pg"
           --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
     env: &browser-qualification-env
-      SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
-      SLIDE_CI_FIXTURE_REUSE: ${{ needs.plan.outputs.fixtureReuse == 'true' && '1' || '' }}
+      SLIDE_CI_LATENCY_FAST: ${{ matrix.latencyFast == 'true' && '1' || '' }}
+      SLIDE_CI_FIXTURE_REUSE: ${{ matrix.fixtureReuse == 'true' && '1' || '' }}
       DB_HOST: 127.0.0.1
       DB_PORT: '3306'
       DB_USER: root
@@ -519,14 +535,14 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-        if: needs.plan.outputs.latencyFast != 'true'
+        if: env.SLIDE_CI_LATENCY_FAST != '1'
       - name: Prepare browser databases and dependencies in parallel
-        if: needs.plan.outputs.latencyFast == 'true'
+        if: env.SLIDE_CI_LATENCY_FAST == '1'
         env:
           CI_BROWSER_GROUP: ${{ matrix.group }}
         run: bash scripts/ci/prepare-browser-databases.sh "$CI_BROWSER_GROUP"
       - name: Verify the browser and NSS tooling for this group
-        if: needs.plan.outputs.latencyFast != 'true' && matrix.group != 'legacy' && matrix.group != 'bootstrap' && matrix.group != 'bootstrap-upgrade'
+        if: env.SLIDE_CI_LATENCY_FAST != '1' && matrix.group != 'legacy' && matrix.group != 'bootstrap' && matrix.group != 'bootstrap-upgrade'
         env:
           CI_BROWSER_GROUP: ${{ matrix.group }}
         run: |
@@ -539,7 +555,8 @@ jobs:
         if: matrix.group != 'legacy'
         env:
           CI_BROWSER_GROUP: ${{ matrix.group }}
-          CI_FULL_API: ${{ needs.plan.outputs.api }}
+          CI_FULL_API: ${{ matrix.fullApi }}
+          CI_RUNTIME_UPGRADE_PARALLEL: ${{ github.job == 'browser-runtime-upgrade' && '1' || '' }}
           CI_BROWSER_SECOND_MYSQL_PORT: '13306'
           CI_BROWSER_THIRD_MYSQL_PORT: '23306'
           T06_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
@@ -626,7 +643,7 @@ jobs:
         run: |
           pnpm --filter slide-api exec tsx --test ../../tests/qualification/investigation-eval.test.ts ../../tests/qualification/investigation-real-eval.test.ts ../../tests/qualification/investigation-quality.test.ts ../../tests/qualification/investigation-runtime.mysql.test.ts
       - name: Feedback SQL when not covered by the full MySQL candidate
-        if: matrix.group == 'legacy' && needs.plan.outputs.api != 'true'
+        if: matrix.group == 'legacy' && matrix.fullApi != 'true'
         env:
           T11_TEST_MYSQL_PORT: '3306'
           T11_TEST_MYSQL_PASSWORD: qualification-test-password
@@ -649,10 +666,11 @@ jobs:
           include-hidden-files: true
           retention-days: 30
       - name: Remove the temporary browser databases
-        if: always() && needs.plan.outputs.latencyFast == 'true'
+        if: always() && env.SLIDE_CI_LATENCY_FAST == '1'
         run: bash scripts/ci/prepare-browser-databases.sh cleanup
 
   browser-qualification-baseline:
+    name: browser-qualification-baseline (${{ matrix.group }})
     runs-on: ubuntu-24.04
     needs: plan
     if: needs.plan.outputs.integration == 'true' && needs.plan.outputs.prioritizeApi == 'false'
@@ -663,6 +681,7 @@ jobs:
     steps: *browser-qualification-steps
 
   browser-qualification-early:
+    name: browser-qualification-early (${{ matrix.group }})
     runs-on: ubuntu-24.04
     needs: plan
     if: needs.plan.outputs.integration == 'true' && needs.plan.outputs.latencyFast == 'true'
@@ -670,8 +689,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: ${{ fromJSON(needs.plan.outputs.fixtureReuse == 'true' && '["bootstrap","tls-auth","runtime-upgrade","sql-cron-feedback"]' || '["tls-auth","sql-cron","runtime","feedback-streaming","bootstrap","bootstrap-upgrade"]') }}
+        include: *planned-browser-mode
+        group: ${{ fromJSON(needs.plan.outputs.runtimeUpgradeEarly == 'true' && '["bootstrap","tls-auth","sql-cron-feedback"]' || needs.plan.outputs.fixtureReuse == 'true' && '["bootstrap","tls-auth","runtime-upgrade","sql-cron-feedback"]' || '["tls-auth","sql-cron","runtime","feedback-streaming","bootstrap","bootstrap-upgrade"]') }}
     services: *browser-qualification-services
+    env: *browser-qualification-env
+    steps: *browser-qualification-steps
+
+  browser-runtime-upgrade:
+    name: browser-runtime-upgrade
+    runs-on: ubuntu-24.04
+    if: *runtime-upgrade-early
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        include:
+          - group: runtime-upgrade
+            latencyFast: 'true'
+            fixtureReuse: 'true'
+            fullApi: 'true'
     env: *browser-qualification-env
     steps: *browser-qualification-steps
 
@@ -708,6 +743,7 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
           --health-interval=2s --health-timeout=5s --health-retries=50
     env:
+      PLANNED_LAYOUT: ${{ needs.plan.outputs.layoutMatrix }}
       SLIDE_CI_SCHEMA_EFFICIENCY: ${{ needs.plan.outputs.schemaEfficiency == 'true' && '1' || '' }}
       DB_HOST: 127.0.0.1
       DB_PORT: '3306'
@@ -791,11 +827,12 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.latencyFast == 'true' && '[1,2,3,4]' || '[1,2]') }}
-    env: &workspace-env
-      WORKSPACE_MYSQL_CONTAINER: slide-ci-workspace-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
-      WORKSPACE_MYSQL_PASSWORD: qualification-test-password
-      SLIDE_CI_LATENCY_FAST: ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true && '1' || '' }}
-      SLIDE_CI_SCHEMA_EFFICIENCY: ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true && inputs.fixture_reuse_baseline != true && inputs.schema_efficiency_baseline != true && '1' || '' }}
+    env:
+      PLANNED_LAYOUT: ${{ needs.plan.outputs.layoutMatrix }}
+      WORKSPACE_MYSQL_CONTAINER: &workspace-mysql-container slide-ci-workspace-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+      WORKSPACE_MYSQL_PASSWORD: &workspace-mysql-password qualification-test-password
+      SLIDE_CI_LATENCY_FAST: &slide-ci-latency-fast ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true && '1' || '' }}
+      SLIDE_CI_SCHEMA_EFFICIENCY: &slide-ci-schema-efficiency ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true && inputs.fixture_reuse_baseline != true && inputs.schema_efficiency_baseline != true && '1' || '' }}
     services:
       mysql:
         image: ${{ (inputs.baseline == true || inputs.fixture_baseline == true) && 'mysql:8.4' || '' }}
@@ -875,8 +912,15 @@ jobs:
     runs-on: ubuntu-24.04
     if: *fixture-reuse-first-wave
     timeout-minutes: 20
-    strategy: *first-wave-browser-shards
-    env: *workspace-env
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      WORKSPACE_MYSQL_CONTAINER: *workspace-mysql-container
+      WORKSPACE_MYSQL_PASSWORD: *workspace-mysql-password
+      SLIDE_CI_LATENCY_FAST: *slide-ci-latency-fast
+      SLIDE_CI_SCHEMA_EFFICIENCY: *slide-ci-schema-efficiency
     steps: *workspace-steps
 
   # Recovery scripts own their disposable containers. The four optimized legs
@@ -1004,6 +1048,7 @@ jobs:
         if: inputs.baseline != true
         env:
           CI_SCOPE_REUSE_API_QUALIFICATION: ${{ strategy.job-total == 10 && env.CI_SCOPE_BASELINE != '1' && '1' || '' }}
+          CI_API_WORKER_STRATEGY: ${{ (inputs.runner_schedule_baseline == true || env.CI_SCOPE_BASELINE == '1') && 'baseline' || 'optimized' }}
           API_LEG: ${{ matrix.shard }}
           API_LEG_COUNT: ${{ strategy.job-total }}
           SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
@@ -1109,7 +1154,7 @@ jobs:
   release-artifact:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [plan, security, backend, frontend, frontend-early, agent-core, sandbox-controller, browser, browser-audit-early, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-edge-qualification, investigation-workspace-qualification, investigation-workspace-early, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification]
+    needs: [plan, security, backend, frontend, frontend-early, agent-core, sandbox-controller, browser, browser-audit-early, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-runtime-upgrade, browser-edge-qualification, investigation-workspace-qualification, investigation-workspace-early, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification]
     if: always() && needs.plan.result == 'success' && needs.plan.outputs.artifact == 'true'
     steps:
       - uses: actions/checkout@v4
@@ -1175,7 +1220,7 @@ jobs:
   ci-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [plan, security, backend, frontend, frontend-early, agent-core, sandbox-controller, browser, browser-audit-early, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-edge-qualification, investigation-workspace-qualification, investigation-workspace-early, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
+    needs: [plan, security, backend, frontend, frontend-early, agent-core, sandbox-controller, browser, browser-audit-early, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-runtime-upgrade, browser-edge-qualification, investigation-workspace-qualification, investigation-workspace-early, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
     if: always()
     steps:
       - uses: actions/checkout@v4

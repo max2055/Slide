@@ -236,6 +236,19 @@ test('grouped browser runs preserve dedicated database targets and fail if eithe
   assert.match(runtime.trace, /browser fixture db=13306 bootstrap=13306[^\n]*legacy-upgrade/);
   assert.match(runtime.trace, /browser fixture db=13306 bootstrap=23306[^\n]*legacy-takeover/);
 
+  const parallel = { ...env, CI_RUNTIME_UPGRADE_PARALLEL: '1' };
+  for (const [failed, statuses] of [
+    ['agent-runtime.ts mysql', /Runtime: exit 23; Bootstrap upgrade: exit 0/],
+    ['legacy-upgrade', /Runtime: exit 0; Bootstrap upgrade: exit 23/],
+  ]) {
+    const result = run(script, ['runtime-upgrade'], { ...parallel, CI_STUB_BROWSER_FAIL: failed });
+    assert.equal(result.status, 23, result.stderr);
+    assert.match(result.stdout, statuses);
+    assert.match(result.trace, /browser fixture db=3306[^\n]*agent-runtime.ts mysql/);
+    assert.match(result.trace, /bootstrap=13306[^\n]*legacy-upgrade/);
+    assert.match(result.trace, /bootstrap=23306[^\n]*legacy-takeover/);
+  }
+
   const browser = run(script, ['sql-cron-feedback'], { ...env, CI_STUB_BROWSER_FAIL: 'playwright.streaming-live.config.ts' });
   assert.equal(browser.status, 23, browser.stderr);
   assert.match(browser.stdout, /SQL and Cron: exit 0; Feedback and streaming: exit 23/);

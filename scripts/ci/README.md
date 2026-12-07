@@ -172,6 +172,26 @@ the `slide-<sha>` Actions artifact. For a rehearsal-only main build, dispatch
 `release` on the shipping commit to produce its qualified package.
 Both 10,000-event idempotency checks keep their original scale.
 
+## Runtime and API worker scheduling
+
+For a full release comparison, dispatch the same branch at the same commit with
+`scope_profile=release` in both runs. Set `runner_schedule_baseline=true` for
+the control, wait for completion, then run with `runner_schedule_baseline=false`.
+Leave the other baseline switches off. Both runs must produce a release archive,
+pass the upstream evidence checks, and complete the rollback drill and final gate.
+
+On unconditional full runs, runtime and legacy upgrade start in the first wave,
+alongside all ten API legs. Audit leg 3 starts after planning to leave a slot
+available. The runtime checks and the two legacy scenarios use three independent
+MySQL servers. PRs continue to select browser checks from the changed paths.
+
+API assignment weights use measured wall time including setup and imports.
+Execution recovery remains split by case, verification uses two case groups,
+and alert bridge pool and action readiness run as whole suites. All four are
+checked against the independent case discovery. The knowledge and feedback HTTP
+suites can reuse their worker's migrated schema template. Each suite still
+gets an empty database of its own before fixture data is seeded.
+
 ## Failure propagation
 
 `release-artifact` runs when planning succeeds and selects packaging. It

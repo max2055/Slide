@@ -6,12 +6,13 @@ const recoverySuite = 'T04 investigation workflow execution / real MySQL';
 const recoveryListPrefix = `${recoverySuite} > `;
 const recoveryBrowser = `${recoverySuite} real Chromium closes authenticated HTTP/WS while Workflow keeps executing`;
 const timings = JSON.parse(readFileSync(new URL('./api-matrix-timings.json', import.meta.url)));
+const workerTimings = JSON.parse(readFileSync(new URL('./api-worker-timings.json', import.meta.url)));
 const alertBridgePool = 'src/investigations/alert-bridge-pool.test.ts';
 export const budgetCaseSuites = [
-  { file: executionRecovery, groups: 5, setupSeconds: 13 },
-  { file: alertBridgePool, groups: 3, setupSeconds: 4 },
-  { file: 'src/operations/actions/verification.mysql.test.ts', groups: 3, setupSeconds: 11 },
-  { file: 'src/operations/action-readiness.mysql.test.ts', groups: 2, setupSeconds: 2.5 },
+  { file: executionRecovery, groups: 5, setupSeconds: 13, optimized: { groups: 5, setupSeconds: 11 } },
+  { file: alertBridgePool, groups: 3, setupSeconds: 4, optimized: { groups: 1, setupSeconds: 4 } },
+  { file: 'src/operations/actions/verification.mysql.test.ts', groups: 3, setupSeconds: 11, optimized: { groups: 2, setupSeconds: 9 } },
+  { file: 'src/operations/action-readiness.mysql.test.ts', groups: 2, setupSeconds: 2.5, optimized: { groups: 1, setupSeconds: 2 } },
 ];
 
 // Only suites that use the migrated schema fixture can amortize its dump.
@@ -38,21 +39,30 @@ const singleSchemaSuites = new Set([
   'tests/event-center-reads.mysql.test.ts',
 ]);
 
-function fileSchemaUses(file) {
+const additionalWorkerSchemaSuites = new Set([
+  'src/operations/knowledge/knowledge.mysql.test.ts',
+  'src/investigations/feedback.production.mysql.test.ts',
+]);
+
+function fileSchemaUses(file, workerStrategy) {
+  if (workerStrategy !== 'baseline' && additionalWorkerSchemaSuites.has(file)) return 1;
   if (file === alertBridgePool) return 13;
   if (file === 'src/investigations/automatic-alert-admission.mysql.test.ts') return 2;
   return Number(singleSchemaSuites.has(file));
 }
 
-export function schemaFixtureUses(worker) {
-  const ordinary = worker.files.reduce((total, file) => total + fileSchemaUses(file), 0);
+export function schemaFixtureUses(worker, workerStrategy = 'optimized') {
+  const ordinary = worker.files.reduce((total, file) => {
+    const discoveredPoolCases = file === alertBridgePool ? worker.requiredCases?.[file]?.length : undefined;
+    return total + (discoveredPoolCases ?? fileSchemaUses(file, workerStrategy));
+  }, 0);
   const selection = worker.caseSelection;
-  const selected = selection?.file === alertBridgePool ? selection.names.length : fileSchemaUses(selection?.file);
+  const selected = selection?.file === alertBridgePool ? selection.names.length : fileSchemaUses(selection?.file, workerStrategy);
   return ordinary + selected;
 }
 
 // The faster schedule makes the API job the sole owner of these recovery
-// suites. Alert bridge pool coverage is already enforced in its split groups.
+// suites. The pool suite is verified against all of its discovered cases.
 export const budgetRequiredFiles = [
   'src/auth/chat-routes.test.ts',
   'src/auth/instance-boundary.mysql.test.ts',
@@ -141,10 +151,13 @@ export function buildApiPlan(apiRoot, inventory, recoveryInventory, legCount, wo
   return arrangeLegs(workers, legCount, peakWork);
 }
 
-export function buildBudgetApiPlan(apiRoot, inventory, caseInventory, legCount, workersPerLeg) {
+export function buildBudgetApiPlan(apiRoot, inventory, caseInventory, legCount, workersPerLeg, workerStrategy = 'optimized') {
+  if (!['baseline', 'optimized'].includes(workerStrategy)) throw new Error('Unknown API worker strategy');
+  const optimized = workerStrategy === 'optimized';
   const files = unique(inventory.map(({ file }) => filePath(apiRoot, file)), 'Vitest API files');
-  const splitFiles = new Set(budgetCaseSuites.map(suite => suite.file));
-  const casesByFile = new Map([...splitFiles, ...budgetRequiredFiles].map(file => [file, []]));
+  const splitFiles = new Set();
+  const wholeSuiteSeconds = new Map();
+  const casesByFile = new Map([...budgetCaseSuites.map(suite => suite.file), ...budgetRequiredFiles].map(file => [file, []]));
   for (const { name, file } of caseInventory) {
     const path = filePath(apiRoot, file);
     const cases = casesByFile.get(path);
@@ -161,11 +174,20 @@ export function buildBudgetApiPlan(apiRoot, inventory, caseInventory, legCount, 
   const workers = groups(legCount * workersPerLeg, index => ({ id: index + 1, seconds: 0, files: [], chromium: false }));
   const peakWork = new Map();
   let nextWorker = 0;
-  for (const { file, groups: groupCount, setupSeconds } of budgetCaseSuites) {
+  for (const suite of budgetCaseSuites) {
+    const { file } = suite;
+    const { groups: groupCount, setupSeconds } = optimized ? suite.optimized : suite;
     const names = casesByFile.get(file);
     if (file === executionRecovery && !names.includes(recoveryBrowser)) throw new Error('Missing live Chromium execution recovery case');
-    const estimates = timings.budgetCases[file] ?? {};
+    const estimates = { ...timings.budgetCases[file], ...(optimized ? workerTimings.caseSeconds[file] : {}) };
     const cases = names.map(name => ({ name, seconds: Object.hasOwn(estimates, name) ? estimates[name] : 2.5 }));
+    if (groupCount === 1) {
+      // Use the ordinary Vitest invocation for a suite that fits on one
+      // worker. Verify every discovered case via requiredCases below.
+      wholeSuiteSeconds.set(file, cases.reduce((total, item) => total + item.seconds, setupSeconds));
+      continue;
+    }
+    splitFiles.add(file);
     cases.sort((a, b) => b.seconds - a.seconds || a.name.localeCompare(b.name, 'en'));
     const buckets = groups(Math.min(groupCount, cases.length), () => ({ seconds: setupSeconds, cases: [], chromium: false }));
     distribute(cases, buckets, (bucket, item) => {
@@ -185,9 +207,12 @@ export function buildBudgetApiPlan(apiRoot, inventory, caseInventory, legCount, 
   const items = files.filter(file => !splitFiles.has(file)).map(file => {
     const source = readFileSync(resolve(apiRoot, file), 'utf8');
     const chromium = /playwright|chromium|T04_BROWSER_TEST/i.test(source);
-    // The JSON file spans exclude some initialization. The ten-leg reference
-    // had 1.38s of additional Vitest time per isolated file at the median.
-    const seconds = (timings.budgetFiles[file] ?? 0.6) + 1.4;
+    // The three same-SHA runs in workerTimings record consecutive file
+    // completions on serial workers. Their median spans include imports and
+    // hooks. Files below 3s use the measured mean of that group.
+    const seconds = optimized
+      ? wholeSuiteSeconds.get(file) ?? workerTimings.fileSeconds[file] ?? workerTimings.otherFileSeconds
+      : (timings.budgetFiles[file] ?? 0.6) + 1.4;
     return { file, chromium, seconds };
   });
   items.sort((a, b) => b.seconds - a.seconds || a.file.localeCompare(b.file, 'en'));

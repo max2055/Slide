@@ -73,7 +73,7 @@ describe.skipIf(!port)('P03 B01-B03 real MySQL and HTTP (synthetic cohort)', () 
     const oldPassword = process.env.T11_TEST_MYSQL_PASSWORD;
     process.env.T11_TEST_MYSQL_PASSWORD = process.env.OPERATIONS_TEST_MYSQL_PORT
       ? process.env.OPERATIONS_TEST_MYSQL_PASSWORD ?? '' : process.env.AGENT_RUN_TEST_MYSQL_PASSWORD ?? '';
-    try { f = await startFeedbackFixture(port); }
+    try { f = await startFeedbackFixture(port, { reuseSchema: process.env.CI_API_WORKER_STRATEGY === 'optimized' }); }
     finally {
       if (oldPassword === undefined) delete process.env.T11_TEST_MYSQL_PASSWORD;
       else process.env.T11_TEST_MYSQL_PASSWORD = oldPassword;

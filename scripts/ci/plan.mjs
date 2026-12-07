@@ -105,6 +105,10 @@ export function requiredJobs(plan) {
       (plan.firstWave && (!plan.code || !plan.artifact || !plan.fixtureReuse || !plan.apiEarly || !plan.integration))) {
     throw new Error('Invalid first-wave frontend and browser checks');
   }
+  if ((plan.runtimeUpgradeEarly !== undefined && typeof plan.runtimeUpgradeEarly !== 'boolean') ||
+      (plan.runtimeUpgradeEarly && !plan.firstWave)) {
+    throw new Error('Invalid first-wave runtime and upgrade qualification');
+  }
   if (!plan.code && [plan.api, plan.browser, plan.integration, plan.recovery, plan.sandbox, plan.rollout, plan.artifact].some(Boolean)) {
     throw new Error('Documentation-only selection cannot require code checks');
   }
@@ -112,11 +116,12 @@ export function requiredJobs(plan) {
     backend: plan.code && !plan.pageStyleOnly, frontend: plan.code && !plan.firstWave, 'frontend-early': plan.firstWave === true,
     'agent-core': plan.code && !plan.packedCode && !plan.pageStyleOnly,
     'sandbox-controller': plan.code && !plan.packedCode && !plan.pageStyleOnly, security: true,
-    browser: plan.browser && !plan.firstWave, 'browser-audit-early': plan.firstWave === true,
+    browser: plan.browser && (!plan.firstWave || plan.runtimeUpgradeEarly === true), 'browser-audit-early': plan.firstWave === true,
     'browser-edge-qualification': plan.integration,
     'browser-qualification': plan.integration && plan.prioritizeApi && !plan.latencyFast,
     'browser-qualification-baseline': plan.integration && !plan.prioritizeApi,
     'browser-qualification-early': plan.integration && plan.latencyFast === true,
+    'browser-runtime-upgrade': plan.runtimeUpgradeEarly === true,
     'investigation-workspace-qualification': plan.integration && !plan.firstWave,
     'investigation-workspace-early': plan.firstWave === true,
     'recovery-qualification': plan.recovery, 'investigation-api-qualification': plan.api && !plan.apiEarly,
@@ -185,6 +190,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   plan.fixtureReuse = plan.latencyFast && process.env.CI_FIXTURE_REUSE === 'true';
   plan.schemaEfficiency = plan.fixtureReuse && process.env.CI_SCHEMA_EFFICIENCY === 'true';
   plan.firstWave = plan.fixtureReuse && plan.apiEarly && plan.artifact && plan.integration;
+  plan.runtimeUpgradeEarly = plan.firstWave && process.env.CI_RUNTIME_UPGRADE_EARLY === 'true';
   plan.reuseApiQualification = !baseline && plan.api && plan.latencyFast;
   requiredJobs(plan);
   const output = [`selection=${JSON.stringify(plan)}`, ...Object.entries(plan).map(([key, value]) => `${key}=${value}`)].join('\n') + '\n';

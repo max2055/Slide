@@ -157,10 +157,19 @@ case "${1:-}" in
   runtime-upgrade)
     require_grouped_mysql
     runtime_status=0 upgrade_status=0
-    bash scripts/qualification/run-browser-qualification.sh runtime || runtime_status=$?
+    # Runtime uses the primary server. The two legacy upgrade processes each
+    # own a different MySQL server, workspace, listener ports and output.
+    bash scripts/qualification/run-browser-qualification.sh runtime &
+    runtime_pid=$!
+    if [[ "${CI_RUNTIME_UPGRADE_PARALLEL:-}" != 1 ]]; then
+      wait "$runtime_pid" || runtime_status=$?
+    fi
     DB_PORT="$CI_BROWSER_SECOND_MYSQL_PORT" BOOTSTRAP_TEST_MYSQL_PORT="$CI_BROWSER_SECOND_MYSQL_PORT" \
     CI_BROWSER_SECOND_MYSQL_PORT="$CI_BROWSER_THIRD_MYSQL_PORT" \
       bash scripts/qualification/run-browser-qualification.sh bootstrap-upgrade || upgrade_status=$?
+    if [[ "${CI_RUNTIME_UPGRADE_PARALLEL:-}" == 1 ]]; then
+      wait "$runtime_pid" || runtime_status=$?
+    fi
     report_pair 'Runtime' "$runtime_status" 'Bootstrap upgrade' "$upgrade_status"
     ;;
   sql-cron-feedback)

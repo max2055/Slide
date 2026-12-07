@@ -70,7 +70,7 @@ async function installChromium(statusFile) {
   }
 }
 
-async function runWorker(worker, output, browserStatus, setup, qualificationFiles) {
+async function runWorker(worker, output, browserStatus, setup, qualificationFiles, workerStrategy) {
   await setup?.mysqlImage();
   const directory = resolve(output, `worker-${worker.id}`);
   const caseFile = worker.caseSelection?.file ?? (worker.recoveryTests ? executionRecovery : undefined);
@@ -85,7 +85,7 @@ async function runWorker(worker, output, browserStatus, setup, qualificationFile
     T12_API_CASE_FILE: caseFile && !recovery ? resolve(apiRoot, caseFile) : '',
     T12_API_CASE_PATTERN: caseFile && !recovery ? testNamePattern(caseNames) : '',
     T12_API_IMAGES_PREFETCHED: setup ? '1' : '0',
-    ...(process.env.SLIDE_CI_SCHEMA_EFFICIENCY === '1' ? { SLIDE_CI_SCHEMA_FIXTURE_USES: String(schemaFixtureUses(worker)) } : {}),
+    ...(process.env.SLIDE_CI_SCHEMA_EFFICIENCY === '1' ? { SLIDE_CI_SCHEMA_FIXTURE_USES: String(schemaFixtureUses(worker, workerStrategy)) } : {}),
   });
   const qualifications = [];
   if (worker.files.length) {
@@ -113,6 +113,7 @@ async function main() {
   const output = mkdtempSync(resolve(base, `leg-${leg}-`));
   const filesPath = resolve(output, 'file-inventory.json');
   const budgetFast = process.env.SLIDE_CI_API_BUDGET_FAST === '1';
+  const workerStrategy = process.env.CI_API_WORKER_STRATEGY ?? 'optimized';
   const reuseQualification = process.env.CI_SCOPE_REUSE_API_QUALIFICATION === '1' && process.env.CI_SCOPE_BASELINE !== '1';
   if (reuseQualification && (!budgetFast || legCount !== qualificationLegCount)) {
     throw new Error(`API qualification reuse requires the full ${qualificationLegCount}-leg API schedule`);
@@ -136,11 +137,11 @@ async function main() {
     console.log(`API planning inventories collected in ${Math.round(performance.now() - discoveryStart)}ms`);
     const plan = budgetFast ? buildBudgetApiPlan : buildApiPlan;
     const cases = readJson(casesPath);
-    const legs = plan(apiRoot, readJson(filesPath), cases, legCount, workersPerLeg);
+    const legs = plan(apiRoot, readJson(filesPath), cases, legCount, workersPerLeg, workerStrategy);
     const workers = legs[leg - 1];
     writeFileSync(resolve(output, 'selection.json'), `${JSON.stringify({ leg, legCount, workers }, null, 2)}\n`);
     const browserStatus = resolve(output, 'chromium-status');
-    const commands = workers.map(worker => runWorker(worker, output, browserStatus, setup, qualificationFiles));
+    const commands = workers.map(worker => runWorker(worker, output, browserStatus, setup, qualificationFiles, workerStrategy));
     if (workers.some(worker => worker.chromium)) commands.push(installChromium(browserStatus));
     // One leg collects the independent security inventory alongside its
     // workers. The other legs can execute the original plan immediately.
