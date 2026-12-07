@@ -5,28 +5,39 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import {
-  apiQualificationEvidence, qualificationLegCount, securityQualificationFiles, verifyApiQualificationEvidence,
-  writeApiQualificationEvidence,
+  apiQualificationEvidence, expectedQualificationDigest, passedQualificationCases, qualificationInventoryLeg,
+  qualificationLegCount, securityQualificationFiles, verifyApiQualificationEvidence, writeApiQualificationEvidence,
 } from './api-qualification-evidence.mjs';
 import { planChecks, requiredJobs } from './plan.mjs';
 import { executionRecovery } from '../qualification/api-matrix-plan.mjs';
 
 const env = { GITHUB_RUN_ID: '214', GITHUB_SHA: 'a'.repeat(40) };
-const queueName = 'T04 investigation workflow execution / real MySQL qualifies the real bounded queue fixture with durable collection schedules and execution context';
+const recoverySuite = 'T04 investigation workflow execution / real MySQL';
+const queueTitle = 'qualifies the real bounded queue fixture with durable collection schedules and execution context';
+const title = 'parameterized case with literal > character';
 
 function fixture(t) {
   const base = mkdtempSync(resolve(tmpdir(), 'slide-api-qualification-'));
   t.after(() => rmSync(base, { force: true, recursive: true }));
   const directory = resolve(base, 'qualification-evidence');
   const files = securityQualificationFiles();
-  const legs = Array.from({ length: qualificationLegCount }, () => [{ requiredCases: {} }]);
+  const legs = Array.from({ length: qualificationLegCount }, () => []);
+  const securityInventory = [];
   files.forEach((file, index) => {
-    legs[index % qualificationLegCount][0].requiredCases[file] = ['parameterized case', 'parameterized case'];
+    const makeCase = () => ({ ancestorTitles: ['Security'], title, status: 'passed' });
+    legs[index % qualificationLegCount].push({ name: file, assertionResults: [makeCase(), makeCase()] });
+    securityInventory.push({ file, name: `Security > ${title}` }, { file, name: `Security > ${title}` });
   });
-  legs[1][0].caseSelection = { file: executionRecovery, names: [queueName, 'other case in the split recovery suite'] };
-  const evidence = legs.map((_, index) => apiQualificationEvidence(legs, index + 1, files, env));
+  const recoveryInventory = [{ file: executionRecovery, name: `${recoverySuite} > ${queueTitle}` }];
+  legs[1].push({ name: executionRecovery, assertionResults: [{ fullName: `${recoverySuite} ${queueTitle}`, status: 'passed' }] });
+  const digest = expectedQualificationDigest(base, securityInventory, recoveryInventory, files);
+  const evidence = legs.map((testResults, index) => {
+    const leg = index + 1;
+    const cases = passedQualificationCases(base, { success: true, testResults }, files);
+    return apiQualificationEvidence(leg, cases, leg === qualificationInventoryLeg ? digest : undefined, env);
+  });
   for (const item of evidence) writeApiQualificationEvidence(base, item);
-  return { base, directory, evidence, legs, files };
+  return { base, directory, evidence, files, securityInventory, recoveryInventory };
 }
 
 test('security case ownership uses the standalone command and rejects divergent configurations', () => {
@@ -47,8 +58,11 @@ test('only the full set of legs from this run and commit can supply qualificatio
   assert.throws(() => verifyApiQualificationEvidence(directory, { ...env, GITHUB_RUN_ID: '215' }), /Invalid .* leg-1/);
   assert.throws(() => verifyApiQualificationEvidence(directory, { ...env, GITHUB_SHA: 'b'.repeat(40) }), /Invalid .* leg-1/);
   writeApiQualificationEvidence(base, { ...evidence[0], expectedCases: '0'.repeat(64) });
-  assert.throws(() => verifyApiQualificationEvidence(directory, env), /inventories differ/);
+  assert.throws(() => verifyApiQualificationEvidence(directory, env), /Invalid .* leg-1/);
   writeApiQualificationEvidence(base, evidence[0]);
+  writeApiQualificationEvidence(base, { ...evidence[qualificationInventoryLeg - 1], expectedCases: undefined });
+  assert.throws(() => verifyApiQualificationEvidence(directory, env), /Invalid .* leg-3/);
+  writeApiQualificationEvidence(base, evidence[qualificationInventoryLeg - 1]);
   rmSync(resolve(directory, 'leg-10.json'));
   assert.throws(() => verifyApiQualificationEvidence(directory, env), /exactly 10 leg reports/);
 });
@@ -57,22 +71,44 @@ test('missing, duplicated and misplaced case evidence cannot satisfy qualificati
   const { base, directory, evidence } = fixture(t);
   writeApiQualificationEvidence(base, { ...evidence[0], cases: evidence[0].cases.slice(1) });
   assert.throws(() => verifyApiQualificationEvidence(directory, env), /differ from the full case inventory/);
+  writeApiQualificationEvidence(base, { ...evidence[0], cases: [...evidence[0].cases, evidence[0].cases[0]] });
+  assert.throws(() => verifyApiQualificationEvidence(directory, env), /Duplicate API qualification case/);
   writeApiQualificationEvidence(base, evidence[0]);
   writeApiQualificationEvidence(base, { ...evidence[1], cases: [...evidence[1].cases, evidence[0].cases[0]] });
-  assert.throws(() => verifyApiQualificationEvidence(directory, env), /Duplicate API qualification case/);
+  assert.throws(() => verifyApiQualificationEvidence(directory, env), /appears on multiple legs/);
   writeApiQualificationEvidence(base, evidence[1]);
   writeFileSync(resolve(directory, 'leg-1.json'), JSON.stringify(evidence[1]));
   assert.throws(() => verifyApiQualificationEvidence(directory, env), /Invalid .* leg-1/);
 });
 
-test('a queue lookalike or a missing security suite cannot publish a leg', t => {
-  const { files, legs } = fixture(t);
-  assert.throws(() => apiQualificationEvidence(legs.slice(0, -1), 1, files, env), /requires all 10 legs/);
-  legs[1][0].caseSelection.names = [`${queueName} with a different fixture`];
-  assert.throws(() => apiQualificationEvidence(legs, 1, files, env), /Missing .*execution-recovery/);
-  legs[1][0].caseSelection.names = [queueName];
-  delete legs[0][0].requiredCases[files[0]];
-  assert.throws(() => apiQualificationEvidence(legs, 1, files, env), /Missing API qualification cases/);
+test('the designated leg requires independent discovery of the precise queue case and every security suite', t => {
+  const { base, files, securityInventory, recoveryInventory } = fixture(t);
+  assert.throws(() => apiQualificationEvidence(qualificationLegCount + 1, [], undefined, env), /Invalid API qualification inventory/);
+  const lookalike = { ...recoveryInventory[0], name: `${recoveryInventory[0].name} with a different fixture` };
+  assert.throws(() => expectedQualificationDigest(base, securityInventory, [lookalike], files), /exactly one bounded queue/);
+  assert.throws(() => expectedQualificationDigest(base, securityInventory, [...recoveryInventory, ...recoveryInventory], files),
+    /exactly one bounded queue/);
+  assert.throws(() => expectedQualificationDigest(base, securityInventory.slice(2), recoveryInventory, files),
+    /Missing API qualification cases/);
+});
+
+test('qualification receipts preserve literal title separators and come only from actual passing cases', t => {
+  const { base, files } = fixture(t);
+  const [file] = files;
+  const testCase = { ancestorTitles: ['Security'], title, status: 'passed' };
+  const result = { name: file, assertionResults: [testCase, { ...testCase, status: 'skipped' }] };
+  const report = { success: true, testResults: [result] };
+  assert.throws(() => passedQualificationCases(base, report, files), /did not pass every case/);
+  result.assertionResults[1].status = 'passed';
+  assert.deepEqual(passedQualificationCases(base, report, files), [
+    [file, `Security > ${title}`, 1], [file, `Security > ${title}`, 2],
+  ]);
+  assert.throws(() => passedQualificationCases(base, { ...report, success: false }, files), /require a successful Vitest report/);
+  const queue = { name: executionRecovery, assertionResults: [
+    { fullName: `${recoverySuite} ${queueTitle}`, status: 'skipped' },
+    { fullName: `${recoverySuite} ${queueTitle} lookalike`, status: 'passed' },
+  ] };
+  assert.deepEqual(passedQualificationCases(base, { success: true, testResults: [queue] }, files), []);
 });
 
 test('checking a release or an unpackaged candidate requires evidence and successful API jobs', t => {

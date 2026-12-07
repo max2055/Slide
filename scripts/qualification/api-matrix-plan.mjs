@@ -73,7 +73,7 @@ export const budgetRequiredFiles = [
   'src/workflows/metric-retention-handler.test.ts',
 ];
 
-function filePath(apiRoot, name) {
+export function filePath(apiRoot, name) {
   const path = relative(apiRoot, resolve(apiRoot, name));
   if (!/^(src|tests)\/.+\.test\.ts$/.test(path)) throw new Error(`Unexpected API test path: ${path}`);
   return path;
@@ -141,24 +141,21 @@ export function buildApiPlan(apiRoot, inventory, recoveryInventory, legCount, wo
   return arrangeLegs(workers, legCount, peakWork);
 }
 
-export function buildBudgetApiPlan(apiRoot, inventory, caseInventory, legCount, workersPerLeg, extraRequiredFiles = []) {
+export function buildBudgetApiPlan(apiRoot, inventory, caseInventory, legCount, workersPerLeg) {
   const files = unique(inventory.map(({ file }) => filePath(apiRoot, file)), 'Vitest API files');
   const splitFiles = new Set(budgetCaseSuites.map(suite => suite.file));
-  const wholeQualificationFiles = new Set(extraRequiredFiles.filter(file => !splitFiles.has(file)));
-  const casesByFile = new Map([...splitFiles, ...budgetRequiredFiles, ...extraRequiredFiles].map(file => [file, []]));
+  const casesByFile = new Map([...splitFiles, ...budgetRequiredFiles].map(file => [file, []]));
   for (const { name, file } of caseInventory) {
     const path = filePath(apiRoot, file);
     const cases = casesByFile.get(path);
     if (!cases || typeof name !== 'string' || !name) throw new Error(`Unexpected API qualification case in ${path}`);
-    // Exact split filters use the flattened run name. Whole-file evidence
-    // keeps the list name so literal ' > ' inside a test title is preserved.
-    cases.push(wholeQualificationFiles.has(path) ? name : name.replaceAll(' > ', ' '));
+    // Vitest list separates ancestor titles with ' > '. The runner and run
+    // reporter use the flattened full name, joined by spaces.
+    cases.push(name.replaceAll(' > ', ' '));
   }
   for (const [file, names] of casesByFile) {
     if (!files.includes(file) || !names.length) throw new Error(`Missing API qualification cases for ${file}`);
-    // A split must be selectable by name. Whole-file verification can also
-    // require multiple parameterized cases with the same display name.
-    if (!wholeQualificationFiles.has(file)) unique(names, `cases in ${file}`);
+    unique(names, `cases in ${file}`);
   }
 
   const workers = groups(legCount * workersPerLeg, index => ({ id: index + 1, seconds: 0, files: [], chromium: false }));
@@ -242,7 +239,7 @@ export function testNamePattern(names) {
   return `^(?:${names.map(RegExp.escape).join('|')})$`;
 }
 
-export function verifyWorkerReport(apiRoot, report, files, expectedCasesByFile = {}, wholeQualificationFiles = []) {
+export function verifyWorkerReport(apiRoot, report, files, expectedCasesByFile = {}) {
   if (!report.success || !Array.isArray(report.testResults)) throw new Error('Vitest report is missing a successful result');
   const actual = unique(report.testResults.map(result => filePath(apiRoot, result.name)), 'Vitest report files').sort();
   const expected = files.slice().sort();
@@ -253,9 +250,7 @@ export function verifyWorkerReport(apiRoot, report, files, expectedCasesByFile =
     const file = filePath(apiRoot, result.name);
     const expectedCases = expectedCasesByFile[file];
     if (!expectedCases) continue;
-    const listNames = wholeQualificationFiles.includes(file);
-    const executed = result.assertionResults.filter(test => test.status === 'passed')
-      .map(test => listNames ? [...test.ancestorTitles, test.title].join(' > ') : test.fullName).sort();
+    const executed = unique(result.assertionResults.filter(test => test.status === 'passed').map(test => test.fullName), `passed cases in ${file}`).sort();
     if (JSON.stringify(executed) !== JSON.stringify(expectedCases.slice().sort())) {
       throw new Error(`Vitest report for ${file} does not match the assigned case selection`);
     }

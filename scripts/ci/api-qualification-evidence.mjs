@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { executionRecovery } from '../qualification/api-matrix-plan.mjs';
+import { executionRecovery, filePath } from '../qualification/api-matrix-plan.mjs';
 
 export const qualificationLegCount = 10;
-const boundedQueueCase = 'T04 investigation workflow execution / real MySQL qualifies the real bounded queue fixture with durable collection schedules and execution context';
+export const qualificationInventoryLeg = 3;
+const recoverySuite = 'T04 investigation workflow execution / real MySQL';
+const boundedQueueTitle = 'qualifies the real bounded queue fixture with durable collection schedules and execution context';
+const boundedQueueCase = `${recoverySuite} ${boundedQueueTitle}`;
 
 export function securityQualificationFiles(
   securityScripts = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).scripts,
@@ -30,23 +33,47 @@ function runIdentity(env) {
   return { runId, sha };
 }
 
-function plannedCases(workers, files) {
-  const cases = [];
-  for (const { requiredCases = {}, caseSelection } of workers) {
-    for (const [file, names] of Object.entries(requiredCases)) {
-      if (!files.includes(file)) continue;
-      const occurrences = new Map();
-      for (const name of names) {
-        const occurrence = (occurrences.get(name) ?? 0) + 1;
-        occurrences.set(name, occurrence);
-        cases.push([file, name, occurrence]);
-      }
-    }
-    if (caseSelection?.file === executionRecovery && caseSelection.names.includes(boundedQueueCase)) {
-      cases.push([executionRecovery, boundedQueueCase, 1]);
-    }
+function caseOccurrences(file, names) {
+  const occurrences = new Map();
+  return names.map(name => {
+    const occurrence = (occurrences.get(name) ?? 0) + 1;
+    occurrences.set(name, occurrence);
+    return [file, name, occurrence];
+  });
+}
+
+export function expectedQualificationDigest(apiRoot, securityInventory, recoveryInventory, files) {
+  const expected = new Map(files.map(file => [file, []]));
+  for (const { file, name } of securityInventory) {
+    const path = filePath(apiRoot, file);
+    if (!expected.has(path)) throw new Error(`Unexpected security qualification file: ${path}`);
+    expected.get(path).push(name);
   }
-  return cases;
+  const queue = recoveryInventory.filter(({ file, name }) =>
+    filePath(apiRoot, file) === executionRecovery && name === `${recoverySuite} > ${boundedQueueTitle}`);
+  if (queue.length !== 1) throw new Error('Expected exactly one bounded queue case from API test discovery');
+  expected.set(executionRecovery, [boundedQueueCase]);
+  return qualificationDigest([...expected].flatMap(([file, names]) => caseOccurrences(file, names)), files);
+}
+
+export function passedQualificationCases(apiRoot, report, files) {
+  if (report?.success !== true || !Array.isArray(report.testResults)) {
+    throw new Error('API qualification cases require a successful Vitest report');
+  }
+  return report.testResults.flatMap(result => {
+    const file = filePath(apiRoot, result.name);
+    if (file === executionRecovery) {
+      const passed = result.assertionResults.filter(test => test.fullName === boundedQueueCase && test.status === 'passed');
+      return caseOccurrences(file, passed.map(test => test.fullName));
+    }
+    if (!files.includes(file)) return [];
+    if (!result.assertionResults?.length || result.assertionResults.some(test => test.status !== 'passed')) {
+      throw new Error(`Security qualification suite did not pass every case in ${file}`);
+    }
+    // Reproduce the list reporter's title separators without rewriting any
+    // literal separator in the test title itself.
+    return caseOccurrences(file, result.assertionResults.map(test => [...test.ancestorTitles, test.title].join(' > ')));
+  });
 }
 
 function qualificationDigest(cases, files) {
@@ -72,17 +99,17 @@ function qualificationDigest(cases, files) {
   return createHash('sha256').update(JSON.stringify([...entries].sort())).digest('hex');
 }
 
-export function apiQualificationEvidence(legs, leg, files, env = process.env) {
-  if (legs.length !== qualificationLegCount || !Number.isInteger(leg) || leg < 1 || leg > legs.length) {
-    throw new Error(`API qualification reuse requires all ${qualificationLegCount} legs`);
+function validInventory(leg, digest) {
+  return leg === qualificationInventoryLeg
+    ? typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest)
+    : digest === undefined;
+}
+
+export function apiQualificationEvidence(leg, cases, expectedCases, env = process.env) {
+  if (!Number.isInteger(leg) || leg < 1 || leg > qualificationLegCount || !validInventory(leg, expectedCases)) {
+    throw new Error(`Invalid API qualification inventory for leg ${leg}`);
   }
-  return {
-    ...runIdentity(env),
-    leg,
-    expectedCases: qualificationDigest(plannedCases(legs.flat(), files), files),
-    // Publish only after all workers have passed their report verification.
-    cases: plannedCases(legs[leg - 1], files),
-  };
+  return { ...runIdentity(env), leg, cases, expectedCases };
 }
 
 export function writeApiQualificationEvidence(base, evidence) {
@@ -102,14 +129,23 @@ export function verifyApiQualificationEvidence(directory, env = process.env) {
   }
   let expectedCases;
   const cases = [];
+  const owners = new Map();
   for (const [index, file] of expectedFiles.entries()) {
     const evidence = JSON.parse(readFileSync(resolve(directory, file), 'utf8'));
-    if (evidence?.runId !== runId || evidence.sha !== sha || evidence.leg !== index + 1 ||
-        !/^[a-f0-9]{64}$/.test(evidence.expectedCases ?? '') || !Array.isArray(evidence.cases)) {
+    const leg = index + 1;
+    if (evidence?.runId !== runId || evidence.sha !== sha || evidence.leg !== leg ||
+        !validInventory(leg, evidence.expectedCases) || !Array.isArray(evidence.cases)) {
       throw new Error(`Invalid API qualification evidence for ${file}`);
     }
     expectedCases ??= evidence.expectedCases;
-    if (evidence.expectedCases !== expectedCases) throw new Error('API qualification inventories differ between legs');
+    for (const entry of evidence.cases) {
+      if (!Array.isArray(entry)) throw new Error('Invalid API qualification case');
+      const [suite] = entry;
+      if (owners.has(suite) && owners.get(suite) !== leg) {
+        throw new Error(`API qualification file appears on multiple legs: ${suite}`);
+      }
+      owners.set(suite, leg);
+    }
     cases.push(...evidence.cases);
   }
   if (qualificationDigest(cases, files) !== expectedCases) {

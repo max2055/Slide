@@ -147,7 +147,8 @@ historical mobile and theme variants.
 
 The ten-leg full API run can own the shared bounded-queue scenario and the
 security unit suite. Each leg verifies its assigned Vitest report and writes a
-small case manifest. The release precheck verifies their combined case inventory,
+small manifest of passed cases. One leg independently collects the expected test
+names in parallel with its workers. The release precheck verifies the combined case inventory,
 successful owners, workflow run and commit. A candidate without packaging
 verifies the same evidence at the final gate. The standalone recovery and
 rootless qualification entry points keep their own checks, including the real

@@ -1,7 +1,10 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { apiQualificationEvidence, qualificationLegCount, securityQualificationFiles, writeApiQualificationEvidence } from '../ci/api-qualification-evidence.mjs';
+import {
+  apiQualificationEvidence, expectedQualificationDigest, passedQualificationCases, qualificationInventoryLeg,
+  qualificationLegCount, securityQualificationFiles, writeApiQualificationEvidence,
+} from '../ci/api-qualification-evidence.mjs';
 import { budgetCaseSuites, budgetRequiredFiles, buildApiPlan, buildBudgetApiPlan, executionRecovery, schemaFixtureUses, testNamePattern, verifyWorkerReport } from './api-matrix-plan.mjs';
 import { startApiSetup } from './api-matrix-setup.mjs';
 
@@ -84,13 +87,18 @@ async function runWorker(worker, output, browserStatus, setup, qualificationFile
     T12_API_IMAGES_PREFETCHED: setup ? '1' : '0',
     ...(process.env.SLIDE_CI_SCHEMA_EFFICIENCY === '1' ? { SLIDE_CI_SCHEMA_FIXTURE_USES: String(schemaFixtureUses(worker)) } : {}),
   });
+  const qualifications = [];
   if (worker.files.length) {
-    verifyWorkerReport(apiRoot, readJson(resolve(directory, 'api.json')), worker.files, worker.requiredCases, qualificationFiles);
+    const report = readJson(resolve(directory, 'api.json'));
+    verifyWorkerReport(apiRoot, report, worker.files, worker.requiredCases);
+    if (qualificationFiles) qualifications.push(...passedQualificationCases(apiRoot, report, qualificationFiles));
   }
   if (caseFile) {
     const report = readJson(resolve(directory, recovery ? 'recovery.json' : 'cases.json'));
     verifyWorkerReport(apiRoot, report, [caseFile], { [caseFile]: caseNames });
+    if (qualificationFiles && recovery) qualifications.push(...passedQualificationCases(apiRoot, report, qualificationFiles));
   }
+  return qualifications;
 }
 
 async function main() {
@@ -109,16 +117,15 @@ async function main() {
   if (reuseQualification && (!budgetFast || legCount !== qualificationLegCount)) {
     throw new Error(`API qualification reuse requires the full ${qualificationLegCount}-leg API schedule`);
   }
-  const qualificationFiles = reuseQualification ? securityQualificationFiles() : [];
+  const qualificationFiles = reuseQualification ? securityQualificationFiles() : undefined;
   const casesPath = resolve(output, budgetFast ? 'case-inventory.json' : 'recovery-inventory.json');
-  const caseFiles = budgetFast
-    ? [...new Set([...budgetCaseSuites.map(({ file }) => file), ...budgetRequiredFiles, ...qualificationFiles])]
-    : [executionRecovery];
+  const caseFiles = budgetFast ? [...budgetCaseSuites.map(({ file }) => file), ...budgetRequiredFiles] : [executionRecovery];
   const vitest = ['--filter', 'slide-api', 'exec', 'vitest', 'list'];
   const setup = process.env.SLIDE_CI_API_SCHEDULE_FAST === '1' ? startApiSetup(run, output) : null;
   let evidence;
   try {
     await setup?.dependencies();
+    const discoveryStart = performance.now();
     await Promise.all([
       run('pnpm', [...vitest, '--filesOnly', '--json', filesPath]),
       run('pnpm', [...vitest, ...caseFiles.map(file => resolve(apiRoot, file)), '--json', casesPath], {
@@ -126,17 +133,33 @@ async function main() {
         ...(budgetFast ? { AUTH_TEST_MYSQL_PORT: '1', METRICS_TEST_MYSQL_PORT: '1', T08_TEST_MYSQL_PORT: '1' } : {}),
       }),
     ]);
+    console.log(`API planning inventories collected in ${Math.round(performance.now() - discoveryStart)}ms`);
     const plan = budgetFast ? buildBudgetApiPlan : buildApiPlan;
-    const legs = plan(apiRoot, readJson(filesPath), readJson(casesPath), legCount, workersPerLeg, qualificationFiles);
+    const cases = readJson(casesPath);
+    const legs = plan(apiRoot, readJson(filesPath), cases, legCount, workersPerLeg);
     const workers = legs[leg - 1];
-    if (reuseQualification) evidence = apiQualificationEvidence(legs, leg, qualificationFiles);
     writeFileSync(resolve(output, 'selection.json'), `${JSON.stringify({ leg, legCount, workers }, null, 2)}\n`);
     const browserStatus = resolve(output, 'chromium-status');
     const commands = workers.map(worker => runWorker(worker, output, browserStatus, setup, qualificationFiles));
     if (workers.some(worker => worker.chromium)) commands.push(installChromium(browserStatus));
-    const results = await Promise.allSettled(commands);
-    for (const result of results) {
+    // One leg collects the independent security inventory alongside its
+    // workers. The other legs can execute the original plan immediately.
+    const securityPath = resolve(output, 'security-case-inventory.json');
+    const qualificationStart = performance.now();
+    const inventory = qualificationFiles && leg === qualificationInventoryLeg
+      ? run('pnpm', [...vitest, ...qualificationFiles.map(file => resolve(apiRoot, file)), '--json', securityPath])
+        .then(() => {
+          const digest = expectedQualificationDigest(apiRoot, readJson(securityPath), cases, qualificationFiles);
+          console.log(`Independent security inventory collected and verified in ${Math.round(performance.now() - qualificationStart)}ms`);
+          return digest;
+        })
+      : undefined;
+    const [expected, ...results] = await Promise.allSettled([inventory, ...commands]);
+    for (const result of [expected, ...results]) {
       if (result.status === 'rejected') reportFailure(result.reason);
+    }
+    if (reuseQualification && !process.exitCode) {
+      evidence = apiQualificationEvidence(leg, results.flatMap(result => result.value ?? []), expected.value);
     }
   } catch (error) {
     reportFailure(error);
