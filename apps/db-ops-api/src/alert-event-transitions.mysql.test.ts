@@ -4,8 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { transpileModule } from 'typescript';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MigrationRunner } from './migrations/runner.js';
-import type { MigrationPool } from './migrations/types.js';
+import { initializeEfficientMysqlFixtureSchema } from './testing/mysql-schema-fixture.js';
 import { strictBody } from './utils/strict-body.js';
 import { actorContextService, signAccessToken, type ActorContext } from './auth/actor-context.js';
 import { createVerifyToken } from './auth-middleware.js';
@@ -27,10 +26,11 @@ describe.skipIf(!port)('event transitions / isolated MySQL', () => {
   const database = `max118_events_${process.pid}`;
 
   beforeAll(async () => {
-    admin = mysql.createPool({ host: '127.0.0.1', port, user: 'root', password: '' });
+    const options = { host: '127.0.0.1', port, user: 'root', password: '' };
+    admin = mysql.createPool(options);
     await admin.query(`CREATE DATABASE ${database}`);
-    pool = mysql.createPool({ host: '127.0.0.1', port, user: 'root', password: '', database, connectionLimit: 8 });
-    await new MigrationRunner(pool as unknown as MigrationPool).run();
+    pool = mysql.createPool({ ...options, database, connectionLimit: 8 });
+    await initializeEfficientMysqlFixtureSchema(pool, { ...options, database });
     connection.pool = pool;
   }, 120_000);
 

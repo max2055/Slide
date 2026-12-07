@@ -40,6 +40,7 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
   let templatePin: TemplatePin;
   const bindingPath = 'template-bindings/instance/1';
   const configurationPath = 'config/resources/instance/1';
+  const settingsPath = '/settings/monitoring/metrics';
   const savedBindingPath = 'template-bindings/instance/2';
   const savedConfigurationPath = 'config/resources/instance/2';
   const targetRows = [{ Variable_name: 'Uptime', Value: '1000' }, { Variable_name: 'Queries', Value: '9007199254740993' }];
@@ -109,8 +110,23 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
       pool: () => pool, registry, access, reload: async actor => actor,
     }));
     base = await app.listen({ host: '127.0.0.1', port: 0 });
-    vite = await createServer({ configFile: false, root: fileURLToPath(new URL('../../../../../frontend', import.meta.url)),
-      server: { host: '127.0.0.1', port: 0, proxy: { '/api': base } }, logLevel: 'error' });
+    const settingsFixture = {
+      name: 'metric-settings-fixture',
+      configureServer(server: ViteDevServer) {
+        server.middlewares.use((request, _response, next) => {
+          // Keep the fixture and its test permissions on product URL reloads.
+          if (request.method === 'GET' && request.url?.split('?', 1)[0] === settingsPath) {
+            request.url = '/e2e/fixtures/metrics-config.html?mode=settings';
+          }
+          next();
+        });
+      },
+    };
+    vite = await createServer({
+      configFile: false, root: fileURLToPath(new URL('../../../../../frontend', import.meta.url)),
+      server: { host: '127.0.0.1', port: 0, proxy: { '/api': base }, watch: null, hmr: false }, logLevel: 'error',
+      plugins: [settingsFixture],
+    });
     await vite.listen(); const address = vite.httpServer!.address() as { port: number }; web = `http://127.0.0.1:${address.port}`;
     browser = await chromium.launch({ headless: true });
   }, 120000);
@@ -372,7 +388,7 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
 
     const settings = await browser.newPage();
     try {
-      await settings.goto(`${web}/e2e/fixtures/metrics-config.html?mode=settings`);
+      await settings.goto(`${web}${settingsPath}?view=packages`);
       await browserExpect(settings.locator('metric-settings')).toBeVisible();
       await browserExpect(settings.locator('template-library')).toHaveCount(1);
       await browserExpect(settings.locator('template-governance')).toHaveCount(0);
@@ -380,19 +396,34 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
   }, 60000);
 
   async function pageAction(page: import('@playwright/test').Page, name: string, action: string) {
+    const button = page.getByRole('button', { name, exact: true });
+    await browserExpect(button, `The ${action} button must be ready`).toBeEnabled();
     const [response] = await Promise.all([
-      page.waitForResponse(r => r.url().endsWith(`/${bindingPath}/${action}`) && r.request().method() === 'POST'),
-      page.getByRole('button', { name, exact: true }).click(),
+      page.waitForResponse(r => r.url().endsWith(`/${bindingPath}/${action}`) && r.request().method() === 'POST', { timeout: 8_000 }),
+      button.click({ timeout: 8_000 }),
     ]);
     expect(response.status(), await response.text()).toBe(200);
     return response.json();
   }
 
   it('keeps application disabled when template trial returns no valid samples', async () => {
+    // Start with a bound resource and fresh capability evidence for this case.
+    // The desktop acceptance case above may be run separately.
+    await pool.query("DELETE FROM metric_policy_bindings WHERE resource_key = 'instance:1'");
+    const intent = { ...candidate(), group_id: null };
+    await postOk(`${bindingPath}/probe`, intent);
+    const receipt_id = 'invalid-samples-fixture';
+    await postOk(`${bindingPath}/trial`, { ...intent, receipt_id });
+    expect(await postOk(`${bindingPath}/apply`, { ...intent, receipt_id, caller_key: 'invalid-samples-fixture' }))
+      .toMatchObject({ kind: 'committed', revision: 1 });
+
     const bindingBefore = await read(bindingPath);
     const page = await browser.newPage();
     try {
-      await page.goto(`${web}/e2e/fixtures/metrics-config.html`);
+      const principal = Buffer.from(JSON.stringify({ userId: admin.userId })).toString('base64url');
+      await page.addInitScript(`localStorage.setItem('token', 'fixture.${principal}.fixture')`);
+      await page.goto(`${web}/e2e/fixtures/metrics-config.html`, { waitUntil: 'domcontentloaded', timeout: 8_000 });
+      await browserExpect(page.getByRole('checkbox', { name: `选择模板 ${templateName}` })).toBeChecked();
       await pageAction(page, '检查配置', 'preview');
       const complete = await pageAction(page, '试采', 'trial');
       expect(complete.samples).toHaveLength(2);

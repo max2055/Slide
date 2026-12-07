@@ -166,6 +166,7 @@ test('MAX-718：键盘可读到长报表末尾，关闭后回到历史原位', a
   await expect(frame).toHaveCSS('outline-style', 'none');
   const documentBody = frame.contentFrame().locator('body');
   const end = documentBody.getByText('合成报表末尾', { exact: true });
+  await expect(end).toBeAttached();
   await expect(end).not.toBeInViewport();
   const scrollTop = () => documentBody.evaluate(body => body.ownerDocument.scrollingElement!.scrollTop);
   expect(await scrollTop()).toBe(0);
@@ -173,8 +174,9 @@ test('MAX-718：键盘可读到长报表末尾，关闭后回到历史原位', a
   await page.keyboard.press('Tab');
   await expect(frame).toBeFocused();
   await expect(frame).toHaveCSS('outline-style', 'solid');
+  await expect.poll(() => documentBody.evaluate(body => body.ownerDocument.hasFocus())).toBe(true);
   await page.keyboard.press('PageDown');
-  // Let Chromium finish the PageDown scroll before sending the next key.
+  // Chromium animates PageDown. Wait for the new position to settle before End.
   let previousTop = 0;
   await expect.poll(async () => {
     const top = await scrollTop();
@@ -184,6 +186,7 @@ test('MAX-718：键盘可读到长报表末尾，关闭后回到历史原位', a
   }).toBe(true);
   await page.keyboard.press('End');
   await expect(end).toBeInViewport();
+  expect(await scrollTop()).toBeGreaterThan(0);
   await expect.poll(() => documentBody.evaluate(body => {
     const scroll = body.ownerDocument.scrollingElement!;
     return scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop;

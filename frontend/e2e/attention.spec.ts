@@ -302,12 +302,27 @@ test('legacy attention opens active event center with numeric identities, refres
 });
 
 test('real successful empty response, then live permission revocation produce distinct states', async ({ page }) => {
-  await page.goto(`${env.url}/?tab=attention`); const view = page.locator('event-center-page');
-  await expect(view.locator('.empty-state')).toBeVisible(); await capture(page, 'empty-real');
+  const [initialList] = await Promise.all([
+    page.waitForResponse(eventsPath),
+    page.goto(`${env.url}/?tab=attention`),
+  ]);
+  expect(initialList.status()).toBe(200);
+  expect((await initialList.json()).items).toEqual([]);
+  const view = page.locator('event-center-page');
+  const refresh = view.getByRole('button', { name: '刷新事件' });
+  await expect(view.locator('.empty-state')).toBeVisible();
+  await expect(refresh).toBeEnabled();
+  await capture(page, 'empty-real');
   await env.pool.query("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=101 AND p.code='alert:view'");
   try {
-    const forbidden = page.waitForResponse(r => r.url().includes('/api/alerts/events?') && r.status() === 403);
-    await view.getByRole('button', { name: '刷新事件' }).click(); await forbidden;
+    const deniedList = await page.request.fetch(initialList.request());
+    expect(deniedList.status()).toBe(403);
+    // The first denied read cancels its siblings, so any of the three can reach the browser first.
+    const [deniedRefresh] = await Promise.all([
+      page.waitForResponse(r => /^\/api\/alerts\/events(?:\/stats|\/mttr)?$/.test(new URL(r.url()).pathname)),
+      refresh.click(),
+    ]);
+    expect(deniedRefresh.status()).toBe(403);
     await expect(view.getByRole('alert')).toContainText('无权访问'); await noEmpty(page);
     await expect(view.locator('.event-item')).toHaveCount(0); await capture(page, 'forbidden-real');
   } finally { await env.pool.query("INSERT INTO role_permissions (role_id,permission_id) SELECT 101,id FROM permissions WHERE code='alert:view'"); }

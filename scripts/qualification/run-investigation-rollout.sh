@@ -3,10 +3,19 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 mode="${1:---full}"
-case "$mode" in --full|--integration|--api|--api-worker|--rollout) ;; *) echo 'Use --full, --integration, --api or --rollout' >&2; exit 64 ;; esac
+case "$mode" in --full|--integration|--api|--api-worker|--rollout|--rollout-standard) ;; *) echo 'Use --full, --integration, --api, --rollout or --rollout-standard' >&2; exit 64 ;; esac
+rollout_args=(pnpm --filter slide-api exec tsx ../../tests/qualification/investigation-rollout.ts)
+if [[ "$mode" == --rollout-standard ]]; then
+  if [[ "$#" != 1 ]]; then echo '--rollout-standard does not take additional arguments' >&2; exit 64; fi
+  if [[ "${CI_SCOPE_BASELINE:-}" != 1 ]]; then rollout_args+=(--standard); fi
+fi
 if [[ "$mode" == --api-worker ]]; then
   shift
-  if [[ "$#" == 0 && -z "${T12_API_RECOVERY_PATTERN:-}" ]]; then
+  if [[ -n "${T12_API_CASE_FILE:-}" && -z "${T12_API_CASE_PATTERN:-}" || -z "${T12_API_CASE_FILE:-}" && -n "${T12_API_CASE_PATTERN:-}" ]]; then
+    echo 'API worker case file and case pattern must be supplied together' >&2
+    exit 64
+  fi
+  if [[ "$#" == 0 && -z "${T12_API_RECOVERY_PATTERN:-}" && -z "${T12_API_CASE_FILE:-}" ]]; then
     echo 'API worker requires at least one file or recovery case' >&2
     exit 64
   fi
@@ -126,6 +135,10 @@ if [[ "$mode" == --api-worker ]]; then
     run_gate recovery pnpm --filter slide-api test "${api_args[@]}" --outputFile="$T12_OUTPUT_DIR/recovery.json" \
       --testNamePattern "$T12_API_RECOVERY_PATTERN" "$root/apps/db-ops-api/src/investigations/execution-recovery.mysql.test.ts"
   fi
+  if [[ -n "${T12_API_CASE_FILE:-}" ]]; then
+    run_gate cases pnpm --filter slide-api test "${api_args[@]}" --outputFile="$T12_OUTPUT_DIR/cases.json" \
+      --testNamePattern "$T12_API_CASE_PATTERN" "$T12_API_CASE_FILE"
+  fi
   exit 0
 fi
 if [[ "$mode" == --api ]]; then
@@ -143,9 +156,9 @@ if [[ "$mode" == --api ]]; then
   run_gate api pnpm --filter slide-api test "${api_args[@]}"
   exit 0
 fi
-run_gate rollout pnpm --filter slide-api exec tsx ../../tests/qualification/investigation-rollout.ts
+run_gate rollout "${rollout_args[@]}"
 # CI owns SQL and browser coverage in separate jobs; standalone modes retain it.
-if [[ "$mode" == --rollout ]]; then exit 0; fi
+if [[ "$mode" == --rollout || "$mode" == --rollout-standard ]]; then exit 0; fi
 if [[ "$mode" == --full ]]; then
   run_gate agent-core pnpm --filter @slide/agent-core test
   run_gate api pnpm --filter slide-api test --maxWorkers=1

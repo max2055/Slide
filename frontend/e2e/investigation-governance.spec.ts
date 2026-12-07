@@ -3,6 +3,7 @@ import type { ResultSetHeader } from 'mysql2/promise';
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { startInvestigationServer } from './fixtures/investigation-server.ts';
+import { desktopViewport, includeLayoutMatrix, scopeBaseline } from './fixtures/browser-scope.ts';
 import { MysqlInvestigationBudgetLedger } from '../../apps/db-ops-api/src/investigations/budget-ledger.js';
 import { investigationBudgetConfiguration } from '../../apps/db-ops-api/src/investigations/session-bridge.js';
 import { INVESTIGATION_PROFILES, investigationProfileHash } from '../../apps/db-ops-api/src/investigations/profiles.js';
@@ -139,17 +140,33 @@ test('effective budget matching and real frozen hash conflict never become a rem
     await expect(view(page).locator('[data-budget="frozen"]')).toBeVisible(); await expect(view(page)).toContainText('额度不等于余额');
   } finally { await env.pool.query('UPDATE investigation_budget_domains SET policy_hash=? WHERE domain_key=?', [rows[0].policy_hash, domain]); }
 });
-test('R2 real durable governance visual evidence at both widths and themes', async ({ page }) => {
+const governanceLayouts = [
+  ...(scopeBaseline ? [] : [{ ...desktopViewport, theme: 'light' }]),
+  ...(includeLayoutMatrix ? [1280, 390].flatMap(width => ['dark', 'light'].map(theme => ({ width, height: 950, theme }))) : []),
+];
+const governanceEvidence = scopeBaseline
+  ? 'R2 real durable governance visual evidence at both widths and themes'
+  : 'R2 real durable governance evidence and desktop keyboard access';
+test(governanceEvidence, async ({ page }) => {
   const output = process.env.MAX157_OUTPUT_DIR ?? 'test-results/max157-ui-acceptance';
   await mkdir(output, { recursive: true });
   await login(page);
-  for (const width of [1280, 390]) for (const theme of ['dark', 'light']) {
-    await page.setViewportSize({ width, height: 950 });
+  for (const { width, height, theme } of governanceLayouts) {
+    await page.setViewportSize({ width, height });
     for (const kind of ['policies', 'budget', 'usage']) {
       await read(page, kind); await expect.poll(() => view(page).evaluate((e: any) => e.facts !== null)).toBe(true);
       await page.locator('slide-app').evaluate((e: any, theme) => e.applySettings({ ...e.settings, themeMode: theme }), theme);
       await expect(page.locator('html')).toHaveAttribute('data-theme-mode', theme);
-      await expect(view(page).getByRole('button', { name: /^刷新/ })).toBeEnabled();
+      const refresh = view(page).getByRole('button', { name: /^刷新/ });
+      await expect(refresh).toBeEnabled();
+      if (width === desktopViewport.width) {
+        await refresh.focus();
+        await expect(refresh).toBeFocused();
+        const response = page.waitForResponse(r => r.url().includes(`/api/investigation-${kind}`) && r.request().method() === 'GET');
+        await refresh.press('Enter');
+        expect((await response).status()).toBe(200);
+        await expect.poll(() => view(page).evaluate((e: any) => e.facts !== null)).toBe(true);
+      }
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await page.screenshot({ path: `${output}/${kind}-durable-${width}-${theme}-real-service.png`, fullPage: true, animations: 'disabled' });
       if (kind === 'budget') {

@@ -1,6 +1,7 @@
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
+import { includeLegacyViewports } from './fixtures/browser-scope.ts';
 
-for (const width of [1440, 390]) test(`MAX-134 A/B slow runs, late events and reconnect at ${width}px`, async ({ page }, info) => {
+for (const width of includeLegacyViewports ? [1440, 390] : [1440]) test(`MAX-134 A/B slow runs, late events and reconnect at ${width}px`, async ({ page }, info) => {
   await page.setViewportSize({ width, height: 900 });
   const frames: any[] = [];
   const runs = new Map<string, any>();

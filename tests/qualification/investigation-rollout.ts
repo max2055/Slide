@@ -13,7 +13,11 @@ import { validateOperationalEvent } from '../../apps/db-ops-api/src/investigatio
 
 const root = resolve(import.meta.dirname, '../..');
 const output = resolve(process.env.T12_OUTPUT_DIR ?? resolve(root, '.qualification/t12'));
-const report: any = { schemaVersion: 1, scopeVersion: 'v1.2.31', startedAt: new Date().toISOString(),
+const args = process.argv.slice(2);
+assert(args.length === 0 || (args.length === 1 && args[0] === '--standard'), 'Expected no option or --standard');
+const capacityMode = args[0] === '--standard' && process.env.CI_SCOPE_BASELINE !== '1' ? 'standard' : 'full';
+const capacityCheck = '10000 investigations / 100000 events capacity and list latency';
+const report: any = { schemaVersion: 2, scopeVersion: 'v1.2.31', startedAt: new Date().toISOString(),
   sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
   environment: { node: process.version, cpus: cpus().length, memoryBytes: totalmem(), mysql: 'isolated 8.4',
     provider: 'controlled-fixture', targets: 'synthetic; no SSH/SNMP/production changes', externalProviderRequests: 0 },
@@ -27,12 +31,19 @@ const stats = (values: number[]) => {
   return { samples: values.length, minMs: sorted[0], p50Ms: sorted[Math.ceil(sorted.length * .5) - 1],
     p95Ms: sorted[Math.ceil(sorted.length * .95) - 1], maxMs: sorted.at(-1) };
 };
+function capacityResult() {
+  const check = report.checks.find(({ name }: { name: string }) => name === capacityCheck);
+  return { mode: capacityMode, status: check?.status ?? (capacityMode === 'full' ? 'not-run' : 'not-selected') };
+}
+async function writeReport() {
+  await writeFile(resolve(output, 'rollout.json'), JSON.stringify({ ...report, capacity: capacityResult() }, null, 2));
+}
 async function check(name: string, work: () => Promise<unknown>) {
   const start = performance.now();
   try { const evidence = await work(); report.checks.push({ name, status: 'passed', durationMs: performance.now() - start, evidence }); }
   catch (error) { report.checks.push({ name, status: 'failed', durationMs: performance.now() - start,
     error: error instanceof Error ? error.message : String(error) }); throw error; }
-  finally { await writeFile(resolve(output, 'rollout.json'), JSON.stringify(report, null, 2)); }
+  finally { await writeReport(); }
 }
 async function waitFor(work: () => Promise<boolean>, seconds = 30) {
   const deadline = Date.now() + seconds * 1000;
@@ -147,7 +158,7 @@ try {
     return { firstBatch: first, remainingBatch: rest, resultCount, metadata: after, sensitiveBodiesRemoved: true };
   });
 
-  await check('10000 investigations / 100000 events capacity and list latency', async () => {
+  if (capacityMode === 'full') await check(capacityCheck, async () => {
     const created = await env!.bridge.create(env!.owner, { title: 'capacity template', goal: 'readonly capacity', profileId: 'ops', profileVersion: 1,
       resources: [{ type: 'instance', id: 101, role: 'primary' }], idempotencyKey: randomUUID() });
     // SQL fixture volume is explicitly synthetic; all measured reads use formal authorization.
@@ -186,6 +197,7 @@ try {
       proposedListSloMet: measured.p95Ms < 500, sloQualification: 'three local samples; not production SLO proof',
       rawFixtureEventsAdmitted: false };
   });
+  else report.checks.push({ name: capacityCheck, status: 'not-selected', reason: 'standard CI scope' });
 
   await check('trace and usage instrument inventory', async () => {
     const [runs] = await env!.pool.query(`SELECT i.id AS investigationId,r.id AS requestId,a.id AS runId,r.job_id AS jobId,
@@ -199,11 +211,53 @@ try {
     return { runs, events, fixtureCounters: env!.counts(), providerInvoice: 'unavailable',
       unknownUsageCount: runs.filter((r: any) => r.billingState === 'unknown' && !r.usageSnapshot).length };
   });
+
+  if (process.env.CI_SCOPE_BASELINE !== '1') await check('authenticated pagination counts only visible investigations and rechecks resource access', async () => {
+    const { owner, viewer, bridge, pool, apiUrl, token } = env!;
+    const title = `T12 pagination ${randomUUID()}`;
+    const ids: string[] = [];
+    for (let index = 0; index < 3; index++) {
+      const { investigation } = await bridge.create(owner, {
+        title: `${title} ${index + 1}`, goal: 'readonly pagination', profileId: 'ops', profileVersion: 1,
+        resources: [{ type: 'instance', id: 101, role: 'primary' }], idempotencyKey: randomUUID(),
+      });
+      ids.push(investigation.id);
+    }
+    const visible = ids.slice(0, 2);
+    await pool.query('INSERT INTO investigation_members (investigation_id,user_id,role,granted_by) VALUES ?',
+      [visible.map(id => [id, viewer.userId, 'viewer', owner.userId])]);
+    const headers = { authorization: `Bearer ${token(viewer)}` };
+    const readPage = async (cursor?: string) => {
+      const query = new URLSearchParams({ query: title, limit: '1' });
+      if (cursor) query.set('cursor', cursor);
+      const response = await fetch(`${apiUrl}/api/investigations?${query}`, { headers });
+      assert.equal(response.status, 200);
+      return response.json() as Promise<{ items: { id: string }[]; authorizedCounts: { total: number }; nextCursor: string | null }>;
+    };
+    const first = await readPage();
+    assert.equal(first.items.length, 1);
+    assert.equal(first.authorizedCounts.total, visible.length);
+    assert(first.nextCursor);
+    const second = await readPage(first.nextCursor);
+    assert.equal(second.items.length, 1);
+    assert.equal(second.authorizedCounts.total, visible.length);
+    assert.equal(second.nextCursor, null);
+    assert.deepEqual([first.items[0].id, second.items[0].id].sort(), visible.sort());
+
+    await pool.query('DELETE FROM instance_permissions WHERE user_id=? AND instance_id=101', [viewer.userId]);
+    const revoked = await readPage();
+    assert.deepEqual(revoked.items, []);
+    assert.equal(revoked.authorizedCounts.total, 0);
+    assert.equal(revoked.nextCursor, null);
+    return { investigationCount: ids.length, authorizedCount: first.authorizedCounts.total,
+      pageCount: 2, authorizedCountAfterRevocation: revoked.authorizedCounts.total };
+  });
   report.status = 'passed';
 } catch (error) { report.status = 'failed'; process.exitCode = 1; console.error(error instanceof Error ? error.message : error); }
 finally {
   if (env) await env.close();
   report.finishedAt = new Date().toISOString();
-  await writeFile(resolve(output, 'rollout.json'), JSON.stringify(report, null, 2));
-  console.log(JSON.stringify({ status: report.status, checks: report.checks.map((c: any) => ({ name: c.name, status: c.status })) }));
+  await writeReport();
+  console.log(JSON.stringify({ status: report.status, capacity: capacityResult(),
+    checks: report.checks.map((c: any) => ({ name: c.name, status: c.status })) }));
 }

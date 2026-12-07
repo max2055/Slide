@@ -24,9 +24,10 @@ function fixture(work) {
       writeFileSync(join(qualification, `run-${name}.sh`), '#!/bin/bash\n');
     }
     writeFileSync(join(directory, 'pnpm'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
-    work({ directory, qualification, run: (group, fullApi) => spawnSync('bash', [script, group], {
+    work({ directory, qualification, run: (group, fullApi, fast = '', overrides = {}) => spawnSync('bash', [script, group], {
       cwd: directory, encoding: 'utf8', timeout: 10_000,
-      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, RECOVERY_FULL_API: fullApi },
+      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, RECOVERY_FULL_API: fullApi, SLIDE_CI_LATENCY_FAST: fast,
+        CI_SCOPE_REUSE_API_QUALIFICATION: '', CI_SCOPE_BASELINE: '', ...overrides },
     }) });
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
@@ -46,6 +47,33 @@ test('recovery groups preserve qualification ownership with and without full API
   assert.deepEqual(completed(standalone), [...scenarios.scenarios, ...fullApiOwns].sort());
   assert.equal(run('unexpected', 'true').status, 64);
   assert.equal(run('recovery', 'unexpected').status, 64);
+}));
+
+test('fast full API takes only the duplicated scenarios and retains independent recovery gates', () => fixture(({ run }) => {
+  assert.deepEqual(completed(run('startup', 'true', '1')), scenarios.startup.toSorted());
+  assert.deepEqual(completed(run('recovery', 'true', '1')), scenarios.recovery.toSorted());
+  assert.deepEqual(completed(run('stability', 'true', '1')), ['backup-restore', 'stability']);
+  assert.deepEqual(completed(run('scenarios', 'true', '1')), ['v23-source']);
+  assert.deepEqual(completed(run('stability', 'false', '1')), scenarios.stability.toSorted());
+  assert.deepEqual(completed(run('scenarios', 'false', '1')), [...scenarios.scenarios, ...fullApiOwns].sort());
+}));
+
+test('only the enabled full API handoff transfers the bounded queue scenario', () => fixture(({ qualification, run }) => {
+  writeFileSync(join(qualification, 'run-environment.sh'), '#!/bin/bash\nprintf "environment %s\\n" "$*"\n');
+  const reuse = { CI_SCOPE_REUSE_API_QUALIFICATION: '1' };
+  const optimized = run('stability', 'true', '1', reuse);
+  assert.equal(optimized.status, 0, optimized.stderr);
+  assert.match(optimized.stdout, /^environment stability --reuse-api-bounded-queue$/m);
+  assert.deepEqual(completed(optimized), ['backup-restore', 'stability']);
+  for (const runLocal of [
+    run('stability', 'true', '1', { ...reuse, CI_SCOPE_BASELINE: '1' }),
+    run('stability', 'true', ''),
+    run('stability', 'false', '1', reuse),
+  ]) {
+    assert.equal(runLocal.status, 0, runLocal.stderr);
+    assert.match(runLocal.stdout, /^environment stability$/m);
+    assert.doesNotMatch(runLocal.stdout, /reuse-api-bounded-queue/);
+  }
 }));
 
 test('failed readiness still waits for independent report qualification results', () => fixture(({ directory, qualification, run }) => {

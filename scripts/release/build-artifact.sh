@@ -28,7 +28,12 @@ fi
 mkdir -p "$staging/slide/frontend"
 git archive HEAD | tar -xf - -C "$staging/slide"
 cp -R "$frontend_dist" "$staging/slide/frontend/dist"
-pnpm --filter slide-api exec tsx ../../scripts/release/write-release-manifest.ts "$staging/slide/RELEASE.json" "$version" "$commit"
+manifest_args=("$staging/slide/RELEASE.json" "$version" "$commit")
+if [[ "${SLIDE_CI_LATENCY_FAST:-}" == 1 && -n "${RELEASE_PREPARED_FRONTEND:-}" && -z "${SLIDE_SOURCE_PATHS:-}" ]]; then
+  node scripts/release/write-release-manifest.ts "${manifest_args[@]}"
+else
+  pnpm --filter slide-api exec tsx ../../scripts/release/write-release-manifest.ts "${manifest_args[@]}"
+fi
 
 mkdir -p "$output_dir"
 # Keep the package and checksum private until both are ready for the output directory.

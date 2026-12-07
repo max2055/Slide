@@ -1,7 +1,6 @@
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import { beforeAll, afterAll, describe, expect, it } from 'vitest';
-import { MigrationRunner } from '../migrations/runner.js';
-import type { MigrationPool } from '../migrations/types.js';
+import { initializeEfficientMysqlFixtureSchema } from '../testing/mysql-schema-fixture.js';
 import { definitions, identify, sample } from '../contracts/metrics/fixtures.js';
 import type { MetricDefinition, NormalizedObservation } from '../contracts/metrics/index.js';
 import { aggregate, SemanticQueryService, type SemanticQuery } from './query.js';
@@ -25,10 +24,11 @@ describe.skipIf(!port)('semantic query isolated MySQL', () => {
     weighting: 'time', space: 'none', interval_ms: 10000, bucket_ms: 20000, max_gap_ms: 30000, stale_after_ms: 30000 };
 
   beforeAll(async () => {
-    admin = mysql.createPool({ host: '127.0.0.1', port, user: 'root', password: '' });
+    const options = { host: '127.0.0.1', port, user: 'root', password: '' };
+    admin = mysql.createPool(options);
     await admin.query(`CREATE DATABASE ${database}`);
-    pool = mysql.createPool({ host: '127.0.0.1', port, user: 'root', password: '', database, timezone: 'Z' });
-    await new MigrationRunner(pool as unknown as MigrationPool).run();
+    pool = mysql.createPool({ ...options, database, timezone: 'Z' });
+    await initializeEfficientMysqlFixtureSchema(pool, { ...options, database });
     storage = new MysqlMetricStorage(pool, () => new Date(at(60)));
   }, 120000);
   afterAll(async () => {

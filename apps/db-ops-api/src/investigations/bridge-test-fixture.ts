@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import Fastify from 'fastify';
-import { MigrationRunner } from '../migrations/runner.js';
+import { initializeMysqlFixtureSchema } from '../testing/mysql-schema-fixture.js';
 import { ActorContextService, signAccessToken } from '../auth/actor-context.js';
 import { createVerifyToken } from '../auth-middleware.js';
 import { InvestigationAuthorization, provisionInvestigationServiceIdentity } from './authorization.js';
@@ -35,7 +35,7 @@ export async function bridgeTestFixture(connectionLimit = 12) {
   // Startup schema verification has its own pool requirements. Close that
   // pool before constructing the strictly bounded business-path pool.
   const migrationPool = mysql.createPool({ ...options, database, connectionLimit: 12 });
-  try { await new MigrationRunner(migrationPool).run(); await new MigrationRunner(migrationPool).run(); }
+  try { await initializeMysqlFixtureSchema(migrationPool, { ...options, database }, true); }
   finally { await migrationPool.end(); }
   const pool: Pool = mysql.createPool({ ...options, database, connectionLimit });
   await pool.query("INSERT IGNORE INTO permissions (code,name,resource,action) VALUES ('ai:view','AI read','ai','view'),('ai:manage','AI manage','ai','manage')");

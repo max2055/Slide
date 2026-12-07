@@ -4,8 +4,7 @@ import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ActorContext } from '../../auth/actor-context.js';
 import { dbConnection } from '../../db-connection.js';
-import { MigrationRunner } from '../../migrations/runner.js';
-import type { MigrationPool } from '../../migrations/types.js';
+import { initializeEfficientMysqlFixtureSchema } from '../../testing/mysql-schema-fixture.js';
 import { configurationInventory } from './inventory.js';
 import { createConfigurationRegistry } from './registry.js';
 import { createTrialStore } from './routes.js';
@@ -50,10 +49,11 @@ describe.skipIf(!port)('MAX-238 R3 public-entry authorization on a disposable My
 
   beforeAll(async () => {
     vi.stubEnv('METRICS_COLLECTION_ENABLED', 'true');
-    root = mysql.createPool({ host: '127.0.0.1', port, user: 'root', password: '' });
+    const options = { host: '127.0.0.1', port, user: 'root', password: '' };
+    root = mysql.createPool(options);
     await root.query(`CREATE DATABASE ${database}`);
-    pool = mysql.createPool({ host: '127.0.0.1', port, user: 'root', password: '', database, connectionLimit: 20, timezone: 'Z' });
-    await new MigrationRunner(pool as unknown as MigrationPool).run();
+    pool = mysql.createPool({ ...options, database, connectionLimit: 20, timezone: 'Z' });
+    await initializeEfficientMysqlFixtureSchema(pool, { ...options, database });
     poolSpy = vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool);
     for (const ref of refs) {
       await pool.execute(`INSERT INTO database_instances

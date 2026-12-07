@@ -17,17 +17,25 @@ const gitEnv = {
   GIT_COMMITTER_EMAIL: 'manifest@example.com',
 };
 
-function git(cwd: string, args: string[]) {
-  return execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' });
+function git(cwd: string, args: string[], input?: string) {
+  return execFileSync('git', args, { cwd, env: gitEnv, input, encoding: 'utf8' });
 }
 
 async function commitFiles(count: number) {
   const directory = await mkdtemp(join(tmpdir(), 'slide-manifest-count-'));
   git(directory, ['init', '-b', 'main']);
-  const source = join(directory, 'src');
-  mkdirSync(source);
-  for (let index = 0; index < count; index += 1) writeFileSync(join(source, `f${index}.ts`), 'export x=1\n');
-  git(directory, ['add', 'src']);
+  const content = 'export x=1\n';
+  if (process.env.SLIDE_CI_FIXTURE_REUSE === '1') {
+    // Every path has identical content, so they can share one real Git blob.
+    const blob = git(directory, ['hash-object', '-w', '--stdin'], content).trim();
+    const entries = Array.from({ length: count }, (_, index) => `100644 ${blob}\tsrc/f${index}.ts`);
+    git(directory, ['update-index', '--index-info'], `${entries.join('\n')}\n`);
+  } else {
+    const source = join(directory, 'src');
+    mkdirSync(source);
+    for (let index = 0; index < count; index += 1) writeFileSync(join(source, `f${index}.ts`), content);
+    git(directory, ['add', 'src']);
+  }
   git(directory, ['-c', 'commit.gpgsign=false', 'commit', '-m', 'fixture']);
   return { directory, commit: git(directory, ['rev-parse', 'HEAD']).trim() };
 }

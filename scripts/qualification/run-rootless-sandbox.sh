@@ -4,7 +4,12 @@ set -euo pipefail
 # Standalone runs retain the complete gate. CI supplies source scans separately.
 security_commands=(release:security-gate)
 if [[ "${1:-}" == --runtime-only && "$#" == 1 ]]; then
-  security_commands=(security:test security:deployment security:sandbox)
+  security_commands=(security:deployment security:sandbox)
+  if [[ "${CI_SCOPE_REUSE_API_QUALIFICATION:-}" == 1 && "${CI_SCOPE_BASELINE:-}" != 1 ]]; then
+    echo 'Full API qualification owns security:test; retaining deployment and real sandbox checks.'
+  else
+    security_commands=(security:test "${security_commands[@]}")
+  fi
 elif [[ "$#" != 0 ]]; then
   echo 'Use no arguments or --runtime-only' >&2; exit 64
 fi

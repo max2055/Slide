@@ -8,7 +8,7 @@ import { MysqlInvestigationStore } from './store.js';
 const port = Number(process.env.T11_TEST_MYSQL_PORT);
 describe.skipIf(!port)('T11 feedback real MySQL/JWT/HTTP', () => {
   let f: Awaited<ReturnType<typeof startFeedbackFixture>>, s: Awaited<ReturnType<typeof f.seed>>;
-  beforeAll(async () => { f = await startFeedbackFixture(port); }, 60_000);
+  beforeAll(async () => { f = await startFeedbackFixture(port, { reuseSchema: true }); }, 60_000);
   afterAll(async () => { await f?.close(); });
   beforeEach(async () => { s = await f.seed(); });
   const post = (body: Record<string, unknown>, token?: string, key = randomUUID()) => f.app.inject({ method: 'POST', url: `/api/investigations/${s.inv.id}/feedback`,

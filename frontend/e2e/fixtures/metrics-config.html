@@ -11,8 +11,9 @@ const upstreamFetch = window.fetch.bind(window);
 window.fetch = (input, init) => new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, location.href).pathname === '/api/auth/permissions'
   ? Promise.resolve(new Response(JSON.stringify(['metric:view']), { headers: { 'content-type': 'application/json' } }))
   : upstreamFetch(input, init);
-const mode = new URL(location.href).searchParams.get('mode');
-if (mode === 'settings') { history.replaceState({},'', '/settings/monitoring/metrics?view=packages'); document.body.append(document.createElement('settings-shell')); }
+const url = new URL(location.href);
+const settings = url.pathname === '/settings/monitoring/metrics' || url.searchParams.get('mode') === 'settings';
+if (settings) { history.replaceState({},'', '/settings/monitoring/metrics?view=packages'); document.body.append(document.createElement('settings-shell')); }
 else { const el = document.createElement('metric-configuration'); el.resourceId=1; document.body.append(el); }
 document.body.append(document.createElement('app-toast-container'));
 </script></body></html>

@@ -6,23 +6,92 @@ set -euo pipefail
 if [[ "${GITHUB_ACTIONS:-}" == "true" && "${RUNNER_OS:-}" == "Linux" ]]; then
   sudo install -d -o "$(id -u)" -g "$(id -g)" /Users/max/Coding/40-Slide/outputs
 fi
-container="slide-v23-source-ci-${RANDOM}-${RANDOM}"
-cleanup() { docker stop "$container" >/dev/null 2>&1 || true; }
-trap cleanup EXIT INT TERM
-docker run --detach --rm --name "$container" --label com.slide.v23.source=ci \
-  --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:8.4 >/dev/null
-port="$(docker port "$container" 3306/tcp | awk -F: 'NR==1 {print $NF}')"
-stable=0
-for _ in $(seq 1 60); do
-  if V23_SOURCE_TEST_MYSQL_PORT="$port" pnpm --filter slide-api exec node --input-type=module -e \
-    'import mysql from "mysql2/promise"; const c=await mysql.createConnection({host:"127.0.0.1",port:Number(process.env.V23_SOURCE_TEST_MYSQL_PORT),user:"root",password:""}); await c.query("SELECT 1"); await c.end();' >/dev/null 2>&1; then
-    stable=$((stable+1))
-    if [[ "$stable" -ge 3 ]]; then break; fi
-  else stable=0; fi
-  sleep 1
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$root"
+fast="${SLIDE_CI_LATENCY_FAST:-}"
+suites=(control runtime authorization)
+
+run_source() (
+  label="$1"
+  shift
+  began=$SECONDS
+  container="slide-v23-source-ci-${RANDOM}-${RANDOM}-$label"
+  container_started=0
+  probe_dir=''
+  cleanup() {
+    local command_exit=$? cleanup_exit=0
+    trap - EXIT
+    if [[ "$container_started" == 1 ]]; then docker stop "$container" >/dev/null || cleanup_exit=$?; fi
+    if [[ -n "$probe_dir" ]]; then rm -rf "$probe_dir" || cleanup_exit=1; fi
+    printf '[v23-source] %s command_exit=%s cleanup_exit=%s elapsed=%ss\n' \
+      "$label" "$command_exit" "$cleanup_exit" "$((SECONDS - began))"
+    if [[ "$command_exit" != 0 ]]; then exit "$command_exit"; fi
+    exit "$cleanup_exit"
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  storage=()
+  if [[ "$fast" == 1 ]]; then
+    # These suites exercise application state inside a running MySQL server.
+    # Preserve MySQL transaction settings and discard each fixture after use.
+    storage=(--memory=1024m --tmpfs /var/lib/mysql:rw,size=640m)
+  fi
+  docker run --detach --rm --name "$container" --label com.slide.v23.source=ci \
+    ${storage[@]+"${storage[@]}"} --env MYSQL_ALLOW_EMPTY_PASSWORD=yes --publish 127.0.0.1::3306 mysql:8.4 >/dev/null
+  container_started=1
+  port="$(docker port "$container" 3306/tcp | awk -F: 'NR==1 {print $NF}')"
+  if [[ "$fast" == 1 ]]; then
+    probe_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/slide-v23-mysql.XXXXXX")"
+    if ! node scripts/qualification/t12-startup.mjs wait-for-mysql "$probe_dir" "$port"; then
+      if [[ -f "$probe_dir/startup.jsonl" ]]; then tail -6 "$probe_dir/startup.jsonl" >&2; fi
+      exit 1
+    fi
+  else
+    stable=0
+    for _ in $(seq 1 60); do
+      if V23_SOURCE_TEST_MYSQL_PORT="$port" pnpm --filter slide-api exec node --input-type=module -e \
+        'import mysql from "mysql2/promise"; const c=await mysql.createConnection({host:"127.0.0.1",port:Number(process.env.V23_SOURCE_TEST_MYSQL_PORT),user:"root",password:""}); await c.query("SELECT 1"); await c.end();' >/dev/null 2>&1; then
+        stable=$((stable+1))
+        if [[ "$stable" -ge 3 ]]; then break; fi
+      else stable=0
+      fi
+      sleep 1
+    done
+    if [[ "$stable" -lt 3 ]]; then exit 1; fi
+  fi
+  V23_SOURCE_TEST_MYSQL_PORT="$port" pnpm --filter slide-api exec vitest run --no-file-parallelism "$@"
+)
+
+if [[ "$fast" != 1 ]]; then
+  # MAX-413: schemas on one server share the migration advisory lock.
+  files=()
+  for suite in "${suites[@]}"; do files+=("src/operations/source-package/$suite.mysql.test.ts"); done
+  run_source all "${files[@]}"
+  exit
+fi
+
+# Each fast suite has its own server and migration lock. Start and clean up
+# all suites independently, including when a sibling fails or is cancelled.
+set -m
+pids=()
+interrupt() {
+  local code="$1" pid
+  trap '' INT TERM
+  for pid in ${pids[@]+"${pids[@]}"}; do kill -TERM -- "-$pid" 2>/dev/null || true; done
+  for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" 2>/dev/null || true; done
+  exit "$code"
+}
+trap 'interrupt 130' INT
+trap 'interrupt 143' TERM
+for suite in "${suites[@]}"; do
+  run_source "$suite" "src/operations/source-package/$suite.mysql.test.ts" &
+  pids+=("$!")
 done
-if [[ "$stable" -lt 3 ]]; then exit 1; fi
-# MAX-413 CI gate: independent schemas still share MigrationRunner's instance-level
-# GET_LOCK(?, 30). Serialize files so complete migration chains cannot queue
-# behind each other; retain every test and each suite's internal concurrency.
-V23_SOURCE_TEST_MYSQL_PORT="$port" pnpm --filter slide-api exec vitest run --no-file-parallelism src/operations/source-package/control.mysql.test.ts src/operations/source-package/runtime.mysql.test.ts src/operations/source-package/authorization.mysql.test.ts
+result=0
+for pid in "${pids[@]}"; do
+  code=0
+  wait "$pid" || code=$?
+  if (( result == 0 )); then result=$code; fi
+done
+exit "$result"

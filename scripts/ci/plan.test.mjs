@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
-import { planChecks, requiredJobs, selections, validateResults } from './plan.mjs';
+import { layoutChanged, planChecks, requiredJobs, selections, validateResults } from './plan.mjs';
 
 const selected = plan => Object.keys(plan).filter(key => plan[key]).sort();
 const full = [...selections].sort();
@@ -135,24 +135,115 @@ test('packed Agent Core and controller checks require the combined security job 
 });
 
 test('API priority keeps exactly one browser qualification required for each full schedule', () => {
-  for (const prioritizeApi of [false, true]) {
-    const plan = { ...planChecks('workflow_dispatch'), prioritizeApi };
+  const schedules = [
+    { prioritizeApi: false, latencyFast: false, selected: 'browser-qualification-baseline' },
+    { prioritizeApi: true, latencyFast: false, selected: 'browser-qualification' },
+    { prioritizeApi: true, latencyFast: true, selected: 'browser-qualification-early' },
+  ];
+  for (const { prioritizeApi, latencyFast, selected } of schedules) {
+    const plan = { ...planChecks('workflow_dispatch'), prioritizeApi, latencyFast };
     const needs = results(plan);
-    const selected = prioritizeApi ? 'browser-qualification' : 'browser-qualification-baseline';
-    const unselected = prioritizeApi ? 'browser-qualification-baseline' : 'browser-qualification';
     assert.equal(needs[selected].result, 'success');
-    assert.equal(needs[unselected].result, 'skipped');
+    for (const { selected: unselected } of schedules.filter(schedule => schedule.selected !== selected)) {
+      assert.equal(needs[unselected].result, 'skipped');
+      assert.throws(() => validateResults(plan, { ...needs, [unselected]: { result: 'success' } }), /browser-qualification/);
+    }
     assert.doesNotThrow(() => validateResults(plan, needs));
     assert.equal(needs['rootless-sandbox-qualification'].result, 'success');
     assert.throws(() => validateResults(plan, { ...needs, [selected]: { result: 'failure' } }), /browser-qualification/);
     assert.throws(() => validateResults(plan, { ...needs, [selected]: { result: 'skipped' } }), /browser-qualification/);
-    assert.throws(() => validateResults(plan, { ...needs, [unselected]: { result: 'success' } }), /browser-qualification/);
     assert.throws(() => validateResults(plan, { ...needs, 'rootless-sandbox-qualification': { result: 'failure' } }), /rootless-sandbox-qualification/);
   }
   const frontend = { ...planChecks('pull_request', ['frontend/src/app.ts']), prioritizeApi: true };
   assert.equal(results(frontend)['browser-qualification'].result, 'success');
   assert.equal(results(frontend)['rootless-sandbox-qualification'].result, 'skipped');
   assert.throws(() => requiredJobs({ ...frontend, prioritizeApi: 'true' }), /Invalid priority/);
+  assert.throws(() => requiredJobs({ ...frontend, prioritizeApi: false, latencyFast: true }), /Invalid CI latency schedule/);
+});
+
+test('first-wave API execution is required instead of the planned matrix for full latency runs', () => {
+  const plan = { ...planChecks('push'), prioritizeApi: true, latencyFast: true, apiEarly: true };
+  const needs = results(plan);
+  assert.equal(needs['investigation-api-early'].result, 'success');
+  assert.equal(needs['investigation-api-qualification'].result, 'skipped');
+  assert.doesNotThrow(() => validateResults(plan, needs));
+  assert.throws(() => validateResults(plan, { ...needs, 'investigation-api-early': { result: 'failure' } }), /investigation-api-early/);
+  assert.throws(() => requiredJobs({ ...plan, latencyFast: false }), /Invalid first-wave/);
+});
+
+test('first-wave frontend and browsers replace their planned jobs without removing a release requirement', () => {
+  const full = { ...planChecks('workflow_dispatch'), prioritizeApi: true, latencyFast: true, apiEarly: true };
+  for (const firstWave of [false, true]) {
+    const plan = { ...full, fixtureReuse: firstWave, firstWave };
+    const needs = results(plan);
+    assert.doesNotThrow(() => validateResults(plan, needs, false));
+    for (const pair of [['frontend', 'frontend-early'], ['browser', 'browser-audit-early'],
+      ['investigation-workspace-qualification', 'investigation-workspace-early']]) {
+      const [selected, skipped] = firstWave ? pair.slice().reverse() : pair;
+      assert.equal(needs[selected].result, 'success');
+      assert.equal(needs[skipped].result, 'skipped');
+      assert.throws(() => validateResults(plan, { ...needs, [selected]: { result: 'cancelled' } }, false), /expected success/);
+      assert.throws(() => validateResults(plan, { ...needs, [skipped]: { result: 'success' } }, false), /expected skipped/);
+    }
+  }
+  assert.throws(() => requiredJobs({ ...full, firstWave: true }), /Invalid first-wave frontend/);
+});
+
+test('schema and browser setup comparison preserves the full first-wave gate selection', () => {
+  const measure = (enabled, reuse = true) => {
+    const output = execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs')], {
+      env: {
+        ...process.env, GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '',
+        CI_PACK_CODE: 'true', CI_PRIORITIZE_API: 'true', CI_LATENCY_FAST: 'true',
+        CI_FIXTURE_REUSE: String(reuse), CI_SCHEMA_EFFICIENCY: String(enabled),
+      },
+      encoding: 'utf8',
+    });
+    return JSON.parse(output.split('\n').find(line => line.startsWith('selection=')).slice('selection='.length));
+  };
+  const baseline = measure(false);
+  const optimized = measure(true);
+  assert.equal(baseline.schemaEfficiency, false);
+  assert.equal(optimized.schemaEfficiency, true);
+  assert.equal(optimized.firstWave, true);
+  assert.deepEqual(requiredJobs(optimized), requiredJobs(baseline));
+  assert.doesNotThrow(() => validateResults(optimized, results(optimized)));
+  for (const job of ['browser-edge-qualification', 'investigation-workspace-early', 'recovery-qualification']) {
+    assert.throws(() => validateResults(optimized, { ...results(optimized), [job]: { result: 'skipped' } }), /expected success/);
+  }
+  assert.equal(measure(true, false).schemaEfficiency, false);
+  assert.throws(() => requiredJobs({ ...optimized, fixtureReuse: false }), /Invalid CI schema and browser setup/);
+});
+
+test('full release schedules keep every gate when runtime and the short Audit leg trade places', () => {
+  const measure = early => {
+    const output = execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs')], {
+      env: {
+        GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/candidate',
+        CI_PACK_CODE: 'true', CI_PRIORITIZE_API: 'true', CI_LATENCY_FAST: 'true',
+        CI_FIXTURE_REUSE: 'true', CI_SCHEMA_EFFICIENCY: 'true', CI_RUNTIME_UPGRADE_EARLY: String(early),
+      },
+      encoding: 'utf8',
+    });
+    return JSON.parse(output.split('\n')[0].slice('selection='.length));
+  };
+  const baseline = measure(false);
+  const optimized = measure(true);
+  assert.equal(baseline.runtimeUpgradeEarly, false);
+  assert.deepEqual(optimized, { ...baseline, runtimeUpgradeEarly: true });
+  for (const key of ['firstWave', 'rolloutCapacity', 'reuseApiQualification', 'artifact']) assert.equal(optimized[key], true, key);
+  const expected = requiredJobs(baseline);
+  assert.equal(expected.browser, false);
+  assert.equal(expected['browser-runtime-upgrade'], false);
+  assert.deepEqual(requiredJobs(optimized), { ...expected, browser: true, 'browser-runtime-upgrade': true });
+  for (const job of ['browser-runtime-upgrade', 'browser', 'browser-audit-early', 'browser-qualification-early']) {
+    for (const includeRelease of [true, false]) {
+      for (const result of ['skipped', 'failure', 'cancelled']) {
+        assert.throws(() => validateResults(optimized, { ...results(optimized), [job]: { result } }, includeRelease), /expected success/);
+      }
+    }
+  }
+  assert.throws(() => requiredJobs({ ...optimized, firstWave: false }), /Invalid first-wave runtime/);
 });
 
 test('the gate rejects a skipped recovery qualification the selector requires', () => {
@@ -219,4 +310,51 @@ test('CLI handles deletion, renaming and filenames containing newlines using the
     writeFileSync(event, JSON.stringify({ pull_request: {} }));
     assert.throws(() => execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs')], { cwd, env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_EVENT_PATH: event, GITHUB_STEP_SUMMARY: '' }, stdio: 'pipe' }));
   } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('only a declaration-only chat stylesheet PR selects the three desktop browser checks with frontend and security', () => {
+  const cwd = mkdtempSync(resolve(tmpdir(), 'slide-chat-style-pr-'));
+  const css = 'frontend/src/app/styles/chat/text.css';
+  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  try {
+    git('init', '-q');
+    git('config', 'user.email', 'ci@example.invalid');
+    git('config', 'user.name', 'CI test');
+    mkdirSync(resolve(cwd, 'frontend/src/app/styles/chat'), { recursive: true });
+    const original = '.chat-text {\n  line-height: 1.5;\n}\n';
+    writeFileSync(resolve(cwd, css), original);
+    git('add', '.'); git('commit', '-qm', 'base');
+    const base = git('rev-parse', 'HEAD');
+    function select(content, { baseline = false, extra } = {}) {
+      git('reset', '--hard', base);
+      writeFileSync(resolve(cwd, css), content);
+      if (extra) writeFileSync(resolve(cwd, extra), '');
+      git('add', '.'); git('commit', '-qm', 'candidate');
+      const event = resolve(cwd, '.git/event.json');
+      writeFileSync(event, JSON.stringify({ pull_request: { base: { sha: base }, head: { sha: git('rev-parse', 'HEAD') } } }));
+      const out = execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs')], { cwd, encoding: 'utf8',
+        env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_EVENT_PATH: event,
+          GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '', CI_SCOPE_BASELINE: baseline ? '1' : '', CI_PACK_CODE: 'true' } });
+      return JSON.parse(out.split('\n')[0].slice('selection='.length));
+    }
+    const change = original.replace('1.5', '1.6');
+    const page = select(change);
+    assert.equal(page.pageStyleOnly, true);
+    assert.deepEqual(Object.entries(requiredJobs(page)).filter(([, enabled]) => enabled).map(([job]) => job), ['frontend', 'security']);
+    assert.doesNotThrow(() => validateResults(page, results(page)));
+    assert.throws(() => validateResults(page, { ...results(page), frontend: { result: 'skipped' } }), /frontend/);
+    for (const plan of [select(change, { baseline: true }), select(change.replace('.chat-text', 'body')), select(change.replace('}', '  display: none;\n}')),
+      select(original + '@import "layout.css";\n'), select(change, { extra: 'pnpm-lock.yaml' })]) {
+      assert.ok(!plan.pageStyleOnly);
+      assert.equal(plan.browser, true);
+      assert.equal(plan.integration, true);
+      assert.equal(requiredJobs(plan).backend, true);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('inline Lit layouts include the extended desktop matrix', () => {
+  for (const file of ['frontend/src/app/ui/components/resource-metrics-table.ts', 'frontend/src/app/ui/views/instance-detail.ts',
+    'frontend/src/app/styles/layout.css', 'frontend/src/components/stat-card.ts']) assert.equal(layoutChanged([file]), true, file);
+  assert.equal(layoutChanged(['apps/db-ops-api/src/investigations/store.ts']), false);
 });

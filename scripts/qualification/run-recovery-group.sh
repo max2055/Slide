@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 full_api="${RECOVERY_FULL_API:-false}"
+fast="${SLIDE_CI_LATENCY_FAST:-}"
 if [[ "$#" != 1 || ( "$full_api" != true && "$full_api" != false ) ]]; then
   echo 'Usage: RECOVERY_FULL_API=true|false bash scripts/qualification/run-recovery-group.sh {startup|recovery|stability|scenarios}' >&2
   exit 64
@@ -13,7 +14,14 @@ run_step() {
     startup-readiness) pnpm --filter slide-api exec tsx ../../tests/qualification/startup-readiness.test.ts startup ;;
     database-recovery) pnpm --filter slide-api exec tsx ../../tests/qualification/startup-readiness.test.ts database-recovery ;;
     compose) pnpm --filter slide-api exec tsx ../../tests/qualification/startup-readiness.test.ts compose ;;
-    bootstrap-upgrade|failover|backup-restore|stability) bash scripts/qualification/run-environment.sh "$1" ;;
+    bootstrap-upgrade|failover|backup-restore) bash scripts/qualification/run-environment.sh "$1" ;;
+    stability)
+      if [[ "$full_api" == true && "$fast" == 1 && "${CI_SCOPE_REUSE_API_QUALIFICATION:-}" == 1 && "${CI_SCOPE_BASELINE:-}" != 1 ]]; then
+        bash scripts/qualification/run-environment.sh stability --reuse-api-bounded-queue
+      else
+        bash scripts/qualification/run-environment.sh stability
+      fi
+      ;;
     auth-boundary) RECOVERY_SERIAL_MIGRATIONS=true bash scripts/qualification/run-auth-boundary.sh ;;
     *) bash "scripts/qualification/run-$1.sh" ;;
   esac
@@ -65,10 +73,18 @@ case "$1" in
     ;;
   stability)
     start_lane stability
-    start_lane backup-restore metric-retention
+    if [[ "$full_api" == true && "$fast" == 1 ]]; then
+      echo '[recovery] full MySQL API candidate owns metric-retention'
+      start_lane backup-restore
+    else
+      start_lane backup-restore metric-retention
+    fi
     ;;
   scenarios)
-    if [[ "$full_api" == true ]]; then
+    if [[ "$full_api" == true && "$fast" == 1 ]]; then
+      echo '[recovery] full MySQL API candidate owns auth-boundary and investigation-bridges'
+      start_lane v23-source
+    elif [[ "$full_api" == true ]]; then
       start_lane auth-boundary
       start_lane investigation-bridges
       start_lane v23-source

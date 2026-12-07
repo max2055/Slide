@@ -12,6 +12,7 @@ import { createVerifyToken } from '../../apps/db-ops-api/src/auth-middleware.js'
 import { requirePermission } from '../../apps/db-ops-api/src/auth/require-permission.js';
 import { requireInstanceAccess } from '../../apps/db-ops-api/src/auth/require-instance-access.js';
 import { MigrationRunner } from '../../apps/db-ops-api/src/migrations/runner.js';
+import { desktopViewport, includeLayoutMatrix, scopeBaseline } from './fixtures/browser-scope.ts';
 
 // Uses an explicitly isolated MySQL target. No production bindings, provider or tool calls.
 let app: ReturnType<typeof Fastify>, vite: Awaited<ReturnType<typeof createServer>>;
@@ -138,7 +139,11 @@ test('real JWT -> live permissions -> production routes -> MySQL: empty, populat
   await info.attach('query-reselect', { contentType: 'application/json', body: JSON.stringify([slowQueryReselect, sessionReselect]) });
 });
 
-for (const kind of ['topsql', 'sessions'] as const) for (const [width, theme] of [[1280, 'dark'], [390, 'light']] as const) test(`controlled ${kind} states and keyboard ${width} ${theme}`, async ({ page }) => {
+const queryLayouts = [
+  ...(scopeBaseline ? [] : [[desktopViewport.width, 'light'] as const]),
+  ...(includeLayoutMatrix ? [[1280, 'dark'], [390, 'light']] as const : []),
+];
+for (const kind of ['topsql', 'sessions'] as const) for (const [width, theme] of queryLayouts) test(`controlled ${kind} states and keyboard ${width} ${theme}`, async ({ page }) => {
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
   let mode = 'loading', release!: () => void;
   await page.clock.install();

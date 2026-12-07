@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { collectionStatus } from '../src/app/ui/components/metric-test-fixtures.js';
+import { desktopViewport, includeLayoutMatrix } from './fixtures/browser-scope.ts';
 
 // Production Lit pages and table in a real browser; inventory, permissions and
 // metric HTTP responses are isolated fixtures, not authenticated backend E2E.
@@ -136,11 +137,39 @@ for (const list of lists) {
     await expect(count).toContainText('共 3 ');
   });
   for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
-    test(`搜索过滤、分页、刷新 ${list[3]} ${width}x${height}`, async ({ page }, info) => {
+    const fullSearch = width === desktopViewport.width || includeLayoutMatrix;
+    const scenario = fullSearch ? '搜索过滤、分页、刷新' : width === 1366 ? '资源搜索主操作可达' : '资源搜索宽屏表格布局';
+    test(`${scenario} ${list[3]} ${width}x${height}`, async ({ page }, info) => {
       await page.setViewportSize({ width, height });
       const errors: string[] = [];
       page.on('pageerror', e => errors.push(e.message));
       const f = await mount(page, list);
+      if (!fullSearch) {
+        const refresh = f.host.getByRole('button', { name: '刷新', exact: true });
+        await expect(f.input).toBeInViewport();
+        await expect(refresh).toBeInViewport();
+        if (width === 1366) {
+          const next = f.table.getByRole('button', { name: '下一页', exact: true });
+          await next.press('Enter');
+          await expect(f.rows).toHaveCount(5);
+          const icon = f.host.locator('.resource-toolbar .search-icon');
+          await icon.scrollIntoViewIfNeeded();
+          await expect(icon).toBeInViewport();
+          const box = (await icon.boundingBox())!;
+          await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+          await expect(f.input).toBeFocused();
+          await page.keyboard.type('aLpHa');
+          await expect(f.rows).toHaveCount(3);
+          await expect(f.count).toContainText('共 3 ');
+        } else {
+          await expect(f.rows.first()).toBeInViewport();
+          await expect.poll(() => f.table.locator('.desktop-resources .scroll')
+            .evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+        }
+        expect(errors).toEqual([]);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        return;
+      }
       const check = async (count: number, visible = count) => {
         await expect(f.count).toContainText(`共 ${count} `);
         await expect(f.rows).toHaveCount(visible);

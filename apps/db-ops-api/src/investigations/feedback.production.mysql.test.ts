@@ -11,7 +11,7 @@ describe.skipIf(!mysqlPort)('T11 actual server.ts production HTTP registration',
   let f: Awaited<ReturnType<typeof startFeedbackFixture>>, child: ChildProcess, url: string;
   let logs = '';
   beforeAll(async () => {
-    f = await startFeedbackFixture(mysqlPort);
+    f = await startFeedbackFixture(mysqlPort, { reuseSchema: process.env.CI_API_WORKER_STRATEGY === 'optimized' });
     // Formal D1 standby: no worker, model send, collector or external target.
     await f.rows("INSERT INTO worker_leases (lease_name,owner_id,fencing_token,expires_at) VALUES ('slide-singleton-workers','t11-test-holder',1,DATE_ADD(NOW(),INTERVAL 10 MINUTE))");
     const listener = createServer(); listener.listen(0, '127.0.0.1'); await once(listener, 'listening');

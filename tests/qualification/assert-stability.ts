@@ -115,7 +115,11 @@ try {
   }));
 
   if (!baseline) {
-    await qualifyBoundedQueue(pool);
+    if (process.argv.includes('--reuse-api-bounded-queue') && process.env.CI_SCOPE_BASELINE !== '1') {
+      console.log('Full API qualification owns the bounded queue fixture');
+    } else {
+      await qualifyBoundedQueue(pool);
+    }
     // Durable gauges distinguish ready work, scheduled retry, dead letter and expired running lease.
     const fixtureType = 'qualification.queue-gauges';
     const fixture = async (state: string, dueSeconds: number, leaseSeconds: number | null) => {
