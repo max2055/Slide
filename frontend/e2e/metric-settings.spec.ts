@@ -113,7 +113,10 @@ test('an unavailable collector stays visible without blocking the template libra
   await expect(templates.getByRole('status').filter({ hasText: 'postgresql-diagnostics@1.2.0' })).toBeVisible();
   await expect(templates.getByText('模板默认采集周期 · 待确认', { exact: true })).toBeVisible();
   await expect(templates.getByText(legacyItem.display_name, { exact: true })).toBeVisible();
-  await expect(templates.getByRole('button', { name: '编辑', exact: true })).toBeEnabled();
+  await templates.getByRole('button', { name: '编辑', exact: true }).click();
+  const period = templates.getByRole('spinbutton', { name: '采集周期（秒）', exact: true });
+  await expect(period).toHaveValue('');
+  await expect(period).toHaveAttribute('placeholder', '待确认');
   await templates.getByRole('button', { name: '‹ 返回监控模板', exact: true }).click();
   await expect(legacy.getByRole('button', { name: legacyTemplate.name, exact: true })).toBeFocused();
 });

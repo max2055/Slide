@@ -80,7 +80,7 @@ export class TemplateLibraryPage extends LitElement {
   @state() private candidate = '';
   @state() private metricSearch = '';
   @state() private adding = false;
-  @state() private period = 60;
+  @state() private period = '60';
   @state() private periodChanged = false;
   @state() private busy = false;
   @state() private error = '';
@@ -203,7 +203,9 @@ export class TemplateLibraryPage extends LitElement {
       this.section = section;
       this.triggerEditing = false; this.triggerDirty = false; this.triggerSelection = null;
       this.name = editor.template.name;
-      this.period = Number(editor.draft.aggregate.parameters.defaults.interval_ms ?? editor.default_interval_ms ?? 60000) / 1000;
+      const intervalMs = editor.draft.aggregate.parameters.defaults.interval_ms ?? editor.default_interval_ms;
+      const defaultIntervalMs = intervalMs ?? (editor.unavailable_releases?.length ? null : 60000);
+      this.period = defaultIntervalMs === null ? '' : String(Number(defaultIntervalMs) / 1000);
       this.itemNames = {}; this.dirty = false; this.periodChanged = false; this.adding = false; this.candidate = ''; this.metricSearch = '';
       await this.updateComplete;
       if (generation === this.generation) this.renderRoot.querySelector<HTMLElement>('h1')?.focus();
@@ -302,7 +304,7 @@ export class TemplateLibraryPage extends LitElement {
       const refs = [...editor.draft.aggregate.items, { item_id: result.item!.item_id, version: result.item!.version }]
         .sort((a, b) => a.item_id < b.item_id ? -1 : 1);
       if (!this.items.length && !this.dirty && editor.draft.aggregate.parameters.defaults.interval_ms === undefined) {
-        this.period = candidate.default_interval_ms / 1000;
+        this.period = String(candidate.default_interval_ms / 1000);
       }
       this.editor = { ...editor, items: [...editor.items, result.item!],
         draft: { ...editor.draft, aggregate: { ...editor.draft.aggregate, items: refs } } };
@@ -434,11 +436,12 @@ export class TemplateLibraryPage extends LitElement {
     const editor = this.editor;
     if (!editor || !editor.can_manage || !this.editing || this.busy || this.retry) return;
     if (!this.name.trim() || Object.values(this.itemNames).some(name => !name.trim())) { this.error = messages.TEMPLATE_NAME_EMPTY; return; }
-    if (this.periodChanged && (!Number.isInteger(this.period) || this.period < 1 || this.period > 86400)) { this.error = messages.TEMPLATE_INVALID_PERIOD; return; }
+    const period = Number(this.period);
+    if (this.periodChanged && (!Number.isInteger(period) || period < 1 || period > 86400)) { this.error = messages.TEMPLATE_INVALID_PERIOD; return; }
     const aggregate = structuredClone(editor.draft.aggregate);
     if (this.periodChanged) {
       aggregate.parameters.schema.interval_ms ??= { type: 'integer', min: 1000, max: 86400000 };
-      aggregate.parameters.defaults.interval_ms = this.period * 1000;
+      aggregate.parameters.defaults.interval_ms = period * 1000;
     }
     return this.mutate('save', { name: this.name.trim(), expected_revision: editor.template.revision,
       expected_draft_revision: editor.draft.revision, aggregate, publish,
@@ -614,7 +617,8 @@ export class TemplateLibraryPage extends LitElement {
         .value=${this.name} ?disabled=${blocked} @input=${(e: Event) => this.name = (e.target as HTMLInputElement).value}></app-form-field>` : nothing}
       ${this.editing ? html`<app-form-field class="period" label="模板默认采集周期（秒）">
         <input aria-label="采集周期（秒）" type="number" min="1" max="86400" step="1"
-          .value=${String(this.period)} ?disabled=${blocked} @input=${(e: Event) => { this.period = Number((e.target as HTMLInputElement).value); this.periodChanged = true; this.dirty = true; }}>
+          placeholder=${unavailable.length ? '待确认' : ''} .value=${this.period} ?disabled=${blocked}
+          @input=${(e: Event) => { this.period = (e.target as HTMLInputElement).value; this.periodChanged = true; this.dirty = true; }}>
       </app-form-field>` : html`<p class="muted">模板默认采集周期 · ${period ? duration(period) : unavailable.length ? '待确认' : '跟随采集配置'}</p>`}
       <div class="tabs" role="tablist" aria-label="模板内容">${sections.map(({id,label}, index) => html`
         <button class="tab" role="tab" id=${`template-tab-${id}`} aria-controls="template-content" aria-selected=${this.section === id}
