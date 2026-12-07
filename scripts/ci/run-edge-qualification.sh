@@ -18,6 +18,7 @@ fi
 
 results="$PWD/frontend/test-results-edge-critical"
 edge=(pnpm --filter slide-frontend exec playwright test --config playwright.edge-ci.config.ts --reporter=list,json)
+login_env=(env)
 fixture_dir="$results/investigation"
 fixture_specs=(investigation-workspace.spec.ts investigation-tls.spec.ts)
 lanes=(login investigation instance-query)
@@ -36,11 +37,14 @@ if [[ "${SLIDE_CI_SCHEMA_EFFICIENCY:-}" == 1 ]]; then
   fixture_dir="$results/investigation/workspace"
   fixture_specs=(investigation-workspace.spec.ts)
   lanes+=(tls)
+  # Self-hosted Vite fixtures scan upward from 5173. Keep the managed
+  # server's strict listen port out of that range.
+  login_env+=("QUALIFICATION_FRONTEND_PORT=${QUALIFICATION_FRONTEND_PORT:-15175}")
 fi
 
 QUALIFICATION_CANCELLATION_E2E=0 QUALIFICATION_VITE_CACHE_DIR="$RUNNER_TEMP/edge-login-vite" \
   PLAYWRIGHT_JSON_OUTPUT_FILE="$results/login/results.json" \
-  "${edge[@]}" release-critical-paths.spec.ts --output="$results/login" &
+  "${login_env[@]}" "${edge[@]}" release-critical-paths.spec.ts --output="$results/login" &
 pids=("$!")
 
 PLAYWRIGHT_MANAGED_ENV=0 T06_TEST_MYSQL_PORT="${CI_EDGE_FIXTURE_MYSQL_PORT:?}" \

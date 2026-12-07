@@ -49,9 +49,9 @@ case "$*" in
     printf 'bootstrap fresh port=%s tmp=%s\\n' "$BOOTSTRAP_TEST_MYSQL_PORT" "$TMPDIR" >> "$CI_TRACE"
     exit "\${CI_STUB_FRESH_BOOTSTRAP_EXIT:-0}" ;;
   *"playwright.edge-ci.config.ts"*|*"playwright.instance-query.config.ts"*)
-    printf 'Edge fixture managed=%s db=%s t06=%s query=%s json=%s %s\\n' \
+    printf 'Edge fixture managed=%s db=%s t06=%s query=%s json=%s frontend=%s %s\\n' \
       "$PLAYWRIGHT_MANAGED_ENV" "$DB_PORT" "$T06_TEST_MYSQL_PORT" "$MAX163_TEST_MYSQL_PORT" \
-      "$PLAYWRIGHT_JSON_OUTPUT_FILE" "$*" >> "$CI_TRACE"
+      "$PLAYWRIGHT_JSON_OUTPUT_FILE" "$QUALIFICATION_FRONTEND_PORT" "$*" >> "$CI_TRACE"
     if [ -n "$CI_STUB_BROWSER_FAIL" ]; then
       case "$*" in *"$CI_STUB_BROWSER_FAIL"*) exit 23 ;; esac
     fi ;;
@@ -131,20 +131,27 @@ test('Edge process split keeps browsers, test files, database targets and report
   const env = {
     RUNNER_TEMP: directory, DB_PORT: '3306', PLAYWRIGHT_MANAGED_ENV: '1',
     CI_EDGE_FIXTURE_MYSQL_PORT: '23306', MAX163_TEST_MYSQL_PORT: '13306', SLIDE_CI_LATENCY_FAST: '1',
+    QUALIFICATION_FRONTEND_PORT: '',
   };
   const baseline = run(script, [], { ...env, SLIDE_CI_SCHEMA_EFFICIENCY: '' });
   assert.equal(baseline.status, 0, baseline.stderr);
   assert.match(baseline.trace, /Edge fixture managed=0 db=3306 t06=23306 query=13306 json=\S+\/investigation\/results\.json .*investigation-workspace\.spec\.ts investigation-tls\.spec\.ts/);
   assert.equal([...baseline.trace.matchAll(/^Edge fixture /gm)].length, 3);
+  assert.match(baseline.trace, /\/login\/results\.json frontend= .*release-critical-paths\.spec\.ts/);
 
   const optimized = run(script, [], { ...env, SLIDE_CI_SCHEMA_EFFICIENCY: '1', CI_STUB_BROWSER_FAIL: 'investigation-tls.spec.ts' });
   assert.equal(optimized.status, 1, optimized.stderr);
   assert.match(optimized.stdout, /Edge qualification tls exit=23/);
-  assert.match(optimized.trace, /Edge fixture managed=1 db=3306 .* json=\S+\/login\/results\.json .*release-critical-paths\.spec\.ts/);
+  assert.match(optimized.trace, /Edge fixture managed=1 db=3306 .* json=\S+\/login\/results\.json frontend=15175 .*release-critical-paths\.spec\.ts/);
+  assert.equal([...optimized.trace.matchAll(/frontend=15175 /g)].length, 1);
   assert.match(optimized.trace, /Edge fixture managed=0 db=3306 t06=23306 query=13306 json=\S+\/workspace\/results\.json .*investigation-workspace\.spec\.ts/);
   assert.match(optimized.trace, /Edge fixture managed=0 db=3306 t06=33306 query=13306 json=\S+\/tls\/results\.json .*investigation-tls\.spec\.ts/);
   assert.match(optimized.trace, /Edge fixture managed=1 db=3306 .*query=13306 json=\S+\/instance-query\/results\.json .*playwright\.instance-query\.config\.ts/);
   assert.equal([...optimized.trace.matchAll(/^Edge fixture /gm)].length, 4);
+
+  const custom = run(script, [], { ...env, SLIDE_CI_SCHEMA_EFFICIENCY: '1', QUALIFICATION_FRONTEND_PORT: '15176' });
+  assert.equal(custom.status, 0, custom.stderr);
+  assert.match(custom.trace, /\/login\/results\.json frontend=15176 .*release-critical-paths\.spec\.ts/);
 
   const shared = run(script, [], { ...env, SLIDE_CI_SCHEMA_EFFICIENCY: '1', CI_EDGE_TLS_MYSQL_PORT: '23306' });
   assert.equal(shared.status, 2);
