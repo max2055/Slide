@@ -39,6 +39,7 @@ tmp/
 **/playwright-report/
 /.multica/
 /apps/db-ops-api/.qualification/
+/frontend/.qualification/
 /.planning/phases/
 
 /.max236-workflow/
