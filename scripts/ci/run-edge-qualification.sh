@@ -42,18 +42,23 @@ if [[ "${SLIDE_CI_SCHEMA_EFFICIENCY:-}" == 1 ]]; then
   login_env+=("QUALIFICATION_FRONTEND_PORT=${QUALIFICATION_FRONTEND_PORT:-15175}")
 fi
 
+# Concurrent Playwright loaders can read each other's partially written transforms
+# when they share the default per-user cache.
 QUALIFICATION_CANCELLATION_E2E=0 QUALIFICATION_VITE_CACHE_DIR="$RUNNER_TEMP/edge-login-vite" \
+  PWTEST_CACHE_DIR="$RUNNER_TEMP/edge-login-playwright" \
   PLAYWRIGHT_JSON_OUTPUT_FILE="$results/login/results.json" \
   "${login_env[@]}" "${edge[@]}" release-critical-paths.spec.ts --output="$results/login" &
 pids=("$!")
 
 PLAYWRIGHT_MANAGED_ENV=0 T06_TEST_MYSQL_PORT="${CI_EDGE_FIXTURE_MYSQL_PORT:?}" \
   QUALIFICATION_VITE_CACHE_DIR="$RUNNER_TEMP/edge-fixture-vite" \
+  PWTEST_CACHE_DIR="$RUNNER_TEMP/edge-fixture-playwright" \
   PLAYWRIGHT_JSON_OUTPUT_FILE="$fixture_dir/results.json" \
   "${edge[@]}" "${fixture_specs[@]}" --output="$fixture_dir" &
 pids+=("$!")
 
 QUALIFICATION_VITE_CACHE_DIR="$RUNNER_TEMP/instance-query-vite" \
+  PWTEST_CACHE_DIR="$RUNNER_TEMP/instance-query-playwright" \
   PLAYWRIGHT_JSON_OUTPUT_FILE="$results/instance-query/results.json" \
   pnpm --filter slide-frontend exec playwright test --config playwright.instance-query.config.ts --reporter=list,json &
 pids+=("$!")
@@ -64,6 +69,7 @@ if [[ "${SLIDE_CI_SCHEMA_EFFICIENCY:-}" == 1 ]]; then
   tls_dir="$results/investigation/tls"
   PLAYWRIGHT_MANAGED_ENV=0 T06_TEST_MYSQL_PORT="$tls_port" \
     QUALIFICATION_VITE_CACHE_DIR="$RUNNER_TEMP/edge-tls-vite" \
+    PWTEST_CACHE_DIR="$RUNNER_TEMP/edge-tls-playwright" \
     PLAYWRIGHT_JSON_OUTPUT_FILE="$tls_dir/results.json" \
     "${edge[@]}" investigation-tls.spec.ts --output="$tls_dir" &
   pids+=("$!")

@@ -49,9 +49,9 @@ case "$*" in
     printf 'bootstrap fresh port=%s tmp=%s\\n' "$BOOTSTRAP_TEST_MYSQL_PORT" "$TMPDIR" >> "$CI_TRACE"
     exit "\${CI_STUB_FRESH_BOOTSTRAP_EXIT:-0}" ;;
   *"playwright.edge-ci.config.ts"*|*"playwright.instance-query.config.ts"*)
-    printf 'Edge fixture managed=%s db=%s t06=%s query=%s json=%s frontend=%s %s\\n' \
+    printf 'Edge fixture managed=%s db=%s t06=%s query=%s json=%s frontend=%s cache=%s %s\\n' \
       "$PLAYWRIGHT_MANAGED_ENV" "$DB_PORT" "$T06_TEST_MYSQL_PORT" "$MAX163_TEST_MYSQL_PORT" \
-      "$PLAYWRIGHT_JSON_OUTPUT_FILE" "$QUALIFICATION_FRONTEND_PORT" "$*" >> "$CI_TRACE"
+      "$PLAYWRIGHT_JSON_OUTPUT_FILE" "$QUALIFICATION_FRONTEND_PORT" "$PWTEST_CACHE_DIR" "$*" >> "$CI_TRACE"
     if [ -n "$CI_STUB_BROWSER_FAIL" ]; then
       case "$*" in *"$CI_STUB_BROWSER_FAIL"*) exit 23 ;; esac
     fi ;;
@@ -126,17 +126,21 @@ test('Edge preparation limits independent temporary MySQL storage to schema effi
   assert.equal([...cleanup.trace.matchAll(/^docker rm --force --volumes [0-9]{64}$/gm)].length, 4);
 }));
 
-test('Edge process split keeps browsers, test files, database targets and reports isolated', () => harness((run, directory) => {
+test('Edge process split keeps browsers, test files, database targets, caches and reports isolated', () => harness((run, directory) => {
   const script = 'scripts/ci/run-edge-qualification.sh';
   const env = {
     RUNNER_TEMP: directory, DB_PORT: '3306', PLAYWRIGHT_MANAGED_ENV: '1',
     CI_EDGE_FIXTURE_MYSQL_PORT: '23306', MAX163_TEST_MYSQL_PORT: '13306', SLIDE_CI_LATENCY_FAST: '1',
     QUALIFICATION_FRONTEND_PORT: '',
   };
+  const cacheDirectories = trace => [...trace.matchAll(/^Edge fixture .* cache=(.*?) --filter /gm)]
+    .map(([, cache]) => cache).sort();
+  const baselineCaches = ['edge-fixture', 'edge-login', 'instance-query'].map(lane => resolve(directory, `${lane}-playwright`));
   const baseline = run(script, [], { ...env, SLIDE_CI_SCHEMA_EFFICIENCY: '' });
   assert.equal(baseline.status, 0, baseline.stderr);
   assert.match(baseline.trace, /Edge fixture managed=0 db=3306 t06=23306 query=13306 json=\S+\/investigation\/results\.json .*investigation-workspace\.spec\.ts investigation-tls\.spec\.ts/);
   assert.equal([...baseline.trace.matchAll(/^Edge fixture /gm)].length, 3);
+  assert.deepEqual(cacheDirectories(baseline.trace), baselineCaches);
   assert.match(baseline.trace, /\/login\/results\.json frontend= .*release-critical-paths\.spec\.ts/);
 
   const optimized = run(script, [], { ...env, SLIDE_CI_SCHEMA_EFFICIENCY: '1', CI_STUB_BROWSER_FAIL: 'investigation-tls.spec.ts' });
@@ -148,6 +152,7 @@ test('Edge process split keeps browsers, test files, database targets and report
   assert.match(optimized.trace, /Edge fixture managed=0 db=3306 t06=33306 query=13306 json=\S+\/tls\/results\.json .*investigation-tls\.spec\.ts/);
   assert.match(optimized.trace, /Edge fixture managed=1 db=3306 .*query=13306 json=\S+\/instance-query\/results\.json .*playwright\.instance-query\.config\.ts/);
   assert.equal([...optimized.trace.matchAll(/^Edge fixture /gm)].length, 4);
+  assert.deepEqual(cacheDirectories(optimized.trace), [...baselineCaches, resolve(directory, 'edge-tls-playwright')].sort());
 
   const custom = run(script, [], { ...env, SLIDE_CI_SCHEMA_EFFICIENCY: '1', QUALIFICATION_FRONTEND_PORT: '15176' });
   assert.equal(custom.status, 0, custom.stderr);
