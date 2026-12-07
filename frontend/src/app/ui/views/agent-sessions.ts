@@ -1,8 +1,7 @@
 import { html, css, nothing } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
-import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import { showToast } from '../components/app-toast-container.js';
-import { AgentListPage, AgentListError, agentListStyles, agentListRequest, listError } from './agent-tools.js';
+import { AgentListPage, AgentListError, agentListRequest, listError } from './agent-tools.js';
 
 interface Session {
   key: string; kind: string; label: string; updatedAt: number | null;
@@ -40,7 +39,7 @@ export class AgentSessionsPage extends AgentListPage<Session> {
   @state() private nextBefore: number | null = null;
   @state() private deleting: string | null = null;
   private messageGeneration = 0;
-  static styles = [sharedBtnStyles, agentListStyles, css`
+  static styles = [...AgentListPage.styles, css`
     .message { padding:var(--space-md) 0; border-top:1px solid var(--border); }
     .message-header { display:flex; flex-wrap:wrap; justify-content:space-between; gap:var(--space-sm); }
     .message-content { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.65; }

@@ -81,6 +81,46 @@ test('template creation and copy share footer order, validation and focus recove
   expect(writes).toBe(0);
 });
 
+test('an unavailable collector stays visible without blocking the template library', async ({ page }) => {
+  await setup(page);
+  const legacyTemplate = { ...template, template_id: 'tpl-postgresql', name: 'PostgreSQL 16 by ODBC', current_published_version: 8 };
+  const legacyItem = { ...item, display_name: '数据库运行时长' };
+  const legacyAggregate = { ...aggregate, parameters: { defaults: {}, schema: {} }, discovery_rules: [] };
+  const legacyVersion = { ...current, template_id: legacyTemplate.template_id, version: 8,
+    aggregate: legacyAggregate, items: [legacyItem] };
+  const unavailable = [{ id: 'postgresql-diagnostics', version: '1.2.0' }];
+  await page.route('**/api/metrics/templates/library', route => route.fulfill({ json: { can_manage: true, templates: [
+    { template: legacyTemplate, builtin: false, resource_types: ['instance'], item_count: 1, trigger_count: 0, discovery_count: 0,
+      unavailable_releases: unavailable },
+    { template, builtin: false, resource_types: ['server'], item_count: 1, trigger_count: 0, discovery_count: 1 },
+  ] } }));
+  await page.route('**/api/metrics/templates/tpl-postgresql/editor', route => route.fulfill({ json: {
+    template: legacyTemplate, current: legacyVersion, can_manage: true, builtin: false,
+    items: [legacyItem], versions: [legacyVersion], draft: { revision: 8, aggregate: legacyAggregate },
+    default_interval_ms: null, unavailable_releases: unavailable,
+    retention: { mode: 'off', history_ms: 2592000000, trends_ms: 31536000000, by_value_type: [] },
+  } }));
+  await page.goto('/settings/monitoring/metrics');
+  const templates = page.locator('template-library');
+  const legacy = templates.getByRole('row').filter({ hasText: legacyTemplate.name });
+  await expect(legacy.getByText('采集包不可用', { exact: true })).toBeVisible();
+  await expect(legacy.getByText('postgresql-diagnostics@1.2.0', { exact: true })).toBeVisible();
+  const healthy = templates.getByRole('row').filter({ hasText: template.name });
+  await expect(healthy.getByText('已就绪', { exact: true })).toBeVisible();
+
+  await legacy.getByRole('button', { name: legacyTemplate.name, exact: true }).click();
+  await expect(templates.getByRole('heading', { name: legacyTemplate.name, exact: true })).toBeVisible();
+  await expect(templates.getByRole('status').filter({ hasText: 'postgresql-diagnostics@1.2.0' })).toBeVisible();
+  await expect(templates.getByText('模板默认采集周期 · 待确认', { exact: true })).toBeVisible();
+  await expect(templates.getByText(legacyItem.display_name, { exact: true })).toBeVisible();
+  await templates.getByRole('button', { name: '编辑', exact: true }).click();
+  const period = templates.getByRole('spinbutton', { name: '采集周期（秒）', exact: true });
+  await expect(period).toHaveValue('');
+  await expect(period).toHaveAttribute('placeholder', '待确认');
+  await templates.getByRole('button', { name: '‹ 返回监控模板', exact: true }).click();
+  await expect(legacy.getByRole('button', { name: legacyTemplate.name, exact: true })).toBeFocused();
+});
+
 for (const [width,height] of [[1366,768],[1440,900],[1920,1080]]) {
   test(`template list and detail at ${width} × ${height}`, async ({page}) => {
     await page.setViewportSize({width,height});
@@ -89,6 +129,7 @@ for (const [width,height] of [[1366,768],[1440,900],[1920,1080]]) {
     await expect(page).toHaveURL(/\/settings\/monitoring\/metrics$/);
     const templates = page.locator('template-library');
     await expect(templates.getByRole('heading',{name:'监控模板',exact:true})).toBeVisible();
+    await expect(page.getByRole('button',{name:'监控模板',exact:true})).toBeVisible();
     await expect(templates.getByRole('button',{name:'新建模板'})).toBeInViewport();
     await expect(page.getByRole('tab',{name:/指标目录|采集策略|变更审计/})).toHaveCount(0);
     await expect(templates.locator('template-governance')).toHaveCount(0);

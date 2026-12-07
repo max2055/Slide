@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 
 const browserErrors = new WeakMap<Page, string[]>();
@@ -85,11 +85,21 @@ async function controlled(page: Page, scenario = 'normal', theme = 'light', kind
     return route.fulfill({ json: path === '/api/auth/permissions' ? ['*'] : path === '/api/user/preferences' ? { preferences: { locale: 'zh-CN', themeMode: theme } } : {} });
   });
 }
+async function expectSharedSelectArrow(view: Locator) {
+  for (const name of ['清单筛选', '排序', '每页条数']) {
+    const select = view.getByRole('combobox', { name, exact: true });
+    await expect(select).toHaveCSS('appearance', 'none');
+    await expect(select).toHaveCSS('padding-right', '36px');
+    await expect(select).toHaveCSS('background-position', /\b12px\b/);
+    await expect(select).toHaveCSS('background-image', /url\(/);
+  }
+}
 for (const width of [1440, 768, 390]) for (const theme of ['light', 'dark']) test(`tools controlled long ${width} ${theme}`, async ({ page }) => {
   page.on('pageerror', error => console.error('MAX176 browser:', error.message));
   await controlled(page, 'normal', theme); await page.setViewportSize({ width, height: 1000 });
   await page.goto('/settings/ai/capabilities?view=tools'); const view = page.locator('agent-tools-page');
   await expect(view.locator('tbody tr')).toHaveCount(6); await expect(view).toContainText('边界未知');
+  if (width === 1440 && theme === 'light') await expectSharedSelectArrow(view);
   await expect(view).toContainText('读写声明不一致'); await expect(view).toContainText('必须审批');
   expect(await view.locator('tbody tr').first().evaluate(el => el.getBoundingClientRect().height)).toBeLessThan(160);
   await capture(page, `tools-${width}-${theme}-long-controlled`);
@@ -164,6 +174,7 @@ for (const kind of ['sessions', 'skills'] as const) for (const width of [1440, 7
     await controlled(page, 'normal', theme, kind); await page.setViewportSize({ width, height: 1000 });
     await page.goto(urls[kind]); const view = page.locator(`agent-${kind}-page`);
     await expect(view.locator('tbody tr')).toHaveCount(6);
+    if (width === 1440 && theme === 'light') await expectSharedSelectArrow(view);
     expect(await view.locator('tbody tr').first().evaluate(el => el.getBoundingClientRect().height)).toBeLessThan(150);
     await capture(page, `${kind}-${width}-${theme}-long-controlled`);
     await view.getByRole('button', { name: '下一页', exact: true }).click();

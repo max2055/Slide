@@ -42784,6 +42784,27 @@
             ],
             "type": "object"
           },
+          "unavailable_releases": {
+            "description": "Saved package identities whose exact pinned release cannot be verified in the installed registry.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "version": {
+                  "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "version"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "versions": {
             "items": {
               "additionalProperties": false,
@@ -46727,6 +46748,27 @@
                 },
                 "trigger_count": {
                   "type": "number"
+                },
+                "unavailable_releases": {
+                  "description": "Saved package identities whose exact pinned release cannot be verified in the installed registry.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "version": {
+                        "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "version"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
                 }
               },
               "required": [

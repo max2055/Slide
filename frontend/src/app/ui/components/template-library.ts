@@ -25,6 +25,7 @@ const messages: Record<string, string> = {
   TEMPLATE_DRAFT_CONFLICT: '草稿刚被其他人修改，请返回列表后重新打开',
   TEMPLATE_FORBIDDEN: '没有编辑权限',
   TEMPLATE_EMPTY: '请先添加一个监控项',
+  TEMPLATE_PIN_NOT_FOUND: '模板引用的采集包不可用。请恢复该采集包，或替换受影响的监控项后再发布。',
 };
 type Section = 'items' | 'triggers' | 'discovery';
 type Item = TemplateEditor['items'][number];
@@ -79,7 +80,7 @@ export class TemplateLibraryPage extends LitElement {
   @state() private candidate = '';
   @state() private metricSearch = '';
   @state() private adding = false;
-  @state() private period = 60;
+  @state() private period = '60';
   @state() private periodChanged = false;
   @state() private busy = false;
   @state() private error = '';
@@ -202,7 +203,9 @@ export class TemplateLibraryPage extends LitElement {
       this.section = section;
       this.triggerEditing = false; this.triggerDirty = false; this.triggerSelection = null;
       this.name = editor.template.name;
-      this.period = Number(editor.draft.aggregate.parameters.defaults.interval_ms ?? editor.default_interval_ms ?? 60000) / 1000;
+      const intervalMs = editor.draft.aggregate.parameters.defaults.interval_ms ?? editor.default_interval_ms;
+      const defaultIntervalMs = intervalMs ?? (editor.unavailable_releases?.length ? null : 60000);
+      this.period = defaultIntervalMs === null ? '' : String(Number(defaultIntervalMs) / 1000);
       this.itemNames = {}; this.dirty = false; this.periodChanged = false; this.adding = false; this.candidate = ''; this.metricSearch = '';
       await this.updateComplete;
       if (generation === this.generation) this.renderRoot.querySelector<HTMLElement>('h1')?.focus();
@@ -301,7 +304,7 @@ export class TemplateLibraryPage extends LitElement {
       const refs = [...editor.draft.aggregate.items, { item_id: result.item!.item_id, version: result.item!.version }]
         .sort((a, b) => a.item_id < b.item_id ? -1 : 1);
       if (!this.items.length && !this.dirty && editor.draft.aggregate.parameters.defaults.interval_ms === undefined) {
-        this.period = candidate.default_interval_ms / 1000;
+        this.period = String(candidate.default_interval_ms / 1000);
       }
       this.editor = { ...editor, items: [...editor.items, result.item!],
         draft: { ...editor.draft, aggregate: { ...editor.draft.aggregate, items: refs } } };
@@ -433,11 +436,12 @@ export class TemplateLibraryPage extends LitElement {
     const editor = this.editor;
     if (!editor || !editor.can_manage || !this.editing || this.busy || this.retry) return;
     if (!this.name.trim() || Object.values(this.itemNames).some(name => !name.trim())) { this.error = messages.TEMPLATE_NAME_EMPTY; return; }
-    if (this.periodChanged && (!Number.isInteger(this.period) || this.period < 1 || this.period > 86400)) { this.error = messages.TEMPLATE_INVALID_PERIOD; return; }
+    const period = Number(this.period);
+    if (this.periodChanged && (!Number.isInteger(period) || period < 1 || period > 86400)) { this.error = messages.TEMPLATE_INVALID_PERIOD; return; }
     const aggregate = structuredClone(editor.draft.aggregate);
     if (this.periodChanged) {
       aggregate.parameters.schema.interval_ms ??= { type: 'integer', min: 1000, max: 86400000 };
-      aggregate.parameters.defaults.interval_ms = this.period * 1000;
+      aggregate.parameters.defaults.interval_ms = period * 1000;
     }
     return this.mutate('save', { name: this.name.trim(), expected_revision: editor.template.revision,
       expected_draft_revision: editor.draft.revision, aggregate, publish,
@@ -571,16 +575,19 @@ export class TemplateLibraryPage extends LitElement {
         emptyMessage=${library?.templates.length ? '没有匹配的模板' : '还没有监控模板'}
         .rows=${rows.map(row => {
           const id = row.template.template_id;
+          const unavailable = row.unavailable_releases ?? [];
           const open = (section: Section) => { this.openerId = id; void this.open(id, false, section); };
           const count = (value: number, section: Section) => value ? html`<button class="btn-ghost btn-sm"
             aria-label=${`${row.template.name} ${sections.find(entry => entry.id === section)!.label}`}
             ?disabled=${this.busy || !!this.retry} @click=${() => open(section)}>${value}</button>` : '0';
           return { name: html`<button class="btn-ghost template-name" data-template-id=${id}
               ?disabled=${this.busy || !!this.retry} @click=${() => open('items')}>${row.template.name}</button>`,
-            type: row.resource_types.map(type => resourceLabels[type]).join(' / ') || '待配置',
+            type: row.resource_types.map(type => resourceLabels[type]).join(' / ') || (unavailable.length ? '待确认' : '待配置'),
             items: count(row.item_count, 'items'), triggers: count(row.trigger_count, 'triggers'),
             discovery: count(row.discovery_count, 'discovery'),
-            state: publicationLabel(row.template.current_published_version, row.item_count) };
+            state: unavailable.length ? html`<span class="error">采集包不可用</span>
+              <small>${unavailable.map(({ id, version }) => `${id}@${version}`).join('、')}</small>`
+              : publicationLabel(row.template.current_published_version, row.item_count) };
         })}></app-data-table>
         ${library ? html`<div class="table-foot">${rows.length === library.templates.length
           ? `共 ${rows.length} 个模板` : `显示 ${rows.length} / ${library.templates.length} 个模板`}</div>` : nothing}</div>` : nothing}`;
@@ -589,24 +596,30 @@ export class TemplateLibraryPage extends LitElement {
   private renderDetail() {
     const editor = this.editor!;
     const aggregate = this.aggregate!;
+    const unavailable = editor.unavailable_releases ?? [];
     const period = Number(aggregate.parameters.defaults.interval_ms ?? editor.default_interval_ms ?? 0);
     const counts = [this.items.length, aggregate.triggers.length, aggregate.discovery_rules?.length ?? 0];
     const blocked = this.busy || !!this.retry || !editor.can_manage;
     return html`<button class="btn-ghost trail" ?disabled=${this.busy || !!this.retry} @click=${this.leave}>‹ 返回监控模板</button>
       <header class="page-head"><div><h1 tabindex="-1">${editor.template.name}</h1>
-        <div class="title-meta"><span class="muted">${this.editing ? '编辑模板' : publicationLabel(editor.current?.version, this.items.length)}</span></div></div>
+        <div class="title-meta"><span class="muted">${this.editing ? '编辑模板' : unavailable.length ? '采集包不可用'
+          : publicationLabel(editor.current?.version, this.items.length)}</span></div></div>
         ${!this.editing && !this.triggerEditing && editor.can_manage ? html`<div class="actions">
           <button class="btn" ?disabled=${blocked} @click=${() => this.openNaming('copy')}>克隆</button>
           <button class="btn-primary" ?disabled=${blocked}
             @click=${() => this.open(editor.template.template_id, true, this.section)}>编辑</button></div>` : nothing}
       </header>
       ${!this.naming ? this.renderFeedback() : nothing}
+      ${unavailable.length ? html`<p role="status" class="error">
+        ${unavailable.map(({ id, version }) => `${id}@${version}`).join('、')} 不可用。
+        发布前，请恢复原采集包或替换受影响的监控项。</p>` : nothing}
       ${this.editing ? html`<app-form-field class="name-field" label="模板名称"><input aria-label="模板名称" maxlength="128"
         .value=${this.name} ?disabled=${blocked} @input=${(e: Event) => this.name = (e.target as HTMLInputElement).value}></app-form-field>` : nothing}
       ${this.editing ? html`<app-form-field class="period" label="模板默认采集周期（秒）">
         <input aria-label="采集周期（秒）" type="number" min="1" max="86400" step="1"
-          .value=${String(this.period)} ?disabled=${blocked} @input=${(e: Event) => { this.period = Number((e.target as HTMLInputElement).value); this.periodChanged = true; this.dirty = true; }}>
-      </app-form-field>` : html`<p class="muted">模板默认采集周期 · ${period ? duration(period) : '跟随采集配置'}</p>`}
+          placeholder=${unavailable.length ? '待确认' : ''} .value=${this.period} ?disabled=${blocked}
+          @input=${(e: Event) => { this.period = (e.target as HTMLInputElement).value; this.periodChanged = true; this.dirty = true; }}>
+      </app-form-field>` : html`<p class="muted">模板默认采集周期 · ${period ? duration(period) : unavailable.length ? '待确认' : '跟随采集配置'}</p>`}
       <div class="tabs" role="tablist" aria-label="模板内容">${sections.map(({id,label}, index) => html`
         <button class="tab" role="tab" id=${`template-tab-${id}`} aria-controls="template-content" aria-selected=${this.section === id}
           tabindex=${this.section === id ? 0 : -1} @click=${() => this.enterSection(id)} @keydown=${(event: KeyboardEvent) => this.selectSection(event, index)}>${label} ${counts[index]}</button>`)}</div>

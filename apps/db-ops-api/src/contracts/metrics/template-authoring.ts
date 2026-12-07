@@ -28,15 +28,19 @@ export const TemplateCapabilitySchema = z.object({
   dimensions: z.array(z.object({ name: z.string(), meaning: z.string(), required: z.boolean() })),
   permissions: z.array(z.string()), discovery: z.string(),
 });
+const unavailableReleases = z.array(z.object({ id: z.string(), version: VersionSchema })).optional()
+  .describe('Saved package identities whose exact pinned release cannot be verified in the installed registry.');
 export const TemplateAuthoringSchemas = {
   TemplateLibrary: z.object({ can_manage: z.boolean(), templates: z.array(z.object({
     template: TemplateRecordSchema, builtin: z.boolean(), resource_types: z.array(ResourceTypeSchema),
     item_count: z.number(), trigger_count: z.number(), discovery_count: z.number(),
+    unavailable_releases: unavailableReleases,
   })) }),
   TemplateCapabilities: z.object({ candidates: z.array(TemplateCapabilitySchema),
     unavailable: z.array(z.object({ id: z.string(), semantic_version: VersionSchema, code: z.string(), reason: z.string() })) }),
   TemplateEditor: TemplateDetailResponseSchema.extend({
     default_interval_ms: z.number().nullable(),
+    unavailable_releases: unavailableReleases,
     retention: z.object({ mode: z.enum(['off', 'preview', 'apply']), history_ms: z.number(), trends_ms: z.number(),
       by_value_type: z.array(z.object({ type: z.string(), history_ms: z.number(), trends_ms: z.number() })) }), versions: z.array(TemplateVersionSchema), draft: TemplateDraftSchema, builtin: z.boolean(), can_manage: z.boolean() }),
   TemplateAuthoringResult: z.object({ template: TemplateRecordSchema.optional(), draft: TemplateDraftSchema.optional(),

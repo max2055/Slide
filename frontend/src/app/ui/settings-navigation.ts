@@ -56,7 +56,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     id: "monitoring",
     label: "监控与分析",
     items: [
-      { id: "metrics", label: "指标与采集", path: "/settings/monitoring/metrics", icon: "puzzle", requiredPermission: "metric:view" },
+      { id: "metrics", label: "监控模板", path: "/settings/monitoring/metrics", icon: "puzzle", requiredPermission: "metric:view" },
       {
         id: "analysis",
         label: "分析策略",

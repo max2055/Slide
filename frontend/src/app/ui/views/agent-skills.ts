@@ -1,9 +1,8 @@
 import { html, nothing } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
-import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import { showToast } from '../components/app-toast-container.js';
 import { readCachedPermissions } from '../permissions.js';
-import { AgentListPage, AgentListError, agentListStyles, agentListRequest, listError } from './agent-tools.js';
+import { AgentListPage, AgentListError, agentListRequest, listError } from './agent-tools.js';
 
 interface Skill {
   name: string; description: string; filePath: string; enabled: boolean;
@@ -18,7 +17,6 @@ export class AgentSkillsPage extends AgentListPage<Skill> {
   @state() private selected: Skill | null = null;
   @state() private pending: string | null = null;
   @state() private toggleError = '';
-  static styles = [sharedBtnStyles, agentListStyles];
   protected clearDetails() { this.selected = null; this.pending = null; this.toggleError = ''; }
   private canManage() {
     const permissions = readCachedPermissions();
