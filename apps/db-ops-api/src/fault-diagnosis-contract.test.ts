@@ -137,6 +137,7 @@ describe('fault diagnosis prompt contract', () => {
   const surfaces = [
     ['v1', readFileSync(resolve(sourceRoot, 'prompts/versions/fault-diagnosis-v1.md'), 'utf8')],
     ['v2', readFileSync(resolve(sourceRoot, 'prompts/versions/fault-diagnosis-v2.md'), 'utf8')],
+    ['v3', readFileSync(resolve(sourceRoot, 'prompts/versions/fault-diagnosis-v3.md'), 'utf8')],
     ['fallback', fallback],
     ['skill', readFileSync(resolve(sourceRoot, 'skills/generated/fault-diagnosis/SKILL.md'), 'utf8')],
   ] as const;
