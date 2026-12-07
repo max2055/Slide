@@ -40,6 +40,7 @@ export class DashboardPage extends LitElement {
   @state() private retainedSnapshotAt: string | null = null;
   @state() private permissions = new Set<string>();
   @state() private selectedMetric = '';
+  @state() private rankingEngine = '';
   @state() private selectedInstanceId: number | null = null;
   @state() private selectedHours = 168;
   @state() private customDates = false;
@@ -168,7 +169,7 @@ export class DashboardPage extends LitElement {
   private _visibleResourceItems() { return scopedItems(this.resourceOverview, this.resourceScope, this.search, this.engine); }
   private switchScope(scope: Scope) {
     this.backupVersion++; this.backupLoading = false; this.backup = null; this.backupMessage = '';
-    this.resourceScope = scope; this.search = ''; this.engine = ''; this.detailFilter = ''; this.detailType = ''; this.selectedRisk = ''; this.selectedMetric = ''; this.page = 1;
+    this.resourceScope = scope; this.search = ''; this.engine = ''; this.detailFilter = ''; this.detailType = ''; this.selectedRisk = ''; this.selectedMetric = ''; this.rankingEngine = ''; this.page = 1;
     this.normalizeSelection(); this.saveUrl(); void this.loadTrend();
   }
   private changeScopeFilter(event: Event, kind: 'search' | 'engine') {
@@ -415,18 +416,60 @@ export class DashboardPage extends LitElement {
     if (this.resourceScope === 'all') return nothing;
     const metrics = metricConfig[this.resourceScope];
     const id = metrics.includes(this.selectedMetric) ? this.selectedMetric : metrics[0];
-    const groups = this.resourceScope === 'instance' ? [...new Set(items.map(item => String(item.attributes?.dbType ?? 'unknown')))] : [this.resourceScope];
-    return html`<app-card><h2 slot="header">${o('metrics')}</h2><div class="filters"><app-form-field label=${o('metric')}><select aria-label=${o('metric')} .value=${id} @change=${(event: Event) => { this.selectedMetric = (event.target as HTMLSelectElement).value; }}>${metrics.map(metric => html`<option value=${metric} .selected=${live(metric === id)}>${o(metric)}</option>`)}</select></app-form-field></div>
-      <p class="metadata">${o('latestOnly')} · ${o('comparable')}</p>${groups.map(group => {
-        const subset = this.resourceScope === 'instance' ? items.filter(item => String(item.attributes?.dbType ?? 'unknown') === group) : items;
-        const valid = subset.filter(item => usableMetric(latestMetric(item, id))).sort((a, b) => latestMetric(b, id)!.value! - latestMetric(a, id)!.value! || resourceKey(a.resource).localeCompare(resourceKey(b.resource)));
-        const unsupported = subset.filter(item => latestMetric(item, id)?.reason?.includes('unsupported')).length;
-        const max = /usage|percent/.test(id) ? 100 : Math.max(1, ...valid.map(item => latestMetric(item, id)!.value!));
-        const aggregate = valid.reduce((sum, item) => sum + latestMetric(item, id)!.value!, 0);
-        return html`<p><strong>${this.resourceScope === 'instance' ? group : o(this.resourceScope)}</strong> · ${o('effective')} ${valid.length} · ${o('unsupported')} ${unsupported} ${valid.length ? html`· ${o(['connections', 'qps'].includes(id) ? 'sum' : 'mean')} ${(aggregate / (['connections', 'qps'].includes(id) ? 1 : valid.length)).toFixed(1)}${this.unit(id)}` : nothing}</p>
-          ${valid.slice(0, 5).map(item => html`<div class="metric-row"><a href=${this.detailHref(item.resource)} @click=${() => this.savePosition()}>${this.label(item)}<br><small>${this.time(latestMetric(item, id)!.observedAt)}</small></a><meter min="0" max=${max} value=${latestMetric(item, id)!.value!} aria-label=${`${this.label(item)} ${o(id)}`}></meter><strong>${this.metricText(item, id)}</strong></div>`)}
-          ${!valid.length ? html`<app-empty-state title=${o('noMetric')}></app-empty-state>` : nothing}`;
-      })}${this.resourceScope === 'network_device' ? html`<p class="metadata">${o('backup')}</p>` : nothing}</app-card>`;
+    const databaseRanking = this.resourceScope === 'instance';
+    const engines = new Map<string, OverviewItem[]>();
+    if (databaseRanking) for (const item of items) {
+      const engine = item.attributes?.dbType;
+      if (typeof engine !== 'string' || !engine.trim() || engine.trim().toLowerCase() === 'unknown') continue;
+      const group = engines.get(engine) ?? [];
+      group.push(item);
+      engines.set(engine, group);
+    }
+    const engine = engines.has(this.rankingEngine) ? this.rankingEngine : engines.keys().next().value ?? '';
+    const candidates = databaseRanking ? engines.get(engine) ?? [] : items;
+    const now = Date.now();
+    const ranked = candidates.flatMap(item => {
+      const metric = latestMetric(item, id);
+      if (!metric || !usableMetric(metric, now) || metric.reason?.includes('unsupported')) return [];
+      return [{ item, value: metric.value, observedAt: metric.observedAt }];
+    }).sort((a, b) => b.value - a.value || resourceKey(a.item.resource).localeCompare(resourceKey(b.item.resource))).slice(0, 5);
+    const unit = this.unit(id);
+    const isPercent = unit === '%';
+    const min = isPercent ? 0 : Math.min(0, ...ranked.map(row => row.value));
+    const max = isPercent ? 100 : Math.max(1, ...ranked.map(row => row.value));
+    const title = o(databaseRanking ? 'engineRanking' : 'metrics');
+    return html`<app-card class="metric-ranking">
+      <div slot="header" class="rank-header">
+        <div><h2>${title}</h2><p class="metadata">${o('latestOnly')}</p></div>
+        <div class="filters">
+          ${engines.size ? html`<app-form-field label=${o('rankingEngine')}>
+            <select aria-label=${o('rankingEngine')} .value=${engine}
+              @change=${(event: Event) => { this.rankingEngine = (event.target as HTMLSelectElement).value; }}>
+              ${[...engines.keys()].map(key => html`<option value=${key} .selected=${live(key === engine)}>${key}</option>`)}
+            </select>
+          </app-form-field>` : nothing}
+          <app-form-field label=${o('metric')}>
+            <select aria-label=${o('metric')} .value=${id}
+              @change=${(event: Event) => { this.selectedMetric = (event.target as HTMLSelectElement).value; }}>
+              ${metrics.map(metric => html`<option value=${metric} .selected=${live(metric === id)}>${o(metric)}</option>`)}
+            </select>
+          </app-form-field>
+        </div>
+      </div>
+      ${ranked.length ? html`<div class="rank-scroll" tabindex="0" role="region" aria-label=${title}><app-data-table .dense=${true} .striped=${false} .columns=${[
+        { key: 'rank', label: o('rank'), width: '4rem' },
+        { key: 'resource', label: o('rankResource') },
+        { key: 'value', label: o(id), width: '26%' },
+        { key: 'time', label: o('rankObservedAt'), width: '12rem' },
+      ]} .rows=${ranked.map(({ item, value, observedAt }, index) => ({
+        rank: index + 1,
+        resource: html`<a href=${this.detailHref(item.resource)} @click=${() => this.savePosition()}>${this.label(item)}</a>`,
+        value: html`<div class="rank-value"><strong>${Number(value.toFixed(1))}${unit}</strong>
+          <meter min=${min} max=${max} value=${value} aria-hidden="true"></meter></div>`,
+        time: html`<time datetime=${observedAt} title=${observedAt}>${this.time(observedAt)}</time>`,
+      }))}></app-data-table></div>`
+        : html`<p class="rank-empty metadata" role="status">${o(engine ? 'noEngineMetric' : 'noMetric')}</p>`}
+    </app-card>`;
   }
   private async loadBackup() {
     const id = this.backupDevice ?? this._visibleResourceItems()[0]?.resource.id;

@@ -1,4 +1,5 @@
 import { authFetch } from '../../../api/index.js';
+import type { TemplateBindingStatus as TemplateBindingStatusWire, TemplateCatalog as TemplateCatalogWire, TemplateTriggerRules, TemplateVersionDetail as TemplateVersionDetailWire } from '../../../api/generated/public-api.js';
 import type { Overrides } from './metric-policy-fields.js';
 
 export type Pin = { id: string; version: string; digest: string };
@@ -160,16 +161,33 @@ export interface TemplateVersionSummary { version: number; content_hash: string;
 export interface TemplateSummary {
   template_id: string; name: string; status: 'draft' | 'active' | 'deprecated' | 'archived';
   current_published_version: number | null; resource_types?: string[]; versions: TemplateVersionSummary[];
+  current_version_summary?: TemplateCatalogWire['templates'][number]['current_version_summary'];
 }
 export interface TemplateCatalogPage { templates: TemplateSummary[]; next_cursor: string | null }
 export interface TemplateParameterSpec { type: 'number' | 'integer' | 'boolean' | 'string'; min?: number; max?: number }
 export interface TemplateVersionDetail {
   template_id: string; version: number; status: 'published' | 'retired'; content_hash: string;
+  template_name?: string;
   items: Array<{ item_id: string; version: number; display_name: string;
     canonical_metric: { id: string; semantic_version: string }; unit: string;
-    dimensions: Record<string, string>; collector_ref: { package_release: string; implementation_id: string } }>;
+    dimensions: Record<string, string>; collector_ref: { package_release: string; implementation_id: string } }
+    & Pick<TemplateVersionDetailWire['items'][number], 'collector_method' | 'interval_ms' | 'interval_source' | 'retention_policy'>>;
+  resource_types?: string[];
+  default_interval_ms?: number | null;
+  trigger_refs?: TemplateVersionDetailWire['trigger_refs'];
+  discovery_rules?: TemplateVersionDetailWire['discovery_rules'];
   parameters: { schema: Record<string, TemplateParameterSpec>; defaults: Record<string, number | string | boolean> };
   source_chain: Record<string, unknown>; published_at: string;
+}
+export type TemplateTriggerRule = NonNullable<TemplateTriggerRules['rules'][number]>;
+
+export function formatTemplateDuration(durationMs: number | null | undefined): string {
+  if (durationMs == null || !Number.isFinite(durationMs) || durationMs < 0) return '未知';
+  if (durationMs === 0) return '关闭';
+  for (const [unit, ms] of [['天', 86400000], ['小时', 3600000], ['分钟', 60000], ['秒', 1000]] as const) {
+    if (durationMs % ms === 0) return `${durationMs / ms} ${unit}`;
+  }
+  return `${durationMs} 毫秒`;
 }
 export interface ResolvedParameter {
   name: string; type: TemplateParameterSpec['type'];
@@ -188,7 +206,8 @@ export interface TemplateBindingStatus {
   template_pins: TemplatePin[]; pending: TemplatePending | null;
   /** The stored per-resource choice; an editor round-trips from this, never from a plan. */
   configuration: { overrides: Record<string, unknown>; group_id: string | null } | null;
-  effective: { revision: number; resolution_identity: string | null } | null; published_at: string | null;
+  effective: TemplateBindingStatusWire['effective'];
+  published_at: string | null;
 }
 export interface TemplatePreviewItem {
   interval_ms?: number;
@@ -255,7 +274,8 @@ export interface TemplateTrial {
     phases: { read: boolean; transform: boolean; unit: boolean } }>;
   optional_exclusions: Array<{ template_id: string; item_id: string; item_version: number }>;
   samples: TemplateTrialSample[];
-  attempts: Array<{ collector_id?: string; status: string; error?: string }>;
+  attempts: Array<{ id?: string; collector_id?: string; status: string; error?: string | null; evidence_code?: string;
+    metrics?: Array<{ id: string; semantic_version: string }> }>;
   releases: Array<{ release_ref: string; decision: string }>;
 }
 export type TemplateApplyResult =
@@ -305,8 +325,10 @@ const queryString = (params: Record<string, string | number | undefined>) => {
 };
 export const listMetricTemplates = (params: { query?: string; status?: string; resource_type?: string; cursor?: string; limit?: number } = {}) =>
   metricRequest<TemplateCatalogPage>(`templates${queryString(params)}`);
-export const getMetricTemplateVersion = (templateId: string, version: number) =>
-  metricRequest<TemplateVersionDetail>(`templates/${encodeURIComponent(templateId)}/versions/${version}`);
+export const getMetricTemplateVersion = (templateId: string, version: number, signal?: AbortSignal) =>
+  metricRequest<TemplateVersionDetail>(`templates/${encodeURIComponent(templateId)}/versions/${version}`, undefined, signal);
+export const getMetricTemplateTriggers = (templateId: string, version: number, signal?: AbortSignal) =>
+  metricRequest<TemplateTriggerRules>(`templates/${encodeURIComponent(templateId)}/versions/${version}/triggers`, undefined, signal);
 export const readTemplateBinding = (type: string, id: number) =>
   metricRequest<TemplateBindingStatus>(`template-bindings/${type}/${id}`);
 export const probeTemplateBinding = (type: string, id: number, body: TemplateBindingRequest) =>

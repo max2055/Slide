@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const { authFetch } = vi.hoisted(() => ({ authFetch: vi.fn() }));
 vi.mock('../../../api/index.js', () => ({ authFetch }));
 import './dashboard.js';
+import { t } from '../../i18n/index.js';
 import { collectionRisk, compareRisk, freshness, isRisk, latestMetric, runState, safeDashboardReturn, scopedItems, summarize, usableMetric, type OverviewItem } from './dashboard-model.js';
 const now = Date.now();
 function item(overrides: Partial<OverviewItem> = {}): OverviewItem {
@@ -80,6 +81,57 @@ describe('operations overview semantics', () => {
 });
 
 describe('dashboard behavior', () => {
+  it('ranks one known database engine at a time and shows one empty result for stale observations', async () => {
+    history.replaceState({}, '', '/dashboard?scope=instance');
+    const database = (id: number, dbType: string, observations: OverviewItem['observations']) => item({
+      resource: { type: 'instance', id }, label: `${dbType}-${id}`, attributes: { dbType }, observations,
+    });
+    const snapshot = [
+      database(1, 'mysql', [metric(25)]),
+      database(2, 'mysql', [metric(70)]),
+      database(3, 'mysql', [metric(55)]),
+      database(4, 'mysql', [metric(15)]),
+      database(5, 'mysql', [metric(24)]),
+      database(6, 'mysql', [metric(65)]),
+      database(7, 'mysql', [metric(95, { observedAt: new Date(now - 1_000).toISOString() }), metric(null)]),
+      database(8, 'mysql', [metric(99, { reason: 'unsupported_metric' })]),
+      database(9, 'postgresql', [metric(0)]),
+      database(10, 'oracle', [metric(99, { validUntil: new Date(now - 1_000).toISOString() })]),
+      database(11, 'unknown', [metric(100)]),
+    ];
+    authFetch.mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () => url === '/api/resources/overview'
+        ? { collectedAt: new Date(now).toISOString(), items: snapshot }
+        : { trend: [] },
+    }));
+    const dashboard = document.createElement('dashboard-page');
+    document.body.append(dashboard);
+    const rank = () => dashboard.shadowRoot!.querySelector('.metric-ranking')!;
+    const rankRows = () => [...rank().querySelectorAll<HTMLTableRowElement>('tbody tr')];
+    await vi.waitFor(() => expect(rankRows().map(row => [
+      row.cells[0].textContent?.trim(), row.querySelector('a')?.textContent, row.querySelector('strong')?.textContent,
+    ])).toEqual([['1', 'mysql-2', '70%'], ['2', 'mysql-6', '65%'], ['3', 'mysql-3', '55%'], ['4', 'mysql-1', '25%'], ['5', 'mysql-5', '24%']]));
+    expect(rankRows()[0].querySelector('time')?.dateTime).toBe(new Date(now).toISOString());
+    const detailUrl = new URL(rankRows()[0].querySelector('a')!.href);
+    expect(detailUrl.pathname).toBe('/instance-detail');
+    expect(detailUrl.searchParams.get('id')).toBe('2');
+    expect(detailUrl.searchParams.get('returnTo')).toBe('/dashboard?scope=instance');
+    const selector = rank().querySelector<HTMLSelectElement>('select')!;
+    expect([...selector.options].map(option => option.value)).toEqual(['mysql', 'postgresql', 'oracle']);
+    const chooseEngine = (value: string) => {
+      selector.value = value;
+      selector.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    chooseEngine('postgresql');
+    await vi.waitFor(() => expect(rankRows().map(row => row.querySelector('strong')?.textContent)).toEqual(['0%']));
+    expect(location.search).toBe('?scope=instance');
+    chooseEngine('oracle');
+    await vi.waitFor(() => expect(rank().querySelectorAll('.rank-empty')).toHaveLength(1));
+    expect(rank().querySelector('.rank-empty')?.textContent).toBe(t('operationsOverview.noEngineMetric'));
+    expect(rankRows()).toHaveLength(0);
+  });
+
   it('expires an open MySQL overview without a network refresh and stops aging after detach', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(now);

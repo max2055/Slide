@@ -73,20 +73,23 @@ for (const [mode, width, height] of [
     await expect.poll(() => page.evaluate(() => (window as any).greetingFixture.updates)).toBeGreaterThanOrEqual(2);
     await expect(page.getByText('可以开始对话', { exact: true })).toBeVisible();
     for (let index = 0; index < 5; index++) await page.evaluate(() => (window as any).greetingFixture.update());
-    const suggestion = page.getByRole('button', { name: '查看实例运行状态', exact: true });
+    const suggestion = page.getByRole('button', { name: '数据库连接数有异常吗？', exact: true });
     await suggestion.focus(); await page.keyboard.press('Enter');
     const input = page.locator('textarea');
     await expect(input).toBeEnabled();
+    await expect(input).toHaveValue('数据库连接数有异常吗？');
+    await expect(input).toBeFocused();
+    expect(await page.evaluate(() => (window as any).greetingFixture.sent)).toEqual([]);
     expect(await input.getAttribute('aria-label') || await input.getAttribute('placeholder')).toBeTruthy();
     await input.fill('欢迎语失败后仍可提问'); await input.press('Enter');
-    await expect.poll(() => page.evaluate(() => (window as any).greetingFixture.sent)).toEqual(['查看实例运行状态', '欢迎语失败后仍可提问']);
+    await expect.poll(() => page.evaluate(() => (window as any).greetingFixture.sent)).toEqual(['欢迎语失败后仍可提问']);
     // Let automatic completion renders settle before asserting the final count.
     await page.waitForTimeout(200);
     expect(requests.filter(value => value === identity)).toHaveLength(1);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: info.outputPath(`welcome-${mode}-${width}.png`) });
     await page.evaluate(() => (window as any).greetingFixture.switchIdentity('success-current'));
-    await expect(page.locator('.agent-chat__badge--greeting')).toContainText('你好 success-current');
+    await expect(page.locator('.agent-chat__greeting')).toContainText('你好 success-current');
     for (let index = 0; index < 5; index++) await page.evaluate(() => (window as any).greetingFixture.update());
     expect(requests.filter(value => value === 'success-current')).toHaveLength(1);
   });
@@ -108,7 +111,7 @@ test('MAX-642 old identity HTTP completion cannot expose text or restart the new
   await expect(page.locator('body')).not.toContainText('旧身份私有欢迎语');
   pending.get('pending-new')!.end('{"greeting":"当前身份欢迎语"}');
   pending.delete('pending-new');
-  await expect(page.locator('.agent-chat__badge--greeting')).toContainText('当前身份欢迎语');
+  await expect(page.locator('.agent-chat__greeting')).toContainText('当前身份欢迎语');
   await page.evaluate(() => (window as any).greetingFixture.update());
   expect(requests.filter(value => value === 'pending-new')).toHaveLength(1);
 });

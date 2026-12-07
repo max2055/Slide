@@ -1,4 +1,4 @@
-/** Isolated read-only preview fixture. Binding is a seeded pending snapshot, not a collection or first binding. */
+/** Isolated read-only preview fixture with seeded pending and applied configuration snapshots. */
 import Fastify from 'fastify';
 import mysql from 'mysql2/promise';
 import { createHash, randomBytes } from 'node:crypto';
@@ -10,6 +10,7 @@ import { MigrationRunner } from '../src/migrations/runner.js';
 import type { MigrationPool } from '../src/migrations/types.js';
 import { createOwnedDatabase } from '../src/testing/owned-fixture.js';
 import { createConfigurationRegistry } from '../src/metrics/config/registry.js';
+import { configurationInventory } from '../src/metrics/config/inventory.js';
 import { createAssetCollectorAccess } from '../src/metrics/config/access.js';
 import { MetricConfigurationService } from '../src/metrics/config/service.js';
 import { createTrialStore, registerMetricConfigurationRoutes } from '../src/metrics/config/routes.js';
@@ -21,7 +22,10 @@ import { MySqlTemplateRepository } from '../src/metrics/templates/mysql-reposito
 import { MetricTemplateService } from '../src/metrics/templates/service.js';
 import { TemplateBindingService } from '../src/metrics/templates/binding-service.js';
 import { registerMetricTemplateRoutes } from '../src/metrics/templates/routes.js';
-import { encodeTemplatePendingPayload } from '../src/metrics/bindings/persistence-codec.js';
+import { buildTemplateCollectionPlan } from '../src/metrics/bindings/plan.js';
+import { decodeBindingPayload, encodeTemplateAppliedPayload, encodeTemplatePendingPayload } from '../src/metrics/bindings/persistence-codec.js';
+import { resolveTemplateBinding } from '../src/metrics/bindings/resolve.js';
+import type { ResourceBindingCandidate } from '../src/contracts/metrics/templates.js';
 
 const port = Number(process.env.MAX238_TEST_MYSQL_PORT);
 const apiPort = Number(process.env.MAX238_API_PORT);
@@ -41,11 +45,14 @@ await pool.execute('INSERT IGNORE INTO user_roles (user_id, role_id) VALUES (1, 
 const now = new Date().toISOString();
 await pool.execute('INSERT INTO metric_policy_groups (id, payload) VALUES (?, ?)',
   ['preview-group', JSON.stringify({ id: 'preview-group', revision: 1, policy_revision: 1, overrides: {} })]);
-await pool.execute(`INSERT INTO database_instances
-  (id, name, environment, db_type, db_version, host, port, username, password_encrypted, database_name, status,
-   lifecycle_state, max_connections, connection_timeout_ms, created_by, created_at, updated_at)
-  VALUES (1, 'preview-fixture', 'testing', 'mysql', '8.4', '127.0.0.1', ?, 'unused', 'unused', 'unused', 'active',
-    'available', 10, 5000, 1, ?, ?)`, [port, now.replace('T', ' ').replace('Z', ''), now.replace('T', ' ').replace('Z', '')]);
+const sqlTime = now.replace('T', ' ').replace('Z', '');
+for (const [id, name] of [[1, 'preview-fixture'], [3, 'applied-policy-fixture']] as const) {
+  await pool.execute(`INSERT INTO database_instances
+    (id, name, environment, db_type, db_version, host, port, username, password_encrypted, database_name, status,
+     lifecycle_state, max_connections, connection_timeout_ms, created_by, created_at, updated_at)
+    VALUES (?, ?, 'testing', 'mysql', '8.4', '127.0.0.1', ?, 'unused', 'unused', ?, 'active', 'available', 10, 5000, 1, ?, ?)`,
+  [id, name, port, name, sqlTime, sqlTime]);
+}
 const actor = await actorContextService.loadActiveActor(1, 1, 'preview-fixture');
 const registry = createConfigurationRegistry();
 const repository = new MySqlTemplateRepository(pool as never);
@@ -86,6 +93,38 @@ const payload = encodeTemplatePendingPayload({ binding: binding as never, base_r
   applied_revision: null, previous_resolution_identity: null, previous_effective: null, published_at: now });
 await pool.execute('INSERT INTO metric_policy_bindings (resource_key, group_id, payload, capabilities) VALUES (?, ?, ?, ?)',
   ['instance:1', 'preview-group', payload, '[]']);
+
+const appliedGroup = { id: 'applied-policy-group', revision: 1, policy_revision: 1,
+  overrides: { timeout_ms: { mode: 'set', value: 2250 } } };
+await pool.execute('INSERT INTO metric_policy_groups (id, payload) VALUES (?, ?)', [appliedGroup.id, JSON.stringify(appliedGroup)]);
+const appliedMetric = { id: 'mysql.processlist.count', semantic_version: '1.0.0' };
+const appliedCandidate: ResourceBindingCandidate = {
+  resource: { type: 'instance', id: 3 }, package: null, group_id: appliedGroup.id, revision: 0, template_pins: [pins[0]],
+  overrides: { interval_ms: { mode: 'set', value: 45000 }, metrics: { 'mysql.processlist.count@1.0.0': 'enable' },
+    template_parameters: { [pins[0].template_id]: { sample_batch: 25 } } },
+};
+const appliedCapabilities = [{ resource_id: '3', metric: appliedMetric, status: 'supported', method: 'sql',
+  basis: [{ kind: 'method', evidence: 'fixture' }], evaluated_at: now, valid_until: new Date(Date.parse(now) + 60000).toISOString() }];
+const appliedResource = await configurationInventory(appliedCandidate.resource);
+const appliedAt = new Date().toISOString();
+const appliedResolution = await resolveTemplateBinding(appliedCandidate, { resource: appliedResource,
+  group: appliedGroup, capabilities: appliedCapabilities, at: appliedAt }, repository, registry);
+if (appliedResolution.kind !== 'template_resolution') throw new Error('Expected a native policy fixture');
+const appliedPlan = buildTemplateCollectionPlan(appliedResolution);
+if (!appliedPlan.executable) throw new Error(`Expected an executable policy fixture: ${appliedPlan.excluded.map(item => item.reason).join(', ')}`);
+const appliedPending = decodeBindingPayload(encodeTemplatePendingPayload({
+  binding: { ...appliedCandidate, revision: 1 }, base_revision: 0, target_revision: 1, resolution_identity: appliedPlan.identity,
+  plan: appliedPlan, decided_at: appliedAt, operation_key: `instance:3#1@${appliedPlan.identity}`,
+  applied_revision: null, previous_resolution_identity: null, previous_effective: null, published_at: appliedAt,
+}));
+if (appliedPending.kind !== 'template_pending') throw new Error('Expected a pending native fixture');
+// Seed the shape of an applied policy whose formal samples are no longer retained.
+const appliedPayload = encodeTemplateAppliedPayload(appliedPending, {
+  at: appliedAt, sample_ids: ['departed-fixture-sample'], attempt_ids: ['departed-fixture-attempt'],
+});
+await pool.execute('INSERT INTO metric_policy_bindings (resource_key, group_id, payload, capabilities) VALUES (?, ?, ?, ?)',
+  ['instance:3', appliedGroup.id, appliedPayload, JSON.stringify(appliedCapabilities)]);
+
 // Existing history is seeded only to detect accidental deletion, never claimed as a collected sample.
 await pool.execute(`INSERT INTO metric_observations (id, series_hash, stage, observed_at, stored_at, valid_value, payload, payload_hash)
   VALUES (?, ?, 'normalized', NOW(3), NOW(3), 0, ?, ?)`,
