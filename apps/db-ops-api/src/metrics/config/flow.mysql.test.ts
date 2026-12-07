@@ -342,13 +342,15 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
         await browserExpect(page.getByText('配置已发布，等待应用', { exact: true })).toBeVisible();
         await browserExpect(page.getByText('首次正式样本', { exact: true })).toHaveCount(0);
         expect(await page.locator('body').innerText()).not.toContain('credential:isolated-target');
-        const layout = await page.evaluate(() => {
+        const layout = await page.evaluate<{
+          document: number; viewport: number; track: string | null; catalog?: number; catalogContent?: number;
+        }>(`(() => {
           const stack = document.querySelector('metric-configuration')?.shadowRoot?.querySelector('.configuration-stack');
           const catalog = stack?.querySelector('.scroll[aria-label="模板列表"]');
           return { document: document.documentElement.scrollWidth, viewport: innerWidth,
             track: stack ? getComputedStyle(stack).gridTemplateColumns : null,
             catalog: catalog?.clientWidth, catalogContent: catalog?.scrollWidth };
-        });
+        })()`);
         expect(layout.document, JSON.stringify(layout)).toBeLessThanOrEqual(layout.viewport);
         if (width === 375) expect(layout.catalogContent, JSON.stringify(layout)).toBeGreaterThan(layout.catalog!);
         await page.screenshot({ path: join(artifacts, `${width}.png`), fullPage: true });
