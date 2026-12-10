@@ -487,11 +487,21 @@ export class DirectAdapter implements IAgentEngine {
           this.sessionSubscribers.get(key)?.delete(ws);
         }
       };
-      const isHotDisplayDelta = (event: { type?: string; projection?: { operations?: Array<{ type?: string }> } }): boolean => {
+      const isHotDisplayDelta = (event: {
+        type?: string;
+        projection?: { operations?: Array<{ type?: string; event?: { phase?: string } }> };
+      }): boolean => {
         if (event.type !== 'stream.delta') return false;
         const ops = event.projection?.operations;
         if (!Array.isArray(ops) || ops.length === 0) return false;
-        return ops.every(op => op.type === 'part.append' || op.type === 'tool.progress');
+        return ops.every(op =>
+          op.type === 'part.append' ||
+          op.type === 'part.start' ||
+          op.type === 'part.end' ||
+          op.type === 'run.status' ||
+          op.type === 'tool.progress' ||
+          (op.type === 'tool.state' && (op.event?.phase === 'queued' || op.event?.phase === 'running')),
+        );
       };
       let authInFlight: Promise<void> | null = null;
 
@@ -571,15 +581,21 @@ export class DirectAdapter implements IAgentEngine {
         const key = typeof payload.sessionKey === 'string' ? payload.sessionKey
           : (payload.run as { sessionId?: string } | undefined)?.sessionId;
         // Fast synchronous path strictly for high-frequency incremental display deltas
-        // (part.append / tool.progress / text_delta / thinking_delta). Every authoritative
-        // boundary (parts.persisted, run.terminal, tool_result, tool_state, stream.snapshot,
-        // complete, cancelled, error, run.snapshot) always executes live DB revalidation.
+        // (part.append / part.start / part.end / run.status / tool.progress / queued|running
+        // tool.state / text_delta / thinking_delta / tool_start). Every authoritative boundary
+        // carrying tool outputs, persisted durable parts, snapshots, or terminal state
+        // (settled|persisted tool.state, parts.persisted, run.terminal, tool_result,
+        // tool_error, stream.snapshot, run.snapshot, message_parts, response, complete,
+        // cancelled, error) always executes live DB revalidation.
         const isHotStreamingFrame =
           (type === 'stream.delta' && payload.hotDelta === true) ||
           type === 'text_delta' ||
           type === 'thinking_delta' ||
           type === 'thinking_end' ||
-          type === 'tool_progress';
+          type === 'tool_progress' ||
+          type === 'tool_start' ||
+          (type === 'tool_state' &&
+            (payload.phase === 'queued' || payload.phase === 'running'));
         if (isHotStreamingFrame && key && (sessionAuthLeases.get(key) ?? 0) > Date.now()) {
           return ws.readyState === WebSocket.OPEN && authState === 'authenticated';
         }
@@ -1569,7 +1585,18 @@ export class DirectAdapter implements IAgentEngine {
     const consume = orderedChatConsumer(onEvent, this.streamingLimits);
     let streamClosed = false;
     const deliver: ChatEventConsumer = async (event, writerSignal) => {
-      try { currentChatExecution()?.checkFast(); }
+      const isHotDeliveryEvent =
+        event.type === 'text_delta' ||
+        event.type === 'thinking_delta' ||
+        event.type === 'thinking_end' ||
+        event.type === 'tool_progress' ||
+        event.type === 'tool_start' ||
+        (event.type === 'tool_state' &&
+          (event.phase === 'queued' || event.phase === 'running'));
+      try {
+        if (isHotDeliveryEvent) currentChatExecution()?.checkFast();
+        else await currentChatExecution()?.check();
+      }
       catch (error) {
         // Runtime timeout/cancel still needs its terminal receipt. Authorization
         // failures suppress content; the caller persists only a safe run state.

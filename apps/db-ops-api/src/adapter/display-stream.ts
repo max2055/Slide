@@ -257,10 +257,13 @@ export class DisplayStreamAuthority<Peer extends object> {
     const subs = this.subscriptions.get(sessionKey) ?? new Map<Peer, Subscription>();
     this.subscriptions.set(sessionKey, subs);
     // Capture W and register suffix before delivering (including reentrant test hooks).
-    const suffix = run && cursor && cursor.streamEpoch === run.epoch && cursor.runId === run.runId && cursor.turnId === run.turnId
+    // When a reconnecting client fell more than 64 deltas behind, send a single
+    // authoritative baseline snapshot instead of flooding BoundedSocketWriter (>128).
+    const rawSuffix = run && cursor && cursor.streamEpoch === run.epoch && cursor.runId === run.runId && cursor.turnId === run.turnId
       && Number.isSafeInteger(cursor.toSeq) && cursor.toSeq >= 0 && cursor.toSeq <= run.seq
       && cursor.toSeq >= (run.log[0]?.seq ?? run.seq + 1) - 1
       ? run.log.filter(e => e.seq > cursor.toSeq) : undefined;
+    const suffix = rawSuffix && rawSuffix.length <= 64 ? rawSuffix : undefined;
     const baseline = run ? this.snapshot(run, id) : undefined;
     // A cold history reference must not echo an unbounded client-supplied ID.
     const coldRunId = typeof cursor?.runId === 'string' && cursor.runId.length > 0

@@ -159,17 +159,19 @@ export function handleChatScroll(host: ScrollHost, event: Event) {
   // If the user explicitly scrolled back down to the actual latest end of the thread
   // (not the programmatic history jump itself), exit history-reading mode automatically
   // so the "回到最新" button disappears without requiring an extra click.
-  const atRenderedBottom = distanceFromBottom <= 24;
+  const atHistoryTailBottom = !upward && distanceFromBottom <= 24;
   const jumpTopRaw = container.dataset.historyJumpTop;
   const isProgrammaticJumpScroll =
     container.dataset.historyJumping === "true" &&
     (jumpTopRaw === undefined || Math.abs(container.scrollTop - Number(jumpTopRaw)) <= 4);
+  let exitedHistoryReading = false;
   if (
     container.dataset.historyReading === "true" &&
     !isProgrammaticJumpScroll &&
     container.dataset.historyAtTail === "true" &&
-    atRenderedBottom
+    atHistoryTailBottom
   ) {
+    exitedHistoryReading = true;
     delete container.dataset.historyReading;
     delete container.dataset.historyJumping;
     delete container.dataset.historyJumpTop;
@@ -179,7 +181,8 @@ export function handleChatScroll(host: ScrollHost, event: Event) {
   }
 
   host.chatUserNearBottom =
-    atRenderedBottom ||
+    distanceFromBottom <= 4 ||
+    exitedHistoryReading ||
     (!upward && host.chatUserNearBottom && distanceFromBottom < NEAR_BOTTOM_THRESHOLD);
   host.chatNewMessagesBelow = !host.chatUserNearBottom;
   // Explicit history navigation remains pinned until the user returns to the tail.
