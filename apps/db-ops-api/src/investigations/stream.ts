@@ -247,6 +247,7 @@ export class InvestigationWatchService {
             if (replay.replayRequired) {
               peer.send({ type: 'investigation.replay_required', investigationId: id }); this.unwatch(peer, id); continue;
             }
+            if (!replay.events.length) continue;
             // Recheck the full live boundary just before the send, not merely
             // JWT identity at connect or a cached content permission receipt.
             await this.store.transaction(watch.actor, id, async () => {

@@ -1,6 +1,6 @@
 import { render } from "lit";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { renderChatSessionSelect } from "./app-render.helpers.ts";
+import { renderChatComposerSelectors } from "./app-render.helpers.ts";
 import type { AppViewState } from "./app-view-state.ts";
 import { createChatModelOverride } from "./chat-model-ref.ts";
 import { resolveChatModelSelectState } from "./chat-model-select-state.ts";
@@ -29,7 +29,7 @@ describe("configured chat default", () => {
       },
     } as unknown as AppViewState;
     const container = document.createElement("div");
-    render(renderChatSessionSelect(state), container);
+    render(renderChatComposerSelectors(state), container);
     const select = container.querySelector<HTMLSelectElement>("[data-chat-model-select]")!;
     expect(select.options[0].text).toBe(`默认模型（${model} · scene-team）`);
     expect(select.value).toBe("");
@@ -90,7 +90,7 @@ describe.each([
     const container = document.createElement("div");
     document.body.append(container);
     function picker() {
-      render(renderChatSessionSelect(state), container);
+      render(renderChatComposerSelectors(state), container);
       return container.querySelector<HTMLSelectElement>(`[data-chat-${field}-select]`)!;
     }
     function choose(value: string) {

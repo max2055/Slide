@@ -1,7 +1,7 @@
 // MAX-684 contract substitutes: these tests do not exercise server authorization.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient } from '../../api/index.ts';
-import { activateChatSession, chatSessionHost, registerChatSend } from './chat-session-state.ts';
+import { activateChatSession, chatSessionHost, denyChatSessions, registerChatSend } from './chat-session-state.ts';
 import { ChatAcceptanceTimeoutError, DirectGatewayClient, clearExpiredChatState, handleDirectAdapterEvent } from './direct-gateway.ts';
 import { loadChatHistory, sendChatMessage } from './controllers/chat.ts';
 
@@ -444,5 +444,410 @@ describe('MAX-684 denied chat state and credential recovery', () => {
     next.onopen?.(); next.receive({ type: 'auth_ok' });
     expect(next.frames).toContainEqual(expect.objectContaining({ type: 'auth', token: 'credential-B' }));
     expect(changes).toHaveBeenLastCalledWith('connected');
+  });
+
+  it('auto-refreshes and reconnects seamlessly on access expiry when the user was recently active on a visible tab', async () => {
+    apiClient.setRefreshToken('refresh-A');
+    const execute = vi.fn().mockResolvedValueOnce(
+      Response.json({ token: 'credential-B', refreshToken: 'refresh-B' }),
+    );
+    vi.stubGlobal('fetch', execute);
+    const { client, socket, changes } = connected();
+    client.watchSession('one');
+    // Simulate real user interaction on a visible page before expiry.
+    window.dispatchEvent(new Event('keydown'));
+    const pending = client.sendChat('one', 'unconfirmed').catch(error => error);
+
+    socket.closeWith(4001, 'Access credential expired');
+    expect(await pending).toBeInstanceOf(Error);
+    await vi.waitFor(() => expect(Socket.instances).toHaveLength(2));
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute.mock.calls[0][0]).toContain('/auth/refresh');
+    expect(localStorage.getItem('refreshToken')).toBe('refresh-B');
+
+    const next = Socket.instances.at(-1)!;
+    expect(next).not.toBe(socket);
+    next.onopen?.();
+    next.receive({ type: 'auth_ok' });
+    expect(next.frames).toContainEqual(expect.objectContaining({ type: 'auth', token: 'credential-B' }));
+    expect(next.frames).toContainEqual({ type: 'chat.watch', sessionKey: 'one' });
+    expect(next.frames.some(frame => frame.type === 'chat.send')).toBe(false);
+    expect(changes).toHaveBeenLastCalledWith('connected');
+    client.disconnect();
+  });
+
+  it('does not auto-refresh when the user has been idle past the active window or the tab is hidden', async () => {
+    apiClient.setRefreshToken('refresh-A');
+    const execute = vi.fn();
+    vi.stubGlobal('fetch', execute);
+    const { client, socket, changes } = connected();
+    window.dispatchEvent(new Event('pointerdown'));
+    // Move clock past the 10-minute active interaction window without ticking unrelated timers.
+    vi.setSystemTime(Date.now() + 11 * 60_000);
+
+    socket.closeWith(4001, 'Access credential expired');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(changes).toHaveBeenLastCalledWith('access_expired');
+    expect(execute.mock.calls.filter(([url]) => String(url).includes('/auth/refresh'))).toHaveLength(0);
+    expect(Socket.instances).toHaveLength(1);
+    client.disconnect();
+  });
+
+  it('recovers from access_expired on explicit reconnect() or send-triggered ensureConnectedAfterAccessExpiry()', async () => {
+    apiClient.setRefreshToken('refresh-A');
+    const execute = vi.fn().mockResolvedValueOnce(
+      Response.json({ token: 'credential-B', refreshToken: 'refresh-B' }),
+    );
+    vi.stubGlobal('fetch', execute);
+    const { client, socket, changes } = connected();
+    client.watchSession('one');
+    socket.closeWith(4001, 'Access credential expired');
+    expect(changes).toHaveBeenLastCalledWith('access_expired');
+    expect(client.isAwaitingAccessRefresh()).toBe(true);
+
+    // User triggers send while access_expired: refreshes once and waits for auth_ok.
+    const reconnectPromise = client.ensureConnectedAfterAccessExpiry();
+    await vi.waitFor(() => expect(Socket.instances).toHaveLength(2));
+    expect(execute).toHaveBeenCalledTimes(1);
+    const next = Socket.instances.at(-1)!;
+    next.onopen?.();
+    next.receive({ type: 'auth_ok' });
+    expect(await reconnectPromise).toBe(true);
+    expect(client.isConnected()).toBe(true);
+    expect(client.isAwaitingAccessRefresh()).toBe(false);
+    expect(changes).toHaveBeenLastCalledWith('connected');
+    client.disconnect();
+  });
+
+  it('B-2: prevents tight auto-refresh loops on unauthenticated 4001 expiry and resolves concurrent waiters immediately on refresh failure', async () => {
+    apiClient.setRefreshToken('refresh-A');
+    const execute = vi.fn().mockRejectedValue(new Error('network offline'));
+    vi.stubGlobal('fetch', execute);
+    const { client, socket, changes } = connected();
+    // Simulate a second unauthenticated close after an active refresh failed:
+    socket.closeWith(4001, 'Access credential expired');
+    expect(changes).toHaveBeenLastCalledWith('access_expired');
+
+    // Two concurrent callers awaiting refresh failure must BOTH resolve false immediately (not 8s timeout).
+    const first = client.ensureConnectedAfterAccessExpiry();
+    const second = client.ensureConnectedAfterAccessExpiry();
+    expect(await Promise.all([first, second])).toEqual([false, false]);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(changes).toHaveBeenLastCalledWith('access_expired');
+    client.disconnect();
+  });
+
+  it('B-2: handleSendChat from access_expired preserves typed draft, waits for authorized history, and sends on refreshed socket', async () => {
+    const { initChatClient } = await import('./direct-gateway.ts');
+    const { handleSendChat } = await import('./app-chat.ts');
+    localStorage.setItem('token', 'credential-A');
+    localStorage.setItem('permissions', '["chat:view"]');
+    apiClient.setRefreshToken('refresh-A');
+
+    const execute = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/auth/refresh')) {
+        return Response.json({ token: 'credential-B', refreshToken: 'refresh-B' });
+      }
+      if (url.includes('/chat/history')) {
+        return Response.json({ messages: [], nextBefore: null });
+      }
+      if (url.includes('/agents')) return Response.json({ agents: [], defaultId: 'main' });
+      if (url.includes('/sessions')) return Response.json({ ok: true, sessions: [], defaults: {} });
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', execute);
+
+    const host: Record<string, unknown> = {
+      client: null,
+      connected: false,
+      sessionKey: 'one',
+      basePath: '',
+      hello: null,
+      chatAvatarUrl: null,
+      chatMessages: [{ role: 'assistant', content: 'old private message' }],
+      chatToolMessages: [],
+      chatStream: null,
+      chatStreamStartedAt: null,
+      chatMessage: '我刚打好的一段草稿',
+      chatAttachments: [],
+      chatDraftRevision: 1,
+      chatQueue: [],
+      chatRunId: null,
+      chatSending: false,
+      chatThinkingText: '',
+      chatThinkingComplete: false,
+      chatAccessDenied: false,
+      lastError: null,
+      connectionError: null,
+      settings: { lastActiveSessionKey: '' },
+      updateComplete: Promise.resolve(true),
+      querySelector: () => null,
+      refreshSessionsAfterChat: new Set<string>(),
+      applySettings: vi.fn(),
+      resetToolStream: vi.fn(),
+      resetChatScroll: vi.fn(),
+    };
+
+    initChatClient(host);
+    await vi.waitFor(() => expect(Socket.instances.length).toBeGreaterThanOrEqual(1));
+    const initialSocket = Socket.instances.at(-1)!;
+    initialSocket.onopen?.();
+    initialSocket.receive({ type: 'auth_ok' });
+    expect(host.connected).toBe(true);
+
+    // Idle expiry clears server transcript but preserves the user's unsent draft.
+    initialSocket.closeWith(4001, 'Access credential expired');
+    expect(host.connected).toBe(false);
+    expect(host.chatMessages).toEqual([]);
+    expect(host.chatMessage).toBe('我刚打好的一段草稿');
+    expect(host.chatAccessDenied).toBe(true);
+
+    // User clicks Send / presses Enter while in access_expired.
+    const sendPromise = handleSendChat(host as any);
+    await vi.waitFor(() => expect(Socket.instances.length).toBeGreaterThanOrEqual(2));
+    const refreshedSocket = Socket.instances.at(-1)!;
+    refreshedSocket.onopen?.();
+    refreshedSocket.receive({ type: 'auth_ok' });
+
+    await vi.waitFor(() =>
+      expect(refreshedSocket.frames).toContainEqual(
+        expect.objectContaining({ type: 'chat.send', sessionKey: 'one', message: '我刚打好的一段草稿' }),
+      ),
+    );
+    const sendFrame = refreshedSocket.frames.find((f) => f.type === 'chat.send')!;
+    refreshedSocket.receive({ type: 'run.started', sessionKey: 'one', runId: 'run-new', messageId: sendFrame.messageId });
+    await sendPromise;
+    expect(host.chatAccessDenied).toBe(false);
+    (host.client as any).disconnect();
+  });
+
+  it('B-2b: empty new conversation (sessionKey === "") recovers from access_expired when /api/sessions authorizes, without watching ""', async () => {
+    const { initChatClient } = await import('./direct-gateway.ts');
+    const { handleSendChat } = await import('./app-chat.ts');
+    localStorage.setItem('token', 'credential-A');
+    localStorage.setItem('permissions', '["chat:view"]');
+    apiClient.setRefreshToken('refresh-A');
+
+    const execute = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/auth/refresh')) {
+        return Response.json({ token: 'credential-B', refreshToken: 'refresh-B' });
+      }
+      if (url.includes('/agents')) return Response.json({ agents: [], defaultId: 'main' });
+      if (url.includes('/sessions')) return Response.json({ ok: true, sessions: [], defaults: {} });
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', execute);
+
+    const host: Record<string, unknown> = {
+      client: null,
+      connected: false,
+      sessionKey: '',
+      basePath: '',
+      hello: null,
+      chatAvatarUrl: null,
+      chatMessages: [],
+      chatToolMessages: [],
+      chatStream: null,
+      chatStreamStartedAt: null,
+      chatMessage: '新对话里的第一条消息',
+      chatAttachments: [],
+      chatDraftRevision: 1,
+      chatQueue: [],
+      chatRunId: null,
+      chatSending: false,
+      chatThinkingText: '',
+      chatThinkingComplete: false,
+      chatAccessDenied: false,
+      lastError: null,
+      connectionError: null,
+      settings: { lastActiveSessionKey: '' },
+      updateComplete: Promise.resolve(true),
+      querySelector: () => null,
+      refreshSessionsAfterChat: new Set<string>(),
+      applySettings: vi.fn(),
+      resetToolStream: vi.fn(),
+      resetChatScroll: vi.fn(),
+    };
+
+    initChatClient(host);
+    await vi.waitFor(() => expect(Socket.instances.length).toBeGreaterThanOrEqual(1));
+    const initialSocket = Socket.instances.at(-1)!;
+    initialSocket.onopen?.();
+    initialSocket.receive({ type: 'auth_ok' });
+
+    initialSocket.closeWith(4001, 'Access credential expired');
+    expect(host.chatAccessDenied).toBe(true);
+    expect(host.chatMessage).toBe('新对话里的第一条消息');
+
+    const sendPromise = handleSendChat(host as any);
+    await vi.waitFor(() => expect(Socket.instances.length).toBeGreaterThanOrEqual(2));
+    const refreshedSocket = Socket.instances.at(-1)!;
+    refreshedSocket.onopen?.();
+    refreshedSocket.receive({ type: 'auth_ok' });
+
+    await vi.waitFor(() =>
+      expect(refreshedSocket.frames).toContainEqual(
+        expect.objectContaining({ type: 'chat.send', message: '新对话里的第一条消息' }),
+      ),
+    );
+    expect(refreshedSocket.frames.some((f) => f.type === 'chat.watch' && f.sessionKey === '')).toBe(false);
+    const sendFrame = refreshedSocket.frames.find((f) => f.type === 'chat.send')!;
+    refreshedSocket.receive({ type: 'session.created', sessionKey: 'new-sess-1', messageId: sendFrame.messageId });
+    refreshedSocket.receive({ type: 'run.started', sessionKey: 'new-sess-1', runId: 'run-new-1', messageId: sendFrame.messageId });
+    await sendPromise;
+    expect(host.chatAccessDenied).toBe(false);
+    expect(host.lastError).toBeNull();
+    (host.client as any).disconnect();
+  });
+
+  it('B-2b: empty new conversation stays denied and does not send when /api/sessions returns 403 CHAT_FORBIDDEN', async () => {
+    const { initChatClient } = await import('./direct-gateway.ts');
+    const { handleSendChat } = await import('./app-chat.ts');
+    localStorage.setItem('token', 'credential-A');
+    localStorage.setItem('permissions', '["chat:view"]');
+    apiClient.setRefreshToken('refresh-A');
+
+    const execute = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/auth/refresh')) {
+        return Response.json({ token: 'credential-B', refreshToken: 'refresh-B' });
+      }
+      if (url.includes('/agents')) return Response.json({ agents: [], defaultId: 'main' });
+      if (url.includes('/sessions')) {
+        return new Response(JSON.stringify({ code: 'CHAT_FORBIDDEN', error: 'Forbidden' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', execute);
+
+    const host: Record<string, unknown> = {
+      client: null,
+      connected: false,
+      sessionKey: '',
+      basePath: '',
+      hello: null,
+      chatAvatarUrl: null,
+      chatMessages: [],
+      chatToolMessages: [],
+      chatStream: null,
+      chatStreamStartedAt: null,
+      chatMessage: '不应发出的消息',
+      chatAttachments: [],
+      chatDraftRevision: 1,
+      chatQueue: [],
+      chatRunId: null,
+      chatSending: false,
+      chatThinkingText: '',
+      chatThinkingComplete: false,
+      chatAccessDenied: false,
+      lastError: null,
+      connectionError: null,
+      settings: { lastActiveSessionKey: '' },
+      updateComplete: Promise.resolve(true),
+      querySelector: () => null,
+      refreshSessionsAfterChat: new Set<string>(),
+      applySettings: vi.fn(),
+      resetToolStream: vi.fn(),
+      resetChatScroll: vi.fn(),
+    };
+
+    initChatClient(host);
+    await vi.waitFor(() => expect(Socket.instances.length).toBeGreaterThanOrEqual(1));
+    const initialSocket = Socket.instances.at(-1)!;
+    initialSocket.onopen?.();
+    initialSocket.receive({ type: 'auth_ok' });
+
+    initialSocket.closeWith(4001, 'Access credential expired');
+    expect(host.chatAccessDenied).toBe(true);
+
+    const sendPromise = handleSendChat(host as any);
+    await vi.waitFor(() => expect(Socket.instances.length).toBeGreaterThanOrEqual(2));
+    const refreshedSocket = Socket.instances.at(-1)!;
+    refreshedSocket.onopen?.();
+    refreshedSocket.receive({ type: 'auth_ok' });
+    await sendPromise;
+
+    expect(host.chatAccessDenied).toBe(true);
+    expect(host.lastError).toBe('无权使用聊天，请联系管理员。');
+    expect(refreshedSocket.frames.some((f) => f.type === 'chat.send')).toBe(false);
+    (host.client as any).disconnect();
+  });
+
+  it('B-2b: handleSendChat pressed immediately after auth_ok (connected=true, chatAccessDenied=true) verifies access and sends', async () => {
+    const { initChatClient } = await import('./direct-gateway.ts');
+    const { handleSendChat } = await import('./app-chat.ts');
+    localStorage.setItem('token', 'credential-A');
+    localStorage.setItem('permissions', '["chat:view"]');
+    apiClient.setRefreshToken('refresh-A');
+
+    const execute = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/chat/history')) {
+        return Response.json({ messages: [], nextBefore: null });
+      }
+      if (url.includes('/agents')) return Response.json({ agents: [], defaultId: 'main' });
+      if (url.includes('/sessions')) return Response.json({ ok: true, sessions: [], defaults: {} });
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', execute);
+
+    const host: Record<string, unknown> = {
+      client: null,
+      connected: false,
+      sessionKey: 'one',
+      basePath: '',
+      hello: null,
+      chatAvatarUrl: null,
+      chatMessages: [],
+      chatToolMessages: [],
+      chatStream: null,
+      chatStreamStartedAt: null,
+      chatMessage: '刚重连完成立刻回车',
+      chatAttachments: [],
+      chatDraftRevision: 1,
+      chatQueue: [],
+      chatRunId: null,
+      chatSending: false,
+      chatThinkingText: '',
+      chatThinkingComplete: false,
+      chatAccessDenied: false,
+      lastError: null,
+      connectionError: null,
+      settings: { lastActiveSessionKey: '' },
+      updateComplete: Promise.resolve(true),
+      querySelector: () => null,
+      refreshSessionsAfterChat: new Set<string>(),
+      applySettings: vi.fn(),
+      resetToolStream: vi.fn(),
+      resetChatScroll: vi.fn(),
+    };
+
+    initChatClient(host);
+    await vi.waitFor(() => expect(Socket.instances.length).toBeGreaterThanOrEqual(1));
+    const socket = Socket.instances.at(-1)!;
+    socket.onopen?.();
+    socket.receive({ type: 'auth_ok' });
+
+    // Simulate the post-auth_ok window before loadState() reaches loadChatHistory.
+    denyChatSessions(host, '连接凭证已更新，正在刷新。', true, { preserveDraft: true });
+    expect(host.connected).toBe(true);
+    expect(host.chatAccessDenied).toBe(true);
+
+    const sendPromise = handleSendChat(host as any);
+    await vi.waitFor(() =>
+      expect(socket.frames).toContainEqual(
+        expect.objectContaining({ type: 'chat.send', sessionKey: 'one', message: '刚重连完成立刻回车' }),
+      ),
+    );
+    const sendFrame = socket.frames.find((f) => f.type === 'chat.send')!;
+    socket.receive({ type: 'run.started', sessionKey: 'one', runId: 'run-post-auth', messageId: sendFrame.messageId });
+    await sendPromise;
+    expect(host.chatAccessDenied).toBe(false);
+    (host.client as any).disconnect();
   });
 });

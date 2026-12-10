@@ -53,7 +53,11 @@ import { renderMarkdownSidebar } from "./markdown-sidebar.ts";
 import "../components/resizable-divider.ts";
 import "../components/chat-history-nav.ts";
 import "../components/app-notice.ts";
+import "../components/chat-running-status.ts";
 import { buildHistoryTurns, historyWindow, type HistoryTurn } from "../chat/history-navigation.ts";
+import { buildTurnFlowEntries, formatTurnDuration, type TurnProcessSummary } from "../chat/turn-process.ts";
+import { collectVerifiedResources, matchReferencedResources } from "../chat/resource-links.ts";
+import { ACCESS_EXPIRED_MESSAGE, CREDENTIALS_CHANGED_MESSAGE } from "../direct-gateway.ts";
 import type { ChatHistoryNav } from "../components/chat-history-nav.ts";
 
 // Only bare protocol codes are translated; actionable provider text stays intact.
@@ -159,6 +163,7 @@ export type ChatProps = {
   modelCatalog?: unknown[];
   modelsLoading?: boolean;
   modelOverrides?: Record<string, unknown>;
+  composerSelectors?: TemplateResult | typeof nothing;
   manualRefreshInFlight?: boolean;
   newMessagesBelow?: boolean;
   settings?: Record<string, unknown>;
@@ -194,7 +199,8 @@ export function clearChatViewCaches() {
   window.removeEventListener("storage", handleDeletedMessagesStorage);
   activeDeletedMessages = null;
   resetChatViewState();
-  for (const cache of [inputHistories, pinnedMessagesMap, deletedMessagesMap, expandedToolCardsBySession, initializedToolCardsBySession, lastAutoExpandPrefBySession]) cache.clear();
+  for (const cache of [inputHistories, pinnedMessagesMap, deletedMessagesMap, expandedToolCardsBySession, initializedToolCardsBySession, lastAutoExpandPrefBySession, expandedTurnProcessBySession]) cache.clear();
+  lastDeletedRefreshSession = null; historyItemsMemo = null;
   _agentGreeting = null; _agentGreetingPending = false; _agentGreetingAttempted = false; _greetingIdentity = null; _greetingGeneration++;
 }
 
@@ -231,6 +237,20 @@ async function _fetchAgentGreeting(requestUpdate: () => void): Promise<void> {
 const expandedToolCardsBySession = new Map<string, Map<string, boolean>>();
 const initializedToolCardsBySession = new Map<string, Set<string>>();
 const lastAutoExpandPrefBySession = new Map<string, boolean>();
+const expandedTurnProcessBySession = new Map<string, Map<string, boolean>>();
+let lastDeletedRefreshSession: string | null = null;
+
+function getExpandedTurnProcess(sessionKey: string): Map<string, boolean> {
+  return getOrCreateSessionCacheValue(expandedTurnProcessBySession, sessionKey, () => new Map());
+}
+
+const lastSizedTextareaValue = new WeakMap<HTMLTextAreaElement, string>();
+function textareaRefCallback(el: Element | undefined) {
+  if (!(el instanceof HTMLTextAreaElement)) return;
+  if (lastSizedTextareaValue.get(el) === el.value) return;
+  lastSizedTextareaValue.set(el, el.value);
+  adjustTextareaHeight(el);
+}
 
 function getInputHistory(sessionKey: string): InputHistory {
   return getOrCreateSessionCacheValue(inputHistories, sessionKey, () => new InputHistory());
@@ -513,7 +533,7 @@ function renderCompactionIndicator(status: CompactionStatus | null | undefined) 
         role="status"
         aria-live="polite"
       >
-        ${icons['loader']} Compacting context...
+        ${icons['dsh-compact']} 正在压缩上下文…
       </div>
     `;
   }
@@ -526,7 +546,7 @@ function renderCompactionIndicator(status: CompactionStatus | null | undefined) 
           role="status"
           aria-live="polite"
         >
-          ${icons['check']} Context compacted
+          ${icons['dsh-compact']} 上下文已压缩
         </div>
       `;
     }
@@ -560,7 +580,7 @@ function renderFallbackIndicator(status: FallbackStatus | null | undefined) {
     phase === "cleared"
       ? "compaction-indicator compaction-indicator--fallback-cleared"
       : "compaction-indicator compaction-indicator--fallback";
-  const icon = phase === "cleared" ? icons['check'] : icons['brain'];
+  const icon = phase === "cleared" ? icons['check'] : icons['dsh-think'];
   return html`
     <div class=${className} role="status" aria-live="polite" title=${details}>
       ${icon} ${message}
@@ -710,20 +730,23 @@ function chatConnectionLabel(connected: boolean, reason: string | null): string 
   if (connected) return '已连接';
   if (reason === '连接失败，请点击重试') return '连接失败';
   if (reason === '认证失败，请重新登录') return '认证失败';
+  if (reason === ACCESS_EXPIRED_MESSAGE) return '连接凭证已到期';
+  if (reason === CREDENTIALS_CHANGED_MESSAGE) return '正在刷新连接凭证';
   return reason ? '正在重新连接' : '正在连接';
 }
 
 function renderConnectionStatus(props: ChatProps, label: string): TemplateResult {
   const isConnected = props.connected;
   const isExhausted = props.disabledReason === '连接失败，请点击重试';
+  const isAccessExpired = props.disabledReason === ACCESS_EXPIRED_MESSAGE;
   const isAuthFailed = props.disabledReason === '认证失败，请重新登录';
 
   return html`
     <div class="connection-status" role="status">
-      <span class="connection-status__dot ${isConnected ? 'connected' : isAuthFailed || isExhausted ? 'disconnected' : 'connecting'}"></span>
+      <span class="connection-status__dot ${isConnected ? 'connected' : isAuthFailed || isExhausted || isAccessExpired ? 'disconnected' : 'connecting'}"></span>
       <span class="connection-status__text">${label}</span>
-      ${isExhausted ? html`
-        <button class="btn connection-status__reconnect" @click=${props.onReconnect ?? props.onRefresh}>重新连接</button>
+      ${isExhausted || isAccessExpired ? html`
+        <button class="btn connection-status__reconnect" type="button" @click=${props.onReconnect ?? props.onRefresh}>重新连接</button>
       ` : nothing}
     </div>
   `;
@@ -961,151 +984,6 @@ function exportMarkdown(props: ChatProps): void {
  * Scans assistant message text for instance IDs and alert IDs,
  * renders clickable navigation buttons that dispatch slide-navigate CustomEvents.
  */
-/**
- * Collect verified instance/alert IDs from ALL tool results across all groups.
- * This must run before the per-group render loop so back-links in assistant
- * groups can validate against tool results from different groups.
- */
-function collectToolIdsFromAllGroups(chatItems: Array<ChatItem | MessageGroup>): {
-  instanceIds: Set<number>;
-  alertIds: Set<number>;
-} {
-  const instanceIds = new Set<number>();
-  const alertIds = new Set<number>();
-
-  for (const item of chatItems) {
-    if (item.kind !== "group") continue;
-    for (const entry of (item as MessageGroup).messages) {
-      const msg = entry.message as Record<string, unknown>;
-      const raw = msg.content;
-      const role = typeof msg.role === "string" ? msg.role : "";
-      if (role !== "toolResult" && role !== "tool_result") continue;
-
-      let text = "";
-      if (typeof raw === "string") {
-        text = raw;
-      } else if (Array.isArray(raw)) {
-        text = (raw as Array<Record<string, unknown>>)
-          .map(c => (typeof c.text === "string" ? c.text : ""))
-          .join("\n");
-      }
-
-      try {
-        const data = JSON.parse(text);
-        const d = data?.data || data;
-        if (Array.isArray(d?.instances)) {
-          for (const inst of d.instances) {
-            if (typeof inst.id === 'number' && typeof inst.name === 'string' && inst.name) {
-              instanceIds.add(inst.id);
-            }
-          }
-        }
-        if (Array.isArray(d?.alerts)) {
-          for (const a of d.alerts) {
-            if (typeof a.id === 'number') alertIds.add(a.id);
-          }
-        }
-      } catch { /* not JSON, skip */ }
-    }
-  }
-
-  return { instanceIds, alertIds };
-}
-
-function renderBackLinks(
-  group: MessageGroup,
-  toolInstanceIds: Set<number>,
-  toolAlertIds: Set<number>,
-): TemplateResult | typeof nothing {
-  // Scan assistant text for 实例 #N / 告警 #N references
-  // IDs are pre-computed from ALL groups, not just the current one
-  const linkedInstanceIds = new Set<number>();
-  const linkedAlertIds = new Set<number>();
-
-  for (const entry of group.messages) {
-    const msg = entry.message as Record<string, unknown>;
-    const role = typeof msg.role === "string" ? msg.role : "";
-    if (role !== "assistant") continue;
-
-    const raw = msg.content;
-    let content = "";
-    if (typeof raw === "string") {
-      content = raw;
-    } else if (Array.isArray(raw)) {
-      content = (raw as Array<Record<string, unknown>>)
-        .map(c => (typeof c.text === "string" ? c.text : ""))
-        .join("\n");
-    } else if (typeof msg.text === "string") {
-      content = msg.text;
-    }
-
-    const instanceRegex = /实例\s*[#:：]?\s*(\d+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = instanceRegex.exec(content)) !== null) {
-      const id = parseInt(m[1], 10);
-      if (toolInstanceIds.has(id)) {
-        linkedInstanceIds.add(id);
-      }
-    }
-
-    const alertRegex = /告警\s*[#:：]?\s*(\d+)/g;
-    while ((m = alertRegex.exec(content)) !== null) {
-      const id = parseInt(m[1], 10);
-      if (toolAlertIds.has(id)) {
-        linkedAlertIds.add(id);
-      }
-    }
-  }
-
-  if (linkedInstanceIds.size === 0 && linkedAlertIds.size === 0) {
-    return nothing;
-  }
-
-  const buttons: TemplateResult[] = [];
-
-  for (const id of linkedInstanceIds) {
-    buttons.push(html`
-      <button
-        type="button"
-        class="chat-link-btn"
-        @click=${() => {
-          window.dispatchEvent(
-            new CustomEvent("slide-navigate", {
-              detail: { tab: "instance-detail", id },
-            }),
-          );
-        }}
-      >
-        查看实例 #${id}
-      </button>
-    `);
-  }
-
-  for (const id of linkedAlertIds) {
-    buttons.push(html`
-      <button
-        type="button"
-        class="chat-link-btn"
-        @click=${() => {
-          window.dispatchEvent(
-            new CustomEvent("slide-navigate", {
-              detail: { tab: "alerts", alertId: id },
-            }),
-          );
-        }}
-      >
-        告警 #${id}
-      </button>
-    `);
-  }
-
-  return html`
-    <div class="chat-link-row">
-      ${buttons}
-    </div>
-  `;
-}
-
 const WELCOME_SUGGESTIONS = [
   "数据库连接数有异常吗？",
   "哪些服务器磁盘快满了？",
@@ -1386,7 +1264,8 @@ function renderSlashMenu(
 }
 
 export function renderChat(props: ChatProps) {
-  const canCompose = props.connected;
+  const isAccessExpired = !props.connected && props.disabledReason === ACCESS_EXPIRED_MESSAGE;
+  const canCompose = props.connected || isAccessExpired;
   const isBusy = props.sending || props.stream !== null;
   const canAbort = Boolean(props.canAbort && props.onAbort);
   const activeSession = props.sessions?.sessions?.find((row) => row.key === props.sessionKey);
@@ -1394,11 +1273,15 @@ export function renderChat(props: ChatProps) {
   // Show reasoning when enabled AND reasoning level is not "off", OR when
   // messages contain thinking blocks (DirectAdapter mode with reasoning models).
   const hasThinkingMessages = props.messages.some(m => {
-    const content = (m as Record<string, unknown>).content;
+    const record = m as Record<string, unknown>;
+    const content = record.content;
     if (Array.isArray(content)) {
-      return content.some((c: Record<string, unknown>) => c.type === 'thinking');
+      if (content.some((c: Record<string, unknown>) => c.type === 'thinking')) return true;
+    } else if (typeof content === 'string' && /<\s*think(?:ing)?\s*>/i.test(content)) {
+      return true;
     }
-    return false;
+    const parts = (record.messageParts as { parts?: Array<{ type?: string }> } | undefined)?.parts;
+    return Array.isArray(parts) && parts.some(p => p.type === 'reasoning');
   });
   const showReasoning = props.showThinking && (reasoningLevel !== "off" || hasThinkingMessages
     || Boolean(props.messageProjection?.parts.some(p => p.part.type === 'reasoning')));
@@ -1415,7 +1298,12 @@ export function renderChat(props: ChatProps) {
   const pinned = getPinnedMessages(props.sessionKey);
   const deletion = getDeletedMessages(props.sessionKey);
   const deleted = deletion.store;
-  deleted.refresh();
+  // Skip localStorage scan on 60Hz streaming ticks; refresh on idle renders, session switches,
+  // and cross-tab storage events via handleDeletedMessagesStorage.
+  if (!isBusy || lastDeletedRefreshSession !== props.sessionKey) {
+    deleted.refresh();
+    lastDeletedRefreshSession = props.sessionKey;
+  }
   if (deletion.undoKey && !deleted.has(deletion.undoKey)) delete deletion.undoKey;
   activeDeletedMessages = { store: deleted, requestUpdate: props.onRequestUpdate ?? (() => {}) };
   window.addEventListener("storage", handleDeletedMessagesStorage);
@@ -1428,7 +1316,9 @@ export function renderChat(props: ChatProps) {
     ? hasAttachments
       ? "补充消息或继续粘贴图片"
       : "输入消息，按 Enter 发送"
-    : connectionLabel;
+    : isAccessExpired
+      ? "连接凭证已到期，发送消息将自动刷新并重新连接…"
+      : connectionLabel;
 
   const requestUpdate = props.onRequestUpdate ?? (() => {});
   const getDraft = props.getDraft ?? (() => props.draft);
@@ -1497,8 +1387,10 @@ export function renderChat(props: ChatProps) {
       class="chat-thread"
       role="log"
       aria-live="polite"
+      data-history-at-tail=${windowRange.next ? "false" : "true"}
       @scroll=${props.onChatScroll}
       @chat-history-reset=${() => { vs.historySelection = null; vs.historyReading = false; requestUpdate(); }}
+      @chat-history-reached-tail=${() => { vs.historyReading = false; requestUpdate(); }}
       @click=${handleCodeBlockCopy}
     >
       <div class="chat-thread-inner">
@@ -1547,14 +1439,18 @@ export function renderChat(props: ChatProps) {
           ? html` <div class="agent-chat__empty">未找到匹配的消息</div> `
           : nothing}
         ${(() => {
-          // Pre-compute tool-verified IDs from ALL groups so back-links
-          // in assistant groups can validate against tool results from
-          // different groups (they are always in separate groups).
-          const toolIds = collectToolIdsFromAllGroups(chatItems);
-          return repeat(
-          chatItems,
-          (item) => item.key,
-          (item) => {
+          // Pre-compute tool-verified managed objects & alerts across the session so
+          // settled assistant answers can render navigation chips without hallucinated IDs.
+          const resourceCatalog = collectVerifiedResources(chatItems, props.messages);
+          const expandedTurns = getExpandedTurnProcess(props.sessionKey);
+          const toggleTurnOpen = (turnKey: string, currentOpen: boolean) => {
+            expandedTurns.set(turnKey, !currentOpen);
+            requestUpdate();
+          };
+          const renderFlowItem = (
+            item: ChatItem | MessageGroup,
+            itemOpts?: { suppressReasoning?: boolean; suppressBackLinks?: boolean },
+          ) => {
             if (item.kind === "divider") {
               return html`
                 <div class="chat-divider" role="separator" data-ts=${String(item.timestamp)}>
@@ -1600,7 +1496,7 @@ export function renderChat(props: ChatProps) {
                 <div data-chat-turn=${item.role === "user" ? item.messages[0].key : nothing}>
                 ${renderMessageGroup(item, {
                   onOpenSidebar: props.onOpenSidebar,
-                  showReasoning,
+                  showReasoning: itemOpts?.suppressReasoning ? false : showReasoning,
                   showToolCalls: props.showToolCalls,
                   autoExpandToolCalls: Boolean(props.autoExpandToolCalls),
                   isToolMessageExpanded: (messageId: string) =>
@@ -1622,20 +1518,104 @@ export function renderChat(props: ChatProps) {
                   allowExternalEmbedUrls: props.allowExternalEmbedUrls ?? false,
                   contextWindow:
                     activeSession?.contextTokens ?? props.sessions?.defaults?.contextTokens ?? null,
+                  backLinks:
+                    itemOpts?.suppressBackLinks || item.isStreaming
+                      ? undefined
+                      : matchReferencedResources(item, resourceCatalog),
                   onDelete: () => {
                     deleted.delete(item.key);
                     deletion.undoKey = item.key;
                     requestUpdate();
                   },
                 })}
-                ${renderBackLinks(item, toolIds.instanceIds, toolIds.alertIds)}
                 </div>
               `;
             }
             return nothing;
-          },
-        )
+          };
+
+          const renderTurnProcessHeader = (summary: TurnProcessSummary, open: boolean) => {
+            const dur = summary.durationMs ? formatTurnDuration(summary.durationMs) : "";
+            const parts: string[] = [];
+            if (summary.status === "stopped") parts.push("已停止");
+            else if (summary.status === "failed") parts.push("执行异常");
+            else if (summary.status === "approval") parts.push("等待审批");
+            else parts.push(dur ? "已完成分析" : "已完成处理");
+            if (summary.toolCount > 0) parts.push(`${summary.toolCount} 次工具调用`);
+            else if (summary.thinkingCount > 0) parts.push("含思考过程");
+            return html`
+              <button
+                type="button"
+                class="dsh-turn-process"
+                ?data-open=${open}
+                data-status=${summary.status}
+                data-turn-process=${summary.turnKey}
+                data-turn-process-tool-calls=${String(summary.toolCount)}
+                ?disabled=${!summary.foldable}
+                aria-expanded=${summary.foldable ? String(open) : nothing}
+                @click=${() => summary.foldable && toggleTurnOpen(summary.turnKey, open)}
+              >
+                <span class="dsh-turn-process__label">
+                  ${parts.map((part, idx) => html`
+                    ${idx > 0 ? html`<span class="dsh-turn-process__sep" aria-hidden="true">·</span>` : nothing}
+                    <span>${part}</span>
+                  `)}
+                  ${dur
+                    ? html`<span class="dsh-turn-process__sep" aria-hidden="true">·</span>
+                        <span class="dsh-turn-process__duration">${dur}</span>`
+                    : nothing}
+                </span>
+                ${summary.foldable
+                  ? html`<span class="dsh-turn-process__chevron" aria-hidden="true">${icons['dsh-chevron']}</span>`
+                  : nothing}
+              </button>
+            `;
+          };
+
+          const flowEntries = buildTurnFlowEntries(chatItems, {
+            autoExpandToolCalls: Boolean(props.autoExpandToolCalls),
+            isStreaming: Boolean(props.sending || props.stream !== null || (props.messageProjection && !props.messageProjection.terminal)),
+            showReasoning,
+          });
+
+          return repeat(
+            flowEntries,
+            (entry) => entry.key,
+            (entry) => {
+              if (entry.kind === "item") {
+                return renderFlowItem(entry.item);
+              }
+              const { summary } = entry;
+              const open = !summary.foldable || (expandedTurns.get(summary.turnKey) ?? false);
+              return html`
+                <div class="dsh-turn-block" data-turn-block=${summary.turnKey} ?data-open=${open}>
+                  ${renderTurnProcessHeader(summary, open)}
+                  <div class="dsh-turn-block__process" ?hidden=${!open}>
+                    ${summary.processItems.map((procItem) =>
+                      renderFlowItem(procItem, { suppressBackLinks: true }),
+                    )}
+                  </div>
+                  <div class="dsh-turn-block__answer">
+                    ${summary.answerItems.map((ansItem) =>
+                      renderFlowItem(ansItem, {
+                        suppressReasoning: summary.suppressAnswerReasoning,
+                      }),
+                    )}
+                  </div>
+                </div>
+              `;
+            },
+          );
       })()}
+        <chat-running-status
+          .active=${Boolean(props.canAbort || props.runId)}
+          .holding=${Boolean(!props.canAbort && !props.runId && props.sending)}
+          .startedAt=${props.streamStartedAt ?? null}
+          .phase=${props.runtimePhase ?? null}
+          .connected=${props.connected}
+          .cancelRequested=${Boolean(props.cancelRequested)}
+          .hasOutputAbove=${chatItems.length > 0}
+        ></chat-running-status>
         ${windowRange.next ? html`<button class="btn-ghost" type="button" @click=${(event: Event) => jumpFromButton(event, windowRange.next!)}>查看后续对话</button>` : nothing}
       </div>
     </div>
@@ -1744,16 +1724,14 @@ export function renderChat(props: ChatProps) {
       if (e.isComposing || e.keyCode === 229) {
         return;
       }
-      if (!props.connected) {
+      if (!canCompose) {
         return;
       }
       e.preventDefault();
-      if (canCompose) {
-        if (props.draft.trim()) {
-          inputHistory.push(props.draft);
-        }
-        props.onSend();
+      if (props.draft.trim()) {
+        inputHistory.push(props.draft);
       }
+      props.onSend();
     }
   };
 
@@ -1772,8 +1750,6 @@ export function renderChat(props: ChatProps) {
       @dragover=${(e: DragEvent) => e.preventDefault()}
     >
       <style>
-        .card.chat .chat-link-row { display: flex; gap: 8px; padding: 4px 12px; }
-        .card.chat .chat-link-btn { font-size: 12px; color: var(--accent-text); text-decoration: underline; background: none; border: none; cursor: pointer; }
         .connection-status { display: flex; align-items: center; gap: 8px; padding: 8px 16px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--border); }
         .connection-status__dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; transition: background 300ms ease-out, box-shadow 300ms ease-out; }
         .connection-status__dot.connected { background: var(--ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 14%, transparent); }
@@ -1782,9 +1758,20 @@ export function renderChat(props: ChatProps) {
         .connection-status__reconnect { margin-left: auto; padding: 4px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-elevated); color: var(--text); font-size: var(--text-sm); font-weight: 600; cursor: pointer; transition: border-color 100ms ease, background 100ms ease, color 100ms ease; }
         .connection-status__reconnect:hover { border-color: var(--accent); background: var(--accent-subtle); color: var(--accent-text); }
       </style>
-      ${[...new Set([props.error ?? props.lastError, props.disabledReason].filter(Boolean))].map(message => html`
-        <app-notice severity="error" role="alert">${mapErrorMessage(message!)}</app-notice>
-      `)}
+      ${[...new Set([props.error ?? props.lastError, props.disabledReason].filter(Boolean))].map(message => {
+        if (message === ACCESS_EXPIRED_MESSAGE) {
+          return html`
+            <app-notice severity="warning" role="status">
+              ${message}
+              <button class="btn btn-ghost btn-sm" type="button" @click=${props.onReconnect ?? props.onRefresh}>立即重连</button>
+            </app-notice>
+          `;
+        }
+        if (message === CREDENTIALS_CHANGED_MESSAGE) {
+          return html`<app-notice severity="info" role="status">${message}</app-notice>`;
+        }
+        return html`<app-notice severity="error" role="alert">${mapErrorMessage(message!)}</app-notice>`;
+      })}
       ${props.receiptNotice ? html`<app-notice severity="warning" role="status">${props.receiptNotice}</app-notice>` : nothing}
       ${props.recoveryNotice && ![props.error, props.lastError, props.disabledReason].includes(props.recoveryNotice)
         ? html`<app-notice severity="warning" role="status" .dismissible=${!!props.onDismissRecoveryNotice}
@@ -1900,13 +1887,6 @@ export function renderChat(props: ChatProps) {
       ${renderSideResult(props.sideResult, props.onDismissSideResult)}
       ${renderFallbackIndicator(props.fallbackStatus)}
       ${renderCompactionIndicator(props.compactionStatus)}
-      ${props.canAbort || props.runId ? html`<div class="chat-runtime-status" role="status" aria-live="polite"
-        style="color:var(--muted);padding:var(--space-sm);font-size:var(--font-size-sm)">
-        ${props.cancelRequested ? '取消请求已发送，等待服务端确认'
-          : !props.connected ? '连接恢复中，服务端任务可能仍在运行'
-          : ({ preparing: '准备诊断上下文', waiting_model: '等待模型响应', generating: '模型正在生成',
-              tools: '正在处理工具调用', approval: '等待审批，操作尚未执行', retrying: '正在重试，已撤回无效输出', saving: '保存诊断结果' })[props.runtimePhase ?? 'preparing']}
-      </div>` : nothing}
       ${renderContextNotice(activeSession, props.sessions?.defaults?.contextTokens ?? null)}
 
       <!-- Input bar -->
@@ -1923,7 +1903,7 @@ export function renderChat(props: ChatProps) {
         />
 
         <textarea
-          ${ref((el) => el && adjustTextareaHeight(el as HTMLTextAreaElement))}
+          ${ref(textareaRefCallback)}
           .value=${props.draft}
           dir=${detectTextDirection(props.draft)}
           ?disabled=${!canCompose}
@@ -1952,6 +1932,7 @@ export function renderChat(props: ChatProps) {
           </div>
 
           <div class="agent-chat__toolbar-right">
+            ${props.composerSelectors ?? nothing}
             ${nothing /* search hidden for now */}
             <button
               class="btn btn--ghost"
@@ -2052,27 +2033,65 @@ function groupMessages(items: ChatItem[]): Array<ChatItem | MessageGroup> {
   return result;
 }
 
+type HistoryItemsMemo = {
+  historyRef: unknown[];
+  historyLen: number;
+  historyStart: number;
+  historyEnd: number;
+  projectionRunId: string | null;
+  showToolCalls: boolean;
+  searchKey: string;
+  items: ChatItem[];
+};
+let historyItemsMemo: HistoryItemsMemo | null = null;
+
 function buildChatItems(props: ChatProps, historyStart: number, historyEnd: number): Array<ChatItem | MessageGroup> {
-  const items: ChatItem[] = [];
   const history = Array.isArray(props.messages) ? props.messages : [];
   const tools = Array.isArray(props.toolMessages) ? props.toolMessages : [];
-  const toolOutputs = messagePartsToolOutputs(history.slice(historyStart, historyEnd));
-  for (let i = historyStart; i < historyEnd; i++) {
-    const msg = history[i];
-    const projection = props.messageProjection;
-    const record = msg as { runId?: string; messageParts?: { runId?: string } };
-    if (historyEnd === history.length && projection && (record.runId ?? record.messageParts?.runId) === projection.runId
-      && (msg as { role?: string }).role !== 'user') continue;
-    // Apply search filter if active
-    if (vs.searchOpen && vs.searchQuery.trim() && !messageMatchesSearchQuery(msg, vs.searchQuery)) {
-      continue;
-    }
+  const projectionRunId = historyEnd === history.length && props.messageProjection ? props.messageProjection.runId : null;
+  const searchKey = vs.searchOpen ? vs.searchQuery.trim() : "";
+  const showToolCalls = Boolean(props.showToolCalls);
+  let items: ChatItem[];
+  if (
+    historyItemsMemo &&
+    historyItemsMemo.historyRef === history &&
+    historyItemsMemo.historyLen === history.length &&
+    historyItemsMemo.historyStart === historyStart &&
+    historyItemsMemo.historyEnd === historyEnd &&
+    historyItemsMemo.projectionRunId === projectionRunId &&
+    historyItemsMemo.showToolCalls === showToolCalls &&
+    historyItemsMemo.searchKey === searchKey
+  ) {
+    items = historyItemsMemo.items.slice();
+  } else {
+    items = [];
+    const toolOutputs = messagePartsToolOutputs(history.slice(historyStart, historyEnd));
+    for (let i = historyStart; i < historyEnd; i++) {
+      const msg = history[i];
+      const record = msg as { runId?: string; messageParts?: { runId?: string } };
+      if (projectionRunId && (record.runId ?? record.messageParts?.runId) === projectionRunId
+        && (msg as { role?: string }).role !== 'user') continue;
+      // Apply search filter if active
+      if (searchKey && !messageMatchesSearchQuery(msg, searchKey)) {
+        continue;
+      }
 
-    const rows = messagePartsRenderRows(msg, toolOutputs) ?? [{ partId: null, message: msg }];
-    for (const row of rows) {
-      if (!props.showToolCalls && normalizeMessage(row.message).role.toLowerCase() === 'toolresult') continue;
-      items.push({ kind: 'message', key: row.partId ? `part:${row.partId}` : messageKey(msg, i), message: row.message });
+      const rows = messagePartsRenderRows(msg, toolOutputs) ?? [{ partId: null, message: msg }];
+      for (const row of rows) {
+        if (!showToolCalls && normalizeMessage(row.message).role.toLowerCase() === 'toolresult') continue;
+        items.push({ kind: 'message', key: row.partId ? `part:${row.partId}` : messageKey(msg, i), message: row.message });
+      }
     }
+    historyItemsMemo = {
+      historyRef: history,
+      historyLen: history.length,
+      historyStart,
+      historyEnd,
+      projectionRunId,
+      showToolCalls,
+      searchKey,
+      items: items.slice(),
+    };
   }
   // Streaming belongs only to the latest segment, never to a historical turn.
   if (historyEnd < history.length) return groupMessages(items);
@@ -2101,9 +2120,16 @@ function buildChatItems(props: ChatProps, historyStart: number, historyEnd: numb
       }
     }
     // Incomplete parameters remain process feedback and never a successful tool card.
-    for (const row of projection.parts) if (row.part.type === 'tool_input' && row.part.status !== 'discarded'
-      && !projection.parts.some(p => p.part.type === 'tool_call' && p.part.call.id === (row.part as { toolCallId: string }).toolCallId)) {
-      items.push({ kind: 'message', key: `part:${row.part.id}`, message: { role: 'assistant', content: `${row.part.name ?? '工具'}：正在生成参数（尚未执行）` } });
+    let hasVisibleProjectionRow = false;
+    for (const row of projection.parts) {
+      if (row.part.status !== 'discarded') hasVisibleProjectionRow = true;
+      if (row.part.type === 'tool_input' && row.part.status !== 'discarded'
+        && !projection.parts.some(p => p.part.type === 'tool_call' && p.part.call.id === (row.part as { toolCallId: string }).toolCallId)) {
+        items.push({ kind: 'message', key: `part:${row.part.id}`, message: { role: 'assistant', content: `${row.part.name ?? '工具'}：正在生成参数（尚未执行）` } });
+      }
+    }
+    if (!hasVisibleProjectionRow && !projection.terminal) {
+      items.push({ kind: "reading-indicator", key: `assistant-run:${projection.runId}:waiting` });
     }
     return groupMessages(items);
   }

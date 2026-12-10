@@ -124,6 +124,22 @@ function toAnthropicTools(tools: ToolSchema[]): AnthropicTool[] {
   }));
 }
 
+function anthropicThinkingParams(reasoningEffort: string | undefined, maxTokens: number): {
+  thinking?: { type: 'enabled'; budget_tokens: number };
+  max_tokens: number;
+  temperature?: number;
+} {
+  const budgets: Record<string, number> = { minimal: 1024, low: 2048, medium: 4096, high: 8192 };
+  const budget = reasoningEffort ? budgets[reasoningEffort] : undefined;
+  if (!budget) return { max_tokens: maxTokens };
+  // Anthropic requires max_tokens > budget_tokens and temperature === 1 (or omitted) when thinking is enabled.
+  return {
+    thinking: { type: 'enabled', budget_tokens: budget },
+    max_tokens: Math.max(maxTokens, budget + 2048),
+    temperature: 1,
+  };
+}
+
 export class AnthropicProvider implements LLMProvider {
   projectMessages(messages: Message[], model = this.getDefaultModel()): Message[] {
     return projectProviderMessages(messages, { supportsVision: this.getModelCapabilities(model)?.supportsVision === true, reasoning: 'tool-turn' });
@@ -166,13 +182,15 @@ export class AnthropicProvider implements LLMProvider {
     const anthropicTools = tools.length > 0 ? toAnthropicTools(tools) : undefined;
 
     try {
+      const thinkingConfig = anthropicThinkingParams(options?.reasoningEffort, options?.maxTokens || 4096);
       const { data: response, response: httpResponse } = await this.client.messages.create({
         model,
         system: systemPrompt,
         messages: anthropicMessages,
         tools: anthropicTools,
-        max_tokens: options?.maxTokens || 4096,
-        temperature: options?.temperature ?? 0.0,
+        max_tokens: thinkingConfig.max_tokens,
+        temperature: thinkingConfig.temperature ?? (options?.temperature ?? 0.0),
+        ...(thinkingConfig.thinking ? { thinking: thinkingConfig.thinking } : {}),
       }, { signal: options?.signal }).withResponse();
 
       return { ...this.parseResponse(response), requestId: httpResponse.headers.get('request-id') ?? undefined };
@@ -210,13 +228,15 @@ export class AnthropicProvider implements LLMProvider {
     const anthropicTools = tools.length > 0 ? toAnthropicTools(tools) : undefined;
 
     try {
+      const thinkingConfig = anthropicThinkingParams(options?.reasoningEffort, options?.maxTokens || 4096);
       const stream = await this.client.messages.stream({
         model,
         system: systemPrompt,
         messages: anthropicMessages,
         tools: anthropicTools,
-        max_tokens: options?.maxTokens || 4096,
-        temperature: options?.temperature ?? 0.0,
+        max_tokens: thinkingConfig.max_tokens,
+        temperature: thinkingConfig.temperature ?? (options?.temperature ?? 0.0),
+        ...(thinkingConfig.thinking ? { thinking: thinkingConfig.thinking } : {}),
       }, { signal: options?.signal });
 
       const toolIds = new Map<number, string>();
@@ -240,7 +260,9 @@ export class AnthropicProvider implements LLMProvider {
       }
 
       const finalMessage = await stream.finalMessage();
-      return this.parseResponse(finalMessage);
+      const streamRequestId = (stream as { response?: Response }).response?.headers?.get('request-id')
+        ?? (finalMessage as { _request_id?: string | null })._request_id ?? undefined;
+      return { ...this.parseResponse(finalMessage), ...(streamRequestId ? { requestId: streamRequestId } : {}) };
     } catch (err) {
       const normalized = normalizeProviderError(err, { media });
       const message = normalized.message;

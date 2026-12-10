@@ -5,7 +5,20 @@ import { unsafeHTML } from 'lit/directives/unsafe-html.js';
 import { md, sanitizeMarkdownHtml } from '../markdown.ts';
 
 type Leaf = { key: number; source: string; html: string; structure?: string };
-type Block = Leaf & { references: boolean; children?: Leaf[]; kind?: 'table' | 'ul' | 'ol'; head?: string; start?: string; className?: string };
+type Block = Leaf & { references: boolean; children?: Leaf[]; kind?: 'table' | 'ul' | 'ol'; head?: string; wideTable?: boolean; start?: string; className?: string };
+
+function escapeHtmlText(value: string): string {
+  return value.replace(/[&<>"]/g, ch => ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : '&quot;');
+}
+
+function isUnclosedFence(source: string): boolean {
+  const match = /^([ \t]{0,3})(`{3,}|~{3,})([^\n]*)\n([\s\S]*)$/.exec(source);
+  if (!match) return false;
+  const fenceChar = match[2][0];
+  const fenceLen = match[2].length;
+  const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar === '`' ? '`' : '~'}{${fenceLen},}[ \\t]*\\r?$`, 'm');
+  return !closeRe.test(match[4]);
+}
 
 /** Parser-owned boundaries, never permanent blank-line splits. A growing last
  * block and its predecessor stay mutable (tables, setext, lists and fences).
@@ -64,6 +77,16 @@ export class StreamingMarkdown {
       const group = tokens.slice(start, i);
       const kind = group[0].type === 'table_open' ? 'table' : group[0].type === 'bullet_list_open' ? 'ul' : group[0].type === 'ordered_list_open' ? 'ol' : undefined;
       if (!kind) {
+        // Fast path for large growing unclosed fenced code blocks: avoid expensive
+        // double-escaping + DOMPurify over the entire block on every streaming frame.
+        if (group.length === 1 && group[0].type === 'fence' && source.length > 2048 && isUnclosedFence(source)) {
+          const lang = group[0].info.trim().split(/\s+/)[0] || '';
+          const langClass = lang ? ` class="language-${escapeHtmlText(lang)}"` : '';
+          const langLabel = lang ? `<span class="code-block-lang">${escapeHtmlText(lang)}</span>` : '';
+          const htmlText = `<div class="code-block-wrapper code-block-wrapper--streaming"><div class="code-block-header">${langLabel}</div><pre><code${langClass}>${escapeHtmlText(group[0].content)}</code></pre></div>`;
+          parsed.push({ key, source, references: false, html: htmlText });
+          continue;
+        }
         parsed.push({ key, source, references: source.includes('['), html: sanitizeMarkdownHtml(md.renderer.render(group, md.options, env)) });
         continue;
       }
@@ -73,9 +96,13 @@ export class StreamingMarkdown {
       const children: Leaf[] = [];
       const hasBody = group.some(token => token.type === 'tbody_open');
       let head = '';
+      let headerCols = 0;
       for (let j = 1; j < group.length - 1;) {
         if (kind === 'table' && group[j].type === 'thead_open') {
-          const begin = j++; while (j < group.length && group[j].type !== 'thead_close') j++; j++;
+          const begin = j++; while (j < group.length && group[j].type !== 'thead_close') {
+            if (group[j].type === 'th_open') headerCols++;
+            j++;
+          } j++;
           const header = md.renderer.render(group.slice(begin, j), md.options, env);
           head = sanitizeMarkdownHtml(`<table>${header}</table>`).replace(/^<table>|<\/table>$/g, '');
           continue;
@@ -96,16 +123,20 @@ export class StreamingMarkdown {
       }
       const open = md.renderer.render(group.slice(0, 1), md.options, env);
       const close = md.renderer.render(group.slice(-1), md.options, env);
-      parsed.push({ key, source, references: source.includes('['), kind, children, head,
+      parsed.push({ key, source, references: source.includes('['), kind, children, head, wideTable: kind === 'table' && headerCols >= 4,
         start: group[0].attrGet('start'), className: group[0].attrGet('class'),
         html: open + head + (hasBody ? '<tbody>\n' : '') + children.map(c => c.html).join('') + (hasBody ? '</tbody>\n' : '') + close });
     }
     this.blocks = [...this.stable, ...parsed];
     if (parsed.length > 2) {
       const boundary = parsed[parsed.length - 2].key;
-      const frozenEnv = { references: { ...this.prefixReferences } };
-      md.parse(input.slice(this.offset, boundary), frozenEnv);
-      this.prefixReferences = frozenEnv.references;
+      // Avoid a redundant second md.parse of the frozen slice when no new
+      // link reference definitions appeared in the tail.
+      if (Object.keys(env.references).length !== Object.keys(this.prefixReferences).length) {
+        const frozenEnv = { references: { ...this.prefixReferences } };
+        md.parse(input.slice(this.offset, boundary), frozenEnv);
+        this.prefixReferences = frozenEnv.references;
+      }
       this.stable = [...this.stable, ...parsed.slice(0, -2)];
       this.offset = boundary;
     }
@@ -119,7 +150,7 @@ class StreamingMarkdownDirective extends Directive {
   render(input: string) {
     return html`${repeat(this.parser.update(input), block => block.key, block => {
       const children = repeat(block.children ?? [], child => child.key, child => unsafeHTML(child.html));
-      if (block.kind === 'table') return html`<table>${unsafeHTML(block.head ?? '')}<tbody>${children}</tbody></table>`;
+      if (block.kind === 'table') return html`<div class=${block.wideTable ? 'md-table-scroll md-table-wide' : 'md-table-scroll'}><table>${unsafeHTML(block.head ?? '')}<tbody>${children}</tbody></table></div>`;
       if (block.kind === 'ul') return html`<ul class=${block.className ?? nothing}>${children}</ul>`;
       if (block.kind === 'ol') return html`<ol start=${block.start ?? nothing} class=${block.className ?? nothing}>${children}</ol>`;
       return unsafeHTML(block.html);

@@ -26,6 +26,11 @@ describe("assistant streaming presentation", () => {
     expect(host.querySelectorAll(".chat-bubble")).toHaveLength(1);
     expect(host.querySelector(".chat-text")?.textContent).toContain("最终答案");
     expect(host.textContent).toContain("先检查数据，再给出结论。");
+    // dsh alignment: streaming thinking defaults to collapsed single-line live ticker
+    const details = host.querySelector(".chat-thinking-disclosure") as HTMLDetailsElement | null;
+    expect(details?.open).toBe(false);
+    expect(details?.querySelector("summary")?.textContent).toContain("正在整理结论");
+    expect(details?.querySelector("summary")?.textContent).toContain("先检查数据，再给出结论。");
   });
 
   it("renders the same response container before answer text starts", async () => {
@@ -136,5 +141,88 @@ describe("assistant reply directives in rendered Markdown", () => {
     expect(mixed.text?.textContent).not.toContain("[[reply_to:wanted]]");
     expect(mixed.text?.textContent).not.toContain("[[reply_to:hidden]]");
     expect(mixed.text?.textContent).toContain("正文");
+  });
+
+  it("renders dsh-style bottom action row for assistant without top-right expand chrome", () => {
+    const host = document.createElement("div");
+    render(
+      renderMessageGroup(
+        {
+          kind: "group",
+          key: "assistant-footer",
+          role: "assistant",
+          timestamp: new Date(2026, 11, 10, 9, 21).getTime(),
+          isStreaming: false,
+          messages: [
+            {
+              key: "m-footer",
+              message: {
+                role: "assistant",
+                content: "升级建议正文",
+                usage: { prompt_tokens: 280_000, completion_tokens: 11_000 },
+              },
+            },
+          ],
+        },
+        { showReasoning: false, onOpenSidebar: () => {} },
+      ),
+      host,
+    );
+    expect(host.querySelector(".chat-expand-btn")).toBeNull();
+    expect(host.querySelector(".chat-bubble-actions")).toBeNull();
+    const footer = host.querySelector(".chat-group-footer--assistant");
+    expect(footer).toBeTruthy();
+    expect(footer?.querySelector(".chat-copy-btn")).toBeTruthy();
+    expect(footer?.querySelector(".dsh-turn-usage")?.textContent).toContain("用量 291K tok");
+    expect(footer?.querySelector(".chat-group-timestamp")?.textContent?.trim()).toBe("09:21");
+    expect(footer?.querySelector(".chat-sender-name")).toBeNull();
+  });
+
+  it("places verified resource link chips between assistant prose and footer and hides them while streaming", () => {
+    const settledHost = document.createElement("div");
+    render(
+      renderMessageGroup(
+        {
+          kind: "group",
+          key: "assistant-links",
+          role: "assistant",
+          timestamp: new Date(2026, 11, 10, 9, 25).getTime(),
+          isStreaming: false,
+          messages: [{ key: "m-link", message: { role: "assistant", content: "mysql3306 (id=1) 连接数正常" } }],
+        },
+        {
+          showReasoning: false,
+          backLinks: [{ kind: "instance", id: 1, name: "mysql3306" }],
+        },
+      ),
+      settledHost,
+    );
+    const messagesEl = settledHost.querySelector(".chat-group-messages");
+    const linkRow = settledHost.querySelector(".chat-link-row");
+    const footer = settledHost.querySelector(".chat-group-footer--assistant");
+    expect(linkRow).toBeTruthy();
+    expect(footer).toBeTruthy();
+    expect(linkRow?.nextElementSibling).toBe(footer);
+    expect(messagesEl?.contains(linkRow!)).toBe(true);
+
+    const streamingHost = document.createElement("div");
+    render(
+      renderMessageGroup(
+        {
+          kind: "group",
+          key: "assistant-links-streaming",
+          role: "assistant",
+          timestamp: new Date(2026, 11, 10, 9, 25).getTime(),
+          isStreaming: true,
+          messages: [{ key: "m-link-s", message: { role: "assistant", content: "mysql3306" } }],
+        },
+        {
+          showReasoning: false,
+          backLinks: [{ kind: "instance", id: 1, name: "mysql3306" }],
+        },
+      ),
+      streamingHost,
+    );
+    expect(streamingHost.querySelector(".chat-link-row")).toBeNull();
   });
 });

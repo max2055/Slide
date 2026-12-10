@@ -6,11 +6,12 @@ import { parseAgentSessionKey } from "./session-key.ts";
 import { t } from "../i18n/index.ts";
 import { getSafeLocalStorage } from "./local-storage.ts";
 import { refreshChatAvatar } from "./app-chat.ts";
+import { ACCESS_EXPIRED_MESSAGE } from "./direct-gateway.ts";
 import { shouldRenderLoginGate } from "./auth-gate.ts";
 import { canAccessSettingsItem, settingsItemById } from "./settings-navigation.ts";
 
 function runUpdate(_state: unknown) { /* noop */ }
-import { renderChatControls, renderChatMobileToggle, renderChatSessionSelect } from "./app-render.helpers.ts";
+import { renderChatComposerSelectors, renderChatControls, renderChatMobileToggle, renderChatSessionSelect } from "./app-render.helpers.ts";
 import {
   hasSlidePermission,
 } from "./app-settings.ts";
@@ -897,6 +898,7 @@ export function renderApp(state: AppViewState) {
               modelCatalog: state.chatModelCatalog,
               modelsLoading: state.chatModelsLoading,
               modelOverrides: state.chatModelOverrides,
+              composerSelectors: renderChatComposerSelectors(state),
               queue: state.chatQueue,
               manualRefreshInFlight: state.chatManualRefreshInFlight,
               newMessagesBelow: state.chatNewMessagesBelow,
@@ -947,8 +949,15 @@ export function renderApp(state: AppViewState) {
               onSend: () => state.handleSendChat(),
               onAbort: () => state.handleAbortChat(),
               onNewSession: () => state.handleSendChat("/new", { restoreDraft: true }),
+              onReconnect: () => {
+                state.client?.reconnect();
+              },
               onRefresh: () => {
-                if (!state.connected && state.connectionError === '连接失败，请点击重试') {
+                if (
+                  !state.connected &&
+                  (state.connectionError === '连接失败，请点击重试' ||
+                    state.connectionError === ACCESS_EXPIRED_MESSAGE)
+                ) {
                   state.client?.reconnect();
                   return;
                 }

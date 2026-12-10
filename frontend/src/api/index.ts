@@ -208,6 +208,26 @@ class ApiClient {
     }
   }
 
+  /**
+   * Explicitly refresh the access token through the shared single-flight lock.
+   * Returns immediately if another caller/tab already rotated the token, and
+   * never replays a refresh whose previous outcome was uncertain.
+   */
+  async refreshAccessToken(expectedCurrentToken?: string | null): Promise<string | null> {
+    const currentToken = this.getToken();
+    if (expectedCurrentToken !== undefined && currentToken && currentToken !== expectedCurrentToken) {
+      return currentToken;
+    }
+    if (!this.getRefreshToken()) return null;
+    if (sessionStorage.getItem('slide-refresh-uncertain')) return null;
+    if (!this.refreshPromise) {
+      this.refreshPromise = this.attemptTokenRefresh().finally(() => {
+        this.refreshPromise = null;
+      });
+    }
+    return this.refreshPromise;
+  }
+
   async fetchResponseWithAuth(url: string, { refreshAccess = true, ...options }: AuthFetchOptions = {}): Promise<Response> {
     const executeFetch = (token: string | null) => {
       const headers = new Headers(options.headers || {});

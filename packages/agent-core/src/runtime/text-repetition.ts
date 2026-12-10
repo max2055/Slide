@@ -9,7 +9,7 @@ export function repetitionRequested(request: string): boolean {
 export function structuredText(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.startsWith('```') && !trimmed.replace(/```[^]*?```/gu, '').trim()) return true;
-  if (/^(?:SELECT\b|WITH\b|INSERT\b|CREATE\b|UPDATE\b|DELETE\b)/iu.test(trimmed)) return true;
+  if (/^(?:SELECT\b[\s\S]*\bFROM\b|WITH\b[\s\S]*\bAS\s*\(|INSERT\s+INTO\b|CREATE\s+(?:TABLE|INDEX|VIEW|DATABASE|FUNCTION|TRIGGER|PROCEDURE|OR\s+REPLACE)\b|UPDATE\s+\S+\s+SET\b|DELETE\s+FROM\b)/iu.test(trimmed)) return true;
   try { if (/^[{[]/u.test(trimmed)) { JSON.parse(trimmed); return true; } } catch { /* prose may begin with a bracket */ }
   const lines = trimmed.split('\n').filter(line => line.trim());
   return lines.length > 1 && lines.every(line => /^\s*(?:\||\d{4}-\d\d-\d\d|\[?(?:INFO|WARN|ERROR|DEBUG)\b)/iu.test(line));

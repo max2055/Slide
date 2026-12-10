@@ -86,14 +86,23 @@ function validateParts(parts: ProjectedPart[]): void {
   const ids = new Set<string>();
   for (const entry of parts) { validatePart(entry); if (ids.has(entry.part.id)) throw new Error('DUPLICATE_PROJECTION_PART'); ids.add(entry.part.id); }
 }
-export function restoreMessageProjection(value: unknown): MessageProjection {
+export function assertValidMessageProjection(value: unknown): MessageProjection {
   const state = value as MessageProjection;
   if (!state || state.version !== 1 || !identity(state.runId) || !ordinal(state.attempt) || !ordinal(state.sequence)
     || !phases.includes(state.phase) || state.runState !== undefined && !['running', 'saving', ...terminal].includes(state.runState)
     || state.terminal !== undefined && !terminal.includes(state.terminal)
     || state.terminal === 'completed' && !evidence(state.durable)) throw new Error('INVALID_PROJECTION_SNAPSHOT');
   validateParts(state.parts);
-  return structuredClone(state);
+  return state;
+}
+export function validMessageProjection(value: unknown, runId?: string): value is MessageProjection {
+  try {
+    const state = assertValidMessageProjection(value);
+    return runId === undefined || state.runId === runId;
+  } catch { return false; }
+}
+export function restoreMessageProjection(value: unknown): MessageProjection {
+  return structuredClone(assertValidMessageProjection(value));
 }
 function validateOperation(op: ProjectionOperation, runId: string): void {
   if (!op || typeof op !== 'object') throw new Error('INVALID_PROJECTION_OP');
@@ -115,7 +124,7 @@ function validateOperation(op: ProjectionOperation, runId: string): void {
       if (!Array.isArray(op.documents)) throw new Error('INVALID_PROJECTION_FACTS');
       for (const doc of op.documents) { readMessageParts({ ...doc, legacy: {} }); if (doc.runId !== runId || !evidence(doc.durable)) throw new Error('INVALID_PROJECTION_FACTS'); }
       break;
-    case 'stream.snapshot': if (restoreMessageProjection(op.snapshot).runId !== runId) throw new Error('INVALID_PROJECTION_RUN'); break;
+    case 'stream.snapshot': if (!validMessageProjection(op.snapshot, runId)) throw new Error('INVALID_PROJECTION_RUN'); break;
     case 'run.terminal': if (!terminal.includes(op.outcome) || op.outcome === 'completed' && !evidence(op.durable)) throw new Error('INVALID_PROJECTION_TERMINAL'); break;
     default: throw new Error('INVALID_PROJECTION_OP');
   }
@@ -133,8 +142,7 @@ export function reduceMessageProjection(state: MessageProjection, value: unknown
   if (!frame || frame.version !== 1 || frame.runId !== state.runId || !ordinal(frame.attempt) || !ordinal(frame.sequence)
     || !Array.isArray(frame.operations) || state.terminal || frame.attempt < state.attempt || frame.sequence <= state.sequence) return state;
   try { frame.operations.forEach(op => validateOperation(op, state.runId)); } catch { return state; }
-  const next = structuredClone(state);
-  next.attempt = frame.attempt; next.sequence = frame.sequence;
+  const next: MessageProjection = { ...state, attempt: frame.attempt, sequence: frame.sequence, parts: state.parts.slice() };
   for (const op of frame.operations) {
     if (next.terminal) break;
     switch (op.type) {
@@ -143,37 +151,53 @@ export function reduceMessageProjection(state: MessageProjection, value: unknown
         if (!next.parts.some(p => p.part.id === op.part.id)) next.parts.push({ messageId: op.messageId, part: { ...structuredClone(op.part), generation: 'open' } });
         break;
       case 'part.append': case 'part.replace': {
-        const p = next.parts.find(p => p.part.id === op.partId)?.part;
-        if (!p || p.generation !== 'open' || p.durable || p.status !== 'partial' || !['text', 'reasoning', 'tool_input', 'runtime_notice'].includes(p.type) || !('text' in p)) break;
-        p.text = op.type === 'part.append' ? (p.text ?? '') + op.text : op.text;
+        const idx = next.parts.findIndex(p => p.part.id === op.partId);
+        if (idx < 0) break;
+        const row = next.parts[idx];
+        const p = row.part;
+        if (p.generation !== 'open' || p.durable || p.status !== 'partial' || !['text', 'reasoning', 'tool_input', 'runtime_notice'].includes(p.type) || !('text' in p)) break;
+        next.parts[idx] = { ...row, part: { ...p, text: op.type === 'part.append' ? (p.text ?? '') + op.text : op.text } };
         break;
       }
-      case 'part.end': { const p = next.parts.find(p => p.part.id === op.partId)?.part; if (p?.generation === 'open') p.generation = 'ended'; break; }
+      case 'part.end': {
+        const idx = next.parts.findIndex(p => p.part.id === op.partId);
+        if (idx >= 0 && next.parts[idx].part.generation === 'open') {
+          const row = next.parts[idx];
+          next.parts[idx] = { ...row, part: { ...row.part, generation: 'ended' } };
+        }
+        break;
+      }
       case 'tool.state': case 'tool.progress': {
         const e = op.event;
-        let row = next.parts.find(p => p.part.id === op.partId);
-        if (row && (row.messageId !== op.messageId || row.part.type !== 'tool_call' || row.part.call.id !== e.toolCallId)) break;
-        const prior = row?.part.tool;
+        const existingIdx = next.parts.findIndex(p => p.part.id === op.partId);
+        const existingRow = existingIdx >= 0 ? next.parts[existingIdx] : undefined;
+        if (existingRow && (existingRow.messageId !== op.messageId || existingRow.part.type !== 'tool_call' || existingRow.part.call.id !== e.toolCallId)) break;
+        const prior = existingRow?.part.tool;
         if (prior && (prior.name !== e.name || prior.outcome !== undefined && e.outcome !== undefined && prior.outcome !== e.outcome)) break;
         if (prior?.phase === 'persisted') {
-          if (e.phase === 'persisted' && prior.persistedAt === undefined) prior.persistedAt = e.occurredAt;
+          if (e.phase === 'persisted' && prior.persistedAt === undefined && existingRow) {
+            next.parts[existingIdx] = { ...existingRow, part: { ...existingRow.part, tool: { ...prior, persistedAt: e.occurredAt } } };
+          }
           break;
         }
         if (prior && (ranks.indexOf(e.phase) < ranks.indexOf(prior.phase)
           || ['settled', 'persisted'].includes(prior.phase) && e.phase !== 'persisted')) break;
-        if (!row) {
-          row = { messageId: op.messageId, part: { id: op.partId, type: 'tool_call', source: 'fact', status: 'partial', generation: 'ended',
+        const baseRow: ProjectedPart = existingRow
+          ? { ...existingRow, part: { ...existingRow.part, ...(existingRow.part.type === 'tool_call' ? { call: { ...existingRow.part.call, function: { ...existingRow.part.call.function } } } : {}) } }
+          : { messageId: op.messageId, part: { id: op.partId, type: 'tool_call', source: 'fact', status: 'partial', generation: 'ended',
             call: { id: e.toolCallId, type: 'function', function: { name: e.name, arguments: JSON.stringify(e.args ?? {}) } } } };
-          next.parts.push(row);
-        }
-        // A complete provider call supersedes its display-only JSON fragments.
-        next.parts = next.parts.filter(p => p.part.type !== 'tool_input' || p.part.toolCallId !== e.toolCallId);
-        row.part.tool = { ...prior, ...structuredClone(e), outcome: e.outcome ?? prior?.outcome,
+        baseRow.part.tool = { ...prior, ...structuredClone(e), outcome: e.outcome ?? prior?.outcome,
           args: e.args ?? prior?.args, preview: e.preview ?? prior?.preview, progress: e.progress ?? prior?.progress, startedAt: prior?.startedAt ?? e.startedAt,
           settledAt: prior?.settledAt ?? (e.phase === 'settled' ? e.occurredAt : undefined),
           persistedAt: prior?.persistedAt ?? (e.phase === 'persisted' ? e.occurredAt : undefined) };
-        if (row.part.type === 'tool_call' && e.args) row.part.call.function.arguments = JSON.stringify(e.args);
-        if (e.phase === 'persisted') { row.part.durable = structuredClone(op.durable); row.part.status = 'completed'; }
+        if (baseRow.part.type === 'tool_call' && e.args) baseRow.part.call.function.arguments = JSON.stringify(e.args);
+        if (e.phase === 'persisted') { baseRow.part.durable = structuredClone(op.durable); baseRow.part.status = 'completed'; }
+        if (existingIdx >= 0) next.parts[existingIdx] = baseRow;
+        else next.parts.push(baseRow);
+        // A complete provider call supersedes its display-only JSON fragments.
+        if (next.parts.some(p => p.part.type === 'tool_input' && p.part.toolCallId === e.toolCallId)) {
+          next.parts = next.parts.filter(p => p.part.type !== 'tool_input' || p.part.toolCallId !== e.toolCallId);
+        }
         break;
       }
       case 'stream.reset': {
@@ -216,7 +240,7 @@ export function reduceMessageProjection(state: MessageProjection, value: unknown
       }
       case 'run.terminal':
         next.terminal = op.outcome; next.runState = op.outcome; next.error = op.error; next.durable = structuredClone(op.durable);
-        for (const p of next.parts) p.part.generation = 'ended';
+        next.parts = next.parts.map(p => p.part.generation === 'ended' ? p : { ...p, part: { ...p.part, generation: 'ended' } });
         break;
     }
   }

@@ -39,3 +39,70 @@ it('correlates each concurrent batch member without serializing tool IDs or argu
   expect(events.filter(e => e.type === 'tool.returned').map(e => e.toolIndex).sort()).toEqual([1, 2]);
   expect(JSON.stringify(events)).not.toMatch(/private|secret/);
 });
+
+it('forwards prototype method onToolInput from AgentHook subclasses during streaming', async () => {
+  const receivedToolDeltas: Record<string, unknown>[] = [];
+  class StreamingHook extends NoopHook {
+    override wantsStreaming() { return true; }
+    async onToolInput(_ctx: any, delta: Record<string, unknown>) {
+      receivedToolDeltas.push(delta);
+    }
+  }
+  let calls = 0;
+  const tools = new ToolRegistry();
+  tools.register({
+    name: 'inspect', description: 'inspect', parameters: { type: 'object', properties: {} },
+    readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => 'done',
+  });
+  const provider: LLMProvider = {
+    getDefaultModel: () => 'fixture',
+    chat: async () => { throw new Error('unused'); },
+    chatStream: async (_msgs, _tools, callbacks) => {
+      if (calls++ === 0) {
+        await callbacks.onToolCallDelta?.({ index: 0, id: 'tc-1', name: 'inspect', argumentsChunk: '{"k":1}' });
+        return {
+          content: null, finishReason: 'tool_calls', shouldExecuteTools: true, hasToolCalls: true, usage: {},
+          toolCalls: [{ id: 'tc-1', name: 'inspect', arguments: { k: 1 } }],
+        };
+      }
+      await callbacks.onContentDelta('all good');
+      return { content: 'all good', finishReason: 'stop', toolCalls: [], shouldExecuteTools: false, hasToolCalls: false, usage: {} };
+    },
+  };
+  const result = await new AgentRunner(provider).run({
+    initialMessages: [{ role: 'user', content: 'run inspect' }],
+    tools,
+    model: 'test',
+    hook: new StreamingHook(),
+    maxIterations: 4,
+    maxToolResultChars: 100,
+  });
+  expect(result.stopReason).toBe('completed');
+  expect(receivedToolDeltas.length).toBeGreaterThan(0);
+  expect(receivedToolDeltas[0]).toMatchObject({ id: 'tc-1', name: 'inspect' });
+});
+
+it('emits onCandidateRejected only once when repetition exhausts recovery budget', async () => {
+  let rejectCount = 0;
+  const hook = Object.assign(new NoopHook(), {
+    onCandidateRejected: async () => { rejectCount++; },
+  });
+  const provider: LLMProvider = {
+    getDefaultModel: () => 'fixture',
+    chatStream: async () => { throw new Error('unused'); },
+    chat: async () => ({
+      content: '重复输出片段用于触发监督拒收。'.repeat(25),
+      finishReason: 'stop', toolCalls: [], shouldExecuteTools: false, hasToolCalls: false, usage: {},
+    }),
+  };
+  const result = await new AgentRunner(provider).run({
+    initialMessages: [{ role: 'user', content: 'test' }],
+    tools: new ToolRegistry(),
+    model: 'test',
+    hook,
+    maxIterations: 1,
+    maxToolResultChars: 100,
+  });
+  expect(result.stopReason).not.toBe('completed');
+  expect(rejectCount).toBe(1);
+});

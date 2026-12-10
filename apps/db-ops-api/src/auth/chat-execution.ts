@@ -24,10 +24,18 @@ export class ChatExecution {
       if (this.checking) return;
       this.checking = true;
       void this.check().catch(() => undefined).finally(() => { this.checking = false; });
-    }, 5000);
+    }, 5_000);
     this.monitor.unref();
     parentSignal?.addEventListener('abort', this.cancel, { once: true });
     if (parentSignal?.aborted) this.cancel();
+  }
+  /** Fast in-memory check for high-frequency token callbacks (zero DB queries).
+   * Full DB revalidation runs at model/tool/commit boundaries and on the monitor cycle. */
+  checkFast(): void {
+    this.controller.signal.throwIfAborted();
+    try {
+      assertChatCredential(this.actor, true);
+    } catch (error) { this.controller.abort(error); throw error; }
   }
   async check(): Promise<void> {
     this.controller.signal.throwIfAborted();
@@ -81,9 +89,9 @@ export function guardedChatProvider(provider: LLMProvider, beforeRequest?: (tool
       const { scope, signal } = await prepare(tools, options);
       return provider.chatStream(messages, tools, {
         ...callbacks,
-        onContentDelta: async delta => { await scope?.check(); await callbacks.onContentDelta(delta); },
-        onThinkingDelta: async delta => { await scope?.check(); await callbacks.onThinkingDelta?.(delta); },
-        onToolCallDelta: async delta => { await scope?.check(); await callbacks.onToolCallDelta?.(delta); },
+        onContentDelta: async delta => { scope?.checkFast(); await callbacks.onContentDelta(delta); },
+        onThinkingDelta: async delta => { scope?.checkFast(); await callbacks.onThinkingDelta?.(delta); },
+        onToolCallDelta: async delta => { scope?.checkFast(); await callbacks.onToolCallDelta?.(delta); },
       }, { ...options, signal });
     },
   };

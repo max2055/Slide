@@ -15,7 +15,7 @@ import type {
   ToolCard,
 } from "../types/chat-types.ts";
 import { agentLogoUrl } from "../views/agents-utils.ts";
-import { renderCopyAsMarkdownButton } from "./copy-as-markdown.ts";
+import { renderCopyAsMarkdownButton, renderCopyButton } from "./copy-as-markdown.ts";
 import { extractThinkingCached } from "./message-extract.ts";
 import {
   isToolResultMessage,
@@ -31,6 +31,8 @@ import {
   renderToolCard,
   renderToolPreview,
 } from "./tool-cards.ts";
+import { firstReasoningLine, inferReasoningVerb, latestCompletedReasoningLine, resolveChatToolIcon } from "./turn-process.ts";
+import { renderResourceLinks, type VerifiedResource } from "./resource-links.ts";
 
 type AssistantAttachmentAvailability =
   | { status: "checking" }
@@ -111,13 +113,14 @@ export function renderStreamingGroup(
   thinkingComplete = false,
 ) {
   const timestamp = new Date(startedAt).toLocaleTimeString([], {
-    hour: "numeric",
+    hour: "2-digit",
     minute: "2-digit",
+    hour12: false,
   });
   const name = assistant?.name ?? "Assistant";
 
   return html`
-    <div class="chat-group assistant">
+    <div class="chat-group assistant" data-streaming>
       ${renderAvatar("assistant", assistant, basePath)}
       <div class="chat-group-messages">
         ${renderGroupedMessage(
@@ -145,12 +148,34 @@ export function renderStreamingGroup(
 }
 
 function renderThinkingDisclosure(text: string, complete: boolean) {
+  const summary = complete ? firstReasoningLine(text) : latestCompletedReasoningLine(text);
+  const running = !complete;
+  const label = running ? inferReasoningVerb(text) : "思考过程";
   return html`
-    <details class="chat-thinking-disclosure" ?open=${!complete}>
+    <details
+      class="chat-thinking-disclosure"
+      data-state=${running ? "running" : "ok"}
+    >
       <summary>
-        <span class="chat-thinking-disclosure__icon" aria-hidden="true">${icons['brain']}</span>
-        <span class="chat-thinking-disclosure__label">思考过程</span>
-        <span class="chat-thinking-disclosure__status">${complete ? "已完成" : "思考中..."}</span>
+        <span class="dsh-row-leading" aria-hidden="true">
+          <span class="dsh-row-leading__icon">${icons['dsh-think']}</span>
+          <span class="dsh-row-leading__chevron">${icons['dsh-chevron']}</span>
+        </span>
+        <span class="chat-thinking-disclosure__label">
+          ${running && !summary
+            ? html`<span class="dsh-shimmer is-active" data-text=${label}><span class="dsh-shimmer__base">${label}</span></span>`
+            : label}
+        </span>
+        ${summary
+          ? html`
+              <span class="dsh-row-dot" aria-hidden="true">·</span>
+              <span class="chat-thinking-disclosure__summary" ?data-streaming=${running}>
+                <span class="dsh-shimmer ${running ? "is-active" : ""}" data-text=${summary}>
+                  <span class="dsh-shimmer__base">${summary}</span>
+                </span>
+              </span>
+            `
+          : nothing}
       </summary>
       <div class="chat-thinking-disclosure__body">${text}</div>
     </details>
@@ -178,6 +203,7 @@ export function renderMessageGroup(
     embedSandboxMode?: EmbedSandboxMode;
     allowExternalEmbedUrls?: boolean;
     contextWindow?: number | null;
+    backLinks?: readonly VerifiedResource[];
     onDelete?: () => void;
   },
 ) {
@@ -201,15 +227,32 @@ export function renderMessageGroup(
           ? "tool"
           : "other";
   const timestamp = new Date(group.timestamp).toLocaleTimeString([], {
-    hour: "numeric",
+    hour: "2-digit",
     minute: "2-digit",
+    hour12: false,
   });
 
   // Aggregate usage/cost/model across all messages in the group
   const meta = extractGroupMeta(group, opts.contextWindow ?? null);
+  const userCopyText =
+    normalizedRole === "user"
+      ? group.messages
+          .map(({ message }) => joinMessageText(normalizeMessage(message).content).trim())
+          .filter(Boolean)
+          .join("\n\n")
+      : "";
+  const assistantCopyText =
+    normalizedRole === "assistant" && !group.isStreaming
+      ? group.messages
+          .map(({ message }) =>
+            prepareAssistantMarkdown(joinMessageText(normalizeMessage(message).content)).trim(),
+          )
+          .filter(Boolean)
+          .join("\n\n")
+      : "";
 
   return html`
-    <div class="chat-group ${roleClass}">
+    <div class="chat-group ${roleClass}" ?data-streaming=${group.isStreaming}>
       ${renderAvatar(
         group.role,
         {
@@ -242,14 +285,34 @@ export function renderMessageGroup(
             opts.onOpenSidebar,
           ),
         )}
-        <div class="chat-group-footer">
-          <span class="chat-sender-name">${who}</span>
-          <span class="chat-group-timestamp">${timestamp}</span>
-          ${renderMessageMeta(meta)}
-          ${opts.onDelete
-            ? renderDeleteButton(opts.onDelete, normalizedRole === "user" ? "left" : "right")
-            : nothing}
-        </div>
+        ${normalizedRole === "assistant" && !group.isStreaming
+          ? renderResourceLinks(opts.backLinks)
+          : nothing}
+        ${normalizedRole === "assistant"
+          ? html`
+              <div class="chat-group-footer chat-group-footer--assistant">
+                ${assistantCopyText ? renderCopyAsMarkdownButton(assistantCopyText) : nothing}
+                ${renderMessageMeta(meta)}
+                <span class="chat-group-timestamp">${timestamp}</span>
+                ${opts.onDelete ? renderDeleteButton(opts.onDelete, "right") : nothing}
+              </div>
+            `
+          : normalizedRole === "user"
+            ? html`
+                <div class="chat-group-footer chat-group-footer--user">
+                  <span class="chat-group-timestamp">${timestamp}</span>
+                  ${userCopyText ? renderCopyButton(userCopyText, "复制") : nothing}
+                  ${opts.onDelete ? renderDeleteButton(opts.onDelete, "left") : nothing}
+                </div>
+              `
+            : html`
+                <div class="chat-group-footer">
+                  <span class="chat-sender-name">${who}</span>
+                  <span class="chat-group-timestamp">${timestamp}</span>
+                  ${renderMessageMeta(meta)}
+                  ${opts.onDelete ? renderDeleteButton(opts.onDelete, "right") : nothing}
+                </div>
+              `}
       </div>
     </div>
   `;
@@ -260,6 +323,7 @@ export function renderMessageGroup(
 type GroupMeta = {
   input: number;
   output: number;
+  total: number;
   cacheRead: number;
   cacheWrite: number;
   cost: number;
@@ -270,6 +334,7 @@ type GroupMeta = {
 function extractGroupMeta(group: MessageGroup, contextWindow: number | null): GroupMeta | null {
   let input = 0;
   let output = 0;
+  let total = 0;
   let cacheRead = 0;
   let cacheWrite = 0;
   let cost = 0;
@@ -284,8 +349,13 @@ function extractGroupMeta(group: MessageGroup, contextWindow: number | null): Gr
     const usage = m.usage as Record<string, number> | undefined;
     if (usage) {
       hasUsage = true;
-      input += usage.input ?? usage.inputTokens ?? 0;
-      output += usage.output ?? usage.outputTokens ?? 0;
+      const msgIn = usage.input ?? usage.inputTokens ?? usage.prompt_tokens ?? usage.promptTokens ?? 0;
+      const msgOut =
+        usage.output ?? usage.outputTokens ?? usage.completion_tokens ?? usage.completionTokens ?? 0;
+      const msgTotal = usage.total ?? usage.totalTokens ?? usage.total_tokens ?? msgIn + msgOut;
+      input += msgIn;
+      output += msgOut;
+      total += msgTotal;
       cacheRead += usage.cacheRead ?? usage.cache_read_input_tokens ?? 0;
       cacheWrite += usage.cacheWrite ?? usage.cache_creation_input_tokens ?? 0;
     }
@@ -305,16 +375,16 @@ function extractGroupMeta(group: MessageGroup, contextWindow: number | null): Gr
   const contextPercent =
     contextWindow && input > 0 ? Math.min(Math.round((input / contextWindow) * 100), 100) : null;
 
-  return { input, output, cacheRead, cacheWrite, cost, model, contextPercent };
+  return { input, output, total, cacheRead, cacheWrite, cost, model, contextPercent };
 }
 
-/** Compact token count formatter (e.g. 128000 → "128k"). */
+/** Compact token count formatter (e.g. 291000 → "291K"). */
 function fmtTokens(n: number): string {
   if (n >= 1_000_000) {
     return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
   }
   if (n >= 1_000) {
-    return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+    return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
   }
   return String(n);
 }
@@ -324,53 +394,30 @@ function renderMessageMeta(meta: GroupMeta | null) {
     return nothing;
   }
 
-  const parts: Array<ReturnType<typeof html>> = [];
-
-  // Token counts: ↑input ↓output
-  if (meta.input) {
-    parts.push(html`<span class="msg-meta__tokens">↑${fmtTokens(meta.input)}</span>`);
-  }
-  if (meta.output) {
-    parts.push(html`<span class="msg-meta__tokens">↓${fmtTokens(meta.output)}</span>`);
-  }
-
-  // Cache: R/W
-  if (meta.cacheRead) {
-    parts.push(html`<span class="msg-meta__cache">R${fmtTokens(meta.cacheRead)}</span>`);
-  }
-  if (meta.cacheWrite) {
-    parts.push(html`<span class="msg-meta__cache">W${fmtTokens(meta.cacheWrite)}</span>`);
-  }
-
-  // Cost
-  if (meta.cost > 0) {
-    parts.push(html`<span class="msg-meta__cost">$${meta.cost.toFixed(4)}</span>`);
-  }
-
-  // Context %
-  if (meta.contextPercent !== null) {
-    const pct = meta.contextPercent;
-    const cls =
-      pct >= 90
-        ? "msg-meta__ctx msg-meta__ctx--danger"
-        : pct >= 75
-          ? "msg-meta__ctx msg-meta__ctx--warn"
-          : "msg-meta__ctx";
-    parts.push(html`<span class="${cls}">${pct}% ctx</span>`);
-  }
-
-  // Model
-  if (meta.model) {
-    // Shorten model name: strip provider prefix if present (e.g. "anthropic/claude-3.5-sonnet" → "claude-3.5-sonnet")
-    const shortModel = meta.model.includes("/") ? meta.model.split("/").pop()! : meta.model;
-    parts.push(html`<span class="msg-meta__model">${shortModel}</span>`);
-  }
-
-  if (parts.length === 0) {
+  const totalTokens = meta.total > 0 ? meta.total : meta.input + meta.output;
+  if (totalTokens <= 0) {
     return nothing;
   }
 
-  return html`<span class="msg-meta">${parts}</span>`;
+  const detailParts: string[] = [];
+  if (meta.input) detailParts.push(`输入 ↑${fmtTokens(meta.input)}`);
+  if (meta.output) detailParts.push(`输出 ↓${fmtTokens(meta.output)}`);
+  if (meta.cacheRead) detailParts.push(`缓存命中 R${fmtTokens(meta.cacheRead)}`);
+  if (meta.cacheWrite) detailParts.push(`缓存写入 W${fmtTokens(meta.cacheWrite)}`);
+  if (meta.contextPercent !== null) detailParts.push(`上下文 ${meta.contextPercent}%`);
+  if (meta.cost > 0) detailParts.push(`$${meta.cost.toFixed(4)}`);
+  if (meta.model) {
+    const shortModel = meta.model.includes("/") ? meta.model.split("/").pop()! : meta.model;
+    detailParts.push(shortModel);
+  }
+  const tooltip = detailParts.join(" · ") || `总用量 ${fmtTokens(totalTokens)} tok`;
+
+  return html`
+    <span class="dsh-turn-usage" title=${tooltip}>
+      <span class="dsh-turn-usage__icon" aria-hidden="true">${icons['dsh-database']}</span>
+      <span>用量 ${fmtTokens(totalTokens)} tok</span>
+    </span>
+  `;
 }
 
 const SKIP_DELETE_CONFIRM_KEY = "slide:skipDeleteConfirm";
@@ -973,20 +1020,6 @@ function jsonSummaryLabel(parsed: unknown): string {
   return "JSON";
 }
 
-function renderExpandButton(markdown: string, onOpenSidebar: (content: SidebarContent) => void) {
-  return html`
-    <button
-      class="btn btn--xs chat-expand-btn"
-      type="button"
-      title="Open in canvas"
-      aria-label="Open in canvas"
-      @click=${() => onOpenSidebar({ kind: "markdown", content: markdown })}
-    >
-      <span class="chat-expand-btn__icon" aria-hidden="true">${icons['panel-right-open']}</span>
-    </button>
-  `;
-}
-
 function renderGroupedMessage(
   message: unknown,
   messageKey: string,
@@ -1043,12 +1076,11 @@ function renderGroupedMessage(
   const markdownBase = extractedText?.trim() ? extractedText : null;
   const streamingThinkingText = opts.thinkingText?.trim() ? opts.thinkingText : null;
   const thinkingDisclosureText = streamingThinkingText ?? extractedThinking;
+  const partThinkingStreaming = (message as { thinkingStreaming?: boolean }).thinkingStreaming === true;
   const thinkingDisclosureComplete = streamingThinkingText
-    ? opts.thinkingComplete ?? false
-    : true;
+    ? (opts.thinkingComplete ?? false)
+    : !partThinkingStreaming;
   const markdown = markdownBase;
-  const canCopyMarkdown = role === "assistant" && Boolean(markdown?.trim());
-  const canExpand = role === "assistant" && Boolean(onOpenSidebar && markdown?.trim());
 
   // Detect pure-JSON messages and render as collapsible block
   const jsonResult = markdown && !opts.isStreaming ? detectJson(markdown) : null;
@@ -1078,34 +1110,48 @@ function renderGroupedMessage(
   const toolSummaryLabel =
     toolNames.length <= 3
       ? toolNames.join(", ")
-      : `${toolNames.slice(0, 2).join(", ")} +${toolNames.length - 2} more`;
+      : `${toolNames.slice(0, 2).join(", ")} +${toolNames.length - 2} 项`;
   const toolPreview =
     markdown && !toolSummaryLabel ? markdown.trim().replace(/\s+/g, " ").slice(0, 120) : "";
   const singleToolCard = toolCards.length === 1 ? toolCards[0] : null;
   const toolMessageLabel = (singleToolCard ? toolLifecycleLabel(singleToolCard) : null) ?? (
     singleToolCard && !markdown && !hasImages
       ? singleToolCard.outputText?.trim()
-        ? "Tool output"
-        : "Tool call"
-      : "Tool output");
+        ? "返回结果"
+        : "调用参数"
+      : "返回结果");
 
-  const hasActions = canCopyMarkdown || canExpand;
+  const singleToolRunning =
+    singleToolCard?.phase === "planned" ||
+    singleToolCard?.phase === "queued" ||
+    singleToolCard?.phase === "running";
+  const singleToolApproval = Boolean(
+    singleToolCard?.outputText &&
+      (singleToolCard.outputText.includes("APPROVAL_REQUIRED") ||
+        singleToolCard.outputText.includes("APPROVAL_PENDING")),
+  );
+  const singleToolError =
+    singleToolCard?.outcome === "error" ||
+    singleToolCard?.outcome === "unknown" ||
+    singleToolCard?.outcome === "cancelled";
+  const toolRowState = singleToolApproval
+    ? "approval"
+    : singleToolRunning
+      ? "running"
+      : singleToolError
+        ? "error"
+        : "ok";
 
   return html`
     <div class="${bubbleClasses}">
       ${renderReplyPill(normalizedMessage.replyTarget)}
-      ${hasActions
-        ? html`<div class="chat-bubble-actions">
-            ${canExpand ? renderExpandButton(markdown!, onOpenSidebar!) : nothing}
-            ${canCopyMarkdown ? renderCopyAsMarkdownButton(markdown!) : nothing}
-          </div>`
-        : nothing}
       ${isToolMessage
         ? html`
             <div
               class="chat-tool-msg-collapse chat-tool-msg-collapse--manual ${toolMessageExpanded
                 ? "is-open"
                 : ""}"
+              data-state=${toolRowState}
             >
               <button
                 class="chat-tool-msg-summary"
@@ -1113,13 +1159,25 @@ function renderGroupedMessage(
                 aria-expanded=${String(toolMessageExpanded)}
                 @click=${() => opts.onToggleToolMessageExpanded?.(toolMessageDisclosureId)}
               >
-                <span class="chat-tool-msg-summary__icon">${icons['zap']}</span>
-                <span class="chat-tool-msg-summary__label">${toolMessageLabel}</span>
+                <span class="dsh-row-leading" aria-hidden="true">
+                  <span class="dsh-row-leading__icon chat-tool-msg-summary__icon">${icons[resolveChatToolIcon(singleToolCard?.name ?? toolNames[0], singleToolApproval)]}</span>
+                  <span class="dsh-row-leading__chevron">${icons['dsh-chevron']}</span>
+                </span>
                 ${toolSummaryLabel
                   ? html`<span class="chat-tool-msg-summary__names">${toolSummaryLabel}</span>`
-                  : toolPreview
-                    ? html`<span class="chat-tool-msg-summary__preview">${toolPreview}</span>`
-                    : nothing}
+                  : nothing}
+                ${toolSummaryLabel && toolMessageLabel
+                  ? html`<span class="dsh-row-sep" aria-hidden="true"></span>`
+                  : nothing}
+                <span class="chat-tool-msg-summary__label">
+                  <span class="dsh-shimmer ${singleToolRunning ? "is-active" : ""}" data-text=${toolMessageLabel}>
+                    <span class="dsh-shimmer__base">${toolMessageLabel}</span>
+                  </span>
+                </span>
+                ${!toolSummaryLabel && toolPreview
+                  ? html`<span class="dsh-row-sep" aria-hidden="true"></span>
+                      <span class="chat-tool-msg-summary__preview">${toolPreview}</span>`
+                  : nothing}
               </button>
               ${toolMessageExpanded
                 ? html`
