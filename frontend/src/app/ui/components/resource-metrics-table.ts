@@ -87,16 +87,17 @@ export class ResourceMetricsTable extends LitElement {
   private positionRestored = false;
   private async restorePosition() {
     const saved = restoredListState(this.resourceType);
-    if (!saved || this.positionRestored || !this.entries.length || this.searchesStatus && this.pending) return;
-    this.positionRestored = true;
+    if (!saved || this.positionRestored || this.hidden || !this.entries.length || this.searchesStatus && this.pending) return;
     await this.updateComplete;
     await this.renderRoot.querySelector<LitElement>('app-data-table')?.updateComplete;
-    if (!this.isConnected || !restoredListState(this.resourceType)) return;
+    const target = this.renderRoot.querySelector<HTMLButtonElement>(`[data-resource-detail-id="${saved.id}"]`);
+    if (!this.isConnected || this.positionRestored || this.hidden || restoredListState(this.resourceType)?.id !== saved.id) return;
+    this.positionRestored = true;
     const scroll = this.renderRoot.querySelector<HTMLElement>('.scroll');
     if (scroll) scroll.scrollLeft = saved.position.left;
     const scroller = this.listScroller();
     if (scroller) scroller.scrollTop = saved.position.top;
-    this.renderRoot.querySelector<HTMLButtonElement>(`[data-resource-detail-id="${saved.id}"]`)?.focus({ preventScroll: true });
+    target?.focus({ preventScroll: true });
   }
   private restoredType = '';
   private readonly accessChanged = () => {
@@ -270,7 +271,7 @@ export class ResourceMetricsTable extends LitElement {
     return {
       monitoring: html`<span class="cell-value" tabindex="0" title=${full} aria-label=${full}><span class="truncated"><app-badge variant=${status.variant}>${status.label}</app-badge></span><span class="full-value" aria-hidden="true">${full}</span></span>`,
       latest_sample: status.sampleAt
-        ? html`<time datetime=${status.sampleAt}>${this.value(time, status.sampleState === 'stale' ? `${time} · 样本已过期` : time)}</time>${status.sampleState === 'stale' ? html`<small>已过期</small>` : nothing}`
+        ? html`<time datetime=${status.sampleAt}>${this.value(status.sampleState === 'stale' ? `已过期 · ${time}` : time)}</time>`
         : this.value(time),
     };
   }

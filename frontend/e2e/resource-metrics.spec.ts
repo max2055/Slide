@@ -217,10 +217,15 @@ for (const width of [375, 768, 1440]) for (const theme of ['light', 'dark']) tes
     await expect(grid.locator('th')).toHaveText(['选择', '序号', identity, '地址', version, '监控状态', '最近有效样本', '操作']);
     await expect(grid.locator('tbody tr').first().locator('.actions button')).toHaveText(['详情', '编辑', probeLabels[type], '删除']);
     await expect(table.locator('.actions details, .mobile-resources')).toHaveCount(0);
-    await expect(grid.locator('tbody tr').first().locator('td').nth(5)).toContainText('样本新鲜');
-    await expect(grid.locator('tbody tr').nth(1).locator('td').nth(5)).toContainText('任务异常');
+    await expect(grid.locator('tbody tr').first().locator('td').nth(5)).toContainText('采集正常');
+    await expect(grid.locator('tbody tr').nth(1).locator('td').nth(5)).toContainText('待检查');
     await expect(grid.locator('tbody tr').nth(1).locator('td').nth(4)).toContainText('未知');
-    await expect(grid.locator('tbody tr').nth(2).locator('td').nth(5)).toContainText('已过期');
+    await expect(grid.locator('tbody tr').nth(2).locator('td').nth(5)).toContainText('待检查');
+    const freshSample = grid.locator('tbody tr').first().locator('time');
+    const staleSample = grid.locator('tbody tr').nth(2).locator('time');
+    await expect(freshSample).not.toContainText('已过期');
+    await expect(staleSample).toHaveAttribute('datetime', '2026-10-20T03:00:00.000Z');
+    await expect(staleSample).toContainText('已过期');
     await expect(grid.locator('tbody tr').first().locator('time:not(.size-observed)')).toHaveAttribute('datetime', '2026-10-20T03:00:00.000Z');
     if (type === 'instance') {
       await page.getByRole('button', { name: '列设置', exact: true }).click();
@@ -308,7 +313,7 @@ for (const [tag, file, , type] of lists) test(`${type} four direct actions and p
     await page.keyboard.press('Escape');
     await expect(actions().getByRole('button', { name: probeLabels[type], exact: true })).toBeFocused();
   } else await expect(page.locator('app-toast-container')).toContainText('隔离测试：目标暂不可达');
-  expect(writes.filter(path => !path.endsWith('/query'))).toEqual([probe]);
+  expect(writes.filter(path => !path.endsWith('/query') && !path.endsWith('/monitoring-summary'))).toEqual([probe]);
   await page.route('**/api/auth/permissions', route => route.fulfill({ json: listViewPermissions }));
   await page.evaluate(permissions => {
     localStorage.setItem('permissions', JSON.stringify(permissions));
@@ -879,6 +884,8 @@ for (const outcome of ['503', 'late success'] as const) {
       localStorage.setItem('slide.control.settings.v1:default', JSON.stringify({ locale: 'zh-CN' }));
     });
     await page.route('**/api/auth/permissions', route => route.fulfill({ json: ['*'] }));
+    await page.route('**/api/resources/instance/*/hertzbeat/metrics', route => route.fulfill({ status: 404 }));
+    await page.route('**/api/monitoring/hertzbeat/capabilities', route => route.fulfill({ json: { monitoringCutover: false } }));
     await page.route('**/__slide/control-ui-config.json', route => route.fulfill({ json: {} }));
     await page.routeWebSocket('**/agent-ws', socket => socket.onMessage(message => {
       if (JSON.parse(String(message)).type === 'auth') socket.send(JSON.stringify({ type: 'auth_ok' }));

@@ -23,6 +23,7 @@ for (const width of [390, 1280]) for (const canBackup of [true, false]) {
           unit: '%', quality: { status: 'good' }, freshness: 'fresh', accuracy: 'exact' }],
       }] } });
     });
+    await page.route('**/api/resources/network-device/7/hertzbeat/metrics', route => route.fulfill({ status: 404 }));
     await page.route('**/api/network-devices/7**', route => {
       const url = new URL(route.request().url()).pathname;
       if (url.endsWith('/backup-schedule')) {

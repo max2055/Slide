@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { createServer } from 'vite';
 import { registerInstanceQueryRoutes } from '../../apps/db-ops-api/src/instance-query-routes.js';
 import { databaseService } from '../../apps/db-ops-api/src/database-service.js';
+import { databaseMonitoringOnly } from '../../apps/db-ops-api/src/monitoring/hertzbeat/database-snapshots.js';
 import { ActorContextService, signAccessToken } from '../../apps/db-ops-api/src/auth/actor-context.js';
 import { createVerifyToken } from '../../apps/db-ops-api/src/auth-middleware.js';
 import { requirePermission } from '../../apps/db-ops-api/src/auth/require-permission.js';
@@ -36,7 +37,7 @@ test.beforeAll(async () => {
   const contexts = new ActorContextService(() => pool as any), secret = randomUUID();
   token = signAccessToken(await contexts.loadActiveActor(991), secret);
   app = Fastify(); const verify = createVerifyToken(secret, contexts);
-  await registerInstanceQueryRoutes(app, verify);
+  await registerInstanceQueryRoutes(app, verify, id => databaseMonitoringOnly(id, pool));
   app.get('/api/database/instances/:id', { preHandler: [verify, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async () => {
     const [rows] = await pool.query('SELECT id,name,db_type,host,port,status FROM database_instances WHERE id=991'); return (rows as any[])[0];
   });
@@ -96,14 +97,14 @@ test('real JWT -> live permissions -> production routes -> MySQL: empty, populat
     expect(after).toEqual(before);
     return { kind, status, reads, before, after };
   };
-  await view.getByRole('tab', { name: '性能与 SQL', exact: true }).focus(); await page.keyboard.press('Enter');
+  await view.getByRole('tab', { name: 'SQL 与会话', exact: true }).focus(); await page.keyboard.press('Enter');
   await expect(view).toContainText('本次查询未返回慢查询记录'); await expect(view).toContainText('MySQL performance_schema');
   await expect(view).toContainText('统计起止时间未知'); await expect(view).not.toContainText('数据库运行良好');
   await capture(page, 'real-mysql-empty-1280-light');
   await pool.query('SELECT SLEEP(1.1) AS max163_slow_sample');
   await view.getByRole('button', { name: '刷新', exact: true }).click();
   await expect(view.locator('tbody')).toContainText('SLEEP'); await capture(page, 'real-mysql-slow-query');
-  const slowQueryReselect = await reselect('topsql', /^慢查询/, 'MySQL performance_schema');
+  const slowQueryReselect = await reselect('topsql', /^慢 SQL/, 'MySQL performance_schema');
   const target = mysql.createConnection({ host: '127.0.0.1', port: Number(process.env.MAX163_TEST_MYSQL_PORT), user: 'root', password: process.env.MAX163_TEST_MYSQL_PASSWORD ?? '' });
   const connection = await target;
   const running = connection.query('SELECT SLEEP(4) AS max163_active_session');
@@ -113,7 +114,7 @@ test('real JWT -> live permissions -> production routes -> MySQL: empty, populat
     await capture(page, 'real-mysql-active-session');
   } finally { await running; await connection.end(); }
   const sessionReselect = await reselect('sessions', /^会话/, '活跃会话快照');
-  await view.getByRole('button', { name: /^慢查询/ }).click();
+  await view.getByRole('button', { name: /^慢 SQL/ }).click();
 
   const deniedUser = `max163_denied_${randomUUID().replaceAll('-', '').slice(0, 8)}`;
   const deniedPassword = randomUUID();
@@ -122,7 +123,7 @@ test('real JWT -> live permissions -> production routes -> MySQL: empty, populat
   try {
     connections.get(991).pool = deniedPool;
     const sourceRefused = page.waitForResponse(r => r.url().endsWith('/api/database/instances/991/topsql') && r.status() === 424);
-    await view.getByRole('button', { name: /^慢查询/ }).click();
+    await view.getByRole('button', { name: /^慢 SQL/ }).click();
     expect(await (await sourceRefused).json()).toEqual({ error: 'SOURCE_PERMISSION_DENIED' });
     await expect(view.getByRole('alert')).toContainText('数据库账号无权读取慢查询统计');
     await expect(view.locator('tbody')).toHaveCount(0);
@@ -132,7 +133,7 @@ test('real JWT -> live permissions -> production routes -> MySQL: empty, populat
   try {
     const denied = page.waitForResponse(r => r.url().endsWith('/api/database/instances/991/topsql') && r.status() === 403);
     // Refreshing the tab goes through the live JWT authorization check.
-    await view.getByRole('button', { name: /^慢查询/ }).click(); await denied;
+    await view.getByRole('button', { name: /^慢 SQL/ }).click(); await denied;
     await expect(view.getByRole('alert')).toContainText('无权'); await expect(view.locator('tbody')).toHaveCount(0);
     await capture(page, 'real-permission-revoked');
   } finally { await pool.query("INSERT INTO instance_permissions (user_id,instance_id,access_level) VALUES (991,991,'read-only')"); }
@@ -153,7 +154,7 @@ for (const kind of ['topsql', 'sessions'] as const) for (const [width, theme] of
     const responses: Record<string, { status: number; json: unknown }> = {
       failed: { status: 500, json: { error: 'UPSTREAM_ERROR' } },
       forbidden: { status: 403, json: { error: 'FORBIDDEN' } },
-      unavailable: { status: 404, json: { error: 'NOT_CONNECTED' } },
+      unavailable: { status: 404, json: { code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE' } },
       'source-unavailable': { status: 503, json: { error: 'SOURCE_UNAVAILABLE' } },
       'source-forbidden': { status: 424, json: { error: 'SOURCE_PERMISSION_DENIED' } },
       malformed: { status: 200, json: {} },
@@ -161,14 +162,14 @@ for (const kind of ['topsql', 'sessions'] as const) for (const [width, theme] of
     await route.fulfill(responses[mode] ?? { status: 200, json: [] });
   });
   const view = await open(page, theme, width);
-  await view.getByRole('tab', { name: '性能与 SQL', exact: true }).focus();
+  await view.getByRole('tab', { name: 'SQL 与会话', exact: true }).focus();
   await page.keyboard.press('Enter');
-  const tab = view.getByRole('button', { name: kind === 'topsql' ? '慢查询' : '会话', exact: true });
+  const tab = view.getByRole('button', { name: kind === 'topsql' ? '慢 SQL' : '会话', exact: true });
   if (kind === 'sessions') { await tab.focus(); await page.keyboard.press('Enter'); }
   await expect(view).toContainText(kind === 'topsql' ? '加载慢查询数据' : '加载会话数据'); await capture(page, `controlled-${kind}-loading-${width}-${theme}`);
   mode = 'empty'; release(); await expect(view).toContainText('本次查询未返回'); await capture(page, `controlled-${kind}-empty-${width}-${theme}`);
   for (const [next, expected] of [
-    ['failed', '读取失败'], ['forbidden', '无权读取'], ['unavailable', '实例未连接'],
+    ['failed', '读取失败'], ['forbidden', '无权读取'], ['unavailable', 'Slide 诊断连接未建立'],
     ['source-unavailable', '统计来源未就绪'], ['source-forbidden', '数据库账号无权读取'],
     ['malformed', '读取失败'], ['network', '读取失败'],
   ]) {

@@ -89,8 +89,10 @@ export const getServerMetricsTool: AnyAgentTool = {
     if (id === null) return { success: false, error: 'serverId 必须为正整数', errorCode: 'INVALID_PARAMETER' };
     if (maxRows === null) return { success: false, error: 'maxRows 必须是 1-100 的整数', errorCode: 'INVALID_PARAMETER' };
     if (range !== undefined && !(RANGES as readonly string[]).includes(range)) return { success: false, error: 'range 无效', errorCode: 'TIME_RANGE_INVALID' };
-    if (args.metricName !== undefined && (typeof args.metricName !== 'string' || !/^[a-z][a-z0-9_.-]{0,127}$/.test(args.metricName))) return { success: false, error: 'metricName 无效', errorCode: 'METRIC_NAME_INVALID' };
-    if (investigationMonitoringEnabled()) {
+    const monitoring = investigationMonitoringEnabled();
+    const metricPattern = monitoring ? /^[a-z][a-z0-9_.-]{0,127}$/ : /^[a-z][a-z0-9_.]{0,127}$/;
+    if (args.metricName !== undefined && (typeof args.metricName !== 'string' || !metricPattern.test(args.metricName))) return { success: false, error: 'metricName 无效', errorCode: 'METRIC_NAME_INVALID' };
+    if (monitoring) {
       if (range === '30d') return { success: false, status: 'error', errorCode: 'HERTZBEAT_RANGE_UNAVAILABLE', error: '当前监控工具支持 1 小时、6 小时、24 小时及 7 天历史查询' };
       try {
         const data = await readInvestigationMetrics(context!.actor!, { type: 'server', id }, {

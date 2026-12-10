@@ -333,7 +333,8 @@ test('controlled loading, server failure and malformed response never claim succ
   await page.route(eventsPath, async route => { await gate; await route.fulfill({ status: 503, json: {} }); });
   try {
     await page.goto(`${env.url}/attention`); const view = page.locator('event-center-page');
-    await expect(view.getByRole('button', { name: '刷新事件' })).toBeDisabled(); await noEmpty(page); await capture(page, 'loading-controlled');
+    await expect(view.locator('hertzbeat-event-list').getByRole('button', { name: '刷新', exact: true })).toBeDisabled();
+    await noEmpty(page); await capture(page, 'loading-controlled');
     release(); await expect(view.getByRole('alert')).toBeVisible(); await noEmpty(page); await capture(page, 'failure-controlled');
     await page.unroute(eventsPath); await page.route(eventsPath, route => route.fulfill({ json: {} }));
     await view.getByRole('button', { name: '刷新事件' }).click(); await expect(view.getByRole('alert')).toContainText('返回格式异常'); await noEmpty(page);
@@ -423,9 +424,9 @@ test('isolated event center denies reads before grants and after revocation', as
 
   await applyPermissions(['alert:view']);
   await expect(view.locator('event-management-page .empty-state')).toBeVisible();
-  expect(reads).toEqual(['GET']);
+  expect(reads).toEqual(['GET', 'GET']);
   await applyPermissions([]);
   await expect(view.locator('app-empty-state[title="无访问权限"]')).toBeVisible(); await noEmpty(page);
-  expect(reads).toEqual(['GET']);
+  expect(reads).toEqual(['GET', 'GET']);
   await capture(page, 'permission-revoked-controlled');
 });

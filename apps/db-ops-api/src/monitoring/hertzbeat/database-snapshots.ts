@@ -16,7 +16,8 @@ export async function databaseMonitoringApp(
   if (row?.db_type === 'mysql' && row.managed && (!activeOnly || managedMysql84Enabled() && row.monitor_state === 'active')) return 'mysql';
 }
 
-export const databaseMonitoringOnly = async (id: number) => Boolean(await databaseMonitoringApp(id));
+export const databaseMonitoringOnly = async (id: number, executor?: Parameters<typeof databaseMonitoringApp>[1]) =>
+  Boolean(await databaseMonitoringApp(id, executor));
 
 type SnapshotKind = 'sessions' | 'topsql' | 'capacity';
 

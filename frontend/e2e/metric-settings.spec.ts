@@ -53,8 +53,10 @@ test('HertzBeat cutover retains current alerts and platform diagnostics while re
   await page.goto('/alerts');
   const center = page.locator('event-center-page');
   await expect(center.getByRole('link', { name: 'HertzBeat 当前告警' })).toBeVisible();
-  await center.getByRole('tab', { name: '平台异常' }).click();
-  await expect(center.getByText('待排查的平台异常')).toBeVisible();
+  await expect(center.getByRole('tab', { name: '平台异常' })).toHaveCount(0);
+  await page.goto('/health?view=health&section=internal-events');
+  await expect(page.getByRole('heading', { name: '内部异常记录' })).toBeVisible();
+  await expect(page.locator('system-events-page').getByText('待排查的平台异常', { exact: true })).toBeVisible();
   await page.goto('/settings/monitoring/metrics');
   const settings = page.locator('settings-shell');
   await expect(settings.getByText('监控配置由监控系统管理')).toBeVisible();

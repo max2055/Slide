@@ -115,9 +115,9 @@ test('alert evidence links the matching alert and diagnosis opens bounded worksp
   expect(alertWrites).toEqual([]);
   await page.goBack();
   await expect(view.getByRole('searchbox')).toHaveValue('Payments');
-  const actions = view.locator('#resource-details tbody tr').filter({ has: page.getByRole('link', { name: 'Payments host', exact: true }) }).locator('.more-actions');
-  await actions.locator('summary').click();
-  await actions.getByRole('link', { name: '只读诊断', exact: true }).click();
+  const actions = view.locator('#resource-details tbody tr').filter({ has: page.getByRole('link', { name: 'Payments host', exact: true }) });
+  await actions.locator('.action-trigger').click();
+  await actions.locator('.resource-action-popover').getByRole('link', { name: '只读诊断', exact: true }).click();
   await expect(page).toHaveURL(/\/workbench\?entry=/);
   const entry = JSON.parse(new URL(page.url()).searchParams.get('entry')!);
   expect(entry.resourceRefs).toEqual([{ type: 'server', id: 11, role: 'primary' }]);
@@ -268,10 +268,12 @@ test('risk actions and full-width evidence table preserve keyboard access', asyn
   const table = view.locator('#resource-details');
   const bounds = await view.evaluate(element => ({ page: element.getBoundingClientRect().width, table: element.shadowRoot!.querySelector('#resource-details')!.getBoundingClientRect().width }));
   expect(bounds.table).toBeCloseTo(bounds.page, 0);
-  const actions = table.locator('.more-actions').first(); await actions.locator('summary').focus(); await page.keyboard.press('Enter');
+  const trigger = table.locator('.action-trigger').first();
+  const actions = table.locator('.resource-action-popover').first();
+  await trigger.focus(); await page.keyboard.press('Enter');
   await expect(actions.getByRole('link', { name: '查看资源', exact: true })).toBeVisible();
   await expect(actions.getByRole('button', { name: '只读诊断', exact: true })).toBeDisabled();
-  await page.keyboard.press('Enter'); await expect(actions).not.toHaveAttribute('open', '');
+  await page.keyboard.press('Escape'); await expect(actions).toBeHidden(); await expect(trigger).toBeFocused();
   await table.getByRole('region', { name: '资源明细与证据' }).focus(); await expect(table.getByRole('region')).toBeFocused();
 });
 

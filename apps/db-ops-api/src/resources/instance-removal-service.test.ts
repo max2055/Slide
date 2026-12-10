@@ -4,6 +4,7 @@ import { InstanceAccessLifecycle, instanceAccessLifecycle } from './instance-acc
 import { InstanceRemovalService, MysqlInstanceRemovalStore, RemovalIntentUncommittedError, RemovalIntentUnknownError, type RemovalStore } from './instance-removal-service.js';
 import mysql from 'mysql2/promise';
 import dmdb from 'dmdb';
+import { dbConnection } from '../db-connection.js';
 import * as targetPolicy from '../security/database-target-policy.js';
 import { CronManager } from '../cron/cron-manager.js';
 import { cronAuthorityService } from '../cron/cron-authority.js';
@@ -176,6 +177,7 @@ describe('instance removal lifecycle', () => {
     const handle = { ping: vi.fn(async () => {}), release: vi.fn() };
     const pool = { getConnection: vi.fn(() => { ready(); return new Promise(resolve => { release = resolve; }); }), end: vi.fn(async () => {}) };
     const create = vi.spyOn(mysql, 'createPool').mockReturnValue(pool as any);
+    const control = vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute: async () => [[]] } as any);
     const policy = vi.spyOn(targetPolicy, 'authorizeDatabaseTarget').mockResolvedValue({ address: '127.0.0.1', port: 1 } as any);
     try {
       const opening = service.addConnection(900002, 'late', { host: '127.0.0.1', port: 1, user: 'fake', password: 'fake', db_type: 'mysql' });
@@ -187,7 +189,7 @@ describe('instance removal lifecycle', () => {
       expect(handle.release).toHaveBeenCalledOnce();
       expect(handle.ping).not.toHaveBeenCalled();
       expect(service.getConnection(900002)).toBeNull();
-    } finally { create.mockRestore(); policy.mockRestore(); }
+    } finally { create.mockRestore(); policy.mockRestore(); control.mockRestore(); }
   });
   it('a missing ID does not poison a future legitimate allocation', async () => {
     const f = fixture();
