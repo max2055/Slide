@@ -163,7 +163,9 @@ export function handleUpdated(host: LifecycleHost, changed: Map<PropertyKey, unk
   if (host.chatLoading || host.chatManualRefreshInFlight || !host.querySelector(".chat-thread")) {
     return;
   }
-  if (!host.chatMessages.length && !host.chatToolMessages.length && !host.chatStream) {
+  const hasProjection = Boolean((host as { chatMessageProjection?: unknown }).chatMessageProjection);
+  const hasThinking = Boolean((host as { chatThinkingText?: string }).chatThinkingText);
+  if (!host.chatMessages.length && !host.chatToolMessages.length && !host.chatStream && !hasProjection && !hasThinking) {
     return;
   }
   if (
@@ -171,6 +173,8 @@ export function handleUpdated(host: LifecycleHost, changed: Map<PropertyKey, unk
     (changed.has("chatMessages") ||
       changed.has("chatToolMessages") ||
       changed.has("chatStream") ||
+      changed.has("chatThinkingText") ||
+      changed.has("chatMessageProjection") ||
       changed.has("chatLoading") ||
       changed.has("tab"))
   ) {

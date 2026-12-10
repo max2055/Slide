@@ -279,18 +279,89 @@ export function clearPendingQueueItemsForRun(host: ChatHost, runId: string | und
   host.chatQueue = host.chatQueue.filter((item) => item.pendingRunId !== runId);
 }
 
+const reconnectingToSendHosts = new WeakSet<object>();
+
 export async function handleSendChat(
-  host: ChatHost,
+  rawHost: ChatHost,
   messageOverride?: string,
   opts?: { restoreDraft?: boolean },
 ) {
-  host = chatSessionHost(host);
+  let host = chatSessionHost(rawHost);
   if (messageOverride?.trim().toLowerCase() === '/new') {
     host.onSlashAction?.('switch-session:');
     return;
   }
   if (!host.connected) {
-    return;
+    const client = host.client as {
+      isAwaitingAccessRefresh?: () => boolean;
+      ensureConnectedAfterAccessExpiry?: () => Promise<boolean>;
+    } | null;
+    if (!client?.isAwaitingAccessRefresh?.() || !client.ensureConnectedAfterAccessExpiry) {
+      return;
+    }
+    if (reconnectingToSendHosts.has(rawHost)) {
+      return;
+    }
+    const pendingDraft = messageOverride ?? host.chatMessage;
+    const pendingAttachments = messageOverride == null ? [...(host.chatAttachments ?? [])] : [];
+    if (!pendingDraft.trim() && pendingAttachments.length === 0) {
+      return;
+    }
+    reconnectingToSendHosts.add(rawHost);
+    let reconnected = false;
+    try {
+      reconnected = await client.ensureConnectedAfterAccessExpiry();
+      if (reconnected) {
+        // Re-bind to the fresh session host after credentials_changed reset stale scopes,
+        // and verify authorized history so allowChatSession clears chatAccessDenied before sending.
+        host = chatSessionHost(rawHost);
+        if ((host as Record<string, unknown>).chatAccessDenied) {
+          await loadChatHistory(host as unknown as ChatState);
+          host = chatSessionHost(rawHost);
+        }
+      }
+    } finally {
+      reconnectingToSendHosts.delete(rawHost);
+    }
+    host = chatSessionHost(rawHost);
+    if (!reconnected || !host.connected || (host as Record<string, unknown>).chatAccessDenied) {
+      return;
+    }
+    if (
+      messageOverride == null &&
+      !host.chatMessage &&
+      !(host.chatAttachments?.length) &&
+      (pendingDraft || pendingAttachments.length > 0)
+    ) {
+      updateChatDraft(host, pendingDraft, pendingAttachments);
+    }
+  } else if ((host as Record<string, unknown>).chatAccessDenied) {
+    if (reconnectingToSendHosts.has(rawHost)) {
+      return;
+    }
+    const pendingDraft = messageOverride ?? host.chatMessage;
+    const pendingAttachments = messageOverride == null ? [...(host.chatAttachments ?? [])] : [];
+    if (!pendingDraft.trim() && pendingAttachments.length === 0) {
+      return;
+    }
+    reconnectingToSendHosts.add(rawHost);
+    try {
+      await loadChatHistory(host as unknown as ChatState);
+    } finally {
+      reconnectingToSendHosts.delete(rawHost);
+    }
+    host = chatSessionHost(rawHost);
+    if (!host.connected || (host as Record<string, unknown>).chatAccessDenied) {
+      return;
+    }
+    if (
+      messageOverride == null &&
+      !host.chatMessage &&
+      !(host.chatAttachments?.length) &&
+      (pendingDraft || pendingAttachments.length > 0)
+    ) {
+      updateChatDraft(host, pendingDraft, pendingAttachments);
+    }
   }
   const previousDraft = host.chatMessage;
   const draftRevision = host.chatDraftRevision;
@@ -463,8 +534,9 @@ function injectCommandResult(host: ChatHost, content: string) {
 }
 
 export async function refreshChat(host: ChatHost, opts?: { scheduleScroll?: boolean; clearNotices?: boolean }) {
-  // Subscribe WS to session for invoke() completion broadcasts (e.g., RCA analysis)
-  try { (host.client as any)?.watchSession?.(host.sessionKey); } catch { /* best-effort */ }
+  // Subscribe WS to session for invoke() completion broadcasts (e.g., RCA analysis).
+  // Skip if auth_ok just re-watched this session to prevent rotating subscriptionId.
+  try { (host.client as any)?.watchSession?.(host.sessionKey, { skipIfAuthOkWatched: true }); } catch { /* best-effort */ }
   await Promise.all([
     loadChatHistory(host as unknown as ChatState, { clearNotices: opts?.clearNotices }),
     loadSessions(host as unknown as SessionsState, {

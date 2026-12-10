@@ -1,5 +1,5 @@
 /** Browser-safe display transport. Its cursor never denotes durable execution. */
-import { reduceMessageProjection, restoreMessageProjection, validProjectionFrame, type MessageProjection, type ProjectionFrame } from './message-projection.js';
+import { reduceMessageProjection, restoreMessageProjection, validMessageProjection, validProjectionFrame, type MessageProjection, type ProjectionFrame } from './message-projection.js';
 
 export const PARTS_STREAM_CAPABILITY = 'parts-stream-v1';
 export interface DisplayCursor { streamEpoch: string; runId: string; turnId: string; toSeq: number; }
@@ -35,7 +35,7 @@ export function readDisplayStreamEvent(value: unknown): DisplayStreamEvent | und
     || !seq(w.fromSeq) || !seq(w.toSeq) || w.fromSeq > w.toSeq) return;
   if (e.type === 'stream.delta' && (!e.projection || e.projection.runId !== w.runId || w.fromSeq === 0)) return;
   if (e.type === 'stream.snapshot') {
-    try { if (restoreMessageProjection(e.snapshot).runId !== w.runId || w.fromSeq !== w.toSeq) return; } catch { return; }
+    if (!validMessageProjection(e.snapshot, w.runId) || w.fromSeq !== w.toSeq) return;
   }
   return e;
 }

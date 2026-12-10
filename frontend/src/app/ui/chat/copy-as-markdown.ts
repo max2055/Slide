@@ -3,9 +3,9 @@ import { icons } from "../../../icons.js";
 
 const COPIED_FOR_MS = 1500;
 const ERROR_FOR_MS = 2000;
-const COPY_LABEL = "Copy as markdown";
-const COPIED_LABEL = "Copied";
-const ERROR_LABEL = "Copy failed";
+const COPY_LABEL = "复制";
+const COPIED_LABEL = "已复制";
+const ERROR_LABEL = "复制失败";
 
 type CopyButtonOptions = {
   text: () => string;
@@ -104,8 +104,8 @@ function createCopyButton(options: CopyButtonOptions): TemplateResult {
       }}
     >
       <span class="chat-copy-btn__icon" aria-hidden="true">
-        <span class="chat-copy-btn__icon-copy">${icons['copy']}</span>
-        <span class="chat-copy-btn__icon-check">${icons['check']}</span>
+        <span class="chat-copy-btn__icon-copy">${icons['dsh-copy']}</span>
+        <span class="chat-copy-btn__icon-check">${icons['dsh-check']}</span>
       </span>
     </button>
   `;

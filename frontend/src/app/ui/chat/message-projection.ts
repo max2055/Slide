@@ -6,7 +6,17 @@ import { reduceDisplayStream, type DisplayStreamEvent, type DisplayStreamState }
 import { chatSessionHost } from '../chat-session-state.ts';
 
 type Host = Record<string, unknown>;
-const projections = new WeakMap<object, { sessionKey: string; runs: Map<string, MessageProjection>; streams: Map<string, DisplayStreamState> }>();
+const projections = new WeakMap<
+  object,
+  {
+    sessionKey: string;
+    runs: Map<string, MessageProjection>;
+    streams: Map<string, DisplayStreamState>;
+    toolSignature?: string;
+    lastToolMessages?: unknown;
+    lastToolById?: unknown;
+  }
+>();
 function session(host: Host) {
   host = chatSessionHost(host);
   const sessionKey = String(host.sessionKey ?? '');
@@ -15,6 +25,18 @@ function session(host: Host) {
     stored = { sessionKey, runs: new Map(), streams: new Map() }; projections.set(host, stored);
   }
   return stored;
+}
+export function clearChatDisplayStream(host: Host, runId?: string): void {
+  const stored = session(host);
+  if (runId) {
+    stored.streams.delete(runId);
+    stored.runs.delete(runId);
+  } else {
+    stored.streams.clear();
+  }
+  stored.toolSignature = undefined;
+  stored.lastToolMessages = undefined;
+  stored.lastToolById = undefined;
 }
 export function getChatProjection(host: Host, runId = String(host.chatRunId ?? '')): MessageProjection | undefined {
   return session(host).runs.get(runId);
@@ -69,14 +91,16 @@ export function hydrateChatProjections(host: Host, messages: unknown[]): void {
 
 /** Existing render inputs are derived copies, never another lifecycle reducer. */
 export function renderChatProjection(host: Host, runId = String(host.chatRunId ?? '')): void {
-  const state = getChatProjection(host, runId);
+  const stored = session(host);
+  const state = stored.runs.get(runId);
   if (!state) return;
+  if (!state.terminal && !host.chatStreamStartedAt) host.chatStreamStartedAt = Date.now();
   host.chatRuntimePhase = state.phase;
   host.chatMessageProjection = state;
   const rows = state.parts.filter(p => p.part.status !== 'discarded');
   const thinking = rows.filter(p => p.part.type === 'reasoning');
   host.chatThinkingText = thinking.map(p => p.part.type === 'reasoning' ? p.part.text ?? '' : '').join('');
-  host.chatThinkingComplete = thinking.every(p => p.part.generation !== 'open');
+  host.chatThinkingComplete = thinking.length === 0 ? true : thinking.every(p => p.part.generation !== 'open');
   const text = rows.filter(p => p.part.type === 'text' || p.part.type === 'runtime_notice');
   const lastTool = rows.reduce((last, p, i) => p.part.type === 'tool_call' ? i : last, -1);
   const tail = text.filter(p => rows.indexOf(p) > lastTool);
@@ -87,6 +111,25 @@ export function renderChatProjection(host: Host, runId = String(host.chatRunId ?
     return { text: 'text' in p.part ? p.part.text : '', ts: tool?.part.tool?.occurredAt ?? 0,
       partId: p.part.id, beforeToolCallId: tool?.part.type === 'tool_call' ? tool.part.call.id : undefined };
   });
+  // Preserve tool array/map references on text-only deltas to prevent redundant Lit updates.
+  const toolSigParts: string[] = [runId];
+  for (const row of rows) {
+    const part = row.part;
+    if (part.type === 'tool_input') toolSigParts.push(`i:${part.id}:${part.text.length}`);
+    else if (part.type === 'tool_call') {
+      const e = part.tool;
+      toolSigParts.push(`t:${part.id}:${e?.phase ?? ''}:${e?.outcome ?? ''}:${e?.occurredAt ?? 0}:${e?.preview?.text.length ?? 0}:${e?.progress ? JSON.stringify(e.progress) : ''}`);
+    }
+  }
+  const toolSignature = toolSigParts.join('|');
+  if (
+    stored.toolSignature === toolSignature &&
+    stored.lastToolMessages === host.chatToolMessages &&
+    stored.lastToolById === host.toolStreamById
+  ) {
+    return;
+  }
+  stored.toolSignature = toolSignature;
   const byId = new Map<string, ToolStreamEntry>();
   const messages: Record<string, unknown>[] = [];
   for (const row of rows) {
@@ -111,4 +154,6 @@ export function renderChatProjection(host: Host, runId = String(host.chatRunId ?
       updatedAt: event?.occurredAt ?? 0, message });
   }
   host.toolStreamById = byId; host.toolStreamOrder = [...byId.keys()]; host.chatToolMessages = messages;
+  stored.lastToolMessages = messages;
+  stored.lastToolById = byId;
 }

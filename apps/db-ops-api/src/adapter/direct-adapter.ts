@@ -307,7 +307,7 @@ export class DirectAdapter implements IAgentEngine {
         idempotencyKey: run.idempotencyKey, state: run.state,
         ...(run.result && (run.result as { completionPending?: boolean }).completionPending ? { result: { completionPending: true } } : {}) } };
     }
-    return this.socketWriter.send(ws, JSON.stringify(payload));
+    return this.socketWriter.send(ws, JSON.stringify(payload), payload);
   }
 
   constructor(opts: DirectAdapterOptions) {
@@ -467,35 +467,76 @@ export class DirectAdapter implements IAgentEngine {
         },
       };
 
+      const sessionAuthLeases = new Map<string, number>();
+      // Keep the streaming hot-path lease bounded to <= 5s so per-token delivery
+      // avoids per-delta SQL while retaining the <= 5s revocation / 1013 SLA.
+      const wsAuthLeaseMs = Math.max(1_000, Math.min(this.heartbeatIntervalMs, 5_000));
+      const grantSessionLease = (key: string) => {
+        if (!key) return;
+        sessionAuthLeases.set(key, Date.now() + wsAuthLeaseMs);
+        while (sessionAuthLeases.size > 64) sessionAuthLeases.delete(sessionAuthLeases.keys().next().value!);
+      };
+      const revokeSessionLease = (key?: string) => {
+        if (key === undefined) sessionAuthLeases.clear();
+        else sessionAuthLeases.delete(key);
+      };
+      const revokeSubscriptionOnAuthError = (error: unknown, key?: string) => {
+        if (error instanceof ChatForbiddenError) {
+          revokeSessionLease();
+          this.displayStreams.unwatch(ws);
+          for (const subscribers of this.sessionSubscribers.values()) subscribers.delete(ws);
+        } else if (error instanceof ChatSessionNotFoundError && key) {
+          revokeSessionLease(key);
+          this.displayStreams.unwatch(ws, key);
+          this.sessionSubscribers.get(key)?.delete(ws);
+        }
+      };
+      const isHotDisplayDelta = (event: {
+        type?: string;
+        projection?: { operations?: Array<{ type?: string; event?: { phase?: string } }> };
+      }): boolean => {
+        if (event.type !== 'stream.delta') return false;
+        const ops = event.projection?.operations;
+        if (!Array.isArray(ops) || ops.length === 0) return false;
+        return ops.every(op =>
+          op.type === 'part.append' ||
+          op.type === 'part.start' ||
+          op.type === 'part.end' ||
+          op.type === 'run.status' ||
+          op.type === 'tool.progress' ||
+          (op.type === 'tool.state' && (op.event?.phase === 'queued' || op.event?.phase === 'running')),
+        );
+      };
+      let authInFlight: Promise<void> | null = null;
+
       const subscribeToSession = (sessionKey: string, subscriptionId?: string) => {
         if (!this.sessionSubscribers.has(sessionKey)) {
           this.sessionSubscribers.set(sessionKey, new Set());
         }
         this.sessionSubscribers.get(sessionKey)!.add(ws);
         if (this.partsPeers.has(ws)) this.displayStreams.watch(ws, sessionKey, subscriptionRequests.get(sessionKey) ?? subscriptionId ?? randomUUID(),
-          event => this.socketWriter.send(ws, JSON.stringify({ ...event, sessionKey })));
+          event => this.socketWriter.send(ws, JSON.stringify({ ...event, sessionKey }), {
+            type: event.type,
+            sessionKey,
+            hotDelta: isHotDisplayDelta(event),
+          }));
       };
 
-      const sendToSession = (sessionKey: string, payload: Record<string, unknown>) => {
+      const sendToSession = (sessionKey: string, payload: Record<string, unknown>, alreadyPublished = false) => {
         const projection = payload.projection as import('@slide/agent-core/message-projection').ProjectionFrame | undefined;
-        if (projection) this.displayStreams.publish(sessionKey, projection);
+        if (projection && !alreadyPublished) this.displayStreams.publish(sessionKey, projection);
         payload = { ...payload, sessionKey };
-        const authorization: Promise<void>[] = [];
         for (const subscriber of this.sessionSubscribers.get(sessionKey) ?? []) {
           if (subscriber.readyState !== WebSocket.OPEN || projection && this.partsPeers.has(subscriber)) continue;
           try {
-            const accepted = this.sendSocketEvent(subscriber, payload);
-            if (accepted && payload.type === 'text_delta' && !this.partsPeers.has(subscriber)) {
-              const pending = this.socketWriter.authorizationTail(subscriber);
-              if (pending) authorization.push(pending);
-            }
+            this.sendSocketEvent(subscriber, payload);
           } catch { /* close logging captures the transport failure */ }
         }
-        if (authorization.length) return Promise.all(authorization);
       };
 
       const clearAuthentication = () => {
         clearTimeout(credentialTimer);
+        revokeSessionLease();
         this.investigationWatches.unwatch(investigationPeer);
         authGeneration += 1;
         authState = 'closed';
@@ -514,44 +555,88 @@ export class DirectAdapter implements IAgentEngine {
         if (ws.readyState === WebSocket.OPEN) ws.close(code, closeReason);
       };
 
-      this.socketWriter.setGuard(ws, async payload => {
+      this.socketWriter.setGuard(ws, payload => {
         const type = String(payload.type ?? '');
         if (type === 'memory.result' && payload.operation === 'memory.stop') {
-          if (!connectionActor) return false;
-          assertChatCredential(connectionActor);
-          await this.actorContexts.revalidateActor(connectionActor);
-          return true;
+          return (async () => {
+            try {
+              if (!connectionActor) return false;
+              assertChatCredential(connectionActor);
+              await this.actorContexts.revalidateActor(connectionActor);
+              return ws.readyState === WebSocket.OPEN && authState === 'authenticated';
+            } catch (error) {
+              if (error instanceof ActorAuthenticationError) closeAfterAuthFailure(4001, 'Unauthorized');
+              else closeAfterAuthFailure(1013, 'Service unavailable');
+              return false;
+            }
+          })();
         }
         if (['auth_ok', 'protocol.error'].includes(type) || type.startsWith('investigation.')
           || type === 'error' && !payload.finalContent && !payload.messageParts && !payload.projection) return true;
         if (!connectionActor || authState !== 'authenticated') return false;
-        const key = typeof payload.sessionKey === 'string' ? payload.sessionKey
-          : (payload.run as { sessionId?: string } | undefined)?.sessionId;
         try {
           assertChatCredential(connectionActor);
-          if (key) await chatDatabaseService.authorizeSession(connectionActor, key, 'read');
-          if (!connectionActor || authState !== 'authenticated') return false;
-          assertChatPermission(await this.actorContexts.revalidateActor(connectionActor));
-          assertChatCredential(connectionActor);
-          return ws.readyState === WebSocket.OPEN && authState === 'authenticated';
-        } catch (error) {
-          if (error instanceof ChatSessionNotFoundError && key) {
-            this.displayStreams.unwatch(ws, key);
-            this.sessionSubscribers.get(key)?.delete(ws);
-          } else {
-            this.displayStreams.unwatch(ws);
-            for (const subscribers of this.sessionSubscribers.values()) subscribers.delete(ws);
-          }
-          if (error instanceof ActorAuthenticationError) closeAfterAuthFailure(4001, 'Unauthorized');
-          else if (error instanceof ChatForbiddenError || error instanceof ChatSessionNotFoundError) this.sendSocketEvent(ws, {
-            type: 'error', code: error instanceof ChatForbiddenError ? 'CHAT_FORBIDDEN' : 'CHAT_SESSION_NOT_FOUND',
-            error: error instanceof ChatForbiddenError ? '权限不足' : 'Session not found', sessionKey: key });
-          else closeAfterAuthFailure(1013, 'Service unavailable');
+        } catch {
+          this.displayStreams.unwatch(ws);
+          for (const subscribers of this.sessionSubscribers.values()) subscribers.delete(ws);
+          closeAfterAuthFailure(4001, 'Unauthorized');
           return false;
         }
+        const key = typeof payload.sessionKey === 'string' ? payload.sessionKey
+          : (payload.run as { sessionId?: string } | undefined)?.sessionId;
+        // Fast synchronous path strictly for high-frequency incremental display deltas
+        // (part.append / part.start / part.end / run.status / tool.progress / queued|running
+        // tool.state / text_delta / thinking_delta / tool_start). Every authoritative boundary
+        // carrying tool outputs, persisted durable parts, snapshots, or terminal state
+        // (settled|persisted tool.state, parts.persisted, run.terminal, tool_result,
+        // tool_error, stream.snapshot, run.snapshot, message_parts, response, complete,
+        // cancelled, error) always executes live DB revalidation.
+        const isHotStreamingFrame =
+          (type === 'stream.delta' && payload.hotDelta === true) ||
+          type === 'text_delta' ||
+          type === 'thinking_delta' ||
+          type === 'thinking_end' ||
+          type === 'tool_progress' ||
+          type === 'tool_start' ||
+          (type === 'tool_state' &&
+            (payload.phase === 'queued' || payload.phase === 'running'));
+        if (isHotStreamingFrame && key && (sessionAuthLeases.get(key) ?? 0) > Date.now()) {
+          return ws.readyState === WebSocket.OPEN && authState === 'authenticated';
+        }
+        const guardGeneration = authGeneration;
+        return (async () => {
+          try {
+            assertChatCredential(connectionActor!);
+            if (key) await chatDatabaseService.authorizeSession(connectionActor!, key, 'read');
+            if (!connectionActor || authState !== 'authenticated' || authGeneration !== guardGeneration) return false;
+            assertChatPermission(await this.actorContexts.revalidateActor(connectionActor));
+            assertChatCredential(connectionActor);
+            if (key && authGeneration === guardGeneration && ws.readyState === WebSocket.OPEN
+              && this.sessionSubscribers.get(key)?.has(ws)) {
+              grantSessionLease(key);
+            }
+            return ws.readyState === WebSocket.OPEN && authState === 'authenticated' && authGeneration === guardGeneration;
+          } catch (error) {
+            if (error instanceof ChatSessionNotFoundError && key) {
+              revokeSessionLease(key);
+              this.displayStreams.unwatch(ws, key);
+              this.sessionSubscribers.get(key)?.delete(ws);
+            } else {
+              revokeSessionLease();
+              this.displayStreams.unwatch(ws);
+              for (const subscribers of this.sessionSubscribers.values()) subscribers.delete(ws);
+            }
+            if (error instanceof ActorAuthenticationError) closeAfterAuthFailure(4001, 'Unauthorized');
+            else if (error instanceof ChatForbiddenError || error instanceof ChatSessionNotFoundError) this.sendSocketEvent(ws, {
+              type: 'error', code: error instanceof ChatForbiddenError ? 'CHAT_FORBIDDEN' : 'CHAT_SESSION_NOT_FOUND',
+              error: error instanceof ChatForbiddenError ? '权限不足' : 'Session not found', sessionKey: key });
+            else closeAfterAuthFailure(1013, 'Service unavailable');
+            return false;
+          }
+        })();
       });
 
-      // Heartbeat and authorization revalidation share the existing 30s cycle.
+      // Heartbeat, actor revalidation, and subscribed-session lease refresh share one cycle.
       const heartbeatTimer = setInterval(() => {
         if (ws.readyState !== WebSocket.OPEN) return;
         if ((ws as any)._isAlive === false) {
@@ -566,19 +651,46 @@ export class DirectAdapter implements IAgentEngine {
           const actorAtStart = connectionActor;
           revalidationInFlight = true;
           (ws as any)._revalidationInFlight = true;
-          void this.actorContexts.revalidateActor(
-            actorAtStart,
-            randomUUID(),
-          ).then((nextActor) => {
-            if (ws.readyState === WebSocket.OPEN
-              && authState === 'authenticated'
-              && authGeneration === revalidationGeneration) {
-              connectionActor = carryChatCredential(actorAtStart, nextActor);
-              (ws as any)._actorContext = nextActor;
+          void (async () => {
+            assertChatCredential(actorAtStart);
+            const nextActor = await this.actorContexts.revalidateActor(actorAtStart, randomUUID());
+            if (ws.readyState !== WebSocket.OPEN
+              || authState !== 'authenticated'
+              || authGeneration !== revalidationGeneration) return;
+            connectionActor = carryChatCredential(actorAtStart, nextActor);
+            (ws as any)._actorContext = nextActor;
+            const watchedKeys: string[] = [];
+            for (const [key, subscribers] of this.sessionSubscribers) {
+              if (subscribers.has(ws)) watchedKeys.push(key);
             }
-          }).catch((error) => {
+            if (watchedKeys.length) {
+              assertChatPermission(nextActor);
+              for (const key of watchedKeys) {
+                if (ws.readyState !== WebSocket.OPEN || authGeneration !== revalidationGeneration) return;
+                try {
+                  await chatDatabaseService.authorizeSession(connectionActor, key, 'read');
+                  grantSessionLease(key);
+                } catch (error) {
+                  if (!(error instanceof ChatSessionNotFoundError)) throw error;
+                  revokeSessionLease(key);
+                  this.sessionSubscribers.get(key)?.delete(ws);
+                  this.displayStreams.unwatch(ws, key);
+                  this.sendSocketEvent(ws, { type: 'error', code: 'CHAT_SESSION_NOT_FOUND', error: 'Session not found', sessionKey: key });
+                }
+              }
+            }
+          })().catch((error) => {
             if (authState === 'authenticated' && authGeneration === revalidationGeneration) {
-              closeAfterAuthFailure(error instanceof PlatformUnavailableError ? 1013 : 4001, error instanceof PlatformUnavailableError ? 'Service unavailable' : 'Unauthorized');
+              revokeSessionLease();
+              if (error instanceof ChatForbiddenError) {
+                this.displayStreams.unwatch(ws);
+                for (const subscribers of this.sessionSubscribers.values()) subscribers.delete(ws);
+                this.sendSocketEvent(ws, { type: 'error', code: 'CHAT_FORBIDDEN', error: '权限不足' });
+              } else if (error instanceof ActorAuthenticationError) {
+                closeAfterAuthFailure(4001, 'Unauthorized');
+              } else {
+                closeAfterAuthFailure(1013, 'Service unavailable');
+              }
             }
           }).finally(() => {
             if (authGeneration === revalidationGeneration) {
@@ -591,31 +703,6 @@ export class DirectAdapter implements IAgentEngine {
         (ws as any)._isAlive = false;
         ws.ping();
       }, this.heartbeatIntervalMs);
-
-      let observationChecking = false;
-      const observationTimer = setInterval(() => {
-        if (observationChecking || !connectionActor || authState !== 'authenticated') return;
-        observationChecking = true;
-        void (async () => {
-          assertChatCredential(connectionActor!);
-          const live = await this.actorContexts.revalidateActor(connectionActor!);
-          assertChatPermission(live);
-          for (const [key, subscribers] of this.sessionSubscribers) {
-            if (!subscribers.has(ws)) continue;
-            try { await chatDatabaseService.authorizeSession(connectionActor!, key, 'read'); }
-            catch (error) {
-              if (!(error instanceof ChatSessionNotFoundError)) throw error;
-              subscribers.delete(ws); this.displayStreams.unwatch(ws, key);
-              this.sendSocketEvent(ws, { type: 'error', code: 'CHAT_SESSION_NOT_FOUND', error: 'Session not found', sessionKey: key });
-            }
-          }
-        })().catch(error => {
-          this.displayStreams.unwatch(ws);
-          for (const subscribers of this.sessionSubscribers.values()) subscribers.delete(ws);
-          if (error instanceof ChatForbiddenError) this.sendSocketEvent(ws, { type: 'error', code: 'CHAT_FORBIDDEN', error: '权限不足' });
-          else closeAfterAuthFailure(error instanceof PlatformUnavailableError ? 1013 : 4001, 'Unauthorized');
-        }).finally(() => { observationChecking = false; });
-      }, 5000);
 
       ws.on('pong', () => {
         (ws as any)._isAlive = true;
@@ -637,7 +724,6 @@ export class DirectAdapter implements IAgentEngine {
         clearTimeout(authTimer);
         clearTimeout(credentialTimer);
         clearInterval(heartbeatTimer);
-        clearInterval(observationTimer);
         clearAuthentication();
         this.displayStreams.unwatch(ws);
         // Unsubscribe from all session broadcasts
@@ -683,6 +769,8 @@ export class DirectAdapter implements IAgentEngine {
           authGeneration += 1;
           const authenticationGeneration = authGeneration;
           (ws as any)._authState = authState;
+          let finishAuth!: () => void;
+          authInFlight = new Promise<void>(resolve => { finishAuth = resolve; });
           try {
             const authenticatedActor = await this.actorContexts.authenticateAccessToken(
               token,
@@ -724,8 +812,17 @@ export class DirectAdapter implements IAgentEngine {
                 closeAfterAuthFailure(4001, 'Access credential expired');
               } else closeAfterAuthFailure(4001, 'Unauthorized');
             }
+          } finally {
+            authInFlight = null;
+            finishAuth();
           }
           return;
+        }
+
+        // Wait for an in-flight auth handshake so pipelined frames do not race into 4002.
+        if (authState === 'authenticating' && authInFlight) {
+          await authInFlight;
+          if ((authState as ConnectionAuthState) === 'closed' || ws.readyState !== WebSocket.OPEN) return;
         }
 
         // D-11: Reject unauthenticated messages before auth
@@ -783,9 +880,8 @@ export class DirectAdapter implements IAgentEngine {
         if ((String(msg.type).startsWith('chat.') || String(msg.type).startsWith('memory.'))
           && !['chat.cancel', 'chat.unwatch', 'memory.stop'].includes(String(msg.type))) {
           try { assertChatPermission(connectionActor); }
-          catch {
-            this.displayStreams.unwatch(ws);
-            for (const subscribers of this.sessionSubscribers.values()) subscribers.delete(ws);
+          catch (error) {
+            revokeSubscriptionOnAuthError(error);
             this.sendSocketEvent(ws, { type: 'error', code: 'CHAT_FORBIDDEN', error: '权限不足', messageId: msg.messageId,
               sessionKey: typeof msg.sessionKey === 'string' ? chatSessionId(msg.sessionKey) : undefined, runId: msg.runId });
             return;
@@ -879,6 +975,7 @@ export class DirectAdapter implements IAgentEngine {
             let replayRunId: string | undefined;
             if (idempotencyKey && messageId) {
               pendingMessages.set(messageId, idempotencyKey);
+              while (pendingMessages.size > 100) pendingMessages.delete(pendingMessages.keys().next().value!);
               try {
                 let existingRun = await agentRunService.findByIdempotencyKey(
                   messageActor.userId,
@@ -893,6 +990,7 @@ export class DirectAdapter implements IAgentEngine {
                   }
                   sessionKey = existingRun.sessionId;
                   await chatDatabaseService.authorizeSession(messageActor, existingRun.sessionId, 'append');
+                  grantSessionLease(existingRun.sessionId);
                   subscribeToSession(existingRun.sessionId);
                   try {
                     existingRun = await agentRunService.recoverCompletion(existingRun);
@@ -916,6 +1014,7 @@ export class DirectAdapter implements IAgentEngine {
               } catch (err) {
                 if (err instanceof PlatformUnavailableError) { closeAfterAuthFailure(1013, 'Service unavailable'); return; }
                 if (err instanceof ActorAuthenticationError) { closeAfterAuthFailure(4001, 'Unauthorized'); return; }
+                revokeSubscriptionOnAuthError(err, sessionKey);
                 const errorMsg = err instanceof Error ? err.message : String(err);
                 this.sendSocketEvent(ws, { type: 'error', error: errorMsg, sessionKey, messageId, runId: replayRunId, ...(err instanceof ChatForbiddenError ? { code: 'CHAT_FORBIDDEN' } : err instanceof ChatSessionNotFoundError ? { code: 'CHAT_SESSION_NOT_FOUND' } : {}) });
                 return;
@@ -933,13 +1032,16 @@ export class DirectAdapter implements IAgentEngine {
 
             let persistentRun: { run: AgentRun; created: boolean } | undefined;
             let completionAttempted = false;
+            const turnStartedAt = Date.now();
             try {
               if (!sessionKey) {
                 const created = await chatDatabaseService.createSession(messageActor, { title: '新会话' });
                 sessionKey = created.session_id;
+                grantSessionLease(sessionKey);
                 this.sendSocketEvent(ws, { type: 'session.created', sessionKey, messageId });
               } else {
                 await chatDatabaseService.authorizeSession(messageActor, sessionKey, 'append');
+                grantSessionLease(sessionKey);
               }
 
               persistentRun = idempotencyKey && messageId
@@ -952,6 +1054,7 @@ export class DirectAdapter implements IAgentEngine {
                 }
                 sessionKey = persistentRun.run.sessionId;
                 await chatDatabaseService.authorizeSession(messageActor, sessionKey, 'append');
+                grantSessionLease(sessionKey);
                 persistentRun.run = await agentRunService.recoverCompletion(persistentRun.run);
                 subscribeToSession(sessionKey, typeof msg.subscriptionId === 'string' ? msg.subscriptionId : undefined);
                 this.sendSocketEvent(ws, {
@@ -988,15 +1091,18 @@ export class DirectAdapter implements IAgentEngine {
                 // Normal completion uses the durable commit and replay path below.
                 if (event.type === 'complete') { completionEvent = event; return; }
                 if (event.type === 'cancelled' || event.type === 'error') {
+                  const durationMs = Math.max(1, Date.now() - turnStartedAt);
                   const assistant = response.message();
                   if (assistant) {
-                    event = { ...event, messageSequence: await chatDatabaseService.addMessage(messageActor, sessionKey, {
+                    event = { ...event, durationMs, messageSequence: await chatDatabaseService.addMessage(messageActor, sessionKey, {
                       messageId: event.messageParts?.id ?? `msg_${randomUUID()}_asst`,
                       role: 'assistant',
                       ...assistant,
-                      metadata: { ...assistant.metadata, stopReason: event.type === 'cancelled' ? 'cancelled' : 'failed', canonicalRunId: persistentRun?.run.id, canonicalTurnId: userFactId },
+                      metadata: { ...assistant.metadata, durationMs, stopReason: event.type === 'cancelled' ? 'cancelled' : 'failed', canonicalRunId: persistentRun?.run.id, canonicalTurnId: userFactId },
                       parentId: userFactId,
                     }) };
+                  } else {
+                    event = { ...event, durationMs };
                   }
                 }
                 // Reconnect must observe the durable terminal state as soon as
@@ -1005,20 +1111,23 @@ export class DirectAdapter implements IAgentEngine {
                   failureEvent = event;
                   return;
                 }
-                await sendToSession(sessionKey, {
+                sendToSession(sessionKey, {
                   ...event,
                   ...(persistentRun ? { runId: persistentRun.run.id, sessionKey } : {}),
-                });
+                }, event.type !== 'error' && event.type !== 'cancelled');
               }, messageActor, controller.signal, idempotencyKey, persistentRun?.run.id, userFactId);
               if (chatResult.stopReason === 'completed') {
                 completionAttempted = true;
-                const event = completionEvent ?? { type: 'complete' as const, finalContent: chatResult.finalContent ?? '', resolution: chatResult.resolution };
+                const durationMs = Math.max(1, Date.now() - turnStartedAt);
+                const event = { ...(completionEvent ?? { type: 'complete' as const, finalContent: chatResult.finalContent ?? '', resolution: chatResult.resolution }), durationMs };
                 if (persistentRun) {
                   const committed = await agentRunService.complete(persistentRun.run, event);
                   sendToSession(sessionKey, { type: 'run.snapshot', run: committed, messageId, sessionKey });
                   if (committed.state === 'completed') {
                     sendToSession(sessionKey, { ...(committed.result as { event: ChatEvent }).event, runId: committed.id, sessionKey });
                     await this.extractCompletedMemory(messageActor, sessionKey, committed.id, controller.signal);
+                  } else if (committed.state === 'cancelled') {
+                    this.displayStreams.markCancelled(sessionKey, committed.id);
                   }
                 } else {
                   if (event.finalContent || event.thinkingContent) {
@@ -1026,7 +1135,7 @@ export class DirectAdapter implements IAgentEngine {
                       ? `<think>${event.thinkingContent}</think>\n\n${event.finalContent || ''}` : event.finalContent!;
                     event.messageSequence = await chatDatabaseService.addMessage(messageActor, sessionKey, {
                       messageId: event.messageParts?.id ?? `msg_${randomUUID()}_asst`, role: 'assistant', content, parentId: userFactId,
-                      metadata: { canonicalRunId: event.messageParts?.runId, canonicalTurnId: userFactId, messageParts: event.messageParts },
+                      metadata: { durationMs, canonicalRunId: event.messageParts?.runId, canonicalTurnId: userFactId, messageParts: event.messageParts },
                     });
                     if (event.messageParts) {
                       event.messageParts = persistedMessageParts({ ...event.messageParts.legacy, messageParts: event.messageParts, metadata: { stopReason: 'completed' } } as import('@slide/agent-core').SessionEntry).messageParts;
@@ -1056,15 +1165,25 @@ export class DirectAdapter implements IAgentEngine {
                   else await agentRunService.finish(persistentRun.run.id, err instanceof ActorAuthenticationError || err instanceof ChatForbiddenError ? 'cancelled' : 'failed', undefined, { message: errorMsg });
                   this.activeRuns.delete(persistentRun.run.id);
                 } catch { /* preserve the original request failure */ }
+                // Ensure DisplayStreamAuthority transitions to terminal so reconnecting
+                // parts-stream-v1 peers never see a permanently running snapshot.
+                if (sessionKey) {
+                  if (err instanceof ActorAuthenticationError || err instanceof ChatForbiddenError) {
+                    this.displayStreams.markCancelled(sessionKey, persistentRun.run.id);
+                  } else {
+                    this.displayStreams.markFailed(sessionKey, persistentRun.run.id, completionAttempted ? '回答保存未确认，请重试或重连恢复。' : errorMsg);
+                  }
+                }
               }
               if (err instanceof PlatformUnavailableError) { closeAfterAuthFailure(1013, 'Service unavailable'); return; }
               if (err instanceof ActorAuthenticationError) { closeAfterAuthFailure(4001, 'Unauthorized'); return; }
+              revokeSubscriptionOnAuthError(err, sessionKey);
               const failure = { type: 'error', sessionKey, messageId, ...(err instanceof ChatForbiddenError ? { code: 'CHAT_FORBIDDEN' } : err instanceof ChatSessionNotFoundError ? { code: 'CHAT_SESSION_NOT_FOUND' } : {}), error: completionAttempted ? '回答保存未确认，请重试或重连恢复。' : errorMsg,
                 ...(completionAttempted ? { code: 'COMPLETION_STORAGE_FAILED', retryable: true } : {}),
                 ...(persistentRun ? { runId: persistentRun.run.id, sessionKey } : {}),
               };
               if (this.sessionSubscribers.get(sessionKey)?.has(ws)) sendToSession(sessionKey, failure);
-              else if (ws.readyState === WebSocket.OPEN) this.socketWriter.send(ws, JSON.stringify(failure));
+              else if (ws.readyState === WebSocket.OPEN) this.socketWriter.send(ws, JSON.stringify(failure), failure);
             } finally {
               if (persistentRun?.created) this.activeRuns.delete(persistentRun.run.id);
               clearTimeout(runTimeout);
@@ -1140,6 +1259,7 @@ export class DirectAdapter implements IAgentEngine {
             } catch (dbErr) {
               if (dbErr instanceof PlatformUnavailableError) { closeAfterAuthFailure(1013, 'Service unavailable'); break; }
               if (dbErr instanceof ActorAuthenticationError) { closeAfterAuthFailure(4001, 'Unauthorized'); break; }
+              revokeSubscriptionOnAuthError(dbErr, historySessionKey);
               console.error('[DirectAdapter] chat.history failed:', dbErr instanceof Error ? dbErr.message : String(dbErr));
               this.sendSocketEvent(ws, { type: 'error', sessionKey: historySessionKey, messageId: msg.messageId, runId: msg.runId, ...(dbErr instanceof ChatForbiddenError ? { code: 'CHAT_FORBIDDEN' } : dbErr instanceof ChatSessionNotFoundError ? { code: 'CHAT_SESSION_NOT_FOUND' } : {}), error: dbErr instanceof ChatForbiddenError ? '权限不足' : dbErr instanceof ChatSessionNotFoundError ? 'Session not found' : 'History request failed' });
             }
@@ -1149,6 +1269,7 @@ export class DirectAdapter implements IAgentEngine {
           case 'chat.unwatch': {
             if (typeof msg.sessionKey === 'string') {
               const key = chatSessionId(msg.sessionKey);
+              revokeSessionLease(key);
               this.sessionSubscribers.get(key)?.delete(ws);
               this.displayStreams.unwatch(ws, key);
               subscriptionRequests.delete(key);
@@ -1161,16 +1282,29 @@ export class DirectAdapter implements IAgentEngine {
             if (watchKey) {
               try {
                 await chatDatabaseService.authorizeSession(connectionActor, watchKey, 'watch');
+                if (ws.readyState !== WebSocket.OPEN || authState !== 'authenticated' || authGeneration !== commandGeneration) break;
                 if (this.partsPeers.has(ws) && subscriptionRequests.get(watchKey) !== msg.subscriptionId) break;
-                if (!this.sessionSubscribers.has(watchKey)) this.sessionSubscribers.set(watchKey, new Set());
-                this.sessionSubscribers.get(watchKey)!.add(ws);
                 if (this.partsPeers.has(ws)) {
-                  const ok = this.displayStreams.watch(ws, watchKey, typeof msg.subscriptionId === 'string' ? msg.subscriptionId : '',
-                    event => this.socketWriter.send(ws, JSON.stringify({ ...event, sessionKey: watchKey })), msg.cursor as DisplayCursor | undefined);
-                  if (!ok) this.sendSocketEvent(ws, { type: 'protocol.error', code: 'STREAM_SUBSCRIPTION_LIMIT' });
+                  const subId = typeof msg.subscriptionId === 'string' ? msg.subscriptionId : '';
+                  const ok = this.displayStreams.watch(ws, watchKey, subId,
+                    event => this.socketWriter.send(ws, JSON.stringify({ ...event, sessionKey: watchKey }), {
+                      type: event.type,
+                      sessionKey: watchKey,
+                      hotDelta: isHotDisplayDelta(event),
+                    }), msg.cursor as DisplayCursor | undefined);
+                  if (!ok) {
+                    this.sendSocketEvent(ws, { type: 'protocol.error', code: 'STREAM_SUBSCRIPTION_LIMIT' });
+                    break;
+                  }
+                  if (!this.sessionSubscribers.has(watchKey)) this.sessionSubscribers.set(watchKey, new Set());
+                  this.sessionSubscribers.get(watchKey)!.add(ws);
+                  grantSessionLease(watchKey);
                 } else {
+                  if (!this.sessionSubscribers.has(watchKey)) this.sessionSubscribers.set(watchKey, new Set());
+                  this.sessionSubscribers.get(watchKey)!.add(ws);
+                  grantSessionLease(watchKey);
                   const stream = this.displayStreams.legacySnapshot(watchKey);
-                  if (stream) this.socketWriter.send(ws, JSON.stringify({ ...stream, sessionKey: watchKey }));
+                  if (stream) this.socketWriter.send(ws, JSON.stringify({ ...stream, sessionKey: watchKey }), { type: String(stream.type ?? 'text_delta'), sessionKey: watchKey });
                 }
                 // Refresh/reconnect need not retain the original request key.
                 for (const pending of await agentRunService.pendingCompletions(connectionActor.userId, watchKey)) {
@@ -1191,6 +1325,7 @@ export class DirectAdapter implements IAgentEngine {
               } catch (error) {
                 if (error instanceof PlatformUnavailableError) { closeAfterAuthFailure(1013, 'Service unavailable'); break; }
                 if (error instanceof ActorAuthenticationError) { closeAfterAuthFailure(4001, 'Unauthorized'); break; }
+                revokeSubscriptionOnAuthError(error, watchKey);
                 this.sendSocketEvent(ws, { type: 'error', sessionKey: watchKey, messageId: msg.messageId, runId: msg.runId, ...(error instanceof ChatForbiddenError ? { code: 'CHAT_FORBIDDEN' } : error instanceof ChatSessionNotFoundError ? { code: 'CHAT_SESSION_NOT_FOUND' } : {}), error: error instanceof ChatForbiddenError ? '权限不足' : error instanceof ChatSessionNotFoundError ? 'Session not found' : 'Watch request failed' });
               }
             }
@@ -1454,7 +1589,18 @@ export class DirectAdapter implements IAgentEngine {
     const consume = orderedChatConsumer(onEvent, this.streamingLimits);
     let streamClosed = false;
     const deliver: ChatEventConsumer = async (event, writerSignal) => {
-      try { await currentChatExecution()?.check(); }
+      const isHotDeliveryEvent =
+        event.type === 'text_delta' ||
+        event.type === 'thinking_delta' ||
+        event.type === 'thinking_end' ||
+        event.type === 'tool_progress' ||
+        event.type === 'tool_start' ||
+        (event.type === 'tool_state' &&
+          (event.phase === 'queued' || event.phase === 'running'));
+      try {
+        if (isHotDeliveryEvent) currentChatExecution()?.checkFast();
+        else await currentChatExecution()?.check();
+      }
       catch (error) {
         // Runtime timeout/cancel still needs its terminal receipt. Authorization
         // failures suppress content; the caller persists only a safe run state.

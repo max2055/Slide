@@ -3,7 +3,7 @@ import { reportServiceUnavailable, subscribeServiceRecovery } from '../../api/se
 import { PARTS_STREAM_CAPABILITY, readDisplayStreamEvent, inspectDisplayWatermark, type DisplayCursor, type DisplayStreamState, type DisplayStreamEvent } from '../../../../packages/agent-core/src/display-stream.ts';
 import { normalizeToolEvent, type ToolWireEvent } from '../../../../packages/agent-core/src/tool-stream.js';
 import type { ProjectionFrame } from '../../../../packages/agent-core/src/message-projection.ts';
-import { acceptChatProjection, acceptChatDisplayStream, getChatProjection, renderChatProjection } from './chat/message-projection.ts';
+import { acceptChatProjection, acceptChatDisplayStream, clearChatDisplayStream, getChatProjection, renderChatProjection } from './chat/message-projection.ts';
 /**
  * DirectAdapter WS client — Phase 109-04
  *
@@ -108,6 +108,10 @@ const INITIAL_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const STABLE_CONNECTION_MS = 30_000;
 const SESSION_EXPIRED_MESSAGE = '登录已失效，请重新登录。';
+export const ACCESS_EXPIRED_MESSAGE = '实时连接凭证已到期，点击「立即重连」或直接发送消息即可恢复连接。';
+export const CREDENTIALS_CHANGED_MESSAGE = '登录凭证已更新，正在重新核对会话访问。';
+const ACTIVE_USER_REFRESH_WINDOW_MS = 10 * 60_000;
+const USER_ACTIVITY_EVENTS = ['pointerdown', 'keydown', 'input', 'wheel', 'touchstart'] as const;
 const RATE_LIMITED_MESSAGE = '请求过于频繁，请稍后再试。';
 const CONNECTION_INTERRUPTED_MESSAGE = '连接已中断，正在重新连接';
 const SERVICE_RESTART_MESSAGE = '服务正在重启，正在重新连接';
@@ -149,6 +153,7 @@ export class DirectGatewayClient {
   private onStateChange: ConnectionStateCallback;
   private partsStream = false;
   private streamSubscriptions = new Map<string, string>();
+  private authOkWatchedSessions = new Set<string>();
   private watchedSessions = new Set<string>();
   private investigationObservers = new Map<string, Set<(event: Record<string, unknown>) => void>>();
   private streamStates = new Map<string, Omit<DisplayStreamState, 'projection'>>();
@@ -188,6 +193,89 @@ export class DirectGatewayClient {
   private deviceAuthProvider?: (signal: AbortSignal) => Promise<NonNullable<DirectGatewayClient['deviceAuth']>>;
   private deviceAuth: { deviceId: string; publicKey: string; signature: string; timestamp: number; nonce: string } | null = null;
   private awaitingAccessRefresh = false;
+  private activeAccessRefreshInFlight = false;
+  private consecutiveAutoRefreshes = 0;
+  private lastUserActivityAt: number | null = null;
+  private activityListenersAttached = false;
+  private connectWaiters: Array<{ resolve: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> }> = [];
+
+  private readonly markUserActivity = (): void => {
+    this.lastUserActivityAt = Date.now();
+  };
+
+  private attachActivityListeners(): void {
+    if (this.activityListenersAttached || typeof window === 'undefined') return;
+    this.activityListenersAttached = true;
+    for (const eventName of USER_ACTIVITY_EVENTS) {
+      window.addEventListener(eventName, this.markUserActivity, { passive: true, capture: true });
+    }
+  }
+
+  private detachActivityListeners(): void {
+    if (!this.activityListenersAttached || typeof window === 'undefined') return;
+    this.activityListenersAttached = false;
+    for (const eventName of USER_ACTIVITY_EVENTS) {
+      window.removeEventListener(eventName, this.markUserActivity, { capture: true });
+    }
+  }
+
+  private hasRecentVisibleActivity(): boolean {
+    if (this.lastUserActivityAt === null) return false;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false;
+    return Date.now() - this.lastUserActivityAt <= ACTIVE_USER_REFRESH_WINDOW_MS;
+  }
+
+  private resolveConnectWaiters(ok: boolean): void {
+    if (this.connectWaiters.length === 0) return;
+    const waiters = this.connectWaiters.splice(0, this.connectWaiters.length);
+    for (const waiter of waiters) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(ok);
+    }
+  }
+
+  private waitForConnected(timeoutMs = 8_000): Promise<boolean> {
+    if (this.isConnected()) return Promise.resolve(true);
+    if (this.closed || this.authFailed) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const waiter = {
+        resolve,
+        timer: setTimeout(() => {
+          const idx = this.connectWaiters.indexOf(waiter);
+          if (idx >= 0) this.connectWaiters.splice(idx, 1);
+          resolve(this.isConnected());
+        }, timeoutMs),
+      };
+      this.connectWaiters.push(waiter);
+    });
+  }
+
+  private async refreshAndReconnect(expectedToken: string | null | undefined): Promise<boolean> {
+    if (this.activeAccessRefreshInFlight) {
+      return this.waitForConnected();
+    }
+    this.activeAccessRefreshInFlight = true;
+    try {
+      const refreshed = await apiClient.refreshAccessToken(expectedToken);
+      if (this.closed || this.authFailed) {
+        this.resolveConnectWaiters(false);
+        return false;
+      }
+      if (refreshed) {
+        if (this.awaitingAccessRefresh) {
+          this.reconnectAfterTokenRefresh();
+        }
+        return this.waitForConnected();
+      }
+      if (this.awaitingAccessRefresh && !this.authFailed) {
+        this.onStateChange('access_expired');
+      }
+      this.resolveConnectWaiters(false);
+      return false;
+    } finally {
+      this.activeAccessRefreshInFlight = false;
+    }
+  }
 
   private reconnectAfterTokenRefresh = (): void => {
     const token = this._getToken();
@@ -230,6 +318,7 @@ export class DirectGatewayClient {
     if (this.closed || this.authFailed || this.awaitingAccessRefresh || this.ws || this.devicePreparation) {
       return;
     }
+    this.attachActivityListeners();
     this.clearReconnectTimer();
     this.stopServiceRecovery ??= subscribeServiceRecovery(() => {
       if (!this.closed && !this.authFailed && !this.ws && this.reconnectAttempts >= this.maxReconnectAttempts) {
@@ -253,7 +342,9 @@ export class DirectGatewayClient {
         if (this.closed) return;
         if (error?.status === 401 || error?.status === 403) {
           this.authFailed = true; this.stopServiceRecovery?.(); this.stopServiceRecovery = undefined;
+          this.detachActivityListeners();
           this.rejectPendingChatAcknowledgements(new Error(SESSION_EXPIRED_MESSAGE));
+          this.resolveConnectWaiters(false);
           this.onStateChange('auth_failed');
         } else {
           reportServiceUnavailable(); this.onStateChange('disconnected'); this.scheduleReconnect();
@@ -299,6 +390,7 @@ export class DirectGatewayClient {
       if (this.authenticatedAt !== null && Date.now() - this.authenticatedAt >= STABLE_CONNECTION_MS) {
         this.reconnectAttempts = 0;
       }
+      const wasAuthenticated = this.authenticated;
       this.authenticatedAt = null;
       this.authenticated = false;
       this.lastCloseDetails = { code: ev.code, reason: ev.reason, wasClean: ev.wasClean };
@@ -326,14 +418,30 @@ export class DirectGatewayClient {
           this.rejectPendingChatAcknowledgements(error);
           this.unconfirmedChats.clear();
           this.streamStates.clear(); this.recoveringSessions.clear();
-          // A passive socket close must not renew an idle login.
           this.awaitingAccessRefresh = true;
           window.addEventListener(ACCESS_TOKEN_REFRESHED_EVENT, this.reconnectAfterTokenRefresh);
           window.addEventListener('storage', this.reconnectAfterSharedRefresh);
+          if (
+            wasAuthenticated &&
+            this.consecutiveAutoRefreshes === 0 &&
+            this.hasRecentVisibleActivity() &&
+            !sessionStorage.getItem('slide-refresh-uncertain')
+          ) {
+            // Active user on a visible tab after an authenticated session: renew once seamlessly.
+            // Any in-flight message from the expired socket was already rejected above (never auto-replayed).
+            this.consecutiveAutoRefreshes += 1;
+            this.onStateChange('credentials_changed');
+            void this.refreshAndReconnect(currentToken);
+            return;
+          }
+          // Passive/idle close or unauthenticated/repeated expiry: do not loop refreshes.
+          this.resolveConnectWaiters(false);
           this.onStateChange('access_expired');
           return;
         }
         this.authFailed = true;
+        this.detachActivityListeners();
+        this.resolveConnectWaiters(false);
         this.stopServiceRecovery?.(); this.stopServiceRecovery = undefined;
         const error = new Error(SESSION_EXPIRED_MESSAGE);
         this.rejectPendingChatAcknowledgements(error);
@@ -373,6 +481,9 @@ export class DirectGatewayClient {
   disconnect(): void {
     this.devicePreparation?.abort();
     this.awaitingAccessRefresh = false;
+    this.activeAccessRefreshInFlight = false;
+    this.detachActivityListeners();
+    this.resolveConnectWaiters(false);
     window.removeEventListener(ACCESS_TOKEN_REFRESHED_EVENT, this.reconnectAfterTokenRefresh);
     window.removeEventListener('storage', this.reconnectAfterSharedRefresh);
     this.stopServiceRecovery?.(); this.stopServiceRecovery = undefined;
@@ -566,8 +677,10 @@ export class DirectGatewayClient {
 
   resumeChatObservation(sessionKey: string): void {
     this.chatForbidden = false;
-    this.deniedSessions.delete(sessionKey);
-    this.watchSession(sessionKey);
+    if (sessionKey) {
+      this.deniedSessions.delete(sessionKey);
+      this.watchSession(sessionKey);
+    }
   }
 
   sendChat(sessionKey: string | undefined, message: string, options?: { idempotencyKey?: string; attachments?: unknown[] }): Promise<void> {
@@ -639,11 +752,18 @@ export class DirectGatewayClient {
   }
 
   /** Subscribe to invoke() completion broadcasts for a session. */
-  watchSession(sessionKey: string): void {
+  watchSession(sessionKey: string, opts?: { force?: boolean; skipIfAuthOkWatched?: boolean }): void {
     if (this.chatForbidden || this.deniedSessions.has(sessionKey)) return;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return;
     }
+    // Avoid sending a duplicate chat.watch from refreshChat immediately after
+    // auth_ok already re-watched this session on the same connection.
+    if (opts?.skipIfAuthOkWatched && this.authOkWatchedSessions.has(sessionKey)) {
+      this.authOkWatchedSessions.delete(sessionKey);
+      return;
+    }
+    this.authOkWatchedSessions.delete(sessionKey);
     this.watchedSessions.add(sessionKey);
     if (!this.partsStream) { this.ws.send(JSON.stringify({ type: 'chat.watch', sessionKey })); return; }
     const subscriptionId = generateUUID();
@@ -651,13 +771,18 @@ export class DirectGatewayClient {
     while (this.streamSubscriptions.size > 8) {
       const oldest = this.streamSubscriptions.keys().next().value!;
       this.streamSubscriptions.delete(oldest);
+      this.authOkWatchedSessions.delete(oldest);
       this.watchedSessions.delete(oldest);
       this.ws.send(JSON.stringify({ type: 'chat.unwatch', sessionKey: oldest }));
       for (const key of this.streamStates.keys()) if (key.startsWith(`${oldest}:`)) this.streamStates.delete(key);
     }
-    let cursor: DisplayCursor | undefined;
-    for (const state of this.streamStates.values()) if (state.cursor && !state.recovering
-      && this.streamStates.get(`${sessionKey}:${state.cursor.runId}`) === state) cursor = state.cursor;
+    // Use the latest tracked stream state for this session; if it is marked
+    // recovering, omit cursor so the server returns a fresh authoritative snapshot.
+    let latestState: Omit<DisplayStreamState, 'projection'> | undefined;
+    for (const [key, state] of this.streamStates) {
+      if (key.startsWith(`${sessionKey}:`)) latestState = state;
+    }
+    const cursor: DisplayCursor | undefined = latestState && !latestState.recovering ? latestState.cursor : undefined;
     for (const [key, state] of this.streamStates) if (key.startsWith(`${sessionKey}:`)) this.streamStates.set(key, { ...state, subscriptionId });
     this.ws.send(JSON.stringify({ type: 'chat.watch', sessionKey, subscriptionId, ...(cursor ? { cursor } : {}) }));
   }
@@ -666,13 +791,33 @@ export class DirectGatewayClient {
     return this.ws?.readyState === WebSocket.OPEN && this.authenticated;
   }
 
-  /** Manual reconnect — resets retry counter. Used after exhausted state. */
+  isAwaitingAccessRefresh(): boolean {
+    return this.awaitingAccessRefresh && !this.closed && !this.authFailed;
+  }
+
+  /**
+   * User-initiated recovery when attempting to send a chat message after access expiry.
+   * Refreshes the token once (deduplicated) and waits for the new WS auth_ok.
+   */
+  async ensureConnectedAfterAccessExpiry(): Promise<boolean> {
+    if (this.isConnected()) return true;
+    if (this.closed || this.authFailed || !this.awaitingAccessRefresh) return false;
+    this.reconnectAfterTokenRefresh();
+    if (!this.awaitingAccessRefresh) {
+      return this.waitForConnected();
+    }
+    this.onStateChange('credentials_changed');
+    return this.refreshAndReconnect(this.socketToken);
+  }
+
+  /** Manual reconnect — resets retry counter. Used after exhausted or access_expired state. */
   reconnect(): void {
     if (this.ws) return;
     if (this.awaitingAccessRefresh) {
       this.reconnectAfterTokenRefresh();
       if (!this.awaitingAccessRefresh) return;
-      void apiClient.fetchResponseWithAuth('/api/auth/permissions').catch(() => undefined);
+      this.onStateChange('credentials_changed');
+      void this.refreshAndReconnect(this.socketToken);
       return;
     }
     this.closed = false;
@@ -712,12 +857,18 @@ export class DirectGatewayClient {
       this.partsStream = Array.isArray(msg.capabilities) && msg.capabilities.includes(PARTS_STREAM_CAPABILITY);
       this.authenticated = true;
       this.authenticatedAt = Date.now();
+      this.consecutiveAutoRefreshes = 0;
       this.lastCloseDetails = null;
+      this.authOkWatchedSessions.clear();
       const subscribedSessions = Array.from(this.streamSubscriptions.keys());
       for (const sessionKey of this.partsStream ? subscribedSessions : this.watchedSessions) {
-        if (sessionKey && this.watchedSessions.has(sessionKey)) this.watchSession(sessionKey);
+        if (sessionKey && this.watchedSessions.has(sessionKey)) {
+          this.watchSession(sessionKey, { force: true });
+          this.authOkWatchedSessions.add(sessionKey);
+        }
       }
       this.onStateChange('connected');
+      this.resolveConnectWaiters(true);
       for (const id of this.investigationObservers.keys()) this.refreshInvestigation(id);
       this.resumePendingChatAcknowledgements();
       return;
@@ -766,7 +917,7 @@ export class DirectGatewayClient {
       if (result === 'recover') {
         if (!this.recoveringSessions.has(event.sessionKey)) {
           this.recoveringSessions.add(event.sessionKey);
-          this.watchSession(event.sessionKey);
+          this.watchSession(event.sessionKey, { force: true });
         }
         return;
       }
@@ -1098,6 +1249,7 @@ type PendingDirectStreamUpdate = {
   thinkingComplete?: boolean;
   textPayload?: ChatEventPayload;
   timer: ReturnType<typeof setTimeout> | null;
+  rafId: number | null;
 };
 
 const pendingDirectStreamUpdates = new WeakMap<object, PendingDirectStreamUpdate>();
@@ -1106,7 +1258,7 @@ function pendingStreamUpdateFor(host: Record<string, unknown>): PendingDirectStr
   const key = host as object;
   let pending = pendingDirectStreamUpdates.get(key);
   if (!pending) {
-    pending = { timer: null };
+    pending = { timer: null, rafId: null };
     pendingDirectStreamUpdates.set(key, pending);
   }
   return pending;
@@ -1118,8 +1270,12 @@ function flushDirectStreamUpdates(host: Record<string, unknown>): void {
   if (!pending) return;
   if (pending.timer !== null) {
     clearTimeout(pending.timer);
+    pending.timer = null;
   }
-  pending.timer = null;
+  if (pending.rafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(pending.rafId);
+    pending.rafId = null;
+  }
   if (!isCurrentChatSession(host) || host.chatAccessDenied) {
     pendingDirectStreamUpdates.delete(key);
     return;
@@ -1139,14 +1295,21 @@ function flushDirectStreamUpdates(host: Record<string, unknown>): void {
   if (payload) {
     handleChatGatewayEvent(host, payload);
   }
-  if (pending.timer === null && !pending.thinkingText && !pending.thinkingComplete && !pending.textPayload) {
+  if (pending.timer === null && pending.rafId === null && !pending.thinkingText && !pending.thinkingComplete && !pending.textPayload) {
     pendingDirectStreamUpdates.delete(key);
   }
 }
 
 function scheduleDirectStreamFlush(host: Record<string, unknown>): void {
   const pending = pendingStreamUpdateFor(host);
-  if (pending.timer !== null) return;
+  if (pending.timer !== null || pending.rafId !== null) return;
+  const hidden = typeof document !== 'undefined' && document.hidden;
+  if (!hidden && typeof requestAnimationFrame === 'function') {
+    pending.rafId = requestAnimationFrame(() => flushDirectStreamUpdates(host));
+    // Safety fallback if rAF is throttled/stubbed in headless or background tabs.
+    pending.timer = setTimeout(() => flushDirectStreamUpdates(host), 32);
+    return;
+  }
   pending.timer = setTimeout(() => flushDirectStreamUpdates(host), 16);
 }
 
@@ -1228,6 +1391,7 @@ export function handleDirectAdapterEvent(host: Record<string, unknown>, event: A
       for (const scope of denial.all ? chatSessionHosts(host) : [receiver]) {
         const pending = pendingDirectStreamUpdates.get(scope);
         if (pending?.timer != null) clearTimeout(pending.timer);
+        if (pending?.rafId != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pending.rafId);
         pendingDirectStreamUpdates.delete(scope);
         directStreamOrder.delete(scope);
       }
@@ -1254,7 +1418,19 @@ export function handleDirectAdapterEvent(host: Record<string, unknown>, event: A
     const streamEvent = readDisplayStreamEvent(event);
     if (!streamEvent || streamEvent.sessionKey !== sessionKey) return;
     if (streamEvent.recovery?.cold) {
+      // Apply recovery notice while host.chatRunId still identifies the run
+      // (preserving #711 same-run severity), then clear the stale non-terminal
+      // live display stream so loadChatHistory hydrates durable history instead
+      // of filtering out the completed assistant message.
       applyChatRecoveryNotice(host as unknown as Parameters<typeof applyChatRecoveryNotice>[0], streamEvent);
+      flushDirectStreamUpdates(host);
+      clearChatDisplayStream(host, typeof host.chatRunId === 'string' ? host.chatRunId : undefined);
+      host.chatSending = false;
+      host.chatCancelRequested = false;
+      host.chatStream = null;
+      host.chatStreamStartedAt = null;
+      host.chatMessageProjection = null;
+      host.chatRuntimePhase = null;
       void loadChatHistory(host as unknown as ChatState);
       return;
     }
@@ -1346,9 +1522,11 @@ export function handleDirectAdapterEvent(host: Record<string, unknown>, event: A
       if (host.chatRunId !== event.run.id) clearChatRecoveryNotice(host as unknown as Parameters<typeof clearChatRecoveryNotice>[0]);
       host.chatRunId = event.run.state === 'running' ? event.run.id : null;
       if (event.run.state !== 'running') {
+        host.chatSending = false;
         host.chatCancelRequested = false;
         host.chatStream = null;
         host.chatStreamStartedAt = null;
+        host.chatRuntimePhase = null;
         void loadChatHistory(host as unknown as ChatState);
       }
       break;
@@ -1488,11 +1666,11 @@ export function initChatClient(host: Record<string, unknown>): void {
         notifySessionExpired();
         host.lastError = SESSION_EXPIRED_MESSAGE;
       } else if (state === 'access_expired') {
-        clearExpiredChatState(host);
-        host.connectionError = '实时连接凭证已到期，刷新当前页面数据后可重新连接。';
+        clearExpiredChatState(host, { preserveDraft: true });
+        host.connectionError = ACCESS_EXPIRED_MESSAGE;
       } else if (state === 'credentials_changed') {
-        clearExpiredChatState(host);
-        host.connectionError = '登录凭证已更新，正在重新核对会话访问。';
+        clearExpiredChatState(host, { preserveDraft: true });
+        host.connectionError = CREDENTIALS_CHANGED_MESSAGE;
       } else if (state === 'rate_limited') {
         host.connected = false;
         host.connectionError = RATE_LIMITED_MESSAGE;
@@ -1552,19 +1730,26 @@ export function initChatClient(host: Record<string, unknown>): void {
   });
 }
 
-export function clearExpiredChatState(host: Record<string, unknown>): void {
+export function clearExpiredChatState(
+  host: Record<string, unknown>,
+  opts?: { preserveDraft?: boolean },
+): void {
   clearChatRecoveryNotice(host as unknown as Parameters<typeof clearChatRecoveryNotice>[0]);
   for (const scope of chatSessionHosts(host)) {
     const pending = pendingDirectStreamUpdates.get(scope);
     if (pending?.timer != null) clearTimeout(pending.timer);
+    if (pending?.rafId != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pending.rafId);
     pendingDirectStreamUpdates.delete(scope);
     directStreamOrder.delete(scope);
   }
-  denyChatSessions(host, SESSION_EXPIRED_MESSAGE, true);
+  denyChatSessions(host, SESSION_EXPIRED_MESSAGE, true, { preserveDraft: opts?.preserveDraft });
   clearChatSessions(host);
   const pendingStream = pendingDirectStreamUpdates.get(host);
   if (pendingStream?.timer !== null && pendingStream?.timer !== undefined) {
     clearTimeout(pendingStream.timer);
+  }
+  if (pendingStream?.rafId != null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(pendingStream.rafId);
   }
   pendingDirectStreamUpdates.delete(host);
   host.connected = false;

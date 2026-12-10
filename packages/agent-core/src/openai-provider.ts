@@ -27,6 +27,16 @@ export function retainPartialThinkOpenTag(value: string): string {
     || /^<\s*think(?:ing)?\s*$/i.test(suffix) ? suffix : '';
 }
 
+/** Keep only a suffix that can still become a split </think> closing tag. */
+export function retainPartialThinkCloseTag(value: string): string {
+  const start = value.lastIndexOf('<');
+  if (start === -1) return '';
+  const suffix = value.slice(start);
+  return /^<\s*$/.test(suffix)
+    || /^<\s*\/\s*(?:t|th|thi|thin|think|thinki|thinkin|thinking)?$/i.test(suffix)
+    || /^<\s*\/\s*think(?:ing)?\s*$/i.test(suffix) ? suffix : '';
+}
+
 export interface NormalizedProviderError {
   message: string;
   errorCode?: string;
@@ -177,15 +187,30 @@ export class OpenAIProvider implements LLMProvider {
     const media = hasMessageAttachments(messages);
     if (messages.some(m => m.messageParts || Array.isArray(m.content) || (m as any).attachments)) messages = this.projectMessages(messages, options?.model);
     try {
-      const stream = await this.client.chat.completions.create({
+      const baseParams = {
         model: options?.model || this.model,
         messages: messages.map(toOpenAIMessage),
         tools: tools.length > 0 ? tools.map(toOpenAITool) : undefined,
         temperature: options?.temperature ?? 0,
         max_tokens: options?.maxTokens,
-        stream: true,
+        stream: true as const,
         ...(options?.reasoningEffort ? { reasoning_effort: options.reasoningEffort } as any : {}),
-      }, { signal: options?.signal });
+      };
+      let stream: Awaited<ReturnType<typeof this.client.chat.completions.create>>;
+      try {
+        stream = await this.client.chat.completions.create(
+          { ...baseParams, stream_options: { include_usage: true } },
+          { signal: options?.signal },
+        );
+      } catch (err) {
+        const status = Number((err as { status?: unknown })?.status);
+        const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
+        if (status === 400 && (msg.includes('stream_options') || msg.includes('include_usage') || msg.includes('unrecognized') || msg.includes('unknown'))) {
+          stream = await this.client.chat.completions.create(baseParams, { signal: options?.signal });
+        } else {
+          throw err;
+        }
+      }
 
       let content = "";
       let finishReason = "error";
@@ -220,21 +245,22 @@ export class OpenAIProvider implements LLMProvider {
           // Still check tool calls even without content
           if (delta?.tool_calls) {
             for (const tc of delta.tool_calls) {
-              const idx = tc.index;
+              const idx = tc.index ?? 0;
               if (!toolCalls[idx]) {
                 toolCalls[idx] = { id: tc.id || "", name: tc.function?.name || "", arguments: "" };
               }
               if (tc.id) toolCalls[idx].id = tc.id;
               if (tc.function?.name) toolCalls[idx].name = tc.function.name;
               if (tc.function?.arguments) toolCalls[idx].arguments += tc.function.arguments;
-              await callbacks.onToolCallDelta?.({ ...tc, ...(toolCalls[idx].id ? { id: toolCalls[idx].id } : {}) });
+              await callbacks.onToolCallDelta?.({ ...tc, index: idx, ...(toolCalls[idx].id ? { id: toolCalls[idx].id } : {}) });
             }
           }
           continue;
         }
 
         // ── <think> tag stripping for models that embed reasoning in content ──
-        // Accumulate into a buffer so we can detect partial tags across chunks.
+        // Stream both reasoning and answer deltas incrementally, retaining only
+        // a bounded partial opening/closing tag suffix across chunks.
         thinkTagBuffer += deltaContent;
 
         // Always parse the accumulated buffer, including any previous tag prefix.
@@ -242,10 +268,17 @@ export class OpenAIProvider implements LLMProvider {
         while (thinkTagBuffer) {
           if (inThinkTag) {
             const closeMatch = THINK_CLOSE.exec(thinkTagBuffer);
-            if (!closeMatch) break;
-            const reasoningText = thinkTagBuffer.slice(0, closeMatch.index);
-            reasoningContent += reasoningText;
-            if (reasoningText) await callbacks.onThinkingDelta?.(reasoningText);
+            const partial = closeMatch ? '' : retainPartialThinkCloseTag(thinkTagBuffer);
+            const end = closeMatch ? closeMatch.index : thinkTagBuffer.length - partial.length;
+            const reasoningText = thinkTagBuffer.slice(0, end);
+            if (reasoningText) {
+              reasoningContent += reasoningText;
+              await callbacks.onThinkingDelta?.(reasoningText);
+            }
+            if (!closeMatch) {
+              thinkTagBuffer = partial;
+              break;
+            }
             thinkTagBuffer = thinkTagBuffer.slice(closeMatch.index + closeMatch[0].length);
             inThinkTag = false;
           } else {
@@ -268,14 +301,14 @@ export class OpenAIProvider implements LLMProvider {
 
         if (delta?.tool_calls) {
           for (const tc of delta.tool_calls) {
-            const idx = tc.index;
+            const idx = tc.index ?? 0;
             if (!toolCalls[idx]) {
               toolCalls[idx] = { id: tc.id || "", name: tc.function?.name || "", arguments: "" };
             }
             if (tc.id) toolCalls[idx].id = tc.id;
             if (tc.function?.name) toolCalls[idx].name = tc.function.name;
             if (tc.function?.arguments) toolCalls[idx].arguments += tc.function.arguments;
-            await callbacks.onToolCallDelta?.({ ...tc, ...(toolCalls[idx].id ? { id: toolCalls[idx].id } : {}) });
+            await callbacks.onToolCallDelta?.({ ...tc, index: idx, ...(toolCalls[idx].id ? { id: toolCalls[idx].id } : {}) });
           }
         }
       }
@@ -297,12 +330,15 @@ export class OpenAIProvider implements LLMProvider {
         arguments: safeParseJSON(tc.arguments),
       }));
 
+      const streamRequestId = (stream as { _request_id?: string | null; response?: Response })._request_id
+        ?? (stream as { response?: Response }).response?.headers?.get('x-request-id') ?? undefined;
       return {
         content: content || null,
         reasoningContent: reasoningContent || null,
         finishReason,
         toolCalls: parsedToolCalls,
         usage,
+        ...(streamRequestId ? { requestId: streamRequestId } : {}),
         ...(finishReason === 'error' ? { error: 'Provider stream ended without a finish reason', errorKind: 'provider_error', errorCode: 'INCOMPLETE_STREAM' } : {}),
         shouldExecuteTools: finishReason === 'tool_calls' && parsedToolCalls.length > 0,
         hasToolCalls: parsedToolCalls.length > 0,
@@ -312,7 +348,7 @@ export class OpenAIProvider implements LLMProvider {
     } catch (err) {
       const normalized = normalizeProviderError(err, { media });
       const message = normalized.message;
-      console.error("[OpenAIProvider] chatStream() failed:", message);
+      if (!options?.signal?.aborted) console.error("[OpenAIProvider] chatStream() failed:", message);
       return {
         content: null,
         finishReason: "error",
@@ -389,16 +425,26 @@ function parseOpenAIResponse(
 ): LLMResponse {
   const choice = response.choices?.[0];
   const msg = choice?.message;
-  const content = msg?.content || "";
+  const rawContent = typeof msg?.content === "string" ? msg.content : "";
   const toolCalls = (msg?.tool_calls || []).map((tc) => ({
     id: tc.id,
     name: tc.function.name,
     arguments: safeParseJSON(tc.function.arguments),
   }));
-  const reasoningContent = (msg as any)?.reasoning_content as string | undefined;
+  let reasoningContent = ((msg as any)?.reasoning_content as string | undefined) || "";
+  let content = rawContent;
+  if (!reasoningContent && /<\s*think(?:ing)?\s*>/i.test(rawContent)) {
+    const blocks: string[] = [];
+    content = rawContent.replace(/<\s*think(?:ing)?\s*>([\s\S]*?)<\s*\/\s*think(?:ing)?\s*>/gi, (_m, inner: string) => {
+      if (inner) blocks.push(inner);
+      return '';
+    });
+    if (blocks.length) reasoningContent = blocks.join('');
+  }
 
   const result: LLMResponse = {
-    content: typeof content === "string" ? content || null : null,
+    content: content || null,
+    ...(reasoningContent ? { reasoningContent } : {}),
     finishReason: choice?.finish_reason ?? "error",
     toolCalls,
     usage: {

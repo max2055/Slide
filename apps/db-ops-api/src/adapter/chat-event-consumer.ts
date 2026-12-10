@@ -32,13 +32,24 @@ export async function consumeChatEvent(consumer: ChatEventConsumer, event: ChatE
 /** Serialize parallel tool-progress callbacks too. Each reservation includes
  * the active callback and its immutable cumulative-text snapshot. Overload
  * fails explicitly instead of creating an unbounded promise chain. */
+function estimateEventBytes(event: ChatEvent): number {
+  // Cumulative legacy text_delta events carry both `delta` (full run text) and
+  // `partText` (full segment text). When a projection frame is attached, bound
+  // queue admission by the incremental projection payload rather than 2× cumulative
+  // history so long answers do not trigger false STREAM_CONSUMER_OVERFLOW.
+  if (event.type === 'text_delta' && !event.reset && event.projection) {
+    return Buffer.byteLength(JSON.stringify(event.projection), 'utf8') + 128;
+  }
+  return Buffer.byteLength(JSON.stringify(event), 'utf8');
+}
+
 export function orderedChatConsumer(consumer: ChatEventConsumer, limits: StreamingLimits = {}): ChatEventConsumer {
   let tail = Promise.resolve(); let pendingEvents = 0; let pendingBytes = 0;
   const maxEvents = limits.maxPendingEvents ?? 64;
   const maxBytes = limits.maxPendingBytes ?? 1024 * 1024;
   const timeout = limits.consumerTimeoutMs ?? 30_000;
   return (event, signal) => {
-    const bytes = Buffer.byteLength(JSON.stringify(event), 'utf8');
+    const bytes = estimateEventBytes(event);
     if (bytes > maxBytes || pendingBytes + bytes > maxBytes || pendingEvents >= maxEvents) {
       return Promise.reject(new RuntimeError('STREAM_CONSUMER_OVERFLOW', 'Chat consumer capacity exceeded'));
     }

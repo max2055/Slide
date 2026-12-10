@@ -88,6 +88,7 @@ export function messagePartsRenderRows(message: unknown, toolOutputs = new Set<s
       return { partId: part.id,
       message: { ...original, ...(index > 0 ? { usage: undefined, cost: undefined } : {}),
         messageParts: { ...doc, parts },
+        ...(part.type === 'reasoning' ? { thinkingStreaming: part.generation === 'open' } : {}),
         ...(part.type === 'tool_call' ? { toolCallId: part.call.id, toolPhase: part.tool?.phase, toolOutcome: part.tool?.outcome,
           toolStartedAt: part.tool?.startedAt, toolSettledAt: part.tool?.settledAt, toolProgress: part.tool?.progress } : {}),
       },

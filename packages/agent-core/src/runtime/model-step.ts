@@ -19,12 +19,19 @@ export class ModelStep {
       throw new RuntimeError('INVALID_POLICY', `llmTimeoutS or NANOBOT_LLM_TIMEOUT_S must be finite and positive, at most ${MAX_TIMEOUT_MS / 1000}s`);
     }
     const idleS = spec.streamIdleTimeoutS ?? spec.llmTimeoutS ?? (parseFloat(process.env.NANOBOT_STREAM_IDLE_TIMEOUT_S || '0') || undefined);
+    if (idleS !== undefined && (!Number.isFinite(idleS) || idleS <= 0 || idleS * 1000 > MAX_TIMEOUT_MS)) {
+      throw new RuntimeError('INVALID_POLICY', `streamIdleTimeoutS must be finite and positive, at most ${MAX_TIMEOUT_MS / 1000}s`);
+    }
     const controller = new AbortController();
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let idle: ReturnType<typeof setTimeout> | undefined;
     let rejectBoundary!: (error: unknown) => void;
-    let queue: StreamingCoordinator<{ type: 'text' | 'reasoning' | 'tool'; delta: string }> | undefined;
+    type QueueEvent =
+      | { type: 'text'; delta: string }
+      | { type: 'reasoning'; delta: string }
+      | { type: 'tool'; delta: Record<string, unknown>; bytes: number };
+    let queue: StreamingCoordinator<QueueEvent> | undefined;
     const stop = (error: unknown) => {
       if (!active) return;
       active = false; rejectBoundary(error); controller.abort(error); queue?.fail(error);
@@ -41,15 +48,17 @@ export class ModelStep {
       spec.signal?.addEventListener('abort', cancel, { once: true });
       if (timeoutS > 0) timer = setTimeout(() => stop(new TimeoutError(`LLM request timed out after ${timeoutS}s`)), timeoutS * 1000);
       activity();
-      if (hook.wantsStreaming()) queue = new StreamingCoordinator(async (event, signal) => {
+      if (hook.wantsStreaming()) queue = new StreamingCoordinator<QueueEvent>(async (event, signal) => {
         if (event.type === 'text') await hook.onStream(context, event.delta, signal);
         else if (event.type === 'reasoning') await hook.emitReasoning(event.delta, signal);
-        else await hook.onToolInput?.(context, JSON.parse(event.delta), signal);
+        else await hook.onToolInput?.(context, event.delta, signal);
       }, {
         ...spec.streamingLimits,
-        size: event => Buffer.byteLength(event.delta, 'utf8') + 32,
-        // Raw content deltas concatenate. Reasoning/control boundaries never merge.
-        merge: (a, b) => a.type === 'text' && b.type === 'text' ? { type: 'text', delta: a.delta + b.delta } : undefined,
+        size: event => (event.type === 'tool' ? event.bytes : Buffer.byteLength(event.delta, 'utf8')) + 32,
+        // Adjacent text deltas and adjacent reasoning deltas coalesce separately;
+        // transitions between text, reasoning and tool input remain strict fences.
+        merge: (a, b) => (a.type === 'text' && b.type === 'text') || (a.type === 'reasoning' && b.type === 'reasoning')
+          ? { type: a.type, delta: a.delta + b.delta } : undefined,
         onError: stop,
       });
       const options = { ...(requestIdentity ? {requestIdentity} : {}), model: spec.model, temperature: spec.temperature, maxTokens: spec.maxTokens,
@@ -76,22 +85,24 @@ export class ModelStep {
           // Idle is semantic provider output, not transport heartbeats/metadata.
           // Content, thinking and tool fragments below own the deadline.
           onContentDelta: async delta => {
-            if (!active || controller.signal.aborted) return;
-            if (delta) { await output(); activity(); context.streamedContent = true; if (context.provisionalBytes) context.provisionalBytes.text += Buffer.byteLength(delta); }
+            if (!active || controller.signal.aborted || !delta) return;
+            await output(); activity(); context.streamedContent = true; if (context.provisionalBytes) context.provisionalBytes.text += Buffer.byteLength(delta);
             await queue!.enqueue({ type: 'text', delta });
           },
           onThinkingDelta: async delta => {
-            if (!active || controller.signal.aborted) return;
-            if (delta) { await output(); activity(); context.streamedReasoning = true; if (context.provisionalBytes) context.provisionalBytes.reasoning += Buffer.byteLength(delta); await queue!.enqueue({ type: 'reasoning', delta }); }
+            if (!active || controller.signal.aborted || !delta) return;
+            await output(); activity(); context.streamedReasoning = true; if (context.provisionalBytes) context.provisionalBytes.reasoning += Buffer.byteLength(delta);
+            await queue!.enqueue({ type: 'reasoning', delta });
           },
           onToolCallDelta: async delta => {
             if (!active || controller.signal.aborted) return;
             await output();
             activity();
-            if (context.provisionalBytes) context.provisionalBytes.tool += Buffer.byteLength(JSON.stringify(delta));
+            const bytes = Buffer.byteLength(JSON.stringify(delta), 'utf8');
+            if (context.provisionalBytes) context.provisionalBytes.tool += bytes;
             // Tool arguments remain provider-owned. This marker fences text
             // coalescing; actual tool_start waits for the model boundary drain.
-            await queue!.enqueue({ type: 'tool', delta: JSON.stringify(delta) });
+            await queue!.enqueue({ type: 'tool', delta, bytes });
           },
         }, options) : this.provider.chat(projection, definitions, options);
       });

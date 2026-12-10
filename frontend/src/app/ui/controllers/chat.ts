@@ -36,7 +36,7 @@ function shouldApplyChatHistoryResult(
   version: number,
   sessionKey: string,
 ): boolean {
-  return isCurrentChatSession(state) && isLatestChatHistoryRequest(state, version) && state.sessionKey === sessionKey;
+  return isCurrentChatSession(state) && isLatestChatHistoryRequest(state, version) && state.sessionKey.trim() === sessionKey;
 }
 
 function isSilentReplyStream(text: string): boolean {
@@ -136,9 +136,43 @@ export async function loadChatHistory(state: ChatState, opts?: { clearNotices?: 
   if (!state.client || !state.connected) return;
   const sessionKey = state.sessionKey.trim();
   if (!sessionKey) {
-    state.chatMessages = [];
-    state.chatThinkingLevel = null;
-    state.chatLoading = false;
+    if (!state.chatAccessDenied) {
+      state.chatMessages = [];
+      state.chatThinkingLevel = null;
+      state.chatLoading = false;
+      return;
+    }
+    const requestVersion = beginChatHistoryRequest(state);
+    state.chatLoading = true;
+    try {
+      await state.client.request("sessions.list");
+      if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey)) {
+        return;
+      }
+      const wasDenied = allowChatSession(state);
+      state.chatMessages = [];
+      state.chatThinkingLevel = null;
+      if (wasDenied) {
+        state.lastError = null;
+        state.client?.resumeChatObservation?.("");
+      }
+      if (!hasActiveChatDisplayStream(state as unknown as Record<string, unknown>)) {
+        maybeResetToolStream(state);
+        state.chatStream = null;
+        state.chatStreamStartedAt = null;
+      }
+    } catch (err) {
+      if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey)) {
+        return;
+      }
+      if (!clearDeniedChatAccess(state, err)) {
+        state.lastError = String(err);
+      }
+    } finally {
+      if (isLatestChatHistoryRequest(state, requestVersion)) {
+        state.chatLoading = false;
+      }
+    }
     return;
   }
   const requestVersion = beginChatHistoryRequest(state);

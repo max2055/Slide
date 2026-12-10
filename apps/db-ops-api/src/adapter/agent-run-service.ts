@@ -300,7 +300,12 @@ export class AgentRunService {
           `INSERT INTO chat_messages (session_id, message_id, role, content, parent_id, metadata)
            VALUES (?, ?, 'assistant', ?, ?, ?) ON DUPLICATE KEY UPDATE message_id = message_id`,
           [run.sessionId, messageId, content, `run_${run.id}_user`,
-            JSON.stringify({ canonicalRunId: run.id, canonicalTurnId: `run_${run.id}_user`, messageParts: acknowledged })],
+            JSON.stringify({
+              canonicalRunId: run.id,
+              canonicalTurnId: `run_${run.id}_user`,
+              ...(typeof event.durationMs === 'number' && Number.isFinite(event.durationMs) ? { durationMs: event.durationMs } : {}),
+              messageParts: acknowledged,
+            })],
         );
         const [messages] = await connection.query<any[]>(
           'SELECT id, content FROM chat_messages WHERE session_id = ? AND message_id = ?', [run.sessionId, messageId],

@@ -15,6 +15,7 @@ import {
   renderReadingIndicatorGroup,
   renderStreamingGroup,
 } from "../chat/grouped-render.ts";
+import { collectVerifiedResources, matchReferencedResources } from "../chat/resource-links.ts";
 
 // Module-level greeting cache
 let _agentGreeting: string | null = null;
@@ -37,47 +38,6 @@ const WELCOME_SUGGESTIONS = ["查看实例运行状态", "列出活跃告警", "
 function isHeartbeatAckText(text: string | null | undefined): boolean {
   if (!text) return false;
   return /^[\s​-‍﻿⁠ ]+$/.test(text);
-}
-
-function collectToolIdsFromAllGroups(chatItems: Array<ChatItem | MessageGroup>): { instanceIds: Set<number>; alertIds: Set<number> } {
-  const instanceIds = new Set<number>();
-  const alertIds = new Set<number>();
-  for (const item of chatItems) {
-    if (item.kind !== "group") continue;
-    for (const entry of (item as MessageGroup).messages) {
-      const msg = entry.message as Record<string, unknown>;
-      const raw = msg.content;
-      const role = typeof msg.role === "string" ? msg.role : "";
-      if (role !== "toolResult" && role !== "tool_result") continue;
-      let text = typeof raw === "string" ? raw : Array.isArray(raw) ? (raw as Array<Record<string, unknown>>).map(c => typeof c.text === "string" ? c.text : "").join("\n") : "";
-      try { const data = JSON.parse(text); const d = data?.data || data;
-        if (Array.isArray(d?.instances)) for (const inst of d.instances) { if (typeof inst.id === "number" && typeof inst.name === "string" && inst.name) instanceIds.add(inst.id); }
-        if (Array.isArray(d?.alerts)) for (const a of d.alerts) { if (typeof a.id === "number") alertIds.add(a.id); }
-      } catch { /* skip */ }
-    }
-  }
-  return { instanceIds, alertIds };
-}
-
-function renderBackLinks(group: MessageGroup, toolInstanceIds: Set<number>, toolAlertIds: Set<number>): TemplateResult | typeof nothing {
-  const linkedInstanceIds = new Set<number>(), linkedAlertIds = new Set<number>();
-  for (const entry of group.messages) {
-    const msg = entry.message as Record<string, unknown>;
-    const role = typeof msg.role === "string" ? msg.role : "";
-    if (role !== "assistant") continue;
-    const raw = msg.content;
-    let content = typeof raw === "string" ? raw : Array.isArray(raw) ? (raw as Array<Record<string, unknown>>).map(c => typeof c.text === "string" ? c.text : "").join("\n") : typeof msg.text === "string" ? msg.text : "";
-    let m: RegExpExecArray | null;
-    const instanceRegex = /实例\s*[#:：]?\s*(\d+)/g;
-    while ((m = instanceRegex.exec(content)) !== null) { const id = parseInt(m[1], 10); if (toolInstanceIds.has(id)) linkedInstanceIds.add(id); }
-    const alertRegex = /告警\s*[#:：]?\s*(\d+)/g;
-    while ((m = alertRegex.exec(content)) !== null) { const id = parseInt(m[1], 10); if (toolAlertIds.has(id)) linkedAlertIds.add(id); }
-  }
-  if (linkedInstanceIds.size === 0 && linkedAlertIds.size === 0) return nothing;
-  const buttons: TemplateResult[] = [];
-  for (const id of linkedInstanceIds) buttons.push(html`<button type="button" class="chat-link-btn" @click=${() => { window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "instance-detail", id } })); }}>查看实例 #${id}</button>`);
-  for (const id of linkedAlertIds) buttons.push(html`<button type="button" class="chat-link-btn" @click=${() => { window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "alerts", alertId: id } })); }}>告警 #${id}</button>`);
-  return html`<div class="chat-link-row">${buttons}</div>`;
 }
 
 function renderWelcomeState(assistantName: string, assistantAvatar: string | null, assistantAvatarUrl: string | undefined, basePath: string, connected: boolean, requestUpdate: () => void): TemplateResult {
@@ -137,7 +97,7 @@ export class ChatMessageList extends LitElement {
   override render() {
     const ru = this.onRequestUpdate ?? (() => {});
     const isEmpty = this.chatItems.length === 0 && !this.loading;
-    const toolIds = collectToolIdsFromAllGroups(this.chatItems);
+    const resourceCatalog = collectVerifiedResources(this.chatItems);
 
     return html`
       <div class="chat-thread" role="log" aria-live="polite" @scroll=${this.onChatScroll} @click=${this.handleCodeBlockCopy}>
@@ -160,8 +120,9 @@ export class ChatMessageList extends LitElement {
               assistantName: this.assistantName, assistantAvatar: this.assistantAvatar, basePath: this.basePath,
               localMediaPreviewRoots: [], assistantAttachmentAuthToken: null, embedSandboxMode: "scripts" as const,
               allowExternalEmbedUrls: false, contextWindow: null,
+              backLinks: item.isStreaming ? undefined : matchReferencedResources(item, resourceCatalog),
               onDelete: this.onDeleteMessage ? () => this.onDeleteMessage!(item.key) : undefined,
-            })}${renderBackLinks(item, toolIds.instanceIds, toolIds.alertIds)}`;
+            })}`;
             return nothing;
           })}
         </div>

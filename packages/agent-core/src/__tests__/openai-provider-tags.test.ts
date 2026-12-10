@@ -94,4 +94,47 @@ describe('#452 embedded reasoning stream boundaries', () => {
       }
     }
   });
+
+  it('streams inline <think> content incrementally before closing </think> arrives', async () => {
+    const provider = new OpenAIProvider({ apiKey: 'fixture' });
+    const thinkingChunks: string[] = [];
+    let observedBeforeClose = 0;
+    (provider as any).client.chat.completions.create = async () => (async function* () {
+      yield { choices: [{ delta: { content: '<think>step one ' } }] };
+      yield { choices: [{ delta: { content: 'step two ' } }] };
+      // Assert incremental emission occurred BEFORE </think> is ever yielded.
+      observedBeforeClose = thinkingChunks.length;
+      yield { choices: [{ delta: { content: '</think>final answer' } }] };
+      yield { choices: [{ delta: {}, finish_reason: 'stop' }] };
+    })();
+    let content = '';
+    const response = await provider.chatStream([], [], {
+      onContentDelta: delta => { content += delta; },
+      onThinkingDelta: delta => { thinkingChunks.push(delta); },
+    });
+    expect(observedBeforeClose).toBeGreaterThan(0);
+    expect(thinkingChunks.join('')).toBe('step one step two ');
+    expect(content).toBe('final answer');
+    expect(response).toMatchObject({
+      content: 'final answer',
+      reasoningContent: 'step one step two ',
+      finishReason: 'stop',
+    });
+  });
+
+  it('extracts reasoning_content and strips inline <think> in non-streaming chat()', async () => {
+    const provider = new OpenAIProvider({ apiKey: 'fixture' });
+    (provider as any).client.chat.completions.create = async () => ({
+      choices: [{
+        message: { content: '<think>internal reasoning</think>visible answer' },
+        finish_reason: 'stop',
+      }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+      _request_id: 'req-nonstream-1',
+    });
+    const res = await provider.chat([{ role: 'user', content: 'hi' }], []);
+    expect(res.content).toBe('visible answer');
+    expect(res.reasoningContent).toBe('internal reasoning');
+    expect(res.requestId).toBe('req-nonstream-1');
+  });
 });

@@ -164,4 +164,16 @@ describe('per-client bounded WS writes', () => {
       await new Promise<void>(r => server.close(() => r()));
     }
   }, 10_000);
+
+  it('B-4: evicts oversized frame before invoking async guard so no unhandled rejection leaks', () => {
+    const { peer } = controlledPeer();
+    const failure = vi.fn();
+    const writer = new BoundedSocketWriter({ maxPendingBytes: 32 }, failure);
+    const guard = vi.fn(() => Promise.reject(new Error('guard rejected')));
+    writer.setGuard(peer, guard);
+    expect(writer.send(peer, JSON.stringify({ payload: 'x'.repeat(100) }))).toBe(false);
+    expect(guard).not.toHaveBeenCalled();
+    expect(failure).toHaveBeenCalledWith('WS_SLOW_CONSUMER');
+    expect(peer.close).toHaveBeenCalledWith(4009, 'Slow consumer');
+  });
 });
