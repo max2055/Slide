@@ -38,7 +38,7 @@ it.each([
     expect(emptyState.textContent).toContain('暂不支持运行日志');
     expect(emptyState.textContent).toContain('当前未提供原始运行日志流');
     expect(section.querySelector('a')?.getAttribute('href') ?? null).toBe(href);
-    if (!href) expect(section.textContent).toContain('查看平台观测需要相应权限');
+    if (!href) expect(section.textContent).toContain('查看运行日志需要相应权限');
   } finally {
     render(null, container);
     container.remove();

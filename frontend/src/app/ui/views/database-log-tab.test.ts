@@ -170,13 +170,13 @@ it('MAX-717 shows only confirmed log counts and retries the failing read with th
 });
 
 it('clears the native row and batch checkboxes when a keyword changes the visible row', async () => {
-  view.loading = false;
-  view.error = null;
   view.analysisLoading = false;
-  view.logs = ['first', 'second'].map((message, index) => ({
+  const logs = ['first', 'second'].map((message, index) => ({
     id: index + 1, instance_id: 1, message, raw_content: message, log_level: 'error', source: 'mysql_error',
     collected_at: '2026-11-26T00:00:00Z',
   }));
+  fetchMock.mockResolvedValueOnce(response({ logs, total: logs.length }));
+  await view.loadLogs();
   await view.updateComplete;
   const root: ShadowRoot = view.shadowRoot;
   const keyword = root.querySelector<HTMLInputElement>('[aria-label="本批日志关键字"]')!;

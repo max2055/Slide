@@ -56,17 +56,31 @@ describe('database instance host relation form', () => {
     document.body.replaceChildren();
   });
 
-  it('separates unknown instances from confirmed critical instances', async () => {
-    authFetch.mockResolvedValue(response([]));
-    const page = await mountPage();
-    page.instances = [{ ...instance, id: 1, health_status: 'unknown' }, { ...instance, id: 2, health_status: 'critical' }];
-    page.healthEvidence = [{ resource: { type: 'instance', id: 2 }, status: 'critical', quality: 'good', freshness: 'fresh', observedAt: new Date().toISOString(), gaps: [], unresolvedAlerts: 1 }];
-    await settle(page);
-    expect(page.stats).toMatchObject({ unknown: 1, critical: 1 });
-    page.filter = 'critical';
-    expect(page.filteredInstances.map((item: any) => item.id)).toEqual([2]);
-    page.filter = 'unknown';
-    expect(page.filteredInstances.map((item: any) => item.id)).toEqual([1]);
+  it('filters confirmed alerts and unknown samples using the resource monitoring status', async () => {
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/database/instances') {
+        return response([{ ...instance, name: 'unknown-db', id: 1 }, { ...instance, name: 'alert-db', id: 2 }]);
+      }
+      if (url.endsWith('/monitoring-summary')) return response({ items: [
+        { id: 1, source: 'hertzbeat', task: 'up', sample: 'unknown', alert: 'unknown', sampleAt: null },
+        { id: 2, source: 'hertzbeat', task: 'up', sample: 'fresh', alert: 'firing', sampleAt: Date.now() },
+      ] });
+      return response([]);
+    });
+    const page = document.createElement('instances-page') as any;
+    page.slideMonitoring = false;
+    document.body.append(page); await settle(page);
+    const select = page.shadowRoot.querySelector('select[aria-label="监控状态筛选"]') as HTMLSelectElement;
+    const table = page.shadowRoot.querySelector('resource-metrics-table');
+    const names = () => [...table.shadowRoot.querySelectorAll('tbody .resource-name button')].map(
+      (button: Element) => button.textContent?.trim(),
+    );
+    await vi.waitFor(() => expect(names()).toHaveLength(2));
+    for (const [state, expected] of [['warning', 'alert-db'], ['unknown', 'unknown-db']]) {
+      select.value = state;
+      select.dispatchEvent(new Event('change'));
+      await vi.waitFor(() => expect(names()).toEqual([expected]));
+    }
   });
 
   it('retries only the host PUT after a created instance relation save fails', async () => {
@@ -251,29 +265,29 @@ describe('database instance host relation form', () => {
     expect(authFetch).not.toHaveBeenCalled();
   });
 
-  it('MAX-717 discards an overview from the previous inventory authority', async () => {
-    let readOverview = 0;
-    let finishOldOverview!: (result: ReturnType<typeof response>) => void;
-    const oldOverview = new Promise<ReturnType<typeof response>>(resolve => { finishOldOverview = resolve; });
-    const currentEvidence = { resource: { type: 'instance', id: instance.id }, status: 'healthy' };
+  it('MAX-717 discards a late inventory response from the previous authority', async () => {
+    let inventoryReads = 0;
+    let finishOldInventory!: (result: ReturnType<typeof response>) => void;
+    const oldInventory = new Promise<ReturnType<typeof response>>(resolve => { finishOldInventory = resolve; });
+    const current = { ...instance, id: 99, name: 'authorized-db' };
     authFetch.mockImplementation(async (url: string) => {
-      if (url === '/api/database/instances') return response([instance]);
-      if (url !== '/api/resources/overview') return response([]);
-      if (++readOverview === 2) return oldOverview;
-      return response({ items: [currentEvidence] });
+      if (url !== '/api/database/instances') return response([]);
+      if (++inventoryReads === 2) return oldInventory;
+      return response([inventoryReads === 1 ? instance : current]);
     });
     const page = await mountPage();
-    const oldRead = page.loadInstances();
-    await vi.waitFor(() => expect(readOverview).toBe(2));
+    const oldRead = page.refreshReadData();
+    await vi.waitFor(() => expect(inventoryReads).toBe(2));
     localStorage.setItem('permissions', JSON.stringify(['instance:view']));
     window.dispatchEvent(new Event('slide-permissions-loaded'));
     expect(page.instances).toEqual([]);
-    expect(page.healthEvidence).toEqual([]);
-    await vi.waitFor(() => expect(readOverview).toBe(3));
-    finishOldOverview(response({ items: [{ ...currentEvidence, status: 'critical' }] }));
+    await vi.waitFor(() => expect(page.instances).toEqual([current]));
+    finishOldInventory(response([instance]));
     await oldRead;
     await settle(page);
-    expect(page.healthEvidence).toEqual([currentEvidence]);
+    expect(page.instances).toEqual([current]);
+    const table = page.shadowRoot.querySelector('resource-metrics-table');
+    expect(table.entries.map((entry: { id: number }) => entry.id)).toEqual([current.id]);
   });
 
   it('renders host relations read-only and saves only the base edit with view permission', async () => {
