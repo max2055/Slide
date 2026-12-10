@@ -60,7 +60,7 @@ function boundedSnapshot(source: MessageProjection, limits: DisplayStreamLimits)
 interface Batch { frame: ProjectionFrame; kind: 'text' | 'progress'; key: string; bytes: number; ops: number; timer: ReturnType<typeof setTimeout>; }
 interface Run {
   sessionKey: string; runId: string; turnId: string; epoch: string; seq: number;
-  state: MessageProjection; snapshotBytes: number; truncated: boolean; omitted: number;
+  state: MessageProjection; snapshotBytes: number; dirtySnapshot: boolean; truncated: boolean; omitted: number;
   log: { seq: number; frame: ProjectionFrame; bytes: number; ops: number }[];
   logBytes: number; logOps: number; pending?: Batch;
   firstText: boolean; touched: number; terminalAt?: number;
@@ -103,11 +103,36 @@ export class DisplayStreamAuthority<Peer extends object> {
       ],
     });
   }
+  markFailed(sessionKey: string, runId: string, error?: string): void {
+    const source = this.sources.get(sessionKey);
+    if (source && source.runId !== runId) return;
+
+    const run = this.runs.get(sessionKey);
+    const state = run?.runId === runId ? run.state : source?.get();
+    if (!state || state.terminal) return;
+
+    this.publish(sessionKey, {
+      version: 1, runId, attempt: state.attempt, sequence: state.sequence + 1,
+      operations: [
+        { type: 'run.terminal', outcome: 'failed', ...(error ? { error: error.slice(0, 1024) } : {}) },
+      ],
+    });
+  }
+  private ensureBounded(run: Run): void {
+    if (!run.dirtySnapshot) return;
+    const bounded = boundedSnapshot(run.state, this.limits);
+    run.state = bounded.state;
+    run.snapshotBytes = bytes(run.state);
+    run.omitted += bounded.omitted;
+    run.truncated ||= bounded.truncated;
+    run.dirtySnapshot = false;
+  }
   private recovery(run: Run): DisplayRecovery {
     return { truncated: run.truncated, omittedParts: run.omitted,
       detailRef: { kind: 'authorized-history', sessionKey: run.sessionKey, runId: run.runId } };
   }
   private snapshot(run: Run, id: string): DisplayStreamEvent {
+    this.ensureBounded(run);
     return { type: 'stream.snapshot', sessionKey: run.sessionKey,
       stream: { version: 1, streamEpoch: run.epoch, runId: run.runId, turnId: run.turnId, subscriptionId: id, fromSeq: run.seq, toSeq: run.seq },
       snapshot: run.state, recovery: this.recovery(run) };
@@ -127,7 +152,7 @@ export class DisplayStreamAuthority<Peer extends object> {
     const full = frame && base.sequence < frame.sequence ? reduceMessageProjection(base, frame) : base;
     const bounded = boundedSnapshot(full, this.limits);
     const run: Run = { sessionKey, runId, turnId: source?.turnId ?? runId, epoch: randomUUID(), seq: 0,
-      state: bounded.state, snapshotBytes: bytes(bounded.state), truncated: bounded.truncated, omitted: bounded.omitted,
+      state: bounded.state, snapshotBytes: bytes(bounded.state), dirtySnapshot: false, truncated: bounded.truncated, omitted: bounded.omitted,
       log: [], logBytes: 0, logOps: 0, firstText: false, touched: Date.now(), terminalAt: full.terminal ? Date.now() : undefined };
     this.runs.set(sessionKey, run);
     if (!this.expiry) {
@@ -138,9 +163,9 @@ export class DisplayStreamAuthority<Peer extends object> {
     return run;
   }
   publish(sessionKey: string, frame: ProjectionFrame): void {
-    this.prune(sessionKey);
     let run = this.runs.get(sessionKey);
     if (!run || run.runId !== frame.runId) {
+      this.prune(sessionKey);
       if (run) this.evict(sessionKey);
       run = this.create(sessionKey, frame);
       if (run) this.sendSnapshot(run);
@@ -150,47 +175,67 @@ export class DisplayStreamAuthority<Peer extends object> {
     // The reducer advances the watermark even for valid content no-ops (for
     // example appending to an ended part). Rejected frames never advance it.
     if (next.sequence === run.state.sequence) return;
-    const bounded = boundedSnapshot(next, this.limits);
-    run.state = bounded.state; run.snapshotBytes = bytes(run.state);
-    run.omitted += bounded.omitted; run.truncated ||= bounded.truncated; run.touched = Date.now();
-    if (run.state.terminal) run.terminalAt = Date.now();
     const op = frame.operations.length === 1 ? frame.operations[0] : undefined;
     const kind = op?.type === 'part.append' ? 'text' : op?.type === 'tool.progress' ? 'progress' : undefined;
     const key = op?.type === 'part.append' ? `${frame.attempt}:${op.partId}` : op?.type === 'tool.progress' ? `${frame.attempt}:${op.partId}` : '';
-    const size = bytes(frame);
-    // Oversized ops are represented by the bounded authoritative snapshot.
-    if (size > this.limits.maxSnapshotBytes / 2 || frame.operations.length > this.limits.maxRunOps) {
-      this.flush(run); run.seq++; run.log = []; run.logBytes = 0; run.logOps = 0; this.sendSnapshot(run); this.prune(sessionKey); return;
-    }
-    if (kind && (kind !== 'text' || run.firstText)) {
+    const size = op?.type === 'part.append' ? Buffer.byteLength(op.text, 'utf8') + 96 : bytes(frame);
+    const coalescing = Boolean(kind && (kind !== 'text' || run.firstText) && size <= this.limits.maxSnapshotBytes / 2 && frame.operations.length <= this.limits.maxRunOps);
+    run.touched = Date.now();
+    if (coalescing) {
+      // Defer O(N) boundedSnapshot + full JSON sizing to the 40ms/8KB flush boundary.
+      run.state = next;
+      run.dirtySnapshot = true;
+      run.snapshotBytes += op?.type === 'part.append' ? Buffer.byteLength(op.text, 'utf8') : 0;
       if (run.pending && (run.pending.kind !== kind || run.pending.key !== key)) this.flush(run);
       const pending = run.pending;
       if (pending) {
         if (kind === 'text') {
           const last = pending.frame.operations[0];
-          if (last.type === 'part.append' && op?.type === 'part.append') last.text += op.text;
-        } else pending.frame.operations = structuredClone(frame.operations);
+          if (last.type === 'part.append' && op?.type === 'part.append') {
+            last.text += op.text;
+            pending.bytes += Buffer.byteLength(op.text, 'utf8');
+          }
+        } else {
+          pending.frame.operations = structuredClone(frame.operations);
+          pending.bytes = size;
+        }
         pending.frame.sequence = frame.sequence; pending.ops++;
-        pending.bytes = bytes(pending.frame);
       } else {
         const timer = setTimeout(() => { this.flush(run!); this.prune(sessionKey); }, kind === 'text' ? this.limits.textWindowMs : this.limits.progressWindowMs);
         timer.unref();
-        run.pending = { kind, key, frame: structuredClone(frame), bytes: size, ops: 1, timer };
+        run.pending = { kind: kind!, key, frame: structuredClone(frame), bytes: size, ops: 1, timer };
       }
       if (run.pending!.bytes >= this.limits.textBatchBytes || run.pending!.ops >= this.limits.maxRunOps
-        || run.state.parts.length + run.pending!.frame.operations.length > this.limits.maxRunOps) this.flush(run);
-    } else {
-      this.flush(run);
-      // part.start includes the first nonempty text. No merge-window delay.
-      if (frame.operations.some(o => o.type === 'part.start' && 'text' in o.part && !!o.part.text) || kind === 'text') run.firstText = true;
-      this.emit(run, frame);
+        || run.snapshotBytes >= this.limits.maxSnapshotBytes
+        || run.state.parts.length + run.pending!.frame.operations.length > this.limits.maxRunOps) {
+        this.flush(run);
+        this.prune(sessionKey);
+      }
+      return;
     }
+    const bounded = boundedSnapshot(next, this.limits);
+    run.state = bounded.state; run.snapshotBytes = bytes(run.state); run.dirtySnapshot = false;
+    run.omitted += bounded.omitted; run.truncated ||= bounded.truncated;
+    if (run.state.terminal) run.terminalAt = Date.now();
+    // Oversized ops are represented by the bounded authoritative snapshot.
+    if (size > this.limits.maxSnapshotBytes / 2 || frame.operations.length > this.limits.maxRunOps) {
+      this.flush(run); run.seq++; run.log = []; run.logBytes = 0; run.logOps = 0; this.sendSnapshot(run); this.prune(sessionKey); return;
+    }
+    this.flush(run);
+    // part.start includes the first nonempty text. No merge-window delay.
+    if (frame.operations.some(o => o.type === 'part.start' && 'text' in o.part && !!o.part.text) || kind === 'text') run.firstText = true;
+    this.emit(run, frame);
     this.prune(sessionKey);
   }
   private flush(run: Run): void {
     const pending = run.pending;
-    if (!pending) return;
-    clearTimeout(pending.timer); run.pending = undefined; this.emit(run, pending.frame);
+    if (!pending) {
+      this.ensureBounded(run);
+      return;
+    }
+    clearTimeout(pending.timer); run.pending = undefined;
+    this.ensureBounded(run);
+    this.emit(run, pending.frame);
   }
   private emit(run: Run, frame: ProjectionFrame): void {
     const entry = { seq: ++run.seq, frame: structuredClone(frame), bytes: bytes(frame), ops: frame.operations.length };
@@ -212,10 +257,13 @@ export class DisplayStreamAuthority<Peer extends object> {
     const subs = this.subscriptions.get(sessionKey) ?? new Map<Peer, Subscription>();
     this.subscriptions.set(sessionKey, subs);
     // Capture W and register suffix before delivering (including reentrant test hooks).
-    const suffix = run && cursor && cursor.streamEpoch === run.epoch && cursor.runId === run.runId && cursor.turnId === run.turnId
+    // When a reconnecting client fell more than 64 deltas behind, send a single
+    // authoritative baseline snapshot instead of flooding BoundedSocketWriter (>128).
+    const rawSuffix = run && cursor && cursor.streamEpoch === run.epoch && cursor.runId === run.runId && cursor.turnId === run.turnId
       && Number.isSafeInteger(cursor.toSeq) && cursor.toSeq >= 0 && cursor.toSeq <= run.seq
       && cursor.toSeq >= (run.log[0]?.seq ?? run.seq + 1) - 1
       ? run.log.filter(e => e.seq > cursor.toSeq) : undefined;
+    const suffix = rawSuffix && rawSuffix.length <= 64 ? rawSuffix : undefined;
     const baseline = run ? this.snapshot(run, id) : undefined;
     // A cold history reference must not echo an unbounded client-supplied ID.
     const coldRunId = typeof cursor?.runId === 'string' && cursor.runId.length > 0
@@ -248,6 +296,7 @@ export class DisplayStreamAuthority<Peer extends object> {
     this.prune();
     const run = this.runs.get(sessionKey);
     if (!run || run.state.terminal) return;
+    this.ensureBounded(run);
     return { type: 'text_delta', runId: run.runId, sessionKey, delta: run.state.parts.map(p => p.part.type === 'text' ? p.part.text : '').join(''),
       thinkingContent: run.state.parts.map(p => p.part.type === 'reasoning' ? p.part.text : '').join(''), reset: true,
       sequence: run.state.sequence, attempt: run.state.attempt, projection: { version: 1, runId: run.runId, sequence: run.state.sequence, attempt: run.state.attempt,

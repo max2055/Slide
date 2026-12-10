@@ -44,6 +44,8 @@ export interface ChatTerminalContent {
   stopReason?: string;
   /** Monotonic chat_messages.id assigned by the shared database. */
   messageSequence?: number;
+  /** Elapsed wall-clock duration (ms) of the agent turn for TurnProcess display. */
+  durationMs?: number;
 }
 
 export interface CompleteEvent extends ChatTerminalContent {

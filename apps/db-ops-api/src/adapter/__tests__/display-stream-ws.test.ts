@@ -14,6 +14,7 @@ import { createMessageProjection, reduceMessageProjection, type ProjectionFrame 
 import { canonicalStore } from '../canonical-store.js';
 import { agentRunService } from '../agent-run-service.js';
 import { chatDatabaseService } from '../../chat-database-service.js';
+import { ChatForbiddenError } from '../../auth/chat-authorization.js';
 import type { ActorContext } from '../../auth/actor-context.js';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
@@ -330,4 +331,203 @@ it('real WS isolates a stalled write callback peer, evicts cache epochs and stil
     expect(normal.socket.readyState).toBe(WebSocket.OPEN);
     expect(hub.stats().runs).toBeLessThanOrEqual(1); expect(hub.stats().bytes).toBeLessThanOrEqual(hub.limits.maxGlobalBytes);
   } finally { for (const socket of sockets) socket.close(); await adapter.dispose(); rmSync(workspace, { recursive: true, force: true }); }
+}, 15_000);
+
+it('session auth lease keeps per-token streaming checks O(1) instead of querying auth per frame', async () => {
+  mockBoundaries();
+  const revalidateActor = vi.fn().mockResolvedValue(recordVerifiedCredential(actor, 'unit-token', Date.now() / 1000 + 3600));
+  const authorizeSpy = vi.spyOn(chatDatabaseService, 'authorizeSession').mockResolvedValue({} as any);
+  const provider: LLMProvider = {
+    getDefaultModel: () => 'fixture',
+    chat: async () => final,
+    chatStream: async (_m, _t, callbacks) => {
+      for (let i = 0; i < 60; i++) {
+        await callbacks.onContentDelta(`chunk-${i} `);
+        await nextTick();
+      }
+      return { ...final, content: Array.from({ length: 60 }, (_, i) => `chunk-${i} `).join('') };
+    },
+  };
+  const workspace = mkdtempSync(join(tmpdir(), 'display-lease-ws-'));
+  const adapter = new DirectAdapter({
+    workspace,
+    tools: new ToolRegistry(),
+    llmProvider: provider,
+    actorContextService: {
+      authenticateAccessToken: vi.fn().mockResolvedValue(recordVerifiedCredential(actor, 'unit-token', Date.now() / 1000 + 3600)),
+      revalidateActor,
+    },
+  });
+  let socket: WebSocket | undefined;
+  try {
+    await adapter.start();
+    const server = (adapter as any).wsServer;
+    if (!server.address()) await once(server, 'listening');
+    const live = await peer(server.address().port, 'lease');
+    socket = live.socket;
+    live.watch();
+    await live.wait(() => live.events.some(e => e.type === 'stream.snapshot'));
+    revalidateActor.mockClear();
+    authorizeSpy.mockClear();
+    socket.send(JSON.stringify({ type: 'chat.send', sessionKey: 'fixture', message: 'lease check', subscriptionId: 'lease' }));
+    await live.wait(() => live.events.some(e => e.projection?.operations.some((o: any) => o.type === 'run.terminal')));
+    // 60 hot part.append + text_delta frames use the lease instead of hitting DB per chunk,
+    // while authoritative lifecycle boundaries (chat.send, part.start/complete, parts.persisted,
+    // run.terminal, message_parts, response) still perform live DB revalidation (~7 calls << 60).
+    expect(revalidateActor.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(revalidateActor.mock.calls.length).toBeLessThanOrEqual(10);
+    expect(authorizeSpy.mock.calls.length).toBeLessThanOrEqual(10);
+  } finally {
+    socket?.close();
+    await adapter.dispose();
+    rmSync(workspace, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it('still revalidates live DB permissions on authoritative frames even while a session lease is fresh', async () => {
+  mockBoundaries();
+  const revalidateActor = vi.fn().mockResolvedValue(recordVerifiedCredential(actor, 'unit-token', Date.now() / 1000 + 3600));
+  let revokeAccess = false;
+  vi.spyOn(chatDatabaseService, 'authorizeSession').mockImplementation(async () => {
+    if (revokeAccess) {
+      throw new ChatForbiddenError();
+    }
+    return {} as any;
+  });
+  const provider: LLMProvider = {
+    getDefaultModel: () => 'fixture',
+    chat: async () => final,
+    chatStream: async (_m, _t, callbacks) => {
+      await callbacks.onContentDelta('first-chunk ');
+      await nextTick();
+      revokeAccess = true;
+      return { ...final, content: 'first-chunk secret-final-output' };
+    },
+  };
+  const workspace = mkdtempSync(join(tmpdir(), 'display-revoke-ws-'));
+  const adapter = new DirectAdapter({
+    workspace,
+    tools: new ToolRegistry(),
+    llmProvider: provider,
+    actorContextService: {
+      authenticateAccessToken: vi.fn().mockResolvedValue(recordVerifiedCredential(actor, 'unit-token', Date.now() / 1000 + 3600)),
+      revalidateActor,
+    },
+  });
+  let socket: WebSocket | undefined;
+  try {
+    await adapter.start();
+    const server = (adapter as any).wsServer;
+    if (!server.address()) await once(server, 'listening');
+    const live = await peer(server.address().port, 'revoke-check');
+    socket = live.socket;
+    live.watch();
+    await live.wait(() => live.events.some(e => e.type === 'stream.snapshot'));
+    socket.send(JSON.stringify({ type: 'chat.send', sessionKey: 'fixture', message: 'check revoke', subscriptionId: 'revoke-check' }));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(live.events.some(e => e.type === 'response' && String(e.content ?? '').includes('secret-final-output'))).toBe(false);
+    expect(live.events.some(e => e.type === 'message_parts')).toBe(false);
+    expect(live.events.some(e => e.projection?.operations?.some((o: any) => o.type === 'run.terminal' || o.type === 'parts.persisted'))).toBe(false);
+  } finally {
+    socket?.close();
+    await adapter.dispose();
+    rmSync(workspace, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it('marks DisplayStreamAuthority failed when chatStream throws so reconnecting peers never stick running', async () => {
+  mockBoundaries();
+  const provider: LLMProvider = {
+    getDefaultModel: () => 'fixture',
+    chat: async () => final,
+    chatStream: async () => { throw new Error('simulated upstream crash'); },
+  };
+  const workspace = mkdtempSync(join(tmpdir(), 'display-failed-ws-'));
+  const adapter = new DirectAdapter({
+    workspace,
+    tools: new ToolRegistry(),
+    llmProvider: provider,
+    actorContextService: {
+      authenticateAccessToken: vi.fn().mockResolvedValue(recordVerifiedCredential(actor, 'unit-token', Date.now() / 1000 + 3600)),
+      revalidateActor: vi.fn().mockResolvedValue(recordVerifiedCredential(actor, 'unit-token', Date.now() / 1000 + 3600)),
+    },
+  });
+  const sockets: WebSocket[] = [];
+  try {
+    await adapter.start();
+    const server = (adapter as any).wsServer;
+    if (!server.address()) await once(server, 'listening');
+    const port = server.address().port;
+    const live = await peer(port, 'live');
+    sockets.push(live.socket);
+    live.watch();
+    await live.wait(() => live.events.some(e => e.type === 'stream.snapshot'));
+    live.socket.send(JSON.stringify({ type: 'chat.send', sessionKey: 'fixture', message: 'boom', subscriptionId: 'live' }));
+    await live.wait(() =>
+      live.events.some(e => e.type === 'error' || e.projection?.operations.some((o: any) => o.type === 'run.terminal')),
+    );
+    const fresh = await peer(port, 'fresh');
+    sockets.push(fresh.socket);
+    fresh.watch();
+    await fresh.wait(() => fresh.events.some(e => e.type === 'stream.snapshot'));
+    const snap = fresh.events.find(e => e.type === 'stream.snapshot');
+    expect(snap.recovery?.cold || snap.snapshot?.terminal).toBeTruthy();
+  } finally {
+    for (const s of sockets) s.close();
+    await adapter.dispose();
+    rmSync(workspace, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it('serializes pipelined chat.watch behind in-flight auth without closing 4002', async () => {
+  mockBoundaries();
+  let releaseAuth!: () => void;
+  const authGate = new Promise<void>(resolve => { releaseAuth = resolve; });
+  const workspace = mkdtempSync(join(tmpdir(), 'display-auth-race-ws-'));
+  const adapter = new DirectAdapter({
+    workspace,
+    tools: new ToolRegistry(),
+    llmProvider: { getDefaultModel: () => 'fixture', chat: async () => final, chatStream: async () => final },
+    actorContextService: {
+      authenticateAccessToken: vi.fn().mockImplementation(async () => {
+        await authGate;
+        return recordVerifiedCredential(actor, 'unit-token', Date.now() / 1000 + 3600);
+      }),
+      revalidateActor: vi.fn().mockResolvedValue(recordVerifiedCredential(actor, 'unit-token', Date.now() / 1000 + 3600)),
+    },
+  });
+  let socket: WebSocket | undefined;
+  try {
+    await adapter.start();
+    const server = (adapter as any).wsServer;
+    if (!server.address()) await once(server, 'listening');
+    socket = new WebSocket(`ws://127.0.0.1:${server.address().port}`);
+    const events: any[] = [];
+    let closedCode: number | null = null;
+    socket.on('message', raw => events.push(JSON.parse(raw.toString())));
+    socket.on('close', code => { closedCode = code; });
+    await once(socket, 'open');
+    // Pipeline auth + chat.watch immediately before auth_ok completes.
+    socket.send(JSON.stringify({ type: 'auth', token: 'fixture-token', capabilities: ['parts-stream-v1'] }));
+    socket.send(JSON.stringify({ type: 'chat.watch', sessionKey: 'fixture', subscriptionId: 'pipelined' }));
+    await nextTick();
+    releaseAuth();
+    await new Promise<void>((resolve, reject) => {
+      const start = Date.now();
+      const poll = () => {
+        if (events.some(e => e.type === 'stream.snapshot' && e.stream?.subscriptionId === 'pipelined')) return resolve();
+        if (closedCode !== null) return reject(new Error(`Socket closed prematurely with ${closedCode}`));
+        if (Date.now() - start > 5_000) return reject(new Error(`Timed out waiting for pipelined snapshot: ${JSON.stringify(events)}`));
+        setTimeout(poll, 10);
+      };
+      poll();
+    });
+    expect(closedCode).toBeNull();
+    expect(events.some(e => e.type === 'auth_ok')).toBe(true);
+  } finally {
+    releaseAuth?.();
+    socket?.close();
+    await adapter.dispose();
+    rmSync(workspace, { recursive: true, force: true });
+  }
 }, 15_000);

@@ -128,4 +128,28 @@ describe('DirectGateway recovery notices', () => {
       projection: { version: 1, runId: 'run', sequence: 1, attempt: 0, operations: [{ type: 'run.status', phase: 'generating' }] } });
     expect(state.chatRecoveryNotice).toBeNull();
   });
+
+  it('recovery.cold clears stale live display stream so history hydrates instead of staying stuck streaming', async () => {
+    const state = host() as any;
+    state.chatSending = true;
+    state.chatRunId = 'run';
+    // First receive a live non-terminal stream snapshot with an in-progress text part.
+    const liveSnap = snapshot(false, false);
+    liveSnap.snapshot = {
+      ...createMessageProjection('run'),
+      phase: 'generating',
+      parts: [{
+        messageId: 'm1',
+        part: { id: 'p1', type: 'text', text: 'partial live text', source: 'fact', status: 'partial' },
+      }],
+    };
+    handleDirectAdapterEvent(state, liveSnap);
+    expect(state.chatStream).toBe('partial live text');
+    // Server restarts or evicts run and emits recovery.cold.
+    handleDirectAdapterEvent(state, snapshot(true, false));
+    await vi.waitFor(() => expect(state.chatLoading).toBe(false));
+    expect(state.chatSending).toBe(false);
+    expect(state.chatStream).toBeNull();
+    expect(state.chatMessages).toEqual([{ role: 'assistant', content: 'saved history' }]);
+  });
 });

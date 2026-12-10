@@ -277,3 +277,226 @@ for (const edge of ['first', 'last'] as const) {
     await expect(page.getByRole('tooltip')).toBeVisible();
   });
 }
+
+test('manual scroll back to latest auto-hides return-to-latest button', async ({ page }) => {
+  await page.evaluate(() => {
+    const fixture = (window as any).historyFixture;
+    fixture.props.messages = fixture.props.messages.slice(0, 24);
+    fixture.update();
+  });
+  const ticks = page.locator('chat-history-nav .tick');
+  await expect(ticks).toHaveCount(12);
+  await ticks.first().click();
+  await expect(page.getByRole('button', { name: '回到最新' })).toBeVisible();
+  // Click releases pointer focus so Shift never triggers a focus box on the tick.
+  await page.keyboard.press('Shift');
+  await expect(ticks.first()).not.toBeFocused();
+  // Manually scrolling back to the bottom of the tail conversation auto-hides 回到最新.
+  await page.locator('.chat-thread').evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect(page.getByRole('button', { name: '回到最新' })).toBeHidden();
+});
+
+test('preview card stays open when moving mouse onto it and supports copying text', async ({ page }) => {
+  await page.evaluate(() => {
+    const fixture = (window as any).historyFixture;
+    fixture.props.messages = fixture.props.messages.slice(0, 18);
+    fixture.update();
+    (window as any).__copiedText = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => { (window as any).__copiedText = text; } },
+    });
+  });
+  const tick = page.locator('chat-history-nav .tick').nth(2);
+  await tick.hover();
+  const card = page.getByRole('tooltip');
+  await expect(card).toBeVisible();
+  const tickBox = await tick.boundingBox();
+  const cardBox = await card.boundingBox();
+  // Card is vertically centered on the hovered tick.
+  expect(Math.abs((tickBox!.y + tickBox!.height / 2) - (cardBox!.y + cardBox!.height / 2))).toBeLessThan(4);
+  // Diagonal move across the tick-to-card corridor must keep the card open.
+  await page.mouse.move(cardBox!.x - 6, cardBox!.y + cardBox!.height - 8);
+  await expect(card).toBeVisible();
+  await page.mouse.move(cardBox!.x + 20, cardBox!.y + 20);
+  await page.waitForTimeout(120);
+  await expect(card).toBeVisible();
+  const copyBtn = card.getByRole('button', { name: '复制内容' });
+  await copyBtn.click();
+  await expect(card.getByRole('button', { name: '已复制' })).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__copiedText)).toContain('第 3 轮');
+  // Leaving the card past its right edge closes it.
+  await page.mouse.move(cardBox!.x + cardBox!.width + 40, cardBox!.y + 20);
+  await expect(card).toBeHidden();
+});
+
+test('verified managed-object and alert chips render above footer and dispatch slide-navigate', async ({ page }) => {
+  await page.evaluate(() => {
+    const fixture = (window as any).historyFixture;
+    const now = Date.now();
+    (window as any).__navEvents = [];
+    window.addEventListener('slide-navigate', (e: Event) => {
+      (window as any).__navEvents.push((e as CustomEvent).detail);
+    });
+    const mkDoc = (id: string, parts: unknown[]) => ({
+      version: 1,
+      id,
+      role: 'assistant',
+      source: 'fact',
+      status: 'completed',
+      durable: { kind: 'mysql', reference: id },
+      legacy: { id, role: 'assistant', content: '' },
+      parts,
+    });
+    fixture.props.messages = [
+      { id: 'u-res', role: 'user', timestamp: now - 5000, content: '巡检一下纳管对象和活跃告警' },
+      {
+        id: 'a-res',
+        role: 'assistant',
+        timestamp: now - 2000,
+        content: '',
+        usage: { prompt_tokens: 12000, completion_tokens: 420 },
+        messageParts: mkDoc('a-res', [
+          {
+            id: 'a-res/tool/1',
+            type: 'tool_call',
+            source: 'fact',
+            status: 'completed',
+            generation: 'ended',
+            durable: { kind: 'mysql', reference: 'a-res' },
+            call: { id: 'c1', type: 'function', function: { name: 'list_database_instances', arguments: '{}' } },
+            tool: {
+              toolCallId: 'c1',
+              name: 'list_database_instances',
+              phase: 'persisted',
+              occurredAt: now - 4500,
+              outcome: 'ok',
+              preview: {
+                kind: 'json',
+                truncated: false,
+                text: JSON.stringify({
+                  success: true,
+                  data: [{ id: 1, name: 'mysql3306', db_type: 'mysql', host: 'localhost', port: 3306 }],
+                }),
+              },
+            },
+          },
+          {
+            id: 'a-res/tool/2',
+            type: 'tool_call',
+            source: 'fact',
+            status: 'completed',
+            generation: 'ended',
+            durable: { kind: 'mysql', reference: 'a-res' },
+            call: { id: 'c2', type: 'function', function: { name: 'list_server_instances', arguments: '{}' } },
+            tool: {
+              toolCallId: 'c2',
+              name: 'list_server_instances',
+              phase: 'persisted',
+              occurredAt: now - 4200,
+              outcome: 'ok',
+              preview: {
+                kind: 'json',
+                truncated: false,
+                text: JSON.stringify({
+                  success: true,
+                  data: [{ id: 6, host: '172.16.51.128', label: '麒麟 Linux', os_type: 'kylin' }],
+                }),
+              },
+            },
+          },
+          {
+            id: 'a-res/tool/3',
+            type: 'tool_call',
+            source: 'fact',
+            status: 'completed',
+            generation: 'ended',
+            durable: { kind: 'mysql', reference: 'a-res' },
+            call: { id: 'c3', type: 'function', function: { name: 'list_resources', arguments: '{}' } },
+            tool: {
+              toolCallId: 'c3',
+              name: 'list_resources',
+              phase: 'persisted',
+              occurredAt: now - 3900,
+              outcome: 'ok',
+              preview: {
+                kind: 'json',
+                truncated: false,
+                text: JSON.stringify({
+                  success: true,
+                  data: {
+                    items: [{ resource: { type: 'network_device', id: 3 }, label: 'core-sw-01' }],
+                  },
+                }),
+              },
+            },
+          },
+          {
+            id: 'a-res/tool/4',
+            type: 'tool_call',
+            source: 'fact',
+            status: 'completed',
+            generation: 'ended',
+            durable: { kind: 'mysql', reference: 'a-res' },
+            call: { id: 'c4', type: 'function', function: { name: 'list_active_alerts', arguments: '{}' } },
+            tool: {
+              toolCallId: 'c4',
+              name: 'list_active_alerts',
+              phase: 'persisted',
+              occurredAt: now - 3600,
+              outcome: 'ok',
+              preview: {
+                kind: 'json',
+                truncated: false,
+                text: JSON.stringify({
+                  success: true,
+                  data: { total: 1, alerts: [{ id: 12, title: '连接数偏高' }] },
+                }),
+              },
+            },
+          },
+          {
+            id: 'a-res/text/1',
+            type: 'text',
+            source: 'fact',
+            status: 'completed',
+            generation: 'ended',
+            durable: { kind: 'mysql', reference: 'a-res' },
+            text: '巡检结论：MySQL 实例 (id=1) 运行正常，服务器 麒麟 Linux (#6) 磁盘使用率 37%，core-sw-01 存在告警 #12；不涉及未核验的实例 #999。',
+          },
+        ]),
+      },
+    ];
+    fixture.update();
+  });
+
+  // Process section stays folded and contains zero back-link rows.
+  await expect(page.locator('.dsh-turn-block__process .chat-link-row')).toHaveCount(0);
+  const linkRow = page.locator('.dsh-turn-block__answer .chat-link-row');
+  await expect(linkRow).toBeVisible();
+  const chips = linkRow.locator('.chat-link-btn');
+  await expect(chips).toHaveCount(4);
+  await expect(chips.nth(0)).toContainText('mysql3306');
+  await expect(chips.nth(0)).toContainText('#1');
+  await expect(chips.nth(1)).toContainText('麒麟 Linux');
+  await expect(chips.nth(1)).toContainText('#6');
+  await expect(chips.nth(2)).toContainText('core-sw-01');
+  await expect(chips.nth(2)).toContainText('#3');
+  await expect(chips.nth(3)).toContainText('告警');
+  await expect(chips.nth(3)).toContainText('#12');
+
+  // Link row is positioned directly above the standalone assistant footer.
+  const linkBox = await linkRow.boundingBox();
+  const footerBox = await page.locator('.dsh-turn-block__answer .chat-group-footer--assistant').boundingBox();
+  expect(linkBox!.y + linkBox!.height).toBeLessThanOrEqual(footerBox!.y);
+
+  for (let i = 0; i < 4; i++) {
+    await chips.nth(i).click();
+  }
+  expect(await page.evaluate(() => (window as any).__navEvents)).toEqual([
+    { tab: 'instance-detail', id: 1 },
+    { tab: 'server-detail', serverId: 6 },
+    { tab: 'network-device-detail', networkDeviceId: 3 },
+    { tab: 'alerts', alertId: 12 },
+  ]);
+});

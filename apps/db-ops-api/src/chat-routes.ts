@@ -151,14 +151,23 @@ export async function registerChatRoutes(
       const metadata = typeof deps.service.getSessionMetadata === 'function'
         ? await deps.service.getSessionMetadata(authenticatedActor(request as any), sessionKey)
         : null;
-      const formatted = messages.map((message) => ({
-        id: message.message_id,
-        sequence: message.sequence,
-        role: message.role,
-        ...formatMessageContent(message.content || ''),
-        ...(message.messageParts ? { messageParts: message.messageParts } : {}),
-        timestamp: message.created_at ? new Date(message.created_at).getTime() : Date.now(),
-      }));
+      const formatted = messages.map((message) => {
+        const msgMeta = message.metadata
+          ? (typeof message.metadata === 'string'
+            ? (() => { try { return JSON.parse(message.metadata) as Record<string, unknown>; } catch { return null; } })()
+            : (message.metadata as Record<string, unknown>))
+          : null;
+        return {
+          id: message.message_id,
+          sequence: message.sequence,
+          role: message.role,
+          ...formatMessageContent(message.content || ''),
+          ...(message.messageParts ? { messageParts: message.messageParts } : {}),
+          ...(typeof msgMeta?.durationMs === 'number' && Number.isFinite(msgMeta.durationMs) ? { durationMs: msgMeta.durationMs } : {}),
+          ...(typeof msgMeta?.stopReason === 'string' ? { stopReason: msgMeta.stopReason } : {}),
+          timestamp: message.created_at ? new Date(message.created_at).getTime() : Date.now(),
+        };
+      });
       return reply.send({
         messages: formatted,
         ...(page ? { nextBefore: page.nextBefore } : {}),

@@ -79,10 +79,10 @@ export function normalizeToolEvent(value: unknown): NormalizedToolEvent | null {
     toolCallId: value.toolCallId!, name: value.toolName, occurredAt: value.occurredAt!,
     phase: value.type === 'tool_state' ? value.phase : value.type === 'tool_start' || value.type === 'tool_progress' ? 'running' : 'settled',
     outcome: value.outcome ?? (value.type === 'tool_result' ? 'ok' : value.type === 'tool_error' ? 'error' : undefined),
-    args: 'args' in value ? value.args : undefined,
+    args: 'args' in value && value.args !== undefined ? boundedToolValue(value.args) as Record<string, unknown> : undefined,
     preview: value.preview ?? (value.type === 'tool_result' ? buildToolPreview(value.result, value.toolCallId!)
       : value.type === 'tool_error' ? buildToolPreview(value.error, value.toolCallId!) : undefined),
-    progress: value.type === 'tool_progress' ? value.progress : undefined,
+    progress: value.type === 'tool_progress' ? boundedToolValue(value.progress) as Record<string, unknown> : undefined,
   };
 }
 
@@ -90,11 +90,13 @@ const sensitiveKey = /password|passwd|pwd|secret|token|api[_-]?key|authorization
 /** Shared with API logging; preserve surrounding text while replacing a whole JSON value. */
 export function redactJsonSensitiveValues(text: string, keys = sensitiveKey): string {
   const strings = /"(?:\\[\s\S]|[^"\\])*"/g;
+  const colon = /\s*:\s*/y;
   let output = '';
   let cursor = 0;
   let match: RegExpExecArray | null;
   while ((match = strings.exec(text))) {
-    const separator = /^\s*:\s*/.exec(text.slice(strings.lastIndex));
+    colon.lastIndex = strings.lastIndex;
+    const separator = colon.exec(text);
     if (!separator) continue;
     let key: string;
     try { key = JSON.parse(match[0]) as string; } catch { continue; }
@@ -136,13 +138,19 @@ function redactText(text: string): string {
 
 /** Bounds depth, entries and characters before serializing; never forwards raw output. */
 export function boundedToolValue(value: unknown, redact = redactText): unknown {
-  let entries = 64;
+  let entries = 160;
   let chars = TOOL_PREVIEW_LIMIT;
   const seen = new WeakSet<object>();
   const visit = (v: unknown, depth: number): unknown => {
-    if (typeof v === 'string') { const text = redact(v); const out = text.slice(0, Math.max(0, chars)); chars -= out.length; return out.length < text.length ? out + '…' : out; }
+    if (typeof v === 'string') {
+      const cap = Math.max(0, chars);
+      const text = redact(v);
+      const out = text.slice(0, cap);
+      chars -= out.length;
+      return out.length < text.length ? out + '…' : out;
+    }
     if (!v || typeof v !== 'object') return typeof v === 'bigint' ? String(v) : v;
-    if (depth >= 4 || entries <= 0 || chars <= 0) return '[TRUNCATED]';
+    if (depth >= 5 || entries <= 0 || chars <= 0) return '[TRUNCATED]';
     if (seen.has(v)) return '[CIRCULAR]';
     seen.add(v);
     if (Array.isArray(v)) {

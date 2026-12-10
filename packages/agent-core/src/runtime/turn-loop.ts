@@ -47,6 +47,7 @@ export class TurnLoop {
       beforeIteration: (ctx: AgentHookContext) => originalHook.beforeIteration(ctx),
       onStream: (ctx: AgentHookContext, delta: string, signal?: AbortSignal) => { boundary.state.sequence++; return originalHook.onStream(ctx, delta, signal); },
       onStreamEnd: (ctx: AgentHookContext, resuming: boolean) => originalHook.onStreamEnd(ctx, resuming),
+      ...(originalHook.onToolInput ? { onToolInput: (ctx: AgentHookContext, delta: Record<string, unknown>, signal?: AbortSignal) => { boundary.state.sequence++; return originalHook.onToolInput!(ctx, delta, signal); } } : {}),
       beforeExecuteTools: (ctx: AgentHookContext) => originalHook.beforeExecuteTools(ctx),
       afterIteration: (ctx: AgentHookContext) => originalHook.afterIteration(ctx),
       finalizeContent: (ctx: AgentHookContext, content: string | null) => originalHook.finalizeContent(ctx, content),
@@ -787,7 +788,7 @@ export class TurnLoop {
     };
     applyCancellation();
     if (state.stopReason !== 'completed' && state.resolution && boundary.state.anchor) state.resolution.safePartialContent = boundary.state.anchor.text;
-    if (state.stopReason !== 'completed' && currentContext) await hook.onCandidateRejected?.(currentContext, safeContent + continuation.content, state.resolution?.reasonCode ?? state.stopReason);
+    if (state.stopReason !== 'completed' && currentContext && !currentContext.streamReset) await hook.onCandidateRejected?.(currentContext, safeContent + continuation.content, state.resolution?.reasonCode ?? state.stopReason);
     const beforeTerminalSave = state.stopReason;
     await emitCheckpoint(spec, { terminal_resolution: state.resolution ?? { kind: state.stopReason === 'completed' ? 'response_ready' : 'partial' } });
     applyCancellation();

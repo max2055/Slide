@@ -3,6 +3,7 @@ import { extractCanvasFromText } from "../../src/chat/canvas-render.ts";
 import { resolveCanvasIframeUrl } from "../canvas-url.ts";
 import { resolveEmbedSandbox, type EmbedSandboxMode } from "../embed-sandbox.ts";
 import { icons } from "../../../icons.js";
+import { resolveChatToolIcon } from "./turn-process.ts";
 import type { SidebarContent } from "../sidebar-content.ts";
 import { formatToolDetail, resolveToolDisplay } from "../tool-display.ts";
 import type { ToolCard } from "../types/chat-types.ts";
@@ -247,14 +248,14 @@ export function buildToolCardSidebarContent(card: ToolCard): string {
   if (card.inputText?.trim()) {
     const inputIsJson = typeof card.args === "object" && card.args !== null;
     sections.push(
-      `### Tool input\n${formatPayloadForSidebar(card.inputText, inputIsJson ? "json" : "text")}`,
+      `### 调用参数\n${formatPayloadForSidebar(card.inputText, inputIsJson ? "json" : "text")}`,
     );
   }
 
   if (card.outputText?.trim()) {
-    sections.push(`### Tool output\n${formatToolOutputForSidebar(card.outputText)}`);
+    sections.push(`### 返回结果\n${formatToolOutputForSidebar(card.outputText)}`);
   } else {
-    sections.push(`### Tool output\n*${toolLifecycleLabel(card) ?? 'No output — tool completed successfully.'}*`);
+    sections.push(`### 返回结果\n*${toolLifecycleLabel(card) ?? '无输出内容，工具已执行完成。'}*`);
   }
 
   return sections.join("\n\n");
@@ -366,12 +367,12 @@ export function renderRawOutputToggle(text: string) {
         aria-expanded="false"
         @click=${handleRawDetailsToggle}
       >
-        <span>Raw details</span>
+        <span>原始详情</span>
         <span class="chat-tool-card__raw-toggle-icon">${icons['chevron-down']}</span>
       </button>
       <div class="chat-tool-card__raw-body" hidden>
         ${renderToolDataBlock({
-          label: "Tool output",
+          label: "返回结果",
           text,
           expanded: true,
         })}
@@ -390,7 +391,7 @@ function renderToolDataBlock(params: {
   return html`
     <div class="chat-tool-card__block ${expanded ? "chat-tool-card__block--expanded" : ""}">
       <div class="chat-tool-card__block-header">
-        <span class="chat-tool-card__block-icon">${icons['zap']}</span>
+        <span class="chat-tool-card__block-icon">${icons[label === "调用参数" ? "dsh-command" : "dsh-browse"]}</span>
         <span class="chat-tool-card__block-label">${label}</span>
       </div>
       ${empty
@@ -407,10 +408,13 @@ function renderToolDataBlock(params: {
 function renderCollapsedToolSummary(params: {
   label: string;
   name: string;
+  detail?: string;
+  state: "running" | "ok" | "error" | "approval";
   expanded: boolean;
   onToggleExpanded: () => void;
 }) {
-  const { label, name, expanded, onToggleExpanded } = params;
+  const { label, name, detail, state, expanded, onToggleExpanded } = params;
+  const running = state === "running";
   return html`
     <button
       class="chat-tool-msg-summary"
@@ -418,9 +422,21 @@ function renderCollapsedToolSummary(params: {
       aria-expanded=${String(expanded)}
       @click=${() => onToggleExpanded()}
     >
-      <span class="chat-tool-msg-summary__icon">${icons['zap']}</span>
-      <span class="chat-tool-msg-summary__label">${label}</span>
+      <span class="dsh-row-leading" aria-hidden="true">
+        <span class="dsh-row-leading__icon chat-tool-msg-summary__icon">${icons[resolveChatToolIcon(name, state === "approval")]}</span>
+        <span class="dsh-row-leading__chevron">${icons['dsh-chevron']}</span>
+      </span>
       <span class="chat-tool-msg-summary__names">${name}</span>
+      <span class="dsh-row-sep" aria-hidden="true"></span>
+      <span class="chat-tool-msg-summary__label">
+        <span class="dsh-shimmer ${running ? "is-active" : ""}" data-text=${label}>
+          <span class="dsh-shimmer__base">${label}</span>
+        </span>
+      </span>
+      ${detail
+        ? html`<span class="dsh-row-sep" aria-hidden="true"></span>
+            <span class="chat-tool-msg-summary__preview">${detail}</span>`
+        : nothing}
     </button>
   `;
 }
@@ -437,17 +453,35 @@ export function renderToolCard(
   },
 ) {
   const hasOutput = Boolean(card.outputText?.trim());
-  const previewLabel = toolLifecycleLabel(card) ?? (hasOutput ? "Tool output" : "Tool call");
+  const previewLabel = toolLifecycleLabel(card) ?? (hasOutput ? "返回结果" : "调用参数");
+  const display = resolveToolDisplay({ name: card.name, args: card.args });
+  const inlineDetail = formatToolDetail(display) || undefined;
+  const isRunning = card.phase === "planned" || card.phase === "queued" || card.phase === "running";
+  const isApproval = Boolean(
+    card.outputText &&
+      (card.outputText.includes("APPROVAL_REQUIRED") || card.outputText.includes("APPROVAL_PENDING")),
+  );
+  const isError = card.outcome === "error" || card.outcome === "unknown" || card.outcome === "cancelled";
+  const state: "running" | "ok" | "error" | "approval" = isApproval
+    ? "approval"
+    : isRunning
+      ? "running"
+      : isError
+        ? "error"
+        : "ok";
 
   return html`
     <div
       class="chat-tool-msg-collapse chat-tool-msg-collapse--manual ${opts.expanded
         ? "is-open"
         : ""}"
+      data-state=${state}
     >
       ${renderCollapsedToolSummary({
         label: previewLabel,
         name: card.name,
+        detail: inlineDetail,
+        state,
         expanded: opts.expanded,
         onToggleExpanded: () => opts.onToggleExpanded(card.id),
       })}
@@ -523,7 +557,7 @@ export function renderExpandedToolCardContent(
       ${detail ? html`<div class="chat-tool-card__detail">${detail}</div>` : nothing}
       ${hasInput
         ? renderToolDataBlock({
-            label: "Tool input",
+            label: "调用参数",
             text: card.inputText!,
             expanded: true,
           })
@@ -532,7 +566,7 @@ export function renderExpandedToolCardContent(
         ? card.preview
           ? html`${visiblePreview} ${renderRawOutputToggle(card.outputText!)}`
           : renderToolDataBlock({
-              label: "Tool output",
+              label: "返回结果",
               text: card.outputText!,
               expanded: true,
             })

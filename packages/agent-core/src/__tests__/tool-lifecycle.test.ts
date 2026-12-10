@@ -94,3 +94,20 @@ it('result previews are bounded, structured, redacted and reference only their a
   const circular: Record<string, unknown> = {}; circular.self = circular;
   expect(buildToolPreview(circular, 'a').text).toContain('[CIRCULAR]');
 });
+
+it('preserves list_resources item resource refs without depth truncation', () => {
+  const payload = {
+    success: true,
+    data: {
+      items: [
+        { resource: { type: 'instance', id: 1 }, label: 'mysql3306', status: 'active' },
+        { resource: { type: 'server', id: 6 }, label: '麒麟 Linux', status: 'online' },
+        { resource: { type: 'network_device', id: 3 }, label: 'core-sw-01', status: 'online' },
+      ],
+      truncated: false,
+    },
+  };
+  const preview = buildToolPreview(payload, 'res-list');
+  expect(preview.truncated).toBe(false);
+  expect(JSON.parse(preview.text)).toEqual(payload);
+});

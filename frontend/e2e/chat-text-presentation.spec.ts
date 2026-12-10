@@ -69,8 +69,15 @@ for (const [width, height] of [[1366, 768], [1440, 900], [1920, 1080]]) {
       fixture.props.thinkingComplete = false;
       fixture.update();
     }, thinking);
-    await expect(page.locator('.chat-thinking-disclosure')).toHaveAttribute('open', '');
+    const streamingDisclosure = page.locator('.chat-thinking-disclosure');
+    // dsh alignment: streaming thinking starts collapsed as a single-line live ticker,
+    // and can be expanded on demand while preserving literal #710 presentation.
+    await expect(streamingDisclosure).not.toHaveAttribute('open', '');
+    await expect(streamingDisclosure.locator('summary')).toContainText(/正在(?:分析请求|规划步骤|排查分析|核对结果|整理结论)/);
+    await streamingDisclosure.locator('summary').click();
+    await expect(streamingDisclosure).toHaveAttribute('open', '');
     expect((await page.locator('.chat-thinking-disclosure__body').textContent())?.trim()).toBe(thinking);
+    await expect(page.locator('.chat-thinking-disclosure__body').locator('em, strong, code')).toHaveCount(0);
     await expect(page.locator('.chat-text strong')).toHaveText('流式正文');
     expect(errors).toEqual([]);
   });

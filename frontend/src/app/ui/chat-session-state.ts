@@ -92,7 +92,12 @@ export function chatAccessDenial(error: unknown): { message: string; all: boolea
 }
 
 /** Replace receivers so pending reads, sends and timers cannot repopulate a denied view. */
-export function denyChatSessions(host: object, message: string, all: boolean): void {
+export function denyChatSessions(
+  host: object,
+  message: string,
+  all: boolean,
+  opts?: { preserveDraft?: boolean },
+): void {
   const active = chatSessionHost(host);
   const { sessions: store, scope: target } = receivers.get(active)!;
   if (!store.valid || !target.valid) return;
@@ -100,6 +105,13 @@ export function denyChatSessions(host: object, message: string, all: boolean): v
   const scopes = all ? new Set([store.active, ...store.byKey.values(), ...store.byMessage.values()]) : new Set([target]);
   for (const scope of scopes) {
     const key = String(scope.host.sessionKey ?? '');
+    const preservedDraft = opts?.preserveDraft && store.active === scope
+      ? {
+          chatMessage: scope.host.chatMessage,
+          chatAttachments: scope.host.chatAttachments,
+          chatDraftRevision: scope.host.chatDraftRevision,
+        }
+      : null;
     (store.root.refreshSessionsAfterChat as Set<string> | undefined)?.delete(String(scope.host.chatRunId ?? ''));
     for (const field of ['toolStreamSyncTimer', 'chatRunStatusClearTimer', 'compactionClearTimer', 'fallbackClearTimer']) {
       const timer = scope.host[field];
@@ -110,6 +122,9 @@ export function denyChatSessions(host: object, message: string, all: boolean): v
     const replacement = createScope(store, key);
     replacement.values.chatAccessDenied = true;
     replacement.values.lastError = message;
+    if (preservedDraft) {
+      Object.assign(replacement.values, preservedDraft);
+    }
     for (const [id, sending] of store.byMessage) if (sending === scope) store.byMessage.delete(id);
     if (store.active === scope) {
       store.active = replacement;
