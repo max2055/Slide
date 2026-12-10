@@ -7,12 +7,14 @@ import { MetricSchedulerLifecycle, metricCollectionEnabled } from './lifecycle.j
 import { MetricFormalization } from '../rollout/formalization.js';
 import { actorContextService } from '../../auth/actor-context.js';
 import { productionCollectNowAuthorizer } from '../templates/collect-now.js';
+import { hertzBeatMonitoringCutoverEnabled } from '../../monitoring/hertzbeat/cutover.js';
 
-export function createMetricSchedulerLifecycle(pool: Pool) {
+export function createMetricSchedulerLifecycle(pool: Pool, monitoringCutover = hertzBeatMonitoringCutoverEnabled()) {
   const packages = createConfigurationRegistry();
-  return new MetricSchedulerLifecycle(new MetricScheduler(new MysqlScheduleStore(pool, packages, 'production'), packages, productionAccess,
+  return new MetricSchedulerLifecycle(new MetricScheduler(new MysqlScheduleStore(pool, packages, 'production', !monitoringCutover), packages, productionAccess,
     Date.now, undefined, new MetricFormalization(pool, packages), productionCollectNowAuthorizer(actorContextService)), {
     enabled: metricCollectionEnabled(process.env.METRICS_COLLECTION_ENABLED),
+    scheduledEnabled: !monitoringCutover,
     report: event => { if (event.code !== 'METRIC_TICK_OK' || event.queued) console.info('[Metrics]', JSON.stringify(event)); },
   });
 }

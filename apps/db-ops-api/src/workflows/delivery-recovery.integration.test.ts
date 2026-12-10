@@ -321,6 +321,25 @@ describe.skipIf(!port)('delivery recovery with isolated MySQL and SMTP', () => {
     } finally { await app.close(); }
   });
 
+  it('freezes the legacy claim and replay paths while still claiming a business report', async () => {
+    const alert = await enqueue('notification.deliver');
+    const deadAlert = await enqueue('notification.deliver', 2);
+    const report = await enqueue();
+    await pool.execute("UPDATE workflow_jobs SET state = 'dead_letter' WHERE id = ?", [deadAlert]);
+    vi.stubEnv('SLIDE_HERTZBEAT_MONITORING_CUTOVER', 'true');
+    try {
+      expect((await workflows.claim('cutover-worker', 30))?.id).toBe(report);
+      expect(await workflows.replayDeadLetter(deadAlert)).toBe(false);
+      const [rows] = await pool.execute<any[]>('SELECT id,state,attempts FROM workflow_jobs WHERE id IN (?, ?)', [alert, deadAlert]);
+      expect(rows).toEqual(expect.arrayContaining([
+        { id: alert, state: 'queued', attempts: 0 }, { id: deadAlert, state: 'dead_letter', attempts: 0 },
+      ]));
+      expect((await workflows.observeQueue()).types.find(r => r.jobType === 'notification.deliver')?.ready).toBe(0);
+    } finally {
+      vi.stubEnv('SLIDE_HERTZBEAT_MONITORING_CUTOVER', undefined);
+    }
+  });
+
   it('legacy successful and uncertain sends remain protected after migration', async () => {
     const id = await enqueue();
     await pool.execute("INSERT INTO report_notification_deliveries (workflow_job_id,report_id,channel_id,attempt_number,status) VALUES (?,1,1,1,'failed')", [id]);

@@ -353,11 +353,11 @@ export class ReportsPage extends LitElement {
   private pendingReportId: number | null = null;
 
   private reportTypes: ReportType[] = [
-    { type: "health", icon: "activity", title: "健康指标快照报告", desc: "导出数据库实例已采集语义指标明细（含质量、新鲜度、覆盖率与数据来源）" },
-    { type: "performance", icon: "zap", title: "性能指标快照报告", desc: "按当前观察窗口导出实例语义指标明细；如需慢 SQL 明细请生成「慢查询报告」" },
-    { type: "slow_query", icon: "clock", title: "慢查询报告", desc: "基于实例慢查询记录导出 Top 慢 SQL、耗时与执行分布" },
-    { type: "capacity", icon: "trending-up", title: "容量指标快照报告", desc: "按当前观察窗口导出实例语义指标明细（不含自动扩容建议）" },
-    { type: "server_health", icon: "server", title: "服务器巡检报告", desc: "检查所选服务器的健康状态并评分" },
+    { type: "health", icon: "activity", title: "健康指标快照报告", desc: "查看数据库实例已采集的运行指标及样本状态" },
+    { type: "performance", icon: "zap", title: "性能指标快照报告", desc: "查看已采集的性能指标。慢 SQL 明细见「慢查询报告」" },
+    { type: "slow_query", icon: "clock", title: "慢查询报告", desc: "查看慢 SQL 的耗时与执行次数" },
+    { type: "capacity", icon: "trending-up", title: "容量指标快照报告", desc: "查看已采集的容量指标" },
+    { type: "server_health", icon: "server", title: "服务器巡检报告", desc: "汇总服务器已采集的资源使用情况与巡检评分" },
   ];
 
   private get token() {

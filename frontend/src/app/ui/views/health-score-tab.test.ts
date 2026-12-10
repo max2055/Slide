@@ -69,6 +69,7 @@ async function renderHealthyTab() {
   mockResponses(successfulLoadResponses());
   const element = document.createElement('health-score-tab') as HTMLElement & {
     instanceId: number;
+    slideMonitoring: boolean;
     updateComplete: Promise<unknown>;
   };
   element.instanceId = 7;
@@ -116,6 +117,24 @@ describe('health-score-tab stale score handling', () => {
     element.instanceId = 7; document.body.append(element); await settle(element);
     expect(element.shadowRoot.querySelector('.score-number').textContent).toBe('未知');
     expect(element.shadowRoot.querySelector('metric-chart').getAttribute('title')).toContain('历史');
+  });
+
+  it('shows a compact unknown state and stops reading legacy monitoring after cutover', async () => {
+    const element = await renderHealthyTab();
+    expect(element.shadowRoot?.querySelector('.score-status')).toBeNull();
+    expect(element.shadowRoot?.textContent).toContain('采集能力状态');
+
+    authFetch.mockClear();
+    element.slideMonitoring = false;
+    await settle(element);
+
+    expect(element.shadowRoot?.querySelector('.score-status')?.textContent).toBe('未知');
+    expect(element.shadowRoot?.textContent).not.toMatch(/采集能力状态|采集：|正式观测：/);
+    expect(element.shadowRoot?.querySelector('metric-chart')?.getAttribute('title')).toContain('历史');
+    expect(authFetch.mock.calls.map(([url]) => url)).toEqual([
+      '/api/database/instances/7/health-history?days=7',
+      '/api/database/instances/7/health-checks',
+    ]);
   });
 
   it('clears a previously healthy score when refresh responses are not OK', async () => {

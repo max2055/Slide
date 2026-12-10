@@ -3,7 +3,29 @@ import { createQueryMetricsTool } from './query_metrics.js';
 import { admin } from '../../metrics/policy/test-support.js';
 import { ActorAuthenticationError } from '../../auth/actor-context.js';
 import { PolicyError } from '../../metrics/policy/model.js';
+import * as monitoring from '../../monitoring/hertzbeat/investigation-monitoring.js';
 const service = () => ({ query: vi.fn(), discover: vi.fn(), inventory: vi.fn() });
+it('uses returned HertzBeat metric IDs in cutover and never retries through the legacy service', async () => {
+  const s = service();
+  const tool = createQueryMetricsTool(s as any);
+  const id = 'postgresql.connections.by-database';
+  const enabled = vi.spyOn(monitoring, 'investigationMonitoringEnabled').mockReturnValue(true);
+  const discover = vi.spyOn(monitoring, 'discoverInvestigationMetrics').mockResolvedValue([
+    { id, label: '按库连接数', unit: '个', valueType: 'number', history: true, dimension: { id: 'db_name', label: '数据库' } },
+  ]);
+  const read = vi.spyOn(monitoring, 'readInvestigationMetrics').mockRejectedValue(new Error('HERTZBEAT_NOT_BOUND'));
+  try {
+    expect(await tool.handler({ instance_id: 1, mode: 'discover' }, { actor: admin }))
+      .toMatchObject({ data: { source: 'hertzbeat', metric_ids: [id] } });
+    const result = await tool.handler({ instance_id: 1, metric_ids: [id], mode: 'history', period: '1h' }, { actor: admin });
+    expect(read).toHaveBeenCalledWith(admin, { type: 'instance', id: 1 }, expect.objectContaining({ ids: [id], range: '1h' }));
+    expect(result).toMatchObject({ success: false, errorCode: 'HERTZBEAT_NOT_BOUND' });
+    expect(s.query).not.toHaveBeenCalled();
+    expect(s.discover).not.toHaveBeenCalled();
+  } finally {
+    for (const spy of [enabled, discover, read]) spy.mockRestore();
+  }
+});
 describe('query_metrics authenticated semantic boundary', () => {
   it('requires an authenticated actor before any read', async () => {
     const s = service(); const result = await createQueryMetricsTool(s as any).handler({ instance_id: 1 });

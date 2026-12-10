@@ -167,8 +167,11 @@ export class QueryAnalysisTab extends LitElement {
         headers: this._authHeaders(), signal: AbortSignal.timeout(15000),
       });
       if (!res.ok) {
+        const data = await res.json().catch(() => null);
         if ([401, 403].includes(res.status)) failure = '当前无法访问此资源的查询分析，请确认登录和权限';
-        if (res.status === 404) failure = '此资源的查询分析不可用，请确认实例连接和数据库支持情况';
+        else if (data?.code === 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE') failure = 'Slide 诊断连接未建立';
+        else if (data?.error === 'SOURCE_PERMISSION_DENIED') failure = '数据库账号无权读取查询分析来源';
+        else if (data?.error === 'SOURCE_UNAVAILABLE') failure = '查询分析统计来源未就绪';
         throw new Error();
       }
       const rows = await res.json();

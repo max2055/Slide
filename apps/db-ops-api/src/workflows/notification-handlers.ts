@@ -1,3 +1,4 @@
+import { hertzBeatMonitoringCutoverEnabled } from '../monitoring/hertzbeat/cutover.js';
 import { notificationSuppressionReason } from '../maintenance-notification.js';
 import type { JobRegistry } from './job-registry.js';
 import type { notificationDatabaseService as NotificationDatabase } from '../notification-database-service.js';
@@ -21,6 +22,7 @@ export function registerNotificationHandlers(
   for (const type of ['notification.deliver', 'report.notify']) {
     registry.register(type, async (_payload, job, context) => {
       const { signal } = context;
+      if (type === 'notification.deliver' && hertzBeatMonitoringCutoverEnabled()) return;
       const identity = deliveryIdentity(job);
       signal.throwIfAborted();
       let request: DeliveryRequest | null = await gate.snapshot(identity.key);

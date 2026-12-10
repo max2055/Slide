@@ -1,6 +1,39 @@
+import type { ResourceMonitoringOverview } from '../../../api/generated/public-api.js';
+
 export type ResourceType = 'instance' | 'server' | 'network_device';
 export type Scope = 'all' | ResourceType;
 export type RunState = 'normal' | 'warning' | 'critical' | 'unknown';
+export type DashboardRunState = RunState | NativeMonitoringState;
+export const legacyDashboardStates: RunState[] = ['normal', 'warning', 'critical', 'unknown'];
+export const nativeMonitoringStates = {
+  normal: { label: '采集正常', variant: 'ok' },
+  warning: { label: '有告警', variant: 'warn' },
+  unknown: { label: '待检查', variant: 'muted' },
+  unbound: { label: '未监控', variant: 'muted' },
+} as const;
+export type NativeMonitoringState = keyof typeof nativeMonitoringStates;
+export const nativeDashboardStates = Object.keys(nativeMonitoringStates) as NativeMonitoringState[];
+export const dashboardStates = [...new Set<DashboardRunState>([...legacyDashboardStates, ...nativeDashboardStates])];
+const oldMonitoringFilters: Readonly<Record<string, NativeMonitoringState>> = {
+  sampled: 'normal', critical: 'warning', paused: 'unbound',
+  down: 'unknown', expired: 'unknown', stale: 'unknown', noSample: 'unknown', empty: 'unknown', task_only: 'unknown',
+};
+export function normalizeMonitoringStateFilter(value: string): string {
+  return Object.hasOwn(oldMonitoringFilters, value) ? oldMonitoringFilters[value] : value;
+}
+
+export const monitoringTaskText = {
+  up: '任务运行中', down: '任务异常', paused: '任务已暂停', unknown: '任务状态未知', unbound: '未关联监控任务',
+};
+export const monitoringSampleText = {
+  fresh: '样本在有效期内', stale: '样本已过期', empty: '暂无样本', unknown: '样本状态未知',
+};
+export const monitoringAlertText = {
+  firing: '有活动告警', clear: '暂无活动告警', unknown: '告警状态未知',
+};
+export const unknownMonitoring: ResourceMonitoringOverview = {
+  task: 'unknown', sample: 'unknown', sampleAt: null, alertCount: null, alertSeverity: null, alertId: null,
+};
 export interface HealthBadgeInfo {
   state: RunState;
   label: string;
@@ -16,9 +49,9 @@ export interface OverviewItem {
   resource: Ref; label: string; status: string; quality: string; freshness: 'fresh' | 'stale' | 'missing';
   observedAt: string | null; unresolvedAlerts: number; alertIds?: string[]; alertSeverity?: string;
   alertsTruncated?: boolean; relationCount: number; impactScope: Ref[]; gaps: string[];
-  attributes?: Record<string, unknown>; observations?: Metric[]; alertsObservedAt?: string;
+  attributes?: Record<string, unknown>; observations?: Metric[]; alertsObservedAt?: string; monitoring?: ResourceMonitoringOverview;
 }
-export interface Overview { unavailableTypes?: ResourceType[]; collectedAt: string; dataQuality: string; truncated?: boolean; limit?: number; items: OverviewItem[] }
+export interface Overview { unavailableTypes?: ResourceType[]; collectedAt: string; dataQuality: string; truncated?: boolean; limit?: number; monitoringCutover?: boolean; items: OverviewItem[] }
 export const resourceKey = (ref: Ref) => `${ref.type}:${ref.id}`;
 export const resourceTypes: ResourceType[] = ['instance', 'server', 'network_device'];
 export const metricConfig: Record<ResourceType, string[]> = {
@@ -37,7 +70,19 @@ export function usableMetric(metric: Metric | undefined, now = Date.now()): bool
   return Number.isFinite(observed) && observed <= now && now - observed <= 300_000
     && Number.isFinite(expiry) && expiry > now;
 }
+export function dashboardObservedAt(item: OverviewItem): string | null {
+  if (!item.monitoring) return item.observedAt;
+  const time = new Date(item.monitoring.sampleAt ?? NaN);
+  return Number.isFinite(time.getTime()) ? time.toISOString() : null;
+}
+
 export function freshness(item: OverviewItem, now = Date.now()): 'fresh' | 'stale' | 'missing' | 'failed' {
+  if (item.monitoring) {
+    const sample = item.monitoring.sample;
+    if (item.monitoring.task === 'unbound' || sample === 'empty') return 'missing';
+    const observed = Date.parse(dashboardObservedAt(item) ?? '');
+    return (sample === 'fresh' || sample === 'stale') && Number.isFinite(observed) && observed <= now ? sample : 'failed';
+  }
   if (gapsOf(item).includes('OBSERVATIONS_UNAVAILABLE')) return 'failed';
   const observed = Date.parse(item.observedAt ?? '');
   if (!Number.isFinite(observed) || observed > now || item.freshness === 'missing') return 'missing';
@@ -141,15 +186,49 @@ export function healthBadgeInfo(item: OverviewItem | null | undefined, now = Dat
   if (state === 'normal') return { state, label: '正常', variant: 'ok', reason };
   return { state: 'unknown', label: `待确认${staleSuffix}`, variant: 'muted', reason };
 }
-export const collectionRisk = (item: OverviewItem) => freshness(item) !== 'fresh' || item.quality !== 'good' || isUnboundTemplate(item) || isStoppedOrDisabled(item);
-export const isRisk = (item: OverviewItem) => ['critical', 'warning'].includes(runState(item)) || collectionRisk(item) || item.gaps.includes('ALERTS_UNAVAILABLE');
+export const dashboardAlertCount = (item: OverviewItem) => item.monitoring
+  ? item.monitoring.alertCount
+  : item.gaps.includes('ALERTS_UNAVAILABLE') || item.gaps.includes('ALERTS_FORBIDDEN') ? null : item.unresolvedAlerts;
+
+export function nativeMonitoringState(task: ResourceMonitoringOverview['task'], sample: ResourceMonitoringOverview['sample'],
+  hasActiveAlert: boolean): NativeMonitoringState {
+  if (task === 'unbound') return 'unbound';
+  if (hasActiveAlert) return 'warning';
+  if (task === 'paused') return 'unbound';
+  return task === 'up' && sample === 'fresh' ? 'normal' : 'unknown';
+}
+
+export function monitoringReason(task: ResourceMonitoringOverview['task'], sample: ResourceMonitoringOverview['sample'],
+  alert: keyof typeof monitoringAlertText): string {
+  if (task === 'unbound' || task === 'paused' && alert !== 'firing') return monitoringTaskText[task];
+  return [monitoringTaskText[task], monitoringSampleText[sample], monitoringAlertText[alert]].join(' · ');
+}
+
+export function dashboardRunState(item: OverviewItem): DashboardRunState {
+  const monitoring = item.monitoring;
+  return monitoring ? nativeMonitoringState(monitoring.task, monitoring.sample, (monitoring.alertCount ?? 0) > 0) : runState(item);
+}
+
+function hasCriticalAlert(item: OverviewItem) {
+  return item.monitoring
+    ? (item.monitoring.alertCount ?? 0) > 0 && ['emergency', 'critical'].includes(item.monitoring.alertSeverity ?? '')
+    : runState(item) === 'critical';
+}
+
+export const collectionRisk = (item: OverviewItem) => item.monitoring
+  ? item.monitoring.task === 'down' || (item.monitoring.task !== 'paused' && freshness(item) === 'stale')
+  : freshness(item) !== 'fresh' || item.quality !== 'good' || isUnboundTemplate(item) || isStoppedOrDisabled(item);
+
+export const isRisk = (item: OverviewItem) => item.monitoring
+  ? (dashboardAlertCount(item) ?? 0) > 0 || collectionRisk(item)
+  : ['critical', 'warning'].includes(runState(item)) || collectionRisk(item) || item.gaps.includes('ALERTS_UNAVAILABLE');
 export function compareRisk(a: OverviewItem, b: OverviewItem): number {
   const tier = (item: OverviewItem) => {
-    const state = runState(item);
-    return state === 'critical' ? 0 : state === 'warning' ? 1 : isRisk(item) ? 2 : 3;
+    const state = dashboardRunState(item);
+    return hasCriticalAlert(item) ? 0 : state === 'warning' ? 1 : isRisk(item) ? 2 : 3;
   };
-  const severity = (item: OverviewItem) => ({ p0: 0, critical: 1, error: 2, warning: 3, warn: 3, info: 4 }[item.alertSeverity ?? ''] ?? 5);
-  return tier(a) - tier(b) || severity(a) - severity(b) || b.impactScope.length - a.impactScope.length || b.unresolvedAlerts - a.unresolvedAlerts || resourceKey(a.resource).localeCompare(resourceKey(b.resource));
+  const severity = (item: OverviewItem) => ({ emergency: 0, p0: 0, critical: 1, error: 2, warning: 3, warn: 3, info: 4 }[(item.monitoring ? item.monitoring.alertSeverity : item.alertSeverity) ?? ''] ?? 5);
+  return tier(a) - tier(b) || severity(a) - severity(b) || b.impactScope.length - a.impactScope.length || (dashboardAlertCount(b) ?? 0) - (dashboardAlertCount(a) ?? 0) || resourceKey(a.resource).localeCompare(resourceKey(b.resource));
 }
 export function scopedItems(overview: Overview | null, scope: Scope, search = '', engine = ''): OverviewItem[] {
   return [...new Map((overview?.items ?? []).map(item => [resourceKey(item.resource), item])).values()]
@@ -158,6 +237,24 @@ export function scopedItems(overview: Overview | null, scope: Scope, search = ''
       && `${item.label} ${item.attributes?.host ?? ''} ${resourceKey(item.resource)}`.toLowerCase().includes(search.trim().toLowerCase()));
 }
 export function summarize(items: OverviewItem[]) {
+  if (items.some(item => item.monitoring)) {
+    const covered = items.filter(item => item.monitoring?.task !== 'unbound');
+    const critical = items.filter(hasCriticalAlert).length;
+    const warning = items.filter(item => dashboardRunState(item) === 'warning' && !hasCriticalAlert(item)).length;
+    const pending = items.filter(item => dashboardRunState(item) === 'unknown').length;
+    return {
+      total: items.length,
+      critical,
+      warning,
+      abnormal: covered.filter(item => (dashboardAlertCount(item) ?? 0) > 0).length,
+      unknown: pending,
+      fresh: items.filter(item => freshness(item) === 'fresh').length,
+      collection: pending,
+      alerts: covered.reduce((sum, item) => sum + (dashboardAlertCount(item) ?? 0), 0),
+      alertsIncomplete: covered.some(item => dashboardAlertCount(item) === null || item.monitoring?.alertsPartial),
+      alertsUnavailable: (covered.length ? covered : items).every(item => dashboardAlertCount(item) === null),
+    };
+  }
   const available = items.filter(item => !item.gaps.includes('ALERTS_UNAVAILABLE'));
   const ids = new Set(available.flatMap(item => item.alertIds ?? []));
   const fallback = available.filter(item => !item.alertIds).reduce((sum, item) => sum + item.unresolvedAlerts, 0);

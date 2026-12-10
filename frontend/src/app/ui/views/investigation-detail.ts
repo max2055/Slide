@@ -144,8 +144,12 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
     : latestResult;
   const requestedVersionMissing = requestedResultVersion !== null && !result && !controller.detailLoading;
   const isHistorical = Boolean(result && latestResult && result.version !== latestResult.version);
+  const hertzBeatReturnTo = detail.hertzBeatSource?.returnTo;
+  const hertzBeatEventLink = hertzBeatReturnTo && /^\/events\?view=(?:active&hertzbeat=alert|aggregate&hertzbeat=group):[1-9]\d*$/.test(hertzBeatReturnTo)
+    ? hertzBeatReturnTo : null;
   const returnTo = workspaceReturnTo(new URL(location.href).searchParams.get('returnTo'))
     || workspaceReturnTo(detail.context?.entry?.returnTo)
+    || hertzBeatEventLink
     || '/workbench?workspaceTab=investigations';
   const latestVersionHref = (() => {
     if (!isHistorical && !requestedVersionMissing) return null;
@@ -360,6 +364,24 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
         </div>
       ` : nothing}
 
+      ${detail.hertzBeatSource ? html`
+        <details class="investigation-full-result" aria-label="告警触发证据">
+          <summary>告警触发证据</summary>
+          <p>冻结时间 ${new Date(detail.hertzBeatSource.capturedAt).toLocaleString()}。
+            <a href=${hertzBeatEventLink ?? '/events'}>查看源告警当前状态</a>
+          </p>
+          <ul>
+            ${detail.hertzBeatSource.members.map(member => html`<li>
+              告警 #${member.eventId} · ${member.historical.metricId} ·
+              ${new Date(member.historical.startMs).toLocaleString()} 至 ${new Date(member.historical.endMs).toLocaleString()} ·
+              ${{ available: '已取样', observed: '已取样', partial: '覆盖不完整', empty: '窗口无样本',
+                unsupported: '当前来源无法回查该窗口', unavailable: '回查失败' }[member.historical.status] ?? '待核对'}
+              ${member.historical.series ? html`（${member.historical.series.reduce((sum, series) => sum + series.points.length, 0)} 个样本）` : nothing}
+              ${member.historical.samplesExpired ? ' · 原始样本已过期' : member.historical.samplesOmitted ? ' · 原始样本超出保留容量' : nothing}
+            </li>`)}
+          </ul>
+        </details>
+      ` : nothing}
       <div class="inv-conclusion" aria-label="本次调查结果">
         <div class="inv-conclusion-main">
           <div class="inv-conclusion-head">

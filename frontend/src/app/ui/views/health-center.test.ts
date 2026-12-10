@@ -1,138 +1,94 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-
+import { afterEach, expect, it, vi } from 'vitest';
 const { authFetch } = vi.hoisted(() => ({ authFetch: vi.fn() }));
 vi.mock('../../../api/index.js', () => ({ authFetch }));
-
+import type { HealthCenterPage } from './health-center.js';
 import './health-center.js';
 
-const overview = {
-  timestamp: '2026-08-06T00:00:00.000Z',
-  summary: { pass: 1, warn: 0, fail: 0, deferred: 0, total: 1 },
-  checks: [{ id: 'ok', label: '正常检查', category: 'instance', status: 'pass', severity: 'info', summary: '正常' }],
-  readiness: { db_connected: true, db_reachable: true, llm_provider: true, cron_running: true, agent_engine: true },
-  truth: {
-    controlPlane: { status: 'healthy', numerator: 1, denominator: 1, failedRefs: [] },
-    managedAvailability: { status: 'critical', numerator: 0, denominator: 2, failedRefs: [{ type: 'instance', id: 7 }, { type: 'server', id: 9 }] },
-    dataFreshness: { status: 'healthy', numerator: 2, denominator: 2, failedRefs: [] },
-    workflow: { status: 'healthy', numerator: 1, denominator: 1, failedRefs: [] },
-    overall: 'critical',
-  },
+const checkedAt = Date.parse('2026-12-10T04:00:00Z');
+const probe = { state: 'up', checkedAt, lastSuccessAt: checkedAt };
+const status = {
+  liveness: probe, readiness: probe,
+  agent: { state: 'running', checkedAt }, websocket: { state: 'listening', checkedAt },
+  queue: { state: 'idle', checkedAt, ready: 0, deadLetter: 0, expiredLeases: 0, oldestReadyWaitMs: null },
+  sync: { state: 'fresh', checkedAt, lastSuccessAt: checkedAt, lagMs: 11 },
 };
+const checks = { checkedAt: new Date(checkedAt).toISOString(), checks: [
+  { id: 'rbac', label: 'RBAC 悬空记录', category: 'rbac', status: 'pass', severity: 'info', summary: '无悬空记录' },
+  { id: 'legacy', label: '告警规则指标引用', category: 'alert', status: 'deferred', severity: 'info', summary: '旧表检查已停用' },
+  { id: 'cron', label: '定时任务状态检查', category: 'cron', status: 'warn', severity: 'minor', summary: '发现超时任务' },
+] };
 
-describe('system health and consistency page', () => {
-  afterEach(() => {
-    authFetch.mockReset();
-    document.body.replaceChildren();
-  });
+async function mount() {
+  const view = document.createElement('health-center-page') as HealthCenterPage;
+  document.body.append(view);
+  await view.updateComplete;
+  return view.shadowRoot!;
+}
+function button(root: ShadowRoot, name: string) {
+  return [...root.querySelectorAll('button')].find(element => element.textContent?.trim() === name)!;
+}
 
-  async function renderPage() {
-    authFetch.mockImplementation(async (url: string) => url === '/api/platform/observations'
-      ? { ok: false, status: 503 }
-      : { ok: true, json: async () => overview });
-    const element = document.createElement('health-center-page') as HTMLElement & { updateComplete: Promise<unknown> };
-    document.body.append(element);
-    await element.updateComplete;
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await element.updateComplete;
-    return element;
-  }
+afterEach(() => { document.body.replaceChildren(); authFetch.mockReset(); });
 
-  it('loads one merged overview and collapses normal checks by default', async () => {
-    const element = await renderPage();
-    expect(authFetch).toHaveBeenCalledWith('/api/health/overview');
-    expect(element.shadowRoot?.querySelector('h1')?.textContent).toBe('平台自检');
-    expect(element.shadowRoot?.textContent).toContain('显示通过检查（1）');
-    expect(element.shadowRoot?.querySelector('.check-table')).toBeNull();
-  });
-
-  it('keeps deferred checks distinct from passed checks when all checks are deferred', async () => {
-    authFetch.mockImplementation(async (url: string) => url === '/api/platform/observations'
-      ? { ok: false, status: 503 }
-      : {
-        ok: true,
-        json: async () => ({
-          ...overview,
-          summary: { pass: 0, warn: 0, fail: 0, deferred: 3, total: 3 },
-          checks: [1, 2, 3].map(n => ({
-            id: `def_${n}`,
-            category: 'system',
-            label: `推迟检查 ${n}`,
-            status: 'deferred',
-            severity: 'low',
-            summary: `因条件未就绪推迟 #${n}`,
-            recommendation: `待配置完成后复检 #${n}`,
-          })),
-        }),
-      });
-    const element = document.createElement('health-center-page') as HTMLElement & { updateComplete: Promise<unknown> };
-    document.body.append(element);
-    await element.updateComplete;
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await element.updateComplete;
-    expect(element.shadowRoot?.textContent).toContain('通过 0 · 推迟 3');
-    expect(element.shadowRoot?.textContent).toContain('显示推迟检查（3）');
-    expect(element.shadowRoot?.textContent).not.toContain('显示正常检查');
-  });
-
-  it('keeps the last server check timestamp through a failed refresh and retries the same check', async () => {
-    const element = await renderPage();
-    const root = element.shadowRoot!;
-    const readTimes = () => Array.from(root.querySelectorAll('time'), (time) => time.dateTime);
-    const refresh = root.querySelector<HTMLButtonElement>('.refresh-btn')!;
-    expect(readTimes()[0]).not.toBe(overview.timestamp);
-    expect(readTimes()[1]).toBe(overview.timestamp);
-
-    authFetch.mockResolvedValueOnce({ ok: false, status: 503 });
-    refresh.click();
-    await vi.waitFor(() => expect(root.querySelector('[role="alert"]')?.textContent).toContain('HTTP 503'));
-    expect(readTimes()).toHaveLength(2);
-    expect(readTimes()[1]).toBe(overview.timestamp);
-    expect(root.querySelector('.health-bar')).toBeNull();
-    expect(refresh.textContent?.trim()).toBe('重试读取');
-
-    const timestamp = '2026-08-06T00:02:00.000Z';
-    authFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ ...overview, timestamp }) });
-    refresh.click();
-    await vi.waitFor(() => expect(readTimes()[1]).toBe(timestamp));
-    expect(authFetch.mock.calls.slice(1).map(([path]) => path)).toEqual([
-      '/api/health/overview?refresh=true', '/api/health/overview?refresh=true',
-    ]);
-    expect(root.querySelector('[role="alert"]')).toBeNull();
-  });
-
-  it('clears check evidence on authorization loss', async () => {
-    const element = await renderPage();
-    window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: [] } }));
-    await element.updateComplete;
-    expect(element.shadowRoot?.querySelector('time')).toBeNull();
-  });
-
-  it('navigates severe instance and server references to their detail pages', async () => {
-    const element = await renderPage();
-    const events: Array<Record<string, unknown>> = [];
-    const listener = (event: Event) => events.push((event as CustomEvent).detail);
-    window.addEventListener('slide-navigate', listener);
-
-    const links = Array.from(element.shadowRoot?.querySelectorAll<HTMLButtonElement>('.resource-link') ?? []);
-    links[0]?.click();
-    links[1]?.click();
-
-    window.removeEventListener('slide-navigate', listener);
-    expect(events).toEqual([
-      { tab: 'instance-detail', id: 7 },
-      { tab: 'server-detail', serverId: 9 },
-    ]);
-  });
+it('loads the six live statuses with their source times before the user acts', async () => {
+  authFetch.mockResolvedValueOnce(Response.json(status));
+  const root = await mount();
+  await vi.waitFor(() => expect(root.querySelectorAll('.status-grid app-card')).toHaveLength(6));
+  await vi.waitFor(() => expect(root.querySelectorAll('.status-grid time')).toHaveLength(6));
+  expect(authFetch.mock.calls).toEqual([['/api/platform/status']]);
+  expect(root.textContent).toContain('已就绪');
+  expect(root.textContent).toContain('运行中');
+  expect(root.textContent).toContain('监听中');
+  expect([...root.querySelectorAll('.status-details p')].map(item => item.textContent).join(' ')).not.toMatch(/\d+%/);
+  expect(root.textContent).not.toContain('纳管资源');
 });
 
-describe('MAX-530 / #718 capacity difference signs', () => {
-  it('renders negative, positive, zero and rounded zero without +- or +0', async () => {
-    const { render } = await import('lit');
-    const el = document.createElement('health-center-page') as any;
-    const root = document.createElement('div');
-    render(el._renderCapacityDetailTable([95, 105, 100, 99.9, 100.1].map(inst_size => ({ name: 'fixture', inst_size, cap_size: 100 }))), root);
-    expect([...root.querySelectorAll('tbody tr td:last-child')].map(td => td.textContent?.trim())).toEqual(['-5%', '+5%', '0%', '0%', '0%']);
-    render(el._renderCapacityDetailTable([{ name: 'missing', inst_size: 5, cap_size: 0 }]), root);
-    expect(root.querySelector('tbody tr td:last-child')?.textContent?.trim()).toBe('—');
-  });
+it('shows one expanded check table with warnings first and omits deferred rows', async () => {
+  authFetch.mockResolvedValueOnce(Response.json(status)).mockResolvedValueOnce(Response.json(checks));
+  const root = await mount();
+  button(root, '运行自检').click();
+  await vi.waitFor(() => expect(root.textContent).toContain('1 项待处理'));
+  expect(authFetch).toHaveBeenLastCalledWith('/api/platform/self-check');
+  const tables = root.querySelectorAll('[aria-label="自检结果"] app-data-table');
+  expect(tables).toHaveLength(1);
+  expect([...tables[0].querySelectorAll('tbody tr')].map(row => row.querySelector('.check-name')?.textContent?.trim()))
+    .toEqual(['定时任务状态检查', 'RBAC 悬空记录']);
+  expect(root.querySelector('details')).toBeNull();
+  expect(tables[0].textContent).not.toContain('告警规则指标引用');
+});
+
+it('keeps unavailable sources unknown without masking the successful ones', async () => {
+  authFetch.mockResolvedValueOnce(Response.json({ ...status, liveness: {
+    state: 'down', checkedAt: null, lastSuccessAt: checkedAt,
+  }, queue: { ...status.queue, state: 'unknown', ready: null, deadLetter: null, expiredLeases: null } }));
+  const root = await mount();
+  await vi.waitFor(() => expect(root.textContent).toContain('同步正常'));
+  const [liveness, readiness, , , queue] = root.querySelectorAll('.status-grid app-card');
+  expect(liveness.textContent).toContain('最近检查 —');
+  expect(liveness.textContent).toContain('最近成功');
+  expect(readiness.textContent).toContain('已就绪');
+  expect(queue.textContent).toContain('待确认');
+  expect(queue.textContent).not.toContain('待执行 0');
+});
+
+it('clears the previous snapshot on refresh failure', async () => {
+  authFetch.mockResolvedValueOnce(Response.json(status)).mockResolvedValueOnce(Response.json({}, { status: 503 }));
+  const root = await mount();
+  await vi.waitFor(() => expect(root.textContent).toContain('同步正常'));
+  button(root, '刷新状态').click();
+  await vi.waitFor(() => expect(root.querySelector('[role="alert"]')?.textContent).toContain('暂时无法读取'));
+  expect(root.querySelectorAll('.status-grid time')).toHaveLength(0);
+  expect(root.textContent).not.toContain('同步正常');
+});
+
+it.each(['slide-permissions-loaded', 'slide-session-expired'])('ignores a late self-check after %s', async event => {
+  let finish!: (response: Response) => void;
+  authFetch.mockResolvedValueOnce(Response.json(status)).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const root = await mount();
+  button(root, '运行自检').click();
+  window.dispatchEvent(new CustomEvent(event, { detail: { permissions: [] } }));
+  finish(Response.json(checks));
+  await vi.waitFor(() => expect(root.querySelector('[role="alert"]')).not.toBeNull());
+  expect(root.querySelectorAll('.status-grid, app-data-table')).toHaveLength(0);
+  expect(root.textContent).not.toContain('RBAC 悬空记录');
 });

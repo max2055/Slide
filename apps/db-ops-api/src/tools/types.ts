@@ -113,6 +113,8 @@ export interface ToolExecutionContext {
   userRole?: string;
   /** 当前会话 ID */
   sessionId?: string;
+  /** Bound by the authenticated investigation worker after scope verification. */
+  investigationId?: string;
   /** 关联的数据库实例 ID */
   instanceId?: number;
   /** Auditable authorization outcome calculated before a handler is called. */

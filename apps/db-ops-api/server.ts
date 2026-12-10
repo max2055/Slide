@@ -7,6 +7,17 @@ import { registerIndexRoutes } from './src/index-routes.js';
 import { recordSshTrustRequest } from './src/security/ssh-trust-audit.js';
 import { SystemEventWorkflow } from './src/investigations/system-event-workflow.js';
 import { registerResourceIdentityRoutes } from './src/resources/resource-identity-routes.js';
+import { managedDatabasesEnabled, managedPostgresEnabled, managedMysql84Enabled, isManagedMonitor } from './src/monitoring/hertzbeat/managed-bindings.js';
+import { databaseMonitoringOnly } from './src/monitoring/hertzbeat/database-snapshots.js';
+import { registerManagedDatabases } from './src/monitoring/hertzbeat/managed-routes.js';
+import { registerHertzBeatMetricRoutes, registerHertzBeatPilotRoutes } from './src/monitoring/hertzbeat/routes.js';
+import { readHertzBeatBindings } from './src/monitoring/hertzbeat/bindings.js';
+import { registerHertzBeatEventRoutes } from './src/monitoring/hertzbeat/events-routes.js';
+import { readHertzBeatReceiptConfig, registerHertzBeatReceiptIngest } from './src/monitoring/hertzbeat/delivery-receipts.js';
+import { hertzBeatMonitoringCutoverEnabled, SLIDE_MONITORING_CUTOVER } from './src/monitoring/hertzbeat/cutover.js';
+import { createHertzBeatEventSync } from './src/monitoring/hertzbeat/events-sync.js';
+import { createHertzBeatReader, readHertzBeatConnection, readOrigin } from './src/monitoring/hertzbeat/transport.js';
+import { eventPollIntervalMs } from './src/monitoring/hertzbeat/events-source.js';
 import { registerResourceTriggerRead } from './src/metrics/triggers/resource-detail-routes.js';
 import { registerAlertEscalationRoute } from './src/alert-escalation-routes.js';
 import { deliveryStore } from './src/workflows/delivery-store.js';
@@ -218,6 +229,7 @@ import { registerMetricTemplateRoutes } from './src/metrics/templates/routes.js'
 import { registerTemplateTriggerRoutes } from './src/metrics/triggers/routes.js';
 import { registerEvidenceRoutes } from './src/evidence/evidence-api.js';
 import { registerEvidenceEvaluationRoutes } from './src/evidence/evidence-evaluation-api.js';
+import { registerPlatformStatusRoutes } from './src/platform/platform-status-service.js';
 import { installPlatformObservation } from './src/platform/platform-observation-service.js';
 import { registerSourceRoutes } from './src/platform/source-routes.js';
 
@@ -317,6 +329,19 @@ async function start() {
     return true;
   };
   const recoveredConnections = new Set<number>();
+  const hertzBeatConnection = readHertzBeatConnection();
+  const hertzBeatMonitoringCutover = hertzBeatMonitoringCutoverEnabled();
+  if (managedDatabasesEnabled() && !hertzBeatMonitoringCutover) throw new Error('HERTZBEAT_MANAGED_DATABASES_REQUIRE_CUTOVER');
+  if (hertzBeatMonitoringCutover && !hertzBeatConnection) throw new Error('HERTZBEAT_MONITORING_SOURCE_REQUIRED');
+  const hertzBeatEventOptions = hertzBeatConnection && {
+    sourceId: hertzBeatConnection.sourceId,
+    reader: createHertzBeatReader(hertzBeatConnection),
+    bindings: readHertzBeatBindings(),
+    sourceUiOrigin: readOrigin(process.env.SLIDE_HERTZBEAT_ADMIN_UI_ORIGIN, true),
+    pool: () => dbConnection.getPool(),
+  };
+  let hertzBeatTimer: ReturnType<typeof setInterval> | undefined;
+  let hertzBeatRun: Promise<unknown> | undefined;
   let stopWorkersPromise: Promise<void> | undefined;
   const waitForDrain = async (stop: () => Promise<boolean>) => {
     // A bounded shutdown result of false is NOT permission to replace a worker.
@@ -326,7 +351,10 @@ async function start() {
     dispatchAvailable = false;
     notificationWorkflowStore = undefined;
     if (workflowTimer) clearInterval(workflowTimer);
+    if (hertzBeatTimer) clearInterval(hertzBeatTimer);
+    hertzBeatTimer = undefined;
     await drainWorkers([
+      { name: 'hertzbeat-events', stop: () => hertzBeatRun },
       { name: 'monitor-collector', stop: () => monitorCollector.stop() },
       { name: 'network-collector', stop: () => networkDeviceCollector.stop() },
       { name: 'session-cleanup', stop: () => stopSessionCleanup() },
@@ -360,10 +388,9 @@ async function start() {
       await recovery.stop();
       await systemComposition?.close();
       await fastify.close();
-      // HTTP drain finishes diagnostic requests before their reusable SSH
-      // sessions are ended; idle keepalive sockets must not outlive the API.
+      // HTTP drain finishes diagnostic requests before closing reusable resource clients.
       sshSessionPool.closeAll();
-      await dbConnection.close();
+      await Promise.all([databaseService.closeAllConnections(), dbConnection.close()]);
     } finally { clearTimeout(deadline); }
   })();
   process.once('SIGTERM', () => { void shutdown().catch(() => process.exit(1)); });
@@ -409,7 +436,7 @@ async function start() {
   await llmService.initialize();
 
   await metricRegistry.initialize();
-  databaseService.setInstanceConfigLoader(async (id) => {
+  databaseService.setInstanceConfigLoader(hertzBeatMonitoringCutover ? null : async (id) => {
     const instance = await instanceDatabaseService.getInstanceById(id);
     if (!instance || (instance.lifecycle_state && instance.lifecycle_state !== 'available')) return null;
     const password = await instanceDatabaseService.getInstancePassword(id);
@@ -430,6 +457,7 @@ async function start() {
   };
 
   const initializeLeaderConnections = async (startup: WorkerStartup) => {
+  if (hertzBeatMonitoringCutover) return;
   // 自动重连所有 active 实例（服务重启后恢复连接池）
   console.log('🔄 正在恢复数据库连接...');
   try {
@@ -437,6 +465,7 @@ async function start() {
     const activeList = (activeInstances || []).filter((inst: any) => inst.status === 'active');
     let reconnected = 0;
     for (const inst of activeList) {
+      if (managedDatabasesEnabled() && await startup.step(() => databaseMonitoringOnly(inst.id))) continue;
       try {
         const password = await startup.step(() => instanceDatabaseService.getInstancePassword(inst.id));
         if (!password) {
@@ -519,7 +548,18 @@ async function start() {
   await registerAgentSecurityRoutes(fastify, verifyToken);
   await registerDeviceAuthRoutes(fastify, verifyToken);
   await registerNetworkDeviceRoutes(fastify, verifyToken);
-  await registerResourceRoutes(fastify, verifyToken);
+  registerHertzBeatPilotRoutes(fastify, verifyToken, hertzBeatConnection ? { config: undefined } : undefined);
+  const readHertzBeatOverview = registerHertzBeatMetricRoutes(fastify, verifyToken, {
+    connection: hertzBeatConnection, eventOptions: hertzBeatEventOptions, monitoringCutover: hertzBeatMonitoringCutover,
+  });
+  await registerResourceRoutes(fastify, verifyToken, undefined, undefined,
+    hertzBeatMonitoringCutover ? readHertzBeatOverview : undefined);
+  const hertzBeatReceiptConfig = hertzBeatMonitoringCutover ? readHertzBeatReceiptConfig() : undefined;
+  registerHertzBeatEventRoutes(fastify, verifyToken, hertzBeatEventOptions, undefined, hertzBeatReceiptConfig,
+    hertzBeatMonitoringCutover && process.env.SLIDE_HERTZBEAT_RECEIPTS_READ === 'true');
+  if (hertzBeatEventOptions && hertzBeatReceiptConfig) {
+    registerHertzBeatReceiptIngest(fastify, hertzBeatEventOptions.sourceId, hertzBeatEventOptions.pool, hertzBeatReceiptConfig);
+  }
   await fastify.register(async app => {
     await registerMetricPolicyRoutes(app, verifyToken);
     await registerMetricConfigurationRoutes(app, verifyToken);
@@ -530,9 +570,14 @@ async function start() {
     await registerTemplateTriggerRoutes(app, verifyToken);
     await registerResourceTriggerRead(app, verifyToken);
   });
-  await installPlatformObservation(fastify, verifyToken, undefined,
-    () => new MysqlWorkflowStore(() => dbConnection.getPool() as any).observeQueue(),
-    () => systemComposition!.observation());
+  const observePlatformQueue = () => new MysqlWorkflowStore(() => dbConnection.getPool() as any).observeQueue();
+  await installPlatformObservation(fastify, verifyToken, undefined, observePlatformQueue, () => systemComposition!.observation());
+  registerPlatformStatusRoutes(fastify, verifyToken, observePlatformQueue, hertzBeatEventOptions, () => ({
+    agent: recovery.ready && engine ? 'running' : recovery.state === 'standby' ? 'standby' : 'unknown',
+    websocket: engine instanceof DirectAdapter
+      ? engine.isWebSocketListening() ? 'listening' : 'not_listening'
+      : recovery.state === 'standby' ? 'not_listening' : 'unknown',
+  }));
   await registerSourceRoutes(fastify, verifyToken);
   await registerEvidenceRoutes(fastify, verifyToken);
   await registerEvidenceEvaluationRoutes(fastify, verifyToken);
@@ -863,6 +908,7 @@ async function start() {
     }
   });
 
+  registerManagedDatabases(fastify, verifyToken, hertzBeatConnection);
   await registerInstanceListRoutes(fastify, verifyToken);
   await registerInstanceQueryRoutes(fastify, verifyToken);
   await registerQueryAnalysisRoutes(fastify, verifyToken);
@@ -1487,6 +1533,8 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const data = request.body as any;
       const bodyError = warnUnknown(data, ['name','environment','db_type','host','port','username','password','database_name','max_connections','connection_timeout_ms','description','tags','created_by'], 'POST /api/database/instances');
       if (bodyError) return reply.code(400).send(bodyError);
+      if (managedPostgresEnabled() && data.db_type === 'postgresql') return reply.code(409).send({ error: 'MANAGED_POSTGRES_CREATE_REQUIRED' });
+      if (managedMysql84Enabled() && data.db_type === 'mysql') return reply.code(409).send({ error: 'MANAGED_MONITOR_CREATE_REQUIRED' });
       const result = await instanceDatabaseService.createInstance(data);
       if (result.success) {
         return reply.send({ id: result.instanceId, message: '创建成功' });
@@ -1509,6 +1557,13 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const data = request.body as any;
       const bodyError = warnUnknown(data, ['name','environment','db_type','host','port','username','password','database_name','max_connections','connection_timeout_ms','description','tags'], 'PUT /api/database/instances/:id');
       if (bodyError) return reply.code(400).send(bodyError);
+      if (await databaseMonitoringOnly(Number(id))) {
+        const current = await instanceDatabaseService.getPublicConnectionMetadata(Number(id));
+        if (!current || (['host', 'port', 'database_name', 'db_type'] as const).some(key =>
+          data[key] !== undefined && String(data[key] ?? '') !== String(current[key] ?? ''))) {
+          return reply.code(409).send({ error: 'MANAGED_MONITOR_IDENTITY_LOCKED' });
+        }
+      }
       const result = await instanceDatabaseService.updateInstance(Number(id), data);
       if (result.success) {
         if (['host', 'port', 'username', 'password', 'database_name', 'db_type'].some(k => data && Object.prototype.hasOwnProperty.call(data, k))) {
@@ -1527,6 +1582,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.delete('/api/database/instances/:id', { preHandler: [verifyToken, requirePermission('instance:delete'), requireInstanceAccess('admin')], schema: { response: { 200: InstanceRemovalResponseSchema, 400: InstanceRemovalResponseSchema, 404: InstanceRemovalResponseSchema, 409: InstanceRemovalResponseSchema, 503: InstanceRemovalResponseSchema } } }, async (request, reply) => {
     try {
       const { id } = request.params as any;
+      if (await isManagedMonitor(Number(id))) return reply.code(409).send({ error: 'MANAGED_MONITOR_RETIRE_REQUIRED' });
       const result = await instanceDatabaseService.deleteInstance(Number(id));
       if (result.success) {
         return reply.send({ message: '删除成功', lifecycle_state: result.state });
@@ -1547,6 +1603,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         return reply.code(404).send({ error: '实例不存在' });
       }
       if (instance.lifecycle_state && instance.lifecycle_state !== 'available') return reply.code(410).send({ error: 'INSTANCE_REMOVED', lifecycle_state: instance.lifecycle_state });
+      if (hertzBeatMonitoringCutover || await databaseMonitoringOnly(Number(id))) return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
       const password = await instanceDatabaseService.getInstancePassword(Number(id));
       if (!password) {
         return reply.code(400).send({ error: '实例未设置密码' });
@@ -1562,8 +1619,13 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       if (added) {
         await instanceDatabaseService.markInstanceActive(Number(id));
         await instanceDatabaseService.recordDetectedVersion(Number(id), await databaseService.detectVersion(Number(id)), instance.db_type);
-        return reply.send({ success: true, message: '连接已建立，统一采集按当前绑定调度',
-          configuration: await metricConfigurationService.status((request as any).user, { type: 'instance', id: Number(id) }) });
+        const usesHertzBeat = hertzBeatMonitoringCutover || hertzBeatEventOptions?.bindings.some(binding =>
+          binding.resourceKind === 'instance' && binding.resourceId === Number(id));
+        return reply.send({
+          success: true,
+          message: usesHertzBeat ? 'Slide 诊断连接已建立' : '连接已建立，统一采集按当前绑定调度',
+          configuration: await metricConfigurationService.status((request as any).user, { type: 'instance', id: Number(id) }),
+        });
       } else {
         reply.code(500).send({ success: false, error: '连接建立失败' });
       }
@@ -1577,6 +1639,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     config: { rateLimit: sensitiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('instance:manage'), requireInstanceAccess('read-only')],
   }, async (request, reply) => {
+    if (hertzBeatMonitoringCutover) return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
     const check = strictBody(request.body as Record<string, unknown>, ['password'], 'POST /api/database/instances/:id/test-connection');
     if (check.error) return reply.code(400).send(check.error);
     const { password } = check.body;
@@ -1597,6 +1660,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     config: { rateLimit: sensitiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('instance:manage')],
   }, async (request, reply) => {
+    if (hertzBeatMonitoringCutover) return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
     try {
       const check = strictBody(request.body as Record<string, unknown>,
           ['host', 'port', 'username', 'password', 'database_name', 'db_type'], 'POST /api/database/instances/test-connection');
@@ -1871,6 +1935,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     preHandler: [verifyToken, requirePermission('instance:query'), requireInstanceAccess('read-only')],
   }, async (request, reply) => {
     try {
+      if (hertzBeatMonitoringCutover) return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
       const { id } = request.params as any;
       const check = strictBody(request.body as Record<string, unknown>,
           ['sql', 'database'], 'POST /api/database/instances/:id/execute');
@@ -1945,6 +2010,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const user = (request as any).user;
       const targetInstanceId = Number(instance_id);
       if (!hasInstanceAccess(user, targetInstanceId, 'read-write')) return reply.code(403).send({ error: '无权以读写级别访问该实例' });
+      if (hertzBeatMonitoringCutover) return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
       const instance = await instanceDatabaseService.getInstanceById(targetInstanceId);
       if (!instance) return reply.code(404).send({ error: '实例不存在' });
       const classification = classifySql(String(sql_text), instance.db_type);
@@ -2275,6 +2341,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
   // 获取实例指标
   fastify.get('/api/database/instances/:id/metrics', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
+    if (hertzBeatMonitoringCutover) return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER });
     try {
       const { id } = request.params as any;
       const resource = { type: 'instance' as const, id: Number(id) };
@@ -2287,6 +2354,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
   // 获取实例历史指标
   fastify.get('/api/database/instances/:id/metrics/history', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only'), instanceHistoryContext] }, async (request, reply) => {
+    if (hertzBeatMonitoringCutover) return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER });
     try {
       const { id } = request.params as any;
       const { period = '1h', interval = '5m', metrics } = request.query as { period?: string; interval?: string; metrics?: string };
@@ -2323,6 +2391,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   // 获取数据库对象树（SQL 控制台用）
   // List all databases for an instance (for database selector dropdown)
   fastify.get('/api/database/instances/:id/databases', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
+    if (hertzBeatMonitoringCutover) return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
     const { id } = request.params as any;
     try {
       const instanceId = Number(id);
@@ -2340,17 +2409,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       } else {
         return reply.send([]);
       }
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.get('/api/database/instances/:id/schema-objects', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const objects = await databaseService.getSchemaObjects(Number(id));
-      if (!objects) return reply.code(503).send({ error: '实例不可达或已离线，无法获取 schema 对象' });
-      return reply.send(objects);
     } catch (error: any) {
       return reply.code(500).send({ error: error.message });
     }
@@ -2393,20 +2451,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       });
     } catch (error: any) {
       return reply.code(500).send({ error: '获取查询历史失败：' + error.message });
-    }
-  });
-
-  // 获取容量信息
-  fastify.get('/api/database/instances/:id/capacity', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const capacity = await databaseService.getCapacityInfo(Number(id));
-      if (!capacity) {
-        return reply.code(404).send({ error: '无法获取容量信息，实例可能未连接' });
-      }
-      return reply.send(capacity);
-    } catch {
-      return reply.code(503).send({ error: 'SOURCE_CAPACITY_READ_FAILED' });
     }
   });
 
@@ -2705,6 +2749,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
   // 获取容量数据库明细
   fastify.get('/api/database/instances/:id/capacity/databases', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
+    if (hertzBeatMonitoringCutover) return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
     try {
       const { id } = request.params as any;
       const databases = await metricsDatabaseService.getCapacityDatabases(Number(id));
@@ -2718,6 +2763,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.post('/api/database/instances/:id/capacity/collect', {
     preHandler: [verifyToken, requirePermission('instance:manage'), requireInstanceAccess('read-write')],
     handler: async (request, reply) => {
+      if (hertzBeatMonitoringCutover) return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
       try {
         const { id } = request.params as any;
         const capacity = await databaseService.getCapacityInfo(Number(id));
@@ -2790,11 +2836,11 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     preHandler: [verifyToken, requirePermission('collector:view')],
     handler: async (request, reply) => {
       try {
-        reply.send({ source_contract: 'metrics', ...(metricLifecycle?.status() ?? {
+        return reply.send({ source_contract: 'metrics', ...(metricLifecycle?.status() ?? {
           enabled: false, running: false, tick_in_flight: false, configuration: 'METRICS_COLLECTION_ENABLED',
         }) });
       } catch (error: any) {
-        reply.code(500).send({ error: error.message });
+        return reply.code(500).send({ error: error.message });
       }
     }
   });
@@ -3085,16 +3131,18 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     preHandler: [verifyToken, requirePermission('report:create')],
     handler: async (request, reply) => {
       try {
-        const { type, instanceId, format = 'html' } = request.body as {
+        const { type, instanceId: rawInstanceId, format = 'html' } = request.body as {
           type: string;
-          instanceId: number;
+          instanceId: number | string;
           format?: string;
         };
 
-        if (!type || !instanceId) {
+        const instanceId = typeof rawInstanceId === 'number'
+          || (typeof rawInstanceId === 'string' && /^\d+$/.test(rawInstanceId)) ? Number(rawInstanceId) : NaN;
+        if (!type || !Number.isSafeInteger(instanceId) || instanceId < 1) {
           return reply.code(400).send({ error: '缺少必要参数：type, instanceId' });
         }
-        if (!hasInstanceAccess((request as any).user, Number(instanceId), 'read-only')) {
+        if (!hasInstanceAccess((request as any).user, instanceId, 'read-only')) {
           return reply.code(403).send({ error: '无权访问该实例' });
         }
 
@@ -3528,10 +3576,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     preHandler: [verifyToken, requirePermission('alert:view')],
     handler: async (request, reply) => {
       try {
-        const status = alertEngine.getEvaluationStatus();
-        reply.send(status);
+        return reply.send(alertEngine.getEvaluationStatus());
       } catch (error: any) {
-        reply.code(500).send({ error: error.message });
+        return reply.code(500).send({ error: error.message });
       }
     }
   });
@@ -3541,6 +3588,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     preHandler: [verifyToken, requirePermission('alert:manage'), requireUnrestrictedInstanceAccess()],
     handler: async (request, reply) => {
       try {
+        if (hertzBeatMonitoringCutover) return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
         const result = await alertEngine.triggerEvaluation();
         reply.send(result);
       } catch (error: any) {
@@ -4377,6 +4425,32 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
   // ========== 日志分析 API ==========
 
+  fastify.get('/api/logs/availability', {
+    preHandler: [verifyToken, requirePermission('log:view')],
+    handler: async (request, reply) => {
+      const query = request.query as Record<string, unknown>;
+      const instanceId = typeof query.instanceId === 'string' && /^[1-9]\d*$/.test(query.instanceId) ? Number(query.instanceId) : 0;
+      if (Object.keys(query).length !== 1 || !Number.isSafeInteger(instanceId) || instanceId <= 0) {
+        return reply.code(400).send({ error: '缺少必要参数：instanceId（正整数）' });
+      }
+      if (!hasInstanceAccess((request as any).user, instanceId, 'read-only')) {
+        return reply.code(403).send({ error: '无权访问该实例' });
+      }
+      try {
+        const result = await databaseLogService.getAvailability(instanceId);
+        const actor = await actorContextService.revalidateActor((request as any).user, String(request.id));
+        if (!hasPermission(new Set(actor.permissions), 'log:view') || !hasInstanceAccess(actor, instanceId, 'read-only')) {
+          return reply.code(403).send({ error: '无权访问该实例' });
+        }
+        void reply.header('Cache-Control', 'private, no-store');
+        return reply.send(result);
+      } catch (error) {
+        if (error instanceof ActorAuthenticationError) return reply.code(401).send({ error: '请重新登录' });
+        return reply.code(503).send({ error: 'LOG_AVAILABILITY_UNAVAILABLE' });
+      }
+    },
+  });
+
   // 查询日志列表
   fastify.get('/api/logs', {
     preHandler: [verifyToken, requirePermission('log:view')],
@@ -4537,6 +4611,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
   // 获取实例所有表（SHOW TABLES）
   fastify.get('/api/database/instances/:id/tables', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
+    if (hertzBeatMonitoringCutover) return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
     try {
       const { id } = request.params as any;
       const conn = databaseService.getConnection(Number(id));
@@ -4568,6 +4643,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
   // 获取表结构详情（DESCRIBE）
   fastify.get('/api/database/instances/:id/tables/:tableName/describe', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
+    if (hertzBeatMonitoringCutover) return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
     try {
       const { id, tableName } = request.params as any;
       const conn = databaseService.getConnection(Number(id));
@@ -4601,6 +4677,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
   // 获取表索引信息（SHOW INDEX）
   fastify.get('/api/database/instances/:id/tables/:tableName/indexes', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
+    if (hertzBeatMonitoringCutover) return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
     try {
       const { id, tableName } = request.params as any;
       const conn = databaseService.getConnection(Number(id));
@@ -5251,7 +5328,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
 
   // --- 事件聚合 (1 条) ---
-  fastify.post('/api/alerts/aggregate', { preHandler: [verifyToken, requirePermission('alert:manage'), requireUnrestrictedInstanceAccess()] }, async (request, reply) => {
+  if (!hertzBeatMonitoringCutover) fastify.post('/api/alerts/aggregate', { preHandler: [verifyToken, requirePermission('alert:manage'), requireUnrestrictedInstanceAccess()] }, async (request, reply) => {
     try {
       const result = await eventAggregator.aggregate();
       return reply.send(result);
@@ -5289,7 +5366,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   registerAnalysisDispatchHandler(workflowRegistry, { store: analysisDispatchStore, engine: getAgentEngine,
     authorize: authorizeAnalysisRequest, configurationVersion: analysisConfigurationVersion });
   registerAnalysisRecoveryHandler(workflowRegistry, analysisDispatchStore, job => workflowStore.enqueue(job));
-  metricLifecycle = createMetricSchedulerLifecycle(pool);
+  metricLifecycle = createMetricSchedulerLifecycle(pool, hertzBeatMonitoringCutover);
   await startup.assertOwned();
   await startup.step(() => metricLifecycle!.start(workflowRegistry, async () => {
     await startup.step(() => assertMetricSchedulerSchema(pool));
@@ -5315,6 +5392,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     runtimeContext: investigationRuntimeConfiguration(),
   }));
   registerWorkflowHandlers(workflowRegistry, {
+    monitoringCutover: hertzBeatMonitoringCutover,
     ...(systemComposition.enabled ? { systemEventBridge: systemComposition.bridge } : {}),
     investigationEngine: getAgentEngine,
     databaseLogService,
@@ -5332,36 +5410,35 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   const workflowRuntime = new BoundedWorkflowRuntime(excludeActionJobs(workflowStore), workflowWorkerId, workflowConcurrency(), (job, context) => workflowStore.resourcesFor(job, context));
   stopWorkflow = async () => await workflowRuntime.shutdown();
   await startup.assertOwned();
-  await startup.step(() => notificationDispatchReconciler.ensure(startup.signal));
+  if (!hertzBeatMonitoringCutover) await startup.step(() => notificationDispatchReconciler.ensure(startup.signal));
   await startup.assertOwned();
   await startup.step(() => enqueueReportSchedule());
   await startup.assertOwned();
-  await startup.step(() => workflowStore.enqueue(createCapacityConsistencyJob()));
+  if (!hertzBeatMonitoringCutover) {
+    const currentSlot = new Date();
+    const nextSlot = new Date(currentSlot.getTime() + 300_000);
+    // The current slot may already be terminal after a rollback from cutover.
+    for (const slot of [currentSlot, nextSlot]) {
+      await startup.step(() => workflowStore.enqueue(createCapacityConsistencyJob(slot)));
+      await startup.step(() => workflowStore.enqueue(createSlowQueryCollectionJob(slot)));
+    }
+  }
   await startup.assertOwned();
   await startup.step(() => workflowStore.enqueue(createAnalysisRecoveryJob()));
-  await startup.step(() => workflowStore.enqueue(createSlowQueryCollectionJob()));
 
   // MetricScheduler exclusively owns periodic metrics; config backups remain a separate workflow.
   await startup.assertOwned();
   configBackupScheduler.start();
 
-  // 从 metric-registry 同步告警规则
-  await startup.step(() => alertEngine.syncRulesFromRegistry());
+  if (!hertzBeatMonitoringCutover) {
+    await startup.step(() => alertEngine.syncRulesFromRegistry());
+    await startup.assertOwned();
+    alertEngine.startEvaluationLoop();
 
-  // 启动告警评估
-  await startup.assertOwned();
-  alertEngine.startEvaluationLoop();
-  console.log('✅ 告警引擎已启动：每 60 秒评估规则');
-
-  // 创建默认升级规则并启动升级 CronJob
-  await startup.assertOwned();
-  await startup.step(() => alertEscalationService.createDefaultRules());
-  await startup.assertOwned();
-  alertEscalationService.start();
-
-  // 通知推送服务暂不自动启动（待完善通知渠道配置 UI）
-  // notificationService.start();
-  console.log('⏸ 通知推送服务：未启动（待配置通知渠道）');
+    await startup.step(() => alertEscalationService.createDefaultRules());
+    await startup.assertOwned();
+    alertEscalationService.start();
+  }
 
   // ========== CronManager 初始化 ==========
   const cronProvider = await startup.step(createBootstrapLLMProvider);
@@ -5369,7 +5446,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   const cronExecutor = new CronExecutor(cronRunner, createCronToolRegistry, cronProvider);
   cronManager = new CronManager(cronJobService, cronExecutor, workflowStore, async (type, payload, runId, context) => {
     return await workflowRegistry.executeWithResult({ id: runId, type, payload, attempts: 1, maxAttempts: 1, fencingToken: context?.fencingToken ?? 0 }, context) as import('./src/cron/cron-run-store.js').CronCompletion | undefined;
-  }, () => startup.assertOwned());
+  }, () => startup.assertOwned(), hertzBeatMonitoringCutover);
   registerCronRunHandler(workflowRegistry, (runId, context) => cronManager!.executeRun(runId, context));
   instanceRemovalService.configure({
     stopTasks: id => cronManager!.stopInstance(id),
@@ -5383,6 +5460,25 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     if (!result.success) console.warn('[InstanceRemoval]', id, result.error, result.reasons);
   }
   await startup.step(() => cronManager!.start());
+  if (hertzBeatEventOptions && hertzBeatConnection) {
+    const hertzBeatSync = createHertzBeatEventSync({
+      ...hertzBeatEventOptions, signal: startup.signal, reader: createHertzBeatReader(hertzBeatConnection, fetch, startup.signal),
+    });
+    const poll = () => {
+      if (hertzBeatRun) return;
+      hertzBeatRun = startup.assertOwned().then(() => hertzBeatSync.run()).catch(() => {
+        console.warn('HertzBeat event synchronization unavailable');
+      }).finally(() => { hertzBeatRun = undefined; });
+    };
+    await startup.step(async () => {
+      hertzBeatTimer = setInterval(poll, eventPollIntervalMs);
+      hertzBeatTimer.unref();
+      poll();
+    }, async () => {
+      if (hertzBeatTimer) clearInterval(hertzBeatTimer);
+      hertzBeatTimer = undefined;
+    });
+  }
   await startup.assertOwned();
   let notificationRepair: Promise<void> | undefined;
   let workflowAdmission: Promise<void> | undefined;
@@ -5391,7 +5487,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     // Repair cannot hold up runnable lanes or accumulate one waiter per tick.
     // startup.step retains the actual SQL until settlement, even after abort;
     // recovery drains it before admitting a replacement worker generation.
-    if (!notificationRepair) {
+    if (!hertzBeatMonitoringCutover && !notificationRepair) {
       notificationRepair = startup.assertOwned()
         .then(() => startup.step(() => notificationDispatchReconciler.ensure(startup.signal)))
         .catch(() => { if (!startup.signal.aborted) console.error('[NotificationDispatch] RECONCILIATION_FAILED'); })

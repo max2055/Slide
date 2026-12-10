@@ -50,15 +50,23 @@ export interface AdmissionInvestigation {
   profileVersion: number;
   scopeVersion: string;
   scopeRevision?: number;
+  externalSource?: 'hertzbeat';
   lifecycle: 'open' | 'waiting' | 'closed' | 'archived';
   version: number;
   owner: Readonly<InvestigationActor>;
   resources: readonly Readonly<InvestigationResource>[];
 }
+interface InvestigationContext {
+  subject: InvestigationSubject;
+  from?: string;
+  to?: string;
+  entry?: InvestigationEntryContext;
+  externalSource?: 'hertzbeat';
+}
 export interface InvestigationRecord extends AdmissionInvestigation {
   title: string;
   goal: string;
-  context?: { subject: InvestigationSubject; from?: string; to?: string; entry?: InvestigationEntryContext };
+  context?: InvestigationContext;
   problemStatus: 'unconfirmed' | 'in_progress' | 'resolved' | 'not_applicable';
   activeRequestId: string | null;
   createdAt: Date;
@@ -67,7 +75,7 @@ export interface InvestigationRecord extends AdmissionInvestigation {
 export interface InvestigationCreate {
   /** Trusted HTTP command, recovered before allocating a new investigation. */
   idempotencyKey?: string;
-  context?: { subject: InvestigationSubject; from?: string; to?: string; entry?: InvestigationEntryContext };
+  context?: InvestigationContext;
   actor: InvestigationActor;
   title: string;
   goal: string;
@@ -159,6 +167,7 @@ function validActor(actor: InvestigationActor): boolean {
 function validText(value: unknown, max: number): value is string {
   return typeof value === 'string' && !!value.trim() && value.length <= max;
 }
+export const maxInvestigationResources = 20;
 const lifecycles = ['open', 'waiting', 'closed', 'archived'];
 
 /** T02-B persistence port. T03 must implement authority/Session append before
@@ -183,6 +192,7 @@ export class MysqlInvestigationStore {
     const context = creation?.command_snapshot?.context;
     return { ...(context ? { context } : {}), id: row.id, sessionId: row.session_id, title: row.title, goal: row.goal,
       profileId: row.profile_id, profileVersion: Number(row.profile_version), scopeVersion: row.scope_version, scopeRevision: Number(row.scope_revision ?? 0),
+      ...(row.external_source === 'hertzbeat' ? { externalSource: 'hertzbeat' as const } : {}),
       lifecycle: row.lifecycle, problemStatus: row.problem_status, version: Number(row.version),
       owner: Object.freeze({ kind: row.owner_kind, id: Number(row.owner_id) }),
       resources: Object.freeze(resources.map(resource => Object.freeze({ type: resource.resource_type,
@@ -232,7 +242,7 @@ export class MysqlInvestigationStore {
       || !['ops', 'system'].includes(input.profileId) || !Number.isSafeInteger(input.profileVersion) || input.profileVersion < 1
       || input.idempotencyKey !== undefined && (typeof input.idempotencyKey !== 'string' || !input.idempotencyKey.trim() || Buffer.byteLength(input.idempotencyKey) > 255)
       || input.sessionId !== undefined && !validText(input.sessionId, 100)
-      || !Array.isArray(input.resources) || input.resources.length > 20
+      || !Array.isArray(input.resources) || input.resources.length > maxInvestigationResources
       || input.resources.some(resource => !resource || !['instance', 'server', 'network_device'].includes(resource.type)
         || !Number.isSafeInteger(resource.id) || resource.id <= 0 || resource.id > 4_294_967_295 || !['primary', 'related'].includes(resource.role))) throw invalid();
     if (input.profileId === 'ops' && !input.resources.length || input.profileId === 'system' && input.resources.length)
@@ -288,14 +298,16 @@ export class MysqlInvestigationStore {
       }
     const now = new Date();
     const record: InvestigationRecord = { id: randomUUID(), sessionId, title: input.title, goal: input.goal,
-      profileId: input.profileId, profileVersion: input.profileVersion, scopeVersion, lifecycle: 'open',
+      profileId: input.profileId, profileVersion: input.profileVersion, scopeVersion,
+      ...(input.context?.externalSource ? { externalSource: input.context.externalSource } : {}),
+      lifecycle: 'open',
       problemStatus: 'unconfirmed', version: 1, owner: Object.freeze({ ...input.actor }),
       resources: Object.freeze(resources.map(resource => Object.freeze(resource))), activeRequestId: null, createdAt: now, updatedAt: now };
     await this.authorize(connection, Object.freeze(input.actor), Object.freeze(record), 'create');
     await connection.execute(`INSERT INTO investigations
-      (id, title, goal, profile_id, profile_version, session_id, owner_kind, owner_id, scope_version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [record.id, record.title, record.goal, record.profileId,
-      record.profileVersion, sessionId, record.owner.kind, record.owner.id, scopeVersion]);
+      (id, title, goal, profile_id, profile_version, session_id, owner_kind, owner_id, scope_version, external_source)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [record.id, record.title, record.goal, record.profileId,
+      record.profileVersion, sessionId, record.owner.kind, record.owner.id, scopeVersion, record.externalSource ?? null]);
     for (const resource of resources) await connection.execute(`INSERT INTO investigation_resources
       (investigation_id, resource_type, resource_id, role) VALUES (?, ?, ?, ?)`, [record.id, resource.type, resource.id, resource.role]);
     if (createKey) await connection.execute(`UPDATE investigation_create_keys SET investigation_id = ?

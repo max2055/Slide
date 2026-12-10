@@ -8,6 +8,7 @@ import { registerSourceRoutes } from '../../../apps/db-ops-api/src/platform/sour
 import { registerNetworkDeviceRoutes } from '../../../apps/db-ops-api/src/network-devices/network-device-routes.js';
 import { serverDatabaseService } from '../../../apps/db-ops-api/src/server-database-service.js';
 import { requirePermission } from '../../../apps/db-ops-api/src/auth/require-permission.js';
+import { registerHertzBeatEventRoutes } from '../../../apps/db-ops-api/src/monitoring/hertzbeat/events-routes.js';
 import { registerEventReadRoutes } from '../../../apps/db-ops-api/src/alert-event-access.js';
 import { registerTemplateTriggerRoutes } from '../../../apps/db-ops-api/src/metrics/triggers/routes.ts';
 import { createRequire } from 'node:module';
@@ -277,6 +278,7 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
     if (optionsInput.attentionPilot) {
       await registerTemplateTriggerRoutes(app, verify, () => pool);
       await registerEventReadRoutes(app, verify);
+      registerHertzBeatEventRoutes(app, verify);
     }
     if (system) {
       await installPlatformObservation(app,verify,platformLogs,undefined,() => system!.observation());

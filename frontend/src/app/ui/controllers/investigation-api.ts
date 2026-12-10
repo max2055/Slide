@@ -14,6 +14,25 @@ export interface InvestigationRecord {
   derivedRunState?: InvestigationExecutionState | null; createdAt: string; updatedAt: string;
   context?: {from?:string;to?:string;entry?:{sourceEventIds:number[];returnTo:string}};
   sourceEventIds?: number[];
+  hertzBeatSource?: {
+    schemaVersion: 1;
+    returnTo: string;
+    capturedAt: number;
+    samplesExpireAt?: number;
+    members: {
+      eventId: number;
+      resource: { type: 'instance' | 'server' | 'network_device'; id: number };
+      historical: {
+        metricId: string;
+        status: string;
+        startMs: number;
+        endMs: number;
+        series?: { points: unknown[] }[];
+        samplesExpired?: boolean;
+        samplesOmitted?: boolean;
+      };
+    }[];
+  };
   lastRequestReconciliation?: {
     requestId: string; runId: string | null; state: string; resolution: string | null;
     pendingOperationId: string | null; usageStatus: 'available' | 'partial' | 'unavailable';

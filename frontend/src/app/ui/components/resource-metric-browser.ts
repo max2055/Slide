@@ -131,6 +131,7 @@ function needsAttention(row: Row): boolean {
 
 @customElement('resource-metric-browser')
 export class ResourceMetricBrowser extends LitElement {
+  @property({ attribute: false }) slideMonitoring = true;
   @property() resourceType = 'instance';
   @property({ type: Number }) resourceId = 0;
 
@@ -916,9 +917,10 @@ export class ResourceMetricBrowser extends LitElement {
           })}></app-data-table>` : html`<div>
             <app-empty-state
               title=${rows.length ? '没有匹配的指标' : '暂无采集数据'}
-              description=${rows.length ? '可调整搜索关键词或状态筛选。' : '配置监控模板并确保连通后即可自动采集。'}>
+              description=${rows.length ? '可调整搜索关键词或状态筛选。'
+                : this.slideMonitoring ? '配置监控模板并确保连通后即可自动采集。' : '该视图暂无可展示的指标样本。'}>
             </app-empty-state>
-            ${!rows.length ? html`<div class="empty-actions"><button class="btn-primary btn-sm" type="button" @click=${() => this.dispatchEvent(new CustomEvent('open-collection-config', { bubbles: true, composed: true }))}>配置监控</button></div>` : nothing}
+            ${!rows.length && this.slideMonitoring ? html`<div class="empty-actions"><button class="btn-primary btn-sm" type="button" @click=${() => this.dispatchEvent(new CustomEvent('open-collection-config', { bubbles: true, composed: true }))}>配置监控</button></div>` : nothing}
           </div>`}
 
           ${filtered.length > pageSize ? html`<div class="pagination">

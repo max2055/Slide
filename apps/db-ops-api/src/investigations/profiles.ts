@@ -34,11 +34,27 @@ export const OPS_CASE_PROFILE = Object.freeze({ ...INVESTIGATION_PROFILES.ops, v
   prompt: Object.freeze({ version: '2', hash: hash(CASE_REFERENCE_PROMPT) }),
   toolAllowlist: Object.freeze([...INVESTIGATION_PROFILES.ops.toolAllowlist, 'search_case_references']) as unknown as string[],
 });
-export const INVESTIGATION_PROFILE_VERSIONS = Object.freeze([...Object.values(INVESTIGATION_PROFILES), OPS_CASE_PROFILE]);
-export const investigationPrompt = (p: Readonly<InvestigationProfile>) => p.id === 'ops' && p.version === 2 ? CASE_REFERENCE_PROMPT : INVESTIGATION_PROMPTS[p.id];
+const POSTGRES_INVESTIGATION_PROMPT = `${INVESTIGATION_PROMPTS.ops} 需要核对当前 PostgreSQL 会话时，可以用 read_postgres_activity 获取一次现场快照并记录采集时间。`;
+export const POSTGRES_INVESTIGATION_PROFILE = Object.freeze({ ...INVESTIGATION_PROFILES.ops, version: 3,
+  prompt: Object.freeze({ version: '3', hash: hash(POSTGRES_INVESTIGATION_PROMPT) }),
+  toolAllowlist: Object.freeze([...INVESTIGATION_PROFILES.ops.toolAllowlist, 'read_postgres_activity']) as unknown as string[],
+});
+const MYSQL_INVESTIGATION_PROMPT = `${INVESTIGATION_PROMPTS.ops} 需要核对当前 MySQL 8.4 会话时，可以用 read_mysql_activity 获取一次现场快照并记录读取时间。`;
+export const MYSQL_INVESTIGATION_PROFILE = Object.freeze({ ...INVESTIGATION_PROFILES.ops, version: 4,
+  prompt: Object.freeze({ version: '4', hash: hash(MYSQL_INVESTIGATION_PROMPT) }),
+  toolAllowlist: Object.freeze([...INVESTIGATION_PROFILES.ops.toolAllowlist, 'read_mysql_activity']) as unknown as string[],
+});
+export const INVESTIGATION_PROFILE_VERSIONS = Object.freeze([
+  ...Object.values(INVESTIGATION_PROFILES), OPS_CASE_PROFILE, POSTGRES_INVESTIGATION_PROFILE, MYSQL_INVESTIGATION_PROFILE,
+]);
+export const investigationPrompt = (p: Readonly<InvestigationProfile>) => p.id === 'ops' && p.version === 2 ? CASE_REFERENCE_PROMPT
+  : p.id === 'ops' && p.version === 3 ? POSTGRES_INVESTIGATION_PROMPT
+  : p.id === 'ops' && p.version === 4 ? MYSQL_INVESTIGATION_PROMPT : INVESTIGATION_PROMPTS[p.id];
 
 export function resolveInvestigationProfile(id: string, version: number): Readonly<InvestigationProfile> {
   if (id === 'ops' && version === 2) return OPS_CASE_PROFILE;
+  if (id === 'ops' && version === 3) return POSTGRES_INVESTIGATION_PROFILE;
+  if (id === 'ops' && version === 4) return MYSQL_INVESTIGATION_PROFILE;
   if ((id !== 'ops' && id !== 'system') || version !== 1) throw new InvestigationStoreError('PROFILE_SUBJECT_UNSUPPORTED');
   return INVESTIGATION_PROFILES[id];
 }

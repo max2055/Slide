@@ -7,8 +7,13 @@ import { collectionLabels, collectionState, metricSummary, diskSummary, database
 import { MetricRequestError, readCollectionStatus, statusLabel } from './metric-api.js';
 import type { SemanticResult } from './semantic-metrics.js';
 import type { Column } from './app-data-table.js';
-import { healthBadgeInfo, type OverviewItem } from '../views/dashboard-model.js';
-import { evidenceTime, evidenceTimeState } from '../views/health-score-state.js';
+import { nativeMonitoringStates, type OverviewItem, type ResourceType } from '../views/dashboard-model.js';
+import {
+  monitoringBatchSize, monitoringFilterOptions, monitoringPresentation, readMonitoringSummaries,
+  type MonitoringFilter, type MonitoringSummary,
+} from './resource-monitoring-status.js';
+import { evidenceTime } from '../views/health-score-state.js';
+import { readHertzBeatListMetrics, type ListMetricCells, type ListMetricKey } from './hertzbeat-list-metrics.js';
 import './app-data-table.js';
 import './app-dialog.js';
 import './app-empty-state.js';
@@ -17,12 +22,18 @@ import './template-governance.js';
 import { bulkSelection, type BulkResource } from './metric-bulk-selection.js';
 export interface ResourceEntry { id: number; type?: string | null; version?: string | null; model?: string | null; searchValues?: unknown[]; [key: string]: unknown }
 const unknown = (value: unknown) => value == null || value === '' ? '未知' : String(value);
+const statusSearchLabels = [
+  ...Object.values(monitoringFilterOptions), ...Object.values(nativeMonitoringStates).map(state => state.label), '任务已暂停', '采集已暂停', '有活动告警',
+  ...Object.values(collectionLabels), ...Object.keys(collectionLabels),
+].filter(label => label !== '正在读取' && label !== 'loading').map(label => label.toLowerCase());
 @customElement('resource-metrics-table')
 export class ResourceMetricsTable extends LitElement {
   @property() resourceType = 'instance';
   @property({ attribute: false }) entries: ResourceEntry[] = [];
   @property({ attribute: false }) columns: Column[] = [];
+  @property({ attribute: false }) slideMonitoring = true;
   @property() search = '';
+  @property() statusFilter: MonitoringFilter = 'all';
   @property({ type: Number }) refreshVersion = 0;
   openColumnSettings() { this.columnsOpen = true; }
   async focusEditAction(id: number) {
@@ -33,11 +44,16 @@ export class ResourceMetricsTable extends LitElement {
   }
   @state() private columnsOpen = false;
   @state() private observations = new Map<number, OverviewItem>();
+  @state() private observationsLoading = true;
+  @state() private monitoring = new Map<number, MonitoringSummary | null>();
   private observationGeneration = 0;
+  private observationsRead?: Promise<void>;
   private previousSearch = '';
   private reportedResultCount: number | undefined;
   @state() private page = 1;
   @state() private rows = new Map<number, MetricRow>();
+  @state() private listMetrics = new Map<number, ListMetricCells>();
+  private listMetricRequest?: AbortController;
   @state() private bulkResources: BulkResource[] | null = null;
   @state() private pending = false;
   private generation = 0;
@@ -71,20 +87,23 @@ export class ResourceMetricsTable extends LitElement {
   private positionRestored = false;
   private async restorePosition() {
     const saved = restoredListState(this.resourceType);
-    if (!saved || this.positionRestored || !this.entries.length || this.searchesCollection && this.pending) return;
-    this.positionRestored = true;
+    if (!saved || this.positionRestored || this.hidden || !this.entries.length || this.searchesStatus && this.pending) return;
     await this.updateComplete;
     await this.renderRoot.querySelector<LitElement>('app-data-table')?.updateComplete;
-    if (!this.isConnected || !restoredListState(this.resourceType)) return;
+    const target = this.renderRoot.querySelector<HTMLButtonElement>(`[data-resource-detail-id="${saved.id}"]`);
+    if (!this.isConnected || this.positionRestored || this.hidden || restoredListState(this.resourceType)?.id !== saved.id) return;
+    this.positionRestored = true;
     const scroll = this.renderRoot.querySelector<HTMLElement>('.scroll');
     if (scroll) scroll.scrollLeft = saved.position.left;
     const scroller = this.listScroller();
     if (scroller) scroller.scrollTop = saved.position.top;
-    this.renderRoot.querySelector<HTMLButtonElement>(`[data-resource-detail-id="${saved.id}"]`)?.focus({ preventScroll: true });
+    target?.focus({ preventScroll: true });
   }
   private restoredType = '';
   private readonly accessChanged = () => {
-    this.generation++; this.observationGeneration++; this.observations = new Map();
+    this.generation++; this.observationGeneration++; this.observations = new Map(); this.observationsLoading = false; this.observationsRead = undefined;
+    this.listMetricRequest?.abort(); this.listMetrics = new Map();
+    this.monitoring = new Map(this.entries.map(entry => [entry.id, null]));
     this.rows = new Map(this.entries.map(entry => [entry.id, { state: 'forbidden' as const }]));
     this.collectionPending = new Set();
     this.setPending(false);
@@ -131,10 +150,22 @@ export class ResourceMetricsTable extends LitElement {
     const entriesChanged = identity !== this.identity;
     const searchChanged = this.search !== this.previousSearch;
     this.previousSearch = this.search;
-    if (searchChanged) this.page = 1;
-    if (entriesChanged) { this.identity = identity; this.rows = new Map(); }
-    if (entriesChanged || changed.has('refreshVersion')) void this.loadObservations();
-    if (entriesChanged || searchChanged || changed.has('refreshVersion')) void this.load(changed.has('refreshVersion'));
+    const filterChanged = changed.has('statusFilter') && changed.get('statusFilter') !== undefined;
+    const modeChanged = changed.has('slideMonitoring');
+    if (searchChanged || filterChanged) this.page = 1;
+    if (entriesChanged) { this.identity = identity; this.rows = new Map(); this.monitoring = new Map(); }
+    if (entriesChanged || changed.has('refreshVersion')) {
+      this.observationGeneration++;
+      this.observations = new Map();
+      this.observationsLoading = true;
+      this.observationsRead = undefined;
+    }
+    if (modeChanged && !this.slideMonitoring) this.bulkResources = null;
+    if (entriesChanged || modeChanged || changed.has('refreshVersion')) this.listMetrics = new Map();
+    if (entriesChanged || searchChanged || filterChanged || modeChanged || changed.has('refreshVersion')
+      || !this.slideMonitoring && changed.has('hiddenColumns')) {
+      void this.load(changed.has('refreshVersion') || modeChanged);
+    }
     void this.restorePosition();
     // Report the complete filtered collection, before pagination, including
     // asynchronous collection-state matches. Pages must not duplicate this filter.
@@ -147,6 +178,7 @@ export class ResourceMetricsTable extends LitElement {
   override disconnectedCallback() {
     this.overflowObserver?.disconnect();
     this.generation++; this.observationGeneration++; this.setPending(false);
+    this.listMetricRequest?.abort();
     window.removeEventListener('slide-permissions-loaded', this.accessChanged);
     window.removeEventListener('slide-session-expired', this.accessChanged);
     window.removeEventListener('slide-bulk-selection-changed', this.selectionChanged);
@@ -157,18 +189,18 @@ export class ResourceMetricsTable extends LitElement {
     super.disconnectedCallback();
   }
   private async loadObservations() {
-    if (this.resourceType === 'instance') return; // Database health also checks credential/configuration state in its page.
     const generation = ++this.observationGeneration;
-    this.observations = new Map();
     try {
       const response = await authFetch('/api/resources/overview', { signal: AbortSignal.timeout(15000) });
       if (!response.ok) return;
       const body = await response.json();
       if (generation !== this.observationGeneration) return;
       this.observations = new Map((Array.isArray(body.items) ? body.items as OverviewItem[] : [])
-        .filter(item => item.resource?.type === this.resourceType && Array.isArray(item.gaps))
+        .filter(item => item?.resource?.type === this.resourceType && Array.isArray(item.gaps)
+          && typeof item.status === 'string' && typeof item.quality === 'string' && Number.isFinite(item.unresolvedAlerts))
         .map(item => [item.resource.id, item]));
     } catch { /* Missing observation evidence must remain unknown. */ }
+    finally { if (generation === this.observationGeneration) this.observationsLoading = false; }
   }
   private value(text: unknown, description = unknown(text)) {
     const full = description;
@@ -227,43 +259,113 @@ export class ResourceMetricsTable extends LitElement {
       event.preventDefault(); event.stopPropagation(); this.closeFullValue();
     }
   };
-  private health(entry: ResourceEntry) {
-    const item = this.observations.get(entry.id);
-    const info = healthBadgeInfo(item);
-    const full = `${info.label}；${info.reason}；观测 ${evidenceTime(item?.observedAt)}；${evidenceTimeState(item?.observedAt)}`;
-    return html`<span class="cell-value" tabindex="0" title=${full} aria-label=${full}><span class="truncated"><app-badge variant=${info.variant}>${info.label}</app-badge></span><span class="full-value" aria-hidden="true">${full}</span></span>`;
+  private monitoringStatus(entry: ResourceEntry) {
+    const observation = this.slideMonitoring && !this.observationsLoading ? this.observations.get(entry.id) ?? null : undefined;
+    return monitoringPresentation(this.monitoring.get(entry.id), observation);
+  }
+  private monitoringCells(entry: ResourceEntry) {
+    const status = this.monitoringStatus(entry);
+    const full = [status.label, status.reason].filter((value, index, all) => value && all.indexOf(value) === index).join('；');
+    const time = status.sampleAt ? evidenceTime(status.sampleAt) : status.group === 'loading' ? '正在读取'
+      : status.sampleState === 'empty' ? '暂无样本' : '样本时间未知';
+    return {
+      monitoring: html`<span class="cell-value" tabindex="0" title=${full} aria-label=${full}><span class="truncated"><app-badge variant=${status.variant}>${status.label}</app-badge></span><span class="full-value" aria-hidden="true">${full}</span></span>`,
+      latest_sample: status.sampleAt
+        ? html`<time datetime=${status.sampleAt}>${this.value(status.sampleState === 'stale' ? `已过期 · ${time}` : time)}</time>`
+        : this.value(time),
+    };
   }
   private get terms() { return this.search.trim().toLowerCase().split(/\s+/).filter(Boolean); }
-  private isCollectionTerm(term: string) {
-    return Object.entries(collectionLabels).some(([key, label]) => key !== 'loading' && (label.toLowerCase().includes(term) || key.includes(term)));
+  private isStatusTerm(term: string) {
+    return statusSearchLabels.some(label => label.includes(term));
   }
   private matchesEntry(entry: ResourceEntry, term: string) {
     return [unknown(entry.type), unknown(entry.version), ...(this.resourceType === 'network_device' ? [unknown(entry.model)] : []), ...(entry.searchValues ?? [])]
       .some(value => String(value ?? '').toLowerCase().includes(term));
   }
-  private get searchesCollection() { return this.terms.some(term => this.isCollectionTerm(term)); }
+  private get searchesStatus() { return this.statusFilter !== 'all' || this.terms.some(term => this.isStatusTerm(term)); }
   private get candidates() {
-    return this.entries.filter(entry => this.terms.every(term => this.matchesEntry(entry, term) || this.isCollectionTerm(term)));
+    return this.entries.filter(entry => this.terms.every(term => this.matchesEntry(entry, term) || this.isStatusTerm(term)));
   }
   private get filtered() {
-    return this.candidates.filter(entry => this.terms.every(term => {
-      const state = this.rows.get(entry.id)?.state;
-      return this.matchesEntry(entry, term) || Boolean(state && [state, collectionLabels[state]].some(value => value?.toLowerCase().includes(term)));
-    }));
+    return this.candidates.filter(entry => {
+      const monitoring = this.monitoringStatus(entry);
+      if (this.statusFilter !== 'all' && monitoring.group !== this.statusFilter) return false;
+      const source = this.monitoring.get(entry.id)?.source;
+      const state = this.slideMonitoring && (!source || source === 'slide') ? this.rows.get(entry.id)?.state : undefined;
+      return this.terms.every(term => this.matchesEntry(entry, term)
+        || [monitoring.label, state, state && collectionLabels[state]].some(value => value?.toLowerCase().includes(term)));
+    });
+  }
+  private async loadMonitoring(targets: ResourceEntry[], type: ResourceType, generation: number, force: boolean) {
+    const ids = targets.filter(entry => force || !this.monitoring.has(entry.id)).map(entry => entry.id);
+    for (let start = 0; start < ids.length && generation === this.generation; start += monitoringBatchSize) {
+      const batch = ids.slice(start, start + monitoringBatchSize);
+      const rows = await readMonitoringSummaries(type, batch).catch(() => null);
+      if (generation !== this.generation || type !== this.resourceType) return;
+      this.monitoring = new Map([...this.monitoring, ...batch.map(id => [id, rows?.get(id) ?? null] as const)]);
+      if (this.slideMonitoring && rows && [...rows.values()].some(row => row.source === 'slide')) {
+        this.observationsRead ??= this.loadObservations();
+      }
+    }
+    await this.observationsRead;
   }
   private get visible() { const filtered = this.filtered; const page = Math.min(this.page, Math.max(1, Math.ceil(filtered.length / this.pageSize))); return filtered.slice((page - 1) * this.pageSize, page * this.pageSize); }
+  private get metricColumns(): { key: ListMetricKey; label: string; help?: string }[] {
+    if (this.resourceType === 'instance') return [{ key: 'database_size', label: '数据库大小', help: '支持范围与统计口径' }, { key: 'uptime', label: '运行时长' }];
+    if (this.resourceType === 'server') return [
+      { key: 'disk', label: '磁盘（挂载点）' },
+      { key: 'network', label: this.slideMonitoring ? '网络速率（逐接口）' : '网络累计流量（逐接口）' },
+    ];
+    return [{ key: 'interfaces', label: '接口摘要' }];
+  }
+  private async loadListMetrics(type: ResourceType, generation: number, request: AbortController) {
+    const keys = this.metricColumns.map(column => column.key).filter(key => !this.hiddenColumns.includes(key));
+    if (!keys.length || request.signal.aborted) return;
+    const queue = this.visible.filter(entry => this.monitoring.get(entry.id)?.source === 'hertzbeat'
+      && keys.some(key => !this.listMetrics.get(entry.id)?.[key]));
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < queue.length && !request.signal.aborted) {
+        const { id } = queue[cursor++];
+        const previous = this.listMetrics.get(id);
+        const missing = keys.filter(key => !previous?.[key]);
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(18_000)]);
+        const cells = await readHertzBeatListMetrics(type, id, missing, signal).catch(() =>
+          Object.fromEntries(missing.map(key => [key, { text: '读取失败' }])));
+        if (generation !== this.generation || request.signal.aborted) return;
+        this.listMetrics = new Map(this.listMetrics).set(id, { ...previous, ...cells });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+  }
   async load(force = false) {
     const generation = ++this.generation;
-    const type = this.resourceType;
-    const targets = this.searchesCollection ? this.candidates : this.visible;
-    if (!this.searchesCollection) this.clampPage();
+    const type = this.resourceType as ResourceType;
+    const targets = this.searchesStatus ? this.candidates : this.visible;
+    if (!this.searchesStatus) this.clampPage();
+    this.listMetricRequest?.abort();
+    if (!this.slideMonitoring) {
+      if (force) this.listMetrics = new Map();
+      this.collectionPending = new Set();
+      const request = new AbortController();
+      this.listMetricRequest = request;
+      this.setPending(targets.some(entry => force || !this.monitoring.has(entry.id)));
+      await this.loadMonitoring(targets, type, generation, force);
+      if (generation !== this.generation) return;
+      if (this.searchesStatus) this.clampPage();
+      this.setPending(false);
+      await this.loadListMetrics(type, generation, request);
+      return;
+    }
     const queue = targets.filter(entry => {
       const row = this.rows.get(entry.id);
       return force || !row || this.collectionPending.has(entry.id)
-        || (!row.collection && !row.timeUnavailable && !['forbidden', 'unavailable'].includes(row.state));
+        || (this.slideMonitoring && !row.collection && !row.timeUnavailable && !['forbidden', 'unavailable'].includes(row.state));
     });
     this.collectionPending = new Set(queue.map(entry => entry.id));
-    this.setPending(queue.length > 0);
+    const summary = this.loadMonitoring(targets, type as ResourceType, generation, force);
+    this.setPending(queue.length > 0 || targets.some(entry => force || !this.monitoring.has(entry.id)));
 
     let cursor = 0;
     const worker = async () => {
@@ -281,16 +383,16 @@ export class ResourceMetricsTable extends LitElement {
         } catch { row = { state: 'query_failed' }; }
         if (generation !== this.generation || type !== this.resourceType) return;
         this.rows = new Map(this.rows).set(entry.id, row);
-        if (['forbidden', 'unavailable'].includes(row.state)) {
+        if (!this.slideMonitoring || ['forbidden', 'unavailable'].includes(row.state)) {
           this.finishCollectionRead(entry.id);
         } else {
           await this.loadCollection(type, entry.id, generation, row);
         }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+    await Promise.all([summary, ...Array.from({ length: Math.min(4, queue.length) }, worker)]);
     if (generation === this.generation) {
-      if (this.searchesCollection) this.clampPage();
+      if (this.searchesStatus) this.clampPage();
       this.setPending(false);
     }
   }
@@ -311,7 +413,7 @@ export class ResourceMetricsTable extends LitElement {
       if (error instanceof MetricRequestError && [401, 403, 404].includes(error.status)) {
         row = { state: error.status === 404 ? 'unavailable' : 'forbidden' };
       } else {
-        row = { result: metrics.result, state: metrics.state, bindingError: '绑定状态暂不可用', timeUnavailable: true };
+        row = { result: metrics.result, state: metrics.state, timeUnavailable: true };
       }
     }
     if (!current()) return;
@@ -328,20 +430,14 @@ export class ResourceMetricsTable extends LitElement {
     const loading = !row || this.collectionPending.has(entry.id);
     const status = loading ? undefined : row.collection;
     const blocked = row && ['forbidden', 'unavailable'].includes(row.state) ? collectionLabels[row.state] : '';
-    const fallback = loading ? '正在读取' : blocked || '采集状态读取失败';
-    const state = !status ? fallback :
-      status.binding.application === 'failed' ? '应用失败' :
-      status.effective_enabled.enabled === false ? '已停用' :
-      status.collection.in_flight ? '采集中' :
-      status.formal_visibility.state === 'pending' ? '等待首样本' : statusLabel(status.collection.state);
-    const lastSuccess = status?.collection.last_success_at;
-    const lastRead = !status ? fallback : lastSuccess === null ? '无成功采集记录' : '采集时间未知';
+    const fallback = loading ? '正在读取' : blocked || '采集配置读取失败';
+    const state = !status ? fallback
+      : status.binding.application === 'failed' ? '应用失败'
+      : status.binding.state === 'unbound' ? '未绑定'
+      : status.effective_enabled.enabled === false ? '已停用'
+      : statusLabel(status.binding.state);
     return {
-      binding: html`<span>${status ? statusLabel(status.binding.state) : loading ? fallback : row?.bindingError || fallback}</span>`,
-      collection: this.value(state, status?.blockers.map(statusLabel).join('；') || state),
-      last_collection: lastSuccess && Number.isFinite(Date.parse(lastSuccess))
-        ? html`<time datetime=${lastSuccess}>${this.value(new Date(lastSuccess).toLocaleString('zh-CN'))}</time>`
-        : html`${this.value(lastRead)}${!loading && row?.timeUnavailable ? html`<button class="btn-ghost" aria-label=${`重试读取 ${this.bulkResource(entry).label} 的采集状态`} @click=${() => this.retryCollection(entry.id)}>重试</button>` : nothing}`,
+      binding: html`${this.value(state, status?.blockers.map(statusLabel).join('；') || state)}${!loading && row?.timeUnavailable ? html`<button class="btn-ghost" aria-label=${`重试读取 ${this.bulkResource(entry).label} 的 Slide 采集配置`} @click=${() => this.retryCollection(entry.id)}>重试</button>` : nothing}`,
     };
   }
   private setPending(value: boolean) {
@@ -364,22 +460,39 @@ export class ResourceMetricsTable extends LitElement {
     const full = `${summary}；采集 ${evidenceTime(metric?.observed_at)}；${metric?.definition.meaning ?? '容量支持范围见列标题说明'}`;
     return html`${this.value(summary, full)}${metric?.observed_at ? html`<time class="size-observed" datetime=${metric.observed_at} aria-label=${`数据量采集时间 ${evidenceTime(metric.observed_at)}`}></time>` : nothing}`;
   }
+  private listMetric(entry: ResourceEntry, key: ListMetricKey) {
+    const monitoring = this.monitoring.get(entry.id);
+    const metric = this.listMetrics.get(entry.id)?.[key];
+    if (!metric?.sample) return this.value(metric?.text ?? (monitoring === undefined || monitoring?.source === 'hertzbeat'
+      ? '正在读取' : monitoring?.source === 'none' ? '未监控' : '监控状态待确认'));
+    const full = metric.title ?? metric.text;
+    return html`<span class="cell-value"><button class="btn-ghost truncated" aria-description=${full} @click=${() => {
+      this.dispatchEvent(new CustomEvent('resource-metric-open', { detail: { id: entry.id }, bubbles: true, composed: true }));
+    }}>${metric.text}</button><span class="full-value" aria-hidden="true">${full}</span></span>`;
+  }
   render() {
-    const metricColumns = this.resourceType === 'instance' ? [{ key: 'database_size', label: '数据库大小', help: '支持范围与统计口径' }, { key: 'uptime', label: '运行时长' }] : this.resourceType === 'server'
-      ? [{ key: 'disk', label: '磁盘（挂载点）' }, { key: 'network', label: '网络速率（逐接口）' }]
-      : [{ key: 'interfaces', label: '接口摘要' }];
-    const baseKeys = new Set(['bulk_select', 'row_number', ...this.columns.map(c => c.key), 'collection', 'last_collection']);
-    const optionalColumns = [...metricColumns, { key: 'binding', label: '模板绑定' }].filter(c => !baseKeys.has(c.key));
+    const metricColumns = this.metricColumns;
+    const base = this.columns.filter(c => !['health', 'collection', 'last_collection'].includes(c.key));
+    const baseKeys = new Set(['bulk_select', 'row_number', ...base.map(c => c.key), 'monitoring', 'latest_sample']);
+    const optionalColumns = [...metricColumns, ...(this.slideMonitoring ? [{ key: 'binding', label: 'Slide 采集配置' }] : [])].filter(c => !baseKeys.has(c.key));
     const extraColumns = optionalColumns.filter(c => !this.hiddenColumns.includes(c.key));
-    const columns = [{ key: 'bulk_select', label: '选择', width: '2.5rem' }, { key: 'row_number', label: '序号', width: '3.5rem' }, ...this.columns.filter(c => c.key !== 'actions'), { key: 'collection', label: '采集状态', width: '8rem' }, { key: 'last_collection', label: '最近成功采集', width: '10.5rem' }, ...this.columns.filter(c => c.key === 'actions'), ...extraColumns];
+    const columns = [
+      ...(this.slideMonitoring ? [{ key: 'bulk_select', label: '选择', width: '2.5rem' }] : []),
+      { key: 'row_number', label: '序号', width: '3.5rem' }, ...base.filter(c => c.key !== 'actions'),
+      { key: 'monitoring', label: '监控状态', width: '10rem' },
+      { key: 'latest_sample', label: '最近有效样本', width: '11rem' },
+      ...base.filter(c => c.key === 'actions'), ...extraColumns,
+    ];
     const offset = (Math.min(this.page, Math.max(1, Math.ceil(this.filtered.length / this.pageSize))) - 1) * this.pageSize;
     const rows = this.visible.map((entry, index) => {
-      const row = this.rows.get(entry.id);
+      const row = this.slideMonitoring ? this.rows.get(entry.id) : undefined;
       const ref = this.bulkResource(entry);
-      return { ...entry, bulk_select: html`<input type="checkbox" aria-label=${`选择${ref.label}用于批量绑定`} .checked=${bulkSelection.has(ref)} .disabled=${!bulkSelection.has(ref) && bulkSelection.values().length >= 100} @change=${() => bulkSelection.toggle(ref)}>`, row_number: offset + index + 1, ...(['forbidden', 'unavailable'].includes(row?.state ?? '') ? { cpu: '无可用权限或资源', memory: '无可用权限或资源', capacity: '无可用权限或资源' } : {}), type: unknown(entry.type), version: this.value(entry.version), model: this.value(entry.model), address: this.value(entry.address), ...(this.resourceType !== 'instance' ? { health: this.health(entry) } : {}),
-        database_size: this.databaseSize(entry), uptime: this.metric(entry, 'db.uptime_seconds'), disk: this.metric(entry, 'host.filesystem.used_bytes'),
-        network: this.metric(entry, 'host.network.bytes_total'), interfaces: this.metric(entry, 'network.interface.oper_up'),
-        ...this.collectionCells(entry, row) };
+      return { ...entry, bulk_select: html`<input type="checkbox" aria-label=${`选择${ref.label}用于批量绑定`} .checked=${bulkSelection.has(ref)} .disabled=${!bulkSelection.has(ref) && bulkSelection.values().length >= 100} @change=${() => bulkSelection.toggle(ref)}>`, row_number: offset + index + 1, ...(['forbidden', 'unavailable'].includes(row?.state ?? '') ? { cpu: '无可用权限或资源', memory: '无可用权限或资源', capacity: '无可用权限或资源' } : {}), type: unknown(entry.type), version: this.value(entry.version), model: this.value(entry.model), address: this.value(entry.address), ...this.monitoringCells(entry),
+        ...(this.slideMonitoring ? {
+          database_size: this.databaseSize(entry), uptime: this.metric(entry, 'db.uptime_seconds'), disk: this.metric(entry, 'host.filesystem.used_bytes'),
+          network: this.metric(entry, 'host.network.bytes_total'), interfaces: this.metric(entry, 'network.interface.oper_up'),
+          ...this.collectionCells(entry, row),
+        } : Object.fromEntries(metricColumns.map(column => [column.key, this.listMetric(entry, column.key)]))) };
     });
     const selected = bulkSelection.values().length;
     return html`<style>${sharedBtnStyles}
@@ -406,26 +519,34 @@ export class ResourceMetricsTable extends LitElement {
 
     </style>
     ${this.resourceType === 'instance' ? html`<app-dialog .open=${this.sizeHelpOpen} size="lg" title="数据库大小：支持范围与统计口径" @app-dialog-close=${() => { this.sizeHelpOpen = false; }}>
+      ${this.slideMonitoring ? html`
       <p>单位使用 B / KiB / MiB / GiB（1024 进制）。读取最近一次已发布采集结果；刷新和翻页只读取指标存储。过期值保留并标注采集时间。</p>
       <p>MySQL 5.7 / 8.0 / 8.4：可见非系统库的表 data_length + index_length，属于估算分配空间；受账号元数据可见范围限制。</p>
       <p>PostgreSQL 16.4：当前连接数据库的 pg_database_size，包含物理文件，保留数据库名称维度。</p>
       <p>Oracle 19.3 / 达梦 8.1：当前容器/数据库 DBA_DATA_FILES 的永久数据文件已分配空间（包含系统表空间），不含临时文件、日志与备份；需查询该视图的权限。</p>
-      <p>其他引擎暂不支持。Redis 内存不计为磁盘大小。版本与权限需通过采集验证；未配置时请在指标配置中选择包含容量的采集包并按现有流程发布。Oracle/达梦和 MySQL 基础包的容量能力从 1.1.0 起提供。</p>
+      <p>其他引擎暂不支持。Redis 内存不计为磁盘大小。版本与权限需通过采集验证。Oracle/达梦和 MySQL 基础包的容量能力从 1.1.0 起提供。未配置时请在指标配置中选择包含容量的采集包。</p>
+      ` : html`<p>按监控任务汇总，使用 1024 进制单位。各数据库引擎的统计范围如下。</p>
+      <ul>
+        <li>MySQL 统计采集账号可见的非系统库表与索引的估算空间。</li>
+        <li>PostgreSQL 显示监控任务连接的当前数据库大小。</li>
+        <li>Oracle 和达梦显示永久数据文件的已分配容量，包含系统表空间。</li>
+      </ul>
+      <p>可在资源详情查看表空间与对象容量明细。</p>`}
       <div slot="footer"><button class="btn" @click=${() => { this.sizeHelpOpen = false; }}>关闭</button></div>
     </app-dialog>` : nothing}
     <app-dialog .open=${this.columnsOpen} size="sm" title="列设置" @app-dialog-close=${() => { this.columnsOpen = false; }}>
-      <p>${this.resourceType === 'instance' ? '九' : '八'}个业务列始终显示。可按需增加指标列；窄屏左右滚动查看。</p>
+      <p>基础列始终显示。可按需增加指标列；窄屏左右滚动查看。</p>
       ${optionalColumns.map(c => html`<label class="column-choice"><input type="checkbox" .checked=${!this.hiddenColumns.includes(c.key)} @change=${(e: Event) => { this.hiddenColumns = (e.target as HTMLInputElement).checked ? this.hiddenColumns.filter(k => k !== c.key) : [...this.hiddenColumns, c.key]; }}>${c.label}</label>`)}
       <div slot="footer"><button class="btn" @click=${() => { this.hiddenColumns = this.defaultHiddenColumns; }}>恢复默认</button> <button class="btn-primary" @click=${() => { this.columnsOpen = false; }}>完成</button></div>
     </app-dialog>
-    ${this.pending && this.searchesCollection ? html`<p role="status">正在检查全部搜索资源的采集状态，结果尚未完整。</p>` : nothing}
-    <div class="pages bulk-tools" aria-label="批量采集配置">${selected ? html`<span role="status">已选 ${selected} 个对象（可跨类型，最多 100 个）</span>` : nothing}
+    ${this.pending && this.searchesStatus ? html`<p role="status">正在读取匹配资源的监控状态…</p>` : nothing}
+    ${this.slideMonitoring ? html`<div class="pages bulk-tools" aria-label="批量采集配置">${selected ? html`<span role="status">已选 ${selected} 个对象（可跨类型，最多 100 个）</span>` : nothing}
       <button class="btn" @click=${() => { const refs = this.visible.map(entry => this.bulkResource(entry)); const all = refs.every(ref => bulkSelection.has(ref)); refs.filter(ref => all || !bulkSelection.has(ref)).forEach(ref => bulkSelection.toggle(ref)); }}>${this.visible.length && this.visible.every(entry => bulkSelection.has(this.bulkResource(entry))) ? '取消当前页' : '选择当前页'}</button>
       ${selected ? html`
       <button class="btn" .disabled=${!bulkSelection.values().length} @click=${() => { bulkSelection.clear(); void this.updateComplete.then(() => this.renderRoot.querySelector<HTMLButtonElement>('.bulk-tools button')?.focus()); }}>清空选择</button>
       <button class="btn-primary" .disabled=${!bulkSelection.values().length} @click=${() => this.bulkResources = bulkSelection.values()}>批量绑定采集模板</button>` : nothing}
-      </div>
-    ${this.bulkResources ? html`<app-dialog open size="lg" title="批量绑定监控模板" @app-dialog-close=${() => { this.bulkResources = null; }}>
+      </div>` : nothing}
+    ${this.slideMonitoring && this.bulkResources ? html`<app-dialog open size="lg" title="批量绑定监控模板" @app-dialog-close=${() => { this.bulkResources = null; }}>
       <template-governance .initialResources=${this.bulkResources}></template-governance>
     </app-dialog>` : nothing}
     <div class="desktop-resources">${this.hasHorizontalOverflow ? html`<p class="scroll-hint" id="resource-scroll-help">左右滚动查看全部列；也可聚焦表格后按左右方向键。聚焦截断内容可查看全文。</p>` : nothing}<div class="scroll" @scroll=${this.positionFullValue} @focusin=${this.showFullValue} @focusout=${this.leaveFullValue} @mouseover=${this.showFullValue} @mouseout=${this.leaveFullValue} role="region" tabindex="0" aria-label=${this.hasHorizontalOverflow ? '资源表格，可横向滚动' : '资源表格'} aria-describedby=${this.hasHorizontalOverflow ? 'resource-scroll-help' : nothing}><app-data-table style=${`min-width:${(this.resourceType === 'instance' ? 72 : 68) + extraColumns.length * 12}rem`} @app-table-column-help=${() => { this.sizeHelpOpen = true; }} .striped=${false} .dense=${true} .columns=${columns} .rows=${rows} emptyMessage="没有符合条件的资源"></app-data-table></div></div>

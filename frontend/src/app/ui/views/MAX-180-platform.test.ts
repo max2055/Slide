@@ -18,7 +18,7 @@ const snapshot = {
   ],
   logs: {
     quality: "degraded",
-    groups: [],
+    groups: [{ component: 'api', eventType: 'request.completed', count: 3, failures: 0, lastObservedAt: '2026-10-15T09:59:00Z' }],
     gaps: ["LOG_WINDOW_PRECEDES_PROCESS"],
     persistence: "process-local",
   },
@@ -38,40 +38,24 @@ afterEach(() => {
   document.body.replaceChildren();
   authFetch.mockReset();
 });
-it("derives summary and selected evidence from the same snapshot; preserves raw version and gaps in details", async () => {
+it("renders only actual log groups and preserves known release evidence", async () => {
   authFetch.mockResolvedValue(ok());
   const view = await mount();
   const root = view.shadowRoot;
-  expect(root.textContent).toContain("已取得信号");
-  expect(root.textContent).toContain("部署一致性");
-  expect(root.textContent).not.toContain("release-MAX180");
-  const version = [...root.querySelectorAll("button")].find(
-    (b: any) => b.textContent?.trim() === "查看缺口",
-  ) as HTMLButtonElement;
-  version.click();
-  await settle(view);
-  expect(root.querySelector("pre").textContent).toContain("release-MAX180");
-  expect(root.querySelector("pre").textContent).toContain("a".repeat(40));
+  expect(root.querySelectorAll("tbody tr")).toHaveLength(1);
+  expect(root.textContent).toContain("查询范围早于本进程启动");
+  expect(root.querySelector("details.version").open).toBe(false);
+  expect(root.querySelector("details.version").textContent).toContain("release-MAX180");
   expect(authFetch).toHaveBeenCalledTimes(1);
 });
-it("does not fill absent uptime or timestamps with zero or now", async () => {
-  authFetch.mockResolvedValue(ok({ schemaVersion: 1 }));
-  const view = await mount();
-  const text = view.shadowRoot.textContent;
-  expect(text).toContain("时长未知");
-  expect(text).toContain("接口未提供组件覆盖数据");
-  expect(text).not.toContain("运行 0 秒");
-  expect(view.shadowRoot.querySelector("tbody").textContent).not.toContain("无异常");
-});
 it.each([
-  { quality: "unknown", gaps: ["LOG_EVIDENCE_MISSING"], groups: [], label: "无信号" },
-  { quality: "unknown", gaps: ["LOG_EVIDENCE_STALE"], groups: [{ count: 1 }], label: "已过期" },
-  { quality: "degraded", gaps: ["LOG_STATUS_UNKNOWN"], groups: [{ count: 1 }], label: "部分证据" },
-  { quality: "good", gaps: [], groups: [{ failures: 2 }], label: "有失败信号" },
-])("keeps evidence state $label explicit", async (state) => {
-  authFetch.mockResolvedValue(ok({ ...snapshot, components: [{ component: "api", ...state }] }));
+  [{ schemaVersion: 1 }, "日志暂不可读"],
+  [{ ...snapshot, logs: { groups: [], gaps: ["LOG_EVIDENCE_MISSING"] } }, "当前范围没有日志记录"],
+])("does not fill an unknown or empty window with default values", async (response, text) => {
+  authFetch.mockResolvedValue(ok(response));
   const view = await mount();
-  expect(view.shadowRoot.querySelector("tbody").textContent).toContain(state.label);
+  expect(view.shadowRoot.querySelector("app-empty-state").getAttribute("title")).toBe(text);
+  expect(view.shadowRoot.querySelector("tbody")).toBeNull();
 });
 it("refresh failure clears a prior healthy-looking snapshot and open details", async () => {
   authFetch.mockResolvedValueOnce(ok()).mockResolvedValueOnce({ ok: false, status: 503 });
@@ -96,7 +80,7 @@ it.each(["slide-permissions-loaded", "slide-session-expired"])(
     resolve(ok());
     await settle(view);
     expect(view.shadowRoot.querySelector("tbody")).toBeNull();
-    expect(view.shadowRoot.textContent).toContain("证据已清理");
+    expect(view.shadowRoot.textContent).toMatch(/已清理|已失效，日志已清理/);
   },
 );
 it.each([401, 403])("does not display error JSON as evidence (%s)", async (status) => {

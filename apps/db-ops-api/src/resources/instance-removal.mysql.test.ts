@@ -27,6 +27,7 @@ import { cronRunStore } from '../cron/cron-run-store.js';
 import { instanceAccessLifecycle, InstanceAccessLifecycle } from './instance-access-lifecycle.js';
 import { instanceRemovalService, instanceRemovalStore, InstanceRemovalService, MysqlInstanceRemovalStore } from './instance-removal-service.js';
 import { instanceHistoryContext } from './instance-history-context.js';
+import { isManagedMonitor } from '../monitoring/hertzbeat/managed-bindings.js';
 import { monitorCollector } from '../monitor-collector.js';
 import { MysqlInstanceHostStore } from './instance-host-service.js';
 import { MysqlResourceRelationStore } from './resource-service.js';
@@ -98,10 +99,10 @@ describe.skipIf(!port)('instance removal / isolated MySQL', () => {
     const app = Fastify();
     const source = readFileSync(new URL('../../server.ts', import.meta.url), 'utf8');
     const routes = source.slice(source.indexOf("  fastify.delete('/api/database/instances/:id'"), source.indexOf('  // 重新加载实例连接'));
-    const register = new Function('fastify', 'verifyToken', 'requirePermission', 'requireInstanceAccess', 'instanceDatabaseService', 'InstanceRemovalResponseSchema', transpileModule(routes, {}).outputText);
+    const register = new Function('fastify', 'verifyToken', 'requirePermission', 'requireInstanceAccess', 'instanceDatabaseService', 'InstanceRemovalResponseSchema', 'isManagedMonitor', transpileModule(routes, {}).outputText);
     register(app, async (request: { user?: unknown }) => {
       request.user = { permissions: ['instance:delete'], instanceScopes: { [instanceId]: level } };
-    }, requirePermission, requireInstanceAccess, service, InstanceRemovalResponseSchema);
+    }, requirePermission, requireInstanceAccess, service, InstanceRemovalResponseSchema, isManagedMonitor);
     return app;
   }
 

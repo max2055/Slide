@@ -1,3 +1,4 @@
+import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
 /**
  * Consistency Checker — cross-table integrity checks for system health monitoring.
  * Provides the shared detailed health snapshot (10 checks + readiness + resource truth).
@@ -711,25 +712,29 @@ export class ConsistencyChecker {
   async _checkNotificationClosure(): Promise<ConsistencyCheck> {
     const pool = dbConnection.getPool();
     if (!pool) throw new Error('数据库未连接');
+    const cutover = hertzBeatMonitoringCutoverEnabled();
+    const activeJobs = cutover ? "job_type = 'report.notify'" : "job_type IN ('notification.deliver', 'report.notify')";
+    const legacyAttempts = cutover ? '0' : `(SELECT COUNT(*) FROM notification_delivery_attempts
+        WHERE status = 'started' AND finished_at IS NULL AND created_at < NOW() - INTERVAL 5 MINUTE)`;
+    const unpersistedSent = cutover ? '0' : `(SELECT COUNT(*) FROM notification_delivery_attempts nda
+      LEFT JOIN notification_records nr
+        ON nr.alert_id = nda.alert_id AND nr.channel_id = nda.channel_id AND nr.status = 'sent'
+      WHERE nda.status = 'sent' AND nr.id IS NULL)`;
     const [rows] = await this.execute(pool, `
       SELECT
         (SELECT COUNT(*) FROM notification_channels WHERE enabled = TRUE) AS enabled_channels,
-        (SELECT COUNT(*) FROM notification_channels WHERE enabled = TRUE AND delivery_start_at IS NULL) AS invalid_channels,
+        (SELECT COUNT(*) FROM notification_channels WHERE enabled = TRUE AND delivery_start_at IS NULL AND ? = FALSE) AS invalid_channels,
         (SELECT COUNT(*) FROM workflow_jobs
-          WHERE job_type IN ('notification.deliver', 'report.notify')
+          WHERE ${activeJobs}
             AND ((state = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < NOW()))
               OR (state IN ('queued', 'retry') AND available_at < NOW() - INTERVAL 5 MINUTE))) AS stuck_jobs,
         (SELECT COUNT(*) FROM workflow_jobs
-          WHERE job_type IN ('notification.deliver', 'report.notify') AND state = 'dead_letter') AS dead_letter_jobs,
-        ((SELECT COUNT(*) FROM notification_delivery_attempts
-            WHERE status = 'started' AND finished_at IS NULL AND created_at < NOW() - INTERVAL 5 MINUTE)
+          WHERE ${activeJobs} AND state = 'dead_letter') AS dead_letter_jobs,
+        (${legacyAttempts}
           + (SELECT COUNT(*) FROM report_notification_deliveries
             WHERE status = 'started' AND finished_at IS NULL AND created_at < NOW() - INTERVAL 5 MINUTE)) AS stale_attempts,
-        (SELECT COUNT(*) FROM notification_delivery_attempts nda
-          LEFT JOIN notification_records nr
-            ON nr.alert_id = nda.alert_id AND nr.channel_id = nda.channel_id AND nr.status = 'sent'
-          WHERE nda.status = 'sent' AND nr.id IS NULL) AS unpersisted_sent
-    `) as any;
+        ${unpersistedSent} AS unpersisted_sent
+    `, [Number(cutover)]) as any;
     const counts = {
       enabled_channels: Number(rows[0]?.enabled_channels ?? 0),
       invalid_channels: Number(rows[0]?.invalid_channels ?? 0),
@@ -739,11 +744,11 @@ export class ConsistencyChecker {
       unpersisted_sent: Number(rows[0]?.unpersisted_sent ?? 0),
     };
     const issueCounts = [counts.invalid_channels, counts.stuck_jobs, counts.dead_letter_jobs,
-      counts.stale_attempts, counts.unpersisted_sent];
+      counts.stale_attempts, cutover ? 0 : counts.unpersisted_sent];
     if (issueCounts.every((count) => count === 0)) {
       return {
         id: 'notification_closure',
-        label: '通知闭环完成性',
+        label: cutover ? '业务通知闭环完成性' : '通知闭环完成性',
         category: 'notification',
         status: 'pass',
         severity: 'info',
@@ -756,11 +761,11 @@ export class ConsistencyChecker {
       counts.stuck_jobs ? `${counts.stuck_jobs} 个超时任务` : '',
       counts.dead_letter_jobs ? `${counts.dead_letter_jobs} 个死信任务` : '',
       counts.stale_attempts ? `${counts.stale_attempts} 个超时投递尝试` : '',
-      counts.unpersisted_sent ? `${counts.unpersisted_sent} 个成功结果未落库` : '',
+      !cutover && counts.unpersisted_sent ? `${counts.unpersisted_sent} 个成功结果未落库` : '',
     ].filter(Boolean).join('，');
     return {
       id: 'notification_closure',
-      label: '通知闭环完成性',
+      label: cutover ? '业务通知闭环完成性' : '通知闭环完成性',
       category: 'notification',
       status: 'fail',
       severity: counts.dead_letter_jobs > 0 || counts.stuck_jobs > 0 ? 'critical' : 'major',
@@ -875,6 +880,37 @@ export class ConsistencyChecker {
 
   // ── Run all checks ───────────────────────────────────
 
+  async runPlatformChecks() {
+    const checks = await Promise.all([
+      this._checkSafe(() => this.checkPlatformDatabase(), 'platform_db_query', '平台库查询', 'platform'),
+      ...(hertzBeatMonitoringCutoverEnabled() ? [] : [
+        this._checkSafe(() => this._checkAlertRuleMetricRefs(), 'alert_rule_metric_refs', '告警规则指标引用', 'alert'),
+        this._checkSafe(() => this._checkEventMemberStatusMatch(), 'event_member_status_match', '告警事件与成员状态', 'alert'),
+      ]),
+      ...this.platformIntegrityChecks(),
+    ]);
+    return { checkedAt: new Date().toISOString(), checks: checks.map(({ details: _details, ...check }) =>
+      check.summary.startsWith('检查异常:') ? { ...check, summary: '检查执行失败，请核对平台日志。' } : check) };
+  }
+
+  private async checkPlatformDatabase(): Promise<ConsistencyCheck> {
+    const pool = dbConnection.getPool();
+    if (!pool) throw new Error('PLATFORM_DATABASE_UNAVAILABLE');
+    await this.execute(pool, 'SELECT 1');
+    return { id: 'platform_db_query', label: '平台库查询', category: 'platform',
+      status: 'pass', severity: 'info', summary: '平台库能执行查询。' };
+  }
+
+  private platformIntegrityChecks() {
+    return [
+      this._checkSafe(() => this._checkRbacOrphanRecords(), 'rbac_orphan_records', 'RBAC 悬空记录', 'rbac'),
+      this._checkSafe(() => this._checkCronHungJobs(), 'cron_hung_jobs', '定时任务状态检查', 'cron'),
+      this._checkSafe(() => this._checkChatSessionStats(), 'chat_session_stats', 'Chat 会话统计一致性', 'chat'),
+      this._checkSafe(() => this._checkApprovalEventIntegrity(), 'approval_event_integrity', '审批事件完整性', 'approval'),
+      this._checkSafe(() => this._checkNotificationClosure(), 'notification_closure', '通知闭环完成性', 'notification'),
+    ];
+  }
+
   async runAllChecks(): Promise<ConsistencyResponse> {
     const checksInFlight = Promise.all([
       this._checkSafe(() => this._checkInstanceCountMatch(), 'instance_count_match', '活跃实例数量', 'instance'),
@@ -882,11 +918,7 @@ export class ConsistencyChecker {
       this._checkSafe(() => this._checkMetricsFreshness(), 'metrics_freshness', '指标采集新鲜度', 'metrics'),
       this._checkSafe(() => this._checkAlertRuleMetricRefs(), 'alert_rule_metric_refs', '告警规则指标引用', 'alert'),
       this._checkSafe(() => this._checkEventMemberStatusMatch(), 'event_member_status_match', '告警事件-成员状态一致', 'alert'),
-      this._checkSafe(() => this._checkRbacOrphanRecords(), 'rbac_orphan_records', 'RBAC 悬空记录', 'rbac'),
-      this._checkSafe(() => this._checkCronHungJobs(), 'cron_hung_jobs', '定时任务状态检查', 'cron'),
-      this._checkSafe(() => this._checkChatSessionStats(), 'chat_session_stats', 'Chat 会话统计一致性', 'chat'),
-      this._checkSafe(() => this._checkApprovalEventIntegrity(), 'approval_event_integrity', '审批事件完整性', 'approval'),
-      this._checkSafe(() => this._checkNotificationClosure(), 'notification_closure', '通知闭环完成性', 'notification'),
+      ...this.platformIntegrityChecks(),
     ]);
     const [checks, readiness] = await Promise.all([checksInFlight, this._checkReadiness()]);
 

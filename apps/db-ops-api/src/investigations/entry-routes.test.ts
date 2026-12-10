@@ -3,9 +3,12 @@ import { afterEach, it, expect, vi } from 'vitest';
 import { registerInvestigationEntryRoutes } from './entry-routes.js';
 import { InvestigationAuthorization } from './authorization.js';
 import { InvestigationStoreError } from './store.js';
+import * as snapshots from '../monitoring/hertzbeat/database-snapshots.js';
+import { beforeEach } from 'vitest';
 const context = { schemaVersion: 1, resourceRefs: [{ type: 'instance', id: 7, role: 'primary' }],
   from: '2026-10-30T00:00:00.000Z', to: '2026-10-30T01:00:00.000Z',
   metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' }, dimensions: {}, sourceEventIds: [8], returnTo: '/instance-detail?id=7' };
+beforeEach(() => vi.spyOn(snapshots, 'databaseMonitoringApp').mockResolvedValue(undefined));
 afterEach(() => vi.restoreAllMocks());
 async function setup() {
   const app = Fastify(), authorize = vi.spyOn(InvestigationAuthorization.prototype, 'authorize').mockResolvedValue({} as never);

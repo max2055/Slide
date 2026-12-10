@@ -52,7 +52,7 @@ describe.skipIf(!profilePath)('MAX-566 full-schema MySQL aggregation', () => {
     await append('critical');
     const app = Fastify();
     const source = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
-    const start = source.indexOf("  fastify.post('/api/alerts/aggregate'");
+    const start = source.indexOf("  if (!hertzBeatMonitoringCutover) fastify.post('/api/alerts/aggregate'");
     const routes = source.slice(start, source.indexOf('  const startWorkers', start));
     await pool.query("INSERT INTO users(id,username,password_hash) VALUES(566,'aggregate-operator','no-login')");
     await pool.query("INSERT INTO roles(id,name) VALUES(566,'aggregate-test')");
@@ -61,8 +61,15 @@ describe.skipIf(!profilePath)('MAX-566 full-schema MySQL aggregation', () => {
     await pool.query("INSERT INTO role_permissions(role_id,permission_id) SELECT 566,id FROM permissions WHERE code IN ('alert:manage','instance:*')");
     const secret = randomBytes(32).toString('hex');
     const token = signAccessToken((await actorContextService.loadActiveActor(566))!,secret);
-    new Function('fastify','verifyToken','requirePermission','requireUnrestrictedInstanceAccess','eventAggregator',
-      transpileModule(routes, {}).outputText)(app, createVerifyToken(secret), requirePermission, requireUnrestrictedInstanceAccess, eventAggregator);
+    const register = new Function('fastify','verifyToken','requirePermission','requireUnrestrictedInstanceAccess',
+      'eventAggregator','hertzBeatMonitoringCutover',transpileModule(routes, {}).outputText);
+    register(app, createVerifyToken(secret), requirePermission, requireUnrestrictedInstanceAccess, eventAggregator, false);
+    const cutover = Fastify();
+    register(cutover, createVerifyToken(secret), requirePermission, requireUnrestrictedInstanceAccess, eventAggregator, true);
+    try {
+      const response = await cutover.inject({ method: 'POST', url: '/api/alerts/aggregate', headers: { authorization: `Bearer ${token}` } });
+      expect(response.statusCode).toBe(404);
+    } finally { await cutover.close(); }
     let results;
     try {
       const [http, scheduled] = await Promise.all([app.inject({method:'POST',url:'/api/alerts/aggregate',headers:{authorization:`Bearer ${token}`}}), eventAggregator.aggregate()]);

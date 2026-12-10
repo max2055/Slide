@@ -3,6 +3,7 @@ const { authFetch } = vi.hoisted(() => ({ authFetch: vi.fn() }));
 vi.mock('../../../api/index.js', () => ({ authFetch }));
 import './dashboard.js';
 import { t } from '../../i18n/index.js';
+import { monitoringFilter, monitoringOptions, monitoringPresentation } from '../components/resource-monitoring-status.js';
 import { collectionRisk, compareRisk, freshness, isRisk, latestMetric, runState, safeDashboardReturn, scopedItems, summarize, usableMetric, type OverviewItem } from './dashboard-model.js';
 const now = Date.now();
 function item(overrides: Partial<OverviewItem> = {}): OverviewItem {
@@ -13,6 +14,18 @@ beforeEach(() => { authFetch.mockReset(); localStorage.setItem('permissions', '[
 afterEach(() => { document.body.replaceChildren(); history.replaceState({}, '', '/'); });
 
 describe('operations overview semantics', () => {
+  it('combines monitoring details into four filters and keeps the reasons available', () => {
+    expect(monitoringOptions(false).map(([, label]) => label)).toEqual(['全部监控状态', '采集正常', '有告警', '待检查', '未监控']);
+    expect(monitoringFilter('stale', false)).toBe('unknown');
+    expect(monitoringFilter('paused', false)).toBe('unbound');
+    const summary = { id: 1, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: now, alert: 'unknown' } as const;
+    expect(monitoringPresentation(summary)).toMatchObject({ label: '采集正常', reason: expect.stringContaining('告警状态未知') });
+    expect(monitoringPresentation({ ...summary, task: 'down' })).toMatchObject({ label: '待检查', reason: expect.stringContaining('任务异常') });
+    expect(monitoringPresentation({ ...summary, sample: 'stale' })).toMatchObject({ label: '待检查', reason: expect.stringContaining('样本已过期') });
+    expect(monitoringPresentation({ ...summary, task: 'paused' })).toMatchObject({ label: '未监控', reason: '任务已暂停' });
+    expect(monitoringPresentation({ ...summary, task: 'paused', alert: 'firing' }).label).toBe('有告警');
+  });
+
   it('derives unified 4-state Zabbix-aligned observation health without a separate unavailable state', () => {
     for (const resource of [
       item({ freshness: 'stale' }),
@@ -81,6 +94,65 @@ describe('operations overview semantics', () => {
 });
 
 describe('dashboard behavior', () => {
+  it('uses the same current monitoring facts for status, risk, alert counts and a reversible detail filter', async () => {
+    history.replaceState({}, '', '/dashboard?scope=all&q=host&hours=168&page=2');
+    const base = { task: 'up', sample: 'fresh', sampleAt: now, alertCount: null, alertSeverity: null, alertId: null } as const;
+    const monitored = (type: OverviewItem['resource']['type'], id: number, monitoring: OverviewItem['monitoring']) =>
+      item({ resource: { type, id }, label: `host ${type} ${id}`, monitoring,
+        status: 'inactive', observedAt: null, freshness: 'missing',
+        attributes: { templateBound: false }, unresolvedAlerts: 99, alertIds: ['99'] });
+    const snapshot = [
+      monitored('instance', 1, { ...base, alertCount: 1, alertSeverity: 'warning', alertId: 26 }),
+      monitored('server', 1, base),
+      monitored('network_device', 1, { ...base, alertCount: 0, alertsPartial: true }),
+      monitored('instance', 2, { ...base, task: 'unbound', sample: 'empty', sampleAt: null, alertCount: 0 }),
+      monitored('instance', 3, { ...base, task: 'down', sample: 'stale', alertCount: 0 }),
+    ];
+    authFetch.mockResolvedValue({ ok: true, json: async () => ({
+      collectedAt: new Date(now).toISOString(), monitoringCutover: true, items: snapshot,
+    }) });
+    const dashboard = document.createElement('dashboard-page');
+    document.body.append(dashboard);
+    const root = dashboard.shadowRoot!;
+    const details = () => root.querySelector('#resource-details')?.textContent;
+    await vi.waitFor(() => expect(details()).toContain(`${t('operationsOverview.details')} · 5`));
+    expect(root.querySelector('.risk-panel')?.textContent).toContain(`${t('operationsOverview.riskQueue')} · 2`);
+    expect(root.querySelector('.health-footer')?.textContent?.replace(/\s+/g, ' ')).toContain('3/5');
+    expect([...root.querySelectorAll('[role="button"]')].map(node => node.getAttribute('aria-label'))).toEqual(expect.arrayContaining([
+      `${t('operationsOverview.alertingResources')} 1`,
+      `${t('operationsOverview.activeAlerts')} 1`,
+    ]));
+    const alertCells = [...root.querySelectorAll('#resource-details tbody tr td:nth-child(3)')].map(cell => cell.textContent?.trim());
+    expect(alertCells).toEqual(['1', '0', '0', '0', '—']);
+    expect(root.querySelector('#resource-details tbody [title="' + t('operationsOverview.activeAlertsUnavailable') + '"]')?.textContent).toBe('—');
+    const status = monitoringPresentation({ id: 1, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: now, alert: 'firing' });
+    const unboundStatus = monitoringPresentation({ id: 2, source: 'none' });
+    const warning = [...root.querySelectorAll<HTMLButtonElement>('.health-count-btn')].find(button => button.textContent?.trim() === `${status.label} 1`)!;
+    const unbound = [...root.querySelectorAll<HTMLButtonElement>('.health-count-btn')].find(button => button.textContent?.trim() === `${unboundStatus.label} 1`)!;
+    expect(warning).toBeTruthy();
+    expect(unbound).toBeTruthy();
+    expect(root.querySelector('#overview-panel > .notice')).toBeNull();
+    expect(details()).toContain(t('operationsOverview.monitoringState'));
+    expect(details()).not.toContain(t('operationsOverview.collected'));
+    expect(root.querySelector('#resource-details tbody app-badge')?.textContent?.trim().startsWith(status.label)).toBe(true);
+    expect([...root.querySelectorAll('.health-count-btn')].filter(button => button.textContent?.trim() === '采集正常 1')).toHaveLength(2);
+    expect(root.querySelector('#resource-details app-badge[title*="任务异常"]')?.textContent).toContain('待检查');
+    expect(root.querySelector('.health-footer')?.textContent).toContain(t('operationsOverview.monitoringIssues'));
+    expect(root.querySelector('.risk-row[data-resource="instance:1"] .risk-next')?.getAttribute('href')).toContain('hertzbeat=alert%3A26');
+    warning.click();
+    await vi.waitFor(() => expect(details()).toContain(`${t('operationsOverview.details')} · 1`));
+    expect(warning.getAttribute('aria-pressed')).toBe('true');
+    expect(new URL(location.href).searchParams.get('detailType')).toBe('instance');
+    expect(new URL(location.href).searchParams.has('page')).toBe(false);
+    warning.click();
+    await vi.waitFor(() => expect(details()).toContain(`${t('operationsOverview.details')} · 5`));
+    const url = new URL(location.href);
+    expect(warning.getAttribute('aria-pressed')).toBe('false');
+    expect(url.searchParams.has('state')).toBe(false);
+    expect(url.searchParams.has('detailType')).toBe(false);
+    expect(url.searchParams.get('q')).toBe('host');
+  });
+
   it('ranks one known database engine at a time and shows one empty result for stale observations', async () => {
     history.replaceState({}, '', '/dashboard?scope=instance');
     const database = (id: number, dbType: string, observations: OverviewItem['observations']) => item({
@@ -328,8 +400,11 @@ describe('overview evidence hierarchy', () => {
     risk.querySelector('.relation-select').click(); await dashboard.updateComplete;
     expect(root.querySelector('#risk-relations').textContent).toContain('#9');
     const table = root.querySelector('app-data-table'); await table.updateComplete;
-    expect(table.querySelector('.more-actions a').href).toContain('/server-detail?');
-    expect(table.querySelector('.more-actions a:last-child').href).toContain('/workbench?entry=');
+    const trigger = table.querySelector('button[popovertarget]');
+    const menu = root.getElementById(trigger.getAttribute('popovertarget'));
+    expect(menu.getAttribute('popover')).toBe('auto');
+    expect(menu.querySelector('a').href).toContain('/server-detail?');
+    expect(menu.querySelector('a:last-child').href).toContain('/workbench?entry=');
   });
   it('clears resource content on a revoked overview response', async () => {
     const dashboard = document.createElement('dashboard-page') as any;

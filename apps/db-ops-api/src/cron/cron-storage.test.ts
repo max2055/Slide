@@ -266,4 +266,19 @@ describe('MAX-414/415/418/420 storage failures', () => {
     expect(lostSchedule).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])('keeps stored schedules but admits only active monitoring handlers (cutover=%s)', async cutover => {
+    const configs = ['capacity.collect', 'alert.evaluate', 'fault.diagnose-unhealthy', 'notification.dispatch', 'database.logs.collect', 'report.schedule'].map((handler_key, index) => ({
+      id: index + 1, handler_key, target_instance_id: null, resource_scope: { instanceIds: [] },
+    }));
+    const service = { getEnabledJobs: vi.fn(async () => configs) };
+    const manager = new CronManager(service as any, {} as any, undefined, undefined, undefined, cutover);
+    const schedule = vi.spyOn(manager as any, 'scheduleJob').mockImplementation(() => {});
+    (manager as any).running = true;
+    try {
+      await manager.reload();
+      expect(schedule.mock.calls.flat()).toEqual(cutover ? configs.slice(4) : configs);
+      expect(configs).toHaveLength(6);
+    } finally { await manager.stop(); }
+  });
+
 });

@@ -38,9 +38,14 @@ test('MAX243 real 503 → durable event → no-model System draft → three veri
   const runtime = await (await api('/api/platform/observations')).json();
   expect(runtime.system).toMatchObject({ collection: { configured: true, effective: true }, automatic: { configured: false, effective: false }, actual: { admissions: 0, lastRunAt: null } });
   expect(env.counts().providerCalls).toBe(0);
-  await page.goto(`${env.url}/events?view=system`);
-  await expect(page.getByRole('heading',{name:'平台异常'})).toBeVisible();
-  await page.getByRole('button',{name:'打开只读调查',exact:true}).focus(); await page.keyboard.press('Enter');
+  await page.goto(`${env.url}/health?view=health&section=internal-events`);
+  await expect(page.getByRole('heading',{name:'内部异常记录'})).toBeVisible();
+  const row = page.getByRole('button', { name: '详情 · api: HTTP_503', exact: true });
+  await row.focus(); await page.keyboard.press('Enter');
+  const details = page.locator('system-events-page app-dialog');
+  const detailDialog = details.getByRole('dialog', { name: '异常详情' });
+  await expect(detailDialog).toBeVisible();
+  await details.getByRole('button', { name: '创建调查草稿', exact: true }).click();
   await expect(page.locator('system-investigation-facts')).toContainText('HTTP_503');
   await expect(page.locator('.inv-title-row')).toContainText('未开始');
   await expect.poll(() => page.evaluate(() => (document.querySelector('investigations-page') as any)?.controller?.online)).toBe(true);

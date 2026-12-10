@@ -95,6 +95,12 @@ vi.mock('./db-connection.js', () => ({
   needsEncryptionMigration: mocks.needsEncryptionMigration,
 }));
 
+vi.mock('./monitoring/hertzbeat/managed-bindings.js', async importOriginal => ({
+  ...await importOriginal<typeof import('./monitoring/hertzbeat/managed-bindings.js')>(),
+  isManagedMysqlEndpoint: vi.fn(async () => false),
+}));
+
+import { isManagedMysqlEndpoint } from './monitoring/hertzbeat/managed-bindings.js';
 import { instanceDatabaseService } from './instance-database-service.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
 
@@ -109,6 +115,13 @@ const validConfig = {
 describe('instance database connection test credential errors', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('does not open a shared MySQL driver for a reserved monitoring endpoint', async () => {
+    vi.mocked(isManagedMysqlEndpoint).mockResolvedValueOnce(true);
+    const result = await instanceDatabaseService.testConnection(validConfig);
+    expect(result).toEqual({ success: false, message: '该实例的试采由监控服务执行。' });
+    expect(mocks.createPool).not.toHaveBeenCalled();
   });
 
   it.each(['', '   ', null, undefined])('asks for a username before attempting a connection when username is %j', async (username) => {

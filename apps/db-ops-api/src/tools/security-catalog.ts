@@ -58,6 +58,8 @@ const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = 
   slide_oracle_ash_report: definition('actor', 'read', 'instance', ['instance:view'], 'never', 'registered-database', 'use'),
   slide_oracle_awr_report: definition('actor', 'read', 'instance', ['instance:view'], 'never', 'registered-database', 'use'),
   slide_oracle_tablespace_detail: definition('actor', 'read', 'instance', ['instance:view'], 'never', 'registered-database', 'use'),
+  read_mysql_activity: definition('actor', 'read', 'instance', ['instance:query'], 'never', 'registered-database', 'use'),
+  read_postgres_activity: definition('actor', 'read', 'instance', ['instance:query'], 'never', 'registered-database', 'use'),
   get_instance_summary: definition('actor', 'read', 'instance', ['instance:view'], 'never', 'none', 'none'),
   list_active_alerts: definition('actor', 'read', 'instance', ['alert:view'], 'never', 'none', 'none'),
   query_metrics: Object.freeze({ ...definition('actor', 'read', 'instance', ['metric:view'], 'never', 'none', 'none'),

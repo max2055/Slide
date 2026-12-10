@@ -81,7 +81,10 @@ interface AlertRule {
 interface NotificationDeadLetter {
   id: string;
   type: string;
-  payload: { alertId?: number; channelId?: number };
+  payload: { alertId?: number; reportId?: number; channelId?: number };
+  restricted?: boolean;
+  replayable?: boolean;
+  restriction_reason?: string;
   attempts: number;
   lastError: string | null;
   createdAt: string;
@@ -89,7 +92,13 @@ interface NotificationDeadLetter {
 
 @customElement("alerts-page")
 export class AlertsPage extends LitElement {
-  @property() mode: "active" | "rules" | "notifications" = "active";
+  @property() mode: "active" | "rules" | "notifications" | "detail" = "active";
+  @property({ attribute: false }) monitoringCutover = false;
+  @property({ attribute: false }) canReplayNotification = false;
+  @property({ attribute: false }) recordId = 0;
+  @property({ attribute: false }) eventCenterList?: 'active' | 'recovered';
+  @property({ attribute: false }) listHref = '/events?view=active';
+  @state() private recordError = '';
   static styles = [sharedFieldStyles, sharedBtnStyles, css`
     :host {
       display: block;
@@ -589,6 +598,7 @@ export class AlertsPage extends LitElement {
   @state() private baselineFilterMetric = '';
 
   override firstUpdated() {
+    if (this.mode === 'detail') return;
     // Check URL params for auto-filtering from server-detail navigation or direct alert link
     const params = new URLSearchParams(window.location.search);
     const tabParam = params.get("tab");
@@ -615,6 +625,17 @@ export class AlertsPage extends LitElement {
   }
 
   private async _openAlertById(alertId: number) {
+    if (!alertId) return;
+    const session = apiClient.getSessionContext();
+    const mode = this.mode;
+    const current = () => this.isConnected && session === apiClient.getSessionContext()
+      && mode === this.mode && (mode !== 'detail' || this.recordId === alertId);
+    const failed = (message: string) => {
+      if (!current()) return;
+      if (this.mode === 'detail') this.recordError = message;
+      else showToast(message, 'error');
+    };
+    this.recordError = '';
     const existing = this.alerts.find((a) => a.id === alertId);
     if (existing) {
       this._openAlertDetail(existing);
@@ -623,19 +644,20 @@ export class AlertsPage extends LitElement {
     try {
       const res = await authFetch(`/api/alerts?alert_id=${encodeURIComponent(String(alertId))}&limit=1`);
       if (!res.ok) {
-        showToast(res.status === 403 ? `无权查看告警 #${alertId}` : `定位告警 #${alertId} 失败（HTTP ${res.status}）`, 'error');
+        failed(res.status === 403 ? `无权查看告警 #${alertId}` : `定位告警 #${alertId} 失败（HTTP ${res.status}）`);
         return;
       }
       const data = await res.json();
       const items: Alert[] = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
       const matched = items.find((a) => Number(a.id) === alertId);
+      if (!current()) return;
       if (matched) {
         this._openAlertDetail(matched);
       } else {
-        showToast(`未找到告警 #${alertId}，或当前无权查看`, 'error');
+        failed(`未找到告警 #${alertId}，或当前无权查看`);
       }
     } catch {
-      showToast(`定位告警 #${alertId} 失败，请稍后重试`, 'error');
+      failed(`定位告警 #${alertId} 失败，请稍后重试`);
     }
   }
 
@@ -668,7 +690,20 @@ export class AlertsPage extends LitElement {
   }
 
   protected override willUpdate(changed: Map<PropertyKey, unknown>) {
-    if (changed.has("mode")) this._applyMode();
+    if (this.mode === 'detail') {
+      if (changed.has('recordId') || changed.has('mode')) {
+        this.detailAlert = null;
+        void this._openAlertById(this.recordId);
+      }
+      return;
+    }
+    if (changed.has("mode") || changed.has('eventCenterList')) {
+      if (this.eventCenterList) {
+        this.activeListTab = this.eventCenterList;
+        this.page = 0;
+      }
+      this._applyMode();
+    }
   }
 
   private _applyMode() {
@@ -715,6 +750,12 @@ export class AlertsPage extends LitElement {
 
   private _renderCurrentTab() {
     const tabContent = (() => {
+    if (this.mode === 'detail') return html`
+      <a class="btn" href=${this.listHref}>返回告警列表</a>
+      ${this.recordError ? html`<p role="alert">${this.recordError}</p>
+        <button class="btn btn-refresh" @click=${() => void this._openAlertById(this.recordId)}>重试</button>`
+        : !this.detailAlert ? html`<p role="status">正在读取告警…</p>` : nothing}
+    `;
     switch (this.activeAlertTab) {
       case 'alerts':
         return this._renderAlertsTab();
@@ -731,7 +772,7 @@ export class AlertsPage extends LitElement {
       case 'baselines':
         return this._renderBaselines();
       case 'notifications':
-        return html`<div class="notifications-stack"><notification-deliveries></notification-deliveries>${this._renderNotificationRecovery()}</div>`;
+        return html`<div class="notifications-stack"><notification-deliveries .archived=${this.monitoringCutover}></notification-deliveries>${this._renderNotificationRecovery()}</div>`;
       default:
         return this._renderAlertsTab();
     }
@@ -748,7 +789,7 @@ export class AlertsPage extends LitElement {
         .diagnosisResult=${this.diagnosisResult} .diagnosisError=${this.diagnosisError}
         .analysisHistory=${this.analysisHistory} .analysisHistoryLoading=${this.analysisHistoryLoading}
         @close=${this._closeAlertDetail} @alert-rca=${(e: CustomEvent) => {
-          const a = this.alerts.find(x => x.id === e.detail.id);
+          const a = this.detailAlert?.id === e.detail.id ? this.detailAlert : this.alerts.find(x => x.id === e.detail.id);
           if (a) this._startRCA(a);
         }} @alert-navigate-chat=${(e: CustomEvent) => this._navigateToChat(e.detail.sessionKey)}>
       </alert-detail-modal>
@@ -790,7 +831,7 @@ export class AlertsPage extends LitElement {
       const offset = this.page * this.pageSize;
       const statusFilter = this.activeListTab === 'active'
         ? 'unread,read,acknowledged'
-        : 'resolved,closed';
+        : this.eventCenterList ? 'resolved' : 'resolved,closed';
       const res = await authFetch(`/api/alerts?limit=${this.pageSize}&offset=${offset}&status=${statusFilter}${this.filterSeverity ? `&level=${encodeURIComponent(this.filterSeverity)}` : ''}`);
       if (!res.ok) throw new Error(res.status === 403 ? '无权查看告警' : `加载告警失败（HTTP ${res.status}）`);
       const data = await res.json();
@@ -904,7 +945,7 @@ export class AlertsPage extends LitElement {
   private _renderAlertsTab() {
     return html`
       <alert-list .alerts=${this.filteredAlerts} .loading=${this.loading} .error=${this.error}
-        .activeListTab=${this.activeListTab} .filterSeverity=${this.filterSeverity}
+        .activeListTab=${this.activeListTab} .singleList=${Boolean(this.eventCenterList)} .filterSeverity=${this.filterSeverity}
         .filterTargetType=${this.filterTargetType} .filterServerId=${this.filterServerId} .servers=${this.servers}
         .searchText=${this.searchText} .stats=${this.stats} .levelCounts=${this._levelCounts}
         .statsActiveTotal=${this._statsActiveTotal} .statsResolved=${this._statsResolved}
@@ -1007,6 +1048,12 @@ export class AlertsPage extends LitElement {
 
   private readonly notificationSessionExpired = () => {
     this.resetNotificationDeadLetterRead('登录已失效（HTTP 401），请重新登录后重试。');
+    if (this.mode === 'detail') {
+      this.detailAlert = null;
+      this.analysisHistory = [];
+      this._stopDiagnosisPolling();
+      this.recordError = '登录已失效，请重新登录后查看告警。';
+    }
   };
 
   private readonly notificationSessionStorageChanged = (event: StorageEvent) => {
@@ -1022,7 +1069,7 @@ export class AlertsPage extends LitElement {
   private async _replayNotificationDeadLetter() {
     const job = this.replayingNotification;
     const reason = this.notificationReplayReason.trim();
-    if (!job || !reason) return;
+    if (!job || !reason || !this.canReplayNotification || this.isClosedAlertDelivery(job)) return;
     this.notificationReplaySaving = true;
     try {
       const response = await authFetch(`/api/notification/jobs/${encodeURIComponent(job.id)}/replay`, {
@@ -1045,6 +1092,11 @@ export class AlertsPage extends LitElement {
     }
   }
 
+  private isClosedAlertDelivery(job: NotificationDeadLetter) {
+    return job.type === 'notification.deliver'
+      && (this.monitoringCutover || job.restriction_reason === 'SLIDE_MONITORING_CUTOVER');
+  }
+
   private _renderNotificationRecovery() {
     return html`
       <app-card variant="default">
@@ -1061,11 +1113,13 @@ export class AlertsPage extends LitElement {
         : this.notificationDeadLetters.length ? html`
           <div class="table-wrap">
             <table class="table dead-letter-table">
-              <thead><tr><th class="col-dl-id">任务</th><th class="col-dl-ref">告警 / 渠道</th><th class="col-dl-attempts">尝试</th><th class="col-dl-error">失败原因</th><th class="col-dl-time">创建时间</th><th class="col-dl-action">操作</th></tr></thead>
+              <thead><tr><th class="col-dl-id">任务</th><th class="col-dl-ref">对象 / 渠道</th><th class="col-dl-attempts">尝试</th><th class="col-dl-error">失败原因</th><th class="col-dl-time">创建时间</th><th class="col-dl-action">操作</th></tr></thead>
               <tbody>${this.notificationDeadLetters.map((job) => {
-                const isRestricted = Boolean((job as any).restricted) || (job as any).replayable === false;
-                const reasonCode = (job as any).restriction_reason as string | undefined;
-                const restrictedLabel = reasonCode === 'DELIVERY_SOURCE_MISSING'
+                const closedAlert = this.isClosedAlertDelivery(job);
+                const isRestricted = job.restricted === true || job.replayable === false;
+                const reasonCode = job.restriction_reason;
+                const restrictedLabel = closedAlert && !job.restricted ? '历史告警投递'
+                  : reasonCode === 'DELIVERY_SOURCE_MISSING'
                   ? '受限 · 业务引用缺失'
                   : reasonCode === 'DELIVERY_PAYLOAD_INVALID'
                     ? '受限 · 投递负载无效'
@@ -1073,13 +1127,15 @@ export class AlertsPage extends LitElement {
                 return html`
                 <tr>
                   <td><code>${job.id}</code></td>
-                  <td>${job.payload.alertId ?? '—'} / ${job.payload.channelId ?? '—'}</td>
+                  <td>${job.payload.reportId ? `报表 #${job.payload.reportId}` : job.payload.alertId ? `告警 #${job.payload.alertId}` : '—'} / ${job.payload.channelId ?? '—'}</td>
                   <td class="col-dl-attempts">${job.attempts}</td>
                   <td>${isRestricted ? html`<app-badge variant="warn">${restrictedLabel}</app-badge> ${job.lastError || ''}` : (job.lastError || '—')}</td>
                   <td class="col-dl-time">${new Date(job.createdAt).toLocaleString('zh-CN')}</td>
-                  <td class="col-dl-action">${isRestricted
-                    ? html`<span style="font-size:var(--text-xs);color:var(--muted);">受限不可重放</span>`
-                    : html`<button class="btn-primary" @click=${() => { this.replayingNotification = job; this.notificationReplayReason = ''; }}>重放</button>`}</td>
+                  <td class="col-dl-action">${closedAlert ? '已停止重放'
+                    : isRestricted ? '受限不可重放'
+                    : this.canReplayNotification
+                      ? html`<button class="btn-primary" @click=${() => { this.replayingNotification = job; this.notificationReplayReason = ''; }}>重放</button>`
+                      : '—'}</td>
                 </tr>
               `; })}</tbody>
             </table>
@@ -1168,6 +1224,7 @@ export class AlertsPage extends LitElement {
     this.detailAlert = null;
     this.analysisHistory = [];
     this.requestUpdate();
+    if (this.mode === 'detail') this.dispatchEvent(new CustomEvent('alert-record-close'));
   }
 
   private async _loadAnalysisHistory(alertId: number) {

@@ -24,6 +24,7 @@ import { actorContextService } from '../auth/actor-context.js';
 import { assertCronMysqlTarget, cronAuthorityService, CRON_MAINTENANCE_HANDLERS } from './cron-authority.js';
 import { hasUnrestrictedInstanceAccess } from '../auth/require-instance-access.js';
 import { hasPermission } from '../auth/require-permission.js';
+import { isSlideMonitoringCronHandler } from '../monitoring/hertzbeat/cutover.js';
 
 export interface WorkflowEnqueuer { enqueue(input: { id: string; type: string; schemaVersion: number; payload: Record<string, unknown>; idempotencyKey: string; maxAttempts?: number; availableAt?: Date }): Promise<void>; }
 
@@ -70,6 +71,7 @@ export class CronManager {
     private readonly workflow?: WorkflowEnqueuer,
     private readonly typedHandler?: (type: string, payload: Record<string, unknown>, runId: string, context?: JobExecutionContext) => Promise<CronCompletion | undefined>,
     private readonly assertOwned: () => Promise<void> = async () => {},
+    private readonly monitoringCutover = false,
   ) {
     this.jobService = jobService;
     this.cronExecutor = cronExecutor;
@@ -104,11 +106,12 @@ export class CronManager {
       if (!this.running) return;
 
       for (const config of enabledJobs) {
+        if (this.monitoringCutover && isSlideMonitoringCronHandler(config.handler_key)) continue;
         try { await this.assertTargets(config); } catch { continue; }
         this.scheduleJob(config);
       }
 
-      console.log(`CronManager: ${enabledJobs.length} 个任务已调度`);
+      console.log(`CronManager: ${this.jobs.size} 个任务已调度`);
     } catch (error) {
       this.stopAllJobs();
       console.error('CronManager 重载失败:', error instanceof Error ? error.message : 'unknown');

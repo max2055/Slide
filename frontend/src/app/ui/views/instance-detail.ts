@@ -2,13 +2,19 @@ import { closeDetailCollection, detailResourceId, detailTabKeydown, openDetailCo
 import { hasListPermission } from '../components/resource-list-access.js';
 import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
+import type { ResourceInvestigationLinks } from '../components/resource-investigation-links.js';
 import "../components/resource-metric-browser.js";
+import type { HertzbeatViewer } from '../components/hertzbeat-viewer.js';
+import { activeMetricDetailTab, metricDetailTabs, metricViewerMode, nativeMetricLink, openViewerHistory, type ViewerSelection } from '../components/hertzbeat-detail-navigation.js';
+import '../components/hertzbeat-viewer.js';
 import "../components/resource-collection-section.js";
-import { returnToDashboard, freshness, stateReason, type Overview, type OverviewItem } from './dashboard-model.js';
+import { returnToDashboard, type Overview, type OverviewItem } from './dashboard-model.js';
+import { monitoringPresentation, readMonitoringSummaries, type MonitoringSummary } from '../components/resource-monitoring-status.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
-import { detailStatusBadge, formatObservedAt, resourceDetailHeaderStyles } from '../components/resource-detail-header-styles.js';
+import { resourceDetailHeaderStyles } from '../components/resource-detail-header-styles.js';
 import { LitElement, html, css, nothing } from "lit";
-import { customElement, state } from "lit/decorators.js";
+import { customElement, property, state } from "lit/decorators.js";
+import { repeat } from 'lit/directives/repeat.js';
 import { icons } from "../../../icons.js";
 import "../components/metric-chart.js";
 import "../components/app-badge.js";
@@ -19,30 +25,44 @@ import "../components/instance-diagnosis-modal.js";
 import "./ai-analysis-result.js";
 import "./schema-management.ts";
 import "./index-management.ts";
-import "./sql-audit-tab.js";
 import "./database-log-tab.js";
 import "./query-analysis-tab.js";
 import "./health-score-tab.js";
 import { authFetch } from "../../../api/index.js";
 
-import { currentHealthStatus, evidenceTime, evidenceTimeState } from './health-score-state.js';
+import { evidenceTime, evidenceTimeState } from './health-score-state.js';
 
 interface InstanceDetail { hasCredential?: boolean; db_version?: string | null; id: number; name: string; db_type: string; host: string; port: number; database_name: string; username: string; environment: string; description: string; health_status: "healthy"|"warning"|"critical"|"unknown"|"error"; health_score: number; status: string; lifecycle_state?: 'available' | 'deleting' | 'deleted'; removed_at?: string | null; created_at: string; updated_at: string; }
-interface SlowQuery { id: string; sql_text: string; avg_time_ms: number; max_time_ms: number | null; execution_count: number; first_seen: string | null; last_seen: string | null; }
-interface Session { id: number; user: string; host: string; database: string; command: string; time_seconds: number; state: string; query: string | null; }
-type ReadStatus = 'idle' | 'loading' | 'success' | 'error' | 'forbidden' | 'unavailable' | 'source-unavailable' | 'source-forbidden';
-interface QueryRead { status: ReadStatus; instanceId: number | null; readAt?: number; source?: string; }
-interface CapacityInfo { observed_at?: string; source?: string; scope?: string; total_size_gb?: number; details_unavailable?: boolean; databases?: Array<{ name: string; size_gb: number; table_count?: number }>; tablespaces?: Array<{ name: string; size_gb: number; max_size_gb?: number; usage_percent?: number }>; top_tables: Array<{ name: string; size_gb: number; row_count?: number }>; }
+interface SlowQuery { total_time_ms?: number; id: string; sql_text: string; avg_time_ms: number; max_time_ms: number | null; execution_count: number; first_seen: string | null; last_seen: string | null; }
+interface Session { wait_kind?: string; id: number; user: string; host: string; database: string; command: string; time_seconds: number; state: string; query: string | null; }
+type ReadStatus = 'idle' | 'loading' | 'success' | 'error' | 'forbidden' | 'unavailable' | 'connection-unavailable' | 'source-unavailable' | 'source-forbidden' | 'source-stale' | 'source-not-bound' | 'source-not-collected';
+interface QueryRead { status: ReadStatus; instanceId: number | null; readAt?: number; observedAt?: number; source?: string; }
+interface CapacityInfo { observed_at?: string; source?: string; scope?: string; total_size_gb?: number; details_unavailable?: boolean; databases?: Array<{ name: string; size_gb: number; table_count?: number }>; tablespaces?: Array<{ name: string; size_gb: number; max_size_gb?: number; usage_percent?: number }>; top_tables: Array<{ name: string; db_name?: string; type?: string; size_gb: number; row_count?: number }>; }
+
+type LogAvailability = {
+  hasHistory: boolean;
+  source: 'mysql_error' | 'pg_log' | null;
+  sourceStatus: 'available' | 'not-configured' | 'connection-unavailable' | 'source-forbidden' | 'source-unavailable' | 'unknown';
+};
+
+const logSourceMessages: Record<LogAvailability['sourceStatus'], string> = {
+  available: '',
+  'not-configured': '此实例未配置日志或异常信号采集来源。',
+  'connection-unavailable': 'Slide 诊断连接未建立。',
+  'source-forbidden': '数据库账号无权读取配置的采集来源。',
+  'source-unavailable': '数据库未提供配置的采集来源。',
+  unknown: '无法确认采集来源。',
+};
 
 const instanceDetailTabs = ["metrics", "performance", "storage", "logs", "diagnosis"] as const;
+const instanceDetailTabLabels: Record<string, string> = { performance: 'SQL 与会话', storage: '结构与容量明细', logs: '日志', diagnosis: '诊断与评分' };
 const performanceSections = [
-  { key: "topsql", label: "慢查询" },
+  { key: "topsql", label: "慢 SQL" },
   { key: "qan", label: "查询分析" },
   { key: "sessions", label: "会话" },
-  { key: "sqlaudit", label: "SQL 审核" },
 ] as const;
 const storageSections = [
-  { key: "capacity", label: "容量" },
+  { key: "capacity", label: "容量明细" },
   { key: "schema", label: "表结构" },
   { key: "indexes", label: "索引" },
 ] as const;
@@ -53,6 +73,8 @@ const diagnosisSections = [
 
 @customElement("instance-detail-page")
 export class InstanceDetailPage extends LitElement {
+  @property({ type: Boolean }) slideMonitoring = true;
+
   static override styles = [sharedBtnStyles, resourceDetailHeaderStyles, css`
     :host { display: block; animation: fade-in 0.3s ease-out; }
     @keyframes fade-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
@@ -149,7 +171,15 @@ export class InstanceDetailPage extends LitElement {
   @state() private instanceId: number | null = null;
   @state() private instance: InstanceDetail | null = null;
   @state() private activeTab = 'metrics';
-  @state() private performanceSection: 'topsql' | 'qan' | 'sessions' | 'sqlaudit' = 'topsql';
+  @state() private hertzbeatBound = false;
+  @state() private managedMonitoringSnapshots = false;
+  private get monitoringSnapshots() { return !this.slideMonitoring || this.managedMonitoringSnapshots; }
+  @state() private legacyMetricLink = false;
+  @state() private performanceSection: 'topsql' | 'qan' | 'sessions' = 'topsql';
+  @state() private logAvailability?: LogAvailability;
+  @state() private logAvailabilityError: '' | 'forbidden' | 'read-failed' = '';
+  @state() private savedCapacityOpen = false;
+  private logAvailabilityRequest = 0;
   @state() private storageSection: 'capacity' | 'schema' | 'indexes' = 'capacity';
   @state() private diagnosisSection: 'health' | 'diagnosis' = 'health';
   @state() private loading = true;
@@ -168,6 +198,8 @@ export class InstanceDetailPage extends LitElement {
   @state() private overviewError = '';
   @state() private overviewLoading = false;
   private overviewRequest = 0;
+  private monitoringRequest = 0;
+  @state() private monitoring: MonitoringSummary | null | undefined = undefined;
   private contextVersion = 0;
   private onNavigate = (event: Event) => {
     const detail = (event as CustomEvent).detail;
@@ -185,19 +217,30 @@ export class InstanceDetailPage extends LitElement {
     });
   };
   private onPermissionsChanged = () => {
-    ++this.contextVersion; ++this.overviewRequest;
-    this.instance = null; this.overview = null; this.overviewLoading = false;
+    ++this.contextVersion; ++this.overviewRequest; ++this.monitoringRequest;
+    this.instance = null; this.overview = null; this.overviewLoading = false; this.monitoring = null;
     this._resetQueryReads(); this._resetEvidence(); this.loading = false;
     this.error = '权限或登录状态已变更，请重新打开资源。'; this.stopAutoRefresh();
   };
   private _resetEvidence() {
-    ++this.capacityRequest; ++this.diagnosisHistoryRequest;
+    ++this.capacityRequest; ++this.diagnosisHistoryRequest; ++this.logAvailabilityRequest;
+    this.logAvailability = undefined; this.logAvailabilityError = ''; this.savedCapacityOpen = false;
     this.capacityLoading = false; this.capacityError = ''; this.capacityHistoryError = '';
     this.diagnosisHistoryLoading = false; this.diagnosisHistoryError = '';
     this.capacity = null; this.capHistory = { time: [], size: [] };
     this._stopDiagnosisPolling(); this.diagnosisHistory = []; this.diagnosisResult = null;
     this.diagnosisStatus = 'idle'; this.diagnosisError = null;
     this.activeDiagnosisRecord = null; this.diagnosisExecutionTrace = null; this.showDiagnosisModal = false;
+  }
+  private async loadMonitoring(id: number, version: number, refreshAccess = true) {
+    const request = ++this.monitoringRequest;
+    ++this.overviewRequest;
+    this.monitoring = undefined;
+    this.overview = null; this.overviewError = ''; this.overviewLoading = false;
+    const summary = await readMonitoringSummaries('instance', [id], refreshAccess).catch(() => null);
+    if (request !== this.monitoringRequest || version !== this.contextVersion || id !== this.instanceId) return;
+    this.monitoring = summary?.get(id) ?? null;
+    if (this.slideMonitoring && this.monitoring?.source === 'slide') await this.loadOverview(refreshAccess);
   }
   private async loadOverview(refreshAccess = true) {
     const request = ++this.overviewRequest, id = this.instanceId;
@@ -265,7 +308,7 @@ export class InstanceDetailPage extends LitElement {
   }
   override disconnectedCallback() {
     clearInterval(this.ageTimer);
-    ++this.contextVersion; ++this.overviewRequest;
+    ++this.contextVersion; ++this.overviewRequest; ++this.monitoringRequest; ++this.logAvailabilityRequest;
     window.removeEventListener('slide-navigate', this.onNavigate);
     window.removeEventListener('popstate', this.onPopState);
     window.removeEventListener('slide-permissions-loaded', this.onPermissionsChanged);
@@ -274,6 +317,7 @@ export class InstanceDetailPage extends LitElement {
   }
 
   private syncTabFromUrl(id: number) {
+    this.legacyMetricLink = nativeMetricLink('instance', id);
     const params = new URLSearchParams(location.search);
     const explicit = params.get('detailTab');
     const explicitSection = params.get('detailSection');
@@ -287,7 +331,12 @@ export class InstanceDetailPage extends LitElement {
       this.storageSection = explicit;
       return;
     }
-    if (explicit === 'topsql' || explicit === 'qan' || explicit === 'sessions' || explicit === 'sqlaudit') {
+    if (explicit === 'sqlaudit' || ((explicit === 'diagnosis' || explicit === 'performance') && explicitSection === 'sqlaudit')) {
+      history.replaceState(history.state, '', this._sqlConsoleHref(true, true));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      return;
+    }
+    if (explicit === 'topsql' || explicit === 'qan' || explicit === 'sessions') {
       this.activeTab = 'performance';
       this.performanceSection = explicit;
       return;
@@ -297,20 +346,32 @@ export class InstanceDetailPage extends LitElement {
       this.diagnosisSection = 'health';
       return;
     }
-    this.activeTab = readDetailTab('instance', id, [...instanceDetailTabs]);
+    this.activeTab = readDetailTab('instance', id, [...instanceDetailTabs, 'live', 'history']);
     if (this.activeTab === 'storage' && explicitSection && ['capacity', 'schema', 'indexes'].includes(explicitSection)) {
       this.storageSection = explicitSection as 'capacity' | 'schema' | 'indexes';
-    } else if (this.activeTab === 'performance' && explicitSection && ['topsql', 'qan', 'sessions', 'sqlaudit'].includes(explicitSection)) {
-      this.performanceSection = explicitSection as 'topsql' | 'qan' | 'sessions' | 'sqlaudit';
+    } else if (this.activeTab === 'performance' && explicitSection && ['topsql', 'qan', 'sessions'].includes(explicitSection)) {
+      this.performanceSection = explicitSection as 'topsql' | 'qan' | 'sessions';
     } else if (this.activeTab === 'diagnosis' && explicitSection && ['health', 'diagnosis'].includes(explicitSection)) {
       this.diagnosisSection = explicitSection as 'health' | 'diagnosis';
     }
   }
 
-  private writeSectionUrl(section: string) {
+  private _sqlConsoleHref(audit = false, fromLegacy = false) {
+    const from = new URL(location.href);
+    if (fromLegacy) {
+      from.searchParams.set('detailTab', 'performance');
+      from.searchParams.set('detailSection', 'topsql');
+    }
+    const params = new URLSearchParams({ instanceId: String(this.instanceId), returnTo: from.pathname + from.search });
+    if (audit) params.set('view', 'audit');
+    return `${from.pathname.replace(/\/instance-detail\/?$/, '/sql-console')}?${params}`;
+  }
+
+  private writeSectionUrl(section?: string) {
     const u = new URL(location.href);
     u.searchParams.set('detailTab', this.activeTab);
-    u.searchParams.set('detailSection', section);
+    if (section) u.searchParams.set('detailSection', section);
+    else u.searchParams.delete('detailSection');
     history.replaceState(history.state, '', u);
   }
 
@@ -319,7 +380,7 @@ export class InstanceDetailPage extends LitElement {
     if (id === null) return;
     this.instanceId = id;
     this.syncTabFromUrl(id);
-    void this.loadData();
+    if (detailResourceId('instance') !== null) void this.loadData();
   }
   private startAutoRefresh() {
     this.stopAutoRefresh();
@@ -332,12 +393,12 @@ export class InstanceDetailPage extends LitElement {
   private async loadData() {
     if (!this.instanceId) return;
     const version = ++this.contextVersion;
-    this.instance = null; this._resetEvidence(); this.isRefreshing = false;
+    this.instance = null; this.hertzbeatBound = false; this._resetEvidence(); this.isRefreshing = false;
+    this.monitoring = undefined; this.overview = null; ++this.overviewRequest; ++this.monitoringRequest;
     this.loading = true; this.error = null;
     this.lastUpdated = null; this.detailReadError = '';
     this._resetQueryReads();
     const instanceId = this.instanceId;
-    void this.loadOverview();
     try {
       const res = await authFetch(`/api/database/instances/${this.instanceId}`);
       if (instanceId !== this.instanceId || version !== this.contextVersion) return;
@@ -345,8 +406,26 @@ export class InstanceDetailPage extends LitElement {
       const instance = await res.json();
       if (instanceId !== this.instanceId || version !== this.contextVersion) return;
       this.instance = instance;
+      this.managedMonitoringSnapshots = false;
+      if (this.slideMonitoring && instance.db_type === 'postgresql') {
+        const capabilities = await authFetch('/api/monitoring/hertzbeat/capabilities', { signal: AbortSignal.timeout(5000) })
+          .then(response => response.ok ? response.json() : null).catch(() => null);
+        if (instanceId !== this.instanceId || version !== this.contextVersion) return;
+        this.managedMonitoringSnapshots = capabilities?.managedPostgres === true;
+      } else if (this.slideMonitoring && instance.db_type === 'mysql') {
+        const managed = await authFetch(`/api/database/instances/${instanceId}/managed-monitor`, { signal: AbortSignal.timeout(5000) })
+          .then(response => response.ok).catch(() => false);
+        if (instanceId !== this.instanceId || version !== this.contextVersion) return;
+        this.managedMonitoringSnapshots = managed;
+      }
+      if (this.monitoringSnapshots) {
+        if (this.performanceSection === 'qan') this.performanceSection = 'topsql';
+        this.storageSection = 'capacity';
+      }
       this.lastUpdated = new Date();
+      void this.loadLogAvailability();
       if (this.instance?.lifecycle_state === 'deleted') return;
+      void this.loadMonitoring(instanceId, version);
       this.loadDiagnosisHistory();
       await this.loadTabData();
     } catch (err: any) { if (instanceId === this.instanceId && version === this.contextVersion) this.error = err.message; }
@@ -362,9 +441,14 @@ export class InstanceDetailPage extends LitElement {
       const res = await authFetch(`/api/database/instances/${this.instanceId}`, { refreshAccess });
       if (instanceId !== this.instanceId || version !== this.contextVersion) return;
       if (!res.ok) {
-        this._invalidateQueryReads(res.status === 401 || res.status === 403 ? 'forbidden' : 'unavailable');
+        this._invalidateQueryReads(res.status === 401 || res.status === 403 ? 'forbidden' : 'error');
         this.detailReadError = res.status === 401 || res.status === 403 ? '无权读取实例详情' : '实例详情读取失败';
-        if (res.status === 401 || res.status === 403) { this.instance=null;this.overview=null;this._resetEvidence();this.error = this.detailReadError; }
+        if (res.status === 401 || res.status === 403) {
+          ++this.overviewRequest; ++this.monitoringRequest;
+          this.instance = null; this.overview = null; this.monitoring = null;
+          this._resetEvidence();
+          this.error = this.detailReadError;
+        }
         return;
       }
       const instance = await res.json();
@@ -376,8 +460,16 @@ export class InstanceDetailPage extends LitElement {
         this._resetQueryReads();
         return;
       }
-      await Promise.all([this.loadTabData(refreshAccess), this.loadOverview(refreshAccess)]);
-      if (instanceId === this.instanceId && version === this.contextVersion) await this.renderRoot.querySelector<import('../components/resource-metric-browser.js').ResourceMetricBrowser>('resource-metric-browser')?.load(refreshAccess);
+      await Promise.all([
+        this.loadMonitoring(instanceId, version, refreshAccess),
+        ...(refreshAccess ? [this.loadTabData(), this.loadLogAvailability(),
+          this.renderRoot.querySelector<ResourceInvestigationLinks>('resource-investigation-links')?.refreshRecentEvents()] : []),
+      ]);
+      if (instanceId === this.instanceId && version === this.contextVersion) {
+        const viewer = this.renderRoot.querySelector<HertzbeatViewer>('hertzbeat-viewer');
+        if (viewer) await viewer.refresh(refreshAccess);
+        else await this.renderRoot.querySelector<import('../components/resource-metric-browser.js').ResourceMetricBrowser>('resource-metric-browser')?.load(refreshAccess);
+      }
     } catch { if (instanceId === this.instanceId && version === this.contextVersion) { this._invalidateQueryReads('error'); this.detailReadError = '实例详情读取失败'; } }
     finally { if (version === this.contextVersion) this.isRefreshing = false; }
   }
@@ -390,9 +482,8 @@ export class InstanceDetailPage extends LitElement {
         case "logs":
           break;
         case "performance": {
-          if (this.performanceSection === 'topsql' || this.performanceSection === 'sessions') {
-            await this._loadQueryData(this.performanceSection, refreshAccess);
-          }
+          const section = this.monitoringSnapshots && this.performanceSection === 'qan' ? 'topsql' : this.performanceSection;
+          if (section !== 'qan') await this._loadQueryData(section, refreshAccess);
           break;
         }
         case "topsql":
@@ -401,7 +492,7 @@ export class InstanceDetailPage extends LitElement {
           break;
         }
         case "storage": {
-          if (this.storageSection === 'capacity') {
+          if (this.monitoringSnapshots || this.storageSection === 'capacity') {
             await this.loadCapacity(refreshAccess);
           }
           break;
@@ -420,7 +511,7 @@ export class InstanceDetailPage extends LitElement {
     } catch {/* ignore tab data errors */}
   }
 
-  private _setPerformanceSection(section: 'topsql' | 'qan' | 'sessions' | 'sqlaudit') {
+  private _setPerformanceSection(section: 'topsql' | 'qan' | 'sessions') {
     if (this.performanceSection !== section) {
       this.performanceSection = section;
       this.writeSectionUrl(section);
@@ -439,13 +530,19 @@ export class InstanceDetailPage extends LitElement {
   }
 
   private _goBack() { if (returnToResourceList('instance')) return; if (returnToDashboard()) return; const u = new URL(window.location.href); u.searchParams.set("tab", "instances-db"); u.searchParams.delete("id"); window.history.pushState({}, "", u); window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "instances-db" } })); }
-  private _setTab(tab: string, fromHistory = false) {
+  private _setTab(tab: string, fromHistory = false, viewerSelection?: ViewerSelection) {
     if (tab === this.activeTab) {
       if (!fromHistory) void this.loadTabData();
       return;
     }
     selectDetailTab(this, this.activeTab, tab, () => {
       this.activeTab = tab;
+      if (!fromHistory) {
+        const section = tab === 'performance' ? this.performanceSection
+          : tab === 'storage' ? this.storageSection : tab === 'diagnosis' ? this.diagnosisSection : undefined;
+        this.writeSectionUrl(section);
+      }
+      if (viewerSelection) openViewerHistory(this, 'instance', this.instanceId, viewerSelection);
       void this.loadTabData();
     }, fromHistory);
   }
@@ -478,8 +575,13 @@ export class InstanceDetailPage extends LitElement {
         const failure = await res.json().catch(() => null);
         if (!current()) return;
         const status = res.status === 401 || res.status === 403 ? 'forbidden'
+          : res.status === 404 && (failure?.code === 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE'
+            || ['无法获取慢查询，实例未连接', '无法获取会话，实例未连接'].includes(failure?.error)) ? 'connection-unavailable'
           : res.status === 404 ? 'unavailable'
           : failure?.error === 'SOURCE_PERMISSION_DENIED' ? 'source-forbidden'
+          : failure?.error === 'SOURCE_NOT_BOUND' ? 'source-not-bound'
+          : failure?.error === 'SOURCE_NOT_COLLECTED' ? 'source-not-collected'
+          : failure?.error === 'SOURCE_STALE' ? 'source-stale'
           : failure?.error === 'SOURCE_UNAVAILABLE' ? 'source-unavailable' : 'error';
         this.queryReads = { ...this.queryReads, [kind]: { status, instanceId } };
         return;
@@ -490,7 +592,9 @@ export class InstanceDetailPage extends LitElement {
       if (!Array.isArray(rows) || !rows.every(row => row && typeof row === 'object' &&
         (kind === 'topsql' ? typeof row.sql_text === 'string' : row.id != null && (row.query == null || typeof row.query === 'string')))) throw new Error('INVALID_QUERY_RESPONSE');
       if (kind === 'topsql') this.slowQueries = rows; else this.sessions = rows;
-      this.queryReads = { ...this.queryReads, [kind]: { status: 'success', instanceId, readAt: Date.now(), source: res.headers.get('x-slide-query-source') ?? 'unknown' } };
+      const observedAt = Date.parse(res.headers.get('x-slide-observed-at') ?? '');
+      this.queryReads = { ...this.queryReads, [kind]: { status: 'success', instanceId, readAt: Date.now(),
+        observedAt: Number.isFinite(observedAt) ? observedAt : undefined, source: res.headers.get('x-slide-query-source') ?? 'unknown' } };
       this.queryExpiryTimers[kind] = setTimeout(() => this.requestUpdate(), this.QUERY_MAX_AGE);
     } catch {
       if (current()) this.queryReads = { ...this.queryReads, [kind]: { status: 'error', instanceId } };
@@ -506,13 +610,16 @@ export class InstanceDetailPage extends LitElement {
     const state = this._queryState(kind);
     if (state === 'success') return nothing;
     const label = kind === 'topsql' ? '慢查询' : '会话';
-    const titles = { idle: `尚未读取${label}`, loading: `加载${label}数据…`, error: `${label}读取失败`, forbidden: `无权读取${label}`, unavailable: '实例未连接',
-      'source-unavailable': `${label}统计来源未就绪`, 'source-forbidden': `数据库账号无权读取${label}统计`, expired: `${label}数据已过期` };
+    const titles = { idle: `尚未读取${label}`, loading: `加载${label}数据…`, error: `${label}读取失败`, forbidden: `无权读取${label}`, unavailable: `${label}读取失败`, 'connection-unavailable': 'Slide 诊断连接未建立',
+      'source-not-bound': '未关联监控任务', 'source-not-collected': '监控未采集此项',
+      'source-unavailable': `${label}统计来源未就绪`, 'source-stale': `${label}采集时间已过期`, 'source-forbidden': `数据库账号无权读取${label}统计`, expired: `${label}数据已过期` };
     const descriptions = {
       idle: '尚无读取结果，无法判断是否存在记录。', loading: '正在读取，请稍候。',
       error: '请求失败或返回格式异常，请刷新重试。', forbidden: '请确认当前账号的实例访问权限。',
-      unavailable: '检查实例连接后刷新。',
-      'source-unavailable': '检查数据库是否支持并已启用相应监控视图、日志或统计扩展。',
+      unavailable: '请确认此实例仍可访问。', 'connection-unavailable': '检查 Slide 的数据库凭据和网络连接后刷新。',
+      'source-unavailable': this.monitoringSnapshots ? '当前没有可用的监控样本。请核对监控配置和数据库统计扩展。' : '检查数据库是否支持并已启用相应监控视图、日志或统计扩展。',
+      'source-not-bound': '', 'source-not-collected': '',
+      'source-stale': '请等待下一次有效采样后刷新。',
       'source-forbidden': '当前纳管数据库账号缺少统计来源的读取权限。',
       expired: '距上次成功读取已超过 1 分钟，请刷新后查看。',
     };
@@ -522,6 +629,9 @@ export class InstanceDetailPage extends LitElement {
   }
   private _renderQueryProvenance(kind: 'topsql' | 'sessions') {
     const read = this.queryReads[kind];
+    if (read.source?.startsWith('monitoring-')) return html`<p class="empty-desc">
+      采集时间 ${evidenceTime(read.observedAt ? new Date(read.observedAt).toISOString() : null)} ·
+      ${kind === 'sessions' ? '当前库活跃会话快照，最多 25 条' : '当前库按语句指纹归并，按累计耗时排序'} </p>`;
     const sources: Record<string, string> = { 'mysql-performance-schema': 'MySQL performance_schema', 'mysql-slow-log': 'MySQL mysql.slow_log', 'pg-stat-statements': 'PostgreSQL pg_stat_statements', 'oracle-sqlarea': 'Oracle V$SQLAREA', 'dameng-sql-history': '达梦 V$SQL_HISTORY' };
     const sessionSources: Record<string, string> = { mysql: 'MySQL PROCESSLIST', postgresql: 'PostgreSQL pg_stat_activity', oracle: 'Oracle V$SESSION', dameng: '达梦 V$SESSIONS' };
     const source = kind === 'topsql' ? sources[read.source!] : sessionSources[this.instance?.db_type ?? ''];
@@ -631,6 +741,61 @@ export class InstanceDetailPage extends LitElement {
     }, 2000);
   }
   private _stopDiagnosisPolling() { if (this.diagnosisPollTimer) { clearInterval(this.diagnosisPollTimer); this.diagnosisPollTimer = null; } }
+  private async loadLogAvailability() {
+    const id = this.instanceId;
+    if (!id || !hasListPermission('log:view')) return;
+    const request = ++this.logAvailabilityRequest;
+    const current = () => request === this.logAvailabilityRequest && id === this.instanceId;
+    try {
+      const res = await authFetch(`/api/logs/availability?instanceId=${id}`, { signal: AbortSignal.timeout(7_000) });
+      if (!current()) return;
+      if (res.status === 401 || res.status === 403) {
+        this.logAvailability = undefined;
+        this.logAvailabilityError = 'forbidden';
+        return;
+      }
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      if (!current()) return;
+      if (typeof data?.hasHistory !== 'boolean' || ![null, 'mysql_error', 'pg_log'].includes(data.source)
+        || !Object.hasOwn(logSourceMessages, data.sourceStatus)) throw new Error();
+      this.logAvailability = data;
+      this.logAvailabilityError = '';
+    } catch {
+      if (current()) {
+        this.logAvailability = undefined;
+        this.logAvailabilityError = 'read-failed';
+      }
+    }
+  }
+
+  private get logTabLabel() {
+    if (!hasListPermission('log:view')) return '';
+    const availability = this.logAvailability;
+    if (!availability || (availability.sourceStatus !== 'available' && !availability.hasHistory)) return '';
+    if (availability.source === 'mysql_error') return '错误日志';
+    if (availability.source === 'pg_log') return '数据库异常信号';
+    return '日志历史';
+  }
+
+  private _renderLogs() {
+    if (!hasListPermission('log:view') || this.logAvailabilityError === 'forbidden') {
+      return html`<app-card><app-empty-state title="无权查看该实例的日志或异常信号"></app-empty-state></app-card>`;
+    }
+    const availability = this.logAvailability;
+    const notice = this.logAvailabilityError === 'read-failed' ? '无法读取日志来源状态。'
+      : availability?.sourceStatus === 'available' && availability.source === 'mysql_error' ? '采集来源为 MySQL performance_schema.error_log。'
+      : availability?.sourceStatus === 'available' && availability.source === 'pg_log' ? '采集来源为 pg_stat_database 统计变化。'
+      : availability ? logSourceMessages[availability.sourceStatus] : '';
+    if (this.logTabLabel || this.logAvailabilityError) {
+      return html`<database-log-tab .instanceId=${this.instanceId}
+        .heading=${this.logTabLabel || '日志历史'} .sourceNotice=${notice}></database-log-tab>`;
+    }
+    return html`<app-card><p role="status">${notice || '正在确认日志来源和历史记录…'}</p>
+      ${notice ? html`<button class="btn btn-refresh" @click=${() => this.loadLogAvailability()}>刷新日志来源</button>` : nothing}
+    </app-card>`;
+  }
+
   private async loadCapacity(refreshAccess = true) {
     if (!this.instanceId) return;
     const request = ++this.capacityRequest, version = this.contextVersion, instanceId = this.instanceId;
@@ -641,7 +806,20 @@ export class InstanceDetailPage extends LitElement {
       (async () => {
         try {
           const response = await authFetch(`/api/database/instances/${instanceId}/capacity`, { refreshAccess });
-          if (!response.ok) throw new Error(`容量读取失败（HTTP ${response.status}）`);
+          if (!response.ok) {
+            const failure = await response.json().catch(() => null);
+            if (!current()) return;
+            const code = failure?.code ?? failure?.error;
+            this.capacityError = code === 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE' ? 'Slide 诊断连接未建立'
+              : code === 'SOURCE_PERMISSION_DENIED' ? '数据库账号无权读取容量明细'
+              : code === 'SOURCE_NOT_BOUND' ? '未关联监控任务'
+              : code === 'SOURCE_NOT_COLLECTED' ? '监控未采集容量'
+              : code === 'SOURCE_STALE' ? '容量样本已过期'
+              : code === 'SOURCE_UNAVAILABLE' ? '数据库容量统计来源未就绪'
+              : [401, 403].includes(response.status) ? '无权读取容量明细'
+              : `容量读取失败（HTTP ${response.status}）`;
+            return;
+          }
           const data = await response.json();
           if (current()) this.capacity = data;
         } catch (error) {
@@ -706,26 +884,13 @@ export class InstanceDetailPage extends LitElement {
     return date ? date.toLocaleString('zh-CN') : '尚未成功读取';
   }
 
-  private _healthState(): 'normal' | 'warning' | 'critical' | 'unknown' {
-    const status = currentHealthStatus(this.instance, this.overview);
-    if (status === 'healthy') return 'normal';
-    if (status === 'critical') return 'critical';
-    if (status === 'warning') return 'warning';
-    return 'unknown';
-  }
-
-  private _healthBadge() {
-    const badge = detailStatusBadge(this._healthState(), this.overview);
-    return html`<app-badge variant=${badge.variant}>${badge.label}</app-badge>`;
-  }
-
   // ---- Render ----
   override render() {
     if (this.loading && !this.instance) return html`<div class="loading loading-pulse">加载中...</div>`;
     if (this.error) return html`<div class="empty"><div class="empty-state"><div class="empty-title">加载失败</div><button class="btn btn-refresh" @click=${this.loadData}>重试</button><button class="btn" @click=${this._goBack}>返回列表</button><div class="empty-desc">${this.error}</div></div></div>`;
     if (!this.instance) return html`<div class="empty"><div class="empty-state"><div class="empty-title">实例不存在</div></div></div>`;
     if (this.instance.lifecycle_state === 'deleted') {
-      const viewingHistory = this.activeTab === 'metrics';
+      const viewingHistory = metricViewerMode(this.activeTab, true) !== 'inactive';
       return html`<div class="page">
         <div class="header"><div class="header-left">
           <button class="btn" @click=${this._goBack}>${icons['chevron-left']} 返回列表</button>
@@ -735,11 +900,20 @@ export class InstanceDetailPage extends LitElement {
         <app-card>
           ${this.instance.removed_at ? html`<p>删除时间 ${evidenceTime(this.instance.removed_at)}</p>` : nothing}
           ${viewingHistory ? nothing : html`<button class="btn" @click=${() => this._setTab('metrics')}>查看历史指标</button>`}
+          ${this.logAvailability?.hasHistory && this.activeTab !== 'logs' ? html`<button class="btn" @click=${() => this._setTab('logs')}>查看日志历史</button>` : nothing}
         </app-card>
-        ${viewingHistory ? this._renderTabContent() : nothing}
+        ${viewingHistory ? this._renderNativeMetrics() : this.activeTab === 'logs' ? this._renderLogs() : nothing}
       </div>`;
     }
 
+    const legacyLink = this.slideMonitoring && this.legacyMetricLink;
+    const supportsViewer = this.instance.lifecycle_state !== 'deleting';
+    const bound = supportsViewer && this.hertzbeatBound;
+    const activeTab = activeMetricDetailTab(this.activeTab, bound, legacyLink);
+    const tabs = [
+      ...metricDetailTabs(bound, activeTab, this.slideMonitoring),
+      ...instanceDetailTabs.slice(1).map(key => ({ key, label: key === 'logs' ? this.logTabLabel : instanceDetailTabLabels[key] })).filter(tab => tab.label),
+    ];
     const canManage = hasListPermission('instance:manage');
     const alertsHref = `/events?${new URLSearchParams({
       view: 'aggregate',
@@ -748,15 +922,16 @@ export class InstanceDetailPage extends LitElement {
       to: new Date().toISOString(),
       returnTo: location.pathname + location.search,
     })}`;
-    const healthState = this._healthState();
-    const observedText = formatObservedAt(this.overview?.observedAt);
+    const monitor = monitoringPresentation(this.monitoring, this.overviewLoading ? undefined : this.overview);
+    const monitorLabel = monitor.label;
+    const slideOverview = this.slideMonitoring && this.monitoring?.source === 'slide' ? this.overview : null;
     const metaParts = [
       this.instance.db_type,
       `${this.instance.host}:${this.instance.port}`,
       this.instance.db_version ? `版本 ${this.instance.db_version}` : '',
-      observedText ? `最近采集 ${observedText}` : '',
+      monitor.sampleAt ? `最近有效样本 ${evidenceTime(monitor.sampleAt)}${monitor.sampleState === 'stale' ? ' · 已过期' : ''}` : '',
     ].filter(Boolean);
-    const showStatusNote = healthState === 'critical' || healthState === 'warning';
+    const showStatusNote = slideOverview && (monitor.group === 'critical' || monitor.group === 'warning');
     return html`
       <div class="page">
         <div class="rd-header">
@@ -766,11 +941,11 @@ export class InstanceDetailPage extends LitElement {
               <div class="rd-title-block">
                 <div class="rd-title-row">
                   <h1 class="rd-title">${this.instance.name}</h1>
-                  <span title=${!this.overview && this.overviewError ? this.overviewError : stateReason(this.overview)}>${this._healthBadge()}</span>
-                  ${showStatusNote ? html`<span class="rd-status-note">${stateReason(this.overview)}</span>`
-                    : !this.overview && this.overviewError ? html`<span class="rd-status-note" role="status">${this.overviewError}</span>` : nothing}
-                  ${this.overview && !this.overview.gaps.includes('ALERTS_UNAVAILABLE') && !this.overview.gaps.includes('ALERTS_FORBIDDEN') && this.overview.unresolvedAlerts > 0
-                    ? html`<a class="btn btn-sm" href=${alertsHref} title="查看该资源近 24 小时相关聚合事件（数量口径为当前全部未解决告警，可能与窗口内聚合事件条数不同）">未解决告警 ${this.overview.alertsTruncated ? '至少 ' : ''}${this.overview.unresolvedAlerts} · 近期事件</a>`
+                  <app-badge title=${monitor.reason} variant=${monitor.variant}>${monitorLabel}</app-badge>
+                  ${showStatusNote ? html`<span class="rd-status-note">${monitor.reason}</span>`
+                    : this.monitoring?.source === 'slide' && !slideOverview && this.overviewError ? html`<span class="rd-status-note" role="status">${this.overviewError}</span>` : nothing}
+                  ${slideOverview && !slideOverview.gaps.includes('ALERTS_UNAVAILABLE') && !slideOverview.gaps.includes('ALERTS_FORBIDDEN') && slideOverview.unresolvedAlerts > 0
+                    ? html`<a class="btn btn-sm" href=${alertsHref} title="查看该资源近 24 小时相关聚合事件（数量口径为当前全部未解决告警，可能与窗口内聚合事件条数不同）">未解决告警 ${slideOverview.alertsTruncated ? '至少 ' : ''}${slideOverview.unresolvedAlerts} · 近期事件</a>`
                     : nothing}
                 </div>
                 <div class="rd-meta">${metaParts.join(' · ')}</div>
@@ -778,8 +953,9 @@ export class InstanceDetailPage extends LitElement {
             </div>
             <div class="rd-actions">
               ${this.detailReadError ? html`<span class="rd-status-note" role="alert">${this.detailReadError}</span>` : nothing}
-              <button class="btn" type="button" @click=${() => openDetailCollection(() => { this.showCollectionDialog = true; })} title=${canManage ? '编辑监控配置' : '查看监控配置（只读）'}>监控配置</button>
-              <a class="btn" href=${`/sql-console?instanceId=${this.instanceId}&returnTo=${encodeURIComponent(location.pathname + location.search)}`}>SQL 控制台</a>
+              ${this.slideMonitoring ? html`<button class="btn" type="button" @click=${() => openDetailCollection(() => { this.showCollectionDialog = true; })} title=${canManage ? '编辑监控配置' : '查看监控配置（只读）'}>监控配置</button>` : nothing}
+              ${!this.monitoringSnapshots && hasListPermission('instance:query') ? html`<a class="btn" href=${this._sqlConsoleHref()}>SQL 控制台</a>`
+                : !this.monitoringSnapshots && (hasListPermission('sql:view') || hasListPermission('sql:audit')) ? html`<a class="btn" href=${this._sqlConsoleHref(true)}>SQL 审核</a>` : nothing}
               <button class="btn" @click=${() => { this.showDiagnosisModal = true; if (this.diagnosisStatus === "idle") this._startDiagnosis(); }}
                 style="${this.diagnosisStatus === "running" || this.diagnosisStatus === "pending_confirmation" ? "border-color:var(--warn);color:var(--warn);" : ""}">
                 ${this.diagnosisStatus === "running" ? html`${icons['loader']} 诊断中...`
@@ -792,20 +968,25 @@ export class InstanceDetailPage extends LitElement {
 
           <div class="rd-tabs-bar">
             <div class="rd-tabs" @keydown=${detailTabKeydown} role="tablist" aria-label="资源详情页签">
-              ${instanceDetailTabs.map(t => html`
-                <button role="tab" aria-selected=${String(this.activeTab === t)} class="rd-tab ${this.activeTab === t ? "active" : ""}" @click=${() => this._setTab(t)}>
-                  ${({ metrics: "指标与趋势", performance: "性能与 SQL", storage: "对象与容量", logs: "日志", diagnosis: "诊断与评分" } as Record<string, string>)[t]}
+              ${repeat(tabs, tab => tab.key, t => html`
+                <button role="tab" aria-selected=${String(activeTab === t.key)} class="rd-tab ${activeTab === t.key ? "active" : ""}" @click=${() => { if (t.key !== activeTab || t.key === this.activeTab) this._setTab(t.key); }}>
+                  ${t.label}
                 </button>
               `)}
             </div>
-            <resource-investigation-links resourceType="instance" .resourceId=${this.instanceId}></resource-investigation-links>
+            <resource-investigation-links .monitoringEvents=${!this.slideMonitoring} resourceType="instance" .resourceId=${this.instanceId}></resource-investigation-links>
           </div>
         </div>
 
+        ${supportsViewer ? html`<hertzbeat-viewer .resourceKind=${'instance'} .resourceId=${this.instanceId}
+          .mode=${metricViewerMode(this.activeTab, legacyLink)} .fallback=${this.slideMonitoring ? this._renderNativeMetrics() : undefined}
+          @hertzbeat-binding=${(event: CustomEvent<boolean>) => { this.hertzbeatBound = event.detail; }}
+          @hertzbeat-open-history=${(event: CustomEvent<ViewerSelection>) => this._setTab('history', false, event.detail)}></hertzbeat-viewer>`
+          : activeTab === 'metrics' ? this._renderNativeMetrics() : nothing}
         ${this._renderTabContent()}
 
-        <app-dialog .open=${this.showCollectionDialog} size="xl" title=${`${this.instance.name} · 监控配置`} @app-dialog-close=${(e: Event) => this.closeCollectionDialog(e)}>
-          ${this.showCollectionDialog ? html`<resource-collection-section mode="edit" resourceType="instance" .resourceId=${this.instanceId}></resource-collection-section>` : nothing}
+        <app-dialog .open=${this.slideMonitoring && this.showCollectionDialog} size="xl" title=${`${this.instance.name} · 监控配置`} @app-dialog-close=${(e: Event) => this.closeCollectionDialog(e)}>
+          ${this.slideMonitoring && this.showCollectionDialog ? html`<resource-collection-section mode="edit" resourceType="instance" .resourceId=${this.instanceId}></resource-collection-section>` : nothing}
         </app-dialog>
 
         <instance-diagnosis-modal
@@ -858,12 +1039,19 @@ export class InstanceDetailPage extends LitElement {
     closeDetailCollection(this, () => { this.showCollectionDialog = false; void this.refreshCurrentTab(); });
   }
 
+  private _renderNativeMetrics() {
+    if (!this.slideMonitoring) return html`<app-card>
+      <app-empty-state title="未关联监控" description="关联监控任务后可查看实时数据和历史趋势。"></app-empty-state>
+    </app-card>`;
+    return html`<resource-metric-browser resourceType="instance" .resourceId=${this.instanceId} @open-collection-config=${() => openDetailCollection(() => { this.showCollectionDialog = true; })}></resource-metric-browser>`;
+  }
+
   private _renderTabContent() {
     switch (this.activeTab) {
       case "performance":
         return html`
-          <div class="subtabs" role="group" aria-label="性能与 SQL 分段">
-            ${performanceSections.map(sec => html`
+          <div class="subtabs" role="group" aria-label="SQL 与会话分段">
+            ${performanceSections.filter(sec => !this.monitoringSnapshots || sec.key !== 'qan').map(sec => html`
               <button type="button" class=${this.performanceSection === sec.key ? 'btn-primary btn-sm' : 'btn btn-sm'} aria-pressed=${String(this.performanceSection === sec.key)} @click=${() => this._setPerformanceSection(sec.key)}>
                 ${sec.label}
                 ${sec.key === 'topsql' && this._queryState('topsql') === 'success' && this.slowQueries.length > 0 ? html`<span class="subtab-badge">${this.slowQueries.length}</span>` : nothing}
@@ -873,24 +1061,23 @@ export class InstanceDetailPage extends LitElement {
           </div>
           ${this.performanceSection === 'topsql' ? this._renderTopSQL()
             : this.performanceSection === 'qan' ? html`<query-analysis-tab .instanceId=${this.instanceId}></query-analysis-tab>`
-            : this.performanceSection === 'sessions' ? this._renderSessions()
-            : html`<sql-audit-tab .instanceId=${this.instanceId}></sql-audit-tab>`}
+            : this._renderSessions()}
         `;
       case "storage":
         return html`
-          <div class="subtabs" role="group" aria-label="对象与容量分段">
-            ${storageSections.map(sec => html`
+          <div class="subtabs" role="group" aria-label="结构与容量明细分段">
+            ${storageSections.filter(sec => !this.monitoringSnapshots || sec.key === 'capacity').map(sec => html`
               <button type="button" class=${this.storageSection === sec.key ? 'btn-primary btn-sm' : 'btn btn-sm'} aria-pressed=${String(this.storageSection === sec.key)} @click=${() => this._setStorageSection(sec.key)}>
                 ${sec.label}
               </button>
             `)}
           </div>
-          ${this.storageSection === 'capacity' ? this._renderCapacity()
+          ${this.monitoringSnapshots || this.storageSection === 'capacity' ? this._renderCapacity()
             : this.storageSection === 'schema' ? html`<schema-management-page .instanceId=${this.instanceId}></schema-management-page>`
             : html`<index-management-page .instanceId=${this.instanceId}></index-management-page>`}
         `;
       case "logs":
-        return html`<database-log-tab .instanceId=${this.instanceId}></database-log-tab>`;
+        return this._renderLogs();
       case "diagnosis":
         return html`
           <div class="subtabs" role="group" aria-label="诊断与评分分段">
@@ -901,16 +1088,24 @@ export class InstanceDetailPage extends LitElement {
             `)}
           </div>
           ${this.diagnosisSection === 'health'
-            ? html`<health-score-tab .instanceId=${this.instanceId}></health-score-tab>`
+            ? html`<health-score-tab .instanceId=${this.instanceId} .slideMonitoring=${this.slideMonitoring}></health-score-tab>`
             : this._renderDiagnosisHistory()}
         `;
-      case "metrics":
-      default:
-        return html`<resource-metric-browser resourceType="instance" .resourceId=${this.instanceId} @open-collection-config=${() => openDetailCollection(() => { this.showCollectionDialog = true; })}></resource-metric-browser>`;
+      default: return nothing;
     }
   }
   private _renderTopSQL() {
     if (this._queryState('topsql') !== 'success') return this._renderQueryState('topsql');
+    if (['monitoring-postgres', 'monitoring-mysql'].includes(this.queryReads.topsql.source ?? '')) return html`<app-card>
+      <span slot="header">高耗时 SQL 排行</span>
+      ${this._renderQueryProvenance('topsql')}
+      ${this.slowQueries.length ? html`<div class="table-container"><table class="table"><thead><tr>
+        <th>语句指纹</th><th>累计耗时</th><th>平均耗时</th><th>调用次数</th>
+      </tr></thead><tbody>${this.slowQueries.map(row => html`<tr>
+        <td><code style="overflow-wrap:anywhere;">${row.id}</code></td><td>${row.total_time_ms?.toFixed(2)} ms</td>
+        <td>${row.avg_time_ms.toFixed(2)} ms</td><td>${row.execution_count.toLocaleString()}</td>
+      </tr>`)}</tbody></table></div>` : html`<app-empty-state title="此次采样无语句统计"></app-empty-state>`}
+    </app-card>`;
     if (this.slowQueries.length === 0) return html`<app-card><app-empty-state title="本次查询未返回慢查询记录" description="空结果不能确认采集是否完整，也不能据此判断数据库健康。"></app-empty-state>${this._renderQueryProvenance('topsql')}</app-card>`;
     return html`
       <app-card>
@@ -933,6 +1128,16 @@ export class InstanceDetailPage extends LitElement {
 
   private _renderSessions() {
     if (this._queryState('sessions') !== 'success') return this._renderQueryState('sessions');
+    if (['monitoring-postgres', 'monitoring-mysql'].includes(this.queryReads.sessions.source ?? '')) return html`<app-card>
+      <span slot="header">活跃会话快照</span>
+      ${this._renderQueryProvenance('sessions')}
+      ${this.sessions.length ? html`<div class="table-container"><table class="table"><thead><tr>
+        <th>会话 ID</th><th>数据库</th><th>状态</th><th>等待类型</th><th>${this.instance?.db_type === 'mysql' ? '当前状态时长' : '持续时间'}</th>
+      </tr></thead><tbody>${this.sessions.map(row => html`<tr>
+        <td>${row.id}</td><td>${row.database}</td><td>${row.state === 'active' ? '活跃' : row.state}</td>
+        <td>${row.wait_kind || '—'}</td><td>${row.time_seconds} s</td>
+      </tr>`)}</tbody></table></div>` : html`<app-empty-state title="此次采样无活跃会话"></app-empty-state>`}
+    </app-card>`;
     if (this.sessions.length === 0) return html`<app-card><app-empty-state title="本次查询未返回活跃会话" description="仅表示本次快照未返回会话，不代表数据库健康。"></app-empty-state>${this._renderQueryProvenance('sessions')}</app-card>`;
     return html`
       <app-card>
@@ -958,19 +1163,25 @@ export class InstanceDetailPage extends LitElement {
     const history = this.capHistory.time.length > 0
       ? html`<metric-chart title="历史容量采样（过去7天，非当前读取）" height="220px" yAxisLabel="GiB" .timeData=${this.capHistory.time} .series=${[{ name: "容量", data: this.capHistory.size, color: "var(--accent)" }]}></metric-chart><div style="height:16px"></div>`
       : this.capacityHistoryError ? nothing : html`<p class="overview-note">过去 7 天没有已保存的容量样本。</p>`;
-    if (!this.capacity) return html`${errors}${history}${this.capacityError ? nothing : html`<app-card><app-empty-state title="暂无容量数据" description="容量接口未返回数据"></app-empty-state></app-card>`}`;
+    const capacityHistory = this.hertzbeatBound ? html`
+      <p class="overview-note"><button class="btn btn-sm" @click=${() => this._setTab('history')}>查看历史趋势</button></p>
+      <details .open=${this.savedCapacityOpen} @toggle=${(event: Event) => { this.savedCapacityOpen = (event.target as HTMLDetailsElement).open; }}>
+        <summary>Slide 已保存的容量历史（GiB）</summary>
+        ${history}
+      </details>` : history;
+    if (!this.capacity) return html`${errors}${capacityHistory}${this.capacityError ? nothing : html`<app-card><app-empty-state title="暂无容量数据" description="容量接口未返回数据"></app-empty-state></app-card>`}`;
     const cap = this.capacity;
     return html`
       ${errors}
-      ${history}
+      ${capacityHistory}
       <app-card>
         <span slot="header">${typeof cap.total_size_gb === 'number' ? `容量读取结果：${cap.total_size_gb.toFixed(2)} GiB` : '容量总量未知'}</span>
-        <p class="overview-note">来源：${cap.source || '数据库容量接口（来源未提供）'} · 观测：${evidenceTime(cap.observed_at)} · ${evidenceTimeState(cap.observed_at)}<br>范围：${cap.scope || '接口未提供范围，不与结构/索引数量直接比较'}。历史趋势为独立采样；结构/索引为独立快照，时间与范围可能不同。</p>
+        <p class="overview-note">来源：${cap.source || '数据库容量接口（来源未提供）'} · 观测：${evidenceTime(cap.observed_at)} · ${evidenceTimeState(cap.observed_at)}<br>范围：${cap.scope || '接口未提供范围'}。</p>
         ${typeof cap.total_size_gb !== 'number' ? html`<p role="status">当前配置的容量来源未返回有效总量，请检查数据源与视图权限。</p>` : nothing}
-        ${cap.details_unavailable ? html`<p role="status">部分容量明细读取失败，继续显示已获得的结果。</p>` : nothing}
+        ${cap.details_unavailable ? html`<p role="status">${this.monitoringSnapshots ? '监控未采集表结构、索引或对象容量明细。' : '部分容量明细读取失败。'}</p>` : nothing}
         ${cap.databases && cap.databases.length > 0 ? html`<h4 style="font-size:var(--text-md);color:var(--text-strong);margin:0 0 16px 0;">数据库</h4><div class="capacity-list">${cap.databases.map(db => html`<div class="capacity-item"><div class="capacity-icon">${icons['database']}</div><div class="capacity-info"><div class="capacity-name">${db.name}</div><div class="capacity-meta">${db.size_gb.toFixed(2)} GiB${db.table_count !== undefined ? ` · ${db.table_count} 张表` : ""}</div></div></div>`)}</div>` : ""}
-        ${cap.tablespaces && cap.tablespaces.length > 0 ? html`<h4 style="font-size:var(--text-md);color:var(--text-strong);margin:24px 0 16px 0;">表空间</h4><div class="capacity-list">${cap.tablespaces.map(ts => html`<div class="capacity-item"><div class="capacity-icon">${icons['package']}</div><div class="capacity-info"><div class="capacity-name">${ts.name}</div><div class="capacity-meta">${ts.size_gb.toFixed(2)} GiB / ${ts.max_size_gb?.toFixed(2) || "∞"} GiB</div></div>${ts.usage_percent !== undefined ? html`<div class="capacity-bar-wrap"><div class="capacity-percent" style="color:${ts.usage_percent > 90 ? 'var(--danger)' : ts.usage_percent > 70 ? 'var(--warn)' : 'var(--ok)'}">${ts.usage_percent.toFixed(1)}%</div><div class="progress-bar"><div class="progress-fill ${ts.usage_percent > 90 ? 'danger' : ts.usage_percent > 70 ? 'warn' : 'ok'}" style="width:${ts.usage_percent}%"></div></div></div>` : ""}</div>`)}</div>` : ""}
-        <h4 style="font-size:var(--text-md);color:var(--text-strong);margin:24px 0 16px 0;">最大表（Top ${cap.top_tables.length}）</h4><div class="capacity-list">${cap.top_tables.map(t => html`<div class="capacity-item"><div class="capacity-icon">${icons['file-text']}</div><div class="capacity-info"><div class="capacity-name">${t.name}</div><div class="capacity-meta">${t.size_gb.toFixed(2)} GiB${t.row_count ? ` · ${t.row_count.toLocaleString()} 行` : ""}</div></div></div>`)}</div>
+        ${cap.tablespaces && cap.tablespaces.length > 0 ? html`<h4 style="font-size:var(--text-md);color:var(--text-strong);margin:24px 0 16px 0;">表空间</h4><div class="capacity-list">${cap.tablespaces.map(ts => html`<div class="capacity-item"><div class="capacity-icon">${icons['package']}</div><div class="capacity-info"><div class="capacity-name">${ts.name}</div><div class="capacity-meta">${ts.size_gb.toFixed(2)} GiB / ${typeof ts.max_size_gb === "number" ? `${ts.max_size_gb.toFixed(2)} GiB` : "上限未知"}</div></div>${ts.usage_percent !== undefined ? html`<div class="capacity-bar-wrap"><div class="capacity-percent" style="color:${ts.usage_percent > 90 ? 'var(--danger)' : ts.usage_percent > 70 ? 'var(--warn)' : 'var(--ok)'}">${ts.usage_percent.toFixed(1)}%</div><div class="progress-bar"><div class="progress-fill ${ts.usage_percent > 90 ? 'danger' : ts.usage_percent > 70 ? 'warn' : 'ok'}" style="width:${ts.usage_percent}%"></div></div></div>` : ""}</div>`)}</div>` : ""}
+        ${cap.top_tables.length || !this.monitoringSnapshots ? html`<h4 style="font-size:var(--text-md);color:var(--text-strong);margin:24px 0 16px 0;">最大对象（Top ${cap.top_tables.length}）</h4><div class="capacity-list">${cap.top_tables.map(t => html`<div class="capacity-item"><div class="capacity-icon">${icons['file-text']}</div><div class="capacity-info"><div class="capacity-name">${t.db_name ? `${t.db_name}.${t.name}` : t.name}</div><div class="capacity-meta">${t.size_gb.toFixed(2)} GiB${t.type ? ` · ${t.type}` : ""}${t.row_count !== undefined ? ` · ${t.row_count.toLocaleString()} 行` : ""}</div></div></div>`)}</div>` : nothing}
       </app-card>`;
   }
 }

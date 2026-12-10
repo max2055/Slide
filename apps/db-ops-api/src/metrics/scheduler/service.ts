@@ -239,8 +239,9 @@ export class MetricScheduler {
     }
   }
 
-  register(registry: JobRegistry): void {
+  register(registry: JobRegistry, scheduledEnabled = true): void {
     registry.register(JOB_TYPE, async (payload, job, context) => {
+      if (!scheduledEnabled) return;
       const { resource: ref, revision } = Payload.parse(payload);
       context.signal.throwIfAborted();
       if (this.scheduleMode === 'legacy-packages') return this.runLegacy(ref, revision, job, context);

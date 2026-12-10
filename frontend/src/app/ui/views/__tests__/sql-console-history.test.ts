@@ -114,3 +114,30 @@ describe('MAX-561/#684 and MAX-562/#685 history', () => {
     expect(select.value).toBe('0');
   });
 });
+
+it('opens a scoped audit for a history-only user without issuing SQL console detail reads', async () => {
+  const previous = location.href;
+  history.replaceState(null, '', '/sql-console?view=audit&instanceId=2&returnTo=%2Finstance-detail%3Fid%3D2');
+  fetchHistory.mockReset().mockImplementation(async (url) =>
+    String(url) === '/api/database/instances'
+      ? Response.json([{ id: 2, name: '二号库', db_type: 'oracle' }])
+      : Response.json([]));
+  const el = subject();
+  el.canQuery = false;
+  el.canViewAudit = true;
+  document.body.append(el);
+  try {
+    await vi.waitFor(() => {
+      expect(el.shadowRoot.querySelector('sql-audit-tab')?.instanceId).toBe(2);
+      expect(fetchHistory.mock.calls.map(([url]) => url)).toEqual([
+        '/api/database/instances', '/api/sql/audit/instance/2?limit=20',
+      ]);
+    });
+    expect(el.shadowRoot.querySelector('.btn-execute')).toBeNull();
+    expect(el.shadowRoot.querySelector('sql-audit-tab').shadowRoot.querySelector('textarea')).toBeNull();
+    expect(el.shadowRoot.querySelector('a').getAttribute('href')).toBe('/instance-detail?id=2');
+  } finally {
+    el.remove();
+    history.replaceState(null, '', previous);
+  }
+});

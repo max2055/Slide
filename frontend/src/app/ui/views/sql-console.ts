@@ -1,9 +1,10 @@
 import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { LitElement, html, css, nothing } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
-import { customElement, state } from "lit/decorators.js";
+import { customElement, property, state } from "lit/decorators.js";
 import "../components/app-dialog.js";
 import "../components/app-notice.js";
+import "./sql-audit-tab.js";
 import { basicSetup } from "codemirror";
 import { EditorView } from "@codemirror/view";
 import { Compartment, EditorState } from "@codemirror/state";
@@ -410,7 +411,12 @@ export class SqlConsolePage extends LitElement {
   @state() private requestedInstanceId = 0;
   @state() private requestedInstanceInvalid = false;
   @state() private requestedInstanceError = '';
+  @property({ attribute: false }) canQuery = true;
+  @property({ attribute: false }) slideMonitoring = true;
+  @property({ attribute: false }) canViewAudit = false;
+  @property({ attribute: false }) canSubmitAudit = false;
   @state() private returnTo = '';
+  @state() private requestedAudit = false;
   @state() private selectedDatabase: string = '';
   @state() private databases: string[] = [];
   @state() private databasesError = '';
@@ -504,7 +510,7 @@ export class SqlConsolePage extends LitElement {
   }
 
   private get _canQuery(): boolean {
-    return !this.instanceListLoading
+    return this.slideMonitoring && this.canQuery && !this.showAudit && !this.instanceListLoading
       && this.instances.some(instance => instance.id === this.selectedId)
       && Boolean(this.activeTab?.editorView);
   }
@@ -516,6 +522,7 @@ export class SqlConsolePage extends LitElement {
 
   private _readUrlContext() {
     const params = new URL(location.href).searchParams;
+    this.requestedAudit = params.get('view') === 'audit';
     const hasInstanceParam = params.has('instanceId');
     const rawId = params.get('instanceId');
     const validId = rawId && /^[1-9]\d*$/.test(rawId) && Number.isSafeInteger(Number(rawId)) ? Number(rawId) : 0;
@@ -527,9 +534,12 @@ export class SqlConsolePage extends LitElement {
     const rawReturn = params.get('returnTo');
     this.returnTo = '';
     if (rawReturn) {
+      const consolePath = location.pathname.replace(/[/]$/, '');
+      const basePath = consolePath.endsWith('/sql-console') ? consolePath.slice(0, -'/sql-console'.length) : '';
       try {
         const u = new URL(rawReturn, location.origin);
-        if (u.origin === location.origin && /^\/(?:instance-detail|instances-db|dashboard)(?:\/|$)/.test(u.pathname)) {
+        const destination = u.pathname.replace(/[/]$/, '');
+        if (u.origin === location.origin && ['/instance-detail', '/instances-db', '/dashboard'].some(path => destination === basePath + path)) {
           this.returnTo = u.pathname + u.search;
         }
       } catch { /* ignore */ }
@@ -540,7 +550,7 @@ export class SqlConsolePage extends LitElement {
     super.connectedCallback();
     document.addEventListener("keydown", this._globalKeyHandler);
     this._readUrlContext();
-    this._restoreTabs();
+    if (!this.showAudit) this._restoreTabs();
     if (this.requestedInstanceInvalid) this.selectedId = 0;
     else if (this.requestedInstanceId > 0) this.selectedId = this.requestedInstanceId;
     void this.loadInstances();
@@ -974,7 +984,8 @@ export class SqlConsolePage extends LitElement {
     this.databases = [];
     this.databasesError = '';
     this.objectsLoading = Boolean(read);
-    if (changed) this._saveTabs();
+    if (changed && !this.showAudit) this._saveTabs();
+    if (this.showAudit || !this.slideMonitoring) { this.objectsLoading = false; return; }
     if (!read) return;
     const { signal } = read;
     void this._loadDatabases(id, signal);
@@ -1575,8 +1586,57 @@ export class SqlConsolePage extends LitElement {
     `;
   }
 
+  private get showAudit() { return this.requestedAudit || !this.canQuery; }
+
+  private _sectionHref(audit: boolean) {
+    const params = new URLSearchParams();
+    if (this.selectedId) params.set('instanceId', String(this.selectedId));
+    if (this.returnTo) params.set('returnTo', this.returnTo);
+    if (audit) params.set('view', 'audit');
+    return location.pathname + (params.size ? `?${params}` : '');
+  }
+
+  private _instanceSelect(instance?: InstanceOption) {
+    return html`
+      <select id="sql-instance" aria-label="数据库实例"
+              ?disabled=${this.instanceListLoading || !this.instances.length}
+              @change=${(e: Event) => {
+                const id = Number((e.target as HTMLSelectElement).value);
+                if (id > 0 && this.showAudit) this.requestedInstanceError = '';
+                void this._selectInstance(id);
+              }}>
+        <option value="0" ?selected=${!instance}>选择数据库实例...</option>
+        ${this.instances.map(i => html`
+          <option value=${i.id} ?selected=${i.id === this.selectedId}>${i.name} (${i.db_type?.toUpperCase()} @ ${i.host}:${i.port})</option>
+        `)}
+      </select>`;
+  }
+
+  private _renderAudit(instance?: InstanceOption) {
+    const allowed = this.canViewAudit || this.canSubmitAudit;
+    return html`
+      <div class="toolbar">
+        ${this.returnTo ? html`<a class="btn" href=${this.returnTo}>返回实例详情</a>` : nothing}
+        ${this.canQuery ? html`<a class="btn" href=${this._sectionHref(false)}>SQL 查询</a>` : nothing}
+        ${allowed ? this._instanceSelect(instance) : nothing}
+      </div>
+      ${!allowed ? html`<app-notice severity="error">没有权限查看或提交 SQL 审核。</app-notice>`
+        : this.instanceListError ? html`<app-notice severity="error">${this.instanceListError}
+          <button class="btn btn-refresh" @click=${() => this.loadInstances()}>重试</button></app-notice>`
+        : this.instanceListLoading ? html`<p role="status">正在读取数据库实例…</p>`
+        : this.requestedInstanceError ? html`<app-notice severity="error">${this.requestedInstanceError}</app-notice>`
+        : instance ? html`<sql-audit-tab .instanceId=${instance.id} .canView=${this.canViewAudit} .canSubmit=${this.canSubmitAudit}></sql-audit-tab>`
+        : html`<p>选择数据库实例后查看 SQL 审核。</p>`}
+    `;
+  }
+
   override render() {
     const instance = this.instances.find(i => i.id === this.selectedId);
+    if (this.showAudit) return this._renderAudit(instance);
+    if (!this.slideMonitoring) return html`<div class="toolbar">
+      ${this.canViewAudit || this.canSubmitAudit ? html`<a class="btn" href=${this._sectionHref(true)}>SQL 审核</a>` : nothing}
+      <app-notice severity="info">数据库直连仅在 AI 调查中提供。会话和慢查询可在数据库详情中查看。</app-notice>
+    </div>`;
     const r = this.activeTab?.result;
     return html`
       <div class="tab-bar">
@@ -1608,14 +1668,8 @@ export class SqlConsolePage extends LitElement {
 
       <div class="toolbar">
         ${this.returnTo ? html`<a class="btn" href=${this.returnTo}>返回实例详情</a>` : nothing}
-        <select id="sql-instance" aria-label="数据库实例"
-                ?disabled=${this.instanceListLoading || !this.instances.length}
-                @change=${(e: Event) => this._selectInstance(Number((e.target as HTMLSelectElement).value))}>
-          <option value="0" ?selected=${!instance}>选择数据库实例...</option>
-          ${this.instances.map(i => html`
-            <option value=${i.id} ?selected=${i.id === this.selectedId}>${i.name} (${i.db_type?.toUpperCase()} @ ${i.host}:${i.port})</option>
-          `)}
-        </select>
+        ${this.canViewAudit || this.canSubmitAudit ? html`<a class="btn" href=${this._sectionHref(true)}>SQL 审核</a>` : nothing}
+        ${this._instanceSelect(instance)}
         <select @change=${(e: Event) => { this.selectedDatabase = (e.target as HTMLSelectElement).value; }}
                 ?disabled=${!instance}>
           <option value="">选择数据库...</option>

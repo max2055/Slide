@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-vi.mock('./database-service.js', () => ({ databaseService: { getConnection: vi.fn() } }));
+vi.mock('./database-service.js', () => ({ databaseService: { getConnection: vi.fn(), ensureConnectionAlive: vi.fn() } }));
 vi.mock('./instance-database-service.js', () => ({ instanceDatabaseService: { getInstanceById: vi.fn() } }));
 vi.mock('./schema-database-service.js', () => ({ schemaDatabaseService: { saveSnapshot: vi.fn() } }));
 import { databaseService } from './database-service.js';
@@ -61,6 +61,15 @@ describe('#557 Oracle dictionary type semantics', () => {
     expect(saved()[0].column_type).toBe('NUMBER(12,3)');
   });
 });
+it('opens the registered diagnostic connection when a schema snapshot is the first request', async () => {
+  vi.mocked(databaseService.getConnection).mockReturnValueOnce(null)
+    .mockReturnValueOnce({ connected: true, db_type: 'oracle', oracleConnection: { execute } } as any);
+  vi.mocked(databaseService.ensureConnectionAlive).mockResolvedValueOnce(true);
+
+  expect(await schemaService.collectSchema(1)).toMatchObject({ tables: 1 });
+  expect(databaseService.ensureConnectionAlive).toHaveBeenCalledWith(1);
+});
+
 describe('#558 Oracle allocated table segments', () => {
   it('saves actual bytes from an owner-filtered aggregate including partitions', async () => {
     await schemaService.collectSchema(1);

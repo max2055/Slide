@@ -54,3 +54,33 @@ it.each(['/attention','/?tab=attention'])('preserves the investigation context o
     expect(new URLSearchParams(location.search).has('investigation')).toBe(false);
   } finally { history.replaceState({},'','/'); }
 });
+
+it.each(['/events?view=system', '/?tab=events&view=system'])('moves historical platform events from %s and carries the selected event', path => {
+  const from = new URL(path, location.origin);
+  from.searchParams.set('event', '8a3957d6-0fad-4ea8-8a74-3f5b5a8e7b44');
+  const result = canonicalWorkspaceUrl(from);
+  expect(result.pathname).toBe('/health');
+  expect(result.searchParams.get('view')).toBe('observations');
+  expect(result.searchParams.get('section')).toBe('internal-events');
+  expect(result.searchParams.get('event')).toBe(from.searchParams.get('event'));
+  expect(result.searchParams.has('tab')).toBe(false);
+  expect(canonicalWorkspaceUrl(result).href).toBe(result.href);
+});
+
+it('keeps canonical history return links usable while other platform returns stay out of scope', () => {
+  const original = '/events?view=system&event=8a3957d6-0fad-4ea8-8a74-3f5b5a8e7b44';
+  const migrated = workspaceReturnTo(original);
+  expect(migrated).toBe('/health?view=observations&event=8a3957d6-0fad-4ea8-8a74-3f5b5a8e7b44&section=internal-events');
+  expect(workspaceReturnTo(migrated)).toBe(migrated);
+  expect(workspaceReturnTo('/health?view=sandbox&section=internal-events')).toBeNull();
+});
+
+it('cleans internal event query parameters when leaving through the sidebar', async () => {
+  const { syncUrlWithTab } = await import('./app-settings.ts');
+  history.replaceState({}, '', '/health?view=observations&section=internal-events&event=record&component=api');
+  const host = { basePath: '', connected: false, tab: 'health-center', settings: {} } as any;
+  try {
+    syncUrlWithTab(host, 'events', false);
+    expect(location.pathname + location.search).toBe('/events');
+  } finally { history.replaceState({}, '', '/'); }
+});

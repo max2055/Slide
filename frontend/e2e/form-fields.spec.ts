@@ -299,6 +299,8 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
 
   test('active and aggregate alert filters retain names across selection and input', async ({ page }, info) => {
     await openPage(page, '/events', {
+      '/api/monitoring/hertzbeat/capabilities': { monitoringCutover: false },
+      '/api/monitoring/hertzbeat/events': { enabled: false, items: [], nextOffset: null },
       '/api/alerts': { items: [], total: 0, level_counts: {} },
       '/api/ai/analysis': [],
       '/api/servers': [{ id: 7, host: 'server-test' }],

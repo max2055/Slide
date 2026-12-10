@@ -13,7 +13,7 @@ import { canAccessSettingsItem, settingsItemById } from "./settings-navigation.t
 function runUpdate(_state: unknown) { /* noop */ }
 import { renderChatComposerSelectors, renderChatControls, renderChatMobileToggle, renderChatSessionSelect } from "./app-render.helpers.ts";
 import {
-  hasSlidePermission,
+  hasSlidePermission, sqlConsoleAccess,
 } from "./app-settings.ts";
 import type { AppViewState } from "./app-view-state.ts";
 import { loadAgents, saveAgentsConfig } from "./controllers/agents.ts";
@@ -85,7 +85,7 @@ const heavyViewLoaders: Partial<Record<AppViewState["tab"], () => Promise<unknow
   "operations-knowledge": () => import("./views/operations-knowledge.ts"),
   investigations: () => Promise.all([import("./views/workbench.ts"), import("./views/investigations.ts")]),
   events: () => Promise.all([import("./views/event-center.ts"), import("./views/alerts.ts"), import("./views/event-management.ts")]),
-  alerts: () => import("./views/alerts.ts"),
+  alerts: () => import("./views/event-center.ts"),
   reports: () => import("./views/reports.ts"),
   "audit-center": () => import("./views/audit-center.ts"),
   "health-center": () => Promise.all([import("./views/platform-status.ts"), import("./views/health-center.ts"), import("./views/platform-observations.ts")]),
@@ -251,6 +251,8 @@ export function renderApp(state: AppViewState) {
   const basePath = normalizeBasePath(state.basePath ?? "");
   const legacyUsage = state.tab === "llm-usage";
   const legacyPermissions = state.userPermissions ?? loadPermissionsFromStorage();
+  const monitoringMode = state.monitoringMode ?? 'slide';
+  const slideMonitoring = monitoringMode === 'slide';
   const canViewUsage = canAccessSettingsItem(settingsItemById("usage")!, legacyPermissions);
   const resolveSelectedAgentId = () =>
     state.agentsSelectedId ??
@@ -262,10 +264,12 @@ export function renderApp(state: AppViewState) {
   const toolsPanelUsesActiveSession = Boolean(
     resolvedAgentId && activeSessionAgentId && resolvedAgentId === activeSessionAgentId,
   );
+  const sqlAccess = sqlConsoleAccess(legacyPermissions);
   const canAccessTab = (tab: import("./navigation.ts").Tab) => {
     if (tab === 'investigations') {
       return hasSlidePermission(legacyPermissions, 'chat:view') || hasSlidePermission(legacyPermissions, 'operations:actions:view');
     }
+    if (tab === 'sql-console') return sqlAccess.canQuery || sqlAccess.canViewAudit || sqlAccess.canSubmitAudit;
     const required = TAB_REQUIRED_PERMISSIONS[tab];
     return !required || hasSlidePermission(legacyPermissions, required);
   };
@@ -785,24 +789,24 @@ export function renderApp(state: AppViewState) {
         ${state.tab === 'operations-knowledge' ? html`<operations-knowledge .permissions=${state.userPermissions ?? loadPermissionsFromStorage()}></operations-knowledge>` : nothing}
         ${state.tab === 'investigations' ? html`<workbench-page .client=${state.client} .permissions=${state.userPermissions ?? loadPermissionsFromStorage()}></workbench-page>` : nothing}
         ${state.tab === "instances-db"
-          ? html`<instances-page></instances-page>`
+          ? html`<instances-page .slideMonitoring=${slideMonitoring}></instances-page>`
           : nothing}
         ${state.tab === "servers"
-          ? html`<servers-page></servers-page>`
+          ? html`<servers-page .slideMonitoring=${slideMonitoring}></servers-page>`
           : nothing}
         ${state.tab === "server-detail"
-          ? html`<server-detail .serverId=${state.serverId}></server-detail>`
+          ? html`<server-detail .serverId=${state.serverId} .slideMonitoring=${slideMonitoring}></server-detail>`
           : nothing}
         ${state.tab === "network-devices"
-          ? html`<network-devices-page></network-devices-page>`
+          ? html`<network-devices-page .slideMonitoring=${slideMonitoring}></network-devices-page>`
           : nothing}
         ${state.tab === "network-device-detail"
-          ? html`<network-device-detail .deviceId=${state.networkDeviceId}></network-device-detail>`
+          ? html`<network-device-detail .deviceId=${state.networkDeviceId} .slideMonitoring=${slideMonitoring}></network-device-detail>`
           : nothing}
         ${state.tab === "instance-detail"
-          ? html`<instance-detail-page></instance-detail-page>`
+          ? html`<instance-detail-page .slideMonitoring=${slideMonitoring}></instance-detail-page>`
           : nothing}
-        ${state.tab === "alerts"
+        ${state.tab === "alerts" && slideMonitoring
           ? html`<alerts-page></alerts-page>`
           : nothing}
         ${state.tab === "schema"
@@ -812,7 +816,7 @@ export function renderApp(state: AppViewState) {
           ? html`<index-management-page></index-management-page>`
           : nothing}
         ${state.tab === "settings"
-          ? html`<settings-shell></settings-shell>`
+          ? html`<settings-shell .monitoringMode=${monitoringMode} .loadMonitoringMode=${state.loadMonitoringMode}></settings-shell>`
           : nothing}
         ${state.tab === "llm-config"
           ? html`<llm-config-page></llm-config-page>`
@@ -845,7 +849,7 @@ export function renderApp(state: AppViewState) {
           ? html`<feedback-page></feedback-page>`
           : nothing}
         ${state.tab === "sql-console"
-          ? html`<sql-console-page></sql-console-page>`
+          ? html`<sql-console-page .slideMonitoring=${slideMonitoring} .canQuery=${sqlAccess.canQuery} .canViewAudit=${sqlAccess.canViewAudit} .canSubmitAudit=${sqlAccess.canSubmitAudit}></sql-console-page>`
           : nothing}
         ${state.tab === "approval"
           ? html`<approval-dashboard></approval-dashboard>`
@@ -854,10 +858,11 @@ export function renderApp(state: AppViewState) {
           ? html`<reports-page></reports-page>`
           : nothing}
         ${state.tab === "metric-registry"
-          ? html`<metric-settings></metric-settings>`
+          ? html`<metric-settings .monitoringMode=${monitoringMode} .loadMonitoringMode=${state.loadMonitoringMode}></metric-settings>`
           : nothing}
-        ${state.tab === "events"
-          ? html`<event-center-page .permissions=${state.userPermissions ?? loadPermissionsFromStorage()}></event-center-page>`
+        ${state.tab === "events" || state.tab === "alerts" && !slideMonitoring
+          ? html`<event-center-page .permissions=${legacyPermissions} .monitoringMode=${monitoringMode}
+              .loadMonitoringMode=${state.loadMonitoringMode}></event-center-page>`
           : nothing}
         ${state.tab === "audit-center"
           ? html`<audit-center-page></audit-center-page>`

@@ -96,6 +96,7 @@ export class AlertList extends LitElement {
   @property({ type: Boolean }) loading = false;
   @property() error: string | null = null;
   @property() activeListTab: 'active' | 'recovered' = 'active';
+  @property({ attribute: false }) singleList = false;
   @property() filterSeverity = '';
   @property() filterTargetType = '';
   @property({ type: Number }) filterServerId: number | null = null;
@@ -137,7 +138,7 @@ export class AlertList extends LitElement {
     const totalPages = Math.max(1, Math.ceil(this.total / this.pageSize));
 
     return html`
-      <div style="display:grid;gap:var(--space-md);grid-template-columns:repeat(auto-fit,minmax(128px,1fr));margin-bottom:var(--space-xl)">
+      ${this.singleList ? nothing : html`<div style="display:grid;gap:var(--space-md);grid-template-columns:repeat(auto-fit,minmax(128px,1fr));margin-bottom:var(--space-xl)">
         <stat-card label="活跃紧急告警（P0）" .value=${String(this.stats.p0 ?? '未知')} variant="danger" hint="最高优先级"></stat-card>
         <stat-card label="活跃严重告警" .value=${String(this.stats.critical ?? '未知')} variant="danger"></stat-card>
         <stat-card label="总告警数" .value="${this.stats.total ?? 0}" hint="活跃 + 已结束"></stat-card>
@@ -156,6 +157,8 @@ export class AlertList extends LitElement {
         <button class="tab ${this.activeListTab === 'active' ? 'active' : ''}" @click=${() => this._emit('alert-list-tab-change', { tab: 'active' })}>活跃告警<span class="tab-badge">${this.statsActiveTotal}</span></button>
         <button class="tab ${this.activeListTab === 'recovered' ? 'active' : ''}" @click=${() => this._emit('alert-list-tab-change', { tab: 'recovered' })}>已结束<span class="tab-badge" style="background:var(--ok-subtle);color:var(--ok);">${this.statsResolved}</span></button>
       </div>
+
+      `}
 
       <div class="card" style="background:var(--card);border:1px solid var(--border);border-radius:var(--radius-lg);overflow:hidden;">
         <div class="toolbar">
@@ -206,7 +209,7 @@ export class AlertList extends LitElement {
             <div class="empty__content">
               <div class="empty__icon">${this.activeListTab === 'recovered' ? icons['check-circle'] : icons['party-popper']}</div>
               <div class="empty__title">${this.total > 0 ? '本页没有匹配的告警' : this.filterSeverity ? '没有匹配等级的告警' : this.activeListTab === 'recovered' ? '暂无已结束的告警' : '暂无活跃告警'}</div>
-              <div class="empty__desc">${this.total > 0 ? '可调整本页筛选或查看其他页' : this.filterSeverity ? '请选择其他等级或查看全部告警' : this.activeListTab === 'recovered' ? '显示已恢复或关闭的告警' : '当前范围没有活跃告警记录'}</div>
+              <div class="empty__desc">${this.total > 0 ? '可调整本页筛选或查看其他页' : this.filterSeverity ? '请选择其他等级或查看全部告警' : this.activeListTab === 'recovered' ? (this.singleList ? '当前范围没有已恢复告警' : '显示已恢复或关闭的告警') : '当前范围没有活跃告警记录'}</div>
             </div>
           </div>
         `}

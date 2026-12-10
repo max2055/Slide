@@ -74,6 +74,7 @@ import { type ChatAttachment, type ChatQueueItem, type CronFormState } from "./u
 import { generateUUID } from "./uuid.ts";
 import { buildNavigationUrl } from "./app-navigation.ts";
 import { SESSION_EXPIRED_EVENT, apiClient, isSessionExpiryInProgress } from "../../api/index.ts";
+import { readMonitoringMode, type MonitoringMode } from "./controllers/monitoring-mode.js";
 
 declare global {
   interface Window {
@@ -112,6 +113,20 @@ export class SlideApp extends LitElement {
   @state() password = "";
   @state() loginShowGatewayPassword = false;
   userPermissions: Set<string> | null = null;
+  @state() monitoringMode: MonitoringMode = 'checking';
+  private monitoringModeRequest?: { session: number };
+  loadMonitoringMode = async () => {
+    if (!this.isConnected || !apiClient.getToken()) return;
+    const session = apiClient.getSessionContext();
+    if (this.monitoringModeRequest?.session === session && this.monitoringMode !== 'unavailable') return;
+    const request = { session };
+    this.monitoringModeRequest = request;
+    this.monitoringMode = 'checking';
+    const mode = await readMonitoringMode().catch(() => 'unavailable' as const);
+    if (this.monitoringModeRequest === request && session === apiClient.getSessionContext() && this.isConnected) {
+      this.monitoringMode = mode;
+    }
+  };
   @state() tab: Tab = "chat";
   basePath = "";
   @state() onboarding = resolveOnboardingMode();
@@ -485,6 +500,7 @@ export class SlideApp extends LitElement {
     clearChatViewCaches();
     this.userPermissions = new Set((e as CustomEvent).detail.permissions);
     this.permissionsError = null;
+    void this.loadMonitoringMode();
     this.requestUpdate();
   };
 
@@ -517,6 +533,7 @@ export class SlideApp extends LitElement {
     if (!hasJwt) {
       try { localStorage.removeItem('slide.control.session_token.v1'); } catch { /* Storage can be denied at startup. */ }
     }
+    if (hasJwt) void this.loadMonitoringMode();
 
     this.onSlashAction = (action: string) => {
       switch (action) {
@@ -568,6 +585,7 @@ export class SlideApp extends LitElement {
   }
 
   disconnectedCallback() {
+    this.monitoringModeRequest = undefined;
     this.unsubscribeBranding?.();
     this.unsubscribeBranding = undefined;
     window.removeEventListener("slide-navigate", this.navigateHandler);
@@ -594,6 +612,8 @@ export class SlideApp extends LitElement {
     this.hello = null;
     this.permissionsError = null;
     this.userPermissions = null;
+    this.monitoringMode = 'checking';
+    this.monitoringModeRequest = undefined;
     localStorage.removeItem('token');
     localStorage.removeItem('refreshToken');
     localStorage.removeItem('permissions');

@@ -28,6 +28,7 @@ it.each(cases)('%s has one refresh for inventory and stored metrics, and columns
   let holdMetrics = false;
   authFetch.mockImplementation(async (url: string) => {
     if (url === '/api/resources/overview') return response({ items: [] });
+    if (url.endsWith('/monitoring-summary')) return response({ items: [{ id: entry.id, source: 'slide' }] });
     if (url === endpoint) return response([entry]);
     if (url === '/api/metrics/query') return holdMetrics ? new Promise(resolve => { finish = resolve; }) : response({}, 503);
     throw new Error(`Unexpected request ${url}`);
@@ -52,7 +53,11 @@ it.each(cases)('%s has one refresh for inventory and stored metrics, and columns
   expect(refresh.disabled).toBe(true);
   finish!(response({}, 503));
   await vi.waitFor(() => expect(refresh.disabled).toBe(false));
-  expect(authFetch.mock.calls.map(call => call[0])).toEqual([endpoint, '/api/resources/overview', '/api/metrics/query', `/api/metrics/config/resources/${tag === 'instances-page' ? 'instance' : tag === 'servers-page' ? 'server' : 'network_device'}/1/status`]);
+  const type = tag === 'instances-page' ? 'instance' : tag === 'servers-page' ? 'server' : 'network_device';
+  expect(authFetch.mock.calls.map(call => call[0]).sort()).toEqual([
+    endpoint, ...(tag === 'instances-page' ? ['/api/monitoring/hertzbeat/capabilities'] : []), '/api/resources/overview', `/api/resources/${type.replace('_', '-')}/hertzbeat/monitoring-summary`,
+    '/api/metrics/query', `/api/metrics/config/resources/${type}/1/status`,
+  ].sort());
   expect(table.shadowRoot.querySelector('.desktop-resources app-data-table').columns.slice(0, 2).map((c: any) => c.label)).toEqual(['选择', '序号']);
   if (tag === 'servers-page') {
     const cell = table.shadowRoot.querySelector('.desktop-resources app-data-table tbody td:nth-child(3)');

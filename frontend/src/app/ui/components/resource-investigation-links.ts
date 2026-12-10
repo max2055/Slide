@@ -1,9 +1,10 @@
-import { detailWindow, resourceContextUrl, detailReturnUrl } from './resource-detail-context.js';
+import { detailWindow, resourceContextUrl, detailReturnUrl, type DetailWindow } from './resource-detail-context.js';
 import { investigationEntryHref } from '../controllers/investigation-entry.js';
 import { LitElement, css, html, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { investigationApi, investigationErrorText, type InvestigationList } from '../controllers/investigation-api.ts';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
+import { readHertzBeatEventPage } from '../controllers/monitoring-events-api.js';
 
 export type ResourceType = 'instance' | 'server' | 'network_device';
 export function resourceDetailUrl(type: ResourceType, id: number) {
@@ -14,13 +15,19 @@ export function resourceDetailUrl(type: ResourceType, id: number) {
 export class ResourceInvestigationLinks extends LitElement {
   @property() resourceType: ResourceType = 'instance';
   @property({ type: Number }) resourceId = 0;
+  @property({ attribute: false }) monitoringEvents = false;
   @state() private items: InvestigationList['items'] = [];
   @state() private total: number | null = null;
   @state() private hasMore = false;
   @state() private loading = false;
   @state() private error = '';
+  @state() private recent?: { resource: string; range: DetailWindow; total?: number };
+  private recentRequest?: AbortController;
   private generation = 0;
-  private invalidate = () => { ++this.generation; this.items = []; this.total = null; this.hasMore = false; this.error = '权限已变更，请重新加载。'; this.loading = false; };
+  private invalidate = () => {
+    ++this.generation; this.items = []; this.total = null; this.hasMore = false; this.error = '权限已变更，请重新加载。'; this.loading = false;
+    this.recentRequest?.abort(); this.recent = undefined;
+  };
   static styles = [sharedBtnStyles, css`
     :host { display:inline-flex; align-items:center; min-width:0; }
     .ctx-links { display:flex; align-items:center; flex-wrap:wrap; gap:4px; }
@@ -65,6 +72,24 @@ export class ResourceInvestigationLinks extends LitElement {
   }
   protected updated(changed: Map<string, unknown>) {
     if (changed.has('resourceId') || changed.has('resourceType')) void this.load();
+    if (changed.has('resourceId') || changed.has('resourceType') || changed.has('monitoringEvents')) void this.refreshRecentEvents();
+  }
+  async refreshRecentEvents() {
+    this.recentRequest?.abort();
+    const { resourceType: type, resourceId: id } = this;
+    if (!this.monitoringEvents || !this.isConnected || !Number.isSafeInteger(id) || id <= 0) return;
+    const request = new AbortController();
+    this.recentRequest = request;
+    const to = Date.now();
+    const range = { from: new Date(to - 86_400_000).toISOString(), to: new Date(to).toISOString() };
+    const resource = `${type}:${id}`;
+    this.recent = { resource, range };
+    try {
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]);
+      const page = await readHertzBeatEventPage({ kind: 'alert', window: { resource: { type, id }, ...range } }, 1, 0, signal);
+      if (!request.signal.aborted && this.monitoringEvents && type === this.resourceType && id === this.resourceId && page.enabled
+        && page.upstreamStatus === 'fresh') this.recent = { resource, range, total: page.total };
+    } catch { /* The detail window can report the current read failure. */ }
   }
   private async load() {
     const generation = ++this.generation;
@@ -84,6 +109,7 @@ export class ResourceInvestigationLinks extends LitElement {
   private windowChanged = (e: Event) => { const d=(e as CustomEvent).detail;if(d?.type===this.resourceType&&d?.id===this.resourceId){this.requestUpdate();} };
   render() {
     const range = detailWindow(this.resourceType, this.resourceId);
+    const recent = this.monitoringEvents && this.recent?.resource === `${this.resourceType}:${this.resourceId}` ? this.recent : undefined;
     const context = {
       schemaVersion: 1 as const,
       resourceRefs: [{ type: this.resourceType, id: this.resourceId, role: 'primary' as const }],
@@ -91,7 +117,9 @@ export class ResourceInvestigationLinks extends LitElement {
       returnTo: detailReturnUrl(this.resourceType, this.resourceId, range),
     };
     return html`<div class="ctx-links" role="region" aria-label="资源上下文">
-      <a class="ctx-link" href=${resourceContextUrl(this.resourceType, this.resourceId, 'events', range)}>事件</a>
+      <a class="ctx-link" href=${resourceContextUrl(this.resourceType, this.resourceId, 'events', recent?.range ?? range, range)}
+        title=${recent ? '查看最近 24 小时内的资源告警事件' : '查看资源事件'}>
+        ${recent ? '近期事件' : '事件'}${recent?.total ? html`<span class="ctx-pill">${recent.total}</span>` : nothing}</a>
       <a class="ctx-link" href=${resourceContextUrl(this.resourceType, this.resourceId, 'audit-center', range)}>审计</a>
       ${!this.loading && !this.error && this.items.length > 0 ? html`
         <a class="ctx-link" title=${`最近调查：${this.items[0].title}${this.hasMore && this.total === null ? '（仅展示前 5 条）' : ''}`}

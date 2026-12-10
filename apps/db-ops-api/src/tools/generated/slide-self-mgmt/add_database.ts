@@ -1,3 +1,5 @@
+import { hertzBeatMonitoringCutoverEnabled } from '../../../monitoring/hertzbeat/cutover.js';
+import { managedMysql84Enabled } from '../../../monitoring/hertzbeat/managed-bindings.js';
 /**
  * 添加数据库工具
  *
@@ -128,6 +130,10 @@ export const addDatabaseTool: AnyAgentTool = {
         return hasInstanceAccess(actor, existing.id)
           ? disclosedNameConflict(existing.id, existing.name)
           : concealedOccupancyDenial();
+      }
+      if (hertzBeatMonitoringCutoverEnabled() || (typedArgs.db_type === 'mysql' && managedMysql84Enabled())) {
+        return { success: false, status: 'error', error: '请从 Slide 数据库资源表单新增实例；支持试采的类型可在表单中试采',
+          errorCode: 'MANAGED_MONITOR_CREATE_REQUIRED' };
       }
       let password = '';
       if (typedArgs.credential_ref) {

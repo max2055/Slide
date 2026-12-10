@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 const { authFetch } = vi.hoisted(() => ({ authFetch: vi.fn() }));
 vi.mock('../../../api/index.js', () => ({ authFetch }));
+import { readHertzBeatListMetrics } from './hertzbeat-list-metrics.js';
 import { bulkSelection } from './metric-bulk-selection.js';
 import { ResourceMetricsTable } from './resource-metrics-table.js';
 import { collectionState, metricSummary, diskSummary } from './resource-metric-summary.js';
@@ -10,6 +11,62 @@ const sample = (value: number | null = 0, state = 'available'): any => ({ profil
 const response = (data: unknown, status = 200) => ({ ok: status === 200, status, json: async () => data });
 const mount = async (count = 1) => { const el = new ResourceMetricsTable(); el.entries = Array.from({ length: count }, (_, i) => ({ id: i + 1, type: i % 2 ? null : 'MySQL', version: '8' })); document.body.append(el); await el.updateComplete; return el as any; };
 afterEach(() => { document.body.replaceChildren(); authFetch.mockReset(); bulkSelection.clear(); sessionStorage.clear(); history.replaceState({}, '', '/'); });
+it('loads optional metrics only for visible columns and associated resources in cutover mode', async () => {
+  const time = Date.now() - 1000;
+  const revision = '1'.repeat(64);
+  authFetch.mockImplementation(async (path: string) => {
+    if (path.endsWith('/monitoring-summary')) return response({ items: [
+      { id: 1, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: time, alert: 'clear' }, { id: 2, source: 'none' },
+    ] });
+    if (path.endsWith('/1/hertzbeat/metrics')) return response({ source: 'hertzbeat', catalogRevision: revision,
+      groups: [{ id: 'status', label: '状态', columns: [{ id: 'uptime', label: '运行时间', unit: 's', type: 'number' }] }] });
+    if (path.endsWith('/1/hertzbeat/metrics/query')) return response({ code: 0, data: {
+      operation: 'latest-group', metricId: 'status', status: 'stale', time, rows: [{ dimension: null, values: [0] }],
+    } });
+    throw Error(`unexpected request: ${path}`);
+  });
+  const el = new ResourceMetricsTable();
+  el.slideMonitoring = false;
+  el.entries = [{ id: 1, type: 'MySQL', version: '8' }, { id: 2 }];
+  document.body.append(el);
+  const table = () => el.shadowRoot!.querySelector('app-data-table')!;
+  await vi.waitFor(() => expect(table().textContent).toContain('采集正常'));
+  expect(authFetch.mock.calls.map(([path]) => path)).toEqual(['/api/resources/instance/hertzbeat/monitoring-summary']);
+  expect(el.shadowRoot?.querySelector('[aria-label="批量采集配置"]')).toBeNull();
+  expect(el.shadowRoot?.textContent).not.toContain('Slide 采集配置');
+  el.openColumnSettings();
+  await el.updateComplete;
+  for (const label of Array.from(el.shadowRoot!.querySelectorAll('.column-choice'))) {
+    if (['数据库大小', '运行时长'].includes(label.textContent!.trim())) label.querySelector('input')!.click();
+  }
+  await vi.waitFor(() => expect(table().textContent).toContain('0 秒（已过期）'));
+  const rows = table().querySelectorAll('tbody tr');
+  expect(rows[0].textContent).toContain('未采集此项');
+  expect(rows[1].lastElementChild?.textContent).toContain('未监控');
+  expect(authFetch.mock.calls.map(([path]) => path)).toEqual([
+    '/api/resources/instance/hertzbeat/monitoring-summary', '/api/resources/instance/1/hertzbeat/metrics',
+    '/api/resources/instance/1/hertzbeat/metrics/query',
+  ]);
+  expect(JSON.parse(String(authFetch.mock.calls.at(-1)?.[1].body))).toEqual({
+    operation: 'latest-group', metricId: 'status', catalogRevision: revision,
+  });
+});
+it('projects approved database summaries using byte and second units', async () => {
+  const time = Date.now() - 1000;
+  const fields = [
+    { id: 'database-size', label: '当前数据库大小', columns: [{ id: 'size-bytes', label: '大小', type: 'number', unit: 'B' }] },
+    { id: 'instance-uptime', label: '实例运行时长', columns: [{ id: 'uptime-seconds', label: '时长', type: 'number', unit: 's' }] },
+  ];
+  authFetch.mockImplementation(async (path: string, init: RequestInit) => {
+    if (!path.endsWith('/query')) return response({ source: 'hertzbeat', catalogRevision: '1'.repeat(64), groups: fields });
+    const { metricId } = JSON.parse(String(init.body));
+    return response({ code: 0, data: { operation: 'latest-group', metricId, status: 'available', time,
+      rows: [{ dimension: null, values: [metricId === 'database-size' ? '16384' : '3660'] }] } });
+  });
+  const cells = await readHertzBeatListMetrics('instance', 1, ['database_size', 'uptime'], new AbortController().signal);
+  expect(cells.database_size).toMatchObject({ text: '16 KiB', title: expect.stringContaining('当前数据库大小'), sample: true });
+  expect(cells.uptime).toMatchObject({ text: '1 小时 1 分钟', sample: true });
+});
 it('distinguishes zero from missing and retains stale and partial evidence', () => {
   expect(metricSummary(sample(), 'db.uptime_seconds')).toBe('0 天 0 小时');
   expect(collectionState(sample())).toBe('available');
@@ -61,7 +118,7 @@ it('clears cached values immediately when permissions change and rejects in-flig
   const el = await mount(); await vi.waitFor(() => expect(el.pending).toBe(false));
   expect(el.rows.get(1).result).toBeDefined();
   let release!: (value: unknown) => void;
-  authFetch.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+  authFetch.mockImplementation((url: string) => url === '/api/metrics/query' ? new Promise(resolve => { release = resolve; }) : Promise.resolve(response({items: []})));
   const loading = el.load(true);
   window.dispatchEvent(new Event('slide-permissions-loaded'));
   release(response(sample(999))); await loading;
@@ -133,7 +190,7 @@ it('keeps an actually bound linux-basic object bound when its core columns are n
   await vi.waitFor(() => expect(el.pending).toBe(false)); await el.updateComplete;
   const table = el.shadowRoot.querySelector('.desktop-resources app-data-table'); await table.updateComplete;
   el.hiddenColumns = el.hiddenColumns.filter((key: string) => key !== 'binding'); await el.updateComplete; await table.updateComplete;
-  expect(table.textContent).toContain('已绑定'); expect(table.textContent).toContain('最近采集成功'); expect(table.textContent).not.toContain('未绑定');
+  expect(table.textContent).toContain('已绑定'); expect(table.textContent).toContain('Slide 采集配置'); expect(table.textContent).not.toContain('未绑定');
 });
 
 it('marks capacity unsupported only when all providers reject the actual version', () => {
@@ -155,21 +212,26 @@ it('keeps the eight business columns fixed even with obsolete hidden-column choi
   el.hiddenColumns = ['name', 'version', 'address', 'health', 'collection', 'last_collection', 'actions', ...el.defaultHiddenColumns];
   await el.updateComplete; await vi.waitFor(() => expect(el.pending).toBe(false)); await el.updateComplete;
   const table = el.shadowRoot.querySelector('app-data-table'); await table.updateComplete;
-  expect(table.columns.map((c: any) => c.label)).toEqual(['选择', '序号', '实例', '地址', '版本', '观测健康', '采集状态', '最近成功采集', '操作']);
+  expect(table.columns.map((c: any) => c.label)).toEqual(['选择', '序号', '实例', '地址', '版本', '监控状态', '最近有效样本', '操作']);
   expect(table.querySelector('tbody td:nth-child(5)').textContent).toContain('未知');
-  expect(table.textContent).toContain('未知 · 已过期');
+  expect(table.textContent).toContain('待检查');
   expect(el.shadowRoot.querySelector('.mobile-resources')).toBeNull();
   expect(el.shadowRoot.querySelector('.scroll').getAttribute('tabindex')).toBe('0');
 });
 
-it('uses formal last_success_at independently of metric transport and last_attempt_at', async () => {
+it('uses an authorized HertzBeat sample time without reusing Slide collection success or attempt time', async () => {
   const status = collectionStatus();
   status.collection = { state: 'failed', in_flight: false, last_success_at: '2026-10-20T03:04:05Z', last_attempt_at: '2026-10-21T05:06:07Z' };
-  authFetch.mockImplementation(async (url: string) => url.endsWith('/status') ? response(status) : response({}, 503));
+  const sampleAt = Date.parse('2026-10-21T05:00:00Z');
+  authFetch.mockImplementation(async (url: string) => url.endsWith('/status') ? response(status)
+    : url.endsWith('/monitoring-summary') ? response({ items: [{ id: 1, source: 'hertzbeat', task: 'up', sample: 'stale', sampleAt, alert: 'unknown' }] })
+      : response({}, 503));
   const el = await mount(); await vi.waitFor(() => expect(el.pending).toBe(false)); await el.updateComplete;
   const table = el.shadowRoot.querySelector('app-data-table'); await table.updateComplete;
-  expect(table.querySelector('time')?.getAttribute('datetime')).toBe(status.collection.last_success_at);
-  expect(table.querySelector('time')?.getAttribute('datetime')).not.toBe(status.collection.last_attempt_at);
+  expect(table.querySelector('time')?.getAttribute('datetime')).toBe(new Date(sampleAt).toISOString());
+  expect(table.textContent).toContain('样本已过期');
+  expect(table.textContent).not.toContain('HertzBeat');
+  expect(table.querySelectorAll('time')).toHaveLength(1);
   expect(table.rows[0].row_number).toBe(1);
 });
 
@@ -182,21 +244,22 @@ it('requires observation evidence for server health and renders the unified 4-st
     { resource: { type: 'server', id: 3 }, status: 'warning', observedAt: freshAt, freshness: 'fresh', quality: 'good', gaps: [], unresolvedAlerts: 1, alertSeverity: 'warning' },
     { resource: { type: 'server', id: 4 }, status: 'critical', observedAt: staleAt, freshness: 'stale', quality: 'good', gaps: [], unresolvedAlerts: 2, alertSeverity: 'critical' },
   ];
-  authFetch.mockImplementation(async (url: string) => url.endsWith('/overview') ? response({ items }) : response({}, 503));
+  authFetch.mockImplementation(async (url: string) => url.endsWith('/overview') ? response({ items })
+    : url.endsWith('/monitoring-summary') ? response({ items: items.map(item => ({ id: item.resource.id, source: 'slide' })) }) : response({}, 503));
   const el = await mount(4); el.resourceType = 'server'; el.columns = [{ key: 'health', label: '观测健康' }];
-  await el.updateComplete; await vi.waitFor(() => expect(el.observations.size).toBe(4)); await el.updateComplete;
+  await el.updateComplete; await vi.waitFor(() => { expect(el.observations.size).toBe(4); expect(el.monitoring.size).toBe(4); }); await el.updateComplete;
   const table = el.shadowRoot.querySelector('app-data-table'); await table.updateComplete;
   const badges = [...table.querySelectorAll('app-badge')];
   const badgeText = (el: Element) => [...el.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent ?? '').join('').trim();
   expect(badges.map((b: Element) => [b.getAttribute('variant'), badgeText(b)])).toEqual([
-    ['muted', '待确认 · 已过期'],
+    ['warn', '样本已过期'],
     ['ok', '正常'],
     ['warn', '警告 (1)'],
     ['danger', '严重告警 (2)'],
   ]);
   window.dispatchEvent(new Event('slide-permissions-loaded')); await el.updateComplete; await table.updateComplete;
   expect(el.observations.size).toBe(0);
-  expect(table.querySelector('.cell-value').getAttribute('aria-label')).toContain('时间未知');
+  expect(table.querySelector('.cell-value').getAttribute('aria-label')).toContain('待检查');
 });
 
 it('expands tools for selections across pages and resource types, then collapses after clearing', async () => {
@@ -226,4 +289,41 @@ it('upgrades the old automatic all-column default while retaining explicit curre
   sessionStorage.setItem('resource-list:instance', JSON.stringify({ page: 1, hiddenColumns: [], densityVersion: 2 }));
   const current = await mount(); await current.updateComplete;
   expect(current.hiddenColumns).toEqual([]);
+});
+
+it('filters all inventory pages by simplified monitoring status with compact authorized batches', async () => {
+  const batches: number[][] = [];
+  authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/monitoring-summary')) {
+      const { ids } = JSON.parse(String(init?.body));
+      batches.push(ids);
+      return response({ items: ids.map((id: number) => ({ id, source: 'hertzbeat', task: 'up',
+        sample: id === 24 ? 'unknown' : 'fresh', sampleAt: id === 24 ? null : Date.now(), alert: 'unknown' })) });
+    }
+    return response({}, 503);
+  });
+  const el = await mount(25);
+  await vi.waitFor(() => expect(el.pending).toBe(false));
+  el.statusFilter = 'unknown';
+  await el.updateComplete;
+  await vi.waitFor(() => expect(el.filtered.map((entry: { id: number }) => entry.id)).toEqual([24]));
+  const table = el.shadowRoot.querySelector('app-data-table'); await table.updateComplete;
+  expect(table.textContent).toContain('待检查');
+  expect(table.querySelector('.cell-value').getAttribute('title')).toContain('样本状态未知');
+  expect(batches).toHaveLength(2);
+  expect(batches.map(ids => ids.length)).toEqual([20, 5]);
+});
+
+it('shows an unassociated resource after cutover without a legacy Slide state or sample', async () => {
+  authFetch.mockImplementation(async (url: string) => url.endsWith('/monitoring-summary')
+    ? response({ items: [{ id: 1, source: 'none' }] })
+    : url.endsWith('/overview') ? response({ items: [{ resource: { id: 1, type: 'instance' }, status: 'online',
+      observedAt: new Date().toISOString(), freshness: 'fresh', quality: 'good', gaps: [], unresolvedAlerts: 0 }] }) : response({}, 503));
+  const el = await mount(); await vi.waitFor(() => expect(el.pending).toBe(false)); await el.updateComplete;
+  const table = el.shadowRoot.querySelector('app-data-table'); await table.updateComplete;
+  expect(table.textContent).toContain('未监控');
+  expect(table.querySelector('.cell-value').getAttribute('title')).toContain('未关联监控任务');
+  expect(table.textContent).not.toContain('Slide');
+  expect(table.querySelector('time')).toBeNull();
+  expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/overview'))).toBe(false);
 });

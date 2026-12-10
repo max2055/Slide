@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./out-tsc/slide-viewer",
+    "types": []
+  },
+  "files": ["src/slide-viewer/main.ts"]
+}

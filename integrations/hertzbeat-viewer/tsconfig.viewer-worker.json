@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./out-tsc/slide-viewer-worker",
+    "lib": ["es2020", "webworker"],
+    "types": []
+  },
+  "files": ["src/app/routes/monitor/monitor-data-chart/monitor-data-chart.worker.ts"]
+}

@@ -19,6 +19,8 @@ it("uses exact existing window and resource while removing stale other-resource 
   );
   const range = detailWindow("server", 9);
   const url = new URL(resourceContextUrl("server", 9, "events", range), location.origin);
+  expect(url.pathname).toBe("/events");
+  expect(url.searchParams.has("tab")).toBe(false);
   expect(url.searchParams.get("resource")).toBe("server:9");
   expect(url.searchParams.get("from")).toBe(range.from);
   expect(url.searchParams.get("to")).toBe(range.to);

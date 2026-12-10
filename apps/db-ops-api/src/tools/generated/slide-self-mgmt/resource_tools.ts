@@ -4,6 +4,7 @@ import { resourceDiagnosticService } from '../../../resources/resource-diagnosti
 import type { ResourceRef, ResourceType } from '../../../resources/types.js';
 import { evidenceService } from '../../../evidence/evidence-service.js';
 import { createEvidenceEvaluationTools } from '../../../evidence/evidence-tools.js';
+import { investigationMonitoringEnabled, monitoringToolFailure, readInvestigationMetrics } from '../../../monitoring/hertzbeat/investigation-monitoring.js';
 
 function actorOrError(context?: ToolExecutionContext): ToolResult<never> | null {
   return context?.actor ? null : { success: false, error: '缺少已认证的操作员上下文', errorCode: 'MISSING_ACTOR' };
@@ -47,6 +48,18 @@ export const getResourceObservationsTool: AnyAgentTool = {
     const missing = actorOrError(context); if (missing) return missing;
     const ref = refFrom(args); if (!ref) return invalidRef();
     const metricIds = Array.isArray(args.metricIds) ? args.metricIds.filter((id): id is string => typeof id === 'string') : undefined;
+    if (investigationMonitoringEnabled()) {
+      const limit = args.limit ?? 20;
+      if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 100
+        || args.metricIds !== undefined && (!metricIds || !metricIds.length || metricIds.length > 32
+          || metricIds.length !== (args.metricIds as unknown[]).length || metricIds.some(id => !/^[a-z][a-z0-9_.-]{0,127}$/.test(id)))) {
+        return { success: false, errorCode: 'INVALID_ARGUMENTS', error: '监控指标 ID 或数量上限无效' };
+      }
+      try {
+        const data = await readInvestigationMetrics(context!.actor!, ref, { ids: metricIds, limit, signal: context?.signal });
+        return { success: true, status: data.status === 'available' ? 'success' : 'warning', data };
+      } catch (error) { return monitoringToolFailure(error); }
+    }
     try { return { success: true, data: { resource: ref, observations: await resourceDiagnosticService.getObservations(context!.actor!, ref, { metricIds, limit: typeof args.limit === 'number' ? args.limit : undefined }) } }; }
     catch (error) { return { success: false, error: error instanceof Error ? error.message : '观测不可用', errorCode: 'RESOURCE_OBSERVATIONS_FAILED' }; }
   },

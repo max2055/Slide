@@ -1,3 +1,5 @@
+import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
+import { managedPostgresEnabled, isManagedMysqlEndpoint } from './monitoring/hertzbeat/managed-bindings.js';
 import { internalMetricConsumerService } from './metrics/consumers/runtime.js';
 import { instanceAccessLifecycle, cleanupDeadline } from './resources/instance-access-lifecycle.js';
 import { migrateOperationalChecks } from './metrics/consumers/operational.js';
@@ -261,13 +263,16 @@ class DatabaseService {
     name: string,
     config: DatabaseConfig
   ): Promise<boolean> {
+    if (hertzBeatMonitoringCutoverEnabled()) return false;
     const dbType = config.db_type || 'mysql';
+    if (dbType === 'postgresql' && managedPostgresEnabled()) return false;
     let candidate: Partial<DatabaseConnection> | undefined;
     try {
       const target = await authorizeDatabaseTarget(
         { host: config.host, port: config.port, dbType },
         { allowManagedLoopback: true, allowManagedPort: true },
       );
+      if (dbType === 'mysql' && await isManagedMysqlEndpoint(target.address, target.port)) return false;
       await instanceAccessLifecycle.assertAvailable(id);
       const connectionConfig = { ...config, host: target.address };
       if (dbType === 'postgresql') {
@@ -452,7 +457,7 @@ class DatabaseService {
    * 获取连接
    */
   getConnection(id: number): DatabaseConnection | null {
-    return instanceAccessLifecycle.isRevoked(id) ? null : this.connections.get(id) || null;
+    return hertzBeatMonitoringCutoverEnabled() || instanceAccessLifecycle.isRevoked(id) ? null : this.connections.get(id) || null;
   }
 
   /**
@@ -493,6 +498,10 @@ class DatabaseService {
     const pending = this.closeConnection(id).finally(() => this.closing.delete(id));
     this.closing.set(id, pending);
     return pending;
+  }
+
+  async closeAllConnections(): Promise<void> {
+    await Promise.all([...this.connections.keys()].map(id => this.removeConnection(id)));
   }
 
   private async closeConnection(id: number): Promise<void> {
@@ -1586,11 +1595,13 @@ class DatabaseService {
   /**
    * 获取数据库 schema 对象树（用于 SQL 控制台浏览器）
    */
-  async getSchemaObjects(id: number): Promise<Array<{
+  async getSchemaObjects(id: number, onUnavailable?: (issue: QueryReadIssue) => void): Promise<Array<{
     schema: string;
     tables: Array<{ name: string; columns: Array<{ name: string; type: string; nullable: boolean }> }>;
   }> | null> {
-    return this._withAutoReconnect(id, async (conn) => {
+    let issue: QueryReadIssue = 'not-connected';
+    const objects = await this._withAutoReconnect(id, async (conn) => {
+      issue = 'source-unavailable';
       try {
         if (conn.db_type === 'mysql' && conn.pool) {
           const [tables] = await conn.pool.query<any[]>(
@@ -1683,9 +1694,15 @@ class DatabaseService {
             tables: [...tables].map(([name, columns]) => ({ name, columns })),
           }));
         }
-        return [];
-      } catch (e) { console.error('getSchemaObjects failed:', e); return null; }
+        return null;
+      } catch (error) {
+        issue = classifyQuerySourceIssue(error);
+        console.error(`获取结构目录失败：${id}`, issue);
+        return null;
+      }
     }, 'getSchemaObjects');
+    if (objects === null) onUnavailable?.(issue);
+    return objects;
   }
 
   /**
@@ -1756,13 +1773,12 @@ class DatabaseService {
         } else if (conn.db_type === 'dameng' && conn.dmConnection) {
           return await this.getDamengQueryAnalytics(conn, limit);
         }
+        onReadError?.('source-unavailable');
         return null;
       } catch (error) {
         const issue = classifyQanReadError(error);
         console.error(`获取 QAN 数据失败：${id}`, issue);
-        if (conn.db_type === 'oracle' || conn.db_type === 'dameng') {
-          onReadError?.(issue);
-        }
+        onReadError?.(issue);
         return null;
       }
     }, 'getQueryAnalytics');
@@ -2122,7 +2138,7 @@ class DatabaseService {
           SELECT
             s.sid as id,
             s.serial# as serial_num,
-            s.username as user,
+            s.username,
             s.machine as host,
             s.program,
             s.status as state,
@@ -2188,8 +2204,10 @@ class DatabaseService {
   /**
    * 获取容量信息
    */
-  async getCapacityInfo(id: number): Promise<any | null> {
-    return this._withAutoReconnect(id, async (conn) => {
+  async getCapacityInfo(id: number, onUnavailable?: (issue: QueryReadIssue) => void): Promise<any | null> {
+    let issue: QueryReadIssue = 'not-connected';
+    const capacity = await this._withAutoReconnect(id, async (conn) => {
+      issue = 'source-unavailable';
       try {
         if (conn.db_type === 'mysql') {
           return await this.getMySQLCapacity(conn);
@@ -2202,10 +2220,13 @@ class DatabaseService {
         }
         return null;
       } catch (error) {
-        console.error(`获取容量信息失败：${id}`, error);
+        issue = classifyQuerySourceIssue(error);
+        console.error(`获取容量信息失败：${id}`, issue);
         return null;
       }
     }, 'getCapacityInfo');
+    if (capacity === null) onUnavailable?.(issue);
+    return capacity;
   }
 
   /**
@@ -2394,15 +2415,18 @@ class DatabaseService {
     let topTables: Array<{ name: string; size_gb: number; type: string }> = [];
     let detailsUnavailable = false;
     try {
-      const result = await connection.execute(`
+      const segments = `
         SELECT OWNER || '.' || SEGMENT_NAME, SEGMENT_TYPE,
                ROUND(SUM(BYTES) * 1.0 / 1073741824, 2) AS size_gb
         FROM DBA_SEGMENTS
         WHERE SEGMENT_TYPE IN ('TABLE','INDEX') ${ownedSegmentsOnly ? 'AND OWNER = USER' : ''}
         GROUP BY OWNER, SEGMENT_NAME, SEGMENT_TYPE
         ORDER BY size_gb DESC
-        FETCH FIRST 20 ROWS ONLY
-      `);
+      `;
+      // Oracle 11g applies ROWNUM to the ordered result.
+      const result = await connection.execute(engine === 'Oracle'
+        ? `SELECT * FROM (${segments}) WHERE ROWNUM <= 20 ORDER BY size_gb DESC`
+        : `${segments} FETCH FIRST 20 ROWS ONLY`);
       topTables = (result.rows ?? []).map(row => ({ name: row[0], type: row[1], size_gb: Number(row[2]) }));
     } catch {
       detailsUnavailable = true;
@@ -2432,6 +2456,7 @@ class DatabaseService {
    * 获取所有连接
    */
   getAllConnections(): DatabaseConnection[] {
+    if (hertzBeatMonitoringCutoverEnabled()) return [];
     return Array.from(this.connections.values()).filter(conn => !instanceAccessLifecycle.isRevoked(conn.id));
   }
 
@@ -2440,6 +2465,7 @@ class DatabaseService {
    * 对 connected=true 的连接执行一次存活探测，不可达时触发重连
    */
   async ensureConnectionAlive(id: number): Promise<boolean> {
+    if (hertzBeatMonitoringCutoverEnabled()) return false;
     try { await instanceAccessLifecycle.assertAvailable(id); } catch { return false; }
     let conn = this.connections.get(id);
     if (!conn) {
@@ -2528,6 +2554,7 @@ class DatabaseService {
    * 当不存在旧连接 entry 时，可通过 fallbackName + fallbackConfig 从头建连
    */
   async reconnect(id: number, fallbackName?: string, fallbackConfig?: DatabaseConfig): Promise<boolean> {
+    if (hertzBeatMonitoringCutoverEnabled()) return false;
     try { await instanceAccessLifecycle.assertAvailable(id); } catch { return false; }
     // removeConnection drops the entry before addConnection installs the new session.
     // Monitor tryReconnect then calls back with fallbackConfig while that entry is gone.

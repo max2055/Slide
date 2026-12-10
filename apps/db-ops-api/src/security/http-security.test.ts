@@ -10,6 +10,7 @@ async function app() {
   fastify.post('/login', { onRequest: createLoginIpRateLimit(fastify), config: { rateLimit: loginRateLimitConfig } }, async () => ({ ok: true }));
   fastify.post('/echo', async () => ({ ok: true }));
   fastify.get('/failure', async (_request, reply) => reply.code(500).send({ error: 'password=secret', stack: 'internal' }));
+  fastify.get('/api/schema/snapshot/:instanceId', async (_request, reply) => reply.code(500).send({ error: 'SCHEMA_READ_FAILED', detail: 'private store details' }));
   fastify.get('/sandbox-failure', async (_request, reply) => reply.code(503).send({ reasonCode: 'SANDBOX_NOT_READY', detail: 'hidden' }));
   fastify.get('/sandbox-network-failure', async (_request, reply) => reply.code(503).send({ reasonCode: 'SANDBOX_NETWORK_NOT_READY', detail: 'hidden' }));
   fastify.get('/backup-failure', async (_request, reply) => reply.code(502).send({ error: 'SSH_CONNECT_FAILED', detail: 'password=secret', stack: 'internal' }));
@@ -42,6 +43,17 @@ describe('HTTP security boundary', () => {
     expect(response.json()).toEqual({ error: 'INTERNAL_ERROR' });
     expect(response.body).not.toContain('secret');
     await fastify.close();
+  });
+
+  it('preserves the schema snapshot storage failure while masking store details', async () => {
+    const fastify = await app();
+    try {
+      const response = await fastify.inject({ method: 'GET', url: '/api/schema/snapshot/1' });
+      expect(response.statusCode).toBe(500);
+      expect(response.json()).toEqual({ error: 'SCHEMA_READ_FAILED' });
+    } finally {
+      await fastify.close();
+    }
   });
 
   it('preserves only allowlisted fail-closed sandbox reason codes', async () => {

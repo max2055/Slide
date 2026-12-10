@@ -182,3 +182,30 @@ describe('PostgreSQL log collection baseline', () => {
     expect(mocks.execute).not.toHaveBeenCalled();
   });
 });
+
+describe('database log availability', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.getPool.mockReturnValue({ execute: mocks.execute });
+  });
+
+  it.each(['oracle', 'dameng'])('preserves %s history without probing an unregistered source', async db_type => {
+    mocks.execute.mockResolvedValue([[{ db_type, status: 'active', lifecycle_state: 'available', has_history: 1 }]]);
+    expect(await databaseLogService.getAvailability(392)).toEqual({
+      source: null, sourceStatus: 'not-configured', hasHistory: true,
+    });
+    expect(mocks.getConnection).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes available PostgreSQL signals from a denied MySQL source', async () => {
+    mocks.execute
+      .mockResolvedValueOnce([[{ db_type: 'postgresql', status: 'active', lifecycle_state: 'available', has_history: 0 }]])
+      .mockResolvedValueOnce([[{ db_type: 'mysql', status: 'active', lifecycle_state: 'available', has_history: 1 }]]);
+    mocks.getConnection.mockReturnValue({ connected: true, pgClient: { query: mocks.query }, pool: { query: mocks.query } });
+    mocks.query.mockResolvedValueOnce({ rows: [] }).mockRejectedValueOnce({ code: 'ER_TABLEACCESS_DENIED_ERROR' });
+    expect(await databaseLogService.getAvailability(392)).toEqual({ source: 'pg_log', sourceStatus: 'available', hasHistory: false });
+    expect(await databaseLogService.getAvailability(392)).toEqual({ source: 'mysql_error', sourceStatus: 'source-forbidden', hasHistory: true });
+    expect(mocks.query).toHaveBeenNthCalledWith(1, expect.objectContaining({ text: expect.stringMatching(/pg_stat_database LIMIT 0$/) }));
+    expect(mocks.query).toHaveBeenNthCalledWith(2, expect.objectContaining({ sql: expect.stringMatching(/error_log LIMIT 0$/) }));
+  });
+});

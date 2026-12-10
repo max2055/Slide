@@ -7,6 +7,7 @@ vi.mock('../../../api/index.js', () => ({ authFetch: vi.fn() }));
 vi.mock('../components/investigation-operation-context.ts', () => ({}));
 vi.mock('../components/resource-investigation-links.js', () => ({}));
 vi.mock('../components/resource-metric-browser.js', () => ({}));
+vi.mock('../components/hertzbeat-viewer.js', () => ({}));
 vi.mock('../components/instance-diagnosis-modal.js', () => ({}));
 
 afterEach(() => {
@@ -25,6 +26,7 @@ describe('detail evidence ages independently of network refresh', () => {
     const element = new InstanceDetailPage() as any;
     element.instanceId = 1;
     element.instance = { id: 1, name: 'MySQL', db_type: 'mysql', status: 'active', hasCredential: true };
+    element.monitoring = { id: 1, source: 'slide' };
     element.overview = {
       resource: { type: 'instance', id: 1 }, status: 'healthy', quality: 'good',
       freshness: 'fresh', observedAt: at, gaps: [], unresolvedAlerts: 0,
@@ -46,7 +48,7 @@ describe('detail evidence ages independently of network refresh', () => {
     await vi.advanceTimersByTimeAsync(330_000);
     await element.updateComplete;
 
-    expect(content()).toContain('待确认');
+    expect(content()).toContain('样本已过期');
     if (tab === 'storage') {
       expect(content()).toContain('已过期（超过5分钟）');
       expect(content()).not.toContain('新鲜（5分钟内）');
@@ -70,7 +72,7 @@ describe('detail evidence ages independently of network refresh', () => {
     expect(content()).toContain('正常');
     await vi.advanceTimersByTimeAsync(330_000);
     await element.updateComplete;
-    expect(content()).toContain('待确认');
+    expect(content()).toContain('样本已过期');
     expect(authFetch).not.toHaveBeenCalled();
   });
 });

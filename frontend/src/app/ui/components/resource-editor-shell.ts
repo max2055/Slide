@@ -10,6 +10,7 @@ export class ResourceEditorShell extends LitElement {
   @property() caption = '';
   @property() activeTab = 'basic';
   @property({ type: Boolean }) busy = false;
+  @property({ attribute: false }) slideMonitoring = true;
   private select(tab: string) {
     this.dispatchEvent(new CustomEvent('editor-tab-change', { detail: tab }));
   }
@@ -28,7 +29,7 @@ export class ResourceEditorShell extends LitElement {
     </style><section aria-label="资源编辑">
       <button class="btn btn-ghost" .disabled=${this.busy} @click=${() => this.dispatchEvent(new Event('editor-close'))}>返回资源列表</button>
       <div class="head"><div><h1 tabindex="-1">${this.heading}</h1><p>${this.caption}</p></div><slot name="actions"></slot></div>
-      <div class="tabs" role="tablist" aria-label="资源编辑页签">
+      ${this.slideMonitoring ? html`<div class="tabs" role="tablist" aria-label="资源编辑页签">
         ${['basic', 'collection'].map((tab, index) => html`<button id=${`tab-${tab}`} role="tab" aria-selected=${this.activeTab === tab} aria-controls=${`panel-${tab}`} tabindex=${this.activeTab === tab ? 0 : -1}
           @click=${() => this.select(tab)} @keydown=${(event: KeyboardEvent) => {
             if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
@@ -39,7 +40,8 @@ export class ResourceEditorShell extends LitElement {
           }}>${index ? '监控与采集' : '基本信息'}</button>`)}
       </div>
       <div id="panel-basic" role="tabpanel" aria-labelledby="tab-basic" ?hidden=${this.activeTab !== 'basic'}><slot name="basic"></slot></div>
-      <div id="panel-collection" role="tabpanel" aria-labelledby="tab-collection" ?hidden=${this.activeTab !== 'collection'}><slot name="collection"></slot></div>
+      <div id="panel-collection" role="tabpanel" aria-labelledby="tab-collection" ?hidden=${this.activeTab !== 'collection'}><slot name="collection"></slot></div>`
+      : html`<slot name="basic"></slot>`}
     </section>`;
   }
 }

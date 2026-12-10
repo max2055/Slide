@@ -2,6 +2,7 @@ import { ActorAuthenticationError } from '../auth/actor-context.js';
 import { hasPermission } from '../auth/require-permission.js';
 import { PolicyError } from '../metrics/policy/model.js';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
+import type { ResourceOverviewMonitoringReader } from '../monitoring/hertzbeat/monitoring-summary.js';
 import type { ActorContext } from '../auth/actor-context.js';
 import { resourceDiagnosticService, type ResourceDiagnosticService } from './resource-diagnostic-service.js';
 import { resourceAgentDiagnosisService, type ResourceAgentDiagnosisService } from './resource-agent-diagnosis-service.js';
@@ -42,6 +43,7 @@ export async function registerResourceRoutes(
   verifyToken: preHandlerHookHandler,
   service: ResourceDiagnosticService = resourceDiagnosticService,
   agentDiagnosis: ResourceAgentDiagnosisService = resourceAgentDiagnosisService,
+  readMonitoring?: ResourceOverviewMonitoringReader,
 ): Promise<void> {
   const preHandler = [verifyToken];
   fastify.get('/api/resources', { preHandler }, async (request, reply) => {
@@ -54,7 +56,7 @@ export async function registerResourceRoutes(
 
   fastify.get('/api/resources/overview', { preHandler }, async (request, reply) => {
     try {
-      return reply.send(await service.overview(actor(request)));
+      return reply.send(await (readMonitoring ? service.overview(actor(request), undefined, readMonitoring) : service.overview(actor(request))));
     } catch (error) {
       return reply.code(errorStatus(error)).send({ error: error instanceof Error ? error.message : 'RESOURCE_OVERVIEW_FAILED' });
     }
@@ -64,7 +66,9 @@ export async function registerResourceRoutes(
     const ref = parseRef(request.params as Record<string, unknown>);
     if (!ref) return reply.code(400).send({ error: 'RESOURCE_REF_INVALID' });
     try {
-      return reply.send(await service.overviewItem(actor(request), ref));
+      return reply.send(await (readMonitoring
+        ? service.overviewItem(actor(request), ref, undefined, readMonitoring)
+        : service.overviewItem(actor(request), ref)));
     } catch (error) {
       return reply.code(errorStatus(error)).send({ error: error instanceof Error ? error.message : 'RESOURCE_OVERVIEW_FAILED' });
     }

@@ -1,6 +1,7 @@
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { registerResourceRoutes } from './resource-routes.js';
+import type { ResourceMonitoringOverview } from '../monitoring/hertzbeat/contract.js';
 import type { ActorContext } from '../auth/actor-context.js';
 import { ResourceAgentDiagnosisService } from './resource-agent-diagnosis-service.js';
 import { ResourceDiagnosticService } from './resource-diagnostic-service.js';
@@ -213,5 +214,63 @@ describe('single-resource overview route', () => {
     const ok = await app.inject('/api/resources/server/2/overview');
     expect(ok.statusCode).toBe(200);
     expect(ok.json()).toMatchObject({ schemaVersion: 1, item: { resource: { type: 'server', id: 2 }, status: 'unknown' } });
+  });
+});
+
+describe('resource overview under the HertzBeat monitoring cutover', () => {
+  it('reads native monitoring for the overview and single-item API while retaining the authorized Slide topology', async () => {
+    const app = Fastify(); apps.push(app);
+    const ref = { type: 'instance', id: 1 } as const;
+    const target = { type: 'server', id: 2 } as const;
+    const row = { resource: ref, label: 'fixture', status: 'inactive', attributes: { dbType: 'postgresql' } };
+    const list = vi.fn(async () => [row]);
+    const detail = vi.fn(async () => row);
+    const observations = vi.fn(async () => []);
+    const alerts = vi.fn(async () => []);
+    const service = new ResourceDiagnosticService({ list, detail, observations, alerts,
+      relations: async () => [{ source: ref, target, relationType: 'runs_on', provenance: 'manual',
+        metadata: {}, validFrom: new Date(0), validUntil: null }],
+    });
+    const monitoring: ResourceMonitoringOverview = {
+      task: 'up', sample: 'fresh', sampleAt: Date.now(), alertCount: 1, alertSeverity: 'warning', alertId: 901,
+    };
+    const readMonitoring = vi.fn(async () => new Map([['instance:1', monitoring]]));
+    await registerResourceRoutes(app, async request => { Object.assign(request, { user: actor }); }, service, undefined, readMonitoring);
+    const overview = await app.inject('/api/resources/overview');
+    expect(overview.statusCode).toBe(200);
+    expect(overview.json()).toMatchObject({
+      monitoringCutover: true, summary: { total: 1, fresh: 1, unresolvedAlerts: 1, impactedResources: 1 },
+      items: [{ resource: ref, status: 'warning', monitoring, impactScope: [target] }],
+    });
+    const single = await app.inject('/api/resources/instance/1/overview');
+    expect(single.statusCode).toBe(200);
+    expect(single.json()).toMatchObject({ monitoringCutover: true, item: { monitoring, impactScope: [target] } });
+    expect(single.json().item).not.toHaveProperty('alertIds');
+    expect(list).toHaveBeenCalledWith(actor, { inventoryOnly: true });
+    expect(detail).toHaveBeenCalledWith(ref, actor, { inventoryOnly: true });
+    expect(readMonitoring).toHaveBeenNthCalledWith(1, actor, [ref]);
+    expect(readMonitoring).toHaveBeenNthCalledWith(2, actor, [ref]);
+    expect(observations).not.toHaveBeenCalled();
+    expect(alerts).not.toHaveBeenCalled();
+  });
+
+  it('does not return an in-flight monitoring snapshot after a relevant grant is revoked', async () => {
+    const app = Fastify(); apps.push(app);
+    const ref = { type: 'server', id: 2 } as const;
+    const original: ActorContext = { ...actor, permissions: ['servers:view', 'alert:view'] };
+    let live = original;
+    const row = { resource: ref, label: 'fixture', status: 'online', attributes: {} };
+    const service = new ResourceDiagnosticService({ list: async () => [row], detail: async () => row,
+      observations: async () => [], alerts: async () => [], relations: async () => [],
+    }, { reloadActor: async () => live });
+    await registerResourceRoutes(app, async request => { Object.assign(request, { user: original }); }, service, undefined,
+      async () => {
+        live = { ...original, permissions: ['servers:view'] };
+        return new Map([['server:2', { task: 'up', sample: 'fresh', sampleAt: 1,
+          alertCount: 1, alertSeverity: 'warning', alertId: 5 }]]);
+      });
+    const response = await app.inject('/api/resources/overview');
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({ error: 'POLICY_FORBIDDEN' });
   });
 });

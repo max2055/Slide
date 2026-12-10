@@ -8,7 +8,7 @@ import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { LitElement, html, css, nothing } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { sharedResourceToolbarStyles } from "../../styles/shared-resource-toolbar-styles.ts";
-import { customElement, state } from "lit/decorators.js";
+import { customElement, property, state } from "lit/decorators.js";
 import "../components/app-dialog.js";
 import "../components/app-form-field.js";
 import "../components/app-empty-state.js";
@@ -16,7 +16,6 @@ import "../components/instance-host-field.js";
 import { icons } from "../../../icons.js";
 import { authFetch } from "../../../api/index.js";
 import { showToast } from "../components/app-toast-container.js";
-import { currentHealthStatus, evidenceTime, evidenceTimeState } from "./health-score-state.js";
 import type {
   DatabaseInstance,
   InstanceHostMapping,
@@ -25,7 +24,15 @@ import type {
   ReplaceInstanceHostsResponse,
 } from "../../../api/generated/public-api.js";
 
-import { stateReason, type OverviewItem } from './dashboard-model.js';
+import { monitoringFilter, monitoringOptions } from '../components/resource-monitoring-status.js';
+
+type ManagedMonitor = { state: 'creating' | 'active' | 'retiring' | 'retired'; interval: number; unsupportedVersion?: boolean };
+const managedPostgresPath = '/api/database/instances/managed-postgres';
+const managedMysql84Path = '/api/database/instances/managed-mysql84';
+const managedMonitorPath = (id: number) => `/api/database/instances/${id}/managed-monitor`;
+const managedMonitorLabels: Record<ManagedMonitor['state'], string> = {
+  creating: '待确认', active: '已纳管', retiring: '退役待确认', retired: '已退役',
+};
 
 interface InstanceFormData {
   name: string;
@@ -143,6 +150,89 @@ function hasStoredPermission(required: string, includeActionWildcard = false): b
 
 @customElement("instances-page")
 export class InstancesPage extends LitElement {
+  @property({ attribute: false }) slideMonitoring = true;
+  @state() private managedPostgres = false;
+  @state() private managedMysql84 = false;
+  @state() private managedMonitors: Record<number, ManagedMonitor> = {};
+  @state() private monitorInterval = 30;
+  @state() private investigationUsername = '';
+  @state() private investigationPassword = '';
+
+  private get managedCreatePath() {
+    if (this.managedPostgres && this.formData.db_type === 'postgresql') return managedPostgresPath;
+    if (this.managedMysql84 && this.formData.db_type === 'mysql') return managedMysql84Path;
+  }
+
+  private get usesManagedEditor() {
+    return this.editingInstance ? !!this.managedMonitors[this.editingInstance.id] : !!this.managedCreatePath;
+  }
+
+  private managedPayload() {
+    const { password } = this.formData;
+    return { host: this.formData.host.trim(), port: this.formData.port,
+      database: this.formData.database_name.trim(), username: this.formData.username.trim(),
+      password, interval: this.monitorInterval };
+  }
+
+  private async reconcileMonitor(inst: DatabaseInstance) {
+    try {
+      const response = await authFetch(managedMonitorPath(inst.id) + '/reconcile', { method: 'POST' });
+      if (!response.ok) throw new Error();
+      const result: ManagedMonitor = await response.json();
+      showToast(result.unsupportedVersion ? '数据库版本超出 MySQL 8.4 试点范围，已停止采集' : result.state === 'active' ? '监控任务已确认' : '监控任务仍待确认', result.state === 'active' ? 'success' : 'warning');
+      await this.loadInstances();
+    } catch {
+      showToast('暂时无法核对监控任务', 'error');
+    }
+  }
+
+  private async saveManagedInstance(isEdit: boolean) {
+    if (this.isSubmitting) return;
+    const target = this.editingInstance;
+    this.saveError = '';
+    if (!this.formData.name.trim() || !Number.isInteger(this.monitorInterval) || this.monitorInterval < 30 || this.monitorInterval > 3600
+      || (!isEdit && (!this.formData.host || !this.formData.database_name || !this.formData.username || !this.formData.password))) {
+      this.saveError = '请填写实例名称、监控连接和 30～3600 秒的采集周期';
+      return;
+    }
+    this.isSubmitting = true;
+    try {
+      const payload = this.managedPayload();
+      const body = isEdit ? { interval: this.monitorInterval, ...(payload.password ? {
+        username: payload.username, password: payload.password,
+      } : {}) } : { ...payload, name: this.formData.name, environment: this.formData.environment,
+        description: this.formData.description, investigationUsername: this.investigationUsername,
+        investigationPassword: this.investigationPassword };
+      const response = await authFetch(isEdit ? managedMonitorPath(target!.id) : this.managedCreatePath!, {
+        method: isEdit ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}));
+        if (error.error === 'MANAGED_MONITOR_TARGET_CONFLICT' || error.error === 'MANAGED_RESOURCE_CONFLICT') {
+          this.saveError = '此资源或监控地址已存在，请到资源列表检查';
+        } else if (error.error === 'MONITOR_TARGET_INVALID') {
+          this.saveError = '请使用可达的 IPv4 地址和有效的数据库名';
+        } else this.saveError = '保存失败，请确认权限、监控设置及两套凭据';
+        return;
+      }
+      const result: ManagedMonitor = await response.json();
+      if (isEdit && target) {
+        const metadata = await authFetch(`/api/database/instances/${target.id}`, {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: this.formData.name, description: this.formData.description, environment: this.formData.environment }),
+        });
+        if (!metadata.ok) { this.saveError = '采集配置已同步，资产资料保存失败'; return; }
+      }
+      this._resetDialogs();
+      await this.loadInstances();
+      showToast(result.unsupportedVersion ? '数据库版本超出 MySQL 8.4 试点范围，已停止采集' : result.state === 'active' ? '监控配置已同步' : '资源已保存，监控任务待确认',
+        result.state === 'active' ? 'success' : 'warning');
+    } catch {
+      this.saveError = '暂时无法确认保存结果，请刷新资源列表核对';
+    } finally {
+      this.isSubmitting = false;
+    }
+  }
   static styles = [sharedFieldStyles, sharedBtnStyles, sharedResourceToolbarStyles, css`
     :host {
       display: block;
@@ -192,18 +282,6 @@ export class InstancesPage extends LitElement {
       letter-spacing: -0.02em;
       color: var(--text-strong);
     }
-
-    .status-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      display: inline-block;
-      flex-shrink: 0;
-    }
-
-    .status-dot-ok { background: var(--ok); }
-    .status-dot-warn { background: var(--warn); }
-    .status-dot-danger { background: var(--danger); }
 
     /* 表格样式 */
     .table-container {
@@ -544,7 +622,7 @@ export class InstancesPage extends LitElement {
   @state() private loading = true;
   @state() private refreshing = false;
   @state() private error: string | null = null;
-  @state() private filter: string = restoredListState('instance')?.state.filter ?? "all";
+  @state() private filter = monitoringFilter(restoredListState('instance')?.state.filter);
   @state() private searchQuery = restoredListState('instance')?.state.search ?? "";
   @state() private sortKey: string = "";
   @state() private sortDir: "asc" | "desc" = "asc";
@@ -585,8 +663,6 @@ export class InstancesPage extends LitElement {
   private readonly handlePermissionsLoaded = (event: Event) => {
     this.instancesRequest++;
     this.instances = [];
-    this.healthEvidence = [];
-    this.healthEvidenceReady = false;
     this.metricsLoading = false;
     this.searchResultCount = null;
     this.refreshing = false;
@@ -647,35 +723,6 @@ export class InstancesPage extends LitElement {
     this.loadInstances();
   }
 
-  @state() private healthEvidence: OverviewItem[] = [];
-  @state() private healthEvidenceReady = false;
-  private currentEvidence(instance: DatabaseInstance) {
-    return this.healthEvidence.find(item => item?.resource?.type === 'instance' && item.resource.id === instance.id);
-  }
-  private currentStatus(instance: DatabaseInstance) {
-    return currentHealthStatus(instance, this.currentEvidence(instance));
-  }
-  private renderHealthEvidence(instance: DatabaseInstance) {
-    const evidence = this.currentEvidence(instance);
-    const status = this.currentStatus(instance);
-    const observedAt = evidence?.observedAt;
-    const connection = ({ active: '已启用（可用性需测试）', inactive: '已暂停', paused: '已暂停', disabled: '已停用', pending_credentials: '待补凭据', error: '连接错误' } as Record<string, string>)[instance.status] ?? '未知';
-    const age = evidenceTimeState(observedAt);
-    const evidenceGaps = Array.isArray(evidence?.gaps) ? evidence.gaps : [];
-    const count = evidence && !evidenceGaps.includes('ALERTS_UNAVAILABLE') && !evidenceGaps.includes('ALERTS_FORBIDDEN') && evidence.unresolvedAlerts > 0
-      ? `${evidence.alertsTruncated ? '≥' : ''}${evidence.unresolvedAlerts}`
-      : '';
-    const baseLabel = status === 'healthy' ? '正常'
-      : status === 'warning' ? (count ? `警告 (${count})` : '警告')
-      : status === 'critical' ? (count ? `严重告警 (${count})` : '严重告警')
-      : '待确认';
-    const label = `${baseLabel}${status === 'unknown' && age.startsWith('已过期') ? ' · 已过期' : ''}`;
-    const reason = stateReason(evidence);
-    const full = `${label}；${reason}；观测 ${evidenceTime(observedAt)}；${age}；连接配置：${connection}`;
-    return html`<span class="cell-value" tabindex="0" title=${full} aria-label=${full}><span class="truncated">${this._renderStatusBadge(status, label)}</span><span class="full-value" aria-hidden="true">${full}</span></span>`;
-  }
-
-
   private instancesRequest = 0;
 
   private async loadInstances(refresh = false) {
@@ -695,7 +742,19 @@ export class InstancesPage extends LitElement {
       if (!Array.isArray(instances)) throw new Error();
       if (request !== this.instancesRequest) return;
       this.instances = instances;
-      this.healthEvidenceReady = false;
+      const capabilities = await authFetch('/api/monitoring/hertzbeat/capabilities', { signal: AbortSignal.timeout(5000) })
+        .then(response => response.ok ? response.json() : null).catch(() => null);
+      if (request !== this.instancesRequest) return;
+      this.managedPostgres = capabilities?.managedPostgres === true;
+      this.managedMysql84 = capabilities?.managedMysql84 === true;
+      const pairs = await Promise.all(this.instances.filter(row => this.managedPostgres && row.db_type === 'postgresql'
+        || this.managedMysql84 && row.db_type === 'mysql').map(async row => {
+        const state = await authFetch(managedMonitorPath(row.id), { signal: AbortSignal.timeout(5000) })
+          .then(response => response.ok ? response.json() as Promise<ManagedMonitor> : null).catch(() => null);
+        return [row.id, state] as const;
+      }));
+      if (request !== this.instancesRequest) return;
+      this.managedMonitors = Object.fromEntries(pairs.filter((pair): pair is readonly [number, ManagedMonitor] => pair[1] !== null));
       this.loading = false;
       this.metricRefreshVersion++;
       const url = new URL(window.location.href), editId = Number(url.searchParams.get('edit'));
@@ -711,26 +770,12 @@ export class InstancesPage extends LitElement {
     } catch {
       if (request !== this.instancesRequest) return;
       this.instances = [];
-      this.healthEvidence = [];
-      this.healthEvidenceReady = false;
       this.error = failure;
       this.loading = false;
       this.refreshing = false;
       return;
     }
-    this.healthEvidence = [];
-    try {
-      const overview = await authFetch('/api/resources/overview', { signal: AbortSignal.timeout(15000) });
-      if (request !== this.instancesRequest || !overview.ok) return;
-      const body = await overview.json();
-      if (request === this.instancesRequest && Array.isArray(body?.items)) {
-        this.healthEvidence = body.items;
-        this.healthEvidenceReady = true;
-      }
-    } catch { /* Unavailable health evidence stays unknown. */ }
-    finally {
-      if (request === this.instancesRequest) this.refreshing = false;
-    }
+    this.refreshing = false;
   }
 
   private async refreshInstances() {
@@ -740,15 +785,7 @@ export class InstancesPage extends LitElement {
   async refreshReadData() { await this.loadInstances(); }
 
   private get filteredInstances(): DatabaseInstance[] {
-    const filtered = this.instances.filter((inst) => {
-      const status = this.currentStatus(inst);
-      const matchesFilter = this.filter === "all" ||
-        (this.filter === "healthy" && status === "healthy") ||
-        (this.filter === "warning" && status === "warning") ||
-        (this.filter === "critical" && ["critical", "error"].includes(status)) ||
-        (this.filter === "unknown" && status === "unknown");
-      return matchesFilter;
-    });
+    const filtered = this.instances;
     if (!this.sortKey) return filtered;
     return [...filtered].sort((a: any, b: any) => {
       const resolveVal = (inst: any, key: string) => {
@@ -776,16 +813,6 @@ export class InstancesPage extends LitElement {
     return html`<span class="sort-arrow active">${this.sortDir === 'asc' ? '▴' : '▾'}</span>`;
   }
 
-  private get stats() {
-    return {
-      total: this.instances.length,
-      healthy: this.instances.filter(i => this.currentStatus(i) === "healthy").length,
-      warning: this.instances.filter(i => this.currentStatus(i) === "warning").length,
-      critical: this.instances.filter(i => ["critical", "error"].includes(this.currentStatus(i))).length,
-      unknown: this.instances.filter(i => this.currentStatus(i) === "unknown").length,
-    };
-  }
-
   private get activeFilterCount(): number {
     return [this.searchQuery.trim(), this.filter]
       .filter((value) => Boolean(value) && value !== "all").length;
@@ -800,7 +827,7 @@ export class InstancesPage extends LitElement {
   override render() {
     if (this.showAddDialog || this.showEditDialog) return this._renderFormDialog(this.showEditDialog ? '编辑数据库实例' : '添加数据库实例', this.showEditDialog);
     const listReady = !this.loading && !this.error;
-    const showCount = listReady && (this.filter === "all" || this.healthEvidenceReady) && (!this.searchQuery.trim() || !this.metricsLoading);
+    const showCount = listReady && !this.metricsLoading;
     const filtered = this.filteredInstances;
 
     return html`
@@ -824,23 +851,9 @@ export class InstancesPage extends LitElement {
               />
             </div>
 
-            <div class="filter-group">
-              <button class="filter-btn ${this.filter === "all" ? "active" : ""}" @click=${() => (this.filter = "all")}>
-                全部${listReady ? ` (${this.instances.length})` : ""}
-              </button>
-              <button class="filter-btn ${this.filter === "healthy" ? "active" : ""}" @click=${() => (this.filter = "healthy")}>
-                <span class="status-dot status-dot-ok"></span> 正常${listReady && this.healthEvidenceReady ? ` (${this.stats.healthy})` : ""}
-              </button>
-              <button class="filter-btn ${this.filter === "warning" ? "active" : ""}" @click=${() => (this.filter = "warning")}>
-                <span class="status-dot status-dot-warn"></span> 警告${listReady && this.healthEvidenceReady ? ` (${this.stats.warning})` : ""}
-              </button>
-              <button class="filter-btn ${this.filter === "critical" ? "active" : ""}" @click=${() => (this.filter = "critical")}>
-                <span class="status-dot status-dot-danger"></span> 严重告警${listReady && this.healthEvidenceReady ? ` (${this.stats.critical})` : ""}
-              </button>
-              <button class="filter-btn ${this.filter === "unknown" ? "active" : ""}" @click=${() => (this.filter = "unknown")}>
-                待确认${listReady && this.healthEvidenceReady ? ` (${this.stats.unknown})` : ""}
-              </button>
-            </div>
+            <select class="form-select filter-select" aria-label="监控状态筛选" .value=${monitoringFilter(this.filter, this.slideMonitoring)} @change=${(e: Event) => (this.filter = monitoringFilter((e.target as HTMLSelectElement).value))}>
+              ${monitoringOptions(this.slideMonitoring).map(([key, label]) => html`<option value=${key}>${label}</option>`)}
+            </select>
             <div class="toolbar-actions">
               <button class="btn resource-action" type="button" aria-haspopup="dialog" @click=${this.openColumnSettings} .disabled=${!listReady || filtered.length === 0}>列设置</button>
               ${this.activeFilterCount > 0
@@ -865,17 +878,20 @@ export class InstancesPage extends LitElement {
 
           ${this.loading ? html`<div class="loading" role="status">正在读取数据库实例清单…</div>` :
             this.error ? html`<div class="loading" role="alert">${this.error} <button class="btn btn-refresh" @click=${this.refreshInstances}>重试读取清单</button></div>` : nothing}
-          <resource-metrics-table resourceType="instance" ?hidden=${!listReady} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.searchQuery}
-            .columns=${[{ key: 'name', label: '实例' }, { key: 'address', label: '地址' }, { key: 'version', label: '版本' }, { key: 'health', label: '观测健康' }, { key: 'actions', label: '操作', width: '15rem' }]}
+          <resource-metrics-table resourceType="instance" .slideMonitoring=${this.slideMonitoring} .statusFilter=${monitoringFilter(this.filter, this.slideMonitoring)} ?hidden=${!listReady} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.searchQuery}
+            .columns=${[{ key: 'name', label: '实例' }, { key: 'address', label: '地址' }, { key: 'version', label: '版本' }, { key: 'actions', label: '操作', width: '15rem' }]}
             .entries=${filtered.map(inst => ({ id: inst.id, type: inst.db_type, version: inst.db_version,
-              searchValues: [inst.name, inst.host, this.currentStatus(inst), ({ healthy: "正常", warning: "警告", critical: "严重告警", error: "严重告警" } as Record<string, string>)[this.currentStatus(inst)] ?? "待确认"],
+              searchValues: [inst.name, inst.host],
               name: html`<span class="resource-name"><button class="btn-ghost" title=${inst.name} @click=${() => this._viewDetail(inst)}>${inst.name}</button><span class="full-value" aria-hidden="true">${inst.name}</span></span>`,
-              address: `${inst.host}:${inst.port}`, health: this.renderHealthEvidence(inst),
+              address: `${inst.host}:${inst.port}`,
               actions: html`<div class="actions instance-actions">
                 <button type="button" class="btn-sm" data-resource-detail-id=${inst.id} @click=${() => this._viewDetail(inst)}>详情</button>
-                <button type="button" class="btn-sm" title=${hasListPermission("instance:update") ? "编辑实例" : "需要实例修改权限"} .disabled=${!hasListPermission("instance:update")} data-resource-edit-id=${inst.id} @click=${() => this._editInstance(inst)}>编辑</button>
-                <button type="button" class="btn-sm" @click=${() => this._testConnection(inst)} .disabled=${!hasListPermission("instance:manage") || this.listTestStatus === "testing"} title=${hasListPermission("instance:manage") ? "输入密码进行连接测试" : "需要实例管理权限"}>测试</button>
-                <button type="button" class="btn-sm danger" title=${hasListPermission("instance:delete") ? "删除实例" : "需要实例删除权限"} .disabled=${!hasListPermission("instance:delete")} @click=${() => this._deleteInstance(inst)}>删除</button>
+                ${this.managedMonitors[inst.id]?.state === 'creating' ? html`<button type="button" class="btn-sm" ?disabled=${!hasListPermission("instance:update")} @click=${() => this.reconcileMonitor(inst)}>核对监控</button>` : nothing}
+                <button type="button" class="btn-sm" title=${hasListPermission("instance:update") ? "编辑实例" : "需要实例修改权限"} .disabled=${!hasListPermission("instance:update") || Boolean(this.managedMonitors[inst.id] && this.managedMonitors[inst.id].state !== "active")} data-resource-edit-id=${inst.id} @click=${() => this._editInstance(inst)}>编辑</button>
+                ${!this.slideMonitoring || this.managedMonitors[inst.id] || this.managedPostgres && inst.db_type === "postgresql" ? nothing : html`<button type="button" class="btn-sm" @click=${() => this._testConnection(inst)} .disabled=${!hasListPermission("instance:manage") || this.listTestStatus === "testing"} title=${hasListPermission("instance:manage") ? "输入密码进行连接测试" : "需要实例管理权限"}>测试</button>`}
+                ${this.managedMonitors[inst.id]?.state === 'retired' ? html`<span>${this.managedMonitors[inst.id]?.unsupportedVersion ? '版本不符，已停止采集' : '已退役'}</span>` :
+                  this.managedMonitors[inst.id] ? html`<button type="button" class="btn-sm danger" ?disabled=${!hasListPermission("instance:delete") || this.managedMonitors[inst.id].state === 'creating'} @click=${() => this._deleteInstance(inst)}>${this.managedMonitors[inst.id].state === 'retiring' ? '核对退役' : '退役'}</button>` :
+                  html`<button type="button" class="btn-sm danger" title=${hasListPermission("instance:delete") ? "删除实例" : "需要实例删除权限"} .disabled=${!hasListPermission("instance:delete")} @click=${() => this._deleteInstance(inst)}>删除</button>`}
               </div>`
             }))}
             @resource-metric-open=${(e: CustomEvent<{ id: number }>) => { const inst = this.instances.find(i => i.id === e.detail.id); if (inst) this._viewDetail(inst); }}
@@ -887,20 +903,6 @@ export class InstancesPage extends LitElement {
       ${this._renderEditDialog()}
       ${this._renderDeleteDialog()}
       ${this._renderTestDialog()}
-    `;
-  }
-
-  private _renderStatusBadge(status: string, label?: string) {
-    const statusMap: Record<string, { class: string; label: string }> = {
-      healthy: { class: "ok", label: "正常" },
-      warning: { class: "warn", label: "警告" },
-      critical: { class: "danger", label: "严重告警" },
-      unknown: { class: "muted", label: "待确认" },
-      error: { class: "danger", label: "严重告警" },
-    };
-    const s = statusMap[status] || { class: "muted", label: "未知" };
-    return html`
-      <app-badge variant="${s.class}">${label ?? s.label}</app-badge>
     `;
   }
 
@@ -918,6 +920,9 @@ export class InstancesPage extends LitElement {
   }
 
   private _addInstance() {
+    this.monitorInterval = 30;
+    this.investigationUsername = '';
+    this.investigationPassword = '';
     this.connectionPending = true;
     this.hostRelationRequestVersion += 1;
     this.formData = {
@@ -945,6 +950,9 @@ export class InstancesPage extends LitElement {
   }
 
   private _editInstance(inst: DatabaseInstance) {
+    this.monitorInterval = this.managedMonitors[inst.id]?.interval ?? 30;
+    this.investigationUsername = '';
+    this.investigationPassword = '';
     this.connectionPending = false;
     this.hostRelationRequestVersion += 1;
     this.editingInstance = inst;
@@ -1016,6 +1024,7 @@ export class InstancesPage extends LitElement {
   }
 
   private async _testConnection(inst: DatabaseInstance) {
+    if (!this.slideMonitoring) return;
     this.testingInstance = inst;
     this.testPassword = "";
     this.showTestDialog = true;
@@ -1026,6 +1035,7 @@ export class InstancesPage extends LitElement {
   }
 
   private async _handleListTestConnection() {
+    if (!this.slideMonitoring) return;
     if (!this.testingInstance || this.listTestStatus === "testing") return;
 
     const validationError = validateTestConnectionForm({
@@ -1068,6 +1078,10 @@ export class InstancesPage extends LitElement {
   }
 
   private _resetDialogs() {
+    this.formData = { ...this.formData, password: '' };
+    this.investigationUsername = '';
+    this.investigationPassword = '';
+    this.testPassword = '';
     this.hostRelationRequestVersion += 1;
     this.showAddDialog = false;
     this.showEditDialog = false;
@@ -1125,6 +1139,7 @@ export class InstancesPage extends LitElement {
 
   private async _handleSubmit(isEdit: boolean, configureCollection = false, collectionConfirmed = false) {
     if (this.isSubmitting) return;
+    if (this.usesManagedEditor) return this.saveManagedInstance(isEdit);
 
     this.formErrors = this.validateForm();
     this.saveError = "";
@@ -1249,14 +1264,15 @@ export class InstancesPage extends LitElement {
   private async _handleDelete() {
     if (!this.deletingInstance || this.isDeleting) return;
     const instance = this.deletingInstance;
+    const managed = this.managedMonitors[instance.id];
     this.isDeleting = true;
     this.deleteError = "";
 
     try {
       const res = await authFetch(
-        `/api/database/instances/${instance.id}`,
+        managed ? managedMonitorPath(instance.id) + "/retire" : `/api/database/instances/${instance.id}`,
         {
-          method: "DELETE",
+          method: managed ? "POST" : "DELETE",
         }
       );
 
@@ -1265,9 +1281,11 @@ export class InstancesPage extends LitElement {
         throw new Error(error.error || "删除失败");
       }
 
+      const result = managed ? await res.json() as ManagedMonitor : null;
       this._finishCloseDialogs();
       await this.loadInstances();
-      showToast("实例删除成功", "success");
+      showToast(result ? result.state === 'retired' ? '监控已退役' : '退役结果待确认' : '实例删除成功',
+        result?.state === 'retiring' ? 'warning' : 'success');
       await this.updateComplete;
       this.renderRoot.querySelector<HTMLInputElement>('.search-input')?.focus();
     } catch (err: unknown) {
@@ -1279,6 +1297,21 @@ export class InstancesPage extends LitElement {
   }
 
   private async _handleTestConnection() {
+    if (this.usesManagedEditor && !this.editingInstance) {
+      this.testStatus = 'testing';
+      try {
+        const res = await authFetch(this.managedCreatePath + '/detect', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.managedPayload()),
+        });
+        this.testStatus = res.ok && (await res.json()).detected === true ? 'success' : 'error';
+        this.testMessage = this.testStatus === 'success' ? '试采成功' : '试采失败，请核对数据库地址、名称和监控账号';
+      } catch {
+        this.testStatus = 'error';
+        this.testMessage = '暂时无法完成试采';
+      }
+      return;
+    }
+    if (!this.slideMonitoring) return;
     const validationError = validateTestConnectionForm(this.formData);
     if (validationError) {
       this.testStatus = "error";
@@ -1336,6 +1369,8 @@ export class InstancesPage extends LitElement {
 
   private _renderFormDialog(title: string, isEdit: boolean) {
     const baseFieldsLocked = this.pendingCreatedInstanceId !== null || this.isSubmitting;
+    const managed = this.usesManagedEditor;
+    const identityLocked = baseFieldsLocked || isEdit && (managed || this.managedPostgres && this.formData.db_type === 'postgresql');
     const canViewHostRelations = this.canViewHostRelations;
     const canManageHostRelations = this.canManageHostRelations;
     const relationUnavailable = canManageHostRelations
@@ -1359,10 +1394,10 @@ export class InstancesPage extends LitElement {
         <button class="btn btn-ghost" .disabled=${this.isSubmitting} @click=${this._closeDialogs}>返回资源列表</button>
         <div class="editor-head"><div><h1 tabindex="-1">${title}</h1>${identity ? html`<p>${identity}</p>` : nothing}</div>
           ${this.editingInstance ? html`<button class="btn btn-ghost" .disabled=${this.isSubmitting} @click=${() => this._confirmEditorLeave(() => this._viewDetail(this.editingInstance!))}>查看资源详情 ↗</button>` : nothing}</div>
-        <div class="editor-tabs" role="tablist" aria-label="资源编辑页签">
+        ${this.slideMonitoring ? html`<div class="editor-tabs" role="tablist" aria-label="资源编辑页签">
           ${['basic', 'collection'].map((tab, index) => html`<button id=${`resource-edit-tab-${tab}`} role="tab" aria-selected=${this.editorTab === tab} aria-controls=${`resource-edit-panel-${tab}`} tabindex=${this.editorTab === tab ? 0 : -1} @keydown=${(e: KeyboardEvent) => { if (['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) { e.preventDefault(); const next = e.key === 'Home' ? 'basic' : e.key === 'End' ? 'collection' : index ? 'basic' : 'collection'; this.editorTab = next; void this.updateComplete.then(() => this.renderRoot.querySelector<HTMLButtonElement>(`#resource-edit-tab-${next}`)?.focus()); } }} @click=${() => { this.editorTab = tab; }}>${index ? '监控与采集' : '基本信息'}</button>`)}
-        </div>
-        <div id="resource-edit-panel-basic" role="tabpanel" aria-labelledby="resource-edit-tab-basic" ?hidden=${this.editorTab !== 'basic'}>
+        </div>` : nothing}
+        <div id="resource-edit-panel-basic" role=${this.slideMonitoring ? 'tabpanel' : nothing} aria-labelledby=${this.slideMonitoring ? 'resource-edit-tab-basic' : nothing} ?hidden=${this.slideMonitoring && this.editorTab !== 'basic'}>
         <app-card><h2 slot="header">连接与识别</h2><div class="instance-form">
 
         <div class="form-row">
@@ -1381,7 +1416,7 @@ export class InstancesPage extends LitElement {
 
         <div class="form-row">
           <app-form-field label="数据库类型" .inline=${true}>
-            <select class="form-select" .value=${this.formData.db_type} .disabled=${baseFieldsLocked} @change=${(e: any) => {
+            <select class="form-select" aria-label="数据库类型" .value=${this.formData.db_type} .disabled=${identityLocked} @change=${(e: any) => {
               this._updateForm("db_type", e.target.value);
               const ports: Record<string, number> = { mysql: 3306, postgresql: 5432, oracle: 1521, dameng: 5236 };
               this._updateForm("port", ports[e.target.value] || 3306);
@@ -1393,28 +1428,28 @@ export class InstancesPage extends LitElement {
             </select>
           </app-form-field>
           <app-form-field .error=${this.formErrors.port ?? ""} label="端口" .inline=${true}>
-            <input name="port" class="form-input" type="number" .value=${this.formData.port} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("port", e.target.valueAsNumber)} />
+            <input name="port" aria-label="端口" class="form-input" type="number" .value=${this.formData.port} .disabled=${identityLocked} @input=${(e: any) => this._updateForm("port", e.target.valueAsNumber)} />
           </app-form-field>
         </div>
 
         <div class="form-row">
           <app-form-field .error=${this.formErrors.host ?? ""} label="主机地址" hint="请填写可路由的数据库 IP 或域名（不支持 localhost、回环或云元数据地址）" required .inline=${true}>
-            <input name="host" class="form-input" type="text" .value=${this.formData.host} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("host", e.target.value)} placeholder="如：192.168.1.100 或 db.internal.example" />
+            <input name="host" aria-label="主机地址" class="form-input" type="text" .value=${this.formData.host} .disabled=${identityLocked} @input=${(e: any) => this._updateForm("host", e.target.value)} placeholder="如：192.168.1.100 或 db.internal.example" />
           </app-form-field>
         </div>
 
-        <div class="form-row">
-          <app-form-field .error=${this.formErrors.username ?? ""} label="用户名" required .inline=${true}>
-            <input name="username" class="form-input" type="text" autocomplete="off" .value=${this.formData.username} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("username", e.target.value)} />
+        ${isEdit && managed ? nothing : html`<div class="form-row">
+          <app-form-field .error=${this.formErrors.username ?? ""} label=${managed ? "监控用户名" : "用户名"} required .inline=${true}>
+            <input name="username" aria-label=${managed ? "监控用户名" : "用户名"} class="form-input" type="text" autocomplete="off" .value=${this.formData.username} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("username", e.target.value)} />
           </app-form-field>
-          <app-form-field label="密码${isEdit ? ' (留空不修改)' : ''}" .required=${!isEdit} .inline=${true}>
-            <input class="form-input" type="password" autocomplete="new-password" .value=${this.formData.password} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("password", e.target.value)} placeholder=${isEdit ? "留空表示不修改" : ""} />
+          <app-form-field label="${managed ? "监控密码" : "密码"}${isEdit ? ' (留空不修改)' : ''}" .required=${!isEdit} .inline=${true}>
+            <input aria-label=${managed ? "监控密码" : "密码"} class="form-input" type="password" autocomplete="new-password" .value=${this.formData.password} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("password", e.target.value)} placeholder=${isEdit ? "留空表示不修改" : ""} />
           </app-form-field>
-        </div>
+        </div>`}
 
         <div class="form-row">
           <app-form-field label="${this.formData.db_type === 'oracle' ? 'Oracle 数据库标识 (SID/Service Name)' : '数据库名'}" hint="${this.formData.db_type === 'oracle' ? '用于 Easy Connect 格式的数据库标识，支持 SID 或 Service Name' : '连接后默认使用的数据库'}" .inline=${true}>
-            <input class="form-input" type="text" .value=${this.formData.database_name} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("database_name", e.target.value)} placeholder=${this.formData.db_type === 'oracle' ? '如：ORCL 或 pdb1.subnet.vcn.oraclevcn.com' : '默认数据库名'} />
+            <input aria-label="数据库名" class="form-input" type="text" .value=${this.formData.database_name} .disabled=${identityLocked} @input=${(e: any) => this._updateForm("database_name", e.target.value)} placeholder=${this.formData.db_type === 'oracle' ? '如：ORCL 或 pdb1.subnet.vcn.oraclevcn.com' : '默认数据库名'} />
           </app-form-field>
         </div>
 
@@ -1424,7 +1459,21 @@ export class InstancesPage extends LitElement {
           </app-form-field>
         </div>
 
-        ${canViewHostRelations ? html`<div class="form-row">
+        ${managed ? html`<div class="form-row">
+          <app-form-field label="采集周期（秒）" required .inline=${true}>
+            <input class="form-input" aria-label="采集周期" type="number" min="30" max="3600" .value=${String(this.monitorInterval)}
+              ?disabled=${this.isSubmitting} @input=${(event: Event) => this.monitorInterval = (event.target as HTMLInputElement).valueAsNumber}>
+          </app-form-field>
+        </div>
+        ${!isEdit ? html`<details><summary>独立调查凭据（可选）</summary><div class="form-row">
+          <app-form-field label="调查用户名" .inline=${true}><input class="form-input" aria-label="调查用户名"
+              autocomplete="off" .value=${this.investigationUsername}
+              @input=${(event: Event) => this.investigationUsername = (event.target as HTMLInputElement).value}></app-form-field>
+          <app-form-field label="调查密码" .inline=${true}><input class="form-input" aria-label="调查密码"
+              type="password" autocomplete="new-password" .value=${this.investigationPassword}
+              @input=${(event: Event) => this.investigationPassword = (event.target as HTMLInputElement).value}></app-form-field>
+        </div></details>` : nothing}` : nothing}
+        ${canViewHostRelations && !managed ? html`<div class="form-row">
           <instance-host-field
             style="grid-column: 1 / -1;"
             .value=${this.instanceHosts}
@@ -1441,22 +1490,22 @@ export class InstancesPage extends LitElement {
         <div slot="footer">
         ${this.saveError ? html`<p role="alert" style="color:var(--danger);overflow-wrap:anywhere">${this.saveError}。输入已保留，请修正后重试。</p>` : nothing}
         <div class="basic-actions" aria-busy=${String(this.isSubmitting)}>
-          <button class="btn" @click=${this._handleTestConnection} .disabled=${this.testStatus === 'testing' || this.isSubmitting || baseFieldsLocked}>
-            ${this.testStatus === 'testing' ? '测试中...' : '测试连接'}
-          </button>
+          ${(!managed && !this.slideMonitoring) || (isEdit && (identityLocked || managed)) ? nothing : html`<button class="btn" @click=${this._handleTestConnection} .disabled=${this.testStatus === 'testing' || this.isSubmitting || baseFieldsLocked}>
+            ${this.testStatus === 'testing' ? '测试中...' : managed ? '试采' : '测试连接'}
+          </button>`}
           <button class="btn" @click=${this._closeDialogs} .disabled=${this.isSubmitting}>取消</button>
-          <button class="btn" .disabled=${this.isSubmitting || relationUnavailable} @click=${() => this._handleSubmit(isEdit, true)}>保存连接并配置采集</button>
+          ${this.slideMonitoring ? html`<button class="btn" .disabled=${this.isSubmitting || relationUnavailable} @click=${() => this._handleSubmit(isEdit, true)}>保存连接并配置采集</button>` : nothing}
           <button
             class="btn-primary"
             @click=${() => this._handleSubmit(isEdit)}
-            .disabled=${this.isSubmitting || relationUnavailable}
+            .disabled=${this.isSubmitting || !managed && relationUnavailable || managed && !hasListPermission("instance:manage")}
           >${this.isSubmitting ? '保存中...' : baseFieldsLocked ? '重试关联' : isEdit ? '保存修改' : '添加实例'}</button>
         </div></div>
         </app-card></div>
-        <div id="resource-edit-panel-collection" role="tabpanel" aria-labelledby="resource-edit-tab-collection" ?hidden=${this.editorTab !== 'collection'}>
+        ${this.slideMonitoring ? html`<div id="resource-edit-panel-collection" role="tabpanel" aria-labelledby="resource-edit-tab-collection" ?hidden=${this.editorTab !== 'collection'}>
           <resource-collection-section mode="edit" resourceType="instance" .resourceId=${isEdit ? this.editingInstance?.id ?? 0 : this.pendingCreatedInstanceId ?? 0} .connectionPending=${this.connectionPending}></resource-collection-section>
           ${this.connectionPending ? html`<button class="btn-primary" .disabled=${this.isSubmitting || relationUnavailable} @click=${() => this._handleSubmit(isEdit, true)}>保存连接并配置采集</button>` : nothing}
-        </div>
+        </div>` : nothing}
       </section>
     `;
   }
@@ -1464,21 +1513,23 @@ export class InstancesPage extends LitElement {
   private _renderDeleteDialog() {
     if (!this.showDeleteDialog || !this.deletingInstance) return html``;
 
+    const managed = this.managedMonitors[this.deletingInstance.id];
     return html`
-      <app-dialog .open=${true} .closable=${!this.isDeleting} size="sm" title="确认删除实例？" @app-dialog-close=${(event: Event) => {
+      <app-dialog .open=${true} .closable=${!this.isDeleting} size="sm" .title=${managed ? '确认退役实例？' : '确认删除实例？'} @app-dialog-close=${(event: Event) => {
         if (this.isDeleting) { event.preventDefault(); return; }
         this._closeDialogs();
       }}>
         <div style="text-align:center;padding:var(--space-md) 0">
           <div class="confirm-icon">${icons['triangle-alert']}</div>
           <div class="confirm-text" style="font-size:var(--text-md);color:var(--muted);margin-top:var(--space-md)">
-            您即将删除实例 "${this.deletingInstance.name}"，此操作不可恢复。
+            ${managed ? `退役将暂停「${this.deletingInstance.name}」的监控，历史告警仍可查看。` :
+              `您即将删除实例「${this.deletingInstance.name}」，此操作不可恢复。`}
           </div>
         </div>
         ${this.deleteError ? html`<p role="alert">${this.deleteError}</p>` : nothing}
         <div slot="footer" aria-busy=${String(this.isDeleting)} style="justify-content:center;display:flex;gap:var(--space-md)">
           <button class="btn" .disabled=${this.isDeleting} @click=${this._closeDialogs}>取消</button>
-          <button class="btn danger" .disabled=${this.isDeleting} @click=${this._handleDelete}>${this.isDeleting ? '删除中...' : '确认删除'}</button>
+          <button class="btn danger" .disabled=${this.isDeleting} @click=${this._handleDelete}>${this.isDeleting ? '处理中…' : managed ? '确认退役' : '确认删除'}</button>
         </div>
       </app-dialog>
     `;

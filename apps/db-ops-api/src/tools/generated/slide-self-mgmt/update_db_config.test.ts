@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const instanceService = vi.hoisted(() => ({
   getAllInstances: vi.fn(),
@@ -9,6 +9,7 @@ const instanceService = vi.hoisted(() => ({
 }));
 const credentialService = vi.hoisted(() => ({ consume: vi.fn(), consumeInTransaction: vi.fn() }));
 
+vi.mock('../../../monitoring/hertzbeat/database-snapshots.js', () => ({ databaseMonitoringOnly: async () => false }));
 vi.mock('../../../instance-database-service.js', () => ({ instanceDatabaseService: instanceService }));
 vi.mock('../../../security/credential-reference-service.js', () => ({ credentialReferenceService: credentialService }));
 
@@ -24,6 +25,17 @@ describe('slide_update_db_config boundary scenarios', () => {
       id: 42, db_type: 'mysql', host: 'db.internal', port: 3306, username: 'root', password: 'secret',
     });
     instanceService.testConnection.mockResolvedValue({ success: false, message: 'ECONNREFUSED' });
+  });
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('saves metadata without retrieving credentials for an old connection probe in cutover', async () => {
+    vi.stubEnv('SLIDE_HERTZBEAT_MONITORING_CUTOVER', 'true');
+    const result = await updateDbConfigTool.handler({ instance_id: 42, username: 'authorized_fixture' }, { actor });
+    expect(result).toMatchObject({ success: true });
+    expect(instanceService.updateInstance).toHaveBeenCalledWith(42, { username: 'authorized_fixture' });
+    expect(instanceService.getInstanceWithDecryptedPassword).not.toHaveBeenCalled();
+    expect(instanceService.testConnection).not.toHaveBeenCalled();
   });
 
   it('rejects a zero port instead of silently dropping it', async () => {

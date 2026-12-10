@@ -6,6 +6,7 @@
 
 import type { AnyAgentTool, ToolResult } from '../../types.js';
 import { toolCatalog } from '../../catalog.js';
+import { hertzBeatMonitoringCutoverEnabled } from '../../../monitoring/hertzbeat/cutover.js';
 import { databaseService } from '../../../database-service.js';
 import {
   formatDatabaseConnectionError,
@@ -83,6 +84,10 @@ export const testConnectionTool: AnyAgentTool = {
     const typedArgs = args as unknown as TestConnectionArgs;
     if (Object.prototype.hasOwnProperty.call(args, 'password')) {
       return { success: false, status: 'error', error: '禁止向 Agent Tool 传递明文凭据', errorCode: 'PLAINTEXT_CREDENTIAL_DENIED', next_actions: ['使用服务端签发的 credential_ref 重试'] };
+    }
+
+    if (hertzBeatMonitoringCutoverEnabled()) {
+      return { success: false, status: 'error', error: '请在数据库管理中使用监控试采。', errorCode: 'DATABASE_INVESTIGATION_ONLY' };
     }
 
     const hasInstanceId = typedArgs.instance_id !== undefined;

@@ -1,0 +1,23 @@
+{
+  "builder": "@angular-devkit/build-angular:application",
+  "options": {
+    "outputPath": "dist-slide-viewer",
+    "index": "src/slide-viewer/index.html",
+    "browser": "src/slide-viewer/main.ts",
+    "tsConfig": "tsconfig.viewer.json",
+    "webWorkerTsConfig": "tsconfig.viewer-worker.json",
+    "polyfills": ["zone.js"],
+    "styles": [
+      "node_modules/ng-zorro-antd/ng-zorro-antd.min.css",
+      "src/slide-viewer/tokens.css",
+      "src/slide-viewer/styles.css"
+    ],
+    "optimization": {
+      "scripts": true,
+      "styles": { "minify": true, "inlineCritical": false },
+      "fonts": false
+    },
+    "outputHashing": "all",
+    "extractLicenses": true
+  }
+}

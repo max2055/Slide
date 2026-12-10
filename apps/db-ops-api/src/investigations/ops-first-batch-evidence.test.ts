@@ -160,3 +160,14 @@ describe('current evidence planning and nonempty claim support, actual failed ru
     expect(investigationToolContextResult(denied, 'denied', 'ops', tool.name)).toBe(denied);
   });
 });
+
+it.each(['read_mysql_activity', 'read_postgres_activity'])('preserves multiple direct activity rows for %s in the live model context', tool => {
+  const rows = Array.from({ length: 5 }, (_, i) => ({
+    session_id: String(i + 1), database_name: 'acceptance_database', activity_state: 'executing',
+    wait_kind: 'wait/io/table/sql/handler', duration_seconds: 7,
+  }));
+  const data = { source: 'database_direct', observedAt: '2026-12-10T03:00:00.000Z', rows };
+  expect(Buffer.byteLength(JSON.stringify(data))).toBeGreaterThan(512);
+  const result = investigationToolContextResult({ success: true, data }, 'database-activity', 'ops', tool);
+  expect(JSON.parse(String(result)).data).toMatchObject(data);
+});

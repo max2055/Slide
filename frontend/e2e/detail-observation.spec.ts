@@ -80,6 +80,8 @@ test.beforeAll(async () => {
   app.get('/api/database/instances/:id', { preHandler: [verify, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async () => (await pool.query('SELECT id,name,db_type,host,port,status FROM database_instances WHERE id=992'))[0][0]);
   app.get('/api/servers/:id', { preHandler: [verify, requirePermission('servers:view')] }, async () => (await pool.query('SELECT id,host,label,status,os_type,port FROM servers WHERE id=992'))[0][0]);
   app.get('/api/servers/:id/instances', { preHandler: verify }, async () => ({ instances: [] }));
+  app.get('/api/resources/:kind/:id/hertzbeat/metrics', async (_request, reply) => reply.code(404).send({ error: 'HERTZBEAT_NOT_BOUND' }));
+  app.post('/api/resources/:kind/hertzbeat/monitoring-summary', async () => ({ items: [{ id: 992, source: 'slide' }] }));
   app.setNotFoundHandler(async (_request, reply) => reply.send({ items: [], records: [] }));
   const api = await app.listen({ host: '127.0.0.1', port: 0 });
   vite = await createServer({ root: resolve('.'), configFile: resolve('vite.config.js'), server: { host: '127.0.0.1', port: 0, strictPort: false, proxy: { '/api': { target: api }, '/__slide': { target: api } } } });

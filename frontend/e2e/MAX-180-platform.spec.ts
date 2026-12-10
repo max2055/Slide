@@ -72,6 +72,7 @@ test.beforeEach(async ({ page }) => {
   await page.addInitScript(
     ({ token, reviewer }) => {
       localStorage.setItem("token", token);
+      localStorage.setItem("slide.control.session_token.v1", token);
       localStorage.setItem("user", JSON.stringify({ id: reviewer, username: "max180-reader" }));
       localStorage.setItem("permissions", JSON.stringify(["config:view"]));
       localStorage.setItem("slide.i18n.locale", "zh-CN");
@@ -132,34 +133,29 @@ test("platform representative real service: summary, same response evidence, res
   const response = page.waitForResponse((r) => r.url().endsWith("/api/platform/observations"));
   const view = await harness(page);
   const actual = await (await response).json();
-  expect(actual.components).toHaveLength(6);
-  await expect(view.locator("tbody tr")).toHaveCount(6);
-  await expect(view.locator(".status-grid")).toContainText("部分可用");
-  await view.getByRole("button", { name: "下一页", exact: true }).click();
-  await expect(view.locator("tbody tr")).toHaveCount(3);
-  await expect(view.locator("tbody")).toContainText("版本与部署");
-  await view.getByRole("button", { name: "上一页", exact: true }).click();
-  await expect(view).toContainText("尚不能判断平台整体健康");
+  expect(actual.logs.groups.length).toBeGreaterThan(0);
+  await expect(view.locator("tbody tr")).toHaveCount(actual.logs.groups.length);
+  await expect(view).toContainText("日志保存在当前进程");
+  await expect(view.getByRole("combobox", { name: "组件" })).toBeVisible();
   for (const width of [1440, 768, 390])
     for (const theme of ["light", "dark"]) {
       await page.setViewportSize({ width, height: 1000 });
       await page.evaluate((theme) => (document.documentElement.dataset.themeMode = theme), theme);
       await capture(page, `platform-${width}-${theme}`);
     }
-  const scroll = view.getByRole("region", { name: "平台观测证据，可横向滚动" });
+  const scroll = view.getByRole("region", { name: "运行日志" });
   await scroll.focus();
   await page.keyboard.press("ArrowRight");
-  await expect.poll(() => scroll.evaluate((e) => e.scrollLeft)).toBeGreaterThan(0);
+  await expect(scroll).toBeFocused();
   await page.setViewportSize({ width: 1440, height: 1000 });
-  const trigger = view.getByRole("button", { name: "查看详情" }).first();
+  const trigger = view.getByRole("button", { name: /^详情 ·/ }).first();
   await trigger.focus();
   await page.keyboard.press("Enter");
   const dialog = view.locator("app-dialog");
   await expect(dialog.locator(".dialog")).toBeVisible();
   await dialog.locator("summary").click();
   const raw = JSON.parse(await dialog.locator("pre").innerText());
-  expect(raw.evidence).toEqual(actual.components[0]);
-  expect(raw.generatedAt).toBe(actual.generatedAt);
+  expect(actual.logs.groups).toContainEqual(raw);
   for (const width of [1440, 768, 390])
     for (const theme of ["light", "dark"]) {
       await page.setViewportSize({ width, height: 1000 });
@@ -201,27 +197,23 @@ test("platform controlled supplements: unknown, empty, partial/stale, long evide
       value: {
         ...realSnapshot,
         commitSha: "f".repeat(240),
-        components: [
-          {
-            component: long,
-            quality: "unknown",
-            gaps: ["LOG_EVIDENCE_STALE", "LOG_BUFFER_TRUNCATED"],
-            groups: [{ count: 1, lastObservedAt: "2026-10-01T00:00:00Z" }],
-          },
-          {
-            component: "agent",
-            quality: "degraded",
-            gaps: ["LOG_STATUS_UNKNOWN"],
-            groups: [{ count: 2 }],
-          },
-        ],
+        logs: {
+          ...realSnapshot.logs,
+          gaps: ["LOG_EVIDENCE_STALE", "LOG_BUFFER_TRUNCATED", "LOG_STATUS_UNKNOWN"],
+          groups: [
+            { component: long, eventType: "runtime.test", count: 2, failures: 1, lastObservedAt: "2026-10-01T00:00:00Z" },
+            { component: "agent", eventType: "request.completed", count: 1, failures: 0, lastObservedAt: "2026-10-01T00:10:00Z" },
+          ],
+        },
       },
     },
   ];
   for (const scenario of scenarios) {
     await page.route("**/api/platform/observations", (r) => r.fulfill({ json: scenario.value }));
     const view = await harness(page);
-    await expect(view.locator("tbody")).toBeVisible();
+    if (scenario.name === "unknown") await expect(view.locator("app-empty-state")).toHaveAttribute("title", "日志暂不可读");
+    else if (scenario.name === "empty") await expect(view.locator("app-empty-state")).toHaveAttribute("title", "当前范围没有日志记录");
+    else await expect(view.locator("tbody")).toBeVisible();
     for (const width of [1440, 768, 390])
       for (const theme of ["light", "dark"]) {
         await page.setViewportSize({ width, height: 1000 });
@@ -233,14 +225,13 @@ test("platform controlled supplements: unknown, empty, partial/stale, long evide
         );
       }
     if (scenario.name === "partial-stale") {
-      await view.getByRole("button", { name: "查看详情" }).first().click();
-      await view.locator("summary").click();
-      await expect(view.locator("pre")).toContainText(long);
+      await view.getByRole("button", { name: /^详情 ·/ }).first().click();
+      await view.locator("app-dialog summary").click();
+      await expect(view.locator("app-dialog pre")).toContainText(long);
       await capture(page, "controlled-long-detail", "HTTP controlled long category");
       await page.keyboard.press("Escape");
-      await view.getByRole("button", { name: "查看缺口", exact: true }).click();
-      await view.locator("summary").click();
-      await expect(view.locator("pre")).toContainText("f".repeat(240));
+      await view.locator(".version summary").click();
+      await expect(view.locator(".version code").last()).toContainText("f".repeat(240));
       await capture(
         page,
         "controlled-long-commit",
@@ -266,9 +257,9 @@ test("platform controlled supplements: unknown, empty, partial/stale, long evide
   await expect(view).toContainText("HTTP 503");
   await captureMatrix(page, "controlled-refresh-failure", "HTTP 503 after successful read");
   await page.unroute("**/api/platform/observations");
-  await view.getByRole("button", { name: "重试", exact: true }).click();
+  await view.getByRole("button", { name: "刷新", exact: true }).click();
   await expect(view.locator("tbody")).toBeVisible();
-  await view.getByRole("button", { name: "查看详情" }).first().click();
+  await view.getByRole("button", { name: /^详情 ·/ }).first().click();
   await page.evaluate(() =>
     window.dispatchEvent(
       new CustomEvent("slide-permissions-loaded", { detail: { permissions: [] } }),
@@ -282,51 +273,51 @@ test("platform controlled supplements: unknown, empty, partial/stale, long evide
     "Client permission invalidation event; real server denial tested separately",
   );
 });
-test("health real service and compatible empty/failed evidence states", async ({ page }) => {
+test("platform status and on-demand self-check use real service, with visible read failures", async ({ page }) => {
   const view = await harness(page, "health-center-page");
-  await expect(view.locator(".health-bar")).toBeVisible();
-  await expect(view).toContainText("自检");
+  const refresh = view.getByRole("button", { name: "刷新状态" });
+  await expect(refresh).toBeEnabled();
+  await expect(view.locator(".status-grid app-card")).toHaveCount(6);
+  await expect(view.getByRole("heading", { name: "Agent 运行时", exact: true })).toBeVisible();
+  await expect(view.getByRole("heading", { name: "WebSocket", exact: true })).toBeVisible();
+  const run = view.getByRole("button", { name: "运行自检" });
+  await run.click();
+  await expect(view.getByRole("region", { name: "自检结果" }).getByRole("table")).toBeVisible();
   for (const width of [1440, 768, 390])
     for (const theme of ["light", "dark"]) {
       await page.setViewportSize({ width, height: 1000 });
       await page.evaluate((t) => (document.documentElement.dataset.themeMode = t), theme);
       await capture(page, `health-${width}-${theme}`);
     }
-  await view.getByRole("button", { name: /显示正常检查/ }).click();
-  await capture(page, "health-expanded-390-dark");
-  await page.route("**/api/health/overview*", (r) =>
-    r.fulfill({
-      json: {
-        timestamp: "2026-10-15T00:00:00Z",
-        summary: { pass: 0, warn: 0, fail: 0, deferred: 0, total: 0 },
-        checks: [],
-        readiness: {},
-      },
-    }),
+  await page.route("**/api/platform/self-check", (r) =>
+    r.fulfill({ json: { checkedAt: "2026-10-15T00:00:00Z", checks: [] } }),
   );
-  await view.getByRole("button", { name: "刷新", exact: true }).click();
-  await expect(view).toContainText("尚无有效检查");
+  await run.click();
+  await expect(view).toContainText("暂无已执行项");
   await expect(view).not.toContainText("100%");
-  await captureMatrix(page, "controlled-health-empty", "HTTP controlled empty overview");
-  await page.unroute("**/api/health/overview*");
+  await captureMatrix(page, "controlled-health-empty", "HTTP controlled empty self-check");
+  await page.unroute("**/api/platform/self-check");
   let release!: () => void;
-  await page.route("**/api/health/overview*", async (r) => {
-    await new Promise<void>((resolve) => {
-      release = resolve;
-    });
+  await page.route("**/api/platform/status", async (r) => {
+    await new Promise<void>((resolve) => { release = resolve; });
     await r.fulfill({ status: 503, json: { error: "controlled" } });
   });
-  await view.getByRole("button", { name: "刷新", exact: true }).click();
-  await expect(view).toContainText("正在读取自检");
+  await refresh.click();
+  await expect(view).toContainText("读取中");
   await captureMatrix(page, "controlled-health-loading", "HTTP response held pending");
   release();
-  await expect(view).toContainText("503");
-  await expect(view.locator(".health-bar")).toHaveCount(0);
+  await expect(view).toContainText("暂时无法读取平台状态");
+  await expect(view.locator(".status-grid time")).toHaveCount(0);
   await captureMatrix(page, "controlled-health-error", "HTTP controlled 503");
 });
 test("actual application shell uses the same real observations and health reads", async ({
   page,
 }) => {
+  // The qualification service deliberately starts no Agent. Status and RBAC
+  // HTTP responses still come from the production handlers and isolated MySQL.
+  await page.routeWebSocket("**/agent-ws", socket => socket.onMessage(message => {
+    if (JSON.parse(String(message)).type === "auth") socket.send(JSON.stringify({ type: "auth_ok" }));
+  }));
   await page.goto("/health?view=observations");
   const view = page.locator("platform-observations-page");
   await expect(view.locator("tbody")).toBeVisible();
@@ -336,8 +327,8 @@ test("actual application shell uses the same real observations and health reads"
       await page.evaluate((t) => (document.documentElement.dataset.themeMode = t), theme);
       await capture(page, `app-shell-platform-${width}-${theme}`);
     }
-  await page.getByRole("tab", { name: "平台自检", exact: true }).click();
-  await expect(page.locator("health-center-page .health-bar")).toBeVisible();
+  await page.getByRole("link", { name: "返回平台状态", exact: true }).click();
+  await expect(page.locator("health-center-page .status-grid")).toBeVisible();
   for (const width of [1440, 768, 390])
     for (const theme of ["light", "dark"]) {
       await page.setViewportSize({ width, height: 1000 });
@@ -352,14 +343,15 @@ test("both pages clear evidence on real live permission revocation", async ({ pa
       [role],
     );
     const view = await harness(page, tag);
-    await expect(view.getByRole("button", { name: "刷新", exact: true })).toBeEnabled();
+    const refresh = view.getByRole("button", { name: tag === "health-center-page" ? "刷新状态" : "刷新", exact: true });
+    await expect(refresh).toBeEnabled();
     await pool.execute("DELETE FROM role_permissions WHERE role_id=?", [role]);
     const url =
-      tag === "health-center-page" ? "/api/health/overview" : "/api/platform/observations";
+      tag === "health-center-page" ? "/api/platform/status" : "/api/platform/observations";
     expect(
       (await request.get(url, { headers: { authorization: `Bearer ${token}` } })).status(),
     ).toBe(403);
-    await view.getByRole("button", { name: "刷新", exact: true }).click();
+    await refresh.click();
     await expect(view).toContainText("无权");
     await expect(view.locator("tbody")).toHaveCount(0);
     await captureMatrix(

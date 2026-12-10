@@ -1,3 +1,5 @@
+import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
+import { managedPostgresEnabled, managedMysql84Enabled, isManagedMysqlEndpoint } from './monitoring/hertzbeat/managed-bindings.js';
 import { instanceRemovalService } from './resources/instance-removal-service.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
 /**
@@ -241,7 +243,7 @@ class InstanceDatabaseService {
   }
 
   private async findNameEnvironmentConflict(
-    pool: mysql.Pool,
+    pool: Pick<mysql.Pool, 'execute'>,
     name: string,
     environment: string,
     excludeId?: number,
@@ -258,7 +260,7 @@ class InstanceDatabaseService {
   }
 
   private async findPhysicalOccupant(
-    pool: mysql.Pool,
+    pool: Pick<mysql.Pool, 'execute'>,
     host: string,
     port: number,
     databaseName: string | null | undefined,
@@ -279,7 +281,7 @@ class InstanceDatabaseService {
   }
 
   private async mapIdentityConflict(
-    pool: mysql.Pool,
+    pool: Pick<mysql.Pool, 'execute'>,
     error: unknown,
     target: {
       name?: string;
@@ -566,14 +568,20 @@ class InstanceDatabaseService {
     description?: string;
     tags?: any;
     created_by?: number;
-  }): Promise<{ success: boolean; instanceId?: number; error?: string }> {
-    const pool = this.getPool();
+  }, executor?: Pick<mysql.Pool, 'execute'>): Promise<{ success: boolean; instanceId?: number; error?: string }> {
+    if (!executor && data.db_type === 'mysql' && managedMysql84Enabled()) {
+      return { success: false, error: 'MANAGED_MONITOR_CREATE_REQUIRED' };
+    }
+    const pool = executor ?? this.getPool();
     if (!pool) {
       return { success: false, error: '数据库未连接' };
     }
 
     try {
-      await authorizeDatabaseTarget({ host: data.host, port: Number(data.port), dbType: data.db_type });
+      const authorizedTarget = await authorizeDatabaseTarget({ host: data.host, port: Number(data.port), dbType: data.db_type });
+      if (!executor && data.db_type === 'mysql' && await isManagedMysqlEndpoint(authorizedTarget.address, authorizedTarget.port)) {
+        return { success: false, error: 'MANAGED_MONITOR_TARGET_CONFLICT' };
+      }
       assertCreatableDatabaseType(data.db_type);
       const databaseName = data.database_name || null;
       if (await this.findNameEnvironmentConflict(pool, data.name, data.environment)) {
@@ -678,6 +686,12 @@ class InstanceDatabaseService {
       const nextHost = data.host ?? current.host;
       const nextPort = Number(data.port ?? current.port);
       const nextDatabaseName = data.database_name !== undefined ? (data.database_name || null) : current.database_name;
+      if ((managedPostgresEnabled() && current.db_type === 'postgresql'
+        || current.db_type === 'mysql' && await isManagedMysqlEndpoint(current.host, current.port))
+        && (nextHost !== current.host || nextPort !== current.port || nextDatabaseName !== current.database_name
+          || data.db_type !== undefined && data.db_type !== current.db_type)) {
+        return { success: false, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' };
+      }
       identity = {
         name: data.name ?? current.name,
         environment: data.environment ?? current.environment,
@@ -825,7 +839,15 @@ class InstanceDatabaseService {
   }
 
   private async performConnectionTest(config: DatabaseConnectionTestConfig, instanceId?: number, allowManagedLoopback = false): Promise<{ success: boolean; message: string }> {
+    if (hertzBeatMonitoringCutoverEnabled()) return { success: false, message: '连接验证由监控任务执行，请使用监控试采。' };
     assertCreatableDatabaseType(config.db_type);
+    if (config.db_type === 'postgresql' && managedPostgresEnabled()) {
+      return { success: false, message: 'PostgreSQL 请从资源表单试采。' };
+    }
+
+    if (config.db_type === 'mysql' && instanceId === undefined && managedMysql84Enabled()) {
+      return { success: false, message: 'MySQL 请从资源表单试采。' };
+    }
 
     try {
       assertCredentialUsable(config.password);
@@ -857,6 +879,7 @@ class InstanceDatabaseService {
       if (instanceId !== undefined) await instanceAccessLifecycle.assertAvailable(instanceId);
       const pinnedHost = target.address;
       if (config.db_type === 'mysql') {
+        if (await isManagedMysqlEndpoint(pinnedHost, config.port)) return { success: false, message: '该实例的试采由监控服务执行。' };
         const pool = guard(mysql.createPool({
           host: pinnedHost,
           port: config.port,

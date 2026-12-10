@@ -13,6 +13,7 @@ export function mountWorkflowTimer(
   workflowRuntime: Pick<BoundedWorkflowRuntime, 'runOnce'>,
   workflowRegistry: Pick<JobRegistry, 'execute'>,
   logger: Pick<Console, 'error'> = console,
+  hertzBeatMonitoringCutover = false,
 ) {
   const server = readFileSync(new URL('../../server.ts', import.meta.url), 'utf8');
   const timerStart = server.indexOf('  workflowTimer = setInterval(() => {');
@@ -27,8 +28,8 @@ export function mountWorkflowTimer(
   }).outputText;
   let tick!: () => void;
   const schedule = (callback: () => void, ms: number) => { tick = callback; return setInterval(callback, ms); };
-  const mounted = new Function('startup', 'notificationDispatchReconciler', 'workflowRuntime', 'workflowRegistry', 'console', 'setInterval', script)(
-    startup, notificationDispatchReconciler, workflowRuntime, workflowRegistry, logger, schedule,
+  const mounted = new Function('startup', 'notificationDispatchReconciler', 'workflowRuntime', 'workflowRegistry', 'console', 'setInterval', 'hertzBeatMonitoringCutover', script)(
+    startup, notificationDispatchReconciler, workflowRuntime, workflowRegistry, logger, schedule, hertzBeatMonitoringCutover,
   ) as { timer: ReturnType<typeof setInterval>; ready: () => boolean };
   return { ...mounted, tick: () => tick(), close: () => clearInterval(mounted.timer) };
 }

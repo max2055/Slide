@@ -1,5 +1,14 @@
 // Keep both supported locales together for the bounded operations overview feature.
 const messages = {
+  noSample: ['暂无样本', 'No samples'],
+  monitoringIssues: ['待检查资源', 'Resources to check'], latestSample: ['最近有效样本', 'Latest valid sample'],
+  activeAlerts: ['活动告警', 'Active alerts'], confirmedActiveAlerts: ['已确认的活动告警', 'Confirmed active alerts'],
+  activeAlertsUnavailable: ['告警数据暂不可用', 'Alert data unavailable'],
+  noConfirmedRisk: ['暂无已确认风险', 'No confirmed risks'],
+  monitoringDistribution: ['监控状态分布', 'Monitoring status distribution'],
+  monitoringState: ['监控状态', 'Monitoring status'],
+  sampleTimeUnknown: ['样本时间未知', 'Sample time unknown'],
+  savedCapacity: ['已保存的容量历史', 'Saved capacity history'],
   backupTitle: ['配置备份摘要', 'Configuration backup summary'], backupDevice: ['备份设备', 'Backup device'], readBackup: ['读取最近备份', 'Read latest backup'], noBackup: ['尚无已保存的备份记录', 'No saved backup records'], savedBackup: ['最近已保存备份', 'Latest saved backup'], backupRedacted: ['已脱敏', 'Redacted'], backupUnredacted: ['未脱敏', 'Not redacted'], backupRedactionFailed: ['脱敏失败', 'Redaction failed'], backupScope: ['按需读取选中设备；此接口不包含采集失败的尝试记录', 'Read the selected device on demand; failed capture attempts are not included in this API'],
   collectedSize: ['已采集', 'Collected'],
   searchHint: ['名称、地址或资源 ID', 'Name, address or resource ID'], instanceRatio: ['按实例数量统计', 'Share of instance count'], scopeTotal: ['当前筛选合计', 'Total in current filter'], sampleCoverage: ['最近采样覆盖', 'Latest sample coverage'], partialCapacity: ['仅含已采集实例，不代表完整总量', 'Collected instances only; not a complete total'], dataNotes: ['数据说明', 'About this data'],

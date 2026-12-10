@@ -354,6 +354,10 @@ export class DirectAdapter implements IAgentEngine {
     catch { platformLogs.record({ component: 'agent', eventType: 'memory.extraction_failed', status: 'failed', correlationId: runId }); }
   }
 
+  isWebSocketListening(): boolean {
+    return !this.lifecycle.signal.aborted && this.wsServer?.address() != null;
+  }
+
   // ── start() — minimal WS transport (D-25 Option B) ──
 
   async start(): Promise<void> {

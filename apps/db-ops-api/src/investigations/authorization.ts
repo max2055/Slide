@@ -1,4 +1,5 @@
 import { sourceToolCeiling } from './source-tool-ceiling.js';
+import { hertzBeatMonitoringCutoverEnabled } from '../monitoring/hertzbeat/cutover.js';
 import { ActorAuthenticationError, ActorContextService, type ActorContext } from '../auth/actor-context.js';
 import { hasPermission } from '../auth/require-permission.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
@@ -165,6 +166,7 @@ export class InvestigationAuthorization {
       WHERE investigation_id = ? ORDER BY resource_type, resource_id FOR SHARE`, [id]);
     return Object.freeze({ id: record.id, sessionId: record.session_id, profileId: record.profile_id,
       profileVersion: Number(record.profile_version), scopeVersion: record.scope_version, scopeRevision: Number(record.scope_revision ?? 0), version: Number(record.version),
+      ...(record.external_source === 'hertzbeat' ? { externalSource: 'hertzbeat' as const } : {}),
       lifecycle: record.lifecycle, owner: Object.freeze({ kind: record.owner_kind, id: Number(record.owner_id) }),
       resources: Object.freeze(resources.map(ref => Object.freeze({ type: ref.resource_type, id: Number(ref.resource_id), role: ref.role }))),
     });
@@ -215,7 +217,8 @@ export class InvestigationAuthorization {
     const globalInstanceAccess = !ceiling.resourceBoundary && permission(current, 'instance:*')
       && permission(ceiling, 'instance:*') && (!frozen || frozen.globalInstanceAccess === true);
     // Action-plan scope checks retain membership and full resource ACL without granting investigation content.
-    if (!permitted(action === 'action-scope' ? 'operations:actions:view' : 'chat:view') || profile.id === 'system' && !permitted('config:view')) throw invisible();
+    if (!permitted(action === 'action-scope' ? 'operations:actions:view' : 'chat:view') || profile.id === 'system' && !permitted('config:view')
+      || investigation.externalSource === 'hertzbeat' && !permitted('alert:view')) throw invisible();
     const historical = (investigation.scopeRevision ?? 0) > 0
       ? (await rows(connection, 'SELECT resource_type,resource_id FROM investigation_scope_resources WHERE investigation_id=? FOR SHARE', [investigation.id]))
         .map(ref => ({ type: ref.resource_type, id: Number(ref.resource_id) })) : [];
@@ -232,15 +235,19 @@ export class InvestigationAuthorization {
       }
     }
     if (!['read', 'watch', 'content', 'action-scope'].includes(action) && role !== 'operator') throw forbidden();
+    const monitoring = hertzBeatMonitoringCutoverEnabled();
     const tools = (action === 'action-scope' ? [] : profile.toolAllowlist).filter(name => {
       const security = getToolSecurityDefinition(name);
       return (!this.toolCeiling || this.toolCeiling.includes(name)) && !!security && security.audience === 'actor' && security.effect === 'read'
         && security.credentials !== 'read' && security.approval === 'never' && this.toolPolicy(name)
-        && (!frozen || frozen.toolAllowlist.includes(name)) && security.permissions.every(permitted);
+        && (!frozen || frozen.toolAllowlist.includes(name)) && security.permissions.every(permitted)
+        && (!monitoring || name !== 'get_server_alerts' || permitted('alert:view'));
     });
     // Downstream tools see a bounded actor with exact effective permissions,
     // never a role/username-based admin shortcut, and read-only scope levels.
     const permissions = new Set([...(action === 'action-scope' ? [] : ['chat:view']), ...(profile.id === 'system' ? ['config:view'] : []),
+      ...(investigation.externalSource === 'hertzbeat' ? ['alert:view'] : []),
+      ...(monitoring && tools.includes('get_server_alerts') ? ['alert:view'] : []),
       ...investigation.resources.map(ref => resourcePermission(ref.type)),
       ...tools.flatMap(name => [...getToolSecurityDefinition(name)!.permissions])]);
     const boundary = Object.freeze({

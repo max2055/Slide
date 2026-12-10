@@ -2,6 +2,17 @@ import {it} from 'vitest';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
+it('bounds the HertzBeat history preview and preserves the full investigation receipt', async () => {
+  const { investigationToolContextResult } = await import('./executor.js');
+  const points = Array.from({ length: 60 }, (_, index) => ({ time: 1760000000000 + index * 1000, value: index }));
+  const result = { success: true, data: { source: 'hertzbeat', metrics: [
+    { id: 'postgresql.connections.by-database', status: 'partial', series: [{ dimension: 'approved-db', points }] },
+  ] } };
+  const projected = JSON.parse(String(investigationToolContextResult(result, 'history-call', 'ops', 'query_metrics')));
+  assert.equal(projected.data.contextReference.toolCallId, 'history-call');
+  assert.deepEqual(projected.data.metrics[0].series[0], { dimension: 'approved-db', points: points.slice(-8), receiptPointCount: 60 });
+  assert.equal(result.data.metrics[0].series[0].points.length, 60);
+});
 it('omits oversized top-level rows while retaining warnings and canonical receipt identity',async()=>{
  const {investigationToolContextResult:project}=await import('./executor.js');
  const {responseHash}=await import('@slide/agent-core');

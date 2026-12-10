@@ -9,8 +9,10 @@ import type { JobRegistry } from './job-registry.js';
 import type { WorkflowEnqueuer } from './notification-dispatch.js';
 import { registerNotificationHandlers } from './notification-handlers.js';
 import { registerReportScheduleHandler } from './report-schedule-handler.js';
+import { SLIDE_MONITORING_CUTOVER } from '../monitoring/hertzbeat/cutover.js';
 
 interface WorkflowHandlerDependencies {
+  monitoringCutover?: boolean;
   systemEventBridge?: Pick<MysqlSystemEventBridge, 'handler'>;
   investigationEngine?: () => Promise<import('../adapter/types.js').IAgentEngine>;
   faultDiagnosisService: { diagnoseUnhealthyInstances(): Promise<unknown> };
@@ -35,20 +37,29 @@ function completion(handler: string, data: unknown): CronCompletion | undefined 
   return { status, summary: `${handler}: ${status}`, result: { handler, data } };
 }
 
+function monitoringCutoverCompletion(handler: string): CronCompletion {
+  return { status: 'failure', summary: `${handler}: ${SLIDE_MONITORING_CUTOVER}`,
+    result: { handler, reason: SLIDE_MONITORING_CUTOVER } };
+}
+
 /** Register handlers only; server retains service construction and worker lifecycle. */
 export function registerWorkflowHandlers(registry: JobRegistry, deps: WorkflowHandlerDependencies): void {
   if (deps.systemEventBridge) registry.register(SYSTEM_EVENT_JOB, deps.systemEventBridge.handler());
   if (deps.investigationEngine) registry.register('investigation.execute', createInvestigationWorkflowHandler(deps.investigationEngine));
   const {
-    faultDiagnosisService, monitorCollector, baselineCalculator, alertEngine,
+    monitoringCutover, faultDiagnosisService, monitorCollector, baselineCalculator, alertEngine,
     workflowStore, capacityConsistencyMonitor, notificationScheduler, enqueueNotificationDispatch,
     reportSchedule, notificationDatabaseService, notificationService, reportDatabaseService,
   } = deps;
-  registry.register('fault.diagnose-unhealthy', async () => completion('fault.diagnose-unhealthy', await faultDiagnosisService.diagnoseUnhealthyInstances()));
+  registry.register('fault.diagnose-unhealthy', async (_payload, job) => monitoringCutover
+    ? monitoringCutoverCompletion(job.type)
+    : completion(job.type, await faultDiagnosisService.diagnoseUnhealthyInstances()));
   registry.register(DATABASE_LOG_COLLECTION_HANDLER, async (_payload, _job, { signal }) =>
     databaseLogCollectionCompletion(await deps.databaseLogService.collectLogs(signal)));
   const collectSlowQueriesNow = monitorCollector.collectSlowQueriesNow?.bind(monitorCollector);
-  if (collectSlowQueriesNow) registry.register('diagnostic.slow-queries', async (_payload, job, { signal }) => {
+  if (monitoringCutover) {
+    registry.register('diagnostic.slow-queries', async (_payload, job) => monitoringCutoverCompletion(job.type));
+  } else if (collectSlowQueriesNow) registry.register('diagnostic.slow-queries', async (_payload, job, { signal }) => {
     signal.throwIfAborted();
     await workflowStore.enqueue(createSlowQueryCollectionJob(new Date(Date.now() + 300_000)));
     signal.throwIfAborted();
@@ -66,17 +77,23 @@ export function registerWorkflowHandlers(registry: JobRegistry, deps: WorkflowHa
     else console.info('[SlowQueryCollection]', evidence);
     return { status, summary: `diagnostic.slow-queries: ${status}`, result: { handler: 'diagnostic.slow-queries', data: result } } satisfies CronCompletion;
   });
-  registry.register('capacity.collect', async () => completion('capacity.collect', await monitorCollector.collectCapacityNow()));
+  registry.register('capacity.collect', async (_payload, job) => monitoringCutover
+    ? monitoringCutoverCompletion(job.type)
+    : completion(job.type, await monitorCollector.collectCapacityNow()));
   registry.register('baseline.cleanup', async () => completion('baseline.cleanup', await baselineCalculator.cleanupOldBaselines()));
-  registry.register('alert.evaluate', async () => completion('alert.evaluate', await alertEngine.triggerEvaluation()));
-  registry.register('capacity.consistency', async (_payload, _job, { signal }) => {
+  registry.register('alert.evaluate', async (_payload, job) => monitoringCutover
+    ? monitoringCutoverCompletion(job.type)
+    : completion(job.type, await alertEngine.triggerEvaluation()));
+  registry.register('capacity.consistency', async (_payload, job, { signal }) => {
+    if (monitoringCutover) return monitoringCutoverCompletion(job.type);
     signal.throwIfAborted();
     await workflowStore.enqueue(createCapacityConsistencyJob(new Date(Date.now() + 300_000)));
     signal.throwIfAborted();
     await capacityConsistencyMonitor.runOnce(signal);
   });
   registerReportScheduleHandler(registry, reportSchedule);
-  registry.register('notification.dispatch', async (_payload, _job, { signal }) => {
+  registry.register('notification.dispatch', async (_payload, job, { signal }) => {
+    if (monitoringCutover) return monitoringCutoverCompletion(job.type);
     signal.throwIfAborted();
     // Business scan failure must not consume the only remaining durable tick.
     await enqueueNotificationDispatch(new Date(Date.now() + 10_000));

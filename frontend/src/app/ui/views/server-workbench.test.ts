@@ -7,6 +7,7 @@ vi.mock("../../../api/index.js", () => ({
     ok: true, json: async () => url === "/api/servers" ? [] : { credential_username: "ops" },
   })),
 }));
+import { authFetch } from "../../../api/index.js";
 import "./servers-page.js";
 import "./server-detail.js";
 
@@ -62,16 +63,24 @@ describe("server workbench Phase 142 contract", () => {
     }
   });
 
-  it("keeps identity, address, OS version and observation health independent in the inventory", () => {
+  it("keeps identity, address, OS version and monitoring status independent in the shared inventory table", async () => {
+    vi.mocked(authFetch).mockResolvedValueOnce(new Response(JSON.stringify(['servers:view'])))
+      .mockResolvedValueOnce(new Response(JSON.stringify([
+        { id: 5, host: 'server.fixture.invalid', port: 22, os_type: 'rhel', os_version: '8' },
+      ])));
     const page = document.createElement("servers-page") as any;
-    const columns = page._getColumns();
-    expect(columns.map((column: { key: string }) => column.key)).toEqual(
-      expect.arrayContaining(["host", "address", "version", "health"]),
-    );
-
-    const source = fs.readFileSync(path.resolve(__dirname, "./servers-page.ts"), "utf8");
-    expect(source).toContain('aria-label="Environment filter"');
-    expect(source).toContain('aria-label="Database relation filter"');
+    document.body.append(page);
+    try {
+      await vi.waitFor(() => expect(page.shadowRoot.querySelector('resource-metrics-table')).toBeTruthy());
+      const table = page.shadowRoot.querySelector('resource-metrics-table');
+      await table.updateComplete;
+      const headers = Array.from(table.shadowRoot.querySelectorAll('th'), (cell: any) => cell.textContent.trim());
+      expect(headers).toEqual(expect.arrayContaining(['主机名称', '地址', '系统版本', '监控状态']));
+      expect(page.shadowRoot.querySelector('select[aria-label="Environment filter"]')).toBeTruthy();
+      expect(page.shadowRoot.querySelector('select[aria-label="Database relation filter"]')).toBeTruthy();
+    } finally {
+      page.remove();
+    }
   });
 
   it("keeps explicit diagnostic collection and expanded server tabs without implicit GET collection", () => {

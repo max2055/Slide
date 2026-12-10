@@ -12,6 +12,7 @@ import {
 import { dbConnection } from "../../apps/db-ops-api/src/db-connection.js";
 import { registerHealthRoutes } from "../../apps/db-ops-api/src/health-routes.js";
 import { installPlatformObservation } from "../../apps/db-ops-api/src/platform/platform-observation-service.js";
+import { registerPlatformStatusRoutes } from "../../apps/db-ops-api/src/platform/platform-status-service.js";
 import { MysqlWorkflowStore } from "../../apps/db-ops-api/src/workflows/worker-runtime.js";
 if (process.env.DB_NAME !== "db_ops_ai_qualification_MAX180")
   throw new Error("MAX180 isolated database required");
@@ -22,6 +23,7 @@ const app = Fastify();
 const verifyToken = createVerifyToken(secret, actorContextService);
 const store = new MysqlWorkflowStore(() => dbConnection.getPool());
 await installPlatformObservation(app, verifyToken, undefined, () => store.observeQueue());
+registerPlatformStatusRoutes(app, verifyToken, () => store.observeQueue());
 registerHealthRoutes(app, verifyToken, undefined, async () => dbConnection.isConnected());
 app.post("/api/auth/login", async (request, reply) => {
   const { username, password } = request.body as { username: string; password: string };

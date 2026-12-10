@@ -157,16 +157,21 @@ export function resourceContextUrl(
   id: number,
   tab: string,
   range = detailWindow(type, id),
+  returnRange = range,
 ) {
   const p = new URLSearchParams({
     tab,
     resource: `${type}:${id}`,
     from: range.from,
     to: range.to,
-    returnTo: detailReturnUrl(type, id, range),
+    returnTo: detailReturnUrl(type, id, returnRange),
   });
-  if (tab === "events") p.set("view", "events");
-  return `${location.pathname.replace(/\/(?:instance-detail|server-detail|network-device-detail)\/?$/, "/")}?${p}`;
+  const base = location.pathname.replace(/\/(?:instance-detail|server-detail|network-device-detail)\/?$/, "/");
+  if (tab === "events") {
+    p.delete("tab");
+    return `${base.replace(/\/$/, "")}/events?${p}`;
+  }
+  return `${base}?${p}`;
 }
 export function detailTabKeydown(event: KeyboardEvent) {
   if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;

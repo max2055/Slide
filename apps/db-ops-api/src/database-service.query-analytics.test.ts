@@ -120,7 +120,7 @@ describe('#1119 QAN reads through the production HTTP route', () => {
   it('preserves the unavailable-instance response when a connection cannot be opened', async () => {
     const response = await fetch(url, { headers });
     expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({ error: '无法获取 QAN 数据，实例可能未连接或数据库不支持' });
+    expect(await response.json()).toEqual({ error: '无法获取 QAN 数据，实例可能未连接或数据库不支持', code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE' });
   });
 
   it('redacts an unexpected service error before completing the HTTP response', async () => {

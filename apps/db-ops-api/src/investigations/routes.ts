@@ -11,6 +11,7 @@ import { InvestigationStoreError, type InvestigationAcceptance, type Investigati
 import { InvestigationCreateRequestSchema, InvestigationRequestSchema, InvestigationPatchRequestSchema } from './http-contracts.js';
 import { LegacyAnalysisBridge } from './legacy-analysis-bridge.js';
 import { automaticSourceEventIds } from './automatic-source-events.js';
+import { purgeExpiredHertzBeatSnapshotSamples, readHertzBeatInvestigationSource } from '../monitoring/hertzbeat/events-investigations.js';
 
 const invalid = () => new InvestigationStoreError('INVESTIGATION_INPUT_INVALID');
 const actorOf = (request: FastifyRequest) => (request as FastifyRequest & { user: ActorContext }).user;
@@ -63,7 +64,10 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
   let purge: Promise<unknown> | undefined;
   const retention = setInterval(() => {
     if (purge) return;
-    purge = observation.evidence.purgeExpired().catch(() => app.log.error({ code: 'EVIDENCE_RETENTION_UNAVAILABLE' }, 'Evidence retention failed'))
+    purge = Promise.all([
+      observation.evidence.purgeExpired(),
+      purgeExpiredHertzBeatSnapshotSamples(dbConnection.getPool()),
+    ]).catch(() => app.log.error({ code: 'EVIDENCE_RETENTION_UNAVAILABLE' }, 'Evidence retention failed'))
       .finally(() => { purge = undefined; });
   }, 60_000);
   retention.unref();
@@ -181,7 +185,11 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
         }
       }
     }
+    const pool = dbConnection.getPool();
+    const hertzBeatSource = record.context?.externalSource === 'hertzbeat' && pool
+      ? await readHertzBeatInvestigationSource(pool, actor, id) : null;
     return { ...record, canOperate, legacyAnalysis, ...(sourceEventIds.length ? { sourceEventIds } : {}),
+      ...(hertzBeatSource ? { hertzBeatSource } : {}),
       ...(lastRequestReconciliation ? { lastRequestReconciliation } : {}),
       derivedRunState: run ? run.resolution === 'outcome_unknown' ? 'unknown' : run.state : record.activeRequestId ? 'queued' : null,
       latestResult: results.items[0] ?? null, watermark: snapshot.watermark };

@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as api from '../../../api/index.ts';
 import { PlatformStatusPage } from './platform-status.js';
 import './platform-status.js';
 
-const children = 'health-center-page, platform-observations-page, agent-sandbox-status-page';
+const children = 'health-center-page, platform-observations-page, agent-sandbox-status-page, system-events-page';
 async function mount(permissions: unknown = ['*'], view = 'health') {
   if (permissions !== undefined) localStorage.setItem('permissions', JSON.stringify(permissions));
   history.replaceState({}, '', `/health?view=${view}`);
@@ -57,7 +58,13 @@ describe('MAX-651 #436 permission mount boundary', () => {
 describe('MAX-663 #667 history and lifecycle', () => {
   it.each(['health', 'observations', 'sandbox'])('opens direct legal view %s', async view => {
     const page = await mount(['*'], view);
-    expect(page.shadowRoot!.querySelector('[aria-selected="true"]')?.textContent?.trim()).toBe({ health: '平台自检', observations: '平台观测', sandbox: 'Agent 沙箱' }[view]);
+    expect(page.shadowRoot!.querySelector('[aria-selected="true"]')?.textContent?.trim()).toBe({ health: '运行状态', observations: '运行状态', sandbox: 'Agent 沙箱' }[view]);
+  });
+  it('mounts evidence on demand with a return to the unified status page', async () => {
+    const page = await mount(['config:view'], 'observations&section=evidence');
+    expect(page.shadowRoot!.querySelector('health-center-page')).toBeNull();
+    expect(page.shadowRoot!.querySelector('platform-observations-page')).not.toBeNull();
+    expect(page.shadowRoot!.querySelector('a.back-link')?.getAttribute('href')).toBe('/health?view=health');
   });
   it('uses URL on popstate and resets absent/unknown view to legal default', async () => {
     const page = await mount(['*'], 'sandbox');
@@ -88,4 +95,41 @@ describe('MAX-663 #667 history and lifecycle', () => {
     document.body.append(page); await page.updateComplete;
     expect(page.shadowRoot!.querySelectorAll(children)).toHaveLength(0);
   });
+});
+
+it('keeps internal records in platform observations with the prior grant pair and clears on revocation', async () => {
+  const fetch = vi.spyOn(api, 'authFetch').mockImplementation(async path => Response.json(
+    path === '/api/platform/system-events' ? { items: [], truncated: false } : { system: { collection: { effective: false } } },
+  ));
+  const page = await mount(['config:view'], 'observations&section=internal-events');
+  const root = page.shadowRoot!;
+  expect(root.querySelector('system-events-page')).toBeNull();
+  expect(root.querySelector('app-empty-state')?.getAttribute('title')).toBe('无权读取内部异常记录');
+  expect(fetch).not.toHaveBeenCalled();
+
+  permissions(['config:view', 'chat:view']);
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/platform/system-events', expect.anything()));
+  expect(root.querySelector('[role="tablist"]')).toBeNull();
+  expect(root.querySelector('system-events-page')).not.toBeNull();
+  expect(root.querySelector('nav[aria-label="平台排障"] [aria-current="page"]')?.textContent?.trim()).toBe('内部异常记录');
+
+  permissions(['config:view']);
+  await page.updateComplete;
+  expect(root.querySelector('nav a[href*="internal-events"]')).toBeNull();
+  expect(root.querySelector('system-events-page')).toBeNull();
+  expect(root.querySelector('app-empty-state')?.getAttribute('title')).toBe('无权读取内部异常记录');
+});
+
+it('retains a deep link while waiting for the live permissions to allow internal records', async () => {
+  const event = '8a3957d6-0fad-4ea8-8a74-3f5b5a8e7b44';
+  const fetch = vi.spyOn(api, 'authFetch').mockImplementation(async path => Response.json(
+    path === '/api/platform/system-events' ? { items: [], truncated: true } : { system: { collection: { effective: false } } },
+  ));
+  const page = await mount(['audit:view'], `observations&section=internal-events&event=${event}`);
+  expect(page.shadowRoot?.querySelector('agent-sandbox-status-page')).not.toBeNull();
+  expect(new URL(location.href).searchParams.get('event')).toBe(event);
+  expect(fetch).not.toHaveBeenCalled();
+  permissions(['config:view', 'chat:view']);
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/platform/system-events/' + event, expect.anything()));
+  expect(page.shadowRoot?.querySelector('system-events-page')).not.toBeNull();
 });

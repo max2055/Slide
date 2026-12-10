@@ -182,10 +182,10 @@ describe('InstanceDiagnosticContextService', () => {
 
     const result = await service.collect(actor, 7, now);
 
-    expect(getMetricHistory).toHaveBeenCalledWith(7, start, now, 288);
-    expect(getAlerts).toHaveBeenCalledWith(7, 50);
+    expect(getMetricHistory).toHaveBeenCalledWith(7, start, now, 288, actor);
+    expect(getAlerts).toHaveBeenCalledWith(7, 50, actor);
     expect(getLogs).toHaveBeenCalledWith(7, start, now, 50);
-    expect(getSlowQueries).toHaveBeenCalledWith(7, 20);
+    expect(getSlowQueries).toHaveBeenCalledWith(7, 20, actor);
     expect(result.database.alerts).toEqual([{ id: 32 }]);
     expect(result.database.logs).toEqual([{ id: 42, message: 'bounded' }]);
     expect(result.storage).toHaveLength(1);

@@ -71,7 +71,7 @@ describe.skipIf(!port)('event transitions / isolated MySQL', () => {
     const app = Fastify();
     // Execute the actual server route registrations without booting unrelated jobs or user services.
     const source = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
-    const routes = source.slice(source.indexOf("  fastify.post('/api/alerts/events/:id/investigate'"), source.indexOf("  fastify.post('/api/alerts/aggregate'"));
+    const routes = source.slice(source.indexOf("  fastify.post('/api/alerts/events/:id/investigate'"), source.indexOf("  if (!hertzBeatMonitoringCutover) fastify.post('/api/alerts/aggregate'"));
     expect(routes).toContain('/verify-recovery');
     expect(routes).toContain('/postmortem');
     const register = new Function('fastify', 'verifyToken', 'requirePermission', 'requireAlertEventAccess', 'alertEventService', 'strictBody', transpileModule(routes, {}).outputText);

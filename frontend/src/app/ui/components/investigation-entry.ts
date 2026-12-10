@@ -204,7 +204,16 @@ export class InvestigationEntry extends LitElement {
         <dt>来源事件</dt><dd>${c.sourceEventIds.join('、') || '资源 / 指标历史入口'}</dd>
         ${c.metric ? html`<dt>指标身份</dt><dd>${c.metric.id} · ${c.metric.semantic_version} · ${JSON.stringify(c.dimensions ?? {})}</dd>` : nothing}</dl>
         ${this.value!.facts.map(f => html`<section aria-label="授权事实"><h3>${f.resource.type}:${f.resource.id}</h3>
-          ${f.observations ? html`<p>窗口内正式观测共 ${f.total} 条，本页 ${f.observations.length} 条${f.has_more ? '，其余未展示（未扩大查询范围）' : ''}。</p>
+          ${f.source === 'hertzbeat' ? html`${f.metrics.map((metric: any) => {
+            const count = (metric.series ?? []).reduce((total: number, series: any) =>
+              total + series.points.filter((point: any) => point.value !== null).length, 0);
+            return html`<h4>${metric.label ?? metric.id}</h4>
+              <p>窗口内有效样本 ${count} 条${metric.status === 'partial' ? '，采样覆盖有限' : ''}。</p>`;
+          })}
+          ${!f.metrics.some((metric: any) => metric.series?.some((series: any) =>
+            series.points.some((point: any) => point.value !== null))) ? html`
+            <app-empty-state title="所选窗口暂无可用监控样本"></app-empty-state>` : nothing}`
+            : f.observations ? html`<p>窗口内正式观测共 ${f.total} 条，本页 ${f.observations.length} 条${f.has_more ? '，其余未展示（未扩大查询范围）' : ''}。</p>
             ${this.rows(f.observations)}` : html`${f.metrics.map((m: any) => {
               const allBuckets = (m.series ?? []).flatMap((s: any) => s.buckets ?? []);
               const validCount = allBuckets.filter((b: any) => b.value && 'value' in b.value).length;

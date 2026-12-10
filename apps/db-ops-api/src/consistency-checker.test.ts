@@ -189,6 +189,23 @@ describe('ConsistencyChecker', () => {
       expect(result.summary).toContain('闭环正常');
     });
 
+    it('checks report delivery and preserves legacy history without treating it as a live failure after cutover', async () => {
+      vi.stubEnv('SLIDE_HERTZBEAT_MONITORING_CUTOVER', 'true');
+      const clean = { enabled_channels: 1, invalid_channels: 0, stuck_jobs: 0, dead_letter_jobs: 0, stale_attempts: 0, unpersisted_sent: 1 };
+      mockExecute.mockResolvedValueOnce([[clean], []]);
+      mockExecute.mockResolvedValueOnce([[{ ...clean, dead_letter_jobs: 1 }], []]);
+      try {
+        expect(await checker._checkNotificationClosure()).toMatchObject({
+          label: '业务通知闭环完成性', status: 'pass', details: { unpersisted_sent: 1 },
+        });
+        expect(mockExecute.mock.calls[0][0]).toContain("WHERE job_type = 'report.notify'");
+        expect(mockExecute.mock.calls[0][0]).not.toContain("WHERE status = 'started' AND finished_at IS NULL AND created_at < NOW() - INTERVAL 5 MINUTE)\n          + ");
+        expect(await checker._checkNotificationClosure()).toMatchObject({
+          status: 'fail', severity: 'critical', details: { dead_letter_jobs: 1 },
+        });
+      } finally { vi.unstubAllEnvs(); }
+    });
+
     it('fails when delivery jobs or persisted results are not closed', async () => {
       mockExecute.mockResolvedValue([[{
         enabled_channels: 1,

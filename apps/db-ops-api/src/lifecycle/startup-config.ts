@@ -1,5 +1,6 @@
 import { DEFAULT_RETRIEVAL_LIMITS } from '@slide/agent-core';
 import { metricCollectionEnabled } from '../metrics/scheduler/lifecycle.js';
+import { hertzBeatMonitoringCutoverEnabled } from '../monitoring/hertzbeat/cutover.js';
 
 /** Only this allowlisted summary may be logged; workspace identifiers stay private. */
 export function startupConfig(env: NodeJS.ProcessEnv = process.env) {
@@ -14,6 +15,7 @@ export function startupConfig(env: NodeJS.ProcessEnv = process.env) {
   };
   if (!Number.isSafeInteger(limits.maxCount) || limits.maxCount < 0 || limits.maxCount > 20
     || !Number.isSafeInteger(limits.maxTokens) || limits.maxTokens < 0 || limits.maxTokens > 32768) throw new Error('MEMORY_RETRIEVAL_LIMITS_INVALID');
-  return { metricsCollectionEnabled, memoryPipelineEnabled, memoryWorkspaceConfigured: !!env.SLIDE_MEMORY_WORKSPACE_ID?.trim(),
+  const hertzBeatMonitoringCutover = hertzBeatMonitoringCutoverEnabled(env.SLIDE_HERTZBEAT_MONITORING_CUTOVER ?? 'false');
+  return { metricsCollectionEnabled, hertzBeatMonitoringCutover, memoryPipelineEnabled, memoryWorkspaceConfigured: !!env.SLIDE_MEMORY_WORKSPACE_ID?.trim(),
     memoryRetrievalMaxCount: limits.maxCount, memoryRetrievalMaxTokens: limits.maxTokens };
 }

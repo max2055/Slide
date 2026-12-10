@@ -36,7 +36,7 @@ describe("network-devices-page", () => {
     expect(element.querySelector('[role="alert"]')).toBeTruthy();
   });
 
-  it("uses the shared four-action order and explains scheduled collection", async () => {
+  it("uses the shared four-action order and filters by monitoring status", async () => {
     authFetch.mockResolvedValue(response([{
       id: 7,
       name: "switch-01",
@@ -52,7 +52,8 @@ describe("network-devices-page", () => {
     document.body.append(element);
     await settle(element);
     expect([...element.querySelector("resource-metrics-table").shadowRoot.querySelectorAll("app-data-table .btn-sm")].map((button: HTMLButtonElement) => button.textContent?.trim())).toEqual(["详情", "编辑", "探测连接", "删除"]);
-    expect(element.textContent).toContain("指标由后台按计划自动采集");
+    expect(element.textContent).not.toContain("指标由后台按计划自动采集");
+    expect(element.querySelector('select[aria-label="监控状态筛选"]')).not.toBeNull();
   });
 
   it("confirms and deletes a managed device through the existing API", async () => {
