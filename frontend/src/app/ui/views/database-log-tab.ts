@@ -277,6 +277,8 @@ export class DatabaseLogTab extends LitElement {
   `];
 
   @property({ type: Number }) instanceId!: number;
+  @property({ attribute: false }) heading = '数据库日志';
+  @property({ attribute: false }) sourceNotice = '';
 
   @state() private logs: LogEntry[] = [];
   @state() private stats: LogStats | null = null;
@@ -354,7 +356,7 @@ export class DatabaseLogTab extends LitElement {
     const request = ++this.logRequest, instanceId = this.instanceId, context = this.contextVersion;
     const current = () => request === this.logRequest && instanceId === this.instanceId && context === this.contextVersion;
     this.loading = true; this.error = null; this.logs = []; this.total = null; this.selectedIds = new Set(); this.expandedId = null;
-    this.queryWindow ??= this._getTimeRange(this.filterTimeRange);
+    if (this.filterTimeRange !== "all") this.queryWindow ??= this._getTimeRange(this.filterTimeRange);
     try {
       const params = new URLSearchParams({ instanceId: String(instanceId), limit: String(this.limit), offset: String(this.offset), ...this.queryWindow });
       if (this.filterLevel !== 'all') params.set('level', this.filterLevel);
@@ -375,6 +377,7 @@ export class DatabaseLogTab extends LitElement {
     const request = ++this.statsRequest, instanceId = this.instanceId, context = this.contextVersion;
     const current = () => request === this.statsRequest && instanceId === this.instanceId && context === this.contextVersion;
     this.stats = null; this.statsError = '';
+    if (this.filterTimeRange === 'all') return;
     try {
       const hours = this._getTimeRangeHours(this.filterTimeRange);
       const res = await authFetch(`${API_BASE}/api/logs/stats?instanceId=${instanceId}&hours=${hours}`, { headers: this._authHeaders(), signal: AbortSignal.timeout(15000) });
@@ -648,14 +651,14 @@ export class DatabaseLogTab extends LitElement {
     const labels: Record<string, string> = {
       mysql_slow: "慢查询",
       mysql_error: "错误日志",
-      pg_log: "PG 日志",
+      pg_log: "数据库异常信号",
       other: "其他",
     };
     return labels[source] || source;
   }
 
   private _renderStats() {
-    if (this.accessInvalidated) return nothing;
+    if (this.accessInvalidated || this.filterTimeRange === 'all') return nothing;
     if (this.statsError) return html`<p class="scope-note" role="alert">${this.statsError} <button class="btn btn-refresh" @click=${this.loadStats}>重试范围统计</button></p>`;
     if (!this.stats) return html`<p class="scope-note" role="status">正在读取范围统计…</p>`;
     const s = this.stats;
@@ -773,7 +776,7 @@ export class DatabaseLogTab extends LitElement {
     return html`
       <div class="page">
         <div class="header">
-          <h2>数据库日志</h2>
+          <h2>${this.heading}</h2>
           <div class="header-actions">
             <button aria-busy=${String(this.loading)} class="btn btn-refresh" ?disabled=${this.loading || this.accessInvalidated} @click=${() => { this.queryWindow = null; void this.loadLogs(); void this.loadStats(); }}>刷新</button>
             <button
@@ -787,6 +790,7 @@ export class DatabaseLogTab extends LitElement {
           </div>
         </div>
 
+        ${this.sourceNotice ? html`<p class="scope-note" role="status">${this.sourceNotice}</p>` : nothing}
         ${this._renderStats()}
 
         <div class="filter-bar">
@@ -804,6 +808,7 @@ export class DatabaseLogTab extends LitElement {
             <option value="6h" ?selected=${this.filterTimeRange === "6h"}>最近 6 小时</option>
             <option value="24h" ?selected=${this.filterTimeRange === "24h"}>最近 24 小时</option>
             <option value="7d" ?selected=${this.filterTimeRange === "7d"}>最近 7 天</option>
+            <option value="all" ?selected=${this.filterTimeRange === "all"}>全部已保存记录</option>
           </select>
           <input
             type="text"

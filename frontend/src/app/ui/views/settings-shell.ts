@@ -1,6 +1,7 @@
 import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { LitElement, html, css, nothing } from "lit";
-import { customElement, state } from "lit/decorators.js";
+import { customElement, property, state } from "lit/decorators.js";
+import type { MonitoringMode } from "../controllers/monitoring-mode.js";
 import { icons } from "../../../icons.js";
 import {
   SETTINGS_GROUPS,
@@ -40,6 +41,8 @@ import "./alerts.ts";
 
 @customElement("settings-shell")
 export class SettingsShell extends LitElement {
+  @property({ attribute: false }) monitoringMode: MonitoringMode = 'slide';
+  @property({ attribute: false }) loadMonitoringMode?: () => Promise<void>;
   @state() private activePage: SettingsPageId = "branding";
   @state() private activeView = "";
   @state() private permissions: Set<string> | null = null;
@@ -320,7 +323,8 @@ export class SettingsShell extends LitElement {
   private get visibleGroups() {
     return SETTINGS_GROUPS.map((group) => ({
       ...group,
-      items: group.items.filter((item) => canAccessSettingsItem(item, this.permissions)),
+      items: group.items.filter((item) => (item.id !== 'metrics' || this.monitoringMode === 'slide')
+        && canAccessSettingsItem(item, this.permissions)),
     })).filter((group) => group.items.length > 0);
   }
 
@@ -470,7 +474,7 @@ export class SettingsShell extends LitElement {
       case "branding": return html`<branding-settings></branding-settings>`;
       case "appearance": return html`<appearance-settings></appearance-settings>`;
       case "notifications": return html`<feishu-notification-settings></feishu-notification-settings>`;
-      case "metrics": return html`<metric-settings></metric-settings>`;
+      case "metrics": return html`<metric-settings .monitoringMode=${this.monitoringMode} .loadMonitoringMode=${this.loadMonitoringMode}></metric-settings>`;
       case "analysis": return this.activeView === "scoring"
         ? html`<scoring-settings-page></scoring-settings-page>`
         : html`<ai-settings-page></ai-settings-page>`;

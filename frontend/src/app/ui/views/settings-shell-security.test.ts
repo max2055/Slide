@@ -1,22 +1,26 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import './settings-shell.js';
+import { SettingsShell } from './settings-shell.js';
+import type { MonitoringMode } from '../controllers/monitoring-mode.js';
 import { apiClient } from '../../../api/index.ts';
 import { canAccessSettingsItem, permissionMatches, settingsItemById, visibleSettingsViews } from '../settings-navigation.ts';
 
 describe('settings navigation and routing', () => {
   afterEach(() => {
+    document.body.replaceChildren();
     vi.restoreAllMocks();
     localStorage.clear();
-    document.body.replaceChildren();
     window.history.replaceState({}, '', '/');
   });
 
-  async function renderAt(path: string, permissions: string[]): Promise<HTMLElement & { updateComplete: Promise<unknown> }> {
+  async function renderAt(path: string, permissions: string[], monitoringMode: MonitoringMode = 'slide') {
     window.history.replaceState({}, '', path);
     localStorage.setItem('permissions', JSON.stringify(permissions));
-    const element = document.createElement('settings-shell') as HTMLElement & { updateComplete: Promise<unknown> };
-    vi.spyOn(apiClient, 'getToken').mockReturnValue('test-token');
-    vi.spyOn(apiClient, 'fetchResponseWithAuth').mockResolvedValue(new Response(JSON.stringify(permissions)));
+    const element = new SettingsShell();
+    element.monitoringMode = monitoringMode;
+    apiClient.setToken('test-token');
+    vi.spyOn(apiClient, 'fetchResponseWithAuth').mockImplementation(async path => path === '/api/auth/permissions'
+      ? Response.json(permissions) : new Response(null, { status: 503 }));
     document.body.append(element);
     await new Promise(resolve => setTimeout(resolve, 0));
     await element.updateComplete;
@@ -140,6 +144,16 @@ describe('settings navigation and routing', () => {
     expect(new URL(window.location.href).searchParams.get('source')).toBe('menu');
   });
 
+  it('keeps the monitoring settings deep link readable without mounting legacy editors after cutover', async () => {
+    const element = await renderAt('/settings/monitoring/metrics', ['metric:view', 'scoring:view'], 'hertzbeat');
+    const nav = element.shadowRoot!.querySelector('nav')!;
+    expect(nav.textContent).not.toContain('监控模板');
+    expect(nav.textContent).toContain('分析策略');
+    const settings = element.shadowRoot!.querySelector('metric-settings')!;
+    await vi.waitFor(() => expect(settings.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('监控配置由监控系统管理'));
+    expect(settings.shadowRoot?.querySelector('template-library')).toBeNull();
+  });
+
   it('preserves query parameters while redirecting a legacy settings page', async () => {
     await renderAt('/scoring-settings?instance=42', ['scoring:view']);
 
@@ -150,6 +164,8 @@ describe('settings navigation and routing', () => {
 
   it('restores Agent sessions in AI settings and redirects the legacy route', async () => {
     const element = await renderAt('/agent-sessions?source=legacy', ['ai:view']);
+    window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: ['ai:view'] } }));
+    await element.updateComplete;
     const root = element.shadowRoot!;
 
     expect(window.location.pathname).toBe('/settings/ai/sessions');

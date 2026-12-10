@@ -75,7 +75,7 @@ describe.skipIf(!port)('T03-D Profile facts: real MySQL migration/JWT/TCP HTTP',
     const body = await response.json() as any;
     expect(Value.Check(InvestigationProfilesResponseSchema, body)).toBe(true);
     expect(body).toMatchObject({ schemaVersion: 1, source: 'repository', allowlistSemantics: 'authority_ceiling' });
-    expect(body.items).toHaveLength(3);
+    expect(body.items).toHaveLength(5);
     for (const item of body.items) {
       const profile = resolveInvestigationProfile(item.profile.id, item.profile.version);
       expect(item).toEqual({ profile, profileHash: investigationProfileHash(profile),

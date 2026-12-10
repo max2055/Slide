@@ -1,4 +1,4 @@
-import { BlockList, isIP } from 'node:net';
+import { BlockList, isIP, type LookupFunction } from 'node:net';
 import { promises as dns } from 'node:dns';
 
 export type OutboundReasonCode =
@@ -86,4 +86,15 @@ export async function resolveOutboundTarget(
     throw new OutboundPolicyError('PRIVATE_ADDRESS');
   }
   return { url, addresses: addresses.map(({ address }) => address) };
+}
+
+export function createPinnedLookup(address: string): LookupFunction {
+  const family = address.includes(':') ? 6 : 4;
+  return (_hostname, options, callback) => {
+    if (options.all) {
+      callback(null, [{ address, family }]);
+      return;
+    }
+    callback(null, address, family);
+  };
 }

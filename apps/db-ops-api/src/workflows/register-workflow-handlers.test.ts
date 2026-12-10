@@ -242,3 +242,24 @@ it('keeps a successor and propagates every one of five consecutive scan failures
   expect(h.actions.dispatchEnqueue).toHaveBeenCalledTimes(5);
   expect(h.actions.pending).toHaveBeenCalledTimes(5);
 });
+
+it('retires existing monitoring jobs with explicit evidence and retains unrelated workflows', async () => {
+  const h = setup();
+  const registry = new JobRegistry();
+  const collectSlowQueriesNow = vi.fn();
+  registerWorkflowHandlers(registry, { ...h.deps, monitoringCutover: true,
+    monitorCollector: { ...h.deps.monitorCollector, collectSlowQueriesNow } });
+  const run = (type: string) => registry.executeWithResult({ id: 'pending', type, payload: {},
+    attempts: 1, maxAttempts: 3, fencingToken: 7 }, h.context);
+  for (const type of ['capacity.collect', 'alert.evaluate', 'capacity.consistency', 'diagnostic.slow-queries', 'fault.diagnose-unhealthy', 'notification.dispatch']) {
+    expect(await run(type)).toMatchObject({ status: 'failure', result: { handler: type, reason: 'SLIDE_MONITORING_CUTOVER' } });
+  }
+  expect(collectSlowQueriesNow).not.toHaveBeenCalled();
+  expect(h.actions.capacityEnqueue).not.toHaveBeenCalled();
+  expect(h.actions.dispatchEnqueue).not.toHaveBeenCalled();
+  expect(h.actions.pending).not.toHaveBeenCalled();
+  expect(h.events).toEqual([]);
+  expect(await run('database.logs.collect')).toMatchObject({ status: 'success' });
+  await run('baseline.cleanup');
+  expect(h.events).toEqual(['cleanup']);
+});

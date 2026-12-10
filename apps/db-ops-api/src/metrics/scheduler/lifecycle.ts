@@ -3,6 +3,7 @@ import { COLLECT_NOW_JOB_TYPE, JOB_TYPE } from './store.js';
 
 export interface SchedulerLifecycleOptions {
   enabled: boolean;
+  scheduledEnabled?: boolean;
   intervalMs?: number;
   shutdownMs?: number;
   report?: (event: { code: string; queued?: number; durationMs?: number }) => void;
@@ -17,7 +18,7 @@ export class MetricSchedulerLifecycle {
   private readonly intervalMs: number;
   private readonly shutdownMs: number;
 
-  constructor(private readonly scheduler: { tick(): Promise<number>; register(registry: JobRegistry): void },
+  constructor(private readonly scheduler: { tick(): Promise<number>; register(registry: JobRegistry, scheduledEnabled?: boolean): void },
     private readonly options: SchedulerLifecycleOptions) {
     this.intervalMs = options.intervalMs ?? 1000;
     this.shutdownMs = options.shutdownMs ?? 5000;
@@ -33,13 +34,14 @@ export class MetricSchedulerLifecycle {
     if (!this.options.enabled) {
       // A restart with collection disabled must not execute durable jobs left by a previous run.
       const disabled = async () => { throw new Error('METRIC_COLLECTION_DISABLED'); };
-      registry.register(JOB_TYPE, disabled);
+      registry.register(JOB_TYPE, this.options.scheduledEnabled === false ? async () => undefined : disabled);
       registry.register(COLLECT_NOW_JOB_TYPE, disabled);
       return;
     }
     await ready();
     if (this.stopped) return;
-    this.scheduler.register(registry);
+    this.scheduler.register(registry, this.options.scheduledEnabled);
+    if (this.options.scheduledEnabled === false) return;
     await this.tick();
     if (!this.stopped) this.timer = setInterval(() => { void this.tick(); }, this.intervalMs);
   }
@@ -62,8 +64,12 @@ export class MetricSchedulerLifecycle {
   }
 
   status() {
-    return { enabled: this.options.enabled, running: this.started && !this.stopped && this.options.enabled,
-      tick_in_flight: Boolean(this.pending), configuration: 'METRICS_COLLECTION_ENABLED' as const };
+    const cutover = this.options.scheduledEnabled === false;
+    const scheduled = !cutover && this.options.enabled;
+    return { enabled: scheduled, running: this.started && !this.stopped && scheduled,
+      ...(cutover ? { monitoring_cutover: true, manual_collection_enabled: this.options.enabled } : {}),
+      tick_in_flight: Boolean(this.pending),
+      configuration: cutover ? 'SLIDE_HERTZBEAT_MONITORING_CUTOVER' : 'METRICS_COLLECTION_ENABLED' };
   }
 
   async stop(): Promise<boolean> {

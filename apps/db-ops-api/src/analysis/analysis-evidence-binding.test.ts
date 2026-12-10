@@ -26,6 +26,16 @@ import { afterEach, vi } from 'vitest';
 const hash = 'c'.repeat(64);
 afterEach(() => vi.restoreAllMocks());
 describe('frozen references and access', () => {
+  it('keeps a HertzBeat stale sample unavailable when a one-click diagnosis cites it', () => {
+    const evidence = freezeEvidence(envelope.subject as any, 'a1', { database: { realtimeMetrics: {
+      source: 'hertzbeat', metrics: [
+        { id: 'postgresql.connections.total', status: 'stale', rows: [{ value: 17 }] },
+        { id: 'postgresql.connections.by-state', status: 'available', rows: [{ value: 0 }] },
+      ],
+    } } });
+    expect(resolveEvidenceRef(evidence, '/database/realtimeMetrics/metrics/0/rows/0/value')).toMatchObject({ found: true, value: null });
+    expect(resolveEvidenceRef(evidence, '/database/realtimeMetrics/metrics/1/rows/0/value')).toMatchObject({ found: true, value: 0 });
+  });
   it.each([
     ['mysql', 'SELECT `email2` FROM `orders2` WHERE email="FAKE_DOUBLE_VALUE"', '`orders2`'],
     ['mysql', String.raw`SELECT * FROM orders WHERE email="FAKE_DOUBLE\"VALUE"`, 'orders'],

@@ -4308,6 +4308,64 @@
         },
         "type": "array"
       },
+      "DatabaseLogAvailability": {
+        "$id": "DatabaseLogAvailability",
+        "additionalProperties": false,
+        "properties": {
+          "hasHistory": {
+            "type": "boolean"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "const": "mysql_error",
+                "type": "string"
+              },
+              {
+                "const": "pg_log",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sourceStatus": {
+            "anyOf": [
+              {
+                "const": "available",
+                "type": "string"
+              },
+              {
+                "const": "not-configured",
+                "type": "string"
+              },
+              {
+                "const": "connection-unavailable",
+                "type": "string"
+              },
+              {
+                "const": "source-forbidden",
+                "type": "string"
+              },
+              {
+                "const": "source-unavailable",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [
+          "hasHistory",
+          "source",
+          "sourceStatus"
+        ],
+        "type": "object"
+      },
       "DatabaseType": {
         "anyOf": [
           {
@@ -5398,6 +5456,2211 @@
         "required": [
           "status",
           "timestamp"
+        ],
+        "type": "object"
+      },
+      "HertzBeatCapabilities": {
+        "additionalProperties": false,
+        "properties": {
+          "managedMysql84": {
+            "type": "boolean"
+          },
+          "managedPostgres": {
+            "type": "boolean"
+          },
+          "monitoringCutover": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "monitoringCutover"
+        ],
+        "type": "object"
+      },
+      "HertzBeatEventItem": {
+        "$id": "HertzBeatEventItem",
+        "additionalProperties": false,
+        "properties": {
+          "activeAt": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "endedAt": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "investigationBlock": {
+            "anyOf": [
+              {
+                "const": "resource_limit",
+                "type": "string"
+              },
+              {
+                "const": "snapshot_limit",
+                "type": "string"
+              },
+              {
+                "const": "platform",
+                "type": "string"
+              }
+            ]
+          },
+          "investigationId": {
+            "pattern": "^[a-f0-9-]{36}$",
+            "type": "string"
+          },
+          "investigationStatus": {
+            "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "const": "alert",
+                "type": "string"
+              },
+              {
+                "const": "group",
+                "type": "string"
+              }
+            ]
+          },
+          "lastSeenAt": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "mappingIssue": {
+            "anyOf": [
+              {
+                "const": "monitor_unverified",
+                "type": "string"
+              },
+              {
+                "const": "binding_changed",
+                "type": "string"
+              },
+              {
+                "const": "rule_unmapped",
+                "type": "string"
+              }
+            ]
+          },
+          "memberCount": {
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "members": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "activeAt": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "endedAt": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "investigationId": {
+                  "pattern": "^[a-f0-9-]{36}$",
+                  "type": "string"
+                },
+                "investigationStatus": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "alert",
+                  "type": "string"
+                },
+                "lastSeenAt": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "resource": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "id": {
+                          "maximum": 9007199254740991,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "type": {
+                          "anyOf": [
+                            {
+                              "const": "instance",
+                              "type": "string"
+                            },
+                            {
+                              "const": "server",
+                              "type": "string"
+                            },
+                            {
+                              "const": "network_device",
+                              "type": "string"
+                            },
+                            {
+                              "const": "platform",
+                              "type": "string"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "severity": {
+                  "anyOf": [
+                    {
+                      "const": "emergency",
+                      "type": "string"
+                    },
+                    {
+                      "const": "critical",
+                      "type": "string"
+                    },
+                    {
+                      "const": "warning",
+                      "type": "string"
+                    },
+                    {
+                      "const": "info",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sourceHref": {
+                  "type": "string"
+                },
+                "sourceStatus": {
+                  "anyOf": [
+                    {
+                      "const": "firing",
+                      "type": "string"
+                    },
+                    {
+                      "const": "resolved",
+                      "type": "string"
+                    },
+                    {
+                      "const": "unknown",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "startedAt": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "status": {
+                  "anyOf": [
+                    {
+                      "const": "firing",
+                      "type": "string"
+                    },
+                    {
+                      "const": "resolved",
+                      "type": "string"
+                    },
+                    {
+                      "const": "unknown",
+                      "type": "string"
+                    },
+                    {
+                      "const": "pending",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "status",
+                "sourceStatus",
+                "startedAt",
+                "activeAt",
+                "endedAt",
+                "lastSeenAt",
+                "resource",
+                "severity",
+                "kind"
+              ],
+              "type": "object"
+            },
+            "maxItems": 500,
+            "type": "array"
+          },
+          "resource": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "type": {
+                    "anyOf": [
+                      {
+                        "const": "instance",
+                        "type": "string"
+                      },
+                      {
+                        "const": "server",
+                        "type": "string"
+                      },
+                      {
+                        "const": "network_device",
+                        "type": "string"
+                      },
+                      {
+                        "const": "platform",
+                        "type": "string"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ruleId": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "const": "emergency",
+                "type": "string"
+              },
+              {
+                "const": "critical",
+                "type": "string"
+              },
+              {
+                "const": "warning",
+                "type": "string"
+              },
+              {
+                "const": "info",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sourceHref": {
+            "type": "string"
+          },
+          "sourceStatus": {
+            "anyOf": [
+              {
+                "const": "firing",
+                "type": "string"
+              },
+              {
+                "const": "resolved",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "type": "string"
+              }
+            ]
+          },
+          "startedAt": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "const": "firing",
+                "type": "string"
+              },
+              {
+                "const": "resolved",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "type": "string"
+              },
+              {
+                "const": "pending",
+                "type": "string"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "upstreamId": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "status",
+          "sourceStatus",
+          "startedAt",
+          "activeAt",
+          "endedAt",
+          "lastSeenAt",
+          "resource",
+          "severity",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "HertzBeatEventList": {
+        "$id": "HertzBeatEventList",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "activeAt": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "endedAt": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "investigationBlock": {
+                  "anyOf": [
+                    {
+                      "const": "resource_limit",
+                      "type": "string"
+                    },
+                    {
+                      "const": "snapshot_limit",
+                      "type": "string"
+                    },
+                    {
+                      "const": "platform",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "investigationId": {
+                  "pattern": "^[a-f0-9-]{36}$",
+                  "type": "string"
+                },
+                "investigationStatus": {
+                  "type": "string"
+                },
+                "kind": {
+                  "anyOf": [
+                    {
+                      "const": "alert",
+                      "type": "string"
+                    },
+                    {
+                      "const": "group",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "lastSeenAt": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "mappingIssue": {
+                  "anyOf": [
+                    {
+                      "const": "monitor_unverified",
+                      "type": "string"
+                    },
+                    {
+                      "const": "binding_changed",
+                      "type": "string"
+                    },
+                    {
+                      "const": "rule_unmapped",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "memberCount": {
+                  "maximum": 500,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "members": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "activeAt": {
+                        "anyOf": [
+                          {
+                            "maximum": 9007199254740991,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "endedAt": {
+                        "anyOf": [
+                          {
+                            "maximum": 9007199254740991,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "id": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "investigationId": {
+                        "pattern": "^[a-f0-9-]{36}$",
+                        "type": "string"
+                      },
+                      "investigationStatus": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "alert",
+                        "type": "string"
+                      },
+                      "lastSeenAt": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "resource": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "id": {
+                                "maximum": 9007199254740991,
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "type": {
+                                "anyOf": [
+                                  {
+                                    "const": "instance",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "server",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "network_device",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "platform",
+                                    "type": "string"
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "type",
+                              "id"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "severity": {
+                        "anyOf": [
+                          {
+                            "const": "emergency",
+                            "type": "string"
+                          },
+                          {
+                            "const": "critical",
+                            "type": "string"
+                          },
+                          {
+                            "const": "warning",
+                            "type": "string"
+                          },
+                          {
+                            "const": "info",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "sourceHref": {
+                        "type": "string"
+                      },
+                      "sourceStatus": {
+                        "anyOf": [
+                          {
+                            "const": "firing",
+                            "type": "string"
+                          },
+                          {
+                            "const": "resolved",
+                            "type": "string"
+                          },
+                          {
+                            "const": "unknown",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "startedAt": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "status": {
+                        "anyOf": [
+                          {
+                            "const": "firing",
+                            "type": "string"
+                          },
+                          {
+                            "const": "resolved",
+                            "type": "string"
+                          },
+                          {
+                            "const": "unknown",
+                            "type": "string"
+                          },
+                          {
+                            "const": "pending",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "title": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "title",
+                      "status",
+                      "sourceStatus",
+                      "startedAt",
+                      "activeAt",
+                      "endedAt",
+                      "lastSeenAt",
+                      "resource",
+                      "severity",
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 500,
+                  "type": "array"
+                },
+                "resource": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "id": {
+                          "maximum": 9007199254740991,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "type": {
+                          "anyOf": [
+                            {
+                              "const": "instance",
+                              "type": "string"
+                            },
+                            {
+                              "const": "server",
+                              "type": "string"
+                            },
+                            {
+                              "const": "network_device",
+                              "type": "string"
+                            },
+                            {
+                              "const": "platform",
+                              "type": "string"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "ruleId": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "severity": {
+                  "anyOf": [
+                    {
+                      "const": "emergency",
+                      "type": "string"
+                    },
+                    {
+                      "const": "critical",
+                      "type": "string"
+                    },
+                    {
+                      "const": "warning",
+                      "type": "string"
+                    },
+                    {
+                      "const": "info",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sourceHref": {
+                  "type": "string"
+                },
+                "sourceStatus": {
+                  "anyOf": [
+                    {
+                      "const": "firing",
+                      "type": "string"
+                    },
+                    {
+                      "const": "resolved",
+                      "type": "string"
+                    },
+                    {
+                      "const": "unknown",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "startedAt": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "status": {
+                  "anyOf": [
+                    {
+                      "const": "firing",
+                      "type": "string"
+                    },
+                    {
+                      "const": "resolved",
+                      "type": "string"
+                    },
+                    {
+                      "const": "unknown",
+                      "type": "string"
+                    },
+                    {
+                      "const": "pending",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "title": {
+                  "type": "string"
+                },
+                "upstreamId": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "status",
+                "sourceStatus",
+                "startedAt",
+                "activeAt",
+                "endedAt",
+                "lastSeenAt",
+                "resource",
+                "severity",
+                "kind"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "lastSuccessAt": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "nextOffset": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sourceId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstreamStatus": {
+            "anyOf": [
+              {
+                "const": "fresh",
+                "type": "string"
+              },
+              {
+                "const": "stale",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "type": "string"
+              },
+              {
+                "const": "disabled",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "sourceId",
+          "upstreamStatus",
+          "lastSuccessAt",
+          "items",
+          "nextOffset"
+        ],
+        "type": "object"
+      },
+      "HertzBeatEventListQuery": {
+        "$id": "HertzBeatEventListQuery",
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "groupStatus": {
+            "anyOf": [
+              {
+                "const": "open",
+                "type": "string"
+              },
+              {
+                "const": "resolved",
+                "type": "string"
+              }
+            ]
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "const": "alert",
+                "type": "string"
+              },
+              {
+                "const": "group",
+                "type": "string"
+              },
+              {
+                "const": "unmapped",
+                "type": "string"
+              }
+            ]
+          },
+          "limit": {
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resource": {
+            "pattern": "^(instance|server|network_device):[1-9]\\d*$",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "const": "open",
+                "type": "string"
+              },
+              {
+                "const": "resolved",
+                "type": "string"
+              }
+            ]
+          },
+          "to": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "HertzBeatInvestigationLaunch": {
+        "$id": "HertzBeatInvestigationLaunch",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "pattern": "^[a-f0-9-]{36}$",
+            "type": "string"
+          },
+          "investigationId": {
+            "pattern": "^[a-f0-9-]{36}$",
+            "type": "string"
+          },
+          "requestId": {
+            "pattern": "^[a-f0-9-]{36}$",
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "investigationId",
+          "requestId",
+          "status"
+        ],
+        "type": "object"
+      },
+      "HertzBeatMetricProfile": {
+        "$id": "HertzBeatMetricProfile",
+        "additionalProperties": false,
+        "properties": {
+          "catalogRevision": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "groups": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "columns": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "historyMetricId": {
+                        "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                        "type": "string"
+                      },
+                      "id": {
+                        "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "anyOf": [
+                          {
+                            "const": "number",
+                            "type": "string"
+                          },
+                          {
+                            "const": "text",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "unit": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "label",
+                      "unit",
+                      "type"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "id": {
+                  "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "columns"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "metrics": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "dimension": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "label": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "label"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "history": {
+                  "type": "boolean"
+                },
+                "id": {
+                  "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "unit": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "valueType": {
+                  "anyOf": [
+                    {
+                      "const": "number",
+                      "type": "string"
+                    },
+                    {
+                      "const": "state",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "unit",
+                "valueType",
+                "dimension",
+                "history"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "monitor": {
+            "additionalProperties": false,
+            "properties": {
+              "annotations": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "value": {
+                      "maxLength": 256,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 32,
+                "type": "array"
+              },
+              "createdAt": {
+                "anyOf": [
+                  {
+                    "description": "HertzBeat local wall-clock time, with no timezone conversion.",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "cronExpression": {
+                "anyOf": [
+                  {
+                    "maxLength": 100,
+                    "pattern": "^(?:@(?:yearly|annually|monthly|weekly|daily|midnight|hourly)|(?:(?:\\*|[0-9]{1,2}(?:-[0-9]{1,2})?)(?:/0*[1-9][0-9]{0,9})?)(?:,(?:(?:\\*|[0-9]{1,2}(?:-[0-9]{1,2})?)(?:/0*[1-9][0-9]{0,9})?))* (?:(?:\\*|[0-9]{1,2}(?:-[0-9]{1,2})?)(?:/0*[1-9][0-9]{0,9})?)(?:,(?:(?:\\*|[0-9]{1,2}(?:-[0-9]{1,2})?)(?:/0*[1-9][0-9]{0,9})?))* (?:(?:\\*|[0-9]{1,2}(?:-[0-9]{1,2})?)(?:/0*[1-9][0-9]{0,9})?)(?:,(?:(?:\\*|[0-9]{1,2}(?:-[0-9]{1,2})?)(?:/0*[1-9][0-9]{0,9})?))* (?:\\?|(?:(?:\\*|[0-9]{1,2}(?:-[0-9]{1,2})?)(?:/0*[1-9][0-9]{0,9})?|L(?:-[0-9]{1,2})?W?|[0-9]{1,2}W)(?:,(?:(?:\\*|[0-9]{1,2}(?:-[0-9]{1,2})?)(?:/0*[1-9][0-9]{0,9})?|L(?:-[0-9]{1,2})?W?|[0-9]{1,2}W))*) (?:(?:\\*|(?:[0-9]{1,2}|[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc])(?:-(?:[0-9]{1,2}|[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc]))?)(?:/0*[1-9][0-9]{0,9})?)(?:,(?:(?:\\*|(?:[0-9]{1,2}|[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc])(?:-(?:[0-9]{1,2}|[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc]))?)(?:/0*[1-9][0-9]{0,9})?))* (?:\\?|(?:(?:\\*|(?:[0-7]|[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt])(?:-(?:[0-7]|[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt]))?)(?:/0*[1-9][0-9]{0,9})?|(?:[0-7]|[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt])(?:L|#[0-9]{1,2}))(?:,(?:(?:\\*|(?:[0-7]|[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt])(?:-(?:[0-7]|[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt]))?)(?:/0*[1-9][0-9]{0,9})?|(?:[0-7]|[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt])(?:L|#[0-9]{1,2})))*))(?![\\s\\S])",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "description": {
+                "anyOf": [
+                  {
+                    "maxLength": 255,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "instance": {
+                "anyOf": [
+                  {
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "intervalSeconds": {
+                "anyOf": [
+                  {
+                    "maximum": 2147483647,
+                    "minimum": 10,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "labels": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "value": {
+                      "maxLength": 256,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 32,
+                "type": "array"
+              },
+              "name": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "anyOf": [
+                  {
+                    "const": "up",
+                    "type": "string"
+                  },
+                  {
+                    "const": "down",
+                    "type": "string"
+                  },
+                  {
+                    "const": "paused",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  }
+                ]
+              },
+              "updatedAt": {
+                "anyOf": [
+                  {
+                    "description": "HertzBeat local wall-clock time, with no timezone conversion.",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "intervalSeconds",
+              "status"
+            ],
+            "type": "object"
+          },
+          "profileVersion": {
+            "const": 1,
+            "type": "number"
+          },
+          "source": {
+            "const": "hertzbeat",
+            "type": "string"
+          },
+          "viewerOrigin": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "profileVersion",
+          "viewerOrigin",
+          "metrics"
+        ],
+        "type": "object"
+      },
+      "HertzBeatMetricQuery": {
+        "$id": "HertzBeatMetricQuery",
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "metricId": {
+                "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "latest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "metricId"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "catalogRevision": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "metricId": {
+                "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "latest-group",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "metricId"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "catalogRevision": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "metricId": {
+                "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "history",
+                "type": "string"
+              },
+              "range": {
+                "anyOf": [
+                  {
+                    "const": "30m",
+                    "type": "string"
+                  },
+                  {
+                    "const": "1h",
+                    "type": "string"
+                  },
+                  {
+                    "const": "6h",
+                    "type": "string"
+                  },
+                  {
+                    "const": "1d",
+                    "type": "string"
+                  },
+                  {
+                    "const": "1w",
+                    "type": "string"
+                  },
+                  {
+                    "const": "4w",
+                    "type": "string"
+                  },
+                  {
+                    "const": "12w",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "operation",
+              "metricId",
+              "range"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "HertzBeatMetricResult": {
+        "$id": "HertzBeatMetricResult",
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": 0,
+            "type": "number"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "metricId": {
+                    "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                    "type": "string"
+                  },
+                  "operation": {
+                    "const": "latest",
+                    "type": "string"
+                  },
+                  "rows": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "dimension": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "value": {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "dimension",
+                        "value"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "staleAfterMs": {
+                    "anyOf": [
+                      {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "status": {
+                    "anyOf": [
+                      {
+                        "const": "available",
+                        "type": "string"
+                      },
+                      {
+                        "const": "empty",
+                        "type": "string"
+                      },
+                      {
+                        "const": "stale",
+                        "type": "string"
+                      },
+                      {
+                        "const": "unknown",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "time": {
+                    "anyOf": [
+                      {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "operation",
+                  "status",
+                  "metricId",
+                  "time",
+                  "staleAfterMs",
+                  "rows"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "metricId": {
+                    "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                    "type": "string"
+                  },
+                  "operation": {
+                    "const": "latest-group",
+                    "type": "string"
+                  },
+                  "rows": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "dimension": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "values": {
+                          "items": {
+                            "anyOf": [
+                              {
+                                "type": "number"
+                              },
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "dimension",
+                        "values"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "staleAfterMs": {
+                    "anyOf": [
+                      {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "status": {
+                    "anyOf": [
+                      {
+                        "const": "available",
+                        "type": "string"
+                      },
+                      {
+                        "const": "empty",
+                        "type": "string"
+                      },
+                      {
+                        "const": "stale",
+                        "type": "string"
+                      },
+                      {
+                        "const": "unknown",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "time": {
+                    "anyOf": [
+                      {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "operation",
+                  "status",
+                  "metricId",
+                  "time",
+                  "staleAfterMs",
+                  "rows"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "metricId": {
+                    "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                    "type": "string"
+                  },
+                  "operation": {
+                    "const": "history",
+                    "type": "string"
+                  },
+                  "series": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "dimension": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "points": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "max": {
+                                "type": "number"
+                              },
+                              "min": {
+                                "type": "number"
+                              },
+                              "time": {
+                                "maximum": 9007199254740991,
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "value": {
+                                "anyOf": [
+                                  {
+                                    "type": "number"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "time",
+                              "value"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "dimension",
+                        "points"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "status": {
+                    "anyOf": [
+                      {
+                        "const": "available",
+                        "type": "string"
+                      },
+                      {
+                        "const": "empty",
+                        "type": "string"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "operation",
+                  "status",
+                  "metricId",
+                  "series"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "data"
+        ],
+        "type": "object"
+      },
+      "HertzBeatMonitoringSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "maximum": 9007199254740991,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "source": {
+                      "anyOf": [
+                        {
+                          "const": "slide",
+                          "type": "string"
+                        },
+                        {
+                          "const": "none",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "source",
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "alert": {
+                      "anyOf": [
+                        {
+                          "const": "firing",
+                          "type": "string"
+                        },
+                        {
+                          "const": "clear",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "id": {
+                      "maximum": 9007199254740991,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "sample": {
+                      "anyOf": [
+                        {
+                          "const": "fresh",
+                          "type": "string"
+                        },
+                        {
+                          "const": "stale",
+                          "type": "string"
+                        },
+                        {
+                          "const": "empty",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "sampleAt": {
+                      "anyOf": [
+                        {
+                          "maximum": 9007199254740991,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "source": {
+                      "const": "hertzbeat",
+                      "type": "string"
+                    },
+                    "task": {
+                      "anyOf": [
+                        {
+                          "const": "up",
+                          "type": "string"
+                        },
+                        {
+                          "const": "down",
+                          "type": "string"
+                        },
+                        {
+                          "const": "paused",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "source",
+                    "id",
+                    "task",
+                    "sample",
+                    "sampleAt",
+                    "alert"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 20,
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "HertzBeatMonitoringSummaryQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "ids": {
+            "items": {
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "ids"
+        ],
+        "type": "object"
+      },
+      "HertzBeatPilotAvailability": {
+        "$id": "HertzBeatPilotAvailability",
+        "additionalProperties": false,
+        "properties": {
+          "viewerOrigin": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "viewerOrigin"
+        ],
+        "type": "object"
+      },
+      "HertzBeatPilotQuery": {
+        "$id": "HertzBeatPilotQuery",
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "group": {
+                "const": "connection_db",
+                "type": "string"
+              },
+              "operation": {
+                "const": "latest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "group"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "const": "active",
+                "type": "string"
+              },
+              "group": {
+                "const": "connection_db",
+                "type": "string"
+              },
+              "operation": {
+                "const": "history",
+                "type": "string"
+              },
+              "range": {
+                "anyOf": [
+                  {
+                    "const": "1h",
+                    "type": "string"
+                  },
+                  {
+                    "const": "6h",
+                    "type": "string"
+                  },
+                  {
+                    "const": "1d",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "operation",
+              "group",
+              "field",
+              "range"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "HertzBeatPilotResult": {
+        "$id": "HertzBeatPilotResult",
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": 0,
+            "type": "number"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "items": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "label": {
+                              "const": true,
+                              "type": "boolean"
+                            },
+                            "name": {
+                              "const": "db_name",
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": 1,
+                              "type": "number"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type",
+                            "label"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "label": {
+                              "const": false,
+                              "type": "boolean"
+                            },
+                            "name": {
+                              "const": "active",
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": 0,
+                              "type": "number"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type",
+                            "label"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    "type": "array"
+                  },
+                  "staleAfterMs": {
+                    "anyOf": [
+                      {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Sample age limit in milliseconds. Zero means paused or down. Null means freshness is unknown."
+                  },
+                  "time": {
+                    "anyOf": [
+                      {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "valueRows": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "labels": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "db_name": {
+                              "type": "string"
+                            }
+                          },
+                          "type": "object"
+                        },
+                        "values": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "origin": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "origin"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "labels",
+                        "values"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "time",
+                  "staleAfterMs",
+                  "fields",
+                  "valueRows"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "values": {
+                    "patternProperties": {
+                      "^(.*)$": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "origin": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "time": {
+                              "maximum": 9007199254740991,
+                              "minimum": 1,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "time",
+                            "origin"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "values"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "data"
         ],
         "type": "object"
       },
@@ -8452,7 +10715,7 @@
             ]
           },
           "profileVersion": {
-            "maximum": 2,
+            "maximum": 4,
             "minimum": 1,
             "type": "integer"
           },
@@ -13612,7 +15875,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 3,
+            "maxItems": 5,
             "minItems": 3,
             "type": "array"
           },
@@ -31291,6 +33554,461 @@
         ],
         "type": "object"
       },
+      "PlatformSelfCheck": {
+        "$id": "PlatformSelfCheck",
+        "additionalProperties": false,
+        "properties": {
+          "checkedAt": {
+            "type": "string"
+          },
+          "checks": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "category": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "recommendation": {
+                  "type": "string"
+                },
+                "severity": {
+                  "anyOf": [
+                    {
+                      "const": "info",
+                      "type": "string"
+                    },
+                    {
+                      "const": "minor",
+                      "type": "string"
+                    },
+                    {
+                      "const": "major",
+                      "type": "string"
+                    },
+                    {
+                      "const": "critical",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "status": {
+                  "anyOf": [
+                    {
+                      "const": "pass",
+                      "type": "string"
+                    },
+                    {
+                      "const": "warn",
+                      "type": "string"
+                    },
+                    {
+                      "const": "fail",
+                      "type": "string"
+                    },
+                    {
+                      "const": "deferred",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "category",
+                "status",
+                "severity",
+                "summary"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "checkedAt",
+          "checks"
+        ],
+        "type": "object"
+      },
+      "PlatformStatus": {
+        "$id": "PlatformStatus",
+        "additionalProperties": false,
+        "properties": {
+          "agent": {
+            "additionalProperties": false,
+            "properties": {
+              "checkedAt": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "anyOf": [
+                  {
+                    "const": "running",
+                    "type": "string"
+                  },
+                  {
+                    "const": "standby",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "checkedAt"
+            ],
+            "type": "object"
+          },
+          "liveness": {
+            "additionalProperties": false,
+            "properties": {
+              "checkedAt": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "lastSuccessAt": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "anyOf": [
+                  {
+                    "const": "up",
+                    "type": "string"
+                  },
+                  {
+                    "const": "down",
+                    "type": "string"
+                  },
+                  {
+                    "const": "paused",
+                    "type": "string"
+                  },
+                  {
+                    "const": "stale",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unconfigured",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "checkedAt",
+              "lastSuccessAt"
+            ],
+            "type": "object"
+          },
+          "queue": {
+            "additionalProperties": false,
+            "properties": {
+              "checkedAt": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "deadLetter": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "expiredLeases": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "oldestReadyWaitMs": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "ready": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "anyOf": [
+                  {
+                    "const": "idle",
+                    "type": "string"
+                  },
+                  {
+                    "const": "waiting",
+                    "type": "string"
+                  },
+                  {
+                    "const": "attention",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "checkedAt",
+              "ready",
+              "deadLetter",
+              "expiredLeases",
+              "oldestReadyWaitMs"
+            ],
+            "type": "object"
+          },
+          "readiness": {
+            "additionalProperties": false,
+            "properties": {
+              "checkedAt": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "lastSuccessAt": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "anyOf": [
+                  {
+                    "const": "up",
+                    "type": "string"
+                  },
+                  {
+                    "const": "down",
+                    "type": "string"
+                  },
+                  {
+                    "const": "paused",
+                    "type": "string"
+                  },
+                  {
+                    "const": "stale",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unconfigured",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "checkedAt",
+              "lastSuccessAt"
+            ],
+            "type": "object"
+          },
+          "sync": {
+            "additionalProperties": false,
+            "properties": {
+              "checkedAt": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "lagMs": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "lastSuccessAt": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "anyOf": [
+                  {
+                    "const": "fresh",
+                    "type": "string"
+                  },
+                  {
+                    "const": "stale",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unavailable",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unconfigured",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "checkedAt",
+              "lastSuccessAt",
+              "lagMs"
+            ],
+            "type": "object"
+          },
+          "websocket": {
+            "additionalProperties": false,
+            "properties": {
+              "checkedAt": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "anyOf": [
+                  {
+                    "const": "listening",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_listening",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "checkedAt"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "liveness",
+          "readiness",
+          "agent",
+          "websocket",
+          "queue",
+          "sync"
+        ],
+        "type": "object"
+      },
       "QueueObservation": {
         "$id": "QueueObservation",
         "additionalProperties": false,
@@ -33109,6 +35827,127 @@
           "label": {
             "type": "string"
           },
+          "monitoring": {
+            "additionalProperties": false,
+            "properties": {
+              "alertCount": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "alertId": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "alertSeverity": {
+                "anyOf": [
+                  {
+                    "const": "emergency",
+                    "type": "string"
+                  },
+                  {
+                    "const": "critical",
+                    "type": "string"
+                  },
+                  {
+                    "const": "warning",
+                    "type": "string"
+                  },
+                  {
+                    "const": "info",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "alertsPartial": {
+                "const": true,
+                "type": "boolean"
+              },
+              "sample": {
+                "anyOf": [
+                  {
+                    "const": "fresh",
+                    "type": "string"
+                  },
+                  {
+                    "const": "stale",
+                    "type": "string"
+                  },
+                  {
+                    "const": "empty",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  }
+                ]
+              },
+              "sampleAt": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "task": {
+                "anyOf": [
+                  {
+                    "const": "up",
+                    "type": "string"
+                  },
+                  {
+                    "const": "down",
+                    "type": "string"
+                  },
+                  {
+                    "const": "paused",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unbound",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "task",
+              "sample",
+              "sampleAt",
+              "alertCount",
+              "alertSeverity",
+              "alertId"
+            ],
+            "type": "object"
+          },
           "observations": {
             "items": {
               "additionalProperties": false,
@@ -33439,6 +36278,127 @@
                 "label": {
                   "type": "string"
                 },
+                "monitoring": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "alertCount": {
+                      "anyOf": [
+                        {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "alertId": {
+                      "anyOf": [
+                        {
+                          "maximum": 9007199254740991,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "alertSeverity": {
+                      "anyOf": [
+                        {
+                          "const": "emergency",
+                          "type": "string"
+                        },
+                        {
+                          "const": "critical",
+                          "type": "string"
+                        },
+                        {
+                          "const": "warning",
+                          "type": "string"
+                        },
+                        {
+                          "const": "info",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "alertsPartial": {
+                      "const": true,
+                      "type": "boolean"
+                    },
+                    "sample": {
+                      "anyOf": [
+                        {
+                          "const": "fresh",
+                          "type": "string"
+                        },
+                        {
+                          "const": "stale",
+                          "type": "string"
+                        },
+                        {
+                          "const": "empty",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "sampleAt": {
+                      "anyOf": [
+                        {
+                          "maximum": 9007199254740991,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "task": {
+                      "anyOf": [
+                        {
+                          "const": "up",
+                          "type": "string"
+                        },
+                        {
+                          "const": "down",
+                          "type": "string"
+                        },
+                        {
+                          "const": "paused",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unbound",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "task",
+                    "sample",
+                    "sampleAt",
+                    "alertCount",
+                    "alertSeverity",
+                    "alertId"
+                  ],
+                  "type": "object"
+                },
                 "observations": {
                   "items": {
                     "additionalProperties": false,
@@ -33654,6 +36614,10 @@
             "minimum": 1,
             "type": "integer"
           },
+          "monitoringCutover": {
+            "const": true,
+            "type": "boolean"
+          },
           "schemaVersion": {
             "const": 1,
             "type": "number"
@@ -33868,6 +36832,127 @@
               "label": {
                 "type": "string"
               },
+              "monitoring": {
+                "additionalProperties": false,
+                "properties": {
+                  "alertCount": {
+                    "anyOf": [
+                      {
+                        "maximum": 9007199254740991,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "alertId": {
+                    "anyOf": [
+                      {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "alertSeverity": {
+                    "anyOf": [
+                      {
+                        "const": "emergency",
+                        "type": "string"
+                      },
+                      {
+                        "const": "critical",
+                        "type": "string"
+                      },
+                      {
+                        "const": "warning",
+                        "type": "string"
+                      },
+                      {
+                        "const": "info",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "alertsPartial": {
+                    "const": true,
+                    "type": "boolean"
+                  },
+                  "sample": {
+                    "anyOf": [
+                      {
+                        "const": "fresh",
+                        "type": "string"
+                      },
+                      {
+                        "const": "stale",
+                        "type": "string"
+                      },
+                      {
+                        "const": "empty",
+                        "type": "string"
+                      },
+                      {
+                        "const": "unknown",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "sampleAt": {
+                    "anyOf": [
+                      {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "task": {
+                    "anyOf": [
+                      {
+                        "const": "up",
+                        "type": "string"
+                      },
+                      {
+                        "const": "down",
+                        "type": "string"
+                      },
+                      {
+                        "const": "paused",
+                        "type": "string"
+                      },
+                      {
+                        "const": "unbound",
+                        "type": "string"
+                      },
+                      {
+                        "const": "unknown",
+                        "type": "string"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "task",
+                  "sample",
+                  "sampleAt",
+                  "alertCount",
+                  "alertSeverity",
+                  "alertId"
+                ],
+                "type": "object"
+              },
               "observations": {
                 "items": {
                   "additionalProperties": false,
@@ -34075,6 +37160,10 @@
               "gaps"
             ],
             "type": "object"
+          },
+          "monitoringCutover": {
+            "const": true,
+            "type": "boolean"
           },
           "schemaVersion": {
             "const": 1,
@@ -58379,6 +61468,52 @@
         ]
       }
     },
+    "/api/logs/availability": {
+      "get": {
+        "operationId": "getDatabaseLogAvailability",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "instanceId",
+            "required": true,
+            "schema": {
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseLogAvailability"
+                }
+              }
+            },
+            "description": "Availability of the authorized source and historical database logs"
+          },
+          "400": {
+            "description": "Invalid resource identifier"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Logs and instance access required"
+          },
+          "503": {
+            "description": "Availability could not be verified"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/metrics/config/resources/{type}/{id}/migration": {
       "get": {
         "description": "Requires live resource management permission. Returns pending custom-SQL/retained-template migration codes and actionable steps, without SQL or secrets. Reviewed means awaiting activation, not formal visibility.",
@@ -61441,6 +64576,294 @@
         ]
       }
     },
+    "/api/monitoring/hertzbeat/capabilities": {
+      "get": {
+        "operationId": "getHertzBeatCapabilities",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/undefined"
+                }
+              }
+            },
+            "description": "Current Slide monitoring workflow ownership"
+          },
+          "400": {
+            "description": "Unsupported request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Current role or resource permission required"
+          },
+          "404": {
+            "description": "Resource has no matching binding or event is not visible"
+          },
+          "502": {
+            "description": "The authorized monitor read failed"
+          },
+          "503": {
+            "description": "Integration unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/monitoring/hertzbeat/events": {
+      "get": {
+        "operationId": "listHertzBeatEvents",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "kind",
+            "schema": {
+              "enum": [
+                "alert",
+                "group",
+                "unmapped"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Single alerts only. Open includes occurrences awaiting verification. Resolved requires an explicit recovery time. Omit to read both.",
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "enum": [
+                "open",
+                "resolved"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "groupStatus",
+            "schema": {
+              "enum": [
+                "open",
+                "resolved"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resource",
+            "schema": {
+              "pattern": "^(instance|server|network_device):[1-9]\\d*$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "maximum": 100000,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HertzBeatEventList"
+                }
+              }
+            },
+            "description": "Authorized alerts, groups, or administrator mapping queue"
+          },
+          "400": {
+            "description": "Unsupported request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Current role or resource permission required"
+          },
+          "404": {
+            "description": "Resource has no matching binding or event is not visible"
+          },
+          "502": {
+            "description": "The authorized monitor read failed"
+          },
+          "503": {
+            "description": "Integration unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/monitoring/hertzbeat/events/{kind}/{id}": {
+      "get": {
+        "operationId": "getHertzBeatEvent",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "enum": [
+                "alert",
+                "group"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HertzBeatEventItem"
+                }
+              }
+            },
+            "description": "Alert occurrence or group clipped to current resource grants"
+          },
+          "400": {
+            "description": "Unsupported request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Current role or resource permission required"
+          },
+          "404": {
+            "description": "Resource has no matching binding or event is not visible"
+          },
+          "502": {
+            "description": "The authorized monitor read failed"
+          },
+          "503": {
+            "description": "Integration unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/monitoring/hertzbeat/events/{kind}/{id}/investigation": {
+      "post": {
+        "operationId": "openHertzBeatInvestigation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "enum": [
+                "alert",
+                "group"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HertzBeatInvestigationLaunch"
+                }
+              }
+            },
+            "description": "Accepted or already linked authorized investigation"
+          },
+          "400": {
+            "description": "Unsupported request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Current role or resource permission required"
+          },
+          "404": {
+            "description": "Resource has no matching binding or event is not visible"
+          },
+          "409": {
+            "description": "The event evidence changed during admission"
+          },
+          "502": {
+            "description": "The authorized monitor read failed"
+          },
+          "503": {
+            "description": "Integration unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/network-devices": {
       "get": {
         "operationId": "listNetworkDevices",
@@ -64312,6 +67735,62 @@
         ]
       }
     },
+    "/api/platform/self-check": {
+      "get": {
+        "operationId": "runPlatformSelfCheck",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlatformSelfCheck"
+                }
+              }
+            },
+            "description": "On-demand internal consistency results"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Platform view required"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/platform/status": {
+      "get": {
+        "operationId": "getPlatformStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlatformStatus"
+                }
+              }
+            },
+            "description": "Latest approved probes, local runtime, task queue and alert sync status"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Platform view required"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/platform/system-events": {
       "get": {
         "description": "Live chat:view and config:view required. At most 100 durable System events, including suppressed engine failures. Investigation links require the original ACL; no implicit service sharing.",
@@ -64519,6 +67998,215 @@
               }
             },
             "description": "Permission-filtered infrastructure resources"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/resources/{kind}/{id}/hertzbeat/metrics": {
+      "get": {
+        "operationId": "getHertzBeatMetricProfile",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "enum": [
+                "instance",
+                "server",
+                "network-device"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HertzBeatMetricProfile"
+                }
+              }
+            },
+            "description": "Bound resource metric catalog and native display groups"
+          },
+          "400": {
+            "description": "Unsupported request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Current role or resource permission required"
+          },
+          "404": {
+            "description": "Resource has no matching binding or event is not visible"
+          },
+          "409": {
+            "description": "The bound monitor catalog changed. Fetch the current profile and retry."
+          },
+          "502": {
+            "description": "The authorized monitor read failed"
+          },
+          "503": {
+            "description": "Integration unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/resources/{kind}/{id}/hertzbeat/metrics/query": {
+      "post": {
+        "operationId": "queryHertzBeatMetric",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "enum": [
+                "instance",
+                "server",
+                "network-device"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HertzBeatMetricQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HertzBeatMetricResult"
+                }
+              }
+            },
+            "description": "Projected current values or rows, or timestamped history and warehouse aggregates"
+          },
+          "400": {
+            "description": "Unsupported request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Current role or resource permission required"
+          },
+          "404": {
+            "description": "Resource has no matching binding or event is not visible"
+          },
+          "409": {
+            "description": "The bound monitor catalog changed. Fetch the current profile and retry."
+          },
+          "502": {
+            "description": "The authorized monitor read failed"
+          },
+          "503": {
+            "description": "Integration unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/resources/{kind}/hertzbeat/monitoring-summary": {
+      "post": {
+        "operationId": "getHertzBeatMonitoringSummary",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "enum": [
+                "instance",
+                "server",
+                "network-device"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/undefined"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/undefined"
+                }
+              }
+            },
+            "description": "Authorized batch monitoring status and verified sample times"
+          },
+          "400": {
+            "description": "Unsupported request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Current role or resource permission required"
+          },
+          "404": {
+            "description": "Resource has no matching binding or event is not visible"
+          },
+          "502": {
+            "description": "The authorized monitor read failed"
+          },
+          "503": {
+            "description": "Integration unavailable"
           }
         },
         "security": [
@@ -64776,6 +68464,112 @@
               }
             },
             "description": "Single-resource state, freshness, alerts and impact scope"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/resources/instance/{id}/hertzbeat": {
+      "get": {
+        "operationId": "getHertzBeatPilotAvailability",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HertzBeatPilotAvailability"
+                }
+              }
+            },
+            "description": "Authorized isolated viewer origin"
+          },
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Current instance view permission and instance scope required"
+          },
+          "404": {
+            "description": "Pilot disabled or no binding for an available PostgreSQL instance"
+          },
+          "503": {
+            "description": "Slide could not verify current access"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/resources/instance/{id}/hertzbeat/query": {
+      "post": {
+        "operationId": "queryHertzBeatPilot",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HertzBeatPilotQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HertzBeatPilotResult"
+                }
+              }
+            },
+            "description": "Read-only PostgreSQL connection metrics"
+          },
+          "400": {
+            "description": "Query is outside the fixed pilot request contract"
+          },
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Current instance view permission and instance scope required"
+          },
+          "404": {
+            "description": "Pilot disabled or no binding for an available PostgreSQL instance"
+          },
+          "502": {
+            "description": "HertzBeat metrics unavailable"
+          },
+          "503": {
+            "description": "Slide could not verify current access"
           }
         },
         "security": [

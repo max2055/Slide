@@ -9,7 +9,7 @@ const aggregate = {
 };
 const current = { template_id:'tpl-linux', version:1, published_at:at, aggregate, items:[item] };
 
-async function setup(page: Page) {
+async function setup(page: Page, monitoringCutover = false) {
   await page.addInitScript(() => {
     localStorage.setItem('token', `fixture.${btoa(JSON.stringify({ userId:1,sessionVersion:1 }))}.fixture`);
     localStorage.setItem('permissions', '["*"]');
@@ -23,6 +23,17 @@ async function setup(page: Page) {
     const path = new URL(route.request().url()).pathname;
     if (!path.startsWith('/api/')) return route.fallback();
     if (path === '/api/auth/permissions') return route.fulfill({json:['*']});
+    if (path === '/api/monitoring/hertzbeat/capabilities') return route.fulfill({ json: { monitoringCutover } });
+    if (path === '/api/monitoring/hertzbeat/events') return route.fulfill({ json: {
+      enabled: true, lastSuccessAt: Date.parse(at), upstreamStatus: 'fresh', nextOffset: null,
+      items: [{ id: 7, kind: 'alert', title: 'HertzBeat 当前告警', status: 'firing', startedAt: Date.parse(at),
+        endedAt: null, lastSeenAt: Date.parse(at), resource: { type: 'server', id: 8 }, severity: 'critical' }],
+    } });
+    if (path === '/api/alerts') return route.fulfill({ json: { items: [], total: 0 } });
+    if (path === '/api/platform/system-events') return route.fulfill({ json: { truncated: false, items: [{
+      eventId: 'platform-fixture', component: 'api', occurredAt: at, summary: '待排查的平台异常',
+      disposition: 'suppressed', investigationId: null,
+    }] } });
     if (path.endsWith('/library')) return route.fulfill({json:{ can_manage:true,templates:[
       {template,builtin:false,resource_types:['server'],item_count:1,trigger_count:0,discovery_count:1},
       {template:{...template,template_id:'tpl-mysql',name:'MySQL 数据库'},builtin:true,resource_types:['instance'],
@@ -34,6 +45,25 @@ async function setup(page: Page) {
     return route.fulfill({json:{}});
   });
 }
+
+test('HertzBeat cutover retains current alerts and platform diagnostics while retiring the template menu', async ({ page }) => {
+  await setup(page, true);
+  const requested: string[] = [];
+  page.on('request', request => requested.push(new URL(request.url()).pathname));
+  await page.goto('/alerts');
+  const center = page.locator('event-center-page');
+  await expect(center.getByRole('link', { name: 'HertzBeat 当前告警' })).toBeVisible();
+  await center.getByRole('tab', { name: '平台异常' }).click();
+  await expect(center.getByText('待排查的平台异常')).toBeVisible();
+  await page.goto('/settings/monitoring/metrics');
+  const settings = page.locator('settings-shell');
+  await expect(settings.getByText('监控配置由监控系统管理')).toBeVisible();
+  await expect(settings.getByRole('button', { name: '监控模板', exact: true })).toHaveCount(0);
+  await expect(settings.getByRole('button', { name: '分析策略', exact: true })).toBeVisible();
+  await page.goto('/metric-registry');
+  await expect(page.locator('metric-settings').getByText('监控配置由监控系统管理')).toBeVisible();
+  expect(requested).not.toContain('/api/metrics/templates/library');
+});
 
 test('template creation and copy share footer order, validation and focus recovery', async ({ page }) => {
   await setup(page);

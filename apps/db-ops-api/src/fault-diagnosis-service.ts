@@ -9,6 +9,7 @@ import { dispatchOrReuse } from './ai-agent-bridge.js';
 import { aiAnalysisDatabaseService } from './ai-analysis-database-service.js';
 import { databaseService } from './database-service.js';
 import { instanceDatabaseService } from './instance-database-service.js';
+import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
 import {
   instanceDiagnosticContextService,
   type InstanceDiagnosticContext,
@@ -140,7 +141,8 @@ export class FaultDiagnosisService {
 
   private buildCacheKey(actor: ActorContext, instanceId: number, trigger: FaultDiagnosisTrigger): string {
     const currentHour = new Date().toISOString().slice(0, 13);
-    return `fault:${instanceId}:${currentHour}:${trigger}:user:${actor.userId}:session:${actor.sessionVersion}`;
+    const monitoring = hertzBeatMonitoringCutoverEnabled() ? ':hertzbeat' : '';
+    return `fault:${instanceId}:${currentHour}${monitoring}:${trigger}:user:${actor.userId}:session:${actor.sessionVersion}`;
   }
 
 }

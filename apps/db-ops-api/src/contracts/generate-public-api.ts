@@ -4,7 +4,7 @@ import { InvestigationFeedbackSchemas } from '../investigations/feedback-contrac
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Kind, type TSchema } from '@sinclair/typebox';
+import { Kind, Type, type TSchema } from '@sinclair/typebox';
 import { PublicApiSchemas } from './public-api.js';
 import { InvestigationHttpSchemas } from '../investigations/http-contracts.js';
 import { InvestigationSchemas } from '../investigations/contracts.js';
@@ -15,6 +15,18 @@ import { InvestigationBridgeSchemas } from '../investigations/bridge-contracts.j
 import { SystemHttpSchemas } from '../investigations/system-http-contracts.js';
 import { metricJsonSchemas, metricPublicPaths } from './metrics/public-api.js';
 import { EventInvestigationResponse, EventInvestigationsResponse, MAX_EVENT_INVESTIGATION_IDS } from './event-investigation.js';
+import { HertzBeatCapabilities, HertzBeatMetricProfile, HertzBeatMetricQuery, HertzBeatMetricResult, HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery, HertzBeatPilotAvailability, HertzBeatPilotQuery, HertzBeatPilotResult } from '../monitoring/hertzbeat/contract.js';
+import { hertzBeatAlertListStatuses, HertzBeatEventSchemas } from '../monitoring/hertzbeat/events-contract.js';
+
+const DatabaseLogAvailability = Type.Object({
+  hasHistory: Type.Boolean(),
+  source: Type.Union([Type.Literal('mysql_error'), Type.Literal('pg_log'), Type.Null()]),
+  sourceStatus: Type.Union(['available', 'not-configured', 'connection-unavailable', 'source-forbidden', 'source-unavailable', 'unknown'].map(value => Type.Literal(value))),
+}, { $id: 'DatabaseLogAvailability', additionalProperties: false });
+
+const hertzBeatSchemas = { HertzBeatPilotAvailability, HertzBeatPilotQuery, HertzBeatPilotResult,
+  HertzBeatCapabilities, HertzBeatMetricProfile, HertzBeatMetricQuery, HertzBeatMetricResult, HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery,
+  DatabaseLogAvailability, ...HertzBeatEventSchemas };
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const openApiPath = resolve(root, 'docs/slide/openapi.json');
@@ -43,12 +55,99 @@ function pathId(name: 'id' | 'serverId' | 'backupId') {
 }
 
 export function buildOpenApiDocument() {
+  const hertzBeatPilotAccessErrors = {
+    '401': { description: 'Authentication required or session revoked' },
+    '403': { description: 'Current instance view permission and instance scope required' },
+    '404': { description: 'Pilot disabled or no binding for an available PostgreSQL instance' },
+    '503': { description: 'Slide could not verify current access' },
+  };
+  const hertzBeatAccessErrors = {
+    '400': { description: 'Unsupported request' }, '401': { description: 'Authentication required' },
+    '403': { description: 'Current role or resource permission required' },
+    '404': { description: 'Resource has no matching binding or event is not visible' },
+    '502': { description: 'The authorized monitor read failed' }, '503': { description: 'Integration unavailable' },
+  };
+  const hertzBeatMetricReadErrors = {
+    ...hertzBeatAccessErrors, '409': { description: 'The bound monitor catalog changed. Fetch the current profile and retry.' },
+  };
+  const kind = (values: string[]) => ({ name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: values } });
+  const metricParams = [kind(['instance', 'server', 'network-device']), pathId('id')];
+  const eventParams = [kind(['alert', 'group']), pathId('id')];
+  const schemaContent = (schema: TSchema) => ({ 'application/json': { schema: refSchema(schema) } });
   return stable({
     openapi: '3.1.0',
     info: { title: 'Slide Public API', version: '0.10' },
     paths: {
       ...metricPublicPaths,
       ...operationsPublicPaths,
+      '/api/resources/instance/{id}/hertzbeat': { get: {
+        operationId: 'getHertzBeatPilotAvailability', security: [{ bearerAuth: [] }], parameters: [pathId('id')],
+        responses: {
+          '200': { description: 'Authorized isolated viewer origin', content: { 'application/json': { schema: refSchema(HertzBeatPilotAvailability) } } },
+          ...hertzBeatPilotAccessErrors,
+        },
+      } },
+      '/api/resources/instance/{id}/hertzbeat/query': { post: {
+        operationId: 'queryHertzBeatPilot', security: [{ bearerAuth: [] }], parameters: [pathId('id')],
+        requestBody: { required: true, content: { 'application/json': { schema: refSchema(HertzBeatPilotQuery) } } },
+        responses: {
+          '200': { description: 'Read-only PostgreSQL connection metrics', content: { 'application/json': { schema: refSchema(HertzBeatPilotResult) } } },
+          '400': { description: 'Query is outside the fixed pilot request contract' },
+          '502': { description: 'HertzBeat metrics unavailable' },
+          ...hertzBeatPilotAccessErrors,
+        },
+      } },
+      '/api/logs/availability': { get: {
+        operationId: 'getDatabaseLogAvailability', security: [{ bearerAuth: [] }],
+        parameters: [{ name: 'instanceId', in: 'query', required: true, schema: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER } }],
+        responses: {
+          '200': { description: 'Availability of the authorized source and historical database logs', content: schemaContent(DatabaseLogAvailability) },
+          '400': { description: 'Invalid resource identifier' }, '401': { description: 'Authentication required' },
+          '403': { description: 'Logs and instance access required' }, '503': { description: 'Availability could not be verified' },
+        },
+      } },
+      '/api/resources/{kind}/hertzbeat/monitoring-summary': { post: {
+        operationId: 'getHertzBeatMonitoringSummary', security: [{ bearerAuth: [] }],
+        parameters: [kind(['instance', 'server', 'network-device'])],
+        requestBody: { required: true, content: schemaContent(HertzBeatMonitoringSummaryQuery) },
+        responses: { '200': { description: 'Authorized batch monitoring status and verified sample times', content: schemaContent(HertzBeatMonitoringSummary) }, ...hertzBeatAccessErrors },
+      } },
+      '/api/resources/{kind}/{id}/hertzbeat/metrics': { get: {
+        operationId: 'getHertzBeatMetricProfile', security: [{ bearerAuth: [] }], parameters: metricParams,
+        responses: { '200': { description: 'Bound resource metric catalog and native display groups', content: schemaContent(HertzBeatMetricProfile) }, ...hertzBeatMetricReadErrors },
+      } },
+      '/api/resources/{kind}/{id}/hertzbeat/metrics/query': { post: {
+        operationId: 'queryHertzBeatMetric', security: [{ bearerAuth: [] }], parameters: metricParams,
+        requestBody: { required: true, content: schemaContent(HertzBeatMetricQuery) },
+        responses: { '200': { description: 'Projected current values or rows, or timestamped history and warehouse aggregates', content: schemaContent(HertzBeatMetricResult) }, ...hertzBeatMetricReadErrors },
+      } },
+      '/api/monitoring/hertzbeat/capabilities': { get: {
+        operationId: 'getHertzBeatCapabilities', security: [{ bearerAuth: [] }],
+        responses: { '200': { description: 'Current Slide monitoring workflow ownership', content: schemaContent(HertzBeatCapabilities) }, ...hertzBeatAccessErrors },
+      } },
+      '/api/monitoring/hertzbeat/events': { get: {
+        operationId: 'listHertzBeatEvents', security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'kind', in: 'query', schema: { type: 'string', enum: ['alert', 'group', 'unmapped'] } },
+          { name: 'status', in: 'query', description: 'Single alerts only. Open includes occurrences awaiting verification. Resolved requires an explicit recovery time. Omit to read both.', schema: { type: 'string', enum: hertzBeatAlertListStatuses } },
+          { name: 'groupStatus', in: 'query', schema: { type: 'string', enum: hertzBeatAlertListStatuses } },
+          { name: 'resource', in: 'query', schema: { type: 'string', pattern: '^(instance|server|network_device):[1-9]\\d*$' } },
+          { name: 'from', in: 'query', schema: { type: 'string', format: 'date-time' } },
+          { name: 'to', in: 'query', schema: { type: 'string', format: 'date-time' } },
+          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, maximum: 100000 } },
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50 } },
+        ],
+        responses: { '200': { description: 'Authorized alerts, groups, or administrator mapping queue', content: schemaContent(HertzBeatEventSchemas.HertzBeatEventList) }, ...hertzBeatAccessErrors },
+      } },
+      '/api/monitoring/hertzbeat/events/{kind}/{id}': { get: {
+        operationId: 'getHertzBeatEvent', security: [{ bearerAuth: [] }], parameters: eventParams,
+        responses: { '200': { description: 'Alert occurrence or group clipped to current resource grants', content: schemaContent(HertzBeatEventSchemas.HertzBeatEventItem) }, ...hertzBeatAccessErrors },
+      } },
+      '/api/monitoring/hertzbeat/events/{kind}/{id}/investigation': { post: {
+        operationId: 'openHertzBeatInvestigation', security: [{ bearerAuth: [] }], parameters: eventParams,
+        responses: { '202': { description: 'Accepted or already linked authorized investigation', content: schemaContent(HertzBeatEventSchemas.HertzBeatInvestigationLaunch) },
+          '409': { description: 'The event evidence changed during admission' }, ...hertzBeatAccessErrors },
+      } },
       ...Object.fromEntries(['scope','retest'].map(kind=>[`/api/investigations/{id}/${kind}`,{post:{operationId:kind==='scope'?'confirmInvestigationScope':'retestInvestigationWithoutAction',security:[{bearerAuth:[]}],parameters:[investigationId(),{name:'Idempotency-Key',in:'header',required:true,schema:{type:'string',minLength:1,maxLength:255}}],description:'Explicit human confirmation, current operator/all-scope authorization, immutable version and idempotent receipt. No model/action/collector/event-state writes.',requestBody:{required:true,content:{'application/json':{schema:refSchema(kind==='scope'?InvestigationWorkflowSchemas.InvestigationScopeCommand:InvestigationWorkflowSchemas.InvestigationRetestCommand)}}},responses:{'200':{description:'Immutable authorized receipt'},'400':{description:'Invalid input'},'404':{description:'Scope not visible'},'409':{description:'Version/active execution or changed source'},'503':{description:'Acceptance unknown; reconcile original key'}}}}])),
       '/api/investigations/{id}/workflow':{get:{operationId:'readInvestigationWorkflow',security:[{bearerAuth:[]}],parameters:[investigationId(),{name:'before',in:'query',schema:{type:'integer',minimum:1}}],responses:{'200':{description:'Authorized current relation suggestions and original scope/retest receipts; 20 per page'},'404':{description:'Scope withdrawn'}}}},
       '/api/alerts/{id}/investigation': { post: {
@@ -190,6 +289,12 @@ export function buildOpenApiDocument() {
       '/api/investigations/{id}/platform-events': { get: { operationId: 'getSystemInvestigationFacts', security: [{ bearerAuth: [] }], parameters: [investigationId()],
         description: 'Authorized original platform events, immutable failure deployments and recent verification receipts; no model or writes.',
         responses: { '200': { description: 'Original event evidence and audit', content: { 'application/json': { schema: refSchema(SystemHttpSchemas.SystemInvestigationFacts) } } }, '404': { description: 'System investigation not visible' }, '503': { description: 'Evidence unavailable' } } } },
+      '/api/platform/status': { get: { operationId: 'getPlatformStatus', security: [{ bearerAuth: [] }],
+        responses: { '200': { description: 'Latest approved probes, local runtime, task queue and alert sync status', content: { 'application/json': { schema: refSchema(PublicApiSchemas.PlatformStatus) } } },
+          '401': { description: 'Authentication required' }, '403': { description: 'Platform view required' } } } },
+      '/api/platform/self-check': { get: { operationId: 'runPlatformSelfCheck', security: [{ bearerAuth: [] }],
+        responses: { '200': { description: 'On-demand internal consistency results', content: { 'application/json': { schema: refSchema(PublicApiSchemas.PlatformSelfCheck) } } },
+          '401': { description: 'Authentication required' }, '403': { description: 'Platform view required' } } } },
       '/api/platform/system-events': { get: { operationId: 'listSystemEvents', security: [{ bearerAuth: [] }],
         description: 'Live chat:view and config:view required. At most 100 durable System events, including suppressed engine failures. Investigation links require the original ACL; no implicit service sharing.',
         responses: { '200': { description: 'Durable System event summaries', content: { 'application/json': { schema: refSchema(SystemHttpSchemas.SystemEventsPage) } } },
@@ -504,7 +609,7 @@ export function buildOpenApiDocument() {
     },
     components: {
       securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } },
-      schemas: { ...PublicApiSchemas, ...metricJsonSchemas, ...operationsJsonSchemas, EventInvestigationResponse, EventInvestigationsResponse },
+      schemas: { ...PublicApiSchemas, ...metricJsonSchemas, ...operationsJsonSchemas, ...hertzBeatSchemas, EventInvestigationResponse, EventInvestigationsResponse },
     },
   });
 }
@@ -553,9 +658,10 @@ const RESOURCE_CLIENT_TYPES = `export type ResourceType = 'instance' | 'server' 
 export interface ResourceRef { type: ResourceType; id: number; }
 export interface ResourceListItem { resource: ResourceRef; label: string; status: string; attributes: Record<string, string | number | boolean | null>; }
 export interface ResourceListResponse { items: ResourceListItem[]; collectedAt: string; dataQuality: 'complete' | 'partial' | 'empty'; }
-export interface ResourceOverviewItem { resource: ResourceRef; label: string; status: string; quality: 'good' | 'degraded' | 'invalid' | 'unknown' | 'partial'; freshness: 'fresh' | 'stale' | 'missing'; observedAt: string | null; unresolvedAlerts: number; relationCount: number; impactScope: ResourceRef[]; gaps: string[]; }
-export interface ResourceOverviewResponse { schemaVersion: 1; collectedAt: string; dataQuality: 'complete' | 'partial' | 'empty'; summary: { total: number; byType: Record<ResourceType, number>; byStatus: Record<string, number>; fresh: number; stale: number; missing: number; unresolvedAlerts: number; impactedResources: number; }; items: ResourceOverviewItem[]; }
-export interface ResourceSingleOverviewResponse { schemaVersion: 1; collectedAt: string; item: ResourceOverviewItem; }
+export interface ResourceMonitoringOverview { task: 'up' | 'down' | 'paused' | 'unbound' | 'unknown'; sample: 'fresh' | 'stale' | 'empty' | 'unknown'; sampleAt: number | null; alertCount: number | null; alertSeverity: 'emergency' | 'critical' | 'warning' | 'info' | null; alertId: number | null; alertsPartial?: true; }
+export interface ResourceOverviewItem { resource: ResourceRef; monitoring?: ResourceMonitoringOverview; label: string; status: string; quality: 'good' | 'degraded' | 'invalid' | 'unknown' | 'partial'; freshness: 'fresh' | 'stale' | 'missing'; observedAt: string | null; unresolvedAlerts: number; relationCount: number; impactScope: ResourceRef[]; gaps: string[]; }
+export interface ResourceOverviewResponse { schemaVersion: 1; monitoringCutover?: true; collectedAt: string; dataQuality: 'complete' | 'partial' | 'empty'; summary: { total: number; byType: Record<ResourceType, number>; byStatus: Record<string, number>; fresh: number; stale: number; missing: number; unresolvedAlerts: number; impactedResources: number; }; items: ResourceOverviewItem[]; }
+export interface ResourceSingleOverviewResponse { schemaVersion: 1; monitoringCutover?: true; collectedAt: string; item: ResourceOverviewItem; }
 export interface ResourceMetricAggregate { value: number | null; resourceCount: number; observedAt: string | null; }
 export interface ResourceMetricsSummaryResponse { schemaVersion: 1; collectedAt: string; dataQuality: 'complete' | 'partial' | 'empty'; scopes: Record<ResourceType, { metrics: Record<string, ResourceMetricAggregate> }>; }
 export interface AnalysisEvidenceSnapshot { schemaVersion: 1; id: string; hash: string; collectedAt: string; subject: { type: 'instance' | 'server' | 'network_device'; id: number }; authorizationVersion: string; data: unknown; gaps: Array<{ code: string; scope?: string }> }
@@ -635,7 +741,9 @@ function buildInvestigationClientTypes(): string {
 }
 
 export function buildClientTypes(): string {
-  return Object.entries({ ...metricJsonSchemas, ...operationsJsonSchemas, EventInvestigationResponse, EventInvestigationsResponse }).map(([name, schema]) => {
+  return Object.entries({ ...metricJsonSchemas, ...operationsJsonSchemas, ...hertzBeatSchemas,
+    PlatformStatus: PublicApiSchemas.PlatformStatus, PlatformSelfCheck: PublicApiSchemas.PlatformSelfCheck,
+    EventInvestigationResponse, EventInvestigationsResponse }).map(([name, schema]) => {
     const definitions = Object.entries((schema as any).$defs ?? {}) as [string,TSchema][];
     const refs = Object.fromEntries(definitions.map(([key]) => [`#/$defs/${key}`, `${name}_${key}`]));
     return definitions.map(([key, value]) => `export type ${refs[`#/$defs/${key}`]} = ${schemaType(value, refs)};\n`).join('')

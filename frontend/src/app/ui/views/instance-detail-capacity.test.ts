@@ -17,7 +17,7 @@ describe('MAX-529 / #661 capacity and diagnosis history failures', () => {
   it.each([401, 403, 500])('HTTP %s is a visible failure with retry', async status => {
     fetchMock.mockImplementation(async url => String(url).includes('/capacity/history') ? response({ history: [] }) : response({}, status));
     const el = page(); await el.loadTabData();
-    expect(content(el).textContent).toContain(`HTTP ${status}`);
+    expect(content(el).textContent).toContain([401, 403].includes(status) ? '无权读取容量明细' : `HTTP ${status}`);
     expect(content(el).textContent).not.toContain('暂无容量数据');
     expect(content(el).querySelector('button')?.textContent).toContain('重试');
     await el.loadDiagnosisHistory();
@@ -76,4 +76,19 @@ describe('MAX-529 / #661 capacity and diagnosis history failures', () => {
     expect(el.capacity).toBeNull(); expect(el.diagnosisHistory).toEqual([]);
     expect(el.capacityError).toBe(''); expect(el.diagnosisHistoryError).toBe('');
   });
+});
+
+it('retains the GiB sampling scope for a HertzBeat-bound database', async () => {
+  fetchMock.mockImplementation(async url => String(url).includes('/history')
+    ? response({ history: [{ recorded_at: '2026-12-07T02:00:00.000Z', total_size_gb: 7 }] })
+    : response({ ...capacity, scope: '当前连接容器，含系统表空间' }));
+  const el = page();
+  el.hertzbeatBound = true;
+  await el.loadTabData();
+  const root = content(el);
+  expect(root.textContent).toContain('10.00 GiB');
+  expect(root.textContent).toContain('当前连接容器，含系统表空间');
+  expect(root.textContent).toContain('查看历史趋势');
+  expect(root.querySelector('details')?.textContent).toContain('Slide 已保存的容量历史（GiB）');
+  expect(root.querySelector('metric-chart')?.getAttribute('yAxisLabel')).toBe('GiB');
 });

@@ -1,3 +1,4 @@
+import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
 import { dbConnection } from './db-connection.js';
 import { ALERT_LEVELS } from './alert-levels.js';
 import { enqueueNotificationTransition } from './notification-transition.js';
@@ -10,7 +11,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { CronJob } from 'cron';
 import * as crypto from 'crypto';
 import * as https from 'node:https';
-import type { LookupFunction } from 'node:net';
 import nodemailer from 'nodemailer';
 import { notificationDatabaseService } from './notification-database-service';
 import type { PendingAlert, NotificationChannel } from './notification-database-service';
@@ -18,19 +18,10 @@ import { validateEmailChannelConfig } from './notification-channel-config.js';
 import { decryptData } from './db-connection';
 import { exchangeMicrosoftSmtpRefreshToken } from './smtp-oauth2.js';
 import { signFeishuWebhookPayload } from './feishu-webhook.js';
-import { resolveOutboundTarget, OutboundPolicyError } from './security/outbound-policy.js';
+import { createPinnedLookup, resolveOutboundTarget, OutboundPolicyError } from './security/outbound-policy.js';
 import { isAlertEligibleForChannel } from './workflows/notification-dispatch.js';
 
-export function createPinnedLookup(address: string): LookupFunction {
-  const family = address.includes(':') ? 6 : 4;
-  return (_hostname, options, callback) => {
-    if (options.all) {
-      callback(null, [{ address, family }]);
-      return;
-    }
-    callback(null, address, family);
-  };
-}
+export { createPinnedLookup } from './security/outbound-policy.js';
 
 export class NotificationService {
   private pollingJob: CronJob | null = null;
@@ -44,6 +35,7 @@ export class NotificationService {
    * 启动轮询
    */
   start(): void {
+    if (hertzBeatMonitoringCutoverEnabled()) return;
     if (this.running) {
       console.log('⚠️ 通知推送服务已在运行中');
       return;
@@ -89,6 +81,7 @@ export class NotificationService {
    * 轮询循环
    */
   async pollLoop(): Promise<void> {
+    if (hertzBeatMonitoringCutoverEnabled()) return;
     try {
       const pendingAlerts = await notificationDatabaseService.getPendingAlerts();
       if (pendingAlerts.length === 0) {

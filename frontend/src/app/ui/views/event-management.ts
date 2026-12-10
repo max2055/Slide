@@ -1575,6 +1575,9 @@ export class EventManagementPage extends LitElement {
     const event = this.selectedEvent;
     const origin = workspaceReturnTo(this.returnTo);
     const workspace = origin && new URL(origin,location.origin).pathname === '/workbench' ? origin : null;
+    const from = origin && new URL(origin, location.origin);
+    const listHref = from && from.pathname === '/events' && !from.searchParams.has('eventId') && !from.searchParams.has('hertzbeat')
+      ? origin! : '/events?view=aggregate';
     const returnLabel = workspace && new URL(workspace,location.origin).searchParams.has('investigation') ? '返回调查' : '返回工作台';
     const historical = !!event && !['open', 'investigating', 'handled', 'resolved', 'closed'].includes(event.status);
     const template = !historical && event?.source_type === 'template-trigger';
@@ -1582,7 +1585,7 @@ export class EventManagementPage extends LitElement {
       <nav class="record-nav" aria-label="返回">
         ${!this.eventId || this.canReturnToList
           ? html`<button class="btn" @click=${() => this.returnToList()}>返回事件列表</button>`
-          : html`<a class="btn" href="/events?view=aggregate">返回事件列表</a>`}
+          : html`<a class="btn" href=${listHref}>返回事件列表</a>`}
         ${workspace ? html`<a class="btn" href=${workspace} @click=${(e: MouseEvent) => returnToWorkbench(e, workspace)}>${returnLabel}</a>` : nothing}
       </nav>
       ${this.detailLoading && !event ? html`<p role="status">正在读取事件 #${this.eventId}…</p>` : nothing}

@@ -4,7 +4,8 @@ import { describe, expect, it } from 'vitest';
 
 const source = readFileSync(resolve(import.meta.dirname, '../../server.ts'), 'utf8')
   + readFileSync(resolve(import.meta.dirname, '../cron/cron-routes.ts'), 'utf8')
-  + readFileSync(resolve(import.meta.dirname, '../query-analysis-routes.ts'), 'utf8');
+  + readFileSync(resolve(import.meta.dirname, '../query-analysis-routes.ts'), 'utf8')
+  + readFileSync(resolve(import.meta.dirname, '../instance-query-routes.ts'), 'utf8');
 const eventReads = readFileSync(resolve(import.meta.dirname, '../alert-event-access.ts'), 'utf8');
 
 function routeBlocks(prefix: string): Array<{ method: string; path: string; block: string }> {
@@ -108,6 +109,20 @@ describe('server instance authorization coverage', () => {
     for (const route of routeBlocks('/api/alerts/events/:id')) {
       expect(route.block, `${route.method} ${route.path}`).toContain('requireAlertEventAccess(');
     }
+  });
+
+  it('requires log permission and rechecks instance scope before returning source availability', () => {
+    const [route] = routeBlocks('/api/logs/availability');
+    const probe = route.block.indexOf('databaseLogService.getAvailability(instanceId)');
+    const initial = route.block.indexOf("hasInstanceAccess((request as any).user, instanceId, 'read-only')");
+    const final = route.block.indexOf("hasInstanceAccess(actor, instanceId, 'read-only')");
+    expect(route.block).toContain("requirePermission('log:view')");
+    expect(route.block).toContain('Number.isSafeInteger(instanceId)');
+    expect(initial).toBeGreaterThan(-1);
+    expect(probe).toBeGreaterThan(initial);
+    expect(final).toBeGreaterThan(probe);
+    expect(route.block).toContain("hasPermission(new Set(actor.permissions), 'log:view')");
+    expect(route.block).toContain("'private, no-store'");
   });
 
   it('bounds manual log analysis identifiers', () => {

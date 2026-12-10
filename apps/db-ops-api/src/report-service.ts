@@ -1,3 +1,4 @@
+import { databaseSnapshotError, databaseSnapshotErrors, projectDatabaseRanking, readDatabaseSnapshot } from './monitoring/hertzbeat/database-snapshots.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
 import { assertWorkflowActive } from './workflows/execution-context.js';
 /**
@@ -5,9 +6,12 @@ import { assertWorkflowActive } from './workflows/execution-context.js';
  */
 import { reportDatabaseService, Report, ReportType, ReportFormat } from './report-database-service';
 import { metricsDatabaseService, type SlowQueryReportRecord } from './metrics-database-service';
-import { databaseService } from './database-service';
 import { instanceDatabaseService } from './instance-database-service';
-import type { ActorContext } from './auth/actor-context.js';
+import { ActorAuthenticationError, actorContextService, type ActorContext } from './auth/actor-context.js';
+import { PolicyError } from './metrics/policy/model.js';
+import { hasHertzBeatResourceGrant } from './monitoring/hertzbeat/resource-access.js';
+import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
+import { readReportMonitoring, reportMonitoringLabels, reportTaskLabels, type ReportMonitoring } from './monitoring/hertzbeat/report-monitoring.js';
 import { internalMetricConsumerService as metricConsumerService, authenticatedMetricConsumerService, operationalSource } from './metrics/consumers/runtime.js';
 import ejs from 'ejs';
 import path from 'path';
@@ -57,6 +61,36 @@ function metricReportActor(instanceId: number): ActorContext {
 
 function semanticValue(value: unknown): string {
   return value === null ? 'null' : JSON.stringify(value);
+}
+
+function generateMonitoringHTML(title: string, instanceName: string, generatedAt: string, monitoring: ReportMonitoring): string {
+  const escape = ejs.escapeXML;
+  const rows = monitoring.samples.map(sample => `<tr>
+    <td>${escape(sample.label)}</td><td>${escape(sample.dimension ?? '—')}</td>
+    <td>${escape(sample.value ?? '—')}${sample.value !== null && sample.unit ? ` ${escape(sample.unit)}` : ''}</td>
+    <td>${escape(sample.observedAt ?? '—')}</td><td>${escape(reportMonitoringLabels[sample.status])}</td>
+  </tr>`).join('');
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
+    <title>${escape(title)} - ${escape(instanceName)}</title>
+    <style>body{font:14px system-ui,sans-serif;margin:24px}table{width:100%;border-collapse:collapse}th,td{padding:10px;text-align:left;border-bottom:1px solid #ddd}th{background:#f5f5f5}</style>
+    </head><body><h1>${escape(title)}</h1><p>${escape(instanceName)} · ${escape(generatedAt)}</p>
+    <p>${escape(reportMonitoringLabels[monitoring.status])}${monitoring.task ? ` · ${escape(reportTaskLabels[monitoring.task])}` : ''}</p>
+    ${monitoring.truncated ? '<p>指标行数超过单组展示上限，报告仅包含部分维度。</p>' : ''}
+    ${rows ? `<table><thead><tr><th>指标</th><th>维度</th><th>值</th><th>采集时间</th><th>样本状态</th></tr></thead><tbody>${rows}</tbody></table>` : ''}
+    </body></html>`;
+}
+
+type DisplaySlowQuery = Pick<SlowQueryReportRecord, 'sql_text' | 'avg_time_ms'> & {
+  execution_count: number | string | null;
+  rows_examined: number | null; max_time_ms?: number | null; min_time_ms?: number | null; total_time_ms?: number | null;
+};
+
+async function assertReportInstanceAccess(instanceId: number, actor?: ActorContext) {
+  await instanceAccessLifecycle.assertAvailable(instanceId);
+  if (!actor) return;
+  const live = await actorContextService.revalidateActor(actor, actor.requestId);
+  const ref = { resourceKind: 'instance' as const, resourceId: instanceId };
+  if (!hasHertzBeatResourceGrant(actor, ref) || !hasHertzBeatResourceGrant(live, ref)) throw new PolicyError('POLICY_FORBIDDEN', 403);
 }
 
 function generateSemanticMetricHTML(
@@ -253,8 +287,10 @@ function generatePerformanceFallbackHTML(
  */
 function generateSlowQueryFallbackHTML(
   instanceName: string,
-  slowQueries: SlowQueryReportRecord[],
-  generatedAt: string
+  slowQueries: DisplaySlowQuery[],
+  generatedAt: string,
+  dataNotice?: string,
+  dataSource?: string,
 ): string {
   return `
 <!DOCTYPE html>
@@ -275,7 +311,8 @@ function generateSlowQueryFallbackHTML(
   <h1>\u{1F40C} 慢查询分析报告</h1>
   <p><strong>实例:</strong> ${ejs.escapeXML(instanceName)}</p>
   <p><strong>生成时间:</strong> ${ejs.escapeXML(generatedAt)}</p>
-  <p><strong>慢查询数量:</strong> ${slowQueries.length}</p>
+  ${dataSource ? `<p>取数方式 · ${ejs.escapeXML(dataSource)}</p>` : ''}
+  <p>${dataNotice ? ejs.escapeXML(dataNotice) : `<strong>慢查询数量:</strong> ${slowQueries.length}`}</p>
 
   <h2>慢查询列表</h2>
   <table>
@@ -285,8 +322,8 @@ function generateSlowQueryFallbackHTML(
         <td>${i + 1}</td>
         <td><code>${ejs.escapeXML(q.sql_text?.substring(0, 80) || '')}${q.sql_text?.length > 80 ? '...' : ''}</code></td>
         <td>${ejs.escapeXML(q.avg_time_ms?.toFixed(2) ?? '未知')}</td>
-        <td>${ejs.escapeXML(q.execution_count || 0)}</td>
-        <td>${ejs.escapeXML(q.rows_examined || 0)}</td>
+        <td>${ejs.escapeXML(q.execution_count ?? '未知')}</td>
+        <td>${ejs.escapeXML(q.rows_examined ?? '未知')}</td>
       </tr>
     `).join('')}
   </table>
@@ -368,11 +405,13 @@ class ReportService {
     await instanceAccessLifecycle.assertAvailable(instanceId);
     const format = options.format || 'html';
     const topN = options.topN || 20;
+    const useHertzBeat = hertzBeatMonitoringCutoverEnabled();
     let report: Report | null = null;
 
     try {
       assertWorkflowActive();
       const instance = await instanceDatabaseService.getInstanceById(instanceId);
+      if (useHertzBeat) await assertReportInstanceAccess(instanceId, options.actor);
       const instanceName = instance?.name || `Instance-${instanceId}`;
       const reportName = `${instanceName} - 慢查询分析报告`;
 
@@ -387,7 +426,27 @@ class ReportService {
 
       // 收集慢查询数据
       assertWorkflowActive();
-      const slowQueries = await metricsDatabaseService.getSlowQueries(instanceId, topN, { preserveUnknownDurations: true, strict: true });
+      let dataNotice: string | undefined;
+      let issue: keyof typeof databaseSnapshotErrors | undefined;
+      let sampleTime: string | undefined;
+      let slowQueries: DisplaySlowQuery[];
+      if (useHertzBeat) {
+        try {
+          const snapshot = await readDatabaseSnapshot(instanceId, 'topsql', options.actor);
+          slowQueries = projectDatabaseRanking(snapshot.rows).slice(0, topN).map(row => ({ ...row, rows_examined: null }));
+          sampleTime = new Date(snapshot.observedAt).toISOString();
+          dataNotice = `采样时间 ${sampleTime}。按语句指纹归并的累计耗时。`;
+        } catch (error) {
+          if (error instanceof ActorAuthenticationError) throw error;
+          if (error instanceof Error && error.message === 'RESOURCE_FORBIDDEN')
+            throw new PolicyError('POLICY_FORBIDDEN', 403);
+          slowQueries = [];
+          issue = databaseSnapshotError(error);
+          dataNotice = databaseSnapshotErrors[issue];
+        }
+      } else {
+        slowQueries = await metricsDatabaseService.getSlowQueries(instanceId, topN, { preserveUnknownDurations: true, strict: true });
+      }
 
       // 生成 HTML 内容
       const generatedAt = new Date().toISOString();
@@ -399,6 +458,8 @@ class ReportService {
         accentColor: '#409eff',
         icon: '\u{1F40C}',
         slowQueries,
+        dataNotice,
+        ...(useHertzBeat ? { dataSource: '监控采样' } : {}),
       });
 
       // 准备结构化数据
@@ -406,12 +467,14 @@ class ReportService {
         instance_id: instanceId,
         instance_name: instanceName,
         generated_at: new Date().toISOString(),
-        slow_queries_count: slowQueries.length,
+        slow_queries_count: issue === undefined ? slowQueries.length : null,
         top_slow_queries: slowQueries,
         recommendations: this.generateSlowQueryRecommendations(slowQueries),
+        ...(useHertzBeat ? { source_contract: 'hertzbeat_snapshot', query_source: '监控采样 · 语句统计', observed_at: sampleTime ?? null, read_issue: issue ?? null } : {}),
       };
 
       assertWorkflowActive();
+      if (useHertzBeat) await assertReportInstanceAccess(instanceId, options.actor);
       await reportDatabaseService.updateReportStatus(
         report.id,
         'completed',
@@ -456,7 +519,7 @@ class ReportService {
     options: ReportOptions = {}
   ): Promise<Report> {
     await instanceAccessLifecycle.assertAvailable(instanceId);
-    if (type === 'health' || type === 'performance' || type === 'capacity') {
+    if (!hertzBeatMonitoringCutoverEnabled() && (type === 'health' || type === 'performance' || type === 'capacity')) {
       const source = await operationalSource({ type: 'instance', id: instanceId });
       if (source === 'pending') throw new Error('METRIC_SOURCE_PENDING');
       if (source === 'semantic') return this.generateSemanticMetricReport(type, instanceId, options);
@@ -483,11 +546,13 @@ class ReportService {
   ): Promise<Report> {
     const format = options.format || 'html';
     const title = metricReportLabels[type];
+    const useHertzBeat = hertzBeatMonitoringCutoverEnabled();
     let report: Report | null = null;
 
     try {
       assertWorkflowActive();
       const instance = await instanceDatabaseService.getInstanceById(instanceId);
+      if (useHertzBeat) await assertReportInstanceAccess(instanceId, options.actor);
       const instanceName = instance?.name || `Instance-${instanceId}`;
       report = await reportDatabaseService.createReport({
         name: `${instanceName} - ${title}`,
@@ -498,6 +563,19 @@ class ReportService {
       });
 
       assertWorkflowActive();
+      if (useHertzBeat) {
+        const monitoring = await readReportMonitoring({ type: 'instance', id: instanceId }, type, options.actor);
+        const generatedAt = new Date().toISOString();
+        const content = generateMonitoringHTML(title, instanceName, generatedAt, monitoring);
+        await assertReportInstanceAccess(instanceId, options.actor);
+        assertWorkflowActive();
+        await reportDatabaseService.updateReportStatus(report.id, 'completed', content, {
+          instance_id: instanceId, instance_name: instanceName, generated_at: generatedAt,
+          source_contract: monitoring.source, monitoring,
+        });
+        assertWorkflowActive();
+        return (await reportDatabaseService.getReportById(report.id))!;
+      }
       const semantic = await (options.actor ? authenticatedMetricConsumerService : metricConsumerService).query(options.actor ?? metricReportActor(instanceId), {
         resource: { type: 'instance', id: instanceId },
         view: 'all',
@@ -578,8 +656,8 @@ class ReportService {
    * 慢查询报告回退 HTML
    */
   private fallbackSlowQueryHTML(context: Record<string, any>): string {
-    const { instanceName, slowQueries, generatedAt } = context;
-    return generateSlowQueryFallbackHTML(instanceName, slowQueries, generatedAt);
+    const { instanceName, slowQueries, generatedAt, dataNotice, dataSource } = context;
+    return generateSlowQueryFallbackHTML(instanceName, slowQueries, generatedAt, dataNotice, dataSource);
   }
 
   /**
@@ -621,9 +699,9 @@ class ReportService {
   /**
    * 生成慢查询优化建议
    */
-  private generateSlowQueryRecommendations(slowQueries: SlowQueryReportRecord[]): string[] {
+  private generateSlowQueryRecommendations(slowQueries: DisplaySlowQuery[]): string[] {
     return slowQueries.slice(0, 3).map((q) => {
-      if (q.rows_examined > 10000) {
+      if (q.rows_examined !== null && q.rows_examined > 10000) {
         return `SQL 扫描行数过多 (${q.rows_examined})，建议添加索引优化`;
       }
       if (q.avg_time_ms == null) return '平均执行时间未知，建议核对采样后再分析执行计划';

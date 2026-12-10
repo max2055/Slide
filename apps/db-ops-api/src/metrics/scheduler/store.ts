@@ -161,7 +161,7 @@ function isSavedDisabledTemplate({ binding, pending: { plan } }: DecodedTemplate
 /** Short transactions share the policy publication lock. Never hold a transaction during remote IO. */
 export class MysqlScheduleStore {
   constructor(readonly pool: Pool, private readonly registry: PackageRegistry,
-    private readonly rolloutTicket?: Ticket | 'production') {}
+    private readonly rolloutTicket?: Ticket | 'production', private readonly templateAlertsEnabled = true) {}
   /**
    * A mixed scan is isolated per row: template/corrupt rows are reported with a
    * stable code and never enter the legacy compile/enqueue/formalization path,
@@ -757,7 +757,7 @@ export class MysqlScheduleStore {
       }
       live = decodeBindingPayload(appliedPayload) as DecodedTemplateBindingPayload;
     }
-    if (live.application.status === 'applied' && live.application.applied_revision === revision) {
+    if (this.templateAlertsEnabled && live.application.status === 'applied' && live.application.applied_revision === revision) {
       await evaluateTemplateSamples(c,live,observations,now,false,complete && proof ? proof : undefined);
     }
     return { samples, attempts };

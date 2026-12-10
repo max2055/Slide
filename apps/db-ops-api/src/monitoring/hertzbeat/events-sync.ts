@@ -1,0 +1,283 @@
+import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
+import { platformManagedBindings } from './managed-bindings.js';
+import type { HertzBeatBinding } from './bindings.js';
+import { createHertzBeatMetricReader } from './metrics.js';
+import type { HertzBeatReader } from './transport.js';
+import {
+  alertAssociationBlocked, alertDimensionKey, assertAlertRule, digest, eventPageSize, eventPollIntervalMs, matchAlertRule, maxEventPage, parseEventPage, readAlertRuleBindings,
+  type AlertRuleBinding, type EventKind, type EventPage, type SourceAlert, type SourceGroup,
+} from './events-source.js';
+
+export interface HertzBeatEventOptions {
+  sourceId: string;
+  sourceUiOrigin?: string;
+  reader: HertzBeatReader;
+  bindings: readonly HertzBeatBinding[];
+  pool: () => Pool | null;
+  rules?: readonly AlertRuleBinding[];
+  signal?: AbortSignal;
+  now?: () => number;
+}
+export interface HertzBeatEventSyncStatus {
+  upstreamStatus: 'fresh' | 'stale' | 'unavailable';
+  lastSuccessAt: number | null;
+}
+interface Checkpoint extends RowDataPacket {
+  lane: EventKind;
+  generation: number;
+  next_page: number;
+  last_success_ms: number | null;
+  last_failure_ms: number | null;
+  last_complete_ms: number | null;
+  head_hash: Buffer | null;
+  prior_page_hash: Buffer | null;
+  source_total: number | null;
+}
+type Page = EventPage<SourceAlert | SourceGroup>;
+type Cursor = Pick<Checkpoint, 'generation' | 'next_page' | 'head_hash' | 'prior_page_hash' | 'source_total'>;
+const samePage = (left: Page, right: Page) => left.count === right.count && left.idsHash.equals(right.idsHash);
+const lanes = ['alert', 'group'] as const;
+const staleMs = eventPollIntervalMs * 4;
+const table = { alert: 'hertzbeat_alert_occurrences', group: 'hertzbeat_alert_groups' } as const;
+export const configuredRules = async (options: HertzBeatEventOptions, executor?: Parameters<typeof platformManagedBindings>[1]) =>
+  options.rules ?? readAlertRuleBindings(options.sourceId, await platformManagedBindings(options.bindings, executor));
+
+export async function readHertzBeatEventStatus(pool: Pool, sourceId: string, now?: number): Promise<HertzBeatEventSyncStatus> {
+  const { upstreamStatus, lastSuccessAt } = await readHertzBeatSyncObservation(pool, sourceId, now);
+  return { upstreamStatus, lastSuccessAt };
+}
+
+export async function readHertzBeatSyncObservation(pool: Pool, sourceId: string, now?: number) {
+  const [rows] = await pool.execute<Checkpoint[]>('SELECT * FROM hertzbeat_alert_sync WHERE source_id = ?', [sourceId]);
+  const observedAt = now ?? Date.now();
+  const lastSuccessAt = rows.length === lanes.length && rows.every(row => row.last_success_ms !== null)
+    ? Math.min(...rows.map(row => Number(row.last_success_ms))) : null;
+  let upstreamStatus: HertzBeatEventSyncStatus['upstreamStatus'] = 'fresh';
+  if (rows.length !== lanes.length || rows.some(row => row.last_failure_ms !== null
+    && (row.last_success_ms === null || Number(row.last_failure_ms) >= Number(row.last_success_ms)))) upstreamStatus = 'unavailable';
+  else if (lastSuccessAt === null || observedAt - lastSuccessAt > staleMs
+    || rows.some(row => row.last_complete_ms === null || observedAt - Number(row.last_complete_ms) > 30 * 60_000)) upstreamStatus = 'stale';
+  const lastCheckedAt = Math.max(0, ...rows.flatMap(row => [Number(row.last_failure_ms), Number(row.last_success_ms)]));
+  return { upstreamStatus, lastSuccessAt, lastCheckedAt: lastCheckedAt || null, observedAt };
+}
+
+async function upsertAlert(connection: PoolConnection, sourceId: string, generation: number,
+  time: number, alert: SourceAlert, rule: AlertRuleBinding | undefined) {
+  await connection.execute(`UPDATE hertzbeat_alert_occurrences SET verification_pending = TRUE
+    WHERE source_id = ? AND upstream_id = ? AND started_ms < ? AND ended_ms IS NULL AND verification_pending = FALSE`,
+  [sourceId, alert.upstreamId, alert.startedAt]);
+  await connection.execute(`INSERT INTO hertzbeat_alert_occurrences
+    (source_id, upstream_id, started_ms, fingerprint_hash, active_ms, ended_ms, source_status, severity,
+      rule_id, binding_key, dimension_key, checked_ms, seen_generation)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS incoming
+    ON DUPLICATE KEY UPDATE
+      verification_pending = CASE
+        WHEN hertzbeat_alert_occurrences.fingerprint_hash <> incoming.fingerprint_hash
+          OR NOT (hertzbeat_alert_occurrences.rule_id <=> incoming.rule_id)
+          OR (hertzbeat_alert_occurrences.binding_key IS NOT NULL
+            AND (NOT (hertzbeat_alert_occurrences.binding_key <=> incoming.binding_key)
+              OR NOT (hertzbeat_alert_occurrences.dimension_key <=> incoming.dimension_key)))
+        THEN ${alertAssociationBlocked} ELSE FALSE END,
+      active_ms = IF(hertzbeat_alert_occurrences.verification_pending = FALSE,
+        COALESCE(GREATEST(hertzbeat_alert_occurrences.active_ms, incoming.active_ms),
+          hertzbeat_alert_occurrences.active_ms, incoming.active_ms), hertzbeat_alert_occurrences.active_ms),
+      source_status = IF(hertzbeat_alert_occurrences.verification_pending = FALSE AND hertzbeat_alert_occurrences.ended_ms IS NULL,
+        incoming.source_status, hertzbeat_alert_occurrences.source_status),
+      ended_ms = IF(hertzbeat_alert_occurrences.verification_pending = FALSE, COALESCE(hertzbeat_alert_occurrences.ended_ms, incoming.ended_ms),
+        hertzbeat_alert_occurrences.ended_ms),
+      dimension_key = IF(hertzbeat_alert_occurrences.verification_pending = FALSE AND hertzbeat_alert_occurrences.binding_key IS NULL,
+        incoming.dimension_key, hertzbeat_alert_occurrences.dimension_key),
+      binding_key = IF(hertzbeat_alert_occurrences.verification_pending = FALSE, COALESCE(hertzbeat_alert_occurrences.binding_key, incoming.binding_key),
+        hertzbeat_alert_occurrences.binding_key),
+      checked_ms = GREATEST(hertzbeat_alert_occurrences.checked_ms, incoming.checked_ms),
+      seen_generation = GREATEST(hertzbeat_alert_occurrences.seen_generation, incoming.seen_generation)`,
+  [sourceId, alert.upstreamId, alert.startedAt, digest(alert.fingerprint), alert.activeAt, alert.endedAt,
+    alert.sourceStatus, alert.severity, alert.ruleId, rule?.key ?? null, alertDimensionKey(alert, rule), time, generation]);
+}
+
+async function upsertGroup(connection: PoolConnection, sourceId: string, generation: number, time: number, group: SourceGroup) {
+  await connection.execute(`INSERT INTO hertzbeat_alert_groups
+    (source_id, upstream_id, checked_ms, seen_generation) VALUES (?, ?, ?, ?) AS incoming
+    ON DUPLICATE KEY UPDATE checked_ms = incoming.checked_ms, seen_generation = incoming.seen_generation, verification_pending = FALSE`,
+  [sourceId, group.upstreamId, time, generation]);
+  const [[row]] = await connection.execute<RowDataPacket[]>('SELECT id FROM hertzbeat_alert_groups WHERE source_id = ? AND upstream_id = ?', [sourceId, group.upstreamId]);
+  await connection.execute('DELETE FROM hertzbeat_alert_group_members WHERE group_id = ?', [row.id]);
+  if (!group.members.length) return;
+  await connection.execute(`INSERT INTO hertzbeat_alert_group_members
+    (group_id, upstream_id, started_ms, fingerprint_hash) VALUES ${group.members.map(() => '(?, ?, ?, ?)').join(',')}`,
+  group.members.flatMap(member => [row.id, member.upstreamId, member.startedAt, digest(member.fingerprint)]));
+}
+
+function requirePool(options: HertzBeatEventOptions): Pool {
+  const pool = options.pool();
+  if (!pool) throw new Error('HERTZBEAT_EVENT_STORE_UNAVAILABLE');
+  return pool;
+}
+
+export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
+  const { sourceId, reader, signal } = options;
+  const now = options.now ?? Date.now;
+  const metricReader = createHertzBeatMetricReader(reader);
+  let running: Promise<HertzBeatEventSyncStatus> | undefined;
+
+  async function poll(): Promise<HertzBeatEventSyncStatus> {
+    signal?.throwIfAborted();
+    const pool = requirePool(options);
+    const rules = await configuredRules(options);
+    const monitors = new Map<number, Promise<boolean>>();
+    const nativeRules = new Map<string, Promise<boolean>>();
+    async function verifiedRule(alert: SourceAlert) {
+      signal?.throwIfAborted();
+      const rule = matchAlertRule(alert, rules);
+      if (!rule) return;
+      const binding = rule.binding;
+      let verified = monitors.get(binding.monitorId);
+      if (!verified) {
+        // The restricted platform rule check also verifies the exact probe task and endpoint.
+        verified = binding.resourceKind === 'platform' ? Promise.resolve(true) : Promise.all([
+          metricReader.assertBoundMonitor(binding), metricReader.assertExclusiveHistoryKey(binding),
+        ]).then(() => true, () => false);
+        monitors.set(binding.monitorId, verified);
+      }
+      const ruleKey = rule.key.toString('hex');
+      let verifiedRule = nativeRules.get(ruleKey);
+      if (!verifiedRule) {
+        verifiedRule = assertAlertRule(reader, rule).then(() => true, () => false);
+        nativeRules.set(ruleKey, verifiedRule);
+      }
+      const [monitorOk, ruleOk] = await Promise.all([verified, verifiedRule]);
+      if (monitorOk && ruleOk) return rule;
+    }
+    async function read(lane: EventKind, page: number, recent = false): Promise<Page> {
+      signal?.throwIfAborted();
+      const query = { page, pageSize: eventPageSize, ...(recent ? { sort: 'recent' as const } : {}) };
+      return lane === 'alert'
+        ? parseEventPage('alert', await reader.read('alerts', query), page, now(), recent)
+        : parseEventPage('group', await reader.read('groups', query), page, now(), recent);
+    }
+
+    async function persist(lane: EventKind, current: Cursor, next: Cursor, page: Page,
+      completion: 'complete' | 'restart' | 'keep' = 'keep'): Promise<Cursor | null> {
+      signal?.throwIfAborted();
+      const receipts = await Promise.all(page.items.map(async item =>
+        ({ item, rule: 'sourceStatus' in item ? await verifiedRule(item) : undefined })));
+      signal?.throwIfAborted();
+      const connection = await pool.getConnection();
+      try {
+        signal?.throwIfAborted();
+        await connection.beginTransaction();
+        const [[locked]] = await connection.execute<Checkpoint[]>('SELECT * FROM hertzbeat_alert_sync WHERE source_id = ? AND lane = ? FOR UPDATE', [sourceId, lane]);
+        if (Number(locked.generation) !== current.generation || Number(locked.next_page) !== current.next_page) {
+          await connection.rollback();
+          return null;
+        }
+        const checkedAt = now();
+        const observedGeneration = completion === 'restart' ? next.generation : current.generation;
+        for (const { item, rule } of receipts) {
+          signal?.throwIfAborted();
+          if ('sourceStatus' in item) await upsertAlert(connection, sourceId, observedGeneration, checkedAt, item, rule);
+          else await upsertGroup(connection, sourceId, observedGeneration, checkedAt, item);
+        }
+        if (completion === 'complete') {
+          signal?.throwIfAborted();
+          const unfinished = lane === 'alert' ? ' AND ended_ms IS NULL' : '';
+          await connection.execute(`UPDATE ${table[lane]} SET verification_pending = TRUE
+            WHERE source_id = ? AND seen_generation < ? AND verification_pending = FALSE${unfinished}`, [sourceId, current.generation]);
+        }
+        signal?.throwIfAborted();
+        await connection.execute(`UPDATE hertzbeat_alert_sync
+          SET generation = ?, next_page = ?, head_hash = ?, prior_page_hash = ?, source_total = ?, last_success_ms = ?,
+            last_complete_ms = CASE ? WHEN 'complete' THEN ? WHEN 'restart' THEN NULL ELSE last_complete_ms END,
+            last_failure_ms = NULL WHERE source_id = ? AND lane = ?`,
+        [next.generation, next.next_page, next.head_hash, next.prior_page_hash, next.source_total, checkedAt,
+          completion, checkedAt, sourceId, lane]);
+        signal?.throwIfAborted();
+        await connection.commit();
+        return next;
+      } catch (error) {
+        await connection.rollback().catch(() => undefined);
+        throw error;
+      } finally {
+        connection.release();
+      }
+    }
+
+    const reset = (cursor: Cursor): Cursor =>
+      ({ generation: cursor.generation + 1, next_page: 0, head_hash: null, prior_page_hash: null, source_total: null });
+    const anchor = (cursor: Cursor, head: Page): Cursor =>
+      ({ ...cursor, next_page: 1, head_hash: head.idsHash, prior_page_hash: head.idsHash, source_total: head.count });
+
+    async function sweep(lane: EventKind, checkpoint: Checkpoint) {
+      let cursor: Cursor = { ...checkpoint, generation: Number(checkpoint.generation), next_page: Number(checkpoint.next_page) };
+      const head = await read(lane, 0);
+      if (cursor.next_page > 0 && (!cursor.head_hash?.equals(head.idsHash) || Number(cursor.source_total) !== head.count)) {
+        // IDENTITY rows advance at the head. A same-count insertion/deletion
+        // still changes the head, and deletion anywhere changes totalElements.
+        await persist(lane, cursor, anchor(reset(cursor), head), head, 'restart');
+        return;
+      }
+      if (cursor.next_page > 0 && !head.last) {
+        // The hot page provides ordinary observations, never coverage proof.
+        let recent: Page | undefined;
+        try { recent = await read(lane, 0, true); } catch { signal?.throwIfAborted(); }
+        if (recent && !await persist(lane, cursor, cursor, recent)) return;
+      }
+      if (head.last) {
+        const confirmed = await read(lane, 0);
+        if (!samePage(head, confirmed)) {
+          await persist(lane, cursor, anchor(reset(cursor), confirmed), confirmed, 'restart');
+          return;
+        }
+        await persist(lane, cursor, reset(cursor), confirmed, 'complete');
+        return;
+      }
+
+      const storedHead = await persist(lane, cursor, cursor.next_page ? cursor : anchor(cursor, head), head);
+      if (!storedHead) return;
+      cursor = storedHead;
+      const page = cursor.next_page;
+      if (page > maxEventPage) throw new Error('HERTZBEAT_EVENT_SCAN_LIMIT');
+      const previous = page === 1 ? head : await read(lane, page - 1);
+      if (previous.count !== head.count || !cursor.prior_page_hash?.equals(previous.idsHash)) {
+        await persist(lane, cursor, reset(cursor), head, 'restart');
+        return;
+      }
+      const next = await read(lane, page);
+      if (next.count !== head.count || previous.lastId === null || next.firstId === null || next.firstId >= previous.lastId) {
+        await persist(lane, cursor, reset(cursor), head, 'restart');
+        return;
+      }
+      if (!next.last) {
+        await persist(lane, cursor, { ...cursor, next_page: page + 1, prior_page_hash: next.idsHash }, next);
+        return;
+      }
+      const confirmed = await read(lane, 0);
+      if (!samePage(head, confirmed)) {
+        await persist(lane, cursor, anchor(reset(cursor), confirmed), confirmed, 'restart');
+        return;
+      }
+      await persist(lane, cursor, reset(cursor), next, 'complete');
+    }
+
+    for (const lane of lanes) {
+      signal?.throwIfAborted();
+      try {
+        await pool.execute('INSERT IGNORE INTO hertzbeat_alert_sync (source_id, lane) VALUES (?, ?)', [sourceId, lane]);
+        const [[checkpoint]] = await pool.execute<Checkpoint[]>('SELECT * FROM hertzbeat_alert_sync WHERE source_id = ? AND lane = ?', [sourceId, lane]);
+        await sweep(lane, checkpoint);
+      } catch {
+        signal?.throwIfAborted();
+        // Checkpoints and the last successful observation survive read failures.
+        await pool.execute('UPDATE hertzbeat_alert_sync SET last_failure_ms = ? WHERE source_id = ? AND lane = ?', [now(), sourceId, lane]);
+      }
+    }
+    signal?.throwIfAborted();
+    return readHertzBeatEventStatus(pool, sourceId, now());
+  }
+  return {
+    run(): Promise<HertzBeatEventSyncStatus> {
+      running ??= poll().finally(() => { running = undefined; });
+      return running;
+    },
+  };
+}

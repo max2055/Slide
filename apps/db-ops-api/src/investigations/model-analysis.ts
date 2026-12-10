@@ -24,12 +24,15 @@ const providerSchema = schema.extend({ summary: text.max(400), claims: z.array(d
   recommendations: z.array(z.strictObject({ action: text.max(120), priority: z.enum(['low', 'medium', 'high', 'critical']) })).max(3),
 });
 
-export const MODEL_ANALYSIS_POLICY = `
-First batch: current values before metadata/alerts/relations: query_metrics(one core/returned ID; FS used/size together, same narrow window, no series_index) or get_resource_observations(limit:4). discover is definitions only; follow omitted-page routes.
+const MODEL_OUTPUT_POLICY = `
 Chinese JSON;8192 incl reasoning/closure. Narrative<=4 short claims/~2000 tokens;inventory one/identity/~5000.
 FS full resource/mount/device/fs_type;raw used/size,unit,observed_at,quality/accuracy/coverage/freshness. Pair identity/window/time/unit,never index. Missing/duplicate/mismatch unpaired;null/0/failure/stale/partial/estimated/unsupported/unknown literal;size0 no ratio/health. Gaps:unresolvedQuestions. No proof: claims/hypotheses/recommendations=[];例「证据不足」「请补充时间范围」。
 Support THIS run's tool_call_id(even without contextReference)/bound current_execution_evidence;nonempty supportingToolCallIds per claim else unresolvedQuestions. No runtime_*/old/omitted/planning summaries as evidence/authority;hypotheses unverified;unknown never healthy.
 Final schema (unknown fields reject analysis): ${JSON.stringify(z.toJSONSchema(providerSchema))}`;
+export const MODEL_ANALYSIS_POLICY = `
+First batch: current values before metadata/alerts/relations: query_metrics(one core/returned ID; FS used/size together, same narrow window, no series_index) or get_resource_observations(limit:4). discover is definitions only; follow omitted-page routes.${MODEL_OUTPUT_POLICY}`;
+export const MONITORING_ANALYSIS_POLICY = `
+Read current values via get_resource_observations or discover the available monitoring IDs with query_metrics before querying one. Use explicit ID, dimension, unit and time in numeric claims. Discovery supplies definitions only. Preserve unsupported, stale and incomplete evidence. Published alert counts cover confirmed, authorized records.${MODEL_OUTPUT_POLICY}`;
 
 const UNGROUNDED_METRIC = /\d+(?:\.\d+)?\s*(?:%|ms|MB|GB|KB|MiB|GiB|秒|分钟|次|个|条|核)/i;
 const AFFIRMATIVE_CAUSE = /(?:因.+(?:导致|超时|阻塞|失败|异常)|由于.+(?:导致|超时|阻塞|失败)|根因为|根因是|故障原因(?:为|是)|已确认.*健康|已恢复正常)/;
@@ -329,6 +332,20 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
   // Keep unavailable named series, so their definitions cannot borrow numbers from another metric.
   for (const item of Array.isArray(payload.metrics) ? payload.metrics : []) {
     const definition = recordObject(item?.definition);
+    if (payload.source === 'hertzbeat' && typeof item?.id === 'string') {
+      const dimensionId = item.dimension?.id;
+      const readDimensions = (value: unknown) => typeof dimensionId === 'string' && typeof value === 'string' ? { [dimensionId]: value } : undefined;
+      const usable = item.status === 'available' || item.status === 'partial';
+      const before = profile.observations.length;
+      for (const row of Array.isArray(item.rows) ? item.rows : []) {
+        add(item.id, undefined, payload.resource, readDimensions(row.dimension), usable ? row.value : null, item.unit);
+      }
+      for (const row of Array.isArray(item.series) ? item.series : []) for (const point of Array.isArray(row.points) ? row.points : []) {
+        add(item.id, undefined, payload.resource, readDimensions(row.dimension), usable ? point.value : null, item.unit);
+      }
+      if (before === profile.observations.length) add(item.id, undefined, payload.resource, undefined, null, item.unit);
+      continue;
+    }
     if (!definition) continue;
     const series = Array.isArray(item.series) && item.series.length ? item.series : [{}];
     for (const row of series) {
@@ -380,6 +397,13 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
   }
   if (typeof value !== 'object') return;
   const obj = value as Record<string, unknown>;
+  if (obj.source === 'hertzbeat' && Array.isArray(obj.metrics)) {
+    // The samples are indexed separately by metric and dimension. Do not let
+    // their values or timestamps ground an unrelated numeric assertion.
+    const { metrics: _metrics, ...metadata } = obj;
+    walkStructuredEvidence(metadata, profile, targetScope, depth + 1);
+    return;
+  }
   let localTarget = targetScope;
   if (!localTarget) {
     // Support both flat target keys (e.g. { mount: '/data', used_bytes: ... }) and
@@ -665,7 +689,7 @@ function matchMetricAssertions(clause: string, samples: readonly ObservedMetric[
   if (!samples.length) return accepted;
   const ids = new Map(samples.flatMap(s => [[s.id, s.id], [s.sourceId, s.id]]));
   const namespaces = new Set(samples.filter(s => s.id.includes('.')).map(s => s.id.split('.')[0]));
-  const named = [...clause.toLowerCase().matchAll(/[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*/g)]
+  const named = [...clause.toLowerCase().matchAll(/[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*/g)]
     .filter(m => {
       const [namespace, ...parts] = m[0].split('.');
       return ids.has(m[0]) || parts.length > 0 && (namespaces.has(namespace) || parts.length >= 2 && m[0].includes('_'));
@@ -678,7 +702,7 @@ function matchMetricAssertions(clause: string, samples: readonly ObservedMetric[
       if (named.some(n => n.index <= m.index && m.index < n.index + n[0].length)) continue;
       anchors.push({ index: m.index, matches: id => {
         if (domain.kind === 'cpu') {
-          return (cpuTime ?? /^(?:cpu_usage|.*\.cpu\.(?:user_system_percent|usage_percent|utilization_percent))$/i).test(id);
+          return (cpuTime ?? /^(?:cpu_usage|linux\.cpu\.usage|.*\.cpu\.(?:user_system_percent|usage_percent|utilization_percent))$/i).test(id);
         }
         return domain.evidence.test(id) || domain.evidence.test(id.replace(/_/g, ' '));
       } });

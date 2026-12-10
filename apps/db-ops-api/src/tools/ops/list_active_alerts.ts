@@ -7,6 +7,7 @@ import type { AnyAgentTool } from '../types.js';
 import { toolCatalog } from '../catalog.js';
 import { alertDatabaseService } from '../../alert-database-service.js';
 import { getAccessibleInstanceIds, hasInstanceAccess } from '../../auth/require-instance-access.js';
+import { investigationMonitoringEnabled, monitoringToolFailure, readInvestigationAlerts } from '../../monitoring/hertzbeat/investigation-monitoring.js';
 
 
 export const listActiveAlertsTool: AnyAgentTool = {
@@ -17,7 +18,7 @@ export const listActiveAlertsTool: AnyAgentTool = {
     properties: {
       severity: {
         type: 'string',
-        description: '严重级别过滤：critical, error, warning, info（可选，不传则返回所有级别）',
+        description: '严重级别过滤：emergency, critical, error, warning, info（可选）',
       },
       since: {
         type: 'string',
@@ -42,9 +43,9 @@ export const listActiveAlertsTool: AnyAgentTool = {
         limit?: number;
       };
 
-      const severity = typedArgs.severity?.toLowerCase();
+      const severity = typeof typedArgs.severity === 'string' ? typedArgs.severity.toLowerCase() : typedArgs.severity;
       const since = typedArgs.since;
-      const validSeverities = new Set(['critical', 'error', 'warning', 'info']);
+      const validSeverities = new Set(['emergency', 'critical', 'error', 'warning', 'info']);
       if (severity !== undefined && !validSeverities.has(severity)) {
         return { success: false, status: 'error', error: 'severity 必须为 critical、error、warning 或 info', errorCode: 'INVALID_ARGUMENTS' };
       }
@@ -60,6 +61,16 @@ export const listActiveAlertsTool: AnyAgentTool = {
         return { success: false, status: 'error', error: 'limit 必须为 1-100 的整数', errorCode: 'INVALID_ARGUMENTS' };
       }
 
+      if (investigationMonitoringEnabled()) {
+        try {
+          const data = await readInvestigationAlerts(context.actor, {
+            activeOnly: true, severity: severity as 'emergency' | 'critical' | 'error' | 'warning' | 'info' | undefined,
+            since: sinceDate?.getTime(), limit,
+          });
+          return { success: true, data, status: data.truncated || data.partial ? 'warning' : 'success',
+            summary: `返回 ${data.alerts.length} 条已确认的活动告警` };
+        } catch (error) { return monitoringToolFailure(error); }
+      }
       // 在 LIMIT 前应用当前权限与任务边界的交集；只查询绑定数据库实例的活跃告警（排除 resolved/closed）。
       const result = await alertDatabaseService.getAlerts({
         allowed_instance_ids: getAccessibleInstanceIds(context.actor),

@@ -1,3 +1,4 @@
+import { PlatformSelfCheckSchema, PlatformStatusSchema } from '../platform/platform-status-contract.js';
 import {InvestigationWorkflowSchemas} from '../investigations/workflow-contracts.js';
 import { InvestigationFeedbackSchemas } from '../investigations/feedback-contracts.js';
 import { Type, type Static, type TSchema } from '@sinclair/typebox';
@@ -8,6 +9,8 @@ import { InvestigationGovernanceSchemas } from '../investigations/governance-con
 import { InvestigationObservationSchemas } from '../investigations/observation-contracts.js';
 import { InvestigationBridgeSchemas } from '../investigations/bridge-contracts.js';
 import { SystemHttpSchemas } from '../investigations/system-http-contracts.js';
+
+import { ResourceMonitoringOverview } from '../monitoring/hertzbeat/contract.js';
 
 export const InfrastructureReadinessSchema = Type.Object({ ready: Type.Boolean() }, { $id: 'InfrastructureReadiness', additionalProperties: false });
 
@@ -296,6 +299,7 @@ export const ResourceOverviewItemSchema = Type.Object({
   resource: ResourceRefSchema,
   label: Type.String(),
   status: Type.String(),
+  monitoring: Type.Optional(ResourceMonitoringOverview),
   attributes: Type.Optional(Type.Record(Type.String(), Type.Union([Type.String(), Type.Number(), Type.Boolean(), Type.Null()]))),
   observations: Type.Optional(Type.Array(ResourceObservationItemSchema, { maxItems: 32 })),
   alertIds: Type.Optional(Type.Array(Type.String())),
@@ -311,6 +315,7 @@ export const ResourceOverviewItemSchema = Type.Object({
 }, { $id: 'ResourceOverviewItem', additionalProperties: false });
 export const ResourceOverviewResponseSchema = Type.Object({
   schemaVersion: Type.Literal(1), collectedAt: Type.String(),
+  monitoringCutover: Type.Optional(Type.Literal(true)),
   dataQuality: Type.Union([Type.Literal('complete'), Type.Literal('partial'), Type.Literal('empty')]),
   unavailableTypes: Type.Optional(Type.Array(ResourceTypeSchema)),
   truncated: Type.Optional(Type.Boolean()),
@@ -327,6 +332,7 @@ export const ResourceOverviewResponseSchema = Type.Object({
 export const ResourceSingleOverviewResponseSchema = Type.Object({
   schemaVersion: Type.Literal(1),
   collectedAt: Type.String(),
+  monitoringCutover: Type.Optional(Type.Literal(true)),
   item: ResourceOverviewItemSchema,
 }, { $id: 'ResourceSingleOverviewResponse', additionalProperties: false });
 export const ResourceMetricAggregateSchema = Type.Object({
@@ -764,6 +770,8 @@ export const PublicApiSchemas = {
     timeout_seconds: Type.Optional(Type.Integer({ minimum: 1 })), retry_count: Type.Optional(Type.Integer({ minimum: 0 })),
   }, { $id: 'CronJobUpdateRequest', additionalProperties: false }),
   HealthResponse: HealthResponseSchema,
+  PlatformStatus: PlatformStatusSchema,
+  PlatformSelfCheck: PlatformSelfCheckSchema,
   InfrastructureReadiness: InfrastructureReadinessSchema,
   ErrorResponse: ErrorResponseSchema,
   LLMConnectionTestRequest: LLMConnectionTestRequestSchema,

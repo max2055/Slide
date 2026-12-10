@@ -1,7 +1,8 @@
 <%
 function escapeHtml(str) { return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 const bodyContent = `
-<p><strong>慢查询数量:</strong> ${slowQueries.length}</p>
+${typeof dataSource === 'string' ? `<p>取数方式 · ${escapeHtml(dataSource)}</p>` : ''}
+<p>${typeof dataNotice === 'string' ? escapeHtml(dataNotice) : `<strong>慢查询数量:</strong> ${slowQueries.length}`}</p>
 
 <h2>慢查询列表</h2>
 <table>
@@ -11,8 +12,8 @@ const bodyContent = `
       <td>${i + 1}</td>
       <td><code>${escapeHtml(q.sql_text?.substring(0, 80) || '')}${q.sql_text?.length > 80 ? '...' : ''}</code></td>
       <td>${q.avg_time_ms?.toFixed(2) ?? '未知'}</td>
-      <td>${q.execution_count || 0}</td>
-      <td>${q.rows_examined || 0}</td>
+      <td>${escapeHtml(q.execution_count ?? '未知')}</td>
+      <td>${escapeHtml(q.rows_examined ?? '未知')}</td>
     </tr>
   `).join('')}
 </table>

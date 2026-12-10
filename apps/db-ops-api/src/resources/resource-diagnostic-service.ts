@@ -14,11 +14,15 @@ import { publicInstanceDto, publicNetworkDeviceDto, publicServerDto } from '../s
 import { observationService } from './observation-service.js';
 import { readPostgresqlHealth, type PostgresqlHealthEvidence } from './postgresql-health.js';
 
+import type { ResourceMonitoringOverview } from '../monitoring/hertzbeat/contract.js';
+import type { ResourceOverviewMonitoringReader } from '../monitoring/hertzbeat/monitoring-summary.js';
+import { investigationMonitoringEnabled, monitoringToolFailure, readInvestigationAlerts, readInvestigationMetrics } from '../monitoring/hertzbeat/investigation-monitoring.js';
+
 export interface ResourceDiagnosticDependencies {
   semantic?(ref: ResourceRef, actor: ActorContext): Promise<unknown>;
   postgresqlHealth?(ref: ResourceRef, now: Date): Promise<PostgresqlHealthEvidence>;
-  list(actor: ActorContext): Promise<ResourceDetail[]>;
-  detail(ref: ResourceRef, actor: ActorContext): Promise<ResourceDetail | null>;
+  list(actor: ActorContext, options?: { inventoryOnly?: boolean }): Promise<ResourceDetail[]>;
+  detail(ref: ResourceRef, actor: ActorContext, options?: { inventoryOnly?: boolean }): Promise<ResourceDetail | null>;
   observations(ref: ResourceRef, actor: ActorContext, options?: { metricIds?: string[]; limit?: number; now?: Date }): Promise<Observation[]>;
   relations(ref: ResourceRef, actor: ActorContext): Promise<ResourceRelation[]>;
   alerts(ref: ResourceRef, actor: ActorContext, limit?: number): Promise<Array<Record<string, unknown>>>;
@@ -37,6 +41,7 @@ export function sourceControlledObservations(
 
 export interface ResourceDiagnosticPack {
   semanticMetrics?: unknown;
+  monitoring?: Awaited<ReturnType<typeof readInvestigationMetrics>>;
   schemaVersion: 1;
   subject: ResourceRef;
   collectedAt: string;
@@ -51,6 +56,7 @@ export interface ResourceDiagnosticPack {
 
 export interface RelatedResourceEvidence {
   resource: ResourceDetail;
+  monitoring?: Awaited<ReturnType<typeof readInvestigationMetrics>>;
   relations: ResourceRelation[];
   observations: Observation[];
   alerts: Array<Record<string, unknown>>;
@@ -74,6 +80,7 @@ export interface ResourceOverviewItem {
   label: string;
   status: string;
   attributes?: Record<string, unknown>;
+  monitoring?: ResourceMonitoringOverview;
   observations?: Observation[];
   alertIds?: string[];
   alertSeverity?: string;
@@ -94,6 +101,7 @@ export interface ResourceOverviewResult {
   schemaVersion: 1;
   collectedAt: string;
   dataQuality: 'complete' | 'partial' | 'empty';
+  monitoringCutover?: true;
   summary: {
     total: number;
     byType: Record<ResourceType, number>;
@@ -118,6 +126,21 @@ export interface ResourceMetricsSummaryResult {
   collectedAt: string;
   dataQuality: 'complete' | 'partial' | 'empty';
   scopes: Record<ResourceType, { metrics: Record<string, ResourceMetricAggregate> }>;
+}
+
+const unknownMonitoring: ResourceMonitoringOverview = {
+  task: 'unknown', sample: 'unknown', sampleAt: null, alertCount: null, alertSeverity: null, alertId: null,
+};
+
+function overviewImpactScope(relations: ResourceRelation[], ref: ResourceRef, actor: ActorContext): ResourceRef[] {
+  const key = (resource: ResourceRef) => `${resource.type}:${resource.id}`;
+  const current = key(ref);
+  const unique = new Map<string, ResourceRef>();
+  for (const relation of relations) {
+    const other = key(relation.source) === current ? relation.target : relation.source;
+    if (key(other) !== current && canReadResource(actor, other)) unique.set(key(other), other);
+  }
+  return [...unique.values()].slice(0, 64);
 }
 
 const MAX_LIST_ITEMS = 500;
@@ -169,6 +192,7 @@ function trimPack(pack: ResourceDiagnosticPack, maxBytes: number): ResourceDiagn
 
 function activeAlert(alert: Record<string, unknown>): boolean {
   const status = String(alert.status ?? alert.state ?? '').toLowerCase();
+  if (alert.source === 'hertzbeat') return status === 'firing';
   return !['resolved', 'closed', 'recovered', 'cleared'].includes(status);
 }
 
@@ -263,7 +287,7 @@ function isUsableMetricObservation(
 export class ResourceDiagnosticService {
   constructor(
     private readonly dependencies: ResourceDiagnosticDependencies,
-    private readonly options: { maxBytes?: number; reloadActor?: (actor: ActorContext) => Promise<ActorContext> } = {},
+    private readonly options: { maxBytes?: number; reloadActor?: (actor: ActorContext) => Promise<ActorContext>; useHertzBeat?: () => boolean } = {},
   ) {}
 
   private async authorize(actor: ActorContext, refs: ResourceRef[] = []) {
@@ -425,13 +449,7 @@ export class ResourceDiagnosticService {
     ) {
       status = 'healthy';
     }
-    const impactScope = relationResult.value
-      .map((relation) => relation.source.type === resource.resource.type && relation.source.id === resource.resource.id
-        ? relation.target : relation.source)
-      .filter((candidate) => canReadResource(actor, candidate))
-      .filter((candidate) => !(candidate.type === resource.resource.type && candidate.id === resource.resource.id))
-      .filter((candidate, index, all) => all.findIndex((item) => item.type === candidate.type && item.id === candidate.id) === index)
-      .slice(0, 64);
+    const impactScope = overviewImpactScope(relationResult.value, resource.resource, actor);
 
     return {
       resource: resource.resource,
@@ -452,15 +470,49 @@ export class ResourceDiagnosticService {
     } satisfies ResourceOverviewItem;
   }
 
-  async overviewItem(actor: ActorContext, ref: ResourceRef, now = new Date()): Promise<{ schemaVersion: 1; collectedAt: string; item: ResourceOverviewItem }> {
+  private async buildMonitoringOverviewItem(resource: ResourceDetail, actor: ActorContext,
+    monitoring: ResourceMonitoringOverview = unknownMonitoring): Promise<ResourceOverviewItem> {
+    const gaps: string[] = [];
+    const relations = await this.dependencies.relations(resource.resource, actor).catch(() => {
+      gaps.push('RELATIONS_UNAVAILABLE');
+      return [];
+    });
+    if (monitoring.task === 'unbound') gaps.push('MONITORING_UNBOUND');
+    else {
+      if (monitoring.task === 'unknown') gaps.push('MONITORING_TASK_UNKNOWN');
+      if (monitoring.sample === 'unknown') gaps.push('MONITORING_SAMPLE_UNKNOWN');
+      if (monitoring.alertCount === null || monitoring.alertsPartial) gaps.push('MONITORING_ALERTS_UNCONFIRMED');
+    }
+    const alerts = monitoring.alertCount ?? 0;
+    const critical = monitoring.alertSeverity === 'emergency' || monitoring.alertSeverity === 'critical';
+    const confirmedClear = monitoring.alertCount === 0 && !monitoring.alertsPartial;
+    const freshness = monitoring.sample === 'fresh' || monitoring.sample === 'stale' ? monitoring.sample : 'missing';
+    return {
+      resource: resource.resource, label: resource.label, attributes: resource.attributes, monitoring,
+      status: alerts > 0 && critical ? 'critical' : alerts > 0 && monitoring.alertSeverity === 'warning' ? 'warning'
+        : monitoring.task === 'up' && freshness === 'fresh' && confirmedClear ? 'healthy' : 'unknown',
+      quality: freshness === 'missing' ? 'unknown' : 'good',
+      freshness, observedAt: monitoring.sampleAt === null ? null : new Date(monitoring.sampleAt).toISOString(),
+      unresolvedAlerts: alerts, relationCount: relations.length,
+      impactScope: overviewImpactScope(relations, resource.resource, actor), gaps,
+    };
+  }
+
+  async overviewItem(actor: ActorContext, ref: ResourceRef, now = new Date(), readMonitoring?: ResourceOverviewMonitoringReader):
+  Promise<{ schemaVersion: 1; collectedAt: string; monitoringCutover?: true; item: ResourceOverviewItem }> {
     validateRef(ref);
     actor = await this.authorize(actor, [ref]);
     if (!canReadResource(actor, ref)) throw new Error('RESOURCE_FORBIDDEN');
-    const detail = await this.dependencies.detail(ref, actor);
+    const detail = await (readMonitoring
+      ? this.dependencies.detail(ref, actor, { inventoryOnly: true })
+      : this.dependencies.detail(ref, actor));
     if (!detail) throw new Error('RESOURCE_NOT_FOUND');
-    const item = await this.buildOverviewItem(detail, actor, now);
+    const monitoring = readMonitoring && await readMonitoring(actor, [ref]).catch(() => new Map<string, ResourceMonitoringOverview>());
+    const item = monitoring
+      ? await this.buildMonitoringOverviewItem(detail, actor, monitoring.get(`${ref.type}:${ref.id}`))
+      : await this.buildOverviewItem(detail, actor, now);
     await this.authorize(actor, [ref, ...item.impactScope]);
-    return { schemaVersion: 1, collectedAt: now.toISOString(), item };
+    return { schemaVersion: 1, collectedAt: now.toISOString(), ...(readMonitoring ? { monitoringCutover: true as const } : {}), item };
   }
 
   /**
@@ -469,11 +521,16 @@ export class ResourceDiagnosticService {
    * alert query, or relation query becomes an explicit gap instead of making
    * the resource appear healthy or hiding the rest of the inventory.
    */
-  async overview(actor: ActorContext, now = new Date()): Promise<ResourceOverviewResult> {
+  async overview(actor: ActorContext, now = new Date(), readMonitoring?: ResourceOverviewMonitoringReader): Promise<ResourceOverviewResult> {
     actor = await this.authorize(actor);
-    const inventory = await this.dependencies.list(actor) as ResourceDetail[] & { unavailableTypes?: ResourceType[] };
+    const inventory = await (readMonitoring ? this.dependencies.list(actor, { inventoryOnly: true }) : this.dependencies.list(actor)) as
+      ResourceDetail[] & { unavailableTypes?: ResourceType[] };
     const resources = [...new Map(inventory.filter(item => canReadResource(actor, item.resource)).map(item => [`${item.resource.type}:${item.resource.id}`, item])).values()].slice(0, MAX_LIST_ITEMS);
-    const items = await mapWithConcurrency(resources, OVERVIEW_CONCURRENCY, (resource) => this.buildOverviewItem(resource, actor, now));
+    const monitoring = readMonitoring && await readMonitoring(actor, resources.map(item => item.resource))
+      .catch(() => new Map<string, ResourceMonitoringOverview>());
+    const items = await mapWithConcurrency(resources, OVERVIEW_CONCURRENCY, resource => monitoring
+      ? this.buildMonitoringOverviewItem(resource, actor, monitoring.get(`${resource.resource.type}:${resource.resource.id}`))
+      : this.buildOverviewItem(resource, actor, now));
 
     const byType: Record<ResourceType, number> = { instance: 0, server: 0, network_device: 0 };
     const byStatus: Record<string, number> = {};
@@ -482,11 +539,14 @@ export class ResourceDiagnosticService {
       byStatus[item.status] = (byStatus[item.status] ?? 0) + 1;
     }
     await this.authorize(actor, [...items.map(item => item.resource), ...items.flatMap(item => item.impactScope)]);
-    const unresolvedAlerts = new Set(items.flatMap(item => item.alertIds)).size;
+    const unresolvedAlerts = monitoring
+      ? items.reduce((total, item) => total + item.unresolvedAlerts, 0)
+      : new Set(items.flatMap(item => item.alertIds)).size;
     const impactedResources = new Set(items.flatMap((item) => item.impactScope.map((ref) => `${ref.type}:${ref.id}`))).size;
     const hasGaps = items.some((item) => item.gaps.length > 0);
     return {
       schemaVersion: 1,
+      ...(readMonitoring ? { monitoringCutover: true as const } : {}),
       collectedAt: now.toISOString(),
       dataQuality: inventory.unavailableTypes?.length || hasGaps || inventory.length >= MAX_LIST_ITEMS ? 'partial' : items.length === 0 ? 'empty' : 'complete',
       unavailableTypes: inventory.unavailableTypes ?? [],
@@ -642,13 +702,44 @@ export class ResourceDiagnosticService {
     validateRef(ref);
     if (!canReadResource(actor, ref)) throw new Error('RESOURCE_FORBIDDEN');
     const collectedAt = new Date().toISOString();
-    const resource = await this.dependencies.detail(ref, actor);
+    const useHertzBeat = this.options.useHertzBeat?.() === true;
+    const readDetail = async (target: ResourceRef) => {
+      const detail = await this.dependencies.detail(target, actor, useHertzBeat ? { inventoryOnly: true } : undefined);
+      if (!detail || !useHertzBeat) return detail;
+      const { healthStatus, lastCheckAt, collectionEnabled, ...attributes } = detail.attributes;
+      return { ...detail, status: 'unknown', attributes };
+    };
+    const resource = await readDetail(ref);
     if (!resource) throw new Error('RESOURCE_NOT_FOUND');
     const alertReadable = hasPermission(new Set(actor.permissions), 'alert:view');
+    const readObservations = async (target: ResourceRef, limit: number) => {
+      if (!useHertzBeat) return { rows: await this.dependencies.observations(target, actor, { limit }), issue: null, monitoring: undefined };
+      try {
+        const data = await readInvestigationMetrics(actor, target, { limit });
+        const rows: Observation[] = data.metrics.flatMap(metric => metric.valueType !== 'number'
+          || !('rows' in metric) || !metric.rows ? [] : metric.rows.map(row => ({
+          resource: target, metricId: metric.id,
+          dimensions: metric.dimension && row.dimension !== null ? { [metric.dimension.id]: row.dimension } : undefined,
+          value: typeof row.value === 'number' ? row.value : null,
+          observedAt: metric.time !== null ? new Date(metric.time) : null,
+          validUntil: metric.time !== null && metric.staleAfterMs !== null ? new Date(metric.time + metric.staleAfterMs) : null,
+          quality: metric.status === 'available' && typeof row.value === 'number' ? 'good' : 'unknown', source: data.source,
+        })));
+        return { rows, issue: data.status === 'available' ? null : 'HERTZBEAT_SAMPLES_PARTIAL', monitoring: data };
+      } catch (error) { return { rows: [], issue: monitoringToolFailure(error).errorCode, monitoring: undefined }; }
+    };
+    const readAlerts = async (target: ResourceRef, limit: number) => {
+      if (!alertReadable) return { rows: [], issue: 'ALERTS_FORBIDDEN' };
+      if (!useHertzBeat) return { rows: await this.dependencies.alerts(target, actor, limit), issue: null };
+      try {
+        const data = await readInvestigationAlerts(actor, { resource: target, limit });
+        return { rows: data.alerts, issue: data.truncated || data.partial ? 'HERTZBEAT_ALERTS_PARTIAL' : null };
+      } catch (error) { return { rows: [], issue: monitoringToolFailure(error).errorCode }; }
+    };
     const [observations, relations, alerts] = await Promise.all([
-      this.dependencies.observations(ref, actor, { limit: MAX_OBSERVATIONS }),
+      readObservations(ref, MAX_OBSERVATIONS),
       this.dependencies.relations(ref, actor),
-      alertReadable ? this.dependencies.alerts(ref, actor, MAX_ALERTS) : Promise.resolve([]),
+      readAlerts(ref, MAX_ALERTS),
     ]);
     const relatedRefs = relations
       .map((relation) => relation.source.type === ref.type && relation.source.id === ref.id ? relation.target : relation.source)
@@ -662,19 +753,22 @@ export class ResourceDiagnosticService {
         (relation.source.type === relatedRef.type && relation.source.id === relatedRef.id)
         || (relation.target.type === relatedRef.type && relation.target.id === relatedRef.id));
       try {
-        const relatedResource = await this.dependencies.detail(relatedRef, actor);
+        const relatedResource = await readDetail(relatedRef);
         if (!relatedResource) return null;
         const [relatedObservations, relatedAlerts] = await Promise.all([
-          this.dependencies.observations(relatedRef, actor, { limit: MAX_RELATED_OBSERVATIONS }),
-          alertReadable ? this.dependencies.alerts(relatedRef, actor, MAX_RELATED_ALERTS) : Promise.resolve([]),
+          readObservations(relatedRef, MAX_RELATED_OBSERVATIONS),
+          readAlerts(relatedRef, MAX_RELATED_ALERTS),
         ]);
         return {
           resource: relatedResource,
           relations: relatedRelations,
-          observations: relatedObservations.slice(0, MAX_RELATED_OBSERVATIONS),
-          alerts: relatedAlerts.slice(0, MAX_RELATED_ALERTS),
-          gaps: observationGaps(relatedObservations, 'related_observation'),
-          priority: evidencePriority(relatedObservations, relatedAlerts),
+          observations: relatedObservations.rows.slice(0, MAX_RELATED_OBSERVATIONS),
+          ...(relatedObservations.monitoring ? { monitoring: relatedObservations.monitoring } : {}),
+          alerts: relatedAlerts.rows.slice(0, MAX_RELATED_ALERTS),
+          gaps: [...observationGaps(relatedObservations.rows, 'related_observation'),
+            ...[relatedObservations.issue, useHertzBeat ? relatedAlerts.issue : null].filter(Boolean)
+              .map(code => ({ scope: 'related_observation' as const, code: code! }))],
+          priority: evidencePriority(relatedObservations.rows, relatedAlerts.rows),
         } satisfies RelatedResourceEvidence;
       } catch {
         return {
@@ -692,19 +786,18 @@ export class ResourceDiagnosticService {
       .sort((left, right) => right.priority - left.priority
         || `${left.resource.resource.type}:${left.resource.resource.id}`.localeCompare(`${right.resource.resource.type}:${right.resource.resource.id}`));
     const gaps: ResourceDiagnosticPack['gaps'] = [];
-    for (const observation of observations) {
+    for (const observation of observations.rows) {
       if (observation.quality === 'unknown' || observation.value === null) {
         gaps.push({ scope: 'observation', code: 'OBSERVATION_UNKNOWN', metricId: observation.metricId });
       } else if (observation.quality === 'degraded' || observation.quality === 'invalid') {
         gaps.push({ scope: 'observation', code: 'OBSERVATION_DEGRADED', metricId: observation.metricId });
       }
     }
-    if (!observations.length) gaps.push({ scope: 'observation', code: 'OBSERVATIONS_EMPTY' });
+    if (observations.issue || !observations.rows.length) gaps.push({ scope: 'observation', code: observations.issue ?? 'OBSERVATIONS_EMPTY' });
     if (!relations.length) gaps.push({ scope: 'relation', code: 'RELATIONS_EMPTY' });
-    if (!alertReadable) gaps.push({ scope: 'alert', code: 'ALERTS_FORBIDDEN' });
-    else if (!alerts.length) gaps.push({ scope: 'alert', code: 'ALERTS_EMPTY' });
+    if (alerts.issue || !alerts.rows.length) gaps.push({ scope: 'alert', code: alerts.issue ?? 'ALERTS_EMPTY' });
     let semanticMetrics: unknown;
-    if (this.dependencies.semantic) {
+    if (!useHertzBeat && this.dependencies.semantic) {
       try { semanticMetrics = await this.dependencies.semantic(ref, actor); }
       catch { semanticMetrics = { status: 'unknown', error: 'METRIC_QUERY_UNAVAILABLE' }; gaps.push({ scope: 'observation', code: 'SEMANTIC_METRICS_UNAVAILABLE' }); }
     }
@@ -715,9 +808,10 @@ export class ResourceDiagnosticService {
       subject: ref,
       collectedAt,
       resource,
-      observations: observations.slice(0, MAX_OBSERVATIONS),
+      observations: observations.rows.slice(0, MAX_OBSERVATIONS),
+      ...(observations.monitoring ? { monitoring: observations.monitoring } : {}),
       relations: relations.slice(0, 128),
-      alerts: alerts.slice(0, MAX_ALERTS),
+      alerts: alerts.rows.slice(0, MAX_ALERTS),
       relatedEvidence,
       gaps,
       truncated: false,
@@ -816,7 +910,7 @@ function attachBindingState(detail: ResourceDetail, states: Map<string, BindingS
   };
 }
 
-async function defaultList(actor: ActorContext): Promise<ResourceDetail[]> {
+async function defaultList(actor: ActorContext, options?: { inventoryOnly?: boolean }): Promise<ResourceDetail[]> {
   const unavailableTypes: ResourceType[] = [];
   const failed = (type: ResourceType) => { unavailableTypes.push(type); return []; };
   const [instances, servers, devices] = await Promise.all([
@@ -854,6 +948,7 @@ async function defaultList(actor: ActorContext): Promise<ResourceDetail[]> {
       collectionEnabled: Boolean(dto.collection_enabled),
     } });
   }
+  if (options?.inventoryOnly) return Object.assign(result, { unavailableTypes });
   const bindingStates = await readBindingStates(result.map(item => item.resource));
   const enriched = result.map(item => attachBindingState(item, bindingStates));
   return Object.assign(enriched, { unavailableTypes });
@@ -891,13 +986,13 @@ export const resourceDiagnosticService = new ResourceDiagnosticService({
     return readPostgresqlHealth(pool, ref, now);
   },
   list: defaultList,
-  detail: async (ref, actor) => {
+  detail: async (ref, actor, options) => {
     const detail = await resourceService.detail(actor, ref);
-    if (!detail) return null;
+    if (!detail || options?.inventoryOnly) return detail;
     const bindingStates = await readBindingStates([ref]);
     return attachBindingState(detail, bindingStates);
   },
   observations: sourceControlledObservations(operationalSource, formalObservations),
   relations: async (ref, actor) => resourceService.currentRelations(actor, ref),
   alerts: defaultAlerts,
-}, { reloadActor: actor => actorContextService.revalidateActor(actor, actor.requestId) });
+}, { reloadActor: actor => actorContextService.revalidateActor(actor, actor.requestId), useHertzBeat: investigationMonitoringEnabled });

@@ -1,0 +1,63 @@
+services:
+  frontend:
+    volumes:
+      - ${HERTZBEAT_DEPLOY_CONFIG_DIR:?}/slide.conf:/etc/nginx/conf.d/default.conf:ro
+
+  api:
+    environment:
+      SLIDE_HERTZBEAT_SOURCE_ID: ${SLIDE_HERTZBEAT_SOURCE_ID:?}
+      SLIDE_HERTZBEAT_READ_ORIGIN: http://hertzbeat-reader:3168
+      SLIDE_HERTZBEAT_READ_TOKEN_FILE: /run/secrets/hertzbeat_service_read
+      SLIDE_HERTZBEAT_VIEWER_ORIGIN: ${SLIDE_HERTZBEAT_VIEWER_ORIGIN:?}
+      SLIDE_HERTZBEAT_MONITORING_CUTOVER: ${SLIDE_HERTZBEAT_MONITORING_CUTOVER:-false}
+      SLIDE_HERTZBEAT_ADMIN_UI_ORIGIN: ${SLIDE_HERTZBEAT_ADMIN_UI_ORIGIN:-}
+      SLIDE_HERTZBEAT_BINDINGS: ${SLIDE_HERTZBEAT_BINDINGS:?}
+      SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: ${SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS:-[]}
+      SLIDE_HERTZBEAT_PLATFORM_ALERTS: ${SLIDE_HERTZBEAT_PLATFORM_ALERTS:-[]}
+    secrets:
+      - hertzbeat_service_read
+    networks:
+      hertzbeat-read: {}
+
+  hertzbeat-reader:
+    build:
+      context: .
+      dockerfile: apps/db-ops-api/Dockerfile
+    command: [./node_modules/.bin/tsx, src/monitoring/hertzbeat/reader-server.ts]
+    environment:
+      SLIDE_HERTZBEAT_SOURCE_ID: ${SLIDE_HERTZBEAT_SOURCE_ID:?}
+      SLIDE_HERTZBEAT_BINDINGS: ${SLIDE_HERTZBEAT_BINDINGS:?}
+      HERTZBEAT_READER_HOST: 0.0.0.0
+      HERTZBEAT_READER_UPSTREAM_ORIGIN: ${HERTZBEAT_READER_UPSTREAM_ORIGIN:?}
+      HERTZBEAT_READER_WAREHOUSE: ${HERTZBEAT_READER_WAREHOUSE:?}
+      HERTZBEAT_READER_NATIVE_ALERTS_ONLY: ${HERTZBEAT_READER_NATIVE_ALERTS_ONLY:-false}
+      SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: ${SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS:-[]}
+      SLIDE_HERTZBEAT_PLATFORM_ALERTS: ${SLIDE_HERTZBEAT_PLATFORM_ALERTS:-[]}
+      HERTZBEAT_READER_UPSTREAM_TOKEN_FILE: /run/secrets/hertzbeat_upstream_read
+      SLIDE_HERTZBEAT_READ_TOKEN_FILE: /run/secrets/hertzbeat_service_read
+    restart: unless-stopped
+    networks:
+      - hertzbeat-read
+    secrets:
+      - hertzbeat_service_read
+      - hertzbeat_upstream_read
+
+  hertzbeat-viewer:
+    image: nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+    restart: unless-stopped
+    ports:
+      - "${HERTZBEAT_VIEWER_BIND:-127.0.0.1}:${HERTZBEAT_VIEWER_HTTPS_PORT:-5443}:8443"
+    volumes:
+      - ${HERTZBEAT_DEPLOY_CONFIG_DIR:?}/viewer.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${HERTZBEAT_STATIC_VIEWER_DIR:?}:/usr/share/nginx/html:ro
+      - ${HERTZBEAT_VIEWER_TLS_CERT:?}:/etc/nginx/tls/tls.crt:ro
+      - ${HERTZBEAT_VIEWER_TLS_KEY:?}:/etc/nginx/tls/tls.key:ro
+
+networks:
+  hertzbeat-read: {}
+
+secrets:
+  hertzbeat_service_read:
+    file: ${HERTZBEAT_SERVICE_TOKEN_FILE:?}
+  hertzbeat_upstream_read:
+    file: ${HERTZBEAT_UPSTREAM_TOKEN_FILE:?}

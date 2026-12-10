@@ -4,6 +4,7 @@ import { requireInstanceAccess } from './auth/require-instance-access.js';
 import { databaseService, type QueryReadIssue } from './database-service.js';
 import { instanceDatabaseService } from './instance-database-service.js';
 import { queryFailure } from './instance-query-routes.js';
+import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
 import { classifySql } from './sql-validator.js';
 import { sensitiveOperationRateLimitConfig } from './security/http-security.js';
 
@@ -12,6 +13,7 @@ export async function registerQueryAnalysisRoutes(fastify: FastifyInstance, veri
   // 查询性能分析（QAN）
   fastify.get('/api/database/instances/:id/qan', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
     try {
+      if (hertzBeatMonitoringCutoverEnabled()) return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
       const { id } = request.params as any;
       const query = request.query as any;
       const limit = Math.min(parseInt(query.limit || '20') || 20, 100);
@@ -34,6 +36,7 @@ export async function registerQueryAnalysisRoutes(fastify: FastifyInstance, veri
     try {
       const { id } = request.params as any;
       const query = request.query as any;
+      if (hertzBeatMonitoringCutoverEnabled()) return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
       const sql = query.sql;
       if (!sql) return reply.code(400).send({ error: '缺少参数：sql' });
       const instance = await instanceDatabaseService.getInstanceById(Number(id));

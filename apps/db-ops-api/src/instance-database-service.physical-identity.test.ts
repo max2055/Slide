@@ -2,6 +2,11 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dbConnection } from './db-connection.js';
+vi.mock('./monitoring/hertzbeat/managed-bindings.js', async importOriginal => ({
+  ...await importOriginal<typeof import('./monitoring/hertzbeat/managed-bindings.js')>(),
+  isManagedMysqlEndpoint: vi.fn(async () => false),
+}));
+
 import { instanceDatabaseService } from './instance-database-service.js';
 import { splitSqlStatements } from './migrations/runner.js';
 

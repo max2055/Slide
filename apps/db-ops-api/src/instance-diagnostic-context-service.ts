@@ -1,3 +1,4 @@
+import { databaseMonitoringOnly, projectDatabaseRanking, readDatabaseSnapshot } from './monitoring/hertzbeat/database-snapshots.js';
 import { actorContextService } from './auth/actor-context.js';
 import { PolicyError } from './metrics/policy/model.js';
 import type { ActorContext } from './auth/actor-context.js';
@@ -12,6 +13,8 @@ import { internalMetricConsumerService as metricConsumerService } from './metric
 import { redactSensitiveText } from './security/log-redaction.js';
 import { instanceHostService, type InstanceHostDetail } from './resources/instance-host-service.js';
 import { serverDiagnosticService, type ServerDiagnostics, type DiagnosticSection } from './server-diagnostic-service.js';
+import { investigationMonitoringEnabled, readInvestigationAlerts, readInvestigationMetrics } from './monitoring/hertzbeat/investigation-monitoring.js';
+import { hasInstanceAccess } from './auth/require-instance-access.js';
 
 const SAFE_INSTANCE_METADATA_SQL = `
   SELECT id, name, environment, db_type, host, port, database_name,
@@ -31,8 +34,7 @@ const SAFE_INSTANCE_METADATA_FIELDS = Object.freeze([
 ] as const);
 
 function hasReadOnlyInstanceAccess(actor: ActorContext, instanceId: number): boolean {
-  if (actor.permissions.includes('*') || actor.permissions.includes('instance:*')) return true;
-  return Object.prototype.hasOwnProperty.call(actor.instanceScopes, instanceId);
+  return hasInstanceAccess(actor, instanceId, 'read-only');
 }
 
 interface InstanceMetadataPool {
@@ -98,11 +100,11 @@ export interface HostEvidenceRequest {
 
 export interface DiagnosticContextDependencies {
   getInstance(instanceId: number): Promise<Record<string, unknown> | null>;
-  getRealtimeMetrics(instanceId: number): Promise<Record<string, unknown> | null>;
-  getMetricHistory(instanceId: number, start: Date, end: Date, limit: number): Promise<Array<Record<string, unknown>>>;
-  getAlerts(instanceId: number, limit: number): Promise<{ items: Array<Record<string, unknown>> } | Array<Record<string, unknown>>>;
+  getRealtimeMetrics(instanceId: number, actor: ActorContext): Promise<Record<string, unknown> | null>;
+  getMetricHistory(instanceId: number, start: Date, end: Date, limit: number, actor: ActorContext): Promise<Array<Record<string, unknown>>>;
+  getAlerts(instanceId: number, limit: number, actor: ActorContext): Promise<{ items: Array<Record<string, unknown>>; partial?: boolean } | Array<Record<string, unknown>>>;
   getLogs(instanceId: number, start: Date, end: Date, limit: number): Promise<{ logs: Array<Record<string, unknown>> } | Array<Record<string, unknown>>>;
-  getSlowQueries(instanceId: number, limit: number): Promise<Array<Record<string, unknown>>>;
+  getSlowQueries(instanceId: number, limit: number, actor?: ActorContext): Promise<Array<Record<string, unknown>>>;
   listHosts(actor: ActorContext, instanceId: number): Promise<InstanceHostDetail[]>;
   discoverStorage(instanceId: number): Promise<StorageDiscoveryResult>;
   collectHostEvidence(serverId: number, request: HostEvidenceRequest): Promise<Record<string, unknown>>;
@@ -131,7 +133,8 @@ export interface InstanceDiagnosticContext {
     slowQueries: Array<Record<string, unknown>>;
   };
   storage: StorageDescriptor[];
-  hosts: Array<{ server: InstanceHostDetail; evidence: Record<string, unknown> | null; diagnostics?: ServerDiagnostics }>;
+  hosts: Array<{ server: Omit<InstanceHostDetail, 'status' | 'collectionEnabled'> & Partial<Pick<InstanceHostDetail, 'status' | 'collectionEnabled'>>;
+    evidence: Record<string, unknown> | null; diagnostics?: ServerDiagnostics }>;
   gaps: DiagnosticGap[];
 }
 
@@ -152,6 +155,7 @@ const EVIDENCE_TEXT_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = Object.
 export interface InstanceDiagnosticContextOptions {
   maxBytes?: number;
   reloadActor?: (actor: ActorContext) => Promise<ActorContext>;
+  useHertzBeat?: () => boolean;
 }
 
 function servicesForDatabaseType(databaseType: string): string[] {
@@ -474,6 +478,7 @@ export class InstanceDiagnosticContextService {
     if (!hasPermission(actorPermissions, 'instance:view')) throw new Error('RESOURCE_FORBIDDEN');
     if (!hasReadOnlyInstanceAccess(actor, instanceId)) throw new Error('RESOURCE_FORBIDDEN');
     const resource = { type: 'instance' as const, id: instanceId };
+    const useHertzBeat = this.options.useHertzBeat?.() === true;
     const gaps: DiagnosticGap[] = [];
     const metadata = await settleSection(
       () => this.dependencies.getInstance(instanceId),
@@ -492,19 +497,22 @@ export class InstanceDiagnosticContextService {
     const [realtime, history, alertSection, logSection, slowQuerySection, storageSection] = await Promise.all([
       settleAuthorizedSection(
         canViewMetrics,
-        () => this.dependencies.getRealtimeMetrics(instanceId), null,
+        () => this.dependencies.getRealtimeMetrics(instanceId, actor), null,
         { scope: 'instance', section: 'realtime', resource },
         'REALTIME_METRICS_FAILED', 'METRIC_EVIDENCE_FORBIDDEN',
       ),
       settleAuthorizedSection(
         canViewMetrics,
-        () => this.dependencies.getMetricHistory(instanceId, start, now, limits.metricHistory), [],
+        () => this.dependencies.getMetricHistory(instanceId, start, now, limits.metricHistory, actor), [],
         { scope: 'instance', section: 'history', resource },
         'METRIC_HISTORY_FAILED', 'METRIC_EVIDENCE_FORBIDDEN',
       ),
       settleAuthorizedSection(
         canViewAlerts,
-        async () => alertItems(await this.dependencies.getAlerts(instanceId, limits.alerts)), [],
+        async () => {
+          const data = await this.dependencies.getAlerts(instanceId, limits.alerts, actor);
+          return { items: alertItems(data), partial: !Array.isArray(data) && data.partial === true };
+        }, { items: [] as Array<Record<string, unknown>>, partial: false },
         { scope: 'instance', section: 'alerts', resource },
         'ALERTS_FAILED', 'ALERT_EVIDENCE_FORBIDDEN',
       ),
@@ -516,7 +524,7 @@ export class InstanceDiagnosticContextService {
       ),
       settleAuthorizedSection(
         canViewMetrics,
-        () => this.dependencies.getSlowQueries(instanceId, limits.slowQueries), [],
+        () => this.dependencies.getSlowQueries(instanceId, limits.slowQueries, actor), [],
         { scope: 'instance', section: 'slowQueries', resource },
         'SLOW_QUERIES_FAILED', 'METRIC_EVIDENCE_FORBIDDEN',
       ),
@@ -531,6 +539,15 @@ export class InstanceDiagnosticContextService {
     }
     if (!realtime.gap && realtime.value === null) {
       gaps.push({ scope: 'instance', section: 'realtime', code: 'REALTIME_METRICS_UNAVAILABLE', resource });
+    }
+    for (const [section, evidence] of [['realtime', realtime.value], ['history', history.value[0]]] as const) {
+      if (evidence?.source === 'hertzbeat' && evidence.status !== 'available') {
+        gaps.push({ scope: 'instance', section, source: 'hertzbeat', resource,
+          code: evidence.status === 'empty' ? 'HERTZBEAT_SAMPLES_EMPTY' : 'HERTZBEAT_SAMPLES_PARTIAL' });
+      }
+    }
+    if (alertSection.value.partial) {
+      gaps.push({ scope: 'instance', section: 'alerts', source: 'hertzbeat', code: 'HERTZBEAT_ALERTS_PARTIAL', resource });
     }
     for (const gap of storageSection.value.gaps) {
       gaps.push({ scope: 'storage', section: 'storage', code: gap.code, source: gap.source, resource });
@@ -566,6 +583,8 @@ export class InstanceDiagnosticContextService {
       boundedHosts,
       HOST_COLLECTION_CONCURRENCY,
       async (server) => {
+        const { status: _status, collectionEnabled: _collection, ...inventory } = server;
+        const host = useHertzBeat ? inventory : server;
         const hostGaps: DiagnosticGap[] = [];
         const mayInspectPhysicalPaths = server.role === 'primary' || server.role === 'standalone';
         if (!mayInspectPhysicalPaths) {
@@ -593,7 +612,7 @@ export class InstanceDiagnosticContextService {
             }
           }
           return {
-            host: { server, evidence, ...(diagnostics ? { diagnostics } : {}) },
+            host: { server: host, evidence, ...(diagnostics ? { diagnostics } : {}) },
             gaps: hostGaps,
           };
         } catch (error) {
@@ -604,7 +623,7 @@ export class InstanceDiagnosticContextService {
             code: code === 'COLLECTION_FAILED' ? 'HOST_EVIDENCE_FAILED' : code,
             resource: { type: 'server', id: server.serverId },
           });
-          return { host: { server, evidence: null }, gaps: hostGaps };
+          return { host: { server: host, evidence: null }, gaps: hostGaps };
         }
       },
     );
@@ -619,7 +638,7 @@ export class InstanceDiagnosticContextService {
         instance,
         realtimeMetrics: realtime.value,
         metricHistory: history.value,
-        alerts: alertSection.value,
+        alerts: alertSection.value.items,
         logs: logSection.value,
         slowQueries: slowQuerySection.value,
       },
@@ -647,33 +666,54 @@ const metricEvidenceActor = (id: number): ActorContext => ({userId:0,username:'i
   instanceScopes:{[id]:'read-only'},sessionVersion:0,requestId:`instance-evidence:${id}`});
 
 export const instanceDiagnosticContextService = new InstanceDiagnosticContextService({
-  getInstance: (instanceId) => safeInstanceMetadataProvider.getInstance(instanceId),
-  getRealtimeMetrics: async (instanceId) => (
-    await metricConsumerService.query(metricEvidenceActor(instanceId), {resource:{type:'instance',id:instanceId},view:'all'}) as unknown as Record<string, unknown>
-  ),
-  getMetricHistory: async (instanceId, start, end, limit) => {
+  getInstance: async (instanceId) => {
+    const instance = await safeInstanceMetadataProvider.getInstance(instanceId);
+    if (!instance || !investigationMonitoringEnabled()) return instance;
+    const { status, health_score, health_status, last_health_check_at, data_size_gb, ...inventory } = instance;
+    return inventory;
+  },
+  getRealtimeMetrics: async (instanceId, actor) => {
+    const resource = { type: 'instance' as const, id: instanceId };
+    if (investigationMonitoringEnabled()) return readInvestigationMetrics(actor, resource);
+    return await metricConsumerService.query(metricEvidenceActor(instanceId), { resource, view: 'all' }) as unknown as Record<string, unknown>;
+  },
+  getMetricHistory: async (instanceId, start, end, limit, actor) => {
+    if (investigationMonitoringEnabled()) return [await readInvestigationMetrics(actor, { type: 'instance', id: instanceId },
+      { range: '1d', limit })];
     return [await metricConsumerService.query(metricEvidenceActor(instanceId), {resource:{type:'instance',id:instanceId},view:'all',
       from:start.toISOString(),to:end.toISOString(),bucket_ms:Math.max(1000,Math.ceil((end.getTime()-start.getTime())/Math.max(1,limit)))}) as unknown as Record<string,unknown>];
   },
-  getAlerts: (instanceId, limit) => alertDatabaseService.getAlerts({
-    instance_id: instanceId, limit, offset: 0, strict: true,
-  }),
-  getLogs: async (instanceId, start, end, limit) => (
-    await databaseLogService.getLogs(instanceId, {
+  getAlerts: async (instanceId, limit, actor) => {
+    if (investigationMonitoringEnabled()) {
+      const data = await readInvestigationAlerts(actor, { resource: { type: 'instance', id: instanceId }, limit });
+      return { items: data.alerts, partial: data.partial || data.truncated };
+    }
+    return alertDatabaseService.getAlerts({ instance_id: instanceId, limit, offset: 0, strict: true });
+  },
+  getLogs: async (instanceId, start, end, limit) => {
+    if (investigationMonitoringEnabled() || await databaseMonitoringOnly(instanceId)) throw new Error('SOURCE_UNAVAILABLE');
+    return await databaseLogService.getLogs(instanceId, {
       startTime: start.toISOString(),
       endTime: end.toISOString(),
       limit,
       offset: 0,
       strict: true,
     }) as unknown as { logs: Array<Record<string, unknown>> }
-  ),
-  getSlowQueries: async (instanceId, limit) => (
-    await metricsDatabaseService.getSlowQueries(instanceId, limit, { strict: true }) as unknown as Array<Record<string, unknown>>
-  ),
+  },
+  getSlowQueries: async (instanceId, limit, actor) => {
+    if (investigationMonitoringEnabled() || await databaseMonitoringOnly(instanceId)) {
+      const sample = await readDatabaseSnapshot(instanceId, 'topsql', actor);
+      return projectDatabaseRanking(sample.rows).slice(0, limit).map(row => ({ ...row, observed_at: sample.observedAt }));
+    }
+    return await metricsDatabaseService.getSlowQueries(instanceId, limit, { strict: true }) as unknown as Array<Record<string, unknown>>;
+  },
   listHosts: (actor, instanceId) => instanceHostService.listHosts(actor, instanceId),
-  discoverStorage: (instanceId) => databaseStorageDiscoveryService.discover(instanceId),
+  discoverStorage: async (instanceId) => {
+    if (investigationMonitoringEnabled() || await databaseMonitoringOnly(instanceId)) throw new Error('SOURCE_UNAVAILABLE');
+    return databaseStorageDiscoveryService.discover(instanceId);
+  },
   collectHostEvidence: (serverId, request) => linuxHostEvidenceService.collectHostEvidence(serverId, request),
   collectServerDiagnostics: (serverId) => instanceServerDiagnostic(serverId),
-}, { reloadActor: actor => actorContextService.revalidateActor(actor, actor.requestId) });
+}, { reloadActor: actor => actorContextService.revalidateActor(actor, actor.requestId), useHertzBeat: investigationMonitoringEnabled });
 
 export default instanceDiagnosticContextService;

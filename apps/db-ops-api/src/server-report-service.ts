@@ -1,4 +1,4 @@
-import { ActorAuthenticationError, type ActorContext } from './auth/actor-context.js';
+import { ActorAuthenticationError, actorContextService, type ActorContext } from './auth/actor-context.js';
 import { PolicyError } from './metrics/policy/model.js';
 import { metricConsumerService } from './metrics/consumers/runtime.js';
 import { internalMetricConsumerService } from './metrics/consumers/runtime.js';
@@ -6,6 +6,8 @@ import { resourceMetricRead } from './metrics/consumers/resource-api.js';
 import type { ConsumerMetric } from './metrics/consumers/service.js';
 import { canReadResource } from './resources/resource-service.js';
 import { assertWorkflowActive } from './workflows/execution-context.js';
+import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
+import { readReportMonitoring, reportMonitoringLabels, reportTaskLabels, type ReportMonitoring } from './monitoring/hertzbeat/report-monitoring.js';
 /**
  * Server Report Service
  *
@@ -24,17 +26,18 @@ export interface ServerReportEntry {
   host: string;
   label: string | null;
   status: string;
-  cpu_score: number;
-  memory_score: number;
-  disk_score: number;
-  load_score: number;
+  cpu_score: number | null;
+  memory_score: number | null;
+  disk_score: number | null;
+  load_score: number | null;
   reachability_score: number | null;
   network_score: number | null;
   io_score: number | null;
   health_status: 'healthy' | 'warning' | 'critical' | 'unknown';
   metrics_fresh: boolean;
   metrics_recorded_at: string | null;
-  overall_score: number;
+  overall_score: number | null;
+  monitoring?: ReportMonitoring;
   semantic_metrics?: Awaited<ReturnType<typeof resourceMetricRead>>['semantic_metrics'];
   metrics_summary: {
     cpu_usage_pct: number | null;
@@ -151,7 +154,7 @@ function scoreClass(value: number): string {
 
 function reportScores(server: ServerReportEntry) {
   const metrics = server.metrics_summary;
-  const dimension = (value: number | null, score: number, unit = '%') => server.metrics_fresh && value !== null
+  const dimension = (value: number | null, score: number | null, unit = '%') => server.metrics_fresh && value !== null
     ? { score, measurement: `${value}${unit}` }
     : { score: null, measurement: null };
   const errors = metrics.network_errors_per_second;
@@ -174,6 +177,11 @@ function reportScores(server: ServerReportEntry) {
 }
 
 function inspectionNote(server: ServerReportEntry): string {
+  if (server.monitoring) {
+    const coverage = reportMonitoringLabels[server.monitoring.status];
+    return [coverage !== server.status ? coverage : null,
+      server.metrics_recorded_at ? `最近样本 ${server.metrics_recorded_at}` : null].filter(Boolean).join(' · ');
+  }
   if (server.reachability_score === 0) {
     return server.health_status === 'unknown' ? '最近连接检查失败，缺少有效采集样本' : '最近连接检查失败';
   }
@@ -181,6 +189,45 @@ function inspectionNote(server: ServerReportEntry): string {
     return '缺少磁盘挂载指标，不判定为健康';
   }
   return server.health_status === 'unknown' ? '缺少有效采集样本' : '';
+}
+
+function monitoringEntry(server: { host: string; label: string | null }, monitoring: ReportMonitoring): ServerReportEntry {
+  const usable = monitoring.task === 'up' ? monitoring.samples.filter(sample =>
+    sample.status === 'available' && typeof sample.value === 'number' && sample.observedAt !== null) : [];
+  const scalar = (group: string, field: string) => {
+    const records = usable.filter(sample => sample.group === group && sample.field === field && sample.dimension === null);
+    return records.length === 1 ? records[0].value as number : null;
+  };
+  const cpu = scalar('cpu', 'usage');
+  const memory = scalar('memory', 'usage');
+  const load = scalar('cpu', 'load');
+  const cores = scalar('cpu', 'cores');
+  const diskSamples = monitoring.samples.filter(sample => sample.group === 'disk-free' && sample.field === 'usage');
+  const completeDisk = !monitoring.truncated && diskSamples.length > 0 && diskSamples.every(sample =>
+    usable.includes(sample) && sample.dimension !== null);
+  const measuredDisk = diskSamples.filter(sample => usable.includes(sample) && sample.dimension !== null);
+  const disk = measuredDisk.length ? Math.max(...measuredDisk.map(sample => sample.value as number)) : null;
+  const cpuScore = cpu === null ? null : scorePercentile(cpu);
+  const memoryScore = memory === null ? null : scorePercentile(memory);
+  const diskScore = disk === null || !completeDisk ? null : scorePercentile(disk);
+  const score = cpuScore === null || memoryScore === null || diskScore === null
+    ? null : Math.round((cpuScore * 12.5 + memoryScore * 12.5 + diskScore * 20) / 45);
+  const health = disk !== null && disk >= 90 ? 'critical' : score === null ? 'unknown'
+    : score < 60 ? 'critical' : (disk ?? 0) >= 80 || score < 80 ? 'warning' : 'healthy';
+  const recordedAt = monitoring.samples.reduce<string | null>((latest, sample) =>
+    sample.observedAt && (latest === null || sample.observedAt > latest) ? sample.observedAt : latest, null);
+  return {
+    host: server.host, label: server.label, status: monitoring.task ? reportTaskLabels[monitoring.task] : reportMonitoringLabels[monitoring.status],
+    cpu_score: cpuScore, memory_score: memoryScore, disk_score: diskScore,
+    load_score: load === null || cores === null ? null : scoreLoad(load, cores),
+    reachability_score: null, network_score: null, io_score: null,
+    overall_score: score, health_status: health, metrics_fresh: usable.length > 0, metrics_recorded_at: recordedAt,
+    monitoring,
+    metrics_summary: {
+      cpu_usage_pct: cpu, memory_usage_pct: memory, disk_usage_pct: disk, load_1min: load,
+      network_errors: null, network_drops: null, disk_io_time_ms: null,
+    },
+  };
 }
 
 // ── Service ─────────────────────────────────────────────────────────────────────
@@ -219,8 +266,15 @@ export class ServerReportService {
 
     // Fetch latest metrics per server.
     const serverEntries: ServerReportEntry[] = [];
+    const useHertzBeat = hertzBeatMonitoringCutoverEnabled();
 
     for (const server of servers) {
+      if (useHertzBeat) {
+        assertWorkflowActive();
+        const monitoring = await readReportMonitoring({ type: 'server', id: server.id }, 'server_health', userActor);
+        serverEntries.push(monitoringEntry(server, monitoring));
+        continue;
+      }
       const semantic = await resourceMetricRead(userActor ?? {
         userId: 0, username: 'server-report', roles: [], permissions: ['servers:view'], instanceScopes: {},
         sessionVersion: 0, requestId: `server-report:${server.id}`,
@@ -323,7 +377,11 @@ export class ServerReportService {
     }
 
     // Sort by overall_score ascending (worst first)
-    serverEntries.sort((a, b) => a.overall_score - b.overall_score);
+    serverEntries.sort((a, b) => (a.overall_score ?? -1) - (b.overall_score ?? -1));
+    if (useHertzBeat && userActor) {
+      const live = await actorContextService.revalidateActor(userActor, userActor.requestId);
+      if (servers.some(server => !canReadResource(live, { type: 'server', id: server.id }))) throw new PolicyError('POLICY_FORBIDDEN', 403);
+    }
 
     // Count categories
     let healthy_count = 0;
@@ -397,7 +455,7 @@ export class ServerReportService {
       return `
       <tr>
         <td>${this._escapeHtml(s.host)}${s.label ? `<br><small>${this._escapeHtml(s.label)}</small>` : ''}</td>
-        <td>${this._statusBadge(s.status)}${note ? `<br><small>${note}</small>` : ''}</td>
+        <td>${s.monitoring ? this._escapeHtml(s.status) : this._statusBadge(s.status)}${note ? `<br><small>${this._escapeHtml(note)}</small>` : ''}</td>
         ${scoreCell(cpu.score, cpu.measurement)}
         ${scoreCell(memory.score, memory.measurement)}
         ${scoreCell(disk.score, disk.measurement)}
@@ -465,6 +523,7 @@ export class ServerReportService {
   <div class="container">
     <h1>服务器健康巡检报告</h1>
     <p class="subtitle">生成时间: ${genDate}</p>
+    ${servers.some(server => server.monitoring) ? '<p class="subtitle">综合评分使用当前 CPU、内存及挂载点样本。监控任务状态单独显示。网络和磁盘 I/O 缺少可比样本时显示未评分。</p>' : ''}
 
     <div class="summary-cards">
       <div class="card neutral">
@@ -535,6 +594,7 @@ export class ServerReportService {
 
     let md = `# 服务器健康巡检报告\n\n`;
     md += `**生成时间:** ${genDate}\n\n`;
+    if (servers.some(server => server.monitoring)) md += '综合评分使用当前 CPU、内存及挂载点样本。监控任务状态单独显示。\n\n';
 
     md += `## 概览\n\n`;
     md += `| 项目 | 数量 |\n`;

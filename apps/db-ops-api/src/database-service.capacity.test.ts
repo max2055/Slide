@@ -33,6 +33,14 @@ it.each(['oracle', 'dameng'] as const)('R12 %s adds permanent allocations before
   });
   expect(execute.mock.calls[0][0]).toContain('DBA_DATA_FILES');
   expect(execute.mock.calls[0][0]).not.toContain('DBA_FREE_SPACE');
+  const segmentSql = execute.mock.calls[1][0];
+  if (dbType === 'oracle') {
+    expect(segmentSql).toMatch(/ORDER BY size_gb DESC\s*\) WHERE ROWNUM <= 20 ORDER BY size_gb DESC/);
+    expect(segmentSql).not.toContain('FETCH FIRST');
+  } else {
+    expect(segmentSql).toContain('AND OWNER = USER');
+    expect(segmentSql).toContain('FETCH FIRST 20 ROWS ONLY');
+  }
 });
 
 it('R12 unreadable allocation does not become zero or hide independently available segments', async () => {
@@ -51,4 +59,27 @@ it('R12 a valid MySQL zero remains a numeric observation', async () => {
   expect(await databaseService.getCapacityInfo(id)).toMatchObject({
     total_size_gb: 0, databases: [], top_tables: [], source: expect.stringContaining('估算'),
   });
+});
+
+it('reports a missing diagnosis connection without inventing a capacity reading', async () => {
+  const issue = vi.fn();
+  expect(await databaseService.getCapacityInfo(id, issue)).toBeNull();
+  expect(issue).toHaveBeenCalledWith('not-connected');
+});
+
+it('reports a known but unavailable structure source distinctly from a failed read', async () => {
+  const query = vi.fn().mockRejectedValueOnce(Object.assign(new Error('private source detail'), { code: '42501' }));
+  const issue = vi.fn();
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    connections.set(id, { id, connected: true, db_type: 'postgresql', pgClient: { query } });
+    expect(await databaseService.getSchemaObjects(id, issue)).toBeNull();
+    expect(issue).toHaveBeenCalledWith('source-forbidden');
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private source detail');
+    connections.set(id, { id, connected: true, db_type: 'postgresql', pgClient: null });
+    expect(await databaseService.getSchemaObjects(id, issue)).toBeNull();
+    expect(issue).toHaveBeenLastCalledWith('source-unavailable');
+  } finally {
+    log.mockRestore();
+  }
 });

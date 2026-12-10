@@ -49,13 +49,13 @@ export class LegacyRuntimeLogs extends LitElement {
       ></app-empty-state>
       <div class="empty-state-actions">
         ${this.access === 'allowed'
-          ? html`<a class="btn" href=${`${this.basePath}/health?view=observations`}>打开平台观测</a>`
+          ? html`<a class="btn" href=${`${this.basePath}/health?view=observations`}>打开运行日志</a>`
           : this.access === 'unavailable'
             ? html`<span class="muted" role="status">暂时无法确认平台观测权限。</span>
                 <button type="button" class="btn btn-refresh" @click=${this.readAccess}>重试</button>`
             : html`<span class="muted" role="status">${this.access === 'loading'
                 ? '正在确认平台观测权限…'
-                : '查看平台观测需要相应权限，请联系管理员。'}</span>`}
+                : '查看运行日志需要相应权限，请联系管理员。'}</span>`}
       </div>
     </section>`;
   }

@@ -1,3 +1,4 @@
+import { monitoringFilter, monitoringOptions } from '../components/resource-monitoring-status.js';
 import { captureListReturn, restoredListState } from '../components/resource-detail-context.js';
 import { hasListPermission } from '../components/resource-list-access.js';
 import { readCurrentPermissions } from '../permissions.js';
@@ -9,7 +10,7 @@ import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { LitElement, html, css, nothing } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { sharedResourceToolbarStyles } from "../../styles/shared-resource-toolbar-styles.ts";
-import { customElement, state } from "lit/decorators.js";
+import { customElement, property, state } from "lit/decorators.js";
 import "../components/app-dialog.js";
 import "../components/app-form-field.js";
 import "../components/app-badge.js";
@@ -78,6 +79,7 @@ function canonicalOsKey(value: string | null | undefined): "kylin" | "rhel" | "c
 
 @customElement("servers-page")
 export class ServersPage extends LitElement {
+  @property({ attribute: false }) slideMonitoring = true;
   static styles = [sharedFieldStyles, sharedBtnStyles, sharedResourceToolbarStyles, css`
     :host {
       display: block;
@@ -243,7 +245,8 @@ export class ServersPage extends LitElement {
   @state() private _testConnectionMessage = "";
   @state() private _testConnectionSuccess: boolean | null = null;
   @state() private _osFilter = restoredListState('server')?.state.os ?? "all";
-  @state() private _statusFilter = restoredListState('server')?.state.status ?? "all";
+  @state() private _connectionFilter = restoredListState('server')?.state.status ?? 'all';
+  @state() private _statusFilter = monitoringFilter(restoredListState('server')?.state.monitoring);
   @state() private _environmentFilter = restoredListState('server')?.state.environment ?? "all";
   @state() private _relationFilter = restoredListState('server')?.state.relation ?? "all";
 
@@ -655,28 +658,8 @@ export class ServersPage extends LitElement {
     }
   }
 
-  private _statusBadgeVariant(status: string) {
-    switch (status) {
-      case "online": return "ok";
-      case "offline": return "muted";
-      case "error": return "danger";
-      case "unreachable": return "warn";
-      default: return "muted";
-    }
-  }
-
-  private _statusLabel(status: string) {
-    switch (status) {
-      case "online": return "在线";
-      case "offline": return "离线";
-      case "error": return "异常";
-      case "unreachable": return "不可达";
-      default: return status;
-    }
-  }
-
   private _navigateToDetail(serverId: number) {
-    captureListReturn(this, 'server', serverId, { search: this._searchQuery, os: this._osFilter, status: this._statusFilter, environment: this._environmentFilter, relation: this._relationFilter });
+    captureListReturn(this, 'server', serverId, { search: this._searchQuery, os: this._osFilter, status: this._connectionFilter, monitoring: this._statusFilter, environment: this._environmentFilter, relation: this._relationFilter });
     window.dispatchEvent(new CustomEvent("slide-navigate", {
       detail: { tab: "server-detail", serverId },
     }));
@@ -685,7 +668,7 @@ export class ServersPage extends LitElement {
   private get _filteredServers(): ServerRow[] {
     return this._servers.filter((srv) =>
       (this._osFilter === "all" || canonicalOsKey(srv.os_type) === this._osFilter) &&
-      (this._statusFilter === "all" || srv.status === this._statusFilter) &&
+      (this._connectionFilter === "all" || srv.status === this._connectionFilter) &&
       (this._environmentFilter === "all" || (srv.environment ?? "unknown") === this._environmentFilter) &&
       (this._relationFilter === "all" || (this._relationFilter === "linked"
         ? Number(srv.related_instance_count ?? 0) > 0
@@ -694,13 +677,14 @@ export class ServersPage extends LitElement {
   }
 
   private get _activeFilterCount(): number {
-    return [this._searchQuery.trim(), this._osFilter, this._statusFilter, this._environmentFilter, this._relationFilter]
+    return [this._searchQuery.trim(), this._osFilter, this._connectionFilter, this._statusFilter, this._environmentFilter, this._relationFilter]
       .filter((value) => Boolean(value) && value !== "all").length;
   }
 
   private _resetFilters() {
     this._searchQuery = "";
     this._osFilter = "all";
+    this._connectionFilter = "all";
     this._statusFilter = "all";
     this._environmentFilter = "all";
     this._relationFilter = "all";
@@ -709,7 +693,7 @@ export class ServersPage extends LitElement {
   private _getColumns() {
     return [
       { key: "host", label: "主机名称" }, { key: "address", label: "地址" },
-      { key: "version", label: "系统版本" }, { key: "health", label: "观测健康" },
+      { key: "version", label: "系统版本" },
       { key: "actions", label: "操作", width: "14rem" },
     ];
   }
@@ -718,13 +702,11 @@ export class ServersPage extends LitElement {
     return this._filteredServers.map((srv) => {
       return {
         id: srv.id, type: canonicalOsLabel(srv.os_type), version: srv.os_version,
-        searchValues: [srv.label, srv.host, srv.os_type, srv.status, this._statusLabel(srv.status)],
+        searchValues: [srv.label, srv.host, srv.os_type],
         host: html`<span class="resource-name"><button class="btn-ghost" title=${srv.label?.trim() || srv.host} @click=${() => this._navigateToDetail(srv.id)}>${srv.label?.trim() || srv.host}</button><span class="full-value" aria-hidden="true">${srv.label?.trim() || srv.host}</span></span>${srv.credential_type === "key" ? html`<app-badge variant=${srv.host_key_fingerprint ? "ok" : "warn"}>${srv.host_key_fingerprint ? "SSH 指纹校验" : srv.ssh_trust_mode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}`,
         address: `${srv.host}:${srv.port ?? 22}`,
         label: srv.label || html`<span style="color:var(--muted);">—</span>`,
         os_type: html`<app-badge variant="muted">${canonicalOsLabel(srv.os_type)}</app-badge>`,
-        status: html`<app-badge variant="${this._statusBadgeVariant(srv.status)}">${this._statusLabel(srv.status)}</app-badge>`,
-        last_collection: html`<span style="font-size:var(--text-sm);color:var(--muted);">${this._formatLastCheck(srv.last_check_at)}</span>`,
         actions: html`
           <div class="actions">
             <button class="btn-sm" data-resource-detail-id=${srv.id} @click=${() => this._navigateToDetail(srv.id)}>详情</button>
@@ -734,20 +716,6 @@ export class ServersPage extends LitElement {
           </div>`,
       };
     });
-  }
-
-  private _formatLastCheck(lastCheckAt: string | null): string {
-    if (!lastCheckAt) return "--";
-    const diffMs = Date.now() - new Date(lastCheckAt).getTime();
-    const seconds = Math.floor(diffMs / 1000);
-    if (seconds < 60) return "刚刚";
-    const minutes = Math.floor(seconds / 60);
-    if (minutes < 60) return `${minutes} 分钟前`;
-    const hours = Math.floor(minutes / 60);
-    if (hours < 24) return `${hours} 小时前`;
-    const days = Math.floor(hours / 24);
-    if (days < 7) return `${days} 天前`;
-    return new Date(lastCheckAt).toLocaleDateString("zh-CN");
   }
 
   override render() {
@@ -810,9 +778,11 @@ export class ServersPage extends LitElement {
               <option value="all">全部操作系统</option>
               ${CANONICAL_OS_OPTIONS.map((option) => html`<option value=${option.value}>${option.label}</option>`)}
             </select>
-            <select class="form-select filter-select" aria-label="Status filter" .value=${this._statusFilter} @change=${(e: Event) => (this._statusFilter = (e.target as HTMLSelectElement).value)}>
-              <option value="all">全部状态</option>
-              <option value="online">在线</option><option value="offline">离线</option><option value="unreachable">不可达</option><option value="error">异常</option>
+            <select class="form-select filter-select" aria-label="Slide 连接状态（登记）筛选" .value=${this._connectionFilter} @change=${(e: Event) => (this._connectionFilter = (e.target as HTMLSelectElement).value)}>
+              <option value="all">全部 Slide 连接状态（登记）</option><option value="online">在线</option><option value="offline">离线</option><option value="unreachable">不可达</option><option value="error">异常</option>
+            </select>
+            <select class="form-select filter-select" aria-label="监控状态筛选" .value=${monitoringFilter(this._statusFilter, this.slideMonitoring)} @change=${(e: Event) => (this._statusFilter = monitoringFilter((e.target as HTMLSelectElement).value))}>
+              ${monitoringOptions(this.slideMonitoring).map(([key, label]) => html`<option value=${key}>${label}</option>`)}
             </select>
             <select class="form-select filter-select" aria-label="Environment filter" .value=${this._environmentFilter} @change=${(e: Event) => (this._environmentFilter = (e.target as HTMLSelectElement).value)}>
               <option value="all">全部环境</option>
@@ -843,7 +813,7 @@ export class ServersPage extends LitElement {
               : nothing}
           </div>
           ${rows.length > 0
-            ? html`<resource-metrics-table resourceType="server" @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this._searchQuery} .columns=${columns} .entries=${rows} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this._navigateToDetail(e.detail.id)}></resource-metrics-table>`
+            ? html`<resource-metrics-table resourceType="server" .slideMonitoring=${this.slideMonitoring} .statusFilter=${monitoringFilter(this._statusFilter, this.slideMonitoring)} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this._searchQuery} .columns=${columns} .entries=${rows} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this._navigateToDetail(e.detail.id)}></resource-metrics-table>`
             : html`<app-empty-state title="无匹配服务器" description="尝试更换搜索关键词" icon="search"></app-empty-state>`}
         </div>
 
@@ -863,7 +833,7 @@ export class ServersPage extends LitElement {
     const originalOs = this._editOriginalOs;
 
     return html`
-      <resource-editor-shell .heading=${title} .caption=${`${this._form.label || this._form.host || '新资源'} · ${this._form.os_type} · ${this._form.host}:${this._form.port}`} .activeTab=${this.editorTab} .busy=${this._isSubmitting}
+      <resource-editor-shell .heading=${title} .caption=${`${this._form.label || this._form.host || '新资源'} · ${this._form.os_type} · ${this._form.host}:${this._form.port}`} .activeTab=${this.editorTab} .busy=${this._isSubmitting} .slideMonitoring=${this.slideMonitoring}
         @editor-close=${this._closeDialog} @editor-tab-change=${(event: CustomEvent<string>) => { this.editorTab = event.detail; }}>
         ${this._editingId ? html`<button slot="actions" class="btn btn-ghost" @click=${() => this._confirmEditorLeave(() => this._navigateToDetail(this._editingId!))}>查看资源详情 ↗</button>` : nothing}
         <app-card slot="basic"><h2 slot="header">连接与识别</h2><div class="form-grid">
@@ -963,15 +933,15 @@ export class ServersPage extends LitElement {
               ${this._testingConnection ? "测试中..." : "测试连接"}
             </button>
             <button class="btn" @click=${this._closeDialog}>取消</button>
-            <button class="btn" @click=${() => this._handleSubmit(true)} .disabled=${this._isSubmitting}>保存连接并配置采集</button>
+            ${this.slideMonitoring ? html`<button class="btn" @click=${() => this._handleSubmit(true)} .disabled=${this._isSubmitting}>保存连接并配置采集</button>` : nothing}
             <button class="btn-primary" @click=${() => void this._handleSubmit()} .disabled=${this._isSubmitting}>
               ${this._isSubmitting ? "保存中..." : "保存"}
             </button>
           </div>
         </div>
         </app-card>
-        <div slot="collection"><resource-collection-section mode="edit" resourceType="server" .resourceId=${this._editingId ?? 0} .connectionPending=${this.connectionPending}></resource-collection-section>
-          ${this.connectionPending ? html`<button class="btn-primary" .disabled=${this._isSubmitting} @click=${() => this._handleSubmit(true)}>保存连接并配置采集</button>` : nothing}</div>
+        ${this.slideMonitoring ? html`<div slot="collection"><resource-collection-section mode="edit" resourceType="server" .resourceId=${this._editingId ?? 0} .connectionPending=${this.connectionPending}></resource-collection-section>
+          ${this.connectionPending ? html`<button class="btn-primary" .disabled=${this._isSubmitting} @click=${() => this._handleSubmit(true)}>保存连接并配置采集</button>` : nothing}</div>` : nothing}
       </resource-editor-shell>
     `;
   }

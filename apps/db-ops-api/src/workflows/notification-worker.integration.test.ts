@@ -114,3 +114,32 @@ it('treats SMTP already accepted before cancellation as in flight, without new a
     await smtp.close();
   }
 }, 10000);
+
+
+it('leaves old alert attempts untouched after cutover while business reports still reach SMTP', async () => {
+  vi.stubEnv('SLIDE_HERTZBEAT_MONITORING_CUTOVER', 'true');
+  const smtp = await smtpRecipient();
+  const registry = new JobRegistry();
+  const gate = testDeliveryGate();
+  const snapshot = vi.spyOn(gate, 'snapshot');
+  const getAlertById = vi.fn();
+  registerNotificationHandlers(registry, { getAlertById, getChannelById: async () => smtp.channel },
+    new NotificationService(), { getReportById: async () => ({ id: 1, name: 'report', status: 'completed' }) as any }, gate);
+  const alert = new WorkerRuntime(new LeaseStore('notification.deliver'), 'old-alert', 3);
+  const report = new WorkerRuntime(new LeaseStore('report.notify'), 'report', 3);
+  try {
+    await alert.runOnce((job, context) => registry.execute(job, context));
+    expect(getAlertById).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(smtp.messages).toHaveLength(0);
+
+    expect(await report.runOnce((job, context) => registry.execute(job, context))).toBe('completed');
+    expect(snapshot).toHaveBeenCalledOnce();
+    expect(smtp.messages).toHaveLength(1);
+  } finally {
+    await alert.shutdown();
+    await report.shutdown();
+    await smtp.close();
+    vi.unstubAllEnvs();
+  }
+});

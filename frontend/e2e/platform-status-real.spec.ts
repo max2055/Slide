@@ -94,7 +94,7 @@ test('#436 real login, API authorization, database revocation and production pag
   const token = body.token || body.accessToken;
   expect(typeof token).toBe('string');
   const headers = { authorization: `Bearer ${token}` };
-  const endpoints = ['/api/health/overview', '/api/platform/observations', '/api/agent/security/sandbox'];
+  const endpoints = ['/api/platform/status', '/api/platform/self-check', '/api/platform/observations', '/api/agent/security/sandbox'];
   for (const endpoint of endpoints) {
     const denied = await request.get(`${api}${endpoint}`); expect([401, 403]).toContain(denied.status());
     const allowed = await request.get(`${api}${endpoint}`, { headers }); expect(allowed.status()).toBe(200);
@@ -108,10 +108,12 @@ test('#436 real login, API authorization, database revocation and production pag
   }, token);
   await page.goto('/health?view=sandbox');
   await expect(page.locator('agent-sandbox-status-page')).toBeVisible();
-  await page.getByRole('tab', { name: '平台观测', exact: true }).click();
-  await expect(page.locator('platform-observations-page')).toBeVisible();
-  await page.getByRole('tab', { name: '平台自检', exact: true }).click();
+  await page.getByRole('tab', { name: '运行状态', exact: true }).click();
   await expect(page.locator('health-center-page')).toBeVisible();
+  await page.getByRole('button', { name: '运行自检' }).click();
+  await expect(page.getByRole('region', { name: '自检结果' }).getByRole('table')).toBeVisible();
+  await page.getByRole('link', { name: '平台排障' }).click();
+  await expect(page.locator('platform-observations-page')).toBeVisible();
   // Revoke in the actual database; the SAME JWT must fail immediately.
   await db.execute('DELETE FROM role_permissions WHERE role_id=?', [roleId]);
   for (const endpoint of endpoints) {
@@ -124,7 +126,7 @@ test('#436 real login, API authorization, database revocation and production pag
     localStorage.setItem('permissions', JSON.stringify(permissions));
     window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions } }));
   }, permissions);
-  await expect(page.locator('platform-status-page app-empty-state')).toHaveAttribute('title', '无权限访问平台状态');
+  await expect(page.getByRole('main').locator('app-empty-state')).toHaveAttribute('title', '当前账号无权访问此页面');
   await expect(page.locator('platform-status-page').locator('health-center-page,platform-observations-page,agent-sandbox-status-page')).toHaveCount(0);
   report.checks.push('real permission response applied through production permissions event; no child mounted');
   // A client that lies about permissions still cannot bypass the API.
@@ -132,6 +134,6 @@ test('#436 real login, API authorization, database revocation and production pag
     window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: ['config:view'] } }));
   });
   await expect(page.locator('health-center-page')).toBeVisible();
-  expect((await request.get(`${api}/api/health/overview`, { headers })).status()).toBe(403);
+  expect((await request.get(`${api}/api/platform/status`, { headers })).status()).toBe(403);
   await page.close();
 });

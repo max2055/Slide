@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { dbConnection } from './db-connection.js';
 import * as metricRead from './metrics/consumers/resource-api.js';
+import * as monitorRead from './monitoring/hertzbeat/report-monitoring.js';
 import { serverDatabaseService, type ServerRow } from './server-database-service.js';
 import { scoreNetwork, scoreReachability, ServerReportService, type ServerReportEntry } from './server-report-service.js';
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 
 describe('server report health dimensions', () => {
   it('treats missing network evidence as unknown and zero errors as healthy', () => {
@@ -208,4 +212,34 @@ it('scores formally measured rates and keeps load separate from missing I/O (#11
   expect((await service.generateReport()).servers[0]).toMatchObject({
     network_score: null, metrics_summary: { network_errors_per_second: null, network_drops_per_second: null },
   });
+});
+
+
+it('scores verified CPU, memory and mounts and leaves an unbound server unscored', async () => {
+  vi.stubEnv('SLIDE_HERTZBEAT_MONITORING_CUTOVER', 'true');
+  const now = new Date('2026-12-09T12:00:00.000Z');
+  vi.spyOn(dbConnection, 'getPool').mockReturnValue({} as NonNullable<ReturnType<typeof dbConnection.getPool>>);
+  vi.spyOn(serverDatabaseService, 'getAllServers').mockResolvedValue([
+    { id: 71, host: 'bound.fixture.invalid', status: 'offline' } as ServerRow,
+    { id: 72, host: 'unbound.fixture.invalid', status: 'online' } as ServerRow,
+  ]);
+  const old = vi.spyOn(metricRead, 'resourceMetricRead');
+  const sample = (group: string, field: string, value: number, dimension: string | null = null) => ({
+    group, field, value, label: field, unit: null, dimension, observedAt: now.toISOString(), status: 'available' as const,
+  });
+  vi.spyOn(monitorRead, 'readReportMonitoring').mockImplementation(async ({ id }) => ({
+    source: 'hertzbeat', task: id === 71 ? 'up' : null, status: id === 71 ? 'available' : 'unbound', truncated: false,
+    samples: id === 71 ? [sample('cpu', 'usage', 0), sample('cpu', 'cores', 1), sample('cpu', 'load', 2.5),
+      sample('memory', 'usage', 55), sample('disk-free', 'usage', 19, '/'), sample('disk-free', 'usage', 90, '/var')] : [],
+  }));
+
+  const data = await new ServerReportService(() => now).generateReport();
+
+  expect(old).not.toHaveBeenCalled();
+  expect(data).toMatchObject({ critical_count: 1, unknown_count: 1 });
+  expect(data.servers.find(row => row.host === 'bound.fixture.invalid')).toMatchObject({
+    status: '监控任务正常', disk_score: 20, cpu_score: 100, load_score: 20, network_score: null,
+    metrics_summary: { cpu_usage_pct: 0, disk_usage_pct: 90 },
+  });
+  expect(data.servers.find(row => row.host === 'unbound.fixture.invalid')).toMatchObject({ status: '未关联监控', overall_score: null });
 });

@@ -1,0 +1,113 @@
+<main #viewerContent aria-label="指标与趋势">
+  <p *ngIf="errorMessage" class="viewer-status" role="alert">{{ errorMessage }}</p>
+  <p *ngIf="catalogNotice && !errorMessage" class="viewer-status" role="status">{{ catalogNotice }}</p>
+  <p *ngIf="!presented && !errorMessage" class="viewer-status" role="status">正在读取指标配置…</p>
+
+  <header *ngIf="presented && !errorMessage" class="viewer-toolbar">
+    <div *ngIf="view === 'history' && (shownHistoryPanels.length || focusedPanel)" class="time-presets" role="group" aria-label="趋势时间范围">
+      <button *ngFor="let preset of presets" type="button" [attr.aria-pressed]="range === preset.range"
+        (click)="selectRange(preset.range)">{{ preset.label }}</button>
+    </div>
+    <div class="viewer-refresh">
+      <select #refreshSelect aria-label="自动刷新间隔" (change)="setRefreshInterval(+refreshSelect.value)">
+        @for (seconds of refreshOptions; track seconds) {
+          <option [value]="seconds" [selected]="seconds === refreshInterval">
+            {{ !seconds ? '关闭自动刷新' : seconds === refreshInterval ? '自动刷新 ' + refreshIn + ' 秒' : '设置 ' + seconds + ' 秒自动刷新' }}
+          </option>
+        }
+      </select>
+      <button type="button" nz-button nzType="primary" nz-tooltip [nzTooltipTitle]="view === 'live' ? '刷新数据' : '刷新趋势'"
+        [attr.aria-label]="view === 'live' ? '刷新数据' : '刷新趋势'" (click)="requestRefresh()">
+        <i nz-icon nzType="sync" aria-hidden="true"></i>
+      </button>
+    </div>
+  </header>
+
+  <section *ngIf="presented && view === 'live' && !errorMessage" class="live-panels" data-testid="hertzbeat-live" aria-label="实时数据">
+    <nz-card *ngIf="monitorTask as task" nzTitle="监控任务信息" nzHoverable class="viewer-task">
+      <div class="viewer-task-heading">
+        <h2 *ngIf="task.name">{{ task.name }}</h2>
+        <nz-tag [attr.data-status]="task.status">
+          <i *ngIf="taskStatus[task.status].icon as icon" nz-icon [nzType]="icon" aria-hidden="true"></i>
+          {{ taskStatus[task.status].label }}
+        </nz-tag>
+      </div>
+      <nz-descriptions nzBordered [nzColumn]="{ xxl: 2, xl: 2, lg: 2, md: 1, sm: 1, xs: 1 }">
+        <nz-descriptions-item nzTitle="ID"><span class="viewer-task-id">{{ task.id }}</span></nz-descriptions-item>
+        <nz-descriptions-item nzTitle="监控周期">
+          {{ task.cronExpression || (task.intervalSeconds === null ? '未知' : task.intervalSeconds + 's') }}
+        </nz-descriptions-item>
+        <nz-descriptions-item nzTitle="Instance" [nzSpan]="2">
+          {{ task.instance || '—' }}
+        </nz-descriptions-item>
+        <nz-descriptions-item nzTitle="标签" [nzSpan]="2">
+          <span class="viewer-task-labels">
+            @for (label of task.labels ?? []; track label.name) {
+              <nz-tag>{{ label.name }}{{ label.value ? ': ' + label.value : '' }}</nz-tag>
+            } @empty {
+              —
+            }
+          </span>
+        </nz-descriptions-item>
+        <nz-descriptions-item nzTitle="描述" [nzSpan]="2">
+          <span class="viewer-task-description">{{ task.description || '—' }}</span>
+        </nz-descriptions-item>
+        <nz-descriptions-item nzTitle="创建时间">{{ task.createdAt || '—' }}</nz-descriptions-item>
+        <nz-descriptions-item nzTitle="编辑时间">{{ task.updatedAt || '—' }}</nz-descriptions-item>
+      </nz-descriptions>
+      @if (task.annotations?.length) {
+        <h3 class="viewer-task-annotations">注解</h3>
+        <nz-descriptions nzBordered [nzColumn]="1" nzSize="small">
+          @for (annotation of task.annotations; track annotation.name) {
+            <nz-descriptions-item [nzTitle]="annotation.name">{{ annotation.value }}</nz-descriptions-item>
+          }
+        </nz-descriptions>
+      }
+    </nz-card>
+    @for (panel of livePanels; track panel) {
+      <div #sourcePanel class="live-panel" [attr.data-panel]="panel.id">
+        @if (panel.loaded) {
+          <app-monitor-data-table [group]="panel.group" [metric]="panel.metric" [refreshRevision]="panel.revision"
+            (trend)="showHistory($event)"></app-monitor-data-table>
+        } @else {
+          <nz-card [nzTitle]="panel.label"><div class="viewer-placeholder" aria-hidden="true"></div></nz-card>
+        }
+      </div>
+    } @empty {
+      <p class="viewer-status" role="status">此资源暂无可查询的实时数据。</p>
+    }
+  </section>
+
+  <section *ngIf="presented && view === 'history' && !errorMessage" class="history-panels" data-testid="hertzbeat-history" aria-label="历史趋势">
+    @if (focusedPanel; as panel) {
+      <section class="history-focus" aria-labelledby="history-focus-title">
+        <div class="focus-heading">
+          <h2 id="history-focus-title">{{ rowDimension !== undefined ? '当前行趋势' : '当前指标趋势' }}</h2>
+          <button type="button" class="trend" (click)="clearFocus()">返回全部趋势</button>
+        </div>
+        <div #sourcePanel class="history-panel" [attr.data-panel]="panel.id">
+          @if (panel.loaded) {
+            <app-monitor-data-chart [metric]="panel.metric" [groupLabel]="panel.groupLabel" [timePeriod]="panel.range" [rowDimension]="rowDimension"
+              [refreshRevision]="panel.revision" (clearRowTrend)="clearRowTrend()"></app-monitor-data-chart>
+          } @else {
+            <nz-card [nzTitle]="panel.label"><div class="viewer-chart" aria-hidden="true"></div></nz-card>
+          }
+        </div>
+      </section>
+    }
+
+    <div *ngIf="shownHistoryPanels.length" class="history-grid">
+      @for (panel of shownHistoryPanels; track panel) {
+        <div #sourcePanel class="history-panel" [attr.data-panel]="panel.id">
+          @if (panel.loaded) {
+            <app-monitor-data-chart [metric]="panel.metric" [groupLabel]="panel.groupLabel" [timePeriod]="panel.range"
+              [refreshRevision]="panel.revision"></app-monitor-data-chart>
+          } @else {
+            <nz-card><div class="viewer-chart"><span class="chart-placeholder-title">{{ panel.label }}</span></div></nz-card>
+          }
+        </div>
+      }
+    </div>
+    <p *ngIf="!shownHistoryPanels.length && !focusedPanel" class="viewer-status" role="status">此资源暂无可查询的历史指标。</p>
+  </section>
+</main>

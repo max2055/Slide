@@ -1,0 +1,58 @@
+{
+  "mysql": {
+    "database_size": {
+      "field": "size_bytes",
+      "label": "可见业务库表及索引大小",
+      "labelEn": "Visible user tables and indexes",
+      "unit": "B",
+      "priority": 90,
+      "sql": "SELECT SUM(CAST(DATA_LENGTH AS DECIMAL(30,0)) + INDEX_LENGTH) AS size_bytes FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')"
+    }
+  },
+  "postgresql": {
+    "database_size": {
+      "field": "size_bytes",
+      "label": "当前数据库大小",
+      "labelEn": "Current database size",
+      "unit": "B",
+      "priority": 90,
+      "sql": "SELECT pg_database_size(current_database()) AS size_bytes"
+    },
+    "instance_uptime": {
+      "field": "uptime_seconds",
+      "label": "实例运行时长",
+      "labelEn": "Instance uptime",
+      "unit": "s",
+      "priority": 91,
+      "sql": "SELECT FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - pg_postmaster_start_time()))) AS uptime_seconds"
+    }
+  },
+  "oracle": {
+    "instance_uptime": {
+      "field": "uptime_seconds",
+      "label": "实例运行时长",
+      "labelEn": "Instance uptime",
+      "unit": "s",
+      "priority": 91,
+      "sql": "SELECT FLOOR((SYSDATE - STARTUP_TIME) * 86400) AS \"uptime_seconds\" FROM SYS.V_$INSTANCE"
+    }
+  },
+  "dm": {
+    "database_size": {
+      "field": "size_bytes",
+      "label": "永久数据文件已分配容量",
+      "labelEn": "Allocated permanent data files",
+      "unit": "B",
+      "priority": 90,
+      "sql": "SELECT SUM(BYTES) AS \"size_bytes\" FROM DBA_DATA_FILES"
+    },
+    "instance_uptime": {
+      "field": "uptime_seconds",
+      "label": "实例运行时长",
+      "labelEn": "Instance uptime",
+      "unit": "s",
+      "priority": 91,
+      "sql": "SELECT DATEDIFF(SECOND, START_TIME, SYSDATE) AS \"uptime_seconds\" FROM V$INSTANCE"
+    }
+  }
+}

@@ -1,5 +1,5 @@
 import { LitElement, html, css, nothing } from "lit";
-import { customElement, state } from "lit/decorators.js";
+import { customElement, property, state } from "lit/decorators.js";
 import { apiClient, authFetch, SESSION_EXPIRED_EVENT } from "../../../api/index.js";
 import type { NotificationDeliveryList } from "../../../api/generated/public-api.js";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
@@ -72,6 +72,7 @@ function isReceiptRow(row: unknown): row is ReceiptRow {
 
 @customElement("notification-deliveries")
 export class NotificationDeliveries extends LitElement {
+  @property({ attribute: false }) archived = false;
   static styles = [
     sharedBtnStyles,
     css`
@@ -328,16 +329,16 @@ export class NotificationDeliveries extends LitElement {
     return html`
       <app-card variant="default">
         <div slot="header" class="header-title">
-          <span>投递回执</span>
+          <span>${this.archived ? '历史告警投递回执' : '投递回执'}</span>
           ${!this.busy && !this.error && this.rows.length ? html`<span class="header-count">${this.rows.length} 条</span>` : nothing}
         </div>
         <button slot="header" class="btn btn-refresh" .disabled=${this.busy} @click=${this.load}>
           刷新投递回执
         </button>
-        <p class="hint">未知结果需先核对原投递。重放沿用原投递身份；维护抑制的历史消息不补发。</p>
+        <p class="hint">${this.archived ? "保留切换前的回执和尝试记录。" : "未知结果需先核对原投递。重放沿用原投递身份，维护抑制的历史消息不补发。"}</p>
         ${this.busy ? html`<div class="status-box" role="status">加载投递回执…</div>`
         : this.error ? html`<div role="alert" class="error-box"><p class="error">${this.error}</p></div>`
-        : !this.rows.length ? html`<app-empty-state title="暂无可查看的投递回执" description="通知触发并执行投递后，回执记录将显示在这里。"></app-empty-state>`
+        : !this.rows.length ? html`<app-empty-state title="暂无可查看的投递回执" .description=${this.archived ? "" : "通知触发并执行投递后，回执记录将显示在这里。"}></app-empty-state>`
         : html`
           <div class="scroll">
             <table>
@@ -352,7 +353,9 @@ export class NotificationDeliveries extends LitElement {
               </thead>
               <tbody>
                 ${this.rows.map((r) => {
-                  const stateCode = r.delivery?.state ?? r.job_state;
+                  const savedState = r.delivery?.state ?? r.job_state;
+                  const stopped = this.archived && ['queued', 'ready', 'retry', 'retryable'].includes(savedState);
+                  const stateCode = stopped ? '切换后已停止' : savedState;
                   const errCode = r.restriction_reason ?? r.delivery?.error_code ?? r.error_code;
                   const latestAttempt = r.attempts?.[0];
                   const latestAttemptTime = latestAttempt?.finished_at ?? latestAttempt?.created_at ?? r.delivery?.updated_at ?? null;

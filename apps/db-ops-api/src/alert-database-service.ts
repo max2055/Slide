@@ -398,7 +398,7 @@ class AlertDatabaseService {
       `;
       const params: any[] = [...baseWhere.params];
 
-      sql += ' ORDER BY created_at DESC';
+      sql += ' ORDER BY a.created_at DESC, a.id DESC';
 
       if (options?.limit !== undefined) {
         sql += ' LIMIT ?';

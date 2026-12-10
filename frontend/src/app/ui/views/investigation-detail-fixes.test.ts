@@ -72,6 +72,25 @@ function makeController(overrides: Record<string, unknown> = {}) {
 }
 
 describe('investigation-detail audit fixes', () => {
+  it('returns to the frozen HertzBeat event and rejects an external return URL', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const controller = makeController();
+    delete controller.detail.context;
+    const renderDetail = () => render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {},
+    }), container);
+    const returnLink = () => container.querySelector('a[aria-label="返回来源页面"]')?.getAttribute('href');
+
+    const returnTo = '/events?view=aggregate&hertzbeat=group:26';
+    controller.detail.hertzBeatSource = { capturedAt: 1796746234762, returnTo, members: [] };
+    renderDetail();
+    expect(returnLink()).toBe(returnTo);
+
+    controller.detail.hertzBeatSource.returnTo = '//external.example/events';
+    renderDetail();
+    expect(returnLink()).toBe('/workbench?workspaceTab=investigations');
+  });
+
   it('keeps step 2 unfinished on partial/unknown results, exposes reconciliation info, and preserves entry returnTo', () => {
     const container = document.createElement('div');
     document.body.append(container);

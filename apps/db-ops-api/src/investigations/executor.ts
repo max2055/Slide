@@ -1,9 +1,11 @@
+import { hertzBeatAnalysisSnapshot, readHertzBeatInvestigationSource } from '../monitoring/hertzbeat/events-investigations.js';
 import { allocationHash, readExecutionAllocation, taskExecutionConfiguration, type FrozenExecutionAllocation, type TaskExecutionConfiguration } from './execution-allocation.js';
 import {acknowledgeSummary, parseSummaryJson, summaryRejection, responseHash as canonicalReceiptHash} from '@slide/agent-core';
 import { createHash, randomUUID } from 'node:crypto';
 import { metricDiscoveryPage } from '../metrics/consumers/discovery.js';
 import type { Pool } from 'mysql2/promise';
-import { MODEL_ANALYSIS_POLICY } from './model-analysis.js';
+import { MODEL_ANALYSIS_POLICY, MONITORING_ANALYSIS_POLICY } from './model-analysis.js';
+import { hertzBeatMonitoringCutoverEnabled } from '../monitoring/hertzbeat/cutover.js';
 import {
   AgentRunner,
   NoopHook,
@@ -38,6 +40,10 @@ import {
   type BudgetUsage,
   type BudgetReservation,
 } from './budget-ledger.js';
+import { executeToolWithPolicy } from '../tools/policy.js';
+import { readPostgresActivityTool } from './postgres-activity-tool.js';
+import { readMysqlActivityTool } from './mysql-activity-tool.js';
+import { managedPostgresEnabled, managedMysql84Enabled } from '../monitoring/hertzbeat/managed-bindings.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
 import { resolveToolResourceFromArgs } from '../tools/resource-resolver.js';
 import { redactSensitiveText } from '../security/log-redaction.js';
@@ -193,11 +199,26 @@ export function investigationToolContextResult(result: unknown, toolCallId: stri
   if (profile !== 'ops') return json;
   if ((result as any).policyDecision?.allow === false) return result;
   if ((result as any).data?.contextReference && ((result as any).data?.evidenceOmitted === true
-    || ['single_metric_v1', 'metric_window_v1', 'metric_series_v1', 'metric_discovery_v1', 'bounded_observations_v1', 'bounded_server_metrics_v1'].includes((result as any).data?.contextProjection))) return json;
+    || ['single_metric_v1', 'metric_window_v1', 'metric_series_v1', 'metric_discovery_v1', 'bounded_observations_v1', 'bounded_server_metrics_v1', 'hertzbeat_monitoring_v1'].includes((result as any).data?.contextProjection))) return json;
   const { policyDecision: _audit, ...observation } = result as Record<string, unknown>;
   const reference = { toolCallId, sha256: canonicalReceiptHash(result), bytes: Buffer.byteLength(json) };
   const data = observation.data as Record<string, any> | undefined;
   const metricRead = metricReadGuidance(result, toolName, args);
+  if (toolName === 'get_resource_observations' && data?.hertzBeatSnapshot && Buffer.byteLength(JSON.stringify(data)) <= 16384) {
+    return JSON.stringify({ ...observation, data: { ...data, contextReference: reference } });
+  }
+  if (data?.source === 'hertzbeat'
+    && ['query_metrics', 'get_resource_observations', 'get_server_metrics', 'get_server_alerts', 'list_active_alerts'].includes(toolName ?? '')) {
+    const projected: Record<string, unknown> = { ...data, contextProjection: 'hertzbeat_monitoring_v1', contextReference: reference };
+    // Preserve the original receipt for the evidence viewer. A model preview uses
+    // a small sample per series so the next turn can include other tool results.
+    if (Array.isArray(data.metrics)) projected.metrics = data.metrics.map(metric => ({
+      ...metric,
+      ...(Array.isArray(metric.series) ? { series: metric.series.map((series: { points: unknown[] }) => Array.isArray(series?.points) && series.points.length > 8
+        ? { ...series, points: series.points.slice(-8), receiptPointCount: series.points.length } : series) } : {}),
+    }));
+    if (Buffer.byteLength(JSON.stringify(projected)) <= 16384) return JSON.stringify({ ...observation, data: projected });
+  }
   if (toolName === 'query_metrics' && Array.isArray(data?.definitions)) {
     // Old durable discovery includes the whole policy/plan. Keep its hash but
     // expose a legal first page. New receipts already contain the bounded page.
@@ -288,6 +309,11 @@ export function investigationToolContextResult(result: unknown, toolCallId: stri
   const boundedServerMetrics = toolName === 'get_server_metrics'
     && Array.isArray(data?.latest) && data.latest.length <= 1
     && Array.isArray(data?.history) && data.history.length <= 1;
+  const directActivityLimit = toolName === 'read_mysql_activity' ? 25 : toolName === 'read_postgres_activity' ? 50 : 0;
+  if (directActivityLimit && data?.source === 'database_direct'
+    && Array.isArray(data.rows) && data.rows.length <= directActivityLimit && Buffer.byteLength(compact) <= 16384) {
+    return JSON.stringify({ ...observation, data: { ...data, contextReference: reference } });
+  }
   if ((boundedObservations || boundedServerMetrics) && Buffer.byteLength(compact) <= 16384) {
     return JSON.stringify({ ...observation, data: { ...data,
       contextProjection: boundedObservations ? 'bounded_observations_v1' : 'bounded_server_metrics_v1',
@@ -350,11 +376,12 @@ export function investigationContextMessages(messages: Message[], profile: strin
       ? { ...message, content, messageParts: undefined } : message;
   });
 }
-// Only these reviewed handlers require no browser, approval, credential read or
-// interactive session. Profile membership alone never grants background safety.
+// Reviewed read tools run only within the live authorization and immutable request scope.
 const BACKGROUND_SAFE = new Set([
   'get_instance_summary',
   'query_metrics',
+  'read_postgres_activity',
+  'read_mysql_activity',
   'list_active_alerts',
   'get_server_metrics',
   'get_server_alerts',
@@ -1029,7 +1056,8 @@ export class InvestigationExecutor {
           maxTokens: frozenAllocation.configuration.maxTokens, summaryMaxTokens: frozenAllocation.configuration.summaryMaxTokens }
           : state.runtimeContext ?? legacyContext);
       const modelPrompt = investigationPrompt(profile) + (profile.id === 'ops'
-        ? investigationToolPolicy(snapshot.resources, executionBudget) + MODEL_ANALYSIS_POLICY : '');
+        ? investigationToolPolicy(snapshot.resources, executionBudget)
+          + (hertzBeatMonitoringCutoverEnabled() ? MONITORING_ANALYSIS_POLICY : MODEL_ANALYSIS_POLICY) : '');
       await update(s => {
         s.runtimeContext = runtimeContext;
         const identity = analysisProviderIdentity(actual);
@@ -1146,6 +1174,20 @@ export class InvestigationExecutor {
         const base = runtime.toolsForActor(actor), registry = new ToolRegistry();
         for (const name of base.toolNames) registry.register(base.get(name)!);
         if (profile.version === 2) this.cases.register(registry, actor);
+        const directActivity = profile.version === 3 && managedPostgresEnabled() ? readPostgresActivityTool
+          : profile.version === 4 && managedMysql84Enabled() ? readMysqlActivityTool : undefined;
+        if (profile.id === 'ops' && directActivity) {
+          registry.register({
+            name: directActivity.name, description: directActivity.description,
+            parameters: directActivity.parameters, readOnly: true, concurrencySafe: false, exclusive: true,
+            execute: async (value, toolContext) => {
+              const { decision, result } = await executeToolWithPolicy(actor, directActivity,
+                value as Record<string, unknown>, undefined, undefined, undefined, undefined,
+                { investigationId, sessionKey: access.sessionId, signal: toolContext?.signal ?? control.signal });
+              return { ...result, policyDecision: decision };
+            },
+          });
+        }
         return registry;
       };
       const source = scopedRegistry(effective.actor),
@@ -1164,9 +1206,16 @@ export class InvestigationExecutor {
           continue;
         const contract = profile.id === 'system' ? tool : investigationToolContract(tool, snapshot.resources, executionBudget);
         if (!contract) continue;
+        const hertzBeatSnapshotTool = name === 'get_resource_observations' && snapshot.context?.externalSource === 'hertzbeat';
+        const externalParameters = hertzBeatSnapshotTool ? {
+          description: `${contract.description} hertzBeatSnapshot=true: read frozen external alert and exact-window historical evidence for this resource. Select occurrenceId for one alert, or omit to list authorized occurrences.`,
+          parameters: { ...contract.parameters, properties: { ...contract.parameters.properties,
+            hertzBeatSnapshot: { type: 'boolean' as const }, occurrenceId: { type: 'number' as const, minimum: 1 } } },
+        } : {};
         tools.register({
           ...tool,
           ...contract,
+          ...externalParameters,
           concurrencySafe: false,
           exclusive: true,
           timeoutMs: Math.min(tool.timeoutMs ?? 10_000, 10_000),
@@ -1210,11 +1259,30 @@ export class InvestigationExecutor {
               if (!liveTool?.readOnly || liveTool.requiresApproval || liveTool.ownerOnly)
                 throw new Error('INVESTIGATION_TOOL_FORBIDDEN');
               started = true;
-              const result = boundedResult(
-                await liveTool.execute(args, { ...toolContext, signal: toolContext?.signal ?? control.signal }),
-                executionBudget.maxRows,
-                executionBudget.maxBytes,
-              );
+              let output: unknown;
+              if (hertzBeatSnapshotTool && args.hertzBeatSnapshot === true) {
+                const pool = this.options.pool();
+                const target = targets[0];
+                if (!pool || !target) throw new Error('HERTZBEAT_SNAPSHOT_UNAVAILABLE');
+                const source = await readHertzBeatInvestigationSource(pool, actor, investigationId, target);
+                const occurrenceId = args.occurrenceId;
+                const members = source?.members.filter(member => occurrenceId === undefined || occurrenceId === member.eventId);
+                if (source && members?.length) {
+                  const complete = members.every(member => member.historical.status === 'available' && !member.historical.samplesExpired && !member.historical.samplesOmitted);
+                  output = { success: true, status: complete ? 'success' : 'warning',
+                    ...(members.length === 1 ? {
+                      observedFrom: new Date(members[0].historical.startMs).toISOString(),
+                      observedTo: new Date(members[0].historical.endMs).toISOString(),
+                    } : {}),
+                    data: { hertzBeatSnapshot: hertzBeatAnalysisSnapshot({ ...source, members }) } };
+                } else {
+                  output = { success: false, errorCode: 'HERTZBEAT_SNAPSHOT_UNAVAILABLE' };
+                }
+              } else {
+                const { hertzBeatSnapshot: _snapshot, occurrenceId: _occurrence, ...nativeArgs } = args;
+                output = await liveTool.execute(hertzBeatSnapshotTool ? nativeArgs : args, { ...toolContext, signal: toolContext?.signal ?? control.signal });
+              }
+              const result = boundedResult(output, executionBudget.maxRows, executionBudget.maxBytes);
               toolContext?.signal?.throwIfAborted();
               control.signal.throwIfAborted();
               await this.transaction(async c => {

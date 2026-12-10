@@ -13,9 +13,10 @@ class SchemaService {
    */
   async collectSchema(instanceId: number): Promise<{ collected: number; tables: number; columns: number } | { error: string }> {
     try {
-      const conn = databaseService.getConnection(instanceId);
-      if (!conn) {
-        return { error: '实例连接不存在，请先连接数据库实例' };
+      let conn = databaseService.getConnection(instanceId);
+      if (!conn || conn.connected === false) {
+        if (await databaseService.ensureConnectionAlive(instanceId)) conn = databaseService.getConnection(instanceId);
+        if (!conn || !conn.connected) return { error: '实例连接不存在，请先连接数据库实例' };
       }
 
       const instance = await instanceDatabaseService.getInstanceById(instanceId);

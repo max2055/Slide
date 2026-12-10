@@ -23,7 +23,7 @@ it('retains server lifecycle ownership and orders assembly before runtime creati
     'stopWorkflow = async () => await workflowRuntime.shutdown()',
     'await startup.step(() => notificationDispatchReconciler.ensure(startup.signal))',
     'await startup.step(() => enqueueReportSchedule())',
-    'await startup.step(() => workflowStore.enqueue(createCapacityConsistencyJob()))',
+    'await startup.step(() => workflowStore.enqueue(createCapacityConsistencyJob(slot)))',
     'registerCronRunHandler(workflowRegistry',
     'await startup.step(() => cronManager!.start())',
     'workflowTimer = setInterval(',
@@ -56,7 +56,7 @@ it('retains server lifecycle ownership and orders assembly before runtime creati
   const finalClose = server.slice(server.indexOf('const shutdown ='), server.indexOf("process.once('SIGTERM'"));
   expect(finalClose).toContain('await recovery.stop()');
   expect(finalClose).toContain('await fastify.close()');
-  expect(finalClose).toContain('await dbConnection.close()');
+  expect(finalClose).toContain('await Promise.all([databaseService.closeAllConnections(), dbConnection.close()])');
   expect(server).toContain("process.once('SIGTERM'");
   expect(server).toContain("process.once('SIGINT'");
   expect(server.indexOf('new WorkerLease(')).toBeLessThan(server.indexOf('const initializeApi ='));

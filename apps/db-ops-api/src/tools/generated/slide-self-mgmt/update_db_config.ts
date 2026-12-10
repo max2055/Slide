@@ -4,6 +4,8 @@
  * 更新已纳管数据库实例的配置信息
  */
 
+import { databaseMonitoringOnly } from '../../../monitoring/hertzbeat/database-snapshots.js';
+import { hertzBeatMonitoringCutoverEnabled } from '../../../monitoring/hertzbeat/cutover.js';
 import type { ActorContext } from '../../../auth/actor-context.js';
 import { encryptData } from '../../../db-connection.js';
 import { authorizeDatabaseTarget } from '../../../security/database-target-policy.js';
@@ -159,6 +161,10 @@ export const updateDbConfigTool: AnyAgentTool = {
         };
       }
 
+      if ((typedArgs.host !== undefined || typedArgs.port !== undefined) && await databaseMonitoringOnly(instanceId)) {
+        return { success: false, errorCode: 'MANAGED_MONITOR_IDENTITY_LOCKED', error: '请在 Slide 资源页维护纳管身份' };
+      }
+
       // 2. 构建更新数据
       const updateData: Record<string, unknown> = {};
       if (typedArgs.name !== undefined) updateData.name = typedArgs.name.trim();
@@ -223,7 +229,9 @@ export const updateDbConfigTool: AnyAgentTool = {
       let connectionSuccess = false;
       let connectionTestOutcome: 'not_required' | 'unavailable' | 'failed' | 'passed' = 'not_required';
 
-      if (typedArgs.host !== undefined || typedArgs.port !== undefined || typedArgs.username !== undefined || typedArgs.credential_ref !== undefined) {
+      const connectionChanged = typedArgs.host !== undefined || typedArgs.port !== undefined
+        || typedArgs.username !== undefined || typedArgs.credential_ref !== undefined;
+      if (connectionChanged && !hertzBeatMonitoringCutoverEnabled()) {
         verificationStage = 'decrypt';
         const decrypted = await instanceDatabaseService.getInstanceWithDecryptedPassword(instanceId);
         if (!decrypted) {

@@ -156,6 +156,7 @@ export interface ToolApprovalRequester {
 
 export interface ToolExecutionOptions {
   sessionKey?: string;
+  investigationId?: string;
   approvalRequester?: ToolApprovalRequester;
   signal?: AbortSignal;
   idempotencyKey?: string;
@@ -356,6 +357,7 @@ export async function executeToolWithPolicy(
     instanceId: decision.resource.instanceId,
     policyDecision: decision,
     sessionId: executionOptions?.sessionKey,
+    investigationId: executionOptions?.investigationId,
     signal: executionOptions?.signal,
     idempotencyKey: executionOptions?.idempotencyKey,
     progressCallback: executionOptions?.progressCallback,

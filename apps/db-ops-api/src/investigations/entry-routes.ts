@@ -1,3 +1,5 @@
+import { readInvestigationMetrics } from '../monitoring/hertzbeat/investigation-monitoring.js';
+import { databaseMonitoringApp } from '../monitoring/hertzbeat/database-snapshots.js';
 import type { TransactionConnection } from '../workflows/outbox-service.js';
 import { InvestigationAuthorization } from './authorization.js';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
@@ -76,6 +78,20 @@ export async function registerInvestigationEntryRoutes(app: FastifyInstance, ver
     const facts = [];
     for (const ref of context.resourceRefs) {
       const resource = { type: ref.type, id: ref.id };
+      const app = ref.type === 'instance' ? await databaseMonitoringApp(ref.id) : undefined;
+      if (app) {
+        const ids = context.metric ? [context.metric.id] : app === 'mysql' ? ['mysql.threads.connected', 'mysql.threads.running']
+          : ['postgresql.connections.total', 'postgresql.connections.by-state'];
+        try {
+          const result = await readInvestigationMetrics(actor, resource, {
+            ids, limit: 100, window: { from: Date.parse(context.from), to: Date.parse(context.to) },
+          });
+          facts.push({ ...result, source: 'hertzbeat' });
+        } catch {
+          facts.push({ source: 'hertzbeat', resource, status: 'unavailable', metrics: [] });
+        }
+        continue;
+      }
       facts.push(context.metric
         ? await metrics.observations(actor, { resource, metric: context.metric, dimensions: context.dimensions ?? {}, from: context.from, to: context.to, limit: 200 })
         : await metrics.query(actor, { resource, from: context.from, to: context.to, bucket_ms: entryQueryBucketMs(context.from, context.to), history: true, view: 'core' }));
@@ -109,10 +125,12 @@ export async function registerInvestigationEntryRoutes(app: FastifyInstance, ver
     // Validate the exact requested facts before creating anything. No model dependency.
     await read(actor, context);
     const primary = context.resourceRefs.find(r => r.role === 'primary')!;
+    const app = primary.type === 'instance' ? await databaseMonitoringApp(primary.id, undefined, true) : undefined;
+    const profileVersion = app === 'mysql' ? 4 : app === 'postgresql' ? 3 : 1;
     const title = context.sourceEventIds.length ? '事件只读调查' : context.metric ? '指标历史调查' : '资源只读调查';
     const result = await bridge.storeFor(actor).transaction(async (connection, append) => {
       const created = await bridge.createOnConnection(actor, connection, append, { title, goal: '核对所选资源与时间窗口内的授权事实，保留证据与缺口。',
-        profileId: 'ops', profileVersion: 1, resources: context.resourceRefs, idempotencyKey: key,
+        profileId: 'ops', profileVersion, resources: context.resourceRefs, idempotencyKey: key,
         context: { subject: { kind: 'resource', resource: { type: primary.type, id: primary.id } }, from: context.from, to: context.to, entry: context } });
       // Rejecting here rolls back Session, create-key and investigation together.
       await scopeOn(connection, actor, context);

@@ -1,6 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
 const { authFetch } = vi.hoisted(() => ({ authFetch: vi.fn() }));
-vi.mock('../../../api/index.js', () => ({ authFetch, apiClient:{getSessionContext:()=>1} }));
+vi.mock('../../../api/index.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../api/index.js')>(),
+  authFetch,
+  apiClient: { getSessionContext: () => 1, getToken: () => null },
+}));
 import { DatabaseLogTab } from './database-log-tab.js';
 import { SemanticMetrics } from '../components/semantic-metrics.js';
 const settle = () => new Promise(resolve => setTimeout(resolve, 20));

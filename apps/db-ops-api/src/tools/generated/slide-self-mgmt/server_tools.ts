@@ -3,6 +3,7 @@
 import type { AnyAgentTool, ToolExecutionContext } from '../../types.js';
 import { toolCatalog } from '../../catalog.js';
 import { serverDiagnosticService } from '../../../server-diagnostic-service.js';
+import { investigationMonitoringEnabled, monitoringToolFailure, readInvestigationAlerts, readInvestigationMetrics } from '../../../monitoring/hertzbeat/investigation-monitoring.js';
 
 const GROUP = 'slide_self_mgmt';
 const RANGES = ['1h', '6h', '24h', '7d', '30d'] as const;
@@ -88,7 +89,18 @@ export const getServerMetricsTool: AnyAgentTool = {
     if (id === null) return { success: false, error: 'serverId 必须为正整数', errorCode: 'INVALID_PARAMETER' };
     if (maxRows === null) return { success: false, error: 'maxRows 必须是 1-100 的整数', errorCode: 'INVALID_PARAMETER' };
     if (range !== undefined && !(RANGES as readonly string[]).includes(range)) return { success: false, error: 'range 无效', errorCode: 'TIME_RANGE_INVALID' };
-    if (args.metricName !== undefined && (typeof args.metricName !== 'string' || !/^[a-z][a-z0-9_.]{0,127}$/.test(args.metricName))) return { success: false, error: 'metricName 无效', errorCode: 'METRIC_NAME_INVALID' };
+    if (args.metricName !== undefined && (typeof args.metricName !== 'string' || !/^[a-z][a-z0-9_.-]{0,127}$/.test(args.metricName))) return { success: false, error: 'metricName 无效', errorCode: 'METRIC_NAME_INVALID' };
+    if (investigationMonitoringEnabled()) {
+      if (range === '30d') return { success: false, status: 'error', errorCode: 'HERTZBEAT_RANGE_UNAVAILABLE', error: '当前监控工具支持 1 小时、6 小时、24 小时及 7 天历史查询' };
+      try {
+        const data = await readInvestigationMetrics(context!.actor!, { type: 'server', id }, {
+          ids: typeof args.metricName === 'string' ? [args.metricName] : undefined,
+          range: range === '24h' ? '1d' : range === '7d' ? '1w' : range as '1h' | '6h' | undefined,
+          limit: maxRows, signal: context?.signal,
+        });
+        return { success: true, status: data.status === 'available' ? 'success' : 'warning', data };
+      } catch (error) { return monitoringToolFailure(error); }
+    }
     try {
       const result = await serverDiagnosticService.getMetricData(id, { metricName: args.metricName as string | undefined, range: range as any, maxRows: maxRows! }, context!.actor);
       return { success: true, data: result, summary: `服务器 #${id} 指标数据`, details: { server_id: id, freshness: result.freshness, gaps: result.gaps } };
@@ -120,6 +132,12 @@ export const getServerAlertsTool: AnyAgentTool = {
     const maxRows = limit(args);
     if (id === null) return { success: false, error: 'serverId 必须为正整数', errorCode: 'INVALID_PARAMETER' };
     if (maxRows === null) return { success: false, error: 'maxRows 必须是 1-100 的整数', errorCode: 'INVALID_PARAMETER' };
+    if (investigationMonitoringEnabled()) {
+      try {
+        const data = await readInvestigationAlerts(context!.actor!, { resource: { type: 'server', id }, activeOnly: args.activeOnly !== false, limit: maxRows });
+        return { success: true, status: data.truncated || data.partial ? 'warning' : 'success', data };
+      } catch (error) { return monitoringToolFailure(error); }
+    }
     try {
       const data = await serverDiagnosticService.getServerAlerts(id, { activeOnly: args.activeOnly !== false, maxRows });
       return { success: true, data: { alerts: data, total: data.length }, summary: `服务器 #${id} 告警 ${data.length} 条`, details: { server_id: id } };
@@ -140,6 +158,13 @@ export const analyzeServerHealthTool: AnyAgentTool = {
     if (!actorCanView(context)) return denied();
     const id = serverId(args);
     if (id === null) return { success: false, error: 'serverId 必须为正整数', errorCode: 'INVALID_PARAMETER' };
+    if (investigationMonitoringEnabled()) {
+      try {
+        const data = await readInvestigationMetrics(context!.actor!, { type: 'server', id }, { signal: context?.signal });
+        return { success: true, status: 'warning', data: { ...data, overall_health: 'unknown' },
+          summary: '已读取服务器监控样本，健康状态需结合业务阈值和告警判断' };
+      } catch (error) { return monitoringToolFailure(error); }
+    }
     try {
       const data = await serverDiagnosticService.analyzeHealth(id, context!.actor);
       return { success: true, data, summary: `服务器 #${id} 健康状态：${String(data.overall_health)}`, details: { server_id: id, freshness: data.freshness, gaps: data.gaps } };

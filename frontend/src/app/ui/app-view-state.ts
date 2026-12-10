@@ -41,6 +41,8 @@ export type AppViewState = {
   password: string;
   loginShowGatewayPassword: boolean;
   userPermissions?: Set<string>;
+  monitoringMode?: import("./controllers/monitoring-mode.js").MonitoringMode;
+  loadMonitoringMode?: () => Promise<void>;
   tab: Tab;
   serverId?: number;
   networkDeviceId?: number;

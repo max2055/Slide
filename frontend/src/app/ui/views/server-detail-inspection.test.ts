@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { authFetch, showToast } = vi.hoisted(() => ({ authFetch: vi.fn(), showToast: vi.fn() }));
-vi.mock('../../../api/index.js', () => ({ authFetch }));
+vi.mock('../../../api/index.js', async importOriginal => ({ ...await importOriginal<typeof import('../../../api/index.js')>(), authFetch }));
 vi.mock('../components/app-toast-container.js', () => ({ showToast }));
 import './server-detail.js';
 

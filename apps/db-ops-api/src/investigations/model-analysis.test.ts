@@ -5,6 +5,27 @@ import { describe, expect, it } from 'vitest';
 import { MODEL_ANALYSIS_POLICY, modelAnalysis } from './model-analysis.js';
 import { executionSummary } from './execution-summary.js';
 const b8 = JSON.parse(readFileSync(new URL('./fixtures/ops-final-b8-20261022.json', import.meta.url), 'utf8'));
+it('grounds HertzBeat claims in the named metric and rejects another sample or a stale value', () => {
+  const ref = { type: 'server', id: 9 };
+  const evidence = [{ id: 'e-current', metadata_json: { source: 'tool:current' }, raw_json: {
+    success: true, data: { source: 'hertzbeat', resource: ref, metrics: [
+      { id: 'linux.cpu.usage', unit: '%', status: 'available', rows: [{ dimension: null, value: 23 }] },
+      { id: 'linux.memory.usage', unit: '%', status: 'stale', rows: [{ dimension: null, value: 45 }] },
+      { id: 'linux.disk.usage-by-mount', unit: '%', status: 'available', dimension: { id: 'mounted' },
+        series: [{ dimension: '/data', points: [{ time: 1760000000000, value: 64 }] }] },
+    ] },
+  } }];
+  const analysis = (statement: string) => modelAnalysis(JSON.stringify({
+    analysisVersion: 1, summary: '已核对监控样本。',
+    claims: [{ statement, supportingToolCallIds: ['current'], contradictingToolCallIds: [] }],
+    hypotheses: [], unresolvedQuestions: [], recommendations: [],
+  }), evidence);
+  expect(analysis('linux.cpu.usage 23%。')).not.toBeNull();
+  expect(analysis('CPU 使用率为 23%。')).not.toBeNull();
+  expect(analysis('linux.disk.usage-by-mount 64%。')).not.toBeNull();
+  expect(analysis('linux.cpu.usage 64%。')).toBeNull();
+  expect(analysis('linux.memory.usage 45%。')).toBeNull();
+});
 describe('strict final output contract and original B8 rejection', () => {
   it('preserves the exact B8 answer as rejected, without stripping evidenceGaps or publishing raw assertions', () => {
     expect(createHash('sha256').update(b8.content).digest('hex')).toBe(b8.provenance.contentUtf8Sha256);

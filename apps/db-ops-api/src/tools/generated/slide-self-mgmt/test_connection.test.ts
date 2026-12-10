@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const instanceService = vi.hoisted(() => ({
   getInstanceWithDecryptedPassword: vi.fn(),
@@ -25,6 +25,16 @@ describe('slide_test_connection boundary scenarios', () => {
     databaseService.getConnection.mockReturnValue(null);
     instanceService.testConnection.mockResolvedValue({ success: true });
     instanceService.formatDatabaseConnectionError.mockReturnValue('用户名或密码错误');
+  });
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([{ instance_id: 42 }, { db_type: 'mysql', host: 'db.internal', port: 3306, username: 'root', credential_ref: 'cred-1' }])('blocks legacy connection probes before loading credentials in cutover', async args => {
+    vi.stubEnv('SLIDE_HERTZBEAT_MONITORING_CUTOVER', 'true');
+    expect(await testConnectionTool.handler(args, { actor })).toMatchObject({ success: false, errorCode: 'DATABASE_INVESTIGATION_ONLY' });
+    expect(instanceService.getInstanceWithDecryptedPassword).not.toHaveBeenCalled();
+    expect(credentialService.consume).not.toHaveBeenCalled();
+    expect(instanceService.testConnection).not.toHaveBeenCalled();
   });
 
   it('rejects mixed instance and direct connection selectors before consuming credentials', async () => {

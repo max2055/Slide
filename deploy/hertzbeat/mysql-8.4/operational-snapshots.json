@@ -1,0 +1,162 @@
+[
+  {
+    "name": "session_snapshot",
+    "i18n": {
+      "zh-CN": "活跃会话快照",
+      "en-US": "Active session snapshot"
+    },
+    "priority": 92,
+    "fields": [
+      {
+        "field": "session_id",
+        "type": 1,
+        "label": true,
+        "i18n": {
+          "zh-CN": "会话 ID",
+          "en-US": "Session ID"
+        }
+      },
+      {
+        "field": "database_name",
+        "type": 1,
+        "label": false,
+        "i18n": {
+          "zh-CN": "数据库",
+          "en-US": "Database"
+        }
+      },
+      {
+        "field": "activity_state",
+        "type": 1,
+        "label": false,
+        "i18n": {
+          "zh-CN": "状态",
+          "en-US": "State"
+        }
+      },
+      {
+        "field": "wait_kind",
+        "type": 1,
+        "label": false,
+        "i18n": {
+          "zh-CN": "等待类型",
+          "en-US": "Wait type"
+        }
+      },
+      {
+        "field": "duration_seconds",
+        "type": 0,
+        "label": false,
+        "i18n": {
+          "zh-CN": "持续时间",
+          "en-US": "Duration"
+        },
+        "unit": "s"
+      }
+    ],
+    "aliasFields": [
+      "session_id",
+      "database_name",
+      "activity_state",
+      "wait_kind",
+      "duration_seconds"
+    ],
+    "calculates": [
+      "session_id=session_id",
+      "database_name=database_name",
+      "activity_state=activity_state",
+      "wait_kind=wait_kind",
+      "duration_seconds=duration_seconds"
+    ],
+    "protocol": "jdbc",
+    "jdbc": {
+      "host": "^_^host^_^",
+      "port": "^_^port^_^",
+      "timeout": "^_^timeout^_^",
+      "database": "^_^database^_^",
+      "username": "^_^username^_^",
+      "url": "^_^url^_^",
+      "platform": "mysql",
+      "queryType": "multiRow",
+      "sql": "SELECT * FROM (\n  SELECT CAST(t.PROCESSLIST_ID AS CHAR) AS session_id, t.PROCESSLIST_DB AS database_name,\n         'active' AS activity_state, COALESCE(w.EVENT_NAME, '') AS wait_kind,\n         GREATEST(0, COALESCE(t.PROCESSLIST_TIME, 0)) AS duration_seconds\n    FROM performance_schema.threads t\n    LEFT JOIN performance_schema.events_waits_current w ON w.THREAD_ID = t.THREAD_ID AND w.END_EVENT_ID IS NULL\n   WHERE t.TYPE = 'FOREGROUND' AND t.PROCESSLIST_DB = DATABASE()\n     AND t.PROCESSLIST_ID <> CONNECTION_ID() AND t.PROCESSLIST_USER <> SUBSTRING_INDEX(CURRENT_USER(), '@', 1)\n     AND t.PROCESSLIST_COMMAND IN ('Query', 'Execute')\n   ORDER BY duration_seconds DESC, t.PROCESSLIST_ID LIMIT 25\n) activity UNION ALL SELECT CASE WHEN @@performance_schema = 0 THEN 'unavailable' ELSE 'none' END, '', '', '', 0",
+      "sshTunnel": {
+        "enable": "^_^enableSshTunnel^_^"
+      }
+    }
+  },
+  {
+    "name": "workload_rank",
+    "i18n": {
+      "zh-CN": "高耗时 SQL 排行",
+      "en-US": "SQL workload ranking"
+    },
+    "priority": 93,
+    "fields": [
+      {
+        "field": "statement_id",
+        "type": 1,
+        "label": true,
+        "i18n": {
+          "zh-CN": "语句指纹",
+          "en-US": "Statement fingerprint"
+        }
+      },
+      {
+        "field": "calls",
+        "type": 0,
+        "label": false,
+        "i18n": {
+          "zh-CN": "调用次数",
+          "en-US": "Calls"
+        }
+      },
+      {
+        "field": "avg_time_ms",
+        "type": 0,
+        "label": false,
+        "i18n": {
+          "zh-CN": "平均耗时",
+          "en-US": "Mean latency"
+        },
+        "unit": "ms"
+      },
+      {
+        "field": "total_time_ms",
+        "type": 0,
+        "label": false,
+        "i18n": {
+          "zh-CN": "累计耗时",
+          "en-US": "Total latency"
+        },
+        "unit": "ms"
+      }
+    ],
+    "aliasFields": [
+      "statement_id",
+      "calls",
+      "avg_time_ms",
+      "total_time_ms"
+    ],
+    "calculates": [
+      "statement_id=statement_id",
+      "calls=calls",
+      "avg_time_ms=avg_time_ms",
+      "total_time_ms=total_time_ms"
+    ],
+    "protocol": "jdbc",
+    "jdbc": {
+      "host": "^_^host^_^",
+      "port": "^_^port^_^",
+      "timeout": "^_^timeout^_^",
+      "database": "^_^database^_^",
+      "username": "^_^username^_^",
+      "url": "^_^url^_^",
+      "platform": "mysql",
+      "queryType": "multiRow",
+      "sql": "SELECT * FROM (\n  SELECT DIGEST AS statement_id, COUNT_STAR AS calls,\n         AVG_TIMER_WAIT / 1000000000 AS avg_time_ms, SUM_TIMER_WAIT / 1000000000 AS total_time_ms\n    FROM performance_schema.events_statements_summary_by_digest\n   WHERE SCHEMA_NAME = DATABASE() AND DIGEST IS NOT NULL AND COUNT_STAR > 0\n     AND DIGEST_TEXT NOT LIKE '%performance_schema%'\n   ORDER BY total_time_ms DESC, DIGEST LIMIT 10\n) workload UNION ALL SELECT CASE WHEN @@performance_schema = 0 OR NOT EXISTS (\n  SELECT 1 FROM performance_schema.setup_consumers WHERE NAME = 'statements_digest' AND ENABLED = 'YES'\n) THEN 'unavailable' ELSE 'none' END, 0, 0, 0",
+      "sshTunnel": {
+        "enable": "^_^enableSshTunnel^_^"
+      }
+    }
+  }
+]

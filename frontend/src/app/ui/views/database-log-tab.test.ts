@@ -200,3 +200,20 @@ it('clears the native row and batch checkboxes when a keyword changes the visibl
   await view.updateComplete;
   expect(root.querySelector('button.btn-primary')!.textContent).toContain('AI 分析 (1)');
 });
+
+it('can open retained log records older than the rolling time filters', async () => {
+  fetchMock.mockResolvedValue(response({
+    total: 1,
+    logs: [{ id: 18, source: 'other', log_level: 'error', message: '归档记录', collected_at: '2026-01-01T00:00:00Z' }],
+  }));
+  const windowPicker = view.shadowRoot.querySelector('select[aria-label="日志时间范围"]') as HTMLSelectElement;
+  windowPicker.value = 'all';
+  windowPicker.dispatchEvent(new Event('change'));
+  await vi.advanceTimersByTimeAsync(0);
+  const requested = new URL(fetchMock.mock.calls[0][0], location.origin);
+  expect(requested.pathname).toBe('/api/logs');
+  expect(requested.searchParams.has('startTime')).toBe(false);
+  expect(requested.searchParams.has('endTime')).toBe(false);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(view.shadowRoot.textContent).toContain('归档记录');
+});

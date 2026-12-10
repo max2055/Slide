@@ -534,6 +534,10 @@ export function syncUrlWithTab(host: SettingsHost, tab: Tab, replace: boolean) {
   const targetPath = normalizePath(pathForTab(tab, host.basePath));
   const currentPath = normalizePath(window.location.pathname);
   const url = new URL(window.location.href);
+  if (!replace && currentPath !== targetPath && currentPath === normalizePath(pathForTab('health-center', host.basePath))
+    && (url.searchParams.get('view') === 'observations' || ['evidence', 'internal-events'].includes(url.searchParams.get('section') ?? ''))) {
+    for (const key of ['view', 'section', 'event', 'from', 'to', 'component']) url.searchParams.delete(key);
+  }
   const activeEventContext = tab === 'events' && currentPath === targetPath
     && url.searchParams.get('view') === 'aggregate' && url.searchParams.get('eventList') === 'active';
   if (tab !== 'investigations' && !activeEventContext) url.searchParams.delete('investigation');
@@ -623,6 +627,15 @@ export function hasSlidePermission(
     if (permissions.has(resourcePrefix)) return true;
   }
   return false;
+}
+
+export function sqlConsoleAccess(permissions: Set<string> | null | undefined) {
+  const canViewInstance = hasSlidePermission(permissions, 'instance:view');
+  return {
+    canQuery: hasSlidePermission(permissions, 'instance:query'),
+    canViewAudit: canViewInstance && hasSlidePermission(permissions, 'sql:view'),
+    canSubmitAudit: canViewInstance && hasSlidePermission(permissions, 'sql:audit'),
+  };
 }
 
 function buildAttentionItems(host: SettingsAppHost) {

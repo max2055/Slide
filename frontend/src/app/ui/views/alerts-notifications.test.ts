@@ -29,7 +29,7 @@ afterEach(() => {
 });
 async function view() {
   const element = new AlertsPage();
-  element.mode = 'notifications'; document.body.append(element); await element.updateComplete;
+  element.mode = 'notifications'; element.canReplayNotification = true; document.body.append(element); await element.updateComplete;
   return element;
 }
 async function read(element: AlertsPage) {

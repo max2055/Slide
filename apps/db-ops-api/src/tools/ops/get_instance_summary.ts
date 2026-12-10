@@ -8,6 +8,7 @@ import { toolCatalog } from '../catalog.js';
 import { instanceDatabaseService } from '../../instance-database-service.js';
 import { hasInstanceAccess, filterByInstanceAccess } from '../../auth/require-instance-access.js';
 import { publicInstanceDto } from '../../security/public-dto.js';
+import { investigationMonitoringEnabled } from '../../monitoring/hertzbeat/investigation-monitoring.js';
 
 
 export const getInstanceSummaryTool: AnyAgentTool = {
@@ -27,6 +28,7 @@ export const getInstanceSummaryTool: AnyAgentTool = {
   handler: async (args, context) => {
     try {
       if (!context?.actor) return { success: false, errorCode: 'MISSING_ACTOR', error: 'Actor required' };
+      const monitoring = investigationMonitoringEnabled();
       const typedArgs = args as {
         instance_id?: number;
       };
@@ -53,11 +55,9 @@ export const getInstanceSummaryTool: AnyAgentTool = {
           id: instance.id,
           name: instance.name,
           db_type: instance.db_type,
-          status: instance.status,
+          ...(!monitoring ? { status: instance.status, health_score: publicInstance.health_score, health_status: publicInstance.health_status } : {}),
           host: instance.host,
           port: instance.port,
-          health_score: publicInstance.health_score,
-          health_status: publicInstance.health_status,
         };
 
         return {
@@ -82,11 +82,9 @@ export const getInstanceSummaryTool: AnyAgentTool = {
           id: inst.id,
           name: inst.name,
           db_type: inst.db_type,
-          status: inst.status,
+          ...(!monitoring ? { status: inst.status, health_score: publicInstance.health_score, health_status: publicInstance.health_status } : {}),
           host: inst.host,
           port: inst.port,
-          health_score: publicInstance.health_score,
-          health_status: publicInstance.health_status,
         };
       });
 

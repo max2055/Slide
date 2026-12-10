@@ -151,6 +151,8 @@ export const dashboardStyles = css`
   .health-bar .warning { background: #d97706; }
   .health-bar .critical { background: #dc2626; }
   .health-bar .unknown { background: #94a3b8; }
+  .health-bar .unbound { background: var(--border-strong); }
+  .sample-age { display: block; color: var(--warn); }
 
   .health-footer {
     width: 100%; display: flex; align-items: center; justify-content: space-between;
@@ -168,10 +170,19 @@ export const dashboardStyles = css`
   .table-scroll app-data-table { min-width: 760px; }
   .table-scroll td:first-child { max-width: 240px; overflow-wrap: anywhere; }
   .table-scroll td:first-child a { font-weight: 600; color: var(--accent); }
-  .resource-actions { align-items: baseline; flex-wrap: nowrap; }
-  .resource-actions > a, .more-actions summary { white-space: nowrap; }
-  .more-actions summary { color: var(--muted-strong); cursor: pointer; }
-  .more-actions .actions { flex-direction: column; align-items: stretch; }
+  .resource-actions { align-items: center; flex-wrap: nowrap; }
+  .resource-actions > a, .action-trigger { white-space: nowrap; }
+  .action-trigger svg { width: 0.875rem; height: 0.875rem; }
+  .resource-action-popover {
+    position: fixed; inset: auto; margin: var(--space-xs) 0;
+    position-area: block-end span-inline-start; justify-self: end;
+    position-try-fallbacks: flip-block; position-visibility: anchors-visible;
+    padding: var(--space-xs); min-width: 8rem;
+    background: var(--popover); color: var(--popover-foreground);
+    border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-md);
+  }
+  .resource-action-popover:popover-open { display: grid; }
+  .resource-action-popover > .btn-ghost { justify-content: flex-start; }
   .table-scroll:focus-visible, .rank-scroll:focus-visible { outline: 2px solid var(--overview-action); outline-offset: 2px; }
   .table-scroll .data-table { table-layout: fixed; }
   .table-scroll .data-table th:first-child { width: 26%; }

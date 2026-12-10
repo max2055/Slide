@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { authFetch, showToast } = vi.hoisted(() => ({ authFetch: vi.fn(), showToast: vi.fn() }));
-vi.mock("../../../api/index.js", () => ({ authFetch }));
+vi.mock("../../../api/index.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../../../api/index.js")>(), authFetch,
+}));
 vi.mock("../components/app-toast-container.js", () => ({ showToast }));
 
 import { NetworkDeviceDetail } from "./network-device-detail.js";
@@ -15,6 +17,12 @@ async function settle(element: HTMLElement & { updateComplete: Promise<unknown> 
   await element.updateComplete;
 }
 
+function expectMetricsInactive(element: HTMLElement) {
+  const viewer = element.querySelector('hertzbeat-viewer');
+  expect(viewer?.getAttribute('mode')).toBe('inactive');
+  expect(viewer?.shadowRoot?.querySelector('iframe, resource-metric-browser')).toBeNull();
+}
+
 describe("network-device-detail", () => {
   it('keeps overview separate from metric queries', async () => {
     const element = document.createElement('network-device-detail') as any;
@@ -22,16 +30,50 @@ describe("network-device-detail", () => {
     document.body.append(element);
     await settle(element);
 
-    expect(element.querySelector('resource-metric-browser')).not.toBeNull();
-    expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/metrics'))).toBe(false);
+    expect(element.querySelector('hertzbeat-viewer')?.shadowRoot?.querySelector('resource-metric-browser')).not.toBeNull();
+    expect(authFetch.mock.calls.some(([url]) => String(url) === '/api/resources/network-device/4/hertzbeat/metrics')).toBe(true);
+    expect(authFetch.mock.calls.some(([url]) => String(url) === '/api/network-devices/4/metrics')).toBe(false);
     expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/interfaces'))).toBe(false);
     expect(element.textContent).not.toContain('兼容采集');
 
     Array.from(element.querySelectorAll('button[role="tab"]') as NodeListOf<HTMLButtonElement>)
       .find((button) => button.textContent?.trim() === '关联资源')?.click();
     await settle(element);
-    expect(element.querySelector('resource-metric-browser')).toBeNull();
+    expectMetricsInactive(element);
   });
+  it('shows the same HertzBeat summary as the inventory and keeps Slide collection configuration separate', async () => {
+    const original = authFetch.getMockImplementation()!;
+    const sampleAt = Date.now() - 60_000;
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => url.endsWith('/monitoring-summary')
+      ? response({ items: [{ id: 4, source: 'hertzbeat', task: 'up', sample: 'stale', sampleAt, alert: 'unknown' }] })
+      : original(url, init));
+    const element = new NetworkDeviceDetail();
+    element.deviceId = 4;
+    document.body.append(element);
+    await settle(element);
+    expect(element.querySelector('.rd-title-row app-badge')?.textContent).toContain('待检查');
+    expect(element.querySelector('.rd-meta')?.textContent).toContain('最近有效样本');
+    expect(element.querySelector('.rd-actions')?.textContent).toContain('Slide 采集配置');
+    expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/overview'))).toBe(false);
+  });
+
+  it('opens an unassociated device from a legacy metric URL without mounting the legacy reader', async () => {
+    history.replaceState({}, '', '/network-device-detail?networkDeviceId=4&metricResource=network_device:4&metric=network.interface.oper_up');
+    try {
+      const element = new NetworkDeviceDetail();
+      element.slideMonitoring = false;
+      element.deviceId = 4;
+      document.body.append(element);
+      await settle(element);
+      const viewer = element.querySelector('hertzbeat-viewer');
+      await vi.waitFor(() => expect(viewer?.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
+      expect(viewer?.shadowRoot?.querySelector('resource-metric-browser')).toBeNull();
+      expect(authFetch.mock.calls.some(([url]) => String(url).startsWith('/api/metrics/'))).toBe(false);
+    } finally {
+      history.replaceState({}, '', '/');
+    }
+  });
+
   it('saves a changed daily time and disabled switch, then renders the persisted values on reload', async () => {
     const original = authFetch.getMockImplementation()!;
     let schedule = { enabled: true, dailyTime: '00:00', timeZone: 'Asia/Shanghai', lastRun: null };
@@ -103,6 +145,7 @@ describe("network-device-detail", () => {
     showToast.mockReset();
     authFetch.mockImplementation(async (url: string) => {
       if (url === "/api/network-devices/4") return response(device);
+      if (url.endsWith("/hertzbeat/metrics")) return response(null, false, 404);
       if (url.endsWith("/metrics")) return response({ deviceId: 4, metrics: [
         { metricId: "device_cpu_percent", value: 12, quality: "good", source: "snmpv3", observedAt: "2026-08-26T00:00:00.000Z" },
         { metricId: "interface_in_bps", value: 1000000, quality: "good", source: "snmpv3", dimensions: { if_index: "1", direction: "in" }, observedAt: "2026-08-26T00:00:00.000Z" },
@@ -135,7 +178,7 @@ describe("network-device-detail", () => {
     const tab = (label: string) => buttons().find((button) => button.textContent?.trim() === label);
     tab("接口")?.click();
     await settle(element);
-    expect(element.querySelector('resource-metric-browser')).toBeNull();
+    expectMetricsInactive(element);
     expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/interfaces'))).toBe(true);
 
     tab("配置备份")?.click();
@@ -166,6 +209,7 @@ describe("network-device-detail", () => {
   it("shows the SSH configuration action when explicit backup confirms a missing credential", async () => {
     authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url === "/api/network-devices/4") return response({ ...device, hasSshCredential: true });
+      if (url.endsWith("/hertzbeat/metrics")) return response(null, false, 404);
       if (url.endsWith("/metrics")) return response({ deviceId: 4, metrics: [] });
       if (url.endsWith("/interfaces")) return response({ interfaces: [] });
       if (url.endsWith("/capabilities")) return response({ capabilities: [] });
@@ -226,9 +270,9 @@ describe("network-device-detail", () => {
     buttons().find((button) => button.textContent?.trim() === "接口")?.click();
     await settle(element);
 
-    expect(element.querySelector('resource-metric-browser')).toBeNull();
+    expectMetricsInactive(element);
     expect(element.textContent).toContain('GigabitEthernet0/0/1');
-    expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/metrics'))).toBe(false);
+    expect(authFetch.mock.calls.some(([url]) => String(url) === '/api/network-devices/4/metrics')).toBe(false);
     expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/interfaces'))).toBe(true);
   });
 

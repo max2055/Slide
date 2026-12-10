@@ -1,5 +1,8 @@
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
+import type { QueueObservation } from '../workflows/worker-runtime.js';
+import type { HertzBeatReader } from '../monitoring/hertzbeat/transport.js';
+import { registerPlatformStatusRoutes } from './platform-status-service.js';
 import { installPlatformObservation } from './platform-observation-service.js';
 import { StructuredLogEvidenceAdapter } from './structured-log-evidence-adapter.js';
 
@@ -86,4 +89,44 @@ describe('platform observation runtime hooks', () => {
     expect(result.json().components.find((component: any) => component.component === 'collector').quality).toBe('unknown');
     await app.close();
   });
+});
+
+it('keeps the status sources independent and refuses unprivileged or anonymous reads', async () => {
+  const app = Fastify();
+  const checkedAt = Date.now() - 5_000;
+  const observeQueue = vi.fn<() => Promise<QueueObservation>>().mockRejectedValue(new Error('private queue failure'));
+  const read = vi.fn<HertzBeatReader['read']>()
+    .mockRejectedValueOnce(new Error('private monitor error'))
+    .mockResolvedValueOnce({ state: 'up', checkedAt, lastSuccessAt: checkedAt });
+  const execute = vi.fn(async () => [[
+    { last_success_ms: checkedAt, last_failure_ms: null, last_complete_ms: checkedAt },
+    { last_success_ms: checkedAt - 1, last_failure_ms: null, last_complete_ms: checkedAt },
+  ], []]);
+  const observeRuntime = vi.fn(() => ({ agent: 'running' as const, websocket: 'not_listening' as const }));
+  registerPlatformStatusRoutes(app, async request => {
+    if (request.headers.authorization) (request as any).user = {
+      permissions: request.headers.authorization === 'config-reviewer' ? ['config:view'] : ['chat:view'],
+    };
+  }, observeQueue, { reader: { read }, pool: () => ({ execute } as never), sourceId: 'fixture' }, observeRuntime);
+  try {
+    for (const path of ['/api/platform/status', '/api/platform/self-check']) {
+      expect((await app.inject(path)).statusCode).toBe(401);
+      expect((await app.inject({ url: path, headers: { authorization: 'chat-reader' } })).statusCode).toBe(403);
+    }
+    expect(read).not.toHaveBeenCalled();
+    expect(observeQueue).not.toHaveBeenCalled();
+    expect(observeRuntime).not.toHaveBeenCalled();
+    const response = await app.inject({ url: '/api/platform/status', headers: { authorization: 'config-reviewer' } });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('private, no-store');
+    expect(response.json()).toEqual({
+      liveness: { state: 'unknown', checkedAt: null, lastSuccessAt: null },
+      readiness: { state: 'up', checkedAt, lastSuccessAt: checkedAt },
+      agent: { state: 'running', checkedAt: expect.any(Number) },
+      websocket: { state: 'not_listening', checkedAt: expect.any(Number) },
+      queue: { state: 'unknown', checkedAt: null, ready: null, deadLetter: null, expiredLeases: null, oldestReadyWaitMs: null },
+      sync: { state: 'fresh', checkedAt, lastSuccessAt: checkedAt - 1, lagMs: expect.any(Number) },
+    });
+    expect(response.body).not.toContain('private');
+  } finally { await app.close(); }
 });

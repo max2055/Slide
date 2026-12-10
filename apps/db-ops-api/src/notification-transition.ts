@@ -1,3 +1,4 @@
+import { hertzBeatMonitoringCutoverEnabled } from "./monitoring/hertzbeat/cutover.js";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { manualSilenceBlocksNotification } from "./alert-silence-service.js";
 import { notificationService } from "./notification-service.js";
@@ -12,6 +13,7 @@ export async function enqueueNotificationTransition(
   alertId: number,
   transition: NotificationTransition,
 ) {
+  if (hertzBeatMonitoringCutoverEnabled()) return 0;
   const [alerts] = await c.execute<RowDataPacket[]>(
     "SELECT id,level,created_at,source,instance_id,metric_name,tags->>'$.manual_silence_suppressed' AS manual_silence_suppressed FROM alerts WHERE id=?",
     [alertId],

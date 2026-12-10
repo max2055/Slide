@@ -3,7 +3,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { authFetch, showToast } = vi.hoisted(() => ({ authFetch: vi.fn(), showToast: vi.fn() }));
-vi.mock('../../../api/index.js', () => ({ authFetch }));
+vi.mock('../../../api/index.js', async importOriginal => ({ ...await importOriginal<typeof import('../../../api/index.js')>(), authFetch }));
 vi.mock('../components/app-toast-container.js', () => ({ showToast }));
 
 import './server-detail.js';
@@ -115,8 +115,8 @@ describe('server hosted database instances', () => {
   });
 
   it.each([
-    { lastCheck: null, alerts: 0, badge: '待确认' },
-    { lastCheck: '2026-08-10T00:00:00.000Z', alerts: 0, badge: '待确认' },
+    { lastCheck: null, alerts: 0, badge: '暂无样本' },
+    { lastCheck: '2026-08-10T00:00:00.000Z', alerts: 0, badge: '暂无样本' },
     { lastCheck: null, alerts: 1, badge: '警告 (1)' },
   ])('uses the check record and independent alerts to distinguish $badge from the offline default', async ({ lastCheck, alerts, badge }) => {
     const item = { resource: { type: 'server', id: 9 }, status: 'offline', quality: 'unknown', freshness: 'missing',
@@ -124,6 +124,7 @@ describe('server hosted database instances', () => {
     authFetch.mockImplementation(async (url: string) => {
       if (url === '/api/servers/9') return response({ ...server(9), status: 'offline', last_check_at: lastCheck });
       if (url === '/api/servers/9/instances') return response({ instances: [] });
+      if (url.endsWith('/monitoring-summary')) return response({ items: [{ id: 9, source: 'slide' }] });
       if (url === '/api/resources/server/9/overview') return response({ item });
       throw new Error(`unexpected request: ${url}`);
     });

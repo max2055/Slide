@@ -1,3 +1,4 @@
+import { hertzBeatMonitoringCutoverEnabled } from '../monitoring/hertzbeat/cutover.js';
 import { platformLogs } from '../platform/structured-log-evidence-adapter.js';
 import { publishSystemFailure } from '../platform/system-failure-publisher.js';
 import { resolveInvestigationProfile, investigationProfileHash } from '../investigations/profiles.js';
@@ -40,6 +41,11 @@ const notificationOrder = `(job_type <> 'notification.deliver'
       JSON_UNQUOTE(JSON_EXTRACT(payload, '$.channelId')))
     AND original_delivery.state = 'sent'))`;
 
+function supportedClaimTypes() {
+  return (process.env.ANALYSIS_DISPATCH_ENABLED === 'false' ? " AND job_type <> 'analysis.dispatch'" : '')
+    + (hertzBeatMonitoringCutoverEnabled() ? " AND job_type NOT IN ('notification.dispatch', 'notification.deliver')" : '');
+}
+
 // Only report occurrences journal worker attempts. Other job types keep their
 // existing lifecycle, including the separate notification delivery journal.
 const reportAttemptJoin = `LEFT JOIN workflow_attempts a
@@ -52,7 +58,7 @@ export class MysqlWorkflowStore implements WorkflowStore {
   async observeQueue(): Promise<QueueObservation> {
     const eligible = "state IN ('queued', 'retry', 'running') AND available_at <= NOW() AND (lease_expires_at IS NULL OR lease_expires_at < NOW())"
       + ` AND ${notificationOrder}`
-      + (process.env.ANALYSIS_DISPATCH_ENABLED === 'false' ? " AND job_type <> 'analysis.dispatch'" : '');
+      + supportedClaimTypes();
     const [rows] = await this.pool().execute<Array<QueueTypeObservation>>(
       `SELECT job_type AS jobType,
         SUM(state = 'queued') AS queued, SUM(state = 'retry') AS retry,
@@ -91,6 +97,7 @@ export class MysqlWorkflowStore implements WorkflowStore {
        lease_owner = NULL, lease_expires_at = NULL, last_error = NULL
        WHERE id = ? AND state = 'dead_letter'
        AND job_type IN ('notification.deliver', 'report.notify')
+       ${hertzBeatMonitoringCutoverEnabled() ? "AND job_type = 'report.notify'" : ''}
        AND NOT EXISTS (SELECT 1 FROM notification_delivery_states d
          WHERE d.business_key = CONCAT(IF(workflow_jobs.job_type = 'notification.deliver', 'notification:', 'report:'),
            JSON_UNQUOTE(JSON_EXTRACT(workflow_jobs.payload, IF(workflow_jobs.job_type = 'notification.deliver', '$.alertId', '$.reportId'))),
@@ -111,7 +118,7 @@ export class MysqlWorkflowStore implements WorkflowStore {
     const [rows] = await this.pool().execute<Array<any>>(
       `SELECT id, job_type AS type, payload, attempts, last_error AS lastError, created_at AS createdAt
        FROM workflow_jobs WHERE state = 'dead_letter' AND job_type IN ('notification.deliver', 'report.notify')
-       ORDER BY updated_at DESC LIMIT ${safeLimit}`,
+       ORDER BY ${hertzBeatMonitoringCutoverEnabled() ? "(job_type = 'report.notify') DESC, " : ''}updated_at DESC LIMIT ${safeLimit}`,
     );
     return rows.map((row) => ({ ...row, payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload }));
   }
@@ -125,7 +132,7 @@ export class MysqlWorkflowStore implements WorkflowStore {
       `SELECT id, job_type AS type FROM workflow_jobs WHERE state IN ('queued', 'retry', 'running')
        AND available_at <= NOW() AND (lease_expires_at IS NULL OR lease_expires_at < NOW())
        AND ${notificationOrder}
-       ${process.env.ANALYSIS_DISPATCH_ENABLED === 'false' ? "AND job_type <> 'analysis.dispatch'" : ''}
+       ${supportedClaimTypes()}
        ${typeFilter} ORDER BY available_at, created_at, id LIMIT 1`, [...(filter?.types ?? [])],
     );
     const candidate = candidates[0];

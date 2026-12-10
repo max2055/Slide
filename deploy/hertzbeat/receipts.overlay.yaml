@@ -1,0 +1,55 @@
+services:
+  api:
+    environment:
+      SLIDE_HERTZBEAT_RECEIPT_CHANNELS_FILE: /etc/slide/receipt-channels/channels.json
+      SLIDE_HERTZBEAT_RECEIPTS_READ: "true"
+    volumes:
+      - ${HERTZBEAT_RECEIPT_CATALOG_DIR:?}:/etc/slide/receipt-channels:ro
+    networks:
+      hertzbeat-receipts: {}
+
+  hertzbeat-feishu-receipt:
+    build:
+      context: .
+      dockerfile: apps/db-ops-api/Dockerfile
+    command: [./node_modules/.bin/tsx, src/monitoring/hertzbeat/receipt-feishu.ts]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      TSX_DISABLE_CACHE: "1"
+      RECEIPT_CHANNEL_ID: ${HERTZBEAT_FEISHU_CHANNEL_ID:?}
+      SLIDE_RECEIPT_ORIGIN: http://api:3000
+      RECEIPT_SPOOL: /var/lib/slide-receipts
+      HERTZBEAT_WEBHOOK_TOKEN_FILE: /run/secrets/hertzbeat_receiver_token
+      SLIDE_RECEIPT_TOKEN_FILE: /run/secrets/slide_receipt_token
+      FEISHU_WEBHOOK_URL_FILE: /run/secrets/feishu_bot_url
+      FEISHU_SIGNING_SECRET_FILE: /run/secrets/feishu_signing_secret
+    secrets:
+      - hertzbeat_receiver_token
+      - slide_receipt_token
+      - feishu_bot_url
+      - feishu_signing_secret
+    volumes:
+      - ${HERTZBEAT_FEISHU_SPOOL_DIR:?}:/var/lib/slide-receipts
+    networks:
+      hertzbeat-receipts: {}
+      hertzbeat-notifications: {}
+
+networks:
+  hertzbeat-receipts:
+    internal: true
+  hertzbeat-notifications:
+    external: true
+    name: ${HERTZBEAT_NOTIFICATION_NETWORK:?}
+
+secrets:
+  hertzbeat_receiver_token:
+    file: ${HERTZBEAT_RECEIVER_TOKEN_FILE:?}
+  slide_receipt_token:
+    file: ${HERTZBEAT_FEISHU_RECEIPT_TOKEN_FILE:?}
+  feishu_bot_url:
+    file: ${HERTZBEAT_FEISHU_WEBHOOK_URL_FILE:?}
+  feishu_signing_secret:
+    file: ${HERTZBEAT_FEISHU_SIGNING_SECRET_FILE:?}

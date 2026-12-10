@@ -400,9 +400,11 @@ describe('DirectAdapter', () => {
         actorContextService: { authenticateAccessToken, revalidateActor: vi.fn().mockImplementation(async actor => actor) },
       });
       adaptersToCleanup.push(adapter);
+      expect(adapter.isWebSocketListening()).toBe(false);
       await adapter.start();
       const server = (adapter as any).wsServer;
       if (!server.address()) await new Promise<void>(resolve => server.once('listening', resolve));
+      expect(adapter.isWebSocketListening()).toBe(true);
       const client = new WebSocket(`ws://127.0.0.1:${server.address().port}`);
       clients.push(client);
       await new Promise<void>((resolve, reject) => { client.once('open', resolve); client.once('error', reject); });

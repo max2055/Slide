@@ -100,3 +100,19 @@ it('R1: actual timer reports repair errors and resumes after settlement without 
     expect(pending(startup)).toBe(0);
   } finally { timer.close(); held.resolve(); await startup.drain(); }
 });
+
+
+it('keeps the shared timer running without repairing the old dispatch schedule in cutover', async () => {
+  vi.useFakeTimers();
+  const startup = new WorkerStartup(lease(), async () => {});
+  const repair = { ensure: vi.fn(async () => {}) };
+  const runtime = { runOnce: vi.fn(async () => 'idle' as const) };
+  await startup.start(async () => {}, async () => {});
+  const timer = mountWorkflowTimer(startup, repair, runtime, { execute: vi.fn() }, console, true);
+  try {
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(repair.ensure).not.toHaveBeenCalled();
+    expect(runtime.runOnce).toHaveBeenCalledTimes(12);
+    expect(timer.ready()).toBe(true);
+  } finally { timer.close(); await startup.drain(); }
+});

@@ -24,7 +24,7 @@ const startup = ts.transpileModule(`const startWorkers = ${worker.getText(source
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText;
 
-async function startWorkers(pool: Pick<Pool, 'execute'>) {
+async function startWorkers(pool: Pick<Pool, 'execute'>, hertzBeatMonitoringCutover = false) {
   const service = {
     start: vi.fn(), initialize: vi.fn(), syncRulesFromRegistry: vi.fn(),
     startEvaluationLoop: vi.fn(), createDefaultRules: vi.fn(), startCacheRefresh: vi.fn(),
@@ -48,7 +48,7 @@ async function startWorkers(pool: Pick<Pool, 'execute'>) {
     startup: { signal: new AbortController().signal, assertOwned: vi.fn(async () => {}), step: async (operation: () => Promise<unknown>) => operation() },
     process: { env: { PROMPT_HOT_RELOAD: 'false' } }, promptManager: { startWatch: vi.fn() },
     getAgentEngine: vi.fn(async () => service),
-    createMetricSchedulerLifecycle: () => service, assertMetricSchedulerSchema: vi.fn(),
+    createMetricSchedulerLifecycle: vi.fn(() => service), assertMetricSchedulerSchema: vi.fn(),
     startMetricRetention: vi.fn(), registerWorkflowHandlers: vi.fn(), registerCronRunHandler: vi.fn(), createCronToolRegistry: vi.fn(),
     createBootstrapLLMProvider: vi.fn(), createNotificationDispatchJob: vi.fn(),
     createReportScheduleJob: vi.fn(), createReportNotificationJob: vi.fn(),
@@ -57,6 +57,7 @@ async function startWorkers(pool: Pick<Pool, 'execute'>) {
     // initializeApi owns System composition; this isolated worker-start harness
     // supplies the same disabled dependency without installing producers.
     apiInitialized: true, systemComposition: { enabled: false, toolsForInvestigation: vi.fn() },
+    hertzBeatEventOptions: undefined, hertzBeatMonitoringCutover,
     registerAnalysisDispatchHandler: vi.fn(), registerAnalysisRecoveryHandler: vi.fn(),
     authorizeAnalysisRequest: vi.fn(), analysisConfigurationVersion: vi.fn(), createAnalysisRecoveryJob: vi.fn(),
     workflowConcurrency: () => 3, excludeActionJobs, NotificationDispatchReconciler,
@@ -73,9 +74,26 @@ async function startWorkers(pool: Pick<Pool, 'execute'>) {
     'AgentRunner', 'CronExecutor', 'CronManager']) context[name] = InertWorker;
   await runInNewContext(startup, context);
   expect(service.start).toHaveBeenCalled();
+  return { service, context };
 }
 
 describe('metric quality at worker startup', () => {
+  it.each([false, true])('wires worker startup to the monitoring cutover policy (%s)', async monitoringCutover => {
+    const pool = { execute: vi.fn(async () => [{ affectedRows: 0 }, []]) as any };
+    const { service, context } = await startWorkers(pool, monitoringCutover);
+    expect(context.createMetricSchedulerLifecycle).toHaveBeenCalledWith(pool, monitoringCutover);
+    expect(context.registerWorkflowHandlers).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ monitoringCutover }));
+    for (const producer of [
+      context.createSlowQueryCollectionJob, context.createCapacityConsistencyJob,
+      service.syncRulesFromRegistry, service.startEvaluationLoop,
+    ]) {
+      if (monitoringCutover) expect(producer).not.toHaveBeenCalled();
+      else expect(producer).toHaveBeenCalled();
+    }
+    expect(context.createAnalysisRecoveryJob).toHaveBeenCalled();
+    expect(context.startMetricRetention).toHaveBeenCalled();
+  });
+
   it('does not issue metric-history mutations on first or repeated startup', async () => {
     const execute = vi.fn(async () => [{ affectedRows: 0 }, []]) as any;
     await startWorkers({ execute });

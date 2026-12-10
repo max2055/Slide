@@ -51,6 +51,7 @@ interface CollectionCapability {
 @customElement("health-score-tab")
 export class HealthScoreTab extends LitElement {
   @property({ type: Number }) instanceId: number | null = null;
+  @property({ attribute: false }) slideMonitoring = true;
 
   @state() private healthHistory: HealthHistory[] | null = null;
   @state() private latestChecks: HealthCheck[] = [];
@@ -131,6 +132,12 @@ export class HealthScoreTab extends LitElement {
       font-size: 48px;
       font-weight: 700;
       line-height: 1;
+    }
+
+    .score-status {
+      font-size: var(--text-lg);
+      font-weight: 600;
+      line-height: 1.4;
     }
 
     .score-label {
@@ -345,7 +352,7 @@ export class HealthScoreTab extends LitElement {
     super.disconnectedCallback();
   }
   override willUpdate(changes: Map<string, unknown>) {
-    if (changes.has('instanceId')) void this._loadData();
+    if (changes.has('instanceId') || changes.has('slideMonitoring')) void this._loadData();
   }
 
   override connectedCallback() {
@@ -376,7 +383,7 @@ export class HealthScoreTab extends LitElement {
     this.accessError = '';
     this.resetData();
     if (!this.instanceId) { this.loading = false; return; }
-    await Promise.all([this.loadHistory(), this.loadEvidence(), this.loadCapabilities()]);
+    await Promise.all([this.loadHistory(), this.loadEvidence(), this.slideMonitoring ? this.loadCapabilities() : undefined]);
   }
 
   private async read<T>(path: string, current: () => boolean, instanceScoped = true): Promise<T> {
@@ -410,11 +417,12 @@ export class HealthScoreTab extends LitElement {
     this.loading = true;
     this.evidenceError = null;
     const path = `/api/database/instances/${id}`;
+    const slideMonitoring = this.slideMonitoring;
     const [checks, instance, overview, collection] = await Promise.allSettled([
       this.read<HealthChecksResponse>(`${path}/health-checks`, current),
-      this.read<unknown>(path, current),
-      this.read<{ item?: OverviewItem; items?: OverviewItem[] }>(`/api/resources/instance/${id}/overview`, current, false),
-      this.read<{ effective_enabled?: { enabled?: boolean } }>(`/api/metrics/config/resources/instance/${id}/status`, current, false),
+      slideMonitoring ? this.read<unknown>(path, current) : undefined,
+      slideMonitoring ? this.read<{ item?: OverviewItem; items?: OverviewItem[] }>(`/api/resources/instance/${id}/overview`, current, false) : undefined,
+      slideMonitoring ? this.read<{ effective_enabled?: { enabled?: boolean } }>(`/api/metrics/config/resources/instance/${id}/status`, current, false) : undefined,
     ] as const);
     if (!current()) return;
     const validChecks = checks.status === 'fulfilled' && Array.isArray(checks.value?.checks);
@@ -433,7 +441,7 @@ export class HealthScoreTab extends LitElement {
     this.healthStatus = this.instanceState?.health_status ?? 'unknown';
     this.overview = validOverview ? overviewItem ?? null : null;
     this.collectionEnabled = typeof enabled === 'boolean' ? enabled : null;
-    if (!validChecks || !validInstance || !validOverview || this.collectionEnabled === null) {
+    if (!validChecks || (slideMonitoring && (!validInstance || !validOverview || this.collectionEnabled === null))) {
       this.evidenceError = '当前评分证据读取失败或无权查看';
     }
     this.loading = false;
@@ -515,7 +523,7 @@ export class HealthScoreTab extends LitElement {
   }
 
   private _getLatestScore(): number | null {
-    if (this.collectionEnabled !== true) return null;
+    if (!this.slideMonitoring || this.collectionEnabled !== true) return null;
     const at = Date.parse(this.latestChecksAt ?? '');
     const instanceAt = Date.parse(this.instanceState?.last_health_check_at ?? '');
     if (!this.latestChecks.length || !['healthy', 'warning', 'critical'].includes(this.latestChecksStatus)
@@ -543,14 +551,19 @@ export class HealthScoreTab extends LitElement {
 
       <div class="card-section">
         <div class="score-card">
-          <div class="score-number" style="color: ${scoreColor};">${this.loading ? "读取中" : score ?? "未知"}</div>
+          <div class="score-number ${this.loading || score === null ? 'score-status' : ''}" style="color: ${scoreColor};">${this.loading ? "读取中" : score ?? "未知"}</div>
           <div class="score-label">当前健康评分</div>
-          <div class="score-label">采集：${this.collectionEnabled === true ? '已启用' : this.collectionEnabled === false ? '已暂停' : '状态未知'}</div>
-          <div class="score-label">正式观测：${evidenceTime(this.overview?.observedAt)} · ${evidenceTimeState(this.overview?.observedAt)}</div>
-          <div class="score-label">健康检查：${evidenceTime(this.latestChecksAt)} · ${evidenceTimeState(this.latestChecksAt)}</div>
+          ${this.slideMonitoring ? html`
+            <div class="score-label">采集：${this.collectionEnabled === true ? '已启用' : this.collectionEnabled === false ? '已暂停' : '状态未知'}</div>
+            <div class="score-label">正式观测：${evidenceTime(this.overview?.observedAt)} · ${evidenceTimeState(this.overview?.observedAt)}</div>
+          ` : nothing}
+          ${this.slideMonitoring || this.latestChecksAt
+            ? html`<div class="score-label">最近健康检查：${evidenceTime(this.latestChecksAt)} · ${evidenceTimeState(this.latestChecksAt)}</div>` : nothing}
           ${this.loading ? html`<div class="score-label" role="status">正在读取当前评分证据…</div>`
             : this.evidenceError ? html`<div class="score-label" role="alert">${this.evidenceError} <button class="btn btn-refresh" @click=${this.loadEvidence}>重试当前评分</button></div>`
-            : score === null ? html`<div class="score-label">当前证据不足、检查不完整或采集暂停；历史评分仅供回溯</div>` : nothing}
+            : score === null ? html`<div class="score-label">${this.slideMonitoring
+              ? '当前证据不足、检查不完整或采集暂停。已保存的评分可回看。'
+              : '暂无当前评分。已保存的评分可回看。'}</div>` : nothing}
         </div>
       </div>
 
@@ -558,9 +571,7 @@ export class HealthScoreTab extends LitElement {
         ${this._renderCheckDetails()}
       </div>
 
-      <div class="card-section">
-        ${this._renderCapabilities()}
-      </div>
+      ${this.slideMonitoring ? html`<div class="card-section">${this._renderCapabilities()}</div>` : nothing}
     `;
   }
 

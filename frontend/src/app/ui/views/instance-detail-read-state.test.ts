@@ -67,10 +67,11 @@ describe('instance query read states', () => {
     expect(content).not.toContain('数据库运行良好'); expect(fetchMock).toHaveBeenCalledTimes(1);
   });
   it.each([403, 404, 500])('HTTP %s does not become an empty success', async status => {
-    fetchMock.mockResolvedValue(new Response('{}', { status }));
+    const body = status === 404 ? { code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE' } : {};
+    fetchMock.mockResolvedValue(Response.json(body, { status }));
     const el = page(); await el.loadTabData();
     const content = await text(el);
-    expect(content).toContain(status === 403 ? '无权' : status === 404 ? '实例未连接' : '失败');
+    expect(content).toContain(status === 403 ? '无权' : status === 404 ? 'Slide 诊断连接未建立' : '失败');
     expect(content).not.toContain('暂无慢查询'); expect(content).not.toContain('数据库运行良好');
   });
   it.each(['null', '{}', '{"error":"unavailable"}'])('rejects malformed success %s', async body => {
@@ -121,4 +122,31 @@ describe('instance query read states', () => {
     expect(await text(el)).not.toContain('obsolete SQL'); expect(await text(el)).toContain('未返回');
   });
 
+});
+
+it('does not confuse an unrecognized missing resource with a connection failure', async () => {
+  fetchMock.mockResolvedValue(Response.json({ error: '实例不存在' }, { status: 404 }));
+  const el = page();
+  await el.loadTabData();
+  expect(await text(el)).toContain('读取失败');
+  expect(await text(el)).not.toContain('Slide 诊断连接未建立');
+});
+
+it.each([
+  ['mysql', 'mysql_error', 'available', false, '错误日志'],
+  ['postgresql', 'pg_log', 'available', false, '数据库异常信号'],
+  ['oracle', null, 'not-configured', false, ''],
+  ['dameng', null, 'not-configured', true, '日志历史'],
+] as const)('labels %s log tabs from confirmed source or history', async (db_type, source, sourceStatus, hasHistory, label) => {
+  localStorage.setItem('permissions', JSON.stringify(['log:view']));
+  const el = page('logs');
+  el.instance = { db_type };
+  fetchMock.mockResolvedValue(Response.json({ source, sourceStatus, hasHistory }));
+  try {
+    await el.loadLogAvailability();
+    expect(el.logTabLabel).toBe(label);
+    expect(fetchMock).toHaveBeenCalledWith('/api/logs/availability?instanceId=1', expect.anything());
+    localStorage.removeItem('permissions');
+    expect(el.logTabLabel).toBe('');
+  } finally { localStorage.removeItem('permissions'); }
 });

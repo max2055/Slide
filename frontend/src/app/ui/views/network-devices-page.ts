@@ -1,3 +1,4 @@
+import { monitoringFilter, monitoringOptions } from '../components/resource-monitoring-status.js';
 import { captureListReturn, restoredListState } from '../components/resource-detail-context.js';
 import { hasListPermission } from '../components/resource-list-access.js';
 import { readCurrentPermissions } from '../permissions.js';
@@ -6,10 +7,10 @@ import "../components/resource-editor-shell.js";
 import "../components/resource-metrics-table.js";
 import type { ResourceMetricsTable } from "../components/resource-metrics-table.js";
 import { LitElement, html, nothing } from "lit";
-import { customElement, state } from "lit/decorators.js";
+import { customElement, property, state } from "lit/decorators.js";
 import { authFetch } from "../../../api/index.js";
 import { icons } from "../../../icons.js";
-import type { NetworkDevice, NetworkDeviceStatus, NetworkDeviceSnmpCredential, NetworkDeviceSnmpV2Credential, NetworkDeviceVendor } from "../../../api/generated/public-api.js";
+import type { NetworkDevice, NetworkDeviceSnmpCredential, NetworkDeviceSnmpV2Credential, NetworkDeviceVendor } from "../../../api/generated/public-api.js";
 import { showToast } from "../components/app-toast-container.js";
 import { sharedResourceToolbarCssText } from "../../styles/shared-resource-toolbar-styles.ts";
 import "../components/app-badge.js";
@@ -61,6 +62,7 @@ const deleteReceiptUnknown = "删除结果尚未确认，请刷新列表核对�
 
 @customElement("network-devices-page")
 export class NetworkDevicesPage extends LitElement {
+  @property({ attribute: false }) slideMonitoring = true;
   createRenderRoot() { return this; }
 
   @state() private searchResultCount = 0;
@@ -70,7 +72,8 @@ export class NetworkDevicesPage extends LitElement {
   private inventoryRequest = 0;
   @state() private search = restoredListState('network_device')?.state.search ?? "";
   @state() private siteFilter = restoredListState('network_device')?.state.site ?? "all";
-  @state() private statusFilter = restoredListState('network_device')?.state.status ?? "all";
+  @state() private connectionFilter = restoredListState('network_device')?.state.status ?? 'all';
+  @state() private statusFilter = monitoringFilter(restoredListState('network_device')?.state.monitoring);
   @state() private showDialog = false;
   @state() private editingId: number | null = null;
   @state() private saving = false;
@@ -184,32 +187,20 @@ export class NetworkDevicesPage extends LitElement {
   }
 
   private filteredDevices(): NetworkDevice[] {
-    return this.devices.filter((device) => {
-      return (this.siteFilter === "all" || (device.site ?? "") === this.siteFilter)
-        && (this.statusFilter === "all" || device.status === this.statusFilter);
-    });
+    return this.devices.filter(device => (this.siteFilter === 'all' || (device.site ?? '') === this.siteFilter)
+      && (this.connectionFilter === 'all' || device.status === this.connectionFilter));
   }
 
   private get activeFilterCount(): number {
-    return [this.search.trim(), this.siteFilter, this.statusFilter]
+    return [this.search.trim(), this.siteFilter, this.connectionFilter, this.statusFilter]
       .filter((value) => Boolean(value) && value !== "all").length;
   }
 
   private resetFilters() {
     this.search = "";
     this.siteFilter = "all";
+    this.connectionFilter = "all";
     this.statusFilter = "all";
-  }
-
-  private statusVariant(status: NetworkDeviceStatus): "ok" | "warn" | "danger" | "muted" {
-    if (status === "online") return "ok";
-    if (status === "error") return "danger";
-    if (status === "unreachable") return "warn";
-    return "muted";
-  }
-
-  private statusLabel(status: NetworkDeviceStatus): string {
-    return ({ online: "在线", offline: "离线", unreachable: "不可达", error: "异常", unknown: "未知" } as Record<string, string>)[status] ?? status;
   }
 
   private openCreate() {
@@ -510,14 +501,14 @@ export class NetworkDevicesPage extends LitElement {
   }
 
   private navigate(deviceId: number) {
-    captureListReturn(this, 'network_device', deviceId, { search: this.search, site: this.siteFilter, status: this.statusFilter });
+    captureListReturn(this, 'network_device', deviceId, { search: this.search, site: this.siteFilter, status: this.connectionFilter, monitoring: this.statusFilter });
     window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "network-device-detail", networkDeviceId: deviceId } }));
   }
 
   private columns() {
     return [
       { key: "device", label: "设备" }, { key: "address", label: "地址" },
-      { key: "model", label: "型号" }, { key: "health", label: "观测健康" },
+      { key: "model", label: "型号" },
       { key: "actions", label: "操作", width: "14rem" },
     ];
   }
@@ -525,13 +516,10 @@ export class NetworkDevicesPage extends LitElement {
   private rows() {
     return this.filteredDevices().map((device) => ({
       id: device.id, type: null, model: device.model, version: device.os_version,
-      searchValues: [device.name, device.label, device.host, device.site, device.status, this.statusLabel(device.status)],
+      searchValues: [device.name, device.label, device.host, device.site],
       device: html`<span class="resource-name"><button class="btn-ghost" type="button" title=${device.label || device.name} @click=${() => this.navigate(device.id)}>${device.label || device.name}</button><span class="full-value" aria-hidden="true">${device.label || device.name}</span></span>${device.sshCredentialType === "key" ? html`<app-badge variant=${device.hostKeyFingerprint ? "ok" : "warn"}>${device.hostKeyFingerprint ? "SSH 指纹校验" : device.sshTrustMode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}`,
       address: device.host,
       site: device.site || "--",
-      status: html`<app-badge variant=${this.statusVariant(device.status)}>${this.statusLabel(device.status)}</app-badge>`,
-      collection: html`<app-badge variant=${device.collection_enabled ? "ok" : "muted"}>${device.collection_enabled ? "已启用" : "已停用"}</app-badge>`,
-      lastCheck: device.last_check_at ? new Date(device.last_check_at).toLocaleString("zh-CN") : "--",
       actions: html`<div class="actions">
         <button class="btn-sm" type="button" data-resource-detail-id=${device.id} @click=${() => this.navigate(device.id)}>详情</button>
         <button class="btn-sm" type="button" title=${this.canManageDeviceEditor ? "编辑网络设备" : "需要网络设备管理权限"} .disabled=${!this.canManageDeviceEditor} data-resource-edit-id=${device.id} @click=${() => this.canManageDeviceEditor && this.openEdit(device)}>编辑</button>
@@ -543,7 +531,7 @@ export class NetworkDevicesPage extends LitElement {
 
   private renderDialog() {
     if (!this.showDialog) return nothing;
-    return html`<resource-editor-shell .heading=${this.editingId ? "编辑网络设备" : "添加网络设备"} .caption=${`${this.form.label || this.form.name || '新资源'} · ${this.form.vendor} · ${this.form.host}`} .activeTab=${this.editorTab} .busy=${this.saving}
+    return html`<resource-editor-shell .heading=${this.editingId ? "编辑网络设备" : "添加网络设备"} .caption=${`${this.form.label || this.form.name || '新资源'} · ${this.form.vendor} · ${this.form.host}`} .activeTab=${this.editorTab} .busy=${this.saving} .slideMonitoring=${this.slideMonitoring}
       @editor-close=${this.closeDialog} @editor-tab-change=${(event: CustomEvent<string>) => { this.editorTab = event.detail; }}>
       ${this.editingId ? html`<button slot="actions" class="btn btn-ghost" @click=${() => this.confirmEditorLeave(() => this.navigate(this.editingId!))}>查看资源详情 ↗</button>` : nothing}
       <app-card slot="basic"><h2 slot="header">连接与识别</h2><div class="device-form">
@@ -598,9 +586,12 @@ export class NetworkDevicesPage extends LitElement {
         </section>
         ${this.formError ? html`<div class="form-error" role="alert">${this.formError}</div>` : nothing}
       </div>
-      <div slot="footer" class="dialog-actions"><div class="dialog-test-actions"><button class="btn" type="button" @click=${this.testConnection} .disabled=${this.testing || this.testingSsh}>${this.testing ? "探测中…" : `测试 SNMPv${this.form.snmpVersion === 2 ? "2c" : "3"}`}</button><button class="btn" type="button" @click=${this.testSshConnection} .disabled=${this.testing || this.testingSsh}>${this.testingSsh ? "测试中…" : "测试 SSH"}</button></div><span class="dialog-spacer" aria-hidden="true"></span><button class="btn" type="button" @click=${this.closeDialog}>取消</button><button class="btn" type="button" @click=${() => this.saveDevice(true)} .disabled=${this.saving}>保存连接并配置采集</button><button class="btn-primary" type="button" @click=${() => this.confirmEditorLeave(() => void this.saveDevice())} .disabled=${this.saving}>${this.saving ? "保存中…" : "保存"}</button></div>
-      </app-card><div slot="collection"><resource-collection-section mode="edit" resourceType="network_device" .resourceId=${this.editingId ?? 0} .connectionPending=${this.connectionPending}></resource-collection-section>
-        ${this.connectionPending ? html`<button class="btn-primary" .disabled=${this.saving} @click=${() => this.saveDevice(true)}>保存连接并配置采集</button>` : nothing}</div>
+      <div slot="footer" class="dialog-actions"><div class="dialog-test-actions"><button class="btn" type="button" @click=${this.testConnection} .disabled=${this.testing || this.testingSsh}>${this.testing ? "探测中…" : `测试 SNMPv${this.form.snmpVersion === 2 ? "2c" : "3"}`}</button><button class="btn" type="button" @click=${this.testSshConnection} .disabled=${this.testing || this.testingSsh}>${this.testingSsh ? "测试中…" : "测试 SSH"}</button></div><span class="dialog-spacer" aria-hidden="true"></span><button class="btn" type="button" @click=${this.closeDialog}>取消</button>
+        ${this.slideMonitoring ? html`<button class="btn" type="button" @click=${() => this.saveDevice(true)} .disabled=${this.saving}>保存连接并配置采集</button>` : nothing}
+        <button class="btn-primary" type="button" @click=${() => this.confirmEditorLeave(() => void this.saveDevice())} .disabled=${this.saving}>${this.saving ? "保存中…" : "保存"}</button></div>
+      </app-card>
+      ${this.slideMonitoring ? html`<div slot="collection"><resource-collection-section mode="edit" resourceType="network_device" .resourceId=${this.editingId ?? 0} .connectionPending=${this.connectionPending}></resource-collection-section>
+        ${this.connectionPending ? html`<button class="btn-primary" .disabled=${this.saving} @click=${() => this.saveDevice(true)}>保存连接并配置采集</button>` : nothing}</div>` : nothing}
     </resource-editor-shell>`;
   }
 
@@ -670,7 +661,10 @@ export class NetworkDevicesPage extends LitElement {
             <input class="resource-search-input" aria-label="搜索网络设备" placeholder="搜索名称、主机、站点、类型、型号、版本、状态（空格组合）" .value=${this.search} @input=${(e: Event) => (this.search = (e.target as HTMLInputElement).value)}>
           </div>
           <select class="resource-filter" aria-label="站点筛选" .value=${this.siteFilter} @change=${(e: Event) => (this.siteFilter = (e.target as HTMLSelectElement).value)}><option value="all" .selected=${this.siteFilter === "all"}>全部站点</option>${sites.map((site) => html`<option value=${site} .selected=${this.siteFilter === site}>${site}</option>`)}</select>
-          <select class="resource-filter" aria-label="连接状态（登记）筛选" .value=${this.statusFilter} @change=${(e: Event) => (this.statusFilter = (e.target as HTMLSelectElement).value)}><option value="all">全部连接状态（登记）</option><option value="online">在线</option><option value="offline">离线</option><option value="unreachable">不可达</option><option value="error">异常</option></select>
+          <select class="resource-filter" aria-label="Slide 连接状态（登记）筛选" .value=${this.connectionFilter} @change=${(e: Event) => (this.connectionFilter = (e.target as HTMLSelectElement).value)}>
+            <option value="all">全部 Slide 连接状态（登记）</option><option value="online">在线</option><option value="offline">离线</option><option value="unreachable">不可达</option><option value="error">异常</option>
+          </select>
+          <select class="resource-filter" aria-label="监控状态筛选" .value=${monitoringFilter(this.statusFilter, this.slideMonitoring)} @change=${(e: Event) => (this.statusFilter = monitoringFilter((e.target as HTMLSelectElement).value))}>${monitoringOptions(this.slideMonitoring).map(([key, label]) => html`<option value=${key}>${label}</option>`)}</select>
           <div class="toolbar-actions">
               <button class="btn resource-action" type="button" aria-haspopup="dialog" @click=${this.openColumnSettings} .disabled=${filtered.length === 0}>列设置</button>
             ${this.activeFilterCount > 0 ? html`<button class="btn-ghost resource-filter-reset" type="button" @click=${this.resetFilters}>重置筛选</button>` : nothing}
@@ -680,10 +674,10 @@ export class NetworkDevicesPage extends LitElement {
         </div>
         <div class="resource-toolbar-meta" aria-live="polite">
           <span class="resource-result-count">共 ${filtered.length ? this.searchResultCount : 0} 台网络设备</span>
-          ${this.activeFilterCount > 0 ? html`<span class="resource-filter-state">已启用 ${this.activeFilterCount} 项筛选</span>` : html`<span>指标由后台按计划自动采集</span>`}
+          ${this.activeFilterCount > 0 ? html`<span class="resource-filter-state">已启用 ${this.activeFilterCount} 项筛选</span>` : nothing}
         </div>
         ${filtered.length
-          ? html`<resource-metrics-table resourceType="network_device" @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.search} .columns=${this.columns()} .entries=${this.rows()} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this.navigate(e.detail.id)}></resource-metrics-table>`
+          ? html`<resource-metrics-table resourceType="network_device" .slideMonitoring=${this.slideMonitoring} .statusFilter=${monitoringFilter(this.statusFilter, this.slideMonitoring)} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.search} .columns=${this.columns()} .entries=${this.rows()} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this.navigate(e.detail.id)}></resource-metrics-table>`
           : this.devices.length > 0
             ? html`<div style="text-align:center;padding-bottom:var(--space-lg);">
                 <app-empty-state title="当前条件无匹配的网络设备" description=${`已纳管 ${this.devices.length} 台网络设备，但当前站点或连接状态筛选无匹配结果。`} icon="search"></app-empty-state>

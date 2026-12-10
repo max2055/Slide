@@ -23,3 +23,5 @@ export const InvestigationUnwatchSchema = Type.Object({ type: Type.Literal('inve
 export const InvestigationObservationSchemas = { InvestigationEvidence: InvestigationEvidenceSchema, InvestigationReplay: InvestigationReplaySchema,
   VersionedInvestigationResult: VersionedInvestigationResultSchema, InvestigationResultPage: InvestigationResultPageSchema,
   InvestigationWatch: InvestigationWatchSchema, InvestigationUnwatch: InvestigationUnwatchSchema };
+
+export const investigationEvidenceRetentionMs = 7 * 86_400_000;

@@ -18,6 +18,12 @@ export interface DatabaseLogCollectionResult {
   reason?: 'PLATFORM_STORAGE_UNAVAILABLE' | 'INSTANCE_ENUMERATION_UNAVAILABLE' | 'NO_SUPPORTED_INSTANCES';
 }
 
+export interface DatabaseLogAvailability {
+  hasHistory: boolean;
+  source: 'mysql_error' | 'pg_log' | null;
+  sourceStatus: 'available' | 'not-configured' | 'connection-unavailable' | 'source-forbidden' | 'source-unavailable' | 'unknown';
+}
+
 export interface DetectedPattern {
   pattern: string;
   severity: 'warning' | 'error' | 'critical';
@@ -519,6 +525,56 @@ ${logContent}
       await aiAnalysisDatabaseService.failAnalysis(analysisId, error.message);
       console.error(`[日志] AI 分析 #${analysisId} 异常:`, error.message);
     }
+  }
+
+  async getAvailability(instanceId: number): Promise<DatabaseLogAvailability> {
+    const pool = this.getPool();
+    if (!pool) throw new Error('LOGS_UNAVAILABLE');
+    const [rows] = await pool.execute<mysql.RowDataPacket[]>(
+      `SELECT db_type, status, lifecycle_state,
+              EXISTS(SELECT 1 FROM database_logs WHERE instance_id = i.id) AS has_history
+       FROM database_instances i WHERE i.id = ?`, [instanceId],
+    );
+    const instance = rows[0];
+    const result: DatabaseLogAvailability = {
+      hasHistory: Number(instance?.has_history) === 1,
+      source: null,
+      sourceStatus: 'not-configured',
+    };
+    if (!instance || instance.status !== 'active' || instance.lifecycle_state !== 'available') return result;
+
+    const source = instance.db_type === 'mysql' ? 'mysql_error' : instance.db_type === 'postgresql' ? 'pg_log' : null;
+    if (!source) return result;
+    result.source = source;
+    result.sourceStatus = await this.checkSource(instanceId, source);
+    return result;
+  }
+
+  private async checkSource(instanceId: number, source: NonNullable<DatabaseLogAvailability['source']>): Promise<DatabaseLogAvailability['sourceStatus']> {
+    return instanceAccessLifecycle.track(instanceId, async () => {
+      if (instanceAccessLifecycle.isRevoked(instanceId)) return 'not-configured';
+      const conn = databaseService.getConnection(instanceId);
+      if (!conn?.connected) return 'connection-unavailable';
+      try {
+        if (source === 'mysql_error' && conn.pool) {
+          await conn.pool.query({ sql: 'SELECT LOGGED, ERROR_CODE, PRIO, DATA FROM performance_schema.error_log LIMIT 0', timeout: 3000 });
+        } else if (source === 'pg_log' && conn.pgClient) {
+          // LIMIT 0 verifies the collector's required columns and SELECT privileges without reading history.
+          const query = {
+            text: 'SELECT datname, xact_commit, xact_rollback, deadlocks, temp_files, temp_bytes, blk_read_time, blk_write_time, stats_reset FROM pg_stat_database LIMIT 0',
+            query_timeout: 3000,
+          };
+          await conn.pgClient.query(query);
+        } else return 'connection-unavailable';
+        return instanceAccessLifecycle.isRevoked(instanceId) ? 'not-configured' : 'available';
+      } catch (error) {
+        const code = (error as { code?: string } | null)?.code;
+        if (code && ['ER_TABLEACCESS_DENIED_ERROR', 'ER_DBACCESS_DENIED_ERROR', 'ER_COLUMNACCESS_DENIED_ERROR', '42501'].includes(code)) return 'source-forbidden';
+        if (code && ['ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR', '42P01', '42703'].includes(code)) return 'source-unavailable';
+        if (code && (code.startsWith('08') || ['ECONNRESET', 'ECONNREFUSED', 'PROTOCOL_CONNECTION_LOST'].includes(code))) return 'connection-unavailable';
+        return 'unknown';
+      }
+    });
   }
 
   /**

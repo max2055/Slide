@@ -67,6 +67,8 @@ function unavailable(value: unknown): boolean {
   const quality = typeof item.quality === 'string' ? item.quality : item.quality?.status;
   return ['unknown', 'invalid', 'missing', 'unavailable', 'stale'].includes(quality)
     || ['unknown', 'stale', 'missing'].includes(item.freshness)
+    || (typeof item.id === 'string' && (Array.isArray(item.rows) || Array.isArray(item.series))
+      && ['unknown', 'empty', 'stale', 'unsupported'].includes(item.status))
     || (Object.prototype.hasOwnProperty.call(item, 'value') && item.value === null);
 }
 function pointerValue(root: unknown, pointer: string): { found: boolean; value?: unknown } {

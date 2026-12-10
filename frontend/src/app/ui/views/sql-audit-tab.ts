@@ -331,6 +331,8 @@ export class SqlAuditTab extends LitElement {
   `];
 
   @property({ type: Number }) instanceId!: number;
+  @property({ attribute: false }) canView = true;
+  @property({ attribute: false }) canSubmit = true;
 
   @state() private sqlText = "";
   @state() private loading = false;
@@ -356,8 +358,12 @@ export class SqlAuditTab extends LitElement {
   private historyPollTimer: ReturnType<typeof setTimeout> | null = null;
 
   protected override willUpdate(changed: PropertyValues) {
-    if (changed.has('instanceId')) {
-      if (changed.get('instanceId') !== undefined) this._clearCurrentAudit();
+    if (changed.has('instanceId') || changed.has('canView') || changed.has('canSubmit')) {
+      if (changed.get('instanceId') !== undefined || changed.get('canView') !== undefined
+        || changed.get('canSubmit') !== undefined) {
+        this._clearCurrentAudit();
+        this.sqlText = '';
+      }
       void this._loadHistory();
     }
   }
@@ -392,10 +398,10 @@ export class SqlAuditTab extends LitElement {
   private async _loadHistory() {
     const request = ++this.historyRequest;
     this._clearHistoryDetail();
-    if (!this.instanceId) {
+    if (!this.canView || !this.instanceId) {
       this.history = [];
       this.historyLoading = false;
-      this.historyError = '未指定实例，无法查看审核历史';
+      this.historyError = this.canView ? '未指定实例，无法查看审核历史' : null;
       return;
     }
     this.historyLoading = true;
@@ -432,7 +438,7 @@ export class SqlAuditTab extends LitElement {
   }
 
   async _submitAudit() {
-    if (!this.sqlText.trim() || this.loading) return;
+    if (!this.canSubmit || !this.instanceId || !this.sqlText.trim() || this.loading) return;
 
     this._clearCurrentAudit();
     const request = this.currentRequest;
@@ -467,11 +473,10 @@ export class SqlAuditTab extends LitElement {
       this.currentPreAudit = data.pre_audit_results || [];
       this.currentStatus = "pending";
 
-      // Start polling for LLM result
-      this._startPolling(data.analysis_id, request, instanceId);
-
-      // Reload history
-      this._loadHistory();
+      if (this.canView) {
+        this._startPolling(data.analysis_id, request, instanceId);
+        void this._loadHistory();
+      } else this.loading = false;
     } catch (err: any) {
       if (request !== this.currentRequest || instanceId !== this.instanceId) return;
       this.submitError = err.message || "提交审核失败";
@@ -724,7 +729,7 @@ export class SqlAuditTab extends LitElement {
   override render() {
     return html`
       <!-- SQL Input Section -->
-      <div class="section">
+      ${this.canSubmit ? html`<div class="section">
         <div class="card">
           <div class="card-header">
             <span class="card-title">SQL 审核</span>
@@ -732,6 +737,7 @@ export class SqlAuditTab extends LitElement {
           <div class="card-body">
             <textarea
               class="sql-textarea"
+              aria-label="待审核的 SQL 语句"
               placeholder="请输入待审核的 SQL 语句..."
               .value=${this.sqlText}
               @input=${(e: Event) => {
@@ -774,7 +780,8 @@ export class SqlAuditTab extends LitElement {
             ` : ""}
 
             <!-- LLM analysis result -->
-            ${this.currentAnalysisId && (this.currentStatus === "pending" || this.currentStatus === "running") ? html`
+            ${this.currentAnalysisId && !this.canView ? html`<p role="status">已提交审核 #${this.currentAnalysisId}。当前账号无权查看完整审核结果。</p>` : ""}
+            ${this.currentAnalysisId && this.canView && (this.currentStatus === "pending" || this.currentStatus === "running") ? html`
               <div class="pre-audit-section">
                 <div class="loading-state">
                   <div class="spinner"></div>
@@ -794,10 +801,10 @@ export class SqlAuditTab extends LitElement {
             ` : ""}
           </div>
         </div>
-      </div>
+      </div>` : ""}
 
       <!-- Audit History Section -->
-      <div class="section">
+      ${this.canView ? html`<div class="section">
         <div class="card">
           <div class="card-header">
             <span class="card-title">审核历史</span>
@@ -864,7 +871,7 @@ export class SqlAuditTab extends LitElement {
             `}
           </div>
         </div>
-      </div>
+      </div>` : ""}
     `;
   }
 }

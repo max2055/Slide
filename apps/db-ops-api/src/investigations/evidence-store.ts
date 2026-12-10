@@ -1,3 +1,4 @@
+import { investigationEvidenceRetentionMs } from './observation-contracts.js';
 import { randomUUID } from 'node:crypto';
 import type { PoolConnection } from 'mysql2/promise';
 import type { ActorContext } from '../auth/actor-context.js';
@@ -97,7 +98,7 @@ export class InvestigationEvidenceStore extends InvestigationObservationDatabase
       }
       return this.view(existing);
     }
-    const id = randomUUID(), expiresAt = new Date(Date.parse(prepared.collectedAt) + 7 * 86_400_000);
+    const id = randomUUID(), expiresAt = new Date(Date.parse(prepared.collectedAt) + investigationEvidenceRetentionMs);
     const { raw, contentHash, ...metadata } = prepared;
     const { endpoint: _internalEndpoint, collectionId: _internalCollectionId, ...publicMeta } = metadata;
     const failureReceipt = isFailedEvidenceReceipt(metadata, raw);

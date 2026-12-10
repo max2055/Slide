@@ -41,6 +41,9 @@ async function mount(page: Page, list: typeof lists[number], menu?: string) {
     if (p === '/api/auth/permissions') return route.fulfill({ json: permissions });
     if (p === '/api/user/preferences') return route.fulfill({ json: { preferences: { locale: 'zh-CN' } } });
     if (p === list[2]) return route.fulfill({ json: entries });
+    if (p.endsWith('/monitoring-summary')) return route.fulfill({ json: {
+      items: route.request().postDataJSON().ids.map((id: number) => ({ id, source: 'slide' })),
+    } });
     if (p === '/api/resources/overview') return route.fulfill({ json: { items: entries.map(e => ({ resource: { type: list[3], id: e.id }, status: e.health_status, gaps: [], unresolvedAlerts: 0, quality: 'good', freshness: 'fresh', observedAt: new Date().toISOString() })) } });
     if (p === '/api/metrics/query') {
       if (forbidden) return route.fulfill({ status: 403, json: {} });
@@ -200,15 +203,15 @@ for (const list of lists) {
         await f.input.fill('alpha 东站'); await check(2);
         await f.host.getByLabel('站点筛选').selectOption('西站'); await check(0);
         await f.input.fill(''); await check(12);
-        await f.host.getByLabel('连接状态（登记）筛选').selectOption('online'); await check(0);
+        await f.host.getByLabel('Slide 连接状态（登记）筛选').selectOption('online'); await check(0);
         await f.host.getByLabel('站点筛选').selectOption('all'); await check(13);
         await f.input.fill('alpha'); await check(2);
       } else if (list[3] === 'server') {
-        await f.host.getByLabel('Status filter', { exact: true }).selectOption('online');
+        await f.host.getByLabel('Slide 连接状态（登记）筛选', { exact: true }).selectOption('online');
         await f.input.fill('alpha'); await check(2);
         await f.input.fill(''); await check(13);
       } else {
-        await f.host.locator('.filter-btn').filter({ hasText: '正常' }).click();
+        await f.host.getByLabel('监控状态筛选').selectOption('normal');
         await f.input.fill('alpha'); await check(2);
         await f.input.fill(''); await check(13);
       }

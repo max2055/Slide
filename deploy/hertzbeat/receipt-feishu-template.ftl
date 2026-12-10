@@ -1,0 +1,1 @@
+{"members":[<#list alerts as alert>{"id":${(alert.id!0)?c},"startAt":${(alert.startAt!0)?c},"fingerprint":"${(alert.fingerprint!"")?json_string}"}<#sep>,</#list>],"payload":{"msg_type":"text","content":{"text":"监控告警<#list alerts as alert>\n${(alert.labels.alertname!alert.labels.__alertname__!"监控异常")?json_string}</#list>"}}}

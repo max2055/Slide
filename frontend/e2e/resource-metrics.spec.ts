@@ -31,9 +31,15 @@ async function listResponses(page: Page, restricted = false) {
     const p = new URL(route.request().url()).pathname;
     if (!p.startsWith('/api/')) return route.fallback();
     if (p === '/api/auth/permissions') return route.fulfill({ json: permissions });
+    if (p === '/api/monitoring/hertzbeat/capabilities') return route.fulfill({ json: { monitoringCutover: false } });
     if (lists.some(list => list[2] === p)) return route.fulfill({ json: fixtureEntries });
     if (p === '/api/metrics/templates') return route.fulfill({ json: { templates: [], next_cursor: null } });
     if (p === '/api/metrics/template-governance/resources') return route.fulfill({ json: [] });
+    if (p.endsWith('/monitoring-summary')) return route.fulfill({ json: {
+      items: route.request().postDataJSON().ids.map((id: number) => ({ id, source: 'hertzbeat',
+        task: id === 1002 ? 'down' : 'up', sample: id === 1001 ? 'fresh' : id === 1002 ? 'empty' : 'stale',
+        sampleAt: id === 1002 ? null : Date.parse('2026-10-20T03:00:00Z'), alert: 'unknown' })),
+    } });
     if (p === '/api/resources/overview') return route.fulfill({ json: { items: lists.flatMap(list => fixtureEntries.map((entry, i) => ({
       resource: { type: list[3], id: entry.id }, status: 'healthy', gaps: [], unresolvedAlerts: 0, quality: 'good',
       freshness: i === 0 ? 'fresh' : i === 1 ? 'missing' : 'stale', observedAt: i === 1 ? null : new Date(Date.now() - (i === 0 ? 1000 : 600000)).toISOString(),
@@ -208,23 +214,23 @@ for (const width of [375, 768, 1440]) for (const theme of ['light', 'dark']) tes
     const table = page.locator('resource-metrics-table');
     const grid = table.locator('app-data-table');
     await expect(grid.locator('tbody tr')).toHaveCount(20);
-    await expect(grid.locator('th')).toHaveText(['选择', '序号', identity, '地址', version, '观测健康', '采集状态', '最近成功采集', '操作']);
+    await expect(grid.locator('th')).toHaveText(['选择', '序号', identity, '地址', version, '监控状态', '最近有效样本', '操作']);
     await expect(grid.locator('tbody tr').first().locator('.actions button')).toHaveText(['详情', '编辑', probeLabels[type], '删除']);
     await expect(table.locator('.actions details, .mobile-resources')).toHaveCount(0);
-    await expect(grid.locator('tbody tr').first().locator('td').nth(6)).toContainText('采集中');
-    await expect(grid.locator('tbody tr').nth(1).locator('td').nth(6)).toContainText('失败');
+    await expect(grid.locator('tbody tr').first().locator('td').nth(5)).toContainText('样本新鲜');
+    await expect(grid.locator('tbody tr').nth(1).locator('td').nth(5)).toContainText('任务异常');
     await expect(grid.locator('tbody tr').nth(1).locator('td').nth(4)).toContainText('未知');
     await expect(grid.locator('tbody tr').nth(2).locator('td').nth(5)).toContainText('已过期');
-    await expect(grid.locator('tbody tr').first().locator('time:not(.size-observed)')).toHaveAttribute('datetime', '2026-10-20T03:04:05Z');
+    await expect(grid.locator('tbody tr').first().locator('time:not(.size-observed)')).toHaveAttribute('datetime', '2026-10-20T03:00:00.000Z');
     if (type === 'instance') {
       await page.getByRole('button', { name: '列设置', exact: true }).click();
       const sizeColumn = table.getByRole('checkbox', { name: '数据库大小', exact: true });
       await expect(sizeColumn).not.toBeChecked();
       await sizeColumn.check();
       await table.getByRole('button', { name: '完成', exact: true }).click();
-      await expect(grid.locator('th')).toHaveCount(10);
-      await expect(grid.locator('tbody tr').first().locator('td').nth(9)).toContainText('8.00 KiB');
-      await expect(grid.locator('tbody tr').nth(2).locator('td').nth(9)).toContainText('0 B · 已过期');
+      await expect(grid.locator('th')).toHaveCount(9);
+      await expect(grid.locator('tbody tr').first().locator('td').last()).toContainText('8.00 KiB');
+      await expect(grid.locator('tbody tr').nth(2).locator('td').last()).toContainText('0 B · 已过期');
     }
     const sizes = await grid.locator('tbody tr').evaluateAll(rows => rows.map(row => row.getBoundingClientRect().height));
     expect(Math.max(...sizes) - Math.min(...sizes)).toBeLessThanOrEqual(1);
@@ -262,7 +268,7 @@ for (const width of [375, 768, 1440]) for (const theme of ['light', 'dark']) tes
     await page.locator(tag).locator('.resource-toolbar').getByRole('button', { name: '列设置', exact: true }).click();
     const dialog = table.locator('app-dialog').filter({ has: page.getByRole('dialog', { name: '列设置' }) });
     await expect(dialog.getByRole('dialog', { name: '列设置' })).toBeVisible();
-    await expect(dialog.getByRole('checkbox', { name: /序号|地址|版本|型号|观测健康|采集状态|最近采集时间/ })).toHaveCount(0);
+    await expect(dialog.getByRole('checkbox', { name: /序号|地址|版本|型号|监控状态|最近有效样本/ })).toHaveCount(0);
     await page.keyboard.press('Escape');
     await expect(dialog).toHaveCount(0);
     await expect(page.locator(tag).locator('.resource-toolbar').getByRole('button', { name: '列设置', exact: true })).toBeFocused();
@@ -1001,7 +1007,7 @@ for (const outcome of ['503', 'late success'] as const) {
 
 const detailLocationCases = [
   { menu: '数据库', type: 'instance', view: 'instance-detail-page', route: 'instance-detail', idKey: 'id',
-    api: '/api/database/instances', label: '日志', key: 'logs', filter: 'mysql', width: 1440, height: 900 },
+    api: '/api/database/instances', label: '错误日志', key: 'logs', filter: 'mysql', width: 1440, height: 900 },
   { menu: '服务器', type: 'server', view: 'server-detail', route: 'server-detail', idKey: 'id',
     api: '/api/servers', label: '关联资源', key: 'related', filter: 'linux', width: 1920, height: 1080 },
   { menu: '网络设备', type: 'network_device', view: 'network-device-detail', route: 'network-device-detail', idKey: 'networkDeviceId',
@@ -1016,7 +1022,7 @@ for (const item of detailLocationCases) {
     context.on('request', request => {
       const path = new URL(request.url()).pathname;
       if (/^\/api\/(database|servers|network-devices|resources|investigations|diagnosis|metrics)\//.test(path)
-        && request.method() !== 'GET' && !['/api/metrics/query', '/api/metrics/latest'].includes(path)) {
+        && request.method() !== 'GET' && !path.endsWith('/monitoring-summary') && !['/api/metrics/query', '/api/metrics/latest'].includes(path)) {
         writes.push(`${request.method()} ${path}`);
       }
     });
@@ -1032,6 +1038,11 @@ for (const item of detailLocationCases) {
       }));
       await tab.route(`**${item.api}`, route => route.fulfill({ json: inventory }));
       await tab.route(`**${item.api}/1021`, route => route.fulfill({ json: fixtureEntries[20] }));
+      if (item.type === 'instance') {
+        await tab.route('**/api/logs/availability?instanceId=1021', route => route.fulfill({ json: {
+          hasHistory: true, source: 'mysql_error', sourceStatus: 'available',
+        } }));
+      }
       if (item.type === 'server') {
         await tab.route('**/api/servers/1021/instances', route => route.fulfill({ json: { instances: [] } }));
       }
@@ -1083,7 +1094,7 @@ for (const item of detailLocationCases) {
     expect(await checkOverflow()).toBe(true);
     if (item.type === 'network_device') {
       await toolbar.getByLabel('站点筛选').selectOption('测试站点');
-      await toolbar.getByLabel('连接状态（登记）筛选').selectOption('online');
+      await toolbar.getByLabel('Slide 连接状态（登记）筛选').selectOption('online');
     }
     const next = table.getByRole('button', { name: '下一页', exact: true });
     await expect(next).toBeEnabled();
@@ -1102,14 +1113,15 @@ for (const item of detailLocationCases) {
     const defaultTab = detail.getByRole('tab', { name: '指标与趋势', exact: true });
     await expect(defaultTab).toHaveAttribute('aria-selected', 'true');
     await expect(detail.getByRole('heading', { name: fixtureEntries[20].name })).toBeVisible();
-    const openConfig = detail.getByRole('button', { name: '监控配置', exact: true });
+    const configLabel = item.type === 'network_device' ? 'Slide 采集配置' : '监控配置';
+    const openConfig = detail.getByRole('button', { name: configLabel, exact: true });
     await expect(openConfig).toBeVisible();
     const historySnapshot = () => page.evaluate(() => ({
       url: location.href, length: history.length, index: navigation.currentEntry?.index,
       entries: navigation.entries().map(({ key, url }) => ({ key, url })),
     }));
     const defaultTabHistory = await historySnapshot();
-    const config = detail.getByRole('dialog', { name: fixtureEntries[20].name + ' · 监控配置', exact: true });
+    const config = detail.getByRole('dialog', { name: fixtureEntries[20].name + ' · ' + configLabel, exact: true });
     await openConfig.click();
     await expect(config).toBeVisible();
     await expect(detail.locator('resource-collection-section')).toHaveJSProperty('resourceId', 1021);
@@ -1193,7 +1205,7 @@ for (const item of detailLocationCases) {
     const directConfig = new URL(share);
     directConfig.searchParams.set('detailTab', 'collection');
     await copy.goto(directConfig.href);
-    const directDialog = copyDetail.getByRole('dialog', { name: fixtureEntries[20].name + ' · 监控配置', exact: true });
+    const directDialog = copyDetail.getByRole('dialog', { name: fixtureEntries[20].name + ' · ' + configLabel, exact: true });
     await expect(directDialog).toBeVisible();
     await directDialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
     await expect(directDialog).toBeHidden();
@@ -1217,7 +1229,7 @@ for (const item of detailLocationCases) {
     await expect(search).toHaveValue(item.filter);
     if (item.type === 'network_device') {
       await expect(toolbar.getByLabel('站点筛选')).toHaveValue('测试站点');
-      await expect(toolbar.getByLabel('连接状态（登记）筛选')).toHaveValue('online');
+      await expect(toolbar.getByLabel('Slide 连接状态（登记）筛选')).toHaveValue('online');
     }
     await expect(table).toContainText('第 2 页');
     await expect(row).toBeFocused();
