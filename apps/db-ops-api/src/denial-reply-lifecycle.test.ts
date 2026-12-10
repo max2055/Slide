@@ -46,7 +46,8 @@ function registerInline(deps: Record<string, unknown>, ...starts: string[]) {
   const { outputText } = ts.transpileModule(statements.join('\n'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   });
-  new Function(...Object.keys(deps), outputText)(...Object.values(deps));
+  const bindings = { hertzBeatMonitoringCutover: false, ...deps };
+  new Function(...Object.keys(bindings), outputText)(...Object.values(bindings));
 }
 
 const actor: ActorContext = {
@@ -445,7 +446,7 @@ it('MAX-717 schema reads distinguish failure, insufficient history, and complete
       const response = await fetch(fastify.listeningOrigin + '/api/schema/' + path, { method, signal });
       return [response.status, await response.json()];
     };
-    const failed = [500, { error: 'INTERNAL_ERROR' }];
+    const failed = [500, { error: 'SCHEMA_READ_FAILED' }];
     expect(await read('snapshots/25')).toEqual(failed);
     getPool.mockReturnValue(pool);
     execute.mockRejectedValue(new Error('private SQL diagnostics'));
@@ -590,6 +591,8 @@ it.each([
 
 it.each([
   { scenario: 'registered localhost in development', status: 200, success: true },
+  { scenario: 'registered probe after cutover', status: 409, cutover: true, error: 'DATABASE_INVESTIGATION_ONLY' },
+  { scenario: 'unregistered probe after cutover', status: 409, direct: true, cutover: true, error: 'DATABASE_INVESTIGATION_ONLY' },
   { scenario: 'registered localhost in production', status: 200, production: true, message: '连接失败：DB_TARGET_ADDRESS_DENIED' },
   { scenario: 'unregistered localhost request', status: 200, direct: true, message: '连接失败：DB_TARGET_INVALID_HOST' },
   { scenario: 'registered DNS alias resolving to loopback', status: 200, host: 'db.example', message: '连接失败：DB_TARGET_ADDRESS_DENIED' },
@@ -603,7 +606,7 @@ it.each([
   { scenario: 'empty password', status: 400, override: { password: '' }, error: '请输入密码' },
 ])('enforces the registered connection test boundary: $scenario', async ({
   status, success, message, production, direct, outsideScope, missing, removed, override, error,
-  host = 'localhost', unauthenticated, viewOnly, removeDuringLookup,
+  host = 'localhost', unauthenticated, viewOnly, removeDuringLookup, cutover = false,
 }) => {
   const { fastify, send } = await setup();
   const { db_type, port, username, database_name } = connectionTestBody;
@@ -613,6 +616,7 @@ it.each([
     health_status: 'unknown', environment: 'testing',
   });
   const readPassword = vi.spyOn(instanceDatabaseService, 'getInstancePassword');
+  vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute: async () => [[]] } as any);
   let unavailable = Boolean(removed);
   const lookup = vi.spyOn(dns, 'lookup').mockImplementation((async (_hostname: string, options: { all?: boolean }) => {
     expect(options.all).toBe(true);
@@ -638,7 +642,7 @@ it.each([
       registerInline({
         fastify, verifyToken: createVerifyToken('test-secret', { authenticateAccessToken }),
         requirePermission, requireInstanceAccess, sensitiveOperationRateLimitConfig,
-        strictBody, assertCreatableDatabaseType, instanceDatabaseService,
+        strictBody, assertCreatableDatabaseType, instanceDatabaseService, hertzBeatMonitoringCutover: cutover,
       }, "  fastify.post('/api/database/instances/:id/test-connection'", "  fastify.post('/api/database/instances/test-connection'");
       await fastify.listen({ host: '127.0.0.1', port: 0 });
       const prefix = direct ? '' : '/25';
@@ -652,7 +656,7 @@ it.each([
       expect(await response.json()).toEqual(error !== undefined ? { error } :
         { success: Boolean(success), message: message ?? '连接成功：localhost:3306' });
       expect(send).toHaveBeenCalledTimes(1);
-      if (direct || outsideScope || unauthenticated || viewOnly || override) expect(metadata).not.toHaveBeenCalled();
+      if (cutover || direct || outsideScope || unauthenticated || viewOnly || override) expect(metadata).not.toHaveBeenCalled();
       else expect(metadata).toHaveBeenCalledExactlyOnceWith(25);
       if (removeDuringLookup) expect(lookup).toHaveBeenCalledTimes(1);
       expect(readPassword).not.toHaveBeenCalled();
