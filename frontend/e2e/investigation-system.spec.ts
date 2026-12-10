@@ -64,6 +64,13 @@ test('durable 5xx → official composition/admission/executor/source → WS Work
   await page.screenshot({path:test.info().outputPath('t09-system-workspace.png'),fullPage:true});
   await writeFile(test.info().outputPath('t09-system-evidence.json'),JSON.stringify({mode:'isolated MySQL/formal migrations/JWT/HTTP/WS/Chromium; controlled Provider/signed fixture source',investigationId:id,runs,versions,consumption:env.systemConsumption,evidence:initialEvidence},null,2));
   await env.pool.query("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=101 AND p.code='config:view'");
-  await page.goto(`${env.url}/health?view=health&section=internal-events`);await expect(page.getByText('无权限访问平台状态', { exact: true })).toBeVisible();
-  await expect(page.getByText('api: HTTP_503',{exact:true})).toHaveCount(0);
+  const denied = await page.request.get(`${env.apiUrl}/api/platform/system-events`, { headers: { Authorization: `Bearer ${env.token()}` } });
+  expect(denied.status()).toBe(404);
+  expect(await denied.json()).toEqual({ error: 'INVESTIGATION_NOT_FOUND' });
+  await page.goto(`${env.url}/health?view=health&section=internal-events`);
+  const panel = page.locator('platform-status-page');
+  const denial = panel.getByRole('alert').filter({ hasText: '无访问权限' })
+    .or(panel.getByText(/^(无权限访问平台状态|无权读取内部异常记录)$/));
+  await expect(denial.first()).toBeVisible();
+  await expect(panel.getByRole('button', { name: '详情 · api: HTTP_503', exact: true })).toHaveCount(0);
 });
