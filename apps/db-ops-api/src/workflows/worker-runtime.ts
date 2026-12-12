@@ -1,4 +1,3 @@
-import { hertzBeatMonitoringCutoverEnabled } from '../monitoring/hertzbeat/cutover.js';
 import { platformLogs } from '../platform/structured-log-evidence-adapter.js';
 import { publishSystemFailure } from '../platform/system-failure-publisher.js';
 import { resolveInvestigationProfile, investigationProfileHash } from '../investigations/profiles.js';
@@ -43,7 +42,7 @@ const notificationOrder = `(job_type <> 'notification.deliver'
 
 function supportedClaimTypes() {
   return (process.env.ANALYSIS_DISPATCH_ENABLED === 'false' ? " AND job_type <> 'analysis.dispatch'" : '')
-    + (hertzBeatMonitoringCutoverEnabled() ? " AND job_type NOT IN ('notification.dispatch', 'notification.deliver')" : '');
+    + " AND job_type NOT IN ('notification.dispatch', 'notification.deliver')";
 }
 
 // Only report occurrences journal worker attempts. Other job types keep their
@@ -96,8 +95,7 @@ export class MysqlWorkflowStore implements WorkflowStore {
       `UPDATE workflow_jobs SET state = 'queued', attempts = 0, available_at = NOW(),
        lease_owner = NULL, lease_expires_at = NULL, last_error = NULL
        WHERE id = ? AND state = 'dead_letter'
-       AND job_type IN ('notification.deliver', 'report.notify')
-       ${hertzBeatMonitoringCutoverEnabled() ? "AND job_type = 'report.notify'" : ''}
+       AND job_type = 'report.notify'
        AND NOT EXISTS (SELECT 1 FROM notification_delivery_states d
          WHERE d.business_key = CONCAT(IF(workflow_jobs.job_type = 'notification.deliver', 'notification:', 'report:'),
            JSON_UNQUOTE(JSON_EXTRACT(workflow_jobs.payload, IF(workflow_jobs.job_type = 'notification.deliver', '$.alertId', '$.reportId'))),
@@ -118,7 +116,7 @@ export class MysqlWorkflowStore implements WorkflowStore {
     const [rows] = await this.pool().execute<Array<any>>(
       `SELECT id, job_type AS type, payload, attempts, last_error AS lastError, created_at AS createdAt
        FROM workflow_jobs WHERE state = 'dead_letter' AND job_type IN ('notification.deliver', 'report.notify')
-       ORDER BY ${hertzBeatMonitoringCutoverEnabled() ? "(job_type = 'report.notify') DESC, " : ''}updated_at DESC LIMIT ${safeLimit}`,
+       ORDER BY (job_type = 'report.notify') DESC, updated_at DESC LIMIT ${safeLimit}`,
     );
     return rows.map((row) => ({ ...row, payload: typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload }));
   }

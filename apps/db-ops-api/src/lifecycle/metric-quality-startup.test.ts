@@ -24,7 +24,7 @@ const startup = ts.transpileModule(`const startWorkers = ${worker.getText(source
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText;
 
-async function startWorkers(pool: Pick<Pool, 'execute'>, hertzBeatMonitoringCutover = false) {
+async function startWorkers(pool: Pick<Pool, 'execute'>) {
   const service = {
     start: vi.fn(), initialize: vi.fn(), syncRulesFromRegistry: vi.fn(),
     startEvaluationLoop: vi.fn(), createDefaultRules: vi.fn(), startCacheRefresh: vi.fn(),
@@ -43,34 +43,32 @@ async function startWorkers(pool: Pick<Pool, 'execute'>, hertzBeatMonitoringCuto
       if (id !== './src/db-connection') throw new Error(`Unexpected startup import: ${id}`);
       return { dbConnection: { getPool: () => pool } };
     },
-    resumeAgentEngine: vi.fn(), stopWorkersPromise: undefined, stopWorkflow: undefined, metricLifecycle: undefined, cronManager: undefined, engine: undefined,
+    resumeAgentEngine: vi.fn(), stopWorkersPromise: undefined, stopWorkflow: undefined, cronManager: undefined, engine: undefined,
     initializeLeaderConnections: vi.fn(), startSessionCleanup: vi.fn(),
     startup: { signal: new AbortController().signal, assertOwned: vi.fn(async () => {}), step: async (operation: () => Promise<unknown>) => operation() },
     process: { env: { PROMPT_HOT_RELOAD: 'false' } }, promptManager: { startWatch: vi.fn() },
     getAgentEngine: vi.fn(async () => service),
-    createMetricSchedulerLifecycle: vi.fn(() => service), assertMetricSchedulerSchema: vi.fn(),
     startMetricRetention: vi.fn(), registerWorkflowHandlers: vi.fn(), registerCronRunHandler: vi.fn(), createCronToolRegistry: vi.fn(),
-    createBootstrapLLMProvider: vi.fn(), createNotificationDispatchJob: vi.fn(),
+    createBootstrapLLMProvider: vi.fn(),
     createReportScheduleJob: vi.fn(), createReportNotificationJob: vi.fn(),
-    createCapacityConsistencyJob: vi.fn(), createSlowQueryCollectionJob: vi.fn(), workflowWorkerId: 'metric-quality-test',
+    workflowWorkerId: 'metric-quality-test',
     analysisDispatchStore: { assertSchema: vi.fn(), recoverLegacy: vi.fn(), recover: vi.fn() },
     // initializeApi owns System composition; this isolated worker-start harness
     // supplies the same disabled dependency without installing producers.
     apiInitialized: true, systemComposition: { enabled: false, toolsForInvestigation: vi.fn() },
-    hertzBeatEventOptions: undefined, hertzBeatMonitoringCutover,
+    hertzBeatEventOptions: undefined,
     registerAnalysisDispatchHandler: vi.fn(), registerAnalysisRecoveryHandler: vi.fn(),
     authorizeAnalysisRequest: vi.fn(), analysisConfigurationVersion: vi.fn(), createAnalysisRecoveryJob: vi.fn(),
-    workflowConcurrency: () => 3, excludeActionJobs, NotificationDispatchReconciler,
+    workflowConcurrency: () => 3, excludeActionJobs,
     setInterval: vi.fn(), clearInterval: vi.fn(),
   };
   for (const name of ['metricRegistry', 'notificationDatabaseService', 'notificationService',
-    'consistencyChecker', 'alertDatabaseService', 'faultDiagnosisService', 'monitorCollector',
-    'baselineCalculator', 'alertEngine', 'reportConfigService', 'serverReportService',
-    'reportService', 'reportDatabaseService', 'networkDeviceCollector', 'configBackupScheduler',
-    'alertEscalationService', 'instanceDatabaseService', 'databaseService', 'databaseLogService', 'cronJobService',
+    'baselineCalculator', 'reportConfigService', 'serverReportService',
+    'reportService', 'reportDatabaseService', 'configBackupScheduler',
+    'instanceDatabaseService', 'databaseService', 'databaseLogService', 'cronJobService',
     'maintenanceWindowService']) context[name] = service;
-  for (const name of ['MysqlWorkflowStore', 'JobRegistry', 'NotificationDispatchScheduler',
-    'CapacityConsistencyMonitor', 'MysqlReportOccurrenceStore', 'BoundedWorkflowRuntime',
+  for (const name of ['MysqlWorkflowStore', 'JobRegistry',
+    'MysqlReportOccurrenceStore', 'BoundedWorkflowRuntime',
     'AgentRunner', 'CronExecutor', 'CronManager']) context[name] = InertWorker;
   await runInNewContext(startup, context);
   expect(service.start).toHaveBeenCalled();
@@ -78,20 +76,14 @@ async function startWorkers(pool: Pick<Pool, 'execute'>, hertzBeatMonitoringCuto
 }
 
 describe('metric quality at worker startup', () => {
-  it.each([false, true])('wires worker startup to the monitoring cutover policy (%s)', async monitoringCutover => {
+  it('wires worker startup without starting legacy Slide monitoring collectors or alert loops', async () => {
     const pool = { execute: vi.fn(async () => [{ affectedRows: 0 }, []]) as any };
-    const { service, context } = await startWorkers(pool, monitoringCutover);
-    expect(context.createMetricSchedulerLifecycle).toHaveBeenCalledWith(pool, monitoringCutover);
-    expect(context.registerWorkflowHandlers).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ monitoringCutover }));
-    for (const producer of [
-      context.createSlowQueryCollectionJob, context.createCapacityConsistencyJob,
-      service.syncRulesFromRegistry, service.startEvaluationLoop,
-    ]) {
-      if (monitoringCutover) expect(producer).not.toHaveBeenCalled();
-      else expect(producer).toHaveBeenCalled();
-    }
+    const { service, context } = await startWorkers(pool);
+    expect(context.registerWorkflowHandlers).toHaveBeenCalledOnce();
+    expect(service.syncRulesFromRegistry).not.toHaveBeenCalled();
+    expect(service.startEvaluationLoop).not.toHaveBeenCalled();
     expect(context.createAnalysisRecoveryJob).toHaveBeenCalled();
-    expect(context.startMetricRetention).toHaveBeenCalled();
+    expect(context.startMetricRetention).not.toHaveBeenCalled();
   });
 
   it('does not issue metric-history mutations on first or repeated startup', async () => {

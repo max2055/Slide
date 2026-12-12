@@ -50,7 +50,7 @@ describe('MAX-529 / #661 capacity and diagnosis history failures', () => {
         top_tables: [{ name: 'known-detail', size_gb: 0 }] }));
     const el = page(); await el.loadTabData();
     expect(content(el).textContent).toContain('容量总量未知');
-    expect(content(el).textContent).toContain('部分容量明细读取失败');
+    expect(content(el).textContent).toContain('监控未采集表结构、索引或对象容量明细');
     expect(content(el).textContent).toContain('已保存的容量样本');
     expect(content(el).textContent).toContain('known-detail');
     expect(content(el).textContent).toContain('0.00 GiB');

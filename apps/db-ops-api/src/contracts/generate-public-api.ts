@@ -15,7 +15,7 @@ import { InvestigationBridgeSchemas } from '../investigations/bridge-contracts.j
 import { SystemHttpSchemas } from '../investigations/system-http-contracts.js';
 import { metricJsonSchemas, metricPublicPaths } from './metrics/public-api.js';
 import { EventInvestigationResponse, EventInvestigationsResponse, MAX_EVENT_INVESTIGATION_IDS } from './event-investigation.js';
-import { HertzBeatCapabilities, HertzBeatMetricProfile, HertzBeatMetricQuery, HertzBeatMetricResult, HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery, HertzBeatPilotAvailability, HertzBeatPilotQuery, HertzBeatPilotResult } from '../monitoring/hertzbeat/contract.js';
+import { HertzBeatCapabilities, HertzBeatMetricProfile, HertzBeatMetricQuery, HertzBeatMetricResult, HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery } from '../monitoring/hertzbeat/contract.js';
 import { hertzBeatAlertListStatuses, HertzBeatEventSchemas } from '../monitoring/hertzbeat/events-contract.js';
 
 const DatabaseLogAvailability = Type.Object({
@@ -24,7 +24,7 @@ const DatabaseLogAvailability = Type.Object({
   sourceStatus: Type.Union(['available', 'not-configured', 'connection-unavailable', 'source-forbidden', 'source-unavailable', 'unknown'].map(value => Type.Literal(value))),
 }, { $id: 'DatabaseLogAvailability', additionalProperties: false });
 
-const hertzBeatSchemas = { HertzBeatPilotAvailability, HertzBeatPilotQuery, HertzBeatPilotResult,
+const hertzBeatSchemas = {
   HertzBeatCapabilities, HertzBeatMetricProfile, HertzBeatMetricQuery, HertzBeatMetricResult, HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery,
   DatabaseLogAvailability, ...HertzBeatEventSchemas };
 
@@ -55,12 +55,6 @@ function pathId(name: 'id' | 'serverId' | 'backupId') {
 }
 
 export function buildOpenApiDocument() {
-  const hertzBeatPilotAccessErrors = {
-    '401': { description: 'Authentication required or session revoked' },
-    '403': { description: 'Current instance view permission and instance scope required' },
-    '404': { description: 'Pilot disabled or no binding for an available PostgreSQL instance' },
-    '503': { description: 'Slide could not verify current access' },
-  };
   const hertzBeatAccessErrors = {
     '400': { description: 'Unsupported request' }, '401': { description: 'Authentication required' },
     '403': { description: 'Current role or resource permission required' },
@@ -80,23 +74,6 @@ export function buildOpenApiDocument() {
     paths: {
       ...metricPublicPaths,
       ...operationsPublicPaths,
-      '/api/resources/instance/{id}/hertzbeat': { get: {
-        operationId: 'getHertzBeatPilotAvailability', security: [{ bearerAuth: [] }], parameters: [pathId('id')],
-        responses: {
-          '200': { description: 'Authorized isolated viewer origin', content: { 'application/json': { schema: refSchema(HertzBeatPilotAvailability) } } },
-          ...hertzBeatPilotAccessErrors,
-        },
-      } },
-      '/api/resources/instance/{id}/hertzbeat/query': { post: {
-        operationId: 'queryHertzBeatPilot', security: [{ bearerAuth: [] }], parameters: [pathId('id')],
-        requestBody: { required: true, content: { 'application/json': { schema: refSchema(HertzBeatPilotQuery) } } },
-        responses: {
-          '200': { description: 'Read-only PostgreSQL connection metrics', content: { 'application/json': { schema: refSchema(HertzBeatPilotResult) } } },
-          '400': { description: 'Query is outside the fixed pilot request contract' },
-          '502': { description: 'HertzBeat metrics unavailable' },
-          ...hertzBeatPilotAccessErrors,
-        },
-      } },
       '/api/logs/availability': { get: {
         operationId: 'getDatabaseLogAvailability', security: [{ bearerAuth: [] }],
         parameters: [{ name: 'instanceId', in: 'query', required: true, schema: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER } }],
@@ -327,27 +304,40 @@ export function buildOpenApiDocument() {
         },
       } },
       '/api/cron/scripts/test': {
-        post: { operationId: 'testCronDraftScript', security: [{ bearerAuth: [] }],
-          description: 'Requires cron:manage and current read access to the target instance. Tests draft SQL through the existing executor without creating a library script. Returns at most 100 rows; this request must not be automatically replayed after an unknown response.',
+        post: { operationId: 'testCronDraftScript', deprecated: true, security: [{ bearerAuth: [] }],
+          description: 'Retired outside AI investigations. Validates input, cron:manage permission, and target instance read access, then returns 409 DATABASE_INVESTIGATION_ONLY without executing SQL or creating a library script.',
           requestBody: { required: true, content: { 'application/json': { schema: refSchema(PublicApiSchemas.CronDraftTestRequest) } } },
-          responses: { '200': { description: 'SQL execution result (success/error, rows and duration), at most 100 rows' }, '400': { description: 'Invalid draft or target' }, '401': { description: 'Unauthenticated' }, '403': { description: 'Permission or target access denied' }, '429': { description: 'Rate limit exceeded' }, '500': { description: 'Execution failure' } },
+          responses: {
+            '400': { description: 'Invalid draft or target' },
+            '401': { description: 'Unauthenticated' },
+            '403': { description: 'Permission or target access denied' },
+            '409': {
+              description: 'Retired direct target-instance SQL execution (DATABASE_INVESTIGATION_ONLY)',
+              content: { 'application/json': { schema: { type: 'object', additionalProperties: false, properties: { error: { type: 'string', const: 'DATABASE_INVESTIGATION_ONLY' } }, required: ['error'] } } },
+            },
+            '429': { description: 'Rate limit exceeded' },
+          },
         },
       },
       '/api/cron/jobs/{id}': {
         get: { operationId: 'getCronJob', security: [{ bearerAuth: [] }], parameters: [pathId('id')], responses: {
-          '200': { description: 'Job configuration including persisted identity and resource ceiling. owner-required tasks stay paused until admin rebinding.', content: { 'application/json': { schema: refSchema(PublicApiSchemas.CronJobIdentity) } } },
+          '200': { description: 'Job configuration including persisted identity and resource ceiling. Retired monitoring and target-instance SQL script jobs report retired=true, retired_reason, enabled=false and next_run_at=null.', content: { 'application/json': { schema: refSchema(PublicApiSchemas.CronJobIdentity) } } },
           '404': { description: 'Job absent or inaccessible' },
         } },
         put: { operationId: 'updateCronJob', security: [{ bearerAuth: [] }], parameters: [pathId('id')],
-          description: 'Requires cron:manage and current target access. owner_user_id is admin-only; principal_type, handler_key, resource_scope and identity fields are server-owned. Maintenance handlers cannot be replaced by arbitrary descriptions or Agent tasks. Rebinding retains the paused state; enable explicitly after review.',
+          description: 'Requires cron:manage and current target access. owner_user_id is admin-only; principal_type, handler_key, resource_scope and identity fields are server-owned. Maintenance handlers cannot be replaced by arbitrary descriptions or Agent tasks. Retired monitoring jobs (SLIDE_MONITORING_CUTOVER) and target-instance SQL script jobs (DATABASE_INVESTIGATION_ONLY) cannot be enabled or edited, except single-field disable ({ enabled: false }).',
           requestBody: { required: true, content: { 'application/json': { schema: refSchema(PublicApiSchemas.CronJobUpdateRequest) } } },
-          responses: { '200': { description: 'Updated' }, '400': { description: 'Invalid name, binding or server-owned authority supplied' }, '403': { description: 'Current target or owner rebinding permission denied' }, '404': { description: 'Job absent or inaccessible' }, '409': { description: 'Job name already exists' } },
+          responses: { '200': { description: 'Updated' }, '400': { description: 'Invalid name, binding or server-owned authority supplied' }, '403': { description: 'Current target or owner rebinding permission denied' }, '404': { description: 'Job absent or inaccessible' }, '409': { description: 'Job name conflict, retired monitoring job (SLIDE_MONITORING_CUTOVER), or retired target-instance SQL script (DATABASE_INVESTIGATION_ONLY)' } },
+        },
+        delete: { operationId: 'deleteCronJob', security: [{ bearerAuth: [] }], parameters: [pathId('id')],
+          description: 'Requires cron:manage and current target read-write access. Retired monitoring jobs (SLIDE_MONITORING_CUTOVER) and target-instance SQL script jobs (DATABASE_INVESTIGATION_ONLY) cannot be deleted so historical execution records stay auditable.',
+          responses: { '200': { description: 'Deleted' }, '403': { description: 'Permission denied' }, '404': { description: 'Job absent or inaccessible' }, '409': { description: 'Retired monitoring job (SLIDE_MONITORING_CUTOVER) or retired target-instance SQL script (DATABASE_INVESTIGATION_ONLY)' } },
         },
       },
       '/api/cron/jobs/{id}/run': {
         post: { operationId: 'runCronJob', security: [{ bearerAuth: [] }], parameters: [pathId('id'), { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 200 } }],
-          description: 'Accepts a durable asynchronous run, not business completion. Idempotency-Key binds actor, job and parameters; reuse after dropped response. Old clients must upgrade with this release. Execution revalidates trigger and owner. Executes with current owner permissions intersected with persisted resources; manual administrator triggers cannot elevate the task. Durable run/tool audit must succeed before execution.',
-          responses: { '202': { description: 'Run accepted; poll its runId for business outcome', content: { 'application/json': { schema: refSchema(PublicApiSchemas.CronRunAccepted) } } }, '409': { description: 'Idempotency key reused with different parameters' }, '400': { description: 'Task unbound, target changed/deleted, or invalid capability' }, '403': { description: 'Current owner or trigger authorization denied' }, '404': { description: 'Job absent or inaccessible' }, '500': { description: 'Execution or database failure' }, '503': { description: 'Execution authority, durable audit or workflow runtime unavailable' } },
+          description: 'Accepts a durable asynchronous run for active platform SQL scripts, maintenance handlers, or Agent jobs. Retired monitoring jobs return 409 SLIDE_MONITORING_CUTOVER and target-instance SQL script jobs return 409 DATABASE_INVESTIGATION_ONLY without enqueueing a run.',
+          responses: { '202': { description: 'Run accepted; poll its runId for business outcome', content: { 'application/json': { schema: refSchema(PublicApiSchemas.CronRunAccepted) } } }, '409': { description: 'Idempotency key conflict, retired monitoring job (SLIDE_MONITORING_CUTOVER), or retired target-instance SQL script (DATABASE_INVESTIGATION_ONLY)' }, '400': { description: 'Task unbound, target changed/deleted, or invalid capability' }, '403': { description: 'Current owner or trigger authorization denied' }, '404': { description: 'Job absent or inaccessible' }, '500': { description: 'Execution or database failure' }, '503': { description: 'Execution authority, durable audit or workflow runtime unavailable' } },
         },
       },
       '/api/cron/jobs/{id}/runs/{runId}': {
@@ -383,19 +373,22 @@ export function buildOpenApiDocument() {
           '403': { description: 'Permission denied or withdrawn' }, '503': { description: 'Projection unavailable' } },
       } },
       ...Object.fromEntries([
-        ['investigate', 'startEventInvestigation', undefined, 'Only open events can enter investigation.'],
-        ['resolve', 'resolveEvent', PublicApiSchemas.EventResolveRequest, 'Only open/investigating/handled events can resolve. Event, log and currently associated active alerts commit together.'],
-        ['verify-recovery', 'confirmEventRecovery', PublicApiSchemas.EventRecoveryConfirmationRequest, 'First manual recovery confirmation on a resolved event records authenticated actor, time and basis. It is not an automatic metric observation-window verification.'],
-        ['close', 'closeEvent', undefined, 'Requires resolved state and recorded recovery confirmation; legacy verification_* records remain readable.'],
+        ['investigate', 'startEventInvestigation', undefined, 'Legacy Slide alert event investigation transition (retired).'],
+        ['resolve', 'resolveEvent', PublicApiSchemas.EventResolveRequest, 'Legacy Slide alert event resolve transition (retired).'],
+        ['verify-recovery', 'confirmEventRecovery', PublicApiSchemas.EventRecoveryConfirmationRequest, 'Legacy Slide manual recovery confirmation (retired).'],
+        ['close', 'closeEvent', undefined, 'Legacy Slide alert event close confirmation (retired).'],
       ].map(([action, operationId, schema, description]) => [`/api/alerts/events/{id}/${action}`, { post: {
-        operationId, security: [{ bearerAuth: [] }], parameters: [pathId('id')],
-        description: `${description} Requires alert:manage and current instance read-write access. Duplicate/late/conflicting requests return 409 and cannot overwrite the first audit. Writes and audit use one locked transaction.`,
-        ...(schema ? { requestBody: { required: true, content: { 'application/json': { schema: refSchema(schema as TSchema) } } } } : {}),
+        operationId, deprecated: true, security: [{ bearerAuth: [] }], parameters: [pathId('id')],
+        description: `${description} Archived Slide alert events are read-only after HertzBeat monitoring cutover. Checks alert:manage and current event read-write access, then returns 409 SLIDE_MONITORING_CUTOVER without mutating archived records. Private/no-store.`,
+        ...(schema ? { requestBody: { required: false, content: { 'application/json': { schema: refSchema(schema as TSchema) } } } } : {}),
         responses: {
-          '200': { description: 'Transition committed with authenticated actor audit', content: { 'application/json': { schema: refSchema(PublicApiSchemas.EventTransitionResult) } } },
-          '400': { description: 'Invalid input or manual basis; reason must be a nonblank string of at most 1024 characters' },
-          '401': { description: 'Authentication required' }, '403': { description: 'Permission or instance access denied' },
-          '409': { description: 'Invalid state, repeat, conflict or uncommitted transition; refresh event/logs before retry', content: { 'application/json': { schema: refSchema(PublicApiSchemas.EventTransitionResult) } } },
+          '401': { description: 'Authentication required' },
+          '403': { description: 'Permission denied' },
+          '404': { description: 'Archived event absent or inaccessible' },
+          '409': {
+            description: 'Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); archived Slide events are read-only.',
+            content: { 'application/json': { schema: { type: 'object', additionalProperties: false, properties: { error: { type: 'string', const: 'SLIDE_MONITORING_CUTOVER' } }, required: ['error'] } } },
+          },
           '500': { description: 'Unexpected route failure' },
         },
       } }])),
@@ -660,8 +653,8 @@ export interface ResourceListItem { resource: ResourceRef; label: string; status
 export interface ResourceListResponse { items: ResourceListItem[]; collectedAt: string; dataQuality: 'complete' | 'partial' | 'empty'; }
 export interface ResourceMonitoringOverview { task: 'up' | 'down' | 'paused' | 'unbound' | 'unknown'; sample: 'fresh' | 'stale' | 'empty' | 'unknown'; sampleAt: number | null; alertCount: number | null; alertSeverity: 'emergency' | 'critical' | 'warning' | 'info' | null; alertId: number | null; alertsPartial?: true; }
 export interface ResourceOverviewItem { resource: ResourceRef; monitoring?: ResourceMonitoringOverview; label: string; status: string; quality: 'good' | 'degraded' | 'invalid' | 'unknown' | 'partial'; freshness: 'fresh' | 'stale' | 'missing'; observedAt: string | null; unresolvedAlerts: number; relationCount: number; impactScope: ResourceRef[]; gaps: string[]; }
-export interface ResourceOverviewResponse { schemaVersion: 1; monitoringCutover?: true; collectedAt: string; dataQuality: 'complete' | 'partial' | 'empty'; summary: { total: number; byType: Record<ResourceType, number>; byStatus: Record<string, number>; fresh: number; stale: number; missing: number; unresolvedAlerts: number; impactedResources: number; }; items: ResourceOverviewItem[]; }
-export interface ResourceSingleOverviewResponse { schemaVersion: 1; monitoringCutover?: true; collectedAt: string; item: ResourceOverviewItem; }
+export interface ResourceOverviewResponse { schemaVersion: 1; collectedAt: string; dataQuality: 'complete' | 'partial' | 'empty'; summary: { total: number; byType: Record<ResourceType, number>; byStatus: Record<string, number>; fresh: number; stale: number; missing: number; unresolvedAlerts: number; impactedResources: number; }; items: ResourceOverviewItem[]; }
+export interface ResourceSingleOverviewResponse { schemaVersion: 1; collectedAt: string; item: ResourceOverviewItem; }
 export interface ResourceMetricAggregate { value: number | null; resourceCount: number; observedAt: string | null; }
 export interface ResourceMetricsSummaryResponse { schemaVersion: 1; collectedAt: string; dataQuality: 'complete' | 'partial' | 'empty'; scopes: Record<ResourceType, { metrics: Record<string, ResourceMetricAggregate> }>; }
 export interface AnalysisEvidenceSnapshot { schemaVersion: 1; id: string; hash: string; collectedAt: string; subject: { type: 'instance' | 'server' | 'network_device'; id: number }; authorizationVersion: string; data: unknown; gaps: Array<{ code: string; scope?: string }> }

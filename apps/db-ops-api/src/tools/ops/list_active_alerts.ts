@@ -5,9 +5,7 @@
  */
 import type { AnyAgentTool } from '../types.js';
 import { toolCatalog } from '../catalog.js';
-import { alertDatabaseService } from '../../alert-database-service.js';
-import { getAccessibleInstanceIds, hasInstanceAccess } from '../../auth/require-instance-access.js';
-import { investigationMonitoringEnabled, monitoringToolFailure, readInvestigationAlerts } from '../../monitoring/hertzbeat/investigation-monitoring.js';
+import { monitoringToolFailure, readInvestigationAlerts } from '../../monitoring/hertzbeat/investigation-monitoring.js';
 
 
 export const listActiveAlertsTool: AnyAgentTool = {
@@ -61,76 +59,14 @@ export const listActiveAlertsTool: AnyAgentTool = {
         return { success: false, status: 'error', error: 'limit 必须为 1-100 的整数', errorCode: 'INVALID_ARGUMENTS' };
       }
 
-      if (investigationMonitoringEnabled()) {
-        try {
-          const data = await readInvestigationAlerts(context.actor, {
-            activeOnly: true, severity: severity as 'emergency' | 'critical' | 'error' | 'warning' | 'info' | undefined,
-            since: sinceDate?.getTime(), limit,
-          });
-          return { success: true, data, status: data.truncated || data.partial ? 'warning' : 'success',
-            summary: `返回 ${data.alerts.length} 条已确认的活动告警` };
-        } catch (error) { return monitoringToolFailure(error); }
-      }
-      // 在 LIMIT 前应用当前权限与任务边界的交集；只查询绑定数据库实例的活跃告警（排除 resolved/closed）。
-      const result = await alertDatabaseService.getAlerts({
-        allowed_instance_ids: getAccessibleInstanceIds(context.actor),
-        instance_only: true,
-        active_only: true,
-        ...(sinceDate ? { since: sinceDate } : {}),
-        level: severity,
-        limit,
-        strict: true,
-      });
-      const alerts = Array.isArray(result) ? result : result?.items;
-      if (!Array.isArray(alerts)) throw new Error('ALERTS_UNAVAILABLE');
-      const rawTotal = !Array.isArray(result) && Number.isSafeInteger(Number(result?.total))
-        ? Number(result.total) : null;
-
-      // 应用 since 时间过滤（兼容未在 SQL 层按 since 过滤的替身或旧实现）
-      let filtered = alerts;
-      if (sinceDate) {
-        filtered = alerts.filter((a: any) => {
-          const createdAt = new Date(a.created_at);
-          return createdAt >= sinceDate;
+      try {
+        const data = await readInvestigationAlerts(context.actor, {
+          activeOnly: true, severity: severity as 'emergency' | 'critical' | 'error' | 'warning' | 'info' | undefined,
+          since: sinceDate?.getTime(), limit,
         });
-      }
-
-      // RBAC 过滤：根据用户权限缩小可见告警范围
-      filtered = filtered.filter((a: any) => hasInstanceAccess(context.actor, Number(a.instance_id)));
-
-      const inactiveStatuses = new Set(['resolved', 'closed']);
-      const activeAlerts = filtered.filter((a: any) => !a.status || !inactiveStatuses.has(String(a.status).toLowerCase()));
-      const excludedInactiveCount = filtered.length - activeAlerts.length;
-      const postFilteredCount = alerts.length - activeAlerts.length;
-      const total = rawTotal !== null && postFilteredCount === 0
-        ? Math.max(activeAlerts.length, rawTotal)
-        : activeAlerts.length;
-
-      // 返回摘要数据
-      const summaries = activeAlerts.map((a: any) => ({
-        id: a.id,
-        level: a.severity || a.level,
-        title: a.title,
-        instance_id: a.instance_id,
-        instance_name: a.instance_name,
-        created_at: a.created_at,
-        status: a.status,
-      }));
-
-      return {
-        success: true,
-        status: 'success',
-        data: {
-          total,
-          ...(excludedInactiveCount > 0 ? { excluded_inactive_count: excludedInactiveCount } : {}),
-          alerts: summaries,
-        },
-        summary: excludedInactiveCount > 0
-          ? `找到 ${total} 条活跃告警（已排除 ${excludedInactiveCount} 条已解决或已关闭记录）`
-          : total > summaries.length
-            ? `找到 ${total} 条活跃告警（当前返回 ${summaries.length} 条）`
-            : `找到 ${total} 条活跃告警`,
-      };
+        return { success: true, data, status: data.truncated || data.partial ? 'warning' : 'success',
+          summary: `返回 ${data.alerts.length} 条已确认的活动告警` };
+      } catch (error) { return monitoringToolFailure(error); }
     } catch (error: any) {
       return {
         success: false,

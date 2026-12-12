@@ -1,16 +1,7 @@
-import { hertzBeatMonitoringCutoverEnabled } from '../../../monitoring/hertzbeat/cutover.js';
-import { managedMysql84Enabled } from '../../../monitoring/hertzbeat/managed-bindings.js';
-/**
- * 添加数据库工具
- *
- * 纳管新的数据库实例到 Slide 平台
- */
-
 import { hasInstanceAccess } from '../../../auth/require-instance-access.js';
 import type { AnyAgentTool, ToolResult } from '../../types.js';
 import { toolCatalog } from '../../catalog.js';
 import { instanceDatabaseService } from '../../../instance-database-service.js';
-import { credentialReferenceService } from '../../../security/credential-reference-service.js';
 
 /**
  * 添加数据库参数
@@ -102,18 +93,6 @@ export const addDatabaseTool: AnyAgentTool = {
       };
     }
 
-    let creationSubmitted = false;
-    let credentialConsumptionAttempted = false;
-    const creationRecovery = [
-      '先按主机、端口、数据库名及实例名称对账，核实原请求是否已创建；不要直接重试或重复提交',
-      '若已存在，复用已有实例 ID，不要重复纳管',
-      typedArgs.credential_ref
-        ? '仅在确认未创建且修复原因后，通过凭据 API 申请新的 credential_ref 再发起创建；旧引用不可复用，不要向模型提供明文凭据'
-        : '仅在确认未创建且修复原因后，再发起创建',
-    ];
-    // The service does not distinguish pre-write rejection from a lost INSERT acknowledgement.
-    const unknownCreationError = `创建结果未知：先对账，确认未创建且修复原因后${typedArgs.credential_ref ? '申请新的 credential_ref ' : ''}再发起创建，不要直接重试`;
-
     try {
       // 1. 名称与环境跟 createInstance 使用同一规范化结果。空白名称已在校验中拒绝。
       const instanceName = typeof typedArgs.name === 'string' ? typedArgs.name.trim() : generateInstanceName(typedArgs);
@@ -131,121 +110,16 @@ export const addDatabaseTool: AnyAgentTool = {
           ? disclosedNameConflict(existing.id, existing.name)
           : concealedOccupancyDenial();
       }
-      if (hertzBeatMonitoringCutoverEnabled() || (typedArgs.db_type === 'mysql' && managedMysql84Enabled())) {
-        return { success: false, status: 'error', error: '请从 Slide 数据库资源表单新增实例；支持试采的类型可在表单中试采',
-          errorCode: 'MANAGED_MONITOR_CREATE_REQUIRED' };
-      }
-      let password = '';
-      if (typedArgs.credential_ref) {
-        credentialConsumptionAttempted = true;
-        password = await credentialReferenceService.consume(
-          typedArgs.credential_ref,
-          actor.userId,
-          addDatabaseTool.name,
-        ) ?? '';
-        if (!password) {
-          return {
-            success: false,
-            status: 'error',
-            error: '凭据引用无效、已过期或已消费；请创建新的凭据引用后重试，不要重复使用当前参数',
-            errorCode: 'INVALID_CREDENTIAL_REF',
-            details: { terminal: true, retryable: false },
-          };
-        }
-      }
-
-      // 3. 测试连接
-      const connectionTest = password
-        ? await testDatabaseConnection(typedArgs, password)
-        : { success: false, error: '密码尚未提供' };
-      if (password && !connectionTest.success) {
-        return {
-          success: false,
-          status: 'error',
-          error: '连接测试失败，尚未提交创建；凭据引用已消费，修复连接后申请新的 credential_ref 再重试',
-          errorCode: 'CONNECTION_FAILED',
-          details: { terminal: true, retryable: false },
-          next_actions: ['该条目已终止且凭据已消费；修复连接后申请新的 credential_ref 再重试'],
-        };
-      }
-
-      // 4. 保存到数据库
-      creationSubmitted = true;
-      const createResult = await instanceDatabaseService.createInstance({
-        name: instanceName,
-        environment,
-        db_type: typedArgs.db_type,
-        host: typedArgs.host,
-        port: typedArgs.port,
-        username: typedArgs.username,
-        password,
-        database_name: typedArgs.database_name,
-        description: typedArgs.description,
-        created_by: actor.userId,
-      });
-
-      if (!createResult.success) {
-        if (createResult.instanceId) {
-          return hasInstanceAccess(actor, createResult.instanceId)
-            ? disclosedAddressConflict(createResult.instanceId, instanceName)
-            : concealedOccupancyDenial();
-        }
-        return {
-          success: false,
-          status: 'error',
-          error: unknownCreationError,
-          errorCode: 'CREATE_INSTANCE_FAILED',
-          details: { terminal: true, retryable: false },
-          next_actions: creationRecovery,
-        };
-      }
-
-      const realInstanceId = createResult.instanceId!;
-
-      // 5. 构建响应
-      const content = buildAddDatabaseResponse({
-        instanceName,
-        instanceId: realInstanceId,
-        connectionTest: password ? connectionTest.success : null,
-        environment,
-        args: typedArgs,
-      });
-
-      return {
-        success: true,
-        status: 'success',
-        data: {
-          instanceId: realInstanceId,
-          name: instanceName,
-          connectionStatus: password ? 'connected' : 'pending_credentials',
-        },
-        summary: password
-          ? `✅ 成功纳管 ${typedArgs.db_type.toUpperCase()} 实例 "${instanceName}"`
-          : `✅ 已创建 ${typedArgs.db_type.toUpperCase()} 实例 "${instanceName}"，等待补充凭据`,
-        details: {
-          instanceName,
-          instanceId: realInstanceId,
-          dbType: typedArgs.db_type,
-          host: typedArgs.host,
-          port: typedArgs.port,
-          environment,
-          message: content,
-          terminal: false,
-          retryable: false,
-        },
-      };
+      return { success: false, status: 'error', error: '请从 Slide 数据库资源表单新增实例；支持试采的类型可在表单中试采',
+        errorCode: 'MANAGED_MONITOR_CREATE_REQUIRED' };
     } catch {
       return {
         success: false,
         status: 'error',
-        error: creationSubmitted ? unknownCreationError : '纳管失败，尚未提交创建',
+        error: '纳管失败，尚未提交创建',
         errorCode: 'ADD_DATABASE_FAILED',
         details: { terminal: true, retryable: false },
-        next_actions: creationSubmitted ? creationRecovery : [
-          credentialConsumptionAttempted
-            ? '凭据引用可能已消费，不要复用旧引用；修复原因后通过凭据 API 申请新的 credential_ref 再重试，不要向模型提供明文凭据'
-            : '尚未消费凭据引用；检查实例数据库状态，仅在修复原因后重试',
-        ],
+        next_actions: ['尚未消费凭据引用；检查实例数据库状态，仅在修复原因后重试'],
       };
     }
   },
@@ -326,23 +200,6 @@ function disclosedNameConflict(instanceId: number, name: string): ToolResult {
   };
 }
 
-/** Visible physical occupant. Copy stays specific to the address conflict. */
-function disclosedAddressConflict(instanceId: number, requestedName: string): ToolResult {
-  return {
-    success: false,
-    status: 'warning',
-    error: `该地址已被实例纳管，请复用已有实例 ID ${instanceId}`,
-    errorCode: 'INSTANCE_EXISTS',
-    data: {
-      instanceId,
-      name: requestedName,
-      connectionStatus: 'already_managed',
-    },
-    details: { instanceId, terminal: true, retryable: false },
-    next_actions: [`复用已有实例 ID ${instanceId}，不要重复纳管同一实例`],
-  };
-}
-
 /**
  * Same rejection for a hidden name collision and a hidden physical occupant.
  * No id, stored name, existence wording, or reuse hint: those would be copied
@@ -366,62 +223,6 @@ async function checkInstanceExists(name: string, environment: string): Promise<{
   const matches = await instanceDatabaseService.listAvailableInstancesByNormalizedName(name);
   const instance = matches.find((item) => item.environment === environment);
   return instance ? { id: instance.id, name: instance.name } : null;
-}
-
-/**
- * 测试数据库连接
- */
-async function testDatabaseConnection(
-  args: AddDatabaseArgs,
-  password: string,
-): Promise<{ success: boolean; error?: string }> {
-  const result = await instanceDatabaseService.testConnection({
-    db_type: args.db_type,
-    host: args.host,
-    port: args.port,
-    username: args.username,
-    password,
-    database: args.database_name,
-  });
-  return { success: result.success, error: result.success ? undefined : result.message };
-}
-
-/**
- * 构建响应文本
- */
-function buildAddDatabaseResponse(params: {
-  instanceName: string;
-  instanceId: number;
-  connectionTest: boolean | null;
-  environment: string;
-  args: AddDatabaseArgs;
-}): string {
-  const lines: string[] = [];
-
-  lines.push(params.connectionTest === null ? `✅ 已创建数据库实例` : `✅ 成功纳管数据库实例`);
-  lines.push('');
-  lines.push(`实例名称：${params.instanceName}`);
-  lines.push(`实例 ID: ${params.instanceId}`);
-  lines.push(`类型：${params.args.db_type.toUpperCase()}`);
-  lines.push(`地址：${params.args.host}:${params.args.port}`);
-  lines.push(`环境：${params.environment}`);
-
-  if (params.args.database_name) {
-    lines.push(`数据库：${params.args.database_name}`);
-  }
-
-  lines.push('');
-  lines.push(`连接测试：${params.connectionTest === null ? '⏳ 未执行（等待补充凭据）' : params.connectionTest ? '✅ 成功' : '❌ 失败'}`);
-
-  if (params.args.description) {
-    lines.push('');
-    lines.push(`描述：${params.args.description}`);
-  }
-
-  lines.push('');
-  lines.push('💡 提示：可以使用 `slide_test_connection` 工具再次测试连接');
-
-  return lines.join('\n');
 }
 
 // 注册工具到全局目录

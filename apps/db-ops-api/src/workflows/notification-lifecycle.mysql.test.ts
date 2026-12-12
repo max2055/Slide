@@ -12,11 +12,12 @@ import { MysqlWorkflowStore, WorkerRuntime } from './worker-runtime.js';
 import { MysqlDeliveryStore } from './delivery-store.js';
 import { JobRegistry } from './job-registry.js';
 import { registerWorkflowHandlers } from './register-workflow-handlers.js';
-import { createNotificationDispatchJob, NotificationDispatchReconciler, NotificationDispatchScheduler } from './notification-dispatch.js';
+import { createNotificationDispatchJob, NotificationDispatchScheduler } from './notification-dispatch.js';
 import { WorkerStartup } from '../lifecycle/worker-startup.js';
 import { BoundedWorkflowRuntime } from './bounded-worker.js';
 import { mountWorkflowTimer } from './notification-dispatch-timer-fixture.js';
 import { smtpRecipient } from './delivery-test-recipients.js';
+import { SLIDE_MONITORING_CUTOVER } from '../monitoring/hertzbeat/cutover.js';
 
 // Explicit configuration only. No developer .env, default DB or private credential reads.
 const config = process.env.NOTIFICATION_LIFECYCLE_MYSQL;
@@ -57,14 +58,9 @@ describe.skipIf(!config)('MAX-593 isolated MySQL notification lifecycle (#396/#5
     workflows = new MysqlWorkflowStore(() => pool as any);
     gate = new MysqlDeliveryStore(() => pool);
     registry = new JobRegistry();
-    const scheduler = new NotificationDispatchScheduler(source, service, workflows);
     registerWorkflowHandlers(registry, {
-      faultDiagnosisService: { diagnoseUnhealthyInstances: async () => {} },
       databaseLogService: { collectLogs: async () => ({ succeeded: 0, unavailable: 0, failed: 0 }) },
-      monitorCollector: { collectCapacityNow: async () => {} }, baselineCalculator: { cleanupOldBaselines: async () => {} },
-      alertEngine: { triggerEvaluation: async () => {} }, workflowStore: workflows,
-      capacityConsistencyMonitor: { runOnce: async () => {} }, notificationScheduler: scheduler,
-      enqueueNotificationDispatch: at => workflows.enqueue(createNotificationDispatchJob(at)),
+      baselineCalculator: { cleanupOldBaselines: async () => {} },
       reportSchedule: {} as any, notificationDatabaseService: source, notificationService: service,
       reportDatabaseService: { getReportById: async reportId => {
         const [reports] = await pool.execute<any[]>('SELECT * FROM reports WHERE id=?', [reportId]);
@@ -103,77 +99,85 @@ describe.skipIf(!config)('MAX-593 isolated MySQL notification lifecycle (#396/#5
   async function scan() { return new NotificationDispatchScheduler(source, service, workflows).enqueuePending(signal); }
   async function rows(sql: string, values: any[] = []) { return (await pool.execute<any[]>(sql, values))[0]; }
 
-  it('five real scan read failures exhaust a job but leave a successor and observable errors; recovery sends each alert once', async () => {
-    await workflows.enqueue(createNotificationDispatchJob(new Date(Date.now() - 20000)));
-    await pool.query('RENAME TABLE alerts TO unavailable_alerts');
-    try {
-      for (let attempt = 1; attempt <= 5; attempt++) {
-        expect(await run('notification.dispatch')).toBe(attempt === 5 ? 'dead_letter' : 'retry');
-        await pool.query("UPDATE workflow_jobs SET available_at='2020-01-01' WHERE state='retry'");
-      }
-      const failed = await rows("SELECT attempts,last_error FROM workflow_jobs WHERE state='dead_letter'");
-      expect(failed).toEqual([expect.objectContaining({ attempts: 5, last_error: 'NOTIFICATION_ALERTS_UNAVAILABLE' })]);
-      expect((await rows("SELECT id FROM workflow_jobs WHERE state='queued' AND job_type='notification.dispatch'")).length).toBeGreaterThan(0);
-    } finally { await pool.query('RENAME TABLE unavailable_alerts TO alerts'); }
-    await pool.query("UPDATE workflow_jobs SET available_at='2020-01-01' WHERE state='queued'");
-    expect(await run('notification.dispatch')).toBe('completed');
-    expect(await run('notification.deliver')).toBe('completed');
-    expect(await run('notification.deliver')).toBe('completed');
-    await scan();
-    expect(await run('notification.deliver')).toBe('idle');
-    expect(smtp.messages).toHaveLength(2);
-    expect(await rows('SELECT state FROM notification_delivery_states')).toEqual([{ state: 'sent' }, { state: 'sent' }]);
-  });
-
-  it('partial enqueue is idempotent across recovery and process restart; cancelled repair adds no tick', async () => {
-    await pool.query("CREATE TRIGGER max593_partial BEFORE INSERT ON workflow_jobs FOR EACH ROW BEGIN IF NEW.job_type='notification.deliver' AND JSON_EXTRACT(NEW.payload,'$.alertId')=2 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='PARTIAL_QUEUE_FAILURE'; END IF; END");
-    try { await expect(scan()).rejects.toThrow('PARTIAL_QUEUE_FAILURE'); }
-    finally { await pool.query('DROP TRIGGER max593_partial'); }
-    expect(await rows("SELECT id FROM workflow_jobs WHERE job_type='notification.deliver'")).toHaveLength(1);
-    // A separate Node process repairs a durable scan slot and exits. The parent
-    // then resumes it with fresh runtimes, exercising real process persistence.
-    const child = `import mysql from 'mysql2/promise';
-      import { MysqlWorkflowStore } from './src/workflows/worker-runtime.ts';
-      import { NotificationDispatchReconciler } from './src/workflows/notification-dispatch.ts';
-      const pool=mysql.createPool({...JSON.parse(process.env.NOTIFICATION_LIFECYCLE_MYSQL),database:process.env.MAX593_SCHEMA,timezone:'Z'});
-      try { await new NotificationDispatchReconciler(new MysqlWorkflowStore(()=>pool)).ensure(new AbortController().signal, new Date(Date.now()-2000)); }
-      finally { await pool.end(); }`;
-    await promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', child], {
-      cwd: new URL('../../', import.meta.url), env: { ...process.env, MAX593_SCHEMA: database }, timeout: 15000,
+  it('never claims or sends retired notification.dispatch and notification.deliver jobs after HertzBeat cutover', async () => {
+    const dispatchJob = createNotificationDispatchJob(new Date(Date.now() - 20_000));
+    await workflows.enqueue(dispatchJob);
+    const deliverId = randomUUID();
+    await workflows.enqueue({
+      id: deliverId, type: 'notification.deliver', schemaVersion: 1,
+      payload: { alertId: 1, channelId: 1 }, idempotencyKey: 'retired-alert-deliver-1', availableAt: new Date(0),
     });
-    expect(await run('notification.dispatch')).toBe('completed');
-    expect(await run('notification.deliver')).toBe('completed');
-    expect(await run('notification.deliver')).toBe('completed');
-    expect(smtp.messages).toHaveLength(2);
-    const repair = new NotificationDispatchReconciler(workflows);
-    await repair.ensure(signal);
-    const before = await rows("SELECT id FROM workflow_jobs WHERE job_type='notification.dispatch'");
-    await repair.ensure(signal);
-    const abort = new AbortController(); abort.abort();
-    expect(() => repair.ensure(abort.signal, new Date(Date.now() + 30000))).toThrow();
-    expect(await rows("SELECT id FROM workflow_jobs WHERE job_type='notification.dispatch'")).toEqual(before);
-    await scan(); expect(await run('notification.deliver')).toBe('idle');
+    await pool.query("UPDATE workflow_jobs SET available_at='2020-01-01' WHERE id IN (?,?)", [dispatchJob.id, deliverId]);
+
+    expect(await workflows.claim('unfiltered-worker', 30)).toBeNull();
+    expect(await run('notification.dispatch')).toBe('idle');
+    expect(await run('notification.deliver')).toBe('idle');
+    expect(await rows(
+      'SELECT job_type, state, attempts FROM workflow_jobs WHERE id IN (?,?) ORDER BY job_type',
+      [dispatchJob.id, deliverId],
+    )).toEqual([
+      { job_type: 'notification.deliver', state: 'queued', attempts: 0 },
+      { job_type: 'notification.dispatch', state: 'queued', attempts: 0 },
+    ]);
+
+    // Direct handler invocation also settles deterministically without sending SMTP output.
+    const dispatchOutcome = await registry.executeWithResult(
+      { id: dispatchJob.id, type: 'notification.dispatch', payload: {}, attempts: 1, maxAttempts: 1, fencingToken: 1 },
+      { signal, workerId: 'direct', fencingToken: 1 },
+    );
+    expect(dispatchOutcome).toMatchObject({ status: 'failure', result: { handler: 'notification.dispatch', reason: SLIDE_MONITORING_CUTOVER } });
+    await registry.execute(
+      { id: deliverId, type: 'notification.deliver', payload: { alertId: 1, channelId: 1 }, attempts: 1, maxAttempts: 1, fencingToken: 1 },
+      { signal, workerId: 'direct', fencingToken: 1 },
+    );
+    expect(smtp.messages).toHaveLength(0);
+    expect(await rows('SELECT state FROM notification_delivery_states')).toEqual([]);
   });
 
-  it('recovers after five queue storage failures without relying on a live job', async () => {
-    await pool.query("CREATE TRIGGER max593_store BEFORE INSERT ON workflow_jobs FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='QUEUE_STORE_OFFLINE'");
-    const repair = new NotificationDispatchReconciler(workflows);
-    try { for (let i = 0; i < 5; i++) await expect(repair.ensure(signal)).rejects.toThrow('QUEUE_STORE_OFFLINE'); }
-    finally { await pool.query('DROP TRIGGER max593_store'); }
-    await repair.ensure(signal, new Date(Date.now() - 2000));
-    expect(await run('notification.dispatch')).toBe('completed');
-    expect(await run('notification.deliver')).toBe('completed');
-    expect(await run('notification.deliver')).toBe('completed');
-    expect(smtp.messages).toHaveLength(2);
+  it('delivers report.notify once across storage failure recovery, duplicate enqueues, and process restart', async () => {
+    const id = randomUUID();
+    await workflows.enqueue({
+      id, type: 'report.notify', schemaVersion: 1,
+      payload: { reportId: 1, channelId: 1 }, idempotencyKey: 'report-notify-recovery-1', availableAt: new Date(0),
+    });
+    await pool.query('RENAME TABLE reports TO unavailable_reports');
+    try {
+      expect(await run('report.notify')).toBe('retry');
+      expect(smtp.messages).toHaveLength(0);
+    } finally {
+      await pool.query('RENAME TABLE unavailable_reports TO reports');
+    }
+    expect(await run('report.notify')).toBe('completed');
+    expect(smtp.messages).toHaveLength(1);
+    expect(await rows('SELECT state FROM notification_delivery_states')).toEqual([{ state: 'sent' }]);
+
+    // A separate Node process observes durable sent state and does not duplicate delivery on replay.
+    const child = `import mysql from 'mysql2/promise';
+      import { MysqlDeliveryStore } from './src/workflows/delivery-store.ts';
+      const pool=mysql.createPool({...JSON.parse(process.env.NOTIFICATION_LIFECYCLE_MYSQL),database:process.env.MAX593_SCHEMA,timezone:'Z'});
+      try {
+        const view = await new MysqlDeliveryStore(()=>pool).inspect(process.env.MAX593_JOB_ID);
+        if (view?.delivery.state !== 'sent') throw new Error('EXPECTED_SENT_DELIVERY');
+      } finally { await pool.end(); }`;
+    await promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', child], {
+      cwd: new URL('../../', import.meta.url),
+      env: { ...process.env, MAX593_SCHEMA: database, MAX593_JOB_ID: id },
+      timeout: 15000,
+    });
+    await workflows.enqueue({
+      id: randomUUID(), type: 'report.notify', schemaVersion: 1,
+      payload: { reportId: 1, channelId: 1 }, idempotencyKey: 'report-notify-duplicate-1', availableAt: new Date(0),
+    });
+    expect(await run('report.notify')).toBe('completed');
+    expect(smtp.messages).toHaveLength(1);
   });
 
-  it('repeated enabled edits preserve activation and pending alerts; only false→true refreshes it, including concurrent saves', async () => {
+  it('repeated enabled edits preserve activation and pending alerts; only false→true refreshes it, including concurrent saves, without delivering retired alert jobs', async () => {
     for (let i = 0; i < 2; i++) expect(await source.updateChannel(1, { enabled: true, name: `edited-${i}`, config: { severity: 'info' } })).toEqual({ success: true });
     expect((await rows('SELECT delivery_start_at FROM notification_channels'))[0].delivery_start_at.toISOString()).toBe('2020-01-01T00:00:00.000Z');
     expect(await scan()).toBe(2);
-    expect(await run('notification.deliver')).toBe('completed');
-    expect(await run('notification.deliver')).toBe('completed');
-    expect(smtp.messages).toHaveLength(2);
+    expect(await run('notification.deliver')).toBe('idle');
+    expect(smtp.messages).toHaveLength(0);
     await source.updateChannel(1, { enabled: false });
     const results = await Promise.all([source.updateChannel(1, { enabled: true }), source.updateChannel(1, { enabled: true, name: 'concurrent' })]);
     expect(results.every(r => r.success)).toBe(true);
@@ -184,11 +188,13 @@ describe.skipIf(!config)('MAX-593 isolated MySQL notification lifecycle (#396/#5
     expect(await scan()).toBe(0);
     await pool.query("INSERT INTO alerts (id,status,level,title,message,created_at) VALUES (3,'unread','warning','new','test',DATE_ADD(NOW(), INTERVAL 1 SECOND))");
     expect(await scan()).toBe(1);
+    expect(await run('notification.deliver')).toBe('idle');
+    expect(smtp.messages).toHaveLength(0);
   });
 
-  it.each(['notification.deliver', 'report.notify'])('%s with a saved retryable snapshot completes as skipped when disabled and never sends after reenable', async type => {
+  it('report.notify with a saved retryable snapshot completes as skipped when disabled and never sends after reenable', async () => {
     const id = randomUUID();
-    await workflows.enqueue({ id, type, schemaVersion: 1, payload: { alertId: 1, reportId: 1, channelId: 1 }, idempotencyKey: id });
+    await workflows.enqueue({ id, type: 'report.notify', schemaVersion: 1, payload: { reportId: 1, channelId: 1 }, idempotencyKey: id });
     await pool.execute("UPDATE workflow_jobs SET available_at='2020-01-01' WHERE id=?", [id]);
     const job = (await workflows.claim('freeze', 30))!;
     const context = { workerId: 'freeze', fencingToken: job.fencingToken, signal };
@@ -197,19 +203,19 @@ describe.skipIf(!config)('MAX-593 isolated MySQL notification lifecycle (#396/#5
     await workflows.fail(job, 'freeze', new Error('BEFORE_SEND'), new Date(Date.now() - 1000));
     await pool.query('RENAME TABLE notification_channels TO unavailable_channels');
     try {
-      expect(await run(type)).toBe('retry');
+      expect(await run('report.notify')).toBe('retry');
       expect((await gate.inspect(id))?.delivery.state).toBe('retryable');
     } finally { await pool.query('RENAME TABLE unavailable_channels TO notification_channels'); }
     await source.updateChannel(1, { enabled: false });
-    expect(await run(type)).toBe('completed');
+    expect(await run('report.notify')).toBe('completed');
     const view = await gate.inspect(id);
     expect(view?.delivery.state).toBe('skipped');
     expect(view?.delivery.error_code).toBe('DELIVERY_CHANNEL_DISABLED');
     expect((await rows('SELECT state,attempts FROM workflow_jobs WHERE id=?', [id]))[0]).toEqual({ state: 'completed', attempts: 3 });
     await source.updateChannel(1, { enabled: true });
     // Simulate an accidental duplicate job for the same business identity.
-    await workflows.enqueue({ id: randomUUID(), type, schemaVersion: 1, payload: job.payload, idempotencyKey: randomUUID() });
-    expect(await run(type)).toBe('completed');
+    await workflows.enqueue({ id: randomUUID(), type: 'report.notify', schemaVersion: 1, payload: job.payload, idempotencyKey: randomUUID() });
+    expect(await run('report.notify')).toBe('completed');
     expect(smtp.messages).toHaveLength(0);
   });
 
@@ -234,10 +240,13 @@ describe.skipIf(!config)('MAX-593 isolated MySQL notification lifecycle (#396/#5
     expect(smtp.messages).toHaveLength(0);
   });
 
-  it.each([false, true])('R1: actual server timer keeps independent MySQL lanes running under a repair row lock (cancel=%s)', async cancel => {
-    let at = new Date(Date.now() + 60_000);
-    const seed = createNotificationDispatchJob(at);
+  it.each([false, true])('R1: actual server timer delivers report.notify lanes independently without claiming retired alert jobs (cancel=%s)', async cancel => {
+    const seed = createNotificationDispatchJob(new Date(Date.now() - 20_000));
     await workflows.enqueue(seed);
+    await workflows.enqueue({
+      id: randomUUID(), type: 'notification.deliver', schemaVersion: 1,
+      payload: { alertId: 1, channelId: 1 }, idempotencyKey: 'r1-retired-alert-1', availableAt: new Date(0),
+    });
     // Two distinct report business keys ensure two polling passes can send.
     await pool.query("INSERT INTO reports VALUES (2,'independent','health','html','completed')");
     for (const reportId of [1, 2]) await workflows.enqueue({
@@ -249,59 +258,38 @@ describe.skipIf(!config)('MAX-593 isolated MySQL notification lifecycle (#396/#5
     await lock.beginTransaction();
     await lock.execute('SELECT id FROM workflow_jobs WHERE id=? FOR UPDATE', [seed.id]);
     const enqueue = vi.spyOn(workflows, 'enqueue');
-    const repair = new NotificationDispatchReconciler(workflows);
     const runtime = new BoundedWorkflowRuntime(workflows, randomUUID(), 3, async job => [job.type]);
     const startup = new WorkerStartup({ acquire: async () => true, renew: async () => true, release: async () => {} }, async () => { await runtime.shutdown(); });
     await startup.start(async () => {}, async () => {});
-    const timer = mountWorkflowTimer(startup, { ensure: s => repair.ensure(s, at) }, runtime, registry);
+    const timer = mountWorkflowTimer(startup, runtime, registry);
     let nextStartup: WorkerStartup | undefined;
     let nextTimer: ReturnType<typeof mountWorkflowTimer> | undefined;
-    const pending = (s: WorkerStartup) => (s as unknown as { pending: Set<unknown> }).pending.size;
-    const sqlWaiting = async () => (await admin.execute<any[]>(
-      "SELECT STATE FROM information_schema.PROCESSLIST WHERE DB=? AND INFO LIKE 'INSERT INTO workflow_jobs%'", [database],
-    ))[0];
     try {
       for (let i = 0; i < 25; i++) { timer.tick(); await new Promise(resolve => setTimeout(resolve, 3)); }
       await vi.waitFor(async () => {
-        expect(await sqlWaiting()).toHaveLength(1);
         expect(await rows("SELECT id FROM workflow_jobs WHERE job_type='report.notify' AND state='completed'")).toHaveLength(2);
       }, { timeout: 2000, interval: 10 });
-      const observed = { simulatedTicks: 25, SQLWrites: enqueue.mock.calls.length, pending: pending(startup),
-        completedReports: 2, receivedMessages: smtp.messages.length, pendingSql: await sqlWaiting() };
-      console.info('R1_REAL_MYSQL_LOCK', observed);
-      expect(observed).toMatchObject({ SQLWrites: 1, pending: 1, receivedMessages: 2 });
       expect(timer.ready()).toBe(true);
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(smtp.messages).toHaveLength(2);
+      expect(await rows("SELECT job_type, state, attempts FROM workflow_jobs WHERE job_type IN ('notification.dispatch','notification.deliver') ORDER BY job_type")).toEqual([
+        { job_type: 'notification.deliver', state: 'queued', attempts: 0 },
+        { job_type: 'notification.dispatch', state: 'queued', attempts: 0 },
+      ]);
       if (cancel) {
         await startup.stop();
-        for (let i = 0; i < 25; i++) timer.tick();
-        expect(enqueue).toHaveBeenCalledTimes(1);
-        expect(pending(startup)).toBe(1);
-        let drained = false;
-        const draining = startup.drain().then(() => { drained = true; });
-        await new Promise(resolve => setImmediate(resolve));
-        expect(drained).toBe(false); // No replacement while the original SQL is unknown.
-        await lock.rollback(); locked = false;
-        await draining;
-        expect(pending(startup)).toBe(0);
+        for (let i = 0; i < 10; i++) timer.tick();
+        await startup.drain();
         timer.close();
         const nextRuntime = new BoundedWorkflowRuntime(workflows, randomUUID(), 3, async job => [job.type]);
         nextStartup = new WorkerStartup({ acquire: async () => true, renew: async () => true, release: async () => {} }, async () => { await nextRuntime.shutdown(); });
         await nextStartup.start(async () => {}, async () => {});
-        nextTimer = mountWorkflowTimer(nextStartup, { ensure: s => repair.ensure(s, at) }, nextRuntime, registry);
+        nextTimer = mountWorkflowTimer(nextStartup, nextRuntime, registry);
         nextTimer.tick();
-        await vi.waitFor(() => { expect(enqueue).toHaveBeenCalledTimes(2); expect(pending(nextStartup!)).toBe(0); });
-        expect(await rows("SELECT id FROM workflow_jobs WHERE job_type='notification.dispatch'")).toHaveLength(1);
-      } else {
-        await lock.rollback(); locked = false;
-        await vi.waitFor(() => expect(pending(startup)).toBe(0));
+        await vi.waitFor(() => expect(nextTimer!.ready()).toBe(true));
       }
-      at = new Date(at.getTime() + 20_000);
-      (nextTimer ?? timer).tick();
-      await vi.waitFor(async () => {
-        expect(pending(nextStartup ?? startup)).toBe(0);
-        expect(await rows("SELECT id FROM workflow_jobs WHERE job_type='notification.dispatch'")).toHaveLength(2);
-      });
-      expect(enqueue).toHaveBeenCalledTimes(cancel ? 3 : 2);
+      await lock.rollback(); locked = false;
+      expect(enqueue).not.toHaveBeenCalled();
       expect(smtp.messages).toHaveLength(2);
     } finally {
       timer.close(); nextTimer?.close();

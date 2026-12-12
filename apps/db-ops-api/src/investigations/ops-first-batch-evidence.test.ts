@@ -1,8 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import Ajv2020 from 'ajv/dist/2020.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { responseHash, ToolRegistry } from '@slide/agent-core';
+const monitoring = vi.hoisted(() => ({
+  discoverInvestigationMetrics: vi.fn(),
+  readInvestigationMetrics: vi.fn(),
+  monitoringToolFailure: vi.fn((error: any) => ({ success: false, status: 'error', errorCode: error?.message ?? 'HERTZBEAT_MONITORING_UNAVAILABLE', error: '监控证据暂不可用' })),
+}));
+vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => monitoring);
 import { MODEL_ANALYSIS_POLICY, modelAnalysis } from './model-analysis.js';
 import { investigationToolContract } from './tool-contract.js';
 import { boundedInvestigationArguments, investigationContextMessages, investigationToolContextResult } from './executor.js';
@@ -76,12 +82,13 @@ describe('current evidence planning and nonempty claim support, actual failed ru
     expect(validate.errors?.some(e => e.keyword === 'minItems')).toBe(true);
   });
 
-  it('advertises existing product core IDs and current-value-first planning without granting capability', () => {
+  it('advertises resource catalog discovery and current-value-first planning without granting capability', () => {
     const tool = createQueryMetricsTool();
     const contract = investigationToolContract(tool, scope, budget)!;
-    for (const ref of scope) for (const m of coreProfiles[ref.type as keyof typeof coreProfiles]) expect(contract.description).toContain(m.id);
-    expect(investigationToolContract(tool, [{ type: 'instance', id: 1 }], budget)!.description).not.toContain('host.filesystem.used_bytes');
-    expect(contract.description).toContain('not capability');
+    expect(contract.description).toContain('Discover the resource monitoring catalog first');
+    expect(contract.description).toContain('metric_ids');
+    expect(contract.description).toContain('series_index');
+    expect(contract.description).toContain('Never replace gaps with zero');
     expect(MODEL_ANALYSIS_POLICY).toContain('First batch: current values');
     expect(MODEL_ANALYSIS_POLICY).toContain('tool_call_id');
     expect(MODEL_ANALYSIS_POLICY).toContain('discover is definitions only');
@@ -121,6 +128,17 @@ describe('current evidence planning and nonempty claim support, actual failed ru
       queryWindow: async s => fs.normalizedPoints.filter((p: any) => p.metric.id === s.metric.id && key(p.dimensions) === key(s.dimensions)),
       inventory: async () => null, attempts: async () => [],
     }, () => now);
+    monitoring.readInvestigationMetrics.mockImplementation(async (actor: any, resource: any, sel: any) => {
+      const data = await service.query(actor, {
+        resource, metric_ids: sel.ids,
+        ...(sel.window ? { from: new Date(sel.window.from).toISOString(), to: new Date(sel.window.to).toISOString() } : { from: new Date(Date.parse(now) - 60000).toISOString(), to: now }),
+      });
+      if (sel.seriesIndex === undefined) return data;
+      const metric = data.metrics[0];
+      const total = metric?.series?.length ?? 0;
+      return { ...data, selection: { series_index: sel.seriesIndex, total_series: total },
+        metrics: metric ? [{ ...metric, series: metric.series.slice(sel.seriesIndex, sel.seriesIndex + 1) }] : [] };
+    });
     const tool = createQueryMetricsTool(service, () => now), tools = new ToolRegistry();
     tools.register({ ...investigationToolContract(tool, scope, budget)!, readOnly: true, concurrencySafe: false,
       exclusive: true, execute: async () => { throw Error('use real handler'); } });

@@ -3,6 +3,7 @@
  * 高危 SQL 需 DBA 审批后才能执行，LLM 辅助风险评估
  */
 import { dbConnection } from './db-connection';
+import { databaseService } from './database-service.js';
 import { llmService } from './llm-service';
 import { sqlExecutor } from './sql-executor';
 import { dispatchOrReuse } from './ai-agent-bridge.js';
@@ -195,6 +196,10 @@ class ApprovalService {
       await this.writeEvent(requestId, 'rejected', { notes: review.notes }, review.reviewed_by);
       await lifecycle?.onRejected?.(requestId);
       return { success: true };
+    }
+
+    if (review.execute_after_approve !== false && databaseService.isPersistentConnectionsDisabled()) {
+      return { success: false, error: 'DATABASE_INVESTIGATION_ONLY' };
     }
 
     // This read supplies the command text only. It does not authorize work;

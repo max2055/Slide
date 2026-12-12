@@ -3,7 +3,8 @@ import type { DeliveryGate, DeliveryRequest } from './delivery-store.js';
 import { JobRegistry } from './job-registry.js';
 import { registerNotificationHandlers } from './notification-handlers.js';
 
-it.each(['notification.deliver', 'report.notify'])('%s suppresses a disabled frozen snapshot without acquiring or sending (#629)', async type => {
+it('report.notify suppresses a disabled frozen snapshot without acquiring or sending (#629)', async () => {
+  const type = 'report.notify';
   const request = { channel: { id: 1, enabled: true }, message: {} } as DeliveryRequest;
   const gate: DeliveryGate = {
     snapshot: vi.fn(async () => request), skipDisabled: vi.fn(async () => {}),

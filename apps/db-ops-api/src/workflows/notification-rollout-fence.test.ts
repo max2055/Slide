@@ -77,47 +77,12 @@ async function execute(publicationGate: RolloutAlertPublicationGate) {
 }
 
 describe('Metrics alert notification publication fence', () => {
-  it('skips a queued alert after its source generation becomes stale', async () => {
-    const run = vi.fn(async (_alertId: number, actual: typeof fence, _publish: () => Promise<void>) => {
-      expect(actual).toEqual(fence);
-      return 'stale' as const;
-    });
-
+  it('retires queued notification.deliver jobs without invoking the fence or transport', async () => {
+    const run = vi.fn();
     const result = await execute({ run });
-
-    expect(run).toHaveBeenCalledOnce();
+    expect(run).not.toHaveBeenCalled();
     expect(result.sent).not.toHaveBeenCalled();
-    expect(result.finished).toEqual([{ state: 'skipped', error: 'ROLLOUT_ALERT_STALE' }]);
-  });
-
-  it('holds a matching fence through the external publication', async () => {
-    const run = vi.fn(async (_alertId: number, _actual: typeof fence, publish: () => Promise<void>) => {
-      await publish();
-      return 'published' as const;
-    });
-
-    const result = await execute({ run });
-
-    expect(result.sent).toHaveBeenCalledOnce();
-    expect(result.finished).toEqual([{ state: 'sent', error: undefined }]);
-  });
-
-  it('records a fence outage as retryable without invoking the transport', async () => {
-    const registry = new JobRegistry();
-    const sent = vi.fn().mockResolvedValue({ success: true });
-    const finished: Array<{ state: string; error?: string }> = [];
-    registerNotificationHandlers(registry, {
-      getAlertById: async () => alert as any,
-      getChannelById: async () => channel,
-    }, { send: sent, buildMessage: () => ({ text: 'CPU high' }) }, {
-      getReportById: async () => null,
-    }, deliveryGate(finished), { run: async () => { throw new Error('ROLLOUT_ALERT_FENCE_UNAVAILABLE'); } });
-
-    await expect(registry.execute({ id: 'delivery-2', type: 'notification.deliver',
-      payload: { alertId: alert.id, channelId: channel.id }, attempts: 1, maxAttempts: 5, fencingToken: 1 }))
-      .rejects.toThrow('ROLLOUT_ALERT_FENCE_UNAVAILABLE');
-    expect(sent).not.toHaveBeenCalled();
-    expect(finished).toEqual([{ state: 'retryable', error: 'ROLLOUT_ALERT_FENCE_UNAVAILABLE' }]);
+    expect(result.finished).toEqual([]);
   });
 
   it('rejects a Metrics alert without a complete immutable fence', () => {

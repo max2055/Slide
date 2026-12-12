@@ -297,36 +297,25 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
     await expect(model).toHaveAccessibleName('默认聊天模型');
   });
 
-  test('active and aggregate alert filters retain names across selection and input', async ({ page }, info) => {
+  test('active and aggregate event views retain accessible tabs and status controls', async ({ page }, info) => {
     await openPage(page, '/events', {
-      '/api/monitoring/hertzbeat/capabilities': { monitoringCutover: false },
-      '/api/monitoring/hertzbeat/events': { enabled: false, items: [], nextOffset: null },
-      '/api/alerts': { items: [], total: 0, level_counts: {} },
-      '/api/ai/analysis': [],
+      '/api/monitoring/hertzbeat/capabilities': { managedPostgres: false, managedMysql84: false },
+      '/api/monitoring/hertzbeat/events': { enabled: true, upstreamStatus: 'fresh', items: [], nextOffset: null },
       '/api/servers': [{ id: 7, host: 'server-test' }],
-      '/api/alerts/events': { items: [], total: 0 },
     });
-    const list = page.locator('alert-list');
-    const severity = list.getByRole('combobox', { name: '告警等级', exact: true });
-    const target = list.getByRole('combobox', { name: '目标类型', exact: true });
-    const server = list.getByRole('combobox', { name: '服务器', exact: true });
-    const search = list.getByRole('textbox', { name: '搜索告警', exact: true });
-    await expect(server).toHaveCount(0);
-    await severity.focus();
-    await expectTabFocus(page, target);
-    await target.selectOption('server');
-    await expectTabFocus(page, server);
-    await server.selectOption('7');
-    await expect(server).toHaveValue('7');
-    await expectTabFocus(page, search);
-    await page.keyboard.type('CPU');
-    await expect(search).toHaveValue('CPU');
-    await expect(search).toHaveAccessibleName('搜索告警');
+    const center = page.locator('event-center-page');
+    const activeTab = center.getByRole('tab', { name: '活动告警', exact: true });
+    const historyTab = center.getByRole('tab', { name: '历史告警', exact: true });
+    const aggregateTab = center.getByRole('tab', { name: '聚合事件', exact: true });
+    await expect(activeTab).toHaveAttribute('aria-selected', 'true');
+    await activeTab.focus();
+    await expectTabFocus(page, historyTab);
+    await expectTabFocus(page, aggregateTab);
     await page.screenshot({ path: info.outputPath('alert-filters-focus.png') });
 
-    await page.getByRole('tab', { name: '聚合事件', exact: true }).click();
-    await expect(page.getByRole('textbox', { name: '搜索全部可见事件', exact: true })).toBeVisible();
-    await expect(page.getByRole('combobox', { name: '严重度筛选', exact: true })).toBeVisible();
+    await aggregateTab.click();
+    await expect(aggregateTab).toHaveAttribute('aria-selected', 'true');
+    await expect(center.locator('hertzbeat-event-list').getByRole('group', { name: '事件状态筛选', exact: true })).toBeVisible();
   });
 
   for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {

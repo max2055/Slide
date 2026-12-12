@@ -11,7 +11,6 @@ import { apiClient, authFetch, SESSION_EXPIRED_EVENT } from "../../../api/index.
 import { showToast } from "../components/app-toast-container.js";
 import "./../components/alert-list.js";
 import "./../components/alert-detail-modal.js";
-import "./../components/alert-rule-editor.js";
 import "./../components/alert-analysis-viewer.js";
 import "./../components/app-card.js";
 import "./../components/app-dialog.js";
@@ -93,11 +92,11 @@ interface NotificationDeadLetter {
 @customElement("alerts-page")
 export class AlertsPage extends LitElement {
   @property() mode: "active" | "rules" | "notifications" | "detail" = "active";
-  @property({ attribute: false }) monitoringCutover = false;
   @property({ attribute: false }) canReplayNotification = false;
   @property({ attribute: false }) recordId = 0;
   @property({ attribute: false }) eventCenterList?: 'active' | 'recovered';
   @property({ attribute: false }) listHref = '/events?view=active';
+  @property({ type: Boolean }) archived = false;
   @state() private recordError = '';
   static styles = [sharedFieldStyles, sharedBtnStyles, css`
     :host {
@@ -569,11 +568,8 @@ export class AlertsPage extends LitElement {
   // Rules tab state
   @state() private rules: AlertRule[] = [];
   @state() private rulesLoading = false;
-  @state() private showRuleModal = false;
-  @state() private editingRule: AlertRule | null = null;
   @state() private ruleForm: Partial<AlertRule> = {};
   @state() private ruleFormError = '';
-  @state() private _ruleToggleErrors: Map<number, string> = new Map();
   @state() private metricRegistry: any[] = [];
 
   // Escalation tab state
@@ -772,7 +768,7 @@ export class AlertsPage extends LitElement {
       case 'baselines':
         return this._renderBaselines();
       case 'notifications':
-        return html`<div class="notifications-stack"><notification-deliveries .archived=${this.monitoringCutover}></notification-deliveries>${this._renderNotificationRecovery()}</div>`;
+        return html`<div class="notifications-stack"><notification-deliveries .archived=${true}></notification-deliveries>${this._renderNotificationRecovery()}</div>`;
       default:
         return this._renderAlertsTab();
     }
@@ -785,6 +781,7 @@ export class AlertsPage extends LitElement {
           ${this.activeRCAAnalysis?.analysisId ? html`<button class="btn" @click=${() => this._startDiagnosisPolling(this.activeRCAAnalysis!.analysisId!)}>继续观察</button>` : ''}
         </p>` : ''}
       <alert-detail-modal .alert=${this.detailAlert} .open=${this.detailAlert !== null}
+        .archived=${this.archived}
         .activeRCAAnalysis=${this.activeRCAAnalysis} .diagnosisStatus=${this.diagnosisStatus}
         .diagnosisResult=${this.diagnosisResult} .diagnosisError=${this.diagnosisError}
         .analysisHistory=${this.analysisHistory} .analysisHistoryLoading=${this.analysisHistoryLoading}
@@ -1093,8 +1090,7 @@ export class AlertsPage extends LitElement {
   }
 
   private isClosedAlertDelivery(job: NotificationDeadLetter) {
-    return job.type === 'notification.deliver'
-      && (this.monitoringCutover || job.restriction_reason === 'SLIDE_MONITORING_CUTOVER');
+    return job.type === 'notification.deliver';
   }
 
   private _renderNotificationRecovery() {
@@ -1243,6 +1239,7 @@ export class AlertsPage extends LitElement {
   }
 
   private async _startRCA(alert: Alert) {
+    if (this.archived) return;
     if (this.activeRCAAnalysis?.alertId === alert.id && this.activeRCAAnalysis.analysisId
       && this.diagnosisStatus === 'unknown') {
       this._startDiagnosisPolling(this.activeRCAAnalysis.analysisId);
@@ -1427,100 +1424,9 @@ export class AlertsPage extends LitElement {
     this._openRuleModal();
   }
 
-  private _openRuleModal(rule?: AlertRule) {
-    this.editingRule = rule || null;
-    this.ruleForm = rule ? { ...rule, threshold_template: rule.threshold_template || undefined } : {
-      name: '',
-      description: '',
-      metric_name: '',
-      operator: '>',
-      threshold: 0,
-      duration_seconds: 60,
-      severity: 'warning',
-      enabled: true,
-      threshold_type: 'static',
-      silence_minutes: 5,
-      db_types: null,
-      instance_ids: null,
-    };
-    this.ruleFormError = '';
-    this.showRuleModal = true;
-  }
-
-  private _closeRuleModal() {
-    this.showRuleModal = false;
-    this.editingRule = null;
-    this.ruleForm = {};
-    this.ruleFormError = '';
-  }
-
-  private async _onRuleSave(e: CustomEvent) {
-    const { isEdit, id, body } = e.detail;
-    this.ruleFormError = '';
-    try {
-      let res: Response;
-      if (isEdit) {
-        res = await authFetch(`/api/alert-rules/${id}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
-      } else {
-        res = await authFetch('/api/alert-rules', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
-      }
-      if (!res.ok) {
-        const err = await res.json();
-        this.ruleFormError = err.error || '保存失败';
-        return;
-      }
-      this._closeRuleModal();
-      await this.loadRules();
-    } catch (err: any) {
-      this.ruleFormError = err.message;
-    }
-  }
-
-  private async _deleteRule(rule: AlertRule) {
-    if (!confirm(`确定删除规则「${rule.name}」？`)) return;
-    try {
-      const res = await authFetch(`/api/alert-rules/${rule.id}`, {
-        method: 'DELETE',
-      });
-      if (!res.ok) throw new Error('删除失败');
-      await this.loadRules();
-    } catch (err: any) {
-      this.error = err.message;
-    }
-  }
-
-  private async _toggleRuleEnabled(rule: AlertRule) {
-    const originalEnabled = rule.enabled;
-    rule.enabled = !rule.enabled;
-    this.requestUpdate();
-
-    try {
-      const res = await authFetch(`/api/alert-rules/${rule.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: rule.enabled }),
-      });
-      if (!res.ok) throw new Error('toggle failed');
-    } catch (err) {
-      rule.enabled = originalEnabled;
-      this.requestUpdate();
-      this._ruleToggleErrors = new Map(this._ruleToggleErrors).set(rule.id, '切换失败，已回滚');
-      this.requestUpdate();
-      setTimeout(() => {
-        const next = new Map(this._ruleToggleErrors);
-        next.delete(rule.id);
-        this._ruleToggleErrors = next;
-        this.requestUpdate();
-      }, 3000);
-    }
+  private _openRuleModal(_rule?: AlertRule) {
+    // Legacy Slide local alert rules are read-only archive after HertzBeat cutover.
+    return;
   }
 
   private _updateRuleForm(field: string, value: any) {
@@ -1540,11 +1446,12 @@ export class AlertsPage extends LitElement {
     return html`
       <div class="card">
         <div class="card-header">
-          <span class="card-title">告警规则 (${this.rules.length})</span>
-          <button class="btn-primary" @click=${() => this._openRuleModal()}>
-            ${icons['plus']} 新建规则
-          </button>
+          <span class="card-title">历史本地告警规则 (${this.rules.length})</span>
+          <app-badge variant="warn">只读归档</app-badge>
         </div>
+        <app-notice severity="info" style="margin: 0 0 12px 0;">
+          Slide 本地告警规则评估已退役，告警规则统一由 HertzBeat 管理；以下仅保留历史只读记录。
+        </app-notice>
 
         ${this.rules.length > 0
           ? html`
@@ -1558,8 +1465,7 @@ export class AlertsPage extends LitElement {
                       <th style="width:180px;">阈值</th>
                       <th style="width:60px;text-align:center;">等级</th>
                       <th style="width:55px;text-align:center;">静默</th>
-                      <th style="width:60px;text-align:center;">状态</th>
-                      <th style="width:100px;text-align:center;">操作</th>
+                      <th style="width:80px;text-align:center;">状态</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1595,14 +1501,7 @@ export class AlertsPage extends LitElement {
                         </td>
                         <td style="font-size:11px;color:var(--muted);text-align:center;">${rule.silence_minutes ?? 5}m</td>
                         <td style="text-align:center;">
-                          <label class="cfg-toggle" style="display:inline-flex;vertical-align:middle;" @click=${(e: Event) => e.stopPropagation()}>
-                            <input type="checkbox" .checked=${rule.enabled} @change=${() => this._toggleRuleEnabled(rule)} />
-                            <span class="slider"></span>
-                          </label>
-                        </td>
-                        <td style="text-align:center;white-space:nowrap;">
-                          <button class="btn-sm action-btn" @click=${() => this._openRuleModal(rule)}>编辑</button>
-                          <button class="btn-sm danger action-btn" style="margin-left:var(--space-xs);" @click=${() => this._deleteRule(rule)}>删除</button>
+                          <app-badge variant="muted">已停用</app-badge>
                         </td>
                       </tr>
                     `)}
@@ -1614,19 +1513,13 @@ export class AlertsPage extends LitElement {
               <div class="empty" style="min-height: 200px;">
                 <div class="empty__content">
                   <div class="empty__icon">${icons['settings']}</div>
-                  <div class="empty__title">暂无告警规则</div>
-                  <div class="empty__desc">点击「新建规则」创建第一条规则</div>
+                  <div class="empty__title">暂无历史本地告警规则</div>
+                  <div class="empty__desc">告警规则已统一迁移至 HertzBeat 管理</div>
                 </div>
               </div>
             `
         }
       </div>
-
-      <alert-rule-editor .rule=${this.editingRule} .open=${this.showRuleModal}
-        .metricRegistry=${this.metricRegistry} .instances=${this.instances} .servers=${this.servers}
-        .error=${this.ruleFormError}
-        @save=${this._onRuleSave} @close=${this._closeRuleModal}>
-      </alert-rule-editor>
     `;
   }
 

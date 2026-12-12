@@ -75,16 +75,16 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });
 
 describe('preparation and transport outcome boundary', () => {
-  it('tells the original channel an authorized user manually closed the problem', async () => {
+  it('retires alert notification.deliver without invoking transport', async () => {
     const sendMail = vi.fn().mockResolvedValue({});
     vi.spyOn(nodemailer, 'createTransport').mockReturnValue({ sendMail, close: vi.fn() } as any);
     const test = setup(email);
     await test.run('notification.deliver', { id: 'recovery', phase: 'recovery', cause: 'manual', at: new Date().toISOString() });
-    expect(sendMail).toHaveBeenCalledWith(expect.objectContaining({ subject: expect.stringContaining('手动关闭') }));
-    expect(JSON.stringify(sendMail.mock.calls[0])).toContain('模板事件已由授权人员手动关闭');
-    expect(test.finishes).toEqual([{ state: 'sent', error: undefined }]);
+    expect(sendMail).not.toHaveBeenCalled();
+    expect(test.finishes).toEqual([]);
   });
-  it.each(['report.notify', 'notification.deliver'])('OAuth failure remains retryable for %s and the next attempt sends', async type => {
+  it('OAuth failure remains retryable for report.notify and the next attempt sends', async () => {
+    const type = 'report.notify';
     const sendMail = vi.fn().mockResolvedValue({});
     vi.spyOn(nodemailer, 'createTransport').mockReturnValue({ sendMail, close: vi.fn() } as any);
     vi.mocked(exchangeMicrosoftSmtpRefreshToken).mockRejectedValueOnce(new Error('OAuth secret details'));
@@ -158,17 +158,6 @@ describe('preparation and transport outcome boundary', () => {
     expect(test.finishes).toEqual([{ state: 'unknown', error: 'DELIVERY_OUTCOME_UNCERTAIN' }]);
   });
 
-  it.each([
-    [false, 'skipped'],
-    [true, 'unknown'],
-  ])('manual silence stops transport and preserves an earlier uncertain outcome (retry=%s)', async (retry, state) => {
-    vi.mocked(notificationSuppressionReason).mockResolvedValueOnce('MANUAL_SILENCE_SUPPRESSED');
-    const test = setup(webhook, undefined, retry ? Date.now() + 60_000 : undefined);
-    await test.run('notification.deliver');
-    expect(https.request).not.toHaveBeenCalled();
-    expect(test.finishes).toEqual([{ state, error: 'MANUAL_SILENCE_SUPPRESSED' }]);
-  });
-
   it('serialization fails before HTTP invocation and remains retryable', async () => {
     const test = setup();
     // The scheduled report body is constructed by the production handler.
@@ -177,13 +166,4 @@ describe('preparation and transport outcome boundary', () => {
     expect(https.request).not.toHaveBeenCalled();
     expect(test.finishes).toEqual([{ state: 'retryable', error: 'OUTBOUND_REQUEST_FAILED' }]);
   });
-
-  it.each(['ROLLOUT_ALERT_FENCE_UNAVAILABLE', 'ER_LOCK_DEADLOCK', 'database details with secrets'])(
-    'only a genuine fence outage keeps its code: %s', async original => {
-      const test = setup(webhook, { run: async () => { throw new Error(original); } });
-      const expected = original.includes(' ') ? 'DELIVERY_PREPARATION_FAILED' : original;
-      await expect(test.run('notification.deliver')).rejects.toThrow(expected);
-      expect(test.finishes).toEqual([{ state: 'retryable', error: expected }]);
-      expect(https.request).not.toHaveBeenCalled();
-    });
 });

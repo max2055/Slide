@@ -61,7 +61,7 @@ async function start() {
   logs = '';
   const port = await freePort(), wsPort = await freePort();
   active = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'], env: {
-    ...process.env, NODE_ENV: 'production', DB_HOST: config.host, DB_PORT: String(config.port), DB_USER: config.user,
+    ...process.env, NODE_ENV: 'production', SLIDE_ALLOW_MONITORING_UNCONFIGURED: 'true', DB_HOST: config.host, DB_PORT: String(config.port), DB_USER: config.user,
     DB_PASSWORD: config.password, DB_NAME: schema, INITIAL_ADMIN_USERNAME: username, INITIAL_ADMIN_PASSWORD: password,
     JWT_SECRET_KEY: jwtSecret, ENCRYPTION_KEY: encryptionKey, PORT: String(port), AGENT_WS_PORT: String(wsPort),
     PROMPT_HOT_RELOAD: 'false', CORS_ORIGINS: `http://127.0.0.1:${port}`,
@@ -111,7 +111,8 @@ try {
   await seed();
   const before = await titles();
   for (const value of ['-1','-0.5','NaN','Infinity','-Infinity','1.5','abc','',' ','9007199254740992','0&retentionDays=0']) {
-    await clear('?retentionDays=' + (value.includes('&') ? value : encodeURIComponent(value)), 400);
+    const res = await clear('?retentionDays=' + (value.includes('&') ? value : encodeURIComponent(value)), 409);
+    assert.equal(res.error, 'SLIDE_MONITORING_CUTOVER');
     assert.deepEqual(await titles(), before);
   }
   await request(base, '/api/alerts?retentionDays=0', undefined, 401, undefined, 'DELETE', false);
@@ -127,23 +128,19 @@ try {
   assert.deepEqual(await titles(), before);
   await pool.execute("INSERT IGNORE INTO permissions (code,name,resource,action) VALUES ('instance:*','retention fixture unrestricted','instance','*')");
   await pool.execute("INSERT INTO role_permissions (role_id,permission_id) SELECT ?,id FROM permissions WHERE code='instance:*'", [role.insertId]);
-  await clear('?retentionDays=0', 200, reader.token);
-  await seed();
+  const retired = await clear('?retentionDays=0', 409, reader.token);
+  assert.equal(retired.error, 'SLIDE_MONITORING_CUTOVER');
+  assert.deepEqual(await titles(), before);
   await pool.execute("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=? AND p.code='alert:manage'", [role.insertId]);
   await clear('?retentionDays=0', 403, reader.token);
   assert.deepEqual(await titles(), before);
-  for (const [query, remaining, deleted] of [
-    ['', ['middle','protected','recent'], 1],
-    ['?retentionDays=10', ['protected','recent'], 2],
-    ['?retentionDays=0', ['protected'], 3],
-  ] as const) {
-    await seed();
-    const result = await clear(query, 200);
-    assert.equal(result.deletedCount, deleted);
-    assert.deepEqual(await titles(), remaining);
-    observations.push({ query, deleted, remaining: await titles() });
+  for (const query of ['', '?retentionDays=10', '?retentionDays=0'] as const) {
+    const result = await clear(query, 409);
+    assert.equal(result.error, 'SLIDE_MONITORING_CUTOVER');
+    assert.deepEqual(await titles(), before);
+    observations.push({ query, error: result.error, remaining: await titles() });
   }
-  console.log('PASS production HTTP retention defaults/positive/zero/invalid and live JWT/RBAC; LLM requests=0');
+  console.log('PASS production HTTP archived alert deletion retirement and live JWT/RBAC; LLM requests=0');
 
 } catch (error) {
   failure = error;

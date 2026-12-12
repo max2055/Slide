@@ -132,10 +132,10 @@ async function start() {
   logs = '';
   const port = await freePort(), wsPort = await freePort();
   active = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'], env: {
-    ...process.env, NODE_ENV: 'production', DB_HOST: '127.0.0.1', DB_PORT: String(proxyPort), DB_USER: config.user,
+    ...process.env, NODE_ENV: 'production', SLIDE_ALLOW_MONITORING_UNCONFIGURED: 'true', DB_HOST: '127.0.0.1', DB_PORT: String(proxyPort), DB_USER: config.user,
     DB_PASSWORD: config.password, DB_NAME: schema, INITIAL_ADMIN_USERNAME: username, INITIAL_ADMIN_PASSWORD: password,
     JWT_SECRET_KEY: jwtSecret, ENCRYPTION_KEY: encryptionKey, PORT: String(port), AGENT_WS_PORT: String(wsPort),
-    METRICS_COLLECTION_ENABLED: 'false', PROMPT_HOT_RELOAD: 'false', CORS_ORIGINS: `http://127.0.0.1:${port}`,
+    PROMPT_HOT_RELOAD: 'false', CORS_ORIGINS: `http://127.0.0.1:${port}`,
   } });
   closed = once(active, 'close');
   active.stdout!.on('data', chunk => { logs += chunk; });

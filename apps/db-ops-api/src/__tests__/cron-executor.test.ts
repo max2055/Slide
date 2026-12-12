@@ -94,6 +94,45 @@ describe('CronExecutor', () => {
     expect(run).toHaveBeenCalledWith(expect.objectContaining({ sessionKey: 'cron:1:run-1' }));
   });
 
+  it('caps maxTokens and contextWindowTokens to model capabilities so smaller output limits (e.g. 2048) succeed', async () => {
+    const { AgentRunner, ToolRegistry } = await import('@slide/agent-core');
+    const chat = vi.fn(async () => ({
+      content: 'ok',
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+      finishReason: 'stop' as const,
+      toolCalls: [],
+      hasToolCalls: false,
+      shouldExecuteTools: false,
+    }));
+    const smallProvider = {
+      getDefaultModel: () => 'small-output-model',
+      getModelCapabilities: () => ({
+        model: 'small-output-model',
+        contextWindowTokens: 8192,
+        maxOutputTokens: 2048,
+        preferredOutputTokens: 2048,
+        source: 'configuration' as const,
+        version: 'test/v1',
+      }),
+      chat,
+    };
+    const executor = new CronExecutor(new AgentRunner(smallProvider as any), new ToolRegistry(), smallProvider as any);
+    const result = await executor.execute(16, '每天生成一次平台任务状态摘要', 60);
+    expect(result.error).toBeNull();
+    expect(result.stopReason).toBe('completed');
+    expect(chat).toHaveBeenCalledTimes(1);
+    const chatOptions = (chat.mock.calls[0] as any[])[2];
+    expect(chatOptions?.maxTokens).toBe(2048);
+
+    // Also clamp below contextWindowTokens - 1025 when context window is 4096
+    const runSpy = vi.fn(async () => ({ stopReason: 'completed', messages: [], toolEvents: [], toolsUsed: [], usage: {}, finalContent: 'ok' }));
+    await new CronExecutor({ run: runSpy } as any, new ToolRegistry(), {
+      getDefaultModel: () => 'tiny-window',
+      getModelCapabilities: () => ({ model: 'tiny-window', contextWindowTokens: 4096, maxOutputTokens: 4096, source: 'configuration', version: 'test/v1' }),
+    } as any).execute(17, 'inspect', 60);
+    expect(runSpy).toHaveBeenCalledWith(expect.objectContaining({ contextWindowTokens: 4096, maxTokens: 3071 }));
+  });
+
   it('has buildSystemPrompt returning TASK + constraints', () => {
     const source = readFileSync(EXECUTOR_SRC, 'utf-8');
     expect(source).toContain('buildSystemPrompt');

@@ -60,8 +60,8 @@ describe.skipIf(process.env.METRIC_STORE_MYSQL !== 'true')('#333/#334 metric sto
     const end = source.indexOf("  fastify.post('/api/metrics/generate-sql'", start);
     const routes = source.slice(start, end);
     const compiled = ts.transpileModule(routes, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
-    new Function('fastify', 'verifyToken', 'requirePermission', 'metricDatabaseService', 'metricRegistry', compiled)(
-      app, verifyToken, requirePermission, metricDatabaseService, registry,
+    new Function('fastify', 'verifyToken', 'requirePermission', 'metricDatabaseService', 'metricRegistry', 'SLIDE_MONITORING_CUTOVER', compiled)(
+      app, verifyToken, requirePermission, metricDatabaseService, registry, 'SLIDE_MONITORING_CUTOVER',
     );
     base = await app.listen({ host: '127.0.0.1', port: 0 });
   }, 60000);
@@ -76,11 +76,23 @@ describe.skipIf(process.env.METRIC_STORE_MYSQL !== 'true')('#333/#334 metric sto
     }
   });
 
-  it('rejects unknown and empty updates, including simultaneous HTTP requests, without inserting rows', async () => {
-    const responses = await Promise.all(Array.from({ length: 12 }, (_, index) => put('missing_id', index % 2 ? {} : { name: 'client supplied' })));
-    expect(responses.map(response => response.status)).toEqual(Array(12).fill(404));
-    await Promise.all(responses.map(response => response.arrayBuffer()));
-    expect((await pool.query<any[]>("SELECT * FROM metric_definitions WHERE id='missing_id'"))[0]).toEqual([]);
+  it('rejects HTTP registry writes with 409 SLIDE_MONITORING_CUTOVER without mutating rows', async () => {
+    const before = await metricDatabaseService.getMetricById('cpu_usage');
+    const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+    const createRes = await fetch(`${base}/api/metrics/registry`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ id: 'custom_write_read', target_type: 'server', name: 'Blocked', unit: 'count', db_types: [], aggregation: 'last', default_interval: 60 }),
+    });
+    expect(createRes.status).toBe(409);
+    expect(await createRes.json()).toEqual({ error: 'SLIDE_MONITORING_CUTOVER' });
+    const putRes = await put('cpu_usage', { default_interval: 42 });
+    expect(putRes.status).toBe(409);
+    expect(await putRes.json()).toEqual({ error: 'SLIDE_MONITORING_CUTOVER' });
+    const delRes = await fetch(`${base}/api/metrics/registry/cpu_usage`, { method: 'DELETE', headers: { authorization: `Bearer ${token}` } });
+    expect(delRes.status).toBe(409);
+    expect(await delRes.json()).toEqual({ error: 'SLIDE_MONITORING_CUTOVER' });
+    expect((await pool.query<any[]>("SELECT * FROM metric_definitions WHERE id='custom_write_read'"))[0]).toEqual([]);
+    expect(await metricDatabaseService.getMetricById('cpu_usage')).toEqual(before);
   });
 
   it('round-trips all predefined metadata after empty-store seeding and reload', async () => {
@@ -108,62 +120,12 @@ describe.skipIf(process.env.METRIC_STORE_MYSQL !== 'true')('#333/#334 metric sto
     });
   });
 
-  it('updates builtin configuration, preserves explicit null/false and supports repeated no-ops', async () => {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const response = await put('network_rx_errors?target_type=server', {
-        default_interval: 81, is_collected: false, value_type: 'gauge', threshold_template: null,
-        higher_is_worse: false, collection_sqls: null, compute_expr: null, category: null,
-      });
-      expect(response.status).toBe(200); await response.arrayBuffer();
-    }
-    const response = await put('network_rx_errors?target_type=server', {});
-    expect(response.status).toBe(200); await response.arrayBuffer();
-    const reloaded = new MetricRegistry(); await reloaded.initialize();
-    expect(reloaded.getById('network_rx_errors', 'server')).toMatchObject({
-      default_interval: 81, is_collected: false, value_type: 'gauge', threshold_template: null, higher_is_worse: false,
+  it('still allows read-only HTTP inspection of metric definitions', async () => {
+    const res = await fetch(`${base}/api/metrics/registry/network_rx_errors?target_type=server`, {
+      headers: { authorization: `Bearer ${token}` },
     });
-    expect(reloaded.getById('network_rx_errors', 'server')?.collection_sqls).toBeUndefined();
-    expect(reloaded.getById('network_rx_errors', 'server')?.compute_expr).toBeUndefined();
-    expect(reloaded.getById('network_rx_errors', 'server')?.category).toBeUndefined();
-    expect(await metricDatabaseService.deleteMetric('network_rx_errors', 'server')).toMatchObject({ success: false, reason: 'builtin' });
-  });
-
-  it('keeps the previous complete row when a database update fails', async () => {
-    const before = await metricDatabaseService.getMetricById('cpu_usage');
-    const response = await put('cpu_usage', { name: 'x'.repeat(101), default_interval: 42 });
-    expect(response.status).toBe(400); await response.arrayBuffer();
-    expect(await metricDatabaseService.getMetricById('cpu_usage')).toEqual(before);
-  });
-
-  it('reads back a created, updated and deleted metric immediately over HTTP', async () => {
-    const metric = {
-      id: 'custom_write_read', target_type: 'server', name: 'Custom test metric', unit: 'count',
-      db_types: [], aggregation: 'last', default_interval: 60,
-    };
-    const path = `${metric.id}?target_type=${metric.target_type}`;
-    const headers = { authorization: `Bearer ${token}` };
-    const created = await fetch(`${base}/api/metrics/registry`, {
-      method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(metric),
-    });
-    expect(created.status).toBe(201);
-    expect(await created.json()).toMatchObject({ success: true });
-    const afterCreate = await fetch(`${base}/api/metrics/registry/${path}`, { headers });
-    expect(afterCreate.status).toBe(200);
-    expect(await afterCreate.json()).toMatchObject(metric);
-
-    const updated = await put(path, { default_interval: 90, is_collected: false });
-    expect(updated.status).toBe(200);
-    expect(await updated.json()).toMatchObject({ success: true });
-    const afterUpdate = await fetch(`${base}/api/metrics/registry/${path}`, { headers });
-    expect(afterUpdate.status).toBe(200);
-    expect(await afterUpdate.json()).toMatchObject({ ...metric, default_interval: 90, is_collected: false });
-
-    const deleted = await fetch(`${base}/api/metrics/registry/${path}`, { method: 'DELETE', headers });
-    expect(deleted.status).toBe(200);
-    expect(await deleted.json()).toMatchObject({ success: true });
-    const afterDelete = await fetch(`${base}/api/metrics/registry/${path}`, { headers });
-    expect(afterDelete.status).toBe(404);
-    await afterDelete.arrayBuffer();
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ id: 'network_rx_errors', target_type: 'server' });
   });
 
   it('enforces real JWT authentication and live database permission revocation', async () => {

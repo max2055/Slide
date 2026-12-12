@@ -412,7 +412,6 @@ export class SqlConsolePage extends LitElement {
   @state() private requestedInstanceInvalid = false;
   @state() private requestedInstanceError = '';
   @property({ attribute: false }) canQuery = true;
-  @property({ attribute: false }) slideMonitoring = true;
   @property({ attribute: false }) canViewAudit = false;
   @property({ attribute: false }) canSubmitAudit = false;
   @state() private returnTo = '';
@@ -510,9 +509,7 @@ export class SqlConsolePage extends LitElement {
   }
 
   private get _canQuery(): boolean {
-    return this.slideMonitoring && this.canQuery && !this.showAudit && !this.instanceListLoading
-      && this.instances.some(instance => instance.id === this.selectedId)
-      && Boolean(this.activeTab?.editorView);
+    return false;
   }
 
   private _headers() {
@@ -985,42 +982,8 @@ export class SqlConsolePage extends LitElement {
     this.databasesError = '';
     this.objectsLoading = Boolean(read);
     if (changed && !this.showAudit) this._saveTabs();
-    if (this.showAudit || !this.slideMonitoring) { this.objectsLoading = false; return; }
-    if (!read) return;
-    const { signal } = read;
-    void this._loadDatabases(id, signal);
-    try {
-      const res = await authFetch(`/api/database/instances/${id}/schema-objects`, { headers: this._headers(), signal });
-      if (res.ok) {
-        const schemas = await res.json() as SchemaObject[];
-        if (!signal.aborted) {
-          this.schemas = schemas;
-          this.expandedSchemas = new Set(schemas.map(s => s.schema));
-        }
-      } else if (!signal.aborted) {
-        this.objectsError = res.status === 401 || res.status === 403 ? '无权读取对象目录' : `对象目录读取失败（HTTP ${res.status}）`;
-      }
-    } catch {
-      if (!signal.aborted) this.objectsError = '对象目录读取失败，请重试';
-    }
-    if (!signal.aborted) this.objectsLoading = false;
-  }
-
-  private async _loadDatabases(id: number, signal: AbortSignal) {
-    try {
-      const res = await authFetch(`/api/database/instances/${id}/databases`, { headers: this._headers(), signal });
-      if (res.ok) {
-        const databases = await res.json();
-        if (!signal.aborted) {
-          this.databases = databases;
-          this.databasesError = '';
-        }
-      } else if (!signal.aborted) {
-        this.databasesError = res.status === 401 || res.status === 403 ? '无权读取数据库列表' : `数据库列表读取失败（HTTP ${res.status}）`;
-      }
-    } catch {
-      if (!signal.aborted) this.databasesError = '数据库列表读取失败，请重试';
-    }
+    this.objectsLoading = false;
+    return;
   }
 
   private _toggleSchema(schema: string) {
@@ -1633,10 +1596,13 @@ export class SqlConsolePage extends LitElement {
   override render() {
     const instance = this.instances.find(i => i.id === this.selectedId);
     if (this.showAudit) return this._renderAudit(instance);
-    if (!this.slideMonitoring) return html`<div class="toolbar">
+    return html`<div class="toolbar">
       ${this.canViewAudit || this.canSubmitAudit ? html`<a class="btn" href=${this._sectionHref(true)}>SQL 审核</a>` : nothing}
       <app-notice severity="info">数据库直连仅在 AI 调查中提供。会话和慢查询可在数据库详情中查看。</app-notice>
     </div>`;
+  }
+
+  private _renderLegacyQuerySurface(instance?: InstanceOption) {
     const r = this.activeTab?.result;
     return html`
       <div class="tab-bar">

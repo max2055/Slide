@@ -7,6 +7,7 @@ export const hertzBeatEventsPath = '/api/monitoring/hertzbeat/events';
 export type EventKind = 'alert' | 'group';
 export type AlertListStatus = 'open' | 'resolved';
 export type EventListStatus = AlertListStatus | 'other';
+export type EventSourceMode = 'hertzbeat' | 'archive';
 
 type ResourceType = 'instance' | 'server' | 'network_device';
 export interface EventWindow {
@@ -75,7 +76,7 @@ const statusFilters = {
 };
 export const initialEventCursor = { hertzbeat: 0, slide: 0 };
 type EventCursor = typeof initialEventCursor;
-type FeedOptions = { kind: EventKind; status?: EventListStatus; window?: EventWindow };
+type FeedOptions = { kind: EventKind; status?: EventListStatus; window?: EventWindow; source?: EventSourceMode };
 class EventFeedReadError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
@@ -118,7 +119,7 @@ function hertzBeatFeedRow(item: HertzBeatEvent, status?: EventListStatus): Event
   };
 }
 
-function slideFeedRow(item: SlideEvent, kind: EventKind, status?: EventListStatus): EventFeedRow {
+function slideFeedRow(item: SlideEvent, kind: EventKind, status?: EventListStatus, archive = false): EventFeedRow {
   const id = readEventId(item.id);
   const startedAt = Date.parse(item.created_at);
   const state = item.status === null ? '' : item.status;
@@ -129,8 +130,15 @@ function slideFeedRow(item: SlideEvent, kind: EventKind, status?: EventListStatu
     || (item.server_id ? `服务器 #${item.server_id}` : item.network_device_id ? `网络设备 #${item.network_device_id}`
       : item.instance_id ? `数据库 #${item.instance_id}` : '—');
   const level = item.level || item.severity;
-  const list = status === 'resolved' || status === 'other' ? `/events?view=aggregate&eventList=${status}` : undefined;
-  const alertDetail = new URLSearchParams({ view: status === 'resolved' || state === 'resolved' ? 'history' : 'active', alertId: String(id) });
+  const listQuery = new URLSearchParams({ view: 'aggregate' });
+  if (archive) listQuery.set('eventSource', 'archive');
+  if (status === 'resolved' || status === 'other') listQuery.set('eventList', status);
+  const list = listQuery.toString() !== 'view=aggregate' ? `/events?${listQuery}` : undefined;
+  const alertDetail = new URLSearchParams({
+    view: archive ? 'history' : status === 'resolved' || state === 'resolved' ? 'history' : 'active',
+    alertId: String(id),
+  });
+  if (archive) alertDetail.set('eventSource', 'archive');
   const labels = kind === 'group' ? eventStatusLabels : alertStatusLabels;
   return {
     key: `slide:${kind}:${id}`, source: 'slide', id, title: eventDisplayTitle({ ...item, status: state }), startedAt,
@@ -170,48 +178,58 @@ function validTotal(total: unknown): total is number {
   return typeof total === 'number' && Number.isSafeInteger(total) && total >= 0;
 }
 
-async function readSlidePage({ kind, status, window }: FeedOptions, limit: number, offset: number, signal: AbortSignal) {
+async function readSlidePage({ kind, status, window, source }: FeedOptions, limit: number, offset: number, signal: AbortSignal) {
+  const archive = source === 'archive';
   const path = kind === 'group' || window ? '/api/alerts/events' : '/api/alerts';
   const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
-  if (status) query.set('status', statusFilters[kind][status]);
+  if (status && !(archive && kind === 'alert')) {
+    const filter = statusFilters[kind][status];
+    if (filter) query.set('status', filter);
+  }
   if (window) setWindow(query, window);
   const response = await authFetch(path + '?' + query, { signal, cache: 'no-store' });
-  if (!response.ok) throw new EventFeedReadError(response.status, `Slide 历史事件读取失败（${response.status}）。`);
+  if (!response.ok) throw new EventFeedReadError(response.status, `Slide 历史归档读取失败（${response.status}）。`);
   const page = await response.json() as { items: SlideEvent[]; total: number };
   if (!Array.isArray(page?.items) || !validTotal(page.total)) throw Error('Slide 历史事件响应无效。');
-  return { items: page.items.map(item => slideFeedRow(item, window ? 'group' : kind, status)), total: page.total };
+  return { items: page.items.map(item => slideFeedRow(item, window ? 'group' : kind, status, archive)), total: page.total };
 }
 
-export async function readEventFeed(options: FeedOptions & { monitoringCutover: boolean }, limit: number, cursor: EventCursor, signal: AbortSignal) {
-  const { monitoringCutover } = options;
-  const sourceOptions = monitoringCutover && options.status === 'other' ? { ...options, status: 'open' as const } : options;
-  const [source, legacy] = await Promise.allSettled([
-    sourceOptions.status !== 'other' && cursor.hertzbeat <= 100_000
+export async function readEventFeed(options: FeedOptions, limit: number, cursor: EventCursor, signal: AbortSignal) {
+  if (options.source === 'archive') {
+    const [source] = await Promise.allSettled([
+      cursor.slide <= 100_000 ? readSlidePage(options, limit, cursor.slide, signal) : undefined,
+    ]);
+    const accessDenied = (source.status === 'rejected'
+      && source.reason instanceof EventFeedReadError && [401, 403].includes(source.reason.status))
+      || Boolean(options.window && source.status === 'rejected'
+        && source.reason instanceof EventFeedReadError && source.reason.status === 404);
+    if (accessDenied) return { rows: [], more: null, errors: ['无权读取历史归档或访问权限已变更。'], hertzbeat: undefined, total: undefined, accessDenied };
+    if (source.status === 'rejected') {
+      const message = source.reason instanceof Error && source.reason.message ? source.reason.message : '历史归档读取失败。';
+      return { rows: [], more: null, errors: [message], hertzbeat: undefined, total: undefined, accessDenied: false };
+    }
+    const page = source.value;
+    const rows = page?.items ?? [];
+    const nextOffset = page && cursor.slide + rows.length < page.total ? cursor.slide + rows.length : null;
+    const more = nextOffset !== null && rows.length > 0 ? { hertzbeat: 0, slide: nextOffset } : null;
+    return { rows, more, errors: [], hertzbeat: undefined, total: page?.total, accessDenied: false };
+  }
+  const sourceOptions = options.status === 'other' ? { ...options, status: 'open' as const } : options;
+  const [source] = await Promise.allSettled([
+    cursor.hertzbeat <= 100_000
       ? readHertzBeatEventPage(sourceOptions, limit, cursor.hertzbeat, signal) : undefined,
-    monitoringCutover ? undefined : readSlidePage(options, limit, cursor.slide, signal),
   ]);
   const hertzbeat = source.status === 'fulfilled' ? source.value : undefined;
-  const slide = legacy.status === 'fulfilled' ? legacy.value : undefined;
-  const accessDenied = [source, legacy].some(result => result.status === 'rejected'
-    && result.reason instanceof EventFeedReadError && [401, 403].includes(result.reason.status))
+  const accessDenied = (source.status === 'rejected'
+    && source.reason instanceof EventFeedReadError && [401, 403].includes(source.reason.status))
     || Boolean(options.window && source.status === 'rejected'
       && source.reason instanceof EventFeedReadError && source.reason.status === 404);
   if (accessDenied) return { rows: [], more: null, errors: ['无权读取事件或访问权限已变更。'], accessDenied };
-  const rows = [
-    ...(hertzbeat?.items.map(item => hertzBeatFeedRow(item, sourceOptions.status)) ?? []),
-    ...(slide?.items ?? []),
-  ].sort((a, b) => b.startedAt - a.startedAt).slice(0, limit);
-  const sourceCount = rows.filter(row => row.source === 'hertzbeat').length;
-  const next = { hertzbeat: cursor.hertzbeat + sourceCount, slide: cursor.slide + rows.length - sourceCount };
-  const errors = [source, legacy].flatMap(result => result.status === 'rejected'
-    ? [result.reason instanceof Error && result.reason.message ? result.reason.message : '事件读取失败。'] : []);
-  const moreHertzBeat = hertzbeat &&
-    (hertzbeat.items.length > sourceCount || hertzbeat.nextOffset !== null && next.hertzbeat <= 100_000);
-  const moreSlide = slide && slide.total > next.slide && slide.items.length > 0;
-  const more = monitoringCutover
-    ? hertzbeat?.nextOffset != null ? { hertzbeat: hertzbeat.nextOffset, slide: 0 } : null
-    : !errors.length && (moreHertzBeat || moreSlide) ? next : null;
-  const total = monitoringCutover ? hertzbeat?.total
-    : hertzbeat?.total !== undefined && slide ? hertzbeat.total + slide.total : undefined;
+  const rows = (hertzbeat?.items.map(item => hertzBeatFeedRow(item, sourceOptions.status)) ?? [])
+    .sort((a, b) => b.startedAt - a.startedAt).slice(0, limit);
+  const errors = source.status === 'rejected'
+    ? [source.reason instanceof Error && source.reason.message ? source.reason.message : '事件读取失败。'] : [];
+  const more = hertzbeat?.nextOffset != null ? { hertzbeat: hertzbeat.nextOffset, slide: 0 } : null;
+  const total = hertzbeat?.total;
   return { rows, more, errors, hertzbeat, total, accessDenied };
 }

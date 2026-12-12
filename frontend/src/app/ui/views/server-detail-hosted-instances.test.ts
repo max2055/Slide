@@ -115,17 +115,14 @@ describe('server hosted database instances', () => {
   });
 
   it.each([
-    { lastCheck: null, alerts: 0, badge: '暂无样本' },
-    { lastCheck: '2026-08-10T00:00:00.000Z', alerts: 0, badge: '暂无样本' },
-    { lastCheck: null, alerts: 1, badge: '警告 (1)' },
-  ])('uses the check record and independent alerts to distinguish $badge from the offline default', async ({ lastCheck, alerts, badge }) => {
-    const item = { resource: { type: 'server', id: 9 }, status: 'offline', quality: 'unknown', freshness: 'missing',
-      observedAt: null, unresolvedAlerts: alerts, gaps: ['OBSERVATIONS_EMPTY'] };
+    { summary: { id: 9, source: 'none' }, badge: '未监控' },
+    { summary: { id: 9, source: 'hertzbeat', task: 'up', sample: 'empty', sampleAt: null, alert: 'clear' }, badge: '待检查' },
+    { summary: { id: 9, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: Date.now(), alert: 'firing' }, badge: '有告警' },
+  ])('uses HertzBeat monitoring summary to display $badge independently of server offline field', async ({ summary, badge }) => {
     authFetch.mockImplementation(async (url: string) => {
-      if (url === '/api/servers/9') return response({ ...server(9), status: 'offline', last_check_at: lastCheck });
+      if (url === '/api/servers/9') return response({ ...server(9), status: 'offline', last_check_at: null });
       if (url === '/api/servers/9/instances') return response({ instances: [] });
-      if (url.endsWith('/monitoring-summary')) return response({ items: [{ id: 9, source: 'slide' }] });
-      if (url === '/api/resources/server/9/overview') return response({ item });
+      if (url.endsWith('/monitoring-summary')) return response({ items: [summary] });
       throw new Error(`unexpected request: ${url}`);
     });
     const element = document.createElement('server-detail') as HTMLElement & { serverId: number; updateComplete: Promise<unknown> };
@@ -143,7 +140,7 @@ describe('server hosted database instances', () => {
     authFetch.mockImplementation(async (url: string) => {
       if (url === '/api/servers/9') return response(server(9));
       if (url === '/api/servers/9/instances') return response({ instances: [] });
-      if (url.endsWith('/overview')) return response({ item: null });
+      if (url.endsWith('/monitoring-summary')) return response({ items: [{ id: 9, source: 'none' }] });
       throw new Error(`unexpected request: ${url}`);
     });
     const element = document.createElement('server-detail') as any;
@@ -151,7 +148,7 @@ describe('server hosted database instances', () => {
     document.body.append(element);
     await settle(element);
     const tabs = [...(element.shadowRoot as ShadowRoot).querySelectorAll<HTMLButtonElement>('[role="tab"]')].map(t => t.textContent?.trim());
-    expect(tabs).toEqual(['指标与趋势', '诊断', '关联资源']);
+    expect(tabs).toEqual(['监控数据', '诊断', '关联资源']);
     expect(element.activeTab).toBe('diagnostics');
     expect(element.diagnosticSection).toBe('logs');
     history.replaceState({}, '', '/');

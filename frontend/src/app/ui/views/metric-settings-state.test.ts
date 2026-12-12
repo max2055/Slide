@@ -6,12 +6,12 @@ import './metric-settings.js';
 
 afterEach(() => { document.body.replaceChildren(); authFetch.mockReset(); });
 
-it('loads the template list without requesting catalogs, policies, audits or governance', async () => {
-  authFetch.mockResolvedValue(Response.json({ templates: [], can_manage: true }));
-  const page = document.createElement('metric-settings');
+it('renders monitoring-managed notice without requesting legacy Slide template endpoints', async () => {
+  const page = document.createElement('metric-settings') as HTMLElement & { updateComplete: Promise<unknown> };
   document.body.append(page);
-  await vi.waitFor(() => expect(authFetch).toHaveBeenCalledTimes(1));
-  expect(authFetch.mock.calls[0][0]).toBe('/api/metrics/templates/library');
-  expect(page.shadowRoot?.querySelectorAll('template-library')).toHaveLength(1);
+  await page.updateComplete;
+  expect(authFetch).not.toHaveBeenCalled();
+  expect(page.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('监控配置由监控系统管理');
+  expect(page.shadowRoot?.querySelector('template-library')).toBeNull();
   expect(page.shadowRoot?.querySelector('template-governance')).toBeNull();
 });

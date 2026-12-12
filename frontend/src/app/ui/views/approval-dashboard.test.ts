@@ -153,30 +153,43 @@ describe('approval dashboard visibility', () => {
     expect(subject.shadowRoot?.textContent).toContain('#agent-2 · 已通过');
   });
 
-  it('lists targets, approve-only vs auto-execute counts, and action-specific button in SQL confirmation dialog', async () => {
+  it('removes retired auto-execute checkbox and submits approve-only execute_ids=[] by default', async () => {
     const pending = [
       { id: 10, kind: 'sql', instance_id: 7, sql_text: 'UPDATE orders SET status = 1 WHERE id = 1', risk_level: 'medium', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
       { id: 11, kind: 'sql', instance_id: 8, sql_text: 'DELETE FROM archive WHERE id = 2', risk_level: 'high', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
     ];
-    authFetch.mockResolvedValueOnce(response({ items: pending }));
+    authFetch
+      .mockResolvedValueOnce(response({ items: pending }))
+      .mockResolvedValueOnce(response([{ id: 10, success: true }, { id: 11, success: true }]))
+      .mockResolvedValueOnce(response({ items: [] }));
 
     const subject = document.createElement('approval-dashboard') as any;
     document.body.append(subject);
     await new Promise((resolve) => setTimeout(resolve, 0));
     await subject.updateComplete;
 
-    // Uncheck auto-execute on #11, keep #10 checked.
-    subject.executeAfterApprove = { 10: true, 11: false };
+    expect(subject.shadowRoot?.querySelector('input[id^="exec-"]')).toBeNull();
+    expect(subject.shadowRoot?.textContent).not.toContain('审批后自动执行');
+    expect(subject.shadowRoot?.textContent).toContain('SQL 直连自动执行已下线');
+
     subject._openBatchDialog([10, 11], 'approve');
     await subject.updateComplete;
 
     const dialog = subject.shadowRoot?.querySelector('app-dialog');
-    expect(dialog?.textContent).toContain('仅审批 1 项，审批并自动执行 1 项');
+    expect(dialog?.textContent).toContain('共 2 项 SQL 申请（仅审批，SQL 直连自动执行已下线）');
     expect(dialog?.textContent).toContain('#10');
     expect(dialog?.textContent).toContain('#11');
-    expect(dialog?.textContent).toContain('审批并自动执行');
     expect(dialog?.textContent).toContain('仅审批不执行');
-    expect(dialog?.textContent).toContain('确认通过（含 1 项自动执行）');
+    expect(dialog?.textContent).not.toContain('审批并自动执行');
+    expect(dialog?.textContent).toContain('确认通过（仅审批）');
+
+    await subject._confirmBatch();
+    const submission = authFetch.mock.calls.find(([url]) => url === '/api/approval/batch-review');
+    expect(JSON.parse(submission![1].body)).toMatchObject({
+      ids: [10, 11],
+      action: 'approve',
+      execute_ids: [],
+    });
   });
 
   it('shows both SQL batch outcomes and refreshes while keeping the receipt available', async () => {

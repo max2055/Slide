@@ -18,6 +18,7 @@ export class TemplateEventEvidence extends LitElement {
   @property({ type: Number }) alertId = 0;
   @property({ type: Boolean }) compact = false;
   @property({ type: Boolean }) allowClose = false;
+  @property({ type: Boolean }) archived = false;
   @state() private data: any = null;
   @state() private error = "";
   @state() private busy = false;
@@ -77,6 +78,7 @@ export class TemplateEventEvidence extends LitElement {
       && (!this.alertId || rule.version === episode.version && rule.scope === episode.scope && rule.body_hash === episode.body_hash));
   }
   private async load(ack = false) {
+    if (ack && this.archived) return;
     const id = this.eventId,
       alertId = this.alertId,
       g = ++this.generation;
@@ -136,7 +138,7 @@ export class TemplateEventEvidence extends LitElement {
     const recovered = e.state === 'closed' && !manuallyClosed && Number.isFinite(Date.parse(e.closed_at));
     const mode = (r.recovery_mode ?? 'recovery_expression') as TriggerRecoveryMode;
     const recoveryLabel = manuallyClosed ? '已手动关闭' : recovered ? '本次阈值已恢复' : mode === 'none' ? '事件保持打开' : '尚无恢复记录';
-    const closeButton = this.allowClose && d.can_manual_close === true ? html`
+    const closeButton = !this.archived && this.allowClose && d.can_manual_close === true ? html`
       <template-event-close .eventId=${this.eventId} .disabled=${this.busy}
         @template-event-closed=${async (event: CustomEvent) => {
           this.data = event.detail;
@@ -205,14 +207,14 @@ export class TemplateEventEvidence extends LitElement {
       </details>
       ${this.compact ? nothing : html`<a href=${resourceUrl}>查看当前资源配置（r${d.current?.revision ?? '未知'}）</a>`}
       <p>
-        <button
+        ${this.archived ? nothing : html`<button
           class="btn"
           ?disabled=${this.busy || Boolean(d.processing?.acknowledged_at) || !hasListPermission('alert:manage')}
           title=${hasListPermission('alert:manage') ? '确认处理此告警' : '需要告警管理权限'}
           @click=${() => this.load(true)}
         >
           确认处理
-        </button>
+        </button>`}
         ${this.compact ? nothing : closeButton}
         <button class="btn btn-refresh" ?disabled=${this.busy} @click=${() => this.load()}>
           刷新

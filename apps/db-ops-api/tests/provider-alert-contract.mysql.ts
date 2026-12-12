@@ -155,11 +155,18 @@ try {
     assert.equal((await request(`/api/llm/configs/${id}`, 'PUT', {displayName})).body.success, false);
     assert.equal((await request('/api/llm/configs', 'POST', {name:'max487_bad',displayName})).body.success, false);
   }
-  for (const patch of [{ threshold_type: null },{ threshold_type: 'bad' },{ silence_minutes: null },{ silence_minutes: -1 },{ silence_minutes: 1.5 }]) {
-    assert.equal((await request(`/api/alert-rules/${ruleId}`, 'PUT', patch)).status, 400);
+  const [ruleBefore] = await pool.query<any[]>('SELECT threshold_type, silence_minutes FROM alert_rules WHERE id=?', [ruleId]);
+  const rulesList = await request('/api/alert-rules', 'GET');
+  assert.equal(rulesList.status, 200);
+  assert(Array.isArray(rulesList.body) && rulesList.body.some((r: any) => r.id === ruleId), 'historical rule readable via GET /api/alert-rules');
+  for (const patch of [{ threshold_type: null },{ threshold_type: 'bad' },{ silence_minutes: null },{ silence_minutes: -1 },{ silence_minutes: 1.5 },{ threshold_type: 'static', silence_minutes: 0 }]) {
+    const res = await request(`/api/alert-rules/${ruleId}`, 'PUT', patch);
+    assert.equal(res.status, 409);
+    assert.equal(res.body.error, 'SLIDE_MONITORING_CUTOVER');
   }
-  assert.equal((await request(`/api/alert-rules/${ruleId}`, 'PUT', {threshold_type:'static',silence_minutes:0})).status, 200);
-  console.log('PASS actual server.ts login/JWT -> POST/PUT/GET -> MySQL; 51/100 names preserved, invalid names rejected; alert null/invalid rejected and zero accepted; no model calls');
+  const [ruleAfter] = await pool.query<any[]>('SELECT threshold_type, silence_minutes FROM alert_rules WHERE id=?', [ruleId]);
+  assert.deepEqual(ruleAfter, ruleBefore);
+  console.log('PASS actual server.ts login/JWT -> POST/PUT/GET -> MySQL; 51/100 names preserved, invalid names rejected; retired alert rule PUT rejected with 409 and DB unchanged; no model calls');
 } finally {
   if (child && exited) {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');

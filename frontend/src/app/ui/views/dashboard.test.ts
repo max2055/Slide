@@ -15,9 +15,9 @@ afterEach(() => { document.body.replaceChildren(); history.replaceState({}, '', 
 
 describe('operations overview semantics', () => {
   it('combines monitoring details into four filters and keeps the reasons available', () => {
-    expect(monitoringOptions(false).map(([, label]) => label)).toEqual(['全部监控状态', '采集正常', '有告警', '待检查', '未监控']);
-    expect(monitoringFilter('stale', false)).toBe('unknown');
-    expect(monitoringFilter('paused', false)).toBe('unbound');
+    expect(monitoringOptions().map(([, label]) => label)).toEqual(['全部监控状态', '采集正常', '有告警', '待检查', '未监控']);
+    expect(monitoringFilter('stale')).toBe('unknown');
+    expect(monitoringFilter('paused')).toBe('unbound');
     const summary = { id: 1, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: now, alert: 'unknown' } as const;
     expect(monitoringPresentation(summary)).toMatchObject({ label: '采集正常', reason: expect.stringContaining('告警状态未知') });
     expect(monitoringPresentation({ ...summary, task: 'down' })).toMatchObject({ label: '待检查', reason: expect.stringContaining('任务异常') });
@@ -109,7 +109,7 @@ describe('dashboard behavior', () => {
       monitored('instance', 3, { ...base, task: 'down', sample: 'stale', alertCount: 0 }),
     ];
     authFetch.mockResolvedValue({ ok: true, json: async () => ({
-      collectedAt: new Date(now).toISOString(), monitoringCutover: true, items: snapshot,
+      collectedAt: new Date(now).toISOString(), items: snapshot,
     }) });
     const dashboard = document.createElement('dashboard-page');
     document.body.append(dashboard);
@@ -153,73 +153,22 @@ describe('dashboard behavior', () => {
     expect(url.searchParams.get('q')).toBe('host');
   });
 
-  it('ranks one known database engine at a time and shows one empty result for stale observations', async () => {
-    history.replaceState({}, '', '/dashboard?scope=instance');
-    const database = (id: number, dbType: string, observations: OverviewItem['observations']) => item({
-      resource: { type: 'instance', id }, label: `${dbType}-${id}`, attributes: { dbType }, observations,
-    });
-    const snapshot = [
-      database(1, 'mysql', [metric(25)]),
-      database(2, 'mysql', [metric(70)]),
-      database(3, 'mysql', [metric(55)]),
-      database(4, 'mysql', [metric(15)]),
-      database(5, 'mysql', [metric(24)]),
-      database(6, 'mysql', [metric(65)]),
-      database(7, 'mysql', [metric(95, { observedAt: new Date(now - 1_000).toISOString() }), metric(null)]),
-      database(8, 'mysql', [metric(99, { reason: 'unsupported_metric' })]),
-      database(9, 'postgresql', [metric(0)]),
-      database(10, 'oracle', [metric(99, { validUntil: new Date(now - 1_000).toISOString() })]),
-      database(11, 'unknown', [metric(100)]),
-    ];
-    authFetch.mockImplementation(async (url: string) => ({
-      ok: true,
-      json: async () => url === '/api/resources/overview'
-        ? { collectedAt: new Date(now).toISOString(), items: snapshot }
-        : { trend: [] },
-    }));
-    const dashboard = document.createElement('dashboard-page');
-    document.body.append(dashboard);
-    const rank = () => dashboard.shadowRoot!.querySelector('.metric-ranking')!;
-    const rankRows = () => [...rank().querySelectorAll<HTMLTableRowElement>('tbody tr')];
-    await vi.waitFor(() => expect(rankRows().map(row => [
-      row.cells[0].textContent?.trim(), row.querySelector('a')?.textContent, row.querySelector('strong')?.textContent,
-    ])).toEqual([['1', 'mysql-2', '70%'], ['2', 'mysql-6', '65%'], ['3', 'mysql-3', '55%'], ['4', 'mysql-1', '25%'], ['5', 'mysql-5', '24%']]));
-    expect(rankRows()[0].querySelector('time')?.dateTime).toBe(new Date(now).toISOString());
-    const detailUrl = new URL(rankRows()[0].querySelector('a')!.href);
-    expect(detailUrl.pathname).toBe('/instance-detail');
-    expect(detailUrl.searchParams.get('id')).toBe('2');
-    expect(detailUrl.searchParams.get('returnTo')).toBe('/dashboard?scope=instance');
-    const selector = rank().querySelector<HTMLSelectElement>('select')!;
-    expect([...selector.options].map(option => option.value)).toEqual(['mysql', 'postgresql', 'oracle']);
-    const chooseEngine = (value: string) => {
-      selector.value = value;
-      selector.dispatchEvent(new Event('change', { bubbles: true }));
-    };
-    chooseEngine('postgresql');
-    await vi.waitFor(() => expect(rankRows().map(row => row.querySelector('strong')?.textContent)).toEqual(['0%']));
-    expect(location.search).toBe('?scope=instance');
-    chooseEngine('oracle');
-    await vi.waitFor(() => expect(rank().querySelectorAll('.rank-empty')).toHaveLength(1));
-    expect(rank().querySelector('.rank-empty')?.textContent).toBe(t('operationsOverview.noEngineMetric'));
-    expect(rankRows()).toHaveLength(0);
-  });
-
-  it('expires an open MySQL overview without a network refresh and stops aging after detach', async () => {
+  it('does not render legacy Slide metric ranking and stops aging timers after detach', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(now);
     try {
-      const mysql = item({ resource: { type: 'instance', id: 7 }, label: 'MySQL example', status: 'healthy',
-        attributes: { dbType: 'mysql' }, observedAt: new Date(now - 290_000).toISOString() });
+      const mysql = item({
+        resource: { type: 'instance', id: 7 }, label: 'MySQL example', status: 'healthy',
+        attributes: { dbType: 'mysql' },
+        monitoring: { task: 'up', sample: 'fresh', sampleAt: now, alertCount: 0, alertSeverity: null, alertId: null },
+      });
       authFetch.mockResolvedValue({ ok: true, json: async () => ({ collectedAt: new Date(now).toISOString(), items: [mysql] }) });
       const dashboard = document.createElement('dashboard-page') as any;
       document.body.append(dashboard);
       await vi.advanceTimersByTimeAsync(0);
       await dashboard.updateComplete;
-      const badge = () => dashboard.shadowRoot.querySelector('app-badge[title]')?.getAttribute('variant');
-      expect(badge()).toBe('ok');
-      await vi.advanceTimersByTimeAsync(30_000);
-      await dashboard.updateComplete;
-      expect(badge()).toBe('muted');
+      expect(dashboard.shadowRoot.querySelector('.metric-ranking')).toBeNull();
+      expect(dashboard.shadowRoot.querySelector('#resource-details app-badge')?.getAttribute('variant')).toBe('ok');
       expect(authFetch).toHaveBeenCalledTimes(1);
       dashboard.remove();
       expect(vi.getTimerCount()).toBe(0);
@@ -271,10 +220,12 @@ describe('dashboard behavior', () => {
     expect(dashboard._formatBytes(2.71)).toBe('2.71 GB');
   });
   it('KPI filters do not alter baseline counts or trigger analysis requests', async () => {
-    authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [item(), item({ resource: { type: 'server', id: 2 }, unresolvedAlerts: 1, alertSeverity: 'critical', alertIds: ['1'] })] }) });
+    const okMon = { task: 'up', sample: 'fresh', sampleAt: now, alertCount: 0, alertSeverity: null, alertId: null } as const;
+    const alertMon = { task: 'up', sample: 'fresh', sampleAt: now, alertCount: 1, alertSeverity: 'critical', alertId: 1 } as const;
+    authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [item({ monitoring: okMon }), item({ resource: { type: 'server', id: 2 }, monitoring: alertMon })] }) });
     const dashboard = document.createElement('dashboard-page') as any;
     document.body.append(dashboard); await new Promise(done => setTimeout(done, 0)); await dashboard.updateComplete;
-    dashboard.selectDetail('critical'); await dashboard.updateComplete;
+    dashboard.selectDetail('warning'); await dashboard.updateComplete;
     expect(dashboard._visibleResourceItems()).toHaveLength(2);
     expect(dashboard.shadowRoot.querySelector('app-data-table').rows).toHaveLength(1);
     expect(authFetch.mock.calls.every(([, options]) => !options?.method)).toBe(true);
@@ -284,24 +235,23 @@ describe('dashboard behavior', () => {
 });
 
 describe('partial inventory refresh', () => {
-  it('retains only the failed type from the previous successful snapshot', async () => {
+  it('surfaces unavailable resource types without mixing stale retained rows into HertzBeat inventory', async () => {
     const dashboard = document.createElement('dashboard-page') as any;
     dashboard.resourceOverview = { items: [item({ label: 'old server' })] };
     authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [], unavailableTypes: ['server'], dataQuality: 'partial' }) });
     await dashboard.loadDashboardData();
-    expect(dashboard.resourceOverview.items[0].label).toBe('old server');
+    expect(dashboard.resourceOverview.items).toEqual([]);
     expect(dashboard.error).not.toBe('');
   });
 });
 
 describe('failure and truncation regressions', () => {
-  it('does not confirm healthy when a previously firing alert lookup fails', async () => {
+  it('does not confirm healthy when monitoring alert counts are unavailable', async () => {
     const dashboard = document.createElement('dashboard-page') as any;
-    dashboard.resourceOverview = { items: [item({ unresolvedAlerts: 1, alertIds: ['critical'], alertsObservedAt: new Date().toISOString() })] };
     authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [item({ gaps: ['ALERTS_UNAVAILABLE'] })] }) });
     await dashboard.loadDashboardData();
     const resource = dashboard.resourceOverview.items[0];
-    expect(resource.unresolvedAlerts).toBe(1); expect(runState(resource)).toBe('unknown'); expect(isRisk(resource)).toBe(true);
+    expect(resource.monitoring?.alertCount).toBeNull();
     expect(summarize([resource]).alertsUnavailable).toBe(true);
   });
   it.each([
@@ -358,14 +308,19 @@ describe('compact overview selection', () => {
     dashboard.normalizeSelection(); expect(dashboard.selectedRisk).toBe('');
   });
   it('uses semantic KPI variants only for known nonzero risk and reflects detail selection', async () => {
-    authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [item({ freshness: 'stale', unresolvedAlerts: 1, alertSeverity: 'critical', alertIds: ['1'] })] }) });
+    authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [
+      item({ resource: { type: 'server', id: 1 }, monitoring: { task: 'up', sample: 'fresh', sampleAt: now, alertCount: 1, alertSeverity: 'critical', alertId: 1 } }),
+      item({ resource: { type: 'server', id: 2 }, monitoring: { task: 'down', sample: 'stale', sampleAt: now, alertCount: 0, alertSeverity: null, alertId: null } }),
+    ] }) });
     const dashboard = document.createElement('dashboard-page') as any;
     document.body.append(dashboard); await new Promise(done => setTimeout(done, 0)); await dashboard.updateComplete;
     const cards = dashboard.shadowRoot.querySelectorAll('stat-card');
     expect([...cards].map((card: any) => card.variant)).toEqual(['info', 'danger', 'warn', 'warn']);
     cards[2].click(); await dashboard.updateComplete;
     expect(cards[2].getAttribute('aria-pressed')).toBe('true');
-    dashboard.resourceOverview = { items: [item({ gaps: ['ALERTS_UNAVAILABLE'] })] }; await dashboard.updateComplete;
+    dashboard.resourceOverview = { items: [item({
+      monitoring: { task: 'unknown', sample: 'unknown', sampleAt: null, alertCount: null, alertSeverity: null, alertId: null },
+    })] }; await dashboard.updateComplete;
     expect(cards[2].variant).toBeUndefined(); expect(cards[2].value).toBe('—');
   });
 });
@@ -387,15 +342,19 @@ describe('capacity total scope', () => {
 
 describe('overview evidence hierarchy', () => {
   it('keeps expired risks actionable with observation provenance and full-width details', async () => {
-    authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [item({ status: 'offline', freshness: 'stale', unresolvedAlerts: 2, alertIds: ['1', '2'], impactScope: [{ type: 'instance', id: 9 }] })] }) });
+    const sampleAt = now;
+    authFetch.mockResolvedValue({ ok: true, json: async () => ({ items: [item({
+      status: 'offline', freshness: 'stale', impactScope: [{ type: 'instance', id: 9 }],
+      monitoring: { task: 'up', sample: 'stale', sampleAt, alertCount: 2, alertSeverity: 'critical', alertId: null },
+    })] }) });
     const dashboard = document.createElement('dashboard-page') as any;
     document.body.append(dashboard); await new Promise(done => setTimeout(done, 0)); await dashboard.updateComplete;
     const root = dashboard.shadowRoot;
     expect(root.querySelector('#resource-details').parentElement.id).toBe('overview-panel');
     const risk = root.querySelector('.risk-row');
     expect(risk.querySelectorAll('a')).toHaveLength(2);
-    expect(risk.querySelector('.risk-next').href).toContain('/events?view=aggregate&resource=server%3A1');
-    expect(risk.querySelector('time').title).toBe(item().observedAt);
+    expect(risk.querySelector('.risk-next').href).toContain('/events?view=active');
+    expect(risk.querySelector('time').title).toBe(new Date(sampleAt).toISOString());
     expect(risk.querySelector('details')).toBeNull();
     risk.querySelector('.relation-select').click(); await dashboard.updateComplete;
     expect(root.querySelector('#risk-relations').textContent).toContain('#9');

@@ -1,5 +1,4 @@
 import { expect, test, type Page } from '@playwright/test';
-import { collectionStatus } from '../src/app/ui/components/metric-test-fixtures.js';
 import { desktopViewport, includeLayoutMatrix } from './fixtures/browser-scope.ts';
 
 // Production Lit pages and table in a real browser; inventory, permissions and
@@ -41,15 +40,16 @@ async function mount(page: Page, list: typeof lists[number], menu?: string) {
     if (p === '/api/auth/permissions') return route.fulfill({ json: permissions });
     if (p === '/api/user/preferences') return route.fulfill({ json: { preferences: { locale: 'zh-CN' } } });
     if (p === list[2]) return route.fulfill({ json: entries });
-    if (p.endsWith('/monitoring-summary')) return route.fulfill({ json: {
-      items: route.request().postDataJSON().ids.map((id: number) => ({ id, source: 'slide' })),
-    } });
-    if (p === '/api/resources/overview') return route.fulfill({ json: { items: entries.map(e => ({ resource: { type: list[3], id: e.id }, status: e.health_status, gaps: [], unresolvedAlerts: 0, quality: 'good', freshness: 'fresh', observedAt: new Date().toISOString() })) } });
-    if (p === '/api/metrics/query') {
+    if (p.endsWith('/monitoring-summary')) {
       if (forbidden) return route.fulfill({ status: 403, json: {} });
-      return route.fulfill({ json: { profile: { columns: [] }, window: {}, metrics: [] } });
+      return route.fulfill({ json: {
+        items: route.request().postDataJSON().ids.map((id: number) => ({
+          id, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: Date.now() - 1000,
+          alert: (id - 1001) % 2 ? 'firing' : 'clear',
+        })),
+      } });
     }
-    if (p.endsWith('/status')) return route.fulfill({ json: collectionStatus() });
+    if (p === '/api/resources/overview') return route.fulfill({ json: { items: entries.map(e => ({ resource: { type: list[3], id: e.id }, status: e.health_status, gaps: [], unresolvedAlerts: 0, quality: 'good', freshness: 'fresh', observedAt: new Date().toISOString() })) } });
     if (p.endsWith('/hosts')) return route.fulfill({ json: { hosts: [] } });
     if (p.endsWith('/access')) return route.fulfill({ json: { can_manage: false } });
     return route.fulfill({ json: [] });
@@ -220,13 +220,14 @@ for (const list of lists) {
       await f.host.getByRole('button', { name: '重置筛选', exact: true }).click();
       await check(25, 20);
       await f.input.fill('   '); await check(25, 20);
-      // Collection search depends on asynchronous metric responses from the same table.
-      await f.input.fill('采集状态未知'); await check(25, 20);
+      // Monitoring status search depends on asynchronous monitoring-summary responses from the same table.
+      await f.input.fill('采集正常'); await check(13);
+      await f.input.fill('待检查'); await check(0);
       f.denyMetrics();
       await f.host.getByRole('button', { name: '刷新', exact: true }).click();
       await expect(f.host.getByRole('button', { name: '刷新', exact: true })).toBeEnabled();
-      await check(0);
-      await f.input.fill('无查看权限'); await check(25, 20);
+      await check(25, 20);
+      await f.input.fill('采集正常'); await check(0);
       await f.input.fill('alpha'); await check(3);
       f.setEntries(inventory().slice(0, 1));
       await f.host.getByRole('button', { name: '刷新', exact: true }).click();

@@ -169,7 +169,7 @@ describe('MAX-177 result evidence', () => {
     await (subject as any)._confirmBatch(); await flush(subject);
     expect(subject.shadowRoot!.querySelector('app-dialog [role="status"]')?.textContent).toContain('#1 · 未完成 · 权限已撤回');
     const submission = authFetch.mock.calls.find(([url]) => url === '/api/approval/batch-review');
-    expect(JSON.parse(submission![1].body)).toMatchObject({ ids: [1], action: 'approve', execute_ids: [1] });
+    expect(JSON.parse(submission![1].body)).toMatchObject({ ids: [1], action: 'approve', execute_ids: [] });
   });
   it.each(['permissions', 'history', 'disconnected'])('ignores a late batch response after %s invalidates its view', async reason => {
     const subject = await history([]);

@@ -2,7 +2,6 @@ import { monitoringFilter, monitoringOptions } from '../components/resource-moni
 import { captureListReturn, restoredListState } from '../components/resource-detail-context.js';
 import { hasListPermission } from '../components/resource-list-access.js';
 import { readCurrentPermissions } from '../permissions.js';
-import "../components/resource-collection-section.js";
 import "../components/resource-editor-shell.js";
 import "../components/resource-metrics-table.js";
 import type { ResourceMetricsTable } from "../components/resource-metrics-table.js";
@@ -79,7 +78,6 @@ function canonicalOsKey(value: string | null | undefined): "kylin" | "rhel" | "c
 
 @customElement("servers-page")
 export class ServersPage extends LitElement {
-  @property({ attribute: false }) slideMonitoring = true;
   static styles = [sharedFieldStyles, sharedBtnStyles, sharedResourceToolbarStyles, css`
     :host {
       display: block;
@@ -250,8 +248,6 @@ export class ServersPage extends LitElement {
   @state() private _environmentFilter = restoredListState('server')?.state.environment ?? "all";
   @state() private _relationFilter = restoredListState('server')?.state.relation ?? "all";
 
-  @state() private editorTab = "basic";
-  @state() private connectionPending = false;
   @state() private metricRefreshVersion = 0;
   @state() private metricsLoading = false;
   @state() private canManageServerEditor = false;
@@ -334,8 +330,6 @@ export class ServersPage extends LitElement {
         history.replaceState(history.state, '', url);
         if (allowed && edit && !this._showDialog) {
           await this._openEditDialog(edit);
-          if (request !== this.inventoryRequest) return;
-          this.editorTab = 'collection';
         }
       }
       this.metricRefreshVersion++;
@@ -349,8 +343,6 @@ export class ServersPage extends LitElement {
   }
 
   private _openAddDialog() {
-    this.editorTab = "basic";
-    this.connectionPending = true;
     this._editingId = null;
     this._osTouched = false;
     this._editOriginalOs = null;
@@ -373,8 +365,6 @@ export class ServersPage extends LitElement {
 
   private async _openEditDialog(server: ServerRow) {
     const request = ++this.editorRequest;
-    this.editorTab = "basic";
-    this.connectionPending = false;
     this._editingId = server.id;
     // Fetch detail to get credential_username (stripped from list response)
     let credentialUsername = "";
@@ -427,7 +417,6 @@ export class ServersPage extends LitElement {
   }
   private _confirmEditorLeave(action: () => void) {
     if (this._hasBasicFormChanges()) {
-      this.editorTab = 'basic';
       if (typeof window.confirm === 'function' && !/jsdom/i.test(window.navigator?.userAgent ?? '')) {
         try {
           if (window.confirm('基本连接信息有未保存的更改，确定放弃并离开吗？') === false) return;
@@ -436,8 +425,7 @@ export class ServersPage extends LitElement {
         }
       }
     }
-    const section = this.renderRoot.querySelector<import('../components/resource-collection-section.js').ResourceCollectionSection>('resource-collection-section');
-    if (section) { this.editorTab = 'collection'; section.confirmDiscard(action); } else action();
+    action();
   }
   private async _finishCloseDialog() {
     const id = this._editingId;
@@ -469,11 +457,10 @@ export class ServersPage extends LitElement {
   };
 
   private _updateForm<K extends keyof ServerFormData>(field: K, value: ServerFormData[K]) {
-    this.connectionPending = true;
     this._form = { ...this._form, [field]: value };
   }
 
-  private async _handleSubmit(configureCollection = false) {
+  private async _handleSubmit() {
     if (this._isSubmitting) return;
 
     if (!this._form.host || !this._form.credential_username) {
@@ -518,26 +505,11 @@ export class ServersPage extends LitElement {
         throw new Error(err.error || "保存失败");
       }
 
-      const savedId = isEdit ? this._editingId : Number((await res.json()).id);
       if (isEdit && this._shouldSendEditedOsType()) this._editOriginalOs = null;
       this._editInitialForm = { ...this._form };
-      if (configureCollection) {
-        this._editingId = savedId;
-        this.connectionPending = false;
-        this.editorTab = 'collection';
-      } else {
-        const section = this.renderRoot.querySelector<import('../components/resource-collection-section.js').ResourceCollectionSection>('resource-collection-section');
-        if (section?.hasUnsavedChanges) {
-          this._editingId = savedId;
-          this.connectionPending = false;
-          this.editorTab = 'collection';
-          section.confirmDiscard(() => void this._finishCloseDialog());
-        } else {
-          await this._finishCloseDialog();
-        }
-      }
+      await this._finishCloseDialog();
       await this._loadServers();
-      showToast('连接信息已保存；采集配置需单独检查并发布', 'success');
+      showToast('连接信息已保存', 'success');
     } catch (err: any) {
       showToast(`保存失败: ${err.message}`, "error");
     } finally {
@@ -781,8 +753,8 @@ export class ServersPage extends LitElement {
             <select class="form-select filter-select" aria-label="Slide 连接状态（登记）筛选" .value=${this._connectionFilter} @change=${(e: Event) => (this._connectionFilter = (e.target as HTMLSelectElement).value)}>
               <option value="all">全部 Slide 连接状态（登记）</option><option value="online">在线</option><option value="offline">离线</option><option value="unreachable">不可达</option><option value="error">异常</option>
             </select>
-            <select class="form-select filter-select" aria-label="监控状态筛选" .value=${monitoringFilter(this._statusFilter, this.slideMonitoring)} @change=${(e: Event) => (this._statusFilter = monitoringFilter((e.target as HTMLSelectElement).value))}>
-              ${monitoringOptions(this.slideMonitoring).map(([key, label]) => html`<option value=${key}>${label}</option>`)}
+            <select class="form-select filter-select" aria-label="监控状态筛选" .value=${monitoringFilter(this._statusFilter)} @change=${(e: Event) => (this._statusFilter = monitoringFilter((e.target as HTMLSelectElement).value))}>
+              ${monitoringOptions().map(([key, label]) => html`<option value=${key}>${label}</option>`)}
             </select>
             <select class="form-select filter-select" aria-label="Environment filter" .value=${this._environmentFilter} @change=${(e: Event) => (this._environmentFilter = (e.target as HTMLSelectElement).value)}>
               <option value="all">全部环境</option>
@@ -813,7 +785,7 @@ export class ServersPage extends LitElement {
               : nothing}
           </div>
           ${rows.length > 0
-            ? html`<resource-metrics-table resourceType="server" .slideMonitoring=${this.slideMonitoring} .statusFilter=${monitoringFilter(this._statusFilter, this.slideMonitoring)} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this._searchQuery} .columns=${columns} .entries=${rows} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this._navigateToDetail(e.detail.id)}></resource-metrics-table>`
+            ? html`<resource-metrics-table resourceType="server" .statusFilter=${monitoringFilter(this._statusFilter)} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this._searchQuery} .columns=${columns} .entries=${rows} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this._navigateToDetail(e.detail.id)}></resource-metrics-table>`
             : html`<app-empty-state title="无匹配服务器" description="尝试更换搜索关键词" icon="search"></app-empty-state>`}
         </div>
 
@@ -833,8 +805,8 @@ export class ServersPage extends LitElement {
     const originalOs = this._editOriginalOs;
 
     return html`
-      <resource-editor-shell .heading=${title} .caption=${`${this._form.label || this._form.host || '新资源'} · ${this._form.os_type} · ${this._form.host}:${this._form.port}`} .activeTab=${this.editorTab} .busy=${this._isSubmitting} .slideMonitoring=${this.slideMonitoring}
-        @editor-close=${this._closeDialog} @editor-tab-change=${(event: CustomEvent<string>) => { this.editorTab = event.detail; }}>
+      <resource-editor-shell .heading=${title} .caption=${`${this._form.label || this._form.host || '新资源'} · ${this._form.os_type} · ${this._form.host}:${this._form.port}`} .busy=${this._isSubmitting}
+        @editor-close=${this._closeDialog}>
         ${this._editingId ? html`<button slot="actions" class="btn btn-ghost" @click=${() => this._confirmEditorLeave(() => this._navigateToDetail(this._editingId!))}>查看资源详情 ↗</button>` : nothing}
         <app-card slot="basic"><h2 slot="header">连接与识别</h2><div class="form-grid">
           <div class="form-row">
@@ -933,15 +905,12 @@ export class ServersPage extends LitElement {
               ${this._testingConnection ? "测试中..." : "测试连接"}
             </button>
             <button class="btn" @click=${this._closeDialog}>取消</button>
-            ${this.slideMonitoring ? html`<button class="btn" @click=${() => this._handleSubmit(true)} .disabled=${this._isSubmitting}>保存连接并配置采集</button>` : nothing}
             <button class="btn-primary" @click=${() => void this._handleSubmit()} .disabled=${this._isSubmitting}>
               ${this._isSubmitting ? "保存中..." : "保存"}
             </button>
           </div>
         </div>
         </app-card>
-        ${this.slideMonitoring ? html`<div slot="collection"><resource-collection-section mode="edit" resourceType="server" .resourceId=${this._editingId ?? 0} .connectionPending=${this.connectionPending}></resource-collection-section>
-          ${this.connectionPending ? html`<button class="btn-primary" .disabled=${this._isSubmitting} @click=${() => this._handleSubmit(true)}>保存连接并配置采集</button>` : nothing}</div>` : nothing}
       </resource-editor-shell>
     `;
   }

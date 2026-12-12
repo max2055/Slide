@@ -8,7 +8,7 @@ import type { HertzBeatBinding, HertzBeatResourceKind } from './bindings.js';
 import {
   HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery, type HertzBeatMonitoringSummaryItem, type ResourceMonitoringOverview,
 } from './contract.js';
-import { canReadEvent, countFiringResourceAlerts, eventExecutor, readEventProfiles, type OverviewAlertCount } from './events-read.js';
+import { canReadEvent, countFiringResourceAlerts, eventExecutor, type OverviewAlertCount } from './events-read.js';
 import { configuredRules, readHertzBeatEventStatus, type HertzBeatEventOptions } from './events-sync.js';
 import type { createHertzBeatMetricReader } from './metrics.js';
 import { hasHertzBeatResourceEndpoint, hasHertzBeatResourceGrant } from './resource-access.js';
@@ -16,7 +16,7 @@ import { hasHertzBeatResourceEndpoint, hasHertzBeatResourceGrant } from './resou
 type VerifyToken = (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
 type MetricReader = ReturnType<typeof createHertzBeatMetricReader>;
 type Snapshot = Awaited<ReturnType<MetricReader['monitoringSummary']>>;
-type Item = HertzBeatMonitoringSummaryItem | { source: 'slide' | 'none'; id: number };
+type Item = HertzBeatMonitoringSummaryItem | { source: 'none'; id: number };
 const kindGuard = (kind: string): kind is HertzBeatResourceKind => ['instance', 'server', 'network-device'].includes(kind);
 const unknownSnapshot: Snapshot = { task: 'unknown', sample: 'unknown', sampleAt: null };
 const unknownAlert = 'unknown' as const;
@@ -63,11 +63,10 @@ interface MonitoringSummaryOptions {
   readSnapshot?: MetricReader['monitoringSummary'];
   sourceId?: string;
   eventOptions?: HertzBeatEventOptions;
-  monitoringCutover?: boolean;
 }
 
 export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyToken: VerifyToken, {
-  bindings, available, now, readSnapshot, sourceId, eventOptions, monitoringCutover = false,
+  bindings, available, now, readSnapshot, sourceId, eventOptions,
 }: MonitoringSummaryOptions): ResourceOverviewMonitoringReader {
   const inFlight = new Map<HertzBeatBinding, Promise<Snapshot>>();
   const cache = new Map<HertzBeatBinding, { until: number; result: Snapshot }>();
@@ -161,56 +160,20 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
       const live = actor();
       return Boolean(live && canReadEvent(live));
     };
-    if (monitoringCutover) {
-      const live = actor();
-      const type = kind === 'network-device' ? 'network_device' : kind;
-      const summaries = live && await overview(live, ids.map(id => ({ type, id })));
-      await verifyToken(request, reply);
-      if (reply.sent) return;
-      const includeAlerts = canSeeAlerts();
-      return reply.send({ items: ids.filter(granted).map((id): Item => {
-        const row = summaries ? summaries.get(`${type}:${id}`) : undefined;
-        if (row?.task === 'unbound') return { id, source: 'none' };
-        const alert = !includeAlerts || !row || row.alertCount === null ? unknownAlert
-          : row.alertCount > 0 ? 'firing' : row.alertsPartial ? unknownAlert : 'clear';
-        return { id, source: 'hertzbeat', task: row?.task ?? 'unknown', sample: row?.sample ?? 'unknown',
-          sampleAt: row?.sampleAt ?? null, alert };
-      }) });
-    }
-    const current = await platformManagedBindings(bindings);
-    const configured = new Map(current.map(binding => [`${binding.resourceKind}:${binding.resourceId}`, binding]));
-    const rules = eventOptions && eventOptions.sourceId === sourceId ? await configuredRules(eventOptions) : [];
-    const monitored = ids.some(id => configured.has(`${kind}:${id}`));
-    const pool = canSeeAlerts() && monitored && rules.length ? eventOptions?.pool() : null;
-    const alertsFresh = pool && eventOptions
-      ? readHertzBeatEventStatus(pool, eventOptions.sourceId, now()).then(value => value.upstreamStatus === 'fresh').catch(() => false)
-      : Promise.resolve(false);
-    async function readItem(binding: HertzBeatBinding): Promise<HertzBeatMonitoringSummaryItem> {
-      const base = { id: binding.resourceId, source: 'hertzbeat', alert: unknownAlert } as const;
-      if (!await endpointMatches(binding)) return { ...base, ...unknownSnapshot };
-      const selected = rules.filter(rule => rule.binding.resourceKind === binding.resourceKind
-        && rule.binding.resourceId === binding.resourceId && rule.binding.monitorId === binding.monitorId
-        && rule.binding.sourceId === binding.sourceId);
-      const readAlerts = async (): Promise<HertzBeatMonitoringSummaryItem['alert']> => {
-        if (!pool || !selected.length || !await alertsFresh) return unknownAlert;
-        const profiles = await readEventProfiles(eventExecutor(pool), binding.sourceId, 'alert', selected, rules, now(), true,
-          { limit: 10, offset: 0, status: 'open' });
-        if (profiles.some(profile => profile.item.status === 'firing')) return 'firing';
-        return profiles.length ? unknownAlert : 'clear';
-      };
-      const [value, alert] = await Promise.all([snapshot(binding), readAlerts().catch(() => unknownAlert)]);
-      return await endpointMatches(binding) ? { ...base, ...value, alert } : { ...base, ...unknownSnapshot };
-    }
-
-    const rows = await mapSnapshot(ids, async (id): Promise<Item> => {
-      const binding = configured.get(`${kind}:${id}`);
-      return binding ? readItem(binding) : { id, source: 'slide' };
-    });
+    const live = actor();
+    const type = kind === 'network-device' ? 'network_device' : kind;
+    const summaries = live && await overview(live, ids.map(id => ({ type, id })));
     await verifyToken(request, reply);
     if (reply.sent) return;
     const includeAlerts = canSeeAlerts();
-    return reply.send({ items: rows.filter(row => granted(row.id)).map(row =>
-      row.source === 'hertzbeat' && !includeAlerts ? { ...row, alert: unknownAlert } : row) });
+    return reply.send({ items: ids.filter(granted).map((id): Item => {
+      const row = summaries ? summaries.get(`${type}:${id}`) : undefined;
+      if (row?.task === 'unbound') return { id, source: 'none' };
+      const alert = !includeAlerts || !row || row.alertCount === null ? unknownAlert
+        : row.alertCount > 0 ? 'firing' : row.alertsPartial ? unknownAlert : 'clear';
+      return { id, source: 'hertzbeat', task: row?.task ?? 'unknown', sample: row?.sample ?? 'unknown',
+        sampleAt: row?.sampleAt ?? null, alert };
+    }) });
   });
   return overview;
 }

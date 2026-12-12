@@ -30,27 +30,27 @@ it('MAX-390 reports pre-pagination results, avoids update loops and handles meta
 });
 
 it('MAX-390 updates async state matches and drops stale metric replies after revocation and inventory removal', async () => {
+  const time = Date.now() - 1000;
   let release!: (value: unknown) => void;
-  authFetch.mockImplementation((url: string) => url === '/api/metrics/query' ? new Promise(resolve => { release = resolve; }) : Promise.resolve(response({ items: [] })));
+  authFetch.mockImplementation(() => new Promise(resolve => { release = resolve; }));
   const table = new ResourceMetricsTable();
   const counts: number[] = [];
   table.addEventListener('resource-results-changed', e => counts.push((e as CustomEvent<number>).detail));
-  table.search = '采集状态未知';
+  table.search = '采集正常';
   table.entries = [{ id: 1, searchValues: ['Alpha'] }];
   document.body.append(table); await table.updateComplete;
   expect(counts.at(-1)).toBe(0);
-  authFetch.mockResolvedValue(response(collectionStatus()));
-  release(response({ profile: { columns: [] }, window: {}, metrics: [] }));
+  release(response({ items: [{ id: 1, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: time, alert: 'clear' }] }));
   await vi.waitFor(() => expect(counts.at(-1)).toBe(1));
-  authFetch.mockImplementation((url: string) => url === '/api/metrics/query' ? new Promise(resolve => { release = resolve; }) : Promise.resolve(response({ items: [] })));
+  authFetch.mockImplementation(() => new Promise(resolve => { release = resolve; }));
   const loading = table.load(true);
   window.dispatchEvent(new Event('slide-permissions-loaded'));
   await table.updateComplete;
   expect(counts.at(-1)).toBe(0);
-  release(response({ profile: { columns: [] }, window: {}, metrics: [] }));
+  release(response({ items: [{ id: 1, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: time, alert: 'clear' }] }));
   await loading; await table.updateComplete;
   expect(counts.at(-1)).toBe(0);
-  table.search = '无查看权限'; await table.updateComplete;
+  table.search = '待检查'; await table.updateComplete;
   await vi.waitFor(() => expect(counts.at(-1)).toBe(1));
   table.entries = []; await table.updateComplete;
   expect(counts.at(-1)).toBe(0);

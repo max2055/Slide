@@ -544,24 +544,15 @@ const connectionTestBody = {
 };
 
 it.each([
-  { scenario: 'successful connection', status: 200, result: { success: true, message: 'Connection fixture succeeded' } },
-  { scenario: 'connection failure', status: 200, result: { success: false, message: '连接失败：DB_TARGET_INVALID_HOST' } },
-  { scenario: 'service exception', status: 500, result: null, expected: { error: 'INTERNAL_ERROR' } },
-  { scenario: 'unsupported adapter', status: 400, body: { ...connectionTestBody, db_type: 'redis' },
-    expected: { error: 'DATABASE_TYPE_UNSUPPORTED:redis' } },
-  { scenario: 'unknown request field', status: 400, body: { ...connectionTestBody, instance_id: 25 },
-    expected: { error: expect.stringContaining('未知字段: instance_id') } },
   { scenario: 'missing authorization', status: 401, authorization: null, expected: { error: '未提供认证令牌' } },
   { scenario: 'view-only user', status: 403, permissions: ['instance:view'], expected: { error: '权限不足' } },
+  { scenario: 'authorized user receives DATABASE_INVESTIGATION_ONLY', status: 409, expected: { error: 'DATABASE_INVESTIGATION_ONLY' } },
 ])('returns one JSON response for database connection testing: $scenario ($status)', async ({
-  status, result, expected, body = connectionTestBody, authorization = 'Bearer fixture', permissions = ['instance:manage'],
+  status, expected, authorization = 'Bearer fixture', permissions = ['instance:manage'],
 }) => {
   const { fastify, send } = await setup();
   const authenticateAccessToken = vi.fn(async () => ({ ...actor, permissions }));
-  const connection = vi.spyOn(instanceDatabaseService, 'testConnection').mockImplementation(async () => {
-    if (!result) throw new Error('fixture service failure');
-    return result;
-  });
+  const connection = vi.spyOn(instanceDatabaseService, 'testConnection');
   await withBoundedHttp(fastify, async signal => {
     registerInline({
       fastify, verifyToken: createVerifyToken('test-secret', { authenticateAccessToken }),
@@ -571,109 +562,55 @@ it.each([
     await fastify.listen({ host: '127.0.0.1', port: 0 });
     const response = await fetch(`${fastify.listeningOrigin}/api/database/instances/test-connection`, {
       method: 'POST', signal, headers: { 'content-type': 'application/json', ...(authorization ? { authorization } : {}) },
-      body: JSON.stringify(body),
+      body: JSON.stringify(connectionTestBody),
     });
     expect(response.status).toBe(status);
     expect(response.headers.get('content-type')).toMatch(/^application\/json/);
-    expect(await response.json()).toEqual(expected ?? result);
+    expect(await response.json()).toEqual(expected);
     expect(send).toHaveBeenCalledTimes(1);
-    if (result === undefined) {
-      expect(connection).not.toHaveBeenCalled();
-    } else {
-      const { password } = body;
-      expect(connection).toHaveBeenCalledExactlyOnceWith({
-        db_type: 'mysql', host: body.host, port: body.port, username: body.username, password,
-        database: body.database_name,
-      });
-    }
+    expect(connection).not.toHaveBeenCalled();
   });
 });
 
 it.each([
-  { scenario: 'registered localhost in development', status: 200, success: true },
-  { scenario: 'registered probe after cutover', status: 409, cutover: true, error: 'DATABASE_INVESTIGATION_ONLY' },
-  { scenario: 'unregistered probe after cutover', status: 409, direct: true, cutover: true, error: 'DATABASE_INVESTIGATION_ONLY' },
-  { scenario: 'registered localhost in production', status: 200, production: true, message: '连接失败：DB_TARGET_ADDRESS_DENIED' },
-  { scenario: 'unregistered localhost request', status: 200, direct: true, message: '连接失败：DB_TARGET_INVALID_HOST' },
-  { scenario: 'registered DNS alias resolving to loopback', status: 200, host: 'db.example', message: '连接失败：DB_TARGET_ADDRESS_DENIED' },
+  { scenario: 'registered probe returns DATABASE_INVESTIGATION_ONLY', status: 409, error: 'DATABASE_INVESTIGATION_ONLY' },
+  { scenario: 'unregistered probe returns DATABASE_INVESTIGATION_ONLY', status: 409, direct: true, error: 'DATABASE_INVESTIGATION_ONLY' },
   { scenario: 'missing authorization on registered route', status: 401, unauthenticated: true, error: '未提供认证令牌' },
   { scenario: 'missing manage permission on registered route', status: 403, viewOnly: true, error: '权限不足' },
   { scenario: 'out-of-scope instance', status: 403, outsideScope: true, error: '无权访问该实例' },
-  { scenario: 'missing instance', status: 404, missing: true, error: '实例不存在' },
-  { scenario: 'removed instance', status: 410, removed: true, error: 'INSTANCE_REMOVED' },
-  { scenario: 'instance removal during DNS lookup', status: 410, removeDuringLookup: true, error: 'INSTANCE_REMOVED' },
-  { scenario: 'sent a different host', status: 400, override: { host: 'other.test' }, error: expect.stringContaining('未知字段: host') },
-  { scenario: 'empty password', status: 400, override: { password: '' }, error: '请输入密码' },
 ])('enforces the registered connection test boundary: $scenario', async ({
-  status, success, message, production, direct, outsideScope, missing, removed, override, error,
-  host = 'localhost', unauthenticated, viewOnly, removeDuringLookup, cutover = false,
+  status, direct, outsideScope, error, unauthenticated, viewOnly,
 }) => {
   const { fastify, send } = await setup();
-  const { db_type, port, username, database_name } = connectionTestBody;
   const password = randomUUID();
-  const metadata = vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata').mockResolvedValue(missing ? null : {
-    id: 25, name: 'registered fixture', host, db_type: 'mysql', port, username, database_name,
-    health_status: 'unknown', environment: 'testing',
-  });
+  const metadata = vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata');
   const readPassword = vi.spyOn(instanceDatabaseService, 'getInstancePassword');
-  vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute: async () => [[]] } as any);
-  let unavailable = Boolean(removed);
-  const lookup = vi.spyOn(dns, 'lookup').mockImplementation((async (_hostname: string, options: { all?: boolean }) => {
-    expect(options.all).toBe(true);
-    if (removeDuringLookup) unavailable = true;
-    return [{ address: '::1', family: 6 }, { address: '127.0.0.1', family: 4 }];
-  }) as unknown as typeof dns.lookup);
-  vi.spyOn(instanceAccessLifecycle, 'assertAvailable').mockImplementation(async () => {
-    if (unavailable) throw new Error('INSTANCE_REMOVED');
-  });
-  const ping = vi.fn().mockResolvedValue(undefined);
-  const release = vi.fn();
-  const end = vi.fn().mockResolvedValue(undefined);
-  const driver = vi.spyOn(mysql, 'createPool').mockReturnValue({
-    getConnection: vi.fn().mockResolvedValue({ ping, release }), end,
-  } as unknown as ReturnType<typeof mysql.createPool>);
-  if (production) vi.stubEnv('NODE_ENV', 'production');
-  try {
-    await withBoundedHttp(fastify, async signal => {
-      const authenticateAccessToken = vi.fn(async () => ({
-        ...actor, permissions: [viewOnly ? 'instance:view' : 'instance:manage'],
-        instanceScopes: outsideScope ? {} : actor.instanceScopes,
-      }));
-      registerInline({
-        fastify, verifyToken: createVerifyToken('test-secret', { authenticateAccessToken }),
-        requirePermission, requireInstanceAccess, sensitiveOperationRateLimitConfig,
-        strictBody, assertCreatableDatabaseType, instanceDatabaseService, hertzBeatMonitoringCutover: cutover,
-      }, "  fastify.post('/api/database/instances/:id/test-connection'", "  fastify.post('/api/database/instances/test-connection'");
-      await fastify.listen({ host: '127.0.0.1', port: 0 });
-      const prefix = direct ? '' : '/25';
-      const response = await fetch(`${fastify.listeningOrigin}/api/database/instances${prefix}/test-connection`, {
-        method: 'POST', signal, headers: { 'content-type': 'application/json',
-          ...(unauthenticated ? {} : { authorization: 'Bearer fixture' }) },
-        body: JSON.stringify(direct ? { ...connectionTestBody, host: 'localhost' } : { password, ...override }),
-      });
-      expect(response.status).toBe(status);
-      expect(response.headers.get('content-type')).toMatch(/^application\/json/);
-      expect(await response.json()).toEqual(error !== undefined ? { error } :
-        { success: Boolean(success), message: message ?? '连接成功：localhost:3306' });
-      expect(send).toHaveBeenCalledTimes(1);
-      if (cutover || direct || outsideScope || unauthenticated || viewOnly || override) expect(metadata).not.toHaveBeenCalled();
-      else expect(metadata).toHaveBeenCalledExactlyOnceWith(25);
-      if (removeDuringLookup) expect(lookup).toHaveBeenCalledTimes(1);
-      expect(readPassword).not.toHaveBeenCalled();
-      if (success) {
-        expect(driver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-          host: '127.0.0.1', port, user: username, database: database_name, password,
-        }));
-        expect(ping).toHaveBeenCalledTimes(1);
-        expect(release).toHaveBeenCalledTimes(1);
-        expect(end).toHaveBeenCalledTimes(1);
-      } else {
-        expect(driver).not.toHaveBeenCalled();
-      }
+  const driver = vi.spyOn(mysql, 'createPool');
+  await withBoundedHttp(fastify, async signal => {
+    const authenticateAccessToken = vi.fn(async () => ({
+      ...actor, permissions: [viewOnly ? 'instance:view' : 'instance:manage'],
+      instanceScopes: outsideScope ? {} : actor.instanceScopes,
+    }));
+    registerInline({
+      fastify, verifyToken: createVerifyToken('test-secret', { authenticateAccessToken }),
+      requirePermission, requireInstanceAccess, sensitiveOperationRateLimitConfig,
+      strictBody, assertCreatableDatabaseType, instanceDatabaseService,
+    }, "  fastify.post('/api/database/instances/:id/test-connection'", "  fastify.post('/api/database/instances/test-connection'");
+    await fastify.listen({ host: '127.0.0.1', port: 0 });
+    const prefix = direct ? '' : '/25';
+    const response = await fetch(`${fastify.listeningOrigin}/api/database/instances${prefix}/test-connection`, {
+      method: 'POST', signal, headers: { 'content-type': 'application/json',
+        ...(unauthenticated ? {} : { authorization: 'Bearer fixture' }) },
+      body: JSON.stringify(direct ? { ...connectionTestBody, host: 'localhost' } : { password }),
     });
-  } finally {
-    if (production) vi.unstubAllEnvs();
-  }
+    expect(response.status).toBe(status);
+    expect(response.headers.get('content-type')).toMatch(/^application\/json/);
+    expect(await response.json()).toEqual({ error });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(metadata).not.toHaveBeenCalled();
+    expect(readPassword).not.toHaveBeenCalled();
+    expect(driver).not.toHaveBeenCalled();
+  });
 });
 
 it.each([

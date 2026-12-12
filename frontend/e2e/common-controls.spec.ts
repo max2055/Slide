@@ -291,7 +291,7 @@ test('#1038 approval card selection, evidence and destructive confirmation', asy
   await card.getByRole('checkbox', { name: '选择审批 17' }).check();
   const surface = card.locator('[part="root"]');
   await expect(surface).toHaveCSS('border-color', 'rgb(38, 95, 153)');
-  await expect(card.getByRole('checkbox', { name: '审批后自动执行' })).toBeChecked();
+  await expect(card.getByRole('checkbox', { name: '审批后自动执行' })).toHaveCount(0);
   await expect(card.getByRole('button', { name: '查看完整证据' })).toBeVisible();
   const reject = card.getByRole('button', { name: '驳回', exact: true });
   await expect(reject).toHaveCSS('color', 'rgb(185, 28, 28)');

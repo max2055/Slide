@@ -10,11 +10,12 @@ import { registerResourceIdentityRoutes } from './src/resources/resource-identit
 import { managedDatabasesEnabled, managedPostgresEnabled, managedMysql84Enabled, isManagedMonitor } from './src/monitoring/hertzbeat/managed-bindings.js';
 import { databaseMonitoringOnly } from './src/monitoring/hertzbeat/database-snapshots.js';
 import { registerManagedDatabases } from './src/monitoring/hertzbeat/managed-routes.js';
-import { registerHertzBeatMetricRoutes, registerHertzBeatPilotRoutes } from './src/monitoring/hertzbeat/routes.js';
+import { registerHertzBeatMetricRoutes } from './src/monitoring/hertzbeat/routes.js';
 import { readHertzBeatBindings } from './src/monitoring/hertzbeat/bindings.js';
 import { registerHertzBeatEventRoutes } from './src/monitoring/hertzbeat/events-routes.js';
 import { readHertzBeatReceiptConfig, registerHertzBeatReceiptIngest } from './src/monitoring/hertzbeat/delivery-receipts.js';
-import { hertzBeatMonitoringCutoverEnabled, SLIDE_MONITORING_CUTOVER } from './src/monitoring/hertzbeat/cutover.js';
+import { SLIDE_MONITORING_CUTOVER } from './src/monitoring/hertzbeat/cutover.js';
+import { installLegacyMetricWriteRetirement } from './src/monitoring/hertzbeat/legacy-metric-retirement.js';
 import { createHertzBeatEventSync } from './src/monitoring/hertzbeat/events-sync.js';
 import { createHertzBeatReader, readHertzBeatConnection, readOrigin } from './src/monitoring/hertzbeat/transport.js';
 import { eventPollIntervalMs } from './src/monitoring/hertzbeat/events-source.js';
@@ -39,7 +40,6 @@ import { instanceHistoryContext } from './src/resources/instance-history-context
 import { InstanceRemovalResponseSchema } from './src/contracts/public-api.js';
 import { instanceRemovalStore, instanceRemovalService } from './src/resources/instance-removal-service.js';
 import { instanceAccessLifecycle } from './src/resources/instance-access-lifecycle.js';
-import { startMetricRetention } from './src/workflows/metric-retention-handler.js';
 import { registerWorkflowHandlers, registerCronRunHandler } from './src/workflows/register-workflow-handlers.js';
 import { registerHealthRoutes } from './src/health-routes.js';
 import { registerLLMSceneRoutes } from './src/llm/scene-routes.js';
@@ -108,7 +108,6 @@ import {
   ServerDiagnosticsSchema,
   CollectServerDiagnosticsResponseSchema,
 } from './src/contracts/public-api.js';
-import { monitorCollector, createSlowQueryCollectionJob } from './src/monitor-collector.js';
 import { chatDatabaseService } from './src/chat-database-service.js';
 import { handleChatSend } from './src/chat-handler.js';
 import { registerInvestigationFeedbackRoutes } from './src/investigations/feedback-routes.js';
@@ -124,7 +123,6 @@ import { reportConfigService, ReportConfigCreateOutcomeUnknownError, ReportConfi
 import { InvalidReportCronError } from './src/report-cron.js';
 import { ReportType } from './src/report-database-service.js';
 import { reportExporter } from './src/report-exporter.js';
-import { alertEngine } from './src/alert-engine.js';
 import { notificationDatabaseService } from './src/notification-database-service.js';
 import { notificationService } from './src/notification-service.js';
 import { schemaService } from './src/schema-service.js';
@@ -138,15 +136,12 @@ import { authorizeAnalysisRequest, analysisConfigurationVersion } from './src/an
 import { createAnalysisRecoveryJob, registerAnalysisRecoveryHandler } from './src/analysis/analysis-recovery-schedule.js';
 import { parseFaultDiagnosisInstanceId } from './src/fault-diagnosis-route-input.js';
 import { metricRegistry } from './src/metric-registry.js';
-import { findAlertMetric } from './src/metrics/alert-metric-catalog.js';
-import { validateAlertThresholdUnits } from './src/alerts/threshold-units.js';
 import { metricDatabaseService, type MetricTargetType } from './src/metric-database-service.js';
 import { baselineCalculator } from './src/baseline-calculator.js';
 import { alertEscalationService } from './src/alert-escalation-service.js';
 import { alertSilenceService } from './src/alert-silence-service.js';
 import { maintenanceWindowService } from './src/maintenance-window-service.js';
 import { alertEventService } from './src/alert-event-service.js';
-import { eventAggregator } from './src/event-aggregator.js';
 import { capacityPredictor, assertPredictionHorizon, PredictionHorizonError } from './src/capacity-predictor.js';
 import { aiAnalysisDatabaseService } from './src/ai-analysis-database-service.js';
 import { analysisAccessSql, canReadAnalysis } from './src/analysis/analysis-access.js';
@@ -155,7 +150,6 @@ import { getAgentGreeting } from './src/agent-service.js';
 import { scoringConfigService } from './src/scoring-config-service.js';
 import { brandingConfigService } from './src/branding-config-service.js';
 import { consistencyChecker } from './src/consistency-checker.js';
-import { CapacityConsistencyMonitor, createCapacityConsistencyJob } from './src/capacity-consistency-monitor.js';
 import { userPreferenceService } from './src/user-preference-service.js';
 import { collectionCapabilityTracker } from './src/collection-capabilities.js';
 import { assertReportTarget } from './src/report-target.js';
@@ -185,9 +179,6 @@ import { registerDeliveryRoutes } from './src/workflows/delivery-routes.js';
 import { JobRegistry } from './src/workflows/job-registry.js';
 import { MysqlWorkflowStore } from './src/workflows/worker-runtime.js';
 import { BoundedWorkflowRuntime, workflowConcurrency } from './src/workflows/bounded-worker.js';
-import { createMetricSchedulerLifecycle, assertMetricSchedulerSchema } from './src/metrics/scheduler/runtime.js';
-import type { MetricSchedulerLifecycle } from './src/metrics/scheduler/lifecycle.js';
-import { createNotificationDispatchJob, NotificationDispatchReconciler, NotificationDispatchScheduler } from './src/workflows/notification-dispatch.js';
 import { createReportScheduleJob, MysqlReportOccurrenceStore } from './src/report-scheduler.js';
 import { assertCreatableDatabaseType, listAdapterCapabilities } from './src/adapters/capability-matrix.js';
 import { approvalService } from './src/approval-service.js';
@@ -218,7 +209,6 @@ import { getAgentToolApprovalService } from './src/security/agent-tool-approval-
 import { registerDeviceAuthRoutes } from './src/security/device-auth-routes.js';
 import { agentSecurityPolicyService } from './src/security/agent-security-policy-service.js';
 import { registerNetworkDeviceRoutes } from './src/network-devices/network-device-routes.js';
-import { networkDeviceCollector } from './src/network-devices/network-device-collector.js';
 import { configBackupScheduler } from './src/network-devices/config-backup-scheduler.js';
 import { registerResourceRoutes } from './src/resources/resource-routes.js';
 import { registerMetricConsumerRoutes } from './src/metrics/consumers/routes.js';
@@ -315,7 +305,6 @@ async function start() {
   let systemComposition: SystemComposition | undefined;
   let workflowTimer: ReturnType<typeof setInterval> | undefined;
   let dispatchAvailable = false;
-  let metricLifecycle: MetricSchedulerLifecycle | undefined;
   const controlPool: LeasePool = { async query<T = unknown>(sql: string, values?: unknown[]): Promise<[T, unknown?]> {
     return boundedPoolQuery<T>(pool, sql, values);
   } };
@@ -328,11 +317,8 @@ async function start() {
     await controlPool.query('SELECT id, state, lease_owner, lease_expires_at FROM workflow_jobs LIMIT 0');
     return true;
   };
-  const recoveredConnections = new Set<number>();
   const hertzBeatConnection = readHertzBeatConnection();
-  const hertzBeatMonitoringCutover = hertzBeatMonitoringCutoverEnabled();
-  if (managedDatabasesEnabled() && !hertzBeatMonitoringCutover) throw new Error('HERTZBEAT_MANAGED_DATABASES_REQUIRE_CUTOVER');
-  if (hertzBeatMonitoringCutover && !hertzBeatConnection) throw new Error('HERTZBEAT_MONITORING_SOURCE_REQUIRED');
+  if (managedDatabasesEnabled() && !hertzBeatConnection) throw new Error('HERTZBEAT_MONITORING_SOURCE_REQUIRED');
   const hertzBeatEventOptions = hertzBeatConnection && {
     sourceId: hertzBeatConnection.sourceId,
     reader: createHertzBeatReader(hertzBeatConnection),
@@ -355,21 +341,14 @@ async function start() {
     hertzBeatTimer = undefined;
     await drainWorkers([
       { name: 'hertzbeat-events', stop: () => hertzBeatRun },
-      { name: 'monitor-collector', stop: () => monitorCollector.stop() },
-      { name: 'network-collector', stop: () => networkDeviceCollector.stop() },
       { name: 'session-cleanup', stop: () => stopSessionCleanup() },
       { name: 'prompt-watch', stop: () => promptManager.stopWatch() },
-      { name: 'alerts', stop: () => alertEngine.stopEvaluationLoop() },
-      { name: 'escalation', stop: () => alertEscalationService.stop() },
       { name: 'maintenance', stop: () => maintenanceWindowService.stopCacheRefresh() },
       { name: 'config-backup', stop: () => configBackupScheduler.stop() },
       { name: 'cron', stop: () => cronManager?.stop() },
       { name: 'agent-engine', stop: () => disposeAgentEngine() },
-      { name: 'metrics', stop: () => metricLifecycle && waitForDrain(() => metricLifecycle!.stop()) },
       { name: 'workflow', stop: () => stopWorkflow && waitForDrain(stopWorkflow) },
-      ...Array.from(recoveredConnections, id => ({ name: `connection:${id}`, stop: () => databaseService.removeConnection(id) })),
     ], event => console.info('[WorkerDrain]', JSON.stringify(event)));
-    recoveredConnections.clear();
   })();
   const recovery = new WorkerRecovery({
     lease: () => new WorkerLease(controlPool),
@@ -436,66 +415,12 @@ async function start() {
   await llmService.initialize();
 
   await metricRegistry.initialize();
-  databaseService.setInstanceConfigLoader(hertzBeatMonitoringCutover ? null : async (id) => {
-    const instance = await instanceDatabaseService.getInstanceById(id);
-    if (!instance || (instance.lifecycle_state && instance.lifecycle_state !== 'available')) return null;
-    const password = await instanceDatabaseService.getInstancePassword(id);
-    if (!password) return null;
-    return {
-      name: instance.name,
-      config: {
-        host: instance.host,
-        port: instance.port,
-        user: instance.username,
-        password,
-        database: instance.database_name || (instance.db_type === 'postgresql' ? 'postgres' : undefined),
-        db_type: instance.db_type,
-      },
-    };
-  });
+  databaseService.disablePersistentConnections();
+  instanceDatabaseService.disableDirectConnectionTests();
   apiInitialized = true;
   };
 
   const initializeLeaderConnections = async (startup: WorkerStartup) => {
-  if (hertzBeatMonitoringCutover) return;
-  // 自动重连所有 active 实例（服务重启后恢复连接池）
-  console.log('🔄 正在恢复数据库连接...');
-  try {
-    const activeInstances = await startup.step(() => instanceDatabaseService.getAllInstances());
-    const activeList = (activeInstances || []).filter((inst: any) => inst.status === 'active');
-    let reconnected = 0;
-    for (const inst of activeList) {
-      if (managedDatabasesEnabled() && await startup.step(() => databaseMonitoringOnly(inst.id))) continue;
-      try {
-        const password = await startup.step(() => instanceDatabaseService.getInstancePassword(inst.id));
-        if (!password) {
-          console.warn(`  ⚠️  实例 ${inst.name} (id=${inst.id}) 未配置密码，跳过`);
-          continue;
-        }
-        await startup.assertOwned();
-        const ok = await startup.step(() => databaseService.addConnection(inst.id, inst.name, {
-          host: inst.host,
-          port: inst.port,
-          user: inst.username,
-          password,
-          database: inst.database_name || (inst.db_type === 'postgresql' ? 'postgres' : undefined),
-          db_type: inst.db_type,
-        }), () => databaseService.removeConnection(inst.id));
-        if (ok) {
-          recoveredConnections.add(inst.id); reconnected++;
-          await instanceDatabaseService.recordDetectedVersion(inst.id, await databaseService.detectVersion(inst.id), inst.db_type);
-        }
-      } catch (e: any) {
-        startup.signal.throwIfAborted();
-        console.warn(`  ⚠️  实例 ${inst.name} (id=${inst.id}) 重连失败: ${e.message}`);
-      }
-    }
-    console.log(`✅ 已恢复 ${reconnected}/${activeList.length} 个连接`);
-  } catch (e: any) {
-    startup.signal.throwIfAborted();
-    console.warn('⚠️  自动重连失败（不影响启动）:', e.message);
-  }
-
   // 清理过期 refresh tokens（超过30天过期）
   try {
     const deleted = await startup.step(() => rbacService.cleanupExpiredRefreshTokens());
@@ -516,17 +441,12 @@ async function start() {
     catch { return reply.code(503).send({ error: 'WORKFLOW_RUNTIME_UNAVAILABLE' }); }
   };
 
-  // 手动触发容量采集（认证保护）
+  // 手动触发容量采集（已退役：监控采集统一由 HertzBeat 承担）
   fastify.post('/api/monitor/collect-capacity', {
     config: { rateLimit: expensiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('collector:manage'), requireUnrestrictedInstanceAccess(), requireWorker],
   }, async (_request, reply) => {
-    try {
-      await (monitorCollector as any).collectCapacity();
-      reply.send({ message: '容量采集完成' });
-    } catch (err: any) {
-      reply.code(500).send({ error: err.message });
-    }
+    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
   });
 
   // 注册 verifyToken 装饰器供 rbac-api.ts 使用
@@ -548,27 +468,27 @@ async function start() {
   await registerAgentSecurityRoutes(fastify, verifyToken);
   await registerDeviceAuthRoutes(fastify, verifyToken);
   await registerNetworkDeviceRoutes(fastify, verifyToken);
-  registerHertzBeatPilotRoutes(fastify, verifyToken, hertzBeatConnection ? { config: undefined } : undefined);
   const readHertzBeatOverview = registerHertzBeatMetricRoutes(fastify, verifyToken, {
-    connection: hertzBeatConnection, eventOptions: hertzBeatEventOptions, monitoringCutover: hertzBeatMonitoringCutover,
+    connection: hertzBeatConnection, eventOptions: hertzBeatEventOptions,
   });
-  await registerResourceRoutes(fastify, verifyToken, undefined, undefined,
-    hertzBeatMonitoringCutover ? readHertzBeatOverview : undefined);
-  const hertzBeatReceiptConfig = hertzBeatMonitoringCutover ? readHertzBeatReceiptConfig() : undefined;
+  await registerResourceRoutes(fastify, verifyToken, undefined, undefined, readHertzBeatOverview);
+  const hertzBeatReceiptConfig = readHertzBeatReceiptConfig();
   registerHertzBeatEventRoutes(fastify, verifyToken, hertzBeatEventOptions, undefined, hertzBeatReceiptConfig,
-    hertzBeatMonitoringCutover && process.env.SLIDE_HERTZBEAT_RECEIPTS_READ === 'true');
+    process.env.SLIDE_HERTZBEAT_RECEIPTS_READ === 'true');
   if (hertzBeatEventOptions && hertzBeatReceiptConfig) {
     registerHertzBeatReceiptIngest(fastify, hertzBeatEventOptions.sourceId, hertzBeatEventOptions.pool, hertzBeatReceiptConfig);
   }
+  await registerMetricConsumerRoutes(fastify, verifyToken);
+  await registerResourceTriggerRead(fastify, verifyToken);
   await fastify.register(async app => {
+    installLegacyMetricWriteRetirement(app, verifyToken);
     await registerMetricPolicyRoutes(app, verifyToken);
     await registerMetricConfigurationRoutes(app, verifyToken);
-    await registerMetricConsumerRoutes(app, verifyToken);
     await registerMetricTemplateRoutes(app, verifyToken);
     await registerTemplateAuthoringRoutes(app, verifyToken);
     await registerDiscoveryRoutes(app, verifyToken);
     await registerTemplateTriggerRoutes(app, verifyToken);
-    await registerResourceTriggerRead(app, verifyToken);
+    await registerTemplateGovernanceRoutes(app, verifyToken);
   });
   const observePlatformQueue = () => new MysqlWorkflowStore(() => dbConnection.getPool() as any).observeQueue();
   await installPlatformObservation(fastify, verifyToken, undefined, observePlatformQueue, () => systemComposition!.observation());
@@ -1097,13 +1017,13 @@ async function start() {
   // 告警列表
   await registerAlertListRoute(fastify,verifyToken);
 
-  // 确认告警（人工确认：设置 status = 'acknowledged'）
+  // 确认告警（历史归档只读保护：Slide 告警已归档，拒绝状态修改）
   fastify.post('/api/alerts/:id/read', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
     try {
       const { id } = request.params as any;
       if (!await requireAlertAccess(request, reply, Number(id), 'read-write')) return reply;
-      const result = await alertDatabaseService.acknowledgeAlert(Number(id), (request as any).user.userId);
-      return reply.code(result.success ? 200 : result.error === 'ALERT_NOT_ACKNOWLEDGEABLE' ? 409 : 503).send(result);
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) { return reply.code(500).send({ error: error.message }); }
   });
 
@@ -1112,23 +1032,10 @@ async function start() {
       if (!hasUnrestrictedInstanceAccess((request as any).user)) {
         return reply.code(403).send({ error: '清除全局告警需要不受限的实例管理权限' });
       }
-      const { retentionDays } = request.query as { retentionDays?: unknown };
-      // 默认保留最近 30 天；前端主动传 0 可强制清除全部
-      if (retentionDays !== undefined && (typeof retentionDays !== 'string' || retentionDays.trim() === '')) {
-        return reply.code(400).send({ error: 'retentionDays 必须为非负整数' });
-      }
-      const days = retentionDays !== undefined ? Number(retentionDays) : 30;
-      if (!Number.isSafeInteger(days) || days < 0) {
-        return reply.code(400).send({ error: 'retentionDays 必须为非负整数' });
-      }
-      const result = await alertDatabaseService.clearAllAlerts(days);
-      if (result.success) {
-        reply.send({ message: '已清除告警', deletedCount: result.deletedCount });
-      } else {
-        reply.code(500).send({ error: result.error });
-      }
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) {
-      reply.code(500).send({ error: '清除告警失败：' + error.message });
+      return reply.code(500).send({ error: '清除告警失败：' + error.message });
     }
   });
 
@@ -1139,11 +1046,11 @@ async function start() {
       const metrics = await resourceMetricRead((request as any).user,{type:'instance',id:Number(instanceId)});
       const live = await actorContextService.revalidateActor((request as any).user, request.id);
       if (!hasPermission(new Set(live.permissions), 'metric:view')) return reply.code(403).send({ error: 'POLICY_FORBIDDEN' });
-      reply.send(metrics);
+      return reply.send(metrics);
     } catch (error: any) {
       if (error instanceof ActorAuthenticationError) return reply.code(401).send({ error: 'AUTH_REQUIRED' });
       if (error instanceof PolicyError) return reply.code(error.status).send({ error: error.code });
-      reply.code(500).send({ error: '获取监控指标失败：' + error.message });
+      return reply.code(500).send({ error: '获取监控指标失败：' + error.message });
     }
   });
 
@@ -1594,7 +1501,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 重新加载实例连接（测试成功保存密码后使用）
+  // 重新加载实例连接（已退役：数据库直连仅在 AI 调查中提供）
   fastify.post('/api/database/instances/:id/reload', { preHandler: [verifyToken, requirePermission('instance:manage'), requireInstanceAccess('read-write')] }, async (request, reply) => {
     try {
       const { id } = request.params as any;
@@ -1603,32 +1510,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         return reply.code(404).send({ error: '实例不存在' });
       }
       if (instance.lifecycle_state && instance.lifecycle_state !== 'available') return reply.code(410).send({ error: 'INSTANCE_REMOVED', lifecycle_state: instance.lifecycle_state });
-      if (hertzBeatMonitoringCutover || await databaseMonitoringOnly(Number(id))) return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
-      const password = await instanceDatabaseService.getInstancePassword(Number(id));
-      if (!password) {
-        return reply.code(400).send({ error: '实例未设置密码' });
-      }
-      const added = await databaseService.addConnection(Number(id), instance.name, {
-        host: instance.host,
-        port: instance.port,
-        user: instance.username,
-        password,
-          database: instance.database_name || (instance.db_type === 'postgresql' ? 'postgres' : undefined),
-        db_type: instance.db_type,
-      });
-      if (added) {
-        await instanceDatabaseService.markInstanceActive(Number(id));
-        await instanceDatabaseService.recordDetectedVersion(Number(id), await databaseService.detectVersion(Number(id)), instance.db_type);
-        const usesHertzBeat = hertzBeatMonitoringCutover || hertzBeatEventOptions?.bindings.some(binding =>
-          binding.resourceKind === 'instance' && binding.resourceId === Number(id));
-        return reply.send({
-          success: true,
-          message: usesHertzBeat ? 'Slide 诊断连接已建立' : '连接已建立，统一采集按当前绑定调度',
-          configuration: await metricConfigurationService.status((request as any).user, { type: 'instance', id: Number(id) }),
-        });
-      } else {
-        reply.code(500).send({ success: false, error: '连接建立失败' });
-      }
+      return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
     } catch (error: any) {
       reply.code(500).send({ error: '重载连接失败：' + error.message });
     }
@@ -1638,47 +1520,16 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.post('/api/database/instances/:id/test-connection', {
     config: { rateLimit: sensitiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('instance:manage'), requireInstanceAccess('read-only')],
-  }, async (request, reply) => {
-    if (hertzBeatMonitoringCutover) return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
-    const check = strictBody(request.body as Record<string, unknown>, ['password'], 'POST /api/database/instances/:id/test-connection');
-    if (check.error) return reply.code(400).send(check.error);
-    const { password } = check.body;
-    if (typeof password !== 'string' || !password.trim()) return reply.code(400).send({ error: '请输入密码' });
-    try {
-      const { id } = request.params as { id: string };
-      const result = await instanceDatabaseService.testRegisteredConnection(Number(id), password);
-      if (!result) return reply.code(404).send({ error: '实例不存在' });
-      return reply.send(result);
-    } catch (error) {
-      if (error instanceof Error && error.message === 'INSTANCE_REMOVED') return reply.code(410).send({ error: 'INSTANCE_REMOVED' });
-      return reply.code(500).send({ error: '测试连接失败' });
-    }
+  }, async (_request, reply) => {
+    return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
   });
 
   // Test connection parameters that have not been saved.
   fastify.post('/api/database/instances/test-connection', {
     config: { rateLimit: sensitiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('instance:manage')],
-  }, async (request, reply) => {
-    if (hertzBeatMonitoringCutover) return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
-    try {
-      const check = strictBody(request.body as Record<string, unknown>,
-          ['host', 'port', 'username', 'password', 'database_name', 'db_type'], 'POST /api/database/instances/test-connection');
-        if (check.error) return reply.code(400).send(check.error);
-        const { host, port, username, password, database_name, db_type } = check.body as { host: string; port: number; username: string; password: string; database_name?: string; db_type: string };
-      try { assertCreatableDatabaseType(String(db_type)); } catch (error: any) { return reply.code(400).send({ error: error.message }); }
-      const result = await instanceDatabaseService.testConnection({
-        db_type,
-        host,
-        port: Number(port),
-        username,
-        password,
-        database: database_name,
-      });
-      return reply.send(result);
-    } catch (error: any) {
-      return reply.code(500).send({ error: '测试连接失败：' + error.message });
-    }
+  }, async (_request, reply) => {
+    return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
   });
 
   // ========== 服务器管理 API ==========
@@ -1929,134 +1780,28 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // SQL 执行
+  // SQL 执行（已退役：数据库直连仅在 AI 调查中提供）
   fastify.post('/api/database/instances/:id/execute', {
     config: { rateLimit: sensitiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('instance:query'), requireInstanceAccess('read-only')],
-  }, async (request, reply) => {
-    try {
-      if (hertzBeatMonitoringCutover) return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
-      const { id } = request.params as any;
-      const check = strictBody(request.body as Record<string, unknown>,
-          ['sql', 'database'], 'POST /api/database/instances/:id/execute');
-        if (check.error) return reply.code(400).send(check.error);
-        const { sql, database } = check.body;
-      if (!sql) return reply.code(400).send({ error: '缺少参数：sql' });
-
-      const instance = await instanceDatabaseService.getInstanceById(Number(id));
-      if (!instance) return reply.code(404).send({ error: '实例不存在' });
-      const classification = classifySql(String(sql), instance.db_type);
-      if (classification.commandType !== 'read') {
-        return reply.code(409).send({
-          reasonCode: 'NEEDS_APPROVAL',
-          classification: classification.commandType,
-          detail: classification.reasonCode,
-          approvalUrl: '/api/approval/submit',
-        });
-      }
-
-      const user = (request as any).user;
-      const rawIdempotency = request.headers['idempotency-key'];
-      const idempotencyKey = typeof rawIdempotency === 'string' && rawIdempotency.length <= 128
-        ? rawIdempotency
-        : randomUUID();
-      const operation = await operationService.create({
-        actorId: user.userId,
-        origin: 'sql-console',
-        resource: { type: 'database-instance', id: String(id) },
-        commandType: classification.commandType,
-        risk: 'low',
-        idempotencyKey,
-        correlationId: user.requestId,
-      });
-      if (operation.state !== 'queued') {
-        return reply.code(409).send({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: operation.id, state: operation.state });
-      }
-      await operationService.transition(operation.id, 'claimed', 'READ_CLAIMED', user.userId);
-      await operationService.transition(operation.id, 'running', 'READ_STARTED', user.userId);
-      const result = await sqlExecutor.executeSql(Number(id), String(sql), {
-        userId: String(user.userId),
-        username: user.username,
-        ipAddress: request.ip,
-        database: typeof database === 'string' ? database : undefined,
-      });
-      await operationService.transition(
-        operation.id,
-        result.success ? 'succeeded' : 'failed',
-        result.success ? 'READ_SUCCEEDED' : 'READ_FAILED',
-        user.userId,
-        result.success ? { rowCount: result.rowCount ?? 0, durationMs: result.duration_ms ?? 0 } : { error: result.error ?? 'execution_failed' },
-      );
-      if (!result.success) {
-        return reply.code(400).send({ ...result, operationId: operation.id });
-      }
-      return reply.send({ ...result, operationId: operation.id, correlationId: user.requestId });
-    } catch (error: any) {
-      return reply.code(500).send({ error: 'SQL 执行失败：' + error.message });
-    }
+  }, async (_request, reply) => {
+    return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
   });
 
-  // SQL 审批
+  // SQL 审批（已退役：数据库直连仅在 AI 调查中提供）
   fastify.post('/api/approval/submit', {
     config: { rateLimit: sensitiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('instance:query')],
   }, async (request, reply) => {
-    try {
-      const check = strictBody(request.body as Record<string, unknown>,
-          ['instance_id', 'sql_text', 'database_name'], 'POST /api/approval/submit');
-        if (check.error) return reply.code(400).send(check.error);
-        const { instance_id, sql_text, database_name } = check.body;
-      if (!instance_id || !sql_text) return reply.code(400).send({ error: '缺少参数' });
-      const user = (request as any).user;
-      const targetInstanceId = Number(instance_id);
-      if (!hasInstanceAccess(user, targetInstanceId, 'read-write')) return reply.code(403).send({ error: '无权以读写级别访问该实例' });
-      if (hertzBeatMonitoringCutover) return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
-      const instance = await instanceDatabaseService.getInstanceById(targetInstanceId);
-      if (!instance) return reply.code(404).send({ error: '实例不存在' });
-      const classification = classifySql(String(sql_text), instance.db_type);
-      if (classification.commandType === 'read') {
-        return reply.code(400).send({ reasonCode: 'READ_DOES_NOT_REQUIRE_APPROVAL', executeUrl: `/api/database/instances/${targetInstanceId}/execute` });
-      }
-      if (classification.commandType !== 'write' && classification.commandType !== 'ddl') {
-        return reply.code(400).send({ reasonCode: 'SQL_STATEMENT_NOT_APPROVABLE', detail: classification.reasonCode });
-      }
-      const rawIdempotency = request.headers['idempotency-key'];
-      const operation = await operationService.create({
-        actorId: user.userId,
-        origin: 'sql-approval',
-        resource: { type: 'database-instance', id: String(targetInstanceId) },
-        commandType: classification.commandType,
-        risk: classification.commandType === 'ddl' ? 'high' : 'medium',
-        idempotencyKey: typeof rawIdempotency === 'string' && rawIdempotency.length <= 128 ? rawIdempotency : randomUUID(),
-        correlationId: user.requestId,
-      });
-      if (operation.state !== 'queued') return reply.code(409).send({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: operation.id, state: operation.state });
-      try {
-        // Atomically claim the queued operation before LLM evaluation/insertion so
-        // concurrent replays with the same Idempotency-Key never create duplicate approvals.
-        await operationService.transition(operation.id, 'claimed', 'APPROVAL_EVALUATING', user.userId);
-      } catch {
-        return reply.code(409).send({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: operation.id });
-      }
-      let result: Awaited<ReturnType<typeof approvalService.submitForApproval>>;
-      try {
-        result = await approvalService.submitForApproval({
-          instance_id: targetInstanceId,
-          sql_text: String(sql_text),
-          submitted_by: user.userId,
-          target_database: typeof database_name === 'string' ? database_name : undefined,
-          operation_id: operation.id,
-        });
-      } catch (submitError) {
-        await operationService.transition(operation.id, 'unknown', 'APPROVAL_SUBMIT_FAILED', user.userId).catch(() => undefined);
-        throw submitError;
-      }
-      if (result.request_id) await operationService.setApproval(operation.id, result.request_id);
-      await operationService.transition(operation.id, 'waiting_approval', 'NEEDS_APPROVAL', user.userId, { approvalRequestId: result.request_id ?? null, commandType: classification.commandType });
-      return reply.send({ ...result, operationId: operation.id, correlationId: user.requestId });
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
+    const check = strictBody(request.body as Record<string, unknown>,
+      ['instance_id', 'sql_text', 'database_name'], 'POST /api/approval/submit');
+    if (check.error) return reply.code(400).send(check.error);
+    const { instance_id, sql_text } = check.body;
+    if (!instance_id || !sql_text) return reply.code(400).send({ error: '缺少参数' });
+    const user = (request as any).user;
+    const targetInstanceId = Number(instance_id);
+    if (!hasInstanceAccess(user, targetInstanceId, 'read-write')) return reply.code(403).send({ error: '无权以读写级别访问该实例' });
+    return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
   });
 
   async function requireApprovalAccess(request: any, reply: any, approvalId: number, minLevel: 'read-only' | 'read-write' = 'read-only') {
@@ -2088,6 +1833,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       if (execute_ids !== undefined && (!Array.isArray(execute_ids)
         || !execute_ids.every((id) => uniqueIds.includes(id)))) {
         return reply.code(400).send({ error: 'execute_ids 必须是 ids 的子集' });
+      }
+      if (action === 'approve' && (!execute_ids || execute_ids.length > 0)) {
+        return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
       }
       const items = uniqueIds.map(id => ({
         id,
@@ -2153,6 +1901,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         const { action, notes, execute_after_approve } = check.body as { action: string; notes?: string; execute_after_approve?: boolean };
       if (!action || !['approve', 'reject'].includes(String(action))) {
         return reply.code(400).send({ error: 'action 必须是 approve 或 reject' });
+      }
+      if (action === 'approve' && execute_after_approve !== false) {
+        return reply.code(409).send({ success: false, error: 'DATABASE_INVESTIGATION_ONLY' });
       }
       const user = (request as any).user;
       const result = await approvalService.reviewRequest(Number(id), {
@@ -2339,79 +2090,19 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 获取实例指标
-  fastify.get('/api/database/instances/:id/metrics', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
-    if (hertzBeatMonitoringCutover) return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER });
-    try {
-      const { id } = request.params as any;
-      const resource = { type: 'instance' as const, id: Number(id) };
-      const semantic = await metricConsumerService.query((request as any).user, { resource, view: 'all' });
-      return reply.send({ source_contract: 'metrics', semantic_metrics: semantic });
-    } catch (error: any) {
-      reply.code(503).send({ error: 'METRIC_QUERY_UNAVAILABLE' });
-    }
+  // 获取实例指标（已退役：使用 HertzBeat 指标接口）
+  fastify.get('/api/database/instances/:id/metrics', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
+    return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER });
   });
 
-  // 获取实例历史指标
-  fastify.get('/api/database/instances/:id/metrics/history', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only'), instanceHistoryContext] }, async (request, reply) => {
-    if (hertzBeatMonitoringCutover) return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER });
-    try {
-      const { id } = request.params as any;
-      const { period = '1h', interval = '5m', metrics } = request.query as { period?: string; interval?: string; metrics?: string };
-
-      // 验证参数范围
-      const validPeriods = ['1h', '6h', '24h', '7d'];
-      const validIntervals = ['1m', '5m', '15m', '1h'];
-      if (!validPeriods.includes(period)) {
-        return reply.code(400).send({ error: `period 必须为 ${validPeriods.join('/')} 之一` });
-      }
-      if (!validIntervals.includes(interval)) {
-        return reply.code(400).send({ error: `interval 必须为 ${validIntervals.join('/')} 之一` });
-      }
-
-      const metricIds = metrics ? metrics.split(',').map(s => s.trim()).filter(Boolean) : undefined;
-      // Validate metric IDs early — reject non-alphanumeric chars to prevent SQL injection
-      if (metricIds) {
-        const INVALID = metricIds.find(id => !/^[a-z][a-z0-9_.]{0,127}$/.test(id));
-        if (INVALID) return reply.code(400).send({ error: `无效的指标 ID: ${INVALID}` });
-      }
-      const resource = { type: 'instance' as const, id: Number(id) };
-      const periodMs = { '1h': 3600000, '6h': 21600000, '24h': 86400000, '7d': 604800000 }[period]!;
-      const bucketMs = { '1m': 60000, '5m': 300000, '15m': 900000, '1h': 3600000 }[interval]!;
-      const to = new Date().toISOString();
-      const from = new Date(Date.parse(to) - periodMs).toISOString();
-      const semantic = await metricConsumerService.query((request as any).user, { resource, view: 'all', from, to, bucket_ms: bucketMs,
-        ...(metricIds?.length ? {metric_ids:metricIds} : {}) });
-      return reply.send({ source_contract: 'metrics', semantic_metrics: semantic });
-    } catch (error: any) {
-      reply.code(503).send({ error: 'METRIC_QUERY_UNAVAILABLE' });
-    }
+  // 获取实例历史指标（已退役：使用 HertzBeat 指标接口）
+  fastify.get('/api/database/instances/:id/metrics/history', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only'), instanceHistoryContext] }, async (_request, reply) => {
+    return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER });
   });
 
-  // 获取数据库对象树（SQL 控制台用）
-  // List all databases for an instance (for database selector dropdown)
-  fastify.get('/api/database/instances/:id/databases', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
-    if (hertzBeatMonitoringCutover) return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
-    const { id } = request.params as any;
-    try {
-      const instanceId = Number(id);
-      if (!databaseService.getConnection(instanceId)) {
-        await databaseService.ensureConnectionAlive(instanceId);
-      }
-      const conn = databaseService.getConnection(instanceId);
-      if (!conn) return reply.send([]);
-      if (conn.db_type === 'postgresql' && conn.pgClient) {
-        const res = await conn.pgClient.query('SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname');
-        return reply.send((res.rows || []).map((r: any) => r.datname));
-      } else if (conn.pool) {
-        const [rows] = await conn.pool.query('SHOW DATABASES') as any;
-        return reply.send(rows.map((r: any) => r.Database));
-      } else {
-        return reply.send([]);
-      }
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
+  // 获取数据库列表（已退役：数据库直连仅在 AI 调查中提供）
+  fastify.get('/api/database/instances/:id/databases', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
+    return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
   });
 
   // 查询历史（SQL 控制台用）— 数据库持久化版本
@@ -2747,101 +2438,42 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 获取容量数据库明细
-  fastify.get('/api/database/instances/:id/capacity/databases', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
-    if (hertzBeatMonitoringCutover) return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
-    try {
-      const { id } = request.params as any;
-      const databases = await metricsDatabaseService.getCapacityDatabases(Number(id));
-      return reply.send({ databases });
-    } catch {
-      return reply.code(503).send({ error: 'SOURCE_CAPACITY_DETAILS_READ_FAILED' });
-    }
+  // 获取容量数据库明细（已退役：使用 HertzBeat 容量采样）
+  fastify.get('/api/database/instances/:id/capacity/databases', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
+    return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
   });
 
-  // 手动触发容量采集
+  // 手动触发容量采集（已退役：监控采集统一由 HertzBeat 承担）
   fastify.post('/api/database/instances/:id/capacity/collect', {
     preHandler: [verifyToken, requirePermission('instance:manage'), requireInstanceAccess('read-write')],
-    handler: async (request, reply) => {
-      if (hertzBeatMonitoringCutover) return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-      try {
-        const { id } = request.params as any;
-        const capacity = await databaseService.getCapacityInfo(Number(id));
-        if (!capacity) {
-          return reply.code(404).send({ error: '无法获取容量信息' });
-        }
-        if (!Number.isFinite(capacity.total_size_gb)) {
-          return reply.code(503).send({ error: 'SOURCE_CAPACITY_UNAVAILABLE' });
-        }
-        const totalTableCount = capacity.databases
-          ? capacity.databases.reduce((sum: number, db: any) => sum + (db.table_count || 0), 0)
-          : 0;
-        const result = await metricsDatabaseService.recordCapacity({
-          instance_id: Number(id),
-          total_size_gb: capacity.total_size_gb,
-          db_count: capacity.databases?.length || 0,
-          table_count: totalTableCount,
-          databases: capacity.databases || [],
-        });
-        if (result.success) {
-          return reply.send({ success: true, data: { total_size_gb: capacity.total_size_gb, db_count: capacity.databases?.length, table_count: totalTableCount } });
-        } else {
-          return reply.code(503).send({ error: 'SOURCE_CAPACITY_STORE_FAILED' });
-        }
-      } catch {
-        return reply.code(503).send({ error: 'SOURCE_CAPACITY_STORE_FAILED' });
-      }
+    handler: async (_request, reply) => {
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     }
   });
 
-  // ========== 采集任务管理 API ==========
+  // ========== 采集任务管理 API（已退役：常态采集统一由 HertzBeat 承担）==========
 
   // 启动采集任务
   fastify.post('/api/collector/start', {
     preHandler: [verifyToken, requirePermission('collector:manage'), requireUnrestrictedInstanceAccess(), requireWorker],
-    handler: async (request, reply) => {
-      const { type } = request.body as { type?: 'metrics' | 'slowQueries' | 'capacity' | 'all' };
-      try {
-        if (type === 'all' || !type) {
-          reply.code(409).send({error:'METRIC_GLOBAL_CONTROL_REQUIRES_RESTART', configuration:'METRICS_COLLECTION_ENABLED'});
-        } else {
-          // 单个任务启动（需要扩展 monitorCollector）
-          reply.code(400).send({ error: '暂不支持单独启动特定任务类型' });
-        }
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
+    handler: async (_request, reply) => {
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     }
   });
 
   // 停止采集任务
   fastify.post('/api/collector/stop', {
     preHandler: [verifyToken, requirePermission('collector:manage'), requireUnrestrictedInstanceAccess(), requireWorker],
-    handler: async (request, reply) => {
-      const { type } = request.body as { type?: 'metrics' | 'slowQueries' | 'capacity' | 'all' };
-      try {
-        if (type === 'all' || !type) {
-          reply.code(409).send({error:'METRIC_GLOBAL_CONTROL_REQUIRES_RESTART', configuration:'METRICS_COLLECTION_ENABLED'});
-        } else {
-          reply.code(400).send({ error: '暂不支持单独停止特定任务类型' });
-        }
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
+    handler: async (_request, reply) => {
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     }
   });
 
   // 获取采集状态
   fastify.get('/api/collector/status', {
     preHandler: [verifyToken, requirePermission('collector:view')],
-    handler: async (request, reply) => {
-      try {
-        return reply.send({ source_contract: 'metrics', ...(metricLifecycle?.status() ?? {
-          enabled: false, running: false, tick_in_flight: false, configuration: 'METRICS_COLLECTION_ENABLED',
-        }) });
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
+    handler: async (_request, reply) => {
+      return reply.send({ source_contract: 'hertzbeat', enabled: false, running: false, tick_in_flight: false });
     }
   });
 
@@ -3279,169 +2911,61 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         const rules = await alertDatabaseService.getAlertRules(
           enabled === 'true' || enabled === 'false' ? enabled === 'true' : undefined
         );
-        reply.send(filterAlertRulesForActor((request as any).user, rules));
+        return reply.send(filterAlertRulesForActor((request as any).user, rules));
       } catch (error: any) {
-        reply.code(500).send({ error: error.message });
+        return reply.code(500).send({ error: error.message });
       }
     }
   });
 
-  // 创建告警规则
+  // 创建告警规则（本地告警评估已退役：规则统一由 HertzBeat 管理，仅保留历史只读查询）
   fastify.post('/api/alert-rules', {
     preHandler: [verifyToken, requirePermission('alert:manage')],
     handler: async (request, reply) => {
       try {
-        const data = request.body as any;
+        const data = (request.body ?? {}) as any;
         const instanceIds = validateAlertRuleInstanceIds(request, reply, data.instance_ids ?? null);
-        if (instanceIds === undefined) return;
-        // D-14: 验证 metric_name 存在于旧注册表或已审核语义指标目录，且可采集
-        let metricDef: any = null;
-        if (data.metric_name) {
-          metricDef = findAlertMetric(data.metric_name, data.target_type || 'instance');
-          if (!metricDef) {
-            reply.code(400).send({ error: `指标 "${data.metric_name}" 不存在` });
-            return;
-          }
-          if (!metricDef.is_collected) {
-            reply.code(400).send({ error: `指标 "${data.metric_name}" 未启用采集，无法创建告警规则` });
-            return;
-          }
-        }
-        // #256: ratios are 0–1 (0.80/0.90/0.95); byte metrics keep absolute integers.
-        const thresholdViolation = validateAlertThresholdUnits({
-          metricId: data.metric_name,
-          unit: metricDef?.unit,
-          threshold: data.threshold,
-          threshold_template: data.threshold_template,
-        });
-        if (thresholdViolation) {
-          reply.code(400).send({ error: thresholdViolation.message, code: thresholdViolation.code });
-          return;
-        }
-        const result = await alertDatabaseService.createAlertRule({
-          name: data.name,
-          description: data.description,
-          metric_name: data.metric_name,
-          operator: data.operator,
-          threshold: Number(data.threshold),
-          duration_seconds: data.duration_seconds,
-          severity: data.severity,
-          notification_channels: data.notification_channels,
-          threshold_type: data.threshold_type,
-          threshold_template: data.threshold_template,
-          dynamic_config: data.dynamic_config,
-          silence_minutes: data.silence_minutes,
-          db_types: data.db_types === undefined ? (metricDef?.db_types ?? null) : data.db_types,
-          instance_ids: instanceIds,
-          template_id: data.template_id ?? null,
-          target_type: data.target_type || 'instance',
-          server_id: data.server_id ?? null,
-          network_device_id: data.network_device_id ?? null,
-          created_by: (request as any).user?.userId,
-        });
-        if (result.success) {
-          reply.send({ id: result.ruleId, message: '创建成功' });
-        } else {
-          reply.code(400).send({ error: result.error });
-        }
+        if (instanceIds === undefined) return reply;
+        reply.header('Cache-Control', 'private, no-store');
+        return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
       } catch (error: any) {
-        reply.code(500).send({ error: error.message });
+        return reply.code(500).send({ error: error.message });
       }
     }
   });
 
-  // 更新告警规则
+  // 更新告警规则（本地告警评估已退役）
   fastify.put('/api/alert-rules/:id', {
     preHandler: [verifyToken, requirePermission('alert:manage')],
     handler: async (request, reply) => {
       try {
         const { id } = request.params as any;
-        const data = request.body as any;
+        const data = (request.body ?? {}) as any;
         const existingRule = await requireAlertRuleAccess(request, reply, Number(id));
-        if (!existingRule) return;
-        let instanceIds: number[] | null | undefined;
+        if (!existingRule) return reply;
         if (data.instance_ids !== undefined) {
-          instanceIds = validateAlertRuleInstanceIds(request, reply, data.instance_ids);
-          if (instanceIds === undefined) return;
+          const instanceIds = validateAlertRuleInstanceIds(request, reply, data.instance_ids);
+          if (instanceIds === undefined) return reply;
         }
-        // D-14: 验证 metric_name 存在于旧注册表或已审核语义指标目录，且可采集
-        if (data.metric_name || data.target_type !== undefined) {
-          const metricName = data.metric_name ?? existingRule.metric_name;
-          const def = findAlertMetric(metricName, data.target_type ?? existingRule.target_type ?? 'instance');
-          if (!def) {
-            reply.code(400).send({ error: `指标 "${metricName}" 不存在` });
-            return;
-          }
-          if (!def.is_collected) {
-            reply.code(400).send({ error: `指标 "${metricName}" 未启用采集，无法更新告警规则` });
-            return;
-          }
-        }
-        // #256: re-check unit semantics whenever a threshold-bearing field is written.
-        if (data.metric_name !== undefined || data.target_type !== undefined
-          || data.threshold !== undefined || data.threshold_template !== undefined) {
-          const metricName = data.metric_name ?? existingRule.metric_name;
-          const thresholdMetric = findAlertMetric(metricName, data.target_type ?? existingRule.target_type ?? 'instance');
-          const thresholdViolation = validateAlertThresholdUnits({
-            metricId: metricName,
-            unit: thresholdMetric?.unit,
-            threshold: data.threshold !== undefined ? data.threshold : existingRule.threshold,
-            threshold_template: data.threshold_template !== undefined ? data.threshold_template : existingRule.threshold_template,
-          });
-          if (thresholdViolation) {
-            reply.code(400).send({ error: thresholdViolation.message, code: thresholdViolation.code });
-            return;
-          }
-        }
-        // 只传请求体中实际存在的字段，避免 Number(undefined) → NaN 污染数据库
-        const updateData: Record<string, any> = {};
-        if (data.name !== undefined) updateData.name = data.name;
-        if (data.description !== undefined) updateData.description = data.description;
-        if (data.metric_name !== undefined) updateData.metric_name = data.metric_name;
-        if (data.operator !== undefined) updateData.operator = data.operator;
-        if (data.threshold !== undefined) updateData.threshold = Number(data.threshold);
-        if (data.duration_seconds !== undefined) updateData.duration_seconds = data.duration_seconds;
-        if (data.severity !== undefined) updateData.severity = data.severity;
-        if (data.enabled !== undefined) updateData.enabled = data.enabled;
-        if (data.notification_channels !== undefined) updateData.notification_channels = data.notification_channels;
-        if (data.threshold_type !== undefined) updateData.threshold_type = data.threshold_type;
-        if (data.threshold_template !== undefined) updateData.threshold_template = data.threshold_template;
-        if (data.dynamic_config !== undefined) updateData.dynamic_config = data.dynamic_config;
-        if (data.silence_minutes !== undefined) updateData.silence_minutes = data.silence_minutes;
-        if (data.db_types !== undefined) updateData.db_types = data.db_types;
-        if (data.instance_ids !== undefined) updateData.instance_ids = instanceIds;
-        if (data.template_id !== undefined) updateData.template_id = data.template_id;
-        if (data.target_type !== undefined) updateData.target_type = data.target_type;
-        if (data.server_id !== undefined) updateData.server_id = data.server_id;
-        if (data.network_device_id !== undefined) updateData.network_device_id = data.network_device_id;
-
-        const result = await alertDatabaseService.updateAlertRule(Number(id), updateData);
-        if (result.success) {
-          reply.send({ message: '更新成功' });
-        } else {
-          reply.code(400).send({ error: result.error });
-        }
+        reply.header('Cache-Control', 'private, no-store');
+        return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
       } catch (error: any) {
-        reply.code(500).send({ error: error.message });
+        return reply.code(500).send({ error: error.message });
       }
     }
   });
 
-  // 删除告警规则
+  // 删除告警规则（保留历史规则只读归档）
   fastify.delete('/api/alert-rules/:id', {
     preHandler: [verifyToken, requirePermission('alert:manage')],
     handler: async (request, reply) => {
       try {
         const { id } = request.params as any;
-        if (!await requireAlertRuleAccess(request, reply, Number(id))) return;
-        const result = await alertDatabaseService.deleteAlertRule(Number(id));
-        if (result.success) {
-          reply.send({ message: '删除成功' });
-        } else {
-          reply.code(400).send({ error: result.error });
-        }
+        if (!await requireAlertRuleAccess(request, reply, Number(id))) return reply;
+        reply.header('Cache-Control', 'private, no-store');
+        return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
       } catch (error: any) {
-        reply.code(500).send({ error: error.message });
+        return reply.code(500).send({ error: error.message });
       }
     }
   });
@@ -3458,9 +2982,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
           target_type: target_type || undefined,
           enabled: enabled === 'true' || enabled === 'false' ? enabled === 'true' : undefined,
         });
-        reply.send(templates);
+        return reply.send(templates);
       } catch (error: any) {
-        reply.code(500).send({ error: error.message });
+        return reply.code(500).send({ error: error.message });
       }
     }
   });
@@ -3475,125 +2999,54 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         if (!template) {
           return reply.code(404).send({ error: '模板不存在' });
         }
-        reply.send(template);
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 创建告警模板
-  fastify.post('/api/alert-rule-templates', {
-    preHandler: [verifyToken, requirePermission('alert:manage')],
-    handler: async (request, reply) => {
-      try {
-        if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body)) {
-          return reply.code(400).send({ error: '模板必须是对象' });
-        }
-        const data = request.body as any;
-        const check = strictBody(request.body as Record<string, unknown>,
-          ['name', 'description', 'target_type', 'metric_name', 'operator', 'threshold_template',
-           'duration_seconds', 'severity', 'silence_minutes', 'enabled'], 'POST /api/alert-rule-templates');
-        if (check.error) return reply.code(400).send(check.error);
-        const result = await alertRuleTemplateService.createTemplate({
-          name: data.name,
-          description: data.description,
-          target_type: data.target_type,
-          metric_name: data.metric_name,
-          operator: data.operator,
-          threshold_template: data.threshold_template,
-          duration_seconds: data.duration_seconds,
-          severity: data.severity,
-          silence_minutes: data.silence_minutes ?? 5,
-          enabled: data.enabled !== undefined ? data.enabled : true,
-          created_by: (request as any).user?.userId,
-        });
-        if (result.success) {
-          reply.send({ id: result.id, message: '创建成功' });
-        } else {
-          reply.code(400).send({ error: result.error });
-        }
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 更新告警模板
-  fastify.put('/api/alert-rule-templates/:id', {
-    preHandler: [verifyToken, requirePermission('alert:manage')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body)) {
-          return reply.code(400).send({ error: '模板必须是对象' });
-        }
-        const data = request.body as any;
-        const updateData: Record<string, any> = {};
-        if (data.name !== undefined) updateData.name = data.name;
-        if (data.description !== undefined) updateData.description = data.description;
-        if (data.target_type !== undefined) updateData.target_type = data.target_type;
-        if (data.metric_name !== undefined) updateData.metric_name = data.metric_name;
-        if (data.operator !== undefined) updateData.operator = data.operator;
-        if (data.threshold_template !== undefined) updateData.threshold_template = data.threshold_template;
-        if (data.duration_seconds !== undefined) updateData.duration_seconds = data.duration_seconds;
-        if (data.severity !== undefined) updateData.severity = data.severity;
-        if (data.silence_minutes !== undefined) updateData.silence_minutes = data.silence_minutes;
-        if (data.enabled !== undefined) updateData.enabled = data.enabled;
-
-        const result = await alertRuleTemplateService.updateTemplate(Number(id), updateData);
-        if (result.success) {
-          reply.send({ message: '更新成功' });
-        } else {
-          reply.code(400).send({ error: result.error });
-        }
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 删除告警模板
-  fastify.delete('/api/alert-rule-templates/:id', {
-    preHandler: [verifyToken, requirePermission('alert:manage')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        const result = await alertRuleTemplateService.deleteTemplate(Number(id));
-        if (result.success) {
-          reply.send({ message: '删除成功' });
-        } else {
-          reply.code(400).send({ error: result.error });
-        }
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 告警引擎状态
-  fastify.get('/api/alert-engine/status', {
-    preHandler: [verifyToken, requirePermission('alert:view')],
-    handler: async (request, reply) => {
-      try {
-        return reply.send(alertEngine.getEvaluationStatus());
+        return reply.send(template);
       } catch (error: any) {
         return reply.code(500).send({ error: error.message });
       }
     }
   });
 
-  // 手动触发告警评估
+  // 创建告警模板（本地告警评估已退役）
+  fastify.post('/api/alert-rule-templates', {
+    preHandler: [verifyToken, requirePermission('alert:manage')],
+    handler: async (_request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
+    }
+  });
+
+  // 更新告警模板（本地告警评估已退役）
+  fastify.put('/api/alert-rule-templates/:id', {
+    preHandler: [verifyToken, requirePermission('alert:manage')],
+    handler: async (_request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
+    }
+  });
+
+  // 删除告警模板（本地告警评估已退役）
+  fastify.delete('/api/alert-rule-templates/:id', {
+    preHandler: [verifyToken, requirePermission('alert:manage')],
+    handler: async (_request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
+    }
+  });
+
+  // 告警引擎状态（已退役：告警规则评估统一由 HertzBeat 承担）
+  fastify.get('/api/alert-engine/status', {
+    preHandler: [verifyToken, requirePermission('alert:view')],
+    handler: async (_request, reply) => {
+      return reply.send({ running: false, enabled: false, source: 'hertzbeat' });
+    }
+  });
+
+  // 手动触发告警评估（已退役）
   fastify.post('/api/alert-engine/evaluate', {
     preHandler: [verifyToken, requirePermission('alert:manage'), requireUnrestrictedInstanceAccess()],
-    handler: async (request, reply) => {
-      try {
-        if (hertzBeatMonitoringCutover) return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-        const result = await alertEngine.triggerEvaluation();
-        reply.send(result);
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
+    handler: async (_request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     }
   });
 
@@ -4607,107 +4060,18 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // ========== 实例表结构直接查询（SHOW TABLES / DESCRIBE）==========
+  // ========== 实例表结构直接查询（已退役：数据库直连仅在 AI 调查中提供）==========
 
-  // 获取实例所有表（SHOW TABLES）
-  fastify.get('/api/database/instances/:id/tables', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
-    if (hertzBeatMonitoringCutover) return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
-    try {
-      const { id } = request.params as any;
-      const conn = databaseService.getConnection(Number(id));
-      if (!conn) return reply.code(404).send({ error: '实例连接不存在' });
-      if (conn.db_type === 'mysql') {
-        if (!conn.pool) return reply.code(500).send({ error: 'MySQL 连接池未初始化' });
-        const [rows] = await conn.pool.execute(
-          `SELECT TABLE_NAME, TABLE_COMMENT, TABLE_ROWS, DATA_LENGTH, CREATE_TIME, UPDATE_TIME
-           FROM information_schema.TABLES
-           WHERE TABLE_SCHEMA = (SELECT DATABASE()) AND TABLE_TYPE = 'BASE TABLE'
-           ORDER BY TABLE_NAME`
-        );
-        reply.send({ tables: rows });
-      } else if (conn.db_type === 'postgresql') {
-        const result = await conn.pgClient!.query(
-          `SELECT tablename AS TABLE_NAME, obj_description(relfilenode, 'pg_class') AS TABLE_COMMENT
-           FROM pg_catalog.pg_tables
-           WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
-           ORDER BY tablename`
-        );
-        reply.send({ tables: result.rows });
-      } else {
-        reply.code(400).send({ error: '不支持的数据库类型: ' + conn.db_type });
-      }
-    } catch (error: any) {
-      reply.code(500).send({ error: '获取表列表失败：' + error.message });
-    }
+  fastify.get('/api/database/instances/:id/tables', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
+    return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
   });
 
-  // 获取表结构详情（DESCRIBE）
-  fastify.get('/api/database/instances/:id/tables/:tableName/describe', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
-    if (hertzBeatMonitoringCutover) return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
-    try {
-      const { id, tableName } = request.params as any;
-      const conn = databaseService.getConnection(Number(id));
-      if (!conn) return reply.code(404).send({ error: '实例连接不存在' });
-      if (conn.db_type === 'mysql') {
-        if (!conn.pool) return reply.code(500).send({ error: 'MySQL 连接池未初始化' });
-        const [rows] = await conn.pool.execute(
-          `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT, ORDINAL_POSITION
-           FROM information_schema.COLUMNS
-           WHERE TABLE_SCHEMA = (SELECT DATABASE()) AND TABLE_NAME = ?
-           ORDER BY ORDINAL_POSITION`,
-          [tableName]
-        );
-        reply.send({ columns: rows });
-      } else if (conn.db_type === 'postgresql') {
-        const result = await conn.pgClient!.query(
-          `SELECT column_name, data_type, is_nullable, column_default, character_maximum_length, ordinal_position
-           FROM information_schema.columns
-           WHERE table_name = $1 AND table_schema NOT IN ('pg_catalog', 'information_schema')
-           ORDER BY ordinal_position`,
-          [tableName]
-        );
-        reply.send({ columns: result.rows });
-      } else {
-        reply.code(400).send({ error: '不支持的数据库类型: ' + conn.db_type });
-      }
-    } catch (error: any) {
-      reply.code(500).send({ error: '获取表结构失败：' + error.message });
-    }
+  fastify.get('/api/database/instances/:id/tables/:tableName/describe', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
+    return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
   });
 
-  // 获取表索引信息（SHOW INDEX）
-  fastify.get('/api/database/instances/:id/tables/:tableName/indexes', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
-    if (hertzBeatMonitoringCutover) return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
-    try {
-      const { id, tableName } = request.params as any;
-      const conn = databaseService.getConnection(Number(id));
-      if (!conn) return reply.code(404).send({ error: '实例连接不存在' });
-      if (conn.db_type === 'mysql') {
-        if (!conn.pool) return reply.code(500).send({ error: 'MySQL 连接池未初始化' });
-        const [rows] = await conn.pool.execute(
-          `SELECT TABLE_NAME, NON_UNIQUE, INDEX_NAME, SEQ_IN_INDEX, COLUMN_NAME, COLLATION,
-                  CARDINALITY, SUB_PART, PACKED, NULLABLE, INDEX_TYPE, COMMENT, INDEX_COMMENT
-           FROM information_schema.STATISTICS
-           WHERE TABLE_SCHEMA = (SELECT DATABASE()) AND TABLE_NAME = ?
-           ORDER BY INDEX_NAME, SEQ_IN_INDEX`,
-          [tableName]
-        );
-        reply.send({ indexes: rows });
-      } else if (conn.db_type === 'postgresql') {
-        const result = await conn.pgClient!.query(
-          `SELECT schemaname, tablename, indexname, indexdef, tablespace
-           FROM pg_catalog.pg_indexes
-           WHERE tablename = $1 AND schemaname NOT IN ('pg_catalog', 'information_schema')
-           ORDER BY indexname`,
-          [tableName]
-        );
-        reply.send({ indexes: result.rows });
-      } else {
-        reply.code(400).send({ error: '不支持的数据库类型: ' + conn.db_type });
-      }
-    } catch (error: any) {
-      reply.code(500).send({ error: '获取索引信息失败：' + error.message });
-    }
+  fastify.get('/api/database/instances/:id/tables/:tableName/indexes', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
+    return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
   });
 
   // ========== 表结构管理 API ==========
@@ -4831,9 +4195,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const metrics = target_type
         ? metricRegistry.getByTargetType(target_type)
         : metricRegistry.getAll();
-      reply.send(metrics);
+      return reply.send(metrics);
     } catch (error: any) {
-      reply.code(500).send({ error: error.message });
+      return reply.code(500).send({ error: error.message });
     }
   });
 
@@ -4844,12 +4208,11 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       if (!targetType) return reply.code(400).send({ error: '无效的指标目标类型' });
       const metric = metricRegistry.getById(id, targetType);
       if (!metric) {
-        reply.code(404).send({ error: `指标 ${id} 未找到` });
-        return;
+        return reply.code(404).send({ error: `指标 ${id} 未找到` });
       }
-      reply.send(metric);
+      return reply.send(metric);
     } catch (error: any) {
-      reply.code(500).send({ error: error.message });
+      return reply.code(500).send({ error: error.message });
     }
   });
 
@@ -4857,144 +4220,51 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     try {
       const { type } = request.params as any;
       const metrics = metricRegistry.getByDbType(type);
-      reply.send(metrics);
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
-  });
-
-  // --- 指标注册表写操作 (3 条) ---
-  fastify.post('/api/metrics/registry', { preHandler: [verifyToken, requirePermission('metric:write')] }, async (request, reply) => {
-    try {
-      const body = request.body as any;
-      const targetType = metricTargetType(body.target_type);
-      if (!targetType) {
-        reply.code(400).send({ error: '无效的指标目标类型' });
-        return;
-      }
-      // 验证必填字段
-      if (!body.id || !body.name || !body.unit || !body.db_types || !body.aggregation || body.default_interval === undefined) {
-        reply.code(400).send({ error: '缺少必填字段: id, name, unit, db_types, aggregation, default_interval' });
-        return;
-      }
-      // SQL 白名单校验 (D-12) — validate each DB type's SQL in collection_sqls
-      if (body.collection_sqls) {
-        const { validateSqlIsSelectOnly } = await import('./src/sql-validator.js');
-        for (const [dbType, sql] of Object.entries(body.collection_sqls as Record<string, string>)) {
-          const validation = validateSqlIsSelectOnly(sql as string);
-          if (!validation.valid) {
-            reply.code(400).send({ error: `SQL 验证失败 [${dbType}]: ${validation.error}` });
-            return;
-          }
-        }
-      }
-      const result = await metricDatabaseService.createMetric({ ...body, target_type: targetType });
-      if (!result.success) {
-        reply.code(400).send(result);
-        return;
-      }
-      await metricRegistry.refreshFromDB();
-      reply.code(201).send(result);
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.put('/api/metrics/registry/:id', { preHandler: [verifyToken, requirePermission('metric:write')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const body = request.body as any;
-      const targetType = metricTargetType((request.query as { target_type?: string }).target_type ?? body.target_type);
-      if (!targetType) return reply.code(400).send({ error: '无效的指标目标类型' });
-      // SQL 白名单校验 (D-12) — validate each DB type's SQL
-      if (body.collection_sqls) {
-        const { validateSqlIsSelectOnly } = await import('./src/sql-validator.js');
-        for (const [dbType, sql] of Object.entries(body.collection_sqls as Record<string, string>)) {
-          const validation = validateSqlIsSelectOnly(sql as string);
-          if (!validation.valid) {
-            reply.code(400).send({ error: `SQL 验证失败 [${dbType}]: ${validation.error}` });
-            return;
-          }
-        }
-      }
-      const result = await metricDatabaseService.updateMetric(id, body, targetType);
-      if (!result.success) {
-        reply.code(result.reason === 'not_found' ? 404 : 400).send(result);
-        return;
-      }
-      await metricRegistry.refreshFromDB();
-      reply.send(result);
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.delete('/api/metrics/registry/:id', { preHandler: [verifyToken, requirePermission('metric:write')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const targetType = metricTargetType((request.query as { target_type?: string }).target_type);
-      if (!targetType) return reply.code(400).send({ error: '无效的指标目标类型' });
-      const result = await metricDatabaseService.deleteMetricWithRefCheck(id, targetType);
-      if (!result.success) {
-        if (result.reason === 'builtin') {
-          reply.code(403).send({ error: '预定义指标不可删除' });
-          return;
-        }
-        if (result.reason === 'has_alerts') {
-          reply.code(400).send({
-            error: '该指标被告警规则引用，无法删除',
-            referencedBy: result.referencedBy,
-          });
-          return;
-        }
-        if (result.reason === 'not_found') {
-          reply.code(404).send({ error: '指标未找到' });
-          return;
-        }
-        reply.code(400).send(result);
-        return;
-      }
-      await metricRegistry.refreshFromDB();
-      reply.send({ success: true });
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
-  });
-
-  // --- AI SQL 生成 (Phase 106, D-10) ---
-  fastify.post('/api/metrics/generate-sql', {
-    preHandler: [verifyToken, requirePermission('metric:write')],
-  }, async (request, reply) => {
-    try {
-      const check = strictBody(request.body as Record<string, unknown>,
-          ['db_type', 'description', 'instance_id'], 'POST /api/metrics/generate-sql');
-        if (check.error) return reply.code(400).send(check.error);
-        const { db_type, description, instance_id } = check.body as { db_type?: string; description?: string; instance_id?: number };
-      if (!description) {
-        reply.code(400).send({ error: '请提供指标描述' });
-        return;
-      }
-      if (instance_id && !hasInstanceAccess((request as any).user, Number(instance_id), 'read-only')) {
-        return reply.code(403).send({ error: '无权访问该实例' });
-      }
-      const { generateCollectionSql } = await import('./src/sql-generator.js');
-      const result = await generateCollectionSql(db_type || 'mysql', description, instance_id ? Number(instance_id) : undefined);
-      if (result.error) {
-        return reply.code(400).send(result);
-      }
-      return reply.send(result);
+      return reply.send(metrics);
     } catch (error: any) {
       return reply.code(500).send({ error: error.message });
     }
+  });
+
+  // --- 指标注册表写操作（已随 HertzBeat 监控切换退役，保留只读查询） ---
+  fastify.post('/api/metrics/registry', { preHandler: [verifyToken, requirePermission('metric:write')] }, async (_request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
+  });
+
+  fastify.put('/api/metrics/registry/:id', { preHandler: [verifyToken, requirePermission('metric:write')] }, async (_request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
+  });
+
+  fastify.delete('/api/metrics/registry/:id', { preHandler: [verifyToken, requirePermission('metric:write')] }, async (_request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
+  });
+
+  // --- AI 采集 SQL 生成（已随 HertzBeat 监控切换退役） ---
+  fastify.post('/api/metrics/generate-sql', {
+    preHandler: [verifyToken, requirePermission('metric:write')],
+  }, async (request, reply) => {
+    const body = request.body as { instance_id?: unknown } | null;
+    if (body?.instance_id !== undefined && body?.instance_id !== null) {
+      const instanceId = Number(body.instance_id);
+      if (Number.isSafeInteger(instanceId) && instanceId > 0
+        && !hasInstanceAccess((request as any).user, instanceId, 'read-only')) {
+        return reply.code(403).send({ error: '无权访问该实例' });
+      }
+    }
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
   });
 
   // --- 基线计算 (2 条) ---
   fastify.post('/api/baseline/compute', { preHandler: [verifyToken, requirePermission('baseline:manage'), requireUnrestrictedInstanceAccess()] }, async (request, reply) => {
     try {
       const result = await baselineCalculator.computeAllBaselines();
-      reply.send({ success: true, ...result });
+      return reply.send({ success: true, ...result });
     } catch (error: any) {
-      reply.code(500).send({ error: error.message });
+      return reply.code(500).send({ error: error.message });
     }
   });
 
@@ -5003,18 +4273,17 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const { instanceId, metricName } = request.params as any;
       const baseline = await baselineCalculator.getCachedBaseline(Number(instanceId), metricName);
       if (!baseline) {
-        reply.code(404).send({ error: '基线未找到' });
-        return;
+        return reply.code(404).send({ error: '基线未找到' });
       }
-      reply.send(baseline);
+      return reply.send(baseline);
     } catch (error: any) {
-      reply.code(500).send({ error: error.message });
+      return reply.code(500).send({ error: error.message });
     }
   });
 
   // 基线调度管理
   fastify.get('/api/baseline/schedule', { preHandler: [verifyToken, requirePermission('baseline:view')] }, async (request, reply) => {
-    reply.send({
+    return reply.send({
       computeCron: '0 2 * * *',
       cleanupCron: '0 3 * * 0',
       computeDescription: '每天凌晨 2 点自动计算所有实例 x 指标的基线',
@@ -5022,59 +4291,40 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     });
   });
 
-  // --- 升级规则 (5 条) ---
+  // --- 升级规则 (5 条：保留历史只读查询，写操作与自动升级检查已随 HertzBeat 切换退役) ---
   fastify.get('/api/alerts/escalation/rules', { preHandler: [verifyToken, requirePermission('alert:view')] }, async (request, reply) => {
     try {
       const rules = await alertEscalationService.getEscalationRules();
-      reply.send(rules);
+      return reply.send(rules);
     } catch (error: any) {
-      reply.code(500).send({ error: error.message });
+      return reply.code(500).send({ error: error.message });
     }
   });
 
-  fastify.post('/api/alerts/escalation/rules', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const result = await alertEscalationService.createEscalationRule(request.body as any);
-      reply.send(result);
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
+  fastify.post('/api/alerts/escalation/rules', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (_request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
   });
 
-  fastify.put('/api/alerts/escalation/rules/:id', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const result = await alertEscalationService.updateEscalationRule(Number(id), request.body as any);
-      reply.send(result);
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
+  fastify.put('/api/alerts/escalation/rules/:id', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (_request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
   });
 
-  fastify.delete('/api/alerts/escalation/rules/:id', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const result = await alertEscalationService.deleteEscalationRule(Number(id));
-      reply.send(result);
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
+  fastify.delete('/api/alerts/escalation/rules/:id', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (_request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
   });
 
-  fastify.post('/api/alerts/escalation/check', { preHandler: [verifyToken, requirePermission('alert:manage'), requireUnrestrictedInstanceAccess()] }, async (request, reply) => {
-    try {
-      const result = await alertEscalationService.checkEscalations();
-      reply.send(result);
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
+  fastify.post('/api/alerts/escalation/check', { preHandler: [verifyToken, requirePermission('alert:manage'), requireUnrestrictedInstanceAccess()] }, async (_request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
   });
 
-  await registerAlertEscalationRoute(fastify, verifyToken);
+  await registerAlertEscalationRoute(fastify, verifyToken, { retired: true });
 
   await registerAlertDependencyRoutes(fastify, verifyToken);
   await registerMaintenanceRoutes(fastify, verifyToken);
-  await registerTemplateGovernanceRoutes(fastify, verifyToken);
 
   // --- 静默期 (4 条) ---
   fastify.get('/api/silence', { preHandler: [verifyToken] }, async (request, reply) => {
@@ -5155,6 +4405,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
 
 
+  // 历史归档聚合事件写保护：保留认证、权限与目标范围校验，禁止新建、修改、状态流转或删除
   fastify.post('/api/alerts/events', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
     try {
       const body = request.body as any;
@@ -5165,8 +4416,8 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       if (!hasInstanceAccess((request as any).user, instanceId, 'read-write')) {
         return reply.code(403).send({ error: '无权以读写级别访问该实例' });
       }
-      const result = await alertEventService.createEvent({ ...body, instance_id: instanceId });
-      return reply.code(result.success ? 201 : 503).send(result);
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) {
       return reply.code(500).send({ error: error.message });
     }
@@ -5175,12 +4426,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.put('/api/alerts/events/:id', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
     try {
       const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return;
-      const result = await alertEventService.updateEvent(Number(id), request.body as any);
-      if (!result.success) {
-        return reply.code(400).send({ error: result.error });
-      }
-      reply.send(result);
+      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) {
       reply.code(500).send({ error: error.message });
     }
@@ -5189,12 +4437,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.delete('/api/alerts/events/:id', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
     try {
       const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return;
-      const result = await alertEventService.deleteEvent(Number(id));
-      if (!result.success) {
-        return reply.code(400).send({ error: result.error });
-      }
-      reply.send(result);
+      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) {
       reply.code(500).send({ error: error.message });
     }
@@ -5203,13 +4448,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.post('/api/alerts/events/:id/assign', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
     try {
       const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return;
-      const check = strictBody(request.body as Record<string, unknown>,
-          ['user_id'], 'POST /api/alerts/events/:id/assign');
-        if (check.error) return reply.code(400).send(check.error);
-        const { user_id } = check.body as { user_id: number };
-      const result = await alertEventService.assignEvent(Number(id), user_id);
-      reply.send(result);
+      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) {
       reply.code(500).send({ error: error.message });
     }
@@ -5218,9 +4459,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.post('/api/alerts/events/:id/investigate', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
     try {
       const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return;
-      const result = await alertEventService.startInvestigation(Number(id), (request as any).user.userId);
-      reply.code(result.success ? 200 : 409).send(result);
+      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) {
       reply.code(500).send({ error: error.message });
     }
@@ -5230,22 +4471,8 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     try {
       const { id } = request.params as any;
       if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      const rawKey = request.headers['idempotency-key'];
-      let idempotencyKey: string | undefined;
-      if (rawKey !== undefined) {
-        if (typeof rawKey !== 'string' || !rawKey.trim() || rawKey.length > 255) {
-          return reply.code(400).send({ error: 'INVALID_IDEMPOTENCY_KEY' });
-        }
-        idempotencyKey = rawKey.trim();
-      }
-      const check = strictBody(request.body as Record<string, unknown>,
-          ['note'], 'POST /api/alerts/events/:id/note');
-        if (check.error) return reply.code(400).send(check.error);
-        const { note } = check.body as { note: string };
-      const result = await alertEventService.addHandlerNote(Number(id), note, (request as any).user.userId, idempotencyKey);
-      if (!result.success && result.conflict) return reply.code(409).send(result);
-      if (result.outcomeUnknown) return reply.code(503).send({ success: false, error: 'NOTE_OUTCOME_UNKNOWN' });
-      return reply.send(result);
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) {
       return reply.code(500).send({ error: error.message });
     }
@@ -5255,8 +4482,8 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     try {
       const { id } = request.params as any;
       if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      const result = await alertEventService.triggerRCAForEvent(Number(id), (request as any).user.userId, (request as any).user);
-      return reply.send(result);
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) {
       return reply.code(500).send({ error: error.message });
     }
@@ -5265,13 +4492,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.post('/api/alerts/events/:id/resolve', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
     try {
       const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return;
-      const check = strictBody(request.body as Record<string, unknown>,
-          ['resolution_notes'], 'POST /api/alerts/events/:id/resolve');
-        if (check.error) return reply.code(400).send(check.error);
-        const { resolution_notes } = check.body as { resolution_notes: string };
-      const result = await alertEventService.resolveEvent(Number(id), resolution_notes, (request as any).user.userId);
-      reply.code(result.success ? 200 : 409).send(result);
+      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) {
       reply.code(500).send({ error: error.message });
     }
@@ -5281,8 +4504,8 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     try {
       const { id } = request.params as any;
       if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      const result = await alertEventService.closeEvent(Number(id), (request as any).user.userId);
-      return reply.code(result.success ? 200 : 409).send(result);
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) {
       return reply.code(500).send({ error: error.message });
     }
@@ -5292,15 +4515,8 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     try {
       const { id } = request.params as any;
       if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      const check = strictBody(request.body as Record<string, unknown>, ['reason'], 'POST /api/alerts/events/:id/verify-recovery');
-      if (check.error) return reply.code(400).send(check.error);
-      const rawReason = (check.body as { reason?: unknown }).reason;
-      if (typeof rawReason !== 'string' || !rawReason.trim() || rawReason.length > 1024) {
-        return reply.code(400).send({ error: '人工恢复确认依据须为 1–1024 字符' });
-      }
-      const reason = rawReason.trim();
-      const result = await alertEventService.verifyRecovery(Number(id), reason, (request as any).user.userId);
-      return reply.code(result.success ? 200 : 409).send(result);
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) {
       return reply.code(500).send({ error: error.message });
     }
@@ -5310,12 +4526,8 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     try {
       const { id } = request.params as any;
       if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      const check = strictBody(request.body as Record<string, unknown>,
-          ['postmortem'], 'POST /api/alerts/events/:id/postmortem');
-        if (check.error) return reply.code(400).send(check.error);
-        const { postmortem } = check.body;
-      const result = await alertEventService.addPostmortem(Number(id), postmortem, (request as any).user.userId);
-      return reply.send(result);
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
     } catch (error: any) {
       return reply.code(500).send({ error: error.message });
     }
@@ -5326,22 +4538,12 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
 
 
-
-  // --- 事件聚合 (1 条) ---
-  if (!hertzBeatMonitoringCutover) fastify.post('/api/alerts/aggregate', { preHandler: [verifyToken, requirePermission('alert:manage'), requireUnrestrictedInstanceAccess()] }, async (request, reply) => {
-    try {
-      const result = await eventAggregator.aggregate();
-      return reply.send(result);
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
 
   const startWorkers = async (startup: WorkerStartup) => {
   // A failed one-time API initialization must never publish a ready successor.
   if (!apiInitialized) throw new Error('API_INITIALIZATION_FAILED');
   stopWorkersPromise = undefined;
-  stopWorkflow = undefined; metricLifecycle = undefined; cronManager = undefined; engine = undefined;
+  stopWorkflow = undefined; cronManager = undefined; engine = undefined;
   dispatchAvailable = false;
   resumeAgentEngine();
   await initializeLeaderConnections(startup);
@@ -5366,25 +4568,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   registerAnalysisDispatchHandler(workflowRegistry, { store: analysisDispatchStore, engine: getAgentEngine,
     authorize: authorizeAnalysisRequest, configurationVersion: analysisConfigurationVersion });
   registerAnalysisRecoveryHandler(workflowRegistry, analysisDispatchStore, job => workflowStore.enqueue(job));
-  metricLifecycle = createMetricSchedulerLifecycle(pool, hertzBeatMonitoringCutover);
-  await startup.assertOwned();
-  await startup.step(() => metricLifecycle!.start(workflowRegistry, async () => {
-    await startup.step(() => assertMetricSchedulerSchema(pool));
-    await startup.assertOwned();
-  }));
-  const notificationDispatchReconciler = new NotificationDispatchReconciler(workflowStore);
-  const notificationScheduler = new NotificationDispatchScheduler(notificationDatabaseService, notificationService, workflowStore);
-  const enqueueNotificationDispatch = async (availableAt = new Date()) => {
-    await workflowStore.enqueue(createNotificationDispatchJob(availableAt));
-  };
   const enqueueReportSchedule = async (availableAt = new Date()) => {
     await workflowStore.enqueue(createReportScheduleJob(availableAt));
   };
-  const capacityConsistencyMonitor = new CapacityConsistencyMonitor(
-    () => dbConnection.getPool() as any,
-    consistencyChecker,
-    alertDatabaseService,
-  );
   engine!.configureInvestigationExecutor?.(new InvestigationExecutor({
     pool: () => dbConnection.getPool(), providerForPurpose: createLLMProvider, toolsForActor: createActorBoundToolRegistry,
     systemToolsForInvestigation: systemComposition.toolsForInvestigation,
@@ -5392,12 +4578,10 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     runtimeContext: investigationRuntimeConfiguration(),
   }));
   registerWorkflowHandlers(workflowRegistry, {
-    monitoringCutover: hertzBeatMonitoringCutover,
     ...(systemComposition.enabled ? { systemEventBridge: systemComposition.bridge } : {}),
     investigationEngine: getAgentEngine,
     databaseLogService,
-    faultDiagnosisService, monitorCollector, baselineCalculator, alertEngine,
-    workflowStore, capacityConsistencyMonitor, notificationScheduler, enqueueNotificationDispatch,
+    baselineCalculator,
     reportSchedule: {
       reportConfigService, serverReportService, reportService,
       enqueueReportSchedule,
@@ -5405,40 +4589,16 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     },
     notificationDatabaseService, notificationService, reportDatabaseService,
   });
-  await startup.assertOwned();
-  await startup.step(() => startMetricRetention(pool, workflowRegistry, job => workflowStore.enqueue(job)));
   const workflowRuntime = new BoundedWorkflowRuntime(excludeActionJobs(workflowStore), workflowWorkerId, workflowConcurrency(), (job, context) => workflowStore.resourcesFor(job, context));
   stopWorkflow = async () => await workflowRuntime.shutdown();
   await startup.assertOwned();
-  if (!hertzBeatMonitoringCutover) await startup.step(() => notificationDispatchReconciler.ensure(startup.signal));
-  await startup.assertOwned();
   await startup.step(() => enqueueReportSchedule());
-  await startup.assertOwned();
-  if (!hertzBeatMonitoringCutover) {
-    const currentSlot = new Date();
-    const nextSlot = new Date(currentSlot.getTime() + 300_000);
-    // The current slot may already be terminal after a rollback from cutover.
-    for (const slot of [currentSlot, nextSlot]) {
-      await startup.step(() => workflowStore.enqueue(createCapacityConsistencyJob(slot)));
-      await startup.step(() => workflowStore.enqueue(createSlowQueryCollectionJob(slot)));
-    }
-  }
   await startup.assertOwned();
   await startup.step(() => workflowStore.enqueue(createAnalysisRecoveryJob()));
 
-  // MetricScheduler exclusively owns periodic metrics; config backups remain a separate workflow.
+  // Config backups remain a separate workflow.
   await startup.assertOwned();
   configBackupScheduler.start();
-
-  if (!hertzBeatMonitoringCutover) {
-    await startup.step(() => alertEngine.syncRulesFromRegistry());
-    await startup.assertOwned();
-    alertEngine.startEvaluationLoop();
-
-    await startup.step(() => alertEscalationService.createDefaultRules());
-    await startup.assertOwned();
-    alertEscalationService.start();
-  }
 
   // ========== CronManager 初始化 ==========
   const cronProvider = await startup.step(createBootstrapLLMProvider);
@@ -5446,11 +4606,11 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   const cronExecutor = new CronExecutor(cronRunner, createCronToolRegistry, cronProvider);
   cronManager = new CronManager(cronJobService, cronExecutor, workflowStore, async (type, payload, runId, context) => {
     return await workflowRegistry.executeWithResult({ id: runId, type, payload, attempts: 1, maxAttempts: 1, fencingToken: context?.fencingToken ?? 0 }, context) as import('./src/cron/cron-run-store.js').CronCompletion | undefined;
-  }, () => startup.assertOwned(), hertzBeatMonitoringCutover);
+  }, () => startup.assertOwned());
   registerCronRunHandler(workflowRegistry, (runId, context) => cronManager!.executeRun(runId, context));
   instanceRemovalService.configure({
     stopTasks: id => cronManager!.stopInstance(id),
-    stopCollection: id => monitorCollector.stopInstance(id),
+    stopCollection: async () => undefined,
     closeConnections: id => databaseService.removeConnection(id),
   });
   // D1 lease ownership is already acquired; replay only durable deletion intents.
@@ -5480,19 +4640,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     });
   }
   await startup.assertOwned();
-  let notificationRepair: Promise<void> | undefined;
   let workflowAdmission: Promise<void> | undefined;
   workflowTimer = setInterval(() => {
     if (startup.signal.aborted) return;
-    // Repair cannot hold up runnable lanes or accumulate one waiter per tick.
-    // startup.step retains the actual SQL until settlement, even after abort;
-    // recovery drains it before admitting a replacement worker generation.
-    if (!hertzBeatMonitoringCutover && !notificationRepair) {
-      notificationRepair = startup.assertOwned()
-        .then(() => startup.step(() => notificationDispatchReconciler.ensure(startup.signal)))
-        .catch(() => { if (!startup.signal.aborted) console.error('[NotificationDispatch] RECONCILIATION_FAILED'); })
-        .finally(() => { notificationRepair = undefined; });
-    }
     if (workflowAdmission) return;
     workflowAdmission = startup.assertOwned()
       .then(() => {

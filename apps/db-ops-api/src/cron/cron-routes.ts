@@ -7,7 +7,6 @@ import { scriptService } from './script-service.js';
 import type { CronManager } from './cron-manager.js';
 import { bindScript, readScriptTargetDatabase, rebindScriptDatabase, validateBinding } from './script-policy.js';
 import type { CronJobConfig } from './types.js';
-import { sqlExecutor } from '../sql-executor.js';
 import { requirePermission } from '../auth/require-permission.js';
 import { getAccessibleInstanceIds, hasInstanceAccess, hasUnrestrictedInstanceAccess } from '../auth/require-instance-access.js';
 import { actorContextService } from '../auth/actor-context.js';
@@ -15,12 +14,24 @@ import { dbConnection } from '../db-connection.js';
 import { assertCronActorAccess, assertCronMysqlTarget } from './cron-authority.js';
 import { expensiveOperationRateLimitConfig } from '../security/http-security.js';
 import { validateCronTimeoutSeconds } from '../adapter/runtime-policy.js';
+import {
+  cronJobRetirementReason,
+  DATABASE_INVESTIGATION_ONLY,
+  isRetiredTargetSqlCronJob,
+  SLIDE_MONITORING_CUTOVER,
+} from '../monitoring/hertzbeat/cutover.js';
 
 function cronErrorStatus(error: Error): number {
   if (error.message?.startsWith('Invalid cron timeout:')) return 400;
   if (error.message === 'CRON_STORAGE_UNAVAILABLE') return 503;
   if (error.message?.startsWith('WORKER_LEASE') || error.message === 'WORKER_STOPPED') return 503;
-  if (error.message === 'CRON_IDEMPOTENCY_CONFLICT' || error.message === 'CRON_JOB_NAME_CONFLICT') return 409;
+  if (
+    error.message === 'CRON_IDEMPOTENCY_CONFLICT'
+    || error.message === 'CRON_JOB_NAME_CONFLICT'
+    || error.message === 'INSTANCE_REMOVED'
+    || error.message === SLIDE_MONITORING_CUTOVER
+    || error.message === DATABASE_INVESTIGATION_ONLY
+  ) return 409;
   if (['CRON_RUN_STORE_UNAVAILABLE', 'CRON_AUDIT_UNAVAILABLE', 'CRON_AUTHORITY_UNAVAILABLE', 'WORKFLOW_RUNTIME_UNAVAILABLE'].includes(error.message)) return 503;
   if (['CRON_SCRIPT_ACCESS_DENIED', 'CRON_TRIGGER_SCOPE_DENIED', 'CRON_TARGET_ACCESS_REVOKED',
     'CRON_OWNER_PERMISSION_REVOKED', 'CRON_OWNER_REBIND_DENIED', 'CRON_OWNER_UNAVAILABLE'].includes(error.message)) return 403;
@@ -30,7 +41,16 @@ function cronErrorStatus(error: Error): number {
 export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHandlerHookHandler, getCronManager: () => CronManager | undefined) {
   const jobResponse = (job: CronJobConfig) => {
     const targetDatabase = readScriptTargetDatabase(job.script_binding);
-    return targetDatabase === undefined ? job : { ...job, target_database: targetDatabase };
+    const withDatabase = targetDatabase === undefined ? job : { ...job, target_database: targetDatabase };
+    const retiredReason = cronJobRetirementReason(job);
+    if (!retiredReason) return withDatabase;
+    return {
+      ...withDatabase,
+      enabled: false,
+      next_run_at: null,
+      retired: true,
+      retired_reason: retiredReason,
+    };
   };
 
   async function bindJobScript(request: any, body: any, existing?: CronJobConfig) {
@@ -76,18 +96,24 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
     if (!Number.isSafeInteger(ownerId) || ownerId <= 0) throw new Error('CRON_OWNER_REQUIRED');
     const owner = await actorContextService.loadActiveActor(ownerId);
     const target = body.target_instance_id === undefined ? existing?.target_instance_id ?? null : body.target_instance_id;
-    const job = { ...existing, target_instance_id: target, task_type: body.task_type ?? existing?.task_type ?? 'agent' };
+    const taskType = body.task_type ?? existing?.task_type ?? 'agent';
+    const job = { ...existing, target_instance_id: target, task_type: taskType };
     await assertCronActorAccess(owner, job);
     let scope = existing?.resource_scope;
-    if (!scope || rebinding || body.target_instance_id !== undefined) {
-      const pool = dbConnection.getPool();
-      if (!pool) throw new Error('CRON_AUTHORITY_UNAVAILABLE');
-      const [rows] = target === null
-        ? await pool.execute('SELECT id FROM database_instances')
-        : await pool.execute('SELECT id FROM database_instances WHERE id = ?', [target]);
-      const ids = (rows as Array<{ id: number }>).map(row => Number(row.id));
-      if (target !== null && !ids.includes(target)) throw new Error('CRON_TARGET_DELETED');
-      scope = { version: 1, targetInstanceId: target, instanceIds: ids.filter(id => hasInstanceAccess(owner, id)), serverIds: [], networkDeviceIds: [] };
+    const taskTypeChanged = existing !== undefined && taskType !== (existing.task_type ?? 'agent');
+    if (!scope || rebinding || body.target_instance_id !== undefined || taskTypeChanged) {
+      if (taskType === 'script' && target === null) {
+        scope = { version: 1, targetInstanceId: null, instanceIds: [], serverIds: [], networkDeviceIds: [] };
+      } else {
+        const pool = dbConnection.getPool();
+        if (!pool) throw new Error('CRON_AUTHORITY_UNAVAILABLE');
+        const [rows] = target === null
+          ? await pool.execute("SELECT id FROM database_instances WHERE lifecycle_state = 'available'")
+          : await pool.execute("SELECT id FROM database_instances WHERE id = ? AND lifecycle_state = 'available'", [target]);
+        const ids = (rows as Array<{ id: number }>).map(row => Number(row.id));
+        if (target !== null && !ids.includes(target)) throw new Error('CRON_TARGET_DELETED');
+        scope = { version: 1, targetInstanceId: target, instanceIds: ids.filter(id => hasInstanceAccess(owner, id)), serverIds: [], networkDeviceIds: [] };
+      }
     }
     return { owner_user_id: ownerId, principal_type: 'user' as const, identity_status: 'bound' as const,
       resource_scope: scope, identity_audit: { bound_by: request.user.userId, owner_user_id: ownerId,
@@ -144,9 +170,18 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
         const body = request.body as any;
 
         // Validate required fields
-        if (!body.name || !body.task_description || !body.cron_expr) {
+        if (
+          typeof body.name !== 'string' || !body.name.trim()
+          || typeof body.task_description !== 'string' || !body.task_description.trim()
+          || typeof body.cron_expr !== 'string' || !body.cron_expr.trim()
+        ) {
           return reply.code(400).send({ error: '缺少必要参数：name, task_description, cron_expr' });
         }
+        if (body.timezone !== undefined && (typeof body.timezone !== 'string' || !body.timezone.trim())) {
+          return reply.code(400).send({ error: '无效的 cron 表达式或时区' });
+        }
+        const trimmedCronExpr = body.cron_expr.trim();
+        const trimmedTimezone = body.timezone !== undefined ? body.timezone.trim() : undefined;
         if (body.target_instance_id == null) {
           if (!hasUnrestrictedInstanceAccess((request as any).user)) {
             return reply.code(403).send({ error: '创建全局定时任务需要不受限的实例管理权限' });
@@ -155,13 +190,23 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
           return reply.code(403).send({ error: '无权以读写级别访问目标实例' });
         }
 
+        const requestedTaskType = body.task_type ?? 'agent';
+        const requestedTarget = body.target_instance_id ?? null;
+        if (isRetiredTargetSqlCronJob({ task_type: requestedTaskType, target_instance_id: requestedTarget })) {
+          reply.header('Cache-Control', 'private, no-store');
+          return reply.code(409).send({ error: DATABASE_INVESTIGATION_ONLY });
+        }
+
         // Validate cron expression and timezone
         try {
-          new CronJob(body.cron_expr, () => {}, null, false, body.timezone || 'Asia/Shanghai');
+          new CronJob(trimmedCronExpr, () => {}, null, false, trimmedTimezone || 'Asia/Shanghai');
         } catch {
           return reply.code(400).send({ error: '无效的 cron 表达式或时区' });
         }
 
+        if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
+          return reply.code(400).send({ error: 'CRON_INVALID_ENABLED' });
+        }
         if (body.timeout_seconds !== undefined) validateCronTimeoutSeconds(body.timeout_seconds);
         const identity = await bindJobIdentity(request, body);
         const scriptBinding = await bindJobScript(request, body);
@@ -169,12 +214,13 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
           ...identity,
           name: body.name,
           task_description: body.task_description,
-          cron_expr: body.cron_expr,
+          cron_expr: trimmedCronExpr,
+          enabled: body.enabled,
           task_type: body.task_type,
           script_id: body.script_id,
           script_binding: scriptBinding,
           target_instance_id: body.target_instance_id,
-          timezone: body.timezone,
+          timezone: trimmedTimezone,
           description: body.description,
           timeout_seconds: body.timeout_seconds,
           retry_count: body.retry_count,
@@ -208,10 +254,48 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
           }
         }
 
-        // Validate cron expression / timezone if provided
-        if (body.cron_expr || body.timezone !== undefined) {
+        const existingRetired = cronJobRetirementReason(existing);
+        if (existingRetired) {
+          const disablingOnly = Boolean(body) && typeof body === 'object' && !Array.isArray(body)
+            && body.enabled === false
+            && Object.keys(body).every(key => key === 'enabled');
+          if (!disablingOnly) {
+            reply.header('Cache-Control', 'private, no-store');
+            return reply.code(409).send({ error: existingRetired });
+          }
+          await cronJobService.toggleJob(Number(id), false);
+          await cronJobService.updateNextRun?.(Number(id), null).catch(() => {});
+          await getCronManager()?.reload({ invalidatedJobIds: [Number(id)] });
+          return reply.send({ message: '更新成功' });
+        }
+        if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
+          return reply.code(400).send({ error: 'CRON_INVALID_ENABLED' });
+        }
+        const nextTaskType = body.task_type ?? existing.task_type ?? 'agent';
+        const nextTarget = body.target_instance_id === undefined ? existing.target_instance_id ?? null : body.target_instance_id;
+        if (isRetiredTargetSqlCronJob({ task_type: nextTaskType, target_instance_id: nextTarget })) {
+          reply.header('Cache-Control', 'private, no-store');
+          return reply.code(409).send({ error: DATABASE_INVESTIGATION_ONLY });
+        }
+
+        // Validate cron expression / timezone against the exact submitted value (reject empty/blank strings)
+        if (body.cron_expr !== undefined && (typeof body.cron_expr !== 'string' || !body.cron_expr.trim())) {
+          return reply.code(400).send({ error: '无效的 cron 表达式或时区' });
+        }
+        if (body.timezone !== undefined && (typeof body.timezone !== 'string' || !body.timezone.trim())) {
+          return reply.code(400).send({ error: '无效的 cron 表达式或时区' });
+        }
+        const submittedCronExpr = body.cron_expr !== undefined ? body.cron_expr.trim() : undefined;
+        const submittedTimezone = body.timezone !== undefined ? body.timezone.trim() : undefined;
+        if (submittedCronExpr !== undefined || submittedTimezone !== undefined) {
           try {
-            new CronJob(body.cron_expr || existing.cron_expr, () => {}, null, false, body.timezone || existing.timezone || 'Asia/Shanghai');
+            new CronJob(
+              submittedCronExpr ?? existing.cron_expr,
+              () => {},
+              null,
+              false,
+              submittedTimezone ?? existing.timezone ?? 'Asia/Shanghai',
+            );
           } catch {
             return reply.code(400).send({ error: '无效的 cron 表达式或时区' });
           }
@@ -220,17 +304,18 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
         if (body.timeout_seconds !== undefined) validateCronTimeoutSeconds(body.timeout_seconds);
         const identity = await bindJobIdentity(request, body, existing);
         const scriptBinding = await bindJobScript(request, body, existing);
+        const switchingToAgent = nextTaskType === 'agent' && (existing.task_type === 'script' || body.task_type === 'agent');
         const updated = await cronJobService.updateJob(Number(id), {
           ...identity,
           name: body.name,
           task_description: body.task_description,
-          cron_expr: body.cron_expr,
+          cron_expr: submittedCronExpr,
           enabled: body.enabled,
           task_type: body.task_type,
-          script_id: body.script_id,
+          script_id: switchingToAgent ? null : body.script_id,
           script_binding: scriptBinding,
           target_instance_id: body.target_instance_id,
-          timezone: body.timezone,
+          timezone: submittedTimezone,
           description: body.description,
           timeout_seconds: body.timeout_seconds,
           retry_count: body.retry_count,
@@ -240,8 +325,16 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
           return reply.code(400).send({ error: '没有可更新的字段' });
         }
 
-        // Reload CronManager to apply changes
-        await getCronManager()?.reload();
+        // Reload CronManager to apply changes; immediately stop the existing timer when schedule/state changed.
+        const effectiveCronExpr = submittedCronExpr ?? existing.cron_expr;
+        const effectiveTimezone = submittedTimezone ?? (existing.timezone || 'Asia/Shanghai');
+        const scheduleMutated =
+          effectiveCronExpr !== existing.cron_expr
+          || effectiveTimezone !== (existing.timezone || 'Asia/Shanghai')
+          || (body.enabled !== undefined && body.enabled !== existing.enabled)
+          || nextTaskType !== (existing.task_type ?? 'agent')
+          || nextTarget !== (existing.target_instance_id ?? null);
+        await getCronManager()?.reload(scheduleMutated ? { invalidatedJobIds: [Number(id)] } : undefined);
 
         return reply.send({ message: '更新成功' });
       } catch (error: any) {
@@ -258,18 +351,27 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
         const { id } = request.params as any;
         const body = request.body as any;
 
-        if (body.enabled === undefined) {
+        if (!body || typeof body !== 'object' || Array.isArray(body) || body.enabled === undefined) {
           return reply.code(400).send({ error: '缺少 enabled 参数' });
+        }
+        if (typeof body.enabled !== 'boolean') {
+          return reply.code(400).send({ error: 'CRON_INVALID_ENABLED' });
         }
 
         const existing = await requireCronJobAccess(request, reply, Number(id), 'read-write');
         if (!existing) return reply;
 
+        const retiredReason = cronJobRetirementReason(existing);
+        if (retiredReason && body.enabled) {
+          reply.header('Cache-Control', 'private, no-store');
+          return reply.code(409).send({ error: retiredReason });
+        }
         if (body.enabled && existing.identity_status !== 'bound') throw new Error('CRON_OWNER_REQUIRED');
         await cronJobService.toggleJob(Number(id), body.enabled);
+        if (!body.enabled) await cronJobService.updateNextRun?.(Number(id), null).catch(() => {});
 
         // Reload CronManager to apply changes
-        await getCronManager()?.reload();
+        await getCronManager()?.reload({ invalidatedJobIds: [Number(id)] });
 
         return reply.send({ message: body.enabled ? '已启用' : '已停用' });
       } catch (error: any) {
@@ -293,6 +395,11 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
         if (!body || typeof body !== 'object' || Object.keys(body).length) return reply.code(400).send({ error: 'CRON_RUN_PARAMS_UNSUPPORTED' });
         const key = request.headers['idempotency-key'];
         if (key !== undefined && (typeof key !== 'string' || !key || key.length > 200)) return reply.code(400).send({ error: 'CRON_IDEMPOTENCY_KEY_INVALID' });
+        const retiredReason = cronJobRetirementReason(config);
+        if (retiredReason) {
+          reply.header('Cache-Control', 'private, no-store');
+          return reply.code(409).send({ error: retiredReason });
+        }
         const manager = getCronManager();
         if (!manager) return reply.code(503).send({ error: 'WORKFLOW_RUNTIME_UNAVAILABLE' });
         const run = await manager.triggerJob(config, (request as any).user, key as string | undefined, body);
@@ -341,11 +448,17 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
         const existing = await requireCronJobAccess(request, reply, Number(id), 'read-write');
         if (!existing) return reply;
 
+        const retiredReason = cronJobRetirementReason(existing);
+        if (retiredReason) {
+          reply.header('Cache-Control', 'private, no-store');
+          return reply.code(409).send({ error: retiredReason });
+        }
+
         const deleted = await cronJobService.deleteJob(Number(id));
         if (!deleted) {
           return reply.code(500).send({ error: '删除失败，数据库操作未生效' });
         }
-        await getCronManager()?.reload();
+        await getCronManager()?.reload({ invalidatedJobIds: [Number(id)] });
         return reply.send({ message: '删除成功' });
       } catch (error: any) {
         return reply.code(cronErrorStatus(error)).send({ error: error.message });
@@ -364,9 +477,9 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
         }
         const job = new CronJob(expr, () => {});
         const dates = job.nextDates(5).map((d: any) => d.toISOString?.() ?? d);
-        reply.send({ dates });
+        return reply.send({ dates });
       } catch {
-        reply.code(400).send({ error: '无效的 cron 表达式', dates: [] });
+        return reply.code(400).send({ error: '无效的 cron 表达式', dates: [] });
       }
     }
   });
@@ -478,9 +591,9 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
           return reply.code(400).send({ error: '没有可更新的字段' });
         }
 
-        reply.send({ message: '更新成功' });
+        return reply.send({ message: '更新成功' });
       } catch (error: any) {
-        reply.code(cronErrorStatus(error)).send({ error: error.message });
+        return reply.code(cronErrorStatus(error)).send({ error: error.message });
       }
     }
   });
@@ -497,9 +610,9 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
 
         const deleted = await scriptService.deleteScript(Number(id), (request as any).user);
         if (!deleted) return reply.code(404).send({ error: '脚本不存在' });
-        reply.send({ message: '删除成功' });
+        return reply.send({ message: '删除成功' });
       } catch (error: any) {
-        reply.code(cronErrorStatus(error)).send({ error: error.message });
+        return reply.code(cronErrorStatus(error)).send({ error: error.message });
       }
     }
   });
@@ -523,25 +636,12 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
       if (!hasInstanceAccess((request as any).user, instanceId, 'read-only')) {
         return reply.code(403).send({ error: '无权访问该实例' });
       }
-      try {
-        const result = await sqlExecutor.executeSql(instanceId, body.content, {
-          database: typeof body.database === 'string' ? body.database : undefined,
-          userId: String((request as any).user.userId),
-          username: (request as any).user.username,
-          ipAddress: request.ip,
-        });
-        if (result.rows && result.rows.length > 100) {
-          result.rows = result.rows.slice(0, 100);
-          result.rowCount = result.rows.length;
-        }
-        return reply.send(result);
-      } catch (error: any) {
-        return reply.code(cronErrorStatus(error)).send({ error: error.message });
-      }
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: DATABASE_INVESTIGATION_ONLY });
     },
   });
 
-  // 测试执行脚本（dry-run，结果限制100行）
+  // 测试执行脚本（实例直连 SQL 执行已下线）
   fastify.post('/api/cron/scripts/:id/test', {
     config: { rateLimit: expensiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('cron:manage')],
@@ -560,19 +660,10 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
         const script = await scriptService.getScriptById(Number(id));
         if (!script) return reply.code(404).send({ error: '脚本不存在' });
 
-        const result = await sqlExecutor.executeSql(body.instance_id, script.content, {
-          database: body.database || undefined,
-        });
-
-        // Limit rows returned to 100 to avoid large payloads
-        if (result.rows && result.rows.length > 100) {
-          result.rows = result.rows.slice(0, 100);
-          result.rowCount = result.rows.length;
-        }
-
-        reply.send(result);
+        reply.header('Cache-Control', 'private, no-store');
+        return reply.code(409).send({ error: DATABASE_INVESTIGATION_ONLY });
       } catch (error: any) {
-        reply.code(cronErrorStatus(error)).send({ error: error.message });
+        return reply.code(cronErrorStatus(error)).send({ error: error.message });
       }
     }
   });

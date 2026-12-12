@@ -203,7 +203,8 @@ describe('MAX-592 OAuth cancellation through notification delivery', () => {
     expect(requests).toHaveLength(1);
   });
 
-  it.each(['notification.deliver', 'report.notify'])('keeps %s cancellation before SMTP retryable through the production handler', async type => {
+  it('keeps report.notify cancellation before SMTP retryable through the production handler', async () => {
+    const type = 'report.notify';
     mode = 'headers';
     vi.spyOn(maintenance, 'notificationSuppressionReason').mockResolvedValue(null);
     const controller = new AbortController();

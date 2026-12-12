@@ -1,14 +1,12 @@
-import { closeDetailCollection, detailResourceId, detailTabKeydown, openDetailCollection, readDetailTab, returnToResourceList, selectDetailTab, syncDetailFromHistory } from '../components/resource-detail-context.js';
+import { detailResourceId, detailTabKeydown, readDetailTab, returnToResourceList, selectDetailTab, syncDetailFromHistory } from '../components/resource-detail-context.js';
 import { hasListPermission } from '../components/resource-list-access.js';
 import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
 import type { ResourceInvestigationLinks } from '../components/resource-investigation-links.js';
-import "../components/resource-metric-browser.js";
 import type { HertzbeatViewer } from '../components/hertzbeat-viewer.js';
-import { activeMetricDetailTab, metricDetailTabs, metricViewerMode, nativeMetricLink, openViewerHistory, type ViewerSelection } from '../components/hertzbeat-detail-navigation.js';
+import { activeMetricDetailTab, metricDetailTabs, metricViewerMode, openViewerHistory, type ViewerSelection } from '../components/hertzbeat-detail-navigation.js';
 import '../components/hertzbeat-viewer.js';
-import "../components/resource-collection-section.js";
-import { type Overview, type OverviewItem, returnToDashboard } from './dashboard-model.js';
+import { returnToDashboard } from './dashboard-model.js';
 import { LitElement, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { repeat } from 'lit/directives/repeat.js';
@@ -19,7 +17,6 @@ import type {
   ConfigBackupSchedule as BackupSchedule,
   ConfigBackupSummary,
   ConfigBackupSummariesResponse,
-  LatestMetricObservations,
   NetworkDevice,
   NetworkDeviceRelation,
   NetworkDeviceInterface,
@@ -28,7 +25,6 @@ import { showToast } from "../components/app-toast-container.js";
 import { resourceDetailHeaderStyles } from "../components/resource-detail-header-styles.js";
 import { monitoringPresentation, readMonitoringSummaries, type MonitoringSummary } from '../components/resource-monitoring-status.js';
 import { evidenceTime } from './health-score-state.js';
-import { metricRequest } from '../components/metric-api.js';
 import { networkDeviceLabel, networkDeviceError } from './network-device-labels.js';
 import "../components/app-badge.js";
 import "../components/app-card.js";
@@ -55,7 +51,6 @@ function bodyOf(response: Response): Promise<Record<string, unknown>> {
 
 @customElement("network-device-detail")
 export class NetworkDeviceDetail extends LitElement {
-  @property({ attribute: false }) slideMonitoring = true;
   createRenderRoot() { return this; }
 
   @property({ type: Number }) deviceId: number | null = null;
@@ -68,8 +63,6 @@ export class NetworkDeviceDetail extends LitElement {
   @state() private scheduleLoading = false;
   @state() private activeTab = 'metrics';
   @state() private hertzbeatBound = false;
-  @state() private legacyMetricLink = false;
-  @state() private showCollectionDialog = false;
   @state() private loading = true;
   @state() private error: string | null = null;
   @state() private backupLoading = false;
@@ -82,22 +75,17 @@ export class NetworkDeviceDetail extends LitElement {
   private contextVersion = 0;
   private backupListRequest = 0;
   private interfaceRequest = 0;
-  private overviewRequest = 0;
+  private monitoringRequest = 0;
   @state() private interfaces: NetworkDeviceInterface[] = [];
-  @state() private interfaceFreshness = new Map<number, 'fresh' | 'stale'>();
   @state() private interfacesLoading = false;
   @state() private interfacesError = '';
   @state() private interfaceSearch = '';
   @state() private interfaceStatus = '';
-  @state() private overview: OverviewItem | null = null;
-  @state() private overviewLoading = false;
   @state() private monitoring: MonitoringSummary | null | undefined = undefined;
   private onAccessChanged = () => {
-    ++this.contextVersion; ++this.interfaceRequest; ++this.overviewRequest;
+    ++this.contextVersion; ++this.interfaceRequest; ++this.monitoringRequest;
     this.device = null; this.relations = []; this.backups = []; this.selectedBackup = null; this.backupSchedule = null;
-    this.showCollectionDialog = false;
-    this.interfaces = []; this.overview = null; this.monitoring = null; this.loading = false;
-    this.interfaceFreshness = new Map();
+    this.interfaces = []; this.monitoring = null; this.loading = false;
     this.error = '权限或登录状态已变更，请重新打开资源。';
   };
   override firstUpdated() {
@@ -124,9 +112,7 @@ export class NetworkDeviceDetail extends LitElement {
 
   private syncDetailTab() {
     const id = this.validId();
-    this.legacyMetricLink = nativeMetricLink('network_device', id);
     const explicit = new URLSearchParams(location.search).get('detailTab');
-    this.showCollectionDialog = explicit === 'collection';
     if (explicit === 'collection') {
       this.activeTab = 'metrics';
       return;
@@ -137,7 +123,7 @@ export class NetworkDeviceDetail extends LitElement {
   private onPopState = () => {
     const id = detailResourceId('network_device');
     if (id !== null && id === this.validId()) {
-      syncDetailFromHistory(this, this.showCollectionDialog, () => {
+      syncDetailFromHistory(this, false, () => {
         this.syncDetailTab();
         if (this.activeTab === 'interfaces') void this.loadInterfaces();
       });
@@ -178,7 +164,6 @@ export class NetworkDeviceDetail extends LitElement {
       this.device = null; this.relations = []; this.backups = []; this.backupSchedule = null; this.selectedBackup = null;
       this.hertzbeatBound = false;
       this.interfaces = []; ++this.interfaceRequest; this.interfacesError = ''; this.interfacesLoading = false;
-      this.interfaceFreshness = new Map();
       this.interfaceSearch = ''; this.interfaceStatus = '';
       this.backupLoading = false; this.selectedBackupLoading = false; this.scheduleSaving = false;
       this.loading = true;
@@ -211,39 +196,25 @@ export class NetworkDeviceDetail extends LitElement {
     }
   }
 
-  private renderMetrics(id: number | null, legacyLink: boolean) {
-    const metrics = this.slideMonitoring ? html`<resource-metric-browser resourceType="network_device" .resourceId=${id} .slideMonitoring=${this.slideMonitoring} @open-collection-config=${() => openDetailCollection(() => { this.showCollectionDialog = true; })}></resource-metric-browser>` : undefined;
-    return html`<hertzbeat-viewer .resourceKind=${'network-device'} .resourceId=${id} .mode=${metricViewerMode(this.activeTab, legacyLink)} .fallback=${metrics}
+  private renderMetrics(id: number | null) {
+    return html`<hertzbeat-viewer .resourceKind=${'network-device'} .resourceId=${id} .mode=${metricViewerMode(this.activeTab, false)}
       @hertzbeat-binding=${(event: CustomEvent<boolean>) => { this.hertzbeatBound = event.detail; }}
       @hertzbeat-open-history=${(event: CustomEvent<ViewerSelection>) => this.setDetailTab('history', false, event.detail)}></hertzbeat-viewer>`;
   }
 
   private async loadMonitoring(id: number, version: number) {
-    const request = ++this.overviewRequest;
-    const current = () => version === this.contextVersion && id === this.validId() && request === this.overviewRequest;
-    this.overview = null; this.monitoring = undefined; this.overviewLoading = true;
+    const request = ++this.monitoringRequest;
+    const current = () => version === this.contextVersion && id === this.validId() && request === this.monitoringRequest;
+    this.monitoring = undefined;
     const summaries = await readMonitoringSummaries('network_device', [id]).catch(() => null);
     if (!current()) return;
     this.monitoring = summaries?.get(id) ?? null;
-    if (!this.slideMonitoring || this.monitoring?.source !== 'slide') {
-      this.overviewLoading = false;
-      return;
-    }
-    try {
-      const body = await this.json<Overview & { item?: OverviewItem }>(`/api/resources/network_device/${id}/overview`);
-      if (!current()) return;
-      const item = body.item ?? body.items?.find(row => row?.resource?.type === 'network_device' && row.resource.id === id);
-      if (item && (!Array.isArray(item.gaps) || typeof item.status !== 'string' || typeof item.quality !== 'string' || !Number.isFinite(item.unresolvedAlerts))) throw new Error('资源概览格式异常');
-      this.overview = item ?? null;
-    } catch { /* Resource monitoring remains unknown when the Slide overview is unavailable. */ }
-    finally { if (current()) this.overviewLoading = false; }
   }
   private async loadInterfaces(id = this.validId(), version = this.contextVersion) {
     if (!id) return;
     const request = ++this.interfaceRequest;
     const current = () => version === this.contextVersion && id === this.validId() && request === this.interfaceRequest;
     this.interfaces = []; this.interfacesLoading = true; this.interfacesError = '';
-    this.interfaceFreshness = new Map();
     try {
       const response = await authFetch(`/api/network-devices/${id}/interfaces`, { signal: AbortSignal.timeout(15000) });
       if (!current()) return;
@@ -258,29 +229,8 @@ export class NetworkDeviceDetail extends LitElement {
       if (!current()) return;
       if (!Array.isArray(body?.interfaces)) throw new Error();
       this.interfaces = body.interfaces;
-      if (this.slideMonitoring && this.interfaces.length) void this.loadInterfaceFreshness(id, this.interfaces, current);
     } catch { if (current()) this.interfacesError = '接口记录读取失败'; }
     finally { if (current()) this.interfacesLoading = false; }
-  }
-
-  private async loadInterfaceFreshness(id: number, rows: NetworkDeviceInterface[], current: () => boolean) {
-    try {
-      const latest = await metricRequest<LatestMetricObservations>('latest', { type: 'network_device', id }, AbortSignal.timeout(15000));
-      if (!current() || latest.resource?.id !== id || latest.resource.type !== 'network_device') return;
-      const observations = latest.metrics.find(metric => metric.definition.id === 'network.interface.oper_up')?.series ?? [];
-      const freshness = new Map<number, 'fresh' | 'stale'>();
-      for (const row of rows) {
-        const seenAt = Date.parse(row.lastSeenAt ?? '');
-        // The inventory timestamp has second precision. Match a single observation in the same discovery batch.
-        const matches = observations.filter(point => point.dimensions.if_index === String(row.ifIndex)
-          && Math.abs(Date.parse(point.observed_at) - seenAt) < 1000);
-        const point = matches.length === 1 ? matches[0] : undefined;
-        if (point?.freshness === 'fresh' || point?.freshness === 'stale') freshness.set(row.ifIndex, point.freshness);
-      }
-      this.interfaceFreshness = freshness;
-    } catch {
-      // Historical inventory remains readable when matching metric evidence is unavailable.
-    }
   }
 
   private renderInterfaces() {
@@ -291,20 +241,15 @@ export class NetworkDeviceDetail extends LitElement {
       <label>名称或别名 <input aria-label="接口名称或别名" .value=${this.interfaceSearch} @input=${(e:Event)=>this.interfaceSearch=(e.target as HTMLInputElement).value}></label>
       <label>运行状态 <select aria-label="接口运行状态" .value=${this.interfaceStatus} @change=${(e:Event)=>this.interfaceStatus=(e.target as HTMLSelectElement).value}><option value="">全部状态</option>${[...new Set([...this.interfaces.map(row=>row.operStatus), this.interfaceStatus].filter(Boolean))].map(value=>html`<option value=${value}>${operStatusLabel(value)}</option>`)}</select></label>
       <button aria-busy=${String(this.interfacesLoading)} class="btn btn-refresh" ?disabled=${this.interfacesLoading} @click=${()=>this.loadInterfaces()}>${this.interfacesError ? "重试读取接口" : "刷新接口"}</button>
-    </div>${!this.interfacesLoading && !this.interfacesError ? html`<p class="meta">显示 ${rows.length} / ${this.interfaces.length} 个已保存接口。${this.slideMonitoring ? '实测流量见「指标与趋势」。' : this.hertzbeatBound ? '实测流量见「实时数据」。' : ''}最后发现时间不代表当前在线。</p>` : nothing}
+    </div>${!this.interfacesLoading && !this.interfacesError ? html`<p class="meta">显示 ${rows.length} / ${this.interfaces.length} 个已保存接口。${this.hertzbeatBound ? '实测流量见「实时数据」。' : ''}最后发现时间不代表当前在线。</p>` : nothing}
       ${this.interfacesError ? html`<p role="alert" class="error">${this.interfacesError}</p>` : this.interfacesLoading ? html`<p role="status">正在读取接口…</p>` : rows.length ? html`<app-data-table tabindex="0" role="region" aria-label="接口列表，可横向滚动" .dense=${true} .columns=${[{key:'name',label:'接口 / 别名'},{key:'status',label:'管理 / 运行状态（发现时）'},{key:'speed',label:'标称容量'},{key:'seen',label:'最后发现'},{key:'actions',label:'操作'}]}
-        .rows=${rows.map(row => {
-          const state = this.interfaceFreshness.get(row.ifIndex);
-          return {
+        .rows=${rows.map(row => ({
             name: html`<strong>${row.ifName}</strong><div>${row.ifAlias || '无别名'} · #${row.ifIndex}</div>`,
             status: `${adminStatusLabel(row.adminStatus)} / ${operStatusLabel(row.operStatus)}`,
             speed: row.speedBps === null ? '未知' : `${row.speedBps} bit/s`,
-            seen: html`${row.lastSeenAt ? html`<time datetime=${row.lastSeenAt}>${new Date(row.lastSeenAt).toLocaleString('zh-CN')}</time>` : '未知'}
-              ${!this.slideMonitoring ? nothing : state === 'stale' ? html`<div><app-badge variant="warn">发现记录已过期</app-badge></div>`
-                : state === undefined ? html`<div><app-badge variant="muted">发现时效待确认</app-badge></div>` : nothing}`,
+            seen: html`${row.lastSeenAt ? html`<time datetime=${row.lastSeenAt}>${new Date(row.lastSeenAt).toLocaleString('zh-CN')}</time>` : '未知'}`,
             actions: html`<button class="btn-ghost" type="button" @click=${() => this.setDetailTab(this.hertzbeatBound ? 'live' : 'metrics')}>查看指标</button>`,
-          };
-        })}></app-data-table>` : html`<app-empty-state title=${this.interfaces.length ? '没有匹配的接口' : '设备没有已保存的接口记录'} description="接口记录缺失不代表设备没有接口，也不能推断设备健康。"></app-empty-state>`}
+          }))}></app-data-table>` : html`<app-empty-state title=${this.interfaces.length ? '没有匹配的接口' : '设备没有已保存的接口记录'} description="接口记录缺失不代表设备没有接口，也不能推断设备健康。"></app-empty-state>`}
     </app-card>`;
   }
 
@@ -502,25 +447,11 @@ export class NetworkDeviceDetail extends LitElement {
     </app-card>`;
   }
 
-  private closeCollectionDialog(e?: Event) {
-    e?.preventDefault();
-    closeDetailCollection(this, () => { this.showCollectionDialog = false; void this.loadContext(true); });
-  }
-
   render() {
     const id = this.validId();
-    const legacyLink = this.slideMonitoring && this.legacyMetricLink;
-    const activeTab = activeMetricDetailTab(this.activeTab, this.hertzbeatBound, legacyLink);
-    const tabs = [...metricDetailTabs(this.hertzbeatBound, activeTab, this.slideMonitoring), ...networkDetailTabs];
-    const canManage = hasListPermission('network_devices:manage');
-    const alertsHref = id ? `/events?${new URLSearchParams({
-      view: 'aggregate',
-      resource: `network_device:${id}`,
-      from: new Date(Date.now() - 24 * 3600_000).toISOString(),
-      to: new Date().toISOString(),
-      returnTo: location.pathname + location.search,
-    })}` : '';
-    const monitor = monitoringPresentation(this.monitoring, this.overviewLoading ? undefined : this.overview);
+    const activeTab = activeMetricDetailTab(this.activeTab, this.hertzbeatBound, false);
+    const tabs = [...metricDetailTabs(this.hertzbeatBound, activeTab), ...networkDetailTabs];
+    const monitor = monitoringPresentation(this.monitoring);
     const monitorLabel = monitor.label;
     const vendorLabel = this.device ? [this.device.vendor === 'cisco' ? 'Cisco' : 'Huawei', this.device.model].filter(Boolean).join(' ') : '';
     const metaParts = this.device ? [
@@ -587,13 +518,11 @@ export class NetworkDeviceDetail extends LitElement {
               <div class="rd-title-row">
                 <h1 class="rd-title">${this.device.label || this.device.name}</h1>
                 <app-badge title=${monitor.reason} variant=${monitor.variant}>${monitorLabel}</app-badge>
-                ${this.slideMonitoring && this.overview && !this.overview.gaps.includes('ALERTS_UNAVAILABLE') && !this.overview.gaps.includes('ALERTS_FORBIDDEN') && this.overview.unresolvedAlerts > 0 ? html`<a class="btn btn-sm" href=${alertsHref} title="查看该资源近 24 小时相关聚合事件（数量口径为当前全部未解决告警，可能与窗口内聚合事件条数不同）">未解决告警 ${this.overview.alertsTruncated ? '至少 ' : ''}${this.overview.unresolvedAlerts} · 近期事件</a>` : nothing}
               </div>
               <div class="rd-meta">${metaParts.join(' · ')}</div>
             </div>
           </div>
           <div class="rd-actions">
-            ${this.slideMonitoring ? html`<button class="btn" type="button" @click=${() => openDetailCollection(() => { this.showCollectionDialog = true; })} title=${canManage ? '编辑 Slide 采集配置' : '查看 Slide 采集配置（只读）'}>Slide 采集配置</button>` : nothing}
             <button class="btn-primary" type="button" @click=${this.captureBackup} .disabled=${this.backupLoading || Boolean(backupDisabledReason)} title=${backupDisabledReason || '立即备份'}>${icons.save} ${this.backupLoading ? "备份中…" : "立即备份"}</button>
             <button class="btn btn-refresh" type="button" @click=${() => this.loadContext(true)} .disabled=${this.backupLoading || this.scheduleSaving}>刷新</button>
           </div>
@@ -602,14 +531,11 @@ export class NetworkDeviceDetail extends LitElement {
           <div class="rd-tabs" @keydown=${detailTabKeydown} role="tablist" aria-label="网络设备详情页签">
             ${repeat(tabs, tab => tab.key, tab => html`<button role="tab" aria-selected=${String(activeTab === tab.key)} class="rd-tab ${activeTab === tab.key ? "active" : ""}" type="button" @click=${() => { if (tab.key !== activeTab) this.setDetailTab(tab.key); }}>${tab.label}</button>`)}
           </div>
-          <resource-investigation-links .monitoringEvents=${!this.slideMonitoring} resourceType="network_device" .resourceId=${id}></resource-investigation-links>
+          <resource-investigation-links .monitoringEvents=${true} resourceType="network_device" .resourceId=${id}></resource-investigation-links>
         </div>
       </div>
-      ${this.renderMetrics(id, legacyLink)}
+      ${this.renderMetrics(id)}
       ${this.activeTab === 'interfaces' ? this.renderInterfaces() : this.activeTab === "relations" ? this.renderRelations() : this.activeTab === 'backups' ? html`${this.renderBackupSchedule()}${this.renderBackups()}` : nothing}
-      ${this.slideMonitoring ? html`<app-dialog .open=${this.showCollectionDialog} size="xl" title=${`${this.device.label || this.device.name} · Slide 采集配置`} @app-dialog-close=${(e: Event) => this.closeCollectionDialog(e)}>
-        ${this.showCollectionDialog ? html`<resource-collection-section mode="edit" resourceType="network_device" .resourceId=${id}></resource-collection-section>` : nothing}
-      </app-dialog>` : nothing}
     </div>` : nothing}
     ${this.selectedBackup ? html`<app-dialog .open=${true} size="xl" title=${`配置备份 v${this.selectedBackup.versionNo}`} @app-dialog-close=${() => (this.selectedBackup = null)}><p class="meta">备份时间 ${formatBackupTime(this.selectedBackup.collectedAt)} ${backupTimeZone} · SHA-256 ${this.selectedBackup.contentSha256}</p><pre class="preview">${this.selectedBackup.preview}</pre><div slot="footer"><button class="btn" type="button" @click=${() => (this.selectedBackup = null)}>关闭</button></div></app-dialog>` : nothing}`;
   }

@@ -300,8 +300,8 @@ describe('E14 notification receipt reads', () => {
     };
     const restrictedDeadLetter = {
       id: 'orphan-dead-letter',
-      type: 'notification.deliver',
-      payload: { alertId: 0, channelId: 0 },
+      type: 'report.notify',
+      payload: { reportId: 0, channelId: 0 },
       attempts: 1,
       lastError: 'DELIVERY_PAYLOAD_INVALID',
       createdAt: '2026-11-29T00:00:00Z',

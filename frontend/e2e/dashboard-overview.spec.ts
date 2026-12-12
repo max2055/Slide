@@ -18,6 +18,14 @@ async function fixture(page: Page, options: { emptyNetwork?: boolean; overviewFa
     relationCount: 1, impactScope: options.relations ? [] : [{ type: 'server', id: 11 }], gaps: [...(n ? ['OBSERVATIONS_STALE'] : []), ...(options.relations === 'failed' ? ['RELATIONS_UNAVAILABLE'] : [])],
     attributes: { dbType: 'mysql', host: `10.0.0.${index + 1}`, model: type === 'network_device' ? 'S5735' : null },
     observations: n ? [] : metrics(type),
+    monitoring: {
+      task: 'up',
+      sample: n ? 'stale' : 'fresh',
+      sampleAt: n ? Date.now() - 3600_000 : Date.parse(now),
+      alertCount: n ? 0 : 1,
+      alertSeverity: n ? null : (index === 1 ? 'critical' : 'warning'),
+      alertId: n ? null : String(index + 1),
+    },
   })));
   let posts = 0;
   let polls = 0;
@@ -72,13 +80,8 @@ for (const viewport of [{ width: 1280, height: 720 }, { width: 1440, height: 900
           const quality = (await view.locator('.health-footer').boundingBox())!; expect(quality.y + quality.height).toBeLessThan(900);
         }
       }
-      if (name !== '综合态势') await expect(view.getByRole('combobox', { name: '指标', exact: true })).toHaveValue(name === '网络设备' ? 'device_uptime_seconds' : 'cpu_usage');
       if (name === '服务器') { await expect(view).not.toContainText('Orders MySQL'); await expect(view).toContainText('Payments host'); }
       if (name === '网络设备') {
-        const rank = view.locator('.metric-ranking tbody tr').first();
-        await expect(rank).toContainText('14 s');
-        await view.getByRole('combobox', { name: '指标', exact: true }).selectOption('device_cpu_percent');
-        await expect(rank).toContainText('28%');
         await view.getByRole('button', { name: '读取最近备份' }).click();
         await expect(view).toContainText('最近已保存备份 v2');
       }
@@ -99,18 +102,20 @@ test('alert evidence links the matching alert and diagnosis opens bounded worksp
   const alertWrites: string[] = [];
   page.on('request', request => {
     const path = new URL(request.url()).pathname;
-    if (path.startsWith('/api/alerts') && request.method() !== 'GET') alertWrites.push(path);
+    if ((path.startsWith('/api/alerts') || path.startsWith('/api/monitoring/hertzbeat/events')) && request.method() !== 'GET') alertWrites.push(path);
   });
-  await page.route(url => url.pathname === '/api/alerts' && url.searchParams.get('alert_id') === '2', route =>
-    route.fulfill({ json: { items: [{ id: 2, target_type: 'server', server_id: 11, server_name: 'Payments host',
-      title: 'Payments host CPU 告警', message: 'CPU 超过阈值', alert_type: 'threshold', severity: 'critical',
-      status: 'read', acknowledged: false, created_at: new Date().toISOString() }] } }));
+  await page.route('**/api/monitoring/hertzbeat/events/alert/2', route =>
+    route.fulfill({ json: {
+      kind: 'alert', id: 2, title: 'Payments host CPU 告警', status: 'firing', severity: 'critical',
+      startedAt: Date.now() - 60_000, endedAt: null,
+      resource: { type: 'server', id: 11, label: 'Payments host' },
+    } }));
   await evidence.click();
-  await expect(page.getByRole('dialog', { name: '告警详情' })).toBeVisible();
-  await expect(page.locator('alert-detail-modal').getByText('Payments host CPU 告警', { exact: true })).toBeVisible();
+  await expect(page.locator('hertzbeat-event-list').getByRole('heading', { name: 'Payments host CPU 告警', exact: true })).toBeVisible();
   const alertUrl = new URL(page.url());
-  expect(alertUrl.pathname).toBe('/alerts');
-  expect(alertUrl.searchParams.get('alertId')).toBe('2');
+  expect(alertUrl.pathname).toBe('/events');
+  expect(alertUrl.searchParams.get('view')).toBe('active');
+  expect(alertUrl.searchParams.get('hertzbeat')).toBe('alert:2');
   expect(alertUrl.searchParams.get('returnTo')).toBe('/dashboard?scope=server&q=Payments');
   expect(alertWrites).toEqual([]);
   await page.goBack();
@@ -264,7 +269,7 @@ test('risk actions and full-width evidence table preserve keyboard access', asyn
   await fixture(page, { permissions: ['servers:view'] }); await page.setViewportSize({ width: 1440, height: 900 }); await page.goto('/dashboard');
   const view = page.locator('dashboard-page'); const row = view.locator('.risk-row').first();
   await expect(row.getByRole('link')).toHaveCount(2); // resource name and the next action
-  await expect(row.locator('.risk-reasons')).toContainText('未解决告警 1');
+  await expect(row.locator('.risk-reasons')).toContainText('活动告警 1');
   const table = view.locator('#resource-details');
   const bounds = await view.evaluate(element => ({ page: element.getBoundingClientRect().width, table: element.shadowRoot!.querySelector('#resource-details')!.getBoundingClientRect().width }));
   expect(bounds.table).toBeCloseTo(bounds.page, 0);
@@ -287,7 +292,11 @@ test('loading, successful empty snapshot, unknown data and revoked access remain
     if (state === 'loading') { await wait; return route.fulfill({ json: { collectedAt: now, dataQuality: 'complete', items: [] } }); }
     if (state === 'revoked') return route.fulfill({ status: 403, json: { error: 'FORBIDDEN' } });
     if (state === 'failure') return route.fulfill({ status: 503, json: { error: 'UNAVAILABLE' } });
-    return route.fulfill({ json: { collectedAt: now, dataQuality: 'partial', items: [{ resource: { type: 'server', id: 91 }, label: '未知状态 · 告警读取失败', status: 'active', quality: 'unknown', freshness: 'missing', observedAt: null, unresolvedAlerts: 0, impactScope: [], gaps: ['ALERTS_UNAVAILABLE'] }] } });
+    return route.fulfill({ json: { collectedAt: now, dataQuality: 'partial', items: [{
+      resource: { type: 'server', id: 91 }, label: '未知状态 · 告警读取失败', status: 'active', quality: 'unknown',
+      freshness: 'missing', observedAt: null, unresolvedAlerts: 0, impactScope: [], gaps: ['ALERTS_UNAVAILABLE'],
+      monitoring: { task: 'down', sample: 'unknown', sampleAt: null, alertCount: null, alertSeverity: null, alertId: null },
+    }] } });
   });
   await page.goto('/dashboard'); const view = page.locator('dashboard-page');
   await expect(view.locator('.skeleton')).toHaveCount(5);
@@ -296,9 +305,9 @@ test('loading, successful empty snapshot, unknown data and revoked access remain
   await expect(view).not.toContainText('当前观测未发现异常');
   await page.screenshot({ path: testInfo.outputPath('controlled-empty.png') });
   state = 'unknown'; await view.getByRole('button', { name: '刷新', exact: true }).click();
-  await expect(view.locator('.risk-row')).toContainText('数据不可用');
-  await expect(view.locator('.risk-row')).toContainText('未知');
-  await expect(view.locator('stat-card').nth(2)).toHaveAttribute('aria-label', '未解决告警 —');
+  await expect(view.locator('.risk-row')).toContainText('待检查');
+  await expect(view.locator('.risk-row')).toContainText('观测读取失败');
+  await expect(view.locator('stat-card').nth(2)).toHaveAttribute('aria-label', '活动告警 —');
   await page.screenshot({ path: testInfo.outputPath('controlled-unknown-alerts-unavailable.png') });
   state = 'revoked'; await view.getByRole('button', { name: '刷新', exact: true }).click();
   await expect(view.locator('.risk-row')).toHaveCount(0); await expect(view.locator('stat-card')).toHaveCount(0);
@@ -367,12 +376,12 @@ test('MAX-726 resource overview links the risk queue and type-specific managemen
   ]) {
     await view.getByRole('tab', { name: scope, exact: true }).click();
     await expect(view.getByRole('link', { name: label, exact: true })).toHaveAttribute('href', url);
-    const summary = view.locator(scope === '数据库' ? '.capacity-panel' : '.main-panels');
+    const summary = view.locator(scope === '数据库' ? '.capacity-panel' : scope === '网络设备' ? '.main-panels' : '.dashboard__primary');
     await expect(summary).toBeVisible();
     expect((await summary.boundingBox())!.y).toBeLessThan((await view.locator('#resource-details').boundingBox())!.y);
     if (scope === '数据库') {
       await scroller.evaluate(el => { el.scrollTop = 0; });
-      const heading = summary.getByRole('heading', { name: '总数据量趋势', exact: true });
+      const heading = summary.getByRole('heading', { name: '已保存的容量历史', exact: true });
       expect((await heading.boundingBox())!.y).toBeLessThan(900);
       await expect(summary).toContainText('最近采样覆盖: 2/2');
     }

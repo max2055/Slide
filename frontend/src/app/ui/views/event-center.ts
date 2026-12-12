@@ -9,8 +9,7 @@ import './alerts.ts';
 import '../components/hertzbeat-event-list.js';
 import '../components/hertzbeat-delivery-receipts.js';
 import { readEventId } from '../controllers/event-investigation-api.js';
-import type { EventListStatus } from '../controllers/monitoring-events-api.js';
-import type { MonitoringMode } from '../controllers/monitoring-mode.js';
+import type { EventListStatus, EventSourceMode } from '../controllers/monitoring-events-api.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
 
 type EventCenterView = "active" | "history" | "aggregate" | "notifications";
@@ -25,8 +24,6 @@ const EVENT_VIEWS: readonly { id: EventCenterView; label: string }[] = [
 @customElement("event-center-page")
 export class EventCenterPage extends LitElement {
   @property({ attribute: false }) permissions: Set<string> | null = null;
-  @property({ attribute: false }) monitoringMode: MonitoringMode = 'slide';
-  @property({ attribute: false }) loadMonitoringMode?: () => Promise<void>;
   @state() private authorityEpoch = 0;
   private authority = (event: Event) => {
     const permissions = (event as CustomEvent<{ permissions?: string[] }>).detail?.permissions;
@@ -35,7 +32,6 @@ export class EventCenterPage extends LitElement {
   };
   private sessionExpired = () => {
     this.permissions = null;
-    this.monitoringEnabled = undefined;
     this.authorityEpoch++;
   };
   @state() private activeView: EventCenterView = "active";
@@ -43,9 +39,9 @@ export class EventCenterPage extends LitElement {
   @state() private alertId = 0;
   @state() private eventReturnTo = '';
   @state() private hasResourceContext = false;
-  @state() private monitoringEnabled?: boolean;
   @state() private hertzBeatId = 0;
   @state() private listStatus: EventListStatus = 'open';
+  @state() private eventSource: EventSourceMode = 'hertzbeat';
   private readonly popStateHandler = () => this.syncFromLocation();
 
   override connectedCallback() {
@@ -112,6 +108,9 @@ export class EventCenterPage extends LitElement {
     this.hertzBeatId = (groups || alerts) && !this.eventId && !this.alertId && matched?.[1] === (groups ? 'group' : 'alert')
       ? readEventId(matched[2]) : 0;
     const status = params.get('eventList');
+    const canArchive = this.activeView === 'history' || this.activeView === 'aggregate';
+    const requestedSource = params.get('eventSource');
+    this.eventSource = canArchive && (requestedSource === 'archive' || requestedSource === 'slide') ? 'archive' : 'hertzbeat';
     this.listStatus = this.activeView === 'history' ? 'resolved'
       : groups && (status === 'resolved' || status === 'other') ? status : 'open';
     this.eventReturnTo = this.eventId || this.hertzBeatId ? params.get('returnTo') ?? '' : '';
@@ -124,6 +123,7 @@ export class EventCenterPage extends LitElement {
     this.alertId = 0;
     this.hertzBeatId = 0;
     this.listStatus = view === 'history' ? 'resolved' : 'open';
+    this.eventSource = 'hertzbeat';
     this.eventReturnTo = '';
     const url = new URL(window.location.href);
     url.searchParams.set("view", view);
@@ -143,16 +143,8 @@ export class EventCenterPage extends LitElement {
 
   private canView(view: EventCenterView, permissions: Set<string>) {
     if (view === 'notifications') return hasSlidePermission(permissions, 'notification:view')
-      || this.monitoringMode === 'hertzbeat' && hasSlidePermission(permissions, 'alert:view');
+      || hasSlidePermission(permissions, 'alert:view');
     return hasSlidePermission(permissions, 'alert:view');
-  }
-
-  private renderMonitoringGate() {
-    if (this.monitoringMode === 'checking') return html`<p role="status">正在确认监控来源…</p>`;
-    if (this.monitoringMode === 'unavailable') return html`<app-empty-state title="监控来源暂不可用">
-      <button slot="actions" type="button" class="btn btn-refresh" @click=${() => void this.loadMonitoringMode?.()}>重试</button>
-    </app-empty-state>`;
-    return null;
   }
 
   override render() {
@@ -160,8 +152,7 @@ export class EventCenterPage extends LitElement {
     if (!permissions) return html`<p role="status">正在确认访问权限</p>`;
     if (this.hasResourceContext) {
       return this.canView('active', permissions)
-        ? this.renderMonitoringGate() ?? keyed(this.authorityEpoch, html`<resource-event-context
-            .monitoringCutover=${this.monitoringMode === 'hertzbeat'}></resource-event-context>`)
+        ? keyed(this.authorityEpoch, html`<resource-event-context></resource-event-context>`)
         : html`<app-empty-state title="无访问权限"></app-empty-state>`;
     }
     const views = EVENT_VIEWS.filter(view => this.canView(view.id, permissions));
@@ -179,8 +170,7 @@ export class EventCenterPage extends LitElement {
       </div>
       ${this.canView(this.activeView, permissions)
         ? keyed(`${this.authorityEpoch}:${this.activeView}`, this.renderView())
-        : (this.activeView === 'notifications' && hasSlidePermission(permissions, 'alert:view') ? this.renderMonitoringGate() : null)
-          ?? html`<app-empty-state title="无访问权限"></app-empty-state>`}
+        : html`<app-empty-state title="无访问权限"></app-empty-state>`}
     `;
   }
 
@@ -191,64 +181,62 @@ export class EventCenterPage extends LitElement {
     const key = 'eventList';
     if (status === 'open') url.searchParams.delete(key);
     else url.searchParams.set(key, status);
-    url.searchParams.delete('eventSource');
+    window.history.replaceState(window.history.state, '', url);
+  }
+
+  private selectSource(source: EventSourceMode) {
+    if (this.activeView !== 'history' && this.activeView !== 'aggregate') return;
+    this.eventSource = source;
+    const url = new URL(location.href);
+    if (source === 'archive') {
+      url.searchParams.set('eventSource', 'archive');
+    } else {
+      url.searchParams.delete('eventSource');
+      if (this.activeView === 'aggregate' && this.listStatus === 'other') {
+        this.listStatus = 'open';
+        url.searchParams.delete('eventList');
+      }
+    }
     window.history.replaceState(window.history.state, '', url);
   }
 
   private renderView() {
     if (this.activeView === 'notifications') {
-      const cutover = this.monitoringMode === 'hertzbeat';
       return html`
-        ${cutover && hasSlidePermission(this.permissions, 'alert:view') ? html`
+        ${hasSlidePermission(this.permissions, 'alert:view') ? html`
           <hertzbeat-delivery-receipts class="monitoring-notifications"></hertzbeat-delivery-receipts>` : ''}
         ${hasSlidePermission(this.permissions, 'notification:view') ? html`
-          <alerts-page mode="notifications" .monitoringCutover=${cutover}
-            .canReplayNotification=${(this.monitoringMode === 'hertzbeat' || this.monitoringMode === 'slide')
-              && hasSlidePermission(this.permissions, 'notification:manage')}></alerts-page>` : ''}
+          <alerts-page mode="notifications"
+            .canReplayNotification=${hasSlidePermission(this.permissions, 'notification:manage')}></alerts-page>` : ''}
       `;
     }
     const groups = this.activeView === 'aggregate';
     if (groups && this.eventId) {
       return html`<event-management-page .eventId=${this.eventId} .returnTo=${this.eventReturnTo}
+        .archived=${true}
         .canViewInvestigations=${hasSlidePermission(this.permissions,'chat:view')}></event-management-page>`;
     }
     if (!groups && this.alertId) {
-      const back = '/events?view=' + this.activeView;
-      return html`<alerts-page mode="detail" .recordId=${this.alertId} .listHref=${back} @alert-record-close=${() => {
+      const back = this.activeView === 'history' && this.eventSource === 'archive'
+        ? '/events?view=history&eventSource=archive'
+        : '/events?view=' + this.activeView;
+      return html`<alerts-page mode="detail" .archived=${true} .recordId=${this.alertId} .listHref=${back} @alert-record-close=${() => {
         window.history.pushState({}, '', back);
         this.syncFromLocation();
       }}></alerts-page>`;
     }
-    const modeGate = this.renderMonitoringGate();
-    if (modeGate) return modeGate;
-    const monitoringCutover = this.monitoringMode === 'hertzbeat';
-    const legacyOnly = !monitoringCutover && this.monitoringEnabled === false && !this.hertzBeatId;
-    if (groups && legacyOnly) {
-      return html`<event-management-page .canViewInvestigations=${hasSlidePermission(this.permissions,'chat:view')}></event-management-page>`;
-    }
-    if (legacyOnly) {
-      return html`
-        <alerts-page
-          mode="active"
-          .eventCenterList=${this.activeView === 'history' ? 'recovered' : 'active'}
-          @event-center-view=${(event: CustomEvent<{ view: EventCenterView; action?: string }>) => {
-            if ((event.detail.view as string) === 'rules' || event.detail.action === 'create-rule') {
-              window.location.assign('/?tab=instances-db');
-            } else this.selectView(event.detail.view);
-          }}
-        ></alerts-page>
-      `;
-    }
+    const allowArchive = this.activeView === 'history' || this.activeView === 'aggregate';
     return html`<hertzbeat-event-list
       .kind=${groups ? 'group' : 'alert'}
       .eventId=${this.hertzBeatId}
-      .monitoringCutover=${monitoringCutover}
       .returnTo=${this.eventReturnTo}
-      .status=${monitoringCutover && this.listStatus === 'other' ? 'open' : this.listStatus}
+      .source=${allowArchive ? this.eventSource : 'hertzbeat'}
+      .allowArchive=${allowArchive}
+      .status=${this.eventSource === 'archive' ? this.listStatus : this.listStatus === 'other' ? 'open' : this.listStatus}
       .canManage=${hasSlidePermission(this.permissions, 'config:manage')}
       .canInvestigate=${hasSlidePermission(this.permissions, 'chat:view')}
-      @hertzbeat-events-availability=${(event: CustomEvent<boolean>) => { this.monitoringEnabled = event.detail; }}
       @event-list-status=${(event: CustomEvent<EventListStatus>) => this.selectStatus(event.detail)}
+      @event-list-source=${(event: CustomEvent<EventSourceMode>) => this.selectSource(event.detail)}
     ></hertzbeat-event-list>`;
   }
 }

@@ -69,7 +69,7 @@ function latestData() {
   };
 }
 
-function fixture(sourceOverride = sourceId, eventOptions?: HertzBeatEventOptions, monitoringCutover = false) {
+function fixture(sourceOverride = sourceId, eventOptions?: HertzBeatEventOptions) {
   const app = Fastify();
   appFixtures.push(app);
   const grant = { valid: true, available: true, scoped: true, permissions: ['instance:view', 'servers:view', 'network_devices:view'] };
@@ -131,7 +131,7 @@ function fixture(sourceOverride = sourceId, eventOptions?: HertzBeatEventOptions
       requestId: request.id, instanceScopes: grant.scoped ? { [resourceId]: 'read-only' } : {},
     };
     Object.assign(request, { user: actor });
-  }, { connection, bindings, request: fetch, available: async () => grant.available, now: () => time + 1, eventOptions, monitoringCutover });
+  }, { connection, bindings, request: fetch, available: async () => grant.available, now: () => time + 1, eventOptions });
   return { app, grant, fetch, readOverview, catalogRevision, query: (payload: object = latest, url = paths.instance + '/query') =>
     app.inject({ method: 'POST', url, headers, payload }) };
 }
@@ -409,9 +409,8 @@ describe('HertzBeat monitoring summary', () => {
         { last_success_ms: time, last_failure_ms: null, last_complete_ms: time },
         { last_success_ms: time, last_failure_ms: null, last_complete_ms: time },
       ]];
-      expect(args.slice(0, 2)).toEqual([sourceId, key]);
-      return [[{ id: 30, binding_key: key, ended_ms: null, active_ms: time, started_ms: time, checked_ms: time,
-        verification_pending: 0, source_status: 'firing' }]];
+      expect(args.slice(2)).toEqual([sourceId, key]);
+      return [[{ binding_key: key, firing_count: '1', open_count: 1, firing_id: 30, severity_rank: 2 }]];
     });
     const { app, grant } = fixture(sourceId, {
       sourceId, bindings, pool: () => ({ execute }) as unknown as Pool, reader: { read: vi.fn() },
@@ -428,19 +427,19 @@ describe('HertzBeat monitoring summary', () => {
     expect(execute).toHaveBeenCalledTimes(2);
   });
 
-  it('marks resources without a HertzBeat binding as unassociated only under explicit cutover', async () => {
-    const { app, fetch } = fixture(sourceId, undefined, true);
+  it('marks resources without a HertzBeat binding as unassociated', async () => {
+    const { app, fetch } = fixture(sourceId);
     const reply = await app.inject({ method: 'POST', url: '/api/resources/server/hertzbeat/monitoring-summary', headers, payload: { ids: [99] } });
     expect(reply.json()).toEqual({ items: [{ id: 99, source: 'none' }] });
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it('distinguishes a Slide resource from a configured HertzBeat source that cannot be read', async () => {
+  it('distinguishes an unassociated resource from a configured HertzBeat source that cannot be read', async () => {
     const { app, fetch } = fixture('different-source');
     const unbound = await app.inject({ method: 'POST', url: '/api/resources/server/hertzbeat/monitoring-summary', headers, payload: { ids: [resourceId, 99] } });
     expect(unbound.json()).toEqual({ items: [
       { id: resourceId, source: 'hertzbeat', task: 'unknown', sample: 'unknown', sampleAt: null, alert: 'unknown' },
-      { id: 99, source: 'slide' },
+      { id: 99, source: 'none' },
     ] });
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -454,7 +453,7 @@ it('aggregates confirmed individual occurrences once, retaining unmapped and pen
     rules: [first, second].map((key, index) => ({ key, ruleId: 19 + index, binding: bindings[0],
       metricId: 'postgresql.connections.total', metricLabel: 'fixture', metricGroup: 'connection', verifiedFromMs })),
     pool: () => ({ execute }) as unknown as Pool,
-  }, true);
+  });
   const execute = vi.fn(async (sql: string, args: unknown[]) => {
     if (sql.includes('hertzbeat_alert_sync')) return [[
       { last_success_ms: time, last_failure_ms: null, last_complete_ms: time },

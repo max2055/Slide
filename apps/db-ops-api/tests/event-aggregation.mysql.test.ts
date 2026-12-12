@@ -1,10 +1,3 @@
-import { randomBytes } from 'node:crypto';
-import { actorContextService, signAccessToken } from '../src/auth/actor-context.js';
-import { createVerifyToken } from '../src/auth-middleware.js';
-import { requirePermission } from '../src/auth/require-permission.js';
-import { requireUnrestrictedInstanceAccess } from '../src/auth/require-instance-access.js';
-import Fastify from 'fastify';
-import { transpileModule } from 'typescript';
 import mysql, { type Pool } from 'mysql2/promise';
 import { readFileSync } from 'node:fs';
 import { beforeAll, afterAll, beforeEach, describe, it, expect, vi } from 'vitest';
@@ -47,38 +40,12 @@ describe.skipIf(!profilePath)('MAX-566 full-schema MySQL aggregation', () => {
     const [rows] = await pool.query<any[]>(`SELECT (SELECT COUNT(*) FROM alert_events) events, (SELECT COUNT(*) FROM alert_event_members) members, (SELECT COUNT(*) FROM alert_event_logs) logs`);
     return rows[0];
   }
-  it('concurrent manual/scheduled callers commit one group, repeat is idempotent', async () => {
+  it('concurrent callers commit one group, repeat is idempotent, and legacy aggregate route is removed', async () => {
     await seedActive();
     await append('critical');
-    const app = Fastify();
     const source = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
-    const start = source.indexOf("  if (!hertzBeatMonitoringCutover) fastify.post('/api/alerts/aggregate'");
-    const routes = source.slice(start, source.indexOf('  const startWorkers', start));
-    await pool.query("INSERT INTO users(id,username,password_hash) VALUES(566,'aggregate-operator','no-login')");
-    await pool.query("INSERT INTO roles(id,name) VALUES(566,'aggregate-test')");
-    await pool.query("INSERT INTO user_roles(user_id,role_id) VALUES(566,566)");
-    await pool.query("INSERT IGNORE INTO permissions(code,name,resource,action) VALUES('instance:*','fixture global instances','instance','*')");
-    await pool.query("INSERT INTO role_permissions(role_id,permission_id) SELECT 566,id FROM permissions WHERE code IN ('alert:manage','instance:*')");
-    const secret = randomBytes(32).toString('hex');
-    const token = signAccessToken((await actorContextService.loadActiveActor(566))!,secret);
-    const register = new Function('fastify','verifyToken','requirePermission','requireUnrestrictedInstanceAccess',
-      'eventAggregator','hertzBeatMonitoringCutover',transpileModule(routes, {}).outputText);
-    register(app, createVerifyToken(secret), requirePermission, requireUnrestrictedInstanceAccess, eventAggregator, false);
-    const cutover = Fastify();
-    register(cutover, createVerifyToken(secret), requirePermission, requireUnrestrictedInstanceAccess, eventAggregator, true);
-    try {
-      const response = await cutover.inject({ method: 'POST', url: '/api/alerts/aggregate', headers: { authorization: `Bearer ${token}` } });
-      expect(response.statusCode).toBe(404);
-    } finally { await cutover.close(); }
-    let results;
-    try {
-      const [http, scheduled] = await Promise.all([app.inject({method:'POST',url:'/api/alerts/aggregate',headers:{authorization:`Bearer ${token}`}}), eventAggregator.aggregate()]);
-      expect(http.statusCode).toBe(200);
-      results = [http.json(), scheduled];
-      expect((await app.inject({method:'POST',url:'/api/alerts/aggregate'})).statusCode).toBe(401);
-      await pool.query('DELETE FROM role_permissions WHERE role_id=566');
-      expect((await app.inject({method:'POST',url:'/api/alerts/aggregate',headers:{authorization:`Bearer ${token}`}})).statusCode).toBe(403);
-    } finally { await app.close(); }
+    expect(source).not.toContain("'/api/alerts/aggregate'");
+    const results = await Promise.all([eventAggregator.aggregate(), eventAggregator.aggregate()]);
     expect(results.reduce((n,r) => n+r.eventsCreated,0)).toBe(0);
     expect(results.reduce((n,r) => n+r.alertsAggregated,0)).toBe(2);
     expect(await counts()).toEqual({events:1,members:4,logs:2});

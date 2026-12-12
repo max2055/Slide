@@ -11,9 +11,11 @@ function routeBlock(prefix: string): string {
   return serverSource.slice(start, next < 0 ? serverSource.length : next);
 }
 
-describe('network-device alert rule route contract', () => {
-  it('passes network_device_id through when creating a target-specific rule', () => {
-    expect(routeBlock("fastify.post('/api/alert-rules'"))
-      .toContain('network_device_id: data.network_device_id');
+describe('local alert rule write retirement contract', () => {
+  it('enforces instance scope validation and returns SLIDE_MONITORING_CUTOVER without persisting local rules', () => {
+    const block = routeBlock("fastify.post('/api/alert-rules'");
+    expect(block).toContain('validateAlertRuleInstanceIds(');
+    expect(block).toContain('SLIDE_MONITORING_CUTOVER');
+    expect(block).not.toContain('alertDatabaseService.createAlertRule(');
   });
 });

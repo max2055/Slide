@@ -164,10 +164,10 @@ const ROUTES: TestCase[] = [
     name: "Create alert rule",
     auth: true,
     body: "auto",
-    expect: [200, 201, 400],
+    expect: [200, 201, 400, 409],
   },
   { method: "GET", path: "/api/alert-engine/status", name: "Alert engine status", auth: true },
-  { method: "POST", path: "/api/alert-engine/evaluate", name: "Evaluate alerts", auth: true, expect: [200] },
+  { method: "POST", path: "/api/alert-engine/evaluate", name: "Evaluate alerts", auth: true, expect: [200, 409] },
 
   // ── Notification channels ──
   { method: "GET", path: "/api/notification/channels", name: "List notif channels", auth: true },
@@ -284,10 +284,10 @@ const ROUTES: TestCase[] = [
   {
     method: "POST",
     path: "/api/metrics/registry",
-    name: "Create metric",
+    name: "Create metric (retired)",
     auth: true,
     body: "auto",
-    expect: [200, 201, 400],
+    expect: [200, 201, 400, 409],
   },
 
   // ── Baseline ──
@@ -303,7 +303,7 @@ const ROUTES: TestCase[] = [
     name: "Create escalation rule",
     auth: true,
     body: "auto",
-    expect: [200, 201, 400],
+    expect: [200, 201, 400, 409],
   },
 
   // ── Maintenance windows ──
@@ -348,14 +348,6 @@ const ROUTES: TestCase[] = [
   },
   { method: "GET", path: "/api/alerts/events/mttr", name: "MTTR stats", auth: true },
   { method: "GET", path: "/api/alerts/events/search?q=test", name: "Search events", auth: true },
-  {
-    method: "POST",
-    path: "/api/alerts/aggregate",
-    name: "Aggregate alerts",
-    auth: true,
-    body: { start_time: new Date(0).toISOString(), end_time: new Date().toISOString() },
-    expect: [200],
-  },
 ];
 
 const AUTH_GUARD_CHECKS: TestCase[] = [

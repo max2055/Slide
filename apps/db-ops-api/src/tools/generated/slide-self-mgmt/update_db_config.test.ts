@@ -29,10 +29,18 @@ describe('slide_update_db_config boundary scenarios', () => {
 
   afterEach(() => vi.unstubAllEnvs());
 
-  it('saves metadata without retrieving credentials for an old connection probe in cutover', async () => {
-    vi.stubEnv('SLIDE_HERTZBEAT_MONITORING_CUTOVER', 'true');
+  it('saves metadata without retrieving credentials for a legacy connection probe', async () => {
     const result = await updateDbConfigTool.handler({ instance_id: 42, username: 'authorized_fixture' }, { actor });
-    expect(result).toMatchObject({ success: true });
+    expect(result).toMatchObject({
+      success: true,
+      status: 'success',
+      data: {
+        configSaved: true,
+        connectionTested: false,
+        connectionSuccess: false,
+        connectionTestOutcome: 'not_required',
+      },
+    });
     expect(instanceService.updateInstance).toHaveBeenCalledWith(42, { username: 'authorized_fixture' });
     expect(instanceService.getInstanceWithDecryptedPassword).not.toHaveBeenCalled();
     expect(instanceService.testConnection).not.toHaveBeenCalled();
@@ -44,79 +52,39 @@ describe('slide_update_db_config boundary scenarios', () => {
     expect(instanceService.updateInstance).not.toHaveBeenCalled();
   });
 
-  it('preserves explicit empty description and reports a warning when the saved config cannot connect', async () => {
+  it('preserves explicit empty description without running a direct connection probe', async () => {
     const result = await updateDbConfigTool.handler({ instance_id: 42, port: 3307, description: '' });
 
     expect(instanceService.updateInstance).toHaveBeenCalledWith(42, { port: 3307, description: '' });
     expect(result).toMatchObject({
       success: true,
-      status: 'warning',
-      data: {
-        connectionTested: true,
-        connectionSuccess: false,
-        connectionTestOutcome: 'failed',
-        warning: '配置已保存，但新连接测试失败',
-      },
-    });
-    expect(JSON.stringify(result)).not.toContain('未能执行');
-    expect(result.next_actions).toEqual(expect.arrayContaining([expect.stringContaining('slide_test_connection')]));
-    expect(instanceService.testConnection).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not report a failed test when the saved instance cannot be retrieved', async () => {
-    instanceService.getInstanceWithDecryptedPassword.mockResolvedValue(null);
-    const result = await updateDbConfigTool.handler({ instance_id: 42, port: 3307 }, { actor });
-    expect(instanceService.updateInstance).toHaveBeenCalledTimes(1);
-    expect(instanceService.testConnection).not.toHaveBeenCalled();
-    expect(result).toMatchObject({
-      success: true,
-      status: 'warning',
+      status: 'success',
       data: {
         configSaved: true,
         connectionTested: false,
         connectionSuccess: false,
-        connectionTestOutcome: 'unavailable',
-        warning: '配置已保存，但未能执行连接测试',
+        connectionTestOutcome: 'not_required',
       },
-      details: { connectionTestOutcome: 'unavailable' },
     });
-    expect(result.error).toBeUndefined();
-    expect(result.errorCode).toBeUndefined();
-    expect(JSON.stringify(result)).not.toContain('测试失败');
-    expect(JSON.stringify(result)).not.toContain('secret');
-    expect(result.next_actions?.join('\n')).toContain('未执行');
-    expect(result.next_actions?.join('\n')).toContain('不要再次提交');
+    expect(result.next_actions).toEqual([]);
+    expect(instanceService.getInstanceWithDecryptedPassword).not.toHaveBeenCalled();
+    expect(instanceService.testConnection).not.toHaveBeenCalled();
   });
 
-  it('does not consume the credential again when retrieval returns null', async () => {
+  it('commits a single-use credential atomically without decrypting or probing afterward', async () => {
     credentialService.consumeInTransaction.mockResolvedValue({ status: 'committed' });
-    instanceService.getInstanceWithDecryptedPassword.mockResolvedValue(null);
     const result = await updateDbConfigTool.handler({ instance_id: 42, credential_ref: 'ref' }, { actor });
     expect(credentialService.consumeInTransaction).toHaveBeenCalledTimes(1);
     expect(credentialService.consume).not.toHaveBeenCalled();
     expect(instanceService.updateInstance).not.toHaveBeenCalled();
+    expect(instanceService.getInstanceWithDecryptedPassword).not.toHaveBeenCalled();
     expect(instanceService.testConnection).not.toHaveBeenCalled();
     expect(result).toMatchObject({
       success: true,
-      status: 'warning',
-      data: { connectionTestOutcome: 'unavailable', connectionTested: false },
-    });
-    expect(JSON.stringify(result)).not.toContain('测试失败');
-  });
-
-  it('reports an actual connection test success without a failure warning', async () => {
-    instanceService.testConnection.mockResolvedValue({ success: true, message: 'ok' });
-    const result = await updateDbConfigTool.handler({ instance_id: 42, username: 'app' }, { actor });
-    expect(instanceService.updateInstance).toHaveBeenCalledTimes(1);
-    expect(instanceService.testConnection).toHaveBeenCalledTimes(1);
-    expect(result).toMatchObject({
-      success: true,
       status: 'success',
-      data: { connectionTested: true, connectionSuccess: true, connectionTestOutcome: 'passed' },
+      data: { configSaved: true, connectionTestOutcome: 'not_required', connectionTested: false },
     });
-    expect(JSON.stringify(result)).not.toContain('测试失败');
-    expect(JSON.stringify(result)).not.toContain('未能执行');
-    expect(result.next_actions).toEqual([]);
+    expect(JSON.stringify(result)).not.toContain('secret');
   });
 
   it.each([
@@ -138,45 +106,6 @@ describe('slide_update_db_config boundary scenarios', () => {
     const result = await updateDbConfigTool.handler({ instance_id: 42, credential_ref: 'ref' });
     expect(result.errorCode).toBe('MISSING_ACTOR');
     expect(credentialService.consumeInTransaction).not.toHaveBeenCalled();
-  });
-
-  it('does not misreport a post-commit test exception as a retryable update failure', async () => {
-    credentialService.consumeInTransaction.mockResolvedValue({ status: 'committed' });
-    instanceService.testConnection.mockRejectedValue(new Error('synthetic password with spaces'));
-    const result = await updateDbConfigTool.handler({ instance_id: 42, credential_ref: 'ref' }, { actor });
-    expect(result).toMatchObject({
-      success: true,
-      status: 'warning',
-      data: { configSaved: true, connectionTested: true, connectionSuccess: false, verification: { stage: 'connect' } },
-      details: { configCommitted: true, retryable: false, credentialConsumed: true },
-    });
-    expect(result.error).toBeUndefined();
-    expect(result.errorCode).toBeUndefined();
-    expect(result.data && typeof result.data === 'object' ? (result.data as { connectionTestOutcome?: string }).connectionTestOutcome : '').toBeUndefined();
-    expect(result.data && typeof result.data === 'object' ? (result.data as { warning?: string }).warning : '').toContain('已保存');
-    expect(result.next_actions?.join('\n')).not.toMatch(/重试|重新提交/);
-    expect(JSON.stringify(result)).not.toContain('synthetic password');
-    expect(JSON.stringify(result)).not.toContain('UPDATE_CONFIG_FAILED');
-    expect(instanceService.updateInstance).not.toHaveBeenCalled();
-    expect(credentialService.consumeInTransaction).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps a saved update when decrypt throws after updateInstance commits', async () => {
-    instanceService.getInstanceWithDecryptedPassword.mockRejectedValue(new Error('synthetic password with spaces'));
-    const result = await updateDbConfigTool.handler({ instance_id: 42, port: 3307 }, { actor });
-    expect(instanceService.updateInstance).toHaveBeenCalledTimes(1);
-    expect(instanceService.testConnection).not.toHaveBeenCalled();
-    expect(result).toMatchObject({
-      success: true,
-      status: 'warning',
-      data: { configSaved: true, connectionTested: false, verification: { stage: 'decrypt' } },
-      details: { configCommitted: true, retryable: false, credentialConsumed: false },
-    });
-    expect(result.errorCode).not.toBe('UPDATE_CONFIG_FAILED');
-    expect(result.error).toBeUndefined();
-    expect(JSON.stringify(result)).toContain('已保存');
-    expect(JSON.stringify(result)).not.toContain('synthetic password');
-    expect(result.next_actions?.join('\n')).toContain('不要再次提交');
   });
 
   it('does not verify the connection when no connection field changes', async () => {

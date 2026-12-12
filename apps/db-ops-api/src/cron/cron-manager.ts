@@ -12,7 +12,6 @@ import { CronJob } from 'cron';
 import { CronJobDatabaseService } from './cron-job-service';
 import { CronJobConfig } from './types';
 import { CronExecutor } from './cron-executor';
-import { sqlExecutor } from '../sql-executor';
 import { dbConnection } from '../db-connection';
 import { randomUUID } from 'node:crypto';
 import type { JobExecutionContext } from '../workflows/worker-runtime.js';
@@ -21,10 +20,10 @@ import { validateBinding } from './script-policy.js';
 import { executeControlSql } from './control-sql-executor.js';
 import type { ActorContext } from '../auth/actor-context.js';
 import { actorContextService } from '../auth/actor-context.js';
-import { assertCronMysqlTarget, cronAuthorityService, CRON_MAINTENANCE_HANDLERS } from './cron-authority.js';
+import { cronAuthorityService, CRON_MAINTENANCE_HANDLERS } from './cron-authority.js';
 import { hasUnrestrictedInstanceAccess } from '../auth/require-instance-access.js';
 import { hasPermission } from '../auth/require-permission.js';
-import { isSlideMonitoringCronHandler } from '../monitoring/hertzbeat/cutover.js';
+import { cronJobRetirementReason, DATABASE_INVESTIGATION_ONLY } from '../monitoring/hertzbeat/cutover.js';
 
 export interface WorkflowEnqueuer { enqueue(input: { id: string; type: string; schemaVersion: number; payload: Record<string, unknown>; idempotencyKey: string; maxAttempts?: number; availableAt?: Date }): Promise<void>; }
 
@@ -47,16 +46,25 @@ export class CronManager {
   private scheduledConfigs = new Map<number, CronJobConfig>();
   private activeScopes = new Map<number, number[]>();
   private executions = new Map<number, Promise<void>>();
+  private activeReload: Promise<void> | null = null;
+  private reloadEpoch = 0;
+  private activePerformEpoch = 0;
+  private committedReloadEpoch = 0;
+  private jobEpochs = new Map<number, number>();
+  private invalidatedEpochs = new Map<number, number>();
 
   private instanceIds(config: CronJobConfig): number[] {
+    if (config.task_type === 'script' && config.target_instance_id === null) return [];
     return [...new Set([...(config.resource_scope?.instanceIds ?? []), ...(config.target_instance_id === null ? [] : [config.target_instance_id])])];
   }
   private async assertTargets(config: CronJobConfig): Promise<void> {
     for (const id of this.instanceIds(config)) await instanceAccessLifecycle.assertAvailable(id);
   }
   async stopInstance(id: number): Promise<void> {
+    const epoch = ++this.reloadEpoch;
     for (const [jobId, config] of this.scheduledConfigs) if (this.instanceIds(config).includes(id)) {
-      this.jobs.get(jobId)?.stop(); this.jobs.delete(jobId); this.scheduledConfigs.delete(jobId);
+      this.invalidatedEpochs.set(jobId, epoch);
+      this.stopJob(jobId);
     }
     const affected = [...this.activeScopes].filter(([, ids]) => ids.includes(id)).map(([jobId]) => jobId);
     await Promise.all(affected.map(async jobId => {
@@ -71,7 +79,6 @@ export class CronManager {
     private readonly workflow?: WorkflowEnqueuer,
     private readonly typedHandler?: (type: string, payload: Record<string, unknown>, runId: string, context?: JobExecutionContext) => Promise<CronCompletion | undefined>,
     private readonly assertOwned: () => Promise<void> = async () => {},
-    private readonly monitoringCutover = false,
   ) {
     this.jobService = jobService;
     this.cronExecutor = cronExecutor;
@@ -92,25 +99,119 @@ export class CronManager {
   }
 
   /**
-   * 重载所有任务
-   * 停止所有现有任务，重新从数据库读取已启用的任务并调度
+   * 重载所有任务（按代次串行执行，保留未变更的健康定时器并立即停用失效任务）
    */
-  async reload(): Promise<void> {
-    this.stopAllJobs();
+  async reload(options?: { invalidatedJobIds?: readonly number[] }): Promise<void> {
+    const epoch = ++this.reloadEpoch;
+    if (options?.invalidatedJobIds?.length) {
+      for (const jobId of options.invalidatedJobIds) {
+        this.invalidatedEpochs.set(jobId, epoch);
+        this.stopJob(jobId);
+      }
+    }
+    const run = async (): Promise<void> => {
+      try {
+        await this.performReload(epoch);
+      } finally {
+        if (this.activeReload === current) this.activeReload = null;
+      }
+    };
+    const current: Promise<void> = this.activeReload
+      ? this.activeReload.then(run, run)
+      : run();
+    this.activeReload = current;
+    return current;
+  }
 
-    if (!this.running) return;
+  private scheduleUnchanged(prev: CronJobConfig | undefined, next: CronJobConfig): boolean {
+    if (!prev) return false;
+    return prev.cron_expr === next.cron_expr
+      && (prev.timezone || 'Asia/Shanghai') === (next.timezone || 'Asia/Shanghai');
+  }
+
+  private stopJob(jobId: number): void {
+    const existing = this.jobs.get(jobId);
+    if (existing) {
+      existing.stop();
+      this.jobs.delete(jobId);
+    }
+    this.scheduledConfigs.delete(jobId);
+    this.jobEpochs.delete(jobId);
+  }
+
+  private async performReload(epoch: number): Promise<void> {
+    if (!this.running || epoch !== this.reloadEpoch) return;
 
     try {
       const enabledJobs = await this.jobService.getEnabledJobs();
       await this.assertOwned();
-      if (!this.running) return;
+      if (!this.running || epoch !== this.reloadEpoch) return;
 
+      const desiredById = new Map<number, CronJobConfig>();
       for (const config of enabledJobs) {
-        if (this.monitoringCutover && isSlideMonitoringCronHandler(config.handler_key)) continue;
-        try { await this.assertTargets(config); } catch { continue; }
-        this.scheduleJob(config);
+        desiredById.set(config.id, config);
       }
 
+      // Stop timers for jobs that were deleted, disabled, retired, invalidated, or changed schedule.
+      for (const existingId of [...this.jobs.keys()]) {
+        const next = desiredById.get(existingId);
+        if (
+          !next
+          || cronJobRetirementReason(next)
+          || !this.scheduleUnchanged(this.scheduledConfigs.get(existingId), next)
+          || (this.invalidatedEpochs.get(existingId) ?? 0) > (this.jobEpochs.get(existingId) ?? 0)
+        ) {
+          this.stopJob(existingId);
+        }
+      }
+
+      this.activePerformEpoch = epoch;
+      for (const config of enabledJobs) {
+        if (!this.running || epoch !== this.reloadEpoch) return;
+        if (cronJobRetirementReason(config)) {
+          this.stopJob(config.id);
+          if (config.next_run_at != null) {
+            this.jobService.updateNextRun?.(config.id, null).catch(() => {});
+          }
+          continue;
+        }
+        try {
+          await this.assertTargets(config);
+        } catch {
+          this.stopJob(config.id);
+          continue;
+        }
+        if (!this.running || epoch !== this.reloadEpoch) return;
+
+        const activeJob = this.jobs.get(config.id);
+        const activeConfig = this.scheduledConfigs.get(config.id);
+        const activeEpoch = this.jobEpochs.get(config.id) ?? 0;
+        const invalidatedAt = this.invalidatedEpochs.get(config.id) ?? 0;
+        if (activeJob && this.scheduleUnchanged(activeConfig, config) && invalidatedAt <= activeEpoch) {
+          // Keep unchanged healthy timer running without dropping scheduled ticks.
+          this.scheduledConfigs.set(config.id, config);
+          if (config.next_run_at == null) {
+            const nextDate = activeJob.nextDate();
+            if (nextDate) {
+              await Promise.resolve(this.jobService.updateNextRun?.(config.id, nextDate.toJSDate())).catch(err => {
+                console.warn(`CronManager: 初始 next_run_at 更新失败 #${config.id}:`, err.message);
+              });
+            }
+          }
+          continue;
+        }
+
+        try {
+          await this.scheduleJob(config);
+        } catch (err) {
+          this.stopJob(config.id);
+          console.error(`CronManager: 任务 #${config.id} 调度失败，已跳过:`, err instanceof Error ? err.message : 'unknown');
+        }
+      }
+
+      if (!this.running || epoch !== this.reloadEpoch) return;
+
+      this.committedReloadEpoch = epoch;
       console.log(`CronManager: ${this.jobs.size} 个任务已调度`);
     } catch (error) {
       this.stopAllJobs();
@@ -125,6 +226,7 @@ export class CronManager {
    */
   async stop(): Promise<void> {
     console.log('CronManager: 正在停止...');
+    this.reloadEpoch++;
     this.running = false;
     this.stopAllJobs();
     await Promise.all([...this.executions.values(), ...this.pendingSettlements.values()]);
@@ -135,37 +237,71 @@ export class CronManager {
    * 停止所有已调度的任务
    */
   private stopAllJobs(): void {
-    for (const [id, job] of this.jobs.entries()) {
+    for (const [, job] of this.jobs.entries()) {
       job.stop();
     }
     this.jobs.clear();
     this.scheduledConfigs.clear();
+    this.jobEpochs.clear();
   }
 
   /**
    * 调度单个任务
    */
-  private scheduleJob(config: CronJobConfig): void {
+  private async scheduleJob(config: CronJobConfig): Promise<void> {
+    const epoch = this.activePerformEpoch || this.reloadEpoch;
     const cronJob = new CronJob(
       config.cron_expr,
-      () => this.triggerJob(config, undefined, `scheduled:${Math.floor(Date.now() / 1000)}`).then(() => {}).catch(error => console.error('Cron enqueue failed:', error.message)),
+      () => {
+        const current = this.jobs.get(config.id);
+        const invalidatedAt = this.invalidatedEpochs.get(config.id) ?? 0;
+        const uncommittedAndSuperseded = epoch > this.committedReloadEpoch && epoch < this.reloadEpoch;
+        if (!this.running || current !== cronJob || invalidatedAt > epoch || uncommittedAndSuperseded) {
+          cronJob.stop();
+          if (current === cronJob) {
+            this.jobs.delete(config.id);
+            this.scheduledConfigs.delete(config.id);
+            this.jobEpochs.delete(config.id);
+          }
+          return;
+        }
+        const liveConfig = this.scheduledConfigs.get(config.id) ?? config;
+        this.triggerJob(liveConfig, undefined, `scheduled:${Math.floor(Date.now() / 1000)}`)
+          .then(() => {})
+          .catch(error => console.error('Cron enqueue failed:', error.message));
+      },
       null,
-      true, // autoStart
+      false, // autoStart=false: start only after next_run_at persists and epoch is still current
       config.timezone || 'Asia/Shanghai'
     );
-    this.jobs.set(config.id, cronJob);
-    this.scheduledConfigs.set(config.id, config);
 
     // 记录初始 next_run_at
     const firstNext = cronJob.nextDate();
     if (firstNext) {
-      this.jobService.updateNextRun(config.id, firstNext.toJSDate()).catch(err => {
+      await Promise.resolve(this.jobService.updateNextRun?.(config.id, firstNext.toJSDate())).catch(err => {
         console.warn(`CronManager: 初始 next_run_at 更新失败 #${config.id}:`, err.message);
       });
     }
+
+    if (
+      !this.running
+      || epoch !== this.reloadEpoch
+      || (this.invalidatedEpochs.get(config.id) ?? 0) > epoch
+    ) {
+      cronJob.stop();
+      return;
+    }
+
+    this.stopJob(config.id);
+    this.jobs.set(config.id, cronJob);
+    this.scheduledConfigs.set(config.id, config);
+    this.jobEpochs.set(config.id, epoch);
+    cronJob.start();
   }
 
   async triggerJob(config: CronJobConfig, trigger?: ActorContext, key: string = randomUUID(), params: unknown = {}): Promise<CronRun> {
+    const retiredReason = cronJobRetirementReason(config);
+    if (retiredReason) throw new Error(retiredReason);
     await this.assertOwned();
     await this.assertTargets(config);
     return cronRunStore.enqueue(config.id, trigger?.userId ?? null, key, params, config.output_schema);
@@ -239,6 +375,8 @@ export class CronManager {
       const current = await this.jobService.getJobById(config.id);
       if (!current) throw new Error('CRON_JOB_DELETED');
       config = runId ? { ...current, output_schema: config.output_schema } : current;
+      const retiredReason = cronJobRetirementReason(config);
+      if (retiredReason) throw new Error(retiredReason);
       this.activeScopes.set(config.id, this.instanceIds(config));
       await this.assertTargets(config);
       if (!trigger && config.enabled === false) {
@@ -391,20 +529,13 @@ export class CronManager {
 
     await revalidate();
     await this.assertTargets(config);
-    let result: { success: boolean; columns?: string[]; rows?: any[]; rowCount?: number; duration_ms?: number; error?: string };
-
     if (config.target_instance_id !== null) {
-      if (binding.targetDatabase !== undefined) await assertCronMysqlTarget(config.target_instance_id);
-      // Per Pitfall 3: Set timeout guard before execution
-      const timeoutMs = (config.timeout_seconds || 300) * 1000;
-      result = await sqlExecutor.executeSql(config.target_instance_id, binding.content, {
-        timeoutMs, ...(binding.targetDatabase === undefined ? {} : { database: binding.targetDatabase, requiredDbType: 'mysql' }),
-      });
-    } else {
-      const pool = dbConnection.getPool();
-      if (!pool) throw new Error('数据库未连接');
-      result = await executeControlSql(pool, binding, config.timeout_seconds, logId);
+      throw new Error(DATABASE_INVESTIGATION_ONLY);
     }
+    const pool = dbConnection.getPool();
+    if (!pool) throw new Error('数据库未连接');
+    const result: { success: boolean; columns?: string[]; rows?: any[]; rowCount?: number; duration_ms?: number; error?: string } =
+      await executeControlSql(pool, binding, config.timeout_seconds, logId);
 
     // Unified structured_result format matching agent mode
     const structuredResult = {

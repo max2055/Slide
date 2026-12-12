@@ -84,6 +84,7 @@ export class EventInvestigationRecord extends LitElement {
   @property({type:Boolean}) lookup = false;
   @property({type:Boolean}) full = false;
   @property({type:Boolean}) allowStart = false;
+  @property({type:Boolean}) archived = false;
   @property() source = '';
   @property({ attribute: false }) openFromQueue?: (event: MouseEvent, destination: string) => void;
   @state() private loadedLink?: LinkedInvestigation | null;
@@ -448,7 +449,7 @@ export class EventInvestigationRecord extends LitElement {
     ];
     return html`<header><div class="topline"><span class="record-id">事件 #${id}</span>
       ${this.full ? html`${link ? this.entryLink(link) : nothing}
-        ${this.telemetry?.can_manual_close === true ? html`<template-event-close .eventId=${id}
+        ${!this.archived && this.telemetry?.can_manual_close === true ? html`<template-event-close .eventId=${id}
           @template-event-closed=${(event: CustomEvent<Telemetry>) => { this.telemetry = event.detail; this.focusHeading(); }}></template-event-close>` : nothing}`
         : html`<a href=${detailHref}
           @click=${(event: MouseEvent) => this.openFromQueue?.(event, detailHref)}>查看事件详情</a>`}

@@ -35,8 +35,16 @@ interface CronJobConfig {
   timeout_seconds: number;
   task_type?: "script" | "agent";
   script_id?: number | null;
+  script_binding?: {
+    content?: string;
+    scriptId?: number;
+    targetInstanceId?: number | null;
+    targetDatabase?: string;
+  } | string | null;
   target_instance_id?: number | null;
   target_database?: string | null;
+  retired?: boolean;
+  retired_reason?: string | null;
 }
 
 interface CronJobLog {
@@ -76,14 +84,6 @@ interface CronScript {
   target_db_type: string;
 }
 
-interface DatabaseInstance {
-  id: number;
-  name: string;
-  db_type: string;
-  host: string;
-  port: number;
-}
-
 const CRON_PRESETS = [
   { label: "每分钟", value: "* * * * *" },
   { label: "每5分钟", value: "*/5 * * * *" },
@@ -91,6 +91,16 @@ const CRON_PRESETS = [
   { label: "每天（午夜）", value: "0 0 * * *" },
   { label: "每天（08:00）", value: "0 8 * * *" },
 ];
+
+function extractBoundScriptContent(binding: CronJobConfig["script_binding"]): string | null {
+  if (!binding) return null;
+  try {
+    const parsed = typeof binding === "string" ? JSON.parse(binding) : binding;
+    return typeof parsed?.content === "string" ? parsed.content : null;
+  } catch {
+    return null;
+  }
+}
 
 function formatRelativeTime(isoStr: string | null): string {
   if (!isoStr) return "—";
@@ -254,19 +264,19 @@ export class CronJobsSettings extends LitElement {
 
   @state() private formTaskType: "agent" | "script" = "agent";
   @state() private formScriptId: number | null = null;
-  @state() private formTargetInstanceId: number | null = null;
-  @state() private formTargetDatabase = "";
   @state() private scripts: CronScript[] = [];
-  @state() private instances: DatabaseInstance[] = [];
   @state() private scriptEditorContent = "";
   @state() private scriptEditorDbType = "mysql";
-  @state() private testResult: string | null = null;
-  @state() private testRunning = false;
+  @state() private scriptLoading = false;
+  @state() private scriptLoadError: string | null = null;
 
   @state() private filterMode: "all" | "script" | "agent" = "all";
 
   @state() private permissions = readCachedPermissions();
   private formGeneration = 0;
+  private scriptBaselineContent = "";
+  private scriptBaselineDbType = "mysql";
+  private scriptFetchController: AbortController | null = null;
   private readonly permissionsChanged = () => {
     this.permissions = readCachedPermissions();
     if (!this.canManage) {
@@ -407,6 +417,7 @@ export class CronJobsSettings extends LitElement {
     window.removeEventListener("slide-session-expired", this.sessionExpired);
     this.jobsGeneration++;
     this.formGeneration++;
+    this.abortScriptFetch();
     this.closeLogViewer();
     this.runTracker.stop();
     if (this._refreshInterval) {
@@ -451,8 +462,18 @@ export class CronJobsSettings extends LitElement {
     }
   }
 
+  private retiredReasonText(job: CronJobConfig): string {
+    if (job.retired_reason === "SLIDE_MONITORING_CUTOVER") {
+      return "已由 HertzBeat 接管，该旧采集定时任务已退役";
+    }
+    if (job.retired_reason === "DATABASE_INVESTIGATION_ONLY") {
+      return "纳管实例直连 SQL 定时脚本已下线，仅保留历史执行记录";
+    }
+    return "该定时任务已退役";
+  }
+
   private async toggleJob(job: CronJobConfig) {
-    if (!this.canManage) return;
+    if (!this.canManage || job.retired) return;
     const newEnabled = !job.enabled;
     const prevEnabled = job.enabled;
     job.enabled = newEnabled;
@@ -473,10 +494,15 @@ export class CronJobsSettings extends LitElement {
     }
   }
 
+  private abortScriptFetch() {
+    this.scriptFetchController?.abort();
+    this.scriptFetchController = null;
+  }
+
   private async openCreateDialog() {
     if (!this.canManage) return;
+    this.abortScriptFetch();
     this.formGeneration++;
-    this.testRunning = false;
     this.formName = "";
     this.formDescription = "";
     this.formTaskDescription = "";
@@ -488,32 +514,29 @@ export class CronJobsSettings extends LitElement {
     this.editingJob = null;
     this.formTaskType = "agent";
     this.formScriptId = null;
-    this.formTargetInstanceId = null;
-    this.formTargetDatabase = "";
     this.scriptEditorContent = "";
-    this.testResult = null;
+    this.scriptEditorDbType = "mysql";
+    this.scriptBaselineContent = "";
+    this.scriptBaselineDbType = "mysql";
+    this.scriptLoading = false;
+    this.scriptLoadError = null;
     this.showCreateDialog = true;
-    // Fetch scripts and instances in background
-    this.loadScriptsAndInstances();
+    this.loadScripts();
   }
 
-  private async loadScriptsAndInstances() {
+  private async loadScripts() {
     try {
-      const [scriptsRes, instancesRes] = await Promise.all([
-        authFetch("/api/cron/scripts"),
-        authFetch("/api/database/instances"),
-      ]);
+      const scriptsRes = await authFetch("/api/cron/scripts");
       if (scriptsRes.ok) this.scripts = await scriptsRes.json();
-      if (instancesRes.ok) this.instances = await instancesRes.json();
     } catch {
       // Swallow — user can still use agent mode
     }
   }
 
   private openEditDialog(job: CronJobConfig) {
-    if (!this.canManage) return;
-    this.formGeneration++;
-    this.testRunning = false;
+    if (!this.canManage || job.retired) return;
+    this.abortScriptFetch();
+    const generation = ++this.formGeneration;
     this.formName = job.name;
     this.formDescription = job.description || "";
     this.formTaskDescription = job.task_description;
@@ -525,33 +548,71 @@ export class CronJobsSettings extends LitElement {
     this.editingJob = job;
     this.formTaskType = job.task_type || "agent";
     this.formScriptId = job.script_id ?? null;
-    this.formTargetInstanceId = job.target_instance_id ?? null;
-    this.formTargetDatabase = job.target_database ?? "";
-    this.testResult = null;
+    this.scriptEditorContent = "";
+    this.scriptEditorDbType = "mysql";
+    this.scriptBaselineContent = "";
+    this.scriptBaselineDbType = "mysql";
+    this.scriptLoading = false;
+    this.scriptLoadError = null;
     this.showCreateDialog = true;
-    // Load scripts list and instance list for dropdowns
-    this.loadScriptsAndInstances();
-    // For script mode, directly fetch the script content by ID
-    if (job.task_type === "script" && job.script_id) {
-      this.loadScriptContent(job.script_id);
+    this.loadScripts();
+    // Prefer the frozen script_binding snapshot so editing metadata never pulls newer library SQL.
+    if (job.task_type === "script") {
+      const boundContent = extractBoundScriptContent(job.script_binding);
+      if (boundContent !== null) {
+        this.scriptEditorContent = boundContent;
+        this.scriptBaselineContent = boundContent;
+      } else if (job.script_id) {
+        this.loadScriptContent(job.script_id, generation, job.id);
+      }
     }
   }
 
-  private async loadScriptContent(scriptId: number) {
+  private async loadScriptContent(
+    scriptId: number,
+    generation: number = this.formGeneration,
+    expectedJobId: number | null = this.editingJob?.id ?? null,
+  ) {
+    this.abortScriptFetch();
+    const controller = new AbortController();
+    this.scriptFetchController = controller;
+    this.scriptLoading = true;
+    this.scriptLoadError = null;
+    const isCurrent = () =>
+      generation === this.formGeneration
+      && this.showCreateDialog
+      && (this.editingJob?.id ?? null) === expectedJobId
+      && this.formTaskType === "script"
+      && this.formScriptId === scriptId;
     try {
-      const res = await authFetch(`/api/cron/scripts/${scriptId}`);
-      if (!res.ok) return;
+      const res = await authFetch(`/api/cron/scripts/${scriptId}`, { signal: controller.signal });
+      if (!isCurrent()) return;
+      if (!res.ok) {
+        this.scriptLoadError = "加载脚本内容失败，请重新打开编辑弹窗后重试";
+        return;
+      }
       const script: CronScript = await res.json();
+      if (!isCurrent()) return;
       this.scriptEditorContent = script.content;
-      this.scriptEditorDbType = script.target_db_type;
-    } catch {
-      // Swallow
+      this.scriptEditorDbType = script.target_db_type || "mysql";
+      this.scriptBaselineContent = script.content;
+      this.scriptBaselineDbType = this.scriptEditorDbType;
+    } catch (error: any) {
+      if (error?.name === "AbortError" || !isCurrent()) return;
+      this.scriptLoadError = "加载脚本内容失败，请重新打开编辑弹窗后重试";
+    } finally {
+      if (this.scriptFetchController === controller) {
+        this.scriptFetchController = null;
+      }
+      if (generation === this.formGeneration) {
+        this.scriptLoading = false;
+      }
     }
   }
 
   private closeFormDialog() {
+    this.abortScriptFetch();
     this.formGeneration++;
-    this.testRunning = false;
     this.showCreateDialog = false;
     this.editingJob = null;
     this.formName = "";
@@ -559,25 +620,36 @@ export class CronJobsSettings extends LitElement {
     this.formError = null;
     this.formTaskType = "agent";
     this.formScriptId = null;
-    this.formTargetInstanceId = null;
-    this.formTargetDatabase = "";
     this.scriptEditorContent = "";
-    this.testResult = null;
+    this.scriptBaselineContent = "";
+    this.scriptBaselineDbType = "mysql";
+    this.scriptLoading = false;
+    this.scriptLoadError = null;
   }
 
   private async saveTask() {
-    if (!this.canManage || this.formSaving || this.testRunning) return;
+    if (!this.canManage || this.formSaving || this.scriptLoading) return;
     if (!this.formName.trim()) { this.formError = "任务名称不能为空"; return; }
+    if (!this.formCronExpr.trim()) { this.formError = "Cron 表达式不能为空"; return; }
     if (this.formTaskType === "agent" && this.formTaskDescription.trim().length < 10) { this.formError = "任务内容至少需要10个字符"; return; }
     if (this.formTaskType === "script") {
+      if (this.scriptLoadError && !this.scriptEditorContent.trim()) { this.formError = this.scriptLoadError; return; }
       if (!this.scriptEditorContent.trim()) { this.formError = "SQL 脚本内容不能为空"; return; }
-      if (!this.formTargetInstanceId) { this.formError = "请选择目标实例"; return; }
     }
     this.formSaving = true;
     this.formError = null;
     try {
+      const isEdit = !!this.editingJob;
+      const preservingScriptBinding =
+        isEdit
+        && this.editingJob!.task_type === "script"
+        && this.formTaskType === "script"
+        && this.formScriptId !== null
+        && this.scriptEditorContent === this.scriptBaselineContent
+        && this.scriptEditorDbType === this.scriptBaselineDbType;
+
       let scriptId = this.formScriptId;
-      if (this.formTaskType === "script" && this.scriptEditorContent.trim()) {
+      if (this.formTaskType === "script" && !preservingScriptBinding && this.scriptEditorContent.trim()) {
         if (scriptId) {
           // Update existing script content
           const updateRes = await authFetch(`/api/cron/scripts/${scriptId}`, {
@@ -611,22 +683,21 @@ export class CronJobsSettings extends LitElement {
       const body: Record<string, unknown> = {
         name: this.formName,
         description: this.formDescription,
-        cron_expr: this.formCronExpr,
+        cron_expr: this.formCronExpr.trim(),
         timezone: effectiveTimezone(this.formTimezone),
         enabled: this.formEnabled,
       };
       if (this.formTaskType === "agent") {
+        body.task_type = "agent";
         body.task_description = this.formTaskDescription;
-      } else {
+      } else if (!preservingScriptBinding) {
         body.task_type = "script";
         body.task_description = this.scriptEditorContent;
         body.script_id = scriptId;
-        body.target_instance_id = this.formTargetInstanceId;
-        body.target_database = this.formTargetDatabase || null;
+        body.target_instance_id = null;
       }
 
-      const isEdit = !!this.editingJob;
-      const url = isEdit ? `/api/cron/jobs/${this.editingJob.id}` : "/api/cron/jobs";
+      const url = isEdit ? `/api/cron/jobs/${this.editingJob!.id}` : "/api/cron/jobs";
       const res = await authFetch(url, { method: isEdit ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       if (!res.ok) { const errBody = await res.json().catch(() => ({})); throw new Error(errBody.error || "保存失败"); }
       this.closeFormDialog();
@@ -645,21 +716,12 @@ export class CronJobsSettings extends LitElement {
   private onTimezoneChange(e: Event) { this.formTimezone = (e.target as HTMLSelectElement).value || DEFAULT_CRON_TIMEZONE; }
 
   private onTaskTypeChange(e: Event) {
-    this.formTaskType = (e.target as HTMLSelectElement).value as "agent" | "script";
-  }
-
-
-  private onInstanceChange(e: Event) {
-    const select = e.target as HTMLSelectElement;
-    const id = parseInt(select.value, 10) || null;
-    if (id !== this.formTargetInstanceId) this.formTargetDatabase = "";
-    this.formTargetInstanceId = id;
-    const inst = this.instances.find((i) => i.id === id);
-    if (inst) {
-      this.scriptEditorDbType = inst.db_type;
-      if (inst.db_type !== "mysql") {
-        this.formTargetDatabase = "";
-      }
+    const nextType = (e.target as HTMLSelectElement).value as "agent" | "script";
+    this.formTaskType = nextType;
+    if (nextType === "agent") {
+      this.abortScriptFetch();
+      this.scriptLoading = false;
+      this.scriptLoadError = null;
     }
   }
 
@@ -667,40 +729,14 @@ export class CronJobsSettings extends LitElement {
     this.scriptEditorContent = e.detail.content;
   }
 
-  private async onTestExecute() {
-    if (!this.formTargetInstanceId) { this.testResult = "请先选择目标实例"; return; }
-    if (!this.scriptEditorContent.trim()) { this.testResult = "请先编写 SQL 脚本内容"; return; }
-    if (!this.canManage || this.testRunning || this.formSaving) return;
-    const generation = this.formGeneration;
-    const content = this.scriptEditorContent;
-    const target = { instance_id: this.formTargetInstanceId, database: this.formTargetDatabase || null };
-    this.testRunning = true;
-    this.testResult = "执行中...";
-    try {
-      // Always use the draft test endpoint so testing edits never mutates the saved script.
-      const res = await authFetch("/api/cron/scripts/test", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...target, content }),
-      });
-      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "测试执行失败");
-      const data = await res.json();
-      if (generation === this.formGeneration) this.testResult = typeof data === "string" ? data : JSON.stringify(data, null, 2);
-    } catch (e: any) {
-      if (generation === this.formGeneration) this.testResult = `错误：${e.message || "未知错误"}`;
-    } finally {
-      if (generation === this.formGeneration) this.testRunning = false;
-    }
-  }
-
   private confirmDelete(job: CronJobConfig) {
-    if (!this.canManage) return;
+    if (!this.canManage || job.retired) return;
     this.deleteConfirmJob = job; this.deleteConfirmOpen = true;
   }
   private closeDeleteConfirm() { this.deleteConfirmOpen = false; this.deleteConfirmJob = null; this.deleteDeleting = false; }
 
   private async executeDelete() {
-    if (!this.canManage || !this.deleteConfirmJob) return;
+    if (!this.canManage || !this.deleteConfirmJob || this.deleteConfirmJob.retired) return;
     this.deleteDeleting = true;
     try {
       const res = await authFetch(`/api/cron/jobs/${this.deleteConfirmJob.id}`, { method: "DELETE" });
@@ -715,7 +751,7 @@ export class CronJobsSettings extends LitElement {
   }
 
   private openTriggerDialog(job: CronJobConfig) {
-    if (!this.canManage) return;
+    if (!this.canManage || job.retired) return;
     this.triggerDialogOpen = true; this.triggerJobId = job.id; this.triggerJobName = job.name;
     this.triggerError = null; this.triggerRunning = false;
   }
@@ -993,9 +1029,10 @@ export class CronJobsSettings extends LitElement {
                 <tr class="table-row">
                   <td class="cell-index">${idx + 1}</td>
                   <td class="cell-name">
-                    <button type="button" class="btn-ghost job-name ${job.enabled ? "" : "job-name--disabled"}"
+                    <button type="button" class="btn-ghost job-name ${job.enabled && !job.retired ? "" : "job-name--disabled"}"
                       @click=${() => this.openLogViewer(job)}
-                      title=${job.name} aria-label=${`查看执行记录：${job.name}`}>${job.name}</button>
+                      title=${job.retired ? this.retiredReasonText(job) : job.name} aria-label=${`查看执行记录：${job.name}`}>${job.name}</button>
+                    ${job.retired ? html`<app-badge variant="warn" title=${this.retiredReasonText(job)}>已退役</app-badge>` : nothing}
                   </td>
                   <td class="cell-mode">
                     ${job.task_type === "script"
@@ -1027,9 +1064,9 @@ export class CronJobsSettings extends LitElement {
                   </td>
                   <td class="cell-actions">
                     <div class="row-actions">
-                      <app-toggle compact aria-label=${`启用任务：${job.name}`} .checked=${job.enabled} ?disabled=${!this.canManage} @change=${() => this.toggleJob(job)} title=${job.enabled ? "已启用" : "已停用"}></app-toggle>
+                      <app-toggle compact aria-label=${`启用任务：${job.name}`} .checked=${!job.retired && job.enabled} ?disabled=${!this.canManage || Boolean(job.retired)} @change=${() => this.toggleJob(job)} title=${job.retired ? this.retiredReasonText(job) : job.enabled ? "已启用" : "已停用"}></app-toggle>
                       <button class="btn-ghost" @click=${() => this.openLogViewer(job)}>执行记录</button>
-                      ${this.canManage ? html`
+                      ${this.canManage && !job.retired ? html`
                         <button class="btn-ghost" @click=${() => this.openTriggerDialog(job)}>执行</button>
                         <button class="btn-icon" title="编辑" aria-label=${`编辑任务：${job.name}`} @click=${() => this.openEditDialog(job)}>
                           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
@@ -1117,43 +1154,18 @@ export class CronJobsSettings extends LitElement {
           ` : html`
             <div class="form-group">
               <label class="form-label">SQL 脚本</label>
+              ${this.scriptLoading ? html`<div class="form-hint">正在加载脚本内容...</div>` : nothing}
+              ${this.scriptLoadError ? html`<div class="form-hint" style="color:var(--danger);">${this.scriptLoadError}</div>` : nothing}
               <script-editor
                 .content=${this.scriptEditorContent}
                 .dbType=${this.scriptEditorDbType}
                 @content-change=${this.onScriptEditorChange}
               ></script-editor>
             </div>
-            <div class="form-group" style="display:flex;flex-direction:row;gap:var(--space-md);align-items:flex-end;">
-              <div style="flex:1;">
-                <label class="form-label">目标实例</label>
-                <select aria-label="目标实例" class="form-input" @change=${this.onInstanceChange}>
-                  <option value="">— 选择实例 —</option>
-                  ${this.instances.map((i) => html`
-                    <option value=${i.id} .selected=${this.formTargetInstanceId === i.id}>${i.name} (${i.db_type})</option>
-                  `)}
-                </select>
-              </div>
-              ${this.formTargetInstanceId ? html`
-                <button class="btn" @click=${this.onTestExecute} ?disabled=${this.testRunning || this.formSaving || !this.canManage}>
-                  ${this.testRunning ? "执行中..." : "测试执行"}
-                </button>
-              ` : nothing}
+            <div class="form-group">
+              <label class="form-label">执行目标</label>
+              <div class="form-hint">Slide 平台自身数据库（纳管实例直连 SQL 定时脚本已下线，针对纳管实例的定时任务请改用 Agent 模式）。</div>
             </div>
-            ${this.formTargetInstanceId && this.scriptEditorDbType === "mysql" ? html`
-              <div class="form-group">
-                <div>
-                  <label class="form-label" for="cron-target-database">目标数据库</label>
-                  <span id="cron-target-database-hint" style="color:var(--muted);font-size:12px;">（未填写时使用实例默认库，或在 SQL 中写明库名）</span>
-                </div>
-                <input id="cron-target-database" aria-describedby="cron-target-database-hint" class="form-input" placeholder="例如：information_schema" .value=${this.formTargetDatabase} @input=${(e: any) => { this.formTargetDatabase = e.target.value; }} />
-              </div>
-            ` : nothing}
-            ${this.testResult !== null ? html`
-              <div class="form-group">
-                <label class="form-label">测试结果</label>
-                <pre class="log-entry__result" style="max-height:200px;overflow:auto;font-size:11px;">${this.testResult}</pre>
-              </div>
-            ` : nothing}
           `}
           <div class="form-group">
             <label class="form-label">Cron 表达式</label>
@@ -1181,8 +1193,8 @@ export class CronJobsSettings extends LitElement {
           </div>
           <div slot="footer">
             <button class="btn" @click=${this.closeFormDialog} ?disabled=${this.formSaving}>取消</button>
-            <button class="btn-primary" @click=${this.saveTask} ?disabled=${this.formSaving || this.testRunning || !this.canManage}>
-              ${this.formSaving ? '保存中...' : this.editingJob ? '保存修改' : '创建任务'}
+            <button class="btn-primary" @click=${this.saveTask} ?disabled=${this.formSaving || this.scriptLoading || !this.canManage}>
+              ${this.formSaving ? '保存中...' : this.scriptLoading ? '脚本加载中...' : this.editingJob ? '保存修改' : '创建任务'}
             </button>
           </div>
         </app-dialog>

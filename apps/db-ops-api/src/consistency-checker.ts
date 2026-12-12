@@ -1,4 +1,3 @@
-import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
 /**
  * Consistency Checker — cross-table integrity checks for system health monitoring.
  * Provides the shared detailed health snapshot (10 checks + readiness + resource truth).
@@ -712,29 +711,21 @@ export class ConsistencyChecker {
   async _checkNotificationClosure(): Promise<ConsistencyCheck> {
     const pool = dbConnection.getPool();
     if (!pool) throw new Error('数据库未连接');
-    const cutover = hertzBeatMonitoringCutoverEnabled();
-    const activeJobs = cutover ? "job_type = 'report.notify'" : "job_type IN ('notification.deliver', 'report.notify')";
-    const legacyAttempts = cutover ? '0' : `(SELECT COUNT(*) FROM notification_delivery_attempts
-        WHERE status = 'started' AND finished_at IS NULL AND created_at < NOW() - INTERVAL 5 MINUTE)`;
-    const unpersistedSent = cutover ? '0' : `(SELECT COUNT(*) FROM notification_delivery_attempts nda
-      LEFT JOIN notification_records nr
-        ON nr.alert_id = nda.alert_id AND nr.channel_id = nda.channel_id AND nr.status = 'sent'
-      WHERE nda.status = 'sent' AND nr.id IS NULL)`;
+    const activeJobs = "job_type = 'report.notify'";
     const [rows] = await this.execute(pool, `
       SELECT
         (SELECT COUNT(*) FROM notification_channels WHERE enabled = TRUE) AS enabled_channels,
-        (SELECT COUNT(*) FROM notification_channels WHERE enabled = TRUE AND delivery_start_at IS NULL AND ? = FALSE) AS invalid_channels,
+        0 AS invalid_channels,
         (SELECT COUNT(*) FROM workflow_jobs
           WHERE ${activeJobs}
             AND ((state = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < NOW()))
               OR (state IN ('queued', 'retry') AND available_at < NOW() - INTERVAL 5 MINUTE))) AS stuck_jobs,
         (SELECT COUNT(*) FROM workflow_jobs
           WHERE ${activeJobs} AND state = 'dead_letter') AS dead_letter_jobs,
-        (${legacyAttempts}
-          + (SELECT COUNT(*) FROM report_notification_deliveries
-            WHERE status = 'started' AND finished_at IS NULL AND created_at < NOW() - INTERVAL 5 MINUTE)) AS stale_attempts,
-        ${unpersistedSent} AS unpersisted_sent
-    `, [Number(cutover)]) as any;
+        (SELECT COUNT(*) FROM report_notification_deliveries
+          WHERE status = 'started' AND finished_at IS NULL AND created_at < NOW() - INTERVAL 5 MINUTE) AS stale_attempts,
+        0 AS unpersisted_sent
+    `, []) as any;
     const counts = {
       enabled_channels: Number(rows[0]?.enabled_channels ?? 0),
       invalid_channels: Number(rows[0]?.invalid_channels ?? 0),
@@ -743,12 +734,11 @@ export class ConsistencyChecker {
       stale_attempts: Number(rows[0]?.stale_attempts ?? 0),
       unpersisted_sent: Number(rows[0]?.unpersisted_sent ?? 0),
     };
-    const issueCounts = [counts.invalid_channels, counts.stuck_jobs, counts.dead_letter_jobs,
-      counts.stale_attempts, cutover ? 0 : counts.unpersisted_sent];
+    const issueCounts = [counts.invalid_channels, counts.stuck_jobs, counts.dead_letter_jobs, counts.stale_attempts];
     if (issueCounts.every((count) => count === 0)) {
       return {
         id: 'notification_closure',
-        label: cutover ? '业务通知闭环完成性' : '通知闭环完成性',
+        label: '业务通知闭环完成性',
         category: 'notification',
         status: 'pass',
         severity: 'info',
@@ -761,11 +751,10 @@ export class ConsistencyChecker {
       counts.stuck_jobs ? `${counts.stuck_jobs} 个超时任务` : '',
       counts.dead_letter_jobs ? `${counts.dead_letter_jobs} 个死信任务` : '',
       counts.stale_attempts ? `${counts.stale_attempts} 个超时投递尝试` : '',
-      !cutover && counts.unpersisted_sent ? `${counts.unpersisted_sent} 个成功结果未落库` : '',
     ].filter(Boolean).join('，');
     return {
       id: 'notification_closure',
-      label: cutover ? '业务通知闭环完成性' : '通知闭环完成性',
+      label: '业务通知闭环完成性',
       category: 'notification',
       status: 'fail',
       severity: counts.dead_letter_jobs > 0 || counts.stuck_jobs > 0 ? 'critical' : 'major',
@@ -883,10 +872,6 @@ export class ConsistencyChecker {
   async runPlatformChecks() {
     const checks = await Promise.all([
       this._checkSafe(() => this.checkPlatformDatabase(), 'platform_db_query', '平台库查询', 'platform'),
-      ...(hertzBeatMonitoringCutoverEnabled() ? [] : [
-        this._checkSafe(() => this._checkAlertRuleMetricRefs(), 'alert_rule_metric_refs', '告警规则指标引用', 'alert'),
-        this._checkSafe(() => this._checkEventMemberStatusMatch(), 'event_member_status_match', '告警事件与成员状态', 'alert'),
-      ]),
       ...this.platformIntegrityChecks(),
     ]);
     return { checkedAt: new Date().toISOString(), checks: checks.map(({ details: _details, ...check }) =>

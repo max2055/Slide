@@ -37,15 +37,12 @@ describe('server instance authorization coverage', () => {
     }
   });
 
-  it('activates a reloaded instance and reports configuration state for the unique scheduler', () => {
+  it('retires instance reload behind permission and instance-access checks', () => {
     const [route] = routeBlocks('/api/database/instances/:id/reload');
-    const activeAt = route.block.indexOf('instanceDatabaseService.markInstanceActive(Number(id))');
-    const statusAt = route.block.indexOf('metricConfigurationService.status(');
-
-    expect(activeAt).toBeGreaterThan(-1);
-    expect(statusAt).toBeGreaterThan(activeAt);
+    expect(route.block).toContain("requirePermission('instance:manage')");
+    expect(route.block).toContain("requireInstanceAccess('read-write')");
+    expect(route.block).toContain('DATABASE_INVESTIGATION_ONLY');
     expect(route.block).not.toContain('monitorCollector.collectInstanceNow');
-    expect(route.block).toContain('configuration: await metricConfigurationService.status');
   });
 
   it('protects alternate instance parameter routes', () => {
@@ -79,7 +76,6 @@ describe('server instance authorization coverage', () => {
       '/api/alert-engine/evaluate',
       '/api/baseline/compute',
       '/api/alerts/escalation/check',
-      '/api/alerts/aggregate',
     ]) {
       expect(routeBlocks(path)[0]?.block, path).toContain('requireUnrestrictedInstanceAccess()');
     }

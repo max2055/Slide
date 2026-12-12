@@ -1,6 +1,5 @@
 import { captureListReturn, restoredListState } from '../components/resource-detail-context.js';
 import { hasListPermission } from '../components/resource-list-access.js';
-import "../components/resource-collection-section.js";
 import "../components/resource-metrics-table.js";
 import type { ResourceMetricsTable } from "../components/resource-metrics-table.js";
 import "../components/app-card.js";
@@ -150,7 +149,6 @@ function hasStoredPermission(required: string, includeActionWildcard = false): b
 
 @customElement("instances-page")
 export class InstancesPage extends LitElement {
-  @property({ attribute: false }) slideMonitoring = true;
   @state() private managedPostgres = false;
   @state() private managedMysql84 = false;
   @state() private managedMonitors: Record<number, ManagedMonitor> = {};
@@ -627,11 +625,6 @@ export class InstancesPage extends LitElement {
   @state() private sortKey: string = "";
   @state() private sortDir: "asc" | "desc" = "asc";
 
-  @state() private showTestDialog = false;
-  @state() private testingInstance: DatabaseInstance | null = null;
-  @state() private testPassword = "";
-  @state() private listTestStatus: "idle" | "testing" | "success" | "error" = "idle";
-  @state() private listTestMessage = "";
   @state() private showEditDialog = false;
   @state() private showDeleteDialog = false;
   @state() private isDeleting = false;
@@ -666,7 +659,7 @@ export class InstancesPage extends LitElement {
     this.metricsLoading = false;
     this.searchResultCount = null;
     this.refreshing = false;
-    if (this.editingInstance || this.testingInstance || this.deletingInstance) this._resetDialogs();
+    if (this.editingInstance || this.deletingInstance) this._resetDialogs();
     if (event.type === 'slide-permissions-loaded' && hasListPermission('instance:view')) {
       void this.loadInstances();
     } else {
@@ -709,10 +702,7 @@ export class InstancesPage extends LitElement {
     super.disconnectedCallback();
   }
 
-  @state() private editorTab = 'basic';
   private editorReturnId: number | null = null;
-  @state() private connectionPending = false;
-  private readonly monitoringReconnectPending = new Set<number>();
   @state() private metricRefreshVersion = 0;
   @state() private metricsLoading = false;
   private openColumnSettings() {
@@ -764,7 +754,6 @@ export class InstancesPage extends LitElement {
         window.history.replaceState(window.history.state, '', url);
         if (edit && this.canEditInstance) {
           this._editInstance(edit);
-          this.editorTab = 'collection';
         }
       }
     } catch {
@@ -851,8 +840,8 @@ export class InstancesPage extends LitElement {
               />
             </div>
 
-            <select class="form-select filter-select" aria-label="监控状态筛选" .value=${monitoringFilter(this.filter, this.slideMonitoring)} @change=${(e: Event) => (this.filter = monitoringFilter((e.target as HTMLSelectElement).value))}>
-              ${monitoringOptions(this.slideMonitoring).map(([key, label]) => html`<option value=${key}>${label}</option>`)}
+            <select class="form-select filter-select" aria-label="监控状态筛选" .value=${monitoringFilter(this.filter)} @change=${(e: Event) => (this.filter = monitoringFilter((e.target as HTMLSelectElement).value))}>
+              ${monitoringOptions().map(([key, label]) => html`<option value=${key}>${label}</option>`)}
             </select>
             <div class="toolbar-actions">
               <button class="btn resource-action" type="button" aria-haspopup="dialog" @click=${this.openColumnSettings} .disabled=${!listReady || filtered.length === 0}>列设置</button>
@@ -878,7 +867,7 @@ export class InstancesPage extends LitElement {
 
           ${this.loading ? html`<div class="loading" role="status">正在读取数据库实例清单…</div>` :
             this.error ? html`<div class="loading" role="alert">${this.error} <button class="btn btn-refresh" @click=${this.refreshInstances}>重试读取清单</button></div>` : nothing}
-          <resource-metrics-table resourceType="instance" .slideMonitoring=${this.slideMonitoring} .statusFilter=${monitoringFilter(this.filter, this.slideMonitoring)} ?hidden=${!listReady} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.searchQuery}
+          <resource-metrics-table resourceType="instance" .statusFilter=${monitoringFilter(this.filter)} ?hidden=${!listReady} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.searchQuery}
             .columns=${[{ key: 'name', label: '实例' }, { key: 'address', label: '地址' }, { key: 'version', label: '版本' }, { key: 'actions', label: '操作', width: '15rem' }]}
             .entries=${filtered.map(inst => ({ id: inst.id, type: inst.db_type, version: inst.db_version,
               searchValues: [inst.name, inst.host],
@@ -888,7 +877,6 @@ export class InstancesPage extends LitElement {
                 <button type="button" class="btn-sm" data-resource-detail-id=${inst.id} @click=${() => this._viewDetail(inst)}>详情</button>
                 ${this.managedMonitors[inst.id]?.state === 'creating' ? html`<button type="button" class="btn-sm" ?disabled=${!hasListPermission("instance:update")} @click=${() => this.reconcileMonitor(inst)}>核对监控</button>` : nothing}
                 <button type="button" class="btn-sm" title=${hasListPermission("instance:update") ? "编辑实例" : "需要实例修改权限"} .disabled=${!hasListPermission("instance:update") || Boolean(this.managedMonitors[inst.id] && this.managedMonitors[inst.id].state !== "active")} data-resource-edit-id=${inst.id} @click=${() => this._editInstance(inst)}>编辑</button>
-                ${!this.slideMonitoring || this.managedMonitors[inst.id] || this.managedPostgres && inst.db_type === "postgresql" ? nothing : html`<button type="button" class="btn-sm" @click=${() => this._testConnection(inst)} .disabled=${!hasListPermission("instance:manage") || this.listTestStatus === "testing"} title=${hasListPermission("instance:manage") ? "输入密码进行连接测试" : "需要实例管理权限"}>测试</button>`}
                 ${this.managedMonitors[inst.id]?.state === 'retired' ? html`<span>${this.managedMonitors[inst.id]?.unsupportedVersion ? '版本不符，已停止采集' : '已退役'}</span>` :
                   this.managedMonitors[inst.id] ? html`<button type="button" class="btn-sm danger" ?disabled=${!hasListPermission("instance:delete") || this.managedMonitors[inst.id].state === 'creating'} @click=${() => this._deleteInstance(inst)}>${this.managedMonitors[inst.id].state === 'retiring' ? '核对退役' : '退役'}</button>` :
                   html`<button type="button" class="btn-sm danger" title=${hasListPermission("instance:delete") ? "删除实例" : "需要实例删除权限"} .disabled=${!hasListPermission("instance:delete")} @click=${() => this._deleteInstance(inst)}>删除</button>`}
@@ -902,7 +890,6 @@ export class InstancesPage extends LitElement {
       ${this._renderAddDialog()}
       ${this._renderEditDialog()}
       ${this._renderDeleteDialog()}
-      ${this._renderTestDialog()}
     `;
   }
 
@@ -923,7 +910,6 @@ export class InstancesPage extends LitElement {
     this.monitorInterval = 30;
     this.investigationUsername = '';
     this.investigationPassword = '';
-    this.connectionPending = true;
     this.hostRelationRequestVersion += 1;
     this.formData = {
       name: "",
@@ -944,7 +930,7 @@ export class InstancesPage extends LitElement {
     this.hostRelationLoading = false;
     this.hostRelationError = null;
     this.pendingCreatedInstanceId = null;
-    this.editorTab = 'basic'; this.editorReturnId = null;
+    this.editorReturnId = null;
     this.showAddDialog = true;
     void this.focusEditorHeading();
   }
@@ -953,10 +939,9 @@ export class InstancesPage extends LitElement {
     this.monitorInterval = this.managedMonitors[inst.id]?.interval ?? 30;
     this.investigationUsername = '';
     this.investigationPassword = '';
-    this.connectionPending = false;
     this.hostRelationRequestVersion += 1;
     this.editingInstance = inst;
-    this.editorTab = 'basic'; this.editorReturnId = inst.id;
+    this.editorReturnId = inst.id;
     this.formData = {
       name: inst.name,
       environment: inst.environment || "development",
@@ -1023,53 +1008,6 @@ export class InstancesPage extends LitElement {
     if (this.canViewHostRelations && this.editingInstance) void this._loadInstanceHosts(this.editingInstance.id);
   }
 
-  private async _testConnection(inst: DatabaseInstance) {
-    if (!this.slideMonitoring) return;
-    this.testingInstance = inst;
-    this.testPassword = "";
-    this.showTestDialog = true;
-
-    // A stored health result is not a new connection test.
-    this.listTestStatus = "idle";
-    this.listTestMessage = "";
-  }
-
-  private async _handleListTestConnection() {
-    if (!this.slideMonitoring) return;
-    if (!this.testingInstance || this.listTestStatus === "testing") return;
-
-    const validationError = validateTestConnectionForm({
-      host: this.testingInstance.host,
-      username: this.testingInstance.username ?? "",
-      password: this.testPassword,
-    });
-    if (validationError) {
-      this.listTestStatus = "error";
-      this.listTestMessage = validationError;
-      showToast(validationError, "warning");
-      return;
-    }
-
-    this.listTestStatus = "testing";
-    this.listTestMessage = "";
-
-    try {
-      const res = await authFetch(`/api/database/instances/${this.testingInstance.id}/test-connection`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ password: this.testPassword }),
-      });
-      const result = await res.json();
-      this.listTestStatus = res.ok && result.success ? "success" : "error";
-      this.listTestMessage = normalizeConnectionTestMessage(result.message || result.error);
-    } catch (err: any) {
-      this.listTestStatus = "error";
-      this.listTestMessage = normalizeConnectionTestMessage(err?.message);
-    }
-  }
-
   private _deleteInstance(inst: DatabaseInstance) {
     if (this.isDeleting) return;
     this.deleteError = "";
@@ -1081,16 +1019,12 @@ export class InstancesPage extends LitElement {
     this.formData = { ...this.formData, password: '' };
     this.investigationUsername = '';
     this.investigationPassword = '';
-    this.testPassword = '';
     this.hostRelationRequestVersion += 1;
     this.showAddDialog = false;
     this.showEditDialog = false;
     this.showDeleteDialog = false;
-    this.showTestDialog = false;
-    this.listTestStatus = "idle";
     this.editingInstance = null;
     this.deletingInstance = null;
-    this.testingInstance = null;
     this.testStatus = "idle";
     this.testMessage = "";
     this.formErrors = {};
@@ -1101,20 +1035,9 @@ export class InstancesPage extends LitElement {
     this.pendingCreatedInstanceId = null;
   }
 
-  private _confirmEditorLeave<T>(action: () => T): T | undefined {
-    const section = this.renderRoot.querySelector<import('../components/resource-collection-section.js').ResourceCollectionSection>('resource-collection-section');
-    let proceeded = false;
-    let result: T | undefined;
-    const proceed = () => { proceeded = true; result = action(); };
-    if (section) section.confirmDiscard(proceed); else proceed();
-    // A clean collection editor runs the action immediately. Reveal its panel
-    // only when an actual unsaved collection draft needs confirmation.
-    if (!proceeded) this.editorTab = 'collection';
-    return result;
-  }
   private _closeDialogs() {
-    if (this.isSubmitting || this.isDeleting || this.listTestStatus === "testing") return;
-    this._confirmEditorLeave(() => this._finishCloseDialogs());
+    if (this.isSubmitting || this.isDeleting) return;
+    this._finishCloseDialogs();
   }
   private _finishCloseDialogs() {
     const abandonedCreatedInstance = this.pendingCreatedInstanceId !== null;
@@ -1137,7 +1060,7 @@ export class InstancesPage extends LitElement {
     await table?.focusEditAction(id);
   }
 
-  private async _handleSubmit(isEdit: boolean, configureCollection = false, collectionConfirmed = false) {
+  private async _handleSubmit(isEdit: boolean) {
     if (this.isSubmitting) return;
     if (this.usesManagedEditor) return this.saveManagedInstance(isEdit);
 
@@ -1145,15 +1068,10 @@ export class InstancesPage extends LitElement {
     this.saveError = "";
     const firstError = Object.keys(this.formErrors).find(field => this.formErrors[field as keyof InstanceFormData]);
     if (firstError) {
-      this.editorTab = 'basic';
       await this.updateComplete;
       const control = this.renderRoot.querySelector<HTMLInputElement>(`[name="${firstError}"]`);
       await control?.closest<LitElement>('app-form-field')?.updateComplete;
       control?.focus();
-      return;
-    }
-    if (!collectionConfirmed) {
-      await this._confirmEditorLeave(() => this._handleSubmit(isEdit, configureCollection, true));
       return;
     }
 
@@ -1164,10 +1082,6 @@ export class InstancesPage extends LitElement {
     }
 
     const formData = { ...this.formData };
-    const original = this.editingInstance;
-    const needsConnection = !original?.db_version || !!formData.password.trim()
-      || original.host !== formData.host || original.port !== formData.port || original.username !== formData.username
-      || original.db_type !== formData.db_type || (original.database_name || '') !== formData.database_name;
     const instanceHosts = (this.instanceHosts ?? []).map((host) => ({ ...host }));
     const editingInstanceId = this.editingInstance?.id ?? null;
     const pendingCreatedInstanceId = this.pendingCreatedInstanceId;
@@ -1220,40 +1134,10 @@ export class InstancesPage extends LitElement {
         await relationResponse.json() as ReplaceInstanceHostsResponse;
       }
 
-      let connectionIssue = '';
-      if (configureCollection && (needsConnection || this.monitoringReconnectPending.has(instanceId))) {
-        this.monitoringReconnectPending.add(instanceId);
-        const status = hasListPermission('instance:manage')
-          ? await authFetch(`/api/database/instances/${instanceId}/reload`, { method: 'POST' })
-            .then(response => response.ok ? 200 : response.status, () => 0)
-          : 403;
-        if (status === 200) this.monitoringReconnectPending.delete(instanceId);
-        else connectionIssue = status === 401 || status === 403
-          ? '连接信息已保存，当前权限无法建立监控连接'
-          : '连接信息已保存，但监控连接未确认，请核对连接信息后重试';
-      }
-      if (!configureCollection) this._resetDialogs();
+      this._resetDialogs();
       await this.loadInstances();
-      showToast('连接信息已保存；采集配置需单独检查并发布', 'success');
-      if (configureCollection) {
-        const saved = this.error ? undefined : this.instances.find(i => i.id === instanceId);
-        if (!saved) {
-          if (!isEdit) this.pendingCreatedInstanceId = instanceId;
-          this.editorTab = 'basic';
-          this.saveError = '连接信息已保存，但未能读取更新后的实例，请重试';
-          return;
-        }
-        if (!isEdit) this._resetDialogs();
-        this._editInstance(saved);
-        if (connectionIssue) {
-          this.saveError = connectionIssue;
-          return;
-        }
-        this.editorTab = 'collection'; await this.updateComplete;
-        this.renderRoot.querySelector<import('../components/resource-collection-section.js').ResourceCollectionSection>('resource-collection-section')?.openEditor();
-      }
+      showToast('连接信息已保存', 'success');
     } catch (err: any) {
-      this.editorTab = 'basic';
       this.saveError = `保存失败：${err instanceof Error ? err.message : '请稍后重试'}`;
       showToast(this.saveError, "error");
     } finally {
@@ -1297,47 +1181,17 @@ export class InstancesPage extends LitElement {
   }
 
   private async _handleTestConnection() {
-    if (this.usesManagedEditor && !this.editingInstance) {
-      this.testStatus = 'testing';
-      try {
-        const res = await authFetch(this.managedCreatePath + '/detect', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.managedPayload()),
-        });
-        this.testStatus = res.ok && (await res.json()).detected === true ? 'success' : 'error';
-        this.testMessage = this.testStatus === 'success' ? '试采成功' : '试采失败，请核对数据库地址、名称和监控账号';
-      } catch {
-        this.testStatus = 'error';
-        this.testMessage = '暂时无法完成试采';
-      }
-      return;
-    }
-    if (!this.slideMonitoring) return;
-    const validationError = validateTestConnectionForm(this.formData);
-    if (validationError) {
-      this.testStatus = "error";
-      this.testMessage = validationError;
-      showToast(validationError, "warning");
-      return;
-    }
-
-    this.testStatus = "testing";
-    this.testMessage = "";
-
+    if (!this.usesManagedEditor || this.editingInstance) return;
+    this.testStatus = 'testing';
     try {
-            const res = await authFetch("/api/database/instances/test-connection", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(buildTestConnectionPayload(this.formData)),
+      const res = await authFetch(this.managedCreatePath + '/detect', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.managedPayload()),
       });
-      const result = await res.json();
-
-      this.testStatus = result.success ? "success" : "error";
-      this.testMessage = normalizeConnectionTestMessage(result.message || result.error);
-    } catch (err: any) {
-      this.testStatus = "error";
-      this.testMessage = normalizeConnectionTestMessage(err?.message);
+      this.testStatus = res.ok && (await res.json()).detected === true ? 'success' : 'error';
+      this.testMessage = this.testStatus === 'success' ? '试采成功' : '试采失败，请核对数据库地址、名称和监控账号';
+    } catch {
+      this.testStatus = 'error';
+      this.testMessage = '暂时无法完成试采';
     }
   }
 
@@ -1351,7 +1205,6 @@ export class InstancesPage extends LitElement {
   }
 
   private _updateForm(field: keyof InstanceFormData, value: string | number) {
-    this.connectionPending = true;
     this.formData = { ...this.formData, [field]: value };
     if (this.formErrors[field]) this.formErrors = { ...this.formErrors, [field]: this.validateForm()[field] };
     this.saveError = "";
@@ -1393,11 +1246,8 @@ export class InstancesPage extends LitElement {
         </style>
         <button class="btn btn-ghost" .disabled=${this.isSubmitting} @click=${this._closeDialogs}>返回资源列表</button>
         <div class="editor-head"><div><h1 tabindex="-1">${title}</h1>${identity ? html`<p>${identity}</p>` : nothing}</div>
-          ${this.editingInstance ? html`<button class="btn btn-ghost" .disabled=${this.isSubmitting} @click=${() => this._confirmEditorLeave(() => this._viewDetail(this.editingInstance!))}>查看资源详情 ↗</button>` : nothing}</div>
-        ${this.slideMonitoring ? html`<div class="editor-tabs" role="tablist" aria-label="资源编辑页签">
-          ${['basic', 'collection'].map((tab, index) => html`<button id=${`resource-edit-tab-${tab}`} role="tab" aria-selected=${this.editorTab === tab} aria-controls=${`resource-edit-panel-${tab}`} tabindex=${this.editorTab === tab ? 0 : -1} @keydown=${(e: KeyboardEvent) => { if (['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) { e.preventDefault(); const next = e.key === 'Home' ? 'basic' : e.key === 'End' ? 'collection' : index ? 'basic' : 'collection'; this.editorTab = next; void this.updateComplete.then(() => this.renderRoot.querySelector<HTMLButtonElement>(`#resource-edit-tab-${next}`)?.focus()); } }} @click=${() => { this.editorTab = tab; }}>${index ? '监控与采集' : '基本信息'}</button>`)}
-        </div>` : nothing}
-        <div id="resource-edit-panel-basic" role=${this.slideMonitoring ? 'tabpanel' : nothing} aria-labelledby=${this.slideMonitoring ? 'resource-edit-tab-basic' : nothing} ?hidden=${this.slideMonitoring && this.editorTab !== 'basic'}>
+          ${this.editingInstance ? html`<button class="btn btn-ghost" .disabled=${this.isSubmitting} @click=${() => this._viewDetail(this.editingInstance!)}>查看资源详情 ↗</button>` : nothing}</div>
+        <div id="resource-edit-panel-basic">
         <app-card><h2 slot="header">连接与识别</h2><div class="instance-form">
 
         <div class="form-row">
@@ -1490,11 +1340,10 @@ export class InstancesPage extends LitElement {
         <div slot="footer">
         ${this.saveError ? html`<p role="alert" style="color:var(--danger);overflow-wrap:anywhere">${this.saveError}。输入已保留，请修正后重试。</p>` : nothing}
         <div class="basic-actions" aria-busy=${String(this.isSubmitting)}>
-          ${(!managed && !this.slideMonitoring) || (isEdit && (identityLocked || managed)) ? nothing : html`<button class="btn" @click=${this._handleTestConnection} .disabled=${this.testStatus === 'testing' || this.isSubmitting || baseFieldsLocked}>
-            ${this.testStatus === 'testing' ? '测试中...' : managed ? '试采' : '测试连接'}
+          ${!managed || isEdit ? nothing : html`<button class="btn" @click=${this._handleTestConnection} .disabled=${this.testStatus === 'testing' || this.isSubmitting || baseFieldsLocked}>
+            ${this.testStatus === 'testing' ? '测试中...' : '试采'}
           </button>`}
           <button class="btn" @click=${this._closeDialogs} .disabled=${this.isSubmitting}>取消</button>
-          ${this.slideMonitoring ? html`<button class="btn" .disabled=${this.isSubmitting || relationUnavailable} @click=${() => this._handleSubmit(isEdit, true)}>保存连接并配置采集</button>` : nothing}
           <button
             class="btn-primary"
             @click=${() => this._handleSubmit(isEdit)}
@@ -1502,10 +1351,6 @@ export class InstancesPage extends LitElement {
           >${this.isSubmitting ? '保存中...' : baseFieldsLocked ? '重试关联' : isEdit ? '保存修改' : '添加实例'}</button>
         </div></div>
         </app-card></div>
-        ${this.slideMonitoring ? html`<div id="resource-edit-panel-collection" role="tabpanel" aria-labelledby="resource-edit-tab-collection" ?hidden=${this.editorTab !== 'collection'}>
-          <resource-collection-section mode="edit" resourceType="instance" .resourceId=${isEdit ? this.editingInstance?.id ?? 0 : this.pendingCreatedInstanceId ?? 0} .connectionPending=${this.connectionPending}></resource-collection-section>
-          ${this.connectionPending ? html`<button class="btn-primary" .disabled=${this.isSubmitting || relationUnavailable} @click=${() => this._handleSubmit(isEdit, true)}>保存连接并配置采集</button>` : nothing}
-        </div>` : nothing}
       </section>
     `;
   }
@@ -1530,67 +1375,6 @@ export class InstancesPage extends LitElement {
         <div slot="footer" aria-busy=${String(this.isDeleting)} style="justify-content:center;display:flex;gap:var(--space-md)">
           <button class="btn" .disabled=${this.isDeleting} @click=${this._closeDialogs}>取消</button>
           <button class="btn danger" .disabled=${this.isDeleting} @click=${this._handleDelete}>${this.isDeleting ? '处理中…' : managed ? '确认退役' : '确认删除'}</button>
-        </div>
-      </app-dialog>
-    `;
-  }
-
-  private _renderTestDialog() {
-    if (!this.showTestDialog || !this.testingInstance) return html``;
-
-    const isConnected = this.listTestStatus === "success" && this.listTestMessage !== "";
-    const isTesting = this.listTestStatus === "testing";
-    const hasError = this.listTestStatus === "error";
-
-    const statusColor = {
-      idle: "var(--muted)",
-      testing: "var(--info)",
-      success: "var(--ok)",
-      error: "var(--danger)",
-    };
-
-    const statusIcon = isTesting ? icons['loader']
-      : hasError ? icons['x-circle']
-      : this.listTestStatus === "success" ? icons['check-circle']
-      : null;
-
-    return html`
-      <app-dialog .open=${true} size="sm" title="测试连接 - ${this.testingInstance.name}" @app-dialog-close=${this._closeDialogs}>
-        <app-form-field .error=${this.formErrors.host ?? ""} label="主机地址">
-          <div class="form-value">${this.testingInstance.host || '-'}</div>
-        </app-form-field>
-        <app-form-field .error=${this.formErrors.port ?? ""} label="端口">
-          <div class="form-value">${this.testingInstance.port || '-'}</div>
-        </app-form-field>
-        <app-form-field .error=${this.formErrors.username ?? ""} label="用户名">
-          <div class="form-value">${this.testingInstance.username || '-'}</div>
-        </app-form-field>
-        ${isConnected
-          ? html`<div style="display:flex;align-items:center;gap:8px;padding:12px;background:var(--ok-subtle);border-radius:var(--radius-sm);margin-top:16px;color:var(--ok);font-size:var(--text-sm);font-weight:500;">
-              ${icons['check-circle']} 连接测试成功
-            </div>`
-          : html`
-            <app-form-field label="密码" required>
-              <input class="form-input" type="password" autocomplete="new-password" .value=${this.testPassword} @input=${(e: any) => (this.testPassword = e.target.value)} placeholder="请输入数据库密码" />
-            </app-form-field>
-          `
-        }
-        ${!isConnected
-          ? html`<div style="padding:12px;background:var(--bg-elevated);border-radius:var(--radius-sm);margin-top:${isConnected ? 0 : 16}px;">
-              <div style="display:flex;align-items:center;justify-content:center;gap:6px;font-size:var(--text-sm);color:${statusColor[this.listTestStatus]};">
-                ${statusIcon ? html`<span style="display:flex;width:14px;height:14px;">${statusIcon}</span>` : ''}
-                ${isTesting ? '正在测试连接...'
-                : hasError ? this.listTestMessage
-                : this.listTestStatus === "success" ? this.listTestMessage
-                : '输入密码后点击测试'}
-              </div>
-            </div>`
-          : ''}
-        <div slot="footer" style="display:flex;justify-content:${isConnected ? 'center' : 'space-between'};align-items:center">
-          <button class="btn" @click=${this._closeDialogs}>关闭</button>
-          ${isConnected ? nothing : html`<button class="btn-primary" @click=${this._handleListTestConnection} .disabled=${isTesting}>
-            ${isTesting ? html`${icons['loader']} 测试中...` : html`${icons['link']} 测试连接`}
-          </button>`}
         </div>
       </app-dialog>
     `;

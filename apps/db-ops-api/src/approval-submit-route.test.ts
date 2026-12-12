@@ -31,8 +31,8 @@ describe('MAX-332 production SQL submit route', () => {
       return { status: response.statusCode, body: response.json(), calls: submitForApproval.mock.calls.length, operations: create.mock.calls.length };
     } finally { await app.close(); }
   }
-  it('allows SQL operators without review permission to apply', async () => {
-    expect(await submit(['instance:query'], 'read-write')).toMatchObject({ status: 200, calls: 1, body: { request_id: 9 } });
+  it('retires direct SQL approval submit with DATABASE_INVESTIGATION_ONLY after authorization', async () => {
+    expect(await submit(['instance:query'], 'read-write')).toMatchObject({ status: 409, calls: 0, operations: 0, body: { error: 'DATABASE_INVESTIGATION_ONLY' } });
   });
   it.each([undefined, 'read-only'])('denies insufficient instance access: %s', async access => {
     expect(await submit(['instance:query'], access)).toMatchObject({ status: 403, calls: 0, operations: 0 });

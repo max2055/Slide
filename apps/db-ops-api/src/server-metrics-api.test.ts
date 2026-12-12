@@ -38,10 +38,8 @@ describe('resource metric entrypoints use only the formal service', () => {
     expect(route).toContain('resourceMetricRead');
     expect(route).not.toContain('FROM server_metrics');
   });
-  it.each([['latest', instanceLatestRoute], ['history', instanceHistoryRoute]])('%s instance route has no legacy fallback', (_name, route) => {
-    expect(route).toContain('metricConsumerService.query');
-    expect(route).toContain("source_contract: 'metrics'");
-    expect(route).toContain('semantic_metrics');
+  it.each([['latest', instanceLatestRoute], ['history', instanceHistoryRoute]])('%s instance route is retired without legacy fallback', (_name, route) => {
+    expect(route).toContain('SLIDE_MONITORING_CUTOVER');
     expect(route).not.toContain('getRealtimeMetrics');
     expect(route).not.toContain('getHistoricalMetricsWithRange');
   });

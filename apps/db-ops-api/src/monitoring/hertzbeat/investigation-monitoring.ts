@@ -4,7 +4,6 @@ import type { ResourceRef } from '../../resources/types.js';
 import type { HertzBeatBinding } from './bindings.js';
 import { boundMetricSource, hertzBeatTarget, openBoundMetrics } from './bound-metrics.js';
 import type { HertzBeatMetricRange } from './contract.js';
-import { hertzBeatMonitoringCutoverEnabled } from './cutover.js';
 import { canReadEvent, countFiringResourceAlerts, eventExecutor, readEventProfiles } from './events-read.js';
 import { configuredRules, readHertzBeatEventStatus } from './events-sync.js';
 import { describeHertzBeatMetrics } from './metric-catalog.js';
@@ -178,10 +177,6 @@ export async function readInvestigationAlerts(actor: ActorContext, options: {
   } finally {
     connection.release();
   }
-}
-
-export function investigationMonitoringEnabled() {
-  return hertzBeatMonitoringCutoverEnabled();
 }
 
 export function monitoringToolFailure(error: unknown) {

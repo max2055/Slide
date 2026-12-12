@@ -193,6 +193,7 @@ export class EventManagementPage extends LitElement {
   @property({type:Number}) eventId = 0;
   @property() returnTo = '';
   @property({type:Boolean}) canViewInvestigations = false;
+  @property({type:Boolean}) archived = false;
   static styles = [sharedFieldStyles, sharedBtnStyles, css`
     :host {
       display: flex;
@@ -1057,7 +1058,7 @@ export class EventManagementPage extends LitElement {
   }
 
   private async _action(action: () => Promise<void>) {
-    if (this.actionLoading) return;
+    if (this.archived || this.actionLoading) return;
     const request = this.detailRequest;
     this.error = null;
     this.actionLoading = true;
@@ -1255,7 +1256,7 @@ export class EventManagementPage extends LitElement {
   }
 
   private async _triggerRCA() {
-    if (this.rcaLoading) return;
+    if (this.archived || this.rcaLoading) return;
     const eventId = this.selectedEvent?.id;
     if (!eventId) { this.error = "未选择事件"; return; }
     const request = this.detailRequest;
@@ -1577,7 +1578,7 @@ export class EventManagementPage extends LitElement {
     const workspace = origin && new URL(origin,location.origin).pathname === '/workbench' ? origin : null;
     const from = origin && new URL(origin, location.origin);
     const listHref = from && from.pathname === '/events' && !from.searchParams.has('eventId') && !from.searchParams.has('hertzbeat')
-      ? origin! : '/events?view=aggregate';
+      ? origin! : this.archived ? '/events?view=aggregate&eventSource=archive' : '/events?view=aggregate';
     const returnLabel = workspace && new URL(workspace,location.origin).searchParams.has('investigation') ? '返回调查' : '返回工作台';
     const historical = !!event && !['open', 'investigating', 'handled', 'resolved', 'closed'].includes(event.status);
     const template = !historical && event?.source_type === 'template-trigger';
@@ -1588,6 +1589,7 @@ export class EventManagementPage extends LitElement {
           : html`<a class="btn" href=${listHref}>返回事件列表</a>`}
         ${workspace ? html`<a class="btn" href=${workspace} @click=${(e: MouseEvent) => returnToWorkbench(e, workspace)}>${returnLabel}</a>` : nothing}
       </nav>
+      ${this.archived && event ? html`<p class="scope-note" role="status">迁移前的 Slide 历史归档记录（只读），不可修改状态、添加备注、发起根因分析或删除。</p>` : nothing}
       ${this.detailLoading && !event ? html`<p role="status">正在读取事件 #${this.eventId}…</p>` : nothing}
       ${this.error ? html`<div class="error" role="alert">操作失败: ${this.error}</div>` : nothing}
       ${this.detailError ? html`<p role="alert" class="error">${this.detailError}
@@ -1599,7 +1601,7 @@ export class EventManagementPage extends LitElement {
           <span>聚合事件阶段 ${this._statusBadge(event.status)}</span>
           <span>发生于 ${this._formatTime(event.created_at)}</span>
         </div>
-        <event-investigation-record .event=${event} .lookup=${true} .full=${true} .allowStart=${true}
+        <event-investigation-record .event=${event} .lookup=${true} .full=${true} .allowStart=${!this.archived} .archived=${this.archived}
           @template-event-closed=${() => void this._action(async () => {})}
           @event-investigation-denied=${() => this._denyDetail()}></event-investigation-record>
       </div>`) : html`<app-card><span slot="header">事件详情</span>
@@ -1612,14 +1614,14 @@ export class EventManagementPage extends LitElement {
         <p class="record-meta">发生于 ${this._formatTime(event.created_at)}
           ${event.alert_count != null ? html` · ${event.alert_count} 条关联告警` : nothing}
            · ${eventTarget(event)}</p>
-        ${historical ? nothing : html`<template-event-evidence .eventId=${Number(event.id)} .compact=${template} .allowClose=${template}
+        ${historical ? nothing : html`<template-event-evidence .eventId=${Number(event.id)} .compact=${template} .allowClose=${template && !this.archived} .archived=${this.archived}
           @template-event-closed=${() => void this._action(async () => {})}></template-event-evidence>`}
-        ${event.source_type !== 'template-trigger' ? html`<button class="btn" @click=${() => this.renderRoot.querySelector<HTMLElement>('.detail-panel')?.scrollIntoView({block:'start'})}>${historical ? '查看事件记录' : '查看事件记录与操作'}</button>` : nothing}
+        ${event.source_type !== 'template-trigger' ? html`<button class="btn" @click=${() => this.renderRoot.querySelector<HTMLElement>('.detail-panel')?.scrollIntoView({block:'start'})}>${historical || this.archived ? '查看事件记录' : '查看事件记录与操作'}</button>` : nothing}
       </app-card>`}${template ? html`<details class="record-more" ?open=${this.recordMore}
         @toggle=${(e:Event) => {this.recordMore = (e.target as HTMLDetailsElement).open;}}>
-        <summary>更多事件记录与操作</summary>
+        <summary>${this.archived ? '更多事件记录' : '更多事件记录与操作'}</summary>
         ${this.canViewInvestigations && this.recordMore ? keyed(event.status, html`<template-event-evidence
-          .eventId=${Number(event.id)} .compact=${true}></template-event-evidence>`) : nothing}
+          .eventId=${Number(event.id)} .compact=${true} .archived=${this.archived}></template-event-evidence>`) : nothing}
         ${this._renderDetail()}</details>` : this._renderDetail()}` : nothing}
     </section>`;
   }
@@ -1722,7 +1724,7 @@ export class EventManagementPage extends LitElement {
           ` : html`<p class="muted">暂无操作记录</p>`}
         </div>
 
-        ${['open', 'investigating', 'handled', 'resolved'].includes(e.status) ? (() => {
+        ${!this.archived && ['open', 'investigating', 'handled', 'resolved'].includes(e.status) ? (() => {
           const readOnly = this.permissions !== null && !this.canManageEvents;
           const gateTitle = readOnly ? '需要事件管理权限（alert:manage）' : '';
           return html`

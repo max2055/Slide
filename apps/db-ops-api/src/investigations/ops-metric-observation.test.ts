@@ -1,7 +1,13 @@
 import {reviewedSqlCatalog} from '../metrics/database/reviewed-sql-catalog.js';
 import {readFileSync} from 'node:fs';
-import {describe,expect,it} from 'vitest';
+import {describe,expect,it,vi} from 'vitest';
 import {responseHash} from '@slide/agent-core';
+const monitoring = vi.hoisted(() => ({
+  discoverInvestigationMetrics: vi.fn(),
+  readInvestigationMetrics: vi.fn(),
+  monitoringToolFailure: vi.fn((error: any) => ({ success: false, status: 'error', errorCode: error?.message ?? 'HERTZBEAT_MONITORING_UNAVAILABLE', error: '监控证据暂不可用' })),
+}));
+vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => monitoring);
 import {createQueryMetricsTool} from '../tools/ops/query_metrics.js';
 import {admin} from '../metrics/policy/test-support.js';
 import {investigationContextMessages} from './executor.js';
@@ -13,9 +19,9 @@ const fixture=JSON.parse(readFileSync(new URL('./fixtures/ops-post-query-fix-202
 const retained=JSON.parse(fixture.entries.find((m:any)=>m.role==='tool'&&m.name==='query_metrics').content);
 async function read(metric:any){
  const data={...structuredClone(retained.data),metrics:[structuredClone(metric)]};
- const service={query:async()=>data};
- const tool=createQueryMetricsTool(service as any);
- const args={resourceType:'instance',resourceId:1,metric_ids:[metric.definition.id],from:data.window.from,to:data.window.to};
+ monitoring.readInvestigationMetrics.mockResolvedValue(data);
+ const tool=createQueryMetricsTool();
+ const args={resourceType:'instance',resourceId:1,mode:'history',metric_ids:[metric.definition.id],from:data.window.from,to:data.window.to};
  const receipt=await tool.handler(args,{actor:admin});
  expect(receipt.success).toBe(true);
  expect(await tool.handler({...args,maxRows:1},{actor:admin})).toMatchObject({success:false,errorCode:'INVALID_ARGUMENTS'});
@@ -63,8 +69,14 @@ describe('OPS-READ-01: a legal single metric is visible to Ops',()=>{
   metric.series[0].dimensions={mount:'/'};metric.series[1].dimensions={mount:'/boot'};
   metric.series[1].buckets[0].dimensions={mount:'/boot'};
   const data={...structuredClone(retained.data),metrics:[metric]};
-  const tool=createQueryMetricsTool({query:async()=>data} as any);
-  const args={resourceType:'instance',resourceId:1,metric_ids:[metric.definition.id],from:data.window.from,to:data.window.to,series_index:1};
+  monitoring.readInvestigationMetrics.mockImplementation(async (_actor:any,_resource:any,sel:any)=>{
+   const total=metric.series.length;
+   if(sel.seriesIndex!==undefined && sel.seriesIndex>=total) throw new Error('SERIES_INDEX_UNAVAILABLE');
+   return {...data,selection:{series_index:sel.seriesIndex,total_series:total},
+    metrics:[{...metric,series:sel.seriesIndex===undefined?metric.series:metric.series.slice(sel.seriesIndex,sel.seriesIndex+1)}]};
+  });
+  const tool=createQueryMetricsTool();
+  const args={resourceType:'instance',resourceId:1,mode:'history',metric_ids:[metric.definition.id],from:data.window.from,to:data.window.to,series_index:1};
   const result=await tool.handler(args,{actor:admin});
   expect(result).toMatchObject({success:true,data:{metrics:[{series:[metric.series[1]]}]}});
   const projected=JSON.parse(String(investigationContextMessages([{role:'tool',name:'query_metrics',tool_call_id:'series',content:JSON.stringify(result)}],'ops')[0].content));
@@ -74,7 +86,8 @@ describe('OPS-READ-01: a legal single metric is visible to Ops',()=>{
   for(const invalid of [{...args,mode:'discover'},{...args,mode:'inventory'},{...args,metric_ids:undefined},{...args,metric_ids:[metric.definition.id,'db.other']}])
    expect(await tool.handler(invalid,{actor:admin})).toMatchObject({success:false,errorCode:'INVALID_ARGUMENTS'});
   const emptyMetric={...metric,state:'not_covered',series:[]};
-  const empty=createQueryMetricsTool({query:async()=>({...data,metrics:[emptyMetric]})} as any);
+  monitoring.readInvestigationMetrics.mockResolvedValue({...data,selection:{series_index:0,total_series:0},metrics:[emptyMetric]});
+  const empty=createQueryMetricsTool();
   const missing=await empty.handler({...args,series_index:0},{actor:admin});
   expect(missing).toMatchObject({success:true,status:'warning',data:{selection:{series_index:0,total_series:0},metrics:[emptyMetric]}});
   const missingView=JSON.parse(String(investigationContextMessages([{role:'tool',name:'query_metrics',tool_call_id:'empty',content:JSON.stringify(missing)}],'ops')[0].content));

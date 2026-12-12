@@ -68,7 +68,6 @@ describe('database instance host relation form', () => {
       return response([]);
     });
     const page = document.createElement('instances-page') as any;
-    page.slideMonitoring = false;
     document.body.append(page); await settle(page);
     const select = page.shadowRoot.querySelector('select[aria-label="监控状态筛选"]') as HTMLSelectElement;
     const table = page.shadowRoot.querySelector('resource-metrics-table');
@@ -133,7 +132,7 @@ describe('database instance host relation form', () => {
     const relationField = root.querySelector('instance-host-field') as any;
     expect(relationField.disabled).toBe(false);
     const buttons = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button'));
-    expect(buttons.find((button) => button.textContent?.trim() === '测试连接')?.disabled).toBe(true);
+    expect(buttons.find((button) => button.textContent?.trim() === '测试连接')).toBeUndefined();
     expect(buttons.find((button) => button.classList.contains('btn-primary'))?.textContent?.trim()).toBe('重试关联');
 
     relationField.dispatchEvent(new CustomEvent('instance-host-change', {

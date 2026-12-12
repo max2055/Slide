@@ -17,16 +17,36 @@ it('checks role state again after the dependency resolves', async () => {
   const probe = new InfrastructureReadiness(() => ready, async () => { ready = false; return true; });
   expect(await probe.ready()).toBe(false);
 });
-it('keeps optional features disabled and logs only an allowlisted configuration summary', () => {
-  expect(startupConfig({})).toEqual({ metricsCollectionEnabled: false, hertzBeatMonitoringCutover: false, memoryPipelineEnabled: false,
-    memoryWorkspaceConfigured: false, memoryRetrievalMaxCount: 5, memoryRetrievalMaxTokens: 4096 });
-  const config = startupConfig({ SLIDE_MEMORY_PIPELINE_ENABLED: 'true', SLIDE_MEMORY_WORKSPACE_ID: 'private-workspace',
+it('keeps optional features disabled, enforces HertzBeat takeover in production, rejects removed legacy monitoring flags, and logs only an allowlisted configuration summary', () => {
+  expect(startupConfig({})).toEqual({ memoryPipelineEnabled: false,
+    memoryWorkspaceConfigured: false, memoryRetrievalMaxCount: 5, memoryRetrievalMaxTokens: 4096,
+    hertzBeatMonitoringConfigured: false });
+  expect(startupConfig({ METRICS_COLLECTION_ENABLED: 'false', SLIDE_HERTZBEAT_MONITORING_CUTOVER: 'true' }))
+    .toEqual({ memoryPipelineEnabled: false, memoryWorkspaceConfigured: false, memoryRetrievalMaxCount: 5, memoryRetrievalMaxTokens: 4096,
+      hertzBeatMonitoringConfigured: false });
+  const prodHertzBeat = {
+    NODE_ENV: 'production',
+    SLIDE_HERTZBEAT_SOURCE_ID: 'hb-prod',
+    SLIDE_HERTZBEAT_READ_ORIGIN: 'http://hertzbeat-reader:3168',
+    SLIDE_HERTZBEAT_READ_TOKEN: 'private-hertzbeat-token',
+  };
+  const config = startupConfig({ ...prodHertzBeat, SLIDE_MEMORY_PIPELINE_ENABLED: 'true', SLIDE_MEMORY_WORKSPACE_ID: 'private-workspace',
     SLIDE_MEMORY_RETRIEVAL_MAX_COUNT: '3', SLIDE_MEMORY_RETRIEVAL_MAX_TOKENS: '512', JWT_SECRET_KEY: 'private-secret' });
-  expect(config).toMatchObject({ memoryPipelineEnabled: true, memoryWorkspaceConfigured: true, memoryRetrievalMaxCount: 3, memoryRetrievalMaxTokens: 512 });
+  expect(config).toMatchObject({ memoryPipelineEnabled: true, memoryWorkspaceConfigured: true, memoryRetrievalMaxCount: 3,
+    memoryRetrievalMaxTokens: 512, hertzBeatMonitoringConfigured: true });
   expect(JSON.stringify(config)).not.toContain('private');
+  expect(() => startupConfig({ NODE_ENV: 'production' })).toThrow('HERTZBEAT_MONITORING_SOURCE_REQUIRED');
+  expect(startupConfig({ NODE_ENV: 'production', SLIDE_ALLOW_MONITORING_UNCONFIGURED: 'true' }))
+    .toMatchObject({ hertzBeatMonitoringConfigured: false });
+  expect(() => startupConfig({ NODE_ENV: 'production', SLIDE_ALLOW_MONITORING_UNCONFIGURED: 'yes' }))
+    .toThrow('HERTZBEAT_MONITORING_OPT_OUT_INVALID');
+  expect(() => startupConfig({ SLIDE_HERTZBEAT_SOURCE_ID: 'hb-prod' })).toThrow('HERTZBEAT_MONITORING_SOURCE_INVALID');
+  expect(() => startupConfig({ ...prodHertzBeat, SLIDE_HERTZBEAT_READ_TOKEN: undefined, SLIDE_HERTZBEAT_READ_TOKEN_FILE: '/nonexistent/hertzbeat.token' }))
+    .toThrow('HERTZBEAT_CREDENTIAL_UNAVAILABLE');
   expect(() => startupConfig({ SLIDE_MEMORY_PIPELINE_ENABLED: 'true' })).toThrow('MEMORY_WORKSPACE_ID_REQUIRED');
-  expect(() => startupConfig({ METRICS_COLLECTION_ENABLED: 'invalid' })).toThrow('METRIC_COLLECTION_ENABLED_INVALID');
-  expect(startupConfig({ SLIDE_HERTZBEAT_MONITORING_CUTOVER: 'true' }).hertzBeatMonitoringCutover).toBe(true);
-  expect(() => startupConfig({ SLIDE_HERTZBEAT_MONITORING_CUTOVER: '1' })).toThrow('SLIDE_HERTZBEAT_MONITORING_CUTOVER_INVALID');
+  expect(() => startupConfig({ ...prodHertzBeat, METRICS_COLLECTION_ENABLED: 'true' })).toThrow('LEGACY_SLIDE_MONITORING_REMOVED');
+  expect(() => startupConfig({ METRICS_COLLECTION_ENABLED: 'invalid' })).toThrow('LEGACY_SLIDE_MONITORING_REMOVED');
+  expect(() => startupConfig({ ...prodHertzBeat, SLIDE_HERTZBEAT_MONITORING_CUTOVER: 'false' })).toThrow('LEGACY_SLIDE_MONITORING_REMOVED');
+  expect(() => startupConfig({ SLIDE_HERTZBEAT_MONITORING_CUTOVER: '1' })).toThrow('LEGACY_SLIDE_MONITORING_REMOVED');
   expect(() => startupConfig({ SLIDE_MEMORY_RETRIEVAL_MAX_TOKENS: '32769' })).toThrow('MEMORY_RETRIEVAL_LIMITS_INVALID');
 });

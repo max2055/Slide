@@ -51,7 +51,7 @@ export interface OverviewItem {
   alertsTruncated?: boolean; relationCount: number; impactScope: Ref[]; gaps: string[];
   attributes?: Record<string, unknown>; observations?: Metric[]; alertsObservedAt?: string; monitoring?: ResourceMonitoringOverview;
 }
-export interface Overview { unavailableTypes?: ResourceType[]; collectedAt: string; dataQuality: string; truncated?: boolean; limit?: number; monitoringCutover?: boolean; items: OverviewItem[] }
+export interface Overview { unavailableTypes?: ResourceType[]; collectedAt: string; dataQuality: string; truncated?: boolean; limit?: number; items: OverviewItem[] }
 export const resourceKey = (ref: Ref) => `${ref.type}:${ref.id}`;
 export const resourceTypes: ResourceType[] = ['instance', 'server', 'network_device'];
 export const metricConfig: Record<ResourceType, string[]> = {

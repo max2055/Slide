@@ -4,8 +4,7 @@ import {acknowledgeSummary, parseSummaryJson, summaryRejection, responseHash as 
 import { createHash, randomUUID } from 'node:crypto';
 import { metricDiscoveryPage } from '../metrics/consumers/discovery.js';
 import type { Pool } from 'mysql2/promise';
-import { MODEL_ANALYSIS_POLICY, MONITORING_ANALYSIS_POLICY } from './model-analysis.js';
-import { hertzBeatMonitoringCutoverEnabled } from '../monitoring/hertzbeat/cutover.js';
+import { MONITORING_ANALYSIS_POLICY } from './model-analysis.js';
 import {
   AgentRunner,
   NoopHook,
@@ -1057,7 +1056,7 @@ export class InvestigationExecutor {
           : state.runtimeContext ?? legacyContext);
       const modelPrompt = investigationPrompt(profile) + (profile.id === 'ops'
         ? investigationToolPolicy(snapshot.resources, executionBudget)
-          + (hertzBeatMonitoringCutoverEnabled() ? MONITORING_ANALYSIS_POLICY : MODEL_ANALYSIS_POLICY) : '');
+          + MONITORING_ANALYSIS_POLICY : '');
       await update(s => {
         s.runtimeContext = runtimeContext;
         const identity = analysisProviderIdentity(actual);

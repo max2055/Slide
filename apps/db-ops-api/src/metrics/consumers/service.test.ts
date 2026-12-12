@@ -37,8 +37,6 @@ describe('MAX-75 deterministic consumer contract', () => {
       const response = await app.inject({ method: 'POST', url: '/api/metrics/query', payload: query() });
       expect(response.statusCode).toBe(200);
       const ui = response.json();
-      const agent = await createQueryMetricsTool(service).handler({ instance_id: 1, ...fixture.window }, { actor: admin });
-      expect(agent.success).toBe(true); expect((agent.data as any).metrics).toEqual(ui.metrics);
       const bucket = ui.metrics[0].series[0].buckets[0];
       expect(bucket).toMatchObject({ value: { value: fixture.value }, coverage: 1, unit: 's', freshness: 'fresh', accuracy: 'exact' });
       expect(bucket.sources).toHaveLength(1);

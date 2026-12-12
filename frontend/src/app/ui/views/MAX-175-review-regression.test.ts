@@ -78,7 +78,7 @@ it('never requests diagnostics on entry, all diagnostic tabs, refresh or resourc
   expect(el.diagnosticSection).toBe('logs');
   const reads = () => authFetch.mock.calls.filter(([url]) => url === '/api/servers/1').length;
   for (const [key, label] of [
-    ['metrics', '指标与趋势'], ['diagnostics', '诊断'], ['related', '关联资源'],
+    ['metrics', '监控数据'], ['diagnostics', '诊断'], ['related', '关联资源'],
   ]) {
     tabs.find(tab => tab.textContent?.trim() === label)!.click();
     await el.updateComplete;
@@ -107,7 +107,7 @@ it('never requests diagnostics on entry, all diagnostic tabs, refresh or resourc
   await settle();
   await el.updateComplete;
   expect(el.server.id).toBe(2);
-  expect(selected()).toBe('指标与趋势');
+  expect(selected()).toBe('监控数据');
   expect(el.diagnostics).toBeNull();
   expect(authFetch.mock.calls.filter(([url]) => /diagnostics/.test(url))).toEqual([]);
 });

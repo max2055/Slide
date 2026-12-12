@@ -1,5 +1,4 @@
 import { sourceToolCeiling } from './source-tool-ceiling.js';
-import { hertzBeatMonitoringCutoverEnabled } from '../monitoring/hertzbeat/cutover.js';
 import { ActorAuthenticationError, ActorContextService, type ActorContext } from '../auth/actor-context.js';
 import { hasPermission } from '../auth/require-permission.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
@@ -235,19 +234,18 @@ export class InvestigationAuthorization {
       }
     }
     if (!['read', 'watch', 'content', 'action-scope'].includes(action) && role !== 'operator') throw forbidden();
-    const monitoring = hertzBeatMonitoringCutoverEnabled();
     const tools = (action === 'action-scope' ? [] : profile.toolAllowlist).filter(name => {
       const security = getToolSecurityDefinition(name);
       return (!this.toolCeiling || this.toolCeiling.includes(name)) && !!security && security.audience === 'actor' && security.effect === 'read'
         && security.credentials !== 'read' && security.approval === 'never' && this.toolPolicy(name)
         && (!frozen || frozen.toolAllowlist.includes(name)) && security.permissions.every(permitted)
-        && (!monitoring || name !== 'get_server_alerts' || permitted('alert:view'));
+        && (name !== 'get_server_alerts' || permitted('alert:view'));
     });
     // Downstream tools see a bounded actor with exact effective permissions,
     // never a role/username-based admin shortcut, and read-only scope levels.
     const permissions = new Set([...(action === 'action-scope' ? [] : ['chat:view']), ...(profile.id === 'system' ? ['config:view'] : []),
       ...(investigation.externalSource === 'hertzbeat' ? ['alert:view'] : []),
-      ...(monitoring && tools.includes('get_server_alerts') ? ['alert:view'] : []),
+      ...(tools.includes('get_server_alerts') ? ['alert:view'] : []),
       ...investigation.resources.map(ref => resourcePermission(ref.type)),
       ...tools.flatMap(name => [...getToolSecurityDefinition(name)!.permissions])]);
     const boundary = Object.freeze({

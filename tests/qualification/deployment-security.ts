@@ -150,6 +150,14 @@ requireInvariant(
 );
 requireInvariant(environment(api).SANDBOX_CONTROLLER_URL === 'http://sandbox-controller:3010', 'api must call the internal sandbox controller');
 requireInvariant(!('DOCKER_HOST' in environment(api)), 'api must not receive DOCKER_HOST');
+requireInvariant(!('SLIDE_ALLOW_MONITORING_UNCONFIGURED' in environment(api)), 'production compose must not bypass HertzBeat monitoring takeover checks');
+requireInvariant(!('METRICS_COLLECTION_ENABLED' in environment(api)) && !('SLIDE_HERTZBEAT_MONITORING_CUTOVER' in environment(api)), 'production compose must not inject removed legacy monitoring flags');
+const hertzBeatOverlay = YAML.parse(await fs.readFile(path.join(root, 'deploy/hertzbeat/compose.overlay.yaml'), 'utf8')) as Record<string, any>;
+const overlayApiEnv = environment(hertzBeatOverlay.services?.api ?? {});
+requireInvariant(
+  Boolean(overlayApiEnv.SLIDE_HERTZBEAT_SOURCE_ID && overlayApiEnv.SLIDE_HERTZBEAT_READ_ORIGIN && overlayApiEnv.SLIDE_HERTZBEAT_READ_TOKEN_FILE),
+  'HertzBeat production overlay must configure source ID, reader origin, and service read token file on api',
+);
 requireInvariant(environment(controller).DOCKER_HOST === 'unix:///run/docker.sock', 'controller must use the mounted rootless socket');
 requireInvariant(String(environment(controller).SANDBOX_IMAGES).includes(':?'), 'SANDBOX_IMAGES must be required at deployment');
 requireInvariant(list(controller.volumes).some((volume) =>

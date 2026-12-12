@@ -1,4 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const hertzbeat = vi.hoisted(() => ({
+  readInvestigationMetrics: vi.fn(),
+  readInvestigationAlerts: vi.fn(),
+  monitoringToolFailure: vi.fn((error: any) => ({ success: false, status: 'error', error: String(error), errorCode: 'HERTZBEAT_MONITORING_FAILED' })),
+}));
+vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => hertzbeat);
+
 import { serverDiagnosticService } from '../server-diagnostic-service.js';
 import { getServerDiagnosticsTool, getServerMetricsTool, analyzeServerHealthTool } from './generated/slide-self-mgmt/server_tools.js';
 import type { ToolExecutionContext } from './types.js';
@@ -26,14 +34,14 @@ describe('MAX-407 diagnostic tool time semantics', () => {
     expect(get).toHaveBeenCalledWith(3);
   });
 
-  it('keeps metrics and health freshness as the sample timestamp', async () => {
+  it('keeps metrics and health freshness as the sample timestamp from HertzBeat monitoring', async () => {
     const freshness = '2026-11-11T23:59:00.000Z';
-    vi.spyOn(serverDiagnosticService, 'getMetricData').mockResolvedValue({ latest: [], history: [], freshness, gaps: [] });
-    vi.spyOn(serverDiagnosticService, 'analyzeHealth').mockResolvedValue({ overall_health: 'unknown', freshness, gaps: [] });
+    hertzbeat.readInvestigationMetrics.mockResolvedValue({ status: 'available', source: 'hertzbeat', freshness, metrics: [], gaps: [] });
     for (const tool of [getServerMetricsTool, analyzeServerHealthTool]) {
       const result = await tool.handler({ serverId: 3 }, context);
-      expect(result.details).toMatchObject({ freshness });
-      expect(result.details).not.toHaveProperty('expiresAt');
+      expect(result.success).toBe(true);
+      expect(result.data).toMatchObject({ freshness });
+      expect(result.details).toBeUndefined();
     }
   });
 

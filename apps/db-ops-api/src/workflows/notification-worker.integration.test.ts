@@ -38,7 +38,8 @@ class LeaseStore implements WorkflowStore {
 }
 
 afterEach(() => vi.restoreAllMocks());
-it.each(['notification.deliver', 'report.notify'])('cancels stale %s before SMTP, lets the second worker deliver once', async (type) => {
+it('cancels stale report.notify before SMTP, lets the second worker deliver once', async () => {
+  const type = 'report.notify';
   const smtp = await smtpRecipient();
   const heldRead = deferred<any>();
   const started = deferred<void>();

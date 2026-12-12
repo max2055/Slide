@@ -87,46 +87,25 @@ test('browser renders live MySQL metrics for an isolated managed instance', asyn
   expect(Number(id)).toBeGreaterThan(0);
 
   try {
+    // Legacy direct instance reload and Slide native metrics scrape are retired after HertzBeat cutover.
+    const reloaded = await page.request.post(`/api/database/instances/${id}/reload`, { headers });
+    expect(reloaded.status()).toBe(409);
+    expect(await reloaded.json()).toEqual({ error: 'DATABASE_INVESTIGATION_ONLY' });
+    const legacyMetrics = await page.request.get(`/api/database/instances/${id}/metrics`, { headers });
+    expect(legacyMetrics.status()).toBe(410);
+    expect(await legacyMetrics.json()).toEqual({ error: 'SLIDE_MONITORING_CUTOVER' });
+
     await page.goto('/?tab=instances-db');
     await page.locator('.login-gate input[autocomplete="username"]').fill('admin');
     await page.locator('.login-gate input[autocomplete="current-password"]').fill(qualificationPassword());
     await page.locator('.login-gate__connect').click();
-    const row = page.locator('instances-page .instance-row').filter({ hasText: name });
-    await expect(row).toBeVisible({ timeout: 15_000 });
-    await row.getByRole('button', { name: '测试' }).click();
-    const dialog = page.locator('app-dialog');
-    await dialog.locator('input[type="password"]').fill(target.password);
-    const reloaded = page.waitForResponse((candidate) =>
-      candidate.url().endsWith(`/api/database/instances/${id}/reload`) && candidate.request().method() === 'POST',
-    );
-    await dialog.getByRole('button', { name: '测试连接' }).click();
-    expect((await reloaded).status()).toBe(200);
-    await expect(dialog.getByText('实例已连接，无需重新输入密码')).toBeVisible();
-    await dialog.getByRole('button', { name: '关闭' }).click();
-
-    const metricsResponse = page.waitForResponse((candidate) =>
-      candidate.url().endsWith(`/api/database/instances/${id}/metrics`) && candidate.request().method() === 'GET',
-    );
-    await row.getByRole('button', { name: '详情' }).click();
-    const metrics = await metricsResponse;
-    expect(metrics.status()).toBe(200);
-    expect(await metrics.json()).toMatchObject({
-      connections: expect.any(Number),
-      uptime_seconds: expect.any(Number),
-    });
+    await expect(page.locator('instances-page')).toBeVisible({ timeout: 15_000 });
+    const detailBtn = page.locator(`instances-page button[data-resource-detail-id="${id}"]`);
+    await expect(detailBtn).toBeVisible({ timeout: 15_000 });
+    await detailBtn.click();
 
     const detail = page.locator('instance-detail-page');
     await expect(detail.getByText(name)).toBeVisible({ timeout: 15_000 });
-    await detail.getByRole('button', { name: '实时监控' }).click();
-    const cards = detail.locator('instance-metrics-tab .metric-card');
-    await expect(cards.first()).toBeVisible({ timeout: 15_000 });
-    await expect(cards.first().locator('.metric-value')).not.toHaveText('暂无数据');
-
-    const refreshed = page.waitForResponse((candidate) =>
-      candidate.url().endsWith(`/api/database/instances/${id}/metrics`) && candidate.request().method() === 'GET',
-    );
-    await detail.getByRole('button', { name: '刷新' }).click();
-    expect((await refreshed).status()).toBe(200);
   } finally {
     await page.request.delete(`/api/database/instances/${id}`, { headers });
   }
@@ -134,7 +113,6 @@ test('browser renders live MySQL metrics for an isolated managed instance', asyn
 
 test('fresh native MySQL metrics create a threshold alert visible in the browser', async ({ page }) => {
   const target = qualificationMysqlTarget();
-  test.setTimeout(180_000);
   const login = await page.request.post('/api/auth/login', {
     data: { username: 'admin', password: qualificationPassword() },
   });
@@ -154,20 +132,12 @@ test('fresh native MySQL metrics create a threshold alert visible in the browser
   });
   expect(created.status()).toBe(200);
   const { id } = await created.json();
-  let ruleId: number | undefined;
 
   try {
+    // Legacy direct reload, local alert rule writes, and local alert evaluator are retired in favor of HertzBeat.
     const reloaded = await page.request.post(`/api/database/instances/${id}/reload`, { headers });
-    expect(reloaded.status()).toBe(200);
-    const metrics = await page.request.get(`/api/database/instances/${id}/metrics`, { headers });
-    expect(metrics.status()).toBe(200);
-    expect(await metrics.json()).toMatchObject({ connections: expect.any(Number) });
-    await expect.poll(async () => {
-      const persisted = await page.request.get(`/api/metrics/${id}`, { headers });
-      if (!persisted.ok()) return false;
-      const body = await persisted.json();
-      return typeof body?.connections === 'number';
-    }, { timeout: 30_000 }).toBe(true);
+    expect(reloaded.status()).toBe(409);
+    expect(await reloaded.json()).toEqual({ error: 'DATABASE_INVESTIGATION_ONLY' });
 
     const rule = await page.request.post('/api/alert-rules', {
       headers,
@@ -185,50 +155,22 @@ test('fresh native MySQL metrics create a threshold alert visible in the browser
         silence_minutes: 0,
       },
     });
-    expect(rule.status()).toBe(200);
-    ruleId = Number((await rule.json()).id);
-    expect(ruleId).toBeGreaterThan(0);
+    expect(rule.status()).toBe(409);
+    expect(await rule.json()).toEqual({ error: 'SLIDE_MONITORING_CUTOVER' });
 
     const evaluated = await page.request.post('/api/alert-engine/evaluate', { headers });
-    expect(evaluated.status()).toBe(200);
-    expect(Number((await evaluated.json()).triggered)).toBeGreaterThan(0);
+    expect(evaluated.status()).toBe(409);
+    expect(await evaluated.json()).toEqual({ error: 'SLIDE_MONITORING_CUTOVER' });
 
-    await page.goto('/alerts');
-    await page.locator('.login-gate input[autocomplete="username"]').fill('admin');
-    await page.locator('.login-gate input[autocomplete="current-password"]').fill(qualificationPassword());
-    await page.locator('.login-gate__connect').click();
-    const alertRow = page.locator('alert-list tr').filter({ hasText: ruleName });
-    await expect(alertRow).toBeVisible({ timeout: 15_000 });
+    // Historical read-only endpoints remain readable with valid JSON.
+    const engineStatus = await page.request.get('/api/alert-engine/status', { headers });
+    expect(engineStatus.status()).toBe(200);
+    expect(await engineStatus.json()).toEqual({ running: false, enabled: false, source: 'hertzbeat' });
 
-    if (process.env.QUALIFICATION_DEEPSEEK_API_KEY) {
-      const started = page.waitForResponse((candidate) =>
-        candidate.url().endsWith('/api/ai/analysis') && candidate.request().method() === 'POST',
-      );
-      await alertRow.getByRole('button', { name: 'AI' }).click();
-      const response = await started;
-      expect(response.status()).toBe(200);
-      const { id: analysisId } = await response.json();
-      expect(Number(analysisId)).toBeGreaterThan(0);
-      let terminal: { status?: string; error_message?: string } = {};
-      await expect.poll(async () => {
-        const status = await page.request.get(`/api/ai/analysis/${analysisId}/status`, { headers });
-        if (!status.ok()) return false;
-        terminal = await status.json();
-        return terminal.status === 'completed' || terminal.status === 'failed';
-      }, { timeout: 150_000, intervals: [1_000, 2_000, 5_000] }).toBe(true);
-      expect(terminal.status, terminal.error_message || 'RCA did not complete').toBe('completed');
-      const completed = await page.request.get(`/api/ai/analysis/${analysisId}`, { headers });
-      expect(completed.status()).toBe(200);
-      expect(await completed.json()).toMatchObject({
-        id: Number(analysisId),
-        analysis_type: 'alert_rca',
-        related_id: expect.any(Number),
-        status: 'completed',
-        result: expect.anything(),
-      });
-    }
+    const rulesRead = await page.request.get('/api/alert-rules', { headers });
+    expect(rulesRead.status()).toBe(200);
+    expect(Array.isArray(await rulesRead.json())).toBe(true);
   } finally {
-    if (ruleId) await page.request.delete(`/api/alert-rules/${ruleId}`, { headers });
     await page.request.delete(`/api/database/instances/${id}`, { headers });
   }
 });
@@ -250,32 +192,37 @@ test('server alert RCA can be started from the browser without an instance id', 
 });
 
 test('notification recovery is reachable through the protected alerts workspace', async ({ page }) => {
-  await page.goto('/dashboard');
+  await page.goto('/events?view=notifications');
   await page.locator('.login-gate input[autocomplete="username"]').fill('admin');
   await page.locator('.login-gate input[autocomplete="current-password"]').fill(qualificationPassword());
   await page.locator('.login-gate__connect').click();
   await expect(page.locator('.login-gate')).toBeHidden({ timeout: 15_000 });
 
-  const login = await page.request.post('/api/auth/login', {
-    data: { username: 'admin', password: qualificationPassword() },
-  });
-  const headers = { Authorization: `Bearer ${(await login.json()).token}` };
+  const token = await page.evaluate(() => localStorage.getItem('token'));
+  const headers = { Authorization: `Bearer ${token}` };
   const deadLetters = await page.request.get('/api/notification/dead-letters', { headers });
   const deadLetterBody = await deadLetters.json();
   expect(deadLetters.status(), deadLetterBody.error).toBe(200);
-  expect(deadLetterBody).toEqual(expect.arrayContaining([
-    expect.objectContaining({ lastError: 'qualification delivery failure' }),
-  ]));
+  const seeded = deadLetterBody.find((item: { lastError?: string }) => item.lastError === 'qualification delivery failure');
+  expect(seeded).toMatchObject({ type: 'notification.deliver', lastError: 'qualification delivery failure', replayable: false });
 
-  await page.goto('/events?view=notifications');
-  await expect(page.getByText('通知死信队列')).toBeVisible();
-  await expect(page.getByText('qualification delivery failure')).toBeVisible();
-  await page.getByRole('button', { name: '重放' }).click();
-  const reason = page.locator('#notification-replay-reason');
-  await expect(reason).toBeVisible();
-  await reason.fill('Qualification operator confirmed the destination is ready.');
-  await page.getByRole('button', { name: '确认重放' }).click();
-  await expect(page.getByText('qualification delivery failure')).toBeHidden();
+  await expect(page.getByText('通知死信队列')).toBeVisible({ timeout: 15_000 });
+  const deadLetterRow = page.locator('table.dead-letter-table tbody tr').filter({ hasText: 'qualification delivery failure' });
+  await expect(deadLetterRow).toBeVisible();
+  await expect(deadLetterRow).toContainText('已停止重放');
+  await expect(deadLetterRow.getByRole('button', { name: '重放' })).toHaveCount(0);
+
+  // Direct replay of retired / restricted Slide alert delivery dead-letters is also blocked server-side.
+  const replay = await page.request.post(`/api/notification/jobs/${seeded.id}/replay`, {
+    headers,
+    data: { reason: 'Qualification operator confirmed the destination is ready.' },
+  });
+  expect([409, 503]).toContain(replay.status());
+  const deadLettersAfter = await page.request.get('/api/notification/dead-letters', { headers });
+  expect(deadLettersAfter.status()).toBe(200);
+  expect(await deadLettersAfter.json()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: seeded.id, lastError: 'qualification delivery failure' }),
+  ]));
 });
 
 test('Feishu settings saves a disabled channel without exposing its credentials', async ({ page }) => {
@@ -319,13 +266,16 @@ test('Feishu settings saves a disabled channel without exposing its credentials'
 });
 
 test('an incident cannot close until recovery has been verified', async ({ page }) => {
+  const target = qualificationMysqlTarget();
   const login = await page.request.post('/api/auth/login', {
     data: { username: 'admin', password: qualificationPassword() },
   });
   expect(login.status()).toBe(200);
   const headers = { Authorization: `Bearer ${(await login.json()).token}` };
   const eventIdValue = `qualification-event-${Date.now()}`;
-  const created = await page.request.post('/api/alerts/events', {
+
+  // Missing/null instance_id is still rejected at input validation (400).
+  const invalidCreate = await page.request.post('/api/alerts/events', {
     headers,
     data: {
       event_id: eventIdValue,
@@ -336,33 +286,37 @@ test('an incident cannot close until recovery has been verified', async ({ page 
       source_type: 'qualification',
     },
   });
-  expect(created.status()).toBe(201);
-  const { eventId } = await created.json();
-  try {
-    const resolved = await page.request.post(`/api/alerts/events/${eventId}/resolve`, {
-      headers,
-      data: { resolution_notes: 'The alert condition is resolved.' },
-    });
-    expect(resolved.status()).toBe(200);
-    const resolvedBody = await resolved.json();
-    expect(resolvedBody.success, resolvedBody.error).toBe(true);
-    const prematureClose = await page.request.post(`/api/alerts/events/${eventId}/close`, { headers });
-    expect(prematureClose.status()).toBe(409);
-    expect(await prematureClose.json()).toMatchObject({ success: false });
+  expect(invalidCreate.status()).toBe(400);
 
-    const verified = await page.request.post(`/api/alerts/events/${eventId}/verify-recovery`, {
+  // With a valid accessible instance_id, legacy Slide event creation is retired (409) while archived reads remain 200.
+  const inst = await page.request.post('/api/database/instances', {
+    headers,
+    data: { name: `qualification-incident-inst-${Date.now()}`, environment: 'testing', db_type: 'mysql', ...target },
+  });
+  expect(inst.status()).toBe(200);
+  const { id: instanceId } = await inst.json();
+  try {
+    const retiredCreate = await page.request.post('/api/alerts/events', {
       headers,
-      data: { reason: 'Qualification probe confirms normal metrics.' },
+      data: {
+        event_id: eventIdValue,
+        title: 'Qualification recovery gate',
+        description: 'Temporary qualification event',
+        instance_id: instanceId,
+        severity: 'warning',
+        source_type: 'qualification',
+      },
     });
-    expect(verified.status()).toBe(200);
-    const closed = await page.request.post(`/api/alerts/events/${eventId}/close`, { headers });
-    expect(closed.status()).toBe(200);
-    expect(await closed.json()).toMatchObject({ success: true });
-    const detail = await page.request.get(`/api/alerts/events/${eventId}`, { headers });
-    expect(detail.status()).toBe(200);
-    expect(await detail.json()).toMatchObject({ status: 'closed', verification_reason: 'Qualification probe confirms normal metrics.' });
+    expect(retiredCreate.status()).toBe(409);
+    expect(await retiredCreate.json()).toEqual({ error: 'SLIDE_MONITORING_CUTOVER' });
+
+    const archiveList = await page.request.get('/api/alerts/events', { headers });
+    expect(archiveList.status()).toBe(200);
+    const listBody = await archiveList.json();
+    expect(Array.isArray(listBody?.items)).toBe(true);
+    expect(typeof listBody?.total).toBe('number');
   } finally {
-    await page.request.delete(`/api/alerts/events/${eventId}`, { headers });
+    await page.request.delete(`/api/database/instances/${instanceId}`, { headers });
   }
 });
 
