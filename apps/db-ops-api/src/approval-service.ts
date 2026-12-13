@@ -17,7 +17,7 @@ import { hasInstanceAccess } from './auth/require-instance-access.js';
 import { hasPermission } from './auth/require-permission.js';
 
 export { isSqlWorkbenchWriteEnabled };
-import { classifySql, hasUnsafeWriteFeatures } from './sql-validator.js';
+import { classifySql, extractSqlReferencedDatabases, hasUnsafeWriteFeatures } from './sql-validator.js';
 import { OperationRetryUnavailableError } from './operations/operation-service.js';
 import type { Operation } from './operations/types.js';
 
@@ -156,7 +156,11 @@ function isBoundedWherePredicate(whereNode: any): boolean {
  *   - Single-table DELETE (no JOIN, no CTE, strict bounded WHERE predicate)
  * - All other writes (unbounded/tautological WHERE, JOINs, subqueries, functions) => 'high', policy ineligible
  */
-export function evaluateSqlWritePolicy(sql: string, dialect = 'mysql'): SqlWritePolicyDecision {
+export function evaluateSqlWritePolicy(
+  sql: string,
+  dialect = 'mysql',
+  expectedDatabase?: string | null,
+): SqlWritePolicyDecision {
   const classification = classifySql(sql, dialect);
   if (classification.commandType === 'read' && classification.reasonCode === 'READ_ONLY') {
     return {
@@ -184,6 +188,33 @@ export function evaluateSqlWritePolicy(sql: string, dialect = 'mysql'): SqlWrite
       reason: classification.commandType === 'ddl'
         ? 'DDL_REQUIRES_CONFIRMATION'
         : `DISALLOWED_OR_HIGH_RISK_${classification.reasonCode === 'UNCLASSIFIED' ? classification.commandType.toUpperCase() : classification.reasonCode}`,
+    };
+  }
+
+  const referencedDbs = extractSqlReferencedDatabases(sql, dialect);
+  if (referencedDbs.length > 1) {
+    return {
+      eligibleLowRiskPolicy: false,
+      deterministicRisk: 'high',
+      policyVersion: SQL_WRITE_POLICY_VERSION,
+      reason: 'MULTI_DATABASE_TARGET_REQUIRES_CONFIRMATION',
+    };
+  }
+  if (referencedDbs.length === 1 && expectedDatabase !== undefined) {
+    if (!expectedDatabase || referencedDbs[0].toLowerCase() !== expectedDatabase.toLowerCase()) {
+      return {
+        eligibleLowRiskPolicy: false,
+        deterministicRisk: 'medium',
+        policyVersion: SQL_WRITE_POLICY_VERSION,
+        reason: 'QUALIFIED_TARGET_DATABASE_MISMATCH',
+      };
+    }
+  } else if (referencedDbs.length === 0 && expectedDatabase === null) {
+    return {
+      eligibleLowRiskPolicy: false,
+      deterministicRisk: 'medium',
+      policyVersion: SQL_WRITE_POLICY_VERSION,
+      reason: 'TARGET_DATABASE_UNRESOLVED',
     };
   }
 
@@ -424,6 +455,8 @@ class ApprovalService {
     ai_recommendation?: any;
     requires_approval: boolean;
     auto_approved?: boolean;
+    target_database?: string | null;
+    target_identity_hash?: string;
   }> {
     const { instance_id, sql_text, submitted_by, target_database, operation_id, dialect = 'mysql' } = data;
     const sqlHash = hashApprovedSql(sql_text);
@@ -432,6 +465,35 @@ class ApprovalService {
     const classification = classifySql(sql_text, dialect);
     if (classification.commandType === 'read' && classification.reasonCode === 'READ_ONLY') {
       return { requires_approval: false, auto_approved: true, risk_level: 'low' };
+    }
+
+    // Freeze target identity BEFORE any slow LLM risk evaluation so mid-submission
+    // default-database changes cannot silently bind or execute against a different DB.
+    const pool = this.getPool();
+    let initialTarget: { effectiveDatabase: string | null; identityHash: string; dbType: string } | null = null;
+    let effectiveTargetArg = target_database;
+    if (pool) {
+      initialTarget = await this.resolveTargetBinding(pool, instance_id, target_database);
+      if (!initialTarget) {
+        throw new Error('SQL_TARGET_IDENTITY_UNAVAILABLE');
+      }
+      const referencedDbs = extractSqlReferencedDatabases(sql_text, initialTarget.dbType || dialect);
+      if (referencedDbs.length > 1) {
+        throw new Error('SQL_TARGET_DATABASE_MISMATCH');
+      }
+      if (referencedDbs.length === 1) {
+        const qualifiedDb = referencedDbs[0];
+        if (target_database && qualifiedDb.toLowerCase() !== target_database.toLowerCase()) {
+          throw new Error('SQL_TARGET_DATABASE_MISMATCH');
+        }
+        if (!target_database && (!initialTarget.effectiveDatabase || qualifiedDb.toLowerCase() !== initialTarget.effectiveDatabase.toLowerCase())) {
+          effectiveTargetArg = qualifiedDb;
+          initialTarget = await this.resolveTargetBinding(pool, instance_id, qualifiedDb);
+          if (!initialTarget) {
+            throw new Error('SQL_TARGET_IDENTITY_UNAVAILABLE');
+          }
+        }
+      }
     }
 
     // LLM 风险评估
@@ -455,19 +517,26 @@ class ApprovalService {
       console.warn('LLM 不可用，降级为模式匹配风险判断:', err);
     }
 
-    const baseRiskLevel = deterministicSqlRiskLevel(sql_text, dialect);
+    const baseRiskLevel = deterministicSqlRiskLevel(sql_text, initialTarget?.dbType || dialect);
     const riskLevel = resolveApprovalRiskLevel(baseRiskLevel, aiRecommendation?.risk_level);
 
     // 写入数据库
-    const pool = this.getPool();
-    if (!pool) return { requires_approval: true, risk_level: riskLevel, ai_recommendation: aiRecommendation };
+    if (!pool || !initialTarget) return { requires_approval: true, risk_level: riskLevel, ai_recommendation: aiRecommendation };
 
-    const resolvedTarget = await this.resolveTargetBinding(pool, instance_id, target_database);
-    if (!resolvedTarget) {
+    // Re-verify target binding after slow LLM evaluation: if instance default DB
+    // or connection metadata drifted during evaluation, fail closed and force re-evaluation.
+    const postEvalTarget = await this.resolveTargetBinding(pool, instance_id, effectiveTargetArg);
+    if (!postEvalTarget) {
       throw new Error('SQL_TARGET_IDENTITY_UNAVAILABLE');
     }
-    const persistedTargetDb = resolvedTarget.effectiveDatabase;
-    const targetIdentityHash = resolvedTarget.identityHash;
+    if (
+      postEvalTarget.identityHash !== initialTarget.identityHash
+      || (postEvalTarget.effectiveDatabase || '') !== (initialTarget.effectiveDatabase || '')
+    ) {
+      throw new Error('SQL_TARGET_IDENTITY_DRIFT');
+    }
+    const persistedTargetDb = initialTarget.effectiveDatabase;
+    const targetIdentityHash = initialTarget.identityHash;
 
     const [result] = await pool.execute(
       `INSERT INTO approval_requests (instance_id, sql_text, sql_hash, risk_level, ai_recommendation, status, submitted_by, target_database, target_identity_hash, authorization_source, operation_id)
@@ -496,6 +565,8 @@ class ApprovalService {
       risk_level: riskLevel,
       ai_recommendation: aiRecommendation,
       requires_approval: true,
+      target_database: persistedTargetDb,
+      target_identity_hash: targetIdentityHash,
     };
   }
 
@@ -507,7 +578,13 @@ class ApprovalService {
     reviewed_by?: number;
     notes?: string;
     execute_after_approve?: boolean;
-  }, lifecycle?: ApprovalLifecycle): Promise<{ success: boolean; error?: string; execution_result?: any }> {
+  }, lifecycle?: ApprovalLifecycle): Promise<{
+    success: boolean;
+    error?: string;
+    auditStatus?: 'failed';
+    auditError?: string;
+    execution_result?: any;
+  }> {
     const pool = this.getPool();
     if (!pool) return { success: false, error: '数据库未连接' };
 
@@ -656,16 +733,21 @@ class ApprovalService {
       return { success, ...(success ? {} : { error: execResult?.error }), execution_result: execResult };
     } catch (error) {
       // Once the executor was entered, a thrown error is not proof that SQL was
-      // never sent. Even a successful driver result needs reconciliation if its
-      // terminal write failed. Never reopen the CAS gate or automatically retry.
+      // never sent. Distinguish a confirmed target commit whose approval/audit
+      // writeback failed (§6.3: keep succeeded fact, mark audit failed, forbid
+      // replay) from an unknown target outcome.
       const message = error instanceof Error ? error.message : 'Approval lifecycle failed';
+      const targetCommitted = Boolean(execResult?.success && execResult?.executionState === 'succeeded');
       const executionResult = {
-        success: false,
-        executionState: terminalPersisted
-          ? execResult?.executionState ?? (execResult?.success ? 'succeeded' : 'not_started')
-          : executorEntered ? 'unknown' : 'not_started',
+        success: targetCommitted,
+        executionState: targetCommitted
+          ? 'succeeded'
+          : terminalPersisted
+            ? execResult?.executionState ?? (execResult?.success ? 'succeeded' : 'not_started')
+            : executorEntered ? 'unknown' : 'not_started',
         retryable: false,
         operationId: req.operation_id,
+        ...(targetCommitted ? { auditStatus: 'failed' as const, auditError: message } : {}),
         error: message,
         stage,
         observedResult: execResult,
@@ -679,7 +761,8 @@ class ApprovalService {
             ['execution_failed', JSON.stringify(executionResult), requestId, 'executing'],
           );
         } else {
-          // Preserve any committed terminal state when a completion hook fails.
+          // Preserve any committed terminal state when a completion hook or
+          // terminal writeback fails.
           await pool.execute('UPDATE approval_requests SET execution_result = ? WHERE id = ?',
             [JSON.stringify(executionResult), requestId]);
         }
@@ -688,7 +771,12 @@ class ApprovalService {
       }
       await this.writeEvent(requestId, executorEntered || terminalPersisted || executionResult.persistenceError
         ? 'reconciliation_required' : 'execution_failed', executionResult, review.reviewed_by);
-      return { success: false, error: message, execution_result: executionResult };
+      return {
+        success: targetCommitted,
+        error: message,
+        ...(targetCommitted ? { auditStatus: 'failed' as const, auditError: message } : {}),
+        execution_result: executionResult,
+      };
     }
   }
 
@@ -867,10 +955,6 @@ class ApprovalService {
     if (!isSqlWorkbenchWriteEnabled(data.db_type)) {
       return { success: false, error: `SQL_WORKBENCH_WRITE_DISABLED:${data.db_type}` };
     }
-    const policy = evaluateSqlWritePolicy(data.sql_text, data.db_type);
-    if (!policy.eligibleLowRiskPolicy || policy.deterministicRisk !== 'low') {
-      return { success: false, error: `POLICY_WRITE_DENIED:${policy.reason}` };
-    }
     const pool = this.getPool();
     if (!pool) return { success: false, error: '数据库未连接' };
 
@@ -896,6 +980,17 @@ class ApprovalService {
         success: false,
         error: `SQL_WORKBENCH_WRITE_DISABLED:${resolvedTarget.dbType}`,
         execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'SQL_WORKBENCH_WRITE_DISABLED' },
+      };
+    }
+    const policy = evaluateSqlWritePolicy(data.sql_text, resolvedTarget.dbType, resolvedTarget.effectiveDatabase);
+    if (!policy.eligibleLowRiskPolicy || policy.deterministicRisk !== 'low') {
+      const errCode = policy.reason === 'QUALIFIED_TARGET_DATABASE_MISMATCH' || policy.reason === 'MULTI_DATABASE_TARGET_REQUIRES_CONFIRMATION'
+        ? 'SQL_TARGET_DATABASE_MISMATCH'
+        : `POLICY_WRITE_DENIED:${policy.reason}`;
+      return {
+        success: false,
+        error: errCode,
+        execution_result: { success: false, executionState: 'not_started', retryable: false, error: errCode },
       };
     }
     if (!(await this.hasLiveActorWritePermission(data.actor_id, data.instance_id, 'instance:query'))) {

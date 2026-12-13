@@ -1723,7 +1723,8 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
             error: `不允许执行该类型 SQL（${classification.reasonCode === 'UNCLASSIFIED' ? classification.commandType : classification.reasonCode}）`,
           });
         }
-        const policy = evaluateSqlWritePolicy(String(sql), instance.db_type);
+        const resolvedTargetDatabase = typeof database === 'string' && database ? database : (instance.database_name || null);
+        const policy = evaluateSqlWritePolicy(String(sql), instance.db_type, resolvedTargetDatabase);
         if (!isSqlWorkbenchWriteEnabled(instance.db_type)) {
           return reply.code(403).send({
             reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED',
@@ -1905,15 +1906,30 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
           dialect: instance.db_type,
         });
       } catch (submitError: any) {
-        const targetUnavailable = submitError?.message === 'SQL_TARGET_IDENTITY_UNAVAILABLE';
+        const errCode = String(submitError?.message || '');
+        const targetUnavailable = errCode === 'SQL_TARGET_IDENTITY_UNAVAILABLE';
+        const targetDrift = errCode === 'SQL_TARGET_IDENTITY_DRIFT';
+        const targetMismatch = errCode === 'SQL_TARGET_DATABASE_MISMATCH';
         await operationService.transition(
           operation.id,
-          targetUnavailable ? 'failed' : 'unknown',
-          targetUnavailable ? 'SQL_TARGET_IDENTITY_UNAVAILABLE' : 'APPROVAL_SUBMIT_FAILED',
+          targetUnavailable || targetDrift || targetMismatch ? 'failed' : 'unknown',
+          targetUnavailable
+            ? 'SQL_TARGET_IDENTITY_UNAVAILABLE'
+            : targetDrift
+              ? 'SQL_TARGET_IDENTITY_DRIFT'
+              : targetMismatch
+                ? 'SQL_TARGET_DATABASE_MISMATCH'
+                : 'APPROVAL_SUBMIT_FAILED',
           user.userId,
         ).catch(() => undefined);
         if (targetUnavailable) {
           return reply.code(503).send({ reasonCode: 'SQL_TARGET_IDENTITY_UNAVAILABLE', error: '无法核验目标实例元数据，未创建审批单' });
+        }
+        if (targetDrift) {
+          return reply.code(409).send({ reasonCode: 'SQL_TARGET_IDENTITY_DRIFT', error: '风险评估期间目标实例默认库或连接目标已变更，请核实目标后重新提交' });
+        }
+        if (targetMismatch) {
+          return reply.code(400).send({ reasonCode: 'SQL_TARGET_DATABASE_MISMATCH', error: 'SQL 语句中显式指定的目标库与当前选择的目标数据库不一致，未创建审批单' });
         }
         throw submitError;
       }

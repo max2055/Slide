@@ -429,7 +429,15 @@ describe('SQL Console connection recovery entry', () => {
     const firstKey = new Headers(fetchSpy.mock.calls[1]?.[1]?.headers).get('Idempotency-Key');
     expect(firstKey).toBeTruthy();
 
-    // Re-running unchanged SQL reuses the exact same deterministic Idempotency-Key
+    // While an unresolved unknownReceipt is active for the same SQL & target,
+    // clicking Execute again MUST block locally instead of sending a duplicate request (Round-3 P1 #09).
+    await subject._execute();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(subject.tabs[0].unknownReceipt?.operationId).toBe('op-unknown-9001');
+
+    // After explicit operator acknowledgement clears the guard, re-running unchanged SQL
+    // still reuses the exact same deterministic Idempotency-Key.
+    subject.tabs[0].unknownReceipt = null;
     fetchSpy.mockResolvedValueOnce(Response.json({
       reasonCode: 'OPERATION_ALREADY_EXISTS',
       operationId: 'op-unknown-9001',

@@ -115,14 +115,25 @@ describe('SQL approval exception settlement', () => {
     expect(executeSql).toHaveBeenCalledTimes(1);
   });
 
-  it('returns reconciliation evidence even when all outcome persistence fails', async () => {
+  it('preserves confirmed target success with audit reconciliation evidence when outcome persistence fails', async () => {
     executeSql.mockImplementation(async () => {
       failSettlement = true;
       return { success: true, executionState: 'succeeded' };
     });
     const onCompleted = vi.fn();
     const result = await review({ onCompleted });
-    expect(result).toMatchObject({ success: false, execution_result: { executionState: 'unknown', retryable: false, persistenceError: 'store unavailable' } });
+    expect(result).toMatchObject({
+      success: true,
+      auditStatus: 'failed',
+      execution_result: {
+        success: true,
+        executionState: 'succeeded',
+        auditStatus: 'failed',
+        reconciliationRequired: true,
+        retryable: false,
+        persistenceError: 'store unavailable',
+      },
+    });
     expect(row.status).toBe('executing');
     expect(events.some(event => event.type === 'reconciliation_required')).toBe(true);
     expect(onCompleted).not.toHaveBeenCalled();
@@ -133,11 +144,22 @@ describe('SQL approval exception settlement', () => {
   it('does not rewrite executed SQL as failed when completion lifecycle fails', async () => {
     const result = await review({ onCompleted: async () => { throw new Error('completion unavailable'); } });
     expect(row.status).toBe('executed');
-    expect(result).toMatchObject({ success: false, execution_result: { executionState: 'succeeded', retryable: false, stage: 'operation_completion' } });
+    expect(result).toMatchObject({
+      success: true,
+      auditStatus: 'failed',
+      execution_result: {
+        success: true,
+        executionState: 'succeeded',
+        auditStatus: 'failed',
+        reconciliationRequired: true,
+        retryable: false,
+        stage: 'operation_completion',
+      },
+    });
     expect(events.some(event => event.type === 'reconciliation_required')).toBe(true);
   });
 
-  it('preserves a committed terminal write whose acknowledgement was lost', async () => {
+  it('preserves a committed terminal write whose acknowledgement was lost without downgrading to unknown', async () => {
     const persist = pool.execute.getMockImplementation()!;
     pool.execute.mockImplementation(async (sql: string, values: any[]) => {
       const result = await persist(sql, values);
@@ -146,7 +168,18 @@ describe('SQL approval exception settlement', () => {
     });
     const result = await review();
     expect(row.status).toBe('executed');
-    expect(result.execution_result).toMatchObject({ executionState: 'unknown', retryable: false, observedResult: { success: true } });
+    expect(result).toMatchObject({
+      success: true,
+      auditStatus: 'failed',
+      execution_result: {
+        success: true,
+        executionState: 'succeeded',
+        auditStatus: 'failed',
+        reconciliationRequired: true,
+        retryable: false,
+        observedResult: { success: true },
+      },
+    });
     await review();
     expect(executeSql).toHaveBeenCalledTimes(1);
   });

@@ -62,7 +62,7 @@ if [[ "$mode" == --api-worker && "${SLIDE_CI_FIXTURE_FAST:-}" == 1 ]]; then
   # Keep InnoDB, binlogging and commit settings identical while speeding up DDL
   # and fsync on the disposable data directory. Application restarts still use
   # the same live MySQL server and exercise the persisted rows.
-  mysql_storage=(--memory=1024m --tmpfs /var/lib/mysql:rw,size=640m)
+  mysql_storage=(--memory=2048m --tmpfs /var/lib/mysql:rw,size=640m)
 fi
 # Keep the disposable container until the trap has captured its state and logs.
 mysql_run=(docker run --detach)

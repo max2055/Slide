@@ -421,3 +421,59 @@ function checkUnsafeFunctions(node: any): string | null {
   }
   return null;
 }
+
+function unquoteSqlIdentifier(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    if ((trimmed.startsWith('`') && trimmed.endsWith('`')) || (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+      return trimmed.slice(1, -1).replace(/``/g, '`').replace(/""/g, '"').trim();
+    }
+  }
+  return trimmed;
+}
+
+function collectAstDatabases(node: any, out: Map<string, string>): void {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectAstDatabases(item, out);
+    return;
+  }
+  if (typeof node.db === 'string' && node.db.trim() && (typeof node.table === 'string' || typeof node.view === 'string' || node.type === 'table')) {
+    const clean = unquoteSqlIdentifier(node.db);
+    if (clean) {
+      const lower = clean.toLowerCase();
+      if (!out.has(lower)) out.set(lower, clean);
+    }
+  }
+  for (const key of Object.keys(node)) {
+    if (key === 'db') continue;
+    collectAstDatabases(node[key], out);
+  }
+}
+
+const QUALIFIED_TARGET_CLAUSE_RE = /\b(?:INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+LOW_PRIORITY)?(?:\s+IGNORE)?|DELETE\s+FROM|TRUNCATE\s+(?:TABLE\s+)?|DROP\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW|INDEX|TRIGGER|PROCEDURE|FUNCTION)\s+(?:IF\s+EXISTS\s+)?|ALTER\s+(?:TABLE|VIEW)\s+|CREATE\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?|MERGE\s+INTO|RENAME\s+TABLE|FROM|JOIN)\s+((?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z_][\w$]*))\s*\.\s*(?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z_][\w$]*)/gi;
+
+/**
+ * Extract all explicit schema/database qualifiers referenced by a SQL statement.
+ * Combines node-sql-parser AST inspection with a comment/literal-masked clause scan
+ * so vendor DDL/DML cannot bypass qualified database consistency checks (§6.2–6.3).
+ */
+export function extractSqlReferencedDatabases(sql: string, dialect = 'mysql'): string[] {
+  const found = new Map<string, string>();
+  const classification = classifySql(sql, dialect);
+  if (classification.ast) {
+    collectAstDatabases(classification.ast, found);
+  }
+  const scanned = scanSqlTokens(sql, dialect, dialect === 'mysql');
+  const text = scanned?.canonical ?? sql;
+  QUALIFIED_TARGET_CLAUSE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = QUALIFIED_TARGET_CLAUSE_RE.exec(text)) !== null) {
+    const clean = unquoteSqlIdentifier(match[1] ?? '');
+    if (clean) {
+      const lower = clean.toLowerCase();
+      if (!found.has(lower)) found.set(lower, clean);
+    }
+  }
+  return [...found.values()];
+}

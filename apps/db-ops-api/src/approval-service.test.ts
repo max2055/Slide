@@ -505,6 +505,41 @@ describe('ApprovalService', () => {
       });
       expect(revoked).toMatchObject({ success: false, error: 'INSTANCE_SCOPE_REVOKED' });
       expect(sqlExecutor.executeSql).not.toHaveBeenCalled();
+
+      // Round-3 P0: qualified SQL database mismatch must block policy auto-write and explicit submit
+      const policyMismatch = await approvalService.executePolicyAuthorizedWrite({
+        instance_id: 1,
+        db_type: 'mysql',
+        sql_text: 'INSERT INTO other_db.tickets (id) VALUES (5)',
+        actor_id: 1,
+        username: 'dba',
+        target_database: 'test_db',
+        operation_id: 'op-mismatch',
+      });
+      expect(policyMismatch).toMatchObject({
+        success: false,
+        error: 'SQL_TARGET_DATABASE_MISMATCH',
+        execution_result: { executionState: 'not_started' },
+      });
+      await expect(approvalService.submitForApproval({
+        instance_id: 1,
+        sql_text: 'UPDATE other_db.tickets SET archived = 1',
+        submitted_by: 1,
+        target_database: 'test_db',
+      })).rejects.toThrow('SQL_TARGET_DATABASE_MISMATCH');
+
+      // Round-3 P0: default database drifting during slow LLM evaluation must fail closed
+      let currentDb = 'test_db';
+      mockPool.query.mockImplementation(async () => [[{ ...DEFAULT_INSTANCE_ROW, database_name: currentDb }], null] as any);
+      vi.mocked(llmService.chatWithTracking).mockImplementationOnce(async () => {
+        currentDb = 'drifted_db';
+        return { content: '{"risk_level":"high"}' } as any;
+      });
+      await expect(approvalService.submitForApproval({
+        instance_id: 1,
+        sql_text: 'UPDATE tickets SET archived = 1',
+        submitted_by: 1,
+      })).rejects.toThrow('SQL_TARGET_IDENTITY_DRIFT');
     });
   });
 });

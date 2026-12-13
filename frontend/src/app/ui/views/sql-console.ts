@@ -276,6 +276,8 @@ interface PlanNode {
 interface UnknownExecutionReceipt {
   operationId: string;
   approvalRequestId?: number;
+  instanceId?: number;
+  database?: string;
   sourceLabel: string;
   sqlText: string;
   message: string;
@@ -1184,6 +1186,22 @@ export class SqlConsolePage extends LitElement {
     const targetInstanceId = this.selectedId;
     const targetInstanceName = this.instances.find(i => i.id === targetInstanceId)?.name || (targetInstanceId ? `实例 #${targetInstanceId}` : '');
     const targetDatabase = this.selectedDatabase;
+    // Refuse to re-execute or create a second approval for the same statement & target
+    // while an unresolved unknown execution receipt is still pending reconciliation (§6.3).
+    const pendingUnknown = activeTab?.unknownReceipt;
+    if (
+      pendingUnknown
+      && pendingUnknown.sqlText.trim() === sql
+      && (pendingUnknown.instanceId === undefined || pendingUnknown.instanceId === targetInstanceId)
+      && (pendingUnknown.database === undefined || pendingUnknown.database === targetDatabase)
+    ) {
+      this._setTabError(
+        targetTabId,
+        `操作 ${pendingUnknown.operationId} 执行结果尚待核实，已阻止重复执行或重新立单；核实完成后可点击“我已记录操作号”。`,
+        pendingUnknown.sourceLabel,
+      );
+      return;
+    }
     const pinnedEpoch = this._targetEpoch;
     const pinnedSqlVersion = activeTab?.sqlVersion ?? 0;
     const execSeq = ++this._execSeq;
@@ -1274,6 +1292,8 @@ export class SqlConsolePage extends LitElement {
         this._recordUnknownReceipt(targetTabId, {
           operationId: String(data.operationId),
           approvalRequestId: typeof data.approvalRequestId === 'number' ? data.approvalRequestId : undefined,
+          instanceId: targetInstanceId,
+          database: targetDatabase,
           sourceLabel,
           sqlText: sql,
           message: data?.reasonCode === 'OPERATION_ALREADY_EXISTS'
@@ -1299,7 +1319,7 @@ export class SqlConsolePage extends LitElement {
             sourceDatabase: targetDatabase || undefined,
           };
           targetTab.error = null;
-          targetTab.unknownReceipt = null;
+          // Never clear an unrelated unresolved unknownReceipt when running another query (§6.3).
           targetTab.idempotencyBinding = undefined;
           this.tabs = [...this.tabs];
         }
@@ -1322,8 +1342,9 @@ export class SqlConsolePage extends LitElement {
     // no longer matches the immutable snapshot bound when the approval was submitted.
     if (approval) {
       const currentSql = this.getExecutionSQL().trim();
+      const expectedSelectedDb = approval.selectedDatabaseAtSubmit ?? approval.sourceDatabase ?? '';
       const targetDrifted = approval.sourceInstanceId !== this.selectedId
-        || (approval.sourceDatabase ?? '') !== this.selectedDatabase
+        || expectedSelectedDb !== this.selectedDatabase
         || (typeof approval.sqlText === 'string' && approval.sqlText !== currentSql)
         || (approval.targetEpoch !== undefined && approval.targetEpoch !== this._targetEpoch);
       if (targetDrifted) {
@@ -1353,6 +1374,8 @@ export class SqlConsolePage extends LitElement {
         this._recordUnknownReceipt(targetTabId, {
           operationId: String(data?.operationId ?? approval?.operationId ?? `approval-${requestId}`),
           approvalRequestId: requestId,
+          instanceId: approval?.sourceInstanceId ?? this.selectedId,
+          database: approval?.selectedDatabaseAtSubmit ?? this.selectedDatabase,
           sourceLabel,
           sqlText: String(approval?.sqlText ?? ''),
           message: data?.error || data?.execution_result?.error || '确认执行回执未知，请根据审批号与操作号核对目标库及审计记录，切勿重复提交。',
@@ -1368,8 +1391,11 @@ export class SqlConsolePage extends LitElement {
       }
       if (res.ok && data?.success) {
         if (liveTab) {
+          const auditFailed = data?.auditStatus === 'failed' || data?.execution_result?.auditStatus === 'failed';
           liveTab.approvalResult = null;
-          liveTab.unknownReceipt = null;
+          if (!auditFailed) {
+            liveTab.unknownReceipt = null;
+          }
           liveTab.idempotencyBinding = undefined;
           liveTab.result = {
             ...(data.execution_result ?? { success: true, rowCount: 0, columns: [], rows: [] }),
@@ -1377,7 +1403,9 @@ export class SqlConsolePage extends LitElement {
             sourceInstanceName: approval?.sourceInstanceName,
             sourceDatabase: approval?.sourceDatabase,
           };
-          liveTab.error = null;
+          liveTab.error = auditFailed
+            ? `目标库变更已提交成功（切勿重试），但审批/审计记录回写失败（${data?.auditError || data?.execution_result?.auditError || 'audit_write_failed'}），请核实审计记录。`
+            : null;
           this.tabs = [...this.tabs];
         }
         this._loadHistory(true);
@@ -1415,6 +1443,8 @@ export class SqlConsolePage extends LitElement {
       if (res.status === 409 && data?.reasonCode === 'OPERATION_ALREADY_EXISTS' && data?.operationId) {
         this._recordUnknownReceipt(targetTabId, {
           operationId: String(data.operationId),
+          instanceId: targetInstanceId,
+          database: targetDatabase,
           sourceLabel,
           sqlText: sql,
           message: `相同审批请求已登记（当前状态：${data.state ?? 'unknown'}），请按操作号核对审批列表，勿重复提交。`,
@@ -1430,11 +1460,15 @@ export class SqlConsolePage extends LitElement {
       }
       if (data?.requires_approval) {
         const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+        const resolvedDatabase = typeof data?.target_database === 'string' && data.target_database.trim()
+          ? data.target_database.trim()
+          : (targetDatabase || undefined);
         const approvalNotice = {
           ...data,
           sourceInstanceId: targetInstanceId,
           sourceInstanceName: targetInstanceName || undefined,
-          sourceDatabase: targetDatabase || undefined,
+          sourceDatabase: resolvedDatabase,
+          selectedDatabaseAtSubmit: targetDatabase,
           sqlText: sql,
           sqlVersion: binding?.pinnedSqlVersion ?? targetTab?.sqlVersion ?? 0,
           targetEpoch: binding?.pinnedEpoch ?? this._targetEpoch,
@@ -1442,7 +1476,6 @@ export class SqlConsolePage extends LitElement {
         if (targetTab) {
           targetTab.approvalResult = approvalNotice;
           targetTab.error = null;
-          targetTab.idempotencyBinding = undefined;
           this.tabs = [...this.tabs];
         } else if (!this.tabs.length) {
           this.approvalResult = approvalNotice;

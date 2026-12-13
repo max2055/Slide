@@ -201,6 +201,14 @@ describe('legacy file-to-MySQL migration & checkpoint reconciliation guard (P1 #
     }, { allowPendingToolMigration: true, markMigrated: true })).rejects.toThrow('LEGACY_CHECKPOINT_WRITER_REQUIRED');
     expect(inspectLegacyPendingCheckpoint(workspace, sessionKey)?.pendingToolCalls).toHaveLength(1);
 
+    // Bare void saveCheckpoint with no readback MUST NOT claim verified or write a marker
+    const unverifiedVoid = await migrateLegacySessionJsonl(workspace, sessionKey, {
+      importMessages: async (msgs) => ({ verifiedCount: msgs.length }),
+      saveCheckpoint: async () => {},
+    }, { allowPendingToolMigration: true, markMigrated: true });
+    expect(unverifiedVoid).toMatchObject({ found: true, checkpointMigrated: false, verified: false });
+    expect(inspectLegacyPendingCheckpoint(workspace, sessionKey)?.pendingToolCalls).toHaveLength(1);
+
     // Mismatched read-back checkpoint content must report verified=false and write no marker
     const mismatch = await migrateLegacySessionJsonl(workspace, sessionKey, {
       importMessages: async (msgs) => ({ verifiedCount: msgs.length }),

@@ -353,18 +353,30 @@ export async function migrateLegacySessionJsonl(
   if (snapshot.runtimeCheckpoint && target.saveCheckpoint) {
     checkpointHash = stableCheckpointHash(snapshot.runtimeCheckpoint);
     const saveResult = await target.saveCheckpoint(snapshot.runtimeCheckpoint);
-    let savedOk = true;
-    if (saveResult && typeof saveResult === 'object') {
-      if (saveResult.verified === false) savedOk = false;
-      if (typeof saveResult.checkpointHash === 'string' && saveResult.checkpointHash !== checkpointHash) {
-        savedOk = false;
-      }
-    }
-    if (savedOk && target.readCheckpoint) {
+    // Require positive verification proof: either an authoritative read-back
+    // matching the exact checkpoint digest, or a writer receipt returning the
+    // matching checkpointHash (never accept a bare void return with no readback).
+    const explicitRejection = Boolean(
+      saveResult
+      && typeof saveResult === 'object'
+      && (saveResult.verified === false
+        || (typeof saveResult.checkpointHash === 'string' && saveResult.checkpointHash !== checkpointHash)),
+    );
+    const receiptVerified = Boolean(
+      saveResult
+      && typeof saveResult === 'object'
+      && saveResult.verified !== false
+      && typeof saveResult.checkpointHash === 'string'
+      && saveResult.checkpointHash === checkpointHash,
+    );
+    if (!explicitRejection && target.readCheckpoint) {
       const persisted = await target.readCheckpoint();
-      savedOk = Boolean(persisted && stableCheckpointHash(persisted) === checkpointHash);
+      checkpointMigrated = Boolean(persisted && stableCheckpointHash(persisted) === checkpointHash);
+    } else if (!explicitRejection && receiptVerified) {
+      checkpointMigrated = true;
+    } else {
+      checkpointMigrated = false;
     }
-    checkpointMigrated = savedOk;
   }
   const verified = verifiedCount >= snapshot.messages.length
     && (!snapshot.runtimeCheckpoint || checkpointMigrated);

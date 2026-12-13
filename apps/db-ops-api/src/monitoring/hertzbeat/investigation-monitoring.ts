@@ -124,7 +124,8 @@ export async function readInvestigationMetrics(actor: ActorContext, resource: Re
   if (!await reauthorize()) throw denied();
   const status = !truncated && metrics.every(metric => metric.status === 'available') ? 'available'
     : metrics.every(metric => metric.status === 'empty') ? 'empty' : 'partial';
-  return { ...tags, resource, status, truncated, metrics, ...(selection.window ? { window: selection.window } : {}),
+  return { ...tags, resource, monitorId: binding.monitorId, monitorRevision: binding.monitorRevision,
+    status, truncated, metrics, ...(selection.window ? { window: selection.window } : {}),
     ...(selection.range ? { range: selection.range } : {}) };
 }
 

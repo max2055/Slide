@@ -3,6 +3,7 @@ import { dbConnection } from '../db-connection.js';
 import { actorContextService } from '../auth/actor-context.js';
 import { hasInstanceAccess } from '../auth/require-instance-access.js';
 import { hasPermission } from '../auth/require-permission.js';
+import { extractSqlReferencedDatabases } from '../sql-validator.js';
 import {
   authorizeApprovedSqlExecution,
   hashApprovalTargetIdentity,
@@ -88,6 +89,13 @@ export class SqlExecutionIntentStore {
       if (command.liveTargetDatabase && effectiveDatabase && command.liveTargetDatabase !== effectiveDatabase) {
         throw new Error('SQL_TARGET_IDENTITY_DRIFT');
       }
+      const referencedDbs = extractSqlReferencedDatabases(command.sql, String(inst.db_type || 'mysql'));
+      if (referencedDbs.length > 1) {
+        throw new Error('SQL_TARGET_DATABASE_MISMATCH');
+      }
+      if (referencedDbs.length === 1 && (!effectiveDatabase || referencedDbs[0].toLowerCase() !== effectiveDatabase.toLowerCase())) {
+        throw new Error('SQL_TARGET_DATABASE_MISMATCH');
+      }
       const liveIdentityHash = hashApprovalTargetIdentity({
         dbType: inst.db_type,
         host: inst.host,
@@ -129,7 +137,7 @@ export class SqlExecutionIntentStore {
           `INSERT INTO sql_execution_intents
            (operation_id, approval_request_id, instance_id, target_database, sql_text, reviewer_id, actor_id, authorization_source, policy_version)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [grant.operationId, grant.approvalRequestId, command.instanceId, command.database || null,
+          [grant.operationId, grant.approvalRequestId, command.instanceId, effectiveDatabase,
             command.sql, persistedReviewerId, persistedActorId,
             grant.authorizationSource ?? 'human_approval', grant.policyVersion ?? null]);
       } else {
@@ -137,7 +145,7 @@ export class SqlExecutionIntentStore {
           `INSERT INTO sql_execution_intents
            (operation_id, approval_request_id, instance_id, target_database, sql_text, reviewer_id, actor_id)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [grant.operationId, grant.approvalRequestId, command.instanceId, command.database || null,
+          [grant.operationId, grant.approvalRequestId, command.instanceId, effectiveDatabase,
             command.sql, persistedReviewerId, persistedActorId]);
       }
       // A lost commit acknowledgement also prevents target dispatch. Recovery inspects the row.

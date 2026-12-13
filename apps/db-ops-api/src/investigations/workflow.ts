@@ -201,7 +201,7 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
         eventId: number;
         ruleId?: number;
         monitorId: number;
-        monitorRevision?: number;
+        monitorRevision?: string;
         startedAt: number;
         resource: { type: 'instance' | 'server' | 'network_device'; id: number };
         historical: { metricId: string; expectedDimensions: string[] };
@@ -284,7 +284,9 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
             eventId: member.eventId,
             ruleId: typeof (member as any).ruleId === 'number' ? (member as any).ruleId : undefined,
             monitorId: member.monitorId,
-            monitorRevision: typeof (member as any).monitorRevision === 'number' ? (member as any).monitorRevision : undefined,
+            monitorRevision: (member as any).monitorRevision !== undefined && (member as any).monitorRevision !== null
+              ? String((member as any).monitorRevision)
+              : undefined,
             startedAt: member.startedAt,
             resource: member.resource,
             historical: { metricId: member.historical.metricId, expectedDimensions },
@@ -312,6 +314,8 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
       let coverage: string | undefined;
       let readTruncated = false;
       let readUnavailable = false;
+      let readMonitorId: number | undefined;
+      let readMonitorRevision: string | undefined;
       let seriesList: Array<{ dimension?: string; points: Array<{ time: number; value: number | null }> }> = [];
       try {
         const read = await metricReader(frozenCaller, member.resource, {
@@ -319,6 +323,10 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
           window: { from: fromMs, to: toMs },
           limit: 100,
         });
+        readMonitorId = typeof (read as any)?.monitorId === 'number' ? (read as any).monitorId : undefined;
+        readMonitorRevision = (read as any)?.monitorRevision !== undefined && (read as any)?.monitorRevision !== null
+          ? String((read as any).monitorRevision)
+          : undefined;
         const entry = (read.metrics as Array<Record<string, any>>).find(m => m.id === metricId);
         metricUnit = typeof entry?.unit === 'string' ? entry.unit : '';
         coverage = typeof entry?.coverage === 'string' ? entry.coverage : undefined;
@@ -338,7 +346,8 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
         readUnavailable = true;
       }
 
-      // Phase 3: Short write transaction — re-verify ACL, version, scopeVersion, and LIVE alert occurrence state.
+      // Phase 3: Short write transaction — re-verify ACL, version, scopeVersion,
+      // post-disposal basis, monitor revision, and LIVE alert occurrence state.
       return this.transaction(caller, id, async (c, inv, actor) => {
         actorIsHuman(actor);
         await this.authorization.authorize(c as never, actor, inv, 'patch');
@@ -350,53 +359,82 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
         if (!inv.resources.some(r => keyOf(r) === keyOf(member.resource))) throw invalidObservation();
 
         const gaps: string[] = [];
+        const addGap = (code: string) => {
+          if (!gaps.includes(code)) gaps.push(code);
+        };
         if (inv.resources.some(r => keyOf(r) !== keyOf(member.resource))) {
-          gaps.push('RELATED_SCOPE_NOT_COVERED');
+          addGap('RELATED_SCOPE_NOT_COVERED');
         }
         if (readUnavailable) {
-          gaps.push('OBSERVATIONS_UNAVAILABLE');
-        } else if (coverage === 'partial' || readTruncated) {
-          gaps.push('OBSERVATION_WINDOW_GAP');
+          addGap('OBSERVATIONS_UNAVAILABLE');
+        } else if (coverage !== 'observed' || readTruncated) {
+          addGap('OBSERVATION_WINDOW_GAP');
         }
-        if (latestResultCreatedMs !== null && toMs <= latestResultCreatedMs) {
-          gaps.push('PRE_DISPOSAL_WINDOW');
+        if (readMonitorId !== undefined && Number(readMonitorId) !== Number(member.monitorId)) {
+          addGap('MONITOR_TARGET_MISMATCH');
         }
-
-        // Match retest observations strictly against the frozen alert's dimension(s)
-        // when the alert is dimensional; unrelated dimensions never prove recovery.
-        const expectedDimensions = member.historical.expectedDimensions;
-        let matchedSeriesList = seriesList;
-        if (expectedDimensions.length > 0) {
-          const expectedSet = new Set(expectedDimensions);
-          matchedSeriesList = seriesList.filter(s => typeof s.dimension === 'string' && expectedSet.has(s.dimension));
-          const observedDims = new Set(matchedSeriesList.map(s => s.dimension));
-          if (expectedDimensions.some(dim => !observedDims.has(dim))) {
-            gaps.push('ALERT_DIMENSION_MISMATCH');
-          }
+        if (member.monitorRevision !== undefined && readMonitorRevision !== undefined && readMonitorRevision !== member.monitorRevision) {
+          addGap('MONITOR_REVISION_MISMATCH');
         }
 
-        // Evaluate samples per matched series rather than blindly flattening heterogeneous dimensions.
-        const validSamples: Array<{ time: number; value: number; dimension?: string }> = [];
-        let missingValues = false;
-        let insufficientSeries = matchedSeriesList.length === 0;
-        for (const s of matchedSeriesList) {
-          let seriesValid = 0;
-          for (const pt of s.points) {
-            if (typeof pt?.value === 'number' && Number.isFinite(pt.value)) {
-              seriesValid += 1;
-              validSamples.push({ time: pt.time, value: pt.value, ...(s.dimension ? { dimension: s.dimension } : {}) });
-            } else {
-              missingValues = true;
-            }
-          }
-          if (seriesValid < 2) insufficientSeries = true;
+        // Verify a current-scope investigation result AND a completed disposal action
+        // for the same investigation & target resource BEFORE accepting post-disposal samples.
+        const [basis] = await observationRows(c, `SELECT ir.id,ir.request_id,ir.run_id,ir.created_at,q.request_snapshot,r.session_id,r.message_id,q.message_id AS request_message
+          FROM investigation_results ir JOIN investigation_requests q ON q.id=ir.request_id
+          JOIN agent_runs r ON r.id=ir.run_id AND r.idempotency_key=CONCAT('investigation:',q.id)
+          WHERE ir.investigation_id=? ORDER BY ir.version DESC LIMIT 1 FOR SHARE`, [id]);
+        const validBasis = Boolean(
+          basis
+          && decode(basis.request_snapshot)?.scopeVersion === inv.scopeVersion
+          && basis.session_id === inv.sessionId
+          && basis.message_id === basis.request_message,
+        );
+        if (!validBasis) {
+          addGap('INVESTIGATION_RESULT_MISSING');
         }
-        if (insufficientSeries || validSamples.length < 2) gaps.push('INSUFFICIENT_SAMPLES');
-        if (missingValues) gaps.push('MISSING_SAMPLE_VALUES');
+
+        const [disposalExec] = await observationRows(
+          c,
+          `SELECT ae.id, ae.plan_id, ae.plan_version, ae.updated_at, ae.sent_at
+           FROM action_plans ap
+           JOIN action_executions ae ON ae.plan_id = ap.id
+           WHERE ap.investigation_id = ?
+             AND ap.target_type = ?
+             AND ap.target_id = ?
+             AND ae.state = 'succeeded'
+           ORDER BY ae.updated_at DESC
+           LIMIT 1`,
+          [id, member.resource.type, member.resource.id],
+        );
+        if (!disposalExec) {
+          addGap('DISPOSAL_ACTION_MISSING');
+        } else {
+          const [failedVerif] = await observationRows(
+            c,
+            `SELECT id FROM action_verification_reports
+             WHERE investigation_id = ? AND execution_id = ? AND state = 'failed'
+             ORDER BY version DESC LIMIT 1`,
+            [id, disposalExec.id],
+          );
+          if (failedVerif) addGap('DISPOSAL_VERIFICATION_FAILED');
+        }
+
+        const basisCreatedMs = validBasis && basis?.created_at
+          ? Date.parse(String(basis.created_at))
+          : (latestResultCreatedMs ?? NaN);
+        const disposalCompletedMs = disposalExec?.updated_at ? Date.parse(String(disposalExec.updated_at)) : NaN;
+        const postDisposalFloorMs = Math.max(
+          Number.isFinite(basisCreatedMs) ? basisCreatedMs : 0,
+          Number.isFinite(disposalCompletedMs) ? disposalCompletedMs : 0,
+        );
+        if (postDisposalFloorMs > 0 && fromMs < postDisposalFloorMs) {
+          addGap('PRE_DISPOSAL_WINDOW');
+        }
 
         // Inspect LIVE HertzBeat alert occurrence & sync freshness on this connection —
         // never derive recovery from the frozen creation-time snapshot.
         let stillFiring = false;
+        let resolvedEndedMs = NaN;
         const [liveOcc] = await observationRows(
           c,
           `SELECT id, source_status, ended_ms, rule_id, binding_key, dimension_key, verification_pending
@@ -406,23 +444,26 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
           [sourceId, member.eventId],
         );
         if (!liveOcc) {
-          gaps.push('LIVE_ALERT_STATUS_UNVERIFIED');
+          addGap('LIVE_ALERT_STATUS_UNVERIFIED');
         } else {
           if (Boolean(liveOcc.verification_pending)) {
-            gaps.push('LIVE_ALERT_VERIFICATION_PENDING');
+            addGap('LIVE_ALERT_VERIFICATION_PENDING');
           }
           if (member.ruleId !== undefined && Number(liveOcc.rule_id) !== Number(member.ruleId)) {
-            gaps.push('ALERT_RULE_MISMATCH');
+            addGap('ALERT_RULE_MISMATCH');
           }
-          if (liveOcc.dimension_key && expectedDimensions.length === 0) {
-            gaps.push('ALERT_DIMENSION_UNVERIFIED');
+          if (liveOcc.dimension_key && member.historical.expectedDimensions.length === 0) {
+            addGap('ALERT_DIMENSION_UNVERIFIED');
           }
           if (liveOcc.source_status === 'firing' || liveOcc.ended_ms === null) {
             stillFiring = true;
           } else {
             const endedMs = Number(liveOcc.ended_ms);
-            if (Number.isFinite(endedMs) && fromMs < endedMs) {
-              gaps.push('PRE_RESOLUTION_WINDOW');
+            if (Number.isFinite(endedMs)) {
+              resolvedEndedMs = endedMs;
+              if (fromMs < endedMs) {
+                addGap('PRE_RESOLUTION_WINDOW');
+              }
             }
             // Check for recurrence on the same rule/binding after the original alert started.
             if (liveOcc.rule_id !== null && liveOcc.binding_key) {
@@ -453,36 +494,55 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
                 && r.last_complete_ms !== null
                 && nowMs - Number(r.last_complete_ms) <= 30 * 60_000,
               );
-            if (!syncFresh) gaps.push('ALERT_SYNC_STALE');
+            if (!syncFresh) addGap('ALERT_SYNC_STALE');
           }
         }
 
-        // Verify a current-scope investigation result exists BEFORE finalizing
-        // a recovered conclusion so recovery is never declared without bound proof.
-        const [basis] = await observationRows(c, `SELECT ir.id,ir.request_id,ir.run_id,ir.created_at,q.request_snapshot,r.session_id,r.message_id,q.message_id AS request_message
-          FROM investigation_results ir JOIN investigation_requests q ON q.id=ir.request_id
-          JOIN agent_runs r ON r.id=ir.run_id AND r.idempotency_key=CONCAT('investigation:',q.id)
-          WHERE ir.investigation_id=? ORDER BY ir.version DESC LIMIT 1 FOR SHARE`, [id]);
-        const validBasis = Boolean(
-          basis
-          && decode(basis.request_snapshot)?.scopeVersion === inv.scopeVersion
-          && basis.session_id === inv.sessionId
-          && basis.message_id === basis.request_message,
-        );
-        if (!validBasis) {
-          gaps.push('INVESTIGATION_RESULT_MISSING');
-        } else {
-          const basisCreatedMs = basis.created_at ? Date.parse(String(basis.created_at)) : NaN;
-          if (Number.isFinite(basisCreatedMs) && toMs <= basisCreatedMs && !gaps.includes('PRE_DISPOSAL_WINDOW')) {
-            gaps.push('PRE_DISPOSAL_WINDOW');
+        // Match retest observations strictly against the frozen alert's dimension(s)
+        // when the alert is dimensional; unrelated dimensions never prove recovery.
+        const expectedDimensions = member.historical.expectedDimensions;
+        let matchedSeriesList = seriesList;
+        if (expectedDimensions.length > 0) {
+          const expectedSet = new Set(expectedDimensions);
+          matchedSeriesList = seriesList.filter(s => typeof s.dimension === 'string' && expectedSet.has(s.dimension));
+          const observedDims = new Set(matchedSeriesList.map(s => s.dimension));
+          if (expectedDimensions.some(dim => !observedDims.has(dim))) {
+            addGap('ALERT_DIMENSION_MISMATCH');
           }
         }
+
+        // Count ONLY finite samples inside [fromMs, toMs] that occurred strictly AFTER
+        // both the investigation/disposal cutoff and alert resolution time.
+        const sampleFloorMs = Math.max(
+          postDisposalFloorMs,
+          Number.isFinite(resolvedEndedMs) ? resolvedEndedMs : 0,
+        );
+        const validSamples: Array<{ time: number; value: number; dimension?: string }> = [];
+        let missingValues = false;
+        let insufficientSeries = matchedSeriesList.length === 0;
+        for (const s of matchedSeriesList) {
+          let seriesValid = 0;
+          for (const pt of s.points) {
+            const ptTime = Number(pt?.time);
+            if (!Number.isFinite(ptTime) || ptTime < fromMs || ptTime > toMs) continue;
+            if (sampleFloorMs > 0 && ptTime <= sampleFloorMs) continue;
+            if (typeof pt?.value === 'number' && Number.isFinite(pt.value)) {
+              seriesValid += 1;
+              validSamples.push({ time: ptTime, value: pt.value, ...(s.dimension ? { dimension: s.dimension } : {}) });
+            } else {
+              missingValues = true;
+            }
+          }
+          if (seriesValid < 2) insufficientSeries = true;
+        }
+        if (insufficientSeries || validSamples.length < 2) addGap('INSUFFICIENT_SAMPLES');
+        if (missingValues) addGap('MISSING_SAMPLE_VALUES');
 
         const conclusion = stillFiring ? 'not_improved' : gaps.length ? 'insufficient_evidence' : 'recovered';
         await this.authorization.authorize(c as never, actor, inv, 'patch');
 
         let evidenceId: string | null = null;
-        if (conclusion === 'recovered' && validBasis && basis) {
+        if (conclusion === 'recovered' && validBasis && basis && disposalExec) {
           const evidence = new InvestigationEvidenceStore(this.poolProvider, this.authorization);
           const proof = await evidence.putOnConnection(
             c, actor, inv,
@@ -497,9 +557,13 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
               collectedAt: new Date().toISOString(),
               raw: {
                 basisResultId: basis.id,
+                disposalExecutionId: disposalExec.id,
+                disposalCompletedAt: disposalExec.updated_at,
                 capturedBy: actor.userId,
                 sourceId,
                 eventId: member.eventId,
+                monitorId: member.monitorId,
+                monitorRevision: readMonitorRevision ?? member.monitorRevision ?? null,
                 metricId,
                 expectedDimensions,
                 coverage,
