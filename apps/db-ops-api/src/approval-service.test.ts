@@ -282,10 +282,13 @@ describe('ApprovalService', () => {
     });
   });
 
-  describe('submitForApproval - risk level validation (MAX-341 / #489)', () => {
+  describe('submitForApproval - risk level validation (MAX-341 / #489 + 2026-12-13 P0 non-downgrade floor)', () => {
+    // 2026-12-13 P0 security requirement (§6.2): deterministic high-risk SQL (DROP TABLE)
+    // sets a non-downgradeable floor of 'high'; model recommendations may escalate to
+    // 'critical' but must never downgrade to 'low' or 'medium'.
     const cases: Array<[unknown, string]> = [
-      ['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['critical', 'critical'],
-      ['LOW', 'low'], ['Medium', 'medium'], ['HiGh', 'high'], ['CRITICAL', 'critical'],
+      ['low', 'high'], ['medium', 'high'], ['high', 'high'], ['critical', 'critical'],
+      ['LOW', 'high'], ['Medium', 'high'], ['HiGh', 'high'], ['CRITICAL', 'critical'],
       ['  high\n', 'high'], ['', 'high'], ['   ', 'high'],
       [null, 'high'], [undefined, 'high'], [[], 'high'], [['low'], 'high'],
       [{ risk_level: 'low' }, 'high'], [{}, 'high'], [true, 'high'], [false, 'high'],
@@ -310,11 +313,11 @@ describe('ApprovalService', () => {
       expect(sqlExecutor.executeSql).not.toHaveBeenCalled();
     });
 
-    it('retains the existing pattern fallback for a non-read SQL outside high-risk patterns', async () => {
+    it('treats unclassified/unsupported statements like VACUUM as high risk (never auto-low)', async () => {
       vi.mocked(llmService.chatWithTracking).mockResolvedValue({ content: '{"risk_level":{"value":"critical"}}' } as any);
       mockPool.execute.mockResolvedValueOnce([{ insertId: 5 }, null]);
       expect(await approvalService.submitForApproval({ instance_id: 1, sql_text: 'VACUUM' }))
-        .toMatchObject({ request_id: 5, requires_approval: true, risk_level: 'low' });
+        .toMatchObject({ request_id: 5, requires_approval: true, risk_level: 'high' });
     });
 
     it('keeps plain reads automatically approved without calling the model or database', async () => {
@@ -374,6 +377,54 @@ describe('ApprovalService', () => {
         expect.stringContaining('INSERT INTO approval_events'),
         expect.arrayContaining([5, 'ai_reviewed']),
       );
+    });
+
+    it.each([
+      ['low', 'high'],
+      ['medium', 'high'],
+      ['invalid-level', 'high'],
+      [undefined, 'high'],
+      ['critical', 'critical'],
+    ])('P0: deterministic high-risk SQL never downgrades when LLM returns %s (expected %s)', async (modelLevel, expectedRisk) => {
+      mockPool.execute
+        .mockResolvedValueOnce([{ insertId: 9 }, null] as any)
+        .mockResolvedValueOnce([{}, null] as any)
+        .mockResolvedValueOnce([{}, null] as any);
+
+      (llmService.chatWithTracking as ReturnType<typeof vi.fn>).mockResolvedValue(
+        modelLevel === undefined
+          ? null
+          : { content: JSON.stringify({ risk_level: modelLevel, recommendation: 'approve', reasoning: 'test' }) },
+      );
+
+      const res = await approvalService.submitForApproval({
+        instance_id: 1,
+        sql_text: 'DELETE FROM orders',
+        submitted_by: 1,
+      });
+
+      expect(res.requires_approval).toBe(true);
+      expect(res.risk_level).toBe(expectedRisk);
+      expect(mockPool.execute).toHaveBeenCalledWith(
+        expect.stringContaining('INSERT INTO approval_requests'),
+        expect.arrayContaining([expectedRisk]),
+      );
+    });
+
+    it('P0: keeps deterministic high-risk floor when LLM throws/times out', async () => {
+      mockPool.execute
+        .mockResolvedValueOnce([{ insertId: 10 }, null] as any)
+        .mockResolvedValueOnce([{}, null] as any);
+      (llmService.chatWithTracking as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('LLM timeout'));
+
+      const res = await approvalService.submitForApproval({
+        instance_id: 1,
+        sql_text: 'DROP TABLE audit_logs',
+        submitted_by: 1,
+      });
+
+      expect(res.requires_approval).toBe(true);
+      expect(res.risk_level).toBe('high');
     });
   });
 });

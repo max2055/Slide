@@ -13,13 +13,58 @@ export function isSessionExpiryInProgress(): boolean {
   return sessionExpiryInProgress;
 }
 
+const REFRESH_UNCERTAIN_KEY = 'slide-refresh-uncertain';
+const REFRESH_LOCK_NAME = 'slide-auth-token-refresh';
+const SENSITIVE_STORAGE_KEYS = [
+  'token',
+  'refreshToken',
+  'permissions',
+  'user',
+  'event_rca_result',
+  'sql-console-tabs',
+  REFRESH_UNCERTAIN_KEY,
+] as const;
+
+/** Non-reversible fingerprint so cross-tab coordination never broadcasts plaintext tokens. */
+function tokenFingerprint(token: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < token.length; i++) {
+    const c = token.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16)}:${h2.toString(16)}:${token.length}`;
+}
+
+function isRefreshUncertainFor(refreshToken: string | null): boolean {
+  if (!refreshToken) return false;
+  const marker = localStorage.getItem(REFRESH_UNCERTAIN_KEY);
+  return marker === tokenFingerprint(refreshToken) || marker === 'true';
+}
+
+function markRefreshUncertainFor(refreshToken: string): void {
+  localStorage.setItem(REFRESH_UNCERTAIN_KEY, tokenFingerprint(refreshToken));
+}
+
+function clearRefreshUncertain(): void {
+  localStorage.removeItem(REFRESH_UNCERTAIN_KEY);
+  sessionStorage.removeItem(REFRESH_UNCERTAIN_KEY);
+}
+
+async function withCrossTabRefreshLock<T>(work: () => Promise<T>): Promise<T> {
+  const locks = (globalThis as { navigator?: { locks?: { request<R>(name: string, cb: () => Promise<R>): Promise<R> } } }).navigator?.locks;
+  if (locks && typeof locks.request === 'function') {
+    return locks.request(REFRESH_LOCK_NAME, work);
+  }
+  return work();
+}
+
 export function notifySessionExpired(): void {
   if (sessionExpiryInProgress) return;
   sessionExpiryInProgress = true;
-  localStorage.removeItem('token');
-  localStorage.removeItem('refreshToken');
-  localStorage.removeItem('permissions');
-  localStorage.removeItem('user');
+  for (const key of SENSITIVE_STORAGE_KEYS) localStorage.removeItem(key);
+  sessionStorage.removeItem(REFRESH_UNCERTAIN_KEY);
   window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
 }
 
@@ -111,7 +156,7 @@ class ApiClient {
   }
 
   setRefreshToken(token: string | null) {
-    sessionStorage.removeItem('slide-refresh-uncertain');
+    clearRefreshUncertain();
     if (token) {
       localStorage.setItem('refreshToken', token);
     } else {
@@ -165,51 +210,62 @@ class ApiClient {
     return result as T;
   }
 
-  private async attemptTokenRefresh(): Promise<string | null> {
+  private async attemptTokenRefresh(expectedCurrentToken?: string | null): Promise<string | null> {
     const session = this.getSessionContext();
-    const refreshToken = this.getRefreshToken();
-    if (!refreshToken) return null;
-
-    try {
-      const path = this.baseURL.startsWith('http')
-        ? this.baseURL + '/auth/refresh'
-        : '/api/auth/refresh';
-
-      const response = await fetch(path, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refreshToken }),
-      });
-
+    return withCrossTabRefreshLock(async () => {
       if (session !== this.getSessionContext()) return null;
-      if (!response.ok) {
-        if (response.status === 401 || response.status === 403) notifySessionExpired();
-        else {
-          sessionStorage.setItem('slide-refresh-uncertain', 'true');
-          reportServiceUnavailable();
+      // Re-read credentials after acquiring cross-tab lock: another tab may already
+      // have rotated the token or marked this refresh token uncertain.
+      const latestAccessToken = this.getToken();
+      if (expectedCurrentToken !== undefined && latestAccessToken && latestAccessToken !== expectedCurrentToken) {
+        this.sessionToken = latestAccessToken;
+        return latestAccessToken;
+      }
+      const refreshToken = this.getRefreshToken();
+      if (!refreshToken) return null;
+      if (isRefreshUncertainFor(refreshToken)) return null;
+
+      try {
+        const path = this.baseURL.startsWith('http')
+          ? this.baseURL + '/auth/refresh'
+          : '/api/auth/refresh';
+
+        const response = await fetch(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken }),
+        });
+
+        if (session !== this.getSessionContext()) return null;
+        if (!response.ok) {
+          if (response.status === 401 || response.status === 403) notifySessionExpired();
+          else {
+            markRefreshUncertainFor(refreshToken);
+            reportServiceUnavailable();
+          }
+          return null;
         }
+
+        const data = await response.json();
+        if (session !== this.getSessionContext()) return null;
+        // Rotation authenticated by this same refresh session preserves UI ownership.
+        this.storeToken(data.token);
+        this.setRefreshToken(data.refreshToken);
+        window.dispatchEvent(new Event(ACCESS_TOKEN_REFRESHED_EVENT));
+        return data.token;
+      } catch {
+        if (session !== this.getSessionContext()) return null;
+        // The server may have committed the rotation before the response was
+        // lost. Never resend that refresh token from any tab: reuse detection revokes sessions.
+        markRefreshUncertainFor(refreshToken);
+        reportServiceUnavailable();
         return null;
       }
-
-      const data = await response.json();
-      if (session !== this.getSessionContext()) return null;
-      // Rotation authenticated by this same refresh session preserves UI ownership.
-      this.storeToken(data.token);
-      this.setRefreshToken(data.refreshToken);
-      window.dispatchEvent(new Event(ACCESS_TOKEN_REFRESHED_EVENT));
-      return data.token;
-    } catch {
-      if (session !== this.getSessionContext()) return null;
-      // The server may have committed the rotation before the response was
-      // lost. Never resend that refresh token: reuse detection revokes sessions.
-      sessionStorage.setItem('slide-refresh-uncertain', 'true');
-      reportServiceUnavailable();
-      return null;
-    }
+    });
   }
 
   /**
-   * Explicitly refresh the access token through the shared single-flight lock.
+   * Explicitly refresh the access token through the shared single-flight + cross-tab lock.
    * Returns immediately if another caller/tab already rotated the token, and
    * never replays a refresh whose previous outcome was uncertain.
    */
@@ -218,10 +274,11 @@ class ApiClient {
     if (expectedCurrentToken !== undefined && currentToken && currentToken !== expectedCurrentToken) {
       return currentToken;
     }
-    if (!this.getRefreshToken()) return null;
-    if (sessionStorage.getItem('slide-refresh-uncertain')) return null;
+    const refreshToken = this.getRefreshToken();
+    if (!refreshToken) return null;
+    if (isRefreshUncertainFor(refreshToken)) return null;
     if (!this.refreshPromise) {
-      this.refreshPromise = this.attemptTokenRefresh().finally(() => {
+      this.refreshPromise = this.attemptTokenRefresh(expectedCurrentToken ?? currentToken).finally(() => {
         this.refreshPromise = null;
       });
     }
@@ -242,20 +299,21 @@ class ApiClient {
       return fetch(url, { ...options, headers, method });
     };
 
-    const hadAccessToken = Boolean(this.getToken());
+    const requestToken = this.getToken();
+    const hadAccessToken = Boolean(requestToken);
     const hadRefreshToken = Boolean(this.getRefreshToken());
     let response: Response;
-    try { response = await executeFetch(this.getToken()); }
+    try { response = await executeFetch(requestToken); }
     catch (error) { if (!options.signal?.aborted) reportServiceUnavailable(); throw error; }
     // A cancelled resource read no longer owns session recovery or expiry.
     if (options.signal?.aborted) return response;
     if (response.status >= 500) reportServiceUnavailable();
 
     if (response.status === 401 && refreshAccess) {
-      if (sessionStorage.getItem('slide-refresh-uncertain')) return this.uncertainRefreshResponse();
+      if (isRefreshUncertainFor(this.getRefreshToken())) return this.uncertainRefreshResponse();
       // Try token refresh first
       if (!this.refreshPromise) {
-        this.refreshPromise = this.attemptTokenRefresh().finally(() => {
+        this.refreshPromise = this.attemptTokenRefresh(requestToken).finally(() => {
           this.refreshPromise = null;
         });
       }
@@ -265,7 +323,7 @@ class ApiClient {
         if (response.status === 401) notifySessionExpired();
       } else if (!hadRefreshToken && hadAccessToken) {
         notifySessionExpired();
-      } else if (sessionStorage.getItem('slide-refresh-uncertain')) {
+      } else if (isRefreshUncertainFor(this.getRefreshToken())) {
         return this.uncertainRefreshResponse();
       }
     }

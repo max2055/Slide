@@ -837,7 +837,11 @@ function shouldQueryResourceType(actor: ActorContext, type: 'server' | 'network_
 
 type BindingState = 'bound' | 'unbound' | 'stopped' | 'unknown';
 
-function parseBindingPayloadState(rawPayload: unknown): BindingState {
+function isExplicitlyDisabled(value: unknown): boolean {
+  return value === false || value === 'disable';
+}
+
+export function parseBindingPayloadState(rawPayload: unknown): BindingState {
   if (!rawPayload) return 'unbound';
   let payload: Record<string, any> | null = null;
   if (typeof rawPayload === 'string') {
@@ -847,22 +851,42 @@ function parseBindingPayloadState(rawPayload: unknown): BindingState {
   }
   if (!payload) return 'unbound';
   if (payload.envelope === 'template-stopped') return 'stopped';
+
+  // Effective runtime snapshot takes precedence over pending plans:
+  // a pending plan is desired state, never already-effective runtime state.
+  const effectiveEnabled =
+    payload.effective?.plan?.settings?.enabled
+    ?? payload.effective?.resolved?.settings?.enabled
+    ?? payload.effective?.resolved?.plan?.settings?.enabled
+    ?? payload.effective?.resolved?.plan?.policy?.enabled;
+  if (effectiveEnabled === false) return 'stopped';
+  if (effectiveEnabled === true) return 'bound';
+
+  const hasEffective = Boolean(
+    payload.effective?.plan
+    || payload.effective?.resolved?.plan?.binding
+    || payload.effective?.resolved?.plan?.releases,
+  );
+  if (hasEffective) return 'bound';
+
+  // No effective snapshot yet: evaluate desired/pending and legacy fields.
+  const pendingEnabled =
+    payload.template_resolution?.pending?.plan?.settings?.enabled
+    ?? payload.pending?.plan?.settings?.enabled;
   if (
-    payload.policy?.enabled === false
-    || payload.binding?.overrides?.enabled === false
-    || payload.pending?.plan?.settings?.enabled === false
-    || payload.resolved?.settings?.enabled === false
-    || payload.effective?.resolved?.settings?.enabled === false
-    || payload.effective?.resolved?.plan?.settings?.enabled === false
-    || payload.effective?.resolved?.plan?.policy?.enabled === false
+    isExplicitlyDisabled(payload.policy?.enabled)
+    || isExplicitlyDisabled(payload.binding?.overrides?.enabled)
+    || isExplicitlyDisabled(pendingEnabled)
+    || isExplicitlyDisabled(payload.resolved?.settings?.enabled)
   ) {
     return 'stopped';
   }
+
   const pins = payload.binding?.template_pins;
   const hasTemplatePins = Array.isArray(pins) && pins.length > 0;
   const hasPackage = Boolean(payload.binding?.package?.id);
-  const hasEffective = Boolean(payload.effective?.resolved?.plan?.binding || payload.effective?.resolved?.plan?.releases);
-  return hasTemplatePins || hasPackage || hasEffective ? 'bound' : 'unbound';
+  const hasPendingPlan = Boolean(payload.template_resolution?.pending?.plan || payload.pending?.plan);
+  return hasTemplatePins || hasPackage || hasPendingPlan ? 'bound' : 'unbound';
 }
 
 async function readBindingStates(refs: ResourceRef[]): Promise<Map<string, BindingState> | null> {

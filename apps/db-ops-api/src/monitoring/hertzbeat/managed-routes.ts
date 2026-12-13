@@ -59,15 +59,20 @@ export function registerManagedDatabases(app: FastifyInstance, verify: preHandle
   };
 
   async function acquire(db: PoolConnection, id: number): Promise<string> {
-    const lock = 'slide-hb-pg:' + id;
-    const [[result]] = await db.execute<RowDataPacket[]>('SELECT GET_LOCK(?, 0) AS acquired', [lock]);
+    const lock = 'slide-hb-db:' + id;
+    const [[result]] = await db.execute<RowDataPacket[]>(
+      "SELECT GET_LOCK(LEFT(CONCAT(COALESCE(DATABASE(), ''), ':', ?), 64), 0) AS acquired",
+      [lock],
+    );
     if (Number(result.acquired) !== 1) throw new MonitorActionError(409, 'MANAGED_MONITOR_BUSY');
     return lock;
   }
 
   async function release(db: PoolConnection, lock?: string) {
     try {
-      if (lock) await db.execute('DO RELEASE_LOCK(?)', [lock]);
+      if (lock) {
+        await db.execute("DO RELEASE_LOCK(LEFT(CONCAT(COALESCE(DATABASE(), ''), ':', ?), 64))", [lock]);
+      }
       db.release();
     } catch {
       db.destroy();

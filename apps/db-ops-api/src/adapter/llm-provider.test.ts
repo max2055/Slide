@@ -78,4 +78,73 @@ describe.each(['chat', 'chatStream'] as const)('AnthropicProvider.%s tool result
     if (method === 'chatStream') expect(onContentDelta).toHaveBeenCalledWith('Complete.');
     expect(messages).toEqual(before);
   });
+
+  it('groups parallel same-turn tool results into a single Anthropic user message and rejects duplicate IDs', async () => {
+    const { provider, create, stream } = fixture();
+    const messages: Message[] = [
+      { role: 'user', content: 'Check A and B.' },
+      { role: 'assistant', content: null, tool_calls: [
+        { id: 'call_a', type: 'function', function: { name: 'check_a', arguments: '{}' } },
+        { id: 'call_b', type: 'function', function: { name: 'check_b', arguments: '{}' } },
+      ] },
+      { role: 'tool', tool_call_id: 'call_a', content: 'res-a' },
+      { role: 'tool', tool_call_id: 'call_b', content: 'res-b' },
+    ];
+    const dispatch = method === 'chat' ? create : stream;
+    const onContentDelta = vi.fn();
+    await (method === 'chat'
+      ? provider.chat(messages, [])
+      : provider.chatStream(messages, [], { onContentDelta }));
+
+    expect(dispatch).toHaveBeenCalledOnce();
+    const firstPayload = (dispatch.mock.calls[0] as unknown[] | undefined)?.[0] as { messages: unknown[] };
+    expect(firstPayload.messages).toEqual([
+      { role: 'user', content: 'Check A and B.' },
+      { role: 'assistant', content: [
+        { type: 'tool_use', id: 'call_a', name: 'check_a', input: {} },
+        { type: 'tool_use', id: 'call_b', name: 'check_b', input: {} },
+      ] },
+      { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: 'call_a', content: 'res-a' },
+        { type: 'tool_result', tool_use_id: 'call_b', content: 'res-b' },
+      ] },
+    ]);
+
+    // Duplicate tool_call_id in same batch must reject before any SDK request
+    const dupMessages: Message[] = [
+      ...messages.slice(0, 3),
+      { role: 'tool', tool_call_id: 'call_a', content: 'dup-a' },
+    ];
+    const callCountBefore = dispatch.mock.calls.length;
+    const dupPromise = method === 'chat'
+      ? provider.chat(dupMessages, [])
+      : provider.chatStream(dupMessages, [], { onContentDelta });
+    await expect(dupPromise).rejects.toThrow('ANTHROPIC_TOOL_RESULT_ID_DUPLICATE');
+    expect(dispatch.mock.calls.length).toBe(callCountBefore);
+  });
+
+  it('never inflates max_tokens past caller/model ceiling when thinking is enabled, and rejects impossible ceilings before dispatch', async () => {
+    const { provider, create, stream } = fixture();
+    const dispatch = method === 'chat' ? create : stream;
+    const onContentDelta = vi.fn();
+    const messages = conversation();
+
+    await (method === 'chat'
+      ? provider.chat(messages, [], { maxTokens: 4096, reasoningEffort: 'high' })
+      : provider.chatStream(messages, [], { onContentDelta }, { maxTokens: 4096, reasoningEffort: 'high' }));
+
+    expect(dispatch).toHaveBeenCalledOnce();
+    const sent = (dispatch.mock.calls[0] as unknown[] | undefined)?.[0] as { max_tokens: number; thinking: { budget_tokens: number } };
+    expect(sent.max_tokens).toBe(4096);
+    expect(sent.thinking.budget_tokens).toBeLessThan(4096);
+    expect(sent.thinking.budget_tokens).toBeGreaterThanOrEqual(1024);
+
+    // Impossible ceiling (maxTokens <= 1024) must reject with zero SDK calls
+    const beforeCalls = dispatch.mock.calls.length;
+    const impossible = method === 'chat'
+      ? provider.chat(messages, [], { maxTokens: 1024, reasoningEffort: 'high' })
+      : provider.chatStream(messages, [], { onContentDelta }, { maxTokens: 1024, reasoningEffort: 'high' });
+    await expect(impossible).rejects.toThrow('ANTHROPIC_THINKING_BUDGET_EXCEEDS_MAX_TOKENS');
+    expect(dispatch.mock.calls.length).toBe(beforeCalls);
+  });
 });

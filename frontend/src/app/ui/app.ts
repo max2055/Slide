@@ -599,6 +599,10 @@ export class SlideApp extends LitElement {
     localStorage.removeItem('permissions');
     localStorage.removeItem('user');
     localStorage.removeItem('slide.control.session_token.v1');
+    localStorage.removeItem('event_rca_result');
+    localStorage.removeItem('sql-console-tabs');
+    localStorage.removeItem('slide-refresh-uncertain');
+    sessionStorage.removeItem('slide-refresh-uncertain');
   }
 
   handleChatScroll(event: Event) {

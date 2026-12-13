@@ -338,7 +338,16 @@ export class CronManager {
       await finishRun('failed', error.message);
       throw error;
     } finally {
-      const release = async () => { try { await lock.query('SELECT RELEASE_LOCK(?)', [lockName]); } finally { lock.release(); } };
+      const release = async () => {
+        try {
+          await lock.query('SELECT RELEASE_LOCK(?)', [lockName]);
+          lock.release();
+        } catch (err) {
+          if (typeof lock.destroy === 'function') lock.destroy();
+          else lock.release();
+          throw err;
+        }
+      };
       try {
         // Busy requests never inherit another execution's settlement or connection ownership.
         const pending = ownsExecution ? this.pendingSettlements.get(run.jobId) : undefined;

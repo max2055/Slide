@@ -93,6 +93,7 @@ export class ToolExecutor {
       const result = spec.onToolExecution && timeout !== Infinity ? await Promise.race([execution, boundary]) : await execution;
       if (controller.signal.aborted) throw cancellationError(controller.signal);
       if (spec.signal?.aborted) throw new Error('Tool execution cancelled after settlement');
+      recordToolCallEvidence(toolCall.name, toolCall.arguments, result, externalLookupCounts);
       const failed = !spec.tools.get(toolCall.name) || typeof result === 'string' && result.startsWith('Error') || !!result && typeof result === 'object' && ((result as Record<string, unknown>).success === false || (result as Record<string, unknown>).status === 'error');
       const detail = result === undefined || result === null
         ? "(empty)"
@@ -207,12 +208,71 @@ function partitionToolBatches(
 
 const DEFAULT_LOOP_GUARD_THRESHOLD = 5;
 const MAX_LOOP_GUARD_THRESHOLD = 1000;
-const loopGuardStates = new WeakMap<object, { key: string; count: number }>();
+const MAX_LOOP_HISTORY = 64;
+const MAX_CYCLE_PERIOD = 4;
+
+interface LoopHistoryEntry {
+  key: string;
+  resultSig?: string;
+}
+
+interface LoopGuardState {
+  lastKey: string;
+  consecutiveCount: number;
+  history: LoopHistoryEntry[];
+}
+
+const loopGuardStates = new WeakMap<object, LoopGuardState>();
 
 interface LoopGuardHit {
   message: string;
   count: number;
   threshold: number;
+}
+
+function getOrCreateLoopState(counts: Record<string, number>): LoopGuardState {
+  let state = loopGuardStates.get(counts);
+  if (!state) {
+    state = { lastKey: '', consecutiveCount: 0, history: [] };
+    loopGuardStates.set(counts, state);
+  }
+  return state;
+}
+
+/**
+ * Detects alternating short cycles (period 2..4, e.g., A B A B A B ...) where the
+ * cycle has already completed `threshold` times AND none of the repeated calls
+ * produced new evidence (identical result signatures across cycle iterations).
+ */
+function detectNonProductiveCycle(history: readonly LoopHistoryEntry[], nextKey: string, threshold: number): number | null {
+  for (let period = 2; period <= MAX_CYCLE_PERIOD; period++) {
+    const needed = period * threshold;
+    if (history.length < needed) continue;
+    const baseStart = history.length - needed;
+    // The next call must match the start of the repeating cycle.
+    if (history[baseStart].key !== nextKey) continue;
+    let cycleMatches = true;
+    for (let rep = 1; rep < threshold && cycleMatches; rep++) {
+      for (let offset = 0; offset < period; offset++) {
+        const first = history[baseStart + offset];
+        const current = history[baseStart + rep * period + offset];
+        if (first.key !== current.key) {
+          cycleMatches = false;
+          break;
+        }
+        // If a repeated call returned genuinely different evidence (e.g. time-spaced retest),
+        // it is productive and should not be blocked as a loop.
+        if (first.resultSig !== undefined && current.resultSig !== undefined && first.resultSig !== current.resultSig) {
+          cycleMatches = false;
+          break;
+        }
+      }
+    }
+    if (cycleMatches) {
+      return threshold + 1;
+    }
+  }
+  return null;
 }
 
 function repeatedExternalLookupError(
@@ -223,17 +283,51 @@ function repeatedExternalLookupError(
 ): LoopGuardHit | null {
   const threshold = resolveLoopGuardThreshold(configuredThreshold);
   const key = `${toolName}:${stableJson(arguments_, false)}`;
-  const previous = loopGuardStates.get(counts);
-  const count = previous?.key === key ? previous.count + 1 : 1;
-  loopGuardStates.set(counts, { key, count });
-  if (count > threshold) {
+  const state = getOrCreateLoopState(counts);
+  const consecutiveCount = state.lastKey === key ? state.consecutiveCount + 1 : 1;
+  state.lastKey = key;
+  state.consecutiveCount = consecutiveCount;
+
+  if (consecutiveCount > threshold) {
     return {
-      message: `Error: Tool '${toolName}' has been called ${count} times with the same parameters — possible loop detected. Do not retry the same parameters.`,
-      count,
+      message: `Error: Tool '${toolName}' has been called ${consecutiveCount} times with the same parameters — possible loop detected. Do not retry the same parameters.`,
+      count: consecutiveCount,
       threshold,
     };
   }
+
+  const cycleCount = detectNonProductiveCycle(state.history, key, threshold);
+  if (cycleCount !== null) {
+    return {
+      message: `Error: Tool '${toolName}' has been called ${cycleCount} times in a repeating cycle without new evidence — possible loop detected. Do not retry the same parameters.`,
+      count: cycleCount,
+      threshold,
+    };
+  }
+
+  state.history.push({ key });
+  if (state.history.length > MAX_LOOP_HISTORY) {
+    state.history.splice(0, state.history.length - MAX_LOOP_HISTORY);
+  }
   return null;
+}
+
+function recordToolCallEvidence(
+  toolName: string,
+  arguments_: Record<string, unknown>,
+  result: unknown,
+  counts: Record<string, number>,
+): void {
+  const state = loopGuardStates.get(counts);
+  if (!state || state.history.length === 0) return;
+  const key = `${toolName}:${stableJson(arguments_, false)}`;
+  const sig = typeof result === 'string' ? result : stableJson(result, false);
+  for (let i = state.history.length - 1; i >= 0; i--) {
+    if (state.history[i].key === key && state.history[i].resultSig === undefined) {
+      state.history[i].resultSig = sig;
+      break;
+    }
+  }
 }
 
 function resolveLoopGuardThreshold(configuredThreshold?: number): number {

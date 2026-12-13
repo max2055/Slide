@@ -54,6 +54,44 @@ const HIGH_RISK_PATTERNS = [
   /\bRENAME\b/i,
 ];
 
+export type ApprovalRiskLevel = 'low' | 'medium' | 'high' | 'critical';
+
+const RISK_RANK: Record<ApprovalRiskLevel, number> = {
+  low: 0,
+  medium: 1,
+  high: 2,
+  critical: 3,
+};
+
+/**
+ * Deterministic risk rules establish a non-downgradeable floor.
+ * Model recommendations may escalate risk (e.g. low -> medium/high/critical),
+ * never lower a deterministic risk classification.
+ */
+export function resolveApprovalRiskLevel(
+  baseRisk: ApprovalRiskLevel,
+  modelRisk: unknown,
+): ApprovalRiskLevel {
+  const normalized = typeof modelRisk === 'string' ? modelRisk.trim().toLowerCase() : '';
+  if (normalized === 'low' || normalized === 'medium' || normalized === 'high' || normalized === 'critical') {
+    return RISK_RANK[normalized] > RISK_RANK[baseRisk] ? normalized : baseRisk;
+  }
+  return baseRisk;
+}
+
+export function deterministicSqlRiskLevel(sql: string): ApprovalRiskLevel {
+  const classification = classifySql(sql);
+  if (isHighRisk(sql) || classification.commandType === 'ddl'
+    || classification.commandType === 'unknown' || classification.reasonCode === 'MULTI_STATEMENT') {
+    return 'high';
+  }
+  if (classification.commandType === 'write' || classification.commandType === 'procedure'
+    || classification.commandType === 'session' || classification.commandType === 'transaction') {
+    return 'medium';
+  }
+  return 'low';
+}
+
 function isHighRisk(sql: string): boolean {
   return HIGH_RISK_PATTERNS.some(p => p.test(sql));
 }
@@ -134,12 +172,8 @@ class ApprovalService {
       console.warn('LLM 不可用，降级为模式匹配风险判断:', err);
     }
 
-    const modelRiskLevel = typeof aiRecommendation?.risk_level === 'string'
-      ? aiRecommendation.risk_level.trim().toLowerCase()
-      : '';
-    const riskLevel = ['low', 'medium', 'high', 'critical'].includes(modelRiskLevel)
-      ? modelRiskLevel
-      : (isDangerous ? 'high' : 'low');
+    const baseRiskLevel = deterministicSqlRiskLevel(sql_text);
+    const riskLevel = resolveApprovalRiskLevel(baseRiskLevel, aiRecommendation?.risk_level);
 
     // 写入数据库
     const pool = this.getPool();

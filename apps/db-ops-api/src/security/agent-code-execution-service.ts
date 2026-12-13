@@ -17,6 +17,7 @@ export interface AgentCodeExecutionInput {
   code: string;
   files?: Array<{ path: string; content: string }>;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 interface ConfigReader {
@@ -115,14 +116,21 @@ export class AgentCodeExecutionService {
       supportingFiles.push({ path: file.path, contentBase64: Buffer.from(file.content, 'utf8').toString('base64') });
     }
     if (sourceBytes === 0 || totalBytes > MAX_INPUT_BYTES) return failure('SANDBOX_INPUT_INVALID');
+    if (input.signal?.aborted) return failure('SANDBOX_CANCELLED');
     if (!this.sandbox.configured()) return failure('SANDBOX_UNAVAILABLE');
 
+    const combineSignal = (ms: number) =>
+      input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
+
     try {
-      const status = await this.sandbox.status(AbortSignal.timeout(4000));
+      const status = await this.sandbox.status(combineSignal(4000));
+      if (input.signal?.aborted) return failure('SANDBOX_CANCELLED');
       if (!readyForRuntime(status, runtime, needsNetwork)) return failure('SANDBOX_UNAVAILABLE');
     } catch {
-      return failure('SANDBOX_UNAVAILABLE');
+      return failure(input.signal?.aborted ? 'SANDBOX_CANCELLED' : 'SANDBOX_UNAVAILABLE');
     }
+
+    if (input.signal?.aborted) return failure('SANDBOX_CANCELLED');
 
     try {
       const request: SandboxExecutionRequest = {
@@ -135,10 +143,11 @@ export class AgentCodeExecutionService {
         ],
         timeoutMs,
       };
-      const result = await this.sandbox.execute(request, AbortSignal.timeout(timeoutMs + 5000));
+      const result = await this.sandbox.execute(request, combineSignal(timeoutMs + 5000));
       if (!validResult(result)) return failure('SANDBOX_EXECUTION_FAILED');
       return { success: true, data: result };
     } catch (error) {
+      if (input.signal?.aborted) return failure('SANDBOX_CANCELLED');
       if (error instanceof DOMException && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
         return failure('SANDBOX_TIMEOUT');
       }

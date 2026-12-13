@@ -354,4 +354,32 @@ describe('lease, fencing and dead letter', () => {
     expect(log).toHaveBeenCalledWith('[WorkerRuntime] WORKFLOW_LEASE_LOST:lost-lease');
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('computes retry backoff from failure timestamp rather than runOnce entry time', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T10:00:00.000Z'));
+    const job: ClaimedJob = {
+      id: 'long-fail-job', type: 'investigation.execute', payload: {},
+      attempts: 1, maxAttempts: 3, fencingToken: 1,
+    };
+    let capturedRetryAt: Date | null = null;
+    const store: WorkflowStore = {
+      claim: vi.fn(async () => job),
+      heartbeat: vi.fn(async () => true),
+      complete: vi.fn(async () => true),
+      fail: vi.fn(async (_job, _worker, _err, retryAt) => { capturedRetryAt = retryAt; return true; }),
+    };
+    const worker = new WorkerRuntime(store, 'worker-backoff', 30);
+
+    const run = worker.runOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10_000));
+      throw new Error('HANDLER_FAILED_AFTER_10S');
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(run).resolves.toBe('retry');
+
+    expect(capturedRetryAt).not.toBeNull();
+    // Failed at 10:00:10.000Z; attempt 1 backoff is 1,000ms -> must be >= 10:00:11.000Z (not 10:00:01.000Z!)
+    expect(capturedRetryAt!.getTime()).toBe(Date.parse('2026-12-13T10:00:11.000Z'));
+  });
 });
