@@ -1,4 +1,3 @@
-import {reviewedSqlCatalog} from '../metrics/database/reviewed-sql-catalog.js';
 import {readFileSync} from 'node:fs';
 import {describe,expect,it,vi} from 'vitest';
 import {responseHash} from '@slide/agent-core';
@@ -9,7 +8,19 @@ const monitoring = vi.hoisted(() => ({
 }));
 vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => monitoring);
 import {createQueryMetricsTool} from '../tools/ops/query_metrics.js';
-import {admin} from '../metrics/policy/test-support.js';
+import type { ActorContext } from '../auth/actor-context.js';
+const admin: ActorContext = { userId: 1, username: 'admin', roles: ['admin'], permissions: ['*'], sessionVersion: 1, instanceScopes: {}, requestId: 'test-admin' };
+const ZERO_FIXTURE_DEFINITION = {
+  id: 'mysql.slow_queries.total',
+  semantic_version: '1.0.0',
+  meaning: 'Slow queries count',
+  category: 'performance',
+  scope: 'instance',
+  unit: 'count',
+  kind: 'gauge',
+  temporality: 'instant',
+  dimensions: [],
+};
 import {investigationContextMessages} from './executor.js';
 import {investigationToolContract,investigationToolPolicy} from './tool-contract.js';
 
@@ -46,7 +57,7 @@ describe('OPS-READ-01: a legal single metric is visible to Ops',()=>{
   const metric=structuredClone(retained.data.metrics[0]),bucket=metric.series[0].buckets[0];
   if(state==='zero'){
    // Constructed offline boundary; never attribute this zero to r4 uptime.
-   metric.definition=structuredClone((reviewedSqlCatalog[1] as any).definition);
+   metric.definition=structuredClone(ZERO_FIXTURE_DEFINITION);
    metric.capability={status:'supported',basis:[{kind:'resource',evidence:'offline fixture'}]};metric.attempt=null;
    bucket.metric={id:metric.definition.id,semantic_version:metric.definition.semantic_version};
    bucket.unit='count';bucket.value={encoding:'uint64',value:'0'};bucket.sources=[];

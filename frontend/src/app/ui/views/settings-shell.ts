@@ -16,7 +16,6 @@ import "../components/app-empty-state.js";
 import { apiClient, isSessionExpiryInProgress } from "../../../api/index.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import "./source-settings.js";
-import "./metric-settings.js";
 import "./investigation-profiles.ts";
 import "./investigation-governance.ts";
 import "./llm-config.ts";
@@ -36,7 +35,6 @@ import "./branding-settings.ts";
 import "./users-management.ts";
 import "./rbac-page.ts";
 import "./platform-observations.ts";
-import "./alerts.ts";
 
 @customElement("settings-shell")
 export class SettingsShell extends LitElement {
@@ -320,8 +318,7 @@ export class SettingsShell extends LitElement {
   private get visibleGroups() {
     return SETTINGS_GROUPS.map((group) => ({
       ...group,
-      items: group.items.filter((item) => item.id !== 'metrics'
-        && canAccessSettingsItem(item, this.permissions)),
+      items: group.items.filter((item) => canAccessSettingsItem(item, this.permissions)),
     })).filter((group) => group.items.length > 0);
   }
 
@@ -350,7 +347,7 @@ export class SettingsShell extends LitElement {
       ? requestedView
       : (views[0]?.id ?? "");
 
-    if (route.legacy || (route.item.id === "metrics" && requestedView) || (views.length > 0 && requestedView !== this.activeView)) {
+    if (route.legacy || (views.length > 0 && requestedView !== this.activeView)) {
       this.navigateTo(route.item, true, this.activeView);
     }
   }
@@ -471,7 +468,6 @@ export class SettingsShell extends LitElement {
       case "branding": return html`<branding-settings></branding-settings>`;
       case "appearance": return html`<appearance-settings></appearance-settings>`;
       case "notifications": return html`<feishu-notification-settings></feishu-notification-settings>`;
-      case "metrics": return html`<metric-settings></metric-settings>`;
       case "analysis": return this.activeView === "scoring"
         ? html`<scoring-settings-page></scoring-settings-page>`
         : html`<ai-settings-page></ai-settings-page>`;

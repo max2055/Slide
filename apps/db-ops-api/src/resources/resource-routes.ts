@@ -1,6 +1,6 @@
 import { ActorAuthenticationError } from '../auth/actor-context.js';
 import { hasPermission } from '../auth/require-permission.js';
-import { PolicyError } from '../metrics/policy/model.js';
+import { PolicyError } from './policy-primitives.js';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import type { ResourceOverviewMonitoringReader } from '../monitoring/hertzbeat/monitoring-summary.js';
 import type { ActorContext } from '../auth/actor-context.js';

@@ -3,7 +3,7 @@ import { databaseService } from '../database-service.js';
 import { sqlExecutor } from '../sql-executor.js';
 import { analysisAuthorizationVersion, authorizeAnalysisRequest } from './analysis-identity.js';
 import type { ActorContext } from '../auth/actor-context.js';
-import type { SlowQueryRecord } from '../metrics-database-service.js';
+import type { SlowQueryRecord } from '../topsql-analysis-service.js';
 import { redactEvidence } from './analysis-evidence.js';
 
 /** No Agent receives database tools. Collection runs after current authorization. */

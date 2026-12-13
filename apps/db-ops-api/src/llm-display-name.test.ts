@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { dbConnection } from './db-connection.js';
 import { llmDatabaseService } from './llm-database-service.js';
-import { alertDatabaseService } from './alert-database-service.js';
 
 afterEach(() => vi.restoreAllMocks());
 describe('#300 provider display name contract', () => {
@@ -20,16 +19,5 @@ describe('#300 provider display name contract', () => {
     find.mockResolvedValue({ id: 17, name: 'fixture', context_window: 4096, max_tokens: 2048 } as any);
     expect(await llmDatabaseService.configureProvider({ name: 'fixture', displayName })).toMatchObject({ success: true });
     expect(execute.mock.calls[1][1][0]).toBe(displayName);
-  });
-});
-describe('#300 alert constraint boundary', () => {
-  it.each([{ threshold_type: null }, { threshold_type: 'invalid' }, { threshold_type: '' },
-    { threshold_type: 'STATIC' }, { silence_minutes: null }, { silence_minutes: -1 },
-    { silence_minutes: 0.5 }, { silence_minutes: '5' }, { silence_minutes: 2147483648 }])('rejects %j on create and update before SQL', async patch => {
-    const execute = vi.fn();
-    vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute } as never);
-    expect(await alertDatabaseService.createAlertRule({ name: 'fixture', ...patch } as any)).toMatchObject({ success: false });
-    expect(await alertDatabaseService.updateAlertRule(1, patch as any)).toMatchObject({ success: false });
-    expect(execute).not.toHaveBeenCalled();
   });
 });

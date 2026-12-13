@@ -65,8 +65,6 @@ it('unknown series/input and infrastructure errors stay distinct and do not leak
 });
 
 import { actorContextService } from '../auth/actor-context.js';
-import { alertEventService } from '../alert-event-service.js';
-import * as eventAccess from '../alert-event-access.js';
 import { dbConnection } from '../db-connection.js';
 import { checkEntryEvents } from './entry-routes.js';
 it('CHIEF alert:view revoked during final event IO must deny preview', async () => {
@@ -75,14 +73,18 @@ it('CHIEF alert:view revoked during final event IO must deny preview', async () 
   const actor = { userId: 1, principalKind: 'user', permissions: ['chat:view','instance:view','alert:view'], instanceScopes: {7:'read-only'}, roles: [] };
   vi.spyOn(actorContextService, 'revalidateActor').mockImplementation(async () => ({...actor, permissions:revoked ? ['chat:view','instance:view'] : actor.permissions}) as any);
   vi.spyOn(actorContextService, 'revalidateActorOn').mockImplementation(async () => ({ ...actor, permissions: revoked ? ['chat:view','instance:view'] : actor.permissions }) as any);
-  vi.spyOn(alertEventService, 'getEventById').mockResolvedValue({id:8,instance_id:7} as any);
-  vi.spyOn(eventAccess, 'eventResourceAccess').mockResolvedValue(true);
-  vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute: async () => { if (++reads === 2) revoked=true; return [[{payload:{resource:{type:'instance',id:7}}}]]; } } as any);
+  vi.spyOn(dbConnection, 'getPool').mockReturnValue({
+    execute: async (sql: string) => {
+      if (sql.includes('FROM alert_events')) return [[{ id: 8, instance_id: 7 }]];
+      if (++reads === 2) revoked = true;
+      return [[{ payload: { resource: { type: 'instance', id: 7 } } }]];
+    },
+  } as any);
   // This scope checks Investigation/resource authority, not alert:view (authorization.ts).
   vi.spyOn(InvestigationAuthorization.prototype, 'authorize').mockResolvedValue({} as never);
   const bridge = { storeFor: () => ({transaction:(f:any)=>f({})}) };
   await registerInvestigationEntryRoutes(app, async r => {(r as any).user=actor;}, bridge as any,
-    {observations:async()=>({total:0,observations:[]})} as any, checkEntryEvents);
+    {observations:async()=>({total:0,observations:[]}), query:async()=>({metrics:[]})} as any, checkEntryEvents);
   try {
     const r=await app.inject({method:'POST',url:'/api/investigations/entry-facts',payload:context});
     expect(revoked).toBe(true);
@@ -90,11 +92,7 @@ it('CHIEF alert:view revoked during final event IO must deny preview', async () 
   } finally {await app.close();}
 });
 
-import { MetricConsumerService } from '../metrics/consumers/service.js';
-import { createConfigurationRegistry } from '../metrics/config/registry.js';
-import { MAX_BUCKETS } from '../metrics/query.js';
-
-it('31-day resource entry without metric passes a bounded bucket_ms and succeeds through MetricConsumerService', async () => {
+it('31-day resource entry without metric passes a bounded bucket_ms to injected reader', async () => {
   const app = Fastify();
   const actor = { userId: 1, principalKind: 'user', permissions: ['*'], instanceScopes: {}, roles: [] } as any;
   vi.spyOn(InvestigationAuthorization.prototype, 'authorize').mockResolvedValue({} as never);
@@ -102,25 +100,9 @@ it('31-day resource entry without metric passes a bounded bucket_ms and succeeds
   const bridge = { createOnConnection: vi.fn(), storeFor: () => store };
   const now = '2026-11-29T10:00:00.000Z';
   const from = new Date(Date.parse(now) - 31 * 86_400_000).toISOString();
-  const queryStore = {
-    queryWindow: vi.fn().mockResolvedValue([]),
-    readWindow: vi.fn().mockResolvedValue([]),
-    readHistoryWindow: vi.fn().mockResolvedValue([]),
-    inventory: vi.fn().mockResolvedValue(null),
-    dimensions: vi.fn().mockResolvedValue([]),
-    historyDimensions: vi.fn().mockResolvedValue([]),
-    historyMetrics: vi.fn().mockResolvedValue([]),
-    attempts: vi.fn().mockResolvedValue([]),
-  };
-  const consumer = new MetricConsumerService(
-    { assertAccess: vi.fn().mockResolvedValue(undefined), effective: vi.fn().mockResolvedValue(null) } as any,
-    createConfigurationRegistry(),
-    queryStore as any,
-    () => now,
-    { read: vi.fn().mockResolvedValue(null) },
-  );
-  const querySpy = vi.spyOn(consumer, 'query');
-  await registerInvestigationEntryRoutes(app, async r => { (r as any).user = actor; }, bridge as never, consumer, vi.fn().mockResolvedValue(undefined));
+  const querySpy = vi.fn().mockResolvedValue({ resource: { type: 'server', id: 1 }, metrics: [] });
+  await registerInvestigationEntryRoutes(app, async r => { (r as any).user = actor; }, bridge as never,
+    { observations: vi.fn(), query: querySpy }, vi.fn().mockResolvedValue(undefined));
   try {
     const payload = {
       schemaVersion: 1,
@@ -136,7 +118,6 @@ it('31-day resource entry without metric passes a bounded bucket_ms and succeeds
     expect(callArg.bucket_ms).toBeTypeOf('number');
     expect(callArg.bucket_ms!).toBeGreaterThanOrEqual(60_000);
     expect(callArg.bucket_ms!).toBeLessThanOrEqual(86_400_000);
-    expect(Math.ceil((31 * 86_400_000) / callArg.bucket_ms!)).toBeLessThanOrEqual(MAX_BUCKETS);
     expect(r.json()).toMatchObject({ modelInvoked: false, facts: [{ resource: { type: 'server', id: 1 } }] });
   } finally { await app.close(); }
 });

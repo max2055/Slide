@@ -8,9 +8,7 @@ import {
 import { HuaweiAdapter, type HuaweiInterfaceSnapshot, type HuaweiMetricObservation } from './huawei-adapter.js';
 import { SnmpClient } from './snmp-client.js';
 import type { SnmpConfig, SnmpV3Config } from './snmp-types.js';
-import { type CollectionScheduleStore } from '../collection-scheduler.js';
 import type { Pool } from 'mysql2/promise';
-import { legacyMetricSourceActive } from '../metrics/rollout/legacy-write-fence.js';
 
 export interface NetworkDeviceCollectionTarget {
   id: number;
@@ -39,7 +37,6 @@ export interface NetworkDeviceCollectorOptions {
   heartbeatMs?: number;
   maxFailuresBeforeUnreachable?: number;
   commandTimeoutMs?: number;
-  scheduleStore?: CollectionScheduleStore;
   authorizeTarget?: typeof authorizeNetworkDeviceTarget;
   targetPolicy?: {
     allowedCidrs?: string;
@@ -156,10 +153,6 @@ export class MysqlNetworkDeviceCollectionStore implements NetworkDeviceCollectio
 
   async updateStatus(id: number, status: 'online' | 'error' | 'unreachable'): Promise<void> {
     await networkDeviceDatabaseService.updateStatus(id, status);
-  }
-
-  legacySourceActive(id: number): Promise<boolean> {
-    return legacyMetricSourceActive(this.pool(), { type: 'network_device', id });
   }
 
   async upsertInterface(id: number, snapshot: HuaweiInterfaceSnapshot, observedAt: Date): Promise<void> {

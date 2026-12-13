@@ -1,7 +1,5 @@
 import { managedPostgresEnabled, isManagedMysqlEndpoint } from './monitoring/hertzbeat/managed-bindings.js';
-import { internalMetricConsumerService } from './metrics/consumers/runtime.js';
 import { instanceAccessLifecycle, cleanupDeadline } from './resources/instance-access-lifecycle.js';
-import { migrateOperationalChecks } from './metrics/consumers/operational.js';
 /**
  * 数据库服务模块 - 真实的数据库连接和数据采集
  */
@@ -631,12 +629,12 @@ class DatabaseService {
    * 获取实时指标
    */
   async getRealtimeMetrics(id: number): Promise<Partial<RealtimeMetrics> | null> {
-    // Compatibility entry point: no remote query or private counter state.
-    // Missing/incompatible fields stay absent; the formal envelope retains exact values and quality.
-    const { resourceMetricRead } = await import('./metrics/consumers/resource-api.js');
-    const actor = { userId: 0, username: 'database-metric-reader', roles: [], permissions: ['instance:view'],
+    // Compatibility entry point backed by HertzBeat resource monitoring.
+    // Missing/incompatible fields stay absent; the envelope retains exact values and quality.
+    const { resourceMetricRead } = await import('./monitoring/hertzbeat/resource-metric-read.js');
+    const actor = { userId: 0, username: 'database-metric-reader', roles: [], permissions: ['instance:view', 'metric:view'],
       instanceScopes: { [id]: 'read-only' as const }, sessionVersion: 0, requestId: `database-metric-reader:${id}` };
-    return resourceMetricRead(actor, { type: 'instance', id }, {}, internalMetricConsumerService);
+    return resourceMetricRead(actor, { type: 'instance', id }, {}) as Promise<Partial<RealtimeMetrics> | null>;
   }
 
   /**
@@ -975,7 +973,6 @@ class DatabaseService {
       if (healthResult) {
         // 通过评分服务计算四维度加权评分
         try {
-          healthResult.checks = await migrateOperationalChecks(id, healthResult.checks);
           const weights = await scoringConfigService.getWeights();
           const { dimensions, total, checks: scoredChecks } = calculateDimensionScores(healthResult.checks, conn.db_type, weights);
           // No successful connectivity observation means no evidence for a

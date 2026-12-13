@@ -10,7 +10,6 @@ import Fastify from 'fastify';
 import nodemailer from 'nodemailer';
 import * as smtpOAuth from '../smtp-oauth2.js';
 import { encryptData } from '../db-connection.js';
-import { MysqlRolloutAlertPublicationGate, type RolloutAlertPublicationGate } from '../metrics/rollout/alert-publication-fence.js';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MysqlDeliveryStore } from './delivery-store.js';
 import { MysqlWorkflowStore, WorkerRuntime, type ClaimedJob, type JobExecutionContext } from './worker-runtime.js';
@@ -85,17 +84,14 @@ describe.skipIf(!port)('delivery recovery with isolated MySQL and SMTP', () => {
     expect(job).not.toBeNull();
     return [job, { workerId: owner, fencingToken: job.fencingToken, signal: new AbortController().signal }];
   }
-  function registry(channel: any, store = gate, publicationGate?: RolloutAlertPublicationGate) {
+  function registry(channel: any, store = gate) {
     const registry = new JobRegistry();
     registerNotificationHandlers(registry, {
-      getAlertById: async () => ({ id: 1, level: 'warning', title: 'isolated', message: 'isolated', created_at: new Date(),
-        ...(publicationGate ? { source: 'metrics-rollout', tags: { rollout_fence: {
-          series_hash: 'a'.repeat(64), source: 'semantic', generation: 1, revision: 1,
-        } } } : {}) }) as any,
+      getAlertById: async () => ({ id: 1, level: 'warning', title: 'isolated', message: 'isolated', created_at: new Date() }) as any,
       getChannelById: async () => channel,
     }, new NotificationService(), {
       getReportById: async () => ({ id: 1, name: 'isolated', type: 'health', format: 'html', status: 'completed' }) as any,
-    }, store, publicationGate);
+    }, store);
     return registry;
   }
   const frozen = { channel: { id: 1, type: 'webhook', config: { webhook_url: 'https://receiver.example.test' }, enabled: true }, message: { text: 'frozen' } } as any;
@@ -272,7 +268,7 @@ describe.skipIf(!port)('delivery recovery with isolated MySQL and SMTP', () => {
     try {
       const retiredId = await enqueue('notification.deliver');
       const runtime = new WorkerRuntime(workflows, 'fence-test', 30);
-      expect(await runtime.runOnce((job, context) => registry(smtp.channel, gate, new MysqlRolloutAlertPublicationGate(() => pool)).execute(job, context))).toBe('idle');
+      expect(await runtime.runOnce((job, context) => registry(smtp.channel, gate).execute(job, context))).toBe('idle');
       expect(smtp.messages).toHaveLength(0);
       const [retiredRows] = await pool.execute<any[]>('SELECT state, attempts FROM workflow_jobs WHERE id = ?', [retiredId]);
       expect(retiredRows[0]).toEqual({ state: 'queued', attempts: 0 });

@@ -2,10 +2,13 @@ import { OperationsError } from './contracts.js';
 
 export interface OperationsFlags {
   context: boolean; cases: boolean; baselines: boolean; attention: boolean; plans: boolean; dispatch: boolean;
+  /** Demo restart_demo_service action is retired by default (§9.1); only explicit test/opt-in enables new creation/dispatch. */
+  allowDemoAction?: boolean;
 }
 const keys = { context: 'OPERATIONS_CONTEXT_ENABLED', cases: 'OPERATIONS_CASES_ENABLED',
   baselines: 'OPERATIONS_BASELINES_ENABLED', attention: 'OPERATIONS_ATTENTION_ENABLED',
-  plans: 'OPERATIONS_ACTION_PLANS_ENABLED', dispatch: 'OPERATIONS_ACTION_DISPATCH_ENABLED' } as const;
+  plans: 'OPERATIONS_ACTION_PLANS_ENABLED', dispatch: 'OPERATIONS_ACTION_DISPATCH_ENABLED',
+  allowDemoAction: 'OPERATIONS_ALLOW_DEMO_ACTION' } as const;
 /** Read at point of use, not module startup. P10 supplies live configuration.
  * Flags only gate new work; retained records, audit, receipt reconciliation and
  * read-only in-flight verification must remain available through their ACLs. */
@@ -23,4 +26,9 @@ export function operationsFlags(env: Readonly<Record<string, string | undefined>
 }
 export function assertOperationsEnabled(flags: Readonly<OperationsFlags>, feature: keyof OperationsFlags): void {
   if (flags[feature] !== true) throw new OperationsError('OPERATIONS_FEATURE_DISABLED');
+}
+export function assertDemoActionAllowed(flags: Readonly<OperationsFlags>, toolName: string): void {
+  if (toolName === 'restart_demo_service' && flags.allowDemoAction === false) {
+    throw new OperationsError('OPERATIONS_FEATURE_DISABLED');
+  }
 }

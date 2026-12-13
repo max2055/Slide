@@ -13,7 +13,6 @@ vi.mock("../../../api/index.js", async importOriginal => ({
 import "./network-device-detail.js";
 import "./instance-detail.js";
 import "./server-detail.js";
-import "../components/resource-collection-section.js";
 import "../components/resource-event-context.js";
 import type { HertzbeatViewer } from "../components/hertzbeat-viewer.js";
 const response = (body: unknown, status = 200) => ({
@@ -95,23 +94,6 @@ it("preserves interface filters and open monitoring config dialog when refreshin
   expect(el.interfaceStatus).toBe("up");
   expect(el.showCollectionDialog).toBe(true);
   expect(el.device?.name).toBe("core-sw");
-});
-it("opens the existing configuration source inside the same resource instead of navigating to the list", async () => {
-  authFetch.mockResolvedValue(response({}, 503));
-  const el = document.createElement("resource-collection-section") as any;
-  el.resourceType = "server";
-  el.resourceId = 11;
-  document.body.append(el);
-  await settle(el);
-  const navigate = vi.fn();
-  window.addEventListener("slide-navigate", navigate);
-  el.openEditor();
-  await settle(el);
-  const editor = el.shadowRoot.querySelector("metric-configuration");
-  expect(editor.resourceId).toBe(11);
-  expect(editor.resourceType).toBe("server");
-  expect(navigate).not.toHaveBeenCalled();
-  window.removeEventListener("slide-navigate", navigate);
 });
 it("rejects invalid resource event scope without falling back to global or stale events", async () => {
   history.replaceState({}, "", "/events?resource=server:9&from=invalid&to=invalid");

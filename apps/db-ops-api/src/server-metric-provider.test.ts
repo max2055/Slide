@@ -8,7 +8,6 @@ import serverMetricProvider, {
   parseTopProcesses,
   parseTopProcessesWithDiagnostics,
 } from './server-metric-provider.js';
-import { classifyCollectionFailure } from './migrations/metric-history/server-collector.js';
 
 describe('server metric provider fixed parsers', () => {
   it('MAX-237 uses MemAvailable and leaves absent or inconsistent memory unknown', () => {
@@ -61,11 +60,5 @@ describe('server metric provider fixed parsers', () => {
     expect(serverMetricProvider.getDefinitions('Ubuntu 22.04')).toEqual([]);
     expect(serverMetricProvider.getDefinitions('linux')).toEqual([]);
     expect(serverMetricProvider.getDefinitions('Kylin V10').length).toBeGreaterThan(0);
-  });
-
-  it('classifies SSH failures without collapsing authentication/network into command errors', () => {
-    expect(classifyCollectionFailure(new Error('All configured authentication methods failed'))).toBe('authentication');
-    expect(classifyCollectionFailure(new Error('connect ECONNREFUSED 10.0.0.1:22'))).toBe('network');
-    expect(classifyCollectionFailure(new Error('SSH_COMMAND_TIMEOUT'))).toBe('command');
   });
 });

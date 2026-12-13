@@ -6,8 +6,6 @@ import mysql from 'mysql2/promise';
 import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
 import { assertCreatableDatabaseType } from './adapters/capability-matrix.js';
-import { alertDatabaseService } from './alert-database-service.js';
-import { registerAlertListRoute } from './alert-list-route.js';
 import { createVerifyToken } from './auth-middleware.js';
 import { ActorAuthenticationError, actorContextService, type ActorContext } from './auth/actor-context.js';
 import { rbacApiRoutes } from './auth/rbac-api.js';
@@ -137,7 +135,6 @@ it.each([
   ['/api/notification/records', [{ id: 5, status: 'suppressed' }], '/api/notification/records?status=suppressed'],
   ['/api/v1/rbac/roles', []],
   ['/api/llm/configs', []],
-  ['/api/alerts', alertPage],
   ['/api/logs', { logs: [{ id: 9, source: 'mysql_error', message: 'fixture log' }], total: 1 }, '/api/logs?instanceId=25'],
   ['/api/logs/stats', { total: 1 }, '/api/logs/stats?instanceId=25'],
   ['/api/ai/analysis', [{ id: 1, related_id: 2, status: 'completed', trigger_type: 'manual' }], '/api/ai/analysis?analysis_type=alert_rca&limit=500'],
@@ -166,10 +163,6 @@ it.each([
       vi.spyOn(RbacService.prototype, method).mockResolvedValue([]);
       fastify.decorate('verifyToken', verifyAdmin);
       await fastify.register(rbacApiRoutes);
-    } else if (path === '/api/alerts') {
-      vi.spyOn(alertDatabaseService, 'getAlerts').mockResolvedValue(alertPage);
-      vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue({ ...actor, permissions: ['*'] });
-      await registerAlertListRoute(fastify, verifyAdmin);
     } else {
       registerInline({
         fastify, verifyToken: verifyAdmin, requirePermission, hasPermission, getReportAccessScope,

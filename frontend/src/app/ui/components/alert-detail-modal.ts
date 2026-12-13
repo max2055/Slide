@@ -15,7 +15,6 @@ import { customElement, property } from "lit/decorators.js";
 import { icons } from "../../../icons.js";
 import "./app-dialog.js";
 import "./app-badge.js";
-import "./template-event-evidence.js";
 
 interface Alert {
   id: number;

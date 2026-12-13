@@ -1,11 +1,35 @@
 import { LitElement, html, css, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { apiClient, authFetch, SESSION_EXPIRED_EVENT } from "../../../api/index.js";
-import type { NotificationDeliveryList } from "../../../api/generated/public-api.js";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
 import "./app-card.js";
 import "./app-badge.js";
 import "./app-empty-state.js";
+
+interface NotificationDeliveryAttempt {
+  attempt_number: number;
+  status: string;
+  error_code?: string | null;
+  created_at?: string | null;
+  finished_at?: string | null;
+}
+
+interface NotificationDeliveryItem {
+  id: string;
+  phase: "problem" | "recovery" | "escalation";
+  job_state: string;
+  alert_id: number | string | null;
+  alert_title?: string | null;
+  channel_id: number | string | null;
+  channel_name?: string | null;
+  error_code?: string | null;
+  restricted?: boolean;
+  restriction_reason?: string | null;
+  delivery?: { business_key: string; state: string; error_code?: string | null; updated_at?: string | null } | null;
+  attempts: NotificationDeliveryAttempt[];
+}
+
+type NotificationDeliveryList = NotificationDeliveryItem[];
 
 type Receipt = NotificationDeliveryList[number];
 type Attempt = Receipt["attempts"][number];

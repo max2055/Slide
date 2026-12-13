@@ -4,7 +4,6 @@ import { ACCESS_TOKEN_REFRESHED_EVENT, apiClient, authFetch, SESSION_EXPIRED_EVE
 import { isRecord, maxViewerContentHeight, parseGroups, parseMetrics, parseMonitor, protocolVersion, ranges, type HistoryRange, type MetricQuery, type ViewerGroup, type ViewerMetric, type ViewerMonitor } from './hertzbeat-viewer-protocol.js';
 import { nativeMetricLink, parseViewerSelection, saveViewerRange, saveViewerSelection, viewerRange, viewerSelection, type ViewerMode } from './hertzbeat-detail-navigation.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
-import type { ResourceMetricBrowser } from './resource-metric-browser.js';
 import './app-card.js';
 import './app-empty-state.js';
 
@@ -154,7 +153,6 @@ export class HertzbeatViewer extends LitElement {
         await this.load();
         return;
       }
-      await this.renderRoot.querySelector<ResourceMetricBrowser>('resource-metric-browser')?.load(refreshAccess);
     } else if (this.status.kind === 'connected') {
       const context = this.context;
       const connection = context?.connection;

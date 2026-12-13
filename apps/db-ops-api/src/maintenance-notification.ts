@@ -1,6 +1,5 @@
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { dbConnection } from './db-connection.js';
-import { manualSilenceBlocksNotification } from './alert-silence-service.js';
 import { maintenanceAt } from './maintenance-intervals.js';
 import { maintenanceWindowService } from './maintenance-window-service.js';
 
@@ -20,11 +19,7 @@ export async function notificationSuppressionReason(
  const windows=[...await maintenanceAt(pool as unknown as PoolConnection,ref,new Date(a.created_at).getTime()),...await maintenanceAt(pool as unknown as PoolConnection,ref,Date.now())];
  if(transitionAt)windows.push(...await maintenanceAt(pool as unknown as PoolConnection,ref,Date.parse(transitionAt)));
  if(windows.length || ref.type==='instance'&&(await maintenanceWindowService.isActiveMaintenanceWindow(ref.id)).active)return 'MAINTENANCE_SUPPRESSED';
- if(ref.type==='instance' && a.source==='template-trigger' && a.metric_name
-   && (tags.manual_silence_suppressed === true
-     || await manualSilenceBlocksNotification(pool, ref.id, a.metric_name, new Date(transitionAt ?? a.created_at)))) {
-   return 'MANUAL_SILENCE_SUPPRESSED';
- }
+ if(tags.manual_silence_suppressed === true) return 'MANUAL_SILENCE_SUPPRESSED';
  return null;
 }
 

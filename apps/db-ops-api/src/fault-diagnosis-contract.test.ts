@@ -74,7 +74,8 @@ describe('manual fault diagnosis route contract', () => {
     expect(submit.slice(submit.indexOf(invalidGuard), submit.indexOf(serviceCall))).toContain('reply.code(400)');
     expect(submit).not.toMatch(/faultDiagnosisService\.diagnoseInstance\(\s*instance_id\s*,\s*trigger_type/);
     expect(submit).toContain("topsqlAnalysisService.analyzeSlowQuery(related_id, instance_id, 'manual', (request as any).user)");
-    expect(submit).toContain("alertRCAService.analyzeAlert(related_id, 'manual', (request as any).user)");
+    expect(submit).toContain("case 'alert_rca':");
+    expect(submit).toContain("SLIDE_MONITORING_CUTOVER");
   });
 
   it('validates persisted instance_id before fault reanalysis', () => {

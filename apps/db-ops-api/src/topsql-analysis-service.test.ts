@@ -4,7 +4,6 @@ vi.mock('./analysis/analysis-identity.js', () => ({ authorizeAnalysisRequest: au
 vi.mock('./database-service.js', () => ({ databaseService: { getConnection: () => ({ db_type: 'mysql' }), getExplainPlan: explain } }));
 vi.mock('./ai-agent-bridge.js', () => ({ dispatchOrReuse: dispatch }));
 import { dbConnection } from './db-connection.js';
-import { metricsDatabaseService } from './metrics-database-service.js';
 import { topsqlAnalysisService } from './topsql-analysis-service.js';
 
 const actor = { userId: 7, username: 'op', roles: [], permissions: ['ai:manage'], sessionVersion: 1, instanceScopes: { 42: 'read-only' as const }, requestId: 'MAX-536' };
@@ -21,9 +20,7 @@ describe.each(['analyzeSlowQuery', 'reanalyzeSlowQuery'] as const)('MAX-536 %s',
   it('analyzes the exact record without reading a ranked list, keeping current authorization and evidence', async () => {
     const execute = vi.fn().mockResolvedValue([[row], []]);
     vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute } as any);
-    const list = vi.spyOn(metricsDatabaseService, 'getSlowQueries');
     await expect(topsqlAnalysisService[method](101, 42, 'manual', actor)).resolves.toBe(900);
-    expect(list).not.toHaveBeenCalled();
     expect(execute.mock.calls[0][1]).toEqual([42, 101]);
     expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ actor, subject: { type: 'instance', id: 42 } }));
     expect(authorize.mock.invocationCallOrder[0]).toBeLessThan(explain.mock.invocationCallOrder[0]);

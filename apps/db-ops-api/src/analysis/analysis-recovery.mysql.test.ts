@@ -7,7 +7,6 @@ import type { IAgentEngine } from '../adapter/types.js';
 import { freezeEvidence } from './analysis-evidence.js';
 import { databaseService } from '../database-service.js';
 import { sqlExecutor } from '../sql-executor.js';
-import { metricsDatabaseService } from '../metrics-database-service.js';
 import { topsqlAnalysisService } from '../topsql-analysis-service.js';
 import * as identity from './analysis-identity.js';
 import { setAnalysisProviderIdentity } from './analysis-execution.js';
@@ -425,14 +424,13 @@ describe.skipIf(!port)('analysis durable recovery in isolated MySQL', () => {
       const actor = await actorContextService.loadActiveActor(7, 1);
       const sql = 'SELECT `email2` FROM `orders2` WHERE email=' + String.raw`"FAKE_DOUBLE\"VALUE" AND note='FAKE_SINGLE''VALUE' AND id=987654321`;
       // MAX-536: TopSQL admission reads the exact instance/query pair, not a ranked list.
-      const getSlowQueryById = vi.spyOn(metricsDatabaseService, 'getSlowQueryById')
-        .mockResolvedValue({ id: 88, instance_id: 42, sql_text: sql, schema_name: 'shop', avg_time_ms: 7 } as any);
-      spies.push(getSlowQueryById, vi.spyOn(databaseService, 'getConnection').mockReturnValue({ db_type: 'mysql' } as any),
+      await pool.query(`CREATE TABLE IF NOT EXISTS slow_queries (id BIGINT UNSIGNED PRIMARY KEY, instance_id INT NOT NULL, sql_text TEXT NOT NULL, sql_hash VARCHAR(64) DEFAULT '', avg_time_ms DOUBLE DEFAULT 0, max_time_ms DOUBLE NULL, min_time_ms DOUBLE NULL, execution_count INT DEFAULT 1, total_time_ms DOUBLE DEFAULT 0, rows_examined BIGINT DEFAULT 0, rows_sent BIGINT DEFAULT 0, first_seen DATETIME NULL, last_seen DATETIME NULL, digest_text TEXT NULL, schema_name VARCHAR(128) NULL, user_name VARCHAR(128) NULL, host_name VARCHAR(128) NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`);
+      await pool.execute(`REPLACE INTO slow_queries (id, instance_id, sql_text, schema_name, avg_time_ms) VALUES (88, 42, ?, 'shop', 7)`, [sql]);
+      spies.push(vi.spyOn(databaseService, 'getConnection').mockReturnValue({ db_type: 'mysql' } as any),
         vi.spyOn(databaseService, 'getExplainPlan').mockResolvedValue(`MySQL 执行计划:\nFilter: ${sql}`),
         vi.spyOn(sqlExecutor, 'executeSql').mockResolvedValue({ success: true, rows: [{ TABLE_NAME: 'orders2', COLUMN_NAME: 'email2' }] } as any),
         vi.spyOn(identity, 'analysisConfigurationVersion').mockResolvedValue('fake-route-version'));
       const id = await topsqlAnalysisService.analyzeSlowQuery(88, 42, 'manual', actor);
-      expect(getSlowQueryById).toHaveBeenCalledExactlyOnceWith(42, 88);
       const saved = (await rows(`SELECT request_snapshot FROM analysis_dispatches WHERE analysis_id = ${id}`))[0].request_snapshot;
       expect(JSON.stringify(saved)).not.toMatch(/FAKE_DOUBLE|FAKE_SINGLE|987654321/);
       expect(saved.evidence.data.sql).toContain('orders2');

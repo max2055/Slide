@@ -1,7 +1,25 @@
 import { z } from 'zod';
 import { unfenceJson } from '@slide/agent-core';
-import { migrateReference } from '../metrics/consumers/migration.js';
 import type { InvestigationResult } from './contracts.js';
+
+const SERVER_LEGACY_METRIC_ALIASES: Record<string, string> = {
+  cpu_usage: 'linux.cpu.user_system_percent',
+  memory_usage: 'linux.memory.used_percent',
+  load_1min: 'linux.load.one_minute',
+  uptime: 'linux.uptime.seconds',
+  memory_used: 'linux.memory.used_bytes',
+  memory_total: 'linux.memory.total_bytes',
+  load_5min: 'linux.load.five_minutes',
+  load_15min: 'linux.load.fifteen_minutes',
+  swap_usage: 'linux.swap.used_percent',
+  process_count: 'linux.processes.count',
+  top_processes_cpu: 'linux.processes.sample_max_cpu_percent',
+  top_processes_memory: 'linux.processes.cpu_sample_max_memory_percent',
+  filesystem_used_bytes: 'host.filesystem.used_bytes',
+  filesystem_size_bytes: 'host.filesystem.size_bytes',
+  filesystem_available_bytes: 'linux.filesystem.available_bytes',
+  filesystem_inode_usage: 'linux.filesystem.inode_used_percent',
+};
 
 const text = z.string().trim().min(1).max(2000);
 const refs = z.array(z.string().min(1).max(128)).max(20);
@@ -361,8 +379,9 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
     const resource = row.resource ?? payload.resource;
     // The compatibility DTO returns the requested alias. Use the existing server mapping
     // so its percent observations still agree with the same canonical metric from query_metrics.
+    const bareId = row.metricId.replace(/^server_/, '');
     const id = resource?.type === 'server' && Number.isSafeInteger(resource.id)
-      ? migrateReference(resource, '', row.metricId.replace(/^server_/, '')).metric_id ?? row.metricId
+      ? (bareId.includes('.') ? bareId : (Object.hasOwn(SERVER_LEGACY_METRIC_ALIASES, bareId) ? SERVER_LEGACY_METRIC_ALIASES[bareId] : row.metricId))
       : row.metricId;
     const unit = id.endsWith('_percent') ? '%' : undefined;
     add(id, undefined, resource, row.dimensions, row.value, unit, row.metricId);

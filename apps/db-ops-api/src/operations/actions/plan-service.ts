@@ -13,7 +13,7 @@ import {
   OperationsError,
   type ActionPlanVersion,
 } from '../contracts.js';
-import { assertOperationsEnabled, operationsFlags, type OperationsFlags } from '../feature-flags.js';
+import { assertDemoActionAllowed, assertOperationsEnabled, operationsFlags, type OperationsFlags } from '../feature-flags.js';
 import {
   ACTION_APPROVAL_KIND,
   ACTION_APPROVAL_TOOL,
@@ -114,6 +114,7 @@ export class ActionPlanService {
       this.enabled();
       const now = await this.store.now(c);
       const content = proposedContent(contentInput, caller, now, lifetimeMs);
+      assertDemoActionAllowed(this.flags(), content.tool.name);
       const plan: ActionPlanVersion = {
         id: randomUUID(),
         version: 1,
@@ -146,6 +147,7 @@ export class ActionPlanService {
       await this.authorization.authorize(c, caller, resources, 'actions:propose');
       const now = await this.store.now(c),
         content = proposedContent(contentInput, caller, now, lifetimeMs);
+      assertDemoActionAllowed(this.flags(), content.tool.name);
       if (content.investigationId !== previous.content.investigationId)
         throw new OperationsError('OPERATIONS_INPUT_INVALID');
       const plan: ActionPlanVersion = {

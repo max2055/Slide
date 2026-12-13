@@ -7,7 +7,7 @@ import { assertWorkflowActive } from './workflows/execution-context.js';
 import { reportDatabaseService, Report, ReportType, ReportFormat } from './report-database-service';
 import { instanceDatabaseService } from './instance-database-service';
 import { ActorAuthenticationError, actorContextService, type ActorContext } from './auth/actor-context.js';
-import { PolicyError } from './metrics/policy/model.js';
+import { PolicyError } from './resources/policy-primitives.js';
 import { hasHertzBeatResourceGrant } from './monitoring/hertzbeat/resource-access.js';
 import { readReportMonitoring, reportMonitoringLabels, reportTaskLabels, type ReportMonitoring } from './monitoring/hertzbeat/report-monitoring.js';
 import ejs from 'ejs';

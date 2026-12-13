@@ -9,8 +9,56 @@ import { dispatchOrReuse } from './ai-agent-bridge.js';
 import { databaseService } from './database-service.js';
 import { withOnDemandDatabaseConnection } from './on-demand-db.js';
 import { aiAnalysisDatabaseService } from './ai-analysis-database-service.js';
-import { metricsDatabaseService } from './metrics-database-service.js';
-import type { SlowQueryRecord } from './metrics-database-service.js';
+import { dbConnection } from './db-connection.js';
+
+export interface SlowQueryRecord {
+  id: number;
+  instance_id: number;
+  sql_text: string;
+  sql_hash: string;
+  avg_time_ms: number;
+  max_time_ms: number | null;
+  min_time_ms: number | null;
+  execution_count: number;
+  total_time_ms: number;
+  rows_examined: number;
+  rows_sent: number;
+  first_seen: Date;
+  last_seen: Date;
+  digest_text: string | null;
+  schema_name: string | null;
+  user_name: string | null;
+  host_name: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+async function getSlowQueryById(instanceId: number, slowQueryId: number): Promise<SlowQueryRecord | null> {
+  const pool = dbConnection.getPool();
+  if (!pool) throw new Error('SLOW_QUERIES_UNAVAILABLE');
+  try {
+    const [rows] = await pool.execute(
+      `SELECT id, instance_id, sql_text, sql_hash, avg_time_ms, max_time_ms,
+              min_time_ms, execution_count, total_time_ms, rows_examined,
+              rows_sent, first_seen, last_seen, digest_text, schema_name,
+              user_name, host_name, created_at, updated_at
+       FROM slow_queries
+       WHERE instance_id = ? AND id = ?`,
+      [instanceId, slowQueryId],
+    ) as [SlowQueryRecord[], unknown];
+    const row = rows[0];
+    if (!row) return null;
+    return {
+      ...row,
+      avg_time_ms: Number(row.avg_time_ms),
+      max_time_ms: row.max_time_ms == null ? null : Number(row.max_time_ms),
+      min_time_ms: row.min_time_ms == null ? null : Number(row.min_time_ms),
+      total_time_ms: Number(row.total_time_ms),
+    };
+  } catch (error) {
+    throw new Error('SLOW_QUERIES_QUERY_FAILED', { cause: error });
+  }
+}
 
 class TopSQLAnalysisService {
   /**
@@ -24,7 +72,7 @@ class TopSQLAnalysisService {
     actor?: ActorContext,
   ): Promise<number> {
     // 获取慢查询详情
-    const slowQuery = await metricsDatabaseService.getSlowQueryById(instanceId, slowQueryId);
+    const slowQuery = await getSlowQueryById(instanceId, slowQueryId);
 
     if (!slowQuery) {
       throw new Error(`慢查询 #${slowQueryId} 不存在`);
@@ -34,7 +82,7 @@ class TopSQLAnalysisService {
   }
 
   async reanalyzeSlowQuery(slowQueryId: number, instanceId: number, trigger: 'manual' | 'auto' = 'manual', actor?: ActorContext, retryOf?: number): Promise<number> {
-    const slowQuery = await metricsDatabaseService.getSlowQueryById(instanceId, slowQueryId);
+    const slowQuery = await getSlowQueryById(instanceId, slowQueryId);
     if (!slowQuery) throw new Error(`慢查询 #${slowQueryId} 不存在`);
     return this._runAnalysis(slowQuery, instanceId, trigger, actor, retryOf, false);
   }

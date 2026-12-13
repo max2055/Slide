@@ -84,7 +84,7 @@ const heavyViewLoaders: Partial<Record<AppViewState["tab"], () => Promise<unknow
   approval: () => import("./views/approval-dashboard.ts"),
   "operations-knowledge": () => import("./views/operations-knowledge.ts"),
   investigations: () => Promise.all([import("./views/workbench.ts"), import("./views/investigations.ts")]),
-  events: () => Promise.all([import("./views/event-center.ts"), import("./views/alerts.ts"), import("./views/event-management.ts")]),
+  events: () => import("./views/event-center.ts"),
   alerts: () => import("./views/event-center.ts"),
   reports: () => import("./views/reports.ts"),
   "audit-center": () => import("./views/audit-center.ts"),
@@ -95,7 +95,6 @@ const heavyViewLoaders: Partial<Record<AppViewState["tab"], () => Promise<unknow
   indexes: () => import("./views/index-management.ts"),
   docs: () => import("./views/docs-viewer.ts"),
   settings: () => import("./views/settings-shell.ts"),
-  "metric-registry": () => import("./views/metric-settings.js"),
   "llm-config": () => import("./views/llm-config.ts"),
   "ai-settings": () => import("./views/ai-settings.ts"),
   "scoring-settings": () => import("./views/scoring-settings.ts"),
@@ -851,9 +850,6 @@ export function renderApp(state: AppViewState) {
           : nothing}
         ${state.tab === "reports"
           ? html`<reports-page></reports-page>`
-          : nothing}
-        ${state.tab === "metric-registry"
-          ? html`<metric-settings></metric-settings>`
           : nothing}
         ${state.tab === "events" || state.tab === "alerts"
           ? html`<event-center-page .permissions=${legacyPermissions}></event-center-page>`

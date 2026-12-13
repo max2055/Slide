@@ -1,15 +1,14 @@
 import { SLIDE_MONITORING_CUTOVER } from '../monitoring/hertzbeat/cutover.js';
 import { actorContextService, type ActorContext } from '../auth/actor-context.js';
 import { canReadResource, canManageResource } from '../resources/resource-service.js';
-import { PolicyError, rule } from '../metrics/policy/model.js';
+import { PolicyError, rule } from '../resources/policy-primitives.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolConnection } from 'mysql2/promise';
 import { dbConnection, encryptData, decryptData } from '../db-connection.js';
 import type { NotificationChannel } from '../notification-database-service.js';
 import type { ClaimedJob, JobExecutionContext } from './worker-runtime.js';
-import type { RolloutAlertFence } from '../metrics/rollout/alert-publication-fence.js';
 
-export interface DeliveryRequest { channel: NotificationChannel; message: unknown; rolloutFence?: RolloutAlertFence }
+export interface DeliveryRequest { channel: NotificationChannel; message: unknown }
 export interface DeliveryClaim { key: string; attemptId: string; request: DeliveryRequest; retryDeadline?: number }
 export type DeliveryFinishState = 'sent' | 'unknown' | 'retryable' | 'skipped';
 export interface DeliveryGate {

@@ -1,13 +1,31 @@
 import type { RowDataPacket } from 'mysql2/promise';
-import { eventResourceAccess } from '../alert-event-access.js';
 import { ActorAuthenticationError, actorContextService, type ActorContext } from '../auth/actor-context.js';
 import { hasPermission } from '../auth/require-permission.js';
 import { dbConnection } from '../db-connection.js';
+import { canReadResource } from '../resources/resource-service.js';
 import { freezeInvestigationCaller } from './authorization.js';
 import { InvestigationStoreError, type InvestigationRecord } from './store.js';
 
 function eventAuthority(actor: ActorContext): string {
   return JSON.stringify([actor.roles, actor.permissions, actor.instanceScopes, actor.resourceBoundary]);
+}
+
+async function canReadEventRow(pool: { execute: Function }, actor: ActorContext, event: RowDataPacket): Promise<boolean> {
+  const instanceId = Number(event.instance_id);
+  if (Number.isSafeInteger(instanceId) && instanceId > 0) {
+    return canReadResource(actor, { type: 'instance', id: instanceId });
+  }
+  const eventId = Number(event.id);
+  if (Number.isSafeInteger(eventId) && eventId > 0) {
+    const [rows] = await pool.execute('SELECT payload FROM metric_trigger_episodes WHERE event_id = ? LIMIT 1', [eventId]);
+    const payload = rows?.[0]?.payload;
+    const ref = payload ? (typeof payload === 'string' ? JSON.parse(payload) : payload)?.resource : null;
+    const refId = Number(ref?.id);
+    if (ref && ['instance', 'server', 'network_device'].includes(ref.type) && Number.isSafeInteger(refId) && refId > 0) {
+      return canReadResource(actor, { type: ref.type, id: refId });
+    }
+  }
+  return actor.permissions.includes('*') && !actor.resourceBoundary;
 }
 
 /** Manual entry keeps its original bindings. Automatic links grant no access. */
@@ -32,8 +50,8 @@ export async function automaticSourceEventIds(actor: ActorContext, record: Inves
     const ids: number[] = [];
     for (const event of events) {
       const id = Number(event.id);
-      if (Number.isSafeInteger(id) && id > 0 && await eventResourceAccess(live, event)
-        && (sameScope || await eventResourceAccess(caller, event))) ids.push(id);
+      if (Number.isSafeInteger(id) && id > 0 && await canReadEventRow(pool, live, event)
+        && (sameScope || await canReadEventRow(pool, caller, event))) ids.push(id);
     }
     const final = await actorContextService.revalidateActor(caller, caller.requestId);
     return eventAuthority(final) === eventAuthority(live) ? ids : [];

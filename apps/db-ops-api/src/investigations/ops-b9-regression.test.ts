@@ -11,7 +11,8 @@ vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => monitoring)
 import { investigationToolContextResult, investigationContextMessages } from './executor.js';
 import { createQueryMetricsTool } from '../tools/ops/query_metrics.js';
 import { investigationToolContract } from './tool-contract.js';
-import { admin } from '../metrics/policy/test-support.js';
+import type { ActorContext } from '../auth/actor-context.js';
+const admin: ActorContext = { userId: 1, username: 'admin', roles: ['admin'], permissions: ['*'], sessionVersion: 1, instanceScopes: {}, requestId: 'test-admin' };
 const b9 = JSON.parse(readFileSync(new URL('./fixtures/ops-output-b9-20261022.json', import.meta.url), 'utf8'));
 const histories = b9.entries.filter((m: any) => m.role === 'tool' && m.name === 'query_metrics')
   .map((m: any) => ({ ...m, receipt: JSON.parse(m.content) })).filter((m: any) => m.receipt.data?.metrics);

@@ -1,33 +1,100 @@
-import { ActorAuthenticationError } from '../../auth/actor-context.js';
+import { ActorAuthenticationError, actorContextService, type ActorContext } from '../../auth/actor-context.js';
 import { compactChatPolicyDecision, currentChatExecution, currentChatToolResultCharLimit } from '../../auth/chat-execution.js';
 /** Canonical first; proprietary extensions require explicit discovery/selection. */
-import { z } from 'zod';
+import { Type } from '@sinclair/typebox';
+import { Value } from '@sinclair/typebox/value';
 import { normalizeToolResult, type AnyAgentTool, type PolicyDecision, type ToolResult } from '../types.js';
 import { toolCatalog } from '../catalog.js';
-import { metricConsumerService } from '../../metrics/consumers/runtime.js';
-import type { MetricConsumerService } from '../../metrics/consumers/service.js';
-import { PolicyError } from '../../metrics/policy/model.js';
+import { PolicyError, type Ref } from '../../resources/policy-primitives.js';
+import { canReadResource, resourceService } from '../../resources/resource-service.js';
 import { hasPermission } from '../../auth/require-permission.js';
 import { discoverInvestigationMetrics, monitoringToolFailure, readInvestigationMetrics } from '../../monitoring/hertzbeat/investigation-monitoring.js';
 class QueryMetricsArgumentError extends Error {
-  constructor(readonly code: 'RESOURCE_AMBIGUOUS' | 'RESOURCE_INVALID' | 'SERIES_INDEX_UNAVAILABLE') {
+  constructor(readonly code: 'RESOURCE_AMBIGUOUS' | 'RESOURCE_INVALID' | 'SERIES_INDEX_UNAVAILABLE' | 'INVALID_ARGUMENTS') {
     super(code);
   }
 }
-const Args = z.strictObject({
-  instance_id: z.number().int().positive().optional(), resourceType: z.enum(['instance', 'server', 'network_device']).optional(), resourceId: z.number().int().positive().optional(),
-  mode: z.enum(['realtime', 'history', 'discover', 'inventory']).default('realtime'),
-  metric_ids: z.array(z.string().regex(/^[a-z][a-z0-9_.-]{0,127}$/)).min(1).max(32).optional(),
-  series_index: z.number().int().min(0).max(99).optional(),
-  discovery_offset: z.number().int().min(0).max(100000).optional(),
-  discovery_limit: z.number().int().min(1).max(64).optional(),
-  from: z.iso.datetime().optional(), to: z.iso.datetime().optional(),
-  period: z.enum(['1h', '6h', '24h', '7d']).optional(), interval: z.enum(['1m', '5m', '15m', '1h']).optional(),
-}).refine(a => a.series_index === undefined || (a.metric_ids?.length === 1 && ['realtime', 'history'].includes(a.mode)), 'Series selection requires one explicit metric')
-  .refine(a => (a.discovery_offset === undefined && a.discovery_limit === undefined) || (a.mode === 'discover' && !a.metric_ids), 'Discovery paging requires discover without metric_ids')
-  .refine(a => a.mode !== 'discover' || !a.metric_ids || a.metric_ids.length === 1, 'Discover one complete definition at a time');
 
-type Mode = z.infer<typeof Args>['mode'];
+type Mode = 'realtime' | 'history' | 'discover' | 'inventory';
+interface QueryMetricsArgs {
+  instance_id?: number;
+  resourceType?: 'instance' | 'server' | 'network_device';
+  resourceId?: number;
+  mode: Mode;
+  metric_ids?: string[];
+  series_index?: number;
+  discovery_offset?: number;
+  discovery_limit?: number;
+  from?: string;
+  to?: string;
+  period?: '1h' | '6h' | '24h' | '7d';
+  interval?: '1m' | '5m' | '15m' | '1h';
+}
+
+const QueryMetricsArgsSchema = Type.Object(
+  {
+    instance_id: Type.Optional(Type.Integer({ minimum: 1 })),
+    resourceType: Type.Optional(Type.Union([Type.Literal('instance'), Type.Literal('server'), Type.Literal('network_device')])),
+    resourceId: Type.Optional(Type.Integer({ minimum: 1 })),
+    mode: Type.Optional(Type.Union([Type.Literal('realtime'), Type.Literal('history'), Type.Literal('discover'), Type.Literal('inventory')])),
+    metric_ids: Type.Optional(Type.Array(Type.String({ pattern: '^[a-z][a-z0-9_.-]{0,127}$' }), { minItems: 1, maxItems: 32 })),
+    series_index: Type.Optional(Type.Integer({ minimum: 0, maximum: 99 })),
+    discovery_offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 100000 })),
+    discovery_limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 64 })),
+    from: Type.Optional(Type.String()),
+    to: Type.Optional(Type.String()),
+    period: Type.Optional(Type.Union([Type.Literal('1h'), Type.Literal('6h'), Type.Literal('24h'), Type.Literal('7d')])),
+    interval: Type.Optional(Type.Union([Type.Literal('1m'), Type.Literal('5m'), Type.Literal('15m'), Type.Literal('1h')])),
+  },
+  { additionalProperties: false },
+);
+
+const ISO_UTC_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+function isIsoDateTime(value: string): boolean {
+  return ISO_UTC_DATETIME_RE.test(value) && Number.isFinite(Date.parse(value));
+}
+
+function parseQueryMetricsArgs(input: unknown): QueryMetricsArgs {
+  if (!Value.Check(QueryMetricsArgsSchema, input)) {
+    throw new QueryMetricsArgumentError('INVALID_ARGUMENTS');
+  }
+  const a: QueryMetricsArgs = { ...input, mode: input.mode ?? 'realtime' };
+  if (a.from !== undefined && !isIsoDateTime(a.from)) throw new QueryMetricsArgumentError('INVALID_ARGUMENTS');
+  if (a.to !== undefined && !isIsoDateTime(a.to)) throw new QueryMetricsArgumentError('INVALID_ARGUMENTS');
+  if (a.series_index !== undefined && !(a.metric_ids?.length === 1 && ['realtime', 'history'].includes(a.mode))) {
+    throw new QueryMetricsArgumentError('INVALID_ARGUMENTS');
+  }
+  if ((a.discovery_offset !== undefined || a.discovery_limit !== undefined) && !(a.mode === 'discover' && !a.metric_ids)) {
+    throw new QueryMetricsArgumentError('INVALID_ARGUMENTS');
+  }
+  if (a.mode === 'discover' && a.metric_ids && a.metric_ids.length !== 1) {
+    throw new QueryMetricsArgumentError('INVALID_ARGUMENTS');
+  }
+  return a;
+}
+
+export interface ResourceInventoryReader {
+  inventory(actor: ActorContext, ref: Ref): Promise<unknown>;
+}
+
+const defaultResourceInventoryReader: ResourceInventoryReader = {
+  async inventory(actor: ActorContext, ref: Ref) {
+    const live = await actorContextService.revalidateActor(actor, actor.requestId);
+    if (!hasPermission(new Set(live.permissions), 'metric:view') || !canReadResource(live, ref)) {
+      throw new PolicyError('RESOURCE_FORBIDDEN', 403);
+    }
+    const detail = await resourceService.detail(live, ref);
+    if (!detail) {
+      throw new PolicyError('RESOURCE_NOT_FOUND', 404);
+    }
+    return {
+      type: ref.type,
+      id: String(ref.id),
+      resource: detail.resource,
+      attributes: detail.resource,
+    };
+  },
+};
 type MetricReadData = Awaited<ReturnType<typeof readInvestigationMetrics>>;
 type HistoryPoint = { time: number; value: number | null; min?: number; max?: number };
 type HistorySeries = { dimension: string | null; points: HistoryPoint[] };
@@ -213,7 +280,7 @@ function chatMetricResult(result: ToolResult<MetricReadData> & { data: MetricRea
   return oversizedChatResult(mode, policyDecision);
 }
 
-export function createQueryMetricsTool(service: MetricConsumerService = metricConsumerService, _clock = () => new Date().toISOString()): AnyAgentTool {
+export function createQueryMetricsTool(service: ResourceInventoryReader = defaultResourceInventoryReader, _clock = () => new Date().toISOString()): AnyAgentTool {
   return {
     name: 'query_metrics', group: 'db_ops',
     description: '读取指定资源的实时或历史监控指标。先用 discover 获取当前资源可用指标 ID，使用返回的 ID 查询。保留采样时间、单位、维度和数据缺口。inventory 读取资源清单属性。',
@@ -231,7 +298,7 @@ export function createQueryMetricsTool(service: MetricConsumerService = metricCo
     handler: async (input, context) => {
       if (!context?.actor) return { success: false, status: 'error', errorCode: 'AUTH_REQUIRED', error: '需要已认证的资源权限上下文' };
       try {
-        const args = Args.parse(input);
+        const args = parseQueryMetricsArgs(input);
         if (args.instance_id !== undefined && (args.resourceType !== undefined || args.resourceId !== undefined)) throw new QueryMetricsArgumentError('RESOURCE_AMBIGUOUS');
         const ref = { type: args.resourceType ?? 'instance' as const, id: args.resourceId ?? args.instance_id };
         if (!ref.id || Boolean(args.resourceType) !== Boolean(args.resourceId)) throw new QueryMetricsArgumentError('RESOURCE_INVALID');
@@ -261,7 +328,7 @@ export function createQueryMetricsTool(service: MetricConsumerService = metricCo
             summary: data.status === 'available' ? '已读取监控指标' : '监控样本缺失、过期或覆盖不完整' }, args.mode, context.policyDecision);
         } catch (error) { return monitoringToolFailure(error); }
       } catch (e) {
-        return { success: false, status: 'error', errorCode: e instanceof ActorAuthenticationError ? 'AUTH_REQUIRED' : e instanceof PolicyError || e instanceof QueryMetricsArgumentError ? e.code : e instanceof z.ZodError ? 'INVALID_ARGUMENTS' : 'QUERY_METRICS_FAILED', error: '标准指标查询失败，未产生健康结论' };
+        return { success: false, status: 'error', errorCode: e instanceof ActorAuthenticationError ? 'AUTH_REQUIRED' : e instanceof PolicyError || e instanceof QueryMetricsArgumentError ? e.code : 'QUERY_METRICS_FAILED', error: '标准指标查询失败，未产生健康结论' };
       }
     },
   };

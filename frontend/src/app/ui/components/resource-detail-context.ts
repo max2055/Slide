@@ -40,22 +40,16 @@ export function openDetailCollection(show: () => void) {
   show();
 }
 
-export function closeDetailCollection(host: HTMLElement, close: () => void) {
-  const section = (host.shadowRoot ?? host).querySelector("resource-collection-section") as
-    import("./resource-collection-section.js").ResourceCollectionSection | null;
-  const finish = () => {
-    const url = new URL(location.href);
-    close();
-    if (url.searchParams.get("detailTab") !== "collection") return;
-    if (history.state?.openedCollectionDialog) history.back();
-    else {
-      // A direct configuration link has no in-app opener to return to.
-      url.searchParams.delete("detailTab");
-      history.replaceState(history.state, "", url);
-    }
-  };
-  if (section) section.confirmDiscard(finish);
-  else finish();
+export function closeDetailCollection(_host: HTMLElement, close: () => void) {
+  const url = new URL(location.href);
+  close();
+  if (url.searchParams.get("detailTab") !== "collection") return;
+  if (history.state?.openedCollectionDialog) history.back();
+  else {
+    // A direct configuration link has no in-app opener to return to.
+    url.searchParams.delete("detailTab");
+    history.replaceState(history.state, "", url);
+  }
 }
 
 export function syncDetailFromHistory(host: HTMLElement, collectionOpen: boolean, apply: () => void) {
@@ -65,47 +59,16 @@ export function syncDetailFromHistory(host: HTMLElement, collectionOpen: boolean
   } else apply();
 }
 
-const approvedDetailEntries = new WeakMap<HTMLElement, string>();
-
-export function selectDetailTab(host: HTMLElement, active: string, tab: string, apply: () => void, fromHistory = false) {
+export function selectDetailTab(_host: HTMLElement, active: string, tab: string, apply: () => void, fromHistory = false) {
   if (tab === active) return;
-  const config = (host.shadowRoot ?? host).querySelector("resource-collection-section") as
-    import("./resource-collection-section.js").ResourceCollectionSection | null;
   if (!fromHistory) {
     const destination = new URL(location.href);
     destination.searchParams.set("detailTab", tab);
-    const select = () => { history.pushState(history.state, "", destination); apply(); };
-    if (config) config.confirmDiscard(select);
-    else select();
-    return;
-  }
-  if (!config) { apply(); return; }
-
-  const browser = window.navigation;
-  const target = browser?.currentEntry?.key;
-  if (target && approvedDetailEntries.get(host) === target) {
-    approvedDetailEntries.delete(host);
+    history.pushState(history.state, "", destination);
     apply();
     return;
   }
-  const origin = config.editorHistoryKey;
-  let applied = false;
-  let restored: Promise<NavigationHistoryEntry | null> | undefined;
-  config.confirmDiscard(() => {
-    if (!restored || !target) { applied = true; apply(); return; }
-    void restored.then(entry => {
-      if (!entry || !config.isConnected || browser.currentEntry?.key !== origin) return;
-      approvedDetailEntries.set(host, target);
-      return browser.traverseTo(target).finished.catch(() => {
-        if (approvedDetailEntries.get(host) === target) approvedDetailEntries.delete(host);
-      });
-    });
-  });
-  if (!applied && origin && target && target !== origin) {
-    // popstate has already moved the history cursor. Return to the editor entry
-    // while the dialog is open, leaving both URLs and history states intact.
-    restored = browser.traverseTo(origin).finished.catch(() => null);
-  }
+  apply();
 }
 
 const windows = new Map<string, DetailWindow>();

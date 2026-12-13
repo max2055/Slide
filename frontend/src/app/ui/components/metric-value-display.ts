@@ -1,8 +1,7 @@
 import { html, nothing, type TemplateResult } from 'lit';
 import { formatDurationCompact } from '../../src/infra/format-time/format-duration.js';
 import { showToast } from './app-toast-container.js';
-import { formatDatabaseBytes } from './resource-metric-summary.js';
-import type { MetricValue } from './semantic-metrics.js';
+import { formatDatabaseBytes, type MetricValue } from './resource-metric-summary.js';
 
 const connections = new Set(['mysql.connections.limit', 'mysql.threads.connected']);
 const sessions = new Set(['mysql.processlist.count', 'custom.mysql.processlist_connections']);

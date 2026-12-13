@@ -4,11 +4,10 @@ import type {PoolConnection} from 'mysql2/promise';
 import type {ActorContext} from '../auth/actor-context.js';
 import {evidenceHash} from '../analysis/analysis-evidence.js';
 import {MysqlRelationSession,type StoredRelation} from '../operations/relations/store.js';
-import type {MetricConsumerService} from '../metrics/consumers/service.js';
-import {verifyTriggerSnapshot} from '../metrics/triggers/compile.js';
-import {evaluateTriggerRule} from '../metrics/triggers/evaluate.js';
 import {InvestigationEvidenceStore,prepareEvidence} from './evidence-store.js';
-import {PolicyError} from '../metrics/policy/model.js';
+import {PolicyError} from '../resources/policy-primitives.js';
+import {readInvestigationMetrics} from '../monitoring/hertzbeat/investigation-monitoring.js';
+import {readHertzBeatInvestigationSource} from '../monitoring/hertzbeat/events-investigations.js';
 import {InvestigationScopeCommand,InvestigationRetestCommand,type ScopeCommand,type RetestCommand} from './workflow-contracts.js';
 import {InvestigationObservationDatabase,observationRows,decode,invalidObservation,absentObservation,appendObservation,instant} from './observation-db.js';
 import {InvestigationStoreError,type AdmissionInvestigation} from './store.js';
@@ -121,59 +120,161 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
       return receipt;
     });
   }
-  async retest(caller:ActorContext,id:string,key:string,input:unknown,metrics?:MetricConsumerService) {
-    metrics??=(await import('../metrics/consumers/runtime.js')).authenticatedMetricConsumerService;
-    const {checkEntryEvents}=await import('./entry-routes.js');
-    if(!Value.Check(InvestigationRetestCommand,input))throw invalidObservation();const command=structuredClone(input) as RetestCommand;
-    if(!instant(command.from)||!instant(command.to)||Date.parse(command.from)>=Date.parse(command.to)||Date.parse(command.to)>Date.now()
-      ||Date.parse(command.to)-Date.parse(command.from)>86400000)throw invalidObservation();
-    return this.transaction(caller,id,async(c,inv,actor)=>{
-      actorIsHuman(actor);await this.authorization.authorize(c as never,actor,inv,'patch');
-      const prior=await this.prior(c,actor,id,'retest',key,command);if(prior)return prior;
-      const row=await this.idle(c,inv,command.expectedVersion);const [creation]=await observationRows(c,'SELECT command_snapshot FROM investigation_create_keys WHERE investigation_id=?',[id]);const context=decode(creation?.command_snapshot)?.context?.entry as InvestigationEntryContext|undefined;
-      if(inv.profileId!=='ops'||!context?.sourceEventIds?.includes(command.eventId)||Date.parse(command.from)<Date.parse(context.to))throw invalidObservation();
-      await checkEntryEvents(actor,context);
-      const [episodeRow]=await observationRows(c,'SELECT * FROM metric_trigger_episodes WHERE event_id=? FOR SHARE',[command.eventId]);
-      if(!episodeRow)throw absentObservation();const episode=decode(episodeRow.payload),snapshot=verifyTriggerSnapshot(decode(episodeRow.snapshot).configuration);
-      const rule=snapshot.rules.find(r=>r.rule_id===episode.rule_id&&r.scope===episode.scope&&r.version===episode.version&&r.body_hash===episode.body_hash);
-      const resource={type:snapshot.resource.type,id:Number(snapshot.resource.id)};
-      if(!rule||Date.parse(command.from)<Date.parse(episode.opened_at)||!inv.resources.some(r=>keyOf(r)===keyOf(resource)))throw invalidObservation();
-      let page:Awaited<ReturnType<typeof metrics.observations>>|null=null;const gaps:string[]=[];
-      try {page=await metrics.observations(actor,{resource,metric:rule.metric,dimensions:decode(episodeRow.snapshot).opening.dimensions,from:command.from,to:command.to,limit:1000});}
-      catch(error){if(error instanceof PolicyError&&[403,404].includes(error.status))throw absentObservation();gaps.push('OBSERVATIONS_UNAVAILABLE');}
-      const observations=page?.observations??[];if(page?.has_more)gaps.push('OBSERVATIONS_TRUNCATED');
-      if(inv.resources.some(r=>keyOf(r)!==keyOf(resource)))gaps.push('RELATED_SCOPE_NOT_COVERED');
-      const samples=observations.filter(o=>o.value&&'encoding' in o.value).map(o=>({metric:rule.metric,unit:o.unit,value:o.value!,observed_at:o.observed_at,
-        quality:o.quality,accuracy:o.accuracy,dimensions:decode(episodeRow.snapshot).opening.dimensions,coverage:1,window:null}));
-      if(samples.length<2)gaps.push('INSUFFICIENT_SAMPLES');
-      if(samples.length!==observations.length)gaps.push('MISSING_SAMPLE_VALUES');
-      const times=samples.map(s=>Date.parse(s.observed_at));const tolerance=rule.clock.stale_after_ms;
-      if(times.length&&(times[0]-Date.parse(command.from)>tolerance||Date.parse(command.to)-times.at(-1)!>tolerance||times.some((t,i)=>i>0&&t-times[i-1]>tolerance)))gaps.push('OBSERVATION_WINDOW_GAP');
-      const evaluation=samples.map((sample,i)=>evaluateTriggerRule(snapshot,{rule_id:rule.rule_id,scope:rule.scope},{input:{now:sample.observed_at,last_seen_at:sample.observed_at,previous:'problem',samples:samples.slice(0,i+1) as never},
-        applied:{resource,applied_revision:snapshot.config_revision,plan_identity:snapshot.plan_identity,application_status:'applied'}}));
-      if(evaluation.some(v=>v.business==='unknown'||v.quality!=='good'))gaps.push('EVIDENCE_QUALITY_INSUFFICIENT');
-      const conclusion=gaps.length?'insufficient_evidence':evaluation.every(v=>v.recovery)?'recovered':'not_improved';
-      await checkEntryEvents(actor,context);await this.authorization.authorize(c as never,actor,inv,'patch');
-      let evidenceId:string|null=null;
-      // A post-run read is attributed to this human retest, not to a new model Run.
-      // Attach only complete recovery proof to an exactly bound current-scope result.
-      if(conclusion==='recovered') {
-        const [basis]=await observationRows(c,`SELECT ir.id,ir.request_id,ir.run_id,q.request_snapshot,r.session_id,r.message_id,q.message_id AS request_message
-          FROM investigation_results ir JOIN investigation_requests q ON q.id=ir.request_id
-          JOIN agent_runs r ON r.id=ir.run_id AND r.idempotency_key=CONCAT('investigation:',q.id)
-          WHERE ir.investigation_id=? ORDER BY ir.version DESC LIMIT 1 FOR SHARE`,[id]);
-        if(basis&&decode(basis.request_snapshot)?.scopeVersion===inv.scopeVersion&&basis.session_id===inv.sessionId&&basis.message_id===basis.request_message) {
-          const evidence=new InvestigationEvidenceStore(this.poolProvider,this.authorization);
-          const proof=await evidence.putOnConnection(c,actor,inv,{investigationId:id,requestId:basis.request_id,runId:basis.run_id},`retest:${evidenceHash([id,key,actor.userId])}`,
-            prepareEvidence({source:'retest:formal-observations',summary:'原事件规则下的后续正式观测；由人工显式复测读取，不是模型输出。',resources:[resource],observedFrom:command.from,observedTo:command.to,collectedAt:new Date().toISOString(),
-              raw:{basisResultId:basis.id,capturedBy:actor.userId,ruleHash:rule.snapshot_hash,partial:false,truncated:false,hasMore:false,observations:observations.map(o=>({id:o.id,at:o.observed_at,value:o.value,quality:o.quality}))}}));
-          evidenceId=proof.id;
+  async retest(
+    caller: ActorContext,
+    id: string,
+    key: string,
+    input: unknown,
+    metricReader: typeof readInvestigationMetrics = readInvestigationMetrics,
+  ) {
+    if (!Value.Check(InvestigationRetestCommand, input)) throw invalidObservation();
+    const command = structuredClone(input) as RetestCommand;
+    const fromMs = Date.parse(command.from);
+    const toMs = Date.parse(command.to);
+    if (!instant(command.from) || !instant(command.to) || fromMs >= toMs || toMs > Date.now() || toMs - fromMs > 86_400_000) {
+      throw invalidObservation();
+    }
+    return this.transaction(caller, id, async (c, inv, actor) => {
+      actorIsHuman(actor);
+      await this.authorization.authorize(c as never, actor, inv, 'patch');
+      const prior = await this.prior(c, actor, id, 'retest', key, command);
+      if (prior) return prior;
+      await this.idle(c, inv, command.expectedVersion);
+      if (inv.profileId !== 'ops') throw invalidObservation();
+
+      const [creation] = await observationRows(c, 'SELECT command_snapshot FROM investigation_create_keys WHERE investigation_id=?', [id]);
+      const createdContext = decode(creation?.command_snapshot)?.context as Record<string, any> | undefined;
+
+      // Path 1: HertzBeat-sourced investigation recovery retest (§9.1 5A)
+      // Strictly separated by source identity — numeric event IDs are never conflated across sources.
+      if (createdContext?.externalSource === 'hertzbeat') {
+        const pool = this.poolProvider();
+        if (!pool) throw new InvestigationStoreError('INVESTIGATION_QUEUE_UNAVAILABLE');
+        const source = await readHertzBeatInvestigationSource(pool, actor, id);
+        if (!source) throw absentObservation();
+        const member = source.members.find(m => m.eventId === command.eventId);
+        if (!member) throw absentObservation();
+        if (fromMs < member.startedAt || !inv.resources.some(r => keyOf(r) === keyOf(member.resource))) {
+          throw invalidObservation();
         }
+        const gaps: string[] = [];
+        if (inv.resources.some(r => keyOf(r) !== keyOf(member.resource))) {
+          gaps.push('RELATED_SCOPE_NOT_COVERED');
+        }
+        const metricId = member.historical.metricId;
+        let samples: Array<{ time: number; value: number | null }> = [];
+        let coverage: string | undefined;
+        let metricUnit = '';
+        try {
+          const read = await metricReader(actor, member.resource, {
+            ids: [metricId],
+            window: { from: fromMs, to: toMs },
+            limit: 100,
+          });
+          const entry = (read.metrics as Array<Record<string, any>>).find(m => m.id === metricId);
+          metricUnit = typeof entry?.unit === 'string' ? entry.unit : '';
+          coverage = typeof entry?.coverage === 'string' ? entry.coverage : undefined;
+          const series = Array.isArray(entry?.series) ? entry.series : [];
+          samples = series.flatMap((s: any) => Array.isArray(s.points) ? s.points : []);
+          if (!entry || entry.status === 'unsupported' || entry.status === 'unknown') {
+            gaps.push('OBSERVATIONS_UNAVAILABLE');
+          } else if (coverage === 'partial') {
+            gaps.push('OBSERVATION_WINDOW_GAP');
+          }
+        } catch (error) {
+          if (error instanceof PolicyError && [403, 404].includes(error.status)) throw absentObservation();
+          if (error instanceof Error && error.message === 'RESOURCE_FORBIDDEN') throw absentObservation();
+          gaps.push('OBSERVATIONS_UNAVAILABLE');
+        }
+        const validSamples = samples.filter(s => typeof s.value === 'number' && Number.isFinite(s.value));
+        if (validSamples.length < 2) gaps.push('INSUFFICIENT_SAMPLES');
+        if (validSamples.length !== samples.length) gaps.push('MISSING_SAMPLE_VALUES');
+        const stillFiring = member.sourceStatus === 'firing';
+        const conclusion = gaps.length ? 'insufficient_evidence' : stillFiring ? 'not_improved' : 'recovered';
+        await this.authorization.authorize(c as never, actor, inv, 'patch');
+
+        let evidenceId: string | null = null;
+        if (conclusion === 'recovered') {
+          const [basis] = await observationRows(c, `SELECT ir.id,ir.request_id,ir.run_id,q.request_snapshot,r.session_id,r.message_id,q.message_id AS request_message
+            FROM investigation_results ir JOIN investigation_requests q ON q.id=ir.request_id
+            JOIN agent_runs r ON r.id=ir.run_id AND r.idempotency_key=CONCAT('investigation:',q.id)
+            WHERE ir.investigation_id=? ORDER BY ir.version DESC LIMIT 1 FOR SHARE`, [id]);
+          if (basis && decode(basis.request_snapshot)?.scopeVersion === inv.scopeVersion && basis.session_id === inv.sessionId && basis.message_id === basis.request_message) {
+            const evidence = new InvestigationEvidenceStore(this.poolProvider, this.authorization);
+            const proof = await evidence.putOnConnection(
+              c, actor, inv,
+              { investigationId: id, requestId: basis.request_id, runId: basis.run_id },
+              `retest:${evidenceHash([id, key, actor.userId])}`,
+              prepareEvidence({
+                source: 'retest:hertzbeat-observations',
+                summary: 'HertzBeat 来源下的处置后独立复测；由人工显式复测读取，不是模型输出。',
+                resources: [member.resource],
+                observedFrom: command.from,
+                observedTo: command.to,
+                collectedAt: new Date().toISOString(),
+                raw: {
+                  basisResultId: basis.id,
+                  capturedBy: actor.userId,
+                  sourceId: source.sourceId,
+                  eventId: member.eventId,
+                  metricId,
+                  coverage,
+                  sampleCount: validSamples.length,
+                },
+              }),
+            );
+            evidenceId = proof.id;
+          }
+        }
+        const receipt = await this.save(
+          c, actor, inv, key, command,
+          {
+            kind: 'retest',
+            source: 'hertzbeat',
+            scopeVersion: inv.scopeVersion,
+            resources: inv.resources,
+            eventId: command.eventId,
+            from: command.from,
+            to: command.to,
+            conclusion,
+            gaps,
+            evidenceId,
+            rule: { metric: metricId, unit: metricUnit, resource: member.resource, sourceId: source.sourceId, monitorId: member.monitorId },
+            observations: validSamples,
+            modelInvoked: false,
+            actionExecuted: false,
+          },
+          conclusion === 'not_improved' ? 'in_progress' : 'unconfirmed',
+        );
+        await this.authorization.authorize(c as never, actor, inv, 'patch');
+        return receipt;
       }
-      const receipt=await this.save(c,actor,inv,key,command,{kind:'retest',scopeVersion:inv.scopeVersion,resources:inv.resources,eventId:command.eventId,from:command.from,to:command.to,
-        conclusion,gaps,evidenceId,rule:{metric:rule.metric,unit:rule.unit,resource,id:rule.rule_id,version:rule.version,hash:rule.snapshot_hash,configRevision:snapshot.config_revision},observations,evaluation,modelInvoked:false,actionExecuted:false},
-        conclusion==='not_improved'?'in_progress':'unconfirmed');
-      await this.authorization.authorize(c as never,actor,inv,'patch');return receipt;
+
+      // Path 2: Pre-cutover legacy investigation — native metric trigger store retired (§9.1)
+      const legacyContext = createdContext?.entry as InvestigationEntryContext | undefined;
+      if (!legacyContext?.sourceEventIds?.includes(command.eventId) || fromMs < Date.parse(legacyContext.to)) {
+        throw invalidObservation();
+      }
+      const receipt = await this.save(
+        c, actor, inv, key, command,
+        {
+          kind: 'retest',
+          source: 'legacy',
+          scopeVersion: inv.scopeVersion,
+          resources: inv.resources,
+          eventId: command.eventId,
+          from: command.from,
+          to: command.to,
+          conclusion: 'insufficient_evidence',
+          gaps: ['LEGACY_METRIC_SOURCE_RETIRED'],
+          evidenceId: null,
+          modelInvoked: false,
+          actionExecuted: false,
+        },
+        'unconfirmed',
+      );
+      await this.authorization.authorize(c as never, actor, inv, 'patch');
+      return receipt;
     });
   }
 }

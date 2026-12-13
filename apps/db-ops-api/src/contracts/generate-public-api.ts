@@ -13,7 +13,6 @@ import { InvestigationProfileSchemas } from '../investigations/profile-contracts
 import { InvestigationGovernanceSchemas } from '../investigations/governance-contracts.js';
 import { InvestigationBridgeSchemas } from '../investigations/bridge-contracts.js';
 import { SystemHttpSchemas } from '../investigations/system-http-contracts.js';
-import { metricJsonSchemas, metricPublicPaths } from './metrics/public-api.js';
 import { EventInvestigationResponse, EventInvestigationsResponse, MAX_EVENT_INVESTIGATION_IDS } from './event-investigation.js';
 import { HertzBeatCapabilities, HertzBeatMetricProfile, HertzBeatMetricQuery, HertzBeatMetricResult, HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery } from '../monitoring/hertzbeat/contract.js';
 import { hertzBeatAlertListStatuses, HertzBeatEventSchemas } from '../monitoring/hertzbeat/events-contract.js';
@@ -72,7 +71,6 @@ export function buildOpenApiDocument() {
     openapi: '3.1.0',
     info: { title: 'Slide Public API', version: '0.10' },
     paths: {
-      ...metricPublicPaths,
       ...operationsPublicPaths,
       '/api/logs/availability': { get: {
         operationId: 'getDatabaseLogAvailability', security: [{ bearerAuth: [] }],
@@ -602,7 +600,7 @@ export function buildOpenApiDocument() {
     },
     components: {
       securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } },
-      schemas: { ...PublicApiSchemas, ...metricJsonSchemas, ...operationsJsonSchemas, ...hertzBeatSchemas, EventInvestigationResponse, EventInvestigationsResponse },
+      schemas: { ...PublicApiSchemas, ...operationsJsonSchemas, ...hertzBeatSchemas, EventInvestigationResponse, EventInvestigationsResponse },
     },
   });
 }
@@ -734,7 +732,7 @@ function buildInvestigationClientTypes(): string {
 }
 
 export function buildClientTypes(): string {
-  return Object.entries({ ...metricJsonSchemas, ...operationsJsonSchemas, ...hertzBeatSchemas,
+  return Object.entries({ ...operationsJsonSchemas, ...hertzBeatSchemas,
     PlatformStatus: PublicApiSchemas.PlatformStatus, PlatformSelfCheck: PublicApiSchemas.PlatformSelfCheck,
     EventInvestigationResponse, EventInvestigationsResponse }).map(([name, schema]) => {
     const definitions = Object.entries((schema as any).$defs ?? {}) as [string,TSchema][];

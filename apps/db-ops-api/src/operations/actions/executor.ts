@@ -4,6 +4,7 @@ import { freezeInvestigationCaller } from '../../investigations/authorization.js
 import { OperationsAuthorization } from '../authorization.js';
 import { OperationsError, operationsContentHash, type ActionPlanVersion } from '../contracts.js';
 import {
+  assertDemoActionAllowed,
   assertOperationsEnabled,
   operationsFlags,
   type OperationsFlags,
@@ -116,6 +117,7 @@ export class ActionExecutor {
   }
   private async check(c: PlanConnection, e: ExecutionRecord, p: ActionPlanVersion): Promise<void> {
     assertOperationsEnabled(this.flags(), 'dispatch');
+    assertDemoActionAllowed(this.flags(), p.content.tool.name);
     if (p.state !== 'approved') throw new OperationsError('OPERATIONS_PRECONDITION_FAILED');
     const [a] = await planRows(c, 'SELECT * FROM agent_tool_approvals WHERE id=? FOR UPDATE', [
       e.approvalId,
@@ -176,6 +178,7 @@ export class ActionExecutor {
     if (+(await this.store.plans.now(c)) >= proof.validUntil)
       throw new OperationsError('OPERATIONS_EXPIRED');
     assertOperationsEnabled(this.flags(), 'dispatch');
+    assertDemoActionAllowed(this.flags(), p.content.tool.name);
   }
   async run(id: string, owner: string): Promise<void> {
     const lease = await this.store.claim(id, owner);

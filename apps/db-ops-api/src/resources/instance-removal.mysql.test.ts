@@ -28,7 +28,6 @@ import { instanceAccessLifecycle, InstanceAccessLifecycle } from './instance-acc
 import { instanceRemovalService, instanceRemovalStore, InstanceRemovalService, MysqlInstanceRemovalStore } from './instance-removal-service.js';
 import { instanceHistoryContext } from './instance-history-context.js';
 import { isManagedMonitor } from '../monitoring/hertzbeat/managed-bindings.js';
-import { monitorCollector } from '../monitor-collector.js';
 import { MysqlInstanceHostStore } from './instance-host-service.js';
 import { MysqlResourceRelationStore } from './resource-service.js';
 import { DatabaseAuditLogStore } from '../audit/audit-log.js';
@@ -74,7 +73,7 @@ describe.skipIf(!port)('instance removal / isolated MySQL', () => {
     manager = new CronManager(cronJobService, executor);
     instanceRemovalService.configure({
       stopTasks: id => manager.stopInstance(id),
-      stopCollection: id => monitorCollector.stopInstance(id),
+      stopCollection: async () => undefined,
       closeConnections: id => databaseService.removeConnection(id),
     });
   });
@@ -292,7 +291,7 @@ describe.skipIf(!port)('instance removal / isolated MySQL', () => {
     const restartedAccess = new InstanceAccessLifecycle(id => instanceRemovalStore.available(id));
     await expect(restartedAccess.assertAvailable(instanceId)).rejects.toThrow('INSTANCE_REMOVED');
     const restarted = new InstanceRemovalService(instanceRemovalStore, restartedAccess, {
-      stopTasks: id => manager.stopInstance(id), stopCollection: id => monitorCollector.stopInstance(id),
+      stopTasks: id => manager.stopInstance(id), stopCollection: async () => undefined,
       closeConnections: id => databaseService.removeConnection(id),
     });
     expect(await restarted.remove(instanceId)).toMatchObject({ success: true });

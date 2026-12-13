@@ -144,14 +144,13 @@ describe('settings navigation and routing', () => {
     expect(new URL(window.location.href).searchParams.get('source')).toBe('menu');
   });
 
-  it('keeps the monitoring settings deep link readable without mounting legacy editors', async () => {
-    const element = await renderAt('/settings/monitoring/metrics', ['metric:view', 'scoring:view']);
+  it('omits the retired monitoring template settings item and never mounts legacy editors', async () => {
+    const element = await renderAt('/settings/monitoring/analysis', ['metric:view', 'scoring:view']);
     const nav = element.shadowRoot!.querySelector('nav')!;
     expect(nav.textContent).not.toContain('监控模板');
     expect(nav.textContent).toContain('分析策略');
-    const settings = element.shadowRoot!.querySelector('metric-settings')!;
-    await vi.waitFor(() => expect(settings.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('监控配置由监控系统管理'));
-    expect(settings.shadowRoot?.querySelector('template-library')).toBeNull();
+    expect(element.shadowRoot!.querySelector('metric-settings')).toBeNull();
+    expect(element.shadowRoot!.querySelector('template-library')).toBeNull();
   });
 
   it('preserves query parameters while redirecting a legacy settings page', async () => {

@@ -4,7 +4,6 @@ import { databaseService } from '../database-service.js';
 import { allocationHash, readExecutionAllocation, taskExecutionConfiguration, type FrozenExecutionAllocation, type TaskExecutionConfiguration } from './execution-allocation.js';
 import {acknowledgeSummary, parseSummaryJson, summaryRejection, responseHash as canonicalReceiptHash} from '@slide/agent-core';
 import { createHash, randomUUID } from 'node:crypto';
-import { metricDiscoveryPage } from '../metrics/consumers/discovery.js';
 import type { Pool } from 'mysql2/promise';
 import { MONITORING_ANALYSIS_POLICY } from './model-analysis.js';
 import {
@@ -230,6 +229,25 @@ export function investigationToolContextResult(result: unknown, toolCallId: stri
     }));
     if (Buffer.byteLength(JSON.stringify(projected)) <= 16384) return JSON.stringify({ ...observation, data: projected });
   }
+function metricDiscoveryPage(definitions: Array<Record<string, unknown>>, offset = 0, limit = 64, id?: string) {
+  const selected = id ? definitions.filter(d => d.id === id) : definitions.slice(offset, offset + limit);
+  return {
+    definitions: id ? selected : selected.map(d => ({
+      id: d.id, semantic_version: d.semantic_version, meaning: d.meaning,
+      category: d.category, scope: d.scope, unit: d.unit, kind: d.kind,
+      temporality: d.temporality, dimensions: d.dimensions,
+    })),
+    metric_ids: selected.map(d => d.id),
+    discovery: {
+      detail: id ? 'definition' : 'index',
+      total: definitions.length,
+      offset: id ? null : offset,
+      limit: id ? 1 : limit,
+      next_offset: !id && offset + limit < definitions.length ? offset + limit : null,
+    },
+  };
+}
+
   if (toolName === 'query_metrics' && Array.isArray(data?.definitions)) {
     // Old durable discovery includes the whole policy/plan. Keep its hash but
     // expose a legal first page. New receipts already contain the bounded page.

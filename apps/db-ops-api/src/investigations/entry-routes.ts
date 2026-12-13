@@ -3,32 +3,39 @@ import { databaseMonitoringApp } from '../monitoring/hertzbeat/database-snapshot
 import type { TransactionConnection } from '../workflows/outbox-service.js';
 import { InvestigationAuthorization } from './authorization.js';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
-import { z } from 'zod';
 import type { ActorContext } from '../auth/actor-context.js';
 import { actorContextService } from '../auth/actor-context.js';
 import { hasPermission } from '../auth/require-permission.js';
-import { alertEventService } from '../alert-event-service.js';
-import { eventResourceAccess } from '../alert-event-access.js';
 import { dbConnection } from '../db-connection.js';
-import { authenticatedMetricConsumerService } from '../metrics/consumers/runtime.js';
-import { PolicyError } from '../metrics/policy/model.js';
+import { canReadResource } from '../resources/resource-service.js';
+import { PolicyError } from '../resources/policy-primitives.js';
 import { parseEntryContext, type InvestigationEntryContext } from './entry-contracts.js';
 import { InvestigationStoreError } from './store.js';
 import type { InvestigationSessionBridge } from './session-bridge.js';
+
+export interface EntryMetricReader {
+  observations(actor: ActorContext, query: Record<string, unknown>): Promise<unknown>;
+  query(actor: ActorContext, query: Record<string, unknown>): Promise<unknown>;
+}
 
 export async function checkEntryEvents(actor: ActorContext, context: InvestigationEntryContext) {
   if (!context.sourceEventIds.length) return;
   const live = await actorContextService.revalidateActor(actor, actor.requestId);
   if (!hasPermission(new Set(actor.permissions), 'alert:view') || !hasPermission(new Set(live.permissions), 'alert:view')) throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND');
+  const pool = dbConnection.getPool();
+  if (!pool) throw new InvestigationStoreError('INVESTIGATION_QUEUE_UNAVAILABLE');
   for (const id of context.sourceEventIds) {
-    const event = await alertEventService.getEventById(id);
-    if (!event || !await eventResourceAccess(live, event)) throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND');
-    const pool = dbConnection.getPool();
-    if (!pool) throw new InvestigationStoreError('INVESTIGATION_QUEUE_UNAVAILABLE');
+    const [eventRows] = await pool.execute<any[]>('SELECT id, instance_id FROM alert_events WHERE id = ? LIMIT 1', [id]);
+    const event = eventRows[0];
+    if (!event) throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND');
     const [rows] = await pool.execute<any[]>('SELECT payload FROM metric_trigger_episodes WHERE event_id=?', [id]);
     const payload = rows[0]?.payload;
     const ref = payload ? (typeof payload === 'string' ? JSON.parse(payload) : payload).resource
-      : { type: 'instance', id: event.instance_id };
+      : { type: 'instance', id: Number(event.instance_id) };
+    if (!ref || !Number.isSafeInteger(Number(ref.id)) || Number(ref.id) <= 0
+      || !canReadResource(live, { type: ref.type, id: Number(ref.id) })) {
+      throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND');
+    }
     if (!context.resourceRefs.some(r => r.type === ref.type && r.id === Number(ref.id)))
       throw new InvestigationStoreError('INVESTIGATION_INPUT_INVALID');
   }
@@ -54,7 +61,7 @@ function entryQueryBucketMs(from: string, to: string): number {
 
 /** Existing Investigation persistence, no admission, queue, Run or provider. */
 export async function registerInvestigationEntryRoutes(app: FastifyInstance, verify: preHandlerHookHandler,
-  bridge: InvestigationSessionBridge, metrics = authenticatedMetricConsumerService, events = checkEntryEvents) {
+  bridge: InvestigationSessionBridge, metrics?: EntryMetricReader, events = checkEntryEvents) {
   const actorKey = (a: ActorContext) => ({ kind: a.principalKind ?? 'user', id: a.userId });
   async function scopeOn(connection: TransactionConnection, actor: ActorContext, context: InvestigationEntryContext) {
     await new InvestigationAuthorization().authorize(connection, actor, {
@@ -78,23 +85,30 @@ export async function registerInvestigationEntryRoutes(app: FastifyInstance, ver
     const facts = [];
     for (const ref of context.resourceRefs) {
       const resource = { type: ref.type, id: ref.id };
-      const app = ref.type === 'instance' ? await databaseMonitoringApp(ref.id) : undefined;
-      if (app) {
-        const ids = context.metric ? [context.metric.id] : app === 'mysql' ? ['mysql.threads.connected', 'mysql.threads.running']
-          : ['postgresql.connections.total', 'postgresql.connections.by-state'];
-        try {
-          const result = await readInvestigationMetrics(actor, resource, {
-            ids, limit: 100, window: { from: Date.parse(context.from), to: Date.parse(context.to) },
-          });
-          facts.push({ ...result, source: 'hertzbeat' });
-        } catch {
-          facts.push({ source: 'hertzbeat', resource, status: 'unavailable', metrics: [] });
-        }
+      if (metrics) {
+        facts.push(context.metric
+          ? await metrics.observations(actor, { resource, metric: context.metric, dimensions: context.dimensions ?? {}, from: context.from, to: context.to, limit: 200 })
+          : await metrics.query(actor, { resource, from: context.from, to: context.to, bucket_ms: entryQueryBucketMs(context.from, context.to), history: true, view: 'core' }));
         continue;
       }
-      facts.push(context.metric
-        ? await metrics.observations(actor, { resource, metric: context.metric, dimensions: context.dimensions ?? {}, from: context.from, to: context.to, limit: 200 })
-        : await metrics.query(actor, { resource, from: context.from, to: context.to, bucket_ms: entryQueryBucketMs(context.from, context.to), history: true, view: 'core' }));
+      const app = ref.type === 'instance' ? await databaseMonitoringApp(ref.id) : undefined;
+      const ids = context.metric
+        ? [context.metric.id]
+        : app === 'mysql'
+          ? ['mysql.threads.connected', 'mysql.threads.running']
+          : app === 'postgresql'
+            ? ['postgresql.connections.total', 'postgresql.connections.by-state']
+            : undefined;
+      try {
+        const result = await readInvestigationMetrics(actor, resource, {
+          ...(ids ? { ids } : {}),
+          limit: 100,
+          window: { from: Date.parse(context.from), to: Date.parse(context.to) },
+        });
+        facts.push({ ...result, source: 'hertzbeat' });
+      } catch {
+        facts.push({ source: 'hertzbeat', resource, status: 'unavailable', metrics: [] });
+      }
     }
     await events(actor, context);
     await scope(actor, context);
@@ -111,7 +125,6 @@ export async function registerInvestigationEntryRoutes(app: FastifyInstance, ver
         catch (e) {
           if (e instanceof InvestigationStoreError) return reply.code(e.statusCode).send({ error: e.code });
           if (e instanceof PolicyError) return reply.code(e.status).send({ error: e.code });
-          if (e instanceof z.ZodError) return reply.code(400).send({ error: 'INVESTIGATION_INPUT_INVALID' });
           if (e instanceof Error && e.message === 'QUERY_FORBIDDEN') return reply.code(403).send({ error: e.message });
           if (e instanceof Error && ['QUERY_LIMIT_EXCEEDED', 'QUERY_WINDOW', 'QUERY_SERIES_COUNT'].includes(e.message)) return reply.code(400).send({ error: e.message });
           r.log.error({ code: 'INVESTIGATION_ENTRY_UNAVAILABLE', requestId: r.id }, 'Investigation entry failed');

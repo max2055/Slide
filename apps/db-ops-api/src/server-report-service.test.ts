@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { actorContextService } from './auth/actor-context.js';
 import { dbConnection } from './db-connection.js';
-import * as metricRead from './metrics/consumers/resource-api.js';
+import * as metricRead from './monitoring/hertzbeat/resource-metric-read.js';
 import * as monitorRead from './monitoring/hertzbeat/report-monitoring.js';
 import { serverDatabaseService, type ServerRow } from './server-database-service.js';
 import { scoreNetwork, scoreReachability, ServerReportService, type ServerReportEntry } from './server-report-service.js';

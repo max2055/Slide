@@ -8,14 +8,31 @@ import {
 import { investigationEntryHref } from '../controllers/investigation-entry.ts';
 import { openWorkbenchRecord } from '../workbench-position.ts';
 import { displayTime } from '../views/diagnosis-presentation.ts';
-import type { TemplateEventEvidence } from '../../../api/generated/public-api.ts';
 import { metricDisplayName } from './metric-display.ts';
 import { resourceDetailUrl, type ResourceType } from './resource-investigation-links.ts';
 import { isMetricAccessError, metricReadError, metricRequest } from './metric-api.ts';
-import { templateEventSourceLabel } from './template-event-source.ts';
 import './app-dialog.ts';
 import './app-badge.ts';
-import './template-event-close.js';
+
+type SourceAvailabilityState = 'available' | 'expired' | 'unknown';
+const sourceAvailabilityLabels: Record<SourceAvailabilityState, string> = {
+  available: '原始采样来源可用',
+  expired: '有原始采样来源已过期，事件证据仍保留',
+  unknown: '原始采样来源状态未知',
+};
+const templateEventSourceLabel = (status: SourceAvailabilityState | undefined) =>
+  sourceAvailabilityLabels[status === 'available' || status === 'expired' ? status : 'unknown'];
+
+interface OpeningSample {
+  id: string;
+  metric: { id: string; semantic_version: string };
+  observed_at?: string;
+  value: { value?: number | string };
+  unit?: string;
+  window?: { from: string; to: string };
+  quality?: { status?: string };
+  source?: string;
+}
 
 interface Condition {
   node: string;
@@ -39,7 +56,7 @@ interface Rule {
 }
 interface Telemetry {
   can_manual_close?: boolean;
-  source_availability?: TemplateEventEvidence['source_availability'];
+  source_availability?: { opening?: SourceAvailabilityState; recovery?: SourceAvailabilityState; latest?: SourceAvailabilityState };
   episode: {
     resource: {type: ResourceType; id: number | string};
     rule_id: string;
@@ -54,7 +71,7 @@ interface Telemetry {
   };
   snapshot: {
     configuration: {rules: Rule[]};
-    opening: {dimensions?: Record<string,string>; sample_ids?: string[]; samples?: TemplateEventEvidence['snapshot']['opening']['samples']};
+    opening: {dimensions?: Record<string,string>; sample_ids?: string[]; samples?: OpeningSample[]};
   };
   evaluation?: {state: string};
 }

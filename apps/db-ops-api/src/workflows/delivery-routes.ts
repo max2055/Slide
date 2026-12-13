@@ -1,4 +1,4 @@
-import { PolicyError } from '../metrics/policy/model.js';
+import { PolicyError } from '../resources/policy-primitives.js';
 import { ActorAuthenticationError } from '../auth/actor-context.js';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import { deliveryStore, type MysqlDeliveryStore } from './delivery-store.js';

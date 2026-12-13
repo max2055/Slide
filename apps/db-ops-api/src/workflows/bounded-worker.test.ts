@@ -14,24 +14,24 @@ function fixture(jobs: ClaimedJob[], concurrency = 3, heartbeat = async () => tr
 }
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
-it('starts independent notification and collection during a ten-second report, with per-worker exclusion', async () => {
+it('starts independent notification and a second general job during a ten-second report, with per-worker exclusion', async () => {
   vi.useFakeTimers();
   const { store, runtime } = fixture([job('report.occurrence', 'a')]);
   const starts: string[] = [];
   const handler = async (j: ClaimedJob) => { starts.push(j.type); if (j.type === 'report.occurrence') await new Promise(r => setTimeout(r, 10000)); };
   const first = runtime.runOnce(handler);
   await vi.advanceTimersByTimeAsync(0);
-  // enqueue after the report starts
+  // enqueue after the report starts: zombie collection lane is retired, replaced by second general slot
   const claim = store.claim as ReturnType<typeof vi.fn>;
-  const pending = [job('notification.deliver', 'b'), job('metrics.collect', 'c')];
+  const pending = [job('notification.deliver', 'b'), job('investigation.execute', 'c')];
   claim.mockImplementation(async (_owner, _lease, filter) => {
     const i = pending.findIndex(j => !filter || (filter.exclude ? !filter.types.includes(j.type) : filter.types.includes(j.type)));
     return i < 0 ? null : pending.splice(i, 1)[0];
   });
   const tick = runtime.runOnce(handler);
   await vi.advanceTimersByTimeAsync(1000);
-  expect(starts).toEqual(['report.occurrence', 'notification.deliver', 'metrics.collect']);
-  expect(claim.mock.calls.filter(c => c[2]?.exclude)).toHaveLength(1);
+  expect(starts).toEqual(['report.occurrence', 'notification.deliver', 'investigation.execute']);
+  expect(claim.mock.calls.filter(c => c[2]?.types?.includes('metrics.collect'))).toHaveLength(0);
   await vi.advanceTimersByTimeAsync(9000); await Promise.all([first, tick]);
   expect(await runtime.shutdown()).toBe(true);
 });
@@ -101,7 +101,7 @@ it('reserves the general/model slot while an uncancellable renewal is outstandin
   const renewal = new Promise<boolean>(r => { resolveRenewal = r; });
   const jobs = [job('report.occurrence', 'a'), job('analysis.dispatch', 'b')];
   const { store } = fixture(jobs, 3, () => renewal);
-  const runtime = new BoundedWorkflowRuntime(store, 'test', 3, async j => [String(j.payload.resource)], 3);
+  const runtime = new BoundedWorkflowRuntime(store, 'test', 2, async j => [String(j.payload.resource)], 3);
   const starts: string[] = [];
   const run = runtime.runOnce(async j => { starts.push(j.type); await new Promise(r => setTimeout(r, 1100)); });
   await vi.advanceTimersByTimeAsync(1500); await run;

@@ -1,6 +1,6 @@
 import { actorContextService } from '../auth/actor-context.js';
 import { canReadResource } from '../resources/resource-service.js';
-import { RefSchema } from '../metrics/policy/model.js';
+import { RefSchema } from '../resources/policy-primitives.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { ActorContext } from '../auth/actor-context.js';
 import { hasPermission, requirePermission } from '../auth/require-permission.js';

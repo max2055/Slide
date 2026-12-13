@@ -3,30 +3,33 @@ import { platformLogs } from '../platform/structured-log-evidence-adapter.js';
 import { WorkerRuntime, type ClaimedJob, type ClaimFilter, type JobExecutionContext, type WorkflowStore } from './worker-runtime.js';
 
 const notificationTypes = ['notification.deliver', 'report.notify'];
-const collectionTypes = ['metrics.collect', 'metrics.collect_now'];
 export function workflowConcurrency(env: NodeJS.ProcessEnv = process.env): 1 | 3 {
   const value = env.WORKFLOW_CONCURRENCY ?? '3';
   if (value !== '1' && value !== '3') throw new Error('WORKFLOW_CONCURRENCY_INVALID');
   return Number(value) as 1 | 3;
 }
 
-/** D1-owned fixed slots: one potential model operation, one delivery, one collector.
- * Each WorkerRuntime retains runInFlight and pending-query quarantine. No replacement
- * workers are spawned when a handler ignores cancellation. Resources are shared
- * across all lanes; FIFO admission prevents a global waiter from being starved.
- */
+/** D1-owned fixed slots: two general slots (investigations/reports/cron) and one delivery slot.
+ * Zombie native collection lane was physically retired with HertzBeat cutover. */
 export class BoundedWorkflowRuntime {
   private readonly workers: WorkerRuntime[];
   private readonly active = new Set<string[]>();
   private readonly waiting: Array<{ keys: string[]; signal: AbortSignal; enter: () => void }> = [];
   constructor(store: WorkflowStore, workerId: string, concurrency: number,
     private readonly resourcesFor: (job: ClaimedJob, context: JobExecutionContext) => Promise<string[]>, leaseSeconds = 30) {
-    if (concurrency !== 1 && concurrency !== 3) throw new Error('WORKFLOW_CONCURRENCY_INVALID');
-    const lanes: Array<{ name: string; filter?: ClaimFilter }> = concurrency === 1 ? [{ name: 'serial' }] : [
-      { name: 'general', filter: { types: [...notificationTypes, ...collectionTypes], exclude: true } },
-      { name: 'notification', filter: { types: notificationTypes, exclude: false } },
-      { name: 'collection', filter: { types: collectionTypes, exclude: false } },
-    ];
+    if (concurrency !== 1 && concurrency !== 2 && concurrency !== 3) throw new Error('WORKFLOW_CONCURRENCY_INVALID');
+    const lanes: Array<{ name: string; filter?: ClaimFilter }> = concurrency === 1
+      ? [{ name: 'serial' }]
+      : concurrency === 2
+        ? [
+          { name: 'general', filter: { types: notificationTypes, exclude: true } },
+          { name: 'notification', filter: { types: notificationTypes, exclude: false } },
+        ]
+        : [
+          { name: 'general', filter: { types: notificationTypes, exclude: true } },
+          { name: 'notification', filter: { types: notificationTypes, exclude: false } },
+          { name: 'general-2', filter: { types: notificationTypes, exclude: true } },
+        ];
     this.workers = lanes.map(lane => new WorkerRuntime({
       claim: (id, lease) => store.claim(id, lease, lane.filter),
       heartbeat: (...args) => store.heartbeat(...args),

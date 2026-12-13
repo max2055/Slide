@@ -17,20 +17,11 @@ import { readHertzBeatBindings } from './src/monitoring/hertzbeat/bindings.js';
 import { registerHertzBeatEventRoutes } from './src/monitoring/hertzbeat/events-routes.js';
 import { readHertzBeatReceiptConfig, registerHertzBeatReceiptIngest } from './src/monitoring/hertzbeat/delivery-receipts.js';
 import { SLIDE_MONITORING_CUTOVER } from './src/monitoring/hertzbeat/cutover.js';
-import { installLegacyMetricWriteRetirement } from './src/monitoring/hertzbeat/legacy-metric-retirement.js';
 import { createHertzBeatEventSync } from './src/monitoring/hertzbeat/events-sync.js';
 import { createHertzBeatReader, readHertzBeatConnection, readOrigin } from './src/monitoring/hertzbeat/transport.js';
 import { eventPollIntervalMs } from './src/monitoring/hertzbeat/events-source.js';
-import { registerResourceTriggerRead } from './src/metrics/triggers/resource-detail-routes.js';
-import { registerAlertEscalationRoute } from './src/alert-escalation-routes.js';
 import { deliveryStore } from './src/workflows/delivery-store.js';
-import { registerAlertDependencyRoutes } from './src/alert-dependency-routes.js';
-import { registerTemplateGovernanceRoutes } from './src/metrics/templates/governance-routes.js';
-import { registerTemplateAuthoringRoutes } from './src/metrics/templates/authoring-routes.js';
-import { registerDiscoveryRoutes } from './src/metrics/templates/discovery-routes.js';
-import { registerAlertListRoute } from './src/alert-list-route.js';
 import { registerMaintenanceRoutes } from './src/maintenance-routes.js';
-import { registerEventReadRoutes, requireEventAccess } from './src/alert-event-access.js';
 import { excludeActionJobs } from './src/operations/actions/worker.js';
 import { createOperationsComposition } from './src/operations/composition.js';
 import { investigationBudgetConfiguration } from './src/investigations/session-bridge.js';
@@ -86,13 +77,8 @@ import { instanceDatabaseService } from './src/instance-database-service.js';
 import { llmDatabaseService } from './src/llm-database-service.js';
 import { publicLLMProvider } from './src/llm/public-provider.js';
 import { resolveProviderFromBaseUrl, getProvider } from './src/llm/provider-catalog.js';
-import { alertDatabaseService, resolveAlertTarget } from './src/alert-database-service.js';
-import { alertRuleTemplateService } from './src/alert-rule-template-service.js';
-import { metricsDatabaseService } from './src/metrics-database-service.js';
-import { metricConsumerService } from './src/metrics/consumers/runtime.js';
-import { resourceMetricRead } from './src/metrics/consumers/resource-api.js';
-import { PolicyError } from './src/metrics/policy/model.js';
-import { metricConfigurationService } from './src/metrics/config/routes.js';
+import { resourceMetricRead } from './src/monitoring/hertzbeat/resource-metric-read.js';
+import { PolicyError } from './src/resources/policy-primitives.js';
 import { databaseService } from './src/database-service.js';
 import { getOracleClientStatus, initializeOracleClient } from './src/oracle-client.js';
 import { llmService } from './src/llm-service.js';
@@ -130,21 +116,13 @@ import { notificationService } from './src/notification-service.js';
 import { schemaService } from './src/schema-service.js';
 import { schemaDatabaseService } from './src/schema-database-service.js';
 import { topsqlAnalysisService } from './src/topsql-analysis-service.js';
-import { alertRCAService } from './src/alert-rca-service.js';
 import { faultDiagnosisService } from './src/fault-diagnosis-service.js';
 import { analysisDispatchStore } from './src/analysis/analysis-runtime.js';
 import { registerAnalysisDispatchHandler } from './src/analysis/analysis-dispatch-handler.js';
 import { authorizeAnalysisRequest, analysisConfigurationVersion } from './src/analysis/analysis-identity.js';
 import { createAnalysisRecoveryJob, registerAnalysisRecoveryHandler } from './src/analysis/analysis-recovery-schedule.js';
 import { parseFaultDiagnosisInstanceId } from './src/fault-diagnosis-route-input.js';
-import { metricRegistry } from './src/metric-registry.js';
-import { metricDatabaseService, type MetricTargetType } from './src/metric-database-service.js';
-import { baselineCalculator } from './src/baseline-calculator.js';
-import { alertEscalationService } from './src/alert-escalation-service.js';
-import { alertSilenceService } from './src/alert-silence-service.js';
 import { maintenanceWindowService } from './src/maintenance-window-service.js';
-import { alertEventService } from './src/alert-event-service.js';
-import { capacityPredictor, assertPredictionHorizon, PredictionHorizonError } from './src/capacity-predictor.js';
 import { aiAnalysisDatabaseService } from './src/ai-analysis-database-service.js';
 import { analysisAccessSql, canReadAnalysis } from './src/analysis/analysis-access.js';
 import { aiAnalysisConfigService } from './src/ai-analysis-config-service.js';
@@ -153,11 +131,9 @@ import { scoringConfigService } from './src/scoring-config-service.js';
 import { brandingConfigService } from './src/branding-config-service.js';
 import { consistencyChecker } from './src/consistency-checker.js';
 import { userPreferenceService } from './src/user-preference-service.js';
-import { collectionCapabilityTracker } from './src/collection-capabilities.js';
 import { assertReportTarget } from './src/report-target.js';
 import { resourceService, canReadResource } from './src/resources/resource-service.js';
 import { capabilityService } from './src/resources/capability-service.js';
-import { observationService } from './src/resources/observation-service.js';
 import { instanceHostService } from './src/resources/instance-host-service.js';
 import { registerInstanceHostRoutes } from './src/instance-host-routes.js';
 import { instanceDiagnosticContextService } from './src/instance-diagnostic-context-service.js';
@@ -213,12 +189,6 @@ import { agentSecurityPolicyService } from './src/security/agent-security-policy
 import { registerNetworkDeviceRoutes } from './src/network-devices/network-device-routes.js';
 import { configBackupScheduler } from './src/network-devices/config-backup-scheduler.js';
 import { registerResourceRoutes } from './src/resources/resource-routes.js';
-import { registerMetricConsumerRoutes } from './src/metrics/consumers/routes.js';
-import { registerMetricConfigurationRoutes } from './src/metrics/config/routes.js';
-import { registerMetricPolicyRoutes } from './src/metrics/policy/routes.js';
-import { upgradeMonitoringBindings } from './src/metrics/templates/upgrade-bindings.js';
-import { registerMetricTemplateRoutes } from './src/metrics/templates/routes.js';
-import { registerTemplateTriggerRoutes } from './src/metrics/triggers/routes.js';
 import { registerEvidenceRoutes } from './src/evidence/evidence-api.js';
 import { registerEvidenceEvaluationRoutes } from './src/evidence/evidence-evaluation-api.js';
 import { registerPlatformStatusRoutes } from './src/platform/platform-status-service.js';
@@ -291,8 +261,6 @@ async function start() {
   await new MigrationRunner(pool as any).run();
   console.log('✅ Schema migration ledger is current');
   await migrateNotificationCredentials(pool);
-  const upgradedBindings = await upgradeMonitoringBindings(pool);
-  if (upgradedBindings > 0) console.info(`[Metrics] Migrated ${upgradedBindings} monitoring bindings`);
   instanceAccessLifecycle.configure(id => instanceRemovalStore.available(id));
 
   if (pool) {
@@ -417,7 +385,6 @@ async function start() {
   // 初始化 LLM 服务（加载已启用的提供商）
   await llmService.initialize();
 
-  await metricRegistry.initialize();
   databaseService.enableOnDemandConnections(createRegisteredInstanceLoader());
   apiInitialized = true;
   };
@@ -480,18 +447,6 @@ async function start() {
   if (hertzBeatEventOptions && hertzBeatReceiptConfig) {
     registerHertzBeatReceiptIngest(fastify, hertzBeatEventOptions.sourceId, hertzBeatEventOptions.pool, hertzBeatReceiptConfig);
   }
-  await registerMetricConsumerRoutes(fastify, verifyToken);
-  await registerResourceTriggerRead(fastify, verifyToken);
-  await fastify.register(async app => {
-    installLegacyMetricWriteRetirement(app, verifyToken);
-    await registerMetricPolicyRoutes(app, verifyToken);
-    await registerMetricConfigurationRoutes(app, verifyToken);
-    await registerMetricTemplateRoutes(app, verifyToken);
-    await registerTemplateAuthoringRoutes(app, verifyToken);
-    await registerDiscoveryRoutes(app, verifyToken);
-    await registerTemplateTriggerRoutes(app, verifyToken);
-    await registerTemplateGovernanceRoutes(app, verifyToken);
-  });
   const observePlatformQueue = () => new MysqlWorkflowStore(() => dbConnection.getPool() as any).observeQueue();
   await installPlatformObservation(fastify, verifyToken, undefined, observePlatformQueue, () => systemComposition!.observation());
   registerPlatformStatusRoutes(fastify, verifyToken, observePlatformQueue, hertzBeatEventOptions, () => ({
@@ -987,61 +942,7 @@ async function start() {
     return reply.send({ models: provider.models.map(m => ({ id: m.id, name: m.name })) });
   });
 
-  async function requireAlertAccess(request: any, reply: any, alertId: number, minLevel: 'read-only' | 'read-write' = 'read-only') {
-    const alert = await alertDatabaseService.getAlertAccessTarget(alertId);
-    if (!alert) {
-      reply.code(404).send({ error: '告警不存在' });
-      return null;
-    }
-    const permissions = new Set<string>(Array.isArray(request.user?.permissions) ? request.user.permissions : []);
-    const resolved = resolveAlertTarget(alert);
-    const boundary = request.user?.resourceBoundary;
-    const isUnrestrictedAdmin = permissions.has('*') && !boundary;
-    let targetAllowed = false;
-    if (resolved.anomaly) {
-      targetAllowed = isUnrestrictedAdmin;
-    } else if (resolved.target_type === 'network_device') {
-      targetAllowed = hasPermission(permissions, minLevel === 'read-only' ? 'network_devices:view' : 'network_devices:manage')
-        && (!boundary?.networkDeviceIds || boundary.networkDeviceIds.includes(resolved.network_device_id!));
-    } else if (resolved.target_type === 'server') {
-      targetAllowed = hasPermission(permissions, minLevel === 'read-only' ? 'servers:view' : 'servers:manage')
-        && (!boundary?.serverIds || boundary.serverIds.includes(resolved.server_id!));
-    } else if (resolved.target_type === 'instance') {
-      targetAllowed = hasInstanceAccess(request.user, resolved.instance_id!, minLevel);
-    }
-    if (!targetAllowed) {
-      reply.code(404).send({ error: '告警不存在' });
-      return null;
-    }
-    return alert;
-  }
-
-  // 告警列表
-  await registerAlertListRoute(fastify,verifyToken);
-
-  // 确认告警（历史归档只读保护：Slide 告警已归档，拒绝状态修改）
-  fastify.post('/api/alerts/:id/read', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      if (!await requireAlertAccess(request, reply, Number(id), 'read-write')) return reply;
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) { return reply.code(500).send({ error: error.message }); }
-  });
-
-  fastify.delete('/api/alerts', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      if (!hasUnrestrictedInstanceAccess((request as any).user)) {
-        return reply.code(403).send({ error: '清除全局告警需要不受限的实例管理权限' });
-      }
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) {
-      return reply.code(500).send({ error: '清除告警失败：' + error.message });
-    }
-  });
-
-  // 监控指标
+  // 监控指标（统一由 HertzBeat 提供）
   fastify.get('/api/metrics/:instanceId', { preHandler: [verifyToken, requirePermission('metric:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
     const { instanceId } = request.params as any;
     try {
@@ -1136,36 +1037,6 @@ async function start() {
     } catch (error: any) {
       const code = error?.message === 'RESOURCE_FORBIDDEN' ? 404 : error?.message?.startsWith('CAPABILITY_') ? 400 : 500;
       return reply.code(code).send({ error: error?.message || 'Capability update failed' });
-    }
-  });
-
-  fastify.get('/api/resources/:type/:id/observations/:metricId', { preHandler: [verifyToken] }, async (request, reply) => {
-    try {
-      const { type, id, metricId } = request.params as { type: 'instance' | 'server' | 'network_device'; id: string; metricId: string };
-      const { validForMs, from, to, limit } = request.query as { validForMs?: string; from?: string; to?: string; limit?: string };
-      const validity = validForMs === undefined ? 300_000 : Number(validForMs);
-      if (!['instance', 'server', 'network_device'].includes(type) || !Number.isInteger(Number(id)) || !metricId || !Number.isFinite(validity) || validity < 1 || validity > 86_400_000) {
-        return reply.code(400).send({ error: 'Invalid observation query' });
-      }
-      if (from !== undefined || to !== undefined || limit !== undefined) {
-        const fromAt = new Date(String(from));
-        const toAt = new Date(String(to));
-        const parsedLimit = limit === undefined ? undefined : Number(limit);
-        if (!from || !to || Number.isNaN(fromAt.getTime()) || Number.isNaN(toAt.getTime()) || (parsedLimit !== undefined && (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 1_000))) {
-          return reply.code(400).send({ error: 'Invalid observation range query' });
-        }
-        const observations = await observationService.range((request as any).user, { type, id: Number(id) }, metricId, {
-          from: fromAt, to: toAt, validForMs: validity, limit: parsedLimit,
-        });
-        return reply.send({ observations });
-      }
-      const observation = await observationService.latest((request as any).user, { type, id: Number(id) }, metricId, { validForMs: validity });
-      return reply.send({ observation });
-    } catch (error: any) {
-      if (error instanceof ActorAuthenticationError) return reply.code(401).send({ error: 'AUTH_REQUIRED' });
-      if (error instanceof PolicyError) return reply.code(error.status).send({ error: error.code });
-      const code = error?.message === 'RESOURCE_FORBIDDEN' ? 404 : error?.message === 'METRIC_ID_UNSUPPORTED' || error?.message === 'OBSERVATION_RANGE_INVALID' ? 400 : 500;
-      return reply.code(code).send({ error: error?.message || 'Observation lookup failed' });
     }
   });
 
@@ -2376,16 +2247,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 获取容量历史趋势
-  fastify.get('/api/database/instances/:id/capacity/history', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only'), instanceHistoryContext] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const hours = Number((request.query as any)?.hours) || 168; // 默认 7 天
-      const history = await metricsDatabaseService.getCapacityHistory(Number(id), hours);
-      return reply.send({ history });
-    } catch {
-      return reply.code(503).send({ error: 'SOURCE_CAPACITY_HISTORY_READ_FAILED' });
-    }
+  // 获取容量历史趋势（已随 HertzBeat 切换退役）
+  fastify.get('/api/database/instances/:id/capacity/history', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only'), instanceHistoryContext] }, async (_request, reply) => {
+    return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER });
   });
 
   // ========== 健康评分和采集能力 API (Phase 105) ==========
@@ -2423,21 +2287,11 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     },
   });
 
-  // 获取实例的采集能力状态
+  // 获取实例的采集能力状态（已随 HertzBeat 切换退役）
   fastify.get('/api/database/instances/:id/collection-capabilities', {
     preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        const instance = await instanceDatabaseService.getInstanceById(Number(id));
-        if (!instance) {
-          return reply.code(404).send({ error: '实例不存在' });
-        }
-        const capabilities = collectionCapabilityTracker.getCapabilities(Number(id), instance.db_type);
-        return reply.send(capabilities);
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
+    handler: async (_request, reply) => {
+      return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER });
     },
   });
 
@@ -3076,195 +2930,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // ========== 告警规则管理 API ==========
-
-  function parseAlertRuleInstanceIds(value: unknown): number[] | null {
-    if (value == null) return null;
-    let parsed = value;
-    if (typeof value === 'string') {
-      try { parsed = JSON.parse(value); } catch { return []; }
-    }
-    return Array.isArray(parsed) ? parsed.map(Number) : [];
-  }
-
-  function validateAlertRuleInstanceIds(request: any, reply: any, value: unknown): number[] | null | undefined {
-    const ids = parseAlertRuleInstanceIds(value);
-    if (ids === null) {
-      if (!hasUnrestrictedInstanceAccess(request.user)) {
-        reply.code(403).send({ error: '创建全实例告警规则需要不受限的实例管理权限' });
-        return undefined;
-      }
-      return null;
-    }
-    const uniqueIds = [...new Set(ids)];
-    if (uniqueIds.length === 0 || uniqueIds.length > 100
-      || !uniqueIds.every((id) => Number.isSafeInteger(id) && id > 0)) {
-      reply.code(400).send({ error: 'instance_ids 必须为 1-100 个正整数' });
-      return undefined;
-    }
-    if (!uniqueIds.every((id) => hasInstanceAccess(request.user, id, 'read-write'))) {
-      reply.code(403).send({ error: '无权以读写级别访问一个或多个目标实例' });
-      return undefined;
-    }
-    return uniqueIds;
-  }
-
-  function filterAlertRulesForActor(actor: any, rules: any[]): any[] {
-    return rules.filter((rule) => {
-      const ids = parseAlertRuleInstanceIds(rule.instance_ids);
-      return ids === null || (ids.length > 0 && ids.every((id) => hasInstanceAccess(actor, id, 'read-only')));
-    });
-  }
-
-  async function requireAlertRuleAccess(request: any, reply: any, ruleId: number) {
-    const rule = await alertDatabaseService.getRuleById(ruleId);
-    if (!rule) {
-      reply.code(404).send({ error: '告警规则不存在' });
-      return null;
-    }
-    const ids = parseAlertRuleInstanceIds(rule.instance_ids);
-    const allowed = ids === null
-      ? hasUnrestrictedInstanceAccess(request.user)
-      : ids.length > 0 && ids.every((id) => hasInstanceAccess(request.user, id, 'read-write'));
-    if (!allowed) {
-      reply.code(404).send({ error: '告警规则不存在' });
-      return null;
-    }
-    return rule;
-  }
-
-  // 获取告警规则列表
-  fastify.get('/api/alert-rules', {
-    preHandler: [verifyToken, requirePermission('alert:view')],
-    handler: async (request, reply) => {
-      try {
-        const { enabled } = request.query as { enabled?: 'true' | 'false' };
-        const rules = await alertDatabaseService.getAlertRules(
-          enabled === 'true' || enabled === 'false' ? enabled === 'true' : undefined
-        );
-        return reply.send(filterAlertRulesForActor((request as any).user, rules));
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 创建告警规则（本地告警评估已退役：规则统一由 HertzBeat 管理，仅保留历史只读查询）
-  fastify.post('/api/alert-rules', {
-    preHandler: [verifyToken, requirePermission('alert:manage')],
-    handler: async (request, reply) => {
-      try {
-        const data = (request.body ?? {}) as any;
-        const instanceIds = validateAlertRuleInstanceIds(request, reply, data.instance_ids ?? null);
-        if (instanceIds === undefined) return reply;
-        reply.header('Cache-Control', 'private, no-store');
-        return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 更新告警规则（本地告警评估已退役）
-  fastify.put('/api/alert-rules/:id', {
-    preHandler: [verifyToken, requirePermission('alert:manage')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        const data = (request.body ?? {}) as any;
-        const existingRule = await requireAlertRuleAccess(request, reply, Number(id));
-        if (!existingRule) return reply;
-        if (data.instance_ids !== undefined) {
-          const instanceIds = validateAlertRuleInstanceIds(request, reply, data.instance_ids);
-          if (instanceIds === undefined) return reply;
-        }
-        reply.header('Cache-Control', 'private, no-store');
-        return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 删除告警规则（保留历史规则只读归档）
-  fastify.delete('/api/alert-rules/:id', {
-    preHandler: [verifyToken, requirePermission('alert:manage')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        if (!await requireAlertRuleAccess(request, reply, Number(id))) return reply;
-        reply.header('Cache-Control', 'private, no-store');
-        return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // ========== 告警模板 API ==========
-
-  // 获取告警模板列表
-  fastify.get('/api/alert-rule-templates', {
-    preHandler: [verifyToken, requirePermission('alert:view')],
-    handler: async (request, reply) => {
-      try {
-        const { target_type, enabled } = request.query as { target_type?: string; enabled?: 'true' | 'false' };
-        const templates = await alertRuleTemplateService.listTemplates({
-          target_type: target_type || undefined,
-          enabled: enabled === 'true' || enabled === 'false' ? enabled === 'true' : undefined,
-        });
-        return reply.send(templates);
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 获取单个告警模板
-  fastify.get('/api/alert-rule-templates/:id', {
-    preHandler: [verifyToken, requirePermission('alert:view')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        const template = await alertRuleTemplateService.getTemplate(Number(id));
-        if (!template) {
-          return reply.code(404).send({ error: '模板不存在' });
-        }
-        return reply.send(template);
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 创建告警模板（本地告警评估已退役）
-  fastify.post('/api/alert-rule-templates', {
-    preHandler: [verifyToken, requirePermission('alert:manage')],
-    handler: async (_request, reply) => {
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    }
-  });
-
-  // 更新告警模板（本地告警评估已退役）
-  fastify.put('/api/alert-rule-templates/:id', {
-    preHandler: [verifyToken, requirePermission('alert:manage')],
-    handler: async (_request, reply) => {
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    }
-  });
-
-  // 删除告警模板（本地告警评估已退役）
-  fastify.delete('/api/alert-rule-templates/:id', {
-    preHandler: [verifyToken, requirePermission('alert:manage')],
-    handler: async (_request, reply) => {
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    }
-  });
-
-  // 告警引擎状态（已退役：告警规则评估统一由 HertzBeat 承担）
+  // 告警规则管理、模板与引擎已统一迁移至 HertzBeat
   fastify.get('/api/alert-engine/status', {
     preHandler: [verifyToken, requirePermission('alert:view')],
     handler: async (_request, reply) => {
@@ -3579,20 +3245,8 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
             break;
 
           case 'alert_rca':
-            if (!related_id) {
-              return reply.code(400).send({ error: '告警 RCA 需要 related_id (alert_id)' });
-            }
-            const rcaResult = await alertRCAService.analyzeAlert(related_id, 'manual', (request as any).user);
-            if (rcaResult.investigationId) {
-              return reply.code(202).send({ id: rcaResult.investigationId, investigationId: rcaResult.investigationId,
-                requestId: rcaResult.requestId, status: rcaResult.status ?? 'pending' });
-            }
-            if (!rcaResult.success) {
-              return reply.code(500).send({ error: rcaResult.error });
-            }
-            analysisId = rcaResult.analysisId!;
-            rcaSessionKey = rcaResult.sessionKey;
-            break;
+          case 'capacity_prediction':
+            return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER, message: '原内置告警 RCA 与容量预测已随监控切换退役，请通过 HertzBeat 事件中心或调查入口发起分析' });
 
           case 'fault_diagnosis':
             const diagnosisResult = await faultDiagnosisService.diagnoseInstance((request as any).user, faultInstanceId);
@@ -3601,17 +3255,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
             }
             return reply.send({ id: diagnosisResult.analysisId, status: diagnosisResult.status, cached: diagnosisResult.cached,
               session_key: `diagnosis-${diagnosisResult.analysisId}` });
-
-          case 'capacity_prediction': {
-            const body = request.body as any;
-            if (!body.metric) {
-              return reply.code(400).send({ error: '容量预测需要 metric 参数' });
-            }
-            const { horizon = '30d' } = body;
-            assertPredictionHorizon(horizon);
-            const predictResult = await capacityPredictor.predict(instance_id, body.metric, horizon);
-            return reply.send({ success: true, result: predictResult });
-          }
 
           default:
             return reply.code(400).send({ error: `不支持的分析类型: ${analysis_type}` });
@@ -3625,7 +3268,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
           || (analysis_type in sessionKeyPrefix ? `${sessionKeyPrefix[analysis_type]}-${analysisId}` : undefined);
         return reply.send({ id: analysisId, status: "pending", session_key });
       } catch (error: any) {
-        return reply.code(error instanceof PredictionHorizonError ? 400 : 500).send({ error: error.message });
+        return reply.code(500).send({ error: error.message });
       }
     }
   });
@@ -3849,11 +3492,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
           const reanalyzeId = await topsqlAnalysisService.reanalyzeSlowQuery(existing.related_id, existing.instance_id!, 'manual', (request as any).user, existing.status === 'unknown' ? existing.id : undefined);
           reply.send({ id: reanalyzeId, status: 'pending', message: '重新分析任务已提交' });
         } else if (existing.analysis_type === 'alert_rca' && existing.related_id) {
-          const rcaResult = await alertRCAService.analyzeAlert(existing.related_id, 'manual', (request as any).user, existing.status === 'unknown' ? existing.id : undefined);
-          if (!rcaResult.success) {
-            return reply.code(500).send({ error: rcaResult.error });
-          }
-          reply.send({ id: rcaResult.analysisId, status: 'pending', message: '重新分析任务已提交' });
+          return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER, message: '原内置告警 RCA 已随监控切换退役' });
         } else if (existing.analysis_type === 'fault_diagnosis') {
           const diagnosisResult = await faultDiagnosisService.diagnoseInstance((request as any).user, faultInstanceId, existing.status === 'unknown' ? existing.id : undefined);
           if (!diagnosisResult.success) {
@@ -4025,7 +3664,14 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         }
 
         const results: Array<{ slow_query_id: number; analysis_id: number; pre_audit_results: any[] }> = [];
-        const slowQueries = await metricsDatabaseService.getSlowQueries(instance_id, 1000);
+        const pool = dbConnection.getPool();
+        if (!pool) return reply.code(503).send({ error: 'DATABASE_UNAVAILABLE' });
+        const placeholders = slow_query_ids.map(() => '?').join(',');
+        const [slowQueryRows] = await pool.execute<any[]>(
+          `SELECT id, sql_text FROM slow_queries WHERE instance_id = ? AND id IN (${placeholders})`,
+          [instance_id, ...slow_query_ids],
+        );
+        const slowQueries = slowQueryRows as Array<{ id: number; sql_text: string }>;
         for (const sqId of slow_query_ids) {
           // 获取慢查询 SQL 文本
           const sq = slowQueries.find((q) => q.id === sqId);
@@ -4049,62 +3695,15 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 容量预测（单指标）
+  // 容量预测（已随 HertzBeat 监控切换退役）
   fastify.get('/api/ai/capacity/predict', {
     preHandler: [verifyToken, requirePermission('capacity:view')],
-    handler: async (request, reply) => {
-      try {
-        const { instance_id: raw_id, instanceId: raw_camel, metric, horizon = '30d' } = request.query as {
-          instance_id?: string;
-          instanceId?: string;
-          metric: string;
-          horizon?: '7d' | '30d' | '90d';
-        };
-
-        const instance_id = raw_id || raw_camel;
-        if (!instance_id) {
-          return reply.code(400).send({ error: '缺少必要参数：instance_id' });
-        }
-        if (!hasInstanceAccess((request as any).user, Number(instance_id), 'read-only')) {
-          return reply.code(403).send({ error: '无权访问该实例' });
-        }
-
-        assertPredictionHorizon(horizon);
-
-        const result = await capacityPredictor.predict(Number(instance_id), metric, horizon);
-        reply.send(result);
-      } catch (error: any) {
-        reply.code(error instanceof PredictionHorizonError ? 400 : 500).send({ error: error.message });
-      }
-    }
+    handler: async (_request, reply) => reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER }),
   });
 
-  // 容量预测（全指标）
   fastify.get('/api/ai/capacity/predict/all', {
     preHandler: [verifyToken, requirePermission('capacity:view')],
-    handler: async (request, reply) => {
-      try {
-        const { instance_id: raw_id, instanceId: raw_camel, horizon = '30d' } = request.query as {
-          instance_id?: string;
-          instanceId?: string;
-          horizon?: '7d' | '30d' | '90d';
-        };
-
-        const instance_id = raw_id || raw_camel;
-        if (!instance_id) {
-          return reply.code(400).send({ error: '缺少必要参数：instance_id' });
-        }
-        if (!hasInstanceAccess((request as any).user, Number(instance_id), 'read-only')) {
-          return reply.code(403).send({ error: '无权访问该实例' });
-        }
-
-        assertPredictionHorizon(horizon);
-        const results = await capacityPredictor.predictAll(Number(instance_id), horizon);
-        reply.send(results);
-      } catch (error: any) {
-        reply.code(error instanceof PredictionHorizonError ? 400 : 500).send({ error: error.message });
-      }
-    }
+    handler: async (_request, reply) => reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER }),
   });
 
   // ========== 日志分析 API ==========
@@ -4412,357 +4011,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   // Phase 06 新增 API 路由
   // ========================================
 
-  // --- 指标注册表 (4 条) ---
-  const metricTargetType = (value: unknown): MetricTargetType | null => {
-    const normalized = value ?? 'instance';
-    return normalized === 'instance' || normalized === 'server' || normalized === 'network_device'
-      ? normalized
-      : null;
-  };
-
-  fastify.get('/api/metrics/registry', { preHandler: [verifyToken, requirePermission('metric:view')] }, async (request, reply) => {
-    try {
-      const { target_type } = request.query as { target_type?: string };
-      const metrics = target_type
-        ? metricRegistry.getByTargetType(target_type)
-        : metricRegistry.getAll();
-      return reply.send(metrics);
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.get('/api/metrics/registry/:id', { preHandler: [verifyToken, requirePermission('metric:view')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const targetType = metricTargetType((request.query as { target_type?: string }).target_type);
-      if (!targetType) return reply.code(400).send({ error: '无效的指标目标类型' });
-      const metric = metricRegistry.getById(id, targetType);
-      if (!metric) {
-        return reply.code(404).send({ error: `指标 ${id} 未找到` });
-      }
-      return reply.send(metric);
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.get('/api/metrics/registry/db-types/:type', { preHandler: [verifyToken, requirePermission('metric:view')] }, async (request, reply) => {
-    try {
-      const { type } = request.params as any;
-      const metrics = metricRegistry.getByDbType(type);
-      return reply.send(metrics);
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  // --- 指标注册表写操作（已随 HertzBeat 监控切换退役，保留只读查询） ---
-  fastify.post('/api/metrics/registry', { preHandler: [verifyToken, requirePermission('metric:write')] }, async (_request, reply) => {
-    reply.header('Cache-Control', 'private, no-store');
-    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-  });
-
-  fastify.put('/api/metrics/registry/:id', { preHandler: [verifyToken, requirePermission('metric:write')] }, async (_request, reply) => {
-    reply.header('Cache-Control', 'private, no-store');
-    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-  });
-
-  fastify.delete('/api/metrics/registry/:id', { preHandler: [verifyToken, requirePermission('metric:write')] }, async (_request, reply) => {
-    reply.header('Cache-Control', 'private, no-store');
-    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-  });
-
-  // --- AI 采集 SQL 生成（已随 HertzBeat 监控切换退役） ---
-  fastify.post('/api/metrics/generate-sql', {
-    preHandler: [verifyToken, requirePermission('metric:write')],
-  }, async (request, reply) => {
-    const body = request.body as { instance_id?: unknown } | null;
-    if (body?.instance_id !== undefined && body?.instance_id !== null) {
-      const instanceId = Number(body.instance_id);
-      if (Number.isSafeInteger(instanceId) && instanceId > 0
-        && !hasInstanceAccess((request as any).user, instanceId, 'read-only')) {
-        return reply.code(403).send({ error: '无权访问该实例' });
-      }
-    }
-    reply.header('Cache-Control', 'private, no-store');
-    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-  });
-
-  // --- 基线计算 (2 条) ---
-  fastify.post('/api/baseline/compute', { preHandler: [verifyToken, requirePermission('baseline:manage'), requireUnrestrictedInstanceAccess()] }, async (request, reply) => {
-    try {
-      const result = await baselineCalculator.computeAllBaselines();
-      return reply.send({ success: true, ...result });
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.get('/api/baseline/:instanceId/:metricName', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
-    try {
-      const { instanceId, metricName } = request.params as any;
-      const baseline = await baselineCalculator.getCachedBaseline(Number(instanceId), metricName);
-      if (!baseline) {
-        return reply.code(404).send({ error: '基线未找到' });
-      }
-      return reply.send(baseline);
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  // 基线调度管理
-  fastify.get('/api/baseline/schedule', { preHandler: [verifyToken, requirePermission('baseline:view')] }, async (request, reply) => {
-    return reply.send({
-      computeCron: '0 2 * * *',
-      cleanupCron: '0 3 * * 0',
-      computeDescription: '每天凌晨 2 点自动计算所有实例 x 指标的基线',
-      cleanupDescription: '每周日凌晨 3 点清理过期基线（保留 30 天）',
-    });
-  });
-
-  // --- 升级规则 (5 条：保留历史只读查询，写操作与自动升级检查已随 HertzBeat 切换退役) ---
-  fastify.get('/api/alerts/escalation/rules', { preHandler: [verifyToken, requirePermission('alert:view')] }, async (request, reply) => {
-    try {
-      const rules = await alertEscalationService.getEscalationRules();
-      return reply.send(rules);
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.post('/api/alerts/escalation/rules', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (_request, reply) => {
-    reply.header('Cache-Control', 'private, no-store');
-    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-  });
-
-  fastify.put('/api/alerts/escalation/rules/:id', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (_request, reply) => {
-    reply.header('Cache-Control', 'private, no-store');
-    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-  });
-
-  fastify.delete('/api/alerts/escalation/rules/:id', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (_request, reply) => {
-    reply.header('Cache-Control', 'private, no-store');
-    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-  });
-
-  fastify.post('/api/alerts/escalation/check', { preHandler: [verifyToken, requirePermission('alert:manage'), requireUnrestrictedInstanceAccess()] }, async (_request, reply) => {
-    reply.header('Cache-Control', 'private, no-store');
-    return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-  });
-
-  await registerAlertEscalationRoute(fastify, verifyToken, { retired: true });
-
-  await registerAlertDependencyRoutes(fastify, verifyToken);
   await registerMaintenanceRoutes(fastify, verifyToken);
-
-  // --- 静默期 (4 条) ---
-  fastify.get('/api/silence', { preHandler: [verifyToken] }, async (request, reply) => {
-    try {
-      const silences = await alertSilenceService.getActiveSilences(
-        undefined,
-        getAccessibleInstanceIds((request as any).user),
-      );
-      return reply.send(silences);
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.post('/api/silence', { preHandler: [verifyToken, requirePermission('silence:manage')] }, async (request, reply) => {
-    try {
-      const check = strictBody(request.body as Record<string, unknown>,
-        ['instance_id', 'metric_name', 'duration_minutes'], 'POST /api/silence');
-      if (check.error) return reply.code(400).send(check.error);
-      const { instance_id: instance, metric_name: metricName, duration_minutes: duration } = check.body;
-      const instanceId = typeof instance === 'number' || typeof instance === 'string' ? Number(instance) : NaN;
-      const durationMinutes = typeof duration === 'number' || typeof duration === 'string' ? Number(duration) : NaN;
-      if (!Number.isSafeInteger(instanceId) || instanceId <= 0 ||
-          typeof metricName !== 'string' || !metricName.trim() || [...metricName].length > 100 ||
-          !Number.isSafeInteger(durationMinutes) || durationMinutes <= 0 || durationMinutes > 2_147_483_647) {
-        return reply.code(400).send({ success: false, error: '需要有效的实例、指标名称和正整数静默分钟数' });
-      }
-      if (!hasInstanceAccess((request as any).user, instanceId, 'read-write')) {
-        return reply.code(403).send({ error: '无权以读写级别访问该实例' });
-      }
-      const result = await alertSilenceService.silence(instanceId, metricName, durationMinutes);
-      if (!result.success) return reply.code(503).send({ success: false, error: '静默服务暂不可用' });
-      return reply.send(result);
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.delete('/api/silence/:id', { preHandler: [verifyToken, requirePermission('silence:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const instanceId = await alertSilenceService.getSilenceInstanceId(Number(id));
-      if (instanceId === null || !hasInstanceAccess((request as any).user, instanceId, 'read-write')) {
-        return reply.code(404).send({ error: '静默记录不存在' });
-      }
-      const result = await alertSilenceService.clearSilence(Number(id));
-      if (!result.success) {
-        if (result.error === '静默记录不存在') return reply.code(404).send(result);
-        return reply.code(503).send({ success: false, error: '静默服务暂不可用' });
-      }
-      return reply.send(result);
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.post('/api/silence/cleanup', { preHandler: [verifyToken, requirePermission('silence:manage')] }, async (request, reply) => {
-    try {
-      if (!hasUnrestrictedInstanceAccess((request as any).user)) {
-        return reply.code(403).send({ error: '清理全局静默记录需要不受限的实例管理权限' });
-      }
-      const count = await alertSilenceService.cleanupExpiredSilences();
-      return reply.send({ cleaned: count });
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  await registerEventReadRoutes(fastify,verifyToken);
-  // --- 事件管理 (10 条) ---
-  async function requireAlertEventAccess(request: any, reply: any, eventId: number, minLevel: 'read-only' | 'read-write' = 'read-only') {
-    return requireEventAccess(request,reply,eventId,minLevel);
-  }
-
-
-
-
-
-
-
-  // 历史归档聚合事件写保护：保留认证、权限与目标范围校验，禁止新建、修改、状态流转或删除
-  fastify.post('/api/alerts/events', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const body = request.body as any;
-      const instanceId = Number(body?.instance_id);
-      if (!Number.isSafeInteger(instanceId) || instanceId <= 0) {
-        return reply.code(400).send({ error: 'instance_id 必须为正整数' });
-      }
-      if (!hasInstanceAccess((request as any).user, instanceId, 'read-write')) {
-        return reply.code(403).send({ error: '无权以读写级别访问该实例' });
-      }
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.put('/api/alerts/events/:id', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.delete('/api/alerts/events/:id', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.post('/api/alerts/events/:id/assign', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.post('/api/alerts/events/:id/investigate', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.post('/api/alerts/events/:id/note', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.post('/api/alerts/events/:id/rca', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.post('/api/alerts/events/:id/resolve', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) {
-      reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.post('/api/alerts/events/:id/close', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.post('/api/alerts/events/:id/verify-recovery', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
-
-  fastify.post('/api/alerts/events/:id/postmortem', { preHandler: [verifyToken, requirePermission('alert:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      if (!await requireAlertEventAccess(request, reply, Number(id), 'read-write')) return reply;
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    } catch (error: any) {
-      return reply.code(500).send({ error: error.message });
-    }
-  });
 
 
 
@@ -4812,7 +4061,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     ...(systemComposition.enabled ? { systemEventBridge: systemComposition.bridge } : {}),
     investigationEngine: getAgentEngine,
     databaseLogService,
-    baselineCalculator,
     reportSchedule: {
       reportConfigService, serverReportService, reportService,
       enqueueReportSchedule,

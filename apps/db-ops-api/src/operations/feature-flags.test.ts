@@ -4,7 +4,7 @@ import { operationsFlags, assertOperationsEnabled } from './feature-flags.js';
 describe('operations feature gates', () => {
   it('defaults closed and rejects ambiguous configuration', () => {
     expect(operationsFlags({})).toEqual({ context: false, cases: false, baselines: false, attention: false,
-      plans: false, dispatch: false });
+      plans: false, dispatch: false, allowDemoAction: false });
     expect(() => operationsFlags({ OPERATIONS_ACTION_DISPATCH_ENABLED: 'yes' })).toThrow('OPERATIONS_FLAG_INVALID');
     expect(() => operationsFlags({ OPERATIONS_STOP_NEW_DISPATCH: 'yes' })).toThrow('OPERATIONS_FLAG_INVALID');
     expect(() => assertOperationsEnabled(operationsFlags({}), 'dispatch')).toThrow('OPERATIONS_FEATURE_DISABLED');

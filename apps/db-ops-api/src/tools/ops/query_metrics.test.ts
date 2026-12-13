@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ToolRegistry } from '@slide/agent-core';
 import { createQueryMetricsTool } from './query_metrics.js';
-import { admin } from '../../metrics/policy/test-support.js';
-import { ActorAuthenticationError } from '../../auth/actor-context.js';
+import { ActorAuthenticationError, type ActorContext } from '../../auth/actor-context.js';
 import { recordVerifiedCredential } from '../../auth/chat-credential.js';
 import { ChatExecution, guardedChatTools, withChatExecution } from '../../auth/chat-execution.js';
-import { PolicyError } from '../../metrics/policy/model.js';
+import { PolicyError } from '../../resources/policy-primitives.js';
 import * as monitoring from '../../monitoring/hertzbeat/investigation-monitoring.js';
 import { normalizeToolResult, type PolicyDecision } from '../types.js';
+
+const admin: ActorContext = { userId: 1, username: 'admin', roles: ['admin'], permissions: ['*'], sessionVersion: 1, instanceScopes: {}, requestId: 'test-admin' };
 const service = () => ({ query: vi.fn(), discover: vi.fn(), inventory: vi.fn() });
 afterEach(() => vi.restoreAllMocks());
 it('uses returned HertzBeat metric IDs and never falls back to the legacy service', async () => {
