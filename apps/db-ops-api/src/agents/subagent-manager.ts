@@ -190,18 +190,19 @@ export class SubagentManager {
     try {
       this.registry.updateRunStatus(run.runId, 'running');
 
+      const maxToolResultChars = Math.min(this.limits.maxToolResultChars, 10_000);
       const result = await this.agentRunner.run({
         initialMessages: [
           { role: 'system', content: 'You are a subagent executing a specific task. Focus only on the assigned task.' },
           { role: 'user', content: run.task },
         ],
-        tools: guardedChatTools(this._buildSubagentTools(actor)),
+        tools: guardedChatTools(this._buildSubagentTools(actor), maxToolResultChars),
         model: this.agentRunner.getDefaultModel(),
         ...runtimeSpec(policy),
         onRuntimeEvent: recordRuntimeEvent,
         onProviderRequest: observe,
         onToolExecution: observe,
-        maxToolResultChars: Math.min(this.limits.maxToolResultChars, 10_000),
+        maxToolResultChars,
         contextWindowTokens: 200_000,
         maxTokens: 4096,
         temperature: 0.0,

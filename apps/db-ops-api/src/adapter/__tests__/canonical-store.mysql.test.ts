@@ -69,7 +69,7 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
       tool_calls: [{ id: 'call', type: 'function', function: { name: 'read', arguments: '{}' } }] }, { status: 'partial' });
   }
   const result = (): SessionEntry => ({ id: 'result', role: 'tool', content: 'durable result', name: 'read', tool_call_id: 'call', source: 'fact', runId: 'run', turnId: 'turn' });
-  const append = (entries: SessionEntry[], cp = { marker: 'before' }) => store.appendToolFacts(actor, 'owned', 'turn', entries, 1, cp);
+  const append = (entries: SessionEntry[], cp: Record<string, unknown> = { marker: 'before' }) => store.appendToolFacts(actor, 'owned', 'turn', entries, 1, cp);
   async function rows() { return (await pool.query<RowDataPacket[]>('SELECT * FROM agent_canonical_facts ORDER BY id'))[0]; }
   async function snapshot() { return { facts: await rows(), checkpoint: (await chatDatabaseService.getSessionMetadata(actor, 'owned'))?.canonicalRuntimeCheckpoint }; }
   async function rejectUnchanged(entries: SessionEntry[]) {
@@ -77,6 +77,36 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     await expect(append(entries, { marker: 'after' })).rejects.toThrow('CANONICAL_ID_CONFLICT');
     expect(await snapshot()).toEqual(before);
   }
+
+  it('round-trips a multi-megabyte UTF-8 fact and rejects a fact beyond 16 MiB atomically', async () => {
+    const content = '"测'.repeat(1_000_000);
+    await append([intent(), { ...result(), content }], { marker: 'settled' });
+    const [[size]] = await pool.query<RowDataPacket[]>(
+      "SELECT OCTET_LENGTH(entry_json) AS bytes FROM agent_canonical_facts WHERE message_id = 'result'");
+    expect(size.bytes).toBeGreaterThan(8 * 1024 * 1024);
+    expect((await store.getPage(actor, 'owned')).messages.find(fact => fact.id === 'result')?.content === content).toBe(true);
+    const oversized = { ...result(), id: 'oversized', content: '"测'.repeat(1_300_000) };
+    await expect(append([oversized], { marker: 'too-large' })).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
+    const [[counts]] = await pool.query<RowDataPacket[]>('SELECT COUNT(*) AS facts FROM agent_canonical_facts');
+    expect(counts.facts).toBe(2);
+    expect((await chatDatabaseService.getSessionMetadata(actor, 'owned'))?.canonicalRuntimeCheckpoint).toEqual({ marker: 'settled' });
+  }, 30_000);
+
+  it('rejects checkpoints beyond 16 MiB atomically in appendToolFacts and saveCheckpoint', async () => {
+    await append([intent()], { marker: 'settled' });
+    const oversizedCheckpoint = {
+      phase: 'tools_completed',
+      completedToolResults: Array.from({ length: 4 }, (_, index) => ({
+        role: 'tool', tool_call_id: `call-${index}`, name: 'query_metrics', content: 'x'.repeat(4_500_000),
+      })),
+    };
+    await expect(append([result()], oversizedCheckpoint)).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
+    const [[counts]] = await pool.query<RowDataPacket[]>('SELECT COUNT(*) AS facts FROM agent_canonical_facts');
+    expect(counts.facts).toBe(1);
+    expect((await chatDatabaseService.getSessionMetadata(actor, 'owned'))?.canonicalRuntimeCheckpoint).toEqual({ marker: 'settled' });
+    await expect(store.saveCheckpoint(actor, 'owned', oversizedCheckpoint)).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
+    expect((await chatDatabaseService.getSessionMetadata(actor, 'owned'))?.canonicalRuntimeCheckpoint).toEqual({ marker: 'settled' });
+  }, 30_000);
 
   it('replays the entire payload concurrently without duplicate facts or new page identities', async () => {
     const entries = [intent(), result()]; await append(entries);

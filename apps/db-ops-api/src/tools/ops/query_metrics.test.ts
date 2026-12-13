@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ToolRegistry } from '@slide/agent-core';
 import { createQueryMetricsTool } from './query_metrics.js';
 import { admin } from '../../metrics/policy/test-support.js';
 import { ActorAuthenticationError } from '../../auth/actor-context.js';
+import { recordVerifiedCredential } from '../../auth/chat-credential.js';
+import { ChatExecution, guardedChatTools, withChatExecution } from '../../auth/chat-execution.js';
 import { PolicyError } from '../../metrics/policy/model.js';
 import * as monitoring from '../../monitoring/hertzbeat/investigation-monitoring.js';
+import { normalizeToolResult, type PolicyDecision } from '../types.js';
 const service = () => ({ query: vi.fn(), discover: vi.fn(), inventory: vi.fn() });
 afterEach(() => vi.restoreAllMocks());
 it('uses returned HertzBeat metric IDs and never falls back to the legacy service', async () => {
@@ -11,7 +15,7 @@ it('uses returned HertzBeat metric IDs and never falls back to the legacy servic
   const tool = createQueryMetricsTool(s as any);
   const id = 'postgresql.connections.by-database';
   const discover = vi.spyOn(monitoring, 'discoverInvestigationMetrics').mockResolvedValue([
-    { id, label: '按库连接数', unit: '个', valueType: 'number', history: true, dimension: { id: 'db_name', label: '数据库' } },
+    { id, label: '按库连接数', unit: '个', valueType: 'number', history: true, dimension: { id: 'db_name', label: '数据库' } } as any,
   ]);
   const read = vi.spyOn(monitoring, 'readInvestigationMetrics').mockRejectedValue(new Error('HERTZBEAT_NOT_BOUND'));
   expect(await tool.handler({ instance_id: 1, mode: 'discover' }, { actor: admin }))
@@ -103,5 +107,243 @@ describe('query_metrics error codes', () => {
     const result = await createQueryMetricsTool(s as any).handler({ instance_id: 1 }, { actor: admin });
     expect(result).toMatchObject({ success: false, errorCode: code });
     expect(JSON.stringify(result)).not.toContain('secret SQL details');
+  });
+});
+
+describe('query_metrics ordinary chat result budget', () => {
+  const budget = 16 * 1024;
+  const startMs = Date.parse('2026-09-18T00:00:00.000Z');
+  const input = { resourceType: 'server', resourceId: 3, mode: 'history', period: '24h' };
+  const ids = ['linux.cpu.usage', 'linux.memory.usage'];
+  const pointTime = (index: number) => startMs + index * 900_000;
+  const serialize = (result: unknown) => JSON.stringify(result, null, 2);
+
+  function historyMetric(
+    id: string,
+    count: number,
+    options?: {
+      withExtremes?: boolean;
+      extraCatalogFields?: Record<string, unknown>;
+      buildPoint?: (index: number) => { time: number; value: number | null; min?: number; max?: number };
+    },
+  ) {
+    const points = Array.from({ length: count }, (_, i) => {
+      if (options?.buildPoint) return options.buildPoint(i);
+      const value = i === count - 1 ? null : i === 35 ? 98.5 : i === 42 ? 1.2 : 50;
+      return options?.withExtremes && value !== null
+        ? { time: pointTime(i), value, min: value, max: value }
+        : { time: pointTime(i), value };
+    });
+    return {
+      id,
+      label: id === 'linux.cpu.usage' ? 'CPU 使用率' : '内存使用率',
+      unit: '%',
+      valueType: 'number' as const,
+      history: true,
+      dimension: null,
+      group: 'cpu',
+      field: 'usage',
+      numericType: 'percent' as const,
+      maximum: 100,
+      ...(options?.extraCatalogFields ?? {}),
+      status: 'available' as const,
+      series: [{ dimension: null, points }],
+    };
+  }
+
+  function response(metrics: any[], extra: Record<string, unknown> = {}) {
+    return {
+      source: 'hertzbeat' as const,
+      resource: { type: 'server' as const, id: 3 },
+      status: 'available' as const,
+      truncated: false,
+      range: '1d' as const,
+      metrics,
+      ...extra,
+    };
+  }
+
+  async function chat(tool: ReturnType<typeof createQueryMetricsTool>, args: Record<string, unknown>, charLimit?: number,
+    roles: readonly string[] = admin.roles) {
+    const actor = recordVerifiedCredential({ ...admin, roles }, 'fixture', Date.now() / 1000 + 60);
+    const scope = new ChatExecution(actor, 'session', 'run', async () => undefined);
+    const registry = new ToolRegistry();
+    const policyDecision: PolicyDecision | undefined = charLimit === undefined ? undefined : {
+      allow: true, reasonCode: 'ALLOW', actor: { userId: actor.userId, username: actor.username, roles: actor.roles },
+      tool: tool.name, resource: { type: 'server', serverId: 3 }, requestId: actor.requestId,
+    };
+    registry.register({ name: tool.name, description: tool.description, parameters: tool.parameters,
+      readOnly: true, concurrencySafe: true, exclusive: false,
+      execute: async params => {
+        const result = await tool.handler(params, { actor, policyDecision });
+        return policyDecision ? { ...normalizeToolResult(result, tool.name), policyDecision } : result;
+      } });
+    try {
+      return await withChatExecution(scope, () => guardedChatTools(registry, charLimit).execute(tool.name, args));
+    } finally {
+      scope.release();
+    }
+  }
+
+  it('keeps ordinary-sized chat results and full results outside chat unchanged', async () => {
+    const tool = createQueryMetricsTool(service() as any);
+    const small = response([historyMetric(ids[0], 2)]);
+    const read = vi.spyOn(monitoring, 'readInvestigationMetrics').mockResolvedValue(small as any);
+    const smallChat = await chat(tool, input);
+    expect(smallChat).toEqual(await tool.handler(input, { actor: admin }));
+
+    const large = response(ids.map(id => historyMetric(id, 180, { withExtremes: true })));
+    read.mockResolvedValueOnce(large as any);
+    const nonChat = await tool.handler(input, { actor: admin, sessionId: 'investigation' });
+    expect(nonChat.data).toEqual(large);
+    expect(Buffer.byteLength(serialize(nonChat), 'utf8')).toBeGreaterThan(budget);
+  });
+
+  it('keeps all selected points when stripping internal catalog metadata brings the result within budget', async () => {
+    const tool = createQueryMetricsTool(service() as any);
+    const verboseStates = Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`STATE_${i}`, `VALUE_${'x'.repeat(30)}_${i}`]));
+    const selected = historyMetric(ids[0], 6, { extraCatalogFields: { stateValues: verboseStates } });
+    vi.spyOn(monitoring, 'readInvestigationMetrics').mockResolvedValue(response([selected]) as any);
+    const compact = await chat(tool, { ...input, metric_ids: [ids[0]] });
+    expect(Buffer.byteLength(serialize(compact), 'utf8')).toBeLessThanOrEqual(budget);
+    expect(compact).toMatchObject({ success: true, status: 'warning', data: {
+      projection: { kind: 'all_points', definition_detail: 'summary' },
+      metrics: [{ id: ids[0], series: [{ omitted_points: 0, points: selected.series[0].points }] }],
+    } });
+    expect((compact as any).data.metrics[0]).not.toHaveProperty('stateValues');
+    expect((compact as any).data.metrics[0]).not.toHaveProperty('group');
+  });
+
+  it('keeps exact extremes and missing values in a representative-points summary', async () => {
+    const tool = createQueryMetricsTool(service() as any);
+    const large = response(ids.map(id => historyMetric(id, 180, { withExtremes: true })));
+    vi.spyOn(monitoring, 'readInvestigationMetrics').mockResolvedValue(large as any);
+    const compact = await chat(tool, { ...input, metric_ids: ids });
+    expect(Buffer.byteLength(serialize(compact), 'utf8')).toBeLessThanOrEqual(budget);
+    expect(compact).toMatchObject({ success: true, status: 'warning', data: {
+      range: '1d', projection: { kind: 'representative_points', definition_detail: 'summary' },
+      metrics: large.metrics.map(m => ({
+        id: m.id, unit: '%',
+        series: [{
+          dimension: null,
+          omitted_points: 175,
+          point_counts: { total: 180, missing_values: 1 },
+          points: [0, 35, 42, 178, 179].map(i => m.series[0].points[i]),
+        }],
+      })),
+    } });
+  });
+
+  it('retains both displayed value extremes and intra-bucket sample extremes when point min/max are kept or omitted', async () => {
+    const tool = createQueryMetricsTool(service() as any);
+    const buildFluctuating = (id: string) => historyMetric(id, 80, {
+      withExtremes: true,
+      buildPoint: i => {
+        const value = i === 20 ? 90 : i === 25 ? 10 : 50;
+        const min = i === 15 ? 0 : value;
+        const max = i === 10 ? 100 : value;
+        return { time: pointTime(i), value, min, max };
+      },
+    });
+
+    const oneMetric = buildFluctuating(ids[0]);
+    const read = vi.spyOn(monitoring, 'readInvestigationMetrics').mockResolvedValue(response([oneMetric]) as any);
+    const withExtremes = await chat(tool, { ...input, metric_ids: [ids[0]] }, 2_500);
+    expect(serialize(withExtremes).length).toBeLessThanOrEqual(2_500);
+    expect(withExtremes).toMatchObject({ success: true, status: 'warning', data: {
+      projection: { kind: 'representative_points' },
+      metrics: [{ series: [{ points: expect.arrayContaining([
+        expect.objectContaining({ time: pointTime(10), max: 100 }),
+        expect.objectContaining({ time: pointTime(15), min: 0 }),
+        expect.objectContaining({ time: pointTime(20), value: 90 }),
+        expect.objectContaining({ time: pointTime(25), value: 10 }),
+      ]) }] }],
+    } });
+    expect((withExtremes as any).data.projection.point_extremes).toBeUndefined();
+
+    // Under subagent's 10,000-char budget, dropping per-point min/max keeps the response within budget:
+    // displayed points re-select value extremes (10 and 90, never all 50) AND sample_extremes retains exact 0 and 100.
+    const multiSeries = Array.from({ length: 10 }, (_, s) => ({
+      dimension: `/mnt/volume-${s}`,
+      points: oneMetric.series[0].points,
+    }));
+    read.mockResolvedValueOnce(response([{ ...oneMetric, series: multiSeries }]) as any);
+    const omittedExtremes = await chat(tool, { ...input, metric_ids: [ids[0]] }, 10_000);
+    expect(serialize(omittedExtremes).length).toBeLessThanOrEqual(10_000);
+    expect(omittedExtremes).toMatchObject({ success: true, status: 'warning', data: {
+      projection: { kind: 'representative_points', point_extremes: 'omitted' },
+      metrics: [{
+        series: expect.arrayContaining([
+          expect.objectContaining({
+            dimension: '/mnt/volume-0',
+            sample_extremes: {
+              min: { value: 0, time: pointTime(15) },
+              max: { value: 100, time: pointTime(10) },
+            },
+            points: expect.arrayContaining([
+              expect.objectContaining({ value: 90 }),
+              expect.objectContaining({ value: 10 }),
+            ]),
+          }),
+        ]),
+      }],
+    } });
+    for (const point of (omittedExtremes as any).data.metrics[0].series[0].points) {
+      expect(point).not.toHaveProperty('min');
+      expect(point).not.toHaveProperty('max');
+    }
+  });
+
+  it('rejects oversized discover and inventory chat results with actionable guidance', async () => {
+    const s = service(), tool = createQueryMetricsTool(s as any);
+    vi.spyOn(monitoring, 'discoverInvestigationMetrics').mockResolvedValue([
+      { id: ids[0], label: '定义'.repeat(3000), unit: '%', valueType: 'number', history: true, dimension: null } as any,
+    ]);
+    const oversizedDiscover = await chat(tool, { resourceType: 'server', resourceId: 3, mode: 'discover' });
+    expect(oversizedDiscover).toMatchObject({ success: false, status: 'error', errorCode: 'QUERY_METRICS_RESULT_TOO_LARGE',
+      next_actions: [expect.stringContaining('discovery_limit')] });
+
+    s.inventory.mockResolvedValue({ type: 'server', id: '3', attributes: { note: { value: '属性'.repeat(3000) } } });
+    const oversizedInventory = await chat(tool, { resourceType: 'server', resourceId: 3, mode: 'inventory' });
+    expect(oversizedInventory).toMatchObject({ success: false, status: 'error', errorCode: 'QUERY_METRICS_RESULT_TOO_LARGE',
+      next_actions: [expect.stringContaining('资源详情')] });
+  });
+
+  it('uses UTF-8 bytes and gives a narrower-read error when even the projection exceeds the budget', async () => {
+    const tool = createQueryMetricsTool(service() as any);
+    const large = response([{ ...historyMetric(ids[0], 1), label: '观测'.repeat(3000) }]);
+    const json = serialize(large);
+    expect(json.length).toBeLessThan(budget);
+    expect(Buffer.byteLength(json, 'utf8')).toBeGreaterThan(budget);
+    vi.spyOn(monitoring, 'readInvestigationMetrics').mockResolvedValue(large as any);
+    const result = await chat(tool, input);
+    expect(result).toMatchObject({ success: false, status: 'error', errorCode: 'QUERY_METRICS_RESULT_TOO_LARGE',
+      next_actions: [expect.stringContaining('metric_ids'), expect.stringContaining('from/to')] });
+    expect(result).not.toHaveProperty('data');
+  });
+
+  it('returns a readable, un-truncated error receipt at 1000 chars even with many long actor roles and enforces 16 KiB on the complete receipt', async () => {
+    const s = service(), tool = createQueryMetricsTool(s as any);
+    const manyRoles = Array.from({ length: 8 }, (_, index) => `role_${index}_${'a'.repeat(43)}`);
+    vi.spyOn(monitoring, 'readInvestigationMetrics').mockResolvedValue(response([historyMetric(ids[0], 20)]) as any);
+    const historyErr = await chat(tool, { ...input, metric_ids: [ids[0]] }, 1000, manyRoles);
+    expect(historyErr).toMatchObject({ status: 'error', errorCode: 'QUERY_METRICS_RESULT_TOO_LARGE',
+      next_actions: [expect.stringContaining('metric_ids'), expect.stringContaining('from/to')],
+      policyDecision: { allow: true, reasonCode: 'ALLOW' } });
+    expect(serialize(historyErr).length).toBeLessThanOrEqual(1000);
+    expect(() => JSON.parse(serialize(historyErr))).not.toThrow();
+
+    s.inventory.mockResolvedValue({ type: 'server', id: '3', attributes: { note: { value: '属性'.repeat(3000) } } });
+    const invErr = await chat(tool, { resourceType: 'server', resourceId: 3, mode: 'inventory' }, 1000, manyRoles);
+    expect(invErr).toMatchObject({ success: false, status: 'error', errorCode: 'QUERY_METRICS_RESULT_TOO_LARGE',
+      policyDecision: { allow: true, reasonCode: 'ALLOW' } });
+    expect(serialize(invErr).length).toBeLessThanOrEqual(1000);
+    expect(() => JSON.parse(serialize(invErr))).not.toThrow();
+
+    // Ensure the 16 KiB UTF-8 byte ceiling applies to the complete normalized + policyDecision receipt.
+    s.inventory.mockResolvedValue({ type: 'server', id: '3', attributes: { payload: { value: 'a'.repeat(16_150) } } });
+    const nearEdge = await chat(tool, { resourceType: 'server', resourceId: 3, mode: 'inventory' }, 20_000, manyRoles);
+    expect(Buffer.byteLength(serialize(nearEdge), 'utf8')).toBeLessThanOrEqual(budget);
+    expect(nearEdge).toMatchObject({ success: false, errorCode: 'QUERY_METRICS_RESULT_TOO_LARGE' });
   });
 });

@@ -21,7 +21,8 @@ export interface InvestigationExecutionAccess {
 }
 const decode = (value: any) => typeof value === 'string' ? JSON.parse(value) : value;
 const MAX_FACTS = 100_000;
-const MAX_FACT_BYTES = 4 * 1024 * 1024;
+// Keep room for mysql2's SQL escaping within the MySQL 8.4 64 MiB default packet.
+const MAX_FACT_BYTES = 16 * 1024 * 1024;
 function stable(value: unknown): string {
   const sort = (v: any): any => Array.isArray(v) ? v.map(sort) : v && typeof v === 'object'
     ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sort(v[k])])) : v;
@@ -84,11 +85,38 @@ export class CanonicalStore {
     private readonly authorization = new InvestigationAuthorization()) {}
   private pool(): Pool { const pool = this.poolProvider(); if (!pool) throw new Error('Canonical database unavailable'); return pool; }
 
+  private serializeCheckpoint(checkpoint: Record<string, unknown> | null): string {
+    let json: string;
+    try { json = JSON.stringify(checkpoint); }
+    catch (error) { if (error instanceof RangeError) throw new Error('CANONICAL_CAPACITY_EXCEEDED'); throw error; }
+    if (Buffer.byteLength(json) > MAX_FACT_BYTES) throw new Error('CANONICAL_CAPACITY_EXCEEDED');
+    return json;
+  }
+
   async saveCheckpoint(actor: ActorContext, sessionId: string, checkpoint: Record<string, unknown> | null): Promise<void> {
+    const json = this.serializeCheckpoint(checkpoint);
     const [result] = await this.pool().query<{ affectedRows: number }>(
       `UPDATE chat_sessions SET metadata = JSON_SET(COALESCE(metadata, JSON_OBJECT()), '$.canonicalRuntimeCheckpoint', CAST(? AS JSON))
-       WHERE session_id = ? AND user_id = ?`, [JSON.stringify(checkpoint), sessionId, actor.userId]);
+       WHERE session_id = ? AND user_id = ?`, [json, sessionId, actor.userId]);
     if (result.affectedRows !== 1) throw new Error('Chat session not found');
+  }
+
+  /** The caller has verified that the unchanged checkpoint contains only read-only tool calls. */
+  async releaseOversizedReadOnlyCheckpoint(actor: ActorContext, sessionId: string, checkpointId: string, runId: string): Promise<boolean> {
+    const [result] = await this.pool().query<{ affectedRows: number }>(
+      `UPDATE chat_sessions cs JOIN agent_runs r ON r.session_id = cs.session_id AND r.actor_id = cs.user_id AND r.id = ?
+       SET cs.metadata = JSON_SET(cs.metadata, '$.canonicalRuntimeCheckpoint', CAST('null' AS JSON))
+       WHERE cs.session_id = ? AND cs.user_id = ?
+         AND NOT EXISTS (SELECT 1 FROM investigations i WHERE i.session_id = cs.session_id)
+         AND r.state = 'failed' AND JSON_UNQUOTE(JSON_EXTRACT(r.error_json, '$.message')) = 'CANONICAL_CAPACITY_EXCEEDED'
+         AND JSON_UNQUOTE(JSON_EXTRACT(cs.metadata, '$.canonicalRuntimeCheckpoint.phase')) = 'awaiting_tools'
+         AND JSON_EXTRACT(cs.metadata, '$.canonicalRuntimeCheckpoint.terminal_resolution') IS NULL
+         AND JSON_UNQUOTE(JSON_EXTRACT(cs.metadata, '$.canonicalRuntimeCheckpoint.checkpoint_id')) = ?
+         AND JSON_UNQUOTE(JSON_EXTRACT(cs.metadata, '$.canonicalRuntimeCheckpoint.canonical_run_id')) = r.id
+         AND JSON_UNQUOTE(JSON_EXTRACT(cs.metadata, '$.canonicalRuntimeCheckpoint.canonical_turn_id')) = CONCAT('run_', r.id, '_user')
+         AND JSON_UNQUOTE(JSON_EXTRACT(cs.metadata, '$.canonicalRuntimeCheckpoint.runtime_request_key')) = SHA2(r.idempotency_key, 256)`,
+      [runId, sessionId, actor.userId, checkpointId]);
+    return result.affectedRows === 1;
   }
 
   async appendToolFacts(actor: ActorContext, sessionId: string, userId: string, entries: SessionEntry[], iteration: number, checkpoint?: Record<string, unknown>): Promise<void> {
@@ -111,9 +139,10 @@ export class CanonicalStore {
     finally { connection.release(); }
   }
 
-  private async writeCheckpoint(connection: Executor, sessionId: string, checkpoint: Record<string, unknown> | null): Promise<void> {
+  private async writeCheckpoint(connection: Executor, sessionId: string, checkpoint: Record<string, unknown> | null, bounded = true): Promise<void> {
+    const json = bounded ? this.serializeCheckpoint(checkpoint) : JSON.stringify(checkpoint);
     await connection.query("UPDATE chat_sessions SET metadata = JSON_SET(COALESCE(metadata, JSON_OBJECT()), '$.canonicalRuntimeCheckpoint', CAST(? AS JSON)) WHERE session_id = ?",
-      [JSON.stringify(checkpoint), sessionId]);
+      [json, sessionId]);
   }
 
   private async writeToolFacts(connection: Executor, sessionId: string, userId: string, entries: SessionEntry[], iteration: number): Promise<void> {
@@ -249,7 +278,8 @@ export class CanonicalStore {
         if (fact.role === 'tool') await evidence.captureToolResult(connection as never, caller, investigation, binding, fact);
       }
     }
-    if (checkpoint !== undefined) await this.writeCheckpoint(connection, access.sessionId, checkpoint);
+    // Investigations retain full checkpoints bounded by their own tool/evidence budgets.
+    if (checkpoint !== undefined) await this.writeCheckpoint(connection, access.sessionId, checkpoint, false);
     await this.assertInvestigationLease(connection,binding);
   }
 
@@ -257,7 +287,7 @@ export class CanonicalStore {
     binding: InvestigationExecutionBinding, checkpoint: Record<string, unknown> | null): Promise<void> {
     const access = await this.lockInvestigationExecution(connection, caller, binding);
     this.assertInvestigationCheckpoint(checkpoint,binding.runId,access.messageId);
-    await this.writeCheckpoint(connection, access.sessionId, checkpoint);
+    await this.writeCheckpoint(connection, access.sessionId, checkpoint, false);
     await this.assertInvestigationLease(connection,binding);
   }
 

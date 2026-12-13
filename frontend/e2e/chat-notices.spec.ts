@@ -6,6 +6,12 @@ const cases = [
   ['model-auth', '模型 API 认证失败，请检查 API Key 和提供商配置', 'run', 'error'],
   ['rate-limit', '请求 rate_limit exceeded，请稍后重试', 'run', 'error'],
   ['timeout', '模型响应 timeout，请稍后重试', 'run', 'error'],
+  ['capacity', 'CANONICAL_CAPACITY_EXCEEDED', 'run', 'error',
+    '本轮结果超出会话保存容量，未能保存。如果本轮仅执行了只读查询，可以在当前对话缩小查询范围或换个问题继续。'],
+  ['tool-outcome', 'TOOL_SETTLEMENT_UNKNOWN', 'run', 'error',
+    '工具执行结果尚未确认。请先查看目标资源状态或审计记录，确认操作是否已经生效，再决定下一步。'],
+  ['legacy-tool-outcome', 'Interrupted tool intent requires reconciliation', 'run', 'error',
+    '工具执行结果尚未确认。请先查看目标资源状态或审计记录，确认操作是否已经生效，再决定下一步。'],
   ['network', '网络中断，请检查网络后重试', 'connection', 'error'],
   ['restart', '服务重启，请稍后重连', 'connection', 'error'],
   ['cold', '连接已恢复；仅恢复已保存边界，未保存的流尾部可能丢失。', 'cold', 'warning'],
@@ -19,18 +25,19 @@ for (const width of includeLegacyViewports ? [1440, 390] : [1440]) {
       await page.goto('/e2e/fixtures/chat-notices.html');
       await expect(page.locator('notice-fixture .chat')).toBeVisible();
     });
-    for (const [name, message, source, severity] of cases) {
+    for (const [name, message, source, severity, displayedMessage = message] of cases) {
       const tag = width === 1440 ? [] : ['@visual-compat'];
       test(`${name} shows exactly one actionable reason`, { tag }, async ({ page }, info) => {
         await page.evaluate(({ message, source }) => (window as any).noticeFixture.error(message, source), { message, source });
         await expect(page.locator('app-notice')).toHaveCount(1);
-        await expect(page.getByText(message, { exact: severity !== 'warning' })).toHaveCount(1);
+        const noticeText = page.getByText(displayedMessage, { exact: severity !== 'warning' });
+        await expect(noticeText).toHaveCount(1);
         await expect(page.locator('app-notice')).toHaveAttribute('severity', severity);
-        await expect(page.locator('.content-header')).not.toContainText(message);
+        await expect(page.locator('.content-header')).not.toContainText(displayedMessage);
         await expect(page.getByText('AI 服务暂时不可用', { exact: false })).toHaveCount(0);
         const box = await page.locator('app-notice').boundingBox();
         expect(box!.x + box!.width).toBeLessThanOrEqual(width);
-        const count = await page.getByText(message, { exact: severity !== 'warning' }).count();
+        const count = await noticeText.count();
         await info.attach('notice-count.json', { body: JSON.stringify({ width, name, count, severity }), contentType: 'application/json' });
         if (name === 'balance' || name === 'truncated') await page.screenshot({ path: info.outputPath(`${name}-${width}.png`) });
       });
