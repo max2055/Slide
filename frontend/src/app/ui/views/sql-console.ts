@@ -295,6 +295,7 @@ interface Tab {
   error?: string | null;
   approvalResult?: any | null;
   unknownReceipt?: UnknownExecutionReceipt | null;
+  unknownReceipts?: UnknownExecutionReceipt[];
 }
 
 @customElement("sql-console-page")
@@ -1187,14 +1188,13 @@ export class SqlConsolePage extends LitElement {
     const targetInstanceName = this.instances.find(i => i.id === targetInstanceId)?.name || (targetInstanceId ? `实例 #${targetInstanceId}` : '');
     const targetDatabase = this.selectedDatabase;
     // Refuse to re-execute or create a second approval for the same statement & target
-    // while an unresolved unknown execution receipt is still pending reconciliation (§6.3).
-    const pendingUnknown = activeTab?.unknownReceipt;
-    if (
-      pendingUnknown
-      && pendingUnknown.sqlText.trim() === sql
-      && (pendingUnknown.instanceId === undefined || pendingUnknown.instanceId === targetInstanceId)
-      && (pendingUnknown.database === undefined || pendingUnknown.database === targetDatabase)
-    ) {
+    // while ANY unresolved unknown execution receipt for that SQL/target is pending (§6.3).
+    const pendingUnknown = this._getUnknownReceipts(activeTab).find(
+      r => r.sqlText.trim() === sql
+        && (r.instanceId === undefined || r.instanceId === targetInstanceId)
+        && (r.database === undefined || r.database === targetDatabase),
+    );
+    if (pendingUnknown) {
       this._setTabError(
         targetTabId,
         `操作 ${pendingUnknown.operationId} 执行结果尚待核实，已阻止重复执行或重新立单；核实完成后可点击“我已记录操作号”。`,
@@ -1254,19 +1254,51 @@ export class SqlConsolePage extends LitElement {
     return true;
   }
 
+  private _getUnknownReceipts(tab: Tab | undefined): UnknownExecutionReceipt[] {
+    if (!tab) return [];
+    const list = Array.isArray(tab.unknownReceipts) ? [...tab.unknownReceipts] : [];
+    // Support direct single-receipt clearing in tests (tab.unknownReceipt = null).
+    if (list.length === 1 && tab.unknownReceipt === null) {
+      tab.unknownReceipts = [];
+      return [];
+    }
+    if (tab.unknownReceipt && !list.some(r => r.operationId === tab.unknownReceipt!.operationId)) {
+      list.unshift(tab.unknownReceipt);
+    }
+    return list;
+  }
+
   private _recordUnknownReceipt(
     targetTabId: string,
     receipt: UnknownExecutionReceipt,
   ) {
     const targetTab = this.tabs.find(tab => tab.id === targetTabId);
     if (targetTab) {
-      targetTab.unknownReceipt = receipt;
+      const existing = this._getUnknownReceipts(targetTab).filter(r => r.operationId !== receipt.operationId);
+      const next = [...existing, receipt];
+      targetTab.unknownReceipts = next;
+      targetTab.unknownReceipt = next[0] ?? null;
       targetTab.approvalResult = null;
       targetTab.error = null;
       this.tabs = [...this.tabs];
     } else {
       this.error = `${receipt.message}（操作号：${receipt.operationId}）`;
     }
+  }
+
+  private _dismissUnknownReceipt(
+    targetTabId: string,
+    matcher: { operationId?: string; approvalRequestId?: number },
+  ) {
+    const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+    if (!targetTab) return;
+    const next = this._getUnknownReceipts(targetTab).filter(r => {
+      if (matcher.operationId && r.operationId === matcher.operationId) return false;
+      if (matcher.approvalRequestId !== undefined && r.approvalRequestId === matcher.approvalRequestId) return false;
+      return true;
+    });
+    targetTab.unknownReceipts = next;
+    targetTab.unknownReceipt = next[0] ?? null;
   }
 
   private async _directExecute(
@@ -1394,7 +1426,12 @@ export class SqlConsolePage extends LitElement {
           const auditFailed = data?.auditStatus === 'failed' || data?.execution_result?.auditStatus === 'failed';
           liveTab.approvalResult = null;
           if (!auditFailed) {
-            liveTab.unknownReceipt = null;
+            // Dismiss ONLY the receipt matching this completed operation/approval —
+            // never wipe unrelated pending unknown receipts on the same tab (§6.3).
+            const completedOpId = typeof data?.operationId === 'string' && data.operationId
+              ? data.operationId
+              : (typeof approval?.operationId === 'string' ? approval.operationId : undefined);
+            this._dismissUnknownReceipt(targetTabId, { operationId: completedOpId, approvalRequestId: requestId });
           }
           liveTab.idempotencyBinding = undefined;
           liveTab.result = {
@@ -2120,9 +2157,9 @@ export class SqlConsolePage extends LitElement {
             </app-notice>
           ` : nothing}
           ${(() => {
-            const unknownReceipt = this.activeTab?.unknownReceipt;
-            if (!unknownReceipt) return nothing;
-            return html`
+            const receipts = this._getUnknownReceipts(this.activeTab);
+            if (!receipts.length) return nothing;
+            return receipts.map(unknownReceipt => html`
               <div class="unknown-receipt-box" role="alert">
                 <div><strong>⚠ 执行结果未知（切勿重复执行）</strong> · ${unknownReceipt.message}</div>
                 <div class="unknown-receipt-meta">
@@ -2132,12 +2169,12 @@ export class SqlConsolePage extends LitElement {
                 <div>
                   <button class="btn btn-sm" type="button" @click=${() => {
                     if (this.activeTab) {
-                      this.activeTab.unknownReceipt = null;
+                      this._dismissUnknownReceipt(this.activeTab.id, { operationId: unknownReceipt.operationId });
                       this.tabs = [...this.tabs];
                     }
                   }}>我已记录操作号</button>
                 </div>
-              </div>`;
+              </div>`);
           })()}
           ${(() => {
             const tabApproval = this.activeTab?.approvalResult ?? this.approvalResult;

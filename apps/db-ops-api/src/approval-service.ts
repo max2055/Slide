@@ -44,7 +44,11 @@ interface ApprovalRequest {
 interface ApprovalLifecycle {
   onClaimed?(request: ApprovalRequest): Promise<void>;
   onExecutionStarted?(request: ApprovalRequest): Promise<void>;
-  onCompleted?(request: ApprovalRequest, result: { success: boolean; error?: string }, executed: boolean): Promise<void>;
+  onCompleted?(
+    request: ApprovalRequest,
+    result: { success: boolean; error?: string; auditStatus?: 'failed'; auditError?: string },
+    executed: boolean,
+  ): Promise<void>;
   onRejected?(requestId: number): Promise<void>;
 }
 
@@ -201,7 +205,7 @@ export function evaluateSqlWritePolicy(
     };
   }
   if (referencedDbs.length === 1 && expectedDatabase !== undefined) {
-    if (!expectedDatabase || referencedDbs[0].toLowerCase() !== expectedDatabase.toLowerCase()) {
+    if (!expectedDatabase || referencedDbs[0] !== expectedDatabase) {
       return {
         eligibleLowRiskPolicy: false,
         deterministicRisk: 'medium',
@@ -483,10 +487,10 @@ class ApprovalService {
       }
       if (referencedDbs.length === 1) {
         const qualifiedDb = referencedDbs[0];
-        if (target_database && qualifiedDb.toLowerCase() !== target_database.toLowerCase()) {
+        if (target_database && qualifiedDb !== target_database) {
           throw new Error('SQL_TARGET_DATABASE_MISMATCH');
         }
-        if (!target_database && (!initialTarget.effectiveDatabase || qualifiedDb.toLowerCase() !== initialTarget.effectiveDatabase.toLowerCase())) {
+        if (!target_database && (!initialTarget.effectiveDatabase || qualifiedDb !== initialTarget.effectiveDatabase)) {
           effectiveTargetArg = qualifiedDb;
           initialTarget = await this.resolveTargetBinding(pool, instance_id, qualifiedDb);
           if (!initialTarget) {
@@ -710,12 +714,49 @@ class ApprovalService {
            JSON.stringify(execResult), JSON.stringify(rollbackInfo), requestId]
         );
         terminalPersisted = true;
-        await this.writeEvent(requestId, 'approved', { execute_after_approve: true }, review.reviewed_by);
+        let auditFailed = false;
+        let auditError: string | undefined;
+        const recordPostCommitEvent = async (eventType: string, eventData: unknown) => {
+          const ev = await this.writeEventChecked(requestId, eventType, eventData, review.reviewed_by);
+          if (!ev.ok) {
+            const detail = ev.error || 'APPROVAL_EVENT_WRITE_FAILED';
+            auditFailed = true;
+            auditError = auditError ? `${auditError}; ${eventType}:${detail}` : `${eventType}:${detail}`;
+          }
+        };
+        await recordPostCommitEvent('approved', { execute_after_approve: true });
         if (execResult.success) {
-          await this.writeEvent(requestId, 'executed', { rows: execResult.rowCount, duration: execResult.duration_ms }, review.reviewed_by);
+          await recordPostCommitEvent('executed', { rows: execResult.rowCount, duration: execResult.duration_ms });
         } else {
-          await this.writeEvent(requestId, 'execution_failed', { error: execResult.error }, review.reviewed_by);
+          await recordPostCommitEvent('execution_failed', { error: execResult.error });
         }
+        let finalExecResult: Record<string, any> = execResult;
+        if (auditFailed) {
+          finalExecResult = {
+            ...execResult,
+            auditStatus: 'failed' as const,
+            auditError,
+            reconciliationRequired: true,
+          };
+          await pool.execute(
+            'UPDATE approval_requests SET execution_result = ? WHERE id = ?',
+            [JSON.stringify(finalExecResult), requestId],
+          ).catch(() => undefined);
+          await this.writeEvent(requestId, 'reconciliation_required', finalExecResult, review.reviewed_by);
+        }
+        const success = execResult.success;
+        stage = 'operation_completion';
+        await lifecycle?.onCompleted?.(
+          req,
+          { success, error: execResult?.error, ...(auditFailed ? { auditStatus: 'failed', auditError } : {}) },
+          true,
+        );
+        return {
+          success,
+          ...(success ? {} : { error: execResult?.error }),
+          ...(auditFailed ? { auditStatus: 'failed' as const, auditError } : {}),
+          execution_result: finalExecResult,
+        };
       } else {
         stage = 'outcome_persistence';
         // 纯审批，不自动执行
@@ -724,13 +765,24 @@ class ApprovalService {
           ['approved', review.reviewed_by || null, review.notes || null, requestId]
         );
         terminalPersisted = true;
-        await this.writeEvent(requestId, 'approved', { execute_after_approve: false }, review.reviewed_by);
+        const approvedEv = await this.writeEventChecked(requestId, 'approved', { execute_after_approve: false }, review.reviewed_by);
+        const auditFailed = !approvedEv.ok;
+        const auditError = approvedEv.ok ? undefined : `approved:${approvedEv.error || 'APPROVAL_EVENT_WRITE_FAILED'}`;
+        if (auditFailed) {
+          await this.writeEvent(requestId, 'reconciliation_required', { auditStatus: 'failed', auditError }, review.reviewed_by);
+        }
+        stage = 'operation_completion';
+        await lifecycle?.onCompleted?.(
+          req,
+          { success: true, ...(auditFailed ? { auditStatus: 'failed', auditError } : {}) },
+          false,
+        );
+        return {
+          success: true,
+          ...(auditFailed ? { auditStatus: 'failed' as const, auditError } : {}),
+          execution_result: execResult,
+        };
       }
-
-      const success = execResult ? execResult.success : true;
-      stage = 'operation_completion';
-      await lifecycle?.onCompleted?.(req, { success, error: execResult?.error }, review.execute_after_approve !== false);
-      return { success, ...(success ? {} : { error: execResult?.error }), execution_result: execResult };
     } catch (error) {
       // Once the executor was entered, a thrown error is not proof that SQL was
       // never sent. Distinguish a confirmed target commit whose approval/audit
@@ -771,10 +823,25 @@ class ApprovalService {
       }
       await this.writeEvent(requestId, executorEntered || terminalPersisted || executionResult.persistenceError
         ? 'reconciliation_required' : 'execution_failed', executionResult, review.reviewed_by);
+      // When target commit is confirmed succeeded but approval status persistence failed,
+      // still settle the operation to succeeded with auditStatus='failed' so readers do not
+      // observe a permanently running operation after a committed database write (§6.3).
+      if (targetCommitted && stage !== 'operation_completion') {
+        try {
+          await lifecycle?.onCompleted?.(
+            req,
+            { success: true, auditStatus: 'failed', auditError: message },
+            review.execute_after_approve !== false,
+          );
+        } catch (completionErr) {
+          const compMsg = completionErr instanceof Error ? completionErr.message : 'operation_completion_failed';
+          executionResult.auditError = `${message}; ${compMsg}`;
+        }
+      }
       return {
         success: targetCommitted,
         error: message,
-        ...(targetCommitted ? { auditStatus: 'failed' as const, auditError: message } : {}),
+        ...(targetCommitted ? { auditStatus: 'failed' as const, auditError: executionResult.auditError ?? message } : {}),
         execution_result: executionResult,
       };
     }
@@ -891,6 +958,33 @@ class ApprovalService {
       );
     } catch (err) {
       console.error('写入审批事件失败:', err);
+    }
+  }
+
+  /**
+   * 写入审批事件并返回是否成功，用于已提交后可观测审计缺口（§6.3）
+   */
+  private async writeEventChecked(
+    requestId: number,
+    eventType: string,
+    eventData?: any,
+    userId?: number,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const pool = this.getPool();
+    if (!pool) return { ok: false, error: 'APPROVAL_AUDIT_STORAGE_UNAVAILABLE' };
+    try {
+      const [res] = await pool.execute(
+        `INSERT INTO approval_events (request_id, event_type, event_data, created_by, created_at)
+         VALUES (?, ?, ?, ?, NOW())`,
+        [requestId, eventType, eventData ? JSON.stringify(eventData) : null, userId || null],
+      ) as any;
+      if (Number(res?.warningStatus ?? 0) > 0) {
+        return { ok: false, error: `APPROVAL_EVENT_TRUNCATED:${eventType}` };
+      }
+      return { ok: true };
+    } catch (err: any) {
+      console.error('写入审批事件失败:', err);
+      return { ok: false, error: err instanceof Error ? err.message : 'APPROVAL_EVENT_WRITE_FAILED' };
     }
   }
 

@@ -16284,6 +16284,11 @@
             "const": true,
             "type": "boolean"
           },
+          "disposalOperationId": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
           "eventId": {
             "maximum": 9007199254740991,
             "minimum": 1,
@@ -16298,6 +16303,39 @@
             "maxLength": 32,
             "minLength": 20,
             "type": "string"
+          },
+          "recoveryCriterion": {
+            "additionalProperties": false,
+            "properties": {
+              "operator": {
+                "anyOf": [
+                  {
+                    "const": "lt",
+                    "type": "string"
+                  },
+                  {
+                    "const": "lte",
+                    "type": "string"
+                  },
+                  {
+                    "const": "gt",
+                    "type": "string"
+                  },
+                  {
+                    "const": "gte",
+                    "type": "string"
+                  }
+                ]
+              },
+              "threshold": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "operator",
+              "threshold"
+            ],
+            "type": "object"
           },
           "to": {
             "maxLength": 32,

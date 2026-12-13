@@ -528,6 +528,28 @@ describe('ApprovalService', () => {
         target_database: 'test_db',
       })).rejects.toThrow('SQL_TARGET_DATABASE_MISMATCH');
 
+      // Round-4 P0: case-different qualified database name (Test_DB vs test_db) must NEVER be folded together
+      const caseMismatch = await approvalService.executePolicyAuthorizedWrite({
+        instance_id: 1,
+        db_type: 'mysql',
+        sql_text: 'INSERT INTO Test_DB.tickets (id) VALUES (6)',
+        actor_id: 1,
+        username: 'dba',
+        target_database: 'test_db',
+        operation_id: 'op-case-mismatch',
+      });
+      expect(caseMismatch).toMatchObject({
+        success: false,
+        error: 'SQL_TARGET_DATABASE_MISMATCH',
+        execution_result: { executionState: 'not_started' },
+      });
+      await expect(approvalService.submitForApproval({
+        instance_id: 1,
+        sql_text: 'UPDATE Test_DB.tickets SET archived = 1',
+        submitted_by: 1,
+        target_database: 'test_db',
+      })).rejects.toThrow('SQL_TARGET_DATABASE_MISMATCH');
+
       // Round-3 P0: default database drifting during slow LLM evaluation must fail closed
       let currentDb = 'test_db';
       mockPool.query.mockImplementation(async () => [[{ ...DEFAULT_INSTANCE_ROW, database_name: currentDb }], null] as any);

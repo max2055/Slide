@@ -432,7 +432,7 @@ function unquoteSqlIdentifier(raw: string): string {
   return trimmed;
 }
 
-function collectAstDatabases(node: any, out: Map<string, string>): void {
+function collectAstDatabases(node: any, out: Set<string>): void {
   if (!node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
     for (const item of node) collectAstDatabases(item, out);
@@ -440,10 +440,7 @@ function collectAstDatabases(node: any, out: Map<string, string>): void {
   }
   if (typeof node.db === 'string' && node.db.trim() && (typeof node.table === 'string' || typeof node.view === 'string' || node.type === 'table')) {
     const clean = unquoteSqlIdentifier(node.db);
-    if (clean) {
-      const lower = clean.toLowerCase();
-      if (!out.has(lower)) out.set(lower, clean);
-    }
+    if (clean) out.add(clean);
   }
   for (const key of Object.keys(node)) {
     if (key === 'db') continue;
@@ -455,11 +452,12 @@ const QUALIFIED_TARGET_CLAUSE_RE = /\b(?:INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+I
 
 /**
  * Extract all explicit schema/database qualifiers referenced by a SQL statement.
- * Combines node-sql-parser AST inspection with a comment/literal-masked clause scan
- * so vendor DDL/DML cannot bypass qualified database consistency checks (§6.2–6.3).
+ * Preserves exact identifier case (never folds case blindly) so case-sensitive
+ * engines such as MySQL with lower_case_table_names=0 cannot conflate distinct
+ * databases like `review_a` and `Review_A` (§6.2–6.3).
  */
 export function extractSqlReferencedDatabases(sql: string, dialect = 'mysql'): string[] {
-  const found = new Map<string, string>();
+  const found = new Set<string>();
   const classification = classifySql(sql, dialect);
   if (classification.ast) {
     collectAstDatabases(classification.ast, found);
@@ -470,10 +468,7 @@ export function extractSqlReferencedDatabases(sql: string, dialect = 'mysql'): s
   let match: RegExpExecArray | null;
   while ((match = QUALIFIED_TARGET_CLAUSE_RE.exec(text)) !== null) {
     const clean = unquoteSqlIdentifier(match[1] ?? '');
-    if (clean) {
-      const lower = clean.toLowerCase();
-      if (!found.has(lower)) found.set(lower, clean);
-    }
+    if (clean) found.add(clean);
   }
-  return [...found.values()];
+  return [...found];
 }

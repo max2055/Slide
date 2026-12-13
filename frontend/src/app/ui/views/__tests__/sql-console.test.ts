@@ -454,4 +454,61 @@ describe('SQL Console connection recovery entry', () => {
     expect(explainUrl).toContain('/api/database/instances/12/explain?');
     expect(explainUrl).toContain('database=db_b');
   });
+
+  it('tracks multiple unresolved unknown receipts independently across interleaved approvals (Round-4 P1 #09)', async () => {
+    const subject = new (customElements.get('sql-console-page') as any)();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 12, name: 'test', db_type: 'mysql' }];
+    subject.selectedId = 12;
+    subject.selectedDatabase = 'review_a';
+    const sqlA = 'UPDATE tickets SET archived = 1 WHERE id = 1';
+    const sqlB = 'UPDATE tickets SET archived = 2 WHERE id = 2';
+    let selection = sqlA;
+    const state = {
+      doc: { toString: () => `${sqlA}; ${sqlB}` },
+      selection: { main: { empty: false, from: 0, to: sqlA.length } },
+      sliceDoc: () => selection,
+    };
+    subject.tabs = [{ id: 'tab-1', name: 'query', sql: sqlA, editorView: { state }, result: null, error: null, approvalResult: null }];
+    subject.activeTabId = 'tab-1';
+    let submitCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+      if (String(url).endsWith('/execute')) {
+        return Response.json({ reasonCode: 'NEEDS_APPROVAL', riskLevel: 'medium', policyEligible: false }, { status: 409 });
+      }
+      if (String(url).endsWith('/approval/submit')) {
+        submitCount += 1;
+        return Response.json({ request_id: 20 + submitCount, operationId: `op-${submitCount}`, requires_approval: true, risk_level: 'medium' });
+      }
+      if (String(url).endsWith('/21/review')) {
+        return Response.json({ success: false, operationId: 'op-1', execution_result: { executionState: 'unknown', retryable: false } });
+      }
+      if (String(url).endsWith('/22/review')) {
+        return Response.json({ success: false, operationId: 'op-2', execution_result: { executionState: 'unknown', retryable: false } });
+      }
+      return Response.json([]);
+    });
+
+    // Both A (op-1) and B (op-2) end up unknown; BOTH remain protected independently.
+    await subject._execute();
+    await subject._confirmAndExecuteApproval(21, 'tab-1', 'test / review_a');
+    selection = sqlB;
+    await subject._execute();
+    await subject._confirmAndExecuteApproval(22, 'tab-1', 'test / review_a');
+    expect(subject.tabs[0].unknownReceipts.map((r: any) => r.operationId)).toEqual(['op-1', 'op-2']);
+
+    // Re-running either A or B is blocked locally with zero new submissions.
+    await subject._execute();
+    selection = sqlA;
+    await subject._execute();
+    expect(submitCount).toBe(2);
+
+    // Dismissing op-1 keeps op-2 protected.
+    subject._dismissUnknownReceipt('tab-1', { operationId: 'op-1' });
+    expect(subject.tabs[0].unknownReceipts.map((r: any) => r.operationId)).toEqual(['op-2']);
+    selection = sqlB;
+    await subject._execute();
+    expect(submitCount).toBe(2);
+  });
 });

@@ -377,9 +377,9 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
           addGap('MONITOR_REVISION_MISMATCH');
         }
 
-        // Verify a current-scope investigation result AND a completed disposal action
+        // Verify a current-scope investigation result AND a verified disposal action
         // for the same investigation & target resource BEFORE accepting post-disposal samples.
-        const [basis] = await observationRows(c, `SELECT ir.id,ir.request_id,ir.run_id,ir.created_at,q.request_snapshot,r.session_id,r.message_id,q.message_id AS request_message
+        const [basis] = await observationRows(c, `SELECT ir.id,ir.version AS result_version,ir.request_id,ir.run_id,ir.created_at,q.request_snapshot,r.session_id,r.message_id,q.message_id AS request_message
           FROM investigation_results ir JOIN investigation_requests q ON q.id=ir.request_id
           JOIN agent_runs r ON r.id=ir.run_id AND r.idempotency_key=CONCAT('investigation:',q.id)
           WHERE ir.investigation_id=? ORDER BY ir.version DESC LIMIT 1 FOR SHARE`, [id]);
@@ -393,36 +393,106 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
           addGap('INVESTIGATION_RESULT_MISSING');
         }
 
-        const [disposalExec] = await observationRows(
-          c,
-          `SELECT ae.id, ae.plan_id, ae.plan_version, ae.updated_at, ae.sent_at
-           FROM action_plans ap
-           JOIN action_executions ae ON ae.plan_id = ap.id
-           WHERE ap.investigation_id = ?
-             AND ap.target_type = ?
-             AND ap.target_id = ?
-             AND ae.state = 'succeeded'
-           ORDER BY ae.updated_at DESC
-           LIMIT 1`,
-          [id, member.resource.type, member.resource.id],
-        );
-        if (!disposalExec) {
-          addGap('DISPOSAL_ACTION_MISSING');
-        } else {
-          const [failedVerif] = await observationRows(
-            c,
-            `SELECT id FROM action_verification_reports
-             WHERE investigation_id = ? AND execution_id = ? AND state = 'failed'
-             ORDER BY version DESC LIMIT 1`,
-            [id, disposalExec.id],
-          );
-          if (failedVerif) addGap('DISPOSAL_VERIFICATION_FAILED');
-        }
-
         const basisCreatedMs = validBasis && basis?.created_at
           ? Date.parse(String(basis.created_at))
           : (latestResultCreatedMs ?? NaN);
-        const disposalCompletedMs = disposalExec?.updated_at ? Date.parse(String(disposalExec.updated_at)) : NaN;
+
+        type VerifiedDisposal =
+          | { kind: 'action_execution'; executionId: string; verificationReportId: string; completedAt: unknown; completedMs: number }
+          | { kind: 'sql_operation'; operationId: string; approvalRequestId: number; completedAt: unknown; completedMs: number };
+        let verifiedDisposal: VerifiedDisposal | null = null;
+        let disposalCompletedMs = NaN;
+
+        if (command.disposalOperationId) {
+          // Path B: Instance remediation via an authorized, committed SQL operation
+          // (verified against sql_execution_intents + operations) paired with an explicit recovery criterion.
+          if (member.resource.type !== 'instance') {
+            addGap('DISPOSAL_ACTION_NOT_VERIFIED');
+          } else {
+            const [intentRow] = await observationRows(
+              c,
+              `SELECT i.operation_id, i.approval_request_id, i.instance_id, i.state AS intent_state,
+                      COALESCE(o.finished_at, i.updated_at, i.created_at) AS completed_at,
+                      o.state AS operation_state
+               FROM sql_execution_intents i
+               LEFT JOIN operations o ON o.id = i.operation_id
+               WHERE i.operation_id = ? AND i.instance_id = ?
+               LIMIT 1`,
+              [command.disposalOperationId, member.resource.id],
+            );
+            const completedMs = intentRow?.completed_at ? Date.parse(String(intentRow.completed_at)) : NaN;
+            const intentSucceeded = intentRow?.intent_state === 'succeeded'
+              && (!intentRow?.operation_state || intentRow.operation_state === 'succeeded');
+            const afterBasis = !Number.isFinite(basisCreatedMs) || (Number.isFinite(completedMs) && completedMs >= basisCreatedMs);
+            if (!intentRow || !intentSucceeded || !Number.isFinite(completedMs) || !afterBasis) {
+              addGap('DISPOSAL_ACTION_NOT_VERIFIED');
+            } else {
+              disposalCompletedMs = completedMs;
+              if (!command.recoveryCriterion || !Number.isFinite(command.recoveryCriterion.threshold)) {
+                addGap('RECOVERY_CRITERION_MISSING');
+              } else {
+                verifiedDisposal = {
+                  kind: 'sql_operation',
+                  operationId: String(intentRow.operation_id),
+                  approvalRequestId: Number(intentRow.approval_request_id),
+                  completedAt: intentRow.completed_at,
+                  completedMs,
+                };
+              }
+            }
+          }
+        } else {
+          // Path A: Action engine execution paired with an explicitly PASSED
+          // action_verification_reports record for the same plan, execution, and result_version.
+          const [disposalExec] = await observationRows(
+            c,
+            `SELECT ae.id, ae.plan_id, ae.plan_version, ae.updated_at, ae.sent_at
+             FROM action_plans ap
+             JOIN action_executions ae ON ae.plan_id = ap.id
+             WHERE ap.investigation_id = ?
+               AND ap.target_type = ?
+               AND ap.target_id = ?
+               AND ae.state = 'succeeded'
+             ORDER BY ae.updated_at DESC
+             LIMIT 1`,
+            [id, member.resource.type, member.resource.id],
+          );
+          if (!disposalExec) {
+            addGap('DISPOSAL_ACTION_MISSING');
+          } else {
+            disposalCompletedMs = disposalExec.updated_at ? Date.parse(String(disposalExec.updated_at)) : NaN;
+            const [latestVerif] = await observationRows(
+              c,
+              `SELECT id, version, state, missing_samples, result_version
+               FROM action_verification_reports
+               WHERE investigation_id = ?
+                 AND execution_id = ?
+                 AND plan_id = ?
+                 AND plan_version = ?
+               ORDER BY version DESC
+               LIMIT 1`,
+              [id, disposalExec.id, disposalExec.plan_id, disposalExec.plan_version],
+            );
+            if (!latestVerif) {
+              addGap('DISPOSAL_VERIFICATION_MISSING');
+            } else if (latestVerif.state === 'failed') {
+              addGap('DISPOSAL_VERIFICATION_FAILED');
+            } else if (latestVerif.state !== 'passed' || Number(latestVerif.missing_samples ?? 0) > 0) {
+              addGap('DISPOSAL_VERIFICATION_INCONCLUSIVE');
+            } else if (validBasis && basis?.result_version !== undefined && Number(latestVerif.result_version) !== Number(basis.result_version)) {
+              addGap('DISPOSAL_VERIFICATION_RESULT_MISMATCH');
+            } else if (Number.isFinite(disposalCompletedMs)) {
+              verifiedDisposal = {
+                kind: 'action_execution',
+                executionId: String(disposalExec.id),
+                verificationReportId: String(latestVerif.id),
+                completedAt: disposalExec.updated_at,
+                completedMs: disposalCompletedMs,
+              };
+            }
+          }
+        }
+
         const postDisposalFloorMs = Math.max(
           Number.isFinite(basisCreatedMs) ? basisCreatedMs : 0,
           Number.isFinite(disposalCompletedMs) ? disposalCompletedMs : 0,
@@ -538,11 +608,24 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
         if (insufficientSeries || validSamples.length < 2) addGap('INSUFFICIENT_SAMPLES');
         if (missingValues) addGap('MISSING_SAMPLE_VALUES');
 
+        // When an explicit recovery criterion is provided, verify EVERY post-disposal
+        // matched sample satisfies it; any breaching sample indicates not_improved.
+        if (command.recoveryCriterion && validSamples.length > 0) {
+          const { operator, threshold } = command.recoveryCriterion;
+          const breached = validSamples.some(s => {
+            if (operator === 'lt') return !(s.value < threshold);
+            if (operator === 'lte') return !(s.value <= threshold);
+            if (operator === 'gt') return !(s.value > threshold);
+            return !(s.value >= threshold);
+          });
+          if (breached) stillFiring = true;
+        }
+
         const conclusion = stillFiring ? 'not_improved' : gaps.length ? 'insufficient_evidence' : 'recovered';
         await this.authorization.authorize(c as never, actor, inv, 'patch');
 
         let evidenceId: string | null = null;
-        if (conclusion === 'recovered' && validBasis && basis && disposalExec) {
+        if (conclusion === 'recovered' && validBasis && basis && verifiedDisposal) {
           const evidence = new InvestigationEvidenceStore(this.poolProvider, this.authorization);
           const proof = await evidence.putOnConnection(
             c, actor, inv,
@@ -557,8 +640,18 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
               collectedAt: new Date().toISOString(),
               raw: {
                 basisResultId: basis.id,
-                disposalExecutionId: disposalExec.id,
-                disposalCompletedAt: disposalExec.updated_at,
+                disposalKind: verifiedDisposal.kind,
+                ...(verifiedDisposal.kind === 'action_execution'
+                  ? {
+                    disposalExecutionId: verifiedDisposal.executionId,
+                    disposalVerificationReportId: verifiedDisposal.verificationReportId,
+                  }
+                  : {
+                    disposalOperationId: verifiedDisposal.operationId,
+                    disposalApprovalRequestId: verifiedDisposal.approvalRequestId,
+                  }),
+                ...(command.recoveryCriterion ? { recoveryCriterion: command.recoveryCriterion } : {}),
+                disposalCompletedAt: verifiedDisposal.completedAt,
                 capturedBy: actor.userId,
                 sourceId,
                 eventId: member.eventId,

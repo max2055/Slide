@@ -136,7 +136,11 @@ describe('SQL approval exception settlement', () => {
     });
     expect(row.status).toBe('executing');
     expect(events.some(event => event.type === 'reconciliation_required')).toBe(true);
-    expect(onCompleted).not.toHaveBeenCalled();
+    expect(onCompleted).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ success: true, auditStatus: 'failed', auditError: 'store unavailable' }),
+      true,
+    );
     await review();
     expect(executeSql).toHaveBeenCalledTimes(1);
   });

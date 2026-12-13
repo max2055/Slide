@@ -216,14 +216,31 @@ function approvalOperationLifecycle(actorId: number) {
     onExecutionStarted: async (approval: { operation_id: string | null }) => {
       if (approval.operation_id) await operationService.transition(approval.operation_id, 'running', 'APPROVAL_EXECUTION_STARTED', actorId);
     },
-    onCompleted: async (approval: { operation_id: string | null; id: number }, result: { success: boolean; error?: string }, executed: boolean) => {
+    onCompleted: async (
+      approval: { operation_id: string | null; id: number },
+      result: { success: boolean; error?: string; auditStatus?: 'failed'; auditError?: string },
+      executed: boolean,
+    ) => {
       if (approval.operation_id) {
+        const reasonCode = result.success
+          ? result.auditStatus === 'failed'
+            ? 'APPROVAL_EXECUTION_SUCCEEDED_AUDIT_FAILED'
+            : executed
+              ? 'APPROVAL_EXECUTION_SUCCEEDED'
+              : 'APPROVAL_GRANTED'
+          : 'APPROVAL_EXECUTION_FAILED';
+        const metadata = result.success
+          ? {
+            approvalRequestId: approval.id,
+            ...(result.auditStatus ? { auditStatus: result.auditStatus, auditError: result.auditError } : {}),
+          }
+          : { approvalRequestId: approval.id, error: result.error ?? 'execution_failed' };
         await operationService.transition(
           approval.operation_id,
           result.success ? 'succeeded' : 'failed',
-          result.success ? (executed ? 'APPROVAL_EXECUTION_SUCCEEDED' : 'APPROVAL_GRANTED') : 'APPROVAL_EXECUTION_FAILED',
+          reasonCode,
           actorId,
-          result.success ? { approvalRequestId: approval.id } : { approvalRequestId: approval.id, error: result.error ?? 'execution_failed' },
+          metadata,
         );
       }
     },
@@ -1889,7 +1906,21 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         idempotencyKey: typeof rawIdempotency === 'string' && rawIdempotency.length <= 128 ? rawIdempotency : randomUUID(),
         correlationId: user.requestId,
       });
-      if (operation.state !== 'queued') return reply.code(409).send({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: operation.id, state: operation.state });
+      if (operation.state !== 'queued') {
+        if (operation.state === 'failed' && !operation.approvalId && operation.error && typeof (operation.error as any).reasonCode === 'string') {
+          const prevReason = String((operation.error as any).reasonCode);
+          const prevStatus = Number((operation.error as any).httpStatus)
+            || (prevReason === 'SQL_TARGET_IDENTITY_UNAVAILABLE' ? 503 : prevReason === 'SQL_TARGET_IDENTITY_DRIFT' ? 409 : 400);
+          const prevError = String((operation.error as any).error || prevReason);
+          return reply.code(prevStatus).send({
+            reasonCode: prevReason,
+            error: prevError,
+            operationId: operation.id,
+            state: operation.state,
+          });
+        }
+        return reply.code(409).send({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: operation.id, state: operation.state });
+      }
       try {
         await operationService.transition(operation.id, 'claimed', 'APPROVAL_EVALUATING', user.userId);
       } catch {
@@ -1910,26 +1941,27 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         const targetUnavailable = errCode === 'SQL_TARGET_IDENTITY_UNAVAILABLE';
         const targetDrift = errCode === 'SQL_TARGET_IDENTITY_DRIFT';
         const targetMismatch = errCode === 'SQL_TARGET_DATABASE_MISMATCH';
+        const rejectionSpec = targetUnavailable
+          ? { httpStatus: 503, reasonCode: 'SQL_TARGET_IDENTITY_UNAVAILABLE', error: '无法核验目标实例元数据，未创建审批单' }
+          : targetDrift
+            ? { httpStatus: 409, reasonCode: 'SQL_TARGET_IDENTITY_DRIFT', error: '风险评估期间目标实例默认库或连接目标已变更，请核实目标后重新提交' }
+            : targetMismatch
+              ? { httpStatus: 400, reasonCode: 'SQL_TARGET_DATABASE_MISMATCH', error: 'SQL 语句中显式指定的目标库与当前选择的目标数据库不一致，未创建审批单' }
+              : null;
         await operationService.transition(
           operation.id,
-          targetUnavailable || targetDrift || targetMismatch ? 'failed' : 'unknown',
-          targetUnavailable
-            ? 'SQL_TARGET_IDENTITY_UNAVAILABLE'
-            : targetDrift
-              ? 'SQL_TARGET_IDENTITY_DRIFT'
-              : targetMismatch
-                ? 'SQL_TARGET_DATABASE_MISMATCH'
-                : 'APPROVAL_SUBMIT_FAILED',
+          rejectionSpec ? 'failed' : 'unknown',
+          rejectionSpec ? rejectionSpec.reasonCode : 'APPROVAL_SUBMIT_FAILED',
           user.userId,
+          rejectionSpec ?? { error: errCode || 'APPROVAL_SUBMIT_FAILED' },
         ).catch(() => undefined);
-        if (targetUnavailable) {
-          return reply.code(503).send({ reasonCode: 'SQL_TARGET_IDENTITY_UNAVAILABLE', error: '无法核验目标实例元数据，未创建审批单' });
-        }
-        if (targetDrift) {
-          return reply.code(409).send({ reasonCode: 'SQL_TARGET_IDENTITY_DRIFT', error: '风险评估期间目标实例默认库或连接目标已变更，请核实目标后重新提交' });
-        }
-        if (targetMismatch) {
-          return reply.code(400).send({ reasonCode: 'SQL_TARGET_DATABASE_MISMATCH', error: 'SQL 语句中显式指定的目标库与当前选择的目标数据库不一致，未创建审批单' });
+        if (rejectionSpec) {
+          return reply.code(rejectionSpec.httpStatus).send({
+            reasonCode: rejectionSpec.reasonCode,
+            error: rejectionSpec.error,
+            operationId: operation.id,
+            state: 'failed',
+          });
         }
         throw submitError;
       }

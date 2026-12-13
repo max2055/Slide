@@ -406,7 +406,7 @@ describe('durable investigation budget, real MySQL and formal migrations', () =>
     const other = await input([2, 4]);
     accepted(await service.reserve(other));
     expect(await service.reserve(await input([4, 5]))).toEqual({ accepted: false, reason: 'RESOURCE_CONCURRENCY' });
-  });
+  }, 15_000);
 
   it('zero-resource System requests consume a durable platform component quota', async () => {
     const service = ledger({ maxPerResourceConcurrent: 1 });

@@ -93,7 +93,7 @@ export class SqlExecutionIntentStore {
       if (referencedDbs.length > 1) {
         throw new Error('SQL_TARGET_DATABASE_MISMATCH');
       }
-      if (referencedDbs.length === 1 && (!effectiveDatabase || referencedDbs[0].toLowerCase() !== effectiveDatabase.toLowerCase())) {
+      if (referencedDbs.length === 1 && (!effectiveDatabase || referencedDbs[0] !== effectiveDatabase)) {
         throw new Error('SQL_TARGET_DATABASE_MISMATCH');
       }
       const liveIdentityHash = hashApprovalTargetIdentity({
