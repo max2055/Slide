@@ -16,7 +16,7 @@ import { readPostgresqlHealth, type PostgresqlHealthEvidence } from './postgresq
 
 import type { ResourceMonitoringOverview } from '../monitoring/hertzbeat/contract.js';
 import type { ResourceOverviewMonitoringReader } from '../monitoring/hertzbeat/monitoring-summary.js';
-import { investigationMonitoringEnabled, monitoringToolFailure, readInvestigationAlerts, readInvestigationMetrics } from '../monitoring/hertzbeat/investigation-monitoring.js';
+import { monitoringToolFailure, readInvestigationAlerts, readInvestigationMetrics } from '../monitoring/hertzbeat/investigation-monitoring.js';
 
 export interface ResourceDiagnosticDependencies {
   semantic?(ref: ResourceRef, actor: ActorContext): Promise<unknown>;
@@ -101,7 +101,6 @@ export interface ResourceOverviewResult {
   schemaVersion: 1;
   collectedAt: string;
   dataQuality: 'complete' | 'partial' | 'empty';
-  monitoringCutover?: true;
   summary: {
     total: number;
     byType: Record<ResourceType, number>;
@@ -499,7 +498,7 @@ export class ResourceDiagnosticService {
   }
 
   async overviewItem(actor: ActorContext, ref: ResourceRef, now = new Date(), readMonitoring?: ResourceOverviewMonitoringReader):
-  Promise<{ schemaVersion: 1; collectedAt: string; monitoringCutover?: true; item: ResourceOverviewItem }> {
+  Promise<{ schemaVersion: 1; collectedAt: string; item: ResourceOverviewItem }> {
     validateRef(ref);
     actor = await this.authorize(actor, [ref]);
     if (!canReadResource(actor, ref)) throw new Error('RESOURCE_FORBIDDEN');
@@ -512,7 +511,7 @@ export class ResourceDiagnosticService {
       ? await this.buildMonitoringOverviewItem(detail, actor, monitoring.get(`${ref.type}:${ref.id}`))
       : await this.buildOverviewItem(detail, actor, now);
     await this.authorize(actor, [ref, ...item.impactScope]);
-    return { schemaVersion: 1, collectedAt: now.toISOString(), ...(readMonitoring ? { monitoringCutover: true as const } : {}), item };
+    return { schemaVersion: 1, collectedAt: now.toISOString(), item };
   }
 
   /**
@@ -546,7 +545,6 @@ export class ResourceDiagnosticService {
     const hasGaps = items.some((item) => item.gaps.length > 0);
     return {
       schemaVersion: 1,
-      ...(readMonitoring ? { monitoringCutover: true as const } : {}),
       collectedAt: now.toISOString(),
       dataQuality: inventory.unavailableTypes?.length || hasGaps || inventory.length >= MAX_LIST_ITEMS ? 'partial' : items.length === 0 ? 'empty' : 'complete',
       unavailableTypes: inventory.unavailableTypes ?? [],
@@ -995,4 +993,4 @@ export const resourceDiagnosticService = new ResourceDiagnosticService({
   observations: sourceControlledObservations(operationalSource, formalObservations),
   relations: async (ref, actor) => resourceService.currentRelations(actor, ref),
   alerts: defaultAlerts,
-}, { reloadActor: actor => actorContextService.revalidateActor(actor, actor.requestId), useHertzBeat: investigationMonitoringEnabled });
+}, { reloadActor: actor => actorContextService.revalidateActor(actor, actor.requestId), useHertzBeat: () => true });

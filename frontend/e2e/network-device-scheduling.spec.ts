@@ -44,11 +44,8 @@ for (const width of [390, 1280]) for (const canBackup of [true, false]) {
       </body></html>` }));
     await page.goto('/network-schedule-fixture');
     await expect(page.getByRole('heading', { name: '测试交换机' })).toBeVisible();
-    await expect(page.getByRole('tab', { name: '指标与趋势', exact: true })).toHaveAttribute('aria-selected', 'true');
-    const metrics = page.locator('resource-metric-browser');
-    await expect(metrics.getByRole('columnheader', { name: '最新值' })).toBeVisible();
-    await expect(metrics.getByText('25 %', { exact: true })).toBeVisible();
-    await expect(metrics.locator('time')).toHaveAttribute('datetime', '2026-09-18T00:00:00Z');
+    await expect(page.getByRole('tab', { name: '监控数据', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('hertzbeat-viewer')).toBeVisible();
     await page.getByRole('tab', { name: '配置备份', exact: true }).click();
     await expect(page.getByLabel('每日执行时间', { exact: true })).toHaveValue('00:00');
     await expect(page.getByLabel('启用每日定时备份')).toBeChecked();
@@ -75,7 +72,7 @@ for (const width of [390, 1280]) for (const canBackup of [true, false]) {
     await interfacesTab.click();
     await expect(interfacesTab).toHaveClass(/active/);
     await expect(interfacesTab).toHaveAttribute('aria-selected', 'true');
-    await expect(page.locator('resource-metric-browser')).toHaveCount(0);
+    await expect(page.getByRole('tab', { name: '监控数据', exact: true })).toHaveAttribute('aria-selected', 'false');
     await expect(page.getByText('设备没有已保存的接口记录', { exact: true })).toBeVisible();
     await expect(page.getByText(/显示 0 \/ 0 个已保存接口/)).toBeVisible();
     await expect(page.getByLabel('接口名称或别名', { exact: true })).toBeVisible();

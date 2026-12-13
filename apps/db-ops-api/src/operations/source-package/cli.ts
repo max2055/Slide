@@ -42,7 +42,7 @@ async function main() {
     || Number(process.env.DB_PORT) < 1024 || [3306, 3307, 3308].includes(Number(process.env.DB_PORT))
     || process.env.DB_NAME !== config.database) sourceFailure('LOCAL_SCHEMA_REQUIRED');
   if (process.env.OPERATIONS_ACTION_DISPATCH_ENABLED !== 'false' || process.env.OPERATIONS_STOP_NEW_DISPATCH !== 'true'
-    || process.env.INVESTIGATION_OPS_AUTO_ENABLED !== 'false' || process.env.METRICS_COLLECTION_ENABLED !== 'false')
+    || process.env.INVESTIGATION_OPS_AUTO_ENABLED !== 'false')
     sourceFailure('DISPATCH_MUST_BE_DISABLED');
   // Every source child (HTTP admission and executor included) shares this
   // immutable narrowing; a preflight-only subset would not constrain the Run.

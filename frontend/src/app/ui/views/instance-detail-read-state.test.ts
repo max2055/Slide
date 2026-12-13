@@ -41,7 +41,8 @@ describe('instance query read states', () => {
     expect(diagnosis).not.toHaveBeenCalled();
 
     el.activeTab = 'metrics'; render(el.render(), root);
-    expect(root.querySelector('resource-metric-browser')).toBeTruthy();
+    expect(root.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控');
+    expect(root.querySelector('resource-metric-browser')).toBeNull();
   });
 
   it('MAX-396 shows Oracle average 2000ms as slow and unknown maximum explicitly', async () => {

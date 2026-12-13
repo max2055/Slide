@@ -24,13 +24,15 @@ function expectMetricsInactive(element: HTMLElement) {
 }
 
 describe("network-device-detail", () => {
-  it('keeps overview separate from metric queries', async () => {
+  it('keeps overview separate from metric queries and shows unassociated state when HertzBeat is unbound', async () => {
     const element = document.createElement('network-device-detail') as any;
     element.deviceId = 4;
     document.body.append(element);
     await settle(element);
 
-    expect(element.querySelector('hertzbeat-viewer')?.shadowRoot?.querySelector('resource-metric-browser')).not.toBeNull();
+    const viewer = element.querySelector('hertzbeat-viewer');
+    await vi.waitFor(() => expect(viewer?.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
+    expect(viewer?.shadowRoot?.querySelector('resource-metric-browser')).toBeNull();
     expect(authFetch.mock.calls.some(([url]) => String(url) === '/api/resources/network-device/4/hertzbeat/metrics')).toBe(true);
     expect(authFetch.mock.calls.some(([url]) => String(url) === '/api/network-devices/4/metrics')).toBe(false);
     expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/interfaces'))).toBe(false);
@@ -41,7 +43,7 @@ describe("network-device-detail", () => {
     await settle(element);
     expectMetricsInactive(element);
   });
-  it('shows the same HertzBeat summary as the inventory and keeps Slide collection configuration separate', async () => {
+  it('shows the same HertzBeat summary as the inventory without Slide collection configuration', async () => {
     const original = authFetch.getMockImplementation()!;
     const sampleAt = Date.now() - 60_000;
     authFetch.mockImplementation(async (url: string, init?: RequestInit) => url.endsWith('/monitoring-summary')
@@ -53,7 +55,7 @@ describe("network-device-detail", () => {
     await settle(element);
     expect(element.querySelector('.rd-title-row app-badge')?.textContent).toContain('待检查');
     expect(element.querySelector('.rd-meta')?.textContent).toContain('最近有效样本');
-    expect(element.querySelector('.rd-actions')?.textContent).toContain('Slide 采集配置');
+    expect(element.querySelector('.rd-actions')?.textContent).not.toContain('Slide 采集配置');
     expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/overview'))).toBe(false);
   });
 
@@ -61,7 +63,6 @@ describe("network-device-detail", () => {
     history.replaceState({}, '', '/network-device-detail?networkDeviceId=4&metricResource=network_device:4&metric=network.interface.oper_up');
     try {
       const element = new NetworkDeviceDetail();
-      element.slideMonitoring = false;
       element.deviceId = 4;
       document.body.append(element);
       await settle(element);
@@ -276,20 +277,13 @@ describe("network-device-detail", () => {
     expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/interfaces'))).toBe(true);
   });
 
-  it('distinguishes expired discovery records from records without matching freshness evidence', async () => {
+  it('renders discovered interfaces without querying legacy Slide /api/metrics/latest', async () => {
     const original = authFetch.getMockImplementation()!;
     const at = '2026-08-26T00:00:00.000Z';
     const row = (ifIndex: number, ifName: string) => ({ id: ifIndex, ifIndex, ifName, deviceId: 4,
       ifAlias: null, speedBps: null, adminStatus: 'up', operStatus: 'up', lastSeenAt: at });
     authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (url.endsWith('/interfaces')) return response({ interfaces: [row(1, 'record-old'), row(2, 'record-new'), row(3, 'record-without-evidence')] });
-      if (url === '/api/metrics/latest') return response({ resource: { type: 'network_device', id: 4 }, metrics: [{
-        definition: { id: 'network.interface.oper_up' }, series: [
-          { dimensions: { if_index: '1' }, observed_at: '2026-08-26T00:00:00.250Z', freshness: 'stale' },
-          { dimensions: { if_index: '2' }, observed_at: at, freshness: 'fresh' },
-          { dimensions: { if_index: '3' }, observed_at: '2026-08-26T00:05:00.000Z', freshness: 'fresh' },
-        ],
-      }] });
+      if (url.endsWith('/interfaces')) return response({ interfaces: [row(1, 'record-old'), row(2, 'record-new')] });
       return original(url, init);
     });
     const element = new NetworkDeviceDetail();
@@ -300,9 +294,8 @@ describe("network-device-detail", () => {
     await settle(element);
 
     const port = (name: string) => [...element.querySelectorAll('tbody tr')].find(row => row.querySelector('strong')?.textContent === name);
-    expect(port('record-old')?.textContent).toContain('发现记录已过期');
     expect(port('record-old')?.textContent).toContain('已启用 / 链路正常');
-    expect(port('record-new')?.textContent).not.toContain('发现记录已过期');
-    expect(port('record-without-evidence')?.textContent).toContain('发现时效待确认');
+    expect(port('record-new')?.textContent).toContain('已启用 / 链路正常');
+    expect(authFetch.mock.calls.some(([url]) => String(url) === '/api/metrics/latest')).toBe(false);
   });
 });

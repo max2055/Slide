@@ -1,9 +1,9 @@
 import { authFetch } from '../../../api/index.js';
-import { freshness, healthBadgeInfo, monitoringAlertText, monitoringReason, monitoringSampleText, monitoringTaskText,
+import { monitoringAlertText, monitoringReason, monitoringSampleText, monitoringTaskText,
   nativeMonitoringState, nativeMonitoringStates, normalizeMonitoringStateFilter,
-  type HealthBadgeInfo, type OverviewItem, type ResourceType } from '../views/dashboard-model.js';
+  type HealthBadgeInfo, type ResourceType } from '../views/dashboard-model.js';
 
-export type MonitoringSummary = { id: number; source: 'slide' | 'none' } | {
+export type MonitoringSummary = { id: number; source: 'none' } | {
   id: number; source: 'hertzbeat';
   task: 'up' | 'down' | 'paused' | 'unknown';
   sample: 'fresh' | 'stale' | 'empty' | 'unknown';
@@ -17,23 +17,21 @@ export const monitoringFilterOptions = {
   stale: '样本已过期', unbound: '未绑定 / 未关联监控', unknown: '监控状态未知',
 } as const;
 export type MonitoringFilter = keyof typeof monitoringFilterOptions;
-export function monitoringOptions(slideMonitoring: boolean): [string, string][] {
-  if (slideMonitoring) return Object.entries(monitoringFilterOptions);
+export function monitoringOptions(): [string, string][] {
   return [['all', monitoringFilterOptions.all], ...Object.entries(nativeMonitoringStates).map(([key, value]): [string, string] =>
     [key, value.label])];
 }
-export function monitoringFilter(value: string | undefined, slideMonitoring = true): MonitoringFilter {
+export function monitoringFilter(value: string | undefined): MonitoringFilter {
   const saved = value === 'healthy' ? 'normal' : value ?? '';
-  const key = slideMonitoring ? saved : normalizeMonitoringStateFilter(saved);
-  const options = slideMonitoring ? monitoringFilterOptions : nativeMonitoringStates;
-  return Object.hasOwn(options, key) ? key as MonitoringFilter : 'all';
+  const key = normalizeMonitoringStateFilter(saved);
+  return Object.hasOwn(nativeMonitoringStates, key) ? key as MonitoringFilter : 'all';
 }
 
 function isMonitoringSummary(value: unknown): value is MonitoringSummary {
   if (!value || typeof value !== 'object') return false;
   const row = value as Record<string, unknown>;
   if (!Number.isSafeInteger(row.id) || Number(row.id) <= 0) return false;
-  if (row.source === 'slide' || row.source === 'none') return true;
+  if (row.source === 'none') return true;
   return row.source === 'hertzbeat'
     && typeof row.task === 'string' && row.task !== 'unbound' && Object.hasOwn(monitoringTaskText, row.task)
     && typeof row.sample === 'string' && Object.hasOwn(monitoringSampleText, row.sample)
@@ -61,7 +59,7 @@ type Presentation = {
   group: Exclude<MonitoringFilter, 'all'> | 'loading'; sampleState: 'fresh' | 'stale' | 'empty' | 'unknown';
 };
 
-export function monitoringPresentation(row: MonitoringSummary | null | undefined, slide?: OverviewItem | null): Presentation {
+export function monitoringPresentation(row: MonitoringSummary | null | undefined): Presentation {
   const unknown = { ...nativeMonitoringStates.unknown, reason: '当前无法确认监控状态',
     sampleAt: null, group: 'unknown', sampleState: 'unknown' } as const;
   if (row === undefined) return { ...unknown, label: '正在读取', reason: '正在读取监控状态', group: 'loading' };
@@ -69,35 +67,11 @@ export function monitoringPresentation(row: MonitoringSummary | null | undefined
   if (row.source === 'none') return { ...unknown, ...nativeMonitoringStates.unbound, reason: monitoringTaskText.unbound,
     group: 'unbound', sampleState: 'empty' };
 
-  if (row.source === 'hertzbeat') {
-    const { task, sample, alert } = row;
-    const state = nativeMonitoringState(task, sample, alert === 'firing');
-    return { ...nativeMonitoringStates[state], group: state,
-      sampleAt: row.sampleAt === null ? null : new Date(row.sampleAt).toISOString(),
-      sampleState: sample, reason: monitoringReason(task, sample, alert) };
-  }
+  if (row.source !== 'hertzbeat') return unknown;
 
-  if (slide === undefined) return { ...unknown, label: '正在读取', reason: '正在读取监控状态', group: 'loading' };
-  const legacyUnknown = { ...unknown, label: '监控状态未知' };
-  if (!slide) return { ...legacyUnknown, reason: '当前无法读取监控数据' };
-  const now = Date.now();
-  const observations = Array.isArray(slide.observations) ? slide.observations : [];
-  const latest = observations.filter(metric => metric && metric.value !== null && Number.isFinite(metric.value)
-    && ['good', 'degraded'].includes(metric.quality)).map(metric => Date.parse(metric.observedAt ?? ''))
-    .filter(time => Number.isFinite(time) && time <= now).reduce((time, sample) => Math.max(time, sample), 0);
-  const reportedTime = Date.parse(slide.observedAt ?? '');
-  const sampleAt = latest ? new Date(latest).toISOString() : reportedTime > 0 && reportedTime <= now ? slide.observedAt : null;
-  const evidence = healthBadgeInfo(slide, now);
-  const age = freshness(slide, now);
-  const sampleState = age === 'missing' ? 'empty' : age === 'failed' ? 'unknown' : age;
-  const observed = { ...legacyUnknown, sampleAt, sampleState, reason: evidence.reason } as const;
-  if (evidence.state !== 'unknown') return { ...observed, variant: evidence.variant, label: evidence.label, group: evidence.state };
-  if (slide.attributes?.bindingState === 'unbound' || slide.attributes?.templateBound === false) return { ...observed, label: '未绑定', group: 'unbound' };
-  if (slide.attributes?.bindingState === 'stopped' || slide.attributes?.collectionEnabled === false
-    || ['inactive', 'paused', 'disabled'].includes(slide.status)) return { ...observed, label: '采集已暂停', group: 'paused' };
-  if (age === 'stale') return { ...observed, label: monitoringSampleText.stale, group: 'stale', variant: 'warn' };
-  if (age === 'missing' && !slide.gaps.includes('BINDING_STATE_UNAVAILABLE') && !slide.gaps.includes('OBSERVATIONS_FUTURE')) {
-    return { ...observed, label: monitoringSampleText.empty, group: 'empty' };
-  }
-  return observed;
+  const { task, sample, alert } = row;
+  const state = nativeMonitoringState(task, sample, alert === 'firing');
+  return { ...nativeMonitoringStates[state], group: state,
+    sampleAt: typeof row.sampleAt === 'number' && Number.isFinite(row.sampleAt) ? new Date(row.sampleAt).toISOString() : null,
+    sampleState: sample, reason: monitoringReason(task, sample, alert) };
 }

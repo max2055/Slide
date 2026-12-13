@@ -1,4 +1,4 @@
-import { hertzBeatMonitoringCutoverEnabled, SLIDE_MONITORING_CUTOVER } from '../monitoring/hertzbeat/cutover.js';
+import { SLIDE_MONITORING_CUTOVER } from '../monitoring/hertzbeat/cutover.js';
 import { actorContextService, type ActorContext } from '../auth/actor-context.js';
 import { canReadResource, canManageResource } from '../resources/resource-service.js';
 import { PolicyError, rule } from '../metrics/policy/model.js';
@@ -207,7 +207,7 @@ export class MysqlDeliveryStore implements DeliveryGate {
       rule(jobs.length,'DELIVERY_NOT_FOUND',404);const job=jobs[0];job.payload=typeof job.payload==='string'?JSON.parse(job.payload):job.payload;
       await this.authorize(c,job,actor,true);rule(job.state==='dead_letter','DELIVERY_RECOVERY_CONFLICT',409);
       const identity=deliveryIdentity(job);
-      rule(identity.kind !== 'notification' || !hertzBeatMonitoringCutoverEnabled(), SLIDE_MONITORING_CUTOVER, 409);
+      rule(identity.kind !== 'notification', SLIDE_MONITORING_CUTOVER, 409);
       const [states]=await c.execute<any[]>('SELECT state FROM notification_delivery_states WHERE business_key=? FOR UPDATE',[identity.key]);
       rule(!states.length||!['unknown','sending','sent','skipped','failed'].includes(states[0].state),'DELIVERY_RECOVERY_CONFLICT',409);
       await c.execute('INSERT INTO notification_delivery_replays(workflow_job_id,actor_id,reason) VALUES(?,?,?)',[jobId,actor.userId,reason.trim()]);
@@ -264,7 +264,7 @@ export class MysqlDeliveryStore implements DeliveryGate {
         if (await this.inspect(j.id, actor)) {
           refs.set(j.id, ref);
           visible.push({ ...j, payload: parsedPayload,
-            ...(j.type === 'notification.deliver' && hertzBeatMonitoringCutoverEnabled()
+            ...(j.type === 'notification.deliver'
               ? { replayable: false, restriction_reason: SLIDE_MONITORING_CUTOVER } : {}),
           });
         }
@@ -468,7 +468,7 @@ export class MysqlDeliveryStore implements DeliveryGate {
       const authJob={type:job.job_type,payload:typeof job.payload==='string'?JSON.parse(job.payload):job.payload};
       if(actor)await this.authorize(c,authJob,actor,true);
       const identity = deliveryIdentity(authJob);
-      rule(input.decision !== 'retry' || identity.kind !== 'notification' || !hertzBeatMonitoringCutoverEnabled(),
+      rule(input.decision !== 'retry' || identity.kind !== 'notification',
         SLIDE_MONITORING_CUTOVER, 409);
       const [rows] = await c.execute<any[]>('SELECT * FROM notification_delivery_states WHERE business_key = ? FOR UPDATE', [identity.key]);
       const row = rows[0];

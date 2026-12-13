@@ -37,29 +37,24 @@ describe('MAX-521 scheduler startup schema gate', () => {
   });
 });
 
-it.each([true, false])('retires pending scheduled metrics without disabling manual collection policy (%s)', async enabled => {
-  vi.stubEnv('METRICS_COLLECTION_ENABLED', String(enabled));
+it('retires pending scheduled and manual Slide metric collection unconditionally', async () => {
   const pool = { execute: vi.fn(async () => [[], []]), query: vi.fn() };
   const ready = vi.fn(async () => {});
   const registry = new JobRegistry();
-  const lifecycle = createMetricSchedulerLifecycle(pool as unknown as Pool, true);
+  const lifecycle = createMetricSchedulerLifecycle(pool as unknown as Pool);
   const base = { id: 'existing-work', attempts: 1, maxAttempts: 3, fencingToken: 1 };
   const manual = { ...base, type: 'metrics.collect_now', payload: {
     resource: { type: 'instance', id: 1 }, revision: 1, request_id: 'ad658f15-9f30-44be-acb0-1ed47b2db2f7',
   } };
   try {
     await lifecycle.start(registry, ready);
-    expect(lifecycle.status()).toMatchObject({ enabled: false, running: false, monitoring_cutover: true, manual_collection_enabled: enabled });
-    expect(ready).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    expect(lifecycle.status()).toMatchObject({ enabled: false, running: false, configuration: 'HERTZBEAT_MONITORING' });
+    expect(ready).not.toHaveBeenCalled();
     await registry.execute({ ...base, type: 'metrics.collect', payload: {} });
     expect(pool.query).not.toHaveBeenCalled();
     expect(pool.execute).not.toHaveBeenCalled();
-    if (enabled) {
-      await registry.execute(manual);
-      expect(pool.execute).toHaveBeenCalledWith(expect.stringContaining('metric_collect_requests'), [manual.payload.request_id]);
-    } else await expect(registry.execute(manual)).rejects.toThrow('METRIC_COLLECTION_DISABLED');
+    await expect(registry.execute(manual)).rejects.toThrow('METRIC_COLLECTION_DISABLED');
   } finally {
-    vi.unstubAllEnvs();
     await lifecycle.stop();
   }
 });

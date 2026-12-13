@@ -1,4 +1,3 @@
-import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
 import { dbConnection } from './db-connection.js';
 import { ALERT_LEVELS } from './alert-levels.js';
 import { enqueueNotificationTransition } from './notification-transition.js';
@@ -35,34 +34,9 @@ export class NotificationService {
    * 启动轮询
    */
   start(): void {
-    if (hertzBeatMonitoringCutoverEnabled()) return;
-    if (this.running) {
-      console.log('⚠️ 通知推送服务已在运行中');
-      return;
-    }
-
-    try {
-      this.pollingJob = new CronJob(
-        '*/10 * * * * *', // 每 10 秒
-        async () => {
-          try {
-            await this.pollLoop();
-            this.lastRun = new Date();
-          } catch (error) {
-            console.error('通知轮询失败:', error);
-          }
-        },
-        null,
-        true,
-        'Asia/Shanghai'
-      );
-
-      this.running = true;
-      console.log('✅ 通知推送任务已启动（每 10 秒）');
-    } catch (error) {
-      console.error('启动通知推送服务失败:', error);
-      this.running = false;
-    }
+    // Monitoring alert polling/delivery has been retired in favor of HertzBeat;
+    // business report notifications use send() via report.notify workflow jobs.
+    return;
   }
 
   /**
@@ -78,88 +52,10 @@ export class NotificationService {
   }
 
   /**
-   * 轮询循环
+   * 轮询循环（已退役：监控告警由 HertzBeat 投递）
    */
   async pollLoop(): Promise<void> {
-    if (hertzBeatMonitoringCutoverEnabled()) return;
-    try {
-      const pendingAlerts = await notificationDatabaseService.getPendingAlerts();
-      if (pendingAlerts.length === 0) {
-        return;
-      }
-
-      console.log(`📬 发现 ${pendingAlerts.length} 条待推送告警`);
-
-      const enabledChannels = await notificationDatabaseService.getEnabledChannels();
-      if (enabledChannels.length === 0) {
-        console.log('⚠️ 没有已启用的通知渠道');
-        return;
-      }
-
-      for (const alert of pendingAlerts) {
-        // 告警风暴保护：内存去重
-        const stormKey = this.getStormKey(alert);
-        const lastProcessed = this.processedKeys.get(stormKey);
-        if (lastProcessed && Date.now() - lastProcessed < this.STORM_WINDOW_MS) {
-          console.log(`⏭️ 跳过告警风暴: ${alert.title}`);
-          continue;
-        }
-
-        // DB 层面去重检查
-        const hasRecent = await notificationDatabaseService.hasRecentNotification(
-          alert.instance_id,
-          alert.level,
-          alert.metric_name,
-          5
-        );
-        if (hasRecent) {
-          console.log(`⏭️ DB 去重跳过: ${alert.title}`);
-          continue;
-        }
-
-        const matchedChannels = this.routeAlert(alert, enabledChannels);
-        if (matchedChannels.length === 0) {
-          console.log(`⚠️ 告警 ${alert.id} 没有匹配的渠道（level=${alert.level}）`);
-          continue;
-        }
-
-        // Same durable maintenance decision as the workflow delivery path.
-        if (await maintenanceBlocksDelivery(alert.id)) {
-          await notificationDatabaseService.markAlertAsNotified(alert.id);
-          continue;
-        }
-
-        for (const channel of matchedChannels) {
-          if (!isAlertEligibleForChannel(alert, channel)) continue;
-          const message = this.buildMessage(
-            channel.type,
-            alert,
-            alert.instance_name,
-            alert.instance_host
-          );
-
-          const result = await this.sendWithRetry(channel, message);
-          if (result.success) {
-            this.processedKeys.set(stormKey, Date.now());
-            await notificationDatabaseService.recordNotification({
-              alert_id: alert.id,
-              channel_id: channel.id,
-              status: 'sent',
-              sent_at: new Date(),
-            });
-          } else {
-            await notificationDatabaseService.recordNotification({
-              alert_id: alert.id,
-              channel_id: channel.id,
-              status: 'failed',
-              error: result.error || '未知错误',
-            });
-          }
-        }
-      }
-    } catch (error) {
-      console.error('轮询循环异常:', error);
-    }
+    return;
   }
 
   /** Sends one durable workflow delivery attempt. Failures intentionally

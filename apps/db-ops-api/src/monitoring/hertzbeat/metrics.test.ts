@@ -321,5 +321,8 @@ describe('HertzBeat resource configuration', () => {
     expect(hasHertzBeatResourceGrant(actor, huawei)).toBe(true);
     expect(hasHertzBeatResourceGrant({ ...actor, permissions: ['servers:view'] }, huawei)).toBe(false);
     expect(hasHertzBeatResourceGrant({ ...actor, principalKind: 'service' }, huawei)).toBe(false);
+    expect(hasHertzBeatResourceGrant({ ...actor, principalKind: 'service' }, huawei, { allowService: true })).toBe(true);
+    expect(hasHertzBeatResourceGrant({ ...actor, principalKind: 'service' }, linux, { allowService: true })).toBe(false);
+    expect(hasHertzBeatResourceGrant({ ...actor, principalKind: 'service', permissions: ['servers:view'] }, huawei, { allowService: true })).toBe(false);
   });
 });

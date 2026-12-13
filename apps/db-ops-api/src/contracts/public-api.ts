@@ -315,7 +315,6 @@ export const ResourceOverviewItemSchema = Type.Object({
 }, { $id: 'ResourceOverviewItem', additionalProperties: false });
 export const ResourceOverviewResponseSchema = Type.Object({
   schemaVersion: Type.Literal(1), collectedAt: Type.String(),
-  monitoringCutover: Type.Optional(Type.Literal(true)),
   dataQuality: Type.Union([Type.Literal('complete'), Type.Literal('partial'), Type.Literal('empty')]),
   unavailableTypes: Type.Optional(Type.Array(ResourceTypeSchema)),
   truncated: Type.Optional(Type.Boolean()),
@@ -332,7 +331,6 @@ export const ResourceOverviewResponseSchema = Type.Object({
 export const ResourceSingleOverviewResponseSchema = Type.Object({
   schemaVersion: Type.Literal(1),
   collectedAt: Type.String(),
-  monitoringCutover: Type.Optional(Type.Literal(true)),
   item: ResourceOverviewItemSchema,
 }, { $id: 'ResourceSingleOverviewResponse', additionalProperties: false });
 export const ResourceMetricAggregateSchema = Type.Object({

@@ -70,11 +70,29 @@ const parameter = { name: 'templateId', in: 'path', required: true, schema: { ty
 const errors = { '400': { description: 'Invalid input' }, '401': { description: 'Session revoked' },
   '403': { description: 'Permission revoked or built-in immutable' }, '409': { description: 'Revision or retry conflict' },
   '422': { description: 'Template cannot be published' }, '503': { description: 'Storage unavailable; retry same operation key' } };
+const retiredCutoverResponses = {
+  '401': { description: 'Authentication required or session revoked' },
+  '403': { description: 'Live metric:manage permission denied' },
+  '409': {
+    description: 'Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no template write is performed.',
+    content: {
+      'application/json': {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { error: { type: 'string', const: 'SLIDE_MONITORING_CUTOVER' } },
+          required: ['error'],
+        },
+      },
+    },
+  },
+  '503': { description: 'Authorization store unavailable' },
+};
 export const templateCreateOperation = {
-  operationId: 'createMetricTemplate', security: [{ bearerAuth: [] }],
-  description: 'Create a monitoring template with an empty draft. Requires metric:manage. Retry an uncertain response with the same operation key.',
-  requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/TemplateCreateRequest' } } } },
-  responses: { '200': response('TemplateAuthoringResult'), ...errors },
+  operationId: 'createMetricTemplate', deprecated: true, security: [{ bearerAuth: [] }],
+  description: 'Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without persisting any template.',
+  requestBody: { required: false, content: { 'application/json': { schema: { $ref: '#/components/schemas/TemplateCreateRequest' } } } },
+  responses: retiredCutoverResponses,
 };
 export const templateAuthoringPaths = {
   '/api/metrics/templates/library': { get: { operationId: 'templateLibrary', security: [{ bearerAuth: [] }],
@@ -85,8 +103,9 @@ export const templateAuthoringPaths = {
     parameters: [parameter], responses: { '200': response('TemplateEditor'), ...errors } } },
   ...Object.fromEntries(Object.entries({ copy: 'TemplateCopyRequest', name: 'TemplateNameRequest', item: 'TemplateItemRequest',
     draft: 'TemplateDraftWriteRequest', save: 'TemplateSaveRequest', publish: 'TemplatePublishRequest' }).map(([action, request]) => [
-    `/api/metrics/templates/{templateId}/${action}`, { post: { operationId: `templateAuthoring${action}`, security: [{ bearerAuth: [] }],
-      parameters: [parameter], requestBody: { required: true, content: { 'application/json': { schema: { $ref: `#/components/schemas/${request}` } } } },
-      responses: { '200': response('TemplateAuthoringResult'), ...errors } } },
+    `/api/metrics/templates/{templateId}/${action}`, { post: { operationId: `templateAuthoring${action}`, deprecated: true, security: [{ bearerAuth: [] }],
+      description: 'Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without modifying templates.',
+      parameters: [parameter], requestBody: { required: false, content: { 'application/json': { schema: { $ref: `#/components/schemas/${request}` } } } },
+      responses: retiredCutoverResponses } },
   ])),
 };

@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 describe('detail evidence ages independently of network refresh', () => {
-  it.each(['metrics', 'storage'])('%s downgrades its rendered evidence with auto-refresh off', async tab => {
+  it('storage downgrades its rendered capacity freshness with auto-refresh off and cleans up timers', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-10-21T04:00:00Z'));
     window.history.replaceState({}, '', '/');
@@ -26,13 +26,9 @@ describe('detail evidence ages independently of network refresh', () => {
     const element = new InstanceDetailPage() as any;
     element.instanceId = 1;
     element.instance = { id: 1, name: 'MySQL', db_type: 'mysql', status: 'active', hasCredential: true };
-    element.monitoring = { id: 1, source: 'slide' };
-    element.overview = {
-      resource: { type: 'instance', id: 1 }, status: 'healthy', quality: 'good',
-      freshness: 'fresh', observedAt: at, gaps: [], unresolvedAlerts: 0,
-    };
+    element.monitoring = { id: 1, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: Date.now(), alert: 'clear' };
     element.capacity = { total_size_gb: 0.66, observed_at: at, source: 'MySQL', scope: '账号可见库', top_tables: [] };
-    element.activeTab = tab;
+    element.activeTab = 'storage';
     element.loading = false;
     document.body.append(element);
     await element.updateComplete;
@@ -42,18 +38,15 @@ describe('detail evidence ages independently of network refresh', () => {
     expect(element.refreshTimer).toBeNull();
 
     const content = () => element.shadowRoot!.textContent as string;
-    expect(content()).toContain('正常');
-    if (tab === 'storage') expect(content()).toContain('新鲜（5分钟内）');
+    expect(content()).toContain('采集正常');
+    expect(content()).toContain('新鲜（5分钟内）');
     const refresh = vi.spyOn(element, 'refreshCurrentTab');
     await vi.advanceTimersByTimeAsync(330_000);
     await element.updateComplete;
 
-    expect(content()).toContain('样本已过期');
-    if (tab === 'storage') {
-      expect(content()).toContain('已过期（超过5分钟）');
-      expect(content()).not.toContain('新鲜（5分钟内）');
-      expect(content()).toContain('0.66 GiB');
-    }
+    expect(content()).toContain('已过期（超过5分钟）');
+    expect(content()).not.toContain('新鲜（5分钟内）');
+    expect(content()).toContain('0.66 GiB');
     expect(refresh).not.toHaveBeenCalled();
     expect(authFetch).not.toHaveBeenCalled();
 
@@ -66,13 +59,12 @@ describe('detail evidence ages independently of network refresh', () => {
 
     // A reattached detail also gets a timer, without reviving network refresh.
     document.body.append(element);
-    element.overview = { ...element.overview, observedAt: new Date().toISOString() };
     element.capacity = { ...element.capacity, observed_at: new Date().toISOString() };
     await element.updateComplete;
-    expect(content()).toContain('正常');
+    expect(content()).toContain('新鲜（5分钟内）');
     await vi.advanceTimersByTimeAsync(330_000);
     await element.updateComplete;
-    expect(content()).toContain('样本已过期');
+    expect(content()).toContain('已过期（超过5分钟）');
     expect(authFetch).not.toHaveBeenCalled();
   });
 });

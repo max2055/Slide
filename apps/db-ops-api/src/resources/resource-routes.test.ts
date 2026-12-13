@@ -239,12 +239,12 @@ describe('resource overview under the HertzBeat monitoring cutover', () => {
     const overview = await app.inject('/api/resources/overview');
     expect(overview.statusCode).toBe(200);
     expect(overview.json()).toMatchObject({
-      monitoringCutover: true, summary: { total: 1, fresh: 1, unresolvedAlerts: 1, impactedResources: 1 },
+      summary: { total: 1, fresh: 1, unresolvedAlerts: 1, impactedResources: 1 },
       items: [{ resource: ref, status: 'warning', monitoring, impactScope: [target] }],
     });
     const single = await app.inject('/api/resources/instance/1/overview');
     expect(single.statusCode).toBe(200);
-    expect(single.json()).toMatchObject({ monitoringCutover: true, item: { monitoring, impactScope: [target] } });
+    expect(single.json()).toMatchObject({ item: { monitoring, impactScope: [target] } });
     expect(single.json().item).not.toHaveProperty('alertIds');
     expect(list).toHaveBeenCalledWith(actor, { inventoryOnly: true });
     expect(detail).toHaveBeenCalledWith(ref, actor, { inventoryOnly: true });

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { serverReportService } from '../src/server-report-service.js';
 import { serverDatabaseService, type ServerRow } from '../src/server-database-service.js';
-import { internalMetricConsumerService } from '../src/metrics/consumers/runtime.js';
+import * as monitorRead from '../src/monitoring/hertzbeat/report-monitoring.js';
 import { dbConnection } from '../src/db-connection.js';
 import { reportDatabaseService, type Report } from '../src/report-database-service.js';
 
@@ -12,14 +12,15 @@ describe('server report target scope', () => {
       { id: 2, host: 'two', label: null, status: 'online' } as any);
     const execute = vi.fn().mockResolvedValue([[]]);
     vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute } as any);
-    const query=vi.spyOn(internalMetricConsumerService,'query').mockResolvedValue({metrics:[]} as any);
+    const read = vi.spyOn(monitorRead, 'readReportMonitoring').mockResolvedValue({
+      source: 'hertzbeat', task: null, status: 'unbound', samples: [], truncated: false,
+    });
     const report = await serverReportService.generateReport([2]);
     expect(report.server_count).toBe(1);
     expect(all).not.toHaveBeenCalled();
     expect(byId).toHaveBeenCalledExactlyOnceWith(2);
-    expect(query).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ resource: { type: 'server', id: 2 } }),
-      ['linux.network.events_total']);
-    expect(query).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith({ type: 'server', id: 2 }, 'server_health', undefined);
+    expect(read).toHaveBeenCalledTimes(1);
     expect(execute).not.toHaveBeenCalled();
     vi.restoreAllMocks();
   });
@@ -30,8 +31,9 @@ describe('server report target scope', () => {
       { id: 7, host: 'seven', label: null, status: 'offline' },
     ] as ServerRow[]);
     vi.spyOn(dbConnection, 'getPool').mockReturnValue({} as ReturnType<typeof dbConnection.getPool>);
-    const samples = { metrics: [] } as Awaited<ReturnType<typeof internalMetricConsumerService.query>>;
-    vi.spyOn(internalMetricConsumerService, 'query').mockResolvedValue(samples);
+    vi.spyOn(monitorRead, 'readReportMonitoring').mockResolvedValue({
+      source: 'hertzbeat', task: null, status: 'unbound', samples: [], truncated: false,
+    });
     const create = vi.spyOn(reportDatabaseService, 'createReport').mockResolvedValue({ id: 4 } as Report);
 
     try {

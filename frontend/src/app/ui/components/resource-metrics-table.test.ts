@@ -26,7 +26,6 @@ it('loads optional metrics only for visible columns and associated resources in 
     throw Error(`unexpected request: ${path}`);
   });
   const el = new ResourceMetricsTable();
-  el.slideMonitoring = false;
   el.entries = [{ id: 1, type: 'MySQL', version: '8' }, { id: 2 }];
   document.body.append(el);
   const table = () => el.shadowRoot!.querySelector('app-data-table')!;
@@ -81,66 +80,37 @@ it('does not turn counters into rates or unknown interfaces into healthy interfa
   data.metrics[0].definition.id = 'network.interface.oper_up'; data.metrics[0].series[0].buckets[0].value = null;
   expect(metricSummary(data, 'network.interface.oper_up')).toContain('在线 0 / 1，离线 0，未知 1');
 });
-it('bounds visible-page work, updates independent rows, and discards old page responses', async () => {
+it('bounds visible-page monitoring summary batches and discards stale page responses', async () => {
+  const time = Date.now() - 1000;
   let release!: (r: unknown) => void;
   authFetch.mockImplementation(async (url: string, init: any) => {
-    if (url.endsWith('/status')) return response({});
-    const id = JSON.parse(init.body).resource.id;
-    if (id === 1) return new Promise(resolve => { release = resolve; });
-    return response(sample(id));
+    if (!url.endsWith('/monitoring-summary')) throw Error(`unexpected request: ${url}`);
+    const ids: number[] = JSON.parse(init.body).ids;
+    if (ids.includes(1)) return new Promise(resolve => { release = resolve; });
+    return response({ items: ids.map(id => ({ id, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: time, alert: 'clear' })) });
   });
   const el = await mount(25);
-  await vi.waitFor(() => expect(el.rows.has(20)).toBe(true));
-  expect(el.rows.has(1)).toBe(false); expect(el.rows.has(21)).toBe(false);
-  expect(authFetch.mock.calls.filter(c => c[0].endsWith('/query'))).toHaveLength(20);
   el.page = 2; await el.load();
-  release(response(sample(999))); await new Promise(r => setTimeout(r, 0));
-  expect(el.rows.has(1)).toBe(false); expect(el.rows.has(25)).toBe(true);
+  await vi.waitFor(() => expect(el.monitoring.has(25)).toBe(true));
+  expect(el.monitoring.has(1)).toBe(false);
+  release(response({ items: [{ id: 1, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: time, alert: 'clear' }] }));
+  await new Promise(r => setTimeout(r, 0));
+  expect(el.monitoring.has(1)).toBe(false);
+  expect(el.monitoring.has(25)).toBe(true);
 });
-it('keeps failures visible, clears revoked values and leaves health untouched', async () => {
-  authFetch.mockImplementation(async (url: string) => response(url.endsWith('/status') ? [] : sample()));
-  const el = await mount(); await vi.waitFor(() => expect(el.rows.get(1)?.result).toBeDefined());
-  el.entries[0].health = '健康'; authFetch.mockResolvedValue(response({}, 403)); await el.load(true);
-  expect(el.rows.get(1)).toEqual({ state: 'forbidden' }); expect(el.visible).toHaveLength(1); expect(el.entries[0].health).toBe('健康');
-});
-it('unknown type and collection filters cover all pages, including failed rows', async () => {
-  authFetch.mockImplementation(async (url: string, init: any) => url.endsWith('/status') ? response([]) : JSON.parse(init.body).resource.id === 24 ? response({}, 503) : response(sample()));
-  const el = await mount(25); await vi.waitFor(() => expect(el.pending).toBe(false));
-  el.search = '指标加载失败'; await el.updateComplete; await vi.waitFor(() => expect(el.pending).toBe(false)); expect(el.filtered.map((r: any) => r.id)).toEqual([24]);
-  el.search = '未知 指标加载失败'; await el.updateComplete; await vi.waitFor(() => expect(el.pending).toBe(false)); expect(el.filtered.map((r: any) => r.id)).toEqual([24]);
-});
-it('success-time transport errors do not erase successful metric evidence', async () => {
-  authFetch.mockImplementation(async (url: string) => { if (url.endsWith('/status')) throw new Error('network'); return response(sample()); });
-  const el = await mount(); await vi.waitFor(() => expect(el.pending).toBe(false)); expect(el.rows.get(1).state).toBe('available'); expect(el.rows.get(1).timeUnavailable).toBe(true);
-});
-it('clears cached values immediately when permissions change and rejects in-flight responses', async () => {
-  authFetch.mockImplementation(async (url: string) => response(url.endsWith('/status') ? collectionStatus() : sample()));
-  const el = await mount(); await vi.waitFor(() => expect(el.pending).toBe(false));
-  expect(el.rows.get(1).result).toBeDefined();
+it('clears cached monitoring summaries immediately when permissions change and rejects in-flight responses', async () => {
+  const time = Date.now() - 1000;
+  authFetch.mockResolvedValue(response({ items: [{ id: 1, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: time, alert: 'clear' }] }));
+  const el = await mount();
+  await vi.waitFor(() => expect(el.monitoring.get(1)?.source).toBe('hertzbeat'));
   let release!: (value: unknown) => void;
-  authFetch.mockImplementation((url: string) => url === '/api/metrics/query' ? new Promise(resolve => { release = resolve; }) : Promise.resolve(response({items: []})));
+  authFetch.mockImplementation(() => new Promise(resolve => { release = resolve; }));
   const loading = el.load(true);
   window.dispatchEvent(new Event('slide-permissions-loaded'));
-  release(response(sample(999))); await loading;
-  expect(el.rows.get(1)).toEqual({ state: 'forbidden' });
-});
-it('requests stored latest capacity and renders its own timestamp independently of uptime', async () => {
-  const data = sample();
-  data.profile.columns = [{ key: 'database_size', metric: { id: 'postgresql.database.disk_bytes' }, label: '数据库大小' }];
-  const size = structuredClone(data.metrics[0]); size.definition = { id: 'postgresql.database.disk_bytes', unit: 'By', meaning: 'Current database physical files' };
-  size.observed_at = '2026-09-19T23:59:00Z'; size.series[0].dimensions = { database: 'orders' };
-  size.series[0].buckets[0].value.value = '8192'; size.series[0].buckets[0].unit = 'By'; size.series[0].buckets[0].freshness = 'stale';
-  data.metrics.push(size);
-  authFetch.mockImplementation(async (url: string) => response(url.endsWith('/status') ? [] : data));
-  const el = await mount(); await vi.waitFor(() => expect(el.pending).toBe(false)); await el.updateComplete;
-  el.hiddenColumns = el.hiddenColumns.filter((key: string) => key !== 'database_size'); await el.updateComplete;
-  const table = el.shadowRoot.querySelector('.desktop-resources app-data-table');
-  expect(table.columns.some((c: any) => c.key === 'database_size')).toBe(true);
-  await table.updateComplete;
-  expect(table.textContent).toContain('8.00 KiB · 已过期');
-  expect(table.querySelector('time[datetime="2026-09-19T23:59:00Z"]')).not.toBeNull();
-  await el.load(true);
-  expect(authFetch.mock.calls.filter(c => c[0].endsWith('/query')).every(c => JSON.parse(c[1].body).latest_capacity === true)).toBe(true);
+  expect(el.monitoring.get(1)).toBeNull();
+  release(response({ items: [{ id: 1, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: time, alert: 'clear' }] }));
+  await loading;
+  expect(el.monitoring.get(1)).toBeNull();
 });
 
 it('disk maximum requires complete matching dimensions and sample windows', () => {
@@ -181,18 +151,6 @@ it('numbers filtered rows continuously across pages and keeps the number column 
   expect([...el.shadowRoot.querySelectorAll('.column-choice')].some((label: any) => label.textContent.includes('序号'))).toBe(false);
 });
 
-it('keeps an actually bound linux-basic object bound when its core columns are not covered', async () => {
-  const status = collectionStatus(); status.resource.type = 'server'; status.binding.package!.id = 'linux-basic';
-  status.coverage = [{ metric: { id: 'host.filesystem.used_bytes', semantic_version: '1.0.0' }, state: 'not_covered', reason: 'PACKAGE_NOT_COVERED' }];
-  const result = sample(null, 'not_configured'); result.metrics[0].definition.id = 'host.filesystem.used_bytes';
-  authFetch.mockImplementation(async (url: string) => response(url.endsWith('/status') ? status : result));
-  const el = await mount(); el.resourceType = 'server'; await el.updateComplete;
-  await vi.waitFor(() => expect(el.pending).toBe(false)); await el.updateComplete;
-  const table = el.shadowRoot.querySelector('.desktop-resources app-data-table'); await table.updateComplete;
-  el.hiddenColumns = el.hiddenColumns.filter((key: string) => key !== 'binding'); await el.updateComplete; await table.updateComplete;
-  expect(table.textContent).toContain('已绑定'); expect(table.textContent).toContain('Slide 采集配置'); expect(table.textContent).not.toContain('未绑定');
-});
-
 it('marks capacity unsupported only when all providers reject the actual version', () => {
   const status = collectionStatus(); const metric = { id: 'mysql.tables.estimated_allocated_bytes', semantic_version: '1.0.0' };
   status.coverage = [{ metric, state: 'not_covered', reason: 'PACKAGE_NOT_COVERED' }];
@@ -204,7 +162,7 @@ it('marks capacity unsupported only when all providers reject the actual version
 });
 
 
-it('keeps the eight business columns fixed even with obsolete hidden-column choices', async () => {
+it('keeps the core business columns fixed even with obsolete hidden-column choices', async () => {
   authFetch.mockResolvedValue(response({}, 503));
   const el = await mount();
   el.columns = [{ key: 'name', label: '实例' }, { key: 'address', label: '地址' }, { key: 'version', label: '版本' }, { key: 'health', label: '观测健康' }, { key: 'actions', label: '操作' }];
@@ -212,8 +170,8 @@ it('keeps the eight business columns fixed even with obsolete hidden-column choi
   el.hiddenColumns = ['name', 'version', 'address', 'health', 'collection', 'last_collection', 'actions', ...el.defaultHiddenColumns];
   await el.updateComplete; await vi.waitFor(() => expect(el.pending).toBe(false)); await el.updateComplete;
   const table = el.shadowRoot.querySelector('app-data-table'); await table.updateComplete;
-  expect(table.columns.map((c: any) => c.label)).toEqual(['选择', '序号', '实例', '地址', '版本', '监控状态', '最近有效样本', '操作']);
-  expect(table.querySelector('tbody td:nth-child(5)').textContent).toContain('未知');
+  expect(table.columns.map((c: any) => c.label)).toEqual(['序号', '实例', '地址', '版本', '监控状态', '最近有效样本', '操作']);
+  expect(table.querySelector('tbody td:nth-child(4)').textContent).toContain('未知');
   expect(table.textContent).toContain('待检查');
   expect(el.shadowRoot.querySelector('.mobile-resources')).toBeNull();
   expect(el.shadowRoot.querySelector('.scroll').getAttribute('tabindex')).toBe('0');
@@ -235,48 +193,29 @@ it('uses an authorized HertzBeat sample time without reusing Slide collection su
   expect(table.rows[0].row_number).toBe(1);
 });
 
-it('requires observation evidence for server health and renders the unified 4-state badges', async () => {
-  const freshAt = new Date().toISOString();
-  const staleAt = new Date(Date.now() - 600_000).toISOString();
-  const items = [
-    { resource: { type: 'server', id: 1 }, status: 'online', observedAt: staleAt, freshness: 'stale', quality: 'good', gaps: [], unresolvedAlerts: 0 },
-    { resource: { type: 'server', id: 2 }, status: 'offline', observedAt: freshAt, freshness: 'fresh', quality: 'good', gaps: [], unresolvedAlerts: 0 },
-    { resource: { type: 'server', id: 3 }, status: 'warning', observedAt: freshAt, freshness: 'fresh', quality: 'good', gaps: [], unresolvedAlerts: 1, alertSeverity: 'warning' },
-    { resource: { type: 'server', id: 4 }, status: 'critical', observedAt: staleAt, freshness: 'stale', quality: 'good', gaps: [], unresolvedAlerts: 2, alertSeverity: 'critical' },
-  ];
-  authFetch.mockImplementation(async (url: string) => url.endsWith('/overview') ? response({ items })
-    : url.endsWith('/monitoring-summary') ? response({ items: items.map(item => ({ id: item.resource.id, source: 'slide' })) }) : response({}, 503));
+it('renders HertzBeat monitoring badges and clears them when permissions change', async () => {
+  const time = Date.now() - 1000;
+  authFetch.mockImplementation(async (url: string) => url.endsWith('/monitoring-summary')
+    ? response({ items: [
+      { id: 1, source: 'hertzbeat', task: 'up', sample: 'stale', sampleAt: time - 600_000, alert: 'clear' },
+      { id: 2, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: time, alert: 'clear' },
+      { id: 3, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: time, alert: 'firing' },
+      { id: 4, source: 'none' },
+    ] }) : response({}, 503));
   const el = await mount(4); el.resourceType = 'server'; el.columns = [{ key: 'health', label: '观测健康' }];
-  await el.updateComplete; await vi.waitFor(() => { expect(el.observations.size).toBe(4); expect(el.monitoring.size).toBe(4); }); await el.updateComplete;
+  await el.updateComplete; await vi.waitFor(() => expect(el.monitoring.size).toBe(4)); await el.updateComplete;
   const table = el.shadowRoot.querySelector('app-data-table'); await table.updateComplete;
   const badges = [...table.querySelectorAll('app-badge')];
-  const badgeText = (el: Element) => [...el.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent ?? '').join('').trim();
+  const badgeText = (node: Element) => [...node.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent ?? '').join('').trim();
   expect(badges.map((b: Element) => [b.getAttribute('variant'), badgeText(b)])).toEqual([
-    ['warn', '样本已过期'],
-    ['ok', '正常'],
-    ['warn', '警告 (1)'],
-    ['danger', '严重告警 (2)'],
+    ['muted', '待检查'],
+    ['ok', '采集正常'],
+    ['warn', '有告警'],
+    ['muted', '未监控'],
   ]);
   window.dispatchEvent(new Event('slide-permissions-loaded')); await el.updateComplete; await table.updateComplete;
-  expect(el.observations.size).toBe(0);
+  expect([...el.monitoring.values()].every(v => v === null)).toBe(true);
   expect(table.querySelector('.cell-value').getAttribute('aria-label')).toContain('待检查');
-});
-
-it('expands tools for selections across pages and resource types, then collapses after clearing', async () => {
-  authFetch.mockResolvedValue(response({}, 503));
-  const el = await mount(25); await vi.waitFor(() => expect(el.pending).toBe(false)); await el.updateComplete;
-  const tools = () => el.shadowRoot.querySelector('.bulk-tools');
-  expect(tools().textContent).not.toContain('清空选择');
-  (tools().querySelector('button') as HTMLButtonElement).click(); await el.updateComplete;
-  expect(bulkSelection.values()).toHaveLength(20);
-  el.page = 2; await el.load(); await el.updateComplete;
-  bulkSelection.toggle({ type: 'server', id: 1, label: '另一类型' }); await el.updateComplete;
-  expect(tools().textContent).toContain('已选 21 个对象');
-  expect(tools().textContent).toContain('批量绑定采集模板');
-  const clear = [...tools().querySelectorAll('button')].find((b: any) => b.textContent.includes('清空选择')) as HTMLButtonElement;
-  clear.click(); await el.updateComplete;
-  expect(bulkSelection.values()).toHaveLength(0);
-  expect(tools().textContent).not.toContain('批量绑定采集模板');
 });
 
 

@@ -56,57 +56,36 @@ afterEach(() => {
   audit.mockReset();
 });
 
-it('R11 finishes nonempty and empty query analytics JSON through asynchronous onSend', async () => {
+it('R11 returns SOURCE_NOT_COLLECTED through asynchronous onSend and enforces instance scope', async () => {
   const { app, sent } = setup();
-  const rows = [{ fingerprint: 'SELECT ?', sql_text: null, calls: 2, avg_time_ms: 1, max_time_ms: 1, total_time_ms: 2, rows_examined: 0 }];
-  const analytics = vi.spyOn(databaseService, 'getQueryAnalytics').mockResolvedValueOnce(rows).mockResolvedValueOnce([]);
+  const analytics = vi.spyOn(databaseService, 'getQueryAnalytics');
   await registerQueryAnalysisRoutes(app, verifyToken);
   const url = resource + '/qan?limit=5';
   try {
-    for (const expected of [rows, []]) {
-      const response = await app.inject({ url, headers: authorized });
-      expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual(expected);
-      expect(sent).toHaveBeenLastCalledWith(JSON.stringify(expected));
-    }
+    const response = await app.inject({ url, headers: authorized });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ error: 'SOURCE_NOT_COLLECTED' });
+    expect(sent).toHaveBeenLastCalledWith(JSON.stringify({ error: 'SOURCE_NOT_COLLECTED' }));
     expect((await app.inject({ url })).statusCode).toBe(403);
-    expect(analytics.mock.calls).toEqual([[25, 5, expect.any(Function)], [25, 5, expect.any(Function)]]);
+    expect(analytics).not.toHaveBeenCalled();
   } finally { await app.close(); }
 });
 
-it('Q04 sends the plan and failures through an asynchronous onSend hook', async () => {
+it('Q04 returns DATABASE_INVESTIGATION_ONLY through asynchronous onSend and enforces instance scope', async () => {
   const { app, sent } = setup();
-  const plan = { db_type: 'mysql', plan: { query_block: { select_id: 1 } } };
-  const error = { db_type: 'oracle', plan: { error: 'EXPLAIN JSON 不支持此数据库类型: oracle' } };
-  const explain = vi.spyOn(databaseService, 'getExplainPlanJson')
-    .mockResolvedValueOnce(plan)
-    .mockResolvedValueOnce(error)
-    .mockResolvedValueOnce(null)
-    .mockRejectedValueOnce(new Error('fixture timeout'));
+  const explain = vi.spyOn(databaseService, 'getExplainPlanJson');
   await registerQueryAnalysisRoutes(app, verifyToken);
   const sql = 'SELECT 1';
   const url = resource + '/explain?' + new URLSearchParams({ sql });
   try {
-    const loaded = await app.inject({ url, headers: authorized });
-    expect(loaded.statusCode).toBe(200);
-    expect(loaded.headers['content-type']).toMatch(/^application\/json/);
-    expect(loaded.json()).toEqual(plan);
-    expect(sent).toHaveBeenCalledExactlyOnceWith(JSON.stringify(plan));
-
-    const unsupported = await app.inject({ url, headers: authorized });
-    expect(unsupported.statusCode).toBe(200);
-    expect(unsupported.json()).toEqual(error);
-    const unavailable = await app.inject({ url, headers: authorized });
-    expect(unavailable.statusCode).toBe(404);
-    expect(unavailable.json()).toEqual({ error: '无法获取执行计划，实例可能未连接' });
-    const failed = await app.inject({ url, headers: authorized });
-    expect(failed.statusCode).toBe(500);
-    expect(failed.json()).toEqual({ error: '获取执行计划失败：fixture timeout' });
-    const missing = await app.inject({ url: resource + '/explain', headers: authorized });
-    expect(missing.statusCode).toBe(400);
+    const response = await app.inject({ url, headers: authorized });
+    expect(response.statusCode).toBe(409);
+    expect(response.headers['content-type']).toMatch(/^application\/json/);
+    expect(response.json()).toEqual({ error: 'DATABASE_INVESTIGATION_ONLY' });
+    expect(sent).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ error: 'DATABASE_INVESTIGATION_ONLY' }));
     const denied = await app.inject({ url });
     expect(denied.statusCode).toBe(403);
-    expect(explain.mock.calls).toEqual(Array.from({ length: 4 }, () => [25, sql]));
+    expect(explain).not.toHaveBeenCalled();
   } finally { await app.close(); }
 });
 

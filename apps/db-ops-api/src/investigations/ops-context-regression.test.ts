@@ -1,8 +1,14 @@
 import {reviewedSqlCatalog} from '../metrics/database/reviewed-sql-catalog.js';
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { OpenAIProvider, ToolRegistry, type Message } from '@slide/agent-core';
 import { NoopHook } from '@slide/agent-core';
+const monitoring = vi.hoisted(() => ({
+  discoverInvestigationMetrics: vi.fn(),
+  readInvestigationMetrics: vi.fn(),
+  monitoringToolFailure: vi.fn((error: any) => ({ success: false, status: 'error', errorCode: error?.message ?? 'HERTZBEAT_MONITORING_UNAVAILABLE', error: '监控证据暂不可用' })),
+}));
+vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => monitoring);
 import { investigationContextMessages } from './executor.js';
 import { investigationPrompt, INVESTIGATION_PROFILES } from './profiles.js';
 import { investigationToolContract, investigationToolPolicy } from './tool-contract.js';
@@ -246,8 +252,10 @@ async function sdkReadableMetrics(states:string[], taskWindow?:number, taskOutpu
         metric.state=state;bucket.value=null;bucket.quality={status:'unknown',reason:'source_error'};bucket.accuracy='unknown';bucket.coverage=0;bucket.freshness='unknown';
         if(state==='temporary_failure')metric.attempt={...metric.attempt,status:'failed',error:'timeout'};
       }
-      const data={...structuredClone(metricData),metrics:[metric]},tool=createQueryMetricsTool({query:async()=>data} as any);
-      const args={resourceType:'instance',resourceId:1,metric_ids:[metric.definition.id],from:data.window.from,to:data.window.to,series_index:0};
+      const data={...structuredClone(metricData),metrics:[metric]};
+      monitoring.readInvestigationMetrics.mockResolvedValueOnce(data);
+      const tool=createQueryMetricsTool();
+      const args={resourceType:'instance',resourceId:1,mode:'history',metric_ids:[metric.definition.id],from:data.window.from,to:data.window.to,series_index:0};
       const receipt=await tool.handler(args,{actor:admin});expect(receipt.success).toBe(true);
       const id=`narrow_${state}`;
       const assistant:Message & {_extra:{reasoning_content:string}}={role:'assistant',content:'read the bounded metric',tool_calls:[{id,type:'function',function:{name:'query_metrics',arguments:JSON.stringify(args)}}],_extra:{reasoning_content:'Retain quality and sources before drawing any conclusion.'}};

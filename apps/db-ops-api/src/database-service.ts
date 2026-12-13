@@ -1,4 +1,3 @@
-import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
 import { managedPostgresEnabled, isManagedMysqlEndpoint } from './monitoring/hertzbeat/managed-bindings.js';
 import { internalMetricConsumerService } from './metrics/consumers/runtime.js';
 import { instanceAccessLifecycle, cleanupDeadline } from './resources/instance-access-lifecycle.js';
@@ -188,6 +187,16 @@ class DatabaseService {
   private readonly explainQueues = new Map<number, Promise<void>>();
   private instanceConfigLoader: ((id: number) => Promise<{ name: string; config: DatabaseConfig } | null>) | null = null;
   private pendingRegisteredConnections = new Map<number, Promise<boolean>>();
+  private persistentConnectionsDisabled = false;
+
+  disablePersistentConnections(): void {
+    this.persistentConnectionsDisabled = true;
+    this.instanceConfigLoader = null;
+  }
+
+  isPersistentConnectionsDisabled(): boolean {
+    return this.persistentConnectionsDisabled;
+  }
 
   setInstanceConfigLoader(
     loader: ((id: number) => Promise<{ name: string; config: DatabaseConfig } | null>) | null,
@@ -263,7 +272,7 @@ class DatabaseService {
     name: string,
     config: DatabaseConfig
   ): Promise<boolean> {
-    if (hertzBeatMonitoringCutoverEnabled()) return false;
+    if (this.persistentConnectionsDisabled) return false;
     const dbType = config.db_type || 'mysql';
     if (dbType === 'postgresql' && managedPostgresEnabled()) return false;
     let candidate: Partial<DatabaseConnection> | undefined;
@@ -457,7 +466,7 @@ class DatabaseService {
    * 获取连接
    */
   getConnection(id: number): DatabaseConnection | null {
-    return hertzBeatMonitoringCutoverEnabled() || instanceAccessLifecycle.isRevoked(id) ? null : this.connections.get(id) || null;
+    return this.persistentConnectionsDisabled || instanceAccessLifecycle.isRevoked(id) ? null : this.connections.get(id) || null;
   }
 
   /**
@@ -2456,7 +2465,7 @@ class DatabaseService {
    * 获取所有连接
    */
   getAllConnections(): DatabaseConnection[] {
-    if (hertzBeatMonitoringCutoverEnabled()) return [];
+    if (this.persistentConnectionsDisabled) return [];
     return Array.from(this.connections.values()).filter(conn => !instanceAccessLifecycle.isRevoked(conn.id));
   }
 
@@ -2465,7 +2474,7 @@ class DatabaseService {
    * 对 connected=true 的连接执行一次存活探测，不可达时触发重连
    */
   async ensureConnectionAlive(id: number): Promise<boolean> {
-    if (hertzBeatMonitoringCutoverEnabled()) return false;
+    if (this.persistentConnectionsDisabled) return false;
     try { await instanceAccessLifecycle.assertAvailable(id); } catch { return false; }
     let conn = this.connections.get(id);
     if (!conn) {
@@ -2554,7 +2563,7 @@ class DatabaseService {
    * 当不存在旧连接 entry 时，可通过 fallbackName + fallbackConfig 从头建连
    */
   async reconnect(id: number, fallbackName?: string, fallbackConfig?: DatabaseConfig): Promise<boolean> {
-    if (hertzBeatMonitoringCutoverEnabled()) return false;
+    if (this.persistentConnectionsDisabled) return false;
     try { await instanceAccessLifecycle.assertAvailable(id); } catch { return false; }
     // removeConnection drops the entry before addConnection installs the new session.
     // Monitor tryReconnect then calls back with fallbackConfig while that entry is gone.

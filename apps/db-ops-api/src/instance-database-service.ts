@@ -1,4 +1,3 @@
-import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
 import { managedPostgresEnabled, managedMysql84Enabled, isManagedMysqlEndpoint } from './monitoring/hertzbeat/managed-bindings.js';
 import { instanceRemovalService } from './resources/instance-removal-service.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
@@ -838,8 +837,14 @@ class InstanceDatabaseService {
     });
   }
 
+  private directConnectionTestsDisabled = false;
+
+  disableDirectConnectionTests(): void {
+    this.directConnectionTestsDisabled = true;
+  }
+
   private async performConnectionTest(config: DatabaseConnectionTestConfig, instanceId?: number, allowManagedLoopback = false): Promise<{ success: boolean; message: string }> {
-    if (hertzBeatMonitoringCutoverEnabled()) return { success: false, message: '连接验证由监控任务执行，请使用监控试采。' };
+    if (this.directConnectionTestsDisabled) return { success: false, message: '连接验证由监控任务执行，请使用监控试采。' };
     assertCreatableDatabaseType(config.db_type);
     if (config.db_type === 'postgresql' && managedPostgresEnabled()) {
       return { success: false, message: 'PostgreSQL 请从资源表单试采。' };

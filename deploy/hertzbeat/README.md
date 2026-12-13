@@ -47,7 +47,7 @@ equals(__app__,"postgresql") && equals(__metrics__,"connection") && equals(__ins
 同步保存页进度和发生周期，源端首页、数量或重叠页发生变化后重扫。源端缺项或读失败按未知或待核对呈现，恢复以明确的源端时间为依据。HertzBeat 重触发后可能覆写同一指纹的旧记录，轮询未见到的转换只能保留未知。调查通过现有工作台、权限、审批和复测，保存冻结的源告警事实和指标时间窗。原始指标样本保留七天，随后继续保留窗口、覆盖状态和调查引用。
 
 
-## 平台探活与监控切换
+## 平台探活与监控边界
 
 在 HertzBeat 1.9.1 用内置「网站监测」模板为 Slide 创建两个独立任务，分别探测 `/api/health` 和 `/api/health/ready`。选用可达的可信入口和固定地址，保持默认成功状态码，使用直接响应，不经登录或重定向。保持任务标签为空。分别创建实时指标阈值规则，模板示例如下，将 `MONITOR_ID` 换成对应任务 ID。
 
@@ -57,7 +57,15 @@ equals(__app__,"website") && equals(__metrics__,"summary") && equals(__instance_
 
 `SLIDE_HERTZBEAT_PLATFORM_ALERTS` 同时注入 Slide API 和读取服务。每项 JSON 填 `probe`（`liveness` 或 `readiness`）、`monitorId`、`ruleId`、`verifiedFromMs`（毫秒）、`monitorHost`、`monitorPort`、`monitorInstance`、`monitorRevision`（原始 `gmtUpdate`）和布尔值 `https`。按相应任务真实协议填写。任务或内置模板的采集定义变更后重新验收。平台告警及含平台告警的成员详情需有事件与系统配置查看权限。
 
-`SLIDE_HERTZBEAT_MONITORING_CUTOVER=true` 设在启用 HertzBeat 的 Slide API，重启后停止 Slide 常态指标采集、旧规则评估、告警升级和依赖旧指标快照的周期作业。兼容部署默认 `false`。监控任务、指标、阈值、分组和监控通知在 HertzBeat 按当前需要配置。切换后由 HertzBeat 聚合并投递监控告警。Slide 停止旧告警派发、队列领取及重放，手动聚合接口退出服务。保留历史投递状态、原告警和渠道引用，以便按现有权限查阅回执。共享通知工作器继续处理报表等业务通知。HertzBeat 事件和调查证据继续可读。HertzBeat v1.9.1 的标准接口提供告警与分组状态，逐次投递结果需在实际通知渠道核对。数据库详情和新报表读取已批准的监控采样，模板缺项会明确显示。库端直连取证仅由获授权的正式 AI 调查工具执行。已保存的报表、SQL 审核与历史容量快照按权限查阅。发布验收检查 HertzBeat 当前规则的触发、恢复和所需渠道的实际投递。回退至旧方案时恢复 `false` 并核实当时生效的投递来源，避免双发。
+Slide 常态监控采集、规则评估、告警聚合与监控通知统一由配套 HertzBeat 承担；Slide 不再内置常态采集调度、旧规则评估、告警升级或手动聚合接口。保留历史投递状态、原告警和渠道引用，以便按现有权限在事件中心「历史告警 / 聚合事件 → 历史归档」查阅只读归档记录。共享通知工作器继续处理报表等业务通知。HertzBeat 事件和调查证据继续可读。数据库详情和新报表读取已批准的监控采样，模板缺项或监控未就绪会明确显示。库端直连取证仅由获授权的正式 AI 调查工具执行。已保存的报表、SQL 审核与历史容量快照按权限查阅。
+
+### 旧部署升级与接管检查
+
+从包含旧版 Slide 监控采集的环境升级到本版本时，生产模式（`NODE_ENV=production`）会在打开监听端口前强制执行以下接管检查：
+
+1. **未接入 HertzBeat 的旧基础 Compose 部署**：仅运行 `compose.production.yaml` 而不合并 `deploy/hertzbeat/compose.overlay.yaml`（缺少 `SLIDE_HERTZBEAT_SOURCE_ID`、`SLIDE_HERTZBEAT_READ_ORIGIN` 或读取令牌）时，Slide API 会直接拒绝启动（`HERTZBEAT_MONITORING_SOURCE_REQUIRED`），避免在旧采集与告警停用后静默丢失监控。
+2. **显式注入旧开关的部署**：升级前环境若显式设置了 `SLIDE_HERTZBEAT_MONITORING_CUTOVER=false` 或 `METRICS_COLLECTION_ENABLED=true`，Slide API 会在启动阶段直接退出（`LEGACY_SLIDE_MONITORING_REMOVED`）。升级前须先移除这两项已退役开关（或确认不再依赖旧开关），并完成 HertzBeat 监控任务与规则迁移。
+3. **升级后告警接管核对**：合并部署启动后，检查 `GET /api/platform/status` 中 `sync.state` 为 `fresh` 且 `liveness` / `readiness` 正常，确认事件中心能正常同步 HertzBeat 告警与聚合事件，同时可在「历史告警 / 聚合事件 → 历史归档」中只读查阅升级前的历史 Slide 告警记录。
 
 ## 本机 Webhook 回执试点
 
@@ -78,7 +86,7 @@ HertzBeat 使用原生 Webhook 接收人与通知策略发起投递。独立飞�
    ```
 
    `HERTZBEAT_FEISHU_CHANNEL_ID` 与上述 ID 相同。将记录中的 token 文件与 `HERTZBEAT_FEISHU_RECEIPT_TOKEN_FILE` 指向同一份凭据。用 `HERTZBEAT_RECEIPT_CATALOG_DIR` 挂载渠道目录。分别用 `HERTZBEAT_RECEIVER_TOKEN_FILE`、`HERTZBEAT_FEISHU_WEBHOOK_URL_FILE`、`HERTZBEAT_FEISHU_SIGNING_SECRET_FILE` 提供其他文件。凭据需供容器 UID 10001 读取，单独建立可写的 `HERTZBEAT_FEISHU_SPOOL_DIR`，一个接收端实例独占一个目录。
-2. 用 `HERTZBEAT_NOTIFICATION_NETWORK` 指定 HertzBeat 和接收端共用、能访问飞书 HTTPS 的受控容器网络。确认 `SLIDE_HERTZBEAT_MONITORING_CUTOVER=true`。部署时将 [回执 Compose 文件](receipts.overlay.yaml) 加到现有生产和 HertzBeat Compose 文件之后。它新增一个接收端和专用上报网络。跨主机时为 HertzBeat 到接收端、接收端到 Slide API 配置受信的 HTTPS。
+2. 用 `HERTZBEAT_NOTIFICATION_NETWORK` 指定 HertzBeat 和接收端共用、能访问飞书 HTTPS 的受控容器网络。部署时将 [回执 Compose 文件](receipts.overlay.yaml) 加到现有生产和 HertzBeat Compose 文件之后。它新增一个接收端和专用上报网络。跨主机时为 HertzBeat 到接收端、接收端到 Slide API 配置受信的 HTTPS。
 3. 在 HertzBeat 创建 Webhook 模板，使用 [飞书模板](receipt-feishu-template.ftl)。新建 Webhook 接收人，设置受控网络上的 `http://hertzbeat-feishu-receipt:8080/webhook` 和第一枚 Bearer 令牌。通知策略按核准规则标签限定范围。同一告警只保留一条通往该机器人的投递路径。告警规则关联须按前述配置核对。
 4. 在 Slide「事件中心 → 通知投递」核对渠道、结果、发生时间及告警入口。HTTP 2xx 且飞书 `code=0` 表示机器人接收成功。HTTP 出错或飞书返回非零业务码表示失败。无可判定响应显示结果未知。正在投递时进程中断，启动后上报已保存的结果或未知。只有上报 Slide 的回执可以重试。待上报目录达到容量时，接收端会拒绝新的请求。Slide 拒收的记录保存在独占目录内供运维核对。
 5. 凭据轮换后重建相关接收端和 API。渠道指向另一机器人时分配新渠道 ID。更换 HertzBeat 来源时使用新上报凭据和独立的待上报目录。停用写入后，保留 `SLIDE_HERTZBEAT_RECEIPTS_READ=true` 可继续查看已入库回执。
@@ -101,7 +109,7 @@ HertzBeat 使用原生 Webhook 接收人与通知策略发起投递。独立飞�
 
 ### PostgreSQL 纳管试点
 
-在 Slide 常态监控切换模式启用 `SLIDE_HERTZBEAT_MANAGED_POSTGRES=true`。Slide API 和受限入口分别读取同一个 `SLIDE_HERTZBEAT_WRITE_TOKEN_FILE`，写令牌独立于既有读令牌。受限入口只对写令牌开放 `POST /v1/manage-postgres`，并使用 `HERTZBEAT_BINDINGS_DB_HOST`、`HERTZBEAT_BINDINGS_DB_PORT`、`HERTZBEAT_BINDINGS_DB_NAME`、`HERTZBEAT_BINDINGS_DB_USER` 和 `HERTZBEAT_BINDINGS_DB_PASSWORD_FILE` 读取 Slide 平台库。该 MySQL 账号仅需 `hertzbeat_managed_monitors` 表的 SELECT 权限。先运行 Slide 的正常迁移，再启用受限入口。
+启用 `SLIDE_HERTZBEAT_MANAGED_POSTGRES=true`。Slide API 和受限入口分别读取同一个 `SLIDE_HERTZBEAT_WRITE_TOKEN_FILE`，写令牌独立于既有读令牌。受限入口只对写令牌开放 `POST /v1/manage-postgres`，并使用 `HERTZBEAT_BINDINGS_DB_HOST`、`HERTZBEAT_BINDINGS_DB_PORT`、`HERTZBEAT_BINDINGS_DB_NAME`、`HERTZBEAT_BINDINGS_DB_USER` 和 `HERTZBEAT_BINDINGS_DB_PASSWORD_FILE` 读取 Slide 平台库。该 MySQL 账号仅需 `hertzbeat_managed_monitors` 表的 SELECT 权限。先运行 Slide 的正常迁移，再启用受限入口。
 
 将 [PostgreSQL 快照定义](postgresql/operational-snapshots.json) 合并到原版 PostgreSQL 模板的 `metrics`，两组 JDBC 密码字段沿用原版 `basic` 组的参数占位符。监控账号需能查看目标库的会话统计和 `public.pg_stat_statements`。新增试点使用可从采集器访问的固定 IPv4 地址。Slide 保存独立的可选调查凭据，监控凭据由 HertzBeat 保存。创建回执未知时，资源列表提供「核对监控」，按稳定任务身份回读。退役会暂停采集并留存任务绑定。监控规则仍从原生管理端维护，资源事件沿用既有规则和任务的受审核绑定。
 

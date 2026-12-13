@@ -84,8 +84,8 @@ try {
   const env = { ...process.env, DB_HOST: config.host, DB_PORT: String(config.port), DB_USER: config.user,
     DB_PASSWORD: config.password, DB_NAME: owned.database, JWT_SECRET_KEY: randomBytes(32).toString('hex'),
     ENCRYPTION_KEY: randomBytes(32).toString('hex'), INITIAL_ADMIN_USERNAME: 'max675admin', INITIAL_ADMIN_PASSWORD: password,
-    NODE_ENV: 'production', CORS_ORIGINS: 'http://127.0.0.1', PORT: String(port), AGENT_WS_PORT: String(wsPort), PROMPT_HOT_RELOAD: 'false',
-    METRICS_COLLECTION_ENABLED: 'false', INVESTIGATION_SYSTEM_EVENTS_ENABLED: 'false', INVESTIGATION_SYSTEM_AUTO_ENABLED: 'false',
+    NODE_ENV: 'production', SLIDE_ALLOW_MONITORING_UNCONFIGURED: 'true', CORS_ORIGINS: 'http://127.0.0.1', PORT: String(port), AGENT_WS_PORT: String(wsPort), PROMPT_HOT_RELOAD: 'false',
+    INVESTIGATION_SYSTEM_EVENTS_ENABLED: 'false', INVESTIGATION_SYSTEM_AUTO_ENABLED: 'false',
     ANALYSIS_DISPATCH_ENABLED: 'false', SLIDE_MEMORY_PIPELINE_ENABLED: 'false', AGENT_WORKSPACE: join(output, 'agent-workspace') };
   const initializer = start('http-init', ['--import', 'tsx', 'init-db.ts'], env);
   try { assert.equal(await completed(initializer, 60000), 0, 'Migration initialization'); }

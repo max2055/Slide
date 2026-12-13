@@ -41,14 +41,39 @@ export const discoverySchemas = { DiscoveryPreviewRequest: DiscoveryPreviewReque
 const response = (name: string) => ({ description: 'Live authorized discovery facts', content: { 'application/json': { schema: { $ref: `#/components/schemas/${name}` } } } });
 const errors = { '400': { description:'Invalid input' }, '401': { description:'Revoked session' }, '403': { description:'Resource authority denied' },
   '409': { description:'Revision conflict or unknown prior enumeration; never replay' }, '422': { description:'Prototype unavailable' }, '503': { description:'Result unknown' } };
+const retiredCutoverResponses = {
+  '401': { description: 'Authentication required or session revoked' },
+  '403': { description: 'Live metric:manage permission denied' },
+  '409': {
+    description: 'Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no direct discovery probe or state mutation is performed.',
+    content: {
+      'application/json': {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { error: { type: 'string', const: 'SLIDE_MONITORING_CUTOVER' } },
+          required: ['error'],
+        },
+      },
+    },
+  },
+  '503': { description: 'Authorization store unavailable' },
+};
 export const discoveryPaths = {
-  '/api/metrics/templates/{templateId}/discovery-preview': { post: { operationId:'previewTemplateDiscovery', security:[{bearerAuth:[]}],
+  '/api/metrics/templates/{templateId}/discovery-preview': { post: { operationId:'previewTemplateDiscovery', deprecated: true, security:[{bearerAuth:[]}],
+    description: 'Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without contacting managed targets.',
     parameters:[{name:'templateId',in:'path',required:true,schema:{type:'string'}}],
-    requestBody:{required:true,content:{'application/json':{schema:{$ref:'#/components/schemas/DiscoveryPreviewRequest'}}}},responses:{'200':response('DiscoveryPreview'),...errors} } },
-  ...Object.fromEntries(['get','post'].map(method => ['/api/metrics/discovery/{type}/{id}'+(method==='post'?'/stop':''),{[method]: {
-    operationId:method==='get'?'getDiscoveryState':'stopDiscoveryInstance',security:[{bearerAuth:[]}],
+    requestBody:{required:false,content:{'application/json':{schema:{$ref:'#/components/schemas/DiscoveryPreviewRequest'}}}},responses:retiredCutoverResponses } },
+  '/api/metrics/discovery/{type}/{id}': { get: {
+    operationId:'getDiscoveryState',security:[{bearerAuth:[]}],
     parameters:[{name:'type',in:'path',required:true,schema:{type:'string',enum:['instance','server','network_device']}},{name:'id',in:'path',required:true,schema:{type:'integer'}}],
-    ...(method==='post'?{requestBody:{required:true,content:{'application/json':{schema:{$ref:'#/components/schemas/DiscoveryStop'}}}}}:{}),
     responses:{'200':response('DiscoveryState'),...errors},
-  }}])),
+  } },
+  '/api/metrics/discovery/{type}/{id}/stop': { post: {
+    operationId:'stopDiscoveryInstance', deprecated: true, security:[{bearerAuth:[]}],
+    description: 'Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without mutating discovery state.',
+    parameters:[{name:'type',in:'path',required:true,schema:{type:'string',enum:['instance','server','network_device']}},{name:'id',in:'path',required:true,schema:{type:'integer'}}],
+    requestBody:{required:false,content:{'application/json':{schema:{$ref:'#/components/schemas/DiscoveryStop'}}}},
+    responses:retiredCutoverResponses,
+  } },
 };

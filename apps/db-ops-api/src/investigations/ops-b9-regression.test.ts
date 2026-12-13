@@ -1,7 +1,13 @@
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { responseHash } from '@slide/agent-core';
+const monitoring = vi.hoisted(() => ({
+  discoverInvestigationMetrics: vi.fn(),
+  readInvestigationMetrics: vi.fn(),
+  monitoringToolFailure: vi.fn((error: any) => ({ success: false, status: 'error', errorCode: error?.message ?? 'HERTZBEAT_MONITORING_UNAVAILABLE', error: '监控证据暂不可用' })),
+}));
+vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => monitoring);
 import { investigationToolContextResult, investigationContextMessages } from './executor.js';
 import { createQueryMetricsTool } from '../tools/ops/query_metrics.js';
 import { investigationToolContract } from './tool-contract.js';
@@ -37,7 +43,8 @@ describe('B9 real six-minute receipts remain numeric in ordinary model projectio
     expect(visible.some((b: any) => b.value === null && b.quality.status === 'unknown')).toBe(true);
   });
   it('prevents the actual rejected multi-metric+series shape in Provider schema while the public tool retains multi-metric reads', async () => {
-    const tool = createQueryMetricsTool({ query: async () => histories[0].receipt.data } as any);
+    monitoring.readInvestigationMetrics.mockResolvedValue({ ...histories[0].receipt.data, status: 'available' });
+    const tool = createQueryMetricsTool();
     const contract = investigationToolContract(tool as any, [{ type: 'instance', id: 1 }, { type: 'server', id: 3 }], { maxRows: 100, maxWindowMs: 3600000 })!;
     const validate = new Ajv2020({ strict: false }).compile(contract.parameters);
     const args = { resourceType: 'instance', resourceId: 1, mode: 'history', metric_ids: ['mysql.processlist.count', 'mysql.connections.limit'], series_index: 0 };

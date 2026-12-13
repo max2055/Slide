@@ -1,8 +1,14 @@
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AgentRunner, NoopHook, OpenAIProvider, ToolRegistry, responseHash, type Message } from '@slide/agent-core';
+const monitoring = vi.hoisted(() => ({
+  discoverInvestigationMetrics: vi.fn(),
+  readInvestigationMetrics: vi.fn(),
+  monitoringToolFailure: vi.fn((error: any) => ({ success: false, status: 'error', errorCode: error?.message ?? 'HERTZBEAT_MONITORING_UNAVAILABLE', error: '监控证据暂不可用' })),
+}));
+vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => monitoring);
 import { investigationContextMessages, investigationExecutionEvidence, investigationToolContextResult, boundedInvestigationArguments } from './executor.js';
 import { createQueryMetricsTool } from '../tools/ops/query_metrics.js';
 import { MetricConsumerService } from '../metrics/consumers/service.js';
@@ -64,6 +70,17 @@ async function reader(missingMetric?: string, actualSelected = false) {
     queryWindow: async s => points.filter((p: any) => p.metric.id === s.metric.id && key(p.dimensions) === key(s.dimensions)),
     inventory: async () => null, attempts: async () => [],
   }, () => now);
+  monitoring.readInvestigationMetrics.mockImplementation(async (actor: any, resource: any, sel: any) => {
+    const data = await service.query(actor, {
+      resource, metric_ids: sel.ids,
+      ...(sel.window ? { from: new Date(sel.window.from).toISOString(), to: new Date(sel.window.to).toISOString() } : { from: new Date(Date.parse(now) - 60000).toISOString(), to: now }),
+    });
+    if (sel.seriesIndex === undefined) return data;
+    const metric = data.metrics[0];
+    const total = metric?.series?.length ?? 0;
+    return { ...data, selection: { series_index: sel.seriesIndex, total_series: total },
+      metrics: metric ? [{ ...metric, series: metric.series.slice(sel.seriesIndex, sel.seriesIndex + 1) }] : [] };
+  });
   return createQueryMetricsTool(service, () => now);
 }
 

@@ -24,7 +24,7 @@ const container = `slide-max209-shutdown-${process.pid}`, password = randomBytes
 const env = { ...process.env, DB_HOST: '127.0.0.1', DB_PORT: String(ports.db), DB_USER: 'root', DB_PASSWORD: password,
   DB_NAME: 'max209_shutdown', JWT_SECRET_KEY: randomBytes(32).toString('hex'), ENCRYPTION_KEY: randomBytes(32).toString('hex'),
   PORT: String(ports.api), AGENT_WS_PORT: String(ports.ws), NODE_ENV: 'development', PROMPT_HOT_RELOAD: 'false',
-  METRICS_COLLECTION_ENABLED: 'false', INVESTIGATION_SYSTEM_EVENTS_ENABLED: 'false', INVESTIGATION_SYSTEM_AUTO_ENABLED: 'false',
+  INVESTIGATION_SYSTEM_EVENTS_ENABLED: 'false', INVESTIGATION_SYSTEM_AUTO_ENABLED: 'false',
   ANALYSIS_DISPATCH_ENABLED: 'false', SLIDE_MEMORY_PIPELINE_ENABLED: 'false', AGENT_WORKSPACE: `${out}/private-agent-workspace`,
   SHUTDOWN_TEST_ROOT: root, SHUTDOWN_SSH_HOST: host, SHUTDOWN_SSH_PORT: String(ports.ssh), SHUTDOWN_SSH_PASSWORD: password };
 const receipt = { root, commit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(), ports,

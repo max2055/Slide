@@ -65,34 +65,31 @@ async function settle(element: HTMLElement & { updateComplete: Promise<unknown> 
   await element.updateComplete;
 }
 
-async function renderHealthyTab() {
+async function renderHistoryTab() {
   mockResponses(successfulLoadResponses());
   const element = document.createElement('health-score-tab') as HTMLElement & {
     instanceId: number;
-    slideMonitoring: boolean;
     updateComplete: Promise<unknown>;
   };
   element.instanceId = 7;
   document.body.append(element);
   await settle(element);
-  expect(element.shadowRoot?.querySelector('.score-number')?.textContent).toBe('100');
+  expect(element.shadowRoot?.querySelector('.score-status')?.textContent).toBe('未知');
   return element;
 }
 
-describe('health-score-tab stale score handling', () => {
+describe('health-score-tab read-only history handling', () => {
   beforeEach(() => authFetch.mockReset());
 
   afterEach(() => {
     document.body.replaceChildren();
   });
 
-  it('shows fresh incomplete checks without presenting them as zero or healthy', async () => {
+  it('shows historical checks without presenting unknown checks as zero or healthy', async () => {
     const at = new Date().toISOString();
     mockResponses({
       '/health-history?days=7': response([]),
       '/health-checks': response({ status: 'unknown', created_at: at, checks: [{ name: '表空间使用率', status: 'unknown', score: 0, message: '权限不足' }] }),
-      '/collection-capabilities': response([]),
-      '/api/database/instances/7': response({ ...healthyInstance, health_status: 'unknown', last_health_check_at: at }),
     });
     const element = document.createElement('health-score-tab') as any;
     element.instanceId = 7;
@@ -100,33 +97,13 @@ describe('health-score-tab stale score handling', () => {
     await settle(element);
     element.expandedChecks = true;
     await settle(element);
-    expect(element.shadowRoot?.textContent).toContain('权限不足');
-    expect(element.shadowRoot?.querySelector('.check-score')?.textContent).toBe('未知');
-    expect(element.shadowRoot?.querySelector('.score-number')?.textContent).toBe('未知');
+    expect(element.shadowRoot?.textContent).toContain('当前证据不足以展示检查评分');
+    expect(element.shadowRoot?.querySelector('.check-score')).toBeNull();
+    expect(element.shadowRoot?.querySelector('.score-status')?.textContent).toBe('未知');
   });
 
-  it.each(['stale', 'partial', 'paused', 'empty', 'mismatched', 'checks-error'])('keeps history while withholding a current score for %s evidence', async scenario => {
-    const responses = successfulLoadResponses();
-    if (scenario === 'paused') responses['/status'] = response({ effective_enabled: { enabled: false } });
-    else if (scenario === 'empty') responses['/health-checks'] = response({ ...healthyChecks, checks: [] });
-    else if (scenario === 'mismatched') responses['/health-checks'] = response({ ...healthyChecks, created_at: '2020-01-01T00:00:00Z' });
-    else if (scenario === 'checks-error') responses['/health-checks'] = response({}, false);
-    else responses['/api/resources/instance/7/overview'] = response({ item: { resource: {type: 'instance', id: 7}, status: 'healthy', quality: scenario === 'partial' ? 'partial' : 'good', freshness: scenario === 'stale' ? 'stale' : 'fresh', observedAt: healthyInstance.last_health_check_at, gaps: [], unresolvedAlerts: 0 } });
-    mockResponses(responses);
-    const element = document.createElement('health-score-tab') as any;
-    element.instanceId = 7; document.body.append(element); await settle(element);
-    expect(element.shadowRoot.querySelector('.score-number').textContent).toBe('未知');
-    expect(element.shadowRoot.querySelector('metric-chart').getAttribute('title')).toContain('历史');
-  });
-
-  it('shows a compact unknown state and stops reading legacy monitoring after cutover', async () => {
-    const element = await renderHealthyTab();
-    expect(element.shadowRoot?.querySelector('.score-status')).toBeNull();
-    expect(element.shadowRoot?.textContent).toContain('采集能力状态');
-
-    authFetch.mockClear();
-    element.slideMonitoring = false;
-    await settle(element);
+  it('shows a compact unknown state and only reads historical health endpoints', async () => {
+    const element = await renderHistoryTab();
 
     expect(element.shadowRoot?.querySelector('.score-status')?.textContent).toBe('未知');
     expect(element.shadowRoot?.textContent).not.toMatch(/采集能力状态|采集：|正式观测：/);
@@ -137,13 +114,11 @@ describe('health-score-tab stale score handling', () => {
     ]);
   });
 
-  it('clears a previously healthy score when refresh responses are not OK', async () => {
-    const element = await renderHealthyTab();
+  it('clears history chart when refresh responses are not OK', async () => {
+    const element = await renderHistoryTab();
     mockResponses({
       '/health-history?days=7': response({ error: 'unavailable' }, false),
       '/health-checks': response({ error: 'unavailable' }, false),
-      '/collection-capabilities': response({ error: 'unavailable' }, false),
-      '/api/database/instances/7': response({ error: 'unavailable' }, false),
     });
 
     const refresh = (element as any)._loadData();
@@ -151,44 +126,33 @@ describe('health-score-tab stale score handling', () => {
     await refresh;
     await settle(element);
 
-    expect(element.shadowRoot?.querySelector('.score-number')?.textContent).toBe('未知');
+    expect(element.shadowRoot?.querySelector('.score-status')?.textContent).toBe('未知');
     expect(element.shadowRoot?.querySelector('metric-chart')).toBeNull();
   });
 
-  it('does not retain a healthy score when the instance response is malformed', async () => {
-    const element = await renderHealthyTab();
+  it('keeps history readable when health-checks response is malformed', async () => {
+    const element = await renderHistoryTab();
     mockResponses({
       '/health-history?days=7': response([{ health_score: 100, created_at: '2026-08-30T00:00:00.000Z' }]),
-      '/health-checks': response(healthyChecks),
-      '/collection-capabilities': response([]),
-      '/api/database/instances/7': {
+      '/health-checks': {
         ok: true,
         status: 200,
-        json: async () => { throw new Error('invalid instance payload'); },
+        json: async () => { throw new Error('invalid checks payload'); },
       },
     });
 
     await (element as any)._loadData();
     await settle(element);
 
-    expect(element.shadowRoot?.textContent).toContain('当前评分证据读取失败或无权查看');
-    expect(element.shadowRoot?.textContent).not.toContain('invalid instance payload');
     expect(element.shadowRoot?.querySelector('metric-chart')).toBeTruthy();
     expect((element as any)._getLatestScore()).toBeNull();
-    expect(element.shadowRoot?.querySelector('.score-number')?.textContent).toBe('未知');
+    expect(element.shadowRoot?.querySelector('.score-status')?.textContent).toBe('未知');
   });
 
-  it('does not show stale check scores when the current instance is unknown', async () => {
+  it('withholds current check scores when current health status is unknown', async () => {
     mockResponses({
       '/health-history?days=7': response([{ health_score: 100, created_at: '2026-08-30T00:00:00.000Z' }]),
       '/health-checks': response(healthyChecks),
-      '/collection-capabilities': response([]),
-      '/api/database/instances/7': response({
-        ...healthyInstance,
-        health_status: 'unknown',
-        health_score: 100,
-        hasCredential: false,
-      }),
     });
 
     const element = document.createElement('health-score-tab') as HTMLElement & {
@@ -201,7 +165,7 @@ describe('health-score-tab stale score handling', () => {
 
     (element as any).expandedChecks = true;
     await settle(element);
-    expect(element.shadowRoot?.querySelector('.score-number')?.textContent).toBe('未知');
+    expect(element.shadowRoot?.querySelector('.score-status')?.textContent).toBe('未知');
     expect(element.shadowRoot?.querySelector('metric-chart')?.getAttribute('title')).toContain('历史');
     expect(element.shadowRoot?.querySelector('.check-score')).toBeNull();
   });

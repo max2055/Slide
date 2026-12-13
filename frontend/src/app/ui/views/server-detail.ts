@@ -1,14 +1,12 @@
-import { closeDetailCollection, detailResourceId, detailTabKeydown, openDetailCollection, readDetailTab, returnToResourceList, selectDetailTab, syncDetailFromHistory } from '../components/resource-detail-context.js';
+import { detailResourceId, detailTabKeydown, readDetailTab, returnToResourceList, selectDetailTab, syncDetailFromHistory } from '../components/resource-detail-context.js';
 import { hasListPermission } from '../components/resource-list-access.js';
 import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
 import type { ResourceInvestigationLinks } from '../components/resource-investigation-links.js';
-import "../components/resource-metric-browser.js";
 import type { HertzbeatViewer } from '../components/hertzbeat-viewer.js';
-import { activeMetricDetailTab, metricDetailTabs, metricViewerMode, nativeMetricLink, openViewerHistory, type ViewerSelection } from '../components/hertzbeat-detail-navigation.js';
+import { activeMetricDetailTab, metricDetailTabs, metricViewerMode, openViewerHistory, type ViewerSelection } from '../components/hertzbeat-detail-navigation.js';
 import '../components/hertzbeat-viewer.js';
-import "../components/resource-collection-section.js";
-import { type Overview, type OverviewItem, returnToDashboard } from './dashboard-model.js';
+import { returnToDashboard } from './dashboard-model.js';
 import { LitElement, html, css, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { repeat } from 'lit/directives/repeat.js';
@@ -58,7 +56,6 @@ const diagnosticGroups: Array<{ key: ServerDiagnosticGroup | null; label: string
 
 @customElement("server-detail")
 export class ServerDetailPage extends LitElement {
-  @property({ attribute: false }) slideMonitoring = true;
   static override styles = [sharedBtnStyles, resourceDetailHeaderStyles, css`
     :host { display: block; animation: fade-in 0.3s ease-out; }
     @keyframes fade-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
@@ -175,7 +172,6 @@ export class ServerDetailPage extends LitElement {
   @state() private error: string | null = null;
   @state() private activeTab = 'overview';
   @state() private hertzbeatBound = false;
-  @state() private legacyMetricLink = false;
   @state() private lastUpdated: Date | null = null;
   @state() private detailReadError = '';
   @state() private isRefreshing = false;
@@ -188,49 +184,23 @@ export class ServerDetailPage extends LitElement {
   @state() private diagnosticsError: string | null = null;
   @state() private diagnosticsCollecting = false;
   @state() private diagnosticSection: ServerDiagnosticGroup | null = null;
-  @state() private showCollectionDialog = false;
   private _navHandler: ((e: any) => void) | null = null;
   private contextVersion = 0;
-  private overviewRequest = 0;
   private monitoringRequest = 0;
   @state() private monitoring: MonitoringSummary | null | undefined = undefined;
-  @state() private overview: OverviewItem | null = null;
-  @state() private overviewLoading = false;
-  @state() private overviewError = '';
   private onPermissionsChanged = () => {
-    ++this.contextVersion; ++this.overviewRequest; ++this.monitoringRequest;
-    this.server = null; this.overview = null; this.monitoring = null; this.hostedInstances = []; this.diagnostics = null;
-    this.showCollectionDialog = false;
+    ++this.contextVersion; ++this.monitoringRequest;
+    this.server = null; this.monitoring = null; this.hostedInstances = []; this.diagnostics = null;
     this.isInspecting = false; this.inspectionError = "";
     this.loading = false; this.isRefreshing = false; this.diagnosticsCollecting = false; this.diagnosticsError = null;
     this.error = '权限或登录状态已变更，请重新打开资源。';
   };
   private async loadMonitoring(id: number, version: number) {
     const request = ++this.monitoringRequest;
-    ++this.overviewRequest;
     this.monitoring = undefined;
-    this.overview = null; this.overviewError = ''; this.overviewLoading = false;
     const summary = await readMonitoringSummaries('server', [id]).catch(() => null);
     if (request !== this.monitoringRequest || version !== this.contextVersion || id !== this.serverId) return;
     this.monitoring = summary?.get(id) ?? null;
-    if (this.slideMonitoring && this.monitoring?.source === 'slide') await this.loadOverview(id, version);
-  }
-  private async loadOverview(id: number, version = this.contextVersion) {
-    const request = ++this.overviewRequest;
-    const current = () => version === this.contextVersion && id === this.serverId && request === this.overviewRequest;
-    this.overview = null; this.overviewError = ''; this.overviewLoading = true;
-    try {
-      const response = await authFetch(`/api/resources/server/${id}/overview`);
-      if (!current()) return;
-      if (!response.ok) throw new Error([401,403].includes(response.status) ? '无权读取资源概览' : '资源概览读取失败');
-      const body: (Overview & { item?: OverviewItem }) = await response.json();
-      if (!current()) return;
-      const item = body.item ?? body.items?.find(row => row?.resource?.type === 'server' && row.resource.id === id);
-      if (item && (!Array.isArray(item.gaps) || typeof item.status !== 'string' || typeof item.quality !== 'string' || !Number.isFinite(item.unresolvedAlerts))) throw new Error('资源概览格式异常');
-      this.overview = item ?? null;
-      if (!item) this.overviewError = '当前快照未包含此资源，状态无法确认。';
-    } catch (error) { if (current()) this.overviewError = error instanceof Error ? error.message : '资源概览读取失败'; }
-    finally { if (current()) this.overviewLoading = false; }
   }
 
   override firstUpdated() {
@@ -248,9 +218,7 @@ export class ServerDetailPage extends LitElement {
   }
 
   private syncTabFromUrl(id: number) {
-    this.legacyMetricLink = nativeMetricLink('server', id);
     const explicit = new URLSearchParams(location.search).get("detailTab");
-    this.showCollectionDialog = explicit === "collection";
     if (explicit && ["network", "processes", "services", "logs"].includes(explicit)) {
       this.activeTab = "diagnostics";
       this.diagnosticSection = explicit as ServerDiagnosticGroup;
@@ -275,7 +243,7 @@ export class ServerDetailPage extends LitElement {
 
   override disconnectedCallback() {
     this.isInspecting = false; this.inspectionError = "";
-    ++this.contextVersion; ++this.overviewRequest; ++this.monitoringRequest;
+    ++this.contextVersion; ++this.monitoringRequest;
     window.removeEventListener('slide-permissions-loaded', this.onPermissionsChanged);
     window.removeEventListener('slide-session-expired', this.onPermissionsChanged);
     window.removeEventListener('popstate', this.onPopState);
@@ -289,7 +257,7 @@ export class ServerDetailPage extends LitElement {
   private onPopState = () => {
     const id = detailResourceId('server');
     if (id !== null && id === this.serverId) {
-      syncDetailFromHistory(this, this.showCollectionDialog, () => this.syncTabFromUrl(id));
+      syncDetailFromHistory(this, false, () => this.syncTabFromUrl(id));
     }
   };
 
@@ -298,7 +266,7 @@ export class ServerDetailPage extends LitElement {
     this.isInspecting = false; this.inspectionError = "";
     this.server = null; this.hertzbeatBound = false; this.diagnostics = null; this.diagnosticsError = null;
     this.diagnosticsCollecting = false; this.isRefreshing = false;
-    this.monitoring = undefined; this.overview = null; ++this.overviewRequest; ++this.monitoringRequest;
+    this.monitoring = undefined; ++this.monitoringRequest;
     this.lastUpdated = null; this.detailReadError = '';
     this.error = null;
     this.loading = true;
@@ -526,27 +494,17 @@ export class ServerDetailPage extends LitElement {
       return html`<div class="page"><div class="loading">服务器不存在</div></div>`;
     }
 
-    const legacyLink = this.slideMonitoring && this.legacyMetricLink;
-    const activeTab = activeMetricDetailTab(this.activeTab, this.hertzbeatBound, legacyLink);
-    const tabs = [...metricDetailTabs(this.hertzbeatBound, activeTab, this.slideMonitoring), ...serverDetailTabs];
-    const monitor = monitoringPresentation(this.monitoring, this.overviewLoading ? undefined : this.overview);
+    const activeTab = activeMetricDetailTab(this.activeTab, this.hertzbeatBound, false);
+    const tabs = [...metricDetailTabs(this.hertzbeatBound, activeTab), ...serverDetailTabs];
+    const monitor = monitoringPresentation(this.monitoring);
     const monitorLabel = monitor.label;
-    const slideOverview = this.slideMonitoring && this.monitoring?.source === 'slide' ? this.overview : null;
     const canManage = hasListPermission('servers:manage');
-    const alertsHref = `/events?${new URLSearchParams({
-      view: 'aggregate',
-      resource: `server:${this.server.id}`,
-      from: new Date(Date.now() - 24 * 3600_000).toISOString(),
-      to: new Date().toISOString(),
-      returnTo: location.pathname + location.search,
-    })}`;
     const metaParts = [
       `${this.server.host}:${this.server.port}`,
       this.server.os_type || '',
       this.server.os_version ? `版本 ${this.server.os_version}` : '',
       monitor.sampleAt ? `最近有效样本 ${evidenceTime(monitor.sampleAt)}${monitor.sampleState === 'stale' ? ' · 已过期' : ''}` : '',
     ].filter(Boolean);
-    const showStatusNote = slideOverview && (monitor.group === 'critical' || monitor.group === 'warning');
     return html`
       <div class="page">
         <div class="rd-header">
@@ -557,11 +515,6 @@ export class ServerDetailPage extends LitElement {
                 <div class="rd-title-row">
                   <h1 class="rd-title">${this.server.label || this.server.host}</h1>
                   <app-badge title=${monitor.reason} variant=${monitor.variant}>${monitorLabel}</app-badge>
-                  ${showStatusNote ? html`<span class="rd-status-note">${monitor.reason}</span>`
-                    : this.monitoring?.source === 'slide' && !slideOverview && this.overviewError ? html`<span class="rd-status-note" role="status">${this.overviewError}</span>` : nothing}
-                  ${slideOverview && !slideOverview.gaps.includes('ALERTS_UNAVAILABLE') && !slideOverview.gaps.includes('ALERTS_FORBIDDEN') && slideOverview.unresolvedAlerts > 0
-                    ? html`<a class="btn btn-sm" href=${alertsHref} title="查看该资源近 24 小时相关聚合事件（数量口径为当前全部未解决告警，可能与窗口内聚合事件条数不同）">未解决告警 ${slideOverview.alertsTruncated ? '至少 ' : ''}${slideOverview.unresolvedAlerts} · 近期事件</a>`
-                    : nothing}
                 </div>
                 <div class="rd-meta">${metaParts.join(' · ')}</div>
               </div>
@@ -569,7 +522,6 @@ export class ServerDetailPage extends LitElement {
             <div class="rd-actions">
               ${this.detailReadError ? html`<span class="rd-status-note" role="alert">${this.detailReadError}</span>` : nothing}
               ${this.inspectionError ? html`<span class="rd-status-note" role="alert">${this.inspectionError}</span>` : nothing}
-              ${this.slideMonitoring ? html`<button class="btn" type="button" @click=${() => openDetailCollection(() => { this.showCollectionDialog = true; })} title=${canManage ? '编辑监控配置' : '查看监控配置（只读）'}>监控配置</button>` : nothing}
               ${canManage ? html`
                 <button class="btn" aria-busy=${String(this.isInspecting)} @click=${() => this._oneClickInspection()} .disabled=${this.isInspecting}>${icons['clipboard']} ${this.isInspecting ? '生成巡检报告中…' : '生成巡检报告'}</button>
               ` : nothing}
@@ -585,25 +537,16 @@ export class ServerDetailPage extends LitElement {
                 </button>
               `)}
             </div>
-            <resource-investigation-links .monitoringEvents=${!this.slideMonitoring} resourceType="server" .resourceId=${this.serverId ?? this.server.id}></resource-investigation-links>
+            <resource-investigation-links .monitoringEvents=${true} resourceType="server" .resourceId=${this.serverId ?? this.server.id}></resource-investigation-links>
           </div>
         </div>
 
-        <hertzbeat-viewer .resourceKind=${'server'} .resourceId=${this.serverId} .mode=${metricViewerMode(this.activeTab, legacyLink)}
-          .fallback=${this.slideMonitoring ? html`<resource-metric-browser resourceType="server" .resourceId=${this.serverId} .slideMonitoring=${this.slideMonitoring} @open-collection-config=${() => openDetailCollection(() => { this.showCollectionDialog = true; })}></resource-metric-browser>` : undefined}
+        <hertzbeat-viewer .resourceKind=${'server'} .resourceId=${this.serverId} .mode=${metricViewerMode(this.activeTab, false)}
           @hertzbeat-binding=${(event: CustomEvent<boolean>) => { this.hertzbeatBound = event.detail; }}
           @hertzbeat-open-history=${(event: CustomEvent<ViewerSelection>) => this._setTab('history', false, event.detail)}></hertzbeat-viewer>
         ${this._renderTabContent()}
-        ${this.slideMonitoring ? html`<app-dialog .open=${this.showCollectionDialog} size="xl" title=${`${this.server.label || this.server.host} · 监控配置`} @app-dialog-close=${(e: Event) => this.closeCollectionDialog(e)}>
-          ${this.showCollectionDialog ? html`<resource-collection-section mode="edit" resourceType="server" .resourceId=${this.serverId ?? this.server.id}></resource-collection-section>` : nothing}
-        </app-dialog>` : nothing}
       </div>
     `;
-  }
-
-  private closeCollectionDialog(e?: Event) {
-    e?.preventDefault();
-    closeDetailCollection(this, () => { this.showCollectionDialog = false; void this.refreshCurrentTab(); });
   }
 
   private _renderTabContent() {

@@ -174,6 +174,44 @@ const endpoint = (
     },
   },
 });
+const retiredCutoverResponses = {
+  '401': { description: 'Authentication required or session revoked' },
+  '403': { description: 'Live metric:manage permission denied' },
+  '409': {
+    description: 'Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no rollout mutation is performed.',
+    content: {
+      'application/json': {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { error: { type: 'string', const: 'SLIDE_MONITORING_CUTOVER' } },
+          required: ['error'],
+        },
+      },
+    },
+  },
+  '503': { description: 'Authorization store unavailable' },
+};
+const retiredPost = (operationId: string, parameters: any[] = [], request?: string) => ({
+  post: {
+    operationId,
+    deprecated: true,
+    security: [{ bearerAuth: [] }],
+    description: 'Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without mutating rollout batches.',
+    parameters,
+    ...(request
+      ? {
+          requestBody: {
+            required: false,
+            content: {
+              'application/json': { schema: { $ref: `#/components/schemas/${request}` } },
+            },
+          },
+        }
+      : {}),
+    responses: retiredCutoverResponses,
+  },
+});
 const base = '/api/metrics/template-governance';
 export const templateGovernancePaths = {
   [`${base}/resources`]: endpoint(
@@ -181,27 +219,13 @@ export const templateGovernancePaths = {
     'templateGovernanceResources',
     'TemplateGovernanceInventory',
   ),
-  [`${base}/preview`]: endpoint(
-    'post',
-    'templateRolloutPreview',
-    'TemplateRolloutPreview',
-    [],
-    'TemplateRolloutInput',
-  ),
-  [`${base}/batches`]: endpoint(
-    'post',
-    'templateRolloutCreate',
-    'TemplateRolloutCreated',
-    [],
-    'TemplateRolloutInput',
-  ),
+  [`${base}/preview`]: retiredPost('templateRolloutPreview', [], 'TemplateRolloutInput'),
+  [`${base}/batches`]: retiredPost('templateRolloutCreate', [], 'TemplateRolloutInput'),
   [`${base}/batches/{id}`]: endpoint('get', 'templateRolloutRead', 'TemplateRolloutBatch', [
     parameter('id'),
   ]),
-  [`${base}/batches/{id}/{type}/{resourceId}`]: endpoint(
-    'post',
+  [`${base}/batches/{id}/{type}/{resourceId}`]: retiredPost(
     'templateRolloutStep',
-    'TemplateRolloutItem',
     [parameter('id'), parameter('type'), parameter('resourceId')],
     'TemplateRolloutStep',
   ),

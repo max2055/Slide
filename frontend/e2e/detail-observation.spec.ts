@@ -37,6 +37,10 @@ const releaseFor = (kind: string) => releases.find(r => r.package.id === (kind =
 const definitionFor = (kind: string) => canonicalDefinitions.find(d => d.id === (kind === 'instance' ? 'db.uptime_seconds' : 'host.filesystem.used_bytes'))!;
 let uptime = 0;
 
+type SummarySample = 'stale' | 'fresh' | 'empty' | 'unbound';
+let summaryMode: SummarySample = 'stale';
+let summarySampleAt: number | null = Date.parse(sampledAt);
+
 test.beforeAll(async () => {
   if (!process.env.MAX163_TEST_MYSQL_PORT) throw new Error('MAX163_TEST_MYSQL_PORT must point to an isolated fixture');
   const options = { host: '127.0.0.1', port: Number(process.env.MAX163_TEST_MYSQL_PORT), user: 'root', password: process.env.MAX163_TEST_MYSQL_PASSWORD ?? '' };
@@ -80,8 +84,20 @@ test.beforeAll(async () => {
   app.get('/api/database/instances/:id', { preHandler: [verify, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async () => (await pool.query('SELECT id,name,db_type,host,port,status FROM database_instances WHERE id=992'))[0][0]);
   app.get('/api/servers/:id', { preHandler: [verify, requirePermission('servers:view')] }, async () => (await pool.query('SELECT id,host,label,status,os_type,port FROM servers WHERE id=992'))[0][0]);
   app.get('/api/servers/:id/instances', { preHandler: verify }, async () => ({ instances: [] }));
-  app.get('/api/resources/:kind/:id/hertzbeat/metrics', async (_request, reply) => reply.code(404).send({ error: 'HERTZBEAT_NOT_BOUND' }));
-  app.post('/api/resources/:kind/hertzbeat/monitoring-summary', async () => ({ items: [{ id: 992, source: 'slide' }] }));
+  app.get('/api/resources/:kind/:id/hertzbeat/metrics', { preHandler: [verify] }, async (_request, reply) => reply.code(404).send({ error: 'HERTZBEAT_NOT_BOUND' }));
+  app.post('/api/resources/:kind/hertzbeat/monitoring-summary', { preHandler: [verify] }, async () => {
+    if (summaryMode === 'unbound') return { items: [{ id: 992, source: 'none' }] };
+    return {
+      items: [{
+        id: 992,
+        source: 'hertzbeat',
+        task: 'up',
+        sample: summaryMode,
+        sampleAt: summaryMode === 'empty' ? null : summarySampleAt,
+        alert: 'clear',
+      }],
+    };
+  });
   app.setNotFoundHandler(async (_request, reply) => reply.send({ items: [], records: [] }));
   const api = await app.listen({ host: '127.0.0.1', port: 0 });
   vite = await createServer({ root: resolve('.'), configFile: resolve('vite.config.js'), server: { host: '127.0.0.1', port: 0, strictPort: false, proxy: { '/api': { target: api }, '/__slide': { target: api } } } });
@@ -111,13 +127,11 @@ async function capture(page: Page, name: string) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: `${output}/${name}.png`, animations: 'disabled' });
-  const observed = page.locator('resource-metric-browser time:visible').first();
-  if (await observed.count()) {
-    await observed.locator('xpath=ancestor::tr').screenshot({ path: `${output}/${name}-observed.png`, animations: 'disabled' });
-  }
 }
+
 for (const kind of ['instance', 'server'] as const) for (const [width, height] of [[1366, 768], [1440, 900]] as const) test(`${kind} observation and read states ${width}×${height}`, async ({ page }) => {
-  await seed(kind, sampledAt, true);
+  summaryMode = 'stale';
+  summarySampleAt = Date.parse(sampledAt);
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message));
   await page.clock.install({ time: Date.parse(evaluatedAt) });
   await page.setViewportSize({ width, height });
@@ -125,24 +139,29 @@ for (const kind of ['instance', 'server'] as const) for (const [width, height] o
   await page.goto(`${url}/e2e/fixtures/detail-observation.html?kind=${kind}&tab=${kind === 'server' ? 'server-detail' : 'instance-detail'}&id=992`);
   const view = page.locator(kind === 'server' ? 'server-detail' : 'instance-detail-page');
   if (kind === 'instance') await view.evaluate((el: any) => { el.autoRefresh = false; el.stopAutoRefresh(); });
-  await view.getByRole('tab', { name: '指标与趋势', exact: true }).click();
-  const metrics = view.locator('resource-metric-browser');
+
+  await expect(view.getByRole('tab', { name: '监控数据', exact: true })).toBeVisible();
+  await expect(view.getByRole('tab', { name: '指标与趋势', exact: true })).toHaveCount(0);
+  const viewer = view.locator('hertzbeat-viewer');
+  await expect(viewer).toBeVisible();
+  await expect(view.locator('resource-metric-browser')).toHaveCount(0);
+
   const refresh = view.locator('.rd-actions').getByRole('button', { name: '刷新', exact: true });
-  const metricId = definitionFor(kind).id;
-  const metricName = kind === 'instance' ? '数据库运行时长' : '文件系统已用空间';
-  await metrics.getByRole('searchbox', { name: '搜索指标' }).fill(metricId);
-  const metricRow = metrics.getByRole('row').filter({ has: page.getByText(metricName, { exact: true }) });
-  const time = metricRow.locator('time');
+  const header = view.locator('.rd-header');
   const evidence = (state: string) => capture(page, `${kind}-${state}-${width}`);
-  await expect(time).toHaveAttribute('datetime', sampledAt);
-  await expect(metricRow).toContainText('旧值'); await expect(refresh).toHaveAttribute('title', /详情读取时间：.+/);
+  await expect(header).toContainText('待检查');
+  await expect(header).toContainText('已过期');
+  await expect(refresh).toHaveAttribute('title', /详情读取时间：.+/);
   await evidence('stale');
+
   const firstRead = await refresh.getAttribute('title');
   await page.clock.fastForward(2000);
   await refresh.focus(); await page.keyboard.press('Enter');
   await expect(refresh).not.toHaveAttribute('title', firstRead!); await expect(refresh).toBeEnabled();
-  await expect(time).toHaveAttribute('datetime', sampledAt); await expect(metricRow).toContainText('旧值');
+  await expect(header).toContainText('待检查');
+  await expect(header).toContainText('已过期');
   await evidence('refreshed-still-stale');
+
   const successfulRead = await refresh.getAttribute('title');
   const path = kind === 'instance' ? '**/api/database/instances/992' : '**/api/servers/992';
   let release!: () => void;
@@ -150,34 +169,39 @@ for (const kind of ['instance', 'server'] as const) for (const [width, height] o
   await page.clock.fastForward(2000); await refresh.click(); await expect(refresh).toBeDisabled();
   await expect(refresh).toHaveAttribute('title', successfulRead!); await evidence('loading');
   release(); await expect(view.locator('.rd-actions').getByRole('alert')).toContainText('详情读取失败'); await expect(refresh).toBeEnabled();
-  await expect(refresh).toHaveAttribute('title', successfulRead!); await expect(time).toHaveAttribute('datetime', sampledAt);
+  await expect(refresh).toHaveAttribute('title', successfulRead!);
+  await expect(header).toContainText('待检查');
+  await expect(header).toContainText('已过期');
   await evidence('detail-failed');
   await page.unroute(path);
-  // New accepted evidence changes observed_at and freshness together; server values are controlled, not SSH acceptance.
-  const freshAt = new Date(Date.parse(evaluatedAt) - 1000).toISOString(); await seed(kind, freshAt);
-  const latest = page.waitForResponse(response => response.url().endsWith('/api/metrics/latest') && response.ok());
+
+  const freshAt = new Date(Date.parse(evaluatedAt) - 1000).toISOString();
+  summaryMode = 'fresh';
+  summarySampleAt = Date.parse(freshAt);
   await refresh.click();
-  const result: Awaited<ReturnType<MetricConsumerService['latest']>> = await (await latest).json();
-  expect(result.metrics.find(metric => metric.definition.id === metricId)?.series).toEqual([
-    expect.objectContaining({ observed_at: freshAt, freshness: 'fresh' }),
-  ]);
-  await expect(refresh).toBeEnabled(); await expect(time).toHaveAttribute('datetime', freshAt);
-  await expect(metricRow).not.toContainText(/旧值|时效待确认/); await evidence('fresh');
-  await pool.query('DELETE FROM metric_publications');
-  await refresh.click(); await expect(refresh).toBeEnabled(); await expect(time).toHaveCount(0);
-  await expect(metricRow).toContainText('暂无采样'); await evidence('unknown');
-  await page.route('**/api/metrics/latest', route => route.fulfill({ status: 403, body: '{}' }));
-  await metrics.getByRole('button', { name: '刷新', exact: true }).click(); await expect(metrics.getByRole('alert')).toContainText('权限');
-  await expect(metricRow).toHaveCount(0); await expect(metrics.locator('time')).toHaveCount(0);
-  await evidence('metrics-forbidden');
-  await page.unroute('**/api/metrics/latest');
+  await expect(refresh).toBeEnabled();
+  await expect(header).toContainText('采集正常');
+  await expect(header).toContainText('最近有效样本');
+  await expect(header).not.toContainText('已过期');
+  await evidence('fresh');
+
+  summaryMode = 'empty';
+  summarySampleAt = null;
+  await refresh.click();
+  await expect(refresh).toBeEnabled();
+  await expect(header).toContainText('待检查');
+  await expect(header).not.toContainText('最近有效样本');
+  await evidence('empty');
+
   await page.route(path, route => route.fulfill({ status: 403, body: '{}' }));
-  await refresh.click(); await expect(view).toContainText('无权读取'); await expect(metrics).toHaveCount(0);
+  await refresh.click();
+  await expect(view).toContainText('无权读取');
+  await expect(viewer).toHaveCount(0);
   await evidence('detail-forbidden');
   expect(errors).toEqual([]);
-  await writeFile(`${output}/${kind}-${width}-fields.json`, JSON.stringify({ kind, width, height, sampledAt, evaluatedAt: serviceClock(), browserClockAt: evaluatedAt, freshAt, firstRead, successfulRead,
-    source: kind === 'instance' ? 'live isolated MySQL SHOW GLOBAL STATUS Uptime; controlled evaluation clock' : 'controlled filesystem normalized observation; no SSH',
-    path: 'JWT -> live SQL actor -> production latest-metric consumer -> MySQL policy + formal publication store -> resource metric browser',
+  await writeFile(`${output}/${kind}-${width}-fields.json`, JSON.stringify({
+    kind, width, height, sampledAt, evaluatedAt: serviceClock(), browserClockAt: evaluatedAt, freshAt, firstRead, successfulRead,
+    source: 'HertzBeat monitoring summary & viewer contract; JWT -> live SQL actor -> resource detail',
   }, null, 2));
 });
 
@@ -191,9 +215,8 @@ test('MAX-719 reads exact old observation evidence outside the chart window', as
   });
   await page.clock.install({ time: Date.parse(evaluatedAt) });
   await page.addInitScript(token => localStorage.setItem('token', token), token);
-  await page.goto(`${url}/e2e/fixtures/detail-observation.html?kind=server&tab=server-detail&id=992`);
   const latestResponse = page.waitForResponse(r => r.url().endsWith('/api/metrics/latest') && r.ok());
-  await page.locator('server-detail').getByRole('tab', { name: '指标与趋势', exact: true }).click();
+  await page.goto(`${url}/e2e/fixtures/detail-observation.html?kind=browser&id=992`);
   const latest = await (await latestResponse).json();
   expect(latest.metrics.find((metric: any) => metric.definition.id === definition.id).series[0])
     .toMatchObject({ observation_id: old.id, observed_at: oldAt, dimensions: old.dimensions, value: exactValue, freshness: 'stale' });

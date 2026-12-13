@@ -94,8 +94,7 @@ describe('test_connection.ts: dameng support', () => {
     expect(testConnection).toContain('dameng');
   });
 
-  it('dmConnection fast-path 应存在', () => {
-    expect(testConnection).toContain('conn.dmConnection');
-    expect(testConnection).toMatch(/} else if \(conn\.dmConnection\) \{[\s\S]*?conn\.dmConnection\.execute\('SELECT 1 FROM DUAL'\)/);
+  it('returns DATABASE_INVESTIGATION_ONLY instead of direct connections', () => {
+    expect(testConnection).toContain('DATABASE_INVESTIGATION_ONLY');
   });
 });

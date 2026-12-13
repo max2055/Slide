@@ -4,9 +4,7 @@ import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
 import { icons } from "../../../icons.js";
 import "../components/metric-chart.js";
 import { authFetch } from "../../../api/index.js";
-import { resolveHealthScoreState, observationTimeState, evidenceTime, evidenceTimeState, type HealthScoreInstanceState } from "./health-score-state.js";
-
-import type { OverviewItem } from './dashboard-model.js';
+import { evidenceTime, evidenceTimeState } from "./health-score-state.js";
 
 interface HealthHistory {
   status?: string;
@@ -28,47 +26,18 @@ interface HealthChecksResponse {
   status: string;
 }
 
-interface HealthScoreInstance extends HealthScoreInstanceState {
-  last_health_check_at?: string;
-  health_score?: number | null;
-}
-
-function isHealthScoreInstance(value: unknown): value is HealthScoreInstance {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const instance = value as Record<string, unknown>;
-  return typeof instance.health_status === "string"
-    && typeof instance.hasCredential === "boolean"
-    && (typeof instance.health_score === "number" || instance.health_score === null);
-}
-
-interface CollectionCapability {
-  metricId: string;
-  name: string;
-  available: boolean;
-  lastAttempt?: string;
-}
-
 @customElement("health-score-tab")
 export class HealthScoreTab extends LitElement {
   @property({ type: Number }) instanceId: number | null = null;
-  @property({ attribute: false }) slideMonitoring = true;
 
   @state() private healthHistory: HealthHistory[] | null = null;
   @state() private latestChecks: HealthCheck[] = [];
   @state() private latestChecksAt: string | null = null;
-  @state() private latestChecksStatus = "unknown";
-  @state() private healthStatus: string = "unknown";
-  @state() private instanceState: HealthScoreInstance | null = null;
-  @state() private collectionEnabled: boolean | null = null;
-  @state() private overview: OverviewItem | null = null;
-  @state() private capabilities: CollectionCapability[] = [];
   @state() private loading = true;
   @state() private evidenceError: string | null = null;
   @state() private historyError = '';
-  @state() private capabilitiesError = '';
   @state() private checksRead = false;
   @state() private historyLoading = false;
-  @state() private capabilitiesLoading = false;
   @state() private accessError = '';
   @state() private timeRange: string = "7d";
   @state() private expandedChecks = false;
@@ -340,7 +309,7 @@ export class HealthScoreTab extends LitElement {
   private readonly accessChanged = () => {
     this.loadRequestVersion++;
     this.resetData();
-    this.loading = this.historyLoading = this.capabilitiesLoading = false;
+    this.loading = this.historyLoading = false;
     this.accessError = '健康评分不可访问，请确认登录和查看权限';
   };
 
@@ -352,7 +321,7 @@ export class HealthScoreTab extends LitElement {
     super.disconnectedCallback();
   }
   override willUpdate(changes: Map<string, unknown>) {
-    if (changes.has('instanceId') || changes.has('slideMonitoring')) void this._loadData();
+    if (changes.has('instanceId')) void this._loadData();
   }
 
   override connectedCallback() {
@@ -367,14 +336,8 @@ export class HealthScoreTab extends LitElement {
     this.healthHistory = null;
     this.latestChecks = [];
     this.latestChecksAt = null;
-    this.latestChecksStatus = "unknown";
-    this.healthStatus = "unknown";
-    this.instanceState = null;
-    this.overview = null;
-    this.collectionEnabled = null;
-    this.capabilities = [];
     this.evidenceError = null;
-    this.historyError = this.capabilitiesError = '';
+    this.historyError = '';
     this.checksRead = false;
   }
 
@@ -383,7 +346,7 @@ export class HealthScoreTab extends LitElement {
     this.accessError = '';
     this.resetData();
     if (!this.instanceId) { this.loading = false; return; }
-    await Promise.all([this.loadHistory(), this.loadEvidence(), this.slideMonitoring ? this.loadCapabilities() : undefined]);
+    await Promise.all([this.loadHistory(), this.loadEvidence()]);
   }
 
   private async read<T>(path: string, current: () => boolean, instanceScoped = true): Promise<T> {
@@ -416,51 +379,22 @@ export class HealthScoreTab extends LitElement {
     const current = () => version === this.loadRequestVersion && id === this.instanceId;
     this.loading = true;
     this.evidenceError = null;
-    const path = `/api/database/instances/${id}`;
-    const slideMonitoring = this.slideMonitoring;
-    const [checks, instance, overview, collection] = await Promise.allSettled([
-      this.read<HealthChecksResponse>(`${path}/health-checks`, current),
-      slideMonitoring ? this.read<unknown>(path, current) : undefined,
-      slideMonitoring ? this.read<{ item?: OverviewItem; items?: OverviewItem[] }>(`/api/resources/instance/${id}/overview`, current, false) : undefined,
-      slideMonitoring ? this.read<{ effective_enabled?: { enabled?: boolean } }>(`/api/metrics/config/resources/instance/${id}/status`, current, false) : undefined,
-    ] as const);
-    if (!current()) return;
-    const validChecks = checks.status === 'fulfilled' && Array.isArray(checks.value?.checks);
-    const validInstance = instance.status === 'fulfilled' && isHealthScoreInstance(instance.value);
-    const overviewItem = overview.status === 'fulfilled'
-      ? (overview.value?.item ?? (Array.isArray(overview.value?.items) ? overview.value.items.find(item => item?.resource?.type === 'instance' && item.resource.id === id) : undefined))
-      : undefined;
-    const validOverview = overview.status === 'fulfilled' && (Boolean(overview.value?.item) || Array.isArray(overview.value?.items));
-    const enabled = collection.status === 'fulfilled' ? collection.value?.effective_enabled?.enabled : undefined;
-
-    this.checksRead = validChecks;
-    this.latestChecks = validChecks ? checks.value.checks : [];
-    this.latestChecksAt = validChecks ? checks.value.created_at ?? null : null;
-    this.latestChecksStatus = validChecks ? checks.value.status : 'unknown';
-    this.instanceState = validInstance ? instance.value as HealthScoreInstance : null;
-    this.healthStatus = this.instanceState?.health_status ?? 'unknown';
-    this.overview = validOverview ? overviewItem ?? null : null;
-    this.collectionEnabled = typeof enabled === 'boolean' ? enabled : null;
-    if (!validChecks || (slideMonitoring && (!validInstance || !validOverview || this.collectionEnabled === null))) {
-      this.evidenceError = '当前评分证据读取失败或无权查看';
-    }
-    this.loading = false;
-  }
-
-  private async loadCapabilities() {
-    const id = this.instanceId, version = this.loadRequestVersion;
-    if (!id || this.accessError) return;
-    const current = () => version === this.loadRequestVersion && id === this.instanceId;
-    this.capabilitiesLoading = true;
-    this.capabilitiesError = '';
-    this.capabilities = [];
     try {
-      const capabilities = await this.read<CollectionCapability[]>(`/api/database/instances/${id}/collection-capabilities`, current);
-      if (!Array.isArray(capabilities)) throw new Error();
-      if (current()) this.capabilities = capabilities;
+      const checks = await this.read<HealthChecksResponse>(`/api/database/instances/${id}/health-checks`, current);
+      if (!current()) return;
+      if (!Array.isArray(checks?.checks)) throw new Error();
+      this.checksRead = true;
+      this.latestChecks = checks.checks;
+      this.latestChecksAt = checks.created_at ?? null;
     } catch {
-      if (current()) this.capabilitiesError = '采集能力读取失败';
-    } finally { if (current()) this.capabilitiesLoading = false; }
+      if (!current()) return;
+      this.checksRead = false;
+      this.latestChecks = [];
+      this.latestChecksAt = null;
+      this.evidenceError = '当前评分证据读取失败或无权查看';
+    } finally {
+      if (current()) this.loading = false;
+    }
   }
 
   private _onTimeRangeChange(range: string) {
@@ -478,59 +412,8 @@ export class HealthScoreTab extends LitElement {
     }
   }
 
-  private _getScoreColor(score: number): string {
-    if (score >= 80) return "var(--ok)";
-    if (score >= 60) return "var(--warn)";
-    return "var(--danger)";
-  }
-
-  private _getStatusIcon(status: string) {
-    switch (status) {
-      case "ok":
-        return html`<span style="color: var(--ok);">${icons['check-circle']}</span>`;
-      case "warning":
-        return html`<span style="color: var(--warn);">${icons['triangle-alert']}</span>`;
-      case "critical":
-        return html`<span style="color: var(--danger);">${icons['circle-x']}</span>`;
-      default:
-        return html`<span style="color: var(--muted);">${icons['circle']}</span>`;
-    }
-  }
-
-  private _getDimensionLabel(dim?: string): string {
-    switch (dim) {
-      case "availability": return "可用性";
-      case "performance": return "性能";
-      case "capacity": return "容量";
-      case "security": return "安全性";
-      default: return dim || "通用";
-    }
-  }
-
-  private _getScoreBadgeClass(score: number): string {
-    if (score >= 80) return "green";
-    if (score >= 60) return "yellow";
-    return "red";
-  }
-
-  private _getCheckIconClass(status: string): string {
-    switch (status) {
-      case "ok": return "ok";
-      case "warning": return "warn";
-      case "critical": return "danger";
-      default: return "warn";
-    }
-  }
-
   private _getLatestScore(): number | null {
-    if (!this.slideMonitoring || this.collectionEnabled !== true) return null;
-    const at = Date.parse(this.latestChecksAt ?? '');
-    const instanceAt = Date.parse(this.instanceState?.last_health_check_at ?? '');
-    if (!this.latestChecks.length || !['healthy', 'warning', 'critical'].includes(this.latestChecksStatus)
-      || this.latestChecksStatus !== this.instanceState?.health_status
-      || this.latestChecks.some(check => !['ok', 'warning', 'critical'].includes(check.status) || !Number.isFinite(check.score) || check.score < 0 || check.score > 100)
-      || !Number.isFinite(at) || Math.abs(at - instanceAt) > 2000) return null;
-    return resolveHealthScoreState(this.instanceState, this.instanceState?.health_score, this.overview).score;
+    return null;
   }
 
   override render() {
@@ -538,9 +421,6 @@ export class HealthScoreTab extends LitElement {
     if (this.accessError) {
       return html`${this._renderTimeRangeSelector()}<p role="alert" class="error">${this.accessError} <button class="btn btn-refresh" @click=${this._loadData}>重试健康评分</button></p>`;
     }
-
-    const score = this._getLatestScore();
-    const scoreColor = score === null ? "var(--muted)" : this._getScoreColor(score);
 
     return html`
       ${this._renderTimeRangeSelector()}
@@ -551,27 +431,19 @@ export class HealthScoreTab extends LitElement {
 
       <div class="card-section">
         <div class="score-card">
-          <div class="score-number ${this.loading || score === null ? 'score-status' : ''}" style="color: ${scoreColor};">${this.loading ? "读取中" : score ?? "未知"}</div>
+          <div class="score-number score-status" style="color: var(--muted);">${this.loading ? "读取中" : "未知"}</div>
           <div class="score-label">当前健康评分</div>
-          ${this.slideMonitoring ? html`
-            <div class="score-label">采集：${this.collectionEnabled === true ? '已启用' : this.collectionEnabled === false ? '已暂停' : '状态未知'}</div>
-            <div class="score-label">正式观测：${evidenceTime(this.overview?.observedAt)} · ${evidenceTimeState(this.overview?.observedAt)}</div>
-          ` : nothing}
-          ${this.slideMonitoring || this.latestChecksAt
+          ${this.latestChecksAt
             ? html`<div class="score-label">最近健康检查：${evidenceTime(this.latestChecksAt)} · ${evidenceTimeState(this.latestChecksAt)}</div>` : nothing}
           ${this.loading ? html`<div class="score-label" role="status">正在读取当前评分证据…</div>`
             : this.evidenceError ? html`<div class="score-label" role="alert">${this.evidenceError} <button class="btn btn-refresh" @click=${this.loadEvidence}>重试当前评分</button></div>`
-            : score === null ? html`<div class="score-label">${this.slideMonitoring
-              ? '当前证据不足、检查不完整或采集暂停。已保存的评分可回看。'
-              : '暂无当前评分。已保存的评分可回看。'}</div>` : nothing}
+            : html`<div class="score-label">暂无当前评分。已保存的评分可回看。</div>`}
         </div>
       </div>
 
       <div class="card-section">
         ${this._renderCheckDetails()}
       </div>
-
-      ${this.slideMonitoring ? html`<div class="card-section">${this._renderCapabilities()}</div>` : nothing}
     `;
   }
 
@@ -627,13 +499,6 @@ export class HealthScoreTab extends LitElement {
   }
 
   private _renderCheckDetails() {
-    const scoreAvailable = this._getLatestScore() !== null;
-    const checksAt = Date.parse(this.latestChecksAt ?? '');
-    const instanceAt = Date.parse(this.instanceState?.last_health_check_at ?? '');
-    const freshIncomplete = this.instanceState?.hasCredential === true
-      && this.latestChecksStatus === 'unknown' && this.healthStatus === 'unknown'
-      && observationTimeState(this.latestChecksAt) === 'fresh'
-      && Number.isFinite(checksAt) && Number.isFinite(instanceAt) && Math.abs(checksAt - instanceAt) <= 2000;
     return html`
       <button
         class="collapsible-toggle ${this.expandedChecks ? "expanded" : ""}"
@@ -647,52 +512,13 @@ export class HealthScoreTab extends LitElement {
       ${this.expandedChecks ? html`
         <div class="collapsible-content">
           ${!this.checksRead ? html`<p>${this.loading ? '正在读取最近健康检查…' : '最近健康检查读取失败，请重试当前评分'}</p>`
-            : (!scoreAvailable && !freshIncomplete) || this.latestChecks.length === 0 ? html`
+            : html`
             <div style="padding: var(--space-xl); text-align: center; color: var(--muted);">
               ${this.latestChecks.length ? "当前证据不足以展示检查评分" : "没有已保存的健康检查记录"}
             </div>
-          ` : this.latestChecks.map((check) => html`
-            <div class="check-item">
-              <div class="check-status-icon ${this._getCheckIconClass(check.status)}">
-                ${this._getStatusIcon(check.status)}
-              </div>
-              <span class="check-name">${check.name}</span>
-              <span class="check-score ${check.status === 'unknown' ? '' : this._getScoreBadgeClass(check.score)}">${check.status === 'unknown' ? '未知' : check.score}</span>
-              <span class="check-dimension">${this._getDimensionLabel(check.dimension)}</span>
-            </div>
-            ${check.message ? html`
-              <div class="check-extra">
-                <div class="check-message">${check.message}</div>
-              </div>
-            ` : nothing}
-          `)}
+          `}
         </div>
       ` : nothing}
-    `;
-  }
-
-  private _renderCapabilities() {
-    return html`
-      <div class="section-title">采集能力状态</div>
-      <div class="capability-grid">
-        ${this.capabilitiesLoading ? html`<p role="status">正在读取采集能力…</p>`
-          : this.capabilitiesError ? html`<p role="alert">${this.capabilitiesError} <button class="btn btn-refresh" @click=${this.loadCapabilities}>重试采集能力</button></p>`
-          : this.capabilities.length === 0 ? html`
-          <div style="color: var(--muted); font-size: var(--text-sm);">暂无采集能力数据</div>
-        ` : this.capabilities.map((cap) => html`
-          <div class="capability-badge">
-            <div class="badge-icon">
-              ${cap.available
-                ? html`<span class="badge-green"></span>`
-                : html`<span class="badge-grey"></span>`}
-            </div>
-            <span class="badge-name">${cap.name}</span>
-            ${cap.lastAttempt ? html`
-              <span class="badge-time">${new Date(cap.lastAttempt).toLocaleString("zh-CN")}</span>
-            ` : nothing}
-          </div>
-        `)}
-      </div>
     `;
   }
 }

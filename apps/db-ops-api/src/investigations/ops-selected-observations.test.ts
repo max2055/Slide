@@ -2,6 +2,12 @@ import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { describe, expect, it, vi } from 'vitest';
 import { AgentRunner, NoopHook, ToolRegistry, OpenAIProvider, responseHash, type Message } from '@slide/agent-core';
+const monitoring = vi.hoisted(() => ({
+  discoverInvestigationMetrics: vi.fn(),
+  readInvestigationMetrics: vi.fn(),
+  monitoringToolFailure: vi.fn((error: any) => ({ success: false, status: 'error', errorCode: error?.message ?? 'HERTZBEAT_MONITORING_UNAVAILABLE', error: '监控证据暂不可用' })),
+}));
+vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => monitoring);
 import { investigationContextMessages, investigationExecutionEvidence } from './executor.js';
 import { createQueryMetricsTool } from '../tools/ops/query_metrics.js';
 import { admin } from '../metrics/policy/test-support.js';
@@ -38,15 +44,24 @@ describe('explicit observation selection, retained B15 receipts', () => {
     expect(route.returnedMetricIds).toEqual(ids);
     expect(route.history.arguments).toEqual({ resourceType: 'server', resourceId: 3, mode: 'history', interval: '1m', series_index: 0 });
     let query: any;
-    const handler = createQueryMetricsTool({ query: async (_actor: any, args: any) => {
-      query = args; return { metrics: [{ state: 'available', definition: { id: args.metric_ids[0] },
-        series: [{ dimensions: { device: 'disk-a', mountpoint: '/' }, buckets: [] },
-          { dimensions: { device: 'disk-b', mountpoint: '/data' }, buckets: [] }] }], window: { from: args.from, to: args.to } };
-    } } as any);
+    const allSeries = [
+      { dimensions: { device: 'disk-a', mountpoint: '/' }, buckets: [] },
+      { dimensions: { device: 'disk-b', mountpoint: '/data' }, buckets: [] },
+    ];
+    monitoring.readInvestigationMetrics.mockImplementation(async (_actor: any, resource: any, sel: any) => {
+      query = { resource, ...sel };
+      return {
+        status: 'available',
+        selection: { series_index: sel.seriesIndex, total_series: allSeries.length },
+        metrics: [{ state: 'available', definition: { id: sel.ids[0] }, series: allSeries.slice(sel.seriesIndex, sel.seriesIndex + 1) }],
+        window: sel.window,
+      };
+    });
+    const handler = createQueryMetricsTool();
     const from = '2026-10-23T01:00:00Z', to = '2026-10-23T02:00:00Z';
     const result: any = await handler.handler({ ...route.history.arguments, metric_ids: [route.returnedMetricIds[0]], from, to }, { actor: admin } as any);
     expect(result.success).toBe(true);
-    expect(query).toMatchObject({ resource: { type: 'server', id: 3 }, metric_ids: [ids[0]], from, to, bucket_ms: 60000 });
+    expect(query).toMatchObject({ resource: { type: 'server', id: 3 }, ids: [ids[0]], window: { from: Date.parse(from), to: Date.parse(to) }, seriesIndex: 0 });
     expect(result.data.selection).toEqual({ series_index: 0, total_series: 2 });
     expect(result.data.metrics[0].series).toHaveLength(1);
     expect(result.data.metrics[0].series[0].dimensions).toEqual({ device: 'disk-a', mountpoint: '/' });

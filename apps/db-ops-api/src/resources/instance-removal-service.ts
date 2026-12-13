@@ -231,13 +231,18 @@ export class MysqlInstanceRemovalStore implements RemovalStore {
     const c = await this.pool().getConnection();
     try {
       await c.beginTransaction();
-      // Match explicit targets AND multi-instance Agent ceilings; never null the target.
+      // Match explicit targets AND multi-instance Agent ceilings; never null the target
+      // and never detach platform-DB SQL scripts (task_type='script', target_instance_id IS NULL)
+      // even if a pre-upgrade row still carried a historical instanceIds array.
       await c.execute(`UPDATE cron_jobs SET enabled = 0, next_run_at = NULL
-        WHERE target_instance_id = ? OR JSON_CONTAINS(resource_scope, CAST(? AS JSON), '$.instanceIds')`, [id, String(id)]);
+        WHERE target_instance_id = ?
+          OR (NOT (COALESCE(task_type, 'agent') = 'script' AND target_instance_id IS NULL)
+              AND JSON_CONTAINS(resource_scope, CAST(? AS JSON), '$.instanceIds'))`, [id, String(id)]);
       await c.execute(`UPDATE cron_runs r JOIN cron_jobs j ON j.id = r.job_id
         SET r.status = 'cancelled', r.error_code = 'INSTANCE_REMOVED'
         WHERE r.status = 'queued' AND (j.target_instance_id = ?
-          OR JSON_CONTAINS(j.resource_scope, CAST(? AS JSON), '$.instanceIds'))`, [id, String(id)]);
+          OR (NOT (COALESCE(j.task_type, 'agent') = 'script' AND j.target_instance_id IS NULL)
+              AND JSON_CONTAINS(j.resource_scope, CAST(? AS JSON), '$.instanceIds')))`, [id, String(id)]);
       await c.execute(`UPDATE workflow_jobs w JOIN cron_runs r ON BINARY r.run_id = BINARY w.id
         SET w.state = 'cancelled', w.last_error = 'INSTANCE_REMOVED'
         WHERE w.job_type = 'cron.execute' AND w.state IN ('queued','retry')

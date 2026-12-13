@@ -5,7 +5,6 @@
  */
 
 import { databaseMonitoringOnly } from '../../../monitoring/hertzbeat/database-snapshots.js';
-import { hertzBeatMonitoringCutoverEnabled } from '../../../monitoring/hertzbeat/cutover.js';
 import type { ActorContext } from '../../../auth/actor-context.js';
 import { encryptData } from '../../../db-connection.js';
 import { authorizeDatabaseTarget } from '../../../security/database-target-policy.js';
@@ -138,11 +137,7 @@ export const updateDbConfigTool: AnyAgentTool = {
     }
 
     let updateSubmitted = false;
-    let configCommitted = false;
-    let credentialCommitted = false;
     let instanceId = 0;
-    let updatedFields: string[] = [];
-    let verificationStage: 'decrypt' | 'connect' | undefined;
     try {
       // 1. 显式 ID 只更新该行。名称必须在 trim 后唯一确定一个可用实例。
       // environment 是要写入的新环境，不能用来挑选现有行。
@@ -220,47 +215,16 @@ export const updateDbConfigTool: AnyAgentTool = {
           return { success: false, status: 'error', error: '更新结果未确认，请先核对实例配置', errorCode: 'UPDATE_FAILED', details: { instanceId, retryable: false }, next_actions: ['先对账确认更新结果，再决定后续操作；不要盲目重试'] };
         }
       }
-      updatedFields = Object.keys(updateData);
-      credentialCommitted = typedArgs.credential_ref !== undefined;
-      configCommitted = true;
+      const updatedFields = Object.keys(updateData);
 
-      // 4. 只有连接字段变更才验证。取回 null 时测试没有执行，不能记成测试失败。
-      let connectionTested = false;
-      let connectionSuccess = false;
-      let connectionTestOutcome: 'not_required' | 'unavailable' | 'failed' | 'passed' = 'not_required';
-
-      const connectionChanged = typedArgs.host !== undefined || typedArgs.port !== undefined
-        || typedArgs.username !== undefined || typedArgs.credential_ref !== undefined;
-      if (connectionChanged && !hertzBeatMonitoringCutoverEnabled()) {
-        verificationStage = 'decrypt';
-        const decrypted = await instanceDatabaseService.getInstanceWithDecryptedPassword(instanceId);
-        if (!decrypted) {
-          connectionTestOutcome = 'unavailable';
-        } else {
-          verificationStage = 'connect';
-          connectionTested = true;
-          const testResult = await instanceDatabaseService.testConnection({
-            db_type: decrypted.db_type,
-            host: typedArgs.host ?? decrypted.host,
-            port: typedArgs.port ?? decrypted.port,
-            username: typedArgs.username ?? decrypted.username,
-            password: decrypted.password,
-            database: decrypted.database_name || undefined,
-          });
-          connectionSuccess = testResult.success === true;
-          connectionTestOutcome = connectionSuccess ? 'passed' : 'failed';
-        }
-      }
-
-      const warning = connectionTestOutcome === 'failed'
-        ? '配置已保存，但新连接测试失败'
-        : connectionTestOutcome === 'unavailable'
-          ? '配置已保存，但未能执行连接测试'
-          : undefined;
+      // 连接验证由监控任务试采完成，更新配置不再从 Slide 直连验证。
+      const connectionTested = false;
+      const connectionSuccess = false;
+      const connectionTestOutcome = 'not_required' as const;
 
       return {
         success: true,
-        status: warning ? 'warning' : 'success',
+        status: 'success',
         data: {
           instanceId,
           updatedFields,
@@ -268,14 +232,9 @@ export const updateDbConfigTool: AnyAgentTool = {
           connectionTested,
           connectionSuccess,
           connectionTestOutcome,
-          ...(warning ? { warning } : {}),
         },
-        next_actions: connectionTestOutcome === 'failed'
-          ? ['配置已保存，不要再次提交本次更新；调用 slide_test_connection 单独验证连接']
-          : connectionTestOutcome === 'unavailable'
-            ? ['配置已保存，不要再次提交本次更新；连接测试未执行，调用 slide_test_connection 单独验证连接']
-            : [],
-        summary: warning ?? `✅ 成功更新实例配置：${updatedFields.join(', ')}`,
+        next_actions: [],
+        summary: `✅ 成功更新实例配置：${updatedFields.join(', ')}`,
         details: {
           instanceId,
           updatedFields,
@@ -286,9 +245,6 @@ export const updateDbConfigTool: AnyAgentTool = {
       };
     } catch {
       // 异常原文可能含已保存的凭据，不能进入结果、审计或下一步建议。
-      if (configCommitted) {
-        return savedConfigVerificationWarning(instanceId, updatedFields, verificationStage ?? 'decrypt', credentialCommitted);
-      }
       return {
         success: false,
         status: 'error',
@@ -302,45 +258,6 @@ export const updateDbConfigTool: AnyAgentTool = {
 };
 
 // ============== 辅助函数 ==============
-
-/** 持久化已经完成。验证异常单独标出，不把更新说成失败，也不建议重放。 */
-function savedConfigVerificationWarning(
-  instanceId: number,
-  updatedFields: string[],
-  stage: 'decrypt' | 'connect',
-  credentialConsumed: boolean,
-): ToolResult {
-  const verificationText = stage === 'connect'
-    ? '连接验证异常'
-    : '读取已保存配置以验证连接时发生异常';
-  const warning = `配置已保存。${verificationText}，与配置是否已保存无关。不要再次提交本次更新。`;
-  return {
-    success: true,
-    status: 'warning',
-    summary: warning,
-    data: {
-      instanceId,
-      updatedFields,
-      configSaved: true,
-      connectionTested: stage === 'connect',
-      connectionSuccess: false,
-      verification: { status: 'error', stage },
-      warning,
-    },
-    details: {
-      instanceId,
-      updatedFields,
-      configCommitted: true,
-      configSaved: true,
-      retryable: false,
-      credentialConsumed,
-    },
-    next_actions: [
-      '配置已保存，不要再次提交本次更新，不要申请新凭据重放同一更新',
-      '调用 slide_test_connection 单独验证连接',
-    ],
-  };
-}
 
 /**
  * 按 trim 后的名称选择唯一可用实例。多环境同名不取第一条。

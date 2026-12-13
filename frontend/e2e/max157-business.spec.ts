@@ -128,8 +128,8 @@ test('real resource overview/navigation, database help and diagnosis evidence/re
   await capture(page, 'navigation-overview-1280-dark');
   await page.goto(`${env.url}/instances-db`); const metrics = page.locator('resource-metrics-table');
   await expect(metrics).toContainText('合成资源');
-  await expect(metrics.locator('th')).toHaveText(['选择', '序号', '实例', '地址', '版本', '监控状态', '最近有效样本', '操作']);
-  await expect(metrics.locator('tbody tr').first().locator('.actions button')).toHaveText(['详情', '编辑', '测试', '删除']);
+  await expect(metrics.locator('th')).toHaveText(['序号', '实例', '地址', '版本', '监控状态', '最近有效样本', '操作']);
+  await expect(metrics.locator('tbody tr').first().locator('.actions button')).toHaveText(['详情', '编辑', '删除']);
   const help = metrics.getByRole('button', { name: '数据库大小说明', exact: true });
   await expect(help).toHaveCount(0);
   await page.locator('instances-page').getByRole('button', { name: '列设置', exact: true }).click();
@@ -137,9 +137,9 @@ test('real resource overview/navigation, database help and diagnosis evidence/re
   await expect(sizeColumn).not.toBeChecked();
   await sizeColumn.check();
   await metrics.getByRole('button', { name: '完成', exact: true }).click();
-  await expect(metrics.locator('th')).toHaveText(['选择', '序号', '实例', '地址', '版本', '监控状态', '最近有效样本', '操作', '数据库大小 ⓘ']);
+  await expect(metrics.locator('th')).toHaveText(['序号', '实例', '地址', '版本', '监控状态', '最近有效样本', '操作', '数据库大小 ⓘ']);
   await help.click();
-  await expect(metrics.locator('app-dialog[title="数据库大小：支持范围与统计口径"]')).toContainText('Redis 内存不计为磁盘大小');
+  await expect(metrics.locator('app-dialog[title="数据库大小：支持范围与统计口径"]')).toContainText('MySQL 统计采集账号可见的非系统库表与索引的估算空间');
   await capture(page, 'database-help-1280-dark'); await page.keyboard.press('Escape'); await expect(help).toBeFocused();
   await capture(page, 'database-1280-dark');
   await page.goto(`${env.url}/resource-diagnosis?resourceType=instance&resourceId=101`);

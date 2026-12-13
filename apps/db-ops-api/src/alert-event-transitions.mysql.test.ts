@@ -71,45 +71,36 @@ describe.skipIf(!port)('event transitions / isolated MySQL', () => {
     const app = Fastify();
     // Execute the actual server route registrations without booting unrelated jobs or user services.
     const source = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
-    const routes = source.slice(source.indexOf("  fastify.post('/api/alerts/events/:id/investigate'"), source.indexOf("  if (!hertzBeatMonitoringCutover) fastify.post('/api/alerts/aggregate'"));
+    const routes = source.slice(source.indexOf("  fastify.put('/api/alerts/events/:id'"), source.indexOf('  const startWorkers = async (startup: WorkerStartup) => {'));
     expect(routes).toContain('/verify-recovery');
     expect(routes).toContain('/postmortem');
-    const register = new Function('fastify', 'verifyToken', 'requirePermission', 'requireAlertEventAccess', 'alertEventService', 'strictBody', transpileModule(routes, {}).outputText);
-    register(app, async (request: any) => { request.user = { userId: 77 }; }, () => async () => {}, async () => true, service, strictBody);
+    const register = new Function('fastify', 'verifyToken', 'requirePermission', 'requireAlertEventAccess', 'SLIDE_MONITORING_CUTOVER', transpileModule(routes, {}).outputText);
+    register(app, async (request: any) => { request.user = { userId: 77 }; }, () => async () => {}, async () => true, 'SLIDE_MONITORING_CUTOVER');
     return app;
   }
 
-  it('HTTP routes preserve authenticated actor for investigate, resolve, verify and close; retries return 409', async () => {
-    const app = await routeApp();
-    try {
-      for (const [action, payload] of [['investigate', undefined], ['resolve', { resolution_notes: 'fixed' }], ['verify-recovery', { reason: 'manual check' }], ['close', undefined]] as const) {
-        const response = await app.inject({ method: 'POST', url: `/api/alerts/events/${eventId}/${action}`, payload });
-        expect(response.statusCode).toBe(200);
-        expect(response.json().success).toBe(true);
-        const conflict = await app.inject({ method: 'POST', url: `/api/alerts/events/${eventId}/${action}`, payload });
-        expect(conflict.statusCode).toBe(409);
-        if (action === 'verify-recovery' || action === 'close') expect(conflict.json()).toMatchObject({ success: false, error: expect.any(String) });
-      }
-      const postmortemUrl = `/api/alerts/events/${eventId}/postmortem`;
-      const invalid = await app.inject({ method: 'POST', url: postmortemUrl, payload: { postmortem: 'wrong', extra: true } });
-      expect(invalid.statusCode).toBe(400);
-      expect(invalid.json()).toMatchObject({ error: expect.any(String) });
-      const report = await app.inject({ method: 'POST', url: postmortemUrl, payload: { postmortem: 'reviewed recovery' } });
-      expect(report.statusCode).toBe(200);
-      expect(report.json()).toEqual({ success: true });
-      const state = await snapshot();
-      expect(state.event.status).toBe('closed');
-      expect(state.logs.map(log => log.actor_id)).toEqual([77, 77, 77, 77, 77]);
-      expect(state.logs.at(-1)?.details).toMatchObject({ action: 'postmortem_added', postmortem: 'reviewed recovery' });
-    } finally { await app.close(); }
-  });
-
-  it.each([null, 1, {}, '', ' ', 'x'.repeat(1025)])('HTTP rejects invalid manual basis before mutating', async reason => {
-    await resolved();
+  it('HTTP archive mutation and deletion routes return 409 SLIDE_MONITORING_CUTOVER without modifying database state', async () => {
     const before = await snapshot();
     const app = await routeApp();
     try {
-      expect((await app.inject({ method: 'POST', url: `/api/alerts/events/${eventId}/verify-recovery`, payload: { reason } })).statusCode).toBe(400);
+      const requests = [
+        { method: 'PUT' as const, url: `/api/alerts/events/${eventId}`, payload: { title: 'mutated' } },
+        { method: 'DELETE' as const, url: `/api/alerts/events/${eventId}` },
+        { method: 'POST' as const, url: `/api/alerts/events/${eventId}/assign`, payload: { user_id: 77 } },
+        { method: 'POST' as const, url: `/api/alerts/events/${eventId}/investigate` },
+        { method: 'POST' as const, url: `/api/alerts/events/${eventId}/note`, payload: { note: 'blocked' } },
+        { method: 'POST' as const, url: `/api/alerts/events/${eventId}/rca` },
+        { method: 'POST' as const, url: `/api/alerts/events/${eventId}/resolve`, payload: { resolution_notes: 'fixed' } },
+        { method: 'POST' as const, url: `/api/alerts/events/${eventId}/verify-recovery`, payload: { reason: 'manual check' } },
+        { method: 'POST' as const, url: `/api/alerts/events/${eventId}/close` },
+        { method: 'POST' as const, url: `/api/alerts/events/${eventId}/postmortem`, payload: { postmortem: 'reviewed recovery' } },
+      ];
+      for (const req of requests) {
+        const response = await app.inject(req);
+        expect(response.statusCode, `${req.method} ${req.url}`).toBe(409);
+        expect(response.headers['cache-control']).toBe('private, no-store');
+        expect(response.json()).toEqual({ error: 'SLIDE_MONITORING_CUTOVER' });
+      }
       expect(await snapshot()).toEqual(before);
     } finally { await app.close(); }
   });

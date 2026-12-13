@@ -64,12 +64,12 @@ export class MetricSchedulerLifecycle {
   }
 
   status() {
-    const cutover = this.options.scheduledEnabled === false;
-    const scheduled = !cutover && this.options.enabled;
+    const scheduledDisabled = this.options.scheduledEnabled === false;
+    const scheduled = !scheduledDisabled && this.options.enabled;
     return { enabled: scheduled, running: this.started && !this.stopped && scheduled,
-      ...(cutover ? { monitoring_cutover: true, manual_collection_enabled: this.options.enabled } : {}),
+      ...(scheduledDisabled ? { manual_collection_enabled: this.options.enabled } : {}),
       tick_in_flight: Boolean(this.pending),
-      configuration: cutover ? 'SLIDE_HERTZBEAT_MONITORING_CUTOVER' : 'METRICS_COLLECTION_ENABLED' };
+      configuration: scheduledDisabled ? 'HERTZBEAT_MONITORING' : 'METRICS_COLLECTION_ENABLED' };
   }
 
   async stop(): Promise<boolean> {

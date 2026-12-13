@@ -1,4 +1,3 @@
-import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
 import { enqueueNotificationTransition } from './notification-transition.js';
 import { maintenanceAt } from './maintenance-intervals.js';
 import { manualSilenceBlocksNotification } from './alert-silence-service.js';
@@ -80,15 +79,6 @@ class AlertEventService {
         JSON.stringify({ configuration: snapshot, opening: evidence })]);
       await connection.execute("INSERT INTO alert_event_logs(event_id,action,details) VALUES(?,'note_added',?)", [eventId,
         JSON.stringify({ action:'trigger_opened', episode_id:next.episode_id, ...evidence })]);
-      if (maintenance.state !== 'inactive' || manualSilenceSuppressed || hertzBeatMonitoringCutoverEnabled()) return;
-      // Reuse the existing routing, workflow outbox and delivery idempotency key.
-      const [channels] = await connection.execute<mysql.RowDataPacket[]>('SELECT id,config,delivery_start_at FROM notification_channels WHERE enabled=1');
-      const deliveryChannels = channels.map(row => ({ ...row, config: typeof row.config === 'string' ? JSON.parse(row.config) : row.config }));
-      const alert = { id: result.alertId, level:severity, created_at: new Date(next.opened_at) };
-      await new NotificationDispatchScheduler({ getPendingAlerts: async () => [alert],
-        getEnabledChannels: async () => deliveryChannels as any },
-      { routeAlert: (a, cs) => notificationService.routeAlert(a as any, cs as any) },
-      new MysqlWorkflowStore(() => connection as any)).enqueuePending();
       return;
     }
     if (previous.state === 'open' && next.state === 'closed') {

@@ -7,7 +7,6 @@ import { aiAnalysisDatabaseService } from '../ai-analysis-database-service.js';
 import { resourceDiagnosticService, type ResourceDiagnosticService } from './resource-diagnostic-service.js';
 import type { ResourceRef, ResourceType } from './types.js';
 import { analysisAuthorizationVersion } from '../analysis/analysis-identity.js';
-import { hertzBeatMonitoringCutoverEnabled } from '../monitoring/hertzbeat/cutover.js';
 
 export interface ResourceAgentDiagnosisResult {
   success: boolean;
@@ -67,8 +66,7 @@ export class ResourceAgentDiagnosisService {
 
   async diagnose(actor: ActorContext, ref: ResourceRef, retryOf?: number): Promise<ResourceAgentDiagnosisResult> {
     const evidence = await this.dependencies.evidence.diagnose(actor, ref);
-    const monitoring = hertzBeatMonitoringCutoverEnabled() ? ':hertzbeat' : '';
-    const cacheKey = `${this.cachePrefix(actor, ref)}${this.dependencies.now().toISOString().slice(0, 13)}${monitoring}`;
+    const cacheKey = `${this.cachePrefix(actor, ref)}${this.dependencies.now().toISOString().slice(0, 13)}:hertzbeat`;
     const accepted = await this.dependencies.dispatch({
       type: 'resource_diagnosis', resourceType: ref.type as ResourceType, resourceId: ref.id,
       ...dispatchSubjectFields(ref), cacheKey, sessionKey: `resource-diagnosis-${ref.type}-${ref.id}`,

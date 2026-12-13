@@ -57,8 +57,13 @@ const bindingMatch = (keys: readonly Buffer[]) =>
   keys.length ? `(a.binding_key IN (${placeholders(keys)}) AND a.verification_pending <> ${alertAssociationBlocked})` : 'FALSE';
 const windowFilter = 'AND a.started_ms < ? AND (a.ended_ms IS NULL OR a.ended_ms > ?)';
 
-export function canReadEvent(actor: ActorContext, code = 'alert:view'): boolean {
-  return actor.principalKind !== 'service' && hasPermission(new Set(actor.permissions), code);
+export function canReadEvent(
+  actor: ActorContext,
+  code = 'alert:view',
+  options?: { allowService?: boolean },
+): boolean {
+  return (options?.allowService === true || actor.principalKind !== 'service')
+    && hasPermission(new Set(actor.permissions), code);
 }
 
 type EventResource = NonNullable<HertzBeatEventItem['resource']>;

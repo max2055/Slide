@@ -6,7 +6,6 @@ import { resourceMetricRead } from './metrics/consumers/resource-api.js';
 import type { ConsumerMetric } from './metrics/consumers/service.js';
 import { canReadResource } from './resources/resource-service.js';
 import { assertWorkflowActive } from './workflows/execution-context.js';
-import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
 import { readReportMonitoring, reportMonitoringLabels, reportTaskLabels, type ReportMonitoring } from './monitoring/hertzbeat/report-monitoring.js';
 /**
  * Server Report Service
@@ -264,121 +263,18 @@ export class ServerReportService {
       : (await serverDatabaseService.getAllServers({ strict: true })).filter(server => canReadServer(server.id));
     if (userActor?.resourceBoundary && !servers.length) throw new PolicyError('POLICY_FORBIDDEN', 403);
 
-    // Fetch latest metrics per server.
+    // Fetch latest metrics per server from HertzBeat monitoring.
     const serverEntries: ServerReportEntry[] = [];
-    const useHertzBeat = hertzBeatMonitoringCutoverEnabled();
 
     for (const server of servers) {
-      if (useHertzBeat) {
-        assertWorkflowActive();
-        const monitoring = await readReportMonitoring({ type: 'server', id: server.id }, 'server_health', userActor);
-        serverEntries.push(monitoringEntry(server, monitoring));
-        continue;
-      }
-      const semantic = await resourceMetricRead(userActor ?? {
-        userId: 0, username: 'server-report', roles: [], permissions: ['servers:view'], instanceScopes: {},
-        sessionVersion: 0, requestId: `server-report:${server.id}`,
-      }, { type: 'server', id: server.id }, {}, userActor ? metricConsumerService : internalMetricConsumerService, [NETWORK_EVENT_METRIC]);
-      const now = this.now().getTime();
-      const current = (timestamp: number) => Number.isFinite(timestamp) && timestamp <= now && now - timestamp <= REPORT_MAX_SAMPLE_AGE_MS;
-      const latest = new Map<string, (typeof semantic.metrics)[number]>();
-      for (const row of semantic.metrics) {
-        const identity = JSON.stringify([row.metric_id, Object.entries(row.dimensions).sort()]);
-        const earlier = latest.get(identity);
-        if (!earlier || Date.parse(row.recorded_at ?? '') > Date.parse(earlier.recorded_at ?? '')) latest.set(identity, row);
-      }
-      let cpu: number | null = null;
-      let memory: number | null = null;
-      let load: number | null = null;
-      let maxDisk: number | null = null;
-      let latestRecordedAt: number | null = null;
-      for (const row of latest.values()) {
-        const timestamp = Date.parse(row.recorded_at ?? '');
-        if (!current(timestamp) || row.freshness !== 'fresh' || row.quality.status !== 'good'
-          || !row.value || !('value' in row.value)) continue;
-        const value = Number(row.value.value);
-        if (!Number.isFinite(value) || value < 0) continue;
-        const singleton = Object.keys(row.dimensions).length === 0;
-        if (row.metric_id === 'linux.cpu.user_system_percent' && row.unit === '%' && singleton) {
-          cpu = value;
-        } else if (row.metric_id === 'linux.memory.used_percent' && row.unit === '%' && singleton) {
-          memory = value;
-        } else if (row.metric_id === 'linux.load.one_minute' && row.unit === '1' && singleton) {
-          load = value;
-        } else if (row.metric_id === 'linux.filesystem.used_ratio' && row.unit === '1' && row.dimensions.mount && value <= 1) {
-          maxDisk = Math.max(maxDisk ?? 0, value * 100);
-        } else {
-          continue;
-        }
-        latestRecordedAt = Math.max(latestRecordedAt ?? timestamp, timestamp);
-      }
-
-      const cpu_score = scorePercentile(cpu);
-      const memory_score = scorePercentile(memory);
-      const disk_score = scorePercentile(maxDisk);
-      const load_score = scoreLoad(load);
-      const checkedAt = server.last_check_at ? new Date(server.last_check_at).getTime() : NaN;
-      const reachability_score = current(checkedAt) ? scoreReachability(server.status) : null;
-      const network = reportNetwork(semantic.semantic_metrics?.metrics.find(metric => metric.definition.id === NETWORK_EVENT_METRIC), current);
-      if (network.recordedAt !== null) latestRecordedAt = Math.max(latestRecordedAt ?? network.recordedAt, network.recordedAt);
-      const weighted: Array<[number | null, number]> = [
-        [reachability_score, 30],
-        [cpu !== null ? cpu_score : null, 12.5],
-        [memory !== null ? memory_score : null, 12.5],
-        [maxDisk !== null ? disk_score : null, 20],
-        [network.score, 15],
-        [load !== null ? load_score : null, 10],
-      ];
-      const knownWeight = weighted.reduce((sum, [score, weight]) => score === null ? sum : sum + weight, 0);
-      const hasHealthEvidence = weighted.slice(1).some(([score]) => score !== null);
-      const overall_score = knownWeight > 0 && hasHealthEvidence
-        ? Math.round(weighted.reduce((sum, [score, weight]) => score === null ? sum : sum + score * weight, 0) / knownWeight)
-        : 0;
-      const rawStatus: ServerReportEntry['health_status'] = !hasHealthEvidence || knownWeight === 0
-        ? 'unknown' : overall_score >= 80 ? 'healthy' : overall_score >= 60 ? 'warning' : 'critical';
-      // Missing disk mount observations cannot confirm healthy; critical/warning mount pressure caps status.
-      const health_status: ServerReportEntry['health_status'] = rawStatus === 'healthy' && maxDisk === null
-        ? 'warning'
-        : maxDisk !== null && maxDisk >= 90
-          ? 'critical'
-          : maxDisk !== null && maxDisk >= 80 && rawStatus === 'healthy'
-            ? 'warning'
-            : rawStatus;
-
-      serverEntries.push({
-        semantic_metrics: semantic.semantic_metrics,
-        host: server.host,
-        label: server.label,
-        status: server.status,
-        cpu_score,
-        memory_score,
-        disk_score,
-        load_score,
-        reachability_score,
-        network_score: network.score,
-        io_score: null,
-        health_status,
-        metrics_fresh: latestRecordedAt !== null,
-        metrics_recorded_at: latestRecordedAt === null ? null : new Date(latestRecordedAt).toISOString(),
-        overall_score,
-        metrics_summary: {
-          cpu_usage_pct: cpu,
-          memory_usage_pct: memory,
-          disk_usage_pct: maxDisk !== null ? Math.round(maxDisk * 100) / 100 : null,
-          load_1min: load,
-          network_errors: null,
-          network_drops: null,
-          network_errors_per_second: network.errorsPerSecond,
-          network_drops_per_second: network.dropsPerSecond,
-          // Normal metric reads have no comparable disk-busy measurement for a report score.
-          disk_io_time_ms: null,
-        },
-      });
+      assertWorkflowActive();
+      const monitoring = await readReportMonitoring({ type: 'server', id: server.id }, 'server_health', userActor);
+      serverEntries.push(monitoringEntry(server, monitoring));
     }
 
     // Sort by overall_score ascending (worst first)
     serverEntries.sort((a, b) => (a.overall_score ?? -1) - (b.overall_score ?? -1));
-    if (useHertzBeat && userActor) {
+    if (userActor) {
       const live = await actorContextService.revalidateActor(userActor, userActor.requestId);
       if (servers.some(server => !canReadResource(live, { type: 'server', id: server.id }))) throw new PolicyError('POLICY_FORBIDDEN', 403);
     }

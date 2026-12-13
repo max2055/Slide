@@ -94,10 +94,11 @@ describe('manual fault diagnosis route contract', () => {
     expect(reanalyze).not.toMatch(/faultDiagnosisService\.diagnoseInstance\(\s*existing\.instance_id\s*,\s*['"]manual['"]/);
   });
 
-  it('keeps automatic diagnosis exclusively behind a typed workflow registered before the worker starts', () => {
+  it('retires automatic fault diagnosis behind a typed workflow registered before the worker starts', () => {
     const registration = 'registerWorkflowHandlers(workflowRegistry, {';
     const registrationSource = readFileSync(resolve(sourceRoot, 'workflows/register-workflow-handlers.ts'), 'utf8');
-    expect(registrationSource).toMatch(/registry\.register\('fault\.diagnose-unhealthy', async \(_payload, job\) => monitoringCutover\s*\? monitoringCutoverCompletion\(job\.type\)\s*:\s*completion\(job\.type, await faultDiagnosisService\.diagnoseUnhealthyInstances\(\)\)\)/);
+    expect(registrationSource).toContain("'fault.diagnose-unhealthy'");
+    expect(registrationSource).toContain('monitoringCutoverCompletion(job.type)');
     const registryConstruction = 'const workflowRegistry = new JobRegistry();';
     const workerConstruction = 'const workflowRuntime = new BoundedWorkflowRuntime';
     const workerStart = 'workflowTimer = setInterval';
@@ -113,8 +114,7 @@ describe('manual fault diagnosis route contract', () => {
       const matches = readFileSync(path, 'utf8').match(/\bdiagnoseUnhealthyInstances\b/g) ?? [];
       return matches.length > 0 ? [{ file: relative(sourceRoot, path), references: matches.length }] : [];
     });
-    // One dependency declaration and one invocation, both confined to the registrar.
-    expect(references).toEqual([{ file: 'workflows/register-workflow-handlers.ts', references: 2 }]);
+    expect(references).toEqual([]);
   });
 
   it('migrates and recovery-seeds only the legacy fault diagnosis row to the typed handler', () => {

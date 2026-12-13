@@ -54,10 +54,13 @@ describe('generated public API contract', () => {
     expect(document.components.schemas.QueueObservation.properties.quality).toBeDefined();
     expect(buildClientTypes()).toContain('export interface QueueObservation');
   });
-  it('documents manual event confirmation, conflict retries and the closing prerequisite', () => {
+  it('documents archived event transition retirement and retains recovery request schema', () => {
     const document = buildOpenApiDocument() as any;
     for (const action of ['investigate', 'resolve', 'verify-recovery', 'close']) {
-      expect(document.paths[`/api/alerts/events/{id}/${action}`]?.post.responses).toHaveProperty('409');
+      const op = document.paths[`/api/alerts/events/{id}/${action}`]?.post;
+      expect(op?.deprecated).toBe(true);
+      expect(op?.responses).not.toHaveProperty('200');
+      expect(op?.responses['409']?.content?.['application/json']?.schema?.properties?.error?.const).toBe('SLIDE_MONITORING_CUTOVER');
     }
     expect(document.paths['/api/alerts/events/{id}/verify-recovery'].post.description).toContain('manual');
     expect(document.paths['/api/alerts/events/{id}/close'].post.description).toContain('confirmation');
@@ -254,8 +257,6 @@ describe('generated public API contract', () => {
       '/api/platform/system-events/{id}/investigation',
       '/api/platform/system-events/{id}/verifications',
       '/api/resources',
-      '/api/resources/instance/{id}/hertzbeat',
-      '/api/resources/instance/{id}/hertzbeat/query',
       '/api/resources/metrics/summary',
       '/api/resources/overview',
       '/api/resources/{kind}/hertzbeat/monitoring-summary',
@@ -382,10 +383,11 @@ describe('generated public API contract', () => {
 
     const repin = operation('/api/metrics/templates/{templateId}/repin', 'post');
     expect(repin.operationId).toBe('repinMetricTemplateVersion');
+    expect(repin.deprecated).toBe(true);
     expect(repin.security).toEqual([{ bearerAuth: [] }]);
     expect(repin.requestBody.content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateRepinBody');
-    expect(repin.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateRepinResponse');
-    expect(repin.responses).toHaveProperty('422');
+    expect(repin.responses).not.toHaveProperty('200');
+    expect(repin.responses['409'].content['application/json'].schema.properties.error.const).toBe('SLIDE_MONITORING_CUTOVER');
 
     const status = operation('/api/metrics/template-bindings/{type}/{id}', 'get');
     expect(status.operationId).toBe('getMetricTemplateBinding');
@@ -397,32 +399,42 @@ describe('generated public API contract', () => {
       ['preview', 'previewMetricTemplateBinding', 'TemplateBindingRequest'],
       ['trial', 'trialMetricTemplateBinding', 'TemplateTrialRequest'],
       ['apply', 'applyMetricTemplateBinding', 'TemplateBindingApplyRequest'],
+      ['probe', 'probeMetricTemplateBindingCapabilities', 'TemplateBindingRequest'],
+      ['unbind-preview', 'previewMetricTemplateUnbind', 'TemplateUnbindPreviewRequest'],
+      ['collect', 'collectMetricTemplateBindingNow', 'TemplateCollectRequest'],
     ];
     for (const [suffix, operationId, request] of flow) {
       const route = operation(`/api/metrics/template-bindings/{type}/{id}/${suffix}`, 'post');
       expect(route.operationId).toBe(operationId);
+      expect(route.deprecated).toBe(true);
       expect(route.security).toEqual([{ bearerAuth: [] }]);
       expect(route.parameters.map((parameter: any) => [parameter.name, parameter.in, parameter.required]))
         .toEqual(resourceParameters);
       expect(route.requestBody.content['application/json'].schema.$ref).toBe(`#/components/schemas/${request}`);
+      expect(route.responses).not.toHaveProperty('200');
       expect(route.responses).toHaveProperty('403');
-      expect(route.responses).toHaveProperty('422');
-      // Preview takes no resource lock, so it has no busy collision.
-      expect(route.responses['409'] !== undefined, suffix).toBe(suffix !== 'preview');
+      expect(route.responses['409'].content['application/json'].schema.properties.error.const).toBe('SLIDE_MONITORING_CUTOVER');
     }
-    expect(operation('/api/metrics/template-bindings/{type}/{id}/preview', 'post')
-      .responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateBindingPreview');
-    expect(operation('/api/metrics/template-bindings/{type}/{id}/trial', 'post')
-      .responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateTrialResponse');
-    expect(operation('/api/metrics/template-bindings/{type}/{id}/apply', 'post')
-      .responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateBindingApplyResponse');
 
-    const collect = operation('/api/metrics/template-bindings/{type}/{id}/collect', 'post');
-    expect(collect.operationId).toBe('collectMetricTemplateBindingNow');
-    expect(collect.security).toEqual([{ bearerAuth: [] }]);
-    expect(collect.requestBody.content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateCollectRequest');
-    expect(collect.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateCollectResponse');
-    expect(collect.responses).toHaveProperty('409');
+    // Cross-check every POST path under template/discovery/template-governance/template-events in OpenAPI:
+    // all of them are retired in production (installLegacyMetricWriteRetirement) and must NOT advertise 200.
+    for (const path of documented) {
+      const postOp = document.paths[path]?.post;
+      if (!postOp) continue;
+      expect(postOp.deprecated, `POST ${path} deprecated`).toBe(true);
+      expect(postOp.responses, `POST ${path} no 200`).not.toHaveProperty('200');
+      expect(
+        postOp.responses['409']?.content?.['application/json']?.schema?.properties?.error?.const,
+        `POST ${path} 409 cutover`,
+      ).toBe('SLIDE_MONITORING_CUTOVER');
+    }
+
+    // Cron draft SQL test endpoint is also retired with DATABASE_INVESTIGATION_ONLY.
+    const cronDraftTest = document.paths['/api/cron/scripts/test'].post;
+    expect(cronDraftTest.deprecated).toBe(true);
+    expect(cronDraftTest.responses).not.toHaveProperty('200');
+    expect(cronDraftTest.responses['409'].content['application/json'].schema.properties.error.const).toBe('DATABASE_INVESTIGATION_ONLY');
+
     const collectTask = operation('/api/metrics/template-bindings/{type}/{id}/collect/{key}', 'get');
     expect(collectTask.operationId).toBe('getMetricTemplateCollectionTask');
     expect(collectTask.parameters.map((parameter: any) => [parameter.name, parameter.in, parameter.required]))

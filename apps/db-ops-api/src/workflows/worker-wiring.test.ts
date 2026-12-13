@@ -16,14 +16,10 @@ it('retains server lifecycle ownership and orders assembly before runtime creati
     'new MysqlWorkflowStore(() => dbConnection.getPool() as any)',
     'notificationWorkflowStore = workflowStore',
     'new JobRegistry()',
-    'new NotificationDispatchScheduler(',
-    'new CapacityConsistencyMonitor(',
     'registerWorkflowHandlers(workflowRegistry, {',
     'new BoundedWorkflowRuntime(',
     'stopWorkflow = async () => await workflowRuntime.shutdown()',
-    'await startup.step(() => notificationDispatchReconciler.ensure(startup.signal))',
     'await startup.step(() => enqueueReportSchedule())',
-    'await startup.step(() => workflowStore.enqueue(createCapacityConsistencyJob(slot)))',
     'registerCronRunHandler(workflowRegistry',
     'await startup.step(() => cronManager!.start())',
     'workflowTimer = setInterval(',
@@ -38,7 +34,6 @@ it('retains server lifecycle ownership and orders assembly before runtime creati
   expect(server).not.toContain('workflowRegistry.register(');
   expect(server).not.toContain('monitorCollector.start()');
   expect(server).not.toContain('networkDeviceCollector.start()');
-  expect(server).toContain('startup.step(() => notificationDispatchReconciler.ensure(startup.signal))');
   expect(server).toContain('void workflowRuntime.runOnce');
   expect(server).toContain("}, 1_000);");
   expect(server).toContain('recovery.ready && dispatchAvailable');
@@ -46,8 +41,8 @@ it('retains server lifecycle ownership and orders assembly before runtime creati
   const close = server.slice(server.indexOf('const stopWorkers ='), server.indexOf('const readiness ='));
   for (const marker of [
     'clearInterval(workflowTimer)', 'waitForDrain(stopWorkflow)',
-    'monitorCollector.stop()', 'networkDeviceCollector.stop()', 'configBackupScheduler.stop()',
-    'alertEngine.stopEvaluationLoop()', 'alertEscalationService.stop()', 'stopSessionCleanup()',
+    'configBackupScheduler.stop()',
+    'stopSessionCleanup()',
     'promptManager.stopWatch()', 'cronManager?.stop()', 'disposeAgentEngine()',
     'maintenanceWindowService.stopCacheRefresh()',
   ]) expect(close).toContain(marker);

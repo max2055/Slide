@@ -9,6 +9,7 @@ import { CronJobConfig, CronJobLog, CronJobParam } from './types';
 import type { CronRun } from './cron-run-store.js';
 import { validateCronTimeoutSeconds } from '../adapter/runtime-policy.js';
 import { DATABASE_LOG_COLLECTION_DESCRIPTION, DATABASE_LOG_COLLECTION_HANDLER } from './database-log-collection.js';
+import { isSlideMonitoringCronHandler } from '../monitoring/hertzbeat/cutover.js';
 
 type CronCancellationReceipt = Pick<CronRun, 'runId' | 'triggeredBy' | 'startedAt' | 'runnerFinishedAt' | 'errorCode'>;
 
@@ -139,6 +140,10 @@ export class CronJobDatabaseService {
       if (data.enabled !== undefined) {
         updates.push('enabled = ?');
         values.push(data.enabled ? 1 : 0);
+        if (!data.enabled) {
+          updates.push('next_run_at = ?');
+          values.push(null);
+        }
       }
 
       if (data.task_type !== undefined) {
@@ -218,7 +223,7 @@ export class CronJobDatabaseService {
       const defaults: Array<{name: string; task_description: string; cron_expr: string; handler_key?: string; description?: string; enabled?: boolean}> = [
         { name: 'TopSQL 自动分析', cron_expr: '*/10 * * * * *', task_description: 'Every 10 seconds, scan all active database instances for slow queries with average execution time >= 10 seconds. For each new slow query found, perform an automated AI analysis to identify optimization opportunities. Skip queries that have already been analyzed within the last 30 minutes. Call slide_complete_cron with your findings summary.', description: '自动分析慢查询并给出优化建议' },
         { name: '告警 RCA 分析', cron_expr: '*/10 * * * * *', task_description: 'Every 10 seconds, check for new alerts created within the last 30 seconds. For each alert matching configured severity levels and active time windows, perform automated root cause analysis. Call slide_complete_cron with the RCA findings.', description: '对告警进行根因分析' },
-        { name: '故障自动诊断', cron_expr: '0 * * * * *', handler_key: 'fault.diagnose-unhealthy', task_description: 'Every 60 seconds, diagnose database instances that are reporting unhealthy status. For each affected instance, run comprehensive diagnostics: health check, performance analysis, connection check. Generate a diagnostic report. Call slide_complete_cron when diagnosis is complete.', description: '自动诊断不健康实例' },
+        { name: '故障自动诊断', cron_expr: '0 * * * * *', handler_key: 'fault.diagnose-unhealthy', task_description: 'Every 60 seconds, diagnose database instances that are reporting unhealthy status. For each affected instance, run comprehensive diagnostics: health check, performance analysis, connection check. Generate a diagnostic report. Call slide_complete_cron when diagnosis is complete.', description: '自动诊断不健康实例', enabled: false },
         { name: '容量数据采集', cron_expr: '0 */5 * * * *', task_description: 'Every 5 minutes, collect capacity metrics from all active database instances. For each instance, query total storage size in GB, number of databases, and number of tables per database. Call slide_complete_cron with capacity summary.', description: '定期采集容量数据' },
         { name: 'Schema 快照采集', cron_expr: '30 */30 * * * *', task_description: 'Every 30 minutes, collect complete schema snapshots from all active database instances. Detect and report schema changes since the last snapshot. Call slide_complete_cron with schema change summary.', description: '定期采集Schema快照' },
         { name: '索引信息采集', cron_expr: '15,45 * * * *', task_description: 'Every 30 minutes at :15 and :45, collect index information from all active database instances. Gather index names, columns, types, and usage statistics. Call slide_complete_cron with the index inventory results.', description: '定期采集索引信息' },
@@ -233,9 +238,10 @@ export class CronJobDatabaseService {
       ];
 
       for (const d of defaults) {
+        const defaultEnabled = d.enabled ?? (Boolean(d.handler_key) && !isSlideMonitoringCronHandler(d.handler_key));
         await pool.execute(
           'INSERT INTO cron_jobs (name, task_description, cron_expr, handler_key, timezone, description, timeout_seconds, enabled, principal_type, identity_status, resource_scope, identity_audit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [d.name, d.task_description, d.cron_expr, d.handler_key ?? null, 'Asia/Shanghai', d.description || null, 300, d.enabled ?? Boolean(d.handler_key), d.handler_key ? 'system-maintenance' : 'user', d.handler_key ? 'bound' : 'owner-required', JSON.stringify({ version: 1, targetInstanceId: null, instanceIds: [], serverIds: [], networkDeviceIds: [] }), JSON.stringify({ source: 'trusted-seed', capability: d.handler_key ?? null })]
+          [d.name, d.task_description, d.cron_expr, d.handler_key ?? null, 'Asia/Shanghai', d.description || null, 300, defaultEnabled, d.handler_key ? 'system-maintenance' : 'user', d.handler_key ? 'bound' : 'owner-required', JSON.stringify({ version: 1, targetInstanceId: null, instanceIds: [], serverIds: [], networkDeviceIds: [] }), JSON.stringify({ source: 'trusted-seed', capability: d.handler_key ?? null })]
         );
       }
       console.log(`[CronJobService] Seeded ${defaults.length} default cron jobs`);
@@ -248,6 +254,7 @@ export class CronJobDatabaseService {
     name: string;
     task_description: string;
     cron_expr: string;
+    enabled?: boolean;
     task_type?: 'script' | 'agent';
     script_id?: number;
     script_binding?: CronJobConfig['script_binding'];
@@ -283,7 +290,7 @@ export class CronJobDatabaseService {
           data.resource_scope ? JSON.stringify(data.resource_scope) : null,
           data.owner_user_id ? 'bound' : 'owner-required',
           data.identity_audit ? JSON.stringify(data.identity_audit) : null,
-          data.owner_user_id ? 1 : 0,
+          data.owner_user_id ? (data.enabled === false ? 0 : 1) : 0,
         ]
       ) as any;
       return (result as any).insertId;
@@ -355,7 +362,7 @@ export class CronJobDatabaseService {
   /**
    * 更新下次执行时间
    */
-  async updateNextRun(id: number, nextRunAt: Date): Promise<boolean> {
+  async updateNextRun(id: number, nextRunAt: Date | null): Promise<boolean> {
     const pool = this.getPool();
     if (!pool) return false;
 

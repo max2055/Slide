@@ -1,58 +1,7 @@
 import { Type, type Static } from '@sinclair/typebox';
 
-export const hertzBeatGroup = 'connection_db';
-export const hertzBeatField = 'active';
-export const hertzBeatLabel = 'db_name';
-
-export const hertzBeatFields = [
-  { name: hertzBeatLabel, type: 1, label: true },
-  { name: hertzBeatField, type: 0, label: false },
-] as const;
-
 const strict = { additionalProperties: false };
 const timestamp = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
-const origin = Type.Union([Type.String(), Type.Null()]);
-const latestField = Type.Union(hertzBeatFields.map(field => Type.Object({
-  name: Type.Literal(field.name), type: Type.Literal(field.type), label: Type.Literal(field.label),
-}, strict)));
-
-export const HertzBeatPilotAvailability = Type.Object({ viewerOrigin: Type.String() }, {
-  ...strict, $id: 'HertzBeatPilotAvailability',
-});
-
-export const HertzBeatPilotQuery = Type.Union([
-  Type.Object({ operation: Type.Literal('latest'), group: Type.Literal(hertzBeatGroup) }, strict),
-  Type.Object({
-    operation: Type.Literal('history'), group: Type.Literal(hertzBeatGroup), field: Type.Literal(hertzBeatField),
-    range: Type.Union([Type.Literal('1h'), Type.Literal('6h'), Type.Literal('1d')]),
-  }, strict),
-], { $id: 'HertzBeatPilotQuery' });
-
-const latestData = Type.Object({
-  time: Type.Union([timestamp, Type.Null()]),
-  staleAfterMs: Type.Union([Type.Integer({ minimum: 0 }), Type.Null()], {
-    description: 'Sample age limit in milliseconds. Zero means paused or down. Null means freshness is unknown.',
-  }),
-  fields: Type.Array(latestField),
-  valueRows: Type.Array(Type.Object({
-    labels: Type.Object({ [hertzBeatLabel]: Type.Optional(Type.String()) }, strict),
-    values: Type.Array(Type.Object({ origin }, strict)),
-  }, strict)),
-}, strict);
-
-const historyData = Type.Object({
-  values: Type.Record(Type.String(), Type.Array(Type.Object({ time: timestamp, origin }, strict))),
-}, strict);
-
-export const HertzBeatPilotResult = Type.Object({
-  code: Type.Literal(0),
-  data: Type.Union([latestData, historyData]),
-}, { ...strict, $id: 'HertzBeatPilotResult' });
-
-export type HertzBeatPilotQuery = Static<typeof HertzBeatPilotQuery>;
-export type HertzBeatPilotLatest = Static<typeof latestData>;
-export type HertzBeatPilotHistory = Static<typeof historyData>;
-export type HertzBeatPilotRange = Extract<HertzBeatPilotQuery, { operation: 'history' }>['range'];
 
 const catalogRevision = Type.String({ pattern: '^[a-f0-9]{64}$' });
 const metricId = Type.String({ pattern: '^[a-z][a-z0-9.-]{0,63}$' });
@@ -144,7 +93,7 @@ export const HertzBeatMonitorCard = Type.Object({
 
 export type HertzBeatMonitorCard = Static<typeof HertzBeatMonitorCard>;
 
-export const HertzBeatCapabilities = Type.Object({ monitoringCutover: Type.Boolean(), managedPostgres: Type.Optional(Type.Boolean()), managedMysql84: Type.Optional(Type.Boolean()) }, strict);
+export const HertzBeatCapabilities = Type.Object({ managedPostgres: Type.Optional(Type.Boolean()), managedMysql84: Type.Optional(Type.Boolean()) }, strict);
 
 export const monitoringSummaryMaxResources = 20;
 export const HertzBeatMonitoringSummaryQuery = Type.Object({
@@ -172,7 +121,7 @@ const hertzBeatMonitoringSummaryItem = Type.Object({
 }, strict);
 export const HertzBeatMonitoringSummary = Type.Object({
   items: Type.Array(Type.Union([
-    Type.Object({ source: Type.Union([Type.Literal('slide'), Type.Literal('none')]), id: timestamp }, strict),
+    Type.Object({ source: Type.Literal('none'), id: timestamp }, strict),
     hertzBeatMonitoringSummaryItem,
   ]), { maxItems: monitoringSummaryMaxResources }),
 }, strict);

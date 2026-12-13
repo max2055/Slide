@@ -103,21 +103,42 @@ export class CronExecutor {
           controller.abort(timeoutError);
         }, timeoutSeconds * 1000);
       });
+      const model = this.provider.getDefaultModel();
+      let modelCapabilities: ReturnType<NonNullable<LLMProvider['getModelCapabilities']>> | undefined;
+      try {
+        modelCapabilities = this.provider.getModelCapabilities?.(model);
+      } catch {
+        // Defer invalid model capability errors to AgentRuntime's context validation.
+      }
+      const contextWindowTokens =
+        modelCapabilities?.contextWindowTokens
+        && Number.isSafeInteger(modelCapabilities.contextWindowTokens)
+        && modelCapabilities.contextWindowTokens > 0
+          ? Math.min(200_000, modelCapabilities.contextWindowTokens)
+          : 200_000;
+      const maxTokens = Math.min(
+        4096,
+        ...[
+          modelCapabilities?.preferredOutputTokens,
+          modelCapabilities?.maxOutputTokens,
+          contextWindowTokens > 1025 ? contextWindowTokens - 1025 : undefined,
+        ].filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0),
+      );
       const run = () => this.runner.run({
         initialMessages: [
           { role: 'system', content: this.buildSystemPrompt(taskDescription, outputSchema) },
           { role: 'user', content: taskDescription },
         ] as Message[],
         tools: registry,
-        model: this.provider.getDefaultModel(),
+        model,
         ...runtimeSpec(policy),
         onRuntimeEvent: recordRuntimeEvent,
         maxToolResultChars: this.runtimeLimits.maxToolResultChars,
         temperature: 0.0,
         reasoningEffort: 'medium',
         hook,
-        contextWindowTokens: 200_000,
-        maxTokens: 4096,
+        contextWindowTokens,
+        maxTokens,
         failOnToolError: true,
         sessionKey,
         signal: controller.signal,

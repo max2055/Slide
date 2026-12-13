@@ -49,8 +49,9 @@ export class CronAuthorityService {
     if (job.principal_type !== 'user' || job.identity_status !== 'bound' || !Number.isSafeInteger(job.owner_user_id)
       || Number(job.owner_user_id) <= 0) throw new Error('CRON_OWNER_REQUIRED');
     const scope = validateCronScope(job);
+    const effectiveInstanceIds = job.task_type === 'script' && job.target_instance_id === null ? [] : scope.instanceIds;
     // Copy the ceiling: neither a caller nor another job can mutate this run.
-    const boundary = Object.freeze({ instanceIds: Object.freeze([...scope.instanceIds]),
+    const boundary = Object.freeze({ instanceIds: Object.freeze([...effectiveInstanceIds]),
       serverIds: Object.freeze([...scope.serverIds]), networkDeviceIds: Object.freeze([...scope.networkDeviceIds]) });
     const requestId = `cron:${job.id}:${randomUUID()}`;
     const load = async () => {

@@ -28,6 +28,7 @@ vi.mock('./llm-service', () => ({
 }));
 
 import { approvalService } from './approval-service.js';
+import { databaseService } from './database-service.js';
 import { dbConnection } from './db-connection.js';
 import { sqlExecutor } from './sql-executor.js';
 import { llmService } from './llm-service.js';
@@ -39,6 +40,22 @@ describe('ApprovalService', () => {
     (sqlExecutor.executeSql as ReturnType<typeof vi.fn>).mockReset();
     (llmService.chatWithTracking as ReturnType<typeof vi.fn>).mockReset();
     mockPool.execute.mockResolvedValue([{}, null] as any);
+  });
+
+  it('rejects execute_after_approve before claiming a pending request when persistent connections are disabled', async () => {
+    const disabled = vi.spyOn(databaseService, 'isPersistentConnectionsDisabled').mockReturnValue(true);
+    const onClaimed = vi.fn();
+    try {
+      const result = await approvalService.reviewRequest(1, {
+        action: 'approve', reviewed_by: 9, execute_after_approve: true,
+      }, { onClaimed });
+      expect(result).toEqual({ success: false, error: 'DATABASE_INVESTIGATION_ONLY' });
+      expect(mockPool.execute).not.toHaveBeenCalled();
+      expect(onClaimed).not.toHaveBeenCalled();
+      expect(sqlExecutor.executeSql).not.toHaveBeenCalled();
+    } finally {
+      disabled.mockRestore();
+    }
   });
 
   it('keeps uncertain mutations executing and does not announce lifecycle failure', async () => {

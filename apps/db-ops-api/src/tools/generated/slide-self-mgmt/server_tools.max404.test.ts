@@ -1,88 +1,94 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getServerMetricsTool } from './server_tools.js';
-import { serverDiagnosticService } from '../../../server-diagnostic-service.js';
-import { serverDatabaseService } from '../../../server-database-service.js';
-import { metricConsumerService } from '../../../metrics/consumers/runtime.js';
 import type { ToolExecutionContext } from '../../types.js';
 
-// MAX-404 / #698: exercise the real tool -> diagnostic -> resourceMetricRead path.
-// Only inventory and the formal consumer's storage-facing ports are replaced.
+const hertzbeat = vi.hoisted(() => ({
+  readInvestigationMetrics: vi.fn(),
+  readInvestigationAlerts: vi.fn(),
+  monitoringToolFailure: vi.fn((error: any) => ({
+    success: false,
+    status: 'error',
+    errorCode: error?.code ?? 'HERTZBEAT_MONITORING_FAILED',
+    error: error?.message ?? 'failed',
+  })),
+}));
+
+vi.mock('../../../monitoring/hertzbeat/investigation-monitoring.js', () => hertzbeat);
+
+import { getServerMetricsTool } from './server_tools.js';
+
 const actor = { userId: 1, username: 'metrics-test', roles: [], permissions: ['servers:view'],
   instanceScopes: {}, sessionVersion: 0, requestId: 'max404' };
 const context = { actor } as ToolExecutionContext;
 const recordedAt = '2026-11-12T00:00:00.000Z';
 
 function fixture(ids: string[]) {
-  vi.spyOn(serverDatabaseService, 'getServerById').mockResolvedValue({ id: 3 } as any);
-  const discover = vi.spyOn(metricConsumerService, 'discover').mockResolvedValue({
-    definitions: ids.map(id => ({ id })),
-  } as any);
-  const query = vi.spyOn(metricConsumerService, 'query').mockResolvedValue({
-    metrics: ids.map((id, index) => ({
-      definition: { id, semantic_version: '1.0.0' },
-      series: [{ dimensions: {}, buckets: [{ observed_at: recordedAt,
-        value: { encoding: 'float64', value: index }, unit: 's',
-        quality: { status: 'good' }, freshness: 'fresh' }] }],
-    })),
-  } as any);
-  return { discover, query };
+  hertzbeat.readInvestigationMetrics.mockResolvedValue({
+    status: 'available',
+    source: 'hertzbeat',
+    freshness: recordedAt,
+    metrics: ids.map((id, index) => ({ id, value: index })),
+    gaps: [],
+  });
 }
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => vi.clearAllMocks());
 
 describe('MAX-404 server metric tool names', () => {
-  it.each(['linux.uptime.seconds', 'host.filesystem.used_bytes', 'a0._',
-    `a.${'b'.repeat(126)}`, 'cpu_usage'])('forwards accepted id %s to the formal filter', async metricName => {
-    const canonicalId = metricName === 'cpu_usage' ? 'linux.cpu.user_system_percent' : metricName;
-    const { discover, query } = fixture([canonicalId]);
+  it.each(['linux.uptime.seconds', 'host.filesystem.used_bytes', 'a0._', 'cpu-load',
+    `a.${'b'.repeat(126)}`, 'cpu_usage'])('forwards accepted id %s to HertzBeat investigation metrics', async metricName => {
+    fixture([metricName]);
     const result = await getServerMetricsTool.handler({ serverId: 3, metricName }, context);
     expect(result.success).toBe(true);
-    expect(discover).toHaveBeenCalledWith(actor, { type: 'server', id: 3 });
-    expect(query).toHaveBeenCalledWith(actor, expect.objectContaining({
-      resource: { type: 'server', id: 3 }, metric_ids: [canonicalId],
+    expect(hertzbeat.readInvestigationMetrics).toHaveBeenCalledWith(actor, { type: 'server', id: 3 }, expect.objectContaining({
+      ids: [metricName],
+      limit: 100,
     }));
-    expect(result.data).toMatchObject({ history: [{ metric_name: canonicalId, metric_value: 0 }] });
+    expect(result.data).toMatchObject({ status: 'available', metrics: [{ id: metricName, value: 0 }] });
   });
 
-  it.each(['a', `a${'b'.repeat(127)}`])('accepts service syntax %s while preserving catalog rejection', async metricName => {
-    const { discover, query } = fixture([]);
+  it.each(['a', `a${'b'.repeat(127)}`])('accepts service syntax %s while preserving downstream rejection', async metricName => {
+    hertzbeat.readInvestigationMetrics.mockRejectedValue(Object.assign(new Error('METRIC_REFERENCE_REVIEW_REQUIRED'), {
+      code: 'METRIC_REFERENCE_REVIEW_REQUIRED',
+    }));
     expect(await getServerMetricsTool.handler({ serverId: 3, metricName }, context))
-      .toMatchObject({ success: false, errorCode: 'GET_METRICS_FAILED', error: 'METRIC_REFERENCE_REVIEW_REQUIRED' });
-    expect(discover).toHaveBeenCalled();
-    expect(query).not.toHaveBeenCalled();
+      .toMatchObject({ success: false, errorCode: 'METRIC_REFERENCE_REVIEW_REQUIRED' });
+    expect(hertzbeat.readInvestigationMetrics).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['', 'A', '1abc', '_abc', '.abc', 'cpu-load', 'cpu load', 'cpu/usage',
+  it.each(['', 'A', '1abc', '_abc', '.abc', 'cpu load', 'cpu/usage',
     'cpu;drop', 'cpu\nusage', '指标', `a${'b'.repeat(128)}`, null, 1, {}, []])(
     'rejects illegal input %j before service access', async metricName => {
-      const service = vi.spyOn(serverDiagnosticService, 'getMetricData');
       expect(await getServerMetricsTool.handler({ serverId: 3, metricName }, context))
         .toMatchObject({ success: false, errorCode: 'METRIC_NAME_INVALID' });
-      expect(service).not.toHaveBeenCalled();
+      expect(hertzbeat.readInvestigationMetrics).not.toHaveBeenCalled();
     });
 
-  it('keeps the unfiltered default bounded to 100 returned rows', async () => {
-    const { discover, query } = fixture(Array.from({ length: 120 }, (_, i) => `metric_${i}`));
+  it('keeps the unfiltered default bounded to 100', async () => {
+    fixture(Array.from({ length: 100 }, (_, i) => `metric_${i}`));
     const result = await getServerMetricsTool.handler({ serverId: 3 }, context);
     expect(result.success).toBe(true);
-    expect((result.data as any).history).toHaveLength(100);
-    expect((result.data as any).latest).toHaveLength(100);
-    expect(discover).not.toHaveBeenCalled();
-    expect(query.mock.calls[0][1]).not.toHaveProperty('metric_ids');
+    expect(hertzbeat.readInvestigationMetrics).toHaveBeenCalledWith(actor, { type: 'server', id: 3 }, expect.objectContaining({
+      ids: undefined,
+      limit: 100,
+    }));
   });
 
   it.each([undefined, { actor: { ...actor, permissions: [] } }])(
     'denies missing permissions or actor before service access', async deniedContext => {
-      const service = vi.spyOn(serverDiagnosticService, 'getMetricData');
       expect(await getServerMetricsTool.handler({ serverId: 3, metricName: 'linux.uptime.seconds' },
         deniedContext as ToolExecutionContext)).toMatchObject({ success: false, errorCode: 'RESOURCE_FORBIDDEN' });
-      expect(service).not.toHaveBeenCalled();
+      expect(hertzbeat.readInvestigationMetrics).not.toHaveBeenCalled();
     });
 
   it('continues rejecting an explicit limit above 100', async () => {
-    const service = vi.spyOn(serverDiagnosticService, 'getMetricData');
     expect(await getServerMetricsTool.handler({ serverId: 3, maxRows: 101 }, context))
       .toMatchObject({ success: false, errorCode: 'INVALID_PARAMETER' });
-    expect(service).not.toHaveBeenCalled();
+    expect(hertzbeat.readInvestigationMetrics).not.toHaveBeenCalled();
+  });
+
+  it('rejects 30d range outside HertzBeat retention window', async () => {
+    expect(await getServerMetricsTool.handler({ serverId: 3, range: '30d' }, context))
+      .toMatchObject({ success: false, errorCode: 'HERTZBEAT_RANGE_UNAVAILABLE' });
+    expect(hertzbeat.readInvestigationMetrics).not.toHaveBeenCalled();
   });
 });

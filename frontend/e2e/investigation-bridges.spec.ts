@@ -56,17 +56,21 @@ for (const metric of ["cpu_usage", "slow_queries"])
         return Number(rows[0].n);
       })
       .toBe(1);
-    await page.goto(`${env.url}/alerts`);
-    const list = page.locator("alert-list");
-    const row = list.locator("tr").filter({ hasText: `受控 ${metric} 告警` });
-    await expect(row).toBeVisible();
-    const response = page.waitForResponse(
-      (r) =>
-        r.url().includes(`/api/alerts/${alert}/investigation`) && r.request().method() === "POST",
-    );
-    await row.getByRole("button", { name: "AI", exact: true }).click();
-    const value = await (await response).json();
+    await page.goto(`${env.url}/events?view=history&eventSource=archive`);
+    const feed = page.locator("hertzbeat-event-list");
+    const link = feed.locator(`a[data-event-key="slide:alert:${alert}"]`);
+    await expect(link).toContainText(`受控 ${metric} 告警`);
+    await link.click();
+    await expect(page.locator("alerts-page")).toContainText("历史归档记录（只读）");
+    await expect(page.locator("alerts-page").getByRole("button", { name: "开始 AI 分析" })).toHaveCount(0);
+    const response = await page.request.post(`${env.url}/api/alerts/${alert}/investigation`, {
+      headers: { authorization: `Bearer ${env.token()}` },
+      data: {},
+    });
+    expect(response.status()).toBe(202);
+    const value = await response.json();
     expect(value.investigationId).toBe(receipt.investigationId);
+    await page.goto(`${env.url}/investigations?investigation=${value.investigationId}`);
     await expect(page.locator("investigations-page")).toBeVisible();
     await expect(page.locator(".inv-title-row")).toContainText("已完成");
     expect(new URL(page.url()).searchParams.get("investigation")).toBe(receipt.investigationId);

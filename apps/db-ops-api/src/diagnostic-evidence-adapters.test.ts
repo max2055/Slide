@@ -9,7 +9,8 @@ import {
   instanceDiagnosticContextService,
   safeInstanceMetadataProvider,
 } from './instance-diagnostic-context-service.js';
-import { internalMetricConsumerService as metricConsumerService } from './metrics/consumers/runtime.js';
+import * as monitoring from './monitoring/hertzbeat/investigation-monitoring.js';
+import * as snapshots from './monitoring/hertzbeat/database-snapshots.js';
 import { metricsDatabaseService } from './metrics-database-service.js';
 import { instanceHostService } from './resources/instance-host-service.js';
 
@@ -55,19 +56,18 @@ describe('strict diagnostic evidence reads', () => {
       .rejects.toThrow('LOGS_QUERY_FAILED');
   });
 
-  it('uses strict realtime reads in the production diagnostic context adapter', async () => {
+  it('uses strict HertzBeat realtime reads in the production diagnostic context adapter', async () => {
     vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue(actor);
     vi.spyOn(safeInstanceMetadataProvider, 'getInstance').mockResolvedValue({ id: 7, db_type: 'mysql' });
-    const realtime=vi.spyOn(metricConsumerService,'query').mockRejectedValue(new Error('REALTIME_METRICS_QUERY_FAILED'));
-    vi.spyOn(metricsDatabaseService, 'getSlowQueries').mockResolvedValue([]);
-    vi.spyOn(alertDatabaseService, 'getAlerts').mockResolvedValue({ items: [] });
-    vi.spyOn(databaseLogService, 'getLogs').mockResolvedValue({ logs: [], total: 0 });
+    const realtime = vi.spyOn(monitoring, 'readInvestigationMetrics').mockRejectedValue(new Error('REALTIME_METRICS_QUERY_FAILED'));
+    vi.spyOn(monitoring, 'readInvestigationAlerts').mockResolvedValue({ source: 'hertzbeat', alerts: [], truncated: false, partial: false } as any);
+    vi.spyOn(snapshots, 'readDatabaseSnapshot').mockResolvedValue({ rows: [], observedAt: Date.now() } as any);
     vi.spyOn(databaseStorageDiscoveryService, 'discover').mockResolvedValue({ descriptors: [], gaps: [] });
     vi.spyOn(instanceHostService, 'listHosts').mockResolvedValue([]);
 
     const result = await instanceDiagnosticContextService.collect(actor, 7);
 
-    expect(realtime).toHaveBeenCalledWith(expect.objectContaining({instanceScopes:{7:'read-only'}}),expect.objectContaining({resource:{type:'instance',id:7},view:'all'}));
+    expect(realtime).toHaveBeenCalledWith(expect.objectContaining({ instanceScopes: { 7: 'read-only' } }), { type: 'instance', id: 7 });
     expect(result.database.realtimeMetrics).toBeNull();
     expect(result.gaps).toContainEqual(expect.objectContaining({
       section: 'realtime', code: 'REALTIME_METRICS_QUERY_FAILED',

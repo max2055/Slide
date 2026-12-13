@@ -13,7 +13,7 @@ import { internalMetricConsumerService as metricConsumerService } from './metric
 import { redactSensitiveText } from './security/log-redaction.js';
 import { instanceHostService, type InstanceHostDetail } from './resources/instance-host-service.js';
 import { serverDiagnosticService, type ServerDiagnostics, type DiagnosticSection } from './server-diagnostic-service.js';
-import { investigationMonitoringEnabled, readInvestigationAlerts, readInvestigationMetrics } from './monitoring/hertzbeat/investigation-monitoring.js';
+import { readInvestigationAlerts, readInvestigationMetrics } from './monitoring/hertzbeat/investigation-monitoring.js';
 import { hasInstanceAccess } from './auth/require-instance-access.js';
 
 const SAFE_INSTANCE_METADATA_SQL = `
@@ -668,52 +668,34 @@ const metricEvidenceActor = (id: number): ActorContext => ({userId:0,username:'i
 export const instanceDiagnosticContextService = new InstanceDiagnosticContextService({
   getInstance: async (instanceId) => {
     const instance = await safeInstanceMetadataProvider.getInstance(instanceId);
-    if (!instance || !investigationMonitoringEnabled()) return instance;
+    if (!instance) return instance;
     const { status, health_score, health_status, last_health_check_at, data_size_gb, ...inventory } = instance;
     return inventory;
   },
   getRealtimeMetrics: async (instanceId, actor) => {
-    const resource = { type: 'instance' as const, id: instanceId };
-    if (investigationMonitoringEnabled()) return readInvestigationMetrics(actor, resource);
-    return await metricConsumerService.query(metricEvidenceActor(instanceId), { resource, view: 'all' }) as unknown as Record<string, unknown>;
+    return readInvestigationMetrics(actor, { type: 'instance' as const, id: instanceId });
   },
-  getMetricHistory: async (instanceId, start, end, limit, actor) => {
-    if (investigationMonitoringEnabled()) return [await readInvestigationMetrics(actor, { type: 'instance', id: instanceId },
+  getMetricHistory: async (instanceId, _start, _end, limit, actor) => {
+    return [await readInvestigationMetrics(actor, { type: 'instance', id: instanceId },
       { range: '1d', limit })];
-    return [await metricConsumerService.query(metricEvidenceActor(instanceId), {resource:{type:'instance',id:instanceId},view:'all',
-      from:start.toISOString(),to:end.toISOString(),bucket_ms:Math.max(1000,Math.ceil((end.getTime()-start.getTime())/Math.max(1,limit)))}) as unknown as Record<string,unknown>];
   },
   getAlerts: async (instanceId, limit, actor) => {
-    if (investigationMonitoringEnabled()) {
-      const data = await readInvestigationAlerts(actor, { resource: { type: 'instance', id: instanceId }, limit });
-      return { items: data.alerts, partial: data.partial || data.truncated };
-    }
-    return alertDatabaseService.getAlerts({ instance_id: instanceId, limit, offset: 0, strict: true });
+    const data = await readInvestigationAlerts(actor, { resource: { type: 'instance', id: instanceId }, limit });
+    return { items: data.alerts, partial: data.partial || data.truncated };
   },
-  getLogs: async (instanceId, start, end, limit) => {
-    if (investigationMonitoringEnabled() || await databaseMonitoringOnly(instanceId)) throw new Error('SOURCE_UNAVAILABLE');
-    return await databaseLogService.getLogs(instanceId, {
-      startTime: start.toISOString(),
-      endTime: end.toISOString(),
-      limit,
-      offset: 0,
-      strict: true,
-    }) as unknown as { logs: Array<Record<string, unknown>> }
+  getLogs: async () => {
+    throw new Error('SOURCE_UNAVAILABLE');
   },
   getSlowQueries: async (instanceId, limit, actor) => {
-    if (investigationMonitoringEnabled() || await databaseMonitoringOnly(instanceId)) {
-      const sample = await readDatabaseSnapshot(instanceId, 'topsql', actor);
-      return projectDatabaseRanking(sample.rows).slice(0, limit).map(row => ({ ...row, observed_at: sample.observedAt }));
-    }
-    return await metricsDatabaseService.getSlowQueries(instanceId, limit, { strict: true }) as unknown as Array<Record<string, unknown>>;
+    const sample = await readDatabaseSnapshot(instanceId, 'topsql', actor);
+    return projectDatabaseRanking(sample.rows).slice(0, limit).map(row => ({ ...row, observed_at: sample.observedAt }));
   },
   listHosts: (actor, instanceId) => instanceHostService.listHosts(actor, instanceId),
-  discoverStorage: async (instanceId) => {
-    if (investigationMonitoringEnabled() || await databaseMonitoringOnly(instanceId)) throw new Error('SOURCE_UNAVAILABLE');
-    return databaseStorageDiscoveryService.discover(instanceId);
+  discoverStorage: async () => {
+    throw new Error('SOURCE_UNAVAILABLE');
   },
   collectHostEvidence: (serverId, request) => linuxHostEvidenceService.collectHostEvidence(serverId, request),
   collectServerDiagnostics: (serverId) => instanceServerDiagnostic(serverId),
-}, { reloadActor: actor => actorContextService.revalidateActor(actor, actor.requestId), useHertzBeat: investigationMonitoringEnabled });
+}, { reloadActor: actor => actorContextService.revalidateActor(actor, actor.requestId), useHertzBeat: () => true });
 
 export default instanceDiagnosticContextService;

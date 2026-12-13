@@ -50,7 +50,7 @@ describe.skipIf(!port)('pre-consumption CLI authorization with real SQL/JWT/HTTP
     await rows("INSERT INTO roles(id,name) VALUES(120,'synthetic-global'),(121,'synthetic-server-reader')");
     await rows("INSERT IGNORE INTO permissions(code,name,resource,action) VALUES('*','synthetic all','*','*')");
     await rows("INSERT INTO role_permissions(role_id,permission_id) SELECT 120,id FROM permissions WHERE code='*'");
-    await rows("INSERT INTO role_permissions(role_id,permission_id) SELECT 121,id FROM permissions WHERE code IN ('chat:view','servers:view')");
+    await rows("INSERT INTO role_permissions(role_id,permission_id) SELECT 121,id FROM permissions WHERE code IN ('chat:view','servers:view','alert:view')");
     await rows('INSERT INTO user_roles(user_id,role_id) VALUES(1,120),(7,121)');
     await rows("INSERT INTO servers(id,host,port,label,credential_type,credential_encrypted,host_key_fingerprint,os_type) VALUES(3,'192.168.49.130',22,'synthetic','password','unused',?,'rhel')", [sourceTestConfig().target.hostFingerprint]);
     await rows("INSERT INTO database_instances(id,name,host,port,username,password_encrypted,db_type,status) VALUES(101,'synthetic','127.0.0.1',3308,'unused','unused','mysql','active')");
@@ -60,8 +60,17 @@ describe.skipIf(!port)('pre-consumption CLI authorization with real SQL/JWT/HTTP
     bridge = new InvestigationSessionBridge(() => pool, new InvestigationAuthorization(contexts));
     const service = { ...await contexts.loadInvestigationActorFrom(pool as never, 7, 'service', 1),
       resourceBoundary: { instanceIds: [], serverIds: [3], networkDeviceIds: [] } };
-    const created = await bridge.create(service, { title: 'synthetic original', goal: 'read server3', profileId: 'ops', profileVersion: 1,
-      resources: [{ type: 'server', id: 3, role: 'primary' }], idempotencyKey: randomUUID() }, { message: 'read', idempotencyKey: randomUUID() });
+    const previousCeiling = process.env.INVESTIGATION_SOURCE_TOOL_CEILING;
+    process.env.INVESTIGATION_SOURCE_TOOL_CEILING = 'server-read-v1';
+    let created;
+    try {
+      const initialBridge = new InvestigationSessionBridge(() => pool, new InvestigationAuthorization(contexts));
+      created = await initialBridge.create(service, { title: 'synthetic original', goal: 'read server3', profileId: 'ops', profileVersion: 1,
+        resources: [{ type: 'server', id: 3, role: 'primary' }], idempotencyKey: randomUUID() }, { message: 'read', idempotencyKey: randomUUID() });
+    } finally {
+      if (previousCeiling === undefined) delete process.env.INVESTIGATION_SOURCE_TOOL_CEILING;
+      else process.env.INVESTIGATION_SOURCE_TOOL_CEILING = previousCeiling;
+    }
     config = { ...sourceTestConfig(), database, phase: 'continue', actorId: 1, serviceActorId: 7,
       investigationId: created.investigation.id, requestId: created.acceptance!.requestId };
     await rows("INSERT INTO investigation_members(investigation_id,user_id,role,granted_by,expires_at) VALUES(?,1,'viewer',7,NULL)", [config.investigationId]);
@@ -98,14 +107,14 @@ describe.skipIf(!port)('pre-consumption CLI authorization with real SQL/JWT/HTTP
       expect(result.execution.actor).toEqual({ kind: 'service', id: 7 });
       expect([...result.execution.toolAllowlist].sort()).toEqual([...sourceReadTools].sort());
       expect(result.execution.resourceBoundary).toEqual({ instanceIds: [], serverIds: [3], networkDeviceIds: [] });
-      expect(result.execution.permissions).toEqual(['chat:view', 'servers:view']);
+      expect([...result.execution.permissions].sort()).toEqual(['alert:view', 'chat:view', 'servers:view']);
       expect(await snapshot()).toEqual(before);
       reports.push({ case: 'operator', ...result, tableCount: Object.keys(before).length, unchanged: true });
     } finally { await rows("UPDATE investigation_members SET role='viewer',expires_at=NULL WHERE investigation_id=? AND user_id=1", [config.investigationId]); }
   });
   it('narrows a broader frozen service grant to the source four-tool lane without changing the request', async () => {
     const previousCeiling = process.env.INVESTIGATION_SOURCE_TOOL_CEILING;
-    await rows("INSERT INTO role_permissions(role_id,permission_id) SELECT 121,id FROM permissions WHERE code IN ('metric:view','alert:view')");
+    await rows("INSERT IGNORE INTO role_permissions(role_id,permission_id) SELECT 121,id FROM permissions WHERE code IN ('metric:view','alert:view')");
     try {
       const service = { ...await contexts.loadInvestigationActorFrom(pool as never, 7, 'service', 1),
         resourceBoundary: { instanceIds: [], serverIds: [3], networkDeviceIds: [] } };
@@ -162,7 +171,7 @@ describe.skipIf(!port)('pre-consumption CLI authorization with real SQL/JWT/HTTP
     } finally {
       if (previousCeiling === undefined) delete process.env.INVESTIGATION_SOURCE_TOOL_CEILING;
       else process.env.INVESTIGATION_SOURCE_TOOL_CEILING = previousCeiling;
-      await rows("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=121 AND p.code IN ('metric:view','alert:view')");
+      await rows("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=121 AND p.code='metric:view'");
     }
   });
   it.each(['missing','expired','revoked','wrong-user','wrong-session','expired-jwt','invalid-jwt','disabled-user','resource','service-session','policy-tool','policy-resource'])('rejects %s without any durable write', async kind => {

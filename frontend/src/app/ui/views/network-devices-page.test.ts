@@ -248,18 +248,17 @@ describe('SNMP editor credential intent', () => {
     { snmpVersion: 3, authProtocol: 'MD5' },
   ])('blocks incomplete modification %j before PUT', async changes => {
     const element = await editor(); element.form = { ...element.form, ...changes };
-    element.editorTab = 'collection';
     await element.saveDevice();
-    expect(element.editorTab).toBe('basic');
     expect(element.formError).toMatch(/SNMP/);
     expect(authFetch.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
   });
-  it('retains credentials after saving nondefault security settings in the same editor', async () => {
+  it('retains credentials when saving nondefault security settings and subsequent metadata edits', async () => {
     const element = await editor();
     element.form = { ...element.form, username: 'monitor', securityLevel: 'noAuthNoPriv' };
-    await element.saveDevice(true);
-    element.form = { ...element.form, username: '', authSecret: '', privacySecret: '' };
-    await element.saveDevice(true);
+    await element.saveDevice();
+    await element.openEdit(device);
+    element.form = { ...element.form, site: 'dc-b', username: '', authSecret: '', privacySecret: '' };
+    await element.saveDevice();
     expect(element.formError).toBeNull();
     const writes = authFetch.mock.calls.filter(([, init]) => init?.method === 'PUT');
     expect(writes).toHaveLength(2);

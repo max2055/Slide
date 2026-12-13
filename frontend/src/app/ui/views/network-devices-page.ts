@@ -2,7 +2,6 @@ import { monitoringFilter, monitoringOptions } from '../components/resource-moni
 import { captureListReturn, restoredListState } from '../components/resource-detail-context.js';
 import { hasListPermission } from '../components/resource-list-access.js';
 import { readCurrentPermissions } from '../permissions.js';
-import "../components/resource-collection-section.js";
 import "../components/resource-editor-shell.js";
 import "../components/resource-metrics-table.js";
 import type { ResourceMetricsTable } from "../components/resource-metrics-table.js";
@@ -62,7 +61,6 @@ const deleteReceiptUnknown = "删除结果尚未确认，请刷新列表核对�
 
 @customElement("network-devices-page")
 export class NetworkDevicesPage extends LitElement {
-  @property({ attribute: false }) slideMonitoring = true;
   createRenderRoot() { return this; }
 
   @state() private searchResultCount = 0;
@@ -89,8 +87,6 @@ export class NetworkDevicesPage extends LitElement {
   @state() private formError: string | null = null;
   @state() private showSshPrivateKey = false;
 
-  @state() private editorTab = "basic";
-  @state() private connectionPending = false;
   @state() private metricRefreshVersion = 0;
   @state() private metricsLoading = false;
   @state() private canManageDeviceEditor = false;
@@ -171,8 +167,6 @@ export class NetworkDevicesPage extends LitElement {
             await editor?.updateComplete;
             if (request !== this.inventoryRequest) return;
             this.renderRoot.querySelector<HTMLElement>('.credential-section h3')?.focus();
-          } else {
-            this.editorTab = 'collection';
           }
         }
       }
@@ -205,7 +199,6 @@ export class NetworkDevicesPage extends LitElement {
 
   private openCreate() {
     this.showSshPrivateKey = false;
-    this.editorTab = "basic"; this.connectionPending = true;
     this.editingId = null;
     this.savedSnmpVersion = null;
     this.savedSnmpSettings = EMPTY_FORM;
@@ -216,7 +209,6 @@ export class NetworkDevicesPage extends LitElement {
 
   private openEdit(device: NetworkDevice) {
     this.showSshPrivateKey = false;
-    this.editorTab = "basic";
     this.editingId = device.id;
     this.savedSnmpVersion = device.snmpVersion ?? 2;
     this.savedSnmpSettings = EMPTY_FORM;
@@ -239,18 +231,12 @@ export class NetworkDevicesPage extends LitElement {
       vendor: device.vendor === "cisco" ? "cisco" : "huawei",
     };
     this.formError = null;
-    this.connectionPending = false;
     this.showDialog = true;
   }
 
   private closeDialog() {
     if (this.saving || this.testing || this.testingSsh) return;
-    this.confirmEditorLeave(() => { void this.finishCloseDialog(); });
-  }
-
-  private confirmEditorLeave(action: () => void) {
-    const section = this.renderRoot.querySelector<import('../components/resource-collection-section.js').ResourceCollectionSection>('resource-collection-section');
-    if (section) { this.editorTab = 'collection'; section.confirmDiscard(action); } else action();
+    void this.finishCloseDialog();
   }
   private async finishCloseDialog() {
     this.showSshPrivateKey = false;
@@ -265,7 +251,6 @@ export class NetworkDevicesPage extends LitElement {
   }
 
   private updateForm<K extends keyof DeviceForm>(key: K, value: DeviceForm[K]) {
-    this.connectionPending = true;
     this.form = { ...this.form, [key]: value };
   }
 
@@ -346,10 +331,8 @@ export class NetworkDevicesPage extends LitElement {
     };
   }
 
-  private async saveDevice(configureCollection = false) {
+  private async saveDevice() {
     if (this.saving) return;
-    // The editor leave guard may have selected collection; credential errors belong here.
-    this.editorTab = "basic";
     if (!this.form.name.trim() || !this.form.host.trim()) {
       this.formError = "名称和主机不能为空";
       return;
@@ -376,16 +359,9 @@ export class NetworkDevicesPage extends LitElement {
         const body = await responseBody(response);
         throw new Error(String(body.error || "保存网络设备失败"));
       }
-      const savedId = this.editingId ?? Number((await response.json()).id);
-      if (configureCollection) {
-        this.editingId = savedId;
-        this.savedSnmpVersion = this.form.snmpVersion;
-        this.savedSnmpSettings = { securityLevel: this.form.securityLevel, authProtocol: this.form.authProtocol, privacyProtocol: this.form.privacyProtocol };
-        this.connectionPending = false;
-        this.editorTab = 'collection';
-      } else await this.finishCloseDialog();
+      await this.finishCloseDialog();
       await this.loadDevices();
-      showToast('连接信息已保存；采集配置需单独检查并发布', 'success');
+      showToast('连接信息已保存', 'success');
     } catch (error) {
       this.formError = error instanceof Error ? error.message : "保存网络设备失败";
     } finally {
@@ -531,9 +507,9 @@ export class NetworkDevicesPage extends LitElement {
 
   private renderDialog() {
     if (!this.showDialog) return nothing;
-    return html`<resource-editor-shell .heading=${this.editingId ? "编辑网络设备" : "添加网络设备"} .caption=${`${this.form.label || this.form.name || '新资源'} · ${this.form.vendor} · ${this.form.host}`} .activeTab=${this.editorTab} .busy=${this.saving} .slideMonitoring=${this.slideMonitoring}
-      @editor-close=${this.closeDialog} @editor-tab-change=${(event: CustomEvent<string>) => { this.editorTab = event.detail; }}>
-      ${this.editingId ? html`<button slot="actions" class="btn btn-ghost" @click=${() => this.confirmEditorLeave(() => this.navigate(this.editingId!))}>查看资源详情 ↗</button>` : nothing}
+    return html`<resource-editor-shell .heading=${this.editingId ? "编辑网络设备" : "添加网络设备"} .caption=${`${this.form.label || this.form.name || '新资源'} · ${this.form.vendor} · ${this.form.host}`} .busy=${this.saving}
+      @editor-close=${this.closeDialog}>
+      ${this.editingId ? html`<button slot="actions" class="btn btn-ghost" @click=${() => this.navigate(this.editingId!)}>查看资源详情 ↗</button>` : nothing}
       <app-card slot="basic"><h2 slot="header">连接与识别</h2><div class="device-form">
         <section class="device-form-section">
           <div class="section-heading">
@@ -587,11 +563,8 @@ export class NetworkDevicesPage extends LitElement {
         ${this.formError ? html`<div class="form-error" role="alert">${this.formError}</div>` : nothing}
       </div>
       <div slot="footer" class="dialog-actions"><div class="dialog-test-actions"><button class="btn" type="button" @click=${this.testConnection} .disabled=${this.testing || this.testingSsh}>${this.testing ? "探测中…" : `测试 SNMPv${this.form.snmpVersion === 2 ? "2c" : "3"}`}</button><button class="btn" type="button" @click=${this.testSshConnection} .disabled=${this.testing || this.testingSsh}>${this.testingSsh ? "测试中…" : "测试 SSH"}</button></div><span class="dialog-spacer" aria-hidden="true"></span><button class="btn" type="button" @click=${this.closeDialog}>取消</button>
-        ${this.slideMonitoring ? html`<button class="btn" type="button" @click=${() => this.saveDevice(true)} .disabled=${this.saving}>保存连接并配置采集</button>` : nothing}
-        <button class="btn-primary" type="button" @click=${() => this.confirmEditorLeave(() => void this.saveDevice())} .disabled=${this.saving}>${this.saving ? "保存中…" : "保存"}</button></div>
+        <button class="btn-primary" type="button" @click=${() => void this.saveDevice()} .disabled=${this.saving}>${this.saving ? "保存中…" : "保存"}</button></div>
       </app-card>
-      ${this.slideMonitoring ? html`<div slot="collection"><resource-collection-section mode="edit" resourceType="network_device" .resourceId=${this.editingId ?? 0} .connectionPending=${this.connectionPending}></resource-collection-section>
-        ${this.connectionPending ? html`<button class="btn-primary" .disabled=${this.saving} @click=${() => this.saveDevice(true)}>保存连接并配置采集</button>` : nothing}</div>` : nothing}
     </resource-editor-shell>`;
   }
 
@@ -664,7 +637,7 @@ export class NetworkDevicesPage extends LitElement {
           <select class="resource-filter" aria-label="Slide 连接状态（登记）筛选" .value=${this.connectionFilter} @change=${(e: Event) => (this.connectionFilter = (e.target as HTMLSelectElement).value)}>
             <option value="all">全部 Slide 连接状态（登记）</option><option value="online">在线</option><option value="offline">离线</option><option value="unreachable">不可达</option><option value="error">异常</option>
           </select>
-          <select class="resource-filter" aria-label="监控状态筛选" .value=${monitoringFilter(this.statusFilter, this.slideMonitoring)} @change=${(e: Event) => (this.statusFilter = monitoringFilter((e.target as HTMLSelectElement).value))}>${monitoringOptions(this.slideMonitoring).map(([key, label]) => html`<option value=${key}>${label}</option>`)}</select>
+          <select class="resource-filter" aria-label="监控状态筛选" .value=${monitoringFilter(this.statusFilter)} @change=${(e: Event) => (this.statusFilter = monitoringFilter((e.target as HTMLSelectElement).value))}>${monitoringOptions().map(([key, label]) => html`<option value=${key}>${label}</option>`)}</select>
           <div class="toolbar-actions">
               <button class="btn resource-action" type="button" aria-haspopup="dialog" @click=${this.openColumnSettings} .disabled=${filtered.length === 0}>列设置</button>
             ${this.activeFilterCount > 0 ? html`<button class="btn-ghost resource-filter-reset" type="button" @click=${this.resetFilters}>重置筛选</button>` : nothing}
@@ -677,7 +650,7 @@ export class NetworkDevicesPage extends LitElement {
           ${this.activeFilterCount > 0 ? html`<span class="resource-filter-state">已启用 ${this.activeFilterCount} 项筛选</span>` : nothing}
         </div>
         ${filtered.length
-          ? html`<resource-metrics-table resourceType="network_device" .slideMonitoring=${this.slideMonitoring} .statusFilter=${monitoringFilter(this.statusFilter, this.slideMonitoring)} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.search} .columns=${this.columns()} .entries=${this.rows()} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this.navigate(e.detail.id)}></resource-metrics-table>`
+          ? html`<resource-metrics-table resourceType="network_device" .statusFilter=${monitoringFilter(this.statusFilter)} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.search} .columns=${this.columns()} .entries=${this.rows()} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this.navigate(e.detail.id)}></resource-metrics-table>`
           : this.devices.length > 0
             ? html`<div style="text-align:center;padding-bottom:var(--space-lg);">
                 <app-empty-state title="当前条件无匹配的网络设备" description=${`已纳管 ${this.devices.length} 台网络设备，但当前站点或连接状态筛选无匹配结果。`} icon="search"></app-empty-state>

@@ -55,6 +55,7 @@ export class AlertDetailModal extends LitElement {
   @property() diagnosisError: string | null = null;
   @property({ type: Array }) analysisHistory: any[] = [];
   @property({ type: Boolean }) analysisHistoryLoading = false;
+  @property({ type: Boolean }) archived = false;
 
   private _emit(name: string, detail?: any) {
     this.dispatchEvent(new CustomEvent(name, { detail, bubbles: true, composed: true }));
@@ -86,10 +87,11 @@ export class AlertDetailModal extends LitElement {
     const analysisRunning = isAnalyzing && this.diagnosisStatus === 'running';
     const analysisComplete = isAnalyzing && this.diagnosisStatus === 'completed';
     const analysisFailed = isAnalyzing && this.diagnosisStatus === 'failed';
-    const canAnalyze = a.severity !== 'info' && !analysisRunning;
+    const canAnalyze = !this.archived && a.severity !== 'info' && !analysisRunning;
 
     return html`
       <app-dialog size="lg" .open=${this.open} title="告警详情" @app-dialog-close=${() => this._emit('close')}>
+        ${this.archived ? html`<p role="status" style="margin:0 0 var(--space-md);padding:var(--space-sm) var(--space-md);background:var(--bg-elevated);border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--muted);font-size:var(--text-sm);">迁移前的 Slide 历史归档记录（只读），不可确认、修改、删除或发起新的旧版分析。</p>` : nothing}
         <!-- Header -->
         <div style="margin-bottom:var(--space-lg);">
           <div style="display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap;">
@@ -109,7 +111,7 @@ export class AlertDetailModal extends LitElement {
           ${a.threshold_value != null ? html`<span style="color:var(--muted);">阈值</span><span>${a.threshold_value}</span>` : nothing}
           ${eventId ? html`<span style="color:var(--muted);">关联事件</span><a href=${`/events?view=aggregate&eventId=${eventId}`}>事件 #${eventId}</a>` : nothing}
           ${a.template_event_id ? html`<span style="color:var(--muted);">规则来源</span>
-            <template-event-evidence .eventId=${a.template_event_id} .alertId=${a.id}></template-event-evidence>` : nothing}
+            <template-event-evidence .eventId=${a.template_event_id} .alertId=${a.id} .archived=${this.archived}></template-event-evidence>` : nothing}
           <span style="color:var(--muted);">描述</span><span style="line-height:1.5;">${a.message || '—'}</span>
         </div>
 
@@ -127,6 +129,7 @@ export class AlertDetailModal extends LitElement {
         </div>
 
         <!-- AI Analysis Section -->
+        ${this.archived ? nothing : html`
         <div style="margin-bottom:var(--space-lg);padding:var(--space-md);border:1px solid var(--border);border-radius:var(--radius-md);">
           <div style="font-weight:600;font-size:var(--text-md);margin-bottom:var(--space-md);">AI 根因分析</div>
           ${analysisRunning ? html`
@@ -152,6 +155,7 @@ export class AlertDetailModal extends LitElement {
           `}
           ${canAnalyze ? html`<button class="btn-primary" @click=${() => this._emit('alert-rca', { id: a.id })} style="margin-top:var(--space-sm);width:100%;justify-content:center;display:flex;align-items:center;gap:var(--space-sm);padding:var(--space-sm) var(--space-md);border:none;border-radius:var(--radius-sm);font-size:var(--text-sm);font-weight:500;cursor:pointer;background:var(--accent-solid);color:var(--accent-solid-foreground);">开始 AI 分析</button>` : ''}
         </div>
+        `}
 
         <!-- Analysis History -->
         <div style="border-top:1px solid var(--border);padding-top:12px;">

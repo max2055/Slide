@@ -21,8 +21,8 @@ try {
   const key = `qualification-stability:${randomUUID()}`;
   const store = new MysqlWorkflowStore(() => pool as any);
   await Promise.all(Array.from({ length: 20 }, () => store.enqueue({
-    id: randomUUID(), type: 'notification.deliver', schemaVersion: 1,
-    payload: { alertId: 1, channelId: 1 }, idempotencyKey: key,
+    id: randomUUID(), type: 'report.notify', schemaVersion: 1,
+    payload: { reportId: 1, channelId: 1 }, idempotencyKey: key,
   })));
   const [rows] = await pool.query<Array<{ count: number }>>('SELECT COUNT(*) AS count FROM workflow_jobs WHERE idempotency_key = ?', [key]);
   if (Number(rows[0]?.count) !== 1) throw new Error(`expected one idempotent workflow job, got ${rows[0]?.count}`);
@@ -36,7 +36,7 @@ try {
   // --baseline allows this identical harness to run against the exact pre-change main.
   const baseline = process.argv.includes('--baseline');
   const worker = new WorkerRuntime(store, randomUUID());
-  const jobs = ['report.schedule', 'notification.deliver', 'capacity.collect'].map(type => ({
+  const jobs = ['report.schedule', 'report.notify', 'capacity.collect'].map(type => ({
     id: randomUUID(), type, schemaVersion: 1, payload: { instanceId: 1 },
     idempotencyKey: randomUUID(), availableAt: new Date(Date.now() - 1000),
   }));
@@ -72,7 +72,7 @@ try {
     if (!baseline) {
       before = await store.observeQueue();
       assert.equal(before.types.find(t => t.jobType === 'report.schedule')?.running, 1);
-      for (const type of ['notification.deliver', 'capacity.collect']) {
+      for (const type of ['report.notify', 'capacity.collect']) {
         assert.equal(before.types.find(t => t.jobType === type)?.ready, 1);
       }
     }
@@ -84,14 +84,14 @@ try {
     assert.equal(await report, 'completed');
     assert.equal(completed.length, 3, 'all types eventually start; no starvation for this finite load');
     assert.equal(peakActive, 1, 'same-resource side effects must remain serial');
-    for (const type of ['notification.deliver', 'capacity.collect']) {
+    for (const type of ['report.notify', 'capacity.collect']) {
       assert.ok(startedAt[type] - enqueuedAt[type] >= 9000, 'must reproduce slow-report blocking');
     }
     if (!baseline) {
       after = await store.observeQueue();
       assert.ok(jobs.every(j => !after!.types.some(t => t.jobType === j.type)));
       const groups = platformLogs.query({ component: 'queue' }).groups;
-      for (const type of ['notification.deliver', 'capacity.collect']) {
+      for (const type of ['report.notify', 'capacity.collect']) {
         assert.ok(groups.some(g => g.jobType === type && g.eventType === 'job.wait' && (g.maxDurationMs ?? 0) >= 9000));
       }
       assert.ok(groups.some(g => g.jobType === 'report.schedule' && g.eventType === 'job.executed' && (g.maxDurationMs ?? 0) >= 9900));

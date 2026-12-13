@@ -5,14 +5,11 @@ import { assertWorkflowActive } from './workflows/execution-context.js';
  * 报表生成服务
  */
 import { reportDatabaseService, Report, ReportType, ReportFormat } from './report-database-service';
-import { metricsDatabaseService, type SlowQueryReportRecord } from './metrics-database-service';
 import { instanceDatabaseService } from './instance-database-service';
 import { ActorAuthenticationError, actorContextService, type ActorContext } from './auth/actor-context.js';
 import { PolicyError } from './metrics/policy/model.js';
 import { hasHertzBeatResourceGrant } from './monitoring/hertzbeat/resource-access.js';
-import { hertzBeatMonitoringCutoverEnabled } from './monitoring/hertzbeat/cutover.js';
 import { readReportMonitoring, reportMonitoringLabels, reportTaskLabels, type ReportMonitoring } from './monitoring/hertzbeat/report-monitoring.js';
-import { internalMetricConsumerService as metricConsumerService, authenticatedMetricConsumerService, operationalSource } from './metrics/consumers/runtime.js';
 import ejs from 'ejs';
 import path from 'path';
 import fs from 'fs';
@@ -59,10 +56,6 @@ function metricReportActor(instanceId: number): ActorContext {
   };
 }
 
-function semanticValue(value: unknown): string {
-  return value === null ? 'null' : JSON.stringify(value);
-}
-
 function generateMonitoringHTML(title: string, instanceName: string, generatedAt: string, monitoring: ReportMonitoring): string {
   const escape = ejs.escapeXML;
   const rows = monitoring.samples.map(sample => `<tr>
@@ -80,7 +73,9 @@ function generateMonitoringHTML(title: string, instanceName: string, generatedAt
     </body></html>`;
 }
 
-type DisplaySlowQuery = Pick<SlowQueryReportRecord, 'sql_text' | 'avg_time_ms'> & {
+type DisplaySlowQuery = {
+  sql_text: string;
+  avg_time_ms: number | null;
   execution_count: number | string | null;
   rows_examined: number | null; max_time_ms?: number | null; min_time_ms?: number | null; total_time_ms?: number | null;
 };
@@ -91,66 +86,6 @@ async function assertReportInstanceAccess(instanceId: number, actor?: ActorConte
   const live = await actorContextService.revalidateActor(actor, actor.requestId);
   const ref = { resourceKind: 'instance' as const, resourceId: instanceId };
   if (!hasHertzBeatResourceGrant(actor, ref) || !hasHertzBeatResourceGrant(live, ref)) throw new PolicyError('POLICY_FORBIDDEN', 403);
-}
-
-function generateSemanticMetricHTML(
-  title: string,
-  instanceName: string,
-  generatedAt: string,
-  semantic: Awaited<ReturnType<typeof metricConsumerService.query>>,
-): string {
-  const rows = semantic.metrics.flatMap(metric => metric.series.length
-    ? metric.series.flatMap(series => series.buckets.map(bucket => `<tr>
-        <td>${ejs.escapeXML(metric.definition.id)}</td>
-        <td>${ejs.escapeXML(bucket.unit)}</td>
-        <td><code>${ejs.escapeXML(JSON.stringify(series.dimensions))}</code></td>
-        <td><code>${ejs.escapeXML(semanticValue(bucket.value))}</code></td>
-        <td>${ejs.escapeXML(bucket.quality.status)}</td>
-        <td>${ejs.escapeXML(bucket.quality.reason)}</td>
-        <td>${ejs.escapeXML(bucket.freshness)}</td>
-        <td>${bucket.coverage}</td>
-        <td><code>${ejs.escapeXML(JSON.stringify(bucket.sources))}</code></td>
-      </tr>`))
-    : [`<tr>
-        <td>${ejs.escapeXML(metric.definition.id)}</td>
-        <td>${ejs.escapeXML(metric.definition.unit)}</td>
-        <td colspan="7">${ejs.escapeXML(metric.state)}</td>
-      </tr>`]);
-
-  const windowText = semantic.window?.from && semantic.window?.to
-    ? `${semantic.window.from} ~ ${semantic.window.to}`
-    : '最近可用观测窗口';
-  const profileText = semantic.profile?.id
-    ? `${semantic.profile.id}${semantic.profile.version ? `（版本 ${semantic.profile.version}）` : ''}`
-    : '当前生效指标配置';
-
-  return `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="UTF-8">
-  <title>${ejs.escapeXML(title)} - ${ejs.escapeXML(instanceName)}</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 20px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 20px; }
-    th, td { padding: 10px; text-align: left; border-bottom: 1px solid #ddd; vertical-align: top; }
-    th { background: #f5f5f5; }
-    code { white-space: pre-wrap; overflow-wrap: anywhere; }
-  </style>
-</head>
-<body>
-  <h1>${ejs.escapeXML(title)}</h1>
-  <p><strong>实例:</strong> ${ejs.escapeXML(instanceName)}</p>
-  <p><strong>生成时间:</strong> ${ejs.escapeXML(generatedAt)}</p>
-  <p><strong>评估时间:</strong> ${ejs.escapeXML(semantic.evaluated_at || generatedAt)}</p>
-  <p><strong>观察范围:</strong> ${ejs.escapeXML(windowText)}</p>
-  <p><strong>指标配置与来源契约:</strong> ${ejs.escapeXML(profileText)} · Metrics ${ejs.escapeXML(semantic.contract_version)}</p>
-  <p><strong>产物说明:</strong> 本报告输出所选实例已采集的语义指标明细（含质量状态、新鲜度、覆盖率与数据来源），不包含 SQL 索引优化或扩容自动建议；如需慢 SQL 明细请生成「慢查询报告」。</p>
-  <table>
-    <thead><tr><th>指标</th><th>单位</th><th>维度</th><th>值</th><th>质量</th><th>原因</th><th>新鲜度</th><th>覆盖率</th><th>来源</th></tr></thead>
-    <tbody>${rows.join('')}</tbody>
-  </table>
-</body>
-</html>`;
 }
 
 /**
@@ -405,13 +340,12 @@ class ReportService {
     await instanceAccessLifecycle.assertAvailable(instanceId);
     const format = options.format || 'html';
     const topN = options.topN || 20;
-    const useHertzBeat = hertzBeatMonitoringCutoverEnabled();
     let report: Report | null = null;
 
     try {
       assertWorkflowActive();
       const instance = await instanceDatabaseService.getInstanceById(instanceId);
-      if (useHertzBeat) await assertReportInstanceAccess(instanceId, options.actor);
+      await assertReportInstanceAccess(instanceId, options.actor);
       const instanceName = instance?.name || `Instance-${instanceId}`;
       const reportName = `${instanceName} - 慢查询分析报告`;
 
@@ -430,22 +364,18 @@ class ReportService {
       let issue: keyof typeof databaseSnapshotErrors | undefined;
       let sampleTime: string | undefined;
       let slowQueries: DisplaySlowQuery[];
-      if (useHertzBeat) {
-        try {
-          const snapshot = await readDatabaseSnapshot(instanceId, 'topsql', options.actor);
-          slowQueries = projectDatabaseRanking(snapshot.rows).slice(0, topN).map(row => ({ ...row, rows_examined: null }));
-          sampleTime = new Date(snapshot.observedAt).toISOString();
-          dataNotice = `采样时间 ${sampleTime}。按语句指纹归并的累计耗时。`;
-        } catch (error) {
-          if (error instanceof ActorAuthenticationError) throw error;
-          if (error instanceof Error && error.message === 'RESOURCE_FORBIDDEN')
-            throw new PolicyError('POLICY_FORBIDDEN', 403);
-          slowQueries = [];
-          issue = databaseSnapshotError(error);
-          dataNotice = databaseSnapshotErrors[issue];
-        }
-      } else {
-        slowQueries = await metricsDatabaseService.getSlowQueries(instanceId, topN, { preserveUnknownDurations: true, strict: true });
+      try {
+        const snapshot = await readDatabaseSnapshot(instanceId, 'topsql', options.actor);
+        slowQueries = projectDatabaseRanking(snapshot.rows).slice(0, topN).map(row => ({ ...row, rows_examined: null }));
+        sampleTime = new Date(snapshot.observedAt).toISOString();
+        dataNotice = `采样时间 ${sampleTime}。按语句指纹归并的累计耗时。`;
+      } catch (error) {
+        if (error instanceof ActorAuthenticationError) throw error;
+        if (error instanceof Error && error.message === 'RESOURCE_FORBIDDEN')
+          throw new PolicyError('POLICY_FORBIDDEN', 403);
+        slowQueries = [];
+        issue = databaseSnapshotError(error);
+        dataNotice = databaseSnapshotErrors[issue];
       }
 
       // 生成 HTML 内容
@@ -459,7 +389,7 @@ class ReportService {
         icon: '\u{1F40C}',
         slowQueries,
         dataNotice,
-        ...(useHertzBeat ? { dataSource: '监控采样' } : {}),
+        dataSource: '监控采样',
       });
 
       // 准备结构化数据
@@ -470,11 +400,11 @@ class ReportService {
         slow_queries_count: issue === undefined ? slowQueries.length : null,
         top_slow_queries: slowQueries,
         recommendations: this.generateSlowQueryRecommendations(slowQueries),
-        ...(useHertzBeat ? { source_contract: 'hertzbeat_snapshot', query_source: '监控采样 · 语句统计', observed_at: sampleTime ?? null, read_issue: issue ?? null } : {}),
+        source_contract: 'hertzbeat_snapshot', query_source: '监控采样 · 语句统计', observed_at: sampleTime ?? null, read_issue: issue ?? null,
       };
 
       assertWorkflowActive();
-      if (useHertzBeat) await assertReportInstanceAccess(instanceId, options.actor);
+      await assertReportInstanceAccess(instanceId, options.actor);
       await reportDatabaseService.updateReportStatus(
         report.id,
         'completed',
@@ -519,11 +449,6 @@ class ReportService {
     options: ReportOptions = {}
   ): Promise<Report> {
     await instanceAccessLifecycle.assertAvailable(instanceId);
-    if (!hertzBeatMonitoringCutoverEnabled() && (type === 'health' || type === 'performance' || type === 'capacity')) {
-      const source = await operationalSource({ type: 'instance', id: instanceId });
-      if (source === 'pending') throw new Error('METRIC_SOURCE_PENDING');
-      if (source === 'semantic') return this.generateSemanticMetricReport(type, instanceId, options);
-    }
 
     switch (type) {
       case 'health':
@@ -546,13 +471,12 @@ class ReportService {
   ): Promise<Report> {
     const format = options.format || 'html';
     const title = metricReportLabels[type];
-    const useHertzBeat = hertzBeatMonitoringCutoverEnabled();
     let report: Report | null = null;
 
     try {
       assertWorkflowActive();
       const instance = await instanceDatabaseService.getInstanceById(instanceId);
-      if (useHertzBeat) await assertReportInstanceAccess(instanceId, options.actor);
+      await assertReportInstanceAccess(instanceId, options.actor);
       const instanceName = instance?.name || `Instance-${instanceId}`;
       report = await reportDatabaseService.createReport({
         name: `${instanceName} - ${title}`,
@@ -563,35 +487,15 @@ class ReportService {
       });
 
       assertWorkflowActive();
-      if (useHertzBeat) {
-        const monitoring = await readReportMonitoring({ type: 'instance', id: instanceId }, type, options.actor);
-        const generatedAt = new Date().toISOString();
-        const content = generateMonitoringHTML(title, instanceName, generatedAt, monitoring);
-        await assertReportInstanceAccess(instanceId, options.actor);
-        assertWorkflowActive();
-        await reportDatabaseService.updateReportStatus(report.id, 'completed', content, {
-          instance_id: instanceId, instance_name: instanceName, generated_at: generatedAt,
-          source_contract: monitoring.source, monitoring,
-        });
-        assertWorkflowActive();
-        return (await reportDatabaseService.getReportById(report.id))!;
-      }
-      const semantic = await (options.actor ? authenticatedMetricConsumerService : metricConsumerService).query(options.actor ?? metricReportActor(instanceId), {
-        resource: { type: 'instance', id: instanceId },
-        view: 'all',
-      });
+      const monitoring = await readReportMonitoring({ type: 'instance', id: instanceId }, type, options.actor);
       const generatedAt = new Date().toISOString();
-      const htmlContent = generateSemanticMetricHTML(title, instanceName, generatedAt, semantic);
-      const reportData = {
-        instance_id: instanceId,
-        instance_name: instanceName,
-        generated_at: generatedAt,
-        source_contract: 'metrics',
-        semantic_metrics: semantic,
-      };
-
+      const content = generateMonitoringHTML(title, instanceName, generatedAt, monitoring);
+      await assertReportInstanceAccess(instanceId, options.actor);
       assertWorkflowActive();
-      await reportDatabaseService.updateReportStatus(report.id, 'completed', htmlContent, reportData);
+      await reportDatabaseService.updateReportStatus(report.id, 'completed', content, {
+        instance_id: instanceId, instance_name: instanceName, generated_at: generatedAt,
+        source_contract: monitoring.source, monitoring,
+      });
       assertWorkflowActive();
       return (await reportDatabaseService.getReportById(report.id))!;
     } catch (error) {

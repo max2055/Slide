@@ -24,7 +24,7 @@ const password = secret();
 const environment = { ...process.env, DB_HOST: '127.0.0.1', DB_PORT: String(ports.db), DB_USER: 'root', DB_PASSWORD: password,
   DB_NAME: 'max209_recovery', JWT_SECRET_KEY: secret(), ENCRYPTION_KEY: secret(),
   PORT: String(ports.api), AGENT_WS_PORT: String(ports.ws), PROMPT_HOT_RELOAD: 'false',
-  METRICS_COLLECTION_ENABLED: 'true', INVESTIGATION_SYSTEM_EVENTS_ENABLED: 'false', INVESTIGATION_SYSTEM_AUTO_ENABLED: 'false',
+  INVESTIGATION_SYSTEM_EVENTS_ENABLED: 'false', INVESTIGATION_SYSTEM_AUTO_ENABLED: 'false',
   ANALYSIS_DISPATCH_ENABLED: 'false', SLIDE_MEMORY_PIPELINE_ENABLED: 'false',
   AGENT_WORKSPACE: `${output}/agent-workspace`, NODE_ENV: 'development',
   VITE_API_PROXY_TARGET: `http://127.0.0.1:${ports.api}`, VITE_AGENT_WS_PROXY_TARGET: `http://127.0.0.1:${ports.ws}` };

@@ -42,12 +42,7 @@ describe('#1119 QAN reads through the production HTTP route', () => {
   let app: FastifyInstance;
   let url: string;
   const headers = { authorization: 'Bearer reader' };
-  const driverDetail = 'internal SQL and connection detail from fixture';
   const execute = vi.fn();
-  function installVendor(db_type: 'oracle' | 'dameng') {
-    const driver = db_type === 'oracle' ? 'oracleConnection' : 'dmConnection';
-    connections.set(99537, { id: 99537, connected: true, db_type, [driver]: { execute } });
-  }
 
   beforeEach(async () => {
     execute.mockReset();
@@ -65,77 +60,13 @@ describe('#1119 QAN reads through the production HTTP route', () => {
   });
   afterEach(async () => { await app.close(); });
 
-  describe.each(['oracle', 'dameng'] as const)('%s', vendor => {
-    beforeEach(() => installVendor(vendor));
-
-    it('preserves nonempty statistics and successful zero rows', async () => {
-      const row = vendor === 'oracle' ? ['SELECT 1', 2, 4, 8, 9] : ['SELECT 1', 2, 4, 6, 8, 0];
-      execute.mockResolvedValueOnce({ rows: [row] }).mockResolvedValueOnce({ rows: [] });
-      const loaded = await fetch(url, { headers });
-      expect(loaded.status).toBe(200);
-      expect(await loaded.json()).toEqual([{
-        fingerprint: 'SELECT 1', calls: 2, avg_time_ms: 4, max_time_ms: vendor === 'oracle' ? 0 : 6,
-        total_time_ms: 8, rows_examined: vendor === 'oracle' ? 9 : 0,
-      }]);
-      const empty = await fetch(url, { headers });
-      expect(empty.status).toBe(200);
-      expect(await empty.json()).toEqual([]);
-      expect(execute).toHaveBeenLastCalledWith(
-        expect.stringContaining(vendor === 'oracle' ? 'V$SQLAREA' : 'V$SQL_HISTORY'),
-        vendor === 'oracle' ? [5] : { limit: 5 },
-      );
-    });
-
-    it.each([
-      ['source privilege', { errorNum: 1031 }, { errCode: -5504 }, 424, 'SOURCE_PERMISSION_DENIED'],
-      ['source view unavailable', { errorNum: 942 }, { errCode: -2106 }, 503, 'SOURCE_UNAVAILABLE'],
-      ['lost connection', { code: 'ECONNRESET' }, { code: 'ECONNRESET' }, 503, 'SOURCE_UNAVAILABLE'],
-      ['driver error', {}, {}, 502, 'SOURCE_READ_FAILED'],
-      ['missing row set', null, null, 502, 'SOURCE_READ_FAILED'],
-    ] as const)('reports %s without exposing driver detail', async (_kind, oracleCode, dmCode, status, error) => {
-      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const code = vendor === 'oracle' ? oracleCode : dmCode;
-      if (code === null) execute.mockResolvedValue({});
-      else execute.mockRejectedValue(Object.assign(new Error(driverDetail), code));
-      const response = await fetch(url, { headers });
-      expect(response.status).toBe(status);
-      expect(await response.json()).toEqual({ error });
-      expect(execute).toHaveBeenCalledTimes(1);
-      expect(log.mock.calls.flat().map(String).join(' ')).not.toContain(driverDetail);
-    });
-  });
-
-  it.each([
-    ['oracle', { errorNum: 3113 }], ['oracle', { code: 'ORA-03113' }],
-    ['oracle', { code: 'NJS-500' }], ['oracle', { message: 'ORA-03135: fixture connection lost' }],
-    ['dameng', { errCode: 6001 }], ['dameng', { errCode: 6060 }],
-  ] as const)('reports %s native disconnect %j as a source outage', async (vendor, code) => {
-    installVendor(vendor);
-    execute.mockRejectedValue(Object.assign(new Error(driverDetail), code));
+  it('enforces auth and returns SOURCE_NOT_COLLECTED without touching database drivers', async () => {
+    expect((await fetch(url)).status).toBe(401);
+    expect((await fetch(url, { headers: { authorization: 'Bearer no-permission' } })).status).toBe(403);
+    expect((await fetch(url, { headers: { authorization: 'Bearer no-scope' } })).status).toBe(403);
     const response = await fetch(url, { headers });
     expect(response.status).toBe(503);
-    expect(await response.json()).toEqual({ error: 'SOURCE_UNAVAILABLE' });
-  });
-
-  it('preserves the unavailable-instance response when a connection cannot be opened', async () => {
-    const response = await fetch(url, { headers });
-    expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({ error: '无法获取 QAN 数据，实例可能未连接或数据库不支持', code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE' });
-  });
-
-  it('redacts an unexpected service error before completing the HTTP response', async () => {
-    vi.spyOn(databaseService, 'getQueryAnalytics').mockRejectedValue(new Error(driverDetail));
-    const response = await fetch(url, { headers });
-    expect(response.status).toBe(502);
-    expect(await response.json()).toEqual({ error: 'SOURCE_READ_FAILED' });
-  });
-
-  it.each([
-    [undefined, 401], ['Bearer no-permission', 403], ['Bearer no-scope', 403],
-  ] as const)('rejects %s before reaching the database', async (authorization, status) => {
-    installVendor('oracle');
-    const response = await fetch(url, { headers: authorization ? { authorization } : {} });
-    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual({ error: 'SOURCE_NOT_COLLECTED' });
     expect(execute).not.toHaveBeenCalled();
   });
 });

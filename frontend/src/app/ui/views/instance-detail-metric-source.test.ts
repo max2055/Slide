@@ -4,9 +4,10 @@ import { resolve } from 'path';
 
 const source = readFileSync(resolve(import.meta.dirname, 'instance-detail.ts'), 'utf8');
 
-describe('instance detail formal metrics source', () => {
-  it('renders semantic metrics without a legacy metric fallback', () => {
-    expect(source).toContain('<resource-metric-browser resourceType="instance"');
+describe('instance detail HertzBeat metrics source', () => {
+  it('renders hertzbeat-viewer without a legacy Slide metric fallback', () => {
+    expect(source).toContain('<hertzbeat-viewer');
+    expect(source).not.toContain('<resource-metric-browser');
     expect(source).not.toContain('metricSource');
     expect(source).not.toContain('source_contract');
     expect(source).not.toContain('_renderLegacyOverview');

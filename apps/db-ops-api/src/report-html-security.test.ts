@@ -3,16 +3,29 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Report } from './report-database-service.js';
 
 const mocks = vi.hoisted(() => ({
-  create: vi.fn(), update: vi.fn(), read: vi.fn(), instance: vi.fn(), slowQueries: vi.fn(),
+  create: vi.fn(), update: vi.fn(), read: vi.fn(), instance: vi.fn(), snapshot: vi.fn(),
 }));
 vi.mock('./report-database-service', () => ({ reportDatabaseService: {
   createReport: mocks.create, updateReportStatus: mocks.update, getReportById: mocks.read,
 } }));
 vi.mock('./instance-database-service', () => ({ instanceDatabaseService: { getInstanceById: mocks.instance } }));
-vi.mock('./metrics-database-service', () => ({ metricsDatabaseService: { getSlowQueries: mocks.slowQueries } }));
-vi.mock('./database-service', () => ({ databaseService: {} }));
-vi.mock('./metrics/consumers/runtime.js', () => ({
-  internalMetricConsumerService: {}, authenticatedMetricConsumerService: {}, operationalSource: vi.fn(),
+vi.mock('./monitoring/hertzbeat/database-snapshots.js', async importOriginal => ({
+  ...await importOriginal<typeof import('./monitoring/hertzbeat/database-snapshots.js')>(),
+  readDatabaseSnapshot: mocks.snapshot,
+  projectDatabaseRanking: (rows: Array<Record<string, any>>) => rows.map(row => ({
+    id: String(row['statement-id']),
+    sql_text: `指纹 ${row['statement-id']}`,
+    execution_count: row.calls,
+    avg_time_ms: row['avg-time-ms'],
+    total_time_ms: row['total-time-ms'],
+    min_time_ms: null,
+    max_time_ms: null,
+    first_seen: null,
+    last_seen: null,
+  })),
+}));
+vi.mock('./resources/instance-access-lifecycle.js', () => ({
+  instanceAccessLifecycle: { assertAvailable: async () => {} },
 }));
 
 import { reportService } from './report-service.js';
@@ -32,7 +45,10 @@ describe('HTML report text boundaries (#279 / #362)', () => {
   beforeEach(() => {
     mocks.create.mockResolvedValue({ ...stored, status: 'pending' });
     mocks.instance.mockResolvedValue({ id: 7, name: payload });
-    mocks.slowQueries.mockResolvedValue([{ sql_text: payload, avg_time_ms: 2, execution_count: 3, rows_examined: 4 }]);
+    mocks.snapshot.mockResolvedValue({
+      observedAt: Date.parse('2026-11-16T00:00:00.000Z'),
+      rows: [{ 'statement-id': payload, 'avg-time-ms': 2, calls: 3, 'total-time-ms': 6 }],
+    });
     mocks.update.mockImplementation(async (_id, status, content, data) => {
       mocks.read.mockResolvedValue({ ...stored, status, content, data });
     });
@@ -53,7 +69,7 @@ describe('HTML report text boundaries (#279 / #362)', () => {
     expect(html).toContain('&lt;img src=x onerror=');
     expect(html).not.toContain('&amp;lt;img');
     expect(html).toContain('&amp;');
-    expect(result.data.top_slow_queries[0].sql_text).toBe(payload);
+    expect(result.data.top_slow_queries[0].sql_text).toBe(`指纹 ${payload}`);
     // Generated content is an HTML document; exporting must not escape its markup again.
     expect(await reportExporter.export(result, 'html')).toBe(html);
     expect(mocks.update).toHaveBeenCalledTimes(1);
@@ -77,24 +93,28 @@ describe('HTML report text boundaries (#279 / #362)', () => {
       vi.spyOn(fs, 'existsSync').mockReturnValue(false);
       vi.spyOn(console, 'warn').mockImplementation(() => {});
     }
-    mocks.slowQueries.mockResolvedValue([
-      { sql_text: 'x'.repeat(79) + '<img src=x>', avg_time_ms: 0, execution_count: 0, rows_examined: 0 },
-      { sql_text: '&lt;img&gt; & "中文"', avg_time_ms: 0, execution_count: 0, rows_examined: 0 },
-      {},
-    ]);
+    mocks.snapshot.mockResolvedValue({
+      observedAt: Date.parse('2026-11-16T00:00:00.000Z'),
+      rows: [
+        { 'statement-id': 'x'.repeat(76) + '<img src=x>', 'avg-time-ms': 0, calls: 0, 'total-time-ms': 0 },
+        { 'statement-id': '&lt;img&gt; & "中文"', 'avg-time-ms': 0, calls: 0, 'total-time-ms': 0 },
+      ],
+    });
     const result = await reportService.generateReport('slow_query', 7);
-    expect(result.content).toContain(`<code>${'x'.repeat(79)}&lt;...</code>`);
+    expect(result.content).toContain(`<code>指纹 ${'x'.repeat(76)}&lt;...</code>`);
     expect(result.content).toContain('&amp;lt;img&amp;gt; &amp;');
-    expect(result.content).toContain('<code></code>');
     expect(result.data.top_slow_queries[0].sql_text).toHaveLength(90);
   });
 
   it('escapes unexpected text in fallback count fields', async () => {
     vi.spyOn(fs, 'existsSync').mockReturnValue(false);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    mocks.slowQueries.mockResolvedValue([{ execution_count: payload, rows_examined: payload }]);
+    mocks.snapshot.mockResolvedValue({
+      observedAt: Date.parse('2026-11-16T00:00:00.000Z'),
+      rows: [{ 'statement-id': payload, calls: 0, 'avg-time-ms': 0, 'total-time-ms': 0 }],
+    });
     const result = await reportService.generateReport('slow_query', 7);
-    expect(result.content).toContain(`<td>${escaped}</td>`);
+    expect(result.content).toContain(`指纹 ${escaped}`);
     expect(result.content).not.toMatch(/<(?:img|script)\b/i);
   });
 
@@ -103,17 +123,18 @@ describe('HTML report text boundaries (#279 / #362)', () => {
       vi.spyOn(fs, 'existsSync').mockReturnValue(false);
       vi.spyOn(console, 'warn').mockImplementation(() => {});
     }
-    mocks.slowQueries.mockResolvedValue([
-      { sql_text: 'unknown duration', avg_time_ms: null, total_time_ms: null },
-      { sql_text: 'measured zero', avg_time_ms: 0, total_time_ms: 0 },
-      { sql_text: 'measured decimal', avg_time_ms: 12.34, total_time_ms: 24.68 },
-    ]);
+    mocks.snapshot.mockResolvedValue({
+      observedAt: Date.parse('2026-11-16T00:00:00.000Z'),
+      rows: [
+        { 'statement-id': 'measured zero', 'avg-time-ms': 0, 'total-time-ms': 0, calls: 1 },
+        { 'statement-id': 'measured decimal', 'avg-time-ms': 12.34, 'total-time-ms': 24.68, calls: 2 },
+      ],
+    });
 
     const report = await reportService.generateReport('slow_query', 7);
-    expect(report.content).toMatch(/<code>unknown duration<\/code><\/td>\s*<td>未知<\/td>/);
-    expect(report.content).toMatch(/<code>measured zero<\/code><\/td>\s*<td>0\.00<\/td>/);
-    expect(report.content).toMatch(/<code>measured decimal<\/code><\/td>\s*<td>12\.34<\/td>/);
-    expect(report.data.recommendations[0]).toContain('平均执行时间未知');
+    expect(report.content).toMatch(/<code>指纹 measured zero<\/code><\/td>\s*<td>0\.00<\/td>/);
+    expect(report.content).toMatch(/<code>指纹 measured decimal<\/code><\/td>\s*<td>12\.34<\/td>/);
+    expect(report.data.recommendations[0]).toContain('平均执行时间 0ms');
   });
 
   it('preserves ordinary Chinese text, JSON formatting, and null data', async () => {

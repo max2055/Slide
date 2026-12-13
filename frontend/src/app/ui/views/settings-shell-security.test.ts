@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import './settings-shell.js';
 import { SettingsShell } from './settings-shell.js';
-import type { MonitoringMode } from '../controllers/monitoring-mode.js';
 import { apiClient } from '../../../api/index.ts';
 import { canAccessSettingsItem, permissionMatches, settingsItemById, visibleSettingsViews } from '../settings-navigation.ts';
 
@@ -13,11 +12,10 @@ describe('settings navigation and routing', () => {
     window.history.replaceState({}, '', '/');
   });
 
-  async function renderAt(path: string, permissions: string[], monitoringMode: MonitoringMode = 'slide') {
+  async function renderAt(path: string, permissions: string[]) {
     window.history.replaceState({}, '', path);
     localStorage.setItem('permissions', JSON.stringify(permissions));
     const element = new SettingsShell();
-    element.monitoringMode = monitoringMode;
     apiClient.setToken('test-token');
     vi.spyOn(apiClient, 'fetchResponseWithAuth').mockImplementation(async path => path === '/api/auth/permissions'
       ? Response.json(permissions) : new Response(null, { status: 503 }));
@@ -120,7 +118,9 @@ describe('settings navigation and routing', () => {
   it('allows retry after a failed permission load', async () => {
     window.history.replaceState({}, '', '/settings/access/users');
     vi.spyOn(apiClient, 'getToken').mockReturnValue('test-token');
-    vi.spyOn(apiClient, 'fetchResponseWithAuth').mockRejectedValueOnce(new Error('offline'))
+    vi.spyOn(apiClient, 'fetchResponseWithAuth')
+      .mockImplementation(async () => new Response(null, { status: 503 }))
+      .mockRejectedValueOnce(new Error('offline'))
       .mockResolvedValueOnce(new Response(JSON.stringify(['admin:*'])));
     const element = document.createElement('settings-shell') as HTMLElement & { updateComplete: Promise<unknown> };
     document.body.append(element);
@@ -144,8 +144,8 @@ describe('settings navigation and routing', () => {
     expect(new URL(window.location.href).searchParams.get('source')).toBe('menu');
   });
 
-  it('keeps the monitoring settings deep link readable without mounting legacy editors after cutover', async () => {
-    const element = await renderAt('/settings/monitoring/metrics', ['metric:view', 'scoring:view'], 'hertzbeat');
+  it('keeps the monitoring settings deep link readable without mounting legacy editors', async () => {
+    const element = await renderAt('/settings/monitoring/metrics', ['metric:view', 'scoring:view']);
     const nav = element.shadowRoot!.querySelector('nav')!;
     expect(nav.textContent).not.toContain('监控模板');
     expect(nav.textContent).toContain('分析策略');

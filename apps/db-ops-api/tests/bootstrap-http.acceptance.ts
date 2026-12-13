@@ -1,5 +1,6 @@
 /** MAX-267 / MAX-266: formal init/start entrypoints against a disposable, real MySQL schema. */
 import { spawn, execFileSync } from 'node:child_process';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createWriteStream, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -25,8 +26,51 @@ const database = `max267_http_${randomUUID().replaceAll('-', '')}`;
 const freePort = () => new Promise<number>(done => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = (s.address() as any).port; s.close(() => done(p)); }); });
 const httpPort = await freePort(), wsPort = await freePort();
 const originDirectory = mkdtempSync(join(tmpdir(), 'slide-bootstrap-origins-'));
+const hertzBeatToken = randomBytes(24).toString('hex');
+const hertzBeatOps = new Set<string>();
+const hertzBeatReader = createHttpServer((req, res) => {
+  if (req.method !== 'POST' || req.url !== '/v1/read' || req.headers.authorization !== `Bearer ${hertzBeatToken}`) {
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'UNAUTHORIZED' }));
+    return;
+  }
+  const chunks: Buffer[] = [];
+  req.on('data', chunk => chunks.push(chunk));
+  req.on('end', () => {
+    try {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { sourceId?: string; operation?: string; args?: { page?: number } };
+      if (payload.sourceId !== 'hb-bootstrap-qual') {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'SOURCE_MISMATCH' }));
+        return;
+      }
+      if (payload.operation) hertzBeatOps.add(payload.operation);
+      const now = Date.now();
+      let data: unknown;
+      if (payload.operation === 'alerts' || payload.operation === 'groups') {
+        data = { content: [], size: 25, number: payload.args?.page ?? 0, last: true, totalElements: 0 };
+      } else if (payload.operation === 'platformProbe') {
+        data = { state: 'up', checkedAt: now, lastSuccessAt: now };
+      } else {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'UNSUPPORTED_OPERATION' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data }));
+    } catch {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'INVALID_REQUEST' }));
+    }
+  });
+});
+const hertzBeatPort = await new Promise<number>((resolvePort, rejectPort) => {
+  hertzBeatReader.once('error', rejectPort);
+  hertzBeatReader.listen(0, '127.0.0.1', () => resolvePort((hertzBeatReader.address() as any).port));
+});
 const env = { ...process.env, NODE_ENV: 'production', DB_HOST: config.host, DB_PORT: String(port), DB_USER: 'root', DB_PASSWORD: config.password, DB_NAME: database,
  ...(scenario === 'all' ? {} : { AGENT_WORKSPACE: join(originDirectory, 'agent') }),
+ SLIDE_HERTZBEAT_SOURCE_ID: 'hb-bootstrap-qual', SLIDE_HERTZBEAT_READ_ORIGIN: `http://127.0.0.1:${hertzBeatPort}`, SLIDE_HERTZBEAT_READ_TOKEN: hertzBeatToken,
  JWT_SECRET_KEY: '\n' + randomBytes(32).toString('hex') + '\n', ENCRYPTION_KEY: randomBytes(32).toString('base64'), INITIAL_ADMIN_USERNAME: 'operator', INITIAL_ADMIN_PASSWORD: 'synthetic-operator-password', PORT: String(httpPort), AGENT_WS_HOST: '127.0.0.1', AGENT_WS_PORT: String(wsPort), PROMPT_HOT_RELOAD: 'false', CORS_ORIGINS: `http://127.0.0.1:${httpPort}` };
 let sequence = 0;
 let applicationReady = false;
@@ -108,6 +152,54 @@ async function assertInvalidJwtStartups() {
   }
 }
 
+async function assertHertzBeatTakeover(token: string) {
+  let platformStatus: any;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    const res = await fetch(`${base}/api/platform/status`, { headers: { authorization: `Bearer ${token}` } });
+    assert.equal(res.status, 200, 'platform status requires admin config:view');
+    platformStatus = await res.json();
+    if (platformStatus?.sync?.state === 'fresh') break;
+    await delay(250);
+  }
+  assert.equal(platformStatus?.sync?.state, 'fresh', 'HertzBeat alert sync must become fresh after production startup');
+  assert.equal(platformStatus?.liveness?.state, 'up');
+  assert.equal(platformStatus?.readiness?.state, 'up');
+  const eventsRes = await fetch(`${base}/api/monitoring/hertzbeat/events?kind=alert&limit=25&offset=0&status=open`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(eventsRes.status, 200, 'HertzBeat events endpoint');
+  const eventsBody = await eventsRes.json() as { enabled: boolean; upstreamStatus: string; items: unknown[] };
+  assert.equal(eventsBody.enabled, true);
+  assert.equal(eventsBody.upstreamStatus, 'fresh');
+  assert.ok(hertzBeatOps.has('alerts') && hertzBeatOps.has('groups'), 'HertzBeat alert and group sync lanes must run');
+  assert.equal(processOutput.includes(hertzBeatToken), false, 'startup log must not disclose HertzBeat token');
+  console.log('HertzBeat monitoring takeover & alert sync verification: PASS');
+}
+
+async function assertMonitoringUpgradeGuards() {
+  for (const [name, overrides] of [
+    ['missing HertzBeat in production (legacy base compose)', {
+      SLIDE_HERTZBEAT_SOURCE_ID: '', SLIDE_HERTZBEAT_READ_ORIGIN: '', SLIDE_HERTZBEAT_READ_TOKEN: '',
+    }],
+    ['legacy SLIDE_HERTZBEAT_MONITORING_CUTOVER=false', { SLIDE_HERTZBEAT_MONITORING_CUTOVER: 'false' }],
+    ['legacy METRICS_COLLECTION_ENABLED=true', { METRICS_COLLECTION_ENABLED: 'true' }],
+    ['partial HertzBeat configuration', { SLIDE_HERTZBEAT_READ_ORIGIN: '' }],
+  ] as const) {
+    let listenerSeen = false;
+    const blocked = launch(['start'], overrides);
+    for (let attempt = 0; blocked.exitCode === null && blocked.signalCode === null && attempt < 1200; attempt++) {
+      try { await fetch(`${base}/api/health`); listenerSeen = true; } catch {}
+      await delay(50);
+    }
+    assert.notEqual(blocked.exitCode, null, `${name} must terminate`);
+    assert.notEqual(blocked.exitCode, 0, `${name} must exit non-zero`);
+    assert.equal(listenerSeen, false, `${name} must not open HTTP listener`);
+    assert.equal(processOutput.includes(hertzBeatToken), false, 'failure log must not disclose HertzBeat token');
+    await stop();
+    console.log(`Monitoring takeover guard (${name}): nonzero exit, no HTTP listener: PASS`);
+  }
+}
+
 async function assertFreshInstall() {
   // Startup constructs a provider but this test never invokes it. Keep all endpoints local.
   await pool.query("UPDATE llm_providers SET enabled=0,is_default=0");
@@ -116,9 +208,10 @@ async function assertFreshInstall() {
   const operator = await login('operator', env.INITIAL_ADMIN_PASSWORD, 200);
   assert.doesNotThrow(() => jwt.verify(operator.token, env.JWT_SECRET_KEY));
   assert.throws(() => jwt.verify(operator.token, env.JWT_SECRET_KEY.trim()));
-  for (const secret of [env.JWT_SECRET_KEY.trim(), env.ENCRYPTION_KEY, env.INITIAL_ADMIN_PASSWORD, operator.token]) assert.equal(processOutput.includes(secret), false, 'successful startup log must not disclose secrets');
+  for (const secret of [env.JWT_SECRET_KEY.trim(), env.ENCRYPTION_KEY, env.INITIAL_ADMIN_PASSWORD, operator.token, hertzBeatToken]) assert.equal(processOutput.includes(secret), false, 'successful startup log must not disclose secrets');
   console.log('MAX-266 legitimate production startup: HTTP-issued JWT uses exact untrimmed key; logs omit credentials/token: PASS');
   await permissions(operator.token, 200);
+  await assertHertzBeatTakeover(operator.token);
   await login('admin', 'SlideQa42', 401); await login('user', 'SlideQa42', 401);
   await stop();
   const [ledger] = await pool.query('SELECT migration_id,checksum,status FROM app_schema_migrations ORDER BY migration_id');
@@ -146,7 +239,10 @@ try {
   if (scenario === 'all' || scenario === 'invalid-config' || scenario === 'fresh-install') {
     assert.equal(await completed(launch(['init-db'])), 0);
   }
-  if (scenario === 'all' || scenario === 'invalid-config') await assertInvalidJwtStartups();
+  if (scenario === 'all' || scenario === 'invalid-config') {
+    await assertInvalidJwtStartups();
+    await assertMonitoringUpgradeGuards();
+  }
   if (scenario === 'all' || scenario === 'fresh-install') await assertFreshInstall();
   for (const takeover of [false, true]) {
     const upgradeScenario = takeover ? 'legacy-takeover' : 'legacy-upgrade';
@@ -281,6 +377,7 @@ try {
     assert.equal(await bcrypt.compare(existingPassword, rehashed), true);
     assert.deepEqual(afterLogin.map(row => row.username === 'admin' ? { ...row, password_hash: shaHash } : row), beforeUpgrade);
     const retained = await login('operator', env.INITIAL_ADMIN_PASSWORD, 200); await permissions(retained.token, 200);
+    await assertHertzBeatTakeover(retained.token);
     if (takeover) {
       const classification = readFileSync(originFile);
       const newUsername = 'post-takeover-user';
@@ -336,7 +433,7 @@ try {
   throw error;
 } finally {
   const errors: unknown[] = [];
-  for (const cleanup of [() => stop(), () => pool.end(), () => admin.query(`DROP DATABASE ${database}`), () => admin.end(), () => rmSync(originDirectory, { recursive: true, force: true })]) {
+  for (const cleanup of [() => stop(), () => new Promise<void>(done => hertzBeatReader.close(() => done())), () => pool.end(), () => admin.query(`DROP DATABASE ${database}`), () => admin.end(), () => rmSync(originDirectory, { recursive: true, force: true })]) {
     try { await cleanup(); } catch (error) { errors.push(error); }
   }
   if (errors.length) throw new AggregateError([...(businessError ? [businessError] : []), ...errors], 'Bootstrap acceptance cleanup failed; original business failure retained');

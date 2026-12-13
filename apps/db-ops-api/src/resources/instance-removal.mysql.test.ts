@@ -321,4 +321,29 @@ describe.skipIf(!port)('instance removal / isolated MySQL', () => {
     expect(log).not.toHaveBeenCalled();
     expect(await cronJobService.getJobById(job.id)).toMatchObject({ task_type: 'script', target_instance_id: instanceId });
   });
+
+  it('keeps legacy platform-DB SQL scripts and their queued runs intact while still detaching global Agent jobs', async () => {
+    const scope = JSON.stringify({ version: 1, targetInstanceId: null, instanceIds: [instanceId], serverIds: [], networkDeviceIds: [] });
+    const [legacyScriptRes] = await pool.execute<any>(
+      `INSERT INTO cron_jobs (name, task_description, cron_expr, enabled, task_type, target_instance_id, owner_user_id, principal_type, resource_scope, identity_status)
+       VALUES ('legacy-platform-script', 'SELECT 1', '0 0 1 1 *', 1, 'script', NULL, 1, 'user', ?, 'bound')`,
+      [scope],
+    );
+    const legacyScriptId = Number(legacyScriptRes.insertId);
+    const [globalAgentRes] = await pool.execute<any>(
+      `INSERT INTO cron_jobs (name, task_description, cron_expr, enabled, task_type, target_instance_id, owner_user_id, principal_type, resource_scope, identity_status)
+       VALUES ('global-agent-job', 'inspect', '0 0 1 1 *', 1, 'agent', NULL, 1, 'user', ?, 'bound')`,
+      [scope],
+    );
+    const globalAgentId = Number(globalAgentRes.insertId);
+    const platformQueued = await cronRunStore.enqueue(legacyScriptId, null, 'legacy-platform-queued', {}, null);
+    const agentQueued = await cronRunStore.enqueue(globalAgentId, null, 'global-agent-queued', {}, null);
+
+    expect(await instanceRemovalService.remove(instanceId)).toEqual({ success: true, state: 'deleted' });
+
+    expect(await cronJobService.getJobById(legacyScriptId)).toMatchObject({ enabled: true, task_type: 'script', target_instance_id: null });
+    expect(await cronRunStore.get(platformQueued.runId)).toMatchObject({ status: 'queued' });
+    expect(await cronJobService.getJobById(globalAgentId)).toMatchObject({ enabled: false, task_type: 'agent', target_instance_id: null });
+    expect(await cronRunStore.get(agentQueued.runId)).toMatchObject({ status: 'cancelled', errorCode: 'INSTANCE_REMOVED' });
+  });
 });

@@ -83,7 +83,7 @@ describe('database instance edit connection validation', () => {
     expect(page.formData.password).toBe('');
   });
 
-  it('renders the add-instance form as inline label-control rows', async () => {
+  it('renders the add-instance form as inline label-control rows without a legacy collection tab', async () => {
     authFetch.mockResolvedValue(response([]));
     const page = document.createElement('instances-page') as any;
     page.loading = false;
@@ -92,8 +92,8 @@ describe('database instance edit connection validation', () => {
     await page.updateComplete;
     const editor = page.shadowRoot.querySelector('section[aria-label="资源编辑"]');
     const fields = [...editor.querySelectorAll('.instance-form app-form-field')] as any[];
-    expect(editor.querySelectorAll('[role=tab]')).toHaveLength(2);
-    expect(editor.querySelector('[role=tabpanel]:not([hidden])')?.id).toBe('resource-edit-panel-basic');
+    expect(editor.querySelectorAll('[role=tab]')).toHaveLength(0);
+    expect(editor.querySelector('.instance-form')).toBeTruthy();
     expect(fields.length).toBeGreaterThan(0);
     expect(fields.every((field) => field.inline)).toBe(true);
   });
@@ -126,7 +126,7 @@ describe('database instance edit connection validation', () => {
       .toBe('连接失败：ORA-01045: user MONQUERY lacks CREATE SESSION privilege; logon denied');
   });
 
-  it('preserves Oracle driver mode, client load, and multiline port-refused network errors without relabeling them as auth errors (MAX-737)', async () => {
+  it('preserves Oracle driver mode, client load, and multiline port-refused network errors without relabeling them as auth errors (MAX-737)', () => {
     const thinMode = '连接失败：ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE: Oracle 11g requires Thick mode.';
     const clientLoad = '连接失败：ORACLE_THICK_MODE_UNAVAILABLE: Oracle Instant Client is not available. Details: DPI-1047: /opt/oracle/build-1045/libclntsh.so';
     const invalidMode = '连接失败：ORACLE_DRIVER_MODE_INVALID: Unsupported NODE_ORACLEDB_DRIVER_MODE="thik".';
@@ -142,30 +142,9 @@ describe('database instance edit connection validation', () => {
     expect(normalizeConnectionTestMessage(targetService)).toBe(targetService);
     expect(normalizeConnectionTestMessage('连接失败：ERROR 1045 (28000): Access denied')).toBe('用户名或密码错误');
     expect(normalizeConnectionTestMessage('连接失败：1045')).toBe('用户名或密码错误');
-
-    // Both add/edit and registered-list connection test entries preserve full multiline network errors
-    // while continuing to map ORA-01017 to credential failure.
-    const page = document.createElement('instances-page') as any;
-    page.formData = form({ port: 1045 });
-    authFetch.mockResolvedValueOnce(response({ success: false, message: multilinePort1045 }));
-    await page._handleTestConnection();
-    expect(page.testStatus).toBe('error');
-    expect(page.testMessage).toBe(multilinePort1045);
-
-    page.testingInstance = { ...existingInstance, port: 1045 };
-    page.testPassword = 'secret';
-    authFetch.mockResolvedValueOnce(response({ success: false, message: multilinePort1045 }));
-    await page._handleListTestConnection();
-    expect(page.listTestStatus).toBe('error');
-    expect(page.listTestMessage).toBe(multilinePort1045);
-
-    authFetch.mockResolvedValueOnce(response({ success: false, message: '连接失败：ORA-01017: invalid username/password; logon denied' }));
-    await page._handleListTestConnection();
-    expect(page.listTestStatus).toBe('error');
-    expect(page.listTestMessage).toBe('用户名或密码错误');
   });
 
-  it('preserves real node-oracledb@6.10.0 NJS-518 primary errors containing ORA-01017 or NJS-138 across both connection-test entries (MAX-737 review)', async () => {
+  it('preserves real node-oracledb@6.10.0 NJS-518 primary errors containing ORA-01017 or NJS-138 (MAX-737 review)', () => {
     const njs518WithOra01017 =
       '连接失败：NJS-518: cannot connect to Oracle Database. Service "ORA-01017" is not registered with the listener at host 203.0.113.15 port 1522. (CONNECTION_ID=abc123==)';
     const njs518WithNjs138 =
@@ -173,88 +152,12 @@ describe('database instance edit connection validation', () => {
 
     expect(normalizeConnectionTestMessage(njs518WithOra01017)).toBe(njs518WithOra01017);
     expect(normalizeConnectionTestMessage(njs518WithNjs138)).toBe(njs518WithNjs138);
-
-    const page = document.createElement('instances-page') as any;
-    for (const [serviceName, rawMessage] of [
-      ['ORA-01017', njs518WithOra01017],
-      ['NJS-138', njs518WithNjs138],
-    ] as const) {
-      page.formData = form({ database_name: serviceName });
-      authFetch.mockResolvedValueOnce(response({ success: false, message: rawMessage }));
-      await page._handleTestConnection();
-      expect(page.testStatus).toBe('error');
-      expect(page.testMessage).toBe(rawMessage);
-
-      page.testingInstance = { ...existingInstance, database_name: serviceName };
-      page.testPassword = 'secret';
-      authFetch.mockResolvedValueOnce(response({ success: false, message: rawMessage }));
-      await page._handleListTestConnection();
-      expect(page.listTestStatus).toBe('error');
-      expect(page.listTestMessage).toBe(rawMessage);
-    }
   });
 
-  it('does not send an edited instance test request when the password is empty', async () => {
+  it('does not expose retired direct database connection-test actions on the instance page', async () => {
     const page = document.createElement('instances-page') as any;
     page._editInstance(existingInstance);
-
-    await page._handleTestConnection();
-
-    expect(authFetch).not.toHaveBeenCalled();
-    expect(showToast).toHaveBeenCalledWith('请输入密码', 'warning');
-  });
-
-  it('clears a stale success state when a later test is missing its password', async () => {
-    const page = document.createElement('instances-page') as any;
-    page._editInstance(existingInstance);
-    page.testStatus = 'success';
-    page.testMessage = '连接成功';
-    page.formData = form({ password: '' });
-
-    await page._handleTestConnection();
-
-    expect(page.testStatus).toBe('error');
-    expect(page.testMessage).toBe('请输入密码');
-    expect(authFetch).not.toHaveBeenCalled();
-  });
-
-  it('sends the entered username and normalizes authentication errors', async () => {
-    authFetch.mockResolvedValue(response({
-      success: false,
-      message: '连接失败：ORA-01017: invalid username/password; logon denied',
-    }));
-    const page = document.createElement('instances-page') as any;
-    page.formData = form();
-
-    await page._handleTestConnection();
-
-    const [, request] = authFetch.mock.calls[0];
-    expect(JSON.parse(request.body)).toMatchObject({ username: 'monquery', password: 'secret' });
-    expect(page.testStatus).toBe('error');
-    expect(page.testMessage).toBe('用户名或密码错误');
-  });
-
-  it('does not present historical healthy status as a new connection test result', async () => {
-    const page = document.createElement('instances-page') as any;
-    await page._testConnection({ ...existingInstance, health_status: 'healthy' });
-    expect(page.listTestStatus).toBe('idle');
-    expect(page.listTestMessage).toBe('');
-    expect(page.showTestDialog).toBe(true);
-    expect(authFetch).not.toHaveBeenCalled();
-  });
-
-  it('does not trust a stale healthy status when the instance has no credential', async () => {
-    authFetch.mockResolvedValue(response({}, false, 404));
-    const page = document.createElement('instances-page') as any;
-    await page._testConnection({
-      ...existingInstance,
-      health_status: 'healthy',
-      hasCredential: false,
-    });
-
-    expect(page.listTestStatus).toBe('idle');
-    expect(page.listTestMessage).toBe('');
-    expect(page.showTestDialog).toBe(true);
+    expect(page._testConnection).toBeUndefined();
     expect(authFetch).not.toHaveBeenCalled();
   });
 

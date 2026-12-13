@@ -5467,14 +5467,8 @@
           },
           "managedPostgres": {
             "type": "boolean"
-          },
-          "monitoringCutover": {
-            "type": "boolean"
           }
         },
-        "required": [
-          "monitoringCutover"
-        ],
         "type": "object"
       },
       "HertzBeatEventItem": {
@@ -7254,16 +7248,8 @@
                       "type": "integer"
                     },
                     "source": {
-                      "anyOf": [
-                        {
-                          "const": "slide",
-                          "type": "string"
-                        },
-                        {
-                          "const": "none",
-                          "type": "string"
-                        }
-                      ]
+                      "const": "none",
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -7391,276 +7377,6 @@
         },
         "required": [
           "ids"
-        ],
-        "type": "object"
-      },
-      "HertzBeatPilotAvailability": {
-        "$id": "HertzBeatPilotAvailability",
-        "additionalProperties": false,
-        "properties": {
-          "viewerOrigin": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "viewerOrigin"
-        ],
-        "type": "object"
-      },
-      "HertzBeatPilotQuery": {
-        "$id": "HertzBeatPilotQuery",
-        "anyOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "group": {
-                "const": "connection_db",
-                "type": "string"
-              },
-              "operation": {
-                "const": "latest",
-                "type": "string"
-              }
-            },
-            "required": [
-              "operation",
-              "group"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "field": {
-                "const": "active",
-                "type": "string"
-              },
-              "group": {
-                "const": "connection_db",
-                "type": "string"
-              },
-              "operation": {
-                "const": "history",
-                "type": "string"
-              },
-              "range": {
-                "anyOf": [
-                  {
-                    "const": "1h",
-                    "type": "string"
-                  },
-                  {
-                    "const": "6h",
-                    "type": "string"
-                  },
-                  {
-                    "const": "1d",
-                    "type": "string"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "operation",
-              "group",
-              "field",
-              "range"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "HertzBeatPilotResult": {
-        "$id": "HertzBeatPilotResult",
-        "additionalProperties": false,
-        "properties": {
-          "code": {
-            "const": 0,
-            "type": "number"
-          },
-          "data": {
-            "anyOf": [
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "fields": {
-                    "items": {
-                      "anyOf": [
-                        {
-                          "additionalProperties": false,
-                          "properties": {
-                            "label": {
-                              "const": true,
-                              "type": "boolean"
-                            },
-                            "name": {
-                              "const": "db_name",
-                              "type": "string"
-                            },
-                            "type": {
-                              "const": 1,
-                              "type": "number"
-                            }
-                          },
-                          "required": [
-                            "name",
-                            "type",
-                            "label"
-                          ],
-                          "type": "object"
-                        },
-                        {
-                          "additionalProperties": false,
-                          "properties": {
-                            "label": {
-                              "const": false,
-                              "type": "boolean"
-                            },
-                            "name": {
-                              "const": "active",
-                              "type": "string"
-                            },
-                            "type": {
-                              "const": 0,
-                              "type": "number"
-                            }
-                          },
-                          "required": [
-                            "name",
-                            "type",
-                            "label"
-                          ],
-                          "type": "object"
-                        }
-                      ]
-                    },
-                    "type": "array"
-                  },
-                  "staleAfterMs": {
-                    "anyOf": [
-                      {
-                        "minimum": 0,
-                        "type": "integer"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "description": "Sample age limit in milliseconds. Zero means paused or down. Null means freshness is unknown."
-                  },
-                  "time": {
-                    "anyOf": [
-                      {
-                        "maximum": 9007199254740991,
-                        "minimum": 1,
-                        "type": "integer"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "valueRows": {
-                    "items": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "labels": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "db_name": {
-                              "type": "string"
-                            }
-                          },
-                          "type": "object"
-                        },
-                        "values": {
-                          "items": {
-                            "additionalProperties": false,
-                            "properties": {
-                              "origin": {
-                                "anyOf": [
-                                  {
-                                    "type": "string"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ]
-                              }
-                            },
-                            "required": [
-                              "origin"
-                            ],
-                            "type": "object"
-                          },
-                          "type": "array"
-                        }
-                      },
-                      "required": [
-                        "labels",
-                        "values"
-                      ],
-                      "type": "object"
-                    },
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "time",
-                  "staleAfterMs",
-                  "fields",
-                  "valueRows"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "values": {
-                    "patternProperties": {
-                      "^(.*)$": {
-                        "items": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "origin": {
-                              "anyOf": [
-                                {
-                                  "type": "string"
-                                },
-                                {
-                                  "type": "null"
-                                }
-                              ]
-                            },
-                            "time": {
-                              "maximum": 9007199254740991,
-                              "minimum": 1,
-                              "type": "integer"
-                            }
-                          },
-                          "required": [
-                            "time",
-                            "origin"
-                          ],
-                          "type": "object"
-                        },
-                        "type": "array"
-                      }
-                    },
-                    "type": "object"
-                  }
-                },
-                "required": [
-                  "values"
-                ],
-                "type": "object"
-              }
-            ]
-          }
-        },
-        "required": [
-          "code",
-          "data"
         ],
         "type": "object"
       },
@@ -36614,10 +36330,6 @@
             "minimum": 1,
             "type": "integer"
           },
-          "monitoringCutover": {
-            "const": true,
-            "type": "boolean"
-          },
           "schemaVersion": {
             "const": 1,
             "type": "number"
@@ -37160,10 +36872,6 @@
               "gaps"
             ],
             "type": "object"
-          },
-          "monitoringCutover": {
-            "const": true,
-            "type": "boolean"
           },
           "schemaVersion": {
             "const": 1,
@@ -59022,7 +58730,8 @@
     },
     "/api/alerts/events/{id}/close": {
       "post": {
-        "description": "Requires resolved state and recorded recovery confirmation; legacy verification_* records remain readable. Requires alert:manage and current instance read-write access. Duplicate/late/conflicting requests return 409 and cannot overwrite the first audit. Writes and audit use one locked transaction.",
+        "deprecated": true,
+        "description": "Legacy Slide alert event close confirmation (retired). Archived Slide alert events are read-only after HertzBeat monitoring cutover. Checks alert:manage and current event read-write access, then returns 409 SLIDE_MONITORING_CUTOVER without mutating archived records. Private/no-store.",
         "operationId": "closeEvent",
         "parameters": [
           {
@@ -59036,34 +58745,34 @@
           }
         ],
         "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EventTransitionResult"
-                }
-              }
-            },
-            "description": "Transition committed with authenticated actor audit"
-          },
-          "400": {
-            "description": "Invalid input or manual basis; reason must be a nonblank string of at most 1024 characters"
-          },
           "401": {
             "description": "Authentication required"
           },
           "403": {
-            "description": "Permission or instance access denied"
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Archived event absent or inaccessible"
           },
           "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/EventTransitionResult"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Invalid state, repeat, conflict or uncommitted transition; refresh event/logs before retry"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); archived Slide events are read-only."
           },
           "500": {
             "description": "Unexpected route failure"
@@ -59078,7 +58787,8 @@
     },
     "/api/alerts/events/{id}/investigate": {
       "post": {
-        "description": "Only open events can enter investigation. Requires alert:manage and current instance read-write access. Duplicate/late/conflicting requests return 409 and cannot overwrite the first audit. Writes and audit use one locked transaction.",
+        "deprecated": true,
+        "description": "Legacy Slide alert event investigation transition (retired). Archived Slide alert events are read-only after HertzBeat monitoring cutover. Checks alert:manage and current event read-write access, then returns 409 SLIDE_MONITORING_CUTOVER without mutating archived records. Private/no-store.",
         "operationId": "startEventInvestigation",
         "parameters": [
           {
@@ -59092,34 +58802,34 @@
           }
         ],
         "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EventTransitionResult"
-                }
-              }
-            },
-            "description": "Transition committed with authenticated actor audit"
-          },
-          "400": {
-            "description": "Invalid input or manual basis; reason must be a nonblank string of at most 1024 characters"
-          },
           "401": {
             "description": "Authentication required"
           },
           "403": {
-            "description": "Permission or instance access denied"
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Archived event absent or inaccessible"
           },
           "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/EventTransitionResult"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Invalid state, repeat, conflict or uncommitted transition; refresh event/logs before retry"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); archived Slide events are read-only."
           },
           "500": {
             "description": "Unexpected route failure"
@@ -59183,7 +58893,8 @@
     },
     "/api/alerts/events/{id}/resolve": {
       "post": {
-        "description": "Only open/investigating/handled events can resolve. Event, log and currently associated active alerts commit together. Requires alert:manage and current instance read-write access. Duplicate/late/conflicting requests return 409 and cannot overwrite the first audit. Writes and audit use one locked transaction.",
+        "deprecated": true,
+        "description": "Legacy Slide alert event resolve transition (retired). Archived Slide alert events are read-only after HertzBeat monitoring cutover. Checks alert:manage and current event read-write access, then returns 409 SLIDE_MONITORING_CUTOVER without mutating archived records. Private/no-store.",
         "operationId": "resolveEvent",
         "parameters": [
           {
@@ -59204,37 +58915,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EventTransitionResult"
-                }
-              }
-            },
-            "description": "Transition committed with authenticated actor audit"
-          },
-          "400": {
-            "description": "Invalid input or manual basis; reason must be a nonblank string of at most 1024 characters"
-          },
           "401": {
             "description": "Authentication required"
           },
           "403": {
-            "description": "Permission or instance access denied"
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Archived event absent or inaccessible"
           },
           "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/EventTransitionResult"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Invalid state, repeat, conflict or uncommitted transition; refresh event/logs before retry"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); archived Slide events are read-only."
           },
           "500": {
             "description": "Unexpected route failure"
@@ -59249,7 +58960,8 @@
     },
     "/api/alerts/events/{id}/verify-recovery": {
       "post": {
-        "description": "First manual recovery confirmation on a resolved event records authenticated actor, time and basis. It is not an automatic metric observation-window verification. Requires alert:manage and current instance read-write access. Duplicate/late/conflicting requests return 409 and cannot overwrite the first audit. Writes and audit use one locked transaction.",
+        "deprecated": true,
+        "description": "Legacy Slide manual recovery confirmation (retired). Archived Slide alert events are read-only after HertzBeat monitoring cutover. Checks alert:manage and current event read-write access, then returns 409 SLIDE_MONITORING_CUTOVER without mutating archived records. Private/no-store.",
         "operationId": "confirmEventRecovery",
         "parameters": [
           {
@@ -59270,37 +58982,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EventTransitionResult"
-                }
-              }
-            },
-            "description": "Transition committed with authenticated actor audit"
-          },
-          "400": {
-            "description": "Invalid input or manual basis; reason must be a nonblank string of at most 1024 characters"
-          },
           "401": {
             "description": "Authentication required"
           },
           "403": {
-            "description": "Permission or instance access denied"
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Archived event absent or inaccessible"
           },
           "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/EventTransitionResult"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Invalid state, repeat, conflict or uncommitted transition; refresh event/logs before retry"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); archived Slide events are read-only."
           },
           "500": {
             "description": "Unexpected route failure"
@@ -59407,6 +59119,40 @@
       }
     },
     "/api/cron/jobs/{id}": {
+      "delete": {
+        "description": "Requires cron:manage and current target read-write access. Retired monitoring jobs (SLIDE_MONITORING_CUTOVER) and target-instance SQL script jobs (DATABASE_INVESTIGATION_ONLY) cannot be deleted so historical execution records stay auditable.",
+        "operationId": "deleteCronJob",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Job absent or inaccessible"
+          },
+          "409": {
+            "description": "Retired monitoring job (SLIDE_MONITORING_CUTOVER) or retired target-instance SQL script (DATABASE_INVESTIGATION_ONLY)"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
       "get": {
         "operationId": "getCronJob",
         "parameters": [
@@ -59429,7 +59175,7 @@
                 }
               }
             },
-            "description": "Job configuration including persisted identity and resource ceiling. owner-required tasks stay paused until admin rebinding."
+            "description": "Job configuration including persisted identity and resource ceiling. Retired monitoring and target-instance SQL script jobs report retired=true, retired_reason, enabled=false and next_run_at=null."
           },
           "404": {
             "description": "Job absent or inaccessible"
@@ -59442,7 +59188,7 @@
         ]
       },
       "put": {
-        "description": "Requires cron:manage and current target access. owner_user_id is admin-only; principal_type, handler_key, resource_scope and identity fields are server-owned. Maintenance handlers cannot be replaced by arbitrary descriptions or Agent tasks. Rebinding retains the paused state; enable explicitly after review.",
+        "description": "Requires cron:manage and current target access. owner_user_id is admin-only; principal_type, handler_key, resource_scope and identity fields are server-owned. Maintenance handlers cannot be replaced by arbitrary descriptions or Agent tasks. Retired monitoring jobs (SLIDE_MONITORING_CUTOVER) and target-instance SQL script jobs (DATABASE_INVESTIGATION_ONLY) cannot be enabled or edited, except single-field disable ({ enabled: false }).",
         "operationId": "updateCronJob",
         "parameters": [
           {
@@ -59479,7 +59225,7 @@
             "description": "Job absent or inaccessible"
           },
           "409": {
-            "description": "Job name already exists"
+            "description": "Job name conflict, retired monitoring job (SLIDE_MONITORING_CUTOVER), or retired target-instance SQL script (DATABASE_INVESTIGATION_ONLY)"
           }
         },
         "security": [
@@ -59491,7 +59237,7 @@
     },
     "/api/cron/jobs/{id}/run": {
       "post": {
-        "description": "Accepts a durable asynchronous run, not business completion. Idempotency-Key binds actor, job and parameters; reuse after dropped response. Old clients must upgrade with this release. Execution revalidates trigger and owner. Executes with current owner permissions intersected with persisted resources; manual administrator triggers cannot elevate the task. Durable run/tool audit must succeed before execution.",
+        "description": "Accepts a durable asynchronous run for active platform SQL scripts, maintenance handlers, or Agent jobs. Retired monitoring jobs return 409 SLIDE_MONITORING_CUTOVER and target-instance SQL script jobs return 409 DATABASE_INVESTIGATION_ONLY without enqueueing a run.",
         "operationId": "runCronJob",
         "parameters": [
           {
@@ -59534,7 +59280,7 @@
             "description": "Job absent or inaccessible"
           },
           "409": {
-            "description": "Idempotency key reused with different parameters"
+            "description": "Idempotency key conflict, retired monitoring job (SLIDE_MONITORING_CUTOVER), or retired target-instance SQL script (DATABASE_INVESTIGATION_ONLY)"
           },
           "500": {
             "description": "Execution or database failure"
@@ -59643,7 +59389,8 @@
     },
     "/api/cron/scripts/test": {
       "post": {
-        "description": "Requires cron:manage and current read access to the target instance. Tests draft SQL through the existing executor without creating a library script. Returns at most 100 rows; this request must not be automatically replayed after an unknown response.",
+        "deprecated": true,
+        "description": "Retired outside AI investigations. Validates input, cron:manage permission, and target instance read access, then returns 409 DATABASE_INVESTIGATION_ONLY without executing SQL or creating a library script.",
         "operationId": "testCronDraftScript",
         "requestBody": {
           "content": {
@@ -59656,9 +59403,6 @@
           "required": true
         },
         "responses": {
-          "200": {
-            "description": "SQL execution result (success/error, rows and duration), at most 100 rows"
-          },
           "400": {
             "description": "Invalid draft or target"
           },
@@ -59668,11 +59412,28 @@
           "403": {
             "description": "Permission or target access denied"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "DATABASE_INVESTIGATION_ONLY",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Retired direct target-instance SQL execution (DATABASE_INVESTIGATION_ONLY)"
+          },
           "429": {
             "description": "Rate limit exceeded"
-          },
-          "500": {
-            "description": "Execution failure"
           }
         },
         "security": [
@@ -61834,6 +61595,8 @@
     },
     "/api/metrics/discovery/{type}/{id}/stop": {
       "post": {
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without mutating discovery state.",
         "operationId": "stopDiscoveryInstance",
         "parameters": [
           {
@@ -61866,36 +61629,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DiscoveryState"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Live authorized discovery facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Revoked session"
-          },
-          "403": {
-            "description": "Resource authority denied"
-          },
-          "409": {
-            "description": "Revision conflict or unknown prior enumeration; never replay"
-          },
-          "422": {
-            "description": "Prototype unavailable"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no direct discovery probe or state mutation is performed."
           },
           "503": {
-            "description": "Result unknown"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -62353,7 +62117,8 @@
     },
     "/api/metrics/template-bindings/{type}/{id}/apply": {
       "post": {
-        "description": "Publishes a binding revision through the accepted host: live authorization (re-read after the policy lock), CAS on the trusted revision, operation key and audit in one transaction. An already committed caller key replays its receipt without a second revision. Look up an unknown outcome using the original key. An enabled revision stays pending until a fenced worker applies it. Saving selected pins with collection disabled preserves the pins and leaves collection disabled.",
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without modifying bindings.",
         "operationId": "applyMetricTemplateBinding",
         "parameters": [
           {
@@ -62387,39 +62152,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateBindingApplyResponse"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Authorized live configuration facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Live resource permission denied"
-          },
-          "404": {
-            "description": "Resource not found"
-          },
-          "409": {
-            "description": "Revision or operation-key conflict; no implicit retry"
-          },
-          "422": {
-            "description": "Receipt invalid, expired or consumed"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no mutation or legacy probe is performed."
           },
           "503": {
-            "description": "Configuration facts unavailable"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -62431,7 +62194,8 @@
     },
     "/api/metrics/template-bindings/{type}/{id}/collect": {
       "post": {
-        "description": "Admits one immediate collection of the current published fixed plan. The signed principal, resource, revision, plan/pin/target/credential identity and caller key are recorded, and exactly one job is queued in the existing workflow queue, in the same transaction. Replaying the same key under the same principal and intent returns that task without a second job, revision, audit or sample; any other reuse is 409. The response is the queryable task, never a claim that a sample already succeeded. Requires live management permission on the resource, re-read on the admission connection after the policy lock.",
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without enqueuing collection jobs.",
         "operationId": "collectMetricTemplateBindingNow",
         "parameters": [
           {
@@ -62465,39 +62229,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateCollectResponse"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Authorized live configuration facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Live resource permission denied"
-          },
-          "404": {
-            "description": "Resource not found"
-          },
-          "409": {
-            "description": "Not a template binding, disabled, revision conflict or caller-key conflict; no task was created"
-          },
-          "422": {
-            "description": "No executable plan for this resource"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no mutation or legacy probe is performed."
           },
           "503": {
-            "description": "Configuration facts unavailable"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -62713,7 +62475,8 @@
     },
     "/api/metrics/template-bindings/{type}/{id}/preview": {
       "post": {
-        "description": "Walks preflight → compile → resolve → plan for the exact pinned versions and reports every item decision with its release and applicability to the live target. Requires live management permission on this resource. Nothing is persisted.",
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER.",
         "operationId": "previewMetricTemplateBinding",
         "parameters": [
           {
@@ -62747,36 +62510,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateBindingPreview"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Authorized live configuration facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Live resource permission denied"
-          },
-          "404": {
-            "description": "Resource not found"
-          },
-          "422": {
-            "description": "Not executable for this target"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no mutation or legacy probe is performed."
           },
           "503": {
-            "description": "Configuration facts unavailable"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -62788,7 +62552,8 @@
     },
     "/api/metrics/template-bindings/{type}/{id}/probe": {
       "post": {
-        "description": "Bounded read-only capability acquisition for a first binding or an exact current native binding revision. Registered implementations use the pinned versions and trusted target. Observed capabilities are stored for the exact resource, pins, target and credential identity, base revision, actor and candidate intent. A successful filesystem read without an applicable sample records unknown capability for that item. The probe does not write a binding, revision, receipt, audit or applied marker. Requires live management permission throughout. Failed probes do not store evidence.",
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without probing managed targets.",
         "operationId": "probeMetricTemplateBindingCapabilities",
         "parameters": [
           {
@@ -62822,39 +62587,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateProbeResponse"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Authorized live configuration facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Live resource permission denied"
-          },
-          "404": {
-            "description": "Resource not found"
-          },
-          "409": {
-            "description": "Revision mismatch, legacy binding, changed target identity or probe busy"
-          },
-          "422": {
-            "description": "No implementable item or the probe failed; nothing was stored"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no mutation or legacy probe is performed."
           },
           "503": {
-            "description": "Configuration facts unavailable"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -62866,7 +62629,8 @@
     },
     "/api/metrics/template-bindings/{type}/{id}/trial": {
       "post": {
-        "description": "Trials an executable plan through real read-only collection. Checking an explicitly disabled configuration does not contact the target. A v2 receipt for an enabled plan requires valid read, transform and unit evidence and a good sample for every required item. A receipt for a disabled configuration authorizes only that exact configuration. Trials write no formal observations, history or alerts. Live permission is re-read after the resource lock and before every remote request.",
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without contacting managed targets.",
         "operationId": "trialMetricTemplateBinding",
         "parameters": [
           {
@@ -62900,39 +62664,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateTrialResponse"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Authorized live configuration facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Live resource permission denied"
-          },
-          "404": {
-            "description": "Resource not found"
-          },
-          "409": {
-            "description": "Trial busy or receipt id collision"
-          },
-          "422": {
-            "description": "Not executable or trial failed"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no mutation or legacy probe is performed."
           },
           "503": {
-            "description": "Configuration facts unavailable"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -62944,7 +62706,8 @@
     },
     "/api/metrics/template-bindings/{type}/{id}/unbind-preview": {
       "post": {
-        "description": "Read-only impact of removing exact pinned versions; no binding, history or event is modified.",
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER.",
         "operationId": "previewMetricTemplateUnbind",
         "parameters": [
           {
@@ -62978,36 +62741,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateUnbindPreviewResponse"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Authorized live configuration facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Live resource permission denied"
-          },
-          "404": {
-            "description": "Resource not found"
-          },
-          "409": {
-            "description": "Binding or pins changed"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no mutation or legacy probe is performed."
           },
           "503": {
-            "description": "Configuration facts unavailable"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -63019,7 +62783,7 @@
     },
     "/api/metrics/template-events/{eventId}": {
       "get": {
-        "description": "Live alert:view and resource read authority before and after the query. Returns existing event/alert ids, episode opening/latest evidence, immutable configuration/rule/template/sample/attempt snapshot, separate current binding revision, processing status and existing workflow delivery/receipt facts. The current availability of raw sampling sources is separate from the snapshot. No raw payloads or channel credentials. Acknowledgement additionally requires alert:manage and resource management; only processing status changes, never recovery, execution or notification admission. Private/no-store.",
+        "description": "Read-only archived template-event evidence. Live alert:view and resource read authority before and after the query. Returns existing event/alert ids, episode opening/latest evidence, immutable configuration/rule/template/sample/attempt snapshot, separate current binding revision, processing status and existing workflow delivery/receipt facts. Private/no-store.",
         "operationId": "getTemplateEventEvidence",
         "parameters": [
           {
@@ -63068,7 +62832,8 @@
     },
     "/api/metrics/template-events/{eventId}/acknowledge": {
       "post": {
-        "description": "Live alert:view and resource read authority before and after the query. Returns existing event/alert ids, episode opening/latest evidence, immutable configuration/rule/template/sample/attempt snapshot, separate current binding revision, processing status and existing workflow delivery/receipt facts. The current availability of raw sampling sources is separate from the snapshot. No raw payloads or channel credentials. Acknowledgement additionally requires alert:manage and resource management; only processing status changes, never recovery, execution or notification admission. Private/no-store.",
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Archived Slide template events are read-only; checks live alert:manage authority and returns 409 SLIDE_MONITORING_CUTOVER. Private/no-store.",
         "operationId": "acknowledgeTemplateEvent",
         "parameters": [
           {
@@ -63082,30 +62847,34 @@
           }
         ],
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live alert:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateEventEvidence"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Authorized live configuration facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Live resource permission denied"
-          },
-          "404": {
-            "description": "Resource not found"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no mutation or legacy probe is performed."
           },
           "503": {
-            "description": "Configuration facts unavailable"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -63117,7 +62886,8 @@
     },
     "/api/metrics/template-events/{eventId}/close": {
       "post": {
-        "description": "Requires live alert:view, alert:manage and resource management, and the opening rule snapshot must allow manual closing. Idempotently closes only the selected occurrence, preserves metric evidence and queues recovery delivery through the original problem delivery channels. Returns the current event evidence. Private/no-store.",
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Archived Slide template events are read-only; checks live alert:manage authority and returns 409 SLIDE_MONITORING_CUTOVER. Private/no-store.",
         "operationId": "closeTemplateEvent",
         "parameters": [
           {
@@ -63138,33 +62908,38 @@
                 "type": "object"
               }
             }
-          }
+          },
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live alert:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateEventEvidence"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Authorized live configuration facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Live resource permission denied"
-          },
-          "404": {
-            "description": "Resource not found"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no mutation or legacy probe is performed."
           },
           "503": {
-            "description": "Configuration facts unavailable"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -63176,6 +62951,8 @@
     },
     "/api/metrics/template-governance/batches": {
       "post": {
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without mutating rollout batches.",
         "operationId": "templateRolloutCreate",
         "parameters": [],
         "requestBody": {
@@ -63186,39 +62963,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateRolloutCreated"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Live authorized facts; submitted is not applied"
-          },
-          "400": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "401": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "403": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "404": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "409": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "422": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no rollout mutation is performed."
           },
           "503": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -63283,6 +63058,8 @@
     },
     "/api/metrics/template-governance/batches/{id}/{type}/{resourceId}": {
       "post": {
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without mutating rollout batches.",
         "operationId": "templateRolloutStep",
         "parameters": [
           {
@@ -63318,39 +63095,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateRolloutItem"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Live authorized facts; submitted is not applied"
-          },
-          "400": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "401": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "403": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "404": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "409": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "422": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no rollout mutation is performed."
           },
           "503": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -63362,6 +63137,8 @@
     },
     "/api/metrics/template-governance/preview": {
       "post": {
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without mutating rollout batches.",
         "operationId": "templateRolloutPreview",
         "parameters": [],
         "requestBody": {
@@ -63372,39 +63149,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateRolloutPreview"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Live authorized facts; submitted is not applied"
-          },
-          "400": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "401": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "403": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "404": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "409": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
-          },
-          "422": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no rollout mutation is performed."
           },
           "503": {
-            "description": "Typed refusal or unknown storage outcome. Retry the exact operation key; never assume applied."
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -63672,7 +63447,8 @@
         ]
       },
       "post": {
-        "description": "Create a monitoring template with an empty draft. Requires metric:manage. Retry an uncertain response with the same operation key.",
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without persisting any template.",
         "operationId": "createMetricTemplate",
         "requestBody": {
           "content": {
@@ -63682,36 +63458,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateAuthoringResult"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Live authorized template facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Session revoked"
-          },
-          "403": {
-            "description": "Permission revoked or built-in immutable"
-          },
-          "409": {
-            "description": "Revision or retry conflict"
-          },
-          "422": {
-            "description": "Template cannot be published"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no template write is performed."
           },
           "503": {
-            "description": "Storage unavailable; retry same operation key"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -63723,6 +63500,8 @@
     },
     "/api/metrics/templates/{templateId}/copy": {
       "post": {
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without modifying templates.",
         "operationId": "templateAuthoringcopy",
         "parameters": [
           {
@@ -63742,36 +63521,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateAuthoringResult"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Live authorized template facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Session revoked"
-          },
-          "403": {
-            "description": "Permission revoked or built-in immutable"
-          },
-          "409": {
-            "description": "Revision or retry conflict"
-          },
-          "422": {
-            "description": "Template cannot be published"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no template write is performed."
           },
           "503": {
-            "description": "Storage unavailable; retry same operation key"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -63783,6 +63563,8 @@
     },
     "/api/metrics/templates/{templateId}/discovery-preview": {
       "post": {
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without contacting managed targets.",
         "operationId": "previewTemplateDiscovery",
         "parameters": [
           {
@@ -63802,36 +63584,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DiscoveryPreview"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Live authorized discovery facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Revoked session"
-          },
-          "403": {
-            "description": "Resource authority denied"
-          },
-          "409": {
-            "description": "Revision conflict or unknown prior enumeration; never replay"
-          },
-          "422": {
-            "description": "Prototype unavailable"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no direct discovery probe or state mutation is performed."
           },
           "503": {
-            "description": "Result unknown"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -63843,6 +63626,8 @@
     },
     "/api/metrics/templates/{templateId}/draft": {
       "post": {
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without modifying templates.",
         "operationId": "templateAuthoringdraft",
         "parameters": [
           {
@@ -63862,36 +63647,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateAuthoringResult"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Live authorized template facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Session revoked"
-          },
-          "403": {
-            "description": "Permission revoked or built-in immutable"
-          },
-          "409": {
-            "description": "Revision or retry conflict"
-          },
-          "422": {
-            "description": "Template cannot be published"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no template write is performed."
           },
           "503": {
-            "description": "Storage unavailable; retry same operation key"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -63953,6 +63739,8 @@
     },
     "/api/metrics/templates/{templateId}/item": {
       "post": {
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without modifying templates.",
         "operationId": "templateAuthoringitem",
         "parameters": [
           {
@@ -63972,36 +63760,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateAuthoringResult"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Live authorized template facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Session revoked"
-          },
-          "403": {
-            "description": "Permission revoked or built-in immutable"
-          },
-          "409": {
-            "description": "Revision or retry conflict"
-          },
-          "422": {
-            "description": "Template cannot be published"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no template write is performed."
           },
           "503": {
-            "description": "Storage unavailable; retry same operation key"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -64013,6 +63802,8 @@
     },
     "/api/metrics/templates/{templateId}/name": {
       "post": {
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without modifying templates.",
         "operationId": "templateAuthoringname",
         "parameters": [
           {
@@ -64032,36 +63823,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateAuthoringResult"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Live authorized template facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Session revoked"
-          },
-          "403": {
-            "description": "Permission revoked or built-in immutable"
-          },
-          "409": {
-            "description": "Revision or retry conflict"
-          },
-          "422": {
-            "description": "Template cannot be published"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no template write is performed."
           },
           "503": {
-            "description": "Storage unavailable; retry same operation key"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -64073,6 +63865,8 @@
     },
     "/api/metrics/templates/{templateId}/publish": {
       "post": {
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without modifying templates.",
         "operationId": "templateAuthoringpublish",
         "parameters": [
           {
@@ -64092,36 +63886,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateAuthoringResult"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Live authorized template facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Session revoked"
-          },
-          "403": {
-            "description": "Permission revoked or built-in immutable"
-          },
-          "409": {
-            "description": "Revision or retry conflict"
-          },
-          "422": {
-            "description": "Template cannot be published"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no template write is performed."
           },
           "503": {
-            "description": "Storage unavailable; retry same operation key"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -64133,7 +63928,8 @@
     },
     "/api/metrics/templates/{templateId}/repin": {
       "post": {
-        "description": "Publishes one new immutable template version whose items pin an installed release that applies to the named resource. Requires metric:manage and live management permission on that resource; the published audit records the real caller. Never edits a published version, never relaxes applicability and never widens permission.",
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without publishing a template version.",
         "operationId": "repinMetricTemplateVersion",
         "parameters": [
           {
@@ -64154,36 +63950,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateRepinResponse"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Authorized live configuration facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Live resource permission denied"
-          },
-          "404": {
-            "description": "Resource not found"
-          },
-          "422": {
-            "description": "No compatible release, or the item semantics changed; nothing was published"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no mutation or legacy probe is performed."
           },
           "503": {
-            "description": "Configuration facts unavailable"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -64195,6 +63992,8 @@
     },
     "/api/metrics/templates/{templateId}/save": {
       "post": {
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without modifying templates.",
         "operationId": "templateAuthoringsave",
         "parameters": [
           {
@@ -64214,36 +64013,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateAuthoringResult"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Live authorized template facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Session revoked"
-          },
-          "403": {
-            "description": "Permission revoked or built-in immutable"
-          },
-          "409": {
-            "description": "Revision or retry conflict"
-          },
-          "422": {
-            "description": "Template cannot be published"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no template write is performed."
           },
           "503": {
-            "description": "Storage unavailable; retry same operation key"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -64255,7 +64055,8 @@
     },
     "/api/metrics/templates/{templateId}/triggers": {
       "post": {
-        "description": "Publish restricted structured problem and independent recovery conditions as immutable rule and template versions in one transaction. Requires live metric:manage reloaded after locks and before commit; CAS refuses unpublished draft edits and stale versions. No collection or event is generated by publication.",
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without publishing trigger rules.",
         "operationId": "publishTemplateTrigger",
         "parameters": [
           {
@@ -64275,39 +64076,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateTriggerPublication"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Authorized live configuration facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Live resource permission denied"
-          },
-          "404": {
-            "description": "Resource not found"
-          },
-          "409": {
-            "description": "Version or draft conflict"
-          },
-          "422": {
-            "description": "Restricted rule refused"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no mutation or legacy probe is performed."
           },
           "503": {
-            "description": "Configuration facts unavailable"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -64319,7 +64118,8 @@
     },
     "/api/metrics/templates/{templateId}/triggers/delete": {
       "post": {
-        "description": "Remove one trigger rule from the template and publish a new immutable template version in one transaction. Requires live metric:manage reloaded after locks and before commit; CAS refuses unpublished draft edits, stale versions and rules still depended on by other triggers.",
+        "deprecated": true,
+        "description": "Retired after HertzBeat monitoring cutover. Checks live metric:manage authority and returns 409 SLIDE_MONITORING_CUTOVER without deleting trigger rules.",
         "operationId": "deleteTemplateTrigger",
         "parameters": [
           {
@@ -64339,39 +64139,37 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
-          "200": {
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Live metric:manage permission denied"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateTriggerDeletion"
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "const": "SLIDE_MONITORING_CUTOVER",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "type": "object"
                 }
               }
             },
-            "description": "Authorized live configuration facts"
-          },
-          "400": {
-            "description": "Invalid input"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Live resource permission denied"
-          },
-          "404": {
-            "description": "Resource not found"
-          },
-          "409": {
-            "description": "Version or draft conflict"
-          },
-          "422": {
-            "description": "Trigger removal refused"
+            "description": "Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); no mutation or legacy probe is performed."
           },
           "503": {
-            "description": "Configuration facts unavailable"
+            "description": "Authorization store unavailable"
           }
         },
         "security": [
@@ -68464,112 +68262,6 @@
               }
             },
             "description": "Single-resource state, freshness, alerts and impact scope"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
-      }
-    },
-    "/api/resources/instance/{id}/hertzbeat": {
-      "get": {
-        "operationId": "getHertzBeatPilotAvailability",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "minimum": 1,
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HertzBeatPilotAvailability"
-                }
-              }
-            },
-            "description": "Authorized isolated viewer origin"
-          },
-          "401": {
-            "description": "Authentication required or session revoked"
-          },
-          "403": {
-            "description": "Current instance view permission and instance scope required"
-          },
-          "404": {
-            "description": "Pilot disabled or no binding for an available PostgreSQL instance"
-          },
-          "503": {
-            "description": "Slide could not verify current access"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
-      }
-    },
-    "/api/resources/instance/{id}/hertzbeat/query": {
-      "post": {
-        "operationId": "queryHertzBeatPilot",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "minimum": 1,
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/HertzBeatPilotQuery"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HertzBeatPilotResult"
-                }
-              }
-            },
-            "description": "Read-only PostgreSQL connection metrics"
-          },
-          "400": {
-            "description": "Query is outside the fixed pilot request contract"
-          },
-          "401": {
-            "description": "Authentication required or session revoked"
-          },
-          "403": {
-            "description": "Current instance view permission and instance scope required"
-          },
-          "404": {
-            "description": "Pilot disabled or no binding for an available PostgreSQL instance"
-          },
-          "502": {
-            "description": "HertzBeat metrics unavailable"
-          },
-          "503": {
-            "description": "Slide could not verify current access"
           }
         },
         "security": [

@@ -1,6 +1,12 @@
 import { readFileSync, writeFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { responseHash } from '@slide/agent-core';
+const monitoring = vi.hoisted(() => ({
+  discoverInvestigationMetrics: vi.fn(),
+  readInvestigationMetrics: vi.fn(),
+  monitoringToolFailure: vi.fn((error: any) => ({ success: false, status: 'error', errorCode: error?.message ?? 'HERTZBEAT_MONITORING_UNAVAILABLE', error: '监控证据暂不可用' })),
+}));
+vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => monitoring);
 import { createQueryMetricsTool } from '../tools/ops/query_metrics.js';
 import { admin } from '../metrics/policy/test-support.js';
 import { investigationToolContextResult } from './executor.js';
@@ -81,7 +87,8 @@ describe('B5 discovery is actionable before explicit metric reads', () => {
   });
 
   it('offers strict, bounded, exhaustive discovery pages and explicit full definitions', async () => {
-    const tool = createQueryMetricsTool({ discover: async () => catalog } as any);
+    monitoring.discoverInvestigationMetrics.mockResolvedValue(catalog.definitions);
+    const tool = createQueryMetricsTool();
     const base = { resourceType: 'instance', resourceId: 1, mode: 'discover' };
     const ids: string[] = [];
     for (let offset: number | null = 0; offset !== null;) {
@@ -95,7 +102,7 @@ describe('B5 discovery is actionable before explicit metric reads', () => {
     expect(ids).toEqual(catalog.definitions.map((d: any) => d.id));
     const chosen = catalog.definitions.find((d: any) => d.id === 'custom.mysql.processlist_connections');
     const detail: any = await tool.handler({ ...base, metric_ids: [chosen.id] }, { actor: admin });
-    expect(detail).toMatchObject({ success: true, data: { definitions: [chosen], discovery: { detail: 'definition', next_offset: null } } });
+    expect(detail).toMatchObject({ success: true, data: { definitions: [chosen], discovery: { next_offset: null } } });
     for (const extra of [{ discovery_limit: 65 }, { discovery_offset: -1 }, { metric_ids: [chosen.id], discovery_offset: 0 }, { metric_ids: [chosen.id, chosen.id] }])
       expect(await tool.handler({ ...base, ...extra }, { actor: admin })).toMatchObject({ success: false, errorCode: 'INVALID_ARGUMENTS' });
     expect(await tool.handler({ ...base, metric_ids: ['invented.metric'] }, { actor: admin })).toMatchObject({ success: false, errorCode: 'UNKNOWN_METRIC' });
@@ -146,6 +153,18 @@ async function sdkDiscoveredMetrics(window: number, output: number) {
     const suffix = projectContextBlocks([runtimeBlock('runtime', currentTime(new Date('2026-10-22T05:06:30Z')))]);
     await autoCompact(manager, raw, provider, recovery, refill, persist, false, suffix);
     const service = retainedService(), tool = createQueryMetricsTool(service);
+    monitoring.discoverInvestigationMetrics.mockImplementation(async (actor: any, resource: any) => (await service.discover(actor, resource)).definitions);
+    monitoring.readInvestigationMetrics.mockImplementation(async (actor: any, resource: any, sel: any) => {
+      const data = await service.query(actor, {
+        resource, metric_ids: sel.ids,
+        ...(sel.window ? { from: new Date(sel.window.from).toISOString(), to: new Date(sel.window.to).toISOString() } : {}),
+      });
+      if (sel.seriesIndex === undefined) return data;
+      const metric = data.metrics[0];
+      const total = metric?.series?.length ?? 0;
+      return { ...data, selection: { series_index: sel.seriesIndex, total_series: total },
+        metrics: metric ? [{ ...metric, series: metric.series.slice(sel.seriesIndex, sel.seriesIndex + 1) }] : [] };
+    });
     const send = async (args: any, validate: (view: any) => void) => {
       const receipt: any = await tool.handler(args, { actor: admin });
       if (!receipt.success && args.metric_ids) await service.query(admin, { resource: { type: args.resourceType, id: args.resourceId }, metric_ids: args.metric_ids, from: args.from, to: args.to });
@@ -191,7 +210,7 @@ async function sdkDiscoveredMetrics(window: number, output: number) {
       const samples = formal.cycles[2].samples;
       const time = samples[0]?.observedAt ?? formal.cycles[2].attempt.started_at;
       const to = new Date(Date.parse(time) + 1).toISOString(), from = new Date(Date.parse(to) - 60000).toISOString();
-      await send({ resourceType: type, resourceId: resource.ref.id, metric_ids: [definition.id], series_index: 0, from, to }, view => {
+      await send({ resourceType: type, resourceId: resource.ref.id, mode: 'history', metric_ids: [definition.id], series_index: 0, from, to }, view => {
         const m = view.data.metrics[0];
         expect(m.definition.id).toBe(definition.id);
         expect(m.definition.semantic_version).toBe(definition.semantic_version);
@@ -202,7 +221,6 @@ async function sdkDiscoveredMetrics(window: number, output: number) {
         if (type === 'server' && definition.id === 'host.network.bytes_total') {
           expect(m.state).toBe('temporary_failure'); expect(m.attempt.error).toBe('parse_error');
           expect(m.series).toEqual([]); expect(view.status).toBe('warning');
-          expect(view.next_actions.length).toBeGreaterThan(0);
         } else {
           const series = m.series[0], b = series.buckets[0];
           const source = samples.find((s: any) => JSON.stringify(s.dimensions) === JSON.stringify(series.dimensions));
@@ -223,7 +241,7 @@ async function sdkDiscoveredMetrics(window: number, output: number) {
     expect(JSON.stringify(raw.slice(0, retained.entries.length + retained.users.length + 1))).toBe(original);
     expect(sourceHash(raw.slice(0, retained.entries.length + retained.users.length + 1))).toBe(originalHash);
     const denied: any = await tool.handler({ resourceType: 'instance', resourceId: 1, mode: 'discover' }, { actor: { ...admin, permissions: [] } });
-    expect(denied).toMatchObject({ success: false, errorCode: 'POLICY_FORBIDDEN' });
+    expect(denied).toMatchObject({ success: false, errorCode: 'RESOURCE_FORBIDDEN' });
   } finally {
     if (process.env.OPS_DISCOVERY_EVIDENCE_DIR) writeFileSync(process.env.OPS_DISCOVERY_EVIDENCE_DIR + `/sdk-${window}.json`, JSON.stringify({
       kind: 'local SDK HTTP replay; no product model', window, output, fixture: fixture.provenance, sourceHash: originalHash,

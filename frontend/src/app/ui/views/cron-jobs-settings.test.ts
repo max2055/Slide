@@ -254,46 +254,180 @@ describe('Cron creation, display and draft script testing', () => {
     expect(page.shadowRoot!.querySelectorAll('.table-row')).toHaveLength(3);
     page.filterMode = 'script'; expect(page.filteredJobs.map((j: any) => j.id)).toEqual([4]);
   });
-  it('restores the saved target database on edit and drops it when the target instance changes', async () => {
+  it('creates platform-DB SQL scripts without target-instance selector or direct test execution', async () => {
     const page = await mount();
-    page.instances = [
-      { id: 9, db_type: 'mysql', name: 'Original' },
-      { id: 10, db_type: 'mysql', name: 'Replacement' },
-    ];
-    page.openEditDialog({ ...job, task_type: 'script', target_instance_id: 9, target_database: 'inspection' });
-    expect(page.formTargetDatabase).toBe('inspection');
-    page.onInstanceChange({ target: { value: '9' } });
-    expect(page.formTargetDatabase).toBe('inspection');
-    page.onInstanceChange({ target: { value: '10' } });
-    expect(page.formTargetDatabase).toBe('');
+    await page.openCreateDialog();
+    await page.updateComplete;
+    page.formName = '平台统计脚本';
+    page.formTaskType = 'script';
+    page.scriptEditorContent = 'SELECT 1 AS ok';
+    await page.updateComplete;
+    expect(page.shadowRoot!.querySelector('select[aria-label="目标实例"]')).toBeNull();
+    expect(page.shadowRoot!.textContent).toContain('Slide 平台自身数据库');
+    expect(page.shadowRoot!.textContent).not.toContain('测试执行');
+
+    authFetch.mockClear();
+    authFetch.mockImplementation(async (url: string, options?: RequestInit) => {
+      if (url === '/api/cron/scripts' && options?.method === 'POST') return response({ id: 77 }, 201);
+      if (url === '/api/cron/jobs' && options?.method === 'POST') return response({ id: 88 }, 201);
+      return response([]);
+    });
+    await page.saveTask();
+    const jobCall = authFetch.mock.calls.find(([url, options]) => url === '/api/cron/jobs' && options?.method === 'POST');
+    expect(jobCall).toBeTruthy();
+    expect(JSON.parse(jobCall![1].body)).toMatchObject({
+      task_type: 'script',
+      script_id: 77,
+      target_instance_id: null,
+    });
   });
-  async function draft() {
-    const page = await mount(); await page.openCreateDialog(); await Promise.resolve();
-    page.formTaskType = 'script'; page.formTargetInstanceId = 9; page.formTargetDatabase = 'inspection'; page.scriptEditorContent = 'SELECT 1';
-    authFetch.mockClear(); return page;
-  }
-  it.each([200, 403, 500])('tests an unsaved draft without creating a library script even with HTTP %i (#654)', async status => {
-    const page = await draft(); authFetch.mockResolvedValue(response({ success: status === 200 }, status));
-    await page.onTestExecute();
-    expect(authFetch).toHaveBeenCalledTimes(1);
-    expect(authFetch).toHaveBeenCalledWith('/api/cron/scripts/test', expect.objectContaining({ method: 'POST', body: JSON.stringify({ instance_id: 9, database: 'inspection', content: 'SELECT 1' }) }));
-    expect(page.formScriptId).toBeNull(); page.closeFormDialog(); expect(authFetch).toHaveBeenCalledTimes(1);
+
+  it('explicitly sends task_type=agent and omits script_id (matching CronJobUpdateRequest) when switching a platform SQL job to agent mode', async () => {
+    const scriptJob = {
+      ...job, id: 20, name: '平台脚本', task_type: 'script', script_id: 77,
+      script_binding: { version: 1, scriptId: 77, targetInstanceId: null, content: 'SELECT 7 AS qualified_value' },
+      target_instance_id: null, task_description: 'SELECT 7 AS qualified_value', enabled: false,
+    };
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/cron/jobs') return response([scriptJob]);
+      return response([]);
+    });
+    const page = await mount();
+    page.openEditDialog(scriptJob);
+    await page.updateComplete;
+    page.formTaskType = 'agent';
+    page.formTaskDescription = '每天生成一次平台任务状态摘要';
+    await page.updateComplete;
+
+    authFetch.mockClear();
+    authFetch.mockImplementation(async (url: string, options?: RequestInit) => {
+      if (url === '/api/cron/jobs/20' && options?.method === 'PUT') return response({ message: '更新成功' }, 200);
+      return response([]);
+    });
+    await page.saveTask();
+    const putCall = authFetch.mock.calls.find(([url, options]) => url === '/api/cron/jobs/20' && options?.method === 'PUT');
+    expect(putCall).toBeTruthy();
+    const payload = JSON.parse(putCall![1].body);
+    expect(payload).toMatchObject({
+      task_type: 'agent',
+      task_description: '每天生成一次平台任务状态摘要',
+    });
+    expect('script_id' in payload).toBe(false);
   });
-  it('tests an edited saved script via draft endpoint without mutating the saved script', async () => {
-    const page = await draft(); page.formScriptId = 77; authFetch.mockResolvedValue(response({ success: true }));
-    await page.onTestExecute();
-    expect(authFetch.mock.calls.map(([url, options]) => [url, options.method])).toEqual([['/api/cron/scripts/test', 'POST']]);
-    expect(page.formScriptId).toBe(77);
-  });
-  it('surfaces draft test failure without saving edits when user cancels', async () => {
-    const page = await draft(); page.formScriptId = 77; authFetch.mockResolvedValue(response({ error: '语法错误' }, 400));
-    await page.onTestExecute();
-    expect(authFetch).toHaveBeenCalledTimes(1);
-    expect(authFetch).toHaveBeenCalledWith('/api/cron/scripts/test', expect.objectContaining({ method: 'POST' }));
-    expect(page.testResult).toContain('语法错误'); expect(page.testRunning).toBe(false);
+
+  it('ignores delayed script responses after switching edit dialogs and disables submit while script is loading', async () => {
+    const jobA = { ...job, id: 14, name: '任务A', task_type: 'script', script_id: 101, target_instance_id: null };
+    const jobB = { ...job, id: 15, name: '任务B', task_type: 'script', script_id: 102, target_instance_id: null };
+    let resolveA!: (res: unknown) => void;
+    let signalA!: AbortSignal;
+    authFetch.mockImplementation(async (url: string, options?: RequestInit) => {
+      if (url === '/api/cron/jobs') return response([jobA, jobB]);
+      if (url === '/api/cron/scripts/101') {
+        signalA = options?.signal as AbortSignal;
+        return new Promise(resolve => { resolveA = resolve; });
+      }
+      if (url === '/api/cron/scripts/102') {
+        return response({ id: 102, content: "SELECT 'from_b' AS v", target_db_type: 'mysql' });
+      }
+      return response([]);
+    });
+    const page = await mount();
+    page.openEditDialog(jobA);
+    await page.updateComplete;
+    // While A's script is still loading, save must be disabled and no-op
+    expect(page.scriptLoading).toBe(true);
+    const saveBtn = page.shadowRoot!.querySelector<HTMLButtonElement>('app-dialog .btn-primary')!;
+    expect(saveBtn.disabled).toBe(true);
+    await page.saveTask();
+    expect(authFetch.mock.calls.some(([u, o]) => u === '/api/cron/jobs/14' && o?.method === 'PUT')).toBe(false);
+
+    // Cancel A and open B
     page.closeFormDialog();
-    expect(authFetch).toHaveBeenCalledTimes(1);
+    expect(signalA.aborted).toBe(true);
+    page.openEditDialog(jobB);
+    await vi.waitFor(() => expect(page.scriptEditorContent).toBe("SELECT 'from_b' AS v"));
+
+    // Now release A's delayed response: B's SQL must NOT be overwritten
+    resolveA(response({ id: 101, content: "SELECT 'from_a' AS v", target_db_type: 'mysql' }));
+    await Promise.resolve();
+    await page.updateComplete;
+    expect(page.scriptEditorContent).toBe("SELECT 'from_b' AS v");
   });
+
+  it('populates bound script snapshot and preserves binding when editing metadata only, and blocks empty cron_expr', async () => {
+    const boundJob = {
+      ...job, id: 17, name: '绑定脚本任务', description: 'old', task_type: 'script', script_id: 77,
+      script_binding: { version: 1, scriptId: 77, targetInstanceId: null, content: "SELECT 'bound_version' AS col" },
+      target_instance_id: null, task_description: "SELECT 'bound_version' AS col",
+    };
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/cron/jobs') return response([boundJob]);
+      if (url === '/api/cron/scripts/77') return response({ id: 77, content: "SELECT 'source_version' AS col", target_db_type: 'mysql' });
+      return response([]);
+    });
+    const page = await mount();
+    page.openEditDialog(boundJob);
+    await page.updateComplete;
+    expect(page.scriptEditorContent).toBe("SELECT 'bound_version' AS col");
+
+    // Empty cron_expr is blocked before any HTTP call
+    authFetch.mockClear();
+    page.formCronExpr = '   ';
+    await page.saveTask();
+    expect(page.formError).toContain('Cron 表达式不能为空');
+    expect(authFetch).not.toHaveBeenCalled();
+
+    // Description-only edit preserves script_binding (no PUT /api/cron/scripts/:id and no script_id/task_type in PUT /api/cron/jobs/:id)
+    page.formCronExpr = '0 * * * *';
+    page.formDescription = 'new description only';
+    authFetch.mockImplementation(async (url: string, options?: RequestInit) => {
+      if (url === '/api/cron/jobs/17' && options?.method === 'PUT') return response({ message: '更新成功' }, 200);
+      return response([]);
+    });
+    await page.saveTask();
+    expect(authFetch.mock.calls.some(([url, options]) => url.startsWith('/api/cron/scripts/') && options?.method === 'PUT')).toBe(false);
+    const putCall = authFetch.mock.calls.find(([url, options]) => url === '/api/cron/jobs/17' && options?.method === 'PUT');
+    expect(putCall).toBeTruthy();
+    const putBody = JSON.parse(putCall![1].body);
+    expect(putBody.description).toBe('new description only');
+    expect('script_id' in putBody).toBe(false);
+    expect('task_type' in putBody).toBe(false);
+    expect('target_instance_id' in putBody).toBe(false);
+  });
+
+  it('marks retired monitoring and target-instance SQL jobs clearly and blocks enable/run/edit while keeping logs readable', async () => {
+    const retiredLog = {
+      ...job, id: 11, name: '数据库日志采集', enabled: false, retired: true, retired_reason: 'SLIDE_MONITORING_CUTOVER',
+    };
+    const retiredSql = {
+      ...job, id: 12, name: '旧实例脚本', task_type: 'script', target_instance_id: 9,
+      enabled: false, retired: true, retired_reason: 'DATABASE_INVESTIGATION_ONLY',
+    };
+    authFetch.mockResolvedValueOnce(response([retiredLog, retiredSql]));
+    const page = await mount();
+    const rows = [...page.shadowRoot!.querySelectorAll('.table-row')];
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.textContent).toContain('已退役');
+      expect(row.textContent).toContain('执行记录');
+      const buttons = [...row.querySelectorAll('button')].map(b => b.textContent?.trim());
+      expect(buttons).not.toContain('执行');
+      expect(row.querySelector('button[title="编辑"]')).toBeNull();
+      expect(row.querySelector('button[title="删除"]')).toBeNull();
+      const toggle = row.querySelector<any>('app-toggle')!;
+      expect(toggle.disabled).toBe(true);
+    }
+    authFetch.mockClear();
+    await page.toggleJob(retiredLog);
+    page.openTriggerDialog(retiredSql);
+    page.openEditDialog(retiredSql);
+    page.confirmDelete(retiredSql);
+    expect(page.triggerDialogOpen).toBe(false);
+    expect(page.showCreateDialog).toBe(false);
+    expect(page.deleteConfirmOpen).toBe(false);
+    expect(authFetch).not.toHaveBeenCalled();
+  });
+
   it('hides write actions for read-only cron:view users and displays schedule timezone', async () => {
     localStorage.setItem('permissions', JSON.stringify(['cron:view']));
     authFetch.mockResolvedValueOnce(response([
@@ -309,17 +443,5 @@ describe('Cron creation, display and draft script testing', () => {
     expect(buttons).not.toContain('执行');
     page.openTriggerDialog(job);
     expect(page.triggerDialogOpen).toBe(false);
-  });
-  it('prevents duplicate requests and ignores stale results after close/reopen', async () => {
-    const page = await draft(); let finish!: (value: unknown) => void;
-    authFetch.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-    const pending = page.onTestExecute(); await page.onTestExecute(); expect(authFetch).toHaveBeenCalledTimes(1);
-    page.closeFormDialog(); await page.openCreateDialog();
-    finish(response({ result: 'old' })); await pending;
-    expect(page.testResult).toBeNull(); expect(page.formScriptId).toBeNull();
-  });
-  it('reports an uncertain network response without retrying or creating a script', async () => {
-    const page = await draft(); authFetch.mockRejectedValueOnce(new Error('offline')); await page.onTestExecute();
-    expect(page.testResult).toContain('offline'); expect(page.testRunning).toBe(false); expect(authFetch).toHaveBeenCalledTimes(1);
   });
 });

@@ -20,8 +20,8 @@ const deadlineWait = async (condition: () => boolean, ms = 2000) => {
 export async function qualifyBoundedQueue(pool: Pool) {
   const store = new MysqlWorkflowStore(() => pool as any);
   const runtime = (concurrency = 3, lease = 30) => new BoundedWorkflowRuntime(store, randomUUID(), concurrency, (j, context) => store.resourcesFor(j, context), lease);
-  const [alertRow] = await pool.execute<any>("INSERT INTO alerts (instance_id, alert_type, level, title, message) VALUES (NULL, 'performance', 'warning', 'queue fixture', 'fake handler')");
-  const alertId = Number(alertRow.insertId);
+  const [reportRow] = await pool.execute<any>("INSERT INTO reports (name, type, format, instance_id, status) VALUES ('queue fixture', 'health', 'html', NULL, 'completed')");
+  const reportFixtureId = Number(reportRow.insertId);
   // No external instance connections. This source is only consumed by a fake handler.
   let configId = 900000;
   const enqueue = async (type: string, resource: number) => {
@@ -33,9 +33,9 @@ export async function qualifyBoundedQueue(pool: Pool) {
       await pool.execute(`INSERT INTO report_schedule_occurrences
         (config_id, occurrence_at, state, workflow_job_id, config_snapshot) VALUES (?, ?, 'queued', ?, ?)`,
         [configId, occurrenceAt, id, JSON.stringify({ type: 'health', instance_id: resource })]);
-    } else if (type === 'notification.deliver') {
-      await pool.execute('UPDATE alerts SET instance_id = ? WHERE id = ?', [resource, alertId]);
-      payload = { alertId, channelId: 1 };
+    } else if (type === 'report.notify') {
+      await pool.execute('UPDATE reports SET instance_id = ? WHERE id = ?', [resource, reportFixtureId]);
+      payload = { reportId: reportFixtureId, channelId: 1 };
     } else payload = { resource: { type: 'instance', id: resource }, revision: 1 };
     if (type === 'report.occurrence') assert.deepEqual(await store.resourcesFor({ id, type, payload, attempts: 1, maxAttempts: 5, fencingToken: 1 }), [`instance:${resource}`]);
     await store.enqueue({ id, type, schemaVersion: 1, payload, idempotencyKey: id, availableAt: new Date(Date.now() - 1000) });
@@ -59,7 +59,7 @@ export async function qualifyBoundedQueue(pool: Pool) {
       if (j.type === 'metrics.collect') expectCollectionKeys(await store.resourcesFor(j, context), j);
 
       starts[j.type] = Date.now();
-      const resource = j.type === 'report.occurrence' ? 1 : sameResource ? 1 : j.type === 'notification.deliver' ? 2 : 3;
+      const resource = j.type === 'report.occurrence' ? 1 : sameResource ? 1 : j.type === 'report.notify' ? 2 : 3;
       if (activeResources.has(resource)) overlaps++;
       activeResources.add(resource); peak = Math.max(peak, ++active);
       try { if (j.type === 'report.occurrence') await sleep(10000); completed.push(j.id); }
@@ -71,7 +71,7 @@ export async function qualifyBoundedQueue(pool: Pool) {
     const ticks: Array<Promise<unknown>> = [report];
     try {
       await deadlineWait(() => !!starts['report.occurrence']);
-      for (const [type, resource] of [['notification.deliver', 2], ['metrics.collect', 3]] as const) {
+      for (const [type, resource] of [['report.notify', 2], ['metrics.collect', 3]] as const) {
         enqueued[type] = Date.now(); await enqueue(type, sameResource ? 1 : resource);
       }
       const end = Date.now() + 20000;
@@ -82,7 +82,7 @@ export async function qualifyBoundedQueue(pool: Pool) {
       assert.equal(completed.length, 3);
       assert.equal(overlaps, 0, 'same-resource effects never overlap');
       const waitMs = Object.fromEntries(Object.keys(starts).map(t => [t, starts[t] - enqueued[t]]));
-      for (const type of ['notification.deliver', 'metrics.collect']) {
+      for (const type of ['report.notify', 'metrics.collect']) {
         if (concurrency === 3 && !sameResource) assert.ok(waitMs[type] < 2000, `${type} must start within 2 seconds`);
         else assert.ok(waitMs[type] >= 9000, 'serial/same-resource must wait for slow report');
       }
@@ -104,7 +104,7 @@ export async function qualifyBoundedQueue(pool: Pool) {
   let active = 0; let peak = 0;
   try {
     for (let i = 0; i < 12; i++) {
-      for (const type of ['report.occurrence', 'notification.deliver', 'metrics.collect']) ids.push(await enqueue(type, type === 'report.occurrence' ? 1 : type === 'notification.deliver' ? 2 : 3000 + i));
+      for (const type of ['report.occurrence', 'report.notify', 'metrics.collect']) ids.push(await enqueue(type, type === 'report.occurrence' ? 1 : type === 'report.notify' ? 2 : 3000 + i));
       runs.push(worker.runOnce(async j => { peak = Math.max(peak, ++active); try { await sleep(60); completed.add(j.id); } finally { active--; } }));
       await sleep(100);
     }
@@ -146,7 +146,7 @@ export async function qualifyBoundedQueue(pool: Pool) {
   const safetyTicks: Array<Promise<unknown>> = [run];
   try {
     await deadlineWait(() => starts.length === 1);
-    await enqueue('notification.deliver', 1);
+    await enqueue('report.notify', 1);
     const waiting = slow.runOnce(async () => { throw new Error('same-resource overlap'); });
     // Collect the additional tick even when the forced loss fails.
     safetyTicks.push(waiting);

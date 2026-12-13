@@ -2,6 +2,13 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { describe, expect, it, vi } from 'vitest';
 import { responseHash, OpenAIProvider, ToolRegistry, NoopHook, type Message } from '@slide/agent-core';
+const monitoring = vi.hoisted(() => ({
+  discoverInvestigationMetrics: vi.fn(),
+  readInvestigationMetrics: vi.fn(),
+  readInvestigationAlerts: vi.fn(),
+  monitoringToolFailure: vi.fn((error: any) => ({ success: false, status: 'error', errorCode: error?.message ?? 'HERTZBEAT_MONITORING_UNAVAILABLE', error: '监控证据暂不可用' })),
+}));
+vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => monitoring);
 import { investigationContextMessages } from './executor.js';
 import { investigationToolContract } from './tool-contract.js';
 import { toolCatalog } from '../tools/catalog.js';
@@ -69,9 +76,10 @@ describe('B6 successful bounded observations and legal metric routing', () => {
       const expected = call.name === 'get_server_metrics' ? { type: 'server', id: call.args.serverId }
         : { type: call.args.resourceType, id: call.args.resourceId };
       let resource: any;
-      const tool = createQueryMetricsTool({ discover: async (_actor: any, ref: any) => {
-        resource = ref; return { profile: {}, definitions: [], effective: null };
-      } } as any);
+      monitoring.discoverInvestigationMetrics.mockImplementationOnce(async (_actor: any, ref: any) => {
+        resource = ref; return [];
+      });
+      const tool = createQueryMetricsTool();
       expect(await tool.handler(read.discover.arguments, { actor: admin })).toMatchObject({ success: true });
       expect(resource).toEqual(expected);
       expect(read.instructions).toContain('metric_ids');
@@ -88,12 +96,12 @@ describe('B6 successful bounded observations and legal metric routing', () => {
       expect(view.metricRead.discover.arguments.metric_ids).toBeUndefined();
     }
   });
-  it('advertises semantic discovery for each resource and explains the legacy server name limitation', () => {
-    for (const name of ['get_server_metrics', 'get_resource_observations']) {
-      const contract = investigationToolContract(toolCatalog.get(name)!, scope, { maxWindowMs: 3600000, maxRows: 100 })!;
-      expect(contract.description).toContain('query_metrics'); expect(contract.description).toContain('discover');
-      if (name === 'get_server_metrics') expect(contract.description).toContain('metricName');
-    }
+  it('advertises discovered metric IDs for server and resource observation tools', () => {
+    const serverContract = investigationToolContract(toolCatalog.get('get_server_metrics')!, scope, { maxWindowMs: 3600000, maxRows: 100 })!;
+    expect(serverContract.description).toContain('query_metrics');
+    expect(serverContract.description).toContain('discover');
+    const resourceContract = investigationToolContract(toolCatalog.get('get_resource_observations')!, scope, { maxWindowMs: 3600000, maxRows: 100 })!;
+    expect(resourceContract.description).toContain('metricIds');
   });
   it('does not make oversized single records, failure/denial or another profile bypass admission', () => {
     const call = fixture.calls.find((c: any) => c.args.maxRows === 1);
@@ -212,17 +220,28 @@ it('sends actual B6 bounded handlers and discovered semantic reads through 64k S
     const pages = fixture.calls.filter((c: any) => c.args.limit === 4 || c.args.maxRows === 1);
     for (const call of pages) {
       const original = retained(call);
-      const spy = call.name === 'get_resource_observations'
-        ? vi.spyOn(resourceDiagnosticService, 'getObservations').mockResolvedValue(original.data.observations)
-        : vi.spyOn(serverDiagnosticService, 'getMetricData').mockResolvedValue(original.data);
-      try {
-        const receipt: any = await toolCatalog.get(call.name)!.handler(call.args, { actor: admin });
-        expect(receipt.data).toEqual(original.data);
-        const view = await send(call.name, call.args, receipt);
-        for (const key of Object.keys(original.data)) expect(view.data[key]).toEqual(original.data[key]);
-      } finally { spy.mockRestore(); }
+      monitoring.readInvestigationMetrics.mockResolvedValueOnce(original.data);
+      const receipt: any = await toolCatalog.get(call.name)!.handler(call.args, { actor: admin });
+      expect(receipt.data).toEqual(original.data);
+      const view = await send(call.name, call.args, receipt);
+      for (const key of Object.keys(original.data)) expect(view.data[key]).toEqual(original.data[key]);
     }
     const service = retainedService(), semantic = createQueryMetricsTool(service), indexes = new Map<string, any>();
+    const bindService = (svc: MetricConsumerService) => {
+      monitoring.discoverInvestigationMetrics.mockImplementation(async (actor: any, ref: any) => (await svc.discover(actor, ref)).definitions);
+      monitoring.readInvestigationMetrics.mockImplementation(async (actor: any, ref: any, sel: any) => {
+        const data = await svc.query(actor, {
+          resource: ref, metric_ids: sel.ids,
+          ...(sel.window ? { from: new Date(sel.window.from).toISOString(), to: new Date(sel.window.to).toISOString() } : {}),
+        });
+        if (sel.seriesIndex === undefined) return data;
+        const metric = data.metrics[0];
+        const total = metric?.series?.length ?? 0;
+        return { ...data, selection: { series_index: sel.seriesIndex, total_series: total },
+          metrics: metric ? [{ ...metric, series: metric.series.slice(sel.seriesIndex, sel.seriesIndex + 1) }] : [] };
+      });
+    };
+    bindService(service);
     for (const ref of scope) {
       const definitions: any[] = [];
       for (let offset: number | null = 0; offset !== null;) {
@@ -250,7 +269,7 @@ it('sends actual B6 bounded handlers and discovered semantic reads through 64k S
       const r = fixture.resources.find((r: any) => r.ref.type === type), formal = r.formal.metrics.find((m: any) => m.metric === definition.id);
       const samples = formal.cycles[2].samples, time = samples[0]?.observedAt ?? formal.cycles[2].attempt.started_at;
       const to = new Date(Date.parse(time) + 1).toISOString(), from = new Date(Date.parse(to) - 60000).toISOString();
-      const args = { resourceType: type, resourceId: r.ref.id, metric_ids: [definition.id], series_index: 0, from, to };
+      const args = { resourceType: type, resourceId: r.ref.id, mode: 'history', metric_ids: [definition.id], series_index: 0, from, to };
       const receipt: any = await semantic.handler(args, { actor: admin });
       const view = await send('query_metrics', args, receipt), metric = view.data.metrics[0];
       expect(view.data.metrics).toEqual(receipt.data.metrics);
@@ -260,7 +279,7 @@ it('sends actual B6 bounded handlers and discovered semantic reads through 64k S
       expect(metric.attempt).toEqual(formal.cycles[2].attempt);
       if (definition.id === 'host.network.bytes_total') {
         expect(metric).toMatchObject({ state: 'temporary_failure', series: [], attempt: { error: 'parse_error' } });
-        expect(view.status).toBe('warning'); expect(view.next_actions.length).toBeGreaterThan(0);
+        expect(view.status).toBe('warning');
       } else {
         const series = metric.series[0], b = series.buckets[0], source = samples.find((s: any) => JSON.stringify(s.dimensions) === JSON.stringify(series.dimensions));
         expect(b.value).toEqual(source.value); expect(b.accuracy).toBe(source.accuracy);
@@ -279,9 +298,10 @@ it('sends actual B6 bounded handlers and discovered semantic reads through 64k S
     const b5 = JSON.parse(readFileSync(new URL('./fixtures/ops-discovery-b5-20261022.json', import.meta.url), 'utf8'));
     const zeroSample = b5.resources[0].formal.metrics.find((m: any) => m.metric === 'custom.mysql.slow_queries_snapshot').cycles[2].samples[0];
     const zeroTo = new Date(Date.parse(zeroSample.observedAt) + 1).toISOString();
-    const zeroArgs = { resourceType: 'instance', resourceId: 1, metric_ids: ['custom.mysql.slow_queries_snapshot'], series_index: 0,
+    const zeroArgs = { resourceType: 'instance', resourceId: 1, mode: 'history', metric_ids: ['custom.mysql.slow_queries_snapshot'], series_index: 0,
       from: new Date(Date.parse(zeroTo) - 60000).toISOString(), to: zeroTo };
-    const zero = await createQueryMetricsTool(retainedService(b5, () => zeroTo)).handler(zeroArgs, { actor: admin });
+    bindService(retainedService(b5, () => zeroTo));
+    const zero = await createQueryMetricsTool().handler(zeroArgs, { actor: admin });
     const zeroView = await send('query_metrics', zeroArgs, zero);
     expect(zeroView.data.metrics[0].definition).toMatchObject({ kind: 'gauge', unit: 'count' });
     expect(zeroView.data.metrics[0].series[0].buckets[0].value).toEqual({ encoding: 'uint64', value: '0' });
@@ -310,7 +330,7 @@ it('sends actual B6 bounded handlers and discovered semantic reads through 64k S
     const prefix = raw.slice(0, history.users.length + history.entries.length + 1);
     expect(JSON.stringify(prefix)).toBe(before); expect(sourceHash(prefix)).toBe(digest);
     expect(await semantic.handler({ resourceType: 'server', resourceId: 3, mode: 'discover' }, { actor: { ...admin, permissions: [] } }))
-      .toMatchObject({ success: false, errorCode: 'POLICY_FORBIDDEN' });
+      .toMatchObject({ success: false, errorCode: 'RESOURCE_FORBIDDEN' });
     let sends = 0;
     await expect(new ModelStep({ ...provider, chat: async () => { sends++; } }).request(spec,
       [...raw, { role: 'user', content: 'irreducible'.repeat(65536) }], spec.hook, {} as any)).rejects.toMatchObject({ code: 'CONTEXT_UNRECOVERABLE' });

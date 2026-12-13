@@ -1,12 +1,33 @@
 import type { FastifyInstance, preHandlerHookHandler } from "fastify";
 import { z } from "zod";
+import { ActorAuthenticationError, actorContextService, type ActorContext } from "./auth/actor-context.js";
+import { hasPermission } from "./auth/require-permission.js";
 import { alertEscalationService } from "./alert-escalation-service.js";
+import { SLIDE_MONITORING_CUTOVER } from "./monitoring/hertzbeat/cutover.js";
+
 export async function registerAlertEscalationRoute(
   app: FastifyInstance,
   verify: preHandlerHookHandler,
+  options: { retired?: boolean } = {},
 ) {
   app.post("/api/alerts/:id/escalate", { preHandler: [verify] }, async (req: any, reply) => {
     reply.header("Cache-Control", "private, no-store");
+    if (options.retired) {
+      const actor = req.user as ActorContext | undefined;
+      if (!actor) return reply.code(401).send({ error: "ESCALATION_AUTH" });
+      try {
+        const live = await actorContextService.revalidateActor(actor, req.id);
+        if (!hasPermission(new Set(live.permissions), "alert:manage")) {
+          return reply.code(403).send({ error: "ESCALATION_FORBIDDEN" });
+        }
+        return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
+      } catch (error) {
+        if (error instanceof ActorAuthenticationError) {
+          return reply.code(401).send({ error: "ESCALATION_AUTH" });
+        }
+        return reply.code(503).send({ error: "ESCALATION_UNAVAILABLE" });
+      }
+    }
     const parsed = z
       .strictObject({ new_level: z.enum(["warning", "error", "critical", "p0"]) })
       .safeParse(req.body);

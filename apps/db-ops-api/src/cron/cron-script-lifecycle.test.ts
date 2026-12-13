@@ -109,7 +109,7 @@ it('MAX-684 returns the created job JSON over a socket with production async hoo
   // lookup and SQL transport. Real JWT/MySQL is verified separately.
   const loadActor = vi.spyOn(actorContextService, 'loadActiveActor').mockResolvedValue(actor);
   const execute = vi.fn(async (sql: string) => {
-    if (sql === 'SELECT id FROM database_instances') return [[], []];
+    if (sql === "SELECT id FROM database_instances WHERE lifecycle_state = 'available'") return [[], []];
     if (sql.startsWith('INSERT INTO cron_jobs ')) return [{ insertId: 41 }, []];
     throw new Error('UNEXPECTED_SQL');
   });

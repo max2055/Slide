@@ -25,8 +25,8 @@ export function activeMetricDetailTab(tab: string, bound: boolean, nativeLink: b
 const nativeMetrics = { key: 'metrics', label: '指标与趋势' };
 const viewerTabs = [{ key: 'live', label: '实时数据' }, { key: 'history', label: '历史趋势' }];
 
-export function metricDetailTabs(bound: boolean, active: string, slideMonitoring = true) {
-  if (!bound) return [slideMonitoring ? nativeMetrics : { key: 'metrics', label: '监控数据' }];
+export function metricDetailTabs(bound: boolean, active: string) {
+  if (!bound) return [{ key: 'metrics', label: '监控数据' }];
   return active === 'metrics' ? [...viewerTabs, nativeMetrics] : viewerTabs;
 }
 

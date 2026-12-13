@@ -122,35 +122,30 @@ it("rejects invalid resource event scope without falling back to global or stale
   expect(el.shadowRoot.querySelector('[role="alert"]').textContent).toContain("无效");
 });
 
-it('mixes scoped monitor alerts and historical events without sharing snapshot evidence by numeric ID', async () => {
+it('reads scoped resource monitor alerts solely from HertzBeat and clears them on session expiry', async () => {
   const from = '2026-10-31T00:00:00.000Z';
   const to = '2026-10-31T01:00:00.000Z';
   const query = new URLSearchParams({ resource: 'server:9', from, to });
   history.replaceState({}, '', '/events?' + query);
   authFetch.mockImplementation(async (path: string) => {
-    if (path === '/api/metrics/query') return response({ history_context: { events: [{ event_id: 7 }], events_readable: true } });
     if (path.startsWith('/api/monitoring/hertzbeat/events?')) {
       return response({ enabled: true, upstreamStatus: 'fresh', total: 1, nextOffset: null, items: [{
         id: 7, kind: 'alert', title: '窗口中的监控告警', status: 'firing',
         startedAt: Date.parse(to) - 5_000, endedAt: null, resource: { type: 'server', id: 9 },
       }] });
     }
-    if (path.startsWith('/api/alerts/events?')) {
-      return response({ total: 1, items: [{ id: 7, title: '旧事件', status: 'open', created_at: from }] });
-    }
     return response({}, 404);
   });
   const element = document.body.appendChild(document.createElement('resource-event-context'));
-  await vi.waitFor(() => expect(element.shadowRoot?.querySelectorAll('details')).toHaveLength(2));
+  await vi.waitFor(() => expect(element.shadowRoot?.querySelectorAll('details')).toHaveLength(1));
   const rows = [...element.shadowRoot!.querySelectorAll('details')];
-  expect(rows.map(row => row.querySelector('summary')?.getAttribute('data-event-key'))).toEqual(['hertzbeat:alert:7', 'slide:group:7']);
+  expect(rows.map(row => row.querySelector('summary')?.getAttribute('data-event-key'))).toEqual(['hertzbeat:alert:7']);
   expect(rows[0].querySelector('a')?.href).toContain('hertzbeat=alert%3A7');
-  expect(rows[1].querySelector('a')?.href).toContain('eventId=7');
   expect(rows[0].querySelector('template-event-evidence')).toBeNull();
-  expect(rows[1].querySelector('template-event-evidence')).not.toBeNull();
-  expect(element.shadowRoot?.textContent).toContain('共 2 项');
+  expect(element.shadowRoot?.textContent).toContain('共 1 项');
   expect([...element.shadowRoot!.querySelectorAll('a')].find(link => link.textContent === '返回资源详情')?.getAttribute('href'))
     .toBe('/?tab=server-detail&id=9');
+  expect(authFetch.mock.calls.every(([path]) => String(path).startsWith('/api/monitoring/hertzbeat/events?'))).toBe(true);
   for (const [path] of authFetch.mock.calls.filter(([path]) => path.includes('?'))) {
     const params = new URL(path, location.origin).searchParams;
     for (const [key, value] of query) expect(params.get(key)).toBe(value);
@@ -212,31 +207,25 @@ it.each(['instance-detail', 'server-detail', 'network-device-detail'])('makes li
   expect(history.state.hertzbeatViewerSelection.history).toEqual(range);
 });
 
-it('retains native metric deep links and unbound details', async () => {
+it('ignores legacy native metric deep links in favor of HertzBeat and shows unassociated state when unbound', async () => {
   history.replaceState(null, '', '/instance-detail?id=4&metricResource=instance%3A4&metric=old.metric&detailTab=metrics');
   mockDetails();
   const linked = document.body.appendChild(document.createElement('instance-detail-page'));
   const viewer = await vi.waitFor(() => {
     const component = linked.shadowRoot?.querySelector<HertzbeatViewer>('hertzbeat-viewer');
-    expect(component?.shadowRoot?.querySelector('resource-metric-browser')).not.toBeNull();
-    expect(component?.mode).toBe('native');
+    expect(component?.shadowRoot?.querySelector('iframe')).not.toBeNull();
+    expect(component?.mode).toBe('live');
     return component!;
   });
-  expect(viewer.shadowRoot!.querySelector('iframe')).toBeNull();
-  const liveTab = await vi.waitFor(() => {
-    const tab = [...linked.shadowRoot!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(button => button.textContent?.trim() === '实时数据');
-    expect(tab).toBeDefined();
-    return tab!;
-  });
-  liveTab.click();
-  await vi.waitFor(() => expect(viewer.shadowRoot!.querySelector('iframe')).not.toBeNull());
+  expect(viewer.shadowRoot!.querySelector('resource-metric-browser')).toBeNull();
   linked.remove();
 
   history.replaceState(null, '', '/instance-detail?id=4');
   mockDetails(false);
   const unbound = document.body.appendChild(document.createElement('instance-detail-page'));
-  await vi.waitFor(() => expect(unbound.shadowRoot?.querySelector('hertzbeat-viewer')?.shadowRoot?.querySelector('resource-metric-browser')).toBeTruthy());
-  expect(unbound.shadowRoot?.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim()).toBe('指标与趋势');
+  await vi.waitFor(() => expect(unbound.shadowRoot?.querySelector('hertzbeat-viewer')?.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
+  expect(unbound.shadowRoot?.querySelector('hertzbeat-viewer')?.shadowRoot?.querySelector('resource-metric-browser')).toBeNull();
+  expect(unbound.shadowRoot?.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim()).toBe('监控数据');
 });
 
 it.each(['detailTab=diagnosis&detailSection=sqlaudit', 'detailTab=performance&detailSection=sqlaudit', 'detailTab=sqlaudit'])(

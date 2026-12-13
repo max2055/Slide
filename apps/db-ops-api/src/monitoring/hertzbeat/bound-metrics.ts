@@ -2,7 +2,7 @@ import { actorContextService, type ActorContext } from '../../auth/actor-context
 import type { ResourceRef } from '../../resources/types.js';
 import { platformManagedBindings } from './managed-bindings.js';
 import { createHertzBeatMetricReader } from './metrics.js';
-import { canReadHertzBeatResource, hasHertzBeatResourceEndpoint, hasHertzBeatResourceGrant } from './resource-access.js';
+import { canReadHertzBeatResource, hasHertzBeatResourceEndpoint, hasHertzBeatResourceGrant, type HertzBeatResourceAccessOptions } from './resource-access.js';
 import { createHertzBeatReader, readHertzBeatConnection } from './transport.js';
 
 export const hertzBeatTarget = (ref: ResourceRef) => ({
@@ -21,10 +21,15 @@ export async function boundMetricSource(signal?: AbortSignal) {
 }
 
 /** An omitted actor is reserved for platform jobs already scoped to persisted report targets. */
-export async function openBoundMetrics(resource: ResourceRef, actor: ActorContext | undefined, signal?: AbortSignal) {
+export async function openBoundMetrics(
+  resource: ResourceRef,
+  actor: ActorContext | undefined,
+  signal?: AbortSignal,
+  accessOptions?: HertzBeatResourceAccessOptions,
+) {
   const target = hertzBeatTarget(resource);
   const live = actor && (() => actorContextService.revalidateActor(actor, actor.requestId));
-  if (actor && (!hasHertzBeatResourceGrant(actor, target) || !hasHertzBeatResourceGrant(await live!(), target))) {
+  if (actor && (!hasHertzBeatResourceGrant(actor, target, accessOptions) || !hasHertzBeatResourceGrant(await live!(), target, accessOptions))) {
     throw new Error('RESOURCE_FORBIDDEN');
   }
   const config = await boundMetricSource(signal);
@@ -33,7 +38,7 @@ export async function openBoundMetrics(resource: ResourceRef, actor: ActorContex
   if (!binding) throw new Error('HERTZBEAT_NOT_BOUND');
   const reauthorize = async () => {
     signal?.throwIfAborted();
-    return live ? canReadHertzBeatResource(await live(), binding) : hasHertzBeatResourceEndpoint(binding);
+    return live ? canReadHertzBeatResource(await live(), binding, undefined, accessOptions) : hasHertzBeatResourceEndpoint(binding);
   };
   if (!await reauthorize()) throw new Error('HERTZBEAT_BINDING_UNAVAILABLE');
   return { binding, reauthorize, reader: createHertzBeatMetricReader(config.reader) };

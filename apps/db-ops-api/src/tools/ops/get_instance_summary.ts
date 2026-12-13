@@ -7,8 +7,6 @@ import type { AnyAgentTool } from '../types.js';
 import { toolCatalog } from '../catalog.js';
 import { instanceDatabaseService } from '../../instance-database-service.js';
 import { hasInstanceAccess, filterByInstanceAccess } from '../../auth/require-instance-access.js';
-import { publicInstanceDto } from '../../security/public-dto.js';
-import { investigationMonitoringEnabled } from '../../monitoring/hertzbeat/investigation-monitoring.js';
 
 
 export const getInstanceSummaryTool: AnyAgentTool = {
@@ -28,7 +26,6 @@ export const getInstanceSummaryTool: AnyAgentTool = {
   handler: async (args, context) => {
     try {
       if (!context?.actor) return { success: false, errorCode: 'MISSING_ACTOR', error: 'Actor required' };
-      const monitoring = investigationMonitoringEnabled();
       const typedArgs = args as {
         instance_id?: number;
       };
@@ -50,12 +47,10 @@ export const getInstanceSummaryTool: AnyAgentTool = {
           return { success: false, status: 'error', error: `未找到实例 ID=${typedArgs.instance_id}`, errorCode: 'INSTANCE_NOT_FOUND', next_actions: ['先调用 list_database_instances 获取有效实例 ID'] };
         }
 
-        const publicInstance = publicInstanceDto(instance as unknown as Record<string, unknown>);
         const summary: Record<string, any> = {
           id: instance.id,
           name: instance.name,
           db_type: instance.db_type,
-          ...(!monitoring ? { status: instance.status, health_score: publicInstance.health_score, health_status: publicInstance.health_status } : {}),
           host: instance.host,
           port: instance.port,
         };
@@ -76,17 +71,13 @@ export const getInstanceSummaryTool: AnyAgentTool = {
       // RBAC 过滤：根据用户权限缩小可见实例范围
       if (context?.actor) instances = filterByInstanceAccess(context.actor, instances, inst => inst.id);
 
-      const summaries = instances.map((inst: any) => {
-        const publicInstance = publicInstanceDto(inst as Record<string, unknown>);
-        return {
-          id: inst.id,
-          name: inst.name,
-          db_type: inst.db_type,
-          ...(!monitoring ? { status: inst.status, health_score: publicInstance.health_score, health_status: publicInstance.health_status } : {}),
-          host: inst.host,
-          port: inst.port,
-        };
-      });
+      const summaries = instances.map((inst: any) => ({
+        id: inst.id,
+        name: inst.name,
+        db_type: inst.db_type,
+        host: inst.host,
+        port: inst.port,
+      }));
 
       return {
         success: true,

@@ -25,8 +25,11 @@ describe.skipIf(!port || port === 3306)('internal report over task-owned MySQL',
     const reload = vi.spyOn(actorContextService, 'revalidateActor').mockRejectedValue(new Error('INTERNAL_IDENTITY_IS_NOT_A_SESSION'));
     const result = await serverReportService.generateReport([8402]);
     expect(result.server_count).toBe(1);
-    expect(result.servers[0]).toMatchObject({ host: 'report.fixture.invalid', health_status: 'unknown' });
-    expect(result.servers[0].semantic_metrics).toMatchObject({ resource: { type: 'server', id: 8402 } });
+    expect(result.servers[0]).toMatchObject({
+      host: 'report.fixture.invalid',
+      health_status: 'unknown',
+      monitoring: { source: 'hertzbeat', status: 'unavailable', task: null, samples: [], truncated: false },
+    });
     expect(reload).not.toHaveBeenCalled();
   });
 });

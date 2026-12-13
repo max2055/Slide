@@ -22,9 +22,9 @@ import { MysqlWorkflowStore, WorkerRuntime } from '../workflows/worker-runtime.j
 import { registerCronRunHandler } from '../workflows/register-workflow-handlers.js';
 import { execFileSync } from 'node:child_process';
 import { JobRegistry } from '../workflows/job-registry.js';
-import { CONTROL_MAINTENANCE } from './script-policy.js';
+import { bindScript, CONTROL_MAINTENANCE } from './script-policy.js';
+import { scriptService } from './script-service.js';
 import { splitSqlStatements } from '../migrations/runner.js';
-import { sqlExecutor } from '../sql-executor.js';
 
 // Opt-in, dedicated disposable localhost MySQL only; never reads application .env.
 const port = Number(process.env.CRON_TEST_MYSQL_PORT);
@@ -67,6 +67,17 @@ describe.skipIf(!port)('Cron API + isolated MySQL security', () => {
     const response = await request('POST', 'jobs', jobBody(scriptId, extra));
     expect(response.statusCode, response.body).toBe(201);
     return response.json().id as number;
+  }
+  async function seedLegacyTargetSqlJob(scriptId: number, targetInstanceId: number, extra: Record<string, unknown> = {}) {
+    const script = (await scriptService.getScriptById(scriptId))!;
+    const binding = bindScript(script, targetInstanceId, undefined, '7');
+    return cronJobService.createJob({
+      ...jobBody(scriptId, { target_instance_id: targetInstanceId, ...extra }),
+      owner_user_id: 7,
+      resource_scope: { version: 1, targetInstanceId, instanceIds: [targetInstanceId], serverIds: [], networkDeviceIds: [] },
+      script_binding: binding,
+      identity_audit: { bound_by: 7, owner_user_id: 7, bound_at: new Date().toISOString(), source: 'legacy-seed' },
+    } as any);
   }
   async function lastLog(id: number) {
     const result = await cronJobService.getLogs(id);
@@ -212,15 +223,25 @@ describe.skipIf(!port)('Cron API + isolated MySQL security', () => {
   // GitHub #305: real RBAC reload and persistent audits across the audit I/O race.
   it.each(['revalidation', 'executor'] as const)('preserves script authorization after %s throws (#509)', async failure => {
     const scriptId = await createScript();
-    const id = await createJob(scriptId, { target_instance_id: 9 });
+    const id = await createJob(scriptId);
     const binding = (await cronJobService.getJobById(id))!.script_binding!;
     const record = cronJobService.recordScriptAuthorization.bind(cronJobService);
+    const origGetConnection = pool.getConnection.bind(pool);
+    let interceptExecutor = false;
+    let executorAttempted = false;
+    const getConnection = vi.spyOn(pool, 'getConnection').mockImplementation(async () => {
+      if (interceptExecutor) {
+        executorAttempted = true;
+        throw new Error('CONTROLLED_EXECUTOR_FAILURE');
+      }
+      return origGetConnection();
+    });
     const audit = vi.spyOn(cronJobService, 'recordScriptAuthorization').mockImplementation(async (logId, value) => {
       const saved = await record(logId, value);
+      interceptExecutor = true;
       if (failure === 'revalidation') await pool.query("UPDATE users SET status='disabled' WHERE id=7");
       return saved;
     });
-    const execute = vi.spyOn(sqlExecutor, 'executeSql').mockRejectedValue(new Error('CONTROLLED_EXECUTOR_FAILURE'));
     try {
       const response = await runJob(id);
       expect(response.statusCode).toBe(202);
@@ -229,14 +250,14 @@ describe.skipIf(!port)('Cron API + isolated MySQL security', () => {
       expect(log.structured_result).toEqual({ script_id: scriptId, sha256: binding.sha256,
         capability: binding.capability, authorized_by: binding.authorizedBy });
       expect(log.error_trace).toContain(log.error_message);
-      if (failure === 'revalidation') expect(execute).not.toHaveBeenCalled();
+      if (failure === 'revalidation') expect(executorAttempted).toBe(false);
       else {
-        expect(execute).toHaveBeenCalledTimes(1);
+        expect(executorAttempted).toBe(true);
         expect(log.error_message).toBe('CONTROLLED_EXECUTOR_FAILURE');
       }
       const run = await cronRunStore.get(response.json().runId);
       expect(run).toMatchObject({ status: 'failed', logId: log.id });
-    } finally { audit.mockRestore(); execute.mockRestore(); }
+    } finally { audit.mockRestore(); getConnection.mockRestore(); }
   });
 
   it.each(['second-update', 'commit'] as const)('rolls back both log bindings after %s fails (#510)', async failure => {
@@ -455,8 +476,12 @@ describe.skipIf(!port)('Cron API + isolated MySQL security', () => {
     expect((await request('POST', `jobs/${jobId}/toggle`, { enabled: true }, 'scoped')).statusCode).toBe(404);
     expect((await request('PUT', `scripts/${scriptId}`, { content: 'DELETE FROM metric_baselines' }, 'scoped')).statusCode).toBe(403);
     expect((await request('DELETE', `scripts/${scriptId}`, undefined, 'scoped')).statusCode).toBe(403);
-    const scopedId = await createJob(scriptId, { target_instance_id: 9 });
-    expect((await request('PUT', `jobs/${scopedId}`, { target_instance_id: null }, 'scoped')).statusCode).toBe(403);
+    const scopedAgentRes = await request('POST', 'jobs', { name: 'scoped-agent', task_description: 'check', cron_expr: '0 0 1 1 *', target_instance_id: 9 });
+    expect(scopedAgentRes.statusCode).toBe(201);
+    const scopedAgentId = scopedAgentRes.json().id as number;
+    expect((await request('PUT', `jobs/${scopedAgentId}`, { target_instance_id: null }, 'scoped')).statusCode).toBe(403);
+    const legacyTargetSqlId = await seedLegacyTargetSqlJob(scriptId, 9);
+    expect((await request('PUT', `jobs/${legacyTargetSqlId}`, { target_instance_id: null }, 'scoped')).statusCode).toBe(403);
     await request('POST', `jobs/${jobId}/toggle`, { enabled: false });
     expect((await request('PUT', `scripts/${scriptId}`, { description: 'also protected when disabled' }, 'scoped')).statusCode).toBe(403);
     expect((await cronJobService.getLogs(jobId)).logs).toHaveLength(0);
@@ -464,9 +489,9 @@ describe.skipIf(!port)('Cron API + isolated MySQL security', () => {
 
   it('checks ALL shared target references, and permits an accessible-only edit', async () => {
     const scriptId = await createScript();
-    await createJob(scriptId, { target_instance_id: 9 });
+    await seedLegacyTargetSqlJob(scriptId, 9);
     expect((await request('PUT', `scripts/${scriptId}`, { content: 'SELECT 2' }, 'scoped')).statusCode).toBe(200);
-    await createJob(scriptId, { target_instance_id: 10 });
+    await seedLegacyTargetSqlJob(scriptId, 10);
     expect((await request('PUT', `scripts/${scriptId}`, { content: 'SELECT 3' }, 'scoped')).statusCode).toBe(403);
   });
 
@@ -540,7 +565,9 @@ describe.skipIf(!port)('Cron API + isolated MySQL security', () => {
     const bad = await createScript('DELETE FROM metric_baselines');
     expect((await request('POST', 'jobs', jobBody(bad, { script_binding: { capability: 'baseline-cleanup-v1' } }))).statusCode).toBe(400);
     const fixed = await createScript(CONTROL_MAINTENANCE['baseline-cleanup-v1']);
-    expect((await request('POST', 'jobs', jobBody(fixed, { target_instance_id: 9, control_sql_capability: 'baseline-cleanup-v1' }), 'scoped')).statusCode).toBe(400);
+    const retiredTarget = await request('POST', 'jobs', jobBody(fixed, { target_instance_id: 9, control_sql_capability: 'baseline-cleanup-v1' }), 'scoped');
+    expect(retiredTarget.statusCode).toBe(409);
+    expect(retiredTarget.json()).toEqual({ error: 'DATABASE_INVESTIGATION_ONLY' });
     const changed = await createScript(CONTROL_MAINTENANCE['baseline-cleanup-v1'] + ' ');
     expect((await request('POST', 'jobs', jobBody(changed, { control_sql_capability: 'baseline-cleanup-v1' }))).statusCode).toBe(400);
   });
@@ -571,16 +598,61 @@ describe.skipIf(!port)('Cron API + isolated MySQL security', () => {
     } finally { await locker.rollback(); locker.release(); }
     expect((await pool.query('SELECT id FROM metric_baselines'))[0]).toEqual([{ id: 1 }]);
   });
-  it('preserves owner/scope/script binding across service and scheduler recreation', async () => {
-    const id = await createJob(await createScript(), { target_instance_id: 9 });
-    const before = await cronJobService.getJobById(id);
+  it('preserves owner/scope/script binding across service and scheduler recreation while skipping retired target SQL', async () => {
+    const scriptId = await createScript();
+    const platformId = await createJob(scriptId);
+    const legacyId = await seedLegacyTargetSqlJob(scriptId, 9);
+    const platformBefore = await cronJobService.getJobById(platformId);
+    const legacyBefore = await cronJobService.getJobById(legacyId);
     const fresh = new CronJobDatabaseService();
-    expect(await fresh.getJobById(id)).toMatchObject({ owner_user_id: 7, principal_type: 'user', identity_status: 'bound',
-      resource_scope: { version: 1, instanceIds: [9], serverIds: [], networkDeviceIds: [] }, script_binding: before!.script_binding });
+    expect(await fresh.getJobById(platformId)).toMatchObject({ owner_user_id: 7, principal_type: 'user', identity_status: 'bound',
+      resource_scope: { version: 1, targetInstanceId: null, instanceIds: [], serverIds: [], networkDeviceIds: [] }, script_binding: platformBefore!.script_binding });
+    expect(await fresh.getJobById(legacyId)).toMatchObject({ owner_user_id: 7, principal_type: 'user', identity_status: 'bound',
+      resource_scope: { version: 1, targetInstanceId: 9, instanceIds: [9], serverIds: [], networkDeviceIds: [] }, script_binding: legacyBefore!.script_binding });
     const restarted = new CronManager(fresh, { execute: async () => { throw new Error('script must not use Agent'); } } as any);
     await restarted.start();
     expect(restarted.getStatus().scheduledJobs).toBe(1);
     await restarted.stop();
+  });
+
+  it('locks retired target SQL against retargeting/deletion, honors enabled=false on create, and isolates platform scripts from deleted instances', async () => {
+    const scriptId = await createScript('SELECT 7 AS qualified_value');
+    const legacyId = await seedLegacyTargetSqlJob(scriptId, 9);
+    const logId = await cronJobService.startLog(legacyId);
+    await cronJobService.completeLog(logId, 'success', 'legacy receipt');
+
+    // Retired target-instance SQL cannot be retargeted to platform DB, switched to agent, or deleted.
+    for (const payload of [{ target_instance_id: null }, { task_type: 'agent' }, { enabled: true }]) {
+      const put = await request('PUT', `jobs/${legacyId}`, payload);
+      expect(put.statusCode, JSON.stringify(payload)).toBe(409);
+      expect(put.json()).toEqual({ error: 'DATABASE_INVESTIGATION_ONLY' });
+    }
+    expect((await cronJobService.getJobById(legacyId))!.target_instance_id).toBe(9);
+    expect((await request('PUT', `jobs/${legacyId}`, { enabled: false })).statusCode).toBe(200);
+    expect((await cronJobService.getJobById(legacyId))!.enabled).toBe(false);
+    expect((await request('DELETE', `jobs/${legacyId}`)).statusCode).toBe(409);
+    const [preservedLogs] = await pool.query<any[]>('SELECT COUNT(*) AS cnt FROM cron_job_logs WHERE id = ?', [logId]);
+    expect(Number(preservedLogs[0].cnt)).toBe(1);
+
+    // Explicit enabled=false on create persists disabled and is not scheduled.
+    const disabledId = await createJob(scriptId, { enabled: false });
+    expect((await cronJobService.getJobById(disabledId))!.enabled).toBe(false);
+    await manager.start();
+    expect(manager.getStatus().scheduledJobs).toBe(0);
+    expect((await cronJobService.getJobById(disabledId))!.next_run_at).toBeNull();
+
+    // Platform SQL scripts bind empty instanceIds and still schedule/run after managed instances are deleted.
+    await pool.query("UPDATE database_instances SET lifecycle_state = 'deleted' WHERE id IN (9, 10)");
+    const platformId = await createJob(scriptId);
+    expect((await cronJobService.getJobById(platformId))!.resource_scope).toEqual({
+      version: 1, targetInstanceId: null, instanceIds: [], serverIds: [], networkDeviceIds: [],
+    });
+    await manager.reload();
+    expect(manager.getStatus().scheduledJobs).toBe(1);
+    expect((await cronJobService.getJobById(platformId))!.next_run_at).not.toBeNull();
+    const runRes = await runJob(platformId);
+    expect(runRes.statusCode).toBe(202);
+    expect((await lastLog(platformId)).status).toBe('success');
   });
 
   it('manual admin triggering executes as the limited owner and rejects B with persistent tool/run audit', async () => {

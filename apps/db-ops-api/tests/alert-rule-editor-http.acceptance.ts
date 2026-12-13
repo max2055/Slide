@@ -63,7 +63,7 @@ async function start() {
   logs = '';
   const port = await freePort(), wsPort = await freePort();
   active = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'], env: {
-    ...process.env, NODE_ENV: 'production', DB_HOST: config.host, DB_PORT: String(config.port), DB_USER: config.user,
+    ...process.env, NODE_ENV: 'production', SLIDE_ALLOW_MONITORING_UNCONFIGURED: 'true', DB_HOST: config.host, DB_PORT: String(config.port), DB_USER: config.user,
     DB_PASSWORD: config.password, DB_NAME: schema, INITIAL_ADMIN_USERNAME: username, INITIAL_ADMIN_PASSWORD: password,
     JWT_SECRET_KEY: jwtSecret, ENCRYPTION_KEY: encryptionKey, PORT: String(port), AGENT_WS_PORT: String(wsPort),
     PROMPT_HOT_RELOAD: 'false', CORS_ORIGINS: `http://127.0.0.1:${port}`,
@@ -101,9 +101,19 @@ try {
   await pool.execute('UPDATE llm_providers SET enabled=FALSE,is_default=FALSE');
   // Controlled registry metadata in this exclusive schema: no actual metric collector is claimed.
   await pool.execute("INSERT INTO metric_definitions(id,name,unit,db_types,is_collected,target_type) VALUES ('max569_all','验收不限指标','count','[]',TRUE,'instance'), ('max569_pg','验收PG指标','count','[\"postgresql\"]',TRUE,'instance')");
+  // Seed one historical alert rule to verify read-only GET & immutable retirement behavior.
+  const [seededRule] = await pool.execute<any>(
+    "INSERT INTO alert_rules (name, metric_name, operator, threshold, duration_seconds, silence_minutes, severity, enabled, target_type) VALUES ('MAX569历史规则', 'max569_all', '>', 1, 0, 0, 'warning', 0, 'instance')"
+  );
+  const seededRuleId = Number(seededRule.insertId);
   const base = await start();
   const login = await request(base, '/api/auth/login', { username, password }, 200);
   const token = login.token;
+  // Historical read-only GET endpoints must return parseable JSON (never empty 200 body).
+  const registryList = await request(base, '/api/metrics/registry', undefined, 200, token, 'GET', false);
+  assert(Array.isArray(registryList) && registryList.some((m: any) => m.id === 'max569_all') && registryList.some((m: any) => m.id === 'max569_pg'));
+  const initialRules = await request(base, '/api/alert-rules', undefined, 200, token, 'GET', false);
+  assert(Array.isArray(initialRules) && initialRules.some((r: any) => r.id === seededRuleId));
   const vitePort = await freePort();
   vite = spawn(process.execPath, ['node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', String(vitePort), '--strictPort'], {
     cwd: resolve('../../frontend'), env: { ...process.env, VITE_API_PROXY_TARGET: base }, stdio: ['ignore', 'pipe', 'pipe'],
@@ -122,91 +132,64 @@ try {
   const editor = page.locator('alert-rule-editor');
   const field = (label: string) => editor.getByRole('spinbutton', { name: label, exact: true });
   const metric = editor.getByRole('combobox', { name: '指标', exact: true });
-  const clickSave = async () => { await editor.getByRole('button', { name: '保存', exact: true }).click(); await expect(page.getByRole('status')).toHaveText('保存成功'); };
-  const saved = () => page.evaluate(() => (window as any).saved);
   const openCreate = async () => { await page.locator('#create').click(); await editor.getByRole('textbox', { name: '规则名称', exact: true }).fill('MAX569验收'); };
-  const openEdit = () => page.locator('#edit').click();
-  const checkDB = async () => { const row = await saved(); const [rows] = await pool.query<any[]>('SELECT duration_seconds,silence_minutes,db_types FROM alert_rules WHERE id=?', [row.id]); assert.equal(rows[0].duration_seconds, row.duration_seconds); assert.equal(rows[0].silence_minutes, row.silence_minutes); return rows[0]; };
+
+  const [beforeRules] = await pool.query<any[]>('SELECT id, name, duration_seconds, silence_minutes, enabled FROM alert_rules ORDER BY id');
+
+  // Metric registry loaded cleanly over real Vite -> Fastify proxy; metric selection updates db_types checkboxes.
   await openCreate();
   await metric.selectOption('buffer_pool_hit_rate'); await expect(editor.getByRole('checkbox', { name: 'mysql', exact: true })).toBeChecked();
   await metric.selectOption('max569_pg'); await expect(editor.getByRole('checkbox', { name: 'postgresql', exact: true })).toBeChecked(); await expect(editor.getByRole('checkbox', { name: 'mysql', exact: true })).not.toBeChecked();
   await metric.selectOption('max569_all'); await expect(editor.getByRole('checkbox', { name: 'postgresql', exact: true })).not.toBeChecked();
-  await field('持续时间（秒）').fill('0'); await field('沉默期（分钟）').fill('0'); await clickSave();
-  assert.equal((await saved()).duration_seconds, 0); assert.equal((await saved()).silence_minutes, 0); assert.equal((await checkDB()).db_types, null);
-  observations.push({ case: 'create limited→changed→unrestricted with zero; HTTP+SQL readback', passed: true });
-  await openEdit();
-  await expect(field('持续时间（秒）')).toHaveValue('0'); await expect(field('沉默期（分钟）')).toHaveValue('0');
-  await editor.getByRole('checkbox', { name: 'oracle', exact: true }).check(); await clickSave(); assert.deepEqual((await saved()).db_types, ['oracle']);
-  await openEdit(); await metric.selectOption('max569_pg'); await clickSave(); assert.deepEqual((await saved()).db_types, ['postgresql']);
-  await openEdit(); await metric.selectOption('max569_all'); await clickSave(); assert.equal((await saved()).db_types, null);
-  await openEdit(); await field('持续时间（秒）').fill('12'); await field('沉默期（分钟）').fill('3'); await clickSave();
-  await openEdit(); await field('持续时间（秒）').fill('0'); await field('沉默期（分钟）').fill('0'); await clickSave();
-  assert.equal((await checkDB()).duration_seconds, 0); assert.equal((await checkDB()).silence_minutes, 0);
-  observations.push({ case: 'edit manual filter, range change, unrestricted and zero round trip', passed: true });
-  await openCreate(); await metric.selectOption('buffer_pool_hit_rate'); await editor.getByRole('checkbox', { name: 'mysql', exact: true }).uncheck(); await clickSave();
-  assert.equal((await checkDB()).db_types, null);
-  await openEdit(); await metric.selectOption('max569_all'); await field('持续时间（秒）').fill('0'); await field('沉默期（分钟）').fill('0'); await clickSave();
-  observations.push({ case: 'manual empty filter on limited metric stays unrestricted on creation', passed: true });
+  observations.push({ case: 'Edge loads /api/metrics/registry JSON and applies metric db_types rules', passed: true });
 
-  // Both create and edit: invalid form values must never send a request or mutate SQL.
+  // Invalid form values must still be blocked client-side before issuing HTTP requests.
   let writes = 0; page.on('request', req => { if (req.url().includes('/api/alert-rules') && ['POST','PUT'].includes(req.method())) writes++; });
-  for (const editing of [false, true]) {
-    if (editing) await openEdit(); else { await openCreate(); await metric.selectOption('max569_all'); }
-    for (const label of ['持续时间（秒）', '沉默期（分钟）']) {
-      for (const value of ['', '-1', '0.5', '2147483648']) {
-        const before = writes; await field(label).fill(value); await editor.getByRole('button', { name: '保存', exact: true }).click();
-        await expect(editor).toContainText(value === '' ? '不能为空' : '必须为'); assert.equal(writes, before);
-      }
-      await field(label).fill('0');
+  for (const label of ['持续时间（秒）', '沉默期（分钟）']) {
+    for (const value of ['', '-1', '0.5', '2147483648']) {
+      const before = writes; await field(label).fill(value); await editor.getByRole('button', { name: '保存', exact: true }).click();
+      await expect(editor).toContainText(value === '' ? '不能为空' : '必须为'); assert.equal(writes, before);
     }
-    await editor.getByRole('button', { name: '取消', exact: true }).click();
+    await field(label).fill('0');
   }
-  observations.push({ case: 'create/edit empty negative fractional overflow blocked before HTTP', passed: true });
-  // Backend contract adversaries must be rejected even when bypassing the UI.
+  observations.push({ case: 'empty negative fractional overflow blocked before HTTP', passed: true });
+
+  // Valid form submit receives 409 SLIDE_MONITORING_CUTOVER and leaves alert_rules unchanged.
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(page.getByRole('status')).toHaveText('保存失败');
+  await expect(editor).toContainText('SLIDE_MONITORING_CUTOVER');
+  observations.push({ case: 'browser valid save rejected by retired endpoint with SLIDE_MONITORING_CUTOVER', passed: true });
+
+  // Direct API write checks preserve 401 -> 403 -> 409 SLIDE_MONITORING_CUTOVER without mutating MySQL.
   const body = { name: 'API零值', metric_name: 'max569_all', operator: '>', threshold: 1, severity: 'warning', duration_seconds: 0, silence_minutes: 0, db_types: null };
-  const id = (await request(base, '/api/alert-rules', body, 200, token)).id;
-  for (const timing of ['duration_seconds', 'silence_minutes']) for (const value of [null, '', 'abc', '0', -1, 0.5, 2147483648]) {
-    await request(base, '/api/alert-rules', { ...body, [timing]: value }, 400, token);
-    await request(base, '/api/alert-rules/' + id, { [timing]: value }, 400, token, 'PUT');
-  }
-  await request(base, '/api/alert-rules/' + id, { duration_seconds: 0, silence_minutes: 0 }, 200, token, 'PUT');
-  const omitted = (await request(base, '/api/alert-rules', { name: '默认值', metric_name: 'max569_all', operator: '>', threshold: 1, severity: 'warning' }, 200, token)).id;
-  const rules = await request(base, '/api/alert-rules', undefined, 200, token, 'GET', false);
-  assert.equal(rules.find((r: any) => r.id === omitted).duration_seconds, 60); assert.equal(rules.find((r: any) => r.id === omitted).silence_minutes, 5);
   await request(base, '/api/alert-rules', body, 401);
   await request(base, '/api/users', { username: 'max569_reader', password: 'synthetic-password' }, 201, token);
   const reader = await request(base, '/api/auth/login', { username: 'max569_reader', password: 'synthetic-password' }, 200);
   await request(base, '/api/alert-rules', body, 403, reader.token);
-  await request(base, '/api/alert-rules/' + id, { duration_seconds: 0 }, 403, reader.token, 'PUT');
-  // Inject only this schema's UPDATE failure; verify old row and retained form, then recover.
-  await openEdit(); const old = await saved(); await field('持续时间（秒）').fill('9');
-  await pool.query("CREATE TRIGGER max569_fail BEFORE UPDATE ON alert_rules FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='max569 isolated write fault'");
-  await editor.getByRole('button', { name: '保存', exact: true }).click(); await expect(page.getByRole('status')).toHaveText('保存失败'); await expect(field('持续时间（秒）')).toHaveValue('9');
-  const [preserved] = await pool.query<any[]>('SELECT duration_seconds FROM alert_rules WHERE id=?', [old.id]); assert.equal(preserved[0].duration_seconds, old.duration_seconds);
-  await pool.query('DROP TRIGGER max569_fail'); await field('持续时间（秒）').fill('0'); await clickSave(); await checkDB();
-  observations.push({ case: 'schema-local SQL write fault keeps prior data and draft; recovery saves zero', passed: true });
-  // Server target sends no database/instance filters.
-  await openCreate(); await editor.getByRole('button', { name: '服务器', exact: true }).click(); await metric.selectOption('cpu_usage');
-  const pending = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/api/alert-rules'));
-  await field('持续时间（秒）').fill('0'); await field('沉默期（分钟）').fill('0'); await clickSave();
-  const payload = (await pending).postDataJSON(); assert(!('db_types' in payload)); assert(!('instance_ids' in payload)); assert.equal((await saved()).target_type, 'server'); await checkDB();
-  observations.push({ case: 'server create excludes database scope; zero SQL readback', passed: true });
-  await openEdit(); await editor.getByRole('button', { name: '保存', exact: true }).focus(); await page.keyboard.press('Enter'); await expect(page.getByRole('status')).toHaveText('保存成功'); await checkDB();
+  await request(base, '/api/alert-rules/' + seededRuleId, { duration_seconds: 0 }, 403, reader.token, 'PUT');
+  await request(base, '/api/alert-rules/' + seededRuleId, undefined, 403, reader.token, 'DELETE', false);
+  const postRetired = await request(base, '/api/alert-rules', body, 409, token);
+  assert.equal(postRetired.error, 'SLIDE_MONITORING_CUTOVER');
+  const putRetired = await request(base, '/api/alert-rules/' + seededRuleId, { duration_seconds: 12, enabled: true }, 409, token, 'PUT');
+  assert.equal(putRetired.error, 'SLIDE_MONITORING_CUTOVER');
+  const deleteRetired = await request(base, '/api/alert-rules/' + seededRuleId, undefined, 409, token, 'DELETE', false);
+  assert.equal(deleteRetired.error, 'SLIDE_MONITORING_CUTOVER');
+  const [afterRules] = await pool.query<any[]>('SELECT id, name, duration_seconds, silence_minutes, enabled FROM alert_rules ORDER BY id');
+  assert.deepEqual(afterRules, beforeRules);
+  observations.push({ case: 'direct POST/PUT/DELETE enforce 401/403/409 SLIDE_MONITORING_CUTOVER and keep archive intact', passed: true });
 
+  await editor.getByRole('button', { name: '取消', exact: true }).click();
   for (const [width, height] of [[1440,900], [1366,768], [1920,1080]]) {
-    await page.setViewportSize({ width, height }); await openEdit();
+    await page.setViewportSize({ width, height }); await openCreate();
     const save = editor.getByRole('button', { name: '保存', exact: true }); await expect(save).toBeInViewport();
     await expect(field('持续时间（秒）')).toHaveAccessibleName('持续时间（秒）'); await expect(field('沉默期（分钟）')).toHaveAccessibleName('沉默期（分钟）');
     const problems = await editor.evaluate(root => [...root.shadowRoot!.querySelectorAll('input,select,button')].filter((el: any) => !el.disabled && !el.labels?.length && !el.getAttribute('aria-label') && !el.textContent?.trim()).map(el => el.outerHTML));
     assert.deepEqual(problems, [], 'all active controls have names');
     await save.focus(); await page.keyboard.press('Tab'); await expect(editor.locator('app-dialog').getByRole('button', { name: 'Close dialog', exact: true })).toBeFocused();
-    await expect(metric).toHaveValue('cpu_usage');
-    await field('持续时间（秒）').scrollIntoViewIfNeeded();
-    await page.screenshot({ path: resolve(output, `editor-${width}x${height}.png`) });
-    await page.keyboard.press('Escape'); await expect(page.locator('#edit')).toBeFocused();
+    await page.keyboard.press('Escape'); await expect(page.locator('#create')).toBeFocused();
     observations.push({ case: `desktop ${width}x${height}, names, focus trap and Escape restore`, passed: true });
   }
-  console.log('PASS browser UI + production server/JWT/HTTP + MySQL round trips; LLM=0');
+  console.log('PASS browser UI + production server/JWT/HTTP + MySQL read-only & retirement checks; LLM=0');
 } catch (error) { failure = error; }
 finally {
   const cleanup: unknown[] = [];

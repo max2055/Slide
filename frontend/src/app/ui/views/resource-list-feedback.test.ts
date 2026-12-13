@@ -23,14 +23,15 @@ const cases = [
   ['network-devices-page', '/api/network-devices', { id: 1, name: 'switch', host: 'switch.invalid', status: 'unknown' }],
 ] as const;
 
-it.each(cases)('%s has one refresh for inventory and stored metrics, and columns in the search toolbar', async (tag, endpoint, entry) => {
+it.each(cases)('%s has one refresh for inventory and HertzBeat monitoring summary, and columns in the search toolbar', async (tag, endpoint, entry) => {
   let finish: ((value: unknown) => void) | undefined;
   let holdMetrics = false;
   authFetch.mockImplementation(async (url: string) => {
-    if (url === '/api/resources/overview') return response({ items: [] });
-    if (url.endsWith('/monitoring-summary')) return response({ items: [{ id: entry.id, source: 'slide' }] });
+    if (url === '/api/monitoring/hertzbeat/capabilities') return response({ managedPostgres: false, managedMysql84: false });
+    if (url.endsWith('/monitoring-summary')) {
+      return holdMetrics ? new Promise(resolve => { finish = resolve; }) : response({ items: [{ id: entry.id, source: 'none' }] });
+    }
     if (url === endpoint) return response([entry]);
-    if (url === '/api/metrics/query') return holdMetrics ? new Promise(resolve => { finish = resolve; }) : response({}, 503);
     throw new Error(`Unexpected request ${url}`);
   });
   const page = document.createElement(tag) as any;
@@ -45,22 +46,22 @@ it.each(cases)('%s has one refresh for inventory and stored metrics, and columns
   const columns = [...root.querySelectorAll('.resource-toolbar button')].find((el: any) => el.textContent.trim() === '列设置') as HTMLButtonElement;
   expect(columns).toBeTruthy();
   expect(columns.closest('.resource-toolbar')?.querySelector('input')).toBeTruthy();
-  // Same IDs and metadata must still re-read stored metrics, without remounting.
+  // Same IDs and metadata must still re-read HertzBeat monitoring summary, without remounting.
   authFetch.mockClear(); holdMetrics = true;
   refresh.click();
   await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
   expect(root.querySelector('resource-metrics-table')).toBe(table);
   expect(refresh.disabled).toBe(true);
-  finish!(response({}, 503));
+  finish!(response({ items: [{ id: entry.id, source: 'none' }] }));
   await vi.waitFor(() => expect(refresh.disabled).toBe(false));
   const type = tag === 'instances-page' ? 'instance' : tag === 'servers-page' ? 'server' : 'network_device';
   expect(authFetch.mock.calls.map(call => call[0]).sort()).toEqual([
-    endpoint, ...(tag === 'instances-page' ? ['/api/monitoring/hertzbeat/capabilities'] : []), '/api/resources/overview', `/api/resources/${type.replace('_', '-')}/hertzbeat/monitoring-summary`,
-    '/api/metrics/query', `/api/metrics/config/resources/${type}/1/status`,
+    endpoint, ...(tag === 'instances-page' ? ['/api/monitoring/hertzbeat/capabilities'] : []),
+    `/api/resources/${type.replace('_', '-')}/hertzbeat/monitoring-summary`,
   ].sort());
-  expect(table.shadowRoot.querySelector('.desktop-resources app-data-table').columns.slice(0, 2).map((c: any) => c.label)).toEqual(['选择', '序号']);
+  expect(table.shadowRoot.querySelector('.desktop-resources app-data-table').columns[0].label).toBe('序号');
   if (tag === 'servers-page') {
-    const cell = table.shadowRoot.querySelector('.desktop-resources app-data-table tbody td:nth-child(3)');
+    const cell = table.shadowRoot.querySelector('.desktop-resources app-data-table tbody td:nth-child(2)');
     expect(cell.querySelector('button').textContent).toBe('192.0.2.1');
     expect(cell.querySelector('small')).toBeNull();
   }

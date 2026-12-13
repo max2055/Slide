@@ -10,19 +10,15 @@ import { renderApp } from './app-render.ts';
 const container = document.createElement('div');
 afterEach(() => { render(null, container); vi.unstubAllGlobals(); });
 
-it('shows the unified event center at the old Alerts entry during cutover', () => {
+it('always routes the legacy Alerts entry to the unified event center', () => {
   const host = {
-    connected: true, tab: 'alerts', monitoringMode: 'hertzbeat', sessionKey: '', basePath: '',
+    connected: true, tab: 'alerts', sessionKey: '', basePath: '',
     settings: { navGroupsCollapsed: {}, theme: 'claw', themeMode: 'system' },
     userPermissions: new Set(['alert:view']), paletteOpen: false, agentsList: null, chatQueue: [],
   } as any;
   render(renderApp(host), container);
-  const eventCenter = container.querySelector('event-center-page') as HTMLElement & { monitoringMode: string };
-  expect(eventCenter.monitoringMode).toBe('hertzbeat');
+  expect(container.querySelector('event-center-page')).not.toBeNull();
   expect(container.querySelector('alerts-page')).toBeNull();
-  host.monitoringMode = 'slide';
-  render(renderApp(host), container);
-  expect(container.querySelector('alerts-page')).not.toBeNull();
 });
 it('keeps heavy views deferred and filters visible navigation by permissions', async () => {
   const host = {

@@ -285,6 +285,6 @@ describe('SQL Console connection recovery entry', () => {
     expect(fetchSpy).toHaveBeenCalledWith('/api/database/instances/12/reload', expect.objectContaining({ method: 'POST' }));
     expect(subject.tabs[0].error).toBeNull();
     expect(subject.objectsError).toBe('');
-    expect(subject.databases).toEqual(['app']);
+    expect(subject.databases).toEqual([]);
   });
 });

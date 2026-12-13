@@ -2,147 +2,102 @@ import { readFileSync } from 'node:fs';
 import Fastify from 'fastify';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-import { MetricRegistry } from './metric-registry.js';
-import { findAlertMetric } from './metrics/alert-metric-catalog.js';
-import { validateAlertThresholdUnits } from './alerts/threshold-units.js';
+import { requirePermission } from './auth/require-permission.js';
+import { SLIDE_MONITORING_CUTOVER } from './monitoring/hertzbeat/cutover.js';
 
-// Execute the actual route handlers with the real, target-keyed registry.
-// Only authorization and persistence are replaced in this focused regression.
+// Execute the actual retired /api/alert-rules write handlers from server.ts.
 const source = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
-const routes = source.slice(source.indexOf('  // 创建告警规则'), source.indexOf('  // 删除告警规则'));
+const start = source.indexOf("  fastify.post('/api/alert-rules'");
+const end = source.indexOf('  // ========== 告警模板 API ==========', start);
+if (start < 0 || end < 0) throw new Error('alert-rules route boundary missing');
+const routes = source.slice(start, end);
 
-async function request(method: 'POST' | 'PUT', body: Record<string, unknown>, storedTarget = 'server',
-  stored: Record<string, unknown> = {}) {
+async function request(
+  method: 'POST' | 'PUT' | 'DELETE',
+  body: Record<string, unknown> | undefined,
+  options: {
+    authenticated?: boolean;
+    permissions?: string[];
+    scopeAllowed?: boolean;
+    ruleFound?: boolean;
+  } = {},
+) {
+  const { authenticated = true, permissions = ['alert:manage', 'instance:*'], scopeAllowed = true, ruleFound = true } = options;
   const app = Fastify();
-  const registry = new MetricRegistry();
-  const service = { createAlertRule: vi.fn(async () => ({ success: true, ruleId: 99 })),
-    updateAlertRule: vi.fn(async () => ({ success: true })) };
-  const existing = { id: 99, target_type: storedTarget, metric_name: 'filesystem_size_bytes', threshold: 1,
-    threshold_template: null, severity: 'warning', ...stored };
+  const validateAlertRuleInstanceIds = vi.fn((_req: unknown, reply: any, value: unknown) => {
+    if (!scopeAllowed) {
+      reply.code(403).send({ error: 'INSTANCE_SCOPE_DENIED' });
+      return undefined;
+    }
+    return value ?? null;
+  });
+  const requireAlertRuleAccess = vi.fn(async (_req: unknown, reply: any) => {
+    if (!ruleFound) {
+      reply.code(404).send({ error: '告警规则不存在' });
+      return null;
+    }
+    return { id: 99, target_type: 'instance', metric_name: 'connections', instance_ids: [1] };
+  });
+  const verifyToken = async (req: any, reply: any) => {
+    if (!authenticated) return reply.code(401).send({ error: 'AUTH_REQUIRED' });
+    req.user = { userId: 7, permissions, instanceScopes: {} };
+  };
   const code = ts.transpileModule(routes, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   new Function('fastify', 'verifyToken', 'requirePermission', 'validateAlertRuleInstanceIds',
-    'metricRegistry', 'findAlertMetric', 'validateAlertThresholdUnits', 'alertDatabaseService', 'requireAlertRuleAccess', code)(app,
-    async () => {}, () => async () => {}, () => null, registry, findAlertMetric, validateAlertThresholdUnits, service,
-    async () => existing);
+    'requireAlertRuleAccess', 'SLIDE_MONITORING_CUTOVER', code)(
+    app, verifyToken, requirePermission, validateAlertRuleInstanceIds, requireAlertRuleAccess, SLIDE_MONITORING_CUTOVER,
+  );
   try {
-    const response = await app.inject({ method, url: method === 'POST' ? '/api/alert-rules' : '/api/alert-rules/99', payload: body });
-    return { status: response.statusCode, body: response.json(), service };
-  } finally { await app.close(); }
+    const response = await app.inject({
+      method,
+      url: method === 'POST' ? '/api/alert-rules' : '/api/alert-rules/99',
+      ...(body !== undefined ? { payload: body } : {}),
+    });
+    return {
+      status: response.statusCode,
+      cacheControl: response.headers['cache-control'],
+      body: response.json(),
+      validateAlertRuleInstanceIds,
+      requireAlertRuleAccess,
+    };
+  } finally {
+    await app.close();
+  }
 }
 
-describe('alert rule metric validation follows the resource target', () => {
-  it.each([['server', 'filesystem_size_bytes'], ['network_device', 'device_cpu_percent'], ['instance', 'connections']])(
-    'creates a %s rule with its collected metric', async (target_type, metric_name) => {
-      const result = await request('POST', { target_type, metric_name, threshold: 1 });
-      expect(result.status).toBe(200);
-      expect(result.service.createAlertRule).toHaveBeenCalledWith(expect.objectContaining({ target_type, metric_name }));
-    });
-  it('keeps the instance default', async () => {
-    expect((await request('POST', { metric_name: 'connections' })).status).toBe(200);
-  });
-  it('rejects a metric belonging to a different target', async () => {
-    const result = await request('POST', { target_type: 'server', metric_name: 'connections' });
-    expect(result.status).toBe(400);
-    expect(result.service.createAlertRule).not.toHaveBeenCalled();
-  });
-  it('uses the persisted target when an update omits it', async () => {
-    expect((await request('PUT', { metric_name: 'filesystem_used_bytes' })).status).toBe(200);
-  });
-  it('validates an explicitly changed target', async () => {
-    expect((await request('PUT', { target_type: 'network_device', metric_name: 'device_cpu_percent' })).status).toBe(200);
-  });
-  it('rejects moving an existing metric to an incompatible target', async () => {
-    const result = await request('PUT', { target_type: 'instance' });
-    expect(result.status).toBe(400);
-    expect(result.service.updateAlertRule).not.toHaveBeenCalled();
-  });
-});
+describe('retired local /api/alert-rules write endpoints', () => {
+  it('enforces auth, alert:manage, and instance scope before returning 409 SLIDE_MONITORING_CUTOVER on POST', async () => {
+    expect((await request('POST', { metric_name: 'connections' }, { authenticated: false })).status).toBe(401);
+    expect((await request('POST', { metric_name: 'connections' }, { permissions: ['alert:view'] })).status).toBe(403);
+    expect((await request('POST', { metric_name: 'connections', instance_ids: [9] }, { scopeAllowed: false })).status).toBe(403);
 
-describe('alert rule save checks threshold units (#256)', () => {
-  const ratioRule = {
-    metric_name: 'linux.filesystem.used_ratio', target_type: 'server',
-    threshold_template: { warning: 0.8, error: 0.9, critical: 0.95 },
-  };
-
-  it('rejects copying 80/90/95 onto the ratio metric on create', async () => {
-    const result = await request('POST', {
-      target_type: 'server', metric_name: 'linux.filesystem.used_ratio',
-      threshold_template: { warning: 80, error: 90, critical: 95 },
-    });
-    expect(result.status).toBe(400);
-    expect(result.body.code).toBe('ALERT_THRESHOLD_RATIO_RANGE');
-    expect(result.body.error).toContain('0.80/0.90/0.95');
-    expect(result.service.createAlertRule).not.toHaveBeenCalled();
+    const retired = await request('POST', { name: 'conn-high', metric_name: 'connections', operator: '>', threshold: 99, instance_ids: [1] });
+    expect(retired.status).toBe(409);
+    expect(retired.cacheControl).toBe('private, no-store');
+    expect(retired.body).toEqual({ error: SLIDE_MONITORING_CUTOVER });
+    expect(retired.validateAlertRuleInstanceIds).toHaveBeenCalledOnce();
   });
 
-  it('accepts 0.80/0.90/0.95 on the ratio metric', async () => {
-    const result = await request('POST', {
-      target_type: 'server', metric_name: 'linux.filesystem.used_ratio',
-      threshold_template: { warning: 0.8, error: 0.9, critical: 0.95 },
-    });
-    expect(result.status).toBe(200);
-    expect(result.service.createAlertRule).toHaveBeenCalled();
-  });
+  it('enforces auth, alert:manage, rule access, and scope before returning 409 SLIDE_MONITORING_CUTOVER on PUT and DELETE', async () => {
+    expect((await request('PUT', { enabled: false }, { authenticated: false })).status).toBe(401);
+    expect((await request('PUT', { enabled: false }, { permissions: ['alert:view'] })).status).toBe(403);
+    expect((await request('PUT', { enabled: false }, { ruleFound: false })).status).toBe(404);
+    expect((await request('PUT', { instance_ids: [9] }, { scopeAllowed: false })).status).toBe(403);
 
-  it('rejects the ratio on a byte metric', async () => {
-    const result = await request('POST', {
-      metric_name: 'mysql.tables.estimated_allocated_bytes',
-      threshold_template: { warning: 0.8, error: 0.9, critical: 0.95 },
-    });
-    expect(result.status).toBe(400);
-    expect(result.body.code).toBe('ALERT_THRESHOLD_BYTES_ABSOLUTE');
-    expect(result.service.createAlertRule).not.toHaveBeenCalled();
-  });
+    const retiredPut = await request('PUT', { threshold: 50, enabled: true });
+    expect(retiredPut.status).toBe(409);
+    expect(retiredPut.cacheControl).toBe('private, no-store');
+    expect(retiredPut.body).toEqual({ error: SLIDE_MONITORING_CUTOVER });
+    expect(retiredPut.requireAlertRuleAccess).toHaveBeenCalledOnce();
 
-  it('rejects a bad template on update and leaves untouched rule fields alone', async () => {
-    const stored = { ...ratioRule, threshold: 0.8 };
-    const rejected = await request('PUT', { threshold_template: { warning: 80, error: 90, critical: 95 } },
-      'server', stored);
-    expect(rejected.status).toBe(400);
-    expect(rejected.body.code).toBe('ALERT_THRESHOLD_RATIO_RANGE');
-    expect(rejected.service.updateAlertRule).not.toHaveBeenCalled();
+    expect((await request('DELETE', undefined, { authenticated: false })).status).toBe(401);
+    expect((await request('DELETE', undefined, { permissions: ['alert:view'] })).status).toBe(403);
+    expect((await request('DELETE', undefined, { ruleFound: false })).status).toBe(404);
 
-    const toggled = await request('PUT', { enabled: false }, 'server', stored);
-    expect(toggled.status).toBe(200);
-    expect(toggled.service.updateAlertRule).toHaveBeenCalledWith(99, { enabled: false });
-  });
-
-  it('rejects a percent static threshold on an update that clears the template', async () => {
-    const result = await request('PUT', { threshold: 80 },
-      'server', { ...ratioRule, threshold: 0.8, threshold_template: null });
-    expect(result.status).toBe(400);
-    expect(result.body.code).toBe('ALERT_THRESHOLD_RATIO_RANGE');
-  });
-
-  it('accepts the ratio values on update', async () => {
-    const result = await request('PUT', { threshold_template: { warning: 0.8, error: 0.9, critical: 0.95 } },
-      'server', { ...ratioRule, threshold: 0.8 });
-    expect(result.status).toBe(200);
-    expect(result.service.updateAlertRule).toHaveBeenCalled();
-  });
-
-  // unit=1 is not a ratio: load averages and link states keep their own ranges.
-  it('accepts an unbounded load average on create and update', async () => {
-    const created = await request('POST', { target_type: 'server', metric_name: 'linux.load.one_minute', threshold: 4 });
-    expect(created.status).toBe(200);
-    expect(created.service.createAlertRule).toHaveBeenCalled();
-
-    const updated = await request('PUT', { threshold: 4 }, 'server',
-      { metric_name: 'linux.load.one_minute', target_type: 'server', threshold: 8, threshold_template: null });
-    expect(updated.status).toBe(200);
-    expect(updated.service.updateAlertRule).toHaveBeenCalledWith(99, { threshold: 4 });
-  });
-
-  it('accepts the down state 0 on a network interface on create and update', async () => {
-    const created = await request('POST', {
-      target_type: 'network_device', metric_name: 'network.interface.oper_up', operator: '=', threshold: 0,
-    });
-    expect(created.status).toBe(200);
-    expect(created.service.createAlertRule).toHaveBeenCalled();
-
-    const updated = await request('PUT', { operator: '=', threshold: 0 }, 'network_device',
-      { metric_name: 'network.interface.oper_up', target_type: 'network_device', threshold: 1, threshold_template: null });
-    expect(updated.status).toBe(200);
-    expect(updated.service.updateAlertRule).toHaveBeenCalledWith(99, { operator: '=', threshold: 0 });
+    const retiredDelete = await request('DELETE', undefined);
+    expect(retiredDelete.status).toBe(409);
+    expect(retiredDelete.cacheControl).toBe('private, no-store');
+    expect(retiredDelete.body).toEqual({ error: SLIDE_MONITORING_CUTOVER });
+    expect(retiredDelete.requireAlertRuleAccess).toHaveBeenCalledOnce();
   });
 });
