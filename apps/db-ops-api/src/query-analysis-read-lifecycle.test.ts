@@ -71,21 +71,30 @@ it('R11 returns SOURCE_NOT_COLLECTED through asynchronous onSend and enforces in
   } finally { await app.close(); }
 });
 
-it('Q04 returns DATABASE_INVESTIGATION_ONLY through asynchronous onSend and enforces instance scope', async () => {
+it('Q04 returns EXPLAIN plan JSON through asynchronous onSend, rejects non-read SQL, and enforces instance scope', async () => {
   const { app, sent } = setup();
-  const explain = vi.spyOn(databaseService, 'getExplainPlanJson');
+  const planPayload = { query_block: { select_id: 1 } };
+  const explain = vi.spyOn(databaseService, 'getExplainPlanJson').mockResolvedValue(planPayload as any);
   await registerQueryAnalysisRoutes(app, verifyToken);
   const sql = 'SELECT 1';
   const url = resource + '/explain?' + new URLSearchParams({ sql });
   try {
     const response = await app.inject({ url, headers: authorized });
-    expect(response.statusCode).toBe(409);
+    expect(response.statusCode).toBe(200);
     expect(response.headers['content-type']).toMatch(/^application\/json/);
-    expect(response.json()).toEqual({ error: 'DATABASE_INVESTIGATION_ONLY' });
-    expect(sent).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ error: 'DATABASE_INVESTIGATION_ONLY' }));
+    expect(response.json()).toEqual(planPayload);
+    expect(sent).toHaveBeenCalledExactlyOnceWith(JSON.stringify(planPayload));
+    expect(explain).toHaveBeenCalledExactlyOnceWith(25, sql);
+
+    const writeDenied = await app.inject({
+      url: resource + '/explain?' + new URLSearchParams({ sql: 'DELETE FROM users WHERE id = 1' }),
+      headers: authorized,
+    });
+    expect(writeDenied.statusCode).toBe(400);
+
     const denied = await app.inject({ url });
     expect(denied.statusCode).toBe(403);
-    expect(explain).not.toHaveBeenCalled();
+    expect(explain).toHaveBeenCalledTimes(1);
   } finally { await app.close(); }
 });
 

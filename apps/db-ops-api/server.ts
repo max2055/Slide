@@ -4,6 +4,8 @@
 import 'dotenv/config';
 import { drainWorkers } from './src/lifecycle/drain-workers.js';
 import { registerIndexRoutes } from './src/index-routes.js';
+import { createRegisteredInstanceLoader, listDatabasesOnDemand, probeInstanceOnDemand } from './src/on-demand-db.js';
+import { evaluateSqlWritePolicy } from './src/approval-service.js';
 import { recordSshTrustRequest } from './src/security/ssh-trust-audit.js';
 import { SystemEventWorkflow } from './src/investigations/system-event-workflow.js';
 import { registerResourceIdentityRoutes } from './src/resources/resource-identity-routes.js';
@@ -415,8 +417,7 @@ async function start() {
   await llmService.initialize();
 
   await metricRegistry.initialize();
-  databaseService.disablePersistentConnections();
-  instanceDatabaseService.disableDirectConnectionTests();
+  databaseService.enableOnDemandConnections(createRegisteredInstanceLoader());
   apiInitialized = true;
   };
 
@@ -1501,7 +1502,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 重新加载实例连接（已退役：数据库直连仅在 AI 调查中提供）
+  // 按需探测并刷新实例连通性与版本（执行完毕立即释放短连接，不建立常驻连接池）
   fastify.post('/api/database/instances/:id/reload', { preHandler: [verifyToken, requirePermission('instance:manage'), requireInstanceAccess('read-write')] }, async (request, reply) => {
     try {
       const { id } = request.params as any;
@@ -1510,8 +1511,18 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         return reply.code(404).send({ error: '实例不存在' });
       }
       if (instance.lifecycle_state && instance.lifecycle_state !== 'available') return reply.code(410).send({ error: 'INSTANCE_REMOVED', lifecycle_state: instance.lifecycle_state });
-      return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
+      const probe = await probeInstanceOnDemand(Number(id));
+      if (probe.connected) {
+        return reply.send({
+          success: true,
+          message: '按需连接探测成功',
+          version: probe.version,
+        });
+      }
+      return reply.code(500).send({ success: false, error: '连接建立失败' });
     } catch (error: any) {
+      if (error?.message === 'INSTANCE_PASSWORD_MISSING') return reply.code(400).send({ error: '实例未设置密码' });
+      if (error?.message === 'INSTANCE_REMOVED') return reply.code(410).send({ error: 'INSTANCE_REMOVED' });
       reply.code(500).send({ error: '重载连接失败：' + error.message });
     }
   });
@@ -1520,16 +1531,45 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.post('/api/database/instances/:id/test-connection', {
     config: { rateLimit: sensitiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('instance:manage'), requireInstanceAccess('read-only')],
-  }, async (_request, reply) => {
-    return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
+  }, async (request, reply) => {
+    const check = strictBody(request.body as Record<string, unknown>, ['password'], 'POST /api/database/instances/:id/test-connection');
+    if (check.error) return reply.code(400).send(check.error);
+    const { password } = check.body;
+    if (typeof password !== 'string' || !password.trim()) return reply.code(400).send({ error: '请输入密码' });
+    try {
+      const { id } = request.params as { id: string };
+      const result = await instanceDatabaseService.testRegisteredConnection(Number(id), password);
+      if (!result) return reply.code(404).send({ error: '实例不存在' });
+      return reply.send(result);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'INSTANCE_REMOVED') return reply.code(410).send({ error: 'INSTANCE_REMOVED' });
+      return reply.code(500).send({ error: '测试连接失败' });
+    }
   });
 
   // Test connection parameters that have not been saved.
   fastify.post('/api/database/instances/test-connection', {
     config: { rateLimit: sensitiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('instance:manage')],
-  }, async (_request, reply) => {
-    return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
+  }, async (request, reply) => {
+    try {
+      const check = strictBody(request.body as Record<string, unknown>,
+          ['host', 'port', 'username', 'password', 'database_name', 'db_type'], 'POST /api/database/instances/test-connection');
+        if (check.error) return reply.code(400).send(check.error);
+        const { host, port, username, password, database_name, db_type } = check.body as { host: string; port: number; username: string; password: string; database_name?: string; db_type: string };
+      try { assertCreatableDatabaseType(String(db_type)); } catch (error: any) { return reply.code(400).send({ error: error.message }); }
+      const result = await instanceDatabaseService.testConnection({
+        db_type,
+        host,
+        port: Number(port),
+        username,
+        password,
+        database: database_name,
+      });
+      return reply.send(result);
+    } catch (error: any) {
+      return reply.code(500).send({ error: '测试连接失败：' + error.message });
+    }
   });
 
   // ========== 服务器管理 API ==========
@@ -1780,28 +1820,217 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // SQL 执行（已退役：数据库直连仅在 AI 调查中提供）
+  // SQL 工作台按需执行（只读查询直接执行；受支持低风险写入需读写权限与策略授权；高危/DDL 强制确认审批）
   fastify.post('/api/database/instances/:id/execute', {
     config: { rateLimit: sensitiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('instance:query'), requireInstanceAccess('read-only')],
-  }, async (_request, reply) => {
-    return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
+  }, async (request, reply) => {
+    try {
+      const { id } = request.params as any;
+      const check = strictBody(request.body as Record<string, unknown>,
+          ['sql', 'database', 'policy_write'], 'POST /api/database/instances/:id/execute');
+      if (check.error) return reply.code(400).send(check.error);
+      const { sql, database, policy_write } = check.body as { sql?: string; database?: string; policy_write?: boolean };
+      if (!sql) return reply.code(400).send({ error: '缺少参数：sql' });
+
+      const targetInstanceId = Number(id);
+      const instance = await instanceDatabaseService.getInstanceById(targetInstanceId);
+      if (!instance) return reply.code(404).send({ error: '实例不存在' });
+      const classification = classifySql(String(sql), instance.db_type);
+      const user = (request as any).user;
+      const rawIdempotency = request.headers['idempotency-key'];
+      const idempotencyKey = typeof rawIdempotency === 'string' && rawIdempotency.length <= 128
+        ? rawIdempotency
+        : randomUUID();
+
+      if (classification.commandType !== 'read') {
+        if (
+          classification.reasonCode === 'MULTI_STATEMENT'
+          || ['transaction', 'session', 'procedure'].includes(classification.commandType)
+          || classification.commandType === 'unknown'
+        ) {
+          return reply.code(400).send({
+            reasonCode: 'SQL_STATEMENT_NOT_ALLOWED',
+            classification: classification.commandType,
+            detail: classification.reasonCode,
+            error: `不允许执行该类型 SQL（${classification.reasonCode === 'UNCLASSIFIED' ? classification.commandType : classification.reasonCode}）`,
+          });
+        }
+        const policy = evaluateSqlWritePolicy(String(sql), instance.db_type);
+        if (policy_write === true) {
+          if (!hasInstanceAccess(user, targetInstanceId, 'read-write')) {
+            return reply.code(403).send({ error: '无权以读写级别访问该实例' });
+          }
+          if (policy.eligibleLowRiskPolicy) {
+            const operation = await operationService.create({
+              actorId: user.userId,
+              origin: 'sql-console',
+              resource: { type: 'database-instance', id: String(targetInstanceId) },
+              commandType: classification.commandType,
+              risk: 'low',
+              idempotencyKey,
+              correlationId: user.requestId,
+            });
+            if (operation.state !== 'queued') {
+              return reply.code(409).send({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: operation.id, state: operation.state });
+            }
+            await operationService.transition(operation.id, 'claimed', 'POLICY_WRITE_CLAIMED', user.userId, { policyVersion: policy.policyVersion });
+            await operationService.transition(operation.id, 'running', 'POLICY_WRITE_STARTED', user.userId, { policyVersion: policy.policyVersion });
+            const outcome = await approvalService.executePolicyAuthorizedWrite({
+              instance_id: targetInstanceId,
+              db_type: instance.db_type,
+              sql_text: String(sql),
+              actor_id: user.userId,
+              username: user.username,
+              ip_address: request.ip,
+              target_database: typeof database === 'string' ? database : undefined,
+              operation_id: operation.id,
+            });
+            if (outcome.request_id) await operationService.setApproval(operation.id, outcome.request_id).catch(() => undefined);
+            if (outcome.execution_result?.executionState === 'unknown') {
+              await operationService.transition(operation.id, 'unknown', 'POLICY_WRITE_OUTCOME_UNKNOWN', user.userId, { error: outcome.error }).catch(() => undefined);
+              return reply.code(409).send({
+                ...outcome.execution_result,
+                approvalRequestId: outcome.request_id,
+                authorizationSource: 'policy_low_risk',
+                policyVersion: policy.policyVersion,
+                operationId: operation.id,
+                correlationId: user.requestId,
+              });
+            }
+            await operationService.transition(
+              operation.id,
+              outcome.success ? 'succeeded' : 'failed',
+              outcome.success ? 'POLICY_WRITE_SUCCEEDED' : 'POLICY_WRITE_FAILED',
+              user.userId,
+              outcome.success
+                ? { rowCount: outcome.execution_result?.rowCount ?? 0, durationMs: outcome.execution_result?.duration_ms ?? 0 }
+                : { error: outcome.error ?? 'execution_failed' },
+            );
+            if (!outcome.success) {
+              return reply.code(400).send({
+                ...(outcome.execution_result ?? { success: false, error: outcome.error }),
+                approvalRequestId: outcome.request_id,
+                authorizationSource: 'policy_low_risk',
+                policyVersion: policy.policyVersion,
+                operationId: operation.id,
+              });
+            }
+            return reply.send({
+              ...(outcome.execution_result ?? { success: true }),
+              approvalRequestId: outcome.request_id,
+              authorizationSource: 'policy_low_risk',
+              policyVersion: policy.policyVersion,
+              operationId: operation.id,
+              correlationId: user.requestId,
+            });
+          }
+        }
+        return reply.code(409).send({
+          reasonCode: 'NEEDS_APPROVAL',
+          classification: classification.commandType,
+          detail: classification.reasonCode,
+          riskLevel: policy.deterministicRisk,
+          policyEligible: policy.eligibleLowRiskPolicy,
+          policyReason: policy.reason,
+          approvalUrl: '/api/approval/submit',
+        });
+      }
+
+      const operation = await operationService.create({
+        actorId: user.userId,
+        origin: 'sql-console',
+        resource: { type: 'database-instance', id: String(targetInstanceId) },
+        commandType: classification.commandType,
+        risk: 'low',
+        idempotencyKey,
+        correlationId: user.requestId,
+      });
+      if (operation.state !== 'queued') {
+        return reply.code(409).send({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: operation.id, state: operation.state });
+      }
+      await operationService.transition(operation.id, 'claimed', 'READ_CLAIMED', user.userId);
+      await operationService.transition(operation.id, 'running', 'READ_STARTED', user.userId);
+      const result = await sqlExecutor.executeSql(targetInstanceId, String(sql), {
+        userId: String(user.userId),
+        username: user.username,
+        ipAddress: request.ip,
+        database: typeof database === 'string' ? database : undefined,
+      });
+      await operationService.transition(
+        operation.id,
+        result.success ? 'succeeded' : 'failed',
+        result.success ? 'READ_SUCCEEDED' : 'READ_FAILED',
+        user.userId,
+        result.success ? { rowCount: result.rowCount ?? 0, durationMs: result.duration_ms ?? 0 } : { error: result.error ?? 'execution_failed' },
+      );
+      if (!result.success) {
+        return reply.code(400).send({ ...result, operationId: operation.id });
+      }
+      return reply.send({ ...result, operationId: operation.id, correlationId: user.requestId });
+    } catch (error: any) {
+      return reply.code(500).send({ error: 'SQL 执行失败：' + error.message });
+    }
   });
 
-  // SQL 审批（已退役：数据库直连仅在 AI 调查中提供）
+  // SQL 审批提交
   fastify.post('/api/approval/submit', {
     config: { rateLimit: sensitiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('instance:query')],
   }, async (request, reply) => {
-    const check = strictBody(request.body as Record<string, unknown>,
-      ['instance_id', 'sql_text', 'database_name'], 'POST /api/approval/submit');
-    if (check.error) return reply.code(400).send(check.error);
-    const { instance_id, sql_text } = check.body;
-    if (!instance_id || !sql_text) return reply.code(400).send({ error: '缺少参数' });
-    const user = (request as any).user;
-    const targetInstanceId = Number(instance_id);
-    if (!hasInstanceAccess(user, targetInstanceId, 'read-write')) return reply.code(403).send({ error: '无权以读写级别访问该实例' });
-    return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
+    try {
+      const check = strictBody(request.body as Record<string, unknown>,
+        ['instance_id', 'sql_text', 'database_name'], 'POST /api/approval/submit');
+      if (check.error) return reply.code(400).send(check.error);
+      const { instance_id, sql_text, database_name } = check.body;
+      if (!instance_id || !sql_text) return reply.code(400).send({ error: '缺少参数' });
+      const user = (request as any).user;
+      const targetInstanceId = Number(instance_id);
+      if (!hasInstanceAccess(user, targetInstanceId, 'read-write')) return reply.code(403).send({ error: '无权以读写级别访问该实例' });
+      const instance = await instanceDatabaseService.getInstanceById(targetInstanceId);
+      if (!instance) return reply.code(404).send({ error: '实例不存在' });
+      const classification = classifySql(String(sql_text), instance.db_type);
+      if (classification.commandType === 'read') {
+        return reply.code(400).send({ reasonCode: 'READ_DOES_NOT_REQUIRE_APPROVAL', executeUrl: `/api/database/instances/${targetInstanceId}/execute` });
+      }
+      if (classification.commandType !== 'write' && classification.commandType !== 'ddl') {
+        return reply.code(400).send({ reasonCode: 'SQL_STATEMENT_NOT_APPROVABLE', detail: classification.reasonCode });
+      }
+      const rawIdempotency = request.headers['idempotency-key'];
+      const operation = await operationService.create({
+        actorId: user.userId,
+        origin: 'sql-approval',
+        resource: { type: 'database-instance', id: String(targetInstanceId) },
+        commandType: classification.commandType,
+        risk: classification.commandType === 'ddl' ? 'high' : 'medium',
+        idempotencyKey: typeof rawIdempotency === 'string' && rawIdempotency.length <= 128 ? rawIdempotency : randomUUID(),
+        correlationId: user.requestId,
+      });
+      if (operation.state !== 'queued') return reply.code(409).send({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: operation.id, state: operation.state });
+      try {
+        await operationService.transition(operation.id, 'claimed', 'APPROVAL_EVALUATING', user.userId);
+      } catch {
+        return reply.code(409).send({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: operation.id });
+      }
+      let result: Awaited<ReturnType<typeof approvalService.submitForApproval>>;
+      try {
+        result = await approvalService.submitForApproval({
+          instance_id: targetInstanceId,
+          sql_text: String(sql_text),
+          submitted_by: user.userId,
+          target_database: typeof database_name === 'string' ? database_name : undefined,
+          operation_id: operation.id,
+        });
+      } catch (submitError) {
+        await operationService.transition(operation.id, 'unknown', 'APPROVAL_SUBMIT_FAILED', user.userId).catch(() => undefined);
+        throw submitError;
+      }
+      if (result.request_id) await operationService.setApproval(operation.id, result.request_id);
+      await operationService.transition(operation.id, 'waiting_approval', 'NEEDS_APPROVAL', user.userId, { approvalRequestId: result.request_id ?? null, commandType: classification.commandType });
+      return reply.send({ ...result, operationId: operation.id, correlationId: user.requestId });
+    } catch (error: any) {
+      return reply.code(500).send({ error: error.message });
+    }
   });
 
   async function requireApprovalAccess(request: any, reply: any, approvalId: number, minLevel: 'read-only' | 'read-write' = 'read-only') {
@@ -1833,9 +2062,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       if (execute_ids !== undefined && (!Array.isArray(execute_ids)
         || !execute_ids.every((id) => uniqueIds.includes(id)))) {
         return reply.code(400).send({ error: 'execute_ids 必须是 ids 的子集' });
-      }
-      if (action === 'approve' && (!execute_ids || execute_ids.length > 0)) {
-        return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
       }
       const items = uniqueIds.map(id => ({
         id,
@@ -1901,9 +2127,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         const { action, notes, execute_after_approve } = check.body as { action: string; notes?: string; execute_after_approve?: boolean };
       if (!action || !['approve', 'reject'].includes(String(action))) {
         return reply.code(400).send({ error: 'action 必须是 approve 或 reject' });
-      }
-      if (action === 'approve' && execute_after_approve !== false) {
-        return reply.code(409).send({ success: false, error: 'DATABASE_INVESTIGATION_ONLY' });
       }
       const user = (request as any).user;
       const result = await approvalService.reviewRequest(Number(id), {
@@ -2100,9 +2323,16 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER });
   });
 
-  // 获取数据库列表（已退役：数据库直连仅在 AI 调查中提供）
-  fastify.get('/api/database/instances/:id/databases', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
-    return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
+  // 按需列出目标实例的数据库/Schema 列表（执行完毕立即释放短连接）
+  fastify.get('/api/database/instances/:id/databases', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
+    const { id } = request.params as any;
+    try {
+      const databases = await listDatabasesOnDemand(Number(id));
+      if (!databases) return reply.code(503).send({ error: 'SOURCE_UNAVAILABLE' });
+      return reply.send(databases);
+    } catch {
+      return reply.code(502).send({ error: 'SOURCE_READ_FAILED' });
+    }
   });
 
   // 查询历史（SQL 控制台用）— 数据库持久化版本

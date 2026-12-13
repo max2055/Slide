@@ -55,6 +55,14 @@ const HIGH_RISK_PATTERNS = [
 ];
 
 export type ApprovalRiskLevel = 'low' | 'medium' | 'high' | 'critical';
+export const SQL_WRITE_POLICY_VERSION = 'sql-write-policy-v1';
+
+export interface SqlWritePolicyDecision {
+  eligibleLowRiskPolicy: boolean;
+  deterministicRisk: ApprovalRiskLevel;
+  policyVersion: string;
+  reason: string;
+}
 
 const RISK_RANK: Record<ApprovalRiskLevel, number> = {
   low: 0,
@@ -62,6 +70,117 @@ const RISK_RANK: Record<ApprovalRiskLevel, number> = {
   high: 2,
   critical: 3,
 };
+
+/**
+ * Checks whether an AST WHERE node is an obvious tautology (e.g., 1=1, true, 'a'='a')
+ * so unbounded bulk mutations disguised with tautologies cannot qualify for low-risk policy.
+ */
+function isTautologicalWhere(whereNode: any): boolean {
+  if (!whereNode || typeof whereNode !== 'object') return true;
+  if (whereNode.type === 'bool' && whereNode.value === true) return true;
+  if (whereNode.type === 'number' && Number(whereNode.value) !== 0) return true;
+  if (whereNode.type === 'binary_expr') {
+    const op = String(whereNode.operator ?? '').toUpperCase();
+    if (op === 'OR') return isTautologicalWhere(whereNode.left) || isTautologicalWhere(whereNode.right);
+    if (op === '=' && whereNode.left && whereNode.right) {
+      const sameLiteral = (whereNode.left.type === 'number' && whereNode.right.type === 'number'
+        && Number(whereNode.left.value) === Number(whereNode.right.value))
+        || (whereNode.left.type === 'single_quote_string' && whereNode.right.type === 'single_quote_string'
+        && String(whereNode.left.value) === String(whereNode.right.value));
+      if (sameLiteral) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Deterministic SQL risk & low-risk write policy evaluator (§6.2).
+ * - Safe read-only SELECT (even when string literals contain write keywords) => 'low'
+ * - Hard-blocked statements (multi-statement, transaction/session/procedure, locking read,
+ *   SELECT INTO, dangerous functions, unclassified) => 'high', policy ineligible
+ * - DDL => 'high', policy ineligible
+ * - Unbounded UPDATE/DELETE (missing WHERE or tautological WHERE) => 'high', policy ineligible
+ * - Bounded single-statement INSERT...VALUES or UPDATE/DELETE with explicit WHERE =>
+ *   policy-eligible low-risk write (deterministic risk floor 'medium' for approval flows)
+ */
+export function evaluateSqlWritePolicy(sql: string, dialect = 'mysql'): SqlWritePolicyDecision {
+  const classification = classifySql(sql, dialect);
+  if (classification.commandType === 'read' && classification.reasonCode === 'READ_ONLY') {
+    return {
+      eligibleLowRiskPolicy: false,
+      deterministicRisk: 'low',
+      policyVersion: SQL_WRITE_POLICY_VERSION,
+      reason: 'READ_ONLY',
+    };
+  }
+  if (
+    classification.reasonCode === 'MULTI_STATEMENT'
+    || classification.reasonCode === 'LOCKING_READ'
+    || classification.reasonCode === 'SELECT_INTO'
+    || classification.reasonCode === 'DANGEROUS_FUNCTION'
+    || classification.reasonCode === 'SQL_TOO_LARGE'
+    || classification.reasonCode === 'UNSUPPORTED_DIALECT'
+    || classification.commandType === 'unknown'
+    || classification.commandType === 'ddl'
+    || ['transaction', 'session', 'procedure'].includes(classification.commandType)
+  ) {
+    return {
+      eligibleLowRiskPolicy: false,
+      deterministicRisk: 'high',
+      policyVersion: SQL_WRITE_POLICY_VERSION,
+      reason: classification.commandType === 'ddl'
+        ? 'DDL_REQUIRES_CONFIRMATION'
+        : `DISALLOWED_OR_HIGH_RISK_${classification.reasonCode === 'UNCLASSIFIED' ? classification.commandType.toUpperCase() : classification.reasonCode}`,
+    };
+  }
+
+  // classification.commandType === 'write'
+  const astNode = Array.isArray(classification.ast) ? classification.ast[0] : classification.ast;
+  const stmtType = String((astNode as any)?.type ?? '').toLowerCase();
+
+  if (stmtType === 'insert') {
+    const hasSelectSource = Boolean((astNode as any)?.values && (astNode as any)?.values?.type === 'select');
+    if (hasSelectSource) {
+      return {
+        eligibleLowRiskPolicy: false,
+        deterministicRisk: 'high',
+        policyVersion: SQL_WRITE_POLICY_VERSION,
+        reason: 'BULK_INSERT_SELECT_REQUIRES_CONFIRMATION',
+      };
+    }
+    return {
+      eligibleLowRiskPolicy: true,
+      deterministicRisk: 'medium',
+      policyVersion: SQL_WRITE_POLICY_VERSION,
+      reason: 'BOUNDED_SINGLE_INSERT',
+    };
+  }
+
+  if (stmtType === 'update' || stmtType === 'delete') {
+    const whereNode = (astNode as any)?.where;
+    if (!whereNode || isTautologicalWhere(whereNode)) {
+      return {
+        eligibleLowRiskPolicy: false,
+        deterministicRisk: 'high',
+        policyVersion: SQL_WRITE_POLICY_VERSION,
+        reason: 'UNBOUNDED_MUTATION_MISSING_WHERE',
+      };
+    }
+    return {
+      eligibleLowRiskPolicy: true,
+      deterministicRisk: 'medium',
+      policyVersion: SQL_WRITE_POLICY_VERSION,
+      reason: `BOUNDED_${stmtType.toUpperCase()}_WITH_WHERE`,
+    };
+  }
+
+  return {
+    eligibleLowRiskPolicy: false,
+    deterministicRisk: 'high',
+    policyVersion: SQL_WRITE_POLICY_VERSION,
+    reason: 'UNSUPPORTED_WRITE_SHAPE',
+  };
+}
 
 /**
  * Deterministic risk rules establish a non-downgradeable floor.
@@ -79,17 +198,12 @@ export function resolveApprovalRiskLevel(
   return baseRisk;
 }
 
-export function deterministicSqlRiskLevel(sql: string): ApprovalRiskLevel {
-  const classification = classifySql(sql);
-  if (isHighRisk(sql) || classification.commandType === 'ddl'
-    || classification.commandType === 'unknown' || classification.reasonCode === 'MULTI_STATEMENT') {
-    return 'high';
-  }
-  if (classification.commandType === 'write' || classification.commandType === 'procedure'
-    || classification.commandType === 'session' || classification.commandType === 'transaction') {
-    return 'medium';
-  }
-  return 'low';
+export function deterministicSqlRiskLevel(sql: string, dialect = 'mysql'): ApprovalRiskLevel {
+  const policy = evaluateSqlWritePolicy(sql, dialect);
+  if (policy.reason === 'READ_ONLY') return 'low';
+  if (policy.deterministicRisk === 'high') return 'high';
+  if (isHighRisk(sql) && policy.eligibleLowRiskPolicy === false) return 'high';
+  return policy.deterministicRisk;
 }
 
 function isHighRisk(sql: string): boolean {
@@ -146,8 +260,9 @@ class ApprovalService {
     const sqlHash = hashApprovedSql(sql_text);
     const isDangerous = isHighRisk(sql_text);
 
-    // SELECT 直接放行
-    if (!isDangerous && classifySql(sql_text).commandType === 'read') {
+    // SELECT 直接放行（AST 证实为安全单条只读查询，即使字符串常量含写入关键字也不误判）
+    const classification = classifySql(sql_text);
+    if (classification.commandType === 'read' && classification.reasonCode === 'READ_ONLY') {
       return { requires_approval: false, auto_approved: true, risk_level: 'low' };
     }
 
@@ -430,6 +545,119 @@ class ApprovalService {
       ...row,
       event_data: typeof row.event_data === 'string' ? JSON.parse(row.event_data) : row.event_data,
     }));
+  }
+
+  /**
+   * 策略授权低风险写入（§6.2 / §6.3）：
+   * 仅允许确定性规则判定的受限低风险 DML（单表 INSERT...VALUES 或带有效 WHERE 的 UPDATE/DELETE），
+   * 记录明确标记的策略授权（policy_low_risk + policy_version），绝不伪造人工审批事件，
+   * 并沿用 091/154/183 意图账本与未知结果对账语义。
+   */
+  async executePolicyAuthorizedWrite(data: {
+    instance_id: number;
+    db_type: string;
+    sql_text: string;
+    actor_id: number;
+    username: string;
+    ip_address?: string;
+    target_database?: string;
+    operation_id: string;
+  }): Promise<{
+    success: boolean;
+    error?: string;
+    request_id?: number;
+    policy_version?: string;
+    authorization_source?: 'policy_low_risk';
+    execution_result?: Awaited<ReturnType<typeof sqlExecutor.executeSql>>;
+  }> {
+    if (databaseService.isPersistentConnectionsDisabled()) {
+      return { success: false, error: 'DATABASE_INVESTIGATION_ONLY' };
+    }
+    const policy = evaluateSqlWritePolicy(data.sql_text, data.db_type);
+    if (!policy.eligibleLowRiskPolicy) {
+      return { success: false, error: `POLICY_WRITE_DENIED:${policy.reason}` };
+    }
+    const pool = this.getPool();
+    if (!pool) return { success: false, error: '数据库未连接' };
+
+    const sqlHash = hashApprovedSql(data.sql_text);
+    const policyMeta = {
+      authorization_source: 'policy_low_risk',
+      policy_version: policy.policyVersion,
+      reason: policy.reason,
+    };
+    const [inserted] = await pool.execute(
+      `INSERT INTO approval_requests
+        (instance_id, sql_text, sql_hash, risk_level, ai_recommendation, status, submitted_by, reviewed_by, review_notes, target_database, operation_id)
+       VALUES (?, ?, ?, 'low', ?, 'executing', ?, ?, ?, ?, ?)`,
+      [
+        data.instance_id,
+        data.sql_text,
+        sqlHash,
+        JSON.stringify(policyMeta),
+        data.actor_id,
+        data.actor_id,
+        `POLICY_LOW_RISK:${policy.policyVersion}`,
+        data.target_database || null,
+        data.operation_id,
+      ],
+    ) as any;
+    const requestId = Number(inserted?.insertId);
+    if (!Number.isSafeInteger(requestId) || requestId <= 0) {
+      return { success: false, error: '无法持久化策略授权记录' };
+    }
+
+    await this.writeEvent(requestId, 'policy_authorized', policyMeta, data.actor_id);
+
+    const execResult = await sqlExecutor.executeSql(data.instance_id, data.sql_text, {
+      userId: String(data.actor_id),
+      username: data.username,
+      ipAddress: data.ip_address,
+      database: data.target_database || undefined,
+      approvalGrant: {
+        approvalRequestId: requestId,
+        operationId: data.operation_id,
+        reviewerId: data.actor_id,
+        authorizationSource: 'policy_low_risk',
+        policyVersion: policy.policyVersion,
+      },
+    });
+
+    if (execResult.executionState === 'unknown') {
+      await pool.execute('UPDATE approval_requests SET execution_result = ? WHERE id = ?',
+        [JSON.stringify(execResult), requestId]);
+      await this.writeEvent(requestId, 'reconciliation_required', execResult, data.actor_id);
+      return {
+        success: false,
+        error: execResult.error,
+        request_id: requestId,
+        policy_version: policy.policyVersion,
+        authorization_source: 'policy_low_risk',
+        execution_result: execResult,
+      };
+    }
+
+    const status = execResult.success ? 'executed' : 'execution_failed';
+    await pool.execute(
+      'UPDATE approval_requests SET status = ?, execution_result = ? WHERE id = ?',
+      [status, JSON.stringify(execResult), requestId],
+    );
+    await this.writeEvent(
+      requestId,
+      execResult.success ? 'executed' : 'execution_failed',
+      execResult.success
+        ? { rows: execResult.rowCount, duration: execResult.duration_ms, authorization_source: 'policy_low_risk' }
+        : { error: execResult.error, authorization_source: 'policy_low_risk' },
+      data.actor_id,
+    );
+    return {
+      success: execResult.success,
+      error: execResult.error,
+      request_id: requestId,
+      policy_version: policy.policyVersion,
+      authorization_source: 'policy_low_risk',
+      execution_result: execResult,
+    };
   }
 
   /**

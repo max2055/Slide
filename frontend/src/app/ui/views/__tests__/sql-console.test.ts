@@ -285,6 +285,49 @@ describe('SQL Console connection recovery entry', () => {
     expect(fetchSpy).toHaveBeenCalledWith('/api/database/instances/12/reload', expect.objectContaining({ method: 'POST' }));
     expect(subject.tabs[0].error).toBeNull();
     expect(subject.objectsError).toBe('');
-    expect(subject.databases).toEqual([]);
+    expect(subject.databases).toEqual(['app']);
+    expect(subject.schemas).toEqual([{ schema: 'app', tables: [] }]);
+  });
+
+  it('restores _canQuery when an authorized instance and mounted editor exist', () => {
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 12, name: 'new-db', db_type: 'mysql' }];
+    subject.selectedId = 12;
+    subject.tabs = [{ id: 'tab-1', name: '查询 1', sql: 'SELECT 1', editorView: { state: { doc: { toString: () => 'SELECT 1' } } } }];
+    subject.activeTabId = 'tab-1';
+    expect(subject._canQuery).toBe(true);
+  });
+
+  it('delegates SQL execution to server classification and transitions 409 NEEDS_APPROVAL to approval submit', async () => {
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 12, name: 'new-db', db_type: 'mysql' }];
+    subject.selectedId = 12;
+    subject.tabs = [{
+      id: 'tab-1', name: '查询 1', sql: 'DROP TABLE demo',
+      editorView: { state: { doc: { toString: () => 'DROP TABLE demo' } } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/execute')) {
+        return Response.json({ reasonCode: 'NEEDS_APPROVAL', riskLevel: 'high' }, { status: 409 });
+      }
+      if (url.endsWith('/api/approval/submit')) {
+        return Response.json({ request_id: 99, requires_approval: true, risk_level: 'high' }, { status: 200 });
+      }
+      return Response.json([]);
+    });
+
+    await subject._execute();
+    expect(fetchSpy.mock.calls.map(([u]) => String(u))).toEqual([
+      '/api/database/instances/12/execute',
+      '/api/approval/submit',
+    ]);
+    expect(subject.tabs[0].approvalResult).toMatchObject({ request_id: 99, risk_level: 'high' });
   });
 });

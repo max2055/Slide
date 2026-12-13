@@ -9,6 +9,7 @@ import { hasPermission } from './auth/require-permission.js';
 import { hasInstanceAccess } from './auth/require-instance-access.js';
 import { evidenceHash } from './analysis/analysis-evidence.js';
 import { databaseService, type DatabaseConnection } from './database-service.js';
+import { withOnDemandDatabaseConnection } from './on-demand-db.js';
 import { withInstanceExecutionLock } from './instance-execution-lock.js';
 import { instanceDatabaseService } from './instance-database-service.js';
 import { aiAnalysisDatabaseService } from './ai-analysis-database-service.js';
@@ -716,11 +717,11 @@ class SqlAuditService {
     // Case-insensitive comparison can only suppress additional bare names.
     const needsCaseMode = caseSensitiveTables.length !== caseInsensitiveTables.length;
     if (!caseSensitiveTables.length) return unavailable('未识别到可查询的表');
-    const conn = databaseService.getConnection(instanceId);
-    if (!conn?.connected) return unavailable('数据库实例未连接');
     if (!['mysql', 'postgresql', 'oracle', 'dameng'].includes(dialect)) return unavailable('当前数据库类型不支持表元数据查询');
 
-    const collect = async (): Promise<AuditMetadataEvidence> => {
+    const leased = await withOnDemandDatabaseConnection(instanceId, async (conn) => {
+      if (!conn.connected) return unavailable('数据库实例未连接');
+      const collect = async (): Promise<AuditMetadataEvidence> => {
       let tables = caseSensitiveTables;
       let caseModeGap: AuditMetadataEvidence | undefined;
       if (needsCaseMode) {
@@ -783,8 +784,10 @@ class SqlAuditService {
       return { index_info: indexes.join('\n'), table_stats: stats.join('\n') };
     };
 
-    // PostgreSQL and the Oracle-compatible drivers share sessions with the SQL executor.
-    return dialect === 'mysql' ? collect() : withInstanceExecutionLock(instanceId, collect);
+      // PostgreSQL and the Oracle-compatible drivers share sessions with the SQL executor.
+      return dialect === 'mysql' ? collect() : withInstanceExecutionLock(instanceId, collect);
+    }, { destroyOnError: true });
+    return leased ?? unavailable('数据库实例未连接');
   }
 
   private async _readTableMetadata(conn: DatabaseConnection, dialect: string, parts: string[]): Promise<AuditMetadataRow[]> {

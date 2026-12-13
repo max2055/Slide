@@ -188,10 +188,26 @@ class DatabaseService {
   private instanceConfigLoader: ((id: number) => Promise<{ name: string; config: DatabaseConfig } | null>) | null = null;
   private pendingRegisteredConnections = new Map<number, Promise<boolean>>();
   private persistentConnectionsDisabled = false;
+  private onDemandMode = false;
+  private activeLeases = new Map<number, number>();
+  private leaseDrains = new Map<number, Promise<void>>();
 
   disablePersistentConnections(): void {
     this.persistentConnectionsDisabled = true;
+    this.onDemandMode = false;
     this.instanceConfigLoader = null;
+  }
+
+  enableOnDemandConnections(
+    loader: (id: number) => Promise<{ name: string; config: DatabaseConfig } | null>,
+  ): void {
+    this.persistentConnectionsDisabled = false;
+    this.onDemandMode = true;
+    this.instanceConfigLoader = loader;
+  }
+
+  isOnDemandMode(): boolean {
+    return this.onDemandMode;
   }
 
   isPersistentConnectionsDisabled(): boolean {
@@ -202,6 +218,76 @@ class DatabaseService {
     loader: ((id: number) => Promise<{ name: string; config: DatabaseConfig } | null>) | null,
   ): void {
     this.instanceConfigLoader = loader;
+  }
+
+  /**
+   * Shared on-demand connection scope:
+   * - In on-demand mode: opens a connection only when leased, reuses it across
+   *   nested/concurrent leases on the same instance, and closes it immediately
+   *   when the last active lease releases (zero idle persistent pools).
+   * - In legacy/unit-test mode (onDemandMode === false): uses any registered or
+   *   mocked connection without tearing it down on release.
+   */
+  async withConnection<T>(
+    id: number,
+    fn: (conn: DatabaseConnection) => Promise<T>,
+    options?: { signal?: AbortSignal; destroyOnError?: boolean },
+  ): Promise<T | null> {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    if (this.persistentConnectionsDisabled) return null;
+    try { await instanceAccessLifecycle.assertAvailable(id); } catch { return null; }
+
+    if (!this.onDemandMode) {
+      let conn = this.getConnection(id);
+      if (!conn || !conn.connected) {
+        const alive = await this.ensureConnectionAlive(id);
+        if (!alive) return null;
+        conn = this.getConnection(id);
+        if (!conn) return null;
+      }
+      return fn(conn);
+    }
+
+    const draining = this.leaseDrains.get(id);
+    if (draining) await draining.catch(() => undefined);
+    if (options?.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    this.activeLeases.set(id, (this.activeLeases.get(id) ?? 0) + 1);
+    let dirty = false;
+    try {
+      const alive = await this.ensureConnectionAlive(id);
+      if (!alive) return null;
+      const conn = this.getConnection(id);
+      if (!conn) return null;
+      try {
+        return await fn(conn);
+      } catch (error) {
+        if (options?.destroyOnError || options?.signal?.aborted) dirty = true;
+        throw error;
+      }
+    } finally {
+      const remaining = (this.activeLeases.get(id) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.activeLeases.delete(id);
+        const drain = this.removeConnection(id).catch(() => undefined);
+        this.leaseDrains.set(id, drain);
+        try {
+          await drain;
+        } finally {
+          if (this.leaseDrains.get(id) === drain) this.leaseDrains.delete(id);
+        }
+      } else {
+        this.activeLeases.set(id, remaining);
+        if (dirty) {
+          const current = this.connections.get(id);
+          if (current) current.connected = false;
+        }
+      }
+    }
   }
 
   private async ensureRegisteredConnection(id: number): Promise<boolean> {
@@ -274,14 +360,14 @@ class DatabaseService {
   ): Promise<boolean> {
     if (this.persistentConnectionsDisabled) return false;
     const dbType = config.db_type || 'mysql';
-    if (dbType === 'postgresql' && managedPostgresEnabled()) return false;
+    if (!this.onDemandMode && dbType === 'postgresql' && managedPostgresEnabled()) return false;
     let candidate: Partial<DatabaseConnection> | undefined;
     try {
       const target = await authorizeDatabaseTarget(
         { host: config.host, port: config.port, dbType },
         { allowManagedLoopback: true, allowManagedPort: true },
       );
-      if (dbType === 'mysql' && await isManagedMysqlEndpoint(target.address, target.port)) return false;
+      if (!this.onDemandMode && dbType === 'mysql' && await isManagedMysqlEndpoint(target.address, target.port)) return false;
       await instanceAccessLifecycle.assertAvailable(id);
       const connectionConfig = { ...config, host: target.address };
       if (dbType === 'postgresql') {
@@ -2605,15 +2691,47 @@ class DatabaseService {
     return success;
   }
 
+  async listDatabases(id: number): Promise<string[] | null> {
+    return this._withAutoReconnect(id, async (conn) => {
+      if (conn.db_type === 'postgresql' && conn.pgClient) {
+        const res = await conn.pgClient.query('SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname');
+        return (res.rows || []).map((r: any) => String(r.datname));
+      }
+      if (conn.db_type === 'mysql' && conn.pool) {
+        const [rows] = await conn.pool.query('SHOW DATABASES') as any;
+        return (rows || []).map((r: any) => String(r.Database));
+      }
+      if (conn.db_type === 'oracle' && conn.oracleConnection) {
+        const res = await conn.oracleConnection.execute('SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME');
+        return (res.rows || []).map((r: any) => String(Array.isArray(r) ? r[0] : r.USERNAME)).filter(Boolean);
+      }
+      if (conn.db_type === 'dameng' && conn.dmConnection) {
+        const res = await conn.dmConnection.execute("SELECT NAME FROM SYS.SYSOBJECTS WHERE TYPE$='SCH' ORDER BY NAME");
+        return (res.rows || []).map((r: any) => String(Array.isArray(r) ? r[0] : r.NAME)).filter(Boolean);
+      }
+      return [];
+    }, 'listDatabases');
+  }
+
   /**
    * 自动重连包装器 — 所有公开查询方法的统一入口
-   * 自动处理"连接已死→重连→重试"周期
+   * 自动处理"连接已死→重连→重试"周期；按需模式下执行完毕立即释放连接。
    */
   private async _withAutoReconnect<T>(
     id: number,
     fn: (conn: DatabaseConnection) => Promise<T | null>,
     methodName: string
   ): Promise<T | null> {
+    if (this.onDemandMode) {
+      return this.withConnection(id, async (conn) => {
+        try {
+          return await fn(conn);
+        } catch (error) {
+          console.error(`[${methodName}] 实例 ${id} 按需查询失败:`, error);
+          return null;
+        }
+      }, { destroyOnError: true });
+    }
     try { await instanceAccessLifecycle.assertAvailable(id); } catch { return null; }
     let conn = this.connections.get(id);
     if (!conn) {

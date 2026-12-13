@@ -509,7 +509,18 @@ export class SqlConsolePage extends LitElement {
   }
 
   private get _canQuery(): boolean {
-    return false;
+    return this.canQuery && !this.showAudit && !this.instanceListLoading
+      && this.instances.some(instance => instance.id === this.selectedId)
+      && Boolean(this.activeTab?.editorView);
+  }
+
+  private get _canApproveSql(): boolean {
+    try {
+      const perms = JSON.parse(localStorage.getItem('permissions') || '[]');
+      return Array.isArray(perms) && (perms.includes('approval:approve') || perms.includes('*'));
+    } catch {
+      return false;
+    }
   }
 
   private _headers() {
@@ -610,10 +621,10 @@ export class SqlConsolePage extends LitElement {
               oneDark,
               autocompletion({ override: [this._sqlCompletions.bind(this)] }),
               EditorView.updateListener.of(update => {
-                this.requestUpdate();
                 if (update.docChanged) {
                   if (this.activeTab === tab) this._clearExplain();
                   this._saveTabs();
+                  this.requestUpdate();
                 }
               }),
             ],
@@ -982,8 +993,42 @@ export class SqlConsolePage extends LitElement {
     this.databasesError = '';
     this.objectsLoading = Boolean(read);
     if (changed && !this.showAudit) this._saveTabs();
-    this.objectsLoading = false;
-    return;
+    if (this.showAudit) { this.objectsLoading = false; return; }
+    if (!read) return;
+    const { signal } = read;
+    void this._loadDatabases(id, signal);
+    try {
+      const res = await authFetch(`/api/database/instances/${id}/schema-objects`, { headers: this._headers(), signal });
+      if (res.ok) {
+        const schemas = await res.json() as SchemaObject[];
+        if (!signal.aborted) {
+          this.schemas = schemas;
+          this.expandedSchemas = new Set(schemas.map(s => s.schema));
+        }
+      } else if (!signal.aborted) {
+        this.objectsError = res.status === 401 || res.status === 403 ? '无权读取对象目录' : `对象目录读取失败（HTTP ${res.status}）`;
+      }
+    } catch {
+      if (!signal.aborted) this.objectsError = '对象目录读取失败，请重试';
+    }
+    if (!signal.aborted) this.objectsLoading = false;
+  }
+
+  private async _loadDatabases(id: number, signal: AbortSignal) {
+    try {
+      const res = await authFetch(`/api/database/instances/${id}/databases`, { headers: this._headers(), signal });
+      if (res.ok) {
+        const databases = await res.json();
+        if (!signal.aborted && Array.isArray(databases)) {
+          this.databases = databases;
+          this.databasesError = '';
+        }
+      } else if (!signal.aborted) {
+        this.databasesError = res.status === 401 || res.status === 403 ? '无权读取数据库列表' : `数据库列表读取失败（HTTP ${res.status}）`;
+      }
+    } catch {
+      if (!signal.aborted) this.databasesError = '数据库列表读取失败，请重试';
+    }
   }
 
   private _toggleSchema(schema: string) {
@@ -1068,11 +1113,11 @@ export class SqlConsolePage extends LitElement {
       this.tabs = [...this.tabs];
     }
 
-    if (this.isDangerous(sql)) {
-      await this._submitApproval(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName);
-    } else {
-      await this._directExecute(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName);
-    }
+    // Always let the server classify dialect-aware SQL semantics (§6.2).
+    // Safe reads execute directly; eligible low-risk writes execute under
+    // policy_low_risk when authorized; high-risk/DDL statements return 409
+    // NEEDS_APPROVAL with 0 executions and transition cleanly to approval/confirmation.
+    await this._directExecute(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName);
     this.loading = false;
   }
 
@@ -1086,10 +1131,16 @@ export class SqlConsolePage extends LitElement {
     const sourceLabel = this._formatSourceLabel(targetInstanceName, targetDatabase, targetInstanceId);
     try {
       const res = await authFetch(`/api/database/instances/${targetInstanceId}/execute`, {
-        method: "POST", headers: this._headers(), body: JSON.stringify({ sql, database: targetDatabase || undefined }),
+        method: "POST",
+        headers: this._headers(),
+        body: JSON.stringify({ sql, database: targetDatabase || undefined, policy_write: true }),
       });
       const data = await res.json().catch(() => null);
       const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+      if (res.status === 409 && data?.reasonCode === 'NEEDS_APPROVAL') {
+        await this._submitApproval(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName);
+        return;
+      }
       if (res.ok && data?.success) {
         if (targetTab) {
           targetTab.result = {
@@ -1107,6 +1158,35 @@ export class SqlConsolePage extends LitElement {
       }
     } catch (e: any) {
       this._setTabError(targetTabId, e?.message || "执行请求异常", sourceLabel);
+    }
+  }
+
+  private async _confirmAndExecuteApproval(requestId: number, targetTabId: string, sourceLabel: string) {
+    if (!requestId || this.loading) return;
+    this.loading = true;
+    try {
+      const res = await authFetch(`/api/approval/${requestId}/review`, {
+        method: 'POST',
+        headers: this._headers(),
+        body: JSON.stringify({ action: 'approve', notes: 'SQL 工作台单人高危确认执行', execute_after_approve: true }),
+      });
+      const data = await res.json().catch(() => null);
+      const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+      if (res.ok && data?.success) {
+        if (targetTab) {
+          targetTab.approvalResult = null;
+          targetTab.result = data.execution_result ?? { success: true, rowCount: 0, columns: [], rows: [] };
+          targetTab.error = null;
+          this.tabs = [...this.tabs];
+        }
+        this._loadHistory(true);
+      } else {
+        this._setTabError(targetTabId, data?.error || `高危确认执行失败（HTTP ${res.status}）`, sourceLabel);
+      }
+    } catch (e: any) {
+      this._setTabError(targetTabId, e?.message || '高危确认执行请求异常', sourceLabel);
+    } finally {
+      this.loading = false;
     }
   }
 
@@ -1596,13 +1676,10 @@ export class SqlConsolePage extends LitElement {
   override render() {
     const instance = this.instances.find(i => i.id === this.selectedId);
     if (this.showAudit) return this._renderAudit(instance);
-    return html`<div class="toolbar">
-      ${this.canViewAudit || this.canSubmitAudit ? html`<a class="btn" href=${this._sectionHref(true)}>SQL 审核</a>` : nothing}
-      <app-notice severity="info">数据库直连仅在 AI 调查中提供。会话和慢查询可在数据库详情中查看。</app-notice>
-    </div>`;
+    return this._renderQuerySurface(instance);
   }
 
-  private _renderLegacyQuerySurface(instance?: InstanceOption) {
+  private _renderQuerySurface(instance?: InstanceOption) {
     const r = this.activeTab?.result;
     return html`
       <div class="tab-bar">
@@ -1782,9 +1859,17 @@ export class SqlConsolePage extends LitElement {
             const approvalSource = this._formatSourceLabel(tabApproval.sourceInstanceName, tabApproval.sourceDatabase, tabApproval.sourceInstanceId);
             return html`
               <div class="approval-notice">
-                ⚠ 已提交审批 (ID: ${tabApproval.request_id}, 风险: ${tabApproval.risk_level})${approvalSource ? ` · 目标: ${approvalSource}` : ''}
+                ⚠ 已提交高危 SQL 确认/审批 (ID: ${tabApproval.request_id}, 风险: ${tabApproval.risk_level})${approvalSource ? ` · 目标: ${approvalSource}` : ''}
                 ${tabApproval.operationId ? html`<div>Operation: ${tabApproval.operationId}</div>` : nothing}
                 ${tabApproval.ai_recommendation ? ` — AI建议: ${tabApproval.ai_recommendation.recommendation}` : ""}
+                ${this._canApproveSql && tabApproval.request_id ? html`
+                  <div style="margin-top:8px">
+                    <button class="btn btn-sm btn-primary" ?disabled=${this.loading}
+                      @click=${() => void this._confirmAndExecuteApproval(Number(tabApproval.request_id), this.activeTab?.id ?? '', approvalSource)}>
+                      确认并执行一次
+                    </button>
+                  </div>
+                ` : nothing}
               </div>`;
           })()}
           ${(() => {

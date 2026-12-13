@@ -1,3 +1,4 @@
+import { databaseService } from './database-service.js';
 import { managedPostgresEnabled, managedMysql84Enabled, isManagedMysqlEndpoint } from './monitoring/hertzbeat/managed-bindings.js';
 import { instanceRemovalService } from './resources/instance-removal-service.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
@@ -846,11 +847,12 @@ class InstanceDatabaseService {
   private async performConnectionTest(config: DatabaseConnectionTestConfig, instanceId?: number, allowManagedLoopback = false): Promise<{ success: boolean; message: string }> {
     if (this.directConnectionTestsDisabled) return { success: false, message: '连接验证由监控任务执行，请使用监控试采。' };
     assertCreatableDatabaseType(config.db_type);
-    if (config.db_type === 'postgresql' && managedPostgresEnabled()) {
+    const onDemandDirect = databaseService.isOnDemandMode();
+    if (!onDemandDirect && config.db_type === 'postgresql' && managedPostgresEnabled()) {
       return { success: false, message: 'PostgreSQL 请从资源表单试采。' };
     }
 
-    if (config.db_type === 'mysql' && instanceId === undefined && managedMysql84Enabled()) {
+    if (!onDemandDirect && config.db_type === 'mysql' && instanceId === undefined && managedMysql84Enabled()) {
       return { success: false, message: 'MySQL 请从资源表单试采。' };
     }
 
@@ -884,7 +886,7 @@ class InstanceDatabaseService {
       if (instanceId !== undefined) await instanceAccessLifecycle.assertAvailable(instanceId);
       const pinnedHost = target.address;
       if (config.db_type === 'mysql') {
-        if (await isManagedMysqlEndpoint(pinnedHost, config.port)) return { success: false, message: '该实例的试采由监控服务执行。' };
+        if (!onDemandDirect && await isManagedMysqlEndpoint(pinnedHost, config.port)) return { success: false, message: '该实例的试采由监控服务执行。' };
         const pool = guard(mysql.createPool({
           host: pinnedHost,
           port: config.port,

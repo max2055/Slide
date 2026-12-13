@@ -1,6 +1,9 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import { requirePermission } from './auth/require-permission.js';
 import { requireInstanceAccess } from './auth/require-instance-access.js';
+import { databaseService } from './database-service.js';
+import { instanceDatabaseService } from './instance-database-service.js';
+import { classifySql } from './sql-validator.js';
 import { sensitiveOperationRateLimitConfig } from './security/http-security.js';
 
 // Share the production handlers with isolated real-database browser acceptance.
@@ -10,12 +13,30 @@ export async function registerQueryAnalysisRoutes(fastify: FastifyInstance, veri
     return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
   });
 
-  // EXPLAIN 执行计划（JSON 格式）
+  // EXPLAIN 执行计划（JSON 格式 — 按需直连且严格仅允许单条只读 SELECT）
   fastify.get('/api/database/instances/:id/explain', {
     config: { rateLimit: sensitiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('instance:query'), requireInstanceAccess('read-only')],
-  }, async (_request, reply) => {
-    return reply.code(409).send({ error: 'DATABASE_INVESTIGATION_ONLY' });
+  }, async (request, reply) => {
+    try {
+      const { id } = request.params as any;
+      const query = request.query as any;
+      const sql = query.sql;
+      if (!sql) return reply.code(400).send({ error: '缺少参数：sql' });
+      const instance = await instanceDatabaseService.getInstanceById(Number(id));
+      if (!instance) return reply.code(404).send({ error: '实例不存在' });
+      const classification = classifySql(String(sql), instance.db_type);
+      if (classification.commandType !== 'read' || classification.reasonCode !== 'READ_ONLY') {
+        return reply.code(400).send({ error: '只支持单条安全 SELECT', detail: classification.reasonCode });
+      }
+      const plan = await databaseService.getExplainPlanJson(Number(id), String(sql));
+      if (!plan) {
+        return reply.code(404).send({ error: '无法获取执行计划，实例可能未连接' });
+      }
+      return reply.send(plan);
+    } catch (error: any) {
+      return reply.code(500).send({ error: '获取执行计划失败：' + error.message });
+    }
   });
 
 }

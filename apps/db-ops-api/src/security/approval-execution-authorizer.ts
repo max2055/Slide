@@ -1,9 +1,13 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 
+export type SqlAuthorizationSource = 'human_approval' | 'policy_low_risk';
+
 export interface ApprovalExecutionGrant {
   approvalRequestId: number;
   operationId: string;
   reviewerId: number;
+  authorizationSource?: SqlAuthorizationSource;
+  policyVersion?: string | null;
 }
 
 interface ApprovalExecutionRow {

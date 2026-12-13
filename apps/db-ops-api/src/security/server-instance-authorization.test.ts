@@ -37,11 +37,11 @@ describe('server instance authorization coverage', () => {
     }
   });
 
-  it('retires instance reload behind permission and instance-access checks', () => {
+  it('guards on-demand instance reload behind permission and instance-access checks without native collection', () => {
     const [route] = routeBlocks('/api/database/instances/:id/reload');
     expect(route.block).toContain("requirePermission('instance:manage')");
     expect(route.block).toContain("requireInstanceAccess('read-write')");
-    expect(route.block).toContain('DATABASE_INVESTIGATION_ONLY');
+    expect(route.block).toContain('probeInstanceOnDemand');
     expect(route.block).not.toContain('monitorCollector.collectInstanceNow');
   });
 

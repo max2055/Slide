@@ -7,6 +7,7 @@ import type { ActorContext } from './auth/actor-context.js';
 import { collectTopSqlEvidence } from './analysis/topsql-evidence.js';
 import { dispatchOrReuse } from './ai-agent-bridge.js';
 import { databaseService } from './database-service.js';
+import { withOnDemandDatabaseConnection } from './on-demand-db.js';
 import { aiAnalysisDatabaseService } from './ai-analysis-database-service.js';
 import { metricsDatabaseService } from './metrics-database-service.js';
 import type { SlowQueryRecord } from './metrics-database-service.js';
@@ -169,35 +170,37 @@ class TopSQLAnalysisService {
     }
 
     try {
-      const conn = databaseService.getConnection(instanceId);
-      if (!conn || !conn.connected || !conn.pool) {
-        return '数据库实例未连接';
-      }
+      const output = await withOnDemandDatabaseConnection(instanceId, async (conn) => {
+        if (!conn.connected || !conn.pool) {
+          return '数据库实例未连接';
+        }
 
-      const placeholders = tables.map(() => '?').join(', ');
-      const [rows] = await conn.pool.execute(
-        `SELECT TABLE_NAME, TABLE_ROWS, AVG_ROW_LENGTH, DATA_LENGTH, INDEX_LENGTH,
-                DATA_FREE, CREATE_TIME, UPDATE_TIME
-         FROM information_schema.TABLES
-         WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (${placeholders})`,
-        [slowQuery.schema_name, ...tables]
-      ) as any;
+        const placeholders = tables.map(() => '?').join(', ');
+        const [rows] = await conn.pool.execute(
+          `SELECT TABLE_NAME, TABLE_ROWS, AVG_ROW_LENGTH, DATA_LENGTH, INDEX_LENGTH,
+                  DATA_FREE, CREATE_TIME, UPDATE_TIME
+           FROM information_schema.TABLES
+           WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (${placeholders})`,
+          [slowQuery.schema_name, ...tables]
+        ) as any;
 
-      if (!Array.isArray(rows) || rows.length === 0) {
-        return '未找到表统计信息';
-      }
+        if (!Array.isArray(rows) || rows.length === 0) {
+          return '未找到表统计信息';
+        }
 
-      let output = '';
-      for (const row of rows) {
-        output += `\n表: ${row.TABLE_NAME}\n`;
-        output += `  行数: ${row.TABLE_ROWS ?? 'N/A'}\n`;
-        output += `  平均行大小: ${row.AVG_ROW_LENGTH ? row.AVG_ROW_LENGTH + ' bytes' : 'N/A'}\n`;
-        output += `  数据大小: ${row.DATA_LENGTH ? this._formatBytes(row.DATA_LENGTH) : 'N/A'}\n`;
-        output += `  索引大小: ${row.INDEX_LENGTH ? this._formatBytes(row.INDEX_LENGTH) : 'N/A'}\n`;
-        output += `  碎片: ${row.DATA_FREE ? this._formatBytes(row.DATA_FREE) : 'N/A'}\n`;
-      }
+        let text = '';
+        for (const row of rows) {
+          text += `\n表: ${row.TABLE_NAME}\n`;
+          text += `  行数: ${row.TABLE_ROWS ?? 'N/A'}\n`;
+          text += `  平均行大小: ${row.AVG_ROW_LENGTH ? row.AVG_ROW_LENGTH + ' bytes' : 'N/A'}\n`;
+          text += `  数据大小: ${row.DATA_LENGTH ? this._formatBytes(row.DATA_LENGTH) : 'N/A'}\n`;
+          text += `  索引大小: ${row.INDEX_LENGTH ? this._formatBytes(row.INDEX_LENGTH) : 'N/A'}\n`;
+          text += `  碎片: ${row.DATA_FREE ? this._formatBytes(row.DATA_FREE) : 'N/A'}\n`;
+        }
 
-      return output;
+        return text;
+      }, { destroyOnError: true });
+      return output ?? '数据库实例未连接';
     } catch {
       return '表统计信息查询失败';
     }

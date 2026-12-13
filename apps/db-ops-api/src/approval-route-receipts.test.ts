@@ -69,34 +69,25 @@ it.each([
   } finally { await harness.fastify.close(); }
 });
 
-it('returns the per-item batch receipt, rejects retired SQL execution, and never writes a batch with an out-of-scope member', async () => {
+it('returns the per-item batch receipt and never writes a batch with an out-of-scope member', async () => {
   const { fastify, approvalService, access, results } = await setup();
   try {
-    const review = (ids: number[], executeIds?: number[]) => fastify.inject({
+    const review = (ids: number[]) => fastify.inject({
       method: 'POST', url: '/api/approval/batch-review',
-      payload: executeIds === undefined ? { ids, action: 'approve' } : { ids, action: 'approve', execute_ids: executeIds },
+      payload: { ids, action: 'approve', execute_ids: [2] },
     });
-    const retired = await review([2, 3], [2]);
-    expect(retired.statusCode).toBe(409);
-    expect(retired.json()).toEqual({ error: 'DATABASE_INVESTIGATION_ONLY' });
-    const retiredDefault = await review([2]);
-    expect(retiredDefault.statusCode).toBe(409);
-    expect(retiredDefault.json()).toEqual({ error: 'DATABASE_INVESTIGATION_ONLY' });
-    expect(approvalService.batchReview).not.toHaveBeenCalled();
-
-    access.mockClear();
-    const accepted = await review([2, 3, 2], []);
+    const accepted = await review([2, 3, 2]);
     expect(accepted.statusCode).toBe(200);
     expect(accepted.json()).toEqual(results);
     expect(approvalService.batchReview).toHaveBeenCalledExactlyOnceWith({
       items: [
-        { id: 2, action: 'approve', execute_after_approve: false },
+        { id: 2, action: 'approve', execute_after_approve: true },
         { id: 3, action: 'approve', execute_after_approve: false },
       ],
       reviewed_by: 17, notes: '',
     }, expect.any(Function));
     expect(access.mock.calls.map(call => call[2])).toEqual([2, 3]);
-    const denied = await review([2, 4], []);
+    const denied = await review([2, 4]);
     expect(denied.statusCode).toBe(403);
     expect(denied.json()).toEqual({ error: '无权访问该审批请求' });
     expect(approvalService.batchReview).toHaveBeenCalledOnce();

@@ -835,8 +835,48 @@ class SqlExecutor {
       }
     }
 
-    // Approval above returns before any probe. Dameng shares one session, so its
-    // probe, reconnect and the handle used for the statement stay inside the lock.
+    // Approval above returns before any probe. In on-demand mode, acquire a
+    // short-lived connection lease that releases immediately after execution.
+    if (typeof databaseService.withConnection === 'function' && databaseService.isOnDemandMode?.()) {
+      const leased = await databaseService.withConnection(
+        instanceId,
+        () => this.executeSqlOnConnection(instanceId, sql, context, startTime, verifyApproval),
+        { destroyOnError: true },
+      );
+      if (leased === null) {
+        return { success: false, error: '实例未连接或重连失败' };
+      }
+      return leased;
+    }
+    return this.executeSqlOnConnection(instanceId, sql, context, startTime, verifyApproval);
+  }
+
+  private async executeSqlOnConnection(
+    instanceId: number,
+    sql: string,
+    context: {
+      userId?: string; username?: string; ipAddress?: string; database?: string; timeoutMs?: number;
+      requiredDbType?: 'mysql';
+      approvalGrant?: ApprovalExecutionGrant;
+    } | undefined,
+    startTime: number,
+    verifyApproval: () => Promise<boolean>,
+  ): Promise<{
+    success: boolean;
+    columns?: string[];
+    rows?: any[];
+    rowCount?: number;
+    truncated?: boolean;
+    duration_ms?: number;
+    error?: string;
+    executionState?: 'succeeded' | 'unknown' | 'not_started' | 'rolled_back' | 'not_executed';
+    operationId?: string;
+    retryable?: boolean;
+    auditStatus?: 'failed';
+    auditError?: 'AUDIT_LOG_FAILED';
+  }> {
+    // Dameng shares one session, so its probe, reconnect and the handle used
+    // for the statement stay inside the lock.
     const preview = databaseService.getConnection(instanceId);
     const damengOwned = preview?.db_type === 'dameng' && Boolean(preview.dmConnection);
     if (!damengOwned) {

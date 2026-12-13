@@ -57,12 +57,22 @@ export class SqlExecutionIntentStore {
           !await authorizeApprovedSqlExecution({ execute: (sql, values) => connection.execute(sql, values as (string | number | null)[]) }, grant, command)) {
         throw new Error('SQL_INTENT_APPROVAL_INVALID');
       }
-      await connection.execute(
-        `INSERT INTO sql_execution_intents
-         (operation_id, approval_request_id, instance_id, target_database, sql_text, reviewer_id, actor_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [grant.operationId, grant.approvalRequestId, command.instanceId, command.database || null,
-          command.sql, grant.reviewerId, command.userId || String(grant.reviewerId)]);
+      if (grant.authorizationSource === 'policy_low_risk' || grant.policyVersion) {
+        await connection.execute(
+          `INSERT INTO sql_execution_intents
+           (operation_id, approval_request_id, instance_id, target_database, sql_text, reviewer_id, actor_id, authorization_source, policy_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [grant.operationId, grant.approvalRequestId, command.instanceId, command.database || null,
+            command.sql, grant.reviewerId, command.userId || String(grant.reviewerId),
+            grant.authorizationSource ?? 'human_approval', grant.policyVersion ?? null]);
+      } else {
+        await connection.execute(
+          `INSERT INTO sql_execution_intents
+           (operation_id, approval_request_id, instance_id, target_database, sql_text, reviewer_id, actor_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [grant.operationId, grant.approvalRequestId, command.instanceId, command.database || null,
+            command.sql, grant.reviewerId, command.userId || String(grant.reviewerId)]);
+      }
       // A lost commit acknowledgement also prevents target dispatch. Recovery inspects the row.
       await connection.commit();
     } catch (error: any) {

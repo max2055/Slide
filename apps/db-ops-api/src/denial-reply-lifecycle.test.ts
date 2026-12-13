@@ -544,15 +544,15 @@ const connectionTestBody = {
 };
 
 it.each([
-  { scenario: 'missing authorization', status: 401, authorization: null, expected: { error: '未提供认证令牌' } },
-  { scenario: 'view-only user', status: 403, permissions: ['instance:view'], expected: { error: '权限不足' } },
-  { scenario: 'authorized user receives DATABASE_INVESTIGATION_ONLY', status: 409, expected: { error: 'DATABASE_INVESTIGATION_ONLY' } },
+  { scenario: 'missing authorization', status: 401, authorization: null, expected: { error: '未提供认证令牌' }, calls: 0 },
+  { scenario: 'view-only user', status: 403, permissions: ['instance:view'], expected: { error: '权限不足' }, calls: 0 },
+  { scenario: 'authorized user executes on-demand test-connection', status: 200, expected: { success: true, message: '连接成功' }, calls: 1 },
 ])('returns one JSON response for database connection testing: $scenario ($status)', async ({
-  status, expected, authorization = 'Bearer fixture', permissions = ['instance:manage'],
+  status, expected, authorization = 'Bearer fixture', permissions = ['instance:manage'], calls,
 }) => {
   const { fastify, send } = await setup();
   const authenticateAccessToken = vi.fn(async () => ({ ...actor, permissions }));
-  const connection = vi.spyOn(instanceDatabaseService, 'testConnection');
+  const connection = vi.spyOn(instanceDatabaseService, 'testConnection').mockResolvedValue({ success: true, message: '连接成功' });
   await withBoundedHttp(fastify, async signal => {
     registerInline({
       fastify, verifyToken: createVerifyToken('test-secret', { authenticateAccessToken }),
@@ -568,18 +568,16 @@ it.each([
     expect(response.headers.get('content-type')).toMatch(/^application\/json/);
     expect(await response.json()).toEqual(expected);
     expect(send).toHaveBeenCalledTimes(1);
-    expect(connection).not.toHaveBeenCalled();
+    expect(connection).toHaveBeenCalledTimes(calls);
   });
 });
 
 it.each([
-  { scenario: 'registered probe returns DATABASE_INVESTIGATION_ONLY', status: 409, error: 'DATABASE_INVESTIGATION_ONLY' },
-  { scenario: 'unregistered probe returns DATABASE_INVESTIGATION_ONLY', status: 409, direct: true, error: 'DATABASE_INVESTIGATION_ONLY' },
   { scenario: 'missing authorization on registered route', status: 401, unauthenticated: true, error: '未提供认证令牌' },
   { scenario: 'missing manage permission on registered route', status: 403, viewOnly: true, error: '权限不足' },
   { scenario: 'out-of-scope instance', status: 403, outsideScope: true, error: '无权访问该实例' },
 ])('enforces the registered connection test boundary: $scenario', async ({
-  status, direct, outsideScope, error, unauthenticated, viewOnly,
+  status, outsideScope, error, unauthenticated, viewOnly,
 }) => {
   const { fastify, send } = await setup();
   const password = randomUUID();
@@ -597,11 +595,10 @@ it.each([
       strictBody, assertCreatableDatabaseType, instanceDatabaseService,
     }, "  fastify.post('/api/database/instances/:id/test-connection'", "  fastify.post('/api/database/instances/test-connection'");
     await fastify.listen({ host: '127.0.0.1', port: 0 });
-    const prefix = direct ? '' : '/25';
-    const response = await fetch(`${fastify.listeningOrigin}/api/database/instances${prefix}/test-connection`, {
+    const response = await fetch(`${fastify.listeningOrigin}/api/database/instances/25/test-connection`, {
       method: 'POST', signal, headers: { 'content-type': 'application/json',
         ...(unauthenticated ? {} : { authorization: 'Bearer fixture' }) },
-      body: JSON.stringify(direct ? { ...connectionTestBody, host: 'localhost' } : { password }),
+      body: JSON.stringify({ password }),
     });
     expect(response.status).toBe(status);
     expect(response.headers.get('content-type')).toMatch(/^application\/json/);
