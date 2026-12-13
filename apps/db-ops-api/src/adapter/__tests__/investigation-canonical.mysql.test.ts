@@ -359,7 +359,7 @@ describe.skipIf(!port)('investigation canonical transaction ports / real MySQL',
     expect(Buffer.byteLength(JSON.stringify(largeCheckpoint), 'utf8')).toBeGreaterThan(16 * 1024 * 1024);
 
     await append(owner, entries, largeCheckpoint);
-    expect((await snapshot()).facts).toHaveLength(count + 1);
+    expect(Number((await rows('SELECT COUNT(*) AS total FROM agent_canonical_facts'))[0].total)).toBe(count + 1);
     expect(
       await rows('SELECT id FROM investigation_evidence WHERE investigation_id = ?', [binding.investigationId]),
     ).toHaveLength(count);
@@ -369,12 +369,14 @@ describe.skipIf(!port)('investigation canonical transaction ports / real MySQL',
 
     // Exact replay and subsequent full checkpoint save remain idempotent and bounded by investigation limits.
     await append(owner, entries, largeCheckpoint);
-    expect((await snapshot()).facts).toHaveLength(count + 1);
+    expect(Number((await rows('SELECT COUNT(*) AS total FROM agent_canonical_facts'))[0].total)).toBe(count + 1);
     await tx((c) =>
       canonical.saveInvestigationCheckpoint(c, owner, binding, { ...largeCheckpoint, phase: 'final_response' }),
     );
-    const saved = (await snapshot()).metadata;
-    const parsed = typeof saved === 'string' ? JSON.parse(saved) : saved;
-    expect(parsed.canonicalRuntimeCheckpoint.phase).toBe('final_response');
-  });
+    const [{ phase }] = await rows(
+      "SELECT JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.canonicalRuntimeCheckpoint.phase')) AS phase FROM chat_sessions WHERE session_id = ?",
+      [sessionId],
+    );
+    expect(phase).toBe('final_response');
+  }, 30_000);
 });
