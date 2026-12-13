@@ -15,6 +15,7 @@ import { redactSensitiveText } from '../security/log-redaction.js';
 import { BoundedSocketWriter } from './bounded-socket-writer.js';
 import { orderedChatConsumer } from './chat-event-consumer.js';
 import { BusinessMemoryService } from './memory-service.js';
+import { inspectLegacyPendingCheckpoint } from './legacy-state-migration.js';
 import { resolveRuntimePolicy, runtimeSpec } from './runtime-policy.js';
 import { PlatformUnavailableError } from '../lifecycle/platform-unavailable.js';
 import jwt from 'jsonwebtoken';
@@ -249,6 +250,7 @@ export interface DirectAdapterOptions {
 // ── DirectAdapter ──
 
 export class DirectAdapter implements IAgentEngine {
+  private readonly workspace: string;
   private readonly concurrentTools: boolean;
   private investigationExecutor?: import('../investigations/executor.js').InvestigationExecutor;
 
@@ -343,6 +345,7 @@ export class DirectAdapter implements IAgentEngine {
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs || 30_000;
 
     const workspace = opts.workspace || process.cwd();
+    this.workspace = workspace;
     this.businessMemory = new BusinessMemoryService(workspace, opts.memoryWorkspaceId ?? process.env.SLIDE_MEMORY_WORKSPACE_ID,
       async () => guardedChatProvider(this.providerForPurpose ? await this.providerForPurpose('memory') : this.provider), opts.memoryPipeline, opts.memoryRetrievalLimits);
     this.skillsLoader = opts.skillsLoader || new SkillsLoader(workspace);
@@ -1442,6 +1445,21 @@ export class DirectAdapter implements IAgentEngine {
       session.appendFacts(page.messages);
       session.last_consolidated = 0;
       session.metadata.runtime_checkpoint = sessMeta?.canonicalRuntimeCheckpoint as Record<string, unknown> | undefined;
+      if (sessMeta?.canonicalRuntimeCheckpoint === undefined) {
+        // Never promote legacy file history into actor-owned MySQL authority,
+        // but detect any unmigrated pre-upgrade pending tool checkpoint so an
+        // in-flight legacy tool call is never silently treated as a fresh task.
+        const memoryLegacy = (this.sessionManager as { _load?: (k: string) => Session | null })._load?.(sessionKey)?.metadata?.runtime_checkpoint as Record<string, unknown> | undefined;
+        const diskLegacy = !memoryLegacy ? inspectLegacyPendingCheckpoint(this.workspace, sessionKey)?.runtimeCheckpoint : undefined;
+        const legacy = memoryLegacy ?? diskLegacy;
+        const pendingLegacy = legacy?.pendingToolCalls ?? legacy?.pending_tool_calls;
+        if (legacy?.runtime_request_key === requestKey) {
+          session.metadata.runtime_checkpoint = legacy;
+          await canonicalStore.saveCheckpoint(_actor, sessionKey, legacy);
+        } else if (Array.isArray(pendingLegacy) && pendingLegacy.length) {
+          throw new Error('LEGACY_CHECKPOINT_RECONCILIATION_REQUIRED');
+        }
+      }
     }
     let resumeCheckpoint = session.metadata?.runtime_checkpoint as Record<string, unknown> | undefined;
     let pending = resumeCheckpoint?.pendingToolCalls ?? resumeCheckpoint?.pending_tool_calls;

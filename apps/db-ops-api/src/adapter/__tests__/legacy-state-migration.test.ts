@@ -1,0 +1,209 @@
+import * as fsp from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { MemoryState } from '@slide/agent-core';
+import {
+  inspectLegacyPendingCheckpoint,
+  legacySessionJsonlPath,
+  legacyStructuredMemoryPath,
+  migrateLegacySessionJsonl,
+  migrateLegacyStructuredMemoryToMySql,
+} from '../legacy-state-migration.js';
+
+describe('legacy file-to-MySQL migration & checkpoint reconciliation guard (P1 #12)', () => {
+  const dirs: string[] = [];
+
+  afterEach(async () => {
+    for (const dir of dirs.splice(0)) {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  async function makeWorkspace(): Promise<string> {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'slide-legacy-mig-'));
+    dirs.push(dir);
+    return dir;
+  }
+
+  it('migrates records, jobs, tombstones, and budgets idempotently and verifies after removing legacy files', async () => {
+    const workspace = await makeWorkspace();
+    const memoryPath = legacyStructuredMemoryPath(workspace);
+    await fsp.mkdir(path.dirname(memoryPath), { recursive: true });
+
+    const legacyState: MemoryState = {
+      schemaVersion: 1,
+      records: [{
+        schemaVersion: 1,
+        id: 'mem-1',
+        scope: { workspaceId: 'ws-1', actorId: '7', sessionId: 'sess-1' },
+        kind: 'fact',
+        subject: 'prod-mysql-port',
+        content: 'MySQL listens on 3306',
+        sources: [{ id: 'msg-1', hash: 'h'.repeat(64), quote: 'MySQL listens on 3306' }],
+        confidence: 0.95,
+        operation: 'new',
+        evidence: 'user_statement',
+        status: 'active',
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        jobIds: ['job-1'],
+        supersedes: [],
+        sharedWith: [],
+        invalidSourceIds: [],
+      }],
+      jobs: [{
+        schemaVersion: 1,
+        id: 'job-1',
+        scope: { workspaceId: 'ws-1', actorId: '7', sessionId: 'sess-1' },
+        boundary: 'run-1',
+        state: 'succeeded',
+        inputs: [{ id: 'msg-1', hash: 'h'.repeat(64), content: 'MySQL listens on 3306' }],
+        limits: { maxMessages: 20, maxCandidates: 10, maxInputBytes: 16384, maxOutputTokens: 512, maxTotalTokens: 4096, maxProviderAttempts: 2, deadlineMs: 30000 },
+        createdAt: 1764547200000,
+        deadlineAt: 1764547230000,
+        attempts: 1,
+        usage: { input: 100, output: 50 },
+        reservedTokens: 0,
+        requests: [],
+      }],
+      tombstones: ['ws-1:7:sess-1:fact:old-deleted'],
+      budgets: { 'ws-1:7:2026-12-01': { attempts: 2, tokens: 1200 } },
+    };
+    await fsp.writeFile(memoryPath, JSON.stringify(legacyState, null, 2), 'utf8');
+
+    const dbState: MemoryState = { schemaVersion: 1, records: [], jobs: [], tombstones: [], budgets: {} };
+    const store = {
+      async transaction<T>(fn: (s: MemoryState) => T | Promise<T>): Promise<T> {
+        const draft = structuredClone(dbState);
+        const result = await fn(draft);
+        Object.assign(dbState, draft);
+        return result;
+      },
+    };
+
+    const first = await migrateLegacyStructuredMemoryToMySql(workspace, store, { markMigrated: true });
+    expect(first).toMatchObject({
+      found: true,
+      importedRecords: 1,
+      importedJobs: 1,
+      importedTombstones: 1,
+      importedBudgets: 1,
+      totalRecords: 1,
+      totalJobs: 1,
+      totalTombstones: 1,
+      totalBudgets: 1,
+      verified: true,
+    });
+
+    // Idempotent second run produces zero duplicate writes
+    const second = await migrateLegacyStructuredMemoryToMySql(workspace, store);
+    expect(second).toMatchObject({
+      found: true,
+      importedRecords: 0,
+      importedJobs: 0,
+      importedTombstones: 0,
+      importedBudgets: 0,
+      totalRecords: 1,
+      totalJobs: 1,
+      totalTombstones: 1,
+      totalBudgets: 1,
+      verified: true,
+    });
+
+    // Removing the legacy directory leaves MySQL state completely intact
+    await fsp.rm(path.join(workspace, '.slide'), { recursive: true, force: true });
+    expect(dbState.records).toHaveLength(1);
+    expect(dbState.jobs).toHaveLength(1);
+    expect(dbState.tombstones).toEqual(['ws-1:7:sess-1:fact:old-deleted']);
+    expect(dbState.budgets).toEqual({ 'ws-1:7:2026-12-01': { attempts: 2, tokens: 1200 } });
+  });
+
+  it('aborts atomically on conflicting record content with the same ID', async () => {
+    const workspace = await makeWorkspace();
+    const memoryPath = legacyStructuredMemoryPath(workspace);
+    await fsp.mkdir(path.dirname(memoryPath), { recursive: true });
+
+    const baseRecord = {
+      schemaVersion: 1 as const,
+      id: 'mem-conflict',
+      scope: { workspaceId: 'ws-1', actorId: '7', sessionId: 'sess-1' },
+      kind: 'fact' as const,
+      subject: 'host',
+      content: 'legacy-value',
+      sources: [],
+      confidence: 0.9,
+      operation: 'new' as const,
+      evidence: 'user_statement' as const,
+      status: 'active' as const,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      jobIds: [],
+      supersedes: [],
+      sharedWith: [],
+      invalidSourceIds: [],
+    };
+    await fsp.writeFile(memoryPath, JSON.stringify({ schemaVersion: 1, records: [baseRecord], jobs: [], tombstones: ['t1'], budgets: {} }), 'utf8');
+
+    const dbState: MemoryState = {
+      schemaVersion: 1,
+      records: [{ ...baseRecord, content: 'mysql-value' }],
+      jobs: [],
+      tombstones: [],
+      budgets: {},
+    };
+    const store = {
+      async transaction<T>(fn: (s: MemoryState) => T | Promise<T>): Promise<T> {
+        const draft = structuredClone(dbState);
+        const result = await fn(draft);
+        Object.assign(dbState, draft);
+        return result;
+      },
+    };
+
+    await expect(migrateLegacyStructuredMemoryToMySql(workspace, store)).rejects.toThrow('LEGACY_MEMORY_CONFLICT:mem-conflict');
+    expect(dbState.tombstones).toEqual([]);
+  });
+
+  it('detects unmigrated legacy JSONL pending tool checkpoints and refuses silent fresh execution', async () => {
+    const workspace = await makeWorkspace();
+    const sessionKey = 'sess-pending-42';
+    const filePath = legacySessionJsonlPath(workspace, sessionKey);
+    await fsp.mkdir(path.dirname(filePath), { recursive: true });
+
+    const lines = [
+      JSON.stringify({ id: 'm1', role: 'user', content: 'diagnose mysql' }),
+      JSON.stringify({
+        _type: 'session',
+        __meta__: true,
+        sessionKey,
+        metadata: {
+          runtime_checkpoint: {
+            phase: 'awaiting_tools',
+            runtime_request_key: 'old-req-key',
+            pendingToolCalls: [{ id: 'tc-1', type: 'function', function: { name: 'query_metrics', arguments: '{}' } }],
+          },
+        },
+      }),
+    ];
+    await fsp.writeFile(filePath, lines.join('\n') + '\n', 'utf8');
+
+    const detected = inspectLegacyPendingCheckpoint(workspace, sessionKey);
+    expect(detected?.pendingToolCalls).toHaveLength(1);
+
+    await expect(migrateLegacySessionJsonl(workspace, sessionKey, {
+      importMessages: async (msgs) => ({ verifiedCount: msgs.length }),
+    })).rejects.toThrow('LEGACY_CHECKPOINT_RECONCILIATION_REQUIRED');
+
+    // Explicit reconciliation during maintenance window migrates & writes marker
+    let savedCp: Record<string, unknown> | null = null;
+    const migrated = await migrateLegacySessionJsonl(workspace, sessionKey, {
+      importMessages: async (msgs) => ({ verifiedCount: msgs.length }),
+      saveCheckpoint: async (cp) => { savedCp = cp; },
+    }, { allowPendingToolMigration: true, markMigrated: true });
+    expect(migrated).toMatchObject({ found: true, messageCount: 1, checkpointMigrated: true, verified: true });
+    expect(savedCp).toMatchObject({ phase: 'awaiting_tools' });
+    // After marker is written, live guard no longer treats it as unmigrated
+    expect(inspectLegacyPendingCheckpoint(workspace, sessionKey)).toBeNull();
+  });
+});

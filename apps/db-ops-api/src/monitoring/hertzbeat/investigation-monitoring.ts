@@ -23,6 +23,7 @@ type Selection = {
   limit?: number;
   focus?: ProjectionFocus;
   threshold?: number;
+  preserveRaw?: boolean;
   signal?: AbortSignal;
 };
 
@@ -40,7 +41,8 @@ export async function readInvestigationMetrics(actor: ActorContext, resource: Re
   const definitions = describeHertzBeatMetrics(binding.app, binding.historyFromMs !== undefined);
   const requested = selection.ids ? [...new Set(selection.ids)] : definitions.map(definition => definition.id);
   const selected = requested.slice(0, 8);
-  const rowLimit = Math.min(100, Math.max(1, selection.limit ?? (selection.window || selection.range ? 60 : 20)));
+  const maxAllowedLimit = selection.preserveRaw ? 1440 : 100;
+  const rowLimit = Math.min(maxAllowedLimit, Math.max(1, selection.limit ?? (selection.window || selection.range ? 60 : 20)));
   let rowsLeft = rowLimit;
   let truncated = selected.length < requested.length;
   const metrics = [];

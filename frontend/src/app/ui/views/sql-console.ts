@@ -273,15 +273,26 @@ interface PlanNode {
   details: Record<string, any>;
 }
 
+interface UnknownExecutionReceipt {
+  operationId: string;
+  approvalRequestId?: number;
+  sourceLabel: string;
+  sqlText: string;
+  message: string;
+}
+
 interface Tab {
   id: string;
   name: string;
   sql: string;
+  sqlVersion?: number;
+  idempotencyBinding?: { key: string; fingerprint: string };
   editorView: EditorView | null;
   editorMountFailed?: boolean;
   result: ExecuteResult | null;
   error?: string | null;
   approvalResult?: any | null;
+  unknownReceipt?: UnknownExecutionReceipt | null;
 }
 
 @customElement("sql-console-page")
@@ -346,6 +357,9 @@ export class SqlConsolePage extends LitElement {
     .page-num { font-size: var(--text-sm); color: var(--muted); min-width: 40px; text-align: center; }
     .error-box { padding: var(--space-md) var(--space-lg); background: var(--danger-subtle); border: 1px solid var(--danger); border-radius: var(--radius-md); color: var(--danger); font-size: var(--text-base); font-family: monospace; white-space: pre-wrap; }
     .approval-notice { padding: var(--space-md); background: var(--warn-subtle); border: 1px solid var(--warn); border-radius: var(--radius-md); font-size: var(--text-base); }
+    .approval-sql { margin: var(--space-sm) 0 0; padding: var(--space-sm) var(--space-md); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-sm); font-family: var(--mono, monospace); font-size: var(--text-xs); white-space: pre-wrap; word-break: break-all; max-height: 160px; overflow: auto; }
+    .unknown-receipt-box { padding: var(--space-md) var(--space-lg); background: var(--warn-subtle); border: 1px solid var(--warn); border-radius: var(--radius-md); color: var(--text-strong); font-size: var(--text-sm); display: flex; flex-direction: column; gap: var(--space-xs); }
+    .unknown-receipt-meta { font-family: var(--mono, monospace); font-size: var(--text-xs); color: var(--muted); }
     .empty-state { padding: var(--space-xl); text-align: center; color: var(--muted); }
     .loading { padding: var(--space-lg); text-align: center; color: var(--muted); }
 
@@ -455,6 +469,9 @@ export class SqlConsolePage extends LitElement {
   @state() private explainLoading = false;
   @state() private explainError: string | null = null;
   private _explainRead?: AbortController;
+  private _executeRead?: AbortController;
+  private _targetEpoch = 0;
+  private _execSeq = 0;
   private _expandedNodes: Set<PlanNode> = new Set();
 
   private readonly _dialect = new Compartment();
@@ -571,6 +588,8 @@ export class SqlConsolePage extends LitElement {
     this._instanceListRead?.abort();
     this._instanceListRead = undefined;
     this._instanceDetailRead?.abort();
+    this._executeRead?.abort();
+    this._executeRead = undefined;
     this._historyRequestId++;
     this.historyLoading = false;
     this._clearExplain();
@@ -622,6 +641,13 @@ export class SqlConsolePage extends LitElement {
               autocompletion({ override: [this._sqlCompletions.bind(this)] }),
               EditorView.updateListener.of(update => {
                 if (update.docChanged) {
+                  tab.sqlVersion = (tab.sqlVersion ?? 0) + 1;
+                  tab.idempotencyBinding = undefined;
+                  if (tab.approvalResult) {
+                    tab.approvalResult = null;
+                    this.tabs = [...this.tabs];
+                  }
+                  if (this.approvalResult) this.approvalResult = null;
                   if (this.activeTab === tab) this._clearExplain();
                   this._saveTabs();
                   this.requestUpdate();
@@ -974,11 +1000,54 @@ export class SqlConsolePage extends LitElement {
     }
   }
 
+  private _invalidateMismatchedTargetState() {
+    this._targetEpoch += 1;
+    this._executeRead?.abort();
+    this._executeRead = undefined;
+    this.loading = false;
+    this._clearExplain();
+    let dirty = false;
+    for (const tab of this.tabs) {
+      if (tab.approvalResult) {
+        tab.approvalResult = null;
+        dirty = true;
+      }
+      if (tab.idempotencyBinding) {
+        tab.idempotencyBinding = undefined;
+      }
+      if (tab.result && (tab.result.sourceInstanceId !== this.selectedId || (tab.result.sourceDatabase ?? '') !== this.selectedDatabase)) {
+        tab.result = null;
+        dirty = true;
+      }
+    }
+    if (this.approvalResult) this.approvalResult = null;
+    if (dirty) this.tabs = [...this.tabs];
+  }
+
+  private _selectDatabase(database: string) {
+    if (database === this.selectedDatabase) return;
+    this.selectedDatabase = database;
+    this._invalidateMismatchedTargetState();
+  }
+
+  private _idempotencyKeyFor(tab: Tab | undefined, instanceId: number, database: string, sql: string): string {
+    const fingerprint = JSON.stringify([tab?.id ?? 'default', instanceId, database, tab?.sqlVersion ?? 0, sql]);
+    if (tab?.idempotencyBinding?.fingerprint === fingerprint) {
+      return tab.idempotencyBinding.key;
+    }
+    const key = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `sql-${crypto.randomUUID()}`
+      : `sql-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+    if (tab) {
+      tab.idempotencyBinding = { key, fingerprint };
+    }
+    return key;
+  }
+
   private async _selectInstance(id: number) {
     if (id && !this.instances.some(instance => instance.id === id)) return;
     const changed = id !== this.selectedId;
     if (changed) {
-      this._clearExplain();
       this.expandedTables = new Set();
     }
     this._instanceDetailRead?.abort();
@@ -987,6 +1056,9 @@ export class SqlConsolePage extends LitElement {
     this.selectedId = id;
     this._refreshDialect();
     this.selectedDatabase = '';
+    if (changed) {
+      this._invalidateMismatchedTargetState();
+    }
     this.schemas = [];
     this.objectsError = '';
     this.databases = [];
@@ -1094,22 +1166,30 @@ export class SqlConsolePage extends LitElement {
     if (!this._canQuery || this.loading) return;
     const sql = this.getSQL().trim();
     if (!sql) return;
-    // Pin execution target (tab, instance, database) at initiation so tab or
-    // instance switches during in-flight execution/approval never misroute results.
-    const targetTabId = this.activeTab?.id ?? '';
+    // Pin execution target (tab, instance, database, SQL version, target epoch) at
+    // initiation so edits or instance/database switches never misroute results or approvals.
+    const activeTab = this.activeTab;
+    const targetTabId = activeTab?.id ?? '';
     const targetInstanceId = this.selectedId;
     const targetInstanceName = this.instances.find(i => i.id === targetInstanceId)?.name || (targetInstanceId ? `实例 #${targetInstanceId}` : '');
     const targetDatabase = this.selectedDatabase;
+    const pinnedEpoch = this._targetEpoch;
+    const pinnedSqlVersion = activeTab?.sqlVersion ?? 0;
+    const execSeq = ++this._execSeq;
+    const idempotencyKey = this._idempotencyKeyFor(activeTab, targetInstanceId, targetDatabase, sql);
+    this._executeRead?.abort();
+    const controller = new AbortController();
+    this._executeRead = controller;
     this.loading = true;
     this.sortColumn = null;
     this.sortDirection = null;
     this.currentPage = 1;
     this.error = null;
     this.approvalResult = null;
-    if (this.activeTab) {
-      this.activeTab.result = null;
-      this.activeTab.error = null;
-      this.activeTab.approvalResult = null;
+    if (activeTab) {
+      activeTab.result = null;
+      activeTab.error = null;
+      activeTab.approvalResult = null;
       this.tabs = [...this.tabs];
     }
 
@@ -1117,8 +1197,47 @@ export class SqlConsolePage extends LitElement {
     // Safe reads execute directly; eligible low-risk writes execute under
     // policy_low_risk when authorized; high-risk/DDL statements return 409
     // NEEDS_APPROVAL with 0 executions and transition cleanly to approval/confirmation.
-    await this._directExecute(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName);
-    this.loading = false;
+    try {
+      await this._directExecute(
+        sql,
+        targetTabId,
+        targetInstanceId,
+        targetDatabase,
+        targetInstanceName,
+        { pinnedEpoch, pinnedSqlVersion, execSeq, idempotencyKey, signal: controller.signal },
+      );
+    } finally {
+      if (this._executeRead === controller) {
+        this._executeRead = undefined;
+      }
+      if (this._execSeq === execSeq) {
+        this.loading = false;
+      }
+    }
+  }
+
+  private _isExecutionCurrent(targetTabId: string, pinnedEpoch?: number, pinnedSqlVersion?: number): boolean {
+    if (pinnedEpoch !== undefined && this._targetEpoch !== pinnedEpoch) return false;
+    if (pinnedSqlVersion !== undefined) {
+      const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+      if (!targetTab || (targetTab.sqlVersion ?? 0) !== pinnedSqlVersion) return false;
+    }
+    return true;
+  }
+
+  private _recordUnknownReceipt(
+    targetTabId: string,
+    receipt: UnknownExecutionReceipt,
+  ) {
+    const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+    if (targetTab) {
+      targetTab.unknownReceipt = receipt;
+      targetTab.approvalResult = null;
+      targetTab.error = null;
+      this.tabs = [...this.tabs];
+    } else {
+      this.error = `${receipt.message}（操作号：${receipt.operationId}）`;
+    }
   }
 
   private async _directExecute(
@@ -1127,18 +1246,37 @@ export class SqlConsolePage extends LitElement {
     targetInstanceId = this.selectedId,
     targetDatabase = this.selectedDatabase,
     targetInstanceName = this.instances.find(i => i.id === targetInstanceId)?.name || '',
+    binding?: { pinnedEpoch?: number; pinnedSqlVersion?: number; execSeq?: number; idempotencyKey?: string; signal?: AbortSignal },
   ) {
     const sourceLabel = this._formatSourceLabel(targetInstanceName, targetDatabase, targetInstanceId);
+    const headers: Record<string, string> = { ...this._headers() };
+    if (binding?.idempotencyKey) headers['Idempotency-Key'] = binding.idempotencyKey;
     try {
       const res = await authFetch(`/api/database/instances/${targetInstanceId}/execute`, {
         method: "POST",
-        headers: this._headers(),
-        body: JSON.stringify({ sql, database: targetDatabase || undefined, policy_write: true }),
+        headers,
+        signal: binding?.signal,
+        body: JSON.stringify({ sql, database: targetDatabase || undefined }),
       });
       const data = await res.json().catch(() => null);
+      if (res.status === 409 && (data?.executionState === 'unknown' || data?.reasonCode === 'OPERATION_ALREADY_EXISTS') && data?.operationId) {
+        this._recordUnknownReceipt(targetTabId, {
+          operationId: String(data.operationId),
+          approvalRequestId: typeof data.approvalRequestId === 'number' ? data.approvalRequestId : undefined,
+          sourceLabel,
+          sqlText: sql,
+          message: data?.reasonCode === 'OPERATION_ALREADY_EXISTS'
+            ? `相同操作已登记（当前状态：${data.state ?? 'unknown'}），请按操作号核对结果，勿重复提交。`
+            : (data?.error || '执行回执未知，请根据操作号核对目标库与审计记录，切勿盲目重复执行。'),
+        });
+        return;
+      }
+      if (!this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion)) {
+        return;
+      }
       const targetTab = this.tabs.find(tab => tab.id === targetTabId);
       if (res.status === 409 && data?.reasonCode === 'NEEDS_APPROVAL') {
-        await this._submitApproval(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName);
+        await this._submitApproval(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName, binding);
         return;
       }
       if (res.ok && data?.success) {
@@ -1150,6 +1288,8 @@ export class SqlConsolePage extends LitElement {
             sourceDatabase: targetDatabase || undefined,
           };
           targetTab.error = null;
+          targetTab.unknownReceipt = null;
+          targetTab.idempotencyBinding = undefined;
           this.tabs = [...this.tabs];
         }
         this._loadHistory(true);
@@ -1157,12 +1297,38 @@ export class SqlConsolePage extends LitElement {
         this._setTabError(targetTabId, data?.error || (res.ok ? "执行失败" : `执行失败（HTTP ${res.status}）`), sourceLabel);
       }
     } catch (e: any) {
+      if (binding?.signal?.aborted || e?.name === 'AbortError') return;
+      if (!this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion)) return;
       this._setTabError(targetTabId, e?.message || "执行请求异常", sourceLabel);
     }
   }
 
   private async _confirmAndExecuteApproval(requestId: number, targetTabId: string, sourceLabel: string) {
     if (!requestId || this.loading) return;
+    const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+    const approval = targetTab?.approvalResult ?? this.approvalResult;
+    // Refuse to confirm if the editor SQL, selected instance, or selected database
+    // no longer matches the immutable snapshot bound when the approval was submitted.
+    if (approval) {
+      const currentSql = this.getSQL().trim();
+      const targetDrifted = approval.sourceInstanceId !== this.selectedId
+        || (approval.sourceDatabase ?? '') !== this.selectedDatabase
+        || (typeof approval.sqlText === 'string' && approval.sqlText !== currentSql)
+        || (approval.targetEpoch !== undefined && approval.targetEpoch !== this._targetEpoch);
+      if (targetDrifted) {
+        if (targetTab) {
+          targetTab.approvalResult = null;
+          targetTab.error = '当前 SQL 或目标实例/数据库已变化，旧确认单已自动作废，请重新执行以生成新的确认单。';
+          this.tabs = [...this.tabs];
+        } else {
+          this.approvalResult = null;
+          this.error = '当前 SQL 或目标实例/数据库已变化，旧确认单已自动作废，请重新执行以生成新的确认单。';
+        }
+        return;
+      }
+    }
+    const pinnedEpoch = this._targetEpoch;
+    const pinnedSqlVersion = targetTab?.sqlVersion ?? 0;
     this.loading = true;
     try {
       const res = await authFetch(`/api/approval/${requestId}/review`, {
@@ -1171,12 +1337,36 @@ export class SqlConsolePage extends LitElement {
         body: JSON.stringify({ action: 'approve', notes: 'SQL 工作台单人高危确认执行', execute_after_approve: true }),
       });
       const data = await res.json().catch(() => null);
-      const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+      const liveTab = this.tabs.find(tab => tab.id === targetTabId);
+      if (data?.execution_result?.executionState === 'unknown') {
+        this._recordUnknownReceipt(targetTabId, {
+          operationId: String(data?.operationId ?? approval?.operationId ?? `approval-${requestId}`),
+          approvalRequestId: requestId,
+          sourceLabel,
+          sqlText: String(approval?.sqlText ?? ''),
+          message: data?.error || data?.execution_result?.error || '确认执行回执未知，请根据审批号与操作号核对目标库及审计记录，切勿重复提交。',
+        });
+        return;
+      }
+      if (!this._isExecutionCurrent(targetTabId, pinnedEpoch, pinnedSqlVersion)) {
+        if (liveTab && liveTab.approvalResult?.request_id === requestId) {
+          liveTab.approvalResult = null;
+          this.tabs = [...this.tabs];
+        }
+        return;
+      }
       if (res.ok && data?.success) {
-        if (targetTab) {
-          targetTab.approvalResult = null;
-          targetTab.result = data.execution_result ?? { success: true, rowCount: 0, columns: [], rows: [] };
-          targetTab.error = null;
+        if (liveTab) {
+          liveTab.approvalResult = null;
+          liveTab.unknownReceipt = null;
+          liveTab.idempotencyBinding = undefined;
+          liveTab.result = {
+            ...(data.execution_result ?? { success: true, rowCount: 0, columns: [], rows: [] }),
+            sourceInstanceId: approval?.sourceInstanceId ?? this.selectedId,
+            sourceInstanceName: approval?.sourceInstanceName,
+            sourceDatabase: approval?.sourceDatabase,
+          };
+          liveTab.error = null;
           this.tabs = [...this.tabs];
         }
         this._loadHistory(true);
@@ -1196,14 +1386,19 @@ export class SqlConsolePage extends LitElement {
     targetInstanceId = this.selectedId,
     targetDatabase = this.selectedDatabase,
     targetInstanceName = this.instances.find(i => i.id === targetInstanceId)?.name || '',
+    binding?: { pinnedEpoch?: number; pinnedSqlVersion?: number; execSeq?: number; idempotencyKey?: string; signal?: AbortSignal },
   ) {
     const sourceLabel = this._formatSourceLabel(targetInstanceName, targetDatabase, targetInstanceId);
     try {
       const res = await authFetch("/api/approval/submit", {
         method: "POST", headers: this._headers(),
+        signal: binding?.signal,
         body: JSON.stringify({ instance_id: targetInstanceId, sql_text: sql, database_name: targetDatabase || undefined }),
       });
       const data = await res.json().catch(() => null);
+      if (!this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion)) {
+        return;
+      }
       if (!res.ok) {
         this._setTabError(targetTabId, `未提交审批：${this._formatApprovalRejection(data, res.status)}`, sourceLabel);
         return;
@@ -1215,6 +1410,9 @@ export class SqlConsolePage extends LitElement {
           sourceInstanceId: targetInstanceId,
           sourceInstanceName: targetInstanceName || undefined,
           sourceDatabase: targetDatabase || undefined,
+          sqlText: sql,
+          sqlVersion: binding?.pinnedSqlVersion ?? targetTab?.sqlVersion ?? 0,
+          targetEpoch: binding?.pinnedEpoch ?? this._targetEpoch,
         };
         if (targetTab) {
           targetTab.approvalResult = approvalNotice;
@@ -1224,11 +1422,13 @@ export class SqlConsolePage extends LitElement {
           this.approvalResult = approvalNotice;
         }
       } else if (data?.auto_approved) {
-        await this._directExecute(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName);
+        await this._directExecute(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName, binding);
       } else {
         this._setTabError(targetTabId, `未提交审批：${this._formatApprovalRejection(data, res.status)}`, sourceLabel);
       }
     } catch (e: any) {
+      if (binding?.signal?.aborted || e?.name === 'AbortError') return;
+      if (!this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion)) return;
       this._setTabError(targetTabId, `未提交审批：${e?.message || '网络请求异常'}`, sourceLabel);
     }
   }
@@ -1559,7 +1759,9 @@ export class SqlConsolePage extends LitElement {
     this.explainError = null;
     this.explainData = null;
     try {
-      const res = await authFetch(`/api/database/instances/${this.selectedId}/explain?sql=${encodeURIComponent(sql)}`, {
+      const explainParams = new URLSearchParams({ sql });
+      if (this.selectedDatabase) explainParams.set('database', this.selectedDatabase);
+      const res = await authFetch(`/api/database/instances/${this.selectedId}/explain?${explainParams}`, {
         headers: this._headers(),
         signal,
       });
@@ -1713,7 +1915,8 @@ export class SqlConsolePage extends LitElement {
         ${this.returnTo ? html`<a class="btn" href=${this.returnTo}>返回实例详情</a>` : nothing}
         ${this.canViewAudit || this.canSubmitAudit ? html`<a class="btn" href=${this._sectionHref(true)}>SQL 审核</a>` : nothing}
         ${this._instanceSelect(instance)}
-        <select @change=${(e: Event) => { this.selectedDatabase = (e.target as HTMLSelectElement).value; }}
+        <select aria-label="目标数据库"
+                @change=${(e: Event) => { this._selectDatabase((e.target as HTMLSelectElement).value); }}
                 ?disabled=${!instance}>
           <option value="">选择数据库...</option>
           ${this.databases.map(db => html`
@@ -1854,14 +2057,35 @@ export class SqlConsolePage extends LitElement {
             </app-notice>
           ` : nothing}
           ${(() => {
+            const unknownReceipt = this.activeTab?.unknownReceipt;
+            if (!unknownReceipt) return nothing;
+            return html`
+              <div class="unknown-receipt-box" role="alert">
+                <div><strong>⚠ 执行结果未知（切勿重复执行）</strong> · ${unknownReceipt.message}</div>
+                <div class="unknown-receipt-meta">
+                  操作号: ${unknownReceipt.operationId}${unknownReceipt.approvalRequestId ? ` · 审批单: #${unknownReceipt.approvalRequestId}` : ''}${unknownReceipt.sourceLabel ? ` · 目标: ${unknownReceipt.sourceLabel}` : ''}
+                </div>
+                ${unknownReceipt.sqlText ? html`<pre class="approval-sql">${unknownReceipt.sqlText}</pre>` : nothing}
+                <div>
+                  <button class="btn btn-sm" type="button" @click=${() => {
+                    if (this.activeTab) {
+                      this.activeTab.unknownReceipt = null;
+                      this.tabs = [...this.tabs];
+                    }
+                  }}>我已记录操作号</button>
+                </div>
+              </div>`;
+          })()}
+          ${(() => {
             const tabApproval = this.activeTab?.approvalResult ?? this.approvalResult;
             if (!tabApproval) return "";
             const approvalSource = this._formatSourceLabel(tabApproval.sourceInstanceName, tabApproval.sourceDatabase, tabApproval.sourceInstanceId);
             return html`
               <div class="approval-notice">
-                ⚠ 已提交高危 SQL 确认/审批 (ID: ${tabApproval.request_id}, 风险: ${tabApproval.risk_level})${approvalSource ? ` · 目标: ${approvalSource}` : ''}
+                <div>⚠ 已提交高危 SQL 确认/审批 (ID: ${tabApproval.request_id}, 风险: ${tabApproval.risk_level})${approvalSource ? ` · 目标: ${approvalSource}` : ''}</div>
                 ${tabApproval.operationId ? html`<div>Operation: ${tabApproval.operationId}</div>` : nothing}
-                ${tabApproval.ai_recommendation ? ` — AI建议: ${tabApproval.ai_recommendation.recommendation}` : ""}
+                ${tabApproval.ai_recommendation ? html`<div>AI建议: ${tabApproval.ai_recommendation.recommendation}${tabApproval.ai_recommendation.impact ? ` · 影响: ${tabApproval.ai_recommendation.impact}` : ''}</div>` : nothing}
+                ${tabApproval.sqlText ? html`<pre class="approval-sql">${tabApproval.sqlText}</pre>` : nothing}
                 ${this._canApproveSql && tabApproval.request_id ? html`
                   <div style="margin-top:8px">
                     <button class="btn btn-sm btn-primary" ?disabled=${this.loading}

@@ -95,6 +95,14 @@ it('Q04 returns EXPLAIN plan JSON through asynchronous onSend, rejects non-read 
     const denied = await app.inject({ url });
     expect(denied.statusCode).toBe(403);
     expect(explain).toHaveBeenCalledTimes(1);
+
+    // Selected database must be forwarded to getExplainPlanJson (P1 #09)
+    const scopedExplain = await app.inject({
+      url: resource + '/explain?' + new URLSearchParams({ sql, database: 'orders_db' }),
+      headers: authorized,
+    });
+    expect(scopedExplain.statusCode).toBe(200);
+    expect(explain).toHaveBeenLastCalledWith(25, sql, 'orders_db');
   } finally { await app.close(); }
 });
 

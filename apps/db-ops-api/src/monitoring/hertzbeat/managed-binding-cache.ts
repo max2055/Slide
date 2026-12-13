@@ -30,21 +30,24 @@ export function createManagedBindingCache(
       }
       if (inFlight) return inFlight;
       const loadVersion = version;
-      inFlight = (async () => {
+      const pending = (async () => {
         const bindings = await loadManagedBindings(pool, staticBindings);
         const revision = JSON.stringify(bindings);
         if (loadVersion === version && ttlMs > 0) {
           cached = { bindings, revision, expiresAt: now() + ttlMs };
         }
         return { bindings, revision };
-      })().finally(() => {
-        inFlight = undefined;
+      })();
+      inFlight = pending;
+      void pending.finally(() => {
+        if (inFlight === pending) inFlight = undefined;
       });
-      return inFlight;
+      return pending;
     },
     invalidate() {
       version++;
       cached = undefined;
+      inFlight = undefined;
     },
   };
 }

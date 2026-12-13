@@ -73,43 +73,87 @@ export class HertzBeatBaselineSource implements BaselineSource {
     };
     const stop = (reason: string): BaselineSourceWindow => ({ ...base, reason });
 
-    let response: Awaited<ReturnType<typeof readInvestigationMetrics>>;
-    try {
-      response = await this.reader(actor, input.resource, {
-        ids: [input.metric],
-        window: { from, to: now },
-        limit: 100,
-      });
-    } catch {
-      return stop('hertzbeat_source_unavailable');
+    const totalDays = input.mode === 'daily' ? 14 : 28;
+    const chunks: Array<{ from: number; to: number }> = [];
+    for (let dayOffset = 0; dayOffset < totalDays; dayOffset++) {
+      const chunkFrom = from + dayOffset * DAY;
+      const chunkTo = chunkFrom + DAY;
+      chunks.push({ from: chunkFrom, to: chunkTo });
     }
-
-    const metric = (response.metrics as Array<Record<string, any>>).find(m => m.id === input.metric);
-    if (!metric || metric.status === 'unsupported' || metric.status === 'unknown') {
-      return stop('not_covered');
+    if (now > until) {
+      chunks.push({ from: until, to: Math.min(now, until + DAY) });
     }
 
     const dimensionTarget = Object.values(input.dimensions)[0];
-    const seriesList = Array.isArray(metric.series) ? metric.series : [];
-    const chosenSeries = dimensionTarget
-      ? seriesList.find((s: any) => s.dimension === dimensionTarget)
-      : seriesList[0];
-    const points: Array<{ time: number; value: number | null }> = Array.isArray(chosenSeries?.points)
-      ? chosenSeries.points.filter((p: any) => p && Number.isFinite(p.time) && typeof p.value === 'number' && Number.isFinite(p.value))
-      : [];
+    let supportedChunks = 0;
+    let unavailableChunks = 0;
+    let metricUnit = '';
+    let staleAfterMs = 300_000;
+    let observedDimensionKey: string | undefined;
+    const allPoints: Array<{ time: number; value: number; chunkObserved: boolean }> = [];
 
-    if (!points.length) return stop('formal_samples_missing');
+    for (const chunk of chunks) {
+      let response: Awaited<ReturnType<typeof readInvestigationMetrics>>;
+      try {
+        response = await this.reader(actor, input.resource, {
+          ids: [input.metric],
+          window: { from: chunk.from, to: chunk.to },
+          limit: 1440,
+          preserveRaw: true,
+        });
+      } catch {
+        unavailableChunks += 1;
+        continue;
+      }
 
-    const ordered = [...points].sort((a, b) => a.time - b.time);
+      const metric = (response.metrics as Array<Record<string, any>>).find(m => m.id === input.metric);
+      if (!metric || metric.status === 'unsupported' || metric.status === 'unknown') {
+        continue;
+      }
+      supportedChunks += 1;
+      if (typeof metric.unit === 'string' && !metricUnit) metricUnit = metric.unit;
+      if (typeof metric.staleAfterMs === 'number' && Number.isFinite(metric.staleAfterMs)) {
+        staleAfterMs = metric.staleAfterMs;
+      }
+
+      const seriesList = Array.isArray(metric.series) ? metric.series : [];
+      if (!dimensionTarget && seriesList.length > 1) {
+        return stop('series_identity_changed');
+      }
+      const chosenSeries = dimensionTarget
+        ? seriesList.find((s: any) => s.dimension === dimensionTarget)
+        : seriesList[0];
+      if (!chosenSeries) continue;
+
+      const currentDim = typeof chosenSeries.dimension === 'string' ? chosenSeries.dimension : '';
+      if (observedDimensionKey === undefined) observedDimensionKey = currentDim;
+      else if (observedDimensionKey !== currentDim) return stop('series_identity_changed');
+
+      const chunkObserved = metric.coverage === 'observed' && metric.status === 'available' && !response.truncated;
+      const pts: Array<{ time: number; value: number | null }> = Array.isArray(chosenSeries.points)
+        ? chosenSeries.points
+        : [];
+      for (const p of pts) {
+        if (p && Number.isFinite(p.time) && typeof p.value === 'number' && Number.isFinite(p.value)) {
+          allPoints.push({ time: p.time, value: p.value, chunkObserved });
+        }
+      }
+    }
+
+    if (supportedChunks === 0) {
+      return stop(unavailableChunks > 0 ? 'hertzbeat_source_unavailable' : 'not_covered');
+    }
+    if (!allPoints.length) return stop('formal_samples_missing');
+
+    const ordered = [...allPoints].sort((a, b) => a.time - b.time);
     const latest = ordered[ordered.length - 1];
     if (latest.time > now) return stop('future_timestamp');
-    const staleAfterMs = typeof metric.staleAfterMs === 'number' && Number.isFinite(metric.staleAfterMs) ? metric.staleAfterMs : 300_000;
     const validUntilMs = Math.min(latest.time + staleAfterMs, until + HOUR);
 
     const identity: BaselineSeriesIdentity = {
       resource: input.resource,
       metric: `${input.metric}@1.0.0`,
-      unit: typeof metric.unit === 'string' ? metric.unit : '',
+      unit: metricUnit,
       dimensions: { ...input.dimensions },
       source: {
         id: 'hertzbeat',
@@ -125,26 +169,33 @@ export class HertzBeatBaselineSource implements BaselineSource {
       return { ...base, identity, latest: { value: latest.value, observedAt: iso(latest.time) }, reason: 'stale_observation' };
     }
 
-    // Aggregate observed samples into UTC hourly buckets without inventing missing hours
-    const byHour = new Map<number, number[]>();
+    // Aggregate observed samples into UTC hourly buckets without inventing missing hours.
+    // Honest per-hour coverage: full 'observed' chunks yield 1.0 when samples exist;
+    // 'partial' chunks compute coverage from observed 5-minute slots (never faking 0.9 for sparse outages).
+    const byHour = new Map<number, { values: number[]; allObserved: boolean; slots: Set<number> }>();
     for (const pt of ordered) {
-      if (pt.time < from || pt.time >= until || pt.value === null) continue;
+      if (pt.time < from || pt.time >= until) continue;
       const hourStart = Math.floor(pt.time / HOUR) * HOUR;
-      const list = byHour.get(hourStart) ?? [];
-      list.push(pt.value);
-      byHour.set(hourStart, list);
+      const entry = byHour.get(hourStart) ?? { values: [], allObserved: true, slots: new Set<number>() };
+      entry.values.push(pt.value);
+      if (!pt.chunkObserved) entry.allObserved = false;
+      entry.slots.add(Math.min(11, Math.floor((pt.time - hourStart) / (5 * 60_000))));
+      byHour.set(hourStart, entry);
     }
 
     const buckets: SemanticBucket[] = [...byHour.entries()]
       .sort(([a], [b]) => a - b)
-      .map(([hourStart, values]) => ({
-        window: { from: iso(hourStart), to: iso(hourStart + HOUR) },
-        value: { encoding: 'float64', value: values.reduce((a, b) => a + b, 0) / values.length },
-        accuracy: 'exact',
-        quality: { status: metric.coverage === 'observed' ? 'good' : 'partial', ...(metric.coverage === 'observed' ? {} : { reason: 'gap' }) },
-        coverage: metric.coverage === 'observed' ? 1 : 0.9,
-        sample_count: values.length,
-      }));
+      .map(([hourStart, entry]) => {
+        const hourCoverage = entry.allObserved ? 1 : Math.min(0.9, Math.round((entry.slots.size / 12) * 1000) / 1000);
+        return {
+          window: { from: iso(hourStart), to: iso(hourStart + HOUR) },
+          value: { encoding: 'float64', value: entry.values.reduce((a, b) => a + b, 0) / entry.values.length },
+          accuracy: 'exact',
+          quality: entry.allObserved ? { status: 'good' } : { status: 'partial', reason: 'gap' },
+          coverage: hourCoverage,
+          sample_count: entry.values.length,
+        };
+      });
 
     return {
       ...base,

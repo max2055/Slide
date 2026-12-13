@@ -29,6 +29,8 @@ interface QueryMetricsArgs {
   to?: string;
   period?: '1h' | '6h' | '24h' | '7d';
   interval?: '1m' | '5m' | '15m' | '1h';
+  focus?: 'balanced' | 'peak' | 'trough' | 'onset';
+  threshold?: number;
 }
 
 const QueryMetricsArgsSchema = Type.Object(
@@ -45,6 +47,8 @@ const QueryMetricsArgsSchema = Type.Object(
     to: Type.Optional(Type.String()),
     period: Type.Optional(Type.Union([Type.Literal('1h'), Type.Literal('6h'), Type.Literal('24h'), Type.Literal('7d')])),
     interval: Type.Optional(Type.Union([Type.Literal('1m'), Type.Literal('5m'), Type.Literal('15m'), Type.Literal('1h')])),
+    focus: Type.Optional(Type.Union([Type.Literal('balanced'), Type.Literal('peak'), Type.Literal('trough'), Type.Literal('onset')])),
+    threshold: Type.Optional(Type.Number()),
   },
   { additionalProperties: false },
 );
@@ -294,6 +298,8 @@ export function createQueryMetricsTool(service: ResourceInventoryReader = defaul
       discovery_limit: { type: 'integer', minimum: 1, maximum: 64, description: '仅discover索引页大小，默认64；discover配一个metric_ids读取完整定义，不能同时分页' },
       from: { type: 'string', description: 'UTC ISO 窗口起点，与 to 同时指定' }, to: { type: 'string', description: 'UTC ISO 窗口终点（不含）' },
       period: { type: 'string', enum: ['1h', '6h', '24h', '7d'] }, interval: { type: 'string', enum: ['1m', '5m', '15m', '1h'] },
+      focus: { type: 'string', enum: ['balanced', 'peak', 'trough', 'onset'], description: '历史指标投影侧重：balanced/peak/trough/onset' },
+      threshold: { type: 'number', description: '配合 focus=onset 突出首次超过阈值的样本' },
     } },
     handler: async (input, context) => {
       if (!context?.actor) return { success: false, status: 'error', errorCode: 'AUTH_REQUIRED', error: '需要已认证的资源权限上下文' };
@@ -323,7 +329,15 @@ export function createQueryMetricsTool(service: ResourceInventoryReader = defaul
           }
           const window = args.from && args.to ? { from: Date.parse(args.from), to: Date.parse(args.to) } : undefined;
           const range = args.mode === 'history' && !window ? ({ '1h': '1h', '6h': '6h', '24h': '1d', '7d': '1w' } as const)[args.period ?? '24h'] : undefined;
-          const data = await readInvestigationMetrics(actor, resource, { ids: args.metric_ids, window, range, seriesIndex: args.series_index, signal: context.signal });
+          const data = await readInvestigationMetrics(actor, resource, {
+            ids: args.metric_ids,
+            window,
+            range,
+            seriesIndex: args.series_index,
+            focus: args.focus,
+            threshold: args.threshold,
+            signal: context.signal,
+          });
           return chatMetricResult({ success: true, status: data.status === 'available' ? 'success' : 'warning', data,
             summary: data.status === 'available' ? '已读取监控指标' : '监控样本缺失、过期或覆盖不完整' }, args.mode, context.policyDecision);
         } catch (error) { return monitoringToolFailure(error); }

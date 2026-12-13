@@ -39,6 +39,14 @@ export interface InvestigationRecord {
     knownUsage: { inputTokens: number; cachedInputTokens: number; outputTokens: number } | null;
     reasonCode: string | null;
   } | null;
+  latestRetest?: {
+    version: number;
+    scopeVersion: string;
+    conclusion: 'recovered' | 'not_improved' | 'insufficient_evidence';
+    gaps: string[];
+    createdAt: string;
+    stale: boolean;
+  } | null;
   legacyAnalysis?: { analysisId: number; status: string; legacy: true; readOnly: true;
     view: { kind: string; summary: string; rootCauseVerification: { status: 'unverified' }; value: unknown } } | null;
 }

@@ -237,7 +237,8 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
         profileVersion: selectedProfileVersion,
         resources, idempotencyKey: key,
         context: { subject: { kind: 'resource', resource: { type: primary.type, id: primary.id } },
-          from: new Date(from).toISOString(), to: new Date(to).toISOString(), externalSource: 'hertzbeat' },
+          from: new Date(from).toISOString(), to: new Date(to).toISOString(), externalSource: 'hertzbeat',
+          hertzbeatEventIds: frozen.members.map(m => m.eventId) },
       }, { idempotencyKey: key, message });
       if (!result.acceptance) throw new InvestigationStoreError('INVESTIGATION_QUEUE_UNAVAILABLE');
       const { metadata, samples } = splitSnapshotSamples(frozen);
@@ -254,36 +255,44 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
   };
 }
 
+export async function readHertzBeatInvestigationSourceOnConnection(
+  executor: ReturnType<typeof eventExecutor>,
+  actor: ActorContext,
+  investigationId: string,
+  resource?: NonNullable<HertzBeatEventItem['resource']>,
+  now = Date.now(),
+): Promise<HertzBeatInvestigationSource | null> {
+  if (!canReadEvent(actor)) return null;
+  const [row] = await eventRows<RowDataPacket>(executor, `SELECT links.snapshot, raw.series_by_event
+    FROM hertzbeat_alert_investigations links
+    LEFT JOIN hertzbeat_investigation_samples raw ON raw.investigation_id = links.investigation_id AND raw.expires_ms > ?
+    WHERE links.investigation_id = ?`, [now, investigationId]);
+  if (!row?.snapshot) return null;
+  const snapshot = (typeof row.snapshot === 'string' ? JSON.parse(row.snapshot) : row.snapshot) as HertzBeatInvestigationSource;
+  const investigation = await authorization.load(executor, investigationId);
+  await authorization.authorize(executor, actor, investigation, 'content', snapshot.members.map(member => member.resource));
+  const live = await actorContextService.revalidateActorOn(executor, actor, actor.requestId, true);
+  if (!canReadEvent(live)) throw hidden();
+  const raw = (typeof row.series_by_event === 'string' ? JSON.parse(row.series_by_event) : row.series_by_event) as Record<number, EvidenceSeries> | null;
+  const members = snapshot.members
+    .filter(member => !resource || member.resource.type === resource.type && member.resource.id === resource.id)
+    .map(({ historical, ...member }) => {
+      const { samplesRetained, ...metadata } = historical;
+      const series = raw?.[member.eventId];
+      return { ...member, historical: { ...metadata, ...(series ? { series } : samplesRetained ? { samplesExpired: true } : {}) } };
+    });
+  return members.length ? { ...snapshot, members } : null;
+}
+
 export async function readHertzBeatInvestigationSource(pool: Pool, actor: ActorContext, investigationId: string,
   resource?: NonNullable<HertzBeatEventItem['resource']>, now = Date.now()): Promise<HertzBeatInvestigationSource | null> {
   if (!canReadEvent(actor)) return null;
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
-    const executor = eventExecutor(connection);
-    const [row] = await eventRows<RowDataPacket>(executor, `SELECT links.snapshot, raw.series_by_event
-      FROM hertzbeat_alert_investigations links
-      LEFT JOIN hertzbeat_investigation_samples raw ON raw.investigation_id = links.investigation_id AND raw.expires_ms > ?
-      WHERE links.investigation_id = ?`, [now, investigationId]);
-    if (!row?.snapshot) {
-      await connection.commit();
-      return null;
-    }
-    const snapshot = (typeof row.snapshot === 'string' ? JSON.parse(row.snapshot) : row.snapshot) as HertzBeatInvestigationSource;
-    const investigation = await authorization.load(executor, investigationId);
-    await authorization.authorize(executor, actor, investigation, 'content', snapshot.members.map(member => member.resource));
-    const live = await actorContextService.revalidateActorOn(executor, actor, actor.requestId, true);
-    if (!canReadEvent(live)) throw hidden();
+    const result = await readHertzBeatInvestigationSourceOnConnection(eventExecutor(connection), actor, investigationId, resource, now);
     await connection.commit();
-    const raw = (typeof row.series_by_event === 'string' ? JSON.parse(row.series_by_event) : row.series_by_event) as Record<number, EvidenceSeries> | null;
-    const members = snapshot.members
-      .filter(member => !resource || member.resource.type === resource.type && member.resource.id === resource.id)
-      .map(({ historical, ...member }) => {
-        const { samplesRetained, ...metadata } = historical;
-        const series = raw?.[member.eventId];
-        return { ...member, historical: { ...metadata, ...(series ? { series } : samplesRetained ? { samplesExpired: true } : {}) } };
-      });
-    return members.length ? { ...snapshot, members } : null;
+    return result;
   } catch (error) {
     await connection.rollback().catch(() => undefined);
     throw error;

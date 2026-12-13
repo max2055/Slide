@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { projectMetricSeries } from './metric-projection.js';
+import { investigationToolContextResult } from '../../investigations/executor.js';
 
 describe('Wave 3 (4A): question-driven metric projection (§7.3 1% -> 100% local 100x experiment)', () => {
   it('achieves 6,000/6,000 (100%) peak visibility on 50 databases x 120 points under a 60-point budget', () => {
@@ -15,10 +16,13 @@ describe('Wave 3 (4A): question-driven metric projection (§7.3 1% -> 100% local
       })),
     }));
 
-    let baselineHits = 0;
-    let candidateHits = 0;
+    let firstStageHits = 0;
+    let finalPreviewHits = 0;
+    let finalPreviewOmitted = 0;
+    let maxPreviewBytes = 0;
 
-    // Test every single (db, position) combination = 6,000 trials
+    // Test every single (db, position) combination = 6,000 trials through BOTH
+    // projectMetricSeries AND formal investigationToolContextResult (16,384B ceiling).
     for (let targetDb = 0; targetDb < dbCount; targetDb++) {
       for (let spikePos = 0; spikePos < ptsPerDb; spikePos++) {
         const spikeTime = start + spikePos * stepMs;
@@ -29,17 +33,9 @@ describe('Wave 3 (4A): question-driven metric projection (§7.3 1% -> 100% local
               points: entry.points.map((pt, i) => (i === spikePos ? { time: pt.time, value: 99 } : pt)),
             });
 
-        // Baseline: blind per-series tail slice (1-2 points per series from the tail)
-        const baselineBudget = Math.max(1, Math.floor(60 / dbCount));
-        const baselinePoints = series[targetDb].points.slice(-baselineBudget);
-        if (baselinePoints.some(p => p.time === spikeTime && p.value === 99)) {
-          baselineHits += 1;
-        }
-
-        // Candidate: question-driven projection under the exact same 60-point budget
         const projected = projectMetricSeries(series, {
           maxTotalPoints: 60,
-          focus: 'peak',
+          focus: 'balanced',
           window: { from: start, to: start + ptsPerDb * stepMs },
         });
         expect(projected.totalOutputPoints).toBeLessThanOrEqual(60);
@@ -49,14 +45,40 @@ describe('Wave 3 (4A): question-driven metric projection (§7.3 1% -> 100% local
           && targetProjected.projectionSummary.peak?.time === spikeTime
           && targetProjected.projectionSummary.peak?.value === 99
         ) {
-          candidateHits += 1;
+          firstStageHits += 1;
+        }
+
+        const toolResult = {
+          success: true,
+          status: 'warning',
+          data: {
+            source: 'hertzbeat',
+            resource: { type: 'instance', id: 1 },
+            status: 'partial',
+            truncated: projected.truncated,
+            metrics: [{ id: 'postgresql.connections.by-database', unit: 'count', coverage: 'observed', status: 'available', series: projected.series }],
+            window: { from: start, to: start + ptsPerDb * stepMs },
+          },
+        };
+        const previewRaw = String(investigationToolContextResult(toolResult, 'call', 'ops', 'query_metrics'));
+        maxPreviewBytes = Math.max(maxPreviewBytes, Buffer.byteLength(previewRaw));
+        const preview = JSON.parse(previewRaw);
+        if (preview.data?.evidenceOmitted) finalPreviewOmitted += 1;
+        const previewSeries = preview.data?.metrics?.[0]?.series as Array<any> | undefined;
+        if (previewSeries?.some(s => s.dimension === `db_${targetDb}`
+          && (s.points?.some((p: any) => p.time === spikeTime && p.value === 99)
+            || (s.projectionSummary?.peak?.time === spikeTime && s.projectionSummary.peak.value === 99)))) {
+          finalPreviewHits += 1;
         }
       }
     }
 
-    expect(baselineHits).toBe(50); // 1 tail point per db across 50 dbs = 50/6000 (< 1%)
-    expect(candidateHits).toBe(6000); // 6000/6000 = 100.0%
-  });
+    // Plan §7.3 baseline: single global 60-point tail slice hits 60/6000 (1.0%).
+    expect(firstStageHits).toBe(6000);
+    expect(finalPreviewHits).toBe(6000);
+    expect(finalPreviewOmitted).toBe(0);
+    expect(maxPreviewBytes).toBeLessThanOrEqual(16384);
+  }, 30_000);
 
   it('remains immune to a larger cross-DB interference spike and handles double peaks, troughs, ties, unsorted, nulls, gaps, and staleness', () => {
     const start = 1_760_000_000_000;

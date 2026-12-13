@@ -705,10 +705,16 @@ export function createNativeHertzBeatReader(options: {
           if (delta > 0) deltas.push(delta);
         }
         const sortedDeltas = [...deltas].sort((a, b) => a - b);
-        const medianStep = sortedDeltas.length >= 2 ? sortedDeltas[Math.floor(sortedDeltas.length / 2)] : windowSpanMs;
+        // Use lower median so a single large gap in a sparse series cannot inflate the threshold,
+        // and cap allowedGap conservatively against window span so sparse samples cannot self-certify continuity.
+        const medianStep = sortedDeltas.length >= 2
+          ? sortedDeltas[Math.floor((sortedDeltas.length - 1) / 2)]
+          : windowSpanMs;
         const maxGap = deltas.length ? Math.max(...deltas) : windowSpanMs;
-        const allowedGap = Math.max(medianStep * 4, 5 * 60_000);
-        if (validTimes.length < 3 || maxGap > allowedGap) {
+        const conservativeCap = Math.min(Math.max(5 * 60_000, Math.floor(windowSpanMs / 4)), 15 * 60_000);
+        const allowedGap = Math.min(Math.max(medianStep * 4, 5 * 60_000), conservativeCap);
+        const minExpectedPoints = Math.max(3, Math.ceil(windowSpanMs / conservativeCap));
+        if (validTimes.length < minExpectedPoints || maxGap > allowedGap) {
           interiorContinuous = false;
         }
       }

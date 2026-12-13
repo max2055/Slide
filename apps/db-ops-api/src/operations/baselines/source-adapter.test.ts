@@ -49,7 +49,77 @@ describe('HertzBeatBaselineSource', () => {
     expect(result.latest).toMatchObject({ value: 15, observedAt: new Date(now - 30_000).toISOString() });
     expect(result.identity).toMatchObject({ metric: 'mysql.threads.running@1.0.0', unit: 'count', source: { id: 'hertzbeat' } });
     expect(calculateBaseline(input, result)).toMatchObject({ status: 'unknown', reason: 'long_gap' });
-    expect(readMetrics).toHaveBeenCalledOnce();
+    // 14 daily chunks + trailing partial hour chunk, each strictly <= 24h (HertzBeat 1d evidence window limit)
+    expect(readMetrics).toHaveBeenCalledTimes(15);
+    for (const [, , selection] of readMetrics.mock.calls as any[]) {
+      expect(selection.window.to - selection.window.from).toBeLessThanOrEqual(DAY);
+      expect(selection.limit).toBeGreaterThanOrEqual(288);
+    }
+  });
+
+  it('qualifies full 14-day daily and 28-day weekly baselines via <= 24h chunks and degrades partial outages honestly', async () => {
+    for (const mode of ['daily', 'weekly'] as const) {
+      const days = mode === 'daily' ? 14 : 28;
+      const readMetrics = vi.fn(async (_actor: any, _ref: any, selection: any) => {
+        const points: Array<{ time: number; value: number }> = [];
+        for (let t = selection.window.from; t < selection.window.to; t += 15 * 60_000) {
+          points.push({ time: t, value: 10 + (new Date(t).getUTCHours() % 4) });
+        }
+        if (selection.window.to >= now - 60_000) {
+          points.push({ time: now - 30_000, value: 12 });
+        }
+        return {
+          source: 'hertzbeat',
+          status: 'available',
+          truncated: false,
+          metrics: [{
+            id: 'mysql.threads.running',
+            unit: 'count',
+            status: 'available',
+            coverage: 'observed',
+            staleAfterMs: 120_000,
+            series: [{ dimension: null, points }],
+          }],
+        };
+      });
+      const source = new HertzBeatBaselineSource(readMetrics as any, () => new Date(now));
+      const modeInput: BaselineInput = { ...input, mode };
+      const windowData = await source.load(actor, modeInput, 'fence-ok', 'target-ok');
+      expect(windowData.reason).toBeNull();
+      expect(windowData.buckets).toHaveLength(days * 24);
+      const calc = calculateBaseline(modeInput, windowData);
+      expect(calc.state).toBe('qualified');
+      expect(calc.status).toBe('known');
+      expect(calc.quality.validDays).toBe(days);
+      for (const [, , selection] of readMetrics.mock.calls as any[]) {
+        expect(selection.window.to - selection.window.from).toBeLessThanOrEqual(DAY);
+      }
+    }
+
+    // Partial chunk with only 1 sparse sample per hour cannot fake 0.9 coverage
+    const sparseReader = vi.fn(async (_actor: any, _ref: any, selection: any) => {
+      const points: Array<{ time: number; value: number }> = [];
+      for (let t = selection.window.from; t < selection.window.to; t += HOUR) {
+        points.push({ time: t + 60_000, value: 10 });
+      }
+      if (selection.window.to >= now - 60_000) points.push({ time: now - 30_000, value: 10 });
+      return {
+        source: 'hertzbeat',
+        status: 'partial',
+        truncated: false,
+        metrics: [{
+          id: 'mysql.threads.running',
+          unit: 'count',
+          status: 'partial',
+          coverage: 'partial',
+          staleAfterMs: 120_000,
+          series: [{ dimension: null, points }],
+        }],
+      };
+    });
+    const sparseWin = await new HertzBeatBaselineSource(sparseReader as any, () => new Date(now)).load(actor, input, 'f-sparse', 't-sparse');
+    expect(sparseWin.buckets.every(b => b.coverage < 0.9)).toBe(true);
+    expect(calculateBaseline(input, sparseWin).state).toBe('not_qualified');
   });
 
   it('fails closed when HertzBeat returns empty, stale, or unavailable data', async () => {

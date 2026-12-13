@@ -29,7 +29,10 @@ export async function registerQueryAnalysisRoutes(fastify: FastifyInstance, veri
       if (classification.commandType !== 'read' || classification.reasonCode !== 'READ_ONLY') {
         return reply.code(400).send({ error: '只支持单条安全 SELECT', detail: classification.reasonCode });
       }
-      const plan = await databaseService.getExplainPlanJson(Number(id), String(sql));
+      const database = typeof query.database === 'string' && query.database.trim() ? query.database.trim() : undefined;
+      const plan = database
+        ? await databaseService.getExplainPlanJson(Number(id), String(sql), database)
+        : await databaseService.getExplainPlanJson(Number(id), String(sql));
       if (!plan) {
         return reply.code(404).send({ error: '无法获取执行计划，实例可能未连接' });
       }

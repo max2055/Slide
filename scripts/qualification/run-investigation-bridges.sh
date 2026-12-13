@@ -20,7 +20,12 @@ for _ in $(seq 1 60); do
 done
 if [[ "$stable" -lt 3 ]]; then echo 'Isolated T08 MySQL unavailable' >&2; exit 1; fi
 if [[ "${1:-}" != '--resources-browser' ]]; then
-T08_TEST_MYSQL_PORT="$port" pnpm --filter slide-api exec vitest run src/investigations/legacy-analysis-bridge.test.ts src/investigations/alert-bridge.test.ts src/investigations/alert-bridge-pool.test.ts src/investigations/resource-event-bridge.test.ts src/network-devices/network-device-alert-evaluator.mysql.test.ts
+T08_TEST_MYSQL_PORT="$port" HERTZBEAT_EVENT_TEST_MYSQL_PORT="$port" HERTZBEAT_EVENT_TEST_MYSQL_PASSWORD='' \
+pnpm --filter slide-api exec vitest run \
+  src/investigations/legacy-analysis-bridge.test.ts \
+  src/investigations/alert-bridge.test.ts \
+  src/investigations/alert-bridge-pool.test.ts \
+  src/monitoring/hertzbeat/events.mysql.test.ts
 fi
 if [[ "${1:-}" == '--resources' || "${1:-}" == '--resources-browser' ]]; then
   T06_TEST_MYSQL_PORT="$port" pnpm --filter slide-frontend exec playwright test --config playwright.investigation.config.ts investigation-resource-links.spec.ts "${@:2}"

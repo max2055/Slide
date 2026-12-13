@@ -328,6 +328,122 @@ describe('SQL Console connection recovery entry', () => {
       '/api/database/instances/12/execute',
       '/api/approval/submit',
     ]);
-    expect(subject.tabs[0].approvalResult).toMatchObject({ request_id: 99, risk_level: 'high' });
+    expect(subject.tabs[0].approvalResult).toMatchObject({
+      request_id: 99,
+      risk_level: 'high',
+      sqlText: 'DROP TABLE demo',
+      sourceInstanceId: 12,
+    });
+  });
+
+  it('invalidates stale approval banner on database switch and refuses to confirm drifted SQL/target (P1 #09)', async () => {
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 12, name: 'new-db', db_type: 'mysql' }];
+    subject.selectedId = 12;
+    subject.selectedDatabase = 'db_a';
+    let currentSql = 'DELETE FROM orders WHERE id = 1';
+    subject.tabs = [{
+      id: 'tab-1',
+      name: '查询 1',
+      sql: currentSql,
+      sqlVersion: 1,
+      editorView: { state: { doc: { toString: () => currentSql } } },
+      result: { success: true, columns: ['x'], rows: [{ x: 1 }], sourceInstanceId: 12, sourceDatabase: 'db_a' },
+      error: null,
+      approvalResult: {
+        request_id: 77,
+        risk_level: 'high',
+        sourceInstanceId: 12,
+        sourceDatabase: 'db_a',
+        sqlText: currentSql,
+        targetEpoch: subject._targetEpoch,
+      },
+    }];
+    subject.activeTabId = 'tab-1';
+
+    // 1. Database switch clears stale approval and mismatched result
+    subject._selectDatabase('db_b');
+    expect(subject.tabs[0].approvalResult).toBeNull();
+    expect(subject.tabs[0].result).toBeNull();
+
+    // 2. If SQL drifted while an approval object was still held, confirm refuses to dispatch /review
+    subject.tabs[0].approvalResult = {
+      request_id: 77,
+      risk_level: 'high',
+      sourceInstanceId: 12,
+      sourceDatabase: 'db_b',
+      sqlText: 'DELETE FROM orders WHERE id = 1',
+      targetEpoch: subject._targetEpoch,
+    };
+    currentSql = 'DELETE FROM orders WHERE id = 2';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    await subject._confirmAndExecuteApproval(77, 'tab-1', 'new-db / db_b');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(subject.tabs[0].approvalResult).toBeNull();
+    expect(subject.tabs[0].error).toContain('自动作废');
+  });
+
+  it('rejects late results after target switch, surfaces 409 unknown receipt with operationId, and forwards database to EXPLAIN', async () => {
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 12, name: 'mysql-1', db_type: 'mysql' }];
+    subject.selectedId = 12;
+    subject.selectedDatabase = 'db_a';
+    subject.tabs = [{
+      id: 'tab-1',
+      name: '查询 1',
+      sql: 'SELECT 1',
+      sqlVersion: 1,
+      editorView: { state: { doc: { toString: () => 'SELECT 1' } } },
+      result: null,
+      error: null,
+      approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+
+    // Late response after database change must NOT overwrite tab.result
+    let resolveExec!: (res: Response) => void;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(() => new Promise<Response>(r => { resolveExec = r; }));
+    const execPromise = subject._execute();
+    subject._selectDatabase('db_b');
+    resolveExec(Response.json({ success: true, columns: ['a'], rows: [{ a: 'from_db_a' }] }));
+    await execPromise;
+    expect(subject.tabs[0].result).toBeNull();
+
+    // 409 unknown receipt preserves operationId for reconciliation and sends stable Idempotency-Key
+    fetchSpy.mockResolvedValueOnce(Response.json({
+      executionState: 'unknown',
+      operationId: 'op-unknown-9001',
+      approvalRequestId: 55,
+      error: '提交阶段断链，状态未知',
+    }, { status: 409 }));
+    await subject._execute();
+    expect(subject.tabs[0].unknownReceipt).toMatchObject({
+      operationId: 'op-unknown-9001',
+      approvalRequestId: 55,
+      sqlText: 'SELECT 1',
+    });
+    const firstKey = new Headers(fetchSpy.mock.calls[1]?.[1]?.headers).get('Idempotency-Key');
+    expect(firstKey).toBeTruthy();
+
+    // Re-running unchanged SQL reuses the exact same deterministic Idempotency-Key
+    fetchSpy.mockResolvedValueOnce(Response.json({
+      reasonCode: 'OPERATION_ALREADY_EXISTS',
+      operationId: 'op-unknown-9001',
+      state: 'unknown',
+    }, { status: 409 }));
+    await subject._execute();
+    const secondKey = new Headers(fetchSpy.mock.calls[2]?.[1]?.headers).get('Idempotency-Key');
+    expect(secondKey).toBe(firstKey);
+
+    // EXPLAIN forwards selectedDatabase
+    fetchSpy.mockResolvedValueOnce(Response.json({ plan: { query_block: { select_id: 1 } }, db_type: 'mysql' }));
+    await subject._fetchExplain();
+    const explainUrl = String(fetchSpy.mock.calls.at(-1)?.[0]);
+    expect(explainUrl).toContain('/api/database/instances/12/explain?');
+    expect(explainUrl).toContain('database=db_b');
   });
 });

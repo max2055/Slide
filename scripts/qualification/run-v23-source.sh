@@ -9,7 +9,15 @@ fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 fast="${SLIDE_CI_LATENCY_FAST:-}"
-suites=(control runtime authorization)
+suites=(events workflow composition)
+suite_file() {
+  case "$1" in
+    events) echo "src/monitoring/hertzbeat/events.mysql.test.ts" ;;
+    workflow) echo "src/investigations/workflow.mysql.test.ts" ;;
+    composition) echo "src/operations/composition.mysql.test.ts" ;;
+    *) echo "Unknown suite: $1" >&2; exit 64 ;;
+  esac
+}
 
 run_source() (
   label="$1"
@@ -60,13 +68,19 @@ run_source() (
     done
     if [[ "$stable" -lt 3 ]]; then exit 1; fi
   fi
-  V23_SOURCE_TEST_MYSQL_PORT="$port" pnpm --filter slide-api exec vitest run --no-file-parallelism "$@"
+  V23_SOURCE_TEST_MYSQL_PORT="$port" \
+  HERTZBEAT_EVENT_TEST_MYSQL_PORT="$port" HERTZBEAT_EVENT_TEST_MYSQL_PASSWORD="" \
+  T11_TEST_MYSQL_PORT="$port" T11_TEST_MYSQL_PASSWORD="" \
+  MAX242_TEST_MYSQL_PORT="$port" MAX242_TEST_MYSQL_PASSWORD="" \
+  OPERATIONS_TEST_MYSQL_PORT="$port" OPERATIONS_TEST_MYSQL_PASSWORD="" \
+  AGENT_RUN_TEST_MYSQL_PORT="$port" AGENT_RUN_TEST_MYSQL_PASSWORD="" \
+  pnpm --filter slide-api exec vitest run --no-file-parallelism "$@"
 )
 
 if [[ "$fast" != 1 ]]; then
   # MAX-413: schemas on one server share the migration advisory lock.
   files=()
-  for suite in "${suites[@]}"; do files+=("src/operations/source-package/$suite.mysql.test.ts"); done
+  for suite in "${suites[@]}"; do files+=("$(suite_file "$suite")"); done
   run_source all "${files[@]}"
   exit
 fi
@@ -85,7 +99,7 @@ interrupt() {
 trap 'interrupt 130' INT
 trap 'interrupt 143' TERM
 for suite in "${suites[@]}"; do
-  run_source "$suite" "src/operations/source-package/$suite.mysql.test.ts" &
+  run_source "$suite" "$(suite_file "$suite")" &
   pids+=("$!")
 done
 result=0

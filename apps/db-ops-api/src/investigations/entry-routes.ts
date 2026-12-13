@@ -138,8 +138,12 @@ export async function registerInvestigationEntryRoutes(app: FastifyInstance, ver
     // Validate the exact requested facts before creating anything. No model dependency.
     await read(actor, context);
     const primary = context.resourceRefs.find(r => r.role === 'primary')!;
-    const app = primary.type === 'instance' ? await databaseMonitoringApp(primary.id, undefined, true) : undefined;
-    const profileVersion = app === 'mysql' ? 4 : app === 'postgresql' ? 3 : 1;
+    const instanceRefs = context.resourceRefs.filter(r => r.type === 'instance');
+    const apps = await Promise.all(instanceRefs.map(r => databaseMonitoringApp(r.id, undefined, true)));
+    const hasMysql = apps.includes('mysql');
+    const hasPg = apps.includes('postgresql');
+    const primaryApp = primary.type === 'instance' ? apps[instanceRefs.findIndex(r => r.id === primary.id)] : undefined;
+    const profileVersion = hasMysql && hasPg ? 5 : primaryApp === 'mysql' ? 4 : hasPg ? 3 : 1;
     const title = context.sourceEventIds.length ? '事件只读调查' : context.metric ? '指标历史调查' : '资源只读调查';
     const result = await bridge.storeFor(actor).transaction(async (connection, append) => {
       const created = await bridge.createOnConnection(actor, connection, append, { title, goal: '核对所选资源与时间窗口内的授权事实，保留证据与缺口。',

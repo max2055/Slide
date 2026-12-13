@@ -5,7 +5,7 @@ import 'dotenv/config';
 import { drainWorkers } from './src/lifecycle/drain-workers.js';
 import { registerIndexRoutes } from './src/index-routes.js';
 import { createRegisteredInstanceLoader, listDatabasesOnDemand, probeInstanceOnDemand } from './src/on-demand-db.js';
-import { evaluateSqlWritePolicy } from './src/approval-service.js';
+import { evaluateSqlWritePolicy, isSqlWorkbenchWriteEnabled } from './src/approval-service.js';
 import { recordSshTrustRequest } from './src/security/ssh-trust-audit.js';
 import { SystemEventWorkflow } from './src/investigations/system-event-workflow.js';
 import { registerResourceIdentityRoutes } from './src/resources/resource-identity-routes.js';
@@ -1724,11 +1724,19 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
           });
         }
         const policy = evaluateSqlWritePolicy(String(sql), instance.db_type);
+        if (!isSqlWorkbenchWriteEnabled(instance.db_type)) {
+          return reply.code(403).send({
+            reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED',
+            classification: classification.commandType,
+            riskLevel: policy.deterministicRisk,
+            error: `当前数据库类型（${instance.db_type}）尚未开放工作台写入，请仅使用只读查询或通过受控变更流程处理`,
+          });
+        }
         if (policy_write === true) {
           if (!hasInstanceAccess(user, targetInstanceId, 'read-write')) {
             return reply.code(403).send({ error: '无权以读写级别访问该实例' });
           }
-          if (policy.eligibleLowRiskPolicy) {
+          if (policy.eligibleLowRiskPolicy && policy.deterministicRisk === 'low') {
             const operation = await operationService.create({
               actorId: user.userId,
               origin: 'sql-console',

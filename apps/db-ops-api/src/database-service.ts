@@ -1899,15 +1899,26 @@ class DatabaseService {
   /**
    * 获取 SQL 执行计划（JSON 格式）
    */
-  async getExplainPlanJson(id: number, sql: string): Promise<{ plan: any; db_type: string } | null> {
+  async getExplainPlanJson(id: number, sql: string, database?: string): Promise<{ plan: any; db_type: string } | null> {
     return this._withAutoReconnect(id, async (conn) => {
       const dbType = conn.db_type;
       const safeSql = this.validateExplainSql(sql, dbType);
       if (!safeSql) return null;
+      const selectedDatabase = typeof database === 'string' && database.trim() ? database.trim() : undefined;
 
       if (dbType === 'mysql' && conn.pool) {
         const connection = await conn.pool.getConnection();
+        let discard = false;
+        const discardConnection = () => {
+          discard = true;
+          if (typeof connection.destroy === 'function') connection.destroy();
+          else connection.release();
+        };
         try {
+          if (selectedDatabase) {
+            if (/[\0\r\n]/.test(selectedDatabase)) throw new Error('数据库名称无效');
+            await connection.query('USE `' + selectedDatabase.replace(/`/g, '``') + '`');
+          }
           await connection.query(`SET SESSION max_execution_time = ${EXPLAIN_TIMEOUT_MS}`);
           const [result] = await connection.query<RowDataPacket[]>(`EXPLAIN FORMAT=JSON ${safeSql}`);
           // MySQL returns [{ "EXPLAIN": "{...json...}" }] — parse the nested JSON string
@@ -1918,9 +1929,29 @@ class DatabaseService {
           return { plan: { error: error.message }, db_type: 'mysql' };
         } finally {
           await connection.query('SET SESSION max_execution_time = 0').catch(() => undefined);
-          connection.release();
+          const defaultDatabase = conn.config?.database;
+          if (!discard && selectedDatabase && selectedDatabase !== defaultDatabase) {
+            if (!defaultDatabase) {
+              discardConnection();
+            } else {
+              try {
+                await connection.query('USE `' + defaultDatabase.replace(/`/g, '``') + '`');
+              } catch {
+                discardConnection();
+              }
+            }
+          }
+          if (!discard) connection.release();
         }
       } else if (dbType === 'postgresql' && conn.pgClient) {
+        if (selectedDatabase && conn.config?.database && selectedDatabase !== conn.config.database) {
+          return {
+            plan: {
+              error: `PostgreSQL 当前连接已固定到数据库 "${conn.config.database}"，不支持直接切换到 "${selectedDatabase}" 执行 EXPLAIN，请使用目标数据库对应的实例配置`,
+            },
+            db_type: 'postgresql',
+          };
+        }
         return this.serializeExplain(conn.id, async () => {
           let transactionStarted = false;
           try {
@@ -1938,11 +1969,28 @@ class DatabaseService {
           }
         });
       } else if (dbType === 'dameng' && conn.dmConnection) {
+        let restoreSchema: string | null = null;
         try {
+          if (selectedDatabase) {
+            if (/[\0\r\n]/.test(selectedDatabase)) throw new Error('Schema 名称无效');
+            const current = await conn.dmConnection.execute(
+              "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL",
+              [],
+              { maxRows: 1, autoCommit: true },
+            );
+            const firstRow = current?.rows?.[0];
+            const currentVal = Array.isArray(firstRow) ? firstRow[0] : firstRow ? Object.values(firstRow)[0] : null;
+            restoreSchema = typeof currentVal === 'string' && currentVal.trim() ? currentVal.trim() : null;
+            await conn.dmConnection.execute(`SET SCHEMA "${selectedDatabase.replace(/"/g, '""')}"`, [], { autoCommit: true });
+          }
           const textPlan = await this.getDamengExplainPlan(conn, safeSql);
           return { plan: { query_plan: { operation: 'EXPLAIN', text: String(textPlan) } }, db_type: 'dameng' };
         } catch (error: any) {
           return { plan: { error: error.message }, db_type: 'dameng' };
+        } finally {
+          if (restoreSchema) {
+            await conn.dmConnection.execute(`SET SCHEMA "${restoreSchema.replace(/"/g, '""')}"`, [], { autoCommit: true }).catch(() => undefined);
+          }
         }
       }
 

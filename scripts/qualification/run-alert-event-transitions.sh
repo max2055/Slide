@@ -20,4 +20,7 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 if [[ "$stable" -lt 3 ]]; then echo 'isolated alert-event MySQL unavailable' >&2; exit 1; fi
-ALERT_EVENT_TEST_MYSQL_PORT="$port" pnpm --filter slide-api exec vitest run src/alert-event-transitions.mysql.test.ts
+ALERT_EVENT_TEST_MYSQL_PORT="$port" HERTZBEAT_EVENT_TEST_MYSQL_PORT="$port" HERTZBEAT_EVENT_TEST_MYSQL_PASSWORD='' \
+pnpm --filter slide-api exec vitest run \
+  src/monitoring/hertzbeat/events.mysql.test.ts \
+  src/monitoring/hertzbeat/events-sync-liveness.test.ts

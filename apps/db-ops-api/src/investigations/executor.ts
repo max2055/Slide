@@ -42,7 +42,7 @@ import {
 } from './budget-ledger.js';
 import { executeToolWithPolicy } from '../tools/policy.js';
 import { readPostgresActivityTool } from './postgres-activity-tool.js';
-import { readMysqlActivityTool } from './mysql-activity-tool.js';
+import { createReadMysqlActivityTool, readMysqlActivityTool } from './mysql-activity-tool.js';
 import { managedPostgresEnabled, managedMysql84Enabled } from '../monitoring/hertzbeat/managed-bindings.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
 import { resolveToolResourceFromArgs } from '../tools/resource-resolver.js';
@@ -228,8 +228,72 @@ export function investigationToolContextResult(result: unknown, toolCallId: stri
       } : {}),
     }));
     if (Buffer.byteLength(JSON.stringify(projected)) <= 16384) return JSON.stringify({ ...observation, data: projected });
+
+    // Dual byte + point budget (§7.3): when verbose per-series projectionSummary exceeds
+    // the 16 KB model preview ceiling (e.g., 50 databases × 120 points), compact each series
+    // so every dimension's peak (time, value) + unit + receipt reference survives intact.
+    if (Array.isArray(data.metrics)) {
+      const selectCompactPoint = (series: any) => {
+        const pts: Array<{ time: number; value: number | null }> = Array.isArray(series?.points) ? series.points : [];
+        const summaryPeak = series?.projectionSummary?.peak;
+        if (summaryPeak && Number.isFinite(summaryPeak.time) && typeof summaryPeak.value === 'number' && Number.isFinite(summaryPeak.value)) {
+          return { time: summaryPeak.time, value: summaryPeak.value };
+        }
+        let best: { time: number; value: number } | null = null;
+        for (const p of pts) {
+          if (p && Number.isFinite(p.time) && typeof p.value === 'number' && Number.isFinite(p.value)) {
+            if (!best || p.value > best.value) best = { time: p.time, value: p.value };
+          }
+        }
+        return best ?? pts[pts.length - 1] ?? null;
+      };
+
+      const buildCompact = (includeSummary: boolean): Record<string, unknown> => ({
+        ...data,
+        contextProjection: 'hertzbeat_monitoring_compact_v1',
+        contextReference: reference,
+        metrics: data.metrics.map((metric: any) => ({
+          id: metric.id,
+          ...(metric.unit !== undefined ? { unit: metric.unit } : {}),
+          status: metric.status,
+          ...(metric.coverage !== undefined ? { coverage: metric.coverage } : {}),
+          ...(metric.reason !== undefined ? { reason: metric.reason } : {}),
+          ...(metric.omittedSeriesCount !== undefined ? { omittedSeriesCount: metric.omittedSeriesCount } : {}),
+          ...(Array.isArray(metric.series) ? {
+            series: metric.series.map((series: any) => {
+              const peakPt = selectCompactPoint(series);
+              const latestPt = series?.projectionSummary?.latest ?? (Array.isArray(series?.points) ? series.points[series.points.length - 1] : null);
+              const points: Array<{ time: number; value: number | null }> = [];
+              if (peakPt) points.push(peakPt);
+              if (includeSummary && latestPt && (!peakPt || latestPt.time !== peakPt.time)) points.push(latestPt);
+              return {
+                ...(series.dimension !== undefined ? { dimension: series.dimension } : {}),
+                points,
+                ...(includeSummary && series?.projectionSummary ? {
+                  projectionSummary: {
+                    originalPoints: series.projectionSummary.originalPoints,
+                    ...(peakPt ? { peak: peakPt } : {}),
+                    ...(latestPt ? { latest: latestPt } : {}),
+                    ...(series.projectionSummary.gapCount ? { gapCount: series.projectionSummary.gapCount } : {}),
+                  },
+                } : {}),
+              };
+            }),
+          } : {}),
+        })),
+      });
+
+      const compactWithSummary = buildCompact(true);
+      if (Buffer.byteLength(JSON.stringify(compactWithSummary)) <= 16384) {
+        return JSON.stringify({ ...observation, data: compactWithSummary });
+      }
+      const compactPeakOnly = buildCompact(false);
+      if (Buffer.byteLength(JSON.stringify(compactPeakOnly)) <= 16384) {
+        return JSON.stringify({ ...observation, data: compactPeakOnly });
+      }
+    }
   }
-function metricDiscoveryPage(definitions: Array<Record<string, unknown>>, offset = 0, limit = 64, id?: string) {
+  function metricDiscoveryPage(definitions: Array<Record<string, unknown>>, offset = 0, limit = 64, id?: string) {
   const selected = id ? definitions.filter(d => d.id === id) : definitions.slice(offset, offset + limit);
   return {
     definitions: id ? selected : selected.map(d => ({
@@ -1219,8 +1283,13 @@ export class InvestigationExecutor {
           if ((profile.version === 3 || profile.version === 5) && managedPostgresEnabled()) {
             registerDirectActivity(readPostgresActivityTool);
           }
-          if ((profile.version === 4 || profile.version === 5) && (managedMysql84Enabled() || databaseService.isOnDemandMode())) {
-            registerDirectActivity(readMysqlActivityTool);
+          // Preserve strict v4 compatibility boundary: old v4 requests only activate under
+          // managedMysql84Enabled() and only execute the original v4 active-sessions query;
+          // v5 unlocks extended lock-wait chain diagnostics and on-demand DB reads.
+          if (profile.version === 4 && managedMysql84Enabled()) {
+            registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 4 }));
+          } else if (profile.version === 5 && (managedMysql84Enabled() || databaseService.isOnDemandMode())) {
+            registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 5 }));
           }
         }
         return registry;

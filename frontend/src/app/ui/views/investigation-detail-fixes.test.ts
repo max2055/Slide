@@ -485,4 +485,33 @@ describe('investigation-detail audit fixes', () => {
     expect(text).toContain('原因判断：原因待证');
     expect(text).toContain('恢复验证：未复测');
   });
+
+  it('distinguishes not_improved, insufficient_evidence, recovered pending confirmation, and in_progress without retest (P1 #12)', () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const renderWith = (problemStatus: string, latestRetest?: any) => {
+      const controller = makeController();
+      controller.detail.problemStatus = problemStatus;
+      controller.detail.latestRetest = latestRetest ?? null;
+      render(renderInvestigationDetail(controller, {
+        permissions: new Set(['*']),
+        draft: '',
+        onDraft: () => {},
+        onContinue: () => {},
+        onEvidence: () => {},
+      }), container);
+      return container.textContent ?? '';
+    };
+
+    expect(renderWith('in_progress', null)).toContain('恢复验证：处理中（未复测）');
+    expect(renderWith('in_progress', { version: 2, scopeVersion: 's1', conclusion: 'not_improved', gaps: [], createdAt: '2026-12-13T10:00:00Z', stale: false }))
+      .toContain('恢复验证：复测未改善');
+    expect(renderWith('unconfirmed', { version: 3, scopeVersion: 's1', conclusion: 'insufficient_evidence', gaps: ['INSUFFICIENT_SAMPLES'], createdAt: '2026-12-13T10:00:00Z', stale: false }))
+      .toContain('恢复验证：复测证据不足');
+    expect(renderWith('unconfirmed', { version: 4, scopeVersion: 's1', conclusion: 'recovered', gaps: [], createdAt: '2026-12-13T10:00:00Z', stale: false }))
+      .toContain('恢复验证：观测已恢复（待人工确认）');
+    // Stale retest from an older scopeVersion must not override current recovery status
+    expect(renderWith('unconfirmed', { version: 4, scopeVersion: 'old', conclusion: 'recovered', gaps: [], createdAt: '2026-12-13T10:00:00Z', stale: true }))
+      .toContain('恢复验证：未复测');
+  });
 });

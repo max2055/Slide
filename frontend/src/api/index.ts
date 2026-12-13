@@ -15,6 +15,8 @@ export function isSessionExpiryInProgress(): boolean {
 
 const REFRESH_UNCERTAIN_KEY = 'slide-refresh-uncertain';
 const REFRESH_LOCK_NAME = 'slide-auth-token-refresh';
+const LOGIN_SESSION_STORAGE_KEY = 'slide_login_session_id';
+const LOGIN_SESSION_TOKEN_FP_KEY = 'slide_login_token_fp';
 const SENSITIVE_STORAGE_KEYS = [
   'token',
   'refreshToken',
@@ -23,6 +25,8 @@ const SENSITIVE_STORAGE_KEYS = [
   'event_rca_result',
   'sql-console-tabs',
   REFRESH_UNCERTAIN_KEY,
+  LOGIN_SESSION_STORAGE_KEY,
+  LOGIN_SESSION_TOKEN_FP_KEY,
 ] as const;
 
 /** Non-reversible fingerprint so cross-tab coordination never broadcasts plaintext tokens. */
@@ -80,6 +84,13 @@ interface ApiResponse<T> {
   message?: string;
 }
 
+function createLoginSessionId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `sess_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
 class ApiClient {
   private baseURL: string;
 
@@ -89,16 +100,50 @@ class ApiClient {
 
   private sessionGeneration = 0;
   private sessionToken: string | null | undefined;
+  private loginSessionId: string | null | undefined;
+
+  /**
+   * Stable login session identity across same-session token rotations.
+   * Changes on explicit login/logout (setToken), NEVER on peer-tab refresh rotation.
+   */
+  getLoginSessionId(): string | null {
+    return localStorage.getItem(LOGIN_SESSION_STORAGE_KEY);
+  }
 
   /** UI ownership only; authorization still belongs to the server. */
   getSessionContext(): number {
+    const loginId = this.getLoginSessionId();
+    if (loginId !== this.loginSessionId) {
+      this.loginSessionId = loginId;
+      this.sessionGeneration++;
+    }
     const token = this.getToken();
-    if (token !== this.sessionToken) { this.sessionToken = token; this.sessionGeneration++; }
+    const knownRotationFp = localStorage.getItem(LOGIN_SESSION_TOKEN_FP_KEY);
+    const matchesPeerRotation = Boolean(
+      loginId !== null
+      && token !== null
+      && knownRotationFp !== null
+      && knownRotationFp === tokenFingerprint(token),
+    );
+    if (token !== this.sessionToken) {
+      this.sessionToken = token;
+      if (!matchesPeerRotation) {
+        this.sessionGeneration++;
+      }
+    }
     return this.sessionGeneration;
   }
 
   setToken(token: string | null) {
     this.sessionGeneration++;
+    if (token) {
+      const id = createLoginSessionId();
+      this.loginSessionId = id;
+      localStorage.setItem(LOGIN_SESSION_STORAGE_KEY, id);
+    } else {
+      this.loginSessionId = null;
+      localStorage.removeItem(LOGIN_SESSION_STORAGE_KEY);
+    }
     this.storeToken(token);
   }
 
@@ -107,8 +152,10 @@ class ApiClient {
     if (token) {
       sessionExpiryInProgress = false;
       localStorage.setItem('token', token);
+      localStorage.setItem(LOGIN_SESSION_TOKEN_FP_KEY, tokenFingerprint(token));
     } else {
       localStorage.removeItem('token');
+      localStorage.removeItem(LOGIN_SESSION_TOKEN_FP_KEY);
     }
   }
 
@@ -210,12 +257,24 @@ class ApiClient {
     return result as T;
   }
 
-  private async attemptTokenRefresh(expectedCurrentToken?: string | null): Promise<string | null> {
-    const session = this.getSessionContext();
+  private async attemptTokenRefresh(
+    expectedCurrentToken?: string | null,
+    origin?: { loginSessionId: string | null; generation: number },
+  ): Promise<string | null> {
+    const originLoginId = origin ? origin.loginSessionId : this.getLoginSessionId();
+    const originGeneration = origin ? origin.generation : this.getSessionContext();
+    const isSameLoginSession = (): boolean => {
+      if (this.sessionGeneration !== originGeneration) return false;
+      const currentLoginId = this.getLoginSessionId();
+      if (originLoginId !== null) return currentLoginId === originLoginId;
+      return currentLoginId === null;
+    };
+    if (!isSameLoginSession()) return null;
+
     return withCrossTabRefreshLock(async () => {
-      if (session !== this.getSessionContext()) return null;
-      // Re-read credentials after acquiring cross-tab lock: another tab may already
-      // have rotated the token or marked this refresh token uncertain.
+      if (!isSameLoginSession()) return null;
+      // Re-read credentials after acquiring cross-tab lock: another tab in the
+      // SAME login session may already have rotated the token or marked it uncertain.
       const latestAccessToken = this.getToken();
       if (expectedCurrentToken !== undefined && latestAccessToken && latestAccessToken !== expectedCurrentToken) {
         this.sessionToken = latestAccessToken;
@@ -236,7 +295,7 @@ class ApiClient {
           body: JSON.stringify({ refreshToken }),
         });
 
-        if (session !== this.getSessionContext()) return null;
+        if (!isSameLoginSession()) return null;
         if (!response.ok) {
           if (response.status === 401 || response.status === 403) notifySessionExpired();
           else {
@@ -247,14 +306,14 @@ class ApiClient {
         }
 
         const data = await response.json();
-        if (session !== this.getSessionContext()) return null;
-        // Rotation authenticated by this same refresh session preserves UI ownership.
+        if (!isSameLoginSession()) return null;
+        // Rotation authenticated by this same login session preserves loginSessionId & UI ownership.
         this.storeToken(data.token);
         this.setRefreshToken(data.refreshToken);
         window.dispatchEvent(new Event(ACCESS_TOKEN_REFRESHED_EVENT));
         return data.token;
       } catch {
-        if (session !== this.getSessionContext()) return null;
+        if (!isSameLoginSession()) return null;
         // The server may have committed the rotation before the response was
         // lost. Never resend that refresh token from any tab: reuse detection revokes sessions.
         markRefreshUncertainFor(refreshToken);
@@ -266,10 +325,11 @@ class ApiClient {
 
   /**
    * Explicitly refresh the access token through the shared single-flight + cross-tab lock.
-   * Returns immediately if another caller/tab already rotated the token, and
-   * never replays a refresh whose previous outcome was uncertain.
+   * Returns immediately if another caller/tab in the same login session already rotated the token,
+   * and never replays a refresh whose previous outcome was uncertain.
    */
   async refreshAccessToken(expectedCurrentToken?: string | null): Promise<string | null> {
+    const origin = { loginSessionId: this.getLoginSessionId(), generation: this.getSessionContext() };
     const currentToken = this.getToken();
     if (expectedCurrentToken !== undefined && currentToken && currentToken !== expectedCurrentToken) {
       return currentToken;
@@ -278,7 +338,7 @@ class ApiClient {
     if (!refreshToken) return null;
     if (isRefreshUncertainFor(refreshToken)) return null;
     if (!this.refreshPromise) {
-      this.refreshPromise = this.attemptTokenRefresh(expectedCurrentToken ?? currentToken).finally(() => {
+      this.refreshPromise = this.attemptTokenRefresh(expectedCurrentToken ?? currentToken, origin).finally(() => {
         this.refreshPromise = null;
       });
     }
@@ -299,9 +359,17 @@ class ApiClient {
       return fetch(url, { ...options, headers, method });
     };
 
+    // Pin login session identity BEFORE dispatch so a late 401 after logout/re-login
+    // can never replay an old request under the new user's identity.
+    const origin = { loginSessionId: this.getLoginSessionId(), generation: this.getSessionContext() };
     const requestToken = this.getToken();
     const hadAccessToken = Boolean(requestToken);
     const hadRefreshToken = Boolean(this.getRefreshToken());
+    const sameOriginSession = () => this.sessionGeneration === origin.generation
+      && (origin.loginSessionId !== null
+        ? this.getLoginSessionId() === origin.loginSessionId
+        : this.getLoginSessionId() === null);
+
     let response: Response;
     try { response = await executeFetch(requestToken); }
     catch (error) { if (!options.signal?.aborted) reportServiceUnavailable(); throw error; }
@@ -310,17 +378,20 @@ class ApiClient {
     if (response.status >= 500) reportServiceUnavailable();
 
     if (response.status === 401 && refreshAccess) {
+      // Session already switched (logout or re-login as another account) while in flight.
+      if (!sameOriginSession()) return response;
       if (isRefreshUncertainFor(this.getRefreshToken())) return this.uncertainRefreshResponse();
-      // Try token refresh first
+      // Try token refresh first within the pinned login session
       if (!this.refreshPromise) {
-        this.refreshPromise = this.attemptTokenRefresh(requestToken).finally(() => {
+        this.refreshPromise = this.attemptTokenRefresh(requestToken, origin).finally(() => {
           this.refreshPromise = null;
         });
       }
       const newToken = await this.refreshPromise;
+      if (!sameOriginSession()) return response;
       if (newToken) {
         response = await executeFetch(newToken);
-        if (response.status === 401) notifySessionExpired();
+        if (response.status === 401 && sameOriginSession()) notifySessionExpired();
       } else if (!hadRefreshToken && hadAccessToken) {
         notifySessionExpired();
       } else if (isRefreshUncertainFor(this.getRefreshToken())) {

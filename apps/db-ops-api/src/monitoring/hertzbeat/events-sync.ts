@@ -21,6 +21,8 @@ export interface HertzBeatEventOptions {
 export interface HertzBeatEventSyncStatus {
   upstreamStatus: 'fresh' | 'stale' | 'unavailable';
   lastSuccessAt: number | null;
+  lastCompleteAt?: number | null;
+  scanStatus?: 'complete' | 'incomplete' | 'unavailable';
 }
 interface Checkpoint extends RowDataPacket {
   lane: EventKind;
@@ -52,13 +54,20 @@ export async function readHertzBeatSyncObservation(pool: Pool, sourceId: string,
   const observedAt = now ?? Date.now();
   const lastSuccessAt = rows.length === lanes.length && rows.every(row => row.last_success_ms !== null)
     ? Math.min(...rows.map(row => Number(row.last_success_ms))) : null;
+  const lastCompleteAt = rows.length === lanes.length && rows.every(row => row.last_complete_ms !== null)
+    ? Math.min(...rows.map(row => Number(row.last_complete_ms))) : null;
+  const completeFresh = lastCompleteAt !== null && observedAt - lastCompleteAt <= 30 * 60_000;
   let upstreamStatus: HertzBeatEventSyncStatus['upstreamStatus'] = 'fresh';
+  let scanStatus: 'complete' | 'incomplete' | 'unavailable' = completeFresh ? 'complete' : 'incomplete';
   if (rows.length !== lanes.length || rows.some(row => row.last_failure_ms !== null
-    && (row.last_success_ms === null || Number(row.last_failure_ms) >= Number(row.last_success_ms)))) upstreamStatus = 'unavailable';
-  else if (lastSuccessAt === null || observedAt - lastSuccessAt > staleMs
-    || rows.some(row => row.last_complete_ms === null || observedAt - Number(row.last_complete_ms) > 30 * 60_000)) upstreamStatus = 'stale';
+    && (row.last_success_ms === null || Number(row.last_failure_ms) >= Number(row.last_success_ms)))) {
+    upstreamStatus = 'unavailable';
+    scanStatus = 'unavailable';
+  } else if (lastSuccessAt === null || observedAt - lastSuccessAt > staleMs || !completeFresh) {
+    upstreamStatus = 'stale';
+  }
   const lastCheckedAt = Math.max(0, ...rows.flatMap(row => [Number(row.last_failure_ms), Number(row.last_success_ms)]));
-  return { upstreamStatus, lastSuccessAt, lastCheckedAt: lastCheckedAt || null, observedAt };
+  return { upstreamStatus, lastSuccessAt, lastCompleteAt, scanStatus, lastCheckedAt: lastCheckedAt || null, observedAt };
 }
 
 async function upsertAlert(connection: PoolConnection, sourceId: string, generation: number,
@@ -265,26 +274,39 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
     async function sweep(lane: EventKind, checkpoint: Checkpoint) {
       let cursor: Cursor = { ...checkpoint, generation: Number(checkpoint.generation), next_page: Number(checkpoint.next_page) };
       const head = await read(lane, 0);
+      const refreshHotAndFiring = async (currentCursor: Cursor) => {
+        let recent: Page | undefined;
+        try { recent = await read(lane, 0, true); } catch { signal?.throwIfAborted(); }
+        if (recent && !await persist(lane, currentCursor, currentCursor, recent)) return false;
+        if (lane === 'alert') {
+          // Read up to 3 pages of currently firing alerts so active incidents beyond page 0 are not starved.
+          for (let firingPage = 0; firingPage < 3; firingPage++) {
+            let firing: Page | undefined;
+            try { firing = await read('alert', firingPage, false, 'firing'); } catch { signal?.throwIfAborted(); break; }
+            if (!firing || !firing.items.length) break;
+            if (!await persist(lane, currentCursor, currentCursor, firing)) return false;
+            if (firing.last) break;
+          }
+        }
+        return true;
+      };
+
       if (cursor.next_page > 0 && (!cursor.head_hash?.equals(head.idsHash) || Number(cursor.source_total) !== head.count)) {
         // IDENTITY rows advance at the head. A same-count insertion/deletion
         // still changes the head, and deletion anywhere changes totalElements.
         // Restart coverage proof honestly (last_complete_ms = NULL), while also
-        // advancing an independent bounded tail-progress read so continuous head
-        // churn cannot permanently starve older tail occurrences.
-        await persist(lane, cursor, anchor(reset(cursor), head), head, 'restart');
+        // refreshing recent/firing alerts AND advancing bounded tail progress so
+        // continuous head churn cannot starve either hot or tail occurrences.
+        const restarted = await persist(lane, cursor, anchor(reset(cursor), head), head, 'restart');
+        if (restarted && !head.last) {
+          await refreshHotAndFiring(restarted);
+        }
         await upsertTailProgress(lane, head, cursor.next_page);
         return;
       }
       if (cursor.next_page > 0 && !head.last) {
         // The hot page provides ordinary observations, never coverage proof.
-        let recent: Page | undefined;
-        try { recent = await read(lane, 0, true); } catch { signal?.throwIfAborted(); }
-        if (recent && !await persist(lane, cursor, cursor, recent)) return;
-        if (lane === 'alert') {
-          let firing: Page | undefined;
-          try { firing = await read('alert', 0, false, 'firing'); } catch { signal?.throwIfAborted(); }
-          if (firing && firing.items.length && !await persist(lane, cursor, cursor, firing)) return;
-        }
+        if (!await refreshHotAndFiring(cursor)) return;
       }
       if (head.last) {
         const confirmed = await read(lane, 0);

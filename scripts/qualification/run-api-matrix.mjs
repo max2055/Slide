@@ -131,7 +131,7 @@ async function main() {
       run('pnpm', [...vitest, '--filesOnly', '--json', filesPath]),
       run('pnpm', [...vitest, ...caseFiles.map(file => resolve(apiRoot, file)), '--json', casesPath], {
         AGENT_RUN_TEST_MYSQL_PORT: '1', OPERATIONS_TEST_MYSQL_PORT: '1', T04_BROWSER_TEST: '1',
-        ...(budgetFast ? { AUTH_TEST_MYSQL_PORT: '1', METRICS_TEST_MYSQL_PORT: '1', T08_TEST_MYSQL_PORT: '1' } : {}),
+        ...(budgetFast ? { AUTH_TEST_MYSQL_PORT: '1', METRICS_TEST_MYSQL_PORT: '1', T08_TEST_MYSQL_PORT: '1', T11_TEST_MYSQL_PORT: '1', MAX242_TEST_MYSQL_PORT: '1', HERTZBEAT_EVENT_TEST_MYSQL_PORT: '1' } : {}),
       }),
     ]);
     console.log(`API planning inventories collected in ${Math.round(performance.now() - discoveryStart)}ms`);

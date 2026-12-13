@@ -7,9 +7,12 @@ import {MysqlRelationSession,type StoredRelation} from '../operations/relations/
 import {InvestigationEvidenceStore,prepareEvidence} from './evidence-store.js';
 import {PolicyError} from '../resources/policy-primitives.js';
 import {readInvestigationMetrics} from '../monitoring/hertzbeat/investigation-monitoring.js';
-import {readHertzBeatInvestigationSource} from '../monitoring/hertzbeat/events-investigations.js';
+import {readHertzBeatInvestigationSourceOnConnection} from '../monitoring/hertzbeat/events-investigations.js';
+import {eventExecutor} from '../monitoring/hertzbeat/events-read.js';
+import {eventPollIntervalMs} from '../monitoring/hertzbeat/events-source.js';
+import {freezeInvestigationCaller} from './authorization.js';
 import {InvestigationScopeCommand,InvestigationRetestCommand,type ScopeCommand,type RetestCommand} from './workflow-contracts.js';
-import {InvestigationObservationDatabase,observationRows,decode,invalidObservation,absentObservation,appendObservation,instant} from './observation-db.js';
+import {InvestigationObservationDatabase,observationRows,decode,invalidObservation,absentObservation,appendObservation,instant,isId} from './observation-db.js';
 import {InvestigationStoreError,type AdmissionInvestigation} from './store.js';
 import type {InvestigationEntryContext} from './entry-contracts.js';
 
@@ -67,6 +70,49 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
   }
   async canOperate(caller:ActorContext,id:string) {
     return this.transaction(caller,id,async(c,inv,actor)=>{try{actorIsHuman(actor);await this.authorization.authorize(c as never,actor,inv,'patch');return true;}catch(error){if(error instanceof InvestigationStoreError&&error.statusCode===403)return false;throw error;}});
+  }
+  async latestRetest(
+    caller: ActorContext,
+    id: string,
+    currentScopeVersion?: string,
+  ): Promise<{
+    version: number;
+    scopeVersion: string;
+    conclusion: 'recovered' | 'not_improved' | 'insufficient_evidence';
+    gaps: string[];
+    createdAt: string;
+    stale: boolean;
+  } | null> {
+    try {
+      return await this.transaction(caller, id, async (c, inv) => {
+        const rows = await observationRows(
+          c,
+          `SELECT accepted_version, payload, created_at FROM investigation_workflow_receipts WHERE investigation_id = ? AND kind = 'retest' ORDER BY accepted_version DESC LIMIT 1`,
+          [id],
+        );
+        const row = rows[0];
+        if (!row) return null;
+        const payload = decode(row.payload);
+        const conclusion = payload?.conclusion;
+        if (conclusion !== 'recovered' && conclusion !== 'not_improved' && conclusion !== 'insufficient_evidence') {
+          return null;
+        }
+        const scopeVersion = String(payload?.scopeVersion ?? '');
+        const targetScope = currentScopeVersion ?? inv.scopeVersion;
+        return {
+          version: Number(row.accepted_version),
+          scopeVersion,
+          conclusion,
+          gaps: Array.isArray(payload?.gaps) ? payload.gaps.map(String) : [],
+          createdAt: row.created_at instanceof Date
+            ? row.created_at.toISOString()
+            : String(payload?.createdAt ?? row.created_at ?? ''),
+          stale: Boolean(scopeVersion && targetScope && scopeVersion !== targetScope),
+        };
+      });
+    } catch {
+      return null;
+    }
   }
   async read(caller:ActorContext,id:string,before?:number) {
     if(before!==undefined&&(!Number.isSafeInteger(before)||before<1))throw invalidObservation();
@@ -127,6 +173,7 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
     input: unknown,
     metricReader: typeof readInvestigationMetrics = readInvestigationMetrics,
   ) {
+    if (!isId(id)) throw invalidObservation();
     if (!Value.Check(InvestigationRetestCommand, input)) throw invalidObservation();
     const command = structuredClone(input) as RetestCommand;
     const fromMs = Date.parse(command.from);
@@ -134,63 +181,249 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
     if (!instant(command.from) || !instant(command.to) || fromMs >= toMs || toMs > Date.now() || toMs - fromMs > 86_400_000) {
       throw invalidObservation();
     }
-    return this.transaction(caller, id, async (c, inv, actor) => {
-      actorIsHuman(actor);
-      await this.authorization.authorize(c as never, actor, inv, 'patch');
-      const prior = await this.prior(c, actor, id, 'retest', key, command);
-      if (prior) return prior;
-      await this.idle(c, inv, command.expectedVersion);
+    const frozenCaller = freezeInvestigationCaller(caller);
+    actorIsHuman(frozenCaller);
+    const pool = this.poolProvider();
+    if (!pool) throw new InvestigationStoreError('INVESTIGATION_QUEUE_UNAVAILABLE');
+
+    // Phase 1: Short read-only transaction on ONE connection (no FOR UPDATE held across external I/O,
+    // and no nested pool checkout that could self-deadlock on investigations row locks).
+    let prepared: {
+      kind: 'prior';
+      receipt: WorkflowReceipt;
+    } | {
+      kind: 'legacy';
+    } | {
+      kind: 'hertzbeat';
+      scopeVersion: string;
+      sourceId: string;
+      member: {
+        eventId: number;
+        monitorId: number;
+        startedAt: number;
+        resource: { type: 'instance' | 'server' | 'network_device'; id: number };
+        historical: { metricId: string };
+      };
+      latestResultCreatedMs: number | null;
+    };
+
+    const readConn = await pool.getConnection();
+    try {
+      await readConn.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+      await readConn.beginTransaction();
+      const inv = await this.authorization.load(readConn as never, id);
+      await this.authorization.authorize(readConn as never, frozenCaller, inv, 'content');
+      await this.authorization.authorize(readConn as never, frozenCaller, inv, 'patch');
+
+      // Fast idempotent replay check without acquiring X locks
+      if (typeof key !== 'string' || !key.trim() || Buffer.byteLength(key) > 255) throw invalidObservation();
+      const [existingReceipt] = await observationRows(
+        readConn,
+        'SELECT * FROM investigation_workflow_receipts WHERE investigation_id=? AND actor_id=? AND kind=? AND idempotency_key=?',
+        [id, frozenCaller.userId, 'retest', Buffer.from(key)],
+      );
+      if (existingReceipt) {
+        if (existingReceipt.command_hash !== evidenceHash(command)) throw new InvestigationStoreError('IDEMPOTENCY_PAYLOAD_MISMATCH');
+        const value = decode(existingReceipt.payload) as WorkflowReceipt;
+        await this.authorization.authorize(readConn as never, frozenCaller, inv, 'content', [
+          ...(value.resources as any[] ?? []),
+          ...(value.previousResources as any[] ?? []),
+        ]);
+        await readConn.commit();
+        return value;
+      }
+
+      const [invRow] = await observationRows(readConn, 'SELECT active_request_id, lifecycle FROM investigations WHERE id=?', [id]);
+      if (inv.version !== command.expectedVersion || !Number.isSafeInteger(inv.version + 1)) {
+        throw new InvestigationStoreError('VERSION_CONFLICT');
+      }
+      if (invRow?.active_request_id) throw new InvestigationStoreError('INVESTIGATION_ACTIVE_REQUEST');
+      if (['closed', 'archived'].includes(invRow?.lifecycle ?? inv.lifecycle)) {
+        throw new InvestigationStoreError('INVESTIGATION_OPERATION_FORBIDDEN');
+      }
+      const activeActions = await observationRows(
+        readConn,
+        `SELECT e.id FROM action_executions e JOIN action_plans p ON p.id=e.plan_id WHERE p.investigation_id=? AND e.state NOT IN ('succeeded','failed','cancelled','rejected') LIMIT 1`,
+        [id],
+      );
+      if (activeActions.length) throw new InvestigationStoreError('INVESTIGATION_ACTIVE_REQUEST');
       if (inv.profileId !== 'ops') throw invalidObservation();
 
-      const [creation] = await observationRows(c, 'SELECT command_snapshot FROM investigation_create_keys WHERE investigation_id=?', [id]);
+      const [creation] = await observationRows(readConn, 'SELECT command_snapshot FROM investigation_create_keys WHERE investigation_id=?', [id]);
       const createdContext = decode(creation?.command_snapshot)?.context as Record<string, any> | undefined;
 
-      // Path 1: HertzBeat-sourced investigation recovery retest (§9.1 5A)
-      // Strictly separated by source identity — numeric event IDs are never conflated across sources.
       if (createdContext?.externalSource === 'hertzbeat') {
-        const pool = this.poolProvider();
-        if (!pool) throw new InvestigationStoreError('INVESTIGATION_QUEUE_UNAVAILABLE');
-        const source = await readHertzBeatInvestigationSource(pool, actor, id);
+        const source = await readHertzBeatInvestigationSourceOnConnection(eventExecutor(readConn), frozenCaller, id);
         if (!source) throw absentObservation();
         const member = source.members.find(m => m.eventId === command.eventId);
         if (!member) throw absentObservation();
         if (fromMs < member.startedAt || !inv.resources.some(r => keyOf(r) === keyOf(member.resource))) {
           throw invalidObservation();
         }
+        const [latestResult] = await observationRows(
+          readConn,
+          'SELECT created_at FROM investigation_results WHERE investigation_id=? ORDER BY version DESC LIMIT 1',
+          [id],
+        );
+        const latestResultCreatedMs = latestResult?.created_at ? Date.parse(String(latestResult.created_at)) : null;
+        prepared = {
+          kind: 'hertzbeat',
+          scopeVersion: inv.scopeVersion,
+          sourceId: source.sourceId,
+          member: {
+            eventId: member.eventId,
+            monitorId: member.monitorId,
+            startedAt: member.startedAt,
+            resource: member.resource,
+            historical: { metricId: member.historical.metricId },
+          },
+          latestResultCreatedMs: Number.isFinite(latestResultCreatedMs) ? latestResultCreatedMs : null,
+        };
+      } else {
+        prepared = { kind: 'legacy' };
+      }
+      await readConn.commit();
+    } catch (error) {
+      await readConn.rollback().catch(() => undefined);
+      throw error;
+    } finally {
+      readConn.release();
+    }
+
+    // Path 1: HertzBeat-sourced investigation recovery retest (§9.1 5A)
+    if (prepared.kind === 'hertzbeat') {
+      const { member, sourceId, scopeVersion: preparedScopeVersion, latestResultCreatedMs } = prepared;
+      const metricId = member.historical.metricId;
+
+      // Phase 2: Perform external metric read OUTSIDE any DB lock/transaction.
+      let metricUnit = '';
+      let coverage: string | undefined;
+      let readTruncated = false;
+      let readUnavailable = false;
+      let seriesList: Array<{ dimension?: string; points: Array<{ time: number; value: number | null }> }> = [];
+      try {
+        const read = await metricReader(frozenCaller, member.resource, {
+          ids: [metricId],
+          window: { from: fromMs, to: toMs },
+          limit: 100,
+        });
+        const entry = (read.metrics as Array<Record<string, any>>).find(m => m.id === metricId);
+        metricUnit = typeof entry?.unit === 'string' ? entry.unit : '';
+        coverage = typeof entry?.coverage === 'string' ? entry.coverage : undefined;
+        readTruncated = Boolean((read as any)?.truncated || entry?.truncated);
+        seriesList = Array.isArray(entry?.series)
+          ? entry.series.map((s: any) => ({
+            dimension: typeof s?.dimension === 'string' ? s.dimension : undefined,
+            points: Array.isArray(s?.points) ? s.points : [],
+          }))
+          : [];
+        if (!entry || entry.status === 'unsupported' || entry.status === 'unknown') {
+          readUnavailable = true;
+        }
+      } catch (error) {
+        if (error instanceof PolicyError && [403, 404].includes(error.status)) throw absentObservation();
+        if (error instanceof Error && error.message === 'RESOURCE_FORBIDDEN') throw absentObservation();
+        readUnavailable = true;
+      }
+
+      // Phase 3: Short write transaction — re-verify ACL, version, scopeVersion, and LIVE alert occurrence state.
+      return this.transaction(caller, id, async (c, inv, actor) => {
+        actorIsHuman(actor);
+        await this.authorization.authorize(c as never, actor, inv, 'patch');
+        const prior = await this.prior(c, actor, id, 'retest', key, command);
+        if (prior) return prior;
+        await this.idle(c, inv, command.expectedVersion);
+        if (inv.profileId !== 'ops') throw invalidObservation();
+        if (inv.scopeVersion !== preparedScopeVersion) throw new InvestigationStoreError('VERSION_CONFLICT');
+        if (!inv.resources.some(r => keyOf(r) === keyOf(member.resource))) throw invalidObservation();
+
         const gaps: string[] = [];
         if (inv.resources.some(r => keyOf(r) !== keyOf(member.resource))) {
           gaps.push('RELATED_SCOPE_NOT_COVERED');
         }
-        const metricId = member.historical.metricId;
-        let samples: Array<{ time: number; value: number | null }> = [];
-        let coverage: string | undefined;
-        let metricUnit = '';
-        try {
-          const read = await metricReader(actor, member.resource, {
-            ids: [metricId],
-            window: { from: fromMs, to: toMs },
-            limit: 100,
-          });
-          const entry = (read.metrics as Array<Record<string, any>>).find(m => m.id === metricId);
-          metricUnit = typeof entry?.unit === 'string' ? entry.unit : '';
-          coverage = typeof entry?.coverage === 'string' ? entry.coverage : undefined;
-          const series = Array.isArray(entry?.series) ? entry.series : [];
-          samples = series.flatMap((s: any) => Array.isArray(s.points) ? s.points : []);
-          if (!entry || entry.status === 'unsupported' || entry.status === 'unknown') {
-            gaps.push('OBSERVATIONS_UNAVAILABLE');
-          } else if (coverage === 'partial') {
-            gaps.push('OBSERVATION_WINDOW_GAP');
-          }
-        } catch (error) {
-          if (error instanceof PolicyError && [403, 404].includes(error.status)) throw absentObservation();
-          if (error instanceof Error && error.message === 'RESOURCE_FORBIDDEN') throw absentObservation();
+        if (readUnavailable) {
           gaps.push('OBSERVATIONS_UNAVAILABLE');
+        } else if (coverage === 'partial' || readTruncated) {
+          gaps.push('OBSERVATION_WINDOW_GAP');
         }
-        const validSamples = samples.filter(s => typeof s.value === 'number' && Number.isFinite(s.value));
-        if (validSamples.length < 2) gaps.push('INSUFFICIENT_SAMPLES');
-        if (validSamples.length !== samples.length) gaps.push('MISSING_SAMPLE_VALUES');
-        const stillFiring = member.sourceStatus === 'firing';
-        const conclusion = gaps.length ? 'insufficient_evidence' : stillFiring ? 'not_improved' : 'recovered';
+        if (latestResultCreatedMs !== null && toMs <= latestResultCreatedMs) {
+          gaps.push('PRE_DISPOSAL_WINDOW');
+        }
+
+        // Evaluate samples per series rather than blindly flattening heterogeneous dimensions.
+        const validSamples: Array<{ time: number; value: number; dimension?: string }> = [];
+        let missingValues = false;
+        let insufficientSeries = seriesList.length === 0;
+        for (const s of seriesList) {
+          let seriesValid = 0;
+          for (const pt of s.points) {
+            if (typeof pt?.value === 'number' && Number.isFinite(pt.value)) {
+              seriesValid += 1;
+              validSamples.push({ time: pt.time, value: pt.value, ...(s.dimension ? { dimension: s.dimension } : {}) });
+            } else {
+              missingValues = true;
+            }
+          }
+          if (seriesValid < 2) insufficientSeries = true;
+        }
+        if (insufficientSeries || validSamples.length < 2) gaps.push('INSUFFICIENT_SAMPLES');
+        if (missingValues) gaps.push('MISSING_SAMPLE_VALUES');
+
+        // Inspect LIVE HertzBeat alert occurrence & sync freshness on this connection —
+        // never derive recovery from the frozen creation-time snapshot.
+        let stillFiring = false;
+        const [liveOcc] = await observationRows(
+          c,
+          `SELECT id, source_status, ended_ms, rule_id, binding_key
+           FROM hertzbeat_alert_occurrences
+           WHERE source_id = ? AND id = ?
+           LIMIT 1`,
+          [sourceId, member.eventId],
+        );
+        if (!liveOcc) {
+          gaps.push('LIVE_ALERT_STATUS_UNVERIFIED');
+        } else {
+          if (liveOcc.source_status === 'firing' || liveOcc.ended_ms === null) {
+            stillFiring = true;
+          } else {
+            const endedMs = Number(liveOcc.ended_ms);
+            if (Number.isFinite(endedMs) && fromMs < endedMs) {
+              gaps.push('PRE_RESOLUTION_WINDOW');
+            }
+            // Check for recurrence on the same rule/binding after the original alert started.
+            if (liveOcc.rule_id !== null && liveOcc.binding_key) {
+              const [recurrence] = await observationRows(
+                c,
+                `SELECT id FROM hertzbeat_alert_occurrences
+                 WHERE source_id = ? AND rule_id = ? AND binding_key = ?
+                   AND id <> ? AND started_ms >= ?
+                   AND (source_status = 'firing' OR ended_ms IS NULL OR ended_ms > ?)
+                 LIMIT 1`,
+                [sourceId, liveOcc.rule_id, liveOcc.binding_key, member.eventId, member.startedAt, fromMs],
+              );
+              if (recurrence) stillFiring = true;
+            }
+            // Verify HertzBeat event sync is currently fresh before trusting a resolved occurrence.
+            const syncRows = await observationRows(
+              c,
+              'SELECT lane, last_success_ms, last_failure_ms, last_complete_ms FROM hertzbeat_alert_sync WHERE source_id = ?',
+              [sourceId],
+            );
+            const nowMs = Date.now();
+            const staleMs = eventPollIntervalMs * 4;
+            const syncFresh = syncRows.length === 2
+              && syncRows.every(r =>
+                r.last_success_ms !== null
+                && (r.last_failure_ms === null || Number(r.last_failure_ms) < Number(r.last_success_ms))
+                && nowMs - Number(r.last_success_ms) <= staleMs
+                && r.last_complete_ms !== null
+                && nowMs - Number(r.last_complete_ms) <= 30 * 60_000,
+              );
+            if (!syncFresh) gaps.push('ALERT_SYNC_STALE');
+          }
+        }
+
+        const conclusion = stillFiring ? 'not_improved' : gaps.length ? 'insufficient_evidence' : 'recovered';
         await this.authorization.authorize(c as never, actor, inv, 'patch');
 
         let evidenceId: string | null = null;
@@ -215,7 +448,7 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
                 raw: {
                   basisResultId: basis.id,
                   capturedBy: actor.userId,
-                  sourceId: source.sourceId,
+                  sourceId,
                   eventId: member.eventId,
                   metricId,
                   coverage,
@@ -239,7 +472,7 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
             conclusion,
             gaps,
             evidenceId,
-            rule: { metric: metricId, unit: metricUnit, resource: member.resource, sourceId: source.sourceId, monitorId: member.monitorId },
+            rule: { metric: metricId, unit: metricUnit, resource: member.resource, sourceId, monitorId: member.monitorId },
             observations: validSamples,
             modelInvoked: false,
             actionExecuted: false,
@@ -248,9 +481,19 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
         );
         await this.authorization.authorize(c as never, actor, inv, 'patch');
         return receipt;
-      }
+      });
+    }
 
-      // Path 2: Pre-cutover legacy investigation — native metric trigger store retired (§9.1)
+    // Path 2: Pre-cutover legacy investigation — native metric trigger store retired (§9.1)
+    return this.transaction(caller, id, async (c, inv, actor) => {
+      actorIsHuman(actor);
+      await this.authorization.authorize(c as never, actor, inv, 'patch');
+      const prior = await this.prior(c, actor, id, 'retest', key, command);
+      if (prior) return prior;
+      await this.idle(c, inv, command.expectedVersion);
+      if (inv.profileId !== 'ops') throw invalidObservation();
+      const [creation] = await observationRows(c, 'SELECT command_snapshot FROM investigation_create_keys WHERE investigation_id=?', [id]);
+      const createdContext = decode(creation?.command_snapshot)?.context as Record<string, any> | undefined;
       const legacyContext = createdContext?.entry as InvestigationEntryContext | undefined;
       if (!legacyContext?.sourceEventIds?.includes(command.eventId) || fromMs < Date.parse(legacyContext.to)) {
         throw invalidObservation();

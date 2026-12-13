@@ -4,6 +4,7 @@ import {
   approvalService,
   deterministicSqlRiskLevel,
   evaluateSqlWritePolicy,
+  isSqlWorkbenchWriteEnabled,
   resolveApprovalRiskLevel,
   SQL_WRITE_POLICY_VERSION,
 } from './approval-service.js';
@@ -158,25 +159,33 @@ describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy',
       expect(deterministicSqlRiskLevel(sql, 'mysql')).toBe('low');
     });
 
-    it('classifies bounded single-statement DML as policy-eligible while blocking unbounded mutations and DDL', () => {
+    it('classifies only single-row literal INSERT as low-risk policy-eligible while keeping UPDATE/DELETE medium and unbounded/DDL high', () => {
+      // Single-row literal INSERT is provably bounded low-risk
       expect(evaluateSqlWritePolicy("INSERT INTO notes (body) VALUES ('ok')", 'mysql')).toMatchObject({
         eligibleLowRiskPolicy: true,
+        deterministicRisk: 'low',
         policyVersion: SQL_WRITE_POLICY_VERSION,
       });
-      expect(evaluateSqlWritePolicy("UPDATE notes SET body = 'ok' WHERE id = 42", 'mysql')).toMatchObject({
-        eligibleLowRiskPolicy: true,
-      });
-      expect(evaluateSqlWritePolicy('DELETE FROM notes WHERE id = 42', 'mysql')).toMatchObject({
-        eligibleLowRiskPolicy: true,
-      });
-      expect(evaluateSqlWritePolicy("UPDATE notes SET body = 'ok' WHERE id = 42 AND tenant = 't1'", 'mysql')).toMatchObject({
-        eligibleLowRiskPolicy: true,
-      });
-      expect(evaluateSqlWritePolicy("UPDATE notes SET body = 'ok' WHERE id IN (1, 2, 3)", 'mysql')).toMatchObject({
-        eligibleLowRiskPolicy: true,
-      });
+
+      // Multi-row INSERT and bounded UPDATE/DELETE cannot statically prove single-row scope (non-unique WHERE)
+      // so they stay deterministic medium risk and NEVER qualify for low-risk policy execution.
+      for (const mediumSql of [
+        "INSERT INTO notes (body) VALUES ('a'), ('b')",
+        "UPDATE notes SET body = 'ok' WHERE id = 42",
+        "UPDATE tickets SET archived = 1 WHERE is_open = 0",
+        'DELETE FROM notes WHERE id = 42',
+        "UPDATE notes SET body = 'ok' WHERE id = 42 AND tenant = 't1'",
+        "UPDATE notes SET body = 'ok' WHERE id IN (1, 2, 3)",
+        "UPDATE notes SET body = 'ok' WHERE id = 42",
+      ]) {
+        const policy = evaluateSqlWritePolicy(mediumSql, 'mysql');
+        expect(policy.eligibleLowRiskPolicy, mediumSql).toBe(false);
+        expect(policy.deterministicRisk, mediumSql).toBe('medium');
+        expect(resolveApprovalRiskLevel(policy.deterministicRisk, 'low'), mediumSql).toBe('medium');
+      }
       expect(evaluateSqlWritePolicy("UPDATE notes SET body = 'ok' WHERE id = 42", 'postgresql')).toMatchObject({
-        eligibleLowRiskPolicy: true,
+        eligibleLowRiskPolicy: false,
+        deterministicRisk: 'medium',
       });
 
       // Unbounded writes / tautology bypasses / JOINs / dangerous functions / DDL / multi-statement must NEVER be policy-eligible
@@ -215,7 +224,11 @@ describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy',
       }
     });
 
-    it('executes policy-authorized low-risk writes with explicit policy_low_risk grant and denies high-risk SQL with 0 driver calls', async () => {
+    it('gates workbench writes off by default per driver, executes only low-risk INSERT when explicitly opted in, and fails closed on policy audit errors', async () => {
+      expect(isSqlWorkbenchWriteEnabled('mysql', {})).toBe(false);
+      expect(isSqlWorkbenchWriteEnabled('postgresql', { SLIDE_SQL_WORKBENCH_WRITE_DRIVERS: 'mysql' })).toBe(false);
+      expect(isSqlWorkbenchWriteEnabled('mysql', { SLIDE_SQL_WORKBENCH_WRITE_DRIVERS: 'mysql' })).toBe(true);
+
       const executeSpy = vi.spyOn(sqlExecutor, 'executeSql').mockResolvedValue({
         success: true,
         rowCount: 1,
@@ -225,74 +238,122 @@ describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy',
       });
       const poolExecute = vi.fn()
         .mockResolvedValueOnce([{ insertId: 501 }, null]) // INSERT approval_requests
-        .mockResolvedValue([{}, null]);                  // writeEvent + UPDATE terminal
+        .mockResolvedValue([{ warningStatus: 0 }, null]); // writeEventStrict + UPDATE terminal
       vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute: poolExecute } as any);
 
-      // High-risk SQL denied before DB insert or driver execution
-      const denied = await approvalService.executePolicyAuthorizedWrite({
-        instance_id: 1,
-        db_type: 'mysql',
-        sql_text: 'DELETE FROM orders',
-        actor_id: 7,
-        username: 'dba',
-        operation_id: 'op-denied-1',
-      });
-      expect(denied.success).toBe(false);
-      expect(denied.error).toContain('POLICY_WRITE_DENIED');
-      expect(executeSpy).not.toHaveBeenCalled();
-      expect(poolExecute).not.toHaveBeenCalled();
+      // Default closed: denied even for single-row INSERT when SLIDE_SQL_WORKBENCH_WRITE_DRIVERS is unset
+      const prevDrivers = process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+      delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+      try {
+        const gateClosed = await approvalService.executePolicyAuthorizedWrite({
+          instance_id: 1,
+          db_type: 'mysql',
+          sql_text: "INSERT INTO notes (body) VALUES ('ok')",
+          actor_id: 7,
+          username: 'dba',
+          operation_id: 'op-gate-closed',
+        });
+        expect(gateClosed.success).toBe(false);
+        expect(gateClosed.error).toContain('SQL_WORKBENCH_WRITE_DISABLED');
+        expect(executeSpy).not.toHaveBeenCalled();
 
-      // Bounded low-risk DML executes with policy_low_risk marker and never writes fake human approval event
-      const ok = await approvalService.executePolicyAuthorizedWrite({
-        instance_id: 1,
-        db_type: 'mysql',
-        sql_text: 'UPDATE orders SET status = \'closed\' WHERE id = 10',
-        actor_id: 7,
-        username: 'dba',
-        target_database: 'shop',
-        operation_id: 'op-policy-1',
-      });
-      expect(ok.success).toBe(true);
-      expect(ok.authorization_source).toBe('policy_low_risk');
-      expect(ok.policy_version).toBe(SQL_WRITE_POLICY_VERSION);
-      expect(executeSpy).toHaveBeenCalledWith(1, "UPDATE orders SET status = 'closed' WHERE id = 10", expect.objectContaining({
-        database: 'shop',
-        approvalGrant: expect.objectContaining({
-          approvalRequestId: 501,
-          operationId: 'op-policy-1',
-          reviewerId: 7,
-          authorizationSource: 'policy_low_risk',
-          policyVersion: SQL_WRITE_POLICY_VERSION,
-        }),
-      }));
-      const eventTypes = poolExecute.mock.calls
-        .filter(([sql]) => String(sql).includes('INSERT INTO approval_events'))
-        .map(([, params]) => params[1]);
-      expect(eventTypes).toContain('policy_authorized');
-      expect(eventTypes).not.toContain('approved');
+        process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'mysql';
+
+        // Medium/High-risk SQL (including non-unique UPDATE) denied before DB insert or driver execution
+        const denied = await approvalService.executePolicyAuthorizedWrite({
+          instance_id: 1,
+          db_type: 'mysql',
+          sql_text: 'UPDATE tickets SET archived = 1 WHERE is_open = 0',
+          actor_id: 7,
+          username: 'dba',
+          operation_id: 'op-denied-1',
+        });
+        expect(denied.success).toBe(false);
+        expect(denied.error).toContain('POLICY_WRITE_DENIED');
+        expect(executeSpy).not.toHaveBeenCalled();
+        expect(poolExecute).not.toHaveBeenCalled();
+
+        // Low-risk single-row INSERT executes with policy_low_risk marker (reviewed_by = NULL, reviewerId = 0)
+        const ok = await approvalService.executePolicyAuthorizedWrite({
+          instance_id: 1,
+          db_type: 'mysql',
+          sql_text: "INSERT INTO notes (body) VALUES ('ok')",
+          actor_id: 7,
+          username: 'dba',
+          target_database: 'shop',
+          operation_id: 'op-policy-1',
+        });
+        expect(ok.success).toBe(true);
+        expect(ok.authorization_source).toBe('policy_low_risk');
+        expect(ok.policy_version).toBe(SQL_WRITE_POLICY_VERSION);
+        expect(executeSpy).toHaveBeenCalledWith(1, "INSERT INTO notes (body) VALUES ('ok')", expect.objectContaining({
+          database: 'shop',
+          approvalGrant: expect.objectContaining({
+            approvalRequestId: 501,
+            operationId: 'op-policy-1',
+            reviewerId: 0,
+            actorId: 7,
+            authorizationSource: 'policy_low_risk',
+            policyVersion: SQL_WRITE_POLICY_VERSION,
+          }),
+        }));
+        const eventTypes = poolExecute.mock.calls
+          .filter(([sql]) => String(sql).includes('INSERT INTO approval_events'))
+          .map(([, params]) => params[1]);
+        expect(eventTypes).toContain('policy_authorized');
+        expect(eventTypes).not.toContain('approved');
+
+        // Pre-dispatch policy_authorized audit failure stops before calling driver
+        executeSpy.mockClear();
+        poolExecute.mockReset()
+          .mockResolvedValueOnce([{ insertId: 503 }, null])
+          .mockResolvedValueOnce([{ warningStatus: 1 }, null]) // ENUM truncation warning!
+          .mockResolvedValue([{}, null]);
+        const truncated = await approvalService.executePolicyAuthorizedWrite({
+          instance_id: 1,
+          db_type: 'mysql',
+          sql_text: "INSERT INTO notes (body) VALUES ('ok')",
+          actor_id: 7,
+          username: 'dba',
+          operation_id: 'op-policy-trunc',
+        });
+        expect(truncated.success).toBe(false);
+        expect(truncated.execution_result?.executionState).toBe('not_started');
+        expect(executeSpy).not.toHaveBeenCalled();
+      } finally {
+        if (prevDrivers === undefined) delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+        else process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = prevDrivers;
+      }
     });
 
     it('records reconciliation_required and returns unknown state when policy write execution throws unexpectedly', async () => {
-      vi.spyOn(sqlExecutor, 'executeSql').mockRejectedValue(new Error('ETIMEDOUT socket lost'));
-      const poolExecute = vi.fn()
-        .mockResolvedValueOnce([{ insertId: 502 }, null])
-        .mockResolvedValue([{}, null]);
-      vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute: poolExecute } as any);
+      const prevDrivers = process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+      process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'mysql';
+      try {
+        vi.spyOn(sqlExecutor, 'executeSql').mockRejectedValue(new Error('ETIMEDOUT socket lost'));
+        const poolExecute = vi.fn()
+          .mockResolvedValueOnce([{ insertId: 502 }, null])
+          .mockResolvedValue([{ warningStatus: 0 }, null]);
+        vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute: poolExecute } as any);
 
-      const res = await approvalService.executePolicyAuthorizedWrite({
-        instance_id: 1,
-        db_type: 'mysql',
-        sql_text: "UPDATE orders SET status = 'closed' WHERE id = 10",
-        actor_id: 7,
-        username: 'dba',
-        operation_id: 'op-policy-throw',
-      });
-      expect(res.success).toBe(false);
-      expect(res.execution_result?.executionState).toBe('unknown');
-      const eventTypes = poolExecute.mock.calls
-        .filter(([sql]) => String(sql).includes('INSERT INTO approval_events'))
-        .map(([, params]) => params[1]);
-      expect(eventTypes).toContain('reconciliation_required');
+        const res = await approvalService.executePolicyAuthorizedWrite({
+          instance_id: 1,
+          db_type: 'mysql',
+          sql_text: "INSERT INTO notes (body) VALUES ('ok')",
+          actor_id: 7,
+          username: 'dba',
+          operation_id: 'op-policy-throw',
+        });
+        expect(res.success).toBe(false);
+        expect(res.execution_result?.executionState).toBe('unknown');
+        const eventTypes = poolExecute.mock.calls
+          .filter(([sql]) => String(sql).includes('INSERT INTO approval_events'))
+          .map(([, params]) => params[1]);
+        expect(eventTypes).toContain('reconciliation_required');
+      } finally {
+        if (prevDrivers === undefined) delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+        else process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = prevDrivers;
+      }
     });
   });
 });

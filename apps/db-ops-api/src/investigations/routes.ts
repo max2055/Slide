@@ -198,8 +198,12 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
     const pool = dbConnection.getPool();
     const hertzBeatSource = record.context?.externalSource === 'hertzbeat' && pool
       ? await readHertzBeatInvestigationSource(pool, actor, id) : null;
+    const latestRetest = typeof workflow.latestRetest === 'function'
+      ? await workflow.latestRetest(actor, id, record.scopeVersion)
+      : null;
     return { ...record, canOperate, legacyAnalysis, ...(sourceEventIds.length ? { sourceEventIds } : {}),
       ...(hertzBeatSource ? { hertzBeatSource } : {}),
+      ...(latestRetest ? { latestRetest } : {}),
       ...(lastRequestReconciliation ? { lastRequestReconciliation } : {}),
       derivedRunState: run ? run.resolution === 'outcome_unknown' ? 'unknown' : run.state : record.activeRequestId ? 'queued' : null,
       latestResult: results.items[0] ?? null, watermark: snapshot.watermark };
