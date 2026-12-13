@@ -242,14 +242,40 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
     })}</div>`;
   };
 
-  // Progress steps: keep investigation lifecycle, problem recovery status, and retest receipt distinct.
+  // Progress steps: keep three independent facts distinct — current round execution,
+  // cause confirmation, and recovery verification. Historical rounds never check off
+  // an aborted, partial, or empty current turn.
   const analysisRejected = Boolean(result && (result.result.execution?.reasonCode === 'INVESTIGATION_ANALYSIS_REJECTED'
     || result.result.summary?.startsWith('模型最终输出未通过')));
-  const step1Done = !clarificationOnly && (evidenceList.length > 0 || Boolean(result));
-  const step2Done = Boolean(result && !analysisRejected && !clarificationOnly
-    && ((result.result.claims ?? []).length > 0 || result.result.execution?.state === 'completed'));
+  const currentRoundState = isHistorical && result?.result.execution ? result.result.execution.state : execution;
+  const currentRoundComplete = Boolean(result && result.result.execution?.state === 'completed' && !analysisRejected);
+  const currentRoundHasEvidence = factsCount > 0 || claims.length > 0;
+  const verifyStatus = result?.result.rootCauseVerification?.status;
+  const causeVerified = verifyStatus === 'human_confirmed' || verifyStatus === 'experimentally_verified';
+  const step1Done = !clarificationOnly && (evidenceList.length > 0 || (currentRoundComplete && currentRoundHasEvidence));
+  const step2Done = Boolean(
+    result
+    && currentRoundComplete
+    && !clarificationOnly
+    && (currentRoundHasEvidence || causeVerified),
+  );
   const step3Active = step2Done && !lifecycleEnded && !recoveryVerified;
   const step4Done = recoveryVerified;
+  const executionFactLabel = active ? '取证中'
+    : currentRoundState === 'completed' ? (clarificationOnly ? '待补证' : '已生成')
+    : currentRoundState === 'partial' ? '部分完成'
+    : currentRoundState === 'cancelled' || currentRoundState === 'failed' ? '已中断'
+    : currentRoundState === 'unknown' ? '回执未知'
+    : '未开始';
+  const causeFactLabel = !result || analysisRejected || clarificationOnly || !currentRoundComplete ? '原因待证'
+    : causeVerified ? '已核实'
+    : claims.some(c => (c.contradictingEvidenceIds?.length ?? 0) > 0) ? '证据冲突'
+    : verifyStatus === 'supported' || (claims.length > 0 && factsCount > 0) ? '证据支持'
+    : '原因待证';
+  const recoveryFactLabel = recoveryVerified ? '复测通过'
+    : detail.problemStatus === 'not_applicable' ? '不适用'
+    : detail.problemStatus === 'in_progress' ? '验证中'
+    : '未复测';
   const step4Label = recoveryVerified
     ? (detail.lifecycle === 'closed'
       ? '④ 已验证恢复并关闭 ✓'
@@ -445,6 +471,11 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             <span class=${step4Done ? 'done' : step3Active ? 'current' : ''}>③ 核实/处置</span>
             <span class="sep">→</span>
             <span class=${step4Done ? 'done' : ''}>${step4Label}</span>
+          </div>
+          <div class="inv-chips" aria-label="调查三态事实" style="margin-top:6px;">
+            <span class="inv-stat-chip inv-stat-chip--muted">本轮执行：${executionFactLabel}</span>
+            <span class="inv-stat-chip inv-stat-chip--muted">原因判断：${causeFactLabel}</span>
+            <span class="inv-stat-chip inv-stat-chip--muted">恢复验证：${recoveryFactLabel}</span>
           </div>
         </aside>
       </div>

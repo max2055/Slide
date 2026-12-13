@@ -119,6 +119,7 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
   const now = options.now ?? Date.now;
   const metricReader = createHertzBeatMetricReader(reader);
   let running: Promise<HertzBeatEventSyncStatus> | undefined;
+  const tailProgressPage = new Map<EventKind, number>();
 
   async function poll(): Promise<HertzBeatEventSyncStatus> {
     signal?.throwIfAborted();
@@ -148,12 +149,66 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
       const [monitorOk, ruleOk] = await Promise.all([verified, verifiedRule]);
       if (monitorOk && ruleOk) return rule;
     }
-    async function read(lane: EventKind, page: number, recent = false): Promise<Page> {
+    async function read(lane: EventKind, page: number, recent = false, status?: 'firing' | 'resolved'): Promise<Page> {
       signal?.throwIfAborted();
-      const query = { page, pageSize: eventPageSize, ...(recent ? { sort: 'recent' as const } : {}) };
+      const query = {
+        page,
+        pageSize: eventPageSize,
+        ...(recent ? { sort: 'recent' as const } : {}),
+        ...(status ? { status } : {}),
+      };
       return lane === 'alert'
         ? parseEventPage('alert', await reader.read('alerts', query), page, now(), recent)
         : parseEventPage('group', await reader.read('groups', query), page, now(), recent);
+    }
+
+    async function upsertTailProgress(lane: EventKind, head: Page, fallbackPage: number): Promise<void> {
+      if (head.last || head.count <= eventPageSize) {
+        tailProgressPage.delete(lane);
+        return;
+      }
+      const lastPage = Math.min(maxEventPage, Math.ceil(head.count / eventPageSize) - 1);
+      if (lastPage < 1) return;
+      const candidate = tailProgressPage.get(lane) ?? Math.max(1, fallbackPage);
+      const targetPage = candidate > lastPage ? 1 : candidate;
+      let pageData: Page | undefined;
+      try {
+        pageData = await read(lane, targetPage);
+      } catch {
+        signal?.throwIfAborted();
+        return;
+      }
+      const nextTail = targetPage >= lastPage ? 1 : targetPage + 1;
+      tailProgressPage.set(lane, nextTail);
+      if (!pageData.items.length) return;
+      const receipts = await Promise.all(pageData.items.map(async item =>
+        ({ item, rule: 'sourceStatus' in item ? await verifiedRule(item) : undefined })));
+      signal?.throwIfAborted();
+      const connection = await pool.getConnection();
+      try {
+        await connection.beginTransaction();
+        const [[locked]] = await connection.execute<Checkpoint[]>(
+          'SELECT * FROM hertzbeat_alert_sync WHERE source_id = ? AND lane = ? FOR UPDATE',
+          [sourceId, lane],
+        );
+        if (!locked) {
+          await connection.rollback();
+          return;
+        }
+        const checkedAt = now();
+        const gen = Number(locked.generation);
+        for (const { item, rule } of receipts) {
+          signal?.throwIfAborted();
+          if ('sourceStatus' in item) await upsertAlert(connection, sourceId, gen, checkedAt, item, rule);
+          else await upsertGroup(connection, sourceId, gen, checkedAt, item);
+        }
+        await connection.commit();
+      } catch (error) {
+        await connection.rollback().catch(() => undefined);
+        throw error;
+      } finally {
+        connection.release();
+      }
     }
 
     async function persist(lane: EventKind, current: Cursor, next: Cursor, page: Page,
@@ -213,7 +268,11 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
       if (cursor.next_page > 0 && (!cursor.head_hash?.equals(head.idsHash) || Number(cursor.source_total) !== head.count)) {
         // IDENTITY rows advance at the head. A same-count insertion/deletion
         // still changes the head, and deletion anywhere changes totalElements.
+        // Restart coverage proof honestly (last_complete_ms = NULL), while also
+        // advancing an independent bounded tail-progress read so continuous head
+        // churn cannot permanently starve older tail occurrences.
         await persist(lane, cursor, anchor(reset(cursor), head), head, 'restart');
+        await upsertTailProgress(lane, head, cursor.next_page);
         return;
       }
       if (cursor.next_page > 0 && !head.last) {
@@ -221,6 +280,11 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
         let recent: Page | undefined;
         try { recent = await read(lane, 0, true); } catch { signal?.throwIfAborted(); }
         if (recent && !await persist(lane, cursor, cursor, recent)) return;
+        if (lane === 'alert') {
+          let firing: Page | undefined;
+          try { firing = await read('alert', 0, false, 'firing'); } catch { signal?.throwIfAborted(); }
+          if (firing && firing.items.length && !await persist(lane, cursor, cursor, firing)) return;
+        }
       }
       if (head.last) {
         const confirmed = await read(lane, 0);

@@ -442,4 +442,47 @@ describe('investigation-detail audit fixes', () => {
     expect(container.textContent).toContain('无法确认是否已发送请求');
     expect(container.textContent).not.toContain('模型请求未发送');
   });
+
+  it('renders three independent progress facts and does not check off conclusion on empty/no-evidence completed results', () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const controller = makeController({
+      results: {
+        items: [{
+          id: 'empty-res',
+          version: 1,
+          runId: 'run-empty',
+          result: {
+            summary: '已完成但尚无有效事实或结论。',
+            facts: [],
+            claims: [],
+            hypotheses: [],
+            unresolvedQuestions: [],
+            recommendations: [],
+            problemStatus: 'unconfirmed',
+            rootCauseVerification: { status: 'unverified' },
+            execution: { state: 'completed', source: 'runtime' },
+            createdAt: '2026-12-13T10:00:00.000Z',
+          },
+        }],
+        nextBefore: null,
+      },
+    });
+    controller.detail.derivedRunState = 'completed';
+    controller.detail.lastRequestReconciliation = null;
+
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']),
+      draft: '',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+    }), container);
+
+    const text = container.textContent ?? '';
+    expect(text).not.toContain('② 形成结论 ✓');
+    expect(text).toContain('本轮执行：已生成');
+    expect(text).toContain('原因判断：原因待证');
+    expect(text).toContain('恢复验证：未复测');
+  });
 });

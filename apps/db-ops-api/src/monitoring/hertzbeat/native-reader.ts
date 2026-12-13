@@ -677,6 +677,7 @@ export function createNativeHertzBeatReader(options: {
       const key = JSON.stringify(dimension === undefined ? { reader_index: index } : { [metric.dimension!.id]: dimension, reader_index: index });
       let earliest = Number.POSITIVE_INFINITY;
       let latest = 0;
+      const validTimes: number[] = [];
       const points = list(nativePoints).flatMap(rawPoint => {
         const point = pick(rawPoint, ['time', 'origin']);
         const time = integer(point.time);
@@ -684,10 +685,34 @@ export function createNativeHertzBeatReader(options: {
         if (typeof point.origin === 'string' && point.origin.trim() && Number.isFinite(Number(point.origin))) {
           earliest = Math.min(earliest, time);
           latest = Math.max(latest, time);
+          if (time >= start && time <= end) validTimes.push(time);
         }
         return time >= start && time <= end ? [point] : [];
       });
-      coverageBySeries.push(earliest <= start && latest >= end);
+      validTimes.sort((a, b) => a - b);
+      // Endpoint samples alone do not prove interior continuity across a long window.
+      const windowSpanMs = end - start;
+      let interiorContinuous = earliest <= start && latest >= end;
+      if (interiorContinuous && windowSpanMs > 5 * 60_000) {
+        const boundaryTimes = [
+          ...(validTimes[0] === undefined || validTimes[0] > start ? [start] : []),
+          ...validTimes,
+          ...(validTimes[validTimes.length - 1] === undefined || validTimes[validTimes.length - 1] < end ? [end] : []),
+        ];
+        const deltas: number[] = [];
+        for (let i = 1; i < boundaryTimes.length; i++) {
+          const delta = boundaryTimes[i] - boundaryTimes[i - 1];
+          if (delta > 0) deltas.push(delta);
+        }
+        const sortedDeltas = [...deltas].sort((a, b) => a - b);
+        const medianStep = sortedDeltas.length >= 2 ? sortedDeltas[Math.floor(sortedDeltas.length / 2)] : windowSpanMs;
+        const maxGap = deltas.length ? Math.max(...deltas) : windowSpanMs;
+        const allowedGap = Math.max(medianStep * 4, 5 * 60_000);
+        if (validTimes.length < 3 || maxGap > allowedGap) {
+          interiorContinuous = false;
+        }
+      }
+      coverageBySeries.push(interiorContinuous);
       return [key, points];
     }));
     if (!absolute) return { ...resultIdentity, field, values };
