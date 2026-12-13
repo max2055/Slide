@@ -224,12 +224,12 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
       if (primaryApp) memberApps.add(primaryApp);
       const hasMysqlMember = memberApps.has('mysql');
       const hasPgMember = managedPostgresEnabled() && memberApps.has('postgresql');
-      // Order-invariant profile selection (§7.1): when a multi-resource event
-      // touches both MySQL and PostgreSQL (in any member order), select v5
-      // composite profile so every authorized DB keeps its native activity tool.
-      const selectedProfileVersion = hasMysqlMember && hasPgMember
+      // Order-invariant profile selection (§7.1): any new HertzBeat investigation
+      // involving MySQL (single-MySQL or mixed MySQL+PostgreSQL in any order)
+      // selects v5 so extended lock-wait/transaction diagnostics are reachable
+      // while historical v4 investigations keep their frozen v4 capability bound.
+      const selectedProfileVersion = hasMysqlMember
         ? 5
-        : primaryApp === 'mysql' ? 4
         : hasPgMember ? 3 : 1;
       const result = await bridge.createOnConnection(actor, connection, append, {
         title: `HertzBeat ${profile.item.kind === 'alert' ? '告警' : '聚合告警'}调查 #${profile.item.id}`,

@@ -249,8 +249,12 @@ function arrangeLegs(workers, legCount, peakWork) {
   return legs;
 }
 
+const escapeRegExp = typeof RegExp.escape === 'function'
+  ? (value) => RegExp.escape(value)
+  : (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 export function testNamePattern(names) {
-  return `^(?:${names.map(RegExp.escape).join('|')})$`;
+  return `^(?:${names.map(escapeRegExp).join('|')})$`;
 }
 
 export function verifyWorkerReport(apiRoot, report, files, expectedCasesByFile = {}) {

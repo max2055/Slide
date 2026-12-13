@@ -1,9 +1,10 @@
 import { readFileSync } from 'node:fs';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import ts from 'typescript';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { getAccessibleInstanceIds } from './auth/require-instance-access.js';
 import { requirePermission } from './auth/require-permission.js';
+import { isSqlWorkbenchWriteEnabled } from './security/approval-execution-authorizer.js';
 import { registerHttpSecurity } from './security/http-security.js';
 import { strictBody } from './utils/strict-body.js';
 
@@ -40,12 +41,16 @@ async function setup() {
     getRequestById: vi.fn(async () => null),
   };
   const access = vi.fn(async (_request: FastifyRequest, reply: FastifyReply, id: number) => {
-    if (id < 4) return true;
+    if (id < 4) return { id, instance_id: 6 };
     reply.code(403).send({ error: '无权访问该审批请求' });
-    return false;
+    return null;
   });
+  const instanceDatabaseService = {
+    getInstanceById: vi.fn(async (id: number) => ({ id, db_type: 'mysql', name: `inst-${id}` })),
+  };
   const deps = {
     fastify, strictBody, requirePermission, getAccessibleInstanceIds, approvalService,
+    isSqlWorkbenchWriteEnabled, instanceDatabaseService,
     verifyToken: async (request: FastifyRequest) => { Object.assign(request, { user: actor }); },
     requireApprovalAccess: access,
     approvalOperationLifecycle: vi.fn(),
@@ -69,7 +74,14 @@ it.each([
   } finally { await harness.fastify.close(); }
 });
 
+const prevWriteDrivers = process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+afterEach(() => {
+  if (prevWriteDrivers === undefined) delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+  else process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = prevWriteDrivers;
+});
+
 it('returns the per-item batch receipt and never writes a batch with an out-of-scope member', async () => {
+  process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'mysql';
   const { fastify, approvalService, access, results } = await setup();
   try {
     const review = (ids: number[]) => fastify.inject({
@@ -90,6 +102,13 @@ it('returns the per-item batch receipt and never writes a batch with an out-of-s
     const denied = await review([2, 4]);
     expect(denied.statusCode).toBe(403);
     expect(denied.json()).toEqual({ error: '无权访问该审批请求' });
+    expect(approvalService.batchReview).toHaveBeenCalledOnce();
+
+    // P0 A: when driver write gate is off, batch approve with execute_ids must be rejected before batchReview
+    delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+    const blocked = await review([2, 3]);
+    expect(blocked.statusCode).toBe(403);
+    expect(blocked.json()).toMatchObject({ reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED' });
     expect(approvalService.batchReview).toHaveBeenCalledOnce();
   } finally { await fastify.close(); }
 });

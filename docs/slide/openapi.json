@@ -4708,6 +4708,18 @@
             "maxItems": 50,
             "type": "array"
           },
+          "lastCompleteAt": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "lastSuccessAt": {
             "anyOf": [
               {
@@ -4729,6 +4741,22 @@
               },
               {
                 "type": "null"
+              }
+            ]
+          },
+          "scanStatus": {
+            "anyOf": [
+              {
+                "const": "complete",
+                "type": "string"
+              },
+              {
+                "const": "incomplete",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "type": "string"
               }
             ]
           },

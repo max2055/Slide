@@ -168,4 +168,64 @@ describe('HertzBeatBaselineSource', () => {
     );
     expect((await futureSource.load(actor, input, 'f', 't')).reason).toBe('future_timestamp');
   });
+
+  it('preserves exact hourly means for 30-second high-frequency series and never marks truncated chunks exact (P1 #08)', async () => {
+    const readHighFreq = vi.fn(async (_actor: any, _ref: any, selection: any) => {
+      const points: Array<{ time: number; value: number }> = [];
+      let index = 0;
+      for (let t = selection.window.from; t < selection.window.to; t += 30_000) {
+        points.push({ time: t, value: index % 2 === 0 ? 10 : 20 });
+        index += 1;
+      }
+      if (selection.window.to >= now - 60_000) {
+        points.push({ time: now - 30_000, value: 15 });
+      }
+      return {
+        source: 'hertzbeat',
+        status: 'available',
+        truncated: false,
+        metrics: [{
+          id: 'mysql.threads.running',
+          unit: 'count',
+          status: 'available',
+          coverage: 'observed',
+          staleAfterMs: 120_000,
+          series: [{ dimension: null, points }],
+        }],
+      };
+    });
+    const highFreqWin = await new HertzBeatBaselineSource(readHighFreq as any, () => new Date(now)).load(actor, input, 'f-30s', 't-30s');
+    expect(highFreqWin.reason).toBeNull();
+    expect(highFreqWin.buckets).toHaveLength(14 * 24);
+    expect(highFreqWin.buckets.every(b => b.accuracy === 'exact' && Math.abs(b.value.value - 15) < 1e-6)).toBe(true);
+    expect(calculateBaseline(input, highFreqWin)).toMatchObject({ state: 'qualified', status: 'known' });
+
+    // Even at 1h granularity, if the upstream remains truncated, buckets MUST stay estimated/partial and never exact
+    const truncatedReader = vi.fn(async (_actor: any, _ref: any, selection: any) => {
+      const points: Array<{ time: number; value: number }> = [];
+      for (let t = selection.window.from; t < selection.window.to; t += 60_000) {
+        points.push({ time: t, value: 10 });
+      }
+      if (selection.window.to >= now - 60_000) points.push({ time: now - 30_000, value: 10 });
+      return {
+        source: 'hertzbeat',
+        status: 'available',
+        truncated: true,
+        metrics: [{
+          id: 'mysql.threads.running',
+          unit: 'count',
+          status: 'available',
+          coverage: 'observed',
+          staleAfterMs: 120_000,
+          series: [{ dimension: null, points }],
+        }],
+      };
+    });
+    const truncWin = await new HertzBeatBaselineSource(truncatedReader as any, () => new Date(now)).load(actor, input, 'f-trunc', 't-trunc');
+    expect(truncWin.buckets.length).toBeGreaterThan(0);
+    expect(truncWin.buckets.every(b => b.accuracy === 'estimated' && b.quality.status === 'partial')).toBe(true);
+    const truncCalc = calculateBaseline(input, truncWin);
+    expect(truncCalc.state).not.toBe('qualified');
+    expect(truncCalc.state).toBe('invalidated');
+  });
 });

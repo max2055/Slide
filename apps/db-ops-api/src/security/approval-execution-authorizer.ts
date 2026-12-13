@@ -2,6 +2,27 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 
 export type SqlAuthorizationSource = 'human_approval' | 'policy_low_risk';
 
+/**
+ * Per-driver SQL Workbench write gate (§4 3B, §6.2).
+ * Default closed for every database driver until that driver completes
+ * explicit P0 write verification. Set `SLIDE_SQL_WORKBENCH_WRITE_DRIVERS`
+ * (comma-separated, e.g. `mysql` or `mysql,postgresql`) to enable per driver.
+ */
+export function isSqlWorkbenchWriteEnabled(
+  dbType: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  const normalized = String(dbType || '').trim().toLowerCase();
+  if (!normalized) return false;
+  const raw = env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+  if (!raw || !raw.trim()) return false;
+  const allowed = raw
+    .split(',')
+    .map(v => v.trim().toLowerCase())
+    .filter(Boolean);
+  return allowed.includes(normalized);
+}
+
 export interface ApprovalTargetIdentity {
   dbType: string;
   host: string;
@@ -64,7 +85,7 @@ function equalHash(left: string, right: string): boolean {
 export async function authorizeApprovedSqlExecution(
   executor: ApprovalQueryExecutor,
   grant: ApprovalExecutionGrant,
-  command: { instanceId: number; sql: string; targetIdentityHash?: string | null },
+  command: { instanceId: number; sql: string; targetIdentityHash?: string | null; requireTargetBinding?: boolean },
   now = Date.now(),
 ): Promise<boolean> {
   const isPolicy = grant.authorizationSource === 'policy_low_risk';
@@ -102,6 +123,8 @@ export async function authorizeApprovedSqlExecution(
     if (!command.targetIdentityHash || !equalHash(String(row.target_identity_hash), String(command.targetIdentityHash))) {
       return false;
     }
+  } else if (command.requireTargetBinding) {
+    return false;
   }
 
   const updatedAt = new Date(row.updated_at).getTime();

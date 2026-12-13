@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { pool, executeSql } = vi.hoisted(() => ({
   pool: { execute: vi.fn(), query: vi.fn() }, executeSql: vi.fn(),
@@ -7,15 +7,54 @@ vi.mock('./db-connection', () => ({ dbConnection: { getPool: () => pool } }));
 vi.mock('./sql-executor', () => ({ sqlExecutor: { executeSql } }));
 vi.mock('./llm-service', () => ({ llmService: {} }));
 import { approvalService } from './approval-service.js';
+import { actorContextService } from './auth/actor-context.js';
+import { hashApprovalTargetIdentity } from './security/approval-execution-authorizer.js';
+
+const DEFAULT_INSTANCE = {
+  db_type: 'mysql',
+  host: '127.0.0.1',
+  port: 3306,
+  username: 'root',
+  database_name: 'lifecycle_db',
+  lifecycle_state: 'available',
+};
+const DEFAULT_TARGET_HASH = hashApprovalTargetIdentity({
+  dbType: DEFAULT_INSTANCE.db_type,
+  host: DEFAULT_INSTANCE.host,
+  port: DEFAULT_INSTANCE.port,
+  username: DEFAULT_INSTANCE.username,
+  instanceDefaultDatabase: DEFAULT_INSTANCE.database_name,
+  effectiveDatabase: DEFAULT_INSTANCE.database_name,
+});
 
 // #314 / MAX-334: exercise the real service against a stateful CAS store.
 describe('SQL approval exception settlement', () => {
+  const prevWriteDrivers = process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
   let row: any;
   let events: Array<{ type: string; data: any }>;
   let failSettlement: boolean;
   beforeEach(() => {
     vi.clearAllMocks();
-    row = { id: 1, instance_id: 7, status: 'pending', sql_text: 'UPDATE x SET y=1', operation_id: 'op-1' };
+    process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'mysql';
+    vi.spyOn(actorContextService, 'loadActiveActor').mockResolvedValue({
+      userId: 3,
+      username: 'reviewer',
+      roles: ['admin'],
+      permissions: ['approval:approve', 'instance:query'],
+      instanceScopes: { 7: 'read-write' },
+      sessionVersion: 1,
+      requestId: 'lifecycle-req',
+      principalKind: 'user',
+    } as any);
+    row = {
+      id: 1,
+      instance_id: 7,
+      status: 'pending',
+      sql_text: 'UPDATE x SET y=1',
+      operation_id: 'op-1',
+      target_database: DEFAULT_INSTANCE.database_name,
+      target_identity_hash: DEFAULT_TARGET_HASH,
+    };
     events = [];
     failSettlement = false;
     pool.execute.mockImplementation(async (sql: string, values: any[]) => {
@@ -33,10 +72,16 @@ describe('SQL approval exception settlement', () => {
       }
       return [{ affectedRows: 1 }];
     });
-    pool.query.mockImplementation(async (sql: string) => [[
-      ...(sql.includes(`'${row.status}'`) ? [{ ...row }] : []),
-    ]]);
+    pool.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM database_instances')) return [[{ ...DEFAULT_INSTANCE }]];
+      return [[...(sql.includes(`'${row.status}'`) ? [{ ...row }] : [])]];
+    });
     executeSql.mockResolvedValue({ success: true, executionState: 'succeeded' });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (prevWriteDrivers === undefined) delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+    else process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = prevWriteDrivers;
   });
   const review = (lifecycle = {}) => approvalService.reviewRequest(1, { action: 'approve', reviewed_by: 3 }, lifecycle);
 

@@ -199,10 +199,12 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
       sourceId: string;
       member: {
         eventId: number;
+        ruleId?: number;
         monitorId: number;
+        monitorRevision?: number;
         startedAt: number;
         resource: { type: 'instance' | 'server' | 'network_device'; id: number };
-        historical: { metricId: string };
+        historical: { metricId: string; expectedDimensions: string[] };
       };
       latestResultCreatedMs: number | null;
     };
@@ -266,16 +268,26 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
           [id],
         );
         const latestResultCreatedMs = latestResult?.created_at ? Date.parse(String(latestResult.created_at)) : null;
+        const historicalSeries = Array.isArray((member.historical as any)?.series)
+          ? (member.historical as any).series as Array<{ dimension?: unknown }>
+          : [];
+        const expectedDimensions = [...new Set(
+          historicalSeries
+            .map(s => (typeof s?.dimension === 'string' && s.dimension.length > 0 ? s.dimension : null))
+            .filter((d): d is string => d !== null),
+        )];
         prepared = {
           kind: 'hertzbeat',
           scopeVersion: inv.scopeVersion,
           sourceId: source.sourceId,
           member: {
             eventId: member.eventId,
+            ruleId: typeof (member as any).ruleId === 'number' ? (member as any).ruleId : undefined,
             monitorId: member.monitorId,
+            monitorRevision: typeof (member as any).monitorRevision === 'number' ? (member as any).monitorRevision : undefined,
             startedAt: member.startedAt,
             resource: member.resource,
-            historical: { metricId: member.historical.metricId },
+            historical: { metricId: member.historical.metricId, expectedDimensions },
           },
           latestResultCreatedMs: Number.isFinite(latestResultCreatedMs) ? latestResultCreatedMs : null,
         };
@@ -350,11 +362,24 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
           gaps.push('PRE_DISPOSAL_WINDOW');
         }
 
-        // Evaluate samples per series rather than blindly flattening heterogeneous dimensions.
+        // Match retest observations strictly against the frozen alert's dimension(s)
+        // when the alert is dimensional; unrelated dimensions never prove recovery.
+        const expectedDimensions = member.historical.expectedDimensions;
+        let matchedSeriesList = seriesList;
+        if (expectedDimensions.length > 0) {
+          const expectedSet = new Set(expectedDimensions);
+          matchedSeriesList = seriesList.filter(s => typeof s.dimension === 'string' && expectedSet.has(s.dimension));
+          const observedDims = new Set(matchedSeriesList.map(s => s.dimension));
+          if (expectedDimensions.some(dim => !observedDims.has(dim))) {
+            gaps.push('ALERT_DIMENSION_MISMATCH');
+          }
+        }
+
+        // Evaluate samples per matched series rather than blindly flattening heterogeneous dimensions.
         const validSamples: Array<{ time: number; value: number; dimension?: string }> = [];
         let missingValues = false;
-        let insufficientSeries = seriesList.length === 0;
-        for (const s of seriesList) {
+        let insufficientSeries = matchedSeriesList.length === 0;
+        for (const s of matchedSeriesList) {
           let seriesValid = 0;
           for (const pt of s.points) {
             if (typeof pt?.value === 'number' && Number.isFinite(pt.value)) {
@@ -374,7 +399,7 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
         let stillFiring = false;
         const [liveOcc] = await observationRows(
           c,
-          `SELECT id, source_status, ended_ms, rule_id, binding_key
+          `SELECT id, source_status, ended_ms, rule_id, binding_key, dimension_key, verification_pending
            FROM hertzbeat_alert_occurrences
            WHERE source_id = ? AND id = ?
            LIMIT 1`,
@@ -383,6 +408,15 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
         if (!liveOcc) {
           gaps.push('LIVE_ALERT_STATUS_UNVERIFIED');
         } else {
+          if (Boolean(liveOcc.verification_pending)) {
+            gaps.push('LIVE_ALERT_VERIFICATION_PENDING');
+          }
+          if (member.ruleId !== undefined && Number(liveOcc.rule_id) !== Number(member.ruleId)) {
+            gaps.push('ALERT_RULE_MISMATCH');
+          }
+          if (liveOcc.dimension_key && expectedDimensions.length === 0) {
+            gaps.push('ALERT_DIMENSION_UNVERIFIED');
+          }
           if (liveOcc.source_status === 'firing' || liveOcc.ended_ms === null) {
             stillFiring = true;
           } else {
@@ -423,41 +457,57 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
           }
         }
 
+        // Verify a current-scope investigation result exists BEFORE finalizing
+        // a recovered conclusion so recovery is never declared without bound proof.
+        const [basis] = await observationRows(c, `SELECT ir.id,ir.request_id,ir.run_id,ir.created_at,q.request_snapshot,r.session_id,r.message_id,q.message_id AS request_message
+          FROM investigation_results ir JOIN investigation_requests q ON q.id=ir.request_id
+          JOIN agent_runs r ON r.id=ir.run_id AND r.idempotency_key=CONCAT('investigation:',q.id)
+          WHERE ir.investigation_id=? ORDER BY ir.version DESC LIMIT 1 FOR SHARE`, [id]);
+        const validBasis = Boolean(
+          basis
+          && decode(basis.request_snapshot)?.scopeVersion === inv.scopeVersion
+          && basis.session_id === inv.sessionId
+          && basis.message_id === basis.request_message,
+        );
+        if (!validBasis) {
+          gaps.push('INVESTIGATION_RESULT_MISSING');
+        } else {
+          const basisCreatedMs = basis.created_at ? Date.parse(String(basis.created_at)) : NaN;
+          if (Number.isFinite(basisCreatedMs) && toMs <= basisCreatedMs && !gaps.includes('PRE_DISPOSAL_WINDOW')) {
+            gaps.push('PRE_DISPOSAL_WINDOW');
+          }
+        }
+
         const conclusion = stillFiring ? 'not_improved' : gaps.length ? 'insufficient_evidence' : 'recovered';
         await this.authorization.authorize(c as never, actor, inv, 'patch');
 
         let evidenceId: string | null = null;
-        if (conclusion === 'recovered') {
-          const [basis] = await observationRows(c, `SELECT ir.id,ir.request_id,ir.run_id,q.request_snapshot,r.session_id,r.message_id,q.message_id AS request_message
-            FROM investigation_results ir JOIN investigation_requests q ON q.id=ir.request_id
-            JOIN agent_runs r ON r.id=ir.run_id AND r.idempotency_key=CONCAT('investigation:',q.id)
-            WHERE ir.investigation_id=? ORDER BY ir.version DESC LIMIT 1 FOR SHARE`, [id]);
-          if (basis && decode(basis.request_snapshot)?.scopeVersion === inv.scopeVersion && basis.session_id === inv.sessionId && basis.message_id === basis.request_message) {
-            const evidence = new InvestigationEvidenceStore(this.poolProvider, this.authorization);
-            const proof = await evidence.putOnConnection(
-              c, actor, inv,
-              { investigationId: id, requestId: basis.request_id, runId: basis.run_id },
-              `retest:${evidenceHash([id, key, actor.userId])}`,
-              prepareEvidence({
-                source: 'retest:hertzbeat-observations',
-                summary: 'HertzBeat 来源下的处置后独立复测；由人工显式复测读取，不是模型输出。',
-                resources: [member.resource],
-                observedFrom: command.from,
-                observedTo: command.to,
-                collectedAt: new Date().toISOString(),
-                raw: {
-                  basisResultId: basis.id,
-                  capturedBy: actor.userId,
-                  sourceId,
-                  eventId: member.eventId,
-                  metricId,
-                  coverage,
-                  sampleCount: validSamples.length,
-                },
-              }),
-            );
-            evidenceId = proof.id;
-          }
+        if (conclusion === 'recovered' && validBasis && basis) {
+          const evidence = new InvestigationEvidenceStore(this.poolProvider, this.authorization);
+          const proof = await evidence.putOnConnection(
+            c, actor, inv,
+            { investigationId: id, requestId: basis.request_id, runId: basis.run_id },
+            `retest:${evidenceHash([id, key, actor.userId])}`,
+            prepareEvidence({
+              source: 'retest:hertzbeat-observations',
+              summary: 'HertzBeat 来源下的处置后独立复测；由人工显式复测读取，不是模型输出。',
+              resources: [member.resource],
+              observedFrom: command.from,
+              observedTo: command.to,
+              collectedAt: new Date().toISOString(),
+              raw: {
+                basisResultId: basis.id,
+                capturedBy: actor.userId,
+                sourceId,
+                eventId: member.eventId,
+                metricId,
+                expectedDimensions,
+                coverage,
+                sampleCount: validSamples.length,
+              },
+            }),
+          );
+          evidenceId = proof.id;
         }
         const receipt = await this.save(
           c, actor, inv, key, command,

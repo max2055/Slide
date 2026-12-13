@@ -10,6 +10,7 @@ import {
 } from './approval-service.js';
 import { dbConnection } from './db-connection.js';
 import { sqlExecutor } from './sql-executor.js';
+import { actorContextService } from './auth/actor-context.js';
 
 describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy', () => {
   afterEach(async () => {
@@ -239,7 +240,25 @@ describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy',
       const poolExecute = vi.fn()
         .mockResolvedValueOnce([{ insertId: 501 }, null]) // INSERT approval_requests
         .mockResolvedValue([{ warningStatus: 0 }, null]); // writeEventStrict + UPDATE terminal
-      vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute: poolExecute } as any);
+      const poolQuery = vi.fn().mockResolvedValue([[{
+        id: 1,
+        db_type: 'mysql',
+        host: '127.0.0.1',
+        port: 3306,
+        username: 'dba',
+        database_name: 'shop',
+        lifecycle_state: 'available',
+      }], null]);
+      vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute: poolExecute, query: poolQuery } as any);
+      vi.spyOn(actorContextService, 'loadActiveActor').mockResolvedValue({
+        userId: 7,
+        username: 'dba',
+        roles: ['dba'],
+        permissions: ['instance:query', 'approval:approve'],
+        instanceScopes: { 1: 'read-write' },
+        sessionVersion: 1,
+        requestId: 'unit-test',
+      });
 
       // Default closed: denied even for single-row INSERT when SLIDE_SQL_WORKBENCH_WRITE_DRIVERS is unset
       const prevDrivers = process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
@@ -334,7 +353,25 @@ describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy',
         const poolExecute = vi.fn()
           .mockResolvedValueOnce([{ insertId: 502 }, null])
           .mockResolvedValue([{ warningStatus: 0 }, null]);
-        vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute: poolExecute } as any);
+        const poolQuery = vi.fn().mockResolvedValue([[{
+          id: 1,
+          db_type: 'mysql',
+          host: '127.0.0.1',
+          port: 3306,
+          username: 'dba',
+          database_name: 'shop',
+          lifecycle_state: 'available',
+        }], null]);
+        vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute: poolExecute, query: poolQuery } as any);
+        vi.spyOn(actorContextService, 'loadActiveActor').mockResolvedValue({
+          userId: 7,
+          username: 'dba',
+          roles: ['dba'],
+          permissions: ['instance:query', 'approval:approve'],
+          instanceScopes: { 1: 'read-write' },
+          sessionVersion: 1,
+          requestId: 'unit-test',
+        });
 
         const res = await approvalService.executePolicyAuthorizedWrite({
           instance_id: 1,

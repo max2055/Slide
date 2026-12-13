@@ -1871,6 +1871,13 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       if (classification.commandType !== 'write' && classification.commandType !== 'ddl') {
         return reply.code(400).send({ reasonCode: 'SQL_STATEMENT_NOT_APPROVABLE', detail: classification.reasonCode });
       }
+      if (!isSqlWorkbenchWriteEnabled(instance.db_type)) {
+        return reply.code(403).send({
+          reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED',
+          classification: classification.commandType,
+          error: `当前数据库类型（${instance.db_type}）尚未开放工作台写入，暂不可提交变更审批`,
+        });
+      }
       const rawIdempotency = request.headers['idempotency-key'];
       const operation = await operationService.create({
         actorId: user.userId,
@@ -1897,8 +1904,17 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
           operation_id: operation.id,
           dialect: instance.db_type,
         });
-      } catch (submitError) {
-        await operationService.transition(operation.id, 'unknown', 'APPROVAL_SUBMIT_FAILED', user.userId).catch(() => undefined);
+      } catch (submitError: any) {
+        const targetUnavailable = submitError?.message === 'SQL_TARGET_IDENTITY_UNAVAILABLE';
+        await operationService.transition(
+          operation.id,
+          targetUnavailable ? 'failed' : 'unknown',
+          targetUnavailable ? 'SQL_TARGET_IDENTITY_UNAVAILABLE' : 'APPROVAL_SUBMIT_FAILED',
+          user.userId,
+        ).catch(() => undefined);
+        if (targetUnavailable) {
+          return reply.code(503).send({ reasonCode: 'SQL_TARGET_IDENTITY_UNAVAILABLE', error: '无法核验目标实例元数据，未创建审批单' });
+        }
         throw submitError;
       }
       if (result.request_id) await operationService.setApproval(operation.id, result.request_id);
@@ -1932,12 +1948,28 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       }
       const user = (request as any).user;
       const uniqueIds = [...new Set(ids as number[])];
+      const approvalsById = new Map<number, any>();
       for (const approvalId of uniqueIds) {
-        if (!await requireApprovalAccess(request, reply, approvalId, 'read-write')) return reply;
+        const approval = await requireApprovalAccess(request, reply, approvalId, 'read-write');
+        if (!approval) return reply;
+        approvalsById.set(approvalId, approval);
       }
       if (execute_ids !== undefined && (!Array.isArray(execute_ids)
         || !execute_ids.every((id) => uniqueIds.includes(id)))) {
         return reply.code(400).send({ error: 'execute_ids 必须是 ids 的子集' });
+      }
+      if (action === 'approve') {
+        const willExecute = execute_ids ? execute_ids : uniqueIds;
+        for (const approvalId of willExecute) {
+          const approval = approvalsById.get(approvalId);
+          const inst = approval ? await instanceDatabaseService.getInstanceById(Number(approval.instance_id)) : null;
+          if (!inst || !isSqlWorkbenchWriteEnabled(inst.db_type)) {
+            return reply.code(403).send({
+              reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED',
+              error: `当前数据库类型（${inst?.db_type ?? 'unknown'}）尚未开放工作台写入，拒绝执行审批单 #${approvalId}`,
+            });
+          }
+        }
       }
       const items = uniqueIds.map(id => ({
         id,
@@ -1996,13 +2028,23 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.post('/api/approval/:id/review', { preHandler: [verifyToken, requirePermission('approval:approve')] }, async (request, reply) => {
     try {
       const { id } = request.params as any;
-      if (!await requireApprovalAccess(request, reply, Number(id), 'read-write')) return reply;
+      const approval = await requireApprovalAccess(request, reply, Number(id), 'read-write');
+      if (!approval) return reply;
       const check = strictBody(request.body as Record<string, unknown>,
           ['action', 'notes', 'execute_after_approve'], 'POST /api/approval/:id/review');
         if (check.error) return reply.code(400).send(check.error);
         const { action, notes, execute_after_approve } = check.body as { action: string; notes?: string; execute_after_approve?: boolean };
       if (!action || !['approve', 'reject'].includes(String(action))) {
         return reply.code(400).send({ error: 'action 必须是 approve 或 reject' });
+      }
+      if (action === 'approve' && execute_after_approve !== false) {
+        const inst = await instanceDatabaseService.getInstanceById(Number(approval.instance_id));
+        if (!inst || !isSqlWorkbenchWriteEnabled(inst.db_type)) {
+          return reply.code(403).send({
+            reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED',
+            error: `当前数据库类型（${inst?.db_type ?? 'unknown'}）尚未开放工作台写入，拒绝执行该审批单`,
+          });
+        }
       }
       const user = (request as any).user;
       const result = await approvalService.reviewRequest(Number(id), {

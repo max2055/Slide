@@ -1,8 +1,12 @@
 import type { Pool, PoolConnection } from 'mysql2/promise';
 import { dbConnection } from '../db-connection.js';
+import { actorContextService } from '../auth/actor-context.js';
+import { hasInstanceAccess } from '../auth/require-instance-access.js';
+import { hasPermission } from '../auth/require-permission.js';
 import {
   authorizeApprovedSqlExecution,
   hashApprovalTargetIdentity,
+  isSqlWorkbenchWriteEnabled,
   type ApprovalExecutionGrant,
 } from '../security/approval-execution-authorizer.js';
 
@@ -56,44 +60,65 @@ export class SqlExecutionIntentStore {
   ): Promise<void> {
     const connection = await this.pool().getConnection();
     try {
+      await connection.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
       await connection.beginTransaction();
-      // Lock the approval while revalidating target identity and reserving the unique dispatch.
+      // Lock the approval while revalidating target identity, real-time driver write gate,
+      // live actor permissions, and reserving the unique dispatch intent.
       const [rows] = await connection.execute<any[]>(
         'SELECT * FROM approval_requests WHERE id = ? FOR UPDATE', [grant.approvalRequestId]);
       if (!rows.length || (rows[0].target_database || '') !== (command.database || '')) {
         throw new Error('SQL_INTENT_APPROVAL_INVALID');
       }
       const approvalRow = rows[0];
-      let liveIdentityHash: string | null = null;
-      if (approvalRow.target_identity_hash) {
-        const [instRows] = await connection.execute<any[]>(
-          'SELECT db_type, host, port, username, database_name, lifecycle_state FROM database_instances WHERE id = ? FOR SHARE',
-          [command.instanceId],
-        );
-        const inst = instRows[0];
-        if (!inst || (inst.lifecycle_state && inst.lifecycle_state !== 'available')) {
-          throw new Error('SQL_TARGET_IDENTITY_DRIFT');
-        }
-        const effectiveDatabase = command.database || inst.database_name || null;
-        if (command.liveTargetDatabase && effectiveDatabase && command.liveTargetDatabase !== effectiveDatabase) {
-          throw new Error('SQL_TARGET_IDENTITY_DRIFT');
-        }
-        liveIdentityHash = hashApprovalTargetIdentity({
-          dbType: inst.db_type,
-          host: inst.host,
-          port: inst.port,
-          username: inst.username,
-          instanceDefaultDatabase: inst.database_name || null,
-          effectiveDatabase,
-        });
-        if (liveIdentityHash !== String(approvalRow.target_identity_hash)) {
-          throw new Error('SQL_TARGET_IDENTITY_DRIFT');
-        }
+      if (!approvalRow.target_identity_hash) {
+        throw new Error('SQL_TARGET_BINDING_REQUIRED');
+      }
+      const [instRows] = await connection.execute<any[]>(
+        'SELECT db_type, host, port, username, database_name, lifecycle_state FROM database_instances WHERE id = ? FOR SHARE',
+        [command.instanceId],
+      );
+      const inst = instRows[0];
+      if (!inst || (inst.lifecycle_state && inst.lifecycle_state !== 'available')) {
+        throw new Error('SQL_TARGET_IDENTITY_DRIFT');
+      }
+      if (!isSqlWorkbenchWriteEnabled(String(inst.db_type || ''))) {
+        throw new Error('SQL_WORKBENCH_WRITE_DISABLED');
+      }
+      const effectiveDatabase = command.database || inst.database_name || null;
+      if (command.liveTargetDatabase && effectiveDatabase && command.liveTargetDatabase !== effectiveDatabase) {
+        throw new Error('SQL_TARGET_IDENTITY_DRIFT');
+      }
+      const liveIdentityHash = hashApprovalTargetIdentity({
+        dbType: inst.db_type,
+        host: inst.host,
+        port: inst.port,
+        username: inst.username,
+        instanceDefaultDatabase: inst.database_name || null,
+        effectiveDatabase,
+      });
+      if (liveIdentityHash !== String(approvalRow.target_identity_hash)) {
+        throw new Error('SQL_TARGET_IDENTITY_DRIFT');
+      }
+      const isPolicy = grant.authorizationSource === 'policy_low_risk';
+      const effectiveActorId = isPolicy ? (grant.actorId ?? grant.reviewerId) : grant.reviewerId;
+      if (!Number.isInteger(effectiveActorId) || effectiveActorId <= 0) {
+        throw new Error('INSTANCE_SCOPE_REVOKED');
+      }
+      let liveActor: Awaited<ReturnType<typeof actorContextService.loadActiveActorOn>>;
+      try {
+        liveActor = await actorContextService.loadActiveActorOn(connection as any, effectiveActorId);
+      } catch {
+        throw new Error('INSTANCE_SCOPE_REVOKED');
+      }
+      const livePerms = new Set<string>(liveActor.permissions);
+      const requiredPerm = isPolicy ? 'instance:query' : 'approval:approve';
+      if (!hasPermission(livePerms, requiredPerm) || !hasInstanceAccess(liveActor, command.instanceId, 'read-write')) {
+        throw new Error('INSTANCE_SCOPE_REVOKED');
       }
       if (!await authorizeApprovedSqlExecution(
         { execute: (sql, values) => connection.execute(sql, values as (string | number | null)[]) },
         grant,
-        { instanceId: command.instanceId, sql: command.sql, targetIdentityHash: liveIdentityHash },
+        { instanceId: command.instanceId, sql: command.sql, targetIdentityHash: liveIdentityHash, requireTargetBinding: true },
       )) {
         throw new Error('SQL_INTENT_APPROVAL_INVALID');
       }

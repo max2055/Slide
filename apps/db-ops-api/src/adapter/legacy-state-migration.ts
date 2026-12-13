@@ -51,6 +51,19 @@ export function legacyStructuredMemoryPath(workspace: string): string {
   return path.join(workspace, '.slide', 'structured-memory', 'memory-v1.json');
 }
 
+function stableCanonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableCanonicalJson).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableCanonicalJson(v)}`).join(',')}}`;
+}
+
+export function stableCheckpointHash(checkpoint: Record<string, unknown>): string {
+  return createHash('sha256').update(stableCanonicalJson(checkpoint)).digest('hex');
+}
+
 function stableRecordSignature(record: MemoryRecord): string {
   return createHash('sha256').update(JSON.stringify({
     id: record.id,
@@ -74,7 +87,6 @@ function stableRecordSignature(record: MemoryRecord): string {
 export function readLegacyJsonlSessionSync(workspace: string, sessionKey: string): LegacyJsonlSessionSnapshot | null {
   const filePath = legacySessionJsonlPath(workspace, sessionKey);
   if (!fs.existsSync(filePath)) return null;
-  const migratedMarkerExists = fs.existsSync(`${filePath}.migrated.json`);
   const raw = fs.readFileSync(filePath, 'utf8');
   const contentHash = createHash('sha256').update(raw).digest('hex');
   const messages: Record<string, unknown>[] = [];
@@ -103,6 +115,23 @@ export function readLegacyJsonlSessionSync(workspace: string, sessionKey: string
     : undefined;
   const rawPending = runtimeCheckpoint?.pendingToolCalls ?? runtimeCheckpoint?.pending_tool_calls;
   const pendingToolCalls = Array.isArray(rawPending) ? rawPending : [];
+  // Marker is trusted ONLY when it is verified, bound to the exact current source
+  // contentHash, and confirms checkpoint migration whenever a checkpoint exists.
+  let migratedMarkerExists = false;
+  const markerPath = `${filePath}.migrated.json`;
+  if (fs.existsSync(markerPath)) {
+    try {
+      const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8')) as Record<string, unknown>;
+      const hashMatches = marker?.verified === true && marker?.contentHash === contentHash;
+      const checkpointMatches = !runtimeCheckpoint
+        || (marker?.checkpointMigrated === true
+          && (marker?.checkpointHash === undefined
+            || marker?.checkpointHash === stableCheckpointHash(runtimeCheckpoint)));
+      migratedMarkerExists = hashMatches && checkpointMatches;
+    } catch {
+      migratedMarkerExists = false;
+    }
+  }
   return {
     filePath,
     sessionKey,
@@ -294,7 +323,8 @@ export async function migrateLegacySessionJsonl(
   sessionKey: string,
   target: {
     importMessages: (messages: Record<string, unknown>[], contentHash: string) => Promise<{ verifiedCount: number }>;
-    saveCheckpoint?: (checkpoint: Record<string, unknown>) => Promise<void>;
+    saveCheckpoint?: (checkpoint: Record<string, unknown>) => Promise<void | { verified?: boolean; checkpointHash?: string }>;
+    readCheckpoint?: () => Promise<Record<string, unknown> | null>;
   },
   options?: { allowPendingToolMigration?: boolean; markMigrated?: boolean },
 ): Promise<LegacySessionMigrationResult> {
@@ -312,19 +342,39 @@ export async function migrateLegacySessionJsonl(
   if (snapshot.pendingToolCalls.length > 0 && !options?.allowPendingToolMigration) {
     throw new Error('LEGACY_CHECKPOINT_RECONCILIATION_REQUIRED');
   }
+  // Fail closed: if a runtime checkpoint exists, a checkpoint writer MUST be supplied
+  // so migration can never silently drop a checkpoint and report verified=true.
+  if (snapshot.runtimeCheckpoint && !target.saveCheckpoint) {
+    throw new Error('LEGACY_CHECKPOINT_WRITER_REQUIRED');
+  }
   const { verifiedCount } = await target.importMessages(snapshot.messages, snapshot.contentHash);
   let checkpointMigrated = false;
+  let checkpointHash: string | null = null;
   if (snapshot.runtimeCheckpoint && target.saveCheckpoint) {
-    await target.saveCheckpoint(snapshot.runtimeCheckpoint);
-    checkpointMigrated = true;
+    checkpointHash = stableCheckpointHash(snapshot.runtimeCheckpoint);
+    const saveResult = await target.saveCheckpoint(snapshot.runtimeCheckpoint);
+    let savedOk = true;
+    if (saveResult && typeof saveResult === 'object') {
+      if (saveResult.verified === false) savedOk = false;
+      if (typeof saveResult.checkpointHash === 'string' && saveResult.checkpointHash !== checkpointHash) {
+        savedOk = false;
+      }
+    }
+    if (savedOk && target.readCheckpoint) {
+      const persisted = await target.readCheckpoint();
+      savedOk = Boolean(persisted && stableCheckpointHash(persisted) === checkpointHash);
+    }
+    checkpointMigrated = savedOk;
   }
-  const verified = verifiedCount >= snapshot.messages.length;
+  const verified = verifiedCount >= snapshot.messages.length
+    && (!snapshot.runtimeCheckpoint || checkpointMigrated);
   if (options?.markMigrated && verified) {
     await fsp.writeFile(
       `${snapshot.filePath}.migrated.json`,
       JSON.stringify({
         sessionKey,
         contentHash: snapshot.contentHash,
+        checkpointHash,
         messageCount: snapshot.messages.length,
         checkpointMigrated,
         migratedAt: new Date().toISOString(),

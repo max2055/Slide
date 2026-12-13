@@ -90,20 +90,37 @@ export class HertzBeatBaselineSource implements BaselineSource {
     let metricUnit = '';
     let staleAfterMs = 300_000;
     let observedDimensionKey: string | undefined;
-    const allPoints: Array<{ time: number; value: number; chunkObserved: boolean }> = [];
+    const allPoints: Array<{ time: number; value: number; chunkObserved: boolean; chunkTruncated: boolean }> = [];
 
-    for (const chunk of chunks) {
+    // Use a queue so any high-frequency chunk that still truncates under the
+    // 8,640-point raw budget can be subdivided (down to 1-hour windows) to
+    // recover exact raw samples before hourly aggregation.
+    const queue: Array<{ from: number; to: number }> = [...chunks];
+    while (queue.length > 0) {
+      const chunk = queue.shift()!;
       let response: Awaited<ReturnType<typeof readInvestigationMetrics>>;
       try {
         response = await this.reader(actor, input.resource, {
           ids: [input.metric],
           window: { from: chunk.from, to: chunk.to },
-          limit: 1440,
+          limit: 8640,
           preserveRaw: true,
         });
       } catch {
         unavailableChunks += 1;
         continue;
+      }
+
+      if (response.truncated && chunk.to - chunk.from > HOUR) {
+        const spanHours = Math.max(2, Math.round((chunk.to - chunk.from) / HOUR));
+        const halfMs = Math.floor(spanHours / 2) * HOUR;
+        if (halfMs >= HOUR && chunk.from + halfMs < chunk.to) {
+          queue.unshift(
+            { from: chunk.from, to: chunk.from + halfMs },
+            { from: chunk.from + halfMs, to: chunk.to },
+          );
+          continue;
+        }
       }
 
       const metric = (response.metrics as Array<Record<string, any>>).find(m => m.id === input.metric);
@@ -129,13 +146,14 @@ export class HertzBeatBaselineSource implements BaselineSource {
       if (observedDimensionKey === undefined) observedDimensionKey = currentDim;
       else if (observedDimensionKey !== currentDim) return stop('series_identity_changed');
 
-      const chunkObserved = metric.coverage === 'observed' && metric.status === 'available' && !response.truncated;
+      const chunkTruncated = Boolean(response.truncated || metric.truncated);
+      const chunkObserved = metric.coverage === 'observed' && metric.status === 'available' && !chunkTruncated;
       const pts: Array<{ time: number; value: number | null }> = Array.isArray(chosenSeries.points)
         ? chosenSeries.points
         : [];
       for (const p of pts) {
         if (p && Number.isFinite(p.time) && typeof p.value === 'number' && Number.isFinite(p.value)) {
-          allPoints.push({ time: p.time, value: p.value, chunkObserved });
+          allPoints.push({ time: p.time, value: p.value, chunkObserved, chunkTruncated });
         }
       }
     }
@@ -170,15 +188,17 @@ export class HertzBeatBaselineSource implements BaselineSource {
     }
 
     // Aggregate observed samples into UTC hourly buckets without inventing missing hours.
-    // Honest per-hour coverage: full 'observed' chunks yield 1.0 when samples exist;
-    // 'partial' chunks compute coverage from observed 5-minute slots (never faking 0.9 for sparse outages).
-    const byHour = new Map<number, { values: number[]; allObserved: boolean; slots: Set<number> }>();
+    // Honest per-hour accuracy & coverage: truncated/decimated chunks MUST be marked
+    // 'estimated' (never 'exact' / qualified); 'partial' chunks compute coverage from
+    // observed 5-minute slots without faking 0.9 on sparse outages.
+    const byHour = new Map<number, { values: number[]; allObserved: boolean; anyTruncated: boolean; slots: Set<number> }>();
     for (const pt of ordered) {
       if (pt.time < from || pt.time >= until) continue;
       const hourStart = Math.floor(pt.time / HOUR) * HOUR;
-      const entry = byHour.get(hourStart) ?? { values: [], allObserved: true, slots: new Set<number>() };
+      const entry = byHour.get(hourStart) ?? { values: [], allObserved: true, anyTruncated: false, slots: new Set<number>() };
       entry.values.push(pt.value);
       if (!pt.chunkObserved) entry.allObserved = false;
+      if (pt.chunkTruncated) entry.anyTruncated = true;
       entry.slots.add(Math.min(11, Math.floor((pt.time - hourStart) / (5 * 60_000))));
       byHour.set(hourStart, entry);
     }
@@ -186,12 +206,18 @@ export class HertzBeatBaselineSource implements BaselineSource {
     const buckets: SemanticBucket[] = [...byHour.entries()]
       .sort(([a], [b]) => a - b)
       .map(([hourStart, entry]) => {
-        const hourCoverage = entry.allObserved ? 1 : Math.min(0.9, Math.round((entry.slots.size / 12) * 1000) / 1000);
+        const hourCoverage = entry.allObserved && !entry.anyTruncated
+          ? 1
+          : Math.min(0.9, Math.round((entry.slots.size / 12) * 1000) / 1000);
         return {
           window: { from: iso(hourStart), to: iso(hourStart + HOUR) },
           value: { encoding: 'float64', value: entry.values.reduce((a, b) => a + b, 0) / entry.values.length },
-          accuracy: 'exact',
-          quality: entry.allObserved ? { status: 'good' } : { status: 'partial', reason: 'gap' },
+          accuracy: entry.anyTruncated ? 'estimated' : 'exact',
+          quality: entry.anyTruncated
+            ? { status: 'partial', reason: 'truncated' }
+            : entry.allObserved
+              ? { status: 'good' }
+              : { status: 'partial', reason: 'gap' },
           coverage: hourCoverage,
           sample_count: entry.values.length,
         };

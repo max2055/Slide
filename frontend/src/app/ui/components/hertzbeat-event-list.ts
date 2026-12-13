@@ -8,9 +8,9 @@ import { workspaceReturnTo } from '../workbench-routing.ts';
 import { safeDashboardReturn } from '../views/dashboard-model.js';
 import { resourceDetailUrl } from './resource-investigation-links.js';
 import {
-  hertzBeatEventsPath, hertzBeatEventUrl, hertzBeatResourceLabel, hertzBeatStatuses, initialEventCursor,
-  monitoringEventTitle, readEventFeed, readHertzBeatEventPage, type EventFeedRow, type EventKind, type EventListStatus,
-  type EventSourceMode, type HertzBeatEvent,
+  hertzBeatEventsPath, hertzBeatEventUrl, hertzBeatResourceLabel, hertzBeatStatuses, hertzBeatSyncNotice,
+  initialEventCursor, monitoringEventTitle, readEventFeed, readHertzBeatEventPage, type EventFeedRow, type EventKind,
+  type EventListStatus, type EventSourceMode, type HertzBeatEvent,
 } from '../controllers/monitoring-events-api.js';
 import './app-card.js';
 import './app-badge.js';
@@ -400,8 +400,8 @@ export class HertzBeatEventList extends LitElement {
             </div>
             ${archive
               ? html`<div class="feed-notice"><app-notice severity="info">以下为迁移前的 Slide 历史归档记录（只读），当前实时监控请切回「当前监控」查看。</app-notice></div>` : nothing}
-            ${!archive && source?.enabled && source.upstreamStatus !== 'fresh' && this.status !== 'other'
-              ? html`<div class="feed-notice"><app-notice severity="warning">监控告警尚未同步或已过期，当前状态待核对。</app-notice></div>` : nothing}
+            ${!archive && this.status !== 'other' && hertzBeatSyncNotice(source)
+              ? html`<div class="feed-notice"><app-notice severity="warning">${hertzBeatSyncNotice(source)}</app-notice></div>` : nothing}
             ${!archive && source?.enabled === false
               ? html`<div class="feed-notice"><app-notice severity="warning" role="alert">监控告警暂不可用。</app-notice></div>` : nothing}
             ${page?.errors.map(error => html`<div class="feed-notice"><app-notice role="alert" severity="warning">${error}</app-notice></div>`)}

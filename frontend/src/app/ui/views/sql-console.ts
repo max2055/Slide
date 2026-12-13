@@ -864,6 +864,17 @@ export class SqlConsolePage extends LitElement {
     return this.activeTab?.editorView?.state.doc.toString() || "";
   }
 
+  private getExecutionSQL(): string {
+    const state = this.activeTab?.editorView?.state;
+    if (!state) return "";
+    const main = state.selection?.main;
+    if (main && !main.empty && typeof state.sliceDoc === 'function') {
+      const selected = state.sliceDoc(main.from, main.to).trim();
+      if (selected) return selected;
+    }
+    return state.doc.toString();
+  }
+
   private setSQL(sql: string) {
     const editor = this.activeTab?.editorView;
     if (!editor) return;
@@ -1164,7 +1175,7 @@ export class SqlConsolePage extends LitElement {
 
   private async _execute() {
     if (!this._canQuery || this.loading) return;
-    const sql = this.getSQL().trim();
+    const sql = this.getExecutionSQL().trim();
     if (!sql) return;
     // Pin execution target (tab, instance, database, SQL version, target epoch) at
     // initiation so edits or instance/database switches never misroute results or approvals.
@@ -1256,7 +1267,7 @@ export class SqlConsolePage extends LitElement {
         method: "POST",
         headers,
         signal: binding?.signal,
-        body: JSON.stringify({ sql, database: targetDatabase || undefined }),
+        body: JSON.stringify({ sql, database: targetDatabase || undefined, policy_write: true }),
       });
       const data = await res.json().catch(() => null);
       if (res.status === 409 && (data?.executionState === 'unknown' || data?.reasonCode === 'OPERATION_ALREADY_EXISTS') && data?.operationId) {
@@ -1310,7 +1321,7 @@ export class SqlConsolePage extends LitElement {
     // Refuse to confirm if the editor SQL, selected instance, or selected database
     // no longer matches the immutable snapshot bound when the approval was submitted.
     if (approval) {
-      const currentSql = this.getSQL().trim();
+      const currentSql = this.getExecutionSQL().trim();
       const targetDrifted = approval.sourceInstanceId !== this.selectedId
         || (approval.sourceDatabase ?? '') !== this.selectedDatabase
         || (typeof approval.sqlText === 'string' && approval.sqlText !== currentSql)
@@ -1389,13 +1400,27 @@ export class SqlConsolePage extends LitElement {
     binding?: { pinnedEpoch?: number; pinnedSqlVersion?: number; execSeq?: number; idempotencyKey?: string; signal?: AbortSignal },
   ) {
     const sourceLabel = this._formatSourceLabel(targetInstanceName, targetDatabase, targetInstanceId);
+    const approvalHeaders: Record<string, string> = { ...this._headers() };
+    if (binding?.idempotencyKey) {
+      approvalHeaders['Idempotency-Key'] = `approval-${binding.idempotencyKey}`;
+    }
     try {
       const res = await authFetch("/api/approval/submit", {
-        method: "POST", headers: this._headers(),
+        method: "POST",
+        headers: approvalHeaders,
         signal: binding?.signal,
         body: JSON.stringify({ instance_id: targetInstanceId, sql_text: sql, database_name: targetDatabase || undefined }),
       });
       const data = await res.json().catch(() => null);
+      if (res.status === 409 && data?.reasonCode === 'OPERATION_ALREADY_EXISTS' && data?.operationId) {
+        this._recordUnknownReceipt(targetTabId, {
+          operationId: String(data.operationId),
+          sourceLabel,
+          sqlText: sql,
+          message: `相同审批请求已登记（当前状态：${data.state ?? 'unknown'}），请按操作号核对审批列表，勿重复提交。`,
+        });
+        return;
+      }
       if (!this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion)) {
         return;
       }
@@ -1417,6 +1442,7 @@ export class SqlConsolePage extends LitElement {
         if (targetTab) {
           targetTab.approvalResult = approvalNotice;
           targetTab.error = null;
+          targetTab.idempotencyBinding = undefined;
           this.tabs = [...this.tabs];
         } else if (!this.tabs.length) {
           this.approvalResult = approvalNotice;
@@ -1429,7 +1455,11 @@ export class SqlConsolePage extends LitElement {
     } catch (e: any) {
       if (binding?.signal?.aborted || e?.name === 'AbortError') return;
       if (!this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion)) return;
-      this._setTabError(targetTabId, `未提交审批：${e?.message || '网络请求异常'}`, sourceLabel);
+      this._setTabError(
+        targetTabId,
+        `审批提交结果未知（${e?.message || '网络请求异常'}），请先核对审批列表；若重试将复用原幂等键，不会重复创建审批单`,
+        sourceLabel,
+      );
     }
   }
 
@@ -1749,7 +1779,7 @@ export class SqlConsolePage extends LitElement {
 
   private async _fetchExplain() {
     if (!this._canQuery || this.explainLoading) return;
-    const sql = this.getSQL().trim();
+    const sql = this.getExecutionSQL().trim();
     if (!sql) return;
     const instance = this.instances.find(i => i.id === this.selectedId);
     const read = new AbortController();

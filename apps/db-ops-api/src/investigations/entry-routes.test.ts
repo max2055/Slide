@@ -121,3 +121,34 @@ it('31-day resource entry without metric passes a bounded bucket_ms to injected 
     expect(r.json()).toMatchObject({ modelInvoked: false, facts: [{ resource: { type: 'server', id: 1 } }] });
   } finally { await app.close(); }
 });
+
+it('selects profileVersion 5 for new single-MySQL drafts while leaving non-MySQL drafts on default profile (P1 #07)', async () => {
+  vi.spyOn(snapshots, 'databaseMonitoringApp').mockResolvedValueOnce('mysql');
+  const f = await setup();
+  try {
+    const r = await f.app.inject({
+      method: 'POST',
+      url: '/api/investigations/drafts',
+      payload: context,
+      headers: { 'idempotency-key': 'single-mysql-v5' },
+    });
+    expect(r.statusCode).toBe(200);
+    expect(f.create.mock.calls[0][3]).toMatchObject({
+      idempotencyKey: 'single-mysql-v5',
+      profileVersion: 5,
+    });
+  } finally { await f.app.close(); }
+
+  vi.spyOn(snapshots, 'databaseMonitoringApp').mockResolvedValueOnce('postgresql');
+  const pg = await setup();
+  try {
+    const r = await pg.app.inject({
+      method: 'POST',
+      url: '/api/investigations/drafts',
+      payload: context,
+      headers: { 'idempotency-key': 'single-pg-default' },
+    });
+    expect(r.statusCode).toBe(200);
+    expect(pg.create.mock.calls[0][3].profileVersion).toBe(3);
+  } finally { await pg.app.close(); }
+});

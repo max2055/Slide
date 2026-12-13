@@ -344,4 +344,29 @@ describe("event center navigation", () => {
     expect(request.mock.calls.some(([path]) => path.startsWith('/api/alerts?'))).toBe(false);
     expect(list().querySelector('[aria-label="记录来源"]')).toBeNull();
   });
+
+  it('distinguishes incomplete pagination backfill, stale sync, and unavailable upstream (P1 #11)', async () => {
+    const cases = [
+      { upstreamStatus: 'stale', scanStatus: 'incomplete', expected: '正在补扫历史分页' },
+      { upstreamStatus: 'stale', scanStatus: 'complete', expected: '同步存在延迟' },
+      { upstreamStatus: 'unavailable', scanStatus: 'unavailable', expected: '监控上游暂不可用' },
+    ] as const;
+    for (const c of cases) {
+      vi.restoreAllMocks();
+      vi.spyOn(api, 'authFetch').mockResolvedValue(Response.json({
+        enabled: true,
+        sourceId: 'hb-main',
+        upstreamStatus: c.upstreamStatus,
+        scanStatus: c.scanStatus,
+        lastSuccessAt: 1_000,
+        lastCompleteAt: c.scanStatus === 'complete' ? 1_000 : null,
+        nextOffset: null,
+        items: [],
+      }));
+      const element = await renderAt('/events?view=active');
+      const listRoot = element.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
+      await vi.waitFor(() => expect(listRoot.querySelector('app-notice')?.textContent).toContain(c.expected));
+      element.remove();
+    }
+  });
 });

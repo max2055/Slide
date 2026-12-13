@@ -41,7 +41,7 @@ export async function readInvestigationMetrics(actor: ActorContext, resource: Re
   const definitions = describeHertzBeatMetrics(binding.app, binding.historyFromMs !== undefined);
   const requested = selection.ids ? [...new Set(selection.ids)] : definitions.map(definition => definition.id);
   const selected = requested.slice(0, 8);
-  const maxAllowedLimit = selection.preserveRaw ? 1440 : 100;
+  const maxAllowedLimit = selection.preserveRaw ? 10_000 : 100;
   const rowLimit = Math.min(maxAllowedLimit, Math.max(1, selection.limit ?? (selection.window || selection.range ? 60 : 20)));
   let rowsLeft = rowLimit;
   let truncated = selected.length < requested.length;
@@ -70,20 +70,34 @@ export async function readInvestigationMetrics(actor: ActorContext, resource: Re
         const series = selection.seriesIndex === undefined ? result.series : result.series.slice(selection.seriesIndex, selection.seriesIndex + 1);
         if (!series.length && totalSeries && selection.seriesIndex !== undefined) throw new Error('SERIES_INDEX_UNAVAILABLE');
         const budget = Math.max(1, Math.floor(rowsLeft / (selected.length - index)));
-        const projectedResult = projectMetricSeries(series, {
-          maxTotalPoints: budget,
-          focus: selection.focus ?? 'balanced',
-          threshold: selection.threshold,
-          window: window ? { from: from!, to: window.to } : undefined,
-        });
-        rowsLeft -= projectedResult.totalOutputPoints;
-        if (projectedResult.truncated) truncated = true;
-        const projected = projectedResult.series;
+        const rawTotalPoints = series.reduce((sum, entry) => sum + entry.points.length, 0);
+        let projected: Array<{ dimension?: string | null; points: Array<{ time: number; value: number | null }>; [key: string]: unknown }>;
+        let omittedSeriesCount = 0;
+        if (selection.preserveRaw && rawTotalPoints <= budget) {
+          // Exact raw preservation for baseline aggregation: bypass lossy projection
+          // completely when the raw series fits inside the requested point budget.
+          projected = series.map(entry => ({
+            ...entry,
+            points: entry.points,
+          }));
+          rowsLeft -= rawTotalPoints;
+        } else {
+          const projectedResult = projectMetricSeries(series, {
+            maxTotalPoints: budget,
+            focus: selection.focus ?? 'balanced',
+            threshold: selection.threshold,
+            window: window ? { from: from!, to: window.to } : undefined,
+          });
+          rowsLeft -= projectedResult.totalOutputPoints;
+          if (projectedResult.truncated) truncated = true;
+          omittedSeriesCount = projectedResult.omittedSeriesCount;
+          projected = projectedResult.series;
+        }
         const hasSamples = projected.some(entry => entry.points.some(point => point.value !== null));
         const sampleStatus = result.status === 'available' ? !hasSamples ? 'empty' : clipped ? 'partial' : 'available' : result.status;
         const partial = sampleStatus === 'partial' && clipped;
         metrics.push({ ...definition, status: sampleStatus, series: projected,
-          ...(projectedResult.omittedSeriesCount > 0 ? { omittedSeriesCount: projectedResult.omittedSeriesCount } : {}),
+          ...(omittedSeriesCount > 0 ? { omittedSeriesCount } : {}),
           ...('coverage' in result ? { coverage: partial ? 'partial' : result.coverage } : {}),
           ...(partial ? { reason: 'HERTZBEAT_WINDOW_CLIPPED_TO_BINDING' } : 'reason' in result ? { reason: result.reason } : {}),
           ...(selection.seriesIndex !== undefined ? { totalSeries, seriesIndex: selection.seriesIndex } : {}) });

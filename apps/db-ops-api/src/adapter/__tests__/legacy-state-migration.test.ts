@@ -195,15 +195,52 @@ describe('legacy file-to-MySQL migration & checkpoint reconciliation guard (P1 #
       importMessages: async (msgs) => ({ verifiedCount: msgs.length }),
     })).rejects.toThrow('LEGACY_CHECKPOINT_RECONCILIATION_REQUIRED');
 
-    // Explicit reconciliation during maintenance window migrates & writes marker
+    // Explicit allowPendingToolMigration without saveCheckpoint MUST fail closed and write no marker
+    await expect(migrateLegacySessionJsonl(workspace, sessionKey, {
+      importMessages: async (msgs) => ({ verifiedCount: msgs.length }),
+    }, { allowPendingToolMigration: true, markMigrated: true })).rejects.toThrow('LEGACY_CHECKPOINT_WRITER_REQUIRED');
+    expect(inspectLegacyPendingCheckpoint(workspace, sessionKey)?.pendingToolCalls).toHaveLength(1);
+
+    // Mismatched read-back checkpoint content must report verified=false and write no marker
+    const mismatch = await migrateLegacySessionJsonl(workspace, sessionKey, {
+      importMessages: async (msgs) => ({ verifiedCount: msgs.length }),
+      saveCheckpoint: async () => {},
+      readCheckpoint: async () => ({ phase: 'wrong_phase' }),
+    }, { allowPendingToolMigration: true, markMigrated: true });
+    expect(mismatch).toMatchObject({ found: true, checkpointMigrated: false, verified: false });
+    expect(inspectLegacyPendingCheckpoint(workspace, sessionKey)?.pendingToolCalls).toHaveLength(1);
+
+    // Explicit reconciliation with verified checkpoint round-trip writes hash-bound marker
     let savedCp: Record<string, unknown> | null = null;
     const migrated = await migrateLegacySessionJsonl(workspace, sessionKey, {
       importMessages: async (msgs) => ({ verifiedCount: msgs.length }),
-      saveCheckpoint: async (cp) => { savedCp = cp; },
+      saveCheckpoint: async (cp) => { savedCp = structuredClone(cp); },
+      readCheckpoint: async () => savedCp,
     }, { allowPendingToolMigration: true, markMigrated: true });
     expect(migrated).toMatchObject({ found: true, messageCount: 1, checkpointMigrated: true, verified: true });
     expect(savedCp).toMatchObject({ phase: 'awaiting_tools' });
-    // After marker is written, live guard no longer treats it as unmigrated
+    // After verified marker is written, live guard matches contentHash and allows execution
     expect(inspectLegacyPendingCheckpoint(workspace, sessionKey)).toBeNull();
+
+    // Mutating the legacy source checkpoint MUST invalidate the old marker immediately
+    const updatedLines = [
+      lines[0],
+      JSON.stringify({
+        _type: 'session',
+        __meta__: true,
+        sessionKey,
+        metadata: {
+          runtime_checkpoint: {
+            phase: 'awaiting_tools',
+            runtime_request_key: 'old-req-key',
+            pendingToolCalls: [{ id: 'tc-2-changed', type: 'function', function: { name: 'query_metrics', arguments: '{}' } }],
+          },
+        },
+      }),
+    ];
+    await fsp.writeFile(filePath, updatedLines.join('\n') + '\n', 'utf8');
+    const redetected = inspectLegacyPendingCheckpoint(workspace, sessionKey);
+    expect(redetected?.pendingToolCalls).toHaveLength(1);
+    expect((redetected?.pendingToolCalls[0] as any)?.id).toBe('tc-2-changed');
   });
 });

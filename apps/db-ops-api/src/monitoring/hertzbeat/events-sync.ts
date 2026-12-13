@@ -45,8 +45,8 @@ export const configuredRules = async (options: HertzBeatEventOptions, executor?:
   options.rules ?? readAlertRuleBindings(options.sourceId, await platformManagedBindings(options.bindings, executor));
 
 export async function readHertzBeatEventStatus(pool: Pool, sourceId: string, now?: number): Promise<HertzBeatEventSyncStatus> {
-  const { upstreamStatus, lastSuccessAt } = await readHertzBeatSyncObservation(pool, sourceId, now);
-  return { upstreamStatus, lastSuccessAt };
+  const { upstreamStatus, lastSuccessAt, lastCompleteAt, scanStatus } = await readHertzBeatSyncObservation(pool, sourceId, now);
+  return { upstreamStatus, lastSuccessAt, lastCompleteAt, scanStatus };
 }
 
 export async function readHertzBeatSyncObservation(pool: Pool, sourceId: string, now?: number) {

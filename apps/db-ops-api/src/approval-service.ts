@@ -10,9 +10,13 @@ import { dispatchOrReuse } from './ai-agent-bridge.js';
 import {
   hashApprovedSql,
   hashApprovalTargetIdentity,
+  isSqlWorkbenchWriteEnabled,
 } from './security/approval-execution-authorizer.js';
 import { actorContextService } from './auth/actor-context.js';
 import { hasInstanceAccess } from './auth/require-instance-access.js';
+import { hasPermission } from './auth/require-permission.js';
+
+export { isSqlWorkbenchWriteEnabled };
 import { classifySql, hasUnsafeWriteFeatures } from './sql-validator.js';
 import { OperationRetryUnavailableError } from './operations/operation-service.js';
 import type { Operation } from './operations/types.js';
@@ -77,26 +81,6 @@ const RISK_RANK: Record<ApprovalRiskLevel, number> = {
   high: 2,
   critical: 3,
 };
-
-/**
- * Per-driver opt-in gate for new SQL Workbench write paths (§4 3B, §6.2).
- * Closed by default for every driver until its formal P0 acceptance is complete.
- * Enable explicitly via SLIDE_SQL_WORKBENCH_WRITE_DRIVERS=mysql (comma-separated).
- */
-export function isSqlWorkbenchWriteEnabled(
-  dbType: string,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): boolean {
-  const raw = env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
-  if (!raw || !raw.trim()) return false;
-  const normalized = String(dbType || '').trim().toLowerCase();
-  if (!normalized) return false;
-  return raw
-    .split(',')
-    .map(v => v.trim().toLowerCase())
-    .filter(Boolean)
-    .includes(normalized);
-}
 
 const MAX_LOW_RISK_INSERT_ROWS = 1;
 const MAX_LOW_RISK_IN_LIST_ITEMS = 50;
@@ -375,10 +359,33 @@ class ApprovalService {
   private getPool() { return dbConnection.getPool(); }
 
   async createRollbackRetry(connection: ApprovalRetryConnection, previous: Operation, operationId: string): Promise<number> {
+    const [prevRows] = await connection.query(
+      `SELECT a.instance_id, a.target_database, a.target_identity_hash,
+              d.db_type, d.host, d.port, d.username, d.database_name, d.lifecycle_state
+       FROM approval_requests a
+       JOIN database_instances d ON d.id = a.instance_id AND d.lifecycle_state = 'available'
+       WHERE a.id = ? AND a.operation_id = ? AND a.submitted_by = ? AND a.instance_id = ? AND a.status = 'execution_failed'`,
+      [previous.approvalId, previous.id, previous.actorId, Number(previous.resource.id)],
+    );
+    const prev = Array.isArray(prevRows) ? prevRows[0] : undefined;
+    if (!prev || !prev.target_identity_hash) {
+      throw new OperationRetryUnavailableError('Approval retry requires bound target identity');
+    }
+    const liveHash = hashApprovalTargetIdentity({
+      dbType: prev.db_type,
+      host: prev.host ?? '',
+      port: prev.port ?? 0,
+      username: prev.username ?? '',
+      instanceDefaultDatabase: prev.database_name || null,
+      effectiveDatabase: prev.target_database || prev.database_name || null,
+    });
+    if (liveHash !== String(prev.target_identity_hash)) {
+      throw new OperationRetryUnavailableError('Approval retry target identity drifted');
+    }
     const [result] = await connection.query(
       `INSERT INTO approval_requests
-        (instance_id,sql_text,sql_hash,risk_level,ai_recommendation,status,submitted_by,target_database,operation_id)
-       SELECT a.instance_id,a.sql_text,a.sql_hash,a.risk_level,a.ai_recommendation,'pending',a.submitted_by,a.target_database,?
+        (instance_id,sql_text,sql_hash,risk_level,ai_recommendation,status,submitted_by,target_database,target_identity_hash,authorization_source,operation_id)
+       SELECT a.instance_id,a.sql_text,a.sql_hash,a.risk_level,a.ai_recommendation,'pending',a.submitted_by,a.target_database,a.target_identity_hash,'human_approval',?
        FROM approval_requests a
        JOIN database_instances d ON d.id = a.instance_id AND d.lifecycle_state = 'available'
        JOIN sql_execution_intents i ON i.approval_request_id = a.id
@@ -386,7 +393,7 @@ class ApprovalService {
          AND i.instance_id = a.instance_id AND i.reviewer_id = a.reviewed_by
          AND CAST(COALESCE(i.target_database, '') AS BINARY) = CAST(COALESCE(a.target_database, '') AS BINARY)
        WHERE a.id = ? AND a.operation_id = ? AND a.submitted_by = ? AND a.instance_id = ?
-         AND a.status = 'execution_failed' AND i.state = 'rolled_back'
+         AND a.status = 'execution_failed' AND a.target_identity_hash IS NOT NULL AND i.state = 'rolled_back'
          AND CAST(i.sql_text AS BINARY) = CAST(a.sql_text AS BINARY)`,
       [operationId, previous.approvalId, previous.id, previous.actorId, Number(previous.resource.id)],
     );
@@ -456,20 +463,17 @@ class ApprovalService {
     if (!pool) return { requires_approval: true, risk_level: riskLevel, ai_recommendation: aiRecommendation };
 
     const resolvedTarget = await this.resolveTargetBinding(pool, instance_id, target_database);
-    const persistedTargetDb = resolvedTarget ? resolvedTarget.effectiveDatabase : (target_database || null);
-    const targetIdentityHash = resolvedTarget ? resolvedTarget.identityHash : null;
+    if (!resolvedTarget) {
+      throw new Error('SQL_TARGET_IDENTITY_UNAVAILABLE');
+    }
+    const persistedTargetDb = resolvedTarget.effectiveDatabase;
+    const targetIdentityHash = resolvedTarget.identityHash;
 
-    const [result] = targetIdentityHash
-      ? await pool.execute(
-          `INSERT INTO approval_requests (instance_id, sql_text, sql_hash, risk_level, ai_recommendation, status, submitted_by, target_database, target_identity_hash, authorization_source, operation_id)
-           VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, 'human_approval', ?)`,
-          [instance_id, sql_text, sqlHash, riskLevel, aiRecommendation ? JSON.stringify(aiRecommendation) : null, submitted_by || null, persistedTargetDb, targetIdentityHash, operation_id ?? null],
-        ) as any
-      : await pool.execute(
-          `INSERT INTO approval_requests (instance_id, sql_text, sql_hash, risk_level, ai_recommendation, status, submitted_by, target_database, operation_id)
-           VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-          [instance_id, sql_text, sqlHash, riskLevel, aiRecommendation ? JSON.stringify(aiRecommendation) : null, submitted_by || null, persistedTargetDb, operation_id ?? null],
-        ) as any;
+    const [result] = await pool.execute(
+      `INSERT INTO approval_requests (instance_id, sql_text, sql_hash, risk_level, ai_recommendation, status, submitted_by, target_database, target_identity_hash, authorization_source, operation_id)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, 'human_approval', ?)`,
+      [instance_id, sql_text, sqlHash, riskLevel, aiRecommendation ? JSON.stringify(aiRecommendation) : null, submitted_by || null, persistedTargetDb, targetIdentityHash, operation_id ?? null],
+    ) as any;
 
     const requestId = (result as any).insertId;
 
@@ -528,10 +532,26 @@ class ApprovalService {
     const req = rows[0] as ApprovalRequest;
     if (!req) return { success: false, error: '审批请求不存在或已处理' };
 
-    // Before claiming or dispatching, verify bound target identity (host/port/user/default DB)
-    // and live reviewer write permission when target_identity_hash was captured at submission.
-    if (review.execute_after_approve !== false && req.target_identity_hash) {
-      const liveTarget = await this.resolveTargetBinding(pool, req.instance_id, req.target_database || undefined);
+    // Before claiming or dispatching, enforce fail-closed target binding,
+    // real-time per-driver write gate, and live reviewer write permission.
+    let liveTarget: { effectiveDatabase: string | null; identityHash: string; dbType: string } | null = null;
+    if (review.execute_after_approve !== false) {
+      if (!req.target_identity_hash) {
+        return {
+          success: false,
+          error: 'SQL_TARGET_BINDING_REQUIRED',
+          execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'SQL_TARGET_BINDING_REQUIRED' },
+        };
+      }
+      try {
+        liveTarget = await this.resolveTargetBinding(pool, req.instance_id, req.target_database || undefined);
+      } catch {
+        return {
+          success: false,
+          error: 'SQL_TARGET_IDENTITY_UNAVAILABLE',
+          execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'SQL_TARGET_IDENTITY_UNAVAILABLE' },
+        };
+      }
       if (!liveTarget || liveTarget.identityHash !== req.target_identity_hash) {
         return {
           success: false,
@@ -539,15 +559,19 @@ class ApprovalService {
           execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'SQL_TARGET_IDENTITY_DRIFT' },
         };
       }
-      if (review.reviewed_by) {
-        const liveActor = await actorContextService.loadActiveActor(review.reviewed_by).catch(() => null);
-        if (liveActor && !hasInstanceAccess(liveActor, req.instance_id, 'read-write')) {
-          return {
-            success: false,
-            error: 'INSTANCE_SCOPE_REVOKED',
-            execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'INSTANCE_SCOPE_REVOKED' },
-          };
-        }
+      if (!isSqlWorkbenchWriteEnabled(liveTarget.dbType)) {
+        return {
+          success: false,
+          error: 'SQL_WORKBENCH_WRITE_DISABLED',
+          execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'SQL_WORKBENCH_WRITE_DISABLED' },
+        };
+      }
+      if (!review.reviewed_by || !(await this.hasLiveActorWritePermission(review.reviewed_by, req.instance_id, 'approval:approve'))) {
+        return {
+          success: false,
+          error: 'INSTANCE_SCOPE_REVOKED',
+          execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'INSTANCE_SCOPE_REVOKED' },
+        };
       }
     }
 
@@ -568,18 +592,27 @@ class ApprovalService {
       if (review.execute_after_approve !== false) {
         stage = 'operation_start';
         await lifecycle?.onExecutionStarted?.(req);
-        stage = 'sql_execution';
-        executorEntered = true;
-        execResult = await sqlExecutor.executeSql(req.instance_id, req.sql_text, {
-          userId: String(review.reviewed_by || ''),
-          username: 'dba-approver',
-          database: req.target_database || undefined,
-          approvalGrant: {
-            approvalRequestId: requestId,
-            operationId: req.operation_id || '',
-            reviewerId: Number(review.reviewed_by || 0),
-          },
-        });
+        const gateReason = !liveTarget || !isSqlWorkbenchWriteEnabled(liveTarget.dbType)
+          ? 'SQL_WORKBENCH_WRITE_DISABLED'
+          : (!review.reviewed_by || !(await this.hasLiveActorWritePermission(review.reviewed_by, req.instance_id, 'approval:approve')))
+            ? 'INSTANCE_SCOPE_REVOKED'
+            : null;
+        if (gateReason) {
+          execResult = { success: false, executionState: 'not_started', retryable: false, error: gateReason };
+        } else {
+          stage = 'sql_execution';
+          executorEntered = true;
+          execResult = await sqlExecutor.executeSql(req.instance_id, req.sql_text, {
+            userId: String(review.reviewed_by || ''),
+            username: 'dba-approver',
+            database: req.target_database || undefined,
+            approvalGrant: {
+              approvalRequestId: requestId,
+              operationId: req.operation_id || '',
+              reviewerId: Number(review.reviewed_by || 0),
+            },
+          });
+        }
         stage = 'outcome_persistence';
         if (execResult.executionState === 'unknown') {
           // Keep approval and operation claimed. A failed audit is not a rollback.
@@ -620,7 +653,7 @@ class ApprovalService {
       const success = execResult ? execResult.success : true;
       stage = 'operation_completion';
       await lifecycle?.onCompleted?.(req, { success, error: execResult?.error }, review.execute_after_approve !== false);
-      return { success, execution_result: execResult };
+      return { success, ...(success ? {} : { error: execResult?.error }), execution_result: execResult };
     } catch (error) {
       // Once the executor was entered, a thrown error is not proof that SQL was
       // never sent. Even a successful driver result needs reconciliation if its
@@ -708,33 +741,52 @@ class ApprovalService {
     return rows[0] || null;
   }
 
+  private async hasLiveActorWritePermission(
+    actorId: number,
+    instanceId: number,
+    requiredPerm: 'approval:approve' | 'instance:query',
+  ): Promise<boolean> {
+    if (!Number.isInteger(actorId) || actorId <= 0) return false;
+    try {
+      const liveActor = await actorContextService.loadActiveActor(actorId);
+      if (!liveActor) return false;
+      const perms = new Set(liveActor.permissions);
+      return hasPermission(perms, requiredPerm) && hasInstanceAccess(liveActor, instanceId, 'read-write');
+    } catch {
+      return false;
+    }
+  }
+
   private async resolveTargetBinding(
     pool: ReturnType<ApprovalService['getPool']>,
     instanceId: number,
     explicitTargetDatabase?: string,
   ): Promise<{ effectiveDatabase: string | null; identityHash: string; dbType: string } | null> {
-    if (!pool || typeof (pool as any).query !== 'function') return null;
+    if (!pool || typeof (pool as any).query !== 'function') {
+      throw new Error('SQL_TARGET_IDENTITY_UNAVAILABLE');
+    }
+    let res: any;
     try {
-      const res = await (pool as any).query(
+      res = await (pool as any).query(
         'SELECT id, db_type, host, port, username, database_name, lifecycle_state FROM database_instances WHERE id = ?',
         [instanceId],
       );
-      const inst = Array.isArray(res?.[0]) ? res[0][0] : undefined;
-      if (!inst || !inst.db_type) return null;
-      if (inst.lifecycle_state && inst.lifecycle_state !== 'available') return null;
-      const effectiveDatabase = explicitTargetDatabase || inst.database_name || null;
-      const identityHash = hashApprovalTargetIdentity({
-        dbType: inst.db_type,
-        host: inst.host ?? '',
-        port: inst.port ?? 0,
-        username: inst.username ?? '',
-        instanceDefaultDatabase: inst.database_name || null,
-        effectiveDatabase,
-      });
-      return { effectiveDatabase, identityHash, dbType: String(inst.db_type) };
     } catch {
-      return null;
+      throw new Error('SQL_TARGET_IDENTITY_UNAVAILABLE');
     }
+    const inst = Array.isArray(res?.[0]) ? res[0][0] : undefined;
+    if (!inst || !inst.db_type) return null;
+    if (inst.lifecycle_state && inst.lifecycle_state !== 'available') return null;
+    const effectiveDatabase = explicitTargetDatabase || inst.database_name || null;
+    const identityHash = hashApprovalTargetIdentity({
+      dbType: inst.db_type,
+      host: inst.host ?? '',
+      port: inst.port ?? 0,
+      username: inst.username ?? '',
+      instanceDefaultDatabase: inst.database_name || null,
+      effectiveDatabase,
+    });
+    return { effectiveDatabase, identityHash, dbType: String(inst.db_type) };
   }
 
   /**
@@ -822,9 +874,39 @@ class ApprovalService {
     const pool = this.getPool();
     if (!pool) return { success: false, error: '数据库未连接' };
 
-    const resolvedTarget = await this.resolveTargetBinding(pool, data.instance_id, data.target_database);
-    const persistedTargetDb = resolvedTarget ? resolvedTarget.effectiveDatabase : (data.target_database || null);
-    const targetIdentityHash = resolvedTarget ? resolvedTarget.identityHash : null;
+    let resolvedTarget: { effectiveDatabase: string | null; identityHash: string; dbType: string } | null = null;
+    try {
+      resolvedTarget = await this.resolveTargetBinding(pool, data.instance_id, data.target_database);
+    } catch {
+      return {
+        success: false,
+        error: 'SQL_TARGET_IDENTITY_UNAVAILABLE',
+        execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'SQL_TARGET_IDENTITY_UNAVAILABLE' },
+      };
+    }
+    if (!resolvedTarget) {
+      return {
+        success: false,
+        error: 'SQL_TARGET_IDENTITY_UNAVAILABLE',
+        execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'SQL_TARGET_IDENTITY_UNAVAILABLE' },
+      };
+    }
+    if (!isSqlWorkbenchWriteEnabled(resolvedTarget.dbType)) {
+      return {
+        success: false,
+        error: `SQL_WORKBENCH_WRITE_DISABLED:${resolvedTarget.dbType}`,
+        execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'SQL_WORKBENCH_WRITE_DISABLED' },
+      };
+    }
+    if (!(await this.hasLiveActorWritePermission(data.actor_id, data.instance_id, 'instance:query'))) {
+      return {
+        success: false,
+        error: 'INSTANCE_SCOPE_REVOKED',
+        execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'INSTANCE_SCOPE_REVOKED' },
+      };
+    }
+    const persistedTargetDb = resolvedTarget.effectiveDatabase;
+    const targetIdentityHash = resolvedTarget.identityHash;
 
     const sqlHash = hashApprovedSql(data.sql_text);
     const policyMeta = {
@@ -833,38 +915,22 @@ class ApprovalService {
       reason: policy.reason,
       actor_id: data.actor_id,
     };
-    const [inserted] = targetIdentityHash
-      ? await pool.execute(
-          `INSERT INTO approval_requests
-            (instance_id, sql_text, sql_hash, risk_level, ai_recommendation, status, submitted_by, reviewed_by, review_notes, target_database, target_identity_hash, authorization_source, operation_id)
-           VALUES (?, ?, ?, 'low', ?, 'executing', ?, NULL, ?, ?, ?, 'policy_low_risk', ?)`,
-          [
-            data.instance_id,
-            data.sql_text,
-            sqlHash,
-            JSON.stringify(policyMeta),
-            data.actor_id,
-            `POLICY_LOW_RISK:${policy.policyVersion}`,
-            persistedTargetDb,
-            targetIdentityHash,
-            data.operation_id,
-          ],
-        ) as any
-      : await pool.execute(
-          `INSERT INTO approval_requests
-            (instance_id, sql_text, sql_hash, risk_level, ai_recommendation, status, submitted_by, reviewed_by, review_notes, target_database, operation_id)
-           VALUES (?, ?, ?, 'low', ?, 'executing', ?, NULL, ?, ?, ?)`,
-          [
-            data.instance_id,
-            data.sql_text,
-            sqlHash,
-            JSON.stringify(policyMeta),
-            data.actor_id,
-            `POLICY_LOW_RISK:${policy.policyVersion}`,
-            persistedTargetDb,
-            data.operation_id,
-          ],
-        ) as any;
+    const [inserted] = await pool.execute(
+      `INSERT INTO approval_requests
+        (instance_id, sql_text, sql_hash, risk_level, ai_recommendation, status, submitted_by, reviewed_by, review_notes, target_database, target_identity_hash, authorization_source, operation_id)
+       VALUES (?, ?, ?, 'low', ?, 'executing', ?, NULL, ?, ?, ?, 'policy_low_risk', ?)`,
+      [
+        data.instance_id,
+        data.sql_text,
+        sqlHash,
+        JSON.stringify(policyMeta),
+        data.actor_id,
+        `POLICY_LOW_RISK:${policy.policyVersion}`,
+        persistedTargetDb,
+        targetIdentityHash,
+        data.operation_id,
+      ],
+    ) as any;
     const requestId = Number(inserted?.insertId);
     if (!Number.isSafeInteger(requestId) || requestId <= 0) {
       return { success: false, error: '无法持久化策略授权记录' };

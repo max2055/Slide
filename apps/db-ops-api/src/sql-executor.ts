@@ -11,6 +11,7 @@ import { dbConnection } from './db-connection.js';
 import {
   authorizeApprovedSqlExecution,
   hashApprovalTargetIdentity,
+  isSqlWorkbenchWriteEnabled,
   type ApprovalExecutionGrant,
 } from './security/approval-execution-authorizer.js';
 import { securityEventService } from './security/security-event-service.js';
@@ -809,32 +810,33 @@ class SqlExecutor {
       const pool = dbConnection.getPool();
       if (!pool || !context?.approvalGrant) return false;
       let resolvedHash = targetIdentityHash;
-      if (resolvedHash === undefined) {
+      let requireTargetBinding = false;
+      if (resolvedHash === undefined && typeof (pool as any).query === 'function') {
+        requireTargetBinding = true;
         try {
           const [instRows] = await (pool as any).query(
             'SELECT db_type, host, port, username, database_name, lifecycle_state FROM database_instances WHERE id = ?',
             [instanceId],
           );
           const inst = Array.isArray(instRows) ? instRows[0] : undefined;
-          if (inst) {
-            if (inst.lifecycle_state && inst.lifecycle_state !== 'available') return false;
-            resolvedHash = hashApprovalTargetIdentity({
-              dbType: inst.db_type,
-              host: inst.host,
-              port: inst.port,
-              username: inst.username,
-              instanceDefaultDatabase: inst.database_name || null,
-              effectiveDatabase: context.database || inst.database_name || null,
-            });
-          }
+          if (!inst || (inst.lifecycle_state && inst.lifecycle_state !== 'available')) return false;
+          if (!isSqlWorkbenchWriteEnabled(String(inst.db_type || ''))) return false;
+          resolvedHash = hashApprovalTargetIdentity({
+            dbType: inst.db_type,
+            host: inst.host,
+            port: inst.port,
+            username: inst.username,
+            instanceDefaultDatabase: inst.database_name || null,
+            effectiveDatabase: context.database || inst.database_name || null,
+          });
         } catch {
-          // Minimal test schemas without database_instances rely on approval_requests checks.
+          return false;
         }
       }
       approvalAuthorized = Boolean(await authorizeApprovedSqlExecution(
         pool as any,
         context.approvalGrant,
-        { instanceId, sql, targetIdentityHash: resolvedHash },
+        { instanceId, sql, targetIdentityHash: resolvedHash, requireTargetBinding },
       ));
       return approvalAuthorized;
     };

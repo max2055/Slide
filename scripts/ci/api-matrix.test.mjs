@@ -11,16 +11,18 @@ const browser = 'real Chromium closes authenticated HTTP/WS while Workflow keeps
 test('schema fixture reuse accounts for whole suites and selected cases on the same worker', () => {
   const alertPool = 'src/investigations/alert-bridge-pool.test.ts';
   const verification = 'src/operations/actions/verification.mysql.test.ts';
-  const query = 'src/metrics/query.mysql.test.ts';
+  const eventsSuite = 'src/monitoring/hertzbeat/events.mysql.test.ts';
   assert.equal(schemaFixtureUses({ files: ['src/investigations/store.mysql.test.ts'] }), 0);
-  assert.equal(schemaFixtureUses({ files: [query] }), 1);
+  // Retired legacy metrics suite must no longer reserve a schema fixture slot.
+  assert.equal(schemaFixtureUses({ files: ['src/metrics/query.mysql.test.ts'] }), 0);
+  assert.equal(schemaFixtureUses({ files: [eventsSuite] }), 1);
   const finalSchemas = { files: ['src/operations/knowledge/knowledge.mysql.test.ts', 'src/investigations/feedback.production.mysql.test.ts'] };
   assert.equal(schemaFixtureUses(finalSchemas), 2);
   assert.equal(schemaFixtureUses(finalSchemas, 'baseline'), 0);
   assert.equal(schemaFixtureUses({ files: [alertPool] }), 13);
   assert.equal(schemaFixtureUses({ files: [alertPool], requiredCases: { [alertPool]: ['one', 'two'] } }), 2);
-  assert.equal(schemaFixtureUses({ files: [query], caseSelection: { file: alertPool, names: ['one', 'two'] } }), 3);
-  assert.equal(schemaFixtureUses({ files: [query], caseSelection: { file: verification, names: ['one', 'two'] } }), 2);
+  assert.equal(schemaFixtureUses({ files: [eventsSuite], caseSelection: { file: alertPool, names: ['one', 'two'] } }), 3);
+  assert.equal(schemaFixtureUses({ files: [eventsSuite], caseSelection: { file: verification, names: ['one', 'two'] } }), 2);
 });
 
 function fixture(t) {
