@@ -15,6 +15,7 @@ import {
   type InvestigationConnection,
   type InvestigationExecutionBinding,
 } from '../canonical-store.js';
+import { persistedMessageParts } from '../message-parts.js';
 import { migrateMessageParts, type SessionEntry } from '@slide/agent-core';
 
 const port = Number(process.env.AGENT_RUN_TEST_MYSQL_PORT);
@@ -314,5 +315,66 @@ describe.skipIf(!port)('investigation canonical transaction ports / real MySQL',
     changed[0].metadata = { changed: true };
     await expect(append(owner, changed, { marker: 'replacement' })).rejects.toThrow('CANONICAL_ID_CONFLICT');
     expect(await snapshot()).toEqual(before);
+  });
+  it('commits large investigation batches whose full checkpoint exceeds 16 MiB without rolling back facts or evidence', async () => {
+    const count = 24;
+    const payload = JSON.stringify({ success: true, data: { payload: 'x'.repeat(240_000) } });
+    const toolCalls = Array.from({ length: count }, (_, index) => ({
+      id: `large_call_${index}`,
+      type: 'function' as const,
+      function: { name: 'get_instance_summary', arguments: JSON.stringify({ instance_id: 101, index }) },
+    }));
+    const intent: SessionEntry = migrateMessageParts(
+      {
+        id: `intent_large_${binding.runId}`,
+        role: 'assistant',
+        content: null,
+        source: 'fact',
+        runId: binding.runId,
+        turnId,
+        tool_calls: toolCalls,
+      },
+      { status: 'partial' },
+    );
+    const results: SessionEntry[] = toolCalls.map((call, index) => ({
+      id: `result_large_${binding.runId}_${index}`,
+      role: 'tool',
+      content: payload,
+      name: 'get_instance_summary',
+      tool_call_id: call.id,
+      source: 'fact',
+      runId: binding.runId,
+      turnId,
+    }));
+    const entries: SessionEntry[] = [intent, ...results];
+    const duplicated = results.map((entry) => persistedMessageParts(entry, 'checkpoint', 'completed'));
+    const largeCheckpoint: Record<string, unknown> = {
+      canonical_run_id: binding.runId,
+      canonical_turn_id: turnId,
+      phase: 'tools_completed',
+      assistantMessage: intent,
+      completedToolResults: duplicated,
+      messages: [intent, ...duplicated],
+    };
+    expect(Buffer.byteLength(JSON.stringify(largeCheckpoint), 'utf8')).toBeGreaterThan(16 * 1024 * 1024);
+
+    await append(owner, entries, largeCheckpoint);
+    expect((await snapshot()).facts).toHaveLength(count + 1);
+    expect(
+      await rows('SELECT id FROM investigation_evidence WHERE investigation_id = ?', [binding.investigationId]),
+    ).toHaveLength(count);
+    const page = await tx((c) => canonical.getInvestigationPage(c, owner, binding));
+    expect(page.messages).toHaveLength(count + 2);
+    expect(page.messages.filter((message) => message.role === 'tool')).toHaveLength(count);
+
+    // Exact replay and subsequent full checkpoint save remain idempotent and bounded by investigation limits.
+    await append(owner, entries, largeCheckpoint);
+    expect((await snapshot()).facts).toHaveLength(count + 1);
+    await tx((c) =>
+      canonical.saveInvestigationCheckpoint(c, owner, binding, { ...largeCheckpoint, phase: 'final_response' }),
+    );
+    const saved = (await snapshot()).metadata;
+    const parsed = typeof saved === 'string' ? JSON.parse(saved) : saved;
+    expect(parsed.canonicalRuntimeCheckpoint.phase).toBe('final_response');
   });
 });

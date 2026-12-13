@@ -1,5 +1,5 @@
 import { ChatSessionNotFoundError } from '../chat-database-service.js';
-import { ChatExecution, currentChatExecution, withChatExecution, withoutChatExecution, guardedChatProvider, guardedChatTools } from '../auth/chat-execution.js';
+import { ChatExecution, checkChatExecution, currentChatExecution, withChatExecution, withoutChatExecution, guardedChatProvider, guardedChatTools } from '../auth/chat-execution.js';
 import { assertChatCredential, assertChatPermission, ChatForbiddenError } from '../auth/chat-authorization.js';
 import { carryChatCredential, chatCredential } from '../auth/chat-credential.js';
 import { boundedToolValue, buildToolPreview } from '@slide/agent-core/tool-stream';
@@ -75,11 +75,30 @@ import { agentRunService, type AgentRun } from './agent-run-service.js';
 import { getDeviceAuthService } from '../security/device-auth-service.js';
 import { completeAnalysisTool } from '../tools/generated/slide-self-mgmt/complete_analysis.js';
 import { normalizeToolResult } from '../tools/types.js';
+import { isActorFacingTool, isDeclarativelyReadOnlyTool } from '../tools/security-catalog.js';
 import {
   ActorConcurrencyLimiter,
   FixedWindowRateLimiter,
   loadAgentRuntimeLimits,
 } from '../security/agent-runtime-limits.js';
+
+function isPendingReadOnlyBatch(checkpoint: Record<string, unknown>, pending: unknown): boolean {
+  const assistant = (checkpoint.assistantMessage ?? checkpoint.assistant_message) as Message | undefined;
+  const completed = checkpoint.completedToolResults ?? checkpoint.completed_tool_results;
+  const calls = assistant?.tool_calls;
+  if (Array.isArray(completed) && completed.length) return false;
+  if (!Array.isArray(pending) || !pending.length || !Array.isArray(calls) || calls.length !== pending.length) return false;
+  if (new Set(calls.map(call => call?.id)).size !== calls.length) return false;
+  return pending.every((call, index) => {
+    const previous = calls[index];
+    const tool = previous?.function;
+    return typeof previous?.id === 'string' && previous.id.length > 0 && previous.type === 'function'
+      && call?.id === previous.id && call.type === 'function'
+      && typeof tool?.name === 'string' && typeof tool.arguments === 'string'
+      && call.function?.name === tool.name && call.function.arguments === tool.arguments
+      && isActorFacingTool(tool.name) && isDeclarativelyReadOnlyTool(tool.name);
+  });
+}
 
 function analysisCompletionTools(analysisId?: number, completion?: InvokeOptions['completeAnalysis']): ToolRegistry {
   const tools = new ToolRegistry();
@@ -1464,7 +1483,23 @@ export class DirectAdapter implements IAgentEngine {
       }
     }
     let resumeCheckpoint = session.metadata?.runtime_checkpoint as Record<string, unknown> | undefined;
-    const pending = resumeCheckpoint?.pendingToolCalls ?? resumeCheckpoint?.pending_tool_calls;
+    let pending = resumeCheckpoint?.pendingToolCalls ?? resumeCheckpoint?.pending_tool_calls;
+    // A fresh authorized request may leave a failed read-only batch in history.
+    // The store checks the old run's durable failure and the exact checkpoint.
+    if (_actor && resumeCheckpoint?.phase === 'awaiting_tools'
+      && typeof resumeCheckpoint.checkpoint_id === 'string'
+      && typeof resumeCheckpoint.canonical_run_id === 'string'
+      && runtimeRunId !== resumeCheckpoint.canonical_run_id
+      && typeof resumeCheckpoint.runtime_request_key === 'string' && resumeCheckpoint.runtime_request_key !== requestKey
+      && !resumeCheckpoint.terminal_resolution && isPendingReadOnlyBatch(resumeCheckpoint, pending)) {
+      await checkChatExecution();
+      signal?.throwIfAborted();
+      if (await canonicalStore.releaseOversizedReadOnlyCheckpoint(_actor, sessionKey, resumeCheckpoint.checkpoint_id, resumeCheckpoint.canonical_run_id)) {
+        delete session.metadata.runtime_checkpoint;
+        resumeCheckpoint = undefined;
+        pending = undefined;
+      }
+    }
     if (resumeCheckpoint?.terminal_resolution && resumeCheckpoint.runtime_request_key
       && resumeCheckpoint.runtime_request_key !== requestKey && !(Array.isArray(pending) && pending.length)) {
       delete session.metadata.runtime_checkpoint;
@@ -1546,14 +1581,35 @@ export class DirectAdapter implements IAgentEngine {
         parts: anchorChanged ? structuredClone(staged.parts).filter(p => p.part.type !== 'tool_input').map(p => ({ ...p, part: { ...p.part, generation: 'ended' as const,
           durable: p.part.durable ?? { kind: 'checkpoint' as const, reference: streamState!.anchor!.checkpointId } } })) : structuredClone(projection.anchor.parts) };
       checkpoint.message_projection_anchor_v1 = anchorState;
+      const pendingCalls = checkpoint.pendingToolCalls ?? checkpoint.pending_tool_calls;
+      // Actor tool facts are committed atomically in agent_canonical_facts and loaded
+      // from canonicalStore on resume. Avoid duplicating large tool payloads in metadata.
+      const persistedCheckpoint = _actor && facts.length && !(Array.isArray(pendingCalls) && pendingCalls.length)
+        ? (() => {
+          const compact: Record<string, unknown> = {
+            ...checkpoint,
+            completedToolResults: [],
+            canonical_fact_refs_v1: facts.map(m => ({
+              id: m.id,
+              role: m.role,
+              ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
+              ...(m.name ? { name: m.name } : {}),
+            })),
+          };
+          delete compact.assistantMessage;
+          delete compact.assistant_message;
+          delete compact.completed_tool_results;
+          return compact;
+        })()
+        : checkpoint;
       if (_actor) {
-        if (facts.length) await canonicalStore.appendToolFacts(_actor, sessionKey, userFactId, facts, Number(payload.iteration ?? 0), checkpoint);
-        else await canonicalStore.saveCheckpoint(_actor, sessionKey, checkpoint);
+        if (facts.length) await canonicalStore.appendToolFacts(_actor, sessionKey, userFactId, facts, Number(payload.iteration ?? 0), persistedCheckpoint);
+        else await canonicalStore.saveCheckpoint(_actor, sessionKey, persistedCheckpoint);
       }
       const previousCheckpoint = session.metadata.runtime_checkpoint;
       const previousMessages = [...session.messages];
       session.appendFacts(facts);
-      session.metadata.runtime_checkpoint = checkpoint;
+      session.metadata.runtime_checkpoint = persistedCheckpoint;
       try { await this.sessionManager.save(session); }
       catch (error) {
         if (!_actor) { session.messages = previousMessages; session.metadata.runtime_checkpoint = previousCheckpoint; throw error; }
@@ -1648,7 +1704,7 @@ export class DirectAdapter implements IAgentEngine {
 
       const result = await runner.run({
         initialMessages: contextMessages as Message[],
-        tools: guardedChatTools(_actor && this.toolsForActor ? this.toolsForActor(_actor) : new ToolRegistry()),
+        tools: guardedChatTools(_actor && this.toolsForActor ? this.toolsForActor(_actor) : new ToolRegistry(), this.runtimeLimits.maxToolResultChars),
         model: provider.getDefaultModel(),
         ...runtimeSpec(policy),
         streamingLimits: this.streamingLimits,

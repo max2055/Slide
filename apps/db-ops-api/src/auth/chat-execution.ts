@@ -57,16 +57,17 @@ export class ChatExecution {
     this.parentSignal?.removeEventListener('abort', this.cancel);
   }
 }
-const execution = new AsyncLocalStorage<ChatExecution | undefined>();
-export function currentChatExecution(): ChatExecution | undefined { return execution.getStore(); }
-export function withChatExecution<T>(scope: ChatExecution, work: () => T): T { return execution.run(scope, work); }
+const execution = new AsyncLocalStorage<{ scope: ChatExecution; maxToolResultChars?: number } | undefined>();
+export function currentChatExecution(): ChatExecution | undefined { return execution.getStore()?.scope; }
+export function currentChatToolResultCharLimit(): number | undefined { return execution.getStore()?.maxToolResultChars; }
+export function withChatExecution<T>(scope: ChatExecution, work: () => T): T { return execution.run({ scope }, work); }
 export function withoutChatExecution<T>(work: () => T): T { return execution.run(undefined, work); }
-export async function checkChatExecution(): Promise<void> { await execution.getStore()?.check(); }
+export async function checkChatExecution(): Promise<void> { await currentChatExecution()?.check(); }
 
 /** Covers runtime retries, compression and child runners at the actual call. */
 export function guardedChatProvider(provider: LLMProvider, beforeRequest?: (tools: ToolSchema[]) => Promise<void>): LLMProvider {
   const prepare = async (tools: ToolSchema[], options?: LLMCallOptions) => {
-    const scope = execution.getStore();
+    const scope = currentChatExecution();
     await scope?.check();
     // Internal context compaction uses an intentionally empty tool registry.
     const identity = (options as (LLMCallOptions & { requestIdentity?: SummaryIdentity }) | undefined)?.requestIdentity;
@@ -97,15 +98,34 @@ export function guardedChatProvider(provider: LLMProvider, beforeRequest?: (tool
   };
 }
 
-export function guardedChatTools(tools: ToolRegistry): ToolRegistry {
+/** Keep model-facing chat receipts bounded; full actor/role policy decisions stay in audit storage. */
+export function compactChatPolicyDecision(decision: unknown): Record<string, unknown> | undefined {
+  if (!decision || typeof decision !== 'object' || Array.isArray(decision)) return undefined;
+  const record = decision as Record<string, unknown>;
+  if (typeof record.allow !== 'boolean') return undefined;
+  return {
+    allow: record.allow,
+    ...(typeof record.reasonCode === 'string' ? { reasonCode: record.reasonCode } : {}),
+    ...(typeof record.approvalId === 'string' ? { approvalId: record.approvalId } : {}),
+  };
+}
+
+export function guardedChatTools(tools: ToolRegistry, maxToolResultChars?: number): ToolRegistry {
   const registry = new ToolRegistry();
   for (const name of tools.toolNames) {
     const tool = tools.get(name)!;
     registry.register({ ...tool, execute: async (args, context) => {
       await checkChatExecution();
       const scope = currentChatExecution();
-      return tool.execute(args, { ...context, signal: scope
-        ? AbortSignal.any([scope.controller.signal, ...(context?.signal ? [context.signal] : [])]) : context?.signal });
+      if (!scope) return tool.execute(args, { ...context, signal: context?.signal });
+      const signal = AbortSignal.any([scope.controller.signal, ...(context?.signal ? [context.signal] : [])]);
+      const result = await execution.run({ scope, maxToolResultChars: maxToolResultChars ?? currentChatToolResultCharLimit() },
+        () => tool.execute(args, { ...context, signal }));
+      if (result && typeof result === 'object' && !Array.isArray(result) && 'policyDecision' in result) {
+        const compact = compactChatPolicyDecision((result as { policyDecision?: unknown }).policyDecision);
+        if (compact) return { ...(result as Record<string, unknown>), policyDecision: compact };
+      }
+      return result;
     } });
   }
   return registry;

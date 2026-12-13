@@ -11,8 +11,11 @@ import { MigrationRunner } from '../../migrations/runner.js';
 import { ActorContextService, signAccessToken } from '../../auth/actor-context.js';
 import { dbConnection } from '../../db-connection.js';
 import { chatDatabaseService } from '../../chat-database-service.js';
+import { createQueryMetricsTool } from '../../tools/ops/query_metrics.js';
+import * as monitoring from '../../monitoring/hertzbeat/investigation-monitoring.js';
 import { WorkerLease } from '../../lifecycle/worker-lease.js';
 import { AgentRunService, type AgentRun } from '../agent-run-service.js';
+import { CanonicalStore } from '../canonical-store.js';
 import { DirectAdapter, type DirectAdapterOptions } from '../direct-adapter.js';
 import type { CompleteEvent } from '../types.js';
 
@@ -360,6 +363,194 @@ describe.skipIf(!port)('T04-A durable terminal and real WebSocket regressions', 
     expect(reconnect.events.find(event => event.type === 'run.snapshot').run).toMatchObject({ id: runId, state: 'completed' });
     expect(controlled.calls()).toBe(1); expect(await messages()).toHaveLength(2);
   });
+  it('persists a bounded metrics receipt alongside the other results of the first chat batch', async () => {
+    vi.stubEnv('AGENT_MAX_TOOL_RESULT_CHARS', '1000');
+    const baseActor = await contexts.loadActiveActor(7, 1);
+    const actor = { ...baseActor, permissions: [...baseActor.permissions, 'metric:view'] };
+    const readMetrics = vi.spyOn(monitoring, 'readInvestigationMetrics').mockResolvedValue({
+      source: 'hertzbeat',
+      resource: { type: 'instance', id: 1 },
+      status: 'available',
+      truncated: false,
+      range: '1d',
+      metrics: [{
+        id: 'mysql.threads.connected',
+        label: '指标'.repeat(600),
+        unit: '个',
+        valueType: 'number',
+        history: true,
+        dimension: null,
+        status: 'available',
+        series: [],
+      }],
+    } as any);
+    const metricTool = createQueryMetricsTool();
+    const tools = new ToolRegistry();
+    tools.register({ name: metricTool.name, description: metricTool.description, parameters: metricTool.parameters,
+      readOnly: true, concurrencySafe: true, exclusive: false, execute: args => metricTool.handler(args, { actor }) });
+    tools.register({ name: 'list_active_alerts', description: 'Alert fixture', parameters: { type: 'object', properties: {} },
+      readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => ({ activeAlerts: 1 }) });
+    const observed: Parameters<NonNullable<LLMProvider['chatStream']>>[0][] = [];
+    const llm: LLMProvider = {
+      ...provider().implementation,
+      chatStream: async input => {
+        observed.push(input);
+        if (observed.length > 1) return response;
+        return {
+          ...response, content: null, finishReason: 'tool_calls', hasToolCalls: true, shouldExecuteTools: true,
+          toolCalls: [
+            { id: 'metric-read', name: 'query_metrics', arguments: { instance_id: 1, mode: 'history', period: '24h', interval: '15m' } },
+            { id: 'alert-read', name: 'list_active_alerts', arguments: {} },
+          ],
+        };
+      },
+    };
+    const { server } = await socketAdapter(llm, contexts, tools);
+    const peer = await connect(server);
+    peer.send(sendFrame('owned:key'));
+    const runId = await startedRun(peer);
+    await vi.waitFor(() => expect(peer.events.find(event => event.type === 'complete')?.finalContent).toBe(response.content));
+    expect(readMetrics).toHaveBeenCalledTimes(1);
+    expect(await service.getForActor(runId, 7, 'owned:key')).toMatchObject({ state: 'completed' });
+    const results = observed[1].filter(message => message.role === 'tool' && typeof message.content === 'string')
+      .map(message => [message.name, JSON.parse(message.content as string)]);
+    expect(Object.fromEntries(results)).toEqual({
+      query_metrics: expect.objectContaining({ success: false, errorCode: 'QUERY_METRICS_RESULT_TOO_LARGE' }),
+      list_active_alerts: { activeAlerts: 1 },
+    });
+    const [[saved]] = await pool.query<RowDataPacket[]>(
+      "SELECT COUNT(*) AS total FROM agent_canonical_facts WHERE JSON_UNQUOTE(JSON_EXTRACT(entry_json, '$.role')) = 'tool'");
+    expect(saved.total).toBe(2);
+  });
+
+  it('completes a six-report read-only AWR batch without duplicating payloads in checkpoint and accepts a follow-up', async () => {
+    const html = '<html>' + 'A'.repeat(1024 * 1024) + '</html>';
+    const awr = vi.fn(async () => ({ success: true, data: { report: html } }));
+    const tools = new ToolRegistry();
+    tools.register({ name: 'slide_oracle_awr_report', description: 'AWR fixture', parameters: { type: 'object', properties: {} },
+      readOnly: true, concurrencySafe: true, exclusive: false, execute: awr });
+    let turn = 0;
+    const llm: LLMProvider = {
+      ...provider().implementation,
+      chatStream: async () => {
+        turn++;
+        if (turn === 1) {
+          return {
+            ...response, content: null, finishReason: 'tool_calls', hasToolCalls: true, shouldExecuteTools: true,
+            toolCalls: Array.from({ length: 6 }, (_, index) => ({
+              id: `awr-${index}`, name: 'slide_oracle_awr_report', arguments: { snapshot: index },
+            })),
+          };
+        }
+        return { ...response, content: turn === 2 ? 'AWR batch summarized' : 'Follow-up answered' };
+      },
+    };
+    const { server } = await socketAdapter(llm, contexts, tools);
+    const peer = await connect(server);
+    peer.send(sendFrame('owned:key'));
+    const firstRunId = await startedRun(peer);
+    await vi.waitFor(() => expect(peer.events.find(event => event.type === 'complete' && event.runId === firstRunId)?.finalContent)
+      .toBe('AWR batch summarized'), { timeout: 20_000 });
+    expect(awr).toHaveBeenCalledTimes(6);
+    const [[factCount]] = await pool.query<RowDataPacket[]>('SELECT COUNT(*) AS total FROM agent_canonical_facts');
+    expect(factCount.total).toBe(7);
+    const [[cpRow]] = await pool.query<RowDataPacket[]>(
+      "SELECT OCTET_LENGTH(metadata) AS metaBytes, JSON_LENGTH(JSON_EXTRACT(metadata, '$.canonicalRuntimeCheckpoint.completedToolResults')) AS inlineResults "
+      + 'FROM chat_sessions WHERE session_id = ?', ['owned:key']);
+    expect(cpRow.inlineResults).toBe(0);
+    expect(cpRow.metaBytes).toBeLessThan(256 * 1024);
+
+    peer.send({ ...sendFrame('owned:key'), messageId: 'follow-up', message: 'unrelated question' });
+    await vi.waitFor(() => expect(peer.events.find(event => event.type === 'complete' && event.runId !== firstRunId)?.finalContent)
+      .toBe('Follow-up answered'), { timeout: 15_000 });
+    expect(turn).toBe(3);
+  }, 30_000);
+
+  it.each([
+    ['query_metrics', ['query_metrics', 'list_active_alerts'], true],
+    ['slide_oracle_awr_report', ['slide_oracle_awr_report'], true],
+    ['execute_code', ['query_metrics', 'execute_code'], false],
+  ] as const)(
+    'capacity failure permits a fresh same-session run only for read-only batches (%s)',
+    async (_label, batch, shouldRecover) => {
+      const oversized = vi.fn(async () => ({ samples: 'x'.repeat(6 * 1024 * 1024) }));
+      const companionTool = vi.fn(async () => ({ success: true }));
+      const tools = new ToolRegistry();
+      for (const name of batch) {
+        const execute = name === batch[0] ? oversized : companionTool;
+        tools.register({ name, execute, description: 'Capacity fixture', parameters: { type: 'object', properties: {} },
+          readOnly: name !== 'execute_code', concurrencySafe: name !== 'execute_code', exclusive: name === 'execute_code' });
+      }
+      const observed: Parameters<NonNullable<LLMProvider['chatStream']>>[0][] = [];
+      const llm: LLMProvider = {
+        ...provider().implementation,
+        chatStream: async input => {
+          observed.push(input);
+          if (observed.length > 1) return response;
+          return {
+            ...response, content: null, finishReason: 'tool_calls', hasToolCalls: true, shouldExecuteTools: true,
+            toolCalls: batch.map(name => ({ id: name, name, arguments: {} })),
+          };
+        },
+      };
+      const { server } = await socketAdapter(llm, contexts, tools);
+      const peer = await connect(server);
+      const frame = sendFrame('owned:key');
+      peer.send(frame);
+      const runId = await startedRun(peer);
+      await vi.waitFor(() => expect(peer.events.find(event => event.type === 'error' && event.runId === runId)?.error)
+        .toBe('CANONICAL_CAPACITY_EXCEEDED'), { timeout: 15_000 });
+      const facts = async () => (await pool.query<RowDataPacket[]>('SELECT message_id, entry_json FROM agent_canonical_facts ORDER BY id'))[0];
+      const originalFacts = await facts();
+      expect(originalFacts).toHaveLength(1);
+      expect(await service.getForActor(runId, 7, frame.sessionKey)).toMatchObject({
+        state: 'failed', error: { message: 'CANONICAL_CAPACITY_EXCEEDED' },
+      });
+      if (_label === 'query_metrics') {
+        const owner = await contexts.loadActiveActor(7, 1);
+        const other = await contexts.loadActiveActor(8, 1);
+        const [[row]] = await pool.query<RowDataPacket[]>(
+          "SELECT JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.canonicalRuntimeCheckpoint.checkpoint_id')) AS checkpoint FROM chat_sessions WHERE session_id = ?",
+          [frame.sessionKey]);
+        expect(row.checkpoint).toEqual(expect.any(String));
+        const canonical = new CanonicalStore(() => pool as never);
+        expect(await canonical.releaseOversizedReadOnlyCheckpoint(other, frame.sessionKey, row.checkpoint, runId)).toBe(false);
+        expect(await canonical.releaseOversizedReadOnlyCheckpoint(owner, frame.sessionKey, randomUUID(), runId)).toBe(false);
+        await pool.query(
+          "UPDATE chat_sessions SET metadata = JSON_SET(metadata, '$.canonicalRuntimeCheckpoint.phase', 'tools_completed') WHERE session_id = ?",
+          [frame.sessionKey]);
+        expect(await canonical.releaseOversizedReadOnlyCheckpoint(owner, frame.sessionKey, row.checkpoint, runId)).toBe(false);
+        await pool.query(
+          "UPDATE chat_sessions SET metadata = JSON_SET(metadata, '$.canonicalRuntimeCheckpoint.phase', 'awaiting_tools', '$.canonicalRuntimeCheckpoint.terminal_resolution', JSON_OBJECT('kind', 'failed')) WHERE session_id = ?",
+          [frame.sessionKey]);
+        expect(await canonical.releaseOversizedReadOnlyCheckpoint(owner, frame.sessionKey, row.checkpoint, runId)).toBe(false);
+        await pool.query(
+          "UPDATE chat_sessions SET metadata = JSON_REMOVE(metadata, '$.canonicalRuntimeCheckpoint.terminal_resolution') WHERE session_id = ?",
+          [frame.sessionKey]);
+      }
+
+      peer.send(frame);
+      await vi.waitFor(() => expect(peer.events.some(event => event.type === 'run.snapshot' && event.run.id === runId
+        && event.run.state === 'failed')).toBe(true));
+      expect(observed).toHaveLength(1);
+
+      peer.send({ ...sendFrame(frame.sessionKey), messageId: 'fresh-query', message: 'look again' });
+      if (shouldRecover) {
+        await vi.waitFor(() => expect(peer.events.find(event => event.type === 'complete')?.finalContent).toBe(response.content));
+        expect(observed).toHaveLength(2);
+        expect(observed[1].some(message => message.role === 'tool' && typeof message.content === 'string'
+          && message.content.includes('Tool result unavailable'))).toBe(true);
+      } else {
+        await vi.waitFor(() => expect(peer.events.find(event => event.type === 'error' && event.runId !== runId)?.resolution?.reasonCode)
+          .toBe('TOOL_SETTLEMENT_UNKNOWN'));
+        expect(observed).toHaveLength(1);
+      }
+      expect(oversized).toHaveBeenCalledTimes(1);
+      if (batch.length > 1) expect(companionTool).toHaveBeenCalledTimes(1);
+      expect(await facts()).toEqual(originalFacts);
+    }, 30_000,
+  );
+
   it('late command revalidation cannot resurrect a closed authentication generation', async () => {
     const waiting = deferred(), resume = deferred();
     const authority: NonNullable<DirectAdapterOptions['actorContextService']> = {

@@ -60,15 +60,19 @@ import { collectVerifiedResources, matchReferencedResources } from "../chat/reso
 import { ACCESS_EXPIRED_MESSAGE, CREDENTIALS_CHANGED_MESSAGE } from "../direct-gateway.ts";
 import type { ChatHistoryNav } from "../components/chat-history-nav.ts";
 
-// Only bare protocol codes are translated; actionable provider text stays intact.
+// Translate bare protocol codes and the legacy tool settlement message.
 function mapErrorMessage(error: string): string {
   const messages: Record<string, string> = {
     provider_error: 'AI 服务暂时不可用，请稍后重试',
     timeout: '响应超时，请重试',
     rate_limit: '请求过于频繁，请稍后再试',
     authentication_error: '模型认证失败，请检查 API Key 和提供商配置',
+    canonical_capacity_exceeded: '本轮结果超出会话保存容量，未能保存。如果本轮仅执行了只读查询，可以在当前对话缩小查询范围或换个问题继续。',
+    tool_settlement_unknown: '工具执行结果尚未确认。请先查看目标资源状态或审计记录，确认操作是否已经生效，再决定下一步。',
   };
-  const code = error.toLowerCase();
+  const code = error === 'Interrupted tool intent requires reconciliation'
+    ? 'tool_settlement_unknown'
+    : error.toLowerCase();
   return Object.hasOwn(messages, code) ? messages[code] : error;
 }
 
