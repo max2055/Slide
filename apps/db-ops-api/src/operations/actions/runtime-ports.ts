@@ -1,6 +1,6 @@
 /** Deployment-owned ports. HTTP never supplies configuration, URLs or credentials. */
 import { createPublicKey, createHash } from 'node:crypto';
-import { z } from 'zod';
+import { tb } from '../../validation/typebox-schema.js';
 import { RegisteredActionEnvironment, readProtectedActionFile } from '../action-environment.js';
 import { OperationsError, operationsContentHash } from '../contracts.js';
 import { RestartDemoServiceAdapter } from './adapters/restart-demo-service.js';
@@ -74,10 +74,10 @@ export async function loadActionRuntimePorts(env: Env) {
     const { manifest, target, adapter } = await loadActionAdapter(env, true);
     const bytes = Buffer.from(await readProtectedActionFile(env.OPERATIONS_ACTION_VERIFIER_FILE, 16_384));
     if (createHash('sha256').update(bytes).digest('hex') !== manifest.verifier.definitionHash) throw unavailable();
-    const health = z.strictObject({
-      url: z.url(),
-      endpoint: z.string().min(1).max(256).optional(),
-      operation: z.string().min(1).max(128).optional(),
+    const health = tb.strictObject({
+      url: tb.url(),
+      endpoint: tb.string().min(1).max(256).optional(),
+      operation: tb.string().min(1).max(128).optional(),
     }).parse(JSON.parse(await readProtectedActionFile(env.OPERATIONS_ACTION_HEALTH_FILE, 4096)));
     const sourceCheck: ActionVerifiedCheck | undefined =
       health.endpoint || health.operation

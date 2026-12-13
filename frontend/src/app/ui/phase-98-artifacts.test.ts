@@ -43,14 +43,6 @@ describe('98-T1-REQ-D: CHAT_SESSIONS_REFRESH_LIMIT constant in app-chat.ts', () 
 });
 
 describe('98-T1-REQ-E: i18n key chat.selectors.agentFilter', () => {
-  it('exists in en.ts', () => {
-    const enContent = readFileSync(
-      resolve(UI_DIR, '../i18n/locales/en.ts'),
-      'utf8',
-    );
-    expect(enContent).toContain('agentFilter');
-  });
-
   it('exists in zh-CN.ts', () => {
     const zhContent = readFileSync(
       resolve(UI_DIR, '../i18n/locales/zh-CN.ts'),

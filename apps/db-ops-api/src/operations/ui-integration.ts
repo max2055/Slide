@@ -1,5 +1,5 @@
 /** B15 thin domain ports. No dispatcher, model invocation or client-supplied registration. */
-import { z } from 'zod';
+import { tb, type TbType } from '../validation/typebox-schema.js';
 import { decisionSummary } from './decision-summary.js';
 import type { FastifyInstance } from 'fastify';
 import { ActorContextService, type ActorContext } from '../auth/actor-context.js';
@@ -16,18 +16,18 @@ import { PlanStore, planRows, decodePlanJson } from './actions/plan-store.js';
 import { CaseCursorCodec } from './knowledge/search.js';
 import { KnowledgeService } from './knowledge/service.js';
 
-export const planDiscoverySchema = z.strictObject({ planId: z.string().uuid().optional(), investigationId: z.string().uuid().optional(),
-  state: z.enum(['draft','pending_approval','approved','rejected','expired','superseded']).optional(),
-  limit: z.coerce.number().int().min(1).max(50).default(20), cursor: z.string().max(2048).optional() });
-export const trustedDraftSchema = z.strictObject({ investigationId: z.string().uuid(), resultVersion: z.number().int().positive(),
-  targetId: z.number().int().positive(), impact: z.string().trim().min(1).max(2000) });
-export const manualCaseBindingSchema = z.strictObject({ investigationId: z.string().uuid(), resultVersion: z.number().int().positive(),
-  expectedVersion: z.number().int().positive(), version: z.number().int().positive(), contentHash: z.string().regex(/^[a-f0-9]{64}$/),
-  applicabilityConfirmed: z.literal(true) });
+export const planDiscoverySchema = tb.strictObject({ planId: tb.string().uuid().optional(), investigationId: tb.string().uuid().optional(),
+  state: tb.enum(['draft','pending_approval','approved','rejected','expired','superseded']).optional(),
+  limit: tb.coerce.number().int().min(1).max(50).default(20), cursor: tb.string().max(2048).optional() });
+export const trustedDraftSchema = tb.strictObject({ investigationId: tb.string().uuid(), resultVersion: tb.number().int().positive(),
+  targetId: tb.number().int().positive(), impact: tb.string().trim().min(1).max(2000) });
+export const manualCaseBindingSchema = tb.strictObject({ investigationId: tb.string().uuid(), resultVersion: tb.number().int().positive(),
+  expectedVersion: tb.number().int().positive(), version: tb.number().int().positive(), contentHash: tb.string().regex(/^[a-f0-9]{64}$/),
+  applicabilityConfirmed: tb.literal(true) });
 export interface TrustedActionProposal {
   proposal(targetId: number): Promise<Record<string, unknown> & { validUntil: string }>;
 }
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+function parse<T>(schema: TbType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) throw new OperationsError('OPERATIONS_INPUT_INVALID');
   return result.data;
@@ -81,7 +81,7 @@ export class OperationsUiIntegration {
     });
   }
   async workspaceAttention(caller: ActorContext, input: unknown) {
-    const q = parse(z.strictObject({ limit:z.coerce.number().int().min(1).max(50).default(20), cursor:z.string().max(2048).optional() }), input);
+    const q = parse(tb.strictObject({ limit:tb.coerce.number().int().min(1).max(50).default(20), cursor:tb.string().max(2048).optional() }), input);
     caller = freezeInvestigationCaller(caller);
     return this.store.transaction(async c => {
       const current = await this.contexts.loadInvestigationActorFrom(c,caller.userId,caller.principalKind ?? 'user',caller.sessionVersion,caller.requestId);
@@ -161,7 +161,7 @@ export class OperationsUiIntegration {
     });
   }
   async executionContext(caller:ActorContext,id:string) {
-    if(!this.executions||!z.uuid().safeParse(id).success)throw new OperationsError('OPERATIONS_INPUT_INVALID');
+    if(!this.executions||!tb.uuid().safeParse(id).success)throw new OperationsError('OPERATIONS_INPUT_INVALID');
     caller=freezeInvestigationCaller(caller);
     return this.store.transaction(c=>this.executions!.contextIn(c,caller,id));
   }

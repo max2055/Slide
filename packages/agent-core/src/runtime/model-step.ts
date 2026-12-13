@@ -14,11 +14,11 @@ export class TimeoutError extends RuntimeError {
 export class ModelStep {
   constructor(private readonly provider: import('../types.js').LLMProvider) {}
   async request(spec: AgentRunSpec, messages: Message[], hook: AgentHook, context: AgentHookContext, requestIdentity?: import('./summary-receipt.js').SummaryIdentity): Promise<LLMResponse> {
-    const timeoutS = spec.llmTimeoutS ?? (process.env.NANOBOT_LLM_TIMEOUT_S === undefined ? 300 : Number(process.env.NANOBOT_LLM_TIMEOUT_S));
+    const timeoutS = spec.llmTimeoutS ?? (process.env.SLIDE_LLM_TIMEOUT_S === undefined ? 300 : Number(process.env.SLIDE_LLM_TIMEOUT_S));
     if (!Number.isFinite(timeoutS) || timeoutS <= 0 || timeoutS * 1000 > MAX_TIMEOUT_MS) {
-      throw new RuntimeError('INVALID_POLICY', `llmTimeoutS or NANOBOT_LLM_TIMEOUT_S must be finite and positive, at most ${MAX_TIMEOUT_MS / 1000}s`);
+      throw new RuntimeError('INVALID_POLICY', `llmTimeoutS or SLIDE_LLM_TIMEOUT_S must be finite and positive, at most ${MAX_TIMEOUT_MS / 1000}s`);
     }
-    const idleS = spec.streamIdleTimeoutS ?? spec.llmTimeoutS ?? (parseFloat(process.env.NANOBOT_STREAM_IDLE_TIMEOUT_S || '0') || undefined);
+    const idleS = spec.streamIdleTimeoutS ?? spec.llmTimeoutS ?? (parseFloat(process.env.SLIDE_STREAM_IDLE_TIMEOUT_S || '0') || undefined);
     if (idleS !== undefined && (!Number.isFinite(idleS) || idleS <= 0 || idleS * 1000 > MAX_TIMEOUT_MS)) {
       throw new RuntimeError('INVALID_POLICY', `streamIdleTimeoutS must be finite and positive, at most ${MAX_TIMEOUT_MS / 1000}s`);
     }

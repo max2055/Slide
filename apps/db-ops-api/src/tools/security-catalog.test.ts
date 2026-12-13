@@ -42,14 +42,10 @@ describe('agent tool security catalog', () => {
     });
   });
 
-  it('keeps completion internal and gates delegation with operator permission', () => {
+  it('keeps completion internal and retires legacy subagent delegation tools', () => {
     expect(getToolSecurityDefinition('slide_complete_analysis')?.audience).toBe('internal');
-    expect(getToolSecurityDefinition('spawn_subagent')).toMatchObject({
-      audience: 'actor',
-      effect: 'delegate',
-      permissions: ['config:manage'],
-    });
-    expect(getToolSecurityDefinition('access_subagent')?.permissions).toEqual(['config:manage']);
+    expect(getToolSecurityDefinition('spawn_subagent')).toBeUndefined();
+    expect(getToolSecurityDefinition('access_subagent')).toBeUndefined();
   });
 
   it('requires approval and forbids network and credentials for arbitrary code execution', () => {

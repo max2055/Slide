@@ -6,7 +6,6 @@ const source = readFileSync(resolve(import.meta.dirname, '../../server.ts'), 'ut
   + readFileSync(resolve(import.meta.dirname, '../cron/cron-routes.ts'), 'utf8')
   + readFileSync(resolve(import.meta.dirname, '../query-analysis-routes.ts'), 'utf8')
   + readFileSync(resolve(import.meta.dirname, '../instance-query-routes.ts'), 'utf8');
-const eventReads = readFileSync(resolve(import.meta.dirname, '../alert-event-access.ts'), 'utf8');
 
 function routeBlocks(prefix: string): Array<{ method: string; path: string; block: string }> {
   const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -30,7 +29,7 @@ describe('server instance authorization coverage', () => {
 
   it('requires instance scope on every explicit database instance route', () => {
     const routes = routeBlocks('/api/database/instances/:id');
-    expect(routes.length).toBeGreaterThan(10);
+    expect(routes.length).toBeGreaterThan(8);
     for (const route of routes) {
       expect(route.block, route.path).toContain('requireInstanceAccess(');
       expect(route.block, route.path).toContain('requirePermission(');
@@ -45,66 +44,41 @@ describe('server instance authorization coverage', () => {
     expect(route.block).not.toContain('monitorCollector.collectInstanceNow');
   });
 
-  it('protects alternate instance parameter routes', () => {
-    for (const path of [
-      '/api/metrics/:instanceId',
-      '/api/baseline/:instanceId/:metricName',
-      '/api/sql/audit/instance/:instanceId',
-    ]) {
-      const [route] = routeBlocks(path);
-      expect(route?.block, path).toContain("requireInstanceAccess('read-only')");
-    }
-  });
-
-  it('checks instance ownership for SQL audit bodies and record lookups', () => {
+  it('protects SQL audit instance parameter routes and checks instance ownership on lookups', () => {
+    const [route] = routeBlocks('/api/sql/audit/instance/:instanceId');
+    expect(route?.block).toContain("requireInstanceAccess('read-only')");
     expect(source).toContain("hasInstanceAccess((request as any).user, instance_id, 'read-only')");
     expect(source).toContain("hasInstanceAccess((request as any).user, Number(result.instance_id), 'read-only')");
     expect(source).toContain("hasInstanceAccess((request as any).user, Number(analysis.instance_id), 'read-only')");
   });
 
-  it('requires collector management permission and rate limits global capacity collection', () => {
-    const [route] = routeBlocks('/api/monitor/collect-capacity');
-    expect(route.block).toContain('rateLimit: expensiveOperationRateLimitConfig');
-    expect(route.block).toContain("requirePermission('collector:manage')");
-    expect(route.block).toContain('requireUnrestrictedInstanceAccess()');
-  });
-
-  it('requires unrestricted instance authority for global side-effect operations', () => {
-    for (const path of [
+  it('retires legacy V1 collector, alert-engine, baseline, alert-rule, and silence write routes (Invariant I11)', () => {
+    for (const stubbed of [
       '/api/collector/start',
       '/api/collector/stop',
       '/api/alert-engine/evaluate',
+      '/api/monitor/collect-capacity',
+    ]) {
+      const [route] = routeBlocks(stubbed);
+      expect(route?.block, stubbed).toContain('SLIDE_MONITORING_CUTOVER');
+      expect(route?.block, stubbed).toContain('requireUnrestrictedInstanceAccess()');
+    }
+    for (const removed of [
       '/api/baseline/compute',
       '/api/alerts/escalation/check',
+      '/api/alert-rules',
+      '/api/silence',
     ]) {
-      expect(routeBlocks(path)[0]?.block, path).toContain('requireUnrestrictedInstanceAccess()');
+      expect(routeBlocks(removed), removed).toHaveLength(0);
     }
+    expect(source).toContain('registerHertzBeatMetricRoutes(fastify, verifyToken');
+    expect(source).toContain('registerHertzBeatEventRoutes(fastify, verifyToken');
   });
 
-  it('scopes aggregate dashboards, report statistics, alerts, and alert events', () => {
-    expect(routeBlocks('/api/dashboard/capacity-trend')[0]?.block).toContain('getAccessibleInstanceIds(');
+  it('scopes aggregate dashboards and report statistics', () => {
     expect(routeBlocks('/api/dashboard/ai-stats')[0]?.block).toContain('analysisAccessSql(');
     expect(routeBlocks('/api/reports/stats')[0]?.block).toContain('getReportAccessScope(');
     expect(readFileSync(resolve(import.meta.dirname, '../report-access.ts'), 'utf8')).toContain('getAccessibleInstanceIds(actor)');
-    expect(source).toContain('await registerAlertListRoute(fastify,verifyToken)');
-    expect(readFileSync(resolve(import.meta.dirname, '../alert-list-route.ts'), 'utf8')).toContain('getAccessibleInstanceIds(');
-    // MAX-240 integration: MAX-239 moved scoped reads into the shared registrar.
-    expect(source).toContain('await registerEventReadRoutes(fastify,verifyToken)');
-    const eventReads = readFileSync(resolve(import.meta.dirname, '../alert-event-access.ts'), 'utf8');
-    expect(eventReads).toContain('allowed_instance_ids: getAccessibleInstanceIds(actor)');
-    expect(eventReads).toContain('canReadResource(actor, RefSchema.parse(');
-    expect(routeBlocks('/api/alerts/events').find(r => r.method === 'post' && r.path === '/api/alerts/events')?.block).toContain("hasInstanceAccess((request as any).user, instanceId, 'read-write')");
-    expect(eventReads).toContain("for (const path of ['', '/stats', '/mttr', '/search', '/:id', '/:id/logs'])");
-    expect(eventReads).toContain('allowed_event_ids: ids');
-    expect(eventReads).toContain('await scope(actor)');
-    expect(eventReads).toContain("await requireEventAccess(req, reply, Number(req.params.id), 'read-only', { identityOnly: isLogs })");
-
-  });
-
-  it('checks instance ownership before reading or mutating alert event records', () => {
-    for (const route of routeBlocks('/api/alerts/events/:id')) {
-      expect(route.block, `${route.method} ${route.path}`).toContain('requireAlertEventAccess(');
-    }
   });
 
   it('requires log permission and rechecks instance scope before returning source availability', () => {
@@ -127,14 +101,12 @@ describe('server instance authorization coverage', () => {
     expect(route.block).toContain('Number.isSafeInteger(id)');
   });
 
-  it('scopes maintenance windows and silence records, including ID-based mutations', () => {
+  it('scopes maintenance windows to live resource authorization', () => {
     expect(source).toContain('await registerMaintenanceRoutes(fastify, verifyToken)');
     const maintenance = readFileSync(resolve(import.meta.dirname, '../maintenance-intervals.ts'), 'utf8');
     expect(maintenance).toContain('canReadResource(await live(),ref)');
     expect(maintenance).toContain('this.access(final,previous');
     expect(maintenance).toContain('this.access(final,next');
-    expect(routeBlocks('/api/silence')[0]?.block).toContain('getAccessibleInstanceIds(');
-    expect(routeBlocks('/api/silence/:id')[0]?.block).toContain('getSilenceInstanceId(');
   });
 
   it('scopes approval lists, details, events, and single or batch review', () => {
@@ -150,14 +122,6 @@ describe('server instance authorization coverage', () => {
     expect(routeBlocks('/api/cron/jobs')[0]?.block).toContain('getAccessibleInstanceIds(');
     for (const route of routeBlocks('/api/cron/jobs/:id')) {
       expect(route.block, `${route.method} ${route.path}`).toContain('requireCronJobAccess(');
-    }
-  });
-
-  it('validates alert rule instance sets and protects ID-based mutations', () => {
-    expect(routeBlocks('/api/alert-rules')[0]?.block).toContain('filterAlertRulesForActor(');
-    expect(routeBlocks('/api/alert-rules')[1]?.block).toContain('validateAlertRuleInstanceIds(');
-    for (const route of routeBlocks('/api/alert-rules/:id')) {
-      expect(route.block, `${route.method} ${route.path}`).toContain('requireAlertRuleAccess(');
     }
   });
 });

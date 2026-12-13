@@ -15,9 +15,9 @@ describe('UI-02: navigation contract', () => {
 
   it('resolves legacy setting routes through the settings shell', () => {
     expect(tabFromPath('/system')).toBe('settings');
-    expect(tabFromPath('/appearance')).toBe('settings');
+    expect(tabFromPath('/llm-config')).toBe('settings');
     expect(inferBasePathFromPathname('/system')).toBe('');
-    expect(inferBasePathFromPathname('/appearance')).toBe('');
+    expect(inferBasePathFromPathname('/llm-config')).toBe('');
   });
 
   it('recognizes every stable settings child route with and without a base path', () => {

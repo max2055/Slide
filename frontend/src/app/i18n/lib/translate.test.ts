@@ -14,36 +14,18 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-describe('MAX-664 first-render locale', () => {
+describe('first-render Chinese locale (zh-CN desktop scope)', () => {
   it.each([
-    ['zh-CN', null, 'zh-CN', '用户名'],
-    ['zh-TW', null, 'zh-CN', '用户名'],
-    ['en-US', 'zh-CN', 'zh-CN', '用户名'],
-    ['zh-CN', 'en', 'en', 'Username'],
-    ['en-US', null, 'en', 'Username'],
-    ['zh-CN', 'invalid', 'zh-CN', '用户名'],
-  ])('initializes synchronously for browser %s, saved %s', async (language, saved, locale, label) => {
+    ['zh-CN', null],
+    ['zh-TW', null],
+    ['en-US', 'zh-CN'],
+    ['en-US', null],
+    ['zh-CN', 'invalid'],
+  ])('always initializes synchronously to zh-CN for browser %s, saved %s', async (language, saved) => {
     vi.stubGlobal('navigator', { language });
     if (saved) storage.set('slide.i18n.locale', saved);
     const { i18n, t } = await import('./translate.ts');
-    expect(i18n.getLocale()).toBe(locale);
-    expect(t('login.username')).toBe(label);
-  });
-
-  it('persists and notifies synchronous changes while preserving the async API', async () => {
-    vi.stubGlobal('navigator', { language: 'en-US' });
-    const { i18n, t } = await import('./translate.ts');
-    const listener = vi.fn();
-    const unsubscribe = i18n.subscribe(listener);
-    const changed = i18n.setLocale('zh-CN');
+    expect(i18n.getLocale()).toBe('zh-CN');
     expect(t('login.username')).toBe('用户名');
-    expect(storage.get('slide.i18n.locale')).toBe('zh-CN');
-    expect(listener).toHaveBeenCalledExactlyOnceWith('zh-CN');
-    await changed;
-    await i18n.setLocale('zh-CN');
-    expect(listener).toHaveBeenCalledTimes(1);
-    await i18n.setLocale('en');
-    expect(t('login.username')).toBe('Username');
-    unsubscribe();
   });
 });

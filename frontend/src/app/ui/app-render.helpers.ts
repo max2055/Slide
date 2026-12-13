@@ -19,7 +19,6 @@ import { icons } from "../../icons.js";
 import { iconForTab, pathForTab, titleForTab, type Tab } from "./navigation.ts";
 import { isLegacyMainSessionKey, parseAgentSessionKey } from "./session-key.ts";
 import { normalizeLowercaseStringOrEmpty, normalizeOptionalString } from "./string-coerce.ts";
-import type { ThemeMode } from "./theme.ts";
 import {
   listThinkingLevelLabels,
   normalizeThinkLevel,
@@ -833,53 +832,6 @@ async function switchChatThinkingLevel(state: AppViewState, nextThinkingLevel: s
   } finally {
     if (requests.get(targetSessionKey) === request) requests.delete(targetSessionKey);
   }
-}
-
-type ThemeModeOption = { id: ThemeMode; label: string; short: string };
-const THEME_MODE_OPTIONS: ThemeModeOption[] = [
-  { id: "system", label: "System", short: "SYS" },
-  { id: "light", label: "Light", short: "LIGHT" },
-  { id: "dark", label: "Dark", short: "DARK" },
-];
-
-export function renderTopbarThemeModeToggle(state: AppViewState) {
-  const modeIcon = (mode: ThemeMode) => {
-    if (mode === "system") {
-      return icons['monitor'];
-    }
-    if (mode === "light") {
-      return icons['sun'];
-    }
-    return icons['moon'];
-  };
-
-  const applyMode = (mode: ThemeMode, e: Event) => {
-    if (mode === state.themeMode) {
-      return;
-    }
-    state.setThemeMode(mode, { element: e.currentTarget as HTMLElement });
-  };
-
-  return html`
-    <div class="topbar-theme-mode" role="group" aria-label="Color mode">
-      ${THEME_MODE_OPTIONS.map(
-        (opt) => html`
-          <button
-            type="button"
-            class="topbar-theme-mode__btn ${opt.id === state.themeMode
-              ? "topbar-theme-mode__btn--active"
-              : ""}"
-            title=${opt.label}
-            aria-label="Color mode: ${opt.label}"
-            aria-pressed=${opt.id === state.themeMode}
-            @click=${(e: Event) => applyMode(opt.id, e)}
-          >
-            ${modeIcon(opt.id)}
-          </button>
-        `,
-      )}
-    </div>
-  `;
 }
 
 export function renderSidebarConnectionStatus(state: AppViewState) {

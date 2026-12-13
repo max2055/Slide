@@ -14,8 +14,6 @@ import type { DirectGatewayClient } from "./direct-gateway.ts";
 import type { Tab } from "./navigation.ts";
 import type { SidebarContent } from "./sidebar-content.ts";
 import type { UiSettings } from "./storage.ts";
-import type { ThemeTransitionContext } from "./theme-transition.ts";
-import type { ResolvedTheme, ThemeMode, ThemeName } from "./theme.ts";
 import type {
   AgentsListResult,
   AgentsFilesListResult,
@@ -47,10 +45,6 @@ export type AppViewState = {
   onboarding: boolean;
   basePath: string;
   connected: boolean;
-  theme: ThemeName;
-  themeMode: ThemeMode;
-  themeResolved: ResolvedTheme;
-  themeOrder: ThemeName[];
   hello: Record<string, unknown> | null;
   slideVersion: string | null;
   permissionsLoading?: boolean;
@@ -134,26 +128,6 @@ export type AppViewState = {
   configSearchQuery: string;
   configActiveSection: string | null;
   configActiveSubsection: string | null;
-  communicationsFormMode: "form" | "raw";
-  communicationsSearchQuery: string;
-  communicationsActiveSection: string | null;
-  communicationsActiveSubsection: string | null;
-  appearanceFormMode: "form" | "raw";
-  appearanceSearchQuery: string;
-  appearanceActiveSection: string | null;
-  appearanceActiveSubsection: string | null;
-  automationFormMode: "form" | "raw";
-  automationSearchQuery: string;
-  automationActiveSection: string | null;
-  automationActiveSubsection: string | null;
-  infrastructureFormMode: "form" | "raw";
-  infrastructureSearchQuery: string;
-  infrastructureActiveSection: string | null;
-  infrastructureActiveSubsection: string | null;
-  aiAgentsFormMode: "form" | "raw";
-  aiAgentsSearchQuery: string;
-  aiAgentsActiveSection: string | null;
-  aiAgentsActiveSubsection: string | null;
   configFormDirty: boolean;
   presenceStatus: string | null;
   agentsLoading: boolean;
@@ -297,9 +271,6 @@ export type AppViewState = {
     clawhubInstallMessage: { kind: "success" | "error"; text: string } | null;
     updateAvailable: import("./types.js").UpdateAvailable | null;
     attentionItems: AttentionItem[];
-    paletteOpen: boolean;
-    paletteQuery: string;
-    paletteActiveIndex: number;
     streamMode: boolean;
     overviewShowGatewayPassword: boolean;
     overviewLogLines: string[];
@@ -317,8 +288,6 @@ export type AppViewState = {
     connect: () => void;
     logout: () => void;
     setTab: (tab: Tab) => void;
-    setTheme: (theme: ThemeName, context?: ThemeTransitionContext) => void;
-    setThemeMode: (mode: ThemeMode, context?: ThemeTransitionContext) => void;
     setBorderRadius: (value: number) => void;
     applySettings: (next: UiSettings) => void;
     loadOverview: () => Promise<void>;

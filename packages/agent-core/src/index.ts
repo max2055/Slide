@@ -1,9 +1,8 @@
 /**
  * @slide/agent-core
  *
- * Production-grade TypeScript agent engine rewritten for Slide from the
- * original Python nanobot design; no original Python runtime or external
- * agent platform is required by this package.
+ * Production-grade TypeScript agent engine built for Slide.
+ * No external agent runtime or gateway is required by this package.
  *
  * Core architecture:
  *   AgentRunner — LLM ↔ Tool execution loop with 6 key mechanisms
@@ -53,9 +52,9 @@ export type { StreamingLimits, StreamingMetrics } from './runtime/streaming-coor
 export { createTurnState, transition, snapshotTurnState, restoreTurnState } from './runtime/turn-state.js';
 export type { TurnState } from './runtime/turn-state.js';
 export type { TurnPhase, RunControl, RuntimeStateSnapshot } from './runtime/contracts.js';
-export { Session, SessionManager, AutoCompact } from "./session.js";
+export { Session, SessionManager, InMemorySessionStore, AutoCompact } from "./session.js";
 export { checkpointFacts } from './runtime/checkpoint.js';
-export type { SessionEntry, SessionMetadata, SessionData, SessionManagerOptions, AutoCompactOptions } from "./session.js";
+export type { SessionEntry, SessionMetadata, SessionData, SessionManagerOptions, SessionStore, AutoCompactOptions } from "./session.js";
 export { SkillsLoader } from "./skills.js";
 export type { Skill, SkillMeta } from "./skills.js";
 export { MemoryStore } from "./memory.js";
@@ -98,8 +97,8 @@ export type { RuntimeEvent } from './runtime/events.js';
 export { projectContextBlocks, runtimeBlock, currentTime } from './context-block.js';
 export type { ContextBlock } from './context-block.js';
 
-export { StructuredMemoryStore, memoryHash } from './memory-record.js';
-export type { MemoryKind, MemoryScope, MemorySource, MemoryRecord, MemoryCandidate, MemoryInput, MemoryJob, MemoryLimits } from './memory-record.js';
+export { StructuredMemoryStore, memoryHash, assertMemoryScope, scopeKey, subjectKey, recordKey, unsafeMemoryText, validateVersionedMemoryImport, MEMORY_KINDS } from './memory-record.js';
+export type { MemoryKind, MemoryScope, MemorySource, MemoryRecord, MemoryCandidate, MemoryInput, MemoryJob, MemoryLimits, MemoryState, MemoryStoreBackend } from './memory-record.js';
 export { MemoryPipeline, ProviderMemoryExtractor, DEFAULT_MEMORY_LIMITS } from './memory-pipeline.js';
 export type { MemoryExtractor, CommittedMemorySnapshot, MemorySourceReader } from './memory-pipeline.js';
 export { MemoryRetriever, DEFAULT_RETRIEVAL_LIMITS, memoryReferenceTokens, emptyRetrieval } from './memory-retrieval.js';

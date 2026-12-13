@@ -1,6 +1,5 @@
 import { canonicalWorkspaceUrl } from "./workbench-routing.ts";
 import { DEFAULT_ACCENT_COLOR, accentForeground } from "./accent-color.ts";
-import { roleScopesAllow } from "../src/shared/operator-scope-compat.ts";
 import { refreshChat } from "./app-chat.ts";
 import { scheduleChatScroll } from "./app-scroll.ts";
 import { loadAgents, type AgentsState } from "./controllers/agents.ts";
@@ -19,8 +18,6 @@ import { applyButtonPalette, primaryFill, type ButtonPalette } from "./btn-palet
 import { getSafeLocalStorage } from "./local-storage.ts";
 import { loadSettings, saveSettings, UI_SETTINGS_STORAGE_KEY, type UiSettings } from "./storage.ts";
 import { normalizeOptionalString } from "./string-coerce.ts";
-import { startThemeTransition, type ThemeTransitionContext } from "./theme-transition.ts";
-import { resolveTheme, type ResolvedTheme, type ThemeMode, type ThemeName } from "./theme.ts";
 import type { AgentsListResult, AttentionItem } from "./types.ts";
 import { resetChatViewState } from "./views/chat.ts";
 import { i18n, isSupportedLocale } from "../i18n/index.ts";
@@ -31,9 +28,6 @@ export { setLastActiveSessionKey } from "./app-last-active-session.ts";
 type SettingsHost = {
   settings: UiSettings;
   password?: string;
-  theme: ThemeName;
-  themeMode: ThemeMode;
-  themeResolved: ResolvedTheme;
   applySessionKey: string;
   sessionKey: string;
   tab: Tab;
@@ -47,7 +41,6 @@ type SettingsHost = {
   agentsList?: AgentsListResult | null;
   agentsSelectedId?: string | null;
   pendingGatewayUrl?: string | null;
-  systemThemeCleanup?: (() => void) | null;
   pendingGatewayToken?: string | null;
 };
 
@@ -75,13 +68,7 @@ export function applySettings(host: SettingsHost, next: UiSettings, persist = tr
   if (isSupportedLocale(normalized.locale) && normalized.locale !== i18n.getLocale()) {
     void i18n.setLocale(normalized.locale);
   }
-  if (next.theme !== host.theme || next.themeMode !== host.themeMode) {
-    host.theme = next.theme;
-    host.themeMode = next.themeMode;
-  }
-  // Startup theme initialization can change the DOM independently of host state.
-  // Reassert the loaded preference even when its stored value is unchanged.
-  applyResolvedTheme(host, resolveTheme(next.theme, next.themeMode));
+  applyResolvedTheme();
   applyBorderRadius(next.borderRadius);
   applyAccentColor(next.accentColor);
   applyDensity(next.fontDensity);
@@ -89,7 +76,6 @@ export function applySettings(host: SettingsHost, next: UiSettings, persist = tr
   applyReduceAnimations(next.reduceAnimations);
   applyNavWidth(next.navWidth);
   applyButtonPalette(next.btnPalette as Partial<ButtonPalette> ?? {}, true);
-  syncSystemThemeListener(host);
   host.applySessionKey = host.settings.lastActiveSessionKey;
   window.dispatchEvent(new CustomEvent("slide-settings-applied"));
 }
@@ -193,43 +179,6 @@ export function getTabSelectionRevision(host: object): number {
   return tabSelectionRevisions.get(host) ?? 0;
 }
 
-function applyThemeTransition(
-  host: SettingsHost,
-  nextTheme: ResolvedTheme,
-  applyTheme: () => void,
-  context?: ThemeTransitionContext,
-) {
-  startThemeTransition({
-    nextTheme,
-    applyTheme,
-    context,
-    currentTheme: host.themeResolved,
-  });
-  syncSystemThemeListener(host);
-}
-
-export function setTheme(host: SettingsHost, next: ThemeName, context?: ThemeTransitionContext) {
-  applyThemeTransition(
-    host,
-    resolveTheme(next, host.themeMode),
-    () => applySettings(host, { ...host.settings, theme: next }),
-    context,
-  );
-}
-
-export function setThemeMode(
-  host: SettingsHost,
-  next: ThemeMode,
-  context?: ThemeTransitionContext,
-) {
-  applyThemeTransition(
-    host,
-    resolveTheme(host.theme, next),
-    () => applySettings(host, { ...host.settings, themeMode: next }),
-    context,
-  );
-}
-
 async function refreshAgentsTab(host: SettingsHost, app: SettingsAppHost) {
   await loadAgents(app);
   const agentId =
@@ -306,9 +255,7 @@ export function syncThemeWithSettings(host: SettingsHost) {
   };
   window.addEventListener("storage", onStorage);
   settingsStorageCleanup.set(host, () => window.removeEventListener("storage", onStorage));
-  host.theme = host.settings.theme ?? "claw";
-  host.themeMode = host.settings.themeMode ?? "system";
-  applyResolvedTheme(host, resolveTheme(host.theme, host.themeMode));
+  applyResolvedTheme();
   applyBorderRadius(host.settings.borderRadius ?? 50);
   applyAccentColor(host.settings.accentColor ?? DEFAULT_ACCENT_COLOR);
   applyDensity(host.settings.fontDensity ?? "standard");
@@ -316,14 +263,11 @@ export function syncThemeWithSettings(host: SettingsHost) {
   applyReduceAnimations(host.settings.reduceAnimations ?? false);
   applyNavWidth(host.settings.navWidth ?? 258);
   applyButtonPalette(host.settings.btnPalette as Partial<ButtonPalette> ?? {}, true);
-  syncSystemThemeListener(host);
 }
 
 export function detachThemeListener(host: SettingsHost) {
   settingsStorageCleanup.get(host)?.();
   settingsStorageCleanup.delete(host);
-  host.systemThemeCleanup?.();
-  host.systemThemeCleanup = null;
 }
 
 const BASE_RADII = { sm: 6, md: 10, lg: 14, xl: 20, full: 9999, default: 10 };
@@ -342,24 +286,14 @@ export function applyBorderRadius(value: number) {
   root.style.setProperty("--radius", `${Math.round(BASE_RADII.default * scale)}px`);
 }
 
-export function applyResolvedTheme(host: SettingsHost, resolved: ResolvedTheme) {
-  host.themeResolved = resolved;
+export function applyResolvedTheme() {
   if (typeof document === "undefined") {
     return;
   }
   const root = document.documentElement;
-  const themeMode = resolved.endsWith("light") ? "light" : "dark";
-  root.dataset.theme = resolved;
-  root.dataset.themeMode = themeMode;
-  root.style.colorScheme = themeMode;
-  // The legacy entry-point initializer and its system listener still read this
-  // key. Keep it aligned so they cannot override an explicit UI preference.
-  try {
-    const storage = getSafeLocalStorage();
-    if (storage?.getItem("app-theme-mode") !== host.themeMode) {
-      storage?.setItem("app-theme-mode", host.themeMode);
-    }
-  } catch { /* blocked storage must not prevent theme application */ }
+  root.dataset.theme = "light";
+  root.dataset.themeMode = "light";
+  root.style.colorScheme = "light";
 }
 
 export function applyAccentColor(hex: string) {
@@ -396,41 +330,6 @@ export function applyNavWidth(width: number) {
   if (typeof document === "undefined") return;
   const clamped = Math.max(200, Math.min(400, width));
   document.documentElement.style.setProperty('--shell-nav-width', `${clamped}px`);
-}
-
-function syncSystemThemeListener(host: SettingsHost) {
-  // Clean up existing listener if mode is not "system"
-  if (host.themeMode !== "system") {
-    host.systemThemeCleanup?.();
-    host.systemThemeCleanup = null;
-    return;
-  }
-
-  // Skip if listener already attached for this host
-  if (host.systemThemeCleanup) {
-    return;
-  }
-
-  if (typeof globalThis.matchMedia !== "function") {
-    return;
-  }
-
-  const mql = globalThis.matchMedia("(prefers-color-scheme: light)");
-  const onChange = () => {
-    if (host.themeMode !== "system") {
-      return;
-    }
-    applyResolvedTheme(host, resolveTheme(host.theme, "system"));
-  };
-  if (typeof mql.addEventListener === "function") {
-    mql.addEventListener("change", onChange);
-    host.systemThemeCleanup = () => mql.removeEventListener("change", onChange);
-    return;
-  }
-  if (typeof mql.addListener === "function") {
-    mql.addListener(onChange);
-    host.systemThemeCleanup = () => mql.removeListener(onChange);
-  }
 }
 
 const explicitUrlSessions = new WeakMap<object, boolean>();
@@ -586,19 +485,6 @@ export async function loadOverview(host: SettingsHost) {
   buildAttentionItems(app);
 }
 
-export function hasOperatorReadAccess(
-  auth: { role?: string; scopes?: readonly string[] } | null,
-): boolean {
-  if (!auth?.scopes) {
-    return false;
-  }
-  return roleScopesAllow({
-    role: auth.role ?? "operator",
-    requestedScopes: ["operator.read"],
-    allowedScopes: auth.scopes,
-  });
-}
-
 export function hasSlidePermission(
   permissions: Set<string> | null | undefined,
   required: string | undefined,
@@ -647,20 +533,6 @@ function buildAttentionItems(host: SettingsAppHost) {
       icon: "x",
       title: "Gateway Error",
       description: host.lastError,
-    });
-  }
-
-  const hello = host.hello;
-  const auth = (hello as { auth?: { role?: string; scopes?: string[] } } | null)?.auth ?? null;
-  if (auth?.scopes && !hasOperatorReadAccess(auth)) {
-    items.push({
-      severity: "warning",
-      icon: "key",
-      title: "Missing operator.read scope",
-      description:
-        "This connection does not have the operator.read scope. Some features may be unavailable.",
-      href: "https://slide-ops.com/docs",
-      external: true,
     });
   }
 

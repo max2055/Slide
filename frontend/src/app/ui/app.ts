@@ -19,7 +19,6 @@ import {
 } from "./app-lifecycle.ts";
 import { readCachedPermissions } from "./permissions.ts";
 import { renderApp } from "./app-render.ts";
-import { MobileNavigationController } from "./mobile-navigation.ts";
 import { switchChatSession } from "./app-render.helpers.ts";
 import {
   exportLogs as exportLogsInternal,
@@ -32,8 +31,6 @@ import {
   applySettings as applySettingsInternal,
   loadOverview as loadOverviewInternal,
   setTab as setTabInternal,
-  setTheme as setThemeInternal,
-  setThemeMode as setThemeModeInternal,
   onPopState as onPopStateInternal,
 } from "./app-settings.ts";
 import {
@@ -51,7 +48,6 @@ import type { ExecApprovalRequest } from "./controllers/exec-approval.ts";
 import { pathForTab, tabFromPath, type Tab } from "./navigation.ts";
 import type { SidebarContent } from "./sidebar-content.ts";
 import { loadSettings, type UiSettings } from "./storage.ts";
-import { VALID_THEME_NAMES, type ResolvedTheme, type ThemeMode, type ThemeName } from "./theme.ts";
 import type {
   AgentsListResult,
   AgentsFilesListResult,
@@ -117,10 +113,6 @@ export class SlideApp extends LitElement {
   @state() onboarding = resolveOnboardingMode();
   // Start disconnected - let gateway connection determine state
   @state() connected = false;
-  @state() theme: ThemeName = this.settings.theme ?? "claw";
-  @state() themeMode: ThemeMode = this.settings.themeMode ?? "system";
-  @state() themeResolved: ResolvedTheme = "dark";
-  @state() themeOrder: ThemeName[] = this.buildThemeOrder(this.theme);
   @state() hello: Record<string, unknown> | null = null;
   @state() permissionsLoading = false;
   @state() permissionsError: string | null = null;
@@ -188,7 +180,6 @@ export class SlideApp extends LitElement {
   @state() chatAttachments: ChatAttachment[] = [];
   @state() chatManualRefreshInFlight = false;
   @state() navDrawerOpen = false;
-  private mobileNavigation = new MobileNavigationController(this);
 
   onSlashAction?: (action: string) => void;
 
@@ -232,26 +223,6 @@ export class SlideApp extends LitElement {
   @state() configSearchQuery = "";
   @state() configActiveSection: string | null = null;
   @state() configActiveSubsection: string | null = null;
-  @state() communicationsFormMode: "form" | "raw" = "form";
-  @state() communicationsSearchQuery = "";
-  @state() communicationsActiveSection: string | null = null;
-  @state() communicationsActiveSubsection: string | null = null;
-  @state() appearanceFormMode: "form" | "raw" = "form";
-  @state() appearanceSearchQuery = "";
-  @state() appearanceActiveSection: string | null = null;
-  @state() appearanceActiveSubsection: string | null = null;
-  @state() automationFormMode: "form" | "raw" = "form";
-  @state() automationSearchQuery = "";
-  @state() automationActiveSection: string | null = null;
-  @state() automationActiveSubsection: string | null = null;
-  @state() infrastructureFormMode: "form" | "raw" = "form";
-  @state() infrastructureSearchQuery = "";
-  @state() infrastructureActiveSection: string | null = null;
-  @state() infrastructureActiveSubsection: string | null = null;
-  @state() aiAgentsFormMode: "form" | "raw" = "form";
-  @state() aiAgentsSearchQuery = "";
-  @state() aiAgentsActiveSection: string | null = null;
-  @state() aiAgentsActiveSubsection: string | null = null;
 
   @state() agentsLoading = false;
   @state() agentsList: AgentsListResult | null = null;
@@ -394,9 +365,6 @@ export class SlideApp extends LitElement {
 
   // Overview dashboard state
   @state() attentionItems: import("./types.js").AttentionItem[] = [];
-  @state() paletteOpen = false;
-  @state() paletteQuery = "";
-  @state() paletteActiveIndex = 0;
   @state() overviewShowGatewayPassword = false;
   @state() overviewLogLines: string[] = [];
   @state() overviewLogCursor = 0;
@@ -661,31 +629,12 @@ export class SlideApp extends LitElement {
     window.history.replaceState({}, "", url);
   }
 
-  setTheme(next: ThemeName, context?: Parameters<typeof setThemeInternal>[2]) {
-    setThemeInternal(this as unknown as Parameters<typeof setThemeInternal>[0], next, context);
-    this.themeOrder = this.buildThemeOrder(next);
-  }
-
-  setThemeMode(next: ThemeMode, context?: Parameters<typeof setThemeModeInternal>[2]) {
-    setThemeModeInternal(
-      this as unknown as Parameters<typeof setThemeModeInternal>[0],
-      next,
-      context,
-    );
-  }
-
   setBorderRadius(value: number) {
     applySettingsInternal(this as unknown as Parameters<typeof applySettingsInternal>[0], {
       ...this.settings,
       borderRadius: value,
     });
     this.requestUpdate();
-  }
-
-  buildThemeOrder(active: ThemeName): ThemeName[] {
-    const all = [...VALID_THEME_NAMES];
-    const rest = all.filter((id) => id !== active);
-    return [active, ...rest];
   }
 
   async loadOverview() {

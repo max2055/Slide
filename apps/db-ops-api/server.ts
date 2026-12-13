@@ -115,13 +115,10 @@ import { notificationDatabaseService } from './src/notification-database-service
 import { notificationService } from './src/notification-service.js';
 import { schemaService } from './src/schema-service.js';
 import { schemaDatabaseService } from './src/schema-database-service.js';
-import { topsqlAnalysisService } from './src/topsql-analysis-service.js';
-import { faultDiagnosisService } from './src/fault-diagnosis-service.js';
 import { analysisDispatchStore } from './src/analysis/analysis-runtime.js';
 import { registerAnalysisDispatchHandler } from './src/analysis/analysis-dispatch-handler.js';
 import { authorizeAnalysisRequest, analysisConfigurationVersion } from './src/analysis/analysis-identity.js';
 import { createAnalysisRecoveryJob, registerAnalysisRecoveryHandler } from './src/analysis/analysis-recovery-schedule.js';
-import { parseFaultDiagnosisInstanceId } from './src/fault-diagnosis-route-input.js';
 import { maintenanceWindowService } from './src/maintenance-window-service.js';
 import { aiAnalysisDatabaseService } from './src/ai-analysis-database-service.js';
 import { analysisAccessSql, canReadAnalysis } from './src/analysis/analysis-access.js';
@@ -184,7 +181,6 @@ import sshSessionPool from './src/ssh-session-pool.js';
 import { registerAgentToolApprovalRoutes } from './src/security/agent-tool-approval-routes.js';
 import { registerAgentSecurityRoutes } from './src/security/agent-security-routes.js';
 import { getAgentToolApprovalService } from './src/security/agent-tool-approval-service.js';
-import { registerDeviceAuthRoutes } from './src/security/device-auth-routes.js';
 import { agentSecurityPolicyService } from './src/security/agent-security-policy-service.js';
 import { registerNetworkDeviceRoutes } from './src/network-devices/network-device-routes.js';
 import { configBackupScheduler } from './src/network-devices/config-backup-scheduler.js';
@@ -435,7 +431,6 @@ async function start() {
   await registerAnalysisBridgeRoutes(fastify, verifyToken);
   await registerAgentToolApprovalRoutes(fastify, verifyToken);
   await registerAgentSecurityRoutes(fastify, verifyToken);
-  await registerDeviceAuthRoutes(fastify, verifyToken);
   await registerNetworkDeviceRoutes(fastify, verifyToken);
   const readHertzBeatOverview = registerHertzBeatMetricRoutes(fastify, verifyToken, {
     connection: hertzBeatConnection, eventOptions: hertzBeatEventOptions,
@@ -3197,80 +3192,13 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
   // ========== AI 分析 API ==========
 
-  // 提交 AI 分析请求
+  // 提交 AI 分析请求（旧版故障诊断/TopSQL/RCA/容量预测编排已并入正式调查 investigations/）
   fastify.post('/api/ai/analysis', {
     preHandler: [verifyToken, requirePermission('ai:manage')],
-    handler: async (request, reply) => {
-      try {
-        const { analysis_type, instance_id, related_id } = request.body as {
-          analysis_type: 'topsql_analysis' | 'alert_rca' | 'fault_diagnosis' | 'capacity_prediction';
-          instance_id?: number;
-          related_id?: number;
-          trigger_type?: 'manual' | 'auto';
-        };
-        const faultInstanceId = analysis_type === 'fault_diagnosis'
-          ? parseFaultDiagnosisInstanceId(instance_id)
-          : null;
-
-        // RCA resolves its sole subject from the referenced alert. A server
-        // alert has no instance_id, so requiring one here made the browser
-        // server-RCA action unreachable before AlertRCAService could validate
-        // the server subject.
-        if (!analysis_type || (analysis_type !== 'alert_rca' && !instance_id)) {
-          return reply.code(400).send({ error: '缺少必要参数：analysis_type, instance_id' });
-        }
-        if (analysis_type === 'fault_diagnosis' && faultInstanceId === null) {
-          return reply.code(400).send({ error: 'instance_id 必须为正整数' });
-        }
-        if (instance_id && !hasInstanceAccess((request as any).user, Number(instance_id), 'read-only')) {
-          return reply.code(403).send({ error: '无权访问该实例' });
-        }
-        if (analysis_type === 'alert_rca' && related_id) {
-          const alert = await notificationDatabaseService.getAlertById(Number(related_id));
-          if (!alert) return reply.code(404).send({ error: '告警不存在' });
-          if (alert.instance_id && !hasInstanceAccess((request as any).user, Number(alert.instance_id), 'read-only')) {
-            return reply.code(404).send({ error: '告警不存在' });
-          }
-        }
-
-        let analysisId: number;
-        let rcaSessionKey: string | undefined;
-
-        switch (analysis_type) {
-          case 'topsql_analysis':
-            if (!related_id) {
-              return reply.code(400).send({ error: 'TopSQL 分析需要 related_id (slow_query_id)' });
-            }
-            analysisId = await topsqlAnalysisService.analyzeSlowQuery(related_id, instance_id, 'manual', (request as any).user);
-            break;
-
-          case 'alert_rca':
-          case 'capacity_prediction':
-            return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER, message: '原内置告警 RCA 与容量预测已随监控切换退役，请通过 HertzBeat 事件中心或调查入口发起分析' });
-
-          case 'fault_diagnosis':
-            const diagnosisResult = await faultDiagnosisService.diagnoseInstance((request as any).user, faultInstanceId);
-            if (!diagnosisResult.success) {
-              return reply.code(diagnosisResult.status === 'unknown' ? 409 : 500).send(diagnosisResult);
-            }
-            return reply.send({ id: diagnosisResult.analysisId, status: diagnosisResult.status, cached: diagnosisResult.cached,
-              session_key: `diagnosis-${diagnosisResult.analysisId}` });
-
-          default:
-            return reply.code(400).send({ error: `不支持的分析类型: ${analysis_type}` });
-        }
-
-        const sessionKeyPrefix: Record<string, string> = {
-          fault_diagnosis: 'diagnosis',
-          topsql_analysis: 'topsql',
-        };
-        const session_key = rcaSessionKey
-          || (analysis_type in sessionKeyPrefix ? `${sessionKeyPrefix[analysis_type]}-${analysisId}` : undefined);
-        return reply.send({ id: analysisId, status: "pending", session_key });
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
+    handler: async (_request, reply) => reply.code(410).send({
+      error: 'LEGACY_AI_ANALYSIS_RETIRED',
+      message: '旧版 AI 分析派发已并入正式调查体系，请通过 /api/investigations 发起调查；SQL 审核请使用 /api/sql/audit；历史记录仍可只读查看。',
+    }),
   });
 
   // 轮询分析状态
@@ -3463,49 +3391,13 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 重新分析
+  // 重新分析（旧版 AI 分析派发已退役，请使用 /api/investigations）
   fastify.post('/api/ai/analysis/:id/reanalyze', {
     preHandler: [verifyToken, requirePermission('ai:manage')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        const existing = await aiAnalysisDatabaseService.getAnalysisById(Number(id));
-        if (!existing) {
-          return reply.code(404).send({ error: '分析记录不存在' });
-        }
-        const faultInstanceId = existing.analysis_type === 'fault_diagnosis'
-          ? parseFaultDiagnosisInstanceId(existing.instance_id)
-          : null;
-        if (existing.analysis_type === 'fault_diagnosis' && faultInstanceId === null) {
-          return reply.code(400).send({ error: 'instance_id 必须为正整数' });
-        }
-        if (existing.instance_id && !hasInstanceAccess((request as any).user, Number(existing.instance_id), 'read-only')) {
-          return reply.code(404).send({ error: '分析记录不存在' });
-        }
-
-        const confirmUnknownRetry = (request.body as { confirmUnknownRetry?: unknown } | undefined)?.confirmUnknownRetry === true;
-        if (existing.status === 'unknown' && !confirmUnknownRetry) {
-          return reply.code(409).send({ error: 'ANALYSIS_RETRY_CONFIRMATION_REQUIRED', message: '供应商可能已经执行，重试可能再次计费，需要明确确认', analysisId: existing.id, status: 'unknown' });
-        }
-
-        if (existing.analysis_type === 'topsql_analysis' && existing.related_id) {
-          const reanalyzeId = await topsqlAnalysisService.reanalyzeSlowQuery(existing.related_id, existing.instance_id!, 'manual', (request as any).user, existing.status === 'unknown' ? existing.id : undefined);
-          reply.send({ id: reanalyzeId, status: 'pending', message: '重新分析任务已提交' });
-        } else if (existing.analysis_type === 'alert_rca' && existing.related_id) {
-          return reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER, message: '原内置告警 RCA 已随监控切换退役' });
-        } else if (existing.analysis_type === 'fault_diagnosis') {
-          const diagnosisResult = await faultDiagnosisService.diagnoseInstance((request as any).user, faultInstanceId, existing.status === 'unknown' ? existing.id : undefined);
-          if (!diagnosisResult.success) {
-            return reply.code(diagnosisResult.status === 'unknown' ? 409 : 500).send(diagnosisResult);
-          }
-          reply.send({ id: diagnosisResult.analysisId, status: diagnosisResult.status, cached: diagnosisResult.cached, message: diagnosisResult.cached ? '已复用完成的分析' : '重新分析任务已提交' });
-        } else {
-          return reply.code(400).send({ error: '不支持重新分析该类型' });
-        }
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
-    }
+    handler: async (_request, reply) => reply.code(410).send({
+      error: 'LEGACY_AI_ANALYSIS_RETIRED',
+      message: '旧版重新分析入口已并入正式调查体系，请通过 /api/investigations 发起或继续调查。',
+    }),
   });
 
   // 获取自动分析配置

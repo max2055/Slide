@@ -4,21 +4,21 @@
  * with bounded HertzBeat history queries while keeping identical hourly
  * SemanticBucket quality/gap contracts for `calculateBaseline`.
  */
-import { z } from 'zod';
+import { tb, type TbInfer } from '../../validation/typebox-schema.js';
 import type { Pool } from 'mysql2/promise';
 import type { ActorContext } from '../../auth/actor-context.js';
 import { readInvestigationMetrics } from '../../monitoring/hertzbeat/investigation-monitoring.js';
 import { operationsContentHash, resourceRefSchema, type BaselineSeriesIdentity } from '../contracts.js';
 
 export const HOUR = 3_600_000, DAY = 24 * HOUR;
-export const baselineInputSchema = z.strictObject({
+export const baselineInputSchema = tb.strictObject({
   resource: resourceRefSchema,
-  metric: z.string().regex(/^[a-z][a-z0-9_.-]{0,127}$/),
-  dimensions: z.record(z.string().max(128), z.string().max(256)).refine(v => Object.keys(v).length <= 16),
-  mode: z.enum(['daily', 'weekly']),
-  staticThreshold: z.strictObject({ operator: z.enum(['>', '<']), value: z.number().finite() }).optional(),
+  metric: tb.string().regex(/^[a-z][a-z0-9_.-]{0,127}$/),
+  dimensions: tb.record(tb.string().max(128), tb.string().max(256)).refine(v => Object.keys(v).length <= 16),
+  mode: tb.enum(['daily', 'weekly']),
+  staticThreshold: tb.strictObject({ operator: tb.enum(['>', '<']), value: tb.number().finite() }).optional(),
 });
-export type BaselineInput = z.infer<typeof baselineInputSchema>;
+export type BaselineInput = TbInfer<typeof baselineInputSchema>;
 
 export interface SemanticBucket {
   window: { from: string; to: string };

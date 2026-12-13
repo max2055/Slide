@@ -30,10 +30,10 @@ import jwt from 'jsonwebtoken';
  *     ├── AgentRunner (LLM ↔ Tool execution loop)
  *     ├── ToolRegistry (tool registration + validation)
  *     ├── LLMProvider (Anthropic/SDK wrapper)
- *     ├── SessionManager (JSONL-persisted session state)
+ *     ├── SessionStore (MySQL canonical store for actor sessions; in-memory fallback for detached/unit runs)
  *     ├── ContextBuilder (dynamic system prompt assembly)
  *     ├── SkillsLoader (workspace skill discovery)
- *     ├── MemoryStore (persistent memory context)
+ *     ├── BusinessMemoryService (MySQL agent_memories persistence)
  *     └── WebSocketServer (minimal WS transport on AGENT_WS_PORT)
  */
 
@@ -49,21 +49,18 @@ import {
   AgentRunner,
   NoopHook,
   ToolRegistry,
-  SessionManager,
+  InMemorySessionStore,
   Session,
   checkpointFacts,
   ContextBuilder,
   SkillsLoader,
-  MemoryStore,
   cancellationError,
   RuntimeError,
 } from '@slide/agent-core';
-import type { AgentHook, AgentHookContext, Message, ToolSchema, RuntimeCheckpoint } from '@slide/agent-core';
+import type { AgentHook, AgentHookContext, Message, ToolSchema, RuntimeCheckpoint, SessionStore } from '@slide/agent-core';
 import type { IAgentEngine, ChatEvent, ChatEventConsumer, AgentCapabilities, ChatResult, InvokeResult, InvokeOptions } from './types.js';
 import { guardedAnalysisProvider } from '../analysis/analysis-provider.js';
 import { chatDatabaseService } from '../chat-database-service.js';
-import { SubagentManager } from '../agents/subagent-manager.js';
-import { setSubagentManager } from '../agents/subagent-spawn-tool.js';
 import {
   ActorAuthenticationError,
   actorContextService,
@@ -72,7 +69,6 @@ import {
 } from '../auth/actor-context.js';
 import { validateChatSendV2 } from './protocol-v2.js';
 import { agentRunService, type AgentRun } from './agent-run-service.js';
-import { getDeviceAuthService } from '../security/device-auth-service.js';
 import { completeAnalysisTool } from '../tools/generated/slide-self-mgmt/complete_analysis.js';
 import { normalizeToolResult } from '../tools/types.js';
 import { isActorFacingTool, isDeclarativelyReadOnlyTool } from '../tools/security-catalog.js';
@@ -236,10 +232,9 @@ export interface DirectAdapterOptions {
   llmProvider: import('@slide/agent-core').LLMProvider;
   providerForPurpose?: (purpose?: string) => Promise<import('@slide/agent-core').LLMProvider>;
   workspace?: string;              // workspace root path (defaults to process.cwd())
-  sessionManager?: SessionManager; // optional, created from workspace if not provided
+  sessionManager?: SessionStore;   // optional test override; defaults to in-memory store (actor sessions persist in MySQL only)
   contextBuilder?: ContextBuilder; // optional, created from workspace if not provided
   skillsLoader?: SkillsLoader;     // optional, created from workspace if not provided
-  memoryStore?: MemoryStore;       // optional, created from workspace if not provided
   actorContextService?: Pick<ActorContextService, 'authenticateAccessToken' | 'revalidateActor'>;
   heartbeatIntervalMs?: number;
   investigationWatchService?: InvestigationWatchService;
@@ -282,10 +277,9 @@ export class DirectAdapter implements IAgentEngine {
   private readonly authorizeToolCatalog?: DirectAdapterOptions['authorizeToolCatalog'];
   private readonly recordToolDiscovery?: DirectAdapterOptions['recordToolDiscovery'];
   private provider: import('@slide/agent-core').LLMProvider;
-  private sessionManager: SessionManager;
+  private sessionManager: SessionStore;
   private contextBuilder: ContextBuilder;
   private skillsLoader: SkillsLoader;
-  private memoryStore: MemoryStore;
   private actorContexts: Pick<ActorContextService, 'authenticateAccessToken' | 'revalidateActor'>;
   private heartbeatIntervalMs: number;
   private readonly policies = { chat: resolveRuntimePolicy('chat'), invoke: resolveRuntimePolicy('invoke') };
@@ -349,13 +343,11 @@ export class DirectAdapter implements IAgentEngine {
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs || 30_000;
 
     const workspace = opts.workspace || process.cwd();
-    this.memoryStore = opts.memoryStore || new MemoryStore(workspace);
     this.businessMemory = new BusinessMemoryService(workspace, opts.memoryWorkspaceId ?? process.env.SLIDE_MEMORY_WORKSPACE_ID,
       async () => guardedChatProvider(this.providerForPurpose ? await this.providerForPurpose('memory') : this.provider), opts.memoryPipeline, opts.memoryRetrievalLimits);
     this.skillsLoader = opts.skillsLoader || new SkillsLoader(workspace);
-    this.sessionManager = opts.sessionManager || new SessionManager(workspace);
+    this.sessionManager = opts.sessionManager || new InMemorySessionStore();
     this.contextBuilder = opts.contextBuilder || new ContextBuilder(workspace, {
-      memoryStore: this.memoryStore,
       skillsLoader: this.skillsLoader,
       memoryRetrievalLimits: this.businessMemory.retriever.limits,
     });
@@ -382,12 +374,6 @@ export class DirectAdapter implements IAgentEngine {
   async start(): Promise<void> {
     this.lifecycle.signal.throwIfAborted();
     if (this.wsServer) return;
-    // Initialize SubagentManager so spawn_subagent tool can actually execute subagents
-    {
-      const subagentManager = new SubagentManager(this.runner, undefined, this.toolsForActor);
-      setSubagentManager(subagentManager);
-      console.log(`[DirectAdapter] SubagentManager initialized with ${this.registry.toolNames.length} parent tools`);
-    }
 
     // Idempotent guard
     if (this.wsServer) {
@@ -796,16 +782,6 @@ export class DirectAdapter implements IAgentEngine {
               JWT_SECRET,
               randomUUID(),
             );
-            const deviceAuth = (msg as any).deviceAuth;
-            if (deviceAuth && !(await getDeviceAuthService().verify(authenticatedActor, {
-              ...deviceAuth,
-              method: 'GET',
-              path: '/ws/auth',
-              body: '',
-            }))) {
-              closeAfterAuthFailure(4001, 'Device authentication failed');
-              return;
-            }
             if (ws.readyState === WebSocket.OPEN
               && authState === 'authenticating'
               && authGeneration === authenticationGeneration) {
@@ -1455,13 +1431,10 @@ export class DirectAdapter implements IAgentEngine {
     persistedUserId?: string,
   ): Promise<ChatResult> {
     const policy = this.policies.chat;
-    // Actor-owned facts/checkpoints come from MySQL. File entries cannot confer
-    // access or become durable business answers before the completion transaction.
+    // Actor-owned facts and checkpoints come strictly from MySQL — never read or fall back to .jsonl files.
     const cacheKey = _actor ? `db:${_actor.userId}:${sessionKey}` : sessionKey;
     const requestKey = idempotencyKey ? createHash('sha256').update(idempotencyKey).digest('hex') : randomUUID();
-    let session: Session;
-    try { session = this.sessionManager.getOrCreate(cacheKey); }
-    catch (error) { if (!_actor) throw error; session = new Session(cacheKey); }
+    const session = _actor ? new Session(cacheKey) : this.sessionManager.getOrCreate(cacheKey);
     const sessMeta = _actor ? await chatDatabaseService.getSessionMetadata(_actor, sessionKey, 'append') : null;
     if (_actor) {
       const page = await canonicalStore.getPage(_actor, sessionKey, 1000);
@@ -1469,18 +1442,6 @@ export class DirectAdapter implements IAgentEngine {
       session.appendFacts(page.messages);
       session.last_consolidated = 0;
       session.metadata.runtime_checkpoint = sessMeta?.canonicalRuntimeCheckpoint as Record<string, unknown> | undefined;
-      if (sessMeta?.canonicalRuntimeCheckpoint === undefined) {
-        // Upgrade only a checkpoint bound to this exact request; unbound file
-        // facts never become actor-owned database authority by content similarity.
-        const legacy = this.sessionManager._load(sessionKey)?.metadata.runtime_checkpoint;
-        const pendingLegacy = legacy?.pendingToolCalls ?? legacy?.pending_tool_calls;
-        if (legacy?.runtime_request_key === requestKey) {
-          session.metadata.runtime_checkpoint = legacy;
-          await canonicalStore.saveCheckpoint(_actor, sessionKey, legacy);
-        } else if (Array.isArray(pendingLegacy) && pendingLegacy.length) {
-          throw new Error('LEGACY_CHECKPOINT_RECONCILIATION_REQUIRED');
-        }
-      }
     }
     let resumeCheckpoint = session.metadata?.runtime_checkpoint as Record<string, unknown> | undefined;
     let pending = resumeCheckpoint?.pendingToolCalls ?? resumeCheckpoint?.pending_tool_calls;
@@ -1605,15 +1566,19 @@ export class DirectAdapter implements IAgentEngine {
       if (_actor) {
         if (facts.length) await canonicalStore.appendToolFacts(_actor, sessionKey, userFactId, facts, Number(payload.iteration ?? 0), persistedCheckpoint);
         else await canonicalStore.saveCheckpoint(_actor, sessionKey, persistedCheckpoint);
-      }
-      const previousCheckpoint = session.metadata.runtime_checkpoint;
-      const previousMessages = [...session.messages];
-      session.appendFacts(facts);
-      session.metadata.runtime_checkpoint = persistedCheckpoint;
-      try { await this.sessionManager.save(session); }
-      catch (error) {
-        if (!_actor) { session.messages = previousMessages; session.metadata.runtime_checkpoint = previousCheckpoint; throw error; }
-        this.sessionManager.invalidate(cacheKey);
+        session.appendFacts(facts);
+        session.metadata.runtime_checkpoint = persistedCheckpoint;
+      } else {
+        const previousCheckpoint = session.metadata.runtime_checkpoint;
+        const previousMessages = [...session.messages];
+        session.appendFacts(facts);
+        session.metadata.runtime_checkpoint = persistedCheckpoint;
+        try { await this.sessionManager.save(session); }
+        catch (error) {
+          session.messages = previousMessages;
+          session.metadata.runtime_checkpoint = previousCheckpoint;
+          throw error;
+        }
       }
       if (documents.length) await deliver({ type: 'message_parts', operations: [{ type: 'parts.persisted', documents }] });
       if (anchorChanged) {

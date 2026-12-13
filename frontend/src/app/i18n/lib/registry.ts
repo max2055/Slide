@@ -1,24 +1,18 @@
 import type { Locale, TranslationMap } from "./types.ts";
-import { en } from "../locales/en.ts";
 import { zh_CN } from "../locales/zh-CN.ts";
 
-export const DEFAULT_LOCALE: Locale = "en";
+export const DEFAULT_LOCALE: Locale = "zh-CN";
 
-// Both supported languages must be available before the first render.
 export const BUNDLED_TRANSLATIONS: Partial<Record<Locale, TranslationMap>> = {
-  en,
   "zh-CN": zh_CN,
 };
 
-export const SUPPORTED_LOCALES: ReadonlyArray<Locale> = [DEFAULT_LOCALE, "zh-CN"];
+export const SUPPORTED_LOCALES: ReadonlyArray<Locale> = [DEFAULT_LOCALE];
 
 export function isSupportedLocale(value: string | null | undefined): value is Locale {
   return value !== null && value !== undefined && SUPPORTED_LOCALES.includes(value as Locale);
 }
 
-export function resolveNavigatorLocale(navLang: string): Locale {
-  if (navLang.startsWith("zh")) {
-    return "zh-CN";
-  }
+export function resolveNavigatorLocale(_navLang: string): Locale {
   return DEFAULT_LOCALE;
 }

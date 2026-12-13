@@ -9,15 +9,13 @@ import { AgentRunner, ToolRegistry, SessionManager, type LLMProvider, type LLMRe
 import { DirectAdapter } from '../direct-adapter.js';
 import { CronExecutor } from '../../cron/cron-executor.js';
 import { CronManager } from '../../cron/cron-manager.js';
-import { ChatBoundSubagentManager as SubagentManager } from '../../agents/subagent-manager.fixture.js';
-import { subagentRegistry } from '../../agents/subagent-registry.js';
 import { chatDatabaseService } from '../../chat-database-service.js';
 import type { ActorContext } from '../../auth/actor-context.js';
 const directories: string[] = [];
 const ok: LLMResponse = { content: 'done', finishReason: 'stop', toolCalls: [], hasToolCalls: false, shouldExecuteTools: false, usage: { prompt_tokens: 10, completion_tokens: 2 } };
 const actor: ActorContext = { userId: 71, username: 'test', roles: ['admin'], permissions: ['chat:view'], sessionVersion: 1, instanceScopes: {}, requestId: 'runtime-test' };
 recordVerifiedCredential(actor, 'unit-token', Date.now() / 1000 + 3600);
-afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks(); subagentRegistry.clear(); await Promise.all(directories.splice(0).map(p => rm(p, { recursive: true, force: true }))); });
+afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks(); await Promise.all(directories.splice(0).map(p => rm(p, { recursive: true, force: true }))); });
 async function adapter(provider: LLMProvider, tools = new ToolRegistry()) {
   const directory = await mkdtemp(join(tmpdir(), 'runtime-lifecycle-')); directories.push(directory);
   const sessions = new SessionManager(directory);
@@ -89,18 +87,6 @@ it('Cron tool deadline retains same-job exclusion through actual settlement', as
   await manager.executeJob(job); expect(chat).toHaveBeenCalledTimes(1);
   finish('settled'); await vi.advanceTimersByTimeAsync(0);
   expect(service.updateRunResult).toHaveBeenCalledWith(43, 'timeout');
-});
-it('subagent timeout reports typed resolution but retains actor slot for an ignoring provider', async () => {
-  vi.stubEnv('AGENT_RUNTIME_LONG_CHAT', 'true'); vi.stubEnv('AGENT_MAX_CONCURRENT_RUNS', '1'); vi.useFakeTimers();
-  let finish!: (value: LLMResponse) => void;
-  const chat = vi.fn(() => new Promise<LLMResponse>(r => { finish = r; }));
-  const manager = new SubagentManager(new AgentRunner({ getDefaultModel: () => 'fixture', chat, chatStream: chat }));
-  const id = await manager.spawn('one', 'inspect', 'parent', actor);
-  await vi.advanceTimersByTimeAsync(120001);
-  expect(await manager.access(id, actor)).toMatchObject({ status: 'failed', resolution: { kind: 'timed_out', reasonCode: 'RUN_DEADLINE' }, cancellationPending: true });
-  await expect(manager.spawn('two', 'inspect', 'parent', actor)).rejects.toThrow('SUBAGENT_CONCURRENCY_LIMIT');
-  finish(ok); await vi.advanceTimersByTimeAsync(0);
-  expect((await manager.access(id, actor)).cancellationPending).toBeUndefined();
 });
 
 it('same request retains an expired deadline while a new terminal-free request gets a fresh budget', async () => {

@@ -1,10 +1,10 @@
 /** Independent action observation provenance; never masquerades as run tool evidence. */
-import { z } from 'zod';
+import { tb, type TbInfer } from '../../validation/typebox-schema.js';
 import { createHash } from 'node:crypto';
 import { OperationsError, operationsContentHash, type ActionPlanVersion } from '../contracts.js';
 import { actionConfigHash } from './executor.js';
 
-const hash = z.string().regex(/^[a-f0-9]{64}$/);
+const hash = tb.string().regex(/^[a-f0-9]{64}$/);
 export function normalizeActionCheckEndpoint(value: string): string {
   const trimmed = value.trim();
   if (/^https?:\/\//i.test(trimmed)) {
@@ -61,23 +61,23 @@ export interface ActionVerifiedCheck {
   endpoint?: string;
   operation?: string;
 }
-export const healthSampleSchema = z.strictObject({
-  at: z.iso.datetime({ precision: 3 }),
-  serverId: z.number().int().positive(),
+export const healthSampleSchema = tb.strictObject({
+  at: tb.iso.datetime({ precision: 3 }),
+  serverId: tb.number().int().positive(),
   configHash: hash,
   helperHash: hash,
   unitHash: hash,
-  hostFingerprint: z.string().min(1),
-  invocationId: z.string().regex(/^[a-f0-9]{32}$/),
-  active: z.boolean(),
-  running: z.boolean(),
-  mainPid: z.number().int().nonnegative(),
-  httpStatus: z.number().int(),
-  restarts: z.number().int().nonnegative(),
-  endpoint: z.string().min(1).max(256).optional(),
-  operation: z.string().min(1).max(128).optional(),
+  hostFingerprint: tb.string().min(1),
+  invocationId: tb.string().regex(/^[a-f0-9]{32}$/),
+  active: tb.boolean(),
+  running: tb.boolean(),
+  mainPid: tb.number().int().nonnegative(),
+  httpStatus: tb.number().int(),
+  restarts: tb.number().int().nonnegative(),
+  endpoint: tb.string().min(1).max(256).optional(),
+  operation: tb.string().min(1).max(128).optional(),
 });
-export type HealthSample = z.infer<typeof healthSampleSchema>;
+export type HealthSample = TbInfer<typeof healthSampleSchema>;
 export interface VerificationDefinition {
   id: string;
   version: string;

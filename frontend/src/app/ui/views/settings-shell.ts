@@ -30,7 +30,6 @@ import "./agent-sandbox-status.ts";
 import "./prompt-settings.ts";
 import "./scoring-settings.ts";
 import "./session-settings.ts";
-import "./appearance-settings.ts";
 import "./branding-settings.ts";
 import "./users-management.ts";
 import "./rbac-page.ts";
@@ -398,33 +397,6 @@ export class SettingsShell extends LitElement {
     `;
   }
 
-  private renderMobileNavigation() {
-    const activeGroup = this.visibleGroups.find((group) => group.items.some((item) => item.id === this.activePage));
-    return html`
-      <div class="mobile-heading">
-        <div class="mobile-heading__path">设置 / ${activeGroup?.label ?? ""}</div>
-        <div class="mobile-heading__row">
-          <label for="settings-page-select" class="mobile-heading__title">设置页面</label>
-          <select
-            id="settings-page-select" class="settings-select"
-            aria-label="选择设置页面"
-            .value=${this.activePage}
-            @change=${(event: Event) => {
-              const item = settingsItemById((event.target as HTMLSelectElement).value as SettingsPageId);
-              if (item) this.navigateTo(item);
-            }}
-          >
-            ${this.visibleGroups.map((group) => html`
-              <optgroup label=${group.label}>
-                ${group.items.map((item) => html`<option .selected=${item.id === this.activePage} value=${item.id}>${item.label}</option>`)}
-              </optgroup>
-            `)}
-          </select>
-        </div>
-      </div>
-    `;
-  }
-
   private renderContentTabs(item: SettingsItem | undefined) {
     if (!item) return nothing;
     const views = visibleSettingsViews(item, this.permissions);
@@ -449,7 +421,6 @@ export class SettingsShell extends LitElement {
     return html`
       <nav class="settings-nav" aria-label="设置导航">
         ${this.renderDesktopNavigation()}
-        ${this.renderMobileNavigation()}
       </nav>
       <main class="settings-main ${this.activePage === "models" ? "settings-main--models" : ""}">
         ${this.accessDenied && this.permissions === null
@@ -466,7 +437,6 @@ export class SettingsShell extends LitElement {
     switch (this.activePage) {
       case "source": return html`<source-settings></source-settings>`;
       case "branding": return html`<branding-settings></branding-settings>`;
-      case "appearance": return html`<appearance-settings></appearance-settings>`;
       case "notifications": return html`<feishu-notification-settings></feishu-notification-settings>`;
       case "analysis": return this.activeView === "scoring"
         ? html`<scoring-settings-page></scoring-settings-page>`

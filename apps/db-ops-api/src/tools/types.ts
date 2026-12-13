@@ -165,7 +165,7 @@ export interface AnyAgentTool {
   readOnly?: boolean;
   /** Permissions all of which must be present on the authenticated actor. */
   requiredPermissions?: string[];
-  /** Tool scopes for auto-discovery filtering. Mirrors nanobot _scopes. Default ['core']. */
+  /** Tool scopes for auto-discovery filtering. Default ['core']. */
   scope?: string[];
 }
 

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
-import { z } from 'zod';
+import { tb, type TbType } from '../../validation/typebox-schema.js';
 import { ActorContextService, ActorAuthenticationError, type ActorContext } from '../../auth/actor-context.js';
 import { hasPermission } from '../../auth/require-permission.js';
 import { InvestigationAuthorization, freezeInvestigationCaller } from '../../investigations/authorization.js';
@@ -18,14 +18,14 @@ import { RelationService, type RelationEvidence } from '../relations/service.js'
 import { buildGroup, correlate, observationWindow, type AttentionEdge, type AttentionEvent, type AttentionGroup, type CorrelationResult } from './correlator.js';
 import { compareAttention, compareId, scoreAttention } from './scoring.js';
 
-const key = z.string().regex(/^[a-f0-9]{64}$/), version = z.number().int().positive().max(Number.MAX_SAFE_INTEGER - 1);
-const requestSchema = z.strictObject({ observedAt: z.iso.datetime({ precision: 3 }), resources: z.array(resourceRefSchema).min(1).max(20) });
-const pageSchema = z.strictObject({ version: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER - 1).optional(),
-  limit: z.coerce.number().int().min(1).max(100).default(20), cursor: z.string().max(4096).optional() });
-const overrideSchema = z.strictObject({ expectedVersion: version, reason: z.string().trim().min(1).max(1000),
+const key = tb.string().regex(/^[a-f0-9]{64}$/), version = tb.number().int().positive().max(Number.MAX_SAFE_INTEGER - 1);
+const requestSchema = tb.strictObject({ observedAt: tb.iso.datetime({ precision: 3 }), resources: tb.array(resourceRefSchema).min(1).max(20) });
+const pageSchema = tb.strictObject({ version: tb.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER - 1).optional(),
+  limit: tb.coerce.number().int().min(1).max(100).default(20), cursor: tb.string().max(4096).optional() });
+const overrideSchema = tb.strictObject({ expectedVersion: version, reason: tb.string().trim().min(1).max(1000),
   // Exact partition of ALL persisted events. A one-part partition is a merge.
-  partitions: z.array(z.array(z.string().uuid()).min(1).max(1000)).min(1).max(1000) });
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+  partitions: tb.array(tb.array(tb.string().uuid()).min(1).max(1000)).min(1).max(1000) });
+function parse<T>(schema: TbType<T>, value: unknown): T {
   const result = schema.safeParse(value); if (!result.success) throw new OperationsError('OPERATIONS_INPUT_INVALID'); return result.data;
 }
 const decode = (value: any): any => typeof value === 'string' ? JSON.parse(value) : value;

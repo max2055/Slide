@@ -208,9 +208,9 @@ export class SkillsLoader {
       meta[key] = value;
     }
 
-    // Merge nested metadata fields (desc, nanobot)
+    // Merge nested metadata fields (desc, slide)
     const merged: Record<string, unknown> = { ...meta };
-    for (const ns of ['desc', 'nanobot']) {
+    for (const ns of ['desc', 'slide']) {
       const sub = meta[ns];
       if (sub && typeof sub === 'object') {
         Object.assign(merged, sub);

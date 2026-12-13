@@ -1337,7 +1337,7 @@ describe('DirectAdapter', () => {
       const result = await registry.execute('list_database_instances', {});
       expect(result).toContain('ACTOR_CONTEXT_REQUIRED');
       expect(registry.toolNames).not.toContain('slide_complete_analysis');
-      expect(registry.toolNames).toContain('spawn_subagent');
+      expect(registry.toolNames).not.toContain('spawn_subagent');
       expect(registry.toolNames).toContain('slide_add_network_device');
     });
 

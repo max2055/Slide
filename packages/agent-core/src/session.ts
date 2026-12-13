@@ -381,7 +381,39 @@ export interface SessionManagerOptions {
   maxCanonicalBytes?: number;
 }
 
-export class SessionManager {
+export interface SessionStore {
+  getOrCreate(sessionKey: string): Session;
+  save(session: Session): Promise<void>;
+  invalidate(sessionKey: string): void;
+}
+
+/** In-memory-only session store for non-MySQL detached/unit runs; performs zero file I/O. */
+export class InMemorySessionStore implements SessionStore {
+  private cache = new Map<string, Session>();
+  private maxSessions: number;
+  constructor(maxSessions = DEFAULT_MAX_SESSIONS) {
+    this.maxSessions = maxSessions;
+  }
+  getOrCreate(sessionKey: string): Session {
+    const existing = this.cache.get(sessionKey);
+    if (existing) return existing;
+    if (this.cache.size >= this.maxSessions) {
+      const first = this.cache.keys().next().value;
+      if (first) this.cache.delete(first);
+    }
+    const session = new Session(sessionKey);
+    this.cache.set(sessionKey, session);
+    return session;
+  }
+  async save(session: Session): Promise<void> {
+    this.cache.set(session.sessionKey, session);
+  }
+  invalidate(sessionKey: string): void {
+    this.cache.delete(sessionKey);
+  }
+}
+
+export class SessionManager implements SessionStore {
   private workspace: string;
   private sessionsDir: string;
   private cache: Map<string, Session>;

@@ -306,8 +306,8 @@ describe('actor tool policy', () => {
       tool({ name: 'get_instance_connection', ownerOnly: true }),
     )).toBe(false);
     expect(canActorDiscoverTool(actor(['admin']), tool({ name: 'slide_complete_analysis' }))).toBe(false);
-    expect(canActorDiscoverTool(actor(['dba'], ['config:view']), tool({ name: 'spawn_subagent' }))).toBe(false);
-    expect(canActorDiscoverTool(actor(['admin'], ['config:manage']), tool({ name: 'spawn_subagent' }))).toBe(true);
+    expect(canActorDiscoverTool(actor(['dba'], ['config:view']), tool({ name: 'execute_code' }))).toBe(false);
+    expect(canActorDiscoverTool(actor(['admin'], ['ai:execute']), tool({ name: 'execute_code' }))).toBe(true);
   });
 
   it('fails closed for tools without operator-owned security metadata', () => {

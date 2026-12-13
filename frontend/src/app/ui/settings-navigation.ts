@@ -25,7 +25,6 @@ export type SettingsGroup = {
 export type SettingsPageId =
   | "source"
   | "branding"
-  | "appearance"
   | "notifications"
   | "analysis"
   | "models"
@@ -46,7 +45,6 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     label: "平台设置",
     items: [
       { id: "branding", label: "品牌", path: "/settings/platform/branding", icon: "palette" },
-      { id: "appearance", label: "外观", path: "/settings/platform/appearance", icon: "spark" },
       { id: "source", label: "源码仓库", path: "/settings/platform/source", icon: "code", requiredPermission: "config:view" },
       { id: "notifications", label: "通知通道", path: "/settings/platform/notifications", icon: "bell", requiredPermission: "admin:*" },
     ],
@@ -132,7 +130,6 @@ type LegacySettingsTarget = { pageId: SettingsPageId; view?: string };
 
 export const LEGACY_SETTINGS_PATHS: Readonly<Record<string, LegacySettingsTarget>> = {
   "/system": { pageId: "branding" },
-  "/appearance": { pageId: "appearance" },
   "/ai-settings": { pageId: "analysis", view: "automatic" },
   "/scoring-settings": { pageId: "analysis", view: "scoring" },
   "/llm-config": { pageId: "models" },
@@ -145,7 +142,6 @@ export const LEGACY_SETTINGS_PATHS: Readonly<Record<string, LegacySettingsTarget
   "/users": { pageId: "users", view: "accounts" },
   "/rbac": { pageId: "users", view: "roles" },
   "/settings/branding": { pageId: "branding" },
-  "/settings/appearance": { pageId: "appearance" },
   "/settings/feishu-notification": { pageId: "notifications" },
   "/settings/scoring-settings": { pageId: "analysis", view: "scoring" },
   "/settings/ai-settings": { pageId: "analysis", view: "automatic" },

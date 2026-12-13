@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { z } from 'zod';
+import { tb, type TbInfer } from '../../validation/typebox-schema.js';
 import type { ActorContext } from '../../auth/actor-context.js';
 import { freezeInvestigationCaller } from '../../investigations/authorization.js';
 import { OutboxService } from '../../workflows/outbox-service.js';
@@ -20,17 +20,17 @@ import {
   type PlanConnection,
 } from './plan-store.js';
 
-const commandSchema = z.strictObject({
-  planId: z.string().min(1).max(128),
-  expectedVersion: z.number().int().positive().safe(),
-  approvalId: z.string().regex(/^[1-9]\d{0,19}$/),
-  requestKey: z
+const commandSchema = tb.strictObject({
+  planId: tb.string().min(1).max(128),
+  expectedVersion: tb.number().int().positive().safe(),
+  approvalId: tb.string().regex(/^[1-9]\d{0,19}$/),
+  requestKey: tb
     .string()
     .min(1)
     .max(128)
     .regex(/^[A-Za-z0-9_.:-]+$/),
 });
-export type ExecuteCommand = z.infer<typeof commandSchema>;
+export type ExecuteCommand = TbInfer<typeof commandSchema>;
 export interface ExecutionRecord extends ActionExecution {
   actorId: number;
   receipt: unknown;

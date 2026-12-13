@@ -1,27 +1,27 @@
 /** Internal domain route composition. P10 owns public schemas and server
  * registration. Existing JWT/live-session middleware MUST be supplied. */
 import type { FastifyInstance } from 'fastify';
-import { z } from 'zod';
+import { tb, type TbType } from '../../validation/typebox-schema.js';
 import type { ActorContext } from '../../auth/actor-context.js';
 import { OperationsError } from '../contracts.js';
 import { InvestigationStoreError } from '../../investigations/store.js';
 import type { ActionPlanService } from './plan-service.js';
 
-const proposal = z.strictObject({
-  content: z.record(z.string(), z.unknown()),
-  lifetimeMs: z
+const proposal = tb.strictObject({
+  content: tb.record(tb.string(), tb.unknown()),
+  lifetimeMs: tb
     .number()
     .int()
     .positive()
     .max(30 * 60_000)
     .optional(),
 });
-const revision = proposal.extend({ expectedVersion: z.number().int().positive().safe() });
-const version = z.strictObject({ expectedVersion: z.number().int().positive().safe() });
+const revision = proposal.extend({ expectedVersion: tb.number().int().positive().safe() });
+const version = tb.strictObject({ expectedVersion: tb.number().int().positive().safe() });
 const review = version.extend({
-  approvalId: z.string().regex(/^[1-9]\d{0,19}$/),
-  action: z.enum(['approve', 'reject']),
-  note: z.string().max(1000).optional(),
+  approvalId: tb.string().regex(/^[1-9]\d{0,19}$/),
+  action: tb.enum(['approve', 'reject']),
+  note: tb.string().max(1000).optional(),
 });
 export async function registerActionPlanRoutes(
   app: FastifyInstance,
@@ -43,7 +43,7 @@ export async function registerActionPlanRoutes(
       if (!request.user) throw new OperationsError('OPERATIONS_FORBIDDEN');
       return request.user;
     };
-    const body = <T>(schema: z.ZodType<T>, request: any): T => {
+    const body = <T>(schema: TbType<T>, request: any): T => {
       const parsed = schema.safeParse(request.body);
       if (!parsed.success) throw new OperationsError('OPERATIONS_INPUT_INVALID');
       return parsed.data;

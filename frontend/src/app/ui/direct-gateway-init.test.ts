@@ -1,10 +1,4 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-
-// Simulate the stale Vite dependency case: the optional device module cannot be loaded.
-vi.mock('./device-identity.ts', () => {
-  throw new Error('Outdated Optimize Dep');
-});
-
 import { initChatClient, handleDirectAdapterEvent } from './direct-gateway.ts';
 import * as api from '../../api/index.ts';
 import * as appSettings from './app-settings.ts';
@@ -234,7 +228,7 @@ describe('initChatClient', () => {
     expect(localStorage.getItem('permissions')).toBe('["servers:view"]');
   });
 
-  it('continues with JWT WebSocket login when device identity import fails', async () => {
+  it('connects with JWT WebSocket login directly without device identity', async () => {
     const host: Record<string, unknown> = {
       client: null,
       connected: false,
@@ -243,7 +237,7 @@ describe('initChatClient', () => {
 
     initChatClient(host);
     expect(host.client).toBeTruthy();
-    await vi.waitFor(() => expect(MockWebSocket.latest?.frames).toContainEqual(JSON.stringify({ type: 'auth', capabilities: ['parts-stream-v1'], token: 'jwt-token', deviceIdentity: null, deviceAuth: null })));
+    await vi.waitFor(() => expect(MockWebSocket.latest?.frames).toContainEqual(JSON.stringify({ type: 'auth', capabilities: ['parts-stream-v1'], token: 'jwt-token' })));
     expect(host.connected).toBe(false);
     MockWebSocket.latest?.receive({ type: 'auth_ok' });
     await vi.waitFor(() => expect(host.connected).toBe(true));

@@ -8,10 +8,6 @@
 // Core styles
 import './app/styles.css';
 
-// Initialize theme system
-import { initTheme } from './utils/theme-manager.js';
-initTheme();
-
 // Import the main app component
 import './app/ui/app.js';
 import { authFetch } from './api/index.js';

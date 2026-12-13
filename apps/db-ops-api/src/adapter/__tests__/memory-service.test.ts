@@ -259,3 +259,10 @@ it('MAX-455/465: real WS retry returns preparation failure, actual retry and liv
   expect(await request('revoked')).toMatchObject({ type: 'error' });
   expect(provider.chat).toHaveBeenCalledTimes(1);
 });
+
+it('defaults to MySQL memory store, fails explicitly without DB, and writes zero workspace files', async () => {
+  vi.stubEnv('SLIDE_MEMORY_PIPELINE_ENABLED', 'true');
+  const service = new BusinessMemoryService(directory, 'workspace', async () => provider);
+  await expect(service.request(actor, 's1', 'memory.list', {})).rejects.toThrow();
+  expect(await fs.readdir(directory)).toEqual([]);
+});

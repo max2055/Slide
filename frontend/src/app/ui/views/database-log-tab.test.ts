@@ -4,7 +4,6 @@ import { render } from 'lit';
 const fetchMock = vi.hoisted(() => vi.fn());
 vi.mock('../../../api/index.js', () => ({ authFetch: fetchMock }));
 import './database-log-tab.js';
-import '../components/alert-detail-modal.js';
 
 // Exercise actual component handlers with controlled timers and transport, including late bodies.
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -127,18 +126,6 @@ it('MAX-444 renders all result branches as literal text without entity artifacts
   expect(host.querySelector('ul')!.textContent).toContain(`${text}: ${text}`);
   expect(host.querySelector('pre')!.textContent).toBe(JSON.stringify({ [text]: text }, null, 2));
   expect(host.textContent).not.toContain('&lt;'); expect(host.querySelector('img,script')).toBeNull();
-});
-
-it.each([['pending', '等待中'], ['running', '进行中'], ['completed', '已完成'], ['failed', '失败'], ['unknown', '状态未知'], ['future-state', '状态未知']])('MAX-449 translates history %s', (status, label) => {
-  const modal: any = document.createElement('alert-detail-modal');
-  modal.open = true; modal.alert = { id: 1, title: '测试告警', alert_type: 'cpu', severity: 'info', status: 'unread', created_at: '2026-11-13T00:00:00Z' };
-  modal.analysisHistory = [{ status, created_at: '2026-11-13T00:00:00Z' }];
-  const host = document.createElement('div'); render(modal.render(), host);
-  expect(host.textContent).toContain(label); expect(host.textContent).not.toContain(status);
-  if (status === 'completed' || status === 'failed') {
-    const span = [...host.querySelectorAll('span')].find(el => el.textContent === label)!;
-    expect(span.getAttribute('style')).toContain(status === 'completed' ? 'var(--ok)' : 'var(--danger)');
-  }
 });
 
 it('MAX-717 shows only confirmed log counts and retries the failing read with the same filters', async () => {

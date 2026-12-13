@@ -98,7 +98,7 @@ export interface LLMCallOptions {
   temperature?: number;
   maxTokens?: number;
   reasoningEffort?: string;
-  /** Wall-clock timeout in seconds for non-streaming requests. Default: NANOBOT_LLM_TIMEOUT_S (300). */
+  /** Wall-clock timeout in seconds for non-streaming requests. Default: SLIDE_LLM_TIMEOUT_S (300). */
   timeoutS?: number;
   /** Idle timeout in seconds for streaming requests (no token for this long → abort). */
   streamIdleTimeoutS?: number;

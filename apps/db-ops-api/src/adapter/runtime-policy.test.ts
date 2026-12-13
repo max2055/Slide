@@ -1,13 +1,13 @@
 import { expect, it } from 'vitest';
 import { resolveRuntimePolicy } from './runtime-policy.js';
 it.each([
-  ['chat', undefined, 40], ['invoke', 120000, 8], ['subagent', 120000, 25], ['cron', 300000, 40],
+  ['chat', undefined, 40], ['invoke', 120000, 8], ['cron', 300000, 40],
 ] as const)('keeps bounded entry defaults while chat has no implicit whole-run deadline: %s', (entry, runTimeoutMs, maxIterations) => {
   expect(resolveRuntimePolicy(entry, { env: {} })).toMatchObject({ runTimeoutMs, maxIterations, longChat: false });
   expect(resolveRuntimePolicy(entry, { env: {} }).budgetLimits).toBeUndefined();
 });
 it.each([
-  ['chat', undefined, 1000], ['invoke', 120000, 8], ['subagent', 120000, 25], ['cron', 300000, 40],
+  ['chat', undefined, 1000], ['invoke', 120000, 8], ['cron', 300000, 40],
 ] as const)('opens only chat deadline under long policy: %s', (entry, runTimeoutMs, maxIterations) => {
   const policy = resolveRuntimePolicy(entry, { env: { AGENT_RUNTIME_LONG_CHAT: 'true' } });
   expect(policy).toMatchObject({ runTimeoutMs, maxIterations, toolTimeoutMs: 60000, streamIdleTimeoutS: 60 });
@@ -17,7 +17,7 @@ it('keeps the long-chat model-step fuse beyond the ordinary provider-attempt bud
   const policy = resolveRuntimePolicy('chat', { env: { AGENT_RUNTIME_LONG_CHAT: 'true' } });
   expect(policy.maxIterations).toBeGreaterThan(policy.budgetLimits!.maxProviderAttempts);
 });
-it.each(['chat', 'invoke', 'subagent', 'cron'] as const)('preserves explicit legacy limits for %s', entry => {
+it.each(['chat', 'invoke', 'cron'] as const)('preserves explicit legacy limits for %s', entry => {
   const policy = resolveRuntimePolicy(entry, { env: { AGENT_RUNTIME_LONG_CHAT: 'true', AGENT_RUN_TIMEOUT_MS: '17000', AGENT_MAX_ITERATIONS: '3' } });
   expect(policy.maxIterations).toBe(3); expect(policy.runTimeoutMs).toBe(entry === 'cron' ? 300000 : 17000);
 });
@@ -47,7 +47,7 @@ it('does not interpret invalid values as infinite', () => {
   expect(resolveRuntimePolicy('chat', { env: { AGENT_MAX_ITERATIONS: '0' } })).toMatchObject({ runTimeoutMs: undefined, maxIterations: 40 });
   expect(() => resolveRuntimePolicy('chat', { env: { AGENT_RUNTIME_LONG_CHAT: 'yes' } })).toThrow('AGENT_RUNTIME_LONG_CHAT');
 });
-it.each(['invoke', 'subagent'] as const)('preserves legacy invalid-timeout fallback for %s', entry => {
+it.each(['invoke'] as const)('preserves legacy invalid-timeout fallback for %s', entry => {
   expect(resolveRuntimePolicy(entry, { env: { AGENT_RUN_TIMEOUT_MS: '-1' } })).toMatchObject({
     runTimeoutMs: 120000,
     source: 'legacy-default',
@@ -63,8 +63,8 @@ it('respects explicit spec steps, cron timeout and immutable snapshots', () => {
 it('bounds explicit child allowance to parent remainder and rejects exhaustion', () => {
   const parentRemaining = { ...resolveRuntimePolicy('chat', { env: { AGENT_RUNTIME_LONG_CHAT: 'true' } }), maxIterations: 2, runTimeoutMs: 700,
     budgetLimits: { maxToolCalls: 3, maxProviderAttempts: 4, maxTotalTokens: 100, maxNoProgressSteps: 2 } };
-  expect(resolveRuntimePolicy('subagent', { env: {}, parentRemaining })).toMatchObject({ maxIterations: 2, runTimeoutMs: 700, budgetLimits: parentRemaining.budgetLimits });
-  expect(() => resolveRuntimePolicy('subagent', { env: {}, parentRemaining: { ...parentRemaining, maxIterations: 0 } })).toThrow('exhausted');
+  expect(resolveRuntimePolicy('invoke', { env: {}, parentRemaining })).toMatchObject({ maxIterations: 2, runTimeoutMs: 700, budgetLimits: parentRemaining.budgetLimits });
+  expect(() => resolveRuntimePolicy('invoke', { env: {}, parentRemaining: { ...parentRemaining, maxIterations: 0 } })).toThrow('exhausted');
 });
 
 it('freezes supervisor mode and rejects invalid rollout configuration', () => {

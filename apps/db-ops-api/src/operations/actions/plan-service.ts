@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { z } from 'zod';
+import { tb, type TbType } from '../../validation/typebox-schema.js';
 import {
   ActorContextService,
   ActorAuthenticationError,
@@ -28,17 +28,17 @@ import {
   PlanStore, PlanSources, planRows, decodePlanJson, type PlanConnection, type PlanSourceProof,
 } from './plan-store.js';
 
-const refSchema = z.strictObject({
-  planId: z.string().min(1).max(128),
-  expectedVersion: z.number().int().positive().safe(),
+const refSchema = tb.strictObject({
+  planId: tb.string().min(1).max(128),
+  expectedVersion: tb.number().int().positive().safe(),
 });
 const reviewSchema = refSchema.extend({
-  approvalId: z.string().regex(/^[1-9]\d{0,19}$/),
-  action: z.enum(['approve', 'reject']),
-  note: z.string().max(1000).default(''),
+  approvalId: tb.string().regex(/^[1-9]\d{0,19}$/),
+  action: tb.enum(['approve', 'reject']),
+  note: tb.string().max(1000).default(''),
 });
-const executeSchema = refSchema.extend({ approvalId: z.string().regex(/^[1-9]\d{0,19}$/) });
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+const executeSchema = refSchema.extend({ approvalId: tb.string().regex(/^[1-9]\d{0,19}$/) });
+function parse<T>(schema: TbType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) throw new OperationsError('OPERATIONS_INPUT_INVALID');
   return result.data;

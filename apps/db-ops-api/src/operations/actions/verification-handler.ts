@@ -1,6 +1,6 @@
 /** Internal registration ports. Public schema generation/server/worker assembly belongs to P10. */
 import type { FastifyInstance } from 'fastify';
-import { z } from 'zod';
+import { tb } from '../../validation/typebox-schema.js';
 import type { ActorContext } from '../../auth/actor-context.js';
 import type { ClaimedJob } from '../../workflows/worker-runtime.js';
 import { InvestigationStoreError } from '../../investigations/store.js';
@@ -14,7 +14,7 @@ export function verificationWorkflowHandler(
   persistedCaller: (executionId: string) => Promise<ActorContext>,
 ) {
   return async (job: ClaimedJob): Promise<void> => {
-    const p = z.strictObject({ executionId: z.string().uuid() }).safeParse(job.payload);
+    const p = tb.strictObject({ executionId: tb.string().uuid() }).safeParse(job.payload);
     if (job.type !== 'operations.action.verify' || !p.success)
       throw new OperationsError('OPERATIONS_INPUT_INVALID');
     // Composition loads the persisted authority ceiling, never a worker-admin identity.
@@ -31,7 +31,7 @@ export function verifiedActionWorkflowHandler(
 ) {
   const execute = actionWorkflowHandler(executor, workerId);
   return async (job: ClaimedJob): Promise<void> => {
-    const parsed = z.strictObject({ executionId: z.string().uuid() }).safeParse(job.payload);
+    const parsed = tb.strictObject({ executionId: tb.string().uuid() }).safeParse(job.payload);
     if (job.type !== 'operations.action.execute' || !parsed.success)
       throw new OperationsError('OPERATIONS_INPUT_INVALID');
     const actor = await persistedCaller(parsed.data.executionId);
@@ -56,14 +56,14 @@ export async function registerActionVerificationRoutes(
       return reply.code(503).send({ reasonCode: 'OPERATIONS_DEPENDENCY_UNAVAILABLE' });
     });
     const input = (r: any) => {
-      const id = z.string().uuid().safeParse(r.params.id);
+      const id = tb.string().uuid().safeParse(r.params.id);
       if (!id.success) throw new OperationsError('OPERATIONS_INPUT_INVALID');
       if (!r.user) throw new OperationsError('OPERATIONS_FORBIDDEN');
       return { id: id.data, actor: r.user as ActorContext };
     };
     scope.post('/api/operations/action-executions/:id/verification', async (req, reply) => {
       const { actor, id } = input(req);
-      if (req.body != null && !z.strictObject({}).safeParse(req.body).success)
+      if (req.body != null && !tb.strictObject({}).safeParse(req.body).success)
         throw new OperationsError('OPERATIONS_INPUT_INVALID');
       return reply.code(201).send({ verification: await service.prepare(actor, id) });
     });
@@ -75,7 +75,7 @@ export async function registerActionVerificationRoutes(
       '/api/operations/action-executions/:id/verification/versions/:version',
       async (req) => {
         const { actor, id } = input(req);
-        const version = z
+        const version = tb
           .string()
           .regex(/^[1-9]\d{0,14}$/)
           .safeParse((req.params as any).version);

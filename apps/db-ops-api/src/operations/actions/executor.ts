@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { tb, type TbInfer } from '../../validation/typebox-schema.js';
 import { ActorContextService } from '../../auth/actor-context.js';
 import { freezeInvestigationCaller } from '../../investigations/authorization.js';
 import { OperationsAuthorization } from '../authorization.js';
@@ -42,21 +42,21 @@ export function consumeActionInvocation(input: unknown): asserts input is Action
   if (!input || typeof input !== 'object' || !capabilities.delete(input))
     throw new OperationsError('OPERATIONS_FORBIDDEN');
 }
-const receiptSchema = z.strictObject({
-  protocol: z.literal(1),
-  operationId: z.string().uuid(),
-  planHash: z.string().regex(/^[a-f0-9]{64}$/),
-  unit: z.literal('slide-action-demo.service'),
-  configHash: z.string().regex(/^[a-f0-9]{64}$/),
-  helperHash: z.string().regex(/^[a-f0-9]{64}$/),
-  outcome: z.enum(['succeeded', 'not_executed', 'outcome_unknown']),
-  before: z.string().regex(/^[a-f0-9]{32}$/),
-  after: z
+const receiptSchema = tb.strictObject({
+  protocol: tb.literal(1),
+  operationId: tb.string().uuid(),
+  planHash: tb.string().regex(/^[a-f0-9]{64}$/),
+  unit: tb.literal('slide-action-demo.service'),
+  configHash: tb.string().regex(/^[a-f0-9]{64}$/),
+  helperHash: tb.string().regex(/^[a-f0-9]{64}$/),
+  outcome: tb.enum(['succeeded', 'not_executed', 'outcome_unknown']),
+  before: tb.string().regex(/^[a-f0-9]{32}$/),
+  after: tb
     .string()
     .regex(/^[a-f0-9]{32}$/)
     .nullable(),
 });
-export type ActionReceipt = z.infer<typeof receiptSchema>;
+export type ActionReceipt = TbInfer<typeof receiptSchema>;
 export interface ActionAdapter {
   /** Fixed-target read-only identity/config preflight. No restart. */
   preflight(plan: ActionPlanVersion): Promise<void>;

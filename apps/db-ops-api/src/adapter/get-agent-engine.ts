@@ -116,9 +116,8 @@ export async function loadPlatformTools(): Promise<ToolRegistry> {
     toolCatalog.register(executeCodeTool);
     registerPredefinedToolGroups();
 
-    // Collect all AnyAgentTool-formatted tools: catalog + subagent tools
-    const { getSubagentTools } = await import('../agents/subagent-spawn-tool.js');
-    const allTools = [...toolCatalog.getAll(), ...getSubagentTools()];
+    // Collect all AnyAgentTool-formatted tools from catalog
+    const allTools = [...toolCatalog.getAll()];
     assertToolSecurityCatalogCoverage(allTools);
     platformTools = allTools;
     let registeredCount = 0;
@@ -132,7 +131,7 @@ export async function loadPlatformTools(): Promise<ToolRegistry> {
         readOnly: isDeclarativelyReadOnlyTool(anyTool.name),
         concurrencySafe: !anyTool.ownerOnly,
         exclusive: false,
-        scope: anyTool.scope, // Pass through scope for subagent filtering
+        scope: anyTool.scope,
         ownerOnly: anyTool.ownerOnly,
         group: anyTool.group,
         pluginId: anyTool.pluginId,
@@ -146,7 +145,7 @@ export async function loadPlatformTools(): Promise<ToolRegistry> {
       registeredCount++;
     }
 
-    console.log(`[getAgentEngine] Loaded ${registeredCount} platform tools (catalog + subagent)`);
+    console.log(`[getAgentEngine] Loaded ${registeredCount} platform tools`);
   } catch (err) {
     // Do not cache a partially discovered or empty registry. A transient
     // filesystem/import failure must be retriable on the next request.

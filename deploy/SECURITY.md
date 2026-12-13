@@ -51,19 +51,11 @@ Oracle client binaries into the application image or repository.
 
 ## Provider configuration backup
 
-LLM provider API keys are stored encrypted in the platform database. The
-operator backup flow exports only non-secret provider fields and scene
-bindings; it never includes `api_key_encrypted`, plaintext keys, DB passwords
-or URL credentials. Follow
-[Provider 配置备份、恢复与脱敏流程](../docs/slide/development/provider-config-backup.md)
-for the checklist and commands. Keep artifacts outside every Git worktree with
-mode `0600`, verify the sibling SHA-256 before restore, and re-enter
-credentials after a cross-environment restore. Run the disposable MySQL drill
-before relying on the procedure:
-
-```bash
-pnpm --filter slide-api exec tsx tests/provider-config-backup.mysql.ts
-```
+LLM provider API keys are stored encrypted in the platform database. Back up and
+restore provider configurations together with the rest of the platform MySQL
+database using standard platform backup/restore procedures (for example,
+`scripts/qualification/run-environment.sh` backup/restore workflows) while
+protecting `DB_ENCRYPTION_KEY` separately outside the repository.
 
 ## Database network discovery
 

@@ -1,6 +1,6 @@
 export type OperationsActionExecute = { "approvalId": string; "requestKey": string; };
 export type OperationsEmptyCommand = {  };
-export type OperationsPlanDiscovery = { "planId"?: string; "investigationId"?: string; "state"?: "draft" | "pending_approval" | "approved" | "rejected" | "expired" | "superseded"; "limit": number; "cursor"?: string; };
+export type OperationsPlanDiscovery = { "planId"?: string; "investigationId"?: string; "state"?: "draft" | "pending_approval" | "approved" | "rejected" | "expired" | "superseded"; "limit"?: number; "cursor"?: string; };
 export type OperationsTrustedDraft = { "investigationId": string; "resultVersion": number; "targetId": number; "impact": string; };
 export type OperationsManualCaseBinding = { "investigationId": string; "resultVersion": number; "expectedVersion": number; "version": number; "contentHash": string; "applicabilityConfirmed": true; };
 export type OperationsCaseCandidate = { "investigationId": string; "resultVersion": number; "content": { "title": string; "symptoms": string; "faultType": string; "confirmedCause": string; "actions": string; "actualEffect": string; "counterexamples": string; }; "applicability": { "conditions": string; "productVersion": string; "resourceVersion": string; }; "validUntil": string; "humanConfirmed": true; };
@@ -8,7 +8,7 @@ export type OperationsCaseRevision = { "expectedRevision": number; "candidate": 
 export type OperationsCaseReview = { "expectedRevision": number; "version": number; "contentHash": string; "decision": "approved" | "rejected"; "note": string; };
 export type OperationsCaseTransition = { "expectedRevision": number; };
 export type OperationsCaseWithdrawal = { "expectedRevision": number; "reason": string; };
-export type OperationsCaseSearch = { "state": "draft" | "pending_review" | "published" | "expired" | "withdrawn"; "query": string; "faultType"?: string; "resourceType"?: "instance" | "server" | "network_device"; "productVersion"?: string; "resourceVersion"?: string; "limit": number; "cursor"?: string; };
+export type OperationsCaseSearch = { "state"?: "draft" | "pending_review" | "published" | "expired" | "withdrawn"; "query"?: string; "faultType"?: string; "resourceType"?: "instance" | "server" | "network_device"; "productVersion"?: string; "resourceVersion"?: string; "limit"?: number; "cursor"?: string; };
 export type OperationsBaselineInput = { "resource": { "type": "instance" | "server" | "network_device"; "id": number; }; "metric": string; "dimensions": Record<string, string>; "mode": "daily" | "weekly"; "staticThreshold"?: { "operator": ">" | "<"; "value": number; }; };
 export type OperationsResourceRef = { "type": "instance" | "server" | "network_device"; "id": number; };
 export type OperationsRelationInput = { "source": { "type": "instance" | "server" | "network_device"; "id": number; }; "target": { "type": "instance" | "server" | "network_device"; "id": number; }; "relationType": "runs_on" | "replicates_to" | "depends_on" | "connected_to" | "serves"; "evidence": Array<{ "id": string; "version": number; "hash": string; "validUntil": string; }>; "observedAt": string; "validFrom": string; "validUntil": (string | null); "origin": "manual" | "collector" | "model"; };

@@ -65,8 +65,6 @@ const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = 
   query_metrics: Object.freeze({ ...definition('actor', 'read', 'instance', ['metric:view'], 'never', 'none', 'none'),
     resourceTypes: Object.freeze(['instance', 'server', 'network_device'] as const) }),
   slide_complete_cron: definition('internal', 'write', 'cron', [], 'never', 'none', 'none'),
-  spawn_subagent: definition('actor', 'delegate', 'none', ['config:manage'], 'never', 'internal', 'none'),
-  access_subagent: definition('actor', 'delegate', 'none', ['config:manage'], 'never', 'internal', 'none'),
   execute_code: definition('actor', 'execute', 'none', ['ai:execute'], 'always', 'none', 'none'),
   discover_database_endpoints: definition('actor', 'execute', 'network-scan', ['network:discover'], 'always', 'restricted', 'none'),
 });

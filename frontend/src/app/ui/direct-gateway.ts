@@ -20,7 +20,6 @@ import { acceptChatProjection, acceptChatDisplayStream, clearChatDisplayStream, 
 import { loadPermissions, readCachedPermissions } from './permissions.ts';
 import { generateUUID } from './uuid.ts';
 import { chatSessionForEvent, isVisibleChatSession, clearChatSessions, chatSessionHosts, chatAccessDenial, isCurrentChatSession, denyChatSessions } from './chat-session-state.ts';
-import type { DeviceIdentity } from './device-identity.ts';
 
 export type AdapterTextDeltaEvent = { type: 'text_delta'; delta: string; reset?: boolean; thinkingContent?: string; anchorId?: string; partId?: string; partText?: string };
 export type AdapterToolStartEvent = Extract<ToolWireEvent, { type: 'tool_start' }>;
@@ -188,10 +187,6 @@ export class DirectGatewayClient {
   // Retain only retry identity after expiry; these entries have no timers.
   private unconfirmedChats = new Map<string, { frame: Record<string, unknown>; accepted: boolean }>();
   private lastCloseDetails: WebSocketCloseDetails | null = null;
-  private deviceIdentity: DeviceIdentity | null = null;
-  private devicePreparation?: AbortController;
-  private deviceAuthProvider?: (signal: AbortSignal) => Promise<NonNullable<DirectGatewayClient['deviceAuth']>>;
-  private deviceAuth: { deviceId: string; publicKey: string; signature: string; timestamp: number; nonce: string } | null = null;
   private awaitingAccessRefresh = false;
   private activeAccessRefreshInFlight = false;
   private consecutiveAutoRefreshes = 0;
@@ -302,20 +297,8 @@ export class DirectGatewayClient {
     this.onStateChange = opts.onStateChange;
   }
 
-  setDeviceIdentity(identity: DeviceIdentity | null): void {
-    this.deviceIdentity = identity;
-  }
-
-  setDeviceAuth(auth: typeof this.deviceAuth): void {
-    this.deviceAuth = auth;
-  }
-
-  setDeviceAuthProvider(provider: NonNullable<DirectGatewayClient['deviceAuthProvider']>): void {
-    this.deviceAuthProvider = provider;
-  }
-
   connect(): void {
-    if (this.closed || this.authFailed || this.awaitingAccessRefresh || this.ws || this.devicePreparation) {
+    if (this.closed || this.authFailed || this.awaitingAccessRefresh || this.ws) {
       return;
     }
     this.attachActivityListeners();
@@ -329,33 +312,10 @@ export class DirectGatewayClient {
     this.authenticated = false;
     this.authenticatedAt = null;
     this.onStateChange('connecting');
-    if (this.deviceAuthProvider) {
-      // Finish the bounded HTTP challenge before opening the socket: the
-      // server's authentication deadline must not include dependency recovery.
-      const controller = new AbortController(); this.devicePreparation = controller;
-      const timeout = setTimeout(() => controller.abort(), 5_000);
-      void this.deviceAuthProvider(controller.signal).then(proof => {
-        if (this.closed || this.authFailed) return;
-        controller.signal.throwIfAborted();
-        this.openSocket(proof);
-      }).catch(error => {
-        if (this.closed) return;
-        if (error?.status === 401 || error?.status === 403) {
-          this.authFailed = true; this.stopServiceRecovery?.(); this.stopServiceRecovery = undefined;
-          this.detachActivityListeners();
-          this.rejectPendingChatAcknowledgements(new Error(SESSION_EXPIRED_MESSAGE));
-          this.resolveConnectWaiters(false);
-          this.onStateChange('auth_failed');
-        } else {
-          reportServiceUnavailable(); this.onStateChange('disconnected'); this.scheduleReconnect();
-        }
-      }).finally(() => { clearTimeout(timeout); this.devicePreparation = undefined; });
-      return;
-    }
-    this.openSocket(this.deviceAuth);
+    this.openSocket();
   }
 
-  private openSocket(deviceAuth: typeof this.deviceAuth): void {
+  private openSocket(): void {
     const socket = new WebSocket(this.url);
     const connectionId = generateUUID();
     this.ws = socket;
@@ -367,7 +327,7 @@ export class DirectGatewayClient {
         this.unconfirmedChats.clear();
       }
       this.socketToken = token;
-      if (token) socket.send(JSON.stringify({ type: 'auth', capabilities: [PARTS_STREAM_CAPABILITY], token, deviceIdentity: this.deviceIdentity, deviceAuth }));
+      if (token) socket.send(JSON.stringify({ type: 'auth', capabilities: [PARTS_STREAM_CAPABILITY], token }));
     };
 
 
@@ -479,7 +439,6 @@ export class DirectGatewayClient {
   }
 
   disconnect(): void {
-    this.devicePreparation?.abort();
     this.awaitingAccessRefresh = false;
     this.activeAccessRefreshInFlight = false;
     this.detachActivityListeners();
@@ -1691,43 +1650,7 @@ export function initChatClient(host: Record<string, unknown>): void {
   });
 
   host.client = directClient;
-
-  // JWT authentication is the primary login path. Device registration is
-  // additive, so do not make the WebSocket connection wait for an optional
-  // dynamic module or its network requests.
   directClient.connect();
-
-  void import('./device-identity.ts').then(async ({ loadOrCreateDeviceIdentity }) => {
-    try {
-      const identity = await loadOrCreateDeviceIdentity();
-      directClient.setDeviceIdentity(identity);
-      const token = apiClient.getToken();
-      if (token) {
-        const registered = await apiClient.fetchResponseWithAuth('/api/device/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ deviceId: identity.deviceId, publicKey: identity.publicKey }),
-        });
-        if (!registered.ok) return;
-        directClient.setDeviceAuthProvider(async signal => {
-          const challengeResponse = await apiClient.fetchResponseWithAuth('/api/device/challenge', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-            body: JSON.stringify({ deviceId: identity.deviceId }),
-          });
-          if (!challengeResponse.ok) throw Object.assign(new Error('DEVICE_CHALLENGE_UNAVAILABLE'), { status: challengeResponse.status });
-          const challenge = await challengeResponse.json() as { nonce: string };
-          const { signDevicePayload } = await import('./device-identity.ts');
-          const timestamp = Date.now();
-          const payload = [identity.deviceId, timestamp, challenge.nonce, 'GET', '/ws/auth', 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'].join('.');
-          return { deviceId: identity.deviceId, publicKey: identity.publicKey, signature: await signDevicePayload(identity.privateKey, payload), timestamp, nonce: challenge.nonce };
-        });
-      }
-    } catch {
-      // Device registration is additive; JWT login remains available if it fails.
-    }
-  }).catch(() => {
-    // A stale Vite optimized dependency must not leave the user on the login gate.
-  });
 }
 
 export function clearExpiredChatState(
