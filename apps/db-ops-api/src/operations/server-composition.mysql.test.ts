@@ -162,37 +162,33 @@ describe.skipIf(!port)('P10 actual server process registration', () => {
       expect((await createTemplate()).status).toBe(403);
       await fixture.rows("INSERT INTO role_permissions(role_id,permission_id) SELECT 101,id FROM permissions WHERE code='metric:manage'");
       expect(await (await readLibrary()).json()).toMatchObject({ can_manage: true });
-      expect((await createTemplate()).status).toBe(200);
+      const retiredCreate = await createTemplate();
+      expect(retiredCreate.status).toBe(409);
+      expect(await retiredCreate.json()).toEqual({ error: 'SLIDE_MONITORING_CUTOVER' });
       expect(await (await read(staleEditorPath)).json()).toMatchObject({ can_manage: true, unavailable_releases: stalePackage });
-      const publishStale = await post('/api/metrics/templates/stale-library/publish', {
-        operation_key: 'publish-stale', expected_revision: 1, expected_draft_revision: 1,
-      });
-      expect(publishStale.status).toBe(422);
-      expect(await publishStale.json()).toEqual({ error: 'TEMPLATE_PIN_NOT_FOUND' });
-
-      // A diagnosed draft is still editable. Its current snapshot and draft may diverge.
-      const replacement = await post('/api/metrics/templates/unknown-library/item', {
-        operation_key: 'repair-item', item_id: 'item-000', metric: candidate.metric, package: candidate.package,
-      });
-      expect(replacement.status, await replacement.clone().text()).toBe(200);
-      const { item } = TemplateAuthoringSchemas.TemplateAuthoringResult.parse(await replacement.json());
-      expect(item?.version).toBe(2);
-      const repaired = await post('/api/metrics/templates/unknown-library/save', {
-        operation_key: 'repair-draft', name: '草稿含缺失采集包', expected_revision: 0, expected_draft_revision: 0,
-        aggregate: { ...unknown.aggregate, items: [{ item_id: item!.item_id, version: item!.version }] },
-        publish: true, item_names: [],
-      });
-      expect(repaired.status, await repaired.clone().text()).toBe(200);
-      const repairedEditor = TemplateAuthoringSchemas.TemplateEditor.parse(await (await read(unknownEditorPath)).json());
-      expect(repairedEditor).not.toHaveProperty('unavailable_releases');
-      expect(repairedEditor.default_interval_ms).toBe(candidate.default_interval_ms);
-      const restoreDraft = await post('/api/metrics/templates/unknown-library/draft', {
-        operation_key: 'draft-with-legacy-item', expected_draft_revision: repairedEditor.draft.revision, aggregate: unknown.aggregate,
-      });
-      expect(restoreDraft.status, await restoreDraft.clone().text()).toBe(200);
-      expect(await (await read(unknownEditorPath)).json()).toMatchObject({
-        current: { version: 1, items: [item] }, items: unknown.items,
-        default_interval_ms: candidate.default_interval_ms, unavailable_releases: unknownPackage,
+      const retiredWrites = [
+        post('/api/metrics/templates/stale-library/publish', {
+          operation_key: 'publish-stale', expected_revision: 1, expected_draft_revision: 1,
+        }),
+        post('/api/metrics/templates/unknown-library/item', {
+          operation_key: 'repair-item', item_id: 'item-000', metric: candidate.metric, package: candidate.package,
+        }),
+        post('/api/metrics/templates/unknown-library/save', {
+          operation_key: 'repair-draft', name: '草稿含缺失采集包', expected_revision: 0, expected_draft_revision: 0,
+          aggregate: unknown.aggregate, publish: true, item_names: [],
+        }),
+        post('/api/metrics/templates/unknown-library/draft', {
+          operation_key: 'draft-with-legacy-item', expected_draft_revision: 0, aggregate: unknown.aggregate,
+        }),
+        post('/api/metrics/templates/unknown/discovery-preview', { unexpected: true }),
+      ];
+      for (const response of await Promise.all(retiredWrites)) {
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({ error: 'SLIDE_MONITORING_CUTOVER' });
+      }
+      const preservedEditor = TemplateAuthoringSchemas.TemplateEditor.parse(await (await read(unknownEditorPath)).json());
+      expect(preservedEditor).toMatchObject({
+        current: null, items: unknown.items, default_interval_ms: null, unavailable_releases: unknownPackage,
       });
       await fixture.rows("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=101 AND p.code='metric:manage'");
 
@@ -212,10 +208,10 @@ describe.skipIf(!port)('P10 actual server process registration', () => {
         expect((await fetch(`http://127.0.0.1:${httpPort}${path}`)).status).toBe(401);
       }
       expect((await read('/api/metrics/discovery/instance/999')).status).toBe(403);
-      const invalidPreview = await fetch(`http://127.0.0.1:${httpPort}/api/metrics/templates/unknown/discovery-preview`, {
+      const unauthorizedPreview = await fetch(`http://127.0.0.1:${httpPort}/api/metrics/templates/unknown/discovery-preview`, {
         method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ unexpected: true }),
       });
-      expect(invalidPreview.status).toBe(400);
+      expect(unauthorizedPreview.status).toBe(403);
       await fixture.rows("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=101 AND p.code='metric:view'");
       for (const path of metricPaths) expect((await read(path)).status, path).toBe(403);
       await fixture.rows("INSERT INTO role_permissions(role_id,permission_id) SELECT 101,id FROM permissions WHERE code='metric:view'");

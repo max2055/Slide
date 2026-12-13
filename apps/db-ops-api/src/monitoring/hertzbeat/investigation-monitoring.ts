@@ -23,15 +23,17 @@ type Selection = {
   signal?: AbortSignal;
 };
 
+const investigationAccess = { allowService: true } as const;
+
 export async function discoverInvestigationMetrics(actor: ActorContext, resource: ResourceRef, signal?: AbortSignal) {
-  const { binding, reauthorize, reader } = await openBoundMetrics(resource, actor, signal);
+  const { binding, reauthorize, reader } = await openBoundMetrics(resource, actor, signal, investigationAccess);
   await reader.assertBoundMonitor(binding);
   if (!await reauthorize()) throw denied();
   return describeHertzBeatMetrics(binding.app, binding.historyFromMs !== undefined);
 }
 
 export async function readInvestigationMetrics(actor: ActorContext, resource: ResourceRef, selection: Selection = {}) {
-  const { binding, reauthorize, reader } = await openBoundMetrics(resource, actor, selection.signal);
+  const { binding, reauthorize, reader } = await openBoundMetrics(resource, actor, selection.signal, investigationAccess);
   const definitions = describeHertzBeatMetrics(binding.app, binding.historyFromMs !== undefined);
   const requested = selection.ids ? [...new Set(selection.ids)] : definitions.map(definition => definition.id);
   const selected = requested.slice(0, 8);
@@ -112,9 +114,9 @@ export async function readInvestigationMetrics(actor: ActorContext, resource: Re
 export async function readInvestigationAlerts(actor: ActorContext, options: {
   resource?: ResourceRef; activeOnly?: boolean; severity?: 'emergency' | 'critical' | 'error' | 'warning' | 'info'; since?: number; limit: number;
 }) {
-  if (!canReadEvent(actor)) throw denied();
+  if (!canReadEvent(actor, 'alert:view', investigationAccess)) throw denied();
   const target = options.resource && hertzBeatTarget(options.resource);
-  if (target && !hasHertzBeatResourceGrant(actor, target)) throw denied();
+  if (target && !hasHertzBeatResourceGrant(actor, target, investigationAccess)) throw denied();
   const config = await boundMetricSource();
   const pool = dbConnection.getPool();
   if (!pool) throw unavailable();
@@ -127,24 +129,25 @@ export async function readInvestigationAlerts(actor: ActorContext, options: {
     await connection.beginTransaction();
     const executor = eventExecutor(connection);
     const live = await actorContextService.revalidateActorOn(executor, actor, actor.requestId);
-    if (!canReadEvent(live) || target && !await canReadHertzBeatResourceScope(live, target, executor)) throw denied();
+    if (!canReadEvent(live, 'alert:view', investigationAccess)
+      || target && !await canReadHertzBeatResourceScope(live, target, executor, investigationAccess)) throw denied();
     const binding = target && config.bindings.find(binding =>
       binding.resourceKind === target.resourceKind && binding.resourceId === target.resourceId);
     if (target && !binding) throw new Error('HERTZBEAT_NOT_BOUND');
-    if (binding && !await canReadHertzBeatResource(live, binding, executor)) throw new Error('HERTZBEAT_BINDING_UNAVAILABLE');
+    if (binding && !await canReadHertzBeatResource(live, binding, executor, investigationAccess)) throw new Error('HERTZBEAT_BINDING_UNAVAILABLE');
     if (!target && live.resourceBoundary?.instanceIds.length && !config.bindings.some(binding => binding.resourceKind === 'instance'
-      && hasHertzBeatResourceGrant(actor, binding) && hasHertzBeatResourceGrant(live, binding))) throw new Error('HERTZBEAT_NOT_BOUND');
+      && hasHertzBeatResourceGrant(actor, binding, investigationAccess) && hasHertzBeatResourceGrant(live, binding, investigationAccess))) throw new Error('HERTZBEAT_NOT_BOUND');
     if (status.upstreamStatus !== 'fresh') throw new Error('HERTZBEAT_ALERT_SYNC_UNAVAILABLE');
     const visible = new Map<number, HertzBeatBinding>();
     const allowed = [];
     let partial = !target && (live.resourceBoundary?.instanceIds.some(id => !config.bindings.some(binding =>
-      binding.resourceKind === 'instance' && binding.resourceId === id && hasHertzBeatResourceGrant(live, binding))) ?? false);
+      binding.resourceKind === 'instance' && binding.resourceId === id && hasHertzBeatResourceGrant(live, binding, investigationAccess))) ?? false);
     for (const rule of rules) {
       const bound = rule.binding;
       if (bound.resourceKind === 'platform' || (target ? bound.monitorId !== binding?.monitorId : bound.resourceKind !== 'instance')
-        || !hasHertzBeatResourceGrant(actor, bound) || !hasHertzBeatResourceGrant(live, bound)) continue;
+        || !hasHertzBeatResourceGrant(actor, bound, investigationAccess) || !hasHertzBeatResourceGrant(live, bound, investigationAccess)) continue;
       if (!visible.has(bound.monitorId)) {
-        if (!await canReadHertzBeatResource(live, bound, executor)) { partial = true; continue; }
+        if (!await canReadHertzBeatResource(live, bound, executor, investigationAccess)) { partial = true; continue; }
         visible.set(bound.monitorId, bound);
       }
       allowed.push(rule);
@@ -160,8 +163,9 @@ export async function readInvestigationAlerts(actor: ActorContext, options: {
     }
     partial ||= profiles.some(({ item }) => item.status === 'unknown' || item.status === 'pending');
     const current = await actorContextService.revalidateActorOn(executor, actor, actor.requestId);
-    if (!canReadEvent(current) || target && !hasHertzBeatResourceGrant(current, target)
-      || [...visible.values()].some(binding => !hasHertzBeatResourceGrant(current, binding))) throw denied();
+    if (!canReadEvent(current, 'alert:view', investigationAccess)
+      || target && !hasHertzBeatResourceGrant(current, target, investigationAccess)
+      || [...visible.values()].some(binding => !hasHertzBeatResourceGrant(current, binding, investigationAccess))) throw denied();
     const more = profiles.length > options.limit;
     const alerts = profiles.slice(0, options.limit).map(({ item }) => ({
       ...tags, id: item.id, resource: item.resource, title: item.title, status: item.status,

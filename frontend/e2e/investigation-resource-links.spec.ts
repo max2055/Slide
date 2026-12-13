@@ -27,10 +27,13 @@ for(const type of ['instance','server','network_device'] as const)test(`${type}:
   const tags={observed_at:observedAt,observed_from:from,observed_to:observedAt,quality:type==='network_device'?'unknown':'good'};
   const [row]=await env.pool.query(`INSERT INTO alerts (${field},target_type,alert_type,level,title,message,metric_name,metric_value,tags)
     VALUES (101,?,'performance','critical',?,?,'cpu_usage',?,?)`,[type,`${type} 资源往返夹具`,`${type}:101 冻结观测；缺指标不判断正常或宕机；请先调用 get_resource_observations，resourceType=${type}，resourceId=101，再基于返回事实给出中文摘要`,type==='network_device'?null:'91',JSON.stringify(tags)]);
-  await login(page);await page.goto(`${env.url}/alerts`);
-  const card=page.getByRole('row').filter({hasText:`${type} 资源往返夹具`});
-  await expect(card).toBeVisible();
-  await card.getByRole('button',{name:'AI',exact:true}).click();
+  await login(page);await page.goto(`${env.url}/events?view=history&eventSource=archive`);
+  const link=page.locator(`hertzbeat-event-list a[data-event-key="slide:alert:${row.insertId}"]`);
+  await expect(link).toContainText(`${type} 资源往返夹具`);
+  const started=await page.request.post(`${env.url}/api/alerts/${row.insertId}/investigation`,{headers:{authorization:`Bearer ${env.token()}`},data:{}});
+  expect(started.status()).toBe(202);
+  const startedBody=await started.json();expect(startedBody.investigationId).toBeTruthy();
+  await page.goto(`${env.url}/investigations?investigation=${startedBody.investigationId}`);
   await expect(page.locator('.inv-title-row')).toContainText('已完成',{timeout:90_000});
   const id=new URL(page.url()).searchParams.get('investigation')!;expect(id).toBeTruthy();receipts[type]={alert:row.insertId,investigation:id};
   const again=await page.request.post(`${env.url}/api/alerts/${row.insertId}/investigation`,{headers:{authorization:`Bearer ${env.token()}`},data:{}});

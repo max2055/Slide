@@ -390,7 +390,8 @@ describe.skipIf(!port)('configuration real HTTP / MySQL / browser', () => {
     try {
       await settings.goto(`${web}${settingsPath}?view=packages`);
       await browserExpect(settings.locator('metric-settings')).toBeVisible();
-      await browserExpect(settings.locator('template-library')).toHaveCount(1);
+      await browserExpect(settings.locator('metric-settings').getByText('监控配置由监控系统管理')).toBeVisible();
+      await browserExpect(settings.locator('template-library')).toHaveCount(0);
       await browserExpect(settings.locator('template-governance')).toHaveCount(0);
     } finally { await settings.close(); }
   }, 60000);

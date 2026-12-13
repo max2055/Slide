@@ -8,8 +8,17 @@ import { unbracketHost, type HertzBeatBinding } from './bindings.js';
 
 type ResourceTarget = Pick<HertzBeatBinding, 'resourceKind' | 'resourceId'>;
 
-export function hasHertzBeatResourceGrant(actor: ActorContext | undefined, binding: ResourceTarget): boolean {
-  if (!actor || actor.principalKind === 'service') return false;
+export type HertzBeatResourceAccessOptions = {
+  /** Reserved for server-side bounded investigation actors; HTTP routes must omit this. */
+  allowService?: boolean;
+};
+
+export function hasHertzBeatResourceGrant(
+  actor: ActorContext | undefined,
+  binding: ResourceTarget,
+  options?: HertzBeatResourceAccessOptions,
+): boolean {
+  if (!actor || (!options?.allowService && actor.principalKind === 'service')) return false;
   const type = binding.resourceKind === 'network-device' ? 'network_device' : binding.resourceKind;
   const permission = type === 'instance' ? 'instance:view' : type === 'server' ? 'servers:view' : 'network_devices:view';
   return hasPermission(new Set(actor.permissions), permission) && canReadIdentity(actor, { type, id: binding.resourceId });
@@ -44,8 +53,9 @@ async function readResourceEndpoint(target: ResourceTarget, connection?: Resourc
 /** An authorized resource can have an empty event window before it has a monitor or rule binding. */
 export async function canReadHertzBeatResourceScope(
   actor: ActorContext, target: ResourceTarget, connection: ResourceEndpointExecutor,
+  options?: HertzBeatResourceAccessOptions,
 ): Promise<boolean> {
-  return hasHertzBeatResourceGrant(actor, target) && Boolean(await readResourceEndpoint(target, connection));
+  return hasHertzBeatResourceGrant(actor, target, options) && Boolean(await readResourceEndpoint(target, connection));
 }
 
 /** Pass the caller's transaction connection to hold the resource identity through commit. */
@@ -66,6 +76,7 @@ export async function hasHertzBeatResourceEndpoint(
 
 export async function canReadHertzBeatResource(
   actor: ActorContext | undefined, binding: HertzBeatBinding, connection?: ResourceEndpointExecutor,
+  options?: HertzBeatResourceAccessOptions,
 ): Promise<boolean> {
-  return hasHertzBeatResourceGrant(actor, binding) && await hasHertzBeatResourceEndpoint(binding, connection);
+  return hasHertzBeatResourceGrant(actor, binding, options) && await hasHertzBeatResourceEndpoint(binding, connection);
 }

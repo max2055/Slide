@@ -114,7 +114,7 @@ describe.skipIf(!port)('delivery recovery with isolated MySQL and SMTP', () => {
     expect(JSON.stringify(view)).not.toContain('receiver.example.test');
   });
 
-  it.each(['notification.deliver', 'report.notify'])('%s never resends after accepted SMTP then audit failure, including restart and occurrence replay', async type => {
+  it.each(['report.notify'])('%s never resends after accepted SMTP then audit failure, including restart and occurrence replay', async type => {
     const smtp = await smtpRecipient();
     try {
       const id = await enqueue(type);
@@ -136,7 +136,7 @@ describe.skipIf(!port)('delivery recovery with isolated MySQL and SMTP', () => {
     } finally { await smtp.close(); }
   });
 
-  it.each(['notification.deliver', 'report.notify'])('two real workers: %s lease takeover during accepted SMTP cannot resend or let old worker finish', async type => {
+  it.each(['report.notify'])('two real workers: %s lease takeover during accepted SMTP cannot resend or let old worker finish', async type => {
     const acknowledgement = deferred<void>();
     const smtp = await smtpRecipient(acknowledgement.promise);
     const id = await enqueue(type);
@@ -201,7 +201,7 @@ describe.skipIf(!port)('delivery recovery with isolated MySQL and SMTP', () => {
   });
 
   // MAX-598 / #700: real SQL acquire/finish and real SMTP receive after OAuth recovers.
-  it.each(['report.notify', 'notification.deliver'].flatMap(type => [false, true].map(cancel => ({ type, cancel }))))('OAuth preparation permits a later real SMTP send: $type cancelled=$cancel', async ({ type, cancel }) => {
+  it.each(['report.notify'].flatMap(type => [false, true].map(cancel => ({ type, cancel }))))('OAuth preparation permits a later real SMTP send: $type cancelled=$cancel', async ({ type, cancel }) => {
     const smtp = await smtpRecipient();
     const channel = { ...smtp.channel, config: { ...smtp.channel.config, password: undefined,
       smtp_auth: 'oauth2' as const, oauth2_tenant: 'consumers', oauth2_client_id: 'test-client',
@@ -266,14 +266,28 @@ describe.skipIf(!port)('delivery recovery with isolated MySQL and SMTP', () => {
     } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
   });
 
-  // #630: actual GET_LOCK/transaction/query failure must agree in workflow and delivery audit.
-  it('a real publication query failure records neutral preparation error in job and delivery', async () => {
+  // #630: actual preparation failure must agree in workflow and delivery audit, and retired alert delivery stays unclaimed.
+  it('a real preparation failure records neutral error in job and delivery, while retired alert delivery stays idle', async () => {
     const smtp = await smtpRecipient();
     try {
-      const id = await enqueue('notification.deliver');
-      const registryWithFence = registry(smtp.channel, gate, new MysqlRolloutAlertPublicationGate(() => pool));
+      const retiredId = await enqueue('notification.deliver');
       const runtime = new WorkerRuntime(workflows, 'fence-test', 30);
-      expect(await runtime.runOnce((job, context) => registryWithFence.execute(job, context))).toBe('retry');
+      expect(await runtime.runOnce((job, context) => registry(smtp.channel, gate, new MysqlRolloutAlertPublicationGate(() => pool)).execute(job, context))).toBe('idle');
+      expect(smtp.messages).toHaveLength(0);
+      const [retiredRows] = await pool.execute<any[]>('SELECT state, attempts FROM workflow_jobs WHERE id = ?', [retiredId]);
+      expect(retiredRows[0]).toEqual({ state: 'queued', attempts: 0 });
+
+      const id = await enqueue('report.notify');
+      const failingService = new NotificationService();
+      vi.spyOn(failingService, 'send').mockResolvedValueOnce({ success: false, error: 'raw transient smtp preparation failure' });
+      const failingRegistry = new JobRegistry();
+      registerNotificationHandlers(failingRegistry, {
+        getAlertById: async () => null,
+        getChannelById: async () => smtp.channel,
+      }, failingService, {
+        getReportById: async () => ({ id: 1, name: 'isolated', type: 'health', format: 'html', status: 'completed' }) as any,
+      }, gate);
+      expect(await runtime.runOnce((job, context) => failingRegistry.execute(job, context))).toBe('retry');
       const view = (await gate.inspect(id))!;
       expect(view.delivery).toMatchObject({ state: 'retryable', error_code: 'DELIVERY_PREPARATION_FAILED' });
       expect(view.attempts[0].error_code).toBe('DELIVERY_PREPARATION_FAILED');

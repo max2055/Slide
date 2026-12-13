@@ -296,6 +296,12 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
         const [items] = await pool.query('SELECT *, level AS severity FROM alerts WHERE instance_id=101 OR server_id=101 OR network_device_id=101 ORDER BY id');
         return { items, total: items.length, critical: items.length, unread: items.length };
       });
+      app.get('/api/alerts/:id', { preHandler: verify }, async (request: any, reply: any) => {
+        const id = Number(request.params.id);
+        if (!Number.isSafeInteger(id) || id <= 0) return reply.code(400).send({ error: 'INVALID_ID' });
+        const [rows] = await pool.query('SELECT *, level AS severity FROM alerts WHERE id=?', [id]);
+        return rows[0] ?? reply.code(404).send({ error: 'NOT_FOUND' });
+      });
       app.get('/api/ai/analysis', { preHandler: verify }, async () => []);
     }
     if (optionsInput.resourcePilot) {

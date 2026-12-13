@@ -1,6 +1,7 @@
 /** Invoked in a fresh Vitest process by runtime.mysql.test.ts after production
  * collection/event admission. Only model HTTP uses synthetic replies; the
  * batch journal is a separate synthetic test ledger, never the canonical one. */
+import { createServer, type Server } from 'node:http';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
@@ -18,9 +19,92 @@ vi.mock('../product-budget.js', async original => {
   return { ...actual, operationsProductBudget: () => new actual.OperationsBudgetJournal(join(process.env.V23_SOURCE_CHILD_DIRECTORY!, 'synthetic-budget.jsonl')) };
 });
 describe.skipIf(!input)('fresh standalone investigation with SQL policy and real executor', () => {
-  afterAll(async () => { vi.unstubAllGlobals(); await dbConnection.close(); });
+  let readerServer: Server | undefined;
+  const readerEnvKeys = [
+    'SLIDE_HERTZBEAT_SOURCE_ID', 'SLIDE_HERTZBEAT_READ_ORIGIN',
+    'SLIDE_HERTZBEAT_READ_TOKEN', 'SLIDE_HERTZBEAT_BINDINGS',
+  ] as const;
+  const previousReaderEnv = new Map<string, string | undefined>();
+  afterAll(async () => {
+    vi.unstubAllGlobals();
+    if (readerServer) {
+      readerServer.closeAllConnections();
+      await new Promise<void>(resolve => readerServer!.close(() => resolve()));
+    }
+    for (const [key, value] of previousReaderEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await dbConnection.close();
+  });
   it('enforces stored deny/failure, captures real tool evidence and returns an exact source', async () => {
     const config = sourcePackageSchema.parse(JSON.parse(await readFile(input!, 'utf8')));
+    const monitorRevision = '2026-10-18T00:00:00.000Z';
+    const monitorInstance = '192.168.49.130:22';
+    const readToken = 'source-package-reader-token';
+    readerServer = createServer((req, res) => {
+      if (req.method !== 'POST' || req.url !== '/v1/read' || req.headers.authorization !== `Bearer ${readToken}`) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'FORBIDDEN' }));
+        return;
+      }
+      let raw = '';
+      req.on('data', chunk => { raw += chunk; });
+      req.on('end', () => {
+        const body = JSON.parse(raw) as { operation: string; args: Record<string, unknown> };
+        const sampleTime = Date.now() - 30_000;
+        let data: unknown;
+        if (body.operation === 'monitor') {
+          data = {
+            monitor: {
+              id: 3003, app: 'linux', instance: monitorInstance,
+              gmtCreate: monitorRevision, gmtUpdate: monitorRevision,
+              status: 1, scheduleType: 'interval', intervals: 60, jobId: 1000000000, type: 0, scrape: 'static',
+            },
+            params: [
+              { field: 'host', paramValue: '192.168.49.130' },
+              { field: 'port', paramValue: '22' },
+            ],
+          };
+        } else if (body.operation === 'monitorsByApp') {
+          data = [{ id: 3003, app: 'linux', instance: monitorInstance }];
+        } else if (body.operation === 'history') {
+          const group = String(body.args.group ?? '');
+          const field = String(body.args.field ?? '');
+          const values = group === 'disk_free'
+            ? { '{"mounted":"/"}': [{ time: sampleTime, origin: '42.5' }] }
+            : { '{}': [{ time: sampleTime, origin: '18.5' }] };
+          data = { app: 'linux', instance: monitorInstance, metrics: group, field: { name: field, type: 0 }, values };
+        } else {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'UNSUPPORTED_OPERATION' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data }));
+      });
+    });
+    await new Promise<void>(resolve => readerServer!.listen(0, '127.0.0.1', resolve));
+    const readerPort = (readerServer.address() as { port: number }).port;
+    for (const key of readerEnvKeys) previousReaderEnv.set(key, process.env[key]);
+    process.env.SLIDE_HERTZBEAT_SOURCE_ID = 'source-package-test';
+    process.env.SLIDE_HERTZBEAT_READ_ORIGIN = `http://127.0.0.1:${readerPort}`;
+    process.env.SLIDE_HERTZBEAT_READ_TOKEN = readToken;
+    process.env.SLIDE_HERTZBEAT_BINDINGS = JSON.stringify([{
+      sourceId: 'source-package-test',
+      resourceKind: 'server',
+      resourceId: 3,
+      resourceHost: '192.168.49.130',
+      resourcePort: 22,
+      app: 'linux',
+      monitorId: 3003,
+      monitorRevision,
+      verifiedFromMs: 1700000000000,
+      historyFromMs: 1700000000000,
+      monitorHost: '192.168.49.130',
+      monitorPort: 22,
+      monitorInstance,
+    }]);
     expect(await dbConnection.initialize()).toBe(true);
     const pool = dbConnection.getPool()!;
     const query = async (sql: string, args: any[] = []) => (await pool.execute<any>(sql, args))[0];

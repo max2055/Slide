@@ -376,18 +376,13 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
       await cdp.detach();
       await page.screenshot({ path: info.outputPath('cron-editor-focus.png') });
 
-      const instance = dialog.getByRole('combobox', { name: '目标实例', exact: true });
-      await expectTabFocus(page, instance);
-      const database = dialog.getByRole('textbox', { name: '目标数据库', exact: true });
-      await expect(database).toHaveCount(0);
-      await instance.selectOption('7');
-      await expectTabFocus(page, dialog.getByRole('button', { name: '测试执行', exact: true }));
-      await expectTabFocus(page, database);
-      await expect(database).toHaveAccessibleDescription('（未填写时使用实例默认库，或在 SQL 中写明库名）');
-      await page.keyboard.type('information_schema');
-      await expect(database).toHaveValue('information_schema');
-      await expect(database).toHaveAccessibleName('目标数据库');
-      await expect(dialog.getByRole('textbox', { name: 'Cron 表达式', exact: true })).toBeVisible();
+      await expect(dialog.getByRole('combobox', { name: '目标实例', exact: true })).toHaveCount(0);
+      await expect(dialog.getByRole('textbox', { name: '目标数据库', exact: true })).toHaveCount(0);
+      await expect(dialog.getByRole('button', { name: '测试执行', exact: true })).toHaveCount(0);
+      await expect(dialog).toContainText('Slide 平台自身数据库');
+      const cronExpr = dialog.getByRole('textbox', { name: 'Cron 表达式', exact: true });
+      await expectTabFocus(page, cronExpr);
+      await expect(cronExpr).toHaveAccessibleName('Cron 表达式');
       await page.screenshot({ path: info.outputPath('cron-database-focus.png') });
       await closeWithEscape(page, dialog, create);
     });
