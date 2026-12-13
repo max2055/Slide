@@ -225,7 +225,7 @@ export class CanonicalStore {
       || request.actor_kind !== (caller.principalKind ?? 'user') || Number(request.actor_id) !== caller.userId
       || Number(sessions[0].user_id) !== Number(investigation.owner_id) || !request.message_id)
       throw new Error('INVESTIGATION_EXECUTION_INVALID');
-    const [jobs] = await connection.query<any[]>("SELECT *, lease_expires_at > NOW(3) AS live FROM workflow_jobs WHERE id = ? FOR UPDATE", [binding.jobId]);
+    const [jobs] = await connection.query<any[]>("SELECT *, lease_expires_at > NOW(3) AS live, UNIX_TIMESTAMP(lease_expires_at) * 1000 AS lease_expires_ms FROM workflow_jobs WHERE id = ? FOR UPDATE", [binding.jobId]);
     const job = jobs[0], payload = job && decode(job.payload);
     if (!job || job.state !== 'running' || !job.live || job.lease_owner !== binding.workerId
       || Number(job.fencing_token) !== binding.fencingToken || job.job_type !== 'investigation.execute'
@@ -239,7 +239,11 @@ export class CanonicalStore {
       throw new Error('INVESTIGATION_EXECUTION_INVALID');
     const record = await this.authorization.load(connection, binding.investigationId);
     await this.authorization.authorize(connection, caller, record, 'continue', [], snapshot.authority);
-    await this.assertInvestigationLease(connection,binding);
+    // Row lock on workflow_jobs is already held FOR UPDATE in this transaction;
+    // verify wall-clock lease margin without issuing redundant duplicate FOR UPDATE locks.
+    if (Number.isFinite(Number(job.lease_expires_ms)) && Date.now() >= Number(job.lease_expires_ms)) {
+      throw new Error('INVESTIGATION_FENCE_LOST');
+    }
     return { sessionId, messageId: request.message_id, authority: snapshot.authority, request,
       checkpoint: decode(sessions[0].metadata)?.canonicalRuntimeCheckpoint ?? null };
   }
@@ -252,7 +256,6 @@ export class CanonicalStore {
     if (!run || run.state !== 'running' || Number(run.actor_id) !== caller.userId || run.session_id !== sessionId
       || run.message_id !== request.message_id || run.idempotency_key !== `investigation:${request.id}`)
       throw new Error('INVESTIGATION_RUN_INVALID');
-    await this.assertInvestigationLease(connection,binding);
     return { ...access, run };
   }
 

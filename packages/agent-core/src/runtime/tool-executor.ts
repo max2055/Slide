@@ -73,6 +73,7 @@ export class ToolExecutor {
         signal: timeout === Infinity ? spec.signal : controller.signal,
         sessionKey: spec.sessionKey,
         idempotencyKey: spec.idempotencyKey,
+        toolCallId: toolCall.id,
         progressCallback: async event => {
           if (!executionOpen || controller.signal.aborted) return;
           await spec.onToolEvent?.({ toolCallId: toolCall.id, toolName: toolCall.name, phase: 'running', occurredAt: Date.now(), progress: event });
@@ -341,21 +342,32 @@ function stableRedactedJson(value: unknown): string {
   return stableJson(value, true);
 }
 
-function stableJson(value: unknown, redactSensitive: boolean): string {
-  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item, redactSensitive)).join(',')}]`;
+function stableJson(value: unknown, redactSensitive: boolean, seen = new WeakSet<object>()): string {
+  if (typeof value === 'bigint') return JSON.stringify(`${value}n`);
+  if (value === undefined) return '"[undefined]"';
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return '"[Circular]"';
+    seen.add(value);
+    const body = `[${value.map((item) => stableJson(item, redactSensitive, seen)).join(',')}]`;
+    seen.delete(value);
+    return body;
+  }
   if (value && typeof value === 'object') {
+    if (seen.has(value)) return '"[Circular]"';
+    seen.add(value);
     const entries = Object.entries(value as Record<string, unknown>)
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([key, child]) => {
         const normalized = key.toLowerCase();
         const redacted = redactSensitive && /(password|passwd|secret|credential|token|api[_-]?key|private[_-]?key)/i.test(normalized)
           ? JSON.stringify('[REDACTED]')
-          : stableJson(child, redactSensitive);
+          : stableJson(child, redactSensitive, seen);
         return `${JSON.stringify(key)}:${redacted}`;
       });
+    seen.delete(value);
     return `{${entries.join(',')}}`;
   }
-  return JSON.stringify(value);
+  return JSON.stringify(value) ?? '"[unserializable]"';
 }
 
 function redactedToolCallSignature(arguments_: Record<string, unknown>): string {

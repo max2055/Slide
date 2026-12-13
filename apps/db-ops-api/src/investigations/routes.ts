@@ -123,11 +123,21 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
   route('GET', '/api/investigations', async (request, _reply, actor) => {
     const { options, fingerprint, limit, offset } = listInput(request);
     const result = await bridge.storeFor(actor).list(principal(actor), options);
-    const items=[];
-    for(const item of result.items) {
-      try {const latest=await observation.results.list(actor,item.id,undefined,1);
-        items.push({...item,canOperate:await workflow.canOperate(actor,item.id),latestOutcome:latest.items[0]?{resultId:latest.items[0].id,resultVersion:latest.items[0].version,summary:latest.items[0].result.summary,gaps:latest.items[0].result.unresolvedQuestions}:null});
-      } catch(error){if(error instanceof InvestigationStoreError&&[403,404].includes(error.statusCode))continue;throw error;}
+    const items = [];
+    if (result.items.length && typeof observation.results.latestPageSummaries === 'function') {
+      const summaries = await observation.results.latestPageSummaries(actor, result.items.map(item => item.id));
+      for (const item of result.items) {
+        const entry = summaries.get(item.id);
+        if (!entry) continue;
+        items.push({ ...item, canOperate: entry.canOperate, latestOutcome: entry.latestOutcome });
+      }
+    } else {
+      for (const item of result.items) {
+        try {
+          const latest = await observation.results.list(actor, item.id, undefined, 1);
+          items.push({ ...item, canOperate: await workflow.canOperate(actor, item.id), latestOutcome: latest.items[0] ? { resultId: latest.items[0].id, resultVersion: latest.items[0].version, summary: latest.items[0].result.summary, gaps: latest.items[0].result.unresolvedQuestions } : null });
+        } catch (error) { if (error instanceof InvestigationStoreError && [403, 404].includes(error.statusCode)) continue; throw error; }
+      }
     }
     return { items, authorizedCounts: { total: result.total },
       nextCursor: offset + limit < result.total ? Buffer.from(JSON.stringify({ offset: offset + limit, filter: fingerprint })).toString('base64url') : null };

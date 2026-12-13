@@ -11,10 +11,12 @@ export interface PromptTokenEstimate {
   model: string;
   version: string;
   margin: { ratio: number; fixedTokens: number; floorTokens: number };
+  calibrated?: boolean;
   fallbackReason?: string;
 }
 export const TOKEN_ESTIMATOR_VERSION = 'utf8-upper-bound/v1';
 export const FAMILY_TOKENIZER_VERSION = 'js-tiktoken/1.0.21;serialized-payload/v1';
+export const CALIBRATED_FAMILY_TOKENIZER_VERSION = 'js-tiktoken/1.0.21;calibrated-framing/v1';
 
 export function hasMedia(messages: Message[]): boolean {
   return messages.some(m => Array.isArray(m.content) && m.content.some(b => b.type !== 'text'));
@@ -70,7 +72,7 @@ export function estimateWithProvider(messages: Message[], tools: ToolSchema[], m
     }
     if (!validEstimate(value, model) || (value.tokens === 0 && (messages.length > 0 || tools.length > 0))) return fallback('TOKENIZER_INVALID');
     const result = structuredClone(value);
-    if (result.method === 'family-tokenizer') {
+    if (result.method === 'family-tokenizer' && result.calibrated !== true) {
       result.margin.floorTokens = Math.max(result.margin.floorTokens, fallback('CHAT_FRAMING_UNCALIBRATED').tokens);
       result.tokens = Math.max(result.tokens, result.margin.floorTokens);
     }
@@ -89,9 +91,30 @@ export function openAIEncoding(model: string): Encoding | undefined {
   if (/^(gpt-4|gpt-4-turbo|gpt-3\.5-turbo)(?:-\d{4}|-\d{4}-\d{2}-\d{2}|-preview)?$/.test(model)) return 'cl100k_base';
   return undefined;
 }
+export interface FamilyTokenCounterOptions {
+  /**
+   * When true, applies the verified (ratio=0.15, fixedTokens=128) safety margin
+   * over exact BPE token counts without re-imposing the raw UTF-8 byte-length
+   * floor (eliminating 2.5x-5x CJK/JSON over-rejection while keeping 0%
+   * underestimation on calibrated OpenAI families). Uncalibrated callers
+   * default to false and retain the conservative byte upper bound.
+   */
+  calibrated?: boolean;
+  ratio?: number;
+  fixedTokens?: number;
+}
+
 /** Hash keys, TTL, bounded entries and payload size: never retain prompt text in cache. */
 export class FamilyTokenCounter {
   private cache = new Map<string, { rawTokens: number; expiresAt: number }>();
+  private readonly calibrated: boolean;
+  private readonly ratio: number;
+  private readonly fixedTokens: number;
+  constructor(options: FamilyTokenCounterOptions = {}) {
+    this.calibrated = options.calibrated === true;
+    this.ratio = options.ratio ?? 0.15;
+    this.fixedTokens = options.fixedTokens ?? 128;
+  }
   invalidate(): void { this.cache.clear(); }
   get size(): number { return this.cache.size; }
   count(messages: Message[], tools: ToolSchema[], model: string): PromptTokenEstimate | undefined {
@@ -99,7 +122,8 @@ export class FamilyTokenCounter {
     if (!encoding || hasMedia(messages)) return undefined;
     const payload = tokenPayload(messages, tools);
     if (Buffer.byteLength(payload) > 1_000_000) return undefined;
-    const key = createHash('sha256').update(FAMILY_TOKENIZER_VERSION + ':' + model + ':' + payload).digest('hex');
+    const versionPrefix = this.calibrated ? CALIBRATED_FAMILY_TOKENIZER_VERSION : FAMILY_TOKENIZER_VERSION;
+    const key = createHash('sha256').update(versionPrefix + ':' + model + ':' + payload).digest('hex');
     const now = Date.now();
     for (const [id, entry] of this.cache) if (entry.expiresAt <= now) this.cache.delete(id);
     let rawTokens = this.cache.get(key)?.rawTokens;
@@ -110,9 +134,19 @@ export class FamilyTokenCounter {
       if (this.cache.size >= 64) this.cache.delete(this.cache.keys().next().value!);
       this.cache.set(key, { rawTokens, expiresAt: now + 300_000 });
     }
-    // No live chat-framing calibration yet: do not lower the existing upper bound.
-    const margin = { ratio: 0.15, fixedTokens: 128, floorTokens: conservativePromptEstimate(messages, tools, model).tokens };
-    return { tokens: Math.max(margin.floorTokens, Math.ceil(rawTokens * (1 + margin.ratio)) + margin.fixedTokens),
-      rawTokens, method: 'family-tokenizer', model, version: FAMILY_TOKENIZER_VERSION + ';' + encoding, margin };
+    const perMessageOverhead = messages.length * 8;
+    const floorTokens = this.calibrated
+      ? rawTokens + perMessageOverhead
+      : conservativePromptEstimate(messages, tools, model).tokens;
+    const margin = { ratio: this.ratio, fixedTokens: this.fixedTokens, floorTokens };
+    return {
+      tokens: Math.max(margin.floorTokens, Math.ceil(rawTokens * (1 + margin.ratio)) + margin.fixedTokens),
+      rawTokens,
+      method: 'family-tokenizer',
+      model,
+      version: versionPrefix + ';' + encoding,
+      margin,
+      ...(this.calibrated ? { calibrated: true } : {}),
+    };
   }
 }

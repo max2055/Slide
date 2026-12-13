@@ -44,17 +44,29 @@ export const MYSQL_INVESTIGATION_PROFILE = Object.freeze({ ...INVESTIGATION_PROF
   prompt: Object.freeze({ version: '4', hash: hash(MYSQL_INVESTIGATION_PROMPT) }),
   toolAllowlist: Object.freeze([...INVESTIGATION_PROFILES.ops.toolAllowlist, 'read_mysql_activity']) as unknown as string[],
 });
+const COMPOSITE_INVESTIGATION_PROMPT = `${INVESTIGATION_PROMPTS.ops} 跨资源或多引擎调查按每个已授权目标的实际类型选择只读取证工具：MySQL 使用 read_mysql_activity（核对会话状态分布含 Sleep、事务与锁等待链及根阻塞者），PostgreSQL 使用 read_postgres_activity；历史案例使用 search_case_references 且严格与当前 evidence 分离，不能作为本次事实、根因或恢复证明。`;
+export const COMPOSITE_INVESTIGATION_PROFILE = Object.freeze({ ...INVESTIGATION_PROFILES.ops, version: 5,
+  prompt: Object.freeze({ version: '5', hash: hash(COMPOSITE_INVESTIGATION_PROMPT) }),
+  toolAllowlist: Object.freeze([
+    ...INVESTIGATION_PROFILES.ops.toolAllowlist,
+    'search_case_references',
+    'read_postgres_activity',
+    'read_mysql_activity',
+  ]) as unknown as string[],
+});
 export const INVESTIGATION_PROFILE_VERSIONS = Object.freeze([
-  ...Object.values(INVESTIGATION_PROFILES), OPS_CASE_PROFILE, POSTGRES_INVESTIGATION_PROFILE, MYSQL_INVESTIGATION_PROFILE,
+  ...Object.values(INVESTIGATION_PROFILES), OPS_CASE_PROFILE, POSTGRES_INVESTIGATION_PROFILE, MYSQL_INVESTIGATION_PROFILE, COMPOSITE_INVESTIGATION_PROFILE,
 ]);
 export const investigationPrompt = (p: Readonly<InvestigationProfile>) => p.id === 'ops' && p.version === 2 ? CASE_REFERENCE_PROMPT
   : p.id === 'ops' && p.version === 3 ? POSTGRES_INVESTIGATION_PROMPT
-  : p.id === 'ops' && p.version === 4 ? MYSQL_INVESTIGATION_PROMPT : INVESTIGATION_PROMPTS[p.id];
+  : p.id === 'ops' && p.version === 4 ? MYSQL_INVESTIGATION_PROMPT
+  : p.id === 'ops' && p.version === 5 ? COMPOSITE_INVESTIGATION_PROMPT : INVESTIGATION_PROMPTS[p.id];
 
 export function resolveInvestigationProfile(id: string, version: number): Readonly<InvestigationProfile> {
   if (id === 'ops' && version === 2) return OPS_CASE_PROFILE;
   if (id === 'ops' && version === 3) return POSTGRES_INVESTIGATION_PROFILE;
   if (id === 'ops' && version === 4) return MYSQL_INVESTIGATION_PROFILE;
+  if (id === 'ops' && version === 5) return COMPOSITE_INVESTIGATION_PROFILE;
   if ((id !== 'ops' && id !== 'system') || version !== 1) throw new InvestigationStoreError('PROFILE_SUBJECT_UNSUPPORTED');
   return INVESTIGATION_PROFILES[id];
 }

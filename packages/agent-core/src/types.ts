@@ -307,6 +307,8 @@ export interface ToolExecutionContext {
   signal?: AbortSignal;
   sessionKey?: string;
   idempotencyKey?: string;
+  /** Stable per-invocation tool call ID supplied by the runtime (never shared mutable state). */
+  toolCallId?: string;
   progressCallback?: ((event: Record<string, unknown>) => Promise<void> | void) | null;
   /** Let AgentRunner observe thrown exceptions instead of stringifying them. */
   preserveErrors?: boolean;

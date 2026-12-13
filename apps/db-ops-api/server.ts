@@ -381,7 +381,8 @@ async function start() {
     if (request.url.split('?')[0] === '/api/health' || request.url.split('?')[0] === '/api/health/ready') return;
     if (!recovery.ready && recovery.state !== 'standby') return reply.code(503).send(platformUnavailableResponse);
     if (recovery.ready) {
-      try { await recovery.assertOwned(); }
+      const allowCachedRead = request.method === 'GET' || request.method === 'HEAD';
+      try { await recovery.assertOwned({ allowCachedRead }); }
       catch { return reply.code(503).send(platformUnavailableResponse); }
     }
   });

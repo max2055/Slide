@@ -1,4 +1,6 @@
 import { hertzBeatAnalysisSnapshot, readHertzBeatInvestigationSource } from '../monitoring/hertzbeat/events-investigations.js';
+import { projectMetricSeries } from '../monitoring/hertzbeat/metric-projection.js';
+import { databaseService } from '../database-service.js';
 import { allocationHash, readExecutionAllocation, taskExecutionConfiguration, type FrozenExecutionAllocation, type TaskExecutionConfiguration } from './execution-allocation.js';
 import {acknowledgeSummary, parseSummaryJson, summaryRejection, responseHash as canonicalReceiptHash} from '@slide/agent-core';
 import { createHash, randomUUID } from 'node:crypto';
@@ -209,12 +211,22 @@ export function investigationToolContextResult(result: unknown, toolCallId: stri
   if (data?.source === 'hertzbeat'
     && ['query_metrics', 'get_resource_observations', 'get_server_metrics', 'get_server_alerts', 'list_active_alerts'].includes(toolName ?? '')) {
     const projected: Record<string, unknown> = { ...data, contextProjection: 'hertzbeat_monitoring_v1', contextReference: reference };
-    // Preserve the original receipt for the evidence viewer. A model preview uses
-    // a small sample per series so the next turn can include other tool results.
+    // Preserve the original receipt for the evidence viewer. Use question-driven
+    // projection (preserving per-series peak/trough/latest/gaps) instead of blind tail-slicing (§7.3).
     if (Array.isArray(data.metrics)) projected.metrics = data.metrics.map(metric => ({
       ...metric,
-      ...(Array.isArray(metric.series) ? { series: metric.series.map((series: { points: unknown[] }) => Array.isArray(series?.points) && series.points.length > 8
-        ? { ...series, points: series.points.slice(-8), receiptPointCount: series.points.length } : series) } : {}),
+      ...(Array.isArray(metric.series) ? {
+        series: metric.series.map((series: { points: Array<{ time: number; value: number | null }> }) => {
+          if (!Array.isArray(series?.points) || series.points.length <= 8) return series;
+          const summary = projectMetricSeries([series], { maxTotalPoints: 8, focus: 'balanced' }).series[0];
+          return {
+            ...series,
+            points: summary.points,
+            receiptPointCount: series.points.length,
+            projectionSummary: summary.projectionSummary,
+          };
+        }),
+      } : {}),
     }));
     if (Buffer.byteLength(JSON.stringify(projected)) <= 16384) return JSON.stringify({ ...observation, data: projected });
   }
@@ -1156,7 +1168,7 @@ export class InvestigationExecutor {
       const contextToolResult = (result: unknown, _toolId: string) => result !== null && typeof result === 'object'
         && (result as { success?: boolean }).success === true && (result as { status?: string }).status !== 'error'
         ? JSON.stringify(result) : result;
-      let currentToolId: string | undefined;
+      let fallbackToolId: string | undefined;
       let fatalToolFailure: { toolCallId: string; stop: InvestigationStop } | undefined;
       const effective = await this.transaction(async (c) =>
         this.authorization.authorize(
@@ -1172,20 +1184,26 @@ export class InvestigationExecutor {
         if (profile.id === 'system') return this.options.systemToolsForInvestigation?.(actor, snapshot) ?? new ToolRegistry();
         const base = runtime.toolsForActor(actor), registry = new ToolRegistry();
         for (const name of base.toolNames) registry.register(base.get(name)!);
-        if (profile.version === 2) this.cases.register(registry, actor);
-        const directActivity = profile.version === 3 && managedPostgresEnabled() ? readPostgresActivityTool
-          : profile.version === 4 && managedMysql84Enabled() ? readMysqlActivityTool : undefined;
-        if (profile.id === 'ops' && directActivity) {
+        if (profile.version === 2 || profile.version === 5) this.cases.register(registry, actor);
+        const registerDirectActivity = (activityTool: typeof readPostgresActivityTool | typeof readMysqlActivityTool) => {
           registry.register({
-            name: directActivity.name, description: directActivity.description,
-            parameters: directActivity.parameters, readOnly: true, concurrencySafe: false, exclusive: true,
+            name: activityTool.name, description: activityTool.description,
+            parameters: activityTool.parameters, readOnly: true, concurrencySafe: false, exclusive: true,
             execute: async (value, toolContext) => {
-              const { decision, result } = await executeToolWithPolicy(actor, directActivity,
+              const { decision, result } = await executeToolWithPolicy(actor, activityTool,
                 value as Record<string, unknown>, undefined, undefined, undefined, undefined,
                 { investigationId, sessionKey: access.sessionId, signal: toolContext?.signal ?? control.signal });
               return { ...result, policyDecision: decision };
             },
           });
+        };
+        if (profile.id === 'ops') {
+          if ((profile.version === 3 || profile.version === 5) && managedPostgresEnabled()) {
+            registerDirectActivity(readPostgresActivityTool);
+          }
+          if ((profile.version === 4 || profile.version === 5) && (managedMysql84Enabled() || databaseService.isOnDemandMode())) {
+            registerDirectActivity(readMysqlActivityTool);
+          }
         }
         return registry;
       };
@@ -1219,7 +1237,7 @@ export class InvestigationExecutor {
           exclusive: true,
           timeoutMs: Math.min(tool.timeoutMs ?? 10_000, 10_000),
           execute: async (value, toolContext) => {
-            const toolId = currentToolId;
+            const toolId = toolContext?.toolCallId ?? fallbackToolId;
             if (!toolId) throw new Error('INVESTIGATION_TOOL_BINDING_INVALID');
             let wrote = false, started = false;
             try {
@@ -1404,7 +1422,7 @@ export class InvestigationExecutor {
         onProviderRequest: observe,
         onToolExecution: observe,
         onToolEvent: async (e) => {
-          if (e.phase === 'running' && !e.progress) currentToolId = e.toolCallId;
+          if (e.phase === 'running' && !e.progress) fallbackToolId = e.toolCallId;
         },
         checkpointCallback: async (payload) => {
           const fatalStop = payload.phase === 'tools_completed' && fatalToolFailure

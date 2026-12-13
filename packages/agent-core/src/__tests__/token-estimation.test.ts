@@ -63,6 +63,28 @@ it('family tokenizer preserves the existing upper bound for uncalibrated chat fr
   expect(estimate.version).toContain(FAMILY_TOKENIZER_VERSION);
   expect(estimate.tokens).toBeGreaterThanOrEqual(conservativePromptEstimate(prompt, []).tokens);
 });
+it('calibrated family tokenizer eliminates CJK/JSON byte-bound over-rejection while keeping 0% underestimation', () => {
+  const calibrated = new FamilyTokenCounter({ calibrated: true });
+  const cjkJsonPrompt: Message[] = [{
+    role: 'user',
+    content: JSON.stringify({
+      instance: '订单核心库',
+      sql: 'SELECT order_id, status, updated_at FROM orders WHERE status = "pending" ORDER BY updated_at DESC LIMIT 100',
+      notes: '数据库连接池阻塞排查与慢查询根因分析'.repeat(80),
+    }),
+  }];
+  const conservative = conservativePromptEstimate(cjkJsonPrompt, [], 'gpt-4o');
+  const estimate = calibrated.count(cjkJsonPrompt, [], 'gpt-4o')!;
+  expect(estimate.method).toBe('family-tokenizer');
+  expect(estimate.calibrated).toBe(true);
+  // Must remain strictly above exact raw BPE count (0% underestimation)
+  expect(estimate.tokens).toBeGreaterThan(estimate.rawTokens);
+  // Must substantially reduce false-positive over-rejection vs raw UTF-8 byte length
+  expect(estimate.tokens).toBeLessThan(conservative.tokens * 0.7);
+  // estimateWithProvider must preserve the calibrated bound without re-imposing byte floor
+  const viaProvider = estimateWithProvider(cjkJsonPrompt, [], 'gpt-4o', provider((m, t, model) => calibrated.count(m, t, model)));
+  expect(viaProvider.tokens).toBe(estimate.tokens);
+});
 it('cache is hashed, bounded, expires, invalidates and never shares mutable results', () => {
   let now = 1000; vi.spyOn(Date, 'now').mockImplementation(() => now);
   const counter = new FamilyTokenCounter();

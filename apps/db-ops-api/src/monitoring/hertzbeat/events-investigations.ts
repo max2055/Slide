@@ -217,10 +217,24 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
       const to = Math.max(...frozen.members.map(member => member.historical.endMs));
       const key = `hertzbeat:${options.sourceId}:${profile.item.kind}:${profile.item.id}:${current.snapshotKey.toString('hex')}`;
       const message = '从 HertzBeat 触发的只读调查。先用 get_resource_observations(hertzBeatSnapshot=true) 核对按资源冻结的告警发生记录与绝对时间窗口，再独立读取获准的现场证据。使用获准工具核对事实，清楚区分触发窗口与现在；保留不可用证据和原因未确认项。';
+      const memberApps = new Set<string>();
+      for (const { rule } of current.members) {
+        if (rule.binding.app) memberApps.add(rule.binding.app);
+      }
+      if (primaryApp) memberApps.add(primaryApp);
+      const hasMysqlMember = memberApps.has('mysql');
+      const hasPgMember = managedPostgresEnabled() && memberApps.has('postgresql');
+      // Order-invariant profile selection (§7.1): when a multi-resource event
+      // touches both MySQL and PostgreSQL (in any member order), select v5
+      // composite profile so every authorized DB keeps its native activity tool.
+      const selectedProfileVersion = hasMysqlMember && hasPgMember
+        ? 5
+        : primaryApp === 'mysql' ? 4
+        : hasPgMember ? 3 : 1;
       const result = await bridge.createOnConnection(actor, connection, append, {
         title: `HertzBeat ${profile.item.kind === 'alert' ? '告警' : '聚合告警'}调查 #${profile.item.id}`,
         goal: message, profileId: 'ops',
-        profileVersion: primaryApp === 'mysql' ? 4 : managedPostgresEnabled() && current.members.some(({ rule }) => rule.binding.app === 'postgresql') ? 3 : 1,
+        profileVersion: selectedProfileVersion,
         resources, idempotencyKey: key,
         context: { subject: { kind: 'resource', resource: { type: primary.type, id: primary.id } },
           from: new Date(from).toISOString(), to: new Date(to).toISOString(), externalSource: 'hertzbeat' },
