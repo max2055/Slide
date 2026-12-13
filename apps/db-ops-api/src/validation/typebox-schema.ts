@@ -150,6 +150,7 @@ interface StringConstraints {
   minLength?: number;
   maxLength?: number;
   pattern?: string;
+  regexes?: RegExp[];
   format?: 'uuid' | 'uri' | 'slide-iso-datetime-ms';
 }
 
@@ -173,10 +174,25 @@ class TbString extends TbSchema<string> {
   }
 
   trim(): TbString { return this.clone({ trim: true }); }
-  min(n: number): TbString { return this.clone({ minLength: n }); }
-  max(n: number): TbString { return this.clone({ maxLength: n }); }
-  length(n: number): TbString { return this.clone({ minLength: n, maxLength: n }); }
-  regex(re: RegExp): TbString { return this.clone({ pattern: re.source }); }
+  min(n: number): TbString {
+    return this.clone({ minLength: this.c.minLength !== undefined ? Math.max(this.c.minLength, n) : n });
+  }
+  max(n: number): TbString {
+    return this.clone({ maxLength: this.c.maxLength !== undefined ? Math.min(this.c.maxLength, n) : n });
+  }
+  length(n: number): TbString {
+    return this.clone({
+      minLength: this.c.minLength !== undefined ? Math.max(this.c.minLength, n) : n,
+      maxLength: this.c.maxLength !== undefined ? Math.min(this.c.maxLength, n) : n,
+    });
+  }
+  regex(re: RegExp): TbString {
+    const next = [...(this.c.regexes ?? []), re];
+    return this.clone({
+      pattern: this.c.pattern === undefined && !re.flags ? re.source : this.c.pattern,
+      regexes: next,
+    });
+  }
   uuid(): TbString { return this.clone({ format: 'uuid' }); }
   url(): TbString { return this.clone({ format: 'uri' }); }
 
@@ -188,6 +204,11 @@ class TbString extends TbSchema<string> {
     if (!Value.Check(this.schema, normalized)) {
       const first = [...Value.Errors(this.schema, normalized)][0];
       return fail(path, first?.message ?? 'Invalid string');
+    }
+    if (this.c.regexes) {
+      for (const re of this.c.regexes) {
+        if (!re.test(normalized)) return fail(path, `String does not match pattern ${re.source}`);
+      }
     }
     return { success: true, data: normalized };
   }
@@ -222,8 +243,12 @@ class TbNumber extends TbSchema<number> {
   }
 
   int(): TbNumber { return this.clone({ int: true }); }
-  min(n: number): TbNumber { return this.clone({ min: n }); }
-  max(n: number): TbNumber { return this.clone({ max: n }); }
+  min(n: number): TbNumber {
+    return this.clone({ min: this.c.min !== undefined ? Math.max(this.c.min, n) : n });
+  }
+  max(n: number): TbNumber {
+    return this.clone({ max: this.c.max !== undefined ? Math.min(this.c.max, n) : n });
+  }
   positive(): TbNumber { return this.clone(this.c.int ? { min: Math.max(1, this.c.min ?? 1) } : { exclusiveMin: 0 }); }
   nonnegative(): TbNumber { return this.clone({ min: Math.max(0, this.c.min ?? 0) }); }
   safe(): TbNumber { return this.clone({ safe: true, min: Math.max(Number.MIN_SAFE_INTEGER, this.c.min ?? Number.MIN_SAFE_INTEGER), max: Math.min(Number.MAX_SAFE_INTEGER, this.c.max ?? Number.MAX_SAFE_INTEGER) }); }
@@ -341,11 +366,17 @@ class TbRecord<K extends string, VOut, VIn> extends TbSchema<Record<K, VOut>, Re
     if (!value || typeof value !== 'object' || Array.isArray(value)) return fail(path, 'Expected record object');
     const out: Record<string, VOut> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+        return fail([...path, k], `Forbidden key: ${k}`);
+      }
       const pk = this.keySchema._parse(k, [...path, k]);
       if (!pk.success) return { success: false, error: pk.error };
+      if (pk.data === '__proto__' || pk.data === 'constructor' || pk.data === 'prototype') {
+        return fail([...path, pk.data], `Forbidden key: ${pk.data}`);
+      }
       const pv = this.valSchema._parse(v, [...path, k]);
       if (!pv.success) return { success: false, error: pv.error };
-      out[pk.data] = pv.data;
+      Object.defineProperty(out, pk.data, { value: pv.data, enumerable: true, writable: true, configurable: true });
     }
     return { success: true, data: out as Record<K, VOut> };
   }
@@ -402,7 +433,9 @@ class TbObject<S extends Shape> extends TbSchema<Prettify<ObjectOutput<S>>, Pret
   omit<M extends Partial<Record<keyof S, true>>>(mask: M): TbObject<Omit<S, keyof M>> {
     const next: Record<string, TbSchema<any, any>> = {};
     for (const [k, v] of Object.entries(this.shape)) {
-      if (!(mask as Record<string, unknown>)[k]) next[k] = v;
+      if (!(Object.prototype.hasOwnProperty.call(mask, k) && Boolean((mask as Record<string, unknown>)[k]))) {
+        next[k] = v;
+      }
     }
     return new TbObject(next as Omit<S, keyof M>, this.isStrict);
   }

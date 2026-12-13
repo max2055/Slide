@@ -102,6 +102,51 @@ describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy',
       ).rejects.toThrow();
       expect(ensureSpy).not.toHaveBeenCalled();
     });
+
+    it('getExplainPlanJson acquires and releases connection cleanly in on-demand mode (HIGH-5)', async () => {
+      const release = vi.fn();
+      const connQuery = vi.fn(async (sql: string) => {
+        if (sql.startsWith('EXPLAIN FORMAT=JSON')) {
+          return [[{ EXPLAIN: JSON.stringify({ query_block: { select_id: 1 } }) }], null];
+        }
+        return [[], null];
+      });
+      const fakeConn: DatabaseConnection = {
+        id: 77,
+        name: 'orders-mysql',
+        config: { host: '127.0.0.1', port: 3306, user: 'ro', password: 'secret', db_type: 'mysql' },
+        pool: {
+          getConnection: vi.fn(async () => ({ query: connQuery, release })),
+          end: vi.fn(async () => undefined),
+        } as any,
+        pgClient: null,
+        oracleConnection: null,
+        oraclePool: null,
+        dmConnection: null,
+        connected: true,
+        db_type: 'mysql',
+      };
+      databaseService.enableOnDemandConnections(async () => ({
+        name: 'orders-mysql',
+        config: fakeConn.config,
+      }));
+      vi.spyOn(databaseService, 'ensureConnectionAlive').mockImplementation(async (id: number) => {
+        if (!(databaseService as any).connections.has(id)) {
+          (databaseService as any).connections.set(id, { ...fakeConn });
+        }
+        return true;
+      });
+      const removeSpy = vi.spyOn(databaseService, 'removeConnection').mockImplementation(async (id: number) => {
+        (databaseService as any).connections.delete(id);
+      });
+
+      expect(databaseService.getAllConnections()).toHaveLength(0);
+      const result = await databaseService.getExplainPlanJson(77, 'SELECT 1');
+      expect(result).toEqual({ plan: { query_block: { select_id: 1 } }, db_type: 'mysql' });
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+      expect(databaseService.getAllConnections()).toHaveLength(0);
+    });
   });
 
   describe('3B: deterministic SQL risk & low-risk write policy (§6.2 / §6.3)', () => {
@@ -124,13 +169,33 @@ describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy',
       expect(evaluateSqlWritePolicy('DELETE FROM notes WHERE id = 42', 'mysql')).toMatchObject({
         eligibleLowRiskPolicy: true,
       });
+      expect(evaluateSqlWritePolicy("UPDATE notes SET body = 'ok' WHERE id = 42 AND tenant = 't1'", 'mysql')).toMatchObject({
+        eligibleLowRiskPolicy: true,
+      });
+      expect(evaluateSqlWritePolicy("UPDATE notes SET body = 'ok' WHERE id IN (1, 2, 3)", 'mysql')).toMatchObject({
+        eligibleLowRiskPolicy: true,
+      });
+      expect(evaluateSqlWritePolicy("UPDATE notes SET body = 'ok' WHERE id = 42", 'postgresql')).toMatchObject({
+        eligibleLowRiskPolicy: true,
+      });
 
-      // Unbounded writes / tautological WHERE / DDL / multi-statement / session / locking read must NEVER be policy-eligible
+      // Unbounded writes / tautology bypasses / JOINs / dangerous functions / DDL / multi-statement must NEVER be policy-eligible
       for (const highRiskSql of [
         'DELETE FROM notes',
         'UPDATE notes SET body = \'all\'',
         'DELETE FROM notes WHERE 1 = 1',
+        'DELETE FROM notes WHERE 1 != 0',
+        'DELETE FROM notes WHERE 1 = 1 AND 2 = 2',
+        'DELETE FROM notes WHERE NOT FALSE',
+        'DELETE FROM notes WHERE id = id',
+        'DELETE FROM notes WHERE id IS NOT NULL',
         'UPDATE notes SET body = \'x\' WHERE id = 1 OR 1 = 1',
+        'UPDATE notes a JOIN users b ON a.uid = b.id SET a.body = \'x\' WHERE a.id = 1',
+        'DELETE a FROM notes a JOIN users b ON a.uid = b.id WHERE a.id = 1',
+        'INSERT INTO notes (id, body) VALUES (1, \'a\') ON DUPLICATE KEY UPDATE body = \'b\'',
+        "INSERT INTO notes (body) VALUES (LOAD_FILE('/etc/passwd'))",
+        "UPDATE notes SET body = 'x' WHERE id = 1 AND SLEEP(30) = 0",
+        "UPDATE notes SET body = BENCHMARK(1000000, MD5('a')) WHERE id = 1",
         'DROP TABLE notes',
         'TRUNCATE TABLE notes',
         'ALTER TABLE notes ADD COLUMN c INT',
@@ -205,6 +270,29 @@ describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy',
         .map(([, params]) => params[1]);
       expect(eventTypes).toContain('policy_authorized');
       expect(eventTypes).not.toContain('approved');
+    });
+
+    it('records reconciliation_required and returns unknown state when policy write execution throws unexpectedly', async () => {
+      vi.spyOn(sqlExecutor, 'executeSql').mockRejectedValue(new Error('ETIMEDOUT socket lost'));
+      const poolExecute = vi.fn()
+        .mockResolvedValueOnce([{ insertId: 502 }, null])
+        .mockResolvedValue([{}, null]);
+      vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute: poolExecute } as any);
+
+      const res = await approvalService.executePolicyAuthorizedWrite({
+        instance_id: 1,
+        db_type: 'mysql',
+        sql_text: "UPDATE orders SET status = 'closed' WHERE id = 10",
+        actor_id: 7,
+        username: 'dba',
+        operation_id: 'op-policy-throw',
+      });
+      expect(res.success).toBe(false);
+      expect(res.execution_result?.executionState).toBe('unknown');
+      const eventTypes = poolExecute.mock.calls
+        .filter(([sql]) => String(sql).includes('INSERT INTO approval_events'))
+        .map(([, params]) => params[1]);
+      expect(eventTypes).toContain('reconciliation_required');
     });
   });
 });

@@ -59,4 +59,18 @@ describe('typebox-schema validation parity', () => {
       },
     });
   });
+
+  it('rejects prototype-polluting keys in tb.record and preserves chained regex/bounds (HIGH-4)', () => {
+    const rec = tb.record(tb.string(), tb.unknown());
+    expect(rec.safeParse(JSON.parse('{"__proto__": {"isAdmin": true}}')).success).toBe(false);
+    expect(rec.safeParse(JSON.parse('{"constructor": 1}')).success).toBe(false);
+    expect(rec.safeParse(JSON.parse('{"prototype": 1}')).success).toBe(false);
+    expect(rec.parse({ safe: 1 })).toEqual({ safe: 1 });
+
+    const str = tb.string().min(3).min(2).max(5).max(8).regex(/^abc/i).regex(/def$/);
+    expect(str.safeParse('ab').success).toBe(false);
+    expect(str.safeParse('abcdef').success).toBe(false);
+    expect(tb.string().regex(/^abc/i).regex(/def$/).safeParse('ABCdef').success).toBe(true);
+    expect(tb.string().regex(/^abc/i).regex(/def$/).safeParse('ABCxyz').success).toBe(false);
+  });
 });

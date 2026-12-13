@@ -325,6 +325,26 @@ export function isSingleReadOnlySql(sql: string, dialect?: string): SqlClassific
 }
 
 /**
+ * Checks whether a write statement AST or SQL skeleton contains dangerous clauses or
+ * unapproved SQL functions (e.g. LOAD_FILE, SLEEP, BENCHMARK, INTO OUTFILE, FOR UPDATE).
+ */
+export function hasUnsafeWriteFeatures(astNode: unknown, sql: string, dialect: string = 'mysql'): SqlReasonCode | null {
+  if (!DIALECTS.has(dialect) || !sql.trim()) return 'UNCLASSIFIED';
+  const escaped = scanSqlTokens(sql, dialect, true);
+  const scans = dialect === 'mysql'
+    ? [escaped, scanSqlTokens(sql, dialect, false)].filter((s): s is ScannedSql => s !== null)
+    : (escaped ? [escaped] : []);
+  if (scans.length === 0) return 'UNCLASSIFIED';
+  for (const scan of scans) {
+    const fromText = dangerousSelectText(scan.skeleton);
+    if (fromText) return fromText;
+  }
+  if (astHasLockingRead(astNode)) return 'LOCKING_READ';
+  if (checkUnsafeFunctions(astNode)) return 'DANGEROUS_FUNCTION';
+  return null;
+}
+
+/**
  * 验证 SQL 是否为纯 SELECT 查询。
  * 省略方言时保持 MySQL，与既有调用方兼容。显式传入未知方言时拒绝，而不是退回 MySQL。
  * @param sql 用户输入的 SQL 语句

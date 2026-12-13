@@ -269,7 +269,7 @@ describe.skipIf(!port)('P08 B13 isolated functional SQL/JWT/HTTP', () => {
       },
     });
     composition = createOperationsComposition(() => f.pool, { jwtSecret: f.secret,
-      env: { OPERATIONS_ACTION_PLANS_ENABLED: 'true', OPERATIONS_ACTION_DISPATCH_ENABLED: 'true' },
+      env: { OPERATIONS_ACTION_PLANS_ENABLED: 'true', OPERATIONS_ACTION_DISPATCH_ENABLED: 'true', OPERATIONS_ALLOW_DEMO_ACTION: 'true' },
       actionEnvironment: { validate: async (_c, p) => {
         if (p.target.id !== definition.serverId || p.tool.hash !== definition.helperHash) throw Error('synthetic environment mismatch');
       } },

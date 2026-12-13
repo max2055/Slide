@@ -1900,55 +1900,54 @@ class DatabaseService {
    * 获取 SQL 执行计划（JSON 格式）
    */
   async getExplainPlanJson(id: number, sql: string): Promise<{ plan: any; db_type: string } | null> {
-    const conn = this.connections.get(id);
-    if (!conn || !conn.connected) return null;
+    return this._withAutoReconnect(id, async (conn) => {
+      const dbType = conn.db_type;
+      const safeSql = this.validateExplainSql(sql, dbType);
+      if (!safeSql) return null;
 
-    const dbType = conn.db_type;
-    const safeSql = this.validateExplainSql(sql, dbType);
-    if (!safeSql) return null;
-
-    if (dbType === 'mysql' && conn.pool) {
-      const connection = await conn.pool.getConnection();
-      try {
-        await connection.query(`SET SESSION max_execution_time = ${EXPLAIN_TIMEOUT_MS}`);
-        const [result] = await connection.query<RowDataPacket[]>(`EXPLAIN FORMAT=JSON ${safeSql}`);
-        // MySQL returns [{ "EXPLAIN": "{...json...}" }] — parse the nested JSON string
-        const raw = (result as any[])[0]?.EXPLAIN;
-        return { plan: typeof raw === 'string' ? JSON.parse(raw) : raw, db_type: 'mysql' };
-      } catch (error: any) {
-        console.error(`获取 MySQL EXPLAIN JSON 失败：${conn.id}`, error);
-        return { plan: { error: error.message }, db_type: 'mysql' };
-      } finally {
-        await connection.query('SET SESSION max_execution_time = 0').catch(() => undefined);
-        connection.release();
-      }
-    } else if (dbType === 'postgresql' && conn.pgClient) {
-      return this.serializeExplain(conn.id, async () => {
-        let transactionStarted = false;
+      if (dbType === 'mysql' && conn.pool) {
+        const connection = await conn.pool.getConnection();
         try {
-          await conn.pgClient!.query('BEGIN READ ONLY');
-          transactionStarted = true;
-          await conn.pgClient!.query(`SET LOCAL statement_timeout = ${EXPLAIN_TIMEOUT_MS}`);
-          const result = await conn.pgClient!.query(`EXPLAIN (FORMAT JSON) ${safeSql}`);
-          await conn.pgClient!.query('COMMIT');
-          transactionStarted = false;
-          return { plan: result.rows[0]?.['QUERY PLAN'] || [], db_type: 'postgresql' };
+          await connection.query(`SET SESSION max_execution_time = ${EXPLAIN_TIMEOUT_MS}`);
+          const [result] = await connection.query<RowDataPacket[]>(`EXPLAIN FORMAT=JSON ${safeSql}`);
+          // MySQL returns [{ "EXPLAIN": "{...json...}" }] — parse the nested JSON string
+          const raw = (result as any[])[0]?.EXPLAIN;
+          return { plan: typeof raw === 'string' ? JSON.parse(raw) : raw, db_type: 'mysql' };
         } catch (error: any) {
-          if (transactionStarted) await conn.pgClient!.query('ROLLBACK').catch(() => undefined);
-          console.error(`获取 PG EXPLAIN JSON 失败：${conn.id}`, error);
-          return { plan: { error: error.message }, db_type: 'postgresql' };
+          console.error(`获取 MySQL EXPLAIN JSON 失败：${conn.id}`, error);
+          return { plan: { error: error.message }, db_type: 'mysql' };
+        } finally {
+          await connection.query('SET SESSION max_execution_time = 0').catch(() => undefined);
+          connection.release();
         }
-      });
-    } else if (dbType === 'dameng' && conn.dmConnection) {
-      try {
-        const textPlan = await this.getDamengExplainPlan(conn, safeSql);
-        return { plan: { query_plan: { operation: 'EXPLAIN', text: String(textPlan) } }, db_type: 'dameng' };
-      } catch (error: any) {
-        return { plan: { error: error.message }, db_type: 'dameng' };
+      } else if (dbType === 'postgresql' && conn.pgClient) {
+        return this.serializeExplain(conn.id, async () => {
+          let transactionStarted = false;
+          try {
+            await conn.pgClient!.query('BEGIN READ ONLY');
+            transactionStarted = true;
+            await conn.pgClient!.query(`SET LOCAL statement_timeout = ${EXPLAIN_TIMEOUT_MS}`);
+            const result = await conn.pgClient!.query(`EXPLAIN (FORMAT JSON) ${safeSql}`);
+            await conn.pgClient!.query('COMMIT');
+            transactionStarted = false;
+            return { plan: result.rows[0]?.['QUERY PLAN'] || [], db_type: 'postgresql' };
+          } catch (error: any) {
+            if (transactionStarted) await conn.pgClient!.query('ROLLBACK').catch(() => undefined);
+            console.error(`获取 PG EXPLAIN JSON 失败：${conn.id}`, error);
+            return { plan: { error: error.message }, db_type: 'postgresql' };
+          }
+        });
+      } else if (dbType === 'dameng' && conn.dmConnection) {
+        try {
+          const textPlan = await this.getDamengExplainPlan(conn, safeSql);
+          return { plan: { query_plan: { operation: 'EXPLAIN', text: String(textPlan) } }, db_type: 'dameng' };
+        } catch (error: any) {
+          return { plan: { error: error.message }, db_type: 'dameng' };
+        }
       }
-    }
 
-    return { plan: { error: `EXPLAIN JSON 不支持此数据库类型: ${dbType}` }, db_type: dbType };
+      return { plan: { error: `EXPLAIN JSON 不支持此数据库类型: ${dbType}` }, db_type: dbType };
+    }, 'getExplainPlanJson');
   }
 
   /**

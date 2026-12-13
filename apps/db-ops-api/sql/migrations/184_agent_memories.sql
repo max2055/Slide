@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS agent_memories (
   invalid_source_ids_json JSON NOT NULL COMMENT 'JSON array of canonical source IDs invalidated during reconciliation',
   created_at VARCHAR(40) NOT NULL COMMENT 'ISO-8601 creation timestamp',
   updated_at VARCHAR(40) NOT NULL COMMENT 'ISO-8601 last update timestamp',
-  PRIMARY KEY (id),
+  PRIMARY KEY (workspace_id, id),
   INDEX idx_agent_memories_workspace_actor (workspace_id, actor_id, session_id),
   INDEX idx_agent_memories_scope_subject (scope_hash, subject_key),
   INDEX idx_agent_memories_status_updated (workspace_id, status, updated_at)

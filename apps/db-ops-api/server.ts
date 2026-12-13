@@ -1887,6 +1887,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
           submitted_by: user.userId,
           target_database: typeof database_name === 'string' ? database_name : undefined,
           operation_id: operation.id,
+          dialect: instance.db_type,
         });
       } catch (submitError) {
         await operationService.transition(operation.id, 'unknown', 'APPROVAL_SUBMIT_FAILED', user.userId).catch(() => undefined);

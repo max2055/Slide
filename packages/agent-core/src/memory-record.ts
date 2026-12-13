@@ -101,6 +101,10 @@ export function validateVersionedMemoryImport(scope: MemoryScope, value: unknown
       || r.invalidSourceIds.some(id => typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(id) || unsafeMemoryText(id))
       || r.sources.some(src => !src || Object.keys(src).some(k => !['id','hash','quote'].includes(k)) || typeof src.id !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(src.id) || unsafeMemoryText(src.id) || !/^[a-f0-9]{64}$/.test(src.hash) || src.quote !== r.content)
       || (r.evidence === 'user_statement' && !r.sources.length)) throw new Error('MEMORY_EXPORT_INVALID');
+    const expectedId = r.id.startsWith('legacy_')
+      ? 'legacy_' + memoryHash([scopeKey(scope), r.content])
+      : 'mem_' + memoryHash([subjectKey(scope, r.kind, r.subject), r.content, r.operation]);
+    if (r.id !== expectedId) throw new Error('MEMORY_EXPORT_INVALID');
     r.scope = structuredClone(scope); r.status = 'uncertain'; r.sharedWith = [];
   }
   return records;

@@ -8,7 +8,7 @@ import { llmService } from './llm-service';
 import { sqlExecutor } from './sql-executor';
 import { dispatchOrReuse } from './ai-agent-bridge.js';
 import { hashApprovedSql } from './security/approval-execution-authorizer.js';
-import { classifySql } from './sql-validator.js';
+import { classifySql, hasUnsafeWriteFeatures } from './sql-validator.js';
 import { OperationRetryUnavailableError } from './operations/operation-service.js';
 import type { Operation } from './operations/types.js';
 
@@ -71,24 +71,65 @@ const RISK_RANK: Record<ApprovalRiskLevel, number> = {
   critical: 3,
 };
 
+const MAX_LOW_RISK_INSERT_ROWS = 20;
+const MAX_LOW_RISK_IN_LIST_ITEMS = 50;
+
 /**
- * Checks whether an AST WHERE node is an obvious tautology (e.g., 1=1, true, 'a'='a')
- * so unbounded bulk mutations disguised with tautologies cannot qualify for low-risk policy.
+ * Strict scalar literal predicate for low-risk policy writes (deny-by-default).
+ * Rejects functions, subqueries, column references, and arbitrary expressions.
  */
-function isTautologicalWhere(whereNode: any): boolean {
-  if (!whereNode || typeof whereNode !== 'object') return true;
-  if (whereNode.type === 'bool' && whereNode.value === true) return true;
-  if (whereNode.type === 'number' && Number(whereNode.value) !== 0) return true;
-  if (whereNode.type === 'binary_expr') {
-    const op = String(whereNode.operator ?? '').toUpperCase();
-    if (op === 'OR') return isTautologicalWhere(whereNode.left) || isTautologicalWhere(whereNode.right);
-    if (op === '=' && whereNode.left && whereNode.right) {
-      const sameLiteral = (whereNode.left.type === 'number' && whereNode.right.type === 'number'
-        && Number(whereNode.left.value) === Number(whereNode.right.value))
-        || (whereNode.left.type === 'single_quote_string' && whereNode.right.type === 'single_quote_string'
-        && String(whereNode.left.value) === String(whereNode.right.value));
-      if (sameLiteral) return true;
-    }
+function isScalarLiteral(node: any): boolean {
+  if (!node || typeof node !== 'object') return false;
+  switch (node.type) {
+    case 'number':
+    case 'single_quote_string':
+    case 'double_quote_string':
+    case 'string':
+    case 'bool':
+    case 'null':
+    case 'default':
+      return true;
+    case 'unary_expr':
+      return (node.operator === '-' || node.operator === '+') && node.expr?.type === 'number';
+    default:
+      return false;
+  }
+}
+
+/**
+ * Strict column reference check supporting both MySQL (string column) and
+ * PostgreSQL ({ expr: { value } }) node-sql-parser AST representations.
+ */
+function isColumnRef(node: any): boolean {
+  if (!node || typeof node !== 'object' || node.type !== 'column_ref') return false;
+  if (typeof node.column === 'string' && node.column.trim().length > 0) return true;
+  if (typeof node.column?.expr?.value === 'string' && node.column.expr.value.trim().length > 0) return true;
+  return false;
+}
+
+/**
+ * Strict structural allowlist for bounded WHERE predicates in low-risk writes.
+ * Only permits explicit AND-conjunctions of:
+ *   - `<column_ref> = <scalar_literal>` (or `<scalar_literal> = <column_ref>`)
+ *   - `<column_ref> IN (<1..50 scalar_literals>)`
+ * Denies OR, !=, <>, NOT, IS NOT NULL, col=col, 1=1, subqueries, and function calls.
+ */
+function isBoundedWherePredicate(whereNode: any): boolean {
+  if (!whereNode || typeof whereNode !== 'object' || whereNode.type !== 'binary_expr') return false;
+  const op = String(whereNode.operator ?? '').toUpperCase();
+  if (op === 'AND') {
+    return isBoundedWherePredicate(whereNode.left) && isBoundedWherePredicate(whereNode.right);
+  }
+  if (op === '=') {
+    return (isColumnRef(whereNode.left) && isScalarLiteral(whereNode.right))
+      || (isScalarLiteral(whereNode.left) && isColumnRef(whereNode.right));
+  }
+  if (op === 'IN') {
+    if (!isColumnRef(whereNode.left)) return false;
+    const list = whereNode.right;
+    if (!list || list.type !== 'expr_list' || !Array.isArray(list.value)) return false;
+    if (list.value.length < 1 || list.value.length > MAX_LOW_RISK_IN_LIST_ITEMS) return false;
+    return list.value.every((item: any) => isScalarLiteral(item));
   }
   return false;
 }
@@ -97,11 +138,12 @@ function isTautologicalWhere(whereNode: any): boolean {
  * Deterministic SQL risk & low-risk write policy evaluator (§6.2).
  * - Safe read-only SELECT (even when string literals contain write keywords) => 'low'
  * - Hard-blocked statements (multi-statement, transaction/session/procedure, locking read,
- *   SELECT INTO, dangerous functions, unclassified) => 'high', policy ineligible
- * - DDL => 'high', policy ineligible
- * - Unbounded UPDATE/DELETE (missing WHERE or tautological WHERE) => 'high', policy ineligible
- * - Bounded single-statement INSERT...VALUES or UPDATE/DELETE with explicit WHERE =>
- *   policy-eligible low-risk write (deterministic risk floor 'medium' for approval flows)
+ *   SELECT INTO, dangerous functions, unclassified, DDL) => 'high', policy ineligible
+ * - Strict structural allowlist for policy-eligible low-risk writes:
+ *   - Single-table INSERT ... VALUES (1..20 literal rows, no CTE, no ON DUPLICATE KEY UPDATE)
+ *   - Single-table UPDATE (no JOIN, no CTE, literal SET values, strict bounded WHERE predicate)
+ *   - Single-table DELETE (no JOIN, no CTE, strict bounded WHERE predicate)
+ * - All other writes (unbounded/tautological WHERE, JOINs, subqueries, functions) => 'high', policy ineligible
  */
 export function evaluateSqlWritePolicy(sql: string, dialect = 'mysql'): SqlWritePolicyDecision {
   const classification = classifySql(sql, dialect);
@@ -136,16 +178,48 @@ export function evaluateSqlWritePolicy(sql: string, dialect = 'mysql'): SqlWrite
 
   // classification.commandType === 'write'
   const astNode = Array.isArray(classification.ast) ? classification.ast[0] : classification.ast;
+  const unsafeFeature = hasUnsafeWriteFeatures(astNode, sql, dialect);
+  if (unsafeFeature) {
+    return {
+      eligibleLowRiskPolicy: false,
+      deterministicRisk: 'high',
+      policyVersion: SQL_WRITE_POLICY_VERSION,
+      reason: `DISALLOWED_OR_HIGH_RISK_${unsafeFeature}`,
+    };
+  }
+
   const stmtType = String((astNode as any)?.type ?? '').toLowerCase();
 
   if (stmtType === 'insert') {
-    const hasSelectSource = Boolean((astNode as any)?.values && (astNode as any)?.values?.type === 'select');
-    if (hasSelectSource) {
+    const tables = (astNode as any)?.table;
+    const values = (astNode as any)?.values;
+    if ((astNode as any)?.with || (astNode as any)?.on_duplicate_update
+      || !Array.isArray(tables) || tables.length !== 1) {
+      return {
+        eligibleLowRiskPolicy: false,
+        deterministicRisk: 'high',
+        policyVersion: SQL_WRITE_POLICY_VERSION,
+        reason: 'UNSUPPORTED_INSERT_SHAPE',
+      };
+    }
+    if (!values || values.type !== 'values' || !Array.isArray(values.values)) {
       return {
         eligibleLowRiskPolicy: false,
         deterministicRisk: 'high',
         policyVersion: SQL_WRITE_POLICY_VERSION,
         reason: 'BULK_INSERT_SELECT_REQUIRES_CONFIRMATION',
+      };
+    }
+    const rows = values.values;
+    const allLiteralRows = rows.length >= 1
+      && rows.length <= MAX_LOW_RISK_INSERT_ROWS
+      && rows.every((row: any) => row?.type === 'expr_list' && Array.isArray(row.value) && row.value.length > 0 && row.value.every((cell: any) => isScalarLiteral(cell)));
+    if (!allLiteralRows) {
+      return {
+        eligibleLowRiskPolicy: false,
+        deterministicRisk: 'high',
+        policyVersion: SQL_WRITE_POLICY_VERSION,
+        reason: 'UNBOUNDED_OR_NON_LITERAL_INSERT',
       };
     }
     return {
@@ -156,9 +230,27 @@ export function evaluateSqlWritePolicy(sql: string, dialect = 'mysql'): SqlWrite
     };
   }
 
-  if (stmtType === 'update' || stmtType === 'delete') {
+  if (stmtType === 'update') {
+    const tables = (astNode as any)?.table;
+    const setClauses = (astNode as any)?.set;
     const whereNode = (astNode as any)?.where;
-    if (!whereNode || isTautologicalWhere(whereNode)) {
+    if ((astNode as any)?.with || !Array.isArray(tables) || tables.length !== 1 || tables[0]?.join) {
+      return {
+        eligibleLowRiskPolicy: false,
+        deterministicRisk: 'high',
+        policyVersion: SQL_WRITE_POLICY_VERSION,
+        reason: 'MULTI_TABLE_UPDATE_REQUIRES_CONFIRMATION',
+      };
+    }
+    if (!Array.isArray(setClauses) || setClauses.length === 0 || !setClauses.every((item: any) => isScalarLiteral(item?.value))) {
+      return {
+        eligibleLowRiskPolicy: false,
+        deterministicRisk: 'high',
+        policyVersion: SQL_WRITE_POLICY_VERSION,
+        reason: 'NON_LITERAL_UPDATE_REQUIRES_CONFIRMATION',
+      };
+    }
+    if (!isBoundedWherePredicate(whereNode)) {
       return {
         eligibleLowRiskPolicy: false,
         deterministicRisk: 'high',
@@ -170,7 +262,37 @@ export function evaluateSqlWritePolicy(sql: string, dialect = 'mysql'): SqlWrite
       eligibleLowRiskPolicy: true,
       deterministicRisk: 'medium',
       policyVersion: SQL_WRITE_POLICY_VERSION,
-      reason: `BOUNDED_${stmtType.toUpperCase()}_WITH_WHERE`,
+      reason: 'BOUNDED_UPDATE_WITH_WHERE',
+    };
+  }
+
+  if (stmtType === 'delete') {
+    const fromTables = (astNode as any)?.from;
+    const targetTables = (astNode as any)?.table;
+    const whereNode = (astNode as any)?.where;
+    if ((astNode as any)?.with
+      || !Array.isArray(fromTables) || fromTables.length !== 1 || fromTables[0]?.join
+      || (Array.isArray(targetTables) && targetTables.length > 1)) {
+      return {
+        eligibleLowRiskPolicy: false,
+        deterministicRisk: 'high',
+        policyVersion: SQL_WRITE_POLICY_VERSION,
+        reason: 'MULTI_TABLE_DELETE_REQUIRES_CONFIRMATION',
+      };
+    }
+    if (!isBoundedWherePredicate(whereNode)) {
+      return {
+        eligibleLowRiskPolicy: false,
+        deterministicRisk: 'high',
+        policyVersion: SQL_WRITE_POLICY_VERSION,
+        reason: 'UNBOUNDED_MUTATION_MISSING_WHERE',
+      };
+    }
+    return {
+      eligibleLowRiskPolicy: true,
+      deterministicRisk: 'medium',
+      policyVersion: SQL_WRITE_POLICY_VERSION,
+      reason: 'BOUNDED_DELETE_WITH_WHERE',
     };
   }
 
@@ -249,6 +371,7 @@ class ApprovalService {
     submitted_by?: number;
     target_database?: string;
     operation_id?: string;
+    dialect?: string;
   }): Promise<{
     request_id?: number;
     risk_level: string;
@@ -256,12 +379,11 @@ class ApprovalService {
     requires_approval: boolean;
     auto_approved?: boolean;
   }> {
-    const { instance_id, sql_text, submitted_by, target_database, operation_id } = data;
+    const { instance_id, sql_text, submitted_by, target_database, operation_id, dialect = 'mysql' } = data;
     const sqlHash = hashApprovedSql(sql_text);
-    const isDangerous = isHighRisk(sql_text);
 
     // SELECT 直接放行（AST 证实为安全单条只读查询，即使字符串常量含写入关键字也不误判）
-    const classification = classifySql(sql_text);
+    const classification = classifySql(sql_text, dialect);
     if (classification.commandType === 'read' && classification.reasonCode === 'READ_ONLY') {
       return { requires_approval: false, auto_approved: true, risk_level: 'low' };
     }
@@ -287,7 +409,7 @@ class ApprovalService {
       console.warn('LLM 不可用，降级为模式匹配风险判断:', err);
     }
 
-    const baseRiskLevel = deterministicSqlRiskLevel(sql_text);
+    const baseRiskLevel = deterministicSqlRiskLevel(sql_text, dialect);
     const riskLevel = resolveApprovalRiskLevel(baseRiskLevel, aiRecommendation?.risk_level);
 
     // 写入数据库
@@ -609,24 +731,44 @@ class ApprovalService {
 
     await this.writeEvent(requestId, 'policy_authorized', policyMeta, data.actor_id);
 
-    const execResult = await sqlExecutor.executeSql(data.instance_id, data.sql_text, {
-      userId: String(data.actor_id),
-      username: data.username,
-      ipAddress: data.ip_address,
-      database: data.target_database || undefined,
-      approvalGrant: {
-        approvalRequestId: requestId,
-        operationId: data.operation_id,
-        reviewerId: data.actor_id,
-        authorizationSource: 'policy_low_risk',
-        policyVersion: policy.policyVersion,
-      },
-    });
+    let execResult: Awaited<ReturnType<typeof sqlExecutor.executeSql>>;
+    try {
+      execResult = await sqlExecutor.executeSql(data.instance_id, data.sql_text, {
+        userId: String(data.actor_id),
+        username: data.username,
+        ipAddress: data.ip_address,
+        database: data.target_database || undefined,
+        approvalGrant: {
+          approvalRequestId: requestId,
+          operationId: data.operation_id,
+          reviewerId: data.actor_id,
+          authorizationSource: 'policy_low_risk',
+          policyVersion: policy.policyVersion,
+        },
+      });
+    } catch (execError: any) {
+      const unknownResult = {
+        success: false,
+        executionState: 'unknown' as const,
+        error: execError?.message || '策略授权 SQL 执行异常，回执未知，需人工核实',
+      };
+      await pool.execute('UPDATE approval_requests SET execution_result = ? WHERE id = ?',
+        [JSON.stringify(unknownResult), requestId]).catch(() => undefined);
+      await this.writeEvent(requestId, 'reconciliation_required', unknownResult, data.actor_id).catch(() => undefined);
+      return {
+        success: false,
+        error: unknownResult.error,
+        request_id: requestId,
+        policy_version: policy.policyVersion,
+        authorization_source: 'policy_low_risk',
+        execution_result: unknownResult,
+      };
+    }
 
     if (execResult.executionState === 'unknown') {
       await pool.execute('UPDATE approval_requests SET execution_result = ? WHERE id = ?',
-        [JSON.stringify(execResult), requestId]);
-      await this.writeEvent(requestId, 'reconciliation_required', execResult, data.actor_id);
+        [JSON.stringify(execResult), requestId]).catch(() => undefined);
+      await this.writeEvent(requestId, 'reconciliation_required', execResult, data.actor_id).catch(() => undefined);
       return {
         success: false,
         error: execResult.error,
@@ -638,18 +780,36 @@ class ApprovalService {
     }
 
     const status = execResult.success ? 'executed' : 'execution_failed';
-    await pool.execute(
-      'UPDATE approval_requests SET status = ?, execution_result = ? WHERE id = ?',
-      [status, JSON.stringify(execResult), requestId],
-    );
-    await this.writeEvent(
-      requestId,
-      execResult.success ? 'executed' : 'execution_failed',
-      execResult.success
-        ? { rows: execResult.rowCount, duration: execResult.duration_ms, authorization_source: 'policy_low_risk' }
-        : { error: execResult.error, authorization_source: 'policy_low_risk' },
-      data.actor_id,
-    );
+    try {
+      await pool.execute(
+        'UPDATE approval_requests SET status = ?, execution_result = ? WHERE id = ?',
+        [status, JSON.stringify(execResult), requestId],
+      );
+      await this.writeEvent(
+        requestId,
+        execResult.success ? 'executed' : 'execution_failed',
+        execResult.success
+          ? { rows: execResult.rowCount, duration: execResult.duration_ms, authorization_source: 'policy_low_risk' }
+          : { error: execResult.error, authorization_source: 'policy_low_risk' },
+        data.actor_id,
+      );
+    } catch (persistError: any) {
+      const unknownResult = {
+        ...execResult,
+        success: false,
+        executionState: 'unknown' as const,
+        error: persistError?.message || '策略授权执行回执落库失败，需人工核实',
+      };
+      await this.writeEvent(requestId, 'reconciliation_required', unknownResult, data.actor_id).catch(() => undefined);
+      return {
+        success: false,
+        error: unknownResult.error,
+        request_id: requestId,
+        policy_version: policy.policyVersion,
+        authorization_source: 'policy_low_risk',
+        execution_result: unknownResult,
+      };
+    }
     return {
       success: execResult.success,
       error: execResult.error,
