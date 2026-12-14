@@ -1760,6 +1760,32 @@ export class SqlConsolePage extends LitElement {
     return persisted;
   }
 
+  /**
+   * Returns pending/unacknowledged receipts that should be visible for read-only
+   * verification: receipts belonging to the active tab PLUS any orphaned receipts
+   * in the current user's storage bucket whose original query tab was closed or
+   * cleared across logout/re-login. Never returns anything while sessionInvalidated,
+   * and never copies old SQL back into the executable editor.
+   */
+  private _getVisibleUnknownReceipts(storageKey = this._pendingStorageKey()): UnknownExecutionReceipt[] {
+    if (this.sessionInvalidated) return [];
+    const visible = [...this._getUnknownReceipts(this.activeTab, storageKey)];
+    const openTabIds = new Set(this.tabs.map(t => t.id));
+    const seenOps = new Set(visible.map(r => r.operationId));
+    const seenKeys = new Set(visible.map(r => r.idempotencyKey).filter((k): k is string => Boolean(k)));
+    const persisted = this._readPersistedPendingState(storageKey).receipts;
+    for (const receipt of persisted) {
+      const isOrphaned = !receipt.tabId || !openTabIds.has(receipt.tabId);
+      if (!isOrphaned) continue;
+      if (seenOps.has(receipt.operationId)) continue;
+      if (receipt.idempotencyKey && seenKeys.has(receipt.idempotencyKey)) continue;
+      visible.push(receipt);
+      seenOps.add(receipt.operationId);
+      if (receipt.idempotencyKey) seenKeys.add(receipt.idempotencyKey);
+    }
+    return visible;
+  }
+
   private _dismissUnknownReceipt(
     targetTabId: string,
     matcher: { operationId?: string; approvalRequestId?: number; idempotencyKey?: string },
@@ -1769,15 +1795,17 @@ export class SqlConsolePage extends LitElement {
     this._removePersistedUnknownReceipt(matcher, storageKey);
     if (caller && !this._isSameCallerSession(caller)) return;
     const targetTab = this.tabs.find(tab => tab.id === targetTabId);
-    if (!targetTab) return;
-    const next = this._getUnknownReceipts(targetTab, storageKey).filter(r => {
-      if (matcher.operationId && r.operationId === matcher.operationId) return false;
-      if (matcher.approvalRequestId !== undefined && r.approvalRequestId === matcher.approvalRequestId) return false;
-      if (matcher.idempotencyKey && r.idempotencyKey === matcher.idempotencyKey) return false;
-      return true;
-    });
-    targetTab.unknownReceipts = next;
-    targetTab.unknownReceipt = next[0] ?? null;
+    if (targetTab) {
+      const next = this._getUnknownReceipts(targetTab, storageKey).filter(r => {
+        if (matcher.operationId && r.operationId === matcher.operationId) return false;
+        if (matcher.approvalRequestId !== undefined && r.approvalRequestId === matcher.approvalRequestId) return false;
+        if (matcher.idempotencyKey && r.idempotencyKey === matcher.idempotencyKey) return false;
+        return true;
+      });
+      targetTab.unknownReceipts = next;
+      targetTab.unknownReceipt = next[0] ?? null;
+    }
+    this.requestUpdate();
   }
 
   private async _checkUnknownReceiptStatus(targetTabId: string, receipt: UnknownExecutionReceipt) {
@@ -1806,16 +1834,24 @@ export class SqlConsolePage extends LitElement {
         checkedState,
         checkedDetail,
       };
-      this._persistUnknownReceipt(updated, caller.storageKey);
+      this._replacePersistedPendingReceipt(
+        caller.storageKey,
+        { operationId: receipt.operationId, idempotencyKey: receipt.idempotencyKey },
+        updated,
+      );
       if (!this._isSameCallerSession(caller)) return;
       const targetTab = this.tabs.find(tab => tab.id === targetTabId);
       if (targetTab) {
-        targetTab.unknownReceipts = this._getUnknownReceipts(targetTab, caller.storageKey).map(r =>
-          r.operationId === receipt.operationId ? updated : r,
-        );
-        targetTab.unknownReceipt = targetTab.unknownReceipts[0] ?? null;
+        const existing = this._getUnknownReceipts(targetTab, caller.storageKey);
+        if (existing.some(r => r.operationId === receipt.operationId || (receipt.idempotencyKey && r.idempotencyKey === receipt.idempotencyKey))) {
+          targetTab.unknownReceipts = existing.map(r =>
+            (r.operationId === receipt.operationId || (receipt.idempotencyKey && r.idempotencyKey === receipt.idempotencyKey)) ? updated : r,
+          );
+          targetTab.unknownReceipt = targetTab.unknownReceipts[0] ?? null;
+        }
         this.tabs = [...this.tabs];
       }
+      this.requestUpdate();
     } catch {
       if (!this._isSameCallerSession(caller)) return;
       const targetTab = this.tabs.find(tab => tab.id === targetTabId);
@@ -3045,7 +3081,7 @@ export class SqlConsolePage extends LitElement {
             </app-notice>
           ` : nothing}
           ${(() => {
-            const receipts = this._getUnknownReceipts(this.activeTab);
+            const receipts = this._getVisibleUnknownReceipts();
             if (!receipts.length) return nothing;
             return receipts.map(unknownReceipt => html`
               <div class="unknown-receipt-box" role="alert">
@@ -3057,15 +3093,11 @@ export class SqlConsolePage extends LitElement {
                 ${unknownReceipt.sqlText ? html`<pre class="approval-sql">${unknownReceipt.sqlText}</pre>` : nothing}
                 <div style="display:flex;gap:8px;flex-wrap:wrap">
                   <button class="btn btn-sm" type="button" @click=${() => {
-                    if (this.activeTab) {
-                      void this._checkUnknownReceiptStatus(this.activeTab.id, unknownReceipt);
-                    }
+                    void this._checkUnknownReceiptStatus(this.activeTab?.id ?? '', unknownReceipt);
                   }}>查询原操作状态</button>
                   <button class="btn btn-sm" type="button" @click=${() => {
-                    if (this.activeTab) {
-                      this._dismissUnknownReceipt(this.activeTab.id, { operationId: unknownReceipt.operationId, idempotencyKey: unknownReceipt.idempotencyKey });
-                      this.tabs = [...this.tabs];
-                    }
+                    this._dismissUnknownReceipt(this.activeTab?.id ?? '', { operationId: unknownReceipt.operationId, idempotencyKey: unknownReceipt.idempotencyKey });
+                    this.tabs = [...this.tabs];
                   }}>我已记录操作号</button>
                 </div>
               </div>`);

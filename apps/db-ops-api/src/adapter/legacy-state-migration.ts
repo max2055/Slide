@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
-import type { MemoryJob, MemoryRecord, MemoryState, MemoryStoreBackend } from '@slide/agent-core';
+import { recordKey, type MemoryJob, type MemoryRecord, type MemoryState, type MemoryStoreBackend } from '@slide/agent-core';
 
 export interface LegacyJsonlSessionSnapshot {
   filePath: string;
@@ -11,6 +11,8 @@ export interface LegacyJsonlSessionSnapshot {
   metadata: Record<string, unknown>;
   runtimeCheckpoint?: Record<string, unknown>;
   pendingToolCalls: unknown[];
+  corruptLines: number[];
+  hasSessionMeta: boolean;
   contentHash: string;
   migratedMarkerExists: boolean;
 }
@@ -90,22 +92,41 @@ export function readLegacyJsonlSessionSync(workspace: string, sessionKey: string
   const raw = fs.readFileSync(filePath, 'utf8');
   const contentHash = createHash('sha256').update(raw).digest('hex');
   const messages: Record<string, unknown>[] = [];
+  const corruptLines: number[] = [];
+  let hasSessionMeta = false;
   let metadata: Record<string, unknown> = {};
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trim();
+  const lines = raw.split('\n');
+  for (let idx = 0; idx < lines.length; idx++) {
+    const trimmed = lines[idx].trim();
     if (!trimmed) continue;
+    const lineNumber = idx + 1;
     let parsed: unknown;
     try {
       parsed = JSON.parse(trimmed);
     } catch {
+      corruptLines.push(lineNumber);
       continue;
     }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      corruptLines.push(lineNumber);
+      continue;
+    }
     const obj = parsed as Record<string, unknown>;
     if (obj._type === 'session' || obj.__meta__ === true) {
+      if (typeof obj.sessionKey === 'string' && obj.sessionKey !== sessionKey) {
+        corruptLines.push(lineNumber);
+        continue;
+      }
+      hasSessionMeta = true;
       if (obj.metadata && typeof obj.metadata === 'object' && !Array.isArray(obj.metadata)) {
         metadata = obj.metadata as Record<string, unknown>;
+      } else if (obj.metadata !== undefined) {
+        corruptLines.push(lineNumber);
       }
+      continue;
+    }
+    if (typeof obj.role !== 'string' || !['user', 'assistant', 'system', 'tool'].includes(obj.role)) {
+      corruptLines.push(lineNumber);
       continue;
     }
     messages.push(obj);
@@ -115,11 +136,11 @@ export function readLegacyJsonlSessionSync(workspace: string, sessionKey: string
     : undefined;
   const rawPending = runtimeCheckpoint?.pendingToolCalls ?? runtimeCheckpoint?.pending_tool_calls;
   const pendingToolCalls = Array.isArray(rawPending) ? rawPending : [];
-  // Marker is trusted ONLY when it is verified, bound to the exact current source
-  // contentHash, and confirms checkpoint migration whenever a checkpoint exists.
+  // Marker is trusted ONLY when the source is intact, verified, bound to the exact
+  // current source contentHash, and confirms checkpoint migration whenever a checkpoint exists.
   let migratedMarkerExists = false;
   const markerPath = `${filePath}.migrated.json`;
-  if (fs.existsSync(markerPath)) {
+  if (corruptLines.length === 0 && (hasSessionMeta || messages.length === 0) && fs.existsSync(markerPath)) {
     try {
       const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8')) as Record<string, unknown>;
       const hashMatches = marker?.verified === true && marker?.contentHash === contentHash;
@@ -139,23 +160,33 @@ export function readLegacyJsonlSessionSync(workspace: string, sessionKey: string
     metadata,
     runtimeCheckpoint,
     pendingToolCalls,
+    corruptLines,
+    hasSessionMeta,
     contentHash,
     migratedMarkerExists,
   };
 }
 
 /**
- * Checks whether an unmigrated pre-upgrade JSONL checkpoint exists for a session.
- * Used on the live runtime path to guarantee an unverified legacy pending tool
- * batch triggers `LEGACY_CHECKPOINT_RECONCILIATION_REQUIRED` rather than silently
- * executing as a fresh request.
+ * Checks whether an unmigrated pre-upgrade JSONL checkpoint (or corrupted legacy
+ * session footer that may have held one) exists for a session. Used on the live
+ * runtime path to guarantee an unverified or truncated legacy session triggers
+ * `LEGACY_CHECKPOINT_RECONCILIATION_REQUIRED` rather than silently running fresh.
  */
 export function inspectLegacyPendingCheckpoint(
   workspace: string,
   sessionKey: string,
-): { runtimeCheckpoint: Record<string, unknown>; pendingToolCalls: unknown[] } | null {
+): { runtimeCheckpoint: Record<string, unknown>; pendingToolCalls: unknown[]; corruptLines?: number[] } | null {
   const snapshot = readLegacyJsonlSessionSync(workspace, sessionKey);
-  if (!snapshot || snapshot.migratedMarkerExists || !snapshot.runtimeCheckpoint) return null;
+  if (!snapshot || snapshot.migratedMarkerExists) return null;
+  if (snapshot.corruptLines.length > 0) {
+    return {
+      runtimeCheckpoint: { corrupted: true, corruptLines: snapshot.corruptLines },
+      pendingToolCalls: [{ corrupted: true, corruptLines: snapshot.corruptLines }],
+      corruptLines: snapshot.corruptLines,
+    };
+  }
+  if (!snapshot.runtimeCheckpoint) return null;
   return {
     runtimeCheckpoint: snapshot.runtimeCheckpoint,
     pendingToolCalls: snapshot.pendingToolCalls,
@@ -211,9 +242,26 @@ export async function migrateLegacyStructuredMemoryToMySql(
   let importedBudgets = 0;
 
   await store.transaction(state => {
-    // 1. Validate conflicts before mutating any row so failed migrations stay atomic.
+    // 1. Reconcile tombstones and validate conflicts atomically before mutating any row.
     const existingById = new Map(state.records.map(r => [r.id, r]));
+    const existingByKey = new Map(state.records.map(r => [recordKey(r), r]));
+    const targetTombstoneSet = new Set(state.tombstones);
+    const legacyTombstoneSet = new Set(legacyTombstones);
+    const mergedTombstoneSet = new Set([...targetTombstoneSet, ...legacyTombstoneSet]);
+
+    // Fail closed if a legacy tombstone contradicts a still-active MySQL record that has
+    // not been tombstoned on the target side.
+    for (const tombstone of legacyTombstoneSet) {
+      if (targetTombstoneSet.has(tombstone)) continue;
+      const liveTarget = existingByKey.get(tombstone);
+      if (liveTarget) {
+        throw new Error(`LEGACY_MEMORY_TOMBSTONE_CONFLICT:${liveTarget.id}`);
+      }
+    }
+
     for (const legacyRecord of legacyRecords) {
+      const key = recordKey(legacyRecord);
+      if (mergedTombstoneSet.has(key)) continue;
       const existing = existingById.get(legacyRecord.id);
       if (existing && stableRecordSignature(existing) !== stableRecordSignature(legacyRecord)) {
         throw new Error(`LEGACY_MEMORY_CONFLICT:${legacyRecord.id}`);
@@ -221,20 +269,22 @@ export async function migrateLegacyStructuredMemoryToMySql(
     }
 
     // 2. Merge tombstones idempotently.
-    const tombstoneSet = new Set(state.tombstones);
-    for (const tombstone of legacyTombstones) {
-      if (!tombstoneSet.has(tombstone)) {
-        tombstoneSet.add(tombstone);
+    for (const tombstone of legacyTombstoneSet) {
+      if (!targetTombstoneSet.has(tombstone)) {
+        targetTombstoneSet.add(tombstone);
         state.tombstones.push(tombstone);
         importedTombstones += 1;
       }
     }
 
-    // 3. Merge records idempotently.
+    // 3. Merge records idempotently while strictly respecting tombstones on BOTH sides.
     for (const legacyRecord of legacyRecords) {
-      if (existingById.has(legacyRecord.id)) continue;
+      const key = recordKey(legacyRecord);
+      if (mergedTombstoneSet.has(key)) continue;
+      if (existingById.has(legacyRecord.id) || existingByKey.has(key)) continue;
       state.records.push(structuredClone(legacyRecord));
       existingById.set(legacyRecord.id, legacyRecord);
+      existingByKey.set(key, legacyRecord);
       importedRecords += 1;
     }
 
@@ -268,9 +318,15 @@ export async function migrateLegacyStructuredMemoryToMySql(
   // 6. Read-back verification inside a separate transaction to confirm durable commit.
   const verify = await store.transaction(state => {
     const byId = new Map(state.records.map(r => [r.id, r]));
-    const jobIds = new Set(state.jobs.map(j => j.id));
+    const byKey = new Map(state.records.map(r => [recordKey(r), r]));
     const tombstones = new Set(state.tombstones);
-    const allRecordsPresent = legacyRecords.every(r => {
+    const jobIds = new Set(state.jobs.map(j => j.id));
+    const allRecordsConsistent = legacyRecords.every(r => {
+      const key = recordKey(r);
+      if (tombstones.has(key)) {
+        // Deleted record must remain absent (never resurrected).
+        return !byId.has(r.id) && !byKey.has(key);
+      }
       const stored = byId.get(r.id);
       return Boolean(stored && stableRecordSignature(stored) === stableRecordSignature(r));
     });
@@ -282,7 +338,7 @@ export async function migrateLegacyStructuredMemoryToMySql(
       return Boolean(stored && stored.attempts >= v.attempts && stored.tokens >= v.tokens);
     });
     return {
-      verified: allRecordsPresent && allJobsPresent && allTombstonesPresent && allBudgetsPresent,
+      verified: allRecordsConsistent && allJobsPresent && allTombstonesPresent && allBudgetsPresent,
       totalRecords: state.records.length,
       totalJobs: state.jobs.length,
       totalTombstones: state.tombstones.length,
@@ -338,6 +394,12 @@ export async function migrateLegacySessionJsonl(
       checkpointMigrated: false,
       verified: true,
     };
+  }
+  if (snapshot.corruptLines.length > 0) {
+    throw new Error(`LEGACY_SESSION_SOURCE_CORRUPT:lines=${snapshot.corruptLines.join(',')}`);
+  }
+  if (snapshot.messages.length > 0 && !snapshot.hasSessionMeta) {
+    throw new Error('LEGACY_SESSION_METADATA_MISSING');
   }
   if (snapshot.pendingToolCalls.length > 0 && !options?.allowPendingToolMigration) {
     throw new Error('LEGACY_CHECKPOINT_RECONCILIATION_REQUIRED');

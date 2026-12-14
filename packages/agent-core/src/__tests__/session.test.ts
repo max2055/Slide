@@ -315,4 +315,48 @@ describe("InMemorySessionStore (runtime JSONL retired)", () => {
     expect(bounded.exportSnapshot("completed-0")).toBeNull();
     expect(bounded.exportSnapshot("completed-11")).not.toBeNull();
   });
+
+  it("never evicts active checkpoints under count/byte pressure and maintains true read LRU order (Round-9 P2-1)", async () => {
+    // 1. At-count all active checkpoints: incoming disposable session is dropped, k0 stays intact
+    const countStore = new InMemorySessionStore({ maxSessions: 3 });
+    for (let i = 0; i < 3; i++) {
+      const s = countStore.getOrCreate(`cp-${i}`);
+      s.addMessage("user", `msg-${i}`);
+      s.metadata.runtime_checkpoint = { pendingToolCalls: [{ id: `tc-${i}` }] };
+      await countStore.save(s);
+    }
+    const disposable = countStore.getOrCreate("completed-extra");
+    disposable.addMessage("user", "done");
+    await countStore.save(disposable);
+    expect(countStore.exportSnapshot("cp-0")).not.toBeNull();
+    expect(countStore.exportSnapshot("completed-extra")).toBeNull();
+
+    // 2. At-bytes active checkpoint: incoming disposable session exceeding remaining bytes is dropped
+    const byteStore = new InMemorySessionStore({ maxSessions: 10, maxCanonicalBytes: 4096 });
+    const bigCp = byteStore.getOrCreate("cp-big");
+    bigCp.addMessage("user", "a".repeat(650));
+    bigCp.metadata.runtime_checkpoint = { pendingToolCalls: [{ id: "tc-big" }] };
+    await byteStore.save(bigCp);
+    const extraBytes = byteStore.getOrCreate("completed-bytes");
+    extraBytes.addMessage("user", "b".repeat(650));
+    await byteStore.save(extraBytes);
+    expect(byteStore.exportSnapshot("cp-big")).not.toBeNull();
+    expect(byteStore.exportSnapshot("completed-bytes")).toBeNull();
+
+    // 3. True read LRU: touching k0 via getOrCreate makes k1 the victim instead of k0
+    const lruStore = new InMemorySessionStore({ maxSessions: 2 });
+    const k0 = lruStore.getOrCreate("k0");
+    k0.addMessage("user", "zero");
+    await lruStore.save(k0);
+    const k1 = lruStore.getOrCreate("k1");
+    k1.addMessage("user", "one");
+    await lruStore.save(k1);
+    lruStore.getOrCreate("k0"); // touch k0
+    const k2 = lruStore.getOrCreate("k2");
+    k2.addMessage("user", "two");
+    await lruStore.save(k2);
+    expect(lruStore.exportSnapshot("k0")).not.toBeNull();
+    expect(lruStore.exportSnapshot("k1")).toBeNull();
+    expect(lruStore.exportSnapshot("k2")).not.toBeNull();
+  });
 });

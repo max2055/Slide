@@ -475,43 +475,77 @@ export class DatabaseLogTab extends LitElement {
     this.expandedId = this.expandedId === id ? null : id;
   }
 
-  private _investigationWindow(): { from: string; to: string } {
+  private _investigationWindow(): { from: string; to: string } | { error: string } {
+    const nowMs = Date.now();
+    const maxSpanMs = 31 * 86_400_000;
+    const padMs = 5 * 60_000;
     const selectedTimes = this.logs
       .filter((log) => this.selectedIds.has(log.id))
       .map((log) => Date.parse(log.collected_at || log.created_at))
       .filter((ms) => Number.isFinite(ms));
     if (selectedTimes.length > 0) {
-      const padMs = 5 * 60_000;
-      const fromMs = Math.min(...selectedTimes) - padMs;
-      const toMs = Math.max(...selectedTimes) + padMs;
+      const minMs = Math.min(...selectedTimes);
+      const maxMs = Math.max(...selectedTimes);
+      if (minMs > nowMs) {
+        return { error: '所选日志时间晚于当前时间，无法构造合法调查时间窗口，请刷新后重选。' };
+      }
+      if (maxMs - minMs > maxSpanMs) {
+        return { error: '所选日志跨度超过 31 天上限，请缩小日志选择范围后再前往正式调查。' };
+      }
+      const toMs = Math.min(nowMs, maxMs + padMs);
+      let fromMs = Math.max(toMs - maxSpanMs, minMs - padMs);
+      if (fromMs >= toMs) {
+        fromMs = toMs - 60_000;
+      }
+      if (maxMs > toMs || minMs < fromMs) {
+        return { error: '所选日志包含晚于当前时间的记录，无法完整覆盖原选择范围，请调整选择后重试。' };
+      }
       return {
         from: new Date(fromMs).toISOString(),
-        to: new Date(Math.max(toMs, fromMs + 60_000)).toISOString(),
+        to: new Date(toMs).toISOString(),
       };
     }
     if (this.queryWindow) {
-      return { from: this.queryWindow.startTime, to: this.queryWindow.endTime };
+      const rawStart = Date.parse(this.queryWindow.startTime);
+      const rawEnd = Date.parse(this.queryWindow.endTime);
+      if (Number.isFinite(rawStart) && Number.isFinite(rawEnd)) {
+        const toMs = Math.min(nowMs, rawEnd);
+        const fromMs = Math.max(toMs - maxSpanMs, Math.min(rawStart, toMs - 60_000));
+        return {
+          from: new Date(fromMs).toISOString(),
+          to: new Date(toMs).toISOString(),
+        };
+      }
     }
-    const now = Date.now();
     return {
-      from: new Date(now - 3_600_000).toISOString(),
-      to: new Date(now).toISOString(),
+      from: new Date(nowMs - 3_600_000).toISOString(),
+      to: new Date(nowMs).toISOString(),
     };
+  }
+
+  private _canonicalReturnTo(): string {
+    const pathname = location.pathname.replace(/\/$/, '');
+    const basePath = pathname.endsWith('/instance-detail')
+      ? pathname.slice(0, -'/instance-detail'.length)
+      : '';
+    return `${basePath}/instance-detail?id=${encodeURIComponent(String(this.instanceId))}&detailTab=logs`;
   }
 
   private _openFormalInvestigation() {
     if (this.selectedIds.size === 0 || !this.instanceId || this.analysisLoading || this.observationPaused || this.accessInvalidated) return;
-    const { from, to } = this._investigationWindow();
-    const returnTo = location.pathname.startsWith('/instance-detail')
-      ? `${location.pathname}${location.search}`
-      : `/instance-detail?id=${this.instanceId}`;
+    this.analysisError = null;
+    const range = this._investigationWindow();
+    if ('error' in range) {
+      this.analysisError = range.error;
+      return;
+    }
     const href = investigationEntryHref({
       schemaVersion: 1,
       resourceRefs: [{ type: 'instance', id: this.instanceId, role: 'primary' }],
-      from,
-      to,
+      from: range.from,
+      to: range.to,
       sourceEventIds: [],
-      returnTo,
+      returnTo: this._canonicalReturnTo(),
     });
     window.history.pushState({}, '', href);
     window.dispatchEvent(new PopStateEvent('popstate'));
@@ -794,6 +828,7 @@ export class DatabaseLogTab extends LitElement {
         </div>
 
         ${this.sourceNotice ? html`<p class="scope-note" role="status">${this.sourceNotice}</p>` : nothing}
+        ${this.analysisError && !this.analysisId ? html`<p class="error" role="alert">${this.analysisError}</p>` : nothing}
         ${this._renderStats()}
 
         <div class="filter-bar">

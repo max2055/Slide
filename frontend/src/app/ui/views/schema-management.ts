@@ -8,6 +8,7 @@ import "../components/app-badge.js";
 import { icons } from "../../../icons.js";
 import "../../../components/stat-card.js";
 import { authFetch } from '../../../api/index.js';
+import { sqlConsoleAccess } from '../app-settings.js';
 
 import { evidenceTime, evidenceTimeState } from './health-score-state.js';
 
@@ -296,9 +297,26 @@ export class SchemaManagementPage extends LitElement {
   @state() private activeTab: "tables" | "changes" = "tables";
   @state() private readAt: string | null = null;
   @state() private hint: string | null = null;
+  @state() private _livePermissions: Set<string> | null = null;
 
   private get _activeInstanceId(): number | null {
     return this.instanceId ?? this.selectedInstance;
+  }
+
+  private _readStoredPermissions(): Set<string> | null {
+    if (this._livePermissions) return this._livePermissions;
+    try {
+      const raw = localStorage.getItem('permissions');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? new Set(parsed.filter((p): p is string => typeof p === 'string')) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private get _canQueryLiveSchema(): boolean {
+    return sqlConsoleAccess(this._readStoredPermissions()).canQuery;
   }
 
   private _authHeaders(): Record<string, string> {
@@ -333,7 +351,11 @@ export class SchemaManagementPage extends LitElement {
     }
   }
 
-  private readonly accessChanged = () => {
+  private readonly accessChanged = (e?: Event) => {
+    const detailPerms = e instanceof CustomEvent && Array.isArray((e.detail as any)?.permissions)
+      ? new Set<string>((e.detail as any).permissions.filter((p: unknown): p is string => typeof p === 'string'))
+      : null;
+    this._livePermissions = detailPerms;
     this.instancesRequest++;
     this.accessInvalidated = true;
     this.resetInstanceData();
@@ -651,11 +673,19 @@ export class SchemaManagementPage extends LitElement {
               </select>
             ` : html`<span style="font-size: var(--text-sm); font-weight: 500; color: var(--text-strong);">实例 ID: ${this.instanceId}</span>`}
 
-            ${this._activeInstanceId && !this.accessInvalidated && !this.schemaAccessError ? html`
-              <a class="btn btn-primary" href=${this._liveSchemaHref()} @click=${this._openLiveSchema}>
-                查看实时表结构
-              </a>
-            ` : ""}
+            ${this._activeInstanceId && !this.accessInvalidated && !this.schemaAccessError ? (
+              this._canQueryLiveSchema
+                ? html`
+                    <a class="btn btn-primary" href=${this._liveSchemaHref()} @click=${this._openLiveSchema}>
+                      查看实时表结构
+                    </a>
+                  `
+                : html`
+                    <span class="schema-live-restricted" style="font-size: var(--text-xs); color: var(--muted);">
+                      当前账号缺少实例查询权限（instance:query），仅支持历史快照只读查阅
+                    </span>
+                  `
+            ) : ""}
 
             <button class="btn btn-refresh" @click=${this.refreshData} style="margin-left: auto;">
               刷新

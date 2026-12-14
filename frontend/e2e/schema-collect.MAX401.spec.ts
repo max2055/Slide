@@ -1,36 +1,27 @@
 import { expect, test } from '@playwright/test';
 
-// #438: normal application route and authFetch; HTTP responses are controlled,
-// without a real JWT, database collection or provider call.
+// Retired snapshot write routes must not render or POST; historical read-only views
+// and permission-gated live schema links remain accessible across desktop widths.
 for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
-  test(`collection errors release loading and permit keyboard retry ${width}`, async ({ page }, info) => {
+  test(`retired snapshot writes stay absent while historical read and live link work ${width}`, async ({ page }, info) => {
     await page.setViewportSize({ width, height });
     await page.addInitScript(() => {
       localStorage.setItem('token', 'max401-controlled');
-      localStorage.setItem('permissions', '["*"]');
+      localStorage.setItem('permissions', '["instance:view","schema:view","instance:query"]');
       localStorage.setItem('app-theme-mode', 'light');
     });
-    let calls = 0;
-    let mode = 'success';
-    let release!: () => void;
-    let gate = Promise.resolve();
+    let retiredWrites = 0;
     await page.route('**/__slide/**', route => route.fulfill({ json: {} }));
     await page.routeWebSocket('**/agent-ws', () => {});
     await page.route('**/api/**', async route => {
       const path = new URL(route.request().url()).pathname;
       if (!path.startsWith('/api/')) return route.fallback();
-      if (path === '/api/schema/collect/1') {
-        calls++;
-        expect(route.request().method()).toBe('POST');
-        await gate;
-        if (mode === 'network') return route.abort('failed');
-        if (mode === 'invalid JSON') return route.fulfill({ body: '{', contentType: 'application/json' });
-        if (mode === 'HTTP invalid JSON') return route.fulfill({ status: 503, body: '<html>' });
-        if (mode === '403' || mode === '503') return route.fulfill({ status: Number(mode), json: { error: `受控错误 ${mode}` } });
-        return route.fulfill({ json: { success: true, data: { tables: 1, columns: 2, collected: 2 } } });
+      if ((path.startsWith('/api/schema/collect/') || path.startsWith('/api/schema/changes/')) && route.request().method() === 'POST') {
+        retiredWrites++;
+        return route.fulfill({ status: 410, json: { error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED' } });
       }
       let data: unknown = [];
-      if (path === '/api/auth/permissions') data = ['*'];
+      if (path === '/api/auth/permissions') data = ['instance:view', 'schema:view', 'instance:query'];
       if (path === '/api/auth/me') data = { id: 1, username: 'max401' };
       if (path === '/api/database/instances') data = [{ id: 1, name: '受控实例', db_type: 'mysql', database_name: 'fixture' }];
       if (path === '/api/schema/snapshot/1') data = { tables: [{ table_name: 'existing_table', table_rows: 1, data_length: 10, column_count: 2 }] };
@@ -39,46 +30,19 @@ for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
     });
     await page.goto('/schema');
     const view = page.locator('schema-management-page');
-    const button = view.getByRole('button', { name: '采集快照', exact: true });
-    await expect(button).toBeEnabled();
     await expect(view).toContainText('existing_table');
-    await button.focus();
-    await page.keyboard.press('Enter');
-    await expect(view).toContainText('采集成功：1 张表，2 个列');
-    expect(calls).toBe(1);
-    for (const failure of ['503', '403', 'HTTP invalid JSON', 'network', 'invalid JSON']) {
-      mode = failure;
-      gate = new Promise<void>(done => { release = done; });
-      const before = calls;
-      try {
-        await button.focus();
-        await page.keyboard.press('Enter');
-        await expect(view.getByRole('button', { name: '采集中...' })).toBeDisabled();
-        await expect.poll(() => calls).toBe(before + 1);
-      } finally { release(); }
-      await expect(button).toBeEnabled();
-      await expect(view).not.toContainText('采集成功：');
-      await expect(view).toContainText('existing_table');
-      await expect(view.locator('.card').first()).toContainText(
-        failure === '503' || failure === '403' ? `受控错误 ${failure}` : failure === 'HTTP invalid JSON' ? 'HTTP 503' : /fetch|JSON/i,
-      );
-      await page.screenshot({ path: info.outputPath(`${failure.replaceAll(' ', '-')}-failure.png`) });
-      // Allow application rendering/read activity to settle; no automatic POST.
-      await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
-      expect(calls).toBe(before + 1);
-      mode = 'success';
-      gate = Promise.resolve();
-      await button.focus();
-      await page.keyboard.press('Enter');
-      await expect(view).toContainText('采集成功：1 张表，2 个列');
-      await expect(button).toBeEnabled();
-      expect(calls).toBe(before + 2);
-    }
-    await button.focus();
-    await expect(button).toBeFocused();
-    const box = await button.boundingBox();
+    await expect(view).toContainText('持续表结构快照采集与历史变更检测写入已退役');
+    await expect(view.getByRole('button', { name: '采集快照', exact: true })).toHaveCount(0);
+    await expect(view.getByRole('button', { name: '检测变更', exact: true })).toHaveCount(0);
+
+    const liveLink = view.getByRole('link', { name: '查看实时表结构', exact: true });
+    await expect(liveLink).toBeVisible();
+    await liveLink.focus();
+    await expect(liveLink).toBeFocused();
+    const box = await liveLink.boundingBox();
     expect(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= width && box.y + box.height <= height).toBe(true);
-    await page.screenshot({ path: info.outputPath('recovered.png') });
+    expect(retiredWrites).toBe(0);
+    await page.screenshot({ path: info.outputPath('retired-readonly.png') });
   });
 }
 
@@ -88,7 +52,7 @@ for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
     await page.setViewportSize({ width, height });
     await page.addInitScript(() => {
       localStorage.setItem('token', 'max543-controlled');
-      localStorage.setItem('permissions', '["*"]');
+      localStorage.setItem('permissions', '["instance:view","schema:view"]');
       localStorage.setItem('app-theme-mode', 'light');
     });
     await page.route('**/__slide/**', route => route.fulfill({ json: {} }));
@@ -97,7 +61,7 @@ for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
       const path = new URL(route.request().url()).pathname;
       if (!path.startsWith('/api/')) return route.fallback();
       let data: unknown = [];
-      if (path === '/api/auth/permissions') data = ['*'];
+      if (path === '/api/auth/permissions') data = ['instance:view', 'schema:view'];
       if (path === '/api/auth/me') data = { id: 1, username: 'max543' };
       if (path === '/api/database/instances') data = [{ id: 1, name: 'Oracle 结构大小', db_type: 'oracle' }];
       if (path === '/api/schema/snapshot/1') data = { tables: [
@@ -114,11 +78,9 @@ for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
     await expect(view.locator('tr.table-row').filter({ hasText: 'APP.UNKNOWN' })).toContainText('不可用');
     await expect(view.locator('tr.table-row').filter({ hasText: 'APP.EMPTY' })).toContainText('0 B');
     await expect(view.locator('tr.table-row').filter({ hasText: 'APP.ITEMS' })).toContainText('192 KB');
-    const button = view.getByRole('button', { name: '采集快照', exact: true });
-    await button.focus();
-    await expect(button).toBeFocused();
-    const box = await button.boundingBox();
-    expect(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= width && box.y + box.height <= height).toBe(true);
+    // Without instance:query, the live schema link must not be rendered.
+    await expect(view.getByRole('link', { name: '查看实时表结构', exact: true })).toHaveCount(0);
+    await expect(view.getByRole('button', { name: '刷新', exact: true })).toBeVisible();
     await page.screenshot({ path: info.outputPath('oracle-allocation.png') });
   });
 }

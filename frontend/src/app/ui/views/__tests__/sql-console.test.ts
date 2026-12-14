@@ -856,11 +856,11 @@ describe('SQL Console connection recovery entry', () => {
 
   it('clears live editor text, target, and disables execution on cross-tab account switch without reload (Round-8 P0-1)', async () => {
     localStorage.clear();
-    const fakeJwt = (userId: number, sessionId: string) => {
-      const payload = btoa(JSON.stringify({ userId, sessionId })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const fakeJwt = (userId: number, sessionId: string, exp = 1_900_000_000) => {
+      const payload = btoa(JSON.stringify({ userId, sessionId, exp })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
       return `eyJhbGciOiJIUzI1NiJ9.${payload}.sig`;
     };
-    localStorage.setItem('token', fakeJwt(101, 'sess-101'));
+    localStorage.setItem('token', fakeJwt(101, 'sess-101', 1_900_000_000));
     const writeSql = 'INSERT INTO entries (category) VALUES (101)';
     const subject = page();
     subject.canQuery = true;
@@ -881,8 +881,8 @@ describe('SQL Console connection recovery entry', () => {
     subject._activeCallerSession = subject._captureCallerSession();
     subject._switchTab = vi.fn((id: string) => { subject.activeTabId = id; });
 
-    // Same-user token refresh preserves editor and target
-    localStorage.setItem('token', fakeJwt(101, 'sess-101'));
+    // Same-user token refresh with genuinely different JWT payload preserves editor and target
+    localStorage.setItem('token', fakeJwt(101, 'sess-101', 1_900_003_600));
     subject._storageBoundaryHandler(new StorageEvent('storage', { key: 'token', newValue: localStorage.getItem('token') }));
     expect(subject.sessionInvalidated).toBe(false);
     expect(subject.selectedId).toBe(101);
@@ -924,12 +924,13 @@ describe('SQL Console connection recovery entry', () => {
 
     const realSetItem = Storage.prototype.setItem;
     let quotaCapBytes = Infinity;
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
       if (k.startsWith('slide-sql-pending-receipts') && v.length > quotaCapBytes) {
         throw new DOMException('QuotaExceededError', 'QuotaExceededError');
       }
       return realSetItem.call(this, k, v);
     });
+    try {
 
     // Case 1: tight headroom where full receipt exceeds quota, compact receipt fits
     vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
@@ -979,5 +980,60 @@ describe('SQL Console connection recovery entry', () => {
     expect(afterZero.receipts).toHaveLength(1);
     expect(afterZero.receipts[0].sqlText).toBe(writeSql);
     expect(afterZero.receipts[0].idempotencyKey).toBeTruthy();
+    } finally {
+      setSpy.mockRestore();
+    }
+  });
+
+  it('keeps read-only verification receipt visible after tab close or logout/re-login without restoring old SQL into editor (Round-9 P1-1)', () => {
+    localStorage.clear();
+    const fakeJwt = (userId: number, sessionId: string) => {
+      const payload = btoa(JSON.stringify({ userId, sessionId })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      return `eyJhbGciOiJIUzI1NiJ9.${payload}.sig`;
+    };
+    const writeSql = 'INSERT INTO entries (category) VALUES (99)';
+    localStorage.setItem('token', fakeJwt(101, 'sess-101'));
+    const subject = page();
+    subject.canQuery = true;
+    subject.tabs = [{ id: 'tab-orig', name: 'SQL', sql: writeSql, editorView: null, result: null }];
+    subject.activeTabId = 'tab-orig';
+    subject._activeCallerSession = subject._captureCallerSession();
+    subject._persistUnknownReceipt({
+      operationId: 'pending:key-orphan-1',
+      idempotencyKey: 'key-orphan-1',
+      instanceId: 101,
+      database: 'review_a',
+      sourceLabel: 'review · review_a',
+      sqlText: writeSql,
+      tabId: 'tab-orig',
+      kind: 'unknown',
+      message: '执行结果尚待核实',
+    }, subject._pendingStorageKey());
+
+    // Closing the original tab keeps the receipt visible via orphaned bucket without copying SQL into new editor
+    subject._switchTab = vi.fn((id: string) => { subject.activeTabId = id; });
+    subject._closeTab('tab-orig', true);
+    expect(subject.tabs[0]?.sql).toBe('');
+    expect(subject._getVisibleUnknownReceipts()).toHaveLength(1);
+    expect(subject._getVisibleUnknownReceipts()[0].operationId).toBe('pending:key-orphan-1');
+
+    // Switching to another user hides 101's receipt
+    localStorage.removeItem('sql-console-tabs');
+    localStorage.setItem('token', fakeJwt(102, 'sess-102'));
+    subject._storageBoundaryHandler(new StorageEvent('storage', { key: 'token', newValue: localStorage.getItem('token') }));
+    expect(subject._getVisibleUnknownReceipts()).toEqual([]);
+
+    // Returning as user 101 (with sql-console-tabs cleared) exposes the orphaned receipt immediately while editor remains empty
+    localStorage.setItem('token', fakeJwt(101, 'sess-101-relogin'));
+    subject.sessionInvalidated = false;
+    subject._activeCallerSession = subject._captureCallerSession();
+    subject._restoreTabs();
+    expect(subject.tabs[0]?.sql).toBe('');
+    expect(subject._getVisibleUnknownReceipts()).toHaveLength(1);
+    expect(subject._getVisibleUnknownReceipts()[0].idempotencyKey).toBe('key-orphan-1');
+
+    // Dismissing the orphaned receipt clears it cleanly
+    subject._dismissUnknownReceipt(subject.activeTabId, { operationId: 'pending:key-orphan-1', idempotencyKey: 'key-orphan-1' });
+    expect(subject._getVisibleUnknownReceipts()).toEqual([]);
   });
 });

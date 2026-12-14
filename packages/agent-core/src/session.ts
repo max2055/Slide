@@ -413,11 +413,18 @@ export class InMemorySessionStore implements SessionStore {
       this.cache.delete(sessionKey);
     }
     while (this.cache.size >= this.maxSessions) {
-      const oldest = this._pickEvictableKey(this.cache.keys(), sessionKey);
+      const oldest = this._pickEvictableNonCheckpointKey(this.cache.keys(), sessionKey);
       if (!oldest) break;
       this.cache.delete(oldest);
     }
     this.cache.set(sessionKey, session);
+  }
+
+  private _touchSnapshot(sessionKey: string): void {
+    const raw = this.snapshots.get(sessionKey);
+    if (raw === undefined) return;
+    this.snapshots.delete(sessionKey);
+    this.snapshots.set(sessionKey, raw);
   }
 
   private _hasActiveCheckpoint(sessionKey: string): boolean {
@@ -427,14 +434,12 @@ export class InMemorySessionStore implements SessionStore {
     return Boolean(snap && snap.includes('"runtime_checkpoint":'));
   }
 
-  private _pickEvictableKey(keys: Iterable<string>, protectedKey?: string): string | undefined {
-    let firstOther: string | undefined;
+  private _pickEvictableNonCheckpointKey(keys: Iterable<string>, protectedKey?: string): string | undefined {
     for (const key of keys) {
       if (key === protectedKey) continue;
-      if (!firstOther) firstOther = key;
       if (!this._hasActiveCheckpoint(key)) return key;
     }
-    return firstOther;
+    return undefined;
   }
 
   private _deleteSnapshotOnly(sessionKey: string): void {
@@ -446,17 +451,47 @@ export class InMemorySessionStore implements SessionStore {
     this.snapshots.delete(sessionKey);
   }
 
-  private _setBoundedSnapshot(sessionKey: string, serialized: string): void {
+  private _setBoundedSnapshot(sessionKey: string, serialized: string, hasActiveCheckpoint = false): void {
+    const incomingBytes = Buffer.byteLength(serialized);
+    const existingBytes = this.snapshotBytes.get(sessionKey) ?? 0;
+    const isReplacing = this.snapshots.has(sessionKey);
+
+    if (!hasActiveCheckpoint) {
+      // Disposable (completed/non-checkpointed) snapshots must NEVER evict active
+      // checkpoints. Check whether evicting LRU non-checkpointed victims suffices;
+      // if all remaining slots/bytes are occupied by active checkpoints, drop the
+      // incoming disposable snapshot instead of losing an active checkpoint.
+      const victims: string[] = [];
+      let projectedSize = isReplacing ? this.snapshots.size : this.snapshots.size + 1;
+      let projectedBytes = this.totalSnapshotBytes - existingBytes + incomingBytes;
+      for (const key of this.snapshots.keys()) {
+        if (projectedSize <= this.maxSessions && projectedBytes <= this.maxCanonicalBytes) break;
+        if (key === sessionKey || this._hasActiveCheckpoint(key)) continue;
+        victims.push(key);
+        projectedSize -= 1;
+        projectedBytes -= (this.snapshotBytes.get(key) ?? 0);
+      }
+      if (projectedSize > this.maxSessions || projectedBytes > this.maxCanonicalBytes) {
+        this._deleteSnapshotOnly(sessionKey);
+        this.cache.delete(sessionKey);
+        return;
+      }
+      for (const victim of victims) {
+        this._deleteSnapshotOnly(victim);
+        this.cache.delete(victim);
+      }
+    }
+
     this._deleteSnapshotOnly(sessionKey);
-    const bytes = Buffer.byteLength(serialized);
     this.snapshots.set(sessionKey, serialized);
-    this.snapshotBytes.set(sessionKey, bytes);
-    this.totalSnapshotBytes += bytes;
+    this.snapshotBytes.set(sessionKey, incomingBytes);
+    this.totalSnapshotBytes += incomingBytes;
+
     while (
       this.snapshots.size > this.maxSessions
       || (this.totalSnapshotBytes > this.maxCanonicalBytes && this.snapshots.size > 1)
     ) {
-      const victim = this._pickEvictableKey(this.snapshots.keys(), sessionKey);
+      const victim = this._pickEvictableNonCheckpointKey(this.snapshots.keys(), sessionKey);
       if (!victim) break;
       this._deleteSnapshotOnly(victim);
       this.cache.delete(victim);
@@ -467,12 +502,16 @@ export class InMemorySessionStore implements SessionStore {
     const existing = this.cache.get(sessionKey);
     if (existing) {
       this._touchCache(sessionKey, existing);
+      this._touchSnapshot(sessionKey);
       return existing;
     }
     const raw = this.snapshots.get(sessionKey);
     const session = raw ? InMemorySessionStore.hydrateSnapshot(sessionKey, raw) : new Session(sessionKey);
-    if (raw && session.messages.length > this.autoCompact['_maxMessages']) {
-      session.retainRecentLegalSuffix(DEFAULT_RECENT_SUFFIX_MESSAGES);
+    if (raw) {
+      this._touchSnapshot(sessionKey);
+      if (session.messages.length > this.autoCompact['_maxMessages']) {
+        session.retainRecentLegalSuffix(DEFAULT_RECENT_SUFFIX_MESSAGES);
+      }
     }
     this._touchCache(sessionKey, session);
     return session;
@@ -508,8 +547,9 @@ export class InMemorySessionStore implements SessionStore {
       throw new Error('CANONICAL_CAPACITY_EXCEEDED');
     }
     session.messages = storedMessages;
+    const hasCheckpoint = Boolean(session.metadata?.runtime_checkpoint);
     this._touchCache(session.sessionKey, session);
-    this._setBoundedSnapshot(session.sessionKey, serialized);
+    this._setBoundedSnapshot(session.sessionKey, serialized, hasCheckpoint);
   }
 
   exportSnapshot(sessionKey: string): string | null {
@@ -518,7 +558,7 @@ export class InMemorySessionStore implements SessionStore {
 
   importSnapshot(sessionKey: string, snapshot: string): void {
     this.cache.delete(sessionKey);
-    this._setBoundedSnapshot(sessionKey, snapshot);
+    this._setBoundedSnapshot(sessionKey, snapshot, snapshot.includes('"runtime_checkpoint":'));
   }
 
   invalidate(sessionKey: string): void {

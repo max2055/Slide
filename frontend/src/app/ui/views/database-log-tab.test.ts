@@ -202,6 +202,58 @@ it('clears the native row and batch checkboxes when a keyword changes the visibl
   expect(popStates[0]).toContain('/workbench?entry=');
   const entry = JSON.parse(new URL(popStates[0], location.origin).searchParams.get('entry')!);
   expect(entry.resourceRefs).toEqual([{ type: 'instance', id: 1, role: 'primary' }]);
+  expect(entry.returnTo).toBe('/instance-detail?id=1&detailTab=logs');
+  expect(Date.parse(entry.to)).toBeLessThanOrEqual(Date.now());
+  history.replaceState(null, '', '/');
+});
+
+it('builds backend-valid entry context from dashboard returnTo and clamps recent logs to now (Round-9 P1-2)', async () => {
+  vi.setSystemTime(new Date('2026-12-14T12:00:00.000Z'));
+  history.replaceState(null, '', '/instance-detail?id=1&returnTo=%2Fdashboard');
+  view.analysisLoading = false;
+  view.analysisId = null;
+  const recent = '2026-12-14T11:58:30.000Z';
+  fetchMock.mockResolvedValueOnce(response({
+    total: 1,
+    logs: [{ id: 9, instance_id: 1, source: 'mysql_error', log_level: 'error', message: 'recent error', collected_at: recent }],
+  }));
+  await view.loadLogs();
+  await view.updateComplete;
+  const root: ShadowRoot = view.shadowRoot;
+  root.querySelector<HTMLInputElement>('[aria-label="选择日志 9"]')!.click();
+  await view.updateComplete;
+
+  const popStates: string[] = [];
+  const onPopState = () => popStates.push(location.pathname + location.search);
+  window.addEventListener('popstate', onPopState);
+  try {
+    (root.querySelector('button.btn-primary') as HTMLButtonElement).click();
+  } finally {
+    window.removeEventListener('popstate', onPopState);
+  }
+  expect(popStates).toHaveLength(1);
+  const entry = JSON.parse(new URL(popStates[0], location.origin).searchParams.get('entry')!);
+  expect(entry.returnTo).toBe('/instance-detail?id=1&detailTab=logs');
+  expect(entry.returnTo).not.toMatch(/%2f/i);
+  expect(Date.parse(entry.to)).toBeLessThanOrEqual(Date.now());
+  expect(Date.parse(entry.from)).toBeLessThan(Date.parse(recent));
+  expect(Date.parse(entry.to)).toBeGreaterThanOrEqual(Date.parse(recent));
+
+  // Future-skewed log shows clear error instead of navigating with invalid context
+  history.replaceState(null, '', '/instance-detail?id=1');
+  const future = '2026-12-14T12:10:00.000Z';
+  fetchMock.mockResolvedValueOnce(response({
+    total: 1,
+    logs: [{ id: 10, instance_id: 1, source: 'mysql_error', log_level: 'error', message: 'future log', collected_at: future }],
+  }));
+  await view.loadLogs();
+  await view.updateComplete;
+  root.querySelector<HTMLInputElement>('[aria-label="选择日志 10"]')!.click();
+  await view.updateComplete;
+  (root.querySelector('button.btn-primary') as HTMLButtonElement).click();
+  await view.updateComplete;
+  expect(root.textContent).toContain('晚于当前时间');
+  expect(location.pathname).toBe('/instance-detail');
   history.replaceState(null, '', '/');
 });
 

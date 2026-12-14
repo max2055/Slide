@@ -17,7 +17,8 @@ async function page() {
 }
 
 // Retired snapshot collection & diff write buttons must not render or POST to 410 routes.
-it('omits retired snapshot collect/detect controls and routes live schema lookup to SQL console', async () => {
+it('omits retired snapshot collect/detect controls and gates live schema lookup on instance:query (Round-9 P2-2)', async () => {
+  localStorage.setItem('permissions', JSON.stringify(['instance:view', 'schema:view', 'instance:query']));
   const element = await page();
   await element.updateComplete;
   const root: ShadowRoot = element.shadowRoot;
@@ -43,6 +44,17 @@ it('omits retired snapshot collect/detect controls and routes live schema lookup
   expect(popStates[0]).toContain('/sql-console?instanceId=1');
   expect(authFetch).not.toHaveBeenCalled();
   history.replaceState(null, '', '/');
+
+  // Accounts without instance:query (even with sql:view or schema:view) must NOT see the live schema link.
+  for (const perms of [['instance:view', 'schema:view', 'sql:view'], ['instance:view', 'schema:view']]) {
+    document.body.replaceChildren();
+    localStorage.setItem('permissions', JSON.stringify(perms));
+    const restricted = await page();
+    await restricted.updateComplete;
+    expect(restricted.shadowRoot.querySelector('a.btn-primary')).toBeNull();
+    expect(restricted.shadowRoot.textContent).toContain('instance:query');
+  }
+  localStorage.removeItem('permissions');
 });
 
 it('#558 renders unavailable size distinctly from measured zero', async () => {

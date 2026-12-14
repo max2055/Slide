@@ -251,4 +251,107 @@ describe('legacy file-to-MySQL migration & checkpoint reconciliation guard (P1 #
     expect(redetected?.pendingToolCalls).toHaveLength(1);
     expect((redetected?.pendingToolCalls[0] as any)?.id).toBe('tc-2-changed');
   });
+
+  it('rejects truncated/corrupt legacy session JSONL without calling importer or writing verified marker (Round-9 P1-3)', async () => {
+    const workspace = await makeWorkspace();
+    const sessionKey = 'sess-truncated-meta';
+    const filePath = legacySessionJsonlPath(workspace, sessionKey);
+    await fsp.mkdir(path.dirname(filePath), { recursive: true });
+
+    const msg = JSON.stringify({ id: 'm1', role: 'user', content: 'test input' });
+    const truncatedMeta = JSON.stringify({
+      _type: 'session',
+      __meta__: true,
+      sessionKey,
+      metadata: { runtime_checkpoint: { phase: 'awaiting_tools', pendingToolCalls: [{ id: 'tc-1' }] } },
+      canonical_version: 1,
+    }).slice(0, -8);
+    const raw = `${msg}\n${truncatedMeta}\n`;
+    await fsp.writeFile(filePath, raw, 'utf8');
+
+    // Live guard fails closed on corrupted footer
+    const detected = inspectLegacyPendingCheckpoint(workspace, sessionKey);
+    expect(detected?.pendingToolCalls).toHaveLength(1);
+    expect(detected?.corruptLines).toEqual([2]);
+
+    let importCalls = 0;
+    await expect(migrateLegacySessionJsonl(workspace, sessionKey, {
+      importMessages: async (msgs) => { importCalls++; return { verifiedCount: msgs.length }; },
+    }, { markMigrated: true })).rejects.toThrow('LEGACY_SESSION_SOURCE_CORRUPT:lines=2');
+
+    expect(importCalls).toBe(0);
+    expect(await fsp.stat(`${filePath}.migrated.json`).then(() => true, () => false)).toBe(false);
+    expect(await fsp.readFile(filePath, 'utf8')).toBe(raw);
+  });
+
+  it('preserves user deletion tombstones on migration re-run and rejects ambiguous tombstone conflicts (Round-9 P1-4)', async () => {
+    const workspace = await makeWorkspace();
+    const memoryPath = legacyStructuredMemoryPath(workspace);
+    await fsp.mkdir(path.dirname(memoryPath), { recursive: true });
+
+    const record = {
+      schemaVersion: 1 as const,
+      id: 'mem-del-1',
+      scope: { workspaceId: 'ws-1', actorId: '101', sessionId: 'sess-1' },
+      kind: 'fact' as const,
+      subject: 'timezone preference',
+      content: 'UTC',
+      sources: [],
+      confidence: 0.9,
+      operation: 'new' as const,
+      evidence: 'user_statement' as const,
+      status: 'active' as const,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      jobIds: [],
+      supersedes: [],
+      sharedWith: [],
+      invalidSourceIds: [],
+    };
+    const { recordKey } = await import('@slide/agent-core');
+    const key = recordKey(record);
+
+    // 1. Target-side deleted record (tombstone present in target) must NOT be resurrected on re-migration
+    await fsp.writeFile(memoryPath, JSON.stringify({ schemaVersion: 1, records: [record], jobs: [], tombstones: [], budgets: {} }), 'utf8');
+    const dbState: MemoryState = { schemaVersion: 1, records: [], jobs: [], tombstones: [key], budgets: {} };
+    const store = {
+      async transaction<T>(fn: (s: MemoryState) => T | Promise<T>): Promise<T> {
+        const draft = structuredClone(dbState);
+        const result = await fn(draft);
+        Object.assign(dbState, draft);
+        return result;
+      },
+    };
+    const rerun = await migrateLegacyStructuredMemoryToMySql(workspace, store, { markMigrated: true });
+    expect(rerun).toMatchObject({ found: true, importedRecords: 0, totalRecords: 0, totalTombstones: 1, verified: true });
+    expect(dbState.records).toHaveLength(0);
+
+    // 2. Source-side tombstone alongside source record also keeps record deleted
+    await fsp.writeFile(memoryPath, JSON.stringify({ schemaVersion: 1, records: [record], jobs: [], tombstones: [key], budgets: {} }), 'utf8');
+    const freshDb: MemoryState = { schemaVersion: 1, records: [], jobs: [], tombstones: [], budgets: {} };
+    const freshStore = {
+      async transaction<T>(fn: (s: MemoryState) => T | Promise<T>): Promise<T> {
+        const draft = structuredClone(freshDb);
+        const result = await fn(draft);
+        Object.assign(freshDb, draft);
+        return result;
+      },
+    };
+    const sourceDeleted = await migrateLegacyStructuredMemoryToMySql(workspace, freshStore);
+    expect(sourceDeleted).toMatchObject({ found: true, importedRecords: 0, importedTombstones: 1, totalRecords: 0, verified: true });
+
+    // 3. Legacy tombstone contradicting a live non-tombstoned target record aborts atomically
+    const liveDb: MemoryState = { schemaVersion: 1, records: [record], jobs: [], tombstones: [], budgets: {} };
+    const liveStore = {
+      async transaction<T>(fn: (s: MemoryState) => T | Promise<T>): Promise<T> {
+        const draft = structuredClone(liveDb);
+        const result = await fn(draft);
+        Object.assign(liveDb, draft);
+        return result;
+      },
+    };
+    await expect(migrateLegacyStructuredMemoryToMySql(workspace, liveStore)).rejects.toThrow('LEGACY_MEMORY_TOMBSTONE_CONFLICT:mem-del-1');
+    expect(liveDb.records).toHaveLength(1);
+    expect(liveDb.tombstones).toEqual([]);
+  });
 });
