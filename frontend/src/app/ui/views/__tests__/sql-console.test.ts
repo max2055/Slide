@@ -1036,4 +1036,53 @@ describe('SQL Console connection recovery entry', () => {
     subject._dismissUnknownReceipt(subject.activeTabId, { operationId: 'pending:key-orphan-1', idempotencyKey: 'key-orphan-1' });
     expect(subject._getVisibleUnknownReceipts()).toEqual([]);
   });
+
+  it('queries exact idempotencyKey, preserves known state on HTTP 503, and displays verified state on compact receipts (Round-10 P1-4)', async () => {
+    localStorage.clear();
+    const subject = page();
+    subject.tabs = [{ id: 'tab-new', name: 'SQL', sql: '', editorView: null, result: null }];
+    subject.activeTabId = 'tab-new';
+    subject._activeCallerSession = subject._captureCallerSession();
+    const receipt = {
+      operationId: 'pending:key-exact-50',
+      idempotencyKey: 'key-exact-50',
+      instanceId: 101,
+      database: 'review_a',
+      sourceLabel: 'review · review_a',
+      sqlText: 'INSERT INTO entries (category) VALUES (1)',
+      tabId: 'closed-tab',
+      kind: 'unknown' as const,
+      message: '执行结果尚待核实',
+    };
+    subject._persistUnknownReceipt(receipt, subject._pendingStorageKey());
+
+    // 1. Exact idempotencyKey query finds operation regardless of >50 newer ledger rows
+    const urls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+      urls.push(String(url));
+      return Response.json({ operations: [{ id: 'op-real-1', idempotencyKey: 'key-exact-50', state: 'succeeded' }] });
+    });
+    await subject._checkUnknownReceiptStatus('tab-new', receipt);
+    expect(urls[0]).toContain('/api/operations?idempotencyKey=key-exact-50');
+    const afterNormal = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}').receipts[0];
+    expect(afterNormal).toMatchObject({ operationId: 'op-real-1', checkedState: 'succeeded' });
+    expect(subject._formatReceiptStatusDisplay(afterNormal)).toContain('succeeded');
+
+    // 2. HTTP 503 outage must NOT overwrite succeeded with not_found
+    fetchSpy.mockResolvedValueOnce(Response.json({ error: 'outage' }, { status: 503 }));
+    await subject._checkUnknownReceiptStatus('tab-new', afterNormal);
+    const afterOutage = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}').receipts[0];
+    expect(afterOutage.checkedState).toBe('succeeded');
+    expect(subject._formatReceiptStatusDisplay(afterOutage)).toContain('succeeded');
+    expect(subject._formatReceiptStatusDisplay(afterOutage)).toContain('503');
+
+    // 3. Compact receipt (missing checkedDetail) still renders verified status display
+    const compactOnly = subject._compactReceiptForStorage(afterNormal);
+    expect(compactOnly.checkedDetail).toBeUndefined();
+    expect(compactOnly.checkedState).toBe('succeeded');
+    subject._receiptRuntimeStatus = {};
+    expect(subject._formatReceiptStatusDisplay(compactOnly)).toContain('succeeded');
+    expect(subject._formatReceiptStatusDisplay(compactOnly)).toContain('op-real-1');
+    fetchSpy.mockRestore();
+  });
 });

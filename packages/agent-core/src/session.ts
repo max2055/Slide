@@ -456,46 +456,43 @@ export class InMemorySessionStore implements SessionStore {
     const existingBytes = this.snapshotBytes.get(sessionKey) ?? 0;
     const isReplacing = this.snapshots.has(sessionKey);
 
-    if (!hasActiveCheckpoint) {
-      // Disposable (completed/non-checkpointed) snapshots must NEVER evict active
-      // checkpoints. Check whether evicting LRU non-checkpointed victims suffices;
-      // if all remaining slots/bytes are occupied by active checkpoints, drop the
-      // incoming disposable snapshot instead of losing an active checkpoint.
-      const victims: string[] = [];
-      let projectedSize = isReplacing ? this.snapshots.size : this.snapshots.size + 1;
-      let projectedBytes = this.totalSnapshotBytes - existingBytes + incomingBytes;
-      for (const key of this.snapshots.keys()) {
-        if (projectedSize <= this.maxSessions && projectedBytes <= this.maxCanonicalBytes) break;
-        if (key === sessionKey || this._hasActiveCheckpoint(key)) continue;
-        victims.push(key);
-        projectedSize -= 1;
-        projectedBytes -= (this.snapshotBytes.get(key) ?? 0);
-      }
-      if (projectedSize > this.maxSessions || projectedBytes > this.maxCanonicalBytes) {
+    // Collect only LRU non-checkpointed victims needed to fit within BOTH
+    // maxSessions and maxCanonicalBytes. Active checkpoints are never evicted
+    // silently; if capacity is exhausted solely by active checkpoints:
+    // - disposable (non-checkpointed) snapshots are dropped cleanly,
+    // - new active checkpoints fail closed with SESSION_CHECKPOINT_CAPACITY_EXCEEDED
+    //   so declared memory/count limits are strictly enforced without losing
+    //   already-saved checkpoints.
+    const victims: string[] = [];
+    let projectedSize = isReplacing ? this.snapshots.size : this.snapshots.size + 1;
+    let projectedBytes = this.totalSnapshotBytes - existingBytes + incomingBytes;
+    for (const key of this.snapshots.keys()) {
+      if (projectedSize <= this.maxSessions && projectedBytes <= this.maxCanonicalBytes) break;
+      if (key === sessionKey || this._hasActiveCheckpoint(key)) continue;
+      victims.push(key);
+      projectedSize -= 1;
+      projectedBytes -= (this.snapshotBytes.get(key) ?? 0);
+    }
+    if (projectedSize > this.maxSessions || projectedBytes > this.maxCanonicalBytes) {
+      if (!hasActiveCheckpoint) {
         this._deleteSnapshotOnly(sessionKey);
         this.cache.delete(sessionKey);
         return;
       }
-      for (const victim of victims) {
-        this._deleteSnapshotOnly(victim);
-        this.cache.delete(victim);
+      if (!isReplacing) {
+        this.cache.delete(sessionKey);
       }
+      throw new Error('SESSION_CHECKPOINT_CAPACITY_EXCEEDED');
+    }
+    for (const victim of victims) {
+      this._deleteSnapshotOnly(victim);
+      this.cache.delete(victim);
     }
 
     this._deleteSnapshotOnly(sessionKey);
     this.snapshots.set(sessionKey, serialized);
     this.snapshotBytes.set(sessionKey, incomingBytes);
     this.totalSnapshotBytes += incomingBytes;
-
-    while (
-      this.snapshots.size > this.maxSessions
-      || (this.totalSnapshotBytes > this.maxCanonicalBytes && this.snapshots.size > 1)
-    ) {
-      const victim = this._pickEvictableNonCheckpointKey(this.snapshots.keys(), sessionKey);
-      if (!victim) break;
-      this._deleteSnapshotOnly(victim);
-      this.cache.delete(victim);
-    }
   }
 
   getOrCreate(sessionKey: string): Session {

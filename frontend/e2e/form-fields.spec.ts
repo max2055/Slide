@@ -260,41 +260,42 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
     await expect(trigger).toBeFocused();
   }
 
-  test('appearance names stay stable as values change and refresh becomes available', async ({ page }, info) => {
-    await openPage(page, '/settings/platform/appearance');
-    const appearance = page.locator('appearance-settings');
-    await expect(appearance.getByRole('combobox', { name: '语言', exact: true })).toHaveValue('zh-CN');
-    const landing = appearance.getByRole('combobox', { name: '默认首页', exact: true });
-    await landing.focus();
-    await landing.selectOption('servers');
-    await expect(landing).toHaveValue('servers');
-    const width = appearance.getByRole('slider', { name: '侧边栏宽度', exact: true });
-    await expectTabFocus(page, width);
-    await page.keyboard.press('End');
-    await expect(width).toHaveValue('400');
+  test('branding settings fields keep accessible names stable and validate keyboard flow', async ({ page }, info) => {
+    await openPage(page, '/settings/platform/branding', {
+      '/api/branding/config': {
+        cli_name: 'slide',
+        product_name: 'Slide',
+        env_prefix: 'SLIDE',
+        state_dir: '.slide',
+      },
+    });
+    const branding = page.locator('branding-settings');
+    const productName = branding.getByRole('textbox', { name: /产品名称/ });
+    const cliName = branding.getByRole('textbox', { name: /CLI 命令名称/ });
+    const envPrefix = branding.getByRole('textbox', { name: /环境变量前缀/ });
+    const stateDir = branding.getByRole('textbox', { name: /数据目录名称/ });
 
-    await expect(appearance.getByRole('button', { name: '减少动画', exact: true })).toBeVisible();
-    await expect(appearance.getByRole('button', { name: '数据库', exact: true })).toBeVisible();
-    await expect(appearance.getByRole('combobox', { name: '默认每页条数', exact: true })).toBeVisible();
-    await expect(appearance.getByRole('combobox', { name: '日期格式', exact: true })).toBeVisible();
-    await expect(appearance.getByRole('combobox', { name: '时区', exact: true })).toBeVisible();
-    await expect(appearance.getByRole('button', { name: '启用通知', exact: true })).toBeVisible();
+    await expect(productName).toHaveValue('Slide');
+    await expect(cliName).toHaveValue('slide');
+    await expect(envPrefix).toHaveValue('SLIDE');
+    await expect(stateDir).toHaveValue('.slide');
 
-    const refresh = appearance.getByRole('combobox', { name: '刷新间隔', exact: true });
-    await expect(refresh).toHaveCount(0);
-    const toggle = appearance.getByRole('button', { name: '启用自动刷新', exact: true, pressed: false });
-    await toggle.focus();
-    await page.keyboard.press('Space');
-    await expectTabFocus(page, refresh);
-    await refresh.selectOption('10');
-    await expect(refresh).toHaveValue('10');
-    await expect(refresh).toHaveAccessibleName('刷新间隔');
-    await page.screenshot({ path: info.outputPath('appearance-refresh-focus.png') });
+    await productName.focus();
+    await productName.fill('Slide Ops');
+    await expect(productName).toHaveValue('Slide Ops');
+    await expect(productName).toHaveAccessibleName(/产品名称/);
+    await expect(branding.getByRole('button', { name: '保存品牌', exact: true })).toBeEnabled();
 
-    const model = appearance.getByRole('textbox', { name: '默认聊天模型', exact: true });
-    await model.fill('sample-model');
-    await expect(model).toHaveValue('sample-model');
-    await expect(model).toHaveAccessibleName('默认聊天模型');
+    await expectTabFocus(page, cliName);
+    await cliName.fill('Invalid_CLI');
+    await expect(cliName).toHaveAttribute('aria-invalid', 'true');
+    await expect(branding).toContainText('仅允许小写字母开头');
+    await page.screenshot({ path: info.outputPath('branding-validation-focus.png') });
+
+    await branding.getByRole('button', { name: '撤销修改', exact: true }).click();
+    await expect(productName).toHaveValue('Slide');
+    await expect(cliName).toHaveValue('slide');
+    await expect(branding.getByRole('button', { name: '保存品牌', exact: true })).toBeDisabled();
   });
 
   test('active and aggregate event views retain accessible tabs and status controls', async ({ page }, info) => {

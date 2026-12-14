@@ -486,19 +486,25 @@ export class DatabaseLogTab extends LitElement {
     if (selectedTimes.length > 0) {
       const minMs = Math.min(...selectedTimes);
       const maxMs = Math.max(...selectedTimes);
-      if (minMs > nowMs) {
-        return { error: '所选日志时间晚于当前时间，无法构造合法调查时间窗口，请刷新后重选。' };
+      if (minMs > nowMs || maxMs > nowMs) {
+        return { error: '所选日志包含晚于当前时间的记录，无法构造合法调查时间窗口，请刷新后重选。' };
       }
-      if (maxMs - minMs > maxSpanMs) {
+      const spanMs = maxMs - minMs;
+      if (spanMs > maxSpanMs) {
         return { error: '所选日志跨度超过 31 天上限，请缩小日志选择范围后再前往正式调查。' };
       }
-      const toMs = Math.min(nowMs, maxMs + padMs);
-      let fromMs = Math.max(toMs - maxSpanMs, minMs - padMs);
+      // Prioritize covering all selected logs first, then allocate only remaining
+      // budget within the 31-day limit and <= nowMs for symmetric context padding.
+      const remainingBudget = maxSpanMs - spanMs;
+      const maxAfterAllowed = Math.min(padMs, Math.max(0, nowMs - maxMs));
+      const afterPad = spanMs === 0
+        ? Math.min(maxAfterAllowed, remainingBudget)
+        : Math.min(maxAfterAllowed, Math.floor(remainingBudget / 2));
+      const beforePad = Math.min(padMs, Math.max(0, remainingBudget - afterPad));
+      let fromMs = minMs - beforePad;
+      const toMs = maxMs + afterPad;
       if (fromMs >= toMs) {
         fromMs = toMs - 60_000;
-      }
-      if (maxMs > toMs || minMs < fromMs) {
-        return { error: '所选日志包含晚于当前时间的记录，无法完整覆盖原选择范围，请调整选择后重试。' };
       }
       return {
         from: new Date(fromMs).toISOString(),

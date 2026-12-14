@@ -2197,7 +2197,14 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.get('/api/operations', { preHandler: [verifyToken] }, async (request, reply) => {
     const user = (request as any).user;
     const rawLimit = Number((request.query as any)?.limit ?? 50);
-    const operations = await operationService.listForActor(user.userId, Number.isSafeInteger(rawLimit) ? rawLimit : 50);
+    const rawIdempotencyKey = typeof (request.query as any)?.idempotencyKey === 'string'
+      ? (request.query as any).idempotencyKey.trim()
+      : '';
+    const operations = await operationService.listForActor(
+      user.userId,
+      Number.isSafeInteger(rawLimit) ? rawLimit : 50,
+      rawIdempotencyKey || undefined,
+    );
     return reply.send({ operations });
   });
 

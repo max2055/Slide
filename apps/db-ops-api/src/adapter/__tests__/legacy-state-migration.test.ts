@@ -354,4 +354,93 @@ describe('legacy file-to-MySQL migration & checkpoint reconciliation guard (P1 #
     expect(liveDb.records).toHaveLength(1);
     expect(liveDb.tombstones).toEqual([]);
   });
+
+  it('preserves multi-version same-subject memory histories and rejects invalid legacy memory shapes (Round-10 P1-1 & P1-3)', async () => {
+    const workspace = await makeWorkspace();
+    const memoryPath = legacyStructuredMemoryPath(workspace);
+    await fsp.mkdir(path.dirname(memoryPath), { recursive: true });
+
+    const baseScope = { workspaceId: 'ws-1', actorId: '101', sessionId: 'sess-1' };
+    const oldVer = {
+      schemaVersion: 1 as const, id: 'mem-v1', scope: baseScope, kind: 'preference' as const,
+      subject: 'maintenance-time', content: '01:00 UTC', sources: [], confidence: 0.9,
+      operation: 'new' as const, evidence: 'user_statement' as const, status: 'superseded' as const,
+      createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z',
+      jobIds: [], supersedes: [], sharedWith: [], invalidSourceIds: [],
+    };
+    const newVer = {
+      ...oldVer, id: 'mem-v2', content: '04:00 UTC', operation: 'update' as const,
+      status: 'active' as const, supersedes: ['mem-v1'],
+    };
+
+    // Both versions of the same subject MUST be imported (in either order)
+    await fsp.writeFile(memoryPath, JSON.stringify({ schemaVersion: 1, records: [oldVer, newVer], jobs: [], tombstones: [], budgets: {} }), 'utf8');
+    const dbState: MemoryState = { schemaVersion: 1, records: [], jobs: [], tombstones: [], budgets: {} };
+    const store = {
+      async transaction<T>(fn: (s: MemoryState) => T | Promise<T>): Promise<T> {
+        const draft = structuredClone(dbState);
+        const result = await fn(draft);
+        Object.assign(dbState, draft);
+        return result;
+      },
+    };
+    const first = await migrateLegacyStructuredMemoryToMySql(workspace, store, { markMigrated: true });
+    expect(first).toMatchObject({ importedRecords: 2, totalRecords: 2, verified: true });
+    expect(dbState.records.map(r => r.id)).toEqual(['mem-v1', 'mem-v2']);
+
+    // Re-running with partial existing state fills the missing version idempotently
+    dbState.records = [structuredClone(oldVer)];
+    const heal = await migrateLegacyStructuredMemoryToMySql(workspace, store);
+    expect(heal).toMatchObject({ importedRecords: 1, totalRecords: 2, verified: true });
+
+    // Malformed containers / wrong schemaVersion MUST fail with MEMORY_STORE_INVALID and write no marker
+    for (const bad of [
+      [],
+      { schemaVersion: 2, records: [], jobs: [], tombstones: [], budgets: {} },
+      { schemaVersion: 1, records: { items: [oldVer] }, jobs: [], tombstones: [], budgets: {} },
+      { schemaVersion: 1, records: [oldVer], jobs: [], tombstones: { items: [] }, budgets: {} },
+    ]) {
+      const badDir = await makeWorkspace();
+      const badPath = legacyStructuredMemoryPath(badDir);
+      await fsp.mkdir(path.dirname(badPath), { recursive: true });
+      await fsp.writeFile(badPath, JSON.stringify(bad), 'utf8');
+      await expect(migrateLegacyStructuredMemoryToMySql(badDir, store, { markMigrated: true })).rejects.toThrow('MEMORY_STORE_INVALID');
+      expect(await fsp.stat(`${badPath}.migrated.json`).then(() => true, () => false)).toBe(false);
+    }
+  });
+
+  it('rejects bad checkpoints, duplicate footers, trailing messages, and empty session files across both maintenance and live inspection (Round-10 P1-2 & P1-3)', async () => {
+    const msg = JSON.stringify({ id: 'm1', role: 'user', content: 'history' });
+    const footer = (key: string, metadata: unknown) => JSON.stringify({ _type: 'session', __meta__: true, sessionKey: key, metadata, canonical_version: 1 });
+
+    const cases: Array<[string, string, RegExp]> = [
+      ['bad-checkpoint', `${msg}\n${footer('bad-checkpoint', { runtime_checkpoint: 'interrupted' })}\n`, /LEGACY_SESSION_SOURCE_CORRUPT/],
+      ['malformed-calls', `${msg}\n${footer('malformed-calls', { runtime_checkpoint: { pendingToolCalls: 'malformed' } })}\n`, /LEGACY_SESSION_SOURCE_CORRUPT/],
+      ['two-footers', `${msg}\n${footer('two-footers', { runtime_checkpoint: { pendingToolCalls: [{ id: 'tc-1' }] } })}\n${footer('two-footers', {})}\n`, /LEGACY_SESSION_SOURCE_CORRUPT/],
+      ['meta-then-msg', `${footer('meta-then-msg', {})}\n${msg}\n`, /LEGACY_SESSION_SOURCE_CORRUPT/],
+      ['no-footer', `${msg}\n`, /LEGACY_SESSION_METADATA_MISSING/],
+      ['empty-file', '', /LEGACY_SESSION_METADATA_MISSING/],
+    ];
+
+    for (const [key, content, expectedErr] of cases) {
+      const workspace = await makeWorkspace();
+      const filePath = legacySessionJsonlPath(workspace, key);
+      await fsp.mkdir(path.dirname(filePath), { recursive: true });
+      await fsp.writeFile(filePath, content, 'utf8');
+
+      // Live guard MUST report a corruptReason & non-empty pendingToolCalls inside runtimeCheckpoint
+      const live = inspectLegacyPendingCheckpoint(workspace, key);
+      expect(live?.corruptReason).toMatch(expectedErr);
+      expect(Array.isArray(live?.runtimeCheckpoint?.pendingToolCalls)).toBe(true);
+      expect((live?.runtimeCheckpoint?.pendingToolCalls as unknown[]).length).toBeGreaterThan(0);
+
+      // Maintenance path MUST refuse without importing or writing marker
+      let calls = 0;
+      await expect(migrateLegacySessionJsonl(workspace, key, {
+        importMessages: async (msgs) => { calls++; return { verifiedCount: msgs.length }; },
+      }, { markMigrated: true })).rejects.toThrow(expectedErr);
+      expect(calls).toBe(0);
+      expect(await fsp.stat(`${filePath}.migrated.json`).then(() => true, () => false)).toBe(false);
+    }
+  });
 });

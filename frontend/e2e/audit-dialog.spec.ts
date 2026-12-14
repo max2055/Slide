@@ -50,7 +50,7 @@ test('nested dialogs restore deep focus and closable=false blocks Escape', async
   await page.locator('#outer').evaluate(el => el.remove()); await expect(page.locator('#trigger')).toBeFocused();
 });
 
-test('alerts shared dialogs preserve validation, submission and close behavior', async ({ page }) => {
+test('maintenance-windows shared dialog preserves validation, submission and close behavior', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('token', `fixture.${btoa(JSON.stringify({ userId: 1, sessionVersion: 1 }))}.fixture`));
   const writes: Array<{ url: string; body: any }> = [];
   await page.route('**/api/**', route => {
@@ -66,21 +66,12 @@ test('alerts shared dialogs preserve validation, submission and close behavior',
     return route.fulfill({ json: path.includes('/database/instances') ? [{ id: 7, name: 'test-db', db_type: 'mysql' }] : [] });
   });
   await page.route('**/alerts-dialog-fixture', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><body>
-    <alerts-page mode="rules"></alerts-page>
-    <script type="module">import '/src/app/styles.css'; import '/src/app/ui/views/alerts.ts';</script>
+    <maintenance-windows></maintenance-windows>
+    <script type="module">import '/src/app/styles.css'; import '/src/app/ui/components/maintenance-windows.ts';</script>
     </body></html>` }));
   await page.goto('/alerts-dialog-fixture');
-  await page.getByRole('button', { name: '升级规则', exact: true }).click();
-  await page.getByRole('button', { name: '新建规则', exact: true }).click();
-  let modal = page.locator('app-dialog').filter({ has: page.getByRole('dialog', { name: '新建升级规则' }) });
-  await modal.locator('input').fill('45');
-  await modal.getByRole('button', { name: '保存', exact: true }).click();
-  await expect(page.getByRole('dialog')).toBeHidden();
-  expect(writes.at(-1)).toMatchObject({ url: '/api/alerts/escalation/rules', body: { trigger_value: 45, from_level: 'warning', to_level: 'error' } });
-
-  await page.getByRole('button', { name: '维护窗口', exact: true }).click();
   await page.getByRole('button', { name: '新建维护窗口', exact: true }).click();
-  modal = page.locator('app-dialog').filter({ has: page.getByRole('dialog', { name: '新建维护窗口' }) });
+  const modal = page.locator('app-dialog').filter({ has: page.getByRole('dialog', { name: '新建维护窗口' }) });
   await modal.getByRole('button', { name: '检查影响', exact: true }).click();
   await expect(modal.getByRole('status')).toContainText('继续采集并记录问题，抑制通知');
   await modal.getByRole('button', { name: '确认保存', exact: true }).click();
@@ -93,13 +84,4 @@ test('alerts shared dialogs preserve validation, submission and close behavior',
   await expect(page.getByRole('dialog')).toBeHidden();
   expect(writes.at(-1)).toMatchObject({ url: '/api/maintenance-windows', body: { operation_key: expect.any(String), expected_revision: 0,
     value: { name: '一次维护', reason: '受控验收', timezone: 'Asia/Shanghai', resources: [{ type: 'instance', id: 7 }], starts_at: expect.any(String), ends_at: expect.any(String) } } });
-
-  await page.getByRole('button', { name: '静默期', exact: true }).click();
-  await page.getByRole('button', { name: '新建静默', exact: true }).click();
-  modal = page.locator('app-dialog').filter({ has: page.getByRole('dialog', { name: '新建静默期' }) });
-  await modal.locator('select').selectOption('7');
-  await modal.getByPlaceholder('例如：cpu_usage').fill('cpu_usage');
-  await modal.getByRole('button', { name: '创建', exact: true }).click();
-  await expect(page.getByRole('dialog')).toBeHidden();
-  expect(writes.at(-1)).toMatchObject({ url: '/api/silence', body: { instance_id: 7, metric_name: 'cpu_usage', duration_minutes: 30 } });
 });

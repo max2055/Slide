@@ -257,6 +257,66 @@ it('builds backend-valid entry context from dashboard returnTo and clamps recent
   history.replaceState(null, '', '/');
 });
 
+it('handles 31-day historical boundary without false future-log error (Round-10 P2-1)', async () => {
+  vi.setSystemTime(new Date('2026-12-14T12:00:00.000Z'));
+  history.replaceState(null, '', '/instance-detail?id=1');
+  view.analysisLoading = false;
+  view.analysisId = null;
+  const maxSpanSec = 31 * 86400;
+  const latestMs = Date.parse('2026-12-14T10:00:00.000Z'); // 2h ago
+
+  // Exactly 31d-60s and exactly 31d must both succeed and cover [early, latest] within <= 31d
+  for (const offsetSec of [maxSpanSec - 60, maxSpanSec]) {
+    const earlyIso = new Date(latestMs - offsetSec * 1000).toISOString();
+    const latestIso = new Date(latestMs).toISOString();
+    fetchMock.mockResolvedValueOnce(response({
+      total: 2,
+      logs: [
+        { id: 11, instance_id: 1, source: 'mysql_error', log_level: 'error', message: 'latest', collected_at: latestIso },
+        { id: 12, instance_id: 1, source: 'mysql_error', log_level: 'error', message: 'earliest', collected_at: earlyIso },
+      ],
+    }));
+    await view.loadLogs();
+    await view.updateComplete;
+    const root: ShadowRoot = view.shadowRoot;
+    root.querySelector<HTMLInputElement>('[aria-label="选择日志 11"]')!.click();
+    root.querySelector<HTMLInputElement>('[aria-label="选择日志 12"]')!.click();
+    await view.updateComplete;
+    (root.querySelector('button.btn-primary') as HTMLButtonElement).click();
+    await view.updateComplete;
+    expect(location.pathname).toBe('/workbench');
+    const entry = JSON.parse(new URL(location.href).searchParams.get('entry')!);
+    expect(Date.parse(entry.from)).toBeLessThanOrEqual(Date.parse(earlyIso));
+    expect(Date.parse(entry.to)).toBeGreaterThanOrEqual(Date.parse(latestIso));
+    expect(Date.parse(entry.to) - Date.parse(entry.from)).toBeLessThanOrEqual(maxSpanSec * 1000);
+    expect(Date.parse(entry.to)).toBeLessThanOrEqual(Date.now());
+    history.replaceState(null, '', '/instance-detail?id=1');
+  }
+
+  // 31d + 1s must fail with span-exceeded message (NOT future-log message)
+  const overIso = new Date(latestMs - (maxSpanSec + 1) * 1000).toISOString();
+  const latestIso = new Date(latestMs).toISOString();
+  fetchMock.mockResolvedValueOnce(response({
+    total: 2,
+    logs: [
+      { id: 13, instance_id: 1, source: 'mysql_error', log_level: 'error', message: 'latest', collected_at: latestIso },
+      { id: 14, instance_id: 1, source: 'mysql_error', log_level: 'error', message: 'too old', collected_at: overIso },
+    ],
+  }));
+  await view.loadLogs();
+  await view.updateComplete;
+  const root: ShadowRoot = view.shadowRoot;
+  root.querySelector<HTMLInputElement>('[aria-label="选择日志 13"]')!.click();
+  root.querySelector<HTMLInputElement>('[aria-label="选择日志 14"]')!.click();
+  await view.updateComplete;
+  (root.querySelector('button.btn-primary') as HTMLButtonElement).click();
+  await view.updateComplete;
+  expect(root.textContent).toContain('31 天上限');
+  expect(root.textContent).not.toContain('晚于当前时间');
+  expect(location.pathname).toBe('/instance-detail');
+  history.replaceState(null, '', '/');
+});
+
 it('can open retained log records older than the rolling time filters', async () => {
   fetchMock.mockResolvedValue(response({
     total: 1,

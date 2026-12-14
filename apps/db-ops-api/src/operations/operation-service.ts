@@ -163,10 +163,19 @@ export class PersistentOperationService {
     return rows[0] ? this.map(rows[0]) : null;
   }
 
-  async listForActor(actorId: number, limit = 50): Promise<Operation[]> {
+  async listForActor(actorId: number, limit = 50, idempotencyKey?: string): Promise<Operation[]> {
     const pool = this.poolProvider();
     if (!pool) throw new Error('Operation database unavailable');
-    const [rows] = await pool.query<any[]>('SELECT * FROM operations WHERE actor_id = ? ORDER BY created_at DESC LIMIT ?', [actorId, Math.min(Math.max(limit, 1), 200)]);
+    const boundedLimit = Math.min(Math.max(limit, 1), 200);
+    const trimmedKey = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+    if (trimmedKey) {
+      const [rows] = await pool.query<any[]>(
+        'SELECT * FROM operations WHERE actor_id = ? AND idempotency_key = ? ORDER BY created_at DESC LIMIT ?',
+        [actorId, trimmedKey, boundedLimit],
+      );
+      return rows.map((row) => this.map(row));
+    }
+    const [rows] = await pool.query<any[]>('SELECT * FROM operations WHERE actor_id = ? ORDER BY created_at DESC LIMIT ?', [actorId, boundedLimit]);
     return rows.map((row) => this.map(row));
   }
 

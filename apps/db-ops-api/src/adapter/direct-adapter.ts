@@ -1450,7 +1450,11 @@ export class DirectAdapter implements IAgentEngine {
         // but detect any unmigrated pre-upgrade pending tool checkpoint so an
         // in-flight legacy tool call is never silently treated as a fresh task.
         const memoryLegacy = (this.sessionManager as { _load?: (k: string) => Session | null })._load?.(sessionKey)?.metadata?.runtime_checkpoint as Record<string, unknown> | undefined;
-        const diskLegacy = !memoryLegacy ? inspectLegacyPendingCheckpoint(this.workspace, sessionKey)?.runtimeCheckpoint : undefined;
+        const diskLegacyInspection = !memoryLegacy ? inspectLegacyPendingCheckpoint(this.workspace, sessionKey) : null;
+        if (diskLegacyInspection?.corruptReason) {
+          throw new Error(diskLegacyInspection.corruptReason);
+        }
+        const diskLegacy = diskLegacyInspection?.runtimeCheckpoint;
         const legacy = memoryLegacy ?? diskLegacy;
         const pendingLegacy = legacy?.pendingToolCalls ?? legacy?.pending_tool_calls;
         if (legacy?.runtime_request_key === requestKey) {

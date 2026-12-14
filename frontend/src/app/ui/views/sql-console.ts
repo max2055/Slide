@@ -289,6 +289,7 @@ interface UnknownExecutionReceipt {
   auditStatus?: string;
   checkedState?: string;
   checkedDetail?: string;
+  checkedAt?: string;
 }
 
 interface CallerSessionSnapshot {
@@ -456,6 +457,7 @@ export class SqlConsolePage extends LitElement {
   @state() private requestedAudit = false;
   @state() private sessionInvalidated = false;
   @state() private sessionNotice = '';
+  @state() private _receiptRuntimeStatus: Record<string, { operationId?: string; checkedState?: string; checkedDetail?: string; checkedAt?: string; checkError?: string }> = {};
   @state() private selectedDatabase: string = '';
   @state() private databases: string[] = [];
   @state() private databasesError = '';
@@ -843,6 +845,7 @@ export class SqlConsolePage extends LitElement {
     this.historyItems = [];
     this.historyError = '';
     this.historyInstanceFilter = 0;
+    this._receiptRuntimeStatus = {};
     this._clearExplain();
     // Invalidate target instance/database/schema context and wipe all previous-user SQL editors
     // so an unrefreshed tab can never view or execute the prior account's SQL under a new identity.
@@ -1786,6 +1789,30 @@ export class SqlConsolePage extends LitElement {
     return visible;
   }
 
+  private _receiptRuntimeKey(receipt: Pick<UnknownExecutionReceipt, 'operationId' | 'idempotencyKey'>): string {
+    return receipt.idempotencyKey || receipt.operationId;
+  }
+
+  private _formatReceiptStatusDisplay(receipt: UnknownExecutionReceipt): string {
+    const rt = this._receiptRuntimeStatus[this._receiptRuntimeKey(receipt)];
+    const effectiveOpId = rt?.operationId ?? receipt.operationId;
+    const effectiveState = rt?.checkedState ?? receipt.checkedState;
+    const effectiveDetail = rt?.checkedDetail ?? receipt.checkedDetail;
+    const effectiveAt = rt?.checkedAt ?? receipt.checkedAt;
+    let base = effectiveDetail || '';
+    if (!base && effectiveState) {
+      if (effectiveState === 'not_found') {
+        base = `暂未在操作台账查到对应记录${effectiveAt ? `（核实时间 ${effectiveAt}）` : ''}，请核对目标库与审计日志后再决定是否继续。`;
+      } else {
+        base = `服务端状态：${effectiveState}（操作号 ${effectiveOpId}${receipt.auditStatus === 'failed' ? '，审计待补记' : ''}${effectiveAt ? `，核实时间 ${effectiveAt}` : ''}）`;
+      }
+    }
+    if (rt?.checkError) {
+      return base ? `${base} · 本次复查失败：${rt.checkError}（保留上次核实结果）` : `查询原操作状态失败：${rt.checkError}`;
+    }
+    return base;
+  }
+
   private _dismissUnknownReceipt(
     targetTabId: string,
     matcher: { operationId?: string; approvalRequestId?: number; idempotencyKey?: string },
@@ -1794,6 +1821,12 @@ export class SqlConsolePage extends LitElement {
     const storageKey = caller?.storageKey ?? this._pendingStorageKey();
     this._removePersistedUnknownReceipt(matcher, storageKey);
     if (caller && !this._isSameCallerSession(caller)) return;
+    if (matcher.idempotencyKey || matcher.operationId) {
+      const nextRuntime = { ...this._receiptRuntimeStatus };
+      if (matcher.idempotencyKey) delete nextRuntime[matcher.idempotencyKey];
+      if (matcher.operationId) delete nextRuntime[matcher.operationId];
+      this._receiptRuntimeStatus = nextRuntime;
+    }
     const targetTab = this.tabs.find(tab => tab.id === targetTabId);
     if (targetTab) {
       const next = this._getUnknownReceipts(targetTab, storageKey).filter(r => {
@@ -1810,29 +1843,48 @@ export class SqlConsolePage extends LitElement {
 
   private async _checkUnknownReceiptStatus(targetTabId: string, receipt: UnknownExecutionReceipt) {
     const caller = this._captureCallerSession();
+    const runtimeKey = this._receiptRuntimeKey(receipt);
     try {
       let op: any = null;
       const isPendingPlaceholder = receipt.operationId.startsWith('pending:') || receipt.operationId.startsWith('approval-');
       if (!isPendingPlaceholder) {
         const res = await authFetch(`/api/operations/${encodeURIComponent(receipt.operationId)}`, { headers: this._headers() });
-        if (res.ok) op = await res.json().catch(() => null);
-      } else if (receipt.idempotencyKey) {
-        const res = await authFetch('/api/operations?limit=50', { headers: this._headers() });
-        if (res.ok) {
-          const data = await res.json().catch(() => null);
-          const list = Array.isArray(data?.operations) ? data.operations : [];
-          op = list.find((item: any) => item?.idempotencyKey === receipt.idempotencyKey) ?? null;
+        if (res.status === 404) {
+          op = null;
+        } else if (!res.ok) {
+          throw new Error(`查询服务暂不可用（HTTP ${res.status}）`);
+        } else {
+          op = await res.json().catch(() => null);
+          if (!op || typeof op !== 'object' || !op.id) {
+            throw new Error('操作状态响应格式无效');
+          }
         }
+      } else if (receipt.idempotencyKey) {
+        const res = await authFetch(
+          `/api/operations?idempotencyKey=${encodeURIComponent(receipt.idempotencyKey)}&limit=10`,
+          { headers: this._headers() },
+        );
+        if (!res.ok) {
+          throw new Error(`查询服务暂不可用（HTTP ${res.status}）`);
+        }
+        const data = await res.json().catch(() => null);
+        if (!data || !Array.isArray(data.operations)) {
+          throw new Error('操作台账响应格式无效');
+        }
+        op = data.operations.find((item: any) => item?.idempotencyKey === receipt.idempotencyKey) ?? null;
       }
+      const checkedAt = new Date().toISOString();
       const checkedState = op?.state ? String(op.state) : 'not_found';
+      const effectiveOpId = op?.id ? String(op.id) : receipt.operationId;
       const checkedDetail = op?.id
-        ? `服务端状态：${checkedState}（操作号 ${op.id}${op.result?.auditStatus === 'failed' ? '，审计待补记' : ''}）`
-        : '暂未在操作台账查到对应记录，请核对目标库与审计日志后再决定是否继续。';
+        ? `服务端状态：${checkedState}（操作号 ${op.id}${op.result?.auditStatus === 'failed' ? '，审计待补记' : ''}，核实时间 ${checkedAt}）`
+        : `暂未在操作台账查到对应记录（核实时间 ${checkedAt}），请核对目标库与审计日志后再决定是否继续。`;
       const updated: UnknownExecutionReceipt = {
         ...receipt,
-        ...(op?.id ? { operationId: String(op.id) } : {}),
+        operationId: effectiveOpId,
         checkedState,
         checkedDetail,
+        checkedAt,
       };
       this._replacePersistedPendingReceipt(
         caller.storageKey,
@@ -1840,6 +1892,10 @@ export class SqlConsolePage extends LitElement {
         updated,
       );
       if (!this._isSameCallerSession(caller)) return;
+      this._receiptRuntimeStatus = {
+        ...this._receiptRuntimeStatus,
+        [runtimeKey]: { operationId: effectiveOpId, checkedState, checkedDetail, checkedAt },
+      };
       const targetTab = this.tabs.find(tab => tab.id === targetTabId);
       if (targetTab) {
         const existing = this._getUnknownReceipts(targetTab, caller.storageKey);
@@ -1852,12 +1908,28 @@ export class SqlConsolePage extends LitElement {
         this.tabs = [...this.tabs];
       }
       this.requestUpdate();
-    } catch {
+    } catch (err) {
       if (!this._isSameCallerSession(caller)) return;
+      // Service outage / network error must NEVER overwrite a previously confirmed state.
+      const reason = err instanceof Error && err.message
+        ? err.message
+        : '查询原操作状态失败，请稍后重试或直接查看操作审计。';
+      const prev = this._receiptRuntimeStatus[runtimeKey];
+      this._receiptRuntimeStatus = {
+        ...this._receiptRuntimeStatus,
+        [runtimeKey]: {
+          operationId: prev?.operationId ?? receipt.operationId,
+          checkedState: prev?.checkedState ?? receipt.checkedState,
+          checkedDetail: prev?.checkedDetail ?? receipt.checkedDetail,
+          checkedAt: prev?.checkedAt ?? receipt.checkedAt,
+          checkError: reason,
+        },
+      };
       const targetTab = this.tabs.find(tab => tab.id === targetTabId);
       if (targetTab) {
-        this._setTabError(targetTabId, '查询原操作状态失败，请稍后重试或直接查看操作审计。', receipt.sourceLabel);
+        this._setTabError(targetTabId, `查询原操作状态失败：${reason}`, receipt.sourceLabel);
       }
+      this.requestUpdate();
     }
   }
 
@@ -3083,24 +3155,28 @@ export class SqlConsolePage extends LitElement {
           ${(() => {
             const receipts = this._getVisibleUnknownReceipts();
             if (!receipts.length) return nothing;
-            return receipts.map(unknownReceipt => html`
+            return receipts.map(unknownReceipt => {
+              const statusDisplay = this._formatReceiptStatusDisplay(unknownReceipt);
+              const runtimeOpId = this._receiptRuntimeStatus[this._receiptRuntimeKey(unknownReceipt)]?.operationId ?? unknownReceipt.operationId;
+              return html`
               <div class="unknown-receipt-box" role="alert">
                 <div><strong>${unknownReceipt.kind === 'completed_during_context_change' ? '✓ 写入已在服务端提交成功（切勿重复执行）' : '⚠ 执行结果未知（切勿重复执行）'}</strong> · ${unknownReceipt.message}</div>
                 <div class="unknown-receipt-meta">
-                  操作号: ${unknownReceipt.operationId}${unknownReceipt.idempotencyKey ? ` · 幂等键: ${unknownReceipt.idempotencyKey}` : ''}${unknownReceipt.approvalRequestId ? ` · 审批单: #${unknownReceipt.approvalRequestId}` : ''}${unknownReceipt.sourceLabel ? ` · 目标: ${unknownReceipt.sourceLabel}` : ''}
+                  操作号: ${runtimeOpId}${unknownReceipt.idempotencyKey ? ` · 幂等键: ${unknownReceipt.idempotencyKey}` : ''}${unknownReceipt.approvalRequestId ? ` · 审批单: #${unknownReceipt.approvalRequestId}` : ''}${unknownReceipt.sourceLabel ? ` · 目标: ${unknownReceipt.sourceLabel}` : ''}
                 </div>
-                ${unknownReceipt.checkedDetail ? html`<div class="unknown-receipt-meta" role="status">${unknownReceipt.checkedDetail}</div>` : nothing}
+                ${statusDisplay ? html`<div class="unknown-receipt-meta" role="status">${statusDisplay}</div>` : nothing}
                 ${unknownReceipt.sqlText ? html`<pre class="approval-sql">${unknownReceipt.sqlText}</pre>` : nothing}
                 <div style="display:flex;gap:8px;flex-wrap:wrap">
                   <button class="btn btn-sm" type="button" @click=${() => {
                     void this._checkUnknownReceiptStatus(this.activeTab?.id ?? '', unknownReceipt);
                   }}>查询原操作状态</button>
                   <button class="btn btn-sm" type="button" @click=${() => {
-                    this._dismissUnknownReceipt(this.activeTab?.id ?? '', { operationId: unknownReceipt.operationId, idempotencyKey: unknownReceipt.idempotencyKey });
+                    this._dismissUnknownReceipt(this.activeTab?.id ?? '', { operationId: runtimeOpId, idempotencyKey: unknownReceipt.idempotencyKey });
                     this.tabs = [...this.tabs];
                   }}>我已记录操作号</button>
                 </div>
-              </div>`);
+              </div>`;
+            });
           })()}
           ${(() => {
             const tabApproval = this.activeTab?.approvalResult ?? this.approvalResult;

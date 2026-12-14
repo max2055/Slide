@@ -359,4 +359,42 @@ describe("InMemorySessionStore (runtime JSONL retired)", () => {
     expect(lruStore.exportSnapshot("k1")).toBeNull();
     expect(lruStore.exportSnapshot("k2")).not.toBeNull();
   });
+
+  it("strictly enforces declared maxSessions and maxCanonicalBytes for checkpoint-only workloads without evicting existing checkpoints (Round-10 P2-2)", async () => {
+    const countStore = new InMemorySessionStore({ maxSessions: 2 });
+    let countRejected = 0;
+    for (let i = 0; i < 6; i++) {
+      const s = countStore.getOrCreate(`cp-only-${i}`);
+      s.addMessage("user", "active");
+      s.metadata.runtime_checkpoint = { pendingToolCalls: [{ id: `tc-${i}` }] };
+      try {
+        await countStore.save(s);
+      } catch (e: any) {
+        expect(e.message).toBe("SESSION_CHECKPOINT_CAPACITY_EXCEEDED");
+        countRejected += 1;
+      }
+    }
+    expect(countRejected).toBe(4);
+    expect((await countStore.listSessions()).length).toBe(2);
+    expect(countStore.exportSnapshot("cp-only-0")).not.toBeNull();
+    expect(countStore.exportSnapshot("cp-only-1")).not.toBeNull();
+    expect(countStore.exportSnapshot("cp-only-5")).toBeNull();
+
+    const byteStore = new InMemorySessionStore({ maxSessions: 10, maxCanonicalBytes: 4096 });
+    let byteRejected = 0;
+    for (let i = 0; i < 10; i++) {
+      const s = byteStore.getOrCreate(`cp-bytes-${i}`);
+      s.addMessage("user", "synthetic input");
+      s.metadata.runtime_checkpoint = { pendingToolCalls: [{ id: `tc-${i}` }] };
+      try {
+        await byteStore.save(s);
+      } catch (e: any) {
+        expect(e.message).toBe("SESSION_CHECKPOINT_CAPACITY_EXCEEDED");
+        byteRejected += 1;
+      }
+    }
+    expect(byteRejected).toBeGreaterThan(0);
+    expect((byteStore as any).totalSnapshotBytes).toBeLessThanOrEqual(4096);
+    expect(byteStore.exportSnapshot("cp-bytes-0")).not.toBeNull();
+  });
 });
