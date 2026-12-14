@@ -32,13 +32,71 @@ export interface LegacyMemoryMigrationResult {
   verified: boolean;
 }
 
+export type LegacyCheckpointDisposition =
+  | 'none'
+  | 'migrated'
+  | 'already_present'
+  | 'preserved_existing';
+
+export interface ParsedLegacySessionKey {
+  sourceKey: string;
+  logicalSessionId: string;
+  ownerUserId: number | null;
+  isActorCacheKey: boolean;
+}
+
 export interface LegacySessionMigrationResult {
   found: boolean;
   filePath: string;
+  sourceKey?: string;
+  targetSessionId?: string;
+  ownerUserId?: number | null;
   contentHash: string | null;
   messageCount: number;
   checkpointMigrated: boolean;
+  checkpointDisposition?: LegacyCheckpointDisposition;
+  skipped?: boolean;
+  skipReason?: string;
+  warnings?: string[];
   verified: boolean;
+}
+
+export interface LegacySessionAtomicMigrationTargetResult {
+  targetSessionId: string;
+  ownerUserId: number | null;
+  verifiedCount: number;
+  checkpointMigrated: boolean;
+  checkpointDisposition: LegacyCheckpointDisposition;
+  skipped?: boolean;
+  skipReason?: string;
+  warnings?: string[];
+  verified: boolean;
+}
+
+/**
+ * Legacy pre-upgrade `DirectAdapter` wrote actor-owned session caches under the
+ * composite key `db:<userId>:<sessionId>` while MySQL `chat_sessions.session_id`
+ * stores `<sessionId>` and `chat_sessions.user_id` stores `<userId>`.
+ */
+export function parseLegacySessionKey(sourceKey: string): ParsedLegacySessionKey {
+  const match = /^db:([1-9]\d*):(.+)$/.exec(sourceKey);
+  if (match) {
+    const uid = Number(match[1]);
+    if (Number.isSafeInteger(uid) && uid > 0 && match[2].trim().length > 0) {
+      return {
+        sourceKey,
+        logicalSessionId: match[2],
+        ownerUserId: uid,
+        isActorCacheKey: true,
+      };
+    }
+  }
+  return {
+    sourceKey,
+    logicalSessionId: sourceKey,
+    ownerUserId: null,
+    isActorCacheKey: false,
+  };
 }
 
 export function legacySessionSafeKey(sessionKey: string): string {
@@ -269,8 +327,11 @@ export function readLegacyJsonlSessionSync(workspace: string, sessionKey: string
     try {
       const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8')) as Record<string, unknown>;
       const hashMatches = marker?.verified === true && marker?.contentHash === contentHash;
+      const checkpointHandled = marker?.checkpointMigrated === true
+        || marker?.checkpointDisposition === 'already_present'
+        || marker?.checkpointDisposition === 'preserved_existing';
       const checkpointMatches = !runtimeCheckpoint
-        || (marker?.checkpointMigrated === true
+        || (checkpointHandled
           && (marker?.checkpointHash === undefined
             || marker?.checkpointHash === stableCheckpointHash(runtimeCheckpoint)));
       migratedMarkerExists = hashMatches && checkpointMatches;
@@ -654,20 +715,29 @@ export async function migrateLegacySessionJsonl(
   workspace: string,
   sessionKey: string,
   target: {
-    importMessages: (messages: Record<string, unknown>[], contentHash: string) => Promise<{ verifiedCount: number }>;
+    importMessages?: (messages: Record<string, unknown>[], contentHash: string) => Promise<{ verifiedCount: number }>;
     saveCheckpoint?: (checkpoint: Record<string, unknown>) => Promise<void | { verified?: boolean; checkpointHash?: string }>;
     readCheckpoint?: () => Promise<Record<string, unknown> | null>;
+    migrateAtomic?: (
+      snapshot: LegacyJsonlSessionSnapshot,
+      options?: { allowPendingToolMigration?: boolean },
+    ) => Promise<LegacySessionAtomicMigrationTargetResult>;
   },
   options?: { allowPendingToolMigration?: boolean; markMigrated?: boolean },
 ): Promise<LegacySessionMigrationResult> {
+  const parsedKey = parseLegacySessionKey(sessionKey);
   const snapshot = readLegacyJsonlSessionSync(workspace, sessionKey);
   if (!snapshot) {
     return {
       found: false,
       filePath: legacySessionJsonlPath(workspace, sessionKey),
+      sourceKey: sessionKey,
+      targetSessionId: parsedKey.logicalSessionId,
+      ownerUserId: parsedKey.ownerUserId,
       contentHash: null,
       messageCount: 0,
       checkpointMigrated: false,
+      checkpointDisposition: 'none',
       verified: true,
     };
   }
@@ -677,19 +747,75 @@ export async function migrateLegacySessionJsonl(
   if (!snapshot.hasSessionMeta) {
     throw new Error('LEGACY_SESSION_METADATA_MISSING');
   }
-  if (snapshot.pendingToolCalls.length > 0 && !options?.allowPendingToolMigration) {
+  if (snapshot.pendingToolCalls.length > 0 && !options?.allowPendingToolMigration && !(target.migrateAtomic && snapshot.migratedMarkerExists)) {
     throw new Error('LEGACY_CHECKPOINT_RECONCILIATION_REQUIRED');
   }
+
+  const checkpointHash = snapshot.runtimeCheckpoint ? stableCheckpointHash(snapshot.runtimeCheckpoint) : null;
+
+  if (target.migrateAtomic) {
+    const atomic = await target.migrateAtomic(snapshot, {
+      allowPendingToolMigration: options?.allowPendingToolMigration,
+    });
+    const checkpointSatisfied = !snapshot.runtimeCheckpoint
+      || atomic.checkpointMigrated
+      || atomic.checkpointDisposition === 'already_present'
+      || atomic.checkpointDisposition === 'preserved_existing';
+    const verified = atomic.verified
+      && atomic.verifiedCount >= snapshot.messages.length
+      && checkpointSatisfied;
+
+    if (options?.markMigrated && verified) {
+      await fsp.writeFile(
+        `${snapshot.filePath}.migrated.json`,
+        JSON.stringify({
+          sessionKey,
+          sourceKey: sessionKey,
+          targetSessionId: atomic.targetSessionId,
+          ownerUserId: atomic.ownerUserId,
+          contentHash: snapshot.contentHash,
+          checkpointHash,
+          messageCount: snapshot.messages.length,
+          checkpointMigrated: atomic.checkpointMigrated,
+          checkpointDisposition: atomic.checkpointDisposition,
+          skipped: Boolean(atomic.skipped),
+          ...(atomic.skipReason ? { skipReason: atomic.skipReason } : {}),
+          migratedAt: new Date().toISOString(),
+          verified: true,
+        }, null, 2),
+        { mode: 0o600 },
+      );
+    }
+
+    return {
+      found: true,
+      filePath: snapshot.filePath,
+      sourceKey: sessionKey,
+      targetSessionId: atomic.targetSessionId,
+      ownerUserId: atomic.ownerUserId,
+      contentHash: snapshot.contentHash,
+      messageCount: snapshot.messages.length,
+      checkpointMigrated: atomic.checkpointMigrated,
+      checkpointDisposition: atomic.checkpointDisposition,
+      ...(atomic.skipped !== undefined ? { skipped: atomic.skipped } : {}),
+      ...(atomic.skipReason ? { skipReason: atomic.skipReason } : {}),
+      ...(atomic.warnings && atomic.warnings.length > 0 ? { warnings: atomic.warnings } : {}),
+      verified,
+    };
+  }
+
   // Fail closed: if a runtime checkpoint exists, a checkpoint writer MUST be supplied
   // so migration can never silently drop a checkpoint and report verified=true.
   if (snapshot.runtimeCheckpoint && !target.saveCheckpoint) {
     throw new Error('LEGACY_CHECKPOINT_WRITER_REQUIRED');
   }
+  if (!target.importMessages) {
+    throw new Error('LEGACY_MESSAGE_IMPORTER_REQUIRED');
+  }
   const { verifiedCount } = await target.importMessages(snapshot.messages, snapshot.contentHash);
   let checkpointMigrated = false;
-  let checkpointHash: string | null = null;
+  let checkpointDisposition: LegacyCheckpointDisposition = snapshot.runtimeCheckpoint ? 'migrated' : 'none';
   if (snapshot.runtimeCheckpoint && target.saveCheckpoint) {
-    checkpointHash = stableCheckpointHash(snapshot.runtimeCheckpoint);
     const saveResult = await target.saveCheckpoint(snapshot.runtimeCheckpoint);
     // Require positive verification proof: either an authoritative read-back
     // matching the exact checkpoint digest, or a writer receipt returning the
@@ -715,6 +841,9 @@ export async function migrateLegacySessionJsonl(
     } else {
       checkpointMigrated = false;
     }
+    if (!checkpointMigrated) {
+      checkpointDisposition = 'none';
+    }
   }
   const verified = verifiedCount >= snapshot.messages.length
     && (!snapshot.runtimeCheckpoint || checkpointMigrated);
@@ -723,10 +852,14 @@ export async function migrateLegacySessionJsonl(
       `${snapshot.filePath}.migrated.json`,
       JSON.stringify({
         sessionKey,
+        sourceKey: sessionKey,
+        targetSessionId: parsedKey.logicalSessionId,
+        ownerUserId: parsedKey.ownerUserId,
         contentHash: snapshot.contentHash,
         checkpointHash,
         messageCount: snapshot.messages.length,
         checkpointMigrated,
+        checkpointDisposition,
         migratedAt: new Date().toISOString(),
         verified: true,
       }, null, 2),
@@ -736,9 +869,13 @@ export async function migrateLegacySessionJsonl(
   return {
     found: true,
     filePath: snapshot.filePath,
+    sourceKey: sessionKey,
+    targetSessionId: parsedKey.logicalSessionId,
+    ownerUserId: parsedKey.ownerUserId,
     contentHash: snapshot.contentHash,
     messageCount: snapshot.messages.length,
     checkpointMigrated,
+    checkpointDisposition,
     verified,
   };
 }

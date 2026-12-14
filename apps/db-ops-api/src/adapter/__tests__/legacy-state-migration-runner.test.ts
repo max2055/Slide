@@ -2,8 +2,8 @@ import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { legacySessionJsonlPath } from '../legacy-state-migration.js';
-import { discoverLegacySessionKeys } from '../legacy-state-migration-runner.js';
+import { legacySessionJsonlPath, parseLegacySessionKey } from '../legacy-state-migration.js';
+import { discoverLegacySessionKeys, parseLegacyMessageTimestamp } from '../legacy-state-migration-runner.js';
 import { parseLegacyMigrationCliArgs } from '../migrate-legacy-state-cli.js';
 
 describe('legacy state maintenance migration CLI & discovery (#1149)', () => {
@@ -94,5 +94,49 @@ describe('legacy state maintenance migration CLI & discovery (#1149)', () => {
     await fsp.mkdir(path.dirname(noFooterPath), { recursive: true });
     await fsp.writeFile(noFooterPath, '{"role":"user","content":"only message"}\n', 'utf8');
     await expect(discoverLegacySessionKeys(noFooterWs)).rejects.toThrow(/LEGACY_SESSION_DISCOVERY_CORRUPT/);
+  });
+
+  it('parses legacy actor cache keys (db:<userId>:<sessionId>) and message timestamps accurately (Round-13 P1-2 & P2-1)', () => {
+    expect(parseLegacySessionKey('db:3:sess-uuid-123')).toEqual({
+      sourceKey: 'db:3:sess-uuid-123',
+      logicalSessionId: 'sess-uuid-123',
+      ownerUserId: 3,
+      isActorCacheKey: true,
+    });
+    expect(parseLegacySessionKey('db:42:nested:colons:id')).toEqual({
+      sourceKey: 'db:42:nested:colons:id',
+      logicalSessionId: 'nested:colons:id',
+      ownerUserId: 42,
+      isActorCacheKey: true,
+    });
+    expect(parseLegacySessionKey('plain-session')).toEqual({
+      sourceKey: 'plain-session',
+      logicalSessionId: 'plain-session',
+      ownerUserId: null,
+      isActorCacheKey: false,
+    });
+    expect(parseLegacySessionKey('db:0:bad-uid').isActorCacheKey).toBe(false);
+    expect(parseLegacySessionKey('db:abc:bad-uid').isActorCacheKey).toBe(false);
+
+    expect(parseLegacyMessageTimestamp({ timestamp: '2025-04-14T20:20:21.000Z' })).toMatchObject({
+      mysqlDatetime: '2025-04-14 20:20:21',
+      utcSec: Date.UTC(2025, 3, 14, 20, 20, 21) / 1000,
+      warningKind: null,
+    });
+    expect(parseLegacyMessageTimestamp({ timestamp: '2025-04-15T07:12:26.987Z' })).toMatchObject({
+      mysqlDatetime: '2025-04-15 07:12:26',
+      utcSec: Date.UTC(2025, 3, 15, 7, 12, 26) / 1000,
+      warningKind: null,
+    });
+    expect(parseLegacyMessageTimestamp({})).toMatchObject({
+      mysqlDatetime: null,
+      utcSec: null,
+      warningKind: 'missing',
+    });
+    expect(parseLegacyMessageTimestamp({ timestamp: 'not-a-timestamp' })).toMatchObject({
+      mysqlDatetime: null,
+      utcSec: null,
+      warningKind: 'invalid',
+    });
   });
 });

@@ -142,13 +142,165 @@ describe('Stage 2 E3 model-analysis grounding regressions', () => {
       recommendations: [],
     }), evidence);
     expect(check('历史指标 mysql.threads.connected（instance:101）返回 50 个库维度，db_orders_17 在 2026-11-29T04:25:00Z 峰值为 16 count，2026-11-29T04:30:00Z 为 3 count，其余 49 个返回维度峰值均为 4 count。')).not.toBeNull();
-    expect(check('历史指标 mysql.threads.connected 返回 50 个库维度；其中 db_orders_17 于 04:25Z 峰值 16（epoch ms 1795926300000），各库仅 2 个采样点，其余 49 维峰值 4。')).not.toBeNull();
+    expect(check('历史指标 mysql.threads.connected 返回 50 个库维度；其中 db_orders_17 于 04:25Z 峰值 16（epoch ms 1795926300000），db_orders_17 有 3 个采样点，其余 49 维峰值 4。')).not.toBeNull();
     // Fabricated series count (60), fabricated remainder value (99), fabricated sample (99), fabricated point count (9), or fabricated epoch ms MUST still be rejected!
     expect(check('历史指标 mysql.threads.connected 返回 60 个库维度。')).toBeNull();
     expect(check('历史指标 mysql.threads.connected 其余 49 个返回维度峰值均为 99 count。')).toBeNull();
     expect(check('历史指标 mysql.threads.connected 在 db_orders_17 为 16 count，2026-11-29T04:30:00Z 为 99 count。')).toBeNull();
     expect(check('历史指标 mysql.threads.connected 各库仅 9 个采样点。')).toBeNull();
     expect(check('历史指标 mysql.threads.connected 在 epoch ms 1799999999999 峰值为 16。')).toBeNull();
+  });
+
+  it('enforces per-series point counts, exact epoch-ms/calendar dates, and curve-scoped peak time-value pairing end-to-end through executionSummary (Round-13 P1-3)', () => {
+    const baseTime = Date.parse('2026-11-29T04:20:00.000Z');
+    const peakTime = baseTime + 300_000; // 2026-11-29T04:25:00.000Z = 1795926300000
+    const tailTime = baseTime + 600_000; // 2026-11-29T04:30:00.000Z = 1795926600000
+    const ref = { type: 'instance' as const, id: 101 };
+    const series50 = Array.from({ length: 50 }, (_, idx) => ({
+      dimension: idx === 16 ? 'db_orders_17' : `db_normal_${String(idx + 1).padStart(2, '0')}`,
+      points: idx === 16
+        ? [{ time: baseTime, value: 4 }, { time: peakTime, value: 16 }, { time: tailTime, value: 3 }]
+        : [{ time: baseTime, value: 4 }, { time: peakTime, value: 4 }],
+    }));
+    const evidence50 = [{
+      id: 'ev-hb-50',
+      metadata_json: { source: 'tool:query_metrics' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat',
+          resource: ref,
+          metrics: [{
+            id: 'mysql.threads.connected',
+            unit: 'count',
+            status: 'available',
+            dimension: { id: 'db_name' },
+            series: series50,
+          }],
+        },
+      },
+    }];
+    const evidenceOne = structuredClone(evidence50);
+    evidenceOne[0].raw_json.data.metrics[0].series = evidenceOne[0].raw_json.data.metrics[0].series.filter(s => s.dimension === 'db_orders_17');
+    const alerts = {
+      id: 'ev-incident',
+      metadata_json: { source: 'tool:list_active_alerts', summary: '返回 1 条已确认的活动告警' },
+      raw_json: {
+        success: true,
+        status: 'success',
+        summary: '返回 1 条已确认的活动告警',
+        data: {
+          source: 'hertzbeat',
+          alerts: [{
+            source: 'hertzbeat',
+            id: 9001,
+            resource: ref,
+            title: '活跃连接过多',
+            status: 'firing',
+            severity: 'warning',
+            level: 'warning',
+            startedAt: peakTime,
+            endedAt: null,
+            lastSeenAt: peakTime,
+            created_at: new Date(peakTime).toISOString(),
+            instance_id: 101,
+          }],
+          total: 1,
+          partial: false,
+          truncated: false,
+          lastSuccessAt: peakTime,
+        },
+      },
+    };
+
+    const verify = (statement: string, items: any[], expected: boolean) => {
+      const content = JSON.stringify({
+        analysisVersion: 1,
+        summary: '已核对现场指标。',
+        claims: [{
+          statement,
+          supportingToolCallIds: items.map(e => String(e.metadata_json.source).slice(5)),
+          contradictingToolCallIds: [],
+        }],
+        hypotheses: [],
+        unresolvedQuestions: [],
+        recommendations: [],
+      });
+      const parsed = modelAnalysis(content, items);
+      const summary = executionSummary(
+        { id: 'r13-p1-3', state: 'completed', finished_at: '2026-11-29T04:40:00Z', result_json: { event: { finalContent: content } } },
+        { kind: 'resource', resource: ref },
+        items,
+      );
+      expect(Boolean(parsed), `modelAnalysis(${statement})`).toBe(expected);
+      expect(summary.claims.some(c => c.statement === statement), `published(${statement})`).toBe(expected);
+    };
+
+    // Per-series point counts & aggregate counts
+    verify('mysql.threads.connected 在 db_orders_17 有 3 个采样点。', evidence50, true);
+    verify('mysql.threads.connected 在 db_orders_17 有 2 个采样点。', evidence50, false);
+    verify('mysql.threads.connected 在 db_normal_01 有 2 个采样点。', evidence50, true);
+    verify('mysql.threads.connected 在 db_normal_01 有 3 个采样点。', evidence50, false);
+    verify('mysql.threads.connected 各库仅 2 个采样点。', evidence50, false);
+    verify('mysql.threads.connected 其余 49 维各仅 2 个采样点。', evidence50, true);
+    verify('mysql.threads.connected 共返回 101 个采样点。', evidence50, true);
+    verify('mysql.threads.connected 共返回 99 个采样点。', evidence50, false);
+
+    // Peak max and timestamp-value joint pairing on the same series
+    verify('mysql.threads.connected 在 db_orders_17 于 04:25Z 达到峰值 16 count。', evidence50, true);
+    verify('mysql.threads.connected 在 db_orders_17 于 04:30Z 达到峰值 16 count。', evidence50, false);
+    verify('mysql.threads.connected 在 db_orders_17 峰值为 3 count。', evidence50, false);
+    verify('mysql.threads.connected 在 db_orders_17 的最大值为 3 count。', evidenceOne, false);
+    verify('mysql.threads.connected 在 db_orders_17 的最大值为 16 count。', evidenceOne, true);
+    verify('mysql.threads.connected 在 db_orders_17 的 04:30Z 样本为 16 count。', evidence50, false);
+    verify('mysql.threads.connected 在 db_orders_17 于 04:25Z 达到峰值 16，04:30Z 为 3。', evidence50, true);
+    verify('mysql.threads.connected 在 db_orders_17 于 2026-11-29T04:30:00Z 达到峰值 16 count。', evidenceOne, false);
+
+    // Exact epoch-ms and calendar date matching (no 1e-4 / ~49.9h tolerance on timestamps)
+    verify(`mysql.threads.connected 在 db_orders_17 于 2026-11-29T04:25:00.000Z 达到峰值 16（epoch ms ${peakTime}）。`, evidenceOne, true);
+    verify(`mysql.threads.connected 在 db_orders_17 于 2026-11-30T04:25:00.000Z 达到峰值 16（epoch ms ${peakTime + 86_400_000}）。`, evidenceOne, false);
+    verify(`mysql.threads.connected 在 db_orders_17 于 2026-12-02T04:25:00.000Z 达到峰值 16（epoch ms ${peakTime + 259_200_000}）。`, evidenceOne, false);
+    verify(`mysql.threads.connected 在 db_orders_17 于 04:30Z 达到峰值 16（epoch ms ${tailTime}）。`, evidenceOne, false);
+    verify(`mysql.threads.connected 在 db_orders_17 于 04:30Z 达到峰值 16（epoch ms ${tailTime + 999}）。`, evidenceOne, false);
+
+    // Alert metadata without threshold does not borrow series values
+    verify('mysql.threads.connected 触发告警 9001。', [...evidenceOne, alerts], true);
+    verify('mysql.threads.connected 触发告警 9001 阈值 >= 16。', [...evidenceOne, alerts], false);
+    verify('mysql.threads.connected 触发告警 9001 阈值 >= 13。', [...evidenceOne, alerts], false);
+    verify('mysql.threads.connected 触发告警 16。', [...evidenceOne, alerts], false);
+
+    // Conjunction-separated timestamps sharing one value (e.g. "04:20Z 和 04:25Z") must EACH match that value
+    verify('mysql.threads.connected 在 db_normal_01 于 2026-11-29T04:20:00Z 和 2026-11-29T04:25:00Z 的值均为 4 count。', evidence50, true);
+    verify('mysql.threads.connected 在 db_orders_17 于 2026-11-29T04:25:00Z 和 2026-11-29T04:30:00Z 的值均为 16 count。', evidence50, false);
+
+    // ProjectionSummary latest/trough points surfaced by compact previews are grounded per series, while mismatched time/value still fails
+    const compactEv = [{
+      id: 'ev-compact',
+      metadata_json: { source: 'tool:query_metrics' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat',
+          resource: ref,
+          metrics: [{
+            id: 'mysql.threads.connected',
+            unit: 'count',
+            status: 'partial',
+            dimension: { id: 'db_name' },
+            series: [{
+              dimension: 'db_orders_17',
+              points: [{ time: peakTime, value: 16 }],
+              projectionSummary: {
+                peak: { time: peakTime, value: 16 },
+                latest: { time: tailTime, value: 3 },
+              },
+            }],
+          }],
+        },
+      },
+    }];
+    verify('mysql.threads.connected 在 db_orders_17 于 04:25:00Z 峰值 16 count；db_orders_17 的后一个返回点为 04:30:00Z，值 3 count。', compactEv, true);
+    verify('mysql.threads.connected 在 db_orders_17 于 04:25:00Z 峰值 16 count；db_orders_17 的后一个返回点为 04:30:00Z，值 16 count。', compactEv, false);
   });
 
   it('grounds summed session_states counts and multi-snapshot lock_wait_chains object negation without permitting fabrication', () => {
