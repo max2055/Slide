@@ -210,4 +210,75 @@ describe('SQL approval exception settlement', () => {
     await approvalService.getProcessedRequests(50, []);
     expect(pool.query).toHaveBeenLastCalledWith(expect.stringContaining('AND 1 = 0'), [50]);
   });
+
+  it.each(['status-update-failure', 'executed-event-failure'] as const)(
+    'surfaces auditStatus=failed and writes reconciliation_required on policy low-risk write %s (Round-5 P1 #5)',
+    async mode => {
+      let insertedId = 90;
+      let statusFailedOnce = false;
+      let eventFailedOnce = false;
+      const recordedEvents: Array<{ type: string; data: any }> = [];
+      let persistedExecResult: any = null;
+      let persistedStatus = 'executing';
+      pool.execute.mockImplementation(async (sql: string, values: any[]) => {
+        if (sql.includes('INSERT INTO approval_requests')) {
+          return [{ insertId: ++insertedId, affectedRows: 1 }];
+        }
+        if (sql.includes('INSERT INTO approval_events')) {
+          if (mode === 'executed-event-failure' && values[1] === 'executed' && !eventFailedOnce) {
+            eventFailedOnce = true;
+            throw new Error('synthetic executed event write failure');
+          }
+          recordedEvents.push({ type: values[1], data: JSON.parse(values[2]) });
+          return [{ affectedRows: 1 }];
+        }
+        if (sql.includes('UPDATE approval_requests SET status = ?')) {
+          if (mode === 'status-update-failure' && values[0] === 'executed' && !statusFailedOnce) {
+            statusFailedOnce = true;
+            throw new Error('synthetic status update failure');
+          }
+          persistedStatus = values[0];
+          persistedExecResult = JSON.parse(values[1]);
+          return [{ affectedRows: 1 }];
+        }
+        if (sql.includes('UPDATE approval_requests SET execution_result = ?')) {
+          persistedExecResult = JSON.parse(values[0]);
+          return [{ affectedRows: 1 }];
+        }
+        return [{ affectedRows: 1 }];
+      });
+      executeSql.mockResolvedValue({ success: true, executionState: 'succeeded', rowCount: 1, duration_ms: 4 });
+
+      const outcome = await approvalService.executePolicyAuthorizedWrite({
+        instance_id: 7,
+        db_type: 'mysql',
+        sql_text: 'INSERT INTO entries (category) VALUES (42)',
+        actor_id: 3,
+        username: 'reviewer',
+        target_database: DEFAULT_INSTANCE.database_name,
+        operation_id: `op-policy-${mode}`,
+      });
+
+      // Committed target write is preserved exactly once without downgrading to unknown or replaying.
+      expect(executeSql).toHaveBeenCalledTimes(1);
+      expect(outcome).toMatchObject({
+        success: true,
+        auditStatus: 'failed',
+        authorization_source: 'policy_low_risk',
+        execution_result: {
+          success: true,
+          executionState: 'succeeded',
+          auditStatus: 'failed',
+          reconciliationRequired: true,
+        },
+      });
+      expect(outcome.auditError).toBeTruthy();
+      expect(persistedExecResult).toMatchObject({ auditStatus: 'failed', reconciliationRequired: true });
+      expect(recordedEvents.map(e => e.type)).toContain('policy_authorized');
+      expect(recordedEvents.map(e => e.type)).toContain('reconciliation_required');
+      if (mode === 'executed-event-failure') {
+        expect(persistedStatus).toBe('executed');
+      }
+    },
+  );
 });

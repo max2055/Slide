@@ -1041,7 +1041,13 @@ class ApprovalService {
     request_id?: number;
     policy_version?: string;
     authorization_source?: 'policy_low_risk';
-    execution_result?: Awaited<ReturnType<typeof sqlExecutor.executeSql>>;
+    auditStatus?: 'failed';
+    auditError?: string;
+    execution_result?: Omit<Awaited<ReturnType<typeof sqlExecutor.executeSql>>, 'auditError'> & {
+      auditStatus?: 'failed';
+      auditError?: string;
+      reconciliationRequired?: boolean;
+    };
   }> {
     if (databaseService.isPersistentConnectionsDisabled()) {
       return { success: false, error: 'DATABASE_INVESTIGATION_ONLY' };
@@ -1198,33 +1204,54 @@ class ApprovalService {
     }
 
     const status = execResult.success ? 'executed' : 'execution_failed';
+    let auditFailed = false;
+    let auditError: string | undefined;
+    const appendAuditError = (detail: string) => {
+      auditFailed = true;
+      auditError = auditError ? `${auditError}; ${detail}` : detail;
+    };
     try {
       await pool.execute(
         'UPDATE approval_requests SET status = ?, execution_result = ? WHERE id = ?',
         [status, JSON.stringify(execResult), requestId],
       );
-      await this.writeEvent(
-        requestId,
-        execResult.success ? 'executed' : 'execution_failed',
-        execResult.success
-          ? { rows: execResult.rowCount, duration: execResult.duration_ms, authorization_source: 'policy_low_risk' }
-          : { error: execResult.error, authorization_source: 'policy_low_risk' },
-        data.actor_id,
-      );
     } catch (persistError: any) {
+      appendAuditError(`status_update:${persistError?.message || 'persistence error'}`);
+    }
+    const postEventType = execResult.success ? 'executed' : 'execution_failed';
+    const postEvent = await this.writeEventChecked(
+      requestId,
+      postEventType,
+      execResult.success
+        ? { rows: execResult.rowCount, duration: execResult.duration_ms, authorization_source: 'policy_low_risk' }
+        : { error: execResult.error, authorization_source: 'policy_low_risk' },
+      data.actor_id,
+    );
+    if (!postEvent.ok) {
+      appendAuditError(`${postEventType}:${postEvent.error || 'APPROVAL_EVENT_WRITE_FAILED'}`);
+    }
+    if (auditFailed) {
       // Preserve known committed outcome instead of downgrading a confirmed execution to unknown.
+      const finalAuditError = auditError || 'AUDIT_LOG_FAILED';
       const auditFailedResult = {
         ...execResult,
         auditStatus: 'failed' as const,
-        auditError: 'AUDIT_LOG_FAILED' as const,
+        auditError: finalAuditError,
+        reconciliationRequired: true,
         error: execResult.success
-          ? `SQL 已提交执行，但审批状态回写失败（${persistError?.message || 'persistence error'}），请核对审计记录`
-          : (execResult.error || persistError?.message),
+          ? `SQL 已提交执行，但审批/审计记录回写失败（${finalAuditError}），请核对审计记录`
+          : (execResult.error || finalAuditError),
       };
+      await pool.execute(
+        'UPDATE approval_requests SET execution_result = ? WHERE id = ?',
+        [JSON.stringify(auditFailedResult), requestId],
+      ).catch(() => undefined);
       await this.writeEvent(requestId, 'reconciliation_required', auditFailedResult, data.actor_id).catch(() => undefined);
       return {
         success: execResult.success,
         error: auditFailedResult.error,
+        auditStatus: 'failed' as const,
+        auditError: finalAuditError,
         request_id: requestId,
         policy_version: policy.policyVersion,
         authorization_source: 'policy_low_risk',

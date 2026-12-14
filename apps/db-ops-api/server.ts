@@ -1791,18 +1791,32 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
                 correlationId: user.requestId,
               });
             }
+            const auditFailed = outcome.auditStatus === 'failed' || outcome.execution_result?.auditStatus === 'failed';
+            const auditError = outcome.auditError ?? outcome.execution_result?.auditError;
             await operationService.transition(
               operation.id,
               outcome.success ? 'succeeded' : 'failed',
-              outcome.success ? 'POLICY_WRITE_SUCCEEDED' : 'POLICY_WRITE_FAILED',
+              outcome.success
+                ? (auditFailed ? 'POLICY_WRITE_SUCCEEDED_AUDIT_FAILED' : 'POLICY_WRITE_SUCCEEDED')
+                : 'POLICY_WRITE_FAILED',
               user.userId,
               outcome.success
-                ? { rowCount: outcome.execution_result?.rowCount ?? 0, durationMs: outcome.execution_result?.duration_ms ?? 0 }
-                : { error: outcome.error ?? 'execution_failed' },
+                ? {
+                  rowCount: outcome.execution_result?.rowCount ?? 0,
+                  durationMs: outcome.execution_result?.duration_ms ?? 0,
+                  ...(outcome.request_id ? { approvalRequestId: outcome.request_id } : {}),
+                  ...(auditFailed ? { auditStatus: 'failed', auditError: auditError ?? 'AUDIT_LOG_FAILED', reconciliationRequired: true } : {}),
+                }
+                : {
+                  error: outcome.error ?? 'execution_failed',
+                  ...(outcome.request_id ? { approvalRequestId: outcome.request_id } : {}),
+                  ...(auditFailed ? { auditStatus: 'failed', auditError: auditError ?? 'AUDIT_LOG_FAILED', reconciliationRequired: true } : {}),
+                },
             );
             if (!outcome.success) {
               return reply.code(400).send({
                 ...(outcome.execution_result ?? { success: false, error: outcome.error }),
+                ...(auditFailed ? { auditStatus: 'failed', auditError: auditError ?? 'AUDIT_LOG_FAILED', reconciliationRequired: true } : {}),
                 approvalRequestId: outcome.request_id,
                 authorizationSource: 'policy_low_risk',
                 policyVersion: policy.policyVersion,
@@ -1811,6 +1825,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
             }
             return reply.send({
               ...(outcome.execution_result ?? { success: true }),
+              ...(auditFailed ? { auditStatus: 'failed', auditError: auditError ?? 'AUDIT_LOG_FAILED', reconciliationRequired: true } : {}),
               approvalRequestId: outcome.request_id,
               authorizationSource: 'policy_low_risk',
               policyVersion: policy.policyVersion,

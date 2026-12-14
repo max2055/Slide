@@ -511,4 +511,96 @@ describe('SQL Console connection recovery entry', () => {
     await subject._execute();
     expect(submitCount).toBe(2);
   });
+
+  it('preserves pending unknown receipt and original idempotency key after lost write response across intervening reads (Round-5 P0 #1)', async () => {
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql' }];
+    subject.selectedId = 101;
+    subject.selectedDatabase = 'review_a';
+    const writeSql = 'INSERT INTO entries (category) VALUES (1)';
+    const readSql = 'SELECT 1';
+    const write2Sql = 'INSERT INTO entries (category) VALUES (2)';
+    let selection = writeSql;
+    const state = {
+      doc: { toString: () => `${writeSql}; ${readSql}; ${write2Sql}` },
+      selection: { main: { empty: false, from: 0, to: writeSql.length } },
+      sliceDoc: () => selection,
+    };
+    subject.tabs = [{ id: 'tab-1', name: 'query', sql: state.doc.toString(), editorView: { state }, result: null, error: null, approvalResult: null }];
+    subject.activeTabId = 'tab-1';
+
+    const dispatched: Array<{ sql: string; key: string | null }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      const payload = JSON.parse(String(options?.body ?? '{}'));
+      const key = new Headers(options?.headers).get('Idempotency-Key');
+      dispatched.push({ sql: payload.sql, key });
+      if (dispatched.length === 1) throw new TypeError('simulated lost response after SQL commit');
+      if (payload.sql === readSql) return Response.json({ success: true, columns: ['a'], rows: [{ a: 1 }], rowCount: 1 });
+      if (payload.sql === write2Sql) {
+        return Response.json({
+          success: true,
+          executionState: 'succeeded',
+          operationId: 'op-write-2',
+          auditStatus: 'failed',
+          auditError: 'executed:synthetic event write failure',
+        });
+      }
+      return Response.json({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: 'op-write-1', state: 'succeeded' }, { status: 409 });
+    });
+
+    // 1. Write dispatch loses response -> records pending unknownReceipt with original idempotencyKey
+    await subject._execute();
+    expect(subject.tabs[0].unknownReceipts).toHaveLength(1);
+    const firstKey = dispatched[0].key;
+    expect(firstKey).toBeTruthy();
+    expect(subject.tabs[0].unknownReceipts[0]).toMatchObject({
+      operationId: `pending:${firstKey}`,
+      idempotencyKey: firstKey,
+      sqlText: writeSql,
+    });
+
+    // 2. Intervening read succeeds without clearing the write's unknownReceipt or idempotency binding
+    selection = readSql;
+    await subject._execute();
+    expect(subject.tabs[0].result?.success).toBe(true);
+    expect(subject.tabs[0].unknownReceipts).toHaveLength(1);
+
+    // 3. Re-clicking the original write is blocked locally (0 duplicate network calls)
+    selection = writeSql;
+    await subject._execute();
+    expect(dispatched).toHaveLength(2);
+    expect(subject.tabs[0].error).toContain('尚待核实');
+
+    // 4. Even after explicit dismissal, retrying unchanged write reuses the EXACT original Idempotency-Key
+    subject._dismissUnknownReceipt('tab-1', { operationId: `pending:${firstKey}` });
+    await subject._execute();
+    expect(dispatched).toHaveLength(3);
+    expect(dispatched[2]).toEqual({ sql: writeSql, key: firstKey });
+    expect(subject.tabs[0].unknownReceipts[0]?.operationId).toBe('op-write-1');
+
+    // 5. Policy direct write with auditStatus='failed' surfaces reconciliation warning on tab.error (Round-5 P1 #5)
+    selection = write2Sql;
+    await subject._execute();
+    expect(subject.tabs[0].result?.success).toBe(true);
+    expect(subject.tabs[0].error).toMatch(/审计|回写/);
+
+    // 6. Normal confirmed write clears its own binding so an intentional subsequent write gets a fresh key
+    const normalWrite = 'INSERT INTO entries (category) VALUES (3)';
+    selection = normalWrite;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      const payload = JSON.parse(String(options?.body ?? '{}'));
+      const key = new Headers(options?.headers).get('Idempotency-Key');
+      dispatched.push({ sql: payload.sql, key });
+      return Response.json({ success: true, executionState: 'succeeded', operationId: `op-${dispatched.length}` });
+    });
+    await subject._execute();
+    await subject._execute();
+    const normalKeys = dispatched.filter(d => d.sql === normalWrite).map(d => d.key);
+    expect(normalKeys).toHaveLength(2);
+    expect(normalKeys[0]).not.toBe(normalKeys[1]);
+  });
 });

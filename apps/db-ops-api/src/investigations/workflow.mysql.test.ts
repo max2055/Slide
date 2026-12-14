@@ -106,4 +106,230 @@ describe.skipIf(!port)('MAX242 original workflow HTTP/JWT/SQL',()=>{
   expect((await post(s.inv.id,'feedback',{...s.base,kind:'close',lifecycle:'closed',problemStatus:'unconfirmed'})).statusCode).toBe(200);
   expect((await f.rows('SELECT problem_status FROM investigations WHERE id=?',[s.inv.id]))[0].problem_status).toBe('unconfirmed');
  });
+
+ it('enforces ms-precision disposal timing, target database binding, criterion provenance & drift lock on HertzBeat MySQL retest (Round-5 P0 #2 & P1 #3)', async () => {
+  const resource = { type: 'instance' as const, id: 101 };
+  const now = Date.now();
+  const from = new Date(now - 120_000).toISOString();
+  const to = new Date(now - 60_000).toISOString();
+  await f.rows("UPDATE database_instances SET database_name = 'review_a' WHERE id = 101");
+
+  const { investigation: inv, acceptance } = await f.bridge.create(
+    f.owner,
+    {
+      idempotencyKey: randomUUID(),
+      title: 'review_a high connections',
+      goal: 'Investigate review_a connections',
+      profileId: 'ops',
+      profileVersion: 5,
+      resources: [{ ...resource, role: 'primary' }],
+      context: { subject: { kind: 'resource', resource }, from, to, externalSource: 'hertzbeat', hertzbeatEventIds: [77] },
+    },
+    { message: 'Inspect', idempotencyKey: randomUUID() },
+  );
+  const snapshot = {
+    schemaVersion: 1,
+    sourceId: 'review-r5',
+    kind: 'alert',
+    eventId: 77,
+    members: [{
+      resource,
+      eventId: 77,
+      ruleId: 99,
+      monitorId: 5,
+      monitorRevision: 1,
+      startedAt: now - 120_000,
+      sourceStatus: 'resolved',
+      historical: {
+        status: 'available',
+        coverage: 'observed',
+        series: [{ dimension: null, points: [{ time: now - 70_000, value: 900 }] }],
+        metricId: 'mysql.threads.connected',
+        startMs: now - 120_000,
+        endMs: now - 60_000,
+      },
+    }],
+  };
+  await f.rows(
+    "INSERT INTO hertzbeat_alert_investigations(source_id,kind,event_id,member_snapshot_hash,owner_id,investigation_id,snapshot) VALUES ('review-r5','alert',77,UNHEX(SHA2('r5',256)),101,?,?)",
+    [inv.id, JSON.stringify(snapshot)],
+  );
+  await f.rows(
+    "INSERT INTO hertzbeat_alert_occurrences(id,source_id,upstream_id,started_ms,fingerprint_hash,ended_ms,source_status,rule_id,binding_key,checked_ms,seen_generation,verification_pending) VALUES(77,'review-r5',77,?,UNHEX(SHA2('r5',256)),?,'resolved',99,UNHEX(SHA2('r5-b',256)),?,1,0)",
+    [now - 120_000, now - 60_000, now],
+  );
+  await f.rows(
+    "INSERT INTO hertzbeat_alert_sync(source_id,lane,last_success_ms,last_complete_ms) VALUES('review-r5','alert',?,?),('review-r5','group',?,?)",
+    [now, now, now, now],
+  );
+  const [reqRow] = await f.rows('SELECT message_id FROM investigation_requests WHERE id=?', [acceptance!.requestId]);
+  const { AgentRunService } = await import('../adapter/agent-run-service.js');
+  const { run } = await new AgentRunService(() => f.pool as never).claim(f.owner.userId, inv.sessionId, reqRow.message_id, `investigation:${acceptance!.requestId}`);
+  const binding = { investigationId: inv.id, requestId: acceptance!.requestId, runId: run.id };
+  const proof = await f.evidence.put(f.owner, binding, randomUUID(), {
+    source: 'controlled-observation',
+    summary: 'Prior observation',
+    resources: [resource],
+    observedFrom: from,
+    observedTo: to,
+    collectedAt: new Date().toISOString(),
+    raw: { status: 'unconfirmed' },
+  });
+  await f.results.put(f.owner, binding, randomUUID(), 0, {
+    schemaVersion: 2 as const,
+    subject: { kind: 'resource' as const, resource },
+    summary: 'Baseline analysis',
+    facts: [{ statement: 'High threads observed', evidenceIds: [proof.id] }],
+    hypotheses: [],
+    claims: [],
+    rootCauseVerification: { status: 'unverified' as const },
+    unresolvedQuestions: ['Pending disposal'],
+    recommendations: [],
+    problemStatus: 'unconfirmed' as const,
+    provenance: { modelVersion: 'not-called', promptVersion: 'fixture', toolVersions: {}, runtimeRunId: run.id, usageStatus: 'unavailable' as const },
+    createdAt: new Date(now - 50_000).toISOString(),
+  });
+  await f.rows('UPDATE investigation_results SET created_at=? WHERE investigation_id=?', [new Date(now - 50_000), inv.id]);
+  await f.rows("UPDATE agent_runs SET state='completed',finished_at=NOW() WHERE id=?", [run.id]);
+  await f.rows('UPDATE investigations SET active_request_id=NULL WHERE id=?', [inv.id]);
+
+  // Seed two succeeded SQL disposal intents in the SAME second (.550ms) with second-truncated operations.finished_at (.000ms):
+  // opA targets matching review_a; opB targets unrelated review_b on the same instance.
+  const baseSecMs = Math.floor((Date.now() - 10_000) / 1000) * 1000;
+  const intentMs = baseSecMs + 550;
+  const opA = randomUUID();
+  const opB = randomUUID();
+  for (const [opId, approvalId, targetDb] of [[opA, 9101, 'review_a'], [opB, 9102, 'review_b']] as const) {
+    await f.rows(
+      `INSERT INTO operations(id,actor_id,origin,resource_type,resource_id,command_type,risk,idempotency_key,correlation_id,state,finished_at)
+       VALUES(?,101,'sql-console','database-instance','101','write','low',?,?, 'succeeded', FROM_UNIXTIME(?))`,
+      [opId, randomUUID(), randomUUID(), Math.floor(baseSecMs / 1000)],
+    );
+    await f.rows(
+      `INSERT INTO approval_requests(id,instance_id,sql_text,sql_hash,risk_level,status,submitted_by,target_database,authorization_source,operation_id)
+       VALUES(?,101,'UPDATE tickets SET archived=1 WHERE id=1',SHA2(?,256),'low','executed',101,?,'policy_low_risk',?)`,
+      [approvalId, opId, targetDb, opId],
+    );
+    await f.rows(
+      `INSERT INTO sql_execution_intents(operation_id,approval_request_id,instance_id,target_database,sql_text,reviewer_id,actor_id,state,created_at,updated_at)
+       VALUES(?,?,101,?,'UPDATE tickets SET archived=1 WHERE id=1',0,'101','succeeded',FROM_UNIXTIME(?/1000),FROM_UNIXTIME(?/1000))`,
+      [opId, approvalId, targetDb, intentMs - 15, intentMs],
+    );
+  }
+
+  // workflow.read() lists both candidates and flags targetMatches accurately
+  const wf = f.bridge.workflowService();
+  const page = await wf.read(f.owner, inv.id);
+  expect(page.disposalCandidates).toEqual(expect.arrayContaining([
+    expect.objectContaining({ operationId: opA, targetDatabase: 'review_a', targetMatches: true }),
+    expect.objectContaining({ operationId: opB, targetDatabase: 'review_b', targetMatches: false }),
+  ]));
+
+  const runRetest = async (points: Array<{ time: number; value: number }>, extra: Record<string, unknown>, winFrom: number, winTo: number) => {
+    const [curr] = await f.rows('SELECT version FROM investigations WHERE id=?', [inv.id]);
+    const reader = async () => ({
+      source: 'hertzbeat' as const,
+      resource,
+      monitorId: 5,
+      monitorRevision: '1',
+      status: 'available' as const,
+      truncated: false,
+      metrics: [{ id: 'mysql.threads.connected', status: 'available' as const, unit: '个', coverage: 'observed' as const, series: [{ dimension: null, points }] }],
+    });
+    return wf.retest(
+      f.owner,
+      inv.id,
+      randomUUID(),
+      { expectedVersion: Number(curr.version), eventId: 77, confirmed: true, from: new Date(winFrom).toISOString(), to: new Date(winTo).toISOString(), ...extra },
+      reader as any,
+    );
+  };
+
+  // 1. Same-second pre-disposal samples (all BEFORE intentMs=baseSecMs+550, even though op.finished_at=baseSecMs+000) -> REJECTED!
+  const preIntent = await runRetest(
+    [{ time: baseSecMs + 50, value: 10 }, { time: baseSecMs + 150, value: 12 }, { time: baseSecMs + 300, value: 11 }],
+    { disposalOperationId: opA, recoveryCriterion: { operator: 'lte', threshold: 100 } },
+    baseSecMs,
+    baseSecMs + 400,
+  );
+  expect(preIntent.conclusion).toBe('insufficient_evidence');
+  expect(preIntent.gaps).toEqual(expect.arrayContaining(['PRE_DISPOSAL_WINDOW', 'INSUFFICIENT_SAMPLES']));
+  expect(preIntent.evidenceId).toBeNull();
+  expect(preIntent.disposalOperationId).toBe(opA);
+  expect(preIntent.recoveryCriterion).toMatchObject({ operator: 'lte', threshold: 100, source: 'operator_confirmed', confirmedBy: 101 });
+
+  // 2. Mixed window: 1 sample BEFORE intentMs in same second + 1 sample strictly AFTER -> REJECTED!
+  const mixed = await runRetest(
+    [{ time: baseSecMs + 100, value: 10 }, { time: intentMs + 1500, value: 12 }],
+    { disposalOperationId: opA, recoveryCriterion: { operator: 'lte', threshold: 100 } },
+    baseSecMs,
+    intentMs + 2000,
+  );
+  expect(mixed.conclusion).toBe('insufficient_evidence');
+  expect(mixed.gaps).toEqual(expect.arrayContaining(['PRE_DISPOSAL_WINDOW', 'INSUFFICIENT_SAMPLES']));
+  expect(mixed.evidenceId).toBeNull();
+
+  // 3. Equal-timestamp sample (pt.time === intentMs) excluded -> only 1 strictly-after sample -> INSUFFICIENT_SAMPLES
+  const equalTs = await runRetest(
+    [{ time: intentMs, value: 10 }, { time: intentMs + 200, value: 12 }],
+    { disposalOperationId: opA, recoveryCriterion: { operator: 'lte', threshold: 100 } },
+    intentMs,
+    intentMs + 500,
+  );
+  expect(equalTs.conclusion).toBe('insufficient_evidence');
+  expect(equalTs.gaps).toContain('INSUFFICIENT_SAMPLES');
+  expect(equalTs.evidenceId).toBeNull();
+
+  // 4. Unrelated database (review_b) write on same instance -> DISPOSAL_TARGET_MISMATCH even with strictly post-disposal low values
+  const unrelated = await runRetest(
+    [{ time: intentMs + 200, value: 12 }, { time: intentMs + 400, value: 11 }],
+    { disposalOperationId: opB, recoveryCriterion: { operator: 'lte', threshold: 100 } },
+    intentMs + 100,
+    intentMs + 600,
+  );
+  expect(unrelated.conclusion).toBe('insufficient_evidence');
+  expect(unrelated.gaps).toContain('DISPOSAL_TARGET_MISMATCH');
+  expect(unrelated.evidenceId).toBeNull();
+  expect(unrelated.disposalOperationId).toBe(opB);
+
+  // 5. Breaching post-disposal samples on opA -> not_improved with criterion + disposal persisted
+  const breach = await runRetest(
+    [{ time: intentMs + 200, value: 950 }, { time: intentMs + 400, value: 960 }],
+    { disposalOperationId: opA, recoveryCriterion: { operator: 'lte', threshold: 100 } },
+    intentMs + 100,
+    intentMs + 600,
+  );
+  expect(breach.conclusion).toBe('not_improved');
+  expect(breach.evidenceId).toBeNull();
+  expect(breach.disposalOperationId).toBe(opA);
+  expect(breach.recoveryCriterion).toMatchObject({ operator: 'lte', threshold: 100, source: 'operator_confirmed', confirmedBy: 101 });
+
+  // 6. Post-hoc threshold relaxation on same opA (<= 100 -> <= 1000) -> blocked by RECOVERY_CRITERION_DRIFT!
+  const relaxed = await runRetest(
+    [{ time: intentMs + 200, value: 950 }, { time: intentMs + 400, value: 960 }],
+    { disposalOperationId: opA, recoveryCriterion: { operator: 'lte', threshold: 1000 } },
+    intentMs + 100,
+    intentMs + 600,
+  );
+  expect(relaxed.conclusion).toBe('insufficient_evidence');
+  expect(relaxed.gaps).toContain('RECOVERY_CRITERION_DRIFT');
+  expect(relaxed.evidenceId).toBeNull();
+  expect((relaxed.recoveryCriterion as any)?.priorCriterion).toMatchObject({ operator: 'lte', threshold: 100 });
+
+  // 7. Legitimate recovery: matching review_a opA + original criterion (<= 100) + strictly post-disposal improved samples -> recovered & proof minted (no auto-close)
+  const ok = await runRetest(
+    [{ time: intentMs + 200, value: 12 }, { time: intentMs + 400, value: 11 }],
+    { disposalOperationId: opA, recoveryCriterion: { operator: 'lte', threshold: 100 } },
+    intentMs + 100,
+    intentMs + 600,
+  );
+  expect(ok.conclusion).toBe('recovered');
+  expect(ok.gaps).toEqual([]);
+  expect(ok.evidenceId).toBeTruthy();
+  expect(ok.disposalOperationId).toBe(opA);
+  expect(ok.recoveryCriterion).toMatchObject({ operator: 'lte', threshold: 100, source: 'operator_confirmed', confirmedBy: 101 });
+  expect((ok.verificationLayers as any)?.businessVerification?.status).toBe('verified');
+  const [invState] = await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [inv.id]);
+  expect(invState).toEqual({ lifecycle: 'open', problem_status: 'unconfirmed' });
+ }, 60_000);
 });
