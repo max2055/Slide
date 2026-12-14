@@ -224,8 +224,8 @@ test('direct SQL execution rejects write, DDL, and multi-statement input before 
         headers,
         data: { sql },
       });
-      expect(response.status()).toBe(403);
-      expect(await response.json()).toMatchObject({ reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED' });
+      expect(response.status()).toBe(409);
+      expect(await response.json()).toMatchObject({ reasonCode: 'NEEDS_APPROVAL' });
     }
     const multiStatement = await page.request.post(`/api/database/instances/${id}/execute`, {
       headers,
@@ -317,8 +317,19 @@ test('concurrent approval reviews reject retired SQL execution without mutating 
       headers: { ...headers, 'Idempotency-Key': `qualification-approval-${Date.now()}` },
       data: submitPayload,
     });
-    expect(submitted.status()).toBe(403);
-    expect(await submitted.json()).toMatchObject({ reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED' });
+    expect(submitted.status()).toBe(200);
+    const submittedBody = await submitted.json();
+    expect(submittedBody).toMatchObject({ requires_approval: true });
+    expect(Number(submittedBody.request_id)).toBeGreaterThan(0);
+    // Reject the queued approval so target state stays untouched while concurrent reviews contend on the same request.
+    const concurrentReviews = await Promise.all([0, 1].map(() => page.request.post(`/api/approval/${submittedBody.request_id}/review`, {
+      headers,
+      data: { action: 'reject', notes: 'qualification concurrent rejection' },
+    })));
+    for (const r of concurrentReviews) expect(r.status()).toBe(200);
+    const reviewBodies = await Promise.all(concurrentReviews.map(r => r.json()));
+    expect(reviewBodies.filter(b => b.success === true)).toHaveLength(1);
+    expect(reviewBodies.filter(b => b.success === false)).toHaveLength(1);
 
     const viewerReview = await page.request.post('/api/approval/999999/review', {
       headers: viewerHeaders,
@@ -382,8 +393,14 @@ test('approval cancellation and retry respect retired SQL execution boundary and
         database_name: target.database_name,
       },
     });
-    expect(submitted.status()).toBe(403);
-    expect(await submitted.json()).toMatchObject({ reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED' });
+    expect(submitted.status()).toBe(200);
+    const submittedBody = await submitted.json();
+    expect(submittedBody).toMatchObject({ requires_approval: true });
+    const rejected = await page.request.post(`/api/approval/${submittedBody.request_id}/review`, {
+      headers,
+      data: { action: 'reject', notes: 'qualification cleanup before workspace render' },
+    });
+    expect(rejected.status()).toBe(200);
 
     const unauthBatch = await page.request.post('/api/approval/batch-review', {
       data: { ids: [999999], action: 'approve' },

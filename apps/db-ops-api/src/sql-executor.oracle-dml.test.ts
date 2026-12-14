@@ -289,4 +289,65 @@ describe('Oracle DML commit boundary (MAX-361)', () => {
     expect(session.close).not.toHaveBeenCalled();
     expect(result.executionState).toBe('succeeded');
   });
+
+  it('records not_executed when ALTER SESSION fails before statement dispatch and skips redundant schema switch (S3-ORA-03)', async () => {
+    const { session, events } = oracleSession();
+    session.execute.mockImplementation((async (sql: string) => {
+      events.push(`execute:${sql}`);
+      if (sql.startsWith('ALTER SESSION')) {
+        throw Object.assign(new Error('ORA-01435: user does not exist'), { errorNum: 1435, code: 'ORA-01435' });
+      }
+      if (sql.includes("CURRENT_SCHEMA")) return { rows: [['SLIDE_USER']] };
+      return { rowsAffected: 1, rows: [] };
+    }) as any);
+    mocks.getConnection.mockReturnValue({
+      id: 361, name: 'oracle', db_type: 'oracle', config: { user: 'slide_user', database: 'orcl' }, oracleConnection: session, oraclePool: null,
+    });
+
+    const invalidSchema = await sqlExecutor.executeSql(361, "UPDATE SLIDE_MAX361_DML SET NOTE = 'x' WHERE ID = 1", {
+      database: 'MISSING_SCHEMA',
+      approvalGrant: { ...grant, operationId: 'ora-bad-schema' },
+    });
+    expect(invalidSchema).toMatchObject({
+      success: false,
+      executionState: 'not_executed',
+      retryable: true,
+      error: expect.stringContaining('ORA-01435'),
+    });
+    expect(mocks.finishIntent).toHaveBeenCalledWith('ora-bad-schema', 'not_executed', expect.any(Object));
+
+    events.length = 0;
+    const sameSchema = await sqlExecutor.executeSql(361, "UPDATE SLIDE_MAX361_DML SET NOTE = 'ok' WHERE ID = 1", {
+      database: 'slide_user',
+      approvalGrant: { ...grant, operationId: 'ora-same-schema' },
+    });
+    expect(sameSchema).toMatchObject({ success: true, executionState: 'succeeded' });
+    expect(events.some((e) => e.includes('ALTER SESSION'))).toBe(false);
+  });
+
+  it('surfaces deterministic Oracle server DDL rejections (ORA-01031) as not_executed while keeping transport/timeout errors unknown (S3-ORA-03)', async () => {
+    const { session } = oracleSession();
+    session.execute.mockRejectedValueOnce(
+      Object.assign(new Error('ORA-01031: insufficient privileges'), { errorNum: 1031, code: 'ORA-01031' }),
+    );
+    mocks.getConnection.mockReturnValue({ id: 361, name: 'oracle', db_type: 'oracle', oracleConnection: session });
+
+    const denied = await sqlExecutor.executeSql(361, 'CREATE TABLE SLIDE_DENIED (ID NUMBER)', {
+      approvalGrant: { ...grant, operationId: 'ora-ddl-1031' },
+    });
+    expect(denied).toMatchObject({
+      success: false,
+      executionState: 'not_executed',
+      retryable: true,
+      error: expect.stringContaining('ORA-01031'),
+    });
+
+    session.execute.mockRejectedValueOnce(
+      Object.assign(new Error('ORA-03113: end-of-file on communication channel'), { errorNum: 3113, code: 'ORA-03113' }),
+    );
+    const lost = await sqlExecutor.executeSql(361, 'CREATE TABLE SLIDE_LOST (ID NUMBER)', {
+      approvalGrant: { ...grant, operationId: 'ora-ddl-3113' },
+    });
+    expect(lost).toMatchObject({ success: false, executionState: 'unknown', retryable: false });
+  });
 });

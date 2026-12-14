@@ -40,11 +40,11 @@ describe('MAX-332 production SQL submit route', () => {
       return { status: response.statusCode, body: response.json(), calls: submitForApproval.mock.calls.length, operations: create.mock.calls.length };
     } finally { await app.close(); }
   }
-  it('allows SQL operators without review permission to apply when driver write gate is enabled', async () => {
-    expect(await submit(['instance:query'], 'read-write', 'mysql')).toMatchObject({ status: 200, calls: 1, body: { request_id: 9 } });
+  it('allows SQL operators without review permission to apply by default without env var', async () => {
+    expect(await submit(['instance:query'], 'read-write', null)).toMatchObject({ status: 200, calls: 1, body: { request_id: 9 } });
   });
-  it('blocks approval submission by default when driver write gate is disabled (P0 A)', async () => {
-    expect(await submit(['instance:query'], 'read-write', null)).toMatchObject({
+  it('blocks approval submission when restrictive driver write override disables writes', async () => {
+    expect(await submit(['instance:query'], 'read-write', 'none')).toMatchObject({
       status: 403, calls: 0, operations: 0, body: { reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED' },
     });
   });

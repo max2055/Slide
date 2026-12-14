@@ -45,7 +45,7 @@ const providerSchema = schema.extend({ summary: text.max(400), claims: tb.array(
 const MODEL_OUTPUT_POLICY = `
 Chinese JSON;8192 incl reasoning/closure. Narrative<=4 short claims/~2000 tokens;inventory one/identity/~5000.
 FS full resource/mount/device/fs_type;raw used/size,unit,observed_at,quality/accuracy/coverage/freshness. Pair identity/window/time/unit,never index. Missing/duplicate/mismatch unpaired;null/0/failure/stale/partial/estimated/unsupported/unknown literal;size0 no ratio/health. Gaps:unresolvedQuestions. No proof: claims/hypotheses/recommendations=[];例「证据不足」「请补充时间范围」。
-Support THIS run's tool_call_id(even without contextReference)/bound current_execution_evidence;nonempty supportingToolCallIds per claim else unresolvedQuestions. No runtime_*/old/omitted/planning summaries as evidence/authority;hypotheses unverified;unknown never healthy.
+Support THIS run's tool_call_id(even without contextReference)/bound current_execution_evidence;copy numeric thresholds/IDs verbatim;nonempty supportingToolCallIds per claim else unresolvedQuestions. No runtime_*/old/omitted/planning summaries as evidence/authority;hypotheses unverified;unknown never healthy.
 Final schema (unknown fields reject analysis): ${JSON.stringify(tb.toJSONSchema(providerSchema))}`;
 export const MODEL_ANALYSIS_POLICY = `
 First batch: current values before metadata/alerts/relations: query_metrics(one core/returned ID; FS used/size together, same narrow window, no series_index) or get_resource_observations(limit:4). discover is definitions only; follow omitted-page routes.${MODEL_OUTPUT_POLICY}`;
@@ -54,8 +54,14 @@ Read current values via get_resource_observations or discover the available moni
 
 const UNGROUNDED_METRIC = /\d+(?:\.\d+)?\s*(?:%|ms|MB|GB|KB|MiB|GiB|秒|分钟|次|个|条|核)/i;
 const AFFIRMATIVE_CAUSE = /(?:因.+(?:导致|超时|阻塞|失败|异常)|由于.+(?:导致|超时|阻塞|失败)|根因为|根因是|故障原因(?:为|是)|已确认.*健康|已恢复正常)/;
+const SENTENCE_SPLIT = /[。\n!?！？]+/;
 const CLAUSE_SPLIT = /[，。；;\n!?！？]+/;
-const NEGATION_MARKER = /(?:未(?:发现|见|观测到|出现|检测到|捕获|发生)|没有(?:任何)?|无(?:任何)?|不存在(?:任何)?|未发生|并非|并不是|不含|零|0\s*(?:个|条|次))/;
+const NEGATION_MARKER = /(?:未(?:发现|见|观[测察]到|出现|检测到|捕获|发生|提供|采集到|记录到)|没有(?:任何)?|无(?:任何)?|缺(?:乏|少)?|不存在(?:任何)?|未发生|并非|并不是|不含|零|0\s*(?:个|条|次))/;
+const POST_EMPTY_MARKER = /^[^，。；;\n]{0,40}(?:(?:均|全|都)?为空|为\s*(?:0|零|\[\s*\])|=\s*(?:0|\[\s*\])|(?:数量|总数|计数|条数)\s*(?:为|是|=)\s*0\b|缺少|缺失|未留档|未记录|未捕获|无(?:任何)?(?:等待|阻塞|锁|异常|记录))/;
+const DIMENSION_CARDINALITY_AFTER = /^\s*(?:(?:个|条|组)\s*(?:[a-z0-9_.*-]+\s+)?)?(?:返回)?(?:库维度|数据库|实例|节点|主机|设备|挂载点|接口|序列|维度|维|库)/i;
+const POINT_COUNT_AFTER = /^\s*(?:个|条)?(?:有效|原始)?(?:采样点|观测点|样本点|数据点|点)/;
+const REMAINDER_BEFORE = /(?:其余|其他|剩余|另外)\s*$/;
+const UNIVERSAL_SERIES_CLAUSE = /(?:均|全部|全都|所有)/;
 const UNCERTAINTY_MARKER = /(?:未观测|不能确认|无法确认|尚待验证|未证实|缺乏.*证据|不足以确定)/;
 const FALSE_FLAG_CLAUSE = /(?:均为\s*false|为\s*false|=\s*false|:\s*false)/i;
 
@@ -161,8 +167,12 @@ interface EvidenceProfile {
   durationsMs: number[];
   bytes: number[];
   sessionsCount: number | null;
+  sessionsCounts: Set<number>;
   waitersCount: number | null;
+  waitersCounts: Set<number>;
   waitEdgesCount: number | null;
+  waitEdgesCounts: Set<number>;
+  observedPointCounts: Set<number>;
   targets: Map<string, ScopedTargetInfo>;
 }
 
@@ -177,8 +187,12 @@ function createEmptyProfile(): EvidenceProfile {
     durationsMs: [],
     bytes: [],
     sessionsCount: null,
+    sessionsCounts: new Set<number>(),
     waitersCount: null,
+    waitersCounts: new Set<number>(),
     waitEdgesCount: null,
+    waitEdgesCounts: new Set<number>(),
+    observedPointCounts: new Set<number>(),
     targets: new Map<string, ScopedTargetInfo>(),
   };
 }
@@ -213,8 +227,12 @@ function extractRawObject(row: any): unknown {
   return decodeJsonIfString(rawSource);
 }
 
-function isNegatedBefore(clause: string, matchIndex: number): boolean {
-  const prefix = clause.slice(0, matchIndex);
+function isNegatedBefore(clause: string, matchIndex: number, stopAtColon = false): boolean {
+  let prefix = clause.slice(0, matchIndex).replace(/[（(]\s*不含\s*[）)]/g, '');
+  if (stopAtColon) {
+    const colonIdx = prefix.lastIndexOf('：');
+    if (colonIdx >= 0) prefix = prefix.slice(colonIdx + 1);
+  }
   return NEGATION_MARKER.test(prefix);
 }
 
@@ -348,6 +366,9 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
   };
 
   // Keep unavailable named series, so their definitions cannot borrow numbers from another metric.
+  const payloadWindow = recordObject(payload.window);
+  if (typeof payloadWindow?.from === 'number' && Number.isFinite(payloadWindow.from)) profile.numbers.add(payloadWindow.from);
+  if (typeof payloadWindow?.to === 'number' && Number.isFinite(payloadWindow.to)) profile.numbers.add(payloadWindow.to);
   for (const item of Array.isArray(payload.metrics) ? payload.metrics : []) {
     const definition = recordObject(item?.definition);
     if (payload.source === 'hertzbeat' && typeof item?.id === 'string') {
@@ -355,12 +376,23 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
       const readDimensions = (value: unknown) => typeof dimensionId === 'string' && typeof value === 'string' ? { [dimensionId]: value } : undefined;
       const usable = item.status === 'available' || item.status === 'partial';
       const before = profile.observations.length;
+      if (typeof item.time === 'number' && Number.isFinite(item.time)) profile.numbers.add(item.time);
       for (const row of Array.isArray(item.rows) ? item.rows : []) {
         add(item.id, undefined, payload.resource, readDimensions(row.dimension), usable ? row.value : null, item.unit);
       }
-      for (const row of Array.isArray(item.series) ? item.series : []) for (const point of Array.isArray(row.points) ? row.points : []) {
-        add(item.id, undefined, payload.resource, readDimensions(row.dimension), usable ? point.value : null, item.unit);
+      let totalMetricPoints = 0;
+      for (const row of Array.isArray(item.series) ? item.series : []) {
+        const pts = Array.isArray(row.points) ? row.points : [];
+        if (pts.length > 0) {
+          profile.observedPointCounts.add(pts.length);
+          totalMetricPoints += pts.length;
+        }
+        for (const point of pts) {
+          if (typeof point?.time === 'number' && Number.isFinite(point.time)) profile.numbers.add(point.time);
+          add(item.id, undefined, payload.resource, readDimensions(row.dimension), usable ? point.value : null, item.unit);
+        }
       }
+      if (totalMetricPoints > 0) profile.observedPointCounts.add(totalMetricPoints);
       if (before === profile.observations.length) add(item.id, undefined, payload.resource, undefined, null, item.unit);
       continue;
     }
@@ -496,11 +528,17 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
       }
       if (/^(?:sessions|session_count|total_sessions)$/.test(lowerKey)) {
         if (localTarget) localTarget.sessionsCount = val;
-        else profile.sessionsCount = val;
+        else {
+          profile.sessionsCount = val;
+          profile.sessionsCounts.add(val);
+        }
       }
-      if (/^(?:waiters|waiting|waiting_count|blocked|blocked_requests|blocked_sessions|lock_waiters)$/.test(lowerKey)) {
+      if (/^(?:waiters|waiting|waiting_count|waiting_transactions|blocked|blocked_requests|blocked_sessions|lock_waiters)$/.test(lowerKey)) {
         if (localTarget) localTarget.waitersCount = val;
-        else profile.waitersCount = val;
+        else {
+          profile.waitersCount = val;
+          profile.waitersCounts.add(val);
+        }
         if (val === 0) {
           profile.negatedFaults.add('lock');
           localTarget?.negatedFaults.add('lock');
@@ -511,7 +549,10 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
       }
       if (/^(?:wait_edges|blocking_edges|lock_wait_edges)$/.test(lowerKey)) {
         if (localTarget) localTarget.waitEdgesCount = val;
-        else profile.waitEdgesCount = val;
+        else {
+          profile.waitEdgesCount = val;
+          profile.waitEdgesCounts.add(val);
+        }
         if (val === 0) {
           profile.negatedFaults.add('lock');
           localTarget?.negatedFaults.add('lock');
@@ -534,9 +575,23 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
     }
     if (Array.isArray(val)) {
       profile.numbers.add(val.length);
+      if (lowerKey === 'session_states') {
+        const counts = val
+          .map(item => (item && typeof item === 'object' ? Number((item as Record<string, unknown>).session_count) : NaN))
+          .filter(n => Number.isFinite(n) && n >= 0);
+        if (counts.length > 0) {
+          const totalSessions = counts.reduce((sum, n) => sum + n, 0);
+          profile.numbers.add(totalSessions);
+          profile.sessionsCounts.add(totalSessions);
+          for (const c of counts) profile.sessionsCounts.add(c);
+        }
+      }
       if (/^(?:wait_chains|blocking_chains|lock_wait_chains|wait_edges)$/.test(lowerKey)) {
         if (localTarget) localTarget.waitEdgesCount = val.length;
-        else profile.waitEdgesCount = val.length;
+        else {
+          profile.waitEdgesCount = val.length;
+          profile.waitEdgesCounts.add(val.length);
+        }
         if (val.length > 0) {
           profile.positiveFaults.add('lock');
           localTarget?.positiveFaults.add('lock');
@@ -562,6 +617,21 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
       continue;
     }
     if (val && typeof val === 'object') {
+      if (lowerKey === 'lock_wait_chains' && Array.isArray((val as Record<string, unknown>).edges)) {
+        const edgeCount = ((val as Record<string, unknown>).edges as unknown[]).length;
+        if (localTarget) localTarget.waitEdgesCount = edgeCount;
+        else {
+          profile.waitEdgesCount = edgeCount;
+          profile.waitEdgesCounts.add(edgeCount);
+        }
+        if (edgeCount > 0) {
+          profile.positiveFaults.add('lock');
+          localTarget?.positiveFaults.add('lock');
+        } else {
+          profile.negatedFaults.add('lock');
+          localTarget?.negatedFaults.add('lock');
+        }
+      }
       walkStructuredEvidence(val, profile, localTarget, depth + 1);
     }
   }
@@ -600,9 +670,22 @@ function mergeProfiles(entries: readonly EvidenceProfile[]): EvidenceProfile {
     for (const n of entry.numbers) merged.numbers.add(n);
     merged.durationsMs.push(...entry.durationsMs);
     merged.bytes.push(...entry.bytes);
-    if (entry.sessionsCount !== null) merged.sessionsCount = entry.sessionsCount;
-    if (entry.waitersCount !== null) merged.waitersCount = entry.waitersCount;
-    if (entry.waitEdgesCount !== null) merged.waitEdgesCount = entry.waitEdgesCount;
+    if (entry.sessionsCount !== null) {
+      merged.sessionsCount = entry.sessionsCount;
+      merged.sessionsCounts.add(entry.sessionsCount);
+    }
+    for (const s of entry.sessionsCounts) merged.sessionsCounts.add(s);
+    if (entry.waitersCount !== null) {
+      merged.waitersCount = entry.waitersCount;
+      merged.waitersCounts.add(entry.waitersCount);
+    }
+    for (const w of entry.waitersCounts) merged.waitersCounts.add(w);
+    if (entry.waitEdgesCount !== null) {
+      merged.waitEdgesCount = entry.waitEdgesCount;
+      merged.waitEdgesCounts.add(entry.waitEdgesCount);
+    }
+    for (const e of entry.waitEdgesCounts) merged.waitEdgesCounts.add(e);
+    for (const p of entry.observedPointCounts) merged.observedPointCounts.add(p);
     for (const [name, info] of entry.targets.entries()) {
       const target = getOrCreateTarget(merged, name);
       for (const f of info.positiveFaults) target.positiveFaults.add(f);
@@ -682,7 +765,8 @@ function withoutTimeAndVersion(text: string): string {
   return text
     .replace(/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?(?:[–—-]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?/g, m => ' '.repeat(m.length))
     .replace(/\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b/g, m => ' '.repeat(m.length))
-    .replace(/\b[vV]\d+(?:\.\d+)*\b/g, m => ' '.repeat(m.length));
+    .replace(/\b[vV]\d+(?:\.\d+)*\b/g, m => ' '.repeat(m.length))
+    .replace(/\b\d+(?:\.\d+){2,}\b/g, m => ' '.repeat(m.length));
 }
 
 function matchesMetricValue(sample: ObservedMetric, value: number, unit: string): boolean {
@@ -701,11 +785,13 @@ function matchesMetricValue(sample: ObservedMetric, value: number, unit: string)
   return false;
 }
 
-// Return the positions of grounded numeric assertions. Once a clause names a metric,
-// its numbers must come from that metric and series, never the receipt's general number pool.
-function matchMetricAssertions(clause: string, samples: readonly ObservedMetric[]): Set<number> | null {
-  const accepted = new Set<number>();
-  if (!samples.length) return accepted;
+interface MetricAnchor {
+  index: number;
+  matches: (id: string) => boolean;
+}
+
+function extractMetricAnchors(clause: string, samples: readonly ObservedMetric[]): MetricAnchor[] {
+  if (!samples.length) return [];
   const ids = new Map(samples.flatMap(s => [[s.id, s.id], [s.sourceId, s.id]]));
   const namespaces = new Set(samples.filter(s => s.id.includes('.')).map(s => s.id.split('.')[0]));
   const named = [...clause.toLowerCase().matchAll(/[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*/g)]
@@ -713,7 +799,7 @@ function matchMetricAssertions(clause: string, samples: readonly ObservedMetric[
       const [namespace, ...parts] = m[0].split('.');
       return ids.has(m[0]) || parts.length > 0 && (namespaces.has(namespace) || parts.length >= 2 && m[0].includes('_'));
     });
-  const anchors = named.map(m => ({ index: m.index, matches: (id: string) => id === (ids.get(m[0]) ?? m[0]) }));
+  const anchors: MetricAnchor[] = named.map(m => ({ index: m.index, matches: (id: string) => id === (ids.get(m[0]) ?? m[0]) }));
   const cpuTime = /\bsteal\b|窃取/.test(clause.toLowerCase()) ? /steal/i
     : /\biowait\b|I\/?O\s*等待/i.test(clause) ? /iowait/i : null;
   for (const domain of METRIC_DOMAINS) {
@@ -727,8 +813,28 @@ function matchMetricAssertions(clause: string, samples: readonly ObservedMetric[
       } });
     }
   }
-  if (!anchors.length) return accepted;
   anchors.sort((a, b) => a.index - b.index);
+  return anchors;
+}
+
+interface InheritedMetricContext {
+  anchors: MetricAnchor[];
+  scopes?: Map<string, string>;
+}
+
+// Return the positions of grounded numeric assertions. Once a clause names a metric,
+// its numbers must come from that metric and series, never the receipt's general number pool.
+function matchMetricAssertions(
+  clause: string,
+  samples: readonly ObservedMetric[],
+  inherited?: InheritedMetricContext,
+  outScopes?: Map<string, string>,
+): Set<number> | null {
+  const accepted = new Set<number>();
+  if (!samples.length) return accepted;
+  const ownAnchors = extractMetricAnchors(clause, samples);
+  const anchors = ownAnchors.length ? ownAnchors : (inherited?.anchors ? [...inherited.anchors] : []);
+  if (!anchors.length) return accepted;
 
   const scopes = new Map<string, { name: string; keys: Set<string> }>();
   const addScope = (key: string, name: string) => {
@@ -746,6 +852,16 @@ function matchMetricAssertions(clause: string, samples: readonly ObservedMetric[
   for (const m of clause.matchAll(/\b(?:instance|server|network_device):\d+\b/g)) {
     addScope('resource', m[0]);
     dimensionKeys.add('resource');
+  }
+  const chineseResourceHits: Array<{ index: number; end: number }> = [];
+  for (const m of clause.matchAll(/(?:数据库实例|实例|服务器|主机|网络设备|交换机)\s*#?(\d+)/g)) {
+    const label = m[0];
+    const kind = label.startsWith('服务器') || label.startsWith('主机') ? 'server'
+      : label.startsWith('网络设备') || label.startsWith('交换机') ? 'network_device' : 'instance';
+    const ref = `${kind}:${m[1]}`;
+    addScope('resource', ref);
+    dimensionKeys.add('resource');
+    chineseResourceHits.push({ index: m.index, end: m.index + m[0].length });
   }
   for (const m of clause.matchAll(/\b([a-z][\w-]*)=([\w./:-]+)/g)) {
     const key = `dimension:${m[1]}`;
@@ -769,12 +885,47 @@ function matchMetricAssertions(clause: string, samples: readonly ObservedMetric[
   const scopeHits = findMentionedTargets(clause, scopes, true);
   const numericText = withoutTimeAndVersion(clause).split('');
   for (const { index, end } of scopeHits) numericText.fill(' ', index, end);
-  const values = [...numericText.join('').matchAll(/(?<![\w.:/-])(-?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?))(?:\s*(%|(?:[TGMK]i?B|bit|By|byte[s]?|B|count)\/s|次\s*[/／]\s*秒|次每秒|count|ms|毫秒|seconds?|secs?|s|秒|minutes?|mins?|min|分钟|[TGMK]i?B|By|bytes|B))?(?![\w:/-]|\.\d)/gi)];
+  for (const { index, end } of chineseResourceHits) numericText.fill(' ', index, end);
+  // Alert IDs and threshold specifications in a metric clause are alert metadata
+  // (validated by Step 6 against globalNumbers), not time-series sample values.
+  const alertMetaSpans: Array<{ start: number; end: number }> = [];
+  for (const m of clause.matchAll(/(?:活跃)?告警\s*#?(\d+)|(?:阈值|threshold)\s*(?:为|是|:|：)?\s*(?:>=|<=|>|<|=)?\s*(-?\d+(?:\.\d+)?)/gi)) {
+    alertMetaSpans.push({ start: m.index, end: m.index + m[0].length });
+  }
+  const values = [...numericText.join('').matchAll(/(?<![\w.:/-])(-?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?))(?:\s*(%|(?:[TGMK]i?B|bit|By|byte[s]?|B|count)\/s|次\s*[/／]\s*秒|次每秒|count|ms|毫秒|seconds?|secs?|s|秒|minutes?|mins?|min|分钟|[TGMK]i?B|By|bytes|B))?(?![\w:/-]|\.\d)/gi)]
+    .filter(m => !alertMetaSpans.some(span => m.index >= span.start && m.index < span.end))
+    .filter(m => {
+      // Epoch-millisecond timestamps (>= 1e12) are verified in Step 6 against observed timestamps, not as metric values.
+      if (!m[2] && /^\d{13}$/.test(m[1])) return false;
+      return true;
+    });
   const respectively = /分别|依次|respectively/i.test(clause);
+  const isUniversalSeries = UNIVERSAL_SERIES_CLAUSE.test(clause);
+  const isRemainderClause = /(?:其余|其他|剩余|另外)/.test(clause);
+  const isPeakClause = /(?:峰值|最高|最大|peak|max)/i.test(clause);
+  const matchingSeriesForValue = (candidates: readonly ObservedMetric[], val: number, unit: string): Set<string> => {
+    if (isPeakClause) {
+      const bySeries = new Map<string, ObservedMetric[]>();
+      for (const s of candidates) {
+        const list = bySeries.get(s.series) ?? [];
+        list.push(s);
+        bySeries.set(s.series, list);
+      }
+      const matched = new Set<string>();
+      for (const [seriesId, list] of bySeries) {
+        let maxSample = list[0];
+        for (const item of list) if (item.value > maxSample.value) maxSample = item;
+        if (matchesMetricValue(maxSample, val, unit)) matched.add(seriesId);
+      }
+      return matched;
+    }
+    return new Set(candidates.filter(s => matchesMetricValue(s, val, unit)).map(s => s.series));
+  };
+  let statedRemainderCount: number | null = null;
   for (const [ordinal, m] of values.entries()) {
     const anchor = respectively && anchors.length === values.length ? anchors[ordinal]
       : anchors.findLast(a => a.index <= m.index) ?? anchors[0];
-    if (isNegatedBefore(clause, anchor.index)) continue;
+    if (ownAnchors.length > 0 && isNegatedBefore(clause, anchor.index, true)) continue;
     const selectedScopes = new Map<string, string>();
     for (const key of dimensionKeys) {
       const hits = scopeHits.filter(hit => hit.info.keys.has(key));
@@ -782,15 +933,64 @@ function matchMetricAssertions(clause: string, samples: readonly ObservedMetric[
         : hits.findLast(h => h.index <= m.index) ?? (hits.length === 1 ? hits[0] : undefined);
       if (hit) selectedScopes.set(key, hit.info.name);
     }
+    if (selectedScopes.size > 0 && outScopes) {
+      for (const [k, v] of selectedScopes) outScopes.set(k, v);
+    }
+    if (selectedScopes.size === 0 && !isRemainderClause && !isUniversalSeries && inherited?.scopes?.size) {
+      for (const [k, v] of inherited.scopes) selectedScopes.set(k, v);
+    }
     const candidates = samples.filter(sample => anchor.matches(sample.id) && [...selectedScopes].every(([key, label]) => {
       const actual = sample.scopes.get(key);
       return actual !== undefined && (label === actual || label === `${key.slice('dimension:'.length)}=${actual}`
         || key === 'dimension:cpu' && label.toLowerCase() === `core${actual}`);
     }));
-    if (new Set(candidates.map(s => s.series)).size !== 1
-      || new Set(candidates.flatMap(s => s.version ? [s.version] : [])).size > 1
-      || !candidates.some(s => matchesMetricValue(s, parseNumericToken(m[1]), m[2] ?? ''))) return null;
-    accepted.add(m.index);
+    const distinctSeries = new Set(candidates.map(s => s.series));
+    const parsedNum = parseNumericToken(m[1]);
+    const tokenEnd = m.index + m[0].length;
+    if (!m[2] && Number.isInteger(parsedNum) && parsedNum > 0 && POINT_COUNT_AFTER.test(clause.slice(tokenEnd))) {
+      // Sample-point counts (e.g. "各库仅 2 个采样点", "仅返回 5 个观测点") are validated in Step 6 against observedPointCounts.
+      continue;
+    }
+    // Allow grounded dimension/series cardinality counts (e.g. "返回50个库维度", "其余49个返回维度峰值均为4").
+    // If no scope preceded the cardinality token, count across all series for the anchor metric
+    // rather than inheriting a single dimension named later in the same clause (e.g. "返回50个库维度：db_orders_17 峰值16").
+    if (!m[2] && Number.isInteger(parsedNum) && parsedNum > 0 && DIMENSION_CARDINALITY_AFTER.test(clause.slice(tokenEnd))) {
+      const hasPrecedingScope = scopeHits.some(hit => hit.index <= m.index);
+      const countCandidates = hasPrecedingScope ? candidates : samples.filter(sample => anchor.matches(sample.id));
+      const countSeries = new Set(countCandidates.map(s => s.series));
+      const isRemainder = REMAINDER_BEFORE.test(clause.slice(Math.max(0, m.index - 8), m.index));
+      if (!isRemainder && parsedNum === countSeries.size) {
+        accepted.add(m.index);
+        continue;
+      }
+      if (isRemainder && parsedNum < countSeries.size) {
+        const laterValueMatches = values.slice(ordinal + 1).some(next => {
+          const nv = parseNumericToken(next[1]);
+          const matchedSeries = matchingSeriesForValue(countCandidates, nv, next[2] ?? '');
+          return matchedSeries.size === parsedNum || (!isPeakClause && matchedSeries.size >= parsedNum);
+        });
+        if (laterValueMatches) {
+          statedRemainderCount = parsedNum;
+          accepted.add(m.index);
+          continue;
+        }
+      }
+    }
+    if (new Set(candidates.flatMap(s => s.version ? [s.version] : [])).size > 1) return null;
+    if (distinctSeries.size === 1) {
+      if (!candidates.some(s => matchesMetricValue(s, parsedNum, m[2] ?? ''))) return null;
+      accepted.add(m.index);
+      continue;
+    }
+    if (distinctSeries.size > 1 && (isUniversalSeries || statedRemainderCount !== null)) {
+      const matchedSeries = matchingSeriesForValue(candidates, parsedNum, m[2] ?? '');
+      if (matchedSeries.size === distinctSeries.size
+        || (statedRemainderCount !== null && (matchedSeries.size === statedRemainderCount || (!isPeakClause && matchedSeries.size >= statedRemainderCount)))) {
+        accepted.add(m.index);
+        continue;
+      }
+    }
+    return null;
   }
   return accepted;
 }
@@ -806,13 +1006,37 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
   const targetsWithBytes = allTargets.filter(t => t.bytes.length > 0);
   const targetsWithSessions = allTargets.filter(t => t.sessionsCount !== null);
   const targetsWithFaults = allTargets.filter(t => t.positiveFaults.size > 0);
-  const clauses = statement.split(CLAUSE_SPLIT).map(c => c.trim()).filter(Boolean);
+  const distinctObservedMetricIds = [...new Set(merged.observations.map(o => o.id))];
+  const uniqueMetricContext: InheritedMetricContext | undefined = distinctObservedMetricIds.length === 1
+    ? { anchors: [{ index: 0, matches: (id: string) => id === distinctObservedMetricIds[0] }] }
+    : undefined;
+  const sentences = statement.split(SENTENCE_SPLIT).map(s => s.trim()).filter(Boolean);
 
-  for (const clause of clauses) {
-    if (UNCERTAINTY_MARKER.test(clause)) continue;
-    const scopedNumbers = matchMetricAssertions(clause, merged.observations);
-    if (!scopedNumbers) return true;
-    const mentionedTargets = findMentionedTargets(clause, merged.targets);
+  for (const sentence of sentences) {
+    let inheritedContext: InheritedMetricContext | undefined;
+    const clauses = sentence.split(/[，；;]+/).map(c => c.trim()).filter(Boolean);
+    for (const clause of clauses) {
+      const ownAnchors = extractMetricAnchors(clause, merged.observations);
+      if (ownAnchors.length > 0) {
+        inheritedContext = { anchors: ownAnchors.map(a => ({ ...a, index: 0 })) };
+      }
+      if (UNCERTAINTY_MARKER.test(clause)) continue;
+      const clauseScopes = new Map<string, string>();
+      let scopedNumbers = matchMetricAssertions(clause, merged.observations, undefined, clauseScopes);
+      if (!scopedNumbers) return true;
+      if (ownAnchors.length === 0) {
+        const fallbackCtx = inheritedContext ?? uniqueMetricContext;
+        if (fallbackCtx) {
+          const inheritedMatch = matchMetricAssertions(clause, merged.observations, fallbackCtx, clauseScopes);
+          if (inheritedMatch && inheritedMatch.size > 0) {
+            scopedNumbers = inheritedMatch;
+          }
+        }
+      }
+      if (inheritedContext && clauseScopes.size > 0) {
+        inheritedContext = { ...inheritedContext, scopes: new Map(clauseScopes) };
+      }
+      const mentionedTargets = findMentionedTargets(clause, merged.targets);
     const isRespectively = /(?:分别|依次|respectively)/i.test(clause);
     const resolveOwner = (index: number, ordinal: number, totalValues: number): ScopedTargetInfo | null => {
       if (mentionedTargets.length === 0) return null;
@@ -828,7 +1052,8 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
     for (const rule of FAULT_PATTERNS) {
       const match = rule.claim.exec(clause);
       if (!match) continue;
-      const negated = isNegatedBefore(clause, match.index);
+      const negated = isNegatedBefore(clause, match.index)
+        || POST_EMPTY_MARKER.test(clause.slice(match.index + match[0].length));
       if (negated) {
         if (mentionedTargets.length > 0) {
           if (mentionedTargets.some(t => t.info.positiveFaults.has(rule.kind))) return true;
@@ -892,9 +1117,15 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
     const edgeMatches = [...clause.matchAll(/(\d+)\s*条(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)/g)];
     for (let i = 0; i < edgeMatches.length; i++) {
       const m = edgeMatches[i];
+      const val = Number(m[1]);
       const owner = resolveOwner(m.index ?? 0, i, edgeMatches.length);
-      const expected = owner?.waitEdgesCount ?? merged.waitEdgesCount;
-      if (expected !== null && Number(m[1]) !== expected) return true;
+      if (owner?.waitEdgesCount !== null && owner?.waitEdgesCount !== undefined) {
+        if (val !== owner.waitEdgesCount) return true;
+      } else if (merged.waitEdgesCounts.size > 0) {
+        if (!merged.waitEdgesCounts.has(val)) return true;
+      } else if (merged.waitEdgesCount !== null && val !== merged.waitEdgesCount) {
+        return true;
+      }
     }
     const waiterMatches = [
       ...clause.matchAll(/(\d+)\s*个(?:请求|会话|事务|连接|线程)?(?:被[^，。；\n]{0,12}(?:阻塞|等待|锁住)|正在(?:阻塞|等待)|处于(?:阻塞|等待))/g),
@@ -902,17 +1133,25 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
     ];
     for (let i = 0; i < waiterMatches.length; i++) {
       const m = waiterMatches[i];
+      const val = Number(m[1]);
       const owner = resolveOwner(m.index ?? 0, i, waiterMatches.length);
-      const expected = owner?.waitersCount ?? merged.waitersCount;
-      if (expected !== null && Number(m[1]) !== expected) return true;
+      if (owner?.waitersCount !== null && owner?.waitersCount !== undefined) {
+        if (val !== owner.waitersCount) return true;
+      } else if (merged.waitersCounts.size > 0) {
+        if (!merged.waitersCounts.has(val)) return true;
+      } else if (merged.waitersCount !== null && val !== merged.waitersCount) {
+        return true;
+      }
     }
-    const sessionMatches = [...clause.matchAll(/(?:会话(?:总数|数)?(?:为|是)\s*(\d+)|共\s*(\d+)\s*个会话|(\d+)\s*个会话中|有\s*(\d+)\s*个会话)/g)];
+    const sessionMatches = [...clause.matchAll(/(?:会话(?:总数|数)?(?:为|是)\s*(\d+)|共(?:有)?\s*(\d+)\s*个会话|(\d+)\s*个会话中|有\s*(\d+)\s*个会话)/g)];
     for (let i = 0; i < sessionMatches.length; i++) {
       const m = sessionMatches[i];
       const val = Number(m[1] ?? m[2] ?? m[3] ?? m[4]);
       const owner = resolveOwner(m.index ?? 0, i, sessionMatches.length);
       if (owner && owner.sessionsCount !== null) {
         if (val !== owner.sessionsCount) return true;
+      } else if (merged.sessionsCounts.size > 0) {
+        if (!merged.sessionsCounts.has(val)) return true;
       } else if (merged.sessionsCount !== null) {
         if (val !== merged.sessionsCount) return true;
       } else if (mentionedTargets.length === 0 && targetsWithSessions.length > 0 && hasUnrecognizedTargetSubject(clause, m.index ?? 0)) {
@@ -940,6 +1179,18 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
     }
     const remainingNums = [...scrubbed.matchAll(/(?<![a-zA-Z0-9_:-])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(%?)(?![a-zA-Z0-9_-])/g)];
     const globalNumbers = [...merged.numbers];
+    const observedSeriesCounts = new Set<number>();
+    if (merged.observations.length > 0) {
+      const seriesByMetric = new Map<string, Set<string>>();
+      for (const obs of merged.observations) {
+        const set = seriesByMetric.get(obs.id) ?? new Set<string>();
+        set.add(obs.series);
+        seriesByMetric.set(obs.id, set);
+      }
+      for (const set of seriesByMetric.values()) {
+        if (set.size > 1) observedSeriesCounts.add(set.size);
+      }
+    }
     for (let i = 0; i < remainingNums.length; i++) {
       const m = remainingNums[i];
       const n = parseNumericToken(m[1]);
@@ -948,6 +1199,10 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       // Ignore numeric path segments such as `/run/user/991` that appear inside a path token.
       const matchStart = m.index ?? 0;
       if (scopedNumbers.has(matchStart) || scopedNumbers.has(matchStart - 1) && scrubbed[matchStart - 1] === '-') continue;
+      if (!isPct && Number.isInteger(n) && observedSeriesCounts.has(n)
+        && DIMENSION_CARDINALITY_AFTER.test(clause.slice(matchStart + m[0].length))) continue;
+      if (!isPct && Number.isInteger(n) && merged.observedPointCounts.has(n)
+        && POINT_COUNT_AFTER.test(clause.slice(matchStart + m[0].length))) continue;
       const beforeChar = matchStart > 0 ? scrubbed[matchStart - 1] : '';
       if (beforeChar === '/' && matchStart >= 2 && /[a-zA-Z_-]/.test(scrubbed[matchStart - 2])) continue;
       const owner = resolveOwner(matchStart, i, remainingNums.length);
@@ -957,6 +1212,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
         if (!isGroundedInPool(n, globalNumbers, isPct)) return true;
       }
     }
+  }
   }
   return false;
 }

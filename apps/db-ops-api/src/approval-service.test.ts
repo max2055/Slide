@@ -1,6 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import crypto from 'crypto';
-import { hashApprovalTargetIdentity } from './security/approval-execution-authorizer.js';
+import {
+  hashApprovalTargetIdentity,
+  resolveEffectiveTargetDatabase,
+  targetDatabaseMatches,
+} from './security/approval-execution-authorizer.js';
 import { actorContextService } from './auth/actor-context.js';
 
 // Mock pool as hoisted variable so factory functions can access it
@@ -29,7 +33,7 @@ vi.mock('./llm-service', () => ({
   },
 }));
 
-import { approvalService } from './approval-service.js';
+import { approvalService, evaluateSqlWritePolicy } from './approval-service.js';
 import { databaseService } from './database-service.js';
 import { dbConnection } from './db-connection.js';
 import { sqlExecutor } from './sql-executor.js';
@@ -466,16 +470,16 @@ describe('ApprovalService', () => {
       expect(res.risk_level).toBe('high');
     });
 
-    it('P0-A/B/C: fails closed when driver write gate is off, metadata query fails, binding is missing, or permission is revoked post-claim', async () => {
-      // P0-A: driver gate unset blocks human review execution before claim
-      delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+    it('P0-A/B/C: fails closed when restrictive driver override disables writes, metadata query fails, binding is missing, or permission is revoked post-claim', async () => {
+      // P0-A: explicit restrictive driver override blocks human review execution before claim
+      process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'none';
       mockPool.execute.mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'UPDATE x SET y = 1', status: 'pending', target_identity_hash: DEFAULT_TARGET_HASH }]] as any);
       const gateDenied = await approvalService.reviewRequest(1, { action: 'approve', reviewed_by: 1, execute_after_approve: true });
       expect(gateDenied).toMatchObject({ success: false, error: 'SQL_WORKBENCH_WRITE_DISABLED' });
       expect(sqlExecutor.executeSql).not.toHaveBeenCalled();
 
       // P0-B: metadata failure on submitForApproval throws instead of creating unbound approval
-      process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'mysql';
+      delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
       mockPool.query.mockRejectedValueOnce(new Error('db metadata unavailable'));
       await expect(approvalService.submitForApproval({ instance_id: 1, sql_text: 'UPDATE x SET y = 1', submitted_by: 1 }))
         .rejects.toThrow('SQL_TARGET_IDENTITY_UNAVAILABLE');
@@ -562,6 +566,22 @@ describe('ApprovalService', () => {
         sql_text: 'UPDATE tickets SET archived = 1',
         submitted_by: 1,
       })).rejects.toThrow('SQL_TARGET_IDENTITY_DRIFT');
+
+      // Stage-3 S3-ORA-03: Oracle default target binds username schema (not SERVICE_NAME)
+      expect(resolveEffectiveTargetDatabase('oracle', 'orcl', 'slide_user', undefined)).toBe('SLIDE_USER');
+      expect(resolveEffectiveTargetDatabase('oracle', 'orcl', 'slide_user', 'APP_SCHEMA')).toBe('APP_SCHEMA');
+      expect(targetDatabaseMatches('oracle', 'slide_user', 'SLIDE_USER')).toBe(true);
+      expect(targetDatabaseMatches('mysql', 'review_a', 'Review_A')).toBe(false);
+
+      // Stage-3 S3-PG-01: PostgreSQL 2-part schema.table write allowed for bound DB; 3-part cross-DB rejected
+      expect(evaluateSqlWritePolicy("INSERT INTO public.tickets (id, note) VALUES (1, 'ok')", 'postgresql', 'postgres')).toMatchObject({
+        eligibleLowRiskPolicy: true,
+        deterministicRisk: 'low',
+      });
+      expect(evaluateSqlWritePolicy("INSERT INTO other_db.public.tickets (id, note) VALUES (1, 'ok')", 'postgresql', 'postgres')).toMatchObject({
+        eligibleLowRiskPolicy: false,
+        reason: 'QUALIFIED_TARGET_DATABASE_MISMATCH',
+      });
     });
   });
 });

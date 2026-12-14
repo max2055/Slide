@@ -77,3 +77,127 @@ it('accepts one JSON code fence but rejects prose or trailing text around it', (
   expect(modelAnalysis('```json\n' + json + '\n```\n以上。', evidence)).toBeNull();
   expect(modelAnalysis('```json\n' + json + '\n```\n```', evidence)).toBeNull();
 });
+
+describe('Stage 2 E3 model-analysis grounding regressions', () => {
+  it('accepts truthful negation & post-positioned emptiness on lock_wait_chains while rejecting positive fabrication', () => {
+    const evidence = [{
+      id: 'ev-mysql-a',
+      metadata_json: { source: 'tool:read_mysql_activity' },
+      raw_json: {
+        success: true,
+        data: {
+          session_states: [{ state: 'Sleep', count: 12 }],
+          active_transactions: [],
+          lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true },
+        },
+      },
+    }];
+    const check = (statement: string) => modelAnalysis(JSON.stringify({
+      analysisVersion: 1,
+      summary: '已核对实时快照。',
+      claims: [{ statement, supportingToolCallIds: ['read_mysql_activity'], contradictingToolCallIds: [] }],
+      hypotheses: [],
+      unresolvedQuestions: [],
+      recommendations: [],
+    }), evidence);
+    expect(check('当前共 12 个 Sleep 会话，lock_wait_chains 的 edges 和 root_blockers 均为空。')).not.toBeNull();
+    expect(check('现场快照未观察到锁等待，且未提供连接池配置。')).not.toBeNull();
+    expect(check('缺少锁等待证据，不能确认故障。')).not.toBeNull();
+    // Positive lock-blocking fabrication MUST still be rejected!
+    expect(check('当前存在行锁等待阻塞。')).toBeNull();
+  });
+
+  it('grounds comma-separated HertzBeat follow-on clauses and multi-series dimension cardinality without allowing cross-metric leakage', () => {
+    const baseTime = Date.parse('2026-11-29T04:20:00.000Z');
+    const series50 = Array.from({ length: 50 }, (_, idx) => ({
+      dimension: idx === 16 ? 'db_orders_17' : `db_normal_${String(idx + 1).padStart(2, '0')}`,
+      points: idx === 16
+        ? [{ time: baseTime, value: 4 }, { time: baseTime + 300_000, value: 16 }, { time: baseTime + 600_000, value: 3 }]
+        : [{ time: baseTime, value: 4 }, { time: baseTime + 300_000, value: 4 }],
+    }));
+    const evidence = [{
+      id: 'ev-hb-50',
+      metadata_json: { source: 'tool:query_metrics' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat',
+          resource: { type: 'instance', id: 101 },
+          metrics: [{
+            id: 'mysql.threads.connected',
+            unit: 'count',
+            status: 'available',
+            dimension: { id: 'db_name' },
+            series: series50,
+          }],
+        },
+      },
+    }];
+    const check = (statement: string) => modelAnalysis(JSON.stringify({
+      analysisVersion: 1,
+      summary: '已核对 50 个库的历史连接曲线。',
+      claims: [{ statement, supportingToolCallIds: ['query_metrics'], contradictingToolCallIds: [] }],
+      hypotheses: [],
+      unresolvedQuestions: [],
+      recommendations: [],
+    }), evidence);
+    expect(check('历史指标 mysql.threads.connected（instance:101）返回 50 个库维度，db_orders_17 在 2026-11-29T04:25:00Z 峰值为 16 count，2026-11-29T04:30:00Z 为 3 count，其余 49 个返回维度峰值均为 4 count。')).not.toBeNull();
+    expect(check('历史指标 mysql.threads.connected 返回 50 个库维度；其中 db_orders_17 于 04:25Z 峰值 16（epoch ms 1795926300000），各库仅 2 个采样点，其余 49 维峰值 4。')).not.toBeNull();
+    // Fabricated series count (60), fabricated remainder value (99), fabricated sample (99), fabricated point count (9), or fabricated epoch ms MUST still be rejected!
+    expect(check('历史指标 mysql.threads.connected 返回 60 个库维度。')).toBeNull();
+    expect(check('历史指标 mysql.threads.connected 其余 49 个返回维度峰值均为 99 count。')).toBeNull();
+    expect(check('历史指标 mysql.threads.connected 在 db_orders_17 为 16 count，2026-11-29T04:30:00Z 为 99 count。')).toBeNull();
+    expect(check('历史指标 mysql.threads.connected 各库仅 9 个采样点。')).toBeNull();
+    expect(check('历史指标 mysql.threads.connected 在 epoch ms 1799999999999 峰值为 16。')).toBeNull();
+  });
+
+  it('grounds summed session_states counts and multi-snapshot lock_wait_chains object negation without permitting fabrication', () => {
+    const evidence = [
+      {
+        id: 'ev-hist',
+        metadata_json: { source: 'tool:call_hist', summary: 'historical lock snapshot' },
+        raw_document: JSON.stringify({
+          success: true,
+          data: {
+            resource: { type: 'instance', id: 101 },
+            hertzBeatSnapshot: {
+              authorizedHistoricalSnapshot: {
+                waiting_transactions: 5,
+                wait_edges: 15,
+                trx_state: 'LOCK WAIT',
+              },
+            },
+          },
+        }),
+      },
+      {
+        id: 'ev-now',
+        metadata_json: { source: 'tool:call_now', summary: 'current activity' },
+        raw_document: JSON.stringify({
+          success: true,
+          data: {
+            instanceId: 101,
+            source: 'database_direct',
+            rows: Array.from({ length: 7 }, (_, i) => ({ session_id: `w${i + 1}`, command: 'Query' })),
+            session_states: [
+              { command: 'Query', session_count: 7 },
+              { command: 'Sleep', session_count: 1 },
+            ],
+            lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true },
+          },
+        }),
+      },
+    ];
+    const check = (statement: string) => modelAnalysis(JSON.stringify({
+      analysisVersion: 1,
+      summary: statement,
+      claims: [{ statement, supportingToolCallIds: ['call_hist', 'call_now'], contradictingToolCallIds: [] }],
+      hypotheses: [],
+      unresolvedQuestions: [],
+      recommendations: [],
+    }), evidence);
+    expect(check('历史快照有 5 个等待事务和 15 条等待边，当前快照共有 8 个会话且 lock_wait_chains 无等待边和根阻塞者，当前快照无锁等待。')).not.toBeNull();
+    expect(check('当前快照共有 42 个会话。')).toBeNull();
+    expect(check('历史快照有 99 条等待边。')).toBeNull();
+  });
+});

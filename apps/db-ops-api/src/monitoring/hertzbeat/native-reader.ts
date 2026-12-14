@@ -649,12 +649,19 @@ export function createNativeHertzBeatReader(options: {
     if (!binding || (absolute && binding.monitorId !== args.monitorId)) return invalid();
     const metric = metrics(binding.app, args.group).find(value => value.field === args.field && value.history);
     if (!metric) return invalid();
-    const interval = absolute ? '1d' : readRange(args.range);
     const start = absolute ? integer(args.startMs) : 0;
     const end = absolute ? integer(args.endMs) : Number.MAX_SAFE_INTEGER;
     if (absolute && (end < start || end - start > dayMs)) return invalid();
+    const maxAbsoluteLookbackMs = hertzBeatMetricRanges['12w'];
+    const lookbackMs = absolute ? Math.max(0, now() - start) : 0;
+    const interval: HertzBeatMetricRange = !absolute
+      ? readRange(args.range)
+      : lookbackMs <= hertzBeatMetricRanges['1d'] ? '1d'
+      : lookbackMs <= hertzBeatMetricRanges['1w'] ? '1w'
+      : lookbackMs <= hertzBeatMetricRanges['4w'] ? '4w'
+      : '12w';
     const resultIdentity = { app: binding.app, instance: binding.monitorInstance, metrics: metric.group, field: { name: metric.field, type: 0 } };
-    if (!duckdb || (absolute && (start <= now() - dayMs || end > now()))) {
+    if (!duckdb || (absolute && (lookbackMs > maxAbsoluteLookbackMs || end > now()))) {
       if (!absolute) throw new Error('HERTZBEAT_HISTORY_UNSUPPORTED');
       return { ...resultIdentity, coverage: 'unsupported', values: {} };
     }

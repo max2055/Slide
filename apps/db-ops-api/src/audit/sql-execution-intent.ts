@@ -8,6 +8,8 @@ import {
   authorizeApprovedSqlExecution,
   hashApprovalTargetIdentity,
   isSqlWorkbenchWriteEnabled,
+  resolveEffectiveTargetDatabase,
+  targetDatabaseMatches,
   type ApprovalExecutionGrant,
 } from '../security/approval-execution-authorizer.js';
 
@@ -85,15 +87,27 @@ export class SqlExecutionIntentStore {
       if (!isSqlWorkbenchWriteEnabled(String(inst.db_type || ''))) {
         throw new Error('SQL_WORKBENCH_WRITE_DISABLED');
       }
-      const effectiveDatabase = command.database || inst.database_name || null;
-      if (command.liveTargetDatabase && effectiveDatabase && command.liveTargetDatabase !== effectiveDatabase) {
+      const effectiveDatabase = resolveEffectiveTargetDatabase(
+        inst.db_type,
+        inst.database_name,
+        inst.username,
+        command.database,
+      );
+      if (
+        command.liveTargetDatabase
+        && effectiveDatabase
+        && !targetDatabaseMatches(inst.db_type, command.liveTargetDatabase, effectiveDatabase)
+      ) {
         throw new Error('SQL_TARGET_IDENTITY_DRIFT');
       }
       const referencedDbs = extractSqlReferencedDatabases(command.sql, String(inst.db_type || 'mysql'));
       if (referencedDbs.length > 1) {
         throw new Error('SQL_TARGET_DATABASE_MISMATCH');
       }
-      if (referencedDbs.length === 1 && (!effectiveDatabase || referencedDbs[0] !== effectiveDatabase)) {
+      if (
+        referencedDbs.length === 1
+        && (!effectiveDatabase || !targetDatabaseMatches(inst.db_type, referencedDbs[0], effectiveDatabase))
+      ) {
         throw new Error('SQL_TARGET_DATABASE_MISMATCH');
       }
       const liveIdentityHash = hashApprovalTargetIdentity({
