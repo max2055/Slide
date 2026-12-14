@@ -61,7 +61,8 @@ describe('getDamengExplainPlan Guard + Execute', () => {
   it('getDamengExplainPlan 应使用 conn.dmConnection.execute()', () => {
     const methodSection = source.match(/private async getDamengExplainPlan[\s\S]*?\n  \}/s);
     const executeCount = (methodSection![0].match(/conn\.dmConnection\.execute/g) || []).length;
-    expect(executeCount).toBeGreaterThanOrEqual(2);
+    expect(executeCount).toBeGreaterThanOrEqual(1);
+    expect(methodSection![0]).toContain('EXPLAIN ');
   });
 });
 

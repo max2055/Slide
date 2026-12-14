@@ -81,7 +81,7 @@ afterEach(() => {
 });
 
 it('returns the per-item batch receipt and never writes a batch with an out-of-scope member', async () => {
-  process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'mysql';
+  delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
   const { fastify, approvalService, access, results } = await setup();
   try {
     const review = (ids: number[]) => fastify.inject({
@@ -104,8 +104,8 @@ it('returns the per-item batch receipt and never writes a batch with an out-of-s
     expect(denied.json()).toEqual({ error: '无权访问该审批请求' });
     expect(approvalService.batchReview).toHaveBeenCalledOnce();
 
-    // P0 A: when driver write gate is off, batch approve with execute_ids must be rejected before batchReview
-    delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+    // When an explicit restrictive override disables driver writes, batch approve with execute_ids is rejected before batchReview
+    process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'none';
     const blocked = await review([2, 3]);
     expect(blocked.statusCode).toBe(403);
     expect(blocked.json()).toMatchObject({ reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED' });

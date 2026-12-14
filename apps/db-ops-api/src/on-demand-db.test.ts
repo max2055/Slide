@@ -225,8 +225,16 @@ describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy',
       }
     });
 
-    it('gates workbench writes off by default per driver, executes only low-risk INSERT when explicitly opted in, and fails closed on policy audit errors', async () => {
-      expect(isSqlWorkbenchWriteEnabled('mysql', {})).toBe(false);
+    it('authorizes verified SQL drivers by default without env var, denies unsupported types, honors explicit restrictive overrides, and fails closed on policy audit errors', async () => {
+      expect(isSqlWorkbenchWriteEnabled('mysql', {})).toBe(true);
+      expect(isSqlWorkbenchWriteEnabled('postgresql', {})).toBe(true);
+      expect(isSqlWorkbenchWriteEnabled('oracle', {})).toBe(true);
+      expect(isSqlWorkbenchWriteEnabled('dameng', {})).toBe(true);
+      expect(isSqlWorkbenchWriteEnabled('mongodb', {})).toBe(false);
+      expect(isSqlWorkbenchWriteEnabled('mongodb', { SLIDE_SQL_WORKBENCH_WRITE_DRIVERS: 'mongodb' })).toBe(false);
+      expect(isSqlWorkbenchWriteEnabled('redis', {})).toBe(false);
+      expect(isSqlWorkbenchWriteEnabled('elasticsearch', {})).toBe(false);
+      expect(isSqlWorkbenchWriteEnabled('mysql', { SLIDE_SQL_WORKBENCH_WRITE_DRIVERS: 'none' })).toBe(false);
       expect(isSqlWorkbenchWriteEnabled('postgresql', { SLIDE_SQL_WORKBENCH_WRITE_DRIVERS: 'mysql' })).toBe(false);
       expect(isSqlWorkbenchWriteEnabled('mysql', { SLIDE_SQL_WORKBENCH_WRITE_DRIVERS: 'mysql' })).toBe(true);
 
@@ -260,9 +268,9 @@ describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy',
         requestId: 'unit-test',
       });
 
-      // Default closed: denied even for single-row INSERT when SLIDE_SQL_WORKBENCH_WRITE_DRIVERS is unset
+      // Explicit restrictive override denies even single-row INSERT when set to 'none'
       const prevDrivers = process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
-      delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+      process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'none';
       try {
         const gateClosed = await approvalService.executePolicyAuthorizedWrite({
           instance_id: 1,
@@ -276,7 +284,7 @@ describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy',
         expect(gateClosed.error).toContain('SQL_WORKBENCH_WRITE_DISABLED');
         expect(executeSpy).not.toHaveBeenCalled();
 
-        process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'mysql';
+        delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
 
         // Medium/High-risk SQL (including non-unique UPDATE) denied before DB insert or driver execution
         const denied = await approvalService.executePolicyAuthorizedWrite({

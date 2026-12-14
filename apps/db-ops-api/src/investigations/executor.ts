@@ -1145,14 +1145,30 @@ export class InvestigationExecutor {
       const baseConfiguredRuntime = storedBudget ? { contextWindowTokens: storedBudget.runtime.contextWindowTokens,
         maxTokens: storedBudget.runtime.outputTokens, summaryMaxTokens: storedBudget.runtime.summaryOutputTokens } : this.options.runtimeContext;
       // Verified large-context providers must not be squeezed into the legacy
-      // 16k window when unconfigured (16k - 10240 summary - 1024 margin leaves
-      // only 4,736 tokens and triggers CONTEXT_UNRECOVERABLE on routine multi-tool
-      // ops runs). Explicit env/stored/frozen/resumed allocations always win.
-      const configuredRuntime = !storedBudget && !frozenAllocation && !state.runtimeContext && !legacyContext
+      // 16k window or a 2048-token output cap when unconfigured (16k - 10240
+      // summary - 1024 margin leaves only 4,736 tokens, and reasoning models
+      // emitting Chinese JSON require up to 8,192 output tokens per
+      // MODEL_OUTPUT_POLICY). Explicit env/stored/frozen/resumed allocations win.
+      const verifiedOutput = modelCapabilities && modelCapabilities.source !== 'conservative-fallback'
+        ? modelCapabilities.maxOutputTokens : undefined;
+      const defaultVerifiedWindow = !storedBudget && !frozenAllocation && !state.runtimeContext && !legacyContext
         && baseConfiguredRuntime?.contextWindowTokens === undefined
         && modelCapabilities && modelCapabilities.source !== 'conservative-fallback'
         && modelCapabilities.contextWindowTokens > 16_000
-        ? { contextWindowTokens: Math.min(65_536, modelCapabilities.contextWindowTokens), ...baseConfiguredRuntime }
+        ? Math.min(65_536, modelCapabilities.contextWindowTokens)
+        : undefined;
+      const defaultVerifiedOutput = !storedBudget && !frozenAllocation && !state.runtimeContext && !legacyContext
+        && baseConfiguredRuntime?.maxTokens === undefined
+        && defaultVerifiedWindow !== undefined
+        && verifiedOutput !== undefined && verifiedOutput >= 8_192
+        ? Math.min(8_192, verifiedOutput)
+        : undefined;
+      const configuredRuntime = defaultVerifiedWindow !== undefined || defaultVerifiedOutput !== undefined
+        ? {
+            ...(defaultVerifiedWindow !== undefined ? { contextWindowTokens: defaultVerifiedWindow } : {}),
+            ...(defaultVerifiedOutput !== undefined ? { maxTokens: defaultVerifiedOutput } : {}),
+            ...baseConfiguredRuntime,
+          }
         : baseConfiguredRuntime;
       const runtimeContext = resolveInvestigationRuntime(modelCapabilities, configuredRuntime,
         frozenAllocation ? { contextWindowTokens: frozenAllocation.configuration.contextWindowTokens,

@@ -6,6 +6,7 @@ import { drainWorkers } from './src/lifecycle/drain-workers.js';
 import { registerIndexRoutes } from './src/index-routes.js';
 import { createRegisteredInstanceLoader, listDatabasesOnDemand, probeInstanceOnDemand } from './src/on-demand-db.js';
 import { evaluateSqlWritePolicy, isSqlWorkbenchWriteEnabled } from './src/approval-service.js';
+import { resolveEffectiveTargetDatabase } from './src/security/sql-target-binding.js';
 import { recordSshTrustRequest } from './src/security/ssh-trust-audit.js';
 import { SystemEventWorkflow } from './src/investigations/system-event-workflow.js';
 import { registerResourceIdentityRoutes } from './src/resources/resource-identity-routes.js';
@@ -1745,7 +1746,12 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
             error: `不允许执行该类型 SQL（${classification.reasonCode === 'UNCLASSIFIED' ? classification.commandType : classification.reasonCode}）`,
           });
         }
-        const resolvedTargetDatabase = typeof database === 'string' && database ? database : (instance.database_name || null);
+        const resolvedTargetDatabase = resolveEffectiveTargetDatabase(
+          instance.db_type,
+          instance.database_name,
+          instance.username,
+          typeof database === 'string' ? database : undefined,
+        );
         const policy = evaluateSqlWritePolicy(String(sql), instance.db_type, resolvedTargetDatabase);
         if (!isSqlWorkbenchWriteEnabled(instance.db_type)) {
           return reply.code(403).send({

@@ -165,7 +165,7 @@ describe.skipIf(!enabled)('isolated MySQL control / target fault injection', () 
     expect(await value()).toBe(0);
 
     await control.execute('UPDATE approval_requests SET target_identity_hash = ? WHERE id = 1', [targetIdentityHash()]);
-    delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+    process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'none';
     await expect(store().begin({ instanceId: 1, sql }, grant)).rejects.toThrow('SQL_WORKBENCH_WRITE_DISABLED');
     expect(await value()).toBe(0);
   });

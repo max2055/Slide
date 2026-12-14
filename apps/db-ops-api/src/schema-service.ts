@@ -306,18 +306,46 @@ class SchemaService {
     const owner = username.toUpperCase();
     const allColumns: any[] = [];
 
-    // 获取表元数据（行数、大小）
-    const tableRows = await dmConnection.execute(`
-      SELECT
-        t.OWNER, t.TABLE_NAME, t.NUM_ROWS as table_rows,
-        NVL(s.bytes, 0) as data_length,
-        c.COMMENTS as table_comment
-      FROM ALL_TABLES t
-      LEFT JOIN DBA_SEGMENTS s ON s.OWNER = t.OWNER AND s.SEGMENT_NAME = t.TABLE_NAME AND s.SEGMENT_TYPE = 'TABLE'
-      LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = t.OWNER AND c.TABLE_NAME = t.TABLE_NAME
-      WHERE t.OWNER = :owner
-      ORDER BY t.TABLE_NAME
-    `, [owner]);
+    // 获取表元数据（行数、大小）；非 DBA 账号可能无权读取 DBA_SEGMENTS（[-5504]），回退到 USER_SEGMENTS / ALL_TABLES（S3-DM-04）
+    let tableRows: any;
+    try {
+      tableRows = await dmConnection.execute(`
+        SELECT
+          t.OWNER, t.TABLE_NAME, t.NUM_ROWS as table_rows,
+          NVL(s.bytes, 0) as data_length,
+          c.COMMENTS as table_comment
+        FROM ALL_TABLES t
+        LEFT JOIN DBA_SEGMENTS s ON s.OWNER = t.OWNER AND s.SEGMENT_NAME = t.TABLE_NAME AND s.SEGMENT_TYPE = 'TABLE'
+        LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = t.OWNER AND c.TABLE_NAME = t.TABLE_NAME
+        WHERE t.OWNER = :owner
+        ORDER BY t.TABLE_NAME
+      `, [owner]);
+    } catch {
+      try {
+        tableRows = await dmConnection.execute(`
+          SELECT
+            t.OWNER, t.TABLE_NAME, t.NUM_ROWS as table_rows,
+            NVL(s.bytes, 0) as data_length,
+            c.COMMENTS as table_comment
+          FROM ALL_TABLES t
+          LEFT JOIN USER_SEGMENTS s ON s.SEGMENT_NAME = t.TABLE_NAME AND s.SEGMENT_TYPE = 'TABLE'
+          LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = t.OWNER AND c.TABLE_NAME = t.TABLE_NAME
+          WHERE t.OWNER = :owner
+          ORDER BY t.TABLE_NAME
+        `, [owner]);
+      } catch {
+        tableRows = await dmConnection.execute(`
+          SELECT
+            t.OWNER, t.TABLE_NAME, t.NUM_ROWS as table_rows,
+            0 as data_length,
+            c.COMMENTS as table_comment
+          FROM ALL_TABLES t
+          LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = t.OWNER AND c.TABLE_NAME = t.TABLE_NAME
+          WHERE t.OWNER = :owner
+          ORDER BY t.TABLE_NAME
+        `, [owner]);
+      }
+    }
 
     if (!tableRows.rows || tableRows.rows.length === 0) {
       return [];

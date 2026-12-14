@@ -1757,7 +1757,7 @@ class DatabaseService {
             const n = row[4] as string;
             if (!schemaMap.has(s)) schemaMap.set(s, new Map());
             if (!schemaMap.get(s)!.has(t)) schemaMap.get(s)!.set(t, []);
-            schemaMap.get(s)!.get(t)!.push({ name: c, type, nullable: n === 'YES' });
+            schemaMap.get(s)!.get(t)!.push({ name: c, type, nullable: n === 'Y' || n === 'YES' });
           }
           return [...schemaMap].map(([schema, tables]) => ({
             schema,
@@ -1779,7 +1779,7 @@ class DatabaseService {
             const n = String(row[4] || '');
             if (!schemaMap.has(s)) schemaMap.set(s, new Map());
             if (!schemaMap.get(s)!.has(t)) schemaMap.get(s)!.set(t, []);
-            schemaMap.get(s)!.get(t)!.push({ name: c, type, nullable: n === 'YES' });
+            schemaMap.get(s)!.get(t)!.push({ name: c, type, nullable: n === 'Y' || n === 'YES' });
           }
           return [...schemaMap].map(([schema, tables]) => ({
             schema,
@@ -1968,6 +1968,37 @@ class DatabaseService {
             return { plan: { error: error.message }, db_type: 'postgresql' };
           }
         });
+      } else if (dbType === 'oracle' && conn.oracleConnection) {
+        let restoreSchema: string | null = null;
+        const connection = conn.oraclePool ? await conn.oraclePool.getConnection() : conn.oracleConnection;
+        try {
+          if (selectedDatabase) {
+            if (/[\0\r\n]/.test(selectedDatabase)) throw new Error('Schema 名称无效');
+            const current = await connection.execute(
+              "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL",
+              [],
+              { maxRows: 1, autoCommit: false },
+            );
+            const firstRow = current?.rows?.[0];
+            const currentVal = Array.isArray(firstRow) ? firstRow[0] : firstRow ? Object.values(firstRow)[0] : null;
+            restoreSchema = typeof currentVal === 'string' && currentVal.trim() ? currentVal.trim() : null;
+            if (!restoreSchema || restoreSchema.toUpperCase() !== selectedDatabase.toUpperCase()) {
+              await connection.execute(`ALTER SESSION SET CURRENT_SCHEMA = "${selectedDatabase.replace(/"/g, '""')}"`, [], { autoCommit: false });
+            }
+          }
+          const textPlan = await this.getOracleExplainPlan({ ...conn, oracleConnection: connection, oraclePool: undefined }, safeSql);
+          if (!textPlan || textPlan.startsWith('获取执行计划失败：') || textPlan.startsWith('执行计划无法生成：')) {
+            return { plan: { error: textPlan || '获取 Oracle 执行计划失败' }, db_type: 'oracle' };
+          }
+          return { plan: { query_plan: { operation: 'EXPLAIN', text: textPlan } }, db_type: 'oracle' };
+        } catch (error: any) {
+          return { plan: { error: error.message }, db_type: 'oracle' };
+        } finally {
+          if (restoreSchema && selectedDatabase && restoreSchema.toUpperCase() !== selectedDatabase.toUpperCase()) {
+            await connection.execute(`ALTER SESSION SET CURRENT_SCHEMA = "${restoreSchema.replace(/"/g, '""')}"`, [], { autoCommit: false }).catch(() => undefined);
+          }
+          if (conn.oraclePool) await connection.close().catch(() => undefined);
+        }
       } else if (dbType === 'dameng' && conn.dmConnection) {
         let restoreSchema: string | null = null;
         try {
@@ -1984,6 +2015,9 @@ class DatabaseService {
             await conn.dmConnection.execute(`SET SCHEMA "${selectedDatabase.replace(/"/g, '""')}"`, [], { autoCommit: true });
           }
           const textPlan = await this.getDamengExplainPlan(conn, safeSql);
+          if (!textPlan || textPlan.startsWith('获取执行计划失败：') || textPlan.startsWith('执行计划仅支持')) {
+            return { plan: { error: textPlan || '获取达梦执行计划失败' }, db_type: 'dameng' };
+          }
           return { plan: { query_plan: { operation: 'EXPLAIN', text: String(textPlan) } }, db_type: 'dameng' };
         } catch (error: any) {
           return { plan: { error: error.message }, db_type: 'dameng' };
@@ -2079,11 +2113,13 @@ class DatabaseService {
       const previousCallTimeout = connection.callTimeout;
       try {
         connection.callTimeout = EXPLAIN_TIMEOUT_MS;
-        const planId = `P${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+        const planId = `P${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`.replace(/[^A-Za-z0-9_]/g, '');
 
         try {
           await connection.execute(`DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = :id`, [planId]);
-          await connection.execute(`EXPLAIN PLAN SET STATEMENT_ID = :id FOR ${sql}`, [planId]);
+          // Oracle forbids bind variables in EXPLAIN PLAN SET STATEMENT_ID = '...' (ORA-01036).
+          // planId is internally generated and strictly alphanumeric.
+          await connection.execute(`EXPLAIN PLAN SET STATEMENT_ID = '${planId}' FOR ${sql}`);
         } catch (planTableError) {
           const msg = (planTableError as Error).message || '';
           if (msg.includes('ORA-00942') || msg.includes('PLAN_TABLE') || msg.includes('table or view does not exist')) {
@@ -2132,32 +2168,32 @@ class DatabaseService {
           return '执行计划仅支持 SELECT / WITH 查询';
         }
 
-        // 达梦数据库使用类似 Oracle 的方式
-        const planId = `PLAN_${Date.now()}`;
-
-        // 清空之前的执行计划
-        await conn.dmConnection.execute(`DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = :id`, [planId]);
-
-        // 解释 SQL 语句
-        await conn.dmConnection.execute(`EXPLAIN PLAN SET STATEMENT_ID = :id FOR ${sql}`, [planId]);
-
-        // 获取格式化的执行计划
-        const result = await conn.dmConnection.execute(`
-          SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY(null, :id, 'ALL'))
-        `, [planId]);
+        // DM8 natively executes `EXPLAIN <query>` and returns the formatted plan string
+        // in dmdb's wire-protocol `lastExecInfo.explain` (or `result.rows` in future versions)
+        // without requiring Oracle's PLAN_TABLE / STATEMENT_ID / DBMS_XPLAN (S3-DM-01).
+        const dmConn = conn.dmConnection as any;
+        const result = await conn.dmConnection.execute(`EXPLAIN ${sql}`);
+        const wireExplain = typeof dmConn?.lastExecInfo?.explain === 'string'
+          ? dmConn.lastExecInfo.explain.trim()
+          : '';
 
         let output = '达梦数据库执行计划:\n';
         output += '='.repeat(80) + '\n';
 
-        for (const row of result.rows) {
-          const planLine = row[0] as string || (row as any).PLAN_TABLE_OUTPUT as string;
-          if (planLine) {
-            output += planLine + '\n';
+        if (wireExplain) {
+          output += wireExplain + '\n';
+        } else if (Array.isArray(result?.rows) && result.rows.length > 0) {
+          for (const row of result.rows) {
+            const planLine = Array.isArray(row)
+              ? row.filter((v: unknown) => v !== null && v !== undefined).map(String).join(' ')
+              : (row as any).PLAN_TABLE_OUTPUT || Object.values(row as Record<string, unknown>).map(String).join(' ');
+            if (planLine) {
+              output += planLine + '\n';
+            }
           }
+        } else {
+          return '获取执行计划失败：达梦未返回执行计划文本';
         }
-
-        // 清理执行计划
-        await conn.dmConnection.execute(`DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = :id`, [planId]);
 
         return output;
       } catch (error) {
@@ -2750,8 +2786,19 @@ class DatabaseService {
         return (res.rows || []).map((r: any) => String(Array.isArray(r) ? r[0] : r.USERNAME)).filter(Boolean);
       }
       if (conn.db_type === 'dameng' && conn.dmConnection) {
-        const res = await conn.dmConnection.execute("SELECT NAME FROM SYS.SYSOBJECTS WHERE TYPE$='SCH' ORDER BY NAME");
-        return (res.rows || []).map((r: any) => String(Array.isArray(r) ? r[0] : r.NAME)).filter(Boolean);
+        try {
+          const res = await conn.dmConnection.execute("SELECT NAME FROM SYS.SYSOBJECTS WHERE TYPE$='SCH' ORDER BY NAME");
+          return (res.rows || []).map((r: any) => String(Array.isArray(r) ? r[0] : r.NAME)).filter(Boolean);
+        } catch {
+          // Non-DBA Dameng accounts lack SELECT on SYS.SYSOBJECTS ([-5504]); fall back to ALL_USERS / CURRENT_SCHEMA (S3-DM-02).
+          try {
+            const res = await conn.dmConnection.execute('SELECT USERNAME AS NAME FROM ALL_USERS ORDER BY USERNAME');
+            const names = (res.rows || []).map((r: any) => String(Array.isArray(r) ? r[0] : r.NAME)).filter(Boolean);
+            if (names.length > 0) return names;
+          } catch { /* fall through to current schema */ }
+          const cur = await conn.dmConnection.execute("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') AS NAME FROM DUAL");
+          return (cur.rows || []).map((r: any) => String(Array.isArray(r) ? r[0] : r.NAME)).filter(Boolean);
+        }
       }
       return [];
     }, 'listDatabases');

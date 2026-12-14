@@ -14,6 +14,10 @@ import {
   isSqlWorkbenchWriteEnabled,
   type ApprovalExecutionGrant,
 } from './security/approval-execution-authorizer.js';
+import {
+  resolveEffectiveTargetDatabase,
+  targetDatabaseMatches,
+} from './security/sql-target-binding.js';
 import { securityEventService } from './security/security-event-service.js';
 import { withInstanceExecutionLock } from './instance-execution-lock.js';
 
@@ -282,9 +286,30 @@ function isMysqlInstanceIsolated(error: unknown): boolean {
   return Boolean(error && typeof error === 'object' && (error as { code?: string }).code === 'MYSQL_INSTANCE_ISOLATED');
 }
 
-/** Driver receipt for a PostgreSQL mutation. Never inferred from error text. */
+/** Driver receipt for a PostgreSQL or Oracle mutation. Never inferred from arbitrary error text. */
 type PgReceipt = 'not_executed' | 'rolled_back' | 'unknown';
 const pgReceiptTag = Symbol('pgReceipt');
+
+const ORACLE_AMBIGUOUS_ERROR_NUMS = new Set([
+  28, 31, 1013, 1089, 1090, 1092, 2396, 3113, 3114, 3135, 3156, 24324, 24338, 28547,
+]);
+
+/**
+ * True only when node-oracledb reports a synchronous server-side ORA error code
+ * (not a client/driver NJS/DPI failure, timeout, cancel, kill, or TNS transport break)
+ * where Oracle guarantees the rejected DDL statement did not commit.
+ */
+function isOracleDeterministicStatementRejection(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = String((error as { code?: unknown }).code ?? '');
+  if (/^(NJS|DPI)-/i.test(code)) return false;
+  const errorNum = (error as { errorNum?: unknown }).errorNum;
+  if (typeof errorNum !== 'number' || !Number.isSafeInteger(errorNum) || errorNum <= 0) return false;
+  if (ORACLE_AMBIGUOUS_ERROR_NUMS.has(errorNum)) return false;
+  if (errorNum >= 12150 && errorNum <= 12699) return false;
+  if (errorNum >= 25401 && errorNum <= 25409) return false;
+  return true;
+}
 
 function tagPgReceipt(error: unknown, receipt: PgReceipt): void {
   if (error && typeof error === 'object') {
@@ -827,7 +852,12 @@ class SqlExecutor {
             port: inst.port,
             username: inst.username,
             instanceDefaultDatabase: inst.database_name || null,
-            effectiveDatabase: context.database || inst.database_name || null,
+            effectiveDatabase: resolveEffectiveTargetDatabase(
+              inst.db_type,
+              inst.database_name,
+              inst.username,
+              context.database,
+            ),
           });
         } catch {
           return false;
@@ -957,7 +987,12 @@ class SqlExecutor {
           sql,
           database: context?.database,
           userId: context?.userId,
-          liveTargetDatabase: context?.database || conn?.config?.database || null,
+          liveTargetDatabase: resolveEffectiveTargetDatabase(
+            conn.db_type,
+            conn.config?.database,
+            conn.config?.user,
+            context?.database,
+          ),
         },
         context!.approvalGrant!,
       );
@@ -972,7 +1007,7 @@ class SqlExecutor {
       }
     }
     let targetAcknowledged = false;
-    let oracleRollbackAcknowledged = false;
+    let oracleReceipt: PgReceipt | undefined;
     try {
       let result: { rows?: unknown; fields?: unknown; affectedRows?: unknown };
       const isReadOnly = reclassification.commandType === 'read';
@@ -1165,11 +1200,13 @@ class SqlExecutor {
               const firstRow = current?.rows?.[0];
               const currentVal = Array.isArray(firstRow) ? firstRow[0] : firstRow ? Object.values(firstRow)[0] : null;
               restoreOracleSchema = typeof currentVal === 'string' && currentVal.trim() ? currentVal.trim() : null;
-              await oracleConnection.execute(
-                `ALTER SESSION SET CURRENT_SCHEMA = "${oracleSelectedSchema.replace(/"/g, '""')}"`,
-                [],
-                { autoCommit: false },
-              );
+              if (!restoreOracleSchema || !targetDatabaseMatches('oracle', restoreOracleSchema, oracleSelectedSchema)) {
+                await oracleConnection.execute(
+                  `ALTER SESSION SET CURRENT_SCHEMA = "${oracleSelectedSchema.replace(/"/g, '""')}"`,
+                  [],
+                  { autoCommit: false },
+                );
+              }
             }
             if (isReadOnly) {
               await oracleConnection.execute('SET TRANSACTION READ ONLY', [], { autoCommit: false });
@@ -1197,16 +1234,29 @@ class SqlExecutor {
                 });
             return { rows, fields, affectedRows: oracleResult.rowsAffected };
           } catch (error) {
+            if (!statementSent) {
+              oracleReceipt = 'not_executed';
+            }
             if (readOnlyTransaction || isDml) {
               try {
                 await oracleConnection.rollback();
                 // A rollback after COMMIT was sent says nothing about that commit.
-                oracleRollbackAcknowledged = isDml && statementSent && !commitAttempted;
+                if (isDml && statementSent && !commitAttempted) {
+                  oracleReceipt = 'rolled_back';
+                }
               } catch { /* A missing rollback receipt stays unknown. */ }
+            } else if (!isReadOnly && statementSent && !commitAttempted && isOracleDeterministicStatementRejection(error)) {
+              // Oracle rejected the DDL synchronously on the server (e.g. ORA-01031 / ORA-00955)
+              // without transport loss or timeout, so no dictionary commit occurred.
+              oracleReceipt = 'not_executed';
             }
             throw error;
           } finally {
-            if (restoreOracleSchema && restoreOracleSchema !== oracleSelectedSchema) {
+            if (
+              restoreOracleSchema
+              && oracleSelectedSchema
+              && !targetDatabaseMatches('oracle', restoreOracleSchema, oracleSelectedSchema)
+            ) {
               await oracleConnection.execute(
                 `ALTER SESSION SET CURRENT_SCHEMA = "${restoreOracleSchema.replace(/"/g, '""')}"`,
                 [],
@@ -1376,7 +1426,7 @@ class SqlExecutor {
           ...(isMutation ? { executionState: 'not_started' as const, operationId, retryable: false as const } : {}),
         };
       }
-      const receipt = oracleRollbackAcknowledged ? 'rolled_back' : readPgReceipt(error);
+      const receipt = oracleReceipt ?? readPgReceipt(error);
       if (isMutation && intentStarted && (receipt === 'rolled_back' || receipt === 'not_executed')) {
         const duration_ms = Date.now() - startTime;
         let recorded = false;

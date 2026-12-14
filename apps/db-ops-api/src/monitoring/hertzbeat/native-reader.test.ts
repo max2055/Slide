@@ -604,4 +604,35 @@ describe('restricted HertzBeat ingress', () => {
     }));
     expect(gappedData).toMatchObject({ coverage: 'partial' });
   });
+
+  it('supports multi-day absolute historyWindow up to 12w for 14d/28d baselines and rejects >12w (S3-HB-01)', async () => {
+    const dayMs = 86_400_000;
+    const requestedHistories: string[] = [];
+    const start15d = current - 15 * dayMs;
+    const end15d = start15d + 3_600_000;
+    const densePoints = Array.from({ length: 61 }, (_, idx) => ({ time: start15d + idx * 60_000, origin: '12' }));
+    const { read } = fixture((url) => {
+      requestedHistories.push(url.searchParams.get('history') ?? '');
+      return envelope({
+        instance: monitor.monitorInstance,
+        metrics: 'connection',
+        field: { name: 'active', type: 0 },
+        values: { '{}': densePoints },
+      });
+    }, () => current);
+
+    const observed15d = await read(call('historyWindow', {
+      monitorId: 19, app: 'postgresql', group: 'connection', field: 'active',
+      instance: monitor.monitorInstance, startMs: start15d, endMs: end15d,
+    }));
+    expect(observed15d).toMatchObject({ coverage: 'observed' });
+    expect(requestedHistories[0]).toBe('4W');
+
+    const start90d = current - 90 * dayMs;
+    const unsupported90d = await read(call('historyWindow', {
+      monitorId: 19, app: 'postgresql', group: 'connection', field: 'active',
+      instance: monitor.monitorInstance, startMs: start90d, endMs: start90d + 3_600_000,
+    }));
+    expect(unsupported90d).toMatchObject({ coverage: 'unsupported' });
+  });
 });

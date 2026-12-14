@@ -11,6 +11,8 @@ import {
   hashApprovedSql,
   hashApprovalTargetIdentity,
   isSqlWorkbenchWriteEnabled,
+  resolveEffectiveTargetDatabase,
+  targetDatabaseMatches,
 } from './security/approval-execution-authorizer.js';
 import { actorContextService } from './auth/actor-context.js';
 import { hasInstanceAccess } from './auth/require-instance-access.js';
@@ -205,7 +207,7 @@ export function evaluateSqlWritePolicy(
     };
   }
   if (referencedDbs.length === 1 && expectedDatabase !== undefined) {
-    if (!expectedDatabase || referencedDbs[0] !== expectedDatabase) {
+    if (!expectedDatabase || !targetDatabaseMatches(dialect, referencedDbs[0], expectedDatabase)) {
       return {
         eligibleLowRiskPolicy: false,
         deterministicRisk: 'medium',
@@ -412,7 +414,7 @@ class ApprovalService {
       port: prev.port ?? 0,
       username: prev.username ?? '',
       instanceDefaultDatabase: prev.database_name || null,
-      effectiveDatabase: prev.target_database || prev.database_name || null,
+      effectiveDatabase: resolveEffectiveTargetDatabase(prev.db_type, prev.database_name, prev.username, prev.target_database),
     });
     if (liveHash !== String(prev.target_identity_hash)) {
       throw new OperationRetryUnavailableError('Approval retry target identity drifted');
@@ -474,12 +476,25 @@ class ApprovalService {
     // Freeze target identity BEFORE any slow LLM risk evaluation so mid-submission
     // default-database changes cannot silently bind or execute against a different DB.
     const pool = this.getPool();
-    let initialTarget: { effectiveDatabase: string | null; identityHash: string; dbType: string } | null = null;
+    let initialTarget: {
+      effectiveDatabase: string | null;
+      identityHash: string;
+      dbType: string;
+      instanceDefaultDatabase: string | null;
+    } | null = null;
     let effectiveTargetArg = target_database;
     if (pool) {
       initialTarget = await this.resolveTargetBinding(pool, instance_id, target_database);
       if (!initialTarget) {
         throw new Error('SQL_TARGET_IDENTITY_UNAVAILABLE');
+      }
+      if (
+        initialTarget.dbType.toLowerCase() === 'postgresql'
+        && target_database
+        && initialTarget.instanceDefaultDatabase
+        && target_database !== initialTarget.instanceDefaultDatabase
+      ) {
+        throw new Error('SQL_TARGET_DATABASE_MISMATCH');
       }
       const referencedDbs = extractSqlReferencedDatabases(sql_text, initialTarget.dbType || dialect);
       if (referencedDbs.length > 1) {
@@ -487,10 +502,20 @@ class ApprovalService {
       }
       if (referencedDbs.length === 1) {
         const qualifiedDb = referencedDbs[0];
-        if (target_database && qualifiedDb !== target_database) {
+        if (target_database && !targetDatabaseMatches(initialTarget.dbType, qualifiedDb, target_database)) {
           throw new Error('SQL_TARGET_DATABASE_MISMATCH');
         }
-        if (!target_database && (!initialTarget.effectiveDatabase || qualifiedDb !== initialTarget.effectiveDatabase)) {
+        if (
+          !target_database
+          && (!initialTarget.effectiveDatabase || !targetDatabaseMatches(initialTarget.dbType, qualifiedDb, initialTarget.effectiveDatabase))
+        ) {
+          if (
+            initialTarget.dbType.toLowerCase() === 'postgresql'
+            && initialTarget.instanceDefaultDatabase
+            && qualifiedDb !== initialTarget.instanceDefaultDatabase
+          ) {
+            throw new Error('SQL_TARGET_DATABASE_MISMATCH');
+          }
           effectiveTargetArg = qualifiedDb;
           initialTarget = await this.resolveTargetBinding(pool, instance_id, qualifiedDb);
           if (!initialTarget) {
@@ -916,7 +941,12 @@ class ApprovalService {
     pool: ReturnType<ApprovalService['getPool']>,
     instanceId: number,
     explicitTargetDatabase?: string,
-  ): Promise<{ effectiveDatabase: string | null; identityHash: string; dbType: string } | null> {
+  ): Promise<{
+    effectiveDatabase: string | null;
+    identityHash: string;
+    dbType: string;
+    instanceDefaultDatabase: string | null;
+  } | null> {
     if (!pool || typeof (pool as any).query !== 'function') {
       throw new Error('SQL_TARGET_IDENTITY_UNAVAILABLE');
     }
@@ -932,16 +962,22 @@ class ApprovalService {
     const inst = Array.isArray(res?.[0]) ? res[0][0] : undefined;
     if (!inst || !inst.db_type) return null;
     if (inst.lifecycle_state && inst.lifecycle_state !== 'available') return null;
-    const effectiveDatabase = explicitTargetDatabase || inst.database_name || null;
+    const instanceDefaultDatabase = inst.database_name ? String(inst.database_name) : null;
+    const effectiveDatabase = resolveEffectiveTargetDatabase(
+      inst.db_type,
+      instanceDefaultDatabase,
+      inst.username,
+      explicitTargetDatabase,
+    );
     const identityHash = hashApprovalTargetIdentity({
       dbType: inst.db_type,
       host: inst.host ?? '',
       port: inst.port ?? 0,
       username: inst.username ?? '',
-      instanceDefaultDatabase: inst.database_name || null,
+      instanceDefaultDatabase,
       effectiveDatabase,
     });
-    return { effectiveDatabase, identityHash, dbType: String(inst.db_type) };
+    return { effectiveDatabase, identityHash, dbType: String(inst.db_type), instanceDefaultDatabase };
   }
 
   /**
@@ -1058,7 +1094,12 @@ class ApprovalService {
     const pool = this.getPool();
     if (!pool) return { success: false, error: '数据库未连接' };
 
-    let resolvedTarget: { effectiveDatabase: string | null; identityHash: string; dbType: string } | null = null;
+    let resolvedTarget: {
+      effectiveDatabase: string | null;
+      identityHash: string;
+      dbType: string;
+      instanceDefaultDatabase: string | null;
+    } | null = null;
     try {
       resolvedTarget = await this.resolveTargetBinding(pool, data.instance_id, data.target_database);
     } catch {
@@ -1080,6 +1121,18 @@ class ApprovalService {
         success: false,
         error: `SQL_WORKBENCH_WRITE_DISABLED:${resolvedTarget.dbType}`,
         execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'SQL_WORKBENCH_WRITE_DISABLED' },
+      };
+    }
+    if (
+      resolvedTarget.dbType.toLowerCase() === 'postgresql'
+      && data.target_database
+      && resolvedTarget.instanceDefaultDatabase
+      && data.target_database !== resolvedTarget.instanceDefaultDatabase
+    ) {
+      return {
+        success: false,
+        error: 'SQL_TARGET_DATABASE_MISMATCH',
+        execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'SQL_TARGET_DATABASE_MISMATCH' },
       };
     }
     const policy = evaluateSqlWritePolicy(data.sql_text, resolvedTarget.dbType, resolvedTarget.effectiveDatabase);

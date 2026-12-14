@@ -282,6 +282,30 @@ function classifyScanned(sql: string, dialect: string, scanned: ScannedSql): Sql
     try {
       ast = parser.astify(source, { database: 'mysql' });
     } catch {
+      // Oracle/Dameng DDL frequently uses types (NUMBER, VARCHAR2, NVARCHAR2, CLOB)
+      // that node-sql-parser's MySQL fallback rejects. Normalize those type tokens
+      // strictly for single-statement DDL classification; never allow read classification.
+      const skeletonTrimmed = scanned.skeleton.trim().replace(/;+\s*$/, '');
+      if (skeletonTrimmed.includes(';')) {
+        return { commandType: 'unknown', reasonCode: 'MULTI_STATEMENT', dialect };
+      }
+      if (!/^(?:CREATE|ALTER|DROP|TRUNCATE)\b/i.test(skeletonTrimmed)) {
+        return unclassified(dialect);
+      }
+      const ddlNormalized = source
+        .replace(/\bNUMBER\b/gi, 'DECIMAL')
+        .replace(/\bNVARCHAR2\b/gi, 'NVARCHAR')
+        .replace(/\bVARCHAR2\b/gi, 'VARCHAR')
+        .replace(/\bCLOB\b/gi, 'TEXT')
+        .replace(/\bRAW\s*\(\s*\d+\s*\)/gi, 'VARBINARY(255)');
+      try {
+        const parsed = parser.astify(ddlNormalized, { database: 'mysql' });
+        const stmts = Array.isArray(parsed) ? parsed : [parsed];
+        const ddlType = String(stmts[0]?.type ?? '').toLowerCase();
+        if (stmts.length === 1 && TYPE_MAP[ddlType] === 'ddl') {
+          return { commandType: 'ddl', reasonCode: 'UNCLASSIFIED', dialect, ast: parsed };
+        }
+      } catch { /* remain unclassified */ }
       return unclassified(dialect);
     }
   }
@@ -449,21 +473,93 @@ function collectAstDatabases(node: any, out: Set<string>): void {
 }
 
 const QUALIFIED_TARGET_CLAUSE_RE = /\b(?:INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+LOW_PRIORITY)?(?:\s+IGNORE)?|DELETE\s+FROM|TRUNCATE\s+(?:TABLE\s+)?|DROP\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW|INDEX|TRIGGER|PROCEDURE|FUNCTION)\s+(?:IF\s+EXISTS\s+)?|ALTER\s+(?:TABLE|VIEW)\s+|CREATE\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?|MERGE\s+INTO|RENAME\s+TABLE|FROM|JOIN)\s+((?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z_][\w$]*))\s*\.\s*(?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z_][\w$]*)/gi;
+const THREE_PART_TARGET_CLAUSE_RE = /\b(?:INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+LOW_PRIORITY)?(?:\s+IGNORE)?|DELETE\s+FROM|TRUNCATE\s+(?:TABLE\s+)?|DROP\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW|INDEX|TRIGGER|PROCEDURE|FUNCTION)\s+(?:IF\s+EXISTS\s+)?|ALTER\s+(?:TABLE|VIEW)\s+|CREATE\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?|MERGE\s+INTO|RENAME\s+TABLE|FROM|JOIN)\s+((?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z_][\w$]*))\s*\.\s*(?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z_][\w$]*)\s*\.\s*(?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z_][\w$]*)/gi;
 
 /**
- * Extract all explicit schema/database qualifiers referenced by a SQL statement.
- * Preserves exact identifier case (never folds case blindly) so case-sensitive
- * engines such as MySQL with lower_case_table_names=0 cannot conflate distinct
- * databases like `review_a` and `Review_A` (§6.2–6.3).
+ * Extract all explicit cross-database (or schema for single-namespace engines)
+ * qualifiers referenced by a SQL statement.
+ * - For PostgreSQL, 2-part `schema.table` (e.g. `public.orders`) lives inside
+ *   the connection's bound database, so only 3-part `database.schema.table`
+ *   qualifiers denote a database target (S3-PG-01).
+ * - Preserves exact identifier case so case-sensitive engines (MySQL
+ *   lower_case_table_names=0) never conflate `review_a` and `Review_A` (§6.2–6.3).
  */
+/**
+ * Mask SQL comments and single-quoted string literals while keeping quoted
+ * identifiers (`"..."` in ANSI/PostgreSQL/Oracle/Dameng, `` `...` `` in MySQL)
+ * intact for exact target qualifier extraction.
+ */
+function stripCommentsAndStringLiterals(sql: string, dialect: string): string {
+  const mysql = dialect === 'mysql';
+  const out: string[] = [];
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (ch === '\'') {
+      let c = i + 1;
+      while (c < sql.length) {
+        if (mysql && sql[c] === '\\') { c += 2; continue; }
+        if (sql[c] === '\'') {
+          if (sql[c + 1] === '\'') { c += 2; continue; }
+          c += 1;
+          break;
+        }
+        c += 1;
+      }
+      out.push("''");
+      i = c;
+      continue;
+    }
+    if (ch === '"' || ch === '`') {
+      let c = i + 1;
+      while (c < sql.length) {
+        if (sql[c] === ch) {
+          if (sql[c + 1] === ch) { c += 2; continue; }
+          c += 1;
+          break;
+        }
+        c += 1;
+      }
+      out.push(sql.slice(i, c));
+      i = c;
+      continue;
+    }
+    if (sql.startsWith('--', i) || (mysql && ch === '#')) {
+      let c = i;
+      while (c < sql.length && sql[c] !== '\n') c += 1;
+      out.push(' ');
+      i = c;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const close = sql.indexOf('*/', i + 2);
+      out.push(' ');
+      i = close < 0 ? sql.length : close + 2;
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join('');
+}
+
 export function extractSqlReferencedDatabases(sql: string, dialect = 'mysql'): string[] {
   const found = new Set<string>();
+  const text = stripCommentsAndStringLiterals(sql, dialect);
+  if (dialect === 'postgresql') {
+    THREE_PART_TARGET_CLAUSE_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = THREE_PART_TARGET_CLAUSE_RE.exec(text)) !== null) {
+      const clean = unquoteSqlIdentifier(match[1] ?? '');
+      if (clean) found.add(clean);
+    }
+    return [...found];
+  }
   const classification = classifySql(sql, dialect);
   if (classification.ast) {
     collectAstDatabases(classification.ast, found);
   }
-  const scanned = scanSqlTokens(sql, dialect, dialect === 'mysql');
-  const text = scanned?.canonical ?? sql;
   QUALIFIED_TARGET_CLAUSE_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = QUALIFIED_TARGET_CLAUSE_RE.exec(text)) !== null) {

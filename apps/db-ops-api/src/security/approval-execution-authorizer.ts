@@ -1,12 +1,19 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { getAdapterCapability } from '../adapters/capability-matrix.js';
 
 export type SqlAuthorizationSource = 'human_approval' | 'policy_low_risk';
 
 /**
- * Per-driver SQL Workbench write gate (§4 3B, §6.2).
- * Default closed for every database driver until that driver completes
- * explicit P0 write verification. Set `SLIDE_SQL_WORKBENCH_WRITE_DRIVERS`
- * (comma-separated, e.g. `mysql` or `mysql,postgresql`) to enable per driver.
+ * Per-driver SQL Workbench write authorization (§4 3B, §6.2).
+ * All four verified creatable SQL drivers (mysql, postgresql, oracle, dameng)
+ * are write-authorized by default; production read-only isolation is enforced
+ * by connecting managed databases with read-only DB accounts at the source,
+ * combined with Slide RBAC (instance_permissions: read-write), exact target
+ * binding, risk grading, and the approval workflow.
+ *
+ * Unsupported legacy types (mongodb, redis, elasticsearch, unknown) are always
+ * denied. If `SLIDE_SQL_WORKBENCH_WRITE_DRIVERS` is explicitly set (e.g. `none`
+ * or a subset such as `mysql`), it acts as an optional restrictive override.
  */
 export function isSqlWorkbenchWriteEnabled(
   dbType: string,
@@ -14,14 +21,18 @@ export function isSqlWorkbenchWriteEnabled(
 ): boolean {
   const normalized = String(dbType || '').trim().toLowerCase();
   if (!normalized) return false;
+  if (!getAdapterCapability(normalized)?.creatable) return false;
   const raw = env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
-  if (!raw || !raw.trim()) return false;
+  if (!raw || !raw.trim()) return true;
   const allowed = raw
     .split(',')
     .map(v => v.trim().toLowerCase())
     .filter(Boolean);
+  if (allowed.includes('none')) return false;
   return allowed.includes(normalized);
 }
+
+export { resolveEffectiveTargetDatabase, targetDatabaseMatches } from './sql-target-binding.js';
 
 export interface ApprovalTargetIdentity {
   dbType: string;
