@@ -368,7 +368,11 @@ describe("event center navigation", () => {
     const eventPage = await renderAt('/events?view=aggregate&eventId=77', ['alert:view', 'alert:manage', 'chat:view']);
     const em = eventPage.shadowRoot!.querySelector<any>('event-management-page')!;
     expect(em.archived).toBe(true);
-    await vi.waitFor(() => expect(em.shadowRoot!.textContent).toContain('旧聚合归档事件'));
+    await vi.waitFor(() => {
+      const rec = em.shadowRoot!.querySelector('event-investigation-record');
+      expect(rec?.shadowRoot?.textContent).toContain('旧聚合归档事件');
+    });
+    expect(em.shadowRoot!.querySelector('h3.record-title')).toBeNull();
     expect(em.shadowRoot!.textContent).toContain('历史归档记录（只读）');
     expect(em.shadowRoot!.querySelector('textarea')).toBeNull();
 

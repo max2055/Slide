@@ -3987,7 +3987,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   engine!.configureInvestigationExecutor?.(new InvestigationExecutor({
     pool: () => dbConnection.getPool(), providerForPurpose: createLLMProvider, toolsForActor: createActorBoundToolRegistry,
     systemToolsForInvestigation: systemComposition.toolsForInvestigation,
-    budget: investigationBudgetConfiguration(),
+    budget: ((b) => ({ ...b, maxExecutionTokens: b.maxExecutionTokens ?? 128_000 }))(investigationBudgetConfiguration()),
     runtimeContext: investigationRuntimeConfiguration(),
   }));
   registerWorkflowHandlers(workflowRegistry, {

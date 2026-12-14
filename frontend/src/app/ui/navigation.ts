@@ -215,7 +215,8 @@ export function tabFromPath(pathname: string, basePath = ""): Tab | null {
 
 export function inferBasePathFromPathname(pathname: string): string {
   let normalized = normalizePath(pathname);
-  if (normalized.endsWith("/index.html")) {
+  const isIndexHtml = normalized.endsWith("/index.html");
+  if (isIndexHtml) {
     normalized = normalizePath(normalized.slice(0, -"/index.html".length));
   }
   if (normalized === "/") {
@@ -232,7 +233,7 @@ export function inferBasePathFromPathname(pathname: string): string {
       return prefix.length ? `/${prefix.join("/")}` : "";
     }
   }
-  return `/${segments.join("/")}`;
+  return isIndexHtml ? `/${segments.join("/")}` : "";
 }
 
 export function iconForTab(tab: Tab): IconName {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { boundedInvestigationArguments } from './executor.js';
 import { createInvestigationWorkflowHandler } from './workflow-handler.js';
 const now = Date.parse('2026-10-12T12:00:00Z'),
@@ -82,5 +82,25 @@ describe('trusted investigation context configuration', () => {
   it.each([0, -1, 100001, 1.5, Infinity])('rejects invalid scoped input %s', async input => {
     const { investigationContextLimits } = await import('./executor.js');
     expect(() => investigationContextLimits(1048576, input)).toThrow('INVESTIGATION_CONTEXT_INPUT_LIMIT');
+  });
+});
+
+describe('manual investigation default profile resolution', () => {
+  it('selects ops v5 for MySQL instances when on-demand mode is active and keeps v1 for non-DB resources', async () => {
+    const { databaseService } = await import('../database-service.js');
+    const { InvestigationSessionBridge } = await import('./session-bridge.js');
+    const spy = vi.spyOn(databaseService, 'isOnDemandMode').mockReturnValue(true);
+    try {
+      const mockPool = (rows: Array<{ id: number; db_type: string; managed: number | null; monitor_state: string | null }>) => ({
+        execute: async () => [rows, []],
+      }) as any;
+      const mysqlBridge = new InvestigationSessionBridge(() => mockPool([{ id: 1, db_type: 'mysql', managed: null, monitor_state: null }]));
+      expect(await mysqlBridge.defaultOpsProfileVersion([{ type: 'instance', id: 1 }])).toBe(5);
+      expect(await mysqlBridge.defaultOpsProfileVersion([{ type: 'server', id: 9 }])).toBe(1);
+      const oracleBridge = new InvestigationSessionBridge(() => mockPool([{ id: 2, db_type: 'oracle', managed: null, monitor_state: null }]));
+      expect(await oracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 2 }])).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

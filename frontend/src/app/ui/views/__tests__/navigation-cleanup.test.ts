@@ -28,6 +28,13 @@ describe('UI-02: navigation contract', () => {
     }
   });
 
+  it('never treats unknown paths as a basePath prefix while keeping prefixed index.html support', () => {
+    expect(inferBasePathFromPathname('/sql')).toBe('');
+    expect(inferBasePathFromPathname('/unknown/path')).toBe('');
+    expect(inferBasePathFromPathname('/control/dashboard')).toBe('/control');
+    expect(inferBasePathFromPathname('/control/index.html')).toBe('/control');
+  });
+
   it('uses the specified primary navigation groups and fixed utility entries', () => {
     expect(TAB_GROUPS.map((group) => [group.label, [...group.tabs]])).toEqual([
       ['workspace', ['investigations', 'chat']],

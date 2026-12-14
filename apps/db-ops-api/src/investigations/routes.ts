@@ -98,7 +98,10 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
     const idempotencyKey = key(request);
     if (!Value.Check(InvestigationCreateRequestSchema, request.body)) throw invalid();
     const body = request.body;
-    const profile = resolveInvestigationProfile(body.profileId, body.profileVersion ?? 1);
+    const defaultVersion = body.profileVersion === undefined && body.profileId === 'ops'
+      ? await bridge.defaultOpsProfileVersion(body.resourceRefs)
+      : (body.profileVersion ?? 1);
+    const profile = resolveInvestigationProfile(body.profileId, defaultVersion);
     if (!profile.supportedSubjectKinds.includes(body.subject.kind as never)) throw new InvestigationStoreError('PROFILE_SUBJECT_UNSUPPORTED');
     const subject = body.subject;
     if (subject.kind === 'resource' && !body.resourceRefs.some(ref => ref.type === subject.resource.type && ref.id === subject.resource.id)) throw invalid();

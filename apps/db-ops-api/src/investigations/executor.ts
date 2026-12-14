@@ -1142,8 +1142,18 @@ export class InvestigationExecutor {
       const legacyContext = this.options.contextInputLimit === undefined ? undefined
         : {...investigationContextLimits(modelCapabilities?.contextWindowTokens, this.options.contextInputLimit),
           maxTokens: Math.min(4096, modelCapabilities?.preferredOutputTokens ?? 4096, modelCapabilities?.maxOutputTokens ?? 4096)};
-      const configuredRuntime = storedBudget ? { contextWindowTokens: storedBudget.runtime.contextWindowTokens,
+      const baseConfiguredRuntime = storedBudget ? { contextWindowTokens: storedBudget.runtime.contextWindowTokens,
         maxTokens: storedBudget.runtime.outputTokens, summaryMaxTokens: storedBudget.runtime.summaryOutputTokens } : this.options.runtimeContext;
+      // Verified large-context providers must not be squeezed into the legacy
+      // 16k window when unconfigured (16k - 10240 summary - 1024 margin leaves
+      // only 4,736 tokens and triggers CONTEXT_UNRECOVERABLE on routine multi-tool
+      // ops runs). Explicit env/stored/frozen/resumed allocations always win.
+      const configuredRuntime = !storedBudget && !frozenAllocation && !state.runtimeContext && !legacyContext
+        && baseConfiguredRuntime?.contextWindowTokens === undefined
+        && modelCapabilities && modelCapabilities.source !== 'conservative-fallback'
+        && modelCapabilities.contextWindowTokens > 16_000
+        ? { contextWindowTokens: Math.min(65_536, modelCapabilities.contextWindowTokens), ...baseConfiguredRuntime }
+        : baseConfiguredRuntime;
       const runtimeContext = resolveInvestigationRuntime(modelCapabilities, configuredRuntime,
         frozenAllocation ? { contextWindowTokens: frozenAllocation.configuration.contextWindowTokens,
           maxTokens: frozenAllocation.configuration.maxTokens, summaryMaxTokens: frozenAllocation.configuration.summaryMaxTokens }

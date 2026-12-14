@@ -161,20 +161,16 @@ export class ArchivedEventDetailPage extends LitElement {
           ? html`<p role="alert" class="error">${this.detailError}</p>`
           : nothing}
         ${event
-          ? html`
-              <app-card>
-                <span slot="header">事件 #${event.id}</span>
-                <h3 class="record-title">事件 #${event.id}：${eventDisplayTitle(event)}</h3>
+          ? this.canViewInvestigations && !historical
+            ? html`
                 <div class="record-status" role="region" aria-label="事件状态总览">
                   <span>对象 ${eventTarget(event)}</span>
                   <span>严重度 <app-badge variant=${severityVariant(event.severity)}>${severityLabel(event.severity)}</app-badge></span>
                   <span>状态 <app-badge variant="muted">${eventStatusLabels[event.status] ?? event.status ?? '未知'}</app-badge></span>
                   <span>发生于 ${formatTime(event.created_at)}</span>
                 </div>
-                ${event.description ? html`<p class="record-body">${event.description}</p>` : nothing}
-              </app-card>
-              ${this.canViewInvestigations && !historical
-                ? keyed(
+                <app-card>
+                  ${keyed(
                     event.id,
                     html`<event-investigation-record
                       .event=${event}
@@ -184,9 +180,23 @@ export class ArchivedEventDetailPage extends LitElement {
                       .archived=${true}
                       @event-investigation-denied=${() => this.denyDetail()}
                     ></event-investigation-record>`,
-                  )
-                : nothing}
-            `
+                  )}
+                  ${event.description ? html`<p class="record-body">${event.description}</p>` : nothing}
+                </app-card>
+              `
+            : html`
+                <app-card>
+                  <span slot="header">事件 #${event.id}</span>
+                  <h3 class="record-title">事件 #${event.id}：${eventDisplayTitle(event)}</h3>
+                  <div class="record-status" role="region" aria-label="事件状态总览">
+                    <span>对象 ${eventTarget(event)}</span>
+                    <span>严重度 <app-badge variant=${severityVariant(event.severity)}>${severityLabel(event.severity)}</app-badge></span>
+                    <span>状态 <app-badge variant="muted">${eventStatusLabels[event.status] ?? event.status ?? '未知'}</app-badge></span>
+                    <span>发生于 ${formatTime(event.created_at)}</span>
+                  </div>
+                  ${event.description ? html`<p class="record-body">${event.description}</p>` : nothing}
+                </app-card>
+              `
           : nothing}
       </section>
     `;

@@ -145,7 +145,10 @@ export async function registerInvestigationEntryRoutes(app: FastifyInstance, ver
     // New MySQL investigations (single-MySQL or mixed MySQL+PG in any order)
     // select v5 so extended lock-wait/transaction diagnostics are reachable,
     // while pre-existing historical v4 investigations keep their frozen v4 scope.
-    const profileVersion = hasMysql ? 5 : hasPg ? 3 : 1;
+    const profileVersion = hasMysql ? 5 : hasPg ? 3
+      : typeof bridge.defaultOpsProfileVersion === 'function'
+        ? await bridge.defaultOpsProfileVersion(context.resourceRefs)
+        : 1;
     const title = context.sourceEventIds.length ? '事件只读调查' : context.metric ? '指标历史调查' : '资源只读调查';
     const result = await bridge.storeFor(actor).transaction(async (connection, append) => {
       const created = await bridge.createOnConnection(actor, connection, append, { title, goal: '核对所选资源与时间窗口内的授权事实，保留证据与缺口。',
