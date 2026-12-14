@@ -14008,7 +14008,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 5,
+            "maxItems": 6,
             "minItems": 3,
             "type": "array"
           },

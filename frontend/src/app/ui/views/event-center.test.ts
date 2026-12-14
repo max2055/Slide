@@ -332,9 +332,29 @@ describe("event center navigation", () => {
     expect(request.mock.calls.some(([path]) => path.startsWith('/api/alerts?'))).toBe(false);
   });
 
-  it('keeps history and aggregate views on HertzBeat without legacy archive tabs', async () => {
+  it('keeps history on HertzBeat by default while supporting explicit read-only archive inspection', async () => {
+    const legacyEvent = {
+      id: 77,
+      title: '旧聚合归档事件',
+      status: 'open',
+      severity: 'critical',
+      instance_id: 101,
+      instance_name: 'prod-mysql',
+      alert_count: 1,
+      created_at: new Date(1_500_000).toISOString(),
+      alerts: [],
+    };
+    const legacyAlert = {
+      ...legacy(100, '旧单条归档告警', 2_000_000),
+      severity: 'critical',
+      alert_type: 'performance',
+      message: 'archived alert body',
+    };
     const request = vi.spyOn(api, 'authFetch').mockImplementation(async path => {
       if (path.startsWith(base)) return normalized([external(25, '当前监控已恢复告警', 3_000_000)]);
+      if (path === '/api/alerts/events/77') return Response.json(legacyEvent);
+      if (path === '/api/alerts/events/77/investigation') return Response.json({ investigation: null });
+      if (path.startsWith('/api/alerts?alert_id=100')) return Response.json({ items: [legacyAlert], total: 1 });
       return new Response(null, { status: 404 });
     });
 
@@ -342,7 +362,23 @@ describe("event center navigation", () => {
     const list = () => element.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
     await vi.waitFor(() => expect(list().querySelector('[data-event-key]')?.textContent).toBe('当前监控已恢复告警'));
     expect(request.mock.calls.some(([path]) => path.startsWith('/api/alerts?'))).toBe(false);
-    expect(list().querySelector('[aria-label="记录来源"]')).toBeNull();
+    expect(list().querySelector('[aria-label="记录来源"]')).not.toBeNull();
+
+    document.body.replaceChildren();
+    const eventPage = await renderAt('/events?view=aggregate&eventId=77', ['alert:view', 'alert:manage', 'chat:view']);
+    const em = eventPage.shadowRoot!.querySelector<any>('event-management-page')!;
+    expect(em.archived).toBe(true);
+    await vi.waitFor(() => expect(em.shadowRoot!.textContent).toContain('旧聚合归档事件'));
+    expect(em.shadowRoot!.textContent).toContain('历史归档记录（只读）');
+    expect(em.shadowRoot!.querySelector('textarea')).toBeNull();
+
+    document.body.replaceChildren();
+    const alertPage = await renderAt('/events?view=history&eventSource=archive&alertId=100', ['alert:view', 'alert:manage', 'chat:view']);
+    const ap = alertPage.shadowRoot!.querySelector<any>('alerts-page[mode="detail"]')!;
+    expect(ap.archived).toBe(true);
+    await vi.waitFor(() => expect(ap.shadowRoot!.textContent).toContain('旧单条归档告警'));
+    expect(ap.shadowRoot!.textContent).toContain('历史归档记录（只读）');
+    expect(ap.shadowRoot!.textContent).not.toContain('开始 AI 分析');
   });
 
   it('distinguishes incomplete pagination backfill, stale sync, and unavailable upstream (P1 #11)', async () => {

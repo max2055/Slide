@@ -12,6 +12,7 @@ import { dbConnection } from './db-connection.js';
 import { approvalService } from './approval-service.js';
 import { MigrationRunner } from './migrations/runner.js';
 import { assertSchemaInvariants } from './migrations/invariants.js';
+import { hashApprovalTargetIdentity } from './security/approval-execution-authorizer.js';
 
 // Real approval storage and target writes; the executor boundary is injected to
 // simulate a lost driver response. This is not a full application/driver E2E.
@@ -20,13 +21,37 @@ describe.skipIf(!port)('SQL approval settlement: isolated MySQL', () => {
   let pool: Pool;
   let requestId: number;
   let created = false;
+  let previousWriteDrivers: string | undefined;
   const database = `sql_approval_test_${randomUUID().replaceAll('-', '')}`;
+  const targetDb = 'test_db';
+  const targetIdentityHash = hashApprovalTargetIdentity({
+    dbType: 'mysql',
+    host: '127.0.0.1',
+    port: 3306,
+    username: 'fixture',
+    instanceDefaultDatabase: targetDb,
+    effectiveDatabase: targetDb,
+  });
+  const seedApprovalActorsAndInstance = async () => {
+    await pool.query(
+      "INSERT IGNORE INTO users (id, username, password_hash, status, session_version) VALUES (3, 'approval-test-admin', 'not-a-login-hash', 'active', 1)",
+    );
+    await pool.query(
+      "INSERT IGNORE INTO user_roles (user_id, role_id) SELECT 3, id FROM roles WHERE name = 'admin' LIMIT 1",
+    );
+    await pool.query(
+      "INSERT IGNORE INTO database_instances (id, name, environment, db_type, host, port, username, password_encrypted, database_name, status, lifecycle_state) VALUES (7, 'approval-settlement-fixture', 'testing', 'mysql', '127.0.0.1', 3306, 'fixture', 'unused', ?, 'active', 'available')",
+      [targetDb],
+    );
+  };
   const options = {
     host: process.env.APPROVAL_TEST_MYSQL_HOST ?? '127.0.0.1', port,
     user: process.env.APPROVAL_TEST_MYSQL_USER ?? 'root', password: process.env.APPROVAL_TEST_MYSQL_PASSWORD,
     connectionLimit: 5, multipleStatements: true,
   };
   beforeAll(async () => {
+    previousWriteDrivers = process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+    process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'mysql';
     pool = mysql.createPool(options);
     await pool.query(`CREATE DATABASE ${database}`);
     created = true;
@@ -34,22 +59,27 @@ describe.skipIf(!port)('SQL approval settlement: isolated MySQL', () => {
     pool = mysql.createPool({ ...options, database });
     await new MigrationRunner(pool).run();
     await new MigrationRunner(pool).run();
+    await seedApprovalActorsAndInstance();
     await pool.query('CREATE TABLE target_counter (n INT NOT NULL)');
     await pool.query('INSERT INTO target_counter VALUES (0)');
     vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool);
   }, 120_000);
   afterAll(async () => {
+    if (previousWriteDrivers === undefined) delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+    else process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = previousWriteDrivers;
     vi.restoreAllMocks();
     if (created) await pool.query(`DROP DATABASE ${database}`);
     await pool?.end();
   });
   beforeEach(async () => {
     executeSql.mockReset();
+    await seedApprovalActorsAndInstance();
     await pool.query('DELETE FROM approval_events');
     await pool.query('DELETE FROM approval_requests');
     await pool.query('UPDATE target_counter SET n=0');
     const [result] = await pool.execute<any>(
-      "INSERT INTO approval_requests (instance_id, sql_text, sql_hash) VALUES (7, 'UPDATE target_counter SET n=n+1', 'test-hash')",
+      "INSERT INTO approval_requests (instance_id, sql_text, sql_hash, target_database, target_identity_hash) VALUES (7, 'UPDATE target_counter SET n=n+1', 'test-hash', ?, ?)",
+      [targetDb, targetIdentityHash],
     );
     requestId = result.insertId;
     executeSql.mockImplementation(async () => {
@@ -86,6 +116,7 @@ describe.skipIf(!port)('SQL approval settlement: isolated MySQL', () => {
       expect(columns[0]).toMatchObject({ Comment: '事件类型', Collation: 'utf8mb4_unicode_ci', Null: 'NO' });
     } finally {
       await rm(directory, { recursive: true, force: true });
+      await seedApprovalActorsAndInstance();
       await pool.query('CREATE TABLE IF NOT EXISTS target_counter (n INT NOT NULL)');
       await pool.query('INSERT INTO target_counter VALUES (0)');
     }
@@ -127,8 +158,23 @@ describe.skipIf(!port)('SQL approval settlement: isolated MySQL', () => {
   it('preserves executing and diagnostic event when terminal persistence fails', async () => {
     await pool.query("CREATE TRIGGER reject_outcome BEFORE UPDATE ON approval_requests FOR EACH ROW BEGIN IF NEW.status IN ('executed','execution_failed') THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='outcome write rejected'; END IF; END");
     try {
-      expect((await review()).execution_result).toMatchObject({ executionState: 'unknown', stage: 'outcome_persistence', observedResult: { success: true } });
-      expect(await state()).toMatchObject({ status: 'executing', writes: 1, execution_result: { executionState: 'unknown' } });
+      const outcome = await review();
+      expect(outcome).toMatchObject({
+        success: true,
+        auditStatus: 'failed',
+        execution_result: {
+          executionState: 'succeeded',
+          auditStatus: 'failed',
+          reconciliationRequired: true,
+          stage: 'outcome_persistence',
+          observedResult: { success: true },
+        },
+      });
+      expect(await state()).toMatchObject({
+        status: 'executing',
+        writes: 1,
+        execution_result: { executionState: 'succeeded', auditStatus: 'failed', reconciliationRequired: true },
+      });
       expect((await approvalService.getApprovalEvents(requestId)).map(e => e.event_type)).toContain('reconciliation_required');
       await review();
       expect(executeSql).toHaveBeenCalledTimes(1);

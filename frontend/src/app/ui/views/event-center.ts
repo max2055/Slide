@@ -4,6 +4,7 @@ import { SESSION_EXPIRED_EVENT } from '../../../api/index.js';
 import { customElement, property, state } from "lit/decorators.js";
 import { keyed } from 'lit/directives/keyed.js';
 import { hasSlidePermission } from '../app-settings.ts';
+import '../components/archived-event-detail.js';
 import '../components/hertzbeat-event-list.js';
 import '../components/hertzbeat-delivery-receipts.js';
 import { readEventId } from '../controllers/event-investigation-api.js';
@@ -206,13 +207,28 @@ export class EventCenterPage extends LitElement {
       `;
     }
     const groups = this.activeView === 'aggregate';
+    if (groups && this.eventId) {
+      return html`<event-management-page .eventId=${this.eventId} .returnTo=${this.eventReturnTo}
+        .archived=${true}
+        .canViewInvestigations=${hasSlidePermission(this.permissions, 'chat:view')}></event-management-page>`;
+    }
+    if (!groups && this.alertId) {
+      const back = this.activeView === 'history' && this.eventSource === 'archive'
+        ? '/events?view=history&eventSource=archive'
+        : '/events?view=' + this.activeView;
+      return html`<alerts-page mode="detail" .archived=${true} .recordId=${this.alertId} .listHref=${back} @alert-record-close=${() => {
+        window.history.pushState({}, '', back);
+        this.syncFromLocation();
+      }}></alerts-page>`;
+    }
+    const allowArchive = this.activeView === 'history' || this.activeView === 'aggregate';
     return html`<hertzbeat-event-list
       .kind=${groups ? 'group' : 'alert'}
       .eventId=${this.hertzBeatId}
       .returnTo=${this.eventReturnTo}
-      .source=${'hertzbeat'}
-      .allowArchive=${false}
-      .status=${this.listStatus === 'other' ? 'open' : this.listStatus}
+      .source=${allowArchive ? this.eventSource : 'hertzbeat'}
+      .allowArchive=${allowArchive}
+      .status=${this.eventSource === 'archive' ? this.listStatus : this.listStatus === 'other' ? 'open' : this.listStatus}
       .canManage=${hasSlidePermission(this.permissions, 'config:manage')}
       .canInvestigate=${hasSlidePermission(this.permissions, 'chat:view')}
       @event-list-status=${(event: CustomEvent<EventListStatus>) => this.selectStatus(event.detail)}

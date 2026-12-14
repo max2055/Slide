@@ -97,7 +97,10 @@ describe.skipIf(!port)('instance removal / isolated MySQL', () => {
   async function routeApp(service: Pick<typeof instanceDatabaseService, 'deleteInstance'> = instanceDatabaseService, level: AccessLevel = 'admin') {
     const app = Fastify();
     const source = readFileSync(new URL('../../server.ts', import.meta.url), 'utf8');
-    const routes = source.slice(source.indexOf("  fastify.delete('/api/database/instances/:id'"), source.indexOf('  // 重新加载实例连接'));
+    const routes = source.slice(
+      source.indexOf("  fastify.delete('/api/database/instances/:id'"),
+      source.indexOf("  fastify.post('/api/database/instances/:id/reload'"),
+    );
     const register = new Function('fastify', 'verifyToken', 'requirePermission', 'requireInstanceAccess', 'instanceDatabaseService', 'InstanceRemovalResponseSchema', 'isManagedMonitor', transpileModule(routes, {}).outputText);
     register(app, async (request: { user?: unknown }) => {
       request.user = { permissions: ['instance:delete'], instanceScopes: { [instanceId]: level } };

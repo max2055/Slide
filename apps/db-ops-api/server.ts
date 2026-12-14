@@ -15,6 +15,8 @@ import { registerManagedDatabases } from './src/monitoring/hertzbeat/managed-rou
 import { registerHertzBeatMetricRoutes } from './src/monitoring/hertzbeat/routes.js';
 import { readHertzBeatBindings } from './src/monitoring/hertzbeat/bindings.js';
 import { registerHertzBeatEventRoutes } from './src/monitoring/hertzbeat/events-routes.js';
+import { registerAlertListRoute } from './src/alert-list-route.js';
+import { registerArchivedEventCutoverRoutes, registerEventReadRoutes } from './src/alert-event-access.js';
 import { readHertzBeatReceiptConfig, registerHertzBeatReceiptIngest } from './src/monitoring/hertzbeat/delivery-receipts.js';
 import { SLIDE_MONITORING_CUTOVER } from './src/monitoring/hertzbeat/cutover.js';
 import { createHertzBeatEventSync } from './src/monitoring/hertzbeat/events-sync.js';
@@ -456,6 +458,9 @@ async function start() {
   const hertzBeatReceiptConfig = readHertzBeatReceiptConfig();
   registerHertzBeatEventRoutes(fastify, verifyToken, hertzBeatEventOptions, undefined, hertzBeatReceiptConfig,
     process.env.SLIDE_HERTZBEAT_RECEIPTS_READ === 'true');
+  await registerAlertListRoute(fastify, verifyToken);
+  await registerEventReadRoutes(fastify, verifyToken);
+  await registerArchivedEventCutoverRoutes(fastify, verifyToken);
   if (hertzBeatEventOptions && hertzBeatReceiptConfig) {
     registerHertzBeatReceiptIngest(fastify, hertzBeatEventOptions.sourceId, hertzBeatEventOptions.pool, hertzBeatReceiptConfig);
   }

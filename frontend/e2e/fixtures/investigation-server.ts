@@ -10,7 +10,7 @@ import { serverDatabaseService } from '../../../apps/db-ops-api/src/server-datab
 import { requirePermission } from '../../../apps/db-ops-api/src/auth/require-permission.js';
 import { registerHertzBeatEventRoutes } from '../../../apps/db-ops-api/src/monitoring/hertzbeat/events-routes.js';
 import { registerEventReadRoutes } from '../../../apps/db-ops-api/src/alert-event-access.js';
-import { registerTemplateTriggerRoutes } from '../../../apps/db-ops-api/src/metrics/triggers/routes.ts';
+import { canReadResource } from '../../../apps/db-ops-api/src/resources/resource-service.js';
 import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -40,10 +40,9 @@ import { MysqlWorkflowStore, WorkerRuntime } from '../../../apps/db-ops-api/src/
 import { JobRegistry } from '../../../apps/db-ops-api/src/workflows/job-registry.js';
 import { createInvestigationWorkflowHandler } from '../../../apps/db-ops-api/src/investigations/workflow-handler.js';
 import { ToolRegistry, type LLMProvider } from '../../../packages/agent-core/src/index.js';
-import { DatabaseAlertBridge } from '../../../apps/db-ops-api/src/investigations/alert-bridge.js';
-import { AlertRCAService } from '../../../apps/db-ops-api/src/alert-rca-service.js';
+import { DatabaseAlertBridge, type DatabaseAlertSource } from '../../../apps/db-ops-api/src/investigations/alert-bridge.js';
 import { LegacyAnalysisBridge } from '../../../apps/db-ops-api/src/investigations/legacy-analysis-bridge.js';
-import { registerAnalysisBridgeRoutes } from '../../../apps/db-ops-api/src/investigations/bridge-routes.js';
+import { registerAnalysisBridgeRoutes, type AlertInvestigationBridge } from '../../../apps/db-ops-api/src/investigations/bridge-routes.js';
 import { provisionInvestigationServiceIdentity } from '../../../apps/db-ops-api/src/investigations/authorization.js';
 import { createSystemComposition, type SystemComposition } from '../../../apps/db-ops-api/src/investigations/system-composition.js';
 import { registerSystemEventRoutes, SystemEventReader } from '../../../apps/db-ops-api/src/investigations/system-event-routes.js';
@@ -166,7 +165,26 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
     const pilotBridge = new DatabaseAlertBridge(() => pool, contexts, authorization, bridge, () => bridgeFlags,
       () => ({ configured: !!pilotServiceId, serviceUserId: pilotServiceId, instanceIds: [101], serverIds: optionsInput.resourcePilot ? [101] : [], networkDeviceIds: optionsInput.resourcePilot ? [101] : [], policyId: 'database-alert-pilot', policyVersion: 1 }),
       () => ({ ...investigationBudgetConfiguration(), domain: 't06-synthetic' }));
-    const rca = new AlertRCAService(pilotBridge);
+    const rca: AlertInvestigationBridge & {
+      analyzeAlert(alertId: number, trigger?: 'manual' | 'auto', actor?: any): Promise<any>;
+    } = {
+      async analyzeAlert(alertId: number, trigger: 'manual' | 'auto' = 'auto', actor?: any) {
+        const [rows] = await pool.query('SELECT * FROM alerts WHERE id = ? LIMIT 1', [alertId]);
+        const alert = rows[0] as DatabaseAlertSource | undefined;
+        if (!alert) return { success: false, error: `告警 ${alertId} 不存在` };
+        const subjectType = alert.network_device_id ? 'network_device' : alert.server_id ? 'server' : 'instance';
+        const subjectId = alert.network_device_id ?? alert.server_id ?? alert.instance_id;
+        if (!subjectId) return { success: false, error: '告警无有效资源主体，无法分析' };
+        if (trigger === 'manual' && (!actor || !canReadResource(actor, { type: subjectType, id: Number(subjectId) }))) {
+          return { success: false, error: 'INVESTIGATION_NOT_FOUND' };
+        }
+        return pilotBridge.dispatch(alert, trigger, actor, async () => ({
+          success: false,
+          status: 'suppressed',
+          error: 'SLIDE_MONITORING_CUTOVER',
+        }));
+      },
+    };
     const legacy = new LegacyAnalysisBridge(() => pool, authorization, bridge);
     const tools = new ToolRegistry();
     if (!optionsInput.resourcePilot) tools.register({ name: 'get_instance_summary', description: 'Synthetic readonly resource', parameters: { type: 'object', properties: { instance_id: { type: 'number' } } },
@@ -276,7 +294,6 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
     if (!wsServer.address()) await new Promise<void>(r => wsServer.once('listening', r));
     const verify = createVerifyToken(secret, contexts);
     if (optionsInput.attentionPilot) {
-      await registerTemplateTriggerRoutes(app, verify, () => pool);
       await registerEventReadRoutes(app, verify);
       registerHertzBeatEventRoutes(app, verify);
     }

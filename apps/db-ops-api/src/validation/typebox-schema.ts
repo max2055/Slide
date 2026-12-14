@@ -50,8 +50,8 @@ export type SafeParseResult<T> =
 type RefineCheck<T> = { fn: (value: T) => boolean; message: string };
 
 export abstract class TbSchema<Output = unknown, Input = Output> {
-  declare readonly _output: Output;
-  declare readonly _input: Input;
+  readonly _output!: Output;
+  readonly _input!: Input;
   readonly isOptional: boolean = false;
   readonly hasDefault: boolean = false;
 
@@ -96,8 +96,8 @@ function fail<T>(path: Array<string | number>, message: string): SafeParseResult
 }
 
 class TbOptional<Output, Input> extends TbSchema<Output | undefined, Input | undefined> {
-  declare readonly _optionalOut: true;
-  declare readonly _optionalIn: true;
+  readonly _optionalOut!: true;
+  readonly _optionalIn!: true;
   override readonly isOptional = true;
   constructor(private readonly inner: TbSchema<Output, Input>) { super(); }
   toTypeBox(): TSchema { return Type.Optional(this.inner.toTypeBox()); }
@@ -117,7 +117,7 @@ class TbNullable<Output, Input> extends TbSchema<Output | null, Input | null> {
 }
 
 class TbDefault<Output, Input> extends TbSchema<Output, Input | undefined> {
-  declare readonly _optionalIn: true;
+  readonly _optionalIn!: true;
   override readonly isOptional = true;
   override readonly hasDefault = true;
   constructor(private readonly inner: TbSchema<Output, Input>, private readonly defaultValue: Output) { super(); }
