@@ -1,6 +1,9 @@
 import { authFetch } from '../../../api/index.js';
-import type { TemplateBindingStatus as TemplateBindingStatusWire, TemplateCatalog as TemplateCatalogWire, TemplateTriggerRules, TemplateVersionDetail as TemplateVersionDetailWire } from '../../../api/generated/public-api.js';
 import type { Overrides } from './metric-policy-fields.js';
+type TemplateBindingStatusWire = any;
+type TemplateCatalogWire = any;
+type TemplateTriggerRules = any;
+type TemplateVersionDetailWire = any;
 
 export type Pin = { id: string; version: string; digest: string };
 export interface Applicability { attribute: string; value: string | number | boolean | null; supported_values: string[]; status: string }

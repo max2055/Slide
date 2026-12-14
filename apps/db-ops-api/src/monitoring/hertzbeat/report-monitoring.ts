@@ -1,5 +1,5 @@
 import { ActorAuthenticationError, type ActorContext } from '../../auth/actor-context.js';
-import { PolicyError } from '../../metrics/policy/model.js';
+import { PolicyError } from '../../resources/policy-primitives.js';
 import type { ResourceRef } from '../../resources/types.js';
 import { workflowExecution } from '../../workflows/execution-context.js';
 import { openBoundMetrics } from './bound-metrics.js';

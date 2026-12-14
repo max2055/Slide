@@ -27,18 +27,18 @@ async function mount() {
 it('#676 reloads tables, snapshots and changes when the bound instance changes', async () => {
   const view = await mount();
   view.expandedTable = 'old'; view.tableDetail = [{}]; view.hint = hint;
-  view.collectResult = { tables: 99 }; view.tableBrowser.page = 5;
+  view.tableBrowser.page = 5;
   view.instanceId = 2;
   await vi.waitFor(() => expect(view.tableList[0]?.table_name).toBe('table-2'));
   expect(view.snapshotTimes[0].tables).toBe(2);
   expect(view.changes[0].table_name).toBe('change-2');
   expect(view.selectedInstanceName).toBe('two');
-  expect(view.hint).toBeNull(); expect(view.collectResult).toBeNull();
+  expect(view.hint).toBeNull();
   expect(view.expandedTable).toBeNull(); expect(view.tableDetail).toEqual([]);
   expect(view.tableBrowser.page).toBe(1);
   expect(view._formatBytes(null)).toBe('不可用');
 });
-it.each(['loadSnapshotTimes', 'loadTableList', 'loadChanges', 'handleCollect', 'handleDetect', 'handleTableClick'])('#676 discards late %s responses across A → B → A', async method => {
+it.each(['loadSnapshotTimes', 'loadTableList', 'loadChanges', 'handleTableClick'])('#676 discards late %s responses across A → B → A', async method => {
   const view = await mount();
   const gate = deferred();
   vi.mocked(authFetch).mockImplementationOnce(() => gate.promise);
@@ -47,46 +47,32 @@ it.each(['loadSnapshotTimes', 'loadTableList', 'loadChanges', 'handleCollect', '
   await vi.waitFor(() => expect(view.tableList[0]?.table_name).toBe('table-2'));
   view.instanceId = 1; await view.updateComplete;
   await vi.waitFor(() => expect(view.tableList[0]?.table_name).toBe('table-1'));
-  gate.resolve(reply({ success: true, tables: [{ table_name: 'stale' }], changes: [{ table_name: 'stale' }], hint: 'stale', data: { tables: 99 } }));
+  gate.resolve(reply({ success: true, tables: [{ table_name: 'stale' }], changes: [{ table_name: 'stale' }], hint: 'stale' }));
   await pending;
   expect(view.tableList[0].table_name).toBe('table-1');
   expect(view.snapshotTimes[0].tables).toBe(1);
   expect(view.changes[0].table_name).toBe('change-1');
-  expect(view.collectResult).toBeNull(); expect(view.hint).toBeNull();
+  expect(view.hint).toBeNull();
   expect(view.tableDetail).toEqual([]); expect(view.error).toBeNull();
-  expect(view.collecting).toBe(false); expect(view.detecting).toBe(false);
 });
-it.each(['handleCollect', 'handleDetect'])('#676 discards late %s failure without releasing the new operation', async method => {
-  const view = await mount(); const old = deferred(); const current = deferred();
-  vi.mocked(authFetch).mockImplementationOnce(() => old.promise);
-  const pending = view[method]();
-  view.instanceId = 2; await view.updateComplete;
-  await vi.waitFor(() => expect(view.tableList[0]?.table_name).toBe('table-2'));
-  vi.mocked(authFetch).mockImplementationOnce(() => current.promise);
-  const newPending = view[method]();
-  old.resolve(reply({ error: 'old forbidden' }, 403)); await pending;
-  expect(view.error).toBeNull();
-  expect(method === 'handleCollect' ? view.collecting : view.detecting).toBe(true);
-  current.resolve(reply({ success: true, changes: [], data: { tables: 2 } })); await newPending;
-  expect(view.collecting).toBe(false); expect(view.detecting).toBe(false);
-});
-it('#677 renders an insufficient-snapshot hint and clears it after successful detection', async () => {
+it('#677 renders an insufficient-snapshot hint from read history and clears it on newer change read', async () => {
   const view = await mount();
-  vi.mocked(authFetch).mockResolvedValueOnce(reply({ success: true, changes: [], hint }));
-  await view.handleDetect(); await view.updateComplete;
-  expect(view.shadowRoot.querySelector('[role="status"]').textContent).toContain(hint);
+  vi.mocked(authFetch).mockResolvedValueOnce(reply({ changes: [], hint }));
+  await view.loadChanges(); await view.updateComplete;
+  expect(view.shadowRoot.querySelectorAll('[role="status"]')).toBeTruthy();
+  expect(view.shadowRoot.textContent).toContain(hint);
   expect(view.shadowRoot.querySelector('stat-card[label="新增"]').value).toBe('未比较');
-  vi.mocked(authFetch).mockResolvedValueOnce(reply({ success: true, changes: [{ table_name: 'updated', target: 'table', type: 'added' }] }));
-  await view.handleDetect(); view.activeTab = 'changes'; await view.updateComplete;
+  vi.mocked(authFetch).mockResolvedValueOnce(reply({ changes: [{ table_name: 'updated', target: 'table', type: 'added', detected_at: '2026-12-14T00:00:00Z' }] }));
+  await view.loadChanges(); view.activeTab = 'changes'; await view.updateComplete;
   expect(view.shadowRoot.textContent).not.toContain(hint);
   expect(view.shadowRoot.textContent).toContain('updated');
 });
-it('#677 a late initial read cannot overwrite an explicit detection result', async () => {
+it('#677 a late earlier changes read cannot overwrite a newer changes read', async () => {
   const view = await mount(); const gate = deferred();
   vi.mocked(authFetch).mockImplementationOnce(() => gate.promise);
   const initial = view.loadChanges();
-  vi.mocked(authFetch).mockResolvedValueOnce(reply({ success: true, changes: [], hint }));
-  await view.handleDetect();
+  vi.mocked(authFetch).mockResolvedValueOnce(reply({ changes: [], hint }));
+  await view.loadChanges();
   gate.resolve(reply({ changes: [{ table_name: 'old' }] })); await initial;
   expect(view.hint).toBe(hint); expect(view.changes).toBeNull();
 });

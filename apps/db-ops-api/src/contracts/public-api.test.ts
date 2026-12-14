@@ -24,8 +24,6 @@ import {
   LLMModelDiscoveryRequestSchema,
 } from './public-api.js';
 import { buildClientTypes, buildOpenApiDocument } from './generate-public-api.js';
-import { registerTemplateAuthoringRoutes } from '../metrics/templates/authoring-routes.js';
-import { registerMetricTemplateRoutes } from '../metrics/templates/routes.js';
 
 describe('generated public API contract', () => {
   it('MAX-400 keeps exact counter strings through the Fastify response serializer', async () => {
@@ -103,14 +101,7 @@ describe('generated public API contract', () => {
       '/api/adapters/capabilities',
       '/api/ai/analysis/{id}/evidence',
       '/api/ai/analysis/{id}/investigation',
-      '/api/alerts',
-      '/api/alerts/dependencies',
-      '/api/alerts/dependencies/operations/{key}',
-      '/api/alerts/dependencies/resources',
-      '/api/alerts/dependencies/{id}',
-      '/api/alerts/events',
       '/api/alerts/events/investigations',
-      '/api/alerts/events/stats',
       '/api/alerts/events/{id}/close',
       '/api/alerts/events/{id}/investigate',
       '/api/alerts/events/{id}/investigation',
@@ -153,56 +144,6 @@ describe('generated public API contract', () => {
       '/api/llm/models',
       '/api/llm/test',
       '/api/logs/availability',
-      '/api/metrics/config/resources/{type}/{id}/migration',
-      '/api/metrics/config/resources/{type}/{id}/recommendations',
-      '/api/metrics/config/resources/{type}/{id}/status',
-      '/api/metrics/configuration-history/{type}/{id}/{revision}',
-      '/api/metrics/discovery/{type}/{id}',
-      '/api/metrics/discovery/{type}/{id}/stop',
-      '/api/metrics/latest',
-      '/api/metrics/observations',
-      '/api/metrics/policy/groups',
-      '/api/metrics/study/capacity',
-      '/api/metrics/study/catalog',
-      '/api/metrics/study/dimensions',
-      '/api/metrics/study/replay',
-      '/api/metrics/study/trend',
-      '/api/metrics/template-bindings/{type}/{id}',
-      '/api/metrics/template-bindings/{type}/{id}/apply',
-      '/api/metrics/template-bindings/{type}/{id}/collect',
-      '/api/metrics/template-bindings/{type}/{id}/collect/{key}',
-      '/api/metrics/template-bindings/{type}/{id}/effective-triggers',
-      '/api/metrics/template-bindings/{type}/{id}/operations/{key}',
-      '/api/metrics/template-bindings/{type}/{id}/preview',
-      '/api/metrics/template-bindings/{type}/{id}/probe',
-      '/api/metrics/template-bindings/{type}/{id}/trial',
-      '/api/metrics/template-bindings/{type}/{id}/unbind-preview',
-      '/api/metrics/template-events/{eventId}',
-      '/api/metrics/template-events/{eventId}/acknowledge',
-      '/api/metrics/template-events/{eventId}/close',
-      '/api/metrics/template-governance/batches',
-      '/api/metrics/template-governance/batches/{id}',
-      '/api/metrics/template-governance/batches/{id}/{type}/{resourceId}',
-      '/api/metrics/template-governance/preview',
-      '/api/metrics/template-governance/resources',
-      '/api/metrics/template-governance/templates/{id}/diff',
-      '/api/metrics/template-governance/templates/{id}/inheritance',
-      '/api/metrics/templates',
-      '/api/metrics/templates/capabilities',
-      '/api/metrics/templates/library',
-      '/api/metrics/templates/{templateId}/copy',
-      '/api/metrics/templates/{templateId}/discovery-preview',
-      '/api/metrics/templates/{templateId}/draft',
-      '/api/metrics/templates/{templateId}/editor',
-      '/api/metrics/templates/{templateId}/item',
-      '/api/metrics/templates/{templateId}/name',
-      '/api/metrics/templates/{templateId}/publish',
-      '/api/metrics/templates/{templateId}/repin',
-      '/api/metrics/templates/{templateId}/save',
-      '/api/metrics/templates/{templateId}/triggers',
-      '/api/metrics/templates/{templateId}/triggers/delete',
-      '/api/metrics/templates/{templateId}/versions/{version}',
-      '/api/metrics/templates/{templateId}/versions/{version}/triggers',
       '/api/monitoring/hertzbeat/capabilities',
       '/api/monitoring/hertzbeat/events',
       '/api/monitoring/hertzbeat/events/{kind}/{id}',
@@ -219,7 +160,6 @@ describe('generated public API contract', () => {
       '/api/network-devices/{id}/metrics',
       '/api/network-devices/{id}/probe',
       '/api/network-devices/{id}/relations',
-      '/api/notification/deliveries',
       '/api/operations/action-executions/{id}',
       '/api/operations/action-executions/{id}/cancel',
       '/api/operations/action-executions/{id}/reconcile',
@@ -299,156 +239,18 @@ describe('generated public API contract', () => {
     expect(buildClientTypes()).toBe(buildClientTypes());
   });
 
-  it('documents every registered native-template route and loses none', async () => {
+  it('omits retired native-template routes from OpenAPI while keeping cron draft SQL retirement documented', async () => {
     const document = buildOpenApiDocument() as any;
-    // Derive the surface from the real registration, not from a second list: a
-    // route that exists but is undocumented (or the reverse) fails here.
-    const app = Fastify();
-    // Fastify also exposes an implicit HEAD route for every GET; only the
-    // documented methods count.
-    const registered = new Set<string>();
-    app.addHook('onRoute', route => {
-      if (route.method === 'GET' || route.method === 'POST') registered.add(route.url.replace(/:(\w+)/g, '{$1}'));
-    });
-    await registerMetricTemplateRoutes(app, async () => undefined);
-    await registerTemplateAuthoringRoutes(app, async () => undefined);
-    const {registerTemplateTriggerRoutes}=await import('../metrics/triggers/routes.js');
-    await registerTemplateTriggerRoutes(app,async()=>undefined);
-    const {registerTemplateGovernanceRoutes}=await import('../metrics/templates/governance-routes.js');
-    const {registerDiscoveryRoutes}=await import('../metrics/templates/discovery-routes.js');
-    await registerTemplateGovernanceRoutes(app,async()=>undefined);
-    await registerDiscoveryRoutes(app,async()=>undefined);
-    const {registerResourceTriggerRead}=await import('../metrics/triggers/resource-detail-routes.js');
-    await registerResourceTriggerRead(app,async()=>undefined);
-    await app.ready();
-    await app.close();
-    expect([...registered].sort()).toEqual([
-      '/api/metrics/configuration-history/{type}/{id}/{revision}',
-      '/api/metrics/discovery/{type}/{id}',
-      '/api/metrics/discovery/{type}/{id}/stop',
-      '/api/metrics/template-bindings/{type}/{id}',
-      '/api/metrics/template-bindings/{type}/{id}/apply',
-      '/api/metrics/template-bindings/{type}/{id}/collect',
-      '/api/metrics/template-bindings/{type}/{id}/collect/{key}',
-      '/api/metrics/template-bindings/{type}/{id}/effective-triggers',
-      '/api/metrics/template-bindings/{type}/{id}/operations/{key}',
-      '/api/metrics/template-bindings/{type}/{id}/preview',
-      '/api/metrics/template-bindings/{type}/{id}/probe',
-      '/api/metrics/template-bindings/{type}/{id}/trial',
-      '/api/metrics/template-bindings/{type}/{id}/unbind-preview',
-      '/api/metrics/template-events/{eventId}',
-      '/api/metrics/template-events/{eventId}/acknowledge',
-      '/api/metrics/template-events/{eventId}/close',
-      '/api/metrics/template-governance/batches',
-      '/api/metrics/template-governance/batches/{id}',
-      '/api/metrics/template-governance/batches/{id}/{type}/{resourceId}',
-      '/api/metrics/template-governance/preview',
-      '/api/metrics/template-governance/resources',
-      '/api/metrics/template-governance/templates/{id}/diff',
-      '/api/metrics/template-governance/templates/{id}/inheritance',
-      '/api/metrics/templates',
-      '/api/metrics/templates/capabilities',
-      '/api/metrics/templates/library',
-      '/api/metrics/templates/{templateId}/copy',
-      '/api/metrics/templates/{templateId}/discovery-preview',
-      '/api/metrics/templates/{templateId}/draft',
-      '/api/metrics/templates/{templateId}/editor',
-      '/api/metrics/templates/{templateId}/item',
-      '/api/metrics/templates/{templateId}/name',
-      '/api/metrics/templates/{templateId}/publish',
-      '/api/metrics/templates/{templateId}/repin',
-      '/api/metrics/templates/{templateId}/save',
-      '/api/metrics/templates/{templateId}/triggers',
-      '/api/metrics/templates/{templateId}/triggers/delete',
-      '/api/metrics/templates/{templateId}/versions/{version}',
-      '/api/metrics/templates/{templateId}/versions/{version}/triggers',
-    ]);
-    const documented = Object.keys(document.paths).filter(path => (path.startsWith('/api/metrics/template') || path.startsWith('/api/metrics/configuration-history/') || path.startsWith('/api/metrics/discovery/'))).sort();
-    expect(documented).toEqual([...registered].sort());
+    const retiredTemplatePaths = Object.keys(document.paths).filter(
+      path => path.startsWith('/api/metrics/template') || path.startsWith('/api/metrics/configuration-history/') || path.startsWith('/api/metrics/discovery/'),
+    );
+    expect(retiredTemplatePaths).toEqual([]);
 
-    const operation = (path: string, method: 'get' | 'post') => document.paths[path][method];
-    const resourceParameters = ['type', 'id'].map(name => [name, 'path', true]);
-    const catalog = operation('/api/metrics/templates', 'get');
-    expect(catalog.operationId).toBe('listMetricTemplates');
-    expect(catalog.security).toEqual([{ bearerAuth: [] }]);
-    expect(catalog.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateCatalog');
-    expect(catalog.responses).toHaveProperty('403');
-
-    const version = operation('/api/metrics/templates/{templateId}/versions/{version}', 'get');
-    expect(version.operationId).toBe('getMetricTemplateVersion');
-    expect(version.parameters.map((parameter: any) => [parameter.name, parameter.in, parameter.required]))
-      .toEqual([['templateId', 'path', true], ['version', 'path', true]]);
-    expect(version.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateVersionDetail');
-    expect(version.responses).toHaveProperty('404');
-
-    const repin = operation('/api/metrics/templates/{templateId}/repin', 'post');
-    expect(repin.operationId).toBe('repinMetricTemplateVersion');
-    expect(repin.deprecated).toBe(true);
-    expect(repin.security).toEqual([{ bearerAuth: [] }]);
-    expect(repin.requestBody.content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateRepinBody');
-    expect(repin.responses).not.toHaveProperty('200');
-    expect(repin.responses['409'].content['application/json'].schema.properties.error.const).toBe('SLIDE_MONITORING_CUTOVER');
-
-    const status = operation('/api/metrics/template-bindings/{type}/{id}', 'get');
-    expect(status.operationId).toBe('getMetricTemplateBinding');
-    expect(status.parameters.map((parameter: any) => [parameter.name, parameter.in, parameter.required]))
-      .toEqual(resourceParameters);
-    expect(status.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateBindingStatus');
-
-    const flow: Array<[string, string, string]> = [
-      ['preview', 'previewMetricTemplateBinding', 'TemplateBindingRequest'],
-      ['trial', 'trialMetricTemplateBinding', 'TemplateTrialRequest'],
-      ['apply', 'applyMetricTemplateBinding', 'TemplateBindingApplyRequest'],
-      ['probe', 'probeMetricTemplateBindingCapabilities', 'TemplateBindingRequest'],
-      ['unbind-preview', 'previewMetricTemplateUnbind', 'TemplateUnbindPreviewRequest'],
-      ['collect', 'collectMetricTemplateBindingNow', 'TemplateCollectRequest'],
-    ];
-    for (const [suffix, operationId, request] of flow) {
-      const route = operation(`/api/metrics/template-bindings/{type}/{id}/${suffix}`, 'post');
-      expect(route.operationId).toBe(operationId);
-      expect(route.deprecated).toBe(true);
-      expect(route.security).toEqual([{ bearerAuth: [] }]);
-      expect(route.parameters.map((parameter: any) => [parameter.name, parameter.in, parameter.required]))
-        .toEqual(resourceParameters);
-      expect(route.requestBody.content['application/json'].schema.$ref).toBe(`#/components/schemas/${request}`);
-      expect(route.responses).not.toHaveProperty('200');
-      expect(route.responses).toHaveProperty('403');
-      expect(route.responses['409'].content['application/json'].schema.properties.error.const).toBe('SLIDE_MONITORING_CUTOVER');
-    }
-
-    // Cross-check every POST path under template/discovery/template-governance/template-events in OpenAPI:
-    // all of them are retired in production (installLegacyMetricWriteRetirement) and must NOT advertise 200.
-    for (const path of documented) {
-      const postOp = document.paths[path]?.post;
-      if (!postOp) continue;
-      expect(postOp.deprecated, `POST ${path} deprecated`).toBe(true);
-      expect(postOp.responses, `POST ${path} no 200`).not.toHaveProperty('200');
-      expect(
-        postOp.responses['409']?.content?.['application/json']?.schema?.properties?.error?.const,
-        `POST ${path} 409 cutover`,
-      ).toBe('SLIDE_MONITORING_CUTOVER');
-    }
-
-    // Cron draft SQL test endpoint is also retired with DATABASE_INVESTIGATION_ONLY.
+    // Cron draft SQL test endpoint remains retired with DATABASE_INVESTIGATION_ONLY.
     const cronDraftTest = document.paths['/api/cron/scripts/test'].post;
     expect(cronDraftTest.deprecated).toBe(true);
     expect(cronDraftTest.responses).not.toHaveProperty('200');
     expect(cronDraftTest.responses['409'].content['application/json'].schema.properties.error.const).toBe('DATABASE_INVESTIGATION_ONLY');
-
-    const collectTask = operation('/api/metrics/template-bindings/{type}/{id}/collect/{key}', 'get');
-    expect(collectTask.operationId).toBe('getMetricTemplateCollectionTask');
-    expect(collectTask.parameters.map((parameter: any) => [parameter.name, parameter.in, parameter.required]))
-      .toEqual([['type', 'path', true], ['id', 'path', true], ['key', 'path', true]]);
-    expect(collectTask.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateCollectResponse');
-
-    // The generated client carries the same shapes a UI would import.
-    const client = buildClientTypes();
-    for (const name of ['TemplateCatalog', 'TemplateVersionDetail', 'TemplateRepinResponse', 'TemplateBindingStatus',
-      'TemplateBindingPreview', 'TemplateTrialResponse', 'TemplateBindingApplyResponse',
-      'TemplateBindingRequest', 'TemplateTrialRequest', 'TemplateBindingApplyRequest',
-      'TemplateCollectRequest', 'TemplateCollectResponse']) {
-      expect(client, name).toContain(`export type ${name} = `);
-    }
   });
 
   it('documents LLM management permission, saved destination binding and probe limits', () => {
@@ -530,69 +332,6 @@ describe('generated public API contract', () => {
     const missingFreshness = structuredClone(response);
     delete (missingFreshness.hosts[0].evidence.systemLogs as any).collectedAt;
     expect(Value.Check(InstanceHostEvidenceResponseSchema, missingFreshness)).toBe(false);
-  });
-
-  it('serializes the template flow responses without dropping a documented field', async () => {
-    // A response schema that strips fields would silently break the page; a real
-    // registration plus one representative payload proves the round trip.
-    const status = {
-      source: 'template', revision: 5,
-      application: { status: 'pending', applied_revision: 4, reported_at: '2026-10-29T15:00:00.000Z', error_code: null },
-      template_pins: [{ template_id: 'tpl', version: 2, content_hash: `sha256:${'a'.repeat(64)}` }],
-      pending: { base_revision: 4, target_revision: 5, resolution_identity: `sha256:${'d'.repeat(64)}`,
-        plan: { kind: 'template_collection_plan',
-          settings: { enabled: true, interval_ms: 300000, timeout_ms: 5000, stale_after_ms: 900000,
-            max_counter_gap_ms: 900000, max_rows: 1000, max_concurrency: 1, max_series_per_resource: 100 },
-          parameters: [], releases: [{ nested: [1, 2] }], excluded: [] },
-        decided_at: '2026-10-29T15:00:00.000Z', operation_key: 'contract-pending' },
-      configuration: { overrides: { interval_ms: { mode: 'set', value: 30000 }, metrics: { 'db.uptime_seconds@1.0.0': 'disable' } }, group_id: null },
-      effective: { revision: 4, resolution_identity: `sha256:${'b'.repeat(64)}` },
-      published_at: '2026-10-29T15:00:00.000Z',
-    };
-    const preview = {
-      template: true, resource: { type: 'instance', id: 1 }, revision: 4,
-      resolution_identity: `sha256:${'a'.repeat(64)}`, executable: true,
-      settings: { enabled: true, interval_ms: 300000, timeout_ms: 5000, stale_after_ms: 900000,
-        max_counter_gap_ms: 900000, max_rows: 1000, max_concurrency: 1, max_series_per_resource: 100 },
-      parameters: [{ pin: { template_id: 'tpl', version: 1, content_hash: `sha256:${'a'.repeat(64)}` },
-        parameters: [{ name: 'interval_ms', type: 'integer', default: 300000, override: null, effective: 300000, source: 'default' }] }],
-      releases: [{ release: { id: 'mysql-basic', version: '2.0.0', digest: `sha256:${'c'.repeat(64)}` },
-        release_ref: 'mysql-basic@2.0.0', interval_ms: 300000, timeout_ms: 5000, collector_ids: ['status'],
-        metric_keys: ['db.uptime_seconds@1.0.0'], requests_per_hour_estimate: 12,
-        applicability: [{ attribute: 'db.version', value: '9.6.0', supported_values: ['9.6.0'], status: 'supported' }] }],
-      items: [{ template_id: 'tpl', item_id: 'uptime', item_version: 1,
-        canonical_metric: { id: 'db.uptime_seconds', semantic_version: '1.0.0' }, unit: 's', dimensions: {},
-        release: { id: 'mysql-basic', version: '2.0.0', digest: `sha256:${'c'.repeat(64)}` },
-        release_ref: 'mysql-basic@2.0.0', collector_id: 'status', implementation_id: 'mysql-status',
-        enabled: true, decision: 'collect', capability: 'supported' }],
-      excluded: [], budget: { estimate: true, request_unit: 'logical_reads', estimated_series_upper_bound: 1,
-        max_series_per_resource: 100, requests_per_hour_estimate: 12 },
-      plan: { kind: 'template_collection_plan', internal: true, persisted: false, applied: false, executable: true,
-        identity: `sha256:${'a'.repeat(64)}`, resource: { type: 'instance', id: '1' }, revision: 4,
-        settings: { enabled: true, interval_ms: 300000, timeout_ms: 5000, stale_after_ms: 900000,
-          max_counter_gap_ms: 900000, max_rows: 1000, max_concurrency: 1, max_series_per_resource: 100 },
-        parameters: [], releases: [{ steps: [{ items: [{ nested: 'kept' }] }] }], excluded: [],
-        budget: { estimate: true, request_unit: 'logical_reads', estimated_series_upper_bound: 1,
-          max_series_per_resource: 100, requests_per_hour_estimate: 12 } },
-    };
-    const stubs = { status: async () => status, preview: async () => preview, trial: async () => ({}), apply: async () => ({}) };
-    const app = Fastify();
-    await registerMetricTemplateRoutes(app, async request => {
-      // The pre-handler is the only place the platform attaches the authenticated actor.
-      (request as unknown as { user?: unknown }).user = {
-        userId: 1, username: 'contract', roles: ['admin'], permissions: ['*'], sessionVersion: 1,
-        instanceScopes: {}, requestId: 'contract-test',
-      };
-    }, stubs as never);
-    try {
-      const response = await app.inject({ method: 'GET', url: '/api/metrics/template-bindings/instance/1' });
-      expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual(status);
-      const body = { expected_revision: 4, template_pins: [{ template_id: 'tpl', version: 1, content_hash: `sha256:${'a'.repeat(64)}` }] };
-      const previewed = await app.inject({ method: 'POST', url: '/api/metrics/template-bindings/instance/1/preview', payload: body });
-      expect(previewed.statusCode).toBe(200);
-      expect(previewed.json()).toEqual(preview);
-    } finally { await app.close(); }
   });
 
   it('compiles all response schemas in Fastify', async () => {

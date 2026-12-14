@@ -1,34 +1,52 @@
-import { z } from 'zod';
+import { tb, type TbInfer } from '../validation/typebox-schema.js';
 import { unfenceJson } from '@slide/agent-core';
-import { migrateReference } from '../metrics/consumers/migration.js';
 import type { InvestigationResult } from './contracts.js';
 
-const text = z.string().trim().min(1).max(2000);
-const refs = z.array(z.string().min(1).max(128)).max(20);
-const assertion = z.strictObject({ statement: text, supportingToolCallIds: refs, contradictingToolCallIds: refs });
-const schema = z.strictObject({ analysisVersion: z.literal(1), summary: text,
-  claims: z.array(assertion).max(30), hypotheses: z.array(assertion).max(20),
-  unresolvedQuestions: z.array(text).max(30),
-  recommendations: z.array(z.strictObject({ action: text, priority: z.enum(['low', 'medium', 'high', 'critical']) })).max(30),
+const SERVER_LEGACY_METRIC_ALIASES: Record<string, string> = {
+  cpu_usage: 'linux.cpu.user_system_percent',
+  memory_usage: 'linux.memory.used_percent',
+  load_1min: 'linux.load.one_minute',
+  uptime: 'linux.uptime.seconds',
+  memory_used: 'linux.memory.used_bytes',
+  memory_total: 'linux.memory.total_bytes',
+  load_5min: 'linux.load.five_minutes',
+  load_15min: 'linux.load.fifteen_minutes',
+  swap_usage: 'linux.swap.used_percent',
+  process_count: 'linux.processes.count',
+  top_processes_cpu: 'linux.processes.sample_max_cpu_percent',
+  top_processes_memory: 'linux.processes.cpu_sample_max_memory_percent',
+  filesystem_used_bytes: 'host.filesystem.used_bytes',
+  filesystem_size_bytes: 'host.filesystem.size_bytes',
+  filesystem_available_bytes: 'linux.filesystem.available_bytes',
+  filesystem_inode_usage: 'linux.filesystem.inode_used_percent',
+};
+
+const text = tb.string().trim().min(1).max(2000);
+const refs = tb.array(tb.string().min(1).max(128)).max(20);
+const assertion = tb.strictObject({ statement: text, supportingToolCallIds: refs, contradictingToolCallIds: refs });
+const schema = tb.strictObject({ analysisVersion: tb.literal(1), summary: text,
+  claims: tb.array(assertion).max(30), hypotheses: tb.array(assertion).max(20),
+  unresolvedQuestions: tb.array(text).max(30),
+  recommendations: tb.array(tb.strictObject({ action: text, priority: tb.enum(['low', 'medium', 'high', 'critical']) })).max(30),
 });
 
 // Provider planning is a strict subset of the publication contract. Existing
 // valid persisted analyses remain compatible with the original validator.
-const concise = z.string().trim().min(1).max(160);
+const concise = tb.string().trim().min(1).max(160);
 const shortAssertion = assertion.extend({ statement: concise, supportingToolCallIds: refs.max(4), contradictingToolCallIds: refs.max(4) });
 // A requested per-dimension inventory must fit without merging identities or
 // dropping raw values to satisfy a short narrative's four-claim limit.
 const detailedAssertion = shortAssertion.extend({ statement: text.max(800), supportingToolCallIds: refs.min(1).max(4) });
-const providerSchema = schema.extend({ summary: text.max(400), claims: z.array(detailedAssertion).max(16),
-  hypotheses: z.array(shortAssertion).max(2), unresolvedQuestions: z.array(text.max(120)).max(4),
-  recommendations: z.array(z.strictObject({ action: text.max(120), priority: z.enum(['low', 'medium', 'high', 'critical']) })).max(3),
+const providerSchema = schema.extend({ summary: text.max(400), claims: tb.array(detailedAssertion).max(16),
+  hypotheses: tb.array(shortAssertion).max(2), unresolvedQuestions: tb.array(text.max(120)).max(4),
+  recommendations: tb.array(tb.strictObject({ action: text.max(120), priority: tb.enum(['low', 'medium', 'high', 'critical']) })).max(3),
 });
 
 const MODEL_OUTPUT_POLICY = `
 Chinese JSON;8192 incl reasoning/closure. Narrative<=4 short claims/~2000 tokens;inventory one/identity/~5000.
 FS full resource/mount/device/fs_type;raw used/size,unit,observed_at,quality/accuracy/coverage/freshness. Pair identity/window/time/unit,never index. Missing/duplicate/mismatch unpaired;null/0/failure/stale/partial/estimated/unsupported/unknown literal;size0 no ratio/health. Gaps:unresolvedQuestions. No proof: claims/hypotheses/recommendations=[];例「证据不足」「请补充时间范围」。
 Support THIS run's tool_call_id(even without contextReference)/bound current_execution_evidence;nonempty supportingToolCallIds per claim else unresolvedQuestions. No runtime_*/old/omitted/planning summaries as evidence/authority;hypotheses unverified;unknown never healthy.
-Final schema (unknown fields reject analysis): ${JSON.stringify(z.toJSONSchema(providerSchema))}`;
+Final schema (unknown fields reject analysis): ${JSON.stringify(tb.toJSONSchema(providerSchema))}`;
 export const MODEL_ANALYSIS_POLICY = `
 First batch: current values before metadata/alerts/relations: query_metrics(one core/returned ID; FS used/size together, same narrow window, no series_index) or get_resource_observations(limit:4). discover is definitions only; follow omitted-page routes.${MODEL_OUTPUT_POLICY}`;
 export const MONITORING_ANALYSIS_POLICY = `
@@ -361,8 +379,9 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
     const resource = row.resource ?? payload.resource;
     // The compatibility DTO returns the requested alias. Use the existing server mapping
     // so its percent observations still agree with the same canonical metric from query_metrics.
+    const bareId = row.metricId.replace(/^server_/, '');
     const id = resource?.type === 'server' && Number.isSafeInteger(resource.id)
-      ? migrateReference(resource, '', row.metricId.replace(/^server_/, '')).metric_id ?? row.metricId
+      ? (bareId.includes('.') ? bareId : (Object.hasOwn(SERVER_LEGACY_METRIC_ALIASES, bareId) ? SERVER_LEGACY_METRIC_ALIASES[bareId] : row.metricId))
       : row.metricId;
     const unit = id.endsWith('_percent') ? '%' : undefined;
     add(id, undefined, resource, row.dimensions, row.value, unit, row.metricId);
@@ -1010,7 +1029,7 @@ export function modelAnalysis(content: string, evidence: readonly any[]): ModelA
       .filter((e): e is EvidenceProfile => Boolean(e))
     : [...evidenceEntries.values()];
   if (evidence.length > 0 && violatesEvidenceGrounding(value.summary, allSupported)) return null;
-  const references = (a: z.infer<typeof assertion>) => ({ statement: a.statement,
+  const references = (a: TbInfer<typeof assertion>) => ({ statement: a.statement,
     supportingEvidenceIds: [...new Set(a.supportingToolCallIds.map(id => bindings.get(id)!))],
     contradictingEvidenceIds: [...new Set(a.contradictingToolCallIds.map(id => bindings.get(id)!))] });
   return { summary: value.summary, claims: value.claims.map(a => ({ ...references(a), kind: 'inference' })),

@@ -5,9 +5,9 @@ import { conservativePromptEstimate, estimateWithProvider } from './token-estima
 import { resolveContextConfig } from './model-context.js';
 import type { SessionEntry } from './session.js';
 import {
-  StructuredMemoryStore, applyCandidates, assertMemoryScope, memoryHash, ownerAlive,
+  applyCandidates, assertMemoryScope, memoryHash, ownerAlive,
   scopeKey, unsafeMemoryText, validateCandidates,
-  type MemoryInput, type MemoryJob, type MemoryLimits, type MemoryScope,
+  type MemoryInput, type MemoryJob, type MemoryLimits, type MemoryScope, type MemoryStoreBackend,
 } from './memory-record.js';
 
 export interface CommittedMemorySnapshot {
@@ -81,7 +81,7 @@ export class MemoryPipeline {
   private active = new Set<Promise<MemoryJob | null>>();
   private closing = false;
   readonly limits: MemoryLimits;
-  constructor(readonly store: StructuredMemoryStore, private extractor: MemoryExtractor, private reader: MemorySourceReader,
+  constructor(readonly store: MemoryStoreBackend, private extractor: MemoryExtractor, private reader: MemorySourceReader,
     readonly enabled = false, limits: Partial<MemoryLimits> = {}, private sessionBudget = { maxTotalTokens: 131072, maxProviderAttempts: 32 }) {
     this.limits = { ...DEFAULT_MEMORY_LIMITS, ...limits };
     if (Object.values(this.limits).some(v => !Number.isSafeInteger(v) || v <= 0)
@@ -179,7 +179,7 @@ export class MemoryPipeline {
     if (signal?.aborted) abort();
     const timer = setTimeout(() => controller.abort(new Error('MEMORY_DEADLINE')), Math.max(0, job.deadlineAt - Date.now()));
     this.controllers.set(id, controller);
-    const mutate = async (action: (j: MemoryJob, state: Parameters<Parameters<StructuredMemoryStore['transaction']>[0]>[0]) => void) => {
+    const mutate = async (action: (j: MemoryJob, state: Parameters<Parameters<MemoryStoreBackend['transaction']>[0]>[0]) => void) => {
       job = await this.store.transaction(s => {
         const j = s.jobs.find(j => j.id === id)!;
         if (j.owner?.token !== token) throw new Error('MEMORY_OWNERSHIP_LOST');

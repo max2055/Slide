@@ -26,9 +26,9 @@ export class WorkerRecovery {
   private isStopping(): boolean { return this.state === 'stopping'; }
 
   get ready() { return this.state === 'ready' && this.generation?.startup.ready === true; }
-  async assertOwned(): Promise<void> {
+  async assertOwned(options?: { allowCachedRead?: boolean }): Promise<void> {
     if (!this.ready) throw new Error('WORKER_LEASE_UNAVAILABLE');
-    await this.generation!.startup.assertOwned();
+    await this.generation!.startup.assertOwned(options);
   }
   private transition(state: RecoveryState, reason: string) {
     this.state = state; this.reason = reason; this.options.report?.(state, reason);

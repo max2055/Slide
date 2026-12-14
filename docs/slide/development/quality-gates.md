@@ -101,5 +101,4 @@ commit（完整 SHA；未提交变更另附 diff 哈希）：
 ## 相关文档
 
 - [AGENTS.md](../../../AGENTS.md)
-- [Provider 配置备份、恢复与脱敏流程](./provider-config-backup.md)
 - [当前版本项目范围](../requirements/current-version-scope.md)

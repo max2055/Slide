@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Pool, PoolConnection } from 'mysql2/promise';
-import { z } from 'zod';
+import { tb } from '../validation/typebox-schema.js';
 import type { ActorContext } from '../auth/actor-context.js';
 import type { InvestigationConnection } from '../adapter/canonical-store.js';
 import { KnowledgeService, type CaseReferenceBinding } from '../operations/knowledge/service.js';
@@ -8,8 +8,8 @@ import { KnowledgeStore } from '../operations/knowledge/store.js';
 import { CaseCursorCodec } from '../operations/knowledge/search.js';
 import type { ToolRegistry } from '@slide/agent-core';
 
-const query = z.strictObject({ query: z.string().trim().min(1).max(200), limit: z.number().int().min(1).max(5).default(3) });
-const bindings = z.array(z.strictObject({ id: z.string().uuid(), version: z.number().int().positive(), contentHash: z.string().regex(/^[a-f0-9]{64}$/) })).max(20);
+const query = tb.strictObject({ query: tb.string().trim().min(1).max(200), limit: tb.number().int().min(1).max(5).default(3) });
+const bindings = tb.array(tb.strictObject({ id: tb.string().uuid(), version: tb.number().int().positive(), contentHash: tb.string().regex(/^[a-f0-9]{64}$/) })).max(20);
 
 /** Dedicated executor capability, never added to ordinary Chat's registry. */
 export class InvestigationCaseReferences {

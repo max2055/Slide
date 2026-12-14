@@ -1,8 +1,9 @@
 import { hertzBeatAnalysisSnapshot, readHertzBeatInvestigationSource } from '../monitoring/hertzbeat/events-investigations.js';
+import { projectMetricSeries } from '../monitoring/hertzbeat/metric-projection.js';
+import { databaseService } from '../database-service.js';
 import { allocationHash, readExecutionAllocation, taskExecutionConfiguration, type FrozenExecutionAllocation, type TaskExecutionConfiguration } from './execution-allocation.js';
 import {acknowledgeSummary, parseSummaryJson, summaryRejection, responseHash as canonicalReceiptHash} from '@slide/agent-core';
 import { createHash, randomUUID } from 'node:crypto';
-import { metricDiscoveryPage } from '../metrics/consumers/discovery.js';
 import type { Pool } from 'mysql2/promise';
 import { MONITORING_ANALYSIS_POLICY } from './model-analysis.js';
 import {
@@ -41,7 +42,7 @@ import {
 } from './budget-ledger.js';
 import { executeToolWithPolicy } from '../tools/policy.js';
 import { readPostgresActivityTool } from './postgres-activity-tool.js';
-import { readMysqlActivityTool } from './mysql-activity-tool.js';
+import { createReadMysqlActivityTool, readMysqlActivityTool } from './mysql-activity-tool.js';
 import { managedPostgresEnabled, managedMysql84Enabled } from '../monitoring/hertzbeat/managed-bindings.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
 import { resolveToolResourceFromArgs } from '../tools/resource-resolver.js';
@@ -209,15 +210,108 @@ export function investigationToolContextResult(result: unknown, toolCallId: stri
   if (data?.source === 'hertzbeat'
     && ['query_metrics', 'get_resource_observations', 'get_server_metrics', 'get_server_alerts', 'list_active_alerts'].includes(toolName ?? '')) {
     const projected: Record<string, unknown> = { ...data, contextProjection: 'hertzbeat_monitoring_v1', contextReference: reference };
-    // Preserve the original receipt for the evidence viewer. A model preview uses
-    // a small sample per series so the next turn can include other tool results.
+    // Preserve the original receipt for the evidence viewer. Use question-driven
+    // projection (preserving per-series peak/trough/latest/gaps) instead of blind tail-slicing (§7.3).
     if (Array.isArray(data.metrics)) projected.metrics = data.metrics.map(metric => ({
       ...metric,
-      ...(Array.isArray(metric.series) ? { series: metric.series.map((series: { points: unknown[] }) => Array.isArray(series?.points) && series.points.length > 8
-        ? { ...series, points: series.points.slice(-8), receiptPointCount: series.points.length } : series) } : {}),
+      ...(Array.isArray(metric.series) ? {
+        series: metric.series.map((series: { points: Array<{ time: number; value: number | null }> }) => {
+          if (!Array.isArray(series?.points) || series.points.length <= 8) return series;
+          const summary = projectMetricSeries([series], { maxTotalPoints: 8, focus: 'balanced' }).series[0];
+          return {
+            ...series,
+            points: summary.points,
+            receiptPointCount: series.points.length,
+            projectionSummary: summary.projectionSummary,
+          };
+        }),
+      } : {}),
     }));
     if (Buffer.byteLength(JSON.stringify(projected)) <= 16384) return JSON.stringify({ ...observation, data: projected });
+
+    // Dual byte + point budget (§7.3): when verbose per-series projectionSummary exceeds
+    // the 16 KB model preview ceiling (e.g., 50 databases × 120 points), compact each series
+    // so every dimension's peak (time, value) + unit + receipt reference survives intact.
+    if (Array.isArray(data.metrics)) {
+      const selectCompactPoint = (series: any) => {
+        const pts: Array<{ time: number; value: number | null }> = Array.isArray(series?.points) ? series.points : [];
+        const summaryPeak = series?.projectionSummary?.peak;
+        if (summaryPeak && Number.isFinite(summaryPeak.time) && typeof summaryPeak.value === 'number' && Number.isFinite(summaryPeak.value)) {
+          return { time: summaryPeak.time, value: summaryPeak.value };
+        }
+        let best: { time: number; value: number } | null = null;
+        for (const p of pts) {
+          if (p && Number.isFinite(p.time) && typeof p.value === 'number' && Number.isFinite(p.value)) {
+            if (!best || p.value > best.value) best = { time: p.time, value: p.value };
+          }
+        }
+        return best ?? pts[pts.length - 1] ?? null;
+      };
+
+      const buildCompact = (includeSummary: boolean): Record<string, unknown> => ({
+        ...data,
+        contextProjection: 'hertzbeat_monitoring_compact_v1',
+        contextReference: reference,
+        metrics: data.metrics.map((metric: any) => ({
+          id: metric.id,
+          ...(metric.unit !== undefined ? { unit: metric.unit } : {}),
+          status: metric.status,
+          ...(metric.coverage !== undefined ? { coverage: metric.coverage } : {}),
+          ...(metric.reason !== undefined ? { reason: metric.reason } : {}),
+          ...(metric.omittedSeriesCount !== undefined ? { omittedSeriesCount: metric.omittedSeriesCount } : {}),
+          ...(Array.isArray(metric.series) ? {
+            series: metric.series.map((series: any) => {
+              const peakPt = selectCompactPoint(series);
+              const latestPt = series?.projectionSummary?.latest ?? (Array.isArray(series?.points) ? series.points[series.points.length - 1] : null);
+              const points: Array<{ time: number; value: number | null }> = [];
+              if (peakPt) points.push(peakPt);
+              if (includeSummary && latestPt && (!peakPt || latestPt.time !== peakPt.time)) points.push(latestPt);
+              return {
+                ...(series.dimension !== undefined ? { dimension: series.dimension } : {}),
+                points,
+                ...(includeSummary && series?.projectionSummary ? {
+                  projectionSummary: {
+                    originalPoints: series.projectionSummary.originalPoints,
+                    ...(peakPt ? { peak: peakPt } : {}),
+                    ...(latestPt ? { latest: latestPt } : {}),
+                    ...(series.projectionSummary.gapCount ? { gapCount: series.projectionSummary.gapCount } : {}),
+                  },
+                } : {}),
+              };
+            }),
+          } : {}),
+        })),
+      });
+
+      const compactWithSummary = buildCompact(true);
+      if (Buffer.byteLength(JSON.stringify(compactWithSummary)) <= 16384) {
+        return JSON.stringify({ ...observation, data: compactWithSummary });
+      }
+      const compactPeakOnly = buildCompact(false);
+      if (Buffer.byteLength(JSON.stringify(compactPeakOnly)) <= 16384) {
+        return JSON.stringify({ ...observation, data: compactPeakOnly });
+      }
+    }
   }
+  function metricDiscoveryPage(definitions: Array<Record<string, unknown>>, offset = 0, limit = 64, id?: string) {
+  const selected = id ? definitions.filter(d => d.id === id) : definitions.slice(offset, offset + limit);
+  return {
+    definitions: id ? selected : selected.map(d => ({
+      id: d.id, semantic_version: d.semantic_version, meaning: d.meaning,
+      category: d.category, scope: d.scope, unit: d.unit, kind: d.kind,
+      temporality: d.temporality, dimensions: d.dimensions,
+    })),
+    metric_ids: selected.map(d => d.id),
+    discovery: {
+      detail: id ? 'definition' : 'index',
+      total: definitions.length,
+      offset: id ? null : offset,
+      limit: id ? 1 : limit,
+      next_offset: !id && offset + limit < definitions.length ? offset + limit : null,
+    },
+  };
+}
+
   if (toolName === 'query_metrics' && Array.isArray(data?.definitions)) {
     // Old durable discovery includes the whole policy/plan. Keep its hash but
     // expose a legal first page. New receipts already contain the bounded page.
@@ -1048,8 +1142,18 @@ export class InvestigationExecutor {
       const legacyContext = this.options.contextInputLimit === undefined ? undefined
         : {...investigationContextLimits(modelCapabilities?.contextWindowTokens, this.options.contextInputLimit),
           maxTokens: Math.min(4096, modelCapabilities?.preferredOutputTokens ?? 4096, modelCapabilities?.maxOutputTokens ?? 4096)};
-      const configuredRuntime = storedBudget ? { contextWindowTokens: storedBudget.runtime.contextWindowTokens,
+      const baseConfiguredRuntime = storedBudget ? { contextWindowTokens: storedBudget.runtime.contextWindowTokens,
         maxTokens: storedBudget.runtime.outputTokens, summaryMaxTokens: storedBudget.runtime.summaryOutputTokens } : this.options.runtimeContext;
+      // Verified large-context providers must not be squeezed into the legacy
+      // 16k window when unconfigured (16k - 10240 summary - 1024 margin leaves
+      // only 4,736 tokens and triggers CONTEXT_UNRECOVERABLE on routine multi-tool
+      // ops runs). Explicit env/stored/frozen/resumed allocations always win.
+      const configuredRuntime = !storedBudget && !frozenAllocation && !state.runtimeContext && !legacyContext
+        && baseConfiguredRuntime?.contextWindowTokens === undefined
+        && modelCapabilities && modelCapabilities.source !== 'conservative-fallback'
+        && modelCapabilities.contextWindowTokens > 16_000
+        ? { contextWindowTokens: Math.min(65_536, modelCapabilities.contextWindowTokens), ...baseConfiguredRuntime }
+        : baseConfiguredRuntime;
       const runtimeContext = resolveInvestigationRuntime(modelCapabilities, configuredRuntime,
         frozenAllocation ? { contextWindowTokens: frozenAllocation.configuration.contextWindowTokens,
           maxTokens: frozenAllocation.configuration.maxTokens, summaryMaxTokens: frozenAllocation.configuration.summaryMaxTokens }
@@ -1156,7 +1260,7 @@ export class InvestigationExecutor {
       const contextToolResult = (result: unknown, _toolId: string) => result !== null && typeof result === 'object'
         && (result as { success?: boolean }).success === true && (result as { status?: string }).status !== 'error'
         ? JSON.stringify(result) : result;
-      let currentToolId: string | undefined;
+      let fallbackToolId: string | undefined;
       let fatalToolFailure: { toolCallId: string; stop: InvestigationStop } | undefined;
       const effective = await this.transaction(async (c) =>
         this.authorization.authorize(
@@ -1172,20 +1276,31 @@ export class InvestigationExecutor {
         if (profile.id === 'system') return this.options.systemToolsForInvestigation?.(actor, snapshot) ?? new ToolRegistry();
         const base = runtime.toolsForActor(actor), registry = new ToolRegistry();
         for (const name of base.toolNames) registry.register(base.get(name)!);
-        if (profile.version === 2) this.cases.register(registry, actor);
-        const directActivity = profile.version === 3 && managedPostgresEnabled() ? readPostgresActivityTool
-          : profile.version === 4 && managedMysql84Enabled() ? readMysqlActivityTool : undefined;
-        if (profile.id === 'ops' && directActivity) {
+        if (profile.version === 2 || profile.version === 5) this.cases.register(registry, actor);
+        const registerDirectActivity = (activityTool: typeof readPostgresActivityTool | typeof readMysqlActivityTool) => {
           registry.register({
-            name: directActivity.name, description: directActivity.description,
-            parameters: directActivity.parameters, readOnly: true, concurrencySafe: false, exclusive: true,
+            name: activityTool.name, description: activityTool.description,
+            parameters: activityTool.parameters, readOnly: true, concurrencySafe: false, exclusive: true,
             execute: async (value, toolContext) => {
-              const { decision, result } = await executeToolWithPolicy(actor, directActivity,
+              const { decision, result } = await executeToolWithPolicy(actor, activityTool,
                 value as Record<string, unknown>, undefined, undefined, undefined, undefined,
                 { investigationId, sessionKey: access.sessionId, signal: toolContext?.signal ?? control.signal });
               return { ...result, policyDecision: decision };
             },
           });
+        };
+        if (profile.id === 'ops') {
+          if ((profile.version === 3 || profile.version === 5) && managedPostgresEnabled()) {
+            registerDirectActivity(readPostgresActivityTool);
+          }
+          // Preserve strict v4 compatibility boundary: old v4 requests only activate under
+          // managedMysql84Enabled() and only execute the original v4 active-sessions query;
+          // v5 unlocks extended lock-wait chain diagnostics and on-demand DB reads.
+          if (profile.version === 4 && managedMysql84Enabled()) {
+            registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 4 }));
+          } else if (profile.version === 5 && (managedMysql84Enabled() || databaseService.isOnDemandMode())) {
+            registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 5 }));
+          }
         }
         return registry;
       };
@@ -1219,7 +1334,7 @@ export class InvestigationExecutor {
           exclusive: true,
           timeoutMs: Math.min(tool.timeoutMs ?? 10_000, 10_000),
           execute: async (value, toolContext) => {
-            const toolId = currentToolId;
+            const toolId = toolContext?.toolCallId ?? fallbackToolId;
             if (!toolId) throw new Error('INVESTIGATION_TOOL_BINDING_INVALID');
             let wrote = false, started = false;
             try {
@@ -1404,7 +1519,7 @@ export class InvestigationExecutor {
         onProviderRequest: observe,
         onToolExecution: observe,
         onToolEvent: async (e) => {
-          if (e.phase === 'running' && !e.progress) currentToolId = e.toolCallId;
+          if (e.phase === 'running' && !e.progress) fallbackToolId = e.toolCallId;
         },
         checkpointCallback: async (payload) => {
           const fatalStop = payload.phase === 'tools_completed' && fatalToolFailure

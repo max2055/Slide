@@ -44,7 +44,10 @@ export const HertzBeatEventListQuery = Type.Object({
 export const HertzBeatEventList = Type.Object({
   enabled: Type.Boolean(), sourceId: Type.Union([Type.String(), Type.Null()]),
   upstreamStatus: Type.Union([Type.Literal('fresh'), Type.Literal('stale'), Type.Literal('unavailable'), Type.Literal('disabled')]),
-  lastSuccessAt: instant, items: Type.Array(Type.Object(item, strict), { maxItems: 50 }), nextOffset: instant,
+  lastSuccessAt: instant,
+  lastCompleteAt: Type.Optional(instant),
+  scanStatus: Type.Optional(Type.Union([Type.Literal('complete'), Type.Literal('incomplete'), Type.Literal('unavailable')])),
+  items: Type.Array(Type.Object(item, strict), { maxItems: 50 }), nextOffset: instant,
   total: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
 }, { ...strict, $id: 'HertzBeatEventList' });
 

@@ -1,7 +1,6 @@
 import { expect, it } from 'vitest';
 import { formatMetricTime } from './metric-time.js';
 import { metricDisplayName } from './metric-display.js';
-import { templateName } from './metric-package-directory.js';
 
 it('formats ISO timestamps in the local zone without changing non-ISO labels', () => {
   const iso = '2026-10-21T23:45:00.000Z';
@@ -15,7 +14,4 @@ it('distinguishes known diagnostic names and reviewed extensions, retaining unkn
   expect(metricDisplayName('mysql.key_cache.used_percent')).toBe('键缓存使用率');
   expect(metricDisplayName('mysql.slow_queries.total')).toContain('累计');
   expect(metricDisplayName('vendor.real_metric')).toBe('vendor.real_metric');
-  expect(templateName('mysql-custom-processlist-connections')).toContain('会话');
-  expect(templateName('mysql-custom-slow-query-snapshot')).toContain('慢查询');
-  expect(templateName('vendor-real-package')).toBe('vendor-real-package');
 });

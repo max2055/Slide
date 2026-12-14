@@ -30,20 +30,25 @@ describe('instance query routes serve HertzBeat snapshots and never fall back to
     } finally { await app.close(); }
   });
 
-  it('keeps missing or stale samples off all legacy database reads', async () => {
+  it('keeps missing or stale monitoring samples off legacy DB reads while restoring on-demand schema-objects', async () => {
     const sample = vi.spyOn(snapshots, 'readDatabaseSnapshot').mockImplementation(async (_id, kind) => {
       throw new Error(kind === 'sessions' ? 'SOURCE_NOT_BOUND' : kind === 'topsql' ? 'SOURCE_NOT_COLLECTED' : 'SOURCE_STALE');
     });
     const legacy = [vi.spyOn(databaseService, 'getActiveSessions'), vi.spyOn(databaseService, 'getSlowQueries'),
-      vi.spyOn(databaseService, 'getSchemaObjects'), vi.spyOn(databaseService, 'getCapacityInfo')];
+      vi.spyOn(databaseService, 'getCapacityInfo')];
+    const schemaSpy = vi.spyOn(databaseService, 'getSchemaObjects').mockResolvedValue([{ schema: 'app', tables: [] }] as any);
     const app = await appWithAccess();
     try {
       for (const [kind, code] of Object.entries({ sessions: 'SOURCE_NOT_BOUND', topsql: 'SOURCE_NOT_COLLECTED',
-        capacity: 'SOURCE_STALE', 'schema-objects': 'SOURCE_NOT_COLLECTED' })) {
+        capacity: 'SOURCE_STALE' })) {
         const response = await app.inject(`/api/database/instances/991/${kind}`);
         expect(response.statusCode).toBe(503);
         expect(response.json()).toEqual({ error: code });
       }
+      const schemaResp = await app.inject('/api/database/instances/991/schema-objects');
+      expect(schemaResp.statusCode).toBe(200);
+      expect(schemaResp.json()).toEqual([{ schema: 'app', tables: [] }]);
+      expect(schemaSpy).toHaveBeenCalledExactlyOnceWith(991, expect.any(Function));
       expect(sample.mock.calls.map(([, kind]) => kind)).toEqual(['sessions', 'topsql', 'capacity']);
       for (const method of legacy) expect(method).not.toHaveBeenCalled();
     } finally { await app.close(); }

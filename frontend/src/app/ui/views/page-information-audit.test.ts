@@ -4,7 +4,6 @@ import { buildNavigationUrl } from '../app-navigation.ts';
 import { renderInvestigationDetail } from './investigation-detail.ts';
 import './prompt-settings.ts';
 import '../components/instance-diagnosis-modal.ts';
-import '../components/template-governance.ts';
 
 const flush = async () => {
   await new Promise((resolve) => setTimeout(resolve, 0));
@@ -161,41 +160,5 @@ describe('Page information audit regressions (2026-11-29)', () => {
     expect(text).not.toContain('+ 新建版本');
     expect(text).not.toContain('AI 优化');
     expect([...elReadonly.shadowRoot.querySelectorAll('button')].map(b => b.textContent?.trim())).not.toContain('使用');
-  });
-
-  it('Item 27: template-governance surfaces selected resources and target version impact check before collapsed maintenance controls', async () => {
-    const catalog = [{ template_id: 'tpl-1', name: 'Linux 基础模板', versions: [{ version: 2 }] }];
-    const inventory = [
-      { type: 'server', id: 1, name: 'web-01', revision: 1 },
-      { type: 'server', id: 2, name: 'web-02', revision: 1 },
-    ];
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ templates: catalog, items: inventory }), { status: 200 }));
-    const view = document.createElement('template-governance') as any;
-    view.initialResources = [{ type: 'server', id: 1 }, { type: 'server', id: 2 }];
-    document.body.append(view);
-    await flush();
-    await view.updateComplete;
-    view.selected = new Set(['server:1', 'server:2']);
-    view.catalog = catalog;
-    view.inventory = inventory;
-    view.template = 'tpl-1';
-    view.to = '2';
-    view.editor = {
-      template: { template_id: 'tpl-1', name: 'Linux 基础模板', revision: 1 },
-      draft: { revision: 2 },
-      versions: [{ version: 2 }],
-      can_manage: true,
-    };
-    await view.updateComplete;
-
-    const root = view.shadowRoot!;
-    const selectedSection = root.querySelector('section[aria-label="已选绑定资源"]')!;
-    const impactButton = root.querySelector('button[data-impact]')!;
-    const publishButton = [...root.querySelectorAll('button')].find(b => b.textContent?.includes('发布治理版本'))!;
-    expect(selectedSection.textContent).toContain('已选资源（2 台）');
-    expect(selectedSection.compareDocumentPosition(impactButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(impactButton.compareDocumentPosition(publishButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    const maintenanceDetails = [...root.querySelectorAll('details')].find(d => d.contains(publishButton));
-    expect(maintenanceDetails?.open).toBe(false);
   });
 });

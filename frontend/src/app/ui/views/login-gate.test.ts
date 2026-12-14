@@ -22,7 +22,7 @@ beforeEach(() => {
 afterEach(() => { host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('login validation and compatibility', () => {
-  for (const locale of ['zh-CN', 'en'] as const) {
+  for (const locale of ['zh-CN'] as const) {
     it(`${locale}: blocks missing credentials and translates errors/actions`, async () => {
       await i18n.setLocale(locale);
       const login = vi.spyOn(apiClient, 'directLogin');

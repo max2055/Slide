@@ -1,18 +1,18 @@
-import path from 'node:path';
 import {
-  MemoryPipeline, ProviderMemoryExtractor, StructuredMemoryStore, memoryHash,
+  MemoryPipeline, ProviderMemoryExtractor, memoryHash,
   MemoryRetriever, emptyRetrieval, type LLMProvider, type MemoryScope, type MemoryRetrievalLimits, type MemorySourceReader,
 } from '@slide/agent-core';
 import type { ActorContext } from '../auth/actor-context.js';
 import { canonicalStore } from './canonical-store.js';
 import { agentRunService } from './agent-run-service.js';
 import { chatDatabaseService } from '../chat-database-service.js';
+import { MySqlMemoryStore } from './mysql-memory-store.js';
 
 /** Authenticated business entrance. Extraction has no registry, tools, approvals or write-to-chat capability. */
 export class BusinessMemoryService {
   readonly pipeline: MemoryPipeline;
   readonly retriever: MemoryRetriever;
-  constructor(workspace: string, private workspaceId: string | undefined, provider: () => Promise<LLMProvider>, pipeline?: MemoryPipeline,
+  constructor(_workspace: string, private workspaceId: string | undefined, provider: () => Promise<LLMProvider>, pipeline?: MemoryPipeline,
     limits: Partial<MemoryRetrievalLimits> = {}) {
     const enabled = process.env.SLIDE_MEMORY_PIPELINE_ENABLED === 'true';
     if ((enabled || pipeline?.enabled) && !workspaceId?.trim()) throw new Error('MEMORY_WORKSPACE_ID_REQUIRED');
@@ -24,7 +24,7 @@ export class BusinessMemoryService {
         for (let offset = 0; offset < ids.length; offset += 1000) live.push(...await canonicalStore.getCommittedMemoryInputs(Number(scope.actorId), scope.sessionId, ids.slice(offset, offset + 1000)));
         return live;
       };
-    this.pipeline = pipeline ?? new MemoryPipeline(new StructuredMemoryStore(path.join(workspace, '.slide', 'structured-memory')),
+    this.pipeline = pipeline ?? new MemoryPipeline(new MySqlMemoryStore(workspaceId ?? ''),
       new ProviderMemoryExtractor(provider), reader, enabled);
     this.retriever = new MemoryRetriever(scope => this.pipeline.store.list(scope), reader, {
       ...(process.env.SLIDE_MEMORY_RETRIEVAL_MAX_COUNT !== undefined ? { maxCount: Number(process.env.SLIDE_MEMORY_RETRIEVAL_MAX_COUNT) } : {}),

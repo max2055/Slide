@@ -110,7 +110,7 @@ for (const width of includeLegacyViewports ? [1440, 390] : [1440]) {
     });
     test('explicit refresh and next send clear stale run/recovery notices', async ({ page }) => {
       await page.evaluate(() => (window as any).noticeFixture.error('余额不足，请充值后重试'));
-      if (width === 1440) await page.getByRole('button', { name: 'Refresh chat data' }).click();
+      if (width === 1440) await page.getByRole('button', { name: /刷新聊天数据|Refresh chat data/ }).click();
       else await page.evaluate(() => (window as any).noticeFixture.history(true));
       await expect(page.locator('app-notice')).toHaveCount(0);
       await page.evaluate(async () => {

@@ -349,7 +349,7 @@ export class WorkerRuntime {
   constructor(private readonly store: WorkflowStore, readonly workerId: string, private readonly leaseSeconds = 30) {}
   async claim(): Promise<ClaimedJob | null> { return this.store.claim(this.workerId, this.leaseSeconds); }
   async heartbeat(job: ClaimedJob): Promise<boolean> { return this.store.heartbeat(job.id, this.workerId, job.fencingToken, this.leaseSeconds); }
-  async runOnce(handler: (job: ClaimedJob, context: JobExecutionContext) => Promise<void>, now = Date.now()): Promise<'idle' | WorkflowState> {
+  async runOnce(handler: (job: ClaimedJob, context: JobExecutionContext) => Promise<void>, now?: number): Promise<'idle' | WorkflowState> {
     if (this.stopped) return 'cancelled';
     if (this.runInFlight || this.pendingRenewal) return 'running';
     this.runInFlight = true;
@@ -444,7 +444,8 @@ export class WorkerRuntime {
             correlationId: job.id, jobType: job.type, durationMs: durationMs(), errorCode: complete ? undefined : 'WORKFLOW_LEASE_LOST' });
           return complete ? 'completed' : 'retry';
         }
-        const retryAt = job.attempts >= job.maxAttempts ? null : new Date(now + Math.min(60_000, 1_000 * 2 ** Math.max(0, job.attempts - 1)));
+        const failedAt = now ?? Date.now();
+        const retryAt = job.attempts >= job.maxAttempts ? null : new Date(failedAt + Math.min(60_000, 1_000 * 2 ** Math.max(0, job.attempts - 1)));
         const recorded = await this.store.fail(job, this.workerId, handlerError instanceof Error ? handlerError : new Error(String(handlerError)), retryAt);
         // An intake failure already retains its original durable queue fact.
         // Enqueuing another intake job here would recurse when ingest is down.

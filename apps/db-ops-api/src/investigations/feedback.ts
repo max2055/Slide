@@ -131,8 +131,11 @@ function isPlainReadOnlySql(raw: any): boolean {
     && !/\bFOR\s+(?:UPDATE|SHARE)\b|\bLOCK\s+IN\s+SHARE\s+MODE\b/i.test(obj.sql);
 }
 
+const isRetestObservationSource = (source: unknown): boolean =>
+  source === 'retest:formal-observations' || source === 'retest:hertzbeat-observations';
+
 function isPassiveMetricEvidence(meta: any, raw: any): boolean {
-  if (meta?.source === 'retest:formal-observations') return true;
+  if (isRetestObservationSource(meta?.source)) return true;
   if (isConnectivityProbe(meta, raw)) return true;
   if (typeof meta?.source !== 'string' || !meta.source.startsWith('tool:')) return false;
   if (isPlainReadOnlySql(raw)) return true;
@@ -245,7 +248,7 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
             });
             if (preReopenWindow || preReopenEvidence) throw new InvestigationStoreError('VERSION_CONFLICT');
           }
-          const retestIds=references.filter((_,index)=>metadata[index]?.source==='retest:formal-observations').map(r=>r.id);
+          const retestIds=references.filter((_,index)=>isRetestObservationSource(metadata[index]?.source)).map(r=>r.id);
           if (!await currentRecoveryTimeline(c, investigationId, investigation.scopeVersion, command.verification, retestIds))
             throw new InvestigationStoreError('VERSION_CONFLICT');
         }
@@ -535,7 +538,7 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
           return hasServiceHealthSignal(fault.raw, fault.meta);
         };
         const isDirectStructuredHealthRetest = (meta: any, raw: any): boolean => {
-          if (meta?.source === 'retest:formal-observations') return false;
+          if (isRetestObservationSource(meta?.source)) return false;
           const toolName = typeof meta?.toolName === 'string' ? meta.toolName.trim() : '';
           if (toolName && PASSIVE_METRIC_TOOLS.has(toolName)) return false;
           if (raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as Record<string, unknown>).sql === 'string') return false;
@@ -891,7 +894,7 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
             || references.some(ref => ref.status === 'expired')
             || decode(source?.request_snapshot)?.scopeVersion !== investigation.scopeVersion
             || !await currentRecoveryTimeline(c, investigationId, investigation.scopeVersion, record.verification,
-              references.filter((_, index) => metadata[index]?.source === 'retest:formal-observations').map(ref => ref.id));
+              references.filter((_, index) => isRetestObservationSource(metadata[index]?.source)).map(ref => ref.id));
         }
         if (record.verification?.actionReport) {
           record.staleVerification = record.staleVerification || record.staleResult || investigation.version !== record.version;

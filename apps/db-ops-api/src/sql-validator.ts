@@ -325,6 +325,26 @@ export function isSingleReadOnlySql(sql: string, dialect?: string): SqlClassific
 }
 
 /**
+ * Checks whether a write statement AST or SQL skeleton contains dangerous clauses or
+ * unapproved SQL functions (e.g. LOAD_FILE, SLEEP, BENCHMARK, INTO OUTFILE, FOR UPDATE).
+ */
+export function hasUnsafeWriteFeatures(astNode: unknown, sql: string, dialect: string = 'mysql'): SqlReasonCode | null {
+  if (!DIALECTS.has(dialect) || !sql.trim()) return 'UNCLASSIFIED';
+  const escaped = scanSqlTokens(sql, dialect, true);
+  const scans = dialect === 'mysql'
+    ? [escaped, scanSqlTokens(sql, dialect, false)].filter((s): s is ScannedSql => s !== null)
+    : (escaped ? [escaped] : []);
+  if (scans.length === 0) return 'UNCLASSIFIED';
+  for (const scan of scans) {
+    const fromText = dangerousSelectText(scan.skeleton);
+    if (fromText) return fromText;
+  }
+  if (astHasLockingRead(astNode)) return 'LOCKING_READ';
+  if (checkUnsafeFunctions(astNode)) return 'DANGEROUS_FUNCTION';
+  return null;
+}
+
+/**
  * 验证 SQL 是否为纯 SELECT 查询。
  * 省略方言时保持 MySQL，与既有调用方兼容。显式传入未知方言时拒绝，而不是退回 MySQL。
  * @param sql 用户输入的 SQL 语句
@@ -400,4 +420,55 @@ function checkUnsafeFunctions(node: any): string | null {
     if (result) return result;
   }
   return null;
+}
+
+function unquoteSqlIdentifier(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    if ((trimmed.startsWith('`') && trimmed.endsWith('`')) || (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+      return trimmed.slice(1, -1).replace(/``/g, '`').replace(/""/g, '"').trim();
+    }
+  }
+  return trimmed;
+}
+
+function collectAstDatabases(node: any, out: Set<string>): void {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectAstDatabases(item, out);
+    return;
+  }
+  if (typeof node.db === 'string' && node.db.trim() && (typeof node.table === 'string' || typeof node.view === 'string' || node.type === 'table')) {
+    const clean = unquoteSqlIdentifier(node.db);
+    if (clean) out.add(clean);
+  }
+  for (const key of Object.keys(node)) {
+    if (key === 'db') continue;
+    collectAstDatabases(node[key], out);
+  }
+}
+
+const QUALIFIED_TARGET_CLAUSE_RE = /\b(?:INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+LOW_PRIORITY)?(?:\s+IGNORE)?|DELETE\s+FROM|TRUNCATE\s+(?:TABLE\s+)?|DROP\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW|INDEX|TRIGGER|PROCEDURE|FUNCTION)\s+(?:IF\s+EXISTS\s+)?|ALTER\s+(?:TABLE|VIEW)\s+|CREATE\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?|MERGE\s+INTO|RENAME\s+TABLE|FROM|JOIN)\s+((?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z_][\w$]*))\s*\.\s*(?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[A-Za-z_][\w$]*)/gi;
+
+/**
+ * Extract all explicit schema/database qualifiers referenced by a SQL statement.
+ * Preserves exact identifier case (never folds case blindly) so case-sensitive
+ * engines such as MySQL with lower_case_table_names=0 cannot conflate distinct
+ * databases like `review_a` and `Review_A` (§6.2–6.3).
+ */
+export function extractSqlReferencedDatabases(sql: string, dialect = 'mysql'): string[] {
+  const found = new Set<string>();
+  const classification = classifySql(sql, dialect);
+  if (classification.ast) {
+    collectAstDatabases(classification.ast, found);
+  }
+  const scanned = scanSqlTokens(sql, dialect, dialect === 'mysql');
+  const text = scanned?.canonical ?? sql;
+  QUALIFIED_TARGET_CLAUSE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = QUALIFIED_TARGET_CLAUSE_RE.exec(text)) !== null) {
+    const clean = unquoteSqlIdentifier(match[1] ?? '');
+    if (clean) found.add(clean);
+  }
+  return [...found];
 }

@@ -5,7 +5,7 @@ import type { ResourceMonitoringOverview } from '../monitoring/hertzbeat/contrac
 import type { ActorContext } from '../auth/actor-context.js';
 import { ResourceAgentDiagnosisService } from './resource-agent-diagnosis-service.js';
 import { ResourceDiagnosticService } from './resource-diagnostic-service.js';
-import { PolicyError } from '../metrics/policy/model.js';
+import { PolicyError } from './policy-primitives.js';
 import { analysisAuthorizationVersion } from '../analysis/analysis-identity.js';
 const actor: ActorContext = { userId: 1, username: 'test', roles: [], permissions: ['*'], sessionVersion: 1, instanceScopes: {}, requestId: 'test' };
 const apps: ReturnType<typeof Fastify>[] = [];

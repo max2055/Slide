@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { z } from 'zod';
+import { tb, type TbType } from '../../validation/typebox-schema.js';
 import {
   ActorContextService,
   ActorAuthenticationError,
@@ -13,7 +13,7 @@ import {
   OperationsError,
   type ActionPlanVersion,
 } from '../contracts.js';
-import { assertOperationsEnabled, operationsFlags, type OperationsFlags } from '../feature-flags.js';
+import { assertDemoActionAllowed, assertOperationsEnabled, operationsFlags, type OperationsFlags } from '../feature-flags.js';
 import {
   ACTION_APPROVAL_KIND,
   ACTION_APPROVAL_TOOL,
@@ -28,17 +28,17 @@ import {
   PlanStore, PlanSources, planRows, decodePlanJson, type PlanConnection, type PlanSourceProof,
 } from './plan-store.js';
 
-const refSchema = z.strictObject({
-  planId: z.string().min(1).max(128),
-  expectedVersion: z.number().int().positive().safe(),
+const refSchema = tb.strictObject({
+  planId: tb.string().min(1).max(128),
+  expectedVersion: tb.number().int().positive().safe(),
 });
 const reviewSchema = refSchema.extend({
-  approvalId: z.string().regex(/^[1-9]\d{0,19}$/),
-  action: z.enum(['approve', 'reject']),
-  note: z.string().max(1000).default(''),
+  approvalId: tb.string().regex(/^[1-9]\d{0,19}$/),
+  action: tb.enum(['approve', 'reject']),
+  note: tb.string().max(1000).default(''),
 });
-const executeSchema = refSchema.extend({ approvalId: z.string().regex(/^[1-9]\d{0,19}$/) });
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+const executeSchema = refSchema.extend({ approvalId: tb.string().regex(/^[1-9]\d{0,19}$/) });
+function parse<T>(schema: TbType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) throw new OperationsError('OPERATIONS_INPUT_INVALID');
   return result.data;
@@ -114,6 +114,7 @@ export class ActionPlanService {
       this.enabled();
       const now = await this.store.now(c);
       const content = proposedContent(contentInput, caller, now, lifetimeMs);
+      assertDemoActionAllowed(this.flags(), content.tool.name);
       const plan: ActionPlanVersion = {
         id: randomUUID(),
         version: 1,
@@ -146,6 +147,7 @@ export class ActionPlanService {
       await this.authorization.authorize(c, caller, resources, 'actions:propose');
       const now = await this.store.now(c),
         content = proposedContent(contentInput, caller, now, lifetimeMs);
+      assertDemoActionAllowed(this.flags(), content.tool.name);
       if (content.investigationId !== previous.content.investigationId)
         throw new OperationsError('OPERATIONS_INPUT_INVALID');
       const plan: ActionPlanVersion = {

@@ -7,13 +7,15 @@ import type { JobRegistry } from './job-registry.js';
 import { registerNotificationHandlers } from './notification-handlers.js';
 import { registerReportScheduleHandler } from './report-schedule-handler.js';
 import { SLIDE_MONITORING_CUTOVER } from '../monitoring/hertzbeat/cutover.js';
-import { COLLECT_NOW_JOB_TYPE, JOB_TYPE as METRICS_COLLECT_JOB_TYPE } from '../metrics/scheduler/store.js';
+
+const RETIRED_METRICS_COLLECT_JOB_TYPE = 'metrics.collect';
+const RETIRED_COLLECT_NOW_JOB_TYPE = 'metrics.collect_now';
 
 interface WorkflowHandlerDependencies {
   systemEventBridge?: Pick<MysqlSystemEventBridge, 'handler'>;
   investigationEngine?: () => Promise<import('../adapter/types.js').IAgentEngine>;
   databaseLogService: Pick<typeof databaseLogService, 'collectLogs'>;
-  baselineCalculator: { cleanupOldBaselines(): Promise<unknown> };
+  baselineCalculator?: { cleanupOldBaselines(): Promise<unknown> };
   reportSchedule: Parameters<typeof registerReportScheduleHandler>[1];
   notificationDatabaseService: Parameters<typeof registerNotificationHandlers>[1];
   notificationService: Parameters<typeof registerNotificationHandlers>[2];
@@ -39,7 +41,8 @@ export function registerWorkflowHandlers(registry: JobRegistry, deps: WorkflowHa
   const {
     baselineCalculator, reportSchedule, notificationDatabaseService, notificationService, reportDatabaseService,
   } = deps;
-  registry.register('baseline.cleanup', async () => completion('baseline.cleanup', await baselineCalculator.cleanupOldBaselines()));
+  registry.register('baseline.cleanup', async () =>
+    baselineCalculator ? completion('baseline.cleanup', await baselineCalculator.cleanupOldBaselines()) : undefined);
   // Retired Slide self-built monitoring jobs settle deterministically if any leftover durable rows exist.
   for (const retired of [
     DATABASE_LOG_COLLECTION_HANDLER,
@@ -48,9 +51,9 @@ export function registerWorkflowHandlers(registry: JobRegistry, deps: WorkflowHa
   ] as const) {
     registry.register(retired, async (_payload, job) => monitoringCutoverCompletion(job.type));
   }
-  registry.register(METRICS_COLLECT_JOB_TYPE, async () => undefined);
+  registry.register(RETIRED_METRICS_COLLECT_JOB_TYPE, async () => undefined);
   registry.register('metrics.retention', async () => undefined);
-  registry.register(COLLECT_NOW_JOB_TYPE, async () => { throw new Error('METRIC_COLLECTION_DISABLED'); });
+  registry.register(RETIRED_COLLECT_NOW_JOB_TYPE, async () => { throw new Error('METRIC_COLLECTION_DISABLED'); });
   registerReportScheduleHandler(registry, reportSchedule);
   registerNotificationHandlers(registry, notificationDatabaseService, notificationService, reportDatabaseService);
 }

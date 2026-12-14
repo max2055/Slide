@@ -157,7 +157,8 @@ export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHa
     if (scope && !hasHertzBeatResourceGrant(actor, scope)) throw absent();
     const offset = pageInteger(query.offset, 0, 0, 100_000);
     const limit = pageInteger(query.limit, 50, 1, 50);
-    if (!options) return { enabled: false, sourceId: null, upstreamStatus: 'disabled', lastSuccessAt: null, items: [], nextOffset: null,
+    if (!options) return { enabled: false, sourceId: null, upstreamStatus: 'disabled', lastSuccessAt: null,
+      lastCompleteAt: null, scanStatus: 'unavailable' as const, items: [], nextOffset: null,
       ...(window ? { total: 0 } : {}) };
     const pool = options.pool();
     if (!pool) throw new Error('HERTZBEAT_EVENT_STORE_UNAVAILABLE');

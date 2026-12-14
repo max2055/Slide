@@ -1,4 +1,3 @@
-import {reviewedSqlCatalog} from '../metrics/database/reviewed-sql-catalog.js';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { OpenAIProvider, ToolRegistry, type Message } from '@slide/agent-core';
@@ -18,7 +17,19 @@ import '../tools/ops/index.js';
 import '../tools/generated/slide-self-mgmt/resource_tools.js';
 import '../tools/generated/slide-self-mgmt/server_tools.js';
 import {createQueryMetricsTool} from '../tools/ops/query_metrics.js';
-import {admin} from '../metrics/policy/test-support.js';
+import type { ActorContext } from '../auth/actor-context.js';
+const admin: ActorContext = { userId: 1, username: 'admin', roles: ['admin'], permissions: ['*'], sessionVersion: 1, instanceScopes: {}, requestId: 'test-admin' };
+const ZERO_FIXTURE_DEFINITION = {
+  id: 'mysql.slow_queries.total',
+  semantic_version: '1.0.0',
+  meaning: 'Slow queries count',
+  category: 'performance',
+  scope: 'instance',
+  unit: 'count',
+  kind: 'gauge',
+  temporality: 'instant',
+  dimensions: [],
+};
 
 // Runtime internals are exercised through file URLs, as in the existing
 // projection tests; they are outside the API compiler's rootDir.
@@ -243,7 +254,7 @@ async function sdkReadableMetrics(states:string[], taskWindow?:number, taskOutpu
       const metric=structuredClone(metricData.metrics[state==='capacity'?1:0]),bucket=metric.series[0].buckets[0];
       if(state==='zero'){
         // Constructed offline boundary; never attribute this zero to r4 uptime.
-        metric.definition=structuredClone((reviewedSqlCatalog[1] as any).definition);
+        metric.definition=structuredClone(ZERO_FIXTURE_DEFINITION);
         metric.capability={status:'supported',basis:[{kind:'resource',evidence:'offline fixture'}]};metric.attempt=null;
         bucket.metric={id:metric.definition.id,semantic_version:metric.definition.semantic_version};
         bucket.unit='count';bucket.value={encoding:'uint64',value:'0'};bucket.sources=[];

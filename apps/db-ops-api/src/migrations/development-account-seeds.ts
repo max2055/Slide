@@ -2,19 +2,19 @@ import { constants } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { z } from 'zod';
+import { tb } from '../validation/typebox-schema.js';
 import type { MigrationConnection } from './types.js';
 
 const reconciliationRequired = 'LEGACY_DEVELOPMENT_ACCOUNTS_RECONCILIATION_REQUIRED';
-const accountIdSchema = z.number().int().positive().max(0xffffffff);
-const baselineAccountIdsSchema = z.array(accountIdSchema);
-const originsSchema = z.strictObject({
-  serverUuid: z.string().uuid(),
-  schema: z.string().min(1),
-  baselineChecksum: z.string().regex(/^[a-f0-9]{64}$/),
-  accounts: z.array(z.strictObject({
+const accountIdSchema = tb.number().int().positive().max(0xffffffff);
+const baselineAccountIdsSchema = tb.array(accountIdSchema);
+const originsSchema = tb.strictObject({
+  serverUuid: tb.string().uuid(),
+  schema: tb.string().min(1),
+  baselineChecksum: tb.string().regex(/^[a-f0-9]{64}$/),
+  accounts: tb.array(tb.strictObject({
     id: accountIdSchema,
-    source: z.enum(['development-seed', 'existing-account']),
+    source: tb.enum(['development-seed', 'existing-account']),
   })).max(1024),
 });
 

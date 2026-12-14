@@ -34,7 +34,6 @@ import { agentLogoUrl } from "./views/agents-utils.ts";
 import { chatSessionHost } from "./chat-session-state.ts";
 import "./views/legacy-runtime-logs.ts";
 import { renderChat } from "./views/chat.ts";
-import { renderCommandPalette } from "./views/command-palette.ts";
 import { renderGatewayUrlConfirmation } from "./views/gateway-url-confirmation.ts";
 import { renderLoginGate } from "./views/login-gate.ts";
 import {
@@ -84,7 +83,7 @@ const heavyViewLoaders: Partial<Record<AppViewState["tab"], () => Promise<unknow
   approval: () => import("./views/approval-dashboard.ts"),
   "operations-knowledge": () => import("./views/operations-knowledge.ts"),
   investigations: () => Promise.all([import("./views/workbench.ts"), import("./views/investigations.ts")]),
-  events: () => Promise.all([import("./views/event-center.ts"), import("./views/alerts.ts"), import("./views/event-management.ts")]),
+  events: () => import("./views/event-center.ts"),
   alerts: () => import("./views/event-center.ts"),
   reports: () => import("./views/reports.ts"),
   "audit-center": () => import("./views/audit-center.ts"),
@@ -95,7 +94,6 @@ const heavyViewLoaders: Partial<Record<AppViewState["tab"], () => Promise<unknow
   indexes: () => import("./views/index-management.ts"),
   docs: () => import("./views/docs-viewer.ts"),
   settings: () => import("./views/settings-shell.ts"),
-  "metric-registry": () => import("./views/metric-settings.js"),
   "llm-config": () => import("./views/llm-config.ts"),
   "ai-settings": () => import("./views/ai-settings.ts"),
   "scoring-settings": () => import("./views/scoring-settings.ts"),
@@ -333,30 +331,6 @@ export function renderApp(state: AppViewState) {
         :root[data-sidebar-position="right"] .shell--nav-collapsed:not(.shell--nav-drawer-open):has(operations-knowledge,operations-actions) .shell-nav { left:auto; right:0; }
       }
     </style>` : nothing}
-    ${renderCommandPalette({
-      permissions: legacyPermissions,
-      visibleTabs: state.settings.visibleTabs,
-      visibleTabsConfigured: state.settings.visibleTabsConfigured,
-      open: state.paletteOpen,
-      query: state.paletteQuery,
-      activeIndex: state.paletteActiveIndex,
-      onToggle: () => {
-        state.paletteOpen = !state.paletteOpen;
-      },
-      onQueryChange: (q) => {
-        state.paletteQuery = q;
-      },
-      onActiveIndexChange: (i) => {
-        state.paletteActiveIndex = i;
-      },
-      onNavigate: (tab) => {
-        state.setTab(tab as import("./navigation.ts").Tab);
-      },
-      onSlashCommand: (cmd) => {
-        state.setTab("chat" as import("./navigation.ts").Tab);
-        updateChatDraft(chatSessionHost(state), cmd.endsWith(" ") ? cmd : `${cmd} `);
-      },
-    })}
     <div
       class="shell ${['attention', 'investigations'].includes(state.tab) ? 'shell--workspace' : ''} ${isChat ? "shell--chat" : ""} ${chatFocus
         ? "shell--chat-focus"
@@ -384,18 +358,6 @@ export function renderApp(state: AppViewState) {
             <dashboard-header .tab=${state.tab}></dashboard-header>
           </div>
           <div class="topnav-shell__actions">
-            <button
-              type="button"
-              class="topbar-search"
-              @click=${() => {
-                state.paletteOpen = !state.paletteOpen;
-              }}
-              title=${`${t("overview.palette.label")} (⌘K)`}
-              aria-label=${t("overview.palette.label")}
-            >
-              <span class="topbar-search__label">${t("overview.palette.label")}</span>
-              <kbd class="topbar-search__kbd">⌘K</kbd>
-            </button>
             <div class="topbar-status">
               ${isChat ? renderChatMobileToggle(state) : nothing}
               <button
@@ -851,9 +813,6 @@ export function renderApp(state: AppViewState) {
           : nothing}
         ${state.tab === "reports"
           ? html`<reports-page></reports-page>`
-          : nothing}
-        ${state.tab === "metric-registry"
-          ? html`<metric-settings></metric-settings>`
           : nothing}
         ${state.tab === "events" || state.tab === "alerts"
           ? html`<event-center-page .permissions=${legacyPermissions}></event-center-page>`

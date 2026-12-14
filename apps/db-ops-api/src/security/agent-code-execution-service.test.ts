@@ -172,4 +172,34 @@ describe('AgentCodeExecutionService', () => {
       expect.objectContaining({ success: false, errorCode: 'SANDBOX_EXECUTION_FAILED' }),
     );
   });
+
+  it('propagates caller AbortSignal and cancels before status/execute with zero dispatches', async () => {
+    const sandbox = controller();
+    const service = new AgentCodeExecutionService(config(true) as any, sandbox as any);
+
+    // Cancelled before readiness check -> 0 status calls, 0 execute calls
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('cancelled'));
+    await expect(service.execute({ runtime: 'node', code: 'console.log(1)', signal: preAborted.signal })).resolves.toEqual(
+      expect.objectContaining({ success: false, errorCode: 'SANDBOX_CANCELLED' }),
+    );
+    expect(sandbox.status).not.toHaveBeenCalled();
+    expect(sandbox.execute).not.toHaveBeenCalled();
+
+    // Cancelled during status probe -> 1 status call, 0 execute calls
+    const midStatus = new AbortController();
+    const sandboxMid = controller({
+      status: vi.fn(async (sig?: AbortSignal) => {
+        midStatus.abort(new Error('abort-during-status'));
+        expect(sig?.aborted).toBe(true);
+        throw new DOMException('aborted', 'AbortError');
+      }),
+    });
+    const serviceMid = new AgentCodeExecutionService(config(true) as any, sandboxMid as any);
+    await expect(serviceMid.execute({ runtime: 'node', code: 'console.log(1)', signal: midStatus.signal })).resolves.toEqual(
+      expect.objectContaining({ success: false, errorCode: 'SANDBOX_CANCELLED' }),
+    );
+    expect(sandboxMid.status).toHaveBeenCalledTimes(1);
+    expect(sandboxMid.execute).not.toHaveBeenCalled();
+  });
 });

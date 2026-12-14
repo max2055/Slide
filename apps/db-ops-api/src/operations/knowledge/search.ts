@@ -1,19 +1,19 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { z } from 'zod';
+import { tb, type TbInfer, type TbInput, type TbOutput } from '../../validation/typebox-schema.js';
 import { OperationsError, operationsContentHash } from '../contracts.js';
 
-export const searchInputSchema = z.strictObject({
-  state: z.enum(['draft', 'pending_review', 'published', 'expired', 'withdrawn']).default('published'),
-  query: z.string().trim().max(200).default(''),
-  faultType: z.string().trim().min(1).max(100).optional(),
-  resourceType: z.enum(['instance', 'server', 'network_device']).optional(),
-  productVersion: z.string().trim().min(1).max(128).optional(),
-  resourceVersion: z.string().trim().min(1).max(128).optional(),
-  limit: z.number().int().min(1).max(50).default(20),
-  cursor: z.string().max(2048).optional(),
+export const searchInputSchema = tb.strictObject({
+  state: tb.enum(['draft', 'pending_review', 'published', 'expired', 'withdrawn']).default('published'),
+  query: tb.string().trim().max(200).default(''),
+  faultType: tb.string().trim().min(1).max(100).optional(),
+  resourceType: tb.enum(['instance', 'server', 'network_device']).optional(),
+  productVersion: tb.string().trim().min(1).max(128).optional(),
+  resourceVersion: tb.string().trim().min(1).max(128).optional(),
+  limit: tb.number().int().min(1).max(50).default(20),
+  cursor: tb.string().max(2048).optional(),
 });
-export type CaseSearchInput = z.input<typeof searchInputSchema>;
-export type CaseSearch = z.output<typeof searchInputSchema>;
+export type CaseSearchInput = TbInput<typeof searchInputSchema>;
+export type CaseSearch = TbOutput<typeof searchInputSchema>;
 
 /** Portable index, no optional MySQL parser. Bigram queries do not become an
  * OR of common Chinese characters. Unigrams support single-character queries. */
@@ -32,9 +32,9 @@ export function caseTokens(text: string, query = false): string[] {
   return [...tokens].sort();
 }
 
-const cursorSchema = z.strictObject({ after: z.string().uuid(), asOf: z.iso.datetime({ precision: 3 }),
-  filter: z.string().length(64), authority: z.string().length(64), expires: z.number().int() });
-export type SearchPosition = z.infer<typeof cursorSchema>;
+const cursorSchema = tb.strictObject({ after: tb.string().uuid(), asOf: tb.iso.datetime({ precision: 3 }),
+  filter: tb.string().length(64), authority: tb.string().length(64), expires: tb.number().int() });
+export type SearchPosition = TbInfer<typeof cursorSchema>;
 /** Encrypt keyset identity as well as authenticating it: cursors reveal no
  * hidden/global ordinal, resource identifier or permission snapshot. */
 export class CaseCursorCodec {

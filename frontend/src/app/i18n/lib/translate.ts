@@ -95,19 +95,6 @@ class I18nManager {
       }
     }
 
-    // Fallback to English.
-    if (value === undefined && this.locale !== DEFAULT_LOCALE) {
-      value = this.translations[DEFAULT_LOCALE];
-      for (const k of keys) {
-        if (value && typeof value === "object") {
-          value = (value as Record<string, unknown>)[k];
-        } else {
-          value = undefined;
-          break;
-        }
-      }
-    }
-
     if (typeof value !== "string") {
       return key;
     }

@@ -4,18 +4,10 @@
 <script type="module">
 import '/src/app/ui/views/instance-detail.ts';
 import '/src/app/ui/views/server-detail.ts';
-import '/src/app/ui/components/resource-metric-browser.ts';
 const url = new URL(location.href);
 const kind = url.searchParams.get('kind');
-if (kind === 'browser') {
-  const browser = document.createElement('resource-metric-browser');
-  browser.resourceType = 'server';
-  browser.resourceId = Number(url.searchParams.get('id') || '992');
-  document.body.append(browser);
-} else {
-  const isServer = kind === 'server';
-  url.pathname = isServer ? '/server-detail' : '/instance-detail';
-  history.replaceState(history.state, '', url);
-  document.body.append(document.createElement(isServer ? 'server-detail' : 'instance-detail-page'));
-}
+const isServer = kind === 'server';
+url.pathname = isServer ? '/server-detail' : '/instance-detail';
+history.replaceState(history.state, '', url);
+document.body.append(document.createElement(isServer ? 'server-detail' : 'instance-detail-page'));
 </script><body></body></html>

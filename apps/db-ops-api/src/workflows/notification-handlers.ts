@@ -6,8 +6,6 @@ import type { reportDatabaseService as ReportDatabase } from '../report-database
 import { validateNotificationChannelConfig } from '../notification-channel-config.js';
 import { isAlertEligibleForChannel } from './notification-dispatch.js';
 import { deliveryIdentity, deliveryStore, type DeliveryGate, type DeliveryRequest } from './delivery-store.js';
-import { parseRolloutAlertFence, rolloutAlertPublicationGate,
-  type RolloutAlertPublicationGate } from '../metrics/rollout/alert-publication-fence.js';
 
 /** All durable external effects pass through the business gate, including replay. */
 export function registerNotificationHandlers(
@@ -16,7 +14,6 @@ export function registerNotificationHandlers(
   notificationService: Pick<NotificationService, 'send' | 'buildMessage'>,
   reportDatabaseService: Pick<typeof ReportDatabase, 'getReportById'>,
   gate: DeliveryGate = deliveryStore,
-  publicationGate: RolloutAlertPublicationGate = rolloutAlertPublicationGate,
 ): void {
   for (const type of ['notification.deliver', 'report.notify']) {
     registry.register(type, async (_payload, job, context) => {
@@ -60,7 +57,6 @@ export function registerNotificationHandlers(
               message: identity.kind === 'notification'
                 ? notificationService.buildMessage(channel.type, notification, alert.instance_name, alert.instance_host)
                 : { type: 'scheduled_report', report: { id: source.id, name: (source as any).name, type: (source as any).type, format: (source as any).format, status: (source as any).status }, downloadPath: `/api/reports/${source.id}/download` },
-              rolloutFence: identity.kind === 'notification' ? parseRolloutAlertFence(source as any) : undefined,
             };
           }
         } catch (error) {
@@ -89,13 +85,7 @@ export function registerNotificationHandlers(
           // A successful sender has confirmed acceptance, including injected senders.
           transportStarted = true;
         };
-        const outcome = identity.kind === 'notification' && claim.request.rolloutFence
-          ? await publicationGate.run(identity.sourceId, claim.request.rolloutFence, publish)
-          : (await publish(), 'published');
-        if (outcome === 'stale') {
-          await gate.finish(job, context, claim, 'skipped', 'ROLLOUT_ALERT_STALE');
-          return;
-        }
+        await publish();
         await gate.finish(job, context, claim, 'sent');
       } catch (error) {
         if (error instanceof Error && (error.message === 'MAINTENANCE_SUPPRESSED' || error.message === 'MANUAL_SILENCE_SUPPRESSED')) {

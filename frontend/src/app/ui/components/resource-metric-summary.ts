@@ -1,5 +1,35 @@
 import type { CollectionStatus } from './metric-api.js';
-import type { MetricResult, SemanticResult } from './semantic-metrics.js';
+
+export interface MetricValue {
+  encoding: string;
+  value?: number | string;
+}
+
+export interface MetricBucket {
+  window: { from: string; to: string };
+  value: MetricValue | null;
+  unit: string;
+  freshness: 'fresh' | 'stale' | string;
+  accuracy?: string;
+  coverage: number;
+  quality: { status: string; reason?: string };
+  observed_at?: string | null;
+  sources?: unknown[];
+}
+
+export interface MetricResult {
+  definition: { id: string; semantic_version?: string; unit: string; meaning?: string; category?: string };
+  state: string;
+  capability?: unknown;
+  observed_at?: string | null;
+  series: Array<{ dimensions: Record<string, string>; buckets: MetricBucket[] }>;
+}
+
+export interface SemanticResult {
+  profile: { columns: Array<{ key: string; label?: string; metric: { id: string } }> };
+  window?: { from: string; to: string };
+  metrics: MetricResult[];
+}
 export const collectionLabels: Record<string, string> = {
   query_operation_unavailable: '不支持速率查询', loading: '正在读取', available: '采集正常', not_configured: '当前模板未覆盖', disabled: '已停用', unsupported: '不支持',
   permission_denied: '采集权限不足', temporary_failure: '采集失败', capability_unknown: '待验证',

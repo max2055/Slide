@@ -53,7 +53,6 @@ export type Tab =
   | "schema"
   | "indexes"
   | "reports"
-  | "metric-registry"
   | "events"
   | "users"
   | "llm-config"
@@ -97,7 +96,6 @@ const TAB_PATHS: Record<Tab, string> = {
   schema: "/schema",
   indexes: "/indexes",
   reports: "/reports",
-  "metric-registry": "/metric-registry",
   events: "/events",
   users: "/users",
   "llm-config": "/llm-config",
@@ -134,7 +132,6 @@ export const TAB_REQUIRED_PERMISSIONS: Partial<Record<Tab, string>> = {
   'llm-config': 'llm:view',
   'alerts': 'alert:view',
   'reports': 'report:view',
-  'metric-registry': 'metric:view',
   'events': 'alert:view',
   'ai-settings': 'ai:view',
   'agent-sessions': 'ai:view',
@@ -218,7 +215,8 @@ export function tabFromPath(pathname: string, basePath = ""): Tab | null {
 
 export function inferBasePathFromPathname(pathname: string): string {
   let normalized = normalizePath(pathname);
-  if (normalized.endsWith("/index.html")) {
+  const isIndexHtml = normalized.endsWith("/index.html");
+  if (isIndexHtml) {
     normalized = normalizePath(normalized.slice(0, -"/index.html".length));
   }
   if (normalized === "/") {
@@ -235,7 +233,7 @@ export function inferBasePathFromPathname(pathname: string): string {
       return prefix.length ? `/${prefix.join("/")}` : "";
     }
   }
-  return `/${segments.join("/")}`;
+  return isIndexHtml ? `/${segments.join("/")}` : "";
 }
 
 export function iconForTab(tab: Tab): IconName {
@@ -285,8 +283,6 @@ export function iconForTab(tab: Tab): IconName {
       return "search";
     case "reports":
       return "file-text";
-    case "metric-registry":
-      return "puzzle";
     case "events":
       return "radio";
     case "sessions":

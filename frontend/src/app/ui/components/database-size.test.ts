@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { databaseSizeSummary, formatDatabaseBytes } from './resource-metric-summary.js';
-import type { SemanticResult } from './semantic-metrics.js';
+import type { SemanticResult } from './resource-metric-summary.js';
 const result = (value: unknown = '8192', state = 'available', freshness = 'fresh'): SemanticResult => ({
   profile: { columns: [{ key: 'database_size', label: '数据库大小', metric: { id: 'mysql.tables.estimated_allocated_bytes' } }] },
   window: { from: '2026-10-09T00:00:00Z', to: '2026-10-09T00:01:00Z' },

@@ -4,8 +4,7 @@ import { SESSION_EXPIRED_EVENT } from '../../../api/index.js';
 import { customElement, property, state } from "lit/decorators.js";
 import { keyed } from 'lit/directives/keyed.js';
 import { hasSlidePermission } from '../app-settings.ts';
-import './event-management.ts';
-import './alerts.ts';
+import '../components/archived-event-detail.js';
 import '../components/hertzbeat-event-list.js';
 import '../components/hertzbeat-delivery-receipts.js';
 import { readEventId } from '../controllers/event-investigation-api.js';
@@ -203,18 +202,15 @@ export class EventCenterPage extends LitElement {
   private renderView() {
     if (this.activeView === 'notifications') {
       return html`
-        ${hasSlidePermission(this.permissions, 'alert:view') ? html`
+        ${hasSlidePermission(this.permissions, 'alert:view') || hasSlidePermission(this.permissions, 'notification:view') ? html`
           <hertzbeat-delivery-receipts class="monitoring-notifications"></hertzbeat-delivery-receipts>` : ''}
-        ${hasSlidePermission(this.permissions, 'notification:view') ? html`
-          <alerts-page mode="notifications"
-            .canReplayNotification=${hasSlidePermission(this.permissions, 'notification:manage')}></alerts-page>` : ''}
       `;
     }
     const groups = this.activeView === 'aggregate';
     if (groups && this.eventId) {
       return html`<event-management-page .eventId=${this.eventId} .returnTo=${this.eventReturnTo}
         .archived=${true}
-        .canViewInvestigations=${hasSlidePermission(this.permissions,'chat:view')}></event-management-page>`;
+        .canViewInvestigations=${hasSlidePermission(this.permissions, 'chat:view')}></event-management-page>`;
     }
     if (!groups && this.alertId) {
       const back = this.activeView === 'history' && this.eventSource === 'archive'

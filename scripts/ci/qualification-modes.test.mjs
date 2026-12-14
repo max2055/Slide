@@ -16,8 +16,8 @@ printf "docker %s\\n" "$*" >> "$CI_TRACE"
 case "$1" in
   port)
     case "$2" in
-      *-runtime) echo 127.0.0.1:33307 ;;
-      *-authorization) echo 127.0.0.1:33308 ;;
+      *-workflow) echo 127.0.0.1:33307 ;;
+      *-composition) echo 127.0.0.1:33308 ;;
       *) echo 127.0.0.1:33306 ;;
     esac ;;
   create)
@@ -62,8 +62,10 @@ case "$*" in
     if [ -n "$CI_STUB_BROWSER_FAIL" ]; then
       case "$*" in *"$CI_STUB_BROWSER_FAIL"*) exit 23 ;; esac
     fi ;;
-  *"exec vitest run"*"src/operations/source-package/"*)
-    printf 'Source package port=%s %s\\n' "$V23_SOURCE_TEST_MYSQL_PORT" "$*" >> "$CI_TRACE" ;;
+  *"exec vitest run"*"src/monitoring/hertzbeat/events.mysql.test.ts"*|*"exec vitest run"*"src/investigations/workflow.mysql.test.ts"*|*"exec vitest run"*"src/operations/composition.mysql.test.ts"*)
+    if [ -n "$V23_SOURCE_TEST_MYSQL_PORT" ]; then
+      printf 'Source package port=%s %s\\n' "$V23_SOURCE_TEST_MYSQL_PORT" "$*" >> "$CI_TRACE"
+    fi ;;
   "--filter slide-api test "*)
     if [ "$MAX684_ACCEPTANCE" = 1 ] && [ "$MAX684_MYSQL_HOST" = 127.0.0.1 ] &&
        [ "$MAX684_MYSQL_PORT" = 33306 ] && [ "$MAX684_MYSQL_USER" = root ] &&
@@ -360,8 +362,8 @@ test('retention qualification serializes files while retaining every SQL suite',
   const result = run('scripts/qualification/run-metric-retention.sh', []);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.trace, /vitest run --no-file-parallelism/);
-  for (const file of ['src/workflows/metric-retention-handler.test.ts', 'src/metrics/storage.mysql.test.ts',
-    'src/metrics/rollout/control.mysql.test.ts', 'src/consistency-checker.mysql.test.ts']) {
+  for (const file of ['src/consistency-checker.mysql.test.ts', 'src/monitoring/hertzbeat/events.mysql.test.ts',
+    'src/adapter/__tests__/mysql-memory-store.mysql.test.ts']) {
     assert.ok(result.trace.includes(file), file);
   }
   assert.doesNotMatch(result.trace, /--retry|--testTimeout|--hookTimeout/);
@@ -382,8 +384,9 @@ test('source qualification serializes files and retains all source SQL suites', 
   const result = run('scripts/qualification/run-v23-source.sh', []);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.trace, /vitest run --no-file-parallelism/);
-  for (const file of ['control', 'runtime', 'authorization']) {
-    assert.ok(result.trace.includes(`src/operations/source-package/${file}.mysql.test.ts`), file);
+  for (const file of ['src/monitoring/hertzbeat/events.mysql.test.ts', 'src/investigations/workflow.mysql.test.ts',
+    'src/operations/composition.mysql.test.ts']) {
+    assert.ok(result.trace.includes(file), file);
   }
   assert.equal((result.trace.match(/pnpm .*exec vitest run/g) ?? []).length, 1);
   assert.doesNotMatch(result.trace, /--retry|--testTimeout|--hookTimeout|--exclude|--testNamePattern/);
@@ -400,9 +403,13 @@ test('source qualification propagates test failure and still cleans up its conta
 test('fast source qualification gives each suite a distinct ready MySQL 8.4 fixture and waits for cleanup', () => harness(run => {
   const result = run('scripts/qualification/run-v23-source.sh', [], { SLIDE_CI_LATENCY_FAST: '1', CI_STUB_EXIT: '23' });
   assert.equal(result.status, 23, result.stderr);
-  for (const [name, port] of [['control', '33306'], ['runtime', '33307'], ['authorization', '33308']]) {
+  for (const [name, suitePath, port] of [
+    ['events', 'src/monitoring/hertzbeat/events\\.mysql\\.test\\.ts', '33306'],
+    ['workflow', 'src/investigations/workflow\\.mysql\\.test\\.ts', '33307'],
+    ['composition', 'src/operations/composition\\.mysql\\.test\\.ts', '33308'],
+  ]) {
     assert.match(result.trace, new RegExp(`MySQL readiness port=${port}`));
-    assert.match(result.trace, new RegExp(`Source package port=${port} .*source-package/${name}\\.mysql\\.test\\.ts`));
+    assert.match(result.trace, new RegExp(`Source package port=${port} .*${suitePath}`));
     assert.match(result.trace, new RegExp(`docker run .*-${name}.* mysql:8\\.4`));
     assert.match(result.trace, new RegExp(`docker stop slide-v23-source-ci-[0-9]+-[0-9]+-${name}`));
   }

@@ -15,6 +15,7 @@ import { redactSensitiveText } from '../security/log-redaction.js';
 import { BoundedSocketWriter } from './bounded-socket-writer.js';
 import { orderedChatConsumer } from './chat-event-consumer.js';
 import { BusinessMemoryService } from './memory-service.js';
+import { inspectLegacyPendingCheckpoint } from './legacy-state-migration.js';
 import { resolveRuntimePolicy, runtimeSpec } from './runtime-policy.js';
 import { PlatformUnavailableError } from '../lifecycle/platform-unavailable.js';
 import jwt from 'jsonwebtoken';
@@ -30,10 +31,10 @@ import jwt from 'jsonwebtoken';
  *     ├── AgentRunner (LLM ↔ Tool execution loop)
  *     ├── ToolRegistry (tool registration + validation)
  *     ├── LLMProvider (Anthropic/SDK wrapper)
- *     ├── SessionManager (JSONL-persisted session state)
+ *     ├── SessionStore (MySQL canonical store for actor sessions; in-memory fallback for detached/unit runs)
  *     ├── ContextBuilder (dynamic system prompt assembly)
  *     ├── SkillsLoader (workspace skill discovery)
- *     ├── MemoryStore (persistent memory context)
+ *     ├── BusinessMemoryService (MySQL agent_memories persistence)
  *     └── WebSocketServer (minimal WS transport on AGENT_WS_PORT)
  */
 
@@ -49,21 +50,18 @@ import {
   AgentRunner,
   NoopHook,
   ToolRegistry,
-  SessionManager,
+  InMemorySessionStore,
   Session,
   checkpointFacts,
   ContextBuilder,
   SkillsLoader,
-  MemoryStore,
   cancellationError,
   RuntimeError,
 } from '@slide/agent-core';
-import type { AgentHook, AgentHookContext, Message, ToolSchema, RuntimeCheckpoint } from '@slide/agent-core';
+import type { AgentHook, AgentHookContext, Message, ToolSchema, RuntimeCheckpoint, SessionStore } from '@slide/agent-core';
 import type { IAgentEngine, ChatEvent, ChatEventConsumer, AgentCapabilities, ChatResult, InvokeResult, InvokeOptions } from './types.js';
 import { guardedAnalysisProvider } from '../analysis/analysis-provider.js';
 import { chatDatabaseService } from '../chat-database-service.js';
-import { SubagentManager } from '../agents/subagent-manager.js';
-import { setSubagentManager } from '../agents/subagent-spawn-tool.js';
 import {
   ActorAuthenticationError,
   actorContextService,
@@ -72,7 +70,6 @@ import {
 } from '../auth/actor-context.js';
 import { validateChatSendV2 } from './protocol-v2.js';
 import { agentRunService, type AgentRun } from './agent-run-service.js';
-import { getDeviceAuthService } from '../security/device-auth-service.js';
 import { completeAnalysisTool } from '../tools/generated/slide-self-mgmt/complete_analysis.js';
 import { normalizeToolResult } from '../tools/types.js';
 import { isActorFacingTool, isDeclarativelyReadOnlyTool } from '../tools/security-catalog.js';
@@ -236,10 +233,9 @@ export interface DirectAdapterOptions {
   llmProvider: import('@slide/agent-core').LLMProvider;
   providerForPurpose?: (purpose?: string) => Promise<import('@slide/agent-core').LLMProvider>;
   workspace?: string;              // workspace root path (defaults to process.cwd())
-  sessionManager?: SessionManager; // optional, created from workspace if not provided
+  sessionManager?: SessionStore;   // optional test override; defaults to in-memory store (actor sessions persist in MySQL only)
   contextBuilder?: ContextBuilder; // optional, created from workspace if not provided
   skillsLoader?: SkillsLoader;     // optional, created from workspace if not provided
-  memoryStore?: MemoryStore;       // optional, created from workspace if not provided
   actorContextService?: Pick<ActorContextService, 'authenticateAccessToken' | 'revalidateActor'>;
   heartbeatIntervalMs?: number;
   investigationWatchService?: InvestigationWatchService;
@@ -254,6 +250,7 @@ export interface DirectAdapterOptions {
 // ── DirectAdapter ──
 
 export class DirectAdapter implements IAgentEngine {
+  private readonly workspace: string;
   private readonly concurrentTools: boolean;
   private investigationExecutor?: import('../investigations/executor.js').InvestigationExecutor;
 
@@ -282,10 +279,9 @@ export class DirectAdapter implements IAgentEngine {
   private readonly authorizeToolCatalog?: DirectAdapterOptions['authorizeToolCatalog'];
   private readonly recordToolDiscovery?: DirectAdapterOptions['recordToolDiscovery'];
   private provider: import('@slide/agent-core').LLMProvider;
-  private sessionManager: SessionManager;
+  private sessionManager: SessionStore;
   private contextBuilder: ContextBuilder;
   private skillsLoader: SkillsLoader;
-  private memoryStore: MemoryStore;
   private actorContexts: Pick<ActorContextService, 'authenticateAccessToken' | 'revalidateActor'>;
   private heartbeatIntervalMs: number;
   private readonly policies = { chat: resolveRuntimePolicy('chat'), invoke: resolveRuntimePolicy('invoke') };
@@ -349,13 +345,12 @@ export class DirectAdapter implements IAgentEngine {
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs || 30_000;
 
     const workspace = opts.workspace || process.cwd();
-    this.memoryStore = opts.memoryStore || new MemoryStore(workspace);
+    this.workspace = workspace;
     this.businessMemory = new BusinessMemoryService(workspace, opts.memoryWorkspaceId ?? process.env.SLIDE_MEMORY_WORKSPACE_ID,
       async () => guardedChatProvider(this.providerForPurpose ? await this.providerForPurpose('memory') : this.provider), opts.memoryPipeline, opts.memoryRetrievalLimits);
     this.skillsLoader = opts.skillsLoader || new SkillsLoader(workspace);
-    this.sessionManager = opts.sessionManager || new SessionManager(workspace);
+    this.sessionManager = opts.sessionManager || new InMemorySessionStore();
     this.contextBuilder = opts.contextBuilder || new ContextBuilder(workspace, {
-      memoryStore: this.memoryStore,
       skillsLoader: this.skillsLoader,
       memoryRetrievalLimits: this.businessMemory.retriever.limits,
     });
@@ -382,12 +377,6 @@ export class DirectAdapter implements IAgentEngine {
   async start(): Promise<void> {
     this.lifecycle.signal.throwIfAborted();
     if (this.wsServer) return;
-    // Initialize SubagentManager so spawn_subagent tool can actually execute subagents
-    {
-      const subagentManager = new SubagentManager(this.runner, undefined, this.toolsForActor);
-      setSubagentManager(subagentManager);
-      console.log(`[DirectAdapter] SubagentManager initialized with ${this.registry.toolNames.length} parent tools`);
-    }
 
     // Idempotent guard
     if (this.wsServer) {
@@ -796,16 +785,6 @@ export class DirectAdapter implements IAgentEngine {
               JWT_SECRET,
               randomUUID(),
             );
-            const deviceAuth = (msg as any).deviceAuth;
-            if (deviceAuth && !(await getDeviceAuthService().verify(authenticatedActor, {
-              ...deviceAuth,
-              method: 'GET',
-              path: '/ws/auth',
-              body: '',
-            }))) {
-              closeAfterAuthFailure(4001, 'Device authentication failed');
-              return;
-            }
             if (ws.readyState === WebSocket.OPEN
               && authState === 'authenticating'
               && authGeneration === authenticationGeneration) {
@@ -1455,13 +1434,10 @@ export class DirectAdapter implements IAgentEngine {
     persistedUserId?: string,
   ): Promise<ChatResult> {
     const policy = this.policies.chat;
-    // Actor-owned facts/checkpoints come from MySQL. File entries cannot confer
-    // access or become durable business answers before the completion transaction.
+    // Actor-owned facts and checkpoints come strictly from MySQL — never read or fall back to .jsonl files.
     const cacheKey = _actor ? `db:${_actor.userId}:${sessionKey}` : sessionKey;
     const requestKey = idempotencyKey ? createHash('sha256').update(idempotencyKey).digest('hex') : randomUUID();
-    let session: Session;
-    try { session = this.sessionManager.getOrCreate(cacheKey); }
-    catch (error) { if (!_actor) throw error; session = new Session(cacheKey); }
+    const session = _actor ? new Session(cacheKey) : this.sessionManager.getOrCreate(cacheKey);
     const sessMeta = _actor ? await chatDatabaseService.getSessionMetadata(_actor, sessionKey, 'append') : null;
     if (_actor) {
       const page = await canonicalStore.getPage(_actor, sessionKey, 1000);
@@ -1470,10 +1446,19 @@ export class DirectAdapter implements IAgentEngine {
       session.last_consolidated = 0;
       session.metadata.runtime_checkpoint = sessMeta?.canonicalRuntimeCheckpoint as Record<string, unknown> | undefined;
       if (sessMeta?.canonicalRuntimeCheckpoint === undefined) {
-        // Upgrade only a checkpoint bound to this exact request; unbound file
-        // facts never become actor-owned database authority by content similarity.
-        const legacy = this.sessionManager._load(sessionKey)?.metadata.runtime_checkpoint;
-        const pendingLegacy = legacy?.pendingToolCalls ?? legacy?.pending_tool_calls;
+        // Never promote legacy file history into actor-owned MySQL authority,
+        // but detect any unmigrated pre-upgrade pending tool checkpoint so an
+        // in-flight legacy tool call is never silently treated as a fresh task.
+        const memoryLegacy = (this.sessionManager as { _load?: (k: string) => Session | null })._load?.(sessionKey)?.metadata?.runtime_checkpoint as Record<string, unknown> | undefined;
+        const diskLegacyInspection = !memoryLegacy ? inspectLegacyPendingCheckpoint(this.workspace, sessionKey) : null;
+        if (diskLegacyInspection?.corruptReason) {
+          throw new Error(diskLegacyInspection.corruptReason);
+        }
+        const diskLegacy = diskLegacyInspection?.runtimeCheckpoint;
+        const legacy = memoryLegacy ?? diskLegacy;
+        const pendingLegacy = diskLegacyInspection?.pendingToolCalls?.length
+          ? diskLegacyInspection.pendingToolCalls
+          : (legacy?.pendingToolCalls ?? legacy?.pending_tool_calls);
         if (legacy?.runtime_request_key === requestKey) {
           session.metadata.runtime_checkpoint = legacy;
           await canonicalStore.saveCheckpoint(_actor, sessionKey, legacy);
@@ -1571,7 +1556,7 @@ export class DirectAdapter implements IAgentEngine {
           const doc = projection.document(m.id!, legacy);
           return { ...m, runId, turnId: userFactId, ...(doc.parts.length ? { messageParts: doc } : {}) };
         });
-      const documents = projectionDocuments(facts.map(m => persistedMessageParts(m, _actor ? 'checkpoint' : 'jsonl',
+      const documents = projectionDocuments(facts.map(m => persistedMessageParts(m, 'checkpoint',
         m.tool_calls?.some(call => !facts.some(result => result.tool_call_id === call.id)) ? 'partial' : 'completed').messageParts!));
       const staged = documents.length ? reduceMessageProjection(projection.state, { version: 1, runId, attempt, sequence: sequence + 1,
         operations: [{ type: 'parts.persisted', documents }] }) : projection.state;
@@ -1605,15 +1590,19 @@ export class DirectAdapter implements IAgentEngine {
       if (_actor) {
         if (facts.length) await canonicalStore.appendToolFacts(_actor, sessionKey, userFactId, facts, Number(payload.iteration ?? 0), persistedCheckpoint);
         else await canonicalStore.saveCheckpoint(_actor, sessionKey, persistedCheckpoint);
-      }
-      const previousCheckpoint = session.metadata.runtime_checkpoint;
-      const previousMessages = [...session.messages];
-      session.appendFacts(facts);
-      session.metadata.runtime_checkpoint = persistedCheckpoint;
-      try { await this.sessionManager.save(session); }
-      catch (error) {
-        if (!_actor) { session.messages = previousMessages; session.metadata.runtime_checkpoint = previousCheckpoint; throw error; }
-        this.sessionManager.invalidate(cacheKey);
+        session.appendFacts(facts);
+        session.metadata.runtime_checkpoint = persistedCheckpoint;
+      } else {
+        const previousCheckpoint = session.metadata.runtime_checkpoint;
+        const previousMessages = [...session.messages];
+        session.appendFacts(facts);
+        session.metadata.runtime_checkpoint = persistedCheckpoint;
+        try { await this.sessionManager.save(session); }
+        catch (error) {
+          session.messages = previousMessages;
+          session.metadata.runtime_checkpoint = previousCheckpoint;
+          throw error;
+        }
       }
       if (documents.length) await deliver({ type: 'message_parts', operations: [{ type: 'parts.persisted', documents }] });
       if (anchorChanged) {
@@ -1831,7 +1820,7 @@ export class DirectAdapter implements IAgentEngine {
       terminalEmitted = true;
       const legacy = { id: `run_${runId}_assistant`, runId, turnId: userFactId, role: 'assistant' as const, content: displayContent, source: 'fact' as const };
       let messageParts = projection.finalDocument(legacy, stopReason !== 'completed');
-      if (!_actor && displayContent) messageParts = persistedMessageParts({ ...legacy, messageParts, metadata: { stopReason } }, 'jsonl').messageParts!;
+      if (!_actor && displayContent) messageParts = persistedMessageParts({ ...legacy, messageParts, metadata: { stopReason } }, 'checkpoint').messageParts!;
       const terminalContent = { finalContent: cleanContent, thinkingContent, stopReason, resolution: result.resolution, messageParts };
       if (stopReason === 'completed') {
         await deliver({ type: 'complete', ...terminalContent });
@@ -1978,7 +1967,15 @@ ${result.finalContent || ''}`
         if (result.stopReason === 'completed') session.addMessage('assistant', finalContent, { id: `run_${invokeRunId}_assistant`, runId: invokeRunId, turnId: invokeRunId });
       }
       if (result.stopReason === 'completed') delete session.metadata.runtime_checkpoint;
-      await this.sessionManager.save(session);
+      const isCompletedOneShotBackground = result.stopReason === 'completed'
+        && !session.metadata.runtime_checkpoint
+        && !(this.sessionSubscribers.get(sessionKey)?.size)
+        && (options?.analysisId !== undefined || options?.purpose === 'sql_audit' || options?.purpose === 'sql_approval' || options?.purpose === 'topsql_analysis' || options?.purpose === 'alert_rca' || options?.purpose === 'fault_diagnosis' || options?.purpose === 'resource_diagnosis');
+      if (isCompletedOneShotBackground && typeof this.sessionManager.deleteSession === 'function') {
+        await this.sessionManager.deleteSession(sessionKey);
+      } else {
+        await this.sessionManager.save(session);
+      }
 
       // Broadcast completion to WebSocket clients viewing this session
       const subs = this.sessionSubscribers.get(sessionKey);

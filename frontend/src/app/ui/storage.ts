@@ -19,7 +19,6 @@ import { getSafeLocalStorage } from "./local-storage.ts";
 import { inferBasePathFromPathname, normalizeBasePath } from "./navigation.ts";
 import { isLegacyMainSessionKey } from "./session-key.ts";
 import { normalizeOptionalString } from "./string-coerce.ts";
-import { parseThemeSelection, type ThemeMode, type ThemeName } from "./theme.ts";
 
 export const BORDER_RADIUS_STOPS = [0, 25, 50, 75, 100] as const;
 export type BorderRadiusStop = (typeof BORDER_RADIUS_STOPS)[number];
@@ -46,8 +45,8 @@ export type UiSettings = {
   username: string;
   sessionKey: string;
   lastActiveSessionKey: string;
-  theme: ThemeName;
-  themeMode: ThemeMode;
+  theme: string;
+  themeMode: "light";
   chatFocusMode: boolean;
   chatShowThinking: boolean;
   chatShowToolCalls: boolean;
@@ -167,7 +166,7 @@ export function loadSettings(): UiSettings {
     // "main" is not a server-side bootstrap session and would otherwise 404.
     sessionKey: "",
     lastActiveSessionKey: "",
-    theme: "claw",
+    theme: "light",
     themeMode: "light",
     chatFocusMode: false,
     chatShowThinking: true,
@@ -205,18 +204,14 @@ export function loadSettings(): UiSettings {
       return defaults;
     }
     const parsed = JSON.parse(raw) as PersistedUiSettings;
-    const { theme, mode } = parseThemeSelection(
-      (parsed as { theme?: unknown }).theme,
-      (parsed as { themeMode?: unknown }).themeMode,
-    );
     return {
       gatewayUrl: defaults.gatewayUrl,
       // Username is persisted in localStorage for convenience
       username: loadUsername(),
       sessionKey: normalizePersistedChatSessionKey(parsed.sessionKey),
       lastActiveSessionKey: normalizePersistedChatSessionKey(parsed.lastActiveSessionKey),
-      theme,
-      themeMode: mode,
+      theme: "light",
+      themeMode: "light",
       chatFocusMode:
         typeof parsed.chatFocusMode === "boolean" ? parsed.chatFocusMode : defaults.chatFocusMode,
       chatShowThinking:
@@ -385,8 +380,8 @@ export async function syncPreferencesFromServer(currentSettings: UiSettings): Pr
       // Merge: server prefs override local defaults, but only for recognized keys
       return {
         ...currentSettings,
-        theme: typeof server.theme === 'string' ? server.theme as ThemeName : currentSettings.theme,
-        themeMode: typeof server.themeMode === 'string' ? server.themeMode as ThemeMode : currentSettings.themeMode,
+        theme: 'light',
+        themeMode: 'light',
         chatFocusMode: typeof server.chatFocusMode === 'boolean' ? server.chatFocusMode : currentSettings.chatFocusMode,
         chatShowThinking: typeof server.chatShowThinking === 'boolean' ? server.chatShowThinking : currentSettings.chatShowThinking,
         chatShowToolCalls: typeof server.chatShowToolCalls === 'boolean' ? server.chatShowToolCalls : currentSettings.chatShowToolCalls,

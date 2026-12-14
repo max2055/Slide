@@ -103,12 +103,22 @@ describe('B13 deterministic effects (synthetic)', () => {
     expect(before.filter((s) => s.sample === null).length).toBeGreaterThanOrEqual(3);
     expect((await adapter.sample(end)).sample).toBeNull();
   });
-  it('consumes the existing P10 byte-pinned verifier without rewriting its original definition', () => {
-    const bytes = readFileSync(
-      new URL('../source-package/definitions/verifier.json', import.meta.url),
+  it('consumes a byte-pinned verifier definition without rewriting its original definition', () => {
+    const registered = { ...definition, serverId: 3 };
+    const bytes = Buffer.from(
+      JSON.stringify({
+        id: registered.id,
+        version: registered.version,
+        target: `server:${registered.serverId}/slide-action-demo.service`,
+        beforeSeconds: registered.beforeSeconds,
+        readinessSeconds: registered.readinessSeconds,
+        observationSeconds: registered.observationSeconds,
+        intervalSeconds: registered.intervalSeconds,
+        maxExtraRestarts: registered.maxExtraRestarts,
+        requireAllHealthy: registered.requireAllHealthy,
+      }),
+      'utf8',
     );
-    const d = JSON.parse(bytes.toString());
-    const registered = { ...definition, id: d.id, version: d.version, serverId: 3 };
     const adapter = new ActionEvidenceAdapter(
       registered,
       { history: async () => [], sample: async () => null },

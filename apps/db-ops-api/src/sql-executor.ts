@@ -8,7 +8,12 @@ import { databaseService } from './database-service';
 import { auditLogManager } from './audit/audit-log';
 import { classifySql } from './sql-validator.js';
 import { dbConnection } from './db-connection.js';
-import { authorizeApprovedSqlExecution, type ApprovalExecutionGrant } from './security/approval-execution-authorizer.js';
+import {
+  authorizeApprovedSqlExecution,
+  hashApprovalTargetIdentity,
+  isSqlWorkbenchWriteEnabled,
+  type ApprovalExecutionGrant,
+} from './security/approval-execution-authorizer.js';
 import { securityEventService } from './security/security-event-service.js';
 import { withInstanceExecutionLock } from './instance-execution-lock.js';
 
@@ -800,13 +805,38 @@ class SqlExecutor {
     const startTime = Date.now();
     let approvalAuthorized = false;
 
-    const verifyApproval = async (): Promise<boolean> => {
-      if (approvalAuthorized) return true;
+    const verifyApproval = async (targetIdentityHash?: string | null): Promise<boolean> => {
+      if (approvalAuthorized && targetIdentityHash === undefined) return true;
       const pool = dbConnection.getPool();
-      approvalAuthorized = Boolean(pool && context?.approvalGrant && await authorizeApprovedSqlExecution(
+      if (!pool || !context?.approvalGrant) return false;
+      let resolvedHash = targetIdentityHash;
+      let requireTargetBinding = false;
+      if (resolvedHash === undefined && typeof (pool as any).query === 'function') {
+        requireTargetBinding = true;
+        try {
+          const [instRows] = await (pool as any).query(
+            'SELECT db_type, host, port, username, database_name, lifecycle_state FROM database_instances WHERE id = ?',
+            [instanceId],
+          );
+          const inst = Array.isArray(instRows) ? instRows[0] : undefined;
+          if (!inst || (inst.lifecycle_state && inst.lifecycle_state !== 'available')) return false;
+          if (!isSqlWorkbenchWriteEnabled(String(inst.db_type || ''))) return false;
+          resolvedHash = hashApprovalTargetIdentity({
+            dbType: inst.db_type,
+            host: inst.host,
+            port: inst.port,
+            username: inst.username,
+            instanceDefaultDatabase: inst.database_name || null,
+            effectiveDatabase: context.database || inst.database_name || null,
+          });
+        } catch {
+          return false;
+        }
+      }
+      approvalAuthorized = Boolean(await authorizeApprovedSqlExecution(
         pool as any,
         context.approvalGrant,
-        { instanceId, sql },
+        { instanceId, sql, targetIdentityHash: resolvedHash, requireTargetBinding },
       ));
       return approvalAuthorized;
     };
@@ -835,8 +865,48 @@ class SqlExecutor {
       }
     }
 
-    // Approval above returns before any probe. Dameng shares one session, so its
-    // probe, reconnect and the handle used for the statement stay inside the lock.
+    // Approval above returns before any probe. In on-demand mode, acquire a
+    // short-lived connection lease that releases immediately after execution.
+    if (typeof databaseService.withConnection === 'function' && databaseService.isOnDemandMode?.()) {
+      const leased = await databaseService.withConnection(
+        instanceId,
+        () => this.executeSqlOnConnection(instanceId, sql, context, startTime, verifyApproval),
+        { destroyOnError: true },
+      );
+      if (leased === null) {
+        return { success: false, error: '实例未连接或重连失败' };
+      }
+      return leased;
+    }
+    return this.executeSqlOnConnection(instanceId, sql, context, startTime, verifyApproval);
+  }
+
+  private async executeSqlOnConnection(
+    instanceId: number,
+    sql: string,
+    context: {
+      userId?: string; username?: string; ipAddress?: string; database?: string; timeoutMs?: number;
+      requiredDbType?: 'mysql';
+      approvalGrant?: ApprovalExecutionGrant;
+    } | undefined,
+    startTime: number,
+    verifyApproval: () => Promise<boolean>,
+  ): Promise<{
+    success: boolean;
+    columns?: string[];
+    rows?: any[];
+    rowCount?: number;
+    truncated?: boolean;
+    duration_ms?: number;
+    error?: string;
+    executionState?: 'succeeded' | 'unknown' | 'not_started' | 'rolled_back' | 'not_executed';
+    operationId?: string;
+    retryable?: boolean;
+    auditStatus?: 'failed';
+    auditError?: 'AUDIT_LOG_FAILED';
+  }> {
+    // Dameng shares one session, so its probe, reconnect and the handle used
+    // for the statement stay inside the lock.
     const preview = databaseService.getConnection(instanceId);
     const damengOwned = preview?.db_type === 'dameng' && Boolean(preview.dmConnection);
     if (!damengOwned) {
@@ -881,7 +951,16 @@ class SqlExecutor {
       error: `SQL_INTENT_REJECTED: ${error.message}; inspect operation before any retry`,
     });
     const beginIntent = async () => {
-      await sqlExecutionIntent.begin({ instanceId, sql, database: context?.database, userId: context?.userId }, context!.approvalGrant!);
+      await sqlExecutionIntent.begin(
+        {
+          instanceId,
+          sql,
+          database: context?.database,
+          userId: context?.userId,
+          liveTargetDatabase: context?.database || conn?.config?.database || null,
+        },
+        context!.approvalGrant!,
+      );
       intentStarted = true;
     };
     const mysqlPooled = conn.db_type === 'mysql' && Boolean(conn.pool);
@@ -1008,6 +1087,16 @@ class SqlExecutor {
         if (isReadOnly && postgresTrailingTerminator(sql.trim()).multiple) {
           return { success: false, error: 'SQL_STATEMENT_NOT_ALLOWED_MULTI_STATEMENT' };
         }
+        const pgSelectedDb = typeof context?.database === 'string' && context.database.trim()
+          ? context.database.trim()
+          : undefined;
+        if (pgSelectedDb && conn.config?.database && pgSelectedDb !== conn.config.database) {
+          return {
+            success: false,
+            error: `PostgreSQL 当前连接已固定到数据库 "${conn.config.database}"，不支持直接切换到 "${pgSelectedDb}"（请使用对应数据库实例配置）`,
+            executionState: 'not_started',
+          };
+        }
         const pgClient = conn.pgClient;
         result = await this.serializeForInstance(instanceId, async () => {
           // Receipts follow command completion only. A ROLLBACK after an
@@ -1027,9 +1116,6 @@ class SqlExecutor {
             await pgClient.query(isReadOnly ? 'BEGIN READ ONLY' : 'BEGIN');
             began = true;
             await pgClient.query(`SET LOCAL statement_timeout = ${timeoutMs}`);
-            if (context?.database) {
-              await pgClient.query('SET LOCAL search_path TO ' + pgClient.escapeIdentifier(context.database));
-            }
             const boundedSql = isReadOnly
               ? boundedPostgresReadOnlySql(sql, MAX_SQL_ROWS + 1)
               : sql.trim().replace(/;+\s*$/, '');
@@ -1058,11 +1144,33 @@ class SqlExecutor {
           // DDL commits inside Oracle. DML does not: releasing a pooled connection
           // rolls the change back, so a write is succeeded only after commit().
           const isDml = reclassification.commandType === 'write';
+          const oracleSelectedSchema = typeof context?.database === 'string' && context.database.trim()
+            ? context.database.trim()
+            : undefined;
+          let restoreOracleSchema: string | null = null;
           let readOnlyTransaction = false;
           let statementSent = false;
           let commitAttempted = false;
           try {
             oracleConnection.callTimeout = timeoutMs;
+            if (oracleSelectedSchema) {
+              if (/[\0\r\n]/.test(oracleSelectedSchema)) {
+                throw new Error('Oracle Schema 名称无效');
+              }
+              const current = await oracleConnection.execute(
+                "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL",
+                [],
+                { maxRows: 1, autoCommit: false },
+              );
+              const firstRow = current?.rows?.[0];
+              const currentVal = Array.isArray(firstRow) ? firstRow[0] : firstRow ? Object.values(firstRow)[0] : null;
+              restoreOracleSchema = typeof currentVal === 'string' && currentVal.trim() ? currentVal.trim() : null;
+              await oracleConnection.execute(
+                `ALTER SESSION SET CURRENT_SCHEMA = "${oracleSelectedSchema.replace(/"/g, '""')}"`,
+                [],
+                { autoCommit: false },
+              );
+            }
             if (isReadOnly) {
               await oracleConnection.execute('SET TRANSACTION READ ONLY', [], { autoCommit: false });
               readOnlyTransaction = true;
@@ -1098,6 +1206,13 @@ class SqlExecutor {
             }
             throw error;
           } finally {
+            if (restoreOracleSchema && restoreOracleSchema !== oracleSelectedSchema) {
+              await oracleConnection.execute(
+                `ALTER SESSION SET CURRENT_SCHEMA = "${restoreOracleSchema.replace(/"/g, '""')}"`,
+                [],
+                { autoCommit: false },
+              ).catch(() => undefined);
+            }
             oracleConnection.callTimeout = previousCallTimeout;
             if (fromPool) await oracleConnection.close().catch(() => undefined);
           }

@@ -10,7 +10,8 @@ const monitoring = vi.hoisted(() => ({
 vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => monitoring);
 import { investigationContextMessages, investigationExecutionEvidence } from './executor.js';
 import { createQueryMetricsTool } from '../tools/ops/query_metrics.js';
-import { admin } from '../metrics/policy/test-support.js';
+import type { ActorContext } from '../auth/actor-context.js';
+const admin: ActorContext = { userId: 1, username: 'admin', roles: ['admin'], permissions: ['*'], sessionVersion: 1, instanceScopes: {}, requestId: 'test-admin' };
 import { modelAnalysis } from './model-analysis.js';
 const core = new URL('../../../../packages/agent-core/src/', import.meta.url);
 const { sourceHash } = await import(new URL('runtime/context-manager.js', core).href);

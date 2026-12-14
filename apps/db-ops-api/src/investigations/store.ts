@@ -62,6 +62,7 @@ interface InvestigationContext {
   to?: string;
   entry?: InvestigationEntryContext;
   externalSource?: 'hertzbeat';
+  hertzbeatEventIds?: number[];
 }
 export interface InvestigationRecord extends AdmissionInvestigation {
   title: string;

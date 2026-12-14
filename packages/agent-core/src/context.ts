@@ -5,8 +5,6 @@
  * memory context, skills summaries, and runtime info.
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
 import { MemoryStore } from './memory.js';
 import { SkillsLoader } from './skills.js';
 import type { SessionEntry } from './session.js';
@@ -17,10 +15,6 @@ import { emptyRetrieval, memoryReferenceBlock, memoryReferenceTokens, retrievalL
 
 export interface ContextRequest { memoryScope?: MemoryScope; memory?: MemoryRetrievalResult; }
 
-// ── Constants ──
-
-const BOOTSTRAP_FILES = ['SOUL.md', 'AGENTS.md', 'HEARTBEAT.md'] as const;
-
 // ── ContextBuilder ──
 
 export class ContextBuilder {
@@ -28,6 +22,7 @@ export class ContextBuilder {
   private memoryStore: MemoryStore;
   private skillsLoader: SkillsLoader;
   private disabledSkills: Set<string>;
+  private systemPrompt?: string;
   private memoryRetrieval?: (scope: MemoryScope, query: string) => Promise<MemoryRetrievalResult>;
   private legacyMemoryScope?: MemoryScope;
   private memoryLimits: MemoryRetrievalLimits;
@@ -35,6 +30,7 @@ export class ContextBuilder {
   constructor(
     workspace: string,
     options?: {
+      systemPrompt?: string;
       memoryStore?: MemoryStore;
       skillsLoader?: SkillsLoader;
       disabledSkills?: string[];
@@ -44,6 +40,7 @@ export class ContextBuilder {
     },
   ) {
     this.workspace = workspace;
+    this.systemPrompt = options?.systemPrompt?.trim() || undefined;
     this.memoryStore = options?.memoryStore ?? new MemoryStore(workspace);
     this.memoryRetrieval = options?.memoryRetrieval;
     this.legacyMemoryScope = options?.legacyMemoryScope;
@@ -54,16 +51,12 @@ export class ContextBuilder {
     this.disabledSkills = new Set(options?.disabledSkills ?? []);
   }
 
-  /** Build the system prompt from bootstrap files, memory, and skills. */
+  /** Build the system prompt from explicit configured instructions and skills (never auto-injects workspace files). */
   async buildSystemPrompt(skillNames?: string[]): Promise<string> {
     const parts: string[] = [];
 
-    // Bootstrap files (identity)
-    for (const file of BOOTSTRAP_FILES) {
-      const content = await this._readBootstrapFile(file);
-      if (content) {
-        parts.push(`## ${file.replace('.md', '')}\n\n${content.trim()}`);
-      }
+    if (this.systemPrompt) {
+      parts.push(this.systemPrompt);
     }
 
     // Skills content (when skillNames provided, include full body)
@@ -103,7 +96,7 @@ export class ContextBuilder {
       if (memoryReferenceTokens([...selected, item]) <= this.memoryLimits.maxTokens) selected.push(item);
     }
     return [
-      { kind: 'policy', sourceIds: [...BOOTSTRAP_FILES], authority: 'policy', lifetime: 'session', priority: 100, tokenPolicy: 'protected', messages: [{ role: 'system', content: policy }] },
+      { kind: 'policy', sourceIds: this.systemPrompt ? ['configured-system-prompt'] : [], authority: 'policy', lifetime: 'session', priority: 100, tokenPolicy: 'protected', messages: [{ role: 'system', content: policy }] },
       ...(selected.length ? [memoryReferenceBlock(selected)] : []),
       { kind: 'history', sourceIds: history.flatMap(m => m.id ? [m.id] : []), authority: 'user', lifetime: 'session', priority: 50, tokenPolicy: 'bounded', messages: history as Message[] },
       runtimeBlock('runtime', currentTime()),
@@ -138,18 +131,5 @@ export class ContextBuilder {
   /** Build runtime context string (time-based info). */
   static _buildRuntimeContext(): string {
     return currentTime();
-  }
-
-  // ── Private ──
-
-  private async _readBootstrapFile(filename: string): Promise<string | null> {
-    const filePath = path.join(this.workspace, filename);
-    if (!fs.existsSync(filePath)) return null;
-    try {
-      const content = await fs.promises.readFile(filePath, 'utf-8');
-      return content.trim();
-    } catch {
-      return null;
-    }
   }
 }

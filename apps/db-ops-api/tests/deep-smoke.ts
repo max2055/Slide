@@ -83,14 +83,11 @@ async function main() {
 
   const shapeChecks: ShapeCheck[] = [
     {
-      path: "/api/metrics/1",
-      label: "metrics",
+      path: "/api/monitoring/hertzbeat/capabilities",
+      label: "hertzbeat-capabilities",
       fields: [
-        { field: "cpu_usage", type: "number" },
-        { field: "memory_usage", type: "number" },
-        { field: "disk_usage", type: "number" },
-        { field: "connections", type: "number" },
-        { field: "instance_id", type: "number" },
+        { field: "managedPostgres", type: "boolean" },
+        { field: "managedMysql84", type: "boolean" },
       ],
     },
     {
@@ -106,13 +103,13 @@ async function main() {
       ],
     },
     {
-      path: "/api/alerts",
-      label: "alert-item",
+      path: "/api/monitoring/hertzbeat/events",
+      label: "event-item",
       list: "items",
       fields: [
         { field: "id", type: "number" },
-        { field: "severity", type: "string" },
-        { field: "message", type: "string" },
+        { field: "title", type: "string" },
+        { field: "status", type: "string" },
       ],
     },
     {

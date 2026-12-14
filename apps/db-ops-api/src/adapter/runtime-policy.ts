@@ -2,7 +2,7 @@ import type { AgentRunSpec, RuntimeBudgetLimits } from '@slide/agent-core';
 import { MAX_TIMEOUT_MS } from '@slide/agent-core';
 import { loadAgentRuntimeLimits } from '../security/agent-runtime-limits.js';
 
-export type RuntimeEntry = 'chat' | 'invoke' | 'subagent' | 'cron';
+export type RuntimeEntry = 'chat' | 'invoke' | 'cron';
 export interface RuntimePolicy {
   entry: RuntimeEntry;
   source: string;
@@ -42,9 +42,8 @@ export function resolveRuntimePolicy(entry: RuntimeEntry, options: { env?: NodeJ
   const steps = enabled ? positive(env, 'AGENT_MAX_ITERATIONS') : undefined;
   // maxIterations remains the compatibility name, but for long chat it is an
   // emergency runaway fuse above the ordinary resource budgets.
-  const defaults = { chat: enabled ? 1000 : legacy.maxIterations, invoke: 8, subagent: 25, cron: 40 };
+  const defaults = { chat: enabled ? 1000 : legacy.maxIterations, invoke: 8, cron: 40 };
   let timeout = entry === 'chat' ? chatTimeout ?? oldTimeout : enabled ? oldTimeout ?? 120_000 : legacy.runTimeoutMs;
-  if (entry === 'subagent') timeout = Math.min(timeout ?? 120_000, 120_000);
   if (entry === 'cron') {
     const seconds = options.cronTimeoutSeconds === undefined ? 300 : options.cronTimeoutSeconds;
     validateCronTimeoutSeconds(seconds);

@@ -577,23 +577,31 @@ export class InstanceDetailPage extends LitElement {
       读取时间：${new Date(read.readAt!).toLocaleString('zh-CN')}（非最近采集时间）</p>`;
   }
 
-  // ---- Diagnosis ----
+  // ---- Diagnosis (routed to formal Investigations) ----
   private async _startDiagnosis() {
     if (!this.instanceId || this.diagnosisStatus === "running") return;
     const version = this.contextVersion;
     try {
-      const res = await authFetch("/api/ai/analysis", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ analysis_type: "fault_diagnosis", instance_id: this.instanceId, trigger_type: "manual" }) });
+      const label = this.instance?.name || `实例 #${this.instanceId}`;
+      const res = await authFetch("/api/investigations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: `${label} 故障诊断调查`,
+          goal: `对数据库实例 ${label}（ID: ${this.instanceId}）执行全面健康检查与根因排查`,
+          profile_id: "ops",
+          resources: [{ type: "instance", id: this.instanceId }],
+          start_execution: true,
+        }),
+      });
       const data = await res.json();
       if (version !== this.contextVersion) return;
-      if (!res.ok && data.status === 'unknown') {
-        this.diagnosisStatus = 'unknown'; this.diagnosisTaskId = data.analysisId ?? null; this.diagnosisResult = { id: data.analysisId, status: 'unknown' };
-        this.diagnosisError = null; this.showDiagnosisModal = true; return;
-      }
-      if (!res.ok) throw new Error("提交诊断失败");
-      this.diagnosisStatus = "running"; this.diagnosisTaskId = data.id; this.activeDiagnosisRecord = { id: data.id, status: "running" };
-      this.diagnosisResult = null; this.diagnosisError = null; this.showDiagnosisResult = true; this.showDiagnosisModal = true;
-      this._startDiagnosisPolling(data.id);
-    } catch (err: any) { if (version !== this.contextVersion) return; this.diagnosisStatus = "failed"; this.diagnosisError = err.message || "提交诊断失败"; this.showDiagnosisResult = true; this.showDiagnosisModal = true; }
+      if (!res.ok) throw new Error(data?.message || data?.error || "发起正式调查失败");
+      const investigationId = data?.id ?? data?.investigation?.id;
+      window.dispatchEvent(new CustomEvent("slide-navigate", {
+        detail: { tab: "investigations", investigationId },
+      }));
+    } catch (err: any) { if (version !== this.contextVersion) return; this.diagnosisStatus = "failed"; this.diagnosisError = err.message || "发起正式调查失败"; this.showDiagnosisResult = true; this.showDiagnosisModal = true; }
   }
   private async _checkDiagnosisStatus(analysisId = this.diagnosisTaskId) {
     if (!analysisId || this.diagnosisChecking) return;

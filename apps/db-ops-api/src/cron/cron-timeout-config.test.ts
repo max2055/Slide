@@ -59,7 +59,7 @@ it('admits the exact safe boundary through Cron policy and AgentRunner', async (
   expect(vi.getTimerCount()).toBe(0);
 });
 it('keeps ordinary chat protected by the default model timer, while caller options take priority', async () => {
-  vi.useFakeTimers(); vi.stubEnv('NANOBOT_LLM_TIMEOUT_S', undefined);
+  vi.useFakeTimers(); vi.stubEnv('SLIDE_LLM_TIMEOUT_S', undefined);
   const chat = vi.fn<LLMProvider['chat']>(() => new Promise(() => {}));
   const provider: LLMProvider = { getDefaultModel: () => 'fixture', chat, chatStream: (m, t, _c, o) => chat(m, t, o) };
   const spec: AgentRunSpec = { ...runtimeSpec(resolveRuntimePolicy('chat', { env: {} })), initialMessages: [],
@@ -69,7 +69,7 @@ it('keeps ordinary chat protected by the default model timer, while caller optio
   await vi.advanceTimersByTimeAsync(300_000);
   expect((await pending).resolution?.reasonCode).toBe('MODEL_REQUEST_TIMEOUT');
   expect(chat).toHaveBeenCalledTimes(1);
-  vi.stubEnv('NANOBOT_LLM_TIMEOUT_S', 'abc');
+  vi.stubEnv('SLIDE_LLM_TIMEOUT_S', 'abc');
   const invalid = await new AgentRunner(provider).run(spec);
   expect(invalid.resolution?.reasonCode).toBe('INVALID_POLICY');
   expect(chat).toHaveBeenCalledTimes(1);

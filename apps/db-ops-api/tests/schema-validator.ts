@@ -234,10 +234,6 @@ const CHECKS: ContractCheck[] = [
   {
     enumDef: { table: "ai_analysis", column: "analysis_type", values: ["topsql_analysis", "alert_rca", "fault_diagnosis", "capacity_prediction", "sql_audit", "log_analysis"] },
     codeValues: [
-      { value: "topsql_analysis", file: "src/topsql-analysis-service.ts" },
-      { value: "alert_rca", file: "src/alert-rca-service.ts" },
-      { value: "fault_diagnosis", file: "src/fault-diagnosis-service.ts" },
-      { value: "capacity_prediction", file: "src/capacity-predictor.ts" },
       { value: "sql_audit", file: "src/sql-audit-service.ts" },
       { value: "log_analysis", file: "src/database-log-service.ts" },
     ],

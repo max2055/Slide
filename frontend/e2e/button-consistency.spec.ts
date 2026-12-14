@@ -8,7 +8,6 @@ test.beforeEach(async ({ page }) => {
   await page.evaluate(async () => {
     await import('/src/app/styles.css');
     const { sharedBtnStyles } = await import('/src/app/styles/shared-btn-styles.ts');
-    await import('/src/app/ui/views/appearance-settings.ts');
     await import('/src/app/ui/components/app-select-field.ts');
     await import('/src/app/ui/components/app-badge.ts');
     await import('/src/components/stat-card.ts');

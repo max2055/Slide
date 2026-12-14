@@ -285,6 +285,918 @@ describe('SQL Console connection recovery entry', () => {
     expect(fetchSpy).toHaveBeenCalledWith('/api/database/instances/12/reload', expect.objectContaining({ method: 'POST' }));
     expect(subject.tabs[0].error).toBeNull();
     expect(subject.objectsError).toBe('');
-    expect(subject.databases).toEqual([]);
+    expect(subject.databases).toEqual(['app']);
+    expect(subject.schemas).toEqual([{ schema: 'app', tables: [] }]);
+  });
+
+  it('restores _canQuery when an authorized instance and mounted editor exist', () => {
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 12, name: 'new-db', db_type: 'mysql' }];
+    subject.selectedId = 12;
+    subject.tabs = [{ id: 'tab-1', name: '查询 1', sql: 'SELECT 1', editorView: { state: { doc: { toString: () => 'SELECT 1' } } } }];
+    subject.activeTabId = 'tab-1';
+    expect(subject._canQuery).toBe(true);
+  });
+
+  it('delegates SQL execution to server classification and transitions 409 NEEDS_APPROVAL to approval submit', async () => {
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 12, name: 'new-db', db_type: 'mysql' }];
+    subject.selectedId = 12;
+    subject.tabs = [{
+      id: 'tab-1', name: '查询 1', sql: 'DROP TABLE demo',
+      editorView: { state: { doc: { toString: () => 'DROP TABLE demo' } } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/execute')) {
+        return Response.json({ reasonCode: 'NEEDS_APPROVAL', riskLevel: 'high' }, { status: 409 });
+      }
+      if (url.endsWith('/api/approval/submit')) {
+        return Response.json({ request_id: 99, requires_approval: true, risk_level: 'high' }, { status: 200 });
+      }
+      return Response.json([]);
+    });
+
+    await subject._execute();
+    expect(fetchSpy.mock.calls.map(([u]) => String(u))).toEqual([
+      '/api/database/instances/12/execute',
+      '/api/approval/submit',
+    ]);
+    expect(subject.tabs[0].approvalResult).toMatchObject({
+      request_id: 99,
+      risk_level: 'high',
+      sqlText: 'DROP TABLE demo',
+      sourceInstanceId: 12,
+    });
+  });
+
+  it('invalidates stale approval banner on database switch and refuses to confirm drifted SQL/target (P1 #09)', async () => {
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 12, name: 'new-db', db_type: 'mysql' }];
+    subject.selectedId = 12;
+    subject.selectedDatabase = 'db_a';
+    let currentSql = 'DELETE FROM orders WHERE id = 1';
+    subject.tabs = [{
+      id: 'tab-1',
+      name: '查询 1',
+      sql: currentSql,
+      sqlVersion: 1,
+      editorView: { state: { doc: { toString: () => currentSql } } },
+      result: { success: true, columns: ['x'], rows: [{ x: 1 }], sourceInstanceId: 12, sourceDatabase: 'db_a' },
+      error: null,
+      approvalResult: {
+        request_id: 77,
+        risk_level: 'high',
+        sourceInstanceId: 12,
+        sourceDatabase: 'db_a',
+        sqlText: currentSql,
+        targetEpoch: subject._targetEpoch,
+      },
+    }];
+    subject.activeTabId = 'tab-1';
+
+    // 1. Database switch clears stale approval and mismatched result
+    subject._selectDatabase('db_b');
+    expect(subject.tabs[0].approvalResult).toBeNull();
+    expect(subject.tabs[0].result).toBeNull();
+
+    // 2. If SQL drifted while an approval object was still held, confirm refuses to dispatch /review
+    subject.tabs[0].approvalResult = {
+      request_id: 77,
+      risk_level: 'high',
+      sourceInstanceId: 12,
+      sourceDatabase: 'db_b',
+      sqlText: 'DELETE FROM orders WHERE id = 1',
+      targetEpoch: subject._targetEpoch,
+    };
+    currentSql = 'DELETE FROM orders WHERE id = 2';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    await subject._confirmAndExecuteApproval(77, 'tab-1', 'new-db / db_b');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(subject.tabs[0].approvalResult).toBeNull();
+    expect(subject.tabs[0].error).toContain('自动作废');
+  });
+
+  it('rejects late results after target switch, surfaces 409 unknown receipt with operationId, and forwards database to EXPLAIN', async () => {
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 12, name: 'mysql-1', db_type: 'mysql' }];
+    subject.selectedId = 12;
+    subject.selectedDatabase = 'db_a';
+    subject.tabs = [{
+      id: 'tab-1',
+      name: '查询 1',
+      sql: 'SELECT 1',
+      sqlVersion: 1,
+      editorView: { state: { doc: { toString: () => 'SELECT 1' } } },
+      result: null,
+      error: null,
+      approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+
+    // Late response after database change must NOT overwrite tab.result
+    let resolveExec!: (res: Response) => void;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(() => new Promise<Response>(r => { resolveExec = r; }));
+    const execPromise = subject._execute();
+    subject._selectDatabase('db_b');
+    resolveExec(Response.json({ success: true, columns: ['a'], rows: [{ a: 'from_db_a' }] }));
+    await execPromise;
+    expect(subject.tabs[0].result).toBeNull();
+
+    // 409 unknown receipt preserves operationId for reconciliation and sends stable Idempotency-Key
+    fetchSpy.mockResolvedValueOnce(Response.json({
+      executionState: 'unknown',
+      operationId: 'op-unknown-9001',
+      approvalRequestId: 55,
+      error: '提交阶段断链，状态未知',
+    }, { status: 409 }));
+    await subject._execute();
+    expect(subject.tabs[0].unknownReceipt).toMatchObject({
+      operationId: 'op-unknown-9001',
+      approvalRequestId: 55,
+      sqlText: 'SELECT 1',
+    });
+    const firstKey = new Headers(fetchSpy.mock.calls[1]?.[1]?.headers).get('Idempotency-Key');
+    expect(firstKey).toBeTruthy();
+
+    // While an unresolved unknownReceipt is active for the same SQL & target,
+    // clicking Execute again MUST block locally instead of sending a duplicate request (Round-3 P1 #09).
+    await subject._execute();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(subject.tabs[0].unknownReceipt?.operationId).toBe('op-unknown-9001');
+
+    // After explicit operator acknowledgement clears the guard, re-running unchanged SQL
+    // still reuses the exact same deterministic Idempotency-Key.
+    subject.tabs[0].unknownReceipt = null;
+    fetchSpy.mockResolvedValueOnce(Response.json({
+      reasonCode: 'OPERATION_ALREADY_EXISTS',
+      operationId: 'op-unknown-9001',
+      state: 'unknown',
+    }, { status: 409 }));
+    await subject._execute();
+    const secondKey = new Headers(fetchSpy.mock.calls[2]?.[1]?.headers).get('Idempotency-Key');
+    expect(secondKey).toBe(firstKey);
+
+    // EXPLAIN forwards selectedDatabase
+    fetchSpy.mockResolvedValueOnce(Response.json({ plan: { query_block: { select_id: 1 } }, db_type: 'mysql' }));
+    await subject._fetchExplain();
+    const explainUrl = String(fetchSpy.mock.calls.at(-1)?.[0]);
+    expect(explainUrl).toContain('/api/database/instances/12/explain?');
+    expect(explainUrl).toContain('database=db_b');
+  });
+
+  it('tracks multiple unresolved unknown receipts independently across interleaved approvals (Round-4 P1 #09)', async () => {
+    const subject = new (customElements.get('sql-console-page') as any)();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 12, name: 'test', db_type: 'mysql' }];
+    subject.selectedId = 12;
+    subject.selectedDatabase = 'review_a';
+    const sqlA = 'UPDATE tickets SET archived = 1 WHERE id = 1';
+    const sqlB = 'UPDATE tickets SET archived = 2 WHERE id = 2';
+    let selection = sqlA;
+    const state = {
+      doc: { toString: () => `${sqlA}; ${sqlB}` },
+      selection: { main: { empty: false, from: 0, to: sqlA.length } },
+      sliceDoc: () => selection,
+    };
+    subject.tabs = [{ id: 'tab-1', name: 'query', sql: sqlA, editorView: { state }, result: null, error: null, approvalResult: null }];
+    subject.activeTabId = 'tab-1';
+    let submitCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+      if (String(url).endsWith('/execute')) {
+        return Response.json({ reasonCode: 'NEEDS_APPROVAL', riskLevel: 'medium', policyEligible: false }, { status: 409 });
+      }
+      if (String(url).endsWith('/approval/submit')) {
+        submitCount += 1;
+        return Response.json({ request_id: 20 + submitCount, operationId: `op-${submitCount}`, requires_approval: true, risk_level: 'medium' });
+      }
+      if (String(url).endsWith('/21/review')) {
+        return Response.json({ success: false, operationId: 'op-1', execution_result: { executionState: 'unknown', retryable: false } });
+      }
+      if (String(url).endsWith('/22/review')) {
+        return Response.json({ success: false, operationId: 'op-2', execution_result: { executionState: 'unknown', retryable: false } });
+      }
+      return Response.json([]);
+    });
+
+    // Both A (op-1) and B (op-2) end up unknown; BOTH remain protected independently.
+    await subject._execute();
+    await subject._confirmAndExecuteApproval(21, 'tab-1', 'test / review_a');
+    selection = sqlB;
+    await subject._execute();
+    await subject._confirmAndExecuteApproval(22, 'tab-1', 'test / review_a');
+    expect(subject.tabs[0].unknownReceipts.map((r: any) => r.operationId)).toEqual(['op-1', 'op-2']);
+
+    // Re-running either A or B is blocked locally with zero new submissions.
+    await subject._execute();
+    selection = sqlA;
+    await subject._execute();
+    expect(submitCount).toBe(2);
+
+    // Dismissing op-1 keeps op-2 protected.
+    subject._dismissUnknownReceipt('tab-1', { operationId: 'op-1' });
+    expect(subject.tabs[0].unknownReceipts.map((r: any) => r.operationId)).toEqual(['op-2']);
+    selection = sqlB;
+    await subject._execute();
+    expect(submitCount).toBe(2);
+  });
+
+  it('preserves pending unknown receipt and original idempotency key after lost write response across intervening reads (Round-5 P0 #1)', async () => {
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql' }];
+    subject.selectedId = 101;
+    subject.selectedDatabase = 'review_a';
+    const writeSql = 'INSERT INTO entries (category) VALUES (1)';
+    const readSql = 'SELECT 1';
+    const write2Sql = 'INSERT INTO entries (category) VALUES (2)';
+    let selection = writeSql;
+    const state = {
+      doc: { toString: () => `${writeSql}; ${readSql}; ${write2Sql}` },
+      selection: { main: { empty: false, from: 0, to: writeSql.length } },
+      sliceDoc: () => selection,
+    };
+    subject.tabs = [{ id: 'tab-1', name: 'query', sql: state.doc.toString(), editorView: { state }, result: null, error: null, approvalResult: null }];
+    subject.activeTabId = 'tab-1';
+
+    const dispatched: Array<{ sql: string; key: string | null }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      const payload = JSON.parse(String(options?.body ?? '{}'));
+      const key = new Headers(options?.headers).get('Idempotency-Key');
+      dispatched.push({ sql: payload.sql, key });
+      if (dispatched.length === 1) throw new TypeError('simulated lost response after SQL commit');
+      if (payload.sql === readSql) return Response.json({ success: true, columns: ['a'], rows: [{ a: 1 }], rowCount: 1 });
+      if (payload.sql === write2Sql) {
+        return Response.json({
+          success: true,
+          executionState: 'succeeded',
+          operationId: 'op-write-2',
+          auditStatus: 'failed',
+          auditError: 'executed:synthetic event write failure',
+        });
+      }
+      return Response.json({ reasonCode: 'OPERATION_ALREADY_EXISTS', operationId: 'op-write-1', state: 'succeeded' }, { status: 409 });
+    });
+
+    // 1. Write dispatch loses response -> records pending unknownReceipt with original idempotencyKey
+    await subject._execute();
+    expect(subject.tabs[0].unknownReceipts).toHaveLength(1);
+    const firstKey = dispatched[0].key;
+    expect(firstKey).toBeTruthy();
+    expect(subject.tabs[0].unknownReceipts[0]).toMatchObject({
+      operationId: `pending:${firstKey}`,
+      idempotencyKey: firstKey,
+      sqlText: writeSql,
+    });
+
+    // 2. Intervening read succeeds without clearing the write's unknownReceipt or idempotency binding
+    selection = readSql;
+    await subject._execute();
+    expect(subject.tabs[0].result?.success).toBe(true);
+    expect(subject.tabs[0].unknownReceipts).toHaveLength(1);
+
+    // 3. Re-clicking the original write is blocked locally (0 duplicate network calls)
+    selection = writeSql;
+    await subject._execute();
+    expect(dispatched).toHaveLength(2);
+    expect(subject.tabs[0].error).toContain('尚待核实');
+
+    // 4. Even after explicit dismissal, retrying unchanged write reuses the EXACT original Idempotency-Key
+    subject._dismissUnknownReceipt('tab-1', { operationId: `pending:${firstKey}` });
+    await subject._execute();
+    expect(dispatched).toHaveLength(3);
+    expect(dispatched[2]).toEqual({ sql: writeSql, key: firstKey });
+    expect(subject.tabs[0].unknownReceipts[0]?.operationId).toBe('op-write-1');
+
+    // 5. Policy direct write with auditStatus='failed' surfaces reconciliation warning on tab.error (Round-5 P1 #5)
+    selection = write2Sql;
+    await subject._execute();
+    expect(subject.tabs[0].result?.success).toBe(true);
+    expect(subject.tabs[0].error).toMatch(/审计|回写/);
+
+    // 6. Normal confirmed write clears its own binding so an intentional subsequent write gets a fresh key
+    const normalWrite = 'INSERT INTO entries (category) VALUES (3)';
+    selection = normalWrite;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      const payload = JSON.parse(String(options?.body ?? '{}'));
+      const key = new Headers(options?.headers).get('Idempotency-Key');
+      dispatched.push({ sql: payload.sql, key });
+      return Response.json({ success: true, executionState: 'succeeded', operationId: `op-${dispatched.length}` });
+    });
+    await subject._execute();
+    await subject._execute();
+    const normalKeys = dispatched.filter(d => d.sql === normalWrite).map(d => d.key);
+    expect(normalKeys).toHaveLength(2);
+    expect(normalKeys[0]).not.toBe(normalKeys[1]);
+  });
+
+  it('blocks duplicate writes across default->explicit DB switch, tab restore, mid-flight abort + unrelated doc edit, and isolates per user (Round-6 P0 #1)', async () => {
+    const writeSql = 'INSERT INTO entries (category) VALUES (1)';
+    const makeConsole = (userId: number) => {
+      localStorage.setItem('user', JSON.stringify({ id: userId }));
+      const s = page();
+      s.canQuery = true;
+      s.instanceListLoading = false;
+      s.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql' }];
+      s.selectedId = 101;
+      s.selectedDatabase = '';
+      return s;
+    };
+
+    // 1. Default DB ("") lost reply -> explicit "review_a" selection still matches & blocks locally
+    let subject = makeConsole(101);
+    let docText = `${writeSql}; SELECT 1`;
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: docText, sqlVersion: 0,
+      editorView: { state: { doc: { toString: () => docText }, selection: { main: { empty: false, from: 0, to: writeSql.length } }, sliceDoc: () => writeSql } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+    subject._saveTabs();
+
+    let executeCalls = 0;
+    let firstKey: string | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (String(url).includes('/api/operations')) {
+        return Response.json({ operations: [{ id: 'op-server-1', idempotencyKey: firstKey, state: 'succeeded' }] });
+      }
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      executeCalls += 1;
+      firstKey = new Headers(options?.headers).get('Idempotency-Key');
+      throw new TypeError('simulated transport drop after commit');
+    });
+
+    await subject._execute();
+    expect(executeCalls).toBe(1);
+    expect(subject.tabs[0].unknownReceipts).toHaveLength(1);
+
+    // Switch from implicit default "" to explicit "review_a" -> blocked locally (still 1 call)
+    subject._selectDatabase('review_a');
+    await subject._execute();
+    expect(executeCalls).toBe(1);
+
+    // Reconcile status via /api/operations lookup populates real server operationId & state
+    await subject._checkUnknownReceiptStatus('tab-1', subject.tabs[0].unknownReceipts[0]);
+    expect(subject.tabs[0].unknownReceipts[0]).toMatchObject({ operationId: 'op-server-1', checkedState: 'succeeded' });
+
+    // 2. Recreating component and restoring tabs retains persisted pending receipt for user 101
+    const restored = makeConsole(101);
+    restored._restoreTabs();
+    restored.tabs[0].editorView = { state: { doc: { toString: () => docText }, selection: { main: { empty: false, from: 0, to: writeSql.length } }, sliceDoc: () => writeSql } };
+    restored._selectDatabase('review_a');
+    expect(restored.tabs[0].unknownReceipts).toHaveLength(1);
+    await restored._execute();
+    expect(executeCalls).toBe(1);
+
+    // Different logged-in user (102) does NOT inherit user 101's pending receipt storage
+    const otherUser = makeConsole(102);
+    otherUser._restoreTabs();
+    expect(otherUser.tabs[0].unknownReceipts ?? []).toHaveLength(0);
+
+    // 3. Mid-flight target-switch AbortError + editing unrelated SELECT 1->2 still retains unknownReceipt
+    localStorage.clear();
+    subject = makeConsole(101);
+    subject.selectedDatabase = 'review_a';
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: docText, sqlVersion: 0,
+      editorView: { state: { doc: { toString: () => docText }, selection: { main: { empty: false, from: 0, to: writeSql.length } }, sliceDoc: () => writeSql } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+    let abortCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      abortCalls += 1;
+      subject._selectDatabase('review_b');
+      expect(options?.signal?.aborted).toBe(true);
+      throw new DOMException('aborted by target switch', 'AbortError');
+    });
+    await subject._execute();
+    expect(abortCalls).toBe(1);
+    expect(subject.tabs[0].unknownReceipts).toHaveLength(1);
+    // Simulate unrelated edit in the same tab (sqlVersion bumps while writeSql is unchanged)
+    docText = `${writeSql}; SELECT 2`;
+    subject.tabs[0].sqlVersion = 1;
+    subject._selectDatabase('review_a');
+    await subject._execute();
+    expect(abortCalls).toBe(1);
+  });
+
+  it('preserves committed write receipt when unrelated statement is edited mid-flight and allows explicit re-run only after acknowledgement (Round-7 P0-1)', async () => {
+    localStorage.clear();
+    localStorage.setItem('user', JSON.stringify({ id: 101 }));
+    const writeSql = 'INSERT INTO entries (category) VALUES (1)';
+    let docText = `${writeSql};\nSELECT 1`;
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql' }];
+    subject.selectedId = 101;
+    subject.selectedDatabase = 'review_a';
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: docText, sqlVersion: 0,
+      editorView: { state: { doc: { toString: () => docText }, selection: { main: { empty: false, from: 0, to: writeSql.length } }, sliceDoc: () => writeSql } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+
+    let posts = 0;
+    const keys: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      posts += 1;
+      keys.push(new Headers(options?.headers).get('Idempotency-Key') ?? '');
+      if (posts === 1) {
+        // Edit unrelated statement while write is in flight (sqlVersion increments)
+        docText = `${writeSql};\nSELECT 2`;
+        subject.tabs[0].sqlVersion = 2;
+      }
+      return Response.json({ success: true, rowCount: 1, operationId: `op-commit-${posts}`, auditStatus: 'recorded' });
+    });
+
+    await subject._execute();
+    expect(posts).toBe(1);
+    expect(subject.tabs[0].result).toMatchObject({ success: true, rowCount: 1, operationId: 'op-commit-1' });
+    expect(subject.tabs[0].unknownReceipts).toHaveLength(1);
+    expect(subject.tabs[0].unknownReceipts[0]).toMatchObject({
+      operationId: 'op-commit-1',
+      kind: 'completed_during_context_change',
+      checkedState: 'succeeded',
+    });
+
+    // Immediate accidental second click is blocked locally (still 1 POST)
+    await subject._execute();
+    expect(posts).toBe(1);
+    expect(subject.tabs[0].error).toContain('op-commit-1');
+
+    // After explicit operator acknowledgement, a subsequent identical write is allowed with a new key
+    subject._dismissUnknownReceipt('tab-1', { operationId: 'op-commit-1' });
+    await subject._execute();
+    expect(posts).toBe(2);
+    expect(keys[0]).not.toBe(keys[1]);
+  });
+
+  it('fails closed before dispatching writes when localStorage quota is exhausted while keeping read-only queries operational (Round-7 P0-2)', async () => {
+    localStorage.clear();
+    localStorage.setItem('user', JSON.stringify({ id: 101 }));
+    const writeSql = 'INSERT INTO entries (category) VALUES (1)';
+    const readSql = 'SELECT 1';
+    let selectedSql = writeSql;
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql' }];
+    subject.selectedId = 101;
+    subject.selectedDatabase = 'review_a';
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: `${writeSql}; ${readSql}`, sqlVersion: 0,
+      editorView: { state: { doc: { toString: () => `${writeSql}; ${readSql}` }, selection: { main: { empty: false, from: 0, to: 1 } }, sliceDoc: () => selectedSql } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+
+    const origSetItem = Storage.prototype.setItem;
+    let quotaFull = true;
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      if (quotaFull && k.startsWith('slide-sql-pending-receipts:')) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return origSetItem.call(this, k, v);
+    });
+
+    const dispatched: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      const body = JSON.parse(String(options?.body ?? '{}'));
+      dispatched.push(body.sql);
+      return Response.json({ success: true, rowCount: 1, columns: ['1'], rows: [{ '1': 1 }], operationId: 'op-ok' });
+    });
+
+    // Write blocked BEFORE fetch when durable local persistence fails
+    await subject._execute();
+    expect(dispatched).toEqual([]);
+    expect(subject.tabs[0].error).toContain('本地存储空间不足');
+
+    // Read-only query still works even while quota is full
+    selectedSql = readSql;
+    await subject._execute();
+    expect(dispatched).toEqual([readSql]);
+    expect(subject.tabs[0].result).toMatchObject({ success: true, rowCount: 1 });
+
+    // Once storage space is freed, write dispatches normally
+    quotaFull = false;
+    setSpy.mockRestore();
+    selectedSql = writeSql;
+    await subject._execute();
+    expect(dispatched).toEqual([readSql, writeSql]);
+  });
+
+  it('pins caller identity at dispatch and isolates pending receipts across cross-tab account switches (Round-7 P0-3)', async () => {
+    localStorage.clear();
+    const fakeJwt = (userId: number) => {
+      const payload = btoa(JSON.stringify({ userId })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      return `eyJhbGciOiJIUzI1NiJ9.${payload}.sig`;
+    };
+    localStorage.setItem('token', fakeJwt(101));
+    const writeSql = 'INSERT INTO entries (category) VALUES (1)';
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql' }];
+    subject.selectedId = 101;
+    subject.selectedDatabase = 'review_a';
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: writeSql, sqlVersion: 0,
+      editorView: { state: { doc: { toString: () => writeSql }, selection: { main: { empty: true, from: 0, to: 0 } }, sliceDoc: () => writeSql } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+
+    let user101Key: string | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      user101Key = new Headers(options?.headers).get('Idempotency-Key');
+      // Peer tab signs in as user 102 while user 101's write is in flight, then transport drops
+      localStorage.removeItem('sql-console-tabs');
+      localStorage.setItem('token', fakeJwt(102));
+      throw new TypeError('connection dropped after peer account switch');
+    });
+
+    await subject._execute();
+    expect(user101Key).toBeTruthy();
+
+    // User 101's bucket preserves the pending receipt; user 102's bucket is completely empty
+    const bucket101 = JSON.parse(localStorage.getItem('slide-sql-pending-receipts:101') ?? '{}');
+    expect(bucket101.receipts).toHaveLength(1);
+    expect(bucket101.receipts[0]).toMatchObject({ idempotencyKey: user101Key, sqlText: writeSql });
+    expect(localStorage.getItem('slide-sql-pending-receipts:102')).toBeNull();
+
+    // Newly mounted console for user 102 sees zero receipts from user 101 and is not blocked
+    const user102Console = page();
+    user102Console.renderRoot = document.createElement('div');
+    user102Console._restoreTabs();
+    expect(user102Console._pendingStorageKey()).toBe('slide-sql-pending-receipts:102');
+    expect(user102Console._readPersistedPendingState().receipts).toEqual([]);
+    expect(user102Console.tabs[0]?.unknownReceipts ?? []).toEqual([]);
+  });
+
+  it('clears live editor text, target, and disables execution on cross-tab account switch without reload (Round-8 P0-1)', async () => {
+    localStorage.clear();
+    const fakeJwt = (userId: number, sessionId: string, exp = 1_900_000_000) => {
+      const payload = btoa(JSON.stringify({ userId, sessionId, exp })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      return `eyJhbGciOiJIUzI1NiJ9.${payload}.sig`;
+    };
+    localStorage.setItem('token', fakeJwt(101, 'sess-101', 1_900_000_000));
+    const writeSql = 'INSERT INTO entries (category) VALUES (101)';
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql' }];
+    subject.selectedId = 101;
+    subject.selectedDatabase = 'review_a';
+    const destroySpy = vi.fn();
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: writeSql, sqlVersion: 0,
+      editorView: {
+        destroy: destroySpy,
+        state: { doc: { toString: () => writeSql }, selection: { main: { empty: true, from: 0, to: 0 } }, sliceDoc: () => writeSql },
+      },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+    subject._activeCallerSession = subject._captureCallerSession();
+    subject._switchTab = vi.fn((id: string) => { subject.activeTabId = id; });
+
+    // Same-user token refresh with genuinely different JWT payload preserves editor and target
+    localStorage.setItem('token', fakeJwt(101, 'sess-101', 1_900_003_600));
+    subject._storageBoundaryHandler(new StorageEvent('storage', { key: 'token', newValue: localStorage.getItem('token') }));
+    expect(subject.sessionInvalidated).toBe(false);
+    expect(subject.selectedId).toBe(101);
+    expect(subject.tabs[0]?.sql).toBe(writeSql);
+
+    // Cross-tab switch to another user clears live SQL, target, and blocks execution
+    localStorage.setItem('token', fakeJwt(102, 'sess-102'));
+    subject._storageBoundaryHandler(new StorageEvent('storage', { key: 'token', newValue: localStorage.getItem('token') }));
+    expect(destroySpy).toHaveBeenCalledTimes(1);
+    expect(subject.sessionInvalidated).toBe(true);
+    expect(subject.selectedId).toBe(0);
+    expect(subject.selectedDatabase).toBe('');
+    expect(subject.instances).toEqual([]);
+    expect(subject.tabs).toHaveLength(1);
+    expect(subject.tabs[0]?.sql).toBe('');
+    expect(subject._canQuery).toBe(false);
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    await subject._execute();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('atomically compacts or preserves pre-dispatch receipt under tight quota so reload never loses guard (Round-8 P0-2)', async () => {
+    localStorage.clear();
+    const writeSql = 'INSERT INTO entries (category) VALUES (77)';
+    let currentSql = writeSql;
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql', database_name: 'review_a' }];
+    subject.selectedId = 101;
+    subject.selectedDatabase = 'review_a';
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: writeSql, sqlVersion: 0,
+      editorView: { state: { doc: { toString: () => currentSql }, selection: { main: { empty: false, from: 0, to: writeSql.length } }, sliceDoc: () => writeSql } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+
+    const realSetItem = Storage.prototype.setItem;
+    let quotaCapBytes = Infinity;
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      if (k.startsWith('slide-sql-pending-receipts') && v.length > quotaCapBytes) {
+        throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+      }
+      return realSetItem.call(this, k, v);
+    });
+    try {
+
+    // Case 1: tight headroom where full receipt exceeds quota, compact receipt fits
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
+      // Simulate user editing another line while write is in flight so !isCurrent triggers
+      currentSql = `${writeSql}\nSELECT 1`;
+      subject.tabs[0].sql = currentSql;
+      subject.tabs[0].sqlVersion += 1;
+      quotaCapBytes = 380; // Full completed receipt > 380B, compact receipt <= 380B
+      return Response.json({
+        success: true,
+        columns: [], rows: [], rowCount: 1, affectedRows: 1, executionTimeMs: 4,
+        operationId: 'op-tight-quota-1',
+      });
+    });
+
+    await subject._execute();
+    const afterTight = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}');
+    expect(afterTight.receipts).toHaveLength(1);
+    expect(afterTight.receipts[0]).toMatchObject({
+      kind: 'completed_during_context_change',
+      operationId: 'op-tight-quota-1',
+      sqlText: writeSql,
+    });
+
+    // Case 2: zero remaining headroom after dispatch — atomic replacement preserves original pre-dispatch guard
+    localStorage.clear();
+    quotaCapBytes = Infinity;
+    currentSql = writeSql;
+    subject.tabs[0].sql = writeSql;
+    subject.tabs[0].sqlVersion = 0;
+    subject.tabs[0].unknownReceipt = null;
+    subject.tabs[0].unknownReceipts = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
+      currentSql = `${writeSql}\nSELECT 2`;
+      subject.tabs[0].sql = currentSql;
+      subject.tabs[0].sqlVersion += 1;
+      quotaCapBytes = 10; // Reject ANY post-dispatch write
+      return Response.json({
+        success: true,
+        columns: [], rows: [], rowCount: 1, affectedRows: 1, executionTimeMs: 4,
+        operationId: 'op-zero-quota-2',
+      });
+    });
+
+    await subject._execute();
+    const afterZero = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}');
+    expect(afterZero.receipts).toHaveLength(1);
+    expect(afterZero.receipts[0].sqlText).toBe(writeSql);
+    expect(afterZero.receipts[0].idempotencyKey).toBeTruthy();
+    } finally {
+      setSpy.mockRestore();
+    }
+  });
+
+  it('keeps read-only verification receipt visible after tab close or logout/re-login without restoring old SQL into editor (Round-9 P1-1)', () => {
+    localStorage.clear();
+    const fakeJwt = (userId: number, sessionId: string) => {
+      const payload = btoa(JSON.stringify({ userId, sessionId })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      return `eyJhbGciOiJIUzI1NiJ9.${payload}.sig`;
+    };
+    const writeSql = 'INSERT INTO entries (category) VALUES (99)';
+    localStorage.setItem('token', fakeJwt(101, 'sess-101'));
+    const subject = page();
+    subject.canQuery = true;
+    subject.tabs = [{ id: 'tab-orig', name: 'SQL', sql: writeSql, editorView: null, result: null }];
+    subject.activeTabId = 'tab-orig';
+    subject._activeCallerSession = subject._captureCallerSession();
+    subject._persistUnknownReceipt({
+      operationId: 'pending:key-orphan-1',
+      idempotencyKey: 'key-orphan-1',
+      instanceId: 101,
+      database: 'review_a',
+      sourceLabel: 'review · review_a',
+      sqlText: writeSql,
+      tabId: 'tab-orig',
+      kind: 'unknown',
+      message: '执行结果尚待核实',
+    }, subject._pendingStorageKey());
+
+    // Closing the original tab keeps the receipt visible via orphaned bucket without copying SQL into new editor
+    subject._switchTab = vi.fn((id: string) => { subject.activeTabId = id; });
+    subject._closeTab('tab-orig', true);
+    expect(subject.tabs[0]?.sql).toBe('');
+    expect(subject._getVisibleUnknownReceipts()).toHaveLength(1);
+    expect(subject._getVisibleUnknownReceipts()[0].operationId).toBe('pending:key-orphan-1');
+
+    // Switching to another user hides 101's receipt
+    localStorage.removeItem('sql-console-tabs');
+    localStorage.setItem('token', fakeJwt(102, 'sess-102'));
+    subject._storageBoundaryHandler(new StorageEvent('storage', { key: 'token', newValue: localStorage.getItem('token') }));
+    expect(subject._getVisibleUnknownReceipts()).toEqual([]);
+
+    // Returning as user 101 (with sql-console-tabs cleared) exposes the orphaned receipt immediately while editor remains empty
+    localStorage.setItem('token', fakeJwt(101, 'sess-101-relogin'));
+    subject.sessionInvalidated = false;
+    subject._activeCallerSession = subject._captureCallerSession();
+    subject._restoreTabs();
+    expect(subject.tabs[0]?.sql).toBe('');
+    expect(subject._getVisibleUnknownReceipts()).toHaveLength(1);
+    expect(subject._getVisibleUnknownReceipts()[0].idempotencyKey).toBe('key-orphan-1');
+
+    // Dismissing the orphaned receipt clears it cleanly
+    subject._dismissUnknownReceipt(subject.activeTabId, { operationId: 'pending:key-orphan-1', idempotencyKey: 'key-orphan-1' });
+    expect(subject._getVisibleUnknownReceipts()).toEqual([]);
+  });
+
+  it('queries exact idempotencyKey, preserves known state on HTTP 503, and displays verified state on compact receipts (Round-10 P1-4)', async () => {
+    localStorage.clear();
+    const subject = page();
+    subject.tabs = [{ id: 'tab-new', name: 'SQL', sql: '', editorView: null, result: null }];
+    subject.activeTabId = 'tab-new';
+    subject._activeCallerSession = subject._captureCallerSession();
+    const receipt = {
+      operationId: 'pending:key-exact-50',
+      idempotencyKey: 'key-exact-50',
+      instanceId: 101,
+      database: 'review_a',
+      sourceLabel: 'review · review_a',
+      sqlText: 'INSERT INTO entries (category) VALUES (1)',
+      tabId: 'closed-tab',
+      kind: 'unknown' as const,
+      message: '执行结果尚待核实',
+    };
+    subject._persistUnknownReceipt(receipt, subject._pendingStorageKey());
+
+    // 1. Exact idempotencyKey query finds operation regardless of >50 newer ledger rows
+    const urls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+      urls.push(String(url));
+      return Response.json({ operations: [{ id: 'op-real-1', idempotencyKey: 'key-exact-50', state: 'succeeded' }] });
+    });
+    await subject._checkUnknownReceiptStatus('tab-new', receipt);
+    expect(urls[0]).toContain('/api/operations?idempotencyKey=key-exact-50');
+    const afterNormal = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}').receipts[0];
+    expect(afterNormal).toMatchObject({ operationId: 'op-real-1', checkedState: 'succeeded' });
+    expect(subject._formatReceiptStatusDisplay(afterNormal)).toContain('succeeded');
+
+    // 2. HTTP 503 outage must NOT overwrite succeeded with not_found
+    fetchSpy.mockResolvedValueOnce(Response.json({ error: 'outage' }, { status: 503 }));
+    await subject._checkUnknownReceiptStatus('tab-new', afterNormal);
+    const afterOutage = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}').receipts[0];
+    expect(afterOutage.checkedState).toBe('succeeded');
+    expect(subject._formatReceiptStatusDisplay(afterOutage)).toContain('succeeded');
+    expect(subject._formatReceiptStatusDisplay(afterOutage)).toContain('503');
+
+    // 3. Compact receipt (missing checkedDetail) still renders verified status display
+    const compactOnly = subject._compactReceiptForStorage(afterNormal);
+    expect(compactOnly.checkedDetail).toBeUndefined();
+    expect(compactOnly.checkedState).toBe('succeeded');
+    subject._receiptRuntimeStatus = {};
+    expect(subject._formatReceiptStatusDisplay(compactOnly)).toContain('succeeded');
+    expect(subject._formatReceiptStatusDisplay(compactOnly)).toContain('op-real-1');
+    fetchSpy.mockRestore();
+  });
+
+  it('drops out-of-order delayed status checks and never downgrades confirmed terminal state (Round-11 P1-4)', async () => {
+    localStorage.clear();
+    const subject = page();
+    subject.tabs = [{ id: 'tab-ooo', name: 'SQL', sql: '', editorView: null, result: null }];
+    subject.activeTabId = 'tab-ooo';
+    subject._activeCallerSession = subject._captureCallerSession();
+    const receipt = {
+      operationId: 'pending:key-ooo-1',
+      idempotencyKey: 'key-ooo-1',
+      instanceId: 101,
+      database: 'review_a',
+      sourceLabel: 'review · review_a',
+      sqlText: 'INSERT INTO entries (category) VALUES (1)',
+      tabId: 'closed-tab',
+      kind: 'unknown' as const,
+      message: '执行结果尚待核实',
+    };
+    subject._persistUnknownReceipt(receipt, subject._pendingStorageKey());
+
+    let resolveFirst!: (res: Response) => void;
+    let callCount = 0;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<Response>(resolve => { resolveFirst = resolve; });
+      }
+      return Promise.resolve(Response.json({ operations: [{ id: 'op-ooo-1', idempotencyKey: 'key-ooo-1', state: 'succeeded' }] }));
+    });
+
+    // Launch slow check #1 (in-flight marks key busy) then overlapping fast check #2
+    const firstPromise = subject._checkUnknownReceiptStatus('tab-ooo', receipt);
+    expect(subject._receiptCheckingKeys['key-ooo-1']).toBe(true);
+    await subject._checkUnknownReceiptStatus('tab-ooo', receipt);
+    const afterSecond = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}').receipts[0];
+    expect(afterSecond).toMatchObject({ operationId: 'op-ooo-1', checkedState: 'succeeded' });
+    const confirmedCheckedAt = afterSecond.checkedAt;
+
+    // Now deliver delayed check #1 returning older 'running' snapshot
+    resolveFirst(Response.json({ operations: [{ id: 'op-ooo-1', idempotencyKey: 'key-ooo-1', state: 'running' }] }));
+    await firstPromise;
+
+    const afterDelayed = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}').receipts[0];
+    expect(afterDelayed.checkedState).toBe('succeeded');
+    expect(afterDelayed.checkedAt).toBe(confirmedCheckedAt);
+    expect(subject._formatReceiptStatusDisplay(afterDelayed)).toContain('succeeded');
+
+    // Even a subsequent non-overlapping stale 'running' reply cannot downgrade confirmed terminal state
+    fetchSpy.mockResolvedValueOnce(Response.json({ id: 'op-ooo-1', idempotencyKey: 'key-ooo-1', state: 'running' }));
+    await subject._checkUnknownReceiptStatus('tab-ooo', afterDelayed);
+    const afterStaleSequential = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}').receipts[0];
+    expect(afterStaleSequential.checkedState).toBe('succeeded');
+    expect(afterStaleSequential.checkedAt).toBe(confirmedCheckedAt);
+    expect(subject._receiptCheckingKeys['key-ooo-1']).toBeUndefined();
+    fetchSpy.mockRestore();
+  });
+
+  it('never lets a delayed non-terminal reply in tab A overwrite a terminal state persisted by tab B (Round-12 P2)', async () => {
+    localStorage.clear();
+    const pageA = page();
+    pageA.tabs = [{ id: 'tab-a', name: 'SQL', sql: '', editorView: null, result: null }];
+    pageA.activeTabId = 'tab-a';
+    pageA._activeCallerSession = pageA._captureCallerSession();
+    const storageKey = pageA._pendingStorageKey();
+    const receipt = {
+      operationId: 'op-xtab-1',
+      idempotencyKey: 'key-xtab-1',
+      instanceId: 101,
+      database: 'review_a',
+      sourceLabel: 'review · review_a',
+      sqlText: 'INSERT INTO entries (category) VALUES (1)',
+      tabId: 'closed-tab',
+      kind: 'unknown' as const,
+      message: '执行结果尚待核实',
+    };
+    pageA._persistUnknownReceipt(receipt, storageKey);
+
+    let resolveDelayedA!: (res: Response) => void;
+    let callIdx = 0;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return Promise.resolve(Response.json({ id: 'op-xtab-1', idempotencyKey: 'key-xtab-1', state: 'running' }));
+      }
+      return new Promise<Response>(resolve => { resolveDelayedA = resolve; });
+    });
+
+    // 1. Page A first confirms 'running' (populates pageA._receiptRuntimeStatus with non-terminal 'running')
+    await pageA._checkUnknownReceiptStatus('tab-a', receipt);
+    expect(pageA._receiptRuntimeStatus['key-xtab-1']?.checkedState).toBe('running');
+
+    // 2. Page A starts a second check that is delayed in flight
+    const delayedPromise = pageA._checkUnknownReceiptStatus('tab-a', receipt);
+
+    // 3. Meanwhile Page B confirms 'succeeded' and persists it into shared localStorage
+    const persisted = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
+    persisted.receipts[0] = {
+      ...persisted.receipts[0],
+      checkedState: 'succeeded',
+      checkedAt: '2026-12-14T08:00:00.000Z',
+      checkedDetail: '服务端状态：succeeded（操作号 op-xtab-1，核实时间 2026-12-14T08:00:00.000Z）',
+    };
+    localStorage.setItem(storageKey, JSON.stringify(persisted));
+
+    // 4. Page A's delayed 'running' arrives — MUST NOT overwrite 'succeeded' and MUST sync Page A to 'succeeded'
+    resolveDelayedA(Response.json({ id: 'op-xtab-1', idempotencyKey: 'key-xtab-1', state: 'running' }));
+    await delayedPromise;
+
+    const storedAfter = JSON.parse(localStorage.getItem(storageKey) ?? '{}').receipts[0];
+    expect(storedAfter.checkedState).toBe('succeeded');
+    expect(storedAfter.checkedAt).toBe('2026-12-14T08:00:00.000Z');
+    expect(pageA._receiptRuntimeStatus['key-xtab-1']?.checkedState).toBe('succeeded');
+    fetchSpy.mockRestore();
   });
 });

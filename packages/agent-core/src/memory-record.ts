@@ -38,6 +38,16 @@ export interface MemoryState {
   tombstones: string[];
   budgets: Record<string, { attempts: number; tokens: number }>;
 }
+export interface MemoryStoreBackend {
+  transaction<T>(action: (state: MemoryState) => T | Promise<T>): Promise<T>;
+  list(scope: MemoryScope): Promise<MemoryRecord[]>;
+  delete(scope: MemoryScope, id: string): Promise<void>;
+  share(scope: MemoryScope, id: string, actors: string[]): Promise<void>;
+  invalidate(scope: MemoryScope, live: Map<string, string>, ids: string[]): Promise<void>;
+  export(scope: MemoryScope): Promise<string>;
+  importVersioned(scope: MemoryScope, value: unknown): Promise<void>;
+  importLegacy(scope: MemoryScope, text: string): Promise<void>;
+}
 export function memoryHash(value: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
@@ -70,8 +80,35 @@ export function validateCandidates(value: unknown, inputs: MemoryInput[], maxCan
     return structuredClone(c);
   });
 }
-function subjectKey(scope: MemoryScope, kind: MemoryKind, subject: string): string { return memoryHash([scopeKey(scope), kind, subject.trim().toLowerCase()]); }
+export function subjectKey(scope: MemoryScope, kind: MemoryKind, subject: string): string { return memoryHash([scopeKey(scope), kind, subject.trim().toLowerCase()]); }
 export function recordKey(r: Pick<MemoryRecord, 'scope' | 'kind' | 'subject'>): string { return subjectKey(r.scope, r.kind, r.subject); }
+export function validateVersionedMemoryImport(scope: MemoryScope, value: unknown): MemoryRecord[] {
+  assertMemoryScope(scope);
+  const data = value as { schemaVersion?: number; records?: MemoryRecord[] };
+  if (!data || data.schemaVersion !== 1 || !Array.isArray(data.records) || data.records.length > 1000) throw new Error('MEMORY_EXPORT_INVALID');
+  const records = structuredClone(data.records);
+  for (const r of records) {
+    if (!r || Object.keys(r).some(k => !['schemaVersion','id','scope','kind','subject','content','sources','confidence','operation','evidence','status','createdAt','updatedAt','jobIds','supersedes','sharedWith','invalidSourceIds'].includes(k))
+      || r.schemaVersion !== 1 || scopeKey(r.scope) !== scopeKey(scope) || !/^(?:mem|legacy)_[a-f0-9]{64}$/.test(r.id)
+      || !MEMORY_KINDS.includes(r.kind) || typeof r.subject !== 'string' || !r.subject.trim() || r.subject.length > 200
+      || typeof r.content !== 'string' || !r.content.trim() || r.content.length > 16000 || unsafeMemoryText(r.content + '\n' + r.subject)
+      || !Number.isFinite(r.confidence) || r.confidence < 0 || r.confidence > 1 || !['new','update','conflict','negate'].includes(r.operation)
+      || !/^\d{4}-\d{2}-\d{2}T/.test(r.createdAt) || !Number.isFinite(Date.parse(r.createdAt))
+      || !/^\d{4}-\d{2}-\d{2}T/.test(r.updatedAt) || !Number.isFinite(Date.parse(r.updatedAt))
+      || !['user_statement', 'legacy/unknown'].includes(r.evidence) || !Array.isArray(r.sources)
+      || !Array.isArray(r.jobIds) || !Array.isArray(r.supersedes) || !Array.isArray(r.invalidSourceIds)
+      || r.jobIds.some(id => !/^extract_[a-f0-9]{64}$/.test(id)) || r.supersedes.some(id => !/^(?:mem|legacy)_[a-f0-9]{64}$/.test(id))
+      || r.invalidSourceIds.some(id => typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(id) || unsafeMemoryText(id))
+      || r.sources.some(src => !src || Object.keys(src).some(k => !['id','hash','quote'].includes(k)) || typeof src.id !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(src.id) || unsafeMemoryText(src.id) || !/^[a-f0-9]{64}$/.test(src.hash) || src.quote !== r.content)
+      || (r.evidence === 'user_statement' && !r.sources.length)) throw new Error('MEMORY_EXPORT_INVALID');
+    const expectedId = r.id.startsWith('legacy_')
+      ? 'legacy_' + memoryHash([scopeKey(scope), r.content])
+      : 'mem_' + memoryHash([subjectKey(scope, r.kind, r.subject), r.content, r.operation]);
+    if (r.id !== expectedId) throw new Error('MEMORY_EXPORT_INVALID');
+    r.scope = structuredClone(scope); r.status = 'uncertain'; r.sharedWith = [];
+  }
+  return records;
+}
 export function applyCandidates(state: MemoryState, job: MemoryJob, candidates: MemoryCandidate[]): void {
   const now = new Date().toISOString();
   for (const candidate of candidates) {
@@ -99,7 +136,7 @@ export function applyCandidates(state: MemoryState, job: MemoryJob, candidates: 
 }
 
 /** Single-host crash-recoverable file transactions. Stop older writers before upgrading the lock protocol. */
-export class StructuredMemoryStore {
+export class StructuredMemoryStore implements MemoryStoreBackend {
   readonly file: string;
   constructor(directory: string) { this.file = path.resolve(directory, 'memory-v1.json'); }
   /** One file open reads either inode around an atomic rename, never a partial write.
@@ -205,26 +242,7 @@ export class StructuredMemoryStore {
    * remain deleted even when restoring an older export.
    */
   async importVersioned(scope: MemoryScope, value: unknown): Promise<void> {
-    assertMemoryScope(scope);
-    const data = value as { schemaVersion?: number; records?: MemoryRecord[] };
-    if (!data || data.schemaVersion !== 1 || !Array.isArray(data.records) || data.records.length > 1000) throw new Error('MEMORY_EXPORT_INVALID');
-    const records = structuredClone(data.records);
-    for (const r of records) {
-      if (!r || Object.keys(r).some(k => !['schemaVersion','id','scope','kind','subject','content','sources','confidence','operation','evidence','status','createdAt','updatedAt','jobIds','supersedes','sharedWith','invalidSourceIds'].includes(k))
-        || r.schemaVersion !== 1 || scopeKey(r.scope) !== scopeKey(scope) || !/^(?:mem|legacy)_[a-f0-9]{64}$/.test(r.id)
-        || !MEMORY_KINDS.includes(r.kind) || typeof r.subject !== 'string' || !r.subject.trim() || r.subject.length > 200
-        || typeof r.content !== 'string' || !r.content.trim() || r.content.length > 16000 || unsafeMemoryText(r.content + '\n' + r.subject)
-        || !Number.isFinite(r.confidence) || r.confidence < 0 || r.confidence > 1 || !['new','update','conflict','negate'].includes(r.operation)
-        || !/^\d{4}-\d{2}-\d{2}T/.test(r.createdAt) || !Number.isFinite(Date.parse(r.createdAt))
-        || !/^\d{4}-\d{2}-\d{2}T/.test(r.updatedAt) || !Number.isFinite(Date.parse(r.updatedAt))
-        || !['user_statement', 'legacy/unknown'].includes(r.evidence) || !Array.isArray(r.sources)
-        || !Array.isArray(r.jobIds) || !Array.isArray(r.supersedes) || !Array.isArray(r.invalidSourceIds)
-        || r.jobIds.some(id => !/^extract_[a-f0-9]{64}$/.test(id)) || r.supersedes.some(id => !/^(?:mem|legacy)_[a-f0-9]{64}$/.test(id))
-        || r.invalidSourceIds.some(id => typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(id) || unsafeMemoryText(id))
-        || r.sources.some(src => !src || Object.keys(src).some(k => !['id','hash','quote'].includes(k)) || typeof src.id !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(src.id) || unsafeMemoryText(src.id) || !/^[a-f0-9]{64}$/.test(src.hash) || src.quote !== r.content)
-        || (r.evidence === 'user_statement' && !r.sources.length)) throw new Error('MEMORY_EXPORT_INVALID');
-      r.scope = structuredClone(scope); r.status = 'uncertain'; r.sharedWith = [];
-    }
+    const records = validateVersionedMemoryImport(scope, value);
     await this.transaction(state => {
       for (const r of records) {
         if (state.tombstones.includes(recordKey(r)) || state.records.some(existing => existing.id === r.id)) continue;

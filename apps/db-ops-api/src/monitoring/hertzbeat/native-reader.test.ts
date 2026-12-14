@@ -564,4 +564,44 @@ describe('restricted HertzBeat ingress', () => {
       '{"db_name":"other","reader_index":1}': [],
     } });
   });
+
+  it('marks a 1-hour window with only two endpoint samples (or large interior gap) as partial, never observed', async () => {
+    const startMs = current - 3_600_000;
+    const endMs = current - 60_000;
+    const { read: readTwoPoints } = fixture(() => envelope({
+      instance: monitor.monitorInstance, metrics: 'connection', field: { name: 'active', type: 0 },
+      values: {
+        '{}': [{ time: startMs, origin: '10' }, { time: endMs, origin: '10' }],
+      },
+    }), () => current);
+    const twoPointData = await readTwoPoints(call('historyWindow', {
+      monitorId: 19, app: 'postgresql', group: 'connection', field: 'active',
+      instance: monitor.monitorInstance, startMs, endMs,
+    }));
+    expect(twoPointData).toMatchObject({ coverage: 'partial' });
+
+    // Continuous 60s sampling across the same 1-hour window MUST remain observed
+    const densePoints = Array.from({ length: 60 }, (_, idx) => ({ time: startMs + idx * 60_000, origin: '10' }));
+    const { read: readDense } = fixture(() => envelope({
+      instance: monitor.monitorInstance, metrics: 'connection', field: { name: 'active', type: 0 },
+      values: { '{}': densePoints },
+    }), () => current);
+    const denseData = await readDense(call('historyWindow', {
+      monitorId: 19, app: 'postgresql', group: 'connection', field: 'active',
+      instance: monitor.monitorInstance, startMs, endMs,
+    }));
+    expect(denseData).toMatchObject({ coverage: 'observed' });
+
+    // Dropping a 20-minute interior outage from dense points MUST downgrade coverage to partial
+    const gappedPoints = densePoints.filter((_, idx) => idx < 15 || idx > 35);
+    const { read: readGapped } = fixture(() => envelope({
+      instance: monitor.monitorInstance, metrics: 'connection', field: { name: 'active', type: 0 },
+      values: { '{}': gappedPoints },
+    }), () => current);
+    const gappedData = await readGapped(call('historyWindow', {
+      monitorId: 19, app: 'postgresql', group: 'connection', field: 'active',
+      instance: monitor.monitorInstance, startMs, endMs,
+    }));
+    expect(gappedData).toMatchObject({ coverage: 'partial' });
+  });
 });

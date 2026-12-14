@@ -4,34 +4,34 @@ import { createPublicKey, verify } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { Client } from 'ssh2';
-import { z } from 'zod';
+import { tb, type TbInfer } from '../validation/typebox-schema.js';
 import { demoTargetHostSchema } from './demo-target-hosts.js';
 import { createSshHostVerifier, normalizeSshHostKeyFingerprint } from '../security/ssh-host-key.js';
 import { actionPlanContentSchema, OperationsError, operationsContentHash, type ActionPlanContent } from './contracts.js';
 import { planRows, type ActionEnvironment, type PlanConnection } from './actions/plan-store.js';
 
-const hash = z.string().regex(/^[a-f0-9]{64}$/);
+const hash = tb.string().regex(/^[a-f0-9]{64}$/);
 /** Wire-compatible with the reviewed P07 adapter/helper at 7c24a15d. Do not add
  * fields here: the helper computes the hash over exactly this registration. */
-export const pilotTargetSchema = z.strictObject({
-  protocol: z.literal(1), serverId: z.number().int().positive().safe(),
-  host: demoTargetHostSchema, port: z.literal(22), username: z.literal('slide-action'),
-  unit: z.literal('slide-action-demo.service'), helper: z.literal('/usr/local/libexec/slide-action-demo-helper'),
-  helperHash: hash, unitHash: hash, hostFingerprint: z.string(), toolVersion: z.literal('1'), eligible: z.literal(true),
+export const pilotTargetSchema = tb.strictObject({
+  protocol: tb.literal(1), serverId: tb.number().int().positive().safe(),
+  host: demoTargetHostSchema, port: tb.literal(22), username: tb.literal('slide-action'),
+  unit: tb.literal('slide-action-demo.service'), helper: tb.literal('/usr/local/libexec/slide-action-demo-helper'),
+  helperHash: hash, unitHash: hash, hostFingerprint: tb.string(), toolVersion: tb.literal('1'), eligible: tb.literal(true),
 });
-export type PilotTarget = z.infer<typeof pilotTargetSchema>;
-export const pilotManifestSchema = z.strictObject({
-  schemaVersion: z.literal(1), target: pilotTargetSchema,
-  policyVersion: z.string().min(1).max(128),
+export type PilotTarget = TbInfer<typeof pilotTargetSchema>;
+export const pilotManifestSchema = tb.strictObject({
+  schemaVersion: tb.literal(1), target: pilotTargetSchema,
+  policyVersion: tb.string().min(1).max(128),
   verifier: actionPlanContentSchema.shape.verifier,
-  validFrom: z.iso.datetime({ precision: 3 }), validUntil: z.iso.datetime({ precision: 3 }),
+  validFrom: tb.iso.datetime({ precision: 3 }), validUntil: tb.iso.datetime({ precision: 3 }),
 });
-export type PilotManifest = z.infer<typeof pilotManifestSchema>;
-const envelopeSchema = z.strictObject({ manifest: pilotManifestSchema, signature: z.string().regex(/^[A-Za-z0-9+/]{86}==$/) });
-const inspectionSchema = z.strictObject({
-  protocol: z.literal(1), configHash: hash, helperHash: hash, unitHash: hash,
-  serverId: z.number().int().positive().safe(), unit: z.literal('slide-action-demo.service'),
-  invocationId: z.string().regex(/^[a-f0-9]{32}$/),
+export type PilotManifest = TbInfer<typeof pilotManifestSchema>;
+const envelopeSchema = tb.strictObject({ manifest: pilotManifestSchema, signature: tb.string().regex(/^[A-Za-z0-9+/]{86}==$/) });
+const inspectionSchema = tb.strictObject({
+  protocol: tb.literal(1), configHash: hash, helperHash: hash, unitHash: hash,
+  serverId: tb.number().int().positive().safe(), unit: tb.literal('slide-action-demo.service'),
+  invocationId: tb.string().regex(/^[a-f0-9]{32}$/),
 });
 const unavailable = () => new OperationsError('OPERATIONS_DEPENDENCY_UNAVAILABLE');
 const invalid = () => new OperationsError('OPERATIONS_PRECONDITION_FAILED');
@@ -101,7 +101,7 @@ export class RegisteredActionEnvironment implements ActionEnvironment {
     const [server] = await planRows(c, 'SELECT id,host,port,host_key_fingerprint FROM servers WHERE id=? FOR SHARE', [target.serverId]);
     if (!server || server.host !== target.host || Number(server.port) !== target.port
       || server.host_key_fingerprint !== target.hostFingerprint) throw invalid();
-    let observation: z.infer<typeof inspectionSchema>;
+    let observation: TbInfer<typeof inspectionSchema>;
     try {
       observation = inspectionSchema.parse(await this.inspect(target,
         await readProtectedActionFile(this.env.OPERATIONS_PILOT_SSH_KEY_FILE, 16_384, true)));

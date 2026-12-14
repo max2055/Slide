@@ -1,6 +1,7 @@
 import { createPool } from 'mysql2/promise';
 import { createNativeDatabaseManager } from './managed-native.js';
 import { loadManagedBindings, managedDatabasesEnabled, managedPostgresEnabled, managedMysql84Enabled } from './managed-bindings.js';
+import { createManagedBindingCache } from './managed-binding-cache.js';
 import { timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -45,6 +46,7 @@ const options = {
 };
 let read = pool ? undefined : createNativeHertzBeatReader(options);
 let bindingRevision: string | undefined;
+const bindingCache = pool ? createManagedBindingCache(pool, options.bindings) : undefined;
 
 function send(reply: ServerResponse, status: number, body: object) {
   reply.writeHead(status, {
@@ -79,10 +81,13 @@ async function handle(request: IncomingMessage, reply: ServerResponse) {
     }
     let input: unknown;
     try { input = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return send(reply, 400, { error: 'INVALID_JSON' }); }
-    if (write) return send(reply, 200, { data: await write(input) });
-    if (pool) {
-      const bindings = await loadManagedBindings(pool, options.bindings);
-      const revision = JSON.stringify(bindings);
+    if (write) {
+      const data = await write(input);
+      bindingCache?.invalidate();
+      return send(reply, 200, { data });
+    }
+    if (bindingCache) {
+      const { bindings, revision } = await bindingCache.load();
       if (revision !== bindingRevision) {
         read = createNativeHertzBeatReader({ ...options, bindings });
         bindingRevision = revision;

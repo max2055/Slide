@@ -2,6 +2,7 @@
  * 索引管理服务 — 从 managed database 采集索引信息，检测冗余和未使用索引
  */
 import { databaseService, type DatabaseConnection } from './database-service.js';
+import { withOnDemandDatabaseConnection } from './on-demand-db.js';
 import { instanceDatabaseService } from './instance-database-service.js';
 import { dbConnection, decryptData } from './db-connection.js';
 import {
@@ -57,53 +58,51 @@ class IndexService {
     instanceId: number
   ): Promise<{ collected: number; indexes: number; tables: number } | { error: string }> {
     try {
-      const conn = databaseService.getConnection(instanceId);
-      if (!conn) {
-        return { error: '实例连接不存在，请先连接数据库实例' };
-      }
-
       const instance = await instanceDatabaseService.getInstanceById(instanceId);
       if (!instance) {
         return { error: '实例不存在' };
       }
 
-      let indexEntries: IndexEntry[];
+      const collected = await withOnDemandDatabaseConnection(instanceId, async (conn) => {
+        let indexEntries: IndexEntry[];
 
-      if (conn.db_type === 'mysql') {
-        const dbName = instance.database_name;
-        if (!dbName) return { error: '实例未配置 database_name' };
-        if (!conn.pool) return { error: '实例连接池未初始化' };
-        indexEntries = await this.collectMySQLIndexes(conn.pool, dbName);
-      } else if (conn.db_type === 'postgresql') {
-        indexEntries = await this.collectAllPGIndexes(instance);
-      } else if (conn.db_type === 'dameng') {
-        if (!conn.dmConnection) return { error: '达梦连接未初始化' };
-        indexEntries = await this.collectDamengIndexes(conn.dmConnection, instance.username);
-      } else if (conn.db_type === 'oracle') {
-        if (!conn.oracleConnection) return { error: 'Oracle 连接未初始化' };
-        indexEntries = await this.collectOracleIndexes(conn.oracleConnection, instance.username);
-      } else {
-        return { error: `不支持的数据库类型: ${conn.db_type}` };
-      }
+        if (conn.db_type === 'mysql') {
+          const dbName = instance.database_name;
+          if (!dbName) return { error: '实例未配置 database_name' };
+          if (!conn.pool) return { error: '实例连接池未初始化' };
+          indexEntries = await this.collectMySQLIndexes(conn.pool, dbName);
+        } else if (conn.db_type === 'postgresql') {
+          indexEntries = await this.collectAllPGIndexes(instance);
+        } else if (conn.db_type === 'dameng') {
+          if (!conn.dmConnection) return { error: '达梦连接未初始化' };
+          indexEntries = await this.collectDamengIndexes(conn.dmConnection, instance.username);
+        } else if (conn.db_type === 'oracle') {
+          if (!conn.oracleConnection) return { error: 'Oracle 连接未初始化' };
+          indexEntries = await this.collectOracleIndexes(conn.oracleConnection, instance.username);
+        } else {
+          return { error: `不支持的数据库类型: ${conn.db_type}` };
+        }
 
-      // 保存到数据库
-      const result = await indexDatabaseService.saveIndexData(instanceId, indexEntries);
-      if (!result.success) {
-        return { error: result.error || '保存索引数据失败' };
-      }
+        // 保存到数据库
+        const result = await indexDatabaseService.saveIndexData(instanceId, indexEntries);
+        if (!result.success) {
+          return { error: result.error || '保存索引数据失败' };
+        }
 
-      const distinctIndexes = new Set<string>();
-      const distinctTables = new Set<string>();
-      for (const entry of indexEntries) {
-        distinctIndexes.add(`${entry.table_name}.${entry.index_name}`);
-        distinctTables.add(entry.table_name);
-      }
+        const distinctIndexes = new Set<string>();
+        const distinctTables = new Set<string>();
+        for (const entry of indexEntries) {
+          distinctIndexes.add(`${entry.table_name}.${entry.index_name}`);
+          distinctTables.add(entry.table_name);
+        }
 
-      return {
-        collected: indexEntries.length,
-        indexes: distinctIndexes.size,
-        tables: distinctTables.size,
-      };
+        return {
+          collected: indexEntries.length,
+          indexes: distinctIndexes.size,
+          tables: distinctTables.size,
+        };
+      }, { destroyOnError: true });
+      return collected ?? { error: '实例连接不存在，请先连接数据库实例' };
     } catch (error: any) {
       console.error('采集索引失败:', error);
       return { error: error.message || '采集索引时发生未知错误' };
@@ -410,7 +409,6 @@ class IndexService {
     const snapshot = await indexDatabaseService.getIndexesByInstance(instanceId);
     if (!snapshot.length) return { rows: [], evidence: { status: 'no-snapshot' } };
 
-    const conn = databaseService.getConnection(instanceId);
     const instance = await instanceDatabaseService.getInstanceById(instanceId);
     const source = instance?.db_type === 'mysql' ? 'mysql-performance-schema'
       : instance?.db_type === 'postgresql' ? 'postgresql-pg-stat-user-indexes' : undefined;
@@ -419,17 +417,19 @@ class IndexService {
 
     const database = instance.database_name;
     if (!database) return { rows: [], evidence: { status: 'no-evidence', source } };
-    if (!conn || conn.db_type !== instance.db_type || conn.config.database !== database ||
-        conn.config.host !== instance.host || conn.config.port !== instance.port || conn.config.user !== instance.username) {
-      throw new IndexUsageReadError();
-    }
 
-    let counters: IndexUsageCounter[];
-    try {
-      counters = await this.readIndexUsageCounters(conn, database);
-    } catch {
-      throw new IndexUsageReadError();
-    }
+    const counters = await withOnDemandDatabaseConnection(instanceId, async (conn) => {
+      if (conn.db_type !== instance.db_type || conn.config.database !== database ||
+          conn.config.host !== instance.host || conn.config.port !== instance.port || conn.config.user !== instance.username) {
+        throw new IndexUsageReadError();
+      }
+      try {
+        return await this.readIndexUsageCounters(conn, database);
+      } catch {
+        throw new IndexUsageReadError();
+      }
+    }, { destroyOnError: true });
+    if (!counters) throw new IndexUsageReadError();
 
     const observedAt = new Date().toISOString();
     const observed = new Map(counters.filter(knownCounter).map(row => [indexIdentity(row), Number(row.usage_count)]));
@@ -482,23 +482,23 @@ class IndexService {
    */
   async detectUnusedIndexes(instanceId: number): Promise<IndexUsageKey[] | { error: string }> {
     try {
-      const conn = databaseService.getConnection(instanceId);
-      if (!conn) return { error: '实例连接不存在，请先连接数据库实例' };
-
       const instance = await instanceDatabaseService.getInstanceById(instanceId);
       if (!instance) return { error: '实例不存在' };
 
       const dbName = instance.database_name;
       if (!dbName) return { error: '实例未配置 database_name' };
-      if (conn.db_type === 'oracle' || conn.db_type === 'dameng') {
-        return { error: '当前数据库没有未使用索引统计' };
-      }
 
-      const counters = await this.readIndexUsageCounters(conn, dbName);
-      const unusedIndexes = counters.filter(row => knownCounter(row) && Number(row.usage_count) === 0)
-        .map(({ table_name, index_name }) => ({ table_name, index_name }));
-      await this.markUnusedIndexes(instanceId, unusedIndexes);
-      return unusedIndexes;
+      const detected = await withOnDemandDatabaseConnection(instanceId, async (conn) => {
+        if (conn.db_type === 'oracle' || conn.db_type === 'dameng') {
+          return { error: '当前数据库没有未使用索引统计' };
+        }
+        const counters = await this.readIndexUsageCounters(conn, dbName);
+        const unusedIndexes = counters.filter(row => knownCounter(row) && Number(row.usage_count) === 0)
+          .map(({ table_name, index_name }) => ({ table_name, index_name }));
+        await this.markUnusedIndexes(instanceId, unusedIndexes);
+        return unusedIndexes;
+      }, { destroyOnError: true });
+      return detected ?? { error: '实例连接不存在，请先连接数据库实例' };
     } catch {
       return { error: '未使用索引检测或保存失败' };
     }

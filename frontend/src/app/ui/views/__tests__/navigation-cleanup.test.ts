@@ -15,9 +15,9 @@ describe('UI-02: navigation contract', () => {
 
   it('resolves legacy setting routes through the settings shell', () => {
     expect(tabFromPath('/system')).toBe('settings');
-    expect(tabFromPath('/appearance')).toBe('settings');
+    expect(tabFromPath('/llm-config')).toBe('settings');
     expect(inferBasePathFromPathname('/system')).toBe('');
-    expect(inferBasePathFromPathname('/appearance')).toBe('');
+    expect(inferBasePathFromPathname('/llm-config')).toBe('');
   });
 
   it('recognizes every stable settings child route with and without a base path', () => {
@@ -26,6 +26,13 @@ describe('UI-02: navigation contract', () => {
       expect(tabFromPath(`/control${item.path}`, '/control')).toBe('settings');
       expect(inferBasePathFromPathname(`/control${item.path}`)).toBe('/control');
     }
+  });
+
+  it('never treats unknown paths as a basePath prefix while keeping prefixed index.html support', () => {
+    expect(inferBasePathFromPathname('/sql')).toBe('');
+    expect(inferBasePathFromPathname('/unknown/path')).toBe('');
+    expect(inferBasePathFromPathname('/control/dashboard')).toBe('/control');
+    expect(inferBasePathFromPathname('/control/index.html')).toBe('/control');
   });
 
   it('uses the specified primary navigation groups and fixed utility entries', () => {

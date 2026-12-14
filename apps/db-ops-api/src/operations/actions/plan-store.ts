@@ -1,5 +1,5 @@
 import { hasPermission } from '../../auth/require-permission.js';
-import { z } from 'zod';
+import { tb } from '../../validation/typebox-schema.js';
 import { dbConnection } from '../../db-connection.js';
 import type { ActorContext } from '../../auth/actor-context.js';
 import type { TransactionConnection, TransactionPool } from '../../workflows/outbox-service.js';
@@ -191,7 +191,7 @@ export class InvestigationRelationEvidence implements RelationEvidenceResolver {
       ref.id,
     ]);
     if (!row) return null;
-    const parsed = z
+    const parsed = tb
       .array(resourceRefSchema)
       .min(1)
       .max(100)
@@ -217,9 +217,9 @@ export interface PlanSourceProof {
   /** Earliest locked source/reference deadline, rechecked after asynchronous work. */
   validUntil: number;
 }
-const provenanceSchema = z.object({
-  evidence: z.array(versionReferenceSchema).min(1).max(100),
-  origin: z.enum(['manual', 'collector', 'model', 'legacy']),
+const provenanceSchema = tb.object({
+  evidence: tb.array(versionReferenceSchema).min(1).max(100),
+  origin: tb.enum(['manual', 'collector', 'model', 'legacy']),
 });
 const validTime = (v: unknown): number => {
   const time = new Date(v as string | Date).getTime();
@@ -298,7 +298,7 @@ export class PlanSources {
                 Date.parse(evidence.validUntil) > validTime(source.validUntil)
               )
                 throw new OperationsError('OPERATIONS_PRECONDITION_FAILED');
-              const scope = z.array(resourceRefSchema).min(1).max(200).safeParse(source.resources);
+              const scope = tb.array(resourceRefSchema).min(1).max(200).safeParse(source.resources);
               if (!scope.success) throw new OperationsError('OPERATIONS_PRECONDITION_FAILED');
               resources.push(...scope.data);
               deadlines.push(Date.parse(evidence.validUntil), validTime(source.validUntil));

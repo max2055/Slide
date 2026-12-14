@@ -1,5 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import crypto from 'crypto';
+import { hashApprovalTargetIdentity } from './security/approval-execution-authorizer.js';
+import { actorContextService } from './auth/actor-context.js';
 
 // Mock pool as hoisted variable so factory functions can access it
 const { mockPool } = vi.hoisted(() => ({
@@ -33,13 +35,50 @@ import { dbConnection } from './db-connection.js';
 import { sqlExecutor } from './sql-executor.js';
 import { llmService } from './llm-service.js';
 
+const DEFAULT_INSTANCE_ROW = {
+  id: 1,
+  db_type: 'mysql',
+  host: '127.0.0.1',
+  port: 3306,
+  username: 'dba',
+  database_name: 'app',
+  lifecycle_state: 'available',
+};
+const DEFAULT_TARGET_HASH = hashApprovalTargetIdentity({
+  dbType: DEFAULT_INSTANCE_ROW.db_type,
+  host: DEFAULT_INSTANCE_ROW.host,
+  port: DEFAULT_INSTANCE_ROW.port,
+  username: DEFAULT_INSTANCE_ROW.username,
+  instanceDefaultDatabase: DEFAULT_INSTANCE_ROW.database_name,
+  effectiveDatabase: DEFAULT_INSTANCE_ROW.database_name,
+});
+
 describe('ApprovalService', () => {
+  const prevDrivers = process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+
   beforeEach(() => {
+    process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'mysql';
     mockPool.execute.mockReset();
     mockPool.query.mockReset();
     (sqlExecutor.executeSql as ReturnType<typeof vi.fn>).mockReset();
     (llmService.chatWithTracking as ReturnType<typeof vi.fn>).mockReset();
     mockPool.execute.mockResolvedValue([{}, null] as any);
+    mockPool.query.mockResolvedValue([[DEFAULT_INSTANCE_ROW], null] as any);
+    vi.spyOn(actorContextService, 'loadActiveActor').mockResolvedValue({
+      userId: 1,
+      username: 'dba',
+      roles: ['admin'],
+      permissions: ['approval:approve', 'instance:query'],
+      instanceScopes: { 1: 'read-write' },
+      sessionVersion: 1,
+      requestId: 'unit-test',
+    });
+  });
+
+  afterEach(() => {
+    if (prevDrivers === undefined) delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+    else process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = prevDrivers;
+    vi.restoreAllMocks();
   });
 
   it('rejects execute_after_approve before claiming a pending request when persistent connections are disabled', async () => {
@@ -59,7 +98,7 @@ describe('ApprovalService', () => {
   });
 
   it('keeps uncertain mutations executing and does not announce lifecycle failure', async () => {
-    mockPool.execute.mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'DELETE FROM x', operation_id: 'op' }]])
+    mockPool.execute.mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'DELETE FROM x', operation_id: 'op', target_identity_hash: DEFAULT_TARGET_HASH }]])
       .mockResolvedValue([{}, null]);
     const outcome = { success: false, executionState: 'unknown', retryable: false, operationId: 'op', error: 'do not retry' };
     vi.mocked(sqlExecutor.executeSql).mockResolvedValue(outcome as any);
@@ -121,7 +160,7 @@ describe('ApprovalService', () => {
 
     it('Test 4: should execute sql when execute_after_approve is true (default)', async () => {
       mockPool.execute
-        .mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'SELECT 1', status: 'pending' }]] as any)
+        .mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'SELECT 1', status: 'pending', target_identity_hash: DEFAULT_TARGET_HASH }]] as any)
         .mockResolvedValueOnce([{}, null] as any)   // UPDATE status + execution_result
         .mockResolvedValueOnce([{}, null] as any)   // writeEvent approved
         .mockResolvedValueOnce([{}, null] as any);  // writeEvent executed
@@ -144,7 +183,7 @@ describe('ApprovalService', () => {
   describe('reviewRequest - event writing', () => {
     it('advances the operation lifecycle before invoking the SQL driver', async () => {
       mockPool.execute
-        .mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'UPDATE x SET y = 1', status: 'pending', operation_id: 'operation-1' }]] as any)
+        .mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'UPDATE x SET y = 1', status: 'pending', operation_id: 'operation-1', target_identity_hash: DEFAULT_TARGET_HASH }]] as any)
         .mockResolvedValue([{}, null] as any);
       (sqlExecutor.executeSql as ReturnType<typeof vi.fn>).mockResolvedValue({ success: true });
       const steps: string[] = [];
@@ -161,7 +200,7 @@ describe('ApprovalService', () => {
 
     it('rejects a competing claim before calling the SQL driver', async () => {
       mockPool.execute
-        .mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'UPDATE x SET y = 1', status: 'pending' }]] as any)
+        .mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'UPDATE x SET y = 1', status: 'pending', target_identity_hash: DEFAULT_TARGET_HASH }]] as any)
         .mockResolvedValueOnce([{ affectedRows: 0 }, null] as any);
 
       const result = await approvalService.reviewRequest(1, { action: 'approve', reviewed_by: 2 });
@@ -171,7 +210,7 @@ describe('ApprovalService', () => {
 
     it('Test 5: should write approved and executed events to approval_events after approve+execute', async () => {
       mockPool.execute
-        .mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'SELECT 1', status: 'pending' }]] as any)
+        .mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'SELECT 1', status: 'pending', target_identity_hash: DEFAULT_TARGET_HASH }]] as any)
         .mockResolvedValueOnce([{}, null] as any)   // UPDATE status + execution_result
         .mockResolvedValueOnce([{}, null] as any)   // writeEvent approved
         .mockResolvedValueOnce([{}, null] as any);  // writeEvent executed
@@ -226,7 +265,7 @@ describe('ApprovalService', () => {
     it('Test 6: should process all items sequentially and return per-item results', async () => {
       // First item (approve with execute) — read, CAS claim, claimed event, terminal update, two terminal events
       mockPool.execute
-        .mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'SELECT 1', status: 'pending' }]] as any)
+        .mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'SELECT 1', status: 'pending', target_identity_hash: DEFAULT_TARGET_HASH }]] as any)
         .mockResolvedValueOnce([{}, null] as any)   // UPDATE status + execution_result
         .mockResolvedValueOnce([{}, null] as any)   // writeEvent approved
         .mockResolvedValueOnce([{}, null] as any)   // writeEvent executed
@@ -282,10 +321,13 @@ describe('ApprovalService', () => {
     });
   });
 
-  describe('submitForApproval - risk level validation (MAX-341 / #489)', () => {
+  describe('submitForApproval - risk level validation (MAX-341 / #489 + 2026-12-13 P0 non-downgrade floor)', () => {
+    // 2026-12-13 P0 security requirement (§6.2): deterministic high-risk SQL (DROP TABLE)
+    // sets a non-downgradeable floor of 'high'; model recommendations may escalate to
+    // 'critical' but must never downgrade to 'low' or 'medium'.
     const cases: Array<[unknown, string]> = [
-      ['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['critical', 'critical'],
-      ['LOW', 'low'], ['Medium', 'medium'], ['HiGh', 'high'], ['CRITICAL', 'critical'],
+      ['low', 'high'], ['medium', 'high'], ['high', 'high'], ['critical', 'critical'],
+      ['LOW', 'high'], ['Medium', 'high'], ['HiGh', 'high'], ['CRITICAL', 'critical'],
       ['  high\n', 'high'], ['', 'high'], ['   ', 'high'],
       [null, 'high'], [undefined, 'high'], [[], 'high'], [['low'], 'high'],
       [{ risk_level: 'low' }, 'high'], [{}, 'high'], [true, 'high'], [false, 'high'],
@@ -302,7 +344,7 @@ describe('ApprovalService', () => {
       expect(result).toMatchObject({ request_id: 5, requires_approval: true, risk_level: expected });
       expect(mockPool.execute).toHaveBeenCalledWith(
         expect.stringContaining("VALUES (?, ?, ?, ?, ?, 'pending'"),
-        [1, 'DROP TABLE users', expect.any(String), expected, JSON.stringify(recommendation), 2, null, null],
+        [1, 'DROP TABLE users', expect.any(String), expected, JSON.stringify(recommendation), 2, DEFAULT_INSTANCE_ROW.database_name, DEFAULT_TARGET_HASH, null],
       );
       expect(mockPool.execute).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO approval_events'), [5, 'submitted', '{}', 2]);
       expect(mockPool.execute).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO approval_events'),
@@ -310,11 +352,11 @@ describe('ApprovalService', () => {
       expect(sqlExecutor.executeSql).not.toHaveBeenCalled();
     });
 
-    it('retains the existing pattern fallback for a non-read SQL outside high-risk patterns', async () => {
+    it('treats unclassified/unsupported statements like VACUUM as high risk (never auto-low)', async () => {
       vi.mocked(llmService.chatWithTracking).mockResolvedValue({ content: '{"risk_level":{"value":"critical"}}' } as any);
       mockPool.execute.mockResolvedValueOnce([{ insertId: 5 }, null]);
       expect(await approvalService.submitForApproval({ instance_id: 1, sql_text: 'VACUUM' }))
-        .toMatchObject({ request_id: 5, requires_approval: true, risk_level: 'low' });
+        .toMatchObject({ request_id: 5, requires_approval: true, risk_level: 'high' });
     });
 
     it('keeps plain reads automatically approved without calling the model or database', async () => {
@@ -374,6 +416,152 @@ describe('ApprovalService', () => {
         expect.stringContaining('INSERT INTO approval_events'),
         expect.arrayContaining([5, 'ai_reviewed']),
       );
+    });
+
+    it.each([
+      ['low', 'high'],
+      ['medium', 'high'],
+      ['invalid-level', 'high'],
+      [undefined, 'high'],
+      ['critical', 'critical'],
+    ])('P0: deterministic high-risk SQL never downgrades when LLM returns %s (expected %s)', async (modelLevel, expectedRisk) => {
+      mockPool.execute
+        .mockResolvedValueOnce([{ insertId: 9 }, null] as any)
+        .mockResolvedValueOnce([{}, null] as any)
+        .mockResolvedValueOnce([{}, null] as any);
+
+      (llmService.chatWithTracking as ReturnType<typeof vi.fn>).mockResolvedValue(
+        modelLevel === undefined
+          ? null
+          : { content: JSON.stringify({ risk_level: modelLevel, recommendation: 'approve', reasoning: 'test' }) },
+      );
+
+      const res = await approvalService.submitForApproval({
+        instance_id: 1,
+        sql_text: 'DELETE FROM orders',
+        submitted_by: 1,
+      });
+
+      expect(res.requires_approval).toBe(true);
+      expect(res.risk_level).toBe(expectedRisk);
+      expect(mockPool.execute).toHaveBeenCalledWith(
+        expect.stringContaining('INSERT INTO approval_requests'),
+        expect.arrayContaining([expectedRisk]),
+      );
+    });
+
+    it('P0: keeps deterministic high-risk floor when LLM throws/times out', async () => {
+      mockPool.execute
+        .mockResolvedValueOnce([{ insertId: 10 }, null] as any)
+        .mockResolvedValueOnce([{}, null] as any);
+      (llmService.chatWithTracking as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('LLM timeout'));
+
+      const res = await approvalService.submitForApproval({
+        instance_id: 1,
+        sql_text: 'DROP TABLE audit_logs',
+        submitted_by: 1,
+      });
+
+      expect(res.requires_approval).toBe(true);
+      expect(res.risk_level).toBe('high');
+    });
+
+    it('P0-A/B/C: fails closed when driver write gate is off, metadata query fails, binding is missing, or permission is revoked post-claim', async () => {
+      // P0-A: driver gate unset blocks human review execution before claim
+      delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+      mockPool.execute.mockResolvedValueOnce([[{ id: 1, instance_id: 1, sql_text: 'UPDATE x SET y = 1', status: 'pending', target_identity_hash: DEFAULT_TARGET_HASH }]] as any);
+      const gateDenied = await approvalService.reviewRequest(1, { action: 'approve', reviewed_by: 1, execute_after_approve: true });
+      expect(gateDenied).toMatchObject({ success: false, error: 'SQL_WORKBENCH_WRITE_DISABLED' });
+      expect(sqlExecutor.executeSql).not.toHaveBeenCalled();
+
+      // P0-B: metadata failure on submitForApproval throws instead of creating unbound approval
+      process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'mysql';
+      mockPool.query.mockRejectedValueOnce(new Error('db metadata unavailable'));
+      await expect(approvalService.submitForApproval({ instance_id: 1, sql_text: 'UPDATE x SET y = 1', submitted_by: 1 }))
+        .rejects.toThrow('SQL_TARGET_IDENTITY_UNAVAILABLE');
+
+      // P0-B: legacy unbound approval row (null target_identity_hash) is rejected before execution
+      mockPool.query.mockResolvedValue([[DEFAULT_INSTANCE_ROW], null] as any);
+      mockPool.execute.mockResolvedValueOnce([[{ id: 2, instance_id: 1, sql_text: 'UPDATE x SET y = 1', status: 'pending', target_identity_hash: null }]] as any);
+      const unboundDenied = await approvalService.reviewRequest(2, { action: 'approve', reviewed_by: 1, execute_after_approve: true });
+      expect(unboundDenied).toMatchObject({ success: false, error: 'SQL_TARGET_BINDING_REQUIRED' });
+      expect(sqlExecutor.executeSql).not.toHaveBeenCalled();
+
+      // P0-C: permission downgraded during onExecutionStarted blocks sqlExecutor.executeSql
+      mockPool.execute.mockResolvedValueOnce([[{ id: 3, instance_id: 1, sql_text: 'UPDATE x SET y = 1', status: 'pending', target_identity_hash: DEFAULT_TARGET_HASH }]] as any)
+        .mockResolvedValue([{}, null] as any);
+      let readOnlyNow = false;
+      vi.mocked(actorContextService.loadActiveActor).mockImplementation(async () => ({
+        userId: 1,
+        username: 'dba',
+        roles: ['operator'],
+        permissions: ['approval:approve', 'instance:query'],
+        instanceScopes: { 1: readOnlyNow ? 'read-only' : 'read-write' },
+        sessionVersion: 1,
+        requestId: 'unit-test',
+      }));
+      const revoked = await approvalService.reviewRequest(3, { action: 'approve', reviewed_by: 1, execute_after_approve: true }, {
+        onExecutionStarted: async () => { readOnlyNow = true; },
+      });
+      expect(revoked).toMatchObject({ success: false, error: 'INSTANCE_SCOPE_REVOKED' });
+      expect(sqlExecutor.executeSql).not.toHaveBeenCalled();
+
+      // Round-3 P0: qualified SQL database mismatch must block policy auto-write and explicit submit
+      const policyMismatch = await approvalService.executePolicyAuthorizedWrite({
+        instance_id: 1,
+        db_type: 'mysql',
+        sql_text: 'INSERT INTO other_db.tickets (id) VALUES (5)',
+        actor_id: 1,
+        username: 'dba',
+        target_database: 'test_db',
+        operation_id: 'op-mismatch',
+      });
+      expect(policyMismatch).toMatchObject({
+        success: false,
+        error: 'SQL_TARGET_DATABASE_MISMATCH',
+        execution_result: { executionState: 'not_started' },
+      });
+      await expect(approvalService.submitForApproval({
+        instance_id: 1,
+        sql_text: 'UPDATE other_db.tickets SET archived = 1',
+        submitted_by: 1,
+        target_database: 'test_db',
+      })).rejects.toThrow('SQL_TARGET_DATABASE_MISMATCH');
+
+      // Round-4 P0: case-different qualified database name (Test_DB vs test_db) must NEVER be folded together
+      const caseMismatch = await approvalService.executePolicyAuthorizedWrite({
+        instance_id: 1,
+        db_type: 'mysql',
+        sql_text: 'INSERT INTO Test_DB.tickets (id) VALUES (6)',
+        actor_id: 1,
+        username: 'dba',
+        target_database: 'test_db',
+        operation_id: 'op-case-mismatch',
+      });
+      expect(caseMismatch).toMatchObject({
+        success: false,
+        error: 'SQL_TARGET_DATABASE_MISMATCH',
+        execution_result: { executionState: 'not_started' },
+      });
+      await expect(approvalService.submitForApproval({
+        instance_id: 1,
+        sql_text: 'UPDATE Test_DB.tickets SET archived = 1',
+        submitted_by: 1,
+        target_database: 'test_db',
+      })).rejects.toThrow('SQL_TARGET_DATABASE_MISMATCH');
+
+      // Round-3 P0: default database drifting during slow LLM evaluation must fail closed
+      let currentDb = 'test_db';
+      mockPool.query.mockImplementation(async () => [[{ ...DEFAULT_INSTANCE_ROW, database_name: currentDb }], null] as any);
+      vi.mocked(llmService.chatWithTracking).mockImplementationOnce(async () => {
+        currentDb = 'drifted_db';
+        return { content: '{"risk_level":"high"}' } as any;
+      });
+      await expect(approvalService.submitForApproval({
+        instance_id: 1,
+        sql_text: 'UPDATE tickets SET archived = 1',
+        submitted_by: 1,
+      })).rejects.toThrow('SQL_TARGET_IDENTITY_DRIFT');
     });
   });
 });

@@ -7,19 +7,12 @@ const atPath = (path: string) => (response: Response) => new URL(response.url())
 // The isolated qualification service receives real credentials when provisioning the target.
 test.use({ trace: 'off', locale: 'zh-CN' });
 
-test('SQL workbench editor enforces retired direct-SQL boundaries, permission denials, and audit surface across desktop viewports', async ({ page }) => {
+test('SQL workbench editor enforces permission denials and restores live on-demand query and audit surfaces across desktop viewports', async ({ page }) => {
   const nonce = randomUUID().replaceAll('-', '');
   const target = { ...qualificationMysqlTarget(), database_name: `qualification_editor_${nonce}` };
-  const directQueryRequests: string[] = [];
   const pageErrors: string[] = [];
   await page.addInitScript(() => localStorage.setItem('slide.control.settings.v1:default', JSON.stringify({ locale: 'zh-CN' })));
   page.on('pageerror', error => pageErrors.push(error.message));
-  page.on('request', request => {
-    const pathname = new URL(request.url()).pathname;
-    if (/^\/api\/(?:database\/instances\/\d+\/(?:execute|explain|reload|test-connection)|approval\/submit)$/.test(pathname)) {
-      directQueryRequests.push(`${request.method()} ${pathname}`);
-    }
-  });
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/dashboard');
@@ -46,11 +39,11 @@ test('SQL workbench editor enforces retired direct-SQL boundaries, permission de
       headers,
       data: { name: instanceName, environment: 'testing', db_type: 'mysql', ...target },
     });
-    expect(created.status(), '为 SQL 控制台退役验收注册隔离实例').toBe(200);
+    expect(created.status(), '为 SQL 工作台验收注册隔离实例').toBe(200);
     const { id } = await created.json();
     instancePath = `/api/database/instances/${id}`;
 
-    // Unauthenticated callers must fail at authentication (401) before hitting retired guards.
+    // Unauthenticated callers must fail at authentication (401).
     for (const [method, path, data] of [
       ['post', `${instancePath}/reload`, undefined],
       ['post', `${instancePath}/execute`, { sql: 'SELECT 1' }],
@@ -65,7 +58,7 @@ test('SQL workbench editor enforces retired direct-SQL boundaries, permission de
       expect(response.status(), `unauth ${method.toUpperCase()} ${path}`).toBe(401);
     }
 
-    // Viewers without write/query authority must still receive 403 rather than retired 409.
+    // Viewers without write/query authority must still receive 403.
     for (const [path, data] of [
       [`${instancePath}/reload`, undefined],
       [`${instancePath}/execute`, { sql: 'SELECT 1' }],
@@ -77,33 +70,23 @@ test('SQL workbench editor enforces retired direct-SQL boundaries, permission de
       expect(response.status(), `viewer POST ${path}`).toBe(403);
     }
 
-    // Authorized administrators receive deterministic 409 DATABASE_INVESTIGATION_ONLY on retired SQL paths.
-    for (const [path, data] of [
-      [`${instancePath}/reload`, undefined],
-      [`${instancePath}/execute`, { sql: 'SELECT 1' }],
-      [`${instancePath}/test-connection`, {}],
-      ['/api/database/instances/test-connection', {}],
-      ['/api/approval/submit', { instance_id: id, sql_text: 'UPDATE t SET a = 1', database_name: target.database_name }],
-    ] as const) {
-      const response = await page.request.post(path, { headers, ...(data ? { data } : {}) });
-      expect(response.status(), `admin retired POST ${path}`).toBe(409);
-      expect(await response.json()).toMatchObject({ error: 'DATABASE_INVESTIGATION_ONLY' });
-    }
+    // On-demand read-only SQL works while workbench writes stay fail-closed (403) when driver write gate is off.
+    const highRisk = await page.request.post(`${instancePath}/execute`, {
+      headers,
+      data: { sql: 'DROP TABLE nonexistent_guard_table', policy_write: true },
+    });
+    expect(highRisk.status()).toBe(403);
+    expect(await highRisk.json()).toMatchObject({ reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED', riskLevel: 'high' });
 
-    const schemaObjects = await page.request.get(`${instancePath}/schema-objects`, { headers });
-    expect(schemaObjects.status()).toBe(503);
-    expect(await schemaObjects.json()).toEqual({ error: 'SOURCE_NOT_COLLECTED' });
-
-    // Verify browser UI renders the retired notice without a live SQL editor and keeps SQL audit accessible.
+    // Verify browser UI renders the live SQL editor, toolbar actions, and SQL audit link.
     const navigation = page.locator('.sidebar-nav');
     const menu = navigation.getByRole('link', { name: 'SQL 工作台' });
     const workbench = page.locator('sql-console-page');
     await menu.click();
     await expect(workbench).toBeVisible();
-    await expect(workbench).toContainText('数据库直连仅在 AI 调查中提供');
-    await expect(workbench.locator('.cm-content[contenteditable="true"]')).toHaveCount(0);
-    await expect(workbench.getByRole('button', { name: /^执行/ })).toHaveCount(0);
-    await expect(workbench.getByRole('button', { name: '分析计划' })).toHaveCount(0);
+    await expect(workbench.locator('.cm-content[contenteditable="true"]')).toBeVisible();
+    await expect(workbench.getByRole('button', { name: /^执行/ })).toBeVisible();
+    await expect(workbench.getByRole('button', { name: /分析计划/ })).toBeVisible();
 
     const auditLink = workbench.getByRole('link', { name: 'SQL 审核' });
     await expect(auditLink).toBeVisible();
@@ -122,7 +105,6 @@ test('SQL workbench editor enforces retired direct-SQL boundaries, permission de
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
 
-    expect(directQueryRequests).toEqual([]);
     expect(pageErrors).toEqual([]);
   } finally {
     if (instancePath) {

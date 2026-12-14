@@ -201,19 +201,19 @@ describe("AgentRunner timeout layering", () => {
   it('preserves explicit timeout options and streaming idle defaults after migration', async () => {
     const provider = new RecordingProvider();
     const runner = new AgentRunner(provider);
-    process.env.NANOBOT_STREAM_IDLE_TIMEOUT_S = '17';
+    process.env.SLIDE_STREAM_IDLE_TIMEOUT_S = '17';
     await runner.run(makeSpec({ hook: new RecordingHook(true), llmTimeoutS: 9 }));
     expect(provider.lastOptions?.timeoutS).toBe(9);
     expect(provider.lastOptions?.streamIdleTimeoutS).toBe(9);
     await runner.run(makeSpec({ hook: new RecordingHook(true) }));
     expect(provider.lastOptions?.timeoutS).toBe(300);
     expect(provider.lastOptions?.streamIdleTimeoutS).toBe(17);
-    delete process.env.NANOBOT_STREAM_IDLE_TIMEOUT_S;
+    delete process.env.SLIDE_STREAM_IDLE_TIMEOUT_S;
   });
   beforeEach(() => {
     // Ensure env vars don't leak between tests
-    delete process.env["NANOBOT_LLM_TIMEOUT_S"];
-    delete process.env["NANOBOT_STREAM_IDLE_TIMEOUT_S"];
+    delete process.env["SLIDE_LLM_TIMEOUT_S"];
+    delete process.env["SLIDE_STREAM_IDLE_TIMEOUT_S"];
   });
 
   it("non-streaming call with short LLM timeout returns error_kind='timeout'", async () => {
@@ -243,8 +243,8 @@ describe("AgentRunner timeout layering", () => {
     expect(result.resolution?.reasonCode).toBe('MODEL_IDLE_TIMEOUT');
   });
 
-  it("NANOBOT_LLM_TIMEOUT_S env var is used as default when spec.llmTimeoutS is undefined", async () => {
-    process.env["NANOBOT_LLM_TIMEOUT_S"] = "0.1";
+  it("SLIDE_LLM_TIMEOUT_S env var is used as default when spec.llmTimeoutS is undefined", async () => {
+    process.env["SLIDE_LLM_TIMEOUT_S"] = "0.1";
     const runner = new AgentRunner(new HangingProvider());
     const spec = makeSpec({
       // No llmTimeoutS — should fall back to env

@@ -6,7 +6,6 @@ vi.mock('../../../api/index.js', async importOriginal => ({
   apiClient: { getSessionContext: () => 1, getToken: () => null },
 }));
 import { DatabaseLogTab } from './database-log-tab.js';
-import { SemanticMetrics } from '../components/semantic-metrics.js';
 const settle = () => new Promise(resolve => setTimeout(resolve, 20));
 const logs = (id = 1) => ({ logs: [{ id, message: `event-${id}`, raw_content: `full-${id}`, collected_at: '2026-10-15T00:00:00Z', log_level: 'info', source: 'other' }], total: 55 });
 const ok = (data: unknown) => ({ ok: true, status: 200, json: async () => data });
@@ -48,16 +47,6 @@ it('invalidates stats failure and makes authorization denial clear all evidence'
   authFetch.mockResolvedValue({ok:false,status:503}); await el.loadStats(); expect(el.stats).toBeNull();
   authFetch.mockResolvedValue({ok:false,status:403}); await el.loadLogs(); await el.updateComplete;
   expect(el.logs).toEqual([]); expect(el.selectedIds.size).toBe(0); expect(el.shadowRoot.textContent).toContain('权限');
-});
-it('clears previous metric time-window values during a new query and rejects permission-late data', async () => {
-  const data = { profile:{columns:[]}, window:{from:'2026-10-15T00:00:00Z',to:'2026-10-15T01:00:00Z'}, metrics:[] };
-  authFetch.mockResolvedValue(ok(data)); const el = new SemanticMetrics(); el.resourceId = 1; document.body.append(el); await settle();
-  let finish!: (value: unknown) => void;
-  authFetch.mockImplementation(() => new Promise(resolve => finish = resolve));
-  const select = el.shadowRoot!.querySelector('select')!; select.value='6'; select.dispatchEvent(new Event('change')); await el.updateComplete;
-  expect(el.result).toBeNull();
-  window.dispatchEvent(new CustomEvent('slide-session-expired')); finish(ok(data)); await settle();
-  expect(el.result).toBeNull(); expect(el.error).toContain('权限或登录状态');
 });
 
 it('network clears old interfaces and backups, rejects delayed bodies on resource switch and revocation', async () => {

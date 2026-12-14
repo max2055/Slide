@@ -1,6 +1,6 @@
 import type { ActorContext } from './auth/actor-context.js';
-import { internalMetricConsumerService, metricConsumerService } from './metrics/consumers/runtime.js';
-import { resourceMetricRead } from './metrics/consumers/resource-api.js';
+import { resourceMetricRead } from './monitoring/hertzbeat/resource-metric-read.js';
+import { readInvestigationAlerts } from './monitoring/hertzbeat/investigation-monitoring.js';
 /** Fixed-profile, read-only server diagnostics. */
 
 import type { Client } from 'ssh2';
@@ -16,7 +16,6 @@ import {
 import { isSupportedServerOs, normalizeServerOs } from './server-os-profile.js';
 import { redactSensitiveText } from './security/log-redaction.js';
 import { dbConnection } from './db-connection.js';
-import { alertDatabaseService } from './alert-database-service.js';
 
 export const SERVER_DIAGNOSTIC_TTL_MS = 5 * 60 * 1000;
 export const SERVER_DIAGNOSTIC_MAX_OUTPUT_BYTES = 512 * 1024;
@@ -466,10 +465,10 @@ class ServerDiagnosticService {
     const limit = Math.min(Math.max(Number.isSafeInteger(options.maxRows) ? options.maxRows! : 100, 1), 100);
     const server = await this.dependencies.serverDatabaseService.getServerById(serverId);
     if (!server) throw new Error('SERVER_NOT_FOUND');
-    const ref={type:'server' as const,id:serverId},actor={userId:0,username:'server-diagnostic',roles:[],permissions:['servers:view'],instanceScopes:{},sessionVersion:0,requestId:`server-metrics:${serverId}`};
+    const ref={type:'server' as const,id:serverId},actor={userId:0,username:'server-diagnostic',roles:[],permissions:['servers:view', 'metric:view'],instanceScopes:{},sessionVersion:0,requestId:`server-metrics:${serverId}`};
     const hours = options.range ? ({ '1h': 1, '6h': 6, '24h': 24, '7d': 168, '30d': 720 } as Record<string, number>)[options.range] : null;
     const to=new Date().toISOString(),from=hours?new Date(Date.parse(to)-hours*3600000).toISOString():undefined;
-    const result=await resourceMetricRead(userActor ?? actor,ref,{...(from?{from,to,bucket_ms:Math.max(60000,Math.ceil(hours!*3600000/1000))}:{}),...(options.metricName?{metric_ids:[options.metricName]}:{})}, userActor ? metricConsumerService : internalMetricConsumerService);
+    const result=await resourceMetricRead(userActor ?? actor,ref,{...(from?{from,to,bucket_ms:Math.max(60000,Math.ceil(hours!*3600000/1000))}:{}),...(options.metricName?{metric_ids:[options.metricName]}:{})});
     const history=result.metrics.filter(row=>row.quality.status==='good'&&row.freshness==='fresh'&&row.value&&'value'in row.value).flatMap(row=>{
       const value=row.value! as {encoding:string;value:string|number},n=Number(value.value);
       return Number.isFinite(n)&&(value.encoding==='float64'||Number.isSafeInteger(n))?[{metric_name:row.metric_id,metric_value:n,dimensions:row.dimensions,
@@ -482,21 +481,33 @@ class ServerDiagnosticService {
     return { latest, history, freshness, gaps: latest.length ? [] : ['METRICS_UNAVAILABLE'] };
   }
 
-  async getServerAlerts(serverId: number, options: { activeOnly?: boolean; maxRows?: number } = {}): Promise<Record<string, unknown>[]> {
+  async getServerAlerts(serverId: number, options: { activeOnly?: boolean; maxRows?: number } = {}, userActor?: ActorContext): Promise<Record<string, unknown>[]> {
     if (!Number.isSafeInteger(serverId) || serverId <= 0) throw new Error('SERVER_ID_INVALID');
     const server = await this.dependencies.serverDatabaseService.getServerById(serverId);
     if (!server) throw new Error('SERVER_NOT_FOUND');
     const limit = Math.min(Math.max(Number.isSafeInteger(options.maxRows) ? options.maxRows! : 100, 1), 100);
-    const result = await alertDatabaseService.getAlerts({
-      server_id: serverId,
-      status: options.activeOnly === false ? undefined : 'unread,read,acknowledged',
+    const actor: ActorContext = userActor ?? {
+      userId: 0,
+      username: 'server-diagnostic',
+      roles: [],
+      permissions: ['servers:view', 'alert:view'],
+      instanceScopes: {},
+      sessionVersion: 0,
+      requestId: `server-alerts:${serverId}`,
+    };
+    const result = await readInvestigationAlerts(actor, {
+      resource: { type: 'server', id: serverId },
+      activeOnly: options.activeOnly !== false,
       limit,
-    } as any);
-    return (result.items ?? []).slice(0, limit).map((alert: any) => ({
-      id: alert.id, level: alert.severity ?? alert.level, title: alert.title,
-      message: redactSensitiveText(String(alert.message ?? '')),
-      status: alert.status, created_at: alert.created_at,
-      instance_id: alert.instance_id ?? null,
+    });
+    return (result.alerts ?? []).slice(0, limit).map((alert: any) => ({
+      id: alert.id,
+      level: alert.severity ?? alert.level ?? 'warning',
+      title: alert.title ?? alert.summary ?? '',
+      message: redactSensitiveText(String(alert.content ?? alert.message ?? alert.summary ?? '')),
+      status: alert.status,
+      created_at: alert.activeAt ?? alert.startAt ?? alert.created_at ?? null,
+      instance_id: null,
     }));
   }
 

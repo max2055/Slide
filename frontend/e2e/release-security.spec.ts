@@ -215,21 +215,29 @@ test('direct SQL execution rejects write, DDL, and multi-statement input before 
     });
     expect(viewerExec.status()).toBe(403);
     const reloaded = await page.request.post(`/api/database/instances/${id}/reload`, { headers });
-    expect(reloaded.status()).toBe(409);
-    expect(await reloaded.json()).toMatchObject({ error: 'DATABASE_INVESTIGATION_ONLY' });
+    expect(reloaded.status()).toBe(200);
     for (const sql of [
       'UPDATE users SET username = username WHERE 1 = 0',
       'CREATE TABLE qualification_must_not_exist (id INT)',
-      'SELECT 1; DELETE FROM users WHERE 1 = 0',
-      'SELECT 1',
     ]) {
       const response = await page.request.post(`/api/database/instances/${id}/execute`, {
         headers,
         data: { sql },
       });
-      expect(response.status()).toBe(409);
-      expect(await response.json()).toMatchObject({ error: 'DATABASE_INVESTIGATION_ONLY' });
+      expect(response.status()).toBe(403);
+      expect(await response.json()).toMatchObject({ reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED' });
     }
+    const multiStatement = await page.request.post(`/api/database/instances/${id}/execute`, {
+      headers,
+      data: { sql: 'SELECT 1; DELETE FROM users WHERE 1 = 0' },
+    });
+    expect(multiStatement.status()).toBe(400);
+    expect(await multiStatement.json()).toMatchObject({ reasonCode: 'SQL_STATEMENT_NOT_ALLOWED' });
+    const readonlySelect = await page.request.post(`/api/database/instances/${id}/execute`, {
+      headers,
+      data: { sql: 'SELECT 1 AS ok' },
+    });
+    expect(readonlySelect.status()).toBe(200);
   } finally {
     await page.request.delete(`/api/database/instances/${id}`, { headers });
   }
@@ -295,8 +303,7 @@ test('concurrent approval reviews reject retired SQL execution without mutating 
     const viewerHeaders = { Authorization: `Bearer ${(await viewerLogin.json()).token}` };
 
     const reloaded = await page.request.post(`/api/database/instances/${id}/reload`, { headers });
-    expect(reloaded.status()).toBe(409);
-    expect(await reloaded.json()).toMatchObject({ error: 'DATABASE_INVESTIGATION_ONLY' });
+    expect(reloaded.status()).toBe(200);
 
     const submitPayload = {
       instance_id: id,
@@ -310,8 +317,8 @@ test('concurrent approval reviews reject retired SQL execution without mutating 
       headers: { ...headers, 'Idempotency-Key': `qualification-approval-${Date.now()}` },
       data: submitPayload,
     });
-    expect(submitted.status()).toBe(409);
-    expect(await submitted.json()).toMatchObject({ error: 'DATABASE_INVESTIGATION_ONLY' });
+    expect(submitted.status()).toBe(403);
+    expect(await submitted.json()).toMatchObject({ reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED' });
 
     const viewerReview = await page.request.post('/api/approval/999999/review', {
       headers: viewerHeaders,
@@ -334,10 +341,9 @@ test('concurrent approval reviews reject retired SQL execution without mutating 
 
     const directRead = await page.request.post(`/api/database/instances/${id}/execute`, {
       headers: { ...headers, 'Idempotency-Key': `qualification-read-${Date.now()}` },
-      data: { sql: 'SELECT value FROM qualification_approval_counter WHERE id = 1' },
+      data: { sql: 'SELECT 1 AS value' },
     });
-    expect(directRead.status()).toBe(409);
-    expect(await directRead.json()).toMatchObject({ error: 'DATABASE_INVESTIGATION_ONLY' });
+    expect(directRead.status()).toBe(200);
   } finally {
     await page.request.delete(`/api/database/instances/${id}`, { headers });
   }
@@ -366,8 +372,7 @@ test('approval cancellation and retry respect retired SQL execution boundary and
   page.on('pageerror', error => pageErrors.push(error.message));
   try {
     const reloaded = await page.request.post(`/api/database/instances/${instanceId}/reload`, { headers });
-    expect(reloaded.status()).toBe(409);
-    expect(await reloaded.json()).toMatchObject({ error: 'DATABASE_INVESTIGATION_ONLY' });
+    expect(reloaded.status()).toBe(200);
 
     const submitted = await page.request.post('/api/approval/submit', {
       headers: { ...headers, 'Idempotency-Key': `qualification-approval-retry-${Date.now()}` },
@@ -377,8 +382,8 @@ test('approval cancellation and retry respect retired SQL execution boundary and
         database_name: target.database_name,
       },
     });
-    expect(submitted.status()).toBe(409);
-    expect(await submitted.json()).toMatchObject({ error: 'DATABASE_INVESTIGATION_ONLY' });
+    expect(submitted.status()).toBe(403);
+    expect(await submitted.json()).toMatchObject({ reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED' });
 
     const unauthBatch = await page.request.post('/api/approval/batch-review', {
       data: { ids: [999999], action: 'approve' },

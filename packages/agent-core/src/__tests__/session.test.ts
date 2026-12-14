@@ -1,23 +1,15 @@
 /**
- * Tests for Session and SessionManager.
+ * Tests for Session and InMemorySessionStore (zero runtime disk JSONL I/O).
  *
- * Covers the Slide TypeScript session manager behavior.
  * Run: npx vitest run packages/agent-core/src/__tests__/session.test.ts
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { Session, SessionManager, AutoCompact } from "../session.js";
+import { describe, it, expect, beforeEach } from "vitest";
+import { Session, InMemorySessionStore, AutoCompact } from "../session.js";
 import { microcompact } from '../runtime/context-manager.js';
 import type { SessionEntry } from "../session.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
-
-// ── Helpers ──
-
-function tmpDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "session-test-"));
-}
 
 describe("Session", () => {
   let session: Session;
@@ -139,17 +131,16 @@ describe("Session", () => {
   });
 });
 
-describe("SessionManager", () => {
-  let manager: SessionManager;
-  let dir: string;
+describe("InMemorySessionStore (runtime JSONL retired)", () => {
+  let manager: InMemorySessionStore;
 
   beforeEach(() => {
-    dir = tmpDir();
-    manager = new SessionManager(dir);
+    manager = new InMemorySessionStore();
   });
 
-  afterEach(() => {
-    fs.rmSync(dir, { recursive: true, force: true });
+  it("session.ts contains zero filesystem JSONL runtime write code", () => {
+    const src = fs.readFileSync(path.resolve(import.meta.dirname, "../session.ts"), "utf-8");
+    expect(src).not.toMatch(/node:fs|writeFileSync|renameSync|readFileSync|chmodSync|class\s+SessionManager/);
   });
 
   it('retains 501+ facts and parallel tool batches across save/load/projection/summary', async () => {
@@ -169,11 +160,11 @@ describe("SessionManager", () => {
     microcompact(session.getHistory() as any);
     new AutoCompact({ maxMessagesPerSession: 5 }).compactSession(session, 'summary');
     expect(session.canonicalHash()).toBe(hash);
-    await manager.save(session, { fsync: true });
+    await manager.save(session);
     const persistedFacts = structuredClone(session.messages);
     expect(persistedFacts.map(({ messageParts: _parts, ...fact }) => fact)).toEqual(facts.map(({ messageParts: _parts, ...fact }) => fact));
     for (let cold = 0; cold < 3; cold++) {
-      manager = new SessionManager(dir);
+      manager.invalidate('parallel');
       const loaded = manager.getOrCreate('parallel');
       expect(loaded.messages).toEqual(persistedFacts);
       expect(loaded.canonicalHash()).toBe(hash);
@@ -185,27 +176,31 @@ describe("SessionManager", () => {
     expect(session.getCanonicalPage(100, page.nextAfter!).messages[0].id).toBe(facts[100].id);
   });
 
-  it('persists deterministic legacy IDs, repair gaps and excludes repeated injected summaries', async () => {
-    fs.mkdirSync(path.join(dir, '.slide', 'sessions'), { recursive: true });
-    const file = path.join(dir, '.slide', 'sessions', manager.safeKey('legacy') + '.jsonl');
-    fs.writeFileSync(file, [JSON.stringify({ role: 'user', content: 'same' }), '{broken',
+  it('hydrates deterministic legacy IDs, repair gaps and excludes repeated injected summaries in memory', async () => {
+    const legacySnapshot = [
+      JSON.stringify({ role: 'user', content: 'same' }),
+      '{broken',
       JSON.stringify({ role: 'user', content: 'same' }),
       JSON.stringify({ role: 'system', content: 'Previous conversation summary:\nold' }),
-      JSON.stringify({ __meta__: true, sessionKey: 'legacy', metadata: { _last_summary: 'old' } })].join('\n'));
+      JSON.stringify({ __meta__: true, sessionKey: 'legacy', metadata: { _last_summary: 'old' } }),
+    ].join('\n');
+    manager.importSnapshot('legacy', legacySnapshot);
     const loaded = manager.getOrCreate('legacy');
     expect(loaded.messages).toHaveLength(2);
     expect(loaded.messages[0].id).not.toBe(loaded.messages[1].id);
     const original = structuredClone(loaded.messages);
+    await manager.save(loaded);
     for (let i = 0; i < 3; i++) {
-      const cold = new SessionManager(dir).getOrCreate('legacy');
+      manager.invalidate('legacy');
+      const cold = manager.getOrCreate('legacy');
       expect(cold.messages).toEqual(original);
       expect(cold.metadata.history_gaps).toEqual(loaded.metadata.history_gaps);
       await manager.save(cold);
     }
   });
 
-  it('refuses capacity overflow and failed writes without trimming durable facts', async () => {
-    const bounded = new SessionManager(dir, { maxCanonicalMessages: 2 });
+  it('refuses capacity overflow without trimming durable facts', async () => {
+    const bounded = new InMemorySessionStore({ maxCanonicalMessages: 2 });
     const session = bounded.getOrCreate('bounded');
     session.addMessage('user', 'old');
     await bounded.save(session);
@@ -213,10 +208,8 @@ describe("SessionManager", () => {
     const hash = session.canonicalHash();
     await expect(bounded.save(session)).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
     expect(session.canonicalHash()).toBe(hash);
-    expect(new SessionManager(dir).getOrCreate('bounded').messages).toHaveLength(1);
-    const brokenDir = path.join(dir, 'file-not-directory'); fs.writeFileSync(brokenDir, 'x');
-    await expect(new SessionManager(brokenDir).save(session)).rejects.toThrow();
-    expect(session.canonicalHash()).toBe(hash);
+    bounded.invalidate('bounded');
+    expect(bounded.getOrCreate('bounded').messages).toHaveLength(1);
   });
 
   it('explicit retention records complete turn boundaries and refuses unsettled intents', () => {
@@ -233,13 +226,11 @@ describe("SessionManager", () => {
   });
 
   it("getOrCreate returns same session for same key", () => {
-    const load = vi.spyOn(manager, "_load");
     const s1 = manager.getOrCreate("test-key");
     const s2 = manager.getOrCreate("test-key");
     expect(s1).toBe(s2);
     expect(s1.key).toBe("test-key");
     expect(s1.messages).toEqual([]);
-    expect(load).toHaveBeenCalledExactlyOnceWith("test-key");
   });
 
   it("getOrCreate creates new session for different keys", () => {
@@ -250,50 +241,32 @@ describe("SessionManager", () => {
     expect(s2.key).toBe("key-b");
   });
 
-  it("save writes JSONL to disk", async () => {
-    const session = manager.getOrCreate("test-key");
-    session.addMessage("user", "Hello");
-    await manager.save(session);
-
-    const sessionPath = path.join(dir, ".slide", "sessions", manager.safeKey("test-key") + ".jsonl");
-    expect(fs.existsSync(sessionPath)).toBe(true);
-
-    const content = fs.readFileSync(sessionPath, "utf-8");
-    expect(content).toContain("_type");
-    expect(content).toContain("metadata");
-    expect(content).toContain("Hello");
-  });
-
-  it("_load reads back saved session", async () => {
+  it("save serializes snapshot in memory and invalidate reloads saved state", async () => {
     const session = manager.getOrCreate("test-key");
     session.addMessage("user", "Hello");
     session.addMessage("assistant", "Hi there");
     await manager.save(session);
 
-    // Clear cache
+    const content = manager.exportSnapshot("test-key");
+    expect(content).toContain("_type");
+    expect(content).toContain("metadata");
+    expect(content).toContain("Hello");
+
     manager.invalidate("test-key");
-    const loaded = manager._load("test-key");
-    expect(loaded).not.toBeNull();
-    expect(loaded!.messages.length).toBe(2);
-    expect(loaded!.messages[0].content).toBe("Hello");
-    expect(loaded!.messages[1].content).toBe("Hi there");
+    const loaded = manager.getOrCreate("test-key");
+    expect(loaded).not.toBe(session);
+    expect(loaded.messages.length).toBe(2);
+    expect(loaded.messages[0].content).toBe("Hello");
+    expect(loaded.messages[1].content).toBe("Hi there");
   });
 
-  it("flushAll saves all dirty sessions", async () => {
+  it("flushAll saves all cached sessions", async () => {
     const s1 = manager.getOrCreate("key-1");
     const s2 = manager.getOrCreate("key-2");
     s1.addMessage("user", "msg1");
     s2.addMessage("user", "msg2");
     const flushed = await manager.flushAll();
     expect(flushed).toBe(2);
-  });
-
-  it("invalidate removes from cache", () => {
-    const s1 = manager.getOrCreate("test-key");
-    manager.invalidate("test-key");
-    const s2 = manager.getOrCreate("test-key");
-    // Should be a fresh load (but since no file, it creates new)
-    expect(s1).not.toBe(s2);
   });
 
   it("listSessions returns session metadata keyed by session key", async () => {
@@ -310,24 +283,149 @@ describe("SessionManager", () => {
     expect(sessions.every((session) => session.messageCount === 1)).toBe(true);
   });
 
-  it("deleteSession removes from disk and cache", async () => {
+  it("deleteSession removes from memory cache and snapshot map", async () => {
     const session = manager.getOrCreate("test-key");
     session.addMessage("user", "Hello");
     await manager.save(session);
 
     await manager.deleteSession("test-key");
-    expect(manager.getOrCreate("test-key")).not.toBe(session);
-
-    // After delete, a new getOrCreate should create a fresh (empty) session
+    expect(manager.exportSnapshot("test-key")).toBeNull();
     const fresh = manager.getOrCreate("test-key");
+    expect(fresh).not.toBe(session);
     expect(fresh.messages.length).toBe(0);
   });
 
-  it("safeKey produces filesystem-safe strings", () => {
-    const key = manager.safeKey("hello:world/test!");
-    expect(key).not.toContain(":");
-    expect(key).not.toContain("/");
-    expect(key).not.toContain("!");
-    expect(key.length).toBeGreaterThan(0);
+  it("bounds snapshot retention to maxSessions and prioritizes evicting completed sessions over active checkpoints (Round-8 P1-2)", async () => {
+    const bounded = new InMemorySessionStore({ maxSessions: 4 });
+    const checkpointed = bounded.getOrCreate("active-checkpoint");
+    checkpointed.addMessage("user", "keep me");
+    checkpointed.metadata.runtime_checkpoint = { pendingToolCalls: [{ id: "tc-1" }] };
+    await bounded.save(checkpointed);
+
+    for (let i = 0; i < 12; i++) {
+      const done = bounded.getOrCreate(`completed-${i}`);
+      done.addMessage("user", `prompt-${i}`);
+      done.addMessage("assistant", `reply-${i}`);
+      await bounded.save(done);
+    }
+
+    const listed = await bounded.listSessions();
+    expect(listed.length).toBeLessThanOrEqual(4);
+    expect(bounded.exportSnapshot("active-checkpoint")).not.toBeNull();
+    expect(bounded.exportSnapshot("completed-0")).toBeNull();
+    expect(bounded.exportSnapshot("completed-11")).not.toBeNull();
+  });
+
+  it("never evicts active checkpoints under count/byte pressure and maintains true read LRU order (Round-9 P2-1)", async () => {
+    // 1. At-count all active checkpoints: incoming disposable session is dropped, k0 stays intact
+    const countStore = new InMemorySessionStore({ maxSessions: 3 });
+    for (let i = 0; i < 3; i++) {
+      const s = countStore.getOrCreate(`cp-${i}`);
+      s.addMessage("user", `msg-${i}`);
+      s.metadata.runtime_checkpoint = { pendingToolCalls: [{ id: `tc-${i}` }] };
+      await countStore.save(s);
+    }
+    const disposable = countStore.getOrCreate("completed-extra");
+    disposable.addMessage("user", "done");
+    await countStore.save(disposable);
+    expect(countStore.exportSnapshot("cp-0")).not.toBeNull();
+    expect(countStore.exportSnapshot("completed-extra")).toBeNull();
+
+    // 2. At-bytes active checkpoint: incoming disposable session exceeding remaining bytes is dropped
+    const byteStore = new InMemorySessionStore({ maxSessions: 10, maxCanonicalBytes: 4096 });
+    const bigCp = byteStore.getOrCreate("cp-big");
+    bigCp.addMessage("user", "a".repeat(650));
+    bigCp.metadata.runtime_checkpoint = { pendingToolCalls: [{ id: "tc-big" }] };
+    await byteStore.save(bigCp);
+    const extraBytes = byteStore.getOrCreate("completed-bytes");
+    extraBytes.addMessage("user", "b".repeat(650));
+    await byteStore.save(extraBytes);
+    expect(byteStore.exportSnapshot("cp-big")).not.toBeNull();
+    expect(byteStore.exportSnapshot("completed-bytes")).toBeNull();
+
+    // 3. True read LRU: touching k0 via getOrCreate makes k1 the victim instead of k0
+    const lruStore = new InMemorySessionStore({ maxSessions: 2 });
+    const k0 = lruStore.getOrCreate("k0");
+    k0.addMessage("user", "zero");
+    await lruStore.save(k0);
+    const k1 = lruStore.getOrCreate("k1");
+    k1.addMessage("user", "one");
+    await lruStore.save(k1);
+    lruStore.getOrCreate("k0"); // touch k0
+    const k2 = lruStore.getOrCreate("k2");
+    k2.addMessage("user", "two");
+    await lruStore.save(k2);
+    expect(lruStore.exportSnapshot("k0")).not.toBeNull();
+    expect(lruStore.exportSnapshot("k1")).toBeNull();
+    expect(lruStore.exportSnapshot("k2")).not.toBeNull();
+  });
+
+  it("strictly enforces declared maxSessions and maxCanonicalBytes for checkpoint-only workloads without evicting existing checkpoints (Round-10 P2-2)", async () => {
+    const countStore = new InMemorySessionStore({ maxSessions: 2 });
+    let countRejected = 0;
+    for (let i = 0; i < 6; i++) {
+      const s = countStore.getOrCreate(`cp-only-${i}`);
+      s.addMessage("user", "active");
+      s.metadata.runtime_checkpoint = { pendingToolCalls: [{ id: `tc-${i}` }] };
+      try {
+        await countStore.save(s);
+      } catch (e: any) {
+        expect(e.message).toBe("SESSION_CHECKPOINT_CAPACITY_EXCEEDED");
+        countRejected += 1;
+      }
+    }
+    expect(countRejected).toBe(4);
+    expect((await countStore.listSessions()).length).toBe(2);
+    expect(countStore.exportSnapshot("cp-only-0")).not.toBeNull();
+    expect(countStore.exportSnapshot("cp-only-1")).not.toBeNull();
+    expect(countStore.exportSnapshot("cp-only-5")).toBeNull();
+
+    const byteStore = new InMemorySessionStore({ maxSessions: 10, maxCanonicalBytes: 4096 });
+    let byteRejected = 0;
+    for (let i = 0; i < 10; i++) {
+      const s = byteStore.getOrCreate(`cp-bytes-${i}`);
+      s.addMessage("user", "synthetic input");
+      s.metadata.runtime_checkpoint = { pendingToolCalls: [{ id: `tc-${i}` }] };
+      try {
+        await byteStore.save(s);
+      } catch (e: any) {
+        expect(e.message).toBe("SESSION_CHECKPOINT_CAPACITY_EXCEEDED");
+        byteRejected += 1;
+      }
+    }
+    expect(byteRejected).toBeGreaterThan(0);
+    expect((byteStore as any).totalSnapshotBytes).toBeLessThanOrEqual(4096);
+    expect(byteStore.exportSnapshot("cp-bytes-0")).not.toBeNull();
+  });
+
+  it("evicts uncommitted mutated sessions on save rejection so getOrCreate re-hydrates last committed snapshot and cache stays bounded (Round-11 P2)", async () => {
+    // 1. Growing an existing saved checkpoint past maxCanonicalBytes leaves last committed snapshot readable
+    const replaceStore = new InMemorySessionStore({ maxSessions: 2, maxCanonicalBytes: 4096 });
+    for (const key of ["a", "b"]) {
+      const s = replaceStore.getOrCreate(key);
+      s.addMessage("user", "original");
+      s.metadata.runtime_checkpoint = { checkpoint_id: `saved-${key}`, pendingToolCalls: [{ id: `tc-${key}` }] };
+      await replaceStore.save(s);
+    }
+    const mutated = replaceStore.getOrCreate("a");
+    mutated.addMessage("user", "x".repeat(400));
+    mutated.metadata.runtime_checkpoint = { checkpoint_id: "rejected-a", pendingToolCalls: [{ id: "tc-new" }] };
+    await expect(replaceStore.save(mutated)).rejects.toThrow("SESSION_CHECKPOINT_CAPACITY_EXCEEDED");
+
+    const rehydrated = replaceStore.getOrCreate("a");
+    expect(rehydrated.messages).toHaveLength(1);
+    expect((rehydrated.metadata.runtime_checkpoint as any)?.checkpoint_id).toBe("saved-a");
+    await expect(replaceStore.flushAll()).resolves.toBeGreaterThanOrEqual(1);
+
+    // 2. Repeated single-session capacity rejections never accumulate entries in live cache
+    const rejectStore = new InMemorySessionStore({ maxSessions: 2, maxCanonicalBytes: 4096, maxCanonicalMessages: 2 });
+    for (let i = 0; i < 30; i++) {
+      const s = rejectStore.getOrCreate(`oversize-${i}`);
+      s.addMessage("user", "x".repeat(1800));
+      s.metadata.runtime_checkpoint = { checkpoint_id: `cp-${i}`, pendingToolCalls: [{ id: `tc-${i}` }] };
+      await expect(rejectStore.save(s)).rejects.toThrow(/CAPACITY_EXCEEDED/);
+    }
+    expect((rejectStore as any).cache.size).toBeLessThanOrEqual(2);
+    expect((await rejectStore.listSessions()).length).toBe(0);
   });
 });

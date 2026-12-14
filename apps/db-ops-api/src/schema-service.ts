@@ -2,6 +2,7 @@
  * 表结构管理服务 — 从 managed database 采集 information_schema 元数据
  */
 import { databaseService } from './database-service.js';
+import { withOnDemandDatabaseConnection } from './on-demand-db.js';
 import { instanceDatabaseService } from './instance-database-service.js';
 import { schemaDatabaseService, type SchemaChange, type TableSchemaRow } from './schema-database-service.js';
 import { decryptData } from './db-connection.js';
@@ -13,54 +14,61 @@ class SchemaService {
    */
   async collectSchema(instanceId: number): Promise<{ collected: number; tables: number; columns: number } | { error: string }> {
     try {
-      let conn = databaseService.getConnection(instanceId);
-      if (!conn || conn.connected === false) {
-        if (await databaseService.ensureConnectionAlive(instanceId)) conn = databaseService.getConnection(instanceId);
-        if (!conn || !conn.connected) return { error: '实例连接不存在，请先连接数据库实例' };
-      }
-
       const instance = await instanceDatabaseService.getInstanceById(instanceId);
       if (!instance) {
         return { error: '实例不存在' };
       }
 
-      let tableSchema: any[];
+      const runWithConn = async (conn: NonNullable<ReturnType<typeof databaseService.getConnection>>) => {
+        let tableSchema: any[];
 
-      if (conn.db_type === 'mysql') {
-        const dbName = instance.database_name;
-        if (!dbName) return { error: '实例未配置 database_name' };
-        if (!conn.pool) return { error: '实例连接池未初始化' };
-        tableSchema = await this.collectMySQLSchema(conn.pool, dbName);
-      } else if (conn.db_type === 'postgresql') {
-        if (!conn.pgClient) return { error: 'PostgreSQL 客户端未初始化' };
-        tableSchema = await this.collectAllPGSchemas(instance);
-      } else if (conn.db_type === 'dameng') {
-        if (!conn.dmConnection) return { error: '达梦连接未初始化' };
-        tableSchema = await this.collectDamengSchema(conn.dmConnection, instance.username);
-      } else if (conn.db_type === 'oracle') {
-        if (!conn.oracleConnection) return { error: 'Oracle 连接未初始化' };
-        tableSchema = await this.collectOracleSchema(conn.oracleConnection, instance.username);
-      } else {
-        return { error: `不支持的数据库类型: ${conn.db_type}` };
-      }
+        if (conn.db_type === 'mysql') {
+          const dbName = instance.database_name;
+          if (!dbName) return { error: '实例未配置 database_name' };
+          if (!conn.pool) return { error: '实例连接池未初始化' };
+          tableSchema = await this.collectMySQLSchema(conn.pool, dbName);
+        } else if (conn.db_type === 'postgresql') {
+          if (!conn.pgClient) return { error: 'PostgreSQL 客户端未初始化' };
+          tableSchema = await this.collectAllPGSchemas(instance);
+        } else if (conn.db_type === 'dameng') {
+          if (!conn.dmConnection) return { error: '达梦连接未初始化' };
+          tableSchema = await this.collectDamengSchema(conn.dmConnection, instance.username);
+        } else if (conn.db_type === 'oracle') {
+          if (!conn.oracleConnection) return { error: 'Oracle 连接未初始化' };
+          tableSchema = await this.collectOracleSchema(conn.oracleConnection, instance.username);
+        } else {
+          return { error: `不支持的数据库类型: ${conn.db_type}` };
+        }
 
-      if (!tableSchema || tableSchema.length === 0) {
-        return { error: '未找到任何表结构数据' };
-      }
+        if (!tableSchema || tableSchema.length === 0) {
+          return { error: '未找到任何表结构数据' };
+        }
 
-      // 保存到快照
-      const result = await schemaDatabaseService.saveSnapshot(instanceId, tableSchema);
-      if (!result.success) {
-        return { error: result.error || '保存快照失败' };
-      }
+        // 保存到快照
+        const result = await schemaDatabaseService.saveSnapshot(instanceId, tableSchema);
+        if (!result.success) {
+          return { error: result.error || '保存快照失败' };
+        }
 
-      const distinctTables = new Set(tableSchema.map((r: any) => r.table_name));
+        const distinctTables = new Set(tableSchema.map((r: any) => r.table_name));
 
-      return {
-        collected: tableSchema.length,
-        tables: distinctTables.size,
-        columns: tableSchema.length,
+        return {
+          collected: tableSchema.length,
+          tables: distinctTables.size,
+          columns: tableSchema.length,
+        };
       };
+
+      if (databaseService.isOnDemandMode?.()) {
+        const res = await withOnDemandDatabaseConnection(instanceId, runWithConn, { destroyOnError: true });
+        return res ?? { error: '实例连接不存在，请先连接数据库实例' };
+      }
+      let conn = databaseService.getConnection(instanceId);
+      if (!conn || conn.connected === false) {
+        if (await databaseService.ensureConnectionAlive(instanceId)) conn = databaseService.getConnection(instanceId);
+        if (!conn || !conn.connected) return { error: '实例连接不存在，请先连接数据库实例' };
+      }
+      return await runWithConn(conn);
     } catch (error: any) {
       console.error('采集表结构失败:', error);
       return { error: error.message || '采集表结构时发生未知错误' };

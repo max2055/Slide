@@ -1,40 +1,303 @@
 /** Transactional persistence for the maintenance-window service. No collector or event writer. */
 import { randomUUID, createHash } from 'node:crypto';
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
-import { z } from 'zod';
+import { Type } from '@sinclair/typebox';
+import { Value } from '@sinclair/typebox/value';
 import { actorContextService, type ActorContext } from './auth/actor-context.js';
 import { canManageResource, canReadResource, MysqlResourceRelationStore } from './resources/resource-service.js';
-import { RefSchema, OperationKeySchema, rule, type Ref } from './metrics/policy/model.js';
-import { stable } from './metrics/packages/model.js';
-const date = z.string().datetime({ offset: true });
-export const MaintenanceInput = z.strictObject({
- name: z.string().trim().min(1).max(128), reason: z.string().trim().min(1).max(1000),
- resources: z.array(RefSchema).min(1).max(650).nullable(),
- starts_at: date, ends_at: date, timezone: z.string().max(80),
-}).superRefine((v,c) => {
- if(Date.parse(v.ends_at)<=Date.parse(v.starts_at)) c.addIssue({code:'custom',message:'MAINTENANCE_DURATION'});
- try { new Intl.DateTimeFormat('en',{timeZone:v.timezone}); } catch { c.addIssue({code:'custom',message:'MAINTENANCE_TIMEZONE'}); }
- if(v.resources && new Set(v.resources.map(r=>`${r.type}:${r.id}`)).size!==v.resources.length) c.addIssue({code:'custom',message:'MAINTENANCE_DUPLICATE_RESOURCE'});
-});
-export const WeeklyScheduleInput = z.object({
- day_of_week:z.string().max(50).transform(v=>v.split(',').map(d=>d.trim()).join(',')).pipe(z.string().regex(/^(\*|[1-7](,[1-7])*)$/)),
- start_time:z.string().regex(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/),
- end_time:z.string().regex(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/),
- timezone:z.string().min(1).max(50).refine(v=>{try{new Intl.DateTimeFormat('en',{timeZone:v});return true;}catch{return false;}}, 'MAINTENANCE_TIMEZONE'),
-});
-export const WeeklyInput = z.strictObject({
- name:z.string().trim().min(1).max(100), reason:z.string().max(1000),
- resources:z.array(RefSchema).length(1).nullable(),
- ...WeeklyScheduleInput.shape,
-}).superRefine((v,c)=>{
- if(v.resources?.some(r=>r.type!=='instance'))c.addIssue({code:'custom',message:'MAINTENANCE_WEEKLY_INSTANCE'});
- if(v.start_time.padEnd(8,':00')===v.end_time.padEnd(8,':00'))c.addIssue({code:'custom',message:'MAINTENANCE_DURATION'});
-});
+import { RefSchema, OperationKeySchema, rule, stable, type Ref } from './resources/policy-primitives.js';
+
+export interface ValidationIssue {
+  message: string;
+  path: string[];
+}
+
+export class MaintenanceValidationError extends Error {
+  constructor(public readonly issues: ValidationIssue[]) {
+    super(issues.map((i) => i.message).join('; ') || 'MAINTENANCE_INPUT');
+  }
+}
+
+export type ParseResult<T> =
+  | { success: true; data: T; error?: undefined }
+  | { success: false; error: MaintenanceValidationError; data?: undefined };
+
+const ISO_DATETIME_OFFSET_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const DAY_OF_WEEK_RE = /^(\*|[1-7](,[1-7])*)$/;
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
+
+function isValidIsoDateTime(value: unknown): value is string {
+  return typeof value === 'string' && ISO_DATETIME_OFFSET_RE.test(value) && Number.isFinite(Date.parse(value));
+}
+
+function isValidTimezone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseDate(raw: unknown): string {
+  if (!isValidIsoDateTime(raw)) throw new MaintenanceValidationError([{ message: 'Invalid datetime', path: [] }]);
+  return raw;
+}
+
+const StrictMaintenanceObject = Type.Object(
+  {
+    name: Type.String(),
+    reason: Type.String(),
+    resources: Type.Union([Type.Array(Type.Unknown()), Type.Null()]),
+    starts_at: Type.String(),
+    ends_at: Type.String(),
+    timezone: Type.String({ maxLength: 80 }),
+  },
+  { additionalProperties: false },
+);
+
+export interface MaintenanceInputValue {
+  name: string;
+  reason: string;
+  resources: Ref[] | null;
+  starts_at: string;
+  ends_at: string;
+  timezone: string;
+}
+
+export interface WeeklyScheduleInputValue {
+  day_of_week: string;
+  start_time: string;
+  end_time: string;
+  timezone: string;
+}
+
+export interface WeeklyInputValue extends WeeklyScheduleInputValue {
+  name: string;
+  reason: string;
+  resources: Ref[] | null;
+}
+
+function validateMaintenanceInput(raw: unknown): ParseResult<MaintenanceInputValue> {
+  if (!Value.Check(StrictMaintenanceObject, raw)) {
+    return { success: false, error: new MaintenanceValidationError([{ message: 'MAINTENANCE_INPUT', path: [] }]) };
+  }
+  const issues: ValidationIssue[] = [];
+  const name = raw.name.trim();
+  const reason = raw.reason.trim();
+  if (name.length < 1 || name.length > 128) issues.push({ message: 'MAINTENANCE_NAME', path: ['name'] });
+  if (reason.length < 1 || reason.length > 1000) issues.push({ message: 'MAINTENANCE_REASON', path: ['reason'] });
+  let resources: Ref[] | null = null;
+  if (raw.resources !== null) {
+    if (raw.resources.length < 1 || raw.resources.length > 650) {
+      issues.push({ message: 'MAINTENANCE_RESOURCES', path: ['resources'] });
+    } else {
+      const parsed: Ref[] = [];
+      for (const item of raw.resources) {
+        const res = RefSchema.safeParse(item);
+        if (!res.success) {
+          issues.push({ message: 'MAINTENANCE_RESOURCE_INVALID', path: ['resources'] });
+          break;
+        }
+        parsed.push(res.data);
+      }
+      resources = parsed;
+    }
+  }
+  if (!isValidIsoDateTime(raw.starts_at)) issues.push({ message: 'MAINTENANCE_STARTS_AT', path: ['starts_at'] });
+  if (!isValidIsoDateTime(raw.ends_at)) issues.push({ message: 'MAINTENANCE_ENDS_AT', path: ['ends_at'] });
+  if (issues.length === 0) {
+    if (Date.parse(raw.ends_at) <= Date.parse(raw.starts_at)) issues.push({ message: 'MAINTENANCE_DURATION', path: ['ends_at'] });
+    if (!isValidTimezone(raw.timezone)) issues.push({ message: 'MAINTENANCE_TIMEZONE', path: ['timezone'] });
+    if (resources && new Set(resources.map((r) => `${r.type}:${r.id}`)).size !== resources.length) {
+      issues.push({ message: 'MAINTENANCE_DUPLICATE_RESOURCE', path: ['resources'] });
+    }
+  }
+  if (issues.length > 0) return { success: false, error: new MaintenanceValidationError(issues) };
+  return {
+    success: true,
+    data: { name, reason, resources, starts_at: raw.starts_at, ends_at: raw.ends_at, timezone: raw.timezone },
+  };
+}
+
+export const MaintenanceInput = {
+  safeParse: validateMaintenanceInput,
+  parse(raw: unknown): MaintenanceInputValue {
+    const res = validateMaintenanceInput(raw);
+    if (!res.success) throw res.error!;
+    return res.data!;
+  },
+};
+
+function validateWeeklySchedule(
+  raw: unknown,
+  partial: boolean,
+): ParseResult<Partial<WeeklyScheduleInputValue>> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { success: false, error: new MaintenanceValidationError([{ message: 'MAINTENANCE_INPUT', path: [] }]) };
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<WeeklyScheduleInputValue> = {};
+  const issues: ValidationIssue[] = [];
+
+  if (obj.day_of_week !== undefined) {
+    if (typeof obj.day_of_week !== 'string' || obj.day_of_week.length > 50) {
+      issues.push({ message: 'MAINTENANCE_DAY_OF_WEEK', path: ['day_of_week'] });
+    } else {
+      const normalized = obj.day_of_week.split(',').map((d) => d.trim()).join(',');
+      if (!DAY_OF_WEEK_RE.test(normalized)) issues.push({ message: 'MAINTENANCE_DAY_OF_WEEK', path: ['day_of_week'] });
+      else out.day_of_week = normalized;
+    }
+  } else if (!partial) {
+    issues.push({ message: 'MAINTENANCE_DAY_OF_WEEK', path: ['day_of_week'] });
+  }
+
+  if (obj.start_time !== undefined) {
+    if (typeof obj.start_time !== 'string' || !TIME_RE.test(obj.start_time)) issues.push({ message: 'MAINTENANCE_START_TIME', path: ['start_time'] });
+    else out.start_time = obj.start_time;
+  } else if (!partial) {
+    issues.push({ message: 'MAINTENANCE_START_TIME', path: ['start_time'] });
+  }
+
+  if (obj.end_time !== undefined) {
+    if (typeof obj.end_time !== 'string' || !TIME_RE.test(obj.end_time)) issues.push({ message: 'MAINTENANCE_END_TIME', path: ['end_time'] });
+    else out.end_time = obj.end_time;
+  } else if (!partial) {
+    issues.push({ message: 'MAINTENANCE_END_TIME', path: ['end_time'] });
+  }
+
+  if (obj.timezone !== undefined) {
+    if (typeof obj.timezone !== 'string' || obj.timezone.length < 1 || obj.timezone.length > 50 || !isValidTimezone(obj.timezone)) {
+      issues.push({ message: 'MAINTENANCE_TIMEZONE', path: ['timezone'] });
+    } else {
+      out.timezone = obj.timezone;
+    }
+  } else if (!partial) {
+    issues.push({ message: 'MAINTENANCE_TIMEZONE', path: ['timezone'] });
+  }
+
+  if (issues.length > 0) return { success: false, error: new MaintenanceValidationError(issues) };
+  return { success: true, data: out };
+}
+
+export const WeeklyScheduleInput = {
+  safeParse(raw: unknown): ParseResult<WeeklyScheduleInputValue> {
+    return validateWeeklySchedule(raw, false) as ParseResult<WeeklyScheduleInputValue>;
+  },
+  parse(raw: unknown): WeeklyScheduleInputValue {
+    const res = this.safeParse(raw);
+    if (!res.success) throw res.error!;
+    return res.data!;
+  },
+  partial() {
+    return {
+      safeParse: (raw: unknown) => validateWeeklySchedule(raw, true),
+      parse(raw: unknown): Partial<WeeklyScheduleInputValue> {
+        const res = validateWeeklySchedule(raw, true);
+        if (!res.success) throw res.error!;
+        return res.data!;
+      },
+    };
+  },
+};
+
+const StrictWeeklyObject = Type.Object(
+  {
+    name: Type.String(),
+    reason: Type.String({ maxLength: 1000 }),
+    resources: Type.Union([Type.Array(Type.Unknown()), Type.Null()]),
+    day_of_week: Type.String(),
+    start_time: Type.String(),
+    end_time: Type.String(),
+    timezone: Type.String(),
+  },
+  { additionalProperties: false },
+);
+
+function validateWeeklyInput(raw: unknown): ParseResult<WeeklyInputValue> {
+  if (!Value.Check(StrictWeeklyObject, raw)) {
+    return { success: false, error: new MaintenanceValidationError([{ message: 'MAINTENANCE_INPUT', path: [] }]) };
+  }
+  const issues: ValidationIssue[] = [];
+  const name = raw.name.trim();
+  if (name.length < 1 || name.length > 100) issues.push({ message: 'MAINTENANCE_NAME', path: ['name'] });
+  let resources: Ref[] | null = null;
+  if (raw.resources !== null) {
+    if (raw.resources.length !== 1) {
+      issues.push({ message: 'MAINTENANCE_RESOURCES', path: ['resources'] });
+    } else {
+      const res = RefSchema.safeParse(raw.resources[0]);
+      if (!res.success) issues.push({ message: 'MAINTENANCE_RESOURCE_INVALID', path: ['resources'] });
+      else resources = [res.data];
+    }
+  }
+  const sched = WeeklyScheduleInput.safeParse(raw);
+  if (!sched.success) issues.push(...sched.error!.issues);
+  if (issues.length === 0 && sched.success) {
+    if (resources?.some((r) => r.type !== 'instance')) issues.push({ message: 'MAINTENANCE_WEEKLY_INSTANCE', path: ['resources'] });
+    if (sched.data!.start_time.padEnd(8, ':00') === sched.data!.end_time.padEnd(8, ':00')) {
+      issues.push({ message: 'MAINTENANCE_DURATION', path: ['end_time'] });
+    }
+  }
+  if (issues.length > 0 || !sched.success) {
+    return { success: false, error: new MaintenanceValidationError(issues) };
+  }
+  return {
+    success: true,
+    data: { name, reason: raw.reason, resources, ...sched.data! },
+  };
+}
+
+export const WeeklyInput = {
+  safeParse: validateWeeklyInput,
+  parse(raw: unknown): WeeklyInputValue {
+    const res = validateWeeklyInput(raw);
+    if (!res.success) throw res.error!;
+    return res.data!;
+  },
+};
+
+function parseChangeEnvelope<T>(
+  raw: unknown,
+  valueParser: { safeParse: (v: unknown) => ParseResult<T> },
+): { operation_key: string; expected_revision: number; value?: T; cancel?: boolean } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new MaintenanceValidationError([{ message: 'MAINTENANCE_INPUT', path: [] }]);
+  }
+  const obj = raw as Record<string, unknown>;
+  const allowed = new Set(['operation_key', 'expected_revision', 'value', 'cancel']);
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) throw new MaintenanceValidationError([{ message: 'MAINTENANCE_INPUT', path: [key] }]);
+  }
+  const opKey = OperationKeySchema.safeParse(obj.operation_key);
+  if (!opKey.success) throw new MaintenanceValidationError([{ message: 'OPERATION_KEY_INVALID', path: ['operation_key'] }]);
+  if (typeof obj.expected_revision !== 'number' || !Number.isInteger(obj.expected_revision) || obj.expected_revision < 0) {
+    throw new MaintenanceValidationError([{ message: 'MAINTENANCE_REVISION_INPUT', path: ['expected_revision'] }]);
+  }
+  const cancel: boolean | undefined = typeof obj.cancel === 'boolean' ? obj.cancel : undefined;
+  if (obj.cancel !== undefined && cancel === undefined) {
+    throw new MaintenanceValidationError([{ message: 'MAINTENANCE_INPUT', path: ['cancel'] }]);
+  }
+  let value: T | undefined;
+  if (obj.value !== undefined) {
+    const parsedValue = valueParser.safeParse(obj.value);
+    if (!parsedValue.success) throw parsedValue.error!;
+    value = parsedValue.data!;
+  }
+  return {
+    operation_key: opKey.data,
+    expected_revision: obj.expected_revision,
+    ...(value !== undefined ? { value } : {}),
+    ...(cancel !== undefined ? { cancel } : {}),
+  };
+}
+
 function weekly(row:any){return {kind:'weekly',id:String(row.id),revision:Number(row.revision),name:row.name,
  reason:row.description??'',resources:row.instance_id==null?null:[{type:'instance',id:Number(row.instance_id)}],
  day_of_week:row.day_of_week,start_time:row.start_time,end_time:row.end_time,timezone:row.timezone,
  cancelled_at:row.enabled?null:new Date(row.updated_at).toISOString()};}
-export type Interval = z.infer<typeof MaintenanceInput> & {id:string;revision:number;cancelled_at:string|null;changed_at:string;actor_id:number};
+export type Interval = MaintenanceInputValue & {id:string;revision:number;cancelled_at:string|null;changed_at:string;actor_id:number};
 const decode = (v:any) => typeof v==='string'?JSON.parse(v):v;
 export function intervalContains(v:Interval, ref:Ref, at:number) {
  return Date.parse(v.starts_at)<=at && at<Math.min(Date.parse(v.ends_at),v.cancelled_at?Date.parse(v.cancelled_at):Infinity) &&
@@ -59,7 +322,7 @@ export class MaintenanceIntervals {
  }
  async change(actor:ActorContext,id:string|null,raw:unknown){
   if(id && /^[1-9]\d*$/.test(id))return this.changeWeekly(actor,id,raw);
-  const input=z.strictObject({operation_key:OperationKeySchema,expected_revision:z.number().int().nonnegative(),value:MaintenanceInput.optional(),cancel:z.boolean().optional()}).parse(raw);
+  const input=parseChangeEnvelope(raw, MaintenanceInput);
   rule(input.cancel===true ? !!id&&!input.value : !!input.value,'MAINTENANCE_INPUT');
   const fingerprint=createHash('sha256').update(stable({id,...input})).digest('hex');
   return this.transaction(actor,async(c,live)=>{
@@ -91,7 +354,7 @@ export class MaintenanceIntervals {
   });
  }
  private async changeWeekly(actor:ActorContext,id:string,raw:unknown){
-  const input=z.strictObject({operation_key:OperationKeySchema,expected_revision:z.number().int().nonnegative(),value:WeeklyInput.optional(),cancel:z.boolean().optional()}).parse(raw);
+  const input=parseChangeEnvelope(raw, WeeklyInput);
   rule(input.cancel===true?!input.value:!!input.value,'MAINTENANCE_INPUT');
   const fingerprint=createHash('sha256').update(stable({id,...input})).digest('hex');
   return this.transaction(actor,async(c,live)=>{
@@ -138,7 +401,7 @@ export class MaintenanceIntervals {
   if(!rows.length)return {status:'absent'};const stored=decode(rows[0].payload);const current=await live();for(const window of stored.required)this.access(current,window,true);return {status:'committed',result:stored.result};
  });}
  async history(actor:ActorContext,ref:Ref,from:string,to:string){
-  date.parse(from);date.parse(to);rule(Date.parse(from)<Date.parse(to),'MAINTENANCE_RANGE');
+  parseDate(from);parseDate(to);rule(Date.parse(from)<Date.parse(to),'MAINTENANCE_RANGE');
   return this.transaction(actor,async(c,live)=>{
    rule(canReadResource(await live(),ref),'MAINTENANCE_FORBIDDEN',403);
    const [rows]=await c.execute<RowDataPacket[]>('SELECT payload FROM maintenance_interval_history ORDER BY id,revision');

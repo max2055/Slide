@@ -1,3 +1,5 @@
+import { databaseService } from '../database-service.js';
+import { managedMysql84Enabled, managedPostgresEnabled } from '../monitoring/hertzbeat/managed-bindings.js';
 import { InvestigationWorkflow } from './workflow.js';
 import { freezeExecutionAllocation, readExecutionAllocation, taskExecutionConfiguration, type TaskExecutionConfiguration } from './execution-allocation.js';
 import { InvestigationEffectiveBudgetService, resolveAdmissionConfiguration, type InvestigationAdmissionConfiguration } from './effective-budget.js';
@@ -70,6 +72,32 @@ export class InvestigationSessionBridge {
   /** Minimal read-side composition reuses this exact configured pool and live
    * authority. Tests/workers must never fall back to another global database. */
   workflowService() { return new InvestigationWorkflow(this.poolProvider,this.authorization); }
+  /** Default ops profile version for new manual/draft investigations when caller
+   * omits profileVersion. Explicit versions always win; frozen v1..v4 remain unchanged. */
+  async defaultOpsProfileVersion(resources: ReadonlyArray<{ type: string; id: number }>): Promise<number> {
+    const instanceIds = [...new Set(resources
+      .filter(ref => ref.type === 'instance' && Number.isSafeInteger(ref.id) && ref.id > 0)
+      .map(ref => ref.id))];
+    if (!instanceIds.length) return 1;
+    const pool = this.poolProvider();
+    if (!pool) return 1;
+    const placeholders = instanceIds.map(() => '?').join(',');
+    const [rows] = await pool.execute(
+      `SELECT i.id, i.db_type, m.instance_id AS managed, m.state AS monitor_state
+         FROM database_instances i
+         LEFT JOIN hertzbeat_managed_monitors m ON m.instance_id = i.id
+        WHERE i.id IN (${placeholders})`,
+      instanceIds,
+    ) as [RowDataPacket[], unknown];
+    const hasMysql = rows.some(row => row.db_type === 'mysql' && (
+      databaseService.isOnDemandMode()
+      || (Boolean(row.managed) && managedMysql84Enabled() && row.monitor_state === 'active')
+    ));
+    if (hasMysql) return 5;
+    const hasPg = rows.some(row => row.db_type === 'postgresql' && managedPostgresEnabled());
+    if (hasPg) return 3;
+    return 1;
+  }
   observationServices() {
     return { stream: new InvestigationStreamStore(this.poolProvider, this.authorization),
       evidence: new InvestigationEvidenceStore(this.poolProvider, this.authorization),

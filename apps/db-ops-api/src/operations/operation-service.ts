@@ -17,7 +17,7 @@ export class OperationRetryUnavailableError extends Error {}
 const TRANSITIONS: Readonly<Record<OperationState, readonly OperationState[]>> = {
   queued: ['waiting_approval', 'claimed', 'cancelled', 'failed'],
   waiting_approval: ['claimed', 'cancelled'],
-  claimed: ['waiting_approval', 'running', 'succeeded', 'queued', 'unknown', 'cancelled'],
+  claimed: ['waiting_approval', 'running', 'succeeded', 'failed', 'queued', 'unknown', 'cancelled'],
   running: ['succeeded', 'failed', 'unknown'],
   succeeded: [], failed: [], cancelled: [], unknown: [],
 };
@@ -51,6 +51,8 @@ export class OperationService {
     const fromState = operation.state;
     operation.state = toState;
     operation.updatedAt = new Date();
+    if (toState === 'succeeded' && metadata) operation.result = bounded(metadata);
+    if ((toState === 'failed' || toState === 'unknown') && metadata) operation.error = bounded(metadata);
     if (['succeeded', 'failed', 'cancelled', 'unknown'].includes(toState)) operation.finishedAt = operation.updatedAt;
     this.append(operation, fromState, toState, reasonCode, actorId, metadata);
     return operation;
@@ -161,10 +163,19 @@ export class PersistentOperationService {
     return rows[0] ? this.map(rows[0]) : null;
   }
 
-  async listForActor(actorId: number, limit = 50): Promise<Operation[]> {
+  async listForActor(actorId: number, limit = 50, idempotencyKey?: string): Promise<Operation[]> {
     const pool = this.poolProvider();
     if (!pool) throw new Error('Operation database unavailable');
-    const [rows] = await pool.query<any[]>('SELECT * FROM operations WHERE actor_id = ? ORDER BY created_at DESC LIMIT ?', [actorId, Math.min(Math.max(limit, 1), 200)]);
+    const boundedLimit = Math.min(Math.max(limit, 1), 200);
+    const trimmedKey = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+    if (trimmedKey) {
+      const [rows] = await pool.query<any[]>(
+        'SELECT * FROM operations WHERE actor_id = ? AND idempotency_key = ? ORDER BY created_at DESC LIMIT ?',
+        [actorId, trimmedKey, boundedLimit],
+      );
+      return rows.map((row) => this.map(row));
+    }
+    const [rows] = await pool.query<any[]>('SELECT * FROM operations WHERE actor_id = ? ORDER BY created_at DESC LIMIT ?', [actorId, boundedLimit]);
     return rows.map((row) => this.map(row));
   }
 
@@ -257,7 +268,39 @@ export class PersistentOperationService {
     );
   }
 
+  private parseJsonObject(value: unknown): Record<string, unknown> | undefined {
+    if (!value) return undefined;
+    if (typeof value === 'string') {
+      try {
+        const parsed = JSON.parse(value);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    return typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  }
+
   private map(row: any): Operation {
-    return { id: row.id, actorId: Number(row.actor_id), origin: row.origin, resource: { type: row.resource_type, id: row.resource_id }, commandType: row.command_type, risk: row.risk, idempotencyKey: row.idempotency_key, correlationId: row.correlation_id, state: row.state, attempt: Number(row.attempt), approvalId: row.approval_id ?? undefined, createdAt: new Date(row.created_at), updatedAt: new Date(row.updated_at), finishedAt: row.finished_at ? new Date(row.finished_at) : undefined };
+    const result = this.parseJsonObject(row.result_json);
+    const error = this.parseJsonObject(row.error_json);
+    return {
+      id: row.id,
+      actorId: Number(row.actor_id),
+      origin: row.origin,
+      resource: { type: row.resource_type, id: row.resource_id },
+      commandType: row.command_type,
+      risk: row.risk,
+      idempotencyKey: row.idempotency_key,
+      correlationId: row.correlation_id,
+      state: row.state,
+      attempt: Number(row.attempt),
+      approvalId: row.approval_id ?? undefined,
+      ...(result ? { result } : {}),
+      ...(error ? { error } : {}),
+      createdAt: new Date(row.created_at),
+      updatedAt: new Date(row.updated_at),
+      finishedAt: row.finished_at ? new Date(row.finished_at) : undefined,
+    };
   }
 }

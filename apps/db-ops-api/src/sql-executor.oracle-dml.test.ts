@@ -159,7 +159,11 @@ describe('Oracle DML commit boundary (MAX-361)', () => {
 
     const newGrant = { approvalRequestId: 285, reviewerId: grant.reviewerId, operationId: 'oracle-op-2' };
     const fresh = await sqlExecutor.executeSql(361, sql, { approvalGrant: newGrant });
-    expect(mocks.authorizeApproval).toHaveBeenLastCalledWith(expect.anything(), newGrant, { instanceId: 361, sql });
+    expect(mocks.authorizeApproval).toHaveBeenLastCalledWith(
+      expect.anything(),
+      newGrant,
+      expect.objectContaining({ instanceId: 361, sql }),
+    );
     expect(fresh).toMatchObject({ success: true, executionState: 'succeeded', operationId: newGrant.operationId });
     expect(session.execute).toHaveBeenCalledTimes(2);
   });

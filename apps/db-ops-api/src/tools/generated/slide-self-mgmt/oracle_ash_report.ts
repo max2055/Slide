@@ -5,9 +5,10 @@
  * 保留 Oracle 原生 HTML 格式 (D-11)
  */
 
-import type { AnyAgentTool } from '../../types.js';
+import type { AnyAgentTool, ToolResult } from '../../types.js';
 import { toolCatalog } from '../../catalog.js';
 import { databaseService } from '../../../database-service.js';
+import { withOnDemandDatabaseConnection } from '../../../on-demand-db.js';
 
 /**
  * ASH 报告参数
@@ -80,14 +81,14 @@ export const oracleAshReportTool: AnyAgentTool = {
     }
 
     try {
-      const conn = databaseService.getConnection(typedArgs.instance_id);
-      if (!conn || !conn.connected) {
-        return {
-          success: false,
-          error: `实例 ${typedArgs.instance_id} 未连接`,
-          errorCode: 'NOT_CONNECTED',
-        };
-      }
+      const reportResult = await withOnDemandDatabaseConnection<ToolResult>(typedArgs.instance_id, async (conn) => {
+        if (!conn.connected) {
+          return {
+            success: false,
+            error: `实例 ${typedArgs.instance_id} 未连接`,
+            errorCode: 'NOT_CONNECTED',
+          };
+        }
 
       if (conn.db_type !== 'oracle' || !conn.oracleConnection) {
         return {
@@ -221,6 +222,12 @@ export const oracleAshReportTool: AnyAgentTool = {
           format: 'Oracle 原生 HTML (D-11)',
           size_bytes: htmlContent.length,
         },
+      };
+      }, { destroyOnError: true });
+      return reportResult ?? {
+        success: false,
+        error: `实例 ${typedArgs.instance_id} 未连接`,
+        errorCode: 'NOT_CONNECTED',
       };
     } catch (error: unknown) {
       const errMsg = error instanceof Error ? error.message : String(error);

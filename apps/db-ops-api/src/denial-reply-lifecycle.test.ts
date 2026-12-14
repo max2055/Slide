@@ -6,8 +6,6 @@ import mysql from 'mysql2/promise';
 import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
 import { assertCreatableDatabaseType } from './adapters/capability-matrix.js';
-import { alertDatabaseService } from './alert-database-service.js';
-import { registerAlertListRoute } from './alert-list-route.js';
 import { createVerifyToken } from './auth-middleware.js';
 import { ActorAuthenticationError, actorContextService, type ActorContext } from './auth/actor-context.js';
 import { rbacApiRoutes } from './auth/rbac-api.js';
@@ -137,7 +135,6 @@ it.each([
   ['/api/notification/records', [{ id: 5, status: 'suppressed' }], '/api/notification/records?status=suppressed'],
   ['/api/v1/rbac/roles', []],
   ['/api/llm/configs', []],
-  ['/api/alerts', alertPage],
   ['/api/logs', { logs: [{ id: 9, source: 'mysql_error', message: 'fixture log' }], total: 1 }, '/api/logs?instanceId=25'],
   ['/api/logs/stats', { total: 1 }, '/api/logs/stats?instanceId=25'],
   ['/api/ai/analysis', [{ id: 1, related_id: 2, status: 'completed', trigger_type: 'manual' }], '/api/ai/analysis?analysis_type=alert_rca&limit=500'],
@@ -166,10 +163,6 @@ it.each([
       vi.spyOn(RbacService.prototype, method).mockResolvedValue([]);
       fastify.decorate('verifyToken', verifyAdmin);
       await fastify.register(rbacApiRoutes);
-    } else if (path === '/api/alerts') {
-      vi.spyOn(alertDatabaseService, 'getAlerts').mockResolvedValue(alertPage);
-      vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue({ ...actor, permissions: ['*'] });
-      await registerAlertListRoute(fastify, verifyAdmin);
     } else {
       registerInline({
         fastify, verifyToken: verifyAdmin, requirePermission, hasPermission, getReportAccessScope,
@@ -387,13 +380,9 @@ it('MAX-717 separates log list and statistics failures from success and recovers
   });
 });
 
-it('completes schema capture with one JSON acknowledgement while preserving validation and scope', async () => {
+it('retires schema snapshot capture writes with 410 while preserving access-scope denial first', async () => {
   const { fastify, send } = await setup();
-  const capture = { collected: 5, tables: 2, columns: 5 };
-  const collect = vi.spyOn(schemaService, 'collectSchema')
-    .mockResolvedValueOnce(capture)
-    .mockResolvedValueOnce({ error: '未找到任何表结构数据' })
-    .mockRejectedValueOnce(new Error('fixture storage failure'));
+  const collect = vi.spyOn(schemaService, 'collectSchema');
   registerInline({
     fastify, requirePermission, requireInstanceAccess, schemaService,
     verifyToken: async (request: FastifyRequest) => {
@@ -406,19 +395,15 @@ it('completes schema capture with one JSON acknowledgement while preserving vali
     const forbidden = await post(26);
     expect(forbidden.status).toBe(403);
     await forbidden.json();
+    const retired = await post(25);
+    expect(retired.status).toBe(410);
+    expect(await retired.json()).toMatchObject({ success: false, error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED' });
     expect(collect).not.toHaveBeenCalled();
-    const recorded = await post(25);
-    expect([recorded.status, await recorded.json()]).toEqual([200, { success: true, data: capture }]);
-    const empty = await post(25);
-    expect([empty.status, await empty.json()]).toEqual([400, { success: false, error: '未找到任何表结构数据' }]);
-    const failed = await post(25);
-    expect([failed.status, await failed.json()]).toEqual([500, { error: 'INTERNAL_ERROR' }]);
-    expect(collect.mock.calls).toEqual([[25], [25], [25]]);
-    expect(send).toHaveBeenCalledTimes(4);
+    expect(send).toHaveBeenCalledTimes(2);
   });
 });
 
-it('MAX-717 schema reads distinguish failure, insufficient history, and completed comparisons', async () => {
+it('MAX-717 schema reads distinguish failure, insufficient history, and completed comparisons while POST diff is retired', async () => {
   const { fastify } = await setup();
   registerInline({
     fastify, requirePermission, requireInstanceAccess, schemaDatabaseService, schemaService,
@@ -453,7 +438,9 @@ it('MAX-717 schema reads distinguish failure, insufficient history, and complete
     for (const path of ['snapshots/25', 'snapshot/25', 'changes/25', 'table/25/items']) {
       expect(await read(path)).toEqual(failed);
     }
-    expect(await read('changes/25', 'POST')).toEqual(failed);
+    const postRetired = await read('changes/25', 'POST');
+    expect(postRetired[0]).toBe(410);
+    expect(postRetired[1]).toMatchObject({ success: false, error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED' });
 
     execute.mockResolvedValue([[]]);
     expect(await read('snapshots/25')).toEqual([200, []]);
@@ -462,8 +449,9 @@ it('MAX-717 schema reads distinguish failure, insufficient history, and complete
     expect(await read('changes/25')).toEqual([200, { changes: [], hint }]);
     execute.mockResolvedValueOnce([[newer]]);
     expect(await read('changes/25')).toEqual([200, { changes: [], hint }]);
-    execute.mockResolvedValueOnce([[newer]]);
-    expect(await read('changes/25', 'POST')).toEqual([200, { success: true, changes: [], hint }]);
+    const postAgain = await read('changes/25', 'POST');
+    expect(postAgain[0]).toBe(410);
+    expect(postAgain[1]).toMatchObject({ success: false, error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED' });
 
     execute.mockResolvedValueOnce([[newer, older]]).mockResolvedValueOnce([[column]])
       .mockRejectedValueOnce(new Error('private SQL diagnostics'));
@@ -544,15 +532,15 @@ const connectionTestBody = {
 };
 
 it.each([
-  { scenario: 'missing authorization', status: 401, authorization: null, expected: { error: '未提供认证令牌' } },
-  { scenario: 'view-only user', status: 403, permissions: ['instance:view'], expected: { error: '权限不足' } },
-  { scenario: 'authorized user receives DATABASE_INVESTIGATION_ONLY', status: 409, expected: { error: 'DATABASE_INVESTIGATION_ONLY' } },
+  { scenario: 'missing authorization', status: 401, authorization: null, expected: { error: '未提供认证令牌' }, calls: 0 },
+  { scenario: 'view-only user', status: 403, permissions: ['instance:view'], expected: { error: '权限不足' }, calls: 0 },
+  { scenario: 'authorized user executes on-demand test-connection', status: 200, expected: { success: true, message: '连接成功' }, calls: 1 },
 ])('returns one JSON response for database connection testing: $scenario ($status)', async ({
-  status, expected, authorization = 'Bearer fixture', permissions = ['instance:manage'],
+  status, expected, authorization = 'Bearer fixture', permissions = ['instance:manage'], calls,
 }) => {
   const { fastify, send } = await setup();
   const authenticateAccessToken = vi.fn(async () => ({ ...actor, permissions }));
-  const connection = vi.spyOn(instanceDatabaseService, 'testConnection');
+  const connection = vi.spyOn(instanceDatabaseService, 'testConnection').mockResolvedValue({ success: true, message: '连接成功' });
   await withBoundedHttp(fastify, async signal => {
     registerInline({
       fastify, verifyToken: createVerifyToken('test-secret', { authenticateAccessToken }),
@@ -568,18 +556,16 @@ it.each([
     expect(response.headers.get('content-type')).toMatch(/^application\/json/);
     expect(await response.json()).toEqual(expected);
     expect(send).toHaveBeenCalledTimes(1);
-    expect(connection).not.toHaveBeenCalled();
+    expect(connection).toHaveBeenCalledTimes(calls);
   });
 });
 
 it.each([
-  { scenario: 'registered probe returns DATABASE_INVESTIGATION_ONLY', status: 409, error: 'DATABASE_INVESTIGATION_ONLY' },
-  { scenario: 'unregistered probe returns DATABASE_INVESTIGATION_ONLY', status: 409, direct: true, error: 'DATABASE_INVESTIGATION_ONLY' },
   { scenario: 'missing authorization on registered route', status: 401, unauthenticated: true, error: '未提供认证令牌' },
   { scenario: 'missing manage permission on registered route', status: 403, viewOnly: true, error: '权限不足' },
   { scenario: 'out-of-scope instance', status: 403, outsideScope: true, error: '无权访问该实例' },
 ])('enforces the registered connection test boundary: $scenario', async ({
-  status, direct, outsideScope, error, unauthenticated, viewOnly,
+  status, outsideScope, error, unauthenticated, viewOnly,
 }) => {
   const { fastify, send } = await setup();
   const password = randomUUID();
@@ -597,11 +583,10 @@ it.each([
       strictBody, assertCreatableDatabaseType, instanceDatabaseService,
     }, "  fastify.post('/api/database/instances/:id/test-connection'", "  fastify.post('/api/database/instances/test-connection'");
     await fastify.listen({ host: '127.0.0.1', port: 0 });
-    const prefix = direct ? '' : '/25';
-    const response = await fetch(`${fastify.listeningOrigin}/api/database/instances${prefix}/test-connection`, {
+    const response = await fetch(`${fastify.listeningOrigin}/api/database/instances/25/test-connection`, {
       method: 'POST', signal, headers: { 'content-type': 'application/json',
         ...(unauthenticated ? {} : { authorization: 'Bearer fixture' }) },
-      body: JSON.stringify(direct ? { ...connectionTestBody, host: 'localhost' } : { password }),
+      body: JSON.stringify({ password }),
     });
     expect(response.status).toBe(status);
     expect(response.headers.get('content-type')).toMatch(/^application\/json/);

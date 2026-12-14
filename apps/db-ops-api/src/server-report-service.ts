@@ -1,9 +1,5 @@
 import { ActorAuthenticationError, actorContextService, type ActorContext } from './auth/actor-context.js';
-import { PolicyError } from './metrics/policy/model.js';
-import { metricConsumerService } from './metrics/consumers/runtime.js';
-import { internalMetricConsumerService } from './metrics/consumers/runtime.js';
-import { resourceMetricRead } from './metrics/consumers/resource-api.js';
-import type { ConsumerMetric } from './metrics/consumers/service.js';
+import { PolicyError } from './resources/policy-primitives.js';
 import { canReadResource } from './resources/resource-service.js';
 import { assertWorkflowActive } from './workflows/execution-context.js';
 import { readReportMonitoring, reportMonitoringLabels, reportTaskLabels, type ReportMonitoring } from './monitoring/hertzbeat/report-monitoring.js';
@@ -37,7 +33,7 @@ export interface ServerReportEntry {
   metrics_recorded_at: string | null;
   overall_score: number | null;
   monitoring?: ReportMonitoring;
-  semantic_metrics?: Awaited<ReturnType<typeof resourceMetricRead>>['semantic_metrics'];
+  semantic_metrics?: unknown;
   metrics_summary: {
     cpu_usage_pct: number | null;
     memory_usage_pct: number | null;
@@ -88,40 +84,6 @@ export function scoreNetwork(errorsPerSecond: number | null, dropsPerSecond: num
   // Summing float64 rates at the exact threshold can round just above it.
   if (total <= WARNING_NETWORK_EVENTS_PER_SECOND + 1e-12) return 60;
   return 20;
-}
-
-function reportNetwork(metric: ConsumerMetric | undefined, current: (timestamp: number) => boolean) {
-  const interfaces = new Set<string>();
-  const acceptedSeries = new Set<string>();
-  const intervals = new Set<string>();
-  let errorsPerSecond: number | null = null;
-  let dropsPerSecond: number | null = null;
-  let recordedAt: number | null = null;
-
-  for (const { dimensions, buckets } of metric?.series ?? []) {
-    const { interface: name, direction, event } = dimensions;
-    if (!name || (direction !== 'in' && direction !== 'out') || (event !== 'error' && event !== 'drop')) continue;
-    interfaces.add(name);
-    const bucket = buckets.at(-1);
-    if (!bucket || bucket.unit !== 'count/s' || bucket.freshness !== 'fresh' || bucket.coverage !== 1
-      || !bucket.value || bucket.value.encoding !== 'float64') continue;
-    const rounded = bucket.quality.status === 'partial' && bucket.quality.reason === 'precision_loss';
-    const timestamp = Date.parse(bucket.observed_at ?? '');
-    const value = bucket.value.value;
-    if ((bucket.quality.status !== 'good' && !rounded) || !current(timestamp) || !Number.isFinite(value) || value < 0) continue;
-    const key = JSON.stringify([name, direction, event]);
-    if (acceptedSeries.has(key)) continue;
-    acceptedSeries.add(key);
-    intervals.add(JSON.stringify([bucket.window.from, bucket.window.to]));
-    if (event === 'error') errorsPerSecond = (errorsPerSecond ?? 0) + value;
-    else dropsPerSecond = (dropsPerSecond ?? 0) + value;
-    recordedAt = Math.max(recordedAt ?? timestamp, timestamp);
-  }
-
-  // Each known interface contributes receive/transmit errors and drops over one common interval.
-  if (intervals.size !== 1) return { errorsPerSecond: null, dropsPerSecond: null, recordedAt: null, score: null };
-  const complete = acceptedSeries.size === interfaces.size * 4;
-  return { errorsPerSecond, dropsPerSecond, recordedAt, score: complete ? scoreNetwork(errorsPerSecond, dropsPerSecond) : null };
 }
 
 export function scoreReachability(status: string): number | null {

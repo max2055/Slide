@@ -90,10 +90,10 @@ ssh2.Client.prototype.connect = function(config) {
           OPERATIONS_PILOT_MANIFEST_FILE: configured ? resolve(pilot.env.OPERATIONS_PILOT_MANIFEST_FILE) : '',
           OPERATIONS_PILOT_PUBLIC_KEY_FILE: resolve(pilot.env.OPERATIONS_PILOT_PUBLIC_KEY_FILE),
           OPERATIONS_PILOT_SSH_KEY_FILE: resolve(pilot.env.OPERATIONS_PILOT_SSH_KEY_FILE),
-          NODE_ENV: 'test', DB_HOST: '127.0.0.1', DB_PORT: String(port), DB_USER: 'root', DB_PASSWORD: process.env.T11_TEST_MYSQL_PASSWORD,
+          NODE_ENV: 'test', DOTENV_CONFIG_PATH: '/dev/null', METRICS_COLLECTION_ENABLED: 'false', SLIDE_HERTZBEAT_MONITORING_CUTOVER: 'true', DB_HOST: '127.0.0.1', DB_PORT: String(port), DB_USER: 'root', DB_PASSWORD: process.env.T11_TEST_MYSQL_PASSWORD,
           DB_NAME: f.database, PORT: String(httpPort), JWT_SECRET_KEY: f.secret, ENCRYPTION_KEY: randomBytes(32).toString('hex'),
           INVESTIGATION_SYSTEM_EVENTS_ENABLED: 'false', INVESTIGATION_SYSTEM_AUTO_ENABLED: 'false',
-          OPERATIONS_ACTION_PLANS_ENABLED: 'true', OPERATIONS_ACTION_DISPATCH_ENABLED: 'true', OPERATIONS_STOP_NEW_DISPATCH: 'true',
+          OPERATIONS_ACTION_PLANS_ENABLED: 'true', OPERATIONS_ACTION_DISPATCH_ENABLED: 'true', OPERATIONS_STOP_NEW_DISPATCH: 'true', OPERATIONS_ALLOW_DEMO_ACTION: 'true',
           OPERATIONS_CONTEXT_ENABLED: 'false', OPERATIONS_CASES_ENABLED: 'false', OPERATIONS_BASELINES_ENABLED: 'false', OPERATIONS_ATTENTION_ENABLED: 'false',
         }, stdio: ['ignore', 'pipe', 'pipe'] });
         child.stdout!.on('data', chunk => { output += chunk; }); child.stderr!.on('data', chunk => { output += chunk; });

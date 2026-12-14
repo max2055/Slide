@@ -2,37 +2,37 @@ import { actionExecuteSchema } from './actions/workflow-handler.js';
 import { planDiscoverySchema, trustedDraftSchema, manualCaseBindingSchema } from './ui-integration.js';
 /** Public request contracts consume the same strict validators as domain writes.
  * Responses retain domain lifecycle/unknown semantics. */
-import { z } from 'zod';
+import { tb } from '../validation/typebox-schema.js';
 import { candidateSchema, revisionSchema, reviewSchema, transitionSchema, withdrawalSchema } from './knowledge/service.js';
 import { searchInputSchema } from './knowledge/search.js';
 import { baselineInputSchema } from './baselines/source-adapter.js';
 import { actionPlanContentSchema, resourceRefSchema, versionReferenceSchema } from './contracts.js';
 
-const relation = z.strictObject({ source: resourceRefSchema, target: resourceRefSchema,
-  relationType: z.enum(['runs_on', 'replicates_to', 'depends_on', 'connected_to', 'serves']),
-  evidence: z.array(versionReferenceSchema).max(100), observedAt: z.iso.datetime({ precision: 3 }),
-  validFrom: z.iso.datetime({ precision: 3 }), validUntil: z.iso.datetime({ precision: 3 }).nullable(),
-  origin: z.enum(['manual', 'collector', 'model']) });
-const revision = relation.omit({ source: true, target: true, relationType: true }).extend({ expectedVersion: z.number().int().nonnegative() });
-const transition = z.strictObject({ expectedVersion: z.number().int().nonnegative(), action: z.enum(['confirm', 'withdraw']), reason: z.string().trim().min(1).max(1000).optional() });
-const version = z.strictObject({ expectedVersion: z.number().int().positive().safe() });
-const plan = z.strictObject({ content: z.record(z.string(), z.unknown()), lifetimeMs: z.number().int().positive().max(1800000).optional() });
+const relation = tb.strictObject({ source: resourceRefSchema, target: resourceRefSchema,
+  relationType: tb.enum(['runs_on', 'replicates_to', 'depends_on', 'connected_to', 'serves']),
+  evidence: tb.array(versionReferenceSchema).max(100), observedAt: tb.iso.datetime({ precision: 3 }),
+  validFrom: tb.iso.datetime({ precision: 3 }), validUntil: tb.iso.datetime({ precision: 3 }).nullable(),
+  origin: tb.enum(['manual', 'collector', 'model']) });
+const revision = relation.omit({ source: true, target: true, relationType: true }).extend({ expectedVersion: tb.number().int().nonnegative() });
+const transition = tb.strictObject({ expectedVersion: tb.number().int().nonnegative(), action: tb.enum(['confirm', 'withdraw']), reason: tb.string().trim().min(1).max(1000).optional() });
+const version = tb.strictObject({ expectedVersion: tb.number().int().positive().safe() });
+const plan = tb.strictObject({ content: tb.record(tb.string(), tb.unknown()), lifetimeMs: tb.number().int().positive().max(1800000).optional() });
 const schemas = {
-  OperationsActionExecute: actionExecuteSchema, OperationsEmptyCommand: z.strictObject({}),
+  OperationsActionExecute: actionExecuteSchema, OperationsEmptyCommand: tb.strictObject({}),
   OperationsPlanDiscovery: planDiscoverySchema, OperationsTrustedDraft: trustedDraftSchema, OperationsManualCaseBinding: manualCaseBindingSchema,
   OperationsCaseCandidate: candidateSchema, OperationsCaseRevision: revisionSchema, OperationsCaseReview: reviewSchema,
   OperationsCaseTransition: transitionSchema, OperationsCaseWithdrawal: withdrawalSchema, OperationsCaseSearch: searchInputSchema,
   OperationsBaselineInput: baselineInputSchema, OperationsResourceRef: resourceRefSchema,
   OperationsRelationInput: relation, OperationsRelationRevision: revision, OperationsRelationTransition: transition,
   OperationsPlanContent: actionPlanContentSchema, OperationsPlanProposal: plan,
-  OperationsPlanRevision: plan.extend({ expectedVersion: z.number().int().positive().safe() }),
+  OperationsPlanRevision: plan.extend({ expectedVersion: tb.number().int().positive().safe() }),
   OperationsPlanVersion: version,
-  OperationsPlanReview: version.extend({ approvalId: z.string().regex(/^[1-9]\d{0,19}$/), action: z.enum(['approve','reject']), note: z.string().max(1000).optional() }),
-  OperationsAttentionInput: z.strictObject({ observedAt: z.iso.datetime({ precision: 3 }), resources: z.array(resourceRefSchema).min(1).max(20) }),
-  OperationsAttentionOverride: z.strictObject({ expectedVersion: z.number().int().positive().safe(), reason: z.string().trim().min(1).max(1000), partitions: z.array(z.array(z.string().uuid()).min(1).max(1000)).min(1).max(1000) }),
+  OperationsPlanReview: version.extend({ approvalId: tb.string().regex(/^[1-9]\d{0,19}$/), action: tb.enum(['approve','reject']), note: tb.string().max(1000).optional() }),
+  OperationsAttentionInput: tb.strictObject({ observedAt: tb.iso.datetime({ precision: 3 }), resources: tb.array(resourceRefSchema).min(1).max(20) }),
+  OperationsAttentionOverride: tb.strictObject({ expectedVersion: tb.number().int().positive().safe(), reason: tb.string().trim().min(1).max(1000), partitions: tb.array(tb.array(tb.string().uuid()).min(1).max(1000)).min(1).max(1000) }),
 };
 export const operationsJsonSchemas = Object.fromEntries(Object.entries(schemas).map(([name, schema]) => {
-  const { $schema: _dialect, ...json } = z.toJSONSchema(schema);
+  const { $schema: _dialect, ...json } = tb.toJSONSchema(schema);
   return [name, json];
 }));
 const route = (method: string, operationId: string, input?: keyof typeof schemas) => ({ [method]: {

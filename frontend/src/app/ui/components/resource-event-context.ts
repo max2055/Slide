@@ -5,7 +5,7 @@ import "./app-card.js";
 import "./app-empty-state.js";
 import "./app-notice.js";
 import { eventDetailUrl } from "../controllers/event-investigation-api.js";
-import { hertzBeatEventUrl, initialEventCursor, readEventFeed } from "../controllers/monitoring-events-api.js";
+import { hertzBeatEventUrl, hertzBeatSyncNotice, initialEventCursor, readEventFeed } from "../controllers/monitoring-events-api.js";
 import { resourceDetailUrl } from "./resource-investigation-links.js";
 import { readResourceContext } from "./resource-scope-context.js";
 const MAX_EVENT_WINDOW_MS = 31 * 86400000;
@@ -128,8 +128,8 @@ export class ResourceEventContext extends LitElement {
             ? html`<p>时间范围 ${new Date(v.from).toLocaleString()} – ${new Date(v.to).toLocaleString()}</p>
                 ${v.feed.errors.map(error => html`<app-notice role="alert" severity="warning">${error}</app-notice>`)}
                 ${v.feed.errors.length ? html`<button class="btn btn-refresh" @click=${this.load}>重试</button>` : nothing}
-                ${v.feed.hertzbeat?.enabled && v.feed.hertzbeat.upstreamStatus !== 'fresh'
-                  ? html`<app-notice severity="warning">监控告警尚未同步或已过期，当前状态待核对。</app-notice>` : nothing}
+                ${hertzBeatSyncNotice(v.feed.hertzbeat)
+                  ? html`<app-notice severity="warning">${hertzBeatSyncNotice(v.feed.hertzbeat)}</app-notice>` : nothing}
                 ${v.feed.rows.length
                   ? html`${v.feed.total !== undefined ? html`<p>共 ${v.feed.total} 项</p>` : nothing}
                   ${v.feed.rows.map(

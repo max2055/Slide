@@ -150,6 +150,46 @@ describe('AgentRunner lifecycle', () => {
     expect((await runner.runTool(runSpec, { id: '5', name: 'probe', arguments: { id: 7 } }, counts)).event.status).toBe('ok');
   });
 
+  it('blocks non-productive alternating A/B tool cycles while allowing productive retests with changed results', async () => {
+    let changingCounter = 0;
+    const tools = new ToolRegistry();
+    tools.register({
+      name: 'probe_a', description: 'a', parameters: { type: 'object', properties: {} },
+      readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => 'same-a',
+    });
+    tools.register({
+      name: 'probe_b', description: 'b', parameters: { type: 'object', properties: {} },
+      readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => 'same-b',
+    });
+    tools.register({
+      name: 'probe_live', description: 'live', parameters: { type: 'object', properties: {} },
+      readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => `sample-${++changingCounter}`,
+    });
+    const runner = new AgentRunner(new ToolCallingProvider());
+
+    // 1) Alternating A B A B ... with identical outputs (threshold 5) must be intercepted by call 11
+    const countsStatic: Record<string, number> = {};
+    const runSpec = { ...spec(tools, new AbortController().signal), loopGuardThreshold: 5 };
+    let blockedAt = -1;
+    for (let i = 1; i <= 12; i++) {
+      const name = i % 2 === 1 ? 'probe_a' : 'probe_b';
+      const outcome = await runner.runTool(runSpec, { id: `alt-${i}`, name, arguments: { target: 1 } }, countsStatic);
+      if (outcome.event.detail === 'repeated identical tool call blocked') {
+        blockedAt = i;
+        break;
+      }
+    }
+    expect(blockedAt).toBe(11);
+
+    // 2) Alternating calls where probe_live yields new evidence each time must NOT be blocked
+    const countsLive: Record<string, number> = {};
+    for (let i = 1; i <= 12; i++) {
+      const name = i % 2 === 1 ? 'probe_live' : 'probe_b';
+      const outcome = await runner.runTool(runSpec, { id: `live-${i}`, name, arguments: { target: 1 } }, countsLive);
+      expect(outcome.event.status).toBe('ok');
+    }
+  });
+
   it('redacts sensitive values in loop-guard logs without conflating credential references', async () => {
     const tools = new ToolRegistry();
     tools.register({

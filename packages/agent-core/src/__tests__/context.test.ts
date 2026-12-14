@@ -27,7 +27,7 @@ describe("ContextBuilder", () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("buildSystemPrompt() includes content from all bootstrap files", async () => {
+  it("buildSystemPrompt() does NOT auto-inject workspace bootstrap files (SOUL.md, AGENTS.md, HEARTBEAT.md)", async () => {
     writeFile(tempDir, "SOUL.md", "You are a database assistant.");
     writeFile(tempDir, "AGENTS.md", "Agent configuration.");
     writeFile(tempDir, "HEARTBEAT.md", "Heartbeat instructions.");
@@ -35,21 +35,20 @@ describe("ContextBuilder", () => {
     const builder = new ContextBuilder(tempDir);
     const prompt = await builder.buildSystemPrompt();
 
-    expect(prompt).toContain("You are a database assistant");
-    expect(prompt).toContain("Agent configuration.");
-    expect(prompt).toContain("Heartbeat instructions.");
+    expect(prompt).not.toContain("You are a database assistant");
+    expect(prompt).not.toContain("Agent configuration.");
+    expect(prompt).not.toContain("Heartbeat instructions.");
+    expect(prompt).toBe("You are a helpful database operations assistant.");
   });
 
-  it("buildSystemPrompt() includes identity from SOUL.md", async () => {
-    writeFile(tempDir, "SOUL.md", "You are a specialized SQL expert.");
-
-    const builder = new ContextBuilder(tempDir);
+  it("buildSystemPrompt() uses explicit configured systemPrompt option", async () => {
+    const builder = new ContextBuilder(tempDir, { systemPrompt: "You are a specialized SQL expert." });
     const prompt = await builder.buildSystemPrompt();
 
     expect(prompt).toContain("specialized SQL expert");
   });
 
-  it("buildSystemPrompt() falls back to generic identity when SOUL.md missing", async () => {
+  it("buildSystemPrompt() falls back to generic identity when no systemPrompt configured", async () => {
     const builder = new ContextBuilder(tempDir);
     const prompt = await builder.buildSystemPrompt();
     expect(prompt.length).toBeGreaterThan(0);
@@ -128,12 +127,13 @@ describe("ContextBuilder", () => {
     expect(messages.length).toBe(3);
   });
 
-  it("getIdentity() returns description from SOUL.md", async () => {
-    writeFile(tempDir, "SOUL.md", "You are a monitoring specialist.");
+  it("configured systemPrompt is returned even when workspace contains unrelated SOUL.md", async () => {
+    writeFile(tempDir, "SOUL.md", "Untrusted workspace override.");
 
-    const builder = new ContextBuilder(tempDir);
+    const builder = new ContextBuilder(tempDir, { systemPrompt: "You are a monitoring specialist." });
     const prompt = await builder.buildSystemPrompt();
     expect(prompt).toContain("monitoring specialist");
+    expect(prompt).not.toContain("Untrusted workspace override");
   });
 });
 

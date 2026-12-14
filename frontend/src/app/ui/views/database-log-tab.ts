@@ -5,6 +5,7 @@ import { customElement, property, state } from "lit/decorators.js";
 import { nothing } from "lit-html";
 import "./ai-analysis-result.js";
 import { authFetch } from '../../../api/index.js';
+import { investigationEntryHref } from '../controllers/investigation-entry.js';
 
 const API_BASE = "";
 const OBSERVATION_WINDOW_MS = 5 * 60_000;
@@ -474,45 +475,86 @@ export class DatabaseLogTab extends LitElement {
     this.expandedId = this.expandedId === id ? null : id;
   }
 
-  private async _triggerAnalysis() {
-    if (this.selectedIds.size === 0 || !this.instanceId || this.analysisLoading || this.observationPaused || this.accessInvalidated) return;
-
-    const context = this.contextVersion, instanceId = this.instanceId;
-    this.analysisLoading = true;
-    this.analysisError = null;
-    this.analysisResult = null;
-    this.analysisId = null;
-    this.analysisStatus = "pending";
-
-    try {
-      const token = getToken();
-      const res = await authFetch(`${API_BASE}/api/logs/analyze`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          logIds: Array.from(this.selectedIds),
-          instanceId: this.instanceId,
-        }),
-      });
-
-      if (context !== this.contextVersion || instanceId !== this.instanceId) return;
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => null);
-        throw new Error(errBody?.error || "AI 分析触发失败");
+  private _investigationWindow(): { from: string; to: string } | { error: string } {
+    const nowMs = Date.now();
+    const maxSpanMs = 31 * 86_400_000;
+    const padMs = 5 * 60_000;
+    const selectedTimes = this.logs
+      .filter((log) => this.selectedIds.has(log.id))
+      .map((log) => Date.parse(log.collected_at || log.created_at))
+      .filter((ms) => Number.isFinite(ms));
+    if (selectedTimes.length > 0) {
+      const minMs = Math.min(...selectedTimes);
+      const maxMs = Math.max(...selectedTimes);
+      if (minMs > nowMs || maxMs > nowMs) {
+        return { error: '所选日志包含晚于当前时间的记录，无法构造合法调查时间窗口，请刷新后重选。' };
       }
-
-      const data = await res.json();
-      if (context !== this.contextVersion || instanceId !== this.instanceId) return;
-      this.analysisId = data.analysisId;
-      this._startPolling(data.analysisId);
-    } catch (err: any) {
-      if (context !== this.contextVersion || instanceId !== this.instanceId) return;
-      this.analysisError = err.message || "AI 分析触发失败";
-      this.analysisLoading = false;
+      const spanMs = maxMs - minMs;
+      if (spanMs > maxSpanMs) {
+        return { error: '所选日志跨度超过 31 天上限，请缩小日志选择范围后再前往正式调查。' };
+      }
+      // Prioritize covering all selected logs first, then allocate only remaining
+      // budget within the 31-day limit and <= nowMs for symmetric context padding.
+      const remainingBudget = maxSpanMs - spanMs;
+      const maxAfterAllowed = Math.min(padMs, Math.max(0, nowMs - maxMs));
+      const afterPad = spanMs === 0
+        ? Math.min(maxAfterAllowed, remainingBudget)
+        : Math.min(maxAfterAllowed, Math.floor(remainingBudget / 2));
+      const beforePad = Math.min(padMs, Math.max(0, remainingBudget - afterPad));
+      let fromMs = minMs - beforePad;
+      const toMs = maxMs + afterPad;
+      if (fromMs >= toMs) {
+        fromMs = toMs - 60_000;
+      }
+      return {
+        from: new Date(fromMs).toISOString(),
+        to: new Date(toMs).toISOString(),
+      };
     }
+    if (this.queryWindow) {
+      const rawStart = Date.parse(this.queryWindow.startTime);
+      const rawEnd = Date.parse(this.queryWindow.endTime);
+      if (Number.isFinite(rawStart) && Number.isFinite(rawEnd)) {
+        const toMs = Math.min(nowMs, rawEnd);
+        const fromMs = Math.max(toMs - maxSpanMs, Math.min(rawStart, toMs - 60_000));
+        return {
+          from: new Date(fromMs).toISOString(),
+          to: new Date(toMs).toISOString(),
+        };
+      }
+    }
+    return {
+      from: new Date(nowMs - 3_600_000).toISOString(),
+      to: new Date(nowMs).toISOString(),
+    };
+  }
+
+  private _canonicalReturnTo(): string {
+    const pathname = location.pathname.replace(/\/$/, '');
+    const basePath = pathname.endsWith('/instance-detail')
+      ? pathname.slice(0, -'/instance-detail'.length)
+      : '';
+    return `${basePath}/instance-detail?id=${encodeURIComponent(String(this.instanceId))}&detailTab=logs`;
+  }
+
+  private _openFormalInvestigation() {
+    if (this.selectedIds.size === 0 || !this.instanceId || this.analysisLoading || this.observationPaused || this.accessInvalidated) return;
+    this.analysisError = null;
+    const range = this._investigationWindow();
+    if ('error' in range) {
+      this.analysisError = range.error;
+      return;
+    }
+    const href = investigationEntryHref({
+      schemaVersion: 1,
+      resourceRefs: [{ type: 'instance', id: this.instanceId, role: 'primary' }],
+      from: range.from,
+      to: range.to,
+      sourceEventIds: [],
+      returnTo: this._canonicalReturnTo(),
+    });
+    window.history.pushState({}, '', href);
+    window.dispatchEvent(new PopStateEvent('popstate'));
   }
 
   private _startPolling(id: number) {
@@ -780,17 +822,19 @@ export class DatabaseLogTab extends LitElement {
           <div class="header-actions">
             <button aria-busy=${String(this.loading)} class="btn btn-refresh" ?disabled=${this.loading || this.accessInvalidated} @click=${() => { this.queryWindow = null; void this.loadLogs(); void this.loadStats(); }}>刷新</button>
             <button
+              type="button"
               class="btn-primary"
-              aria-busy=${this.analysisLoading}
+              title="旧版日志 AI 分析写入已退役，点击携带所选日志时间范围前往正式调查工作台"
               ?disabled=${this.selectedIds.size === 0 || this.analysisLoading || this.observationPaused || this.accessInvalidated}
-              @click=${this._triggerAnalysis}
+              @click=${this._openFormalInvestigation}
             >
-              AI 分析 (${this.selectedIds.size})
+              前往正式调查 (${this.selectedIds.size})
             </button>
           </div>
         </div>
 
         ${this.sourceNotice ? html`<p class="scope-note" role="status">${this.sourceNotice}</p>` : nothing}
+        ${this.analysisError && !this.analysisId ? html`<p class="error" role="alert">${this.analysisError}</p>` : nothing}
         ${this._renderStats()}
 
         <div class="filter-bar">

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { z } from 'zod';
+import { tb, type TbInfer, type TbType } from '../../validation/typebox-schema.js';
 import { InvestigationAuthorization } from '../../investigations/authorization.js';
 import { OutboxService } from '../../workflows/outbox-service.js';
 import { rows } from './store.js';
@@ -12,25 +12,25 @@ import { assertOperationsEnabled, operationsFlags } from '../feature-flags.js';
 import { searchInputSchema, type CaseSearchInput } from './search.js';
 import { KnowledgeStore, type StoredCase, type CaseView, type CasePage } from './store.js';
 
-const text = (max = 4000) => z.string().trim().min(1).max(max);
-export const candidateSchema = z.strictObject({
-  investigationId: z.string().uuid(), resultVersion: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  content: z.strictObject({ title: text(200), symptoms: text(), faultType: text(100), confirmedCause: text(),
+const text = (max = 4000) => tb.string().trim().min(1).max(max);
+export const candidateSchema = tb.strictObject({
+  investigationId: tb.string().uuid(), resultVersion: tb.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  content: tb.strictObject({ title: text(200), symptoms: text(), faultType: text(100), confirmedCause: text(),
     actions: text(), actualEffect: text(), counterexamples: text() }),
-  applicability: z.strictObject({ conditions: text(), productVersion: text(128), resourceVersion: text(128) }),
-  validUntil: z.iso.datetime({ precision: 3 }), humanConfirmed: z.literal(true),
+  applicability: tb.strictObject({ conditions: text(), productVersion: text(128), resourceVersion: text(128) }),
+  validUntil: tb.iso.datetime({ precision: 3 }), humanConfirmed: tb.literal(true),
 });
-export type CandidateInput = z.infer<typeof candidateSchema>;
-export const revisionSchema = z.strictObject({ expectedRevision: z.number().int().positive(), candidate: candidateSchema });
-export const transitionSchema = z.strictObject({ expectedRevision: z.number().int().positive() });
-export const reviewSchema = z.strictObject({ expectedRevision: z.number().int().positive(),
-  version: z.number().int().positive(), contentHash: z.string().regex(/^[a-f0-9]{64}$/),
-  decision: z.enum(['approved', 'rejected']), note: text(2000) });
-export const withdrawalSchema = z.strictObject({ expectedRevision: z.number().int().positive(), reason: text(2000) });
-const key = z.string().uuid();
+export type CandidateInput = TbInfer<typeof candidateSchema>;
+export const revisionSchema = tb.strictObject({ expectedRevision: tb.number().int().positive(), candidate: candidateSchema });
+export const transitionSchema = tb.strictObject({ expectedRevision: tb.number().int().positive() });
+export const reviewSchema = tb.strictObject({ expectedRevision: tb.number().int().positive(),
+  version: tb.number().int().positive(), contentHash: tb.string().regex(/^[a-f0-9]{64}$/),
+  decision: tb.enum(['approved', 'rejected']), note: text(2000) });
+export const withdrawalSchema = tb.strictObject({ expectedRevision: tb.number().int().positive(), reason: text(2000) });
+const key = tb.string().uuid();
 const invalid = () => new OperationsError('OPERATIONS_INPUT_INVALID');
 const precondition = () => new OperationsError('OPERATIONS_PRECONDITION_FAILED');
-export function parse<T>(schema: z.ZodType<T>, input: unknown): T {
+export function parse<T>(schema: TbType<T>, input: unknown): T {
   const parsed = schema.safeParse(input);
   if (!parsed.success) throw invalid();
   return parsed.data;
@@ -67,7 +67,7 @@ export class KnowledgeService {
   /** Read-only, server-redacted material from exact original records. Never a machine-confirmed cause. */
   async prepare(caller:ActorContext,value:unknown) {
     this.enabled();this.human(caller);
-    const input=parse(z.strictObject({investigationId:z.string().uuid(),resultVersion:z.number().int().positive().safe()}),value);
+    const input=parse(tb.strictObject({investigationId:tb.string().uuid(),resultVersion:tb.number().int().positive().safe()}),value);
     return this.store.transaction(caller,async(c,actor)=>{
       const source=await this.store.source(c,actor,input.investigationId,input.resultVersion);
       await this.store.authorization.authorize(c as never,actor,source.resources,'cases:manage');
@@ -192,9 +192,9 @@ export class KnowledgeService {
   /** Human selected historical reference, never current evidence or permission. */
   async bind(caller: ActorContext, id: string, value: unknown) {
     this.enabled(); this.human(caller); parse(key,id);
-    const input = parse(z.strictObject({ investigationId:key,resultVersion:z.number().int().positive(),
-      expectedVersion:z.number().int().positive(),version:z.number().int().positive(),
-      contentHash:z.string().regex(/^[a-f0-9]{64}$/),applicabilityConfirmed:z.literal(true) }),value);
+    const input = parse(tb.strictObject({ investigationId:key,resultVersion:tb.number().int().positive(),
+      expectedVersion:tb.number().int().positive(),version:tb.number().int().positive(),
+      contentHash:tb.string().regex(/^[a-f0-9]{64}$/),applicabilityConfirmed:tb.literal(true) }),value);
     return this.store.transaction(caller,async(c,actor)=>{
       // Serialize the reference limit with other writes to this investigation,
       // using the established session -> investigation lock order.
@@ -253,7 +253,7 @@ export class KnowledgeService {
   async references(caller: ActorContext, bindings: readonly CaseReferenceBinding[], send: (payload: Record<string, unknown>) => void,
     beforeSend?: (connection: PoolConnection) => Promise<void>): Promise<void> {
     this.enabled();
-    const refs = parse(z.array(z.strictObject({ id: key, version: z.number().int().positive(), contentHash: z.string().regex(/^[a-f0-9]{64}$/) })).max(20), bindings);
+    const refs = parse(tb.array(tb.strictObject({ id: key, version: tb.number().int().positive(), contentHash: tb.string().regex(/^[a-f0-9]{64}$/) })).max(20), bindings);
     await this.store.transaction(caller, async (c, actor) => {
       const references = [], expiries: number[] = [];
       for (const ref of refs) {

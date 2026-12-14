@@ -1,7 +1,6 @@
 import { actorContextService } from '../auth/actor-context.js';
 import { hasPermission } from '../auth/require-permission.js';
-import { PolicyError } from '../metrics/policy/model.js';
-import { metricConsumerService, operationalSource } from '../metrics/consumers/runtime.js';
+import { PolicyError } from './policy-primitives.js';
 import type { ActorContext } from '../auth/actor-context.js';
 import { canReadResource, resourceService } from './resource-service.js';
 import type { Observation, ResourceDetail, ResourceRef, ResourceRelation, ResourceType } from './types.js';
@@ -9,14 +8,16 @@ import { dbConnection } from '../db-connection.js';
 import { instanceDatabaseService } from '../instance-database-service.js';
 import { serverDatabaseService } from '../server-database-service.js';
 import { networkDeviceDatabaseService } from '../network-devices/network-device-database-service.js';
-import { alertDatabaseService } from '../alert-database-service.js';
 import { publicInstanceDto, publicNetworkDeviceDto, publicServerDto } from '../security/public-dto.js';
-import { observationService } from './observation-service.js';
-import { readPostgresqlHealth, type PostgresqlHealthEvidence } from './postgresql-health.js';
 
 import type { ResourceMonitoringOverview } from '../monitoring/hertzbeat/contract.js';
 import type { ResourceOverviewMonitoringReader } from '../monitoring/hertzbeat/monitoring-summary.js';
 import { monitoringToolFailure, readInvestigationAlerts, readInvestigationMetrics } from '../monitoring/hertzbeat/investigation-monitoring.js';
+
+export interface PostgresqlHealthEvidence {
+  value: Observation[];
+  gaps: string[];
+}
 
 export interface ResourceDiagnosticDependencies {
   semantic?(ref: ResourceRef, actor: ActorContext): Promise<unknown>;
@@ -837,7 +838,11 @@ function shouldQueryResourceType(actor: ActorContext, type: 'server' | 'network_
 
 type BindingState = 'bound' | 'unbound' | 'stopped' | 'unknown';
 
-function parseBindingPayloadState(rawPayload: unknown): BindingState {
+function isExplicitlyDisabled(value: unknown): boolean {
+  return value === false || value === 'disable';
+}
+
+export function parseBindingPayloadState(rawPayload: unknown): BindingState {
   if (!rawPayload) return 'unbound';
   let payload: Record<string, any> | null = null;
   if (typeof rawPayload === 'string') {
@@ -847,22 +852,42 @@ function parseBindingPayloadState(rawPayload: unknown): BindingState {
   }
   if (!payload) return 'unbound';
   if (payload.envelope === 'template-stopped') return 'stopped';
+
+  // Effective runtime snapshot takes precedence over pending plans:
+  // a pending plan is desired state, never already-effective runtime state.
+  const effectiveEnabled =
+    payload.effective?.plan?.settings?.enabled
+    ?? payload.effective?.resolved?.settings?.enabled
+    ?? payload.effective?.resolved?.plan?.settings?.enabled
+    ?? payload.effective?.resolved?.plan?.policy?.enabled;
+  if (effectiveEnabled === false) return 'stopped';
+  if (effectiveEnabled === true) return 'bound';
+
+  const hasEffective = Boolean(
+    payload.effective?.plan
+    || payload.effective?.resolved?.plan?.binding
+    || payload.effective?.resolved?.plan?.releases,
+  );
+  if (hasEffective) return 'bound';
+
+  // No effective snapshot yet: evaluate desired/pending and legacy fields.
+  const pendingEnabled =
+    payload.template_resolution?.pending?.plan?.settings?.enabled
+    ?? payload.pending?.plan?.settings?.enabled;
   if (
-    payload.policy?.enabled === false
-    || payload.binding?.overrides?.enabled === false
-    || payload.pending?.plan?.settings?.enabled === false
-    || payload.resolved?.settings?.enabled === false
-    || payload.effective?.resolved?.settings?.enabled === false
-    || payload.effective?.resolved?.plan?.settings?.enabled === false
-    || payload.effective?.resolved?.plan?.policy?.enabled === false
+    isExplicitlyDisabled(payload.policy?.enabled)
+    || isExplicitlyDisabled(payload.binding?.overrides?.enabled)
+    || isExplicitlyDisabled(pendingEnabled)
+    || isExplicitlyDisabled(payload.resolved?.settings?.enabled)
   ) {
     return 'stopped';
   }
+
   const pins = payload.binding?.template_pins;
   const hasTemplatePins = Array.isArray(pins) && pins.length > 0;
   const hasPackage = Boolean(payload.binding?.package?.id);
-  const hasEffective = Boolean(payload.effective?.resolved?.plan?.binding || payload.effective?.resolved?.plan?.releases);
-  return hasTemplatePins || hasPackage || hasEffective ? 'bound' : 'unbound';
+  const hasPendingPlan = Boolean(payload.template_resolution?.pending?.plan || payload.pending?.plan);
+  return hasTemplatePins || hasPackage || hasPendingPlan ? 'bound' : 'unbound';
 }
 
 async function readBindingStates(refs: ResourceRef[]): Promise<Map<string, BindingState> | null> {
@@ -952,37 +977,16 @@ async function defaultList(actor: ActorContext, options?: { inventoryOnly?: bool
   return Object.assign(enriched, { unavailableTypes });
 }
 
-async function formalObservations(ref: ResourceRef, actor: ActorContext, options: Parameters<ObservationReader>[2] = {}): Promise<Observation[]> {
-  const ids=options.metricIds??(ref.type==='instance'?['cpu_usage','memory_usage','disk_usage','connections','qps','tps','slow_queries']
-    :ref.type==='server'?['cpu_usage','memory_usage','load_1min','uptime','process_count']:['device_uptime_seconds']);
-  const values=await Promise.all(ids.slice(0,Math.min(options.limit??32,32)).map(id=>observationService.latest(actor,ref,id,{validForMs:OBSERVATION_FRESHNESS_MS,now:options.now})));
-  return values;
-}
-
 async function defaultAlerts(ref: ResourceRef, actor: ActorContext, limit = MAX_ALERTS): Promise<Array<Record<string, unknown>>> {
-  if (ref.type === 'instance') {
-    const result = await alertDatabaseService.getAlerts({ instance_id: ref.id, limit, strict: true });
-    return Array.isArray(result) ? result : result.items ?? [];
+  try {
+    const data = await readInvestigationAlerts(actor, { resource: ref, limit });
+    return data.alerts as unknown as Array<Record<string, unknown>>;
+  } catch {
+    return [];
   }
-  if (ref.type === 'server') {
-    const result = await alertDatabaseService.getAlerts({ server_id: ref.id, limit, strict: true });
-    return Array.isArray(result) ? result : result.items ?? [];
-  }
-  const pool = dbConnection.getPool();
-  if (!pool) throw new Error('ALERTS_STORE_UNAVAILABLE');
-  const [rows] = await pool.execute<any[]>(
-    `SELECT id, target_type AS targetType, network_device_id AS networkDeviceId, level, title, message, status, metric_name AS metricName, metric_value AS metricValue, created_at AS createdAt
-     FROM alerts WHERE network_device_id = ? ORDER BY created_at DESC LIMIT ${limit}`, [ref.id]);
-  return rows;
 }
 
 export const resourceDiagnosticService = new ResourceDiagnosticService({
-  semantic: (ref, actor) => metricConsumerService.query(actor, { resource: ref, view: 'core' }),
-  postgresqlHealth: (ref, now) => {
-    const pool = dbConnection.getPool();
-    if (!pool) return Promise.reject(new Error('METRIC_STORE_UNAVAILABLE'));
-    return readPostgresqlHealth(pool, ref, now);
-  },
   list: defaultList,
   detail: async (ref, actor, options) => {
     const detail = await resourceService.detail(actor, ref);
@@ -990,7 +994,7 @@ export const resourceDiagnosticService = new ResourceDiagnosticService({
     const bindingStates = await readBindingStates([ref]);
     return attachBindingState(detail, bindingStates);
   },
-  observations: sourceControlledObservations(operationalSource, formalObservations),
+  observations: async () => [],
   relations: async (ref, actor) => resourceService.currentRelations(actor, ref),
   alerts: defaultAlerts,
 }, { reloadActor: actor => actorContextService.revalidateActor(actor, actor.requestId), useHertzBeat: () => true });

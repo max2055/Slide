@@ -141,4 +141,34 @@ describe('API authentication response handling', () => {
     expect(apiClient.getRefreshToken()).toBe('refresh-token');
     window.removeEventListener(SESSION_EXPIRED_EVENT, expired);
   });
+
+  it('coordinates uncertain refresh across tabs via localStorage (not per-tab sessionStorage) and clears sensitive storage on expiry', async () => {
+    localStorage.setItem('event_rca_result', '{"secret":"incident"}');
+    localStorage.setItem('sql-console-tabs', '[{"sql":"SELECT * FROM secrets"}]');
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }))
+      .mockRejectedValueOnce(new TypeError('response lost in tab A'))
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }));
+
+    // Tab A loses refresh response -> uncertain marker persisted in localStorage
+    expect((await authFetch('/api/protected')).status).toBe(503);
+    // Simulate Tab B: clear per-tab sessionStorage completely
+    sessionStorage.clear();
+    // Tab B must STILL see uncertain refresh and MUST NOT replay the old refresh token!
+    expect((await authFetch('/api/protected')).status).toBe(503);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/auth/refresh'))).toHaveLength(1);
+    // Marker must not store plaintext refresh token
+    expect(localStorage.getItem('slide-refresh-uncertain')).not.toContain('refresh-token');
+
+    // Fresh login clears uncertain marker and allows new refresh; 401 expiry clears sensitive storage
+    apiClient.setToken('fresh-access');
+    apiClient.setRefreshToken('fresh-refresh');
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }));
+    expect((await authFetch('/api/protected')).status).toBe(401);
+    expect(localStorage.getItem('event_rca_result')).toBeNull();
+    expect(localStorage.getItem('sql-console-tabs')).toBeNull();
+  });
 });

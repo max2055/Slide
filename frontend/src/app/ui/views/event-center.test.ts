@@ -135,7 +135,7 @@ describe("event center navigation", () => {
     [...tabs].find(tab => tab.textContent?.trim() === '通知投递')!.click();
     await element.updateComplete;
     expect(new URL(window.location.href).searchParams.get("view")).toBe("notifications");
-    expect(element.shadowRoot!.querySelector('alerts-page[mode="notifications"]')).not.toBeNull();
+    expect(element.shadowRoot!.querySelector('hertzbeat-delivery-receipts')).not.toBeNull();
 
     window.history.replaceState({}, "", "/events");
     window.dispatchEvent(new PopStateEvent("popstate"));
@@ -172,11 +172,10 @@ describe("event center navigation", () => {
     expect(receipts?.querySelector('tbody a')?.getAttribute('href')).toContain('hertzbeat=alert%3A123');
   });
 
-  it('lists HertzBeat alerts and still allows reading archived Slide alert detail by direct link', async () => {
-    const slide = { ...legacy(7, '过渡期 Slide 记录', 20_000), status: 'acknowledged' };
+  it('lists HertzBeat alerts exclusively without mounting legacy Slide alert views', async () => {
     vi.spyOn(api, 'authFetch').mockImplementation(async path => path.startsWith(base)
       ? normalized([external(7, 'HertzBeat 记录', 30_000), external(8, '较早记录', 10_000)])
-      : legacyPage([slide]));
+      : legacyPage([]));
     const element = await renderAt('/events?view=active&eventSource=slide');
     const list = element.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
     await vi.waitFor(() => expect([...list.querySelectorAll<HTMLAnchorElement>('[data-event-key]')]
@@ -185,11 +184,8 @@ describe("event center navigation", () => {
       ['较早记录', 'hertzbeat:alert:8', '/events?view=active&hertzbeat=alert%3A8'],
     ]));
     expect(element.shadowRoot!.querySelector('[aria-label="告警来源"]')).toBeNull();
-    window.history.replaceState({}, '', '/events?view=active&alertId=7');
-    window.dispatchEvent(new PopStateEvent('popstate'));
-    await vi.waitFor(() => expect(element.shadowRoot!.querySelector('alerts-page[mode="detail"]')?.shadowRoot
-      ?.querySelector('alert-detail-modal')?.shadowRoot?.textContent).toContain(slide.title));
-    expect(element.shadowRoot!.querySelector('hertzbeat-event-list')).toBeNull();
+    expect(element.shadowRoot!.querySelector('alerts-page')).toBeNull();
+    expect(element.shadowRoot!.querySelector('event-management-page')).toBeNull();
   });
 
   it('paginates HertzBeat groups without fetching legacy Slide event pages', async () => {
@@ -336,95 +332,7 @@ describe("event center navigation", () => {
     expect(request.mock.calls.some(([path]) => path.startsWith('/api/alerts?'))).toBe(false);
   });
 
-  it('lets operators browse read-only legacy Slide alerts in the history archive and return from detail', async () => {
-    const archived = Array.from({ length: 27 }, (_, i) => ({
-      ...legacy(100 + i, `归档旧告警 #${i + 1}`, 2_000_000 - i * 1000),
-      status: i === 0 ? 'acknowledged' : 'resolved',
-      resolved_at: i === 0 ? null : new Date(2_005_000).toISOString(),
-    }));
-    const request = vi.spyOn(api, 'authFetch').mockImplementation(async path => {
-      if (path.startsWith(base)) return normalized([external(25, '当前监控已恢复告警', 3_000_000)]);
-      if (path.startsWith('/api/alerts?')) {
-        const query = new URL(path, location.origin).searchParams;
-        if (query.has('alert_id')) {
-          const hit = archived.find(item => String(item.id) === query.get('alert_id'));
-          return Response.json({ items: hit ? [hit] : [], total: hit ? 1 : 0 });
-        }
-        const offset = Number(query.get('offset') ?? '0');
-        const limit = Number(query.get('limit') ?? '25');
-        return Response.json({ items: archived.slice(offset, offset + limit), total: archived.length });
-      }
-      return new Response(null, { status: 404 });
-    });
-
-    const element = await renderAt('/events?view=history');
-    const list = () => element.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
-    await vi.waitFor(() => expect(list().querySelector('[data-event-key]')?.textContent).toBe('当前监控已恢复告警'));
-    expect(request.mock.calls.some(([path]) => path.startsWith('/api/alerts?'))).toBe(false);
-
-    const sourceGroup = list().querySelector('[aria-label="记录来源"]')!;
-    [...sourceGroup.querySelectorAll('button')].find(btn => btn.textContent?.trim() === '历史归档')!.click();
-    await vi.waitFor(() => expect(list().querySelectorAll('[data-event-key]')).toHaveLength(25));
-    expect(new URL(location.href).searchParams.get('eventSource')).toBe('archive');
-    expect(list().textContent).toContain('迁移前的 Slide 历史归档记录（只读）');
-    const firstLink = list().querySelector<HTMLAnchorElement>('[data-event-key="slide:alert:100"]')!;
-    expect(firstLink.getAttribute('href')).toBe('/events?view=history&alertId=100&eventSource=archive');
-
-    [...list().querySelectorAll('button')].find(btn => btn.textContent?.trim() === '下一页')!.click();
-    await vi.waitFor(() => expect(list().querySelectorAll('[data-event-key]')).toHaveLength(2));
-    expect(request).toHaveBeenCalledWith('/api/alerts?limit=25&offset=0', expect.anything());
-    expect(request).toHaveBeenCalledWith('/api/alerts?limit=25&offset=25', expect.anything());
-
-    window.history.replaceState({}, '', firstLink.getAttribute('href')!);
-    window.dispatchEvent(new PopStateEvent('popstate'));
-    await element.updateComplete;
-    const detailPage = element.shadowRoot!.querySelector<any>('alerts-page[mode="detail"]')!;
-    expect(detailPage).not.toBeNull();
-    expect(detailPage.listHref).toBe('/events?view=history&eventSource=archive');
-  });
-
-  it('lets operators browse legacy Slide aggregate events including uncategorized archive records and handles 403', async () => {
-    const request = vi.spyOn(api, 'authFetch').mockImplementation(async path => {
-      if (path.startsWith(base)) return normalized([external(9, '当前聚合组', 4_000_000, 'group')]);
-      if (path.startsWith('/api/alerts/events?')) {
-        const status = new URL(path, location.origin).searchParams.get('status');
-        if (status === 'other') {
-          return legacyPage([{ ...legacy(88, '旧未归类聚合事件', 1_000_000), status: 'reviewed' }]);
-        }
-        return legacyPage([legacy(77, '旧聚合事件', 1_500_000)]);
-      }
-      return new Response(null, { status: 403 });
-    });
-
-    const element = await renderAt('/events?view=aggregate');
-    const list = () => element.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
-    await vi.waitFor(() => expect(list().querySelector('[data-event-key]')?.textContent).toBe('当前聚合组'));
-
-    const archiveBtn = [...list().querySelectorAll('[aria-label="记录来源"] button')]
-      .find(btn => btn.textContent?.trim() === '历史归档') as HTMLButtonElement;
-    archiveBtn.click();
-    await vi.waitFor(() => expect(list().querySelector('[data-event-key="slide:group:77"]')?.textContent).toBe('旧聚合事件'));
-    expect(new URL(location.href).searchParams.get('eventSource')).toBe('archive');
-
-    const otherBtn = [...list().querySelectorAll('[aria-label="事件状态筛选"] button')]
-      .find(btn => btn.textContent?.trim() === '历史未归类') as HTMLButtonElement;
-    otherBtn.click();
-    await vi.waitFor(() => expect(list().querySelector('[data-event-key="slide:group:88"]')?.textContent).toBe('旧未归类聚合事件'));
-    expect(new URL(location.href).searchParams.get('eventSource')).toBe('archive');
-    expect(new URL(location.href).searchParams.get('eventList')).toBe('other');
-    const href = list().querySelector<HTMLAnchorElement>('[data-event-key="slide:group:88"]')!.getAttribute('href')!;
-    const detailUrl = new URL(href, location.origin);
-    expect(detailUrl.searchParams.get('eventId')).toBe('88');
-    expect(detailUrl.searchParams.get('returnTo')).toBe('/events?view=aggregate&eventSource=archive&eventList=other');
-
-    request.mockResolvedValue(new Response(null, { status: 403 }));
-    list().querySelector<HTMLButtonElement>('.btn-refresh')!.click();
-    await vi.waitFor(() => expect(list().querySelector('[role="alert"]')?.textContent).toContain('无权读取历史归档'));
-    expect(list().querySelector('[data-event-key]')).toBeNull();
-    expect(list().querySelector('app-empty-state')).toBeNull();
-  });
-
-  it('opens archived Slide aggregate events and alerts in read-only mode even via deep links', async () => {
+  it('keeps history on HertzBeat by default while supporting explicit read-only archive inspection', async () => {
     const legacyEvent = {
       id: 77,
       title: '旧聚合归档事件',
@@ -442,34 +350,63 @@ describe("event center navigation", () => {
       alert_type: 'performance',
       message: 'archived alert body',
     };
-    vi.spyOn(api, 'authFetch').mockImplementation(async path => {
+    const request = vi.spyOn(api, 'authFetch').mockImplementation(async path => {
+      if (path.startsWith(base)) return normalized([external(25, '当前监控已恢复告警', 3_000_000)]);
       if (path === '/api/alerts/events/77') return Response.json(legacyEvent);
-      if (path === '/api/alerts/events/77/logs') return Response.json([]);
       if (path === '/api/alerts/events/77/investigation') return Response.json({ investigation: null });
-      if (path.startsWith('/api/metrics/template-events/')) return new Response(null, { status: 404 });
       if (path.startsWith('/api/alerts?alert_id=100')) return Response.json({ items: [legacyAlert], total: 1 });
-      if (path.startsWith('/api/ai/analysis/alert/100')) return Response.json([]);
       return new Response(null, { status: 404 });
     });
 
+    const element = await renderAt('/events?view=history');
+    const list = () => element.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
+    await vi.waitFor(() => expect(list().querySelector('[data-event-key]')?.textContent).toBe('当前监控已恢复告警'));
+    expect(request.mock.calls.some(([path]) => path.startsWith('/api/alerts?'))).toBe(false);
+    expect(list().querySelector('[aria-label="记录来源"]')).not.toBeNull();
+
+    document.body.replaceChildren();
     const eventPage = await renderAt('/events?view=aggregate&eventId=77', ['alert:view', 'alert:manage', 'chat:view']);
     const em = eventPage.shadowRoot!.querySelector<any>('event-management-page')!;
     expect(em.archived).toBe(true);
-    await vi.waitFor(() => expect(em.shadowRoot!.textContent).toContain('旧聚合归档事件'));
+    await vi.waitFor(() => {
+      const rec = em.shadowRoot!.querySelector('event-investigation-record');
+      expect(rec?.shadowRoot?.textContent).toContain('旧聚合归档事件');
+    });
+    expect(em.shadowRoot!.querySelector('h3.record-title')).toBeNull();
     expect(em.shadowRoot!.textContent).toContain('历史归档记录（只读）');
-    const emButtons = [...em.shadowRoot!.querySelectorAll('button')].map(btn => btn.textContent?.trim() ?? '');
-    for (const forbidden of ['接手处理', 'AI 根因分析', '添加复盘', '标记解决', '人工确认恢复', '关闭事件', '添加备注']) {
-      expect(emButtons.some(label => label.includes(forbidden)), `unexpected button ${forbidden}`).toBe(false);
-    }
     expect(em.shadowRoot!.querySelector('textarea')).toBeNull();
 
     document.body.replaceChildren();
-    const alertPage = await renderAt('/events?view=history&alertId=100', ['alert:view', 'alert:manage', 'chat:view']);
+    const alertPage = await renderAt('/events?view=history&eventSource=archive&alertId=100', ['alert:view', 'alert:manage', 'chat:view']);
     const ap = alertPage.shadowRoot!.querySelector<any>('alerts-page[mode="detail"]')!;
     expect(ap.archived).toBe(true);
-    await vi.waitFor(() => expect(ap.shadowRoot!.querySelector('alert-detail-modal')?.shadowRoot?.textContent).toContain('旧单条归档告警'));
-    const modalText = ap.shadowRoot!.querySelector('alert-detail-modal')!.shadowRoot!.textContent ?? '';
-    expect(modalText).toContain('历史归档记录（只读）');
-    expect(modalText).not.toContain('开始 AI 分析');
+    await vi.waitFor(() => expect(ap.shadowRoot!.textContent).toContain('旧单条归档告警'));
+    expect(ap.shadowRoot!.textContent).toContain('历史归档记录（只读）');
+    expect(ap.shadowRoot!.textContent).not.toContain('开始 AI 分析');
+  });
+
+  it('distinguishes incomplete pagination backfill, stale sync, and unavailable upstream (P1 #11)', async () => {
+    const cases = [
+      { upstreamStatus: 'stale', scanStatus: 'incomplete', expected: '正在补扫历史分页' },
+      { upstreamStatus: 'stale', scanStatus: 'complete', expected: '同步存在延迟' },
+      { upstreamStatus: 'unavailable', scanStatus: 'unavailable', expected: '监控上游暂不可用' },
+    ] as const;
+    for (const c of cases) {
+      vi.restoreAllMocks();
+      vi.spyOn(api, 'authFetch').mockResolvedValue(Response.json({
+        enabled: true,
+        sourceId: 'hb-main',
+        upstreamStatus: c.upstreamStatus,
+        scanStatus: c.scanStatus,
+        lastSuccessAt: 1_000,
+        lastCompleteAt: c.scanStatus === 'complete' ? 1_000 : null,
+        nextOffset: null,
+        items: [],
+      }));
+      const element = await renderAt('/events?view=active');
+      const listRoot = element.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
+      await vi.waitFor(() => expect(listRoot.querySelector('app-notice')?.textContent).toContain(c.expected));
+      element.remove();
+    }
   });
 });

@@ -4,7 +4,6 @@ import { render } from 'lit';
 const fetchMock = vi.hoisted(() => vi.fn());
 vi.mock('../../../api/index.js', () => ({ authFetch: fetchMock }));
 import './database-log-tab.js';
-import '../components/alert-detail-modal.js';
 
 // Exercise actual component handlers with controlled timers and transport, including late bodies.
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -129,18 +128,6 @@ it('MAX-444 renders all result branches as literal text without entity artifacts
   expect(host.textContent).not.toContain('&lt;'); expect(host.querySelector('img,script')).toBeNull();
 });
 
-it.each([['pending', '等待中'], ['running', '进行中'], ['completed', '已完成'], ['failed', '失败'], ['unknown', '状态未知'], ['future-state', '状态未知']])('MAX-449 translates history %s', (status, label) => {
-  const modal: any = document.createElement('alert-detail-modal');
-  modal.open = true; modal.alert = { id: 1, title: '测试告警', alert_type: 'cpu', severity: 'info', status: 'unread', created_at: '2026-11-13T00:00:00Z' };
-  modal.analysisHistory = [{ status, created_at: '2026-11-13T00:00:00Z' }];
-  const host = document.createElement('div'); render(modal.render(), host);
-  expect(host.textContent).toContain(label); expect(host.textContent).not.toContain(status);
-  if (status === 'completed' || status === 'failed') {
-    const span = [...host.querySelectorAll('span')].find(el => el.textContent === label)!;
-    expect(span.getAttribute('style')).toContain(status === 'completed' ? 'var(--ok)' : 'var(--danger)');
-  }
-});
-
 it('MAX-717 shows only confirmed log counts and retries the failing read with the same filters', async () => {
   view.filterKeyword = 'marker';
   view.filterLevel = 'error';
@@ -195,10 +182,139 @@ it('clears the native row and batch checkboxes when a keyword changes the visibl
   const second = root.querySelector<HTMLInputElement>('[aria-label="选择日志 2"]')!;
   expect(second.checked).toBe(false);
   expect(root.querySelector<HTMLInputElement>('[aria-label="选择本批日志"]')!.checked).toBe(false);
-  expect(root.querySelector('button.btn-primary')!.textContent).toContain('AI 分析 (0)');
+  expect(root.querySelector('button.btn-primary')!.textContent).toContain('前往正式调查 (0)');
   second.click();
   await view.updateComplete;
-  expect(root.querySelector('button.btn-primary')!.textContent).toContain('AI 分析 (1)');
+  expect(root.querySelector('button.btn-primary')!.textContent).toContain('前往正式调查 (1)');
+  expect(root.textContent).not.toContain('AI 分析 (1)');
+
+  fetchMock.mockClear();
+  const popStates: string[] = [];
+  const onPopState = () => popStates.push(location.pathname + location.search);
+  window.addEventListener('popstate', onPopState);
+  try {
+    (root.querySelector('button.btn-primary') as HTMLButtonElement).click();
+  } finally {
+    window.removeEventListener('popstate', onPopState);
+  }
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(popStates).toHaveLength(1);
+  expect(popStates[0]).toContain('/workbench?entry=');
+  const entry = JSON.parse(new URL(popStates[0], location.origin).searchParams.get('entry')!);
+  expect(entry.resourceRefs).toEqual([{ type: 'instance', id: 1, role: 'primary' }]);
+  expect(entry.returnTo).toBe('/instance-detail?id=1&detailTab=logs');
+  expect(Date.parse(entry.to)).toBeLessThanOrEqual(Date.now());
+  history.replaceState(null, '', '/');
+});
+
+it('builds backend-valid entry context from dashboard returnTo and clamps recent logs to now (Round-9 P1-2)', async () => {
+  vi.setSystemTime(new Date('2026-12-14T12:00:00.000Z'));
+  history.replaceState(null, '', '/instance-detail?id=1&returnTo=%2Fdashboard');
+  view.analysisLoading = false;
+  view.analysisId = null;
+  const recent = '2026-12-14T11:58:30.000Z';
+  fetchMock.mockResolvedValueOnce(response({
+    total: 1,
+    logs: [{ id: 9, instance_id: 1, source: 'mysql_error', log_level: 'error', message: 'recent error', collected_at: recent }],
+  }));
+  await view.loadLogs();
+  await view.updateComplete;
+  const root: ShadowRoot = view.shadowRoot;
+  root.querySelector<HTMLInputElement>('[aria-label="选择日志 9"]')!.click();
+  await view.updateComplete;
+
+  const popStates: string[] = [];
+  const onPopState = () => popStates.push(location.pathname + location.search);
+  window.addEventListener('popstate', onPopState);
+  try {
+    (root.querySelector('button.btn-primary') as HTMLButtonElement).click();
+  } finally {
+    window.removeEventListener('popstate', onPopState);
+  }
+  expect(popStates).toHaveLength(1);
+  const entry = JSON.parse(new URL(popStates[0], location.origin).searchParams.get('entry')!);
+  expect(entry.returnTo).toBe('/instance-detail?id=1&detailTab=logs');
+  expect(entry.returnTo).not.toMatch(/%2f/i);
+  expect(Date.parse(entry.to)).toBeLessThanOrEqual(Date.now());
+  expect(Date.parse(entry.from)).toBeLessThan(Date.parse(recent));
+  expect(Date.parse(entry.to)).toBeGreaterThanOrEqual(Date.parse(recent));
+
+  // Future-skewed log shows clear error instead of navigating with invalid context
+  history.replaceState(null, '', '/instance-detail?id=1');
+  const future = '2026-12-14T12:10:00.000Z';
+  fetchMock.mockResolvedValueOnce(response({
+    total: 1,
+    logs: [{ id: 10, instance_id: 1, source: 'mysql_error', log_level: 'error', message: 'future log', collected_at: future }],
+  }));
+  await view.loadLogs();
+  await view.updateComplete;
+  root.querySelector<HTMLInputElement>('[aria-label="选择日志 10"]')!.click();
+  await view.updateComplete;
+  (root.querySelector('button.btn-primary') as HTMLButtonElement).click();
+  await view.updateComplete;
+  expect(root.textContent).toContain('晚于当前时间');
+  expect(location.pathname).toBe('/instance-detail');
+  history.replaceState(null, '', '/');
+});
+
+it('handles 31-day historical boundary without false future-log error (Round-10 P2-1)', async () => {
+  vi.setSystemTime(new Date('2026-12-14T12:00:00.000Z'));
+  history.replaceState(null, '', '/instance-detail?id=1');
+  view.analysisLoading = false;
+  view.analysisId = null;
+  const maxSpanSec = 31 * 86400;
+  const latestMs = Date.parse('2026-12-14T10:00:00.000Z'); // 2h ago
+
+  // Exactly 31d-60s and exactly 31d must both succeed and cover [early, latest] within <= 31d
+  for (const offsetSec of [maxSpanSec - 60, maxSpanSec]) {
+    const earlyIso = new Date(latestMs - offsetSec * 1000).toISOString();
+    const latestIso = new Date(latestMs).toISOString();
+    fetchMock.mockResolvedValueOnce(response({
+      total: 2,
+      logs: [
+        { id: 11, instance_id: 1, source: 'mysql_error', log_level: 'error', message: 'latest', collected_at: latestIso },
+        { id: 12, instance_id: 1, source: 'mysql_error', log_level: 'error', message: 'earliest', collected_at: earlyIso },
+      ],
+    }));
+    await view.loadLogs();
+    await view.updateComplete;
+    const root: ShadowRoot = view.shadowRoot;
+    root.querySelector<HTMLInputElement>('[aria-label="选择日志 11"]')!.click();
+    root.querySelector<HTMLInputElement>('[aria-label="选择日志 12"]')!.click();
+    await view.updateComplete;
+    (root.querySelector('button.btn-primary') as HTMLButtonElement).click();
+    await view.updateComplete;
+    expect(location.pathname).toBe('/workbench');
+    const entry = JSON.parse(new URL(location.href).searchParams.get('entry')!);
+    expect(Date.parse(entry.from)).toBeLessThanOrEqual(Date.parse(earlyIso));
+    expect(Date.parse(entry.to)).toBeGreaterThanOrEqual(Date.parse(latestIso));
+    expect(Date.parse(entry.to) - Date.parse(entry.from)).toBeLessThanOrEqual(maxSpanSec * 1000);
+    expect(Date.parse(entry.to)).toBeLessThanOrEqual(Date.now());
+    history.replaceState(null, '', '/instance-detail?id=1');
+  }
+
+  // 31d + 1s must fail with span-exceeded message (NOT future-log message)
+  const overIso = new Date(latestMs - (maxSpanSec + 1) * 1000).toISOString();
+  const latestIso = new Date(latestMs).toISOString();
+  fetchMock.mockResolvedValueOnce(response({
+    total: 2,
+    logs: [
+      { id: 13, instance_id: 1, source: 'mysql_error', log_level: 'error', message: 'latest', collected_at: latestIso },
+      { id: 14, instance_id: 1, source: 'mysql_error', log_level: 'error', message: 'too old', collected_at: overIso },
+    ],
+  }));
+  await view.loadLogs();
+  await view.updateComplete;
+  const root: ShadowRoot = view.shadowRoot;
+  root.querySelector<HTMLInputElement>('[aria-label="选择日志 13"]')!.click();
+  root.querySelector<HTMLInputElement>('[aria-label="选择日志 14"]')!.click();
+  await view.updateComplete;
+  (root.querySelector('button.btn-primary') as HTMLButtonElement).click();
+  await view.updateComplete;
+  expect(root.textContent).toContain('31 天上限');
+  expect(root.textContent).not.toContain('晚于当前时间');
+  expect(location.pathname).toBe('/instance-detail');
+  history.replaceState(null, '', '/');
 });
 
 it('can open retained log records older than the rolling time filters', async () => {

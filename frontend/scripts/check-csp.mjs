@@ -68,9 +68,4 @@ for (const script of scripts) {
   await access(outputPath);
 }
 
-const themeScript = scripts.find((script) => script.getAttribute('src') === '/theme-init.js');
-if (!themeScript || !document.head.contains(themeScript)) {
-  throw new Error('Theme initialization must load from /theme-init.js in <head>');
-}
-
 console.log(`CSP check passed for ${scripts.length} production scripts.`);

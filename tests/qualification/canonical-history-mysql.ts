@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -11,8 +11,8 @@ import { chatDatabaseService } from '../../apps/db-ops-api/src/chat-database-ser
 import { CanonicalStore, canonicalStore } from '../../apps/db-ops-api/src/adapter/canonical-store.js';
 import { AgentRunService } from '../../apps/db-ops-api/src/adapter/agent-run-service.js';
 import { DirectAdapter } from '../../apps/db-ops-api/src/adapter/direct-adapter.js';
-import { ToolRegistry, Session, SessionManager, checkpointFacts, restoreLegacyMessage } from '../../packages/agent-core/src/index.js';
-import type { ActorContext } from '../../apps/db-ops-api/src/auth/actor-context.js';
+import { ToolRegistry, Session, InMemorySessionStore, checkpointFacts, restoreLegacyMessage } from '../../packages/agent-core/src/index.js';
+import { actorContextService, signAccessToken, type ActorContext } from '../../apps/db-ops-api/src/auth/actor-context.js';
 const require = createRequire(new URL('../../apps/db-ops-api/package.json', import.meta.url));
 const mysql = require('mysql2/promise');
 const database = `slide_canonical_${randomUUID().replaceAll('-', '')}`;
@@ -28,9 +28,20 @@ try {
   assert.equal(init.status, 0, 'isolated schema initialization failed');
   assert(await dbConnection.initialize()); const pool = dbConnection.getPool()!;
   const [created] = await pool.execute("INSERT INTO users (username, password_hash, status) VALUES (?, 'not-a-login', 'active')", [`canonical-${randomUUID()}`]) as any;
-  const actor: ActorContext = { userId: Number(created.insertId), username: 'canonical-qualification', roles: ['viewer'], permissions: [], sessionVersion: 1, instanceScopes: {}, requestId: randomUUID() };
+  const [roleRow] = await pool.execute("INSERT INTO roles (name) VALUES (?)", ['canonical-chat']) as any;
+  const roleId = Number(roleRow.insertId);
+  await pool.execute("INSERT IGNORE INTO role_permissions (role_id, permission_id) SELECT ?, id FROM permissions WHERE code = 'chat:view'", [roleId]);
+  await pool.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", [Number(created.insertId), roleId]);
+  const actor = await actorContextService.authenticateAccessToken(
+    signAccessToken(await actorContextService.loadActiveActor(Number(created.insertId)), process.env.JWT_SECRET_KEY!, 300),
+    process.env.JWT_SECRET_KEY!,
+  );
   const [secondActor] = await pool.execute("INSERT INTO users (username, password_hash, status) VALUES (?, 'not-a-login', 'active')", [`other-${randomUUID()}`]) as any;
-  const other = { ...actor, userId: Number(secondActor.insertId) };
+  await pool.execute("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", [Number(secondActor.insertId), roleId]);
+  const other = await actorContextService.authenticateAccessToken(
+    signAccessToken(await actorContextService.loadActiveActor(Number(secondActor.insertId)), process.env.JWT_SECRET_KEY!, 300),
+    process.env.JWT_SECRET_KEY!,
+  );
   const otherSession = await chatDatabaseService.createSession(other, { title: 'other actor' });
   await chatDatabaseService.addMessage(other, otherSession.session_id, { messageId: 'other-actor-fact', role: 'user', content: 'isolated fact' });
   const session = await chatDatabaseService.createSession(actor, { title: 'canonical qualification' });
@@ -57,9 +68,13 @@ try {
   assert(facts.every(f => restoreLegacyMessage(f.messageParts!).content === f.content));
   const hash = createHash('sha256').update(JSON.stringify(facts)).digest('hex');
   assert.equal(createHash('sha256').update(JSON.stringify(await allFacts())).digest('hex'), hash);
-  const fileManager = new SessionManager(workspace); const file = fileManager.getOrCreate(session.session_id); file.appendFacts(facts);
-  await fileManager.save(file, { fsync: true });
-  assert.deepEqual(new SessionManager(workspace).getOrCreate(session.session_id).messages, file.messages);
+  const memoryStore = new InMemorySessionStore(); const inMem = memoryStore.getOrCreate(session.session_id); inMem.appendFacts(facts);
+  await memoryStore.save(inMem);
+  memoryStore.invalidate(session.session_id);
+  const rehydrated = memoryStore.getOrCreate(session.session_id);
+  assert.notEqual(rehydrated, inMem);
+  assert.deepEqual(rehydrated.messages, inMem.messages);
+  assert.deepEqual(await readdir(workspace), []);
   const projected = new Session(session.session_id); projected.appendFacts(facts); assert.equal(projected.getHistory(7).length, 5);
   await assert.rejects(canonicalStore.getPage(other, session.session_id), /Chat session not found/);
   await assert.rejects(canonicalStore.getPage(actor, 'unowned-session'), /Chat session not found/);
@@ -69,7 +84,7 @@ try {
   await chatDatabaseService.grantSessionShare(actor, session.session_id, other.userId, 'read');
   assert.equal((await canonicalStore.getPage(other, session.session_id, 1000)).messages.length, 505);
   await assert.rejects(canonicalStore.appendToolFacts(other, session.session_id, 'legacy-user-0', [facts[1]], 1), /Chat session not found/);
-  console.log(JSON.stringify({ scenario: '505-real-facts-legacy-ID-pagination-JSONL-roundtrip-actor-isolation', passed: true, hash }));
+  console.log(JSON.stringify({ scenario: '505-real-facts-legacy-ID-pagination-snapshot-roundtrip-actor-isolation', passed: true, hash }));
   const intentUser = `intent-user-${randomUUID()}`;
   await chatDatabaseService.addMessage(actor, session.session_id, { messageId: intentUser, role: 'user', content: 'pending tool intent' });
   const intentCheckpoint = { canonical_run_id: intentUser, canonical_turn_id: intentUser, iteration: 1,
@@ -83,7 +98,7 @@ try {
   console.log(JSON.stringify({ scenario: 'parts-tool-intent-partial-until-result-transaction', passed: true }));
 
   // Real COMMIT succeeds, then its acknowledgement is lost. Replay must find one answer.
-  const run = (await service.claim(actor.userId, session.session_id, randomUUID(), randomUUID())).run;
+  const run = (await service.claim(actor.userId, session.session_id, randomUUID(), randomUUID(), actor)).run;
   await chatDatabaseService.addMessage(actor, session.session_id, { messageId: `run_${run.id}_user`, role: 'user', content: 'ack loss' });
   const lostAckPool = { query: pool.query.bind(pool), getConnection: async () => {
     const real = await pool.getConnection();
@@ -116,9 +131,10 @@ try {
   assert.equal(toolRows.length, 2);
   const savedCheckpoint = (await chatDatabaseService.getSessionMetadata(actor, session.session_id))?.canonicalRuntimeCheckpoint as any;
   assert.deepEqual(savedCheckpoint.pendingToolCalls, []);
+  await canonicalStore.saveCheckpoint(actor, session.session_id, null);
   console.log(JSON.stringify({ scenario: 'tool-facts-checkpoint-atomic-COMMIT-ack-loss-idempotent-replay', passed: true }));
 
-  const pendingRun = (await service.claim(actor.userId, session.session_id, randomUUID(), randomUUID())).run;
+  const pendingRun = (await service.claim(actor.userId, session.session_id, randomUUID(), randomUUID(), actor)).run;
   const failing = new AgentRunService(() => ({ query: pool.query.bind(pool), getConnection: async () => { throw new Error('INJECTED_MYSQL_STORAGE_FAILURE'); } }) as any);
   await assert.rejects(failing.complete(pendingRun, { type: 'complete', finalContent: 'recover pending' }), /STORAGE_FAILURE/);
   const pending = await service.getForActor(pendingRun.id, actor.userId, session.session_id);
@@ -127,7 +143,7 @@ try {
   const [recovered] = await pool.query<any[]>('SELECT id FROM chat_messages WHERE message_id = ?', [`run_${pendingRun.id}_assistant`]); assert.equal(recovered.length, 1);
   console.log(JSON.stringify({ scenario: 'real-MySQL-pending-failure-service-restart-concurrent-recovery', passed: true }));
 
-  // Adapter uses DB history despite a missing/broken JSONL cache. No real LLM calls.
+  // Adapter uses MySQL canonical history exclusively for actor sessions with zero runtime JSONL I/O. No real LLM calls.
   let observed: any[] = [];
   const provider: any = { getDefaultModel: () => 'controlled', getModelCapabilities: () => ({ model: 'controlled', contextWindowTokens: 131072,
     source: 'configuration', version: 'qualification/v1' }), chatStream: async (messages: any[], _tools: any[], callbacks: any) => {
@@ -135,13 +151,16 @@ try {
     return { content: 'cache independent', finishReason: 'stop', toolCalls: [], usage: {}, shouldExecuteTools: false, hasToolCalls: false };
   }, chat: async () => { throw new Error('unexpected nonstream request'); } };
   adapter = new DirectAdapter({ workspace, tools: new ToolRegistry(), llmProvider: provider });
-  (adapter as any).sessionManager.save = async () => { throw new Error('INJECTED_JSONL_WRITE_FAILURE'); };
-  const current = (await service.claim(actor.userId, session.session_id, randomUUID(), randomUUID())).run;
+  let memorySaveCalls = 0;
+  (adapter as any).sessionManager.save = async () => { memorySaveCalls += 1; throw new Error('UNEXPECTED_MEMORY_STORE_SAVE_FOR_ACTOR'); };
+  const current = (await service.claim(actor.userId, session.session_id, randomUUID(), randomUUID(), actor)).run;
   const currentUser = `run_${current.id}_user`;
   await chatDatabaseService.addMessage(actor, session.session_id, { messageId: currentUser, role: 'user', content: 'new request' });
   let candidate: any;
   const result = await adapter.chat(session.session_id, 'new request', event => { if (event.type === 'complete') candidate = event; }, actor, undefined, current.idempotencyKey, current.id, currentUser);
   assert.equal(result.stopReason, 'completed', JSON.stringify({ error: result.error, resolution: result.resolution })); assert(observed.some(m => m.content === 'unique answer'));
+  assert.equal(memorySaveCalls, 0, 'actor session must persist exclusively to MySQL');
+  assert.deepEqual(await readdir(workspace), [], 'runtime actor chat must write zero JSONL files');
   const beforeCommit = await canonicalStore.getPage(actor, session.session_id);
   assert(!beforeCommit.messages.some(m => m.content === 'cache independent'), 'response_ready leaked into canonical facts');
   const committed = await service.complete(current, candidate); assert.equal(committed.state, 'completed');
@@ -151,7 +170,7 @@ try {
     const rows = await chatDatabaseService.getMessages(actor, session.session_id, 4);
     await writeFile(process.env.PARTS_HISTORY_OUTPUT, JSON.stringify(rows.map(row => ({ id: row.message_id, role: row.role, content: row.content, messageParts: row.messageParts, timestamp: new Date(row.created_at).getTime() }))), 'utf8');
   }
-  console.log(JSON.stringify({ scenario: 'JSONL-write-failure-DB-rebuild-response-ready-excluded', passed: true }));
+  console.log(JSON.stringify({ scenario: 'mysql-only-DB-rebuild-zero-runtime-JSONL-response-ready-excluded', passed: true }));
 
   // Explicit retention keeps complete turns and records the deletion boundary.
   await canonicalStore.saveCheckpoint(actor, session.session_id, { pendingToolCalls: [{ id: 'unsettled' }] });

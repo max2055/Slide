@@ -179,7 +179,10 @@ export class MigrationRunner {
     await this.ensureLedger();
     const connection = await this.pool.getConnection();
     try {
-      const [locks] = await connection.query<Array<{ locked: number }>>('SELECT GET_LOCK(?, 30) AS locked', [lockName]);
+      const [locks] = await connection.query<Array<{ locked: number }>>(
+        "SELECT GET_LOCK(LEFT(CONCAT(COALESCE(DATABASE(), ''), ':', ?), 64), 30) AS locked",
+        [lockName],
+      );
       if (Number(locks[0]?.locked) !== 1) throw new MigrationError('Could not acquire migration lock');
       await this.runLocked(connection);
       await assertSchemaInvariants(this.pool);
@@ -187,7 +190,10 @@ export class MigrationRunner {
         await bootstrapProductionAdmin(connection, process.env,
           LEGACY_MIGRATION_CHECKSUMS[snapshotId].map(pair => pair.recordedChecksum));
       }
-      await connection.query('SELECT RELEASE_LOCK(?)', [lockName]);
+      await connection.query(
+        "SELECT RELEASE_LOCK(LEFT(CONCAT(COALESCE(DATABASE(), ''), ':', ?), 64))",
+        [lockName],
+      );
     } catch (error) {
       // Closing the session also releases its advisory lock. Never return a
       // failed session whose transaction/lock cleanup may be incomplete.
@@ -204,7 +210,10 @@ export class MigrationRunner {
     const connection = await this.pool.getConnection();
     let transactionStarted = false;
     try {
-      const [locks] = await connection.query<Array<{ locked: number }>>('SELECT GET_LOCK(?, 30) AS locked', [lockName]);
+      const [locks] = await connection.query<Array<{ locked: number }>>(
+        "SELECT GET_LOCK(LEFT(CONCAT(COALESCE(DATABASE(), ''), ':', ?), 64), 30) AS locked",
+        [lockName],
+      );
       if (Number(locks[0]?.locked) !== 1) throw new MigrationError('Could not acquire migration lock');
       const [existing] = await connection.query<MigrationLedgerEntry[]>('SELECT migration_id FROM app_schema_migrations LIMIT 1');
       if (existing.length) throw new MigrationError('Schema migration ledger is not empty');
@@ -224,7 +233,10 @@ export class MigrationRunner {
       }
       await connection.query('COMMIT');
       transactionStarted = false;
-      await connection.query('SELECT RELEASE_LOCK(?)', [lockName]);
+      await connection.query(
+        "SELECT RELEASE_LOCK(LEFT(CONCAT(COALESCE(DATABASE(), ''), ':', ?), 64))",
+        [lockName],
+      );
     } catch (error) {
       try {
         if (transactionStarted) await connection.query('ROLLBACK');
@@ -294,7 +306,10 @@ export class MigrationRunner {
     if (!migration) throw new MigrationError(`Unknown migration ${id}`);
     const connection = await this.pool.getConnection();
     try {
-      const [locks] = await connection.query<Array<{ locked: number }>>('SELECT GET_LOCK(?, 30) AS locked', [lockName]);
+      const [locks] = await connection.query<Array<{ locked: number }>>(
+        "SELECT GET_LOCK(LEFT(CONCAT(COALESCE(DATABASE(), ''), ':', ?), 64), 30) AS locked",
+        [lockName],
+      );
       if (Number(locks[0]?.locked) !== 1) throw new MigrationError('Could not acquire migration lock');
     } catch (error) {
       connection.destroy();
@@ -320,7 +335,8 @@ export class MigrationRunner {
 
     try {
       const [locks] = await connection.query<Array<{ released: number }>>(
-        'SELECT RELEASE_LOCK(?) AS released', [lockName],
+        "SELECT RELEASE_LOCK(LEFT(CONCAT(COALESCE(DATABASE(), ''), ':', ?), 64)) AS released",
+        [lockName],
       );
       if (Number(locks[0]?.released) !== 1) throw new MigrationError('Could not release migration lock');
     } catch (cleanupError) {

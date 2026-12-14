@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolConnection } from 'mysql2/promise';
 import type { ActorContext } from '../auth/actor-context.js';
+import { freezeInvestigationCaller } from './authorization.js';
 import { Value } from '@sinclair/typebox/value';
 import { evidenceHash, redactEvidence } from '../analysis/analysis-evidence.js';
 import { InvestigationResultSchema, validateInvestigationResult, readInvestigationResult, type InvestigationResult } from './contracts.js';
@@ -160,5 +161,87 @@ export class InvestigationResultStore extends InvestigationObservationDatabase {
       }
       return { items, nextBefore: rows.length > limit ? items.at(-1)!.version : null };
     });
+  }
+
+  /**
+   * Batched read-only page hydration for GET /api/investigations (E1).
+   * Replaces 2N per-item FOR UPDATE transactions with 1 READ COMMITTED transaction
+   * while preserving identical per-investigation content authorization, evidence
+   * binding authorization, and canOperate patch permission checks.
+   */
+  async latestPageSummaries(
+    caller: ActorContext,
+    investigationIds: readonly string[],
+  ): Promise<Map<string, {
+    canOperate: boolean;
+    latestOutcome: { resultId: string; resultVersion: number; summary: string; gaps: string[] } | null;
+  }>> {
+    const result = new Map<string, {
+      canOperate: boolean;
+      latestOutcome: { resultId: string; resultVersion: number; summary: string; gaps: string[] } | null;
+    }>();
+    if (!investigationIds.length) return result;
+    const actor = freezeInvestigationCaller(caller);
+    const pool = this.poolProvider();
+    if (!pool) throw new InvestigationStoreError('INVESTIGATION_QUEUE_UNAVAILABLE');
+    const c = await pool.getConnection();
+    try {
+      await c.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+      await c.beginTransaction();
+      const placeholders = investigationIds.map(() => '?').join(', ');
+      const latestRows = await observationRows(
+        c,
+        `SELECT r.* FROM investigation_results r
+         INNER JOIN (
+           SELECT investigation_id, MAX(version) AS max_version
+           FROM investigation_results
+           WHERE investigation_id IN (${placeholders})
+           GROUP BY investigation_id
+         ) m ON r.investigation_id = m.investigation_id AND r.version = m.max_version`,
+        [...investigationIds],
+      );
+      const latestByInv = new Map<string, any>();
+      for (const row of latestRows) latestByInv.set(String(row.investigation_id), row);
+
+      const isHuman = (actor.principalKind ?? 'user') === 'user';
+      for (const id of investigationIds) {
+        try {
+          const investigation = await this.authorization.load(c as never, id);
+          await this.authorization.authorize(c as never, actor, investigation, 'content');
+          let canOperate = false;
+          if (isHuman) {
+            try {
+              await this.authorization.authorize(c as never, actor, investigation, 'patch');
+              canOperate = true;
+            } catch (error) {
+              if (!(error instanceof InvestigationStoreError && error.statusCode === 403)) throw error;
+            }
+          }
+          const latestRow = latestByInv.get(id);
+          let latestOutcome: { resultId: string; resultVersion: number; summary: string; gaps: string[] } | null = null;
+          if (latestRow) {
+            const view = this.view(latestRow);
+            await this.authorizedBindings(c, actor, investigation, view, resultEvidenceIds(view.result));
+            latestOutcome = {
+              resultId: view.id,
+              resultVersion: view.version,
+              summary: view.result.summary,
+              gaps: view.result.unresolvedQuestions,
+            };
+          }
+          result.set(id, { canOperate, latestOutcome });
+        } catch (error) {
+          if (error instanceof InvestigationStoreError && [403, 404].includes(error.statusCode)) continue;
+          throw error;
+        }
+      }
+      await c.commit();
+      return result;
+    } catch (error) {
+      await c.rollback().catch(() => undefined);
+      throw error;
+    } finally {
+      c.release();
+    }
   }
 }

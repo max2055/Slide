@@ -17,7 +17,7 @@ function subject(): any {
 function view(el: any) {
   const host = document.createElement('div');
   document.body.append(host);
-  render(el._renderLegacyQuerySurface(el.instances.find((i: any) => i.id === el.selectedId)), host);
+  render(el.render(), host);
   return host;
 }
 
@@ -98,13 +98,13 @@ describe('MAX-561/#684 and MAX-562/#685 history', () => {
     expect(el.historyHasMore).toBe(false);
   });
 
-  it('renders the investigation-only notice by default instead of the live SQL surface', () => {
+  it('renders the restored live SQL workbench surface by default', () => {
     const el = subject();
     const host = document.createElement('div');
     document.body.append(host);
     render(el.render(), host);
-    expect(host.textContent).toContain('数据库直连仅在 AI 调查中提供');
-    expect(host.querySelector('.btn-execute')).toBeNull();
+    expect(host.querySelector('.btn-execute')).not.toBeNull();
+    expect(host.textContent).not.toContain('数据库直连仅在 AI 调查中提供');
   });
 
   it('select display follows history filter independently of toolbar selection', async () => {
@@ -113,13 +113,13 @@ describe('MAX-561/#684 and MAX-562/#685 history', () => {
     const select = host.querySelector('.history-instance-filter') as HTMLSelectElement;
     expect(select.value).toBe('1');
     el.selectedId = 1;
-    render(el._renderLegacyQuerySurface(el.instances.find((i: any) => i.id === el.selectedId)), host);
+    render(el.render(), host);
     expect(select.value).toBe('1');
     select.value = '0'; select.dispatchEvent(new Event('change'));
     await Promise.resolve();
     expect(el.historyInstanceFilter).toBe(0);
     expect(fetchHistory).not.toHaveBeenCalled();
-    render(el._renderLegacyQuerySurface(el.instances.find((i: any) => i.id === el.selectedId)), host);
+    render(el.render(), host);
     expect(select.value).toBe('0');
   });
 });

@@ -54,11 +54,4 @@ describe('active instance id selector', () => {
       cause: sqlFailure,
     });
   });
-
-  it('is the only instance enumeration used by the production fault diagnosis default', () => {
-    const source = readFileSync(resolve(import.meta.dirname, 'fault-diagnosis-service.ts'), 'utf8');
-
-    expect(source).toContain('instanceDatabaseService.listActiveInstanceIds()');
-    expect(source).not.toContain('instanceDatabaseService.getAllInstances()');
-  });
 });

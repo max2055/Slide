@@ -16,7 +16,6 @@ import "../components/app-empty-state.js";
 import { apiClient, isSessionExpiryInProgress } from "../../../api/index.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import "./source-settings.js";
-import "./metric-settings.js";
 import "./investigation-profiles.ts";
 import "./investigation-governance.ts";
 import "./llm-config.ts";
@@ -31,12 +30,10 @@ import "./agent-sandbox-status.ts";
 import "./prompt-settings.ts";
 import "./scoring-settings.ts";
 import "./session-settings.ts";
-import "./appearance-settings.ts";
 import "./branding-settings.ts";
 import "./users-management.ts";
 import "./rbac-page.ts";
 import "./platform-observations.ts";
-import "./alerts.ts";
 
 @customElement("settings-shell")
 export class SettingsShell extends LitElement {
@@ -320,8 +317,7 @@ export class SettingsShell extends LitElement {
   private get visibleGroups() {
     return SETTINGS_GROUPS.map((group) => ({
       ...group,
-      items: group.items.filter((item) => item.id !== 'metrics'
-        && canAccessSettingsItem(item, this.permissions)),
+      items: group.items.filter((item) => canAccessSettingsItem(item, this.permissions)),
     })).filter((group) => group.items.length > 0);
   }
 
@@ -350,7 +346,7 @@ export class SettingsShell extends LitElement {
       ? requestedView
       : (views[0]?.id ?? "");
 
-    if (route.legacy || (route.item.id === "metrics" && requestedView) || (views.length > 0 && requestedView !== this.activeView)) {
+    if (route.legacy || (views.length > 0 && requestedView !== this.activeView)) {
       this.navigateTo(route.item, true, this.activeView);
     }
   }
@@ -401,33 +397,6 @@ export class SettingsShell extends LitElement {
     `;
   }
 
-  private renderMobileNavigation() {
-    const activeGroup = this.visibleGroups.find((group) => group.items.some((item) => item.id === this.activePage));
-    return html`
-      <div class="mobile-heading">
-        <div class="mobile-heading__path">设置 / ${activeGroup?.label ?? ""}</div>
-        <div class="mobile-heading__row">
-          <label for="settings-page-select" class="mobile-heading__title">设置页面</label>
-          <select
-            id="settings-page-select" class="settings-select"
-            aria-label="选择设置页面"
-            .value=${this.activePage}
-            @change=${(event: Event) => {
-              const item = settingsItemById((event.target as HTMLSelectElement).value as SettingsPageId);
-              if (item) this.navigateTo(item);
-            }}
-          >
-            ${this.visibleGroups.map((group) => html`
-              <optgroup label=${group.label}>
-                ${group.items.map((item) => html`<option .selected=${item.id === this.activePage} value=${item.id}>${item.label}</option>`)}
-              </optgroup>
-            `)}
-          </select>
-        </div>
-      </div>
-    `;
-  }
-
   private renderContentTabs(item: SettingsItem | undefined) {
     if (!item) return nothing;
     const views = visibleSettingsViews(item, this.permissions);
@@ -452,7 +421,6 @@ export class SettingsShell extends LitElement {
     return html`
       <nav class="settings-nav" aria-label="设置导航">
         ${this.renderDesktopNavigation()}
-        ${this.renderMobileNavigation()}
       </nav>
       <main class="settings-main ${this.activePage === "models" ? "settings-main--models" : ""}">
         ${this.accessDenied && this.permissions === null
@@ -469,9 +437,7 @@ export class SettingsShell extends LitElement {
     switch (this.activePage) {
       case "source": return html`<source-settings></source-settings>`;
       case "branding": return html`<branding-settings></branding-settings>`;
-      case "appearance": return html`<appearance-settings></appearance-settings>`;
       case "notifications": return html`<feishu-notification-settings></feishu-notification-settings>`;
-      case "metrics": return html`<metric-settings></metric-settings>`;
       case "analysis": return this.activeView === "scoring"
         ? html`<scoring-settings-page></scoring-settings-page>`
         : html`<ai-settings-page></ai-settings-page>`;

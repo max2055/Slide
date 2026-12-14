@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { tb, type TbInfer, type TbType } from '../../validation/typebox-schema.js';
 import type { ActorContext } from '../../auth/actor-context.js';
 import { freezeInvestigationCaller } from '../../investigations/authorization.js';
 import { hasValidTopology } from '../../resources/resource-service.js';
@@ -8,17 +8,17 @@ import { OperationsError, resourceRefSchema, versionReferenceSchema } from '../c
 import { assertOperationsEnabled, operationsFlags, type OperationsFlags } from '../feature-flags.js';
 import { MysqlRelationStore, newRelationId, relationHash, type RelationSession, type RelationStore, type StoredRelation } from './store.js';
 
-const date = z.iso.datetime({ precision: 3 });
-const version = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER - 1);
-const idSchema = z.string().regex(/^[1-9]\d{0,15}$/).refine(id => Number.isSafeInteger(Number(id)));
-const contentSchema = z.strictObject({ evidence: z.array(versionReferenceSchema).max(100),
-  observedAt: date, validFrom: date, validUntil: date.nullable(), origin: z.enum(['manual', 'collector', 'model']) });
+const date = tb.iso.datetime({ precision: 3 });
+const version = tb.number().int().min(0).max(Number.MAX_SAFE_INTEGER - 1);
+const idSchema = tb.string().regex(/^[1-9]\d{0,15}$/).refine(id => Number.isSafeInteger(Number(id)));
+const contentSchema = tb.strictObject({ evidence: tb.array(versionReferenceSchema).max(100),
+  observedAt: date, validFrom: date, validUntil: date.nullable(), origin: tb.enum(['manual', 'collector', 'model']) });
 const createSchema = contentSchema.extend({ source: resourceRefSchema, target: resourceRefSchema,
-  relationType: z.enum(['runs_on', 'replicates_to', 'depends_on', 'connected_to', 'serves']) });
+  relationType: tb.enum(['runs_on', 'replicates_to', 'depends_on', 'connected_to', 'serves']) });
 const reviseSchema = contentSchema.extend({ expectedVersion: version });
-const transitionSchema = z.strictObject({ expectedVersion: version, action: z.enum(['confirm', 'withdraw']),
-  reason: z.string().trim().min(1).max(1000).optional() });
-export type RelationInput = z.infer<typeof createSchema>;
+const transitionSchema = tb.strictObject({ expectedVersion: version, action: tb.enum(['confirm', 'withdraw']),
+  reason: tb.string().trim().min(1).max(1000).optional() });
+export type RelationInput = TbInfer<typeof createSchema>;
 /** P10 supplies an authoritative evidence resolver. It must validate the exact
  * version/hash, source state, time and resource scope using current locking
  * reads on the same connection. It must not echo source errors or metadata.
@@ -37,7 +37,7 @@ function projection(value: StoredRelation, from: ResourceRef) {
     // stay on the protected revision endpoint, not on topology projections.
   };
 }
-function parse<T>(schema: z.ZodType<T>, input: unknown): T {
+function parse<T>(schema: TbType<T>, input: unknown): T {
   const parsed = schema.safeParse(input);
   if (!parsed.success) throw new OperationsError('OPERATIONS_INPUT_INVALID');
   return parsed.data;
@@ -143,8 +143,8 @@ export class RelationService {
 
   async graph(caller: ActorContext, input: unknown, options: { hops?: number; maxEdges?: number; factsOnly?: boolean } = {}) {
     const root = parse(resourceRefSchema, input), actor = freezeInvestigationCaller(caller), now = this.clock();
-    const { hops = 2, maxEdges = 100, factsOnly = true } = parse(z.strictObject({ hops: z.number().int().min(1).max(2).optional(),
-      maxEdges: z.number().int().min(1).max(100).optional(), factsOnly: z.boolean().optional() }), options);
+    const { hops = 2, maxEdges = 100, factsOnly = true } = parse(tb.strictObject({ hops: tb.number().int().min(1).max(2).optional(),
+      maxEdges: tb.number().int().min(1).max(100).optional(), factsOnly: tb.boolean().optional() }), options);
     const result = await this.store.transaction(async session => {
       await this.authorize(session, actor, [root]);
       let partial = false, scanned = 0;
@@ -236,7 +236,7 @@ export class RelationService {
   /** Called by source/resource lifecycle composition in P10. No new approval
    * can reference the superseded hash/version. Missing objects leave history. */
   async invalidate(caller: ActorContext, id: string, expectedVersion: number, reason: 'expired' | 'source_withdrawn' | 'resource_deleted') {
-    parse(z.enum(['expired', 'source_withdrawn', 'resource_deleted']), reason);
+    parse(tb.enum(['expired', 'source_withdrawn', 'resource_deleted']), reason);
     parse(version, expectedVersion); parse(idSchema, id);
     const actor = freezeInvestigationCaller(caller), now = this.clock();
     return this.store.transaction(async session => {
@@ -251,7 +251,7 @@ export class RelationService {
       await this.append(session, next); return next;
     });
   }
-  private validateContent(value: z.infer<typeof contentSchema>, now: Date): void {
+  private validateContent(value: TbInfer<typeof contentSchema>, now: Date): void {
     if (Date.parse(value.observedAt) > +now || value.validUntil && Date.parse(value.validUntil) <= Date.parse(value.validFrom)) {
       throw new OperationsError('OPERATIONS_INPUT_INVALID');
     }

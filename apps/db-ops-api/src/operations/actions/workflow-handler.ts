@@ -1,7 +1,7 @@
-import { z } from 'zod';
+import { tb } from '../../validation/typebox-schema.js';
 
-export const actionExecuteSchema = z.strictObject({
-  approvalId: z.string().regex(/^[1-9]\d{0,19}$/), requestKey: z.string().min(1).max(128),
+export const actionExecuteSchema = tb.strictObject({
+  approvalId: tb.string().regex(/^[1-9]\d{0,19}$/), requestKey: tb.string().min(1).max(128),
 });
 import type { ClaimedJob } from '../../workflows/worker-runtime.js';
 import { OperationsError } from '../contracts.js';
@@ -12,7 +12,7 @@ import type { ActionExecutor } from './executor.js';
  * executor loads persisted requester ceilings, once intent, lease and fence. */
 export function actionWorkflowHandler(executor: ActionExecutor, workerId: string) {
   return async (job: ClaimedJob): Promise<void> => {
-    const parsed = z.strictObject({ executionId: z.string().uuid() }).safeParse(job.payload);
+    const parsed = tb.strictObject({ executionId: tb.string().uuid() }).safeParse(job.payload);
     if (job.type !== 'operations.action.execute' || !parsed.success)
       throw new OperationsError('OPERATIONS_INPUT_INVALID');
     await executor.run(parsed.data.executionId, workerId);
@@ -44,19 +44,19 @@ export async function registerActionExecutionRoutes(
       return r.user;
     };
     const id = (r: any): string => {
-      const parsed = z.string().uuid().safeParse(r.params.id);
+      const parsed = tb.string().uuid().safeParse(r.params.id);
       if (!parsed.success) throw new OperationsError('OPERATIONS_INPUT_INVALID');
       return parsed.data;
     };
     const empty = (r: any) => {
-      if (r.body != null && !z.strictObject({}).safeParse(r.body).success)
+      if (r.body != null && !tb.strictObject({}).safeParse(r.body).success)
         throw new OperationsError('OPERATIONS_INPUT_INVALID');
     };
     scope.post('/api/operations/action-plans/:id/versions/:version/execute', async (req, reply) => {
       const r = req as any;
       const parsed = actionExecuteSchema
         .safeParse(req.body);
-      const version = z
+      const version = tb
         .string()
         .regex(/^[1-9]\d{0,14}$/)
         .safeParse(r.params.version);

@@ -1,6 +1,5 @@
 import { actorContextService } from './auth/actor-context.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { alertDatabaseService } from './alert-database-service.js';
 import type { ActorContext } from './auth/actor-context.js';
 import { databaseStorageDiscoveryService } from './database-storage-discovery-service.js';
 import { databaseLogService } from './database-log-service.js';
@@ -11,7 +10,6 @@ import {
 } from './instance-diagnostic-context-service.js';
 import * as monitoring from './monitoring/hertzbeat/investigation-monitoring.js';
 import * as snapshots from './monitoring/hertzbeat/database-snapshots.js';
-import { metricsDatabaseService } from './metrics-database-service.js';
 import { instanceHostService } from './resources/instance-host-service.js';
 
 const actor: ActorContext = Object.freeze({
@@ -32,10 +30,6 @@ describe('strict diagnostic evidence reads', () => {
   it('rejects with stable unavailable codes when the application database is disconnected', async () => {
     vi.spyOn(dbConnection, 'getPool').mockReturnValue(null);
 
-    await expect(metricsDatabaseService.getSlowQueries(7, 20, { strict: true }))
-      .rejects.toThrow('SLOW_QUERIES_UNAVAILABLE');
-    await expect(alertDatabaseService.getAlerts({ instance_id: 7, limit: 50, offset: 0, strict: true }))
-      .rejects.toThrow('ALERTS_UNAVAILABLE');
     await expect(databaseLogService.getLogs(7, { limit: 50, offset: 0, strict: true }))
       .rejects.toThrow('LOGS_UNAVAILABLE');
   });
@@ -48,10 +42,6 @@ describe('strict diagnostic evidence reads', () => {
       query: vi.fn(async () => { throw failure; }),
     } as any);
 
-    await expect(metricsDatabaseService.getSlowQueries(7, 20, { strict: true }))
-      .rejects.toThrow('SLOW_QUERIES_QUERY_FAILED');
-    await expect(alertDatabaseService.getAlerts({ instance_id: 7, limit: 50, offset: 0, strict: true }))
-      .rejects.toThrow('ALERTS_QUERY_FAILED');
     await expect(databaseLogService.getLogs(7, { limit: 50, offset: 0, strict: true }))
       .rejects.toThrow('LOGS_QUERY_FAILED');
   });

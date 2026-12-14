@@ -2,8 +2,8 @@ import type { FastifyInstance, FastifyReply, preHandlerHookHandler } from 'fasti
 import { requirePermission } from './auth/require-permission.js';
 import { requireInstanceAccess } from './auth/require-instance-access.js';
 import { ActorAuthenticationError, type ActorContext } from './auth/actor-context.js';
+import { databaseService, type QueryReadIssue } from './database-service.js';
 import { databaseSnapshotError, projectDatabaseCapacity, projectDatabaseRanking, projectDatabaseSessions, readDatabaseSnapshot } from './monitoring/hertzbeat/database-snapshots.js';
-import type { QueryReadIssue } from './database-service.js';
 
 const sourceFailure = {
   'source-unavailable': { status: 503, error: 'SOURCE_UNAVAILABLE' },
@@ -64,8 +64,16 @@ export async function registerInstanceQueryRoutes(fastify: FastifyInstance, veri
     }
   });
 
-  fastify.get('/api/database/instances/:id/schema-objects', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
-    return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
+  fastify.get('/api/database/instances/:id/schema-objects', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      let issue: QueryReadIssue = 'not-connected';
+      const objects = await databaseService.getSchemaObjects(Number(id), value => { issue = value; });
+      if (objects === null) return queryFailure(reply, issue, '无法获取结构目录，实例未连接');
+      return reply.send(objects);
+    } catch {
+      return queryFailure(reply, 'read-failed', '');
+    }
   });
 
   fastify.get('/api/database/instances/:id/capacity', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {

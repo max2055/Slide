@@ -4,15 +4,39 @@ import { dbConnection } from '../db-connection.js';
 import { LegacyAnalysisBridge } from './legacy-analysis-bridge.js';
 import { InvestigationStoreError } from './store.js';
 import { investigationBridgeFlags } from './bridge-flags.js';
-import { alertRCAService } from '../alert-rca-service.js';
 import { requirePermission } from '../auth/require-permission.js';
 
-export async function registerAnalysisBridgeRoutes(app: FastifyInstance, verify: preHandlerHookHandler,
-  bridge = new LegacyAnalysisBridge(() => dbConnection.getPool()), flags = investigationBridgeFlags,
-  rca: Pick<typeof alertRCAService, 'analyzeAlert'> = alertRCAService) {
+export interface AlertInvestigationBridge {
+  analyzeAlert(
+    alertId: number,
+    trigger: 'manual' | 'auto',
+    actor: ActorContext,
+  ): Promise<{
+    success: boolean;
+    error?: string;
+    status?: string;
+    investigationId?: string;
+    analysisId?: number;
+    sessionKey?: string;
+  }>;
+}
+
+export async function registerAnalysisBridgeRoutes(
+  app: FastifyInstance,
+  verify: preHandlerHookHandler,
+  bridge = new LegacyAnalysisBridge(() => dbConnection.getPool()),
+  flags = investigationBridgeFlags,
+  rca?: AlertInvestigationBridge,
+) {
   app.post('/api/alerts/:id/investigation', { preHandler: [verify, requirePermission('ai:manage')],
     onRequest: async (_request, reply) => { reply.header('Cache-Control', 'private, no-store'); } }, async (request, reply) => {
     reply.header('Cache-Control', 'private, no-store');
+    if (!rca) {
+      return reply.code(410).send({
+        error: 'SLIDE_MONITORING_CUTOVER',
+        message: '原内置告警已下线，请通过 HertzBeat 事件中心发起调查',
+      });
+    }
     try {
       const raw = (request.params as { id: string }).id;
       if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw)) || request.body !== undefined

@@ -4,15 +4,11 @@ import { applySettings } from './app-settings.ts';
 import { loadSettings } from './storage.ts';
 
 describe('applySettings locale synchronization', () => {
-  it('applies a supported server-synchronized locale through i18n', () => {
+  it('keeps supported Chinese locale synchronized and applies light theme mode', () => {
     const settings = loadSettings();
-    const target = i18n.getLocale() === 'en' ? 'zh-CN' : 'en';
     const setLocale = vi.spyOn(i18n, 'setLocale').mockResolvedValue();
     const host = {
       settings,
-      theme: settings.theme,
-      themeMode: settings.themeMode,
-      themeResolved: 'dark',
       applySessionKey: '',
       sessionKey: '',
       tab: 'dashboard',
@@ -24,9 +20,10 @@ describe('applySettings locale synchronization', () => {
       basePath: '',
     } as any;
 
-    applySettings(host, { ...settings, locale: target });
+    applySettings(host, { ...settings, locale: 'zh-CN' });
 
-    expect(setLocale).toHaveBeenCalledWith(target);
+    expect(i18n.getLocale()).toBe('zh-CN');
+    expect(setLocale).not.toHaveBeenCalled();
     setLocale.mockRestore();
   });
 });

@@ -98,7 +98,10 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
     const idempotencyKey = key(request);
     if (!Value.Check(InvestigationCreateRequestSchema, request.body)) throw invalid();
     const body = request.body;
-    const profile = resolveInvestigationProfile(body.profileId, body.profileVersion ?? 1);
+    const defaultVersion = body.profileVersion === undefined && body.profileId === 'ops'
+      ? await bridge.defaultOpsProfileVersion(body.resourceRefs)
+      : (body.profileVersion ?? 1);
+    const profile = resolveInvestigationProfile(body.profileId, defaultVersion);
     if (!profile.supportedSubjectKinds.includes(body.subject.kind as never)) throw new InvestigationStoreError('PROFILE_SUBJECT_UNSUPPORTED');
     const subject = body.subject;
     if (subject.kind === 'resource' && !body.resourceRefs.some(ref => ref.type === subject.resource.type && ref.id === subject.resource.id)) throw invalid();
@@ -123,11 +126,21 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
   route('GET', '/api/investigations', async (request, _reply, actor) => {
     const { options, fingerprint, limit, offset } = listInput(request);
     const result = await bridge.storeFor(actor).list(principal(actor), options);
-    const items=[];
-    for(const item of result.items) {
-      try {const latest=await observation.results.list(actor,item.id,undefined,1);
-        items.push({...item,canOperate:await workflow.canOperate(actor,item.id),latestOutcome:latest.items[0]?{resultId:latest.items[0].id,resultVersion:latest.items[0].version,summary:latest.items[0].result.summary,gaps:latest.items[0].result.unresolvedQuestions}:null});
-      } catch(error){if(error instanceof InvestigationStoreError&&[403,404].includes(error.statusCode))continue;throw error;}
+    const items = [];
+    if (result.items.length && typeof observation.results.latestPageSummaries === 'function') {
+      const summaries = await observation.results.latestPageSummaries(actor, result.items.map(item => item.id));
+      for (const item of result.items) {
+        const entry = summaries.get(item.id);
+        if (!entry) continue;
+        items.push({ ...item, canOperate: entry.canOperate, latestOutcome: entry.latestOutcome });
+      }
+    } else {
+      for (const item of result.items) {
+        try {
+          const latest = await observation.results.list(actor, item.id, undefined, 1);
+          items.push({ ...item, canOperate: await workflow.canOperate(actor, item.id), latestOutcome: latest.items[0] ? { resultId: latest.items[0].id, resultVersion: latest.items[0].version, summary: latest.items[0].result.summary, gaps: latest.items[0].result.unresolvedQuestions } : null });
+        } catch (error) { if (error instanceof InvestigationStoreError && [403, 404].includes(error.statusCode)) continue; throw error; }
+      }
     }
     return { items, authorizedCounts: { total: result.total },
       nextCursor: offset + limit < result.total ? Buffer.from(JSON.stringify({ offset: offset + limit, filter: fingerprint })).toString('base64url') : null };
@@ -188,8 +201,12 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
     const pool = dbConnection.getPool();
     const hertzBeatSource = record.context?.externalSource === 'hertzbeat' && pool
       ? await readHertzBeatInvestigationSource(pool, actor, id) : null;
+    const latestRetest = typeof workflow.latestRetest === 'function'
+      ? await workflow.latestRetest(actor, id, record.scopeVersion)
+      : null;
     return { ...record, canOperate, legacyAnalysis, ...(sourceEventIds.length ? { sourceEventIds } : {}),
       ...(hertzBeatSource ? { hertzBeatSource } : {}),
+      ...(latestRetest ? { latestRetest } : {}),
       ...(lastRequestReconciliation ? { lastRequestReconciliation } : {}),
       derivedRunState: run ? run.resolution === 'outcome_unknown' ? 'unknown' : run.state : record.activeRequestId ? 'queued' : null,
       latestResult: results.items[0] ?? null, watermark: snapshot.watermark };

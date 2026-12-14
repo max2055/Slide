@@ -42,7 +42,8 @@ function toAnthropicMessages(messages: Message[]): Anthropic.MessageParam[] {
       ? msg.content
       : msg.content?.map((b) => (b.type === 'text' ? b.text : '')).join(' ') ?? '';
 
-    // Handle tool results
+    // Handle tool results: group consecutive same-turn tool results into a single
+    // Anthropic `user` message with `tool_result` blocks (and reject empty/duplicate IDs).
     if (msg.role === 'tool') {
       if (typeof msg.tool_call_id !== 'string' || msg.tool_call_id.trim().length === 0) {
         throw new Error('ANTHROPIC_TOOL_RESULT_ID_REQUIRED: tool message requires a non-empty tool_call_id');
@@ -52,7 +53,16 @@ function toAnthropicMessages(messages: Message[]): Anthropic.MessageParam[] {
         tool_use_id: msg.tool_call_id,
         content: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content),
       };
-      anthropicMessages.push({ role: 'user', content: [toolResultBlock] });
+      const prev = anthropicMessages[anthropicMessages.length - 1];
+      if (prev && prev.role === 'user' && Array.isArray(prev.content)
+        && prev.content.length > 0 && prev.content.every((b: any) => b?.type === 'tool_result')) {
+        if (prev.content.some((b: any) => b.tool_use_id === msg.tool_call_id)) {
+          throw new Error(`ANTHROPIC_TOOL_RESULT_ID_DUPLICATE: duplicate tool_call_id '${msg.tool_call_id}' in tool batch`);
+        }
+        prev.content.push(toolResultBlock);
+      } else {
+        anthropicMessages.push({ role: 'user', content: [toolResultBlock] });
+      }
       continue;
     }
 
@@ -124,18 +134,37 @@ function toAnthropicTools(tools: ToolSchema[]): AnthropicTool[] {
   }));
 }
 
-function anthropicThinkingParams(reasoningEffort: string | undefined, maxTokens: number): {
+const MIN_ANTHROPIC_THINKING_BUDGET = 1024;
+
+export function anthropicThinkingParams(
+  reasoningEffort: string | undefined,
+  maxTokens: number,
+  modelMaxOutputTokens?: number,
+): {
   thinking?: { type: 'enabled'; budget_tokens: number };
   max_tokens: number;
   temperature?: number;
 } {
+  const hardCeiling = typeof modelMaxOutputTokens === 'number' && Number.isSafeInteger(modelMaxOutputTokens) && modelMaxOutputTokens > 0
+    ? Math.min(maxTokens, modelMaxOutputTokens)
+    : maxTokens;
   const budgets: Record<string, number> = { minimal: 1024, low: 2048, medium: 4096, high: 8192 };
-  const budget = reasoningEffort ? budgets[reasoningEffort] : undefined;
-  if (!budget) return { max_tokens: maxTokens };
-  // Anthropic requires max_tokens > budget_tokens and temperature === 1 (or omitted) when thinking is enabled.
+  const requestedBudget = reasoningEffort ? budgets[reasoningEffort] : undefined;
+  if (!requestedBudget) return { max_tokens: hardCeiling };
+  // Never inflate max_tokens past caller/model budget ceiling.
+  // Anthropic requires budget_tokens >= 1024 and max_tokens > budget_tokens.
+  if (hardCeiling <= MIN_ANTHROPIC_THINKING_BUDGET) {
+    throw new Error(`ANTHROPIC_THINKING_BUDGET_EXCEEDS_MAX_TOKENS: max_tokens (${hardCeiling}) must exceed minimum thinking budget (${MIN_ANTHROPIC_THINKING_BUDGET})`);
+  }
+  const reservedOutput = Math.min(2048, Math.max(1, Math.floor(hardCeiling / 4)));
+  const maxAllowedBudget = hardCeiling - reservedOutput;
+  const effectiveBudget = Math.min(requestedBudget, Math.max(MIN_ANTHROPIC_THINKING_BUDGET, maxAllowedBudget));
+  if (effectiveBudget >= hardCeiling) {
+    throw new Error(`ANTHROPIC_THINKING_BUDGET_EXCEEDS_MAX_TOKENS: cannot fit thinking budget inside max_tokens (${hardCeiling})`);
+  }
   return {
-    thinking: { type: 'enabled', budget_tokens: budget },
-    max_tokens: Math.max(maxTokens, budget + 2048),
+    thinking: { type: 'enabled', budget_tokens: effectiveBudget },
+    max_tokens: hardCeiling,
     temperature: 1,
   };
 }
@@ -180,9 +209,13 @@ export class AnthropicProvider implements LLMProvider {
     const systemPrompt = extractSystemPrompt(messages);
     const anthropicMessages = toAnthropicMessages(messages);
     const anthropicTools = tools.length > 0 ? toAnthropicTools(tools) : undefined;
+    const thinkingConfig = anthropicThinkingParams(
+      options?.reasoningEffort,
+      options?.maxTokens || 4096,
+      this.getModelCapabilities(model)?.maxOutputTokens,
+    );
 
     try {
-      const thinkingConfig = anthropicThinkingParams(options?.reasoningEffort, options?.maxTokens || 4096);
       const { data: response, response: httpResponse } = await this.client.messages.create({
         model,
         system: systemPrompt,
@@ -226,9 +259,13 @@ export class AnthropicProvider implements LLMProvider {
     const systemPrompt = extractSystemPrompt(messages);
     const anthropicMessages = toAnthropicMessages(messages);
     const anthropicTools = tools.length > 0 ? toAnthropicTools(tools) : undefined;
+    const thinkingConfig = anthropicThinkingParams(
+      options?.reasoningEffort,
+      options?.maxTokens || 4096,
+      this.getModelCapabilities(model)?.maxOutputTokens,
+    );
 
     try {
-      const thinkingConfig = anthropicThinkingParams(options?.reasoningEffort, options?.maxTokens || 4096);
       const stream = await this.client.messages.stream({
         model,
         system: systemPrompt,

@@ -41,9 +41,24 @@ export interface HertzBeatEventPage {
   enabled: boolean;
   upstreamStatus: 'fresh' | 'stale' | 'unavailable' | 'disabled';
   lastSuccessAt: number | null;
+  lastCompleteAt?: number | null;
+  scanStatus?: 'complete' | 'incomplete' | 'unavailable';
   items: HertzBeatEvent[];
   nextOffset: number | null;
   total?: number;
+}
+
+export function hertzBeatSyncNotice(
+  page: Pick<HertzBeatEventPage, 'enabled' | 'upstreamStatus' | 'scanStatus'> | undefined | null,
+): string | null {
+  if (!page?.enabled || page.upstreamStatus === 'fresh') return null;
+  if (page.upstreamStatus === 'unavailable' || page.scanStatus === 'unavailable') {
+    return '监控上游暂不可用，当前告警状态待核对。';
+  }
+  if (page.scanStatus === 'incomplete') {
+    return '监控告警正在补扫历史分页，当前覆盖范围尚未完整，部分告警状态待核对。';
+  }
+  return '监控告警同步存在延迟（局部过期），当前状态待核对。';
 }
 
 const targets = { instance: '数据库', server: '服务器', network_device: '网络设备', platform: 'Slide 平台' };

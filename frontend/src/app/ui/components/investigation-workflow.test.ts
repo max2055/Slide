@@ -39,3 +39,86 @@ it('a changed relation version requires reviewing the new source instead of sile
  api.mockResolvedValue({...page(),suggestions:[{...page().suggestions[0],version:2,hash:'b'.repeat(64)}]});button('刷新范围与复测记录').click();await flush();
  expect(button('保存确认的范围').disabled).toBe(true);expect((view.shadowRoot!.querySelector('[aria-label="纳入关联对象 server:2"]') as HTMLInputElement).checked).toBe(false);
 });
+it('wires optional authorized SQL disposal and operator criterion on instance retest while keeping observation-only mode (Round-5 P1 #4)', async () => {
+ const candidate = {
+  operationId: 'op-sql-disposal-1',
+  approvalRequestId: 88,
+  instanceId: 1,
+  targetDatabase: 'review_a',
+  expectedTargetDatabase: 'review_a',
+  targetMatches: true,
+  authorizationSource: 'policy_low_risk',
+  riskLevel: 'low',
+  completedAt: '2026-12-14T00:10:00.250Z',
+  actorId: '1',
+ };
+ const receiptWithDisposal = {
+  id: 'rcpt-1',
+  kind: 'retest',
+  version: 3,
+  scopeVersion: 'scope',
+  conclusion: 'recovered',
+  from: '2026-12-14T00:11:00.000Z',
+  to: '2026-12-14T00:12:00.000Z',
+  createdAt: '2026-12-14T00:12:05.000Z',
+  observations: [{ time: 1, value: 12 }, { time: 2, value: 11 }],
+  disposalOperationId: candidate.operationId,
+  recoveryCriterion: { operator: 'lte', threshold: 100, source: 'operator_confirmed', confirmedBy: 1 },
+  evidenceId: 'ev-123',
+  verificationLayers: {
+   disposalLinkage: { kind: 'sql_operation', status: 'linked' },
+   metricObservation: { status: 'satisfied', sampleCount: 2 },
+   businessVerification: { kind: 'sql_operation', status: 'unverified' },
+  },
+ };
+ api.mockResolvedValue({ ...page(), disposalCandidates: [candidate], receipts: [] });
+ await mount();
+
+ // Select disposal operation -> criterion inputs unlock and basis card renders
+ const selectDisposal = view.shadowRoot!.querySelector('[aria-label="选择已授权 SQL 处置操作"]') as HTMLSelectElement;
+ selectDisposal.value = candidate.operationId;
+ selectDisposal.dispatchEvent(new Event('change'));
+ await flush();
+ expect(view.shadowRoot!.textContent).toContain('审批单 #88');
+ expect(view.shadowRoot!.textContent).toContain('review_a');
+
+ // Without operator criterion, submit remains disabled even if checkbox is ticked
+ check('确认处置后复测窗口与判据'); await flush();
+ expect(button('按处置与判据复测').disabled).toBe(true);
+
+ // Provide operator criterion -> submit enables and posts disposalOperationId + recoveryCriterion
+ const opSelect = view.shadowRoot!.querySelector('[aria-label="恢复判据比较符"]') as HTMLSelectElement;
+ opSelect.value = 'lte';
+ opSelect.dispatchEvent(new Event('change'));
+ const thresholdInput = view.shadowRoot!.querySelector('[aria-label="恢复判据阈值"]') as HTMLInputElement;
+ thresholdInput.value = '100';
+ thresholdInput.dispatchEvent(new Event('input'));
+ await flush();
+ check('确认处置后复测窗口与判据'); await flush();
+ expect(button('按处置与判据复测').disabled).toBe(false);
+
+ api.mockImplementation(async (_path, init) => {
+  if (init?.method === 'POST') return receiptWithDisposal;
+  return { ...page(), version: 3, disposalCandidates: [candidate], receipts: [receiptWithDisposal] };
+ });
+ button('按处置与判据复测').click();
+ await flush();
+ await flush();
+
+ const posts = api.mock.calls.filter(c => c[1]?.method === 'POST');
+ expect(posts).toHaveLength(1);
+ expect(posts[0][0]).toBe('/one/retest');
+ expect(JSON.parse(String(posts[0][1]?.body))).toMatchObject({
+  expectedVersion: 2,
+  eventId: 8,
+  confirmed: true,
+  disposalOperationId: candidate.operationId,
+  recoveryCriterion: { operator: 'lte', threshold: 100 },
+ });
+ // Receipt displays disposal ref, criterion provenance, separate linkage vs business verification, and evidenceId
+ expect(view.shadowRoot!.textContent).toContain(candidate.operationId);
+ expect(view.shadowRoot!.textContent).toContain('<= 100');
+ expect(view.shadowRoot!.textContent).toContain('已核对处置');
+ expect(view.shadowRoot!.textContent).toContain('待独立业务复核');
+ expect(view.shadowRoot!.textContent).toContain('ev-123');
+});

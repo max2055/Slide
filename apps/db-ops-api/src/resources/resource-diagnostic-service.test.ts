@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ActorContext } from '../auth/actor-context.js';
 import type { ResourceDetail, ResourceRef, ResourceRelation, Observation } from './types.js';
-import { ResourceDiagnosticService, type ResourceDiagnosticDependencies } from './resource-diagnostic-service.js';
+import { ResourceDiagnosticService, parseBindingPayloadState, type ResourceDiagnosticDependencies } from './resource-diagnostic-service.js';
 
 const actor: ActorContext = Object.freeze({
   userId: 7,
@@ -386,5 +386,39 @@ describe('single-resource overview and unified 4-state observation health', () =
       alerts: vi.fn(async () => [{ id: 5, status: 'acknowledged', level: 'p0' }]),
     })).overviewItem(actor, serverRef, now);
     expect(unbound.item.status).toBe('unknown');
+  });
+
+  it('parseBindingPayloadState distinguishes disable enum, legacy boolean, and pending vs effective plans', () => {
+    // Enum 'disable' with no effective plan -> stopped (previously misclassified as bound!)
+    expect(parseBindingPayloadState({
+      binding: { template_pins: [{ id: 't1' }], overrides: { enabled: 'disable' } },
+      effective: null,
+    })).toBe('stopped');
+
+    // Legacy boolean false -> stopped
+    expect(parseBindingPayloadState({
+      binding: { template_pins: [{ id: 't1' }], overrides: { enabled: false } },
+      effective: null,
+    })).toBe('stopped');
+
+    // template_resolution.pending.plan disabled with no effective plan -> stopped
+    expect(parseBindingPayloadState({
+      binding: { template_pins: [{ id: 't1' }], overrides: { enabled: 'inherit' } },
+      template_resolution: { pending: { plan: { settings: { enabled: false } } } },
+      effective: null,
+    })).toBe('stopped');
+
+    // Pending disabled plan MUST NOT override an active effective enabled plan!
+    expect(parseBindingPayloadState({
+      binding: { template_pins: [{ id: 't1' }], overrides: { enabled: 'disable' } },
+      template_resolution: { pending: { plan: { settings: { enabled: false } } } },
+      effective: { plan: { settings: { enabled: true } } },
+    })).toBe('bound');
+
+    // Effective disabled plan -> stopped
+    expect(parseBindingPayloadState({
+      binding: { template_pins: [{ id: 't1' }], overrides: { enabled: 'enable' } },
+      effective: { plan: { settings: { enabled: false } } },
+    })).toBe('stopped');
   });
 });

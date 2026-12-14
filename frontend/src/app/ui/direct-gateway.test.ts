@@ -124,44 +124,6 @@ describe('109-04: DirectGatewayClient', () => {
     client.disconnect();
   });
 
-  it('uses a fresh single-use device challenge for every reconnect', async () => {
-    vi.useFakeTimers(); vi.spyOn(Math, 'random').mockReturnValue(1);
-    const socket = installMockWebSocket();
-    const proof = (nonce: string) => ({ deviceId: 'device', publicKey: 'key', signature: 'signature', timestamp: Date.now(), nonce });
-    const provider = vi.fn().mockResolvedValueOnce(proof('first')).mockResolvedValueOnce(proof('second'));
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    (window as any).__apiClient = { getToken: () => 'jwt' };
-    client.setDeviceAuthProvider(provider); client.connect();
-    await vi.advanceTimersByTimeAsync(0); socket.onopen?.(new Event('open'));
-    expect(socket.frames[0]).toMatchObject({ type: 'auth', deviceAuth: { nonce: 'first' } });
-    socket.receive({ type: 'auth_ok' }); socket.closeWith(1012, 'restart');
-    await vi.advanceTimersByTimeAsync(1_000); socket.onopen?.(new Event('open'));
-    await vi.advanceTimersByTimeAsync(0);
-    expect(socket.frames[0]).toMatchObject({ type: 'auth', deviceAuth: { nonce: 'second' } });
-    expect(provider).toHaveBeenCalledTimes(2); client.disconnect();
-    delete (window as any).__apiClient;
-  });
-
-  it('opens no socket while a device challenge is unavailable', async () => {
-    vi.useFakeTimers(); const Socket = vi.fn(); vi.stubGlobal('WebSocket', Socket);
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.setDeviceAuthProvider(async () => { throw Object.assign(new Error('offline'), { status: 503 }); });
-    client.connect(); await vi.advanceTimersByTimeAsync(0);
-    expect(Socket).not.toHaveBeenCalled(); expect(onStateChange).toHaveBeenLastCalledWith('disconnected');
-    client.disconnect();
-  });
-
-  it('bounds device preparation and ignores proof arriving after disconnect', async () => {
-    vi.useFakeTimers(); const Socket = vi.fn(); vi.stubGlobal('WebSocket', Socket);
-    let signal!: AbortSignal, finish!: (value: any) => void;
-    const provider = vi.fn((s: AbortSignal) => { signal = s; return new Promise<any>(resolve => { finish = resolve; }); });
-    const client = new DirectGatewayClient({ onEvent, onStateChange }); client.setDeviceAuthProvider(provider);
-    client.connect(); client.connect(); await vi.advanceTimersByTimeAsync(5_000);
-    expect(signal.aborted).toBe(true); expect(provider).toHaveBeenCalledOnce(); expect(Socket).not.toHaveBeenCalled();
-    client.disconnect(); finish({ nonce: 'late' }); await vi.advanceTimersByTimeAsync(0);
-    expect(Socket).not.toHaveBeenCalled();
-  });
-
   it('does not report connected until auth_ok is received', async () => {
     const socket = installMockWebSocket();
     const client = new DirectGatewayClient({ onEvent, onStateChange });

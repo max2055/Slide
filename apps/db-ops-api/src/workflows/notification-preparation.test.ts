@@ -10,7 +10,6 @@ import { JobRegistry } from './job-registry.js';
 import { registerNotificationHandlers } from './notification-handlers.js';
 import type { DeliveryGate, DeliveryRequest } from './delivery-store.js';
 import type { NotificationTransition } from './notification-dispatch.js';
-import type { RolloutAlertPublicationGate } from '../metrics/rollout/alert-publication-fence.js';
 
 vi.mock('../maintenance-notification.js', () => ({ notificationSuppressionReason: vi.fn(async () => null) }));
 vi.mock('../smtp-oauth2.js', () => ({ exchangeMicrosoftSmtpRefreshToken: vi.fn() }));
@@ -32,7 +31,7 @@ const email = { id: 1, name: 'isolated', type: 'email' as const, enabled: true,
 const webhook = { ...email, type: 'webhook' as const, config: { webhook_url: 'https://receiver.example.test' } };
 const fence = { series_hash: 'a'.repeat(64), source: 'semantic', generation: 1, revision: 1 };
 
-function setup(channel = webhook as typeof email | typeof webhook, publicationGate?: RolloutAlertPublicationGate, retryDeadline?: number) {
+function setup(channel = webhook as typeof email | typeof webhook, _publicationGate?: unknown, retryDeadline?: number) {
   const controller = new AbortController();
   const finishes: Array<{ state: string; error?: string }> = [];
   let frozen: DeliveryRequest | null = null;
@@ -61,7 +60,7 @@ function setup(channel = webhook as typeof email | typeof webhook, publicationGa
     getChannelById: async () => channel,
   }, new NotificationService(), {
     getReportById: async () => ({ id: 1, name: 'test' }) as any,
-  }, gate, publicationGate ?? { run: async (_id, _fence, publish) => { await publish(); return 'published'; } });
+  }, gate);
   return { controller, finishes, gate, run: (type = 'report.notify', transition?: NotificationTransition) => registry.execute({
     id: 'test', type, payload: { reportId: 1, alertId: 1, channelId: 1, ...(transition ? { transition } : {}) },
     attempts: 1, maxAttempts: 3, fencingToken: 1,

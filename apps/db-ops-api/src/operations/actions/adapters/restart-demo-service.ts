@@ -1,6 +1,6 @@
 import { verify, type KeyObject } from 'node:crypto';
 import { Client, type ConnectConfig } from 'ssh2';
-import { z } from 'zod';
+import { tb, type TbInfer } from '../../../validation/typebox-schema.js';
 import { demoTargetHostSchema } from '../../demo-target-hosts.js';
 import {
   createSshHostVerifier,
@@ -14,22 +14,22 @@ import {
   type ActionInvocation,
 } from '../executor.js';
 
-const hash = z.string().regex(/^[a-f0-9]{64}$/);
-const registrationSchema = z.strictObject({
-  protocol: z.literal(1),
-  serverId: z.number().int().positive().safe(),
+const hash = tb.string().regex(/^[a-f0-9]{64}$/);
+const registrationSchema = tb.strictObject({
+  protocol: tb.literal(1),
+  serverId: tb.number().int().positive().safe(),
   host: demoTargetHostSchema,
-  port: z.literal(22),
-  username: z.literal('slide-action'),
-  unit: z.literal('slide-action-demo.service'),
-  helper: z.literal('/usr/local/libexec/slide-action-demo-helper'),
+  port: tb.literal(22),
+  username: tb.literal('slide-action'),
+  unit: tb.literal('slide-action-demo.service'),
+  helper: tb.literal('/usr/local/libexec/slide-action-demo-helper'),
   helperHash: hash,
   unitHash: hash,
-  hostFingerprint: z.string(),
-  toolVersion: z.literal('1'),
-  eligible: z.literal(true),
+  hostFingerprint: tb.string(),
+  toolVersion: tb.literal('1'),
+  eligible: tb.literal(true),
 });
-export type DemoTargetRegistration = z.infer<typeof registrationSchema>;
+export type DemoTargetRegistration = TbInfer<typeof registrationSchema>;
 export interface DemoCredentials {
   privateKey: string | Buffer;
   passphrase?: string;
@@ -155,15 +155,15 @@ export class RestartDemoServiceAdapter implements ActionAdapter {
   }
   async preflight(plan: ActionPlanVersion): Promise<void> {
     this.plan(plan);
-    const parsed = z
+    const parsed = tb
       .strictObject({
-        protocol: z.literal(1),
+        protocol: tb.literal(1),
         configHash: hash,
         helperHash: hash,
         unitHash: hash,
-        serverId: z.number().int().positive(),
-        unit: z.literal('slide-action-demo.service'),
-        invocationId: z.string().regex(/^[a-f0-9]{32}$/),
+        serverId: tb.number().int().positive(),
+        unit: tb.literal('slide-action-demo.service'),
+        invocationId: tb.string().regex(/^[a-f0-9]{32}$/),
       })
       .safeParse(await this.command('inspect'));
     if (

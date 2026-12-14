@@ -19,24 +19,14 @@ export const budgetCaseSuites = [
 // Most prepare one schema in beforeAll. The pool suite creates one per case.
 const singleSchemaSuites = new Set([
   'src/adapter/__tests__/canonical-store.mysql.test.ts',
-  'src/alert-event-transitions.mysql.test.ts',
-  'src/alerts/filesystem-ratio-alert-lifecycle.mysql.test.ts',
+  'src/adapter/__tests__/mysql-memory-store.mysql.test.ts',
   'src/investigations/alert-bridge.test.ts',
   'src/investigations/budget-ledger.mysql.test.ts',
   'src/investigations/feedback.mysql.test.ts',
   'src/investigations/legacy-analysis-bridge.test.ts',
-  'src/investigations/resource-event-bridge.test.ts',
   'src/investigations/session-bridge.test.ts',
-  'src/metrics/config/apply-idempotency-r2.mysql.test.ts',
-  'src/metrics/config/apply-idempotency-r3.mysql.test.ts',
-  'src/metrics/config/conflict-cas.mysql.test.ts',
-  'src/metrics/query.mysql.test.ts',
-  'src/network-devices/network-device-alert-evaluator.mysql.test.ts',
+  'src/monitoring/hertzbeat/events.mysql.test.ts',
   'src/operations/actions/verification.mysql.test.ts',
-  'src/server-alert-business.mysql.test.ts',
-  'src/server-alert-isolation.mysql.test.ts',
-  'tests/event-aggregation-admission.mysql.test.ts',
-  'tests/event-center-reads.mysql.test.ts',
 ]);
 
 const additionalWorkerSchemaSuites = new Set([
@@ -64,6 +54,7 @@ export function schemaFixtureUses(worker, workerStrategy = 'optimized') {
 // The faster schedule makes the API job the sole owner of these recovery
 // suites. The pool suite is verified against all of its discovered cases.
 export const budgetRequiredFiles = [
+  'src/adapter/__tests__/mysql-memory-store.mysql.test.ts',
   'src/auth/chat-routes.test.ts',
   'src/auth/instance-boundary.mysql.test.ts',
   'src/auth/require-instance-access.test.ts',
@@ -73,14 +64,12 @@ export const budgetRequiredFiles = [
   'src/investigations/governance.mysql.test.ts',
   'src/investigations/legacy-analysis-bridge.test.ts',
   'src/investigations/profile-routes.test.ts',
-  'src/investigations/resource-event-bridge.test.ts',
   'src/investigations/routes.test.ts',
   'src/investigations/session-bridge.test.ts',
-  'src/network-devices/network-device-alert-evaluator.mysql.test.ts',
+  'src/investigations/workflow.mysql.test.ts',
+  'src/monitoring/hertzbeat/events.mysql.test.ts',
+  'src/monitoring/hertzbeat/events-sync-liveness.test.ts',
   'src/consistency-checker.mysql.test.ts',
-  'src/metrics/rollout/control.mysql.test.ts',
-  'src/metrics/storage.mysql.test.ts',
-  'src/workflows/metric-retention-handler.test.ts',
 ];
 
 export function filePath(apiRoot, name) {
@@ -260,8 +249,12 @@ function arrangeLegs(workers, legCount, peakWork) {
   return legs;
 }
 
+const escapeRegExp = typeof RegExp.escape === 'function'
+  ? (value) => RegExp.escape(value)
+  : (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 export function testNamePattern(names) {
-  return `^(?:${names.map(RegExp.escape).join('|')})$`;
+  return `^(?:${names.map(escapeRegExp).join('|')})$`;
 }
 
 export function verifyWorkerReport(apiRoot, report, files, expectedCasesByFile = {}) {

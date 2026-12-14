@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { requirePermission } from './auth/require-permission.js';
 import { hasInstanceAccess } from './auth/require-instance-access.js';
 import { ActorAuthenticationError } from './auth/actor-context.js';
-import { PolicyError } from './metrics/policy/model.js';
+import { PolicyError } from './resources/policy-primitives.js';
 import { canReadResource } from './resources/resource-service.js';
 import { registerHttpSecurity } from './security/http-security.js';
 import { dbConnection } from './db-connection.js';

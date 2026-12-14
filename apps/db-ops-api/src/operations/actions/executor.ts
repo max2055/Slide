@@ -1,9 +1,10 @@
-import { z } from 'zod';
+import { tb, type TbInfer } from '../../validation/typebox-schema.js';
 import { ActorContextService } from '../../auth/actor-context.js';
 import { freezeInvestigationCaller } from '../../investigations/authorization.js';
 import { OperationsAuthorization } from '../authorization.js';
 import { OperationsError, operationsContentHash, type ActionPlanVersion } from '../contracts.js';
 import {
+  assertDemoActionAllowed,
   assertOperationsEnabled,
   operationsFlags,
   type OperationsFlags,
@@ -41,21 +42,21 @@ export function consumeActionInvocation(input: unknown): asserts input is Action
   if (!input || typeof input !== 'object' || !capabilities.delete(input))
     throw new OperationsError('OPERATIONS_FORBIDDEN');
 }
-const receiptSchema = z.strictObject({
-  protocol: z.literal(1),
-  operationId: z.string().uuid(),
-  planHash: z.string().regex(/^[a-f0-9]{64}$/),
-  unit: z.literal('slide-action-demo.service'),
-  configHash: z.string().regex(/^[a-f0-9]{64}$/),
-  helperHash: z.string().regex(/^[a-f0-9]{64}$/),
-  outcome: z.enum(['succeeded', 'not_executed', 'outcome_unknown']),
-  before: z.string().regex(/^[a-f0-9]{32}$/),
-  after: z
+const receiptSchema = tb.strictObject({
+  protocol: tb.literal(1),
+  operationId: tb.string().uuid(),
+  planHash: tb.string().regex(/^[a-f0-9]{64}$/),
+  unit: tb.literal('slide-action-demo.service'),
+  configHash: tb.string().regex(/^[a-f0-9]{64}$/),
+  helperHash: tb.string().regex(/^[a-f0-9]{64}$/),
+  outcome: tb.enum(['succeeded', 'not_executed', 'outcome_unknown']),
+  before: tb.string().regex(/^[a-f0-9]{32}$/),
+  after: tb
     .string()
     .regex(/^[a-f0-9]{32}$/)
     .nullable(),
 });
-export type ActionReceipt = z.infer<typeof receiptSchema>;
+export type ActionReceipt = TbInfer<typeof receiptSchema>;
 export interface ActionAdapter {
   /** Fixed-target read-only identity/config preflight. No restart. */
   preflight(plan: ActionPlanVersion): Promise<void>;
@@ -116,6 +117,7 @@ export class ActionExecutor {
   }
   private async check(c: PlanConnection, e: ExecutionRecord, p: ActionPlanVersion): Promise<void> {
     assertOperationsEnabled(this.flags(), 'dispatch');
+    assertDemoActionAllowed(this.flags(), p.content.tool.name);
     if (p.state !== 'approved') throw new OperationsError('OPERATIONS_PRECONDITION_FAILED');
     const [a] = await planRows(c, 'SELECT * FROM agent_tool_approvals WHERE id=? FOR UPDATE', [
       e.approvalId,
@@ -176,6 +178,7 @@ export class ActionExecutor {
     if (+(await this.store.plans.now(c)) >= proof.validUntil)
       throw new OperationsError('OPERATIONS_EXPIRED');
     assertOperationsEnabled(this.flags(), 'dispatch');
+    assertDemoActionAllowed(this.flags(), p.content.tool.name);
   }
   async run(id: string, owner: string): Promise<void> {
     const lease = await this.store.claim(id, owner);

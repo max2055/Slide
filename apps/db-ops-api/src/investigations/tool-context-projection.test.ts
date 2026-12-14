@@ -2,15 +2,25 @@ import {it} from 'vitest';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
-it('bounds the HertzBeat history preview and preserves the full investigation receipt', async () => {
+it('bounds the HertzBeat history preview with question-driven projection and preserves the full investigation receipt', async () => {
   const { investigationToolContextResult } = await import('./executor.js');
-  const points = Array.from({ length: 60 }, (_, index) => ({ time: 1760000000000 + index * 1000, value: index }));
+  const points = Array.from({ length: 60 }, (_, index) => ({
+    time: 1760000000000 + index * 1000,
+    // Non-tail peak at index 10 must NOT be lost by tail-only truncation (§7.3)
+    value: index === 10 ? 99 : index,
+  }));
   const result = { success: true, data: { source: 'hertzbeat', metrics: [
     { id: 'postgresql.connections.by-database', status: 'partial', series: [{ dimension: 'approved-db', points }] },
   ] } };
   const projected = JSON.parse(String(investigationToolContextResult(result, 'history-call', 'ops', 'query_metrics')));
   assert.equal(projected.data.contextReference.toolCallId, 'history-call');
-  assert.deepEqual(projected.data.metrics[0].series[0], { dimension: 'approved-db', points: points.slice(-8), receiptPointCount: 60 });
+  const series = projected.data.metrics[0].series[0];
+  assert.equal(series.dimension, 'approved-db');
+  assert.equal(series.receiptPointCount, 60);
+  assert.ok(series.points.length <= 8);
+  assert.ok(series.points.some((p: { time: number; value: number }) => p.time === points[10].time && p.value === 99));
+  assert.equal(series.projectionSummary.peak.value, 99);
+  assert.equal(series.projectionSummary.peak.time, points[10].time);
   assert.equal(result.data.metrics[0].series[0].points.length, 60);
 });
 it('omits oversized top-level rows while retaining warnings and canonical receipt identity',async()=>{

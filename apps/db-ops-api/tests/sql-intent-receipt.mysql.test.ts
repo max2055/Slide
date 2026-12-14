@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { afterAll, describe, expect, it } from 'vitest';
 import mysql, { type Pool, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 import { SqlExecutionIntentStore, sqlIntentEnumAccepts } from '../src/audit/sql-execution-intent.js';
-import { hashApprovedSql } from '../src/security/approval-execution-authorizer.js';
+import { hashApprovalTargetIdentity, hashApprovedSql } from '../src/security/approval-execution-authorizer.js';
 import { assertSchemaInvariants } from '../src/migrations/invariants.js';
 import { loadMigrations, MigrationRunner } from '../src/migrations/runner.js';
 import type { MigrationPool } from '../src/migrations/types.js';
@@ -207,18 +207,59 @@ describe.skipIf(!enabled)('MAX-374 receipt ledger on isolated MySQL', () => {
       await pool.query(upgrade);
       await pool.query(upgrade);
       await expectReceiptInvariant(pool);
+      await pool.query(`CREATE TABLE database_instances (
+        id INT PRIMARY KEY, db_type VARCHAR(32), host VARCHAR(255), port INT,
+        username VARCHAR(100), database_name VARCHAR(100), lifecycle_state VARCHAR(32) DEFAULT 'available')`);
+      await pool.query(`CREATE TABLE users (
+        id INT PRIMARY KEY, username VARCHAR(100), status VARCHAR(32), password_hash VARCHAR(255), session_version INT)`);
+      await pool.query(`CREATE TABLE roles (id INT PRIMARY KEY, name VARCHAR(64))`);
+      await pool.query(`CREATE TABLE user_roles (user_id INT, role_id INT, grant_expiry DATETIME NULL)`);
+      await pool.query(`CREATE TABLE permissions (id INT PRIMARY KEY, code VARCHAR(64))`);
+      await pool.query(`CREATE TABLE role_permissions (role_id INT, permission_id INT)`);
+      await pool.query(`CREATE TABLE instance_permissions (
+        user_id INT, instance_id INT, access_level VARCHAR(32), grant_expiry DATETIME NULL)`);
       await pool.query(`CREATE TABLE approval_requests (
         id INT PRIMARY KEY, instance_id INT, sql_hash VARCHAR(64), status VARCHAR(32),
         operation_id VARCHAR(128), reviewed_by INT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        target_database VARCHAR(255))`);
+        target_database VARCHAR(255), target_identity_hash CHAR(64) NULL,
+        authorization_source VARCHAR(32) DEFAULT 'human_approval')`);
+      await pool.execute(
+        `INSERT INTO database_instances (id, db_type, host, port, username, database_name, lifecycle_state)
+         VALUES (374, 'mysql', '127.0.0.1', ?, 'root', 'max374_target', 'available')`,
+        [port],
+      );
+      await pool.execute(`INSERT INTO users VALUES (2, 'reviewer', 'active', 'hash', 1)`);
+      await pool.execute(`INSERT INTO roles VALUES (2, 'operator')`);
+      await pool.execute(`INSERT INTO user_roles VALUES (2, 2, NULL)`);
+      await pool.execute(`INSERT INTO permissions VALUES (1, 'approval:approve'), (2, 'instance:query')`);
+      await pool.execute(`INSERT INTO role_permissions VALUES (2, 1), (2, 2)`);
+      await pool.execute(`INSERT INTO instance_permissions VALUES (2, 374, 'read-write', NULL)`);
       const sql = 'UPDATE probe SET id = 1';
       const grant = { approvalRequestId: 90, operationId: 'repeat-op', reviewerId: 2 };
+      const bindingHash = hashApprovalTargetIdentity({
+        dbType: 'mysql',
+        host: '127.0.0.1',
+        port,
+        username: 'root',
+        instanceDefaultDatabase: 'max374_target',
+        effectiveDatabase: 'max374_target',
+      });
       await pool.execute(
-        `INSERT INTO approval_requests (id, instance_id, sql_hash, status, operation_id, reviewed_by, target_database)
-         VALUES (90, 374, ?, 'executing', 'repeat-op', 2, NULL)`, [hashApprovedSql(sql)]);
+        `INSERT INTO approval_requests (id, instance_id, sql_hash, status, operation_id, reviewed_by, target_database, target_identity_hash)
+         VALUES (90, 374, ?, 'executing', 'repeat-op', 2, NULL, NULL)`, [hashApprovedSql(sql)]);
       const store = new SqlExecutionIntentStore(() => sessionPool(pool, ''));
-      await store.begin({ instanceId: 374, sql }, grant);
-      await expect(store.begin({ instanceId: 374, sql }, grant)).rejects.toThrow('SQL_OPERATION_ALREADY_RECORDED_RECONCILE_DO_NOT_RETRY');
+      const prevDrivers = process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+      process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = 'mysql';
+      try {
+        // Legacy unbound approval rows must continue to fail closed.
+        await expect(store.begin({ instanceId: 374, sql }, grant)).rejects.toThrow('SQL_TARGET_BINDING_REQUIRED');
+        await pool.execute('UPDATE approval_requests SET target_identity_hash = ? WHERE id = 90', [bindingHash]);
+        await store.begin({ instanceId: 374, sql }, grant);
+        await expect(store.begin({ instanceId: 374, sql }, grant)).rejects.toThrow('SQL_OPERATION_ALREADY_RECORDED_RECONCILE_DO_NOT_RETRY');
+      } finally {
+        if (prevDrivers === undefined) delete process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS;
+        else process.env.SLIDE_SQL_WORKBENCH_WRITE_DRIVERS = prevDrivers;
+      }
       expect(await readState(pool, grant.operationId)).toEqual({ state: 'unknown', enum_index: 1 });
 
       let nextApprovalId = 200;

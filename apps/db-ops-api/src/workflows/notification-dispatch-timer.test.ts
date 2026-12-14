@@ -22,7 +22,7 @@ it('R1: actual timer keeps polling independent lanes while one runtime lane is p
     }),
     heartbeat: async () => true, complete: async () => true, fail: async () => true,
   };
-  const runtime = new BoundedWorkflowRuntime(store, 'timer-test', 3, async job => [job.type]);
+  const runtime = new BoundedWorkflowRuntime(store, 'timer-test', 2, async job => [job.type]);
   const run = runtime.runOnce.bind(runtime);
   vi.spyOn(runtime, 'runOnce').mockImplementation(async handler => {
     maxRuntimeWaiters = Math.max(maxRuntimeWaiters, ++runtimeWaiters);

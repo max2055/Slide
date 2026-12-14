@@ -23,8 +23,6 @@ import { registerChatRoutes } from '../chat-routes.js';
 import { MigrationRunner, loadMigrations } from '../migrations/runner.js';
 import { DirectAdapter } from '../adapter/direct-adapter.js';
 import { AgentRunService } from '../adapter/agent-run-service.js';
-import { SubagentManager } from '../agents/subagent-manager.js';
-import { SubagentRegistry } from '../agents/subagent-registry.js';
 import { analysisAuthorizationVersion, authorizeAnalysisRequest } from '../analysis/analysis-identity.js';
 import { CronAuthorityService } from '../cron/cron-authority.js';
 import { InvestigationAuthorization } from '../investigations/authorization.js';
@@ -457,18 +455,6 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
     expect((await call('/api/chat/history?sessionKey=' + bound, 'GET', undefined, jwt)).status).toBe(403);
     observed.push({ id: 'HTTP-WS-rejection-matrix', status: 'passed' });
   });
-  it('refuses unbound legacy child access and cascades explicit parent cancellation', async () => {
-    const a = await actor(), parent = new AbortController(), s = scope(a, session, parent.signal), registry = new SubagentRegistry();
-    const manager = new SubagentManager(new AgentRunner(guardedChatProvider(provider)), undefined, undefined, registry);
-    const legacy = registry.register({ sessionKey: 'legacy', task: 'unknown origin', ownerId: a.userId });
-    expect((await withChatExecution(s, () => manager.access(legacy.runId, a))).found).toBe(false);
-    hold = true;
-    const id = await withChatExecution(s, () => manager.spawn('fixture', 'held child', session, a));
-    await vi.waitFor(() => expect(releases.length).toBe(1)); parent.abort();
-    await vi.waitFor(() => expect(registry.getRun(id)?.status).not.toBe('running'));
-    expect(registry.getRun(id)?.result).toBeUndefined(); hold = false; releases.shift()!();
-    observed.push({ id: 'parent-cancel-and-unbound-legacy', status: 'passed' });
-  });
   it('staged answer recovery checks original authority and preserves reconciliation facts', async () => {
     const a = await actor();
     const run = (await runs.claim(a.userId, session, randomUUID(), randomUUID(), a)).run;
@@ -561,77 +547,6 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
       vi.unstubAllGlobals(); dom.window.close();
     }
   }, 12000);
-  it('MF1-parent-completed: child retains original scope after parent release', () => caseDone('MF1-parent-completed', async () => {
-    const a = await actor(); const s = scope(a); const registry = new SubagentRegistry();
-    const manager = new SubagentManager(new AgentRunner(guardedChatProvider(provider)), undefined, undefined, registry);
-    hold = true;
-    const id = await withChatExecution(s, () => manager.spawn('fixture', 'child', session, a));
-    await vi.waitFor(() => expect(releases.length).toBe(1));
-    // Child owns a reference; completion of the parent's lexical scope does not revoke it.
-    s.release(); scopes.splice(scopes.indexOf(s), 1);
-    hold = false; releases.shift()!();
-    await vi.waitFor(() => expect(registry.getRun(id)?.status).toBe('completed'));
-  }));
-  async function childFixture(a: ActorContext, pauseTool = false) {
-    let requests = 0;
-    let toolStarted = false;
-    let releaseTool!: () => void;
-    const toolGate = new Promise<void>(resolve => { releaseTool = resolve; });
-    releases.push(releaseTool);
-    const tools = new ToolRegistry();
-    tools.register({ name: 'probe', description: 'controlled local protocol endpoint', parameters: { type: 'object', properties: {} }, readOnly: true, concurrencySafe: true, exclusive: false,
-      execute: async () => {
-        toolStarted = true; toolCalls++;
-        if (pauseTool) await toolGate;
-        return { success: true, data: 'observed external fact' };
-      } });
-    const controlled: LLMProvider = { getDefaultModel: () => provider.getDefaultModel(), chatStream: provider.chatStream.bind(provider),
-      chat: async (messages, schemas, options) => {
-        const result = await provider.chat(messages, schemas, options);
-        if (++requests === 1) return { ...result, content: null, finishReason: 'tool_calls', hasToolCalls: true, shouldExecuteTools: true, toolCalls: [{ id: 'probe-1', name: 'probe', arguments: {} }] };
-        return result;
-      } };
-    const s = scope(a), registry = new SubagentRegistry();
-    const manager = new SubagentManager(new AgentRunner(guardedChatProvider(controlled)), undefined, () => tools, registry);
-    const id = await withChatExecution(s, () => manager.spawn('fixture', 'child', session, a));
-    return { s, registry, id, releaseTool, toolStarted: () => toolStarted };
-  }
-  it('MF1-second-model: revoked actual child makes no second model call', () => caseDone('MF1-second-model', async () => {
-    const child = await childFixture(await actor(), true);
-    await vi.waitFor(() => expect(child.toolStarted()).toBe(true)); const count = modelCalls;
-    await revoke(); child.releaseTool();
-    await vi.waitFor(() => expect(child.registry.getRun(child.id)?.status).not.toBe('running'));
-    expect(modelCalls).toBe(count); expect(child.registry.getRun(child.id)?.result).toBeUndefined();
-  }));
-  it('MF1-next-tool: disable/version blocks actual child next tool dispatch', () => caseDone('MF1-next-tool', async () => {
-    for (const mutation of ["status='inactive'", 'session_version=2']) {
-      await pool.query("UPDATE users SET status='active',session_version=1 WHERE id=68401");
-      const a = await actor(); hold = true; const child = await childFixture(a);
-      await vi.waitFor(() => expect(releases.length).toBeGreaterThan(1));
-      const count = toolCalls; await pool.query('UPDATE users SET ' + mutation + ' WHERE id=68401');
-      hold = false; for (const release of releases.splice(0)) release();
-      await vi.waitFor(() => expect(child.registry.getRun(child.id)?.status).not.toBe('running'));
-      expect(toolCalls).toBe(count); expect(child.registry.getRun(child.id)?.result).toBeUndefined();
-    }
-  }));
-  it('MF1-child-exp: initiating expiry cancels child scope', () => caseDone('MF1-child-exp', async () => {
-    const a = await actor(68401, 1), s = scope(a), registry = new SubagentRegistry();
-    const manager = new SubagentManager(new AgentRunner(guardedChatProvider(provider)), undefined, undefined, registry);
-    hold = true; const id = await withChatExecution(s, () => manager.spawn('fixture', 'child outlives parent', session, a));
-    await vi.waitFor(() => expect(releases.length).toBe(1));
-    s.release(); scopes.splice(scopes.indexOf(s), 1);
-    await vi.waitFor(() => expect(registry.getRun(id)?.status).not.toBe('running'), { timeout: 1800 });
-    expect(registry.getRun(id)?.result).toBeUndefined(); await expect(scope(await actor()).check()).resolves.toBeUndefined();
-    hold = false; releases.shift()!();
-  }));
-  it('MF1-access: no chat and wrong owner cannot read child result', () => caseDone('MF1-access', async () => {
-    const a = await actor(), s = scope(a), registry = new SubagentRegistry();
-    const manager = new SubagentManager(new AgentRunner(guardedChatProvider(provider)), undefined, undefined, registry);
-    const id = await withChatExecution(s, () => manager.spawn('fixture', 'child', session, a));
-    await vi.waitFor(() => expect(registry.getRun(id)?.status).toBe('completed'));
-    expect((await withChatExecution(scope(await actor(68402), other), () => manager.access(id, a))).found).toBe(false);
-    await revoke(); await expect(withChatExecution(s, () => manager.access(id, a))).rejects.toThrow();
-  }));
   it('MF2-A-B: expiration of A leaves independent fresh B usable', () => caseDone('MF2-A-B', async () => {
     const a = scope(await actor(68401, 1)), b = scope(await actor());
     await vi.waitFor(() => expect(a.controller.signal.aborted).toBe(true), { timeout: 1800 });

@@ -71,7 +71,7 @@ it('expires short runs, preserves the deadline on recovery, and never redispatch
 
 // GitHub #690: explicit invalid configuration must fail before any provider call.
 it.each(['abc', '', ' ', '300seconds', 'Infinity', 'NaN', '0', '-1', '1e309', '2147483.648'])('rejects invalid model timeout environment %j', async value => {
-  vi.stubEnv('NANOBOT_LLM_TIMEOUT_S', value);
+  vi.stubEnv('SLIDE_LLM_TIMEOUT_S', value);
   const f = fixture();
   await expect(f.request()).rejects.toMatchObject({ code: 'INVALID_POLICY' });
   expect(f.chat).not.toHaveBeenCalled();
@@ -82,7 +82,7 @@ it.each([NaN, Infinity, 0, -1, maxDelay / 1000 + 0.001])('rejects invalid caller
   expect(f.chat).not.toHaveBeenCalled();
 });
 it('keeps a 300 second wall clock when the environment is absent, even if abort is ignored', async () => {
-  vi.useFakeTimers(); vi.stubEnv('NANOBOT_LLM_TIMEOUT_S', undefined);
+  vi.useFakeTimers(); vi.stubEnv('SLIDE_LLM_TIMEOUT_S', undefined);
   const f = fixture(); f.chat.mockImplementation(() => new Promise(() => {}));
   const checked = expect(f.request()).rejects.toMatchObject({ code: 'MODEL_REQUEST_TIMEOUT' });
   await vi.advanceTimersByTimeAsync(299_999); expect(f.chat).toHaveBeenCalledTimes(1);
@@ -91,17 +91,17 @@ it('keeps a 300 second wall clock when the environment is absent, even if abort 
   expect(vi.getTimerCount()).toBe(0);
 });
 it.each(['0.05', '3e2', '2147483.647'])('accepts complete finite positive model timeout %j', async value => {
-  vi.stubEnv('NANOBOT_LLM_TIMEOUT_S', value);
+  vi.stubEnv('SLIDE_LLM_TIMEOUT_S', value);
   const f = fixture(); await f.request();
   expect(f.chat.mock.calls[0]?.[2]).toMatchObject({ timeoutS: Number(value) });
 });
 it('lets a valid caller timeout take precedence over invalid environment configuration', async () => {
-  vi.stubEnv('NANOBOT_LLM_TIMEOUT_S', 'abc');
+  vi.stubEnv('SLIDE_LLM_TIMEOUT_S', 'abc');
   const f = fixture({ llmTimeoutS: 0.1 }); await f.request();
   expect(f.chat.mock.calls[0]?.[2]).toMatchObject({ timeoutS: 0.1 });
 });
 it.each([false, true])('rejects invalid environment before %s streaming dispatch and leaves no timer', async streaming => {
-  vi.useFakeTimers(); vi.stubEnv('NANOBOT_LLM_TIMEOUT_S', 'abc');
+  vi.useFakeTimers(); vi.stubEnv('SLIDE_LLM_TIMEOUT_S', 'abc');
   const hook = new NoopHook(); hook.wantsStreaming = () => streaming;
   const f = fixture({ hook });
   await expect(f.request()).rejects.toMatchObject({ code: 'INVALID_POLICY' });

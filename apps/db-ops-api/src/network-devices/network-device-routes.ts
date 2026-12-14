@@ -1,8 +1,8 @@
 import { recordSshTrustRequest } from '../security/ssh-trust-audit.js';
 import {canReadIdentity, revalidateIdentityRead} from '../resources/identity-read-access.js';
 import { ActorAuthenticationError, actorContextService } from '../auth/actor-context.js';
-import { PolicyError } from '../metrics/policy/model.js';
-import { resourceMetricRead } from '../metrics/consumers/resource-api.js';
+import { PolicyError } from '../resources/policy-primitives.js';
+import { resourceMetricRead } from '../monitoring/hertzbeat/resource-metric-read.js';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import { requirePermission } from '../auth/require-permission.js';
 import { strictBody, warnUnknown } from '../utils/strict-body.js';

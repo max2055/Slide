@@ -3,8 +3,9 @@ import { hasInstanceAccess, getAccessibleInstanceIds } from './auth/require-inst
 import { hasPermission, requirePermission } from './auth/require-permission.js';
 import { dbConnection } from './db-connection.js';
 import { canReadResource, canManageResource } from './resources/resource-service.js';
-import { RefSchema } from './metrics/policy/model.js';
+import { RefSchema } from './resources/policy-primitives.js';
 import { alertEventService } from './alert-event-service.js';
+import { SLIDE_MONITORING_CUTOVER } from './monitoring/hertzbeat/cutover.js';
 import type { RowDataPacket } from 'mysql2/promise';
 import type { FastifyInstance, FastifyRequest, preHandlerHookHandler } from 'fastify';
 import { EventInvestigationAccessError, readEventInvestigations } from './alert-event-investigations.js';
@@ -215,4 +216,44 @@ export async function registerEventReadRoutes(app: FastifyInstance, verify: preH
         return result;
       },
     );
+}
+
+/**
+ * 历史归档聚合事件写保护路由：保留认证、权限与目标范围校验，
+ * 拒绝任何新建、修改、状态流转或删除（返回 409 SLIDE_MONITORING_CUTOVER）。
+ */
+export async function registerArchivedEventCutoverRoutes(app: FastifyInstance, verify: preHandlerHookHandler) {
+  app.post('/api/alerts/events', { preHandler: [verify, requirePermission('alert:manage')] }, async (request, reply) => {
+    try {
+      const body = request.body as any;
+      const instanceId = Number(body?.instance_id);
+      if (!Number.isSafeInteger(instanceId) || instanceId <= 0) {
+        return reply.code(400).send({ error: 'instance_id 必须为正整数' });
+      }
+      if (!hasInstanceAccess((request as any).user, instanceId, 'read-write')) {
+        return reply.code(403).send({ error: '无权以读写级别访问该实例' });
+      }
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
+    } catch (error: any) {
+      return reply.code(500).send({ error: error.message });
+    }
+  });
+
+  const handleArchivedMutation = async (request: any, reply: any) => {
+    try {
+      const { id } = request.params as any;
+      if (!await requireEventAccess(request, reply, Number(id), 'read-write')) return reply;
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
+    } catch (error: any) {
+      return reply.code(500).send({ error: error.message });
+    }
+  };
+
+  app.put('/api/alerts/events/:id', { preHandler: [verify, requirePermission('alert:manage')] }, handleArchivedMutation);
+  app.delete('/api/alerts/events/:id', { preHandler: [verify, requirePermission('alert:manage')] }, handleArchivedMutation);
+  for (const action of ['assign', 'investigate', 'note', 'rca', 'resolve', 'close', 'verify-recovery', 'postmortem']) {
+    app.post(`/api/alerts/events/:id/${action}`, { preHandler: [verify, requirePermission('alert:manage')] }, handleArchivedMutation);
+  }
 }

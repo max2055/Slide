@@ -8,6 +8,7 @@
 import type { AnyAgentTool, ToolResult } from '../../types.js';
 import { toolCatalog } from '../../catalog.js';
 import { databaseService } from '../../../database-service.js';
+import { withOnDemandDatabaseConnection } from '../../../on-demand-db.js';
 
 /** Only expose a validated driver code, never driver messages, SQL or connection details. */
 function tablespaceFailure(error: unknown, phase: string): ToolResult {
@@ -81,14 +82,14 @@ export const oracleTablespaceDetailTool: AnyAgentTool = {
     }
 
     try {
-      const conn = databaseService.getConnection(typedArgs.instance_id);
-      if (!conn || !conn.connected) {
-        return {
-          success: false,
-          error: `实例 ${typedArgs.instance_id} 未连接`,
-          errorCode: 'NOT_CONNECTED',
-        };
-      }
+      const detailResult = await withOnDemandDatabaseConnection<ToolResult>(typedArgs.instance_id, async (conn) => {
+        if (!conn.connected) {
+          return {
+            success: false,
+            error: `实例 ${typedArgs.instance_id} 未连接`,
+            errorCode: 'NOT_CONNECTED',
+          };
+        }
 
       if (conn.db_type !== 'oracle' || !conn.oracleConnection) {
         return {
@@ -230,6 +231,12 @@ export const oracleTablespaceDetailTool: AnyAgentTool = {
         },
         summary: `✅ 获取到 ${tablespaces.length} 个表空间信息，总大小 ${Math.round(totalSize * 100) / 100} GB，已用 ${Math.round(totalUsed * 100) / 100} GB`,
         next_actions: tablespaces.length === 0 ? ['确认表空间名称和数据库用户权限'] : [],
+      };
+      }, { destroyOnError: true });
+      return detailResult ?? {
+        success: false,
+        error: `实例 ${typedArgs.instance_id} 未连接`,
+        errorCode: 'NOT_CONNECTED',
       };
     } catch (error: unknown) {
       return tablespaceFailure(error, 'handler');

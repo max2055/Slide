@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { SessionManager, ToolRegistry, RuntimeError, type LLMProvider, type LLMResponse, type Message, type StreamCallbacks } from '@slide/agent-core';
+import { InMemorySessionStore, ToolRegistry, RuntimeError, type LLMProvider, type LLMResponse, type Message, type StreamCallbacks } from '@slide/agent-core';
 import { DirectAdapter } from '../direct-adapter.js';
 import { ChatResponse } from '../chat-response.js';
 import type { ChatEvent } from '../types.js';
@@ -40,8 +40,7 @@ it.each(['complete', 'cancelled', 'error'] as const)('explicit empty %s override
 });
 
 it('retracts rejected attempts, excludes them from memory/file/next context, ignores late deltas', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'candidate-final-')); directories.push(directory);
-  const sessionManager = new SessionManager(directory);
+  const sessionManager = new InMemorySessionStore();
   const mock = provider([bad, '连接正常。']);
   const adapter = new DirectAdapter({ tools: new ToolRegistry(), llmProvider: mock.value, sessionManager });
   const events: ChatEvent[] = [];
@@ -54,14 +53,15 @@ it('retracts rejected attempts, excludes them from memory/file/next context, ign
   await mock.callbacks[0].onContentDelta(bad);
   expect(events).toHaveLength(count);
   expect(JSON.stringify(sessionManager.getOrCreate('test').getHistory(120))).not.toContain('正在分析');
-  const fresh = new SessionManager(directory);
-  expect(JSON.stringify(fresh.getOrCreate('test').getHistory(120))).not.toContain('正在分析');
+  sessionManager.invalidate('test');
+  const hydrated = sessionManager.getOrCreate('test');
+  expect(JSON.stringify(hydrated.getHistory(120))).not.toContain('正在分析');
   const complete = events.find(e => e.type === 'complete');
-  expect(complete?.messageParts).toMatchObject({ runTerminal: 'completed', durable: { kind: 'jsonl' } });
+  expect(complete?.messageParts).toMatchObject({ runTerminal: 'completed', durable: { kind: 'checkpoint' } });
   const { createMessageProjection, reduceMessageProjection, hydrateMessageProjection } = await import('@slide/agent-core/message-projection');
   const runId = complete!.projection!.runId;
   const live = events.reduce((state, event) => reduceMessageProjection(state, event.projection), createMessageProjection(runId));
-  const history = hydrateMessageProjection(runId, fresh.getOrCreate('test').messages.map(m => m.messageParts!));
+  const history = hydrateMessageProjection(runId, hydrated.messages.map(m => m.messageParts!));
   expect(live.terminal).toBe('completed');
   expect(history.terminal).toBe('completed');
   expect(history.parts).toEqual(live.parts);
@@ -82,7 +82,7 @@ it('exhaustion emits one precise error and no completed reply', async () => {
 
 it.each(['cancel', 'callback-error', 'save-error'])('cannot restore a rejected body after %s', async failure => {
   const directory = await mkdtemp(join(tmpdir(), 'candidate-failure-')); directories.push(directory);
-  const sessions = new SessionManager(directory);
+  const sessions = new InMemorySessionStore();
   const mock = provider([bad]);
   const adapter = new DirectAdapter({ tools: new ToolRegistry(), llmProvider: mock.value, sessionManager: sessions });
   const controller = new AbortController(); const response = new ChatResponse();
@@ -117,7 +117,7 @@ it('invoke cannot broadcast completed for a rejected candidate even when thinkin
 
 it.each(['USER_CANCELLED', 'RUN_DEADLINE'])('async retraction %s preserves counters and terminal marker', async code => {
   const directory = await mkdtemp(join(tmpdir(), 'candidate-async-stop-')); directories.push(directory);
-  const sessions = new SessionManager(directory); const mock = provider([bad]);
+  const sessions = new InMemorySessionStore(); const mock = provider([bad]);
   const adapter = new DirectAdapter({ tools: new ToolRegistry(), llmProvider: mock.value, sessionManager: sessions });
   const controller = new AbortController();
   const result = await adapter.chat('async-stop', '诊断数据库', async event => {
@@ -134,7 +134,7 @@ it.each(['USER_CANCELLED', 'RUN_DEADLINE'])('async retraction %s preserves count
 
 it('a persistence failure concurrent with Stop stays a failure and cannot emit cancelled/complete', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'candidate-storage-stop-')); directories.push(directory);
-  const sessions = new SessionManager(directory); const mock = provider(['safe']);
+  const sessions = new InMemorySessionStore(); const mock = provider(['safe']);
   const adapter = new DirectAdapter({ tools: new ToolRegistry(), llmProvider: mock.value, sessionManager: sessions });
   const controller = new AbortController(); const events: ChatEvent[] = [];
   vi.spyOn(sessions, 'save').mockImplementationOnce(async () => { controller.abort(); throw new Error('storage failed'); });
@@ -145,7 +145,7 @@ it('a persistence failure concurrent with Stop stays a failure and cannot emit c
 
 it.each(['rejection', 'thinking-only', 'partial-tool'])('isolates discarded reasoning and text after %s', async failure => {
   const directory = await mkdtemp(join(tmpdir(), 'stream-reset-')); directories.push(directory);
-  const sessions = new SessionManager(directory);
+  const sessions = new InMemorySessionStore();
   const mock = provider([bad, 'fresh answer']);
   let releasePartial!: () => void;
   const partialDisplayed = new Promise<void>(resolve => { releasePartial = resolve; });
@@ -189,7 +189,7 @@ it.each(['rejection', 'thinking-only', 'partial-tool'])('isolates discarded reas
 
 it('failed local finalization retains only the durable checkpoint and never restores its final candidate', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'stream-finalization-')); directories.push(directory);
-  const sessions = new SessionManager(directory); const mock = provider(['uncommitted candidate']);
+  const sessions = new InMemorySessionStore(); const mock = provider(['uncommitted candidate']);
   const realSave = sessions.save.bind(sessions);
   vi.spyOn(sessions, 'save').mockImplementation(async session => {
     if (session.messages.some(m => m.role === 'assistant' && !m.tool_calls)) throw new Error('finalization failed');
@@ -200,7 +200,8 @@ it('failed local finalization retains only the durable checkpoint and never rest
   await expect(adapter.chat('finalization', 'diagnose', e => { events.push(e); })).rejects.toThrow('finalization failed');
   expect(events.at(-1)).toMatchObject({ type: 'error', finalContent: '' });
   expect(sessions.getOrCreate('finalization').messages.filter(m => m.role === 'assistant')).toEqual([]);
-  const restored = new SessionManager(directory).getOrCreate('finalization');
+  sessions.invalidate('finalization');
+  const restored = sessions.getOrCreate('finalization');
   (adapter as any).runner._restoreRuntimeCheckpoint(restored);
   expect(restored.messages.filter(m => m.role === 'assistant')).toEqual([]);
 });
@@ -208,7 +209,7 @@ it('failed local finalization retains only the durable checkpoint and never rest
 
 it('accepted continuation stays anchored while final candidate reasoning is cancelled', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'continuation-anchor-')); directories.push(directory);
-  const sessions = new SessionManager(directory); const controller = new AbortController(); let requests = 0;
+  const sessions = new InMemorySessionStore(); const controller = new AbortController(); let requests = 0;
   const provider: LLMProvider = { getDefaultModel: () => 'fixture',
     getModelCapabilities: model => ({ model: model ?? 'fixture', contextWindowTokens: 200_000, preferredOutputTokens: 4096,
       source: 'configuration', version: 'test-fixture/v1' }),
@@ -236,7 +237,7 @@ it('accepted continuation stays anchored while final candidate reasoning is canc
 
 it('Stop during terminal checkpoint retracts final reasoning and persists the cancellation', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'terminal-checkpoint-stop-')); directories.push(directory);
-  const sessions = new SessionManager(directory); const controller = new AbortController(); const mock = provider(['candidate']);
+  const sessions = new InMemorySessionStore(); const controller = new AbortController(); const mock = provider(['candidate']);
   const original = mock.value.chatStream;
   mock.value.chatStream = async (m, t, c, o) => { await c.onThinkingDelta?.('discarded reasoning'); return original(m, t, c, o); };
   const save = sessions.save.bind(sessions);

@@ -49,10 +49,11 @@ export const executeCodeTool: AnyAgentTool = {
   readOnly: false,
   requiredPermissions: ['ai:execute'],
   group: 'agent_security',
-  handler: async (args) => agentCodeExecutionService.execute({
+  handler: async (args, context) => agentCodeExecutionService.execute({
     runtime: args.runtime as AgentCodeExecutionInput['runtime'],
     code: args.code as string,
     ...(args.files === undefined ? {} : { files: args.files as AgentCodeExecutionInput['files'] }),
     ...(args.timeoutMs === undefined ? {} : { timeoutMs: args.timeoutMs as number }),
+    ...(context?.signal ? { signal: context.signal } : {}),
   }),
 };
