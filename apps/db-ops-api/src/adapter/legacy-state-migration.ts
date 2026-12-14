@@ -66,8 +66,22 @@ export function stableCheckpointHash(checkpoint: Record<string, unknown>): strin
   return createHash('sha256').update(stableCanonicalJson(checkpoint)).digest('hex');
 }
 
+function stableRecordCoreSignature(record: MemoryRecord): string {
+  return createHash('sha256').update(stableCanonicalJson({
+    id: record.id,
+    scope: record.scope,
+    kind: record.kind,
+    subject: record.subject,
+    content: record.content,
+    operation: record.operation,
+    evidence: record.evidence,
+    sources: record.sources,
+    sharedWith: record.sharedWith,
+  })).digest('hex');
+}
+
 function stableRecordSignature(record: MemoryRecord): string {
-  return createHash('sha256').update(JSON.stringify({
+  return createHash('sha256').update(stableCanonicalJson({
     id: record.id,
     scope: record.scope,
     kind: record.kind,
@@ -78,8 +92,35 @@ function stableRecordSignature(record: MemoryRecord): string {
     status: record.status,
     sources: record.sources,
     sharedWith: record.sharedWith,
+    invalidSourceIds: [...new Set(record.invalidSourceIds ?? [])].sort(),
   })).digest('hex');
 }
+
+function stableJobCoreSignature(job: MemoryJob): string {
+  return createHash('sha256').update(stableCanonicalJson({
+    id: job.id,
+    scope: job.scope,
+    boundary: job.boundary ?? null,
+    inputs: job.inputs,
+  })).digest('hex');
+}
+
+function stableJobSignature(job: MemoryJob): string {
+  return createHash('sha256').update(stableCanonicalJson({
+    id: job.id,
+    scope: job.scope,
+    boundary: job.boundary ?? null,
+    inputs: job.inputs,
+    state: job.state,
+    errorCode: job.errorCode ?? null,
+  })).digest('hex');
+}
+
+const VALID_MEMORY_STATUSES = new Set(['active', 'superseded', 'uncertain']);
+const VALID_MEMORY_OPERATIONS = new Set(['new', 'update', 'conflict', 'negate']);
+const VALID_MEMORY_JOB_STATES = new Set([
+  'pending', 'running', 'succeeded', 'failed', 'cancelled', 'timed_out', 'budget_exhausted', 'obsolete',
+]);
 
 /**
  * Read-only inspection of a pre-upgrade `.slide/sessions/<sha256>.jsonl` file.
@@ -120,7 +161,7 @@ export function readLegacyJsonlSessionSync(workspace: string, sessionKey: string
         corruptLines.push(lineNumber);
         continue;
       }
-      if (typeof obj.sessionKey === 'string' && obj.sessionKey !== sessionKey) {
+      if (obj.sessionKey !== undefined && obj.sessionKey !== sessionKey) {
         corruptLines.push(lineNumber);
         continue;
       }
@@ -144,6 +185,28 @@ export function readLegacyJsonlSessionSync(workspace: string, sessionKey: string
             corruptLines.push(lineNumber);
             continue;
           }
+          // Contradictory camelCase vs snake_case pending tool arrays must fail closed.
+          if (
+            cp.pendingToolCalls !== undefined
+            && cp.pending_tool_calls !== undefined
+            && stableCanonicalJson(cp.pendingToolCalls) !== stableCanonicalJson(cp.pending_tool_calls)
+          ) {
+            corruptLines.push(lineNumber);
+            continue;
+          }
+          if (cp.completedToolResults !== undefined && !Array.isArray(cp.completedToolResults)) {
+            corruptLines.push(lineNumber);
+            continue;
+          }
+          if (cp.completed_tool_results !== undefined && !Array.isArray(cp.completed_tool_results)) {
+            corruptLines.push(lineNumber);
+            continue;
+          }
+          const assistantMsg = cp.assistantMessage ?? cp.assistant_message;
+          if (assistantMsg !== undefined && assistantMsg !== null && (typeof assistantMsg !== 'object' || Array.isArray(assistantMsg))) {
+            corruptLines.push(lineNumber);
+            continue;
+          }
         }
         metadata = meta;
       }
@@ -154,7 +217,11 @@ export function readLegacyJsonlSessionSync(workspace: string, sessionKey: string
       corruptLines.push(lineNumber);
       continue;
     }
-    if (typeof obj.role !== 'string' || !['user', 'assistant', 'system', 'tool'].includes(obj.role)) {
+    if (
+      typeof obj.role !== 'string'
+      || !['user', 'assistant', 'system', 'tool'].includes(obj.role)
+      || (obj.content !== undefined && obj.content !== null && typeof obj.content !== 'string' && !Array.isArray(obj.content))
+    ) {
       corruptLines.push(lineNumber);
       continue;
     }
@@ -165,7 +232,34 @@ export function readLegacyJsonlSessionSync(workspace: string, sessionKey: string
     ? metadata.runtime_checkpoint as Record<string, unknown>
     : undefined;
   const rawPending = runtimeCheckpoint?.pendingToolCalls ?? runtimeCheckpoint?.pending_tool_calls;
-  const pendingToolCalls = Array.isArray(rawPending) ? rawPending : [];
+  const explicitPending = Array.isArray(rawPending) ? [...rawPending] : [];
+  // Also derive unsettled tool intents from assistantMessage.tool_calls minus
+  // completedToolResults so omitted or empty pending arrays never silently pass
+  // through an unfinished tool call.
+  const pendingToolCalls: unknown[] = [...explicitPending];
+  if (runtimeCheckpoint) {
+    const assistantMsg = (runtimeCheckpoint.assistantMessage ?? runtimeCheckpoint.assistant_message) as Record<string, unknown> | undefined;
+    const rawCompleted = runtimeCheckpoint.completedToolResults ?? runtimeCheckpoint.completed_tool_results;
+    const completedIds = new Set(
+      (Array.isArray(rawCompleted) ? rawCompleted : [])
+        .map(item => (item && typeof item === 'object' ? (item as Record<string, unknown>).tool_call_id : undefined))
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+    const seenPendingIds = new Set(
+      explicitPending
+        .map(item => (item && typeof item === 'object' ? (item as Record<string, unknown>).id : undefined))
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+    const toolCalls = assistantMsg && typeof assistantMsg === 'object' && Array.isArray(assistantMsg.tool_calls)
+      ? assistantMsg.tool_calls
+      : [];
+    for (const tc of toolCalls) {
+      const tcId = tc && typeof tc === 'object' ? (tc as Record<string, unknown>).id : undefined;
+      if (typeof tcId === 'string' && (completedIds.has(tcId) || seenPendingIds.has(tcId))) continue;
+      pendingToolCalls.push(tc);
+      if (typeof tcId === 'string') seenPendingIds.add(tcId);
+    }
+  }
   // Marker is trusted ONLY when the source is intact (zero corrupt lines, unique valid
   // session footer), verified, bound to the exact current source contentHash, and confirms
   // checkpoint migration whenever a checkpoint exists.
@@ -297,17 +391,46 @@ export async function migrateLegacyStructuredMemoryToMySql(
       !isPlainObj(rec)
       || typeof rec.id !== 'string' || !rec.id.trim()
       || !isPlainObj(rec.scope)
-      || typeof rec.scope.workspaceId !== 'string'
-      || typeof rec.scope.actorId !== 'string'
-      || typeof rec.scope.sessionId !== 'string'
-      || typeof rec.kind !== 'string'
-      || typeof rec.subject !== 'string'
+      || typeof rec.scope.workspaceId !== 'string' || !rec.scope.workspaceId.trim()
+      || typeof rec.scope.actorId !== 'string' || !rec.scope.actorId.trim()
+      || typeof rec.scope.sessionId !== 'string' || !rec.scope.sessionId.trim()
+      || typeof rec.kind !== 'string' || !rec.kind.trim()
+      || typeof rec.subject !== 'string' || !rec.subject.trim()
+      || typeof rec.content !== 'string' || !rec.content.trim()
+      || typeof rec.status !== 'string' || !VALID_MEMORY_STATUSES.has(rec.status)
+      || typeof rec.operation !== 'string' || !VALID_MEMORY_OPERATIONS.has(rec.operation)
+      || !Array.isArray(rec.sources)
+      || rec.sources.some(s => !isPlainObj(s) || typeof s.id !== 'string' || typeof s.hash !== 'string' || typeof s.quote !== 'string')
+      || !Array.isArray(rec.jobIds)
+      || !Array.isArray(rec.supersedes)
+      || !Array.isArray(rec.sharedWith)
+      || !Array.isArray(rec.invalidSourceIds)
+      || rec.invalidSourceIds.some(id => typeof id !== 'string' || !id.trim())
     ) {
       throw new Error('MEMORY_STORE_INVALID');
     }
   }
   for (const job of parsedRaw.jobs) {
-    if (!isPlainObj(job) || typeof job.id !== 'string' || !job.id.trim()) {
+    if (
+      !isPlainObj(job)
+      || typeof job.id !== 'string' || !job.id.trim()
+      || !isPlainObj(job.scope)
+      || typeof job.scope.workspaceId !== 'string' || !job.scope.workspaceId.trim()
+      || typeof job.scope.actorId !== 'string' || !job.scope.actorId.trim()
+      || typeof job.scope.sessionId !== 'string' || !job.scope.sessionId.trim()
+      || !Array.isArray(job.inputs)
+      || job.inputs.some(inp => !isPlainObj(inp) || typeof inp.id !== 'string' || typeof inp.hash !== 'string')
+      || typeof job.state !== 'string' || !VALID_MEMORY_JOB_STATES.has(job.state)
+    ) {
+      throw new Error('MEMORY_STORE_INVALID');
+    }
+  }
+  for (const value of Object.values(parsedRaw.budgets)) {
+    if (
+      !isPlainObj(value)
+      || typeof value.attempts !== 'number' || !Number.isFinite(value.attempts) || value.attempts < 0
+      || typeof value.tokens !== 'number' || !Number.isFinite(value.tokens) || value.tokens < 0
+    ) {
       throw new Error('MEMORY_STORE_INVALID');
     }
   }
@@ -323,10 +446,11 @@ export async function migrateLegacyStructuredMemoryToMySql(
   let importedBudgets = 0;
 
   await store.transaction(state => {
-    // 1. Reconcile tombstones (by subject key) and validate record conflicts (by record ID)
-    // atomically before mutating any row. Multiple distinct versions of the same subject
-    // (e.g., superseded + active, or two uncertain conflict candidates) share a recordKey
-    // and MUST ALL be preserved by their unique IDs unless that subject is tombstoned.
+    // 1. Reconcile tombstones (by subject key) and validate record/job conflicts
+    // (by ID) atomically before mutating any row. Multiple distinct versions of the
+    // same subject (e.g., superseded + active, or two uncertain conflict candidates)
+    // share a recordKey and MUST ALL be preserved by their unique IDs unless that
+    // subject is tombstoned.
     const existingById = new Map(state.records.map(r => [r.id, r]));
     const existingByKey = new Map<string, MemoryRecord[]>();
     for (const r of state.records) {
@@ -335,6 +459,7 @@ export async function migrateLegacyStructuredMemoryToMySql(
       if (bucket) bucket.push(r);
       else existingByKey.set(k, [r]);
     }
+    const existingJobsById = new Map(state.jobs.map(j => [j.id, j]));
     const targetTombstoneSet = new Set(state.tombstones);
     const legacyTombstoneSet = new Set(legacyTombstones);
     const mergedTombstoneSet = new Set([...targetTombstoneSet, ...legacyTombstoneSet]);
@@ -350,8 +475,11 @@ export async function migrateLegacyStructuredMemoryToMySql(
     }
 
     // Validate no conflicting content for the same record ID (both against existing DB
-    // rows and within the legacy source itself).
+    // rows and within the legacy source itself). Monotonic source invalidation
+    // (same core record + new invalidSourceIds with status 'uncertain') is safely
+    // reconcilable; any other mismatch aborts atomically.
     const seenSourceById = new Map<string, string>();
+    const recordsToInvalidate = new Map<string, MemoryRecord>();
     for (const legacyRecord of legacyRecords) {
       const key = recordKey(legacyRecord);
       if (mergedTombstoneSet.has(key)) continue;
@@ -363,7 +491,40 @@ export async function migrateLegacyStructuredMemoryToMySql(
       seenSourceById.set(legacyRecord.id, sig);
       const existing = existingById.get(legacyRecord.id);
       if (existing && stableRecordSignature(existing) !== sig) {
-        throw new Error(`LEGACY_MEMORY_CONFLICT:${legacyRecord.id}`);
+        const sameCore = stableRecordCoreSignature(existing) === stableRecordCoreSignature(legacyRecord);
+        const existingInvalid = new Set(existing.invalidSourceIds ?? []);
+        const legacyInvalid = new Set(legacyRecord.invalidSourceIds ?? []);
+        const monotonicInvalidation = sameCore
+          && legacyRecord.status === 'uncertain'
+          && legacyInvalid.size > existingInvalid.size
+          && [...existingInvalid].every(id => legacyInvalid.has(id));
+        if (!monotonicInvalidation) {
+          throw new Error(`LEGACY_MEMORY_CONFLICT:${legacyRecord.id}`);
+        }
+        recordsToInvalidate.set(legacyRecord.id, legacyRecord);
+      }
+    }
+
+    // Validate no conflicting job entries (within legacy source or against existing DB).
+    // Monotonic job obsolescence (same immutable core + source transitioned to 'obsolete')
+    // is reconciled forward; any other mismatch aborts atomically.
+    const seenSourceJobById = new Map<string, string>();
+    const jobsToObsolete = new Map<string, MemoryJob>();
+    for (const legacyJob of legacyJobs) {
+      const sig = stableJobSignature(legacyJob);
+      const priorSourceSig = seenSourceJobById.get(legacyJob.id);
+      if (priorSourceSig !== undefined && priorSourceSig !== sig) {
+        throw new Error(`LEGACY_MEMORY_CONFLICT:${legacyJob.id}`);
+      }
+      seenSourceJobById.set(legacyJob.id, sig);
+      const existingJob = existingJobsById.get(legacyJob.id);
+      if (existingJob && stableJobSignature(existingJob) !== sig) {
+        const sameCore = stableJobCoreSignature(existingJob) === stableJobCoreSignature(legacyJob);
+        const monotonicObsolete = sameCore && legacyJob.state === 'obsolete' && existingJob.state !== 'obsolete';
+        if (!monotonicObsolete) {
+          throw new Error(`LEGACY_MEMORY_CONFLICT:${legacyJob.id}`);
+        }
+        jobsToObsolete.set(legacyJob.id, legacyJob);
       }
     }
 
@@ -376,35 +537,50 @@ export async function migrateLegacyStructuredMemoryToMySql(
       }
     }
 
-    // 3. Merge records idempotently by record ID while respecting tombstones on BOTH sides.
+    // 3. Merge records idempotently by record ID while respecting tombstones on BOTH sides
+    // and propagating monotonic source invalidations.
     for (const legacyRecord of legacyRecords) {
       const key = recordKey(legacyRecord);
       if (mergedTombstoneSet.has(key)) continue;
-      if (existingById.has(legacyRecord.id)) continue;
-      state.records.push(structuredClone(legacyRecord));
-      existingById.set(legacyRecord.id, legacyRecord);
+      const existing = existingById.get(legacyRecord.id);
+      if (existing) {
+        if (recordsToInvalidate.has(legacyRecord.id)) {
+          existing.status = 'uncertain';
+          existing.invalidSourceIds = [...new Set([...(existing.invalidSourceIds ?? []), ...(legacyRecord.invalidSourceIds ?? [])])];
+          existing.updatedAt = legacyRecord.updatedAt || existing.updatedAt;
+          recordsToInvalidate.delete(legacyRecord.id);
+        }
+        continue;
+      }
+      const cloned = structuredClone(legacyRecord);
+      state.records.push(cloned);
+      existingById.set(legacyRecord.id, cloned);
       importedRecords += 1;
     }
 
-    // 4. Merge jobs idempotently.
-    const existingJobIds = new Set(state.jobs.map(j => j.id));
+    // 4. Merge jobs idempotently and propagate monotonic obsolescence.
     for (const legacyJob of legacyJobs) {
-      if (existingJobIds.has(legacyJob.id)) continue;
-      state.jobs.push(structuredClone(legacyJob));
-      existingJobIds.add(legacyJob.id);
+      const existingJob = existingJobsById.get(legacyJob.id);
+      if (existingJob) {
+        if (jobsToObsolete.has(legacyJob.id)) {
+          existingJob.state = 'obsolete';
+          existingJob.errorCode = legacyJob.errorCode ?? 'MEMORY_SOURCE_CHANGED';
+          jobsToObsolete.delete(legacyJob.id);
+        }
+        continue;
+      }
+      const clonedJob = structuredClone(legacyJob);
+      state.jobs.push(clonedJob);
+      existingJobsById.set(legacyJob.id, clonedJob);
       importedJobs += 1;
     }
 
     // 5. Merge budgets conservatively (never lower already-recorded attempts or tokens).
     for (const [key, value] of Object.entries(legacyBudgets)) {
-      if (!value || typeof value !== 'object') continue;
-      const attempts = Number(value.attempts);
-      const tokens = Number(value.tokens);
-      if (!Number.isFinite(attempts) || attempts < 0 || !Number.isFinite(tokens) || tokens < 0) continue;
       const current = state.budgets[key];
       const next = {
-        attempts: Math.max(current?.attempts ?? 0, attempts),
-        tokens: Math.max(current?.tokens ?? 0, tokens),
+        attempts: Math.max(current?.attempts ?? 0, value.attempts),
+        tokens: Math.max(current?.tokens ?? 0, value.tokens),
       };
       if (!current || next.attempts !== current.attempts || next.tokens !== current.tokens) {
         state.budgets[key] = next;
@@ -418,7 +594,7 @@ export async function migrateLegacyStructuredMemoryToMySql(
     const byId = new Map(state.records.map(r => [r.id, r]));
     const byKey = new Map(state.records.map(r => [recordKey(r), r]));
     const tombstones = new Set(state.tombstones);
-    const jobIds = new Set(state.jobs.map(j => j.id));
+    const jobsById = new Map(state.jobs.map(j => [j.id, j]));
     const allRecordsConsistent = legacyRecords.every(r => {
       const key = recordKey(r);
       if (tombstones.has(key)) {
@@ -428,15 +604,17 @@ export async function migrateLegacyStructuredMemoryToMySql(
       const stored = byId.get(r.id);
       return Boolean(stored && stableRecordSignature(stored) === stableRecordSignature(r));
     });
-    const allJobsPresent = legacyJobs.every(j => jobIds.has(j.id));
+    const allJobsConsistent = legacyJobs.every(j => {
+      const stored = jobsById.get(j.id);
+      return Boolean(stored && stableJobSignature(stored) === stableJobSignature(j));
+    });
     const allTombstonesPresent = legacyTombstones.every(t => tombstones.has(t));
     const allBudgetsPresent = Object.entries(legacyBudgets).every(([k, v]) => {
-      if (!v || typeof v !== 'object') return true;
       const stored = state.budgets[k];
       return Boolean(stored && stored.attempts >= v.attempts && stored.tokens >= v.tokens);
     });
     return {
-      verified: allRecordsConsistent && allJobsPresent && allTombstonesPresent && allBudgetsPresent,
+      verified: allRecordsConsistent && allJobsConsistent && allTombstonesPresent && allBudgetsPresent,
       totalRecords: state.records.length,
       totalJobs: state.jobs.length,
       totalTombstones: state.tombstones.length,

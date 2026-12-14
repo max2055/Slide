@@ -479,9 +479,10 @@ export class InMemorySessionStore implements SessionStore {
         this.cache.delete(sessionKey);
         return;
       }
-      if (!isReplacing) {
-        this.cache.delete(sessionKey);
-      }
+      // Always remove the rejected mutable Session from live cache so the next
+      // getOrCreate() re-hydrates the intact last committed snapshot (if any)
+      // and never resumes from an uncommitted mutation or accumulates rejected keys.
+      this.cache.delete(sessionKey);
       throw new Error('SESSION_CHECKPOINT_CAPACITY_EXCEEDED');
     }
     for (const victim of victims) {
@@ -541,12 +542,13 @@ export class InMemorySessionStore implements SessionStore {
     });
     const serialized = InMemorySessionStore.serializeSnapshot(session, storedMessages);
     if (session.messages.length > this.maxCanonicalMessages || Buffer.byteLength(serialized) > this.maxCanonicalBytes) {
+      this.cache.delete(session.sessionKey);
       throw new Error('CANONICAL_CAPACITY_EXCEEDED');
     }
-    session.messages = storedMessages;
     const hasCheckpoint = Boolean(session.metadata?.runtime_checkpoint);
-    this._touchCache(session.sessionKey, session);
     this._setBoundedSnapshot(session.sessionKey, serialized, hasCheckpoint);
+    session.messages = storedMessages;
+    this._touchCache(session.sessionKey, session);
   }
 
   exportSnapshot(sessionKey: string): string | null {

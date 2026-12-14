@@ -458,6 +458,8 @@ export class SqlConsolePage extends LitElement {
   @state() private sessionInvalidated = false;
   @state() private sessionNotice = '';
   @state() private _receiptRuntimeStatus: Record<string, { operationId?: string; checkedState?: string; checkedDetail?: string; checkedAt?: string; checkError?: string }> = {};
+  @state() private _receiptCheckingKeys: Record<string, boolean> = {};
+  private _receiptCheckSeq: Record<string, number> = {};
   @state() private selectedDatabase: string = '';
   @state() private databases: string[] = [];
   @state() private databasesError = '';
@@ -846,6 +848,8 @@ export class SqlConsolePage extends LitElement {
     this.historyError = '';
     this.historyInstanceFilter = 0;
     this._receiptRuntimeStatus = {};
+    this._receiptCheckingKeys = {};
+    this._receiptCheckSeq = {};
     this._clearExplain();
     // Invalidate target instance/database/schema context and wipe all previous-user SQL editors
     // so an unrefreshed tab can never view or execute the prior account's SQL under a new identity.
@@ -1841,9 +1845,17 @@ export class SqlConsolePage extends LitElement {
     this.requestUpdate();
   }
 
+  private _isTerminalOperationState(state?: string): boolean {
+    if (!state) return false;
+    return state === 'succeeded' || state === 'failed' || state === 'cancelled' || state === 'rejected' || state === 'completed';
+  }
+
   private async _checkUnknownReceiptStatus(targetTabId: string, receipt: UnknownExecutionReceipt) {
     const caller = this._captureCallerSession();
     const runtimeKey = this._receiptRuntimeKey(receipt);
+    const reqSeq = (this._receiptCheckSeq[runtimeKey] ?? 0) + 1;
+    this._receiptCheckSeq[runtimeKey] = reqSeq;
+    this._receiptCheckingKeys = { ...this._receiptCheckingKeys, [runtimeKey]: true };
     try {
       let op: any = null;
       const isPendingPlaceholder = receipt.operationId.startsWith('pending:') || receipt.operationId.startsWith('approval-');
@@ -1873,14 +1885,28 @@ export class SqlConsolePage extends LitElement {
         }
         op = data.operations.find((item: any) => item?.idempotencyKey === receipt.idempotencyKey) ?? null;
       }
-      const checkedAt = new Date().toISOString();
+      // Guard BEFORE writing any persisted/runtime/tab state: drop responses
+      // from superseded overlapping requests or switched caller sessions.
+      if (!this._isSameCallerSession(caller) || this._receiptCheckSeq[runtimeKey] !== reqSeq) return;
       const checkedState = op?.state ? String(op.state) : 'not_found';
-      const effectiveOpId = op?.id ? String(op.id) : receipt.operationId;
+      const persistedCurrent = this._readPersistedPendingState(caller.storageKey).receipts.find(
+        r => r.operationId === receipt.operationId || (receipt.idempotencyKey && r.idempotencyKey === receipt.idempotencyKey),
+      );
+      const knownState = this._receiptRuntimeStatus[runtimeKey]?.checkedState
+        ?? persistedCurrent?.checkedState
+        ?? receipt.checkedState;
+      // Never allow a delayed non-terminal snapshot (e.g. running/pending/not_found)
+      // to overwrite an already confirmed terminal state (e.g. succeeded/failed).
+      if (this._isTerminalOperationState(knownState) && !this._isTerminalOperationState(checkedState)) {
+        return;
+      }
+      const checkedAt = new Date().toISOString();
+      const effectiveOpId = op?.id ? String(op.id) : (persistedCurrent?.operationId ?? receipt.operationId);
       const checkedDetail = op?.id
         ? `服务端状态：${checkedState}（操作号 ${op.id}${op.result?.auditStatus === 'failed' ? '，审计待补记' : ''}，核实时间 ${checkedAt}）`
         : `暂未在操作台账查到对应记录（核实时间 ${checkedAt}），请核对目标库与审计日志后再决定是否继续。`;
       const updated: UnknownExecutionReceipt = {
-        ...receipt,
+        ...(persistedCurrent ?? receipt),
         operationId: effectiveOpId,
         checkedState,
         checkedDetail,
@@ -1891,7 +1917,6 @@ export class SqlConsolePage extends LitElement {
         { operationId: receipt.operationId, idempotencyKey: receipt.idempotencyKey },
         updated,
       );
-      if (!this._isSameCallerSession(caller)) return;
       this._receiptRuntimeStatus = {
         ...this._receiptRuntimeStatus,
         [runtimeKey]: { operationId: effectiveOpId, checkedState, checkedDetail, checkedAt },
@@ -1909,7 +1934,7 @@ export class SqlConsolePage extends LitElement {
       }
       this.requestUpdate();
     } catch (err) {
-      if (!this._isSameCallerSession(caller)) return;
+      if (!this._isSameCallerSession(caller) || this._receiptCheckSeq[runtimeKey] !== reqSeq) return;
       // Service outage / network error must NEVER overwrite a previously confirmed state.
       const reason = err instanceof Error && err.message
         ? err.message
@@ -1930,6 +1955,12 @@ export class SqlConsolePage extends LitElement {
         this._setTabError(targetTabId, `查询原操作状态失败：${reason}`, receipt.sourceLabel);
       }
       this.requestUpdate();
+    } finally {
+      if (this._isSameCallerSession(caller) && this._receiptCheckSeq[runtimeKey] === reqSeq) {
+        const nextChecking = { ...this._receiptCheckingKeys };
+        delete nextChecking[runtimeKey];
+        this._receiptCheckingKeys = nextChecking;
+      }
     }
   }
 
@@ -3157,7 +3188,9 @@ export class SqlConsolePage extends LitElement {
             if (!receipts.length) return nothing;
             return receipts.map(unknownReceipt => {
               const statusDisplay = this._formatReceiptStatusDisplay(unknownReceipt);
-              const runtimeOpId = this._receiptRuntimeStatus[this._receiptRuntimeKey(unknownReceipt)]?.operationId ?? unknownReceipt.operationId;
+              const receiptKey = this._receiptRuntimeKey(unknownReceipt);
+              const runtimeOpId = this._receiptRuntimeStatus[receiptKey]?.operationId ?? unknownReceipt.operationId;
+              const isCheckingReceipt = Boolean(this._receiptCheckingKeys[receiptKey]);
               return html`
               <div class="unknown-receipt-box" role="alert">
                 <div><strong>${unknownReceipt.kind === 'completed_during_context_change' ? '✓ 写入已在服务端提交成功（切勿重复执行）' : '⚠ 执行结果未知（切勿重复执行）'}</strong> · ${unknownReceipt.message}</div>
@@ -3167,7 +3200,7 @@ export class SqlConsolePage extends LitElement {
                 ${statusDisplay ? html`<div class="unknown-receipt-meta" role="status">${statusDisplay}</div>` : nothing}
                 ${unknownReceipt.sqlText ? html`<pre class="approval-sql">${unknownReceipt.sqlText}</pre>` : nothing}
                 <div style="display:flex;gap:8px;flex-wrap:wrap">
-                  <button class="btn btn-sm" type="button" @click=${() => {
+                  <button class="btn btn-sm" type="button" ?disabled=${isCheckingReceipt} @click=${() => {
                     void this._checkUnknownReceiptStatus(this.activeTab?.id ?? '', unknownReceipt);
                   }}>查询原操作状态</button>
                   <button class="btn btn-sm" type="button" @click=${() => {

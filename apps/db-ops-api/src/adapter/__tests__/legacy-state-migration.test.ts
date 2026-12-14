@@ -443,4 +443,162 @@ describe('legacy file-to-MySQL migration & checkpoint reconciliation guard (P1 #
       expect(await fsp.stat(`${filePath}.migrated.json`).then(() => true, () => false)).toBe(false);
     }
   });
+
+  it('handles canonical JSON key order, monotonic invalidation/obsolescence, and rejects malformed jobs/budgets/contradictory checkpoints (Round-11 P1-1/2/3)', async () => {
+    // 1. Key-order invariance (MySQL JSON column reorders object keys) + monotonic source invalidation & job obsolescence
+    const workspace = await makeWorkspace();
+    const memoryPath = legacyStructuredMemoryPath(workspace);
+    await fsp.mkdir(path.dirname(memoryPath), { recursive: true });
+
+    const scopeReordered = { actorId: '101', sessionId: 'sess-r11', workspaceId: 'ws-r11' };
+    const sourceReordered = { quote: 'Maybe use 13:45 UTC', hash: 'a'.repeat(64), id: 'msg-1' };
+    const stateV1: MemoryState = {
+      schemaVersion: 1,
+      records: [{
+        schemaVersion: 1,
+        id: 'mem-r11',
+        scope: scopeReordered,
+        kind: 'preference',
+        subject: 'Maintenance',
+        content: 'Maybe use 13:45 UTC',
+        sources: [sourceReordered],
+        confidence: 0.9,
+        operation: 'new',
+        evidence: 'user_statement',
+        status: 'uncertain',
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        jobIds: ['job-r11'],
+        supersedes: [],
+        sharedWith: [],
+        invalidSourceIds: [],
+      }],
+      jobs: [{
+        schemaVersion: 1,
+        id: 'job-r11',
+        scope: scopeReordered,
+        boundary: 'msg-1',
+        state: 'succeeded',
+        inputs: [{ id: 'msg-1', hash: 'a'.repeat(64), content: 'Maybe use 13:45 UTC' }],
+        limits: { maxMessages: 1, maxCandidates: 1, maxInputBytes: 1024, maxOutputTokens: 512, maxTotalTokens: 1024, maxProviderAttempts: 1, deadlineMs: 1000 },
+        createdAt: 1,
+        deadlineAt: 1001,
+        attempts: 1,
+        usage: {},
+        reservedTokens: 0,
+        requests: [],
+      }],
+      tombstones: [],
+      budgets: { 'k1': { attempts: 1, tokens: 100 } },
+    };
+    await fsp.writeFile(memoryPath, JSON.stringify(stateV1), 'utf8');
+
+    // Simulate MySQL JSON column key reordering on persist/readback
+    const dbState: MemoryState = { schemaVersion: 1, records: [], jobs: [], tombstones: [], budgets: {} };
+    const store = {
+      async transaction<T>(fn: (s: MemoryState) => T | Promise<T>): Promise<T> {
+        const draft = structuredClone(dbState);
+        const result = await fn(draft);
+        // Canonicalize scope & source keys as MySQL JSON columns do
+        for (const r of draft.records) {
+          r.scope = { workspaceId: r.scope.workspaceId, actorId: r.scope.actorId, sessionId: r.scope.sessionId };
+          r.sources = r.sources.map(s => ({ id: s.id, hash: s.hash, quote: s.quote }));
+        }
+        Object.assign(dbState, draft);
+        return result;
+      },
+    };
+    const pass1 = await migrateLegacyStructuredMemoryToMySql(workspace, store, { markMigrated: true });
+    expect(pass1).toMatchObject({ importedRecords: 1, importedJobs: 1, verified: true });
+    const pass2 = await migrateLegacyStructuredMemoryToMySql(workspace, store, { markMigrated: true });
+    expect(pass2).toMatchObject({ importedRecords: 0, importedJobs: 0, verified: true });
+
+    // Source invalidation + job obsolescence between runs propagates cleanly on re-run
+    const stateV2 = structuredClone(stateV1);
+    stateV2.records[0].invalidSourceIds = ['msg-1'];
+    stateV2.jobs[0].state = 'obsolete';
+    stateV2.jobs[0].errorCode = 'MEMORY_SOURCE_CHANGED';
+    await fsp.writeFile(memoryPath, JSON.stringify(stateV2), 'utf8');
+    const pass3 = await migrateLegacyStructuredMemoryToMySql(workspace, store, { markMigrated: true });
+    expect(pass3.verified).toBe(true);
+    expect(dbState.records[0].invalidSourceIds).toEqual(['msg-1']);
+    expect(dbState.jobs[0].state).toBe('obsolete');
+
+    // Malformed jobs, budgets, and record arrays fail closed before writing anything
+    const badPayloads: unknown[] = [
+      { ...structuredClone(stateV1), records: [{ ...structuredClone(stateV1.records[0]), invalidSourceIds: null }] },
+      { ...structuredClone(stateV1), jobs: [{ id: 'job-r11' }] },
+      { ...structuredClone(stateV1), jobs: [{ ...structuredClone(stateV1.jobs[0]), scope: null }] },
+      { ...structuredClone(stateV1), budgets: { k1: null } },
+      { ...structuredClone(stateV1), budgets: { k1: { attempts: 1 } } },
+    ];
+    for (const bad of badPayloads) {
+      const badDir = await makeWorkspace();
+      const badPath = legacyStructuredMemoryPath(badDir);
+      await fsp.mkdir(path.dirname(badPath), { recursive: true });
+      await fsp.writeFile(badPath, JSON.stringify(bad), 'utf8');
+      await expect(migrateLegacyStructuredMemoryToMySql(badDir, store, { markMigrated: true })).rejects.toThrow('MEMORY_STORE_INVALID');
+      expect(await fsp.stat(`${badPath}.migrated.json`).then(() => true, () => false)).toBe(false);
+    }
+
+    // Duplicate conflicting job IDs inside legacy file fail atomically on a fresh store
+    const dupDir = await makeWorkspace();
+    const dupPath = legacyStructuredMemoryPath(dupDir);
+    await fsp.mkdir(path.dirname(dupPath), { recursive: true });
+    const dupState = structuredClone(stateV1);
+    dupState.jobs.push({ ...structuredClone(stateV1.jobs[0]), state: 'obsolete', errorCode: 'MEMORY_SOURCE_CHANGED' });
+    await fsp.writeFile(dupPath, JSON.stringify(dupState), 'utf8');
+    const emptyDb: MemoryState = { schemaVersion: 1, records: [], jobs: [], tombstones: [], budgets: {} };
+    const emptyStore = {
+      async transaction<T>(fn: (s: MemoryState) => T | Promise<T>): Promise<T> {
+        const draft = structuredClone(emptyDb);
+        const result = await fn(draft);
+        Object.assign(emptyDb, draft);
+        return result;
+      },
+    };
+    await expect(migrateLegacyStructuredMemoryToMySql(dupDir, emptyStore, { markMigrated: true })).rejects.toThrow('LEGACY_MEMORY_CONFLICT:job-r11');
+    expect(emptyDb.records).toHaveLength(0);
+    expect(emptyDb.jobs).toHaveLength(0);
+
+    // 2. Contradictory synonym checkpoint fields, omitted pending with unsettled tool call, bad sessionKey type, broken message content
+    const msg = JSON.stringify({ id: 'm1', role: 'user', content: 'history' });
+    const footer = (key: string, metadata: unknown) => JSON.stringify({ _type: 'session', __meta__: true, sessionKey: key, metadata, canonical_version: 1 });
+    const unresolvedCall = [{ id: 'tc-1', type: 'function', function: { name: 'inspect', arguments: '{}' } }];
+    const baseEvent = { phase: 'awaiting_tools', assistantMessage: { role: 'assistant', content: null, tool_calls: unresolvedCall }, completedToolResults: [] };
+
+    const badSessionCases: Array<[string, string, RegExp]> = [
+      ['dual-empty-first', `${msg}\n${footer('dual-empty-first', { runtime_checkpoint: { ...baseEvent, pendingToolCalls: [], pending_tool_calls: unresolvedCall } })}\n`, /LEGACY_SESSION_SOURCE_CORRUPT/],
+      ['dual-empty-last', `${msg}\n${footer('dual-empty-last', { runtime_checkpoint: { ...baseEvent, pendingToolCalls: unresolvedCall, pending_tool_calls: [] } })}\n`, /LEGACY_SESSION_SOURCE_CORRUPT/],
+      ['missing-pending', `${msg}\n${footer('missing-pending', { runtime_checkpoint: baseEvent })}\n`, /LEGACY_CHECKPOINT_RECONCILIATION_REQUIRED/],
+      ['wrong-key-type', `${msg}\n${JSON.stringify({ _type: 'session', __meta__: true, sessionKey: 191, metadata: {}, canonical_version: 1 })}\n`, /LEGACY_SESSION_SOURCE_CORRUPT/],
+      ['broken-msg', `${JSON.stringify({ id: 'm1', role: 'user', content: { foo: 28 } })}\n${footer('broken-msg', {})}\n`, /LEGACY_SESSION_SOURCE_CORRUPT/],
+    ];
+    for (const [key, content, expectedErr] of badSessionCases) {
+      const dir = await makeWorkspace();
+      const file = legacySessionJsonlPath(dir, key);
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await fsp.writeFile(file, content, 'utf8');
+      const live = inspectLegacyPendingCheckpoint(dir, key);
+      expect(live?.pendingToolCalls?.length ?? 0).toBeGreaterThan(0);
+      await expect(migrateLegacySessionJsonl(dir, key, {
+        importMessages: async (msgs) => ({ verifiedCount: msgs.length }),
+        saveCheckpoint: async () => ({ verified: true }),
+      }, { markMigrated: true })).rejects.toThrow(expectedErr);
+    }
+
+    // Completed tool results are NOT falsely flagged as pending
+    const settledDir = await makeWorkspace();
+    const settledKey = 'settled-ok';
+    const settledFile = legacySessionJsonlPath(settledDir, settledKey);
+    await fsp.mkdir(path.dirname(settledFile), { recursive: true });
+    const settledCp = {
+      phase: 'tools_completed',
+      assistantMessage: { role: 'assistant', content: null, tool_calls: unresolvedCall },
+      completedToolResults: [{ role: 'tool', tool_call_id: 'tc-1', content: 'done' }],
+      pendingToolCalls: [],
+    };
+    await fsp.writeFile(settledFile, `${msg}\n${footer(settledKey, { runtime_checkpoint: settledCp })}\n`, 'utf8');
+    expect(inspectLegacyPendingCheckpoint(settledDir, settledKey)?.pendingToolCalls).toEqual([]);
+  });
 });

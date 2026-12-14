@@ -1456,7 +1456,9 @@ export class DirectAdapter implements IAgentEngine {
         }
         const diskLegacy = diskLegacyInspection?.runtimeCheckpoint;
         const legacy = memoryLegacy ?? diskLegacy;
-        const pendingLegacy = legacy?.pendingToolCalls ?? legacy?.pending_tool_calls;
+        const pendingLegacy = diskLegacyInspection?.pendingToolCalls?.length
+          ? diskLegacyInspection.pendingToolCalls
+          : (legacy?.pendingToolCalls ?? legacy?.pending_tool_calls);
         if (legacy?.runtime_request_key === requestKey) {
           session.metadata.runtime_checkpoint = legacy;
           await canonicalStore.saveCheckpoint(_actor, sessionKey, legacy);

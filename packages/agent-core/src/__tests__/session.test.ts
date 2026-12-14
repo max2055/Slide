@@ -397,4 +397,35 @@ describe("InMemorySessionStore (runtime JSONL retired)", () => {
     expect((byteStore as any).totalSnapshotBytes).toBeLessThanOrEqual(4096);
     expect(byteStore.exportSnapshot("cp-bytes-0")).not.toBeNull();
   });
+
+  it("evicts uncommitted mutated sessions on save rejection so getOrCreate re-hydrates last committed snapshot and cache stays bounded (Round-11 P2)", async () => {
+    // 1. Growing an existing saved checkpoint past maxCanonicalBytes leaves last committed snapshot readable
+    const replaceStore = new InMemorySessionStore({ maxSessions: 2, maxCanonicalBytes: 4096 });
+    for (const key of ["a", "b"]) {
+      const s = replaceStore.getOrCreate(key);
+      s.addMessage("user", "original");
+      s.metadata.runtime_checkpoint = { checkpoint_id: `saved-${key}`, pendingToolCalls: [{ id: `tc-${key}` }] };
+      await replaceStore.save(s);
+    }
+    const mutated = replaceStore.getOrCreate("a");
+    mutated.addMessage("user", "x".repeat(400));
+    mutated.metadata.runtime_checkpoint = { checkpoint_id: "rejected-a", pendingToolCalls: [{ id: "tc-new" }] };
+    await expect(replaceStore.save(mutated)).rejects.toThrow("SESSION_CHECKPOINT_CAPACITY_EXCEEDED");
+
+    const rehydrated = replaceStore.getOrCreate("a");
+    expect(rehydrated.messages).toHaveLength(1);
+    expect((rehydrated.metadata.runtime_checkpoint as any)?.checkpoint_id).toBe("saved-a");
+    await expect(replaceStore.flushAll()).resolves.toBeGreaterThanOrEqual(1);
+
+    // 2. Repeated single-session capacity rejections never accumulate entries in live cache
+    const rejectStore = new InMemorySessionStore({ maxSessions: 2, maxCanonicalBytes: 4096, maxCanonicalMessages: 2 });
+    for (let i = 0; i < 30; i++) {
+      const s = rejectStore.getOrCreate(`oversize-${i}`);
+      s.addMessage("user", "x".repeat(1800));
+      s.metadata.runtime_checkpoint = { checkpoint_id: `cp-${i}`, pendingToolCalls: [{ id: `tc-${i}` }] };
+      await expect(rejectStore.save(s)).rejects.toThrow(/CAPACITY_EXCEEDED/);
+    }
+    expect((rejectStore as any).cache.size).toBeLessThanOrEqual(2);
+    expect((await rejectStore.listSessions()).length).toBe(0);
+  });
 });

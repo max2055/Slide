@@ -1085,4 +1085,60 @@ describe('SQL Console connection recovery entry', () => {
     expect(subject._formatReceiptStatusDisplay(compactOnly)).toContain('op-real-1');
     fetchSpy.mockRestore();
   });
+
+  it('drops out-of-order delayed status checks and never downgrades confirmed terminal state (Round-11 P1-4)', async () => {
+    localStorage.clear();
+    const subject = page();
+    subject.tabs = [{ id: 'tab-ooo', name: 'SQL', sql: '', editorView: null, result: null }];
+    subject.activeTabId = 'tab-ooo';
+    subject._activeCallerSession = subject._captureCallerSession();
+    const receipt = {
+      operationId: 'pending:key-ooo-1',
+      idempotencyKey: 'key-ooo-1',
+      instanceId: 101,
+      database: 'review_a',
+      sourceLabel: 'review · review_a',
+      sqlText: 'INSERT INTO entries (category) VALUES (1)',
+      tabId: 'closed-tab',
+      kind: 'unknown' as const,
+      message: '执行结果尚待核实',
+    };
+    subject._persistUnknownReceipt(receipt, subject._pendingStorageKey());
+
+    let resolveFirst!: (res: Response) => void;
+    let callCount = 0;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<Response>(resolve => { resolveFirst = resolve; });
+      }
+      return Promise.resolve(Response.json({ operations: [{ id: 'op-ooo-1', idempotencyKey: 'key-ooo-1', state: 'succeeded' }] }));
+    });
+
+    // Launch slow check #1 (in-flight marks key busy) then overlapping fast check #2
+    const firstPromise = subject._checkUnknownReceiptStatus('tab-ooo', receipt);
+    expect(subject._receiptCheckingKeys['key-ooo-1']).toBe(true);
+    await subject._checkUnknownReceiptStatus('tab-ooo', receipt);
+    const afterSecond = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}').receipts[0];
+    expect(afterSecond).toMatchObject({ operationId: 'op-ooo-1', checkedState: 'succeeded' });
+    const confirmedCheckedAt = afterSecond.checkedAt;
+
+    // Now deliver delayed check #1 returning older 'running' snapshot
+    resolveFirst(Response.json({ operations: [{ id: 'op-ooo-1', idempotencyKey: 'key-ooo-1', state: 'running' }] }));
+    await firstPromise;
+
+    const afterDelayed = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}').receipts[0];
+    expect(afterDelayed.checkedState).toBe('succeeded');
+    expect(afterDelayed.checkedAt).toBe(confirmedCheckedAt);
+    expect(subject._formatReceiptStatusDisplay(afterDelayed)).toContain('succeeded');
+
+    // Even a subsequent non-overlapping stale 'running' reply cannot downgrade confirmed terminal state
+    fetchSpy.mockResolvedValueOnce(Response.json({ id: 'op-ooo-1', idempotencyKey: 'key-ooo-1', state: 'running' }));
+    await subject._checkUnknownReceiptStatus('tab-ooo', afterDelayed);
+    const afterStaleSequential = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}').receipts[0];
+    expect(afterStaleSequential.checkedState).toBe('succeeded');
+    expect(afterStaleSequential.checkedAt).toBe(confirmedCheckedAt);
+    expect(subject._receiptCheckingKeys['key-ooo-1']).toBeUndefined();
+    fetchSpy.mockRestore();
+  });
 });
