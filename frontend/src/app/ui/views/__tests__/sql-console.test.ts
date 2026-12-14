@@ -1141,4 +1141,62 @@ describe('SQL Console connection recovery entry', () => {
     expect(subject._receiptCheckingKeys['key-ooo-1']).toBeUndefined();
     fetchSpy.mockRestore();
   });
+
+  it('never lets a delayed non-terminal reply in tab A overwrite a terminal state persisted by tab B (Round-12 P2)', async () => {
+    localStorage.clear();
+    const pageA = page();
+    pageA.tabs = [{ id: 'tab-a', name: 'SQL', sql: '', editorView: null, result: null }];
+    pageA.activeTabId = 'tab-a';
+    pageA._activeCallerSession = pageA._captureCallerSession();
+    const storageKey = pageA._pendingStorageKey();
+    const receipt = {
+      operationId: 'op-xtab-1',
+      idempotencyKey: 'key-xtab-1',
+      instanceId: 101,
+      database: 'review_a',
+      sourceLabel: 'review · review_a',
+      sqlText: 'INSERT INTO entries (category) VALUES (1)',
+      tabId: 'closed-tab',
+      kind: 'unknown' as const,
+      message: '执行结果尚待核实',
+    };
+    pageA._persistUnknownReceipt(receipt, storageKey);
+
+    let resolveDelayedA!: (res: Response) => void;
+    let callIdx = 0;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return Promise.resolve(Response.json({ id: 'op-xtab-1', idempotencyKey: 'key-xtab-1', state: 'running' }));
+      }
+      return new Promise<Response>(resolve => { resolveDelayedA = resolve; });
+    });
+
+    // 1. Page A first confirms 'running' (populates pageA._receiptRuntimeStatus with non-terminal 'running')
+    await pageA._checkUnknownReceiptStatus('tab-a', receipt);
+    expect(pageA._receiptRuntimeStatus['key-xtab-1']?.checkedState).toBe('running');
+
+    // 2. Page A starts a second check that is delayed in flight
+    const delayedPromise = pageA._checkUnknownReceiptStatus('tab-a', receipt);
+
+    // 3. Meanwhile Page B confirms 'succeeded' and persists it into shared localStorage
+    const persisted = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
+    persisted.receipts[0] = {
+      ...persisted.receipts[0],
+      checkedState: 'succeeded',
+      checkedAt: '2026-12-14T08:00:00.000Z',
+      checkedDetail: '服务端状态：succeeded（操作号 op-xtab-1，核实时间 2026-12-14T08:00:00.000Z）',
+    };
+    localStorage.setItem(storageKey, JSON.stringify(persisted));
+
+    // 4. Page A's delayed 'running' arrives — MUST NOT overwrite 'succeeded' and MUST sync Page A to 'succeeded'
+    resolveDelayedA(Response.json({ id: 'op-xtab-1', idempotencyKey: 'key-xtab-1', state: 'running' }));
+    await delayedPromise;
+
+    const storedAfter = JSON.parse(localStorage.getItem(storageKey) ?? '{}').receipts[0];
+    expect(storedAfter.checkedState).toBe('succeeded');
+    expect(storedAfter.checkedAt).toBe('2026-12-14T08:00:00.000Z');
+    expect(pageA._receiptRuntimeStatus['key-xtab-1']?.checkedState).toBe('succeeded');
+    fetchSpy.mockRestore();
+  });
 });

@@ -1892,12 +1892,34 @@ export class SqlConsolePage extends LitElement {
       const persistedCurrent = this._readPersistedPendingState(caller.storageKey).receipts.find(
         r => r.operationId === receipt.operationId || (receipt.idempotencyKey && r.idempotencyKey === receipt.idempotencyKey),
       );
-      const knownState = this._receiptRuntimeStatus[runtimeKey]?.checkedState
-        ?? persistedCurrent?.checkedState
-        ?? receipt.checkedState;
+      const runtimeState = this._receiptRuntimeStatus[runtimeKey]?.checkedState;
+      const persistedState = persistedCurrent?.checkedState;
+      const alreadyTerminal = this._isTerminalOperationState(runtimeState)
+        || this._isTerminalOperationState(persistedState)
+        || this._isTerminalOperationState(receipt.checkedState);
       // Never allow a delayed non-terminal snapshot (e.g. running/pending/not_found)
-      // to overwrite an already confirmed terminal state (e.g. succeeded/failed).
-      if (this._isTerminalOperationState(knownState) && !this._isTerminalOperationState(checkedState)) {
+      // to overwrite an already confirmed terminal state from this tab OR another
+      // browser tab persisted in localStorage.
+      if (alreadyTerminal && !this._isTerminalOperationState(checkedState)) {
+        if (persistedCurrent && this._isTerminalOperationState(persistedState) && !this._isTerminalOperationState(runtimeState)) {
+          this._receiptRuntimeStatus = {
+            ...this._receiptRuntimeStatus,
+            [runtimeKey]: {
+              operationId: persistedCurrent.operationId,
+              checkedState: persistedCurrent.checkedState,
+              checkedDetail: persistedCurrent.checkedDetail,
+              checkedAt: persistedCurrent.checkedAt,
+            },
+          };
+          const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+          if (targetTab) {
+            const existing = this._getUnknownReceipts(targetTab, caller.storageKey);
+            targetTab.unknownReceipts = existing;
+            targetTab.unknownReceipt = existing[0] ?? null;
+            this.tabs = [...this.tabs];
+          }
+          this.requestUpdate();
+        }
         return;
       }
       const checkedAt = new Date().toISOString();
