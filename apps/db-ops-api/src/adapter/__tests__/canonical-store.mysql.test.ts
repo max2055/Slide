@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import { WebSocket, type WebSocketServer } from 'ws';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,6 +14,8 @@ import { dbConnection } from '../../db-connection.js';
 import { chatDatabaseService } from '../../chat-database-service.js';
 import { CanonicalStore } from '../canonical-store.js';
 import { DirectAdapter } from '../direct-adapter.js';
+import { legacySessionJsonlPath, stableCheckpointHash } from '../legacy-state-migration.js';
+import { runLegacyStateMaintenanceMigration } from '../legacy-state-migration-runner.js';
 
 const port = Number(process.env.AGENT_RUN_TEST_MYSQL_PORT);
 // Opt-in matches existing SQL qualifications; only a run with a real port is evidence.
@@ -343,6 +345,359 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     } finally {
       clients.forEach(client => client.terminate()); await Promise.all(pending);
       await Promise.all(adapters.map(adapter => adapter.dispose())); await rm(workspace, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('preserves active/newer checkpoints on repeat migration, rolls back atomically on checkpoint failure, maps db:<uid>:<sid> caches, and preserves cross-day timestamps (Round-13 P1-1/P1-2/P2-1)', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'slide-r13-legacy-'));
+    try {
+      // --- 1. P1-1c: Atomic rollback on checkpoint write failure, then clean retry ---
+      const atomicWs = join(workspace, 'atomic');
+      const taskKey = 'task-stopped-r13';
+      const taskFile = legacySessionJsonlPath(atomicWs, taskKey);
+      await mkdir(dirname(taskFile), { recursive: true });
+      const legacyCp = {
+        phase: 'response_ready',
+        runtime_request_key: 'legacy-req-1',
+        pendingToolCalls: [],
+        completedToolResults: [],
+      };
+      await writeFile(
+        taskFile,
+        [
+          JSON.stringify({ id: 'legacy_u1', role: 'user', content: 'What happened during backup?', timestamp: '2025-04-14T20:20:21.000Z' }),
+          JSON.stringify({ _type: 'session', __meta__: true, sessionKey: taskKey, metadata: { runtime_checkpoint: legacyCp }, canonical_version: 1 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      await pool.query(
+        `CREATE TRIGGER r13_simulate_cp_fault BEFORE UPDATE ON chat_sessions FOR EACH ROW
+         BEGIN
+           IF NEW.session_id = 'task-stopped-r13' AND JSON_EXTRACT(NEW.metadata, '$.canonicalRuntimeCheckpoint') IS NOT NULL THEN
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'R13_INJECTED_CHECKPOINT_FAULT';
+           END IF;
+         END`,
+      );
+      try {
+        await expect(runLegacyStateMaintenanceMigration({
+          workspace: atomicWs,
+          pool,
+          skipMemory: true,
+          markMigrated: true,
+          createMissingSessions: true,
+          ownerUserId: 7,
+        })).rejects.toThrow(/R13_INJECTED_CHECKPOINT_FAULT/);
+      } finally {
+        await pool.query('DROP TRIGGER IF EXISTS r13_simulate_cp_fault');
+      }
+
+      // Atomic rollback left 0 session rows, 0 message rows, and no migrated marker
+      const [sessAfterFail] = await pool.query<RowDataPacket[]>('SELECT COUNT(*) AS n FROM chat_sessions WHERE session_id = ?', [taskKey]);
+      const [msgAfterFail] = await pool.query<RowDataPacket[]>('SELECT COUNT(*) AS n FROM chat_messages WHERE session_id = ?', [taskKey]);
+      expect(Number(sessAfterFail[0].n)).toBe(0);
+      expect(Number(msgAfterFail[0].n)).toBe(0);
+      expect(await stat(`${taskFile}.migrated.json`).then(() => true, () => false)).toBe(false);
+
+      // Clean retry commits session + message + checkpoint atomically
+      const firstRun = await runLegacyStateMaintenanceMigration({
+        workspace: atomicWs,
+        pool,
+        skipMemory: true,
+        markMigrated: true,
+        createMissingSessions: true,
+        ownerUserId: 7,
+      });
+      expect(firstRun.verified).toBe(true);
+      expect(firstRun.sessions[0]?.result).toMatchObject({
+        found: true,
+        targetSessionId: taskKey,
+        checkpointMigrated: true,
+        checkpointDisposition: 'migrated',
+        verified: true,
+      });
+
+      // --- 2. P1-1a: Active awaiting_tools run is preserved on repeat CLI run ---
+      const activeRunId = randomUUID();
+      await pool.query(
+        `INSERT INTO agent_runs (id, actor_id, session_id, message_id, idempotency_key, state, expires_at)
+         VALUES (?, 7, ?, ?, ?, 'running', DATE_ADD(NOW(), INTERVAL 1 HOUR))`,
+        [activeRunId, taskKey, `run_${activeRunId}_user`, `idem-${activeRunId}`],
+      );
+      const livePendingCp = {
+        phase: 'awaiting_tools',
+        canonical_run_id: activeRunId,
+        runtime_request_key: createHash('sha256').update(`idem-${activeRunId}`).digest('hex'),
+        pendingToolCalls: [{ id: 'tc-live-1', type: 'function', function: { name: 'inspect_readonly', arguments: '{}' } }],
+        completedToolResults: [],
+      };
+      await store.saveCheckpoint(actor, taskKey, livePendingCp);
+
+      const repeatActive = await runLegacyStateMaintenanceMigration({
+        workspace: atomicWs,
+        pool,
+        skipMemory: true,
+        markMigrated: true,
+      });
+      expect(repeatActive.verified).toBe(true);
+      expect(repeatActive.sessions[0]?.result).toMatchObject({
+        skipped: true,
+        skipReason: 'already_imported_target_run_active',
+        checkpointDisposition: 'preserved_existing',
+        checkpointMigrated: false,
+        verified: true,
+      });
+      const cpAfterRepeatActive = (await chatDatabaseService.getSessionMetadata(actor, taskKey, 'append'))?.canonicalRuntimeCheckpoint as Record<string, unknown>;
+      expect(stableCheckpointHash(cpAfterRepeatActive)).toBe(stableCheckpointHash(livePendingCp));
+      expect(cpAfterRepeatActive.phase).toBe('awaiting_tools');
+      expect((cpAfterRepeatActive.pendingToolCalls as unknown[]).length).toBe(1);
+
+      // --- 3. P1-1b: Newer completed run checkpoint preserved on unchanged repeat, conflict fails closed on modified source ---
+      await pool.query("UPDATE agent_runs SET state = 'completed', finished_at = NOW() WHERE id = ?", [activeRunId]);
+      const newerCompletedCp = {
+        phase: 'response_ready',
+        canonical_run_id: activeRunId,
+        runtime_request_key: createHash('sha256').update(`idem-${activeRunId}`).digest('hex'),
+        pendingToolCalls: [],
+        completedToolResults: [],
+      };
+      await store.saveCheckpoint(actor, taskKey, newerCompletedCp);
+
+      const repeatCompleted = await runLegacyStateMaintenanceMigration({
+        workspace: atomicWs,
+        pool,
+        skipMemory: true,
+        markMigrated: true,
+      });
+      expect(repeatCompleted.verified).toBe(true);
+      expect(repeatCompleted.sessions[0]?.result).toMatchObject({
+        skipped: true,
+        skipReason: 'already_imported_target_checkpoint_advanced',
+        checkpointDisposition: 'preserved_existing',
+        verified: true,
+      });
+      const cpAfterRepeatCompleted = (await chatDatabaseService.getSessionMetadata(actor, taskKey, 'append'))?.canonicalRuntimeCheckpoint as Record<string, unknown>;
+      expect(stableCheckpointHash(cpAfterRepeatCompleted)).toBe(stableCheckpointHash(newerCompletedCp));
+
+      // Mutating the legacy source checkpoint causes a hash mismatch and MUST fail closed without overwriting MySQL
+      const mutatedLegacyCp = { ...legacyCp, runtime_request_key: 'legacy-req-mutated' };
+      await writeFile(
+        taskFile,
+        [
+          JSON.stringify({ id: 'legacy_u1', role: 'user', content: 'What happened during backup?', timestamp: '2025-04-14T20:20:21.000Z' }),
+          JSON.stringify({ _type: 'session', __meta__: true, sessionKey: taskKey, metadata: { runtime_checkpoint: mutatedLegacyCp }, canonical_version: 1 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await expect(runLegacyStateMaintenanceMigration({
+        workspace: atomicWs,
+        pool,
+        skipMemory: true,
+        markMigrated: true,
+      })).rejects.toThrow(/LEGACY_SESSION_CHECKPOINT_CONFLICT/);
+      const cpAfterConflict = (await chatDatabaseService.getSessionMetadata(actor, taskKey, 'append'))?.canonicalRuntimeCheckpoint as Record<string, unknown>;
+      expect(stableCheckpointHash(cpAfterConflict)).toBe(stableCheckpointHash(newerCompletedCp));
+
+      // --- 4. P1-2: Legacy actor cache `db:<userId>:<sessionId>` discovery, logical key lookup, owner & authority guards ---
+      const actorWs = join(workspace, 'actor-cache');
+      const actorCacheKey = 'db:7:owned';
+      const actorCacheFile = legacySessionJsonlPath(actorWs, actorCacheKey);
+      await mkdir(dirname(actorCacheFile), { recursive: true });
+      const ownedCompletedRunId = randomUUID();
+      await pool.query(
+        `INSERT INTO agent_runs (id, actor_id, session_id, message_id, idempotency_key, state, finished_at, expires_at)
+         VALUES (?, 7, 'owned', 'turn', ?, 'completed', NOW(), DATE_ADD(NOW(), INTERVAL 1 HOUR))`,
+        [ownedCompletedRunId, `idem-${ownedCompletedRunId}`],
+      );
+      await chatDatabaseService.addMessage(actor, 'owned', { messageId: `run_${ownedCompletedRunId}_assistant`, role: 'assistant', content: 'authoritative answer' });
+      const ownedAuthoritativeCp = {
+        phase: 'response_ready',
+        canonical_run_id: ownedCompletedRunId,
+        runtime_request_key: createHash('sha256').update(`idem-${ownedCompletedRunId}`).digest('hex'),
+        pendingToolCalls: [],
+      };
+      await store.saveCheckpoint(actor, 'owned', ownedAuthoritativeCp);
+      // Old DirectAdapter wrote only the cached user turn + old checkpoint under `db:7:owned`
+      await writeFile(
+        actorCacheFile,
+        [
+          JSON.stringify({ id: 'turn', role: 'user', content: 'inspect', timestamp: '2025-04-14T20:20:21.000Z' }),
+          JSON.stringify({ _type: 'session', __meta__: true, sessionKey: actorCacheKey, metadata: { runtime_checkpoint: legacyCp }, canonical_version: 1 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      // (a) Auto-discovery resolves `db:7:owned` -> logical `owned`, audits skip, preserves authoritative MySQL checkpoint & rows
+      const autoActor = await runLegacyStateMaintenanceMigration({
+        workspace: actorWs,
+        pool,
+        skipMemory: true,
+        markMigrated: true,
+      });
+      expect(autoActor.verified).toBe(true);
+      expect(autoActor.sessions[0]?.result).toMatchObject({
+        found: true,
+        sourceKey: actorCacheKey,
+        targetSessionId: 'owned',
+        ownerUserId: 7,
+        skipped: true,
+        skipReason: 'actor_cache_already_persisted',
+        checkpointDisposition: 'preserved_existing',
+        verified: true,
+      });
+      expect(await stat(`${actorCacheFile}.migrated.json`).then(() => true, () => false)).toBe(true);
+      const ownedPageAfter = await store.getPage(actor, 'owned');
+      expect(ownedPageAfter.messages.map(m => m.content)).toEqual(['inspect', 'second', 'authoritative answer']);
+      const ownedCpAfter = (await chatDatabaseService.getSessionMetadata(actor, 'owned', 'append'))?.canonicalRuntimeCheckpoint as Record<string, unknown>;
+      expect(stableCheckpointHash(ownedCpAfter)).toBe(stableCheckpointHash(ownedAuthoritativeCp));
+
+      // (b) Explicit logical `--session-key owned` resolves to `db:7:owned` rather than silent found=false
+      const logicalActor = await runLegacyStateMaintenanceMigration({
+        workspace: actorWs,
+        pool,
+        skipMemory: true,
+        markMigrated: true,
+        sessionKeys: ['owned'],
+      });
+      expect(logicalActor.verified).toBe(true);
+      expect(logicalActor.sessions[0]?.result).toMatchObject({
+        found: true,
+        sourceKey: actorCacheKey,
+        targetSessionId: 'owned',
+        skipped: true,
+        verified: true,
+      });
+
+      // (c) Auto-discovery with `--create-missing-sessions --owner-user-id 7` also succeeds with zero conflict
+      const createFlagActor = await runLegacyStateMaintenanceMigration({
+        workspace: actorWs,
+        pool,
+        skipMemory: true,
+        markMigrated: true,
+        createMissingSessions: true,
+        ownerUserId: 7,
+      });
+      expect(createFlagActor.verified).toBe(true);
+
+      // (d) Wrong owner (`db:8:owned`), unpersisted cache message, and orphan actor cache all fail closed
+      const wrongOwnerWs = join(workspace, 'wrong-owner');
+      const wrongOwnerFile = legacySessionJsonlPath(wrongOwnerWs, 'db:8:owned');
+      await mkdir(dirname(wrongOwnerFile), { recursive: true });
+      await writeFile(
+        wrongOwnerFile,
+        [
+          JSON.stringify({ id: 'turn', role: 'user', content: 'inspect' }),
+          JSON.stringify({ _type: 'session', __meta__: true, sessionKey: 'db:8:owned', metadata: {}, canonical_version: 1 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await expect(runLegacyStateMaintenanceMigration({ workspace: wrongOwnerWs, pool, skipMemory: true }))
+        .rejects.toThrow(/LEGACY_SESSION_OWNER_MISMATCH/);
+
+      const unpersistedWs = join(workspace, 'unpersisted-actor');
+      const unpersistedFile = legacySessionJsonlPath(unpersistedWs, 'db:7:owned');
+      await mkdir(dirname(unpersistedFile), { recursive: true });
+      await writeFile(
+        unpersistedFile,
+        [
+          JSON.stringify({ id: 'turn', role: 'user', content: 'inspect' }),
+          JSON.stringify({ id: 'uncommitted_msg', role: 'assistant', content: 'never committed to mysql' }),
+          JSON.stringify({ _type: 'session', __meta__: true, sessionKey: 'db:7:owned', metadata: {}, canonical_version: 1 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await expect(runLegacyStateMaintenanceMigration({ workspace: unpersistedWs, pool, skipMemory: true }))
+        .rejects.toThrow(/LEGACY_ACTOR_CACHE_UNPERSISTED_MESSAGES/);
+
+      const orphanWs = join(workspace, 'orphan-actor');
+      const orphanFile = legacySessionJsonlPath(orphanWs, 'db:7:missing-session');
+      await mkdir(dirname(orphanFile), { recursive: true });
+      await writeFile(
+        orphanFile,
+        [
+          JSON.stringify({ id: 'orphan_m1', role: 'user', content: 'orphan' }),
+          JSON.stringify({ _type: 'session', __meta__: true, sessionKey: 'db:7:missing-session', metadata: {}, canonical_version: 1 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await expect(runLegacyStateMaintenanceMigration({
+        workspace: orphanWs,
+        pool,
+        skipMemory: true,
+        createMissingSessions: true,
+        ownerUserId: 7,
+      })).rejects.toThrow(/LEGACY_ACTOR_SESSION_ORPHAN/);
+
+      // --- 5. P2-1: Cross-day message timestamps, last_message_at, ordering, and missing/invalid timestamp warnings ---
+      const timeWs = join(workspace, 'timestamps');
+      const timeKey = 'plain-cross-day-r13';
+      const timeFile = legacySessionJsonlPath(timeWs, timeKey);
+      await mkdir(dirname(timeFile), { recursive: true });
+      await writeFile(
+        timeFile,
+        [
+          JSON.stringify({ id: 'day1_user', role: 'user', content: 'What is the reporting schedule?', timestamp: '2025-04-14T20:20:21.000Z' }),
+          JSON.stringify({ id: 'day2_asst', role: 'assistant', content: 'Every Friday.', timestamp: '2025-04-15T07:12:26.000Z' }),
+          JSON.stringify({ id: 'missing_ts', role: 'user', content: 'Follow-up without time' }),
+          JSON.stringify({ id: 'bad_ts', role: 'assistant', content: 'Bad time format', timestamp: 'invalid-date-value' }),
+          JSON.stringify({ _type: 'session', __meta__: true, sessionKey: timeKey, metadata: {}, canonical_version: 1 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const timeRes = await runLegacyStateMaintenanceMigration({
+        workspace: timeWs,
+        pool,
+        skipMemory: true,
+        markMigrated: true,
+        createMissingSessions: true,
+        ownerUserId: 7,
+      });
+      expect(timeRes.verified).toBe(true);
+      expect(timeRes.sessions[0]?.result.warnings).toEqual([
+        'LEGACY_MESSAGE_TIMESTAMP_MISSING:missing_ts',
+        'LEGACY_MESSAGE_TIMESTAMP_INVALID:bad_ts',
+      ]);
+
+      // Remove legacy directory completely and read back purely from MySQL
+      await rm(join(timeWs, '.slide'), { recursive: true, force: true });
+      const timePage = await store.getPage(actor, timeKey);
+      expect(timePage.messages.slice(0, 2).map(m => ({ id: m.id, timestamp: m.timestamp }))).toEqual([
+        { id: 'day1_user', timestamp: '2025-04-14T20:20:21.000Z' },
+        { id: 'day2_asst', timestamp: '2025-04-15T07:12:26.000Z' },
+      ]);
+
+      // Verify clean cross-day session last_message_at without fallback rows
+      const cleanTimeWs = join(workspace, 'timestamps-clean');
+      const cleanTimeKey = 'plain-cross-day-clean-r13';
+      const cleanTimeFile = legacySessionJsonlPath(cleanTimeWs, cleanTimeKey);
+      await mkdir(dirname(cleanTimeFile), { recursive: true });
+      await writeFile(
+        cleanTimeFile,
+        [
+          JSON.stringify({ id: 'clean_day1', role: 'user', content: 'Day 1', timestamp: '2025-04-14T20:20:21.000Z' }),
+          JSON.stringify({ id: 'clean_day2', role: 'assistant', content: 'Day 2', timestamp: '2025-04-15T07:12:26.000Z' }),
+          JSON.stringify({ _type: 'session', __meta__: true, sessionKey: cleanTimeKey, metadata: {}, canonical_version: 1 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const cleanTimeRes = await runLegacyStateMaintenanceMigration({
+        workspace: cleanTimeWs,
+        pool,
+        skipMemory: true,
+        markMigrated: true,
+        createMissingSessions: true,
+        ownerUserId: 7,
+      });
+      expect(cleanTimeRes.verified).toBe(true);
+      expect(cleanTimeRes.sessions[0]?.result.warnings).toBeUndefined();
+      const [sessMetaRows] = await pool.query<RowDataPacket[]>(
+        "SELECT DATE_FORMAT(last_message_at, '%Y-%m-%d %H:%i:%s') AS last_fmt, message_count FROM chat_sessions WHERE session_id = ?",
+        [cleanTimeKey],
+      );
+      expect(sessMetaRows[0]).toMatchObject({ last_fmt: '2025-04-15 07:12:26', message_count: 2 });
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
     }
   }, 30_000);
 });

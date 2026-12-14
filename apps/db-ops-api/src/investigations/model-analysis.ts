@@ -62,8 +62,17 @@ const DIMENSION_CARDINALITY_AFTER = /^\s*(?:(?:个|条|组)\s*(?:[a-z0-9_.*-]+\s
 const POINT_COUNT_AFTER = /^\s*(?:个|条)?(?:有效|原始)?(?:采样点|观测点|样本点|数据点|点)/;
 const REMAINDER_BEFORE = /(?:其余|其他|剩余|另外)\s*$/;
 const UNIVERSAL_SERIES_CLAUSE = /(?:均|全部|全都|所有)/;
+const UNIVERSAL_POINT_COUNT_CLAUSE = /(?:均|全部|全都|所有|各库|各维|各序列|每个|每维|每条|per[\s-]?series|each)/i;
+const AGGREGATE_POINT_COUNT_BEFORE = /(?:共(?:计|返回|有|含)?|总(?:计|共|数)?|累计|合计|total)\s*$/i;
 const UNCERTAINTY_MARKER = /(?:未观测|不能确认|无法确认|尚待验证|未证实|缺乏.*证据|不足以确定)/;
 const FALSE_FLAG_CLAUSE = /(?:均为\s*false|为\s*false|=\s*false|:\s*false)/i;
+const EPOCH_MS_MIN = 946_684_800_000; // 2000-01-01T00:00:00.000Z
+const EPOCH_MS_MAX = 4_102_444_800_000; // 2100-01-01T00:00:00.000Z
+const TIMESTAMP_FIELD_KEY = /^(?:time|timestamp|observed_at|observedat|startedat|endedat|lastseenat|lastsuccessat|from|to|created_at|updated_at)$/i;
+
+function isEpochMsTimestamp(n: number): boolean {
+  return Number.isInteger(n) && n >= EPOCH_MS_MIN && n <= EPOCH_MS_MAX;
+}
 
 type FaultKind = 'lock' | 'timeout' | 'oom' | 'disk';
 const FAULT_PATTERNS: ReadonlyArray<{ kind: FaultKind; claim: RegExp; evidence: RegExp; keyPattern: RegExp }> = [
@@ -155,6 +164,7 @@ interface ObservedMetric {
   scopes: ReadonlyMap<string, string>;
   value: number;
   unit: string | undefined;
+  time?: number;
 }
 
 interface EvidenceProfile {
@@ -164,6 +174,7 @@ interface EvidenceProfile {
   metricDomains: Set<string>;
   observations: ObservedMetric[];
   numbers: Set<number>;
+  observedTimestampsMs: Set<number>;
   durationsMs: number[];
   bytes: number[];
   sessionsCount: number | null;
@@ -172,7 +183,8 @@ interface EvidenceProfile {
   waitersCounts: Set<number>;
   waitEdgesCount: number | null;
   waitEdgesCounts: Set<number>;
-  observedPointCounts: Set<number>;
+  seriesPointCounts: Map<string, Set<number>>;
+  metricTotalPointCounts: Map<string, Set<number>>;
   targets: Map<string, ScopedTargetInfo>;
 }
 
@@ -184,6 +196,7 @@ function createEmptyProfile(): EvidenceProfile {
     metricDomains: new Set<string>(),
     observations: [],
     numbers: new Set<number>(),
+    observedTimestampsMs: new Set<number>(),
     durationsMs: [],
     bytes: [],
     sessionsCount: null,
@@ -192,9 +205,20 @@ function createEmptyProfile(): EvidenceProfile {
     waitersCounts: new Set<number>(),
     waitEdgesCount: null,
     waitEdgesCounts: new Set<number>(),
-    observedPointCounts: new Set<number>(),
+    seriesPointCounts: new Map<string, Set<number>>(),
+    metricTotalPointCounts: new Map<string, Set<number>>(),
     targets: new Map<string, ScopedTargetInfo>(),
   };
+}
+
+function addCountToMap(map: Map<string, Set<number>>, key: string, count: number): void {
+  if (!Number.isInteger(count) || count <= 0) return;
+  let set = map.get(key);
+  if (!set) {
+    set = new Set<number>();
+    map.set(key, set);
+  }
+  set.add(count);
 }
 
 function getOrCreateTarget(profile: EvidenceProfile, rawName: string): ScopedTargetInfo {
@@ -340,10 +364,15 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
   const envelope = recordObject(raw);
   if (!envelope || envelope.success === false) return;
   const payload = recordObject(envelope.data) ?? envelope;
-  const add = (id: unknown, version: unknown, resource: unknown, dimensions: unknown, rawValue: unknown, unit: unknown, sourceId = id) => {
-    if (typeof id !== 'string' || !id) return;
-    const value = extractStructuredNumericValue(rawValue);
-    if (Number.isFinite(value)) recordMetricDomainsFromText(id.replace(/_/g, ' '), profile);
+  const parseObsTime = (rawTime: unknown): number | undefined => {
+    if (typeof rawTime === 'number' && Number.isFinite(rawTime)) return rawTime;
+    if (typeof rawTime === 'string' && rawTime.trim()) {
+      const ms = Date.parse(rawTime.trim());
+      if (Number.isFinite(ms)) return ms;
+    }
+    return undefined;
+  };
+  const buildSeriesKey = (id: string, resource: unknown, dimensions: unknown) => {
     const ref = recordObject(resource);
     const dims = Object.entries(recordObject(dimensions) ?? {})
       .sort(([a], [b]) => a.localeCompare(b));
@@ -354,21 +383,48 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
     for (const [name, label] of dims) {
       if (typeof label === 'string' && label) scope.set(`dimension:${name}`, label);
     }
+    return { scope, series: JSON.stringify([id.toLowerCase(), [...scope]]) };
+  };
+  const add = (
+    id: unknown,
+    version: unknown,
+    resource: unknown,
+    dimensions: unknown,
+    rawValue: unknown,
+    unit: unknown,
+    sourceId = id,
+    rawTime?: unknown,
+  ): string | null => {
+    if (typeof id !== 'string' || !id) return null;
+    const value = extractStructuredNumericValue(rawValue);
+    if (Number.isFinite(value)) recordMetricDomainsFromText(id.replace(/_/g, ' '), profile);
+    const { scope, series } = buildSeriesKey(id, resource, dimensions);
+    const time = parseObsTime(rawTime);
+    if (time !== undefined && isEpochMsTimestamp(time)) {
+      profile.observedTimestampsMs.add(time);
+    }
     profile.observations.push({
       id: id.toLowerCase(),
       sourceId: typeof sourceId === 'string' ? sourceId.toLowerCase() : id.toLowerCase(),
-      series: JSON.stringify([id.toLowerCase(), [...scope]]),
+      series,
       version: typeof version === 'string' ? version : undefined,
       scopes: scope,
       value,
       unit: typeof unit === 'string' ? unit : undefined,
+      ...(time !== undefined ? { time } : {}),
     });
+    return series;
   };
 
   // Keep unavailable named series, so their definitions cannot borrow numbers from another metric.
+  // Never push epoch-ms timestamps into `profile.numbers` (which uses 1e-4 float tolerance).
   const payloadWindow = recordObject(payload.window);
-  if (typeof payloadWindow?.from === 'number' && Number.isFinite(payloadWindow.from)) profile.numbers.add(payloadWindow.from);
-  if (typeof payloadWindow?.to === 'number' && Number.isFinite(payloadWindow.to)) profile.numbers.add(payloadWindow.to);
+  if (typeof payloadWindow?.from === 'number' && isEpochMsTimestamp(payloadWindow.from)) {
+    profile.observedTimestampsMs.add(payloadWindow.from);
+  }
+  if (typeof payloadWindow?.to === 'number' && isEpochMsTimestamp(payloadWindow.to)) {
+    profile.observedTimestampsMs.add(payloadWindow.to);
+  }
   for (const item of Array.isArray(payload.metrics) ? payload.metrics : []) {
     const definition = recordObject(item?.definition);
     if (payload.source === 'hertzbeat' && typeof item?.id === 'string') {
@@ -376,34 +432,50 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
       const readDimensions = (value: unknown) => typeof dimensionId === 'string' && typeof value === 'string' ? { [dimensionId]: value } : undefined;
       const usable = item.status === 'available' || item.status === 'partial';
       const before = profile.observations.length;
-      if (typeof item.time === 'number' && Number.isFinite(item.time)) profile.numbers.add(item.time);
+      const itemTime = parseObsTime(item.time);
+      if (itemTime !== undefined && isEpochMsTimestamp(itemTime)) {
+        profile.observedTimestampsMs.add(itemTime);
+      }
       for (const row of Array.isArray(item.rows) ? item.rows : []) {
-        add(item.id, undefined, payload.resource, readDimensions(row.dimension), usable ? row.value : null, item.unit);
+        add(item.id, undefined, payload.resource, readDimensions(row.dimension), usable ? row.value : null, item.unit, item.id, row.time ?? itemTime);
       }
       let totalMetricPoints = 0;
       for (const row of Array.isArray(item.series) ? item.series : []) {
         const pts = Array.isArray(row.points) ? row.points : [];
+        const rowDims = readDimensions(row.dimension);
+        const { series } = buildSeriesKey(item.id, payload.resource, rowDims);
         if (pts.length > 0) {
-          profile.observedPointCounts.add(pts.length);
+          addCountToMap(profile.seriesPointCounts, series, pts.length);
           totalMetricPoints += pts.length;
         }
         for (const point of pts) {
-          if (typeof point?.time === 'number' && Number.isFinite(point.time)) profile.numbers.add(point.time);
-          add(item.id, undefined, payload.resource, readDimensions(row.dimension), usable ? point.value : null, item.unit);
+          add(item.id, undefined, payload.resource, rowDims, usable ? point.value : null, item.unit, item.id, point?.time);
         }
       }
-      if (totalMetricPoints > 0) profile.observedPointCounts.add(totalMetricPoints);
-      if (before === profile.observations.length) add(item.id, undefined, payload.resource, undefined, null, item.unit);
+      if (totalMetricPoints > 0) {
+        addCountToMap(profile.metricTotalPointCounts, item.id.toLowerCase(), totalMetricPoints);
+      }
+      if (before === profile.observations.length) add(item.id, undefined, payload.resource, undefined, null, item.unit, item.id, itemTime);
       continue;
     }
     if (!definition) continue;
-    const series = Array.isArray(item.series) && item.series.length ? item.series : [{}];
-    for (const row of series) {
+    const seriesList = Array.isArray(item.series) && item.series.length ? item.series : [{}];
+    let totalBuckets = 0;
+    for (const row of seriesList) {
       const buckets = Array.isArray(row?.buckets) && row.buckets.length ? row.buckets : [{}];
+      const defId = typeof definition.id === 'string' ? definition.id : '';
+      if (defId && Array.isArray(row?.buckets) && row.buckets.length > 0) {
+        const { series } = buildSeriesKey(defId, payload.resource, row?.dimensions);
+        addCountToMap(profile.seriesPointCounts, series, row.buckets.length);
+        totalBuckets += row.buckets.length;
+      }
       for (const bucket of buckets) {
         add(definition.id, definition.semantic_version, payload.resource, row?.dimensions,
-          bucket?.value, bucket?.unit ?? definition.unit);
+          bucket?.value, bucket?.unit ?? definition.unit, definition.id, bucket?.time ?? bucket?.bucket_start);
       }
+    }
+    if (typeof definition.id === 'string' && totalBuckets > 0) {
+      addCountToMap(profile.metricTotalPointCounts, definition.id.toLowerCase(), totalBuckets);
     }
   }
   for (const row of Array.isArray(payload.observations) ? payload.observations : []) {
@@ -416,7 +488,7 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
       ? (bareId.includes('.') ? bareId : (Object.hasOwn(SERVER_LEGACY_METRIC_ALIASES, bareId) ? SERVER_LEGACY_METRIC_ALIASES[bareId] : row.metricId))
       : row.metricId;
     const unit = id.endsWith('_percent') ? '%' : undefined;
-    add(id, undefined, resource, row.dimensions, row.value, unit, row.metricId);
+    add(id, undefined, resource, row.dimensions, row.value, unit, row.metricId, row.time ?? row.observed_at);
   }
   const serverId = recordObject(envelope.details)?.server_id;
   if (typeof serverId === 'number') {
@@ -514,6 +586,10 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
       continue;
     }
     if (typeof val === 'number' && Number.isFinite(val)) {
+      if (TIMESTAMP_FIELD_KEY.test(lowerKey) && isEpochMsTimestamp(val)) {
+        profile.observedTimestampsMs.add(val);
+        continue;
+      }
       profile.numbers.add(val);
       localTarget?.numbers.push(val);
       if (/(?:_ms|latency_ms|duration_ms|elapsed_ms)$/i.test(lowerKey)) {
@@ -668,6 +744,7 @@ function mergeProfiles(entries: readonly EvidenceProfile[]): EvidenceProfile {
     for (const d of entry.metricDomains) merged.metricDomains.add(d);
     merged.observations.push(...entry.observations);
     for (const n of entry.numbers) merged.numbers.add(n);
+    for (const ts of entry.observedTimestampsMs) merged.observedTimestampsMs.add(ts);
     merged.durationsMs.push(...entry.durationsMs);
     merged.bytes.push(...entry.bytes);
     if (entry.sessionsCount !== null) {
@@ -685,7 +762,12 @@ function mergeProfiles(entries: readonly EvidenceProfile[]): EvidenceProfile {
       merged.waitEdgesCounts.add(entry.waitEdgesCount);
     }
     for (const e of entry.waitEdgesCounts) merged.waitEdgesCounts.add(e);
-    for (const p of entry.observedPointCounts) merged.observedPointCounts.add(p);
+    for (const [seriesId, counts] of entry.seriesPointCounts.entries()) {
+      for (const c of counts) addCountToMap(merged.seriesPointCounts, seriesId, c);
+    }
+    for (const [metricId, counts] of entry.metricTotalPointCounts.entries()) {
+      for (const c of counts) addCountToMap(merged.metricTotalPointCounts, metricId, c);
+    }
     for (const [name, info] of entry.targets.entries()) {
       const target = getOrCreateTarget(merged, name);
       for (const f of info.positiveFaults) target.positiveFaults.add(f);
@@ -746,8 +828,10 @@ function hasUnrecognizedTargetSubject(clause: string, metricIndex: number): bool
 }
 
 function isGroundedInPool(n: number, pool: readonly number[], isPercent: boolean): boolean {
+  // Never allow relative tolerance (1e-4 ≈ 49.9h) on epoch-millisecond timestamps.
+  const requireExact = !isPercent && isEpochMsTimestamp(n);
   for (const observed of pool) {
-    if (approxEqual(n, observed)) return true;
+    if (requireExact ? n === observed : approxEqual(n, observed)) return true;
   }
   if (isPercent && pool.length >= 2) {
     const values = pool.filter(v => v > 0);
@@ -822,11 +906,119 @@ interface InheritedMetricContext {
   scopes?: Map<string, string>;
 }
 
+interface PointTimeRef {
+  index: number;
+  end: number;
+  kind: 'iso' | 'utc_hm' | 'epoch_ms' | 'date_only';
+  epochMs?: number;
+  matchesSampleTime: (sampleMs: number) => boolean;
+}
+
+function extractPointTimeRefs(clause: string): PointTimeRef[] {
+  const refs: PointTimeRef[] = [];
+  const rangeSpans: Array<{ start: number; end: number }> = [];
+  const timeRangeRegex = /(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\s*(?:[–—~]|至|到|-(?=\s*\d{2}:|\s*\d{4}-))\s*(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?/g;
+  for (const m of clause.matchAll(timeRangeRegex)) {
+    rangeSpans.push({ start: m.index, end: m.index + m[0].length });
+  }
+  const epochRangeRegex = /(?<!\d)\d{13}(?!\d)\s*(?:[–—~-]|至|到)\s*(?<!\d)\d{13}(?!\d)/g;
+  for (const m of clause.matchAll(epochRangeRegex)) {
+    rangeSpans.push({ start: m.index, end: m.index + m[0].length });
+  }
+  const inRange = (start: number, end: number) =>
+    rangeSpans.some(span => start >= span.start && end <= span.end);
+
+  const isoSpans: Array<{ start: number; end: number }> = [];
+  const isoRegex = /(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})/g;
+  for (const m of clause.matchAll(isoRegex)) {
+    const start = m.index;
+    const end = start + m[0].length;
+    isoSpans.push({ start, end });
+    if (inRange(start, end)) continue;
+    const parsedMs = Date.parse(m[0].replace(' ', 'T'));
+    if (!Number.isFinite(parsedMs)) continue;
+    const hasSeconds = Boolean(m[4]);
+    const hasMillis = Boolean(m[5]);
+    refs.push({
+      index: start,
+      end,
+      kind: 'iso',
+      epochMs: parsedMs,
+      matchesSampleTime: (sampleMs: number) => {
+        if (hasMillis) return sampleMs === parsedMs;
+        if (hasSeconds) return Math.floor(sampleMs / 1000) === Math.floor(parsedMs / 1000);
+        return Math.floor(sampleMs / 60_000) === Math.floor(parsedMs / 60_000);
+      },
+    });
+  }
+
+  const utcHmRegex = /\b(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?Z\b/g;
+  for (const m of clause.matchAll(utcHmRegex)) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (inRange(start, end) || isoSpans.some(span => start >= span.start && end <= span.end)) continue;
+    const hour = Number(m[1]);
+    const minute = Number(m[2]);
+    const hasSeconds = Boolean(m[3]);
+    const second = hasSeconds ? Number(m[3]) : 0;
+    const hasMillis = Boolean(m[4]);
+    const millis = hasMillis ? Number(m[4].padEnd(3, '0').slice(0, 3)) : 0;
+    if (hour > 23 || minute > 59 || second > 59) continue;
+    refs.push({
+      index: start,
+      end,
+      kind: 'utc_hm',
+      matchesSampleTime: (sampleMs: number) => {
+        const d = new Date(sampleMs);
+        if (d.getUTCHours() !== hour || d.getUTCMinutes() !== minute) return false;
+        if (hasSeconds && d.getUTCSeconds() !== second) return false;
+        if (hasMillis && d.getUTCMilliseconds() !== millis) return false;
+        return true;
+      },
+    });
+  }
+
+  const epochRegex = /(?<!\d)(\d{13})(?!\d)/g;
+  for (const m of clause.matchAll(epochRegex)) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (inRange(start, end)) continue;
+    const epochMs = Number(m[1]);
+    if (!isEpochMsTimestamp(epochMs)) continue;
+    refs.push({
+      index: start,
+      end,
+      kind: 'epoch_ms',
+      epochMs,
+      matchesSampleTime: (sampleMs: number) => sampleMs === epochMs,
+    });
+  }
+
+  const dateOnlyRegex = /\b(\d{4}-\d{2}-\d{2})\b/g;
+  for (const m of clause.matchAll(dateOnlyRegex)) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (inRange(start, end) || isoSpans.some(span => start >= span.start && end <= span.end)) continue;
+    const datePrefix = m[1];
+    refs.push({
+      index: start,
+      end,
+      kind: 'date_only',
+      matchesSampleTime: (sampleMs: number) => new Date(sampleMs).toISOString().startsWith(datePrefix),
+    });
+  }
+
+  refs.sort((a, b) => a.index - b.index);
+  return refs;
+}
+
 // Return the positions of grounded numeric assertions. Once a clause names a metric,
 // its numbers must come from that metric and series, never the receipt's general number pool.
 function matchMetricAssertions(
   clause: string,
   samples: readonly ObservedMetric[],
+  seriesPointCounts: ReadonlyMap<string, ReadonlySet<number>>,
+  metricTotalPointCounts: ReadonlyMap<string, ReadonlySet<number>>,
   inherited?: InheritedMetricContext,
   outScopes?: Map<string, string>,
 ): Set<number> | null {
@@ -883,6 +1075,7 @@ function matchMetricAssertions(
     dimensionKeys.add('dimension:cpu');
   }
   const scopeHits = findMentionedTargets(clause, scopes, true);
+  const pointTimeRefs = extractPointTimeRefs(clause);
   const numericText = withoutTimeAndVersion(clause).split('');
   for (const { index, end } of scopeHits) numericText.fill(' ', index, end);
   for (const { index, end } of chineseResourceHits) numericText.fill(' ', index, end);
@@ -895,32 +1088,64 @@ function matchMetricAssertions(
   const values = [...numericText.join('').matchAll(/(?<![\w.:/-])(-?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?))(?:\s*(%|(?:[TGMK]i?B|bit|By|byte[s]?|B|count)\/s|次\s*[/／]\s*秒|次每秒|count|ms|毫秒|seconds?|secs?|s|秒|minutes?|mins?|min|分钟|[TGMK]i?B|By|bytes|B))?(?![\w:/-]|\.\d)/gi)]
     .filter(m => !alertMetaSpans.some(span => m.index >= span.start && m.index < span.end))
     .filter(m => {
-      // Epoch-millisecond timestamps (>= 1e12) are verified in Step 6 against observed timestamps, not as metric values.
-      if (!m[2] && /^\d{13}$/.test(m[1])) return false;
+      // Epoch-millisecond timestamps are verified jointly as PointTimeRef or via exact observedTimestampsMs.
+      if (!m[2] && /^\d{13}$/.test(m[1]) && isEpochMsTimestamp(Number(m[1]))) return false;
       return true;
     });
   const respectively = /分别|依次|respectively/i.test(clause);
   const isUniversalSeries = UNIVERSAL_SERIES_CLAUSE.test(clause);
+  const isUniversalPointCount = UNIVERSAL_POINT_COUNT_CLAUSE.test(clause);
   const isRemainderClause = /(?:其余|其他|剩余|另外)/.test(clause);
   const isPeakClause = /(?:峰值|最高|最大|peak|max)/i.test(clause);
-  const matchingSeriesForValue = (candidates: readonly ObservedMetric[], val: number, unit: string): Set<string> => {
-    if (isPeakClause) {
-      const bySeries = new Map<string, ObservedMetric[]>();
-      for (const s of candidates) {
-        const list = bySeries.get(s.series) ?? [];
-        list.push(s);
-        bySeries.set(s.series, list);
-      }
-      const matched = new Set<string>();
-      for (const [seriesId, list] of bySeries) {
-        let maxSample = list[0];
-        for (const item of list) if (item.value > maxSample.value) maxSample = item;
-        if (matchesMetricValue(maxSample, val, unit)) matched.add(seriesId);
-      }
-      return matched;
+
+  const filterSeriesCandidates = (
+    seriesSamples: readonly ObservedMetric[],
+    val: number,
+    unit: string,
+    requirePeak: boolean,
+    attachedTimes: readonly PointTimeRef[],
+  ): ObservedMetric[] => {
+    const finiteSamples = seriesSamples.filter(s => Number.isFinite(s.value));
+    if (finiteSamples.length === 0) return [];
+    let maxVal = -Infinity;
+    if (requirePeak) {
+      for (const s of finiteSamples) if (s.value > maxVal) maxVal = s.value;
     }
-    return new Set(candidates.filter(s => matchesMetricValue(s, val, unit)).map(s => s.series));
+    const hasObservedTimes = finiteSamples.some(s => s.time !== undefined);
+    const activeTimeRefs = hasObservedTimes ? attachedTimes : [];
+    return finiteSamples.filter(s => {
+      if (!matchesMetricValue(s, val, unit)) return false;
+      if (requirePeak && !approxEqual(s.value, maxVal)) return false;
+      if (activeTimeRefs.length > 0) {
+        if (s.time === undefined) return false;
+        if (!activeTimeRefs.every(ref => ref.matchesSampleTime(s.time!))) return false;
+      }
+      return true;
+    });
   };
+
+  const matchingSeriesForValue = (
+    candidates: readonly ObservedMetric[],
+    val: number,
+    unit: string,
+    requirePeak: boolean,
+    attachedTimes: readonly PointTimeRef[],
+  ): Set<string> => {
+    const bySeries = new Map<string, ObservedMetric[]>();
+    for (const s of candidates) {
+      const list = bySeries.get(s.series) ?? [];
+      list.push(s);
+      bySeries.set(s.series, list);
+    }
+    const matched = new Set<string>();
+    for (const [seriesId, list] of bySeries) {
+      if (filterSeriesCandidates(list, val, unit, requirePeak, attachedTimes).length > 0) {
+        matched.add(seriesId);
+      }
+    }
+    return matched;
+  };
+
   let statedRemainderCount: number | null = null;
   for (const [ordinal, m] of values.entries()) {
     const anchor = respectively && anchors.length === values.length ? anchors[ordinal]
@@ -947,13 +1172,57 @@ function matchMetricAssertions(
     const distinctSeries = new Set(candidates.map(s => s.series));
     const parsedNum = parseNumericToken(m[1]);
     const tokenEnd = m.index + m[0].length;
+    const prevValEnd = ordinal > 0 ? values[ordinal - 1].index + values[ordinal - 1][0].length : 0;
+    const nextValStart = ordinal + 1 < values.length ? values[ordinal + 1].index : clause.length;
+
+    // 1. Series-scoped sample-point counts (never borrow counts across dimensions).
     if (!m[2] && Number.isInteger(parsedNum) && parsedNum > 0 && POINT_COUNT_AFTER.test(clause.slice(tokenEnd))) {
-      // Sample-point counts (e.g. "各库仅 2 个采样点", "仅返回 5 个观测点") are validated in Step 6 against observedPointCounts.
-      continue;
+      const hasDimensionScope = [...selectedScopes.keys()].some(k => k.startsWith('dimension:'));
+      const prefixBeforeCount = clause.slice(Math.max(0, m.index - 12), m.index);
+      const isExplicitAggregate = !hasDimensionScope && !isUniversalPointCount
+        && AGGREGATE_POINT_COUNT_BEFORE.test(prefixBeforeCount);
+      if (distinctSeries.size === 1) {
+        const seriesId = [...distinctSeries][0];
+        if (!seriesPointCounts.get(seriesId)?.has(parsedNum)) return null;
+        accepted.add(m.index);
+        continue;
+      }
+      if (distinctSeries.size > 1) {
+        if (statedRemainderCount !== null) {
+          let matchingCount = 0;
+          for (const seriesId of distinctSeries) {
+            if (seriesPointCounts.get(seriesId)?.has(parsedNum)) matchingCount += 1;
+          }
+          if (matchingCount === statedRemainderCount) {
+            accepted.add(m.index);
+            continue;
+          }
+          return null;
+        }
+        if (isUniversalPointCount) {
+          const allMatch = [...distinctSeries].every(seriesId => seriesPointCounts.get(seriesId)?.has(parsedNum));
+          if (allMatch) {
+            accepted.add(m.index);
+            continue;
+          }
+          return null;
+        }
+        if (isExplicitAggregate) {
+          const matchedMetricIds = new Set(candidates.map(s => s.id));
+          if (matchedMetricIds.size === 1) {
+            const metricId = [...matchedMetricIds][0];
+            if (metricTotalPointCounts.get(metricId)?.has(parsedNum)) {
+              accepted.add(m.index);
+              continue;
+            }
+          }
+          return null;
+        }
+      }
+      return null;
     }
-    // Allow grounded dimension/series cardinality counts (e.g. "返回50个库维度", "其余49个返回维度峰值均为4").
-    // If no scope preceded the cardinality token, count across all series for the anchor metric
-    // rather than inheriting a single dimension named later in the same clause (e.g. "返回50个库维度：db_orders_17 峰值16").
+
+    // 2. Grounded dimension/series cardinality counts (e.g. "返回50个库维度", "其余49个返回维度峰值均为4").
     if (!m[2] && Number.isInteger(parsedNum) && parsedNum > 0 && DIMENSION_CARDINALITY_AFTER.test(clause.slice(tokenEnd))) {
       const hasPrecedingScope = scopeHits.some(hit => hit.index <= m.index);
       const countCandidates = hasPrecedingScope ? candidates : samples.filter(sample => anchor.matches(sample.id));
@@ -966,7 +1235,15 @@ function matchMetricAssertions(
       if (isRemainder && parsedNum < countSeries.size) {
         const laterValueMatches = values.slice(ordinal + 1).some(next => {
           const nv = parseNumericToken(next[1]);
-          const matchedSeries = matchingSeriesForValue(countCandidates, nv, next[2] ?? '');
+          const nextEnd = next.index + next[0].length;
+          if (!next[2] && Number.isInteger(nv) && nv > 0 && POINT_COUNT_AFTER.test(clause.slice(nextEnd))) {
+            let matchingCount = 0;
+            for (const seriesId of countSeries) {
+              if (seriesPointCounts.get(seriesId)?.has(nv)) matchingCount += 1;
+            }
+            return matchingCount === parsedNum;
+          }
+          const matchedSeries = matchingSeriesForValue(countCandidates, nv, next[2] ?? '', isPeakClause, []);
           return matchedSeries.size === parsedNum || (!isPeakClause && matchedSeries.size >= parsedNum);
         });
         if (laterValueMatches) {
@@ -976,17 +1253,45 @@ function matchMetricAssertions(
         }
       }
     }
+
     if (new Set(candidates.flatMap(s => s.version ? [s.version] : [])).size > 1) return null;
+
+    // 3. Collect explicit point-in-time references bound to this metric value assertion.
+    const attachedTimes = pointTimeRefs.filter(ref => {
+      if (ref.index >= prevValEnd && ref.end <= m.index) return true;
+      if (ref.index >= tokenEnd && ref.end <= nextValStart) {
+        const between = clause.slice(tokenEnd, ref.index);
+        // Attach trailing parenthetical/labeled timestamps such as "峰值 16（epoch ms 1795926300000）".
+        if (!/[，；;、]/.test(between) && between.length <= 24) return true;
+      }
+      return false;
+    });
+
+    const localPrefix = clause.slice(prevValEnd, m.index);
+    const localSuffix = clause.slice(tokenEnd, Math.min(nextValStart, tokenEnd + 12));
+    const localIsMinOrAvg = /(?:最低|最小|平均|均值|min|avg)/i.test(localPrefix);
+    const localIsPeak = !localIsMinOrAvg && (
+      /(?:峰值|最高|最大|peak|max)/i.test(localPrefix)
+      || /^\s*(?:为|的)?(?:峰值|最高|最大)/.test(localSuffix)
+    );
+
     if (distinctSeries.size === 1) {
-      if (!candidates.some(s => matchesMetricValue(s, parsedNum, m[2] ?? ''))) return null;
+      const matched = filterSeriesCandidates(candidates, parsedNum, m[2] ?? '', localIsPeak, attachedTimes);
+      if (matched.length === 0) return null;
       accepted.add(m.index);
+      for (const ref of attachedTimes) {
+        if (ref.kind === 'epoch_ms') accepted.add(ref.index);
+      }
       continue;
     }
     if (distinctSeries.size > 1 && (isUniversalSeries || statedRemainderCount !== null)) {
-      const matchedSeries = matchingSeriesForValue(candidates, parsedNum, m[2] ?? '');
+      const matchedSeries = matchingSeriesForValue(candidates, parsedNum, m[2] ?? '', localIsPeak || isPeakClause, attachedTimes);
       if (matchedSeries.size === distinctSeries.size
-        || (statedRemainderCount !== null && (matchedSeries.size === statedRemainderCount || (!isPeakClause && matchedSeries.size >= statedRemainderCount)))) {
+        || (statedRemainderCount !== null && (matchedSeries.size === statedRemainderCount || (!(localIsPeak || isPeakClause) && matchedSeries.size >= statedRemainderCount)))) {
         accepted.add(m.index);
+        for (const ref of attachedTimes) {
+          if (ref.kind === 'epoch_ms') accepted.add(ref.index);
+        }
         continue;
       }
     }
@@ -1022,14 +1327,33 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       }
       if (UNCERTAINTY_MARKER.test(clause)) continue;
       const clauseScopes = new Map<string, string>();
-      let scopedNumbers = matchMetricAssertions(clause, merged.observations, undefined, clauseScopes);
+      let scopedNumbers = matchMetricAssertions(
+        clause,
+        merged.observations,
+        merged.seriesPointCounts,
+        merged.metricTotalPointCounts,
+        undefined,
+        clauseScopes,
+      );
       if (!scopedNumbers) return true;
       if (ownAnchors.length === 0) {
         const fallbackCtx = inheritedContext ?? uniqueMetricContext;
         if (fallbackCtx) {
-          const inheritedMatch = matchMetricAssertions(clause, merged.observations, fallbackCtx, clauseScopes);
+          const inheritedMatch = matchMetricAssertions(
+            clause,
+            merged.observations,
+            merged.seriesPointCounts,
+            merged.metricTotalPointCounts,
+            fallbackCtx,
+            clauseScopes,
+          );
           if (inheritedMatch && inheritedMatch.size > 0) {
             scopedNumbers = inheritedMatch;
+            if (!inheritedContext && clauseScopes.size > 0) {
+              inheritedContext = { ...fallbackCtx, scopes: new Map(clauseScopes) };
+            }
+          } else if (inheritedMatch === null && inheritedContext) {
+            return true;
           }
         }
       }
@@ -1201,8 +1525,12 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       if (scopedNumbers.has(matchStart) || scopedNumbers.has(matchStart - 1) && scrubbed[matchStart - 1] === '-') continue;
       if (!isPct && Number.isInteger(n) && observedSeriesCounts.has(n)
         && DIMENSION_CARDINALITY_AFTER.test(clause.slice(matchStart + m[0].length))) continue;
-      if (!isPct && Number.isInteger(n) && merged.observedPointCounts.has(n)
-        && POINT_COUNT_AFTER.test(clause.slice(matchStart + m[0].length))) continue;
+      if (!isPct && merged.observations.length > 0
+        && POINT_COUNT_AFTER.test(clause.slice(matchStart + m[0].length))) return true;
+      if (!isPct && isEpochMsTimestamp(n)) {
+        if (!merged.observedTimestampsMs.has(n)) return true;
+        continue;
+      }
       const beforeChar = matchStart > 0 ? scrubbed[matchStart - 1] : '';
       if (beforeChar === '/' && matchStart >= 2 && /[a-zA-Z_-]/.test(scrubbed[matchStart - 2])) continue;
       const owner = resolveOwner(matchStart, i, remainingNums.length);
