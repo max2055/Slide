@@ -8,7 +8,7 @@
  *   AgentRunner — LLM ↔ Tool execution loop with 6 key mechanisms
  *   ToolRegistry — dynamic tool registration, validation, and execution
  *   Session — per-conversation state container
- *   SessionManager — JSONL-persisted session store
+ *   InMemorySessionStore — zero-I/O detached session store (canonical store is MySQL)
  *   SkillsLoader — workspace skills discovery and loading
  *   MemoryStore — persistent memory context
  *   ContextBuilder — system prompt assembly from bootstrap files + memory + skills
@@ -52,9 +52,9 @@ export type { StreamingLimits, StreamingMetrics } from './runtime/streaming-coor
 export { createTurnState, transition, snapshotTurnState, restoreTurnState } from './runtime/turn-state.js';
 export type { TurnState } from './runtime/turn-state.js';
 export type { TurnPhase, RunControl, RuntimeStateSnapshot } from './runtime/contracts.js';
-export { Session, SessionManager, InMemorySessionStore, AutoCompact } from "./session.js";
+export { Session, InMemorySessionStore, AutoCompact } from "./session.js";
 export { checkpointFacts } from './runtime/checkpoint.js';
-export type { SessionEntry, SessionMetadata, SessionData, SessionManagerOptions, SessionStore, AutoCompactOptions } from "./session.js";
+export type { SessionEntry, SessionMetadata, SessionData, SessionStoreOptions, SessionStore, AutoCompactOptions } from "./session.js";
 export { SkillsLoader } from "./skills.js";
 export type { Skill, SkillMeta } from "./skills.js";
 export { MemoryStore } from "./memory.js";

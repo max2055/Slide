@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_RETRIEVAL_LIMITS, memoryReferenceTokens } from '../memory-retrieval.js';
 import { ContextBuilder } from '../context.js';
-import { SessionManager, AutoCompact } from '../session.js';
+import { InMemorySessionStore, AutoCompact } from '../session.js';
 import { AgentRunner, NoopHook } from '../runner.js';
 import { ToolRegistry } from '../tool-registry.js';
 import { projectContextBlocks } from '../context-block.js';
@@ -64,7 +64,7 @@ it('memory is reference data; byte-identical user, request time and two recovery
   }
   expect(requests[1].some(m => String(m.content).includes('previous response was empty'))).toBe(true);
   expect(requests[3].some(m => String(m.content).includes('previous response was empty'))).toBe(false);
-  const session = new SessionManager(workspace).getOrCreate('facts');
+  const session = new InMemorySessionStore().getOrCreate('facts');
   session.addMessage('user', text);
   const before = session.canonicalHash();
   session.appendFacts(initial.filter(m => m.source) as any);
@@ -76,20 +76,18 @@ it('memory is reference data; byte-identical user, request time and two recovery
 });
 
 it('cold migration replaces only identified legacy summaries and preserves unknown policy and source records', async () => {
-  const workspace = dir();
-  let manager = new SessionManager(workspace);
-  fs.mkdirSync(path.join(workspace, '.slide', 'sessions'), { recursive: true });
-  const file = path.join(workspace, '.slide', 'sessions', manager.safeKey('legacy') + '.jsonl');
+  const manager = new InMemorySessionStore();
   const policy = 'Previous conversation summary:\nThis is a legitimate policy unrelated to old text';
-  fs.writeFileSync(file, [
+  const legacyRaw = [
     { role: 'system', content: policy }, { role: 'user', content: 'goal' },
     { role: 'system', content: 'Previous conversation summary:\nold' },
     { role: 'system', content: 'Previous conversation summary (last active 2026-09-30T00:00:00.000Z):\nold' },
     { __meta__: true, metadata: { _last_summary: 'old' }, sessionKey: 'legacy' },
-  ].map(value => JSON.stringify(value)).join('\n'));
+  ].map(value => JSON.stringify(value)).join('\n');
+  manager.importSnapshot('legacy', legacyRaw);
   let baseline: string | undefined;
   for (let i = 0; i < 3; i++) {
-    manager = new SessionManager(workspace);
+    manager.invalidate('legacy');
     const session = manager.getOrCreate('legacy');
     baseline ??= session.canonicalHash();
     expect(session.canonicalHash()).toBe(baseline);
@@ -103,21 +101,22 @@ it('cold migration replaces only identified legacy summaries and preserves unkno
 });
 
 it('two generations of session summary survive restart with original sources; mutations and deletion fail', async () => {
-  const workspace = dir(); let manager = new SessionManager(workspace);
+  const manager = new InMemorySessionStore();
   let session = manager.getOrCreate('generations');
   session.addMessage('user', 'first'); session.addMessage('assistant', 'done');
   const firstIds = session.messages.map(m => m.id);
   new AutoCompact().compactSession(session, 'first summary');
   const first = structuredClone(session.metadata.context_summary!);
   await manager.save(session);
-  manager = new SessionManager(workspace); session = manager.getOrCreate('generations');
+  manager.invalidate('generations'); session = manager.getOrCreate('generations');
   session.addMessage('user', 'second');
   const hash = session.canonicalHash();
   new AutoCompact().compactSession(session, 'second summary');
   expect(session.canonicalHash()).toBe(hash);
   expect(session.metadata.context_summary).toMatchObject({ generation: 2, provenance: 'original', sourceIds: [...firstIds, session.messages[2].id], previousSummary: { generation: 1, sourceHash: first.sourceHash } });
   await manager.save(session);
-  session = new SessionManager(workspace).getOrCreate('generations');
+  manager.invalidate('generations');
+  session = manager.getOrCreate('generations');
   session.getHistory();
   session.messages[0].content = 'tampered';
   expect(() => session.getHistory()).toThrow('SUMMARY_SOURCE_CHANGED');

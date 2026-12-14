@@ -91,7 +91,10 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
   }
   private async prior(c:PoolConnection,actor:ActorContext,id:string,kind:string,key:string,command:unknown) {
     if(typeof key!=='string'||!key.trim()||Buffer.byteLength(key)>255)throw invalidObservation();
-    const [row]=await observationRows(c,'SELECT * FROM investigation_workflow_receipts WHERE investigation_id=? AND actor_id=? AND kind=? AND idempotency_key=? FOR UPDATE',[id,actor.userId,kind,Buffer.from(key)]);
+    // Safe non-locking read: the enclosing transaction() already holds investigations(id) FOR UPDATE
+    // BEFORE establishing its REPEATABLE READ snapshot, preventing same-investigation races while
+    // eliminating cross-investigation InnoDB gap locks on uq_investigation_workflow_key.
+    const [row]=await observationRows(c,'SELECT * FROM investigation_workflow_receipts WHERE investigation_id=? AND actor_id=? AND kind=? AND idempotency_key=?',[id,actor.userId,kind,Buffer.from(key)]);
     if(!row)return null;if(row.command_hash!==evidenceHash(command))throw new InvestigationStoreError('IDEMPOTENCY_PAYLOAD_MISMATCH');
     // The enclosing transaction rechecks CURRENT complete scope before any receipt.
     const value=decode(row.payload) as WorkflowReceipt;
@@ -256,7 +259,7 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
        WHERE i.instance_id IN (${placeholders})
          AND i.state = 'succeeded'
          AND (o.state IS NULL OR o.state = 'succeeded')
-         AND (idb.investigation_id IS NULL OR idb.investigation_id = ?)
+         AND (idb.operation_id IS NULL OR (idb.status = 'bound' AND idb.investigation_id = ?))
          ${ownershipFilter}
        ORDER BY i.updated_at DESC
        LIMIT 20`,
@@ -687,14 +690,19 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
               // Current-read locking check on the atomic exclusive binding table (PRIMARY KEY operation_id).
               const [existingBinding] = await observationRows(
                 c,
-                'SELECT investigation_id FROM investigation_disposal_bindings WHERE operation_id = ? FOR UPDATE',
+                'SELECT investigation_id, status FROM investigation_disposal_bindings WHERE operation_id = ? FOR UPDATE',
                 [command.disposalOperationId],
               );
               if (existingBinding) {
-                existingSqlBindingOwner = String(existingBinding.investigation_id);
-                if (existingSqlBindingOwner !== id) {
-                  addGap('DISPOSAL_ALREADY_BOUND_OTHER_INVESTIGATION');
+                if (String(existingBinding.status ?? 'bound') === 'conflict') {
+                  addGap('DISPOSAL_BINDING_CONFLICT');
                   disposalEligible = false;
+                } else {
+                  existingSqlBindingOwner = String(existingBinding.investigation_id);
+                  if (existingSqlBindingOwner !== id) {
+                    addGap('DISPOSAL_ALREADY_BOUND_OTHER_INVESTIGATION');
+                    disposalEligible = false;
+                  }
                 }
               }
               if (!command.recoveryCriterion || !Number.isFinite(command.recoveryCriterion.threshold)) {
@@ -702,7 +710,9 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
                 disposalEligible = false;
               } else {
                 // Lock the confirmed recovery criterion at (investigation, scopeVersion, eventId) granularity
-                // so swapping to another same-database write cannot relax thresholds on the same alert/scope (§7.4, I10).
+                // ONLY from prior receipts whose disposal linkage was actually verified (§7.4, I10),
+                // so unauthorized or nonexistent disposal attempts never poison the event's criterion,
+                // while verified not_improved/recovered retests prevent subsequent threshold relaxation.
                 const priorRows = await observationRows(
                   c,
                   `SELECT accepted_version, payload FROM investigation_workflow_receipts
@@ -715,6 +725,7 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
                   if (
                     prev?.scopeVersion === inv.scopeVersion
                     && Number(prev?.eventId) === command.eventId
+                    && prev?.disposal?.verified === true
                     && prev?.recoveryCriterion
                     && typeof prev.recoveryCriterion.operator === 'string'
                     && typeof prev.recoveryCriterion.threshold === 'number'
@@ -1010,6 +1021,7 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
             threshold: command.recoveryCriterion.threshold,
             source: 'operator_confirmed' as const,
             confirmedBy: actor.userId,
+            establishedLock: Boolean(verifiedDisposal && !priorCriterion),
             ruleId: member.ruleId ?? null,
             monitorId: member.monitorId,
             monitorRevision: readMonitorRevision ?? member.monitorRevision ?? null,

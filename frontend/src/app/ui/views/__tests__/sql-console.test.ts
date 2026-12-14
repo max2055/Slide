@@ -695,4 +695,162 @@ describe('SQL Console connection recovery entry', () => {
     await subject._execute();
     expect(abortCalls).toBe(1);
   });
+
+  it('preserves committed write receipt when unrelated statement is edited mid-flight and allows explicit re-run only after acknowledgement (Round-7 P0-1)', async () => {
+    localStorage.clear();
+    localStorage.setItem('user', JSON.stringify({ id: 101 }));
+    const writeSql = 'INSERT INTO entries (category) VALUES (1)';
+    let docText = `${writeSql};\nSELECT 1`;
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql' }];
+    subject.selectedId = 101;
+    subject.selectedDatabase = 'review_a';
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: docText, sqlVersion: 0,
+      editorView: { state: { doc: { toString: () => docText }, selection: { main: { empty: false, from: 0, to: writeSql.length } }, sliceDoc: () => writeSql } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+
+    let posts = 0;
+    const keys: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      posts += 1;
+      keys.push(new Headers(options?.headers).get('Idempotency-Key') ?? '');
+      if (posts === 1) {
+        // Edit unrelated statement while write is in flight (sqlVersion increments)
+        docText = `${writeSql};\nSELECT 2`;
+        subject.tabs[0].sqlVersion = 2;
+      }
+      return Response.json({ success: true, rowCount: 1, operationId: `op-commit-${posts}`, auditStatus: 'recorded' });
+    });
+
+    await subject._execute();
+    expect(posts).toBe(1);
+    expect(subject.tabs[0].result).toMatchObject({ success: true, rowCount: 1, operationId: 'op-commit-1' });
+    expect(subject.tabs[0].unknownReceipts).toHaveLength(1);
+    expect(subject.tabs[0].unknownReceipts[0]).toMatchObject({
+      operationId: 'op-commit-1',
+      kind: 'completed_during_context_change',
+      checkedState: 'succeeded',
+    });
+
+    // Immediate accidental second click is blocked locally (still 1 POST)
+    await subject._execute();
+    expect(posts).toBe(1);
+    expect(subject.tabs[0].error).toContain('op-commit-1');
+
+    // After explicit operator acknowledgement, a subsequent identical write is allowed with a new key
+    subject._dismissUnknownReceipt('tab-1', { operationId: 'op-commit-1' });
+    await subject._execute();
+    expect(posts).toBe(2);
+    expect(keys[0]).not.toBe(keys[1]);
+  });
+
+  it('fails closed before dispatching writes when localStorage quota is exhausted while keeping read-only queries operational (Round-7 P0-2)', async () => {
+    localStorage.clear();
+    localStorage.setItem('user', JSON.stringify({ id: 101 }));
+    const writeSql = 'INSERT INTO entries (category) VALUES (1)';
+    const readSql = 'SELECT 1';
+    let selectedSql = writeSql;
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql' }];
+    subject.selectedId = 101;
+    subject.selectedDatabase = 'review_a';
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: `${writeSql}; ${readSql}`, sqlVersion: 0,
+      editorView: { state: { doc: { toString: () => `${writeSql}; ${readSql}` }, selection: { main: { empty: false, from: 0, to: 1 } }, sliceDoc: () => selectedSql } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+
+    const origSetItem = Storage.prototype.setItem;
+    let quotaFull = true;
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      if (quotaFull && k.startsWith('slide-sql-pending-receipts:')) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return origSetItem.call(this, k, v);
+    });
+
+    const dispatched: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      const body = JSON.parse(String(options?.body ?? '{}'));
+      dispatched.push(body.sql);
+      return Response.json({ success: true, rowCount: 1, columns: ['1'], rows: [{ '1': 1 }], operationId: 'op-ok' });
+    });
+
+    // Write blocked BEFORE fetch when durable local persistence fails
+    await subject._execute();
+    expect(dispatched).toEqual([]);
+    expect(subject.tabs[0].error).toContain('本地存储空间不足');
+
+    // Read-only query still works even while quota is full
+    selectedSql = readSql;
+    await subject._execute();
+    expect(dispatched).toEqual([readSql]);
+    expect(subject.tabs[0].result).toMatchObject({ success: true, rowCount: 1 });
+
+    // Once storage space is freed, write dispatches normally
+    quotaFull = false;
+    setSpy.mockRestore();
+    selectedSql = writeSql;
+    await subject._execute();
+    expect(dispatched).toEqual([readSql, writeSql]);
+  });
+
+  it('pins caller identity at dispatch and isolates pending receipts across cross-tab account switches (Round-7 P0-3)', async () => {
+    localStorage.clear();
+    const fakeJwt = (userId: number) => {
+      const payload = btoa(JSON.stringify({ userId })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      return `eyJhbGciOiJIUzI1NiJ9.${payload}.sig`;
+    };
+    localStorage.setItem('token', fakeJwt(101));
+    const writeSql = 'INSERT INTO entries (category) VALUES (1)';
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql' }];
+    subject.selectedId = 101;
+    subject.selectedDatabase = 'review_a';
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: writeSql, sqlVersion: 0,
+      editorView: { state: { doc: { toString: () => writeSql }, selection: { main: { empty: true, from: 0, to: 0 } }, sliceDoc: () => writeSql } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+
+    let user101Key: string | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      user101Key = new Headers(options?.headers).get('Idempotency-Key');
+      // Peer tab signs in as user 102 while user 101's write is in flight, then transport drops
+      localStorage.removeItem('sql-console-tabs');
+      localStorage.setItem('token', fakeJwt(102));
+      throw new TypeError('connection dropped after peer account switch');
+    });
+
+    await subject._execute();
+    expect(user101Key).toBeTruthy();
+
+    // User 101's bucket preserves the pending receipt; user 102's bucket is completely empty
+    const bucket101 = JSON.parse(localStorage.getItem('slide-sql-pending-receipts:101') ?? '{}');
+    expect(bucket101.receipts).toHaveLength(1);
+    expect(bucket101.receipts[0]).toMatchObject({ idempotencyKey: user101Key, sqlText: writeSql });
+    expect(localStorage.getItem('slide-sql-pending-receipts:102')).toBeNull();
+
+    // Newly mounted console for user 102 sees zero receipts from user 101 and is not blocked
+    const user102Console = page();
+    user102Console.renderRoot = document.createElement('div');
+    user102Console._restoreTabs();
+    expect(user102Console._pendingStorageKey()).toBe('slide-sql-pending-receipts:102');
+    expect(user102Console._readPersistedPendingState().receipts).toEqual([]);
+    expect(user102Console.tabs[0]?.unknownReceipts ?? []).toEqual([]);
+  });
 });

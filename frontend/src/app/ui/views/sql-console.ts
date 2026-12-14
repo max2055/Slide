@@ -284,8 +284,18 @@ interface UnknownExecutionReceipt {
   sqlText: string;
   message: string;
   tabId?: string;
+  kind?: 'unknown' | 'completed_during_context_change';
+  rowCount?: number;
+  auditStatus?: string;
   checkedState?: string;
   checkedDetail?: string;
+}
+
+interface CallerSessionSnapshot {
+  userId: number | null;
+  storageKey: string;
+  tokenFingerprint: string | null;
+  loginSessionId: string | null;
 }
 
 interface PersistedPendingWriteState {
@@ -505,14 +515,58 @@ export class SqlConsolePage extends LitElement {
 
   private readonly STORAGE_KEY = 'sql-console-tabs';
 
-  private _pendingStorageKey(): string {
-    const uid = currentUserId();
+  private _tokenFingerprint(token: string | null): string | null {
+    if (!token) return null;
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < token.length; i++) {
+      const c = token.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+    }
+    return `${h1.toString(16)}:${h2.toString(16)}:${token.length}`;
+  }
+
+  private _pendingStorageKeyForUser(uid: number | null): string {
     return `slide-sql-pending-receipts:${uid ?? 'default'}`;
   }
 
-  private _readPersistedPendingState(): PersistedPendingWriteState {
+  private _pendingStorageKey(): string {
+    return this._pendingStorageKeyForUser(currentUserId());
+  }
+
+  private _captureCallerSession(): CallerSessionSnapshot {
+    const userId = currentUserId();
+    let token: string | null = null;
+    let loginSessionId: string | null = null;
     try {
-      const raw = localStorage.getItem(this._pendingStorageKey());
+      token = localStorage.getItem('token');
+      loginSessionId = localStorage.getItem('slide_login_session_id');
+    } catch {
+      // Storage unavailable
+    }
+    return {
+      userId,
+      storageKey: this._pendingStorageKeyForUser(userId),
+      tokenFingerprint: this._tokenFingerprint(token),
+      loginSessionId,
+    };
+  }
+
+  private _isSameCallerSession(pinned: CallerSessionSnapshot): boolean {
+    const live = this._captureCallerSession();
+    if (live.userId !== pinned.userId || live.storageKey !== pinned.storageKey) return false;
+    if (pinned.loginSessionId !== live.loginSessionId && (pinned.loginSessionId !== null || live.loginSessionId !== null)) {
+      return false;
+    }
+    if (pinned.tokenFingerprint && !live.tokenFingerprint) return false;
+    if (pinned.userId === null && pinned.tokenFingerprint !== live.tokenFingerprint) return false;
+    return true;
+  }
+
+  private _readPersistedPendingState(storageKey = this._pendingStorageKey()): PersistedPendingWriteState {
+    try {
+      const raw = localStorage.getItem(storageKey);
       if (!raw) return { receipts: [], bindings: {} };
       const parsed = JSON.parse(raw);
       const receipts = Array.isArray(parsed?.receipts)
@@ -529,30 +583,58 @@ export class SqlConsolePage extends LitElement {
     }
   }
 
-  private _writePersistedPendingState(state: PersistedPendingWriteState) {
+  private _writePersistedPendingState(
+    state: PersistedPendingWriteState,
+    storageKey = this._pendingStorageKey(),
+  ): boolean {
     try {
       if (!state.receipts.length && !Object.keys(state.bindings).length) {
-        localStorage.removeItem(this._pendingStorageKey());
-      } else {
-        localStorage.setItem(this._pendingStorageKey(), JSON.stringify(state));
+        localStorage.removeItem(storageKey);
+        return localStorage.getItem(storageKey) === null;
       }
+      const serialized = JSON.stringify(state);
+      localStorage.setItem(storageKey, serialized);
+      return localStorage.getItem(storageKey) === serialized;
     } catch {
-      // Storage quota/unavailable — in-memory guard remains active for this session.
+      return false;
     }
   }
 
-  private _persistUnknownReceipt(receipt: UnknownExecutionReceipt) {
-    const state = this._readPersistedPendingState();
+  private _persistPendingPreDispatch(
+    storageKey: string,
+    receipt: UnknownExecutionReceipt,
+    binding?: { fingerprint: string; key: string },
+  ): boolean {
+    const state = this._readPersistedPendingState(storageKey);
     const filtered = state.receipts.filter(r =>
       r.operationId !== receipt.operationId
       && !(receipt.idempotencyKey && r.idempotencyKey === receipt.idempotencyKey),
     );
     filtered.push(receipt);
-    this._writePersistedPendingState({ receipts: filtered, bindings: state.bindings });
+    const nextBindings = binding
+      ? { ...state.bindings, [binding.fingerprint]: binding.key }
+      : state.bindings;
+    return this._writePersistedPendingState({ receipts: filtered, bindings: nextBindings }, storageKey);
   }
 
-  private _removePersistedUnknownReceipt(matcher: { operationId?: string; approvalRequestId?: number; idempotencyKey?: string }) {
-    const state = this._readPersistedPendingState();
+  private _persistUnknownReceipt(
+    receipt: UnknownExecutionReceipt,
+    storageKey = this._pendingStorageKey(),
+  ): boolean {
+    const state = this._readPersistedPendingState(storageKey);
+    const filtered = state.receipts.filter(r =>
+      r.operationId !== receipt.operationId
+      && !(receipt.idempotencyKey && r.idempotencyKey === receipt.idempotencyKey),
+    );
+    filtered.push(receipt);
+    return this._writePersistedPendingState({ receipts: filtered, bindings: state.bindings }, storageKey);
+  }
+
+  private _removePersistedUnknownReceipt(
+    matcher: { operationId?: string; approvalRequestId?: number; idempotencyKey?: string },
+    storageKey = this._pendingStorageKey(),
+  ): boolean {
+    const state = this._readPersistedPendingState(storageKey);
     const nextReceipts = state.receipts.filter(r => {
       if (matcher.operationId && r.operationId === matcher.operationId) return false;
       if (matcher.approvalRequestId !== undefined && r.approvalRequestId === matcher.approvalRequestId) return false;
@@ -560,25 +642,26 @@ export class SqlConsolePage extends LitElement {
       return true;
     });
     if (nextReceipts.length !== state.receipts.length) {
-      this._writePersistedPendingState({ receipts: nextReceipts, bindings: state.bindings });
+      return this._writePersistedPendingState({ receipts: nextReceipts, bindings: state.bindings }, storageKey);
     }
+    return true;
   }
 
-  private _persistBinding(fingerprint: string, key: string) {
-    const state = this._readPersistedPendingState();
-    if (state.bindings[fingerprint] === key) return;
-    this._writePersistedPendingState({
+  private _persistBinding(fingerprint: string, key: string, storageKey = this._pendingStorageKey()): boolean {
+    const state = this._readPersistedPendingState(storageKey);
+    if (state.bindings[fingerprint] === key) return true;
+    return this._writePersistedPendingState({
       receipts: state.receipts,
       bindings: { ...state.bindings, [fingerprint]: key },
-    });
+    }, storageKey);
   }
 
-  private _removePersistedBinding(fingerprint: string) {
-    const state = this._readPersistedPendingState();
-    if (!(fingerprint in state.bindings)) return;
+  private _removePersistedBinding(fingerprint: string, storageKey = this._pendingStorageKey()): boolean {
+    const state = this._readPersistedPendingState(storageKey);
+    if (!(fingerprint in state.bindings)) return true;
     const nextBindings = { ...state.bindings };
     delete nextBindings[fingerprint];
-    this._writePersistedPendingState({ receipts: state.receipts, bindings: nextBindings });
+    return this._writePersistedPendingState({ receipts: state.receipts, bindings: nextBindings }, storageKey);
   }
 
   private _targetsMayOverlap(
@@ -676,9 +759,61 @@ export class SqlConsolePage extends LitElement {
     }
   }
 
+  private _activeCallerSession: CallerSessionSnapshot | null = null;
+
+  private _clearInMemoryUserState() {
+    this._targetEpoch += 1;
+    this._executeRead?.abort();
+    this._executeRead = undefined;
+    this.loading = false;
+    this.error = null;
+    this.approvalResult = null;
+    this.historyItems = [];
+    this.historyError = '';
+    this._clearExplain();
+    let dirty = false;
+    for (const tab of this.tabs) {
+      if (
+        tab.result
+        || tab.error
+        || tab.approvalResult
+        || tab.unknownReceipt
+        || (tab.unknownReceipts && tab.unknownReceipts.length)
+        || tab.idempotencyBinding
+        || (tab.idempotencyBindings && Object.keys(tab.idempotencyBindings).length)
+      ) {
+        tab.result = null;
+        tab.error = null;
+        tab.approvalResult = null;
+        tab.unknownReceipt = null;
+        tab.unknownReceipts = [];
+        tab.idempotencyBinding = undefined;
+        tab.idempotencyBindings = undefined;
+        dirty = true;
+      }
+    }
+    if (dirty) this.tabs = [...this.tabs];
+  }
+
+  private _sessionBoundaryHandler = () => {
+    this._activeCallerSession = this._captureCallerSession();
+    this._clearInMemoryUserState();
+  };
+
+  private _storageBoundaryHandler = (e: StorageEvent) => {
+    if (e.key !== null && e.key !== 'token' && e.key !== 'user' && e.key !== 'slide_login_session_id') return;
+    const live = this._captureCallerSession();
+    if (this._activeCallerSession && this._isSameCallerSession(this._activeCallerSession)) return;
+    this._activeCallerSession = live;
+    this._clearInMemoryUserState();
+  };
+
   override connectedCallback() {
     super.connectedCallback();
+    this._activeCallerSession = this._captureCallerSession();
     document.addEventListener("keydown", this._globalKeyHandler);
+    window.addEventListener("slide-session-expired", this._sessionBoundaryHandler);
+    window.addEventListener("storage", this._storageBoundaryHandler);
     this._readUrlContext();
     if (!this.showAudit) this._restoreTabs();
     if (this.requestedInstanceInvalid) this.selectedId = 0;
@@ -699,6 +834,8 @@ export class SqlConsolePage extends LitElement {
     this.historyLoading = false;
     this._clearExplain();
     document.removeEventListener("keydown", this._globalKeyHandler);
+    window.removeEventListener("slide-session-expired", this._sessionBoundaryHandler);
+    window.removeEventListener("storage", this._storageBoundaryHandler);
     for (const tab of this.tabs) {
       if (!tab.editorView) continue;
       tab.sql = tab.editorView.state.doc.toString();
@@ -725,7 +862,7 @@ export class SqlConsolePage extends LitElement {
       this._saveTabs();
     }
 
-    const container = this.renderRoot.querySelector<HTMLElement>(".cm-wrap");
+    const container = this.renderRoot?.querySelector<HTMLElement>(".cm-wrap");
     if (!container) return;
 
     if (tab.editorView) {
@@ -837,7 +974,11 @@ export class SqlConsolePage extends LitElement {
       activeId: this.activeTabId,
       instanceId: this.selectedId,
     };
-    localStorage.setItem(this.STORAGE_KEY, JSON.stringify(data));
+    try {
+      localStorage.setItem(this.STORAGE_KEY, JSON.stringify(data));
+    } catch {
+      // Storage quota/unavailable — do not crash editor input or tab switching.
+    }
   }
 
   private _restoreTabs() {
@@ -1157,9 +1298,15 @@ export class SqlConsolePage extends LitElement {
     return JSON.stringify([tab?.id ?? 'default', instanceId, database, sql]);
   }
 
-  private _idempotencyKeyFor(tab: Tab | undefined, instanceId: number, database: string, sql: string): string {
+  private _idempotencyKeyFor(
+    tab: Tab | undefined,
+    instanceId: number,
+    database: string,
+    sql: string,
+    storageKey = this._pendingStorageKey(),
+  ): string {
     const fingerprint = this._idempotencyFingerprint(tab, instanceId, database, sql);
-    const persisted = this._readPersistedPendingState();
+    const persisted = this._readPersistedPendingState(storageKey);
     const matchOverlappingKey = (bindings: Record<string, string> | undefined): string | undefined => {
       if (!bindings) return undefined;
       if (bindings[fingerprint]) return bindings[fingerprint];
@@ -1202,10 +1349,15 @@ export class SqlConsolePage extends LitElement {
     return key;
   }
 
-  private _clearIdempotencyBinding(tab: Tab | undefined, fingerprint?: string) {
+  private _clearIdempotencyBinding(
+    tab: Tab | undefined,
+    fingerprint?: string,
+    storageKey = this._pendingStorageKey(),
+    updateTabMemory = true,
+  ) {
     if (!fingerprint) return;
-    this._removePersistedBinding(fingerprint);
-    if (!tab) return;
+    this._removePersistedBinding(fingerprint, storageKey);
+    if (!updateTabMemory || !tab) return;
     if (tab.idempotencyBindings && fingerprint in tab.idempotencyBindings) {
       const next = { ...tab.idempotencyBindings };
       delete next[fingerprint];
@@ -1365,21 +1517,25 @@ export class SqlConsolePage extends LitElement {
     if (!this._canQuery || this.loading) return;
     const sql = this.getExecutionSQL().trim();
     if (!sql) return;
-    // Pin execution target (tab, instance, database, SQL version, target epoch) at
-    // initiation so edits or instance/database switches never misroute results or approvals.
+    // Pin execution target (tab, instance, database, SQL version, target epoch, caller session)
+    // at initiation so edits, target switches, or cross-tab account switches never misroute
+    // results, approvals, or persisted receipts (§6.3, I4, I5).
+    const caller = this._captureCallerSession();
+    this._activeCallerSession = caller;
     const activeTab = this.activeTab;
     const targetTabId = activeTab?.id ?? '';
     const targetInstanceId = this.selectedId;
     const targetInstanceName = this.instances.find(i => i.id === targetInstanceId)?.name || (targetInstanceId ? `实例 #${targetInstanceId}` : '');
     const targetDatabase = this.selectedDatabase;
     // Refuse to re-execute or create a second approval for the same statement & potentially
-    // overlapping target while ANY unresolved unknown execution receipt is pending (§6.3, I4, I5).
+    // overlapping target while ANY unresolved/unacknowledged receipt is pending (§6.3, I4, I5).
     // Check both the active tab and user-scoped persisted receipts so reload/tab recreation or
     // switching between implicit default database ("") and explicit database name never bypasses it.
+    const activeTabReceipts = this._getUnknownReceipts(activeTab, caller.storageKey);
     const candidateReceipts = [
-      ...this._getUnknownReceipts(activeTab),
-      ...this._readPersistedPendingState().receipts.filter(pr =>
-        !this._getUnknownReceipts(activeTab).some(r => r.operationId === pr.operationId),
+      ...activeTabReceipts,
+      ...this._readPersistedPendingState(caller.storageKey).receipts.filter(pr =>
+        !activeTabReceipts.some(r => r.operationId === pr.operationId),
       ),
     ];
     const pendingUnknown = candidateReceipts.find(
@@ -1387,12 +1543,14 @@ export class SqlConsolePage extends LitElement {
         && this._targetsMayOverlap(r.instanceId, r.database, targetInstanceId, targetDatabase),
     );
     if (pendingUnknown) {
-      if (activeTab && !this._getUnknownReceipts(activeTab).some(r => r.operationId === pendingUnknown.operationId)) {
-        this._recordUnknownReceipt(targetTabId, pendingUnknown);
+      if (activeTab && !activeTabReceipts.some(r => r.operationId === pendingUnknown.operationId)) {
+        this._recordUnknownReceipt(targetTabId, pendingUnknown, caller);
       }
       this._setTabError(
         targetTabId,
-        `操作 ${pendingUnknown.operationId} 执行结果尚待核实，已阻止重复执行或重新立单；请先核查原操作或核实完成后点击“我已记录操作号”。`,
+        pendingUnknown.kind === 'completed_during_context_change'
+          ? `操作 ${pendingUnknown.operationId} 已在编辑或切换目标期间于服务端提交成功，已阻止误重复执行；如需再次执行请先点击“我已记录操作号”。`
+          : `操作 ${pendingUnknown.operationId} 执行结果尚待核实，已阻止重复执行或重新立单；请先核查原操作或核实完成后点击“我已记录操作号”。`,
         pendingUnknown.sourceLabel,
       );
       return;
@@ -1401,7 +1559,7 @@ export class SqlConsolePage extends LitElement {
     const pinnedSqlVersion = activeTab?.sqlVersion ?? 0;
     const execSeq = ++this._execSeq;
     const idempotencyFingerprint = this._idempotencyFingerprint(activeTab, targetInstanceId, targetDatabase, sql);
-    const idempotencyKey = this._idempotencyKeyFor(activeTab, targetInstanceId, targetDatabase, sql);
+    const idempotencyKey = this._idempotencyKeyFor(activeTab, targetInstanceId, targetDatabase, sql, caller.storageKey);
     this._executeRead?.abort();
     const controller = new AbortController();
     this._executeRead = controller;
@@ -1429,7 +1587,7 @@ export class SqlConsolePage extends LitElement {
         targetInstanceId,
         targetDatabase,
         targetInstanceName,
-        { pinnedEpoch, pinnedSqlVersion, execSeq, idempotencyKey, idempotencyFingerprint, signal: controller.signal },
+        { pinnedEpoch, pinnedSqlVersion, execSeq, idempotencyKey, idempotencyFingerprint, signal: controller.signal, caller },
       );
     } finally {
       if (this._executeRead === controller) {
@@ -1450,7 +1608,7 @@ export class SqlConsolePage extends LitElement {
     return true;
   }
 
-  private _getUnknownReceipts(tab: Tab | undefined): UnknownExecutionReceipt[] {
+  private _getUnknownReceipts(tab: Tab | undefined, storageKey = this._pendingStorageKey()): UnknownExecutionReceipt[] {
     if (!tab) return [];
     const list = Array.isArray(tab.unknownReceipts) ? [...tab.unknownReceipts] : [];
     // Support direct single-receipt clearing in tests (tab.unknownReceipt = null).
@@ -1458,7 +1616,7 @@ export class SqlConsolePage extends LitElement {
       this._removePersistedUnknownReceipt({
         operationId: list[0].operationId,
         idempotencyKey: list[0].idempotencyKey,
-      });
+      }, storageKey);
       tab.unknownReceipts = [];
       return [];
     }
@@ -1471,15 +1629,19 @@ export class SqlConsolePage extends LitElement {
   private _recordUnknownReceipt(
     targetTabId: string,
     receipt: UnknownExecutionReceipt,
+    caller?: CallerSessionSnapshot,
   ) {
+    const storageKey = caller?.storageKey ?? this._pendingStorageKey();
     const withTab: UnknownExecutionReceipt = {
       ...receipt,
       ...(targetTabId ? { tabId: receipt.tabId ?? targetTabId } : {}),
     };
-    this._persistUnknownReceipt(withTab);
+    this._persistUnknownReceipt(withTab, storageKey);
+    // Never render a previous user's receipt into a newly signed-in user's UI.
+    if (caller && !this._isSameCallerSession(caller)) return;
     const targetTab = this.tabs.find(tab => tab.id === targetTabId);
     if (targetTab) {
-      const existing = this._getUnknownReceipts(targetTab).filter(r =>
+      const existing = this._getUnknownReceipts(targetTab, storageKey).filter(r =>
         r.operationId !== withTab.operationId
         && !(withTab.idempotencyKey && r.idempotencyKey === withTab.idempotencyKey),
       );
@@ -1497,11 +1659,14 @@ export class SqlConsolePage extends LitElement {
   private _dismissUnknownReceipt(
     targetTabId: string,
     matcher: { operationId?: string; approvalRequestId?: number; idempotencyKey?: string },
+    caller?: CallerSessionSnapshot,
   ) {
-    this._removePersistedUnknownReceipt(matcher);
+    const storageKey = caller?.storageKey ?? this._pendingStorageKey();
+    this._removePersistedUnknownReceipt(matcher, storageKey);
+    if (caller && !this._isSameCallerSession(caller)) return;
     const targetTab = this.tabs.find(tab => tab.id === targetTabId);
     if (!targetTab) return;
-    const next = this._getUnknownReceipts(targetTab).filter(r => {
+    const next = this._getUnknownReceipts(targetTab, storageKey).filter(r => {
       if (matcher.operationId && r.operationId === matcher.operationId) return false;
       if (matcher.approvalRequestId !== undefined && r.approvalRequestId === matcher.approvalRequestId) return false;
       if (matcher.idempotencyKey && r.idempotencyKey === matcher.idempotencyKey) return false;
@@ -1512,7 +1677,7 @@ export class SqlConsolePage extends LitElement {
   }
 
   private async _checkUnknownReceiptStatus(targetTabId: string, receipt: UnknownExecutionReceipt) {
-    const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+    const caller = this._captureCallerSession();
     try {
       let op: any = null;
       const isPendingPlaceholder = receipt.operationId.startsWith('pending:') || receipt.operationId.startsWith('approval-');
@@ -1537,15 +1702,19 @@ export class SqlConsolePage extends LitElement {
         checkedState,
         checkedDetail,
       };
-      this._persistUnknownReceipt(updated);
+      this._persistUnknownReceipt(updated, caller.storageKey);
+      if (!this._isSameCallerSession(caller)) return;
+      const targetTab = this.tabs.find(tab => tab.id === targetTabId);
       if (targetTab) {
-        targetTab.unknownReceipts = this._getUnknownReceipts(targetTab).map(r =>
+        targetTab.unknownReceipts = this._getUnknownReceipts(targetTab, caller.storageKey).map(r =>
           r.operationId === receipt.operationId ? updated : r,
         );
         targetTab.unknownReceipt = targetTab.unknownReceipts[0] ?? null;
         this.tabs = [...this.tabs];
       }
     } catch {
+      if (!this._isSameCallerSession(caller)) return;
+      const targetTab = this.tabs.find(tab => tab.id === targetTabId);
       if (targetTab) {
         this._setTabError(targetTabId, '查询原操作状态失败，请稍后重试或直接查看操作审计。', receipt.sourceLabel);
       }
@@ -1558,27 +1727,59 @@ export class SqlConsolePage extends LitElement {
     targetInstanceId = this.selectedId,
     targetDatabase = this.selectedDatabase,
     targetInstanceName = this.instances.find(i => i.id === targetInstanceId)?.name || '',
-    binding?: { pinnedEpoch?: number; pinnedSqlVersion?: number; execSeq?: number; idempotencyKey?: string; idempotencyFingerprint?: string; signal?: AbortSignal },
+    binding?: {
+      pinnedEpoch?: number;
+      pinnedSqlVersion?: number;
+      execSeq?: number;
+      idempotencyKey?: string;
+      idempotencyFingerprint?: string;
+      signal?: AbortSignal;
+      caller?: CallerSessionSnapshot;
+    },
   ) {
+    const caller = binding?.caller ?? this._captureCallerSession();
     const sourceLabel = this._formatSourceLabel(targetInstanceName, targetDatabase, targetInstanceId);
     const headers: Record<string, string> = { ...this._headers() };
     if (binding?.idempotencyKey) headers['Idempotency-Key'] = binding.idempotencyKey;
     const mayMutate = !this._isClearlyReadOnlySql(sql);
     const preDispatchOpId = binding?.idempotencyKey ? `pending:${binding.idempotencyKey}` : `pending-${Date.now()}`;
     if (mayMutate && binding?.idempotencyKey && binding?.idempotencyFingerprint) {
-      // Persist intent identity BEFORE network dispatch so page refresh, component rebuild,
-      // or mid-flight abort can never lose track of a potentially committed write (§6.3, I4, I5).
-      this._persistBinding(binding.idempotencyFingerprint, binding.idempotencyKey);
-      this._persistUnknownReceipt({
-        operationId: preDispatchOpId,
-        idempotencyKey: binding.idempotencyKey,
-        instanceId: targetInstanceId,
-        database: targetDatabase,
-        sourceLabel,
-        sqlText: sql,
-        tabId: targetTabId,
-        message: '写入请求已派发但尚未收到最终回执，请先核查原操作状态，切勿重复执行。',
-      });
+      // Atomically persist BOTH the pending receipt and idempotency binding BEFORE network
+      // dispatch so page refresh, component rebuild, or mid-flight abort can never lose track
+      // of a potentially committed write (§6.3, I4, I5). If durable persistence fails (e.g.,
+      // browser storage quota exhausted), fail closed before sending any write while leaving
+      // read-only queries unaffected.
+      const persisted = this._persistPendingPreDispatch(
+        caller.storageKey,
+        {
+          operationId: preDispatchOpId,
+          idempotencyKey: binding.idempotencyKey,
+          instanceId: targetInstanceId,
+          database: targetDatabase,
+          sourceLabel,
+          sqlText: sql,
+          tabId: targetTabId,
+          kind: 'unknown',
+          message: '写入请求已派发但尚未收到最终回执，请先核查原操作状态，切勿重复执行。',
+        },
+        { fingerprint: binding.idempotencyFingerprint, key: binding.idempotencyKey },
+      );
+      if (!persisted) {
+        this._clearIdempotencyBinding(
+          this.tabs.find(tab => tab.id === targetTabId),
+          binding.idempotencyFingerprint,
+          caller.storageKey,
+          this._isSameCallerSession(caller),
+        );
+        if (this._isSameCallerSession(caller)) {
+          this._setTabError(
+            targetTabId,
+            '浏览器本地存储空间不足或不可用，无法在派发前持久化写入防重记录，已阻止本次写入（只读查询不受影响）。请清理浏览器站点存储后重试。',
+            sourceLabel,
+          );
+        }
+        return;
+      }
     }
     try {
       const res = await authFetch(`/api/database/instances/${targetInstanceId}/execute`, {
@@ -1597,10 +1798,11 @@ export class SqlConsolePage extends LitElement {
           database: targetDatabase,
           sourceLabel,
           sqlText: sql,
+          kind: 'unknown',
           message: data?.reasonCode === 'OPERATION_ALREADY_EXISTS'
             ? `相同操作已登记（当前状态：${data.state ?? 'unknown'}），请按操作号核对结果，勿重复提交。`
             : (data?.error || '执行回执未知，请根据操作号核对目标库与审计记录，切勿盲目重复执行。'),
-        });
+        }, caller);
         return;
       }
       if (mayMutate && (res.status >= 500 || !data)) {
@@ -1613,25 +1815,113 @@ export class SqlConsolePage extends LitElement {
           database: targetDatabase,
           sourceLabel,
           sqlText: sql,
+          kind: 'unknown',
           message: data?.error
             ? `写入请求返回异常状态（HTTP ${res.status}：${data.error}），服务端可能已提交，请按幂等键或审计记录核实，切勿重复执行。`
             : `写入请求返回异常或空响应（HTTP ${res.status}），服务端可能已提交，请按幂等键或审计记录核实，切勿重复执行。`,
-        });
+        }, caller);
         return;
       }
-      // Confirmed definite response arrived: clear pre-dispatch pending placeholder when not unknown.
-      if (mayMutate) {
-        this._removePersistedUnknownReceipt({ operationId: preDispatchOpId, idempotencyKey: binding?.idempotencyKey });
-      }
-      if (!this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion)) {
-        if (res.ok && data?.success) {
-          this._clearIdempotencyBinding(this.tabs.find(tab => tab.id === targetTabId), binding?.idempotencyFingerprint);
+
+      const sameCaller = this._isSameCallerSession(caller);
+      if (!sameCaller) {
+        // Account/session changed while this request was in flight: reconcile ONLY the
+        // original caller's storage bucket and never touch the newly active user's UI/storage.
+        if (mayMutate) {
+          this._removePersistedUnknownReceipt(
+            { operationId: preDispatchOpId, idempotencyKey: binding?.idempotencyKey },
+            caller.storageKey,
+          );
+          this._clearIdempotencyBinding(undefined, binding?.idempotencyFingerprint, caller.storageKey, false);
+          if (res.ok && data?.success) {
+            const committedOpId = String(data.operationId ?? preDispatchOpId);
+            this._persistUnknownReceipt({
+              operationId: committedOpId,
+              idempotencyKey: binding?.idempotencyKey,
+              instanceId: targetInstanceId,
+              database: targetDatabase,
+              sourceLabel,
+              sqlText: sql,
+              tabId: targetTabId,
+              kind: 'completed_during_context_change',
+              rowCount: typeof data.rowCount === 'number' ? data.rowCount : undefined,
+              auditStatus: typeof data.auditStatus === 'string' ? data.auditStatus : undefined,
+              checkedState: 'succeeded',
+              checkedDetail: `服务端已提交成功（操作号 ${committedOpId}，影响 ${data.rowCount ?? 0} 行）`,
+              message: '会话切换期间原写入已在服务端提交成功，切勿重复执行。',
+            }, caller.storageKey);
+          }
         }
         return;
       }
+
+      const isCurrent = this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion);
       const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+
+      // Confirmed definite response arrived for the same caller.
+      if (mayMutate) {
+        this._removePersistedUnknownReceipt(
+          { operationId: preDispatchOpId, idempotencyKey: binding?.idempotencyKey },
+          caller.storageKey,
+        );
+      }
+
+      if (!isCurrent) {
+        if (res.ok && data?.success && mayMutate) {
+          // Never silently drop a committed write just because the editor document or target
+          // changed while the request was in flight (§6.3, I5). Keep an explicit visible
+          // completion receipt until acknowledged so an immediate re-click cannot insert twice.
+          const auditFailed = data?.auditStatus === 'failed' || data?.execution_result?.auditStatus === 'failed';
+          const auditError = data?.auditError || data?.execution_result?.auditError || 'audit_write_failed';
+          const committedOpId = String(data.operationId ?? preDispatchOpId);
+          this._clearIdempotencyBinding(targetTab, binding?.idempotencyFingerprint, caller.storageKey, true);
+          this._recordUnknownReceipt(targetTabId, {
+            operationId: committedOpId,
+            idempotencyKey: binding?.idempotencyKey,
+            instanceId: targetInstanceId,
+            database: targetDatabase,
+            sourceLabel,
+            sqlText: sql,
+            tabId: targetTabId,
+            kind: 'completed_during_context_change',
+            rowCount: typeof data.rowCount === 'number' ? data.rowCount : undefined,
+            auditStatus: auditFailed ? 'failed' : (typeof data.auditStatus === 'string' ? data.auditStatus : undefined),
+            checkedState: 'succeeded',
+            checkedDetail: `服务端已提交成功（操作号 ${committedOpId}，影响 ${data.rowCount ?? 0} 行${auditFailed ? `，审计回写失败：${auditError}` : ''}）`,
+            message: auditFailed
+              ? `编辑或切换目标期间写入已在服务端提交成功（切勿重试），但审计记录回写失败（${auditError}），请核实后点击“我已记录操作号”。`
+              : '编辑或切换目标期间写入已在服务端提交成功，已阻止误重复执行；核实后可点击“我已记录操作号”。',
+          }, caller);
+          if (targetTab && binding?.pinnedEpoch === this._targetEpoch) {
+            targetTab.result = {
+              ...data,
+              sourceInstanceId: targetInstanceId,
+              sourceInstanceName: targetInstanceName || undefined,
+              sourceDatabase: targetDatabase || undefined,
+            };
+            if (auditFailed) {
+              targetTab.error = `目标库变更已提交成功（切勿重试），但审批/审计记录回写失败（${auditError}），请核实审计记录。`;
+            }
+            this.tabs = [...this.tabs];
+          }
+          this._loadHistory(true);
+          return;
+        }
+        if (mayMutate) {
+          this._clearIdempotencyBinding(targetTab, binding?.idempotencyFingerprint, caller.storageKey, true);
+          if (binding?.pinnedEpoch === this._targetEpoch) {
+            if (res.status === 409 && data?.reasonCode === 'NEEDS_APPROVAL') {
+              this._setTabError(targetTabId, '文档在执行期间发生变化，需审批写入未自动提交，请确认语句后重新执行。', sourceLabel);
+            } else if (!res.ok || !data?.success) {
+              this._setTabError(targetTabId, data?.error || (res.ok ? '执行失败' : `执行失败（HTTP ${res.status}）`), sourceLabel);
+            }
+          }
+        }
+        return;
+      }
+
       if (res.status === 409 && data?.reasonCode === 'NEEDS_APPROVAL') {
-        await this._submitApproval(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName, binding);
+        await this._submitApproval(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName, { ...binding, caller });
         return;
       }
       if (res.ok && data?.success) {
@@ -1649,20 +1939,21 @@ export class SqlConsolePage extends LitElement {
             : null;
           // Clear ONLY this statement's idempotency binding; never erase pending keys
           // or unresolved unknownReceipts belonging to other statements (§6.3, I5).
-          this._clearIdempotencyBinding(targetTab, binding?.idempotencyFingerprint);
+          this._clearIdempotencyBinding(targetTab, binding?.idempotencyFingerprint, caller.storageKey, true);
           this.tabs = [...this.tabs];
         }
         this._loadHistory(true);
       } else {
         if (res.status >= 400 && res.status < 500) {
-          this._clearIdempotencyBinding(targetTab, binding?.idempotencyFingerprint);
+          this._clearIdempotencyBinding(targetTab, binding?.idempotencyFingerprint, caller.storageKey, true);
         }
         this._setTabError(targetTabId, data?.error || (res.ok ? "执行失败" : `执行失败（HTTP ${res.status}）`), sourceLabel);
       }
     } catch (e: any) {
       if (mayMutate) {
         // Transport loss OR client-side abort after dispatch cannot roll back a server commit (§6.3, I4, I5).
-        // Always retain both the unresolved receipt AND original idempotency key across target switches/reloads.
+        // Always retain both the unresolved receipt AND original idempotency key in the ORIGINAL
+        // caller's storage bucket across target switches, account switches, and reloads.
         const wasAborted = Boolean(binding?.signal?.aborted || e?.name === 'AbortError');
         this._recordUnknownReceipt(targetTabId, {
           operationId: preDispatchOpId,
@@ -1671,12 +1962,14 @@ export class SqlConsolePage extends LitElement {
           database: targetDatabase,
           sourceLabel,
           sqlText: sql,
+          kind: 'unknown',
           message: wasAborted
             ? '写入请求在响应返回前被中断或切换目标，服务端可能已提交，请先核查原操作状态，切勿重复执行。'
             : `写入请求响应丢失或连接中断（${e?.message || '网络请求异常'}），服务端可能已提交，请按幂等键或审计记录核实，切勿盲目重复执行。`,
-        });
+        }, caller);
         return;
       }
+      if (!this._isSameCallerSession(caller)) return;
       if (binding?.signal?.aborted || e?.name === 'AbortError') return;
       if (!this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion)) return;
       this._setTabError(targetTabId, e?.message || "执行请求异常", sourceLabel);
@@ -1685,6 +1978,8 @@ export class SqlConsolePage extends LitElement {
 
   private async _confirmAndExecuteApproval(requestId: number, targetTabId: string, sourceLabel: string) {
     if (!requestId || this.loading) return;
+    const caller = this._captureCallerSession();
+    this._activeCallerSession = caller;
     const targetTab = this.tabs.find(tab => tab.id === targetTabId);
     const approval = targetTab?.approvalResult ?? this.approvalResult;
     // Refuse to confirm if the editor SQL, selected instance, or selected database
@@ -1710,6 +2005,29 @@ export class SqlConsolePage extends LitElement {
     }
     const pinnedEpoch = this._targetEpoch;
     const pinnedSqlVersion = targetTab?.sqlVersion ?? 0;
+    const preDispatchOpId = String(approval?.operationId ?? `approval-${requestId}`);
+    const approvalInstanceId = approval?.sourceInstanceId ?? this.selectedId;
+    const approvalDatabase = approval?.selectedDatabaseAtSubmit ?? this.selectedDatabase;
+    const approvalSqlText = String(approval?.sqlText ?? '');
+    const persisted = this._persistPendingPreDispatch(caller.storageKey, {
+      operationId: preDispatchOpId,
+      approvalRequestId: requestId,
+      instanceId: approvalInstanceId,
+      database: approvalDatabase,
+      sourceLabel,
+      sqlText: approvalSqlText,
+      tabId: targetTabId,
+      kind: 'unknown',
+      message: '高危确认执行请求已派发但尚未收到最终回执，请先核查原操作与审批单状态，切勿重复执行。',
+    });
+    if (!persisted) {
+      this._setTabError(
+        targetTabId,
+        '浏览器本地存储空间不足或不可用，无法在派发前持久化审批防重记录，已阻止本次高危执行。请清理浏览器站点存储后重试。',
+        sourceLabel,
+      );
+      return;
+    }
     this.loading = true;
     try {
       const res = await authFetch(`/api/approval/${requestId}/review`, {
@@ -1718,45 +2036,103 @@ export class SqlConsolePage extends LitElement {
         body: JSON.stringify({ action: 'approve', notes: 'SQL 工作台单人高危确认执行', execute_after_approve: true }),
       });
       const data = await res.json().catch(() => null);
-      const liveTab = this.tabs.find(tab => tab.id === targetTabId);
       if (data?.execution_result?.executionState === 'unknown' || res.status >= 500 || !data) {
         this._recordUnknownReceipt(targetTabId, {
-          operationId: String(data?.operationId ?? approval?.operationId ?? `approval-${requestId}`),
+          operationId: String(data?.operationId ?? preDispatchOpId),
           approvalRequestId: requestId,
-          instanceId: approval?.sourceInstanceId ?? this.selectedId,
-          database: approval?.selectedDatabaseAtSubmit ?? this.selectedDatabase,
+          instanceId: approvalInstanceId,
+          database: approvalDatabase,
           sourceLabel,
-          sqlText: String(approval?.sqlText ?? ''),
+          sqlText: approvalSqlText,
+          kind: 'unknown',
           message: data?.error || data?.execution_result?.error || `确认执行回执未知（HTTP ${res.status}），请根据审批号与操作号核对目标库及审计记录，切勿重复提交。`,
-        });
+        }, caller);
         return;
       }
+      const sameCaller = this._isSameCallerSession(caller);
+      const completedOpId = typeof data?.operationId === 'string' && data.operationId
+        ? data.operationId
+        : preDispatchOpId;
+      const completedFingerprint = this._idempotencyFingerprint(
+        targetTab,
+        approvalInstanceId,
+        approvalDatabase,
+        approvalSqlText,
+      );
+      if (!sameCaller) {
+        this._removePersistedUnknownReceipt({ operationId: preDispatchOpId, approvalRequestId: requestId }, caller.storageKey);
+        this._clearIdempotencyBinding(undefined, completedFingerprint, caller.storageKey, false);
+        if (res.ok && data?.success) {
+          this._persistUnknownReceipt({
+            operationId: completedOpId,
+            approvalRequestId: requestId,
+            instanceId: approvalInstanceId,
+            database: approvalDatabase,
+            sourceLabel,
+            sqlText: approvalSqlText,
+            tabId: targetTabId,
+            kind: 'completed_during_context_change',
+            checkedState: 'succeeded',
+            checkedDetail: `审批单 #${requestId} 已在服务端提交成功（操作号 ${completedOpId}）`,
+            message: '会话切换期间高危确认执行已在服务端提交成功，切勿重复提交。',
+          }, caller.storageKey);
+        }
+        return;
+      }
+      const liveTab = this.tabs.find(tab => tab.id === targetTabId);
+      const auditFailed = data?.auditStatus === 'failed' || data?.execution_result?.auditStatus === 'failed';
+      const auditError = data?.auditError || data?.execution_result?.auditError || 'audit_write_failed';
+      this._removePersistedUnknownReceipt({ operationId: preDispatchOpId, approvalRequestId: requestId }, caller.storageKey);
       if (!this._isExecutionCurrent(targetTabId, pinnedEpoch, pinnedSqlVersion)) {
         if (liveTab && liveTab.approvalResult?.request_id === requestId) {
           liveTab.approvalResult = null;
           this.tabs = [...this.tabs];
         }
+        if (res.ok && data?.success) {
+          this._clearIdempotencyBinding(liveTab, completedFingerprint, caller.storageKey, true);
+          this._recordUnknownReceipt(targetTabId, {
+            operationId: completedOpId,
+            approvalRequestId: requestId,
+            instanceId: approvalInstanceId,
+            database: approvalDatabase,
+            sourceLabel,
+            sqlText: approvalSqlText,
+            tabId: targetTabId,
+            kind: 'completed_during_context_change',
+            auditStatus: auditFailed ? 'failed' : undefined,
+            checkedState: 'succeeded',
+            checkedDetail: `审批单 #${requestId} 已在服务端提交成功（操作号 ${completedOpId}${auditFailed ? `，审计回写失败：${auditError}` : ''}）`,
+            message: auditFailed
+              ? `编辑或切换目标期间高危确认执行已在服务端提交成功（切勿重试），但审计记录回写失败（${auditError}），请核实后点击“我已记录操作号”。`
+              : '编辑或切换目标期间高危确认执行已在服务端提交成功，已阻止误重复提交；核实后可点击“我已记录操作号”。',
+          }, caller);
+          if (liveTab && pinnedEpoch === this._targetEpoch) {
+            liveTab.result = {
+              ...(data.execution_result ?? { success: true, rowCount: 0, columns: [], rows: [] }),
+              sourceInstanceId: approval?.sourceInstanceId ?? this.selectedId,
+              sourceInstanceName: approval?.sourceInstanceName,
+              sourceDatabase: approval?.sourceDatabase,
+            };
+            if (auditFailed) {
+              liveTab.error = `目标库变更已提交成功（切勿重试），但审批/审计记录回写失败（${auditError}），请核实审计记录。`;
+            }
+            this.tabs = [...this.tabs];
+          }
+          this._loadHistory(true);
+        } else {
+          this._setTabError(targetTabId, data?.error || `高危确认执行失败（HTTP ${res.status}）`, sourceLabel);
+        }
         return;
       }
       if (res.ok && data?.success) {
         if (liveTab) {
-          const auditFailed = data?.auditStatus === 'failed' || data?.execution_result?.auditStatus === 'failed';
           liveTab.approvalResult = null;
           if (!auditFailed) {
             // Dismiss ONLY the receipt matching this completed operation/approval —
             // never wipe unrelated pending unknown receipts on the same tab (§6.3).
-            const completedOpId = typeof data?.operationId === 'string' && data.operationId
-              ? data.operationId
-              : (typeof approval?.operationId === 'string' ? approval.operationId : undefined);
-            this._dismissUnknownReceipt(targetTabId, { operationId: completedOpId, approvalRequestId: requestId });
+            this._dismissUnknownReceipt(targetTabId, { operationId: completedOpId, approvalRequestId: requestId }, caller);
           }
-          const completedFingerprint = this._idempotencyFingerprint(
-            liveTab,
-            approval?.sourceInstanceId ?? this.selectedId,
-            approval?.selectedDatabaseAtSubmit ?? this.selectedDatabase,
-            String(approval?.sqlText ?? ''),
-          );
-          this._clearIdempotencyBinding(liveTab, completedFingerprint);
+          this._clearIdempotencyBinding(liveTab, completedFingerprint, caller.storageKey, true);
           liveTab.result = {
             ...(data.execution_result ?? { success: true, rowCount: 0, columns: [], rows: [] }),
             sourceInstanceId: approval?.sourceInstanceId ?? this.selectedId,
@@ -1764,7 +2140,7 @@ export class SqlConsolePage extends LitElement {
             sourceDatabase: approval?.sourceDatabase,
           };
           liveTab.error = auditFailed
-            ? `目标库变更已提交成功（切勿重试），但审批/审计记录回写失败（${data?.auditError || data?.execution_result?.auditError || 'audit_write_failed'}），请核实审计记录。`
+            ? `目标库变更已提交成功（切勿重试），但审批/审计记录回写失败（${auditError}），请核实审计记录。`
             : null;
           this.tabs = [...this.tabs];
         }
@@ -1774,14 +2150,15 @@ export class SqlConsolePage extends LitElement {
       }
     } catch (e: any) {
       this._recordUnknownReceipt(targetTabId, {
-        operationId: String(approval?.operationId ?? `approval-${requestId}`),
+        operationId: preDispatchOpId,
         approvalRequestId: requestId,
-        instanceId: approval?.sourceInstanceId ?? this.selectedId,
-        database: approval?.selectedDatabaseAtSubmit ?? this.selectedDatabase,
+        instanceId: approvalInstanceId,
+        database: approvalDatabase,
         sourceLabel,
-        sqlText: String(approval?.sqlText ?? ''),
+        sqlText: approvalSqlText,
+        kind: 'unknown',
         message: `高危确认执行响应丢失或连接中断（${e?.message || '网络请求异常'}），目标库可能已提交，请按审批号与操作号核对，切勿重复执行。`,
-      });
+      }, caller);
     } finally {
       this.loading = false;
     }
@@ -1793,8 +2170,17 @@ export class SqlConsolePage extends LitElement {
     targetInstanceId = this.selectedId,
     targetDatabase = this.selectedDatabase,
     targetInstanceName = this.instances.find(i => i.id === targetInstanceId)?.name || '',
-    binding?: { pinnedEpoch?: number; pinnedSqlVersion?: number; execSeq?: number; idempotencyKey?: string; idempotencyFingerprint?: string; signal?: AbortSignal },
+    binding?: {
+      pinnedEpoch?: number;
+      pinnedSqlVersion?: number;
+      execSeq?: number;
+      idempotencyKey?: string;
+      idempotencyFingerprint?: string;
+      signal?: AbortSignal;
+      caller?: CallerSessionSnapshot;
+    },
   ) {
+    const caller = binding?.caller ?? this._captureCallerSession();
     const sourceLabel = this._formatSourceLabel(targetInstanceName, targetDatabase, targetInstanceId);
     const approvalHeaders: Record<string, string> = { ...this._headers() };
     if (binding?.idempotencyKey) {
@@ -1815,10 +2201,12 @@ export class SqlConsolePage extends LitElement {
           database: targetDatabase,
           sourceLabel,
           sqlText: sql,
+          kind: 'unknown',
           message: `相同审批请求已登记（当前状态：${data.state ?? 'unknown'}），请按操作号核对审批列表，勿重复提交。`,
-        });
+        }, caller);
         return;
       }
+      if (!this._isSameCallerSession(caller)) return;
       if (!this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion)) {
         return;
       }
@@ -1849,11 +2237,12 @@ export class SqlConsolePage extends LitElement {
           this.approvalResult = approvalNotice;
         }
       } else if (data?.auto_approved) {
-        await this._directExecute(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName, binding);
+        await this._directExecute(sql, targetTabId, targetInstanceId, targetDatabase, targetInstanceName, { ...binding, caller });
       } else {
         this._setTabError(targetTabId, `未提交审批：${this._formatApprovalRejection(data, res.status)}`, sourceLabel);
       }
     } catch (e: any) {
+      if (!this._isSameCallerSession(caller)) return;
       if (binding?.signal?.aborted || e?.name === 'AbortError') return;
       if (!this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion)) return;
       this._setTabError(
@@ -2492,7 +2881,7 @@ export class SqlConsolePage extends LitElement {
             if (!receipts.length) return nothing;
             return receipts.map(unknownReceipt => html`
               <div class="unknown-receipt-box" role="alert">
-                <div><strong>⚠ 执行结果未知（切勿重复执行）</strong> · ${unknownReceipt.message}</div>
+                <div><strong>${unknownReceipt.kind === 'completed_during_context_change' ? '✓ 写入已在服务端提交成功（切勿重复执行）' : '⚠ 执行结果未知（切勿重复执行）'}</strong> · ${unknownReceipt.message}</div>
                 <div class="unknown-receipt-meta">
                   操作号: ${unknownReceipt.operationId}${unknownReceipt.idempotencyKey ? ` · 幂等键: ${unknownReceipt.idempotencyKey}` : ''}${unknownReceipt.approvalRequestId ? ` · 审批单: #${unknownReceipt.approvalRequestId}` : ''}${unknownReceipt.sourceLabel ? ` · 目标: ${unknownReceipt.sourceLabel}` : ''}
                 </div>

@@ -1,18 +1,13 @@
 /**
- * Session + SessionManager — TypeScript session persistence implemented for Slide.
+ * Session + InMemorySessionStore — TypeScript session container for Slide.
  *
- * Session: per-conversation state container with message history and metadata.
- * SessionManager: JSONL-persisted session store with LRU cache, TTL-based
- * auto-compaction, file cap enforcement, and corrupted session repair.
- *
- * The implementation uses an LRU-cached store, atomic JSONL writes, SHA-256
- * filesystem-safe keys, and integrated automatic compaction.
+ * Production session persistence lives canonically in MySQL (`canonicalStore` /
+ * `chat_sessions`). Runtime disk JSONL persistence (`SessionManager`) has been
+ * retired; `InMemorySessionStore` provides zero-I/O in-memory storage for
+ * detached/unit runs while preserving canonical fact/message-parts invariants.
  */
 
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import fsp from 'node:fs/promises';
-import path from 'node:path';
 import { referenceMessages } from './context-block.js';
 import { sourceHash, normalizeToolGroups, estimatePromptTokens } from './runtime/context-manager.js';
 import { conservativeTextTokens } from './token-estimation.js';
@@ -371,9 +366,9 @@ export class AutoCompact {
   }
 }
 
-// ── SessionManager ──
+// ── InMemorySessionStore ──
 
-export interface SessionManagerOptions {
+export interface SessionStoreOptions {
   maxSessions?: number;
   sessionTtlMinutes?: number;
   maxMessagesPerSession?: number;
@@ -387,115 +382,122 @@ export interface SessionStore {
   invalidate(sessionKey: string): void;
 }
 
-/** In-memory-only session store for non-MySQL detached/unit runs; performs zero file I/O. */
+/**
+ * Pure in-memory session store for detached/unit runs; performs zero disk I/O.
+ * Canonical production persistence is backed exclusively by MySQL.
+ */
 export class InMemorySessionStore implements SessionStore {
   private cache = new Map<string, Session>();
-  private maxSessions: number;
-  constructor(maxSessions = DEFAULT_MAX_SESSIONS) {
-    this.maxSessions = maxSessions;
-  }
-  getOrCreate(sessionKey: string): Session {
-    const existing = this.cache.get(sessionKey);
-    if (existing) return existing;
-    if (this.cache.size >= this.maxSessions) {
-      const first = this.cache.keys().next().value;
-      if (first) this.cache.delete(first);
-    }
-    const session = new Session(sessionKey);
-    this.cache.set(sessionKey, session);
-    return session;
-  }
-  async save(session: Session): Promise<void> {
-    this.cache.set(session.sessionKey, session);
-  }
-  invalidate(sessionKey: string): void {
-    this.cache.delete(sessionKey);
-  }
-}
-
-export class SessionManager implements SessionStore {
-  private workspace: string;
-  private sessionsDir: string;
-  private cache: Map<string, Session>;
+  private snapshots = new Map<string, string>();
   private maxSessions: number;
   private maxCanonicalMessages: number;
   private maxCanonicalBytes: number;
   autoCompact: AutoCompact;
 
-  constructor(workspace: string, options?: SessionManagerOptions) {
-    this.workspace = workspace;
-    this.sessionsDir = path.join(workspace, '.slide', 'sessions');
-    this.cache = new Map();
-    this.maxSessions = options?.maxSessions ?? DEFAULT_MAX_SESSIONS;
-    this.maxCanonicalMessages = options?.maxCanonicalMessages ?? 100_000;
-    this.maxCanonicalBytes = options?.maxCanonicalBytes ?? 64 * 1024 * 1024;
+  constructor(options?: number | SessionStoreOptions) {
+    const opts = typeof options === 'number' ? { maxSessions: options } : (options ?? {});
+    this.maxSessions = opts.maxSessions ?? DEFAULT_MAX_SESSIONS;
+    this.maxCanonicalMessages = opts.maxCanonicalMessages ?? 100_000;
+    this.maxCanonicalBytes = opts.maxCanonicalBytes ?? 64 * 1024 * 1024;
     this.autoCompact = new AutoCompact({
-      sessionTtlMinutes: options?.sessionTtlMinutes,
-      maxMessagesPerSession: options?.maxMessagesPerSession,
+      sessionTtlMinutes: opts.sessionTtlMinutes,
+      maxMessagesPerSession: opts.maxMessagesPerSession,
     });
   }
 
-  /** SHA-256 hash for filesystem-safe session key filename. */
-  safeKey(sessionKey: string): string {
-    return crypto.createHash('sha256').update(sessionKey).digest('hex');
-  }
-
-  /** Get or create a session by key. Handles auto-compaction on load. */
   getOrCreate(sessionKey: string): Session {
     const existing = this.cache.get(sessionKey);
     if (existing) return existing;
-
-    // Evict LRU if at capacity
     if (this.cache.size >= this.maxSessions) {
       const first = this.cache.keys().next().value;
       if (first) this.cache.delete(first);
     }
-
-    // Loading also repairs corrupted files.
-    const loaded = this._load(sessionKey);
-    if (loaded) {
-      // Run auto-compaction check
-      const session = loaded;
-      if (loaded.messages.length > this.autoCompact['_maxMessages']) {
-        loaded.retainRecentLegalSuffix(DEFAULT_RECENT_SUFFIX_MESSAGES);
-      }
-      this.cache.set(sessionKey, session);
-      return session;
+    const raw = this.snapshots.get(sessionKey);
+    const session = raw ? InMemorySessionStore.hydrateSnapshot(sessionKey, raw) : new Session(sessionKey);
+    if (raw && session.messages.length > this.autoCompact['_maxMessages']) {
+      session.retainRecentLegalSuffix(DEFAULT_RECENT_SUFFIX_MESSAGES);
     }
-
-    const session = new Session(sessionKey);
     this.cache.set(sessionKey, session);
     return session;
   }
 
-  /** Save session to JSONL disk file. Atomic write with fsync. */
-  async save(session: Session, opts?: { fsync?: boolean }): Promise<void> {
-    await fsp.mkdir(this.sessionsDir, { recursive: true, mode: 0o700 });
-    await fsp.chmod(this.sessionsDir, 0o700);
-
+  async save(session: Session): Promise<void> {
     session.ensureFactIds();
-
-    const filePath = path.join(this.sessionsDir, `${this.safeKey(session.sessionKey)}.jsonl`);
-
-    // Build JSONL lines: one per message + metadata as last line
-    const lines: string[] = [];
     const completedTools = new Set(session.messages.filter(m => m.role === 'tool').map(m => m.tool_call_id));
     const storedMessages = session.messages.map(msg => {
       const pending = msg.tool_calls?.some(call => !completedTools.has(call.id));
       try {
-        const result = acknowledgeMessageParts(msg, { status: msg.messageParts?.status === 'failed' || msg.messageParts?.status === 'discarded' ? msg.messageParts.status :
-          pending ? 'partial' : statusForStopReason(msg.metadata?.stopReason), durable: { kind: 'jsonl', reference: msg.id! } });
+        const result = acknowledgeMessageParts(msg, {
+          status: msg.messageParts?.status === 'failed' || msg.messageParts?.status === 'discarded'
+            ? msg.messageParts.status
+            : pending ? 'partial' : statusForStopReason(msg.metadata?.stopReason),
+          durable: { kind: 'checkpoint', reference: msg.id! },
+        });
         const stop = msg.metadata?.stopReason;
-        if (stop) result.messageParts.runTerminal = stop === 'completed' ? 'completed' : stop === 'cancelled' ? 'cancelled'
-          : stop === 'timed_out' ? 'timed_out' : stop === 'max_iterations' ? 'partial' : 'failed';
+        if (stop) {
+          result.messageParts.runTerminal = stop === 'completed' ? 'completed'
+            : stop === 'cancelled' ? 'cancelled'
+            : stop === 'timed_out' ? 'timed_out'
+            : stop === 'max_iterations' ? 'partial'
+            : 'failed';
+        }
         return result;
+      } catch {
+        return structuredClone(msg);
       }
-      catch { return structuredClone(msg); }
     });
-    for (const msg of storedMessages) {
-      lines.push(JSON.stringify(msg));
+    const serialized = InMemorySessionStore.serializeSnapshot(session, storedMessages);
+    if (session.messages.length > this.maxCanonicalMessages || Buffer.byteLength(serialized) > this.maxCanonicalBytes) {
+      throw new Error('CANONICAL_CAPACITY_EXCEEDED');
     }
-    // Metadata line
+    session.messages = storedMessages;
+    this.snapshots.set(session.sessionKey, serialized);
+    this.cache.set(session.sessionKey, session);
+  }
+
+  exportSnapshot(sessionKey: string): string | null {
+    return this.snapshots.get(sessionKey) ?? null;
+  }
+
+  importSnapshot(sessionKey: string, snapshot: string): void {
+    this.snapshots.set(sessionKey, snapshot);
+    this.cache.delete(sessionKey);
+  }
+
+  invalidate(sessionKey: string): void {
+    this.cache.delete(sessionKey);
+  }
+
+  async flushAll(): Promise<number> {
+    let count = 0;
+    for (const session of this.cache.values()) {
+      await this.save(session);
+      count++;
+    }
+    return count;
+  }
+
+  async deleteSession(sessionKey: string): Promise<void> {
+    this.cache.delete(sessionKey);
+    this.snapshots.delete(sessionKey);
+  }
+
+  async listSessions(): Promise<Array<{ key: string; createdAt: number; updatedAt: number; messageCount: number }>> {
+    const results: Array<{ key: string; createdAt: number; updatedAt: number; messageCount: number }> = [];
+    for (const [key, raw] of this.snapshots.entries()) {
+      const hydrated = InMemorySessionStore.hydrateSnapshot(key, raw);
+      results.push({
+        key: hydrated.sessionKey,
+        createdAt: hydrated.createdAt,
+        updatedAt: hydrated.updatedAt,
+        messageCount: hydrated.messages.length,
+      });
+    }
+    return results;
+  }
+
+  static serializeSnapshot(session: Session, messages: SessionEntry[] = session.messages): string {
+    const lines = messages.map(m => JSON.stringify(m));
     lines.push(JSON.stringify({
       _type: 'session',
       __meta__: true,
@@ -506,33 +508,11 @@ export class SessionManager implements SessionStore {
       last_consolidated: session.last_consolidated,
       canonical_version: 1,
     }));
-
-    // Atomic write: tmp + rename
-    const content = lines.join('\n') + '\n';
-    if (session.messages.length > this.maxCanonicalMessages || Buffer.byteLength(content) > this.maxCanonicalBytes) {
-      throw new Error('CANONICAL_CAPACITY_EXCEEDED');
-    }
-    const tmpPath = filePath + '.' + crypto.randomUUID() + '.tmp';
-    await fsp.writeFile(tmpPath, content, { encoding: 'utf-8', mode: 0o600 });
-
-    if (opts?.fsync) {
-      const fd = await fsp.open(tmpPath, 'r+');
-      try { await fd.sync(); } finally { await fd.close(); }
-    }
-
-    await fsp.rename(tmpPath, filePath);
-    if (opts?.fsync) {
-      const directory = await fsp.open(this.sessionsDir, 'r');
-      try { await directory.sync(); } finally { await directory.close(); }
-    }
-    session.messages = storedMessages;
+    return lines.join('\n') + '\n';
   }
 
-  /** Load and atomically migrate valid facts. Repair never invents missing data. */
-  _load(sessionKey: string): Session | null {
-    const filePath = path.join(this.sessionsDir, `${this.safeKey(sessionKey)}.jsonl`);
-    if (!fs.existsSync(filePath)) return null;
-    const content = fs.readFileSync(filePath, 'utf-8');
+  /** Pure in-memory hydration & legacy summary migration (performs zero file I/O). */
+  static hydrateSnapshot(sessionKey: string, content: string): Session {
     const session = new Session(sessionKey);
     let version = 0;
     let corrupt = 0;
@@ -550,7 +530,6 @@ export class SessionManager implements SessionStore {
         session.last_consolidated = parsed.last_consolidated ?? 0;
         version = parsed.canonical_version ?? 0;
       } else if (['user', 'assistant', 'system', 'tool'].includes(parsed.role)) {
-        // Old cold-load summary injection is derived, never original system authority.
         if (parsed.source && parsed.source !== 'fact') {
           if (parsed.role === 'system') legacyDerived.push(parsed as SessionEntry);
           derived++; continue;
@@ -558,7 +537,6 @@ export class SessionManager implements SessionStore {
         session.messages.push(parsed as SessionEntry);
       } else { corrupt++; }
     }
-    // Only exact known injected summaries are migrated; a prefix alone is not evidence.
     const legacyText = session.metadata._last_summary;
     if (legacyText && !session.metadata.context_summary) {
       session.metadata.context_summary = { text: legacyText, generation: 0, provenance: 'legacy/unknown', sourceIds: [], legacyEntries: [] };
@@ -567,8 +545,9 @@ export class SessionManager implements SessionStore {
     }
     if (legacyDerived.length) {
       const prior = session.metadata.context_summary;
-      session.metadata.context_summary = prior ? { ...prior, legacyEntries: [...(prior.legacyEntries ?? []), ...legacyDerived] } :
-        { text: legacyDerived.map(m => m.content).join('\n'), generation: 0, provenance: 'legacy/unknown', sourceIds: [], legacyEntries: legacyDerived };
+      session.metadata.context_summary = prior
+        ? { ...prior, legacyEntries: [...(prior.legacyEntries ?? []), ...legacyDerived] }
+        : { text: legacyDerived.map(m => m.content).join('\n'), generation: 0, provenance: 'legacy/unknown', sourceIds: [], legacyEntries: legacyDerived };
     }
     const record = session.metadata.context_summary;
     if (record?.provenance === 'legacy/unknown') {
@@ -579,112 +558,30 @@ export class SessionManager implements SessionStore {
         return !injected;
       });
     }
-    const missingIds = session.messages.some(m => !m.id || !m.turnId || !m.runId);
     const missingParts = session.messages.some(m => !m.messageParts);
     session.ensureFactIds();
     const completedTools = new Set(session.messages.filter(m => m.role === 'tool').map(m => m.tool_call_id));
-    if (missingParts) session.messages = session.messages.map(m => {
-      const pending = m.tool_calls?.some(call => !completedTools.has(call.id));
-      try { return acknowledgeMessageParts(m, { status: pending ? 'partial' : statusForStopReason(m.metadata?.stopReason), durable: { kind: 'jsonl', reference: m.id! } }); }
-      catch { return m; }
-    });
-    if (!version) session.metadata.history_gaps = [...((session.metadata.history_gaps ?? []) as unknown[]),
-      { kind: 'legacy_retention_unknown', detail: 'Older versions may have trimmed facts; unavailable facts cannot be recovered.' }];
-    if (corrupt || derived) session.metadata.history_gaps = [...((session.metadata.history_gaps ?? []) as unknown[]),
-      { kind: 'repair', corruptLines: corrupt, excludedDerived: derived }];
-    if (!version || missingIds || missingParts || corrupt || derived) {
-      const lines = session.messages.map(m => JSON.stringify(m));
-      lines.push(JSON.stringify({ _type: 'session', __meta__: true, sessionKey, canonical_version: 1,
-        metadata: session.metadata, createdAt: session.createdAt, updatedAt: session.updatedAt,
-        last_consolidated: session.last_consolidated }));
-      const repaired = lines.join('\n') + '\n';
-      if (session.messages.length > this.maxCanonicalMessages || Buffer.byteLength(repaired) > this.maxCanonicalBytes) throw new Error('CANONICAL_CAPACITY_EXCEEDED');
-      const tmp = filePath + '.' + crypto.randomUUID() + '.tmp';
-      fs.chmodSync(this.sessionsDir, 0o700);
-      const fd = fs.openSync(tmp, 'w', 0o600);
-      try { fs.writeFileSync(fd, repaired, 'utf-8'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-      fs.renameSync(tmp, filePath);
-      const directory = fs.openSync(this.sessionsDir, 'r');
-      try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+    if (missingParts) {
+      session.messages = session.messages.map(m => {
+        const pending = m.tool_calls?.some(call => !completedTools.has(call.id));
+        try {
+          return acknowledgeMessageParts(m, {
+            status: pending ? 'partial' : statusForStopReason(m.metadata?.stopReason),
+            durable: { kind: 'checkpoint', reference: m.id! },
+          });
+        } catch {
+          return m;
+        }
+      });
+    }
+    if (!version) {
+      session.metadata.history_gaps = [...((session.metadata.history_gaps ?? []) as unknown[]),
+        { kind: 'legacy_retention_unknown', detail: 'Older versions may have trimmed facts; unavailable facts cannot be recovered.' }];
+    }
+    if (corrupt || derived) {
+      session.metadata.history_gaps = [...((session.metadata.history_gaps ?? []) as unknown[]),
+        { kind: 'repair', corruptLines: corrupt, excludedDerived: derived }];
     }
     return session;
-  }
-
-  _repair(sessionKey: string): Session | null { return this._load(sessionKey); }
-
-  /** Flush all cached sessions to disk. Returns count of sessions saved. */
-  async flushAll(): Promise<number> {
-    let count = 0;
-    for (const session of this.cache.values()) {
-      await this.save(session);
-      count++;
-    }
-    return count;
-  }
-
-  /** Invalidate (remove from cache, not from disk). */
-  invalidate(sessionKey: string): void {
-    this.cache.delete(sessionKey);
-  }
-
-  /** Delete session from cache and disk. */
-  async deleteSession(sessionKey: string): Promise<void> {
-    this.cache.delete(sessionKey);
-    const filePath = path.join(this.sessionsDir, `${this.safeKey(sessionKey)}.jsonl`);
-    try {
-      await fsp.unlink(filePath);
-    } catch {
-      // Ignore if file doesn't exist
-    }
-  }
-
-  /**
-   * List all persisted sessions with metadata.
-   * Returns array of { key, createdAt, updatedAt, messageCount } for each session.
-   */
-  async listSessions(): Promise<Array<{ key: string; createdAt: number; updatedAt: number; messageCount: number }>> {
-    try {
-      await fsp.mkdir(this.sessionsDir, { recursive: true, mode: 0o700 });
-      await fsp.chmod(this.sessionsDir, 0o700);
-      const files = await fsp.readdir(this.sessionsDir);
-      const jsonlFiles = files.filter((f: string) => f.endsWith('.jsonl'));
-      const results: Array<{ key: string; createdAt: number; updatedAt: number; messageCount: number }> = [];
-
-      for (const f of jsonlFiles) {
-        const filePath = path.join(this.sessionsDir, f);
-        try {
-          const content = await fsp.readFile(filePath, 'utf-8');
-          const lines = content.trim().split('\n').filter(Boolean);
-          let metaLine: Record<string, unknown> | null = null;
-          let msgCount = 0;
-
-          for (const line of lines) {
-            try {
-              const parsed = JSON.parse(line);
-              if (parsed.__meta__ || parsed._type === 'session') {
-                metaLine = parsed;
-              } else if (parsed.role) {
-                msgCount++;
-              }
-            } catch { /* skip */ }
-          }
-
-          if (metaLine?.sessionKey) {
-            results.push({
-              key: metaLine.sessionKey as string,
-              createdAt: (metaLine.createdAt as number) || 0,
-              updatedAt: (metaLine.updatedAt as number) || 0,
-              messageCount: msgCount,
-            });
-          }
-        } catch {
-          // Skip unreadable files
-        }
-      }
-
-      return results;
-    } catch {
-      return [];
-    }
   }
 }

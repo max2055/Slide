@@ -1,23 +1,15 @@
 /**
- * Tests for Session and SessionManager.
+ * Tests for Session and InMemorySessionStore (zero runtime disk JSONL I/O).
  *
- * Covers the Slide TypeScript session manager behavior.
  * Run: npx vitest run packages/agent-core/src/__tests__/session.test.ts
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { Session, SessionManager, AutoCompact } from "../session.js";
+import { describe, it, expect, beforeEach } from "vitest";
+import { Session, InMemorySessionStore, AutoCompact } from "../session.js";
 import { microcompact } from '../runtime/context-manager.js';
 import type { SessionEntry } from "../session.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
-
-// ── Helpers ──
-
-function tmpDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "session-test-"));
-}
 
 describe("Session", () => {
   let session: Session;
@@ -139,17 +131,16 @@ describe("Session", () => {
   });
 });
 
-describe("SessionManager", () => {
-  let manager: SessionManager;
-  let dir: string;
+describe("InMemorySessionStore (runtime JSONL retired)", () => {
+  let manager: InMemorySessionStore;
 
   beforeEach(() => {
-    dir = tmpDir();
-    manager = new SessionManager(dir);
+    manager = new InMemorySessionStore();
   });
 
-  afterEach(() => {
-    fs.rmSync(dir, { recursive: true, force: true });
+  it("session.ts contains zero filesystem JSONL runtime write code", () => {
+    const src = fs.readFileSync(path.resolve(import.meta.dirname, "../session.ts"), "utf-8");
+    expect(src).not.toMatch(/node:fs|writeFileSync|renameSync|readFileSync|chmodSync|class\s+SessionManager/);
   });
 
   it('retains 501+ facts and parallel tool batches across save/load/projection/summary', async () => {
@@ -169,11 +160,11 @@ describe("SessionManager", () => {
     microcompact(session.getHistory() as any);
     new AutoCompact({ maxMessagesPerSession: 5 }).compactSession(session, 'summary');
     expect(session.canonicalHash()).toBe(hash);
-    await manager.save(session, { fsync: true });
+    await manager.save(session);
     const persistedFacts = structuredClone(session.messages);
     expect(persistedFacts.map(({ messageParts: _parts, ...fact }) => fact)).toEqual(facts.map(({ messageParts: _parts, ...fact }) => fact));
     for (let cold = 0; cold < 3; cold++) {
-      manager = new SessionManager(dir);
+      manager.invalidate('parallel');
       const loaded = manager.getOrCreate('parallel');
       expect(loaded.messages).toEqual(persistedFacts);
       expect(loaded.canonicalHash()).toBe(hash);
@@ -185,27 +176,31 @@ describe("SessionManager", () => {
     expect(session.getCanonicalPage(100, page.nextAfter!).messages[0].id).toBe(facts[100].id);
   });
 
-  it('persists deterministic legacy IDs, repair gaps and excludes repeated injected summaries', async () => {
-    fs.mkdirSync(path.join(dir, '.slide', 'sessions'), { recursive: true });
-    const file = path.join(dir, '.slide', 'sessions', manager.safeKey('legacy') + '.jsonl');
-    fs.writeFileSync(file, [JSON.stringify({ role: 'user', content: 'same' }), '{broken',
+  it('hydrates deterministic legacy IDs, repair gaps and excludes repeated injected summaries in memory', async () => {
+    const legacySnapshot = [
+      JSON.stringify({ role: 'user', content: 'same' }),
+      '{broken',
       JSON.stringify({ role: 'user', content: 'same' }),
       JSON.stringify({ role: 'system', content: 'Previous conversation summary:\nold' }),
-      JSON.stringify({ __meta__: true, sessionKey: 'legacy', metadata: { _last_summary: 'old' } })].join('\n'));
+      JSON.stringify({ __meta__: true, sessionKey: 'legacy', metadata: { _last_summary: 'old' } }),
+    ].join('\n');
+    manager.importSnapshot('legacy', legacySnapshot);
     const loaded = manager.getOrCreate('legacy');
     expect(loaded.messages).toHaveLength(2);
     expect(loaded.messages[0].id).not.toBe(loaded.messages[1].id);
     const original = structuredClone(loaded.messages);
+    await manager.save(loaded);
     for (let i = 0; i < 3; i++) {
-      const cold = new SessionManager(dir).getOrCreate('legacy');
+      manager.invalidate('legacy');
+      const cold = manager.getOrCreate('legacy');
       expect(cold.messages).toEqual(original);
       expect(cold.metadata.history_gaps).toEqual(loaded.metadata.history_gaps);
       await manager.save(cold);
     }
   });
 
-  it('refuses capacity overflow and failed writes without trimming durable facts', async () => {
-    const bounded = new SessionManager(dir, { maxCanonicalMessages: 2 });
+  it('refuses capacity overflow without trimming durable facts', async () => {
+    const bounded = new InMemorySessionStore({ maxCanonicalMessages: 2 });
     const session = bounded.getOrCreate('bounded');
     session.addMessage('user', 'old');
     await bounded.save(session);
@@ -213,10 +208,8 @@ describe("SessionManager", () => {
     const hash = session.canonicalHash();
     await expect(bounded.save(session)).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
     expect(session.canonicalHash()).toBe(hash);
-    expect(new SessionManager(dir).getOrCreate('bounded').messages).toHaveLength(1);
-    const brokenDir = path.join(dir, 'file-not-directory'); fs.writeFileSync(brokenDir, 'x');
-    await expect(new SessionManager(brokenDir).save(session)).rejects.toThrow();
-    expect(session.canonicalHash()).toBe(hash);
+    bounded.invalidate('bounded');
+    expect(bounded.getOrCreate('bounded').messages).toHaveLength(1);
   });
 
   it('explicit retention records complete turn boundaries and refuses unsettled intents', () => {
@@ -233,13 +226,11 @@ describe("SessionManager", () => {
   });
 
   it("getOrCreate returns same session for same key", () => {
-    const load = vi.spyOn(manager, "_load");
     const s1 = manager.getOrCreate("test-key");
     const s2 = manager.getOrCreate("test-key");
     expect(s1).toBe(s2);
     expect(s1.key).toBe("test-key");
     expect(s1.messages).toEqual([]);
-    expect(load).toHaveBeenCalledExactlyOnceWith("test-key");
   });
 
   it("getOrCreate creates new session for different keys", () => {
@@ -250,50 +241,32 @@ describe("SessionManager", () => {
     expect(s2.key).toBe("key-b");
   });
 
-  it("save writes JSONL to disk", async () => {
-    const session = manager.getOrCreate("test-key");
-    session.addMessage("user", "Hello");
-    await manager.save(session);
-
-    const sessionPath = path.join(dir, ".slide", "sessions", manager.safeKey("test-key") + ".jsonl");
-    expect(fs.existsSync(sessionPath)).toBe(true);
-
-    const content = fs.readFileSync(sessionPath, "utf-8");
-    expect(content).toContain("_type");
-    expect(content).toContain("metadata");
-    expect(content).toContain("Hello");
-  });
-
-  it("_load reads back saved session", async () => {
+  it("save serializes snapshot in memory and invalidate reloads saved state", async () => {
     const session = manager.getOrCreate("test-key");
     session.addMessage("user", "Hello");
     session.addMessage("assistant", "Hi there");
     await manager.save(session);
 
-    // Clear cache
+    const content = manager.exportSnapshot("test-key");
+    expect(content).toContain("_type");
+    expect(content).toContain("metadata");
+    expect(content).toContain("Hello");
+
     manager.invalidate("test-key");
-    const loaded = manager._load("test-key");
-    expect(loaded).not.toBeNull();
-    expect(loaded!.messages.length).toBe(2);
-    expect(loaded!.messages[0].content).toBe("Hello");
-    expect(loaded!.messages[1].content).toBe("Hi there");
+    const loaded = manager.getOrCreate("test-key");
+    expect(loaded).not.toBe(session);
+    expect(loaded.messages.length).toBe(2);
+    expect(loaded.messages[0].content).toBe("Hello");
+    expect(loaded.messages[1].content).toBe("Hi there");
   });
 
-  it("flushAll saves all dirty sessions", async () => {
+  it("flushAll saves all cached sessions", async () => {
     const s1 = manager.getOrCreate("key-1");
     const s2 = manager.getOrCreate("key-2");
     s1.addMessage("user", "msg1");
     s2.addMessage("user", "msg2");
     const flushed = await manager.flushAll();
     expect(flushed).toBe(2);
-  });
-
-  it("invalidate removes from cache", () => {
-    const s1 = manager.getOrCreate("test-key");
-    manager.invalidate("test-key");
-    const s2 = manager.getOrCreate("test-key");
-    // Should be a fresh load (but since no file, it creates new)
-    expect(s1).not.toBe(s2);
   });
 
   it("listSessions returns session metadata keyed by session key", async () => {
@@ -310,24 +283,15 @@ describe("SessionManager", () => {
     expect(sessions.every((session) => session.messageCount === 1)).toBe(true);
   });
 
-  it("deleteSession removes from disk and cache", async () => {
+  it("deleteSession removes from memory cache and snapshot map", async () => {
     const session = manager.getOrCreate("test-key");
     session.addMessage("user", "Hello");
     await manager.save(session);
 
     await manager.deleteSession("test-key");
-    expect(manager.getOrCreate("test-key")).not.toBe(session);
-
-    // After delete, a new getOrCreate should create a fresh (empty) session
+    expect(manager.exportSnapshot("test-key")).toBeNull();
     const fresh = manager.getOrCreate("test-key");
+    expect(fresh).not.toBe(session);
     expect(fresh.messages.length).toBe(0);
-  });
-
-  it("safeKey produces filesystem-safe strings", () => {
-    const key = manager.safeKey("hello:world/test!");
-    expect(key).not.toContain(":");
-    expect(key).not.toContain("/");
-    expect(key).not.toContain("!");
-    expect(key.length).toBeGreaterThan(0);
   });
 });

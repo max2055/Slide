@@ -1550,7 +1550,7 @@ export class DirectAdapter implements IAgentEngine {
           const doc = projection.document(m.id!, legacy);
           return { ...m, runId, turnId: userFactId, ...(doc.parts.length ? { messageParts: doc } : {}) };
         });
-      const documents = projectionDocuments(facts.map(m => persistedMessageParts(m, _actor ? 'checkpoint' : 'jsonl',
+      const documents = projectionDocuments(facts.map(m => persistedMessageParts(m, 'checkpoint',
         m.tool_calls?.some(call => !facts.some(result => result.tool_call_id === call.id)) ? 'partial' : 'completed').messageParts!));
       const staged = documents.length ? reduceMessageProjection(projection.state, { version: 1, runId, attempt, sequence: sequence + 1,
         operations: [{ type: 'parts.persisted', documents }] }) : projection.state;
@@ -1814,7 +1814,7 @@ export class DirectAdapter implements IAgentEngine {
       terminalEmitted = true;
       const legacy = { id: `run_${runId}_assistant`, runId, turnId: userFactId, role: 'assistant' as const, content: displayContent, source: 'fact' as const };
       let messageParts = projection.finalDocument(legacy, stopReason !== 'completed');
-      if (!_actor && displayContent) messageParts = persistedMessageParts({ ...legacy, messageParts, metadata: { stopReason } }, 'jsonl').messageParts!;
+      if (!_actor && displayContent) messageParts = persistedMessageParts({ ...legacy, messageParts, metadata: { stopReason } }, 'checkpoint').messageParts!;
       const terminalContent = { finalContent: cleanContent, thinkingContent, stopReason, resolution: result.resolution, messageParts };
       if (stopReason === 'completed') {
         await deliver({ type: 'complete', ...terminalContent });

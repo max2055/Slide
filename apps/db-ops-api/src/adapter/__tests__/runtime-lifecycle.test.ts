@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AgentRunner, ToolRegistry, SessionManager, type LLMProvider, type LLMResponse } from '@slide/agent-core';
+import { AgentRunner, ToolRegistry, InMemorySessionStore, type LLMProvider, type LLMResponse } from '@slide/agent-core';
 import { DirectAdapter } from '../direct-adapter.js';
 import { CronExecutor } from '../../cron/cron-executor.js';
 import { CronManager } from '../../cron/cron-manager.js';
@@ -18,7 +18,7 @@ recordVerifiedCredential(actor, 'unit-token', Date.now() / 1000 + 3600);
 afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks(); await Promise.all(directories.splice(0).map(p => rm(p, { recursive: true, force: true }))); });
 async function adapter(provider: LLMProvider, tools = new ToolRegistry()) {
   const directory = await mkdtemp(join(tmpdir(), 'runtime-lifecycle-')); directories.push(directory);
-  const sessions = new SessionManager(directory);
+  const sessions = new InMemorySessionStore();
   vi.spyOn(sessions, 'save').mockResolvedValue(undefined);
   let checkpoint: Record<string, unknown> | null = null;
   vi.spyOn(chatDatabaseService, 'getSessionMetadata').mockImplementation(async () => ({ canonicalRuntimeCheckpoint: checkpoint }));

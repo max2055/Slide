@@ -3483,26 +3483,13 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 删除分析记录
+  // 删除分析记录（旧版 AI 分析写路径已退役，历史记录保持只读兼容）
   fastify.delete('/api/ai/analysis/:id', {
     preHandler: [verifyToken, requirePermission('ai:manage')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        const existing = await aiAnalysisDatabaseService.getAnalysisById(Number(id));
-        if (!existing || (existing.instance_id && !hasInstanceAccess((request as any).user, Number(existing.instance_id), 'read-only'))) {
-          return reply.code(404).send({ error: '分析记录不存在' });
-        }
-        const result = await aiAnalysisDatabaseService.deleteAnalysis(Number(id));
-        if (result.success) {
-          reply.send({ message: '删除成功' });
-        } else {
-          reply.code(500).send({ error: result.error });
-        }
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
-    }
+    handler: async (_request, reply) => reply.code(410).send({
+      error: 'LEGACY_AI_ANALYSIS_RETIRED',
+      message: '旧版 AI 分析写与删除入口已退役，历史分析记录保持只读可查，请使用 /api/investigations。',
+    }),
   });
 
   // 重新分析（旧版 AI 分析派发已退役，请使用 /api/investigations）
@@ -3527,22 +3514,13 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 保存自动分析配置
+  // 保存自动分析配置（旧版自动分析配置写路径已退役，请使用 /api/investigations 与告警策略）
   fastify.put('/api/ai/config', {
     preHandler: [verifyToken, requirePermission('ai:manage')],
-    handler: async (request, reply) => {
-      try {
-        const body = request.body as any;
-        const result = await aiAnalysisConfigService.saveConfig(body);
-        if (result.success) {
-          reply.send({ success: true, message: '配置已保存' });
-        } else {
-          reply.code(400).send({ error: result.error });
-        }
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
-    }
+    handler: async (_request, reply) => reply.code(410).send({
+      error: 'LEGACY_AI_ANALYSIS_RETIRED',
+      message: '旧版自动 AI 分析配置写入已退役，历史配置仍可只读查看，请通过正式调查与告警策略管理。',
+    }),
   });
 
   // ========== SQL 审核 API ==========
@@ -3804,76 +3782,27 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 手动触发 AI 分析
+  // 手动触发日志 AI 分析（旧版日志分析写入 ai_analysis 已退役，请通过 /api/investigations 发起调查）
   fastify.post('/api/logs/analyze', {
     preHandler: [verifyToken, requirePermission('log:manage')],
     handler: async (request, reply) => {
-      try {
-        const body = request.body as { logIds: number[]; instanceId: number };
-        const { logIds, instanceId } = body;
-
-        if (!Array.isArray(logIds) || logIds.length === 0 || logIds.length > 100
-          || !logIds.every((id) => Number.isSafeInteger(id) && id > 0)) {
-          return reply.code(400).send({ error: 'logIds 必须为最多 100 个正整数' });
-        }
-        if (!instanceId || !Number.isInteger(instanceId) || instanceId <= 0) {
-          return reply.code(400).send({ error: '缺少必要参数：instanceId（正整数）' });
-        }
-        if (!hasInstanceAccess((request as any).user, instanceId, 'read-only')) {
-          return reply.code(403).send({ error: '无权访问该实例' });
-        }
-
-        // 查询指定 logIds 的日志内容
-        const pool = dbConnection.getPool();
-        if (!pool) {
-          return reply.code(500).send({ error: '数据库未连接' });
-        }
-
-        const uniqueLogIds = [...new Set(logIds)];
-        const placeholders = uniqueLogIds.map(() => '?').join(', ');
-        const [rows] = await pool.execute(
-          `SELECT id, instance_id, log_level, source, message, raw_content,
-                  detected_patterns, collected_at, created_at
-           FROM database_logs WHERE instance_id = ? AND id IN (${placeholders})`,
-          [instanceId, ...uniqueLogIds]
-        ) as any;
-
-        if (!Array.isArray(rows) || rows.length === 0) {
-          return reply.code(404).send({ error: '未找到指定的日志记录' });
-        }
-
-        // 解析 detected_patterns JSON 字段
-        const logs = rows.map((row: any) => {
-          if (row.detected_patterns && typeof row.detected_patterns === 'string') {
-            try { row.detected_patterns = JSON.parse(row.detected_patterns); } catch { row.detected_patterns = null; }
-          }
-          return row;
-        });
-
-        // 创建 AI 分析记录
-        const createResult = await aiAnalysisDatabaseService.createAnalysis({
-          analysis_type: 'log_analysis',
-          instance_id: instanceId,
-          trigger_type: 'manual',
-          ttl_minutes: 1440,
-        });
-
-        if (!createResult.success || !createResult.analysisId) {
-          return reply.code(500).send({ error: '创建分析记录失败' });
-        }
-
-        const analysisId = createResult.analysisId;
-
-        // 后台执行分析（非阻塞，使用预创建的 analysisId）
-        databaseLogService.triggerLogAnalysis(logs, instanceId, analysisId).catch((err) => {
-          console.error(`[日志] 手动分析 #${analysisId} 失败:`, err);
-        });
-
-        return reply.send({ success: true, analysisId });
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
+      const body = (request.body ?? {}) as { logIds?: unknown; instanceId?: unknown };
+      const { logIds, instanceId } = body;
+      if (!Array.isArray(logIds) || logIds.length === 0 || logIds.length > 100
+        || !logIds.every((id) => Number.isSafeInteger(id) && (id as number) > 0)) {
+        return reply.code(400).send({ error: 'logIds 必须为最多 100 个正整数' });
       }
-    }
+      if (!instanceId || !Number.isInteger(instanceId) || (instanceId as number) <= 0) {
+        return reply.code(400).send({ error: '缺少必要参数：instanceId（正整数）' });
+      }
+      if (!hasInstanceAccess((request as any).user, instanceId as number, 'read-only')) {
+        return reply.code(403).send({ error: '无权访问该实例' });
+      }
+      return reply.code(410).send({
+        error: 'LEGACY_AI_ANALYSIS_RETIRED',
+        message: '旧版日志 AI 分析派发已并入正式调查体系，请通过 /api/investigations 发起调查；历史分析结果仍可只读查看。',
+      });
+    },
   });
 
   // 查询 AI 分析结果
@@ -3912,21 +3841,14 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
   // ========== 表结构管理 API ==========
 
-  // 触发快照采集
+  // 触发快照采集（持续 schema_snapshots 采集与历史 diff 写入已退役，按需使用实时表结构接口）
   fastify.post('/api/schema/collect/:instanceId', {
     preHandler: [verifyToken, requirePermission('schema:manage'), requireInstanceAccess()],
-    handler: async (request, reply) => {
-      try {
-        const { instanceId } = request.params as any;
-        const result = await schemaService.collectSchema(Number(instanceId));
-        if ('error' in result) {
-          return reply.code(400).send({ success: false, error: result.error });
-        }
-        return reply.send({ success: true, data: result });
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
+    handler: async (_request, reply) => reply.code(410).send({
+      success: false,
+      error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED',
+      message: '持续表结构快照采集已退役，请按需使用实时表结构接口（/api/database/instances/:id/schema-objects）；已有历史快照仍可只读查看。',
+    }),
   });
 
   // 获取快照时间列表
@@ -3974,21 +3896,14 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 触发变更检测（POST）
+  // 触发变更检测（POST — 历史表结构 diff 写入已退役）
   fastify.post('/api/schema/changes/:instanceId', {
     preHandler: [verifyToken, requirePermission('schema:manage'), requireInstanceAccess()],
-    handler: async (request, reply) => {
-      try {
-        const { instanceId } = request.params as any;
-        const result = await schemaService.detectChanges(Number(instanceId));
-        if ('hint' in result) {
-          return reply.send({ success: true, changes: [], hint: result.hint });
-        }
-        return reply.send({ success: true, changes: result });
-      } catch {
-        return reply.code(500).send({ error: 'SCHEMA_READ_FAILED' });
-      }
-    }
+    handler: async (_request, reply) => reply.code(410).send({
+      success: false,
+      error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED',
+      message: '表结构历史快照变更检测触发已退役，请按需使用实时表结构接口；历史快照与已有变更记录仍可只读查看。',
+    }),
   });
 
   // 获取表详情

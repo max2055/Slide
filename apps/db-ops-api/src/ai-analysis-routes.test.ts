@@ -87,4 +87,31 @@ describe('92-03-02: API routes in server.ts', () => {
       }
     });
   });
+
+  describe('Retired write/config routes preserve read-only compatibility (Track B)', () => {
+    it('retires DELETE /api/ai/analysis/:id, PUT /api/ai/config, and POST /api/logs/analyze with 410 LEGACY_AI_ANALYSIS_RETIRED', () => {
+      for (const pattern of [
+        /fastify\.delete\s*\(\s*'\/api\/ai\/analysis\/:id'[\s\S]*?(?=\n  fastify\.|\n\})/,
+        /fastify\.put\s*\(\s*'\/api\/ai\/config'[\s\S]*?(?=\n  fastify\.|\n\})/,
+        /fastify\.post\s*\(\s*'\/api\/logs\/analyze'[\s\S]*?(?=\n  fastify\.|\n\})/,
+      ]) {
+        const match = source.match(pattern);
+        expect(match).not.toBeNull();
+        expect(match![0]).toContain('410');
+        expect(match![0]).toContain('LEGACY_AI_ANALYSIS_RETIRED');
+      }
+    });
+
+    it('retires POST /api/schema/collect/:instanceId and POST /api/schema/changes/:instanceId with 410 SCHEMA_SNAPSHOT_COLLECTION_RETIRED', () => {
+      for (const pattern of [
+        /fastify\.post\s*\(\s*'\/api\/schema\/collect\/:instanceId'[\s\S]*?(?=\n  fastify\.|\n\})/,
+        /fastify\.post\s*\(\s*'\/api\/schema\/changes\/:instanceId'[\s\S]*?(?=\n  fastify\.|\n\})/,
+      ]) {
+        const match = source.match(pattern);
+        expect(match).not.toBeNull();
+        expect(match![0]).toContain('410');
+        expect(match![0]).toContain('SCHEMA_SNAPSHOT_COLLECTION_RETIRED');
+      }
+    });
+  });
 });

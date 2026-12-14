@@ -380,13 +380,9 @@ it('MAX-717 separates log list and statistics failures from success and recovers
   });
 });
 
-it('completes schema capture with one JSON acknowledgement while preserving validation and scope', async () => {
+it('retires schema snapshot capture writes with 410 while preserving access-scope denial first', async () => {
   const { fastify, send } = await setup();
-  const capture = { collected: 5, tables: 2, columns: 5 };
-  const collect = vi.spyOn(schemaService, 'collectSchema')
-    .mockResolvedValueOnce(capture)
-    .mockResolvedValueOnce({ error: '未找到任何表结构数据' })
-    .mockRejectedValueOnce(new Error('fixture storage failure'));
+  const collect = vi.spyOn(schemaService, 'collectSchema');
   registerInline({
     fastify, requirePermission, requireInstanceAccess, schemaService,
     verifyToken: async (request: FastifyRequest) => {
@@ -399,19 +395,15 @@ it('completes schema capture with one JSON acknowledgement while preserving vali
     const forbidden = await post(26);
     expect(forbidden.status).toBe(403);
     await forbidden.json();
+    const retired = await post(25);
+    expect(retired.status).toBe(410);
+    expect(await retired.json()).toMatchObject({ success: false, error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED' });
     expect(collect).not.toHaveBeenCalled();
-    const recorded = await post(25);
-    expect([recorded.status, await recorded.json()]).toEqual([200, { success: true, data: capture }]);
-    const empty = await post(25);
-    expect([empty.status, await empty.json()]).toEqual([400, { success: false, error: '未找到任何表结构数据' }]);
-    const failed = await post(25);
-    expect([failed.status, await failed.json()]).toEqual([500, { error: 'INTERNAL_ERROR' }]);
-    expect(collect.mock.calls).toEqual([[25], [25], [25]]);
-    expect(send).toHaveBeenCalledTimes(4);
+    expect(send).toHaveBeenCalledTimes(2);
   });
 });
 
-it('MAX-717 schema reads distinguish failure, insufficient history, and completed comparisons', async () => {
+it('MAX-717 schema reads distinguish failure, insufficient history, and completed comparisons while POST diff is retired', async () => {
   const { fastify } = await setup();
   registerInline({
     fastify, requirePermission, requireInstanceAccess, schemaDatabaseService, schemaService,
@@ -446,7 +438,9 @@ it('MAX-717 schema reads distinguish failure, insufficient history, and complete
     for (const path of ['snapshots/25', 'snapshot/25', 'changes/25', 'table/25/items']) {
       expect(await read(path)).toEqual(failed);
     }
-    expect(await read('changes/25', 'POST')).toEqual(failed);
+    const postRetired = await read('changes/25', 'POST');
+    expect(postRetired[0]).toBe(410);
+    expect(postRetired[1]).toMatchObject({ success: false, error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED' });
 
     execute.mockResolvedValue([[]]);
     expect(await read('snapshots/25')).toEqual([200, []]);
@@ -455,8 +449,9 @@ it('MAX-717 schema reads distinguish failure, insufficient history, and complete
     expect(await read('changes/25')).toEqual([200, { changes: [], hint }]);
     execute.mockResolvedValueOnce([[newer]]);
     expect(await read('changes/25')).toEqual([200, { changes: [], hint }]);
-    execute.mockResolvedValueOnce([[newer]]);
-    expect(await read('changes/25', 'POST')).toEqual([200, { success: true, changes: [], hint }]);
+    const postAgain = await read('changes/25', 'POST');
+    expect(postAgain[0]).toBe(410);
+    expect(postAgain[1]).toMatchObject({ success: false, error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED' });
 
     execute.mockResolvedValueOnce([[newer, older]]).mockResolvedValueOnce([[column]])
       .mockRejectedValueOnce(new Error('private SQL diagnostics'));

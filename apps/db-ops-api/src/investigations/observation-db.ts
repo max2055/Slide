@@ -71,11 +71,17 @@ export class InvestigationObservationDatabase {
     if (!pool) throw new InvestigationStoreError('INVESTIGATION_QUEUE_UNAVAILABLE');
     const c = await pool.getConnection();
     try {
-      await c.beginTransaction();
+      // Look up immutable session_id BEFORE beginTransaction() so the transaction's
+      // InnoDB REPEATABLE READ snapshot is not established until AFTER acquiring
+      // exclusive FOR UPDATE locks on chat_sessions and investigations. This lets
+      // per-investigation idempotency checks (prior()) read fresh committed rows
+      // without taking cross-investigation gap locks on investigation_workflow_receipts.
       const [binding] = await observationRows(c, 'SELECT session_id FROM investigations WHERE id = ?', [id]);
       if (!binding) throw absentObservation();
+      await c.beginTransaction();
       await c.execute('SELECT id FROM chat_sessions WHERE session_id = ? FOR UPDATE', [binding.session_id]);
-      await c.execute('SELECT id FROM investigations WHERE id = ? FOR UPDATE', [id]);
+      const [locked] = await observationRows(c, 'SELECT id, session_id FROM investigations WHERE id = ? FOR UPDATE', [id]);
+      if (!locked || locked.session_id !== binding.session_id) throw absentObservation();
       const investigation = await this.authorization.load(c as never, id);
       await this.authorization.authorize(c as never, actor, investigation, 'content');
       const value = await work(c, investigation, actor);

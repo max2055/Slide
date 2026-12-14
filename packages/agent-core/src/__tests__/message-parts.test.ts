@@ -1,14 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import fsp from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { acknowledgeMessageParts, compatibleMessageParts, migrateMessageParts, projectProviderMessages, restoreLegacyMessage } from '../message-parts.js';
-import { SessionManager, Session } from '../session.js';
+import { InMemorySessionStore, Session } from '../session.js';
 import { checkpointFacts } from '../runtime/checkpoint.js';
 import type { Message } from '../types.js';
-const dirs: string[] = [];
-afterEach(async () => { vi.restoreAllMocks(); for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
+afterEach(() => { vi.restoreAllMocks(); });
 const call = { id: 'call', type: 'function' as const, function: { name: 'read', arguments: '{"sql":"SELECT 1"}' } };
 const legacy: Message[] = [
   { id: 'policy', role: 'system', content: 'policy <think>literal</think>' },
@@ -97,34 +92,35 @@ it('derived compacted text never revives the canonical raw content', () => {
   expect(projectProviderMessages([{ ...original, source: 'derived', content: 'compact' }], { supportsVision: false, reasoning: 'omit' })[0].content).toBe('compact');
   expect(restoreLegacyMessage(original.messageParts)).toEqual(legacy[2]);
 });
-it('JSONL acknowledgement happens after rename, remains reversible and preserves failure state', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'parts-')); dirs.push(dir);
-  const manager = new SessionManager(dir); const session = manager.getOrCreate('history');
-  session.addMessage('user', 'old'); await manager.save(session, { fsync: true });
-  const path = join(dir, '.slide/sessions', manager.safeKey('history') + '.jsonl');
-  const old = await readFile(path, 'utf8');
+it('snapshot acknowledgement happens atomically, remains reversible and preserves failure state', async () => {
+  const manager = new InMemorySessionStore({ maxCanonicalMessages: 2 }); const session = manager.getOrCreate('history');
+  session.addMessage('user', 'old'); await manager.save(session);
+  const old = manager.exportSnapshot('history');
   session.addMessage('assistant', 'candidate');
-  const rename = vi.spyOn(fsp, 'rename').mockRejectedValueOnce(new Error('FAIL_RENAME'));
-  await expect(manager.save(session)).rejects.toThrow('FAIL_RENAME');
+  session.addMessage('user', 'overflow');
+  await expect(manager.save(session)).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
   expect(session.messages.at(-1)?.messageParts?.status).toBe('partial');
-  expect(await readFile(path, 'utf8')).toBe(old);
-  rename.mockRestore();
+  expect(manager.exportSnapshot('history')).toBe(old);
+  session.messages.pop();
   await manager.save(session);
-  const loaded = new SessionManager(dir).getOrCreate('history');
+  manager.invalidate('history');
+  const loaded = manager.getOrCreate('history');
   expect(loaded.messages).toEqual(session.messages);
   expect(loaded.messages.at(-1)?.messageParts?.status).toBe('completed');
   expect(restoreLegacyMessage(loaded.messages.at(-1)!.messageParts!).content).toBe('candidate');
-  session.addMessage('assistant', 'cancelled-prefix', { metadata: { stopReason: 'cancelled' } });
-  await manager.save(session); expect(session.messages.at(-1)?.messageParts?.status).toBe('partial');
-  session.addMessage('assistant', 'failed-prefix', { metadata: { stopReason: 'error' } });
-  await manager.save(session); expect(session.messages.at(-1)?.messageParts?.status).toBe('failed');
+  const unlimited = new InMemorySessionStore();
+  const s2 = unlimited.getOrCreate('status-check');
+  s2.addMessage('assistant', 'cancelled-prefix', { metadata: { stopReason: 'cancelled' } });
+  await unlimited.save(s2); expect(s2.messages.at(-1)?.messageParts?.status).toBe('partial');
+  s2.addMessage('assistant', 'failed-prefix', { metadata: { stopReason: 'error' } });
+  await unlimited.save(s2); expect(s2.messages.at(-1)?.messageParts?.status).toBe('failed');
 });
 it('durable tool intent stays partial until its result is durable', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'parts-intent-')); dirs.push(dir);
-  const manager = new SessionManager(dir); const session = manager.getOrCreate('intent');
+  const manager = new InMemorySessionStore(); const session = manager.getOrCreate('intent');
   session.addMessage('user', 'read'); session.addMessage('assistant', null, { tool_calls: [call] });
   await manager.save(session); expect(session.messages[1].messageParts?.status).toBe('partial');
-  expect(new SessionManager(dir).getOrCreate('intent').messages[1].messageParts?.status).toBe('partial');
+  manager.invalidate('intent');
+  expect(manager.getOrCreate('intent').messages[1].messageParts?.status).toBe('partial');
   session.addMessage('tool', 'settled', { tool_call_id: call.id });
   await manager.save(session); expect(session.messages[1].messageParts?.status).toBe('completed');
 });

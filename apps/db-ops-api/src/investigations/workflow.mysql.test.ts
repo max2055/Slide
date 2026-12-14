@@ -450,5 +450,137 @@ describe.skipIf(!port)('MAX242 original workflow HTTP/JWT/SQL',()=>{
   );
   expect(Number(bindingSummary.n)).toBe(1);
   expect(Number(bindingSummary.inv_count)).toBe(1);
+
+  // 10. Round-7 P1-2: Unverified/unauthorized disposal retest attempts must NOT lock recovery criterion;
+  //     subsequent rightful owner with stricter criterion succeeds and establishes the lock.
+  const { investigation: inv3, acceptance: acc3 } = await f.bridge.create(
+    f.owner,
+    {
+      idempotencyKey: randomUUID(), title: 'review_a criterion lock episode', goal: 'Verify criterion lock requires verified disposal', profileId: 'ops', profileVersion: 5,
+      resources: [{ ...resource, role: 'primary' }],
+      context: { subject: { kind: 'resource', resource }, from, to, externalSource: 'hertzbeat', hertzbeatEventIds: [79] },
+    },
+    { message: 'Inspect 3', idempotencyKey: randomUUID() },
+  );
+  const snap3 = { ...snapshot, eventId: 79, members: [{ ...snapshot.members[0], eventId: 79, ruleId: 101 }] };
+  await f.rows(
+    "INSERT INTO hertzbeat_alert_investigations(source_id,kind,event_id,member_snapshot_hash,owner_id,investigation_id,snapshot) VALUES ('review-r5','alert',79,UNHEX(SHA2('r5-3',256)),101,?,?)",
+    [inv3.id, JSON.stringify(snap3)],
+  );
+  await f.rows(
+    "INSERT INTO hertzbeat_alert_occurrences(id,source_id,upstream_id,started_ms,fingerprint_hash,ended_ms,source_status,rule_id,binding_key,checked_ms,seen_generation,verification_pending) VALUES(79,'review-r5',79,?,UNHEX(SHA2('r5-3',256)),?,'resolved',101,UNHEX(SHA2('r5-b3',256)),?,1,0)",
+    [now - 120_000, now - 60_000, now],
+  );
+  const [req3] = await f.rows('SELECT message_id FROM investigation_requests WHERE id=?', [acc3!.requestId]);
+  const { run: run3 } = await new AgentRunService(() => f.pool as never).claim(f.owner.userId, inv3.sessionId, req3.message_id, `investigation:${acc3!.requestId}`);
+  const b3 = { investigationId: inv3.id, requestId: acc3!.requestId, runId: run3.id };
+  const p3 = await f.evidence.put(f.owner, b3, randomUUID(), { source: 'controlled-observation', summary: 'Prior 3', resources: [resource], observedFrom: from, observedTo: to, collectedAt: new Date().toISOString(), raw: { status: 'unconfirmed' } });
+  await f.results.put(f.owner, b3, randomUUID(), 0, {
+    schemaVersion: 2 as const, subject: { kind: 'resource' as const, resource }, summary: 'Baseline 3',
+    facts: [{ statement: 'High threads 3', evidenceIds: [p3.id] }], hypotheses: [], claims: [],
+    rootCauseVerification: { status: 'unverified' as const }, unresolvedQuestions: ['Pending'], recommendations: [],
+    problemStatus: 'unconfirmed' as const, provenance: { modelVersion: 'not-called', promptVersion: 'fixture', toolVersions: {}, runtimeRunId: run3.id, usageStatus: 'unavailable' as const },
+    createdAt: new Date(now - 50_000).toISOString(),
+  });
+  await f.rows('UPDATE investigation_results SET created_at=? WHERE investigation_id=?', [new Date(now - 50_000), inv3.id]);
+  await f.rows("UPDATE agent_runs SET state='completed',finished_at=NOW() WHERE id=?", [run3.id]);
+  await f.rows('UPDATE investigations SET active_request_id=NULL WHERE id=?', [inv3.id]);
+  await f.rows("INSERT IGNORE INTO investigation_members(investigation_id,user_id,role,granted_by) VALUES(?,102,'operator',101)", [inv3.id]);
+
+  // Create fresh opA3 owned by actor 101
+  const opA3 = randomUUID();
+  await f.rows(
+    `INSERT INTO operations(id,actor_id,origin,resource_type,resource_id,command_type,risk,idempotency_key,correlation_id,state,finished_at)
+     VALUES(?,101,'sql-console','database-instance','101','write','low',?,?, 'succeeded', FROM_UNIXTIME(?))`,
+    [opA3, randomUUID(), randomUUID(), Math.floor(baseSecMs / 1000)],
+  );
+  await f.rows(
+    `INSERT INTO approval_requests(id,instance_id,sql_text,sql_hash,risk_level,status,submitted_by,target_database,authorization_source,operation_id)
+     VALUES(9104,101,'INSERT INTO review_a.tickets VALUES (32,1,0)',SHA2(?,256),'low','executed',101,'review_a','policy_low_risk',?)`,
+    [opA3, opA3],
+  );
+  await f.rows(
+    `INSERT INTO sql_execution_intents(operation_id,approval_request_id,instance_id,target_database,sql_text,reviewer_id,actor_id,state,created_at,updated_at)
+     VALUES(?,9104,101,'review_a','INSERT INTO review_a.tickets VALUES (32,1,0)',0,'101','succeeded',FROM_UNIXTIME(?/1000),FROM_UNIXTIME(?/1000))`,
+    [opA3, intentMs - 15, intentMs],
+  );
+
+  const [v3a] = await f.rows('SELECT version FROM investigations WHERE id=?', [inv3.id]);
+  // Step 10a: Unauthorized operator 102 cites opA3 with loose <= 1000 -> rejected & must NOT lock criterion
+  const unauthPoison = await wf.retest(
+    operatorWithoutApprovalView, inv3.id, randomUUID(),
+    { expectedVersion: Number(v3a.version), eventId: 79, confirmed: true, from: new Date(intentMs + 100).toISOString(), to: new Date(intentMs + 600).toISOString(), disposalOperationId: opA3, recoveryCriterion: { operator: 'lte', threshold: 1000 } },
+    okReader as any,
+  );
+  expect(unauthPoison.conclusion).toBe('insufficient_evidence');
+  expect(unauthPoison.gaps).toContain('DISPOSAL_ACTION_NOT_VERIFIED');
+  expect((unauthPoison.recoveryCriterion as any)?.establishedLock).toBe(false);
+
+  // Step 10b: Typo / nonexistent operationId with <= 1000 -> rejected & must NOT lock criterion
+  const [v3b] = await f.rows('SELECT version FROM investigations WHERE id=?', [inv3.id]);
+  const typoAttempt = await wf.retest(
+    f.owner, inv3.id, randomUUID(),
+    { expectedVersion: Number(v3b.version), eventId: 79, confirmed: true, from: new Date(intentMs + 100).toISOString(), to: new Date(intentMs + 600).toISOString(), disposalOperationId: 'nonexistent-op-id', recoveryCriterion: { operator: 'lte', threshold: 1000 } },
+    okReader as any,
+  );
+  expect(typoAttempt.conclusion).toBe('insufficient_evidence');
+  expect(typoAttempt.gaps).toContain('DISPOSAL_ACTION_NOT_VERIFIED');
+  expect((typoAttempt.recoveryCriterion as any)?.establishedLock).toBe(false);
+
+  // Step 10c: Rightful owner submits stricter <= 100 with opA3 -> SUCCEEDS and establishes lock
+  const [v3c] = await f.rows('SELECT version FROM investigations WHERE id=?', [inv3.id]);
+  const strictOk = await wf.retest(
+    f.owner, inv3.id, randomUUID(),
+    { expectedVersion: Number(v3c.version), eventId: 79, confirmed: true, from: new Date(intentMs + 100).toISOString(), to: new Date(intentMs + 600).toISOString(), disposalOperationId: opA3, recoveryCriterion: { operator: 'lte', threshold: 100 } },
+    okReader as any,
+  );
+  expect(strictOk.conclusion).toBe('recovered');
+  expect(strictOk.gaps).toEqual([]);
+  expect(strictOk.evidenceId).toBeTruthy();
+  expect((strictOk.recoveryCriterion as any)?.establishedLock).toBe(true);
+
+  // Step 10d: Subsequent attempt to relax back to <= 1000 IS rejected with RECOVERY_CRITERION_DRIFT
+  const [v3d] = await f.rows('SELECT version FROM investigations WHERE id=?', [inv3.id]);
+  const relaxRejected = await wf.retest(
+    f.owner, inv3.id, randomUUID(),
+    { expectedVersion: Number(v3d.version), eventId: 79, confirmed: true, from: new Date(intentMs + 100).toISOString(), to: new Date(intentMs + 600).toISOString(), disposalOperationId: opA3, recoveryCriterion: { operator: 'lte', threshold: 1000 } },
+    okReader as any,
+  );
+  expect(relaxRejected.conclusion).toBe('insufficient_evidence');
+  expect(relaxRejected.gaps).toContain('RECOVERY_CRITERION_DRIFT');
+  expect(relaxRejected.evidenceId).toBeNull();
+
+  // 11. Round-7 P1-1: Historical conflict quarantine blocks new retest binding with DISPOSAL_BINDING_CONFLICT
+  const conflictOp = randomUUID();
+  await f.rows(
+    `INSERT INTO operations(id,actor_id,origin,resource_type,resource_id,command_type,risk,idempotency_key,correlation_id,state,finished_at)
+     VALUES(?,101,'sql-console','database-instance','101','write','low',?,?, 'succeeded', FROM_UNIXTIME(?))`,
+    [conflictOp, randomUUID(), randomUUID(), Math.floor(baseSecMs / 1000)],
+  );
+  await f.rows(
+    `INSERT INTO approval_requests(id,instance_id,sql_text,sql_hash,risk_level,status,submitted_by,target_database,authorization_source,operation_id)
+     VALUES(9105,101,'INSERT INTO review_a.tickets VALUES (33,1,0)',SHA2(?,256),'low','executed',101,'review_a','policy_low_risk',?)`,
+    [conflictOp, conflictOp],
+  );
+  await f.rows(
+    `INSERT INTO sql_execution_intents(operation_id,approval_request_id,instance_id,target_database,sql_text,reviewer_id,actor_id,state,created_at,updated_at)
+     VALUES(?,9105,101,'review_a','INSERT INTO review_a.tickets VALUES (33,1,0)',0,'101','succeeded',FROM_UNIXTIME(?/1000),FROM_UNIXTIME(?/1000))`,
+    [conflictOp, intentMs - 15, intentMs],
+  );
+  await f.rows(
+    "INSERT INTO investigation_disposal_bindings(operation_id,investigation_id,scope_version,event_id,bound_by,receipt_id,status) VALUES(?,?,?,79,101,NULL,'conflict')",
+    [conflictOp, inv3.id, inv3.scopeVersion],
+  );
+  const wfAfterConflict = await wf.read(f.owner, inv3.id);
+  expect(wfAfterConflict.disposalCandidates.some(c => c.operationId === conflictOp)).toBe(false);
+  const [v3e] = await f.rows('SELECT version FROM investigations WHERE id=?', [inv3.id]);
+  const conflictRetest = await wf.retest(
+    f.owner, inv3.id, randomUUID(),
+    { expectedVersion: Number(v3e.version), eventId: 79, confirmed: true, from: new Date(intentMs + 100).toISOString(), to: new Date(intentMs + 600).toISOString(), disposalOperationId: conflictOp, recoveryCriterion: { operator: 'lte', threshold: 100 } },
+    okReader as any,
+  );
+  expect(conflictRetest.conclusion).toBe('insufficient_evidence');
+  expect(conflictRetest.gaps).toContain('DISPOSAL_BINDING_CONFLICT');
+  expect(conflictRetest.evidenceId).toBeNull();
  }, 60_000);
 });
