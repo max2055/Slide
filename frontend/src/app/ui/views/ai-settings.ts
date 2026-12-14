@@ -22,9 +22,7 @@ interface AiAnalysisConfig {
 export class AiSettingsPage extends LitElement {
   @state() private config: AiAnalysisConfig | null = null;
   @state() private loading = true;
-  @state() private saving = false;
   @state() private error: string | null = null;
-  @state() private successMessage: string | null = null;
   @state() private _instances: { id: number; name: string }[] = [];
   @state() private _instanceDropdownOpen = false;
   @state() private _instanceSearch = "";
@@ -71,6 +69,7 @@ export class AiSettingsPage extends LitElement {
 
     /* Feedback messages */
     .msg { font-size: 12px; padding: 8px 12px; border-radius: var(--radius-sm); margin-bottom: 12px; }
+    .msg-info { background: var(--bg-elevated); color: var(--text); border: 1px solid var(--border); }
     .msg-ok { background: var(--ok-subtle); color: var(--ok); }
     .msg-err { background: var(--danger-subtle); color: var(--danger); }
 
@@ -138,61 +137,14 @@ export class AiSettingsPage extends LitElement {
     }
   }
 
-  private async _save() {
-    if (!this.config) return;
-    this.saving = true;
-    this.error = null;
-    this.successMessage = null;
-    try {
-      const res = await authFetch("/api/ai/config", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(this.config),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `保存失败 (${res.status})`);
-      }
-      this.successMessage = "配置已保存";
-      setTimeout(() => { this.successMessage = null; }, 3000);
-    } catch (e: any) {
-      this.error = e.message;
-    } finally {
-      this.saving = false;
-    }
-  }
-
-  private _toggleEnabled() {
-    if (!this.config) return;
-    this.config = { ...this.config, enabled: !this.config.enabled };
-  }
-
-  private _toggleSeverity(level: string) {
-    if (!this.config) return;
-    const levels = this.config.severityLevels;
-    if (levels.includes(level)) {
-      if (levels.length <= 1) return; // at least one required
-      this.config = { ...this.config, severityLevels: levels.filter(l => l !== level) };
-    } else {
-      this.config = { ...this.config, severityLevels: [...levels, level] };
-    }
-  }
-
-  private _toggleWhitelistInstance(id: number) {
-    if (!this.config) return;
-    const wl = this.config.instanceWhitelist;
-    this.config = { ...this.config, instanceWhitelist: wl.includes(id) ? wl.filter(i => i !== id) : [...wl, id] };
+  private _navigate(tab: "investigations" | "events") {
+    window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab } }));
   }
 
   private get _filteredInstances() {
     const q = this._instanceSearch.toLowerCase().trim();
     if (!q) return this._instances;
     return this._instances.filter(i => i.name.toLowerCase().includes(q) || String(i.id).includes(q));
-  }
-
-  private _removeWhitelistInstance(id: number) {
-    if (!this.config) return;
-    this.config = { ...this.config, instanceWhitelist: this.config.instanceWhitelist.filter(i => i !== id) };
   }
 
   override render() {
@@ -204,20 +156,23 @@ export class AiSettingsPage extends LitElement {
     const allSeverities = ["critical", "error", "warning", "info"];
 
     return html`
-      ${this.successMessage ? html`<div class="msg msg-ok">${this.successMessage}</div>` : ""}
       ${this.error ? html`<div class="msg msg-err">${this.error}</div>` : ""}
 
       <div class="page-header">
-        <h1>自动分析</h1>
-        <p>管理 AI 自动分析的启用开关、分析级别、实例白名单和时间窗口</p>
+        <h1>自动分析（历史只读）</h1>
+        <p>查看历史上保存的自动分析配置快照</p>
+      </div>
+
+      <div class="msg msg-info" role="status">
+        旧版自动分析配置写入已退役，当前仅保留历史配置只读查看；新的诊断与自动排查请前往调查工作台或事件中心。
       </div>
 
       <app-card variant="default">
           <!-- Master toggle -->
           <div class="cfg-toggle-row">
             <span>启用自动分析</span>
-            <label class="cfg-toggle">
-              <input type="checkbox" .checked=${enabled} @change=${this._toggleEnabled} />
+            <label class="cfg-toggle" aria-disabled="true">
+              <input type="checkbox" .checked=${enabled} disabled />
               <span class="slider"></span>
             </label>
           </div>
@@ -227,12 +182,12 @@ export class AiSettingsPage extends LitElement {
             <label class="form-label">分析级别</label>
             <div class="checkbox-group">
               ${allSeverities.map(level => html`
-                <button class="checkbox-label ${severityLevels.includes(level) ? "active" : ""}" @click=${() => this._toggleSeverity(level)}>
+                <button type="button" class="checkbox-label ${severityLevels.includes(level) ? "active" : ""}" disabled>
                   ${level === "critical" ? "严重" : level === "error" ? "错误" : level === "warning" ? "警告" : "提示"}
                 </button>
               `)}
             </div>
-            <div class="help-text">至少选择一项</div>
+            <div class="help-text">历史只读快照</div>
           </div>
 
           <!-- Instance Whitelist -->
@@ -253,7 +208,7 @@ export class AiSettingsPage extends LitElement {
                   ${this._filteredInstances.length > 0
                     ? this._filteredInstances.map(inst => html`
                       <label class="inst-dropdown-item">
-                        <input type="checkbox" .checked=${instanceWhitelist.includes(inst.id)} @change=${() => this._toggleWhitelistInstance(inst.id)} />
+                        <input type="checkbox" .checked=${instanceWhitelist.includes(inst.id)} disabled />
                         <span>${inst.name}</span>
                         <span style="color:var(--muted);font-size:11px;">#${inst.id}</span>
                       </label>
@@ -269,32 +224,33 @@ export class AiSettingsPage extends LitElement {
                 return html`
                   <span class="cfg-tag">
                     ${inst ? inst.name : `#${id}`}
-                    <button @click=${() => this._removeWhitelistInstance(id)}>×</button>
                   </span>
                 `;
               })}
             </div>
-            <div class="help-text">${instanceWhitelist.length > 0 ? "点击 × 移除实例" : "留空表示全部实例参与分析"}</div>
+            <div class="help-text">${instanceWhitelist.length > 0 ? "历史白名单实例（只读）" : "留空表示历史配置覆盖全部实例"}</div>
           </div>
 
           <!-- Time Window -->
           <div class="form-group">
             <label class="form-label">时间窗口</label>
             <div class="cfg-time-row">
-              <input class="form-input" type="time" .value=${timeWindowStart} @change=${(e: any) => this.config = { ...this.config!, timeWindowStart: e.target.value }} />
+              <input class="form-input" type="time" .value=${timeWindowStart} disabled />
               <span style="color:var(--muted);">~</span>
-              <input class="form-input" type="time" .value=${timeWindowEnd} @change=${(e: any) => this.config = { ...this.config!, timeWindowEnd: e.target.value }} />
+              <input class="form-input" type="time" .value=${timeWindowEnd} disabled />
             </div>
-            <div class="help-text">在此时间段内执行自动分析</div>
+            <div class="help-text">历史配置的调度时间段（只读）</div>
           </div>
 
-          <div slot="footer">
-            <button class="btn btn-primary" @click=${this._save} ?disabled=${this.saving}>
-              ${this.saving ? "保存中..." : "保存配置"}
+          <div slot="footer" style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary" @click=${() => this._navigate("investigations")}>
+              前往调查工作台
+            </button>
+            <button type="button" class="btn" @click=${() => this._navigate("events")}>
+              打开事件中心
             </button>
           </div>
-        </app-card>
-      </div>
+      </app-card>
     `;
   }
 }

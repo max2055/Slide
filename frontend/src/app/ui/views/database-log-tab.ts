@@ -5,6 +5,7 @@ import { customElement, property, state } from "lit/decorators.js";
 import { nothing } from "lit-html";
 import "./ai-analysis-result.js";
 import { authFetch } from '../../../api/index.js';
+import { investigationEntryHref } from '../controllers/investigation-entry.js';
 
 const API_BASE = "";
 const OBSERVATION_WINDOW_MS = 5 * 60_000;
@@ -474,45 +475,46 @@ export class DatabaseLogTab extends LitElement {
     this.expandedId = this.expandedId === id ? null : id;
   }
 
-  private async _triggerAnalysis() {
-    if (this.selectedIds.size === 0 || !this.instanceId || this.analysisLoading || this.observationPaused || this.accessInvalidated) return;
-
-    const context = this.contextVersion, instanceId = this.instanceId;
-    this.analysisLoading = true;
-    this.analysisError = null;
-    this.analysisResult = null;
-    this.analysisId = null;
-    this.analysisStatus = "pending";
-
-    try {
-      const token = getToken();
-      const res = await authFetch(`${API_BASE}/api/logs/analyze`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          logIds: Array.from(this.selectedIds),
-          instanceId: this.instanceId,
-        }),
-      });
-
-      if (context !== this.contextVersion || instanceId !== this.instanceId) return;
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => null);
-        throw new Error(errBody?.error || "AI 分析触发失败");
-      }
-
-      const data = await res.json();
-      if (context !== this.contextVersion || instanceId !== this.instanceId) return;
-      this.analysisId = data.analysisId;
-      this._startPolling(data.analysisId);
-    } catch (err: any) {
-      if (context !== this.contextVersion || instanceId !== this.instanceId) return;
-      this.analysisError = err.message || "AI 分析触发失败";
-      this.analysisLoading = false;
+  private _investigationWindow(): { from: string; to: string } {
+    const selectedTimes = this.logs
+      .filter((log) => this.selectedIds.has(log.id))
+      .map((log) => Date.parse(log.collected_at || log.created_at))
+      .filter((ms) => Number.isFinite(ms));
+    if (selectedTimes.length > 0) {
+      const padMs = 5 * 60_000;
+      const fromMs = Math.min(...selectedTimes) - padMs;
+      const toMs = Math.max(...selectedTimes) + padMs;
+      return {
+        from: new Date(fromMs).toISOString(),
+        to: new Date(Math.max(toMs, fromMs + 60_000)).toISOString(),
+      };
     }
+    if (this.queryWindow) {
+      return { from: this.queryWindow.startTime, to: this.queryWindow.endTime };
+    }
+    const now = Date.now();
+    return {
+      from: new Date(now - 3_600_000).toISOString(),
+      to: new Date(now).toISOString(),
+    };
+  }
+
+  private _openFormalInvestigation() {
+    if (this.selectedIds.size === 0 || !this.instanceId || this.analysisLoading || this.observationPaused || this.accessInvalidated) return;
+    const { from, to } = this._investigationWindow();
+    const returnTo = location.pathname.startsWith('/instance-detail')
+      ? `${location.pathname}${location.search}`
+      : `/instance-detail?id=${this.instanceId}`;
+    const href = investigationEntryHref({
+      schemaVersion: 1,
+      resourceRefs: [{ type: 'instance', id: this.instanceId, role: 'primary' }],
+      from,
+      to,
+      sourceEventIds: [],
+      returnTo,
+    });
+    window.history.pushState({}, '', href);
+    window.dispatchEvent(new PopStateEvent('popstate'));
   }
 
   private _startPolling(id: number) {
@@ -780,12 +782,13 @@ export class DatabaseLogTab extends LitElement {
           <div class="header-actions">
             <button aria-busy=${String(this.loading)} class="btn btn-refresh" ?disabled=${this.loading || this.accessInvalidated} @click=${() => { this.queryWindow = null; void this.loadLogs(); void this.loadStats(); }}>刷新</button>
             <button
+              type="button"
               class="btn-primary"
-              aria-busy=${this.analysisLoading}
+              title="旧版日志 AI 分析写入已退役，点击携带所选日志时间范围前往正式调查工作台"
               ?disabled=${this.selectedIds.size === 0 || this.analysisLoading || this.observationPaused || this.accessInvalidated}
-              @click=${this._triggerAnalysis}
+              @click=${this._openFormalInvestigation}
             >
-              AI 分析 (${this.selectedIds.size})
+              前往正式调查 (${this.selectedIds.size})
             </button>
           </div>
         </div>

@@ -294,4 +294,25 @@ describe("InMemorySessionStore (runtime JSONL retired)", () => {
     expect(fresh).not.toBe(session);
     expect(fresh.messages.length).toBe(0);
   });
+
+  it("bounds snapshot retention to maxSessions and prioritizes evicting completed sessions over active checkpoints (Round-8 P1-2)", async () => {
+    const bounded = new InMemorySessionStore({ maxSessions: 4 });
+    const checkpointed = bounded.getOrCreate("active-checkpoint");
+    checkpointed.addMessage("user", "keep me");
+    checkpointed.metadata.runtime_checkpoint = { pendingToolCalls: [{ id: "tc-1" }] };
+    await bounded.save(checkpointed);
+
+    for (let i = 0; i < 12; i++) {
+      const done = bounded.getOrCreate(`completed-${i}`);
+      done.addMessage("user", `prompt-${i}`);
+      done.addMessage("assistant", `reply-${i}`);
+      await bounded.save(done);
+    }
+
+    const listed = await bounded.listSessions();
+    expect(listed.length).toBeLessThanOrEqual(4);
+    expect(bounded.exportSnapshot("active-checkpoint")).not.toBeNull();
+    expect(bounded.exportSnapshot("completed-0")).toBeNull();
+    expect(bounded.exportSnapshot("completed-11")).not.toBeNull();
+  });
 });

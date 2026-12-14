@@ -270,8 +270,6 @@ export class SchemaManagementPage extends LitElement {
   @state() private selectedInstanceName = "";
   @state() private loading = true;
   @state() private error: string | null = null;
-  @state() private collecting = false;
-  @state() private detecting = false;
   @state() private snapshotTimes: SnapshotTime[] = [];
   private tableBrowser = new ListBrowser();
   @state() private tablesLoading = false;
@@ -285,7 +283,6 @@ export class SchemaManagementPage extends LitElement {
   private instancesRequest = 0;
   @state() private tablesError: string | null = null;
   private tableRequest = 0;
-  private contextVersion = 0;
   private snapshotRequest = 0;
   private changesRequest = 0;
   @state() private tableList: TableListEntry[] = [];
@@ -298,7 +295,6 @@ export class SchemaManagementPage extends LitElement {
   @state() private snapshotDetail: TableSchemaRow[] = [];
   @state() private activeTab: "tables" | "changes" = "tables";
   @state() private readAt: string | null = null;
-  @state() private collectResult: { collected: number; tables: number; columns: number } | null = null;
   @state() private hint: string | null = null;
 
   private get _activeInstanceId(): number | null {
@@ -348,7 +344,6 @@ export class SchemaManagementPage extends LitElement {
   };
 
   private resetInstanceData() {
-    this.contextVersion++;
     this.tableRequest++;
     this.snapshotRequest++;
     this.changesRequest++;
@@ -369,11 +364,8 @@ export class SchemaManagementPage extends LitElement {
     this.snapshotsError = this.changesError = '';
     this.snapshotsLoading = this.changesLoading = false;
     this.readAt = null;
-    this.collectResult = null;
     this.hint = null;
     this.error = null;
-    this.collecting = false;
-    this.detecting = false;
   }
 
   private async loadInstances() {
@@ -495,78 +487,23 @@ export class SchemaManagementPage extends LitElement {
     } finally { if (current()) this.changesLoading = false; }
   }
 
-  private async handleCollect() {
+  private _liveSchemaHref(): string {
     const id = this._activeInstanceId;
-    if (!id || this.collecting || this.accessInvalidated || this.schemaAccessError) return;
-    const version = this.contextVersion;
-    const isCurrent = () => version === this.contextVersion && id === this._activeInstanceId;
-    this.collecting = true;
-    this.collectResult = null;
-    try {
-      const res = await authFetch(`/api/schema/collect/${id}`, {
-        method: "POST",
-        headers: { ...this._authHeaders(), "Content-Type": "application/json" },
-        body: "{}",
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-        if (!isCurrent()) return;
-        this.error = err.error || `请求失败 (${res.status})`;
-        return;
-      }
-      const data = await res.json();
-      if (!isCurrent()) return;
-      if (data.success) {
-        this.collectResult = data.data;
-        await this.refreshData();
-      } else {
-        this.error = data.error || "采集失败";
-      }
-    } catch (err: any) {
-      if (isCurrent()) this.error = err.message;
-    } finally {
-      if (isCurrent()) this.collecting = false;
+    if (!id) return '/sql-console';
+    const params = new URLSearchParams({ instanceId: String(id) });
+    if (location.pathname.startsWith('/instance-detail')) {
+      params.set('returnTo', `${location.pathname}${location.search}`);
     }
+    return `/sql-console?${params.toString()}`;
   }
 
-  private async handleDetect() {
-    const id = this._activeInstanceId;
-    if (!id || this.detecting || this.accessInvalidated || this.schemaAccessError) return;
-    const version = this.contextVersion;
-    const isCurrent = () => version === this.contextVersion && id === this._activeInstanceId;
-    ++this.changesRequest;
-    this.changesLoading = false;
-    this.hint = null;
-    this.changes = null;
-    this.error = null;
-    this.detecting = true;
-    try {
-      const res = await authFetch(`/api/schema/changes/${id}`, {
-        method: "POST",
-        headers: { ...this._authHeaders(), "Content-Type": "application/json" },
-        body: "{}",
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-        if (!isCurrent()) return;
-        this.error = err.error || `请求失败 (${res.status})`;
-        if (isCurrent()) this.detecting = false;
-        return;
-      }
-      const data = await res.json();
-      if (!isCurrent()) return;
-      if (data.success) {
-        this.changesError = "";
-        this.hint = data.hint || data.changes?.hint || null;
-        this.changes = !this.hint && Array.isArray(data.changes) ? data.changes : null;
-      } else {
-        this.error = data.error || "检测变更失败";
-      }
-    } catch (err: any) {
-      if (isCurrent()) this.error = err.message;
-    }
-    if (isCurrent()) this.detecting = false;
-  }
+  private _openLiveSchema = (e: MouseEvent) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    const href = this._liveSchemaHref();
+    window.history.pushState({}, '', href);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  };
 
   private async handleTableClick(tableName: string) {
     if (this.expandedTable === tableName) {
@@ -672,7 +609,7 @@ export class SchemaManagementPage extends LitElement {
     const count = (value: number | null, loading: boolean, error: string | null) =>
       loading ? '读取中' : error || !this._activeInstanceId || this.accessInvalidated || this.schemaAccessError ? '未知' : value ?? '未知';
     const changeCount = (value: number) => this.hint ? '未比较'
-      : count(this.changes ? value : null, this.changesLoading || this.detecting, this.changesError);
+      : count(this.changes ? value : null, this.changesLoading, this.changesError);
 
     return html`
       <div class="page">
@@ -697,6 +634,9 @@ export class SchemaManagementPage extends LitElement {
           来源：已存表结构快照 · 观测：${evidenceTime(this.tableList[0]?.snapshot_time)} · ${evidenceTimeState(this.tableList[0]?.snapshot_time)} · 读取：${evidenceTime(this.readAt)}<br>
           范围：采集时的配置范围（MySQL 为配置库的表/视图列元数据；历史未保存库名）。当前配置：${this.instances.find(i => i.id === this._activeInstanceId)?.database_name || '未指定'}，不能据此确认历史库名。表数按快照表名去重，容量覆盖全部可见非系统库，索引页仅含有索引记录的表。
         </p>
+        <p role="status" style="margin:0 0 var(--space-md);padding:var(--space-sm) var(--space-md);border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-elevated);color:var(--text);font-size:var(--text-sm);">
+          持续表结构快照采集与历史变更检测写入已退役，当前仅保留历史快照只读查阅；查看实时表结构请前往 SQL 工作台。
+        </p>
         <!-- 操作栏 -->
         <app-card variant="default">
           <div class="toolbar" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 16px">
@@ -711,26 +651,16 @@ export class SchemaManagementPage extends LitElement {
               </select>
             ` : html`<span style="font-size: var(--text-sm); font-weight: 500; color: var(--text-strong);">实例 ID: ${this.instanceId}</span>`}
 
-            <button class="btn-primary" @click=${this.handleCollect} ?disabled=${this.collecting || !this._activeInstanceId || this.accessInvalidated || !!this.schemaAccessError}>
-              ${this.collecting ? html`<span class="spinner"></span> 采集中...` : "采集快照"}
-            </button>
-
-            <button class="btn" @click=${this.handleDetect} ?disabled=${this.detecting || !this._activeInstanceId || this.accessInvalidated || !!this.schemaAccessError}>
-              ${this.detecting ? html`<span class="spinner"></span> 检测中...` : "检测变更"}
-            </button>
+            ${this._activeInstanceId && !this.accessInvalidated && !this.schemaAccessError ? html`
+              <a class="btn btn-primary" href=${this._liveSchemaHref()} @click=${this._openLiveSchema}>
+                查看实时表结构
+              </a>
+            ` : ""}
 
             <button class="btn btn-refresh" @click=${this.refreshData} style="margin-left: auto;">
               刷新
             </button>
           </div>
-
-          ${this.collectResult
-            ? html`
-                <div style="padding: var(--space-md) var(--space-lg); background: rgba(34, 197, 94, 0.08); border-bottom: 1px solid var(--border); font-size: var(--text-base); color: var(--text);">
-                  采集成功：${this.collectResult.tables} 张表，${this.collectResult.columns} 个列
-                </div>
-              `
-            : ""}
         </app-card>
 
         <!-- Tab 切换 -->
@@ -780,7 +710,7 @@ export class SchemaManagementPage extends LitElement {
     const page = this.tableBrowser.select(this.tableList, row => `${row.table_name} ${row.table_comment || ''}`, row => row.table_name);
     if (this.tableList.length === 0) {
       return html`
-        <app-empty-state title="暂无表结构数据" description="点击「采集快照」从数据库实例采集表结构">
+        <app-empty-state title="暂无表结构数据" description="持续表结构快照采集已退役，当前仅保留历史快照只读查阅；可在 SQL 工作台查看实时表结构。">
           <div slot="icon">${icons['file-text']}</div>
         </app-empty-state>
       `;
@@ -866,12 +796,12 @@ export class SchemaManagementPage extends LitElement {
   private _renderChanges() {
     if (this.schemaAccessError) return "";
     if (!this._activeInstanceId || this.accessInvalidated) return html`<p>请选择可访问的数据库实例</p>`;
-    if (this.changesLoading || this.detecting) return html`<div role="status" class="loading">正在读取变更历史…</div>`;
+    if (this.changesLoading) return html`<div role="status" class="loading">正在读取变更历史…</div>`;
     if (this.changesError) return html`<div role="alert">${this.changesError} <button class="btn btn-refresh" @click=${this.loadChanges}>重试变更历史</button></div>`;
     if (!this.changes) return "";
     if (this.changes.length === 0) {
       return html`
-        <app-empty-state title="暂无变更" description="点击「检测变更」对比最近两次快照">
+        <app-empty-state title="暂无变更" description="历史变更检测写入已退役，当前仅保留已保存的变更记录只读查阅。">
           <div slot="icon">${icons['check-circle']}</div>
         </app-empty-state>
       `;

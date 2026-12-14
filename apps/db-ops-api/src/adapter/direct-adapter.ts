@@ -1961,7 +1961,15 @@ ${result.finalContent || ''}`
         if (result.stopReason === 'completed') session.addMessage('assistant', finalContent, { id: `run_${invokeRunId}_assistant`, runId: invokeRunId, turnId: invokeRunId });
       }
       if (result.stopReason === 'completed') delete session.metadata.runtime_checkpoint;
-      await this.sessionManager.save(session);
+      const isCompletedOneShotBackground = result.stopReason === 'completed'
+        && !session.metadata.runtime_checkpoint
+        && !(this.sessionSubscribers.get(sessionKey)?.size)
+        && (options?.analysisId !== undefined || options?.purpose === 'sql_audit' || options?.purpose === 'sql_approval' || options?.purpose === 'topsql_analysis' || options?.purpose === 'alert_rca' || options?.purpose === 'fault_diagnosis' || options?.purpose === 'resource_diagnosis');
+      if (isCompletedOneShotBackground && typeof this.sessionManager.deleteSession === 'function') {
+        await this.sessionManager.deleteSession(sessionKey);
+      } else {
+        await this.sessionManager.save(session);
+      }
 
       // Broadcast completion to WebSocket clients viewing this session
       const subs = this.sessionSubscribers.get(sessionKey);

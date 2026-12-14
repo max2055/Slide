@@ -50,17 +50,27 @@ describe('MAX-645 / #289 Shadow DOM whitelist interaction', () => {
     expect(menu(view)).toBeNull();
   });
 
-  it('uses native checkbox and label activation to keep selection state consistent', async () => {
+  it('keeps retired config read-only without save mutations and routes to formal workbench/events', async () => {
     const view = await mount();
-    const checkbox = view.shadowRoot!.querySelector('.inst-dropdown-item input') as HTMLInputElement;
-    checkbox.click();
-    await view.updateComplete;
-    expect(checkbox.checked).toBe(true);
-    expect(view.shadowRoot!.querySelector('.inst-dropdown-toggle')!.textContent).toContain('已选 1 个实例');
-    (view.shadowRoot!.querySelector('.inst-dropdown-item') as HTMLLabelElement).click();
-    await view.updateComplete;
-    expect(checkbox.checked).toBe(false);
-    expect(view.shadowRoot!.querySelector('.inst-dropdown-toggle')!.textContent).toContain('全部实例参与分析');
-    expect(menu(view)).not.toBeNull();
+    const root = view.shadowRoot!;
+    expect(root.textContent).toContain('旧版自动分析配置写入已退役');
+    const buttons = [...root.querySelectorAll('button')].map(btn => btn.textContent?.trim() ?? '');
+    expect(buttons.some(text => text.includes('保存配置'))).toBe(false);
+    expect((root.querySelector('.cfg-toggle input') as HTMLInputElement).disabled).toBe(true);
+    expect((root.querySelector('.inst-dropdown-item input') as HTMLInputElement).disabled).toBe(true);
+    expect([...root.querySelectorAll('.checkbox-label')].every(btn => (btn as HTMLButtonElement).disabled)).toBe(true);
+    expect([...root.querySelectorAll('input[type="time"]')].every(input => (input as HTMLInputElement).disabled)).toBe(true);
+
+    const navigated: string[] = [];
+    const onNavigate = (e: Event) => navigated.push((e as CustomEvent).detail?.tab);
+    window.addEventListener('slide-navigate', onNavigate);
+    try {
+      ([...root.querySelectorAll('button')].find(btn => btn.textContent?.includes('前往调查工作台')) as HTMLButtonElement).click();
+      ([...root.querySelectorAll('button')].find(btn => btn.textContent?.includes('打开事件中心')) as HTMLButtonElement).click();
+    } finally {
+      window.removeEventListener('slide-navigate', onNavigate);
+    }
+    expect(navigated).toEqual(['investigations', 'events']);
+    expect(authFetch.mock.calls.some(([, init]) => (init?.method ?? 'GET') !== 'GET')).toBe(false);
   });
 });

@@ -82,7 +82,7 @@ it('calibrated family tokenizer eliminates CJK/JSON byte-bound over-rejection wh
   // Must substantially reduce false-positive over-rejection vs raw UTF-8 byte length
   expect(estimate.tokens).toBeLessThan(conservative.tokens * 0.7);
   // estimateWithProvider must preserve the calibrated bound without re-imposing byte floor
-  const viaProvider = estimateWithProvider(cjkJsonPrompt, [], 'gpt-4o', provider((m, t, model) => calibrated.count(m, t, model)));
+  const viaProvider = estimateWithProvider(cjkJsonPrompt, [], 'gpt-4o', provider((m, t, model) => calibrated.count(m, t, model ?? 'gpt-4o')));
   expect(viaProvider.tokens).toBe(estimate.tokens);
 });
 it('cache is hashed, bounded, expires, invalidates and never shares mutable results', () => {

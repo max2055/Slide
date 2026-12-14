@@ -1426,3 +1426,19 @@ it('keeps the session locked after cancellation until a noncooperative provider 
   finish(await provider.chat([], [])); await second;
   expect(chatStream).toHaveBeenCalledTimes(2);
 });
+
+it('releases completed one-shot background analysis session snapshots immediately while retaining checkpointed runs (Round-8 P1-2)', async () => {
+  const adapter = isolatedAdapter({ tools: new ToolRegistry(), llmProvider: new MockLLMProvider() });
+  adaptersToCleanup.push(adapter);
+  const manager = (adapter as any).sessionManager;
+
+  const completedKey = 'sql-audit-round8-completed';
+  const completed = await adapter.invoke(completedKey, 'audit SELECT 1', undefined, { purpose: 'sql_audit', analysisId: 9001 });
+  expect(completed.stopReason).toBe('completed');
+  expect(manager.exportSnapshot(completedKey)).toBeNull();
+
+  // Interactive/non-oneshot sessions remain retained in memory
+  const interactiveKey = 'interactive-round8-retained';
+  await adapter.chat(interactiveKey, 'hello', () => {});
+  expect(manager.exportSnapshot(interactiveKey)).not.toBeNull();
+});

@@ -182,10 +182,27 @@ it('clears the native row and batch checkboxes when a keyword changes the visibl
   const second = root.querySelector<HTMLInputElement>('[aria-label="选择日志 2"]')!;
   expect(second.checked).toBe(false);
   expect(root.querySelector<HTMLInputElement>('[aria-label="选择本批日志"]')!.checked).toBe(false);
-  expect(root.querySelector('button.btn-primary')!.textContent).toContain('AI 分析 (0)');
+  expect(root.querySelector('button.btn-primary')!.textContent).toContain('前往正式调查 (0)');
   second.click();
   await view.updateComplete;
-  expect(root.querySelector('button.btn-primary')!.textContent).toContain('AI 分析 (1)');
+  expect(root.querySelector('button.btn-primary')!.textContent).toContain('前往正式调查 (1)');
+  expect(root.textContent).not.toContain('AI 分析 (1)');
+
+  fetchMock.mockClear();
+  const popStates: string[] = [];
+  const onPopState = () => popStates.push(location.pathname + location.search);
+  window.addEventListener('popstate', onPopState);
+  try {
+    (root.querySelector('button.btn-primary') as HTMLButtonElement).click();
+  } finally {
+    window.removeEventListener('popstate', onPopState);
+  }
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(popStates).toHaveLength(1);
+  expect(popStates[0]).toContain('/workbench?entry=');
+  const entry = JSON.parse(new URL(popStates[0], location.origin).searchParams.get('entry')!);
+  expect(entry.resourceRefs).toEqual([{ type: 'instance', id: 1, role: 'primary' }]);
+  history.replaceState(null, '', '/');
 });
 
 it('can open retained log records older than the rolling time filters', async () => {

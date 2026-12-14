@@ -853,4 +853,131 @@ describe('SQL Console connection recovery entry', () => {
     expect(user102Console._readPersistedPendingState().receipts).toEqual([]);
     expect(user102Console.tabs[0]?.unknownReceipts ?? []).toEqual([]);
   });
+
+  it('clears live editor text, target, and disables execution on cross-tab account switch without reload (Round-8 P0-1)', async () => {
+    localStorage.clear();
+    const fakeJwt = (userId: number, sessionId: string) => {
+      const payload = btoa(JSON.stringify({ userId, sessionId })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      return `eyJhbGciOiJIUzI1NiJ9.${payload}.sig`;
+    };
+    localStorage.setItem('token', fakeJwt(101, 'sess-101'));
+    const writeSql = 'INSERT INTO entries (category) VALUES (101)';
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql' }];
+    subject.selectedId = 101;
+    subject.selectedDatabase = 'review_a';
+    const destroySpy = vi.fn();
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: writeSql, sqlVersion: 0,
+      editorView: {
+        destroy: destroySpy,
+        state: { doc: { toString: () => writeSql }, selection: { main: { empty: true, from: 0, to: 0 } }, sliceDoc: () => writeSql },
+      },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+    subject._activeCallerSession = subject._captureCallerSession();
+    subject._switchTab = vi.fn((id: string) => { subject.activeTabId = id; });
+
+    // Same-user token refresh preserves editor and target
+    localStorage.setItem('token', fakeJwt(101, 'sess-101'));
+    subject._storageBoundaryHandler(new StorageEvent('storage', { key: 'token', newValue: localStorage.getItem('token') }));
+    expect(subject.sessionInvalidated).toBe(false);
+    expect(subject.selectedId).toBe(101);
+    expect(subject.tabs[0]?.sql).toBe(writeSql);
+
+    // Cross-tab switch to another user clears live SQL, target, and blocks execution
+    localStorage.setItem('token', fakeJwt(102, 'sess-102'));
+    subject._storageBoundaryHandler(new StorageEvent('storage', { key: 'token', newValue: localStorage.getItem('token') }));
+    expect(destroySpy).toHaveBeenCalledTimes(1);
+    expect(subject.sessionInvalidated).toBe(true);
+    expect(subject.selectedId).toBe(0);
+    expect(subject.selectedDatabase).toBe('');
+    expect(subject.instances).toEqual([]);
+    expect(subject.tabs).toHaveLength(1);
+    expect(subject.tabs[0]?.sql).toBe('');
+    expect(subject._canQuery).toBe(false);
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    await subject._execute();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('atomically compacts or preserves pre-dispatch receipt under tight quota so reload never loses guard (Round-8 P0-2)', async () => {
+    localStorage.clear();
+    const writeSql = 'INSERT INTO entries (category) VALUES (77)';
+    let currentSql = writeSql;
+    const subject = page();
+    subject.canQuery = true;
+    subject.instanceListLoading = false;
+    subject.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql', database_name: 'review_a' }];
+    subject.selectedId = 101;
+    subject.selectedDatabase = 'review_a';
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: writeSql, sqlVersion: 0,
+      editorView: { state: { doc: { toString: () => currentSql }, selection: { main: { empty: false, from: 0, to: writeSql.length } }, sliceDoc: () => writeSql } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+
+    const realSetItem = Storage.prototype.setItem;
+    let quotaCapBytes = Infinity;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      if (k.startsWith('slide-sql-pending-receipts') && v.length > quotaCapBytes) {
+        throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+      }
+      return realSetItem.call(this, k, v);
+    });
+
+    // Case 1: tight headroom where full receipt exceeds quota, compact receipt fits
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
+      // Simulate user editing another line while write is in flight so !isCurrent triggers
+      currentSql = `${writeSql}\nSELECT 1`;
+      subject.tabs[0].sql = currentSql;
+      subject.tabs[0].sqlVersion += 1;
+      quotaCapBytes = 380; // Full completed receipt > 380B, compact receipt <= 380B
+      return Response.json({
+        success: true,
+        columns: [], rows: [], rowCount: 1, affectedRows: 1, executionTimeMs: 4,
+        operationId: 'op-tight-quota-1',
+      });
+    });
+
+    await subject._execute();
+    const afterTight = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}');
+    expect(afterTight.receipts).toHaveLength(1);
+    expect(afterTight.receipts[0]).toMatchObject({
+      kind: 'completed_during_context_change',
+      operationId: 'op-tight-quota-1',
+      sqlText: writeSql,
+    });
+
+    // Case 2: zero remaining headroom after dispatch — atomic replacement preserves original pre-dispatch guard
+    localStorage.clear();
+    quotaCapBytes = Infinity;
+    currentSql = writeSql;
+    subject.tabs[0].sql = writeSql;
+    subject.tabs[0].sqlVersion = 0;
+    subject.tabs[0].unknownReceipt = null;
+    subject.tabs[0].unknownReceipts = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
+      currentSql = `${writeSql}\nSELECT 2`;
+      subject.tabs[0].sql = currentSql;
+      subject.tabs[0].sqlVersion += 1;
+      quotaCapBytes = 10; // Reject ANY post-dispatch write
+      return Response.json({
+        success: true,
+        columns: [], rows: [], rowCount: 1, affectedRows: 1, executionTimeMs: 4,
+        operationId: 'op-zero-quota-2',
+      });
+    });
+
+    await subject._execute();
+    const afterZero = JSON.parse(localStorage.getItem(subject._pendingStorageKey()) ?? '{}');
+    expect(afterZero.receipts).toHaveLength(1);
+    expect(afterZero.receipts[0].sqlText).toBe(writeSql);
+    expect(afterZero.receipts[0].idempotencyKey).toBeTruthy();
+  });
 });

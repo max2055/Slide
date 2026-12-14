@@ -380,6 +380,7 @@ export interface SessionStore {
   getOrCreate(sessionKey: string): Session;
   save(session: Session): Promise<void>;
   invalidate(sessionKey: string): void;
+  deleteSession?(sessionKey: string): Promise<void>;
 }
 
 /**
@@ -389,6 +390,8 @@ export interface SessionStore {
 export class InMemorySessionStore implements SessionStore {
   private cache = new Map<string, Session>();
   private snapshots = new Map<string, string>();
+  private snapshotBytes = new Map<string, number>();
+  private totalSnapshotBytes = 0;
   private maxSessions: number;
   private maxCanonicalMessages: number;
   private maxCanonicalBytes: number;
@@ -396,7 +399,7 @@ export class InMemorySessionStore implements SessionStore {
 
   constructor(options?: number | SessionStoreOptions) {
     const opts = typeof options === 'number' ? { maxSessions: options } : (options ?? {});
-    this.maxSessions = opts.maxSessions ?? DEFAULT_MAX_SESSIONS;
+    this.maxSessions = Math.max(1, opts.maxSessions ?? DEFAULT_MAX_SESSIONS);
     this.maxCanonicalMessages = opts.maxCanonicalMessages ?? 100_000;
     this.maxCanonicalBytes = opts.maxCanonicalBytes ?? 64 * 1024 * 1024;
     this.autoCompact = new AutoCompact({
@@ -405,19 +408,73 @@ export class InMemorySessionStore implements SessionStore {
     });
   }
 
+  private _touchCache(sessionKey: string, session: Session): void {
+    if (this.cache.has(sessionKey)) {
+      this.cache.delete(sessionKey);
+    }
+    while (this.cache.size >= this.maxSessions) {
+      const oldest = this._pickEvictableKey(this.cache.keys(), sessionKey);
+      if (!oldest) break;
+      this.cache.delete(oldest);
+    }
+    this.cache.set(sessionKey, session);
+  }
+
+  private _hasActiveCheckpoint(sessionKey: string): boolean {
+    const cached = this.cache.get(sessionKey);
+    if (cached) return Boolean(cached.metadata?.runtime_checkpoint);
+    const snap = this.snapshots.get(sessionKey);
+    return Boolean(snap && snap.includes('"runtime_checkpoint":'));
+  }
+
+  private _pickEvictableKey(keys: Iterable<string>, protectedKey?: string): string | undefined {
+    let firstOther: string | undefined;
+    for (const key of keys) {
+      if (key === protectedKey) continue;
+      if (!firstOther) firstOther = key;
+      if (!this._hasActiveCheckpoint(key)) return key;
+    }
+    return firstOther;
+  }
+
+  private _deleteSnapshotOnly(sessionKey: string): void {
+    const bytes = this.snapshotBytes.get(sessionKey);
+    if (bytes !== undefined) {
+      this.totalSnapshotBytes = Math.max(0, this.totalSnapshotBytes - bytes);
+      this.snapshotBytes.delete(sessionKey);
+    }
+    this.snapshots.delete(sessionKey);
+  }
+
+  private _setBoundedSnapshot(sessionKey: string, serialized: string): void {
+    this._deleteSnapshotOnly(sessionKey);
+    const bytes = Buffer.byteLength(serialized);
+    this.snapshots.set(sessionKey, serialized);
+    this.snapshotBytes.set(sessionKey, bytes);
+    this.totalSnapshotBytes += bytes;
+    while (
+      this.snapshots.size > this.maxSessions
+      || (this.totalSnapshotBytes > this.maxCanonicalBytes && this.snapshots.size > 1)
+    ) {
+      const victim = this._pickEvictableKey(this.snapshots.keys(), sessionKey);
+      if (!victim) break;
+      this._deleteSnapshotOnly(victim);
+      this.cache.delete(victim);
+    }
+  }
+
   getOrCreate(sessionKey: string): Session {
     const existing = this.cache.get(sessionKey);
-    if (existing) return existing;
-    if (this.cache.size >= this.maxSessions) {
-      const first = this.cache.keys().next().value;
-      if (first) this.cache.delete(first);
+    if (existing) {
+      this._touchCache(sessionKey, existing);
+      return existing;
     }
     const raw = this.snapshots.get(sessionKey);
     const session = raw ? InMemorySessionStore.hydrateSnapshot(sessionKey, raw) : new Session(sessionKey);
     if (raw && session.messages.length > this.autoCompact['_maxMessages']) {
       session.retainRecentLegalSuffix(DEFAULT_RECENT_SUFFIX_MESSAGES);
     }
-    this.cache.set(sessionKey, session);
+    this._touchCache(sessionKey, session);
     return session;
   }
 
@@ -451,8 +508,8 @@ export class InMemorySessionStore implements SessionStore {
       throw new Error('CANONICAL_CAPACITY_EXCEEDED');
     }
     session.messages = storedMessages;
-    this.snapshots.set(session.sessionKey, serialized);
-    this.cache.set(session.sessionKey, session);
+    this._touchCache(session.sessionKey, session);
+    this._setBoundedSnapshot(session.sessionKey, serialized);
   }
 
   exportSnapshot(sessionKey: string): string | null {
@@ -460,8 +517,8 @@ export class InMemorySessionStore implements SessionStore {
   }
 
   importSnapshot(sessionKey: string, snapshot: string): void {
-    this.snapshots.set(sessionKey, snapshot);
     this.cache.delete(sessionKey);
+    this._setBoundedSnapshot(sessionKey, snapshot);
   }
 
   invalidate(sessionKey: string): void {
@@ -470,7 +527,7 @@ export class InMemorySessionStore implements SessionStore {
 
   async flushAll(): Promise<number> {
     let count = 0;
-    for (const session of this.cache.values()) {
+    for (const session of [...this.cache.values()]) {
       await this.save(session);
       count++;
     }
@@ -479,7 +536,7 @@ export class InMemorySessionStore implements SessionStore {
 
   async deleteSession(sessionKey: string): Promise<void> {
     this.cache.delete(sessionKey);
-    this.snapshots.delete(sessionKey);
+    this._deleteSnapshotOnly(sessionKey);
   }
 
   async listSessions(): Promise<Array<{ key: string; createdAt: number; updatedAt: number; messageCount: number }>> {
