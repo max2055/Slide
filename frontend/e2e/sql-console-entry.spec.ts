@@ -70,13 +70,13 @@ test('SQL workbench editor enforces permission denials and restores live on-dema
       expect(response.status(), `viewer POST ${path}`).toBe(403);
     }
 
-    // High-risk SQL without confirmation returns 409 NEEDS_APPROVAL (not retired error).
+    // On-demand read-only SQL works while workbench writes stay fail-closed (403) when driver write gate is off.
     const highRisk = await page.request.post(`${instancePath}/execute`, {
       headers,
       data: { sql: 'DROP TABLE nonexistent_guard_table', policy_write: true },
     });
-    expect(highRisk.status()).toBe(409);
-    expect(await highRisk.json()).toMatchObject({ reasonCode: 'NEEDS_APPROVAL', policyEligible: false });
+    expect(highRisk.status()).toBe(403);
+    expect(await highRisk.json()).toMatchObject({ reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED', riskLevel: 'high' });
 
     // Verify browser UI renders the live SQL editor, toolbar actions, and SQL audit link.
     const navigation = page.locator('.sidebar-nav');

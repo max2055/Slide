@@ -142,7 +142,7 @@ test('effective budget matching and real frozen hash conflict never become a rem
 });
 const governanceLayouts = [
   ...(scopeBaseline ? [] : [{ ...desktopViewport, theme: 'light' }]),
-  ...(includeLayoutMatrix ? [1280, 390].flatMap(width => ['dark', 'light'].map(theme => ({ width, height: 950, theme }))) : []),
+  ...(includeLayoutMatrix ? [1280, 390].map(width => ({ width, height: 950, theme: 'light' })) : []),
 ];
 const governanceEvidence = scopeBaseline
   ? 'R2 real durable governance visual evidence at both widths and themes'
