@@ -14,6 +14,7 @@ import { oneDark } from "@codemirror/theme-one-dark";
 import { icons } from "../../../icons.js";
 import { authFetch } from '../../../api/index.js';
 import { hasListPermission } from '../components/resource-list-access.js';
+import { currentUserId } from '../controllers/operations-api.js';
 
 // Dameng DM8 SQL dialect for CodeMirror
 const DamengDialect = SQLDialect.define({
@@ -282,6 +283,14 @@ interface UnknownExecutionReceipt {
   sourceLabel: string;
   sqlText: string;
   message: string;
+  tabId?: string;
+  checkedState?: string;
+  checkedDetail?: string;
+}
+
+interface PersistedPendingWriteState {
+  receipts: UnknownExecutionReceipt[];
+  bindings: Record<string, string>;
 }
 
 interface Tab {
@@ -496,6 +505,97 @@ export class SqlConsolePage extends LitElement {
 
   private readonly STORAGE_KEY = 'sql-console-tabs';
 
+  private _pendingStorageKey(): string {
+    const uid = currentUserId();
+    return `slide-sql-pending-receipts:${uid ?? 'default'}`;
+  }
+
+  private _readPersistedPendingState(): PersistedPendingWriteState {
+    try {
+      const raw = localStorage.getItem(this._pendingStorageKey());
+      if (!raw) return { receipts: [], bindings: {} };
+      const parsed = JSON.parse(raw);
+      const receipts = Array.isArray(parsed?.receipts)
+        ? parsed.receipts.filter((r: any) => r && typeof r.operationId === 'string' && typeof r.sqlText === 'string')
+        : [];
+      const bindings: Record<string, string> = parsed?.bindings && typeof parsed.bindings === 'object' && !Array.isArray(parsed.bindings)
+        ? Object.fromEntries(
+          Object.entries(parsed.bindings).filter((entry): entry is [string, string] => typeof entry[0] === 'string' && typeof entry[1] === 'string'),
+        )
+        : {};
+      return { receipts, bindings };
+    } catch {
+      return { receipts: [], bindings: {} };
+    }
+  }
+
+  private _writePersistedPendingState(state: PersistedPendingWriteState) {
+    try {
+      if (!state.receipts.length && !Object.keys(state.bindings).length) {
+        localStorage.removeItem(this._pendingStorageKey());
+      } else {
+        localStorage.setItem(this._pendingStorageKey(), JSON.stringify(state));
+      }
+    } catch {
+      // Storage quota/unavailable — in-memory guard remains active for this session.
+    }
+  }
+
+  private _persistUnknownReceipt(receipt: UnknownExecutionReceipt) {
+    const state = this._readPersistedPendingState();
+    const filtered = state.receipts.filter(r =>
+      r.operationId !== receipt.operationId
+      && !(receipt.idempotencyKey && r.idempotencyKey === receipt.idempotencyKey),
+    );
+    filtered.push(receipt);
+    this._writePersistedPendingState({ receipts: filtered, bindings: state.bindings });
+  }
+
+  private _removePersistedUnknownReceipt(matcher: { operationId?: string; approvalRequestId?: number; idempotencyKey?: string }) {
+    const state = this._readPersistedPendingState();
+    const nextReceipts = state.receipts.filter(r => {
+      if (matcher.operationId && r.operationId === matcher.operationId) return false;
+      if (matcher.approvalRequestId !== undefined && r.approvalRequestId === matcher.approvalRequestId) return false;
+      if (matcher.idempotencyKey && r.idempotencyKey === matcher.idempotencyKey) return false;
+      return true;
+    });
+    if (nextReceipts.length !== state.receipts.length) {
+      this._writePersistedPendingState({ receipts: nextReceipts, bindings: state.bindings });
+    }
+  }
+
+  private _persistBinding(fingerprint: string, key: string) {
+    const state = this._readPersistedPendingState();
+    if (state.bindings[fingerprint] === key) return;
+    this._writePersistedPendingState({
+      receipts: state.receipts,
+      bindings: { ...state.bindings, [fingerprint]: key },
+    });
+  }
+
+  private _removePersistedBinding(fingerprint: string) {
+    const state = this._readPersistedPendingState();
+    if (!(fingerprint in state.bindings)) return;
+    const nextBindings = { ...state.bindings };
+    delete nextBindings[fingerprint];
+    this._writePersistedPendingState({ receipts: state.receipts, bindings: nextBindings });
+  }
+
+  private _targetsMayOverlap(
+    receiptInstanceId: number | undefined,
+    receiptDatabase: string | undefined,
+    targetInstanceId: number,
+    targetDatabase: string,
+  ): boolean {
+    if (receiptInstanceId !== undefined && receiptInstanceId !== targetInstanceId) return false;
+    const rDb = (receiptDatabase ?? '').trim();
+    const tDb = (targetDatabase ?? '').trim();
+    // An empty database string targets the instance's default database, which may be the
+    // exact same physical schema as an explicit database selection on the same instance.
+    if (!rDb || !tDb) return true;
+    return rDb === tDb;
+  }
+
   private get activeTab(): Tab | undefined {
     return this.tabs.find(t => t.id === this.activeTabId);
   }
@@ -647,7 +747,6 @@ export class SqlConsolePage extends LitElement {
               EditorView.updateListener.of(update => {
                 if (update.docChanged) {
                   tab.sqlVersion = (tab.sqlVersion ?? 0) + 1;
-                  tab.idempotencyBinding = undefined;
                   if (tab.approvalResult) {
                     tab.approvalResult = null;
                     this.tabs = [...this.tabs];
@@ -750,13 +849,19 @@ export class SqlConsolePage extends LitElement {
     try {
       const data = JSON.parse(raw);
       this.selectedId = Number.isSafeInteger(data.instanceId) && data.instanceId > 0 ? data.instanceId : 0;
-      this.tabs = data.tabs.map((t: any) => ({
-        id: t.id,
-        name: t.name,
-        sql: t.sql ?? '',
-        editorView: null,
-        result: null,
-      }));
+      const persisted = this._readPersistedPendingState();
+      this.tabs = data.tabs.map((t: any) => {
+        const tabReceipts = persisted.receipts.filter(r => !r.tabId || r.tabId === t.id);
+        return {
+          id: t.id,
+          name: t.name,
+          sql: t.sql ?? '',
+          editorView: null,
+          result: null,
+          ...(tabReceipts.length ? { unknownReceipts: tabReceipts, unknownReceipt: tabReceipts[0] } : {}),
+          ...(Object.keys(persisted.bindings).length ? { idempotencyBindings: { ...persisted.bindings } } : {}),
+        };
+      });
       this.activeTabId = this.tabs.find(tab => tab.id === data.activeId)?.id ?? this.tabs[0]?.id ?? '';
       if (this.tabs.length === 0) {
         this._createTab('');
@@ -1047,12 +1152,38 @@ export class SqlConsolePage extends LitElement {
   }
 
   private _idempotencyFingerprint(tab: Tab | undefined, instanceId: number, database: string, sql: string): string {
-    return JSON.stringify([tab?.id ?? 'default', instanceId, database, tab?.sqlVersion ?? 0, sql]);
+    // Key by statement text & target rather than whole-document sqlVersion so editing an
+    // unrelated statement in the same tab never mints a new idempotency key for a pending write.
+    return JSON.stringify([tab?.id ?? 'default', instanceId, database, sql]);
   }
 
   private _idempotencyKeyFor(tab: Tab | undefined, instanceId: number, database: string, sql: string): string {
     const fingerprint = this._idempotencyFingerprint(tab, instanceId, database, sql);
-    const existing = tab?.idempotencyBindings?.[fingerprint]
+    const persisted = this._readPersistedPendingState();
+    const matchOverlappingKey = (bindings: Record<string, string> | undefined): string | undefined => {
+      if (!bindings) return undefined;
+      if (bindings[fingerprint]) return bindings[fingerprint];
+      const tabId = tab?.id ?? 'default';
+      for (const [fp, k] of Object.entries(bindings)) {
+        try {
+          const parsed = JSON.parse(fp);
+          if (
+            Array.isArray(parsed)
+            && parsed[0] === tabId
+            && Number(parsed[1]) === instanceId
+            && String(parsed[3] ?? '').trim() === sql.trim()
+            && this._targetsMayOverlap(Number(parsed[1]), String(parsed[2] ?? ''), instanceId, database)
+          ) {
+            return k;
+          }
+        } catch {
+          // Ignore malformed legacy fingerprints.
+        }
+      }
+      return undefined;
+    };
+    const existing = matchOverlappingKey(tab?.idempotencyBindings)
+      ?? matchOverlappingKey(persisted.bindings)
       ?? (tab?.idempotencyBinding?.fingerprint === fingerprint ? tab.idempotencyBinding.key : undefined);
     if (existing) {
       if (tab) {
@@ -1072,7 +1203,9 @@ export class SqlConsolePage extends LitElement {
   }
 
   private _clearIdempotencyBinding(tab: Tab | undefined, fingerprint?: string) {
-    if (!tab || !fingerprint) return;
+    if (!fingerprint) return;
+    this._removePersistedBinding(fingerprint);
+    if (!tab) return;
     if (tab.idempotencyBindings && fingerprint in tab.idempotencyBindings) {
       const next = { ...tab.idempotencyBindings };
       delete next[fingerprint];
@@ -1239,17 +1372,27 @@ export class SqlConsolePage extends LitElement {
     const targetInstanceId = this.selectedId;
     const targetInstanceName = this.instances.find(i => i.id === targetInstanceId)?.name || (targetInstanceId ? `实例 #${targetInstanceId}` : '');
     const targetDatabase = this.selectedDatabase;
-    // Refuse to re-execute or create a second approval for the same statement & target
-    // while ANY unresolved unknown execution receipt for that SQL/target is pending (§6.3).
-    const pendingUnknown = this._getUnknownReceipts(activeTab).find(
+    // Refuse to re-execute or create a second approval for the same statement & potentially
+    // overlapping target while ANY unresolved unknown execution receipt is pending (§6.3, I4, I5).
+    // Check both the active tab and user-scoped persisted receipts so reload/tab recreation or
+    // switching between implicit default database ("") and explicit database name never bypasses it.
+    const candidateReceipts = [
+      ...this._getUnknownReceipts(activeTab),
+      ...this._readPersistedPendingState().receipts.filter(pr =>
+        !this._getUnknownReceipts(activeTab).some(r => r.operationId === pr.operationId),
+      ),
+    ];
+    const pendingUnknown = candidateReceipts.find(
       r => r.sqlText.trim() === sql
-        && (r.instanceId === undefined || r.instanceId === targetInstanceId)
-        && (r.database === undefined || r.database === targetDatabase),
+        && this._targetsMayOverlap(r.instanceId, r.database, targetInstanceId, targetDatabase),
     );
     if (pendingUnknown) {
+      if (activeTab && !this._getUnknownReceipts(activeTab).some(r => r.operationId === pendingUnknown.operationId)) {
+        this._recordUnknownReceipt(targetTabId, pendingUnknown);
+      }
       this._setTabError(
         targetTabId,
-        `操作 ${pendingUnknown.operationId} 执行结果尚待核实，已阻止重复执行或重新立单；核实完成后可点击“我已记录操作号”。`,
+        `操作 ${pendingUnknown.operationId} 执行结果尚待核实，已阻止重复执行或重新立单；请先核查原操作或核实完成后点击“我已记录操作号”。`,
         pendingUnknown.sourceLabel,
       );
       return;
@@ -1312,6 +1455,10 @@ export class SqlConsolePage extends LitElement {
     const list = Array.isArray(tab.unknownReceipts) ? [...tab.unknownReceipts] : [];
     // Support direct single-receipt clearing in tests (tab.unknownReceipt = null).
     if (list.length === 1 && tab.unknownReceipt === null) {
+      this._removePersistedUnknownReceipt({
+        operationId: list[0].operationId,
+        idempotencyKey: list[0].idempotencyKey,
+      });
       tab.unknownReceipts = [];
       return [];
     }
@@ -1325,33 +1472,84 @@ export class SqlConsolePage extends LitElement {
     targetTabId: string,
     receipt: UnknownExecutionReceipt,
   ) {
+    const withTab: UnknownExecutionReceipt = {
+      ...receipt,
+      ...(targetTabId ? { tabId: receipt.tabId ?? targetTabId } : {}),
+    };
+    this._persistUnknownReceipt(withTab);
     const targetTab = this.tabs.find(tab => tab.id === targetTabId);
     if (targetTab) {
-      const existing = this._getUnknownReceipts(targetTab).filter(r => r.operationId !== receipt.operationId);
-      const next = [...existing, receipt];
+      const existing = this._getUnknownReceipts(targetTab).filter(r =>
+        r.operationId !== withTab.operationId
+        && !(withTab.idempotencyKey && r.idempotencyKey === withTab.idempotencyKey),
+      );
+      const next = [...existing, withTab];
       targetTab.unknownReceipts = next;
       targetTab.unknownReceipt = next[0] ?? null;
       targetTab.approvalResult = null;
       targetTab.error = null;
       this.tabs = [...this.tabs];
     } else {
-      this.error = `${receipt.message}（操作号：${receipt.operationId}）`;
+      this.error = `${withTab.message}（操作号：${withTab.operationId}）`;
     }
   }
 
   private _dismissUnknownReceipt(
     targetTabId: string,
-    matcher: { operationId?: string; approvalRequestId?: number },
+    matcher: { operationId?: string; approvalRequestId?: number; idempotencyKey?: string },
   ) {
+    this._removePersistedUnknownReceipt(matcher);
     const targetTab = this.tabs.find(tab => tab.id === targetTabId);
     if (!targetTab) return;
     const next = this._getUnknownReceipts(targetTab).filter(r => {
       if (matcher.operationId && r.operationId === matcher.operationId) return false;
       if (matcher.approvalRequestId !== undefined && r.approvalRequestId === matcher.approvalRequestId) return false;
+      if (matcher.idempotencyKey && r.idempotencyKey === matcher.idempotencyKey) return false;
       return true;
     });
     targetTab.unknownReceipts = next;
     targetTab.unknownReceipt = next[0] ?? null;
+  }
+
+  private async _checkUnknownReceiptStatus(targetTabId: string, receipt: UnknownExecutionReceipt) {
+    const targetTab = this.tabs.find(tab => tab.id === targetTabId);
+    try {
+      let op: any = null;
+      const isPendingPlaceholder = receipt.operationId.startsWith('pending:') || receipt.operationId.startsWith('approval-');
+      if (!isPendingPlaceholder) {
+        const res = await authFetch(`/api/operations/${encodeURIComponent(receipt.operationId)}`, { headers: this._headers() });
+        if (res.ok) op = await res.json().catch(() => null);
+      } else if (receipt.idempotencyKey) {
+        const res = await authFetch('/api/operations?limit=50', { headers: this._headers() });
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          const list = Array.isArray(data?.operations) ? data.operations : [];
+          op = list.find((item: any) => item?.idempotencyKey === receipt.idempotencyKey) ?? null;
+        }
+      }
+      const checkedState = op?.state ? String(op.state) : 'not_found';
+      const checkedDetail = op?.id
+        ? `服务端状态：${checkedState}（操作号 ${op.id}${op.result?.auditStatus === 'failed' ? '，审计待补记' : ''}）`
+        : '暂未在操作台账查到对应记录，请核对目标库与审计日志后再决定是否继续。';
+      const updated: UnknownExecutionReceipt = {
+        ...receipt,
+        ...(op?.id ? { operationId: String(op.id) } : {}),
+        checkedState,
+        checkedDetail,
+      };
+      this._persistUnknownReceipt(updated);
+      if (targetTab) {
+        targetTab.unknownReceipts = this._getUnknownReceipts(targetTab).map(r =>
+          r.operationId === receipt.operationId ? updated : r,
+        );
+        targetTab.unknownReceipt = targetTab.unknownReceipts[0] ?? null;
+        this.tabs = [...this.tabs];
+      }
+    } catch {
+      if (targetTab) {
+        this._setTabError(targetTabId, '查询原操作状态失败，请稍后重试或直接查看操作审计。', receipt.sourceLabel);
+      }
+    }
   }
 
   private async _directExecute(
@@ -1366,6 +1564,22 @@ export class SqlConsolePage extends LitElement {
     const headers: Record<string, string> = { ...this._headers() };
     if (binding?.idempotencyKey) headers['Idempotency-Key'] = binding.idempotencyKey;
     const mayMutate = !this._isClearlyReadOnlySql(sql);
+    const preDispatchOpId = binding?.idempotencyKey ? `pending:${binding.idempotencyKey}` : `pending-${Date.now()}`;
+    if (mayMutate && binding?.idempotencyKey && binding?.idempotencyFingerprint) {
+      // Persist intent identity BEFORE network dispatch so page refresh, component rebuild,
+      // or mid-flight abort can never lose track of a potentially committed write (§6.3, I4, I5).
+      this._persistBinding(binding.idempotencyFingerprint, binding.idempotencyKey);
+      this._persistUnknownReceipt({
+        operationId: preDispatchOpId,
+        idempotencyKey: binding.idempotencyKey,
+        instanceId: targetInstanceId,
+        database: targetDatabase,
+        sourceLabel,
+        sqlText: sql,
+        tabId: targetTabId,
+        message: '写入请求已派发但尚未收到最终回执，请先核查原操作状态，切勿重复执行。',
+      });
+    }
     try {
       const res = await authFetch(`/api/database/instances/${targetInstanceId}/execute`, {
         method: "POST",
@@ -1393,7 +1607,7 @@ export class SqlConsolePage extends LitElement {
         this._recordUnknownReceipt(targetTabId, {
           operationId: data?.operationId
             ? String(data.operationId)
-            : (binding?.idempotencyKey ? `pending:${binding.idempotencyKey}` : `pending-${Date.now()}`),
+            : preDispatchOpId,
           idempotencyKey: binding?.idempotencyKey,
           instanceId: targetInstanceId,
           database: targetDatabase,
@@ -1405,7 +1619,14 @@ export class SqlConsolePage extends LitElement {
         });
         return;
       }
+      // Confirmed definite response arrived: clear pre-dispatch pending placeholder when not unknown.
+      if (mayMutate) {
+        this._removePersistedUnknownReceipt({ operationId: preDispatchOpId, idempotencyKey: binding?.idempotencyKey });
+      }
       if (!this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion)) {
+        if (res.ok && data?.success) {
+          this._clearIdempotencyBinding(this.tabs.find(tab => tab.id === targetTabId), binding?.idempotencyFingerprint);
+        }
         return;
       }
       const targetTab = this.tabs.find(tab => tab.id === targetTabId);
@@ -1439,21 +1660,24 @@ export class SqlConsolePage extends LitElement {
         this._setTabError(targetTabId, data?.error || (res.ok ? "执行失败" : `执行失败（HTTP ${res.status}）`), sourceLabel);
       }
     } catch (e: any) {
-      if (binding?.signal?.aborted || e?.name === 'AbortError') return;
       if (mayMutate) {
-        // Transport/response loss after dispatch may mean the server already committed (§6.3, I5).
-        // Retain both the unresolved receipt AND original idempotency key across intervening queries.
+        // Transport loss OR client-side abort after dispatch cannot roll back a server commit (§6.3, I4, I5).
+        // Always retain both the unresolved receipt AND original idempotency key across target switches/reloads.
+        const wasAborted = Boolean(binding?.signal?.aborted || e?.name === 'AbortError');
         this._recordUnknownReceipt(targetTabId, {
-          operationId: binding?.idempotencyKey ? `pending:${binding.idempotencyKey}` : `pending-${Date.now()}`,
+          operationId: preDispatchOpId,
           idempotencyKey: binding?.idempotencyKey,
           instanceId: targetInstanceId,
           database: targetDatabase,
           sourceLabel,
           sqlText: sql,
-          message: `写入请求响应丢失或连接中断（${e?.message || '网络请求异常'}），服务端可能已提交，请按幂等键或审计记录核实，切勿盲目重复执行。`,
+          message: wasAborted
+            ? '写入请求在响应返回前被中断或切换目标，服务端可能已提交，请先核查原操作状态，切勿重复执行。'
+            : `写入请求响应丢失或连接中断（${e?.message || '网络请求异常'}），服务端可能已提交，请按幂等键或审计记录核实，切勿盲目重复执行。`,
         });
         return;
       }
+      if (binding?.signal?.aborted || e?.name === 'AbortError') return;
       if (!this._isExecutionCurrent(targetTabId, binding?.pinnedEpoch, binding?.pinnedSqlVersion)) return;
       this._setTabError(targetTabId, e?.message || "执行请求异常", sourceLabel);
     }
@@ -2272,11 +2496,17 @@ export class SqlConsolePage extends LitElement {
                 <div class="unknown-receipt-meta">
                   操作号: ${unknownReceipt.operationId}${unknownReceipt.idempotencyKey ? ` · 幂等键: ${unknownReceipt.idempotencyKey}` : ''}${unknownReceipt.approvalRequestId ? ` · 审批单: #${unknownReceipt.approvalRequestId}` : ''}${unknownReceipt.sourceLabel ? ` · 目标: ${unknownReceipt.sourceLabel}` : ''}
                 </div>
+                ${unknownReceipt.checkedDetail ? html`<div class="unknown-receipt-meta" role="status">${unknownReceipt.checkedDetail}</div>` : nothing}
                 ${unknownReceipt.sqlText ? html`<pre class="approval-sql">${unknownReceipt.sqlText}</pre>` : nothing}
-                <div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
                   <button class="btn btn-sm" type="button" @click=${() => {
                     if (this.activeTab) {
-                      this._dismissUnknownReceipt(this.activeTab.id, { operationId: unknownReceipt.operationId });
+                      void this._checkUnknownReceiptStatus(this.activeTab.id, unknownReceipt);
+                    }
+                  }}>查询原操作状态</button>
+                  <button class="btn btn-sm" type="button" @click=${() => {
+                    if (this.activeTab) {
+                      this._dismissUnknownReceipt(this.activeTab.id, { operationId: unknownReceipt.operationId, idempotencyKey: unknownReceipt.idempotencyKey });
                       this.tabs = [...this.tabs];
                     }
                   }}>我已记录操作号</button>

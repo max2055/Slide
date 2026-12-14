@@ -28,6 +28,7 @@ export interface WorkflowPage {
     evidenceId?:string|null;disposalOperationId?:string|null;disposal?:Record<string,unknown>;
     recoveryCriterion?:{operator?:string;threshold?:number;source?:string;confirmedBy?:number|null;metricId?:string|null}|null;
     verificationLayers?:{
+      disposalLinkage?:{kind?:string;status?:string;note?:string};
       metricObservation?:{status?:string;sampleCount?:number;metricId?:string;unit?:string};
       businessVerification?:{kind?:string;status?:string;note?:string};
     };
@@ -241,7 +242,8 @@ export class InvestigationWorkflowView extends LitElement {
           ${d.receipts.length?d.receipts.map(r=>html`<details class="wf-receipt"><summary>${r.kind==='scope'?'范围确认':`${labels[r.conclusion as keyof typeof labels]??'待核对'}（观测结论，人工确认另记）`} · 调查 V${r.version} · ${displayTime(r.createdAt)}</summary><p>${r.from&&r.to?`${displayTime(r.from)} — ${displayTime(r.to)} · `:''}${r.observations?.length??0} 条观测</p>${r.kind==='retest'?html`<div class="wf-receipt-meta">
             ${r.disposalOperationId?html`<span>处置操作：${r.disposalOperationId}</span>`:html`<span>处置操作：未绑定</span>`}
             ${r.recoveryCriterion?.operator!==undefined&&r.recoveryCriterion?.threshold!==undefined?html`<span>判据：${operatorLabels[r.recoveryCriterion.operator]??r.recoveryCriterion.operator} ${r.recoveryCriterion.threshold}（来源：${r.recoveryCriterion.source==='operator_confirmed'?'操作员确认':'规则'}${r.recoveryCriterion.confirmedBy?` #${r.recoveryCriterion.confirmedBy}`:''}）</span>`:nothing}
-            ${r.verificationLayers?.businessVerification?.status?html`<span>业务核验：${r.verificationLayers.businessVerification.status==='verified'?'已核验处置':'未核验'}</span>`:nothing}
+            ${r.verificationLayers?.disposalLinkage?.status?html`<span>处置核对：${r.verificationLayers.disposalLinkage.status==='linked'?'已核对处置':'未核对'}</span>`:nothing}
+            ${r.verificationLayers?.businessVerification?.status?html`<span>业务复测：${r.verificationLayers.businessVerification.status==='passed'?'已通过':r.verificationLayers.businessVerification.status==='not_improved'?'未改善':'待独立业务复核'}</span>`:nothing}
             ${r.evidenceId?html`<span>恢复观测证据：${r.evidenceId}</span>`:html`<span>未签发恢复证据</span>`}
           </div>`:nothing}${r.gaps?.map(g=>html`<p>${g}</p>`)}<pre style="white-space:pre-wrap;overflow-wrap:anywhere">${JSON.stringify(r,null,2)}</pre></details>`):html`<p>暂无范围或复测回执；分析结束不代表业务已恢复。</p>`}
           ${d.nextBefore?html`<div><button class="btn btn-sm" ?disabled=${this.loading} @click=${()=>this.load(d.nextBefore!)}>加载更早范围与复测记录</button></div>`:nothing}

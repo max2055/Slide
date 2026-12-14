@@ -66,8 +66,9 @@ it('wires optional authorized SQL disposal and operator criterion on instance re
   recoveryCriterion: { operator: 'lte', threshold: 100, source: 'operator_confirmed', confirmedBy: 1 },
   evidenceId: 'ev-123',
   verificationLayers: {
+   disposalLinkage: { kind: 'sql_operation', status: 'linked' },
    metricObservation: { status: 'satisfied', sampleCount: 2 },
-   businessVerification: { kind: 'sql_operation', status: 'verified' },
+   businessVerification: { kind: 'sql_operation', status: 'unverified' },
   },
  };
  api.mockResolvedValue({ ...page(), disposalCandidates: [candidate], receipts: [] });
@@ -114,9 +115,10 @@ it('wires optional authorized SQL disposal and operator criterion on instance re
   disposalOperationId: candidate.operationId,
   recoveryCriterion: { operator: 'lte', threshold: 100 },
  });
- // Receipt displays disposal ref, criterion provenance, verification layer, and evidenceId
+ // Receipt displays disposal ref, criterion provenance, separate linkage vs business verification, and evidenceId
  expect(view.shadowRoot!.textContent).toContain(candidate.operationId);
  expect(view.shadowRoot!.textContent).toContain('<= 100');
- expect(view.shadowRoot!.textContent).toContain('已核验处置');
+ expect(view.shadowRoot!.textContent).toContain('已核对处置');
+ expect(view.shadowRoot!.textContent).toContain('待独立业务复核');
  expect(view.shadowRoot!.textContent).toContain('ev-123');
 });

@@ -315,6 +315,34 @@ describe.skipIf(!port)('MAX242 original workflow HTTP/JWT/SQL',()=>{
   expect(relaxed.gaps).toContain('RECOVERY_CRITERION_DRIFT');
   expect(relaxed.evidenceId).toBeNull();
   expect((relaxed.recoveryCriterion as any)?.priorCriterion).toMatchObject({ operator: 'lte', threshold: 100 });
+  expect((breach.verificationLayers as any)?.businessVerification?.status).toBe('not_improved');
+
+  // 6b. Swapping to another same-database write (opA2) with relaxed criterion (<= 1000) is ALSO blocked by RECOVERY_CRITERION_DRIFT (Round-6 P1 #4)
+  const opA2 = randomUUID();
+  await f.rows(
+    `INSERT INTO operations(id,actor_id,origin,resource_type,resource_id,command_type,risk,idempotency_key,correlation_id,state,finished_at)
+     VALUES(?,101,'sql-console','database-instance','101','write','low',?,?, 'succeeded', FROM_UNIXTIME(?))`,
+    [opA2, randomUUID(), randomUUID(), Math.floor(baseSecMs / 1000)],
+  );
+  await f.rows(
+    `INSERT INTO approval_requests(id,instance_id,sql_text,sql_hash,risk_level,status,submitted_by,target_database,authorization_source,operation_id)
+     VALUES(9103,101,'UPDATE tickets SET archived=1 WHERE id=2',SHA2(?,256),'low','executed',101,'review_a','policy_low_risk',?)`,
+    [opA2, opA2],
+  );
+  await f.rows(
+    `INSERT INTO sql_execution_intents(operation_id,approval_request_id,instance_id,target_database,sql_text,reviewer_id,actor_id,state,created_at,updated_at)
+     VALUES(?,9103,101,'review_a','UPDATE tickets SET archived=1 WHERE id=2',0,'101','succeeded',FROM_UNIXTIME(?/1000),FROM_UNIXTIME(?/1000))`,
+    [opA2, intentMs - 10, intentMs + 5],
+  );
+  const relaxedOtherOp = await runRetest(
+    [{ time: intentMs + 200, value: 950 }, { time: intentMs + 400, value: 960 }],
+    { disposalOperationId: opA2, recoveryCriterion: { operator: 'lte', threshold: 1000 } },
+    intentMs + 100,
+    intentMs + 600,
+  );
+  expect(relaxedOtherOp.conclusion).toBe('insufficient_evidence');
+  expect(relaxedOtherOp.gaps).toContain('RECOVERY_CRITERION_DRIFT');
+  expect(relaxedOtherOp.evidenceId).toBeNull();
 
   // 7. Legitimate recovery: matching review_a opA + original criterion (<= 100) + strictly post-disposal improved samples -> recovered & proof minted (no auto-close)
   const ok = await runRetest(
@@ -328,8 +356,99 @@ describe.skipIf(!port)('MAX242 original workflow HTTP/JWT/SQL',()=>{
   expect(ok.evidenceId).toBeTruthy();
   expect(ok.disposalOperationId).toBe(opA);
   expect(ok.recoveryCriterion).toMatchObject({ operator: 'lte', threshold: 100, source: 'operator_confirmed', confirmedBy: 101 });
-  expect((ok.verificationLayers as any)?.businessVerification?.status).toBe('verified');
+  expect((ok.verificationLayers as any)?.disposalLinkage?.status).toBe('linked');
+  expect((ok.verificationLayers as any)?.metricObservation?.status).toBe('satisfied');
+  expect((ok.verificationLayers as any)?.businessVerification?.status).toBe('unverified');
   const [invState] = await f.rows('SELECT lifecycle, problem_status FROM investigations WHERE id=?', [inv.id]);
   expect(invState).toEqual({ lifecycle: 'open', problem_status: 'unconfirmed' });
+
+  // 8. Candidate visibility ACL (Round-6 P0 #2): read-only viewer and non-owner operator without approval:view cannot see actor 101's SQL metadata
+  await f.rows("INSERT IGNORE INTO investigation_members(investigation_id,user_id,role,granted_by) VALUES(?,102,'viewer',101)", [inv.id]);
+  const viewerActor = await f.contexts.loadActiveActor(102);
+  const viewerPage = await wf.read(viewerActor, inv.id);
+  expect(viewerPage.canOperate).toBe(false);
+  expect(viewerPage.disposalCandidates).toEqual([]);
+  // Neutral investigation with 0 results also exposes empty candidates even to owner
+  const neutral = await f.bridge.create(f.owner, {
+    idempotencyKey: randomUUID(), title: 'Neutral', goal: 'Observe', profileId: 'ops', profileVersion: 5,
+    resources: [{ ...resource, role: 'primary' }], context: { subject: { kind: 'resource', resource }, from, to },
+  });
+  expect((await wf.read(f.owner, neutral.investigation.id)).disposalCandidates).toEqual([]);
+  // Operator 102 without approval:view cannot view actor 101's SQL candidates or bind actor 101's opA2
+  await f.rows("UPDATE investigation_members SET role='operator' WHERE investigation_id=? AND user_id=102", [inv.id]);
+  const operatorWithoutApprovalView = await f.contexts.loadActiveActor(102);
+  const op102Page = await wf.read(operatorWithoutApprovalView, inv.id);
+  expect(op102Page.canOperate).toBe(true);
+  expect(op102Page.disposalCandidates).toEqual([]);
+  const [currVer] = await f.rows('SELECT version FROM investigations WHERE id=?', [inv.id]);
+  const unauthorizedRetest = await wf.retest(
+    operatorWithoutApprovalView,
+    inv.id,
+    randomUUID(),
+    { expectedVersion: Number(currVer.version), eventId: 77, confirmed: true, from: new Date(intentMs + 100).toISOString(), to: new Date(intentMs + 600).toISOString(), disposalOperationId: opA2, recoveryCriterion: { operator: 'lte', threshold: 100 } },
+    (async () => ({ source: 'hertzbeat' as const, resource, monitorId: 5, monitorRevision: '1', status: 'available' as const, truncated: false, metrics: [{ id: 'mysql.threads.connected', status: 'available' as const, unit: '个', coverage: 'observed' as const, series: [{ dimension: null, points: [{ time: intentMs + 200, value: 12 }, { time: intentMs + 400, value: 11 }] }] }] })) as any,
+  );
+  expect(unauthorizedRetest.conclusion).toBe('insufficient_evidence');
+  expect(unauthorizedRetest.gaps).toContain('DISPOSAL_ACTION_NOT_VERIFIED');
+  expect((unauthorizedRetest.disposal as any)?.approvalRequestId).toBeNull();
+  expect((unauthorizedRetest.disposal as any)?.actualTargetDatabase).toBeNull();
+
+  // 9. Concurrent cross-investigation exclusivity (Round-6 P1 #3): two investigations racing for opA2 bind at most one
+  const { investigation: inv2, acceptance: acc2 } = await f.bridge.create(
+    f.owner,
+    {
+      idempotencyKey: randomUUID(), title: 'review_a second episode', goal: 'Second episode', profileId: 'ops', profileVersion: 5,
+      resources: [{ ...resource, role: 'primary' }],
+      context: { subject: { kind: 'resource', resource }, from, to, externalSource: 'hertzbeat', hertzbeatEventIds: [78] },
+    },
+    { message: 'Inspect 2', idempotencyKey: randomUUID() },
+  );
+  const snap2 = { ...snapshot, eventId: 78, members: [{ ...snapshot.members[0], eventId: 78, ruleId: 100 }] };
+  await f.rows(
+    "INSERT INTO hertzbeat_alert_investigations(source_id,kind,event_id,member_snapshot_hash,owner_id,investigation_id,snapshot) VALUES ('review-r5','alert',78,UNHEX(SHA2('r5-2',256)),101,?,?)",
+    [inv2.id, JSON.stringify(snap2)],
+  );
+  await f.rows(
+    "INSERT INTO hertzbeat_alert_occurrences(id,source_id,upstream_id,started_ms,fingerprint_hash,ended_ms,source_status,rule_id,binding_key,checked_ms,seen_generation,verification_pending) VALUES(78,'review-r5',78,?,UNHEX(SHA2('r5-2',256)),?,'resolved',100,UNHEX(SHA2('r5-b2',256)),?,1,0)",
+    [now - 120_000, now - 60_000, now],
+  );
+  const [req2] = await f.rows('SELECT message_id FROM investigation_requests WHERE id=?', [acc2!.requestId]);
+  const { run: run2 } = await new AgentRunService(() => f.pool as never).claim(f.owner.userId, inv2.sessionId, req2.message_id, `investigation:${acc2!.requestId}`);
+  const b2 = { investigationId: inv2.id, requestId: acc2!.requestId, runId: run2.id };
+  const p2 = await f.evidence.put(f.owner, b2, randomUUID(), { source: 'controlled-observation', summary: 'Prior 2', resources: [resource], observedFrom: from, observedTo: to, collectedAt: new Date().toISOString(), raw: { status: 'unconfirmed' } });
+  await f.results.put(f.owner, b2, randomUUID(), 0, {
+    schemaVersion: 2 as const, subject: { kind: 'resource' as const, resource }, summary: 'Baseline 2',
+    facts: [{ statement: 'High threads 2', evidenceIds: [p2.id] }], hypotheses: [], claims: [],
+    rootCauseVerification: { status: 'unverified' as const }, unresolvedQuestions: ['Pending'], recommendations: [],
+    problemStatus: 'unconfirmed' as const, provenance: { modelVersion: 'not-called', promptVersion: 'fixture', toolVersions: {}, runtimeRunId: run2.id, usageStatus: 'unavailable' as const },
+    createdAt: new Date(now - 50_000).toISOString(),
+  });
+  await f.rows('UPDATE investigation_results SET created_at=? WHERE investigation_id=?', [new Date(now - 50_000), inv2.id]);
+  await f.rows("UPDATE agent_runs SET state='completed',finished_at=NOW() WHERE id=?", [run2.id]);
+  await f.rows('UPDATE investigations SET active_request_id=NULL WHERE id=?', [inv2.id]);
+
+  const [[v1], [v2]] = await Promise.all([
+    f.rows('SELECT version FROM investigations WHERE id=?', [inv.id]),
+    f.rows('SELECT version FROM investigations WHERE id=?', [inv2.id]),
+  ]);
+  const okReader = async () => ({
+    source: 'hertzbeat' as const, resource, monitorId: 5, monitorRevision: '1', status: 'available' as const, truncated: false,
+    metrics: [{ id: 'mysql.threads.connected', status: 'available' as const, unit: '个', coverage: 'observed' as const, series: [{ dimension: null, points: [{ time: intentMs + 200, value: 12 }, { time: intentMs + 400, value: 11 }] }] }],
+  });
+  const [r1, r2] = await Promise.all([
+    wf.retest(f.owner, inv.id, randomUUID(), { expectedVersion: Number(v1.version), eventId: 77, confirmed: true, from: new Date(intentMs + 100).toISOString(), to: new Date(intentMs + 600).toISOString(), disposalOperationId: opA2, recoveryCriterion: { operator: 'lte', threshold: 100 } }, okReader as any),
+    wf.retest(f.owner, inv2.id, randomUUID(), { expectedVersion: Number(v2.version), eventId: 78, confirmed: true, from: new Date(intentMs + 100).toISOString(), to: new Date(intentMs + 600).toISOString(), disposalOperationId: opA2, recoveryCriterion: { operator: 'lte', threshold: 100 } }, okReader as any),
+  ]);
+  const conclusions = [r1.conclusion, r2.conclusion].sort();
+  expect(conclusions).toEqual(['insufficient_evidence', 'recovered']);
+  const loser = r1.conclusion === 'insufficient_evidence' ? r1 : r2;
+  expect(loser.gaps).toContain('DISPOSAL_ALREADY_BOUND_OTHER_INVESTIGATION');
+  expect(loser.evidenceId).toBeNull();
+  const [bindingSummary] = await f.rows(
+    "SELECT COUNT(*) AS n, COUNT(DISTINCT investigation_id) AS inv_count FROM investigation_disposal_bindings WHERE operation_id = ?",
+    [opA2],
+  );
+  expect(Number(bindingSummary.n)).toBe(1);
+  expect(Number(bindingSummary.inv_count)).toBe(1);
  }, 60_000);
 });

@@ -603,4 +603,96 @@ describe('SQL Console connection recovery entry', () => {
     expect(normalKeys).toHaveLength(2);
     expect(normalKeys[0]).not.toBe(normalKeys[1]);
   });
+
+  it('blocks duplicate writes across default->explicit DB switch, tab restore, mid-flight abort + unrelated doc edit, and isolates per user (Round-6 P0 #1)', async () => {
+    const writeSql = 'INSERT INTO entries (category) VALUES (1)';
+    const makeConsole = (userId: number) => {
+      localStorage.setItem('user', JSON.stringify({ id: userId }));
+      const s = page();
+      s.canQuery = true;
+      s.instanceListLoading = false;
+      s.instances = [{ id: 101, name: 'mysql-1', db_type: 'mysql' }];
+      s.selectedId = 101;
+      s.selectedDatabase = '';
+      return s;
+    };
+
+    // 1. Default DB ("") lost reply -> explicit "review_a" selection still matches & blocks locally
+    let subject = makeConsole(101);
+    let docText = `${writeSql}; SELECT 1`;
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: docText, sqlVersion: 0,
+      editorView: { state: { doc: { toString: () => docText }, selection: { main: { empty: false, from: 0, to: writeSql.length } }, sliceDoc: () => writeSql } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+    subject._saveTabs();
+
+    let executeCalls = 0;
+    let firstKey: string | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (String(url).includes('/api/operations')) {
+        return Response.json({ operations: [{ id: 'op-server-1', idempotencyKey: firstKey, state: 'succeeded' }] });
+      }
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      executeCalls += 1;
+      firstKey = new Headers(options?.headers).get('Idempotency-Key');
+      throw new TypeError('simulated transport drop after commit');
+    });
+
+    await subject._execute();
+    expect(executeCalls).toBe(1);
+    expect(subject.tabs[0].unknownReceipts).toHaveLength(1);
+
+    // Switch from implicit default "" to explicit "review_a" -> blocked locally (still 1 call)
+    subject._selectDatabase('review_a');
+    await subject._execute();
+    expect(executeCalls).toBe(1);
+
+    // Reconcile status via /api/operations lookup populates real server operationId & state
+    await subject._checkUnknownReceiptStatus('tab-1', subject.tabs[0].unknownReceipts[0]);
+    expect(subject.tabs[0].unknownReceipts[0]).toMatchObject({ operationId: 'op-server-1', checkedState: 'succeeded' });
+
+    // 2. Recreating component and restoring tabs retains persisted pending receipt for user 101
+    const restored = makeConsole(101);
+    restored._restoreTabs();
+    restored.tabs[0].editorView = { state: { doc: { toString: () => docText }, selection: { main: { empty: false, from: 0, to: writeSql.length } }, sliceDoc: () => writeSql } };
+    restored._selectDatabase('review_a');
+    expect(restored.tabs[0].unknownReceipts).toHaveLength(1);
+    await restored._execute();
+    expect(executeCalls).toBe(1);
+
+    // Different logged-in user (102) does NOT inherit user 101's pending receipt storage
+    const otherUser = makeConsole(102);
+    otherUser._restoreTabs();
+    expect(otherUser.tabs[0].unknownReceipts ?? []).toHaveLength(0);
+
+    // 3. Mid-flight target-switch AbortError + editing unrelated SELECT 1->2 still retains unknownReceipt
+    localStorage.clear();
+    subject = makeConsole(101);
+    subject.selectedDatabase = 'review_a';
+    subject.tabs = [{
+      id: 'tab-1', name: 'query', sql: docText, sqlVersion: 0,
+      editorView: { state: { doc: { toString: () => docText }, selection: { main: { empty: false, from: 0, to: writeSql.length } }, sliceDoc: () => writeSql } },
+      result: null, error: null, approvalResult: null,
+    }];
+    subject.activeTabId = 'tab-1';
+    let abortCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, options: any) => {
+      if (!String(url).endsWith('/execute')) return Response.json([]);
+      abortCalls += 1;
+      subject._selectDatabase('review_b');
+      expect(options?.signal?.aborted).toBe(true);
+      throw new DOMException('aborted by target switch', 'AbortError');
+    });
+    await subject._execute();
+    expect(abortCalls).toBe(1);
+    expect(subject.tabs[0].unknownReceipts).toHaveLength(1);
+    // Simulate unrelated edit in the same tab (sqlVersion bumps while writeSql is unchanged)
+    docText = `${writeSql}; SELECT 2`;
+    subject.tabs[0].sqlVersion = 1;
+    subject._selectDatabase('review_a');
+    await subject._execute();
+    expect(abortCalls).toBe(1);
+  });
 });
