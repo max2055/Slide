@@ -56,15 +56,16 @@ const UNGROUNDED_METRIC = /\d+(?:\.\d+)?\s*(?:%|ms|MB|GB|KB|MiB|GiB|秒|分钟|�
 const AFFIRMATIVE_CAUSE = /(?:因.+(?:导致|超时|阻塞|失败|异常)|由于.+(?:导致|超时|阻塞|失败)|根因为|根因是|故障原因(?:为|是)|已确认.*健康|已恢复正常)/;
 const SENTENCE_SPLIT = /[。\n!?！？]+/;
 const CLAUSE_SPLIT = /[，。；;\n!?！？]+/;
-const NEGATION_MARKER = /(?:未(?:发现|见|观[测察]到|出现|检测到|捕获|发生|提供|采集到|记录到)|没有(?:任何)?|无(?:任何)?|缺(?:乏|少)?|不存在(?:任何)?|未发生|并非|并不是|不含|零|0\s*(?:个|条|次))/;
+const NEGATION_MARKER = /(?:未(?:发现|见|观[测察]到|出现|检测到|捕获|发生|提供|采集到|记录到|暴露|包含|返回)|没有(?:任何)?|无(?:任何)?|缺(?:乏|少)?|不存在(?:任何)?|未发生|并非|并不是|不含|零|0\s*(?:个|条|次))/;
 const POST_EMPTY_MARKER = /^[^，。；;\n]{0,40}(?:(?:均|全|都)?为空|为\s*(?:0|零|\[\s*\])|=\s*(?:0|\[\s*\])|(?:数量|总数|计数|条数)\s*(?:为|是|=)\s*0\b|缺少|缺失|未留档|未记录|未捕获|无(?:任何)?(?:等待|阻塞|锁|异常|记录))/;
 const DIMENSION_CARDINALITY_AFTER = /^\s*(?:(?:个|条|组)\s*(?:[a-z0-9_.*-]+\s+)?)?(?:返回)?(?:库维度|数据库|实例|节点|主机|设备|挂载点|接口|序列|维度|维|库)/i;
+const METRIC_CATALOG_COUNT_AFTER = /^\s*(?:个|条|项)?(?:监控)?指标/;
 const POINT_COUNT_AFTER = /^\s*(?:个|条)?(?:有效|原始)?(?:采样点|观测点|样本点|数据点|点)/;
 const REMAINDER_BEFORE = /(?:其余|其他|剩余|另外)\s*$/;
 const UNIVERSAL_SERIES_CLAUSE = /(?:均|全部|全都|所有)/;
 const UNIVERSAL_POINT_COUNT_CLAUSE = /(?:均|全部|全都|所有|各库|各维|各序列|每个|每维|每条|per[\s-]?series|each)/i;
 const AGGREGATE_POINT_COUNT_BEFORE = /(?:共(?:计|返回|有|含)?|总(?:计|共|数)?|累计|合计|total)\s*$/i;
-const UNCERTAINTY_MARKER = /(?:未观测|不能确认|无法确认|尚待验证|未证实|缺乏.*证据|不足以确定)/;
+const UNCERTAINTY_MARKER = /(?:未观测|不能确认|无法确认|尚待验证|未证实|缺乏.*证据|不足以确定|不能以\s*0\s*(?:补齐|替代|填充|伪装))/;
 const FALSE_FLAG_CLAUSE = /(?:均为\s*false|为\s*false|=\s*false|:\s*false)/i;
 const EPOCH_MS_MIN = 946_684_800_000; // 2000-01-01T00:00:00.000Z
 const EPOCH_MS_MAX = 4_102_444_800_000; // 2100-01-01T00:00:00.000Z
@@ -444,12 +445,33 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
         const pts = Array.isArray(row.points) ? row.points : [];
         const rowDims = readDimensions(row.dimension);
         const { series } = buildSeriesKey(item.id, payload.resource, rowDims);
+        const seenTimes = new Set<number>();
         if (pts.length > 0) {
           addCountToMap(profile.seriesPointCounts, series, pts.length);
           totalMetricPoints += pts.length;
         }
         for (const point of pts) {
+          const ptTime = parseObsTime(point?.time);
+          if (ptTime !== undefined) seenTimes.add(ptTime);
           add(item.id, undefined, payload.resource, rowDims, usable ? point.value : null, item.unit, item.id, point?.time);
+        }
+        // Index exact observed summary samples (peak / trough / latest) preserved by metric projection
+        // so compact model previews that surface [peak, latest] remain strictly grounded per series.
+        const summary = recordObject(row.projectionSummary);
+        if (summary) {
+          let compactUniqueCount = pts.length;
+          for (const key of ['peak', 'trough', 'latest'] as const) {
+            const sp = recordObject(summary[key]);
+            if (!sp) continue;
+            const spTime = parseObsTime(sp.time);
+            if (spTime !== undefined && seenTimes.has(spTime)) continue;
+            if (spTime !== undefined) seenTimes.add(spTime);
+            add(item.id, undefined, payload.resource, rowDims, usable ? sp.value : null, item.unit, item.id, sp.time);
+            if (key === 'peak' || key === 'latest') compactUniqueCount += 1;
+          }
+          if (compactUniqueCount > pts.length) {
+            addCountToMap(profile.seriesPointCounts, series, compactUniqueCount);
+          }
         }
       }
       if (totalMetricPoints > 0) {
@@ -904,6 +926,7 @@ function extractMetricAnchors(clause: string, samples: readonly ObservedMetric[]
 interface InheritedMetricContext {
   anchors: MetricAnchor[];
   scopes?: Map<string, string>;
+  pendingTimeRefs?: PointTimeRef[];
 }
 
 interface PointTimeRef {
@@ -1111,17 +1134,45 @@ function matchMetricAssertions(
     if (requirePeak) {
       for (const s of finiteSamples) if (s.value > maxVal) maxVal = s.value;
     }
+    const valueMatches = finiteSamples.filter(s =>
+      matchesMetricValue(s, val, unit) && (!requirePeak || approxEqual(s.value, maxVal)),
+    );
+    if (valueMatches.length === 0) return [];
     const hasObservedTimes = finiteSamples.some(s => s.time !== undefined);
-    const activeTimeRefs = hasObservedTimes ? attachedTimes : [];
-    return finiteSamples.filter(s => {
-      if (!matchesMetricValue(s, val, unit)) return false;
-      if (requirePeak && !approxEqual(s.value, maxVal)) return false;
-      if (activeTimeRefs.length > 0) {
-        if (s.time === undefined) return false;
-        if (!activeTimeRefs.every(ref => ref.matchesSampleTime(s.time!))) return false;
+    if (!hasObservedTimes || attachedTimes.length === 0) return valueMatches;
+
+    // Partition attached time refs into moment groups:
+    // - Conjunction-separated refs (e.g. "04:33:00Z 和 04:35:00Z 均为 4" or "分别对应 04:33:00Z、04:35:00Z")
+    //   represent distinct moments that must EACH match a sample in `valueMatches`.
+    // - Adjacent non-conjunction refs (e.g. "2026-11-30T04:25:00Z ...（epoch ms 1796012700000）")
+    //   describe the SAME moment and must jointly match the SAME sample in `valueMatches`.
+    const groups: PointTimeRef[][] = [];
+    for (const ref of attachedTimes) {
+      const prevGroup = groups.at(-1);
+      const prev = prevGroup?.at(-1);
+      if (!prev) {
+        groups.push([ref]);
+        continue;
       }
-      return true;
-    });
+      const sameClause = prev.end <= ref.index && ref.end <= clause.length;
+      const between = sameClause ? clause.slice(prev.end, ref.index) : '';
+      const isSeparateMoment = !sameClause || /(?:和|与|及|、|,|分别)/.test(between);
+      if (isSeparateMoment) {
+        groups.push([ref]);
+      } else {
+        prevGroup!.push(ref);
+      }
+    }
+
+    const matched = new Set<ObservedMetric>();
+    for (const group of groups) {
+      const groupHits = valueMatches.filter(s =>
+        s.time !== undefined && group.every(ref => ref.matchesSampleTime(s.time!)),
+      );
+      if (groupHits.length === 0) return [];
+      for (const hit of groupHits) matched.add(hit);
+    }
+    return [...matched];
   };
 
   const matchingSeriesForValue = (
@@ -1146,6 +1197,13 @@ function matchMetricAssertions(
     return matched;
   };
 
+  const distinctAllMetricIds = new Set(samples.map(s => s.id));
+  if (values.length === 0 && scopeHits.length > 0 && outScopes) {
+    for (const key of dimensionKeys) {
+      const hits = scopeHits.filter(hit => hit.info.keys.has(key));
+      if (hits.length === 1) outScopes.set(key, hits[0].info.name);
+    }
+  }
   let statedRemainderCount: number | null = null;
   for (const [ordinal, m] of values.entries()) {
     const anchor = respectively && anchors.length === values.length ? anchors[ordinal]
@@ -1174,6 +1232,15 @@ function matchMetricAssertions(
     const tokenEnd = m.index + m[0].length;
     const prevValEnd = ordinal > 0 ? values[ordinal - 1].index + values[ordinal - 1][0].length : 0;
     const nextValStart = ordinal + 1 < values.length ? values[ordinal + 1].index : clause.length;
+
+    // 0. Metric catalog cardinality (e.g. "监控目录（discover）仅暴露 1 个指标：mysql.threads.connected").
+    if (!m[2] && Number.isInteger(parsedNum) && parsedNum > 0 && METRIC_CATALOG_COUNT_AFTER.test(clause.slice(tokenEnd))) {
+      if (parsedNum === distinctAllMetricIds.size) {
+        accepted.add(m.index);
+        continue;
+      }
+      return null;
+    }
 
     // 1. Series-scoped sample-point counts (never borrow counts across dimensions).
     if (!m[2] && Number.isInteger(parsedNum) && parsedNum > 0 && POINT_COUNT_AFTER.test(clause.slice(tokenEnd))) {
@@ -1257,7 +1324,7 @@ function matchMetricAssertions(
     if (new Set(candidates.flatMap(s => s.version ? [s.version] : [])).size > 1) return null;
 
     // 3. Collect explicit point-in-time references bound to this metric value assertion.
-    const attachedTimes = pointTimeRefs.filter(ref => {
+    const clauseAttachedTimes = pointTimeRefs.filter(ref => {
       if (ref.index >= prevValEnd && ref.end <= m.index) return true;
       if (ref.index >= tokenEnd && ref.end <= nextValStart) {
         const between = clause.slice(tokenEnd, ref.index);
@@ -1266,6 +1333,9 @@ function matchMetricAssertions(
       }
       return false;
     });
+    const attachedTimes = clauseAttachedTimes.length > 0
+      ? clauseAttachedTimes
+      : (ordinal === 0 && inherited?.pendingTimeRefs?.length ? inherited.pendingTimeRefs : []);
 
     const localPrefix = clause.slice(prevValEnd, m.index);
     const localSuffix = clause.slice(tokenEnd, Math.min(nextValStart, tokenEnd + 12));
@@ -1327,6 +1397,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       }
       if (UNCERTAINTY_MARKER.test(clause)) continue;
       const clauseScopes = new Map<string, string>();
+      const clauseTimeRefs = extractPointTimeRefs(clause);
       let scopedNumbers = matchMetricAssertions(
         clause,
         merged.observations,
@@ -1352,13 +1423,31 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
             if (!inheritedContext && clauseScopes.size > 0) {
               inheritedContext = { ...fallbackCtx, scopes: new Map(clauseScopes) };
             }
-          } else if (inheritedMatch === null && inheritedContext) {
+          } else if (inheritedMatch && inheritedMatch.size === 0 && clauseScopes.size > 0) {
+            // Timestamp/scope-only setup clause (e.g. "db_orders_17的后一个返回点为04:39:50Z，值4 count")
+            inheritedContext = {
+              ...(inheritedContext ?? fallbackCtx),
+              scopes: new Map(clauseScopes),
+              pendingTimeRefs: clauseTimeRefs.length > 0 ? clauseTimeRefs : undefined,
+            };
+          } else if (
+            inheritedMatch === null
+            && inheritedContext
+            && /(?:count|%|\/s|峰值|最高|最大|采样点|观测点|样本点|数据点)/i.test(clause)
+            && !/(?:等待事务|等待边|会话|活跃告警|max_duration_seconds|复测)/i.test(clause)
+          ) {
             return true;
           }
         }
       }
       if (inheritedContext && clauseScopes.size > 0) {
-        inheritedContext = { ...inheritedContext, scopes: new Map(clauseScopes) };
+        inheritedContext = {
+          ...inheritedContext,
+          scopes: new Map(clauseScopes),
+          pendingTimeRefs: scopedNumbers.size === 0 && clauseTimeRefs.length > 0 ? clauseTimeRefs : undefined,
+        };
+      } else if (inheritedContext && scopedNumbers.size > 0 && inheritedContext.pendingTimeRefs) {
+        inheritedContext = { ...inheritedContext, pendingTimeRefs: undefined };
       }
       const mentionedTargets = findMentionedTargets(clause, merged.targets);
     const isRespectively = /(?:分别|依次|respectively)/i.test(clause);
@@ -1376,8 +1465,18 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
     for (const rule of FAULT_PATTERNS) {
       const match = rule.claim.exec(clause);
       if (!match) continue;
+      // Metadata description of lock-wait graph completeness (e.g. "锁等待图完整且未截断")
+      // is not an affirmative lock-contention fault claim.
+      if (rule.kind === 'lock' && /^锁等待图(?:完整|未截断|已完整|为空|无)/.test(clause.slice(match.index))) {
+        continue;
+      }
+      // Absence of a clearing/recovery record (e.g. "没有...锁等待归零记录") is not negating the fault itself.
+      const afterFault = clause.slice(match.index + match[0].length);
+      if (/^(?:归零|消除|解除|缓解|恢复|清空)/.test(afterFault)) {
+        continue;
+      }
       const negated = isNegatedBefore(clause, match.index)
-        || POST_EMPTY_MARKER.test(clause.slice(match.index + match[0].length));
+        || POST_EMPTY_MARKER.test(afterFault);
       if (negated) {
         if (mentionedTargets.length > 0) {
           if (mentionedTargets.some(t => t.info.positiveFaults.has(rule.kind))) return true;

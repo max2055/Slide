@@ -268,6 +268,39 @@ describe('Stage 2 E3 model-analysis grounding regressions', () => {
     verify('mysql.threads.connected 触发告警 9001 阈值 >= 16。', [...evidenceOne, alerts], false);
     verify('mysql.threads.connected 触发告警 9001 阈值 >= 13。', [...evidenceOne, alerts], false);
     verify('mysql.threads.connected 触发告警 16。', [...evidenceOne, alerts], false);
+
+    // Conjunction-separated timestamps sharing one value (e.g. "04:20Z 和 04:25Z") must EACH match that value
+    verify('mysql.threads.connected 在 db_normal_01 于 2026-11-29T04:20:00Z 和 2026-11-29T04:25:00Z 的值均为 4 count。', evidence50, true);
+    verify('mysql.threads.connected 在 db_orders_17 于 2026-11-29T04:25:00Z 和 2026-11-29T04:30:00Z 的值均为 16 count。', evidence50, false);
+
+    // ProjectionSummary latest/trough points surfaced by compact previews are grounded per series, while mismatched time/value still fails
+    const compactEv = [{
+      id: 'ev-compact',
+      metadata_json: { source: 'tool:query_metrics' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat',
+          resource: ref,
+          metrics: [{
+            id: 'mysql.threads.connected',
+            unit: 'count',
+            status: 'partial',
+            dimension: { id: 'db_name' },
+            series: [{
+              dimension: 'db_orders_17',
+              points: [{ time: peakTime, value: 16 }],
+              projectionSummary: {
+                peak: { time: peakTime, value: 16 },
+                latest: { time: tailTime, value: 3 },
+              },
+            }],
+          }],
+        },
+      },
+    }];
+    verify('mysql.threads.connected 在 db_orders_17 于 04:25:00Z 峰值 16 count；db_orders_17 的后一个返回点为 04:30:00Z，值 3 count。', compactEv, true);
+    verify('mysql.threads.connected 在 db_orders_17 于 04:25:00Z 峰值 16 count；db_orders_17 的后一个返回点为 04:30:00Z，值 16 count。', compactEv, false);
   });
 
   it('grounds summed session_states counts and multi-snapshot lock_wait_chains object negation without permitting fabrication', () => {
