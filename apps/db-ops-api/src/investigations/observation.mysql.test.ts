@@ -1035,6 +1035,211 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
       await pool.query("DELETE FROM role_permissions WHERE role_id = 101 AND permission_id IN (SELECT id FROM permissions WHERE code = 'instance:query')");
     }
   }, 90_000);
+
+  it('enforces Round-16 command-scoped session counts, positional intervals, and conjunct-scoped uncertainty through InvestigationExecutor and MySQL readback', async () => {
+    const t20 = Date.parse('2026-11-29T04:20:00.000Z');
+    const t22 = Date.parse('2026-11-29T04:22:00.000Z');
+    const t24 = Date.parse('2026-11-29T04:24:00.000Z');
+    const t26 = Date.parse('2026-11-29T04:26:00.000Z');
+    const t28 = Date.parse('2026-11-29T04:28:00.000Z');
+    const receiptMetric = {
+      success: true,
+      data: {
+        source: 'hertzbeat',
+        resource: { type: 'instance', id: 101 },
+        window: { from: t20, to: Date.parse('2026-11-29T04:29:00.000Z') },
+        metrics: [{
+          id: 'mysql.threads.connected',
+          unit: 'count',
+          status: 'available',
+          series: [{
+            points: [
+              { time: t20, value: 4 },
+              { time: t22, value: 16 },
+              { time: t24, value: 16 },
+              { time: t26, value: 4 },
+              { time: t28, value: 4 },
+            ],
+          }],
+        }],
+      },
+    };
+    const receiptActivity = {
+      success: true,
+      data: {
+        source: 'database_direct',
+        resource: { type: 'instance', id: 101 },
+        observedAt: '2026-11-29T04:30:00.000Z',
+        rows: [],
+        truncated: false,
+        session_states: [
+          { command: 'Query', activity_state: 'updating', session_count: 7, max_duration_seconds: 48 },
+          { command: 'Sleep', activity_state: 'NONE', session_count: 1, max_duration_seconds: 52 },
+        ],
+        lock_wait_chains: {
+          edges: [{ waiting_session_id: 'w1', blocking_session_id: 's41' }],
+          root_blockers: [{ session_id: 's41', command: 'Sleep', blocked_session_count: 1 }],
+          has_cycle: false,
+          graph_complete: true,
+          truncated: false,
+        },
+      },
+    };
+
+    const cases: Array<[string, string, boolean]> = [
+      // P1-1: command-scoped & total session counts
+      ['sess-sleep-1', 'mysql.threads.connected 最新值为 4 且现场 Sleep 会话数为 1。', true],
+      ['sess-sleep-7', 'mysql.threads.connected 最新值为 4 且现场 Sleep 会话数为 7。', false],
+      ['sess-sleep-8', 'mysql.threads.connected 最新值为 4 且现场 Sleep 会话数为 8。', false],
+      ['sess-query-7', 'mysql.threads.connected 最新值为 4 且现场 Query 会话数为 7。', true],
+      ['sess-query-1', 'mysql.threads.connected 最新值为 4 且现场 Query 会话数为 1。', false],
+      ['sess-total-8', '现场会话总数为 8。', true],
+      ['sess-total-7', '现场会话总数为 7。', false],
+      // P1-2: positional interval preservation
+      ['int-point-4', 'mysql.threads.connected 在 04:25–04:29Z，峰值为 4且 04:28Z 的值为 4。', true],
+      ['int-point-16', 'mysql.threads.connected 在 04:25–04:29Z，峰值为 16且 04:28Z 的值为 4。', false],
+      ['int-pair-4', 'mysql.threads.connected 在 04:25–04:29Z，峰值为 4而在 04:21–04:24Z 峰值为 16。', true],
+      ['int-pair-16', 'mysql.threads.connected 在 04:25–04:29Z，峰值为 16而在 04:21–04:24Z 峰值为 16。', false],
+      ['int-reset-4', 'mysql.threads.connected 在 04:25–04:29Z，峰值为 4而全程峰值为 16。', true],
+      ['int-reset-16', 'mysql.threads.connected 在 04:25–04:29Z，峰值为 16而全程峰值为 16。', false],
+      ['int-unknown-4', 'mysql.threads.connected 在 04:25–04:29Z 的峰值为 4但无法确认根因。', true],
+      ['int-unknown-16', 'mysql.threads.connected 在 04:25–04:29Z 的峰值为 16但无法确认根因。', false],
+      // P1-3: conjunct-scoped uncertainty & empty-graph/un-observed denial
+      ['fault-pos-unc', '现场存在锁等待但无法确认根因。', true],
+      ['fault-neg-unc', '现场没有锁等待但无法确认根因。', false],
+      ['fault-unc-first', '无法确认根因但现场没有锁等待。', false],
+      ['fault-unobs', '现场未观测到锁等待。', false],
+      ['fault-empty-graph', '现场锁等待图为空。', false],
+      ['fault-normal-graph', '现场锁等待图完整且未截断。', true],
+    ];
+
+    const wfStore = new MysqlWorkflowStore(() => pool as never);
+    await pool.query("INSERT IGNORE INTO role_permissions (role_id, permission_id) SELECT 101, id FROM permissions WHERE code = 'instance:query'");
+    try {
+      const queryOwner = await contexts.loadActiveActor(101);
+      for (const [caseKey, stmt, expectedPublished] of cases) {
+        const created = await bridge.create(
+          queryOwner,
+          {
+            idempotencyKey: randomUUID(),
+            title: `Round-16 ${caseKey}`,
+            goal: 'Verify formal publication gate',
+            profileId: 'ops',
+            profileVersion: 5,
+            resources: [{ type: 'instance', id: 101, role: 'primary' }],
+            context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } },
+          },
+          { message: 'Verify Round-16 grounding', idempotencyKey: randomUUID() },
+        );
+        const reqId = created.acceptance!.requestId;
+        const workerId = `r16-worker-${randomUUID().slice(0, 8)}`;
+        const job = await wfStore.claim(workerId, 60, { types: ['investigation.execute'], exclude: false });
+        expect(job).not.toBeNull();
+        let providerCalls = 0;
+        const provider: LLMProvider = {
+          getDefaultModel: () => 'controlled-r16-publication',
+          getModelCapabilities: () => ({
+            model: 'controlled-r16-publication',
+            contextWindowTokens: 65536,
+            preferredOutputTokens: 4096,
+            maxOutputTokens: 4096,
+            source: 'configuration',
+            version: 'r16-fixture/v1',
+          }),
+          chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
+          chat: async () => {
+            providerCalls += 1;
+            return providerCalls === 1
+              ? {
+                content: null,
+                finishReason: 'tool_calls',
+                toolCalls: [
+                  {
+                    id: 'metrics-call',
+                    name: 'query_metrics',
+                    arguments: {
+                      mode: 'history',
+                      resourceType: 'instance',
+                      resourceId: 101,
+                      metric_ids: ['mysql.threads.connected'],
+                      from: '2026-11-29T04:20:00.000Z',
+                      to: '2026-11-29T04:29:00.000Z',
+                      interval: '1m',
+                    },
+                  },
+                  {
+                    id: 'activity-call',
+                    name: 'read_mysql_activity',
+                    arguments: { instance_id: 101 },
+                  },
+                ],
+                hasToolCalls: true,
+                shouldExecuteTools: true,
+                usage: { prompt_tokens: 20, completion_tokens: 10 },
+              }
+              : {
+                content: JSON.stringify({
+                  analysisVersion: 1,
+                  summary: stmt,
+                  claims: [{ statement: stmt, supportingToolCallIds: ['metrics-call', 'activity-call'], contradictingToolCallIds: [] }],
+                  hypotheses: [],
+                  unresolvedQuestions: [],
+                  recommendations: [],
+                }),
+                finishReason: 'stop',
+                toolCalls: [],
+                hasToolCalls: false,
+                shouldExecuteTools: false,
+                usage: { prompt_tokens: 20, completion_tokens: 10 },
+              };
+          },
+        };
+        const tools = new ToolRegistry();
+        tools.register({
+          name: 'query_metrics',
+          description: 'Controlled metric receipt replay',
+          parameters: { type: 'object', properties: {} },
+          readOnly: true,
+          concurrencySafe: true,
+          exclusive: false,
+          execute: async () => structuredClone(receiptMetric),
+        });
+        tools.register({
+          name: 'read_mysql_activity',
+          description: 'Controlled live session and lock-wait receipt replay',
+          parameters: { type: 'object', properties: {} },
+          readOnly: true,
+          concurrencySafe: true,
+          exclusive: false,
+          execute: async () => structuredClone(receiptActivity),
+        });
+        const executor = new InvestigationExecutor({
+          pool: () => pool,
+          authorization,
+          providerForPurpose: async () => provider,
+          runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 },
+          toolsForActor: () => tools,
+          budget: { domain: `r16-publication-fixture-${caseKey}`, policy: investigationBudgetConfiguration().policy },
+        });
+        const terminal = await executor.execute({
+          investigationId: created.investigation.id,
+          requestId: reqId,
+          job: { id: job!.id, type: 'investigation.execute', payload: { investigationId: created.investigation.id, requestId: reqId }, attempts: 1, maxAttempts: 5, fencingToken: job!.fencingToken },
+          context: { workerId, fencingToken: job!.fencingToken, signal: new AbortController().signal },
+        });
+        expect(terminal.state, `${caseKey} (${stmt}): ${JSON.stringify(terminal)}`).toBe('completed');
+        const storedRows = await rows('SELECT result_json FROM investigation_results WHERE investigation_id = ?', [created.investigation.id]);
+        const readback = await new InvestigationResultStore(() => pool, authorization).list(queryOwner, created.investigation.id);
+        expect(storedRows).toHaveLength(1);
+        expect(readback.items).toHaveLength(1);
+        const published = readback.items[0]?.result?.summary === stmt;
+        expect(storedRows[0]?.result_json?.summary).toBe(readback.items[0]?.result?.summary);
+        expect(published, `statement: ${stmt}`).toBe(expectedPublished);
+      }
+    } finally {
+      await pool.query("DELETE FROM role_permissions WHERE role_id = 101 AND permission_id IN (SELECT id FROM permissions WHERE code = 'instance:query')");
+    }
+  }, 90_000);
 });
 async function eventually(check:()=>boolean):Promise<void>{
   const deadline=Date.now()+5000;
