@@ -59,7 +59,7 @@ const CLAUSE_SPLIT = /[，。；;\n!?！？]+/;
 const NEGATION_MARKER = /(?:未(?:发现|见|观[测察]到|出现|检测到|捕获|发生|提供|采集到|记录到|暴露|包含|返回)|没有(?:任何)?|无(?:任何)?|缺(?:乏|少)?|不存在(?:任何)?|未发生|并非|并不是|不含|零|(?<!\d)0\s*(?:个|条|次))/;
 const POST_EMPTY_MARKER = /^[^，。；;\n]{0,40}(?:(?:均|全|都)?为空|为\s*(?:0|零|\[\s*\])|=\s*(?:0|\[\s*\])|(?:数量|总数|计数|条数)\s*(?:为|是|=)\s*0\b|缺少|缺失|未留档|未记录|未捕获|无(?:任何)?(?:等待|阻塞|锁|异常|记录))/;
 const DIMENSION_CARDINALITY_AFTER = /^\s*(?:(?:个|条|组)\s*(?:[a-z0-9_.*-]+\s+)?)?(?:返回)?(?:库维度|数据库|实例|节点|主机|设备|挂载点|接口|序列|维度|维|库|dimensions?\b|series\b)/i;
-const METRIC_CATALOG_COUNT_AFTER = /^\s*(?:个|条|项)?(?:监控)?指标/;
+const METRIC_CATALOG_COUNT_AFTER = /^\s*(?:(?:个|条|项)?(?:监控)?指标|项(?=$|[，。；;\s（(]))/;
 const POINT_COUNT_AFTER = /^\s*(?:(?:个|条)(?:有效|原始|不同|实际)?(?:采样点|观测点|样本点|数据点|时间点|观测值|点)|(?:有效|原始|不同|实际)?(?:采样点|观测点|样本点|数据点|时间点|点))/;
 const REMAINDER_BEFORE = /(?:其余|其他|剩余|另外|除[^，。；;\n]{1,40}外(?:的)?)\s*$/;
 const FULL_WINDOW_CUE = /(?:全窗口|整个(?:窗口|查询|时段)|全程|总体)/;
@@ -67,7 +67,7 @@ const FAULT_CONJUNCT_SPLIT = /(?:并且|而且|但是|同时|然而|不过|(?<!�
 const UNIVERSAL_SERIES_CLAUSE = /(?:均|全部|全都|所有)/;
 const UNIVERSAL_POINT_COUNT_CLAUSE = /(?:均|全部|全都|所有|各库|各维|各序列|每个|每维|每条|per[\s-]?series|each)/i;
 const AGGREGATE_POINT_COUNT_BEFORE = /(?:共(?:计|返回|有|含)?|总(?:计|共|数)?|累计|合计|total)\s*$/i;
-const UNCERTAINTY_MARKER = /(?:不能确认|无法确认|不能验证|无法验证|不足以验证|不能证明|无法证明|^(?:这|此|其|该结果|单点连接数|零告警|0\s*告警|以上)?(?:并|也|仍)?不证明|尚待验证|未证实|缺乏.*证据|不足以确定|不能排除|无法排除|不能以\s*0\s*(?:补齐|替代|填充|伪装)|不能(?:把|将)[^，。；;\n]{0,16}(?:当作|视为|推定为|当成|补齐为)\s*0|不能(?:推定|假设|视为|当作)(?:为|成)?\s*0)/;
+const UNCERTAINTY_MARKER = /(?:不能确认|无法确认|不能验证|无法验证|不足以验证|不能证明|无法证明|^(?:这|此|其|该结果|单点连接数|零告警|0\s*告警|以上)?(?:并|也|仍)?不证明|尚待验证|未证实|缺乏.*证据|不足以确定|不足以区分|无法区分|不能排除|无法排除|不能(?:把|将)[^，。；;\n]{0,24}归因为|不能以\s*0\s*(?:补齐|替代|填充|伪装)|不能(?:把|将)[^，。；;\n]{0,16}(?:当作|视为|推定为|当成|补齐为)\s*0|不能(?:推定|假设|视为|当作)(?:为|成)?\s*0)/;
 const FALSE_FLAG_CLAUSE = /(?:均为\s*false|为\s*false|=\s*false|:\s*false)/i;
 const EPOCH_MS_MIN = 946_684_800_000; // 2000-01-01T00:00:00.000Z
 const EPOCH_MS_MAX = 4_102_444_800_000; // 2100-01-01T00:00:00.000Z
@@ -162,6 +162,23 @@ interface ScopedTargetInfo {
   numbers: number[];
 }
 
+interface ResourceScopeInfo {
+  key: string;
+  positiveFaults: Set<FaultKind>;
+  negatedFaults: Set<FaultKind>;
+  sessionsCounts: Set<number>;
+  sessionsByCommand: Map<string, Set<number>>;
+  hasCommandSessionBreakdown: boolean;
+  hasTruncatedSessionSnapshot: boolean;
+  waitersCounts: Set<number>;
+  waitEdgesCounts: Set<number>;
+  hasTruncatedLockGraph: boolean;
+  activeTransactionsCounts: Set<number>;
+  hasTruncatedActiveTransactions: boolean;
+  hasRelationsEvidence: boolean;
+  relationsCounts: Set<number>;
+}
+
 interface ObservedMetric {
   id: string;
   sourceId: string;
@@ -198,10 +215,18 @@ interface EvidenceProfile {
   hasCommandSessionBreakdown: boolean;
   hasTruncatedSessionSnapshot: boolean;
   hasTruncatedLockGraph: boolean;
+  activeTransactionsCounts: Set<number>;
+  hasTruncatedActiveTransactions: boolean;
   hasAlertEvidence: boolean;
   alertIds: Set<number>;
   alertResourcesById: Map<number, Set<string>>;
   alertThresholds: Set<number>;
+  alertReturnedCounts: Set<number>;
+  alertExactTotals: Set<number>;
+  hasIncompleteAlertScope: boolean;
+  hasCompleteAlertScope: boolean;
+  hasRelationsEvidence: boolean;
+  relationsCounts: Set<number>;
   waitersCount: number | null;
   waitersCounts: Set<number>;
   waitEdgesCount: number | null;
@@ -209,7 +234,10 @@ interface EvidenceProfile {
   seriesPointCounts: Map<string, Set<number>>;
   metricTotalPointCounts: Map<string, Set<number>>;
   seriesStats: Map<string, SeriesSummaryStats>;
+  projectionMetaByKey: Map<string, Set<number>>;
+  seriesProjectionMeta: Map<string, Map<string, Set<number>>>;
   targets: Map<string, ScopedTargetInfo>;
+  resourceTargets: Map<string, ResourceScopeInfo>;
 }
 
 function createEmptyProfile(): EvidenceProfile {
@@ -229,10 +257,18 @@ function createEmptyProfile(): EvidenceProfile {
     hasCommandSessionBreakdown: false,
     hasTruncatedSessionSnapshot: false,
     hasTruncatedLockGraph: false,
+    activeTransactionsCounts: new Set<number>(),
+    hasTruncatedActiveTransactions: false,
     hasAlertEvidence: false,
     alertIds: new Set<number>(),
     alertResourcesById: new Map<number, Set<string>>(),
     alertThresholds: new Set<number>(),
+    alertReturnedCounts: new Set<number>(),
+    alertExactTotals: new Set<number>(),
+    hasIncompleteAlertScope: false,
+    hasCompleteAlertScope: false,
+    hasRelationsEvidence: false,
+    relationsCounts: new Set<number>(),
     waitersCount: null,
     waitersCounts: new Set<number>(),
     waitEdgesCount: null,
@@ -240,8 +276,64 @@ function createEmptyProfile(): EvidenceProfile {
     seriesPointCounts: new Map<string, Set<number>>(),
     metricTotalPointCounts: new Map<string, Set<number>>(),
     seriesStats: new Map<string, SeriesSummaryStats>(),
+    projectionMetaByKey: new Map<string, Set<number>>(),
+    seriesProjectionMeta: new Map<string, Map<string, Set<number>>>(),
     targets: new Map<string, ScopedTargetInfo>(),
+    resourceTargets: new Map<string, ResourceScopeInfo>(),
   };
+}
+
+function addProjectionMeta(profile: EvidenceProfile, series: string, key: string, value: number): void {
+  if (!Number.isFinite(value)) return;
+  const k = key.toLowerCase();
+  const globalSet = profile.projectionMetaByKey.get(k) ?? new Set<number>();
+  globalSet.add(value);
+  profile.projectionMetaByKey.set(k, globalSet);
+  const seriesMap = profile.seriesProjectionMeta.get(series) ?? new Map<string, Set<number>>();
+  const seriesSet = seriesMap.get(k) ?? new Set<number>();
+  seriesSet.add(value);
+  seriesMap.set(k, seriesSet);
+  profile.seriesProjectionMeta.set(series, seriesMap);
+}
+
+function getOrCreateResourceScope(profile: EvidenceProfile, rawKey: string): ResourceScopeInfo {
+  const key = rawKey.trim().toLowerCase();
+  let info = profile.resourceTargets.get(key);
+  if (!info) {
+    info = {
+      key,
+      positiveFaults: new Set<FaultKind>(),
+      negatedFaults: new Set<FaultKind>(),
+      sessionsCounts: new Set<number>(),
+      sessionsByCommand: new Map<string, Set<number>>(),
+      hasCommandSessionBreakdown: false,
+      hasTruncatedSessionSnapshot: false,
+      waitersCounts: new Set<number>(),
+      waitEdgesCounts: new Set<number>(),
+      hasTruncatedLockGraph: false,
+      activeTransactionsCounts: new Set<number>(),
+      hasTruncatedActiveTransactions: false,
+      hasRelationsEvidence: false,
+      relationsCounts: new Set<number>(),
+    };
+    profile.resourceTargets.set(key, info);
+  }
+  return info;
+}
+
+function extractResourceScopeKey(obj: Record<string, unknown>): string | null {
+  if (typeof obj.instanceId === 'number' && Number.isSafeInteger(obj.instanceId)) return `instance:${obj.instanceId}`;
+  if (typeof obj.instance_id === 'number' && Number.isSafeInteger(obj.instance_id)) return `instance:${obj.instance_id}`;
+  if (typeof obj.server_id === 'number' && Number.isSafeInteger(obj.server_id)) return `server:${obj.server_id}`;
+  if (typeof obj.serverId === 'number' && Number.isSafeInteger(obj.serverId)) return `server:${obj.serverId}`;
+  if (obj.resource && typeof obj.resource === 'object' && !Array.isArray(obj.resource)) {
+    const r = obj.resource as Record<string, unknown>;
+    if (typeof r.type === 'string') {
+      const rid = Number(r.id);
+      if (Number.isSafeInteger(rid)) return `${r.type.trim().toLowerCase()}:${rid}`;
+    }
+  }
+  return null;
 }
 
 function addCountToMap(map: Map<string, Set<number>>, key: string, count: number): void {
@@ -305,6 +397,9 @@ function extractDurationsFromText(text: string): Array<{ raw: number; ms: number
   let m: RegExpExecArray | null;
   while ((m = DURATION_REGEX.exec(text)) !== null) {
     const raw = parseNumericToken(m[1]);
+    // 13-digit epoch-millisecond timestamps followed by "ms" (e.g. "time=1795926000000 ms") are
+    // timestamps verified against observedTimestampsMs, not elapsed durations.
+    if (/^ms$/i.test(m[2]) && /^\d{13}$/.test(m[1]) && isEpochMsTimestamp(raw)) continue;
     if (Number.isFinite(raw)) {
       results.push({ raw, ms: durationToMs(raw, m[2]), index: m.index, end: m.index + m[0].length });
     }
@@ -335,7 +430,12 @@ function recordMetricDomainsFromText(clause: string, profile: EvidenceProfile): 
   }
 }
 
-function parseEvidenceText(text: string, profile: EvidenceProfile, targetScope?: ScopedTargetInfo): void {
+function parseEvidenceText(
+  text: string,
+  profile: EvidenceProfile,
+  targetScope?: ScopedTargetInfo,
+  resourceScope?: ResourceScopeInfo,
+): void {
   if (!text) return;
   for (const d of extractDurationsFromText(text)) {
     profile.durationsMs.push(d.ms);
@@ -373,9 +473,11 @@ function parseEvidenceText(text: string, profile: EvidenceProfile, targetScope?:
       if (isNegatedBefore(trimmed, match.index)) {
         profile.negatedFaults.add(rule.kind);
         targetScope?.negatedFaults.add(rule.kind);
+        resourceScope?.negatedFaults.add(rule.kind);
       } else {
         profile.positiveFaults.add(rule.kind);
         targetScope?.positiveFaults.add(rule.kind);
+        resourceScope?.positiveFaults.add(rule.kind);
       }
     }
   }
@@ -383,11 +485,36 @@ function parseEvidenceText(text: string, profile: EvidenceProfile, targetScope?:
 
 const TARGET_KEY_NAMES = ['target', 'service', 'instance_name', 'server_name', 'resource_name', 'mount', 'device'];
 
-// Dedicated alert ID / threshold and natural-order session-count patterns shared between
-// metric-assertion span exclusion and Step 5 semantic slot verification (Round-17 P1-2, P1-3).
-const ALERT_ID_CLAIM_PATTERN = /(?:(?:活跃|活动|已确认(?:的)?|HertzBeat\s*)?(?:告警|alert)(?:(?:编号|号|ID)\s*(?:[:=：]|为|是)?|\s*[:：]\s*(?=[#iI编]))?)\s*(?:[(（]\s*)?(?:(?:id|ID|编号|号)\s*(?:[:=：]|为|是)?\s*|#)?(\d+)(?!\d|\s*(?:条|个|次|%|[-/:]|count\b|ms\b|s\b|秒|分钟|小时|天))/gi;
-const THRESHOLD_TEXT_PATTERN = /(?:阈值|threshold)\s*(?:为|是|:|：)?\s*(?:>=|<=|>|<|=|≥|≤)?\s*(-?\d+(?:\.\d+)?)(?!\d|\.\d)/gi;
-const SESSION_META_SPAN_PATTERN = /(?:Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话(?:数|总数)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(\d+)\s*个\s*(?:Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话|(\d+)\s*个\s*(?:为|是)\s*(?:Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?(?![A-Za-z])(?!\s*(?:的)?事务)|(?<![A-Za-z])会话(?:总数|数)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?:快照|现场|当前|共(?:有)?|显示|包含|返回|有)\s*(\d+)\s*个\s*(?:Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:等待|被|阻塞|正在))|(?:Sleep|Query)(?:\/[A-Za-z_]+)?\s+(\d+)\s*个\s*会话/gi;
+// Dedicated alert ID / threshold, alert-count, relations, and natural-order session-count patterns
+// shared between metric-assertion span exclusion and Step 5 semantic slot verification (Round-17/18).
+const ALERT_ID_CLAIM_PATTERN = /(?:(?:活跃|活动|已确认(?:的)?|HertzBeat\s*)?(?:告警|alert)(?:事件|记录|条目)?(?:(?:编号|号|ID)\s*(?:[:=：]|为|是)?|\s*[:：]\s*(?=[#iI编]))?)\s*(?:[(（][^()（）\d]{0,24})?(?:(?:id|ID|编号|号)\s*(?:[:=：]|为|是)?\s*|#)?(\d+)(?!\d|\s*(?:条|个|次|%|[-/:]|count\b|ms\b|s\b|秒|分钟|小时|天))/gi;
+const ALERT_ID_PREFIX_PATTERN = /(?<!\d)(\d+)\s*号\s*(?:活跃|活动|已确认(?:的)?)?告警/gi;
+const ALERT_ID_KEY_PATTERN = /\balert_?id\s*(?:[:=：]|为|是)?\s*(\d+)(?!\d)/gi;
+const THRESHOLD_TEXT_PATTERN = /(?:阈值|threshold)\s*(?:为|是|达到|达|约达|超过|低于|高于|设为|设定为|配置为|:|：)?\s*(?:>=|<=|>|<|=|≥|≤)?\s*(-?\d+(?:\.\d+)?)(?!\d|\.\d)/gi;
+const ALERT_COUNT_META_SPAN_PATTERN = /(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:总数|总计|数量|数)\s*(?:为|是|:|：|=)\s*(\d+)\s*条?|(?:返回|确认|共有?|存在|仅(?:有)?|触发|产生|新增|列出)\s*(\d+)\s*条\s*(?:已确认(?:的)?)?(?:[A-Za-z]+级|[“"「][^”"」]{1,20}[”"」])?(?:活跃|活动)?告警|(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:列表)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*条/gi;
+const PROJECTION_META_KV_PATTERN = /\b(inputPoints|validPoints|nullPoints|outputPoints|maxGapMs|leadingGapMs|trailingGapMs|receiptPointCount|previewPointCount)\s*(?:[:=：]|为|是)\s*(\d+(?:\.\d+)?)(?:\s*(?:ms|毫秒|个|条))?(?!\d)/gi;
+const SESSION_META_SPAN_PATTERN = /(?:Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话(?:数|总数)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(\d+)\s*个\s*(?:Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话|(\d+)\s*个\s*(?:为|是)\s*(?:Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?(?![A-Za-z])(?!\s*(?:的)?事务)|(?<![A-Za-z])会话(?:总数|数)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?:快照|现场|当前|共(?:有)?|显示|包含|返回|有)\s*(\d+)\s*个\s*(?:Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:等待|被|阻塞|正在))|(?:Sleep|Query)(?:\/[A-Za-z_]+)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个(?:\s*会话)?(?!\s*(?:事务|等待|阻塞|连接|告警|指标|点|库|表))/gi;
+
+function extractResourceMentions(text: string): Array<{ index: number; end: number; ref: string }> {
+  const hits: Array<{ index: number; end: number; ref: string }> = [];
+  for (const m of text.matchAll(/\b(instance|server|network_device)\s*:\s*(\d+)(?!\d)/gi)) {
+    hits.push({ index: m.index ?? 0, end: (m.index ?? 0) + m[0].length, ref: `${m[1].toLowerCase()}:${Number(m[2])}` });
+  }
+  for (const m of text.matchAll(/\b(instance|server|network_device)[_.]?id\s*(?:[:=：]|为|是)\s*(\d+)(?!\d)/gi)) {
+    hits.push({ index: m.index ?? 0, end: (m.index ?? 0) + m[0].length, ref: `${m[1].toLowerCase()}:${Number(m[2])}` });
+  }
+  for (const m of text.matchAll(/(?:数据库)?(实例|服务器|主机|网络设备)\s*(?:#\s*|(?:id|ID|编号)\s*(?:[:=：]|为|是)?\s*)?(\d+)(?!\d)/g)) {
+    const kind = m[1] === '实例' ? 'instance' : (m[1] === '网络设备' ? 'network_device' : 'server');
+    hits.push({ index: m.index ?? 0, end: (m.index ?? 0) + m[0].length, ref: `${kind}:${Number(m[2])}` });
+  }
+  hits.sort((a, b) => a.index - b.index || (b.end - b.index) - (a.end - a.index));
+  const deduped: Array<{ index: number; end: number; ref: string }> = [];
+  for (const h of hits) {
+    if (deduped.some(prev => h.index >= prev.index && h.end <= prev.end)) continue;
+    deduped.push(h);
+  }
+  return deduped;
+}
 
 function extractThresholdsFromText(text: string): number[] {
   const out: number[] = [];
@@ -555,6 +682,24 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
           ? payloadWindow.to
           : undefined;
         if (summary) {
+          for (const metaKey of ['inputPoints', 'validPoints', 'nullPoints', 'outputPoints', 'maxGapMs', 'leadingGapMs', 'trailingGapMs'] as const) {
+            const mv = summary[metaKey];
+            if (typeof mv === 'number' && Number.isFinite(mv)) {
+              addProjectionMeta(profile, series, metaKey, mv);
+            }
+          }
+          if (typeof row.receiptPointCount === 'number' && Number.isFinite(row.receiptPointCount)) {
+            addProjectionMeta(profile, series, 'receiptPointCount', row.receiptPointCount);
+          } else if (pts.length > 0) {
+            addProjectionMeta(profile, series, 'receiptPointCount', pts.length);
+          }
+          if (typeof row.previewPointCount === 'number' && Number.isFinite(row.previewPointCount)) {
+            addProjectionMeta(profile, series, 'previewPointCount', row.previewPointCount);
+          } else if (pts.length > 8) {
+            addProjectionMeta(profile, series, 'previewPointCount', 8);
+          } else if (pts.length > 0) {
+            addProjectionMeta(profile, series, 'previewPointCount', pts.length);
+          }
           let compactUniqueCount = pts.length;
           const stats: SeriesSummaryStats = {
             truncated: summary.truncated === true
@@ -636,10 +781,16 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
   }
 }
 
-function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, targetScope?: ScopedTargetInfo, depth = 0): void {
+function walkStructuredEvidence(
+  value: unknown,
+  profile: EvidenceProfile,
+  targetScope?: ScopedTargetInfo,
+  depth = 0,
+  resourceScope?: ResourceScopeInfo,
+): void {
   if (depth > 16 || value === null || value === undefined) return;
   if (typeof value === 'string') {
-    parseEvidenceText(value, profile, targetScope);
+    parseEvidenceText(value, profile, targetScope, resourceScope);
     return;
   }
   if (typeof value === 'number') {
@@ -651,11 +802,13 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
   }
   if (Array.isArray(value)) {
     profile.numbers.add(value.length);
-    for (const item of value) walkStructuredEvidence(item, profile, targetScope, depth + 1);
+    for (const item of value) walkStructuredEvidence(item, profile, targetScope, depth + 1, resourceScope);
     return;
   }
   if (typeof value !== 'object') return;
   const obj = value as Record<string, unknown>;
+  const localResKey = extractResourceScopeKey(obj);
+  const localResource = localResKey ? getOrCreateResourceScope(profile, localResKey) : resourceScope;
   const degradedSections = new Set<string>();
   if (Array.isArray(obj.degraded_sections)) {
     for (const entry of obj.degraded_sections) {
@@ -670,9 +823,15 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
   if (degradedSections.has('session_states')) {
     profile.hasTruncatedSessionSnapshot = true;
     if (targetScope) targetScope.hasTruncatedSessionSnapshot = true;
+    if (localResource) localResource.hasTruncatedSessionSnapshot = true;
   }
   if (degradedSections.has('lock_wait_chains')) {
     profile.hasTruncatedLockGraph = true;
+    if (localResource) localResource.hasTruncatedLockGraph = true;
+  }
+  if (degradedSections.has('active_transactions')) {
+    profile.hasTruncatedActiveTransactions = true;
+    if (localResource) localResource.hasTruncatedActiveTransactions = true;
   }
   if (obj.kind === 'alert') {
     profile.hasAlertEvidence = true;
@@ -682,7 +841,7 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
     // The samples are indexed separately by metric and dimension. Do not let
     // their values or timestamps ground an unrelated numeric assertion.
     const { metrics: _metrics, ...metadata } = obj;
-    walkStructuredEvidence(metadata, profile, targetScope, depth + 1);
+    walkStructuredEvidence(metadata, profile, targetScope, depth + 1, localResource);
     return;
   }
   let localTarget = targetScope;
@@ -727,7 +886,7 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
     if (lowerKey === 'status' && (val === 'success' || val === 'ok')) continue;
     if (lowerKey === 'success' && typeof val === 'boolean') continue;
     if (lowerKey === 'summary' && typeof val === 'string') {
-      parseEvidenceText(val, profile, localTarget);
+      parseEvidenceText(val, profile, localTarget, localResource);
       continue;
     }
     if (typeof val === 'boolean') {
@@ -736,9 +895,11 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
         if (val) {
           profile.positiveFaults.add(rule.kind);
           localTarget?.positiveFaults.add(rule.kind);
+          localResource?.positiveFaults.add(rule.kind);
         } else {
           profile.negatedFaults.add(rule.kind);
           localTarget?.negatedFaults.add(rule.kind);
+          localResource?.negatedFaults.add(rule.kind);
         }
       }
       continue;
@@ -753,6 +914,11 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
       if (lowerKey === 'alert_id' && Number.isSafeInteger(val)) {
         profile.hasAlertEvidence = true;
         profile.alertIds.add(val);
+      } else if (lowerKey === 'active_alerts' && Number.isSafeInteger(val) && val >= 0) {
+        profile.hasAlertEvidence = true;
+        profile.hasCompleteAlertScope = true;
+        profile.alertExactTotals.add(val);
+        profile.alertReturnedCounts.add(val);
       } else if (/^(?:threshold|alert_threshold|warning_threshold|critical_threshold|emergency_threshold)$/.test(lowerKey)) {
         profile.alertThresholds.add(val);
       }
@@ -777,6 +943,7 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
             profile.sessionsCount = val;
             profile.sessionsCounts.add(val);
           }
+          localResource?.sessionsCounts.add(val);
         }
       }
       if (/^(?:waiters|waiting|waiting_count|waiting_transactions|blocked|blocked_requests|blocked_sessions|lock_waiters)$/.test(lowerKey)) {
@@ -785,12 +952,15 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
           profile.waitersCount = val;
           profile.waitersCounts.add(val);
         }
+        localResource?.waitersCounts.add(val);
         if (val === 0) {
           profile.negatedFaults.add('lock');
           localTarget?.negatedFaults.add('lock');
+          localResource?.negatedFaults.add('lock');
         } else if (val > 0) {
           profile.positiveFaults.add('lock');
           localTarget?.positiveFaults.add('lock');
+          localResource?.positiveFaults.add('lock');
         }
       }
       if (/^(?:wait_edges|blocking_edges|lock_wait_edges)$/.test(lowerKey)) {
@@ -799,12 +969,15 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
           profile.waitEdgesCount = val;
           profile.waitEdgesCounts.add(val);
         }
+        localResource?.waitEdgesCounts.add(val);
         if (val === 0) {
           profile.negatedFaults.add('lock');
           localTarget?.negatedFaults.add('lock');
+          localResource?.negatedFaults.add('lock');
         } else if (val > 0) {
           profile.positiveFaults.add('lock');
           localTarget?.positiveFaults.add('lock');
+          localResource?.positiveFaults.add('lock');
         }
       }
       for (const rule of FAULT_PATTERNS) {
@@ -812,9 +985,11 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
         if (val === 0) {
           profile.negatedFaults.add(rule.kind);
           localTarget?.negatedFaults.add(rule.kind);
+          localResource?.negatedFaults.add(rule.kind);
         } else if (val > 0) {
           profile.positiveFaults.add(rule.kind);
           localTarget?.positiveFaults.add(rule.kind);
+          localResource?.positiveFaults.add(rule.kind);
         }
       }
       continue;
@@ -826,11 +1001,42 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
       }
       if (lowerKey === 'alerts') {
         profile.hasAlertEvidence = true;
+        profile.alertReturnedCounts.add(val.length);
+        const isIncomplete = obj.partial === true || obj.truncated === true || obj.total === null;
+        if (isIncomplete) {
+          profile.hasIncompleteAlertScope = true;
+        } else {
+          profile.hasCompleteAlertScope = true;
+          const exactTotal = typeof obj.total === 'number' && Number.isSafeInteger(obj.total) ? obj.total : val.length;
+          profile.alertExactTotals.add(exactTotal);
+        }
         for (const item of val) {
           if (item && typeof item === 'object') {
             recordAlertRecord(item as Record<string, unknown>, profile);
           }
         }
+      }
+      if (lowerKey === 'relations') {
+        profile.hasRelationsEvidence = true;
+        profile.relationsCounts.add(val.length);
+        if (localResource) {
+          localResource.hasRelationsEvidence = true;
+          localResource.relationsCounts.add(val.length);
+        }
+      }
+      if (lowerKey === 'active_transactions') {
+        const isTrxPartial = isSectionDegraded
+          || obj.truncated === true
+          || obj.status === 'partial'
+          || obj.status === 'degraded';
+        if (isTrxPartial) {
+          profile.hasTruncatedActiveTransactions = true;
+          if (localResource) localResource.hasTruncatedActiveTransactions = true;
+        } else {
+          profile.activeTransactionsCounts.add(val.length);
+          if (localResource) localResource.activeTransactionsCounts.add(val.length);
+        }
+        if (isSectionDegraded) continue;
       }
       if (lowerKey === 'session_states') {
         const isSnapshotPartial = isSectionDegraded
@@ -841,6 +1047,7 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
         if (isSectionDegraded) {
           profile.hasTruncatedSessionSnapshot = true;
           if (localTarget) localTarget.hasTruncatedSessionSnapshot = true;
+          if (localResource) localResource.hasTruncatedSessionSnapshot = true;
           continue;
         }
         const perCommandTotals = new Map<string, number>();
@@ -868,6 +1075,7 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
         if (isSnapshotPartial) {
           profile.hasTruncatedSessionSnapshot = true;
           if (localTarget) localTarget.hasTruncatedSessionSnapshot = true;
+          if (localResource) localResource.hasTruncatedSessionSnapshot = true;
         } else if (sawValidCount || val.length === 0) {
           profile.numbers.add(totalSessions);
           if (localTarget) {
@@ -877,9 +1085,11 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
             profile.sessionsCount = totalSessions;
             profile.sessionsCounts.add(totalSessions);
           }
+          if (localResource) localResource.sessionsCounts.add(totalSessions);
           if (!sawUnknownCommand) {
             profile.hasCommandSessionBreakdown = true;
             if (localTarget) localTarget.hasCommandSessionBreakdown = true;
+            if (localResource) localResource.hasCommandSessionBreakdown = true;
             for (const [cmd, sum] of perCommandTotals.entries()) {
               profile.numbers.add(sum);
               const cmdSet = profile.sessionsByCommand.get(cmd) ?? new Set<number>();
@@ -891,6 +1101,11 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
                 tSet.add(sum);
                 localTarget.sessionsByCommand.set(cmd, tSet);
               }
+              if (localResource) {
+                const rSet = localResource.sessionsByCommand.get(cmd) ?? new Set<number>();
+                rSet.add(sum);
+                localResource.sessionsByCommand.set(cmd, rSet);
+              }
             }
           }
         }
@@ -901,38 +1116,54 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
       if (/^(?:wait_chains|blocking_chains|lock_wait_chains|wait_edges)$/.test(lowerKey)) {
         if (degradedSections.has('lock_wait_chains')) {
           profile.hasTruncatedLockGraph = true;
+          if (localResource) localResource.hasTruncatedLockGraph = true;
           continue;
         }
         const lockComplete = obj.truncated !== true && obj.graph_complete !== false;
-        if (!lockComplete) profile.hasTruncatedLockGraph = true;
+        if (!lockComplete) {
+          profile.hasTruncatedLockGraph = true;
+          if (localResource) localResource.hasTruncatedLockGraph = true;
+        }
         if (lockComplete) {
           if (localTarget) localTarget.waitEdgesCount = val.length;
           else {
             profile.waitEdgesCount = val.length;
             profile.waitEdgesCounts.add(val.length);
           }
+          if (localResource) localResource.waitEdgesCounts.add(val.length);
         }
         if (val.length > 0) {
           profile.positiveFaults.add('lock');
           localTarget?.positiveFaults.add('lock');
+          localResource?.positiveFaults.add('lock');
         } else if (lockComplete) {
           profile.negatedFaults.add('lock');
           localTarget?.negatedFaults.add('lock');
+          localResource?.negatedFaults.add('lock');
         }
       }
-      walkStructuredEvidence(val, profile, localTarget, depth + 1);
+      walkStructuredEvidence(val, profile, localTarget, depth + 1, localResource);
       continue;
     }
     if (typeof val === 'string') {
       if (TARGET_KEY_NAMES.includes(lowerKey)) continue;
+      if (TIMESTAMP_FIELD_KEY.test(lowerKey)) {
+        const parsedTs = Date.parse(val);
+        if (Number.isFinite(parsedTs) && isEpochMsTimestamp(parsedTs)) {
+          profile.observedTimestampsMs.add(parsedTs);
+        }
+        continue;
+      }
       if (/^(?:ok|normal|healthy|passed|none)$/i.test(val.trim())) continue;
       if (/ER_LOCK_WAIT_TIMEOUT/i.test(val)) {
         profile.positiveFaults.add('lock');
         profile.positiveFaults.add('timeout');
         localTarget?.positiveFaults.add('lock');
         localTarget?.positiveFaults.add('timeout');
+        localResource?.positiveFaults.add('lock');
+        localResource?.positiveFaults.add('timeout');
       } else {
-        parseEvidenceText(val, profile, localTarget);
+        parseEvidenceText(val, profile, localTarget, localResource);
       }
       continue;
     }
@@ -940,19 +1171,24 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
       if (lowerKey === 'lock_wait_chains') {
         if (degradedSections.has('lock_wait_chains')) {
           profile.hasTruncatedLockGraph = true;
+          if (localResource) localResource.hasTruncatedLockGraph = true;
           continue;
         }
         const lockObj = val as Record<string, unknown>;
         if (Array.isArray(lockObj.edges)) {
           const edgeCount = lockObj.edges.length;
           const lockComplete = lockObj.truncated !== true && lockObj.graph_complete !== false;
-          if (!lockComplete) profile.hasTruncatedLockGraph = true;
+          if (!lockComplete) {
+            profile.hasTruncatedLockGraph = true;
+            if (localResource) localResource.hasTruncatedLockGraph = true;
+          }
           if (lockComplete) {
             if (localTarget) localTarget.waitEdgesCount = edgeCount;
             else {
               profile.waitEdgesCount = edgeCount;
               profile.waitEdgesCounts.add(edgeCount);
             }
+            if (localResource) localResource.waitEdgesCounts.add(edgeCount);
             const distinctWaiters = new Set<string>();
             for (const edge of lockObj.edges) {
               if (!edge || typeof edge !== 'object') continue;
@@ -968,17 +1204,20 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
               profile.waitersCount = waiterCount;
               profile.waitersCounts.add(waiterCount);
             }
+            if (localResource) localResource.waitersCounts.add(waiterCount);
           }
           if (edgeCount > 0) {
             profile.positiveFaults.add('lock');
             localTarget?.positiveFaults.add('lock');
+            localResource?.positiveFaults.add('lock');
           } else if (lockComplete) {
             profile.negatedFaults.add('lock');
             localTarget?.negatedFaults.add('lock');
+            localResource?.negatedFaults.add('lock');
           }
         }
       }
-      walkStructuredEvidence(val, profile, localTarget, depth + 1);
+      walkStructuredEvidence(val, profile, localTarget, depth + 1, localResource);
     }
   }
 }
@@ -1025,6 +1264,8 @@ function mergeProfiles(entries: readonly EvidenceProfile[]): EvidenceProfile {
     if (entry.hasCommandSessionBreakdown) merged.hasCommandSessionBreakdown = true;
     if (entry.hasTruncatedSessionSnapshot) merged.hasTruncatedSessionSnapshot = true;
     if (entry.hasTruncatedLockGraph) merged.hasTruncatedLockGraph = true;
+    for (const c of entry.activeTransactionsCounts) merged.activeTransactionsCounts.add(c);
+    if (entry.hasTruncatedActiveTransactions) merged.hasTruncatedActiveTransactions = true;
     if (entry.hasAlertEvidence) merged.hasAlertEvidence = true;
     for (const id of entry.alertIds) merged.alertIds.add(id);
     for (const [id, resSet] of entry.alertResourcesById.entries()) {
@@ -1033,6 +1274,12 @@ function mergeProfiles(entries: readonly EvidenceProfile[]): EvidenceProfile {
       merged.alertResourcesById.set(id, targetSet);
     }
     for (const tv of entry.alertThresholds) merged.alertThresholds.add(tv);
+    for (const c of entry.alertReturnedCounts) merged.alertReturnedCounts.add(c);
+    for (const t of entry.alertExactTotals) merged.alertExactTotals.add(t);
+    if (entry.hasIncompleteAlertScope) merged.hasIncompleteAlertScope = true;
+    if (entry.hasCompleteAlertScope) merged.hasCompleteAlertScope = true;
+    if (entry.hasRelationsEvidence) merged.hasRelationsEvidence = true;
+    for (const c of entry.relationsCounts) merged.relationsCounts.add(c);
     for (const [cmd, set] of entry.sessionsByCommand.entries()) {
       const targetSet = merged.sessionsByCommand.get(cmd) ?? new Set<number>();
       for (const n of set) targetSet.add(n);
@@ -1073,6 +1320,20 @@ function mergeProfiles(entries: readonly EvidenceProfile[]): EvidenceProfile {
         });
       }
     }
+    for (const [k, set] of entry.projectionMetaByKey.entries()) {
+      const targetSet = merged.projectionMetaByKey.get(k) ?? new Set<number>();
+      for (const v of set) targetSet.add(v);
+      merged.projectionMetaByKey.set(k, targetSet);
+    }
+    for (const [seriesId, metaMap] of entry.seriesProjectionMeta.entries()) {
+      const targetMap = merged.seriesProjectionMeta.get(seriesId) ?? new Map<string, Set<number>>();
+      for (const [k, set] of metaMap.entries()) {
+        const targetSet = targetMap.get(k) ?? new Set<number>();
+        for (const v of set) targetSet.add(v);
+        targetMap.set(k, targetSet);
+      }
+      merged.seriesProjectionMeta.set(seriesId, targetMap);
+    }
     for (const [name, info] of entry.targets.entries()) {
       const target = getOrCreateTarget(merged, name);
       for (const f of info.positiveFaults) target.positiveFaults.add(f);
@@ -1090,6 +1351,26 @@ function mergeProfiles(entries: readonly EvidenceProfile[]): EvidenceProfile {
       if (info.waitersCount !== null) target.waitersCount = info.waitersCount;
       if (info.waitEdgesCount !== null) target.waitEdgesCount = info.waitEdgesCount;
       target.numbers.push(...info.numbers);
+    }
+    for (const [key, rInfo] of entry.resourceTargets.entries()) {
+      const rTarget = getOrCreateResourceScope(merged, key);
+      for (const f of rInfo.positiveFaults) rTarget.positiveFaults.add(f);
+      for (const f of rInfo.negatedFaults) rTarget.negatedFaults.add(f);
+      for (const s of rInfo.sessionsCounts) rTarget.sessionsCounts.add(s);
+      if (rInfo.hasCommandSessionBreakdown) rTarget.hasCommandSessionBreakdown = true;
+      if (rInfo.hasTruncatedSessionSnapshot) rTarget.hasTruncatedSessionSnapshot = true;
+      for (const [cmd, set] of rInfo.sessionsByCommand.entries()) {
+        const targetSet = rTarget.sessionsByCommand.get(cmd) ?? new Set<number>();
+        for (const n of set) targetSet.add(n);
+        rTarget.sessionsByCommand.set(cmd, targetSet);
+      }
+      for (const w of rInfo.waitersCounts) rTarget.waitersCounts.add(w);
+      for (const e of rInfo.waitEdgesCounts) rTarget.waitEdgesCounts.add(e);
+      if (rInfo.hasTruncatedLockGraph) rTarget.hasTruncatedLockGraph = true;
+      for (const tx of rInfo.activeTransactionsCounts) rTarget.activeTransactionsCounts.add(tx);
+      if (rInfo.hasTruncatedActiveTransactions) rTarget.hasTruncatedActiveTransactions = true;
+      if (rInfo.hasRelationsEvidence) rTarget.hasRelationsEvidence = true;
+      for (const rc of rInfo.relationsCounts) rTarget.relationsCounts.add(rc);
     }
   }
   return merged;
@@ -1538,6 +1819,8 @@ function matchMetricAssertions(
     addScope('resource', m[0]);
     dimensionKeys.add('resource');
   }
+  const observedResourceRefs = new Set(samples.map(s => s.scopes.get('resource')).filter((r): r is string => Boolean(r)));
+  const observedResourceIds = new Set([...observedResourceRefs].map(r => r.split(':')[1]).filter(Boolean));
   const chineseResourceHits: Array<{ index: number; end: number }> = [];
   for (const m of clause.matchAll(/(?:数据库实例|实例|服务器|主机|网络设备|交换机)\s*#?(\d+)/g)) {
     const label = m[0];
@@ -1547,6 +1830,18 @@ function matchMetricAssertions(
     addScope('resource', ref);
     dimensionKeys.add('resource');
     chineseResourceHits.push({ index: m.index, end: m.index + m[0].length });
+  }
+  for (const m of clause.matchAll(/\b(resource|instance|server|network_device)[_.]?id\s*[:=]\s*(\d+)(?!\d)/gi)) {
+    if (!observedResourceIds.has(m[2])) continue;
+    const prefixKind = m[1].toLowerCase();
+    const matchedRef = prefixKind === 'resource'
+      ? [...observedResourceRefs].find(r => r.endsWith(`:${m[2]}`))
+      : `${prefixKind}:${m[2]}`;
+    if (matchedRef) {
+      addScope('resource', matchedRef);
+      dimensionKeys.add('resource');
+      chineseResourceHits.push({ index: m.index, end: m.index + m[0].length });
+    }
   }
   for (const m of clause.matchAll(/\b([a-z][\w-]*)=([\w./:-]+)/g)) {
     const key = `dimension:${m[1]}`;
@@ -1585,11 +1880,16 @@ function matchMetricAssertions(
   // are validated by Steps 5/6 against alert/session fields rather than metric time-series samples.
   const nonMetricMetaSpans: Array<{ start: number; end: number }> = [];
   if (hasAlertEvidence) {
-    for (const m of clause.matchAll(new RegExp(ALERT_ID_CLAIM_PATTERN.source, 'gi'))) {
-      nonMetricMetaSpans.push({ start: m.index, end: m.index + m[0].length });
+    for (const pat of [ALERT_ID_CLAIM_PATTERN, ALERT_ID_PREFIX_PATTERN, ALERT_ID_KEY_PATTERN, ALERT_COUNT_META_SPAN_PATTERN]) {
+      for (const m of clause.matchAll(new RegExp(pat.source, 'gi'))) {
+        nonMetricMetaSpans.push({ start: m.index, end: m.index + m[0].length });
+      }
     }
   }
   for (const m of clause.matchAll(new RegExp(THRESHOLD_TEXT_PATTERN.source, 'gi'))) {
+    nonMetricMetaSpans.push({ start: m.index, end: m.index + m[0].length });
+  }
+  for (const m of clause.matchAll(new RegExp(PROJECTION_META_KV_PATTERN.source, 'gi'))) {
     nonMetricMetaSpans.push({ start: m.index, end: m.index + m[0].length });
   }
   if (hasObservedSessionCounts) {
@@ -1600,8 +1900,8 @@ function matchMetricAssertions(
   const values = [...numericText.join('').matchAll(/(?<![\w.:/-])(-?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?))(?:\s*(%|(?:[TGMK]i?B|bit|By|byte[s]?|B|count)\/s|次\s*[/／]\s*秒|次每秒|count|ms|毫秒|seconds?|secs?|s|秒|minutes?|mins?|min|分钟|[TGMK]i?B|By|bytes|B))?(?![\w:/-]|\.\d)/gi)]
     .filter(m => !nonMetricMetaSpans.some(span => m.index >= span.start && m.index < span.end))
     .filter(m => {
-      // Epoch-millisecond timestamps are verified jointly as PointTimeRef or via exact observedTimestampsMs.
-      if (!m[2] && /^\d{13}$/.test(m[1]) && isEpochMsTimestamp(Number(m[1]))) return false;
+      // Epoch-millisecond timestamps (with or without explicit "ms") are verified jointly as PointTimeRef or via exact observedTimestampsMs.
+      if ((!m[2] || /^ms$/i.test(m[2])) && /^\d{13}$/.test(m[1]) && isEpochMsTimestamp(Number(m[1]))) return false;
       return true;
     });
   const respectively = /分别|依次|respectively/i.test(clause);
@@ -2173,6 +2473,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
     let sentenceActiveRange: TimeRangeRef | undefined;
     const sentenceHasCatalogContext = /(?:监控目录|指标目录|可观测指标|discover)/i.test(sentence);
     const sentenceHasAlertContext = /(?:告警|alert)/i.test(sentence);
+    const sentenceResources = extractResourceMentions(sentence);
     const clauses = sentence
       .split(/[，；;]+/)
       .flatMap(part => part.split(FAULT_CONJUNCT_SPLIT))
@@ -2180,7 +2481,11 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       .filter(Boolean);
     const hasObservedSessionCounts = merged.sessionsCounts.size > 0 || merged.hasCommandSessionBreakdown;
     const hasAlertEvidence = merged.hasAlertEvidence || merged.alertIds.size > 0;
+    let sentenceSearchOffset = 0;
     for (const clause of clauses) {
+      const foundOffset = sentence.indexOf(clause, sentenceSearchOffset);
+      const clauseOffsetInSentence = foundOffset >= 0 ? foundOffset : sentenceSearchOffset;
+      sentenceSearchOffset = clauseOffsetInSentence + clause.length;
       const ownAnchors = extractMetricAnchors(clause, merged.observations);
       const clauseTimeRefs = extractPointTimeRefs(clause);
       const clauseUsableRanges = extractTimeRanges(clause).filter(r => !r.isRequestedWindow);
@@ -2255,6 +2560,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
             fallbackCtx,
             clauseScopes,
             hasObservedSessionCounts,
+            hasAlertEvidence,
           );
           if (inheritedMatch && inheritedMatch.size > 0) {
             scopedNumbers = inheritedMatch;
@@ -2294,6 +2600,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
         };
       }
       const mentionedTargets = findMentionedTargets(clause, merged.targets);
+    const clauseResources = extractResourceMentions(clause);
     const isRespectively = /(?:分别|依次|respectively)/i.test(clause);
     const resolveOwner = (index: number, ordinal: number, totalValues: number): ScopedTargetInfo | null => {
       if (mentionedTargets.length === 0) return null;
@@ -2303,6 +2610,24 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       const preceding = mentionedTargets.filter(t => t.index <= index);
       if (preceding.length > 0) return preceding.at(-1)!.info;
       return mentionedTargets.length === 1 ? mentionedTargets[0].info : null;
+    };
+    const resolveResourceOwner = (index: number): ResourceScopeInfo | null => {
+      const clauseKnown = clauseResources.filter(r => merged.resourceTargets.has(r.ref));
+      if (clauseKnown.length > 0) {
+        const preceding = clauseKnown.filter(r => r.index <= index);
+        const picked = preceding.length > 0 ? preceding.at(-1)! : (clauseKnown.length === 1 ? clauseKnown[0] : null);
+        if (picked) return merged.resourceTargets.get(picked.ref) ?? null;
+      }
+      if (clauseResources.length === 0) {
+        const sentKnown = sentenceResources.filter(r => merged.resourceTargets.has(r.ref));
+        if (sentKnown.length > 0) {
+          const preceding = sentKnown.filter(r => r.index < clauseOffsetInSentence);
+          const distinctRefs = new Set(sentKnown.map(r => r.ref));
+          const picked = preceding.length > 0 ? preceding.at(-1)! : (distinctRefs.size === 1 ? sentKnown[0] : null);
+          if (picked) return merged.resourceTargets.get(picked.ref) ?? null;
+        }
+      }
+      return null;
     };
 
     // 1. Fault mechanism polarity + per-target scoping + unknown-target guard.
@@ -2338,8 +2663,19 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
         }
         const negated = isNegatedBefore(clause, matchIndex)
           || POST_EMPTY_MARKER.test(afterFault);
+        const resOwner = resolveResourceOwner(matchIndex);
+        const resOwnsFault = Boolean(
+          resOwner && (
+            resOwner.positiveFaults.has(rule.kind)
+            || resOwner.negatedFaults.has(rule.kind)
+            || (rule.kind === 'lock' && resOwner.hasTruncatedLockGraph)
+          ),
+        );
         if (negated) {
-          if (mentionedTargets.length > 0) {
+          if (resOwnsFault && resOwner) {
+            if (resOwner.positiveFaults.has(rule.kind) && !resOwner.negatedFaults.has(rule.kind)) return true;
+            if (rule.kind === 'lock' && resOwner.hasTruncatedLockGraph && !resOwner.negatedFaults.has('lock')) return true;
+          } else if (mentionedTargets.length > 0) {
             if (mentionedTargets.some(t => t.info.positiveFaults.has(rule.kind))) return true;
           } else if (merged.positiveFaults.has(rule.kind) && !merged.negatedFaults.has(rule.kind)) {
             return true;
@@ -2347,11 +2683,15 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
             return true;
           }
         } else {
-          if (!merged.positiveFaults.has(rule.kind)) return true;
-          if (mentionedTargets.length > 0) {
-            if (!mentionedTargets.some(t => t.info.positiveFaults.has(rule.kind))) return true;
-          } else if (targetsWithFaults.length > 0 && hasUnrecognizedTargetSubject(clause, matchIndex)) {
-            return true;
+          if (resOwnsFault && resOwner) {
+            if (!resOwner.positiveFaults.has(rule.kind)) return true;
+          } else {
+            if (!merged.positiveFaults.has(rule.kind)) return true;
+            if (mentionedTargets.length > 0) {
+              if (!mentionedTargets.some(t => t.info.positiveFaults.has(rule.kind))) return true;
+            } else if (targetsWithFaults.length > 0 && hasUnrecognizedTargetSubject(clause, matchIndex)) {
+              return true;
+            }
           }
         }
       }
@@ -2368,12 +2708,43 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       }
     }
 
+    // 2b. Dedicated Stage-1 projectionSummary metadata grounding (Round-18 P1-4).
+    const verifiedProjectionMetaSpans: Array<{ start: number; end: number }> = [];
+    for (const m of clause.matchAll(new RegExp(PROJECTION_META_KV_PATTERN.source, 'gi'))) {
+      const key = m[1].toLowerCase();
+      const val = Number(m[2]);
+      if (!Number.isFinite(val)) return true;
+      let scopedAllowed: Set<number> | undefined;
+      if (clauseScopes.size > 0 && merged.seriesProjectionMeta.size > 0) {
+        const matchedSeries = new Set<string>();
+        for (const obs of merged.observations) {
+          if ([...clauseScopes].every(([sk, sl]) => {
+            const actual = obs.scopes.get(sk);
+            return actual !== undefined && (sl === actual || sl === `${sk.slice('dimension:'.length)}=${actual}`);
+          })) {
+            matchedSeries.add(obs.series);
+          }
+        }
+        if (matchedSeries.size > 0) {
+          scopedAllowed = new Set<number>();
+          for (const sid of matchedSeries) {
+            const mSet = merged.seriesProjectionMeta.get(sid)?.get(key);
+            if (mSet) for (const v of mSet) scopedAllowed.add(v);
+          }
+        }
+      }
+      const pool = scopedAllowed && scopedAllowed.size > 0 ? scopedAllowed : merged.projectionMetaByKey.get(key);
+      if (!pool || ![...pool].some(obs => approxEqual(val, obs))) return true;
+      verifiedProjectionMetaSpans.push({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length });
+    }
+
     // 3. Duration unit normalization, target-duration binding, respectively pairing, and unknown-target guard.
     const durations = extractDurationsFromText(clause);
     if (durations.length > 0 && merged.durationsMs.length > 0) {
       for (let i = 0; i < durations.length; i++) {
         const d = durations[i];
         if (scopedNumbers.has(d.index)) continue;
+        if (verifiedProjectionMetaSpans.some(span => d.index >= span.start && d.index < span.end)) continue;
         if (!merged.durationsMs.some(obs => approxEqual(d.ms, obs))) return true;
         const owner = resolveOwner(d.index, i, durations.length);
         if (owner && owner.durationsMs.length > 0) {
@@ -2400,42 +2771,92 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       }
     }
 
-    // 5. Dedicated alert-ID / threshold grounding (never borrows instance IDs or metric peaks).
-    const alertIdHits = new Map<number, number>();
+    // 5. Dedicated alert-ID, alert-count/completeness, threshold, and relations grounding (Round-17/18).
+    const alertIdHits = new Map<number, { id: number; end: number }>();
+    const addAlertIdHit = (idx: number, end: number, id: number) => {
+      if (!Number.isSafeInteger(id) || alertIdHits.has(idx)) return;
+      alertIdHits.set(idx, { id, end });
+      // Also capture comma/enumeration-listed sibling IDs (e.g. "活跃告警 9001、101").
+      let cursor = end;
+      while (cursor < clause.length) {
+        const tail = clause.slice(cursor);
+        const listM = /^\s*(?:、|,|和|与|及)\s*(?:#|(?:id|ID)\s*[:=：]?\s*)?(\d+)(?!\d|\s*(?:条|个|次|%|[-/:]|count\b|ms\b|s\b|秒|分钟|小时|天))/.exec(tail);
+        if (!listM) break;
+        const nextId = Number(listM[1]);
+        const nextIdx = cursor + listM[0].lastIndexOf(listM[1]);
+        const nextEnd = cursor + listM[0].length;
+        if (Number.isSafeInteger(nextId) && !alertIdHits.has(nextIdx)) {
+          alertIdHits.set(nextIdx, { id: nextId, end: nextEnd });
+        }
+        cursor = nextEnd;
+      }
+    };
     for (const m of clause.matchAll(new RegExp(ALERT_ID_CLAIM_PATTERN.source, 'gi'))) {
       const id = Number(m[1]);
       if (!Number.isSafeInteger(id)) continue;
       // Bare "活跃告警0" / "告警 0" without an explicit ID marker (# / id / 编号 / 号) states a zero alert count.
       if (id === 0 && !/(?:#|\bid\b|编号|号)/i.test(m[0])) continue;
-      alertIdHits.set(m.index ?? 0, id);
+      const idx = m.index ?? 0;
+      addAlertIdHit(idx, idx + m[0].length, id);
+    }
+    for (const m of clause.matchAll(new RegExp(ALERT_ID_PREFIX_PATTERN.source, 'gi'))) {
+      const id = Number(m[1]);
+      const idx = m.index ?? 0;
+      addAlertIdHit(idx, idx + m[0].length, id);
+    }
+    for (const m of clause.matchAll(new RegExp(ALERT_ID_KEY_PATTERN.source, 'gi'))) {
+      const id = Number(m[1]);
+      const idx = m.index ?? 0;
+      addAlertIdHit(idx, idx + m[0].length, id);
     }
     if (sentenceHasAlertContext) {
-      const nonAlertIdPrefix = /(?:instance|实例|server|服务器|monitor|监控|resource|资源|session|会话|trx|事务|metric|指标|rule|规则|source|来源|group|分组|job|run|tool|request|evidence|series|dimension|维度|account|user|用户|role|角色|policy|策略|approval|审批|operation|操作)\s*[:=：]?\s*$/i;
-      for (const m of clause.matchAll(/(?<![A-Za-z0-9_])(?:id|ID|编号)\s*(?:[:=：]|为|是)\s*(\d+)(?!\d)/g)) {
+      const nonAlertIdPrefix = /(?:instance|实例|server|服务器|network_device|网络设备|monitor|监控|resource|资源|session|会话|trx|事务|metric|指标|rule|规则|source|来源|group|分组|job|run|tool|request|evidence|series|dimension|维度|account|user|用户|role|角色|policy|策略|approval|审批|operation|操作)(?:\s*[.:=：,，]\s*|\s+)?$/i;
+      for (const m of clause.matchAll(/(?<![A-Za-z0-9_])(?:id|ID|编号)\s*(?:[:=：]|为|是|\s)\s*(\d+)(?!\d)/g)) {
         const idx = m.index ?? 0;
         const id = Number(m[1]);
         if (!Number.isSafeInteger(id) || alertIdHits.has(idx)) continue;
-        if ([...alertIdHits.entries()].some(([k, v]) => v === id && Math.abs(idx - k) <= 12)) continue;
-        const before = clause.slice(Math.max(0, idx - 24), idx);
+        if ([...alertIdHits.entries()].some(([k, v]) => v.id === id && Math.abs(idx - k) <= 16)) continue;
+        const sentIdx = clauseOffsetInSentence + idx;
+        const before = sentence.slice(Math.max(0, sentIdx - 32), sentIdx);
         if (nonAlertIdPrefix.test(before)) continue;
-        alertIdHits.set(idx, id);
+        addAlertIdHit(idx, idx + m[0].length, id);
       }
     }
     if (alertIdHits.size > 0) {
-      const clauseResources: Array<{ index: number; ref: string }> = [];
-      for (const m of clause.matchAll(/\b(instance|server|network_device)\s*:\s*(\d+)(?!\d)/gi)) {
-        clauseResources.push({ index: m.index ?? 0, ref: `${m[1].toLowerCase()}:${Number(m[2])}` });
-      }
-      for (const m of clause.matchAll(/(实例|服务器)\s*(?:(?:id|ID)\s*[:=：]?\s*)?(\d+)(?!\d)/g)) {
-        clauseResources.push({ index: m.index ?? 0, ref: `${m[1] === '实例' ? 'instance' : 'server'}:${Number(m[2])}` });
-      }
-      for (const [hitIdx, alertId] of alertIdHits.entries()) {
+      const sortedAlertHits = [...alertIdHits.entries()].sort((a, b) => a[0] - b[0]);
+      // Track resource mentions claimed inside an earlier alert's trailing parenthetical "(实例 102)"
+      // so they do not bleed as the preceding resource of the next alert in the same clause.
+      const consumedTrailingResources = new Set<number>();
+      for (const [hitIdx, { id: alertId, end: hitEnd }] of sortedAlertHits) {
         if (!merged.hasAlertEvidence && merged.alertIds.size === 0) return true;
         if (!merged.alertIds.has(alertId)) return true;
         const boundResources = merged.alertResourcesById.get(alertId);
-        if (boundResources && boundResources.size > 0 && clauseResources.length > 0) {
-          const preceding = clauseResources.filter(r => r.index < hitIdx).sort((a, b) => b.index - a.index);
-          const candidateRef = preceding[0]?.ref ?? (clauseResources.length === 1 ? clauseResources[0].ref : undefined);
+        if (boundResources && boundResources.size > 0) {
+          let candidateRef: string | undefined;
+          const afterHit = clause.slice(hitEnd);
+          const parenM = /^\s*[(（]([^()（）]{1,48})[)）]/.exec(afterHit);
+          if (parenM) {
+            const pStart = hitEnd + parenM.index;
+            const pEnd = pStart + parenM[0].length;
+            const inParen = clauseResources.filter(r => r.index >= pStart && r.end <= pEnd);
+            if (inParen.length > 0) {
+              candidateRef = inParen[0].ref;
+              for (const r of inParen) consumedTrailingResources.add(r.index);
+            }
+          }
+          if (!candidateRef && clauseResources.length > 0) {
+            const preceding = clauseResources
+              .filter(r => r.index < hitIdx && !consumedTrailingResources.has(r.index))
+              .sort((a, b) => b.index - a.index);
+            candidateRef = preceding[0]?.ref ?? (clauseResources.length === 1 && !consumedTrailingResources.has(clauseResources[0].index) ? clauseResources[0].ref : undefined);
+          }
+          if (!candidateRef && clauseResources.length === 0 && sentenceResources.length > 0) {
+            const precedingSent = sentenceResources
+              .filter(r => r.index < clauseOffsetInSentence)
+              .sort((a, b) => b.index - a.index);
+            const distinctSent = new Set(sentenceResources.map(r => r.ref));
+            candidateRef = precedingSent[0]?.ref ?? (distinctSent.size === 1 ? sentenceResources[0].ref : undefined);
+          }
           if (candidateRef && !boundResources.has(candidateRef)) return true;
         }
       }
@@ -2446,7 +2867,79 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       if (![...merged.alertThresholds].some(obs => approxEqual(tv, obs))) return true;
     }
 
-    // 5b. Semantic cardinality slots (per-target and global: wait edges, waiters, sessions).
+    // 5a. Dedicated alert count & completeness grounding (Round-18 P1-1).
+    if (merged.hasAlertEvidence) {
+      const verifyAlertTotal = (val: number): boolean => {
+        if (merged.alertExactTotals.size > 0) return merged.alertExactTotals.has(val);
+        if (merged.hasIncompleteAlertScope) return false;
+        return merged.alertReturnedCounts.has(val);
+      };
+      const verifyAlertReturned = (val: number): boolean => {
+        if (merged.alertReturnedCounts.size > 0) return merged.alertReturnedCounts.has(val);
+        if (merged.alertExactTotals.size > 0) return merged.alertExactTotals.has(val);
+        return false;
+      };
+      // Explicit total assertions ("活跃告警总数为 0", "已确认活动告警总数为 1", "total=0" in alert sentence)
+      for (const m of clause.matchAll(/(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:总数|总计|数量|数)\s*(?:为|是|:|：|=)\s*(\d+)\s*条?/gi)) {
+        const val = Number(m[1]);
+        if (Number.isSafeInteger(val) && !verifyAlertTotal(val)) return true;
+      }
+      if (sentenceHasAlertContext) {
+        for (const m of clause.matchAll(/(?<![A-Za-z0-9_])total\s*(?:=|为|是|:|：)\s*(\d+)(?!\d)/gi)) {
+          const val = Number(m[1]);
+          if (Number.isSafeInteger(val) && !verifyAlertTotal(val)) return true;
+        }
+      }
+      // Confirmed/asserted count ("确认 0 条活跃告警", "活跃告警 1 条", "确认活跃告警为 0 条", "活跃告警列表为 0", bare "活跃告警0")
+      for (const m of clause.matchAll(/(?:(?:确认|共有?|存在|仅(?:有)?|触发|产生|新增|列出)\s*(\d+)\s*条\s*(?:已确认(?:的)?)?(?:[A-Za-z]+级|[“"「][^”"」]{1,20}[”"」])?(?:活跃|活动)?告警|(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:列表)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*条|(?:活跃|活动)告警(?:列表)?\s*(?:为|是|:|：|=)?\s*(0)(?!\d))/gi)) {
+        const val = Number(m[1] ?? m[2] ?? m[3]);
+        if (!Number.isSafeInteger(val)) continue;
+        // Asserting 0 confirmed active alerts requires a complete 0-total scope (never partial=true / total=null).
+        if (val === 0) {
+          if (!verifyAlertTotal(0)) return true;
+        } else if (!verifyAlertTotal(val) && !verifyAlertReturned(val)) {
+          return true;
+        }
+      }
+      // Returned count ("返回 0 条已确认的活动告警", "返回 101 条已确认的活动告警")
+      for (const m of clause.matchAll(/返回\s*(\d+)\s*条\s*(?:已确认(?:的)?)?(?:[A-Za-z]+级|[“"「][^”"」]{1,20}[”"」])?(?:活跃|活动)?告警/gi)) {
+        const val = Number(m[1]);
+        if (Number.isSafeInteger(val) && !verifyAlertReturned(val)) return true;
+      }
+      // Zero active-alert absence phrases ("当前无活跃告警", "无已确认活动告警", "alerts=[]")
+      for (const m of clause.matchAll(/(?:(?:无|没有|未触发|未发现|未见)(?:任何)?(?:已确认(?:的)?)?(?:活跃|活动)告警(?!\s*(?:历史|记录|规则|阈值|定义|配置|恢复|关闭|事件))|\balerts\s*(?:为空|=\s*\[\s*\]))/gi)) {
+        const prefix = clause.slice(0, m.index ?? 0);
+        if (/(?:并非|不是|不代表|不意味|不能凭|仅凭|是否)/.test(prefix)) continue;
+        if (!verifyAlertTotal(0)) return true;
+      }
+    }
+
+    // 5b. Dedicated resource-relations grounding & cross-tool citation check (Round-18 P1-5).
+    const EMPTY_RELATIONS_CLAIM = /(?:\brelations\s*(?:=|为|是|:|：)?\s*(?:\[\s*\]|空|为空|0\b)|(?:资源关系|关联关系)(?:查询|列表|结果)?\s*(?:返回|为|是)?\s*(?:空|为空|\[\s*\]|0\s*条)|(?:无|没有|未返回|未发现)(?:任何)?(?:有效|关联|资源)关系(?:记录|证据)?(?![\s]*(?:或|和|与|及|指标|定义|规则|阈值))|(?:返回|共(?:有)?|存在)\s*0\s*条(?:有效|关联|资源)?(?<!锁等待|等待|阻塞|因果)关系)/i;
+    const emptyRelMatch = EMPTY_RELATIONS_CLAIM.exec(clause);
+    if (emptyRelMatch) {
+      const prefix = clause.slice(0, emptyRelMatch.index);
+      if (!/(?:并非|不是|不代表|是否|无法确认|不能确认)/.test(prefix)) {
+        const relResOwner = resolveResourceOwner(emptyRelMatch.index);
+        if (relResOwner && relResOwner.hasRelationsEvidence) {
+          if (!relResOwner.relationsCounts.has(0)) return true;
+        } else if (!merged.hasRelationsEvidence || !merged.relationsCounts.has(0)) {
+          return true;
+        }
+      }
+    }
+    for (const m of clause.matchAll(/(?:返回|共(?:有)?|存在)\s*(\d+)\s*条\s*(?:有效|关联|资源)关系/gi)) {
+      const val = Number(m[1]);
+      if (!Number.isSafeInteger(val)) continue;
+      const relResOwner = resolveResourceOwner(m.index ?? 0);
+      if (relResOwner && relResOwner.hasRelationsEvidence) {
+        if (!relResOwner.relationsCounts.has(val)) return true;
+      } else if (!merged.hasRelationsEvidence || !merged.relationsCounts.has(val)) {
+        return true;
+      }
+    }
+
+    // 5c. Semantic cardinality slots (per-resource, per-target, and global: wait edges, waiters, sessions, active_transactions).
     const dedupeMatchesByIndex = (matches: RegExpMatchArray[]): RegExpMatchArray[] => {
       const byIndex = new Map<number, RegExpMatchArray>();
       for (const m of matches) {
@@ -2455,15 +2948,28 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       }
       return [...byIndex.entries()].sort((a, b) => a[0] - b[0]).map(([, m]) => m);
     };
+    const isAntiConflationCounterExample = (idx: number): boolean =>
+      /(?:不得|不能|不应|不可|切勿|不要|严禁|并非|不是)(?:将|把)[^，。；\n]{0,28}(?:等同于|视为|当作|当成|混淆为|误判为|混为)\s*$/.test(clause.slice(0, idx));
+
     const edgeMatches = dedupeMatchesByIndex([
       ...clause.matchAll(/(\d+)\s*条(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)/g),
-      ...clause.matchAll(/(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)(?:数|总数|数量)?\s*(?:为|是|:|：|=)\s*(\d+)\s*条?/g),
+      ...clause.matchAll(/(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)(?:数|总数|数量)?\s*(?:为|是|:|：|=|有|仅(?:有)?|共(?:有)?)?\s*(\d+)\s*条/g),
+      ...clause.matchAll(/(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)(?:数|总数|数量)?\s*(?:为|是|:|：|=)\s*(\d+)(?!\d)/g),
     ]);
     for (let i = 0; i < edgeMatches.length; i++) {
       const m = edgeMatches[i];
+      const matchIdx = m.index ?? 0;
+      if (isAntiConflationCounterExample(matchIdx)) continue;
       const val = Number(m[1]);
-      const owner = resolveOwner(m.index ?? 0, i, edgeMatches.length);
-      if (owner?.waitEdgesCount !== null && owner?.waitEdgesCount !== undefined) {
+      const owner = resolveOwner(matchIdx, i, edgeMatches.length);
+      const resOwner = resolveResourceOwner(matchIdx);
+      if (resOwner && (resOwner.waitEdgesCounts.size > 0 || resOwner.hasTruncatedLockGraph)) {
+        if (resOwner.waitEdgesCounts.size > 0) {
+          if (!resOwner.waitEdgesCounts.has(val)) return true;
+        } else {
+          return true;
+        }
+      } else if (owner?.waitEdgesCount !== null && owner?.waitEdgesCount !== undefined) {
         if (val !== owner.waitEdgesCount) return true;
       } else if (merged.waitEdgesCounts.size > 0) {
         if (!merged.waitEdgesCounts.has(val)) return true;
@@ -2476,14 +2982,25 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
     const waiterMatches = dedupeMatchesByIndex([
       ...clause.matchAll(/(\d+)\s*个(?:请求|会话|事务|连接|线程)?(?:被[^，。；\n]{0,12}(?:阻塞|等待|锁住)|正在(?:阻塞|等待)|处于(?:阻塞|等待))/g),
       ...clause.matchAll(/(?:其中|中有)\s*(\d+)\s*个(?:请求|会话|事务|连接)?(?:被[^，。；\n]{0,8})?(?:阻塞|等待)/g),
-      ...clause.matchAll(/(?:实际)?(?:等待|被阻塞|锁等待)(?:事务|会话|请求|连接|线程|者)(?:数|总数|数量)?\s*(?:为|是|:|：|=)\s*(\d+)\s*(?:个|名)?/g),
+      ...clause.matchAll(/(?:实际)?(?:等待|被阻塞|锁等待)(?:事务|会话|请求|连接|线程|者)(?:数|总数|数量)?\s*(?:为|是|:|：|=|有|仅(?:有)?|共(?:有)?)?\s*(\d+)\s*(?:个|名)/g),
+      ...clause.matchAll(/(?:实际)?(?:等待|被阻塞|锁等待)(?:事务|会话|请求|连接|线程|者)(?:数|总数|数量)?\s*(?:为|是|:|：|=)\s*(\d+)(?!\d)/g),
       ...clause.matchAll(/(\d+)\s*(?:个|名)\s*(?:独立|实际)?(?:等待|被阻塞|锁等待)(?:事务|会话|请求)/g),
+      ...clause.matchAll(/(?:实际)?处于\s*(?:LOCK\s*WAIT|锁等待|等待|阻塞)\s*(?:状态)?的?\s*(?:事务|会话|请求|连接)\s*(?:总数|数|数量)?\s*(?:为|是|仅(?:有)?|共(?:有)?|有|:|：|=)?\s*(\d+)\s*(?:个|名)?/gi),
     ]);
     for (let i = 0; i < waiterMatches.length; i++) {
       const m = waiterMatches[i];
+      const matchIdx = m.index ?? 0;
+      if (isAntiConflationCounterExample(matchIdx)) continue;
       const val = Number(m[1]);
-      const owner = resolveOwner(m.index ?? 0, i, waiterMatches.length);
-      if (owner?.waitersCount !== null && owner?.waitersCount !== undefined) {
+      const owner = resolveOwner(matchIdx, i, waiterMatches.length);
+      const resOwner = resolveResourceOwner(matchIdx);
+      if (resOwner && (resOwner.waitersCounts.size > 0 || resOwner.hasTruncatedLockGraph)) {
+        if (resOwner.waitersCounts.size > 0) {
+          if (!resOwner.waitersCounts.has(val)) return true;
+        } else {
+          return true;
+        }
+      } else if (owner?.waitersCount !== null && owner?.waitersCount !== undefined) {
         if (val !== owner.waitersCount) return true;
       } else if (merged.waitersCounts.size > 0) {
         if (!merged.waitersCounts.has(val)) return true;
@@ -2500,15 +3017,24 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       if (lower === 'query' || lower === '活跃') return 'query';
       return 'total';
     };
-    const sessionMatches = [...clause.matchAll(/(?:(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话(?:总数|数)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?<![A-Za-z])会话(?:总数|数)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?:快照|现场|当前|共(?:有)?|显示|包含|返回|有)\s*(\d+)\s*个\s*(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:等待|被|阻塞|正在))|(\d+)\s*个\s*(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话|(\d+)\s*个\s*(?:为|是)\s*(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?(?![A-Za-z])(?!\s*(?:的)?事务)|(Sleep|Query)(?:\/[A-Za-z_]+)?\s+(\d+)\s*个\s*会话|\b(Sleep|Query)\s*=\s*(\d+)\b)/gi)];
+    const sessionMatches = [...clause.matchAll(/(?:(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话(?:总数|数)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?<![A-Za-z])会话(?:总数|数)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?:快照|现场|当前|共(?:有)?|显示|包含|返回|有)\s*(\d+)\s*个\s*(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:等待|被|阻塞|正在))|(\d+)\s*个\s*(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话|(\d+)\s*个\s*(?:为|是)\s*(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?(?![A-Za-z])(?!\s*(?:的)?事务)|(Sleep|Query)(?:\/[A-Za-z_]+)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个(?:\s*会话)?(?!\s*(?:事务|等待|阻塞|连接|告警|指标|点|库|表))|\b(Sleep|Query)\s*=\s*(\d+)\b)/gi)];
     for (let i = 0; i < sessionMatches.length; i++) {
       const m = sessionMatches[i];
+      const matchIdx = m.index ?? 0;
       const cmdRaw = m[1] ?? m[5] ?? m[7] ?? m[9] ?? m[10] ?? m[12];
       const val = Number(m[2] ?? m[3] ?? m[4] ?? m[6] ?? m[8] ?? m[11] ?? m[13]);
       const cmdKind = normalizeSessionCmd(cmdRaw);
-      const owner = resolveOwner(m.index ?? 0, i, sessionMatches.length);
+      const owner = resolveOwner(matchIdx, i, sessionMatches.length);
+      const resOwner = resolveResourceOwner(matchIdx);
       if (cmdKind !== 'total') {
-        if (owner?.hasCommandSessionBreakdown) {
+        if (resOwner && (resOwner.hasCommandSessionBreakdown || resOwner.hasTruncatedSessionSnapshot)) {
+          if (resOwner.hasCommandSessionBreakdown) {
+            const cmdSet = resOwner.sessionsByCommand.get(cmdKind);
+            if (!(cmdSet ? cmdSet.has(val) : val === 0)) return true;
+          } else {
+            return true;
+          }
+        } else if (owner?.hasCommandSessionBreakdown) {
           const cmdSet = owner.sessionsByCommand.get(cmdKind);
           if (!(cmdSet ? cmdSet.has(val) : val === 0)) return true;
         } else if (owner?.hasTruncatedSessionSnapshot) {
@@ -2522,7 +3048,13 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
         }
         continue;
       }
-      if (owner && owner.sessionsCount !== null) {
+      if (resOwner && (resOwner.sessionsCounts.size > 0 || resOwner.hasTruncatedSessionSnapshot)) {
+        if (resOwner.sessionsCounts.size > 0) {
+          if (!resOwner.sessionsCounts.has(val)) return true;
+        } else {
+          return true;
+        }
+      } else if (owner && owner.sessionsCount !== null) {
         if (val !== owner.sessionsCount) return true;
       } else if (owner?.hasTruncatedSessionSnapshot) {
         return true;
@@ -2532,7 +3064,81 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
         if (val !== merged.sessionsCount) return true;
       } else if (merged.hasTruncatedSessionSnapshot) {
         return true;
-      } else if (mentionedTargets.length === 0 && targetsWithSessions.length > 0 && hasUnrecognizedTargetSubject(clause, m.index ?? 0)) {
+      } else if (mentionedTargets.length === 0 && targetsWithSessions.length > 0 && hasUnrecognizedTargetSubject(clause, matchIdx)) {
+        return true;
+      }
+    }
+    // Empty session claims (e.g. "现场无会话", "session_states=[]") must respect degraded session_states and observed totals.
+    for (const m of clause.matchAll(/(?:(?:无|没有)(?:任何)?(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:历史|快照|记录|指标|状态|数据|信息|证据|监控|采样|或|、|和|与))|\bsession_states\s*(?:为空|=\s*\[\s*\]))/gi)) {
+      const matchIdx = m.index ?? 0;
+      const prefix = clause.slice(0, matchIdx);
+      if (/(?:并非|不是|不代表|是否|无法确认|不能确认|非\s*Sleep)/.test(prefix)) continue;
+      const cmdKind = normalizeSessionCmd(m[1]);
+      const resOwner = resolveResourceOwner(matchIdx);
+      if (cmdKind !== 'total') {
+        if (resOwner && (resOwner.hasCommandSessionBreakdown || resOwner.hasTruncatedSessionSnapshot)) {
+          if (resOwner.hasCommandSessionBreakdown) {
+            const cmdSet = resOwner.sessionsByCommand.get(cmdKind);
+            if (cmdSet && !cmdSet.has(0)) return true;
+          } else {
+            return true;
+          }
+        } else if (merged.hasCommandSessionBreakdown) {
+          const cmdSet = merged.sessionsByCommand.get(cmdKind);
+          if (cmdSet && !cmdSet.has(0)) return true;
+        } else if (merged.hasTruncatedSessionSnapshot) {
+          return true;
+        }
+      } else if (resOwner && (resOwner.sessionsCounts.size > 0 || resOwner.hasTruncatedSessionSnapshot)) {
+        if (resOwner.sessionsCounts.size > 0) {
+          if (!resOwner.sessionsCounts.has(0)) return true;
+        } else {
+          return true;
+        }
+      } else if (merged.sessionsCounts.size > 0) {
+        if (!merged.sessionsCounts.has(0)) return true;
+      } else if (merged.sessionsCount !== null) {
+        if (merged.sessionsCount !== 0) return true;
+      } else if (merged.hasTruncatedSessionSnapshot) {
+        return true;
+      }
+    }
+    // Active transactions cardinality & emptiness (guards active_transactions degradation — Round-18 P1-2).
+    const trxCountMatches = dedupeMatchesByIndex([
+      ...clause.matchAll(/(?:活动|活跃|InnoDB\s*)事务(?:总数|数|数量)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?/gi),
+      ...clause.matchAll(/(\d+)\s*个\s*(?:活动|活跃|InnoDB)\s*事务/gi),
+      ...clause.matchAll(/(?:活动|活跃)\s*事务(?:共(?:有)?|有)\s*(\d+)\s*个/gi),
+    ]);
+    for (const m of trxCountMatches) {
+      const matchIdx = m.index ?? 0;
+      const val = Number(m[1]);
+      const resOwner = resolveResourceOwner(matchIdx);
+      if (resOwner && (resOwner.activeTransactionsCounts.size > 0 || resOwner.hasTruncatedActiveTransactions)) {
+        if (resOwner.activeTransactionsCounts.size > 0) {
+          if (!resOwner.activeTransactionsCounts.has(val)) return true;
+        } else {
+          return true;
+        }
+      } else if (merged.activeTransactionsCounts.size > 0) {
+        if (!merged.activeTransactionsCounts.has(val)) return true;
+      } else if (merged.hasTruncatedActiveTransactions) {
+        return true;
+      }
+    }
+    for (const m of clause.matchAll(/(?:(?:无|没有|未见|未发现|未返回)(?:任何)?(?:活动|活跃|InnoDB)\s*事务(?!\s*(?:历史|快照|记录|指标|定义|规则|或|、|和|与))|\bactive_transactions\s*(?:为空|=\s*\[\s*\]))/gi)) {
+      const matchIdx = m.index ?? 0;
+      const prefix = clause.slice(0, matchIdx);
+      if (/(?:并非|不是|不代表|是否|无法确认|不能确认)/.test(prefix)) continue;
+      const resOwner = resolveResourceOwner(matchIdx);
+      if (resOwner && (resOwner.activeTransactionsCounts.size > 0 || resOwner.hasTruncatedActiveTransactions)) {
+        if (resOwner.activeTransactionsCounts.size > 0) {
+          if (!resOwner.activeTransactionsCounts.has(0)) return true;
+        } else {
+          return true;
+        }
+      } else if (merged.activeTransactionsCounts.size > 0) {
+        if (!merged.activeTransactionsCounts.has(0)) return true;
+      } else if (merged.hasTruncatedActiveTransactions) {
         return true;
       }
     }
@@ -2554,6 +3160,9 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       if (bytesMatch || rawBytesMatch) {
         maskNumber(b.index, b.end);
       }
+    }
+    for (const span of verifiedProjectionMetaSpans) {
+      maskNumber(span.start, span.end);
     }
     const remainingNums = [...scrubbed.matchAll(/(?<![a-zA-Z0-9_:-])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(%?)(?![a-zA-Z0-9_-])/g)];
     const globalNumbers = [...merged.numbers];
@@ -2591,7 +3200,19 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       if (owner && owner.numbers.length > 0) {
         if (!isGroundedInPool(n, owner.numbers, isPct)) return true;
       } else {
-        if (!isGroundedInPool(n, globalNumbers, isPct)) return true;
+        const timePairedObsGrounded = !isPct
+          && merged.observations.length > 0
+          && clauseTimeRefs.some(ref =>
+            ref.end <= matchStart
+            && /^\s*(?:=|:|：|为|是)\s*$/.test(clause.slice(ref.end, matchStart))
+            && merged.observations.some(obs =>
+              Number.isFinite(obs.value)
+              && approxEqual(n, obs.value)
+              && obs.time !== undefined
+              && ref.matchesSampleTime(obs.time),
+            ),
+          );
+        if (!isGroundedInPool(n, globalNumbers, isPct) && !timePairedObsGrounded) return true;
       }
     }
   }

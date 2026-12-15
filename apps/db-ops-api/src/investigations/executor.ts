@@ -215,14 +215,26 @@ export function investigationToolContextResult(result: unknown, toolCallId: stri
     if (Array.isArray(data.metrics)) projected.metrics = data.metrics.map(metric => ({
       ...metric,
       ...(Array.isArray(metric.series) ? {
-        series: metric.series.map((series: { points: Array<{ time: number; value: number | null }> }) => {
+        series: metric.series.map((series: { points: Array<{ time: number; value: number | null }>; projectionSummary?: Record<string, unknown> }) => {
           if (!Array.isArray(series?.points) || series.points.length <= 8) return series;
-          const summary = projectMetricSeries([series], { maxTotalPoints: 8, focus: 'balanced' }).series[0];
+          const preview = projectMetricSeries([series], { maxTotalPoints: 8, focus: 'balanced' }).series[0];
+          const existingSummary = series.projectionSummary && typeof series.projectionSummary === 'object'
+            ? series.projectionSummary
+            : null;
           return {
             ...series,
-            points: summary.points,
+            points: preview.points,
             receiptPointCount: series.points.length,
-            projectionSummary: summary.projectionSummary,
+            ...(existingSummary
+              ? {
+                  // Preserve the persisted Stage-1 projectionSummary verbatim so the model sees
+                  // the exact receipt inputPoints/outputPoints/maxGapMs rather than overwritten 60->8 values (Round-18 P1-4).
+                  projectionSummary: existingSummary,
+                  previewPointCount: preview.points.length,
+                }
+              : {
+                  projectionSummary: preview.projectionSummary,
+                }),
           };
         }),
       } : {}),
@@ -271,10 +283,11 @@ export function investigationToolContextResult(result: unknown, toolCallId: stri
                 points,
                 ...(includeSummary && series?.projectionSummary ? {
                   projectionSummary: {
-                    originalPoints: series.projectionSummary.originalPoints,
+                    ...(typeof series.projectionSummary.inputPoints === 'number' ? { inputPoints: series.projectionSummary.inputPoints } : {}),
                     ...(peakPt ? { peak: peakPt } : {}),
                     ...(latestPt ? { latest: latestPt } : {}),
-                    ...(series.projectionSummary.gapCount ? { gapCount: series.projectionSummary.gapCount } : {}),
+                    ...(typeof series.projectionSummary.maxGapMs === 'number' ? { maxGapMs: series.projectionSummary.maxGapMs } : {}),
+                    ...(series.projectionSummary.truncated === true ? { truncated: true } : {}),
                   },
                 } : {}),
               };

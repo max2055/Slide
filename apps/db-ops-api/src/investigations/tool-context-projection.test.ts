@@ -122,3 +122,98 @@ it('preserves non-display warnings, nonempty actions, unknown values and even at
  assert.deepEqual(view.map(m=>JSON.parse(String(m.content))),values);
  assert.equal(JSON.stringify(raw),before);
 });
+
+it('preserves Stage-1 projectionSummary verbatim alongside previewPointCount and uses real fields in compact fallback (Round-18 P1-4)', async () => {
+  const { investigationToolContextResult } = await import('./executor.js');
+  const { projectMetricSeries } = await import('../monitoring/hertzbeat/metric-projection.js');
+  const start = Date.parse('2026-11-29T04:20:00.000Z');
+
+  // 1. Single-series 120 -> Stage-1 60 points: model preview keeps <=8 points but preserves exact Stage-1 projectionSummary.
+  const raw120 = [{
+    dimension: 'db_orders_17',
+    points: Array.from({ length: 120 }, (_, i) => ({
+      time: start + i * 10_000,
+      value: i === 30 ? 16 : (i >= 112 ? 4 : 3),
+    })),
+  }];
+  const stage1 = projectMetricSeries(raw120, { maxTotalPoints: 60, focus: 'balanced', window: { from: start, to: start + 120 * 10_000 } });
+  assert.equal(stage1.series[0].projectionSummary.inputPoints, 120);
+  assert.equal(stage1.series[0].projectionSummary.outputPoints, 60);
+  assert.equal(stage1.series[0].projectionSummary.maxGapMs, 10_000);
+  const receipt = {
+    success: true,
+    status: 'warning',
+    data: {
+      source: 'hertzbeat',
+      resource: { type: 'instance', id: 101 },
+      status: 'partial',
+      truncated: true,
+      window: { from: start, to: start + 120 * 10_000 },
+      metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'available', dimension: { id: 'database' }, series: stage1.series }],
+    },
+  };
+  const before = JSON.stringify(receipt);
+  const preview = JSON.parse(String(investigationToolContextResult(receipt, 'qm-stage1', 'ops', 'query_metrics')));
+  assert.equal(JSON.stringify(receipt), before, 'Stage-1 receipt must remain unmutated');
+  assert.equal(preview.data.contextProjection, 'hertzbeat_monitoring_v1');
+  const s = preview.data.metrics[0].series[0];
+  assert.equal(s.receiptPointCount, 60);
+  assert.equal(s.previewPointCount, s.points.length);
+  assert.ok(s.points.length <= 8);
+  assert.deepEqual(s.projectionSummary, stage1.series[0].projectionSummary, 'Stage-1 projectionSummary must NOT be overwritten with 60->8 stats');
+
+  // 2. Compact fallback (includeSummary=true) emits real SeriesProjectionSummary fields (inputPoints/maxGapMs/truncated, never dead originalPoints/gapCount).
+  const mediumRaw = Array.from({ length: 30 }, (_, idx) => ({
+    dimension: `db_med_${String(idx).padStart(2, '0')}`,
+    points: Array.from({ length: 40 }, (_, pt) => ({ time: start + pt * 10_000, value: idx === 5 && pt === 12 ? 99 : 4 })),
+  }));
+  const mediumStage1 = projectMetricSeries(mediumRaw, { maxTotalPoints: 300, focus: 'balanced', window: { from: start, to: start + 40 * 10_000 } });
+  const mediumReceipt = {
+    success: true,
+    status: 'warning',
+    data: {
+      source: 'hertzbeat',
+      resource: { type: 'instance', id: 101 },
+      status: 'partial',
+      truncated: true,
+      metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'available', dimension: { id: 'database' }, series: mediumStage1.series }],
+    },
+  };
+  const mediumPreviewStr = String(investigationToolContextResult(mediumReceipt, 'qm-compact-med', 'ops', 'query_metrics'));
+  assert.ok(Buffer.byteLength(mediumPreviewStr) <= 16384);
+  const mediumPreview = JSON.parse(mediumPreviewStr);
+  assert.equal(mediumPreview.data.contextProjection, 'hertzbeat_monitoring_compact_v1');
+  const s5 = mediumPreview.data.metrics[0].series[5];
+  assert.equal(s5.projectionSummary.inputPoints, 40);
+  assert.equal(s5.projectionSummary.maxGapMs, 10_000);
+  assert.equal(s5.projectionSummary.peak.value, 99);
+  assert.equal(s5.projectionSummary.truncated, true);
+  assert.equal('originalPoints' in s5.projectionSummary, false);
+  assert.equal('gapCount' in s5.projectionSummary, false);
+
+  // 3. 50-DB x 120-point compact fallback preserves peak <= 16384B across all 120 time positions and representative series indices.
+  for (const [dbIdx, ptIdx] of [[0, 0], [0, 60], [17, 30], [25, 119], [49, 0], [49, 87]] as const) {
+    const raw50 = Array.from({ length: 50 }, (_, d) => ({
+      dimension: d === dbIdx ? 'db_target_peak' : `db_svc_${String(d).padStart(2, '0')}`,
+      points: Array.from({ length: 120 }, (_, p) => ({ time: start + p * 10_000, value: d === dbIdx && p === ptIdx ? 16 : 3 })),
+    }));
+    const proj50 = projectMetricSeries(raw50, { maxTotalPoints: 60, focus: 'balanced', window: { from: start, to: start + 120 * 10_000 } });
+    const raw50Receipt = {
+      success: true,
+      status: 'warning',
+      data: {
+        source: 'hertzbeat',
+        resource: { type: 'instance', id: 101 },
+        status: 'partial',
+        truncated: true,
+        metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'available', dimension: { id: 'database' }, series: proj50.series }],
+      },
+    };
+    const out50Str = String(investigationToolContextResult(raw50Receipt, `qm-50-${dbIdx}-${ptIdx}`, 'ops', 'query_metrics'));
+    assert.ok(Buffer.byteLength(out50Str) <= 16384, `50-DB preview exceeded 16384B: ${Buffer.byteLength(out50Str)}`);
+    const out50 = JSON.parse(out50Str);
+    assert.equal(out50.data.evidenceOmitted, undefined);
+    const target = out50.data.metrics[0].series.find((x: any) => x.dimension === 'db_target_peak');
+    assert.ok(target?.points?.some((p: any) => p.value === 16 && p.time === start + ptIdx * 10_000), `Lost peak at (${dbIdx},${ptIdx})`);
+  }
+});
