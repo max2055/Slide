@@ -1091,4 +1091,230 @@ describe('Stage 2 E3 model-analysis grounding regressions', () => {
     expect(checkWith([emptyAlertEv], '告警 (id 0) 仍为 firing。')).toBe(false);
     expect(checkWith([emptyAlertEv], '活跃告警 #9001 仍为 firing。')).toBe(false);
   });
+
+  it('enforces alert count/completeness, per-resource activity isolation, alert/phrasing bypasses, Stage-1 projectionSummary, and relations grounding (Round-18 P1-1..P1-5)', () => {
+    const checkWith = (items: any[], stmt: string, summary = stmt) => modelAnalysis(JSON.stringify({
+      analysisVersion: 1,
+      summary,
+      claims: [{
+        statement: stmt,
+        supportingToolCallIds: items.map(e => String(e.metadata_json.source).slice(5)),
+        contradictingToolCallIds: [],
+      }],
+      hypotheses: [],
+      unresolvedQuestions: [],
+      recommendations: [],
+    }), items) !== null;
+
+    const t22 = Date.parse('2026-11-29T04:22:00.000Z');
+    const t30 = Date.parse('2026-11-29T04:30:00.000Z');
+    const makeAlertEv = (callId: string, alerts: any[], opts: { total: number | null; partial?: boolean; truncated?: boolean; summary?: string }) => ({
+      id: `ev-${callId}`,
+      metadata_json: { source: `tool:${callId}`, summary: opts.summary ?? `返回 ${alerts.length} 条已确认的活动告警` },
+      raw_json: {
+        success: true,
+        status: opts.partial || opts.truncated ? 'warning' : 'success',
+        summary: opts.summary ?? `返回 ${alerts.length} 条已确认的活动告警`,
+        data: {
+          source: 'hertzbeat',
+          alerts,
+          total: opts.total,
+          partial: opts.partial ?? false,
+          truncated: opts.truncated ?? false,
+          lastSuccessAt: t30,
+        },
+      },
+    });
+    const alert9001 = {
+      source: 'hertzbeat', id: 9001, resource: { type: 'instance', id: 101 }, title: '当前连接线程数',
+      status: 'firing', severity: 'warning', level: 'warning',
+      startedAt: t22, endedAt: null, lastSeenAt: t30, created_at: '2026-11-29T04:22:00.000Z', instance_id: 101,
+    };
+    const alert9002 = {
+      source: 'hertzbeat', id: 9002, resource: { type: 'instance', id: 102 }, title: '当前连接线程数',
+      status: 'firing', severity: 'critical', level: 'critical',
+      startedAt: t22 + 1000, endedAt: null, lastSeenAt: t30, created_at: '2026-11-29T04:22:01.000Z', instance_id: 102,
+    };
+
+    // P1-1: Alert counts & incomplete scopes (partial=true / truncated=true / total=null)
+    const oneAlertEv = makeAlertEv('c_alert1', [alert9001], { total: 1 });
+    expect(checkWith([oneAlertEv], '返回 1 条已确认的活动告警，id=9001。')).toBe(true);
+    expect(checkWith([oneAlertEv], '返回 0 条已确认的活动告警。')).toBe(false);
+    expect(checkWith([oneAlertEv], '已确认活动告警总数为 0，当前无活跃告警。')).toBe(false);
+    expect(checkWith([oneAlertEv], '返回 101 条已确认的活动告警。')).toBe(false);
+
+    const partialAlertEv = makeAlertEv('c_alert_partial', [], { total: null, partial: true });
+    expect(checkWith([partialAlertEv], '告警查询为 partial=true，无法确认活跃告警总数。')).toBe(true);
+    expect(checkWith([partialAlertEv], '活跃告警总数为 0。')).toBe(false);
+    expect(checkWith([partialAlertEv], '当前确认 0 条活跃告警，total=0。')).toBe(false);
+
+    const truncAlertEv = makeAlertEv('c_alert_trunc', [alert9002], { total: null, truncated: true });
+    expect(checkWith([truncAlertEv], '活跃告警总数为 1，total=1。')).toBe(false);
+    expect(checkWith([truncAlertEv], '返回 0 条已确认的活动告警。')).toBe(false);
+
+    // P1-3: Alert ID / resource / threshold bypasses + resource.id=101 non-regression
+    expect(checkWith([oneAlertEv], '告警 9001 对应资源 resource.id=101，仍为 firing。')).toBe(true);
+    expect(checkWith([oneAlertEv], '实例 101 的 alert_id=101 仍为 firing。')).toBe(false);
+    expect(checkWith([oneAlertEv], '当前连接线程数告警（warning，id 101）仍为 firing。')).toBe(false);
+    expect(checkWith([oneAlertEv], '实例 101 的 101 号告警仍处于 firing。')).toBe(false);
+    expect(checkWith([oneAlertEv], '实例 101 告警事件 #101 仍为 firing。')).toBe(false);
+    expect(checkWith([oneAlertEv], '实例 101 存在活跃告警 9001、101。')).toBe(false);
+    expect(checkWith([oneAlertEv], '告警 9001 阈值达到 101。')).toBe(false);
+
+    const twoAlertEv = makeAlertEv('c_alert2', [alert9001, alert9002], { total: 2 });
+    expect(checkWith([twoAlertEv], '实例 101 的告警 9001 与实例 102 的告警 9002 均处于 firing。')).toBe(true);
+    expect(checkWith([twoAlertEv], '告警 9001（实例 102）与告警 9002（实例 101）均处于 firing。')).toBe(false);
+    expect(checkWith([twoAlertEv], '实例 102 发生异常，告警 id=9001 处于 firing。')).toBe(false);
+    expect(checkWith([twoAlertEv], '告警 id=9001（instance_id=102）处于 firing。')).toBe(false);
+    expect(checkWith([twoAlertEv], '实例 #102 的告警 9001 处于 firing。')).toBe(false);
+
+    // P1-2: Multi-instance read_mysql_activity isolation + single degraded phrasings + R17 phrasings
+    const edges28 = Array.from({ length: 7 }, (_, idx) => {
+      const i = idx + 1;
+      return [
+        { waiting_session_id: `w${i}`, waiting_trx_id: `trx_w${i}`, blocking_session_id: 's30', blocking_trx_id: 'trx_s30' },
+        ...Array.from({ length: i - 1 }, (_, j) => ({
+          waiting_session_id: `w${i}`, waiting_trx_id: `trx_w${i}`, blocking_session_id: `w${j + 1}`, blocking_trx_id: `trx_w${j + 1}`,
+        })),
+      ];
+    }).flat();
+    const mkInstAct = (callId: string, instanceId: number, data: Record<string, unknown>) => ({
+      id: `ev-${callId}`,
+      metadata_json: { source: `tool:${callId}` },
+      raw_json: {
+        success: true,
+        data: {
+          instanceId,
+          source: 'database_direct',
+          observedAt: '2026-11-29T04:30:00.000Z',
+          rows: [],
+          active_transactions: [],
+          truncated: false,
+          ...data,
+        },
+      },
+    });
+    const inst101Idle = mkInstAct('c_101', 101, {
+      session_states: [{ command: 'Sleep', activity_state: 'NONE', session_count: 2, max_duration_seconds: 10 }],
+      lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false },
+    });
+    const inst101Locked = mkInstAct('c_101_l', 101, {
+      session_states: [
+        { command: 'Query', activity_state: 'updating', session_count: 7, max_duration_seconds: 44 },
+        { command: 'Sleep', activity_state: 'NONE', session_count: 1, max_duration_seconds: 45 },
+      ],
+      lock_wait_chains: { edges: edges28, root_blockers: [{ session_id: 's30', trx_id: 'trx_s30', command: 'Sleep', blocked_session_count: 7 }], has_cycle: false, graph_complete: true, truncated: false },
+    });
+    const inst102Idle = mkInstAct('c_102_i', 102, {
+      session_states: [{ command: 'Sleep', activity_state: 'NONE', session_count: 2, max_duration_seconds: 10 }],
+      lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false },
+    });
+    const inst102DegSess = mkInstAct('c_102_ds', 102, {
+      session_states: [],
+      lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false },
+      degraded_sections: [{ section: 'session_states', reason: 'PROTOCOL_SEQUENCE_TIMEOUT' }],
+    });
+    const inst102DegLocks = mkInstAct('c_102_dl', 102, {
+      session_states: [{ command: 'Sleep', activity_state: 'NONE', session_count: 2, max_duration_seconds: 10 }],
+      lock_wait_chains: null,
+      degraded_sections: [{ section: 'lock_wait_chains', reason: 'PROTOCOL_SEQUENCE_TIMEOUT' }],
+    });
+    const inst101DegTrx = mkInstAct('c_101_dt', 101, {
+      session_states: [{ command: 'Sleep', activity_state: 'NONE', session_count: 2, max_duration_seconds: 10 }],
+      lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false },
+      degraded_sections: [{ section: 'active_transactions', reason: 'PROTOCOL_SEQUENCE_TIMEOUT' }],
+    });
+
+    expect(checkWith([inst101Idle, inst102DegSess], '实例 102 现场 Query 会话数为 0。')).toBe(false);
+    expect(checkWith([inst101Idle, inst102DegSess], '实例 102 现场会话总数为 2。')).toBe(false);
+    expect(checkWith([inst101Idle, inst102DegLocks], '实例 102 现场有 0 条等待边，无锁等待。')).toBe(false);
+    expect(checkWith([inst101Locked, inst102Idle], '实例 101 现场没有锁等待，等待边为 0 条。')).toBe(false);
+    expect(checkWith([inst101Locked, inst102Idle], '实例 102 现场快照显示8个会话：7个为Query/updating，1个为Sleep，等待边为28条。')).toBe(false);
+    expect(checkWith([inst102DegSess], '现场 Sleep 0 个，Query 0 个。')).toBe(false);
+    expect(checkWith([inst102DegSess], '现场无会话。')).toBe(false);
+    expect(checkWith([inst102DegLocks], '现场等待边 0 条，等待事务 0 个。')).toBe(false);
+    expect(checkWith([inst101DegTrx], '现场活动事务数为 0，无活动事务。')).toBe(false);
+    expect(checkWith([inst101Locked], '2026-11-29T04:30:00Z的会话状态分布为Sleep 7个(最大45秒)、Query/updating 1个(最大44秒)。')).toBe(false);
+    expect(checkWith([inst101Locked], 'session_states 为 Query/updating 1 个（max_duration_seconds 44）与 Sleep 7 个（max_duration_seconds 45）。')).toBe(false);
+    expect(checkWith([inst101Locked], '实际处于 LOCK WAIT 的事务仅 28 个，等待边为 28 条。')).toBe(false);
+    expect(checkWith([inst101Locked], '实际等待事务 28 个，等待边 7 条。')).toBe(false);
+    expect(checkWith([inst101Locked], '不得将 28 条等待边等同于 28 个等待事务，实际处于 LOCK WAIT 的事务仅 7 个。')).toBe(true);
+
+    // P1-3 confirmed false-rejection fixes (resourceId=101, epoch-ms + " ms", 1项, attribution uncertainty)
+    const metricEv = {
+      id: 'ev-r18-m',
+      metadata_json: { source: 'tool:c_m' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat',
+          resource: { type: 'instance', id: 101 },
+          window: { from: Date.parse('2026-11-29T04:20:00.000Z'), to: Date.parse('2026-11-29T04:30:00.000Z') },
+          metrics: [{
+            id: 'mysql.threads.connected',
+            unit: '个',
+            status: 'available',
+            series: [{
+              dimension: 'db_orders_17',
+              points: [
+                { time: Date.parse('2026-11-29T04:20:00.000Z'), value: 4 },
+                { time: Date.parse('2026-11-29T04:25:00.000Z'), value: 16 },
+                { time: Date.parse('2026-11-29T04:28:00.000Z'), value: 4 },
+              ],
+              projectionSummary: {
+                method: 'balanced',
+                inputPoints: 120,
+                validPoints: 120,
+                nullPoints: 0,
+                peak: { time: Date.parse('2026-11-29T04:25:00.000Z'), value: 16 },
+                trough: { time: Date.parse('2026-11-29T04:20:00.000Z'), value: 4 },
+                latest: { time: Date.parse('2026-11-29T04:28:00.000Z'), value: 4 },
+                maxGapMs: 10_000,
+                outputPoints: 60,
+                truncated: true,
+              },
+            }],
+          }],
+        },
+      },
+    };
+    expect(checkWith([metricEv], 'resourceId=101 的 mysql.threads.connected 峰值为 16。')).toBe(true);
+    expect(checkWith([metricEv], `mysql.threads.connected 在 time=${Date.parse('2026-11-29T04:25:00.000Z')} ms 达到 16。`)).toBe(true);
+    expect(checkWith([metricEv], '监控目录仅返回 mysql.threads.connected（unit=个）1项。')).toBe(true);
+    expect(checkWith([metricEv], '不能把峰值连接归因为行锁阻塞，不足以区分连接池扩张与慢查询。')).toBe(true);
+
+    // P1-4: Stage-1 projectionSummary metadata grounding (truthful 120/60/10000 passes; corrupted 60/8/30000 rejects)
+    expect(checkWith([metricEv], 'db_orders_17 历史指标原始投影记录 inputPoints=120、validPoints=120、nullPoints=0、outputPoints=60、maxGapMs=10000。')).toBe(true);
+    expect(checkWith([metricEv], 'db_orders_17 历史指标原始投影记录 inputPoints=60、validPoints=60、nullPoints=0、outputPoints=8、maxGapMs=30000。')).toBe(false);
+
+    // P1-5: Dedicated relations grounding & cross-tool citation enforcement
+    const obsOnlyEv = {
+      id: 'ev-r18-obs',
+      metadata_json: { source: 'tool:c_obs' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat',
+          resource: { type: 'instance', id: 101 },
+          status: 'available',
+          metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'available', time: t30, rows: [{ dimension: null, value: 4 }] }],
+        },
+      },
+    };
+    const relEmptyEv = {
+      id: 'ev-r18-rel0',
+      metadata_json: { source: 'tool:c_rel0' },
+      raw_json: { success: true, data: { resource: { type: 'instance', id: 101 }, relations: [] } },
+    };
+    const relNonEmptyEv = {
+      id: 'ev-r18-rel1',
+      metadata_json: { source: 'tool:c_rel1' },
+      raw_json: { success: true, data: { resource: { type: 'instance', id: 101 }, relations: [{ type: 'hosted_on', target: { type: 'server', id: 201 } }] } },
+    };
+    expect(checkWith([relEmptyEv], '资源关系查询返回relations=[]，未返回关联资源关系证据。')).toBe(true);
+    expect(checkWith([obsOnlyEv], '资源关系查询返回relations=[]，未返回关联资源关系证据。')).toBe(false);
+    expect(checkWith([relNonEmptyEv], '资源关系查询返回relations=[]，未返回关联资源关系证据。')).toBe(false);
+    expect(checkWith([relNonEmptyEv], '资源关系查询返回 1 条关联关系。')).toBe(true);
+    expect(checkWith([relNonEmptyEv], '资源关系查询返回 0 条关联关系。')).toBe(false);
+  });
 });
