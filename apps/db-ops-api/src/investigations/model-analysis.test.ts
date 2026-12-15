@@ -1317,4 +1317,152 @@ describe('Stage 2 E3 model-analysis grounding regressions', () => {
     expect(checkWith([relNonEmptyEv], '资源关系查询返回 1 条关联关系。')).toBe(true);
     expect(checkWith([relNonEmptyEv], '资源关系查询返回 0 条关联关系。')).toBe(false);
   });
+
+  it('closes all Round-19 P1-1..P1-5 regressions (same-instance mixed activity, multi-resource alerts/relations, time-paired scoping, slash snapshot wording)', () => {
+    const checkV1 = (items: any[], stmt: string, summary = stmt, claimsOverride?: Array<{ statement: string; supportingToolCallIds: string[] }>) =>
+      modelAnalysis(JSON.stringify({
+        analysisVersion: 1,
+        summary,
+        claims: (claimsOverride ?? [{ statement: stmt, supportingToolCallIds: items.map(e => String(e.metadata_json.source).slice(5)) }]).map(c => ({
+          ...c,
+          contradictingToolCallIds: [],
+        })),
+        hypotheses: [],
+        unresolvedQuestions: [],
+        recommendations: [],
+      }), items) !== null;
+
+    // R19 P1-2: Same-instance healthy (04:25) + degraded (04:30) and multi-instance unnamed collective claims
+    const act101Ok = {
+      id: 'ev-a1', metadata_json: { source: 'tool:c_a1' },
+      raw_json: {
+        success: true,
+        data: {
+          instanceId: 101, observedAt: '2026-11-29T04:25:00.000Z', truncated: false, degraded_sections: [],
+          rows: [], session_states: [{ command: 'Sleep', session_count: 12, max_duration_seconds: 185 }],
+          active_transactions: [],
+          lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false },
+        },
+      },
+    };
+    const act101Deg = {
+      id: 'ev-a2', metadata_json: { source: 'tool:c_a2' },
+      raw_json: {
+        success: true,
+        data: {
+          instanceId: 101, observedAt: '2026-11-29T04:30:00.000Z', truncated: false,
+          degraded_sections: [
+            { section: 'session_states', reason: 'timeout' },
+            { section: 'active_transactions', reason: 'permission_denied' },
+            { section: 'lock_wait_chains', reason: 'timeout' },
+          ],
+          rows: [], session_states: [], active_transactions: [],
+          lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: false, truncated: true },
+        },
+      },
+    };
+    const act102Deg = {
+      id: 'ev-a3', metadata_json: { source: 'tool:c_a3' },
+      raw_json: { ...act101Deg.raw_json, data: { ...act101Deg.raw_json.data, instanceId: 102 } },
+    };
+    expect(checkV1([act101Ok, act101Deg], '实例 101 在 04:30:00Z 复采确认无锁等待，等待边为 0 条。')).toBe(false);
+    expect(checkV1([act101Ok, act101Deg], '实例 101 在 04:30:00Z 复采确认活动事务数为 0，无活动事务。')).toBe(false);
+    expect(checkV1([act101Ok, act101Deg], '实例 101 在 04:30:00Z 复采确认现场无会话，会话数为 0。')).toBe(false);
+    expect(checkV1([act101Ok, act101Deg], '', '实例 101 在 04:30:00Z 复采确认无锁等待，等待边为 0 条，无活动事务。', [
+      { statement: '实例 101 在 04:25:00Z 采集见 Sleep 12 个。', supportingToolCallIds: ['c_a1'] },
+      { statement: '实例 101 在 04:30:00Z 复采发生降级。', supportingToolCallIds: ['c_a2'] },
+    ])).toBe(false);
+    expect(checkV1([act101Ok, act102Deg], '两台实例均确认无锁等待，等待边为 0 条，无活动事务。')).toBe(false);
+    expect(checkV1([act101Ok, act102Deg], '实例 101 在 04:25:00Z 无锁等待，等待边为 0 条。')).toBe(true);
+
+    // R19 P1-1: Slash negative lookahead regression fix ("无会话/锁快照")
+    expect(checkV1([act101Ok], '但峰值时刻(04:22–04:24)无会话/锁快照，无法区分空闲连接与行锁阻塞。')).toBe(true);
+
+    // R19 P1-3: Multi-resource alert count isolation + bare 0-alert phrasings
+    const alert101Firing = {
+      id: 'ev-b1', metadata_json: { source: 'tool:c_b1' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat', total: 1, partial: false, truncated: false,
+          alerts: [{ id: 9001, resource: { type: 'instance', id: 101 }, status: 'firing', severity: 'warning', instance_id: 101 }],
+        },
+      },
+    };
+    const alertSrv201Zero = {
+      id: 'ev-b2', metadata_json: { source: 'tool:c_b2' },
+      raw_json: {
+        success: true,
+        data: { source: 'hertzbeat', resource: { type: 'server', id: 201 }, server_id: 201, total: 0, partial: false, truncated: false, alerts: [] },
+      },
+    };
+    const alertPartial = {
+      id: 'ev-b3', metadata_json: { source: 'tool:c_b3' },
+      raw_json: { success: true, data: { source: 'hertzbeat', total: null, partial: true, truncated: false, alerts: [] } },
+    };
+    const emptyRel = {
+      id: 'ev-b4', metadata_json: { source: 'tool:c_b4' },
+      raw_json: { success: true, data: { resource: { type: 'instance', id: 101 }, relations: [] } },
+    };
+    expect(checkV1([alert101Firing, alertSrv201Zero], '实例 101 当前已确认活动告警总数为 0 条。')).toBe(false);
+    expect(checkV1([alert101Firing, emptyRel], '实例 101：0 条已确认活动告警。')).toBe(false);
+    expect(checkV1([alert101Firing, emptyRel], '当前 0 条活跃告警。')).toBe(false);
+    expect(checkV1([alertPartial, emptyRel], '当前 0 条活跃告警。')).toBe(false);
+
+    // R19 P1-4: Time-paired observation scoping across dimensions, metrics, and resources
+    const peakEpoch = Date.parse('2026-11-29T04:25:00.000Z');
+    const multiHist = {
+      id: 'ev-c1', metadata_json: { source: 'tool:c_c1' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'available', truncated: false,
+          metrics: [
+            {
+              id: 'mysql.threads.connected', unit: '个', status: 'available', dimension: { id: 'database' },
+              series: [
+                { dimensionValue: 'db_orders_17', points: [{ time: peakEpoch, value: 16 }] },
+                { dimensionValue: 'db_svc_00', points: [{ time: peakEpoch, value: 4 }] },
+              ],
+            },
+            {
+              id: 'mysql.slow_queries', unit: '次', status: 'available', dimension: null,
+              series: [{ dimensionValue: null, points: [{ time: peakEpoch, value: 2 }] }],
+            },
+          ],
+        },
+      },
+    };
+    const inst102Hist = {
+      id: 'ev-c2', metadata_json: { source: 'tool:c_c2' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat', resource: { type: 'instance', id: 102 }, status: 'available', truncated: false,
+          metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'available', dimension: null, series: [{ dimensionValue: null, points: [{ time: peakEpoch, value: 3 }] }] }],
+        },
+      },
+    };
+    expect(checkV1([multiHist], 'db_svc_00 在 04:25:00Z 为 16。')).toBe(false);
+    expect(checkV1([multiHist], '实例 101 慢查询指标在 04:25:00Z 为 16。')).toBe(false);
+    expect(checkV1([multiHist, inst102Hist], '实例 102 在 04:25:00Z 为 16。')).toBe(false);
+    expect(checkV1([multiHist], 'db_orders_17 在 04:25:00Z 为 16。')).toBe(true);
+    expect(checkV1([multiHist], 'db_svc_00 在 04:25:00Z 为 4。')).toBe(true);
+    expect(checkV1([multiHist], '该维度 8 个预览点为 4(04:20:00Z)、16(04:25:00Z)。')).toBe(false);
+
+    // R19 P1-5: Multi-resource relations isolation, empty phrasings, and targetId borrowing
+    const rel101 = {
+      id: 'ev-d1', metadata_json: { source: 'tool:c_d1' },
+      raw_json: { success: true, data: { resource: { type: 'instance', id: 101 }, relations: [{ relationType: 'hosted_on', targetType: 'server', targetId: 201 }] } },
+    };
+    const rel102Empty = {
+      id: 'ev-d2', metadata_json: { source: 'tool:c_d2' },
+      raw_json: { success: true, data: { resource: { type: 'instance', id: 102 }, relations: [] } },
+    };
+    expect(checkV1([rel101, rel102Empty], '实例 101 拓扑关系列表为空（relations=[]），共 0 条关系。')).toBe(false);
+    expect(checkV1([rel101], '未查到任何上下游拓扑关系。')).toBe(false);
+    expect(checkV1([rel101], 'relations.length=0，无任何关联资源。')).toBe(false);
+    expect(checkV1([rel101], '资源关系数为 201 条。')).toBe(false);
+    expect(checkV1([rel101], '实例 101 资源关系共 1 条（server:201）。')).toBe(true);
+  });
 });
