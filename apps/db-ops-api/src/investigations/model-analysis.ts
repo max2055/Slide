@@ -156,6 +156,7 @@ interface ScopedTargetInfo {
   sessionsCount: number | null;
   sessionsByCommand: Map<string, Set<number>>;
   hasCommandSessionBreakdown: boolean;
+  hasTruncatedSessionSnapshot: boolean;
   waitersCount: number | null;
   waitEdgesCount: number | null;
   numbers: number[];
@@ -196,6 +197,11 @@ interface EvidenceProfile {
   sessionsByCommand: Map<string, Set<number>>;
   hasCommandSessionBreakdown: boolean;
   hasTruncatedSessionSnapshot: boolean;
+  hasTruncatedLockGraph: boolean;
+  hasAlertEvidence: boolean;
+  alertIds: Set<number>;
+  alertResourcesById: Map<number, Set<string>>;
+  alertThresholds: Set<number>;
   waitersCount: number | null;
   waitersCounts: Set<number>;
   waitEdgesCount: number | null;
@@ -222,6 +228,11 @@ function createEmptyProfile(): EvidenceProfile {
     sessionsByCommand: new Map<string, Set<number>>(),
     hasCommandSessionBreakdown: false,
     hasTruncatedSessionSnapshot: false,
+    hasTruncatedLockGraph: false,
+    hasAlertEvidence: false,
+    alertIds: new Set<number>(),
+    alertResourcesById: new Map<number, Set<string>>(),
+    alertThresholds: new Set<number>(),
     waitersCount: null,
     waitersCounts: new Set<number>(),
     waitEdgesCount: null,
@@ -256,6 +267,7 @@ function getOrCreateTarget(profile: EvidenceProfile, rawName: string): ScopedTar
       sessionsCount: null,
       sessionsByCommand: new Map<string, Set<number>>(),
       hasCommandSessionBreakdown: false,
+      hasTruncatedSessionSnapshot: false,
       waitersCount: null,
       waitEdgesCount: null,
       numbers: [],
@@ -370,6 +382,58 @@ function parseEvidenceText(text: string, profile: EvidenceProfile, targetScope?:
 }
 
 const TARGET_KEY_NAMES = ['target', 'service', 'instance_name', 'server_name', 'resource_name', 'mount', 'device'];
+
+// Dedicated alert ID / threshold and natural-order session-count patterns shared between
+// metric-assertion span exclusion and Step 5 semantic slot verification (Round-17 P1-2, P1-3).
+const ALERT_ID_CLAIM_PATTERN = /(?:(?:活跃|活动|已确认(?:的)?|HertzBeat\s*)?(?:告警|alert)(?:(?:编号|号|ID)\s*(?:[:=：]|为|是)?|\s*[:：]\s*(?=[#iI编]))?)\s*(?:[(（]\s*)?(?:(?:id|ID|编号|号)\s*(?:[:=：]|为|是)?\s*|#)?(\d+)(?!\d|\s*(?:条|个|次|%|[-/:]|count\b|ms\b|s\b|秒|分钟|小时|天))/gi;
+const THRESHOLD_TEXT_PATTERN = /(?:阈值|threshold)\s*(?:为|是|:|：)?\s*(?:>=|<=|>|<|=|≥|≤)?\s*(-?\d+(?:\.\d+)?)(?!\d|\.\d)/gi;
+const SESSION_META_SPAN_PATTERN = /(?:Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话(?:数|总数)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(\d+)\s*个\s*(?:Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话|(\d+)\s*个\s*(?:为|是)\s*(?:Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?(?![A-Za-z])(?!\s*(?:的)?事务)|(?<![A-Za-z])会话(?:总数|数)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?:快照|现场|当前|共(?:有)?|显示|包含|返回|有)\s*(\d+)\s*个\s*(?:Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:等待|被|阻塞|正在))|(?:Sleep|Query)(?:\/[A-Za-z_]+)?\s+(\d+)\s*个\s*会话/gi;
+
+function extractThresholdsFromText(text: string): number[] {
+  const out: number[] = [];
+  for (const m of text.matchAll(new RegExp(THRESHOLD_TEXT_PATTERN.source, 'gi'))) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n)) out.push(n);
+  }
+  return out;
+}
+
+function recordAlertRecord(rec: Record<string, unknown>, profile: EvidenceProfile): void {
+  const rawId = typeof rec.id === 'number'
+    ? rec.id
+    : (typeof rec.id === 'string' && /^\d+$/.test(rec.id.trim()) ? Number(rec.id.trim()) : Number.NaN);
+  if (Number.isSafeInteger(rawId)) {
+    profile.alertIds.add(rawId);
+    const resSet = profile.alertResourcesById.get(rawId) ?? new Set<string>();
+    const resObj = rec.resource && typeof rec.resource === 'object' ? rec.resource as Record<string, unknown> : null;
+    if (resObj && typeof resObj.type === 'string') {
+      const rid = Number(resObj.id);
+      if (Number.isSafeInteger(rid)) resSet.add(`${resObj.type.trim().toLowerCase()}:${rid}`);
+    }
+    const instId = Number(rec.instance_id);
+    if (rec.instance_id !== undefined && rec.instance_id !== null && Number.isSafeInteger(instId)) {
+      resSet.add(`instance:${instId}`);
+    }
+    const srvId = Number(rec.server_id);
+    if (rec.server_id !== undefined && rec.server_id !== null && Number.isSafeInteger(srvId)) {
+      resSet.add(`server:${srvId}`);
+    }
+    const netId = Number(rec.network_device_id);
+    if (rec.network_device_id !== undefined && rec.network_device_id !== null && Number.isSafeInteger(netId)) {
+      resSet.add(`network_device:${netId}`);
+    }
+    if (resSet.size > 0) profile.alertResourcesById.set(rawId, resSet);
+  }
+  for (const key of ['threshold', 'alert_threshold', 'warning_threshold', 'critical_threshold', 'emergency_threshold']) {
+    const tv = extractStructuredNumericValue(rec[key]);
+    if (Number.isFinite(tv)) profile.alertThresholds.add(tv);
+  }
+  for (const textKey of ['summary', 'title', 'message', 'description', 'expression', 'expr']) {
+    if (typeof rec[textKey] === 'string') {
+      for (const tv of extractThresholdsFromText(rec[textKey] as string)) profile.alertThresholds.add(tv);
+    }
+  }
+}
 
 function extractStructuredNumericValue(raw: unknown): number {
   if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
@@ -592,6 +656,28 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
   }
   if (typeof value !== 'object') return;
   const obj = value as Record<string, unknown>;
+  const degradedSections = new Set<string>();
+  if (Array.isArray(obj.degraded_sections)) {
+    for (const entry of obj.degraded_sections) {
+      if (typeof entry === 'string' && entry.trim()) {
+        degradedSections.add(entry.trim().toLowerCase());
+      } else if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>).section === 'string') {
+        const sec = ((entry as Record<string, unknown>).section as string).trim().toLowerCase();
+        if (sec) degradedSections.add(sec);
+      }
+    }
+  }
+  if (degradedSections.has('session_states')) {
+    profile.hasTruncatedSessionSnapshot = true;
+    if (targetScope) targetScope.hasTruncatedSessionSnapshot = true;
+  }
+  if (degradedSections.has('lock_wait_chains')) {
+    profile.hasTruncatedLockGraph = true;
+  }
+  if (obj.kind === 'alert') {
+    profile.hasAlertEvidence = true;
+    recordAlertRecord(obj, profile);
+  }
   if (obj.source === 'hertzbeat' && Array.isArray(obj.metrics)) {
     // The samples are indexed separately by metric and dimension. Do not let
     // their values or timestamps ground an unrelated numeric assertion.
@@ -664,6 +750,12 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
       }
       profile.numbers.add(val);
       localTarget?.numbers.push(val);
+      if (lowerKey === 'alert_id' && Number.isSafeInteger(val)) {
+        profile.hasAlertEvidence = true;
+        profile.alertIds.add(val);
+      } else if (/^(?:threshold|alert_threshold|warning_threshold|critical_threshold|emergency_threshold)$/.test(lowerKey)) {
+        profile.alertThresholds.add(val);
+      }
       if (/(?:_ms|latency_ms|duration_ms|elapsed_ms)$/i.test(lowerKey)) {
         profile.durationsMs.push(val);
         localTarget?.durationsMs.push(val);
@@ -728,12 +820,29 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
       continue;
     }
     if (Array.isArray(val)) {
-      profile.numbers.add(val.length);
+      const isSectionDegraded = degradedSections.has(lowerKey);
+      if (!isSectionDegraded) {
+        profile.numbers.add(val.length);
+      }
+      if (lowerKey === 'alerts') {
+        profile.hasAlertEvidence = true;
+        for (const item of val) {
+          if (item && typeof item === 'object') {
+            recordAlertRecord(item as Record<string, unknown>, profile);
+          }
+        }
+      }
       if (lowerKey === 'session_states') {
-        const isSnapshotPartial = obj.truncated === true
+        const isSnapshotPartial = isSectionDegraded
+          || obj.truncated === true
           || obj.status === 'partial'
           || obj.status === 'degraded'
           || obj.graph_complete === false;
+        if (isSectionDegraded) {
+          profile.hasTruncatedSessionSnapshot = true;
+          if (localTarget) localTarget.hasTruncatedSessionSnapshot = true;
+          continue;
+        }
         const perCommandTotals = new Map<string, number>();
         let totalSessions = 0;
         let sawValidCount = false;
@@ -758,6 +867,7 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
         }
         if (isSnapshotPartial) {
           profile.hasTruncatedSessionSnapshot = true;
+          if (localTarget) localTarget.hasTruncatedSessionSnapshot = true;
         } else if (sawValidCount || val.length === 0) {
           profile.numbers.add(totalSessions);
           if (localTarget) {
@@ -785,16 +895,27 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
           }
         }
       }
+      if (isSectionDegraded) {
+        continue;
+      }
       if (/^(?:wait_chains|blocking_chains|lock_wait_chains|wait_edges)$/.test(lowerKey)) {
-        if (localTarget) localTarget.waitEdgesCount = val.length;
-        else {
-          profile.waitEdgesCount = val.length;
-          profile.waitEdgesCounts.add(val.length);
+        if (degradedSections.has('lock_wait_chains')) {
+          profile.hasTruncatedLockGraph = true;
+          continue;
+        }
+        const lockComplete = obj.truncated !== true && obj.graph_complete !== false;
+        if (!lockComplete) profile.hasTruncatedLockGraph = true;
+        if (lockComplete) {
+          if (localTarget) localTarget.waitEdgesCount = val.length;
+          else {
+            profile.waitEdgesCount = val.length;
+            profile.waitEdgesCounts.add(val.length);
+          }
         }
         if (val.length > 0) {
           profile.positiveFaults.add('lock');
           localTarget?.positiveFaults.add('lock');
-        } else {
+        } else if (lockComplete) {
           profile.negatedFaults.add('lock');
           localTarget?.negatedFaults.add('lock');
         }
@@ -816,19 +937,45 @@ function walkStructuredEvidence(value: unknown, profile: EvidenceProfile, target
       continue;
     }
     if (val && typeof val === 'object') {
-      if (lowerKey === 'lock_wait_chains' && Array.isArray((val as Record<string, unknown>).edges)) {
-        const edgeCount = ((val as Record<string, unknown>).edges as unknown[]).length;
-        if (localTarget) localTarget.waitEdgesCount = edgeCount;
-        else {
-          profile.waitEdgesCount = edgeCount;
-          profile.waitEdgesCounts.add(edgeCount);
+      if (lowerKey === 'lock_wait_chains') {
+        if (degradedSections.has('lock_wait_chains')) {
+          profile.hasTruncatedLockGraph = true;
+          continue;
         }
-        if (edgeCount > 0) {
-          profile.positiveFaults.add('lock');
-          localTarget?.positiveFaults.add('lock');
-        } else {
-          profile.negatedFaults.add('lock');
-          localTarget?.negatedFaults.add('lock');
+        const lockObj = val as Record<string, unknown>;
+        if (Array.isArray(lockObj.edges)) {
+          const edgeCount = lockObj.edges.length;
+          const lockComplete = lockObj.truncated !== true && lockObj.graph_complete !== false;
+          if (!lockComplete) profile.hasTruncatedLockGraph = true;
+          if (lockComplete) {
+            if (localTarget) localTarget.waitEdgesCount = edgeCount;
+            else {
+              profile.waitEdgesCount = edgeCount;
+              profile.waitEdgesCounts.add(edgeCount);
+            }
+            const distinctWaiters = new Set<string>();
+            for (const edge of lockObj.edges) {
+              if (!edge || typeof edge !== 'object') continue;
+              const er = edge as Record<string, unknown>;
+              const wKey = (typeof er.waiting_trx_id === 'string' && er.waiting_trx_id.trim())
+                || (typeof er.waiting_session_id === 'string' && er.waiting_session_id.trim())
+                || '';
+              if (wKey) distinctWaiters.add(wKey);
+            }
+            const waiterCount = distinctWaiters.size;
+            if (localTarget) localTarget.waitersCount = waiterCount;
+            else {
+              profile.waitersCount = waiterCount;
+              profile.waitersCounts.add(waiterCount);
+            }
+          }
+          if (edgeCount > 0) {
+            profile.positiveFaults.add('lock');
+            localTarget?.positiveFaults.add('lock');
+          } else if (lockComplete) {
+            profile.negatedFaults.add('lock');
+            localTarget?.negatedFaults.add('lock');
+          }
         }
       }
       walkStructuredEvidence(val, profile, localTarget, depth + 1);
@@ -877,6 +1024,15 @@ function mergeProfiles(entries: readonly EvidenceProfile[]): EvidenceProfile {
     for (const s of entry.sessionsCounts) merged.sessionsCounts.add(s);
     if (entry.hasCommandSessionBreakdown) merged.hasCommandSessionBreakdown = true;
     if (entry.hasTruncatedSessionSnapshot) merged.hasTruncatedSessionSnapshot = true;
+    if (entry.hasTruncatedLockGraph) merged.hasTruncatedLockGraph = true;
+    if (entry.hasAlertEvidence) merged.hasAlertEvidence = true;
+    for (const id of entry.alertIds) merged.alertIds.add(id);
+    for (const [id, resSet] of entry.alertResourcesById.entries()) {
+      const targetSet = merged.alertResourcesById.get(id) ?? new Set<string>();
+      for (const r of resSet) targetSet.add(r);
+      merged.alertResourcesById.set(id, targetSet);
+    }
+    for (const tv of entry.alertThresholds) merged.alertThresholds.add(tv);
     for (const [cmd, set] of entry.sessionsByCommand.entries()) {
       const targetSet = merged.sessionsByCommand.get(cmd) ?? new Set<number>();
       for (const n of set) targetSet.add(n);
@@ -925,6 +1081,7 @@ function mergeProfiles(entries: readonly EvidenceProfile[]): EvidenceProfile {
       target.bytes.push(...info.bytes);
       if (info.sessionsCount !== null) target.sessionsCount = info.sessionsCount;
       if (info.hasCommandSessionBreakdown) target.hasCommandSessionBreakdown = true;
+      if (info.hasTruncatedSessionSnapshot) target.hasTruncatedSessionSnapshot = true;
       for (const [cmd, set] of info.sessionsByCommand.entries()) {
         const targetSet = target.sessionsByCommand.get(cmd) ?? new Set<number>();
         for (const n of set) targetSet.add(n);
@@ -1356,6 +1513,7 @@ function matchMetricAssertions(
   inherited?: InheritedMetricContext,
   outScopes?: Map<string, string>,
   hasObservedSessionCounts = false,
+  hasAlertEvidence = false,
 ): Set<number> | null {
   const accepted = new Set<number>();
   if (!samples.length) return accepted;
@@ -1426,11 +1584,16 @@ function matchMetricAssertions(
   // Alert IDs, thresholds, and direct session-count mentions (when live session receipts exist)
   // are validated by Steps 5/6 against alert/session fields rather than metric time-series samples.
   const nonMetricMetaSpans: Array<{ start: number; end: number }> = [];
-  for (const m of clause.matchAll(/(?:活跃)?告警\s*(?:[(（]\s*)?(?:id\s*[:=]?\s*|#)?(\d+)|(?:阈值|threshold)\s*(?:为|是|:|：)?\s*(?:>=|<=|>|<|=)?\s*(-?\d+(?:\.\d+)?)/gi)) {
+  if (hasAlertEvidence) {
+    for (const m of clause.matchAll(new RegExp(ALERT_ID_CLAIM_PATTERN.source, 'gi'))) {
+      nonMetricMetaSpans.push({ start: m.index, end: m.index + m[0].length });
+    }
+  }
+  for (const m of clause.matchAll(new RegExp(THRESHOLD_TEXT_PATTERN.source, 'gi'))) {
     nonMetricMetaSpans.push({ start: m.index, end: m.index + m[0].length });
   }
   if (hasObservedSessionCounts) {
-    for (const m of clause.matchAll(/(?:Sleep|Query|空闲|活跃)\s*会话(?:数|总数)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(\d+)\s*个\s*(?:Sleep|Query|空闲|活跃)\s*会话|(?<![A-Za-z])会话(?:总数|数)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?/gi)) {
+    for (const m of clause.matchAll(new RegExp(SESSION_META_SPAN_PATTERN.source, 'gi'))) {
       nonMetricMetaSpans.push({ start: m.index, end: m.index + m[0].length });
     }
   }
@@ -2009,12 +2172,14 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
     let inheritedContext: InheritedMetricContext | undefined;
     let sentenceActiveRange: TimeRangeRef | undefined;
     const sentenceHasCatalogContext = /(?:监控目录|指标目录|可观测指标|discover)/i.test(sentence);
+    const sentenceHasAlertContext = /(?:告警|alert)/i.test(sentence);
     const clauses = sentence
       .split(/[，；;]+/)
       .flatMap(part => part.split(FAULT_CONJUNCT_SPLIT))
       .map(c => c.trim())
       .filter(Boolean);
     const hasObservedSessionCounts = merged.sessionsCounts.size > 0 || merged.hasCommandSessionBreakdown;
+    const hasAlertEvidence = merged.hasAlertEvidence || merged.alertIds.size > 0;
     for (const clause of clauses) {
       const ownAnchors = extractMetricAnchors(clause, merged.observations);
       const clauseTimeRefs = extractPointTimeRefs(clause);
@@ -2069,6 +2234,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
         ownCallInherited,
         clauseScopes,
         hasObservedSessionCounts,
+        hasAlertEvidence,
       );
       if (!scopedNumbers) return true;
       if (ownAnchors.length === 0) {
@@ -2177,6 +2343,8 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
             if (mentionedTargets.some(t => t.info.positiveFaults.has(rule.kind))) return true;
           } else if (merged.positiveFaults.has(rule.kind) && !merged.negatedFaults.has(rule.kind)) {
             return true;
+          } else if (rule.kind === 'lock' && merged.hasTruncatedLockGraph && !merged.negatedFaults.has('lock')) {
+            return true;
           }
         } else {
           if (!merged.positiveFaults.has(rule.kind)) return true;
@@ -2232,8 +2400,65 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       }
     }
 
-    // 5. Semantic cardinality slots (per-target and global: wait edges, waiters, sessions).
-    const edgeMatches = [...clause.matchAll(/(\d+)\s*条(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)/g)];
+    // 5. Dedicated alert-ID / threshold grounding (never borrows instance IDs or metric peaks).
+    const alertIdHits = new Map<number, number>();
+    for (const m of clause.matchAll(new RegExp(ALERT_ID_CLAIM_PATTERN.source, 'gi'))) {
+      const id = Number(m[1]);
+      if (!Number.isSafeInteger(id)) continue;
+      // Bare "活跃告警0" / "告警 0" without an explicit ID marker (# / id / 编号 / 号) states a zero alert count.
+      if (id === 0 && !/(?:#|\bid\b|编号|号)/i.test(m[0])) continue;
+      alertIdHits.set(m.index ?? 0, id);
+    }
+    if (sentenceHasAlertContext) {
+      const nonAlertIdPrefix = /(?:instance|实例|server|服务器|monitor|监控|resource|资源|session|会话|trx|事务|metric|指标|rule|规则|source|来源|group|分组|job|run|tool|request|evidence|series|dimension|维度|account|user|用户|role|角色|policy|策略|approval|审批|operation|操作)\s*[:=：]?\s*$/i;
+      for (const m of clause.matchAll(/(?<![A-Za-z0-9_])(?:id|ID|编号)\s*(?:[:=：]|为|是)\s*(\d+)(?!\d)/g)) {
+        const idx = m.index ?? 0;
+        const id = Number(m[1]);
+        if (!Number.isSafeInteger(id) || alertIdHits.has(idx)) continue;
+        if ([...alertIdHits.entries()].some(([k, v]) => v === id && Math.abs(idx - k) <= 12)) continue;
+        const before = clause.slice(Math.max(0, idx - 24), idx);
+        if (nonAlertIdPrefix.test(before)) continue;
+        alertIdHits.set(idx, id);
+      }
+    }
+    if (alertIdHits.size > 0) {
+      const clauseResources: Array<{ index: number; ref: string }> = [];
+      for (const m of clause.matchAll(/\b(instance|server|network_device)\s*:\s*(\d+)(?!\d)/gi)) {
+        clauseResources.push({ index: m.index ?? 0, ref: `${m[1].toLowerCase()}:${Number(m[2])}` });
+      }
+      for (const m of clause.matchAll(/(实例|服务器)\s*(?:(?:id|ID)\s*[:=：]?\s*)?(\d+)(?!\d)/g)) {
+        clauseResources.push({ index: m.index ?? 0, ref: `${m[1] === '实例' ? 'instance' : 'server'}:${Number(m[2])}` });
+      }
+      for (const [hitIdx, alertId] of alertIdHits.entries()) {
+        if (!merged.hasAlertEvidence && merged.alertIds.size === 0) return true;
+        if (!merged.alertIds.has(alertId)) return true;
+        const boundResources = merged.alertResourcesById.get(alertId);
+        if (boundResources && boundResources.size > 0 && clauseResources.length > 0) {
+          const preceding = clauseResources.filter(r => r.index < hitIdx).sort((a, b) => b.index - a.index);
+          const candidateRef = preceding[0]?.ref ?? (clauseResources.length === 1 ? clauseResources[0].ref : undefined);
+          if (candidateRef && !boundResources.has(candidateRef)) return true;
+        }
+      }
+    }
+    for (const m of clause.matchAll(new RegExp(THRESHOLD_TEXT_PATTERN.source, 'gi'))) {
+      const tv = Number(m[1]);
+      if (!Number.isFinite(tv)) continue;
+      if (![...merged.alertThresholds].some(obs => approxEqual(tv, obs))) return true;
+    }
+
+    // 5b. Semantic cardinality slots (per-target and global: wait edges, waiters, sessions).
+    const dedupeMatchesByIndex = (matches: RegExpMatchArray[]): RegExpMatchArray[] => {
+      const byIndex = new Map<number, RegExpMatchArray>();
+      for (const m of matches) {
+        const idx = m.index ?? 0;
+        if (!byIndex.has(idx)) byIndex.set(idx, m);
+      }
+      return [...byIndex.entries()].sort((a, b) => a[0] - b[0]).map(([, m]) => m);
+    };
+    const edgeMatches = dedupeMatchesByIndex([
+      ...clause.matchAll(/(\d+)\s*条(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)/g),
+      ...clause.matchAll(/(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)(?:数|总数|数量)?\s*(?:为|是|:|：|=)\s*(\d+)\s*条?/g),
+    ]);
     for (let i = 0; i < edgeMatches.length; i++) {
       const m = edgeMatches[i];
       const val = Number(m[1]);
@@ -2242,14 +2467,18 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
         if (val !== owner.waitEdgesCount) return true;
       } else if (merged.waitEdgesCounts.size > 0) {
         if (!merged.waitEdgesCounts.has(val)) return true;
-      } else if (merged.waitEdgesCount !== null && val !== merged.waitEdgesCount) {
+      } else if (merged.waitEdgesCount !== null) {
+        if (val !== merged.waitEdgesCount) return true;
+      } else if (merged.hasTruncatedLockGraph) {
         return true;
       }
     }
-    const waiterMatches = [
+    const waiterMatches = dedupeMatchesByIndex([
       ...clause.matchAll(/(\d+)\s*个(?:请求|会话|事务|连接|线程)?(?:被[^，。；\n]{0,12}(?:阻塞|等待|锁住)|正在(?:阻塞|等待)|处于(?:阻塞|等待))/g),
       ...clause.matchAll(/(?:其中|中有)\s*(\d+)\s*个(?:请求|会话|事务|连接)?(?:被[^，。；\n]{0,8})?(?:阻塞|等待)/g),
-    ];
+      ...clause.matchAll(/(?:实际)?(?:等待|被阻塞|锁等待)(?:事务|会话|请求|连接|线程|者)(?:数|总数|数量)?\s*(?:为|是|:|：|=)\s*(\d+)\s*(?:个|名)?/g),
+      ...clause.matchAll(/(\d+)\s*(?:个|名)\s*(?:独立|实际)?(?:等待|被阻塞|锁等待)(?:事务|会话|请求)/g),
+    ]);
     for (let i = 0; i < waiterMatches.length; i++) {
       const m = waiterMatches[i];
       const val = Number(m[1]);
@@ -2258,7 +2487,9 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
         if (val !== owner.waitersCount) return true;
       } else if (merged.waitersCounts.size > 0) {
         if (!merged.waitersCounts.has(val)) return true;
-      } else if (merged.waitersCount !== null && val !== merged.waitersCount) {
+      } else if (merged.waitersCount !== null) {
+        if (val !== merged.waitersCount) return true;
+      } else if (merged.hasTruncatedLockGraph) {
         return true;
       }
     }
@@ -2269,17 +2500,19 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       if (lower === 'query' || lower === '活跃') return 'query';
       return 'total';
     };
-    const sessionMatches = [...clause.matchAll(/(?:(Sleep|Query|空闲|活跃)\s*会话(?:总数|数)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?<![A-Za-z])会话(?:总数|数)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|共(?:有)?\s*(\d+)\s*个\s*(Sleep|Query|空闲|活跃)?\s*会话|(\d+)\s*个\s*(Sleep|Query|空闲|活跃)\s*会话|有\s*(\d+)\s*个\s*(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:等待|被|阻塞|正在))|\b(Sleep|Query)\s*=\s*(\d+)\b)/gi)];
+    const sessionMatches = [...clause.matchAll(/(?:(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话(?:总数|数)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?<![A-Za-z])会话(?:总数|数)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?:快照|现场|当前|共(?:有)?|显示|包含|返回|有)\s*(\d+)\s*个\s*(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:等待|被|阻塞|正在))|(\d+)\s*个\s*(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话|(\d+)\s*个\s*(?:为|是)\s*(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?(?![A-Za-z])(?!\s*(?:的)?事务)|(Sleep|Query)(?:\/[A-Za-z_]+)?\s+(\d+)\s*个\s*会话|\b(Sleep|Query)\s*=\s*(\d+)\b)/gi)];
     for (let i = 0; i < sessionMatches.length; i++) {
       const m = sessionMatches[i];
-      const cmdRaw = m[1] ?? m[5] ?? m[7] ?? m[9] ?? m[10];
-      const val = Number(m[2] ?? m[3] ?? m[4] ?? m[6] ?? m[8] ?? m[11]);
+      const cmdRaw = m[1] ?? m[5] ?? m[7] ?? m[9] ?? m[10] ?? m[12];
+      const val = Number(m[2] ?? m[3] ?? m[4] ?? m[6] ?? m[8] ?? m[11] ?? m[13]);
       const cmdKind = normalizeSessionCmd(cmdRaw);
       const owner = resolveOwner(m.index ?? 0, i, sessionMatches.length);
       if (cmdKind !== 'total') {
         if (owner?.hasCommandSessionBreakdown) {
           const cmdSet = owner.sessionsByCommand.get(cmdKind);
           if (!(cmdSet ? cmdSet.has(val) : val === 0)) return true;
+        } else if (owner?.hasTruncatedSessionSnapshot) {
+          return true;
         } else if (merged.hasCommandSessionBreakdown) {
           const cmdSet = merged.sessionsByCommand.get(cmdKind);
           if (!(cmdSet ? cmdSet.has(val) : val === 0)) return true;
@@ -2291,6 +2524,8 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       }
       if (owner && owner.sessionsCount !== null) {
         if (val !== owner.sessionsCount) return true;
+      } else if (owner?.hasTruncatedSessionSnapshot) {
+        return true;
       } else if (merged.sessionsCounts.size > 0) {
         if (!merged.sessionsCounts.has(val)) return true;
       } else if (merged.sessionsCount !== null) {

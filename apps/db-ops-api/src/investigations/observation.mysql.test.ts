@@ -1240,6 +1240,232 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
       await pool.query("DELETE FROM role_permissions WHERE role_id = 101 AND permission_id IN (SELECT id FROM permissions WHERE code = 'instance:query')");
     }
   }, 90_000);
+
+  it('enforces Round-17 per-section degraded_sections, natural-order cardinality slots, and dedicated alert ID/threshold binding through InvestigationExecutor and MySQL readback', async () => {
+    const owner = await contexts.loadActiveActor(101);
+    const t22 = Date.parse('2026-11-29T04:22:00.000Z');
+    const t30 = Date.parse('2026-11-29T04:30:00.000Z');
+    const edges28: Array<Record<string, unknown>> = [];
+    for (let i = 1; i <= 7; i++) {
+      edges28.push({ waiting_session_id: `w${i}`, waiting_trx_id: `trx_w${i}`, blocking_session_id: 's30', blocking_trx_id: 'trx_s30' });
+      for (let j = 1; j < i; j++) {
+        edges28.push({ waiting_session_id: `w${i}`, waiting_trx_id: `trx_w${i}`, blocking_session_id: `w${j}`, blocking_trx_id: `trx_w${j}` });
+      }
+    }
+    const receipts = {
+      healthy: {
+        success: true,
+        data: {
+          instanceId: 101,
+          source: 'database_direct',
+          observedAt: '2026-11-29T04:30:00.000Z',
+          rows: [],
+          session_states: [
+            { command: 'Query', activity_state: 'updating', session_count: 7, max_duration_seconds: 44 },
+            { command: 'Sleep', activity_state: 'NONE', session_count: 1, max_duration_seconds: 45 },
+          ],
+          active_transactions: [],
+          lock_wait_chains: {
+            edges: edges28,
+            root_blockers: [{ session_id: 's30', trx_id: 'trx_s30', command: 'Sleep', blocked_session_count: 7 }],
+            has_cycle: false,
+            graph_complete: true,
+            truncated: false,
+          },
+          truncated: false,
+        },
+      },
+      sessionDegraded: {
+        success: true,
+        data: {
+          instanceId: 101,
+          source: 'database_direct',
+          observedAt: '2026-11-29T04:30:00.000Z',
+          rows: [],
+          session_states: [],
+          active_transactions: [],
+          lock_wait_chains: {
+            edges: edges28,
+            root_blockers: [{ session_id: 's30', trx_id: 'trx_s30', command: 'Sleep', blocked_session_count: 7 }],
+            has_cycle: false,
+            graph_complete: true,
+            truncated: false,
+          },
+          truncated: false,
+          degraded_sections: [{ section: 'session_states', reason: 'PROTOCOL_SEQUENCE_TIMEOUT' }],
+        },
+      },
+      locksDegraded: {
+        success: true,
+        data: {
+          instanceId: 101,
+          source: 'database_direct',
+          observedAt: '2026-11-29T04:30:00.000Z',
+          rows: [],
+          session_states: [{ command: 'Sleep', activity_state: 'NONE', session_count: 2, max_duration_seconds: 10 }],
+          active_transactions: [],
+          lock_wait_chains: null,
+          truncated: false,
+          degraded_sections: [{ section: 'lock_wait_chains', reason: 'PROTOCOL_SEQUENCE_TIMEOUT' }],
+        },
+      },
+      alertProd: {
+        success: true,
+        status: 'success',
+        summary: '返回 1 条已确认的活动告警',
+        data: {
+          source: 'hertzbeat',
+          alerts: [{
+            source: 'hertzbeat',
+            id: 9001,
+            resource: { type: 'instance', id: 101 },
+            title: '当前连接线程数',
+            status: 'firing',
+            severity: 'warning',
+            level: 'warning',
+            startedAt: t22,
+            endedAt: null,
+            lastSeenAt: t30,
+            created_at: '2026-11-29T04:22:00.000Z',
+            instance_id: 101,
+          }],
+          total: 1,
+          partial: false,
+          truncated: false,
+          lastSuccessAt: t30,
+        },
+      },
+    };
+
+    type R17Case = { key: string; mode: 'activity' | 'alert'; receipt: unknown; stmt: string; summary?: string; expected: boolean };
+    const cases: R17Case[] = [
+      // P1-1 degraded_sections
+      { key: 'deg-sess-sleep-0', mode: 'activity', receipt: receipts.sessionDegraded, stmt: '现场 Sleep 会话数为 0。', expected: false },
+      { key: 'deg-sess-query-0', mode: 'activity', receipt: receipts.sessionDegraded, stmt: '现场 Query 会话数为 0。', expected: false },
+      { key: 'deg-sess-total-0', mode: 'activity', receipt: receipts.sessionDegraded, stmt: '现场会话总数为 0。', expected: false },
+      { key: 'deg-sess-unknown', mode: 'activity', receipt: receipts.sessionDegraded, stmt: '会话状态采集失败，无法确认当前会话总数。', expected: true },
+      { key: 'deg-locks-sleep-2', mode: 'activity', receipt: receipts.locksDegraded, stmt: '现场 Sleep 会话数为 2。', expected: true },
+      { key: 'deg-locks-empty', mode: 'activity', receipt: receipts.locksDegraded, stmt: '现场锁等待图为空。', expected: false },
+      { key: 'deg-locks-edges-0', mode: 'activity', receipt: receipts.locksDegraded, stmt: '现场有 0 条等待边。', expected: false },
+      // P1-2 natural-order cardinality slots
+      { key: 'nat-group-ok', mode: 'activity', receipt: receipts.healthy, stmt: '现场快照显示8个会话：7个为Query/updating，1个为Sleep。', expected: true },
+      { key: 'nat-group-swap', mode: 'activity', receipt: receipts.healthy, stmt: '现场快照显示8个会话：1个为Query/updating，7个为Sleep。', expected: false },
+      { key: 'nat-total-claim-bad', mode: 'activity', receipt: receipts.healthy, stmt: '现场快照显示7个会话。', expected: false },
+      { key: 'nat-total-summary-bad', mode: 'activity', receipt: receipts.healthy, stmt: '现场快照显示8个会话。', summary: '现场快照显示7个会话。', expected: false },
+      { key: 'nat-wait-ok', mode: 'activity', receipt: receipts.healthy, stmt: '实际等待事务为7个，等待边为28条。', expected: true },
+      { key: 'nat-wait-swap', mode: 'activity', receipt: receipts.healthy, stmt: '实际等待事务为28个，等待边为7条。', expected: false },
+      // P1-3 dedicated production alert ID / threshold binding
+      { key: 'alert-9001-ok', mode: 'alert', receipt: receipts.alertProd, stmt: '实例 101 的当前连接线程数告警 (id 9001, warning) 仍为 firing。', expected: true },
+      { key: 'alert-101-bad', mode: 'alert', receipt: receipts.alertProd, stmt: '实例 101 的当前连接线程数告警 (id 101, warning) 仍为 firing。', expected: false },
+      { key: 'alert-9999-bad', mode: 'alert', receipt: receipts.alertProd, stmt: '实例 101 的当前连接线程数告警 (id 9999, warning) 仍为 firing。', expected: false },
+      { key: 'alert-count-id-ok', mode: 'alert', receipt: receipts.alertProd, stmt: '活跃告警 1 条，id=9001，status=firing。', expected: true },
+      { key: 'alert-count-id-bad', mode: 'alert', receipt: receipts.alertProd, stmt: '活跃告警 1 条，id=101，status=firing。', expected: false },
+      { key: 'alert-inst-mismatch', mode: 'alert', receipt: receipts.alertProd, stmt: '实例 102 的当前连接线程数告警 (id 9001, warning) 仍为 firing。', expected: false },
+      { key: 'alert-threshold-101', mode: 'alert', receipt: receipts.alertProd, stmt: '实例 101 的当前连接线程数告警 (id 9001, warning, 阈值>=101)。', expected: false },
+    ];
+
+    const wfStore = new MysqlWorkflowStore(() => pool as never);
+    await pool.query("INSERT IGNORE INTO role_permissions (role_id, permission_id) SELECT 101, id FROM permissions WHERE code = 'instance:query'");
+    try {
+      const queryOwner = await contexts.loadActiveActor(101);
+      for (const tc of cases) {
+        const created = await bridge.create(
+          tc.mode === 'activity' ? queryOwner : owner,
+          {
+            idempotencyKey: randomUUID(),
+            title: `Round-17 ${tc.key}`,
+            goal: 'Verify Round-17 formal publication gate',
+            profileId: 'ops',
+            profileVersion: 5,
+            resources: [{ type: 'instance', id: 101, role: 'primary' }],
+            context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } },
+          },
+          { message: 'Verify Round-17 grounding', idempotencyKey: randomUUID() },
+        );
+        const reqId = created.acceptance!.requestId;
+        const workerId = `r17-worker-${randomUUID().slice(0, 8)}`;
+        const job = await wfStore.claim(workerId, 60, { types: ['investigation.execute'], exclude: false });
+        expect(job).not.toBeNull();
+        const toolName = tc.mode === 'activity' ? 'read_mysql_activity' : 'list_active_alerts';
+        const toolArgs = tc.mode === 'activity' ? { instance_id: 101 } : {};
+        const summaryText = tc.summary ?? tc.stmt;
+        let providerCalls = 0;
+        const provider: LLMProvider = {
+          getDefaultModel: () => 'controlled-r17-publication',
+          getModelCapabilities: () => ({
+            model: 'controlled-r17-publication',
+            contextWindowTokens: 65536,
+            preferredOutputTokens: 4096,
+            maxOutputTokens: 4096,
+            source: 'configuration',
+            version: 'r17-fixture/v1',
+          }),
+          chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
+          chat: async () => {
+            providerCalls += 1;
+            return providerCalls === 1
+              ? {
+                content: null,
+                finishReason: 'tool_calls',
+                toolCalls: [{ id: 'r17-call', name: toolName, arguments: toolArgs }],
+                hasToolCalls: true,
+                shouldExecuteTools: true,
+                usage: { prompt_tokens: 20, completion_tokens: 10 },
+              }
+              : {
+                content: JSON.stringify({
+                  analysisVersion: 1,
+                  summary: summaryText,
+                  claims: [{ statement: tc.stmt, supportingToolCallIds: ['r17-call'], contradictingToolCallIds: [] }],
+                  hypotheses: [],
+                  unresolvedQuestions: [],
+                  recommendations: [],
+                }),
+                finishReason: 'stop',
+                toolCalls: [],
+                hasToolCalls: false,
+                shouldExecuteTools: false,
+                usage: { prompt_tokens: 20, completion_tokens: 10 },
+              };
+          },
+        };
+        const tools = new ToolRegistry();
+        tools.register({
+          name: toolName,
+          description: 'Controlled Round-17 receipt replay',
+          parameters: { type: 'object', properties: {} },
+          readOnly: true,
+          concurrencySafe: true,
+          exclusive: false,
+          execute: async () => structuredClone(tc.receipt),
+        });
+        const executor = new InvestigationExecutor({
+          pool: () => pool,
+          authorization,
+          providerForPurpose: async () => provider,
+          runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 },
+          toolsForActor: () => tools,
+          budget: { domain: `r17-publication-fixture-${tc.key}`, policy: investigationBudgetConfiguration().policy },
+        });
+        const terminal = await executor.execute({
+          investigationId: created.investigation.id,
+          requestId: reqId,
+          job: { id: job!.id, type: 'investigation.execute', payload: { investigationId: created.investigation.id, requestId: reqId }, attempts: 1, maxAttempts: 5, fencingToken: job!.fencingToken },
+          context: { workerId, fencingToken: job!.fencingToken, signal: new AbortController().signal },
+        });
+        expect(terminal.state, `${tc.key}: ${JSON.stringify(terminal)}`).toBe('completed');
+        const storedRows = await rows('SELECT result_json FROM investigation_results WHERE investigation_id = ?', [created.investigation.id]);
+        const readback = await new InvestigationResultStore(() => pool, authorization).list(queryOwner, created.investigation.id);
+        expect(storedRows).toHaveLength(1);
+        expect(readback.items).toHaveLength(1);
+        const published = readback.items[0]?.result?.summary === summaryText;
+        expect(storedRows[0]?.result_json?.summary).toBe(readback.items[0]?.result?.summary);
+        expect(published, `${tc.key}: ${summaryText} / ${tc.stmt}`).toBe(tc.expected);
+      }
+    } finally {
+      await pool.query("DELETE FROM role_permissions WHERE role_id = 101 AND permission_id IN (SELECT id FROM permissions WHERE code = 'instance:query')");
+    }
+  }, 90_000);
 });
 async function eventually(check:()=>boolean):Promise<void>{
   const deadline=Date.now()+5000;
