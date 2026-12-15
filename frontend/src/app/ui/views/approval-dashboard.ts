@@ -24,6 +24,8 @@ interface ApprovalRequest {
   review_notes: string | null; execution_result: any; created_at: string;
   target_database?: string;
   operation_id?: string | null;
+  db_type?: string;
+  instance_name?: string;
 }
 
 interface AgentApproval {
@@ -43,7 +45,74 @@ interface AgentApproval {
 
 type HistoryItem = { kind: 'sql'; record: ApprovalRequest } | { kind: 'agent'; record: AgentApproval };
 type ExecutionState = 'none' | 'success' | 'failed' | 'running' | 'unconfirmed' | 'unknown' | 'conflict';
-type BatchReviewResult = { id: number; success: boolean; error?: string };
+type BatchReviewExecutionResult = {
+  success?: boolean;
+  executionState?: string;
+  rowCount?: number;
+  duration_ms?: number;
+  error?: string;
+  auditStatus?: 'failed';
+  auditError?: string;
+  reconciliationRequired?: boolean;
+};
+type BatchReviewResult = {
+  id: number;
+  success: boolean;
+  error?: string;
+  auditStatus?: 'failed';
+  auditError?: string;
+  execution_result?: BatchReviewExecutionResult | null;
+};
+
+const WRITABLE_SQL_DB_TYPES = new Set(['mysql', 'postgresql', 'oracle', 'dameng']);
+
+export function isSqlExecutionEligible(request?: Pick<ApprovalRequest, 'db_type'> | null): boolean {
+  const dbType = request?.db_type?.trim().toLowerCase();
+  if (!dbType) return true;
+  return WRITABLE_SQL_DB_TYPES.has(dbType);
+}
+
+function isWriteDisabledPayload(payload: { reasonCode?: unknown; error?: unknown } | null | undefined): boolean {
+  if (!payload) return false;
+  if (payload.reasonCode === 'SQL_WORKBENCH_WRITE_DISABLED') return true;
+  if (typeof payload.error === 'string') {
+    return payload.error === 'SQL_WORKBENCH_WRITE_DISABLED'
+      || payload.error.startsWith('SQL_WORKBENCH_WRITE_DISABLED:');
+  }
+  return false;
+}
+
+function formatWriteDisabledMessage(detail?: unknown): string {
+  const text = typeof detail === 'string' ? detail.trim() : '';
+  const hasSpecificDetail = text.length > 0
+    && text !== 'SQL_WORKBENCH_WRITE_DISABLED'
+    && !text.startsWith('SQL_WORKBENCH_WRITE_DISABLED:');
+  const prefix = hasSpecificDetail ? text : '当前实例未开放 SQL 工作台写入权限（写入限制已启用）';
+  return `${prefix}。可取消勾选「审批后自动执行」改为仅审批，或联系管理员检查写入配置。`;
+}
+
+function formatBatchItemError(error?: string): string {
+  if (!error) return '';
+  if (error === 'SQL_WORKBENCH_WRITE_DISABLED' || error.startsWith('SQL_WORKBENCH_WRITE_DISABLED:')) {
+    return '当前实例未开放 SQL 工作台写入，未执行（可取消自动执行后仅审批）';
+  }
+  const labels: Record<string, string> = {
+    SQL_TARGET_BINDING_REQUIRED: '缺少目标绑定信息，未执行',
+    SQL_TARGET_IDENTITY_DRIFT: '目标实例连接或默认库已变更，未执行',
+    SQL_TARGET_IDENTITY_UNAVAILABLE: '无法校验目标实例身份，未执行',
+    INSTANCE_SCOPE_REVOKED: '当前实例读写或审批权限已失效，未执行',
+  };
+  return labels[error] ?? error;
+}
+
+function batchItemNeedsAttention(item: BatchReviewResult): boolean {
+  const execResult = approvalValue(item.execution_result);
+  return !item.success
+    || item.auditStatus === 'failed'
+    || execResult?.auditStatus === 'failed'
+    || execResult?.executionState === 'unknown'
+    || execResult?.reconciliationRequired === true;
+}
 
 export function approvalValue(value: unknown): any {
   if (typeof value !== 'string') return value;
@@ -243,6 +312,7 @@ export class ApprovalDashboard extends LitElement {
     this.agentApprovalsError = null;
     this.clearSelection();
     this.resetBatchDialog();
+    this.executeAfterApprove = {};
     this.loading = false;
     this.listError = message;
     this.detailTrigger = null;
@@ -253,12 +323,13 @@ export class ApprovalDashboard extends LitElement {
     catch { return 'slide.approval-history.v1:default'; }
   }
   @state() private selectedIds: Set<number> = new Set();
+  @state() private executeAfterApprove: Record<number, boolean> = {};
   @state() private loading: boolean = false;
   @state() private selectedRequest: ApprovalRequest | null = null;
   @state() private linkedApprovalId: number | null = null;
   @state() private batchDialogOpen: boolean = false;
   @state() private batchIds: number[] = [];
-  @state() private batchSqlItems: Array<{ id: number; target: string; sqlSummary: string }> = [];
+  @state() private batchSqlItems: Array<{ id: number; target: string; sqlSummary: string; executeAfterApprove: boolean; executionEligible: boolean }> = [];
   @state() private batchAction: 'approve' | 'reject' = 'approve';
   @state() private batchNote: string = '';
   @state() private batchLoading: boolean = false;
@@ -334,6 +405,9 @@ export class ApprovalDashboard extends LitElement {
         const items = payload.items;
         this.requests = items.filter((item) => item.kind !== 'agent') as ApprovalRequest[];
         this.agentApprovals = items.filter((item) => item.kind === 'agent') as unknown as AgentApproval[];
+        if (this.filter === 'pending') {
+          this.executeAfterApprove = Object.fromEntries(this.requests.map((r) => [r.id, false]));
+        }
       } else {
         if (res.status === 401 || res.status === 403) {
           this.clearApprovalReads(agentApprovalsLoadError(res.status));
@@ -596,9 +670,9 @@ export class ApprovalDashboard extends LitElement {
 
   private _eventLabel(type: string): string {
     const labels: Record<string, string> = {
-      'submitted': '提交审批', 'ai_reviewed': 'AI 风险评估', 'approved': '审批通过',
+      'submitted': '提交审批', 'ai_reviewed': 'AI 风险评估', 'claimed': '已认领', 'approved': '审批通过',
       'rejected': '审批驳回', 'executed': '自动执行SQL', 'execution_failed': '自动执行失败',
-      'notified': '通知发送',
+      'reconciliation_required': '需人工对账', 'notified': '通知发送',
     };
     return labels[type] || type;
   }
@@ -737,17 +811,22 @@ export class ApprovalDashboard extends LitElement {
     }
   };
 
-  private _openBatchDialog(ids: number[], action: 'approve' | 'reject') {
+  private _openBatchDialog(ids: number[], action: 'approve' | 'reject', forceExecute = false) {
     this.resetBatchDialog();
     const requestMap = new Map(this.requests.map((r) => [r.id, r]));
     this.batchIds = [...ids];
     this.batchSqlItems = ids.map((id) => {
       const req = requestMap.get(id);
       const sqlLine = (req?.sql_text || '').replace(/\s+/g, ' ').trim();
+      const executionEligible = isSqlExecutionEligible(req);
       return {
         id,
         target: req ? this.historyTarget({ kind: 'sql', record: req }) : `审批 #${id}`,
         sqlSummary: sqlLine.length > 80 ? `${sqlLine.slice(0, 80)}…` : (sqlLine || '未提供 SQL'),
+        executionEligible,
+        executeAfterApprove: action === 'approve' && executionEligible
+          ? (forceExecute ? true : Boolean(this.executeAfterApprove[id]))
+          : false,
       };
     });
     this.batchAction = action;
@@ -755,6 +834,16 @@ export class ApprovalDashboard extends LitElement {
     this.batchDialogOpen = true;
     // Add Escape key handler per UI-SPEC requirement (checker fix)
     document.addEventListener('keydown', this._handleEscapeKey);
+  }
+
+  private _toggleBatchItemExecute(id: number) {
+    if (this.batchLoading || this.batchAction !== 'approve') return;
+    this.batchSqlItems = this.batchSqlItems.map((item) => (
+      item.id === id && item.executionEligible
+        ? { ...item, executeAfterApprove: !item.executeAfterApprove }
+        : item
+    ));
+    this.batchError = null;
   }
 
   private _closeBatchDialog() {
@@ -786,11 +875,14 @@ export class ApprovalDashboard extends LitElement {
     this.batchLoading = true;
     this.batchError = null;
     try {
+      const executeIds = this.batchSqlItems.length === this.batchIds.length
+        ? this.batchSqlItems.filter((item) => item.executionEligible && item.executeAfterApprove).map((item) => item.id)
+        : this.batchIds.filter((id) => Boolean(this.executeAfterApprove[id]));
       const body = {
         ids: this.batchIds,
         action: this.batchAction,
         notes: this.batchNote || undefined,
-        ...(this.batchAction === 'approve' && { execute_ids: [] as number[] }),
+        ...(this.batchAction === 'approve' && { execute_ids: executeIds }),
       };
       const res = await authFetch('/api/approval/batch-review', {
         method: 'POST',
@@ -804,9 +896,9 @@ export class ApprovalDashboard extends LitElement {
       if (!res.ok) {
         // These rejections happen before the approval handler can dispatch an item.
         if (![400, 401, 403, 404, 409, 429].includes(res.status)) throw new Error('APPROVAL_BATCH_OUTCOME_UNKNOWN');
-        this.batchError = data?.error === 'DATABASE_INVESTIGATION_ONLY'
-          ? 'SQL 直连自动执行已下线，仅支持审批或驳回'
-          : (data?.error || '操作失败，请重试');
+        this.batchError = isWriteDisabledPayload(data)
+          ? formatWriteDisabledMessage(data?.error)
+          : (data?.error || data?.reasonCode || '操作失败，请重试');
         return;
       }
       const results: BatchReviewResult[] | undefined = Array.isArray(data) ? data : data?.results;
@@ -815,7 +907,7 @@ export class ApprovalDashboard extends LitElement {
         throw new Error('APPROVAL_BATCH_RESULT_INVALID');
       }
       this.clearSelection();
-      if (results.some(item => !item.success)) this.batchResults = results;
+      if (results.some(batchItemNeedsAttention)) this.batchResults = results;
       else this.resetBatchDialog();
       void this.loadRequests();
     } catch {
@@ -867,8 +959,10 @@ export class ApprovalDashboard extends LitElement {
         }
       }
     }
+    const selectedIdList = Array.from(this.selectedIds);
+    const eligibleSelectedCount = selectedIdList.filter((id) => isSqlExecutionEligible(sqlItems.find((item) => item.id === id))).length;
     return html`
-      <div style="display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-sm);margin-bottom:var(--space-sm);"><a class="btn" href="/workbench?workspaceTab=actions">行动计划与独立审批</a><span style="font-size:var(--text-sm);color:var(--muted);">行动计划的版本、执行与恢复验证请在 AI 工作台的「行动计划」页签查看。</span></div><div class="page-head"><div><h1>${this.filter === 'processed' ? '审批历史' : '待审批'}</h1><p class="caption">${this.filter === 'processed' ? '先看目标、风险与结果，完整 SQL、分析和错误按需查看。' : '核对 SQL、目标资源与风险后，再决定是否批准及执行。'}</p></div><button aria-busy=${String(this.loading)} class="btn btn-refresh" ?disabled=${this.loading} @click=${this.loadRequests}>刷新</button></div>
+      <div class="page-head"><div><h1>${this.filter === 'processed' ? '审批历史' : '待审批'}</h1><p class="caption">${this.filter === 'processed' ? '先看目标、风险与结果，完整 SQL、分析和错误按需查看。' : '核对 SQL、目标资源与风险后，再决定是否批准及执行。'}</p></div><button aria-busy=${String(this.loading)} class="btn btn-refresh" ?disabled=${this.loading} @click=${this.loadRequests}>刷新</button></div>
       <div class="tabs" aria-label="审批分类">
         <button class="tab ${this.filter === 'pending' ? 'active' : ''}" aria-pressed=${this.filter === 'pending'} @click=${() => this.switchFilter('pending')}>待审批</button>
         <button class="tab ${this.filter === 'processed' ? 'active' : ''}" aria-pressed=${this.filter === 'processed'} @click=${() => this.switchFilter('processed')}>审批历史</button>
@@ -918,10 +1012,15 @@ export class ApprovalDashboard extends LitElement {
         <div class="batch-bar">
           <span class="count">已选择 <strong>${this.selectedIds.size}</strong> 项</span>
           <div class="spacer"></div>
-          <button class="btn-primary btn-success" @click=${() => this._openBatchDialog(Array.from(this.selectedIds), 'approve')}>
+          <button class="btn-primary btn-success" @click=${() => this._openBatchDialog(selectedIdList, 'approve', false)}>
             通过 (${this.selectedIds.size})
           </button>
-          <button class="btn-danger-outline" @click=${() => this._openBatchDialog(Array.from(this.selectedIds), 'reject')}>
+          ${eligibleSelectedCount > 0 ? html`
+            <button class="btn" @click=${() => this._openBatchDialog(selectedIdList, 'approve', true)}>
+              通过并执行 (${eligibleSelectedCount})
+            </button>
+          ` : nothing}
+          <button class="btn-danger-outline" @click=${() => this._openBatchDialog(selectedIdList, 'reject')}>
             驳回 (${this.selectedIds.size})
           </button>
         </div>
@@ -961,15 +1060,22 @@ export class ApprovalDashboard extends LitElement {
             </div>
           </div>
 
-          ${r.status === 'pending' ? html`
+          ${r.status === 'pending' ? (() => {
+            const eligible = isSqlExecutionEligible(r);
+            const execChecked = eligible && Boolean(this.executeAfterApprove[r.id]);
+            return html`
             <div class="card-exec-checkbox" @click=${(e: Event) => e.stopPropagation()}>
-              <span style="color:var(--muted);font-size:var(--text-xs);">仅审批或驳回（SQL 直连自动执行已下线）</span>
+              <input type="checkbox" id="exec-${r.id}" .checked=${execChecked} ?disabled=${!eligible}
+                @change=${() => { this.executeAfterApprove = { ...this.executeAfterApprove, [r.id]: !execChecked }; }}>
+              <label for="exec-${r.id}">审批后自动执行</label>
+              ${!eligible ? html`<span style="color:var(--muted);font-size:var(--text-xs);">（当前数据库类型不支持工作台写入，仅可审批或驳回）</span>` : nothing}
             </div>
             <div class="actions" @click=${(e: Event) => e.stopPropagation()}>
-              <button class="btn-primary btn-success" @click=${() => this._openBatchDialog([r.id], 'approve')}>通过</button>
+              <button class="btn-primary btn-success" @click=${() => this._openBatchDialog([r.id], 'approve')}>${execChecked ? '通过并执行' : '通过'}</button>
               <button class="btn-danger-outline" @click=${() => this._openBatchDialog([r.id], 'reject')}>驳回</button>
             </div>
-          ` : ''}
+          `;
+          })() : ''}
         </app-card>
       `)}
       ${agentItems.length === 0 && sqlItems.length === 0 ? html`<app-empty-state title="暂无待审批请求"></app-empty-state>` : nothing}
@@ -1156,6 +1262,9 @@ export class ApprovalDashboard extends LitElement {
         <div class="evidence-meta"><span>审批</span><app-badge variant="muted">${this._statusLabel(approvalDecision(record.status))}</app-badge><span>执行</span>${this.executionBadge(item, state)}${this._riskBadge(record.risk_level || 'unknown')}</div>
         ${item.kind === 'sql' && approvalValue(item.record.execution_result)?.executionState === 'unknown'
           ? html`<p class="history-notice" role="status">后端执行结果未知：SQL 可能已提交。请勿重试；先核对持久化执行意图与目标数据库，完成对账。</p>` : nothing}
+        ${item.kind === 'sql' && approvalValue(item.record.execution_result)?.executionState !== 'unknown'
+          && (approvalValue(item.record.execution_result)?.auditStatus === 'failed' || approvalValue(item.record.execution_result)?.reconciliationRequired)
+          ? html`<p class="history-notice" role="status">审计写入或状态回写异常：已提交的结果已保留，请勿重复执行；请核对审批事件与审计记录完成对账。${readableText(approvalValue(item.record.execution_result)?.auditError) ? `（${readableText(approvalValue(item.record.execution_result)?.auditError)}）` : ''}</p>` : nothing}
         ${this.evidenceWarning ? html`<p class="history-notice" role="status">${this.evidenceWarning}</p>` : nothing}
         ${item.kind === 'sql' ? html`
           ${this.renderSqlEvidenceFacts(item.record)}
@@ -1266,25 +1375,47 @@ export class ApprovalDashboard extends LitElement {
     if (this.batchResults.length) return html`
       <app-dialog .open=${true} .closeOnOverlay=${false} size="md" title="批量审批结果" @app-dialog-close=${this._closeBatchDialog}>
         <div role="status">
-          <ul>${this.batchResults.map(item => html`
-            <li>#${item.id} · ${item.success ? '已完成' : '未完成'}${!item.success && item.error ? ` · ${item.error}` : ''}</li>
-          `)}</ul>
+          <ul>${this.batchResults.map((item) => {
+            const execResult = approvalValue(item.execution_result);
+            const isUnknown = execResult?.executionState === 'unknown';
+            const auditFailed = item.auditStatus === 'failed' || execResult?.auditStatus === 'failed' || (!isUnknown && execResult?.reconciliationRequired === true);
+            const auditDetail = readableText(item.auditError ?? execResult?.auditError);
+            const errorDetail = formatBatchItemError(item.error ?? (typeof execResult?.error === 'string' ? execResult.error : undefined));
+            const summary = isUnknown
+              ? `执行结果未知（SQL 可能已提交，请勿重试，请核对目标库与持久化意图）${errorDetail ? ` · ${errorDetail}` : ''}`
+              : auditFailed
+                ? `${item.success ? '已完成（审计写入失败，需人工对账，请勿重试）' : '未完成（审计写入失败，需人工对账）'}${auditDetail ? ` · ${auditDetail}` : ''}${!item.success && errorDetail ? ` · ${errorDetail}` : ''}`
+                : item.success
+                  ? `已完成${Number.isFinite(execResult?.rowCount) ? ` · 影响 ${execResult.rowCount} 行` : ''}`
+                  : `未完成${errorDetail ? ` · ${errorDetail}` : ''}`;
+            return html`<li>#${item.id} · ${summary}</li>`;
+          })}</ul>
         </div>
         <button slot="footer" class="btn" @click=${this._closeBatchDialog}>关闭</button>
       </app-dialog>
     `;
     const totalCount = this.batchIds.length;
+    const executeCount = this.batchAction === 'approve'
+      ? this.batchSqlItems.filter((item) => item.executionEligible && item.executeAfterApprove).length
+      : 0;
+    const approveOnlyCount = this.batchAction === 'approve' ? totalCount - executeCount : 0;
     const dialogTitle = this.batchAction === 'reject'
       ? (totalCount === 1 ? '确认驳回' : '批量驳回')
-      : (totalCount === 1 ? '确认通过（仅审批）' : '批量通过（仅审批）');
+      : (totalCount === 1
+        ? (executeCount === 1 ? '确认通过并执行' : '确认通过（仅审批）')
+        : (executeCount === 0 ? '批量通过（仅审批）' : executeCount === totalCount ? '批量通过并执行' : '批量通过'));
     const confirmLabel = this.batchAction === 'reject'
       ? '确认驳回'
-      : '确认通过（仅审批）';
+      : executeCount === 0
+        ? '确认通过（仅审批）'
+        : executeCount === totalCount
+          ? '确认通过并执行'
+          : `确认通过（含 ${executeCount} 项执行）`;
     return html`
       <app-dialog .open=${true} .closable=${!this.batchLoading} .closeOnOverlay=${false} size="md" title=${dialogTitle} @app-dialog-close=${this._closeBatchDialog}>
         <div style="margin-bottom:var(--space-sm);font-size:var(--text-md);color:var(--text);">
           ${this.batchAction === 'approve'
-            ? html`共 <strong>${totalCount}</strong> 项 SQL 申请（仅审批，SQL 直连自动执行已下线）。`
+            ? html`共 <strong>${totalCount}</strong> 项 SQL 申请：仅审批 <strong>${approveOnlyCount}</strong> 项，审批并执行 <strong>${executeCount}</strong> 项。`
             : html`确认驳回以下 <strong>${totalCount}</strong> 项 SQL 申请？`}
         </div>
         ${this.batchSqlItems.length > 0 ? html`
@@ -1292,7 +1423,16 @@ export class ApprovalDashboard extends LitElement {
             ${this.batchSqlItems.map((item) => html`
               <li>
                 <strong>#${item.id}</strong> · ${item.target} ·
-                <span>${this.batchAction === 'reject' ? '驳回' : '仅审批不执行'}</span>
+                <span>${this.batchAction === 'reject' ? '驳回' : (item.executeAfterApprove ? '审批并执行' : '仅审批不执行')}</span>
+                ${this.batchAction === 'approve' ? html`
+                  <label style="margin-left:var(--space-sm);font-size:var(--text-xs);color:var(--muted);display:inline-flex;align-items:center;gap:4px;cursor:${item.executionEligible ? 'pointer' : 'not-allowed'};">
+                    <input type="checkbox" aria-label=${`审批 #${item.id} 后自动执行`}
+                      .checked=${item.executionEligible && item.executeAfterApprove}
+                      ?disabled=${this.batchLoading || !item.executionEligible}
+                      @change=${() => this._toggleBatchItemExecute(item.id)}>
+                    ${item.executionEligible ? '审批后自动执行' : '不支持工作台写入'}
+                  </label>
+                ` : nothing}
                 <div style="color:var(--muted);font-family:var(--mono);font-size:var(--text-xs);margin-top:2px;">${item.sqlSummary}</div>
               </li>
             `)}

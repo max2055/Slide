@@ -124,7 +124,7 @@ test('real pending approve without execute and reject persist correct states; cu
   await page.setViewportSize({ width: 390, height: 900 }); await capture(page, 'pending-390');
   await page.setViewportSize({ width: 1440, height: 900 });
   const card = view.locator('app-card.approval-card').filter({ has: page.getByRole('checkbox', { name: `选择审批 ${pendingId}` }) });
-  await expect(card.getByLabel('审批后自动执行')).toHaveCount(0);
+  await expect(card.getByLabel('审批后自动执行')).not.toBeChecked();
   await card.getByRole('button', { name: '通过', exact: true }).click();
   await view.locator('app-dialog').getByRole('textbox', { name: '审批备注' }).fill('MAX177 approve without execution');
   const result = page.waitForResponse(r => r.url().endsWith('/api/approval/batch-review') && r.request().method() === 'POST');

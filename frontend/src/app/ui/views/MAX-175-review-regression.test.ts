@@ -17,40 +17,36 @@ function deferred() {
 }
 afterEach(() => { document.body.replaceChildren(); history.replaceState({}, '', '/'); localStorage.removeItem('permissions'); vi.resetAllMocks(); });
 
-for (const boundary of ['capacity', 'history']) {
-  it.each(['switch', 'revoke', 'disconnect'])(`rejects ${boundary} body after headers, then %s`, async action => {
-    const el = document.createElement('instance-detail-page') as any;
-    document.body.append(el); await el.updateComplete;
-    el.instanceId = 1; el.activeTab = 'storage'; el.storageSection = 'capacity';
-    const body = deferred();
-    const json = vi.fn(() => body.promise);
-    authFetch.mockImplementation(async (url: string) => {
-      const history = url.includes('/history');
-      return { ok: true, status: 200, json: history === (boundary === 'history') ? json
-        : async () => history ? { history: [] } : { total_size_gb: 1 } };
-    });
-    const pending = el.loadTabData(); await settle();
-    expect(json).toHaveBeenCalledOnce(); // Both headers have arrived; only JSON is pending.
-    if (action === 'switch') { el.instanceId = 2; el._resetEvidence(); }
-    if (action === 'revoke') window.dispatchEvent(new CustomEvent('slide-permissions-loaded'));
-    if (action === 'disconnect') { el.remove(); el._resetEvidence(); }
-    body.resolve(boundary === 'history'
-      ? { history: [{ total_size_gb: 999, recorded_at: '2026-10-15T00:00:00Z' }] }
-      : { total_size_gb: 999, name: 'old-instance1' });
-    await pending;
-    expect(el.capacity).toBeNull();
-    expect(el.capHistory).toEqual({ time: [], size: [] });
+it.each(['switch', 'revoke', 'disconnect'])('rejects capacity body after headers, then %s', async action => {
+  const el = document.createElement('instance-detail-page') as any;
+  document.body.append(el); await el.updateComplete;
+  el.instanceId = 1; el.activeTab = 'storage'; el.storageSection = 'capacity';
+  const body = deferred();
+  const json = vi.fn(() => body.promise);
+  authFetch.mockImplementation(async (url: string) => {
+    expect(url).not.toContain('/capacity/history');
+    return { ok: true, status: 200, json };
   });
-}
+  const pending = el.loadTabData(); await settle();
+  expect(json).toHaveBeenCalledOnce(); // Headers have arrived; only JSON is pending.
+  if (action === 'switch') { el.instanceId = 2; el._resetEvidence(); }
+  if (action === 'revoke') window.dispatchEvent(new CustomEvent('slide-permissions-loaded'));
+  if (action === 'disconnect') { el.remove(); el._resetEvidence(); }
+  body.resolve({ total_size_gb: 999, name: 'old-instance1' });
+  await pending;
+  expect(el.capacity).toBeNull();
+});
 
-it('commits current capacity and history after both bodies finish', async () => {
+it('commits current capacity without requesting retired capacity history', async () => {
   const el = document.createElement('instance-detail-page') as any;
   el.instanceId = 1; el.activeTab = 'storage'; el.storageSection = 'capacity';
-  authFetch.mockImplementation(async (url: string) => ok(url.includes('/history')
-    ? { history: [{ total_size_gb: 42, recorded_at: '2026-10-15T00:00:00Z' }] }
-    : { total_size_gb: 42 }));
+  authFetch.mockImplementation(async (url: string) => {
+    expect(url).not.toContain('/capacity/history');
+    return ok({ total_size_gb: 42 });
+  });
   await el.loadTabData();
-  expect(el.capacity.total_size_gb).toBe(42); expect(el.capHistory.size).toEqual([42]);
+  expect(el.capacity.total_size_gb).toBe(42);
+  expect(authFetch).toHaveBeenCalledTimes(1);
 });
 
 async function mountServer() {

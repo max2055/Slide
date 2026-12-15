@@ -51,4 +51,13 @@ describe('slide_test_connection boundary scenarios', () => {
       errorCode: 'PLAINTEXT_CREDENTIAL_DENIED',
     });
   });
+
+  it('strips retired non-creatable database types from db_type enum', () => {
+    expect((testConnectionTool.parameters.properties as any).db_type.enum).toEqual([
+      'mysql',
+      'postgresql',
+      'oracle',
+      'dameng',
+    ]);
+  });
 });

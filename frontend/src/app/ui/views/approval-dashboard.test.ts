@@ -153,14 +153,113 @@ describe('approval dashboard visibility', () => {
     expect(subject.shadowRoot?.textContent).toContain('#agent-2 · 已通过');
   });
 
-  it('removes retired auto-execute checkbox and submits approve-only execute_ids=[] by default', async () => {
+  it('omits retired action-plan top banner and obsolete SQL auto-execute retirement copy', async () => {
+    authFetch.mockResolvedValueOnce(response({
+      items: [
+        { id: 10, kind: 'sql', instance_id: 7, db_type: 'mysql', sql_text: 'UPDATE orders SET status = 1 WHERE id = 1', risk_level: 'medium', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
+      ],
+    }));
+
+    const subject = document.createElement('approval-dashboard') as any;
+    document.body.append(subject);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await subject.updateComplete;
+
+    expect(subject.shadowRoot?.querySelector('a[href="/workbench?workspaceTab=actions"]')).toBeNull();
+    expect(subject.shadowRoot?.textContent).not.toContain('行动计划与独立审批');
+    expect(subject.shadowRoot?.textContent).not.toContain('SQL 直连自动执行已下线');
+  });
+
+  it.each(['mysql', 'postgresql', 'oracle', 'dameng'] as const)(
+    'supports safe approve-only default and single approve-and-execute for %s approvals',
+    async (dbType) => {
+      const pending = [
+        {
+          id: 21,
+          kind: 'sql',
+          instance_id: 7,
+          instance_name: `${dbType}-prod`,
+          db_type: dbType,
+          sql_text: 'UPDATE orders SET status = 1 WHERE id = 1',
+          risk_level: 'medium',
+          status: 'pending',
+          created_at: '2026-08-28T00:00:00.000Z',
+        },
+      ];
+      authFetch
+        .mockResolvedValueOnce(response({ items: pending }))
+        .mockResolvedValueOnce(response([{ id: 21, success: true }]))
+        .mockResolvedValueOnce(response({ items: pending }))
+        .mockResolvedValueOnce(response([{ id: 21, success: true, execution_result: { success: true, rowCount: 1 } }]))
+        .mockResolvedValueOnce(response({ items: [] }));
+
+      const subject = document.createElement('approval-dashboard') as any;
+      document.body.append(subject);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await subject.updateComplete;
+
+      const root = subject.shadowRoot as ShadowRoot;
+      const checkbox = root.querySelector<HTMLInputElement>('#exec-21')!;
+      expect(checkbox).not.toBeNull();
+      expect(checkbox.disabled).toBe(false);
+      // Safe default: unchecked (approve-only) until reviewer opts in.
+      expect(checkbox.checked).toBe(false);
+
+      const approveBtn = root.querySelector<HTMLButtonElement>('.approval-card .actions .btn-success')!;
+      expect(approveBtn.textContent?.trim()).toBe('通过');
+      approveBtn.click();
+      await subject.updateComplete;
+
+      let dialog = root.querySelector('app-dialog')!;
+      expect(dialog.getAttribute('title')).toBe('确认通过（仅审批）');
+      expect(dialog.textContent).toContain('共 1 项 SQL 申请：仅审批 1 项，审批并执行 0 项');
+      expect(dialog.textContent).toContain('确认通过（仅审批）');
+      dialog.querySelector<HTMLButtonElement>('.btn-success')!.click();
+      await vi.waitFor(() => expect(authFetch).toHaveBeenCalledTimes(3));
+      await vi.waitFor(() => expect(subject.loading).toBe(false));
+      await subject.updateComplete;
+      expect(JSON.parse(authFetch.mock.calls[1][1].body)).toMatchObject({
+        ids: [21],
+        action: 'approve',
+        execute_ids: [],
+      });
+
+      const execCheckbox = root.querySelector<HTMLInputElement>('#exec-21')!;
+      expect(execCheckbox).not.toBeNull();
+      expect(execCheckbox.checked).toBe(false);
+      execCheckbox.click();
+      await subject.updateComplete;
+      expect(execCheckbox.checked).toBe(true);
+
+      const execApproveBtn = root.querySelector<HTMLButtonElement>('.approval-card .actions .btn-success')!;
+      expect(execApproveBtn.textContent?.trim()).toBe('通过并执行');
+      execApproveBtn.click();
+      await subject.updateComplete;
+
+      dialog = root.querySelector('app-dialog')!;
+      expect(dialog.getAttribute('title')).toBe('确认通过并执行');
+      expect(dialog.textContent).toContain('共 1 项 SQL 申请：仅审批 0 项，审批并执行 1 项');
+      expect(dialog.textContent).toContain('审批并执行');
+      expect(dialog.textContent).toContain('确认通过并执行');
+      dialog.querySelector<HTMLButtonElement>('.btn-success')!.click();
+      await vi.waitFor(() => expect(authFetch.mock.calls.filter(([url]) => url === '/api/approval/batch-review')).toHaveLength(2));
+      expect(JSON.parse(authFetch.mock.calls[3][1].body)).toMatchObject({
+        ids: [21],
+        action: 'approve',
+        execute_ids: [21],
+      });
+    },
+  );
+
+  it('supports mixed batch execute_ids selection, dialog toggle, and disables legacy non-writable drivers', async () => {
     const pending = [
-      { id: 10, kind: 'sql', instance_id: 7, sql_text: 'UPDATE orders SET status = 1 WHERE id = 1', risk_level: 'medium', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
-      { id: 11, kind: 'sql', instance_id: 8, sql_text: 'DELETE FROM archive WHERE id = 2', risk_level: 'high', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
+      { id: 10, kind: 'sql', instance_id: 7, db_type: 'mysql', sql_text: 'UPDATE orders SET status = 1 WHERE id = 1', risk_level: 'medium', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
+      { id: 11, kind: 'sql', instance_id: 8, db_type: 'postgresql', sql_text: 'DELETE FROM archive WHERE id = 2', risk_level: 'high', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
+      { id: 12, kind: 'sql', instance_id: 9, db_type: 'mongodb', sql_text: 'db.logs.deleteMany({})', risk_level: 'high', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
     ];
     authFetch
       .mockResolvedValueOnce(response({ items: pending }))
-      .mockResolvedValueOnce(response([{ id: 10, success: true }, { id: 11, success: true }]))
+      .mockResolvedValueOnce(response([{ id: 10, success: true }, { id: 11, success: true }, { id: 12, success: true }]))
       .mockResolvedValueOnce(response({ items: [] }));
 
     const subject = document.createElement('approval-dashboard') as any;
@@ -168,28 +267,132 @@ describe('approval dashboard visibility', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     await subject.updateComplete;
 
-    expect(subject.shadowRoot?.querySelector('input[id^="exec-"]')).toBeNull();
-    expect(subject.shadowRoot?.textContent).not.toContain('审批后自动执行');
-    expect(subject.shadowRoot?.textContent).toContain('SQL 直连自动执行已下线');
+    const root = subject.shadowRoot as ShadowRoot;
+    expect(root.querySelector<HTMLInputElement>('#exec-12')!.disabled).toBe(true);
+    expect(root.textContent).toContain('当前数据库类型不支持工作台写入');
 
-    subject._openBatchDialog([10, 11], 'approve');
+    // Select all 3 items and open batch "通过并执行 (2)" (only mysql + postgresql eligible).
+    root.querySelectorAll<HTMLInputElement>('input[aria-label^="选择审批"]').forEach((input) => input.click());
+    await subject.updateComplete;
+    const batchExecBtn = [...root.querySelectorAll<HTMLButtonElement>('.batch-bar button')]
+      .find((btn) => btn.textContent?.includes('通过并执行'))!;
+    expect(batchExecBtn.textContent).toContain('通过并执行 (2)');
+    batchExecBtn.click();
     await subject.updateComplete;
 
-    const dialog = subject.shadowRoot?.querySelector('app-dialog');
-    expect(dialog?.textContent).toContain('共 2 项 SQL 申请（仅审批，SQL 直连自动执行已下线）');
-    expect(dialog?.textContent).toContain('#10');
-    expect(dialog?.textContent).toContain('#11');
-    expect(dialog?.textContent).toContain('仅审批不执行');
-    expect(dialog?.textContent).not.toContain('审批并自动执行');
-    expect(dialog?.textContent).toContain('确认通过（仅审批）');
+    const dialog = root.querySelector('app-dialog')!;
+    expect(dialog.textContent).toContain('共 3 项 SQL 申请：仅审批 1 项，审批并执行 2 项');
+    expect(dialog.textContent).toContain('确认通过（含 2 项执行）');
+
+    // Uncheck #11 inside confirmation dialog to switch to execute only #10.
+    const item11Checkbox = dialog.querySelector<HTMLInputElement>('input[aria-label="审批 #11 后自动执行"]')!;
+    expect(item11Checkbox.checked).toBe(true);
+    item11Checkbox.click();
+    await subject.updateComplete;
+    expect(dialog.textContent).toContain('共 3 项 SQL 申请：仅审批 2 项，审批并执行 1 项');
+    expect(dialog.textContent).toContain('确认通过（含 1 项执行）');
 
     await subject._confirmBatch();
     const submission = authFetch.mock.calls.find(([url]) => url === '/api/approval/batch-review');
     expect(JSON.parse(submission![1].body)).toMatchObject({
-      ids: [10, 11],
+      ids: [10, 11, 12],
       action: 'approve',
-      execute_ids: [],
+      execute_ids: [10],
     });
+  });
+
+  it('handles SQL_WORKBENCH_WRITE_DISABLED (403) and lets reviewer switch to approve-only', async () => {
+    const pending = [
+      { id: 30, kind: 'sql', instance_id: 7, db_type: 'mysql', sql_text: 'UPDATE cfg SET v = 2 WHERE id = 1', risk_level: 'medium', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
+    ];
+    authFetch
+      .mockResolvedValueOnce(response({ items: pending }))
+      .mockResolvedValueOnce(response({
+        reasonCode: 'SQL_WORKBENCH_WRITE_DISABLED',
+        error: '当前数据库类型（mysql）尚未开放工作台写入，拒绝执行审批单 #30',
+      }, false, 403))
+      .mockResolvedValueOnce(response([{ id: 30, success: true }]))
+      .mockResolvedValueOnce(response({ items: [] }));
+
+    const subject = document.createElement('approval-dashboard') as any;
+    document.body.append(subject);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await subject.updateComplete;
+
+    const root = subject.shadowRoot as ShadowRoot;
+    root.querySelector<HTMLInputElement>('#exec-30')!.click();
+    await subject.updateComplete;
+    root.querySelector<HTMLButtonElement>('.approval-card .actions .btn-success')!.click();
+    await subject.updateComplete;
+
+    await subject._confirmBatch();
+    await subject.updateComplete;
+
+    const dialog = root.querySelector('app-dialog')!;
+    const alert = dialog.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toContain('当前数据库类型（mysql）尚未开放工作台写入，拒绝执行审批单 #30');
+    expect(alert.textContent).toContain('取消勾选「审批后自动执行」');
+    expect(alert.textContent).not.toContain('SQL 直连自动执行已下线');
+
+    // Uncheck execution inside dialog and retry approve-only.
+    dialog.querySelector<HTMLInputElement>('input[aria-label="审批 #30 后自动执行"]')!.click();
+    await subject.updateComplete;
+    await subject._confirmBatch();
+    await subject.updateComplete;
+
+    const batchCalls = authFetch.mock.calls.filter(([url]) => url === '/api/approval/batch-review');
+    expect(batchCalls).toHaveLength(2);
+    expect(JSON.parse(batchCalls[0][1].body).execute_ids).toEqual([30]);
+    expect(JSON.parse(batchCalls[1][1].body).execute_ids).toEqual([]);
+    expect(root.querySelector('app-dialog')).toBeNull();
+  });
+
+  it('surfaces audit writeback failure and unknown execution receipts without silently closing', async () => {
+    const pending = [
+      { id: 41, kind: 'sql', instance_id: 7, db_type: 'mysql', sql_text: 'UPDATE t SET a = 1', risk_level: 'high', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
+      { id: 42, kind: 'sql', instance_id: 7, db_type: 'oracle', sql_text: 'UPDATE t SET a = 2', risk_level: 'high', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
+      { id: 43, kind: 'sql', instance_id: 7, db_type: 'dameng', sql_text: 'UPDATE t SET a = 3', risk_level: 'high', status: 'pending', created_at: '2026-08-28T00:00:00.000Z' },
+    ];
+    authFetch
+      .mockResolvedValueOnce(response({ items: pending }))
+      .mockResolvedValueOnce(response([
+        {
+          id: 41,
+          success: true,
+          auditStatus: 'failed',
+          auditError: 'approved:EVENT_WRITE_FAILED',
+          execution_result: { success: true, auditStatus: 'failed', reconciliationRequired: true },
+        },
+        {
+          id: 42,
+          success: false,
+          error: 'SQL_OUTCOME_REQUIRES_RECONCILIATION',
+          execution_result: { success: false, executionState: 'unknown', retryable: false },
+        },
+        {
+          id: 43,
+          success: false,
+          error: 'SQL_WORKBENCH_WRITE_DISABLED',
+          execution_result: { success: false, executionState: 'not_started', retryable: false, error: 'SQL_WORKBENCH_WRITE_DISABLED' },
+        },
+      ]))
+      .mockResolvedValueOnce(response({ items: [] }));
+
+    const subject = document.createElement('approval-dashboard') as any;
+    document.body.append(subject);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await subject.updateComplete;
+
+    subject._openBatchDialog([41, 42, 43], 'approve', true);
+    await subject.updateComplete;
+    await subject._confirmBatch();
+    await subject.updateComplete;
+
+    const statusText = subject.shadowRoot?.querySelector('app-dialog [role="status"]')?.textContent ?? '';
+    expect(statusText).toContain('#41 · 已完成（审计写入失败，需人工对账，请勿重试）');
+    expect(statusText).toContain('approved:EVENT_WRITE_FAILED');
+    expect(statusText).toContain('#42 · 执行结果未知（SQL 可能已提交，请勿重试');
+    expect(statusText).toContain('#43 · 未完成 · 当前实例未开放 SQL 工作台写入');
   });
 
   it('shows both SQL batch outcomes and refreshes while keeping the receipt available', async () => {

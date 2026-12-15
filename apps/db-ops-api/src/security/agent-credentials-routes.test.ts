@@ -10,7 +10,7 @@ import { dbConnection } from '../db-connection.js';
 beforeEach(() => vi.stubEnv('ENCRYPTION_KEY', '0123456789abcdef0123456789abcdef'));
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
-async function request(secret: unknown) {
+async function request(secret: unknown, toolName = 'slide_update_db_config') {
   const app = Fastify();
   await registerAgentToolApprovalRoutes(app, async (req) => {
     (req as any).user = {
@@ -20,7 +20,7 @@ async function request(secret: unknown) {
   });
   try {
     return await app.inject({ method: 'POST', url: '/api/agent/credentials',
-      payload: { toolName: 'slide_add_database', secret } });
+      payload: { toolName, secret } });
   } finally {
     await app.close();
   }
@@ -41,11 +41,19 @@ describe('Credential creation input and failure boundary', () => {
     const secret = 'x'.repeat(16_384);
     const response = await request(secret);
     expect(response.statusCode).toBe(201);
-    expect(response.json()).toMatchObject({ credentialRef: expect.any(String), toolName: 'slide_add_database', expiresAt: expect.any(String) });
+    expect(response.json()).toMatchObject({ credentialRef: expect.any(String), toolName: 'slide_update_db_config', expiresAt: expect.any(String) });
     expect(execute).toHaveBeenCalledOnce();
     const values = execute.mock.calls[0][1];
     expect(values[3]).not.toBe(secret);
     expect(response.body).not.toContain(secret);
+  });
+
+  it.each(['slide_add_database', 'slide_add_database_batch', 'slide_test_connection'])('rejects credential issuance for retired internal tool %s', async (retiredTool) => {
+    const pool = vi.spyOn(dbConnection, 'getPool').mockImplementation(() => { throw new Error('must not access storage'); });
+    const response = await request('synthetic-secret', retiredTool);
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({ reasonCode: 'TOOL_NOT_AVAILABLE' });
+    expect(pool).not.toHaveBeenCalled();
   });
 
   it.each(['unavailable', 'database failure', 'zero rows'])('returns a stable sanitized service error: %s', async (failure) => {

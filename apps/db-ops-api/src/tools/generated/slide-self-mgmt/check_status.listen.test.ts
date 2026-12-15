@@ -6,7 +6,13 @@ vi.mock('../../catalog.js', () => ({ toolCatalog: { register: vi.fn() } }));
 vi.mock('../../../database-service.js', () => ({ databaseService: {} }));
 vi.mock('../../../db-connection.js', () => ({ dbConnection: { isConnected: () => false, getPool: () => null } }));
 vi.mock('../../../instance-database-service.js', () => ({ instanceDatabaseService: {} }));
-vi.mock('../../../llm/provider-catalog.js', () => ({ getAllProviders: () => [] }));
+vi.mock('../../../llm-database-service.js', () => ({
+  llmDatabaseService: {
+    getAllProviders: async () => [],
+    getSceneBindings: async () => [],
+    getProviderApiKey: async () => null,
+  },
+}));
 
 import { bindApiListener, noteApiBoundAddress, resetRecordedApiBind } from '../../../config/api-listen.js';
 import { checkStatusTool } from './check_status.js';

@@ -9,7 +9,7 @@ import { registerAgentToolApprovalRoutes } from './agent-tool-approval-routes.js
 import { registerHttpSecurity } from './http-security.js';
 
 const cases = [
-  ['/api/agent/credentials', { toolName: 'slide_add_database', secret: 'synthetic-secret' }, 'CREDENTIAL_REFERENCE_CREATE_FAILED'],
+  ['/api/agent/credentials', { toolName: 'slide_update_db_config', secret: 'synthetic-secret' }, 'CREDENTIAL_REFERENCE_CREATE_FAILED'],
   ['/api/agent/approvals', { toolName: 'execute_code', args: { runtime: 'shell', code: 'curl https://example.com' } }, 'AGENT_APPROVAL_SUBMIT_FAILED'],
   ['/api/agent/approvals/1/review', { action: 'approve' }, 'AGENT_APPROVAL_REVIEW_FAILED'],
   ['/api/agent/approvals/batch-review', { toolName: 'execute_code', action: 'reject' }, 'AGENT_APPROVAL_BATCH_REVIEW_FAILED'],

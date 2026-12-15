@@ -392,4 +392,28 @@ describe('#382 frontmatter loader regression', () => {
       expect(entry?.security?.trusted).toBe(true);
     }
   });
+
+  it('loads all 4 generated built-in skills without deleted tools, internal completion tool, or legacy metric IDs', async () => {
+    const generatedRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), 'generated');
+    const entries = await loadSkillsFromDirectory(generatedRoot, { source: 'bundled' });
+    const names = entries.map((entry) => entry.skill.name).sort();
+    expect(names).toEqual(['alert-rca', 'check_health', 'fault-diagnosis', 'topsql-analysis']);
+    const forbidden = [
+      /\bcheck_health_health\b/,
+      /\bcheck_health_metrics\b/,
+      /\bcheck_health_instance\b/,
+      /\bslide_complete_analysis\b/,
+      /\bslow_queries\b/,
+      /\bqps\b/i,
+      /\bcpu_usage\b/,
+    ];
+    for (const entry of entries) {
+      const body = entry.skill.source ?? '';
+      expect(body).toContain('query_metrics');
+      expect(body).toContain("mode='discover'");
+      for (const pattern of forbidden) {
+        expect(body, `${entry.skill.name} must not match ${pattern}`).not.toMatch(pattern);
+      }
+    }
+  });
 });

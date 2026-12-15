@@ -273,4 +273,36 @@ describe('resource overview under the HertzBeat monitoring cutover', () => {
     expect(response.statusCode).toBe(403);
     expect(response.json()).toEqual({ error: 'POLICY_FORBIDDEN' });
   });
+
+  it('accepts hyphenated HertzBeat metricIds and propagates upstream unavailability on /observations', async () => {
+    const app = Fastify(); apps.push(app);
+    const observations = vi.fn(async () => [{
+      resource: { type: 'server' as const, id: 2 },
+      metricId: 'linux.disk.usage-by-mount',
+      dimensions: { mounted: '/' },
+      value: 51,
+      observedAt: new Date('2026-12-15T10:00:00.000Z'),
+      validUntil: new Date('2026-12-15T10:03:00.000Z'),
+      quality: 'good' as const,
+      source: 'hertzbeat',
+    }]);
+    const service = new ResourceDiagnosticService({
+      list: async () => [], detail: async () => null, observations, relations: async () => [], alerts: async () => [],
+    });
+    await registerResourceRoutes(app, async request => { Object.assign(request, { user: actor }); }, service);
+
+    const ok = await app.inject('/api/resources/server/2/observations?metricIds=linux.disk.usage-by-mount,linux.cpu.usage');
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().observations).toHaveLength(1);
+    expect(observations).toHaveBeenCalledWith(
+      { type: 'server', id: 2 },
+      actor,
+      { metricIds: ['linux.disk.usage-by-mount', 'linux.cpu.usage'], limit: 200 },
+    );
+
+    observations.mockRejectedValueOnce(new Error('HERTZBEAT_MONITORING_UNAVAILABLE'));
+    const failed = await app.inject('/api/resources/server/2/observations');
+    expect(failed.statusCode).toBe(500);
+    expect(failed.json()).toEqual({ error: 'HERTZBEAT_MONITORING_UNAVAILABLE' });
+  });
 });

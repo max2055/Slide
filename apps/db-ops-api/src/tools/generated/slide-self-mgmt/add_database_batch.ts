@@ -39,7 +39,7 @@ type BatchData = {
 
 export const addDatabaseBatchTool: AnyAgentTool = {
   name: 'slide_add_database_batch',
-  description: '批量纳管数据库实例，逐项返回创建、已存在、失败或尚未执行的取消结果；单项失败不会中断其他实例，未执行的取消不计入失败',
+  description: '批量纳管数据库实例（已退役：请从 Slide 数据库资源表单新增实例），逐项返回创建、已存在、失败或尚未执行的取消结果；单项失败不会中断其他实例，未执行的取消不计入失败',
   parameters: {
     type: 'object',
     properties: {
@@ -49,7 +49,11 @@ export const addDatabaseBatchTool: AnyAgentTool = {
         items: {
           type: 'object',
           properties: {
-            db_type: { type: 'string', description: '数据库类型' },
+            db_type: {
+              type: 'string',
+              enum: ['mysql', 'postgresql', 'oracle', 'dameng'],
+              description: '数据库类型：mysql, postgresql, oracle, dameng',
+            },
             name: { type: 'string', description: '实例名称（可选）' },
             host: { type: 'string', description: '数据库主机地址' },
             port: { type: 'number', description: '数据库端口' },

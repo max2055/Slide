@@ -49,6 +49,15 @@ describe('slide_add_database_batch', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  it('exposes only creatable database types in item db_type enum', () => {
+    expect((addDatabaseBatchTool.parameters.properties as any).databases.items.properties.db_type.enum).toEqual([
+      'mysql',
+      'postgresql',
+      'oracle',
+      'dameng',
+    ]);
+  });
+
   it('contains an unexpected item exception and continues the batch', async () => {
     vi.spyOn(addDatabaseTool, 'handler')
       .mockRejectedValueOnce(new Error('database service unavailable'))

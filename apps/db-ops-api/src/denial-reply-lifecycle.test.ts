@@ -98,23 +98,28 @@ const alertPage = { items: [], total: 0, unread: 0, critical: 0, warning: 0, res
 const completedAnalysis = { id: 9, instance_id: 25, status: 'completed', analysis_type: 'fault_diagnosis' };
 const completedSqlAudit = { ...completedAnalysis, analysis_type: 'sql_audit' };
 
-it('returns scoped dashboard capacity JSON and preserves zero coverage for an unknown sample', async () => {
+it('returns scoped dashboard capacity JSON with truthful unavailable state when HertzBeat is unconfigured', async () => {
   const { fastify, send } = await setup();
-  const execute = vi.fn()
-    .mockResolvedValueOnce([[{ time_bucket: '2026-01-01 01:00:00', total_size_gb: null, observed_at: '2026-01-01 01:03:00', instance_count: 0 }]])
-    .mockResolvedValueOnce([[{ current_total: null }]]);
+  const execute = vi.fn();
   registerInline({ fastify, verifyToken, getAccessibleInstanceIds, hasInstanceAccess,
+    readHertzBeatConnection: () => null,
     dbConnection: { getPool: () => ({ execute }) },
   }, "  fastify.get('/api/dashboard/capacity-trend'");
   await withBoundedHttp(fastify, async signal => {
     const origin = await fastify.listen({ host: '127.0.0.1', port: 0 });
     const response = await fetch(`${origin}/api/dashboard/capacity-trend?instance_id=25&hours=24`, { signal });
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ current_total_gb: 0, trend: [{
-      time: '2026-01-01 01:00:00', total_size_gb: null, observed_at: '2026-01-01 01:03:00', instance_count: 0,
-    }] });
-    expect(execute).toHaveBeenCalledTimes(2);
-    expect(execute.mock.calls[0][1]).toEqual([24, 25]);
+    expect(await response.json()).toEqual({
+      source: 'hertzbeat',
+      status: 'unavailable',
+      available: false,
+      reason: 'HERTZBEAT_NOT_CONFIGURED',
+      current_total_gb: null,
+      sampled_instance_count: 0,
+      expected_instance_count: 1,
+      trend: [],
+    });
+    expect(execute).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledTimes(1);
   });
 });

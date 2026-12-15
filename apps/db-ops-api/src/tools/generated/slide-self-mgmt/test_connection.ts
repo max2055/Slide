@@ -23,8 +23,8 @@ export const testConnectionTool: AnyAgentTool = {
       },
       db_type: {
         type: 'string',
-        enum: ['mysql', 'postgresql', 'mongodb', 'redis', 'elasticsearch', 'dameng', 'oracle'],
-        description: '数据库类型（用于直接连接测试）',
+        enum: ['mysql', 'postgresql', 'oracle', 'dameng'],
+        description: '数据库类型：mysql, postgresql, oracle, dameng（用于直接连接测试）',
       },
       host: {
         type: 'string',
