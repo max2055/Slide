@@ -550,3 +550,80 @@ it('R13-3: expired successful receipt S-C and unclassified expired items stay ex
   expect(view.querySelector('[aria-label="原失败证据 f-struct"]')).not.toBeNull();
   expect(view.querySelector('[aria-label="复测证据 p-a"]')).not.toBeNull();
 });
+
+it('auto-prefills recovery close fields from Tab-2 recovered retest receipt without manual UUID typing', async () => {
+  vi.mocked(investigationApi).mockResolvedValueOnce({ items: [], nextBefore: null });
+  const future = new Date(Date.now() + 3600_000).toISOString();
+  const view = new InvestigationFeedback();
+  view.investigationId = 'one';
+  view.resultId = 'result-one';
+  view.resultVersion = 1;
+  view.investigationVersion = 5;
+  view.evidence = [
+    { id: 'ev-retest-1', investigationId: 'one', requestId: 'q', runId: 'run', source: 'retest', summary: '复测恢复采样', resources: [], observedFrom: '2026-12-15T01:00:00.000Z', observedTo: '2026-12-15T01:05:00.000Z', collectedAt: '2026-12-15T01:05:00.000Z', contentHash: 'a'.repeat(64), expiresAt: future, status: 'available' },
+  ];
+  view.prefill = {
+    token: 1,
+    kind: 'close',
+    problemStatus: 'resolved',
+    evidenceId: 'ev-retest-1',
+    from: '2026-12-15T01:00:00.000Z',
+    to: '2026-12-15T01:05:00.000Z',
+    disposalOperationId: 'op-sql-77',
+  };
+  document.body.append(view);
+  await view.updateComplete;
+  await Promise.resolve();
+  await view.updateComplete;
+
+  expect((view as any).kind).toBe('close');
+  expect((view as any).problemStatus).toBe('resolved');
+  expect(view.querySelector<HTMLSelectElement>('[aria-label="验证证据"]')?.value).toBe('ev-retest-1');
+  expect(view.querySelector<HTMLInputElement>('[aria-label="验证方法"]')?.value).toContain('op-sql-77');
+  expect(view.querySelector('textarea')?.value).toContain('ev-retest-1');
+
+  vi.mocked(investigationApi).mockResolvedValueOnce(record);
+  await (view as any).submit();
+  const body = JSON.parse(vi.mocked(investigationApi).mock.calls.at(-1)![1]!.body as string);
+  expect(body).toMatchObject({
+    kind: 'close',
+    problemStatus: 'resolved',
+    expectedVersion: 5,
+    verification: {
+      evidenceIds: ['ev-retest-1'],
+      from: '2026-12-15T01:00:00.000Z',
+      to: '2026-12-15T01:05:00.000Z',
+    },
+  });
+});
+
+it('allows direct lifecycle close without a result via PATCH while rejecting resolved without a result', async () => {
+  vi.mocked(investigationApi).mockResolvedValueOnce({ items: [], nextBefore: null });
+  const view = new InvestigationFeedback();
+  view.investigationId = 'no-result-inv';
+  view.resultId = '';
+  view.resultVersion = 0;
+  view.investigationVersion = 3;
+  document.body.append(view);
+  await view.updateComplete;
+  await Promise.resolve();
+  await view.updateComplete;
+
+  (view as any).kind = 'close';
+  (view as any).problemStatus = 'resolved';
+  await view.updateComplete;
+  const callsBefore = vi.mocked(investigationApi).mock.calls.length;
+  await (view as any).submit();
+  await view.updateComplete;
+  expect(vi.mocked(investigationApi).mock.calls.length).toBe(callsBefore);
+  expect(view.querySelector('[role=alert]')?.textContent).toContain('尚无已保存分析结果');
+
+  (view as any).problemStatus = 'unconfirmed';
+  await view.updateComplete;
+  vi.mocked(investigationApi).mockResolvedValueOnce({ id: 'no-result-inv', version: 4, lifecycle: 'closed' });
+  await (view as any).submit();
+  const lastCall = vi.mocked(investigationApi).mock.calls.at(-1)!;
+  expect(lastCall[0]).toBe('/no-result-inv');
+  expect(lastCall[1]?.method).toBe('PATCH');
+  expect(JSON.parse(String(lastCall[1]?.body))).toEqual({ expectedVersion: 3, lifecycle: 'closed' });
+});

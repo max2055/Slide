@@ -124,6 +124,7 @@ export const DEFAULT_TAB_OPTIONS: Tab[] = [
 ];
 
 export const TAB_REQUIRED_PERMISSIONS: Partial<Record<Tab, string>> = {
+  'chat': 'chat:view',
   'operations-knowledge': 'operations:cases:view',
   'operations-actions': 'operations:actions:view',
   // Slide tabs — require specific permission codes

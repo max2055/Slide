@@ -1,7 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { authFetch } from '../../../api/index.ts';
 import { WorkbenchPage } from './workbench.ts';
-vi.mock('../../../api/index.ts',()=>({authFetch:vi.fn(async()=>({ok:true,status:200,json:async()=>({items:[],partial:false,nextCursor:null})}))}));
+vi.mock('../../../api/index.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../api/index.ts')>();
+  return {
+    ...actual,
+    authFetch: vi.fn(async()=>({ok:true,status:200,json:async()=>({items:[],partial:false,nextCursor:null})})),
+  };
+});
 afterEach(()=>{ document.body.replaceChildren();vi.mocked(authFetch).mockClear();history.replaceState({},'','/'); });
 async function mount(path:string, permissions:string[]) {
   history.replaceState({},'',path);
@@ -91,5 +97,122 @@ it('renders investigation list subjects and outcome states from the authorized l
       expect(row('active')?.cells[0].textContent).toContain('服务器 #9');
       expect(row('active')?.cells[0].textContent).not.toContain('#22899');
     });
+  });
+});
+
+it('renders /workbench On-Duty Home with expanded attention, live HertzBeat alerts, zero legacy alert 404s, and quick-launch flow', async () => {
+  const now = Date.now();
+  const hbItems = [{
+    id: 42,
+    kind: 'alert',
+    status: 'firing',
+    severity: 'critical',
+    title: 'MySQL 主库锁等待飙升',
+    resource: { type: 'instance', id: 7 },
+    startedAt: now - 300_000,
+    endedAt: null,
+    lastSeenAt: now,
+  }];
+  const hbInvestigationId = '11111111-1111-4111-8111-111111111142';
+  await vi.mocked(authFetch).withImplementation(async (url, init) => {
+    const text = String(url);
+    if (text.startsWith('/api/monitoring/hertzbeat/events/alert/42/investigation') && init?.method === 'POST') {
+      return { ok: true, status: 202, json: async () => ({ investigationId: hbInvestigationId }) } as Response;
+    }
+    if (text.startsWith('/api/monitoring/hertzbeat/events?')) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({ enabled: true, upstreamStatus: 'fresh', lastSuccessAt: now, items: hbItems, total: 1, nextOffset: null }),
+      } as Response;
+    }
+    if (text.startsWith(`/api/investigations/${hbInvestigationId}`) && !text.includes('/results') && !text.includes('/evidence') && !text.includes('/history')) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          id: hbInvestigationId, title: 'MySQL 主库锁等待飙升', goal: '排查锁等待',
+          version: 1, lifecycle: 'open', problemStatus: 'unconfirmed',
+          resources: [{ type: 'instance', id: 7, role: 'primary' }],
+          createdAt: '2026-12-15T10:00:00.000Z', updatedAt: '2026-12-15T10:05:00.000Z',
+        }),
+      } as Response;
+    }
+    if (text.startsWith('/api/investigations/attention')) {
+      return { ok: true, status: 200, json: async () => ({ items: [], partial: false, nextCursor: null }) } as Response;
+    }
+    return { ok: true, status: 200, json: async () => ({ items: [], partial: false, nextCursor: null }) } as Response;
+  }, async () => {
+    const page = await mount('/workbench', ['chat:view', 'alert:view', 'instance:query']);
+    expect(page.querySelector('h1')?.textContent).toContain('运维工作台');
+    // Expanded by default (not hidden inside collapsed <details>)
+    const attention = page.querySelector('investigation-attention');
+    expect(attention).not.toBeNull();
+    expect(attention?.closest('details')).toBeNull();
+    expect(page.querySelector('workbench-event-queue')).toBeNull();
+    expect(page.querySelector('workbench-active-alerts')).not.toBeNull();
+    expect(page.querySelector('a[href="/events?view=active"]')).not.toBeNull();
+    expect(page.querySelector('a[href="/sql-console"]')).not.toBeNull();
+
+    // Primary CTA opens canonical <investigation-create>
+    const createBtn = [...page.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('新建调查'))!;
+    expect(createBtn).toBeTruthy();
+    createBtn.click();
+    await page.updateComplete;
+    expect((page.querySelector('investigation-create') as any)?.open).toBe(true);
+
+    // Wait for HertzBeat active alerts to render
+    const alertsEl = page.querySelector('workbench-active-alerts')!;
+    const alertsRoot = alertsEl.shadowRoot!;
+    await vi.waitFor(() => expect(alertsRoot.textContent).toContain('MySQL 主库锁等待飙升'));
+    const viewEventHref = [...alertsRoot.querySelectorAll('a')].find(a => a.textContent?.trim() === '查看事件')?.getAttribute('href');
+    expect(viewEventHref).toMatch(/^\/events\?view=active&hertzbeat=alert(?:%3A|:)42/);
+
+    // Zero calls to retired legacy alert endpoints
+    const urls = vi.mocked(authFetch).mock.calls.map(([u]) => String(u));
+    expect(urls.some(u => u.includes('/api/alerts/events'))).toBe(false);
+    expect(urls.some(u => u.includes('/api/metrics/template-events'))).toBe(false);
+    expect(urls.some(u => u.includes('/api/monitoring/hertzbeat/events?kind=alert&limit=6&offset=0&status=open'))).toBe(true);
+
+    // One-click 发起调查 launches investigation and navigates to /workbench?investigation=<uuid>
+    const launchBtn = [...alertsRoot.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === '发起调查')!;
+    launchBtn.click();
+    await vi.waitFor(() => expect(new URL(location.href).searchParams.get('investigation')).toBe(hbInvestigationId));
+    expect(page.querySelector('investigations-page')).not.toBeNull();
+
+    // Sidebar reset (push clean /workbench + popstate) returns to On-Duty Home without firing a stray list GET
+    vi.mocked(authFetch).mockClear();
+    history.pushState({}, '', '/workbench');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await page.updateComplete;
+    expect(page.querySelector('investigation-attention')).not.toBeNull();
+    expect(page.querySelector('investigations-page')).toBeNull();
+    expect(vi.mocked(authFetch).mock.calls.some(([u]) => String(u).startsWith('/api/investigations?'))).toBe(false);
+  });
+});
+
+it('omits HertzBeat active alerts widget when user lacks alert:view', async () => {
+  const page = await mount('/workbench', ['chat:view']);
+  expect(page.querySelector('workbench-active-alerts')).toBeNull();
+  const urls = vi.mocked(authFetch).mock.calls.map(([u]) => String(u));
+  expect(urls.some(u => u.includes('/api/monitoring/hertzbeat/events'))).toBe(false);
+});
+
+it('displays unified HertzBeat source events in the investigation list and hides them without alert:view', async () => {
+  const items = [{
+    id: 'hb-list-1', title: 'HertzBeat 告警调查', lifecycle: 'open',
+    createdAt: '2026-12-15T00:00:00Z', updatedAt: '2026-12-15T01:00:00Z',
+    resources: [{ type: 'instance', id: 7, role: 'primary' }],
+    hertzBeatSource: { eventId: 'alert:42', returnTo: '/events?view=active&hertzbeat=alert:42', members: [{ id: 'alert:42', title: '连接池耗尽' }] },
+    latestOutcome: null,
+  }];
+  await vi.mocked(authFetch).withImplementation(async () => ({
+    ok: true, status: 200, json: async () => ({ items, authorizedCounts: { total: 1 }, nextCursor: null }),
+  }) as Response, async () => {
+    const page = await mount('/workbench?workspaceTab=investigations', ['chat:view', 'alert:view']);
+    const list = page.querySelector('investigations-page')!;
+    const row = () => list.querySelector('[data-investigation="hb-list-1"]')?.closest('tr');
+    await vi.waitFor(() => expect(row()).toBeTruthy());
+    expect(row()?.cells[0].textContent).toContain('告警 #42');
+    page.permissions = new Set(['chat:view']);
+    await vi.waitFor(() => expect(row()?.cells[0].textContent).not.toContain('告警 #42'));
   });
 });

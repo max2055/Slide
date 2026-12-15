@@ -223,3 +223,21 @@ it('reconciles stale pre-request prose in handoffText when execution.dispatchSta
   expect(missingText).toContain('无法确认是否已发送模型请求');
   expect(missingText).not.toContain('模型请求未发送');
 });
+
+it('includes unified HertzBeat and legacy source events plus safe returnTo in handoffText', () => {
+  const withSources: any = {
+    ...detail,
+    sourceEventIds: [901],
+    context: { hertzbeatEventIds: ['alert:77'] },
+    hertzBeatSource: {
+      eventId: 'alert:42',
+      returnTo: '/events?view=active&hertzbeat=alert:42',
+      members: [{ id: 'alert:42', title: '连接数异常' }],
+    },
+  };
+  const text = handoffText(withSources, result);
+  expect(text).toContain('告警 #42');
+  expect(text).toContain('告警 #77');
+  expect(text).toContain('#901');
+  expect(text).toContain('/events?view=active&hertzbeat=alert:42');
+});

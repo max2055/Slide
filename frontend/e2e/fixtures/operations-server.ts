@@ -82,7 +82,7 @@ export async function startOperationsServer() {
     const adapter=new ActionEvidenceAdapter(definition,{history:async(from)=>Array.from({length:13},(_,i)=>sample(Date.parse(from)+i*10000,true)),sample:async()=>sample(clock)});
     let trusted: any;
     const composition=createOperationsComposition(()=>f.pool,{jwtSecret:f.secret,
-      env:{OPERATIONS_ACTION_PLANS_ENABLED:'true',OPERATIONS_ACTION_DISPATCH_ENABLED:'true',OPERATIONS_CASES_ENABLED:'true'},
+      env:{OPERATIONS_ACTION_PLANS_ENABLED:'true',OPERATIONS_ACTION_DISPATCH_ENABLED:'true',OPERATIONS_CASES_ENABLED:'true',OPERATIONS_ALLOW_DEMO_ACTION:'true'},
       actionEnvironment:{validate:async(_c,content)=>{
         if(content.target.id!==501 || content.tool.hash!=='a'.repeat(64) || content.parameters.unit!=='slide-action-demo.service')throw new OperationsError('OPERATIONS_PRECONDITION_FAILED');
       },proposal:async targetId=>{if(targetId!==501)throw new OperationsError('OPERATIONS_PRECONDITION_FAILED');return {...trusted,validUntil:new Date(Date.now()+1800000).toISOString()};}},

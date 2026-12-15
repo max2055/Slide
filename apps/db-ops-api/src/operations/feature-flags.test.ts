@@ -24,5 +24,28 @@ describe('operations feature gates', () => {
       operationsFlags({ NODE_ENV: 'production', OPERATIONS_ALLOW_DEMO_ACTION: 'true' }),
       'restart_demo_service',
     )).toThrow('OPERATIONS_FEATURE_DISABLED');
+    const baseFlags = { context: false, cases: false, baselines: false, attention: false, plans: true, dispatch: true };
+    // Omitted (undefined) and false must both fail closed even when NODE_ENV=test.
+    expect(() => assertDemoActionAllowed(baseFlags, 'restart_demo_service')).toThrow('OPERATIONS_FEATURE_DISABLED');
+    expect(() => assertDemoActionAllowed({ ...baseFlags, allowDemoAction: undefined }, 'restart_demo_service'))
+      .toThrow('OPERATIONS_FEATURE_DISABLED');
+    expect(() => assertDemoActionAllowed({ ...baseFlags, allowDemoAction: false }, 'restart_demo_service'))
+      .toThrow('OPERATIONS_FEATURE_DISABLED');
+    expect(() => assertDemoActionAllowed({ ...baseFlags, allowDemoAction: true }, 'restart_demo_service')).not.toThrow();
+    expect(() => assertDemoActionAllowed(baseFlags, 'other_future_tool')).not.toThrow();
+    const originalNodeEnv = process.env.NODE_ENV;
+    try {
+      for (const nonTestEnv of ['production', 'development', '']) {
+        process.env.NODE_ENV = nonTestEnv;
+        expect(() => assertDemoActionAllowed({ ...baseFlags, allowDemoAction: true }, 'restart_demo_service'))
+          .toThrow('OPERATIONS_FEATURE_DISABLED');
+      }
+      delete process.env.NODE_ENV;
+      expect(() => assertDemoActionAllowed({ ...baseFlags, allowDemoAction: true }, 'restart_demo_service'))
+        .toThrow('OPERATIONS_FEATURE_DISABLED');
+    } finally {
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalNodeEnv;
+    }
   });
 });

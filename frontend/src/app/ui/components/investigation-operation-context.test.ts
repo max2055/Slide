@@ -36,3 +36,17 @@ it('relation suggestions retain provenance and never render as confirmed',async(
   expect(view.shadowRoot.textContent).toContain('模型建议');expect(view.shadowRoot.textContent).toContain('待确认');expect(view.shadowRoot.textContent).toContain('仅部分可见');
   const badge=view.shadowRoot.querySelector('app-badge');expect(badge.textContent).not.toContain('已确认');
 });
+it('never renders retired demo draft creation CTAs and keeps historical actions link read-only',async()=>{
+  const view=document.createElement('investigation-operation-context') as any;
+  view.investigationId='inv-1';
+  view.resultVersion=2;
+  view.canViewActions=true;
+  view.canPropose=true;
+  view.resources=[{type:'server',id:3,role:'primary'}];
+  document.body.append(view);await flush();
+  expect(view.shadowRoot.textContent).not.toContain('整理行动草案');
+  expect(view.shadowRoot.textContent).not.toContain('创建行动计划');
+  const link=view.shadowRoot.querySelector('a[href*="workspaceTab=actions"]');
+  expect(link).not.toBeNull();
+  expect(link.textContent).toContain('查看历史行动记录');
+});

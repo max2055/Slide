@@ -9,6 +9,7 @@ import { InvestigationStoreError } from '../investigations/store.js';
 import { InvestigationResultStore } from '../investigations/result-schema.js';
 import { resultEvidenceIds } from '../investigations/result-schema.js';
 import { OperationsError, operationsContentHash } from './contracts.js';
+import { assertDemoActionAllowed, assertOperationsEnabled } from './feature-flags.js';
 import { approvalAuthority } from './actions/approval-binding.js';
 import type { ActionExecutionStore } from './actions/execution-store.js';
 import { ActionPlanService } from './actions/plan-service.js';
@@ -167,6 +168,9 @@ export class OperationsUiIntegration {
   }
   async draft(caller: ActorContext, input: unknown) {
     const q = parse(trustedDraftSchema,input);
+    const flags = this.plans.currentFlags();
+    assertOperationsEnabled(flags, 'plans');
+    assertDemoActionAllowed(flags, 'restart_demo_service');
     if (!this.environment) throw new OperationsError('OPERATIONS_DEPENDENCY_UNAVAILABLE');
     const material = await this.store.transaction(async c => {
       const inv = await this.investigations.load(c,q.investigationId);
@@ -186,6 +190,8 @@ export class OperationsUiIntegration {
       return evidence;
     });
     const { validUntil, ...registration } = await this.environment.proposal(q.targetId);
+    const proposedTool = (registration as { tool?: { name?: unknown } }).tool?.name;
+    if (typeof proposedTool === 'string') assertDemoActionAllowed(this.plans.currentFlags(), proposedTool);
     const lifetime = Math.min(600000,Date.parse(validUntil)-Date.now(),...material.map(e=>Date.parse(e.validUntil)-Date.now()));
     if (lifetime<1000) throw new OperationsError('OPERATIONS_EXPIRED');
     // create() repeats latest result/source/full ACL/environment validation under

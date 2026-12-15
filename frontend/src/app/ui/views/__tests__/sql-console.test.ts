@@ -1199,4 +1199,64 @@ describe('SQL Console connection recovery entry', () => {
     expect(pageA._receiptRuntimeStatus['key-xtab-1']?.checkedState).toBe('succeeded');
     fetchSpy.mockRestore();
   });
+
+  it('wires safe /workbench returnTo banner, active DB investigations read, and on-demand index diagnostics without auto-polling (#1161)', async () => {
+    vi.unstubAllGlobals();
+    localStorage.clear();
+    history.replaceState({}, '', '/sql-console?instanceId=101&returnTo=%2Fworkbench%3Finvestigation%3Dinv-42');
+    const urls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+      const text = String(url);
+      urls.push(text);
+      if (text.startsWith('/api/investigations?')) {
+        return Response.json({
+          items: [{ id: 'inv-42', title: 'MySQL 主库锁等待飙升', lifecycle: 'open' }],
+          nextCursor: null,
+        });
+      }
+      return Response.json({ instances: [] });
+    });
+
+    try {
+      const subject = page();
+      subject.canQuery = true;
+      subject.canViewInvestigations = true;
+      subject.canViewIndexes = true;
+      subject.instanceListLoading = false;
+      subject.instances = [{ id: 101, name: 'mysql-prod-1', db_type: 'mysql', database_name: 'orders' }];
+      subject.selectedId = 101;
+      subject.selectedDatabase = 'orders';
+      subject._readUrlContext();
+      expect(subject.returnTo).toBe('/workbench?investigation=inv-42');
+      expect(subject._isWorkbenchReturnTo).toBe(true);
+
+      // Rejects external / non-workbench returnTo
+      history.replaceState({}, '', '/sql-console?returnTo=%2F%2Fevil.invalid%2Fworkbench');
+      subject._readUrlContext();
+      expect(subject.returnTo).toBe('');
+      history.replaceState({}, '', '/sql-console?returnTo=%2Fsettings');
+      subject._readUrlContext();
+      expect(subject.returnTo).toBe('');
+
+      // Active open investigations load via canonical /api/investigations?resource=instance:101&state=open&limit=5
+      const controller = new AbortController();
+      await subject._loadActiveInvestigations(101, controller.signal);
+      expect(urls.some(u => u === '/api/investigations?resource=instance%3A101&state=open&limit=5' || u === '/api/investigations?resource=instance:101&state=open&limit=5')).toBe(true);
+      expect(subject.activeInvestigations).toHaveLength(1);
+      expect(subject.activeInvestigations[0].id).toBe('inv-42');
+
+      // Index diagnostics MUST NOT auto-poll before explicit click
+      expect(urls.some(u => u.includes('/api/indexes'))).toBe(false);
+      expect(subject.indexDialogOpen).toBe(false);
+
+      // Account switch / clear clears in-memory active investigations and closes index dialog
+      subject.indexDialogOpen = true;
+      subject._clearInMemoryUserState();
+      expect(subject.activeInvestigations).toEqual([]);
+      expect(subject.indexDialogOpen).toBe(false);
+    } finally {
+      fetchSpy.mockRestore();
+      history.replaceState({}, '', '/');
+    }
+  });
 });

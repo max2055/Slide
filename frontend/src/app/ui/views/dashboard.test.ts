@@ -373,4 +373,33 @@ describe('overview evidence hierarchy', () => {
     expect(dashboard.resourceOverview).toBeNull();
     expect(dashboard.error).not.toBe('');
   });
+  it('enables read-only diagnosis action with chat:view (without ai:manage) and disables it when chat:view is absent', async () => {
+    const sample = item({
+      resource: { type: 'instance', id: 5 }, label: 'mysql-5', status: 'online',
+      monitoring: { task: 'up', sample: 'fresh', sampleAt: now, alertCount: 0, alertSeverity: null, alertId: null },
+    });
+    authFetch.mockResolvedValue({ ok: true, json: async () => ({ collectedAt: new Date(now).toISOString(), items: [sample] }) });
+
+    localStorage.setItem('permissions', JSON.stringify(['view_dashboard', 'chat:view']));
+    const allowed = document.createElement('dashboard-page') as any;
+    document.body.append(allowed);
+    await new Promise(done => setTimeout(done, 0));
+    await allowed.updateComplete;
+    const allowedRoot = allowed.shadowRoot as ShadowRoot;
+    const allowedMenu = allowedRoot.querySelector('[popover="auto"]') as Element;
+    const diagLink = allowedMenu.querySelector<HTMLAnchorElement>('a[href*="/workbench?entry="]');
+    expect(diagLink).not.toBeNull();
+    allowed.remove();
+
+    localStorage.setItem('permissions', JSON.stringify(['view_dashboard']));
+    const denied = document.createElement('dashboard-page') as any;
+    document.body.append(denied);
+    await new Promise(done => setTimeout(done, 0));
+    await denied.updateComplete;
+    const deniedRoot = denied.shadowRoot as ShadowRoot;
+    const deniedMenu = deniedRoot.querySelector('[popover="auto"]') as Element;
+    expect(deniedMenu.querySelector('a[href*="/workbench?entry="]')).toBeNull();
+    const disabledDiag = deniedMenu.querySelector<HTMLButtonElement>('button[disabled][title*="chat:view"]');
+    expect(disabledDiag).not.toBeNull();
+  });
 });

@@ -39,6 +39,7 @@ render(renderChat(props), root);
     customElements.define('history-fixture-shell', FixtureShell);
     const app = new FixtureShell();
     app.connected = true;
+    app.userPermissions = new Set(['chat:view']);
     app.tab = 'chat';
     app.sessionKey = 'shell-session';
     app.chatLoading = loading;

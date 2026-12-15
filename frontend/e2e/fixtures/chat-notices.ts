@@ -25,7 +25,7 @@ app.onSlashAction = action => {
 app.connected = true;
 app.sessionKey = 'one';
 app.settings = { ...app.settings, navCollapsed: true, chatFocusMode: false, username: 'fixture' };
-app.userPermissions = new Set(['chat:read', 'chat:write']);
+app.userPermissions = new Set(['chat:view', 'chat:read', 'chat:write']);
 app.style.cssText = 'display:block;height:100vh;';
 document.body.style.margin = '0';
 document.body.append(app, document.createElement('app-toast-container'));

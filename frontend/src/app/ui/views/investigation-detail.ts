@@ -17,6 +17,9 @@ import '../components/investigation-operation-context.ts';
 import '../components/investigation-supplement.ts';
 import '../components/investigation-handoff.ts';
 import '../components/investigation-workflow.ts';
+import { extractInvestigationSourceEvents, extractInvestigationWorkflowEventIds, safeHertzBeatSourceLink, type UnifiedSourceEventRef } from '../components/investigation-source-events.ts';
+import type { RetestRecoveryPrefill } from '../components/investigation-workflow.ts';
+import type { InvestigationFeedbackPrefill } from '../components/investigation-feedback.ts';
 
 export type InvestigationDetailTab = 'evidence' | 'actions' | 'notes' | 'process';
 
@@ -123,6 +126,9 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   onSelectEvidence?: (id: string) => void;
   selectedGapIndex?: number;
   onJumpToGap?: (index: number) => void;
+  onRequestClose?: () => void;
+  feedbackPrefill?: InvestigationFeedbackPrefill | null;
+  onPrefillRecoveryClose?: (prefill: RetestRecoveryPrefill) => void;
   sourceEvidence?: TemplateResult;
   contextPanel?: unknown;
 }) {
@@ -144,9 +150,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
     : latestResult;
   const requestedVersionMissing = requestedResultVersion !== null && !result && !controller.detailLoading;
   const isHistorical = Boolean(result && latestResult && result.version !== latestResult.version);
-  const hertzBeatReturnTo = detail.hertzBeatSource?.returnTo;
-  const hertzBeatEventLink = hertzBeatReturnTo && /^\/events\?view=(?:active&hertzbeat=alert|aggregate&hertzbeat=group):[1-9]\d*$/.test(hertzBeatReturnTo)
-    ? hertzBeatReturnTo : null;
+  const hertzBeatEventLink = safeHertzBeatSourceLink(detail);
   const returnTo = workspaceReturnTo(new URL(location.href).searchParams.get('returnTo'))
     || workspaceReturnTo(detail.context?.entry?.returnTo)
     || hertzBeatEventLink
@@ -159,19 +163,20 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
     return url.pathname + url.search;
   })();
   const origin = workspaceReturnTo(location.pathname + location.search);
-  const events = hasSlidePermission(options.permissions ?? null, 'alert:view')
-    ? [...new Set(detail.context?.entry ? detail.context.entry.sourceEventIds : detail.sourceEventIds ?? [])]
-      .filter(id => Number.isSafeInteger(id) && id > 0) : [];
-  const eventLink = (id: number) => {
-    const query = new URLSearchParams({ view: 'aggregate', eventId: String(id) });
-    if (origin) query.set('returnTo', origin);
-    return `/events?${query}`;
-  };
-  const renderEventLink = (id: number, cssClass = '') => {
-    const url = eventLink(id);
-    const key = `source-event-${id}`;
-    return html`<a class=${cssClass} data-workbench-key=${key} href=${url}
-      @click=${(e: MouseEvent) => openWorkbenchRecord(e, url, key)}>查看事件 #${id}</a>`;
+  const sourceEvents = extractInvestigationSourceEvents(detail, { permissions: options.permissions ?? null, origin });
+  const workflowEventIds = extractInvestigationWorkflowEventIds(detail);
+  const renderEventLink = (ref: UnifiedSourceEventRef, cssClass = '') => html`<a class=${cssClass} data-workbench-key=${ref.workbenchKey} href=${ref.href}
+    @click=${(e: MouseEvent) => openWorkbenchRecord(e, ref.href, ref.workbenchKey)}>${ref.linkLabel}</a>`;
+
+  const dbInstances = (detail.resources ?? []).filter(ref => ref.type === 'instance');
+  const primaryDbInstance = dbInstances.find(ref => ref.role === 'primary') ?? dbInstances[0];
+  const canOpenSql = hasSlidePermission(options.permissions ?? null, 'instance:query');
+  const sqlConsoleHref = (instanceId: number) => {
+    const params = new URLSearchParams({
+      instanceId: String(instanceId),
+      returnTo: `/workbench?investigation=${encodeURIComponent(detail.id)}`,
+    });
+    return `/sql-console?${params}`;
   };
 
   const clarificationOnly = result?.result.execution?.reasonCode === 'INVESTIGATION_CLARIFICATION_ONLY';
@@ -197,12 +202,13 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
     : recoveryVerified
       ? '已取得恢复验证回执，可在「行动计划与验证」核对复测依据后关闭调查。'
     : firstRecommendation && Array.from(firstRecommendation.trim()).length <= 120 ? firstRecommendation
-    : clarificationOnly || gap ? '补充关键线索后重新分析，再决定后续处置。' : '核对事实证据，按需创建处置计划。';
+    : clarificationOnly || gap ? '补充关键线索后重新分析，再决定后续处置。'
+    : primaryDbInstance && canOpenSql ? '核对事实证据后，可前往 SQL 工作台执行受控处置并回填复测验证。'
+    : '核对事实证据，按需开展人工处置并记录复测验证。';
 
   const canViewActions = hasSlidePermission(options.permissions ?? null, 'operations:actions:view');
   const activeTab: InvestigationDetailTab = options.detailTab ?? 'evidence';
   const setTab = (tab: InvestigationDetailTab) => options.onDetailTab?.(tab);
-  const actionsHref = `/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(detail.id)}&resultVersion=${result?.version ?? 0}&returnTo=${encodeURIComponent('/workbench?investigation=' + detail.id)}`;
 
   const evidenceList = controller.evidence ?? [];
   const availEvidenceCount = evidenceList.filter(e => e.status === 'available').length;
@@ -329,8 +335,8 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             </div>
             <div class="inv-meta">
               <span>${detail.profileId === 'system' ? '平台调查' : '资源调查'}</span>
-              ${detail.resources.map(ref => html`<span>·</span><a href=${resourceDetailUrl(ref.type, ref.id)}>${ref.type}:${ref.id}</a>`)}
-              ${events.map(id => html`<span>·</span>${renderEventLink(id)}`)}
+              ${(detail.resources ?? []).map(ref => html`<span>·</span><a href=${resourceDetailUrl(ref.type, ref.id)}>${ref.type}:${ref.id}</a>`)}
+              ${sourceEvents.map(ref => html`<span>·</span>${renderEventLink(ref)}`)}
               ${detail.createdAt ? html`<span>·</span><span>创建于 ${displayTime(detail.createdAt)}</span>` : nothing}
             </div>
           </div>
@@ -357,7 +363,11 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             @click=${() => void controller.cancel()}>${controller.cancelRequested ? '取消中…' : '取消分析'}</button>` : nothing}
           ${lifecycleEnded && !active && !controller.operationForbidden && controller.online ? html`<button class="btn btn-sm" type="button" ?disabled=${controller.busy}
             @click=${() => void controller.reopen()}>重新打开调查</button>` : nothing}
-          ${!active && !clarificationOnly && (result || detail.legacyAnalysis) && canViewActions ? html`<a class="btn-primary btn-sm" href=${actionsHref}>创建行动计划</a>` : nothing}
+          ${primaryDbInstance && !lifecycleEnded && !active && canOpenSql ? html`<a class="btn-primary btn-sm" href=${sqlConsoleHref(primaryDbInstance.id)}>前往 SQL 工作台处置</a>` : nothing}
+          ${!lifecycleEnded && !detail.legacyAnalysis && !controller.operationForbidden ? html`<button class="btn btn-sm" type="button"
+            ?disabled=${active || controller.busy || !controller.online}
+            title=${active ? '分析进行中，请等待结束或取消分析后再关闭调查' : !controller.online ? '连接中断，暂不可关闭调查' : '关闭当前调查'}
+            @click=${() => options.onRequestClose?.()}>关闭调查</button>` : nothing}
         </div>
       </div>
 
@@ -402,12 +412,12 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           </p>
           <ul>
             ${detail.hertzBeatSource.members.map(member => html`<li>
-              告警 #${member.eventId} · ${member.historical.metricId} ·
+              告警 #${member.eventId}${member.historical ? html` · ${member.historical.metricId} ·
               ${new Date(member.historical.startMs).toLocaleString()} 至 ${new Date(member.historical.endMs).toLocaleString()} ·
               ${{ available: '已取样', observed: '已取样', partial: '覆盖不完整', empty: '窗口无样本',
                 unsupported: '当前来源无法回查该窗口', unavailable: '回查失败' }[member.historical.status] ?? '待核对'}
               ${member.historical.series ? html`（${member.historical.series.reduce((sum, series) => sum + series.points.length, 0)} 个样本）` : nothing}
-              ${member.historical.samplesExpired ? ' · 原始样本已过期' : member.historical.samplesOmitted ? ' · 原始样本超出保留容量' : nothing}
+              ${member.historical.samplesExpired ? ' · 原始样本已过期' : member.historical.samplesOmitted ? ' · 原始样本超出保留容量' : nothing}` : nothing}
             </li>`)}
           </ul>
         </details>
@@ -462,10 +472,13 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
               ? html`<button class="btn btn-sm" type="button" @click=${() => setTab('actions')}>查看恢复验证回执</button>`
               : gap && canSupplement
                 ? html`<button class="btn btn-sm inv-next-btn" type="button" @click=${() => jumpToGap(0)}>去补充缺口线索</button>`
-                : !canViewActions
+                : !primaryDbInstance && !canViewActions
                   ? html`<button class="btn btn-sm" type="button" @click=${options.onEvidence}>查看完整证据</button>`
                   : nothing}
-            ${events[0] ? renderEventLink(events[0], 'btn-ghost btn-sm') : nothing}
+            ${primaryDbInstance && !lifecycleEnded && !active && !recoveryVerified && canOpenSql
+              ? html`<a class="btn btn-sm inv-next-btn" href=${sqlConsoleHref(primaryDbInstance.id)}>前往 SQL 工作台处置</a>`
+              : nothing}
+            ${sourceEvents[0] ? renderEventLink(sourceEvents[0], 'btn-ghost btn-sm') : nothing}
           </div>
           <div class="inv-progress" aria-label="调查闭环进度">
             <span class=${step1Done ? 'done' : ''}>① 证据采集${step1Done ? ' ✓' : ''}</span>
@@ -616,12 +629,20 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
         ` : activeTab === 'actions' ? html`
           <div class="inv-two-col">
             <div class="inv-tab-stack">
-              ${canViewActions ? html`<app-card aria-label="行动与验证">
-                <span slot="header">关联行动计划</span>
-                ${clarificationOnly ? nothing : html`<a slot="header" class="btn-primary btn-sm" href=${actionsHref}>整理行动计划</a>`}
+              ${dbInstances.length > 0 ? html`<app-card aria-label="SQL 工作台处置">
+                <span slot="header">数据库受控处置（SQL 工作台）</span>
+                <p class="muted" style="margin:0 0 10px;">数据库排查与受控变更统一经由 SQL 工作台执行与审批。完成后返回本页，在下方「后续观测与处置后复测」绑定已提交的 SQL 操作号并核验恢复。</p>
+                ${canOpenSql ? html`<div class="investigation-next-actions">
+                  ${dbInstances.map(ref => html`<a class=${ref === primaryDbInstance ? 'btn-primary btn-sm' : 'btn btn-sm'} href=${sqlConsoleHref(ref.id)}>
+                    ${dbInstances.length === 1 ? '前往 SQL 工作台处置' : `前往 SQL 工作台处置（instance:${ref.id}${ref.role === 'primary' ? ' · 主对象' : ''}）`}
+                  </a>`)}
+                </div>` : html`<p class="muted" style="margin:0;">当前账号无 SQL 查询/执行权限（需要 instance:query）。</p>`}
+              </app-card>` : nothing}
+              ${canViewActions ? html`<app-card aria-label="历史行动记录">
+                <span slot="header">历史行动记录（只读）</span>
                 <investigation-action-list .investigationId=${detail.id}></investigation-action-list>
-              </app-card>` : html`<app-card><span slot="header">关联行动计划</span><p class="muted" style="margin:0;">当前账号无行动计划查看权限。</p></app-card>`}
-              <investigation-workflow .investigationId=${detail.id} .version=${detail.version} .eventIds=${detail.context?.entry?.sourceEventIds ?? (detail.context as any)?.hertzbeatEventIds ?? []} .originUntil=${detail.context?.to ?? ''} .active=${active} .readonly=${controller.operationForbidden || !controller.online || controller.acceptanceUnknown || ['closed', 'archived'].includes(detail.lifecycle)} @investigation-workflow-saved=${() => void controller.refreshAfterWorkflow()}></investigation-workflow>
+              </app-card>` : html`<app-card><span slot="header">历史行动记录（只读）</span><p class="muted" style="margin:0;">当前账号无历史行动记录查看权限。</p></app-card>`}
+              <investigation-workflow .investigationId=${detail.id} .version=${detail.version} .eventIds=${workflowEventIds} .originUntil=${detail.context?.to ?? ''} .active=${active} .readonly=${controller.operationForbidden || !controller.online || controller.acceptanceUnknown || ['closed', 'archived'].includes(detail.lifecycle)} @investigation-workflow-saved=${() => void controller.refreshAfterWorkflow()} @investigation-retest-confirm-close=${(e: CustomEvent<RetestRecoveryPrefill>) => options.onPrefillRecoveryClose?.(e.detail)}></investigation-workflow>
             </div>
             <div class="inv-tab-stack">
               <investigation-handoff .detail=${detail} .result=${result} .results=${controller.results.items} .historyMessages=${messages}></investigation-handoff>
@@ -653,9 +674,10 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             <div class="inv-tab-stack">
               <investigation-feedback .evidence=${controller.evidence} .resultEvidenceIds=${resultEvidenceIdsOf(result?.result)} .investigationId=${detail.id} .resultId=${result?.id ?? ''}
                 .resultVersion=${result?.version ?? 0} .investigationVersion=${detail.version} .lifecycle=${detail.lifecycle}
+                .prefill=${options.feedbackPrefill ?? null}
                 .onReopen=${() => void controller.reopen()}
                 .activeRequest=${active} .readonly=${controller.operationForbidden || !controller.online}
-                @investigation-feedback-saved=${() => void controller.refreshFacts()}></investigation-feedback>
+                @investigation-feedback-saved=${() => { void controller.refreshFacts(); void controller.loadList(); }}></investigation-feedback>
             </div>
           </div>
         ` : html`

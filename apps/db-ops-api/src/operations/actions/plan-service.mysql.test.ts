@@ -291,6 +291,7 @@ describe.skipIf(!port)('P06 SQL + JWT domain composition', () => {
       attention: false,
       plans: true,
       dispatch: true,
+      allowDemoAction: true,
     }));
     legacy = new AgentToolApprovalService(() => ({
       execute: sql,
@@ -811,6 +812,7 @@ describe.skipIf(!port)('P06 SQL + JWT domain composition', () => {
         attention: false,
         plans: true,
         dispatch: true,
+        allowDemoAction: true,
       }),
     );
     await expect(noResolver.create(author, input)).rejects.toMatchObject({
@@ -960,6 +962,32 @@ describe.skipIf(!port)('P06 SQL + JWT domain composition', () => {
     ).rejects.toMatchObject({ code: 'OPERATIONS_FEATURE_DISABLED' });
     expect((await disabled.get(author, p.plan.id)).id).toBe(p.plan.id);
     expect(await state(p.approvalId)).toMatchObject({ status: 'approved' });
+  });
+  it.each([false, undefined])('retires demo action mutations and attention when allowDemoAction=%s while keeping reads', async (allowDemoAction) => {
+    const draft = await service.create(author, proposal());
+    const pendingPlan = await pending();
+    const approvedPlan = await approved();
+    const retired = new ActionPlanService(store, sources, new OperationsAuthorization(), () => ({
+      context: false,
+      cases: false,
+      baselines: false,
+      attention: false,
+      plans: true,
+      dispatch: true,
+      ...(allowDemoAction === undefined ? {} : { allowDemoAction }),
+    }));
+    await expect(retired.create(author, proposal())).rejects.toMatchObject({ code: 'OPERATIONS_FEATURE_DISABLED' });
+    await expect(retired.submit(author, ref(draft))).rejects.toMatchObject({ code: 'OPERATIONS_FEATURE_DISABLED' });
+    await expect(
+      retired.review(reviewer, { ...ref(pendingPlan.plan), approvalId: pendingPlan.approvalId, action: 'approve' }),
+    ).rejects.toMatchObject({ code: 'OPERATIONS_FEATURE_DISABLED' });
+    await expect(
+      retired.enqueueApproved(reviewer, { ...ref(approvedPlan.plan), approvalId: approvedPlan.approvalId }, enqueue),
+    ).rejects.toMatchObject({ code: 'OPERATIONS_FEATURE_DISABLED' });
+    expect(await store.transaction(c => retired.attentionIn(c, reviewer, pendingPlan.plan.id))).toBeNull();
+    expect(await store.transaction(c => retired.attentionIn(c, reviewer, approvedPlan.plan.id))).toBeNull();
+    expect((await retired.get(author, approvedPlan.plan.id)).id).toBe(approvedPlan.plan.id);
+    expect(await state(approvedPlan.approvalId)).toMatchObject({ status: 'approved', used_count: 0 });
   });
   it('keeps rejected approval unusable and prevents stale-content/hash edits', async () => {
     const p = await pending();

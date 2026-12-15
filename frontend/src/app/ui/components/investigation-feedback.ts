@@ -19,6 +19,18 @@ interface FaultLinkDraft {
   basis: string;
 }
 
+export interface InvestigationFeedbackPrefill {
+  token: number;
+  kind?: InvestigationFeedbackRequest['kind'];
+  problemStatus?: string;
+  evidenceId?: string;
+  from?: string;
+  to?: string;
+  method?: string;
+  note?: string;
+  disposalOperationId?: string | null;
+}
+
 function localDate(value: string): string {
   const date = new Date(value);
   return Number.isFinite(+date) ? new Date(+date - date.getTimezoneOffset()*60000).toISOString().slice(0,23) : '';
@@ -42,7 +54,10 @@ export class InvestigationFeedback extends LitElement {
   @property({ attribute: false }) onReopen?: () => void;
   @property({ type: Boolean }) activeRequest = false;
   @property({ type: Boolean }) readonly = false;
+  @property({ attribute: false }) prefill: InvestigationFeedbackPrefill | null = null;
   @state() private kind: InvestigationFeedbackRequest['kind'] = 'rating';
+  @state() private prefillNotice = '';
+  private lastPrefillToken = 0;
   @state() private rating = 'helpful';
   @state() private problemStatus = 'not_applicable';
   @state() private note = '';
@@ -69,7 +84,7 @@ export class InvestigationFeedback extends LitElement {
   private erase() {
     this.useActionReport=false; this.epoch++; this.historyEpoch++; this.pending = null; this.items = []; this.nextBefore = null;
     this.note = ''; this.method = ''; this.from = ''; this.to = ''; this.fromManual = false; this.toManual = false; this.autoWindowSource = null;
-    this.performedAt = ''; this.ids = ''; this.faultLinks = [];
+    this.performedAt = ''; this.ids = ''; this.faultLinks = []; this.prefillNotice = '';
     this.error = ''; this.busy = false; this.loading = false; this.kind = 'rating'; this.rating = 'helpful'; this.problemStatus = 'not_applicable';
   }
   private authorityChanged = () => { this.erase(); this.accessWithdrawn = true; };
@@ -83,6 +98,37 @@ export class InvestigationFeedback extends LitElement {
     window.removeEventListener('slide-permissions-loaded', this.authorityChanged);
     this.erase(); super.disconnectedCallback();
   }
+  private applyPrefillIfNeeded() {
+    const prefill = this.prefill;
+    if (!prefill || !prefill.token || prefill.token === this.lastPrefillToken || this.pending || this.accessWithdrawn) return;
+    this.lastPrefillToken = prefill.token;
+    this.kind = prefill.kind ?? 'close';
+    this.problemStatus = prefill.problemStatus ?? 'resolved';
+    this.useActionReport = false;
+    this.error = '';
+    if (prefill.evidenceId) {
+      this.ids = prefill.evidenceId;
+    }
+    if (prefill.from && prefill.to) {
+      this.from = prefill.from;
+      this.to = prefill.to;
+      this.fromManual = false;
+      this.toManual = false;
+      this.autoWindowSource = prefill.evidenceId ?? 'retest-prefill';
+    }
+    this.method = prefill.method
+      ?? (prefill.disposalOperationId
+        ? `处置后指标复测确认（操作 ${prefill.disposalOperationId}）`
+        : '基于复测观测回执人工确认恢复');
+    if (prefill.note !== undefined) {
+      this.note = prefill.note;
+    } else if (prefill.evidenceId) {
+      this.note = `依据复测恢复回执（证据 ${prefill.evidenceId}）确认恢复并关闭调查`;
+    }
+    this.prefillNotice = prefill.evidenceId
+      ? `已自动带入复测恢复证据（${prefill.evidenceId}）与观测时间窗口，核对无误后点击「保存人工记录」完成确认并关闭调查。`
+      : '已切换至恢复验证关单表单，请选择复测证据并核对观测窗口后保存。';
+  }
   protected willUpdate(changed: Map<string, unknown>) {
     if (changed.has('actionReport') && changed.get('actionReport') && (changed.get('actionReport') as typeof this.actionReport)?.contentHash !== this.actionReport?.contentHash) {
       this.useActionReport = false;
@@ -90,12 +136,17 @@ export class InvestigationFeedback extends LitElement {
       this.syncAutoWindow();
     }
     if (changed.has('investigationId')) {
-      this.erase(); this.accessWithdrawn = false; if (this.investigationId) void this.load();
+      this.erase(); this.accessWithdrawn = false; this.lastPrefillToken = 0;
+      if (this.investigationId) void this.load();
+      this.applyPrefillIfNeeded();
       return;
     }
     if (changed.has('resultId') || changed.has('resultVersion')) {
       if (changed.get('resultId') !== undefined || changed.get('resultVersion') !== undefined) {
         this.erase(); if (!this.accessWithdrawn && this.investigationId) void this.load();
+        this.applyPrefillIfNeeded();
+      } else {
+        this.applyPrefillIfNeeded();
       }
       return;
     }
@@ -124,6 +175,7 @@ export class InvestigationFeedback extends LitElement {
       this.nextBefore = null;
       void this.load();
     }
+    this.applyPrefillIfNeeded();
   }
   private selectedProofIds(): string[] {
     return [...new Set(this.ids.split(',').map(id => id.trim()).filter(Boolean))];
@@ -287,9 +339,35 @@ export class InvestigationFeedback extends LitElement {
     finally { if (epoch === this.epoch && historyEpoch === this.historyEpoch) this.loading = false; }
   }
   private async submit() {
-    if (this.accessWithdrawn || this.readonly || this.busy || !this.resultId || !this.resultVersion || !this.investigationVersion
+    const directLifecycleClose = !this.resultId && this.kind === 'close';
+    if (this.accessWithdrawn || this.readonly || this.busy || !this.investigationVersion
+      || (!directLifecycleClose && (!this.resultId || !this.resultVersion))
       || this.activeRequest && this.kind === 'close') return;
     this.error = '';
+    if (directLifecycleClose) {
+      if (this.problemStatus === 'resolved') {
+        this.error = '尚无已保存分析结果，无法标记为已验证恢复；请选择“未确认”或“不适用”以直接关闭调查。';
+        return;
+      }
+      const epoch = this.epoch;
+      this.busy = true;
+      try {
+        const updated = await investigationApi<{ version?: number }>(`/${encodeURIComponent(this.investigationId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ expectedVersion: this.investigationVersion, lifecycle: 'closed' }),
+        });
+        if (epoch !== this.epoch) return;
+        this.note = '';
+        this.prefillNotice = '';
+        if (typeof updated?.version === 'number') this.investigationVersion = updated.version;
+        this.dispatchEvent(new CustomEvent('investigation-feedback-saved', { bubbles: true, composed: true, detail: updated }));
+      } catch (error) {
+        if (epoch === this.epoch) this.failure(error);
+      } finally {
+        if (epoch === this.epoch) this.busy = false;
+      }
+      return;
+    }
     if (!this.pending) {
       const base = { resultId: this.resultId, resultVersion: this.resultVersion, expectedVersion: this.investigationVersion, note: this.note.trim() || `人工提交：${kindLabels[this.kind]}${this.kind === 'rating' ? `（${this.rating}）` : '；依据所选记录，仍保留原始证据与缺口'}` };
       const topEvidenceIds = this.selectedProofIds();
@@ -361,7 +439,7 @@ export class InvestigationFeedback extends LitElement {
       const record = await investigationApi<InvestigationFeedbackRecord>(`/${encodeURIComponent(this.investigationId)}/feedback`, {
         method: 'POST', headers: { 'Idempotency-Key': pending.key }, body: JSON.stringify(pending.body) });
       if (epoch !== this.epoch || this.pending !== pending) return;
-      this.pending = null; this.note = ''; this.method = ''; this.ids = ''; this.from = ''; this.to = ''; this.fromManual = false; this.toManual = false; this.autoWindowSource = null; this.performedAt = ''; this.faultLinks = []; this.useActionReport = false;
+      this.pending = null; this.note = ''; this.method = ''; this.ids = ''; this.from = ''; this.to = ''; this.fromManual = false; this.toManual = false; this.autoWindowSource = null; this.performedAt = ''; this.faultLinks = []; this.useActionReport = false; this.prefillNotice = '';
       if (pending.lifecycleEpoch !== this.lifecycleEpoch) return;
       this.investigationVersion = record.version;
       this.historyEpoch++; this.loading = false;
@@ -384,6 +462,9 @@ export class InvestigationFeedback extends LitElement {
     const faultCandidates = this.resultFaultCandidates();
     const actionValid = this.isActionReportValid();
     const selectedProofs = new Set(this.selectedProofIds());
+    const singleSelectedProofId = selectedProofs.size <= 1 ? (this.ids.split(',').map(v => v.trim()).find(Boolean) ?? '') : '';
+    const extraPrefilledOption = singleSelectedProofId && !proofCandidates.some(item => item.id === singleSelectedProofId)
+      ? singleSelectedProofId : '';
     const windowWarn = this.windowMismatchWarning();
     const hasAutoWindow = Boolean(this.computeAutoWindow());
     const field = (label: string, value: string, setter: (value: string) => void, type = 'text') => html`<app-form-field label=${label}><input aria-label=${label} type=${type} step="0.001" .value=${type === 'datetime-local' && value ? localDate(value) : value}
@@ -412,7 +493,8 @@ export class InvestigationFeedback extends LitElement {
       investigation-feedback [role=alert] { color:var(--danger); margin:4px 0; font-size:12.5px; }
       @media(max-width:720px) { investigation-feedback .fb-pair { grid-template-columns:minmax(0,1fr); } }
     </style><app-card><span slot="header">人工反馈与关闭验证</span>
-      <p class="fb-intro">当前结果版本 ${this.resultVersion ? `V${this.resultVersion}` : '暂无'} · 根因确认与业务恢复分别记录，外部处理不自动执行，旧证据不覆盖更新记录；仅指标复测恢复不能单独替代故障操作验证关单。</p>
+      <p class="fb-intro">当前结果版本 ${this.resultVersion ? `V${this.resultVersion}` : '暂无（选择「关闭调查」可直接关闭生命周期）'} · 根因确认与业务恢复分别记录，外部处理不自动执行，旧证据不覆盖更新记录；仅指标复测恢复不能单独替代故障操作验证关单。</p>
+      ${this.prefillNotice ? html`<p class="fb-intro" role="status" style="padding:8px 10px;border-radius:6px;background:var(--ok-subtle, #ecfdf5);border:1px solid color-mix(in srgb,var(--ok) 30%,var(--border));color:var(--text-strong);">${this.prefillNotice}</p>` : nothing}
       ${['closed', 'archived'].includes(this.lifecycle) ? html`<div class="fb-actions" style="margin-bottom:10px;">
         <span class="fb-item-warn">当前调查已${this.lifecycle === 'closed' ? '关闭' : '归档'}；若为误关单或问题复发，可先重新打开调查（旧恢复验证将被标为失效）。</span>
         ${!this.readonly && this.onReopen ? html`<button class="btn btn-sm" type="button" ?disabled=${this.busy || this.activeRequest} @click=${() => this.onReopen?.()}>重新打开调查</button>` : nothing}
@@ -421,11 +503,11 @@ export class InvestigationFeedback extends LitElement {
         <div class=${this.kind === 'rating' || this.kind === 'close' ? 'fb-pair' : ''}>
           <app-form-field label="记录类型"><select aria-label="记录类型" .value=${this.kind} ?disabled=${disabled}
             @change=${(e: Event) => { this.kind = (e.target as HTMLSelectElement).value as InvestigationFeedbackRequest['kind']; this.syncAutoWindow(); }}>
-            ${Object.entries(kindLabels).map(([value, label]) => html`<option value=${value}>${label}</option>`)}</select></app-form-field>
+            ${Object.entries(kindLabels).map(([value, label]) => html`<option value=${value} ?selected=${value === this.kind}>${label}</option>`)}</select></app-form-field>
           ${this.kind === 'rating' ? html`<app-form-field label="反馈评价"><select aria-label="反馈评价" .value=${this.rating} ?disabled=${disabled}
-            @change=${(e: Event) => this.rating = (e.target as HTMLSelectElement).value}><option value="helpful">有帮助</option><option value="unhelpful">无帮助</option><option value="incorrect">判断有误</option></select></app-form-field>` : nothing}
+            @change=${(e: Event) => this.rating = (e.target as HTMLSelectElement).value}><option value="helpful" ?selected=${this.rating === 'helpful'}>有帮助</option><option value="unhelpful" ?selected=${this.rating === 'unhelpful'}>无帮助</option><option value="incorrect" ?selected=${this.rating === 'incorrect'}>判断有误</option></select></app-form-field>` : nothing}
           ${this.kind === 'close' ? html`<app-form-field label="业务问题状态"><select aria-label="业务问题状态" .value=${this.problemStatus} ?disabled=${disabled}
-            @change=${(e: Event) => { this.problemStatus = (e.target as HTMLSelectElement).value; this.syncAutoWindow(); }}>${Object.entries(problemLabels).map(([value, label]) => html`<option value=${value}>${label}</option>`)}</select></app-form-field>` : nothing}
+            @change=${(e: Event) => { this.problemStatus = (e.target as HTMLSelectElement).value; this.syncAutoWindow(); }}>${Object.entries(problemLabels).map(([value, label]) => html`<option value=${value} ?selected=${value === this.problemStatus}>${label}</option>`)}</select></app-form-field>` : nothing}
         </div>
         <app-form-field label="反馈与处理依据（选填）"><textarea aria-label="反馈与处理依据" rows="3" maxlength="4000" placeholder="记录人工核验结论、处理方式或反馈原因…" .value=${this.note} ?disabled=${disabled}
           @input=${(e: Event) => this.note = (e.target as HTMLTextAreaElement).value}></textarea></app-form-field>
@@ -434,14 +516,14 @@ export class InvestigationFeedback extends LitElement {
         ${verified ? html`${field('验证方法', this.method, value => this.method = value)}<div class="fb-pair">${field('观察开始时间', this.from, value => { this.from = value; this.fromManual = Boolean(value.trim()); }, 'datetime-local')}${field('观察结束时间', this.to, value => { this.to = value; this.toManual = Boolean(value.trim()); }, 'datetime-local')}</div>${windowWarn ? html`<div class="fb-actions"><span class="fb-item-warn" role="status">${windowWarn}</span>${hasAutoWindow ? html`<button class="btn-ghost btn-sm" type="button" ?disabled=${disabled} @click=${() => this.syncAutoWindow(true)}>同步所选证据窗口</button>` : nothing}</div>` : nothing}` : nothing}
         ${(verified || this.kind === 'handling') && !this.useActionReport ? html`
           <app-form-field label="验证证据" hint="从已授权证据选择；时间只从该证据的实际窗口带入，缺失时需核对原记录。">
-            <select aria-label="验证证据" .value=${selectedProofs.size <= 1 ? (this.ids.split(',').map(v => v.trim()).find(Boolean) ?? '') : ''} ?disabled=${disabled} @change=${(e:Event)=>{
+            <select aria-label="验证证据" .value=${singleSelectedProofId} ?disabled=${disabled} @change=${(e:Event)=>{
               this.ids=(e.target as HTMLSelectElement).value;
               const proof=this.evidence.find(item=>item.id===this.ids);
               if(!this.fromManual && !this.toManual) this.autoWindowSource=proof?.id??null;
               const sel=this.effectiveSelection();
               if(!proof && !sel.proofIds.length && !sel.useReport && this.method==='人工核对所选观测证据') this.method='';
               this.syncAutoWindow(false);
-            }}><option value="">请选择证据</option>${proofCandidates.map(item=>html`<option value=${item.id}>${item.summary}${item.observedFrom && item.observedTo ? ` · ${item.observedFrom} — ${item.observedTo}` : ' · 未记录观察窗口'}</option>`)}</select>
+            }}><option value="" ?selected=${singleSelectedProofId === ''}>请选择证据</option>${extraPrefilledOption ? html`<option value=${extraPrefilledOption} ?selected=${extraPrefilledOption === singleSelectedProofId}>复测恢复证据 · ${extraPrefilledOption}</option>` : nothing}${proofCandidates.map(item=>html`<option value=${item.id} ?selected=${item.id === singleSelectedProofId}>${item.summary}${item.observedFrom && item.observedTo ? ` · ${item.observedFrom} — ${item.observedTo}` : ' · 未记录观察窗口'}</option>`)}</select>
           </app-form-field>
           ${verified && proofCandidates.length > 1 ? html`<div class="fb-check-list" aria-label="复测证据多选">
             <span class="fb-item-sub">多故障一次关单可勾选多份复测证据（仍需逐项匹配每项故障）：</span>
@@ -499,7 +581,7 @@ export class InvestigationFeedback extends LitElement {
         </div>` : nothing}
         ${this.activeRequest && this.kind === 'close' ? html`<p class="fb-item-warn">执行进行中，结束后才能关闭调查。</p>` : nothing}
         <div class="fb-actions">
-          <button class="btn-primary btn-sm" type="submit" ?disabled=${this.busy || !this.resultId || this.activeRequest && this.kind === 'close'}>${this.busy ? '正在保存…' : this.pending ? '核对原提交' : '保存人工记录'}</button>
+          <button class="btn-primary btn-sm" type="submit" ?disabled=${this.busy || (!this.resultId && this.kind !== 'close') || this.activeRequest && this.kind === 'close'}>${this.busy ? '正在保存…' : this.pending ? '核对原提交' : (!this.resultId && this.kind === 'close') ? '直接关闭调查' : '保存人工记录'}</button>
         </div>
       </form>`}
       ${this.error ? html`<p role="alert">${this.error}</p>` : nothing}

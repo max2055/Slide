@@ -79,7 +79,39 @@ test('permission revocation still hides restricted shell entries after breadcrum
   await page.locator('dashboard-header').getByRole('button', { name: 'Slide', exact: true }).click();
   await expect(page.locator('dashboard-page')).toBeVisible();
   await expect(page.locator('.sidebar-nav a[href="/audit"]')).toHaveCount(0);
+  await expect(page.locator('.sidebar-nav a[href="/chat"]')).toHaveCount(0);
   await expect(page.locator('.sidebar-nav a[href="/dashboard"]')).toHaveClass(/nav-item--active/);
+});
+
+test('clicking sidebar AI 工作台 from an investigation resets query params back to /workbench home (#1161)', async ({ page }) => {
+  const detail = {
+    id: 'reset-check', sessionId: 'reset-session', title: '侧边栏重置验证调查', goal: '核对重置行为',
+    profileId: 'ops', version: 1, lifecycle: 'open', problemStatus: 'unconfirmed', activeRequestId: null,
+    resources: [], owner: { kind: 'user', id: 1 }, createdAt: '2026-12-15T00:00:00Z', updatedAt: '2026-12-15T00:00:00Z',
+  };
+  await page.route('**/api/investigations**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/investigations') return route.fulfill({ json: { items: [detail], authorizedCounts: { total: 1 }, nextCursor: null } });
+    if (path === `/api/investigations/${detail.id}`) return route.fulfill({ json: detail });
+    if (path.endsWith('/workflow')) return route.fulfill({ json: { receipts: [], resources: [], suggestions: [], nextBefore: null } });
+    if (path.endsWith('/facts')) return route.fulfill({ json: { documents: [], nextBefore: null } });
+    return route.fulfill({ json: { items: [], nextBefore: null } });
+  });
+  await page.route('**/api/operations/workspace-attention**', route => route.fulfill({
+    json: { items: [], nextCursor: null, unavailable: false },
+  }));
+  await page.route('**/api/monitoring/hertzbeat/events**', route => route.fulfill({
+    json: { enabled: true, upstreamStatus: 'fresh', lastSuccessAt: Date.now(), items: [], total: 0, nextOffset: null },
+  }));
+  await page.route('**/api/operations/actions/plans**', route => route.fulfill({ json: { items: [], nextCursor: null } }));
+
+  await page.goto(`/workbench?investigation=${detail.id}`);
+  await expect(page.getByRole('heading', { name: detail.title })).toBeVisible();
+
+  await page.locator('.sidebar-nav a[href="/workbench"]').click();
+  await expect(page).toHaveURL(/\/workbench$/);
+  await expect(page.getByRole('heading', { name: '运维工作台', exact: true })).toBeVisible();
+  await expect(page.locator('investigation-attention')).toBeVisible();
 });
 
 for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
