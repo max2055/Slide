@@ -45,7 +45,7 @@ const providerSchema = schema.extend({ summary: text.max(400), claims: tb.array(
 const MODEL_OUTPUT_POLICY = `
 Chinese JSON;8192 incl reasoning/closure. Narrative<=4 short claims/~2000 tokens;inventory one/identity/~5000.
 FS full resource/mount/device/fs_type;raw used/size,unit,observed_at,quality/accuracy/coverage/freshness. Pair identity/window/time/unit,never index. Missing/duplicate/mismatch unpaired;null/0/failure/stale/partial/estimated/unsupported/unknown literal;size0 no ratio/health. Gaps:unresolvedQuestions. No proof: claims/hypotheses/recommendations=[];例「证据不足」「请补充时间范围」。
-Support THIS run's tool_call_id(even without contextReference)/bound current_execution_evidence;copy numeric thresholds/IDs verbatim;nonempty supportingToolCallIds per claim else unresolvedQuestions. No runtime_*/old/omitted/planning summaries as evidence/authority;hypotheses unverified;unknown never healthy.
+Support THIS run's tool_call_id(even without contextReference)/bound current_execution_evidence;copy numeric thresholds/IDs verbatim;nonempty supportingToolCallIds per claim else unresolvedQuestions. No runtime_*/old/omitted/planning summaries as evidence/authority;hypotheses unverified;unknown never healthy. Never cite unreturned query args, array index, or self-computed day deltas in claims/summary.
 Final schema (unknown fields reject analysis): ${JSON.stringify(tb.toJSONSchema(providerSchema))}`;
 export const MODEL_ANALYSIS_POLICY = `
 First batch: current values before metadata/alerts/relations: query_metrics(one core/returned ID; FS used/size together, same narrow window, no series_index) or get_resource_observations(limit:4). discover is definitions only; follow omitted-page routes.${MODEL_OUTPUT_POLICY}`;
@@ -58,14 +58,14 @@ const SENTENCE_SPLIT = /[。\n!?！？]+/;
 const CLAUSE_SPLIT = /[，。；;\n!?！？]+/;
 const NEGATION_MARKER = /(?:未(?:发现|见|观[测察]到|出现|检测到|捕获|发生|提供|采集到|记录到|暴露|包含|返回)|没有(?:任何)?|无(?:任何)?|缺(?:乏|少)?|不存在(?:任何)?|未发生|并非|并不是|不含|零|0\s*(?:个|条|次))/;
 const POST_EMPTY_MARKER = /^[^，。；;\n]{0,40}(?:(?:均|全|都)?为空|为\s*(?:0|零|\[\s*\])|=\s*(?:0|\[\s*\])|(?:数量|总数|计数|条数)\s*(?:为|是|=)\s*0\b|缺少|缺失|未留档|未记录|未捕获|无(?:任何)?(?:等待|阻塞|锁|异常|记录))/;
-const DIMENSION_CARDINALITY_AFTER = /^\s*(?:(?:个|条|组)\s*(?:[a-z0-9_.*-]+\s+)?)?(?:返回)?(?:库维度|数据库|实例|节点|主机|设备|挂载点|接口|序列|维度|维|库)/i;
+const DIMENSION_CARDINALITY_AFTER = /^\s*(?:(?:个|条|组)\s*(?:[a-z0-9_.*-]+\s+)?)?(?:返回)?(?:库维度|数据库|实例|节点|主机|设备|挂载点|接口|序列|维度|维|库|dimensions?\b|series\b)/i;
 const METRIC_CATALOG_COUNT_AFTER = /^\s*(?:个|条|项)?(?:监控)?指标/;
-const POINT_COUNT_AFTER = /^\s*(?:个|条)?(?:有效|原始)?(?:采样点|观测点|样本点|数据点|点)/;
-const REMAINDER_BEFORE = /(?:其余|其他|剩余|另外)\s*$/;
+const POINT_COUNT_AFTER = /^\s*(?:个|条)?(?:有效|原始|不同)?(?:采样点|观测点|样本点|数据点|时间点|点)/;
+const REMAINDER_BEFORE = /(?:其余|其他|剩余|另外|除[^，。；;\n]{1,40}外(?:的)?)\s*$/;
 const UNIVERSAL_SERIES_CLAUSE = /(?:均|全部|全都|所有)/;
 const UNIVERSAL_POINT_COUNT_CLAUSE = /(?:均|全部|全都|所有|各库|各维|各序列|每个|每维|每条|per[\s-]?series|each)/i;
 const AGGREGATE_POINT_COUNT_BEFORE = /(?:共(?:计|返回|有|含)?|总(?:计|共|数)?|累计|合计|total)\s*$/i;
-const UNCERTAINTY_MARKER = /(?:未观测|不能确认|无法确认|尚待验证|未证实|缺乏.*证据|不足以确定|不能以\s*0\s*(?:补齐|替代|填充|伪装))/;
+const UNCERTAINTY_MARKER = /(?:未观测|不能确认|无法确认|尚待验证|未证实|缺乏.*证据|不足以确定|不能排除|无法排除|不能以\s*0\s*(?:补齐|替代|填充|伪装)|不能(?:推定|假设|视为|当作)(?:为|成)?\s*0)/;
 const FALSE_FLAG_CLAUSE = /(?:均为\s*false|为\s*false|=\s*false|:\s*false)/i;
 const EPOCH_MS_MIN = 946_684_800_000; // 2000-01-01T00:00:00.000Z
 const EPOCH_MS_MAX = 4_102_444_800_000; // 2100-01-01T00:00:00.000Z
@@ -168,6 +168,15 @@ interface ObservedMetric {
   time?: number;
 }
 
+interface SeriesSummaryStats {
+  truncated: boolean;
+  windowFrom?: number;
+  windowTo?: number;
+  peak?: { value: number; time?: number };
+  trough?: { value: number; time?: number };
+  latest?: { value: number; time?: number };
+}
+
 interface EvidenceProfile {
   hasContent: boolean;
   positiveFaults: Set<FaultKind>;
@@ -186,6 +195,7 @@ interface EvidenceProfile {
   waitEdgesCounts: Set<number>;
   seriesPointCounts: Map<string, Set<number>>;
   metricTotalPointCounts: Map<string, Set<number>>;
+  seriesStats: Map<string, SeriesSummaryStats>;
   targets: Map<string, ScopedTargetInfo>;
 }
 
@@ -208,6 +218,7 @@ function createEmptyProfile(): EvidenceProfile {
     waitEdgesCounts: new Set<number>(),
     seriesPointCounts: new Map<string, Set<number>>(),
     metricTotalPointCounts: new Map<string, Set<number>>(),
+    seriesStats: new Map<string, SeriesSummaryStats>(),
     targets: new Map<string, ScopedTargetInfo>(),
   };
 }
@@ -458,20 +469,44 @@ function recordMetricObservations(raw: unknown, profile: EvidenceProfile): void 
         // Index exact observed summary samples (peak / trough / latest) preserved by metric projection
         // so compact model previews that surface [peak, latest] remain strictly grounded per series.
         const summary = recordObject(row.projectionSummary);
+        const windowFrom = typeof payloadWindow?.from === 'number' && Number.isFinite(payloadWindow.from)
+          ? payloadWindow.from
+          : undefined;
+        const windowTo = typeof payloadWindow?.to === 'number' && Number.isFinite(payloadWindow.to)
+          ? payloadWindow.to
+          : undefined;
         if (summary) {
           let compactUniqueCount = pts.length;
+          const stats: SeriesSummaryStats = {
+            truncated: summary.truncated === true
+              || row.truncated === true
+              || (typeof summary.inputPoints === 'number' && summary.inputPoints > pts.length),
+            ...(windowFrom !== undefined ? { windowFrom } : {}),
+            ...(windowTo !== undefined ? { windowTo } : {}),
+          };
           for (const key of ['peak', 'trough', 'latest'] as const) {
             const sp = recordObject(summary[key]);
             if (!sp) continue;
             const spTime = parseObsTime(sp.time);
+            const spVal = usable ? extractStructuredNumericValue(sp.value) : Number.NaN;
+            if (Number.isFinite(spVal)) {
+              stats[key] = { value: spVal, ...(spTime !== undefined ? { time: spTime } : {}) };
+            }
             if (spTime !== undefined && seenTimes.has(spTime)) continue;
             if (spTime !== undefined) seenTimes.add(spTime);
             add(item.id, undefined, payload.resource, rowDims, usable ? sp.value : null, item.unit, item.id, sp.time);
             if (key === 'peak' || key === 'latest') compactUniqueCount += 1;
           }
+          profile.seriesStats.set(series, stats);
           if (compactUniqueCount > pts.length) {
             addCountToMap(profile.seriesPointCounts, series, compactUniqueCount);
           }
+        } else if (windowFrom !== undefined || windowTo !== undefined || row.truncated === true) {
+          profile.seriesStats.set(series, {
+            truncated: row.truncated === true,
+            ...(windowFrom !== undefined ? { windowFrom } : {}),
+            ...(windowTo !== undefined ? { windowTo } : {}),
+          });
         }
       }
       if (totalMetricPoints > 0) {
@@ -790,6 +825,25 @@ function mergeProfiles(entries: readonly EvidenceProfile[]): EvidenceProfile {
     for (const [metricId, counts] of entry.metricTotalPointCounts.entries()) {
       for (const c of counts) addCountToMap(merged.metricTotalPointCounts, metricId, c);
     }
+    for (const [seriesId, stats] of entry.seriesStats.entries()) {
+      const prev = merged.seriesStats.get(seriesId);
+      if (!prev) {
+        merged.seriesStats.set(seriesId, { ...stats });
+      } else {
+        merged.seriesStats.set(seriesId, {
+          truncated: prev.truncated || stats.truncated,
+          windowFrom: prev.windowFrom !== undefined && stats.windowFrom !== undefined
+            ? Math.min(prev.windowFrom, stats.windowFrom)
+            : (prev.windowFrom ?? stats.windowFrom),
+          windowTo: prev.windowTo !== undefined && stats.windowTo !== undefined
+            ? Math.max(prev.windowTo, stats.windowTo)
+            : (prev.windowTo ?? stats.windowTo),
+          peak: prev.peak ?? stats.peak,
+          trough: prev.trough ?? stats.trough,
+          latest: prev.latest ?? stats.latest,
+        });
+      }
+    }
     for (const [name, info] of entry.targets.entries()) {
       const target = getOrCreateTarget(merged, name);
       for (const f of info.positiveFaults) target.positiveFaults.add(f);
@@ -870,25 +924,76 @@ function isGroundedInPool(n: number, pool: readonly number[], isPercent: boolean
 function withoutTimeAndVersion(text: string): string {
   return text
     .replace(/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?(?:[–—-]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?/g, m => ' '.repeat(m.length))
+    .replace(/\b\d{2}:\d{2}(?:\/\d{2})+Z?\b/g, m => ' '.repeat(m.length))
     .replace(/\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b/g, m => ' '.repeat(m.length))
     .replace(/\b[vV]\d+(?:\.\d+)*\b/g, m => ' '.repeat(m.length))
-    .replace(/\b\d+(?:\.\d+){2,}\b/g, m => ' '.repeat(m.length));
+    .replace(/\b\d+(?:\.\d+){2,}\b/g, m => ' '.repeat(m.length))
+    .replace(/(?<=(?:\b(?:MySQL|PostgreSQL|Postgres|Oracle|MariaDB|DM)|达梦)\s*)\d+\.\d+(?:\.\d+)*\b/gi, m => ' '.repeat(m.length));
 }
 
-function matchesMetricValue(sample: ObservedMetric, value: number, unit: string): boolean {
+type MetricStatRole = 'peak' | 'min' | 'latest' | 'any';
+type CompareOp = 'eq' | 'gt' | 'gte' | 'lt' | 'lte';
+
+function compareScalar(actual: number, stated: number, op: CompareOp, relTolerance = 1e-4): boolean {
+  if (op === 'eq') return approxEqual(actual, stated, relTolerance);
+  if (op === 'gt') return actual > stated && !approxEqual(actual, stated, relTolerance);
+  if (op === 'gte') return actual > stated || approxEqual(actual, stated, relTolerance);
+  if (op === 'lt') return actual < stated && !approxEqual(actual, stated, relTolerance);
+  return actual < stated || approxEqual(actual, stated, relTolerance);
+}
+
+function compareMetricValue(sample: ObservedMetric, value: number, unit: string, op: CompareOp = 'eq'): boolean {
   if (!Number.isFinite(sample.value)) return false;
   const statedUnit = /^(?:次\s*[/／]\s*秒|次每秒)$/.test(unit) ? 'count/s' : unit.toLowerCase();
-  if (!statedUnit || statedUnit === sample.unit?.toLowerCase()) return approxEqual(value, sample.value);
+  if (!statedUnit || statedUnit === sample.unit?.toLowerCase()) {
+    return compareScalar(sample.value, value, op);
+  }
   if (!sample.unit) return false;
   const durationUnit = /^(?:ms|毫秒|seconds?|secs?|s|秒|minutes?|mins?|min|分钟)$/i;
   if (durationUnit.test(unit) && durationUnit.test(sample.unit)) {
-    return approxEqual(durationToMs(value, unit), durationToMs(sample.value, sample.unit));
+    return compareScalar(durationToMs(sample.value, sample.unit), durationToMs(value, unit), op);
   }
   const bytesUnit = /^(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|By|bytes|B)$/i;
   if (bytesUnit.test(unit) && bytesUnit.test(sample.unit)) {
-    return byteSizeToBytes(value, unit).some(a => byteSizeToBytes(sample.value, sample.unit!).some(b => approxEqual(a, b, 0.015)));
+    return byteSizeToBytes(sample.value, sample.unit).some(actualBytes =>
+      byteSizeToBytes(value, unit).some(statedBytes => compareScalar(actualBytes, statedBytes, op, 0.015)),
+    );
   }
   return false;
+}
+
+function detectMetricStatRole(localPrefix: string, localSuffix: string): MetricStatRole {
+  let bestRole: MetricStatRole | 'avg' | null = null;
+  let bestEnd = -1;
+  const checkPattern = (regex: RegExp, role: MetricStatRole | 'avg') => {
+    for (const m of localPrefix.matchAll(regex)) {
+      const end = (m.index ?? 0) + m[0].length;
+      if (end >= bestEnd) {
+        bestEnd = end;
+        bestRole = role;
+      }
+    }
+  };
+  checkPattern(/(?:最新值|最新(?:观测|采样|返回)?(?:样本|点)?(?:值)?|末值|最后(?:一个)?(?:采样|观测|返回)?(?:样本|点)?(?:值)?|最近(?:一次)?值|\blatest\b|\blast\b)/gi, 'latest');
+  checkPattern(/(?:最低值|最小值|谷值|最低|最小|\btrough\b|\bmin\b)/gi, 'min');
+  checkPattern(/(?:峰值|最高值|最大值|最高|最大|\bpeak\b|\bmax\b)/gi, 'peak');
+  checkPattern(/(?:平均值|均值|\bavg\b|\bmean\b)/gi, 'avg');
+  if (bestRole !== null) {
+    return bestRole === 'avg' ? 'any' : bestRole;
+  }
+  if (/^\s*(?:为|的)?(?:峰值|最高|最大)/.test(localSuffix)) return 'peak';
+  if (/^\s*(?:为|的)?(?:最低|最小|谷值)/.test(localSuffix)) return 'min';
+  if (/^\s*(?:为|的)?(?:最新值?|末值)/.test(localSuffix)) return 'latest';
+  return 'any';
+}
+
+function detectCompareOp(localPrefix: string): CompareOp {
+  const tail = localPrefix.slice(Math.max(0, localPrefix.length - 20));
+  if (/(?:>=|≥|大于等于|不小于|不低于|不少于|至少(?:为|达|达到)?)\s*$/.test(tail)) return 'gte';
+  if (/(?:<=|≤|小于等于|不大于|不超过|不多于|至多(?:为)?)\s*$/.test(tail)) return 'lte';
+  if (/(?:(?<![<>=!])>|大于|超过|高于|多于)\s*$/.test(tail)) return 'gt';
+  if (/(?:(?<![<>=!])<|小于|低于|少于|不足)\s*$/.test(tail)) return 'lt';
+  return 'eq';
 }
 
 interface MetricAnchor {
@@ -1035,6 +1140,114 @@ function extractPointTimeRefs(clause: string): PointTimeRef[] {
   return refs;
 }
 
+interface TimeRangeRef {
+  index: number;
+  end: number;
+  isOutsideQualifier: boolean;
+  containsSampleTime: (sampleMs: number) => boolean;
+  coversSpan: (minMs: number, maxMs: number) => boolean;
+}
+
+function extractTimeRanges(clause: string): TimeRangeRef[] {
+  const ranges: TimeRangeRef[] = [];
+  const timeRangeRegex = /((?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)\s*(?:[–—~]|至|到|-(?=\s*\d{2}:|\s*\d{4}-))\s*((?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)/g;
+  const parseEndOffsetMs = (raw: string): number => {
+    const m = /(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?/.exec(raw);
+    if (!m) return 0;
+    if (m[4]) return 0;
+    if (m[3]) return 999;
+    return 59_999;
+  };
+  const parseTodMs = (raw: string): { startMs: number; endMs: number } | null => {
+    const m = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?Z?$/.exec(raw.trim());
+    if (!m) return null;
+    const h = Number(m[1]), min = Number(m[2]);
+    const sec = m[3] ? Number(m[3]) : 0;
+    const ms = m[4] ? Number(m[4].padEnd(3, '0').slice(0, 3)) : 0;
+    if (h > 23 || min > 59 || sec > 59) return null;
+    const base = ((h * 60 + min) * 60 + sec) * 1000 + ms;
+    const pad = m[4] ? 0 : m[3] ? 999 : 59_999;
+    return { startMs: base, endMs: base + pad };
+  };
+  const normalizeIso = (raw: string, fallbackDate?: string): string | null => {
+    const trimmed = raw.trim();
+    const datePrefix = /^(\d{4}-\d{2}-\d{2})[T ]/.exec(trimmed);
+    const full = datePrefix ? trimmed.replace(' ', 'T') : fallbackDate ? `${fallbackDate}T${trimmed}` : null;
+    if (!full) return null;
+    return /(?:Z|[+-]\d{2}:?\d{2})$/.test(full) ? full : `${full}Z`;
+  };
+
+  for (const m of clause.matchAll(timeRangeRegex)) {
+    const start = m.index;
+    const end = start + m[0].length;
+    const leftRaw = m[1].trim();
+    const rightRaw = m[2].trim();
+    const afterRange = clause.slice(end, Math.min(clause.length, end + 8));
+    const isOutsideQualifier = /^\s*(?:之|以)?外/.test(afterRange);
+    const leftDateMatch = /^(\d{4}-\d{2}-\d{2})[T ]/.exec(leftRaw);
+    const rightDateMatch = /^(\d{4}-\d{2}-\d{2})[T ]/.exec(rightRaw);
+
+    if (leftDateMatch || rightDateMatch) {
+      const inheritedDate = leftDateMatch?.[1] ?? rightDateMatch?.[1];
+      const leftIso = normalizeIso(leftRaw, inheritedDate);
+      const rightIso = normalizeIso(rightRaw, inheritedDate);
+      if (!leftIso || !rightIso) continue;
+      const startMs = Date.parse(leftIso);
+      const rawEndMs = Date.parse(rightIso);
+      if (!Number.isFinite(startMs) || !Number.isFinite(rawEndMs)) continue;
+      const endMs = rawEndMs + parseEndOffsetMs(rightRaw);
+      if (startMs > endMs) continue;
+      ranges.push({
+        index: start,
+        end,
+        isOutsideQualifier,
+        containsSampleTime: (sampleMs: number) => sampleMs >= startMs && sampleMs <= endMs,
+        coversSpan: (minMs: number, maxMs: number) => startMs <= minMs && endMs >= maxMs,
+      });
+    } else {
+      const leftTod = parseTodMs(leftRaw);
+      const rightTod = parseTodMs(rightRaw);
+      if (!leftTod || !rightTod) continue;
+      const startTod = leftTod.startMs;
+      const endTod = rightTod.endMs;
+      const containsTod = (sampleMs: number) => {
+        const d = new Date(sampleMs);
+        const tod = ((d.getUTCHours() * 60 + d.getUTCMinutes()) * 60 + d.getUTCSeconds()) * 1000 + d.getUTCMilliseconds();
+        return startTod <= endTod ? (tod >= startTod && tod <= endTod) : (tod >= startTod || tod <= endTod);
+      };
+      ranges.push({
+        index: start,
+        end,
+        isOutsideQualifier,
+        containsSampleTime: containsTod,
+        coversSpan: (minMs: number, maxMs: number) =>
+          maxMs - minMs < 86_400_000 && containsTod(minMs) && containsTod(maxMs),
+      });
+    }
+  }
+
+  const epochRangeRegex = /(?<!\d)(\d{13})(?!\d)\s*(?:[–—~-]|至|到)\s*(?<!\d)(\d{13})(?!\d)/g;
+  for (const m of clause.matchAll(epochRangeRegex)) {
+    const start = m.index;
+    const end = start + m[0].length;
+    const startMs = Number(m[1]);
+    const endMs = Number(m[2]);
+    if (!isEpochMsTimestamp(startMs) || !isEpochMsTimestamp(endMs) || startMs > endMs) continue;
+    const afterRange = clause.slice(end, Math.min(clause.length, end + 8));
+    const isOutsideQualifier = /^\s*(?:之|以)?外/.test(afterRange);
+    ranges.push({
+      index: start,
+      end,
+      isOutsideQualifier,
+      containsSampleTime: (sampleMs: number) => sampleMs >= startMs && sampleMs <= endMs,
+      coversSpan: (minMs: number, maxMs: number) => startMs <= minMs && endMs >= maxMs,
+    });
+  }
+
+  ranges.sort((a, b) => a.index - b.index);
+  return ranges;
+}
+
 // Return the positions of grounded numeric assertions. Once a clause names a metric,
 // its numbers must come from that metric and series, never the receipt's general number pool.
 function matchMetricAssertions(
@@ -1042,6 +1255,7 @@ function matchMetricAssertions(
   samples: readonly ObservedMetric[],
   seriesPointCounts: ReadonlyMap<string, ReadonlySet<number>>,
   metricTotalPointCounts: ReadonlyMap<string, ReadonlySet<number>>,
+  seriesStats: ReadonlyMap<string, SeriesSummaryStats>,
   inherited?: InheritedMetricContext,
   outScopes?: Map<string, string>,
 ): Set<number> | null {
@@ -1097,10 +1311,19 @@ function matchMetricAssertions(
     addScope('dimension:cpu', m[0]);
     dimensionKeys.add('dimension:cpu');
   }
-  const scopeHits = findMentionedTargets(clause, scopes, true);
+  const allScopeHits = findMentionedTargets(clause, scopes, true);
+  const isExcludedScopeHit = (hit: { index: number; end: number }) =>
+    /(?:除|除了)\s*$/.test(clause.slice(Math.max(0, hit.index - 6), hit.index))
+    && /^\s*(?:以)?外/.test(clause.slice(hit.end, Math.min(clause.length, hit.end + 8)));
+  const isRangeEndpointScopeHit = (hit: { index: number; end: number }) =>
+    /^\s*(?:…|\.\.\.?|[~～–—])/.test(clause.slice(hit.end, Math.min(clause.length, hit.end + 4)))
+    || /(?:…|\.\.\.?|[~～–—])\s*$/.test(clause.slice(Math.max(0, hit.index - 4), hit.index));
+  const excludedScopeHits = allScopeHits.filter(isExcludedScopeHit);
+  const scopeHits = allScopeHits.filter(hit => !isExcludedScopeHit(hit) && !isRangeEndpointScopeHit(hit));
   const pointTimeRefs = extractPointTimeRefs(clause);
+  const timeRangeRefs = extractTimeRanges(clause);
   const numericText = withoutTimeAndVersion(clause).split('');
-  for (const { index, end } of scopeHits) numericText.fill(' ', index, end);
+  for (const { index, end } of allScopeHits) numericText.fill(' ', index, end);
   for (const { index, end } of chineseResourceHits) numericText.fill(' ', index, end);
   // Alert IDs and threshold specifications in a metric clause are alert metadata
   // (validated by Step 6 against globalNumbers), not time-series sample values.
@@ -1118,35 +1341,13 @@ function matchMetricAssertions(
   const respectively = /分别|依次|respectively/i.test(clause);
   const isUniversalSeries = UNIVERSAL_SERIES_CLAUSE.test(clause);
   const isUniversalPointCount = UNIVERSAL_POINT_COUNT_CLAUSE.test(clause);
-  const isRemainderClause = /(?:其余|其他|剩余|另外)/.test(clause);
-  const isPeakClause = /(?:峰值|最高|最大|peak|max)/i.test(clause);
+  const isRemainderClause = /(?:其余|其他|剩余|另外|除[^，。；;\n]{1,40}外(?:的)?)/.test(clause);
+  const clauseStatRole = detectMetricStatRole(clause, '');
 
-  const filterSeriesCandidates = (
-    seriesSamples: readonly ObservedMetric[],
-    val: number,
-    unit: string,
-    requirePeak: boolean,
-    attachedTimes: readonly PointTimeRef[],
-  ): ObservedMetric[] => {
-    const finiteSamples = seriesSamples.filter(s => Number.isFinite(s.value));
-    if (finiteSamples.length === 0) return [];
-    let maxVal = -Infinity;
-    if (requirePeak) {
-      for (const s of finiteSamples) if (s.value > maxVal) maxVal = s.value;
-    }
-    const valueMatches = finiteSamples.filter(s =>
-      matchesMetricValue(s, val, unit) && (!requirePeak || approxEqual(s.value, maxVal)),
-    );
-    if (valueMatches.length === 0) return [];
-    const hasObservedTimes = finiteSamples.some(s => s.time !== undefined);
-    if (!hasObservedTimes || attachedTimes.length === 0) return valueMatches;
-
-    // Partition attached time refs into moment groups:
-    // - Conjunction-separated refs (e.g. "04:33:00Z 和 04:35:00Z 均为 4" or "分别对应 04:33:00Z、04:35:00Z")
-    //   represent distinct moments that must EACH match a sample in `valueMatches`.
-    // - Adjacent non-conjunction refs (e.g. "2026-11-30T04:25:00Z ...（epoch ms 1796012700000）")
-    //   describe the SAME moment and must jointly match the SAME sample in `valueMatches`.
+  const partitionTimeRefGroups = (attachedTimes: readonly PointTimeRef[]): { groups: PointTimeRef[][]; disjunctive: boolean } => {
     const groups: PointTimeRef[][] = [];
+    let sawDisjunctive = false;
+    let sawConjunctive = false;
     for (const ref of attachedTimes) {
       const prevGroup = groups.at(-1);
       const prev = prevGroup?.at(-1);
@@ -1156,31 +1357,176 @@ function matchMetricAssertions(
       }
       const sameClause = prev.end <= ref.index && ref.end <= clause.length;
       const between = sameClause ? clause.slice(prev.end, ref.index) : '';
-      const isSeparateMoment = !sameClause || /(?:和|与|及|、|,|分别)/.test(between);
-      if (isSeparateMoment) {
+      if (sameClause && /(?:或者|或|\bor\b)/i.test(between)) {
+        sawDisjunctive = true;
+        groups.push([ref]);
+      } else if (!sameClause || /(?:和|与|及|、|,|分别)/.test(between)) {
+        sawConjunctive = true;
         groups.push([ref]);
       } else {
         prevGroup!.push(ref);
       }
     }
+    return { groups, disjunctive: sawDisjunctive && !sawConjunctive };
+  };
 
+  interface SeriesMatchOutcome {
+    matched: ObservedMetric[];
+    witnessedOptionIndices: Set<number>;
+  }
+
+  const filterSeriesCandidates = (
+    seriesId: string,
+    seriesSamples: readonly ObservedMetric[],
+    val: number,
+    unit: string,
+    statRole: MetricStatRole,
+    compareOp: CompareOp,
+    attachedTimes: readonly PointTimeRef[],
+    attachedRanges: readonly TimeRangeRef[],
+  ): SeriesMatchOutcome => {
+    const empty: SeriesMatchOutcome = { matched: [], witnessedOptionIndices: new Set() };
+    const finiteSamples = seriesSamples.filter(s => Number.isFinite(s.value));
+    if (finiteSamples.length === 0) return empty;
+    const stats = seriesStats.get(seriesId);
+    const observedTimes = finiteSamples.map(s => s.time).filter((t): t is number => t !== undefined);
+    const hasObservedTimes = observedTimes.length > 0;
+
+    let isProperSubInterval = false;
+    let workingSamples: ObservedMetric[] = finiteSamples;
+    if (hasObservedTimes && attachedRanges.length > 0) {
+      const minObs = Math.min(...observedTimes);
+      const maxObs = Math.max(...observedTimes);
+      const spanStart = stats?.windowFrom !== undefined ? Math.min(stats.windowFrom, minObs) : minObs;
+      const spanEnd = stats?.latest?.time !== undefined
+        ? Math.max(stats.latest.time, maxObs)
+        : (stats?.windowTo !== undefined ? Math.min(stats.windowTo, maxObs) : maxObs);
+      isProperSubInterval = attachedRanges.some(range =>
+        !range.coversSpan(spanStart, spanEnd)
+        || observedTimes.some(t => !range.containsSampleTime(t)),
+      );
+      if (isProperSubInterval) {
+        workingSamples = finiteSamples.filter(s => s.time !== undefined && attachedRanges.every(r => r.containsSampleTime(s.time!)));
+        if (workingSamples.length === 0) return empty;
+      }
+    }
+
+    // Select candidate samples for the requested statistic role (`peak` / `min` / `latest` / `any`).
+    let roleCandidates: ObservedMetric[] = workingSamples;
+    if (statRole === 'peak') {
+      if (isProperSubInterval && stats?.truncated) {
+        // On a truncated series, full-window summary alone cannot establish an arbitrary sub-interval's peak
+        // unless the sub-interval contains an observed sample achieving the full-window peak (for eq)
+        // or proves a sound inequality bound.
+        const subMax = Math.max(...workingSamples.map(s => s.value));
+        const fullPeak = stats.peak?.value ?? Math.max(...finiteSamples.map(s => s.value));
+        if (compareOp === 'eq') {
+          if (!approxEqual(subMax, fullPeak)) return empty;
+          roleCandidates = workingSamples.filter(s => approxEqual(s.value, subMax));
+        } else if (compareOp === 'gt' || compareOp === 'gte') {
+          roleCandidates = workingSamples.filter(s => approxEqual(s.value, subMax));
+        } else {
+          // lt / lte on a truncated sub-interval is only sound if the full-window peak already satisfies it.
+          const peakSample = workingSamples.find(s => approxEqual(s.value, fullPeak))
+            ?? { ...workingSamples[0], value: fullPeak };
+          if (!compareMetricValue(peakSample, val, unit, compareOp)) return empty;
+          roleCandidates = [peakSample];
+        }
+      } else if (!isProperSubInterval && stats?.peak) {
+        roleCandidates = workingSamples.filter(s => approxEqual(s.value, stats.peak!.value));
+      } else {
+        const maxVal = Math.max(...workingSamples.map(s => s.value));
+        roleCandidates = workingSamples.filter(s => approxEqual(s.value, maxVal));
+      }
+    } else if (statRole === 'min') {
+      if (isProperSubInterval && stats?.truncated) {
+        const subMin = Math.min(...workingSamples.map(s => s.value));
+        const fullMin = stats.trough?.value ?? Math.min(...finiteSamples.map(s => s.value));
+        if (compareOp === 'eq') {
+          if (!approxEqual(subMin, fullMin)) return empty;
+          roleCandidates = workingSamples.filter(s => approxEqual(s.value, subMin));
+        } else if (compareOp === 'lt' || compareOp === 'lte') {
+          roleCandidates = workingSamples.filter(s => approxEqual(s.value, subMin));
+        } else {
+          const minSample = workingSamples.find(s => approxEqual(s.value, fullMin))
+            ?? { ...workingSamples[0], value: fullMin };
+          if (!compareMetricValue(minSample, val, unit, compareOp)) return empty;
+          roleCandidates = [minSample];
+        }
+      } else if (!isProperSubInterval && stats?.trough) {
+        roleCandidates = workingSamples.filter(s => approxEqual(s.value, stats.trough!.value));
+      } else {
+        const minVal = Math.min(...workingSamples.map(s => s.value));
+        roleCandidates = workingSamples.filter(s => approxEqual(s.value, minVal));
+      }
+    } else if (statRole === 'latest') {
+      if (isProperSubInterval && stats?.truncated) {
+        if (!stats.latest || stats.latest.time === undefined || !attachedRanges.every(r => r.containsSampleTime(stats.latest!.time!))) {
+          return empty;
+        }
+        roleCandidates = workingSamples.filter(s =>
+          approxEqual(s.value, stats.latest!.value) && s.time === stats.latest!.time,
+        );
+      } else if (!isProperSubInterval && stats?.latest) {
+        roleCandidates = workingSamples.filter(s =>
+          approxEqual(s.value, stats.latest!.value)
+          && (stats.latest!.time === undefined || s.time === undefined || s.time === stats.latest!.time),
+        );
+      } else {
+        const timed = workingSamples.filter(s => s.time !== undefined);
+        if (timed.length > 0) {
+          const maxTime = Math.max(...timed.map(s => s.time!));
+          roleCandidates = timed.filter(s => s.time === maxTime);
+        } else {
+          roleCandidates = [workingSamples.at(-1)!];
+        }
+      }
+    }
+
+    const valueMatches = roleCandidates.filter(s => compareMetricValue(s, val, unit, compareOp));
+    if (valueMatches.length === 0) return empty;
+    if (!hasObservedTimes || attachedTimes.length === 0) {
+      return { matched: valueMatches, witnessedOptionIndices: new Set() };
+    }
+
+    const { groups, disjunctive } = partitionTimeRefGroups(attachedTimes);
     const matched = new Set<ObservedMetric>();
-    for (const group of groups) {
+    const witnessedOptionIndices = new Set<number>();
+
+    if (disjunctive) {
+      for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+        const group = groups[gIdx];
+        const groupHits = valueMatches.filter(s =>
+          s.time !== undefined && group.every(ref => ref.matchesSampleTime(s.time!)),
+        );
+        if (groupHits.length > 0) {
+          witnessedOptionIndices.add(gIdx);
+          for (const hit of groupHits) matched.add(hit);
+        }
+      }
+      return { matched: [...matched], witnessedOptionIndices };
+    }
+
+    for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+      const group = groups[gIdx];
       const groupHits = valueMatches.filter(s =>
         s.time !== undefined && group.every(ref => ref.matchesSampleTime(s.time!)),
       );
-      if (groupHits.length === 0) return [];
+      if (groupHits.length === 0) return empty;
+      witnessedOptionIndices.add(gIdx);
       for (const hit of groupHits) matched.add(hit);
     }
-    return [...matched];
+    return { matched: [...matched], witnessedOptionIndices };
   };
 
   const matchingSeriesForValue = (
     candidates: readonly ObservedMetric[],
     val: number,
     unit: string,
-    requirePeak: boolean,
+    statRole: MetricStatRole,
+    compareOp: CompareOp,
     attachedTimes: readonly PointTimeRef[],
+    attachedRanges: readonly TimeRangeRef[],
   ): Set<string> => {
     const bySeries = new Map<string, ObservedMetric[]>();
     for (const s of candidates) {
@@ -1188,11 +1534,20 @@ function matchMetricAssertions(
       list.push(s);
       bySeries.set(s.series, list);
     }
+    const { groups, disjunctive } = partitionTimeRefGroups(attachedTimes);
     const matched = new Set<string>();
+    const allWitnessed = new Set<number>();
     for (const [seriesId, list] of bySeries) {
-      if (filterSeriesCandidates(list, val, unit, requirePeak, attachedTimes).length > 0) {
+      const outcome = filterSeriesCandidates(seriesId, list, val, unit, statRole, compareOp, attachedTimes, attachedRanges);
+      if (outcome.matched.length > 0) {
         matched.add(seriesId);
+        for (const idx of outcome.witnessedOptionIndices) allWitnessed.add(idx);
       }
+    }
+    // For disjunctive timestamp lists (e.g. "04:20:00Z 或 04:38:40Z"), every listed option
+    // must be witnessed by at least one matched series so fabricated timestamps cannot sneak in.
+    if (disjunctive && groups.length > 1 && allWitnessed.size < groups.length) {
+      return new Set();
     }
     return matched;
   };
@@ -1222,11 +1577,22 @@ function matchMetricAssertions(
     if (selectedScopes.size === 0 && !isRemainderClause && !isUniversalSeries && inherited?.scopes?.size) {
       for (const [k, v] of inherited.scopes) selectedScopes.set(k, v);
     }
-    const candidates = samples.filter(sample => anchor.matches(sample.id) && [...selectedScopes].every(([key, label]) => {
+    const excludedScopeChecks: Array<{ key: string; label: string }> = [];
+    for (const hit of excludedScopeHits) {
+      for (const key of hit.info.keys) {
+        excludedScopeChecks.push({ key, label: hit.info.name });
+      }
+    }
+    const matchesScopeLabel = (sample: ObservedMetric, key: string, label: string) => {
       const actual = sample.scopes.get(key);
       return actual !== undefined && (label === actual || label === `${key.slice('dimension:'.length)}=${actual}`
         || key === 'dimension:cpu' && label.toLowerCase() === `core${actual}`);
-    }));
+    };
+    const candidates = samples.filter(sample =>
+      anchor.matches(sample.id)
+      && [...selectedScopes].every(([key, label]) => matchesScopeLabel(sample, key, label))
+      && (selectedScopes.size > 0 || !excludedScopeChecks.some(({ key, label }) => matchesScopeLabel(sample, key, label))),
+    );
     const distinctSeries = new Set(candidates.map(s => s.series));
     const parsedNum = parseNumericToken(m[1]);
     const tokenEnd = m.index + m[0].length;
@@ -1292,9 +1658,10 @@ function matchMetricAssertions(
     // 2. Grounded dimension/series cardinality counts (e.g. "返回50个库维度", "其余49个返回维度峰值均为4").
     if (!m[2] && Number.isInteger(parsedNum) && parsedNum > 0 && DIMENSION_CARDINALITY_AFTER.test(clause.slice(tokenEnd))) {
       const hasPrecedingScope = scopeHits.some(hit => hit.index <= m.index);
-      const countCandidates = hasPrecedingScope ? candidates : samples.filter(sample => anchor.matches(sample.id));
+      const allMetricCandidates = samples.filter(sample => anchor.matches(sample.id));
+      const countCandidates = hasPrecedingScope ? candidates : allMetricCandidates;
       const countSeries = new Set(countCandidates.map(s => s.series));
-      const isRemainder = REMAINDER_BEFORE.test(clause.slice(Math.max(0, m.index - 8), m.index));
+      const isRemainder = REMAINDER_BEFORE.test(clause.slice(Math.max(0, m.index - 48), m.index));
       if (!isRemainder && parsedNum === countSeries.size) {
         accepted.add(m.index);
         continue;
@@ -1303,6 +1670,10 @@ function matchMetricAssertions(
         const laterValueMatches = values.slice(ordinal + 1).some(next => {
           const nv = parseNumericToken(next[1]);
           const nextEnd = next.index + next[0].length;
+          const nextPrefix = clause.slice(tokenEnd, next.index);
+          const nextRole = detectMetricStatRole(nextPrefix, clause.slice(nextEnd, nextEnd + 12));
+          const effectiveRole = nextRole !== 'any' ? nextRole : clauseStatRole;
+          const nextOp = detectCompareOp(nextPrefix);
           if (!next[2] && Number.isInteger(nv) && nv > 0 && POINT_COUNT_AFTER.test(clause.slice(nextEnd))) {
             let matchingCount = 0;
             for (const seriesId of countSeries) {
@@ -1310,8 +1681,9 @@ function matchMetricAssertions(
             }
             return matchingCount === parsedNum;
           }
-          const matchedSeries = matchingSeriesForValue(countCandidates, nv, next[2] ?? '', isPeakClause, []);
-          return matchedSeries.size === parsedNum || (!isPeakClause && matchedSeries.size >= parsedNum);
+          const matchedSeries = matchingSeriesForValue(countCandidates, nv, next[2] ?? '', effectiveRole, nextOp, [], []);
+          return matchedSeries.size === parsedNum || (effectiveRole === 'any' && matchedSeries.size >= parsedNum)
+            || (excludedScopeChecks.length > 0 && candidates.length > 0 && new Set(candidates.map(s => s.series)).size === parsedNum);
         });
         if (laterValueMatches) {
           statedRemainderCount = parsedNum;
@@ -1323,31 +1695,70 @@ function matchMetricAssertions(
 
     if (new Set(candidates.flatMap(s => s.version ? [s.version] : [])).size > 1) return null;
 
-    // 3. Collect explicit point-in-time references bound to this metric value assertion.
-    const clauseAttachedTimes = pointTimeRefs.filter(ref => {
-      if (ref.index >= prevValEnd && ref.end <= m.index) return true;
-      if (ref.index >= tokenEnd && ref.end <= nextValStart) {
-        const between = clause.slice(tokenEnd, ref.index);
-        // Attach trailing parenthetical/labeled timestamps such as "峰值 16（epoch ms 1795926300000）".
-        if (!/[，；;、]/.test(between) && between.length <= 24) return true;
+    // 3. Collect explicit point-in-time references and time-range filters bound to this metric value assertion.
+    const clauseAttachedTimes: PointTimeRef[] = [];
+    for (const ref of pointTimeRefs) {
+      if (ref.index >= prevValEnd && ref.end <= m.index) {
+        clauseAttachedTimes.push(ref);
+      } else if (ref.index >= tokenEnd && ref.end <= nextValStart) {
+        const afterRef = clause.slice(ref.end, nextValStart);
+        // A timestamp immediately introducing the next value (e.g. "04:20Z=4、04:22Z=16")
+        // belongs to `nextVal`, never as a trailing timestamp on the current value.
+        if (ordinal + 1 < values.length && /^\s*(?:=|:|：|为|是)\s*$/.test(afterRef)) {
+          continue;
+        }
+        const hasTrailingAnchor = clauseAttachedTimes.length > 0 && clauseAttachedTimes.at(-1)!.index >= tokenEnd;
+        const anchorPos = hasTrailingAnchor ? clauseAttachedTimes.at(-1)!.end : tokenEnd;
+        const between = clause.slice(anchorPos, ref.index);
+        // Attach trailing parenthetical/labeled/chained timestamps (e.g. "峰值 16（epoch 1795926300000）",
+        // "峰值均为 4 count（峰值点时间分布为 04:20:00Z 或 04:38:40Z）").
+        const forbiddenSep = hasTrailingAnchor ? /[，；;]/ : /[，；;、]/;
+        if (!forbiddenSep.test(between) && between.length <= 24) {
+          clauseAttachedTimes.push(ref);
+        }
       }
-      return false;
-    });
+    }
     const attachedTimes = clauseAttachedTimes.length > 0
       ? clauseAttachedTimes
       : (ordinal === 0 && inherited?.pendingTimeRefs?.length ? inherited.pendingTimeRefs : []);
 
+    const clauseAttachedRanges: TimeRangeRef[] = [];
+    for (const range of timeRangeRefs) {
+      if (range.isOutsideQualifier) continue;
+      if (range.index >= prevValEnd && range.end <= m.index) {
+        clauseAttachedRanges.push(range);
+      } else if (attachedTimes.length === 0 && range.index >= tokenEnd && range.end <= nextValStart) {
+        const between = clause.slice(tokenEnd, range.index);
+        if (!/[，；;、]/.test(between) && between.length <= 16 && /(?:[(（]|于|在)/.test(between)) {
+          clauseAttachedRanges.push(range);
+        }
+      }
+    }
+    // If multiple ranges precede the same value (e.g. "请求 04:15–04:30Z ... 实际在 04:26–04:28Z 峰值为 16"),
+    // bind the closest preceding assertion interval.
+    const attachedRanges = clauseAttachedRanges.length > 1
+      ? [clauseAttachedRanges.at(-1)!]
+      : clauseAttachedRanges;
+
     const localPrefix = clause.slice(prevValEnd, m.index);
     const localSuffix = clause.slice(tokenEnd, Math.min(nextValStart, tokenEnd + 12));
-    const localIsMinOrAvg = /(?:最低|最小|平均|均值|min|avg)/i.test(localPrefix);
-    const localIsPeak = !localIsMinOrAvg && (
-      /(?:峰值|最高|最大|peak|max)/i.test(localPrefix)
-      || /^\s*(?:为|的)?(?:峰值|最高|最大)/.test(localSuffix)
-    );
+    const statRole = detectMetricStatRole(localPrefix, localSuffix);
+    const compareOp = detectCompareOp(localPrefix);
+    const isUniquenessAssertion = /(?:唯一|仅有|仅此|\bonly\b)/i.test(localPrefix);
 
     if (distinctSeries.size === 1) {
-      const matched = filterSeriesCandidates(candidates, parsedNum, m[2] ?? '', localIsPeak, attachedTimes);
-      if (matched.length === 0) return null;
+      const seriesId = [...distinctSeries][0];
+      const outcome = filterSeriesCandidates(seriesId, candidates, parsedNum, m[2] ?? '', statRole, compareOp, attachedTimes, attachedRanges);
+      if (outcome.matched.length === 0) return null;
+      const { groups, disjunctive } = partitionTimeRefGroups(attachedTimes);
+      if (disjunctive && groups.length > 1 && outcome.witnessedOptionIndices.size < groups.length) return null;
+      if (isUniquenessAssertion) {
+        const allAnchorCandidates = samples.filter(s => anchor.matches(s.id));
+        if (new Set(allAnchorCandidates.map(s => s.series)).size > 1) {
+          const allMatching = matchingSeriesForValue(allAnchorCandidates, parsedNum, m[2] ?? '', statRole, compareOp, attachedTimes, attachedRanges);
+          if (allMatching.size !== 1 || !allMatching.has(seriesId)) return null;
+        }
+      }
       accepted.add(m.index);
       for (const ref of attachedTimes) {
         if (ref.kind === 'epoch_ms') accepted.add(ref.index);
@@ -1355,9 +1766,10 @@ function matchMetricAssertions(
       continue;
     }
     if (distinctSeries.size > 1 && (isUniversalSeries || statedRemainderCount !== null)) {
-      const matchedSeries = matchingSeriesForValue(candidates, parsedNum, m[2] ?? '', localIsPeak || isPeakClause, attachedTimes);
+      const effectiveRole = statRole !== 'any' ? statRole : clauseStatRole;
+      const matchedSeries = matchingSeriesForValue(candidates, parsedNum, m[2] ?? '', effectiveRole, compareOp, attachedTimes, attachedRanges);
       if (matchedSeries.size === distinctSeries.size
-        || (statedRemainderCount !== null && (matchedSeries.size === statedRemainderCount || (!(localIsPeak || isPeakClause) && matchedSeries.size >= statedRemainderCount)))) {
+        || (statedRemainderCount !== null && (matchedSeries.size === statedRemainderCount || (effectiveRole === 'any' && matchedSeries.size >= statedRemainderCount)))) {
         accepted.add(m.index);
         for (const ref of attachedTimes) {
           if (ref.kind === 'epoch_ms') accepted.add(ref.index);
@@ -1403,6 +1815,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
         merged.observations,
         merged.seriesPointCounts,
         merged.metricTotalPointCounts,
+        merged.seriesStats,
         undefined,
         clauseScopes,
       );
@@ -1415,6 +1828,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
             merged.observations,
             merged.seriesPointCounts,
             merged.metricTotalPointCounts,
+            merged.seriesStats,
             fallbackCtx,
             clauseScopes,
           );
@@ -1433,7 +1847,7 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
           } else if (
             inheritedMatch === null
             && inheritedContext
-            && /(?:count|%|\/s|峰值|最高|最大|采样点|观测点|样本点|数据点)/i.test(clause)
+            && /(?:count|%|\/s|峰值|最高|最大|最低|最小|最新|latest|trough|peak|max|min|采样点|观测点|样本点|数据点|时间点)/i.test(clause)
             && !/(?:等待事务|等待边|会话|活跃告警|max_duration_seconds|复测)/i.test(clause)
           ) {
             return true;
@@ -1473,6 +1887,14 @@ function violatesEvidenceGrounding(statement: string, entries: readonly Evidence
       // Absence of a clearing/recovery record (e.g. "没有...锁等待归零记录") is not negating the fault itself.
       const afterFault = clause.slice(match.index + match[0].length);
       if (/^(?:归零|消除|解除|缓解|恢复|清空)/.test(afterFault)) {
+        continue;
+      }
+      // Negating observability catalog/rule definitions (e.g. "监控目录中没有锁等待时长...定义")
+      // describes missing metric/rule definitions, not asserting that no active fault exists.
+      if (
+        /(?:监控目录|指标目录|指标定义|指标\s*ID|告警规则|阈值定义|规则配置|可观测指标|discover)/i.test(clause)
+        && /(?:定义|指标|规则|阈值|配置|覆盖|字段|维度)/.test(afterFault)
+      ) {
         continue;
       }
       const negated = isNegatedBefore(clause, match.index)

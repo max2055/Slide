@@ -352,4 +352,179 @@ describe('Stage 2 E3 model-analysis grounding regressions', () => {
     expect(check('当前快照共有 42 个会话。')).toBeNull();
     expect(check('历史快照有 99 条等待边。')).toBeNull();
   });
+
+  it('enforces sub-interval peak scoping, min/latest stat roles, comparison operators, time-point counts, and catalog-definition negation (Round-14 P1-2, P1-3, P2-1)', () => {
+    const ref = { type: 'instance', id: 101 };
+    const t0 = Date.parse('2026-11-29T04:20:00.000Z');
+    const t1 = Date.parse('2026-11-29T04:22:00.000Z');
+    const t2 = Date.parse('2026-11-29T04:24:00.000Z');
+    const t3 = Date.parse('2026-11-29T04:26:00.000Z');
+    const t4 = Date.parse('2026-11-29T04:28:00.000Z');
+    const seriesAEvidence = [{
+      id: 'ev-a-metrics',
+      metadata_json: { source: 'tool:call_a' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat',
+          resource: ref,
+          window: { from: t0, to: Date.parse('2026-11-29T04:29:00.000Z') },
+          metrics: [{
+            id: 'mysql.threads.connected',
+            unit: 'count',
+            status: 'available',
+            series: [{
+              dimension: null,
+              points: [
+                { time: t0, value: 4 },
+                { time: t1, value: 16 },
+                { time: t2, value: 16 },
+                { time: t3, value: 4 },
+                { time: t4, value: 4 },
+              ],
+            }],
+          }],
+        },
+      },
+    }];
+
+    const checkA = (statement: string) => modelAnalysis(JSON.stringify({
+      analysisVersion: 1,
+      summary: statement,
+      claims: [{ statement, supportingToolCallIds: ['call_a'], contradictingToolCallIds: [] }],
+      hypotheses: [],
+      unresolvedQuestions: [],
+      recommendations: [],
+    }), seriesAEvidence) !== null;
+
+    // P1-2 sub-interval peak scoping
+    expect(checkA('mysql.threads.connected 在 04:22–04:24Z 峰值为 16。')).toBe(true);
+    expect(checkA('mysql.threads.connected 在 04:26–04:28Z 峰值为 16。')).toBe(false);
+    expect(checkA('mysql.threads.connected 在 04:26Z 峰值为 16。')).toBe(false);
+    expect(checkA('mysql.threads.connected 在 04:26–04:28Z 峰值为 4。')).toBe(true);
+    expect(checkA('mysql.threads.connected（unit=count）的历史查询返回观测覆盖为 observed：2026-11-29T04:20Z=4、04:22Z=16、04:24Z=16、04:26Z=4、04:28Z=4。')).toBe(true);
+
+    // P1-3 "时间点" enters the unified point-count check
+    expect(checkA('mysql.threads.connected 返回 4 个时间点。')).toBe(false);
+    expect(checkA('mysql.threads.connected 返回 5 个时间点。')).toBe(true);
+    expect(checkA('mysql.threads.connected 返回 4 个采样点。')).toBe(false);
+    expect(checkA('mysql.threads.connected 返回 5 个采样点。')).toBe(true);
+    expect(checkA('实际返回窗口为 04:20:00Z–04:29:00Z 且仅有 5 个时间点；其他分钟未返回样本，不能推定为 0 或视为连续。')).toBe(true);
+
+    // P1-2 50-DB truncated series with projectionSummary: min/latest roles, >, <, =, uniqueness, disjunctive peak timestamps, truncated sub-interval guard
+    const peak17 = Date.parse('2026-11-29T04:25:00.000Z');
+    const latest17 = Date.parse('2026-11-29T04:39:50.000Z');
+    const peakAlt = Date.parse('2026-11-29T04:38:40.000Z');
+    const fiftySeries = Array.from({ length: 50 }, (_, i) => {
+      if (i === 17) {
+        return {
+          dimension: 'db_orders_17',
+          points: [{ time: peak17, value: 16 }],
+          projectionSummary: {
+            method: 'peak',
+            inputPoints: 120,
+            validPoints: 120,
+            peak: { time: peak17, value: 16 },
+            trough: { time: t0, value: 4 },
+            latest: { time: latest17, value: 4 },
+            outputPoints: 1,
+            truncated: true,
+          },
+        };
+      }
+      const pkTime = i % 2 === 0 ? t0 : peakAlt;
+      return {
+        dimension: `db_svc_${String(i).padStart(2, '0')}`,
+        points: [{ time: pkTime, value: 4 }],
+        projectionSummary: {
+          method: 'peak',
+          inputPoints: 120,
+          validPoints: 120,
+          peak: { time: pkTime, value: 4 },
+          trough: { time: t0, value: 4 },
+          latest: { time: latest17, value: 4 },
+          outputPoints: 1,
+          truncated: true,
+        },
+      };
+    });
+    const d2Evidence = [{
+      id: 'ev-d2-metrics',
+      metadata_json: { source: 'tool:call_d2' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat',
+          resource: ref,
+          window: { from: t0, to: Date.parse('2026-11-29T04:40:00.000Z') },
+          metrics: [{
+            id: 'mysql.threads.connected',
+            unit: 'count',
+            status: 'partial',
+            dimension: { id: 'database' },
+            series: fiftySeries,
+          }],
+        },
+      },
+    }];
+
+    const checkD2 = (statement: string) => modelAnalysis(JSON.stringify({
+      analysisVersion: 1,
+      summary: statement,
+      claims: [{ statement, supportingToolCallIds: ['call_d2'], contradictingToolCallIds: [] }],
+      hypotheses: [],
+      unresolvedQuestions: [],
+      recommendations: [],
+    }), d2Evidence) !== null;
+
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 峰值大于 4。')).toBe(true);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 峰值大于 16。')).toBe(false);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 峰值小于 16。')).toBe(false);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 峰值等于 16。')).toBe(true);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 峰值为 4。')).toBe(false);
+    expect(checkD2(`db_orders_17 的 mysql.threads.connected 峰值为 16 @2026-11-29T04:25:00Z（epoch ${peak17}），latest=4 @2026-11-29T04:39:50Z（epoch ${latest17}）；是本次返回的 50 个库中唯一峰值大于 4 的维度。`)).toBe(true);
+    expect(checkD2(`db_orders_17 的 mysql.threads.connected 峰值为 16 @2026-11-29T04:25:00Z（epoch ${peak17}），latest=4 @2026-11-29T04:39:50Z（epoch ${latest17}）；是本次返回的 50 个库中唯一峰值等于 16 的维度。`)).toBe(true);
+    expect(checkD2(`db_orders_17 的 mysql.threads.connected 峰值为 16 @2026-11-29T04:25:00Z（epoch ${peak17}），latest=4 @2026-11-29T04:39:50Z（epoch ${latest17}）；是本次返回的 50 个库中唯一峰值大于 3 的维度。`)).toBe(false);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 最新值为 16。')).toBe(false);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 最新值为 4。')).toBe(true);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 最低值为 16。')).toBe(false);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 最低值为 4。')).toBe(true);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 峰值为 16 @2026-11-29T04:25:00Z。')).toBe(true);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 峰值为 16 @2026-11-29T04:39:50Z。')).toBe(false);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 在 04:26–04:28Z 峰值为 16。')).toBe(false);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 在 04:26–04:39Z 峰值为 4。')).toBe(false);
+    expect(checkD2('db_orders_17 的 mysql.threads.connected 在 04:24–04:26Z 峰值为 16。')).toBe(true);
+    expect(checkD2('除 db_orders_17 外的 49 个 dimension（db_svc_00…db_svc_49 其余项）返回的 mysql.threads.connected projectionSummary.peak 均为 4 count（峰值点时间分布为 2026-11-29T04:20:00Z 或 2026-11-29T04:38:40Z），latest 均为 4 @2026-11-29T04:39:50Z。')).toBe(true);
+    expect(checkD2('除 db_orders_17 外的 49 个 dimension（db_svc_00…db_svc_49 其余项）返回的 mysql.threads.connected projectionSummary.peak 均为 4 count（峰值点时间分布为 2026-11-29T04:20:00Z 或 2026-11-29T04:25:00Z）。')).toBe(false);
+
+    // P2-1: Catalog definition absence is NOT active lock-wait negation; active lock negation still rejects
+    const scenarioCEvidence = [
+      {
+        id: 'ev-c-discover',
+        metadata_json: { source: 'tool:call_disc' },
+        raw_json: { success: true, data: { source: 'hertzbeat', resource: ref, metrics: [{ id: 'mysql.threads.connected', unit: 'count' }] } },
+      },
+      {
+        id: 'ev-c-act',
+        metadata_json: { source: 'tool:call_act' },
+        raw_json: {
+          success: true,
+          data: {
+            instanceId: 101,
+            lock_wait_chains: { edges: [{ waiting_session_id: 'w1', blocking_session_id: 's41' }], root_blockers: [{ session_id: 's41' }] },
+          },
+        },
+      },
+    ];
+    const checkC = (statement: string) => modelAnalysis(JSON.stringify({
+      analysisVersion: 1,
+      summary: statement,
+      claims: [{ statement, supportingToolCallIds: ['call_disc', 'call_act'], contradictingToolCallIds: [] }],
+      hypotheses: [],
+      unresolvedQuestions: [],
+      recommendations: [],
+    }), scenarioCEvidence) !== null;
+    expect(checkC('已发现的监控目录中没有锁等待时长、事务持续时间、阻塞会话数或其告警阈值定义，无法判断本次阻塞是否低于阈值。')).toBe(true);
+    expect(checkC('现场没有锁等待。')).toBe(false);
+  });
 });

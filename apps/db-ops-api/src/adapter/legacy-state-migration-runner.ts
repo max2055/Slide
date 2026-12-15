@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import type { PartStatus, SessionEntry } from '@slide/agent-core';
 import {
   legacySessionJsonlPath,
   migrateLegacySessionJsonl,
@@ -16,6 +17,8 @@ import {
   type LegacySessionAtomicMigrationTargetResult,
   type LegacySessionMigrationResult,
 } from './legacy-state-migration.js';
+import { isCanonicalFactSuccessor } from './canonical-store.js';
+import { persistedMessageParts } from './message-parts.js';
 import { MySqlMemoryStore } from './mysql-memory-store.js';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -93,6 +96,78 @@ function canonicalJson(value: unknown): string {
     .filter(([, v]) => v !== undefined)
     .sort(([a], [b]) => a.localeCompare(b));
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+
+function isJsonlDurableBoundary(boundary: unknown, expectedRef: string): boundary is Record<string, unknown> {
+  if (!isPlainObject(boundary)) return false;
+  if (boundary.status === 'failed' || boundary.status === 'discarded') return false;
+  if (!isPlainObject(boundary.durable)) return false;
+  return boundary.durable.kind === 'jsonl' && boundary.durable.reference === expectedRef;
+}
+
+function isCheckpointDurableBoundary(boundary: unknown, expectedRef: string): boundary is Record<string, unknown> {
+  if (!isPlainObject(boundary)) return false;
+  if (!isPlainObject(boundary.durable)) return false;
+  return boundary.durable.kind === 'checkpoint' && boundary.durable.reference === expectedRef;
+}
+
+/**
+ * Verifies whether a legacy actor-cache (`db:<userId>:<sessionId>`) JSONL tool
+ * fact reconciles cleanly with MySQL's authoritative `agent_canonical_facts` row.
+ *
+ * Only two exact, proven dual-write differences between the old JSONL cache writer
+ * and MySQL `CanonicalStore` are accepted:
+ *   1. Durability acknowledgement & checkpoint projection (`jsonl` -> `checkpoint`,
+ *      including tool-result fallback `turnId` / `projectionMessageId` / `generation`
+ *      performed by `persistedMessageParts(..., 'checkpoint')`).
+ *   2. Monotonic tool lifecycle advancement (`planned` -> `persisted`, settlement
+ *      outcome/preview/timestamps) governed by `isCanonicalFactSuccessor()`.
+ *
+ * Any difference in fact ID, role, content, tool call arguments, tool_call_id,
+ * settled outcome/preview, or stage rollback fails closed as a conflict.
+ */
+export function isCompatibleActorCacheToolFact(
+  sourceFact: Record<string, unknown>,
+  targetFact: Record<string, unknown>,
+): boolean {
+  if (canonicalJson(sourceFact) === canonicalJson(targetFact)) return true;
+  if (sourceFact.id !== targetFact.id || sourceFact.role !== targetFact.role) return false;
+  if (typeof sourceFact.id !== 'string' || sourceFact.id.length === 0) return false;
+  if (sourceFact.role !== 'tool' && sourceFact.role !== 'assistant') return false;
+
+  const factId = sourceFact.id;
+  const targetParts = targetFact.messageParts;
+  if (!isCheckpointDurableBoundary(targetParts, factId)) return false;
+  if (!Array.isArray(targetParts.parts)) return false;
+  if (!targetParts.parts.every(part => isCheckpointDurableBoundary(part, factId))) return false;
+
+  const sourceParts = sourceFact.messageParts;
+  let sourceRequestedStatus: PartStatus | undefined;
+  if (sourceParts !== undefined) {
+    if (!isJsonlDurableBoundary(sourceParts, factId)) return false;
+    if (!Array.isArray(sourceParts.parts)) return false;
+    if (!sourceParts.parts.every(part => isJsonlDurableBoundary(part, factId))) return false;
+    sourceRequestedStatus = sourceParts.status as PartStatus;
+  }
+
+  const projectedSource = persistedMessageParts(
+    structuredClone(sourceFact) as unknown as SessionEntry,
+    'checkpoint',
+    sourceRequestedStatus,
+  );
+  const projectedSourceCanonical = canonicalJson(projectedSource);
+  if (projectedSourceCanonical === canonicalJson(targetFact)) return true;
+  if (isCanonicalFactSuccessor(projectedSource, targetFact as unknown as SessionEntry)) return true;
+
+  const projectedTarget = persistedMessageParts(
+    structuredClone(targetFact) as unknown as SessionEntry,
+    'checkpoint',
+    targetParts.status as PartStatus,
+  );
+  if (projectedSourceCanonical === canonicalJson(projectedTarget)) return true;
+  if (isCanonicalFactSuccessor(projectedSource, projectedTarget)) return true;
+
+  return false;
 }
 
 function deterministicId(prefix: string, parts: unknown[]): string {
@@ -224,8 +299,9 @@ export function createMySqlLegacySessionTarget(
       const conn: PoolConnection = await pool.getConnection();
       const expectedMessageIds: string[] = [];
       const expectedFactIds: string[] = [];
-      const insertedMessageDatetimes = new Map<string, string>();
+      const expectedMessageDatetimes = new Map<string, string>();
       const warnings: string[] = [];
+      let verifySessionLastMessageAt = false;
 
       let targetOwnerUserId: number | null = sourceOwnerId;
       let checkpointMigrated = false;
@@ -322,6 +398,9 @@ export function createMySqlLegacySessionTarget(
           ts: ReturnType<typeof parseLegacyMessageTimestamp>;
           exists: boolean;
           existingRowId: number | null;
+          existingCreatedAtFmt: string | null;
+          existingMetadata: Record<string, unknown> | null;
+          existingLegacyMigrated: boolean;
         }
         const prepared: Array<PreparedFact | PreparedMessage> = [];
         let missingEntriesCount = 0;
@@ -346,7 +425,9 @@ export function createMySqlLegacySessionTarget(
               const prior = typeof existingFacts[0].entry_json === 'string'
                 ? JSON.parse(existingFacts[0].entry_json)
                 : existingFacts[0].entry_json;
-              if (canonicalJson(prior) !== entryCanonical) {
+              const factMatches = canonicalJson(prior) === entryCanonical
+                || (isActorCacheKey && isPlainObject(prior) && isCompatibleActorCacheToolFact(entryPayload, prior));
+              if (!factMatches) {
                 throw new Error(`LEGACY_SESSION_FACT_CONFLICT:${rawId}`);
               }
               prepared.push({ kind: 'fact', idx, rawId, entryPayload, exists: true });
@@ -365,7 +446,10 @@ export function createMySqlLegacySessionTarget(
               ? msg.id
               : deterministicId('legacy_msg', [logicalSessionId, idx, role, contentStr]);
             const [existingMsgs] = await conn.query<RowDataPacket[]>(
-              'SELECT id, session_id, role, content FROM chat_messages WHERE message_id = ?',
+              `SELECT id, session_id, role, content, metadata,
+                      DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at_fmt
+               FROM chat_messages
+               WHERE message_id = ?`,
               [rawId],
             );
             const ts = parseLegacyMessageTimestamp(msg);
@@ -374,6 +458,7 @@ export function createMySqlLegacySessionTarget(
               if (existing.session_id !== logicalSessionId || existing.role !== role || String(existing.content) !== contentStr) {
                 throw new Error(`LEGACY_SESSION_MESSAGE_CONFLICT:${rawId}`);
               }
+              const existingMsgMeta = decodeJsonObject(existing.metadata);
               prepared.push({
                 kind: 'message',
                 idx,
@@ -384,6 +469,11 @@ export function createMySqlLegacySessionTarget(
                 ts,
                 exists: true,
                 existingRowId: Number(existing.id),
+                existingCreatedAtFmt: existing.created_at_fmt !== null && existing.created_at_fmt !== undefined
+                  ? String(existing.created_at_fmt)
+                  : null,
+                existingMetadata: existingMsgMeta,
+                existingLegacyMigrated: existingMsgMeta.legacyMigrated === true,
               });
             } else {
               missingEntriesCount += 1;
@@ -397,9 +487,25 @@ export function createMySqlLegacySessionTarget(
                 ts,
                 exists: false,
                 existingRowId: null,
+                existingCreatedAtFmt: null,
+                existingMetadata: null,
+                existingLegacyMigrated: false,
               });
             }
             expectedMessageIds.push(rawId);
+          }
+        }
+
+        const timestampRepairCandidates: PreparedMessage[] = [];
+        if (!isActorCacheKey) {
+          for (const item of prepared) {
+            if (item.kind !== 'message' || !item.exists || !item.existingLegacyMigrated) continue;
+            if (item.ts.mysqlDatetime === null) continue;
+            expectedMessageDatetimes.set(item.rawId, item.ts.mysqlDatetime);
+            verifySessionLastMessageAt = true;
+            if (item.existingCreatedAtFmt !== item.ts.mysqlDatetime) {
+              timestampRepairCandidates.push(item);
+            }
           }
         }
 
@@ -547,7 +653,8 @@ export function createMySqlLegacySessionTarget(
                     [logicalSessionId, item.rawId, parentId, item.role, item.contentStr, JSON.stringify(metadataObj), item.ts.mysqlDatetime],
                   );
                   rowId = Number(inserted.insertId);
-                  insertedMessageDatetimes.set(item.rawId, item.ts.mysqlDatetime);
+                  expectedMessageDatetimes.set(item.rawId, item.ts.mysqlDatetime);
+                  verifySessionLastMessageAt = true;
                 } else {
                   const [inserted] = await conn.query<ResultSetHeader>(
                     `INSERT INTO chat_messages (session_id, message_id, parent_id, role, content, metadata)
@@ -565,7 +672,40 @@ export function createMySqlLegacySessionTarget(
           }
         }
 
-        const shouldUpdateSessionMetadata = !alreadyImportedExact || shouldWriteCheckpoint;
+        let repairedTimestampCount = 0;
+        if (timestampRepairCandidates.length > 0) {
+          if (activeRuns.length > 0) {
+            warnings.push(`LEGACY_MESSAGE_TIMESTAMP_MISMATCH_DEFERRED_ACTIVE_RUN:count=${timestampRepairCandidates.length}`);
+          } else {
+            for (const item of timestampRepairCandidates) {
+              if (item.existingRowId === null || item.ts.mysqlDatetime === null) continue;
+              const repairedMeta: Record<string, unknown> = {
+                ...(item.existingMetadata ?? {}),
+                legacyMigrated: true,
+              };
+              if (item.ts.rawValue !== null) {
+                repairedMeta.legacyTimestamp = item.ts.rawValue;
+              }
+              if (item.existingCreatedAtFmt !== null) {
+                repairedMeta.legacyTimestampRepairedFrom = item.existingCreatedAtFmt;
+              }
+              await conn.query(
+                `UPDATE chat_messages
+                 SET created_at = ?, metadata = CAST(? AS JSON)
+                 WHERE id = ? AND session_id = ?`,
+                [item.ts.mysqlDatetime, JSON.stringify(repairedMeta), item.existingRowId, logicalSessionId],
+              );
+              repairedTimestampCount += 1;
+            }
+            if (repairedTimestampCount > 0) {
+              skipped = false;
+              skipReason = undefined;
+              warnings.push(`LEGACY_MESSAGE_TIMESTAMPS_REPAIRED:count=${repairedTimestampCount}`);
+            }
+          }
+        }
+
+        const shouldUpdateSessionMetadata = !alreadyImportedExact || shouldWriteCheckpoint || repairedTimestampCount > 0;
         if (shouldWriteMessages || shouldUpdateSessionMetadata) {
           const nextImports = {
             ...existingImports,
@@ -588,7 +728,7 @@ export function createMySqlLegacySessionTarget(
             nextMeta.canonicalRuntimeCheckpoint = snapshot.runtimeCheckpoint;
           }
 
-          if (shouldWriteMessages) {
+          if (shouldWriteMessages || repairedTimestampCount > 0) {
             await conn.query(
               `UPDATE chat_sessions
                SET message_count = (SELECT COUNT(*) FROM chat_messages WHERE session_id = ?),
@@ -628,11 +768,30 @@ export function createMySqlLegacySessionTarget(
         );
         verifiedCount += rows.length;
         const byId = new Map(rows.map(r => [String(r.message_id), String(r.created_at_fmt ?? '')]));
-        for (const [msgId, expectedDatetime] of insertedMessageDatetimes.entries()) {
+        for (const [msgId, expectedDatetime] of expectedMessageDatetimes.entries()) {
           if (byId.get(msgId) !== expectedDatetime) {
             timestampsVerified = false;
-            break;
+            warnings.push(`LEGACY_MESSAGE_TIMESTAMP_MISMATCH:${msgId}:stored=${byId.get(msgId) ?? 'null'}:expected=${expectedDatetime}`);
           }
+        }
+      }
+      if (verifySessionLastMessageAt && timestampsVerified) {
+        const [lastAtRows] = await pool.query<RowDataPacket[]>(
+          `SELECT DATE_FORMAT(s.last_message_at, '%Y-%m-%d %H:%i:%s') AS session_last_at,
+                  DATE_FORMAT((SELECT MAX(m.created_at) FROM chat_messages m WHERE m.session_id = s.session_id), '%Y-%m-%d %H:%i:%s') AS max_msg_at
+           FROM chat_sessions s
+           WHERE s.session_id = ?`,
+          [logicalSessionId],
+        );
+        const sessionLastAt = lastAtRows[0]?.session_last_at !== null && lastAtRows[0]?.session_last_at !== undefined
+          ? String(lastAtRows[0].session_last_at)
+          : null;
+        const maxMsgAt = lastAtRows[0]?.max_msg_at !== null && lastAtRows[0]?.max_msg_at !== undefined
+          ? String(lastAtRows[0].max_msg_at)
+          : null;
+        if (maxMsgAt !== null && sessionLastAt !== maxMsgAt) {
+          timestampsVerified = false;
+          warnings.push(`LEGACY_SESSION_LAST_MESSAGE_AT_MISMATCH:stored=${sessionLastAt ?? 'null'}:expected=${maxMsgAt}`);
         }
       }
       const uniqueFactIds = [...new Set(expectedFactIds)];

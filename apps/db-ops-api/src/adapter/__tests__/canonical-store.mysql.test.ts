@@ -14,6 +14,7 @@ import { dbConnection } from '../../db-connection.js';
 import { chatDatabaseService } from '../../chat-database-service.js';
 import { CanonicalStore } from '../canonical-store.js';
 import { DirectAdapter } from '../direct-adapter.js';
+import { persistedMessageParts } from '../message-parts.js';
 import { legacySessionJsonlPath, stableCheckpointHash } from '../legacy-state-migration.js';
 import { runLegacyStateMaintenanceMigration } from '../legacy-state-migration-runner.js';
 
@@ -696,6 +697,317 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
         [cleanTimeKey],
       );
       expect(sessMetaRows[0]).toMatchObject({ last_fmt: '2025-04-15 07:12:26', message_count: 2 });
+
+      // --- 6. Round-14 P1-1: Actor-owned sessions with single/two-turn tool facts reconcile across all 3 CLI paths ---
+      const toolActorWs = join(workspace, 'actor-tool-facts');
+      const toolSessionId = 'owned-tools-r14';
+      const toolActorKey = `db:${actor.userId}:${toolSessionId}`;
+      const toolActorFile = legacySessionJsonlPath(toolActorWs, toolActorKey);
+      await mkdir(dirname(toolActorFile), { recursive: true });
+      await pool.query(
+        'INSERT INTO chat_sessions (session_id, user_id, title) VALUES (?, ?, ?)',
+        [toolSessionId, actor.userId, 'Actor With Tools'],
+      );
+      const run1 = randomUUID();
+      const turn1Id = `run_${run1}_user`;
+      await chatDatabaseService.addMessage(actor, toolSessionId, { messageId: turn1Id, role: 'user', content: 'turn 1 read' });
+      const fact1AsstId = 'model_turn1_r14';
+      const fact1ToolId = 'cp_turn1_tool_r14';
+      const fact1Asst = {
+        id: fact1AsstId,
+        role: 'assistant' as const,
+        content: '',
+        source: 'fact' as const,
+        runId: run1,
+        turnId: turn1Id,
+        tool_calls: [{ id: 'call_t1', type: 'function' as const, function: { name: 'inspect_ro', arguments: '{"k":1}' } }],
+        messageParts: {
+          version: 1 as const,
+          id: fact1AsstId,
+          role: 'assistant' as const,
+          source: 'fact' as const,
+          runId: run1,
+          turnId: turn1Id,
+          status: 'completed' as const,
+          durable: { kind: 'checkpoint' as const, reference: fact1AsstId },
+          parts: [{
+            id: `${fact1AsstId}/part/0`,
+            type: 'tool_call' as const,
+            source: 'fact' as const,
+            status: 'completed' as const,
+            durable: { kind: 'checkpoint' as const, reference: fact1AsstId },
+            call: { id: 'call_t1', type: 'function' as const, function: { name: 'inspect_ro', arguments: '{"k":1}' } },
+            tool: {
+              callId: 'call_t1',
+              name: 'inspect_ro',
+              phase: 'persisted' as const,
+              outcome: 'ok' as const,
+              occurredAt: 1797291062100,
+              startedAt: 1797291062095,
+              settledAt: 1797291062100,
+              persistedAt: 1797291062105,
+              preview: { kind: 'json' as const, text: '{"v":1}', truncated: false },
+            },
+          }],
+          legacy: {
+            role: 'assistant' as const,
+            content: '',
+            tool_calls: [{ id: 'call_t1', type: 'function' as const, function: { name: 'inspect_ro', arguments: '{"k":1}' } }],
+            turnId: turn1Id,
+          },
+        },
+      };
+      const fact1Tool = {
+        id: fact1ToolId,
+        role: 'tool' as const,
+        tool_call_id: 'call_t1',
+        name: 'inspect_ro',
+        content: '{"v":1}',
+        source: 'fact' as const,
+        runId: run1,
+        turnId: turn1Id,
+      };
+      await store.appendToolFacts(actor, toolSessionId, turn1Id, [fact1Asst as any, fact1Tool as any], 0);
+      await chatDatabaseService.addMessage(actor, toolSessionId, { messageId: `run_${run1}_assistant`, role: 'assistant', content: 'turn 1 answer' });
+
+      const run2 = randomUUID();
+      const turn2Id = `run_${run2}_user`;
+      await chatDatabaseService.addMessage(actor, toolSessionId, { messageId: turn2Id, role: 'user', content: 'turn 2 read' });
+      const fact2AsstId = 'model_turn2_r14';
+      const fact2ToolId = 'cp_turn2_tool_r14';
+      const fact2AsstPersisted = {
+        id: fact2AsstId,
+        role: 'assistant' as const,
+        content: '',
+        source: 'fact' as const,
+        runId: run2,
+        turnId: turn2Id,
+        tool_calls: [{ id: 'call_t2', type: 'function' as const, function: { name: 'inspect_ro', arguments: '{"k":2}' } }],
+        messageParts: {
+          version: 1 as const,
+          id: fact2AsstId,
+          role: 'assistant' as const,
+          source: 'fact' as const,
+          runId: run2,
+          turnId: turn2Id,
+          status: 'completed' as const,
+          durable: { kind: 'checkpoint' as const, reference: fact2AsstId },
+          parts: [{
+            id: `${fact2AsstId}/part/0`,
+            type: 'tool_call' as const,
+            source: 'fact' as const,
+            status: 'completed' as const,
+            durable: { kind: 'checkpoint' as const, reference: fact2AsstId },
+            call: { id: 'call_t2', type: 'function' as const, function: { name: 'inspect_ro', arguments: '{"k":2}' } },
+            tool: {
+              callId: 'call_t2',
+              name: 'inspect_ro',
+              phase: 'persisted' as const,
+              outcome: 'ok' as const,
+              occurredAt: 1797291063005,
+              startedAt: 1797291063004,
+              settledAt: 1797291063005,
+              persistedAt: 1797291063011,
+              preview: { kind: 'json' as const, text: '{"v":2}', truncated: false },
+            },
+          }],
+          legacy: {
+            role: 'assistant' as const,
+            content: '',
+            tool_calls: [{ id: 'call_t2', type: 'function' as const, function: { name: 'inspect_ro', arguments: '{"k":2}' } }],
+            turnId: turn2Id,
+          },
+        },
+      };
+      const fact2ToolPersisted = {
+        id: fact2ToolId,
+        role: 'tool' as const,
+        tool_call_id: 'call_t2',
+        name: 'inspect_ro',
+        content: '{"v":2}',
+        source: 'fact' as const,
+        runId: run2,
+        turnId: turn2Id,
+      };
+      await store.appendToolFacts(actor, toolSessionId, turn2Id, [fact2AsstPersisted as any, fact2ToolPersisted as any], 1);
+      await chatDatabaseService.addMessage(actor, toolSessionId, { messageId: `run_${run2}_assistant`, role: 'assistant', content: 'turn 2 answer' });
+      const actorToolCp = { phase: 'final_response', canonical_run_id: run2, pendingToolCalls: [] };
+      await store.saveCheckpoint(actor, toolSessionId, actorToolCp);
+
+      // Build the exact legacy JSONL cache shape written by old SessionManager via persistedMessageParts(..., 'jsonl'):
+      // durable.kind='jsonl', final turn assistant tool phase='planned', final turn tool result messageParts.turnId=run2.
+      const jsonlFact1Asst = persistedMessageParts(structuredClone(fact1Asst) as any, 'jsonl', 'completed') as any;
+      const jsonlFact1Tool = persistedMessageParts(
+        { ...structuredClone(fact1Tool), messageParts: persistedMessageParts(structuredClone(fact1Tool) as any, 'checkpoint', 'completed').messageParts } as any,
+        'jsonl',
+        'completed',
+      ) as any;
+      const jsonlFact2AsstRaw = structuredClone(fact2AsstPersisted) as any;
+      jsonlFact2AsstRaw.messageParts.parts[0].tool = {
+        callId: 'call_t2',
+        name: 'inspect_ro',
+        phase: 'planned',
+        occurredAt: 1797291062996,
+      };
+      const jsonlFact2Asst = persistedMessageParts(jsonlFact2AsstRaw, 'jsonl', 'completed') as any;
+      const jsonlFact2Tool = persistedMessageParts(structuredClone(fact2ToolPersisted) as any, 'jsonl', 'completed') as any;
+      jsonlFact2Tool.messageParts.turnId = run2;
+      jsonlFact2Tool.messageParts.legacy.turnId = run2;
+      delete jsonlFact2Tool.messageParts.projectionMessageId;
+      delete jsonlFact2Tool.messageParts.parts[0].sourceMessageId;
+      delete jsonlFact2Tool.messageParts.parts[0].generation;
+
+      await writeFile(
+        toolActorFile,
+        [
+          JSON.stringify({ id: turn1Id, role: 'user', content: 'turn 1 read' }),
+          JSON.stringify(jsonlFact1Asst),
+          JSON.stringify(jsonlFact1Tool),
+          JSON.stringify({ id: `run_${run1}_assistant`, role: 'assistant', content: 'turn 1 answer' }),
+          JSON.stringify({ id: turn2Id, role: 'user', content: 'turn 2 read' }),
+          JSON.stringify(jsonlFact2Asst),
+          JSON.stringify(jsonlFact2Tool),
+          JSON.stringify({ _type: 'session', __meta__: true, sessionKey: toolActorKey, metadata: { runtime_checkpoint: actorToolCp }, canonical_version: 1 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const [factsBeforeRows] = await pool.query<RowDataPacket[]>(
+        'SELECT message_id, entry_json FROM agent_canonical_facts WHERE session_id = ? ORDER BY ordinal ASC',
+        [toolSessionId],
+      );
+      expect(factsBeforeRows).toHaveLength(4);
+
+      for (const runOpts of [
+        { workspace: toolActorWs, pool, skipMemory: true, markMigrated: true },
+        { workspace: toolActorWs, pool, skipMemory: true, markMigrated: true, sessionKeys: [toolSessionId] },
+        { workspace: toolActorWs, pool, skipMemory: true, markMigrated: true, createMissingSessions: true, ownerUserId: actor.userId },
+      ]) {
+        const res = await runLegacyStateMaintenanceMigration(runOpts);
+        expect(res.verified).toBe(true);
+        expect(res.sessions[0]?.result).toMatchObject({
+          found: true,
+          sourceKey: toolActorKey,
+          targetSessionId: toolSessionId,
+          skipped: true,
+          verified: true,
+        });
+      }
+      const [factsAfterRows] = await pool.query<RowDataPacket[]>(
+        'SELECT message_id, entry_json FROM agent_canonical_facts WHERE session_id = ? ORDER BY ordinal ASC',
+        [toolSessionId],
+      );
+      expect(factsAfterRows).toEqual(factsBeforeRows);
+
+      // Tampering with tool arguments inside the actor cache still fails closed
+      const tamperedToolWs = join(workspace, 'actor-tool-tampered');
+      const tamperedToolFile = legacySessionJsonlPath(tamperedToolWs, toolActorKey);
+      await mkdir(dirname(tamperedToolFile), { recursive: true });
+      const tamperedAsst = structuredClone(jsonlFact2Asst);
+      tamperedAsst.tool_calls[0].function.arguments = '{"k":999}';
+      tamperedAsst.messageParts.legacy.tool_calls[0].function.arguments = '{"k":999}';
+      tamperedAsst.messageParts.parts[0].call.function.arguments = '{"k":999}';
+      await writeFile(
+        tamperedToolFile,
+        [
+          JSON.stringify({ id: turn2Id, role: 'user', content: 'turn 2 read' }),
+          JSON.stringify(tamperedAsst),
+          JSON.stringify({ _type: 'session', __meta__: true, sessionKey: toolActorKey, metadata: {}, canonical_version: 1 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await expect(runLegacyStateMaintenanceMigration({ workspace: tamperedToolWs, pool, skipMemory: true }))
+        .rejects.toThrow(`LEGACY_SESSION_FACT_CONFLICT:${fact2AsstId}`);
+
+      // --- 7. Round-14 P2-2: Detect and repair wrong timestamps from prior-CLI migrated rows ---
+      const priorCliWs = join(workspace, 'prior-cli-clock-drift');
+      const priorCliKey = 'plain-prior-cli-r14';
+      const priorCliFile = legacySessionJsonlPath(priorCliWs, priorCliKey);
+      await mkdir(dirname(priorCliFile), { recursive: true });
+      await writeFile(
+        priorCliFile,
+        [
+          JSON.stringify({ id: 'p22_m1', role: 'user', content: 'Day 1 prompt', timestamp: '2025-04-14T20:20:21.000Z' }),
+          JSON.stringify({ id: 'p22_m2', role: 'assistant', content: 'Day 2 answer', timestamp: '2025-04-15T07:12:26.000Z' }),
+          JSON.stringify({ _type: 'session', __meta__: true, sessionKey: priorCliKey, metadata: {}, canonical_version: 1 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      // Seed DB state exactly as older `cc0afea67` CLI left it: wrong import-time `created_at` + `.migrated.json` marker
+      await pool.query(
+        'INSERT INTO chat_sessions (session_id, user_id, title) VALUES (?, ?, ?)',
+        [priorCliKey, actor.userId, 'Prior CLI Session'],
+      );
+      await pool.query(
+        `INSERT INTO chat_messages (session_id, message_id, role, content, metadata, created_at)
+         VALUES (?, 'p22_m1', 'user', 'Day 1 prompt', JSON_OBJECT('legacyMigrated', true), '2026-12-14 23:39:11'),
+                (?, 'p22_m2', 'assistant', 'Day 2 answer', JSON_OBJECT('legacyMigrated', true), '2026-12-14 23:39:11')`,
+        [priorCliKey, priorCliKey],
+      );
+      await pool.query(
+        "UPDATE chat_sessions SET message_count = 2, last_message_at = '2026-12-14 23:39:11' WHERE session_id = ?",
+        [priorCliKey],
+      );
+      await writeFile(`${priorCliFile}.migrated.json`, JSON.stringify({ sessionKey: priorCliKey, verified: true }), 'utf8');
+
+      // First run on updated CLI repairs both message timestamps and session last_message_at (never silently skips)
+      const repairedRes = await runLegacyStateMaintenanceMigration({
+        workspace: priorCliWs,
+        pool,
+        skipMemory: true,
+        markMigrated: true,
+      });
+      expect(repairedRes.verified).toBe(true);
+      expect(repairedRes.sessions[0]?.result).toMatchObject({
+        skipped: false,
+        verified: true,
+        warnings: ['LEGACY_MESSAGE_TIMESTAMPS_REPAIRED:count=2'],
+      });
+      const [repairedRows] = await pool.query<RowDataPacket[]>(
+        "SELECT message_id, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS fmt FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
+        [priorCliKey],
+      );
+      expect(repairedRows).toEqual([
+        { message_id: 'p22_m1', fmt: '2025-04-14 20:20:21' },
+        { message_id: 'p22_m2', fmt: '2025-04-15 07:12:26' },
+      ]);
+      const [repairedSession] = await pool.query<RowDataPacket[]>(
+        "SELECT DATE_FORMAT(last_message_at, '%Y-%m-%d %H:%i:%s') AS last_fmt FROM chat_sessions WHERE session_id = ?",
+        [priorCliKey],
+      );
+      expect(repairedSession[0]?.last_fmt).toBe('2025-04-15 07:12:26');
+
+      // Second run confirms exact dates and skips cleanly with zero warnings
+      const repeatAfterRepair = await runLegacyStateMaintenanceMigration({
+        workspace: priorCliWs,
+        pool,
+        skipMemory: true,
+        markMigrated: true,
+      });
+      expect(repeatAfterRepair.verified).toBe(true);
+      expect(repeatAfterRepair.sessions[0]?.result).toMatchObject({
+        skipped: true,
+        verified: true,
+      });
+      expect(repeatAfterRepair.sessions[0]?.result.warnings).toBeUndefined();
+
+      // If an active run is holding the session, drifted timestamps are NOT silently marked verified=true
+      await pool.query("UPDATE chat_messages SET created_at = '2026-12-14 23:39:11' WHERE session_id = ?", [priorCliKey]);
+      await pool.query(
+        `INSERT INTO agent_runs (id, session_id, actor_id, message_id, idempotency_key, state, expires_at)
+         VALUES ('run_active_p22', ?, ?, 'p22_m1', 'idem_active_p22', 'running', DATE_ADD(NOW(), INTERVAL 1 HOUR))`,
+        [priorCliKey, actor.userId],
+      );
+      const activeRunDrift = await runLegacyStateMaintenanceMigration({
+        workspace: priorCliWs,
+        pool,
+        skipMemory: true,
+        markMigrated: false,
+      });
+      expect(activeRunDrift.verified).toBe(false);
+      expect(activeRunDrift.sessions[0]?.result.verified).toBe(false);
+      expect(activeRunDrift.sessions[0]?.result.warnings).toContain('LEGACY_MESSAGE_TIMESTAMP_MISMATCH_DEFERRED_ACTIVE_RUN:count=2');
+      await pool.query("DELETE FROM agent_runs WHERE id = 'run_active_p22'");
     } finally {
       await rm(workspace, { recursive: true, force: true });
     }

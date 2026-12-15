@@ -612,6 +612,197 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
       await eventually(() => recovered.events.filter(e => e.type === 'investigation.snapshot').length === 3);
     } finally {for(const ws of sockets)ws.terminate();await adapter.dispose(); if(savedPort===undefined)delete process.env.AGENT_WS_PORT;else process.env.AGENT_WS_PORT=savedPort;await rm(workspace,{recursive:true,force:true});}
   },20_000);
+
+  it('persists only grounded metric claims through formal InvestigationExecutor and MySQL result readback (Round-14 P1-2, P1-3, P2-1)', async () => {
+    const t0 = Date.parse('2026-11-29T04:20:00.000Z');
+    const peak17 = Date.parse('2026-11-29T04:25:00.000Z');
+    const latest17 = Date.parse('2026-11-29T04:39:50.000Z');
+    const receiptA = {
+      success: true,
+      data: {
+        source: 'hertzbeat',
+        resource: { type: 'instance', id: 101 },
+        window: { from: t0, to: Date.parse('2026-11-29T04:29:00.000Z') },
+        metrics: [{
+          id: 'mysql.threads.connected',
+          unit: 'count',
+          status: 'available',
+          series: [{
+            dimension: null,
+            points: [
+              { time: t0, value: 4 },
+              { time: Date.parse('2026-11-29T04:22:00.000Z'), value: 16 },
+              { time: Date.parse('2026-11-29T04:24:00.000Z'), value: 16 },
+              { time: Date.parse('2026-11-29T04:26:00.000Z'), value: 4 },
+              { time: Date.parse('2026-11-29T04:28:00.000Z'), value: 4 },
+            ],
+          }],
+        }],
+      },
+    };
+    const receiptD2 = {
+      success: true,
+      data: {
+        source: 'hertzbeat',
+        resource: { type: 'instance', id: 101 },
+        window: { from: t0, to: Date.parse('2026-11-29T04:40:00.000Z') },
+        metrics: [{
+          id: 'mysql.threads.connected',
+          unit: 'count',
+          status: 'partial',
+          dimension: { id: 'database' },
+          series: Array.from({ length: 50 }, (_, i) => i === 17
+            ? {
+              dimension: 'db_orders_17',
+              points: [{ time: peak17, value: 16 }],
+              projectionSummary: {
+                method: 'peak',
+                inputPoints: 120,
+                validPoints: 120,
+                peak: { time: peak17, value: 16 },
+                trough: { time: t0, value: 4 },
+                latest: { time: latest17, value: 4 },
+                outputPoints: 1,
+                truncated: true,
+              },
+            }
+            : {
+              dimension: `db_svc_${String(i).padStart(2, '0')}`,
+              points: [{ time: t0, value: 4 }],
+              projectionSummary: {
+                method: 'peak',
+                inputPoints: 120,
+                validPoints: 120,
+                peak: { time: t0, value: 4 },
+                trough: { time: t0, value: 4 },
+                latest: { time: latest17, value: 4 },
+                outputPoints: 1,
+                truncated: true,
+              },
+            }),
+        }],
+      },
+    };
+    const cases: Array<[string, Record<string, unknown>, boolean]> = [
+      ['mysql.threads.connected 在 04:22–04:24Z 峰值为 16。', receiptA, true],
+      ['mysql.threads.connected 在 04:26–04:28Z 峰值为 16。', receiptA, false],
+      ['mysql.threads.connected 返回 4 个时间点。', receiptA, false],
+      ['mysql.threads.connected 返回 5 个时间点。', receiptA, true],
+      ['db_orders_17 的 mysql.threads.connected 峰值大于 4。', receiptD2, true],
+      ['db_orders_17 的 mysql.threads.connected 峰值大于 16。', receiptD2, false],
+      ['db_orders_17 的 mysql.threads.connected 峰值小于 16。', receiptD2, false],
+      [`db_orders_17 的 mysql.threads.connected 峰值为 16 @2026-11-29T04:25:00Z（epoch ${peak17}），latest=4 @2026-11-29T04:39:50Z（epoch ${latest17}）；是本次返回的 50 个库中唯一峰值大于 4 的维度。`, receiptD2, true],
+      ['db_orders_17 的 mysql.threads.connected 最新值为 16。', receiptD2, false],
+      ['db_orders_17 的 mysql.threads.connected 最新值为 4。', receiptD2, true],
+      ['db_orders_17 的 mysql.threads.connected 最低值为 16。', receiptD2, false],
+    ];
+
+    const wfStore = new MysqlWorkflowStore(() => pool as never);
+    for (let caseIdx = 0; caseIdx < cases.length; caseIdx++) {
+      const [stmt, receipt, expectedPublished] = cases[caseIdx];
+      const created = await bridge.create(
+        owner,
+        {
+          idempotencyKey: randomUUID(),
+          title: 'Round-14 publication control',
+          goal: 'Verify formal publication gate',
+          profileId: 'ops',
+          profileVersion: 5,
+          resources: [{ type: 'instance', id: 101, role: 'primary' }],
+          context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } },
+        },
+        { message: 'Verify metric grounding', idempotencyKey: randomUUID() },
+      );
+      const reqId = created.acceptance!.requestId;
+      const workerId = `r14-worker-${randomUUID().slice(0, 8)}`;
+      const job = await wfStore.claim(workerId, 60, { types: ['investigation.execute'], exclude: false });
+      expect(job).not.toBeNull();
+      let providerCalls = 0;
+      const provider: LLMProvider = {
+        getDefaultModel: () => 'controlled-r14-publication',
+        getModelCapabilities: () => ({
+          model: 'controlled-r14-publication',
+          contextWindowTokens: 65536,
+          preferredOutputTokens: 4096,
+          maxOutputTokens: 4096,
+          source: 'configuration',
+          version: 'r14-fixture/v1',
+        }),
+        chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
+        chat: async () => {
+          providerCalls += 1;
+          return providerCalls === 1
+            ? {
+              content: null,
+              finishReason: 'tool_calls',
+              toolCalls: [{
+                id: 'metrics-call',
+                name: 'query_metrics',
+                arguments: {
+                  mode: 'history',
+                  resourceType: 'instance',
+                  resourceId: 101,
+                  metric_ids: ['mysql.threads.connected'],
+                  from: '2026-11-29T04:20:00.000Z',
+                  to: '2026-11-29T04:40:00.000Z',
+                  interval: '1m',
+                },
+              }],
+              hasToolCalls: true,
+              shouldExecuteTools: true,
+              usage: { prompt_tokens: 20, completion_tokens: 10 },
+            }
+            : {
+              content: JSON.stringify({
+                analysisVersion: 1,
+                summary: stmt,
+                claims: [{ statement: stmt, supportingToolCallIds: ['metrics-call'], contradictingToolCallIds: [] }],
+                hypotheses: [],
+                unresolvedQuestions: [],
+                recommendations: [],
+              }),
+              finishReason: 'stop',
+              toolCalls: [],
+              hasToolCalls: false,
+              shouldExecuteTools: false,
+              usage: { prompt_tokens: 20, completion_tokens: 10 },
+            };
+        },
+      };
+      const tools = new ToolRegistry();
+      tools.register({
+        name: 'query_metrics',
+        description: 'Controlled metric receipt replay',
+        parameters: { type: 'object', properties: {} },
+        readOnly: true,
+        concurrencySafe: true,
+        exclusive: false,
+        execute: async () => structuredClone(receipt),
+      });
+      const executor = new InvestigationExecutor({
+        pool: () => pool,
+        authorization,
+        providerForPurpose: async () => provider,
+        runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 },
+        toolsForActor: () => tools,
+        budget: { domain: `r14-publication-fixture-${caseIdx}`, policy: investigationBudgetConfiguration().policy },
+      });
+      const terminal = await executor.execute({
+        investigationId: created.investigation.id,
+        requestId: reqId,
+        job: { id: job!.id, type: 'investigation.execute', payload: { investigationId: created.investigation.id, requestId: reqId }, attempts: 1, maxAttempts: 5, fencingToken: job!.fencingToken },
+        context: { workerId, fencingToken: job!.fencingToken, signal: new AbortController().signal },
+      });
+      expect(terminal.state, `case ${caseIdx} (${stmt}): ${JSON.stringify(terminal)}`).toBe('completed');
+      const storedRows = await rows('SELECT result_json FROM investigation_results WHERE investigation_id = ?', [created.investigation.id]);
+      const readback = await new InvestigationResultStore(() => pool, authorization).list(owner, created.investigation.id);
+      expect(storedRows).toHaveLength(1);
+      expect(readback.items).toHaveLength(1);
+      const published = readback.items[0]?.result?.summary === stmt;
+      expect(storedRows[0]?.result_json?.summary).toBe(readback.items[0]?.result?.summary);
+      expect(published, `statement: ${stmt}`).toBe(expectedPublished);
+    }
+  }, 60_000);
 });
 async function eventually(check:()=>boolean):Promise<void>{
   const deadline=Date.now()+5000;
