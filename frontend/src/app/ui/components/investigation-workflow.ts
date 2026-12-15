@@ -19,6 +19,13 @@ export interface WorkflowDisposalCandidate {
   completedAt: string;
   actorId: string;
 }
+export interface RetestRecoveryPrefill {
+  evidenceId: string;
+  from: string;
+  to: string;
+  receiptId?: string;
+  disposalOperationId?: string | null;
+}
 export interface WorkflowPage {
   canOperate?:boolean;investigationId:string;version:number;scopeVersion:string;resources:InvestigationCreateRequest['resourceRefs'];
   suggestions:Array<{relationId:string;version:number;hash:string;resource:{type:'instance'|'server'|'network_device';id:number};origin:string;state:string;relationType:string;observedAt:string;validUntil:string|null}>;
@@ -55,6 +62,11 @@ export class InvestigationWorkflowView extends LitElement {
     .wf-disposal-warn { color:#b45309; font-weight:500; }
     .wf-receipt-meta { display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:12px; color:var(--muted-strong); margin:4px 0; }
     .wf-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .wf-recovered-banner {
+      display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;
+      padding:10px 12px; border:1px solid color-mix(in srgb, var(--ok) 35%, var(--border));
+      border-radius:6px; background:var(--ok-subtle, #ecfdf5); font-size:12.5px; color:var(--text-strong);
+    }
     .wf-receipt { border:1px solid var(--border); border-radius:6px; background:var(--card); padding:0 12px; }
     .wf-receipt > summary { padding:8px 0; font-size:12.5px; font-weight:500; color:var(--text-strong); }
     .wf-receipt pre { margin:8px 0 10px; padding:8px 10px; border-radius:6px; background:#0f172a; color:#f1f5f9; font-size:11.5px; max-height:220px; overflow:auto; }
@@ -153,7 +165,26 @@ export class InvestigationWorkflowView extends LitElement {
       else this.error='提交结果未知，请核对原请求；不会使用新标识重复提交。';
     }finally{if(epoch===this.epoch)this.busy=false;}
   }
+  private triggerRecoveryConfirmClose(receipt: WorkflowPage['receipts'][number]) {
+    if (!receipt.evidenceId || !receipt.from || !receipt.to) return;
+    this.dispatchEvent(new CustomEvent<RetestRecoveryPrefill>('investigation-retest-confirm-close', {
+      bubbles: true,
+      composed: true,
+      detail: {
+        evidenceId: receipt.evidenceId,
+        from: receipt.from,
+        to: receipt.to,
+        receiptId: receipt.id,
+        disposalOperationId: receipt.disposalOperationId ?? null,
+      },
+    }));
+  }
   render(){const locked=this.busy||!!this.pending||this.readonly||this.accessWithdrawn||this.data?.canOperate===false||this.active,d=this.data;
+    const canConfirmRecovered = !this.readonly && !this.active && !this.accessWithdrawn && this.data?.canOperate !== false;
+    const latestRecoveredReceipt = d?.receipts.find(r =>
+      r.kind === 'retest' && r.conclusion === 'recovered' && Boolean(r.evidenceId) && Boolean(r.from) && Boolean(r.to)
+      && (!d.scopeVersion || !r.scopeVersion || r.scopeVersion === d.scopeVersion),
+    );
     const hasEditableScope = Boolean(d && (d.suggestions.length > 0 || d.resources.some(r => r.role !== 'primary') || this.pending?.kind === 'scope'));
     return html`<app-card>
       <span slot="header">关联范围与无行动复测</span>
@@ -239,13 +270,22 @@ export class InvestigationWorkflowView extends LitElement {
 
         <section class="wf-section">
           <h3>原范围与复测回执</h3>
-          ${d.receipts.length?d.receipts.map(r=>html`<details class="wf-receipt"><summary>${r.kind==='scope'?'范围确认':`${labels[r.conclusion as keyof typeof labels]??'待核对'}（观测结论，人工确认另记）`} · 调查 V${r.version} · ${displayTime(r.createdAt)}</summary><p>${r.from&&r.to?`${displayTime(r.from)} — ${displayTime(r.to)} · `:''}${r.observations?.length??0} 条观测</p>${r.kind==='retest'?html`<div class="wf-receipt-meta">
+          ${latestRecoveredReceipt && canConfirmRecovered ? html`
+            <div class="wf-recovered-banner" role="status">
+              <span>最新复测回执已观测到恢复（证据 <code>${latestRecoveredReceipt.evidenceId}</code>），可一键带入证据与时间窗口完成人工确认并关单。</span>
+              <button type="button" class="btn-primary btn-sm" @click=${() => this.triggerRecoveryConfirmClose(latestRecoveredReceipt)}>基于本次复测确认恢复并关闭</button>
+            </div>
+          ` : nothing}
+          ${d.receipts.length?d.receipts.map(r=>{
+            const canUseReceipt = canConfirmRecovered && r.kind === 'retest' && r.conclusion === 'recovered' && Boolean(r.evidenceId) && Boolean(r.from) && Boolean(r.to);
+            return html`<details class="wf-receipt"><summary>${r.kind==='scope'?'范围确认':`${labels[r.conclusion as keyof typeof labels]??'待核对'}（观测结论，人工确认另记）`} · 调查 V${r.version} · ${displayTime(r.createdAt)}</summary><p>${r.from&&r.to?`${displayTime(r.from)} — ${displayTime(r.to)} · `:''}${r.observations?.length??0} 条观测</p>${r.kind==='retest'?html`<div class="wf-receipt-meta">
             ${r.disposalOperationId?html`<span>处置操作：${r.disposalOperationId}</span>`:html`<span>处置操作：未绑定</span>`}
             ${r.recoveryCriterion?.operator!==undefined&&r.recoveryCriterion?.threshold!==undefined?html`<span>判据：${operatorLabels[r.recoveryCriterion.operator]??r.recoveryCriterion.operator} ${r.recoveryCriterion.threshold}（来源：${r.recoveryCriterion.source==='operator_confirmed'?'操作员确认':'规则'}${r.recoveryCriterion.confirmedBy?` #${r.recoveryCriterion.confirmedBy}`:''}）</span>`:nothing}
             ${r.verificationLayers?.disposalLinkage?.status?html`<span>处置核对：${r.verificationLayers.disposalLinkage.status==='linked'?'已核对处置':'未核对'}</span>`:nothing}
             ${r.verificationLayers?.businessVerification?.status?html`<span>业务复测：${r.verificationLayers.businessVerification.status==='passed'?'已通过':r.verificationLayers.businessVerification.status==='not_improved'?'未改善':'待独立业务复核'}</span>`:nothing}
             ${r.evidenceId?html`<span>恢复观测证据：${r.evidenceId}</span>`:html`<span>未签发恢复证据</span>`}
-          </div>`:nothing}${r.gaps?.map(g=>html`<p>${g}</p>`)}<pre style="white-space:pre-wrap;overflow-wrap:anywhere">${JSON.stringify(r,null,2)}</pre></details>`):html`<p>暂无范围或复测回执；分析结束不代表业务已恢复。</p>`}
+          </div>`:nothing}${canUseReceipt ? html`<div class="wf-actions" style="margin:6px 0;"><button type="button" class="btn-primary btn-sm" @click=${() => this.triggerRecoveryConfirmClose(r)}>基于本次复测确认恢复并关闭</button></div>` : nothing}${r.gaps?.map(g=>html`<p>${g}</p>`)}<pre style="white-space:pre-wrap;overflow-wrap:anywhere">${JSON.stringify(r,null,2)}</pre></details>`;
+          }):html`<p>暂无范围或复测回执；分析结束不代表业务已恢复。</p>`}
           ${d.nextBefore?html`<div><button class="btn btn-sm" ?disabled=${this.loading} @click=${()=>this.load(d.nextBefore!)}>加载更早范围与复测记录</button></div>`:nothing}
         </section>
       </div>`:nothing}

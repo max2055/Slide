@@ -21,7 +21,9 @@ for (const width of includeLegacyViewports ? [1440, 390] : [1440]) {
   test.describe(`notices ${width}px`, () => {
     test.beforeEach(async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });
-      await page.route(url => url.pathname.startsWith('/api/'), route => route.fulfill({ json: {} }));
+      await page.route(url => url.pathname.startsWith('/api/'), route => route.fulfill({
+        json: new URL(route.request().url()).pathname === '/api/auth/permissions' ? ['chat:view'] : {},
+      }));
       await page.goto('/e2e/fixtures/chat-notices.html');
       await expect(page.locator('notice-fixture .chat')).toBeVisible();
     });
@@ -70,7 +72,7 @@ for (const width of includeLegacyViewports ? [1440, 390] : [1440]) {
     test('send failure preserves draft and has no assistant error', async ({ page }) => {
       await page.evaluate(() => (window as any).noticeFixture.rejectSend());
       await expect(page.locator('app-notice')).toHaveCount(1);
-      await expect(page.locator('textarea')).toHaveValue('检查数据库状态');
+      await expect(page.locator('.chat textarea')).toHaveValue('检查数据库状态');
       expect(await page.evaluate(() => (window as any).noticeFixture.app.chatMessages.map((m: any) => m.role))).toEqual(['user']);
       expect(await page.evaluate(() => (window as any).noticeFixture.app.chatSending)).toBe(false);
       await page.evaluate(() => (window as any).noticeFixture.history());
@@ -103,7 +105,7 @@ for (const width of includeLegacyViewports ? [1440, 390] : [1440]) {
       await expect(page.locator('app-toast')).toHaveCount(0);
       await page.route('**/api/auth/login', route => route.fulfill({ json: { token: 'fixture-relogin' } }));
       // Keep the real form/API flow, replacing only connection startup.
-      await page.evaluate(() => { const app = (window as any).noticeFixture.app; app.connect = () => { app.connected = true; }; });
+      await page.evaluate(() => { const app = (window as any).noticeFixture.app; app.connect = () => { app.userPermissions = new Set(['chat:view', 'chat:read', 'chat:write']); app.connected = true; }; });
       await page.locator('.login-gate__connect').click();
       await expect(page.locator('.chat')).toBeVisible();
       expect(await page.evaluate(() => localStorage.getItem('token'))).toBe('fixture-relogin');

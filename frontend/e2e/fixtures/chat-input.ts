@@ -14,7 +14,7 @@ apiClient.setToken('max627-fixture');
 const app = new ChatInputFixture();
 app.sessionKey = query.get('session')!;
 app.settings = { ...app.settings, navCollapsed: true, locale: 'zh-CN', username: 'MAX627' };
-app.userPermissions = new Set(['chat:read', 'chat:write']);
+app.userPermissions = new Set(['chat:view', 'chat:read', 'chat:write']);
 app.style.cssText = 'display:block;height:100vh;';
 const client = new DirectGatewayClient({
   url: query.get('ws')!, chatAcceptTimeoutMs: 1500,

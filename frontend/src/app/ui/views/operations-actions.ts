@@ -23,8 +23,30 @@ import '../components/investigation-feedback.ts';
 interface PlanApproval { id: number | string; status: string; args_redacted: unknown; tool_name: string }
 interface ApprovalPage { items: Array<PlanApproval & { kind?: string }> }
 const planVerificationLabels: Record<string, string> = {
-  pending: '待验证', observing: '恢复观察中', passed: '验证通过', failed: '验证未通过', inconclusive: '证据不足，无法确认恢复',
+  pending: '待验证', observing: '恢复观察中', passed: '验证通过', verified_recovered: '验证通过', failed: '验证未通过', inconclusive: '证据不足，无法确认恢复',
 };
+function planActionTitle(toolName?: string | null): string {
+  if (toolName === 'restart_demo_service') return '历史演练动作（已停用）';
+  return toolName?.trim() || '历史行动计划';
+}
+function planBusinessRecoverySummary(
+  verificationState: string | null | undefined,
+  versionExecutions: NonNullable<PlanRecord['executions']>,
+): string {
+  const latest = versionExecutions[versionExecutions.length - 1];
+  if (verificationState === 'passed' || verificationState === 'verified_recovered') {
+    return '已通过恢复观测（人工确认见来源调查）';
+  }
+  if (verificationState === 'failed') return '验证未通过，未确认恢复';
+  if (verificationState === 'inconclusive') return '证据不足，无法确认恢复';
+  if (verificationState === 'observing') return '恢复观察中，尚未确认';
+  if (verificationState === 'pending') return '待验证，尚未确认';
+  if (latest?.state === 'outcome_unknown') return '原执行结果未知，请先核对原回执';
+  if (latest?.state === 'failed') return '执行失败，未确认恢复';
+  if (latest?.state === 'cancelled') return '执行已取消';
+  if (!versionExecutions.length) return '当前版本尚未执行（未产生恢复验证）';
+  return '待核对原执行与观察窗口';
+}
 export function approvalPlanBinding(row: PlanApproval) {
   if (row.tool_name !== 'operations_action_plan' || !row.args_redacted || typeof row.args_redacted !== 'object') return null;
   const args = row.args_redacted as Record<string,unknown>;
@@ -82,23 +104,12 @@ export class OperationsActions extends LitElement {
   @state() private formError = '';
   @state() private investigation = '';
   @state() private stateFilter = '';
-  @state() private draftResult = 0;
-  @state() private draftTarget = 0;
-  @state() private draftImpact = '';
   @state() private executionIds: string[] = [];
-  private source = new OperationsResource<InvestigationRecord & {latestResult:{id:string;version:number;result:{summary:string}}|null}>(this, () => {this.draftTarget=0;this.draftResult=0;this.draftImpact='';}, authorizedJson);
-  private sources = new OperationsResource<{items:InvestigationRecord[]}>(this, undefined, authorizedJson);
+  private source = new OperationsResource<InvestigationRecord & {latestResult:{id:string;version:number;result:{summary:string}}|null}>(this, undefined, authorizedJson);
   private async loadSource() {
     if (!hasSlidePermission(this.permissions, 'chat:view')) return;
-    this.draftTarget=0;this.draftImpact='';
     if (!this.investigation) {this.source.reset();return;}
-    const wantedTarget=Number(new URL(location.href).searchParams.get('targetId'));
-    const inv=await this.source.load(`/api/investigations/${encodeURIComponent(this.investigation)}`);
-    if(inv) {
-      if(!this.draftResult)this.draftResult=inv.latestResult?.version??0;
-      const targets=inv.resources.filter(r=>r.type==='server');
-      this.draftTarget=targets.find(r=>r.id===wantedTarget)?.id ?? (targets.length===1?targets[0].id:0);
-    }
+    await this.source.load(`/api/investigations/${encodeURIComponent(this.investigation)}`);
   }
   private discovery = new OperationsResource<{items:PlanRecord[];partial:boolean;nextCursor:string|null;authorizedCounts:{total:number}}>(this);
 
@@ -110,15 +121,11 @@ export class OperationsActions extends LitElement {
   connectedCallback() { super.connectedCallback();window.addEventListener('popstate',this.pop); }
   disconnectedCallback() { window.removeEventListener('popstate',this.pop);super.disconnectedCallback(); }
   protected firstUpdated() {
-    this.draftResult=0; this.draftTarget=0; this.source.reset(); this.sources.reset();
+    this.source.reset();
     this.stateFilter=new URL(location.href).searchParams.get('actionState') ?? '';
     this.planId=new URL(location.href).searchParams.get('plan') ?? '';
     this.investigation=new URL(location.href).searchParams.get('sourceInvestigation') ?? '';
-    const resultVersion=new URL(location.href).searchParams.get('resultVersion');
-    if(resultVersion && /^[1-9]\d*$/.test(resultVersion) && Number.isSafeInteger(Number(resultVersion)))this.draftResult=Number(resultVersion);
-    const targetId=new URL(location.href).searchParams.get('targetId');
-    if(targetId && /^[1-9]\d*$/.test(targetId) && Number.isSafeInteger(Number(targetId)))this.draftTarget=Number(targetId);
-    if (this.planId) void this.open(this.planId,false); else {void this.discover(new URL(location.href).searchParams.get('actionCursor') ?? undefined, false);if(this.investigation)void this.loadSource();else if(hasSlidePermission(this.permissions,'chat:view')) void this.sources.load('/api/investigations?limit=50');}
+    if (this.planId) void this.open(this.planId,false); else {void this.discover(new URL(location.href).searchParams.get('actionCursor') ?? undefined, false);if(this.investigation)void this.loadSource();}
     if (hasSlidePermission(this.permissions,'approval:view')) void this.loadApprovals();
   }
   private async loadApprovals() {
@@ -159,18 +166,13 @@ export class OperationsActions extends LitElement {
     if(cursor)q.set('cursor',cursor);
     await this.discovery.load(`/actions/plans?${q}`);
   }
-  private async draft() {
-    if(!this.source.data||this.source.locked||this.source.data.activeRequestId||this.source.data.latestResult?.version!==this.draftResult||!this.draftTarget||!this.draftImpact.trim())return;
-    const value=await this.plans.write<{plan:PlanRecord}>('/actions/drafts',{investigationId:this.investigation.trim(),resultVersion:this.draftResult,targetId:this.draftTarget,impact:this.draftImpact.trim()});
-    if(value)await this.open(value.plan.id);
-  }
   private discoveryRow(plan: PlanRecord) {
     const { content } = plan;
     const execution = plan.executions?.find(item => item.planVersion === plan.version);
     const verification = execution && plan.verificationState;
     const target = plan.targetName || resourceLabel(content.target);
     const requester = `${content.requester.kind === 'service' ? '服务账号' : '用户'} #${content.requester.id}`;
-    const title = content.tool.name === 'restart_demo_service' ? '重启专用演练服务' : '行动计划';
+    const title = planActionTitle(content.tool.name);
     const phase = plan.state === 'pending_approval' ? '待独立审批' : operationLabels[plan.state] ?? '计划状态未知';
     const variant = plan.state === 'approved' ? 'info' : plan.state === 'pending_approval' || plan.state === 'expired' ? 'warn' : 'muted';
     const openLabel = plan.state === 'pending_approval' ? '查看审批条件'
@@ -221,24 +223,7 @@ export class OperationsActions extends LitElement {
         ${d.data.partial?html`<p>本页 ${d.data.authorizedCounts.total} 条可见计划，可继续翻页。</p>`:nothing}
         ${d.data.nextCursor?html`<button class="btn" ?disabled=${d.locked} @click=${()=>this.discover(d.data!.nextCursor!)}>下一页计划</button>`:nothing}
       </div>`:nothing}
-    </app-card>${this.can('propose')&&hasSlidePermission(this.permissions,'chat:view')?html`<details ?open=${new URLSearchParams(location.search).has('resultVersion')}><summary>从当前调查创建草案</summary><app-card><span slot="header">创建可信来源草案</span><p>服务器解析已注册工具、策略和验证器；创建草案后仍需独立审批与显式执行。</p>
-      ${this.source.loading?html`<p role="status">正在读取来源结果与授权目标…</p>`:nothing}
-      ${this.source.error ? html`<p role="alert">来源调查读取失败。${this.source.error}</p>` : nothing}
-      ${this.sources.error && !this.investigation ? html`<p role="alert">可选调查列表读取失败。${this.sources.error}</p>` : nothing}
-      ${!this.investigation?html`<app-form-field label="来源调查"><select aria-label="草案来源调查" @change=${(e:Event)=>{this.investigation=(e.target as HTMLSelectElement).value;this.draftResult=0;void this.loadSource();void this.discover();}}><option value="">请选择已有调查</option>${this.sources.data?.items.map(i=>html`<option value=${i.id}>${i.title}</option>`)}</select></app-form-field>`:nothing}
-      ${this.source.data?html`<p>来源：${this.source.data.title} · 结果 V${this.draftResult}</p><p>${this.source.data.latestResult?.result.summary??'尚无结果，先完成只读调查。'}</p>
-        ${this.source.data.latestResult?.version!==this.draftResult?html`<p role="alert">来源结果已变化，请返回调查核对当前结果后重新创建草案。</p>`:nothing}
-        ${this.source.data.activeRequestId?html`<p role="status">调查仍在执行，等待结果保存后再整理行动。</p>`:nothing}
-        <app-form-field label="目标服务器" hint="仅列出来源调查中的服务器；受信注册与证据仍由服务端复核。">
-          <select aria-label="草案目标服务器" .value=${String(this.draftTarget)} ?disabled=${this.source.locked}
-            @change=${(e:Event)=>this.draftTarget=Number((e.target as HTMLSelectElement).value)}>
-            <option value="0">请选择</option>${this.source.data.resources.filter(r=>r.type==='server').map(r=>html`<option value=${r.id}>${resourceLabel(r)}</option>`)}</select>
-        </app-form-field>
-        <app-form-field label="预计影响确认"><select aria-label="草案预计影响" .value=${this.draftImpact} ?disabled=${this.source.locked}
-          @change=${(e:Event)=>this.draftImpact=(e.target as HTMLSelectElement).value}>
-          <option value="">请选择</option><option value="重启专用演练服务可能短暂中断服务，原进程内存不可恢复；需独立审批及后续实际观测验证。">已理解专用服务短暂中断与原进程内存不可恢复的影响</option></select></app-form-field>
-      `:nothing}
-      <button class="btn-primary" ?disabled=${this.plans.locked||this.source.locked||!this.source.data||!!this.source.data.activeRequestId||this.source.data.latestResult?.version!==this.draftResult||!this.draftTarget||!this.draftImpact.trim()} @click=${this.draft}>创建可信来源草案</button></app-card></details>`:nothing}`;
+    </app-card>`;
   }
   private async submit() {
     const p=this.plans.data?.plan;if(!p)return;
@@ -264,10 +249,11 @@ export class OperationsActions extends LitElement {
   }
   private renderPlan(p:PlanRecord) {
     const c=p.content,own=[c.author.id,c.requester.id].includes(currentUserId() ?? -1),fresh=validRecord(c);
-    const actionTitle = c.tool.name === 'restart_demo_service' ? '重启专用演练服务' : '行动计划';
+    const actionTitle = planActionTitle(c.tool.name);
     const targetName = p.targetName || resourceLabel(c.target);
     const versionExecutions = (p.executions ?? []).filter(e => e.planVersion === p.version);
     const latestExecution = versionExecutions[versionExecutions.length - 1];
+    const recoverySummary = planBusinessRecoverySummary(p.verificationState, versionExecutions);
     const phaseLabel = !fresh ? '已过期' : p.state === 'pending_approval' ? '待独立审批' : (operationLabels[p.state] || p.state);
     const phaseVariant = !fresh ? 'warn' : p.state === 'approved' ? 'ok' : p.state === 'pending_approval' ? 'warn' : 'muted';
     const nextStepText = !fresh
@@ -296,16 +282,16 @@ export class OperationsActions extends LitElement {
       <div class="toolbar"><button class="btn-primary" @click=${() => this.focusPlanSection('plan-conditions')}>审阅行动条件</button><button class="btn" @click=${() => this.focusPlanSection('plan-evidence')}>核对依据</button></div>
       <p class="muted">计划更新：${p.updatedAt ? new Date(p.updatedAt).toLocaleString('zh-CN') : '未提供'} · 有效至：${new Date(c.validUntil).toLocaleString('zh-CN')}</p>
     </app-card>
-    <dl class="outcome-strip" aria-label="行动结果状态"><div><dt>执行结果</dt><dd>${versionExecutions.length ? versionExecutions.map(e=>operationLabels[e.state] || e.state).join('、') : '当前版本未提供执行记录'}</dd></div><div><dt>恢复验证</dt><dd>${p.verificationState ? operationLabels[p.verificationState] || p.verificationState : '尚未读取验证报告'}</dd></div><div><dt>业务恢复</dt><dd>未知，请核对原执行与观察窗口</dd></div></dl>
+    <dl class="outcome-strip" aria-label="行动结果状态"><div><dt>执行结果</dt><dd>${versionExecutions.length ? versionExecutions.map(e=>operationLabels[e.state] || e.state).join('、') : '当前版本未提供执行记录'}</dd></div><div><dt>恢复验证</dt><dd>${p.verificationState ? planVerificationLabels[p.verificationState] || operationLabels[p.verificationState] || p.verificationState : '尚未读取验证报告'}</dd></div><div><dt>业务恢复</dt><dd>${recoverySummary}</dd></div></dl>
     <div class="layout"><div class="stack"><app-card><h3 slot="header" id="plan-evidence" tabindex="-1">判断依据</h3>
       <p>当前计划未提供绑定结果的结论摘要；具体调查建议未提供。以下为当前计划绑定的依据引用，未提供事实摘要与限制，不能据此确认根因或恢复。</p>
       ${c.evidence.length ? c.evidence.map(ref=>html`<dl><dt>证据 ${ref.id} · V${ref.version}</dt><dd>有效至 ${new Date(ref.validUntil).toLocaleString('zh-CN')}</dd><dd>内容标识：${ref.hash}</dd></dl>`) : html`<p>当前计划未提供证据引用。</p>`}
       ${hasSlidePermission(this.permissions,'chat:view') ? html`<a href=${`/workbench?investigation=${encodeURIComponent(c.investigationId)}&resultVersion=${encodeURIComponent(String(c.resultVersion))}&returnTo=${encodeURIComponent(`/workbench?workspaceTab=actions&plan=${encodeURIComponent(p.id)}`)}`}>读取来源调查，核对结果版本 ${c.resultVersion}</a>` : html`<p>当前身份仅可读取授权行动内容。</p>`}
-    </app-card><app-card><h3 slot="header" id="plan-conditions" tabindex="-1">行动条件 · 重启专用演练服务</h3>
+    </app-card><app-card><h3 slot="header" id="plan-conditions" tabindex="-1">行动条件 · ${actionTitle}</h3>
       <div class="toolbar" aria-label="行动步骤"><span>1 确认计划</span><span>2 独立审批</span><span>3 受控执行</span><span>4 效果验证</span></div>
       <dl><dt>目标资源</dt><dd><a href=${resourceDetailUrl(c.target.type,c.target.id)}>${resourceLabel(c.target)}</a></dd><dt>目标服务</dt><dd>${c.parameters.unit}</dd>
       <dt>预计影响</dt><dd>${c.impact}</dd><dt>风险</dt><dd>${operationLabels[c.risk] ?? c.risk}</dd><dt>有效期至</dt><dd>${new Date(c.validUntil).toLocaleString('zh-CN')}</dd><dt>回退能力</dt><dd>${c.rollback.description}</dd></dl>
-      <p class="notice warn">重启不能恢复原进程状态。再次重启属于新的行动，需要新计划和新批准。</p>
+      ${c.tool.name === 'restart_demo_service' ? html`<p class="notice warn">该演练动作（restart_demo_service）已在生产环境停用，仅保留历史计划与回执供核验；原进程状态不可恢复。</p>` : nothing}
       ${hasSlidePermission(this.permissions,'chat:view') ? html`<a href=${`/workbench?investigation=${encodeURIComponent(c.investigationId)}&resultVersion=${encodeURIComponent(String(c.resultVersion))}&returnTo=${encodeURIComponent(`/workbench?workspaceTab=actions&plan=${encodeURIComponent(p.id)}`)}`}>返回来源调查 · 结果版本 ${c.resultVersion}</a>` : nothing}
     </app-card><app-card><span slot="header">执行前置与验证标准</span><ul>${c.preconditions.map(v=>html`<li>${v.kind}：${v.expected}</li>`)}</ul>
       <dl><dt>执行前观测</dt><dd>${c.verifier.beforeSeconds} 秒</dd><dt>就绪等待</dt><dd>${c.verifier.readinessSeconds} 秒</dd><dt>恢复观察</dt><dd>${c.verifier.observationSeconds} 秒 · 每 ${c.verifier.intervalSeconds} 秒采样</dd><dt>额外重启上限</dt><dd>${c.verifier.maxExtraRestarts}</dd></dl>
@@ -339,11 +325,11 @@ export class OperationsActions extends LitElement {
         ${this.approvals.loading?html`<p role="status">正在读取审批记录…</p>`:nothing}${this.approvals.error ? html`<p role="alert">审批记录列表读取失败。${this.approvals.error}</p>` : nothing}
         ${bindings.map(b=>html`<div class="row"><button class="btn-ghost" @click=${()=>void this.open(b.planId)}>审批记录 ${b.approvalId} · 计划 ${b.planId} · v${b.version}</button><span class="muted">${operationLabels[b.status]??b.status} · 打开后核对当前版本</span></div>`)}
         ${this.approvals.data&&!bindings.length?html`<app-empty-state title="没有可见的已提交计划" description="此结果不包含未提交草稿，也不代表没有在途执行。"></app-empty-state>`:nothing}
-      </app-card></details></section><aside><app-card><span slot="header">行动边界</span><p>仅支持专用演练服务；计划变更后旧批准失效。未知回执需核对原动作，不提供执行重试。</p>${hasSlidePermission(this.permissions,'chat:view') ? html`<a href=${this.investigation ? `/workbench?investigation=${encodeURIComponent(this.investigation)}` : '/workbench'}>返回 AI 工作台</a>` : nothing}</app-card></aside></div>`}
+      </app-card></details></section><aside><app-card><span slot="header">历史行动记录（只读核验）</span><p>演练动作（restart_demo_service）已停用，本页仅用于核验历史行动计划、审批与执行回执。数据库受控变更请前往 SQL 工作台，并在调查页关联处置操作号复测恢复。</p><div class="toolbar">${hasSlidePermission(this.permissions,'instance:query') ? html`<a class="btn btn-sm" href="/sql-console">前往 SQL 工作台</a>` : nothing}${hasSlidePermission(this.permissions,'chat:view') ? html`<a class="btn-ghost btn-sm" href=${this.investigation ? `/workbench?investigation=${encodeURIComponent(this.investigation)}` : '/workbench'}>返回 AI 工作台</a>` : nothing}</div></app-card></aside></div>`}
       <details><summary>按计划标识打开（高级）</summary>
         ${!p.data ? html`<form class="toolbar" @submit=${(e:Event) => { e.preventDefault(); void this.loadSource(); void this.discover(); }}>
           <label>来源调查<input aria-label="计划来源调查" .value=${this.investigation} @input=${(e:Event) => {
-            this.investigation = (e.target as HTMLInputElement).value; this.source.reset(); this.draftResult = 0;
+            this.investigation = (e.target as HTMLInputElement).value; this.source.reset();
           }}></label><button class="btn" ?disabled=${this.discovery.locked}>按调查筛选</button></form>` : nothing}
         <form class="toolbar" @submit=${(e:Event)=>{e.preventDefault();if(this.planId.trim())void this.open(this.planId.trim());}}><label>打开计划<input aria-label="打开计划" placeholder="输入计划标识" required maxlength="128" .value=${this.planId} @input=${(e:Event)=>this.planId=(e.target as HTMLInputElement).value}></label><button class="btn" ?disabled=${p.loading||p.writing||p.accessInvalidated}>读取计划</button></form></details>
       <app-dialog .open=${!!this.confirmAction} title="确认当前计划审批" @app-dialog-close=${()=>this.confirmAction=''}><p>目标：${p.data?resourceLabel(p.data.plan.content.target):''} · 版本 ${p.data?.plan.version}</p><p class="notice warn">${p.data?.plan.content.rollback.description}</p><p>此批准不执行动作；更改版本后需重新审批。</p>${p.data ? approvalConditions(p.data.plan) : nothing}<div slot="footer"><button class="btn" @click=${()=>this.confirmAction=''}>取消</button><button class="btn-primary" ?disabled=${p.locked} @click=${this.review}>确认${this.confirmAction==='approve'?'批准':'驳回'}当前版本</button></div></app-dialog>`;

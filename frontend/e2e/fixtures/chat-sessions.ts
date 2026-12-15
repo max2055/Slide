@@ -14,7 +14,7 @@ apiClient.setToken('session-fixture');
 const app = new ChatSessionsFixture();
 app.sessionKey = '';
 app.settings = { ...app.settings, navCollapsed: true, chatFocusMode: false, username: 'fixture' };
-app.userPermissions = new Set(['chat:read', 'chat:write']);
+app.userPermissions = new Set(['chat:view', 'chat:read', 'chat:write']);
 app.style.cssText = 'display:block;height:100vh;';
 app.onSlashAction = action => {
   if (action.startsWith('switch-session:')) switchChatSession(app as any, action.slice('switch-session:'.length));

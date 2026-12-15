@@ -17,6 +17,7 @@ afterEach(() => vi.clearAllMocks());
 function createState() {
   const app = new SlideApp();
   app.connected = true;
+  app.userPermissions = new Set(['chat:view']);
   app.agentsList = {
     defaultId: 'main', mainKey: 'main', scope: 'per-sender',
     agents: [
@@ -56,6 +57,14 @@ describe('main app session identity', () => {
     renderApp(state);
     expect(vi.mocked(renderChat).mock.lastCall?.[0].assistantAvatarUrl)
       .toBe('https://example.test/ops.png');
+  });
+
+  it('blocks /chat rendering when user lacks chat:view permission', () => {
+    const state = createState();
+    state.userPermissions = new Set(['view_dashboard']);
+    state.tab = 'chat';
+    renderApp(state);
+    expect(vi.mocked(renderChat)).not.toHaveBeenCalled();
   });
 
   it('recomputes tools session ownership when session or selected Agent changes', async () => {

@@ -307,9 +307,9 @@ export class DashboardPage extends LitElement {
       <button type="button" class="btn-ghost action-trigger" popovertarget=${menuId} aria-label=${label}>${o('actions')}${icons['chevron-down']}</button>
       <div id=${menuId} class="resource-action-popover" popover="auto" role="group" aria-label=${label}>
         <a class="btn-ghost" href=${this.detailHref(item.resource)} @click=${() => this.savePosition()}>${o('viewResource')}</a>
-        ${permissionMatches(this.permissions, 'ai:manage')
+        ${permissionMatches(this.permissions, 'chat:view')
           ? html`<a class="btn-ghost" href=${this.diagnosisHref(item)} @click=${() => this.savePosition()}>${o('diagnose')}</a>`
-          : html`<button type="button" class="btn-ghost" disabled title=${o('noAi')}>${o('diagnose')}</button>`}
+          : html`<button type="button" class="btn-ghost" disabled title="无调查权限，需要 chat:view">${o('diagnose')}</button>`}
       </div>
     </div>`;
   }

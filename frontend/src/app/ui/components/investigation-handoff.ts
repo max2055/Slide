@@ -4,6 +4,7 @@ import type { InvestigationRecord } from '../controllers/investigation-api.ts';
 import type { InvestigationResultPage } from '../../../api/generated/public-api.ts';
 import type { InvestigationFeedbackRecord } from '../../../api/generated/public-api.ts';
 import {OperationsResource,authorizedJson,operationLabels,type PlanRecord} from '../controllers/operations-api.ts';
+import { formatHandoffReturnTo, formatHandoffSourceEvents } from './investigation-source-events.ts';
 import { operationsStyles } from '../views/operations-styles.ts';
 import './app-card.ts';
 
@@ -13,7 +14,7 @@ const isClarificationOnly = (result: Result) => result.result.execution?.reasonC
 export function handoffText(detail: InvestigationRecord, result?: Result, latestValidResult?: Result): string {
   const lines = [`调查交接草案：${detail.title}`, `来源调查：${detail.id} · 调查版本 ${detail.version}`,
     `绝对窗口：${detail.context?.from??'未记录'} — ${detail.context?.to??'未记录'}`,
-    `来源事件：${detail.context?.entry?.sourceEventIds.join('、')||'未关联事件'}`, `返回来源：${detail.context?.entry?.returnTo??'原调查'}`,
+    `来源事件：${formatHandoffSourceEvents(detail)}`, `返回来源：${formatHandoffReturnTo(detail)}`,
     `目标：${detail.goal}`, `对象：${detail.resources.map(r => `${r.type}:${r.id}`).join('、') || '平台范围以原调查为准'}`,
     `调查状态：${detail.lifecycle}；业务状态：${detail.problemStatus}；执行与恢复分别核对。`,
     '影响边界：此草案不新增影响结论；按原对象、窗口和证据独立核对。',

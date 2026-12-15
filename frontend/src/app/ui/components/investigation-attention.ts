@@ -3,6 +3,7 @@ import { customElement, property, state } from 'lit/decorators.js';
 import { OperationsResource, authorizedJson, operationLabels } from '../controllers/operations-api.ts';
 import { operationsStyles } from '../views/operations-styles.ts';
 import './app-card.ts';
+import './app-badge.ts';
 import {openWorkbenchRecord, restoreWorkbenchPosition} from '../workbench-position.ts';
 import { displayTime } from '../views/diagnosis-presentation.ts';
 import { investigationSubject, recordExcerpt } from '../views/record-summary.ts';
@@ -50,10 +51,12 @@ export class InvestigationAttention extends LitElement {
     .decision .next { border-top:1px solid var(--border); padding-top:var(--space-sm); margin-top:var(--space-md); }
     .decision details { margin-bottom:0; }
     .facts { font-size:var(--text-sm); color:var(--muted); overflow-wrap:anywhere; }
-    .queue-row { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:var(--space-md); padding-block:var(--space-md); border-bottom:1px solid var(--border); }
-    .queue-row:last-child { border-bottom:0; }
-    .queue-row h3 { font-size:16px; }
-    .queue-row .meta { margin-top:var(--space-sm); }
+    .queue-row { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:var(--space-md); align-items:center; padding-block:var(--space-md); border-bottom:1px solid var(--border); }
+    .queue-row:first-child { padding-top:0; }
+    .queue-row:last-child { border-bottom:0; padding-bottom:0; }
+    .queue-row h3 { font-size:15px; color:var(--text-strong); line-height:1.4; }
+    .queue-row .meta { margin-top:var(--space-xs); }
+    .attention-summary { display:inline-flex; align-items:center; gap:var(--space-xs); flex-wrap:wrap; }
     .relations { display:grid; gap:var(--space-lg); }
     .relations p { margin:var(--space-xs) 0; }
     .scope { font-size:12px; color:var(--muted); }
@@ -90,7 +93,7 @@ export class InvestigationAttention extends LitElement {
     await this.page.load(`/api/operations/workspace-attention?limit=20${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`);
     if (generation !== this.loadGeneration) return;
     if (this.page.data && !this.page.error && !this.page.accessInvalidated) {
-      this.accumulatedItems = [...this.page.data.items];
+      this.accumulatedItems = Array.isArray(this.page.data.items) ? [...this.page.data.items] : [];
       this.nextCursor = this.page.data.nextCursor ?? null;
       this.partialUnavailable = Boolean(this.page.data.unavailable);
     }
@@ -148,10 +151,13 @@ export class InvestigationAttention extends LitElement {
               ? '部分待处理事项暂不可核验'
               : '暂无待处理事项';
     return html`<div class="toolbar" style="justify-content:space-between;margin-bottom:var(--space-sm);">
-        <span class="facts">${statusSummary}</span>
-        <div style="display:flex;gap:8px;align-items:center;">
+        <span class="attention-summary">
+          ${hasLoaded ? html`<app-badge variant=${items.length > 0 ? 'info' : 'muted'}>${items.length}${nextCursor ? '+' : ''}</app-badge>` : nothing}
+          <span class="facts">${statusSummary}</span>
+        </span>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <a class="btn-ghost btn-sm" href="/workbench?workspaceTab=investigations">全部调查</a>
-          ${this.canViewActions ? html`<a class="btn-ghost btn-sm" href="/workbench?workspaceTab=actions">全部行动</a>` : nothing}
+          ${this.canViewActions ? html`<a class="btn-ghost btn-sm" href="/workbench?workspaceTab=actions">历史行动</a>` : nothing}
           <button class="btn btn-refresh" ?disabled=${p.loading||this.loadingMore||p.accessInvalidated} @click=${()=>this.load()}>刷新</button>
         </div>
       </div>

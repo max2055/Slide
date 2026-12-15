@@ -88,10 +88,10 @@ test('MAX-627 four fixes: real MySQL, HTTP, Adapter, WS, Gateway and desktop com
     const origin = `http://127.0.0.1:${(vite.httpServer!.address() as any).port}`;
     const mount = async (index: number) => {
       await page.goto(`${origin}/e2e/fixtures/chat-input.html?session=${sessions[index].session_id}&ws=${encodeURIComponent(`ws://127.0.0.1:${wsPort}/max627-ws`)}`);
-      await expect(page.locator('textarea')).toBeEnabled();
+      await expect(page.locator('.chat textarea')).toBeEnabled();
       await page.waitForFunction(() => (window as any).chatInputFixture.client.isConnected());
     };
-    const draft = page.locator('textarea');
+    const draft = page.locator('.chat textarea');
     await page.setViewportSize({ width: 1440, height: 900 }); await mount(0);
     for (const word of ['stop', 'wait', 'exit', 'abort', 'esc', 'STOP']) {
       await draft.fill(word); await draft.press('Enter');

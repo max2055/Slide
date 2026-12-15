@@ -514,4 +514,96 @@ describe('investigation-detail audit fixes', () => {
     expect(renderWith('unconfirmed', { version: 4, scopeVersion: 'old', conclusion: 'recovered', gaps: [], createdAt: '2026-12-13T10:00:00Z', stale: true }))
       .toContain('恢复验证：未复测');
   });
+
+  it('demotes retired action-plan CTAs, wires DB -> SQL Workbench returnTo, unifies HertzBeat sources, and exposes top-bar close (#1161)', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const onRequestClose = vi.fn();
+    const controller = makeController({
+      results: {
+        items: [{
+          id: 'res-sql-1',
+          version: 1,
+          runId: 'run-1',
+          result: {
+            schemaVersion: 2,
+            subject: { kind: 'resource', resource: { type: 'instance', id: 1 } },
+            summary: 'MySQL 主库存在慢查询阻塞。',
+            facts: [{ statement: '连接池打满', evidenceIds: [] }],
+            claims: [],
+            hypotheses: [],
+            unresolvedQuestions: [],
+            recommendations: [{ action: '检查慢查询并受控处置', priority: 'high' }],
+            problemStatus: 'unconfirmed',
+            rootCauseVerification: { status: 'unverified' },
+            execution: { state: 'completed', source: 'runtime' },
+            createdAt: '2026-12-15T01:00:00Z',
+          },
+        }],
+        nextBefore: null,
+      },
+    });
+    controller.detail.derivedRunState = 'completed';
+    controller.detail.resources = [
+      { type: 'instance', id: 1, role: 'primary' },
+      { type: 'instance', id: 9, role: 'related' },
+    ];
+    controller.detail.hertzBeatSource = {
+      eventId: 'alert:42',
+      returnTo: '/events?view=active&hertzbeat=alert:42',
+      members: [{ id: 'alert:42', title: '连接池满' }],
+    };
+
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['chat:view', 'alert:view', 'instance:query', 'operations:actions:view', 'operations:actions:propose']),
+      draft: '',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+      onRequestClose,
+      detailTab: 'actions',
+    }), container);
+
+    // Retired demo action CTAs are removed
+    expect(container.textContent).not.toContain('创建行动计划');
+    expect(container.textContent).not.toContain('整理行动计划');
+
+    // Database investigation wires SQL Workbench CTA with encoded returnTo
+    const sqlLinks = [...container.querySelectorAll<HTMLAnchorElement>('a[href^="/sql-console?"]')];
+    expect(sqlLinks.length).toBeGreaterThanOrEqual(2);
+    expect(sqlLinks[0].getAttribute('href')).toBe('/sql-console?instanceId=1&returnTo=%2Fworkbench%3Finvestigation%3Dinv-1');
+    expect(sqlLinks.some(a => a.getAttribute('href') === '/sql-console?instanceId=9&returnTo=%2Fworkbench%3Finvestigation%3Dinv-1')).toBe(true);
+
+    // Unified HertzBeat + legacy source events in metadata bar
+    const hbLink = [...container.querySelectorAll<HTMLAnchorElement>('.inv-meta a')]
+      .find(a => /\/events\?view=active&hertzbeat=alert(?:%3A|:)42/.test(a.getAttribute('href') ?? ''));
+    expect(hbLink).not.toBeNull();
+    expect(hbLink?.textContent).toContain('告警 #42');
+    expect(container.querySelector('.inv-meta')?.textContent).toContain('事件 #12');
+
+    // Top-bar 关闭调查 button is active and invokes onRequestClose
+    const closeBtn = [...container.querySelectorAll<HTMLButtonElement>('.inv-hero-actions button')].find(b => b.textContent?.trim() === '关闭调查')!;
+    expect(closeBtn).toBeTruthy();
+    expect(closeBtn.disabled).toBe(false);
+    closeBtn.click();
+    expect(onRequestClose).toHaveBeenCalledOnce();
+
+    // Active run disables top-bar close with tooltip
+    controller.detail.activeRequestId = 'req-running';
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['chat:view', 'alert:view']),
+      draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {}, onRequestClose,
+    }), container);
+    const disabledClose = [...container.querySelectorAll<HTMLButtonElement>('.inv-hero-actions button')].find(b => b.textContent?.trim() === '关闭调查')!;
+    expect(disabledClose.disabled).toBe(true);
+    expect(disabledClose.title).toContain('分析进行中');
+
+    // Closed investigation hides top-bar close button
+    controller.detail.activeRequestId = null;
+    controller.detail.lifecycle = 'closed';
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['chat:view']),
+      draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {}, onRequestClose,
+    }), container);
+    expect([...container.querySelectorAll<HTMLButtonElement>('.inv-hero-actions button')].some(b => b.textContent?.trim() === '关闭调查')).toBe(false);
+  });
 });

@@ -806,7 +806,7 @@ export function renderApp(state: AppViewState) {
           ? html`<feedback-page></feedback-page>`
           : nothing}
         ${state.tab === "sql-console"
-          ? html`<sql-console-page .canQuery=${sqlAccess.canQuery} .canViewAudit=${sqlAccess.canViewAudit} .canSubmitAudit=${sqlAccess.canSubmitAudit}></sql-console-page>`
+          ? html`<sql-console-page .canQuery=${sqlAccess.canQuery} .canViewAudit=${sqlAccess.canViewAudit} .canSubmitAudit=${sqlAccess.canSubmitAudit} .canViewInvestigations=${hasSlidePermission(legacyPermissions, 'chat:view')} .canViewIndexes=${hasSlidePermission(legacyPermissions, 'index:view')}></sql-console-page>`
           : nothing}
         ${state.tab === "approval"
           ? html`<approval-dashboard></approval-dashboard>`

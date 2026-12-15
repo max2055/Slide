@@ -78,6 +78,9 @@ export class ActionPlanService {
       throw error;
     }
   }
+  currentFlags(): Readonly<OperationsFlags> {
+    return this.flags();
+  }
   private enabled(dispatch = false) {
     assertOperationsEnabled(this.flags(), dispatch ? 'dispatch' : 'plans');
   }
@@ -194,6 +197,12 @@ export class ActionPlanService {
       }
       return {kind:'continue' as const,plan,executionId:execution.id,approvalId:null};
     }
+    try {
+      assertDemoActionAllowed(this.flags(), plan.content.tool.name);
+    } catch (error) {
+      if (error instanceof OperationsError && error.code === 'OPERATIONS_FEATURE_DISABLED') return null;
+      throw error;
+    }
     const [approval] = await planRows(c, `SELECT id FROM agent_tool_approvals WHERE tool_name='operations_action_plan'
       AND JSON_UNQUOTE(JSON_EXTRACT(args_redacted,'$.planId'))=?
       AND JSON_EXTRACT(args_redacted,'$.version')=?
@@ -227,6 +236,7 @@ export class ActionPlanService {
     return this.store.transaction(async (c) => {
       this.enabled();
       const plan = await this.store.load(c, command.planId);
+      assertDemoActionAllowed(this.flags(), plan.content.tool.name);
       assertExpectedVersion(command.expectedVersion, plan.version);
       requireState(plan, 'draft');
       if (
@@ -316,6 +326,7 @@ export class ActionPlanService {
     return this.store.transaction(async (c) => {
       this.enabled();
       const plan = await this.store.load(c, command.planId);
+      assertDemoActionAllowed(this.flags(), plan.content.tool.name);
       assertExpectedVersion(command.expectedVersion, plan.version);
       requireState(plan, 'pending_approval');
       const { row, policy, now } = await this.approval(c, plan, command.approvalId);
@@ -398,6 +409,7 @@ export class ActionPlanService {
     return this.store.transaction(async (c) => {
       this.enabled(true);
       const plan = await this.store.load(c, command.planId);
+      assertDemoActionAllowed(this.flags(), plan.content.tool.name);
       assertExpectedVersion(command.expectedVersion, plan.version);
       requireState(plan, 'approved');
       const { row, policy, now } = await this.approval(c, plan, command.approvalId);

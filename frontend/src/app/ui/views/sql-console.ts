@@ -341,6 +341,25 @@ export class SqlConsolePage extends LitElement {
     .toolbar { display: flex; gap: var(--space-md); align-items: center; flex-shrink: 0; flex-wrap: wrap; background: var(--bg-elevated); }
     .toolbar select { padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-base); background: var(--card); color: var(--text); min-width: 200px; }
     .shortcut { font-size: var(--text-xs); color: var(--muted); margin-left: var(--space-sm); }
+    .workbench-return-banner {
+      display: flex; align-items: center; justify-content: space-between; gap: var(--space-md); flex-wrap: wrap;
+      padding: var(--space-sm) var(--space-md); border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+      border-radius: var(--radius-md); background: var(--accent-subtle); color: var(--text-strong); flex-shrink: 0;
+    }
+    .workbench-return-copy { display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; font-size: var(--text-sm); }
+    .workbench-return-copy span { color: var(--muted-strong, var(--muted)); }
+    .active-investigations-bar {
+      display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; flex-shrink: 0;
+      padding: 6px var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm);
+      background: var(--card); font-size: var(--text-xs); color: var(--muted);
+    }
+    .active-investigations-bar strong { color: var(--text-strong); font-weight: 600; }
+    .active-investigation-link {
+      display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
+      border-radius: var(--radius-sm); border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--border));
+      background: var(--accent-subtle); color: var(--accent-text); text-decoration: none; font-weight: 500;
+    }
+    .active-investigation-link:hover { text-decoration: underline; }
 
     .main-area { display: flex; flex: 1; gap: var(--space-md); min-height: 0; }
     .browser { width: 240px; flex-shrink: 0; border: 1px solid var(--border); border-radius: var(--radius-md); overflow: auto; background: var(--card); }
@@ -453,7 +472,15 @@ export class SqlConsolePage extends LitElement {
   @property({ attribute: false }) canQuery = true;
   @property({ attribute: false }) canViewAudit = false;
   @property({ attribute: false }) canSubmitAudit = false;
+  @property({ attribute: false }) canViewInvestigations?: boolean;
+  @property({ attribute: false }) canViewIndexes?: boolean;
   @state() private returnTo = '';
+  @state() private activeInvestigations: Array<{ id: string; title: string; updatedAt: string; lifecycle: string }> = [];
+  @state() private activeInvestigationsLoading = false;
+  @state() private activeInvestigationsError = '';
+  @state() private indexDialogOpen = false;
+  @state() private indexModuleReady = false;
+  @state() private indexModuleError = '';
   @state() private requestedAudit = false;
   @state() private sessionInvalidated = false;
   @state() private sessionNotice = '';
@@ -815,16 +842,62 @@ export class SqlConsolePage extends LitElement {
       : '';
     const rawReturn = params.get('returnTo');
     this.returnTo = '';
-    if (rawReturn) {
+    if (rawReturn && rawReturn.startsWith('/') && !rawReturn.startsWith('//') && !/[\\\x00-\x20]/.test(rawReturn)) {
       const consolePath = location.pathname.replace(/[/]$/, '');
       const basePath = consolePath.endsWith('/sql-console') ? consolePath.slice(0, -'/sql-console'.length) : '';
       try {
         const u = new URL(rawReturn, location.origin);
         const destination = u.pathname.replace(/[/]$/, '');
-        if (u.origin === location.origin && ['/instance-detail', '/instances-db', '/dashboard'].some(path => destination === basePath + path)) {
+        if (u.origin === location.origin && ['/instance-detail', '/instances-db', '/dashboard', '/workbench'].some(path => destination === basePath + path)) {
           this.returnTo = u.pathname + u.search;
         }
       } catch { /* ignore */ }
+    }
+  }
+
+  private get _canViewInvestigations(): boolean {
+    return this.canViewInvestigations ?? hasListPermission('chat:view');
+  }
+
+  private get _canViewIndexes(): boolean {
+    return this.canViewIndexes ?? hasListPermission('index:view');
+  }
+
+  private get _canViewInstanceDetail(): boolean {
+    return hasListPermission('instance:view');
+  }
+
+  private get _isWorkbenchReturnTo(): boolean {
+    if (!this.returnTo) return false;
+    try {
+      const consolePath = location.pathname.replace(/[/]$/, '');
+      const basePath = consolePath.endsWith('/sql-console') ? consolePath.slice(0, -'/sql-console'.length) : '';
+      const u = new URL(this.returnTo, location.origin);
+      return u.pathname.replace(/[/]$/, '') === basePath + '/workbench';
+    } catch {
+      return false;
+    }
+  }
+
+  private _investigationHref(investigationId: string): string {
+    const params = new URLSearchParams({
+      investigation: investigationId,
+      returnTo: this._sectionHref(false),
+    });
+    return `/workbench?${params}`;
+  }
+
+  private async _openIndexDiagnostics() {
+    if (!this.selectedId) return;
+    this.indexDialogOpen = true;
+    this.indexModuleError = '';
+    if (!this.indexModuleReady) {
+      try {
+        await import('./index-management.ts');
+        this.indexModuleReady = true;
+      } catch {
+        this.indexModuleError = '索引诊断视图加载失败，请重试。';
+      }
     }
   }
 
@@ -871,6 +944,10 @@ export class SqlConsolePage extends LitElement {
     this.expandedTables = new Set();
     this.objectsError = '';
     this.databasesError = '';
+    this.activeInvestigations = [];
+    this.activeInvestigationsLoading = false;
+    this.activeInvestigationsError = '';
+    this.indexDialogOpen = false;
     const blankTab: Tab = { id: 'tab_' + Date.now(), name: '标签 1', sql: '', editorView: null, result: null };
     this.tabs = [blankTab];
     this.activeTabId = blankTab.id;
@@ -1518,12 +1595,19 @@ export class SqlConsolePage extends LitElement {
     this.objectsError = '';
     this.databases = [];
     this.databasesError = '';
+    this.activeInvestigations = [];
+    this.activeInvestigationsError = '';
+    this.activeInvestigationsLoading = false;
+    this.indexDialogOpen = false;
     this.objectsLoading = Boolean(read);
     if (changed && !this.showAudit) this._saveTabs();
     if (this.showAudit) { this.objectsLoading = false; return; }
     if (!read) return;
     const { signal } = read;
     void this._loadDatabases(id, signal);
+    if (this._canViewInvestigations) {
+      void this._loadActiveInvestigations(id, signal);
+    }
     try {
       const res = await authFetch(`/api/database/instances/${id}/schema-objects`, { headers: this._headers(), signal });
       if (res.ok) {
@@ -1555,6 +1639,43 @@ export class SqlConsolePage extends LitElement {
       }
     } catch {
       if (!signal.aborted) this.databasesError = '数据库列表读取失败，请重试';
+    }
+  }
+
+  private async _loadActiveInvestigations(instanceId: number, signal: AbortSignal) {
+    this.activeInvestigationsLoading = true;
+    this.activeInvestigationsError = '';
+    try {
+      const res = await authFetch(`/api/investigations?resource=instance:${instanceId}&state=open&limit=5`, {
+        headers: this._headers(),
+        signal,
+        cache: 'no-store',
+      });
+      if (signal.aborted) return;
+      if (!res.ok) {
+        this.activeInvestigations = [];
+        this.activeInvestigationsError = res.status === 401 || res.status === 403 ? '' : '关联调查读取失败';
+        return;
+      }
+      const data = await res.json().catch(() => null) as { items?: Array<{ id?: unknown; title?: unknown; updatedAt?: unknown; lifecycle?: unknown }> } | null;
+      if (signal.aborted) return;
+      this.activeInvestigations = Array.isArray(data?.items)
+        ? data.items
+          .filter(item => item && typeof item.id === 'string' && typeof item.title === 'string')
+          .map(item => ({
+            id: String(item.id),
+            title: String(item.title),
+            updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
+            lifecycle: typeof item.lifecycle === 'string' ? item.lifecycle : 'open',
+          }))
+        : [];
+    } catch {
+      if (!signal.aborted) {
+        this.activeInvestigations = [];
+        this.activeInvestigationsError = '关联调查读取失败';
+      }
+    } finally {
+      if (!signal.aborted) this.activeInvestigationsLoading = false;
     }
   }
 
@@ -3000,11 +3121,46 @@ export class SqlConsolePage extends LitElement {
       </select>`;
   }
 
+  private _renderWorkbenchReturnBanner() {
+    if (!this._isWorkbenchReturnTo) return nothing;
+    return html`
+      <div class="workbench-return-banner" role="region" aria-label="调查处置上下文">
+        <div class="workbench-return-copy">
+          <strong>来自 AI 调查处置</strong>
+          <span>完成受控查询或授权写入后，可返回原调查绑定操作号并复测验证。</span>
+        </div>
+        <a class="btn-primary btn-sm" href=${this.returnTo}>← 返回调查继续复测与关单</a>
+      </div>
+    `;
+  }
+
+  private _renderActiveInvestigations(instance?: InstanceOption) {
+    if (!instance || !this._canViewInvestigations) return nothing;
+    if (!this.activeInvestigationsLoading && !this.activeInvestigationsError && this.activeInvestigations.length === 0) {
+      return nothing;
+    }
+    return html`
+      <div class="active-investigations-bar" role="region" aria-label="当前实例进行中调查">
+        <strong>关联调查（${instance.name}）</strong>
+        ${this.activeInvestigationsLoading
+          ? html`<span role="status">正在查询进行中调查…</span>`
+          : this.activeInvestigationsError
+            ? html`<span role="status">${this.activeInvestigationsError}</span>`
+            : this.activeInvestigations.map(item => html`
+                <a class="active-investigation-link" href=${this._investigationHref(item.id)} title=${item.title}>
+                  ${item.title.length > 36 ? item.title.slice(0, 36) + '…' : item.title}
+                </a>
+              `)}
+      </div>
+    `;
+  }
+
   private _renderAudit(instance?: InstanceOption) {
     const allowed = this.canViewAudit || this.canSubmitAudit;
     return html`
+      ${this._renderWorkbenchReturnBanner()}
       <div class="toolbar">
-        ${this.returnTo ? html`<a class="btn" href=${this.returnTo}>返回实例详情</a>` : nothing}
+        ${this.returnTo && !this._isWorkbenchReturnTo ? html`<a class="btn" href=${this.returnTo}>返回实例详情</a>` : nothing}
         ${this.canQuery ? html`<a class="btn" href=${this._sectionHref(false)}>SQL 查询</a>` : nothing}
         ${allowed ? this._instanceSelect(instance) : nothing}
       </div>
@@ -3054,8 +3210,10 @@ export class SqlConsolePage extends LitElement {
         </app-dialog>
       ` : ''}
 
+      ${this._renderWorkbenchReturnBanner()}
+
       <div class="toolbar">
-        ${this.returnTo ? html`<a class="btn" href=${this.returnTo}>返回实例详情</a>` : nothing}
+        ${this.returnTo && !this._isWorkbenchReturnTo ? html`<a class="btn" href=${this.returnTo}>返回实例详情</a>` : nothing}
         ${this.canViewAudit || this.canSubmitAudit ? html`<a class="btn" href=${this._sectionHref(true)}>SQL 审核</a>` : nothing}
         ${this._instanceSelect(instance)}
         <select aria-label="目标数据库"
@@ -3073,8 +3231,33 @@ export class SqlConsolePage extends LitElement {
           ${this.explainLoading ? "分析中..." : html`${icons['eye']} 分析计划`}
         </button>
         <button class="btn btn-format" ?disabled=${!this.activeTab?.editorView} @click=${this._formatSQL}>格式化</button>
+        ${instance && this._canViewIndexes ? html`
+          <button type="button" class="btn" @click=${() => void this._openIndexDiagnostics()}>索引诊断</button>
+        ` : instance && this._canViewInstanceDetail ? html`
+          <a class="btn" href=${`/instance-detail?id=${instance.id}&detailTab=diagnosis`}>索引诊断</a>
+        ` : nothing}
         <span style="font-size:12px;color:var(--muted)">${instance ? `${instance.db_type?.toUpperCase()} SQL` : ""}</span>
       </div>
+
+      ${this._renderActiveInvestigations(instance)}
+
+      <app-dialog .open=${this.indexDialogOpen && Boolean(instance)} size="xl"
+        title=${instance ? `索引按需诊断 · ${instance.name}` : '索引按需诊断'}
+        @app-dialog-close=${() => { this.indexDialogOpen = false; }}>
+        ${this.indexDialogOpen && instance
+          ? this.indexModuleError
+            ? html`<app-notice severity="error">${this.indexModuleError}</app-notice>`
+            : this.indexModuleReady
+              ? html`<index-management-page .instanceId=${instance.id}></index-management-page>`
+              : html`<p role="status">正在加载索引诊断面板…</p>`
+          : nothing}
+        <div slot="footer" style="display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;">
+          ${instance && this._canViewInstanceDetail
+            ? html`<a class="btn-ghost btn-sm" href=${`/instance-detail?id=${instance.id}&detailTab=diagnosis`}>前往实例详情</a>`
+            : html`<span></span>`}
+          <button type="button" class="btn" @click=${() => { this.indexDialogOpen = false; }}>关闭</button>
+        </div>
+      </app-dialog>
 
       ${this.sessionNotice ? html`
         <app-notice severity="warning">

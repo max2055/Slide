@@ -122,3 +122,35 @@ it('wires optional authorized SQL disposal and operator criterion on instance re
  expect(view.shadowRoot!.textContent).toContain('待独立业务复核');
  expect(view.shadowRoot!.textContent).toContain('ev-123');
 });
+
+it('emits investigation-retest-confirm-close with exact evidenceId and window from a recovered retest receipt', async () => {
+  const recoveredReceipt = {
+    id: 'rcpt-rec-1',
+    kind: 'retest' as const,
+    version: 3,
+    scopeVersion: 'scope',
+    conclusion: 'recovered' as const,
+    from: '2026-12-15T01:00:00.000Z',
+    to: '2026-12-15T01:05:00.000Z',
+    createdAt: '2026-12-15T01:05:10.000Z',
+    observations: [{ time: 1, value: 8 }],
+    disposalOperationId: 'op-sql-9',
+    evidenceId: 'ev-rec-999',
+  };
+  api.mockResolvedValue({ ...page(), version: 3, receipts: [recoveredReceipt] });
+  await mount();
+  const captured = vi.fn();
+  view.addEventListener('investigation-retest-confirm-close', captured);
+
+  const cta = button('基于本次复测确认恢复并关闭');
+  expect(cta).toBeTruthy();
+  cta.click();
+  expect(captured).toHaveBeenCalledTimes(1);
+  expect((captured.mock.calls[0][0] as CustomEvent).detail).toEqual({
+    receiptId: 'rcpt-rec-1',
+    evidenceId: 'ev-rec-999',
+    from: '2026-12-15T01:00:00.000Z',
+    to: '2026-12-15T01:05:00.000Z',
+    disposalOperationId: 'op-sql-9',
+  });
+});

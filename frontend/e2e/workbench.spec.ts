@@ -46,7 +46,7 @@ for(const [width,height] of [[1440,900],[1366,768],[1920,1080]]) {
       const view=document.createElement('workbench-page');view.permissions=new Set(['operations:actions:view']);document.body.append(view);
       </script></body></html>`}));
     await page.goto('/workbench?workspaceTab=actions');
-    await expect(page.getByRole('heading',{name:'行动计划',exact:true})).toBeVisible();
+    await expect(page.getByRole('heading',{name:'历史行动记录（只读核验）',exact:true})).toBeVisible();
     await expect(page.getByRole('button',{name:'调查列表',exact:true})).toBeDisabled();
     const action=page.getByRole('button',{name:'行动列表',exact:true});
     await action.focus();await expect(action).toBeFocused();await page.keyboard.press('Tab');
@@ -61,33 +61,61 @@ for(const [width,height] of [[1440,900],[1366,768],[1920,1080]]) {
 }
 
 for (const [width,height] of [[1366,768],[1440,900],[1920,1080]]) {
-  test(`event workbench ${width}×${height} opens exact investigation and evidence`, async ({page}) => {
+  test(`on-duty workbench home ${width}×${height} loads live HertzBeat alerts and expanded attention without legacy 404s`, async ({page}) => {
+    const now = Date.now();
+    const hbAlert = {
+      id: 42,
+      kind: 'alert',
+      status: 'firing',
+      severity: 'critical',
+      title: 'MySQL 主库连接数异常',
+      resource: { type: 'instance', id: 7 },
+      startedAt: now - 300_000,
+      endedAt: null,
+      lastSeenAt: now,
+    };
+    const hbInvestigationId = '31fb0e16-9b71-4fd5-a2f6-135ab1e84fc4';
     const event = {id:22899,title:'模板事件：linux.filesystem.discovered_used_bytes',source_type:'template-trigger',
       status:'resolved',severity:'warning',created_at:'2026-11-20T00:58:45.000Z',alerts:[]};
-    const current = {id:22900,title:'数据库连接数异常',status:'open',severity:'warning',created_at:'2026-11-20T01:00:00.000Z'};
-    const investigation: LinkedInvestigation = {id:'31fb0e16-9b71-4fd5-a2f6-135ab1e84fc4',title:'事件只读调查',state:'completed',
+    const investigation: LinkedInvestigation = {id:hbInvestigationId,title:'事件只读调查',state:'completed',
       conclusion:'当时的正式样本确认事件恢复。',recommendation:'仅只读补查触发时刻附近的更窄窗口与采集状态字段（capability/attempt/coverage/freshness）。',updatedAt:'2026-11-20T01:57:00Z',version:1};
-    const running: LinkedInvestigation = {...investigation,id:'a68990d9-6647-4622-a797-997fb1b3a389',state:'running',conclusion:null,recommendation:null};
-    let batchDenied = false;
-    let exactLink: LinkedInvestigation | null = investigation;
-    let exactDenied = false;
     await page.setViewportSize({width,height});
+    const legacyAlertCalls: string[] = [];
     const writes: string[] = [];
     await page.route('**/api/**',route => {
       const url = new URL(route.request().url());
       const path = url.pathname;
       if (!path.startsWith('/api/')) return route.fallback();
-      if (route.request().method() !== 'GET') writes.push(path);
-      if (path === '/api/alerts/events/investigations') {
-        if (batchDenied) return route.fulfill({status:403,json:{error:'FORBIDDEN'}});
-        const ids = url.searchParams.get('ids')!.split(',').map(Number);
-        return route.fulfill({json:{items:ids.map(eventId => ({eventId,investigation:eventId === event.id ? investigation : running}))}});
+      if (path.startsWith('/api/alerts/events') || path.startsWith('/api/metrics/template-events')) {
+        if (new URL(page.url()).pathname === '/workbench') legacyAlertCalls.push(path);
       }
-      if (path === '/api/alerts/events') return route.fulfill({json:{items:[event,current]}});
+      if (route.request().method() !== 'GET') writes.push(`${route.request().method()} ${path}`);
+      if (path === '/api/operations/workspace-attention') {
+        return route.fulfill({json:{items:[{
+          investigationId: hbInvestigationId,
+          investigationVersion: 1,
+          scopeVersion: 'scope-1',
+          resultId: null,
+          resultVersion: null,
+          title: 'MySQL 锁等待排查',
+          updatedAt: '2026-12-15T10:00:00.000Z',
+          kind: 'continue',
+          planId: null,
+          planVersion: null,
+          planHash: null,
+          approvalId: null,
+          executionId: null,
+        }], unavailable: false, nextCursor: null}});
+      }
+      if (path === '/api/monitoring/hertzbeat/events') {
+        return route.fulfill({json:{enabled:true, upstreamStatus:'fresh', lastSuccessAt:now, items:[hbAlert], total:1, nextOffset:null}});
+      }
+      if (path === '/api/monitoring/hertzbeat/events/alert/42') {
+        return route.fulfill({json:hbAlert});
+      }
       if (path === '/api/alerts/events/22899') return route.fulfill({json:event});
       if (path.endsWith('/logs')) return route.fulfill({json:[]});
-      if (path.endsWith('/investigation')) return exactDenied ? route.fulfill({status:404,json:{error:'NOT_FOUND'}})
-        : route.fulfill({json:{investigation:exactLink}});
+      if (path.endsWith('/investigation')) return route.fulfill({json:{investigation}});
       if (path === '/api/metrics/template-events/22899') return route.fulfill({json:{
         episode:{rule_id:'test',resource:{type:'server',id:5},state:'closed',opened:{at:event.created_at,value:7926996992},
           closed_at:'2026-11-20T00:59:02Z',last:{at:'2026-11-20T00:59:02Z',value:7910219776,quality:'good'}},
@@ -101,87 +129,46 @@ for (const [width,height] of [[1366,768],[1440,900],[1920,1080]]) {
       }});
       return route.fulfill({status:404,json:{error:'NOT_FOUND'}});
     });
-    // Load the same Lit views as production with controlled authenticated HTTP responses.
     const fixture = (tag:string) => `<!doctype html><html lang="zh-CN"><body><script type="module">
       import '/src/app/styles.css'; import '/src/app/ui/views/${tag === 'workbench-page' ? 'workbench' : 'event-center'}.ts';
-      const view=document.createElement('${tag}'); view.permissions=new Set(['chat:view','alert:view']); document.body.append(view);
+      const view=document.createElement('${tag}'); view.permissions=new Set(['chat:view','alert:view','instance:query']); document.body.append(view);
     </script></body></html>`;
     await page.route('**/workbench*', route => !route.request().isNavigationRequest() ? route.fallback()
       : route.fulfill({contentType:'text/html',body:fixture('workbench-page')}));
     await page.route('**/events?**', route => !route.request().isNavigationRequest() ? route.fallback()
       : route.fulfill({contentType:'text/html',body:fixture('event-center-page')}));
+
     await page.goto('/workbench');
-    const queue = page.getByRole('region',{name:'事件队列'});
-    const panel = page.getByRole('region',{name:'所选事件'});
-    await expect(panel.getByText('本次告警已恢复，资源现时健康待确认')).toBeVisible();
-    const evidence = panel.getByRole('button',{name:/恢复样本/});
-    await expect(evidence).toBeInViewport();
-    await evidence.click();
-    const drawer = page.getByRole('dialog',{name:'恢复样本'});
-    await expect(drawer).toBeVisible();
-    await expect(panel.locator('app-dialog .drawer-facts dd').filter({hasText:'7,910,219,776 字节'})).toBeVisible();
-    await expect(panel.locator('app-dialog .drawer-facts dd').filter({hasText:'≤ 7,914,414,080'})).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(evidence).toBeFocused();
-    await queue.getByRole('button',{name:/#22899/}).focus();
-    await page.keyboard.press('ArrowDown');
-    await expect(panel.getByRole('heading',{name:'数据库连接数异常'})).toBeVisible();
-    await queue.getByRole('button',{name:'调查中',exact:true}).click();
-    await expect(queue.getByRole('button',{name:/#22899/})).toHaveCount(0);
-    await queue.getByRole('button',{name:'全部',exact:true}).click();
-    await queue.getByRole('searchbox',{name:'搜索事件'}).fill('#22899');
-    await expect(queue.getByRole('button',{name:/#22900/})).toHaveCount(0);
-    await panel.getByRole('link',{name:'打开事件详情'}).click();
-    await expect(page.getByRole('link',{name:'打开原调查'})).toHaveAttribute('href',new RegExp(investigation.id));
-    await expect(page.getByRole('link',{name:'返回工作台'})).toBeVisible();
-    const record = page.locator('event-investigation-record');
-    await expect(record.getByRole('region',{name:'告警事实与证据缺口'})).toContainText('现有记录未确认恢复后的资源状态');
-    await expect(record.getByRole('complementary',{name:'建议下一步'})).toContainText('核对触发时的文件系统已用空间采集记录');
-    await expect(record.getByText(investigation.recommendation!)).not.toBeVisible();
-    const recommendation = record.getByRole('button',{name:'查看建议详情'});
-    await recommendation.focus(); await page.keyboard.press('Enter');
-    await expect(page.getByRole('dialog',{name:'调查处理建议'})).toBeVisible();
-    const advice = record.locator('app-dialog');
-    await expect(advice.getByText('触发样本窗口')).toBeVisible();
-    await expect(advice.getByText('文件系统已用空间',{exact:true})).toBeVisible();
-    await advice.getByText('展开已保存的调查原文',{exact:true}).click();
-    await expect(advice.getByText(investigation.recommendation!)).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(recommendation).toBeFocused();
-    await record.getByRole('button',{name:'时间线',exact:true}).click();
-    await expect(record.getByText('当前评估已停止。',{exact:true})).toBeVisible();
-    await expect(record.getByRole('list',{name:'事件时间线'})).not.toContainText('当前评估已停止');
+    await expect(page.getByRole('heading', { name: '运维工作台', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '新建调查', exact: true })).toBeVisible();
+    // Attention is expanded by default (not collapsed inside <details>)
+    await expect(page.locator('investigation-attention')).toBeVisible();
+    await expect(page.locator('details investigation-attention')).toHaveCount(0);
+    // Live HertzBeat active alerts render cleanly with zero legacy alert calls
+    const alerts = page.locator('workbench-active-alerts');
+    await expect(alerts).toContainText('MySQL 主库连接数异常');
+    await expect(alerts.getByRole('link', { name: '查看事件', exact: true })).toBeVisible();
+    await expect(alerts.getByRole('button', { name: '发起调查', exact: true })).toBeVisible();
+    expect(legacyAlertCalls).toEqual([]);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    // Archived event detail remains intact on /events?view=aggregate&eventId=22899
+    if (width === 1440) {
+      await page.goto('/events?view=aggregate&eventId=22899');
+      const record = page.locator('event-investigation-record');
+      await expect(record.getByRole('region',{name:'事实摘要'})).toContainText('当时的正式样本确认事件恢复。');
+      await expect(record.getByRole('link',{name:'打开原调查'})).toHaveAttribute('href',new RegExp(investigation.id));
+    }
+
+    await page.goto('/workbench');
     await page.evaluate(() => window.dispatchEvent(new CustomEvent('slide-permissions-loaded',{detail:{permissions:[]}})));
     await expect(page.getByText('无访问权限',{exact:true})).toBeVisible();
-    await expect(page.getByText(investigation.recommendation!)).toHaveCount(0);
-    if (width === 1440) {
-      batchDenied = true;
-      await page.goto('/workbench');
-      await expect(page.getByRole('alert')).toHaveText('访问权限已变更。');
-      await expect(page.getByRole('button',{name:/#22899/})).toHaveCount(0);
-      exactLink = null;
-      await page.goto('/events?view=aggregate&eventId=22899');
-      await expect(page.getByText('暂无可见调查',{exact:true})).toBeVisible();
-      await expect(record.getByRole('link',{name:'打开原调查'})).toHaveCount(0);
-      exactLink = {...investigation,state:'insufficient'};
-      await page.reload();
-      await expect(page.getByText('证据不足',{exact:true})).toBeVisible();
-      exactLink = running;
-      await page.reload();
-      await expect(page.getByText('正在调查',{exact:true})).toBeVisible();
-      await page.getByRole('button',{name:/恢复样本/}).click();
-      await expect(page.getByRole('dialog',{name:'恢复样本'})).toBeVisible();
-      exactDenied = true;
-      await expect(page.getByRole('alert')).toHaveText('事件不可访问或已不存在。',{timeout:8000});
-      await expect(page.getByRole('dialog',{name:'恢复样本'})).toHaveCount(0);
-      await expect(page.getByRole('button',{name:/触发样本/})).toHaveCount(0);
-    }
+    await expect(page.locator('workbench-active-alerts')).toHaveCount(0);
     expect(writes).toEqual([]);
   });
 }
 
-test('authorized action source opens a draft without creating or executing a plan', async ({ page }) => {
+test('authorized action source opens read-only historical actions without creating or executing a plan', async ({ page }) => {
   test.skip(!process.env.MAX202_MYSQL_PORT, 'Requires a task-owned isolated MySQL via MAX202_MYSQL_PORT');
   test.setTimeout(60_000);
   const { startOperationsServer } = await import('./fixtures/operations-server.ts');
@@ -200,10 +187,13 @@ test('authorized action source opens a draft without creating or executing a pla
     }, { token: env.token(), actor: env.author });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${env.url}/workbench?investigation=${env.actionSource.inv.id}`);
-    await page.getByRole('link', { name: '查看关联计划或整理当前结果草案' }).click();
+    await page.getByRole('tab', { name: '行动计划与验证' }).click();
+    await expect(page.getByText('创建行动计划')).toHaveCount(0);
+    await expect(page.getByText('整理行动计划')).toHaveCount(0);
+    await page.getByRole('link', { name: '查看历史行动记录' }).click();
     const actions = page.locator('operations-actions');
-    await expect(actions.getByRole('region', { name: '行动计划表' })).toContainText('重启专用演练服务');
-    await expect(actions.getByLabel('草案目标服务器')).toBeVisible();
+    await expect(actions.getByRole('region', { name: '行动计划表' })).toContainText('历史演练动作（已停用）');
+    await expect(actions.getByLabel('草案目标服务器')).toHaveCount(0);
     await expect(actions.getByLabel('打开计划', { exact: true })).not.toBeVisible();
     await actions.getByLabel('计划状态筛选').selectOption('approved');
     await expect(actions.getByText('没有匹配计划', { exact: true })).toBeVisible();
@@ -221,7 +211,7 @@ test('authorized action source opens a draft without creating or executing a pla
   }
 });
 
-test('recovered template event reads live evidence through the normal workbench menu', async ({ page }) => {
+test('recovered archived template event reads live evidence through archived event route while /workbench home stays clean', async ({ page }) => {
   test.skip(!process.env.T06_TEST_MYSQL_PORT, 'Requires a task-owned isolated MySQL via T06_TEST_MYSQL_PORT');
   test.setTimeout(60_000);
   const { startInvestigationServer } = await import('./fixtures/investigation-server.ts');
@@ -259,10 +249,7 @@ test('recovered template event reads live evidence through the normal workbench 
       localStorage.setItem('permissions', JSON.stringify(actor.permissions));
       localStorage.setItem('slide.control.settings.v1:default', JSON.stringify({ locale: 'zh-CN' }));
     }, { token: env.token(), actor: env.owner });
-    await page.goto(env.url);
-    await page.getByRole('link', { name: 'AI 工作台', exact: true }).click();
-    const home = page.getByRole('navigation', { name: '工作台页签' }).getByRole('button', { name: '工作台', exact: true });
-    if (await home.getAttribute('aria-pressed') !== 'true') await home.click();
+    await page.goto(`${env.url}/events?view=aggregate&eventId=${event.insertId}`);
     const record = page.locator('event-investigation-record');
     await expect(record.getByRole('heading', { name: '本次告警已恢复，资源现时健康待确认' })).toBeVisible();
     await expect(record.getByText('暂无可见调查', { exact: true })).toBeVisible();
@@ -272,7 +259,6 @@ test('recovered template event reads live evidence through the normal workbench 
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await page.screenshot({path:test.info().outputPath(`recovered-${width}.png`)});
     }
-    await record.getByRole('link', { name: '打开事件详情' }).click();
     await record.getByRole('button', { name: '查看建议详情' }).click();
     await expect(record.locator('app-dialog').getByText('触发样本窗口')).toBeVisible();
     await page.keyboard.press('Escape');

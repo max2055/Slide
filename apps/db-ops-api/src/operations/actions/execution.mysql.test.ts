@@ -235,6 +235,7 @@ describe.skipIf(!port)('P07 production SQL execution boundary', () => {
       attention: false,
       plans: true,
       dispatch: true,
+      allowDemoAction: true,
     };
     sends = 0;
     receiptReads = 0;

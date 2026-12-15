@@ -34,7 +34,7 @@ export function assertOperationsEnabled(flags: Readonly<OperationsFlags>, featur
 }
 export function assertDemoActionAllowed(flags: Readonly<OperationsFlags>, toolName: string): void {
   if (toolName !== 'restart_demo_service') return;
-  if (process.env.NODE_ENV !== 'test' || flags.allowDemoAction === false) {
+  if (process.env.NODE_ENV !== 'test' || flags.allowDemoAction !== true) {
     throw new OperationsError('OPERATIONS_FEATURE_DISABLED');
   }
 }

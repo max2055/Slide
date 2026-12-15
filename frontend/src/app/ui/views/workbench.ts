@@ -5,8 +5,11 @@ import { hasSlidePermission } from '../app-settings.ts';
 import type { DirectGatewayClient } from '../direct-gateway.ts';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import './investigations.ts';
+import '../components/app-card.ts';
+import '../components/app-empty-state.ts';
 import '../components/investigation-attention.ts';
-import '../components/workbench-event-queue.ts';
+import '../components/investigation-create.ts';
+import '../components/workbench-active-alerts.ts';
 import './operations-actions.ts';
 
 @customElement('workbench-page')
@@ -17,7 +20,7 @@ export class WorkbenchPage extends LitElement {
   @state() private home = (!new URL(location.href).search || new URL(location.href).searchParams.get('workspaceTab') === 'home');
   @state() private epoch = 0;
   @state() private expired = false;
-  @state() private followUpExpanded = false;
+  @state() private createOpen = false;
   private selectedTab = false;
   createRenderRoot() { return this; }
   private pop = () => {
@@ -25,17 +28,19 @@ export class WorkbenchPage extends LitElement {
     if (!/\/workbench\/?$/.test(url.pathname)) return;
     const previous = `${this.home}:${this.actions}`;
     this.selectedTab = false;
+    this.createOpen = false;
     this.actions = url.searchParams.get('workspaceTab') === 'actions';
     this.home = !url.search || url.searchParams.get('workspaceTab') === 'home';
     this.selectDefault();
-    // Home reads its event and attention context when mounted.
+    // Home reads its active alerts and attention context when mounted.
     if (this.home || previous !== `${this.home}:${this.actions}`) this.epoch++;
   };
   private authority = (event: Event) => {
     this.permissions = new Set((event as CustomEvent<{permissions: string[]}>).detail.permissions);
+    this.createOpen = false;
     this.epoch++;
   };
-  private expire = () => { this.expired = true; this.permissions = null; this.epoch++; };
+  private expire = () => { this.expired = true; this.permissions = null; this.createOpen = false; this.epoch++; };
   connectedCallback() {
     super.connectedCallback();
     window.addEventListener('popstate', this.pop);
@@ -61,18 +66,34 @@ export class WorkbenchPage extends LitElement {
   }
   private choose(actions: boolean, replace = false, home = false) {
     this.selectedTab = true;
+    this.createOpen = false;
     const u = new URL(location.href);
     u.search = '';
     if (!home) u.searchParams.set('workspaceTab', actions ? 'actions' : 'investigations');
     history[replace ? 'replaceState' : 'pushState']({}, '', u);
     this.actions = actions; this.home = home; this.epoch++;
   }
+  private openInvestigation(id: string) {
+    if (!id) return;
+    this.selectedTab = true;
+    this.createOpen = false;
+    const u = new URL(location.href);
+    u.search = '';
+    u.searchParams.set('investigation', id);
+    u.searchParams.set('returnTo', '/workbench');
+    history.pushState({ workbenchOrigin: '/workbench' }, '', u);
+    this.actions = false;
+    this.home = false;
+    this.epoch++;
+  }
   render() {
     const can = (p: string) => !this.expired && hasSlidePermission(this.permissions, p);
     const allowed = can(this.actions ? 'operations:actions:view' : 'chat:view');
+    const showActiveAlerts = can('alert:view');
+    const showSqlLink = can('instance:query');
     return html`<style>${sharedBtnStyles.cssText}
       workbench-page { display:block; min-width:0; max-width:1660px; margin:auto; }
-      workbench-page > nav { display:flex; gap:var(--space-xs); border-bottom:1px solid var(--border); margin-bottom:var(--space-lg); }
+      workbench-page > nav { display:flex; gap:var(--space-xs); border-bottom:1px solid var(--border); margin-bottom:var(--space-md); }
       workbench-page > nav button { border-radius:0; border:0; border-bottom:2px solid transparent; padding:var(--space-sm) var(--space-lg); background:transparent; color:var(--muted); font:inherit; cursor:pointer; }
       workbench-page > nav button:hover:not(:disabled) { color:var(--text); }
       workbench-page > nav button:focus-visible { outline:2px solid var(--ring); outline-offset:-2px; }
@@ -80,22 +101,27 @@ export class WorkbenchPage extends LitElement {
       workbench-page > nav button:disabled { opacity:.5; cursor:default; }
       workbench-page investigations-page .workspace-header h2, workbench-page investigations-page .workspace-header p { display:none; }
       workbench-page investigations-page .workspace-header { justify-content:flex-end; }
-      workbench-page > header { margin-bottom:var(--space-lg); }
-      workbench-page > header h1 { font-size:var(--text-2xl); font-weight:700; line-height:1.35; margin:var(--space-xs) 0; color:var(--text-strong); }
-      workbench-page > header p { color:var(--muted); margin:0; }
-      workbench-page > .workbench-followup {
-        margin-top:var(--space-lg); background:var(--card); border:1px solid var(--border);
-        border-radius:var(--radius-md); box-shadow:var(--shadow-sm); overflow:hidden;
+      workbench-page > header { margin-bottom:var(--space-md); }
+      workbench-page > header h1 { font-size:var(--text-xl); font-weight:700; line-height:1.35; margin:0 0 var(--space-xs); color:var(--text-strong); }
+      workbench-page > header p { color:var(--muted); font-size:var(--text-sm); margin:0; }
+      workbench-page .workbench-home-bar {
+        display:flex; align-items:center; justify-content:space-between; gap:var(--space-md); flex-wrap:wrap;
+        padding:var(--space-md) var(--space-lg); margin-bottom:var(--space-md);
+        background:var(--card); border:1px solid var(--border); border-radius:var(--radius-md); box-shadow:var(--shadow-sm);
       }
-      workbench-page > .workbench-followup > summary {
-        cursor:pointer; color:var(--text-strong); font-weight:600; font-size:var(--text-md);
-        padding:12px 16px; background:#fafbfd; list-style:none;
-        display:flex; align-items:center; justify-content:space-between;
+      workbench-page .workbench-home-title { min-width:0; }
+      workbench-page .workbench-home-title h1 { margin:0; font-size:var(--text-xl); font-weight:700; line-height:1.35; color:var(--text-strong); }
+      workbench-page .workbench-home-title p { margin:2px 0 0; font-size:var(--text-sm); color:var(--muted); }
+      workbench-page .workbench-home-actions { display:flex; align-items:center; gap:var(--space-sm); flex-wrap:wrap; }
+      workbench-page .workbench-home-grid {
+        display:grid; grid-template-columns:minmax(0,1.3fr) minmax(360px,1fr); gap:var(--space-lg); align-items:start;
       }
-      workbench-page > .workbench-followup > summary::-webkit-details-marker { display:none; }
-      workbench-page > .workbench-followup > summary:hover { background:var(--bg-muted); }
-      workbench-page > .workbench-followup[open] > summary { border-bottom:1px solid var(--border); }
-      workbench-page > .workbench-followup > investigation-attention { display:block; padding:var(--space-md) var(--space-lg); }
+      workbench-page .workbench-home-grid--single { grid-template-columns:minmax(0,1fr); }
+      workbench-page .workbench-home-card::part(footer) { display:none; }
+      workbench-page .workbench-home-card > investigation-attention { display:block; }
+      @media(max-width:1120px) {
+        workbench-page .workbench-home-grid { grid-template-columns:minmax(0,1fr); }
+      }
       workbench-page:has(investigations-page .workspace-detail) > header { display:none; }
     </style>
       <nav aria-label="工作台页签">
@@ -103,15 +129,42 @@ export class WorkbenchPage extends LitElement {
         <button type="button" aria-pressed=${String(!this.actions && !this.home)} ?disabled=${!can('chat:view')} @click=${() => this.choose(false)}>调查列表</button>
         <button type="button" aria-pressed=${String(this.actions)} ?disabled=${!can('operations:actions:view')} @click=${() => this.choose(true)}>行动列表</button>
       </nav>
-      ${!this.home ? html`<header><h1>${this.actions ? '行动计划' : '调查列表'}</h1></header>` : nothing}
+      ${!this.home ? html`<header>
+        <h1>${this.actions ? '历史行动记录（只读核验）' : '调查列表'}</h1>
+        ${this.actions ? html`<p>演示动作已停用，以下仅保留历史行动计划、审批与执行回执的只读核验。</p>` : nothing}
+      </header>` : nothing}
       ${!allowed ? html`<app-empty-state title="无访问权限" description="当前页签需要独立授权，请选择可访问页签或联系管理员。"></app-empty-state>` : keyed(`${this.home}:${this.actions}:${this.epoch}`, this.home
-        ? can('alert:view') && !new URLSearchParams(location.search).has('attentionCursor') ? html`
-          <workbench-event-queue></workbench-event-queue>
-          <details class="workbench-followup" ?open=${this.followUpExpanded}
-            @toggle=${(e:Event) => {this.followUpExpanded = (e.target as HTMLDetailsElement).open;}}>
-            <summary><span>待处理事项</span><span style="font-size:12px;color:var(--muted);font-weight:400;">${this.followUpExpanded ? '收起' : '展开'}</span></summary>
-            ${this.followUpExpanded ? html`<investigation-attention .canViewActions=${can('operations:actions:view')}></investigation-attention>` : nothing}
-          </details>` : html`<investigation-attention .canViewActions=${can('operations:actions:view')}></investigation-attention>`
+        ? html`
+          <section class="workbench-home-bar" aria-label="值班快速入口">
+            <div class="workbench-home-title">
+              <h1>运维工作台</h1>
+              <p>集中跟进待处理调查、查看实时活跃告警并按需发起只读排查。</p>
+            </div>
+            <div class="workbench-home-actions">
+              <button type="button" class="btn-primary" @click=${() => { this.createOpen = true; }}>新建调查</button>
+              ${showActiveAlerts ? html`<a class="btn" href="/events?view=active">告警事件中心</a>` : nothing}
+              ${showSqlLink ? html`<a class="btn-ghost" href="/sql-console">SQL 工作台</a>` : nothing}
+            </div>
+          </section>
+          <div class="workbench-home-grid ${showActiveAlerts ? '' : 'workbench-home-grid--single'}">
+            <app-card class="workbench-home-card" aria-label="待处理事项">
+              <span slot="header">待处理事项</span>
+              <investigation-attention .canViewActions=${can('operations:actions:view')}></investigation-attention>
+            </app-card>
+            ${showActiveAlerts ? html`
+              <workbench-active-alerts
+                .canInvestigate=${can('chat:view')}
+                @workbench-open-investigation=${(e: CustomEvent<{ id: string }>) => this.openInvestigation(e.detail.id)}
+              ></workbench-active-alerts>
+            ` : nothing}
+          </div>
+          <investigation-create
+            .open=${this.createOpen}
+            .client=${this.client}
+            @investigation-create-close=${() => { this.createOpen = false; }}
+            @investigation-created=${(e: CustomEvent<{ id: string }>) => this.openInvestigation(e.detail.id)}
+          ></investigation-create>
+        `
         : this.actions ? html`<operations-actions .permissions=${this.permissions}></operations-actions>`
         : html`<investigations-page .client=${this.client} .permissions=${this.permissions}></investigations-page>`)}${nothing}`;
   }

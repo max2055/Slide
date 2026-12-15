@@ -84,4 +84,10 @@ describe('UI-02: navigation contract', () => {
     expect(hasSlidePermission(new Set(['network_devices:*']), TAB_REQUIRED_PERMISSIONS.dashboard)).toBe(true);
     expect(hasSlidePermission(new Set(['*:view']), TAB_REQUIRED_PERMISSIONS.dashboard)).toBe(true);
   });
+
+  it('requires chat:view permission for the chat tab', () => {
+    expect(TAB_REQUIRED_PERMISSIONS.chat).toBe('chat:view');
+    expect(hasSlidePermission(new Set(['view_dashboard']), TAB_REQUIRED_PERMISSIONS.chat)).toBe(false);
+    expect(hasSlidePermission(new Set(['chat:view']), TAB_REQUIRED_PERMISSIONS.chat)).toBe(true);
+  });
 });

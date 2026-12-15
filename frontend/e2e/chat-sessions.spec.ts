@@ -50,7 +50,7 @@ for (const width of includeLegacyViewports ? [1440, 390] : [1440]) test(`MAX-134
     });
   });
   await page.goto('/e2e/fixtures/chat-sessions.html');
-  const draft = page.locator('textarea');
+  const draft = page.locator('.chat textarea');
   await expect(draft).toBeEnabled();
   const newButton = page.getByRole('button', { name: '新建对话', exact: true }).filter({ visible: true });
   await expect(newButton).toBeEnabled();

@@ -110,14 +110,12 @@ export class InvestigationOperationContext extends LitElement {
   }
   render() {
     const a = this.attention;
-    return html`<app-card><span slot="header">案例参考与行动</span><p class="op-intro">历史案例仅作参考材料，与当前事实分开核对；创建计划不代表获得执行许可。</p>
+    return html`<app-card><span slot="header">案例参考与历史行动</span><p class="op-intro">历史案例与历史行动记录仅作只读核验参考，与当前事实分开核对；数据库受控处置请前往 SQL 工作台。</p>
       <div class="op-toolbar"><a class="btn btn-sm" href=${`/operations-knowledge?sourceInvestigation=${encodeURIComponent(this.investigationId)}`}>查找可信案例</a>
         ${this.resultVersion ? html`<a class="btn btn-sm" href=${`/operations-knowledge?sourceInvestigation=${encodeURIComponent(this.investigationId)}&resultVersion=${this.resultVersion}`}>从当前结果整理案例</a>` : nothing}
-        <a class="btn btn-sm" href=${`/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(this.investigationId)}${this.resultVersion ? `&resultVersion=${this.resultVersion}` : ''}`}>查看行动计划</a>
-        ${this.resultVersion ? this.resources.filter(ref => ref.type === 'server').map(ref => html`<a class="btn btn-sm"
-          href=${`/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(this.investigationId)}&resultVersion=${this.resultVersion}&targetId=${ref.id}`}>为服务器 ${ref.id} 整理行动草案</a>`) : nothing}
+        <a class="btn btn-sm" href=${`/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(this.investigationId)}`}>查看历史行动记录</a>
       </div>
-      <p class="op-note">行动仅限专用工具、不可变计划与独立人工批准；后续仍需显式执行及效果验证。</p>
+      <p class="op-note">演示动作已停用，保留历史行动计划、审批与执行回执供只读核验。</p>
     </app-card><app-card><span slot="header">关联事项与解释</span><p class="op-intro">按资源、当前时间窗口与可信关系关联，不将相关性解释为根因。</p>
       <div class="op-toolbar"><button class="btn btn-sm" ?disabled=${a.locked || !this.resources.length || this.resources.length > 20} @click=${this.computeAttention}>评估当前关联事项</button></div>
       ${a.writing || a.loading ? html`<p class="muted" role="status">正在读取关联事项…</p>` : nothing}${a.error ? html`<p role="alert">${a.error}</p>` : nothing}

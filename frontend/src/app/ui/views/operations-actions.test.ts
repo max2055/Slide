@@ -50,31 +50,31 @@ it('only recognizes the formal action-plan approval payload',()=>{
   expect(approvalPlanBinding(row())).toMatchObject({planId:'p',version:3,approvalId:'72',contentHash:hash});
 });
 
-it('carries the exact source result version into a draft and returns to the source investigation',async()=>{
+it('frames actions as read-only historical records without rendering retired demo draft creation',async()=>{
   history.replaceState({},'','/operations-actions?sourceInvestigation=source-one&resultVersion=4&targetId=501');
   api.mockImplementation(url=>Promise.resolve(json(String(url).includes('/api/investigations/')?{id:'source-one',title:'来源调查',resources:[{type:'server',id:501}],latestResult:{id:'result',version:4,result:{summary:'夹具结果'}}}:String(url).includes('/plans?')?{items:[],authorizedCounts:{total:0},nextCursor:null}:{plan:plan()})));
   view=document.createElement('operations-actions') as OperationsActions;
-  view.permissions=new Set(['operations:actions:view','operations:actions:propose','chat:view']);
+  view.permissions=new Set(['operations:actions:view','operations:actions:propose','chat:view','instance:query']);
   document.body.append(view);await flush();
   const root=view.shadowRoot!;
-  expect(root.textContent).toContain('结果 V4');expect(root.querySelector('[aria-label="草案结果版本"]')).toBeNull();
+  expect(root.textContent).toContain('历史行动记录（只读核验）');
+  expect(root.textContent).toContain('restart_demo_service');
   expect(root.querySelector('a[href="/workbench?investigation=source-one"]')).not.toBeNull();
-  const target=root.querySelector('[aria-label="草案目标服务器"]') as HTMLSelectElement;
-  expect(target.value).toBe('501');
-  const impact=root.querySelector('[aria-label="草案预计影响"]') as HTMLSelectElement;
-  impact.selectedIndex=1;impact.dispatchEvent(new Event('change'));await flush();
-  [...root.querySelectorAll('button')].find(b=>b.textContent==='创建可信来源草案')!.click();await flush();
-  const call=api.mock.calls.find(([url])=>String(url).endsWith('/actions/drafts'))!;
-  expect(JSON.parse(call[1]!.body as string)).toEqual({investigationId:'source-one',resultVersion:4,targetId:501,impact:'重启专用演练服务可能短暂中断服务，原进程内存不可恢复；需独立审批及后续实际观测验证。'});
+  expect(root.querySelector('a[href="/sql-console"]')).not.toBeNull();
+  expect(root.querySelector('[aria-label="草案目标服务器"]')).toBeNull();
+  expect(root.querySelector('[aria-label="草案预计影响"]')).toBeNull();
+  expect([...root.querySelectorAll('button')].some(b=>b.textContent?.includes('创建可信来源草案'))).toBe(false);
+  expect(api.mock.calls.some(([url])=>String(url).endsWith('/actions/drafts'))).toBe(false);
 });
-it('refuses stale source results and clears draft context after live authority withdrawal',async()=>{
+it('clears source investigation filter context after live authority withdrawal',async()=>{
  history.replaceState({},'','/operations-actions?sourceInvestigation=source-one&resultVersion=4&targetId=501');
  api.mockImplementation(url=>Promise.resolve(json(String(url).includes('/api/investigations/')?{id:'source-one',title:'来源调查',resources:[{type:'server',id:501}],latestResult:{id:'r5',version:5,result:{summary:'新结果'}}}:{items:[],authorizedCounts:{total:0}})));
  view=document.createElement('operations-actions') as OperationsActions;view.permissions=new Set(['operations:actions:view','operations:actions:propose','chat:view']);document.body.append(view);await flush();
- const root=view.shadowRoot!;expect(root.textContent).toContain('来源结果已变化');
- const create=[...root.querySelectorAll('button')].find(b=>b.textContent==='创建可信来源草案')!;expect(create.disabled).toBe(true);
+ const root=view.shadowRoot!;
+ expect(root.textContent).toContain('来源调查：来源调查');
  expect(api.mock.calls.some(([url])=>String(url).endsWith('/actions/drafts'))).toBe(false);
- window.dispatchEvent(new Event('slide-session-expired'));await flush();expect(root.textContent).not.toContain('新结果');
+ window.dispatchEvent(new Event('slide-session-expired'));await flush();
+ expect(root.textContent).not.toContain('来源调查：来源调查');
 });
 it('permits explicit independent approval with an optional note and server-bound approval ID',async()=>{
  api.mockImplementation(url=>Promise.resolve(json(String(url).includes('/unified')?{items:[row()]}:{plan:plan()})));
@@ -105,12 +105,12 @@ it.each(['//evil.invalid','/workbench?investigation=restricted'])('explains an i
 it('MAX-683: action-only detail presents missing conclusions and separate outcomes without reading investigations',async()=>{
   api.mockImplementation(url=>Promise.resolve(json(String(url).includes('/unified')?{items:[row()]}:{plan:plan()})));
   const root=await mount();
-  expect(root.querySelector('.plan-title')?.textContent).toContain('重启专用演练服务');
+  expect(root.querySelector('.plan-title')?.textContent).toContain('历史演练动作（已停用）');
   expect(root.querySelector('.plan-title')?.textContent).toContain('服务器 #501');
   expect(root.textContent).toContain('未提供绑定结果的结论摘要');
   expect(root.textContent).toContain('具体调查建议未提供');
   expect(root.querySelector('[aria-label="行动结果状态"]')?.textContent).toContain('业务恢复');
-  expect(root.querySelector('[aria-label="行动结果状态"]')?.textContent).toContain('未知');
+  expect(root.querySelector('[aria-label="行动结果状态"]')?.textContent).toContain('当前版本尚未执行（未产生恢复验证）');
   expect(api.mock.calls.some(([url])=>String(url).includes('/api/investigations'))).toBe(false);
   expect(root.querySelector('a[href*="investigation="]')).toBeNull();
   const conditions=root.getElementById('plan-conditions')!; conditions.scrollIntoView=vi.fn();
@@ -133,7 +133,7 @@ it('shows the submitted impact, approval role and current-version verification i
   await flush();
   const root = view.shadowRoot!;
   const row = (id: string) => root.querySelector(`[data-plan="${id}"]`)!.closest('tr')!;
-  expect(row('p').cells[0].textContent).toContain('重启专用演练服务');
+  expect(row('p').cells[0].textContent).toContain('历史演练动作（已停用）');
   expect(row('p').cells[0].textContent).toContain('演练服务器');
   expect(row('p').cells[1].textContent).toContain('独立审批人');
   expect(row('p').cells[1].textContent).toContain('提交者 用户 #11');
@@ -167,4 +167,24 @@ it('restores the action state filter after returning from the plan', async () =>
   await vi.waitFor(() => expect(root.querySelector<HTMLSelectElement>('[aria-label="计划状态筛选"]')?.value).toBe('pending_approval'));
   expect(new URL(location.href).searchParams.get('actionState')).toBe('pending_approval');
   expect(api.mock.calls.filter(([url]) => String(url).includes('state=pending_approval'))).toHaveLength(2);
+});
+
+it.each([
+  ['passed', '已通过恢复观测（人工确认见来源调查）'],
+  ['failed', '验证未通过'],
+  ['inconclusive', '证据不足，无法确认恢复'],
+  ['observing', '恢复观察中'],
+])('reflects actual verificationState %s in the business recovery strip instead of hardcoded 未知', async (verificationState, expectedText) => {
+  const verifiedPlan = {
+    ...plan(),
+    state: 'approved',
+    verificationState,
+    executions: [{ id: 'exec-1', planVersion: 3, state: 'succeeded', startedAt: '2026-06-01T00:00:00Z' }],
+  };
+  api.mockImplementation(url => Promise.resolve(json(String(url).includes('/unified') ? { items: [] } : { plan: verifiedPlan })));
+  const root = await mount();
+  const strip = root.querySelector('[aria-label="行动结果状态"]')?.textContent ?? '';
+  expect(strip).toContain('业务恢复');
+  expect(strip).toContain(expectedText);
+  expect(strip).not.toContain('未知');
 });
