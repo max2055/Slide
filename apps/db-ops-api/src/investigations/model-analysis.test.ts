@@ -727,4 +727,192 @@ describe('Stage 2 E3 model-analysis grounding regressions', () => {
     expect(checkC('数据库没有锁等待且监控目录中没有对应指标定义。')).toBe(false);
     expect(checkC('缺少锁等待、事务时长和 SQL 延迟指标。')).toBe(true);
   });
+
+  it('enforces command-scoped session counts, positional interval transitions, and conjunct-scoped uncertainty (Round-16 P1-1, P1-2, P1-3)', () => {
+    const ref = { type: 'instance', id: 101 };
+    const t20 = Date.parse('2026-11-29T04:20:00.000Z');
+    const t22 = Date.parse('2026-11-29T04:22:00.000Z');
+    const t24 = Date.parse('2026-11-29T04:24:00.000Z');
+    const t26 = Date.parse('2026-11-29T04:26:00.000Z');
+    const t28 = Date.parse('2026-11-29T04:28:00.000Z');
+    const metricEv = {
+      id: 'ev-r16-metric',
+      metadata_json: { source: 'tool:call_m' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat',
+          resource: ref,
+          window: { from: t20, to: Date.parse('2026-11-29T04:29:00.000Z') },
+          metrics: [{
+            id: 'mysql.threads.connected',
+            unit: 'count',
+            status: 'available',
+            series: [{
+              points: [
+                { time: t20, value: 4 },
+                { time: t22, value: 16 },
+                { time: t24, value: 16 },
+                { time: t26, value: 4 },
+                { time: t28, value: 4 },
+              ],
+            }],
+          }],
+        },
+      },
+    };
+    const bActEv = {
+      id: 'ev-r16-b-act',
+      metadata_json: { source: 'tool:call_act' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'database_direct',
+          resource: ref,
+          observedAt: '2026-11-29T04:30:00.000Z',
+          rows: [],
+          truncated: false,
+          session_states: [
+            { command: 'Query', activity_state: 'updating', session_count: 5, max_duration_seconds: 45 },
+            { command: 'Query', activity_state: 'Sending data', session_count: 2, max_duration_seconds: 12 },
+            { command: 'Sleep', activity_state: 'NONE', session_count: 1, max_duration_seconds: 50 },
+          ],
+          lock_wait_chains: {
+            edges: [{ waiting_session_id: 'w1', blocking_session_id: 's30' }],
+            root_blockers: [{ session_id: 's30', command: 'Sleep', blocked_session_count: 1 }],
+            has_cycle: false,
+            graph_complete: true,
+            truncated: false,
+          },
+        },
+      },
+    };
+    const checkWith = (ev: any[], statement: string) => {
+      const tids = ev.map(e => e.metadata_json.source.slice(5));
+      return modelAnalysis(JSON.stringify({
+        analysisVersion: 1,
+        summary: statement,
+        claims: [{ statement, supportingToolCallIds: tids, contradictingToolCallIds: [] }],
+        hypotheses: [],
+        unresolvedQuestions: [],
+        recommendations: [],
+      }), ev) !== null;
+    };
+
+    // P1-1: Sleep (1), Query (5+2=7), and Total (8) must NEVER cross-validate each other
+    const evB = [metricEv, bActEv];
+    expect(checkWith(evB, '监控最新样本 mysql.threads.connected=4（count）与04:30现场快照 Sleep会话1个不一致。')).toBe(true);
+    expect(checkWith(evB, '监控最新样本 mysql.threads.connected=4（count）与04:30现场快照 Sleep会话7个不一致。')).toBe(false);
+    expect(checkWith(evB, '监控最新样本 mysql.threads.connected=4（count）与04:30现场快照 Sleep会话8个不一致。')).toBe(false);
+    expect(checkWith(evB, 'mysql.threads.connected 最新值为 4 且现场 Sleep 会话数为 1。')).toBe(true);
+    expect(checkWith(evB, 'mysql.threads.connected 最新值为 4 且现场 Sleep 会话数为 7。')).toBe(false);
+    expect(checkWith(evB, 'mysql.threads.connected 最新值为 4 且现场 Sleep 会话数为 8。')).toBe(false);
+    expect(checkWith(evB, 'mysql.threads.connected 最新值为 4 且现场 Query 会话数为 7。')).toBe(true);
+    expect(checkWith(evB, 'mysql.threads.connected 最新值为 4 且现场 Query 会话数为 5。')).toBe(false);
+    expect(checkWith(evB, 'mysql.threads.connected 最新值为 4 且现场 Query 会话数为 1。')).toBe(false);
+    expect(checkWith(evB, 'mysql.threads.connected 最新值为 4 且现场 Query 会话数为 8。')).toBe(false);
+    expect(checkWith([bActEv], '现场 Sleep 会话数为 1。')).toBe(true);
+    expect(checkWith([bActEv], '现场 Sleep 会话数为 7。')).toBe(false);
+    expect(checkWith([bActEv], '现场 Sleep 会话数为 8。')).toBe(false);
+    expect(checkWith([bActEv], '现场会话总数为 8。')).toBe(true);
+    expect(checkWith([bActEv], '现场会话总数为 1。')).toBe(false);
+    expect(checkWith([bActEv], '现场会话总数为 7。')).toBe(false);
+
+    // A-scenario: only Sleep=12 -> Query=12 must be rejected; empty lock graph & un-observed lock waits accepted
+    const aActEv = {
+      id: 'ev-r16-a-act',
+      metadata_json: { source: 'tool:call_a_act' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'database_direct',
+          resource: ref,
+          rows: [],
+          truncated: false,
+          session_states: [{ command: 'Sleep', activity_state: 'NONE', session_count: 12, max_duration_seconds: 185 }],
+          lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false },
+        },
+      },
+    };
+    expect(checkWith([metricEv, aActEv], 'mysql.threads.connected 最新值为 4 且现场 Query 会话数为 12。')).toBe(false);
+    expect(checkWith([metricEv, aActEv], 'mysql.threads.connected 最新值为 4 且现场 Sleep 会话数为 12。')).toBe(true);
+    expect(checkWith([aActEv], '现场锁等待图为空。')).toBe(true);
+    expect(checkWith([aActEv], '现场未观测到锁等待。')).toBe(true);
+
+    // Truncated activity snapshot cannot ground exact command or total session counts
+    const truncActEv = {
+      ...bActEv,
+      raw_json: { ...bActEv.raw_json, data: { ...bActEv.raw_json.data, truncated: true } },
+    };
+    expect(checkWith([truncActEv], '现场 Sleep 会话数为 1。')).toBe(false);
+    expect(checkWith([truncActEv], '现场 Query 会话数为 7。')).toBe(false);
+    expect(checkWith([truncActEv], '现场会话总数为 8。')).toBe(false);
+
+    // P1-2: Later point-time, second interval, or full-window cue MUST NOT clear earlier interval scope
+    expect(checkWith([metricEv], 'mysql.threads.connected 在 04:25–04:29Z，峰值为 4且最新值为 4。')).toBe(true);
+    expect(checkWith([metricEv], 'mysql.threads.connected 在 04:25–04:29Z，峰值为 16且最新值为 4。')).toBe(false);
+    expect(checkWith([metricEv], 'mysql.threads.connected 在 04:25–04:29Z，峰值为 4且 04:28Z 的值为 4。')).toBe(true);
+    expect(checkWith([metricEv], 'mysql.threads.connected 在 04:25–04:29Z，峰值为 16且 04:28Z 的值为 4。')).toBe(false);
+    expect(checkWith([metricEv], 'mysql.threads.connected 在 04:25–04:29Z，峰值为 4而在 04:21–04:24Z 峰值为 16。')).toBe(true);
+    expect(checkWith([metricEv], 'mysql.threads.connected 在 04:25–04:29Z，峰值为 16而在 04:21–04:24Z 峰值为 16。')).toBe(false);
+    expect(checkWith([metricEv], 'mysql.threads.connected 在 04:25–04:29Z，峰值为 4而全程峰值为 16。')).toBe(true);
+    expect(checkWith([metricEv], 'mysql.threads.connected 在 04:25–04:29Z，峰值为 16而全程峰值为 16。')).toBe(false);
+    expect(checkWith([metricEv], 'mysql.threads.connected 在 04:25–04:29Z，峰值为 4、04:28Z 的值为 4。')).toBe(true);
+    expect(checkWith([metricEv], 'mysql.threads.connected 在 04:25–04:29Z，峰值为 16、04:28Z 的值为 4。')).toBe(false);
+    expect(checkWith([metricEv], 'mysql.threads.connected 在 04:25–04:29Z 的峰值为 4但无法确认根因。')).toBe(true);
+    expect(checkWith([metricEv], 'mysql.threads.connected 在 04:25–04:29Z 的峰值为 16但无法确认根因。')).toBe(false);
+
+    // P1-3: Uncertainty conjunct MUST NOT skip live fault denial; empty lock graph & un-observed lock waits verified
+    const discEv = {
+      id: 'ev-r16-disc',
+      metadata_json: { source: 'tool:call_disc' },
+      raw_json: { success: true, data: { source: 'hertzbeat', resource: ref, metrics: [{ id: 'mysql.threads.connected', unit: 'count' }] } },
+    };
+    const evC = [discEv, bActEv];
+    expect(checkWith(evC, '现场存在锁等待但无法确认根因。')).toBe(true);
+    expect(checkWith(evC, '现场没有锁等待但无法确认根因。')).toBe(false);
+    expect(checkWith(evC, '现场没有锁等待，但无法确认根因。')).toBe(false);
+    expect(checkWith(evC, '无法确认根因但现场没有锁等待。')).toBe(false);
+    expect(checkWith(evC, '现场未观测到锁等待。')).toBe(false);
+    expect(checkWith(evC, '现场没有锁等待且无法确认告警规则是否覆盖该指标。')).toBe(false);
+    expect(checkWith(evC, '现场存在锁等待且无法确认告警规则是否覆盖该指标。')).toBe(true);
+    expect(checkWith(evC, '现场锁等待图为空。')).toBe(false);
+    expect(checkWith(evC, '现场锁等待图完整且未截断。')).toBe(true);
+    expect(checkWith(evC, '确认存在一条未出现环路的锁等待链。')).toBe(true);
+    expect(checkWith(evC, '监控目录只暴露了 mysql.threads.connected 一个指标，没有连续的锁等待、事务或慢查询指标。')).toBe(true);
+
+    // Round-15 Turn 2/5/6/8 paired positive & negative controls
+    const alertEv = {
+      id: 'ev-r16-alert',
+      metadata_json: { source: 'tool:call_alert' },
+      raw_json: { success: true, data: { source: 'hertzbeat', alerts: [{ id: 9001, threshold: 15, status: 'firing' }] } },
+    };
+    expect(checkWith([metricEv, alertEv], '实例 101 触发 mysql.threads.connected 告警 (id 9001, warning, 阈值>=15)。')).toBe(true);
+    expect(checkWith([metricEv, alertEv], '实例 101 触发 mysql.threads.connected 告警 (id 9999, warning, 阈值>=15)。')).toBe(false);
+    expect(checkWith([metricEv], '单点连接数不能验证是否存在锁等待链或业务阻塞。')).toBe(true);
+    const t33 = Date.parse('2026-11-29T04:33:00.000Z');
+    const t35 = Date.parse('2026-11-29T04:35:00.000Z');
+    const d1Ev = [{
+      id: 'ev-r16-d1',
+      metadata_json: { source: 'tool:call_d1' },
+      raw_json: {
+        success: true,
+        data: {
+          source: 'hertzbeat',
+          resource: ref,
+          window: { from: t33, to: Date.parse('2026-11-29T04:36:00.000Z') },
+          metrics: [{
+            id: 'mysql.threads.connected',
+            unit: 'count',
+            status: 'available',
+            series: [{ points: [{ time: t33, value: 4 }, { time: t35, value: 4 }] }],
+          }],
+        },
+      },
+    }];
+    expect(checkWith(d1Ev, 'mysql.threads.connected 只有 2 个实际采样点。')).toBe(true);
+    expect(checkWith(d1Ev, 'mysql.threads.connected 只有 3 个实际采样点。')).toBe(false);
+    expect(checkWith(d1Ev, `mysql.threads.connected 在 2026-11-29T04:33:00Z 与 2026-11-29T04:35:00Z（epoch ms ${t33}、${t35}）两个采样点均为 4。`)).toBe(true);
+    expect(checkWith(d1Ev, `mysql.threads.connected 在 2026-11-29T04:33:00Z 与 2026-11-29T04:35:00Z（epoch ms ${t33}、${Date.parse('2026-11-29T04:36:00.000Z')}）两个采样点均为 4。`)).toBe(false);
+  });
 });
