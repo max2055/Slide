@@ -468,4 +468,35 @@ describe('PromptManager persistent version directory', () => {
     expect(restartedManager.getVersionContent('alert-rca', 1)).toBe('edited v1');
     expect(restartedManager.getVersionContent('alert-rca', 2)).toBe('custom v2');
   });
+
+  it('keeps the default bundled alert-rca prompt aligned with frozen-evidence invoke() tool boundaries', async () => {
+    const workspace = await createTemporaryDirectory();
+    const manager = new PromptManager({ versionsDir: join(workspace, 'prompts') });
+    await manager.initialize();
+
+    expect(manager.getActiveVersion('alert-rca')).toBe(2);
+    const defaultPrompt = manager.getPrompt('alert-rca');
+    expect(defaultPrompt).toContain('slide_complete_analysis');
+    expect(defaultPrompt).toContain('frozenEvidence');
+    expect(defaultPrompt).toContain('AnalysisEnvelope');
+
+    const forbiddenInvokeReferences = [
+      /\blist_active_alerts\b/,
+      /\bget_instance_summary\b/,
+      /\bquery_metrics\b/,
+      /\blist_database_instances\b/,
+      /\bget_instance_connection\b/,
+      /\bcheck_health_health\b/,
+      /\bcheck_health_metrics\b/,
+      /\bdb_health_check\b/,
+      /\bdb_sql_execute\b/,
+      /\bdb_slow_queries\b/,
+      /\bslow_queries\b/,
+      /\bqps\b/i,
+      /\bcpu_usage\b/,
+    ];
+    for (const pattern of forbiddenInvokeReferences) {
+      expect(defaultPrompt, `alert-rca-v2.md must not match ${pattern}`).not.toMatch(pattern);
+    }
+  });
 });

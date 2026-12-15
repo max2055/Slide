@@ -3,6 +3,7 @@ import type { AnyAgentTool } from './types.js';
 import {
   assertToolSecurityCatalogCoverage,
   getToolSecurityDefinition,
+  isActorFacingTool,
 } from './security-catalog.js';
 
 function tool(name: string): AnyAgentTool {
@@ -20,9 +21,19 @@ describe('agent tool security catalog', () => {
       .toThrow(/unclassified_tool/);
   });
 
-  it('defines the complete security posture for an actor-facing tool', () => {
-    expect(getToolSecurityDefinition('slide_add_database')).toMatchObject({
+  it('defines the complete security posture for active actor-facing tools and retires legacy db creation/probe tools to internal audience', () => {
+    expect(getToolSecurityDefinition('slide_update_db_config')).toMatchObject({
       audience: 'actor',
+      effect: 'write',
+      resource: 'instance',
+      permissions: ['instance:update'],
+      approval: 'always',
+      network: 'registered-database',
+      credentials: 'use',
+    });
+    expect(isActorFacingTool('slide_update_db_config')).toBe(true);
+    expect(getToolSecurityDefinition('slide_add_database')).toMatchObject({
+      audience: 'internal',
       effect: 'write',
       resource: 'database-target',
       approval: 'always',
@@ -31,10 +42,18 @@ describe('agent tool security catalog', () => {
     });
     expect(getToolSecurityDefinition('slide_add_database')?.permissions.length).toBeGreaterThan(0);
     expect(getToolSecurityDefinition('slide_add_database_batch')).toMatchObject({
-      audience: 'actor', effect: 'write', resource: 'database-target',
+      audience: 'internal', effect: 'write', resource: 'database-target',
       permissions: ['instance:create'], approval: 'always',
       network: 'registered-database', credentials: 'use',
     });
+    expect(getToolSecurityDefinition('slide_test_connection')).toMatchObject({
+      audience: 'internal', effect: 'execute', resource: 'database-target',
+      permissions: ['instance:view'], approval: 'always',
+      network: 'registered-database', credentials: 'use',
+    });
+    expect(isActorFacingTool('slide_add_database')).toBe(false);
+    expect(isActorFacingTool('slide_add_database_batch')).toBe(false);
+    expect(isActorFacingTool('slide_test_connection')).toBe(false);
     expect(getToolSecurityDefinition('slide_add_network_device')).toEqual({
       audience: 'actor', effect: 'write', resource: 'network_device',
       permissions: ['network_devices:manage'], approval: 'always',

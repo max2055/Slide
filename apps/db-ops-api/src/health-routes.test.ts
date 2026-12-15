@@ -81,4 +81,32 @@ describe('health API routes', () => {
       });
     });
   }
+
+  it('serves HertzBeat-cutover overview/consistency/readiness DTOs cleanly', async () => {
+    const app = Fastify(); apps.push(app);
+    const hbOverview = {
+      timestamp: '2026-12-15T10:00:00.000Z',
+      summary: { pass: 7, warn: 2, fail: 0, deferred: 0, total: 9 },
+      checks: [
+        { id: 'hertzbeat_binding_integrity', label: 'HertzBeat 监控绑定一致性', category: 'platform', status: 'pass', severity: 'info', summary: '一致' },
+        { id: 'metrics_freshness', label: 'HertzBeat 指标采集新鲜度', category: 'metrics', status: 'warn', severity: 'minor', summary: 'HertzBeat 监控未配置' },
+      ],
+      readiness: { db_connected: true, db_reachable: true, llm_provider: true, cron_running: true, agent_engine: true },
+      truth: {
+        controlPlane: { status: 'healthy', numerator: 1, denominator: 1, failedRefs: [] },
+        managedAvailability: { status: 'unknown', numerator: 0, denominator: 1, failedRefs: [{ type: 'instance', id: 1 }], reason: 'hertzbeat_not_configured' },
+        dataFreshness: { status: 'unknown', numerator: 0, denominator: 1, failedRefs: [{ type: 'instance', id: 1 }], reason: 'hertzbeat_not_configured' },
+        workflow: { status: 'healthy', numerator: 1, denominator: 1, failedRefs: [] },
+        overall: 'unknown',
+      },
+    };
+    const checker = { healthOverview: vi.fn().mockResolvedValue(hbOverview) };
+    registerHealthRoutes(app, async (req) => { (req as any).user = { userId: 1, username: 'ops', roles: [], permissions: ['config:view'] }; }, checker as any);
+
+    expect((await app.inject('/api/health/overview')).json()).toEqual(hbOverview);
+    expect((await app.inject('/api/health/readiness')).json()).toEqual(hbOverview.truth);
+    const consistency = (await app.inject('/api/health/consistency')).json();
+    expect(consistency.checks).toEqual(hbOverview.checks);
+    expect(consistency).not.toHaveProperty('truth');
+  });
 });

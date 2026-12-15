@@ -9,7 +9,9 @@ import { toolCatalog } from '../../catalog.js';
 import { databaseService } from '../../../database-service.js';
 import { dbConnection } from '../../../db-connection.js';
 import { instanceDatabaseService } from '../../../instance-database-service.js';
-import { getAllProviders } from '../../../llm/provider-catalog.js';
+import { llmDatabaseService, type LLMProvider } from '../../../llm-database-service.js';
+import { LLM_SCENES, LLMConfigurationError, selectSceneModel, type SceneBinding } from '../../../llm/scene-routing.js';
+import { resolveProviderConnection } from '../../../llm/provider-connection.js';
 import { readApiProbe } from '../../../config/api-listen.js';
 
 /**
@@ -17,7 +19,8 @@ import { readApiProbe } from '../../../config/api-listen.js';
  */
 interface ServiceStatus {
   name: string;
-  status: 'running' | 'stopped' | 'error' | 'unknown';
+  status: 'running' | 'on_demand' | 'stopped' | 'error' | 'unknown';
+  connectionMode?: 'persistent' | 'on_demand';
   port?: number;
   responseTimeMs?: number;
   error?: string;
@@ -319,6 +322,88 @@ function isMarkedCore(tags: unknown): boolean {
   return tagTexts(tags).some(tag => tag === 'core' || tag === '核心');
 }
 
+const DIRECT_PROBE_DB_TYPES = new Set(['mysql', 'postgresql', 'oracle', 'dameng']);
+const DB_PROBE_TIMEOUT_MS = 5000;
+
+async function probeOnDemandInstance(inst: {
+  id: number;
+  name: string;
+  db_type?: string | null;
+  host?: string | null;
+  port?: number;
+  database_name?: string | null;
+  password_encrypted?: string | null;
+  tags?: unknown;
+}): Promise<ServiceStatus> {
+  const base = {
+    name: `${inst.name} (${inst.db_type?.toUpperCase()})`,
+    critical: isPlatformDatabase(inst) || isMarkedCore(inst.tags),
+    connectionMode: 'on_demand' as const,
+    port: inst.port,
+  };
+  const dbType = (inst.db_type || '').toLowerCase();
+  if (!DIRECT_PROBE_DB_TYPES.has(dbType)) {
+    return {
+      ...base,
+      status: 'unknown',
+      error: `按需连接模式：${inst.db_type || '未知类型'}暂不支持直连探测`,
+    };
+  }
+  if (Object.prototype.hasOwnProperty.call(inst, 'password_encrypted')
+    && (typeof inst.password_encrypted !== 'string' || inst.password_encrypted.trim().length === 0)) {
+    return {
+      ...base,
+      status: 'unknown',
+      error: '按需连接模式：实例未配置连接凭据，无法探测',
+    };
+  }
+  if (typeof databaseService.withConnection !== 'function') {
+    return {
+      ...base,
+      status: 'unknown',
+      error: '按需连接模式：当前运行时未提供按需探测入口',
+    };
+  }
+
+  const startTime = Date.now();
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const outcome = await Promise.race([
+      databaseService.withConnection(
+        inst.id,
+        async (conn) => Boolean(conn.connected),
+        { signal: controller.signal, destroyOnError: true },
+      ).then(
+        (ok) => (ok === true ? 'ok' as const : 'failed' as const),
+        () => 'failed' as const,
+      ),
+      new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve('timeout');
+        }, DB_PROBE_TIMEOUT_MS);
+      }),
+    ]);
+    const responseTimeMs = Date.now() - startTime;
+    if (outcome === 'ok') {
+      return {
+        ...base,
+        status: 'on_demand',
+        responseTimeMs,
+      };
+    }
+    return {
+      ...base,
+      status: 'error',
+      responseTimeMs,
+      error: outcome === 'timeout' ? '按需连接探测超时' : '按需连接探测失败',
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /**
  * 检查数据库连接状态
  */
@@ -327,20 +412,38 @@ async function checkDatabaseConnections(): Promise<ServiceStatus[]> {
 
   try {
     const instances = await instanceDatabaseService.getAllInstances();
-    const conns = databaseService.getAllConnections();
     const active = instances.filter((inst) => inst.status === 'active');
-    const results = await Promise.all(active.map(async (inst) => {
-      const conn = conns.find(c => c.id === inst.id);
-      const alive = conn ? await withTimeout(databaseService.checkConnectionAlive(inst.id), 5000, false) : false;
-      return {
+    const onDemandMode = typeof databaseService.isOnDemandMode === 'function' && databaseService.isOnDemandMode();
+    const persistentDisabled = typeof databaseService.isPersistentConnectionsDisabled === 'function'
+      && databaseService.isPersistentConnectionsDisabled();
+
+    if (onDemandMode) {
+      const results = await Promise.all(active.map((inst) => probeOnDemandInstance(inst)));
+      statuses.push(...results);
+    } else if (persistentDisabled) {
+      statuses.push(...active.map((inst) => ({
         name: `${inst.name} (${inst.db_type?.toUpperCase()})`,
         critical: isPlatformDatabase(inst) || isMarkedCore(inst.tags),
-        status: alive ? 'running' : 'error',
+        status: 'unknown' as const,
         port: inst.port,
-        error: conn && !alive ? '连接已断开' : !conn ? '未建立连接' : undefined,
-      } satisfies ServiceStatus;
-    }));
-    statuses.push(...results);
+        error: '已禁用持久化直连，请通过监控采集状态查看实例健康',
+      } satisfies ServiceStatus)));
+    } else {
+      const conns = databaseService.getAllConnections();
+      const results = await Promise.all(active.map(async (inst) => {
+        const conn = conns.find(c => c.id === inst.id);
+        const alive = conn ? await withTimeout(databaseService.checkConnectionAlive(inst.id), DB_PROBE_TIMEOUT_MS, false) : false;
+        return {
+          name: `${inst.name} (${inst.db_type?.toUpperCase()})`,
+          critical: isPlatformDatabase(inst) || isMarkedCore(inst.tags),
+          connectionMode: 'persistent',
+          status: alive ? 'running' : 'error',
+          port: inst.port,
+          error: conn && !alive ? '连接已断开' : !conn ? '未建立连接' : undefined,
+        } satisfies ServiceStatus;
+      }));
+      statuses.push(...results);
+    }
   } catch (error: unknown) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     statuses.push({
@@ -449,83 +552,214 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: 
   }
 }
 
+const LLM_PROBE_TIMEOUT_MS = 5000;
+
+interface LlmCandidateResult {
+  provider: LLMProvider;
+  state: 'reachable' | 'unreachable' | 'missing_credential' | 'invalid_config';
+  httpStatus?: number;
+  error?: string;
+}
+
+function sanitizeLlmProbeError(error: unknown): string {
+  if (error instanceof Error) {
+    if (error.name === 'AbortError' || error.name === 'TimeoutError') return '端点连接超时';
+    if (connectionRefused(error)) return '端点服务未启动或拒绝连接';
+    if (error.message === 'LLM_CREDENTIAL_NOT_CONFIGURED') return '未配置有效的 API Key';
+    if (error.message === 'LLM_API_FORMAT_UNSUPPORTED') return '不支持的 API 协议格式';
+    if (error.message.startsWith('LLM_DESTINATION_INVALID')) return '提供商 Base URL 配置无效';
+    if (error.message.toLowerCase().includes('redirect')) return '端点发生不允许的重定向';
+  }
+  return '端点不可达或请求失败';
+}
+
 /**
  * 检查 LLM 连接状态
  *
- * 遍历所有已配置并启用的 LLM 提供商，测试其 API 端点的可达性。
- * 如果提供商没有配置有效的 API key 则跳过连接测试。
+ * 读取 llmDatabaseService 中已启用的提供商和场景路由，校验凭据配置并探测端点可达性。
+ * 探测与返回结果均不包含明文 API Key 或敏感凭据。
  */
 async function checkLlmConnection(): Promise<ServiceStatus> {
   const startTime = Date.now();
 
+  let providers: LLMProvider[];
+  let bindings: SceneBinding[] = [];
   try {
-    const providers = getAllProviders();
-    const enabled: Array<{ id: string; name: string; baseUrl: string; apiKey?: string }> = [];
-    for (const p of providers) {
-      if (p.apiKey && p.apiKey !== 'your-api-key') {
-        enabled.push(p);
-      }
-    }
-
-    if (enabled.length === 0) {
-      return {
-        name: 'LLM 服务',
-        status: 'stopped',
-        error: '没有启用的 LLM 提供商（未配置 API Key）',
-      };
-    }
-
-    // 逐提供商测试连接
-    const results = await Promise.allSettled(
-      enabled.map(async (p) => {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 5000);
-        try {
-          const resp = await fetch(p.baseUrl, {
-            method: 'GET',
-            signal: controller.signal,
-          });
-          // 只要能收到响应（包括 4xx/5xx），说明端点可达
-          return { id: p.id, reachable: true, httpStatus: resp.status };
-        } finally {
-          clearTimeout(timeout);
-        }
-      })
-    );
-
-    const reachable = results.filter(
-      (r): r is PromiseFulfilledResult<{ id: string; reachable: true; httpStatus: number }> =>
-        r.status === 'fulfilled' && r.value.reachable
-    );
-
-    if (reachable.length > 0) {
-      const primaryId = reachable[0].value.id;
-      return {
-        name: `LLM 服务 (${primaryId})`,
-        status: 'running',
-        responseTimeMs: Date.now() - startTime,
-      };
-    }
-
-    // 没有提供商可达，检查是否是因为 API key 本身无效
-    const firstError = results.find(
-      (r): r is PromiseRejectedResult => r.status === 'rejected'
-    );
+    providers = await llmDatabaseService.getAllProviders();
+  } catch {
     return {
       name: 'LLM 服务',
-      status: 'error',
-      error: firstError
-        ? (firstError.reason instanceof Error ? firstError.reason.message : String(firstError.reason))
-        : '所有提供商端点均不可达',
-    };
-  } catch (error: unknown) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    return {
-      name: 'LLM 服务',
-      status: 'error',
-      error: errorMessage,
+      status: 'unknown',
+      error: '无法读取 LLM 提供商配置（平台数据库不可用）',
     };
   }
+
+  try {
+    bindings = await llmDatabaseService.getSceneBindings();
+  } catch {
+    bindings = [];
+  }
+
+  const enabledProviders = providers.filter((p) => p.enabled);
+  if (enabledProviders.length === 0) {
+    return {
+      name: 'LLM 服务',
+      status: 'stopped',
+      error: '没有启用的 LLM 提供商',
+    };
+  }
+
+  let chatRoute: { provider: LLMProvider; model: string; source: 'scene' | 'default' } | undefined;
+  let chatRouteError: string | undefined;
+  try {
+    chatRoute = selectSceneModel(providers, bindings, 'chat', { requiresFunctionCall: true });
+  } catch (error) {
+    if (error instanceof LLMConfigurationError) chatRouteError = error.message;
+  }
+
+  const routedProviders: LLMProvider[] = [];
+  const seenIds = new Set<number>();
+  const addCandidate = (provider: LLMProvider | undefined) => {
+    if (!provider || !provider.enabled || seenIds.has(provider.id)) return;
+    seenIds.add(provider.id);
+    routedProviders.push(provider);
+  };
+
+  addCandidate(chatRoute?.provider);
+  for (const scene of LLM_SCENES) {
+    if (scene === 'chat') continue;
+    try {
+      addCandidate(selectSceneModel(providers, bindings, scene, { requiresFunctionCall: false }).provider);
+    } catch {
+      // 该场景未配置有效路由时继续检查其他场景
+    }
+  }
+  try {
+    addCandidate(selectSceneModel(providers, bindings, undefined, { requiresFunctionCall: false }).provider);
+  } catch {
+    // 无全局默认时由下方路由判断处理
+  }
+
+  const candidates: LLMProvider[] = [...routedProviders];
+  for (const provider of enabledProviders) {
+    if (!seenIds.has(provider.id)) {
+      seenIds.add(provider.id);
+      candidates.push(provider);
+    }
+  }
+
+  const probeResults: LlmCandidateResult[] = await Promise.all(
+    candidates.map(async (provider): Promise<LlmCandidateResult> => {
+      let rawKey: string | null = null;
+      if (provider.deployment_type !== 'local') {
+        try {
+          rawKey = await llmDatabaseService.getProviderApiKey(provider.name, provider);
+        } catch {
+          return { provider, state: 'invalid_config', error: '无法读取或校验提供商凭据' };
+        }
+      }
+      const trimmedKey = rawKey?.trim() ?? '';
+      const effectiveKey = trimmedKey && trimmedKey !== 'your-api-key' ? trimmedKey : null;
+
+      let baseURL: string;
+      try {
+        const connection = resolveProviderConnection(provider, effectiveKey);
+        baseURL = connection.baseURL;
+      } catch (error) {
+        if (error instanceof Error && error.message === 'LLM_CREDENTIAL_NOT_CONFIGURED') {
+          return { provider, state: 'missing_credential', error: '未配置有效的 API Key' };
+        }
+        return { provider, state: 'invalid_config', error: sanitizeLlmProbeError(error) };
+      }
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), LLM_PROBE_TIMEOUT_MS);
+      try {
+        const resp = await fetch(baseURL, {
+          method: 'GET',
+          redirect: 'error',
+          signal: controller.signal,
+        });
+        // 只要能收到响应（包括 4xx/5xx），说明端点可达
+        return { provider, state: 'reachable', httpStatus: resp.status };
+      } catch (error) {
+        return { provider, state: 'unreachable', error: sanitizeLlmProbeError(error) };
+      } finally {
+        clearTimeout(timeout);
+      }
+    }),
+  );
+
+  const byId = new Map(probeResults.map((item) => [item.provider.id, item]));
+  const responseTimeMs = Date.now() - startTime;
+
+  if (chatRoute) {
+    const primary = byId.get(chatRoute.provider.id);
+    if (primary?.state === 'reachable') {
+      return {
+        name: `LLM 服务 (${chatRoute.provider.name})`,
+        status: 'running',
+        responseTimeMs,
+      };
+    }
+    if (primary?.state === 'missing_credential') {
+      return {
+        name: `LLM 服务 (${chatRoute.provider.name})`,
+        status: 'stopped',
+        error: `当前路由提供商 ${chatRoute.provider.name} 未配置有效 API Key`,
+      };
+    }
+    return {
+      name: `LLM 服务 (${chatRoute.provider.name})`,
+      status: 'error',
+      error: primary?.error || '当前路由提供商端点不可达',
+    };
+  }
+
+  const hasExplicitChatBinding = bindings.some((binding) => binding.scene === 'chat');
+  if (hasExplicitChatBinding && chatRouteError) {
+    return {
+      name: 'LLM 服务',
+      status: 'error',
+      error: chatRouteError,
+    };
+  }
+
+  const reachableRouted = routedProviders
+    .map((provider) => byId.get(provider.id))
+    .find((item): item is LlmCandidateResult => item?.state === 'reachable');
+  if (reachableRouted) {
+    return {
+      name: `LLM 服务 (${reachableRouted.provider.name})`,
+      status: 'running',
+      responseTimeMs,
+    };
+  }
+
+  if (probeResults.every((item) => item.state === 'missing_credential')) {
+    return {
+      name: 'LLM 服务',
+      status: 'stopped',
+      error: '已启用的 LLM 提供商未配置有效 API Key',
+    };
+  }
+
+  if (routedProviders.length === 0) {
+    return {
+      name: 'LLM 服务',
+      status: 'error',
+      error: chatRouteError || '已启用 LLM 提供商但未设置默认提供商或场景路由',
+    };
+  }
+
+  const firstRoutedIssue = routedProviders
+    .map((provider) => byId.get(provider.id))
+    .find((item) => item && item.state !== 'reachable');
+  return {
+    name: firstRoutedIssue ? `LLM 服务 (${firstRoutedIssue.provider.name})` : 'LLM 服务',
+    status: firstRoutedIssue?.state === 'missing_credential' ? 'stopped' : 'error',
+    error: firstRoutedIssue?.error || '所有已路由 LLM 提供商端点均不可达',
+  };
 }
 
 // ============== 辅助函数 ==============
@@ -566,13 +800,14 @@ function calculateOverallStatus(services: ServiceStatus[]): 'healthy' | 'degrade
 
   const statusCounts = {
     running: services.filter(s => s.status === 'running').length,
+    on_demand: services.filter(s => s.status === 'on_demand').length,
     stopped: services.filter(s => s.status === 'stopped').length,
     error: services.filter(s => s.status === 'error').length,
     unknown: services.filter(s => s.status === 'unknown').length,
   };
 
-  // 所有服务都正常运行
-  if (statusCounts.running === services.length) {
+  // 所有服务都正常运行（按需探测就绪的实例同样视为正常）
+  if (statusCounts.running + statusCounts.on_demand === services.length) {
     return 'healthy';
   }
 
@@ -623,7 +858,7 @@ function buildStatusReport(status: SlideStatus, includeDetails: boolean): string
   lines.push('');
 
   for (const service of status.services) {
-    const icon = service.status === 'running' ? '✅' : service.status === 'error' ? '❌' : '⚠️';
+    const icon = service.status === 'running' || service.status === 'on_demand' ? '✅' : service.status === 'error' ? '❌' : '⚠️';
     lines.push(`${icon} ${service.name}: ${translateServiceStatus(service.status)}`);
 
     if (includeDetails || service.error) {
@@ -653,6 +888,7 @@ function buildStatusReport(status: SlideStatus, includeDetails: boolean): string
 function translateServiceStatus(status: string): string {
   const map: Record<string, string> = {
     running: '运行中',
+    on_demand: '按需就绪',
     stopped: '已停止',
     error: '错误',
     unknown: '未知',

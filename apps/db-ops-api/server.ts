@@ -2496,24 +2496,25 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     },
   });
 
-  // Dashboard: aggregated data volume trend (DASH-02 / D-07)
-  // Supports instance_id (D-06) and start_date/end_date (D-05) filtering
+  // Dashboard: database capacity trend backed by HertzBeat snapshots & history (DASH-02 / D-07)
+  // Supports instance_id (D-06), instance_ids, and start_date/end_date (D-05) filtering
   fastify.get('/api/dashboard/capacity-trend', { preHandler: [verifyToken] }, async (request, reply) => {
     try {
+      const actor = (request as any).user;
       const query = request.query as any;
       const hours = Number(query?.hours) || 168;
       const instance_id = query?.instance_id ? Number(query.instance_id) : null;
-      let allowedInstanceIds = getAccessibleInstanceIds((request as any).user);
+      let allowedInstanceIds = getAccessibleInstanceIds(actor);
       if (instance_id !== null && (!Number.isSafeInteger(instance_id) || instance_id <= 0)) {
         return reply.code(400).send({ error: 'instance_id 必须为正整数' });
       }
-      if (instance_id !== null && !hasInstanceAccess((request as any).user, instance_id, 'read-only')) {
+      if (instance_id !== null && !hasInstanceAccess(actor, instance_id, 'read-only')) {
         return reply.code(403).send({ error: '无权访问该实例' });
       }
       if (query.instance_ids !== undefined) {
         if (instance_id !== null) return reply.code(400).send({ error: 'CAPACITY_SCOPE_INVALID' });
         try {
-          allowedInstanceIds = capacityInstanceIds(query.instance_ids, id => hasInstanceAccess((request as any).user, id, 'read-only'));
+          allowedInstanceIds = capacityInstanceIds(query.instance_ids, id => hasInstanceAccess(actor, id, 'read-only'));
         } catch (error) {
           const code = (error as Error).message;
           return reply.code(code === 'CAPACITY_SCOPE_FORBIDDEN' ? 403 : 400).send({ error: code });
@@ -2529,90 +2530,227 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const pool = dbConnection.getPool();
       if (!pool) return reply.code(500).send({ error: '数据库未连接' });
 
-      // Build WHERE clause: support hours-based OR date-range-based filtering
-      let whereClause = '';
-      const params: any[] = [];
-
-      if (start_date && end_date) {
-        whereClause = 'WHERE recorded_at >= ? AND recorded_at < DATE_ADD(?, INTERVAL 1 DAY)';
-        params.push(start_date, end_date);
+      let targetIds: number[];
+      if (instance_id !== null) {
+        targetIds = [instance_id];
+      } else if (allowedInstanceIds !== null) {
+        targetIds = [...new Set(allowedInstanceIds)];
       } else {
-        whereClause = 'WHERE recorded_at >= NOW() - INTERVAL ? HOUR';
-        params.push(hours);
+        const [rows] = await pool.execute(
+          `SELECT id FROM database_instances WHERE lifecycle_state = 'available' ORDER BY id ASC LIMIT 500`,
+        ) as any;
+        targetIds = rows.map((row: any) => Number(row.id)).filter((id: number) => Number.isSafeInteger(id) && id > 0);
       }
 
-      if (instance_id) {
-        whereClause += ' AND instance_id = ?';
-        params.push(instance_id);
-      } else if (allowedInstanceIds !== null) {
-        if (allowedInstanceIds.length === 0) {
-          whereClause += ' AND 1 = 0';
-        } else {
-          whereClause += ` AND instance_id IN (${allowedInstanceIds.map(() => '?').join(', ')})`;
-          params.push(...allowedInstanceIds);
+      if (targetIds.length === 0) {
+        return reply.send({
+          source: 'hertzbeat',
+          status: 'empty',
+          available: true,
+          current_total_gb: null,
+          sampled_instance_count: 0,
+          expected_instance_count: 0,
+          trend: [],
+        });
+      }
+
+      const connection = readHertzBeatConnection();
+      if (!connection) {
+        return reply.send({
+          source: 'hertzbeat',
+          status: 'unavailable',
+          available: false,
+          reason: 'HERTZBEAT_NOT_CONFIGURED',
+          current_total_gb: null,
+          sampled_instance_count: 0,
+          expected_instance_count: targetIds.length,
+          trend: [],
+        });
+      }
+
+      const nowMs = Date.now();
+      const windowStartMs = start_date && end_date
+        ? Date.parse(`${start_date}T00:00:00.000Z`)
+        : nowMs - hours * 3_600_000;
+      const windowEndMs = start_date && end_date
+        ? Math.min(nowMs, Date.parse(`${end_date}T00:00:00.000Z`) + 24 * 3_600_000 - 1)
+        : nowMs;
+
+      const formatHourBucket = (ms: number) => {
+        const d = new Date(ms);
+        const pad = (n: number) => String(n).padStart(2, '0');
+        return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:00:00`;
+      };
+
+      const rangeDurationMs = Math.max(0, nowMs - windowStartMs);
+      const historyRangeOptions = [
+        ['30m', 30 * 60_000],
+        ['1h', 60 * 60_000],
+        ['6h', 6 * 60 * 60_000],
+        ['1d', 24 * 60 * 60_000],
+        ['1w', 7 * 24 * 60 * 60_000],
+        ['4w', 28 * 24 * 60 * 60_000],
+        ['12w', 84 * 24 * 60 * 60_000],
+      ] as const;
+      const selectedRange = (historyRangeOptions.find(([, ms]) => ms >= rangeDurationMs) ?? historyRangeOptions[historyRangeOptions.length - 1])[0];
+
+      const { readDatabaseSnapshot, projectDatabaseCapacity, databaseSnapshotError } = await import('./src/monitoring/hertzbeat/database-snapshots.js');
+      const { openBoundMetrics } = await import('./src/monitoring/hertzbeat/bound-metrics.js');
+
+      type InstanceCapacityResult = {
+        liveGb: number | null;
+        buckets: Map<string, { gb: number; observedAt: number }>;
+        hasHistory: boolean;
+        reason?: string;
+      };
+
+      const results = new Array<InstanceCapacityResult>(targetIds.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < targetIds.length) {
+          const index = cursor++;
+          const id = targetIds[index];
+          const buckets = new Map<string, { gb: number; observedAt: number }>();
+          let liveGb: number | null = null;
+          let hasHistory = false;
+          try {
+            const snapshot = await readDatabaseSnapshot(id, 'capacity', actor);
+            const projected = projectDatabaseCapacity(snapshot);
+            if (!projected) {
+              results[index] = { liveGb: null, buckets, hasHistory: false, reason: 'SOURCE_UNAVAILABLE' };
+              continue;
+            }
+            liveGb = projected.total_size_gb;
+            const oracle = snapshot.app === 'oracle';
+            const columnId = oracle ? 'bytes' : 'size-bytes';
+            const column = snapshot.group.columns.find(col => col.id === columnId);
+            if (column?.historyMetricId) {
+              try {
+                const { binding, reader, reauthorize } = await openBoundMetrics({ type: 'instance', id }, actor);
+                if (binding.historyFromMs !== undefined) {
+                  const history = await reader.query(binding, {
+                    operation: 'history',
+                    metricId: column.historyMetricId,
+                    range: selectedRange,
+                  }, reauthorize);
+                  if (history && history.operation === 'history' && history.status === 'available' && history.series.length > 0) {
+                    const divisor = oracle ? 1024 : 1024 ** 3;
+                    const perBucketDim = new Map<string, Map<string, { value: number; time: number }>>();
+                    for (const [seriesIdx, series] of history.series.entries()) {
+                      const dimKey = series.dimension ?? `__series_${seriesIdx}`;
+                      for (const pt of series.points) {
+                        if (pt.value === null || !Number.isFinite(pt.value) || pt.value < 0) continue;
+                        if (pt.time < windowStartMs || pt.time > windowEndMs) continue;
+                        const bucket = formatHourBucket(pt.time);
+                        let dims = perBucketDim.get(bucket);
+                        if (!dims) {
+                          dims = new Map();
+                          perBucketDim.set(bucket, dims);
+                        }
+                        const prev = dims.get(dimKey);
+                        if (!prev || pt.time >= prev.time) dims.set(dimKey, { value: pt.value, time: pt.time });
+                      }
+                    }
+                    for (const [bucket, dims] of perBucketDim) {
+                      let sum = 0;
+                      let maxTime = 0;
+                      for (const entry of dims.values()) {
+                        sum += entry.value;
+                        if (entry.time > maxTime) maxTime = entry.time;
+                      }
+                      buckets.set(bucket, { gb: sum / divisor, observedAt: maxTime });
+                    }
+                    if (buckets.size > 0) hasHistory = true;
+                  }
+                }
+              } catch (historyErr) {
+                if (historyErr instanceof ActorAuthenticationError) throw historyErr;
+              }
+            }
+            if (!hasHistory && snapshot.observedAt >= windowStartMs && snapshot.observedAt <= windowEndMs) {
+              buckets.set(formatHourBucket(snapshot.observedAt), { gb: liveGb, observedAt: snapshot.observedAt });
+            }
+            results[index] = { liveGb, buckets, hasHistory };
+          } catch (err) {
+            if (err instanceof ActorAuthenticationError) throw err;
+            if (err instanceof Error && err.message === 'RESOURCE_FORBIDDEN' && instance_id !== null) throw err;
+            results[index] = { liveGb: null, buckets, hasHistory: false, reason: databaseSnapshotError(err) };
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, targetIds.length) }, worker));
+
+      let liveTotalGb = 0;
+      let liveSampledCount = 0;
+      let historyInstanceCount = 0;
+      let firstReason: string | undefined;
+      const aggregated = new Map<string, { totalGb: number; instanceCount: number; observedAt: number }>();
+
+      for (const item of results) {
+        if (item.liveGb !== null) {
+          liveTotalGb += item.liveGb;
+          liveSampledCount += 1;
+        }
+        if (item.hasHistory) historyInstanceCount += 1;
+        if (!firstReason && item.reason) firstReason = item.reason;
+        for (const [bucket, point] of item.buckets) {
+          const existing = aggregated.get(bucket);
+          if (!existing) {
+            aggregated.set(bucket, { totalGb: point.gb, instanceCount: 1, observedAt: point.observedAt });
+          } else {
+            existing.totalGb += point.gb;
+            existing.instanceCount += 1;
+            if (point.observedAt > existing.observedAt) existing.observedAt = point.observedAt;
+          }
         }
       }
 
-      // Cross-instance aggregation with hour-level bucket
-      const [rows] = await pool.execute(
-        `SELECT time_bucket, SUM(total_size_gb) AS total_size_gb,
-           COUNT(total_size_gb) AS instance_count, MAX(recorded_at) AS observed_at
-         FROM (
-           SELECT instance_id, total_size_gb, recorded_at,
-             DATE_FORMAT(recorded_at, '%Y-%m-%d %H:00:00') AS time_bucket,
-             ROW_NUMBER() OVER (PARTITION BY instance_id, DATE_FORMAT(recorded_at, '%Y-%m-%d %H:00:00') ORDER BY recorded_at DESC, id DESC) AS sample_rank
-           FROM capacity_history ${whereClause}
-         ) samples
-         WHERE sample_rank = 1
-         GROUP BY time_bucket ORDER BY time_bucket ASC`,
-        params
-      ) as any;
+      const trend = [...aggregated.entries()]
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([time, entry]) => ({
+          time,
+          total_size_gb: entry.totalGb,
+          observed_at: new Date(entry.observedAt).toISOString(),
+          instance_count: entry.instanceCount,
+        }));
 
-      // Current total uses the same managed-instance scope shown by instance management.
-      let currentTotal = 0;
-      if (instance_id) {
-        const [current] = await pool.execute(
-          `SELECT data_size_gb as current_total
-           FROM database_instances
-           WHERE id = ?`,
-          [instance_id]
-        ) as any;
-        currentTotal = Number(current[0]?.current_total || 0);
-      } else {
-        const currentScope = allowedInstanceIds === null
-          ? ''
-          : allowedInstanceIds.length > 0
-            ? `WHERE id IN (${allowedInstanceIds.map(() => '?').join(', ')})`
-            : 'WHERE 1 = 0';
-        const [current] = await pool.execute(
-          `SELECT COALESCE(SUM(data_size_gb), 0) as current_total
-           FROM database_instances ${currentScope}`,
-          allowedInstanceIds ?? [],
-        ) as any;
-        currentTotal = Number(current[0]?.current_total || 0);
-      }
+      const available = liveSampledCount > 0 || trend.length > 0;
+      const status = !available
+        ? 'unavailable'
+        : liveSampledCount === targetIds.length && historyInstanceCount === targetIds.length
+          ? 'available'
+          : 'partial';
+      const reason = !available
+        ? (firstReason ?? 'HERTZBEAT_CAPACITY_UNAVAILABLE')
+        : historyInstanceCount < targetIds.length
+          ? (firstReason ?? 'HERTZBEAT_HISTORY_UNAVAILABLE')
+          : undefined;
 
       return reply.send({
-        current_total_gb: currentTotal,
-        trend: rows.map((r: any) => ({
-          time: r.time_bucket,
-          total_size_gb: r.total_size_gb == null ? null : Number(r.total_size_gb),
-          observed_at: r.observed_at,
-          instance_count: Number(r.instance_count),
-        })),
+        source: 'hertzbeat',
+        status,
+        available,
+        ...(reason ? { reason } : {}),
+        current_total_gb: liveSampledCount > 0 ? liveTotalGb : null,
+        sampled_instance_count: liveSampledCount,
+        expected_instance_count: targetIds.length,
+        trend,
       });
     } catch (error: any) {
+      if (error instanceof ActorAuthenticationError) return reply.code(401).send({ error: 'UNAUTHORIZED' });
+      if (error instanceof Error && error.message === 'RESOURCE_FORBIDDEN') return reply.code(403).send({ error: '无权访问该实例' });
       return reply.code(500).send({ error: error.message });
     }
   });
 
-  // Dashboard: AI analysis daily count (DASH-03 / D-15)
+  // Dashboard: AI analysis & formal investigation daily count (DASH-03 / D-15)
   fastify.get('/api/dashboard/ai-stats', { preHandler: [verifyToken] }, async (request, reply) => {
     try {
       const pool = dbConnection.getPool();
       if (!pool) return reply.code(500).send({ error: '数据库未连接' });
 
-      const access = analysisAccessSql((request as any).user);
+      const actor = (request as any).user;
+      const access = analysisAccessSql(actor);
       const scopeSql = ` AND ${access.sql}`;
 
       const [rows] = await pool.execute(
@@ -2629,24 +2767,131 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         [...access.params, ...access.params],
       ) as any;
 
-      let today_total = 0;
+      let legacy_analysis_today_total = 0;
       const breakdown: Record<string, number> = {};
 
       for (const r of rows) {
         if (r.analysis_type === null) {
-          today_total = Number(r.cnt);
+          legacy_analysis_today_total = Number(r.cnt);
         } else {
-          breakdown[r.analysis_type] = Number(r.cnt);
+          const count = Number(r.cnt);
+          if (count > 0) breakdown[r.analysis_type] = count;
         }
       }
 
-      reply.send({
-        today_total,
+      const by_profile: Record<string, number> = {};
+      const by_lifecycle: Record<string, number> = {};
+      const by_problem_status: Record<string, number> = {};
+      let investigations_today_total = 0;
+
+      const permSet = new Set<string>(Array.isArray(actor?.permissions) ? actor.permissions : []);
+      const actorKind = actor?.principalKind ?? 'user';
+      const canViewInvestigations = hasPermission(permSet, 'chat:view')
+        && !(actorKind === 'service' && !actor?.resourceBoundary)
+        && Number.isSafeInteger(actor?.userId);
+
+      if (canViewInvestigations) {
+        const [candidates] = await pool.execute(
+          `SELECT i.id, i.profile_id, i.lifecycle, i.problem_status, i.external_source, i.scope_revision
+           FROM investigations i
+           WHERE i.created_at >= CURDATE()
+             AND (
+               (i.owner_kind = ? AND i.owner_id = ?)
+               OR (? = 'user' AND EXISTS (
+                 SELECT 1 FROM investigation_members im
+                 WHERE im.investigation_id = i.id AND im.user_id = ?
+                   AND (im.expires_at IS NULL OR im.expires_at > NOW())
+               ))
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM investigation_legacy_analysis_links il
+               WHERE il.investigation_id = i.id
+             )`,
+          [actorKind, actor.userId, actorKind, actor.userId],
+        ) as any;
+
+        const permittedCandidates = (candidates as any[]).filter((row) => {
+          if (row.profile_id === 'system' && !hasPermission(permSet, 'config:view')) return false;
+          if (row.external_source === 'hertzbeat' && !hasPermission(permSet, 'alert:view')) return false;
+          return true;
+        });
+
+        if (permittedCandidates.length > 0) {
+          const ids = permittedCandidates.map(row => String(row.id));
+          const placeholders = ids.map(() => '?').join(', ');
+          const [resourceRows] = await pool.execute(
+            `SELECT investigation_id, resource_type, resource_id
+             FROM investigation_resources
+             WHERE investigation_id IN (${placeholders})`,
+            ids,
+          ) as any;
+
+          const refsByInvestigation = new Map<string, Array<{ type: 'instance' | 'server' | 'network_device'; id: number }>>();
+          for (const res of resourceRows as any[]) {
+            const invId = String(res.investigation_id);
+            const list = refsByInvestigation.get(invId) ?? [];
+            list.push({ type: res.resource_type, id: Number(res.resource_id) });
+            refsByInvestigation.set(invId, list);
+          }
+
+          const revisedIds = permittedCandidates
+            .filter(row => Number(row.scope_revision ?? 0) > 0)
+            .map(row => String(row.id));
+          if (revisedIds.length > 0) {
+            const revPlaceholders = revisedIds.map(() => '?').join(', ');
+            const [scopeRows] = await pool.execute(
+              `SELECT investigation_id, resource_type, resource_id
+               FROM investigation_scope_resources
+               WHERE investigation_id IN (${revPlaceholders})`,
+              revisedIds,
+            ) as any;
+            for (const res of scopeRows as any[]) {
+              const invId = String(res.investigation_id);
+              const list = refsByInvestigation.get(invId) ?? [];
+              list.push({ type: res.resource_type, id: Number(res.resource_id) });
+              refsByInvestigation.set(invId, list);
+            }
+          }
+
+          const globalInstanceAccess = !actor.resourceBoundary && hasPermission(permSet, 'instance:*');
+          const canReadInvestigationResource = (ref: { type: 'instance' | 'server' | 'network_device'; id: number }) => {
+            if (!['instance', 'server', 'network_device'].includes(ref.type) || !Number.isSafeInteger(ref.id) || ref.id <= 0) return false;
+            const required = ref.type === 'instance' ? 'instance:view' : ref.type === 'server' ? 'servers:view' : 'network_devices:view';
+            if (!hasPermission(permSet, required) || !canReadResource(actor, ref)) return false;
+            if (ref.type === 'instance' && !actor.instanceScopes?.[ref.id] && !globalInstanceAccess) return false;
+            return true;
+          };
+
+          for (const row of permittedCandidates) {
+            const refs = refsByInvestigation.get(String(row.id)) ?? [];
+            if (!refs.every(canReadInvestigationResource)) continue;
+            investigations_today_total += 1;
+            const profileId = String(row.profile_id || 'ops');
+            const lifecycle = String(row.lifecycle || 'open');
+            const problemStatus = String(row.problem_status || 'unconfirmed');
+            by_profile[profileId] = (by_profile[profileId] ?? 0) + 1;
+            by_lifecycle[lifecycle] = (by_lifecycle[lifecycle] ?? 0) + 1;
+            by_problem_status[problemStatus] = (by_problem_status[problemStatus] ?? 0) + 1;
+            const breakdownKey = `investigation_${profileId}`;
+            breakdown[breakdownKey] = (breakdown[breakdownKey] ?? 0) + 1;
+          }
+        }
+      }
+
+      return reply.send({
+        today_total: legacy_analysis_today_total + investigations_today_total,
         breakdown,
+        investigations: {
+          today_total: investigations_today_total,
+          by_profile,
+          by_lifecycle,
+          by_problem_status,
+        },
+        legacy_analysis_today_total,
         last_updated: new Date().toISOString(),
       });
     } catch (error: any) {
-      reply.code(500).send({ error: error.message });
+      return reply.code(500).send({ error: error.message });
     }
   });
 

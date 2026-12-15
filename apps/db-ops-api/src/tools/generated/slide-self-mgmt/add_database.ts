@@ -8,7 +8,7 @@ import { instanceDatabaseService } from '../../../instance-database-service.js';
  */
 interface AddDatabaseArgs {
   /** 数据库类型 */
-  db_type: 'mysql' | 'postgresql' | 'mongodb' | 'redis' | 'elasticsearch' | 'dameng' | 'oracle';
+  db_type: 'mysql' | 'postgresql' | 'oracle' | 'dameng';
   /** 实例名称 */
   name?: string;
   /** 主机地址 */
@@ -29,14 +29,14 @@ interface AddDatabaseArgs {
 
 export const addDatabaseTool: AnyAgentTool = {
   name: 'slide_add_database',
-  description: '纳管新的数据库实例到 Slide 平台，支持 MySQL、PostgreSQL、MongoDB、Redis、Elasticsearch、达梦、Oracle',
+  description: '纳管新的数据库实例到 Slide 平台（已退役：请从 Slide 数据库资源表单新增实例），支持 MySQL、PostgreSQL、Oracle、达梦',
   parameters: {
     type: 'object',
     properties: {
       db_type: {
         type: 'string',
-        description: '数据库类型：mysql, postgresql, mongodb, redis, elasticsearch, dameng, oracle',
-        enum: ['mysql', 'postgresql', 'mongodb', 'redis', 'elasticsearch', 'dameng', 'oracle'],
+        description: '数据库类型：mysql, postgresql, oracle, dameng',
+        enum: ['mysql', 'postgresql', 'oracle', 'dameng'],
       },
       name: {
         type: 'string',
@@ -131,7 +131,7 @@ export const addDatabaseTool: AnyAgentTool = {
  * 验证参数
  */
 function validateAddDatabaseArgs(args: AddDatabaseArgs): string | null {
-  const supportedTypes = new Set(['mysql', 'postgresql', 'mongodb', 'redis', 'elasticsearch', 'dameng', 'oracle']);
+  const supportedTypes = new Set(['mysql', 'postgresql', 'oracle', 'dameng']);
   if (typeof args.db_type !== 'string' || !supportedTypes.has(args.db_type)) {
     return 'db_type 必须是受支持的数据库类型';
   }
@@ -155,11 +155,8 @@ function validateAddDatabaseArgs(args: AddDatabaseArgs): string | null {
   const defaultPorts: Record<string, number[]> = {
     mysql: [3306],
     postgresql: [5432],
-    mongodb: [27017, 27018, 27019],
-    redis: [6379],
-    elasticsearch: [9200, 9300],
-    dameng: [5236],
     oracle: [1521],
+    dameng: [5236],
   };
 
   const expectedPorts = defaultPorts[args.db_type];

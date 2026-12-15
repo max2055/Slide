@@ -6,6 +6,9 @@ const db = vi.hoisted(() => {
     getAllInstances: vi.fn(async () => [] as Array<Record<string, unknown>>),
     getAllConnections: vi.fn(() => [] as Array<{ id: number }>),
     checkConnectionAlive: vi.fn(async (_id?: number) => true),
+    isOnDemandMode: vi.fn(() => false),
+    isPersistentConnectionsDisabled: vi.fn(() => false),
+    withConnection: vi.fn(async (_id: number, fn: (conn: { connected: boolean }) => Promise<unknown>, _options?: unknown) => fn({ connected: true })),
     platformConnected: true,
     platformPing: vi.fn(async () => {}),
     platformRelease: vi.fn(),
@@ -20,6 +23,12 @@ const db = vi.hoisted(() => {
   return state;
 });
 
+const llm = vi.hoisted(() => ({
+  getAllProviders: vi.fn(async () => [] as Array<Record<string, unknown>>),
+  getSceneBindings: vi.fn(async () => [] as Array<Record<string, unknown>>),
+  getProviderApiKey: vi.fn(async (_name: string, _expected?: unknown) => null as string | null),
+}));
+
 vi.mock('../../catalog.js', () => ({ toolCatalog: { register: vi.fn() } }));
 vi.mock('../../../db-connection.js', () => ({
   dbConnection: {
@@ -33,12 +42,21 @@ vi.mock('../../../database-service.js', () => ({
   databaseService: {
     getAllConnections: () => db.getAllConnections(),
     checkConnectionAlive: (id: number) => db.checkConnectionAlive(id),
+    isOnDemandMode: () => db.isOnDemandMode(),
+    isPersistentConnectionsDisabled: () => db.isPersistentConnectionsDisabled(),
+    withConnection: (id: number, fn: (conn: { connected: boolean }) => Promise<unknown>, options?: unknown) => db.withConnection(id, fn, options),
   },
 }));
 vi.mock('../../../instance-database-service.js', () => ({
   instanceDatabaseService: { getAllInstances: () => db.getAllInstances() },
 }));
-vi.mock('../../../llm/provider-catalog.js', () => ({ getAllProviders: () => [] }));
+vi.mock('../../../llm-database-service.js', () => ({
+  llmDatabaseService: {
+    getAllProviders: () => llm.getAllProviders(),
+    getSceneBindings: () => llm.getSceneBindings(),
+    getProviderApiKey: (name: string, expected?: unknown) => llm.getProviderApiKey(name, expected),
+  },
+}));
 
 import { resetRecordedApiBind } from '../../../config/api-listen.js';
 import { checkStatusTool } from './check_status.js';
@@ -55,6 +73,9 @@ describe('slide_check_status frontend health', () => {
     vi.stubEnv('API_PORT', '');
     vi.stubGlobal('fetch', fetchMock);
     fetchMock.mockReset().mockResolvedValue({ ok: true, status: 200 });
+    llm.getAllProviders.mockReset().mockResolvedValue([]);
+    llm.getSceneBindings.mockReset().mockResolvedValue([]);
+    llm.getProviderApiKey.mockReset().mockResolvedValue(null);
   });
   afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
@@ -212,6 +233,12 @@ describe('slide_check_status core database failures', () => {
     db.getAllInstances.mockReset().mockResolvedValue([]);
     db.getAllConnections.mockReset().mockReturnValue([]);
     db.checkConnectionAlive.mockReset().mockResolvedValue(true);
+    db.isOnDemandMode.mockReset().mockReturnValue(false);
+    db.isPersistentConnectionsDisabled.mockReset().mockReturnValue(false);
+    db.withConnection.mockReset().mockImplementation(async (_id, fn) => fn({ connected: true }));
+    llm.getAllProviders.mockReset().mockResolvedValue([]);
+    llm.getSceneBindings.mockReset().mockResolvedValue([]);
+    llm.getProviderApiKey.mockReset().mockResolvedValue(null);
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -448,6 +475,9 @@ describe('slide_check_status service status report', () => {
     vi.stubEnv('API_PORT', '');
     vi.stubGlobal('fetch', fetchMock);
     fetchMock.mockReset();
+    llm.getAllProviders.mockReset().mockResolvedValue([]);
+    llm.getSceneBindings.mockReset().mockResolvedValue([]);
+    llm.getProviderApiKey.mockReset().mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -533,5 +563,270 @@ describe('slide_check_status service status report', () => {
     expect(services).toContain("unknown: '未知'");
     expect(source).toContain('translateStatus(status.overall)');
     expect(source).toContain('translateServiceStatus(service.status)');
+  });
+});
+
+describe('slide_check_status real LLM provider and on-demand DB checks', () => {
+  const fetchMock = vi.fn();
+
+  function providerRow(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 1,
+      name: 'deepseek',
+      display_name: 'DeepSeek',
+      deployment_type: 'api',
+      api_key_encrypted: 'encrypted-blob',
+      api_format: 'openai-completions',
+      api_base_url: 'https://api.deepseek.com/v1',
+      default_model: 'deepseek-chat',
+      models_supported: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+      context_window: 65536,
+      supports_function_call: true,
+      supports_vision: false,
+      enabled: true,
+      is_default: true,
+      ...overrides,
+    };
+  }
+
+  function instanceRow(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 11,
+      name: '核心业务库',
+      status: 'active',
+      db_type: 'mysql',
+      host: '10.9.9.9',
+      port: 3306,
+      database_name: 'orders',
+      password_encrypted: 'enc-pass',
+      tags: ['core'],
+      ...overrides,
+    };
+  }
+
+  beforeEach(() => {
+    resetRecordedApiBind();
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('FRONTEND_URL', '');
+    vi.stubEnv('SLIDE_PUBLIC_ORIGIN', '');
+    vi.stubEnv('PORT', '');
+    vi.stubEnv('BACKEND_PORT', '');
+    vi.stubEnv('API_PORT', '');
+    vi.stubEnv('DB_HOST', '10.1.2.3');
+    vi.stubEnv('DB_PORT', '3306');
+    vi.stubEnv('DB_NAME', 'slide_platform');
+    vi.stubGlobal('fetch', fetchMock);
+    fetchMock.mockReset().mockResolvedValue({ ok: true, status: 200 });
+    db.platformConnected = true;
+    db.platformPing.mockReset().mockResolvedValue(undefined);
+    db.platformRelease.mockReset();
+    db.platformDestroy.mockReset();
+    db.platformGetConnection.mockReset().mockImplementation(async () => ({
+      ping: () => db.platformPing(),
+      release: () => db.platformRelease(),
+      destroy: () => db.platformDestroy(),
+    }));
+    db.getAllInstances.mockReset().mockResolvedValue([]);
+    db.getAllConnections.mockReset().mockReturnValue([]);
+    db.checkConnectionAlive.mockReset().mockResolvedValue(true);
+    db.isOnDemandMode.mockReset().mockReturnValue(true);
+    db.isPersistentConnectionsDisabled.mockReset().mockReturnValue(false);
+    db.withConnection.mockReset().mockImplementation(async (_id, fn) => fn({ connected: true }));
+    llm.getAllProviders.mockReset().mockResolvedValue([]);
+    llm.getSceneBindings.mockReset().mockResolvedValue([]);
+    llm.getProviderApiKey.mockReset().mockResolvedValue(null);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it('checks enabled DB-configured LLM providers without leaking API keys', async () => {
+    const secret = 'fixture-llm-credential-must-never-leak-999';
+    llm.getAllProviders.mockResolvedValue([providerRow()]);
+    llm.getProviderApiKey.mockResolvedValue(secret);
+    fetchMock
+      .mockResolvedValueOnce({ ok: true, status: 200 })
+      .mockResolvedValueOnce({ ok: false, status: 401 });
+
+    const result = await checkStatusTool.handler({ test_llm: true, include_details: true });
+    expect(result).toMatchObject({
+      status: 'success',
+      data: {
+        overall: 'healthy',
+        services: expect.arrayContaining([
+          expect.objectContaining({ name: 'LLM 服务 (deepseek)', status: 'running' }),
+        ]),
+      },
+    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      'https://api.deepseek.com/v1',
+      expect.objectContaining({ method: 'GET', redirect: 'error' }),
+    );
+    expect(JSON.stringify(fetchMock.mock.calls)).not.toContain(secret);
+    expect(JSON.stringify(result)).not.toContain(secret);
+  });
+
+  it('prioritizes the chat scene binding over the default provider', async () => {
+    llm.getAllProviders.mockResolvedValue([
+      providerRow({ id: 1, name: 'openai', api_base_url: 'https://api.openai.com/v1', is_default: true }),
+      providerRow({
+        id: 2,
+        name: 'anthropic',
+        api_format: 'anthropic-messages',
+        api_base_url: 'https://api.anthropic.com',
+        default_model: 'claude-sonnet-4-20250929',
+        is_default: false,
+      }),
+    ]);
+    llm.getSceneBindings.mockResolvedValue([
+      { scene: 'chat', provider_id: 2, model: 'claude-sonnet-4-20250929' },
+    ]);
+    llm.getProviderApiKey.mockResolvedValue('fixture-scene-credential');
+    fetchMock.mockResolvedValue({ ok: true, status: 200 });
+
+    const result = await checkStatusTool.handler({ test_llm: true });
+    expect(result.data).toMatchObject({
+      overall: 'healthy',
+      services: expect.arrayContaining([
+        expect.objectContaining({ name: 'LLM 服务 (anthropic)', status: 'running' }),
+      ]),
+    });
+    expect(JSON.stringify(result)).not.toContain('fixture-scene-credential');
+  });
+
+  it('allows local providers without an API key and reports unreachable errors cleanly', async () => {
+    llm.getAllProviders.mockResolvedValue([
+      providerRow({
+        id: 3,
+        name: 'ollama',
+        deployment_type: 'local',
+        api_key_encrypted: null,
+        api_format: 'ollama',
+        api_base_url: 'http://127.0.0.1:11434',
+        default_model: 'qwen2.5:14b',
+      }),
+    ]);
+    fetchMock
+      .mockResolvedValueOnce({ ok: true, status: 200 })
+      .mockResolvedValueOnce({ ok: true, status: 200 });
+
+    const running = await checkStatusTool.handler({ test_llm: true });
+    expect(running.data).toMatchObject({
+      overall: 'healthy',
+      services: expect.arrayContaining([
+        expect.objectContaining({ name: 'LLM 服务 (ollama)', status: 'running' }),
+      ]),
+    });
+    expect(llm.getProviderApiKey).not.toHaveBeenCalled();
+
+    fetchMock
+      .mockResolvedValueOnce({ ok: true, status: 200 })
+      .mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:11434'));
+    const failed = await checkStatusTool.handler({ test_llm: true });
+    expect(failed.data).toMatchObject({
+      overall: 'degraded',
+      services: expect.arrayContaining([
+        expect.objectContaining({ name: 'LLM 服务 (ollama)', status: 'error', error: '端点服务未启动或拒绝连接' }),
+      ]),
+    });
+  });
+
+  it('reports stopped when an enabled cloud provider has no usable API key and unknown when DB config is unavailable', async () => {
+    llm.getAllProviders.mockResolvedValue([providerRow({ api_key_encrypted: null })]);
+    llm.getProviderApiKey.mockResolvedValue(null);
+    const missingKey = await checkStatusTool.handler({ test_llm: true });
+    expect(missingKey.data).toMatchObject({
+      overall: 'degraded',
+      services: expect.arrayContaining([
+        expect.objectContaining({ name: 'LLM 服务 (deepseek)', status: 'stopped', error: expect.stringContaining('API Key') }),
+      ]),
+    });
+
+    llm.getAllProviders.mockRejectedValueOnce(new Error('LLM_CONFIGURATION_UNAVAILABLE'));
+    const unavailable = await checkStatusTool.handler({ test_llm: true });
+    expect(unavailable.data).toMatchObject({
+      overall: 'degraded',
+      services: expect.arrayContaining([
+        expect.objectContaining({ name: 'LLM 服务', status: 'unknown' }),
+      ]),
+    });
+  });
+
+  it('reports healthy on-demand status for idle active instances when on-demand probe succeeds', async () => {
+    db.getAllInstances.mockResolvedValue([
+      instanceRow({ id: 11, name: '核心业务库', tags: ['core'] }),
+      instanceRow({ id: 12, name: '分析库', db_type: 'postgresql', port: 5432, tags: [] }),
+    ]);
+    db.getAllConnections.mockReturnValue([]);
+
+    const result = await checkStatusTool.handler({ test_db_connections: true });
+    expect(db.withConnection).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({
+      status: 'success',
+      data: {
+        overall: 'healthy',
+        services: expect.arrayContaining([
+          expect.objectContaining({ name: '平台数据库', status: 'running', critical: true }),
+          expect.objectContaining({ name: '核心业务库 (MYSQL)', status: 'on_demand', connectionMode: 'on_demand', critical: true }),
+          expect.objectContaining({ name: '分析库 (POSTGRESQL)', status: 'on_demand', connectionMode: 'on_demand', critical: false }),
+        ]),
+      },
+    });
+    const report = String((result.details as { report?: string })?.report ?? '');
+    expect(report).toContain('核心业务库 (MYSQL): 按需就绪');
+    expect(report).not.toContain('未建立连接');
+    expect(report).not.toMatch(/: (running|on_demand|stopped|error|unknown)\b/);
+  });
+
+  it('reports honest error when an on-demand database probe fails or times out without leaking credentials', async () => {
+    db.getAllInstances.mockResolvedValue([instanceRow({ id: 11, name: '核心业务库', tags: ['core'] })]);
+    db.withConnection.mockResolvedValueOnce(null);
+
+    const failed = await checkStatusTool.handler({ test_db_connections: true });
+    expect(failed).toMatchObject({
+      status: 'warning',
+      data: {
+        overall: 'unhealthy',
+        services: expect.arrayContaining([
+          expect.objectContaining({ name: '核心业务库 (MYSQL)', status: 'error', connectionMode: 'on_demand', error: '按需连接探测失败' }),
+        ]),
+      },
+    });
+
+    vi.useFakeTimers();
+    let observedSignal: AbortSignal | undefined;
+    db.getAllInstances.mockResolvedValue([instanceRow({ id: 12, name: '报表库', tags: [] })]);
+    db.withConnection.mockImplementationOnce((_id, _fn, options) => {
+      observedSignal = (options as { signal?: AbortSignal } | undefined)?.signal;
+      return new Promise(() => {});
+    });
+    const pending = checkStatusTool.handler({ test_db_connections: true });
+    await vi.advanceTimersByTimeAsync(5000);
+    const timedOut = await pending;
+    expect(observedSignal?.aborted).toBe(true);
+    expect(timedOut.data).toMatchObject({
+      overall: 'degraded',
+      services: expect.arrayContaining([
+        expect.objectContaining({ name: '报表库 (MYSQL)', status: 'error', error: '按需连接探测超时' }),
+      ]),
+    });
+  });
+
+  it('reports unknown instead of error for missing credentials or unsupported types in on-demand mode', async () => {
+    db.getAllInstances.mockResolvedValue([
+      instanceRow({ id: 13, name: '待配密库', password_encrypted: '', tags: [] }),
+      instanceRow({ id: 14, name: '历史文档库', db_type: 'mongodb', port: 27017, tags: [] }),
+    ]);
+    const result = await checkStatusTool.handler({ test_db_connections: true });
+    expect(db.withConnection).not.toHaveBeenCalled();
+    expect(result.data).toMatchObject({
+      services: expect.arrayContaining([
+        expect.objectContaining({ name: '待配密库 (MYSQL)', status: 'unknown', error: expect.stringContaining('凭据') }),
+        expect.objectContaining({ name: '历史文档库 (MONGODB)', status: 'unknown', error: expect.stringContaining('暂不支持') }),
+      ]),
+    });
   });
 });

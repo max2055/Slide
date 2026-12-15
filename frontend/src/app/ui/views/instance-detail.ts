@@ -14,12 +14,13 @@ import { LitElement, html, css, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { repeat } from 'lit/directives/repeat.js';
 import { icons } from "../../../icons.js";
-import "../components/metric-chart.js";
 import "../components/app-badge.js";
 import "../components/app-card.js";
 import "../components/app-dialog.js";
 import "../components/app-empty-state.js";
 import "../components/instance-diagnosis-modal.js";
+import { showToast } from "../components/app-toast-container.js";
+import { InvestigationApiError, investigationErrorText } from "../controllers/investigation-api.ts";
 import "./ai-analysis-result.js";
 import "./schema-management.ts";
 import "./index-management.ts";
@@ -169,7 +170,6 @@ export class InstanceDetailPage extends LitElement {
   @state() private performanceSection: 'topsql' | 'sessions' = 'topsql';
   @state() private logAvailability?: LogAvailability;
   @state() private logAvailabilityError: '' | 'forbidden' | 'read-failed' = '';
-  @state() private savedCapacityOpen = false;
   private logAvailabilityRequest = 0;
   @state() private storageSection: 'capacity' = 'capacity';
   @state() private diagnosisSection: 'health' | 'diagnosis' = 'health';
@@ -180,9 +180,7 @@ export class InstanceDetailPage extends LitElement {
   @state() private capacity: CapacityInfo | null = null;
   @state() private capacityLoading = false;
   @state() private capacityError = '';
-  @state() private capacityHistoryError = '';
   private capacityRequest = 0;
-  @state() private capHistory: { time: string[]; size: number[] } = { time: [], size: [] };
   @state() private lastUpdated: Date | null = null;
   @state() private detailReadError = '';
   private monitoringRequest = 0;
@@ -211,10 +209,11 @@ export class InstanceDetailPage extends LitElement {
   };
   private _resetEvidence() {
     ++this.capacityRequest; ++this.diagnosisHistoryRequest; ++this.logAvailabilityRequest;
-    this.logAvailability = undefined; this.logAvailabilityError = ''; this.savedCapacityOpen = false;
-    this.capacityLoading = false; this.capacityError = ''; this.capacityHistoryError = '';
+    this.logAvailability = undefined; this.logAvailabilityError = '';
+    this.capacityLoading = false; this.capacityError = '';
     this.diagnosisHistoryLoading = false; this.diagnosisHistoryError = '';
-    this.capacity = null; this.capHistory = { time: [], size: [] };
+    this.capacity = null;
+    this.diagnosisSubmitting = false; this.diagnosisStartError = '';
     this._stopDiagnosisPolling(); this.diagnosisHistory = []; this.diagnosisResult = null;
     this.diagnosisStatus = 'idle'; this.diagnosisError = null;
     this.activeDiagnosisRecord = null; this.diagnosisExecutionTrace = null; this.showDiagnosisModal = false;
@@ -234,12 +233,13 @@ export class InstanceDetailPage extends LitElement {
   private queryRequests = { topsql: 0, sessions: 0 };
   private queryExpiryTimers: Partial<Record<'topsql' | 'sessions', ReturnType<typeof setTimeout>>> = {};
   private readonly QUERY_MAX_AGE = 60_000;
+  @state() private diagnosisSubmitting = false;
+  @state() private diagnosisStartError = '';
   @state() private diagnosisStatus: "idle"|"running"|"completed"|"failed"|"unknown"|"pending_confirmation" = "idle";
   @state() private diagnosisTaskId: number | null = null;
   @state() private diagnosisChecking = false;
   @state() private diagnosisResult: any = null;
   @state() private diagnosisError: string | null = null;
-  @state() private showDiagnosisResult = false;
   @state() private diagnosisHistory: any[] = [];
   @state() private diagnosisHistoryLoading = false;
   @state() private diagnosisHistoryError = '';
@@ -577,31 +577,79 @@ export class InstanceDetailPage extends LitElement {
       读取时间：${new Date(read.readAt!).toLocaleString('zh-CN')}（非最近采集时间）</p>`;
   }
 
+  private _createIdempotencyKey(): string {
+    if (typeof globalThis.crypto?.randomUUID === "function") {
+      return globalThis.crypto.randomUUID();
+    }
+    if (typeof globalThis.crypto?.getRandomValues === "function") {
+      const bytes = new Uint8Array(16);
+      globalThis.crypto.getRandomValues(bytes);
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    }
+    return `diag-${this.instanceId ?? 0}-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+  }
+
+  private _investigationWorkbenchHref(investigationId: string): string {
+    const pathname = location.pathname.replace(/\/$/, "");
+    const basePath = pathname.endsWith("/instance-detail")
+      ? pathname.slice(0, -"/instance-detail".length)
+      : "";
+    return `${basePath}/workbench?investigation=${encodeURIComponent(investigationId)}`;
+  }
+
   // ---- Diagnosis (routed to formal Investigations) ----
   private async _startDiagnosis() {
-    if (!this.instanceId || this.diagnosisStatus === "running") return;
+    if (!this.instanceId || this.diagnosisSubmitting) return;
+    const instanceId = this.instanceId;
     const version = this.contextVersion;
+    const current = () => version === this.contextVersion && instanceId === this.instanceId;
+    this.diagnosisSubmitting = true;
+    this.diagnosisStartError = "";
     try {
-      const label = this.instance?.name || `实例 #${this.instanceId}`;
+      const label = this.instance?.name || `实例 #${instanceId}`;
       const res = await authFetch("/api/investigations", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": this._createIdempotencyKey(),
+        },
         body: JSON.stringify({
-          title: `${label} 故障诊断调查`,
-          goal: `对数据库实例 ${label}（ID: ${this.instanceId}）执行全面健康检查与根因排查`,
-          profile_id: "ops",
-          resources: [{ type: "instance", id: this.instanceId }],
-          start_execution: true,
+          title: `${label} 故障诊断调查`.slice(0, 200),
+          goal: `对数据库实例 ${label}（ID: ${instanceId}）执行全面健康检查与根因排查`.slice(0, 2000),
+          profileId: "ops",
+          subject: { kind: "resource", resource: { type: "instance", id: instanceId } },
+          resourceRefs: [{ type: "instance", id: instanceId, role: "primary" }],
         }),
       });
-      const data = await res.json();
-      if (version !== this.contextVersion) return;
-      if (!res.ok) throw new Error(data?.message || data?.error || "发起正式调查失败");
-      const investigationId = data?.id ?? data?.investigation?.id;
-      window.dispatchEvent(new CustomEvent("slide-navigate", {
-        detail: { tab: "investigations", investigationId },
-      }));
-    } catch (err: any) { if (version !== this.contextVersion) return; this.diagnosisStatus = "failed"; this.diagnosisError = err.message || "发起正式调查失败"; this.showDiagnosisResult = true; this.showDiagnosisModal = true; }
+      const data = await res.json().catch(() => null);
+      if (!current()) return;
+      if (!res.ok) {
+        const code = typeof data?.error === "string" && data.error.trim() ? data.error.trim() : `HTTP_${res.status}`;
+        const detail = typeof data?.detail === "string" && data.detail.trim() ? data.detail.trim() : undefined;
+        const message = typeof data?.message === "string" && data.message.trim()
+          ? data.message.trim()
+          : investigationErrorText(new InvestigationApiError(res.status, code, detail));
+        throw new Error(message);
+      }
+      const rawId = data?.id ?? data?.investigationId ?? data?.investigation?.id;
+      const investigationId = typeof rawId === "string" ? rawId.trim() : "";
+      if (!investigationId) {
+        throw new Error("发起正式调查失败：未返回调查标识");
+      }
+      const targetHref = this._investigationWorkbenchHref(investigationId);
+      window.history.pushState({}, "", targetHref);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    } catch (err: unknown) {
+      if (!current()) return;
+      const message = err instanceof Error && err.message ? err.message : "发起正式调查失败，请稍后重试";
+      this.diagnosisStartError = message;
+      showToast(message, "error");
+    } finally {
+      if (current()) this.diagnosisSubmitting = false;
+    }
   }
   private async _checkDiagnosisStatus(analysisId = this.diagnosisTaskId) {
     if (!analysisId || this.diagnosisChecking) return;
@@ -744,50 +792,31 @@ export class InstanceDetailPage extends LitElement {
     if (!this.instanceId) return;
     const request = ++this.capacityRequest, version = this.contextVersion, instanceId = this.instanceId;
     const current = () => request === this.capacityRequest && version === this.contextVersion && instanceId === this.instanceId;
-    this.capacity = null; this.capHistory = { time: [], size: [] };
-    this.capacityError = ''; this.capacityHistoryError = ''; this.capacityLoading = true;
-    await Promise.all([
-      (async () => {
-        try {
-          const response = await authFetch(`/api/database/instances/${instanceId}/capacity`, { refreshAccess });
-          if (!response.ok) {
-            const failure = await response.json().catch(() => null);
-            if (!current()) return;
-            const code = failure?.code ?? failure?.error;
-            this.capacityError = code === 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE' ? 'Slide 诊断连接未建立'
-              : code === 'SOURCE_PERMISSION_DENIED' ? '数据库账号无权读取容量明细'
-              : code === 'SOURCE_NOT_BOUND' ? '未关联监控任务'
-              : code === 'SOURCE_NOT_COLLECTED' ? '监控未采集容量'
-              : code === 'SOURCE_STALE' ? '容量样本已过期'
-              : code === 'SOURCE_UNAVAILABLE' ? '数据库容量统计来源未就绪'
-              : [401, 403].includes(response.status) ? '无权读取容量明细'
-              : `容量读取失败（HTTP ${response.status}）`;
-            return;
-          }
-          const data = await response.json();
-          if (current()) this.capacity = data;
-        } catch (error) {
-          if (current()) this.capacityError = error instanceof Error && error.message.startsWith('容量读取失败') ? error.message : '容量读取失败，请检查网络或服务状态。';
-        }
-      })(),
-      (async () => {
-        try {
-          const response = await authFetch(`/api/database/instances/${instanceId}/capacity/history?hours=168`, { refreshAccess });
-          if (!response.ok) throw new Error(`容量历史读取失败（HTTP ${response.status}）`);
-          const data = await response.json();
-          if (!Array.isArray(data?.history) || !data.history.every((row: any) => typeof row?.recorded_at === 'string' && Number.isFinite(row.total_size_gb))) {
-            throw new Error('容量历史读取失败，返回的数据格式异常。');
-          }
-          if (current()) this.capHistory = {
-            time: data.history.map((x: any) => x.recorded_at.substring(0, 16)),
-            size: data.history.map((x: any) => x.total_size_gb),
-          };
-        } catch (error) {
-          if (current()) this.capacityHistoryError = error instanceof Error && error.message.startsWith('容量历史读取失败') ? error.message : '容量历史读取失败，请检查网络或服务状态。';
-        }
-      })(),
-    ]);
-    if (current()) this.capacityLoading = false;
+    this.capacity = null;
+    this.capacityError = ''; this.capacityLoading = true;
+    try {
+      const response = await authFetch(`/api/database/instances/${instanceId}/capacity`, { refreshAccess });
+      if (!response.ok) {
+        const failure = await response.json().catch(() => null);
+        if (!current()) return;
+        const code = failure?.code ?? failure?.error;
+        this.capacityError = code === 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE' ? 'Slide 诊断连接未建立'
+          : code === 'SOURCE_PERMISSION_DENIED' ? '数据库账号无权读取容量明细'
+          : code === 'SOURCE_NOT_BOUND' ? '未关联监控任务'
+          : code === 'SOURCE_NOT_COLLECTED' ? '监控未采集容量'
+          : code === 'SOURCE_STALE' ? '容量样本已过期'
+          : code === 'SOURCE_UNAVAILABLE' ? '数据库容量统计来源未就绪'
+          : [401, 403].includes(response.status) ? '无权读取容量明细'
+          : `容量读取失败（HTTP ${response.status}）`;
+        return;
+      }
+      const data = await response.json();
+      if (current()) this.capacity = data;
+    } catch (error) {
+      if (current()) this.capacityError = error instanceof Error && error.message.startsWith('容量读取失败') ? error.message : '容量读取失败，请检查网络或服务状态。';
+    } finally {
+      if (current()) this.capacityLoading = false;
+    }
   }
   private async loadDiagnosisHistory(refreshAccess = true) {
     if (!this.instanceId) return;
@@ -881,11 +910,10 @@ export class InstanceDetailPage extends LitElement {
             </div>
             <div class="rd-actions">
               ${this.detailReadError ? html`<span class="rd-status-note" role="alert">${this.detailReadError}</span>` : nothing}
-              <button class="btn" @click=${() => { this.showDiagnosisModal = true; if (this.diagnosisStatus === "idle") this._startDiagnosis(); }}
-                style="${this.diagnosisStatus === "running" || this.diagnosisStatus === "pending_confirmation" ? "border-color:var(--warn);color:var(--warn);" : ""}">
-                ${this.diagnosisStatus === "running" ? html`${icons['loader']} 诊断中...`
-                  : this.diagnosisStatus === "pending_confirmation" ? html`${icons['activity']} 诊断结果待确认`
-                  : html`${icons['activity']} 一键诊断`}
+              ${this.diagnosisStartError ? html`<span class="rd-status-note" role="alert">${this.diagnosisStartError}</span>` : nothing}
+              <button type="button" class="btn" aria-busy=${String(this.diagnosisSubmitting)} ?disabled=${this.diagnosisSubmitting}
+                @click=${() => void this._startDiagnosis()}>
+                ${this.diagnosisSubmitting ? html`${icons['loader']} 发起诊断中...` : html`${icons['activity']} 一键诊断`}
               </button>
               <button aria-busy=${String(this.isRefreshing)} title=${`详情读取时间：${this._formatTimeAgo(this.lastUpdated)}`} class="btn btn-refresh" @click=${this._manualRefresh} ?disabled=${this.isRefreshing}>刷新</button>
             </div>
@@ -923,7 +951,7 @@ export class InstanceDetailPage extends LitElement {
           .taskId=${this.diagnosisTaskId}
           .error=${this.diagnosisError}
           @close=${this._closeDiagnosisModal}
-          @request-diagnosis=${this._startDiagnosis}
+          @request-diagnosis=${() => { this._closeDiagnosisModal(); void this._startDiagnosis(); }}
           @check-diagnosis-status=${() => void this._checkDiagnosisStatus()}
           @continue-in-chat=${this._continueInChat}
         ></instance-diagnosis-modal>
@@ -1070,16 +1098,12 @@ export class InstanceDetailPage extends LitElement {
 
   private _renderCapacity() {
     if (this.capacityLoading) return html`<app-card><div role="status">容量加载中...</div></app-card>`;
-    const errors = html`${this.capacityError || this.capacityHistoryError ? html`<app-card><div role="alert"><p>${this.capacityError}</p><p>${this.capacityHistoryError}</p><button class="btn btn-refresh" @click=${() => this.loadCapacity()}>重试容量读取</button></div></app-card>` : nothing}`;
-    const history = this.capHistory.time.length > 0
-      ? html`<metric-chart title="历史容量采样（过去7天，非当前读取）" height="220px" yAxisLabel="GiB" .timeData=${this.capHistory.time} .series=${[{ name: "容量", data: this.capHistory.size, color: "var(--accent)" }]}></metric-chart><div style="height:16px"></div>`
-      : this.capacityHistoryError ? nothing : html`<p class="overview-note">过去 7 天没有已保存的容量样本。</p>`;
-    const capacityHistory = this.hertzbeatBound ? html`
-      <p class="overview-note"><button class="btn btn-sm" @click=${() => this._setTab('history')}>查看历史趋势</button></p>
-      <details .open=${this.savedCapacityOpen} @toggle=${(event: Event) => { this.savedCapacityOpen = (event.target as HTMLDetailsElement).open; }}>
-        <summary>Slide 已保存的容量历史（GiB）</summary>
-        ${history}
-      </details>` : history;
+    const errors = this.capacityError
+      ? html`<app-card><div role="alert"><p>${this.capacityError}</p><button class="btn btn-refresh" @click=${() => this.loadCapacity()}>重试容量读取</button></div></app-card>`
+      : nothing;
+    const capacityHistory = this.hertzbeatBound
+      ? html`<p class="overview-note" role="status">旧版 Slide 容量历史采样已随 HertzBeat 监控切换退役，历史容量趋势请在「历史趋势」页签查看。 <button type="button" class="btn btn-sm" @click=${() => this._setTab('history')}>查看历史趋势</button></p>`
+      : html`<p class="overview-note" role="status">旧版 Slide 容量历史采样已随 HertzBeat 监控切换退役；关联 HertzBeat 监控任务后可在「历史趋势」页签查看历史容量趋势。</p>`;
     if (!this.capacity) return html`${errors}${capacityHistory}${this.capacityError ? nothing : html`<app-card><app-empty-state title="暂无容量数据" description="容量接口未返回数据"></app-empty-state></app-card>`}`;
     const cap = this.capacity;
     return html`

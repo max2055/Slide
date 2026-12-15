@@ -125,4 +125,33 @@ describe('evidence query runtime types', () => {
     ]);
     expect(f.observations).not.toHaveBeenCalled();
   });
+
+  it('accepts HertzBeat-sourced observations with hyphenated metricIds and surfaces HertzBeat outages as OBSERVATIONS_UNAVAILABLE', async () => {
+    const execute = vi.fn(async () => [[], []]);
+    const store = new EvidenceStore(() => ({ execute }));
+    const observations = vi.fn(async () => [{
+      resource: ref,
+      metricId: 'postgresql.connections.by-database',
+      dimensions: { db_name: 'appdb' },
+      value: 14,
+      source: 'hertzbeat',
+      quality: 'good' as const,
+      observedAt: new Date('2026-09-08T00:09:00.000Z'),
+      validUntil: new Date('2026-09-08T00:12:00.000Z'),
+    }]);
+    const service = new EvidenceService(store, observations, () => now);
+    const ok = await service.getBundle(actor, ref);
+    expect(ok.facts).toHaveLength(1);
+    expect(ok.facts[0]).toMatchObject({
+      source: 'hertzbeat',
+      dimensions: { db_name: 'appdb' },
+      payload: { metricId: 'postgresql.connections.by-database', value: 14 },
+    });
+    expect(ok.gaps).toEqual([]);
+
+    observations.mockRejectedValueOnce(new Error('HERTZBEAT_MONITORING_UNAVAILABLE'));
+    const unavailable = await service.getBundle(actor, ref);
+    expect(unavailable.facts).toEqual([]);
+    expect(unavailable.gaps).toContain('OBSERVATIONS_UNAVAILABLE');
+  });
 });

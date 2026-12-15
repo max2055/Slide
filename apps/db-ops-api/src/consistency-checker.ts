@@ -1,38 +1,24 @@
 /**
  * Consistency Checker — cross-table integrity checks for system health monitoring.
- * Provides the shared detailed health snapshot (10 checks + readiness + resource truth).
+ * Provides the shared detailed health snapshot (HertzBeat monitoring truth + platform checks + readiness).
  */
 import { dbConnection } from './db-connection';
 import * as net from 'net';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { aggregateHealth, statusFromCounts, type HealthDimension, type HealthTruth } from './health-truth.js';
 import { withTimeout } from './promise-timeout.js';
+import { readHertzBeatBindings, type HertzBeatBinding } from './monitoring/hertzbeat/bindings.js';
+import type { HertzBeatMonitoringSummaryItem } from './monitoring/hertzbeat/contract.js';
+import { readHertzBeatSyncObservation } from './monitoring/hertzbeat/events-sync.js';
+import { platformManagedBindings } from './monitoring/hertzbeat/managed-bindings.js';
+import { createHertzBeatMetricReader } from './monitoring/hertzbeat/metrics.js';
+import { hasHertzBeatResourceEndpoint } from './monitoring/hertzbeat/resource-access.js';
+import { createHertzBeatReader, readHertzBeatConnection, type HertzBeatConnection } from './monitoring/hertzbeat/transport.js';
 
 const queryTimeoutMs = 2_000;
 const queryTimeoutMessage = '数据库检查超时';
-const freshnessWindowMs = 10 * 60_000;
-
-// Seek backward from the newest publication of each series instead of
-// aggregating every observation in retained history. Keep the observation's
-// primary key usable across mixed publication/observation collations.
-const latestFormalPublications = (recentOnly = false) => `
-  FROM metric_rollout r
-  JOIN metric_policy_bindings b ON b.resource_key = CONCAT(r.resource_type, ':', r.resource_id)
-    AND JSON_EXTRACT(b.payload, '$.binding.revision') = r.published_revision
-  JOIN LATERAL (
-    SELECT p.observed_at
-    FROM metric_publications p
-    STRAIGHT_JOIN metric_observations o
-      ON o.id = CONVERT(p.observation_id USING ascii) COLLATE ascii_bin
-      AND CAST(o.id AS BINARY) = CAST(p.observation_id AS BINARY)
-    WHERE p.series_hash = r.series_hash AND p.generation = r.generation
-      ${recentOnly ? 'AND p.observed_at >= ?' : ''}
-      AND JSON_EXTRACT(o.payload, '$.versions.config_revision') = r.published_revision
-    ORDER BY p.observed_at DESC
-    LIMIT 1
-  ) latest ON TRUE
-  WHERE r.source = 'semantic' AND r.read_mode = 'semantic' AND r.applied_revision = r.published_revision
-`;
+const hertzBeatSummaryBudgetMs = 5_000;
+const hertzBeatConcurrency = 4;
 
 // ── Types ────────────────────────────────────────────────
 
@@ -68,11 +54,88 @@ export interface HealthOverview extends ConsistencyResponse {
   truth: HealthTruth;
 }
 
+type HertzBeatSummarySnapshot = Pick<HertzBeatMonitoringSummaryItem, 'task' | 'sample' | 'sampleAt'>;
+type ResourceMonitoringState = {
+  type: 'instance' | 'server';
+  id: number;
+  task: HertzBeatSummarySnapshot['task'] | 'unbound';
+  sample: HertzBeatSummarySnapshot['sample'];
+  sampleAt: number | null;
+};
+
+export interface ConsistencyCheckerHertzBeatDeps {
+  readConnection?: () => HertzBeatConnection | undefined;
+  readStaticBindings?: () => readonly HertzBeatBinding[];
+  readBindings?: (pool: Pool, sourceId: string) => Promise<readonly HertzBeatBinding[]>;
+  endpointMatches?: (binding: HertzBeatBinding, pool: Pool) => Promise<boolean>;
+  readMonitoringSummary?: (
+    connection: HertzBeatConnection,
+    binding: HertzBeatBinding,
+    signal?: AbortSignal,
+  ) => Promise<HertzBeatSummarySnapshot>;
+  readAlertSync?: (
+    pool: Pool,
+    sourceId: string,
+    now?: number,
+  ) => Promise<Awaited<ReturnType<typeof readHertzBeatSyncObservation>>>;
+  now?: () => number;
+}
+
+async function mapBounded<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  mapper: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      results[index] = await mapper(items[index]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+  return results;
+}
+
 // ── ConsistencyChecker ───────────────────────────────────
 
 export class ConsistencyChecker {
   private overviewCache: { value: HealthOverview; expiresAt: number } | null = null;
   private overviewInFlight: Promise<HealthOverview> | null = null;
+  private readonly now: () => number;
+  private readonly hertzBeat: Required<Omit<ConsistencyCheckerHertzBeatDeps, 'now'>>;
+
+  constructor(deps: ConsistencyCheckerHertzBeatDeps = {}) {
+    this.now = deps.now ?? (() => Date.now());
+    this.hertzBeat = {
+      readConnection: deps.readConnection ?? (() => readHertzBeatConnection()),
+      readStaticBindings: deps.readStaticBindings ?? (() => readHertzBeatBindings()),
+      readBindings: deps.readBindings ?? (async (pool, sourceId) => {
+        const executor = { execute: (sql: string) => this.execute(pool, sql) };
+        const bindings = await platformManagedBindings(this.hertzBeat.readStaticBindings(), executor);
+        return bindings.filter(binding => binding.sourceId === sourceId);
+      }),
+      endpointMatches: deps.endpointMatches ?? (async (binding, pool) => {
+        const executor = { execute: (sql: string, values: [number]) => this.execute(pool, sql, values) };
+        return hasHertzBeatResourceEndpoint(binding, executor);
+      }),
+      readMonitoringSummary: deps.readMonitoringSummary ?? (async (connection, binding, signal) => {
+        const timeout = AbortSignal.timeout(hertzBeatSummaryBudgetMs);
+        const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+        return createHertzBeatMetricReader(
+          createHertzBeatReader(connection, fetch, combined),
+          this.now,
+        ).monitoringSummary(binding);
+      }),
+      readAlertSync: deps.readAlertSync ?? (async (pool, sourceId, now) => {
+        const executor = {
+          execute: (sql: string, values?: Array<string | number | Date>) => this.execute(pool, sql, values),
+        } as unknown as Pool;
+        return readHertzBeatSyncObservation(executor, sourceId, now);
+      }),
+    };
+  }
 
   private async execute(pool: Pool, sql: string, values: Array<string | number | Date> = []) {
     const expiresAt = performance.now() + queryTimeoutMs;
@@ -107,9 +170,10 @@ export class ConsistencyChecker {
       // Counts are unavailable, not zero healthy resources out of a known total.
       // Keep SQL/driver error text out of the response; the stable reason identifies
       // the failed observation without exposing query parameters or credentials.
+      const observedAt = new Date(this.now()).toISOString();
       const unknown = (): HealthDimension => ({
         status: 'unknown', numerator: 0, denominator: 0,
-        observedAt: new Date().toISOString(),
+        observedAt,
         reason: pool ? 'resource_health_query_failed' : 'database_pool_unavailable',
         failedRefs: [{ type: 'system', id: 'resource_health' }],
       });
@@ -130,47 +194,106 @@ export class ConsistencyChecker {
     return {
       status: connected ? 'healthy' : 'critical', numerator: connected ? 1 : 0, denominator: 1,
       failedRefs: connected ? [] : [{ type: 'system', id: 'mysql' }],
-      observedAt: new Date().toISOString(), reason: connected ? undefined : 'primary_database_unavailable',
+      observedAt: new Date(this.now()).toISOString(), reason: connected ? undefined : 'primary_database_unavailable',
     };
   }
 
   private async collectResourceHealthTruth(pool: NonNullable<ReturnType<typeof dbConnection.getPool>>): Promise<HealthTruth> {
-    // Resource truth needs to know whether a fresh observation exists. Older
-    // publications cannot change that answer and need not be visited.
-    const freshSince = new Date(Date.now() - freshnessWindowMs);
-    // Legacy rollout columns may use a different collation from this connection.
-    // Compare canonical resource IDs byte-for-byte; numeric coercion or padded
-    // text comparisons would incorrectly accept aliases such as "01" or "1 ".
     const [instances] = await this.execute(pool, `
-      SELECT di.id, di.health_status, MAX(mh.recorded_at) AS latest_metric
+      SELECT di.id
       FROM database_instances di
-      LEFT JOIN (
-        SELECT CAST(r.resource_id AS BINARY) AS resource_id, MAX(latest.observed_at) AS recorded_at
-        ${latestFormalPublications(true)} AND r.resource_type = 'instance'
-        GROUP BY CAST(r.resource_id AS BINARY)
-      ) mh ON mh.resource_id = CAST(di.id AS BINARY)
       WHERE di.status = 'active'
-      GROUP BY di.id, di.health_status
-    `, [freshSince]) as any;
+    `, []) as any;
     const [servers] = await this.execute(pool, `
-      SELECT s.id, s.status, MAX(sm.recorded_at) AS latest_metric
+      SELECT s.id
       FROM servers s
-      LEFT JOIN (
-        SELECT CAST(r.resource_id AS BINARY) AS resource_id, MAX(latest.observed_at) AS recorded_at
-        ${latestFormalPublications(true)} AND r.resource_type = 'server'
-        GROUP BY CAST(r.resource_id AS BINARY)
-      ) sm ON sm.resource_id = CAST(s.id AS BINARY)
       WHERE s.collection_enabled = 1
-      GROUP BY s.id, s.status
-    `, [freshSince]) as any;
-    const resources = [
-      ...instances.map((row: any) => ({ type: 'instance' as const, id: Number(row.id), available: row.health_status === 'healthy', fresh: this.isFresh(row.latest_metric, freshSince) })),
-      ...servers.map((row: any) => ({ type: 'server' as const, id: Number(row.id), available: row.status === 'online', fresh: this.isFresh(row.latest_metric, freshSince) })),
+    `, []) as any;
+
+    const resources: Array<{ type: 'instance' | 'server'; id: number }> = [
+      ...instances.map((row: any) => ({ type: 'instance' as const, id: Number(row.id) })),
+      ...servers.map((row: any) => ({ type: 'server' as const, id: Number(row.id) })),
     ];
-    const availability = this.resourceDimension(resources, 'available', 'managed_resource_unavailable');
-    const freshness = this.resourceDimension(resources, 'fresh', 'required_metric_stale_or_missing');
+
     const controlPlane = this.controlPlaneDimension();
     const workflow = await this.workflowDimension(pool);
+    const observedAt = new Date(this.now()).toISOString();
+
+    if (resources.length === 0) {
+      const empty: HealthDimension = {
+        status: 'unknown', numerator: 0, denominator: 0, failedRefs: [], observedAt,
+      };
+      return aggregateHealth({
+        controlPlane,
+        managedAvailability: empty,
+        dataFreshness: { ...empty },
+        workflow,
+      });
+    }
+
+    const connection = this.hertzBeat.readConnection();
+    if (!connection) {
+      const failedRefs = resources.map(({ type, id }) => ({ type, id }));
+      const unconfigured: HealthDimension = {
+        status: 'unknown', numerator: 0, denominator: resources.length,
+        failedRefs, observedAt, reason: 'hertzbeat_not_configured',
+      };
+      return aggregateHealth({
+        controlPlane,
+        managedAvailability: unconfigured,
+        dataFreshness: { ...unconfigured },
+        workflow,
+      });
+    }
+
+    let bindings: readonly HertzBeatBinding[];
+    try {
+      bindings = await this.hertzBeat.readBindings(pool, connection.sourceId);
+    } catch {
+      const failedRefs = resources.map(({ type, id }) => ({ type, id }));
+      const unavailable: HealthDimension = {
+        status: 'unknown', numerator: 0, denominator: resources.length,
+        failedRefs, observedAt, reason: 'hertzbeat_bindings_unavailable',
+      };
+      return aggregateHealth({
+        controlPlane,
+        managedAvailability: unavailable,
+        dataFreshness: { ...unavailable },
+        workflow,
+      });
+    }
+
+    const bindingByResource = new Map<string, HertzBeatBinding>();
+    for (const binding of bindings) {
+      if (binding.resourceKind === 'instance' || binding.resourceKind === 'server') {
+        bindingByResource.set(`${binding.resourceKind}:${binding.resourceId}`, binding);
+      }
+    }
+
+    const budget = AbortSignal.timeout(hertzBeatSummaryBudgetMs);
+    const states = await mapBounded(resources, hertzBeatConcurrency, async (resource): Promise<ResourceMonitoringState> => {
+      const binding = bindingByResource.get(`${resource.type}:${resource.id}`);
+      if (!binding) {
+        return { ...resource, task: 'unbound', sample: 'empty', sampleAt: null };
+      }
+      try {
+        const matched = await this.hertzBeat.endpointMatches(binding, pool);
+        if (!matched) {
+          return { ...resource, task: 'unbound', sample: 'empty', sampleAt: null };
+        }
+      } catch {
+        return { ...resource, task: 'unknown', sample: 'unknown', sampleAt: null };
+      }
+      try {
+        const snapshot = await this.hertzBeat.readMonitoringSummary(connection, binding, budget);
+        return { ...resource, task: snapshot.task, sample: snapshot.sample, sampleAt: snapshot.sampleAt };
+      } catch {
+        return { ...resource, task: 'unknown', sample: 'unknown', sampleAt: null };
+      }
+    });
+
+    const availability = this.hertzBeatAvailabilityDimension(states, observedAt);
+    const freshness = this.hertzBeatFreshnessDimension(states, observedAt);
     return aggregateHealth({
       controlPlane,
       managedAvailability: availability,
@@ -179,23 +302,92 @@ export class ConsistencyChecker {
     });
   }
 
-  private isFresh(value: unknown, freshSince: Date): boolean {
-    return Boolean(value) && new Date(value as string).getTime() >= freshSince.getTime();
+  private hertzBeatAvailabilityDimension(states: readonly ResourceMonitoringState[], observedAt: string): HealthDimension {
+    const good = states.filter(state => state.task === 'up').length;
+    const failedRefs = states.filter(state => state.task !== 'up').map(({ type, id }) => ({ type, id }));
+    if (failedRefs.length === 0) {
+      return { status: 'healthy', numerator: good, denominator: states.length, failedRefs, observedAt };
+    }
+    const confirmedFailure = states.some(state => state.task === 'down' || state.task === 'paused');
+    const hasUnknown = states.some(state => state.task === 'unknown');
+    const allUnbound = states.every(state => state.task === 'unbound');
+    if (confirmedFailure) {
+      return {
+        status: statusFromCounts(good, states.length),
+        numerator: good,
+        denominator: states.length,
+        failedRefs,
+        observedAt,
+        reason: 'managed_resource_unavailable',
+      };
+    }
+    return {
+      status: good === 0 ? 'unknown' : 'degraded',
+      numerator: good,
+      denominator: states.length,
+      failedRefs,
+      observedAt,
+      reason: allUnbound ? 'hertzbeat_monitor_unbound' : hasUnknown ? 'hertzbeat_monitoring_unavailable' : 'hertzbeat_monitor_unbound',
+    };
   }
-  private resourceDimension(resources: Array<{ type: 'instance' | 'server'; id: number; available: boolean; fresh: boolean }>, key: 'available' | 'fresh', reason: string): HealthDimension {
-    const good = resources.filter((resource) => resource[key]).length;
-    const failedRefs = resources.filter((resource) => !resource[key]).map(({ type, id }) => ({ type, id }));
-    return { status: statusFromCounts(good, resources.length), numerator: good, denominator: resources.length, failedRefs, observedAt: new Date().toISOString(), reason: failedRefs.length ? reason : undefined };
+
+  private hertzBeatFreshnessDimension(states: readonly ResourceMonitoringState[], observedAt: string): HealthDimension {
+    const good = states.filter(state => state.task !== 'unbound' && state.sample === 'fresh').length;
+    const failedRefs = states
+      .filter(state => !(state.task !== 'unbound' && state.sample === 'fresh'))
+      .map(({ type, id }) => ({ type, id }));
+    if (failedRefs.length === 0) {
+      return { status: 'healthy', numerator: good, denominator: states.length, failedRefs, observedAt };
+    }
+    const confirmedStaleOrEmpty = states.some(
+      state => state.task !== 'unbound' && (state.sample === 'stale' || state.sample === 'empty'),
+    );
+    const hasUnknown = states.some(state => state.task !== 'unbound' && state.sample === 'unknown');
+    const allUnbound = states.every(state => state.task === 'unbound');
+    if (confirmedStaleOrEmpty) {
+      return {
+        status: statusFromCounts(good, states.length),
+        numerator: good,
+        denominator: states.length,
+        failedRefs,
+        observedAt,
+        reason: 'required_metric_stale_or_missing',
+      };
+    }
+    return {
+      status: good === 0 ? 'unknown' : 'degraded',
+      numerator: good,
+      denominator: states.length,
+      failedRefs,
+      observedAt,
+      reason: allUnbound ? 'hertzbeat_monitor_unbound' : hasUnknown ? 'hertzbeat_monitoring_unavailable' : 'hertzbeat_monitor_unbound',
+    };
   }
+
   private async workflowDimension(pool: Pool): Promise<HealthDimension> {
     try {
       const [rows] = await this.execute(pool, `SELECT COUNT(*) AS failed FROM cron_job_logs WHERE status = 'error' AND started_at > NOW() - INTERVAL 15 MINUTE`);
       const failed = Number(rows[0]?.failed ?? 0);
-      return { status: failed ? 'degraded' : 'healthy', numerator: failed ? 0 : 1, denominator: 1, failedRefs: failed ? [{ type: 'system', id: 'cron_jobs' }] : [], observedAt: new Date().toISOString(), reason: failed ? 'recent_workflow_failures' : undefined };
+      return {
+        status: failed ? 'degraded' : 'healthy',
+        numerator: failed ? 0 : 1,
+        denominator: 1,
+        failedRefs: failed ? [{ type: 'system', id: 'cron_jobs' }] : [],
+        observedAt: new Date(this.now()).toISOString(),
+        reason: failed ? 'recent_workflow_failures' : undefined,
+      };
     } catch {
-      return { status: 'unknown', numerator: 0, denominator: 1, failedRefs: [{ type: 'system', id: 'workflow' }], observedAt: new Date().toISOString(), reason: 'workflow_state_unavailable' };
+      return {
+        status: 'unknown',
+        numerator: 0,
+        denominator: 1,
+        failedRefs: [{ type: 'system', id: 'workflow' }],
+        observedAt: new Date(this.now()).toISOString(),
+        reason: 'workflow_state_unavailable',
+      };
     }
   }
+
   // ── Safe wrapper ─────────────────────────────────────
 
   async _checkSafe(
@@ -226,7 +418,7 @@ export class ConsistencyChecker {
     if (!pool) throw new Error('数据库未连接');
 
     const [rows] = await this.execute(pool,
-      'SELECT COUNT(*) as active_count, COALESCE(SUM(data_size_gb), 0) as total_data_size FROM database_instances WHERE status = ?',
+      'SELECT COUNT(*) as active_count FROM database_instances WHERE status = ?',
       ['active'],
     ) as any;
 
@@ -252,231 +444,277 @@ export class ConsistencyChecker {
     };
   }
 
-  // ── 2. Capacity sum match ────────────────────────────
+  // ── 2. HertzBeat binding integrity ───────────────────
 
-  async _checkCapacitySumMatch(): Promise<ConsistencyCheck> {
+  async _checkHertzBeatBindingIntegrity(): Promise<ConsistencyCheck> {
     const pool = dbConnection.getPool();
     if (!pool) throw new Error('数据库未连接');
 
-    const [instRows] = await this.execute(pool,
-      'SELECT COALESCE(SUM(data_size_gb), 0) as inst_total FROM database_instances',
-      [],
-    ) as any;
-    const instTotal = Number(instRows[0]?.inst_total || 0);
+    const [managedRows] = await this.execute(pool, `
+      SELECT m.instance_id, m.source_id, m.state, m.monitor_id,
+             (m.binding IS NOT NULL) AS has_binding,
+             di.id AS live_instance_id, di.lifecycle_state
+      FROM hertzbeat_managed_monitors m
+      LEFT JOIN database_instances di ON di.id = m.instance_id
+    `, []) as any;
 
-    // Get per-instance capacity vs DB record
-    const [perInst] = await this.execute(pool,
-      `SELECT di.id, di.name, di.data_size_gb as inst_size,
-              COALESCE(ch.total_size_gb, -1) as cap_size,
-              ch.recorded_at as cap_ts
-       FROM database_instances di
-       LEFT JOIN (
-         SELECT ch1.instance_id, ch1.total_size_gb, ch1.recorded_at
-         FROM capacity_history ch1
-         INNER JOIN (
-           SELECT instance_id, MAX(recorded_at) as max_ts
-           FROM capacity_history GROUP BY instance_id
-         ) latest ON ch1.instance_id = latest.instance_id AND ch1.recorded_at = latest.max_ts
-       ) ch ON di.id = ch.instance_id`,
-      [],
-    ) as any;
+    const stuck: Array<{ instance_id: number; state: string }> = [];
+    const brokenActive: Array<{ instance_id: number; monitor_id: number | null; has_binding: boolean }> = [];
+    const orphaned: Array<{ instance_id: number; state: string; lifecycle_state: string | null }> = [];
 
-    // Capacity is stored to 0.01 GB precision; differences beyond that are real drift.
-    const toleranceGb = 0.01;
-    let capTotal = 0;
-    const gaps: { id: number; name: string; inst_size: number; cap_size: number; cap_ts: string | null }[] = [];
-    for (const r of perInst) {
-      const instSize = Number(r.inst_size || 0);
-      const capSize = Number(r.cap_size || 0);
-      if (r.cap_ts && capSize >= 0) {
-        capTotal += capSize;
-        if (Math.abs(instSize - capSize) > toleranceGb) {
-          gaps.push({ id: r.id, name: r.name, inst_size: instSize, cap_size: capSize, cap_ts: r.cap_ts });
-        }
-      } else {
-        gaps.push({ id: r.id, name: r.name, inst_size: instSize, cap_size: -1, cap_ts: null });
+    for (const row of managedRows) {
+      const instanceId = Number(row.instance_id);
+      const state = String(row.state ?? '');
+      const hasBinding = Boolean(row.has_binding);
+      const monitorId = row.monitor_id == null ? null : Number(row.monitor_id);
+      if (state === 'creating' || state === 'retiring') {
+        stuck.push({ instance_id: instanceId, state });
+      }
+      if (state === 'active' && (monitorId === null || !hasBinding)) {
+        brokenActive.push({ instance_id: instanceId, monitor_id: monitorId, has_binding: hasBinding });
+      }
+      if (state !== 'retired' && (row.live_instance_id == null || row.lifecycle_state !== 'available')) {
+        orphaned.push({ instance_id: instanceId, state, lifecycle_state: row.lifecycle_state ?? null });
       }
     }
 
-    const delta = Math.abs(instTotal - capTotal);
-    if (gaps.length === 0 && delta <= toleranceGb) {
+    const mismatchedStatic: Array<{ resourceKind: string; resourceId: number; monitorId: number }> = [];
+    const connection = this.hertzBeat.readConnection();
+    if (connection) {
+      const staticBindings = this.hertzBeat.readStaticBindings()
+        .filter(binding => binding.sourceId === connection.sourceId);
+      const checks = await mapBounded(staticBindings, hertzBeatConcurrency, async binding => {
+        try {
+          return { binding, matched: await this.hertzBeat.endpointMatches(binding, pool) };
+        } catch {
+          return { binding, matched: false };
+        }
+      });
+      for (const { binding, matched } of checks) {
+        if (!matched) {
+          mismatchedStatic.push({
+            resourceKind: binding.resourceKind,
+            resourceId: binding.resourceId,
+            monitorId: binding.monitorId,
+          });
+        }
+      }
+    }
+
+    if (brokenActive.length === 0 && orphaned.length === 0 && mismatchedStatic.length === 0 && stuck.length === 0) {
       return {
-        id: 'capacity_sum_match',
-        label: '容量数据一致性',
-        category: 'capacity',
+        id: 'hertzbeat_binding_integrity',
+        label: 'HertzBeat 监控绑定一致性',
+        category: 'platform',
         status: 'pass',
         severity: 'info',
-        summary: `实例总容量 ${instTotal.toFixed(1)}GB 与容量历史 ${capTotal.toFixed(1)}GB 一致`,
+        summary: 'HertzBeat 监控绑定状态一致，无悬空或异常记录',
       };
     }
-    if (gaps.length > 0) {
-      const gapDetails = gaps.map(g =>
-        `${g.name}: DB=${g.inst_size}GB, cap=${g.cap_size < 0 ? 'none' : g.cap_size + 'GB'}`).join('; ');
-      return {
-        id: 'capacity_sum_match',
-        label: '容量数据一致性',
-        category: 'capacity',
-        status: 'warn',
-        severity: 'minor',
-        summary: `${gaps.length} 个实例容量数据不一致`,
-        details: gaps,
-        recommendation: `运行容量采集或检查实例连接：${gapDetails}`,
-      };
-    }
+
+    const parts: string[] = [];
+    if (brokenActive.length > 0) parts.push(`${brokenActive.length} 个活跃受管监控缺少任务或绑定快照`);
+    if (orphaned.length > 0) parts.push(`${orphaned.length} 个受管监控关联的实例不可用`);
+    if (mismatchedStatic.length > 0) parts.push(`${mismatchedStatic.length} 个静态监控绑定与资源端点不匹配`);
+    if (stuck.length > 0) parts.push(`${stuck.length} 个受管监控处于创建/退役中间态`);
+
+    const hasMajor = brokenActive.length > 0 || orphaned.length > 0 || mismatchedStatic.length > 0;
     return {
-      id: 'capacity_sum_match',
-      label: '容量数据一致性',
-      category: 'capacity',
-      status: 'warn',
-      severity: 'minor',
-      summary: `实例总容量 ${instTotal.toFixed(1)}GB 与容量历史 ${capTotal.toFixed(1)}GB 偏差 ${delta.toFixed(1)}GB`,
-      recommendation: '检查容量采集是否正常运行',
+      id: 'hertzbeat_binding_integrity',
+      label: 'HertzBeat 监控绑定一致性',
+      category: 'platform',
+      status: hasMajor ? 'fail' : 'warn',
+      severity: hasMajor ? 'major' : 'minor',
+      summary: parts.join('；'),
+      details: {
+        broken_active: brokenActive,
+        orphaned,
+        mismatched_static: mismatchedStatic,
+        stuck,
+      },
+      recommendation: hasMajor
+        ? '请核对 HertzBeat 受管与静态监控绑定及目标资源端点配置'
+        : '请检查处于中间态的 HertzBeat 受管监控任务是否卡滞',
     };
   }
 
-  // ── 3. Metrics freshness ─────────────────────────────
+  // ── 3. HertzBeat metrics freshness ───────────────────
 
   async _checkMetricsFreshness(): Promise<ConsistencyCheck> {
     const pool = dbConnection.getPool();
     if (!pool) throw new Error('数据库未连接');
 
-    const now = Date.now();
-    const selectLatest = (recentOnly: boolean) => `SELECT MAX(latest.observed_at) AS latest ${latestFormalPublications(recentOnly)}`;
-    let [rows] = await this.execute(pool, selectLatest(true), [new Date(now - 60 * 60_000)]);
-    // Any accepted publication in the recent window is newer than everything
-    // outside it. Only an empty window needs the exact historical search.
-    if (!rows[0]?.latest) [rows] = await this.execute(pool, selectLatest(false));
-
-    const latest = rows[0]?.latest;
-    if (!latest) {
+    const connection = this.hertzBeat.readConnection();
+    if (!connection) {
       return {
         id: 'metrics_freshness',
-        label: '指标采集新鲜度',
-        category: 'metrics',
-        status: 'fail',
-        severity: 'info',
-        summary: '暂无指标数据（新系统）',
-        recommendation: '等待指标采集任务运行或手动触发采集',
-      };
-    }
-
-    const ageMs = now - new Date(latest).getTime();
-    const ageMin = ageMs / 60000;
-
-    if (ageMin <= 10) {
-      return {
-        id: 'metrics_freshness',
-        label: '指标采集新鲜度',
-        category: 'metrics',
-        status: 'pass',
-        severity: 'info',
-        summary: `最新指标 ${ageMin.toFixed(1)} 分钟前`,
-      };
-    }
-    if (ageMin <= 60) {
-      return {
-        id: 'metrics_freshness',
-        label: '指标采集新鲜度',
+        label: 'HertzBeat 指标采集新鲜度',
         category: 'metrics',
         status: 'warn',
         severity: 'minor',
-        summary: `最新指标 ${ageMin.toFixed(0)} 分钟前（超过 10 分钟阈值）`,
-        recommendation: '检查指标采集频率是否正常',
+        summary: 'HertzBeat 监控未配置，无法校验指标采集新鲜度',
+        recommendation: '请配置 HertzBeat 连接和资源监控绑定',
       };
     }
+
+    const bindings = await this.hertzBeat.readBindings(pool, connection.sourceId);
+    if (bindings.length === 0) {
+      return {
+        id: 'metrics_freshness',
+        label: 'HertzBeat 指标采集新鲜度',
+        category: 'metrics',
+        status: 'warn',
+        severity: 'minor',
+        summary: '暂无已绑定的 HertzBeat 监控任务',
+        recommendation: '请为纳管资源绑定 HertzBeat 监控任务',
+      };
+    }
+
+    const nowMs = this.now();
+    const budget = AbortSignal.timeout(hertzBeatSummaryBudgetMs);
+    const results = await mapBounded(bindings, hertzBeatConcurrency, async binding => {
+      try {
+        const snapshot = await this.hertzBeat.readMonitoringSummary(connection, binding, budget);
+        return { binding, ...snapshot };
+      } catch {
+        return { binding, task: 'unknown' as const, sample: 'unknown' as const, sampleAt: null };
+      }
+    });
+
+    const total = results.length;
+    const fresh = results.filter(r => r.sample === 'fresh').length;
+    const stale = results.filter(r => r.sample === 'stale').length;
+    const empty = results.filter(r => r.sample === 'empty').length;
+    const unknown = results.filter(r => r.sample === 'unknown').length;
+    const newestSampleAt = results.reduce<number | null>(
+      (latest, item) => item.sampleAt === null ? latest : latest === null ? item.sampleAt : Math.max(latest, item.sampleAt),
+      null,
+    );
+
+    const details = results.map(r => ({
+      resourceKind: r.binding.resourceKind,
+      resourceId: r.binding.resourceId,
+      monitorId: r.binding.monitorId,
+      task: r.task,
+      sample: r.sample,
+      sampleAt: r.sampleAt === null ? null : new Date(r.sampleAt).toISOString(),
+    }));
+
+    if (unknown === total) {
+      return {
+        id: 'metrics_freshness',
+        label: 'HertzBeat 指标采集新鲜度',
+        category: 'metrics',
+        status: 'fail',
+        severity: 'major',
+        summary: '无法确认 HertzBeat 监控样本新鲜度（上游不可达或状态未知）',
+        details,
+        recommendation: '请检查 HertzBeat 服务与监控读取代理状态',
+      };
+    }
+
+    if (fresh === total) {
+      const ageMin = newestSampleAt !== null ? Math.max(0, (nowMs - newestSampleAt) / 60_000) : null;
+      return {
+        id: 'metrics_freshness',
+        label: 'HertzBeat 指标采集新鲜度',
+        category: 'metrics',
+        status: 'pass',
+        severity: 'info',
+        summary: ageMin !== null
+          ? `HertzBeat 指标新鲜（${fresh}/${total} 个绑定，最新样本 ${ageMin.toFixed(1)} 分钟前）`
+          : `HertzBeat 指标新鲜（${fresh}/${total} 个绑定）`,
+      };
+    }
+
+    if (fresh > 0) {
+      return {
+        id: 'metrics_freshness',
+        label: 'HertzBeat 指标采集新鲜度',
+        category: 'metrics',
+        status: 'warn',
+        severity: 'minor',
+        summary: `${fresh}/${total} 个 HertzBeat 绑定样本新鲜（过期 ${stale}、无样本 ${empty}、未知 ${unknown}）`,
+        details,
+        recommendation: '请检查异常或滞后的 HertzBeat 监控任务及目标连通性',
+      };
+    }
+
     return {
       id: 'metrics_freshness',
-      label: '指标采集新鲜度',
+      label: 'HertzBeat 指标采集新鲜度',
       category: 'metrics',
       status: 'fail',
       severity: 'major',
-      summary: `最新指标 ${(ageMin / 60).toFixed(1)} 小时前`,
-      recommendation: '指标采集可能已停止，请检查采集服务',
+      summary: `0/${total} 个 HertzBeat 绑定存在新鲜样本（过期 ${stale}、无样本 ${empty}、未知 ${unknown}）`,
+      details,
+      recommendation: 'HertzBeat 指标采集可能已中断，请检查监控任务和上游采集服务',
     };
   }
 
-  // ── 4. Alert rule metric refs ────────────────────────
+  // ── 4. HertzBeat alert sync status ───────────────────
 
-  async _checkAlertRuleMetricRefs(): Promise<ConsistencyCheck> {
+  async _checkHertzBeatAlertSync(): Promise<ConsistencyCheck> {
     const pool = dbConnection.getPool();
     if (!pool) throw new Error('数据库未连接');
 
-    const [rows] = await this.execute(pool,
-      `SELECT ar.id, ar.name, ar.target_type, ar.metric_name
-       FROM alert_rules ar
-       LEFT JOIN metric_definitions md ON ar.metric_name = md.id AND ar.target_type = md.target_type
-       WHERE md.id IS NULL AND ar.metric_name IS NOT NULL`,
-      [],
-    ) as any;
-
-    const count = rows.length;
-    if (count === 0) {
+    const connection = this.hertzBeat.readConnection();
+    if (!connection) {
       return {
-        id: 'alert_rule_metric_refs',
-        label: '告警规则指标引用',
+        id: 'hertzbeat_alert_sync',
+        label: 'HertzBeat 告警同步状态',
+        category: 'alert',
+        status: 'warn',
+        severity: 'minor',
+        summary: 'HertzBeat 告警同步未配置',
+        recommendation: '请配置 HertzBeat 连接以启用告警同步',
+      };
+    }
+
+    const observation = await this.hertzBeat.readAlertSync(pool, connection.sourceId, this.now());
+    if (observation.upstreamStatus === 'fresh' && observation.scanStatus === 'complete') {
+      const lagSec = observation.lastSuccessAt !== null
+        ? Math.max(0, Math.round((observation.observedAt - observation.lastSuccessAt) / 1000))
+        : null;
+      return {
+        id: 'hertzbeat_alert_sync',
+        label: 'HertzBeat 告警同步状态',
         category: 'alert',
         status: 'pass',
         severity: 'info',
-        summary: '所有告警规则的指标引用均有效',
+        summary: lagSec !== null
+          ? `HertzBeat 告警同步正常（最近同步 ${lagSec} 秒前）`
+          : 'HertzBeat 告警同步正常',
+        details: observation,
       };
     }
-    return {
-      id: 'alert_rule_metric_refs',
-      label: '告警规则指标引用',
-      category: 'alert',
-      status: 'fail',
-      severity: 'major',
-      summary: `${count} 条告警规则引用了无效指标`,
-      details: rows.map((r: any) => ({ id: r.id, name: r.name, target_type: r.target_type, metric_name: r.metric_name })),
-      recommendation: '请修复告警规则中引用的无效指标名',
-    };
-  }
 
-  // ── 5. Event member status match ─────────────────────
-
-  async _checkEventMemberStatusMatch(): Promise<ConsistencyCheck> {
-    const pool = dbConnection.getPool();
-    if (!pool) throw new Error('数据库未连接');
-
-    const [rows] = await this.execute(pool,
-      `SELECT ae.id, ae.event_id, ae.title, ae.status as event_status, COUNT(aem.id) as open_members
-       FROM alert_events ae
-       JOIN alert_event_members aem ON ae.id = aem.event_id
-       JOIN alerts a ON aem.alert_id = a.id
-       WHERE ae.status IN (?, ?) AND a.status NOT IN (?, ?)
-       GROUP BY ae.id, ae.event_id, ae.title, ae.status`,
-      ['resolved', 'closed', 'resolved', 'closed'],
-    ) as any;
-
-    const count = rows.length;
-    if (count === 0) {
+    if (observation.upstreamStatus === 'stale') {
       return {
-        id: 'event_member_status_match',
-        label: '告警事件-成员状态一致',
+        id: 'hertzbeat_alert_sync',
+        label: 'HertzBeat 告警同步状态',
         category: 'alert',
-        status: 'pass',
-        severity: 'info',
-        summary: '所有告警事件与其成员告警状态一致',
+        status: 'warn',
+        severity: 'minor',
+        summary: `HertzBeat 告警同步滞后或全量扫描未完成（scan=${observation.scanStatus}）`,
+        details: observation,
+        recommendation: '请检查 HertzBeat 告警同步任务执行频率与上游延迟',
       };
     }
+
     return {
-      id: 'event_member_status_match',
-      label: '告警事件-成员状态一致',
+      id: 'hertzbeat_alert_sync',
+      label: 'HertzBeat 告警同步状态',
       category: 'alert',
       status: 'fail',
       severity: 'major',
-      summary: `${count} 个已关闭事件存在 open 状态的成员告警`,
-      details: rows.map((r: any) => ({
-        event_id: r.event_id,
-        title: r.title,
-        event_status: r.event_status,
-        open_members: r.open_members,
-      })),
-      recommendation: '请检查并修复已关闭事件中的成员告警状态',
+      summary: 'HertzBeat 告警同步异常或尚未成功同步',
+      details: observation,
+      recommendation: '请检查 HertzBeat 连接、读取凭据及告警同步日志',
     };
   }
 
-  // ── 6. RBAC orphan records ───────────────────────────
+  // ── 5. RBAC orphan records ───────────────────────────
 
   async _checkRbacOrphanRecords(): Promise<ConsistencyCheck> {
     const pool = dbConnection.getPool();
@@ -518,7 +756,7 @@ export class ConsistencyChecker {
     };
   }
 
-  // ── 7. Cron hung/stalled jobs ────────────────────────
+  // ── 6. Cron hung/stalled jobs ────────────────────────
 
   async _checkCronHungJobs(): Promise<ConsistencyCheck> {
     const pool = dbConnection.getPool();
@@ -573,7 +811,7 @@ export class ConsistencyChecker {
     };
   }
 
-  // ── 8. Chat session stats ────────────────────────────
+  // ── 7. Chat session stats ────────────────────────────
 
   async _checkChatSessionStats(): Promise<ConsistencyCheck> {
     const pool = dbConnection.getPool();
@@ -610,11 +848,11 @@ export class ConsistencyChecker {
           mismatches.push({
             session_id: r.session_id,
             stored_count: storedCount,
-          actual_count: actualCount,
-          stored_last_msg: r.stored_last_msg,
-          actual_last_msg: r.actual_last_msg,
-        });
-      }
+            actual_count: actualCount,
+            stored_last_msg: r.stored_last_msg,
+            actual_last_msg: r.actual_last_msg,
+          });
+        }
       }
     }
 
@@ -646,7 +884,7 @@ export class ConsistencyChecker {
     };
   }
 
-  // ── 9. Approval event integrity ──────────────────────
+  // ── 8. Approval event integrity ──────────────────────
 
   async _checkApprovalEventIntegrity(): Promise<ConsistencyCheck> {
     const pool = dbConnection.getPool();
@@ -706,7 +944,7 @@ export class ConsistencyChecker {
     };
   }
 
-  // ── 10. Notification closure ─────────────────────────
+  // ── 9. Notification closure ──────────────────────────
 
   async _checkNotificationClosure(): Promise<ConsistencyCheck> {
     const pool = dbConnection.getPool();
@@ -765,7 +1003,7 @@ export class ConsistencyChecker {
   }
 
   async healthOverview(force = false): Promise<HealthOverview> {
-    const now = Date.now();
+    const now = this.now();
     if (!force && this.overviewCache && this.overviewCache.expiresAt > now) {
       return this.overviewCache.value;
     }
@@ -774,7 +1012,7 @@ export class ConsistencyChecker {
     const request = Promise.all([this.runAllChecks(), this.resourceHealthTruth()])
       .then(([consistency, truth]) => {
         const value = { ...consistency, truth };
-        this.overviewCache = { value, expiresAt: Date.now() + 10_000 };
+        this.overviewCache = { value, expiresAt: this.now() + 10_000 };
         return value;
       })
       .finally(() => {
@@ -872,18 +1110,24 @@ export class ConsistencyChecker {
   async runPlatformChecks() {
     const checks = await Promise.all([
       this._checkSafe(() => this.checkPlatformDatabase(), 'platform_db_query', '平台库查询', 'platform'),
+      this._checkSafe(() => this._checkHertzBeatBindingIntegrity(), 'hertzbeat_binding_integrity', 'HertzBeat 监控绑定一致性', 'platform'),
       ...this.platformIntegrityChecks(),
     ]);
-    return { checkedAt: new Date().toISOString(), checks: checks.map(({ details: _details, ...check }) =>
-      check.summary.startsWith('检查异常:') ? { ...check, summary: '检查执行失败，请核对平台日志。' } : check) };
+    return {
+      checkedAt: new Date(this.now()).toISOString(),
+      checks: checks.map(({ details: _details, ...check }) =>
+        check.summary.startsWith('检查异常:') ? { ...check, summary: '检查执行失败，请核对平台日志。' } : check),
+    };
   }
 
   private async checkPlatformDatabase(): Promise<ConsistencyCheck> {
     const pool = dbConnection.getPool();
     if (!pool) throw new Error('PLATFORM_DATABASE_UNAVAILABLE');
     await this.execute(pool, 'SELECT 1');
-    return { id: 'platform_db_query', label: '平台库查询', category: 'platform',
-      status: 'pass', severity: 'info', summary: '平台库能执行查询。' };
+    return {
+      id: 'platform_db_query', label: '平台库查询', category: 'platform',
+      status: 'pass', severity: 'info', summary: '平台库能执行查询。',
+    };
   }
 
   private platformIntegrityChecks() {
@@ -899,10 +1143,9 @@ export class ConsistencyChecker {
   async runAllChecks(): Promise<ConsistencyResponse> {
     const checksInFlight = Promise.all([
       this._checkSafe(() => this._checkInstanceCountMatch(), 'instance_count_match', '活跃实例数量', 'instance'),
-      this._checkSafe(() => this._checkCapacitySumMatch(), 'capacity_sum_match', '容量数据一致性', 'capacity'),
-      this._checkSafe(() => this._checkMetricsFreshness(), 'metrics_freshness', '指标采集新鲜度', 'metrics'),
-      this._checkSafe(() => this._checkAlertRuleMetricRefs(), 'alert_rule_metric_refs', '告警规则指标引用', 'alert'),
-      this._checkSafe(() => this._checkEventMemberStatusMatch(), 'event_member_status_match', '告警事件-成员状态一致', 'alert'),
+      this._checkSafe(() => this._checkHertzBeatBindingIntegrity(), 'hertzbeat_binding_integrity', 'HertzBeat 监控绑定一致性', 'platform'),
+      this._checkSafe(() => this._checkMetricsFreshness(), 'metrics_freshness', 'HertzBeat 指标采集新鲜度', 'metrics'),
+      this._checkSafe(() => this._checkHertzBeatAlertSync(), 'hertzbeat_alert_sync', 'HertzBeat 告警同步状态', 'alert'),
       ...this.platformIntegrityChecks(),
     ]);
     const [checks, readiness] = await Promise.all([checksInFlight, this._checkReadiness()]);
@@ -913,7 +1156,7 @@ export class ConsistencyChecker {
     const deferred = checks.filter(c => c.status === 'deferred').length;
 
     return {
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(this.now()).toISOString(),
       summary: { pass, warn, fail, deferred, total: checks.length },
       checks,
       readiness,

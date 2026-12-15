@@ -10,9 +10,13 @@ import { serverDatabaseService } from '../server-database-service.js';
 import { networkDeviceDatabaseService } from '../network-devices/network-device-database-service.js';
 import { publicInstanceDto, publicNetworkDeviceDto, publicServerDto } from '../security/public-dto.js';
 
+import { readHertzBeatBindings } from '../monitoring/hertzbeat/bindings.js';
 import type { ResourceMonitoringOverview } from '../monitoring/hertzbeat/contract.js';
+import { managedDatabasesEnabled } from '../monitoring/hertzbeat/managed-bindings.js';
+import { HertzBeatAccessChanged } from '../monitoring/hertzbeat/metrics.js';
 import type { ResourceOverviewMonitoringReader } from '../monitoring/hertzbeat/monitoring-summary.js';
 import { monitoringToolFailure, readInvestigationAlerts, readInvestigationMetrics } from '../monitoring/hertzbeat/investigation-monitoring.js';
+import { readHertzBeatConnection } from '../monitoring/hertzbeat/transport.js';
 
 export interface PostgresqlHealthEvidence {
   value: Observation[];
@@ -570,7 +574,7 @@ export class ResourceDiagnosticService {
     validateRef(ref);
     if (!canReadResource(actor, ref)) throw new Error('RESOURCE_FORBIDDEN');
     if (options.limit !== undefined && !Number.isSafeInteger(options.limit)) throw new Error('OBSERVATION_LIMIT_INVALID');
-    const metricIds = options.metricIds?.filter((id) => /^[a-z][a-z0-9_.]{0,127}$/.test(id)).slice(0, 32);
+    const metricIds = options.metricIds?.filter((id) => /^[a-z][a-z0-9_.-]{0,127}$/.test(id)).slice(0, 32);
     if (options.metricIds && metricIds?.length !== options.metricIds.length) throw new Error('METRIC_ID_INVALID');
     const result = (await this.dependencies.observations(ref, actor, {
       metricIds,
@@ -587,6 +591,19 @@ export class ResourceDiagnosticService {
       instance: ['cpu_usage', 'memory_usage', 'disk_usage', 'connections', 'qps'],
       server: ['cpu_usage', 'memory_usage', 'disk_usage', 'load_1min'],
       network_device: ['device_reachability', 'device_cpu_percent', 'device_memory_percent', 'device_temperature_celsius'],
+    };
+    const metricAliasesByType: Record<ResourceType, Record<string, string>> = {
+      instance: {
+        'mysql.threads.connected': 'connections',
+        'postgresql.connections.total': 'connections',
+        'oracle.sessions.total': 'connections',
+      },
+      server: {
+        'linux.cpu.usage': 'cpu_usage',
+        'linux.memory.usage': 'memory_usage',
+        'linux.disk.usage-by-mount': 'disk_usage',
+      },
+      network_device: {},
     };
     const scopes = {
       instance: { metrics: {} as Record<string, ResourceMetricAggregate> },
@@ -616,18 +633,32 @@ export class ResourceDiagnosticService {
         const result = await this.dependencies.observations(resource.resource, actor, { limit: 64 });
         if (!Array.isArray(result)) return { resource, latestByMetric: new Map(), failed: true, hasQualityGap: true };
         const allowed = new Set(metricIdsByType[resource.resource.type]);
+        const aliases = metricAliasesByType[resource.resource.type];
         const latestByMetric = new Map<string, Observation>();
         let hasQualityGap = false;
         for (const observation of result) {
-          if (!observation || !allowed.has(observation.metricId)) continue;
+          if (!observation) continue;
+          const summaryMetricId = allowed.has(observation.metricId)
+            ? observation.metricId
+            : aliases[observation.metricId];
+          if (!summaryMetricId || !allowed.has(summaryMetricId)) continue;
           if (!isUsableMetricObservation(observation, nowMs)) {
             hasQualityGap = true;
             continue;
           }
           if (observation.quality === 'degraded') hasQualityGap = true;
-          const previous = latestByMetric.get(observation.metricId);
+          const previous = latestByMetric.get(summaryMetricId);
           const observedAtMs = observation.observedAt.getTime();
-          if (!previous || observedAtMs > previous.observedAt!.getTime()) latestByMetric.set(observation.metricId, observation);
+          if (
+            !previous
+            || observedAtMs > previous.observedAt!.getTime()
+            || (observedAtMs === previous.observedAt!.getTime()
+              && summaryMetricId === 'disk_usage'
+              && previous.value !== null
+              && observation.value > previous.value)
+          ) {
+            latestByMetric.set(summaryMetricId, observation);
+          }
         }
         return { resource, latestByMetric, failed: false, hasQualityGap };
       } catch {
@@ -715,15 +746,7 @@ export class ResourceDiagnosticService {
       if (!useHertzBeat) return { rows: await this.dependencies.observations(target, actor, { limit }), issue: null, monitoring: undefined };
       try {
         const data = await readInvestigationMetrics(actor, target, { limit });
-        const rows: Observation[] = data.metrics.flatMap(metric => metric.valueType !== 'number'
-          || !('rows' in metric) || !metric.rows ? [] : metric.rows.map(row => ({
-          resource: target, metricId: metric.id,
-          dimensions: metric.dimension && row.dimension !== null ? { [metric.dimension.id]: row.dimension } : undefined,
-          value: typeof row.value === 'number' ? row.value : null,
-          observedAt: metric.time !== null ? new Date(metric.time) : null,
-          validUntil: metric.time !== null && metric.staleAfterMs !== null ? new Date(metric.time + metric.staleAfterMs) : null,
-          quality: metric.status === 'available' && typeof row.value === 'number' ? 'good' : 'unknown', source: data.source,
-        })));
+        const rows = mapInvestigationMetricsToObservations(target, data);
         return { rows, issue: data.status === 'available' ? null : 'HERTZBEAT_SAMPLES_PARTIAL', monitoring: data };
       } catch (error) { return { rows: [], issue: monitoringToolFailure(error).errorCode, monitoring: undefined }; }
     };
@@ -836,78 +859,127 @@ function shouldQueryResourceType(actor: ActorContext, type: 'server' | 'network_
   return ids.some((id) => Number.isInteger(id) && id > 0);
 }
 
-type BindingState = 'bound' | 'unbound' | 'stopped' | 'unknown';
+export type BindingState = 'bound' | 'unbound' | 'stopped' | 'unknown';
 
-function isExplicitlyDisabled(value: unknown): boolean {
-  return value === false || value === 'disable';
+function normalizeDimensionKey(id: string): string {
+  const normalized = id
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[^a-zA-Z0-9_]/g, '_')
+    .toLowerCase()
+    .slice(0, 64);
+  return /^[a-z][a-z0-9_]{0,63}$/.test(normalized) ? normalized : 'dimension';
 }
 
-export function parseBindingPayloadState(rawPayload: unknown): BindingState {
-  if (!rawPayload) return 'unbound';
-  let payload: Record<string, any> | null = null;
-  if (typeof rawPayload === 'string') {
-    try { payload = JSON.parse(rawPayload) as Record<string, any>; } catch { return 'unknown'; }
-  } else if (typeof rawPayload === 'object') {
-    payload = rawPayload as Record<string, any>;
+export function mapInvestigationMetricsToObservations(
+  target: ResourceRef,
+  data: Awaited<ReturnType<typeof readInvestigationMetrics>>,
+): Observation[] {
+  const rows: Observation[] = [];
+  for (const metric of data.metrics) {
+    if ('valueType' in metric && metric.valueType !== 'number') continue;
+    if ('rows' in metric && Array.isArray(metric.rows)) {
+      const observedAt = typeof metric.time === 'number' && Number.isFinite(metric.time) ? new Date(metric.time) : null;
+      const validUntil = observedAt && typeof metric.staleAfterMs === 'number' && Number.isFinite(metric.staleAfterMs)
+        ? new Date(observedAt.getTime() + metric.staleAfterMs)
+        : null;
+      for (const row of metric.rows) {
+        const value = typeof row.value === 'number' && Number.isFinite(row.value) ? row.value : null;
+        const quality: Observation['quality'] = value === null
+          ? 'unknown'
+          : metric.status === 'available'
+            ? 'good'
+            : metric.status === 'stale'
+              ? 'degraded'
+              : 'unknown';
+        const reason = metric.status === 'stale'
+          ? 'stale_observation'
+          : 'reason' in metric && typeof metric.reason === 'string'
+            ? metric.reason
+            : undefined;
+        const dimensions = metric.dimension && typeof row.dimension === 'string'
+          && row.dimension.length > 0 && row.dimension.length <= 256
+          ? { [normalizeDimensionKey(metric.dimension.id)]: row.dimension }
+          : undefined;
+        rows.push({
+          resource: target,
+          metricId: metric.id,
+          ...(dimensions ? { dimensions } : {}),
+          value,
+          observedAt,
+          validUntil,
+          quality,
+          source: data.source,
+          ...(reason ? { reason } : {}),
+        });
+      }
+    } else if (metric.status === 'unknown') {
+      rows.push({
+        resource: target,
+        metricId: metric.id,
+        value: null,
+        observedAt: null,
+        validUntil: null,
+        quality: 'unknown',
+        source: data.source,
+        reason: 'reason' in metric && typeof metric.reason === 'string' ? metric.reason : 'HERTZBEAT_SAMPLE_UNAVAILABLE',
+      });
+    }
   }
-  if (!payload) return 'unbound';
-  if (payload.envelope === 'template-stopped') return 'stopped';
+  return rows;
+}
 
-  // Effective runtime snapshot takes precedence over pending plans:
-  // a pending plan is desired state, never already-effective runtime state.
-  const effectiveEnabled =
-    payload.effective?.plan?.settings?.enabled
-    ?? payload.effective?.resolved?.settings?.enabled
-    ?? payload.effective?.resolved?.plan?.settings?.enabled
-    ?? payload.effective?.resolved?.plan?.policy?.enabled;
-  if (effectiveEnabled === false) return 'stopped';
-  if (effectiveEnabled === true) return 'bound';
+export async function readHertzBeatBindingStates(
+  refs: ResourceRef[],
+  deps: {
+    readConnection?: typeof readHertzBeatConnection;
+    readStaticBindings?: typeof readHertzBeatBindings;
+    managedEnabled?: typeof managedDatabasesEnabled;
+    getPool?: typeof dbConnection.getPool;
+  } = {},
+): Promise<Map<string, BindingState> | null> {
+  if (!refs.length) return new Map();
+  const connection = (deps.readConnection ?? readHertzBeatConnection)();
+  if (!connection) return null;
 
-  const hasEffective = Boolean(
-    payload.effective?.plan
-    || payload.effective?.resolved?.plan?.binding
-    || payload.effective?.resolved?.plan?.releases,
-  );
-  if (hasEffective) return 'bound';
+  const keys = [...new Set(refs.map(ref => `${ref.type}:${ref.id}`))];
+  const map = new Map<string, BindingState>();
+  for (const key of keys) map.set(key, 'unbound');
 
-  // No effective snapshot yet: evaluate desired/pending and legacy fields.
-  const pendingEnabled =
-    payload.template_resolution?.pending?.plan?.settings?.enabled
-    ?? payload.pending?.plan?.settings?.enabled;
-  if (
-    isExplicitlyDisabled(payload.policy?.enabled)
-    || isExplicitlyDisabled(payload.binding?.overrides?.enabled)
-    || isExplicitlyDisabled(pendingEnabled)
-    || isExplicitlyDisabled(payload.resolved?.settings?.enabled)
-  ) {
-    return 'stopped';
+  const staticBindings = (deps.readStaticBindings ?? readHertzBeatBindings)()
+    .filter(binding => binding.sourceId === connection.sourceId);
+  for (const binding of staticBindings) {
+    const type: ResourceType = binding.resourceKind === 'network-device' ? 'network_device' : binding.resourceKind;
+    const key = `${type}:${binding.resourceId}`;
+    if (map.has(key)) map.set(key, 'bound');
   }
 
-  const pins = payload.binding?.template_pins;
-  const hasTemplatePins = Array.isArray(pins) && pins.length > 0;
-  const hasPackage = Boolean(payload.binding?.package?.id);
-  const hasPendingPlan = Boolean(payload.template_resolution?.pending?.plan || payload.pending?.plan);
-  return hasTemplatePins || hasPackage || hasPendingPlan ? 'bound' : 'unbound';
+  const instanceIds = [...new Set(refs.filter(ref => ref.type === 'instance').map(ref => ref.id))];
+  if (instanceIds.length > 0 && (deps.managedEnabled ?? managedDatabasesEnabled)()) {
+    const pool = (deps.getPool ?? (() => dbConnection.getPool()))();
+    if (!pool) return null;
+    try {
+      const placeholders = instanceIds.map(() => '?').join(',');
+      const [rows] = await pool.execute<any[]>(
+        `SELECT instance_id, state, binding FROM hertzbeat_managed_monitors WHERE source_id = ? AND instance_id IN (${placeholders})`,
+        [connection.sourceId, ...instanceIds],
+      );
+      for (const row of rows) {
+        const key = `instance:${Number(row.instance_id)}`;
+        if (!map.has(key)) continue;
+        if (row.state === 'active' && row.binding) map.set(key, 'bound');
+        else if (row.state === 'retiring' || row.state === 'retired') map.set(key, 'stopped');
+        else if (row.state === 'active' && !row.binding) map.set(key, 'unknown');
+        else map.set(key, 'unbound');
+      }
+    } catch {
+      return null;
+    }
+  }
+  return map;
 }
 
 async function readBindingStates(refs: ResourceRef[]): Promise<Map<string, BindingState> | null> {
-  if (!refs.length) return new Map();
-  const pool = dbConnection.getPool();
-  if (!pool) return null;
-  const keys = [...new Set(refs.map(ref => `${ref.type}:${ref.id}`))];
-  try {
-    const placeholders = keys.map(() => '?').join(',');
-    const [rows] = await pool.execute<any[]>(
-      `SELECT resource_key, payload FROM metric_policy_bindings WHERE resource_key IN (${placeholders})`,
-      keys,
-    );
-    const map = new Map<string, BindingState>();
-    for (const key of keys) map.set(key, 'unbound');
-    for (const row of rows) map.set(String(row.resource_key), parseBindingPayloadState(row.payload));
-    return map;
-  } catch {
-    return null;
-  }
+  return readHertzBeatBindingStates(refs);
 }
 
 function attachBindingState(detail: ResourceDetail, states: Map<string, BindingState> | null): ResourceDetail {
@@ -977,12 +1049,33 @@ async function defaultList(actor: ActorContext, options?: { inventoryOnly?: bool
   return Object.assign(enriched, { unavailableTypes });
 }
 
+export async function defaultHertzBeatObservations(
+  ref: ResourceRef,
+  actor: ActorContext,
+  options: { metricIds?: string[]; limit?: number; now?: Date } = {},
+  reader: typeof readInvestigationMetrics = readInvestigationMetrics,
+): Promise<Observation[]> {
+  try {
+    const data = await reader(actor, ref, {
+      ...(options.metricIds?.length ? { ids: options.metricIds } : {}),
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    });
+    const mapped = mapInvestigationMetricsToObservations(ref, data);
+    return options.limit !== undefined ? mapped.slice(0, options.limit) : mapped;
+  } catch (error) {
+    if (error instanceof HertzBeatAccessChanged) throw new Error('RESOURCE_FORBIDDEN');
+    if (error instanceof Error && error.message === 'HERTZBEAT_NOT_BOUND') return [];
+    throw error;
+  }
+}
+
 async function defaultAlerts(ref: ResourceRef, actor: ActorContext, limit = MAX_ALERTS): Promise<Array<Record<string, unknown>>> {
   try {
     const data = await readInvestigationAlerts(actor, { resource: ref, limit });
     return data.alerts as unknown as Array<Record<string, unknown>>;
-  } catch {
-    return [];
+  } catch (error) {
+    if (error instanceof Error && error.message === 'HERTZBEAT_NOT_BOUND') return [];
+    throw error;
   }
 }
 
@@ -994,7 +1087,7 @@ export const resourceDiagnosticService = new ResourceDiagnosticService({
     const bindingStates = await readBindingStates([ref]);
     return attachBindingState(detail, bindingStates);
   },
-  observations: async () => [],
+  observations: (ref, actor, options) => defaultHertzBeatObservations(ref, actor, options),
   relations: async (ref, actor) => resourceService.currentRelations(actor, ref),
   alerts: defaultAlerts,
 }, { reloadActor: actor => actorContextService.revalidateActor(actor, actor.requestId), useHertzBeat: () => true });

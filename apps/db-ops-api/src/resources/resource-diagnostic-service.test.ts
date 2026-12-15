@@ -1,7 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ActorContext } from '../auth/actor-context.js';
 import type { ResourceDetail, ResourceRef, ResourceRelation, Observation } from './types.js';
-import { ResourceDiagnosticService, parseBindingPayloadState, type ResourceDiagnosticDependencies } from './resource-diagnostic-service.js';
+import {
+  ResourceDiagnosticService,
+  defaultHertzBeatObservations,
+  mapInvestigationMetricsToObservations,
+  readHertzBeatBindingStates,
+  type ResourceDiagnosticDependencies,
+} from './resource-diagnostic-service.js';
+import { HertzBeatAccessChanged } from '../monitoring/hertzbeat/metrics.js';
 
 const actor: ActorContext = Object.freeze({
   userId: 7,
@@ -388,37 +395,150 @@ describe('single-resource overview and unified 4-state observation health', () =
     expect(unbound.item.status).toBe('unknown');
   });
 
-  it('parseBindingPayloadState distinguishes disable enum, legacy boolean, and pending vs effective plans', () => {
-    // Enum 'disable' with no effective plan -> stopped (previously misclassified as bound!)
-    expect(parseBindingPayloadState({
-      binding: { template_pins: [{ id: 't1' }], overrides: { enabled: 'disable' } },
-      effective: null,
-    })).toBe('stopped');
+  it('readHertzBeatBindingStates derives bound/stopped/unbound/unknown from HertzBeat static & managed monitors', async () => {
+    const connection = { sourceId: 'hb-main', origin: 'http://127.0.0.1:18080', token: () => 'tok' };
+    const staticBinding = {
+      sourceId: 'hb-main', resourceKind: 'server' as const, resourceId: 3,
+      resourceHost: '10.0.0.3', resourcePort: 22, app: 'linux' as const,
+      monitorId: 301, monitorRevision: '2026-12-15T00:00:00Z', verifiedFromMs: 1_700_000_000_000,
+      monitorHost: '10.0.0.3', monitorPort: 22, monitorInstance: '10.0.0.3:22',
+    };
 
-    // Legacy boolean false -> stopped
-    expect(parseBindingPayloadState({
-      binding: { template_pins: [{ id: 't1' }], overrides: { enabled: false } },
-      effective: null,
-    })).toBe('stopped');
+    // Unconfigured HertzBeat -> null (unknown)
+    expect(await readHertzBeatBindingStates([{ type: 'server', id: 3 }], {
+      readConnection: () => undefined,
+    })).toBeNull();
 
-    // template_resolution.pending.plan disabled with no effective plan -> stopped
-    expect(parseBindingPayloadState({
-      binding: { template_pins: [{ id: 't1' }], overrides: { enabled: 'inherit' } },
-      template_resolution: { pending: { plan: { settings: { enabled: false } } } },
-      effective: null,
-    })).toBe('stopped');
+    // Static binding + managed monitor lifecycle states (active / retiring / creating / unbound)
+    const execute = vi.fn(async (_sql: string, _values?: unknown[]) => [[
+      { instance_id: 10, state: 'active', binding: { monitorId: 101 } },
+      { instance_id: 11, state: 'retired', binding: { monitorId: 102 } },
+      { instance_id: 12, state: 'creating', binding: null },
+    ]]);
+    const states = await readHertzBeatBindingStates([
+      { type: 'server', id: 3 },
+      { type: 'server', id: 4 },
+      { type: 'instance', id: 10 },
+      { type: 'instance', id: 11 },
+      { type: 'instance', id: 12 },
+      { type: 'instance', id: 13 },
+    ], {
+      readConnection: () => connection,
+      readStaticBindings: () => [staticBinding],
+      managedEnabled: () => true,
+      getPool: () => ({ execute }) as any,
+    });
 
-    // Pending disabled plan MUST NOT override an active effective enabled plan!
-    expect(parseBindingPayloadState({
-      binding: { template_pins: [{ id: 't1' }], overrides: { enabled: 'disable' } },
-      template_resolution: { pending: { plan: { settings: { enabled: false } } } },
-      effective: { plan: { settings: { enabled: true } } },
-    })).toBe('bound');
+    expect(states?.get('server:3')).toBe('bound');
+    expect(states?.get('server:4')).toBe('unbound');
+    expect(states?.get('instance:10')).toBe('bound');
+    expect(states?.get('instance:11')).toBe('stopped');
+    expect(states?.get('instance:12')).toBe('unbound');
+    expect(states?.get('instance:13')).toBe('unbound');
+    expect(execute.mock.calls[0][0]).toContain('FROM hertzbeat_managed_monitors');
+    expect(execute.mock.calls[0][0]).not.toContain('metric_policy_bindings');
 
-    // Effective disabled plan -> stopped
-    expect(parseBindingPayloadState({
-      binding: { template_pins: [{ id: 't1' }], overrides: { enabled: 'enable' } },
-      effective: { plan: { settings: { enabled: false } } },
-    })).toBe('stopped');
+    // DB failure during managed lookup fails honest to null (unknown)
+    expect(await readHertzBeatBindingStates([{ type: 'instance', id: 10 }], {
+      readConnection: () => connection,
+      readStaticBindings: () => [],
+      managedEnabled: () => true,
+      getPool: () => ({ execute: vi.fn().mockRejectedValue(new Error('db down')) }) as any,
+    })).toBeNull();
+  });
+
+  it('defaultHertzBeatObservations maps HertzBeat metrics, normalizes dimension keys, and propagates outages honestly', async () => {
+    const ref: ResourceRef = { type: 'server', id: 3 };
+    const nowMs = Date.parse('2026-12-15T10:00:00.000Z');
+    const reader = vi.fn(async () => ({
+      source: 'hertzbeat' as const,
+      resource: ref,
+      monitorId: 301,
+      monitorRevision: '2026-12-15T00:00:00Z',
+      status: 'partial' as const,
+      truncated: false,
+      metrics: [
+        {
+          id: 'linux.disk.usage-by-mount', label: '按挂载点使用率', unit: '%', valueType: 'number' as const,
+          dimension: { id: 'mounted', label: '挂载点' }, history: true,
+          status: 'available' as const, time: nowMs, staleAfterMs: 180_000,
+          rows: [{ dimension: '/', value: 42.5 }],
+        },
+        {
+          id: 'linux.cpu.usage', label: 'CPU 使用率', unit: '%', valueType: 'number' as const,
+          dimension: null, history: true,
+          status: 'stale' as const, time: nowMs - 600_000, staleAfterMs: 180_000,
+          rows: [{ dimension: null, value: 18.2 }],
+        },
+        {
+          id: 'snmp.if-mib.test', label: '接口测试', unit: 'ms', valueType: 'number' as const,
+          dimension: { id: 'ifIndex', label: '接口索引' }, history: false,
+          status: 'available' as const, time: nowMs, staleAfterMs: 180_000,
+          rows: [{ dimension: '7', value: 12 }],
+        },
+        {
+          id: 'linux.memory.usage', label: '内存使用率', unit: '%', valueType: 'number' as const,
+          dimension: null, history: true,
+          status: 'unknown' as const, reason: 'HERTZBEAT_SAMPLE_UNAVAILABLE',
+        },
+      ],
+    }));
+
+    const mapped = await defaultHertzBeatObservations(ref, actor, { metricIds: ['linux.disk.usage-by-mount'], limit: 10 }, reader as any);
+    expect(mapped).toHaveLength(4);
+    expect(mapped[0]).toMatchObject({
+      resource: ref, metricId: 'linux.disk.usage-by-mount', dimensions: { mounted: '/' },
+      value: 42.5, quality: 'good', source: 'hertzbeat',
+    });
+    expect(mapped[0].validUntil?.getTime()).toBe(nowMs + 180_000);
+    expect(mapped[1]).toMatchObject({
+      metricId: 'linux.cpu.usage', value: 18.2, quality: 'degraded', reason: 'stale_observation',
+    });
+    expect(mapped[2].dimensions).toEqual({ if_index: '7' });
+    expect(mapped[3]).toMatchObject({
+      metricId: 'linux.memory.usage', value: null, quality: 'unknown', reason: 'HERTZBEAT_SAMPLE_UNAVAILABLE',
+    });
+
+    // Unbound returns empty array cleanly
+    expect(await defaultHertzBeatObservations(ref, actor, {}, vi.fn().mockRejectedValue(new Error('HERTZBEAT_NOT_BOUND')) as any)).toEqual([]);
+    // Access revocation maps to RESOURCE_FORBIDDEN
+    await expect(defaultHertzBeatObservations(ref, actor, {}, vi.fn().mockRejectedValue(new HertzBeatAccessChanged()) as any))
+      .rejects.toThrow('RESOURCE_FORBIDDEN');
+    // Unreachable HertzBeat propagates error instead of faking empty/healthy
+    await expect(defaultHertzBeatObservations(ref, actor, {}, vi.fn().mockRejectedValue(new Error('HERTZBEAT_MONITORING_UNAVAILABLE')) as any))
+      .rejects.toThrow('HERTZBEAT_MONITORING_UNAVAILABLE');
+  });
+
+  it('accepts hyphenated HertzBeat metric IDs in getObservations and aggregates HertzBeat aliases in metricsSummary', async () => {
+    const serverRef: ResourceRef = { type: 'server', id: 3 };
+    const instRef: ResourceRef = { type: 'instance', id: 11 };
+    const now = new Date('2026-12-15T10:00:00.000Z');
+    const validUntil = new Date('2026-12-15T10:05:00.000Z');
+    const deps = dependencies({
+      list: vi.fn(async () => [detail(serverRef), detail(instRef)]),
+      observations: vi.fn(async (ref): Promise<Observation[]> => ref.type === 'server'
+        ? [
+          { resource: ref, metricId: 'linux.cpu.usage', value: 33, observedAt: now, validUntil, source: 'hertzbeat', quality: 'good' },
+          { resource: ref, metricId: 'linux.memory.usage', value: 64, observedAt: now, validUntil, source: 'hertzbeat', quality: 'good' },
+          { resource: ref, metricId: 'linux.disk.usage-by-mount', dimensions: { mounted: '/boot' }, value: 22, observedAt: now, validUntil, source: 'hertzbeat', quality: 'good' },
+          { resource: ref, metricId: 'linux.disk.usage-by-mount', dimensions: { mounted: '/' }, value: 78, observedAt: now, validUntil, source: 'hertzbeat', quality: 'good' },
+        ]
+        : [
+          { resource: ref, metricId: 'mysql.threads.connected', value: 19, observedAt: now, validUntil, source: 'hertzbeat', quality: 'good' },
+        ]),
+    });
+    const service = new ResourceDiagnosticService(deps);
+    const obs = await service.getObservations(actor, serverRef, { metricIds: ['linux.disk.usage-by-mount'] });
+    expect(obs.some(o => o.metricId === 'linux.disk.usage-by-mount')).toBe(true);
+
+    const summary = await service.metricsSummary(actor, now);
+    expect(summary.scopes.server.metrics.cpu_usage).toMatchObject({ value: 33, resourceCount: 1 });
+    expect(summary.scopes.server.metrics.memory_usage).toMatchObject({ value: 64, resourceCount: 1 });
+    expect(summary.scopes.server.metrics.disk_usage).toMatchObject({ value: 78, resourceCount: 1 });
+    expect(summary.scopes.instance.metrics.connections).toMatchObject({ value: 19, resourceCount: 1 });
+    expect(mapInvestigationMetricsToObservations(serverRef, {
+      source: 'hertzbeat', resource: serverRef, monitorId: 1, monitorRevision: '2026-12-15T00:00:00Z',
+      status: 'empty', truncated: false, metrics: [],
+    })).toEqual([]);
   });
 });

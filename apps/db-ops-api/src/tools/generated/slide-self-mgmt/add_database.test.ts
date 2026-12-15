@@ -150,6 +150,24 @@ describe('slide_add_database', () => {
     expect(list).not.toHaveBeenCalled();
     expect(createInstance).not.toHaveBeenCalled();
   });
+
+  it('restricts db_type schema and validation to creatable database types only', async () => {
+    expect((addDatabaseTool.parameters.properties as any).db_type.enum).toEqual([
+      'mysql',
+      'postgresql',
+      'oracle',
+      'dameng',
+    ]);
+    for (const retiredType of ['mongodb', 'redis', 'elasticsearch']) {
+      const result = await addDatabaseTool.handler({
+        db_type: retiredType,
+        host: '192.0.2.11',
+        port: 27017,
+        username: 'slide',
+      }, { actor: visibleActor as any } as any);
+      expect(result).toMatchObject({ success: false, errorCode: 'INVALID_ARGUMENTS' });
+    }
+  });
 });
 
 // Single-use references are never consumed because creation is routed to the Slide database form.
