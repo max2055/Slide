@@ -3,7 +3,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { legacySessionJsonlPath, parseLegacySessionKey } from '../legacy-state-migration.js';
-import { discoverLegacySessionKeys, parseLegacyMessageTimestamp } from '../legacy-state-migration-runner.js';
+import {
+  discoverLegacySessionKeys,
+  isCompatibleActorCacheToolFact,
+  parseLegacyMessageTimestamp,
+} from '../legacy-state-migration-runner.js';
 import { parseLegacyMigrationCliArgs } from '../migrate-legacy-state-cli.js';
 
 describe('legacy state maintenance migration CLI & discovery (#1149)', () => {
@@ -138,5 +142,175 @@ describe('legacy state maintenance migration CLI & discovery (#1149)', () => {
       utcSec: null,
       warningKind: 'invalid',
     });
+  });
+
+  it('reconciles dual-write jsonl/checkpoint tool facts for actor caches while rejecting tampered facts (Round-14 P1-1)', () => {
+    const runId = 'a26b962d-0323-4f46-9c7f-435571a8bfd2';
+    const turnId = `run_${runId}_user`;
+    const asstId = 'model_1806a202-e4e6-4be5-94b1-9d75e0611492';
+    const toolMsgId = 'cp_6ff5d0a24ec2eb74cee90e4ae5df719084961509e431396878219da30b6950a3';
+
+    const makeAsstFact = (durableKind: 'jsonl' | 'checkpoint', toolPatch: Record<string, unknown>, args = '{"metric":"threads"}') => ({
+      id: asstId,
+      role: 'assistant',
+      content: '',
+      source: 'fact',
+      runId,
+      turnId,
+      tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'inspect_readonly', arguments: args } }],
+      messageParts: {
+        version: 1,
+        id: asstId,
+        role: 'assistant',
+        source: 'fact',
+        runId,
+        turnId,
+        status: 'completed',
+        durable: { kind: durableKind, reference: asstId },
+        legacy: {
+          role: 'assistant',
+          content: '',
+          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'inspect_readonly', arguments: args } }],
+          turnId,
+        },
+        parts: [{
+          id: `${asstId}/part/0`,
+          type: 'tool_call',
+          source: 'fact',
+          status: 'completed',
+          durable: { kind: durableKind, reference: asstId },
+          call: { id: 'call_1', type: 'function', function: { name: 'inspect_readonly', arguments: args } },
+          tool: {
+            callId: 'call_1',
+            name: 'inspect_readonly',
+            phase: 'planned',
+            occurredAt: 1797291062941,
+            ...toolPatch,
+          },
+        }],
+      },
+    });
+
+    // Turn 1: identical tool phase, only durable.kind jsonl -> checkpoint
+    expect(isCompatibleActorCacheToolFact(
+      makeAsstFact('jsonl', { phase: 'persisted', outcome: 'ok', settledAt: 1797291062949, startedAt: 1797291062948, persistedAt: 1797291062955 }),
+      makeAsstFact('checkpoint', { phase: 'persisted', outcome: 'ok', settledAt: 1797291062949, startedAt: 1797291062948, persistedAt: 1797291062955 }),
+    )).toBe(true);
+
+    // Final turn: planned -> persisted advancement (both outcome=ok and outcome=error)
+    expect(isCompatibleActorCacheToolFact(
+      makeAsstFact('jsonl', { phase: 'planned', occurredAt: 1797291062941 }),
+      makeAsstFact('checkpoint', {
+        phase: 'persisted',
+        occurredAt: 1797291062949,
+        outcome: 'ok',
+        preview: { kind: 'json', text: '{"value":4}', truncated: false },
+        startedAt: 1797291062948,
+        settledAt: 1797291062949,
+        persistedAt: 1797291062955,
+      }),
+    )).toBe(true);
+    expect(isCompatibleActorCacheToolFact(
+      makeAsstFact('jsonl', { phase: 'planned', occurredAt: 1797291062941 }),
+      makeAsstFact('checkpoint', {
+        phase: 'persisted',
+        occurredAt: 1797291062949,
+        outcome: 'error',
+        preview: { kind: 'text', text: 'Tool failed', truncated: false },
+        startedAt: 1797291062948,
+        settledAt: 1797291062949,
+        persistedAt: 1797291062955,
+      }),
+    )).toBe(true);
+
+    // Tool result fact: jsonl pre-projection (turnId=runId, no projectionMessageId/sourceMessageId/generation) -> checkpoint projected
+    const sourceToolFact = {
+      id: toolMsgId,
+      role: 'tool',
+      tool_call_id: 'call_1',
+      name: 'inspect_readonly',
+      content: '{"value":4}',
+      source: 'fact',
+      runId,
+      turnId,
+      messageParts: {
+        version: 1,
+        id: toolMsgId,
+        role: 'tool',
+        source: 'fact',
+        runId,
+        turnId: runId,
+        status: 'completed',
+        durable: { kind: 'jsonl', reference: toolMsgId },
+        legacy: { role: 'tool', tool_call_id: 'call_1', name: 'inspect_readonly', content: '{"value":4}', turnId: runId },
+        parts: [{
+          id: `${toolMsgId}/part/0`,
+          type: 'tool_result',
+          source: 'fact',
+          status: 'completed',
+          durable: { kind: 'jsonl', reference: toolMsgId },
+          toolCallId: 'call_1',
+          name: 'inspect_readonly',
+          content: '{"value":4}',
+        }],
+      },
+    };
+    const targetToolFact = {
+      id: toolMsgId,
+      role: 'tool',
+      tool_call_id: 'call_1',
+      name: 'inspect_readonly',
+      content: '{"value":4}',
+      source: 'fact',
+      runId,
+      turnId,
+      messageParts: {
+        version: 1,
+        id: toolMsgId,
+        role: 'tool',
+        source: 'fact',
+        runId,
+        turnId,
+        projectionMessageId: toolMsgId,
+        status: 'completed',
+        durable: { kind: 'checkpoint', reference: toolMsgId },
+        legacy: { role: 'tool', tool_call_id: 'call_1', name: 'inspect_readonly', content: '{"value":4}', turnId },
+        parts: [{
+          id: `${toolMsgId}/part/0`,
+          type: 'tool_result',
+          source: 'fact',
+          status: 'completed',
+          durable: { kind: 'checkpoint', reference: toolMsgId },
+          sourceMessageId: toolMsgId,
+          generation: 'ended',
+          toolCallId: 'call_1',
+          name: 'inspect_readonly',
+          content: '{"value":4}',
+        }],
+      },
+    };
+    expect(isCompatibleActorCacheToolFact(sourceToolFact, targetToolFact)).toBe(true);
+
+    // Negative controls: tampered args, tampered result content, conflicting terminal outcome, rollback, non-jsonl source
+    expect(isCompatibleActorCacheToolFact(
+      makeAsstFact('jsonl', { phase: 'planned' }, '{"metric":"threads"}'),
+      makeAsstFact('checkpoint', { phase: 'persisted', outcome: 'ok' }, '{"metric":"tampered"}'),
+    )).toBe(false);
+    expect(isCompatibleActorCacheToolFact(
+      sourceToolFact,
+      { ...targetToolFact, content: '{"value":999}' },
+    )).toBe(false);
+    expect(isCompatibleActorCacheToolFact(
+      makeAsstFact('jsonl', { phase: 'persisted', outcome: 'ok', occurredAt: 1797291062949 }),
+      makeAsstFact('checkpoint', { phase: 'persisted', outcome: 'error', occurredAt: 1797291062949 }),
+    )).toBe(false);
+    expect(isCompatibleActorCacheToolFact(
+      makeAsstFact('jsonl', { phase: 'persisted', outcome: 'ok', occurredAt: 1797291062955 }),
+      makeAsstFact('checkpoint', { phase: 'planned', occurredAt: 1797291062941 }),
+    )).toBe(false);
+    expect(isCompatibleActorCacheToolFact(
+      makeAsstFact('checkpoint', { phase: 'planned' }),
+      makeAsstFact('checkpoint', { phase: 'persisted', outcome: 'ok' }),
+    )).toBe(false);
   });
 });
