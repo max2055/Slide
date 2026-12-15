@@ -1,6 +1,16 @@
 import {
   SERVER_LEGACY_METRIC_ALIASES,
+  approxEqual,
+  decodeJsonIfString,
+  extractRawObject,
   extractReceiptSnapshot,
+  extractResourceMentions,
+  extractResourceScopeKey,
+  isEpochMsTimestamp,
+  resolveScopedResourceRefs,
+  selectActivitySnapshotsForClause,
+  selectAlertSnapshotsForClause,
+  selectRelationsForClause,
   type ReceiptSnapshot,
   type AlertReceiptSnapshot,
   type MysqlActivityReceiptSnapshot,
@@ -24,13 +34,7 @@ const UNIVERSAL_POINT_COUNT_CLAUSE = /(?:均|全部|全都|所有|各库|各维|
 const AGGREGATE_POINT_COUNT_BEFORE = /(?:共(?:计|返回|有|含)?|总(?:计|共|数)?|累计|合计|total)\s*$/i;
 const UNCERTAINTY_MARKER = /(?:不能确认|无法确认|不能验证|无法验证|不足以验证|不能证明|无法证明|^(?:这|此|其|该结果|单点连接数|零告警|0\s*告警|以上)?(?:并|也|仍)?不证明|尚待验证|未证实|缺乏.*证据|不足以确定|不足以区分|无法区分|不能区分|不能排除|无法排除|不能(?:把|将)[^，。；;\n]{0,24}归因为|不能以\s*0\s*(?:补齐|替代|填充|伪装)|(?:不能|不得|不可)(?:把|将)[^，。；;\n]{0,16}(?:当作|视为|推定为|当成|补齐为|按)\s*0|(?:不能|不得|不可)(?:推定|假设|视为|当作|按)(?:为|成)?\s*0)/;
 const FALSE_FLAG_CLAUSE = /(?:均为\s*false|为\s*false|=\s*false|:\s*false)/i;
-const EPOCH_MS_MIN = 946_684_800_000; // 2000-01-01T00:00:00.000Z
-const EPOCH_MS_MAX = 4_102_444_800_000; // 2100-01-01T00:00:00.000Z
 const TIMESTAMP_FIELD_KEY = /^(?:time|timestamp|observed_at|observedat|startedat|endedat|lastseenat|lastsuccessat|from|to|created_at|updated_at)$/i;
-
-function isEpochMsTimestamp(n: number): boolean {
-  return Number.isInteger(n) && n >= EPOCH_MS_MIN && n <= EPOCH_MS_MAX;
-}
 
 type FaultKind = 'lock' | 'timeout' | 'oom' | 'disk';
 const FAULT_PATTERNS: ReadonlyArray<{ kind: FaultKind; claim: RegExp; evidence: RegExp; keyPattern: RegExp }> = [
@@ -95,11 +99,6 @@ function byteSizeToBytes(value: number, unit: string): number[] {
   if (u === 'gb') return [value * 1000 ** 3, value * 1024 ** 3];
   if (u === 'tb') return [value * 1000 ** 4, value * 1024 ** 4];
   return [value];
-}
-
-function approxEqual(a: number, b: number, relTolerance = 1e-4): boolean {
-  const scale = Math.max(1, Math.abs(a), Math.abs(b));
-  return Math.abs(a - b) <= scale * relTolerance;
 }
 
 interface ScopedTargetInfo {
@@ -278,21 +277,6 @@ function getOrCreateResourceScope(profile: EvidenceProfile, rawKey: string): Res
   return info;
 }
 
-function extractResourceScopeKey(obj: Record<string, unknown>): string | null {
-  if (typeof obj.instanceId === 'number' && Number.isSafeInteger(obj.instanceId)) return `instance:${obj.instanceId}`;
-  if (typeof obj.instance_id === 'number' && Number.isSafeInteger(obj.instance_id)) return `instance:${obj.instance_id}`;
-  if (typeof obj.server_id === 'number' && Number.isSafeInteger(obj.server_id)) return `server:${obj.server_id}`;
-  if (typeof obj.serverId === 'number' && Number.isSafeInteger(obj.serverId)) return `server:${obj.serverId}`;
-  if (obj.resource && typeof obj.resource === 'object' && !Array.isArray(obj.resource)) {
-    const r = obj.resource as Record<string, unknown>;
-    if (typeof r.type === 'string') {
-      const rid = Number(r.id);
-      if (Number.isSafeInteger(rid)) return `${r.type.trim().toLowerCase()}:${rid}`;
-    }
-  }
-  return null;
-}
-
 function addCountToMap(map: Map<string, Set<number>>, key: string, count: number): void {
   if (!Number.isInteger(count) || count <= 0) return;
   let set = map.get(key);
@@ -324,16 +308,6 @@ function getOrCreateTarget(profile: EvidenceProfile, rawName: string): ScopedTar
     profile.targets.set(name, info);
   }
   return info;
-}
-
-function decodeJsonIfString(value: unknown): unknown {
-  if (typeof value !== 'string') return value;
-  try { return JSON.parse(value); } catch { return value; }
-}
-
-function extractRawObject(row: any): unknown {
-  const rawSource = row?.raw_document !== undefined ? row.raw_document : row?.raw_json;
-  return decodeJsonIfString(rawSource);
 }
 
 function isNegatedBefore(clause: string, matchIndex: number, stopAtColon = false): boolean {
@@ -451,27 +425,6 @@ const THRESHOLD_TEXT_PATTERN = /(?:阈值|threshold)\s*(?:为|是|达到|达|约
 const ALERT_COUNT_META_SPAN_PATTERN = /(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:总数|总计|数量|数)\s*(?:为|是|:|：|=)\s*(\d+)\s*条?|(?:返回|确认|共有?|存在|仅(?:有)?|触发|产生|新增|列出)\s*(\d+)\s*条\s*(?:已确认(?:的)?)?(?:[A-Za-z]+级|[“"「][^”"」]{1,20}[”"」])?(?:活跃|活动)?告警|(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:列表)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*条/gi;
 const PROJECTION_META_KV_PATTERN = /\b(inputPoints|validPoints|nullPoints|outputPoints|maxGapMs|leadingGapMs|trailingGapMs|receiptPointCount|previewPointCount)\s*(?:[:=：]|为|是)\s*(\d+(?:\.\d+)?)(?:\s*(?:ms|毫秒|个|条))?(?!\d)/gi;
 const SESSION_META_SPAN_PATTERN = /(?:Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话(?:数|总数)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(\d+)\s*个\s*(?:Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话|(\d+)\s*个\s*(?:为|是)\s*(?:Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?(?![A-Za-z])(?!\s*(?:的)?事务)|(?<![A-Za-z])会话(?:总数|数)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?:快照|现场|当前|共(?:有)?|显示|包含|返回|有)\s*(\d+)\s*个\s*(?:Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:等待|被|阻塞|正在))|(?:Sleep|Query)(?:\/[A-Za-z_]+)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个(?:\s*会话)?(?!\s*(?:事务|等待|阻塞|连接|告警|指标|点|库|表))|\bsession_count\s*=\s*(\d+)\b/gi;
-
-function extractResourceMentions(text: string): Array<{ index: number; end: number; ref: string }> {
-  const hits: Array<{ index: number; end: number; ref: string }> = [];
-  for (const m of text.matchAll(/\b(instance|server|network_device)\s*:\s*(\d+)(?!\d)/gi)) {
-    hits.push({ index: m.index ?? 0, end: (m.index ?? 0) + m[0].length, ref: `${m[1].toLowerCase()}:${Number(m[2])}` });
-  }
-  for (const m of text.matchAll(/\b(instance|server|network_device)[_.]?id\s*(?:[:=：]|为|是)\s*(\d+)(?!\d)/gi)) {
-    hits.push({ index: m.index ?? 0, end: (m.index ?? 0) + m[0].length, ref: `${m[1].toLowerCase()}:${Number(m[2])}` });
-  }
-  for (const m of text.matchAll(/(?:数据库)?(实例|服务器|主机|网络设备)\s*(?:#\s*|(?:id|ID|编号)\s*(?:[:=：]|为|是)?\s*)?(\d+)(?!\d)/g)) {
-    const kind = m[1] === '实例' ? 'instance' : (m[1] === '网络设备' ? 'network_device' : 'server');
-    hits.push({ index: m.index ?? 0, end: (m.index ?? 0) + m[0].length, ref: `${kind}:${Number(m[2])}` });
-  }
-  hits.sort((a, b) => a.index - b.index || (b.end - b.index) - (a.end - a.index));
-  const deduped: Array<{ index: number; end: number; ref: string }> = [];
-  for (const h of hits) {
-    if (deduped.some(prev => h.index >= prev.index && h.end <= prev.end)) continue;
-    deduped.push(h);
-  }
-  return deduped;
-}
 
 function extractThresholdsFromText(text: string): number[] {
   const out: number[] = [];
@@ -2603,62 +2556,18 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       return null;
     };
 
-    const resolveResourceRef = (index: number): string | null => {
-      if (clauseResources.length > 0) {
-        const preceding = clauseResources.filter(r => r.index <= index);
-        const picked = preceding.length > 0 ? preceding.at(-1)! : (clauseResources.length === 1 ? clauseResources[0] : null);
-        if (picked) return picked.ref;
+    const selectActivitySnapshots = (index: number): { snapshots: MysqlActivityReceiptSnapshot[]; requireAll: boolean } => {
+      const res = selectActivitySnapshotsForClause(clause, index, merged.snapshots, sentenceResources, clauseOffsetInSentence);
+      if (clauseTimeRefs.length > 0 && res.snapshots.length > 0) {
+        const byTime = res.snapshots.filter(a => a.observedAtMs !== null && clauseTimeRefs.some(tr => tr.matchesSampleTime(a.observedAtMs!)));
+        if (byTime.length > 0) return { snapshots: byTime, requireAll: res.requireAll };
       }
-      if (clauseResources.length === 0 && sentenceResources.length > 0) {
-        const preceding = sentenceResources.filter(r => r.index < clauseOffsetInSentence);
-        const distinctRefs = new Set(sentenceResources.map(r => r.ref));
-        const picked = preceding.length > 0 ? preceding.at(-1)! : (distinctRefs.size === 1 ? sentenceResources[0] : null);
-        if (picked) return picked.ref;
-      }
-      return null;
+      return res;
     };
-    const selectActivitySnapshots = (index: number): MysqlActivityReceiptSnapshot[] => {
-      const all = merged.snapshots.map(s => s.mysqlActivity).filter((a): a is MysqlActivityReceiptSnapshot => a !== null);
-      if (all.length === 0) return [];
-      const collective = /(?:两台|多台|全部|所有|各(?:台)?)\s*(?:实例|节点|库)/.test(clause);
-      let scoped = all;
-      if (!collective) {
-        const ref = resolveResourceRef(index);
-        if (ref?.startsWith('instance:')) {
-          const byRes = all.filter(a => a.resourceKey === ref);
-          if (byRes.length > 0) scoped = byRes;
-        }
-      }
-      if (clauseTimeRefs.length > 0) {
-        const byTime = scoped.filter(a => a.observedAtMs !== null && clauseTimeRefs.some(tr => tr.matchesSampleTime(a.observedAtMs!)));
-        if (byTime.length > 0) scoped = byTime;
-      }
-      return scoped;
-    };
-    const selectAlertSnapshots = (index: number): AlertReceiptSnapshot[] => {
-      const all = merged.snapshots.map(s => s.alerts).filter((a): a is AlertReceiptSnapshot => a !== null);
-      if (all.length === 0) return [];
-      const ref = resolveResourceRef(index);
-      if (ref) {
-        const exact = all.filter(a => a.resourceScope === ref);
-        if (exact.length > 0) return exact;
-        const byItem = all.filter(a => a.resourceScope === null && a.itemResourceScopes.has(ref));
-        if (byItem.length > 0) return byItem;
-        const unscoped = all.filter(a => a.resourceScope === null);
-        if (unscoped.length > 0) return unscoped;
-      }
-      return all;
-    };
-    const selectRelationsSnapshots = (index: number): RelationsReceiptSnapshot[] => {
-      const all = merged.snapshots.map(s => s.relations).filter((r): r is RelationsReceiptSnapshot => r !== null);
-      if (all.length === 0) return [];
-      const ref = resolveResourceRef(index);
-      if (ref) {
-        const byRes = all.filter(r => r.resourceKey === ref);
-        if (byRes.length > 0) return byRes;
-      }
-      return all;
-    };
+    const selectAlertSnapshots = (index: number): { snapshots: AlertReceiptSnapshot[]; requireAll: boolean } =>
+      selectAlertSnapshotsForClause(clause, index, merged.snapshots, sentenceResources, clauseOffsetInSentence);
+    const selectRelationsSnapshots = (index: number): { snapshots: RelationsReceiptSnapshot[]; requireAll: boolean } =>
+      selectRelationsForClause(clause, index, merged.snapshots, sentenceResources, clauseOffsetInSentence);
 
     // 1. Fault mechanism polarity + per-target scoping + unknown-target guard.
     // Clauses are already split into atomic conjuncts above so uncertainty or catalog-definition
@@ -2703,7 +2612,7 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
         );
         if (negated) {
           if (rule.kind === 'lock') {
-            const actSnaps = selectActivitySnapshots(matchIndex);
+            const { snapshots: actSnaps } = selectActivitySnapshots(matchIndex);
             if (actSnaps.length > 0 && actSnaps.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) {
               return true;
             }
@@ -2906,19 +2815,19 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
     // 5a. Dedicated alert count & completeness grounding (Round-18 P1-1, per-resource Round-19 P1-3).
     if (merged.hasAlertEvidence) {
       const verifyAlertTotal = (val: number, idx: number): boolean => {
-        const snaps = selectAlertSnapshots(idx);
+        const { snapshots: snaps, requireAll } = selectAlertSnapshots(idx);
         if (snaps.length > 0) {
           if (snaps.some(s => s.partial || s.truncated || s.exactTotal === null)) return false;
-          return snaps.some(s => s.exactTotal === val);
+          return (requireAll || val === 0) ? snaps.every(s => s.exactTotal === val) : snaps.some(s => s.exactTotal === val);
         }
         if (merged.alertExactTotals.size > 0) return merged.alertExactTotals.has(val);
         if (merged.hasIncompleteAlertScope) return false;
         return merged.alertReturnedCounts.has(val);
       };
       const verifyAlertReturned = (val: number, idx: number): boolean => {
-        const snaps = selectAlertSnapshots(idx);
+        const { snapshots: snaps, requireAll } = selectAlertSnapshots(idx);
         if (snaps.length > 0) {
-          return snaps.some(s => s.returnedCount === val);
+          return requireAll ? snaps.every(s => s.returnedCount === val) : snaps.some(s => s.returnedCount === val);
         }
         if (merged.alertReturnedCounts.size > 0) return merged.alertReturnedCounts.has(val);
         if (merged.alertExactTotals.size > 0) return merged.alertExactTotals.has(val);
@@ -2966,7 +2875,7 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
     if (emptyRelMatch) {
       const prefix = clause.slice(0, emptyRelMatch.index);
       if (!/(?:并非|不是|不代表|是否|无法确认|不能确认)/.test(prefix)) {
-        const relSnaps = selectRelationsSnapshots(emptyRelMatch.index);
+        const { snapshots: relSnaps } = selectRelationsSnapshots(emptyRelMatch.index);
         if (relSnaps.length > 0) {
           if (relSnaps.some(r => r.count > 0)) return true;
         } else {
@@ -2983,9 +2892,9 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       const val = Number(m[1] ?? m[2]);
       if (!Number.isSafeInteger(val)) continue;
       const idx = m.index ?? 0;
-      const relSnaps = selectRelationsSnapshots(idx);
+      const { snapshots: relSnaps, requireAll } = selectRelationsSnapshots(idx);
       if (relSnaps.length > 0) {
-        if (!relSnaps.some(r => r.count === val)) return true;
+        if (requireAll ? !relSnaps.every(r => r.count === val) : !relSnaps.some(r => r.count === val)) return true;
       } else {
         const relResOwner = resolveResourceOwner(idx);
         if (relResOwner && relResOwner.hasRelationsEvidence) {
@@ -3018,15 +2927,17 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       const matchIdx = m.index ?? 0;
       if (isAntiConflationCounterExample(matchIdx)) continue;
       const val = Number(m[1]);
-      const actSnaps = selectActivitySnapshots(matchIdx);
+      const { snapshots: actSnaps, requireAll } = selectActivitySnapshots(matchIdx);
       if (actSnaps.length > 0 && !(merged.waitEdgesCounts.has(val) && actSnaps.every(s => !s.lockGraphDegraded && s.waitEdgesCount === null))) {
         if (val === 0 && actSnaps.some(s => s.lockGraphDegraded)) return true;
         if (actSnaps.some(s => s.lockGraphDegraded || s.waitEdgesCount !== null)) {
-          if (!actSnaps.some(s => !s.lockGraphDegraded && s.waitEdgesCount === val) && !merged.waitEdgesCounts.has(val)) return true;
+          const matchEdge = (s: MysqlActivityReceiptSnapshot) => !s.lockGraphDegraded && s.waitEdgesCount === val;
+          if (requireAll && !actSnaps.every(matchEdge)) return true;
+          if (!actSnaps.some(matchEdge) && !merged.waitEdgesCounts.has(val)) return true;
           if (val === 0 && !actSnaps.every(s => !s.lockGraphDegraded && s.waitEdgesCount === 0)) {
             if (actSnaps.some(s => s.lockGraphDegraded)) return true;
           }
-          if (!actSnaps.some(s => !s.lockGraphDegraded && s.waitEdgesCount === val)) {
+          if (!actSnaps.some(matchEdge)) {
             // Only allow fallback to merged.waitEdgesCounts when a non-activity historical snapshot supplied wait_edges
             const hasNonActivityEdgeSource = merged.snapshots.some(s => s.mysqlActivity === null) && merged.waitEdgesCounts.has(val);
             if (!hasNonActivityEdgeSource) return true;
@@ -3065,10 +2976,12 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       const matchIdx = m.index ?? 0;
       if (isAntiConflationCounterExample(matchIdx)) continue;
       const val = Number(m[1]);
-      const actSnaps = selectActivitySnapshots(matchIdx);
+      const { snapshots: actSnaps, requireAll } = selectActivitySnapshots(matchIdx);
       if (actSnaps.length > 0 && actSnaps.some(s => s.lockGraphDegraded || s.waitersCount !== null)) {
         if (val === 0 && actSnaps.some(s => s.lockGraphDegraded)) return true;
-        if (!actSnaps.some(s => !s.lockGraphDegraded && s.waitersCount === val)) {
+        const matchWaiter = (s: MysqlActivityReceiptSnapshot) => !s.lockGraphDegraded && s.waitersCount === val;
+        if (requireAll && !actSnaps.every(matchWaiter)) return true;
+        if (!actSnaps.some(matchWaiter)) {
           const hasNonActivityWaiterSource = merged.snapshots.some(s => s.mysqlActivity === null) && merged.waitersCounts.has(val);
           if (!hasNonActivityWaiterSource) return true;
         }
@@ -3106,18 +3019,20 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       const cmdRaw = m[1] ?? m[5] ?? m[7] ?? m[9] ?? m[10] ?? m[12];
       const val = Number(m[2] ?? m[3] ?? m[4] ?? m[6] ?? m[8] ?? m[11] ?? m[13] ?? m[14]);
       const cmdKind = normalizeSessionCmd(cmdRaw);
-      const actSnaps = selectActivitySnapshots(matchIdx);
+      const { snapshots: actSnaps, requireAll } = selectActivitySnapshots(matchIdx);
       if (actSnaps.length > 0 && actSnaps.some(s => s.sessionsDegraded || s.sessionsTotal !== null)) {
         if (val === 0 && actSnaps.some(s => s.sessionsDegraded)) return true;
         if (m[14] !== undefined) {
           // Bare `session_count=N` matches any valid command count or total on a non-degraded snapshot
-          const ok = actSnaps.some(s => !s.sessionsDegraded && (s.sessionsTotal === val || s.sleepCount === val || s.queryCount === val));
+          const matchBare = (s: MysqlActivityReceiptSnapshot) => !s.sessionsDegraded && (s.sessionsTotal === val || s.sleepCount === val || s.queryCount === val);
+          const ok = requireAll ? actSnaps.every(matchBare) : actSnaps.some(matchBare);
           if (!ok) return true;
           continue;
         }
-        const ok = actSnaps.some(s => !s.sessionsDegraded && (
+        const matchCmd = (s: MysqlActivityReceiptSnapshot) => !s.sessionsDegraded && (
           cmdKind === 'sleep' ? s.sleepCount === val : (cmdKind === 'query' ? s.queryCount === val : s.sessionsTotal === val)
-        ));
+        );
+        const ok = requireAll ? actSnaps.every(matchCmd) : actSnaps.some(matchCmd);
         if (!ok) return true;
         continue;
       }
@@ -3172,10 +3087,11 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       const prefix = clause.slice(0, matchIdx);
       if (/(?:并非|不是|不代表|是否|无法确认|不能确认|非\s*Sleep)/.test(prefix)) continue;
       const cmdKind = normalizeSessionCmd(m[1]);
-      const actSnaps = selectActivitySnapshots(matchIdx);
+      const { snapshots: actSnaps, requireAll } = selectActivitySnapshots(matchIdx);
       if (actSnaps.length > 0 && actSnaps.some(s => s.sessionsDegraded || s.sessionsTotal !== null)) {
         if (actSnaps.some(s => s.sessionsDegraded)) return true;
-        const ok = actSnaps.some(s => cmdKind === 'sleep' ? s.sleepCount === 0 : (cmdKind === 'query' ? s.queryCount === 0 : s.sessionsTotal === 0));
+        const matchZero = (s: MysqlActivityReceiptSnapshot) => cmdKind === 'sleep' ? s.sleepCount === 0 : (cmdKind === 'query' ? s.queryCount === 0 : s.sessionsTotal === 0);
+        const ok = requireAll ? actSnaps.every(matchZero) : actSnaps.some(matchZero);
         if (!ok) return true;
         continue;
       }
@@ -3217,10 +3133,11 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
     for (const m of trxCountMatches) {
       const matchIdx = m.index ?? 0;
       const val = Number(m[1]);
-      const actSnaps = selectActivitySnapshots(matchIdx);
+      const { snapshots: actSnaps, requireAll } = selectActivitySnapshots(matchIdx);
       if (actSnaps.length > 0 && actSnaps.some(s => s.activeTrxDegraded || s.activeTrxCount !== null)) {
         if (val === 0 && actSnaps.some(s => s.activeTrxDegraded)) return true;
-        if (!actSnaps.some(s => !s.activeTrxDegraded && s.activeTrxCount === val)) return true;
+        const matchTrx = (s: MysqlActivityReceiptSnapshot) => !s.activeTrxDegraded && s.activeTrxCount === val;
+        if (requireAll ? !actSnaps.every(matchTrx) : !actSnaps.some(matchTrx)) return true;
         continue;
       }
       const resOwner = resolveResourceOwner(matchIdx);
@@ -3240,10 +3157,10 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       const matchIdx = m.index ?? 0;
       const prefix = clause.slice(0, matchIdx);
       if (/(?:并非|不是|不代表|是否|无法确认|不能确认)/.test(prefix)) continue;
-      const actSnaps = selectActivitySnapshots(matchIdx);
+      const { snapshots: actSnaps, requireAll } = selectActivitySnapshots(matchIdx);
       if (actSnaps.length > 0 && actSnaps.some(s => s.activeTrxDegraded || s.activeTrxCount !== null)) {
         if (actSnaps.some(s => s.activeTrxDegraded)) return true;
-        if (!actSnaps.some(s => s.activeTrxCount === 0)) return true;
+        if (requireAll ? !actSnaps.every(s => s.activeTrxCount === 0) : !actSnaps.some(s => s.activeTrxCount === 0)) return true;
         continue;
       }
       const resOwner = resolveResourceOwner(matchIdx);
@@ -3326,7 +3243,7 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
         if (!isGroundedInPool(n, owner.numbers, isPct)) return true;
       } else {
         // Scope time-paired observations strictly by mentioned dimension, metric/domain, and resource (Round-19 P1-4)
-        const mentionedResRef = resolveResourceRef(matchStart);
+        const mentionedResRef = resolveScopedResourceRefs(clause, matchStart, sentenceResources, clauseOffsetInSentence).refs.at(-1) ?? null;
         const mentionedDims = new Set<string>();
         for (const obs of merged.observations) {
           for (const [sk, sv] of obs.scopes.entries()) {

@@ -1895,6 +1895,131 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
         },
         expectedPublished: false,
       },
+      {
+        key: 'v2-w2-p1-1-trojan-gap-qps-latency-rejected',
+        toolCalls: [
+          { id: 'c_m', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history' }, receipt: multiMetricReceipt },
+        ],
+        output: {
+          analysisVersion: 2,
+          summary: '实例 101 QPS 飙升至 8500 次/秒，响应延迟 4500ms，320 个订单超时。',
+          claims: [{
+            statement: '实例 101 QPS 飙升至 8500 次/秒，响应延迟 4500ms，320 个订单超时。',
+            supportingToolCallIds: ['c_m'],
+            contradictingToolCallIds: [],
+            facts: [{ kind: 'evidence_gap', toolCallId: 'c_m', gapType: 'unsupported' }],
+          }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      {
+        key: 'v2-w2-p1-1-cross-dim-dudao-and-uncited-alert-rejected',
+        toolCalls: [
+          { id: 'c_m', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history' }, receipt: multiMetricReceipt },
+          { id: 'c_al', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', alerts: [{ id: 9001, resource: { type: 'instance', id: 101 }, status: 'firing', severity: 'warning', startedAt: t22 }], total: 1, partial: false, truncated: false } } },
+        ],
+        output: {
+          analysisVersion: 2,
+          summary: '实例 101 当前无活跃告警，已确认活动告警总数为 0 条。',
+          claims: [{
+            statement: '实例 101 当前无活跃告警，已确认活动告警总数为 0 条，db_svc_00 在 04:25:00Z 读到 16 个连接。',
+            supportingToolCallIds: ['c_m'],
+            contradictingToolCallIds: [],
+            facts: [{ kind: 'metric_point', toolCallId: 'c_m', metricId: 'mysql.threads.connected', dimension: 'db_svc_00', value: 4, time: t25 }],
+          }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      {
+        key: 'v2-w2-p1-4-conjunction-multi-resource-alerts-0-rejected',
+        toolCalls: [
+          { id: 'c_al101', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', alerts: [{ id: 9001, resource: { type: 'instance', id: 101 }, status: 'firing', severity: 'warning', startedAt: t22 }], total: 1, partial: false, truncated: false } } },
+          { id: 'c_al201', name: 'get_server_alerts', arguments: { serverId: 201 }, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', resource: { type: 'server', id: 201 }, server_id: 201, alerts: [], total: 0, partial: false, truncated: false } } },
+        ],
+        output: {
+          analysisVersion: 2,
+          summary: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
+          claims: [{
+            statement: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
+            supportingToolCallIds: ['c_al101', 'c_al201'],
+            contradictingToolCallIds: [],
+            facts: [{ kind: 'alert_snapshot', toolCallId: 'c_al201', resource: 'server:201', returnedCount: 0, exactTotal: 0 }],
+          }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      {
+        key: 'v1-w2-p1-4-conjunction-multi-resource-alerts-0-rejected',
+        toolCalls: [
+          { id: 'c_al101', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', alerts: [{ id: 9001, resource: { type: 'instance', id: 101 }, status: 'firing', severity: 'warning', startedAt: t22 }], total: 1, partial: false, truncated: false } } },
+          { id: 'c_al201', name: 'get_server_alerts', arguments: { serverId: 201 }, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', resource: { type: 'server', id: 201 }, server_id: 201, alerts: [], total: 0, partial: false, truncated: false } } },
+        ],
+        output: {
+          analysisVersion: 1,
+          summary: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
+          claims: [{
+            statement: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
+            supportingToolCallIds: ['c_al101', 'c_al201'],
+            contradictingToolCallIds: [],
+          }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      {
+        key: 'v2-w2-p1-3-and-p1-2-evidenced-root-cause-and-session_states-publishes',
+        toolCalls: [
+          {
+            id: 'c_act_lock',
+            name: 'read_mysql_activity',
+            arguments: { instance_id: 101 },
+            receipt: {
+              success: true,
+              status: 'success',
+              data: {
+                instanceId: 101,
+                observedAt: '2026-11-29T04:30:00.000Z',
+                truncated: false,
+                degraded_sections: [],
+                session_states: [
+                  { command: 'Query', activity_state: 'updating', session_count: 7, max_duration_seconds: 44 },
+                  { command: 'Sleep', activity_state: 'NONE', session_count: 1, max_duration_seconds: 45 },
+                ],
+                active_transactions: [{ trx_id: 'trx_w1', trx_state: 'LOCK WAIT' }, { trx_id: 'trx_s30', trx_state: 'RUNNING' }],
+                lock_wait_chains: {
+                  edges: [{ waiting_trx_id: 'trx_w1', blocking_trx_id: 'trx_s30' }],
+                  root_blockers: [{ session_id: 's30', command: 'Sleep' }],
+                  has_cycle: false,
+                  graph_complete: true,
+                  truncated: false,
+                },
+              },
+            },
+          },
+        ],
+        output: {
+          analysisVersion: 2,
+          summary: '现场快照证实阻塞根因为 Sleep 事务 trx_s30 持有行锁导致 1 个等待事务。',
+          claims: [
+            {
+              statement: '现场快照证实故障原因为会话 s30 持有行锁，等待事务 1 个、等待边 1 条。',
+              supportingToolCallIds: ['c_act_lock'],
+              contradictingToolCallIds: [],
+              facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act_lock', instanceId: 101, section: 'lock_wait_chains', waitersCount: 1, waitEdgesCount: 1, rootBlockerSessionId: 's30' }],
+            },
+            {
+              statement: '现场快照显示 Query 7 个、Sleep 1 个。',
+              supportingToolCallIds: ['c_act_lock'],
+              facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act_lock', instanceId: 101, section: 'session_states', queryCount: 7, sleepCount: 1 }],
+            },
+          ],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: true,
+      },
     ];
 
     try {

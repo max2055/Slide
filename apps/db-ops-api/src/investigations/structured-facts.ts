@@ -4,9 +4,7 @@ import { projectMetricSeries } from '../monitoring/hertzbeat/metric-projection.j
 
 class TbUnion<T extends readonly [TbSchema<any, any>, ...TbSchema<any, any>[]]> extends TbSchema<T[number]['_output'], T[number]['_input']> {
   constructor(private readonly options: T) { super(); }
-  toTypeBox(): TSchema {
-    return Type.Union(this.options.map(o => o.toTypeBox()));
-  }
+  toTypeBox(): TSchema { return Type.Union(this.options.map(o => o.toTypeBox())); }
   _parse(value: unknown, path: Array<string | number>): SafeParseResult<T[number]['_output']> {
     for (const opt of this.options) {
       const res = opt._parse(value, path);
@@ -39,8 +37,8 @@ export const SERVER_LEGACY_METRIC_ALIASES: Record<string, string> = {
   filesystem_inode_usage: 'linux.filesystem.inode_used_percent',
 };
 
-export const EPOCH_MS_MIN = 946_684_800_000; // 2000-01-01T00:00:00.000Z
-export const EPOCH_MS_MAX = 4_102_444_800_000; // 2100-01-01T00:00:00.000Z
+export const EPOCH_MS_MIN = 946_684_800_000;
+export const EPOCH_MS_MAX = 4_102_444_800_000;
 
 export function isEpochMsTimestamp(n: number): boolean {
   return Number.isInteger(n) && n >= EPOCH_MS_MIN && n <= EPOCH_MS_MAX;
@@ -48,8 +46,7 @@ export function isEpochMsTimestamp(n: number): boolean {
 
 export function approxEqual(a: number, b: number, relTolerance = 1e-4): boolean {
   if (a === b) return true;
-  const scale = Math.max(Math.abs(a), Math.abs(b), 1);
-  return Math.abs(a - b) <= scale * relTolerance;
+  return Math.abs(a - b) <= Math.max(Math.abs(a), Math.abs(b), 1) * relTolerance;
 }
 
 export function decodeJsonIfString(value: unknown): unknown {
@@ -66,24 +63,17 @@ export function extractRawObject(row: any): unknown {
 
 export function normalizeResourceRef(raw: unknown): string | null {
   if (typeof raw === 'string') {
-    const trimmed = raw.trim().toLowerCase();
-    const m = trimmed.match(/^(instance|server|network_device|database_instance|mysql|host|node)\s*[:：#]?\s*(\d+)$/);
+    const m = raw.trim().toLowerCase().match(/^(instance|server|network_device|database_instance|mysql|host|node)\s*[:：#]?\s*(\d+)$/);
     if (!m) return null;
-    const kind = m[1] === 'database_instance' || m[1] === 'mysql'
-      ? 'instance'
-      : (m[1] === 'host' || m[1] === 'node' ? 'server' : m[1]);
+    const kind = m[1] === 'database_instance' || m[1] === 'mysql' ? 'instance' : (m[1] === 'host' || m[1] === 'node' ? 'server' : m[1]);
     return `${kind}:${Number(m[2])}`;
   }
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    const obj = raw as Record<string, unknown>;
-    const type = typeof obj.type === 'string'
-      ? obj.type.trim().toLowerCase()
-      : (typeof obj.resourceType === 'string' ? obj.resourceType.trim().toLowerCase() : '');
-    const id = Number(obj.id ?? obj.resourceId);
+    const o = raw as Record<string, unknown>;
+    const type = typeof o.type === 'string' ? o.type.trim().toLowerCase() : (typeof o.resourceType === 'string' ? o.resourceType.trim().toLowerCase() : '');
+    const id = Number(o.id ?? o.resourceId);
     if (type && Number.isInteger(id) && id > 0) {
-      const kind = type === 'database_instance' || type === 'mysql'
-        ? 'instance'
-        : (type === 'host' || type === 'node' ? 'server' : type);
+      const kind = type === 'database_instance' || type === 'mysql' ? 'instance' : (type === 'host' || type === 'node' ? 'server' : type);
       return `${kind}:${id}`;
     }
   }
@@ -91,8 +81,8 @@ export function normalizeResourceRef(raw: unknown): string | null {
 }
 
 export function extractResourceScopeKey(obj: Record<string, unknown>): string | null {
-  const fromResource = normalizeResourceRef(obj.resource);
-  if (fromResource) return fromResource;
+  const fromRes = normalizeResourceRef(obj.resource);
+  if (fromRes) return fromRes;
   const instId = Number(obj.instanceId ?? obj.instance_id);
   if (Number.isInteger(instId) && instId > 0) return `instance:${instId}`;
   const srvId = Number(obj.serverId ?? obj.server_id);
@@ -102,38 +92,84 @@ export function extractResourceScopeKey(obj: Record<string, unknown>): string | 
   return null;
 }
 
-export function extractResourceMentions(text: string): Array<{ index: number; end: number; ref: string }> {
-  const out: Array<{ index: number; end: number; ref: string }> = [];
-  const patterns: Array<{ re: RegExp; kind: 'instance' | 'server' | 'network_device' }> = [
-    { re: /\b(?:instance|database_instance)\s*[:：#]?\s*(\d+)\b/gi, kind: 'instance' },
-    { re: /\b(?:instance_?id|resource_?id|resource\.id)\s*(?:[:=：]|为|是)\s*(\d+)\b/gi, kind: 'instance' },
-    { re: /(?:实例|数据库实例)\s*[#:]?\s*(\d+)(?!\d)/g, kind: 'instance' },
-    { re: /\b(?:server|host|node)\s*[:：#]?\s*(\d+)\b/gi, kind: 'server' },
-    { re: /\bserver_?id\s*(?:[:=：]|为|是)\s*(\d+)\b/gi, kind: 'server' },
-    { re: /(?:服务器|主机|宿主机)\s*[#:]?\s*(\d+)(?!\d)/g, kind: 'server' },
-    { re: /\bnetwork_device\s*[:：#]?\s*(\d+)\b/gi, kind: 'network_device' },
-    { re: /(?:网络设备)\s*[#:]?\s*(\d+)(?!\d)/g, kind: 'network_device' },
+export interface ResourceMention { index: number; end: number; ref: string }
+
+export function extractResourceMentions(text: string): ResourceMention[] {
+  const out: ResourceMention[] = [];
+  const patterns: Array<{ re: RegExp; kind?: 'instance' | 'server' | 'network_device' }> = [
+    { re: /\b(instance|server|network_device)\s*[:：#]\s*(\d+)(?!\d)/gi },
+    { re: /\b(instance|server|network_device)[_.]?id\s*(?:[:=：]|为|是)\s*(\d+)(?!\d)/gi },
+    { re: /\b(?:resource_?id|resource\.id)\s*(?:[:=：]|为|是)\s*(\d+)(?!\d)/gi, kind: 'instance' },
+    { re: /(?:数据库)?(实例|服务器|宿主机|主机|网络设备)\s*(?:#\s*|(?:id|ID|编号)\s*(?:[:=：]|为|是)?\s*)?(\d+)(?!\d)/g },
+    { re: /\b(instance|database_instance)\s+(\d+)(?!\d)/gi, kind: 'instance' },
+    { re: /\b(server|host|node)\s+(\d+)(?!\d)/gi, kind: 'server' },
   ];
   for (const { re, kind } of patterns) {
     for (const m of text.matchAll(re)) {
-      const id = Number(m[1]);
-      if (Number.isInteger(id) && id > 0) {
-        out.push({ index: m.index ?? 0, end: (m.index ?? 0) + m[0].length, ref: `${kind}:${id}` });
+      const id = Number(kind ? (m[2] ?? m[1]) : m[2]);
+      if (!Number.isInteger(id) || id <= 0) continue;
+      let resolved: string;
+      if (kind) resolved = `${kind}:${id}`;
+      else {
+        const rawKind = m[1].toLowerCase();
+        resolved = rawKind === '实例' || rawKind === 'instance' ? `instance:${id}` : (rawKind === '网络设备' || rawKind === 'network_device' ? `network_device:${id}` : `server:${id}`);
       }
+      out.push({ index: m.index ?? 0, end: (m.index ?? 0) + m[0].length, ref: resolved });
     }
   }
-  return out.sort((a, b) => a.index - b.index);
+  out.sort((a, b) => a.index - b.index || (b.end - b.index) - (a.end - a.index));
+  // Deduplicate overlapping spans (keep longest)
+  const deduped: ResourceMention[] = [];
+  for (const h of out) {
+    if (deduped.some(prev => h.index >= prev.index && h.end <= prev.end)) continue;
+    deduped.push(h);
+  }
+  return deduped;
 }
 
 /**
- * Parse an explicit timestamp (epoch ms integer OR full ISO-8601 UTC/offset string).
- * Returns `{ ms, wholeSecond }` where `wholeSecond` is true when an ISO string omits fractional ms.
+ * Resolve one or MULTIPLE coordinated resource refs governing a slot at `matchIdx` (fixes W2-P1-4).
+ * When a clause/sentence coordinates multiple resources (e.g. "实例 101 与主机 201 均无活跃告警"),
+ * returns ALL coordinated refs so zero/empty assertions must hold for EVERY resource!
  */
-export function parseExplicitTimestampMs(raw: unknown): { ms: number; wholeSecond: boolean } | null {
-  if (typeof raw === 'number') {
-    if (isEpochMsTimestamp(raw)) return { ms: raw, wholeSecond: false };
-    return null;
+export function resolveScopedResourceRefs(
+  clause: string,
+  matchIdx: number,
+  sentenceResources: readonly ResourceMention[] = [],
+  clauseOffsetInSentence = 0,
+): { refs: string[]; isConjunction: boolean } {
+  const clauseRes = extractResourceMentions(clause);
+  const collective = /(?:两台|多台|全部|所有|各(?:台)?|均|都|全都)/.test(clause);
+  const inspectList = (list: readonly ResourceMention[], text: string, cutoff: number): { refs: string[]; isConjunction: boolean } => {
+    const before = list.filter(m => m.end <= cutoff);
+    const pool = before.length > 0 ? before : list;
+    const distinct = [...new Set(pool.map(m => m.ref))];
+    if (distinct.length <= 1) return { refs: distinct, isConjunction: false };
+    // Check if consecutive mentions in `before` (or `pool`) are coordinated via 与/和/及/、 or collective quantifier
+    let hasCoord = collective;
+    if (!hasCoord && before.length >= 2) {
+      for (let i = 1; i < before.length; i++) {
+        const between = text.slice(before[i - 1].end, before[i].index);
+        if (/^\s*(?:与|和|及|以及|、|,|，)\s*$/.test(between)) { hasCoord = true; break; }
+      }
+    }
+    if (hasCoord) return { refs: distinct, isConjunction: true };
+    const nearest = before.at(-1) ?? pool[0];
+    return { refs: [nearest.ref], isConjunction: false };
+  };
+  if (clauseRes.length > 0) return inspectList(clauseRes, clause, matchIdx);
+  if (sentenceResources.length > 0) {
+    const beforeClause = sentenceResources.filter(m => m.index < clauseOffsetInSentence);
+    const pool = beforeClause.length > 0 ? beforeClause : sentenceResources;
+    const distinct = [...new Set(pool.map(m => m.ref))];
+    if (distinct.length >= 2) return { refs: distinct, isConjunction: true };
+    return { refs: distinct, isConjunction: false };
   }
+  return { refs: [], isConjunction: collective };
+}
+
+export function parseExplicitTimestampMs(raw: unknown): { ms: number; wholeSecond: boolean } | null {
+  if (typeof raw === 'number') return isEpochMsTimestamp(raw) ? { ms: raw, wholeSecond: false } : null;
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
     if (/^\d{13}$/.test(trimmed)) {
@@ -141,20 +177,15 @@ export function parseExplicitTimestampMs(raw: unknown): { ms: number; wholeSecon
       return isEpochMsTimestamp(n) ? { ms: n, wholeSecond: false } : null;
     }
     if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
-      const normalized = trimmed.includes(' ') ? trimmed.replace(' ', 'T') : trimmed;
-      const ms = Date.parse(normalized);
-      if (Number.isFinite(ms) && isEpochMsTimestamp(ms)) {
-        return { ms, wholeSecond: !/\.\d+/.test(trimmed) };
-      }
+      const ms = Date.parse(trimmed.includes(' ') ? trimmed.replace(' ', 'T') : trimmed);
+      if (Number.isFinite(ms) && isEpochMsTimestamp(ms)) return { ms, wholeSecond: !/\.\d+/.test(trimmed) };
     }
   }
   return null;
 }
 
 export function timestampMatches(actualMs: number, stated: { ms: number; wholeSecond: boolean }): boolean {
-  if (actualMs === stated.ms) return true;
-  if (stated.wholeSecond && Math.floor(actualMs / 1000) * 1000 === stated.ms) return true;
-  return false;
+  return actualMs === stated.ms || (stated.wholeSecond && Math.floor(actualMs / 1000) * 1000 === stated.ms);
 }
 
 function normalizeMetricId(raw: string): string {
@@ -163,62 +194,42 @@ function normalizeMetricId(raw: string): string {
 }
 
 function normalizeUnitFamily(raw: string): { family: 'percent' | 'bytes' | 'duration' | 'count' | 'other'; factor: number; raw: string } {
-  const trimmed = raw.trim();
-  const lower = trimmed.toLowerCase();
+  const lower = raw.trim().toLowerCase();
   if (lower === '%' || lower === 'percent' || lower === 'pct') return { family: 'percent', factor: 1, raw: lower };
   if (lower === 'ms' || lower === '毫秒') return { family: 'duration', factor: 1, raw: lower };
-  if (lower === 's' || lower === 'sec' || lower === 'secs' || lower === 'second' || lower === 'seconds' || lower === '秒') return { family: 'duration', factor: 1000, raw: lower };
-  if (lower === 'm' || lower === 'min' || lower === 'mins' || lower === 'minute' || lower === 'minutes' || lower === '分钟') return { family: 'duration', factor: 60_000, raw: lower };
-  if (lower === 'b' || lower === 'by' || lower === 'byte' || lower === 'bytes' || lower === '字节') return { family: 'bytes', factor: 1, raw: lower };
-  if (lower === 'kb') return { family: 'bytes', factor: 1e3, raw: lower };
-  if (lower === 'kib') return { family: 'bytes', factor: 1024, raw: lower };
-  if (lower === 'mb') return { family: 'bytes', factor: 1e6, raw: lower };
-  if (lower === 'mib') return { family: 'bytes', factor: 1024 ** 2, raw: lower };
-  if (lower === 'gb') return { family: 'bytes', factor: 1e9, raw: lower };
-  if (lower === 'gib') return { family: 'bytes', factor: 1024 ** 3, raw: lower };
-  if (lower === 'tb') return { family: 'bytes', factor: 1e12, raw: lower };
-  if (lower === 'tib') return { family: 'bytes', factor: 1024 ** 4, raw: lower };
-  if (lower === '个' || lower === 'count' || lower === '条' || lower === '次' || lower === 'sessions' || lower === 'threads' || lower === 'connections') {
-    return { family: 'count', factor: 1, raw: lower };
-  }
+  if (/^(?:s|sec|secs|second|seconds|秒)$/.test(lower)) return { family: 'duration', factor: 1000, raw: lower };
+  if (/^(?:m|min|mins|minute|minutes|分钟)$/.test(lower)) return { family: 'duration', factor: 60_000, raw: lower };
+  if (/^(?:b|by|byte|bytes|字节)$/.test(lower)) return { family: 'bytes', factor: 1, raw: lower };
+  const byteMap: Record<string, number> = { kb: 1e3, kib: 1024, mb: 1e6, mib: 1024 ** 2, gb: 1e9, gib: 1024 ** 3, tb: 1e12, tib: 1024 ** 4 };
+  if (byteMap[lower]) return { family: 'bytes', factor: byteMap[lower], raw: lower };
+  if (/^(?:个|count|条|次|sessions|threads|connections)$/.test(lower)) return { family: 'count', factor: 1, raw: lower };
   return { family: 'other', factor: 1, raw: lower };
 }
 
 function unitsAndValuesMatch(actualValue: number, actualUnit: string | undefined, statedValue: number, statedUnit: string | undefined): boolean {
-  if (!statedUnit || !actualUnit) {
-    if (statedUnit && !actualUnit) {
-      // Allow count-like label only if actual had no unit? Keep strict if actual unit was absent and stated unit is incompatible.
-      return approxEqual(actualValue, statedValue);
-    }
-    return approxEqual(actualValue, statedValue);
-  }
+  if (!statedUnit) return approxEqual(actualValue, statedValue);
+  // Fail closed when receipt omitted `unit` so models cannot fabricate arbitrary units like 'GB' (W2-P1-1 / V2_7)
+  if (!actualUnit) return false;
   const a = normalizeUnitFamily(actualUnit);
   const s = normalizeUnitFamily(statedUnit);
   if (a.raw === s.raw) return approxEqual(actualValue, statedValue);
   if (a.family === 'count' && s.family === 'count') {
-    // Allow Chinese '个' <-> 'count' equivalence ONLY when both are generic count units; forbid '个' vs '次' mismatch
     const genericCount = new Set(['个', 'count', 'sessions', 'threads', 'connections']);
-    if (genericCount.has(a.raw) && genericCount.has(s.raw)) return approxEqual(actualValue, statedValue);
-    return false;
+    return genericCount.has(a.raw) && genericCount.has(s.raw) && approxEqual(actualValue, statedValue);
   }
   if (a.family !== s.family) return false;
-  if (a.family === 'duration') {
-    return approxEqual(actualValue * a.factor, statedValue * s.factor);
-  }
+  if (a.family === 'duration') return approxEqual(actualValue * a.factor, statedValue * s.factor);
   if (a.family === 'bytes') {
     const actualBytes = actualValue * a.factor;
-    const statedBytes = statedValue * s.factor;
-    if (approxEqual(actualBytes, statedBytes, 0.015)) return true;
-    // Allow binary/decimal GB/GiB rounding only if exact factor matches
-    const altFactors: Record<string, number> = { kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3, tb: 1024 ** 4 };
-    if (altFactors[s.raw] && approxEqual(actualBytes, statedValue * altFactors[s.raw], 0.015)) return true;
-    return false;
+    if (approxEqual(actualBytes, statedValue * s.factor, 0.015)) return true;
+    const binAlt: Record<string, number> = { kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3, tb: 1024 ** 4 };
+    return Boolean(binAlt[s.raw] && approxEqual(actualBytes, statedValue * binAlt[s.raw], 0.015));
   }
   return approxEqual(actualValue, statedValue);
 }
 
 // ============================================================================
-// Structured Fact Schemas (analysisVersion: 2)
+// Structured Fact Schemas (analysisVersion: 2) — Strict Runtime + Receipt Aliases
 // ============================================================================
 
 const refId = tb.string().trim().min(1).max(128);
@@ -226,45 +237,39 @@ const shortStr = tb.string().trim().min(1).max(160);
 const timestampInput = tbUnion([tb.number(), shortStr]);
 const alertIdInput = tbUnion([tb.number(), shortStr]);
 
-export const METRIC_STAT_KINDS = [
-  'peak',
-  'trough',
-  'latest',
-  'point_count',
-  'series_count',
-  'input_points',
-  'valid_points',
-  'null_points',
-  'output_points',
-  'max_gap_ms',
-  'trailing_gap_ms',
-  'preview_point_count',
-  'receipt_point_count',
+export const CANONICAL_METRIC_STATS = [
+  'peak', 'trough', 'latest', 'point_count', 'series_count',
+  'input_points', 'valid_points', 'null_points', 'output_points',
+  'max_gap_ms', 'trailing_gap_ms', 'preview_point_count', 'receipt_point_count',
 ] as const;
 
-export const MYSQL_SECTION_KINDS = ['sessions', 'active_transactions', 'lock_wait_chains'] as const;
+export const METRIC_STAT_ALIASES: Record<string, (typeof CANONICAL_METRIC_STATS)[number]> = {
+  inputPoints: 'input_points',
+  validPoints: 'valid_points',
+  nullPoints: 'null_points',
+  outputPoints: 'output_points',
+  maxGapMs: 'max_gap_ms',
+  trailingGapMs: 'trailing_gap_ms',
+  previewPointCount: 'preview_point_count',
+  receiptPointCount: 'receipt_point_count',
+};
+
+export const METRIC_STAT_INPUT_ENUM = [
+  ...CANONICAL_METRIC_STATS,
+  'inputPoints', 'validPoints', 'nullPoints', 'outputPoints',
+  'maxGapMs', 'trailingGapMs', 'previewPointCount', 'receiptPointCount',
+] as const;
+
+export const MYSQL_SECTION_INPUT_ENUM = ['sessions', 'session_states', 'active_transactions', 'lock_wait_chains'] as const;
 
 export const GAP_TYPES = [
-  'missing_metric',
-  'stale_metric',
-  'partial_scope',
-  'truncated',
-  'degraded_section',
-  'empty_window',
-  'snapshot_window_mismatch',
-  'catalog_only',
-  'unsupported',
+  'missing_metric', 'stale_metric', 'partial_scope', 'truncated',
+  'degraded_section', 'empty_window', 'snapshot_window_mismatch', 'catalog_only', 'unsupported',
 ] as const;
 
 export const FACT_KINDS = [
-  'metric_point',
-  'metric_summary',
-  'alert_snapshot',
-  'alert_item',
-  'mysql_activity_section',
-  'relation_set',
-  'evidence_gap',
-  'general_observation',
+  'metric_point', 'metric_summary', 'alert_snapshot', 'alert_item',
+  'mysql_activity_section', 'relation_set', 'evidence_gap', 'general_observation',
 ] as const;
 
 const MetricPointFactSchema = tb.strictObject({
@@ -284,7 +289,7 @@ const MetricSummaryFactSchema = tb.strictObject({
   resource: shortStr.optional(),
   metricId: shortStr,
   dimension: shortStr.nullable().optional(),
-  stat: tb.enum(METRIC_STAT_KINDS),
+  stat: tb.enum(METRIC_STAT_INPUT_ENUM),
   value: tb.number(),
   time: timestampInput.optional(),
   from: timestampInput.optional(),
@@ -322,7 +327,7 @@ const MysqlActivitySectionFactSchema = tb.strictObject({
   instanceId: tb.number().optional(),
   resource: shortStr.optional(),
   observedAt: timestampInput.optional(),
-  section: tb.enum(MYSQL_SECTION_KINDS),
+  section: tb.enum(MYSQL_SECTION_INPUT_ENUM),
   degraded: tb.boolean().optional(),
   sessionsTotal: tb.number().optional(),
   sleepCount: tb.number().optional(),
@@ -349,13 +354,14 @@ const EvidenceGapFactSchema = tb.strictObject({
   resource: shortStr.optional(),
   gapType: tb.enum(GAP_TYPES),
   metricId: shortStr.optional(),
-  section: tb.enum(MYSQL_SECTION_KINDS).optional(),
+  section: tb.enum(MYSQL_SECTION_INPUT_ENUM).optional(),
 });
 
 const GeneralObservationFactSchema = tb.strictObject({
   kind: tb.literal('general_observation'),
   toolCallId: refId,
   resource: shortStr.optional(),
+  note: shortStr.optional(),
 });
 
 export const StructuredFactSchema = tbUnion([
@@ -371,25 +377,16 @@ export const StructuredFactSchema = tbUnion([
 
 export type StructuredFact = TbInfer<typeof StructuredFactSchema>;
 
-/**
- * Ultra-compact JSON-Schema representation embedded into MODEL_OUTPUT_POLICY so
- * the 32K context-window prompt budget stays intact (~3.4 KB total policy),
- * while runtime `StructuredFactSchema` enforces strict per-kind field validation
- * with `additionalProperties: false` on every `analysisVersion: 2` fact.
- */
 export const ProviderStructuredFactSchema = tb.object({
   kind: tb.enum(FACT_KINDS),
   toolCallId: tb.string().min(1).max(128),
 });
 
 // ============================================================================
-// Single-Receipt Ground Truth Extractor (No Lossy Cross-Receipt Merging!)
+// Single-Receipt Ground Truth Extractor
 // ============================================================================
 
-export interface SeriesPointRecord {
-  time?: number;
-  value: number | null;
-}
+export interface SeriesPointRecord { time?: number; value: number | null }
 
 export interface SeriesReceiptRecord {
   dimension: string | null;
@@ -464,6 +461,8 @@ export interface MysqlActivityReceiptSnapshot {
   graphComplete: boolean | null;
   rootBlockerSessionIds: Set<string>;
   degradedSections: Set<'sessions' | 'active_transactions' | 'lock_wait_chains'>;
+  observedDurationsMs: number[];
+  safeActivityNumbers: number[];
 }
 
 export interface RelationsReceiptSnapshot {
@@ -486,6 +485,9 @@ export interface ReceiptSnapshot {
   relations: RelationsReceiptSnapshot | null;
   hasStructuredTelemetry: boolean;
   observedTimestampsMs: Set<number>;
+  observedDurationsMs: number[];
+  observedFaultFlags: Set<'timeout' | 'deadlock' | 'oom'>;
+  historicalRootBlockers: Set<string>;
   rawObj: unknown;
 }
 
@@ -502,39 +504,42 @@ function extractNumericValue(raw: unknown): number | null {
 }
 
 function extractDimensionLabel(seriesObj: Record<string, unknown>): string | null {
-  if (typeof seriesObj.dimension === 'string' && seriesObj.dimension.trim().length > 0) {
-    return seriesObj.dimension.trim();
-  }
-  if (typeof seriesObj.dimensionValue === 'string' && seriesObj.dimensionValue.trim().length > 0) {
-    return seriesObj.dimensionValue.trim();
-  }
+  if (typeof seriesObj.dimension === 'string' && seriesObj.dimension.trim()) return seriesObj.dimension.trim();
+  if (typeof seriesObj.dimensionValue === 'string' && seriesObj.dimensionValue.trim()) return seriesObj.dimensionValue.trim();
   if (seriesObj.dimensions && typeof seriesObj.dimensions === 'object' && !Array.isArray(seriesObj.dimensions)) {
-    const entries = Object.entries(seriesObj.dimensions as Record<string, unknown>)
-      .filter(([, v]) => typeof v === 'string' && v.trim().length > 0);
+    const entries = Object.entries(seriesObj.dimensions as Record<string, unknown>).filter(([, v]) => typeof v === 'string' && v.trim());
     if (entries.length === 1) return String(entries[0][1]).trim();
     if (entries.length > 1) return entries.map(([k, v]) => `${k}=${String(v).trim()}`).join(',');
   }
   return null;
 }
 
-function extractTimestampsRecursive(node: unknown, out: Set<number>, depth = 0): void {
+function walkMetadataRecursive(
+  node: unknown,
+  timestamps: Set<number>,
+  faultFlags: Set<'timeout' | 'deadlock' | 'oom'>,
+  histBlockers: Set<string>,
+  depth = 0,
+): void {
   if (depth > 8 || node === null || node === undefined) return;
-  if (typeof node === 'number') {
-    if (isEpochMsTimestamp(node)) out.add(node);
-    return;
-  }
+  if (typeof node === 'number') { if (isEpochMsTimestamp(node)) timestamps.add(node); return; }
   if (typeof node === 'string') {
     const parsed = parseExplicitTimestampMs(node);
-    if (parsed) out.add(parsed.ms);
+    if (parsed) timestamps.add(parsed.ms);
+    if (/(?:timed_out|ER_LOCK_WAIT_TIMEOUT)/i.test(node)) faultFlags.add('timeout');
+    if (/\bdeadlock\b/i.test(node)) faultFlags.add('deadlock');
+    if (/\boom\b|out_of_memory/i.test(node)) faultFlags.add('oom');
     return;
   }
-  if (Array.isArray(node)) {
-    for (const item of node) extractTimestampsRecursive(item, out, depth + 1);
-    return;
-  }
+  if (Array.isArray(node)) { for (const item of node) walkMetadataRecursive(item, timestamps, faultFlags, histBlockers, depth + 1); return; }
   if (typeof node === 'object') {
-    for (const val of Object.values(node as Record<string, unknown>)) {
-      extractTimestampsRecursive(val, out, depth + 1);
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (k === 'degraded_sections') continue; // Degradation timeout reason is NOT a workload timeout fault
+      if (k === 'root_blocker_session_id' && typeof v === 'string' && v.trim()) histBlockers.add(v.trim());
+      if (k === 'deadlock' && v === true) faultFlags.add('deadlock');
+      if ((k === 'timeout' || k === 'timed_out') && v === true) faultFlags.add('timeout');
+      if ((k === 'oom' || k === 'oom_killed') && v === true) faultFlags.add('oom');
+      walkMetadataRecursive(v, timestamps, faultFlags, histBlockers, depth + 1);
     }
   }
 }
@@ -552,11 +557,11 @@ function extractThresholdsFromString(text: string): number[] {
 
 function extractPointRecord(rawPoint: unknown): { time?: number; value: number } | undefined {
   if (!rawPoint || typeof rawPoint !== 'object') return undefined;
-  const obj = rawPoint as Record<string, unknown>;
-  const val = extractNumericValue(obj.value);
+  const o = rawPoint as Record<string, unknown>;
+  const val = extractNumericValue(o.value);
   if (val === null) return undefined;
-  const parsedTime = parseExplicitTimestampMs(obj.time ?? obj.observed_at ?? obj.observedAt);
-  return { ...(parsedTime ? { time: parsedTime.ms } : {}), value: val };
+  const pt = parseExplicitTimestampMs(o.time ?? o.observed_at ?? o.observedAt);
+  return { ...(pt ? { time: pt.ms } : {}), value: val };
 }
 
 export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapshot {
@@ -567,7 +572,10 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
     : (rawObj && typeof rawObj === 'object' ? (rawObj as Record<string, unknown>) : null);
 
   const observedTimestampsMs = new Set<number>();
-  if (rawObj) extractTimestampsRecursive(rawObj, observedTimestampsMs);
+  const observedFaultFlags = new Set<'timeout' | 'deadlock' | 'oom'>();
+  const historicalRootBlockers = new Set<string>();
+  const observedDurationsMs: number[] = [];
+  if (rawObj) walkMetadataRecursive(rawObj, observedTimestampsMs, observedFaultFlags, historicalRootBlockers);
 
   const resourceKeys = new Set<string>();
   const primaryResource = data ? extractResourceScopeKey(data) : null;
@@ -575,13 +583,11 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
 
   const topStatus = data && typeof data.status === 'string'
     ? data.status.toLowerCase()
-    : (rawObj && typeof (rawObj as Record<string, unknown>).status === 'string'
-      ? String((rawObj as Record<string, unknown>).status).toLowerCase()
-      : null);
+    : (rawObj && typeof (rawObj as Record<string, unknown>).status === 'string' ? String((rawObj as Record<string, unknown>).status).toLowerCase() : null);
   const topTruncated = Boolean(data?.truncated === true);
   const topPartial = Boolean(data?.partial === true || topStatus === 'partial');
 
-  // 1. Extract Metrics (query_metrics / get_resource_observations / get_server_metrics)
+  // 1. Metrics
   const metrics: MetricReceiptRecord[] = [];
   const windowObj = data?.window && typeof data.window === 'object' ? (data.window as Record<string, unknown>) : null;
   const windowFrom = parseExplicitTimestampMs(windowObj?.from)?.ms;
@@ -592,16 +598,10 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
       if (!rawMetric || typeof rawMetric !== 'object') continue;
       const m = rawMetric as Record<string, unknown>;
       const def = m.definition && typeof m.definition === 'object' ? (m.definition as Record<string, unknown>) : null;
-      const idRaw = typeof m.id === 'string'
-        ? m.id
-        : (typeof def?.id === 'string' ? def.id : (typeof m.metricId === 'string' ? m.metricId : ''));
+      const idRaw = typeof m.id === 'string' ? m.id : (typeof def?.id === 'string' ? def.id : (typeof m.metricId === 'string' ? m.metricId : ''));
       if (!idRaw) continue;
-      const unitRaw = typeof m.unit === 'string'
-        ? m.unit
-        : (typeof def?.unit === 'string' ? def.unit : undefined);
-      const statusRaw = typeof m.status === 'string'
-        ? m.status.toLowerCase()
-        : (typeof m.state === 'string' ? m.state.toLowerCase() : (topStatus ?? 'available'));
+      const unitRaw = typeof m.unit === 'string' ? m.unit : (typeof def?.unit === 'string' ? def.unit : undefined);
+      const statusRaw = typeof m.status === 'string' ? m.status.toLowerCase() : (typeof m.state === 'string' ? m.state.toLowerCase() : (topStatus ?? 'available'));
       const metricResource = extractResourceScopeKey(m) ?? primaryResource;
       if (metricResource) resourceKeys.add(metricResource);
 
@@ -620,61 +620,35 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
             const pt = rawPt as Record<string, unknown>;
             const t = parseExplicitTimestampMs(pt.time ?? pt.observed_at ?? pt.observedAt)?.ms;
             const v = pt.value === null ? null : extractNumericValue(pt.value);
-            if (v !== null || pt.value === null) {
-              pts.push({ ...(t !== undefined ? { time: t } : {}), value: v });
-              hasDataSamples = true;
-            }
+            if (v !== null || pt.value === null) { pts.push({ ...(t !== undefined ? { time: t } : {}), value: v }); hasDataSamples = true; }
           }
-          const rawProj = s.projectionSummary && typeof s.projectionSummary === 'object'
-            ? (s.projectionSummary as Record<string, unknown>)
-            : null;
-          const seriesTruncated = Boolean(
-            s.truncated === true || rawProj?.truncated === true || topTruncated,
-          );
-          let previewPointCount = typeof s.previewPointCount === 'number'
-            ? s.previewPointCount
-            : (typeof rawProj?.previewPointCount === 'number' ? rawProj.previewPointCount : undefined);
-          let receiptPointCount = typeof s.receiptPointCount === 'number'
-            ? s.receiptPointCount
-            : (typeof rawProj?.receiptPointCount === 'number' ? rawProj.receiptPointCount : undefined);
-
-          // Mirror executor.ts Stage-2 preview projection count deterministically when raw receipt has >8 points
+          const rawProj = s.projectionSummary && typeof s.projectionSummary === 'object' ? (s.projectionSummary as Record<string, unknown>) : null;
+          const seriesTruncated = Boolean(s.truncated === true || rawProj?.truncated === true || topTruncated);
+          let previewPointCount = typeof s.previewPointCount === 'number' ? s.previewPointCount : (typeof rawProj?.previewPointCount === 'number' ? rawProj.previewPointCount : undefined);
+          let receiptPointCount = typeof s.receiptPointCount === 'number' ? s.receiptPointCount : (typeof rawProj?.receiptPointCount === 'number' ? rawProj.receiptPointCount : undefined);
           if (previewPointCount === undefined && pts.length > 8) {
-            const validTyped = pts.map(p => ({ time: p.time ?? 0, value: p.value }));
-            const preview = projectMetricSeries([{ points: validTyped }], { maxTotalPoints: 8, focus: 'balanced' }).series[0];
+            const preview = projectMetricSeries([{ points: pts.map(p => ({ time: p.time ?? 0, value: p.value })) }], { maxTotalPoints: 8, focus: 'balanced' }).series[0];
             previewPointCount = preview?.points.length ?? Math.min(8, pts.length);
             if (receiptPointCount === undefined) receiptPointCount = pts.length;
           }
-
-          const projectionSummary = (rawProj || previewPointCount !== undefined || receiptPointCount !== undefined)
-            ? {
-                ...(typeof rawProj?.inputPoints === 'number' ? { inputPoints: rawProj.inputPoints } : {}),
-                ...(typeof rawProj?.validPoints === 'number' ? { validPoints: rawProj.validPoints } : {}),
-                ...(typeof rawProj?.nullPoints === 'number' ? { nullPoints: rawProj.nullPoints } : {}),
-                ...(typeof rawProj?.outputPoints === 'number' ? { outputPoints: rawProj.outputPoints } : {}),
-                ...(typeof rawProj?.maxGapMs === 'number' ? { maxGapMs: rawProj.maxGapMs } : {}),
-                ...(typeof rawProj?.leadingGapMs === 'number' ? { leadingGapMs: rawProj.leadingGapMs } : {}),
-                ...(typeof rawProj?.trailingGapMs === 'number' ? { trailingGapMs: rawProj.trailingGapMs } : {}),
-                ...(previewPointCount !== undefined ? { previewPointCount } : {}),
-                ...(receiptPointCount !== undefined ? { receiptPointCount } : {}),
-                ...(extractPointRecord(rawProj?.peak) ? { peak: extractPointRecord(rawProj?.peak) } : {}),
-                ...(extractPointRecord(rawProj?.trough) ? { trough: extractPointRecord(rawProj?.trough) } : {}),
-                ...(extractPointRecord(rawProj?.latest) ? { latest: extractPointRecord(rawProj?.latest) } : {}),
-                ...(typeof rawProj?.truncated === 'boolean' ? { truncated: rawProj.truncated } : {}),
-              }
-            : undefined;
-
-          seriesList.push({
-            dimension: dim,
-            points: pts,
-            truncated: seriesTruncated,
-            windowFrom,
-            windowTo,
-            projectionSummary,
-          });
+          const projectionSummary = (rawProj || previewPointCount !== undefined || receiptPointCount !== undefined) ? {
+            ...(typeof rawProj?.inputPoints === 'number' ? { inputPoints: rawProj.inputPoints } : {}),
+            ...(typeof rawProj?.validPoints === 'number' ? { validPoints: rawProj.validPoints } : {}),
+            ...(typeof rawProj?.nullPoints === 'number' ? { nullPoints: rawProj.nullPoints } : {}),
+            ...(typeof rawProj?.outputPoints === 'number' ? { outputPoints: rawProj.outputPoints } : {}),
+            ...(typeof rawProj?.maxGapMs === 'number' ? { maxGapMs: rawProj.maxGapMs } : {}),
+            ...(typeof rawProj?.leadingGapMs === 'number' ? { leadingGapMs: rawProj.leadingGapMs } : {}),
+            ...(typeof rawProj?.trailingGapMs === 'number' ? { trailingGapMs: rawProj.trailingGapMs } : {}),
+            ...(previewPointCount !== undefined ? { previewPointCount } : {}),
+            ...(receiptPointCount !== undefined ? { receiptPointCount } : {}),
+            ...(extractPointRecord(rawProj?.peak) ? { peak: extractPointRecord(rawProj?.peak) } : {}),
+            ...(extractPointRecord(rawProj?.trough) ? { trough: extractPointRecord(rawProj?.trough) } : {}),
+            ...(extractPointRecord(rawProj?.latest) ? { latest: extractPointRecord(rawProj?.latest) } : {}),
+            ...(typeof rawProj?.truncated === 'boolean' ? { truncated: rawProj.truncated } : {}),
+          } : undefined;
+          seriesList.push({ dimension: dim, points: pts, truncated: seriesTruncated, windowFrom, windowTo, projectionSummary });
         }
       }
-
       if (Array.isArray(m.rows)) {
         const metricTime = parseExplicitTimestampMs(m.time ?? m.observedAt ?? m.observed_at)?.ms;
         for (const rawRow of m.rows) {
@@ -686,51 +660,27 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
           if (v !== null || rr.value === null) {
             hasDataSamples = true;
             const existing = seriesList.find(s => s.dimension === dim);
-            if (existing) {
-              existing.points.push({ ...(rowTime !== undefined ? { time: rowTime } : {}), value: v });
-            } else {
-              seriesList.push({
-                dimension: dim,
-                points: [{ ...(rowTime !== undefined ? { time: rowTime } : {}), value: v }],
-                truncated: topTruncated,
-                windowFrom,
-                windowTo,
-              });
-            }
+            if (existing) existing.points.push({ ...(rowTime !== undefined ? { time: rowTime } : {}), value: v });
+            else seriesList.push({ dimension: dim, points: [{ ...(rowTime !== undefined ? { time: rowTime } : {}), value: v }], truncated: topTruncated, windowFrom, windowTo });
           }
         }
       }
-
-      // Single realtime value on metric object directly (`{ id, time, value }`)
-      if (seriesList.length === 0 && ('value' in m)) {
+      if (seriesList.length === 0 && 'value' in m) {
         const t = parseExplicitTimestampMs(m.time ?? m.observedAt ?? m.observed_at)?.ms;
         const v = m.value === null ? null : extractNumericValue(m.value);
         if (v !== null || m.value === null) {
           hasDataSamples = true;
-          seriesList.push({
-            dimension: extractDimensionLabel(m),
-            points: [{ ...(t !== undefined ? { time: t } : {}), value: v }],
-            truncated: topTruncated,
-            windowFrom,
-            windowTo,
-          });
+          seriesList.push({ dimension: extractDimensionLabel(m), points: [{ ...(t !== undefined ? { time: t } : {}), value: v }], truncated: topTruncated, windowFrom, windowTo });
         }
       }
-
-      const isCatalogOnly = !hasDataSamples && !Array.isArray(m.series) && !Array.isArray(m.rows) && !('value' in m);
       metrics.push({
-        id: idRaw,
-        normalizedId: normalizeMetricId(idRaw),
-        unit: unitRaw,
-        status: statusRaw,
-        resource: metricResource,
-        isCatalogOnly,
+        id: idRaw, normalizedId: normalizeMetricId(idRaw), unit: unitRaw, status: statusRaw, resource: metricResource,
+        isCatalogOnly: !hasDataSamples && !Array.isArray(m.series) && !Array.isArray(m.rows) && !('value' in m),
         series: seriesList,
       });
     }
   }
 
-  // Legacy observations array (`{ observations: [{ resource, metricId, value, time }] }`)
   if (data && Array.isArray(data.observations)) {
     for (const rawObs of data.observations) {
       if (!rawObs || typeof rawObs !== 'object') continue;
@@ -741,24 +691,15 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
       if (obsRes) resourceKeys.add(obsRes);
       const t = parseExplicitTimestampMs(o.time ?? o.observedAt ?? o.observed_at)?.ms;
       const v = o.value === null ? null : extractNumericValue(o.value);
-      const unitRaw = typeof o.unit === 'string' ? o.unit : undefined;
       metrics.push({
-        id: idRaw,
-        normalizedId: normalizeMetricId(idRaw),
-        unit: unitRaw,
-        status: typeof o.status === 'string' ? o.status.toLowerCase() : 'available',
-        resource: obsRes,
-        isCatalogOnly: false,
-        series: [{
-          dimension: extractDimensionLabel(o),
-          points: [{ ...(t !== undefined ? { time: t } : {}), value: v }],
-          truncated: topTruncated,
-        }],
+        id: idRaw, normalizedId: normalizeMetricId(idRaw), unit: typeof o.unit === 'string' ? o.unit : undefined,
+        status: typeof o.status === 'string' ? o.status.toLowerCase() : 'available', resource: obsRes, isCatalogOnly: false,
+        series: [{ dimension: extractDimensionLabel(o), points: [{ ...(t !== undefined ? { time: t } : {}), value: v }], truncated: topTruncated }],
       });
     }
   }
 
-  // 2. Extract Alerts (list_active_alerts / get_server_alerts)
+  // 2. Alerts
   let alerts: AlertReceiptSnapshot | null = null;
   if (data && Array.isArray(data.alerts)) {
     const items: AlertItemRecord[] = [];
@@ -769,13 +710,9 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
       const rawId = a.id ?? a.alert_id ?? a.alertId;
       if (rawId === undefined || rawId === null) continue;
       const numericId = typeof rawId === 'number' && Number.isSafeInteger(rawId)
-        ? rawId
-        : (typeof rawId === 'string' && /^\d+$/.test(rawId.trim()) ? Number(rawId.trim()) : null);
+        ? rawId : (typeof rawId === 'string' && /^\d+$/.test(rawId.trim()) ? Number(rawId.trim()) : null);
       const res = extractResourceScopeKey(a) ?? primaryResource;
-      if (res) {
-        resourceKeys.add(res);
-        itemResourceScopes.add(res);
-      }
+      if (res) { resourceKeys.add(res); itemResourceScopes.add(res); }
       const thresholds: number[] = [];
       for (const tk of ['threshold', 'threshold_value', 'thresholdValue']) {
         const tv = extractNumericValue(a[tk]);
@@ -784,44 +721,28 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
       for (const sk of ['summary', 'description', 'message', 'condition', 'expression', 'expr']) {
         if (typeof a[sk] === 'string') thresholds.push(...extractThresholdsFromString(a[sk] as string));
       }
-      const startedAtMs = parseExplicitTimestampMs(a.startedAt ?? a.created_at ?? a.createdAt)?.ms;
-      const lastSeenAtMs = parseExplicitTimestampMs(a.lastSeenAt ?? a.updated_at)?.ms;
       items.push({
-        id: numericId ?? String(rawId),
-        numericId,
-        resource: res,
+        id: numericId ?? String(rawId), numericId, resource: res,
         status: typeof a.status === 'string' ? a.status.toLowerCase() : undefined,
-        severity: typeof a.severity === 'string'
-          ? a.severity.toLowerCase()
-          : (typeof a.level === 'string' ? a.level.toLowerCase() : undefined),
+        severity: typeof a.severity === 'string' ? a.severity.toLowerCase() : (typeof a.level === 'string' ? a.level.toLowerCase() : undefined),
         thresholds: [...new Set(thresholds)],
-        startedAtMs,
-        lastSeenAtMs,
+        startedAtMs: parseExplicitTimestampMs(a.startedAt ?? a.created_at ?? a.createdAt)?.ms,
+        lastSeenAtMs: parseExplicitTimestampMs(a.lastSeenAt ?? a.updated_at)?.ms,
       });
     }
     const partial = Boolean(data.partial === true);
     const truncated = Boolean(data.truncated === true);
     const exactTotal = !partial && !truncated && typeof data.total === 'number' && Number.isSafeInteger(data.total)
-      ? data.total
-      : (!partial && !truncated && data.total === undefined ? items.length : null);
-    alerts = {
-      resourceScope: primaryResource,
-      returnedCount: items.length,
-      exactTotal,
-      partial,
-      truncated,
-      items,
-      itemResourceScopes,
-    };
+      ? data.total : (!partial && !truncated && data.total === undefined ? items.length : null);
+    alerts = { resourceScope: primaryResource, returnedCount: items.length, exactTotal, partial, truncated, items, itemResourceScopes };
   }
 
-  // 3. Extract MySQL Live Activity Snapshot (read_mysql_activity)
+  // 3. MySQL Activity
   let mysqlActivity: MysqlActivityReceiptSnapshot | null = null;
   if (data && (Array.isArray(data.session_states) || 'lock_wait_chains' in data || Array.isArray(data.active_transactions))) {
     const instIdNum = Number(data.instanceId ?? data.instance_id);
     const instanceId = Number.isInteger(instIdNum) && instIdNum > 0
-      ? instIdNum
-      : (primaryResource?.startsWith('instance:') ? Number(primaryResource.slice(9)) : null);
+      ? instIdNum : (primaryResource?.startsWith('instance:') ? Number(primaryResource.slice(9)) : null);
     const resKey = instanceId !== null ? `instance:${instanceId}` : primaryResource;
     if (resKey) resourceKeys.add(resKey);
 
@@ -829,22 +750,19 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
     const degradedSections = new Set<'sessions' | 'active_transactions' | 'lock_wait_chains'>();
     if (Array.isArray(data.degraded_sections)) {
       for (const d of data.degraded_sections) {
-        const sec = typeof d === 'string' ? d : (d && typeof d === 'object' ? String((d as Record<string, unknown>).section ?? '') : '');
-        const lower = sec.toLowerCase();
-        if (lower.includes('session')) degradedSections.add('sessions');
-        if (lower.includes('transaction') || lower.includes('trx')) degradedSections.add('active_transactions');
-        if (lower.includes('lock') || lower.includes('wait')) degradedSections.add('lock_wait_chains');
+        const sec = (typeof d === 'string' ? d : (d && typeof d === 'object' ? String((d as Record<string, unknown>).section ?? '') : '')).toLowerCase();
+        if (sec.includes('session')) degradedSections.add('sessions');
+        if (sec.includes('transaction') || sec.includes('trx')) degradedSections.add('active_transactions');
+        if (sec.includes('lock') || sec.includes('wait')) degradedSections.add('lock_wait_chains');
       }
     }
 
+    const actDurationsMs: number[] = [];
+    const safeActivityNumbers: number[] = [];
     const sessionsDegraded = degradedSections.has('sessions') || topTruncated;
-    let sessionsTotal: number | null = null;
-    let sleepCount: number | null = null;
-    let queryCount: number | null = null;
+    let sessionsTotal: number | null = null, sleepCount: number | null = null, queryCount: number | null = null;
     if (Array.isArray(data.session_states) && !sessionsDegraded) {
-      let total = 0;
-      let sleep = 0;
-      let query = 0;
+      let total = 0, sleep = 0, query = 0;
       for (const s of data.session_states) {
         if (!s || typeof s !== 'object') continue;
         const so = s as Record<string, unknown>;
@@ -853,32 +771,45 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
         total += cnt;
         if (cmd === 'sleep') sleep += cnt;
         else if (cmd === 'query') query += cnt;
+        const dur = extractNumericValue(so.max_duration_seconds);
+        if (dur !== null) { actDurationsMs.push(dur * 1000); safeActivityNumbers.push(dur); }
       }
-      sessionsTotal = total;
-      sleepCount = sleep;
-      queryCount = query;
+      sessionsTotal = total; sleepCount = sleep; queryCount = query;
     }
 
     const activeTrxDegraded = degradedSections.has('active_transactions') || topTruncated;
-    const activeTrxCount = Array.isArray(data.active_transactions) && !activeTrxDegraded
-      ? data.active_transactions.length
-      : null;
+    const activeTrxCount = Array.isArray(data.active_transactions) && !activeTrxDegraded ? data.active_transactions.length : null;
+    if (Array.isArray(data.active_transactions) && !activeTrxDegraded) {
+      for (const tx of data.active_transactions) {
+        if (!tx || typeof tx !== 'object') continue;
+        const to = tx as Record<string, unknown>;
+        for (const k of ['trx_age_seconds', 'rows_locked', 'rows_modified', 'tables_in_use', 'tables_locked']) {
+          const v = extractNumericValue(to[k]);
+          if (v !== null) { safeActivityNumbers.push(v); if (k === 'trx_age_seconds') actDurationsMs.push(v * 1000); }
+        }
+      }
+    }
+    if (Array.isArray(data.rows)) {
+      for (const r of data.rows) {
+        if (!r || typeof r !== 'object') continue;
+        const d = extractNumericValue((r as Record<string, unknown>).duration_seconds);
+        if (d !== null) { actDurationsMs.push(d * 1000); safeActivityNumbers.push(d); }
+      }
+    }
 
-    const lwc = data.lock_wait_chains && typeof data.lock_wait_chains === 'object'
-      ? (data.lock_wait_chains as Record<string, unknown>)
-      : null;
-    const lwcTruncated = Boolean(lwc?.truncated === true || lwc?.graph_complete === false);
-    const lockGraphDegraded = degradedSections.has('lock_wait_chains') || lwc === null || lwcTruncated || topTruncated;
-    let waitersCount: number | null = null;
-    let waitEdgesCount: number | null = null;
-    let hasActiveLockWait = false;
+    const lwc = data.lock_wait_chains && typeof data.lock_wait_chains === 'object' ? (data.lock_wait_chains as Record<string, unknown>) : null;
+    const lockGraphDegraded = degradedSections.has('lock_wait_chains') || lwc === null || Boolean(lwc.truncated === true || lwc.graph_complete === false) || topTruncated;
+    let waitersCount: number | null = null, waitEdgesCount: number | null = null, hasActiveLockWait = false;
     const rootBlockerSessionIds = new Set<string>();
     if (lwc) {
       if (Array.isArray(lwc.root_blockers)) {
         for (const rb of lwc.root_blockers) {
-          if (rb && typeof rb === 'object' && typeof (rb as Record<string, unknown>).session_id === 'string') {
-            rootBlockerSessionIds.add(String((rb as Record<string, unknown>).session_id));
-          }
+          if (!rb || typeof rb !== 'object') continue;
+          const rbo = rb as Record<string, unknown>;
+          if (typeof rbo.session_id === 'string' && rbo.session_id.trim()) rootBlockerSessionIds.add(rbo.session_id.trim());
+          if (typeof rbo.trx_id === 'string' && rbo.trx_id.trim()) rootBlockerSessionIds.add(rbo.trx_id.trim());
+          const bc = extractNumericValue(rbo.blocked_session_count);
+          if (bc !== null) safeActivityNumbers.push(bc);
         }
       }
       if (Array.isArray(lwc.edges)) {
@@ -898,78 +829,45 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
     }
     if (Array.isArray(data.active_transactions)) {
       for (const tx of data.active_transactions) {
-        if (tx && typeof tx === 'object' && String((tx as Record<string, unknown>).trx_state ?? '').toUpperCase().includes('LOCK WAIT')) {
-          hasActiveLockWait = true;
-        }
+        if (tx && typeof tx === 'object' && String((tx as Record<string, unknown>).trx_state ?? '').toUpperCase().includes('LOCK WAIT')) hasActiveLockWait = true;
       }
     }
-
+    observedDurationsMs.push(...actDurationsMs);
     mysqlActivity = {
-      instanceId,
-      resourceKey: resKey,
-      observedAtMs,
-      truncated: topTruncated,
-      sessionsDegraded,
-      sessionsTotal,
-      sleepCount,
-      queryCount,
-      activeTrxDegraded,
-      activeTrxCount,
-      lockGraphDegraded,
-      waitersCount,
-      waitEdgesCount,
-      hasActiveLockWait,
+      instanceId, resourceKey: resKey, observedAtMs, truncated: topTruncated,
+      sessionsDegraded, sessionsTotal, sleepCount, queryCount,
+      activeTrxDegraded, activeTrxCount, lockGraphDegraded, waitersCount, waitEdgesCount, hasActiveLockWait,
       hasCycle: typeof lwc?.has_cycle === 'boolean' ? lwc.has_cycle : null,
       graphComplete: typeof lwc?.graph_complete === 'boolean' ? lwc.graph_complete : null,
-      rootBlockerSessionIds,
-      degradedSections,
+      rootBlockerSessionIds, degradedSections, observedDurationsMs: actDurationsMs, safeActivityNumbers,
     };
   }
 
-  // 4. Extract Resource Relations (get_resource_relations)
+  // 4. Relations
   let relations: RelationsReceiptSnapshot | null = null;
   if (data && Array.isArray(data.relations)) {
     const targetResources = new Set<string>();
     for (const rel of data.relations) {
       if (!rel || typeof rel !== 'object') continue;
       const r = rel as Record<string, unknown>;
-      const t1 = normalizeResourceRef(r.target);
-      if (t1) targetResources.add(t1);
-      else if (typeof r.targetType === 'string' && Number.isInteger(Number(r.targetId))) {
-        const t2 = normalizeResourceRef({ type: r.targetType, id: Number(r.targetId) });
-        if (t2) targetResources.add(t2);
-      }
+      const t = normalizeResourceRef(r.target) ?? (typeof r.targetType === 'string' && Number.isInteger(Number(r.targetId)) ? normalizeResourceRef({ type: r.targetType, id: Number(r.targetId) }) : null);
+      if (t) targetResources.add(t);
     }
     for (const tr of targetResources) resourceKeys.add(tr);
-    relations = {
-      resourceKey: primaryResource,
-      count: data.relations.length,
-      targetResources,
-    };
+    relations = { resourceKey: primaryResource, count: data.relations.length, targetResources };
   }
 
-  const hasStructuredTelemetry = metrics.length > 0 || alerts !== null || mysqlActivity !== null || relations !== null;
-
   return {
-    callId,
-    evidenceId: String(row?.id ?? ''),
-    primaryResource,
-    resourceKeys,
-    status: topStatus,
-    truncated: topTruncated,
-    partial: topPartial,
-    metrics,
-    alerts,
-    mysqlActivity,
-    relations,
-    hasStructuredTelemetry,
-    observedTimestampsMs,
-    rawObj,
+    callId, evidenceId: String(row?.id ?? ''), primaryResource, resourceKeys,
+    status: topStatus, truncated: topTruncated, partial: topPartial,
+    metrics, alerts, mysqlActivity, relations,
+    hasStructuredTelemetry: metrics.length > 0 || alerts !== null || mysqlActivity !== null || relations !== null,
+    observedTimestampsMs, observedDurationsMs, observedFaultFlags, historicalRootBlockers, rawObj,
   };
 }
 
 // ============================================================================
-// Deterministic Single-Receipt O(1) Structured Fact Verifier
+// Deterministic O(1) Single-Receipt Structured Fact Verifier
 // ============================================================================
 
 function findMatchingMetrics(receipt: ReceiptSnapshot, metricId: string, resource?: string): MetricReceiptRecord[] {
@@ -987,85 +885,72 @@ function findMatchingMetrics(receipt: ReceiptSnapshot, metricId: string, resourc
 function findMatchingSeries(metric: MetricReceiptRecord, dimension?: string | null): SeriesReceiptRecord[] {
   if (dimension === undefined) return metric.series;
   if (dimension === null) return metric.series.filter(s => s.dimension === null);
-  const target = dimension.trim();
-  return metric.series.filter(s => s.dimension === target);
+  return metric.series.filter(s => s.dimension === dimension.trim());
+}
+
+function canonicalStat(stat: (typeof METRIC_STAT_INPUT_ENUM)[number]): (typeof CANONICAL_METRIC_STATS)[number] {
+  return METRIC_STAT_ALIASES[stat] ?? (stat as (typeof CANONICAL_METRIC_STATS)[number]);
+}
+
+function isCountOrGapStat(stat: (typeof CANONICAL_METRIC_STATS)[number]): boolean {
+  return stat !== 'peak' && stat !== 'trough' && stat !== 'latest';
 }
 
 function computeSeriesStat(
   series: SeriesReceiptRecord,
-  stat: (typeof METRIC_STAT_KINDS)[number],
+  stat: (typeof CANONICAL_METRIC_STATS)[number],
   range?: { fromMs: number; toMs: number },
 ): { ok: true; value: number; validTimes?: number[] } | { ok: false } {
   const proj = series.projectionSummary;
-  if (stat === 'input_points') return proj?.inputPoints !== undefined ? { ok: true, value: proj.inputPoints } : { ok: false };
-  if (stat === 'valid_points') return proj?.validPoints !== undefined ? { ok: true, value: proj.validPoints } : { ok: false };
-  if (stat === 'null_points') return proj?.nullPoints !== undefined ? { ok: true, value: proj.nullPoints } : { ok: false };
-  if (stat === 'output_points') return proj?.outputPoints !== undefined ? { ok: true, value: proj.outputPoints } : { ok: false };
-  if (stat === 'max_gap_ms') return proj?.maxGapMs !== undefined ? { ok: true, value: proj.maxGapMs } : { ok: false };
-  if (stat === 'trailing_gap_ms') return proj?.trailingGapMs !== undefined ? { ok: true, value: proj.trailingGapMs } : { ok: false };
-  if (stat === 'preview_point_count') return proj?.previewPointCount !== undefined ? { ok: true, value: proj.previewPointCount } : { ok: false };
-  if (stat === 'receipt_point_count') {
-    const cnt = proj?.receiptPointCount ?? series.points.length;
-    return { ok: true, value: cnt };
+  const projFieldMap: Partial<Record<(typeof CANONICAL_METRIC_STATS)[number], number | undefined>> = {
+    input_points: proj?.inputPoints, valid_points: proj?.validPoints, null_points: proj?.nullPoints,
+    output_points: proj?.outputPoints, max_gap_ms: proj?.maxGapMs, trailing_gap_ms: proj?.trailingGapMs,
+    preview_point_count: proj?.previewPointCount, receipt_point_count: proj?.receiptPointCount ?? series.points.length,
+  };
+  if (stat in projFieldMap) {
+    const v = projFieldMap[stat];
+    return v !== undefined ? { ok: true, value: v } : { ok: false };
   }
-
-  const validPoints = series.points.filter((p): p is { time?: number; value: number } => p.value !== null && Number.isFinite(p.value));
-
+  const validPts = series.points.filter((p): p is { time?: number; value: number } => p.value !== null && Number.isFinite(p.value));
   if (range) {
-    // Sub-interval statistics on truncated series MUST fail closed except when the known full-series peak itself falls in [fromMs, toMs]
     if (series.truncated) {
-      if (stat === 'peak' && proj?.peak && proj.peak.time !== undefined && proj.peak.time >= range.fromMs && proj.peak.time <= range.toMs) {
+      if (stat === 'peak' && proj?.peak?.time !== undefined && proj.peak.time >= range.fromMs && proj.peak.time <= range.toMs) {
         return { ok: true, value: proj.peak.value, validTimes: [proj.peak.time] };
       }
       return { ok: false };
     }
-    const inRange = validPoints.filter(p => p.time !== undefined && p.time >= range.fromMs && p.time <= range.toMs);
+    const inRange = validPts.filter(p => p.time !== undefined && p.time >= range.fromMs && p.time <= range.toMs);
     if (stat === 'point_count') return { ok: true, value: inRange.length };
     if (inRange.length === 0) return { ok: false };
     if (stat === 'peak') {
-      const maxVal = Math.max(...inRange.map(p => p.value));
-      return { ok: true, value: maxVal, validTimes: inRange.filter(p => approxEqual(p.value, maxVal)).map(p => p.time!).filter(Number.isFinite) };
+      const mx = Math.max(...inRange.map(p => p.value));
+      return { ok: true, value: mx, validTimes: inRange.filter(p => approxEqual(p.value, mx)).map(p => p.time!) };
     }
     if (stat === 'trough') {
-      const minVal = Math.min(...inRange.map(p => p.value));
-      return { ok: true, value: minVal, validTimes: inRange.filter(p => approxEqual(p.value, minVal)).map(p => p.time!).filter(Number.isFinite) };
+      const mn = Math.min(...inRange.map(p => p.value));
+      return { ok: true, value: mn, validTimes: inRange.filter(p => approxEqual(p.value, mn)).map(p => p.time!) };
     }
-    if (stat === 'latest') {
-      const latest = inRange.reduce((best, p) => (p.time! >= best.time! ? p : best), inRange[0]);
-      return { ok: true, value: latest.value, validTimes: latest.time !== undefined ? [latest.time] : undefined };
-    }
-    return { ok: false };
+    const latest = inRange.reduce((b, p) => (p.time! >= b.time! ? p : b), inRange[0]);
+    return { ok: true, value: latest.value, validTimes: latest.time !== undefined ? [latest.time] : undefined };
   }
-
-  if (stat === 'point_count') {
-    if (series.truncated) return { ok: false };
-    return { ok: true, value: series.points.length };
-  }
+  if (stat === 'point_count') return series.truncated ? { ok: false } : { ok: true, value: series.points.length };
   if (stat === 'peak') {
-    if (proj?.peak) {
-      return { ok: true, value: proj.peak.value, validTimes: proj.peak.time !== undefined ? [proj.peak.time] : undefined };
-    }
-    if (validPoints.length === 0) return { ok: false };
-    const maxVal = Math.max(...validPoints.map(p => p.value));
-    return { ok: true, value: maxVal, validTimes: validPoints.filter(p => approxEqual(p.value, maxVal) && p.time !== undefined).map(p => p.time!) };
+    if (proj?.peak) return { ok: true, value: proj.peak.value, validTimes: proj.peak.time !== undefined ? [proj.peak.time] : undefined };
+    if (validPts.length === 0) return { ok: false };
+    const mx = Math.max(...validPts.map(p => p.value));
+    return { ok: true, value: mx, validTimes: validPts.filter(p => approxEqual(p.value, mx) && p.time !== undefined).map(p => p.time!) };
   }
   if (stat === 'trough') {
-    if (proj?.trough) {
-      return { ok: true, value: proj.trough.value, validTimes: proj.trough.time !== undefined ? [proj.trough.time] : undefined };
-    }
-    if (validPoints.length === 0) return { ok: false };
-    const minVal = Math.min(...validPoints.map(p => p.value));
-    return { ok: true, value: minVal, validTimes: validPoints.filter(p => approxEqual(p.value, minVal) && p.time !== undefined).map(p => p.time!) };
+    if (proj?.trough) return { ok: true, value: proj.trough.value, validTimes: proj.trough.time !== undefined ? [proj.trough.time] : undefined };
+    if (validPts.length === 0) return { ok: false };
+    const mn = Math.min(...validPts.map(p => p.value));
+    return { ok: true, value: mn, validTimes: validPts.filter(p => approxEqual(p.value, mn) && p.time !== undefined).map(p => p.time!) };
   }
   if (stat === 'latest') {
-    if (proj?.latest) {
-      return { ok: true, value: proj.latest.value, validTimes: proj.latest.time !== undefined ? [proj.latest.time] : undefined };
-    }
-    if (validPoints.length === 0) return { ok: false };
-    const timed = validPoints.filter(p => p.time !== undefined);
-    const latest = timed.length > 0
-      ? timed.reduce((best, p) => (p.time! >= best.time! ? p : best), timed[0])
-      : validPoints[validPoints.length - 1];
+    if (proj?.latest) return { ok: true, value: proj.latest.value, validTimes: proj.latest.time !== undefined ? [proj.latest.time] : undefined };
+    if (validPts.length === 0) return { ok: false };
+    const timed = validPts.filter(p => p.time !== undefined);
+    const latest = timed.length > 0 ? timed.reduce((b, p) => (p.time! >= b.time! ? p : b), timed[0]) : validPts[validPts.length - 1];
     return { ok: true, value: latest.value, validTimes: latest.time !== undefined ? [latest.time] : undefined };
   }
   return { ok: false };
@@ -1075,21 +960,14 @@ export function verifyStructuredFact(
   fact: StructuredFact,
   receipt: ReceiptSnapshot,
 ): { ok: true } | { ok: false; reason: string } {
-  if (fact.toolCallId !== receipt.callId) {
-    return { ok: false, reason: 'TOOL_CALL_ID_MISMATCH' };
-  }
+  if (fact.toolCallId !== receipt.callId) return { ok: false, reason: 'TOOL_CALL_ID_MISMATCH' };
 
-  // Resource scope guard (shared across kinds when resource is explicitly provided)
   if ('resource' in fact && fact.resource !== undefined) {
     const normalized = normalizeResourceRef(fact.resource);
     if (!normalized) return { ok: false, reason: 'INVALID_RESOURCE_FORMAT' };
     if (fact.kind !== 'alert_item' && fact.kind !== 'alert_snapshot') {
-      if (receipt.primaryResource && receipt.primaryResource !== normalized) {
-        return { ok: false, reason: 'RESOURCE_MISMATCH' };
-      }
-      if (!receipt.primaryResource && receipt.resourceKeys.size > 0 && !receipt.resourceKeys.has(normalized)) {
-        return { ok: false, reason: 'RESOURCE_NOT_IN_RECEIPT' };
-      }
+      if (receipt.primaryResource && receipt.primaryResource !== normalized) return { ok: false, reason: 'RESOURCE_MISMATCH' };
+      if (!receipt.primaryResource && receipt.resourceKeys.size > 0 && !receipt.resourceKeys.has(normalized)) return { ok: false, reason: 'RESOURCE_NOT_IN_RECEIPT' };
     }
   }
 
@@ -1098,34 +976,20 @@ export function verifyStructuredFact(
       const candidates = findMatchingMetrics(receipt, fact.metricId, fact.resource)
         .filter(m => !m.isCatalogOnly && m.status !== 'stale' && m.status !== 'unavailable' && m.status !== 'unsupported' && m.status !== 'error');
       if (candidates.length === 0) return { ok: false, reason: 'METRIC_NOT_AVAILABLE' };
-
       const parsedTime = fact.time !== undefined ? parseExplicitTimestampMs(fact.time) : null;
       if (fact.time !== undefined && !parsedTime) return { ok: false, reason: 'INVALID_TIMESTAMP' };
-
       for (const m of candidates) {
-        const seriesList = findMatchingSeries(m, fact.dimension);
-        // Require explicit dimension when metric has >1 named series and caller omitted dimension
-        if (fact.dimension === undefined && m.series.length > 1 && m.series.some(s => s.dimension !== null)) {
-          continue;
-        }
-        for (const s of seriesList) {
-          // Check raw points
+        if (fact.dimension === undefined && m.series.length > 1 && m.series.some(s => s.dimension !== null)) continue;
+        for (const s of findMatchingSeries(m, fact.dimension)) {
           for (const pt of s.points) {
-            if (parsedTime) {
-              if (pt.time === undefined || !timestampMatches(pt.time, parsedTime)) continue;
-            }
-            if (fact.value === null) {
-              if (pt.value === null) return { ok: true };
-            } else if (pt.value !== null && unitsAndValuesMatch(pt.value, m.unit, fact.value, fact.unit)) {
-              return { ok: true };
-            }
+            if (parsedTime && (pt.time === undefined || !timestampMatches(pt.time, parsedTime))) continue;
+            if (fact.value === null ? pt.value === null : (pt.value !== null && unitsAndValuesMatch(pt.value, m.unit, fact.value, fact.unit))) return { ok: true };
           }
-          // Check projectionSummary peak/trough/latest points (e.g. compact previews)
           if (fact.value !== null && s.projectionSummary) {
-            for (const pPoint of [s.projectionSummary.peak, s.projectionSummary.trough, s.projectionSummary.latest]) {
-              if (!pPoint) continue;
-              if (parsedTime && (pPoint.time === undefined || !timestampMatches(pPoint.time, parsedTime))) continue;
-              if (unitsAndValuesMatch(pPoint.value, m.unit, fact.value, fact.unit)) return { ok: true };
+            for (const pp of [s.projectionSummary.peak, s.projectionSummary.trough, s.projectionSummary.latest]) {
+              if (!pp) continue;
+              if (parsedTime && (pp.time === undefined || !timestampMatches(pp.time, parsedTime))) continue;
+              if (unitsAndValuesMatch(pp.value, m.unit, fact.value, fact.unit)) return { ok: true };
             }
           }
         }
@@ -1134,68 +998,51 @@ export function verifyStructuredFact(
     }
 
     case 'metric_summary': {
+      const stat = canonicalStat(fact.stat);
       const candidates = findMatchingMetrics(receipt, fact.metricId, fact.resource)
         .filter(m => !m.isCatalogOnly && m.status !== 'stale' && m.status !== 'unavailable' && m.status !== 'unsupported' && m.status !== 'error');
       if (candidates.length === 0) return { ok: false, reason: 'METRIC_NOT_AVAILABLE' };
-
       const parsedTime = fact.time !== undefined ? parseExplicitTimestampMs(fact.time) : null;
       if (fact.time !== undefined && !parsedTime) return { ok: false, reason: 'INVALID_TIMESTAMP' };
-
       let range: { fromMs: number; toMs: number } | undefined;
       if (fact.from !== undefined || fact.to !== undefined) {
-        const f = parseExplicitTimestampMs(fact.from);
-        const t = parseExplicitTimestampMs(fact.to);
+        const f = parseExplicitTimestampMs(fact.from), t = parseExplicitTimestampMs(fact.to);
         if (!f || !t || f.ms > t.ms) return { ok: false, reason: 'INVALID_TIME_RANGE' };
         range = { fromMs: f.ms, toMs: t.ms };
       }
-
       for (const m of candidates) {
-        if (fact.stat === 'series_count') {
+        if (stat === 'series_count') {
           if (fact.scope === 'other_series' && fact.excludeDimension) {
             const others = m.series.filter(s => s.dimension !== fact.excludeDimension);
-            if (others.length === m.series.length) continue;
-            if (fact.value === others.length) return { ok: true };
-          } else if (fact.value === m.series.length) {
-            return { ok: true };
-          }
+            if (others.length < m.series.length && fact.value === others.length) return { ok: true };
+          } else if (fact.value === m.series.length) return { ok: true };
           continue;
         }
-
-        if (fact.scope === 'metric_total' && fact.stat === 'point_count') {
-          if (m.series.some(s => s.truncated)) continue;
-          const total = m.series.reduce((sum, s) => sum + s.points.length, 0);
-          if (fact.value === total) return { ok: true };
+        if (fact.scope === 'metric_total' && stat === 'point_count') {
+          if (!m.series.some(s => s.truncated) && fact.value === m.series.reduce((sum, s) => sum + s.points.length, 0)) return { ok: true };
           continue;
         }
-
         if (fact.scope === 'other_series') {
           if (!fact.excludeDimension) continue;
           const others = m.series.filter(s => s.dimension !== fact.excludeDimension);
           if (others.length === 0 || others.length === m.series.length) continue;
           const allMatch = others.every(s => {
             if (fact.truncated !== undefined && s.truncated !== fact.truncated) return false;
-            const res = computeSeriesStat(s, fact.stat, range);
+            const res = computeSeriesStat(s, stat, range);
             if (!res.ok) return false;
-            if (!unitsAndValuesMatch(res.value, isCountOrGapStat(fact.stat) ? undefined : m.unit, fact.value, isCountOrGapStat(fact.stat) ? undefined : fact.unit)) return false;
-            if (parsedTime && (!res.validTimes || !res.validTimes.some(vt => timestampMatches(vt, parsedTime)))) return false;
-            return true;
+            if (!unitsAndValuesMatch(res.value, isCountOrGapStat(stat) ? undefined : m.unit, fact.value, isCountOrGapStat(stat) ? undefined : fact.unit)) return false;
+            return !parsedTime || Boolean(res.validTimes?.some(vt => timestampMatches(vt, parsedTime)));
           });
           if (allMatch) return { ok: true };
           continue;
         }
-
-        const seriesList = findMatchingSeries(m, fact.dimension);
-        if (fact.dimension === undefined && m.series.length > 1 && m.series.some(s => s.dimension !== null)) {
-          continue;
-        }
-        for (const s of seriesList) {
+        if (fact.dimension === undefined && m.series.length > 1 && m.series.some(s => s.dimension !== null)) continue;
+        for (const s of findMatchingSeries(m, fact.dimension)) {
           if (fact.truncated !== undefined && s.truncated !== fact.truncated) continue;
-          const res = computeSeriesStat(s, fact.stat, range);
+          const res = computeSeriesStat(s, stat, range);
           if (!res.ok) continue;
-          const unitCheckUnit = isCountOrGapStat(fact.stat) ? undefined : m.unit;
-          const statedUnit = isCountOrGapStat(fact.stat) ? undefined : fact.unit;
-          if (!unitsAndValuesMatch(res.value, unitCheckUnit, fact.value, statedUnit)) continue;
-          if (parsedTime && (!res.validTimes || !res.validTimes.some(vt => timestampMatches(vt, parsedTime)))) continue;
+          if (!unitsAndValuesMatch(res.value, isCountOrGapStat(stat) ? undefined : m.unit, fact.value, isCountOrGapStat(stat) ? undefined : fact.unit)) continue;
+          if (parsedTime && !res.validTimes?.some(vt => timestampMatches(vt, parsedTime))) continue;
           return { ok: true };
         }
       }
@@ -1208,11 +1055,8 @@ export function verifyStructuredFact(
       if (fact.resource !== undefined) {
         const wanted = normalizeResourceRef(fact.resource);
         if (!wanted) return { ok: false, reason: 'INVALID_RESOURCE' };
-        if (snap.resourceScope && snap.resourceScope !== wanted) {
-          return { ok: false, reason: 'ALERT_SNAPSHOT_RESOURCE_MISMATCH' };
-        }
-        if (!snap.resourceScope && snap.itemResourceScopes.size > 0
-          && !(snap.itemResourceScopes.size === 1 && snap.itemResourceScopes.has(wanted))) {
+        if (snap.resourceScope && snap.resourceScope !== wanted) return { ok: false, reason: 'ALERT_SNAPSHOT_RESOURCE_MISMATCH' };
+        if (!snap.resourceScope && snap.itemResourceScopes.size > 0 && !(snap.itemResourceScopes.size === 1 && snap.itemResourceScopes.has(wanted))) {
           return { ok: false, reason: 'ALERT_SNAPSHOT_SCOPE_MISMATCH' };
         }
       }
@@ -1224,9 +1068,7 @@ export function verifyStructuredFact(
       if (fact.exactTotal !== undefined) {
         if (snap.partial || snap.truncated || snap.exactTotal === null) {
           if (fact.exactTotal !== null) return { ok: false, reason: 'ALERT_INCOMPLETE_CANNOT_ASSERT_TOTAL' };
-        } else if (fact.exactTotal !== snap.exactTotal) {
-          return { ok: false, reason: 'ALERT_EXACT_TOTAL_MISMATCH' };
-        }
+        } else if (fact.exactTotal !== snap.exactTotal) return { ok: false, reason: 'ALERT_EXACT_TOTAL_MISMATCH' };
       }
       return { ok: true };
     }
@@ -1239,26 +1081,15 @@ export function verifyStructuredFact(
       if (!item) return { ok: false, reason: 'ALERT_ID_NOT_FOUND' };
       if (fact.resource !== undefined) {
         const wanted = normalizeResourceRef(fact.resource);
-        if (!wanted || (item.resource && item.resource !== wanted) || (!item.resource && snap.resourceScope && snap.resourceScope !== wanted)) {
-          return { ok: false, reason: 'ALERT_ITEM_RESOURCE_MISMATCH' };
-        }
+        const actualRes = item.resource ?? snap.resourceScope;
+        if (!wanted || !actualRes || actualRes !== wanted) return { ok: false, reason: 'ALERT_ITEM_RESOURCE_MISMATCH' };
       }
-      if (fact.status !== undefined && item.status && fact.status.trim().toLowerCase() !== item.status) {
-        return { ok: false, reason: 'ALERT_STATUS_MISMATCH' };
-      }
-      if (fact.severity !== undefined && item.severity && fact.severity.trim().toLowerCase() !== item.severity) {
-        return { ok: false, reason: 'ALERT_SEVERITY_MISMATCH' };
-      }
-      if (fact.threshold !== undefined) {
-        if (!item.thresholds.some(tv => approxEqual(tv, fact.threshold!))) {
-          return { ok: false, reason: 'ALERT_THRESHOLD_MISMATCH' };
-        }
-      }
+      if (fact.status !== undefined && (!item.status || fact.status.trim().toLowerCase() !== item.status)) return { ok: false, reason: 'ALERT_STATUS_MISMATCH' };
+      if (fact.severity !== undefined && (!item.severity || fact.severity.trim().toLowerCase() !== item.severity)) return { ok: false, reason: 'ALERT_SEVERITY_MISMATCH' };
+      if (fact.threshold !== undefined && !item.thresholds.some(tv => approxEqual(tv, fact.threshold!))) return { ok: false, reason: 'ALERT_THRESHOLD_MISMATCH' };
       if (fact.startedAt !== undefined) {
         const parsed = parseExplicitTimestampMs(fact.startedAt);
-        if (!parsed || item.startedAtMs === undefined || !timestampMatches(item.startedAtMs, parsed)) {
-          return { ok: false, reason: 'ALERT_STARTED_AT_MISMATCH' };
-        }
+        if (!parsed || item.startedAtMs === undefined || !timestampMatches(item.startedAtMs, parsed)) return { ok: false, reason: 'ALERT_STARTED_AT_MISMATCH' };
       }
       return { ok: true };
     }
@@ -1266,85 +1097,55 @@ export function verifyStructuredFact(
     case 'mysql_activity_section': {
       const act = receipt.mysqlActivity;
       if (!act) return { ok: false, reason: 'NOT_A_MYSQL_ACTIVITY_RECEIPT' };
-      if (fact.instanceId !== undefined && act.instanceId !== null && fact.instanceId !== act.instanceId) {
-        return { ok: false, reason: 'MYSQL_INSTANCE_MISMATCH' };
-      }
+      if (fact.instanceId !== undefined && (act.instanceId === null || fact.instanceId !== act.instanceId)) return { ok: false, reason: 'MYSQL_INSTANCE_MISMATCH' };
       if (fact.resource !== undefined) {
         const wanted = normalizeResourceRef(fact.resource);
-        if (!wanted || (act.resourceKey && act.resourceKey !== wanted)) {
-          return { ok: false, reason: 'MYSQL_RESOURCE_MISMATCH' };
-        }
+        if (!wanted || !act.resourceKey || act.resourceKey !== wanted) return { ok: false, reason: 'MYSQL_RESOURCE_MISMATCH' };
       }
       if (fact.observedAt !== undefined) {
         const parsed = parseExplicitTimestampMs(fact.observedAt);
-        if (!parsed || act.observedAtMs === null || !timestampMatches(act.observedAtMs, parsed)) {
-          return { ok: false, reason: 'MYSQL_OBSERVED_AT_MISMATCH' };
-        }
+        if (!parsed || act.observedAtMs === null || !timestampMatches(act.observedAtMs, parsed)) return { ok: false, reason: 'MYSQL_OBSERVED_AT_MISMATCH' };
       }
-
-      if (fact.section === 'sessions') {
+      const section = fact.section === 'session_states' ? 'sessions' : fact.section;
+      if (section === 'sessions') {
         if (fact.activeTransactionsCount !== undefined || fact.waitersCount !== undefined || fact.waitEdgesCount !== undefined || fact.hasCycle !== undefined || fact.graphComplete !== undefined || fact.rootBlockerSessionId !== undefined) {
           return { ok: false, reason: 'WRONG_FIELDS_FOR_SESSIONS_SECTION' };
         }
-        if (fact.degraded !== undefined && fact.degraded !== act.sessionsDegraded) {
-          return { ok: false, reason: 'MYSQL_SESSIONS_DEGRADED_MISMATCH' };
-        }
+        if (fact.degraded !== undefined && fact.degraded !== act.sessionsDegraded) return { ok: false, reason: 'MYSQL_SESSIONS_DEGRADED_MISMATCH' };
         if (act.sessionsDegraded) {
-          if (fact.sessionsTotal !== undefined || fact.sleepCount !== undefined || fact.queryCount !== undefined) {
-            return { ok: false, reason: 'MYSQL_SESSIONS_DEGRADED_NO_COUNTS' };
-          }
-          if (fact.degraded !== true) return { ok: false, reason: 'MYSQL_SESSIONS_MUST_DECLARE_DEGRADED' };
-          return { ok: true };
+          if (fact.sessionsTotal !== undefined || fact.sleepCount !== undefined || fact.queryCount !== undefined) return { ok: false, reason: 'MYSQL_SESSIONS_DEGRADED_NO_COUNTS' };
+          return fact.degraded === true ? { ok: true } : { ok: false, reason: 'MYSQL_SESSIONS_MUST_DECLARE_DEGRADED' };
         }
         if (fact.sessionsTotal !== undefined && fact.sessionsTotal !== act.sessionsTotal) return { ok: false, reason: 'MYSQL_SESSIONS_TOTAL_MISMATCH' };
         if (fact.sleepCount !== undefined && fact.sleepCount !== act.sleepCount) return { ok: false, reason: 'MYSQL_SLEEP_COUNT_MISMATCH' };
         if (fact.queryCount !== undefined && fact.queryCount !== act.queryCount) return { ok: false, reason: 'MYSQL_QUERY_COUNT_MISMATCH' };
         return { ok: true };
       }
-
-      if (fact.section === 'active_transactions') {
+      if (section === 'active_transactions') {
         if (fact.sessionsTotal !== undefined || fact.sleepCount !== undefined || fact.queryCount !== undefined || fact.waitersCount !== undefined || fact.waitEdgesCount !== undefined || fact.hasCycle !== undefined || fact.graphComplete !== undefined || fact.rootBlockerSessionId !== undefined) {
           return { ok: false, reason: 'WRONG_FIELDS_FOR_ACTIVE_TRX_SECTION' };
         }
-        if (fact.degraded !== undefined && fact.degraded !== act.activeTrxDegraded) {
-          return { ok: false, reason: 'MYSQL_TRX_DEGRADED_MISMATCH' };
-        }
+        if (fact.degraded !== undefined && fact.degraded !== act.activeTrxDegraded) return { ok: false, reason: 'MYSQL_TRX_DEGRADED_MISMATCH' };
         if (act.activeTrxDegraded) {
           if (fact.activeTransactionsCount !== undefined) return { ok: false, reason: 'MYSQL_TRX_DEGRADED_NO_COUNT' };
-          if (fact.degraded !== true) return { ok: false, reason: 'MYSQL_TRX_MUST_DECLARE_DEGRADED' };
-          return { ok: true };
+          return fact.degraded === true ? { ok: true } : { ok: false, reason: 'MYSQL_TRX_MUST_DECLARE_DEGRADED' };
         }
-        if (fact.activeTransactionsCount !== undefined && fact.activeTransactionsCount !== act.activeTrxCount) {
-          return { ok: false, reason: 'MYSQL_TRX_COUNT_MISMATCH' };
-        }
+        if (fact.activeTransactionsCount !== undefined && fact.activeTransactionsCount !== act.activeTrxCount) return { ok: false, reason: 'MYSQL_TRX_COUNT_MISMATCH' };
         return { ok: true };
       }
-
-      // lock_wait_chains
       if (fact.sessionsTotal !== undefined || fact.sleepCount !== undefined || fact.queryCount !== undefined || fact.activeTransactionsCount !== undefined) {
         return { ok: false, reason: 'WRONG_FIELDS_FOR_LOCK_SECTION' };
       }
-      if (fact.degraded !== undefined && fact.degraded !== act.lockGraphDegraded) {
-        return { ok: false, reason: 'MYSQL_LOCK_DEGRADED_MISMATCH' };
-      }
-      if (fact.graphComplete !== undefined && fact.graphComplete !== act.graphComplete) {
-        return { ok: false, reason: 'MYSQL_LOCK_GRAPH_COMPLETE_MISMATCH' };
-      }
+      if (fact.degraded !== undefined && fact.degraded !== act.lockGraphDegraded) return { ok: false, reason: 'MYSQL_LOCK_DEGRADED_MISMATCH' };
+      if (fact.graphComplete !== undefined && fact.graphComplete !== act.graphComplete) return { ok: false, reason: 'MYSQL_LOCK_GRAPH_COMPLETE_MISMATCH' };
       if (act.lockGraphDegraded) {
-        if (fact.waitersCount !== undefined || fact.waitEdgesCount !== undefined || fact.hasCycle !== undefined) {
-          return { ok: false, reason: 'MYSQL_LOCK_DEGRADED_NO_COUNTS' };
-        }
-        if (fact.degraded !== true && fact.graphComplete !== false) {
-          return { ok: false, reason: 'MYSQL_LOCK_MUST_DECLARE_DEGRADED' };
-        }
-        return { ok: true };
+        if (fact.waitersCount !== undefined || fact.waitEdgesCount !== undefined || fact.hasCycle !== undefined) return { ok: false, reason: 'MYSQL_LOCK_DEGRADED_NO_COUNTS' };
+        return (fact.degraded === true || fact.graphComplete === false) ? { ok: true } : { ok: false, reason: 'MYSQL_LOCK_MUST_DECLARE_DEGRADED' };
       }
       if (fact.waitersCount !== undefined && fact.waitersCount !== act.waitersCount) return { ok: false, reason: 'MYSQL_WAITERS_COUNT_MISMATCH' };
       if (fact.waitEdgesCount !== undefined && fact.waitEdgesCount !== act.waitEdgesCount) return { ok: false, reason: 'MYSQL_WAIT_EDGES_COUNT_MISMATCH' };
       if (fact.hasCycle !== undefined && fact.hasCycle !== act.hasCycle) return { ok: false, reason: 'MYSQL_HAS_CYCLE_MISMATCH' };
-      if (fact.rootBlockerSessionId !== undefined && !act.rootBlockerSessionIds.has(fact.rootBlockerSessionId)) {
-        return { ok: false, reason: 'MYSQL_ROOT_BLOCKER_MISMATCH' };
-      }
+      if (fact.rootBlockerSessionId !== undefined && !act.rootBlockerSessionIds.has(fact.rootBlockerSessionId)) return { ok: false, reason: 'MYSQL_ROOT_BLOCKER_MISMATCH' };
       return { ok: true };
     }
 
@@ -1353,17 +1154,13 @@ export function verifyStructuredFact(
       if (!rel) return { ok: false, reason: 'NOT_A_RELATIONS_RECEIPT' };
       if (fact.resource !== undefined) {
         const wanted = normalizeResourceRef(fact.resource);
-        if (!wanted || (rel.resourceKey && rel.resourceKey !== wanted)) {
-          return { ok: false, reason: 'RELATIONS_RESOURCE_MISMATCH' };
-        }
+        if (!wanted || (rel.resourceKey && rel.resourceKey !== wanted)) return { ok: false, reason: 'RELATIONS_RESOURCE_MISMATCH' };
       }
       if (fact.count !== rel.count) return { ok: false, reason: 'RELATIONS_COUNT_MISMATCH' };
       if (fact.targetResources) {
         for (const tr of fact.targetResources) {
           const normalized = normalizeResourceRef(tr);
-          if (!normalized || !rel.targetResources.has(normalized)) {
-            return { ok: false, reason: 'RELATIONS_TARGET_NOT_FOUND' };
-          }
+          if (!normalized || !rel.targetResources.has(normalized)) return { ok: false, reason: 'RELATIONS_TARGET_NOT_FOUND' };
         }
       }
       return { ok: true };
@@ -1374,127 +1171,95 @@ export function verifyStructuredFact(
         case 'degraded_section': {
           if (!receipt.mysqlActivity) return { ok: false, reason: 'GAP_DEGRADED_NOT_ACTIVITY' };
           if (fact.section) {
-            const isDeg = fact.section === 'sessions'
-              ? receipt.mysqlActivity.sessionsDegraded
-              : (fact.section === 'active_transactions'
-                ? receipt.mysqlActivity.activeTrxDegraded
-                : receipt.mysqlActivity.lockGraphDegraded);
-            if (!isDeg) return { ok: false, reason: 'GAP_SECTION_NOT_DEGRADED' };
-          } else if (receipt.mysqlActivity.degradedSections.size === 0 && !receipt.mysqlActivity.truncated) {
-            return { ok: false, reason: 'GAP_NO_DEGRADED_SECTION' };
+            const sec = fact.section === 'session_states' ? 'sessions' : fact.section;
+            const isDeg = sec === 'sessions' ? receipt.mysqlActivity.sessionsDegraded : (sec === 'active_transactions' ? receipt.mysqlActivity.activeTrxDegraded : receipt.mysqlActivity.lockGraphDegraded);
+            return isDeg ? { ok: true } : { ok: false, reason: 'GAP_SECTION_NOT_DEGRADED' };
           }
-          return { ok: true };
+          return (receipt.mysqlActivity.degradedSections.size > 0 || receipt.mysqlActivity.truncated) ? { ok: true } : { ok: false, reason: 'GAP_NO_DEGRADED_SECTION' };
         }
-        case 'partial_scope': {
-          const isPartial = receipt.partial || Boolean(receipt.alerts?.partial) || receipt.status === 'partial';
-          return isPartial ? { ok: true } : { ok: false, reason: 'GAP_NOT_PARTIAL' };
-        }
-        case 'truncated': {
-          const isTrunc = receipt.truncated
-            || Boolean(receipt.alerts?.truncated)
-            || Boolean(receipt.mysqlActivity?.truncated)
-            || receipt.metrics.some(m => m.series.some(s => s.truncated));
-          return isTrunc ? { ok: true } : { ok: false, reason: 'GAP_NOT_TRUNCATED' };
-        }
-        case 'stale_metric': {
-          const hasStale = receipt.metrics.some(m =>
-            m.status === 'stale' && (!fact.metricId || m.normalizedId === normalizeMetricId(fact.metricId)));
-          return hasStale ? { ok: true } : { ok: false, reason: 'GAP_NOT_STALE' };
-        }
-        case 'empty_window': {
-          const isEmpty = receipt.status === 'empty'
-            || (receipt.metrics.length > 0 && receipt.metrics.every(m => m.series.length === 0 || m.series.every(s => s.points.length === 0)));
-          return isEmpty ? { ok: true } : { ok: false, reason: 'GAP_NOT_EMPTY_WINDOW' };
-        }
-        case 'catalog_only': {
-          const isCatalog = receipt.metrics.length > 0 && receipt.metrics.every(m => m.isCatalogOnly);
-          return isCatalog ? { ok: true } : { ok: false, reason: 'GAP_NOT_CATALOG' };
-        }
-        case 'missing_metric': {
-          // Verified: either catalog/metrics receipt does NOT contain `fact.metricId`, OR general missing metric gap
+        case 'partial_scope':
+          return (receipt.partial || Boolean(receipt.alerts?.partial) || receipt.status === 'partial') ? { ok: true } : { ok: false, reason: 'GAP_NOT_PARTIAL' };
+        case 'truncated':
+          return (receipt.truncated || Boolean(receipt.alerts?.truncated) || Boolean(receipt.mysqlActivity?.truncated) || receipt.metrics.some(m => m.series.some(s => s.truncated)))
+            ? { ok: true } : { ok: false, reason: 'GAP_NOT_TRUNCATED' };
+        case 'stale_metric':
+          return receipt.metrics.some(m => m.status === 'stale' && (!fact.metricId || m.normalizedId === normalizeMetricId(fact.metricId)))
+            ? { ok: true } : { ok: false, reason: 'GAP_NOT_STALE' };
+        case 'empty_window':
+          return (receipt.status === 'empty' || (receipt.metrics.length > 0 && receipt.metrics.every(m => m.series.length === 0 || m.series.every(s => s.points.length === 0))))
+            ? { ok: true } : { ok: false, reason: 'GAP_NOT_EMPTY_WINDOW' };
+        case 'catalog_only':
+          return (receipt.metrics.length > 0 && receipt.metrics.every(m => m.isCatalogOnly)) ? { ok: true } : { ok: false, reason: 'GAP_NOT_CATALOG' };
+        case 'missing_metric':
           if (fact.metricId) {
-            const wanted = normalizeMetricId(fact.metricId);
-            if (receipt.metrics.some(m => m.normalizedId === wanted && !m.isCatalogOnly && m.status === 'available')) {
+            if (receipt.metrics.some(m => m.normalizedId === normalizeMetricId(fact.metricId!) && !m.isCatalogOnly && m.status === 'available')) {
               return { ok: false, reason: 'GAP_METRIC_ACTUALLY_AVAILABLE' };
             }
+            return { ok: true };
           }
-          return { ok: true };
-        }
+          return (!receipt.hasStructuredTelemetry || receipt.metrics.length === 0 || receipt.metrics.every(m => m.isCatalogOnly || m.status !== 'available'))
+            ? { ok: true }
+            : { ok: false, reason: 'GAP_MISSING_METRIC_NEEDS_ID_OR_CATALOG' };
         case 'snapshot_window_mismatch':
+          return (receipt.mysqlActivity !== null || receipt.observedTimestampsMs.size > 0)
+            ? { ok: true }
+            : { ok: false, reason: 'GAP_NO_SNAPSHOT_TIMESTAMP' };
         case 'unsupported':
-          return { ok: true };
+          return (
+            receipt.status === 'unsupported'
+            || receipt.status === 'unavailable'
+            || receipt.status === 'error'
+            || !receipt.hasStructuredTelemetry
+            || receipt.metrics.some(m => m.status === 'unsupported' || m.status === 'unavailable' || m.status === 'error')
+            || (receipt.metrics.length > 0 && receipt.metrics.every(m => m.isCatalogOnly))
+          )
+            ? { ok: true }
+            : { ok: false, reason: 'GAP_RECEIPT_IS_SUPPORTED' };
       }
       return { ok: false, reason: 'UNKNOWN_GAP_TYPE' };
     }
 
-    case 'general_observation': {
+    case 'general_observation':
       return { ok: true };
-    }
   }
 }
 
-function isCountOrGapStat(stat: (typeof METRIC_STAT_KINDS)[number]): boolean {
-  return stat === 'point_count'
-    || stat === 'series_count'
-    || stat === 'input_points'
-    || stat === 'valid_points'
-    || stat === 'null_points'
-    || stat === 'output_points'
-    || stat === 'max_gap_ms'
-    || stat === 'trailing_gap_ms'
-    || stat === 'preview_point_count'
-    || stat === 'receipt_point_count';
-}
-
 // ============================================================================
-// Lightweight V2 Narrative Red-Line Guardrails (Anti-Contradiction & Anti-Masking)
+// Shared Per-Snapshot Selectors (Multi-Resource Conjunction-Aware — V1 & V2)
 // ============================================================================
 
-const SENTENCE_SPLIT = /[。\n!?！？]+/;
-const CLAUSE_SPLIT = /[，。；;\n!?！？]+/;
-const FAULT_CONJUNCT_SPLIT = /(?:并且|而且|但是|同时|然而|不过|(?<!不)但|(?<!尚)且|并(?!非|不是)|而(?!非|不是)|(?=(?:也|亦|均)(?:没有|无|未|不存在|不是|并非)))/;
-const AFFIRMATIVE_AUTHORITY_RE = /(?:已确认.*(?:健康|正常|恢复)|已恢复正常|问题已彻底解决|根因已(?:彻底|永久)?消除|可自动关闭|根因为|根因是|故障原因(?:为|是))/;
-const NEGATION_PREFIX_RE = /(?:不能|无法|不可|不得|未(?:能|证实|验证|确认)?|尚待|并非|不是|不代表|不意味|不足以|禁止|拒绝|切勿|不应|无权|不构成|仍需|尚不能|不判定|不确认|不宣称|不验证|不证明)/;
-
-const ALERT_ID_CLAIM_RE = /(?:(?:活跃|活动|已确认(?:的)?|HertzBeat\s*)?(?:告警|alert)(?:事件|记录|条目)?(?:(?:编号|号|ID)\s*(?:[:=：]|为|是)?|\s*[:：]\s*(?=[#iI编]))?)\s*(?:[(（][^()（）\d]{0,24})?(?:(?:id|ID|编号|号)\s*(?:[:=：]|为|是)?\s*|#)?(\d+)(?!\d|\s*(?:条|个|次|%|[-/:]|count\b|ms\b|s\b|秒|分钟|小时|天))/gi;
-const ALERT_ID_PREFIX_RE = /(?<!\d)(\d+)\s*号\s*(?:活跃|活动|已确认(?:的)?)?告警/gi;
-const ALERT_ID_KEY_RE = /\balert_?id\s*(?:[:=：]|为|是)?\s*(\d+)(?!\d)/gi;
-const PROJECTION_META_KV_RE = /\b(inputPoints|validPoints|nullPoints|outputPoints|maxGapMs|leadingGapMs|trailingGapMs|receiptPointCount|previewPointCount)\s*(?:[:=：]|为|是)\s*(\d+(?:\.\d+)?)(?:\s*(?:ms|毫秒|个|条))?(?!\d)/gi;
-
-function extractClauseTimeHintMs(clause: string, knownTimestamps: ReadonlySet<number>): Set<number> {
+export function extractClauseTimeHintMs(clause: string, knownTimestamps: ReadonlySet<number>): Set<number> {
   const matched = new Set<number>();
   for (const m of clause.matchAll(/\b(\d{13})\b/g)) {
     const n = Number(m[1]);
     if (knownTimestamps.has(n)) matched.add(n);
   }
   for (const m of clause.matchAll(/(?:\d{4}-\d{2}-\d{2}[T ])?(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?Z\b/gi)) {
-    const hh = Number(m[1]);
-    const mm = Number(m[2]);
-    const ss = m[3] !== undefined ? Number(m[3]) : null;
+    const hh = Number(m[1]), mm = Number(m[2]), ss = m[3] !== undefined ? Number(m[3]) : null;
     for (const ts of knownTimestamps) {
       const d = new Date(ts);
-      if (d.getUTCHours() === hh && d.getUTCMinutes() === mm && (ss === null || d.getUTCSeconds() === ss)) {
-        matched.add(ts);
-      }
+      if (d.getUTCHours() === hh && d.getUTCMinutes() === mm && (ss === null || d.getUTCSeconds() === ss)) matched.add(ts);
     }
   }
   return matched;
 }
 
-function selectActivitySnapshotsForClause(
+export function selectActivitySnapshotsForClause(
   clause: string,
   matchIdx: number,
   receipts: readonly ReceiptSnapshot[],
-): MysqlActivityReceiptSnapshot[] {
+  sentenceResources: readonly ResourceMention[] = [],
+  clauseOffsetInSentence = 0,
+): { snapshots: MysqlActivityReceiptSnapshot[]; requireAll: boolean } {
   const all = receipts.map(r => r.mysqlActivity).filter((a): a is MysqlActivityReceiptSnapshot => a !== null);
-  if (all.length === 0) return [];
-  const resMentions = extractResourceMentions(clause).filter(m => m.ref.startsWith('instance:'));
+  if (all.length === 0) return { snapshots: [], requireAll: false };
+  const { refs, isConjunction } = resolveScopedResourceRefs(clause, matchIdx, sentenceResources, clauseOffsetInSentence);
+  const instRefs = refs.filter(r => r.startsWith('instance:'));
   const collective = /(?:两台|多台|全部|所有|各(?:台)?)\s*(?:实例|节点|库)/.test(clause);
   let scoped = all;
-  if (!collective && resMentions.length > 0) {
-    const prev = [...resMentions].reverse().find(m => m.index <= matchIdx);
-    const chosen = prev ?? resMentions[0];
-    const byRes = all.filter(a => a.resourceKey === chosen.ref);
+  if (!collective && instRefs.length > 0) {
+    const refSet = new Set(instRefs);
+    const byRes = all.filter(a => a.resourceKey !== null && refSet.has(a.resourceKey));
     if (byRes.length > 0) scoped = byRes;
   }
   const allObsMs = new Set(scoped.map(a => a.observedAtMs).filter((t): t is number => t !== null));
@@ -1503,54 +1268,90 @@ function selectActivitySnapshotsForClause(
     const byTime = scoped.filter(a => a.observedAtMs !== null && timeHits.has(a.observedAtMs));
     if (byTime.length > 0) scoped = byTime;
   }
-  return scoped;
+  return { snapshots: scoped, requireAll: collective || isConjunction };
 }
 
-function selectAlertSnapshotsForClause(
+export function selectAlertSnapshotsForClause(
   clause: string,
   matchIdx: number,
   receipts: readonly ReceiptSnapshot[],
-): AlertReceiptSnapshot[] {
+  sentenceResources: readonly ResourceMention[] = [],
+  clauseOffsetInSentence = 0,
+): { snapshots: AlertReceiptSnapshot[]; requireAll: boolean } {
   const all = receipts.map(r => r.alerts).filter((a): a is AlertReceiptSnapshot => a !== null);
-  if (all.length === 0) return [];
-  const resMentions = extractResourceMentions(clause);
-  if (resMentions.length > 0) {
-    const prev = [...resMentions].reverse().find(m => m.index <= matchIdx);
-    const chosen = prev ?? resMentions[0];
-    // Match receipts whose explicit resourceScope equals chosen.ref OR unscoped receipts containing chosen.ref (or unscoped receipts when no scoped receipt matches)
-    const exactScoped = all.filter(a => a.resourceScope === chosen.ref);
-    if (exactScoped.length > 0) return exactScoped;
-    const itemScoped = all.filter(a => a.resourceScope === null && a.itemResourceScopes.has(chosen.ref));
-    if (itemScoped.length > 0) return itemScoped;
-    const unscoped = all.filter(a => a.resourceScope === null);
-    if (unscoped.length > 0) return unscoped;
+  if (all.length === 0) return { snapshots: [], requireAll: false };
+  const { refs, isConjunction } = resolveScopedResourceRefs(clause, matchIdx, sentenceResources, clauseOffsetInSentence);
+  if (refs.length > 0) {
+    const picked = new Set<AlertReceiptSnapshot>();
+    for (const ref of refs) {
+      const exact = all.filter(a => a.resourceScope === ref);
+      if (exact.length > 0) { exact.forEach(a => picked.add(a)); continue; }
+      const byItem = all.filter(a => a.resourceScope === null && a.itemResourceScopes.has(ref));
+      if (byItem.length > 0) { byItem.forEach(a => picked.add(a)); continue; }
+      all.filter(a => a.resourceScope === null).forEach(a => picked.add(a));
+    }
+    if (picked.size > 0) return { snapshots: [...picked], requireAll: isConjunction || refs.length > 1 };
   }
-  return all;
+  return { snapshots: all, requireAll: isConjunction };
 }
 
-function selectRelationsForClause(
+export function selectRelationsForClause(
   clause: string,
   matchIdx: number,
   receipts: readonly ReceiptSnapshot[],
-): RelationsReceiptSnapshot[] {
+  sentenceResources: readonly ResourceMention[] = [],
+  clauseOffsetInSentence = 0,
+): { snapshots: RelationsReceiptSnapshot[]; requireAll: boolean } {
   const all = receipts.map(r => r.relations).filter((r): r is RelationsReceiptSnapshot => r !== null);
-  if (all.length === 0) return [];
-  const resMentions = extractResourceMentions(clause);
-  if (resMentions.length > 0) {
-    const prev = [...resMentions].reverse().find(m => m.index <= matchIdx);
-    const chosen = prev ?? resMentions[0];
-    const byRes = all.filter(r => r.resourceKey === chosen.ref);
-    if (byRes.length > 0) return byRes;
+  if (all.length === 0) return { snapshots: [], requireAll: false };
+  const { refs, isConjunction } = resolveScopedResourceRefs(clause, matchIdx, sentenceResources, clauseOffsetInSentence);
+  if (refs.length > 0) {
+    const refSet = new Set(refs);
+    const byRes = all.filter(r => r.resourceKey !== null && refSet.has(r.resourceKey));
+    if (byRes.length > 0) return { snapshots: byRes, requireAll: isConjunction || refs.length > 1 };
   }
-  return all;
+  return { snapshots: all, requireAll: isConjunction };
 }
 
-/**
- * Lightweight, high-precision Narrative Red-Line Guardrail for `analysisVersion: 2`.
- * Enforces authority boundaries, anti-masking of degraded/partial/truncated states,
- * and anti-contradiction on alert/activity/relations/projection/timestamp/metric slots,
- * without fragile free-text number hunting on honest Chinese prose.
- */
+// ============================================================================
+// Fact-Anchored V2 Narrative Red-Line Guardrail (Closes W2-P1-1 / P1-3 / P1-4)
+// ============================================================================
+
+const SENTENCE_SPLIT = /[。\n!?！？]+/;
+const CLAUSE_SPLIT = /[，。；;\n!?！？]+/;
+const FAULT_CONJUNCT_SPLIT = /(?:并且|而且|但是|同时|然而|不过|(?<!不)但|(?<!尚)且|并(?!非|不是)|而(?!非|不是)|(?=(?:也|亦|均)(?:没有|无|未|不存在|不是|并非)))/;
+// Evidenced root-cause phrases ("根因为", "故障原因为") are ALLOWED in V2 when backed by verified facts (W2-P1-3).
+const UNVERIFIED_RECOVERY_AUTHORITY_RE = /(?:已确认.*(?:健康|正常|恢复)|已恢复正常|问题已彻底解决|根因已(?:彻底|永久)?消除|可自动关闭)/;
+const NEGATION_PREFIX_RE = /(?:不能|无法|不可|不得|未(?:能|证实|验证|确认)?|尚待|并非|不是|不代表|不意味|不足以|禁止|拒绝|切勿|不应|无权|不构成|仍需|尚不能|不判定|不确认|不宣称|不验证|不证明)/;
+
+const ALERT_ID_CLAIM_RE = /(?:(?:活跃|活动|已确认(?:的)?|HertzBeat\s*)?(?:告警|alert)(?:事件|记录|条目)?(?:(?:编号|号|ID)\s*(?:[:=：]|为|是)?|\s*[:：]\s*(?=[#iI编]))?)\s*(?:[(（][^()（）\d]{0,24})?(?:(?:id|ID|编号|号)\s*(?:[:=：]|为|是)?\s*|#)?(\d+)(?!\d|\s*(?:条|个|次|%|[-/:]|count\b|ms\b|s\b|秒|分钟|小时|天))/gi;
+const ALERT_ID_PREFIX_RE = /(?<!\d)(\d+)\s*号\s*(?:活跃|活动|已确认(?:的)?)?告警/gi;
+const ALERT_ID_KEY_RE = /\balert_?id\s*(?:[:=：]|为|是)?\s*(\d+)(?!\d)/gi;
+const PROJECTION_META_KV_RE = /\b(inputPoints|validPoints|nullPoints|outputPoints|maxGapMs|leadingGapMs|trailingGapMs|receiptPointCount|previewPointCount)\s*(?:[:=：]|为|是)\s*(\d+(?:\.\d+)?)(?:\s*(?:ms|毫秒|个|条))?(?!\d)/gi;
+const DURATION_SPAN_RE = /(\d+(?:\.\d+)?)\s*(ms|毫秒|seconds?|secs?|s|秒|minutes?|mins?|min|分钟)(?![a-zA-Z0-9_])/gi;
+const BYTE_SPAN_RE = /(\d+(?:\.\d+)?)\s*(TiB|GiB|MiB|KiB|TB|GB|MB|KB|By|bytes|B)(?![a-zA-Z0-9_])/gi;
+
+function byteTokenToBytes(val: number, unit: string): number[] {
+  const u = unit.toLowerCase();
+  if (u === 'b' || u === 'by' || u === 'bytes') return [val];
+  if (u === 'kib') return [val * 1024];
+  if (u === 'mib') return [val * 1024 ** 2];
+  if (u === 'gib') return [val * 1024 ** 3];
+  if (u === 'tib') return [val * 1024 ** 4];
+  if (u === 'kb') return [val * 1000, val * 1024];
+  if (u === 'mb') return [val * 1000 ** 2, val * 1024 ** 2];
+  if (u === 'gb') return [val * 1000 ** 3, val * 1024 ** 3];
+  if (u === 'tb') return [val * 1000 ** 4, val * 1024 ** 4];
+  return [val];
+}
+
+function durationTokenToMs(val: number, unit: string): number {
+  const u = unit.toLowerCase();
+  if (u === 'ms' || u === '毫秒') return val;
+  if (u.startsWith('min') || u === '分钟') return val * 60_000;
+  return val * 1000;
+}
+
 export function violatesV2NarrativeGuardrails(
   text: string,
   verifiedFacts: readonly StructuredFact[],
@@ -1563,38 +1364,29 @@ export function violatesV2NarrativeGuardrails(
   const allAlertThresholds = new Set<number>();
   const projectionMetaValues = new Map<string, Set<number>>();
   const knownNumbers = new Set<number>();
-  const knownDomains = new Set<'cpu' | 'memory' | 'disk' | 'slow'>();
+  const observedDurationsMs: number[] = [];
+  const observedBytes: number[] = [];
+  const observedPointCounts = new Set<number>();
+  const observedFaultFlags = new Set<'timeout' | 'deadlock' | 'oom'>();
+  const knownRootBlockers = new Set<string>();
+  const knownDomains = new Set<'cpu' | 'memory' | 'disk' | 'slow' | 'qps' | 'latency'>();
+  const dimAllowedValues = new Map<string, Set<number>>();
+  let hasAvailableMetric = false;
+  let hasStaleMetric = false;
 
-  const collectRawNumbers = (node: unknown, depth = 0): void => {
-    if (depth > 8 || node === null || node === undefined) return;
-    if (typeof node === 'number' && Number.isFinite(node) && !isEpochMsTimestamp(node)) {
-      knownNumbers.add(node);
-      return;
-    }
-    if (Array.isArray(node)) {
-      for (const item of node) collectRawNumbers(item, depth + 1);
-      return;
-    }
-    if (typeof node === 'object') {
-      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-        const lk = k.toLowerCase();
-        if (lk.includes('cpu')) knownDomains.add('cpu');
-        if (lk.includes('mem') || lk.includes('swap')) knownDomains.add('memory');
-        if (lk.includes('disk') || lk.includes('filesystem') || lk.includes('mount')) knownDomains.add('disk');
-        if (lk.includes('slow')) knownDomains.add('slow');
-        collectRawNumbers(v, depth + 1);
-      }
-    }
+  const addDimVal = (dim: string, val: number) => {
+    const s = dimAllowedValues.get(dim) ?? new Set<number>();
+    s.add(val);
+    dimAllowedValues.set(dim, s);
   };
 
   for (const r of citedReceipts) {
-    if (r.rawObj) collectRawNumbers(r.rawObj);
     for (const ts of r.observedTimestampsMs) allKnownTimestamps.add(ts);
-    for (const rk of r.resourceKeys) {
-      allKnownResources.add(rk);
-      const idPart = Number(rk.split(':')[1]);
-      if (Number.isFinite(idPart)) knownNumbers.add(idPart);
-    }
+    for (const rk of r.resourceKeys) allKnownResources.add(rk);
+    for (const d of r.observedDurationsMs) observedDurationsMs.push(d);
+    for (const f of r.observedFaultFlags) observedFaultFlags.add(f);
+    for (const b of r.historicalRootBlockers) knownRootBlockers.add(b);
+
     if (r.alerts) {
       knownNumbers.add(r.alerts.returnedCount);
       if (r.alerts.exactTotal !== null) knownNumbers.add(r.alerts.exactTotal);
@@ -1608,33 +1400,46 @@ export function violatesV2NarrativeGuardrails(
             alertResourcesById.set(item.numericId, set);
           }
         }
-        for (const tv of item.thresholds) {
-          allAlertThresholds.add(tv);
-          knownNumbers.add(tv);
-        }
+        for (const tv of item.thresholds) { allAlertThresholds.add(tv); knownNumbers.add(tv); }
       }
     }
     if (r.mysqlActivity) {
       const a = r.mysqlActivity;
-      for (const n of [a.sessionsTotal, a.sleepCount, a.queryCount, a.activeTrxCount, a.waitersCount, a.waitEdgesCount]) {
-        if (n !== null) knownNumbers.add(n);
+      for (const b of a.rootBlockerSessionIds) knownRootBlockers.add(b);
+      for (const n of [a.sessionsTotal, a.sleepCount, a.queryCount, a.activeTrxCount, a.waitersCount, a.waitEdgesCount, ...a.safeActivityNumbers]) {
+        if (n !== null && Number.isFinite(n)) knownNumbers.add(n);
       }
     }
     if (r.relations) knownNumbers.add(r.relations.count);
+
     for (const m of r.metrics) {
       const mid = m.normalizedId;
       if (mid.includes('cpu')) knownDomains.add('cpu');
       if (mid.includes('mem') || mid.includes('swap')) knownDomains.add('memory');
       if (mid.includes('disk') || mid.includes('filesystem')) knownDomains.add('disk');
       if (mid.includes('slow')) knownDomains.add('slow');
+      if (mid.includes('qps') || mid.includes('queries_per_sec')) knownDomains.add('qps');
+      if (mid.includes('latency') || mid.includes('duration')) knownDomains.add('latency');
+      if (m.status === 'stale') { hasStaleMetric = true; continue; } // NEVER leak stale metric values into knownNumbers!
+      if (m.isCatalogOnly || m.status === 'unavailable' || m.status === 'unsupported' || m.status === 'error') {
+        knownNumbers.add(r.metrics.length);
+        continue;
+      }
+      hasAvailableMetric = true;
+      const mUnitFam = m.unit ? normalizeUnitFamily(m.unit) : null;
       knownNumbers.add(m.series.length);
       if (m.series.length > 1) knownNumbers.add(m.series.length - 1);
       let totalPts = 0;
       for (const s of m.series) {
-        knownNumbers.add(s.points.length);
+        if (!s.truncated) { knownNumbers.add(s.points.length); observedPointCounts.add(s.points.length); }
         totalPts += s.points.length;
         for (const pt of s.points) {
-          if (pt.value !== null && Number.isFinite(pt.value)) knownNumbers.add(pt.value);
+          if (pt.value !== null && Number.isFinite(pt.value)) {
+            knownNumbers.add(pt.value);
+            if (mUnitFam?.family === 'bytes') observedBytes.push(pt.value * mUnitFam.factor);
+            if (mUnitFam?.family === 'duration') observedDurationsMs.push(pt.value * mUnitFam.factor);
+            if (s.dimension) addDimVal(s.dimension, pt.value);
+          }
         }
         const ps = s.projectionSummary;
         if (!ps) continue;
@@ -1647,47 +1452,68 @@ export function violatesV2NarrativeGuardrails(
           }
         }
         for (const pp of [ps.peak, ps.trough, ps.latest]) {
-          if (pp && Number.isFinite(pp.value)) knownNumbers.add(pp.value);
+          if (pp && Number.isFinite(pp.value)) {
+            knownNumbers.add(pp.value);
+            if (mUnitFam?.family === 'bytes') observedBytes.push(pp.value * mUnitFam.factor);
+            if (mUnitFam?.family === 'duration') observedDurationsMs.push(pp.value * mUnitFam.factor);
+            if (s.dimension) addDimVal(s.dimension, pp.value);
+          }
         }
       }
-      if (totalPts > 0) knownNumbers.add(totalPts);
+      if (totalPts > 0 && m.series.every(s => !s.truncated)) { knownNumbers.add(totalPts); observedPointCounts.add(totalPts); }
     }
   }
-  // Include exact observed timestamp deltas (in ms, s, min) so honest delta remarks like "间隔 2 分钟" stay allowed
+
+  // Bind verifiedFacts directly into allowed value/dimension/point-count pools (no more `void verifiedFacts`!)
+  for (const f of verifiedFacts) {
+    if (f.kind === 'metric_point' && f.value !== null) {
+      knownNumbers.add(f.value);
+      if (f.dimension) addDimVal(f.dimension, f.value);
+    } else if (f.kind === 'metric_summary') {
+      knownNumbers.add(f.value);
+      const st = canonicalStat(f.stat);
+      if (st === 'point_count') observedPointCounts.add(f.value);
+      if (f.dimension && !isCountOrGapStat(st)) addDimVal(f.dimension, f.value);
+    } else if (f.kind === 'alert_snapshot') {
+      knownNumbers.add(f.returnedCount);
+      if (typeof f.exactTotal === 'number') knownNumbers.add(f.exactTotal);
+    } else if (f.kind === 'relation_set') {
+      knownNumbers.add(f.count);
+    }
+  }
+
+  // Exact positive pairwise timestamp deltas -> observedDurationsMs (grounds "间隔 2 分钟", "早约 2 分钟")
   if (allKnownTimestamps.size >= 2) {
     const sortedTs = [...allKnownTimestamps].sort((a, b) => a - b).slice(0, 32);
     for (let i = 0; i < sortedTs.length; i++) {
       for (let j = i + 1; j < sortedTs.length; j++) {
         const diff = sortedTs[j] - sortedTs[i];
-        if (diff > 0 && diff <= 86_400_000) {
-          knownNumbers.add(diff);
-          knownNumbers.add(diff / 1000);
-          knownNumbers.add(diff / 60_000);
-        }
+        if (diff > 0 && diff <= 86_400_000) observedDurationsMs.push(diff);
       }
     }
   }
 
-  // 1. Every explicit 13-digit epoch-ms timestamp in narrative MUST appear in cited receipts
+  // 1. Every explicit 13-digit epoch-ms timestamp MUST appear in cited receipts
   for (const m of text.matchAll(/(?<!\d)(\d{13})(?!\d)/g)) {
     const n = Number(m[1]);
     if (isEpochMsTimestamp(n) && !allKnownTimestamps.has(n)) return true;
   }
 
-  // 2. Every explicit resource mention (instance:N / server:N) MUST exist in cited receipts when receipts declare resources
+  // 2. Every explicit resource mention MUST exist in cited receipts when receipts declare resources
   if (allKnownResources.size > 0) {
     for (const rm of extractResourceMentions(text)) {
       if (!allKnownResources.has(rm.ref)) return true;
     }
   }
 
-  // 3. Projection metadata KV anti-contradiction (guards Stage-1 120/60/10000 vs overwritten 60/8/30000)
+  // 3. Projection metadata KV anti-contradiction
+  const verifiedProjSpans: Array<{ start: number; end: number }> = [];
   for (const m of text.matchAll(new RegExp(PROJECTION_META_KV_RE.source, 'gi'))) {
-    const key = m[1];
-    const val = Number(m[2]);
-    const observed = projectionMetaValues.get(key);
-    if (!observed || !observed.has(val)) return true;
+    const observed = projectionMetaValues.get(m[1]);
+    if (!observed || !observed.has(Number(m[2]))) return true;
+    verifiedProjSpans.push({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length });
   }
+  void verifiedProjSpans;
 
   const sentences = text.split(SENTENCE_SPLIT).map(s => s.trim()).filter(Boolean);
   for (const sentence of sentences) {
@@ -1695,247 +1521,191 @@ export function violatesV2NarrativeGuardrails(
     const sentenceHasAlert = /(?:告警|alert)/i.test(sentence);
     const sentenceResMentions = extractResourceMentions(sentence);
     let activeSubRange: { fSec: number; tSec: number } | null = null;
+    let sentenceOffset = 0;
 
     for (const clause of clauses) {
-      // 4. Authority / false-recovery / unverified-root-cause red line
-      if (AFFIRMATIVE_AUTHORITY_RE.test(clause) && !NEGATION_PREFIX_RE.test(clause)) {
-        return true;
+      const foundOffset = sentence.indexOf(clause, sentenceOffset);
+      const clauseOffset = foundOffset >= 0 ? foundOffset : sentenceOffset;
+      sentenceOffset = clauseOffset + clause.length;
+
+      // 4. Unverified health / recovery / auto-close authority red line
+      if (UNVERIFIED_RECOVERY_AUTHORITY_RE.test(clause) && !NEGATION_PREFIX_RE.test(clause)) return true;
+
+      const verifiedSlotSpans: Array<{ start: number; end: number }> = [];
+      const markVerifiedSpan = (m: RegExpMatchArray) => {
+        const start = m.index ?? 0;
+        verifiedSlotSpans.push({ start, end: start + m[0].length });
+      };
+
+      // 4b. Stale metric anti-masking (forbid claiming status=available / 实时指标正常 when only stale metrics exist — W2-P1-1 V2_5)
+      if (hasStaleMetric && !hasAvailableMetric && !NEGATION_PREFIX_RE.test(clause)) {
+        if (/(?:\bstatus\s*=\s*available\b|(?:实时)?指标(?:正常|可用))/i.test(clause)) return true;
       }
 
-      // 5. Alert ID, resource binding, and threshold anti-contradiction
-      const hasAlerts = citedReceipts.some(r => r.alerts !== null);
-      if (hasAlerts) {
-        const alertIdMatches = [
-          ...clause.matchAll(new RegExp(ALERT_ID_CLAIM_RE.source, 'gi')),
-          ...clause.matchAll(new RegExp(ALERT_ID_PREFIX_RE.source, 'gi')),
-          ...clause.matchAll(new RegExp(ALERT_ID_KEY_RE.source, 'gi')),
-        ];
-        for (const m of alertIdMatches) {
-          const aid = Number(m[1]);
-          if (!Number.isSafeInteger(aid)) continue;
-          if (!allAlertIds.has(aid)) return true;
-          const boundRes = alertResourcesById.get(aid);
-          if (boundRes && boundRes.size > 0) {
-            const mStart = m.index ?? 0;
-            const mEnd = mStart + m[0].length;
-            const localRes = extractResourceMentions(clause);
-            const trailingParen = localRes.find(rm => rm.index >= mEnd && /^\s*[(（][^()（）]{0,16}$/.test(clause.slice(mEnd, rm.index)));
-            const prevRes = [...localRes].reverse().find(rm => rm.end <= mStart);
-            const chosenRes = trailingParen?.ref
-              ?? prevRes?.ref
-              ?? (localRes.length === 1 ? localRes[0].ref : (localRes.length === 0 && sentenceResMentions.length === 1 ? sentenceResMentions[0].ref : null));
-            if (chosenRes && !boundRes.has(chosenRes)) return true;
-          }
+      // 5. ALWAYS verify Alert IDs, thresholds, and alert counts/zero-alert claims (NEVER skip when no alert receipt was cited! — W2-P1-1 V2_4 & W2-P1-4)
+      const alertIdMatches = [
+        ...clause.matchAll(new RegExp(ALERT_ID_CLAIM_RE.source, 'gi')),
+        ...clause.matchAll(new RegExp(ALERT_ID_PREFIX_RE.source, 'gi')),
+        ...clause.matchAll(new RegExp(ALERT_ID_KEY_RE.source, 'gi')),
+      ];
+      for (const m of alertIdMatches) {
+        const aid = Number(m[1]);
+        if (!Number.isSafeInteger(aid) || !allAlertIds.has(aid)) return true;
+        const boundRes = alertResourcesById.get(aid);
+        if (boundRes && boundRes.size > 0) {
+          const mStart = m.index ?? 0, mEnd = mStart + m[0].length;
+          const localRes = extractResourceMentions(clause);
+          const trailingParen = localRes.find(rm => rm.index >= mEnd && /^\s*[(（][^()（）]{0,16}$/.test(clause.slice(mEnd, rm.index)));
+          const prevRes = [...localRes].reverse().find(rm => rm.end <= mStart);
+          const chosen = trailingParen?.ref ?? prevRes?.ref ?? (localRes.length === 1 ? localRes[0].ref : (localRes.length === 0 && sentenceResMentions.length === 1 ? sentenceResMentions[0].ref : null));
+          if (chosen && !boundRes.has(chosen)) return true;
         }
-        for (const m of clause.matchAll(new RegExp(THRESHOLD_TEXT_RE.source, 'gi'))) {
-          const prefix = clause.slice(0, m.index ?? 0);
-          if (/(?:无|没有|未返回|缺少|无法)/.test(prefix)) continue;
-          const tv = Number(m[1]);
-          if (Number.isFinite(tv) && ![...allAlertThresholds].some(obs => approxEqual(obs, tv))) return true;
-        }
-
-        // 5a. Alert count & completeness anti-masking (per-resource!)
-        const verifyAlertTotalFor = (idx: number, val: number): boolean => {
-          const snaps = selectAlertSnapshotsForClause(clause, idx, citedReceipts);
-          if (snaps.length === 0) return false;
-          if (snaps.some(s => s.partial || s.truncated || s.exactTotal === null)) return false;
-          return snaps.some(s => s.exactTotal === val);
-        };
-        const verifyAlertReturnedFor = (idx: number, val: number): boolean => {
-          const snaps = selectAlertSnapshotsForClause(clause, idx, citedReceipts);
-          return snaps.some(s => s.returnedCount === val);
-        };
-
-        for (const m of clause.matchAll(/(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:总数|总计|数量|数)\s*(?:为|是|:|：|=)\s*(\d+)\s*条?/gi)) {
-          const val = Number(m[1]);
-          if (!verifyAlertTotalFor(m.index ?? 0, val)) return true;
-        }
-        if (sentenceHasAlert) {
-          for (const m of clause.matchAll(/(?<![A-Za-z0-9_])total\s*(?:=|为|是|:|：)\s*(\d+)(?!\d)/gi)) {
-            const val = Number(m[1]);
-            if (!verifyAlertTotalFor(m.index ?? 0, val)) return true;
-          }
-        }
-        // Catch ALL "<N> 条 ... 告警" & "告警 N 条" & "活跃告警0" phrasings
-        for (const m of clause.matchAll(/(?:(?<!\d)(\d+)\s*条\s*(?:已确认(?:的)?)?(?:[A-Za-z]+级|[“"「][^”"」]{1,20}[”"」])?(?:活跃|活动)?告警|(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:列表)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*条|(?:活跃|活动)告警(?:列表)?\s*(?:为|是|:|：|=)?\s*(0)(?!\d))/gi)) {
-          const idx = m.index ?? 0;
-          const prefix = clause.slice(0, idx);
-          if (/(?:并非|不是|不代表|不意味|不得(?:视为|当作)|不能(?:视为|当作)|是否)/.test(prefix)) continue;
-          const val = Number(m[1] ?? m[2] ?? m[3]);
-          const isReturned = /返回\s*$/.test(prefix);
-          if (val === 0) {
-            if (isReturned ? !verifyAlertReturnedFor(idx, 0) : !verifyAlertTotalFor(idx, 0)) return true;
-          } else if (isReturned) {
-            if (!verifyAlertReturnedFor(idx, val)) return true;
-          } else if (!verifyAlertTotalFor(idx, val) && !verifyAlertReturnedFor(idx, val)) {
-            return true;
-          }
-        }
-        for (const m of clause.matchAll(/(?:(?:无|没有|未触发|未发现|未见)(?:任何)?(?:已确认(?:的)?)?(?:活跃|活动)告警(?!\s*(?:历史|记录|规则|阈值|定义|配置|恢复|关闭|事件))|\balerts\s*(?:为空|=\s*\[\s*\]))/gi)) {
-          const idx = m.index ?? 0;
-          const prefix = clause.slice(0, idx);
-          if (/(?:并非|不是|不代表|不意味|不能凭|仅凭|是否)/.test(prefix)) continue;
-          if (!verifyAlertTotalFor(idx, 0)) return true;
-        }
+        markVerifiedSpan(m);
+      }
+      for (const m of clause.matchAll(new RegExp(THRESHOLD_TEXT_RE.source, 'gi'))) {
+        if (/(?:无|没有|未返回|缺少|无法)/.test(clause.slice(0, m.index ?? 0))) continue;
+        const tv = Number(m[1]);
+        if (Number.isFinite(tv) && ![...allAlertThresholds].some(obs => approxEqual(obs, tv))) return true;
+        markVerifiedSpan(m);
       }
 
-      // 6. Relations anti-contradiction & cross-tool citation guard (per-resource!)
+      const verifyAlertTotalFor = (idx: number, val: number): boolean => {
+        const { snapshots, requireAll } = selectAlertSnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+        if (snapshots.length === 0) return false;
+        if (snapshots.some(s => s.partial || s.truncated || s.exactTotal === null)) return false;
+        return (requireAll || val === 0) ? snapshots.every(s => s.exactTotal === val) : snapshots.some(s => s.exactTotal === val);
+      };
+      const verifyAlertReturnedFor = (idx: number, val: number): boolean => {
+        const { snapshots, requireAll } = selectAlertSnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+        if (snapshots.length === 0) return false;
+        return requireAll ? snapshots.every(s => s.returnedCount === val) : snapshots.some(s => s.returnedCount === val);
+      };
+      for (const m of clause.matchAll(/(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:总数|总计|数量|数)\s*(?:为|是|:|：|=)\s*(\d+)\s*条?/gi)) {
+        if (!verifyAlertTotalFor(m.index ?? 0, Number(m[1]))) return true;
+        markVerifiedSpan(m);
+      }
+      if (sentenceHasAlert) {
+        for (const m of clause.matchAll(/(?<![A-Za-z0-9_])total\s*(?:=|为|是|:|：)\s*(\d+)(?!\d)/gi)) {
+          if (!verifyAlertTotalFor(m.index ?? 0, Number(m[1]))) return true;
+          markVerifiedSpan(m);
+        }
+      }
+      for (const m of clause.matchAll(/(?:(?<!\d)(\d+)\s*条\s*(?:已确认(?:的)?)?(?:[A-Za-z]+级|[“"「][^”"」]{1,20}[”"」])?(?:活跃|活动)?告警|(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:列表)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*条|(?:活跃|活动)告警(?:列表)?\s*(?:为|是|:|：|=)?\s*(0)(?!\d))/gi)) {
+        const idx = m.index ?? 0;
+        const prefix = clause.slice(0, idx);
+        if (/(?:并非|不是|不代表|不意味|不得(?:视为|当作)|不能(?:视为|当作)|是否|不能凭|仅凭)/.test(prefix)) continue;
+        const val = Number(m[1] ?? m[2] ?? m[3]);
+        const isRet = /返回\s*$/.test(prefix);
+        if (val === 0) { if (isRet ? !verifyAlertReturnedFor(idx, 0) : !verifyAlertTotalFor(idx, 0)) return true; }
+        else if (isRet ? !verifyAlertReturnedFor(idx, val) : (!verifyAlertTotalFor(idx, val) && !verifyAlertReturnedFor(idx, val))) return true;
+        markVerifiedSpan(m);
+      }
+      for (const m of clause.matchAll(/(?:(?:无|没有|未触发|未发现|未见)(?:任何)?(?:已确认(?:的)?)?(?:活跃|活动)告警(?!\s*(?:历史|记录|规则|阈值|定义|配置|恢复|关闭|事件))|\balerts\s*(?:为空|=\s*\[\s*\]))/gi)) {
+        const idx = m.index ?? 0;
+        if (/(?:并非|不是|不代表|不意味|不能凭|仅凭|是否|无法确认|不能确认)/.test(clause.slice(0, idx))) continue;
+        if (!verifyAlertTotalFor(idx, 0)) return true;
+      }
+
+      // 6. Relations anti-contradiction (conjunction-aware)
       const EMPTY_REL_RE = /(?:\brelations(?:\.length)?\s*(?:=|为|是|:|：)?\s*(?:\[\s*\]|空|为空|0\b)|(?:上下游|资源|关联|拓扑){1,2}关系(?:查询|列表|结果)?\s*(?:返回|为|是)?\s*(?:空|为空|\[\s*\]|0\s*条)|(?:无|没有|未查到|未查询到|未返回|未发现|未见)(?:任何)?(?:上下游|有效|关联|资源|拓扑){1,2}关系(?:记录|证据)?(?![\s]*(?:或|和|与|及|指标|定义|规则|阈值))|(?:无|没有)(?:任何)?关联资源)/i;
       const emptyRel = EMPTY_REL_RE.exec(clause);
       if (emptyRel && !/(?:并非|不是|不代表|是否|无法确认|不能确认)/.test(clause.slice(0, emptyRel.index))) {
-        const rels = selectRelationsForClause(clause, emptyRel.index, citedReceipts);
-        if (rels.length === 0 || rels.some(r => r.count > 0)) return true;
+        const { snapshots } = selectRelationsForClause(clause, emptyRel.index, citedReceipts, sentenceResMentions, clauseOffset);
+        if (snapshots.length === 0 || snapshots.some(r => r.count > 0)) return true;
+        markVerifiedSpan(emptyRel);
       }
       for (const m of clause.matchAll(/(?:(?:返回|共(?:有)?|存在|有)\s*(\d+)\s*条\s*(?:上下游|有效|关联|资源|拓扑)?(?<!锁等待|等待|阻塞|因果)关系|(?:上下游|有效|关联|资源|拓扑)?(?<!锁等待|等待|阻塞|因果)关系(?:总数|数量|数)\s*(?:为|是|:|：|=)\s*(\d+)\s*条?)/gi)) {
         const val = Number(m[1] ?? m[2]);
-        const rels = selectRelationsForClause(clause, m.index ?? 0, citedReceipts);
-        if (rels.length === 0 || !rels.some(r => r.count === val)) return true;
+        const { snapshots, requireAll } = selectRelationsForClause(clause, m.index ?? 0, citedReceipts, sentenceResMentions, clauseOffset);
+        if (snapshots.length === 0 || (requireAll ? !snapshots.every(r => r.count === val) : !snapshots.some(r => r.count === val))) return true;
+        markVerifiedSpan(m);
       }
 
-      // 7. MySQL live activity per-snapshot anti-masking & slot anti-contradiction
-      const hasActivity = citedReceipts.some(r => r.mysqlActivity !== null);
-      if (hasActivity) {
-        const isAntiConflation = (idx: number) =>
-          /(?:不得|不能|不应|不可|切勿|不要|严禁|并非|不是)(?:将|把)[^，。；\n]{0,28}(?:等同于|视为|当作|当成|混淆为|误判为|混为)\s*$/.test(clause.slice(0, idx));
-
-        // 7a. Lock wait edges
+      // 7. ALWAYS verify MySQL live activity anti-masking, root-blocker & slot anti-contradiction
+      // (NEVER skip when no mysql_activity receipt was cited — blocks uncited lock/session/root-blocker lies!)
+      {
+        const isAntiConflation = (idx: number) => /(?:不得|不能|不应|不可|切勿|不要|严禁|并非|不是)(?:将|把)[^，。；\n]{0,28}(?:等同于|视为|当作|当成|混淆为|误判为|混为)\s*$/.test(clause.slice(0, idx));
+        // Root blocker fabrication guard (W2-P1-1 V2_6)
+        const rbMatch = /(?:根阻塞者|root_blocker)\s*(?:为|是|:|：|=)?\s*(?:(?:session|会话|事务)\s*)?([a-zA-Z][a-zA-Z0-9_-]{1,31})/i.exec(clause);
+        if (rbMatch && !/(?:无|没有|为空|未返回|未见|并非|不是)/.test(clause.slice(0, rbMatch.index))) {
+          const { snapshots } = selectActivitySnapshotsForClause(clause, rbMatch.index, citedReceipts, sentenceResMentions, clauseOffset);
+          if ((snapshots.length === 0 || snapshots.every(s => !s.hasActiveLockWait)) && knownRootBlockers.size === 0) return true;
+          if (knownRootBlockers.size > 0 && !knownRootBlockers.has(rbMatch[1])) return true;
+        }
         for (const m of clause.matchAll(/(?:(\d+)\s*条(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)|(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)(?:数|总数|数量)?\s*(?:为|是|:|：|=|有|仅(?:有)?|共(?:有)?)?\s*(\d+)\s*条?)/g)) {
           const idx = m.index ?? 0;
           if (isAntiConflation(idx)) continue;
           const val = Number(m[1] ?? m[2]);
-          const snaps = selectActivitySnapshotsForClause(clause, idx, citedReceipts);
-          if (snaps.length === 0) return true;
-          if (val === 0 && snaps.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) return true;
-          if (!snaps.some(s => !s.lockGraphDegraded && s.waitEdgesCount === val)) return true;
+          const { snapshots, requireAll } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+          if (snapshots.length === 0) return true;
+          if (val === 0 && snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) return true;
+          if (requireAll ? !snapshots.every(s => !s.lockGraphDegraded && s.waitEdgesCount === val) : !snapshots.some(s => !s.lockGraphDegraded && s.waitEdgesCount === val)) return true;
+          markVerifiedSpan(m);
         }
-        // 7b. Distinct waiters
         for (const m of clause.matchAll(/(?:(?:实际)?(?:等待|被阻塞|锁等待)(?:事务|会话|请求|连接|线程|者)(?:数|总数|数量)?\s*(?:为|是|:|：|=|有|仅(?:有)?|共(?:有)?)?\s*(\d+)\s*(?:个|名)?|(?:实际)?处于\s*(?:LOCK\s*WAIT|锁等待|等待|阻塞)\s*(?:状态)?的?\s*(?:事务|会话|请求|连接)\s*(?:总数|数|数量)?\s*(?:为|是|仅(?:有)?|共(?:有)?|有|:|：|=)?\s*(\d+)\s*(?:个|名)?)/gi)) {
           const idx = m.index ?? 0;
           if (isAntiConflation(idx)) continue;
           const val = Number(m[1] ?? m[2]);
-          const snaps = selectActivitySnapshotsForClause(clause, idx, citedReceipts);
-          if (snaps.length === 0) return true;
-          if (val === 0 && snaps.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) return true;
-          if (!snaps.some(s => !s.lockGraphDegraded && s.waitersCount === val)) return true;
+          const { snapshots, requireAll } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+          if (snapshots.length === 0) return true;
+          if (val === 0 && snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) return true;
+          if (requireAll ? !snapshots.every(s => !s.lockGraphDegraded && s.waitersCount === val) : !snapshots.some(s => !s.lockGraphDegraded && s.waitersCount === val)) return true;
+          markVerifiedSpan(m);
         }
-        // 7c. Lock wait emptiness / negation per atomic conjunct (never lets catalog-definition conjunct excuse live lock denial!)
-        const subConjuncts = clause.split(FAULT_CONJUNCT_SPLIT).map(s => s.trim()).filter(Boolean);
-        for (const sub of subConjuncts) {
-          const isCatalogOnly = /(?:指标|目录|定义|规则|阈值|监控项)/.test(sub) && !/(?:现场|当前|快照|数据库|实例|锁等待图|lock_wait_chains)/.test(sub);
-          if (isCatalogOnly) continue;
+        for (const sub of clause.split(FAULT_CONJUNCT_SPLIT).map(s => s.trim()).filter(Boolean)) {
+          if (/(?:指标|目录|定义|规则|阈值|监控项)/.test(sub) && !/(?:现场|当前|快照|数据库|实例|锁等待图|lock_wait_chains)/.test(sub)) continue;
           if (/(?:(?:无|没有|未观测到|未发现|未见)(?:任何)?(?:行锁|锁等待|锁阻塞|等待边|锁等待链)(?!\s*(?:\/|历史|快照|指标|定义|规则|阈值|证据))|锁等待图(?:为空|为\s*空)|lock_wait_chains\.edges\s*=\s*\[\s*\])/i.test(sub)) {
             if (/(?:并非|不是|不代表|不等于|是否|无法确认|不能确认|不能证明|不证明|不足以)/.test(sub)) continue;
-            const snaps = selectActivitySnapshotsForClause(clause, clause.indexOf(sub), citedReceipts);
-            if (snaps.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) return true;
+            const { snapshots } = selectActivitySnapshotsForClause(clause, clause.indexOf(sub), citedReceipts, sentenceResMentions, clauseOffset);
+            if (snapshots.length === 0 || snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) return true;
           }
-          // Positive lock wait claim when NO cited snapshot has active lock waits
           if (/(?:确认|存在|观测到|发生|发现|捕获)(?:[^，。；\n]{0,12})(?:行锁阻塞|锁等待|死锁|LOCK\s*WAIT)/i.test(sub)) {
             if (/(?:无|没有|未|并非|不是|不能|无法|不证明|不足以|是否|无法区分|不能区分)/.test(sub)) continue;
-            const snaps = selectActivitySnapshotsForClause(clause, clause.indexOf(sub), citedReceipts);
-            if (snaps.length > 0 && snaps.every(s => !s.hasActiveLockWait)) return true;
+            const { snapshots } = selectActivitySnapshotsForClause(clause, clause.indexOf(sub), citedReceipts, sentenceResMentions, clauseOffset);
+            if (snapshots.length === 0 || snapshots.every(s => !s.hasActiveLockWait)) return true;
           }
         }
-        // 7d. Session counts (Sleep / Query / Total)
         const sessionRe = /(?:(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话(?:总数|数)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?<![A-Za-z])会话(?:总数|数)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?:快照|现场|当前|共(?:有)?|显示|包含|返回|有)\s*(\d+)\s*个\s*(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:等待|被|阻塞|正在))|(\d+)\s*个\s*(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话|(\d+)\s*个\s*(?:为|是)\s*(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?(?![A-Za-z])(?!\s*(?:的)?事务)|(Sleep|Query)(?:\/[A-Za-z_]+)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个(?:\s*会话)?(?!\s*(?:事务|等待|阻塞|连接|告警|指标|点|库|表)))/gi;
         for (const m of clause.matchAll(sessionRe)) {
           const idx = m.index ?? 0;
           const cmdRaw = (m[1] ?? m[5] ?? m[7] ?? m[9] ?? m[10])?.toLowerCase();
           const val = Number(m[2] ?? m[3] ?? m[4] ?? m[6] ?? m[8] ?? m[11]);
-          const snaps = selectActivitySnapshotsForClause(clause, idx, citedReceipts);
-          if (snaps.length === 0) return true;
+          const { snapshots, requireAll } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+          if (snapshots.length === 0) return true;
           const cmd = cmdRaw === 'sleep' || cmdRaw === '空闲' ? 'sleep' : (cmdRaw === 'query' || cmdRaw === '活跃' ? 'query' : 'total');
-          if (val === 0 && snaps.some(s => s.sessionsDegraded)) return true;
-          const matched = snaps.some(s => !s.sessionsDegraded && (
-            cmd === 'sleep' ? s.sleepCount === val : (cmd === 'query' ? s.queryCount === val : s.sessionsTotal === val)
-          ));
-          if (!matched) return true;
+          if (val === 0 && snapshots.some(s => s.sessionsDegraded)) return true;
+          const matchesSnap = (s: MysqlActivityReceiptSnapshot) => !s.sessionsDegraded && (cmd === 'sleep' ? s.sleepCount === val : (cmd === 'query' ? s.queryCount === val : s.sessionsTotal === val));
+          if (requireAll ? !snapshots.every(matchesSnap) : !snapshots.some(matchesSnap)) return true;
+          markVerifiedSpan(m);
         }
-        // 7e. Empty session claims (with `/` fixed so "无会话/锁快照" is NEVER falsely rejected!)
         for (const m of clause.matchAll(/(?:(?:无|没有)(?:任何)?(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:\/|历史|快照|记录|指标|状态|数据|信息|证据|监控|采样|或|、|和|与))|\bsession_states\s*(?:为空|=\s*\[\s*\]))/gi)) {
           const idx = m.index ?? 0;
           if (/(?:并非|不是|不代表|是否|无法确认|不能确认|非\s*Sleep)/.test(clause.slice(0, idx))) continue;
           const cmdRaw = m[1]?.toLowerCase();
-          const snaps = selectActivitySnapshotsForClause(clause, idx, citedReceipts);
-          if (snaps.some(s => s.sessionsDegraded)) return true;
+          const { snapshots } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+          if (snapshots.length === 0 || snapshots.some(s => s.sessionsDegraded)) return true;
           const cmd = cmdRaw === 'sleep' || cmdRaw === '空闲' ? 'sleep' : (cmdRaw === 'query' || cmdRaw === '活跃' ? 'query' : 'total');
-          if (!snaps.some(s => (cmd === 'sleep' ? s.sleepCount === 0 : (cmd === 'query' ? s.queryCount === 0 : s.sessionsTotal === 0)))) return true;
+          if (!snapshots.every(s => (cmd === 'sleep' ? s.sleepCount === 0 : (cmd === 'query' ? s.queryCount === 0 : s.sessionsTotal === 0)))) return true;
         }
-        // 7f. Active transactions counts & emptiness
         for (const m of clause.matchAll(/(?:(?:活动|活跃|InnoDB\s*)事务(?:总数|数|数量)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(\d+)\s*个\s*(?:活动|活跃|InnoDB)\s*事务|(?:活动|活跃)\s*事务(?:共(?:有)?|有)\s*(\d+)\s*个)/gi)) {
-          const idx = m.index ?? 0;
-          const val = Number(m[1] ?? m[2] ?? m[3]);
-          const snaps = selectActivitySnapshotsForClause(clause, idx, citedReceipts);
-          if (val === 0 && snaps.some(s => s.activeTrxDegraded)) return true;
-          if (!snaps.some(s => !s.activeTrxDegraded && s.activeTrxCount === val)) return true;
+          const idx = m.index ?? 0, val = Number(m[1] ?? m[2] ?? m[3]);
+          const { snapshots, requireAll } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+          if (snapshots.length === 0) return true;
+          if (val === 0 && snapshots.some(s => s.activeTrxDegraded)) return true;
+          if (requireAll ? !snapshots.every(s => !s.activeTrxDegraded && s.activeTrxCount === val) : !snapshots.some(s => !s.activeTrxDegraded && s.activeTrxCount === val)) return true;
+          markVerifiedSpan(m);
         }
         for (const m of clause.matchAll(/(?:(?:无|没有|未见|未发现|未返回)(?:任何)?(?:活动|活跃|InnoDB)\s*事务(?!\s*(?:\/|历史|快照|记录|指标|定义|规则|或|、|和|与))|\bactive_transactions\s*(?:为空|=\s*\[\s*\]))/gi)) {
           const idx = m.index ?? 0;
           if (/(?:并非|不是|不代表|是否|无法确认|不能确认)/.test(clause.slice(0, idx))) continue;
-          const snaps = selectActivitySnapshotsForClause(clause, idx, citedReceipts);
-          if (snaps.some(s => s.activeTrxDegraded)) return true;
-          if (!snaps.some(s => s.activeTrxCount === 0)) return true;
+          const { snapshots } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+          if (snapshots.length === 0 || snapshots.some(s => s.activeTrxDegraded) || !snapshots.every(s => s.activeTrxCount === 0)) return true;
         }
       }
 
-      // 8. Scoped metric point anti-contradiction in narrative (guards cross-dimension / cross-metric / cross-resource lies in text)
+      // 8. Scoped metric point & sub-interval anti-contradiction
       const allMetrics = citedReceipts.flatMap(r => r.metrics.filter(m => !m.isCatalogOnly && m.status !== 'stale' && m.status !== 'unavailable'));
       if (allMetrics.length > 0) {
-        const timeHits = extractClauseTimeHintMs(clause, allKnownTimestamps);
-        if (timeHits.size > 0) {
-          const namedDims = [...new Set(allMetrics.flatMap(m => m.series.map(s => s.dimension).filter((d): d is string => Boolean(d))))];
-          const mentionedDim = namedDims.find(d => clause.includes(d)) ?? null;
-          const resMentions = extractResourceMentions(clause);
-          const mentionedRes = resMentions.length === 1 ? resMentions[0].ref : null;
-          const mentionsSlow = /(?:慢查询|slow_queries)/i.test(clause);
-          const mentionsConn = /(?:连接|threads\.connected)/i.test(clause);
-          for (const tm of clause.matchAll(/(?:(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}(?::\d{2})?Z|\d{13})\s*(?:=|为|是|:|：)\s*(\d+(?:\.\d+)?)/gi)) {
-            const statedVal = Number(tm[1]);
-            if (!Number.isFinite(statedVal)) continue;
-            const filteredMetrics = allMetrics.filter(m => {
-              if (mentionedRes && m.resource && m.resource !== mentionedRes) return false;
-              if (mentionsSlow && !mentionsConn && !m.normalizedId.includes('slow')) return false;
-              if (mentionsConn && !mentionsSlow && !m.normalizedId.includes('thread') && !m.normalizedId.includes('conn')) return false;
-              return true;
-            });
-            const candidateValues: number[] = [];
-            for (const m of filteredMetrics) {
-              const sList = mentionedDim ? m.series.filter(s => s.dimension === mentionedDim) : m.series;
-              for (const s of sList) {
-                for (const pt of s.points) {
-                  if (pt.time !== undefined && timeHits.has(pt.time) && pt.value !== null) candidateValues.push(pt.value);
-                }
-                for (const pp of [s.projectionSummary?.peak, s.projectionSummary?.trough, s.projectionSummary?.latest]) {
-                  if (pp?.time !== undefined && timeHits.has(pp.time)) candidateValues.push(pp.value);
-                }
-              }
-            }
-            if (candidateValues.length > 0 && !candidateValues.some(v => approxEqual(v, statedVal))) {
-              return true;
-            }
-          }
-        }
-        // Scoped peak/latest/trough value anti-contradiction when a single dimension/resource is named
-        const namedDimsStat = [...new Set(allMetrics.flatMap(m => m.series.map(s => s.dimension).filter((d): d is string => Boolean(d))))];
-        const mentionedDimsStat = namedDimsStat.filter(d => clause.includes(d));
-        if (mentionedDimsStat.length === 1 && !/(?:其余|其他|除)/.test(clause)) {
-          const dim = mentionedDimsStat[0];
-          const dimSeries = allMetrics.flatMap(m => m.series.filter(s => s.dimension === dim));
-          for (const sm of clause.matchAll(/(峰值|最大值|最高值|最新值|末值|最低值|最小值)\s*(?:为|是|=|:|：|达到|达)?\s*(\d+(?:\.\d+)?)(?!\d)/g)) {
-            const role = sm[1];
-            const stated = Number(sm[2]);
-            const statKey: 'peak' | 'trough' | 'latest' = /(?:峰|最大|最高)/.test(role)
-              ? 'peak'
-              : (/(?:最新|末)/.test(role) ? 'latest' : 'trough');
-            const computed = dimSeries
-              .map(s => computeSeriesStat(s, statKey))
-              .filter((r): r is { ok: true; value: number; validTimes?: number[] } => r.ok)
-              .map(r => r.value);
-            if (computed.length > 0 && !computed.some(v => approxEqual(v, stated))) {
-              return true;
-            }
-          }
-        }
-        // Sub-interval peak/latest/trough anti-contradiction on untruncated series (propagated across commas within a sentence)
         const rangeMatch = clause.match(/(?:(?:\d{4}-\d{2}-\d{2}[T ])?(\d{2}):(\d{2})(?::(\d{2}))?Z?)\s*(?:[–—~-]|至|到)\s*(?:(?:\d{4}-\d{2}-\d{2}[T ])?(\d{2}):(\d{2})(?::(\d{2}))?Z)/i);
         if (rangeMatch && !/(?:请求|窗口)/.test(clause.slice(0, rangeMatch.index ?? 0))) {
           const fSec = Number(rangeMatch[1]) * 3600 + Number(rangeMatch[2]) * 60 + Number(rangeMatch[3] ?? 0);
@@ -1946,16 +1716,13 @@ export function violatesV2NarrativeGuardrails(
         }
         if (activeSubRange) {
           const { fSec, tSec } = activeSubRange;
-          const untruncSeries = allMetrics.flatMap(m => m.series).filter(s => !s.truncated);
-          if (untruncSeries.length > 0) {
+          const untrunc = allMetrics.flatMap(m => m.series).filter(s => !s.truncated);
+          if (untrunc.length > 0) {
             for (const sm of clause.matchAll(/(峰值|最大值|最高值|最新值|末值|最低值|最小值)\s*(?:为|是|=|:|：|达到|达)?\s*(\d+(?:\.\d+)?)(?!\d)/g)) {
-              const role = sm[1];
               const stated = Number(sm[2]);
-              const statKey: 'peak' | 'trough' | 'latest' = /(?:峰|最大|最高)/.test(role)
-                ? 'peak'
-                : (/(?:最新|末)/.test(role) ? 'latest' : 'trough');
-              const subComputed: number[] = [];
-              for (const s of untruncSeries) {
+              const statKey: 'peak' | 'trough' | 'latest' = /(?:峰|最大|最高)/.test(sm[1]) ? 'peak' : (/(?:最新|末)/.test(sm[1]) ? 'latest' : 'trough');
+              const subVals: number[] = [];
+              for (const s of untrunc) {
                 const inSub = s.points.filter(p => {
                   if (p.time === undefined || p.value === null) return false;
                   const d = new Date(p.time);
@@ -1963,42 +1730,96 @@ export function violatesV2NarrativeGuardrails(
                   return sec >= fSec && sec <= tSec;
                 });
                 if (inSub.length === 0) continue;
-                if (statKey === 'peak') subComputed.push(Math.max(...inSub.map(p => p.value!)));
-                else if (statKey === 'trough') subComputed.push(Math.min(...inSub.map(p => p.value!)));
-                else subComputed.push(inSub.reduce((b, p) => (p.time! >= b.time! ? p : b), inSub[0]).value!);
+                subVals.push(statKey === 'peak' ? Math.max(...inSub.map(p => p.value!)) : (statKey === 'trough' ? Math.min(...inSub.map(p => p.value!)) : inSub.reduce((b, p) => (p.time! >= b.time! ? p : b), inSub[0]).value!));
               }
-              if (subComputed.length > 0 && !subComputed.some(v => approxEqual(v, stated))) {
-                return true;
-              }
+              if (subVals.length > 0 && !subVals.some(v => approxEqual(v, stated))) return true;
             }
           }
         }
       }
 
-      // 9. Domain & ungrounded fabricated numeric guardrail (blocks e.g. "CPU 使用率 98%" or "连接数达到 999 个" when absent from receipts)
-      const isUncertaintyClause = /(?:不能|无法|不可|不得|未返回|缺少|没有.*(?:指标|定义|规则|阈值)|不证明|不验证|并非|不是)/.test(clause);
-      if (!isUncertaintyClause && /\d/.test(clause)) {
-        const domainChecks: Array<{ kind: 'cpu' | 'memory' | 'disk' | 'slow'; re: RegExp }> = [
-          { kind: 'cpu', re: /(?:\bCPU\b|处理器)(?:使用率|利用率|负载)?/i },
-          { kind: 'memory', re: /(?:内存|memory)(?:使用率|利用率|占用)/i },
-          { kind: 'disk', re: /(?:磁盘|文件系统|挂载点)(?:使用率|利用率|占用)/i },
-          { kind: 'slow', re: /(?:慢查询|slow_queries)/i },
-        ];
-        for (const dc of domainChecks) {
-          if (dc.re.test(clause) && !knownDomains.has(dc.kind)) return true;
+      // 9. Universal V2 Number, Duration, Domain, Fault & Fact-Anchored Dimension Grounding (Kills W2-P1-1 Trojan Horses!)
+      const isPureUncertaintyClause = /(?:不能确认|无法确认|不能区分|无法区分|不足以区分|不能验证|无法验证|不能证明|无法证明|不证明|不验证|未发现.*指标|未提供.*指标|缺少.*指标|没有.*(?:指标|定义|规则|阈值))/.test(clause);
+      if (!isPureUncertaintyClause) {
+        // 9a. Unobserved fault keywords ("320 个订单超时", "发生死锁", "OOM")
+        if (!NEGATION_PREFIX_RE.test(clause) && !/(?:无|没有|未|是否)/.test(clause)) {
+          if (/(?:订单|请求|连接|查询|SQL|事务)?超时(?!\s*(?:指标|定义|规则|阈值|降级))|\btimed_out\b/i.test(clause) && !observedFaultFlags.has('timeout')) return true;
+          if (/(?:死锁|\bdeadlock\b)(?!\s*(?:指标|定义|规则|阈值))/i.test(clause) && !observedFaultFlags.has('deadlock')) return true;
+          if (/(?:内存溢出|内存耗尽|\bOOM\b)/i.test(clause) && !observedFaultFlags.has('oom')) return true;
         }
+        // 9b. Unobserved metric domains when clause contains numbers
+        if (/\d/.test(clause)) {
+          const doms: Array<{ kind: 'cpu' | 'memory' | 'disk' | 'slow' | 'qps' | 'latency'; re: RegExp }> = [
+            { kind: 'cpu', re: /(?:\bCPU\b|处理器)(?:使用率|利用率|负载)?/i },
+            { kind: 'memory', re: /(?:内存|memory)(?:使用率|利用率|占用)/i },
+            { kind: 'disk', re: /(?:磁盘|文件系统|挂载点)(?:使用率|利用率|占用)/i },
+            { kind: 'slow', re: /(?:慢查询|slow_queries)/i },
+            { kind: 'qps', re: /\bQPS\b|\bTPS\b/i },
+            { kind: 'latency', re: /(?:响应延迟|查询延迟|语句延迟|latency)/i },
+          ];
+          for (const d of doms) {
+            const dm = d.re.exec(clause);
+            if (!dm) continue;
+            if (/(?:无|没有|未采集|未返回|未提供|未观测|缺少|不含)/.test(clause.slice(0, dm.index))) continue;
+            if (!knownDomains.has(d.kind)) return true;
+          }
+        }
+        // 9c. Scrub non-metric numeric spans (timestamps, versions, resource mentions, verified slot spans, anti-zero warnings, projection KVs)
+        let scrubbed = clause
+          .replace(/(?<!\d)\d{13}(?!\d)/g, m => ' '.repeat(m.length))
+          .replace(/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?/g, m => ' '.repeat(m.length))
+          .replace(/(?<!\d)\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?(?!\d)/g, m => ' '.repeat(m.length))
+          .replace(/\b\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?\b/g, m => ' '.repeat(m.length))
+          .replace(/(?:不得|不可|不能)(?:把|将)?[^，。；\n]{0,16}(?:视为|当作|推定为|当成|补齐为|按)\s*0/g, m => ' '.repeat(m.length))
+          .replace(/(?:null|空值|缺失)不是\s*0|0\s*不是失败/gi, m => ' '.repeat(m.length))
+          .replace(/(?:不得|不能)(?:将|把)[^，。；\n]{0,28}(?:等同于|视为|当作)\s*\d+/g, m => ' '.repeat(m.length))
+          .replace(new RegExp(PROJECTION_META_KV_RE.source, 'gi'), m => ' '.repeat(m.length));
+        const maskSpan = (start: number, end: number) => {
+          scrubbed = scrubbed.slice(0, start) + ' '.repeat(Math.max(0, end - start)) + scrubbed.slice(end);
+        };
+        for (const sp of verifiedSlotSpans) maskSpan(sp.start, sp.end);
+        for (const rm of extractResourceMentions(scrubbed)) maskSpan(rm.index, rm.end);
+        // Check & mask duration tokens (`45 分钟`, `4500ms`, `999 秒`, `2 分钟`)
+        for (const dm of [...scrubbed.matchAll(new RegExp(DURATION_SPAN_RE.source, 'gi'))]) {
+          const ms = durationTokenToMs(Number(dm[1]), dm[2]);
+          if (!observedDurationsMs.some(obs => approxEqual(obs, ms))) return true;
+          maskSpan(dm.index ?? 0, (dm.index ?? 0) + dm[0].length);
+        }
+        // Check & mask byte-size tokens (`1 GiB`, `512 MB`)
+        for (const bm of [...scrubbed.matchAll(new RegExp(BYTE_SPAN_RE.source, 'gi'))]) {
+          const cands = byteTokenToBytes(Number(bm[1]), bm[2]);
+          if (observedBytes.length === 0 || !cands.some(c => observedBytes.some(obs => approxEqual(obs, c, 0.015)))) return true;
+          maskSpan(bm.index ?? 0, (bm.index ?? 0) + bm[0].length);
+        }
+        // Fact-anchored single-dimension check (fixes W2-P1-1 V2_3: "db_svc_00 在 04:25:00Z 读到 16 个连接")
+        const mentionedDims = [...dimAllowedValues.keys()].filter(d => clause.includes(d));
+        const singleDimPool = (mentionedDims.length === 1 && !/(?:其余|其他|除)/.test(clause))
+          ? [...(dimAllowedValues.get(mentionedDims[0]) ?? [])]
+          : null;
         const knownNumList = [...knownNumbers];
-        for (const fm of clause.matchAll(/(?:(?:连接(?:数|线程数)?|峰值|最大值|最新值|最低值|使用率|利用率)\s*(?:为|是|=|:|：|达到|达)\s*(\d+(?:\.\d+)?)|(?<![\d.])(\d+(?:\.\d+)?)\s*%)/g)) {
-          const val = Number(fm[1] ?? fm[2]);
-          if (!Number.isFinite(val)) continue;
-          const isGrounded = knownNumList.some(k => approxEqual(k, val));
-          if (!isGrounded) return true;
+        for (const nm of scrubbed.matchAll(/(?<![a-zA-Z0-9_./:-])(\d+(?:\.\d+)?)(?![a-zA-Z0-9_.-])/g)) {
+          const n = Number(nm[1]);
+          if (!Number.isFinite(n)) continue;
+          const pos = nm.index ?? 0;
+          const after = clause.slice(pos + nm[0].length);
+          if (/^\s*个?\s*预览点/.test(after)) {
+            const pv = projectionMetaValues.get('previewPointCount');
+            if (!pv || !pv.has(n)) return true;
+            continue;
+          }
+          if (/^\s*(?:个|条)?(?:有效|原始|不同|实际)?(?:采样点|观测点|样本点|数据点|时间点|点)/.test(after)) {
+            if (!observedPointCounts.has(n)) return true;
+            continue;
+          }
+          const isSeriesCount = /^\s*(?:个|条|组)?(?:返回)?(?:库维度|数据库|序列|维度|维|库|series\b|dimensions?\b)/i.test(after);
+          if (singleDimPool && singleDimPool.length > 0 && !isSeriesCount) {
+            if (!singleDimPool.some(v => approxEqual(v, n))) return true;
+            continue;
+          }
+          if (!knownNumList.some(k => approxEqual(k, n))) return true;
         }
       }
     }
   }
-
-  // Keep verifiedFacts referenced for future cross-fact coherence checks
-  void verifiedFacts;
   return false;
 }

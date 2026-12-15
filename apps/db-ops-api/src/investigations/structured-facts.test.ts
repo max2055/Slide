@@ -435,4 +435,203 @@ describe('Wave 2 structured evidence claim slots (analysisVersion: 2)', () => {
       }],
     })).toBeNull();
   });
+
+  it('closes Wave 2 P1-1..P1-4 adversarial review defects (Trojan gaps, policy enums, aliases, root-cause publication, V1/V2 multi-resource conjunctions)', () => {
+    // W2-P1-2: MODEL_ANALYSIS_POLICY explicitly advertises all V2 enums & key fields
+    for (const token of [
+      'input_points', 'point_count', 'preview_point_count', 'session_states', 'sessions',
+      'lock_wait_chains', 'active_transactions', 'missing_metric', 'stale_metric',
+      'empty_window', 'snapshot_window_mismatch', 'rootBlockerSessionId', 'other_series',
+    ]) {
+      expect(MODEL_ANALYSIS_POLICY, `missing policy token ${token}`).toContain(token);
+    }
+
+    const metricEv = makeEv('c_m101', {
+      source: 'hertzbeat',
+      resource: { type: 'instance', id: 101 },
+      status: 'available',
+      truncated: false,
+      metrics: [{
+        id: 'mysql.threads.connected',
+        unit: '个',
+        status: 'available',
+        dimension: { id: 'database' },
+        series: [
+          { dimensionValue: 'db_orders_17', points: [{ time: t25, value: 16 }] },
+          { dimensionValue: 'db_svc_00', points: [{ time: t25, value: 4 }] },
+        ],
+      }],
+    });
+    const staleEv = makeEv('c_stale', {
+      source: 'hertzbeat',
+      resource: { type: 'instance', id: 101 },
+      status: 'stale',
+      truncated: false,
+      metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'stale', series: [{ dimensionValue: null, points: [{ time: t25, value: 4 }] }] }],
+    });
+    const noUnitEv = makeEv('c_nounit', {
+      source: 'hertzbeat',
+      resource: { type: 'instance', id: 101 },
+      status: 'available',
+      truncated: false,
+      metrics: [{ id: 'custom.metric', status: 'available', series: [{ dimensionValue: null, points: [{ time: t25, value: 16 }] }] }],
+    });
+    const alert101 = makeEv('c_al101', {
+      source: 'hertzbeat',
+      total: 1,
+      partial: false,
+      truncated: false,
+      alerts: [{ id: 9001, resource: { type: 'instance', id: 101 }, status: 'firing', severity: 'warning', startedAt: t22 }],
+    });
+    const alert201 = makeEv('c_al201', {
+      source: 'hertzbeat',
+      resource: { type: 'server', id: 201 },
+      server_id: 201,
+      total: 0,
+      partial: false,
+      truncated: false,
+      alerts: [],
+    });
+    const act101Ok = makeEv('c_act101', {
+      instanceId: 101,
+      observedAt: '2026-11-29T04:30:00.000Z',
+      truncated: false,
+      degraded_sections: [],
+      session_states: [{ command: 'Sleep', session_count: 12, max_duration_seconds: 185 }],
+      active_transactions: [],
+      lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false },
+    });
+    const act101Locked = makeEv('c_act101_lock', {
+      instanceId: 101,
+      observedAt: '2026-11-29T04:30:00.000Z',
+      truncated: false,
+      degraded_sections: [],
+      session_states: [
+        { command: 'Query', session_count: 7, max_duration_seconds: 44 },
+        { command: 'Sleep', session_count: 1, max_duration_seconds: 45 },
+      ],
+      active_transactions: [{ trx_id: 'trx_w1', trx_state: 'LOCK WAIT' }, { trx_id: 'trx_s30', trx_state: 'RUNNING' }],
+      lock_wait_chains: {
+        edges: [{ waiting_trx_id: 'trx_w1', blocking_trx_id: 'trx_s30' }],
+        root_blockers: [{ session_id: 's30', command: 'Sleep' }],
+        has_cycle: false, graph_complete: true, truncated: false,
+      },
+    });
+    const act102Deg = makeEv('c_act102_deg', {
+      instanceId: 102,
+      observedAt: '2026-11-29T04:30:00.000Z',
+      truncated: false,
+      degraded_sections: [{ section: 'lock_wait_chains', reason: 'timeout' }],
+      session_states: [],
+      active_transactions: [],
+      lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: false, truncated: true },
+    });
+
+    // W2-P1-1: evidence_gap Trojan horse, narrative fabrication, cross-dim verb bypass, uncited alert=0 / lock lies, stale leak, fabricated root blocker & unit
+    expect(runV2([metricEv], {
+      summary: '实例 101 QPS 飙升至 8500 次/秒，响应延迟 4500ms，320 个订单超时。',
+      claims: [{ statement: '实例 101 QPS 飙升至 8500 次/秒，响应延迟 4500ms，320 个订单超时。', supportingToolCallIds: ['c_m101'], facts: [{ kind: 'evidence_gap', toolCallId: 'c_m101', gapType: 'unsupported' }] }],
+    })).toBeNull();
+    expect(runV2([metricEv], {
+      summary: 'db_orders_17 连接线程升至 128 个，持续 45 分钟，共 999 个采样点。',
+      claims: [{ statement: 'db_orders_17 连接线程升至 128 个，持续 45 分钟，共 999 个采样点。', supportingToolCallIds: ['c_m101'], facts: [{ kind: 'metric_point', toolCallId: 'c_m101', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', value: 16 }] }],
+    })).toBeNull();
+    expect(runV2([metricEv], {
+      summary: 'db_svc_00 在 04:25:00Z 读到 16 个连接。',
+      claims: [{ statement: 'db_svc_00 在 04:25:00Z 读到 16 个连接。', supportingToolCallIds: ['c_m101'], facts: [{ kind: 'metric_point', toolCallId: 'c_m101', metricId: 'mysql.threads.connected', dimension: 'db_svc_00', value: 4, time: t25 }] }],
+    })).toBeNull();
+    expect(runV2([metricEv, alert101], {
+      summary: '实例 101 当前无活跃告警，已确认活动告警总数为 0 条。',
+      claims: [{ statement: '实例 101 当前无活跃告警，已确认活动告警总数为 0 条，db_orders_17 峰值 16。', supportingToolCallIds: ['c_m101'], facts: [{ kind: 'metric_point', toolCallId: 'c_m101', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', value: 16 }] }],
+    })).toBeNull();
+    expect(runV2([metricEv], {
+      summary: '现场没有锁等待，锁等待图为空。',
+      claims: [{ statement: 'db_orders_17 连接数为 16 个，现场没有锁等待，锁等待图为空。', supportingToolCallIds: ['c_m101'], facts: [{ kind: 'metric_point', toolCallId: 'c_m101', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', value: 16 }] }],
+    })).toBeNull();
+    expect(runV2([staleEv], {
+      summary: '实例 101 当前连接数=4 个（status=available），实时指标正常。',
+      claims: [{ statement: '实例 101 当前连接数=4 个（status=available），实时指标正常。', supportingToolCallIds: ['c_stale'], facts: [{ kind: 'evidence_gap', toolCallId: 'c_stale', gapType: 'stale_metric', metricId: 'mysql.threads.connected' }] }],
+    })).toBeNull();
+    expect(runV2([act101Ok], {
+      summary: '根阻塞者为 session s999，持续 999 秒。',
+      claims: [{ statement: '现场 Sleep 会话 12 个；根阻塞者为 session s999，持续 999 秒。', supportingToolCallIds: ['c_act101'], facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act101', section: 'sessions', sleepCount: 12 }] }],
+    })).toBeNull();
+    expect(runV2([noUnitEv], {
+      summary: 'custom.metric 值为 16 GB。',
+      claims: [{ statement: 'custom.metric 值为 16 GB。', supportingToolCallIds: ['c_nounit'], facts: [{ kind: 'metric_point', toolCallId: 'c_nounit', metricId: 'custom.metric', value: 16, unit: 'GB' }] }],
+    })).toBeNull();
+
+    // W2-P1-4: Multi-resource conjunction bypasses blocked in BOTH V2 and V1
+    expect(runV2([alert101, alert201], {
+      summary: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
+      claims: [{ statement: '实例 101 与主机 201 均无活跃告警，总数为 0 条。', supportingToolCallIds: ['c_al101', 'c_al201'], facts: [{ kind: 'alert_snapshot', toolCallId: 'c_al201', resource: 'server:201', returnedCount: 0, exactTotal: 0 }] }],
+    })).toBeNull();
+    expect(modelAnalysis(JSON.stringify({
+      analysisVersion: 1,
+      summary: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
+      claims: [{ statement: '实例 101 与主机 201 均无活跃告警，总数为 0 条。', supportingToolCallIds: ['c_al101', 'c_al201'], contradictingToolCallIds: [] }],
+      hypotheses: [], unresolvedQuestions: [], recommendations: [],
+    }), [alert101, alert201])).toBeNull();
+    expect(runV2([act101Ok, act102Deg], {
+      summary: '实例 102 与实例 101 均无锁等待，等待边为 0 条。',
+      claims: [{ statement: '实例 102 与实例 101 均无锁等待，等待边为 0 条。', supportingToolCallIds: ['c_act101', 'c_act102_deg'], facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act101', instanceId: 101, section: 'lock_wait_chains', waitEdgesCount: 0 }] }],
+    })).toBeNull();
+    expect(modelAnalysis(JSON.stringify({
+      analysisVersion: 1,
+      summary: '实例 102 与实例 101 均无锁等待，等待边为 0 条。',
+      claims: [{ statement: '实例 102 与实例 101 均无锁等待，等待边为 0 条。', supportingToolCallIds: ['c_act101', 'c_act102_deg'], contradictingToolCallIds: [] }],
+      hypotheses: [], unresolvedQuestions: [], recommendations: [],
+    }), [act101Ok, act102Deg])).toBeNull();
+
+    // W2-P1-3: Evidenced Scenario-B root cause publishes cleanly
+    expect(runV2([act101Locked], {
+      summary: '现场快照证实阻塞根因为 Sleep 事务 trx_s30 持有行锁导致 1 个等待事务。',
+      claims: [{
+        statement: '现场快照证实故障原因为会话 s30 持有行锁，等待事务 1 个、等待边 1 条。',
+        supportingToolCallIds: ['c_act101_lock'],
+        facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act101_lock', instanceId: 101, section: 'lock_wait_chains', waitersCount: 1, waitEdgesCount: 1, rootBlockerSessionId: 's30' }],
+      }],
+    })).not.toBeNull();
+
+    // W2-P1-2: Receipt-key aliases (`session_states`, camelCase `inputPoints`), omitted `contradictingToolCallIds`, and `general_observation.note`
+    expect(runV2([act101Ok], {
+      summary: '现场快照仅见 12 个 Sleep 会话。',
+      claims: [{
+        statement: '现场快照仅见 12 个 Sleep 会话。',
+        supportingToolCallIds: ['c_act101'],
+        facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act101', instanceId: 101, section: 'session_states', sleepCount: 12 }],
+      }],
+    })).not.toBeNull();
+    expect(modelAnalysis(JSON.stringify({
+      analysisVersion: 2,
+      summary: '实例 101 正常可用。',
+      claims: [{
+        statement: '实例 101 正常可用。',
+        supportingToolCallIds: ['c_act101'],
+        facts: [{ kind: 'general_observation', toolCallId: 'c_act101', note: 'status available' }],
+      }],
+      hypotheses: [], unresolvedQuestions: [], recommendations: [],
+    }), [act101Ok])).not.toBeNull();
+    const raw120 = [{
+      dimension: 'db_orders_17',
+      points: Array.from({ length: 120 }, (_, i) => ({ time: t20 + i * 10_000, value: i === 30 ? 16 : 4 })),
+    }];
+    const stage1 = projectMetricSeries(raw120, { maxTotalPoints: 60, focus: 'balanced', window: { from: t20, to: t20 + 120 * 10_000 } });
+    const projEv = makeEv('c_proj_cc', {
+      source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'partial', truncated: true,
+      window: { from: t20, to: t20 + 120 * 10_000 },
+      metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'available', dimension: { id: 'database' }, series: stage1.series }],
+    });
+    expect(runV2([projEv], {
+      summary: 'db_orders_17 原始投影 inputPoints=120，outputPoints=60。',
+      claims: [{
+        statement: 'db_orders_17 原始投影 inputPoints=120，outputPoints=60。',
+        supportingToolCallIds: ['c_proj_cc'],
+        facts: [
+          { kind: 'metric_summary', toolCallId: 'c_proj_cc', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', stat: 'inputPoints', value: 120 },
+          { kind: 'metric_summary', toolCallId: 'c_proj_cc', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', stat: 'outputPoints', value: 60 },
+        ],
+      }],
+    })).not.toBeNull();
+  });
 });
