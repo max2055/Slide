@@ -412,9 +412,9 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           <div style="min-width:0;">
             <div class="inv-title-row">
               <h2 class="investigation-detail-title" tabindex="-1">${investigationSubject(detail.title, detail.context?.entry)}</h2>
-              <app-badge variant=${displayClarification ? 'warn' : executionBadgeVariant(displayExecution)}>本轮：${displayClarification ? '待补充线索' : displayExecution ? executionLabels[displayExecution] ?? '未知' : '未开始'}</app-badge>
-              <app-badge variant="muted">调查：${lifecycleLabels[detail.lifecycle]}</app-badge>
-              ${detail.problemStatus !== 'not_applicable' ? html`<app-badge variant=${detail.problemStatus === 'resolved' ? 'ok' : 'warn'}>问题：${problemLabels[detail.problemStatus]}</app-badge>` : nothing}
+              <span class="inv-state-chip"><span class="inv-state-label">本轮</span><app-badge variant=${displayClarification ? 'warn' : executionBadgeVariant(displayExecution)}>${displayClarification ? '待补充线索' : displayExecution ? executionLabels[displayExecution] ?? '未知' : '未开始'}</app-badge></span>
+              <span class="inv-state-chip"><span class="inv-state-label">调查</span><app-badge variant="muted">${lifecycleLabels[detail.lifecycle]}</app-badge></span>
+              ${detail.problemStatus !== 'not_applicable' ? html`<span class="inv-state-chip"><span class="inv-state-label">问题</span><app-badge variant=${detail.problemStatus === 'resolved' ? 'ok' : 'warn'}>${problemLabels[detail.problemStatus]}</app-badge></span>` : nothing}
             </div>
             <div class="inv-meta">
               <span>${detail.profileId === 'system' ? '平台调查' : '资源调查'}</span>

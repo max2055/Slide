@@ -328,6 +328,9 @@ async function setupProductionWorkbenchFixture(page: Page, permissions: string[]
       }
       return route.fulfill({ json: { items: [], partial: false, nextCursor: null } });
     }
+    if (path === '/api/approval/unified') {
+      return route.fulfill({ json: { items: [] } });
+    }
 
     if (path === `/api/investigations/${INV_DB_ID}`) {
       return route.fulfill({ json: dbInvestigation() });
@@ -656,8 +659,10 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
   // 4. Completed DB detail: cleaned Tab 2「处置与复测」, unified Tab 3「继续排查」, Hero「交接草案」dialog
   await page.goto(`/workbench?investigation=${INV_DB_ID}`);
   await expect(page.getByRole('heading', { name: 'MySQL 主库锁等待飙升' })).toBeVisible();
-  await expect(page.locator('.inv-title-row')).toContainText('本轮：已完成');
-  await expect(page.locator('.inv-title-row')).toContainText('调查：进行中');
+  await expect(page.locator('.inv-title-row .inv-state-chip').nth(0)).toContainText('本轮');
+  await expect(page.locator('.inv-title-row app-badge').nth(0)).toHaveText('已完成', { useInnerText: true });
+  await expect(page.locator('.inv-title-row .inv-state-chip').nth(1)).toContainText('调查');
+  await expect(page.locator('.inv-title-row app-badge').nth(1)).toHaveText('进行中', { useInnerText: true });
   await expect(page.locator('.inv-meta')).toContainText('mysql-prod-1');
   await capture1162(page, '04-detail-evidence-1440x900');
 
@@ -767,23 +772,53 @@ test('review #1176 regressions: offline fail-closed, scope drift guard, 503 draf
     await route.fulfill({ json: { items, nextBefore: null } });
   });
 
-  await page.route('**/api/operations/actions/plans*', async route => {
+  const spaPlanRecord = {
+    id: 'plan-spa-1',
+    investigationId: INV_DB_ID,
+    version: 1,
+    contentHash: 'h'.repeat(64),
+    state: 'approved',
+    targetName: 'mysql-prod-1',
+    executions: [],
+    updatedAt: isoNow,
+    content: {
+      investigationId: INV_DB_ID,
+      resultVersion: 1,
+      target: { type: 'instance', id: 7 },
+      tool: { name: 'restart_demo_service', version: '1', hash: 't'.repeat(64) },
+      parameters: { unit: 'demo.service' },
+      impact: '历史只读演练计划',
+      risk: 'medium',
+      validFrom: isoNow,
+      validUntil: new Date(Date.now() + 3_600_000).toISOString(),
+      author: { kind: 'user', id: 10 },
+      requester: { kind: 'user', id: 10 },
+      evidence: [],
+      relations: [],
+      baselines: [],
+      preconditions: [{ kind: 'readiness', expected: '服务可达' }],
+      verifier: { beforeSeconds: 60, readinessSeconds: 30, observationSeconds: 120, intervalSeconds: 15, maxExtraRestarts: 0, requireAllHealthy: true },
+      rollback: { capability: 'manual', description: '演练动作已停用，仅保留历史回执供核验。' },
+    },
+  };
+
+  await page.route('**/api/operations/actions/plans**', async route => {
     const reqUrl = new URL(route.request().url());
     if (reqUrl.pathname === '/api/operations/actions/plans') {
       return route.fulfill({
         json: {
-          items: [{
-            id: 'plan-spa-1',
-            investigationId: INV_DB_ID,
-            version: 1,
-            contentHash: 'h'.repeat(64),
-            state: 'approved',
-            content: { resultVersion: 1, impact: '历史只读演练计划' },
-            executions: [],
-            updatedAt: isoNow,
-          }],
+          items: [spaPlanRecord],
           partial: false,
+          authorizedCounts: { total: 1 },
           nextCursor: null,
+        },
+      });
+    }
+    if (reqUrl.pathname === '/api/operations/actions/plans/plan-spa-1') {
+      return route.fulfill({
+        json: {
+          plan: spaPlanRecord,
+          reportReference: null,
         },
       });
     }
@@ -940,6 +975,7 @@ test('review #1176 regressions: offline fail-closed, scope drift guard, 503 draf
   await page.evaluate(() => { (window as any).__spaMarker1162 = 'alive'; });
   await page.locator('investigation-action-list a').first().click();
   await expect(page).toHaveURL(/workspaceTab=actions&plan=plan-spa-1/);
+  await expect(page.locator('operations-actions')).toContainText('历史只读演练计划');
   expect(await page.evaluate(() => (window as any).__spaMarker1162)).toBe('alive');
 
   // 4. Scenario F (P1-2): save-and-start with widened existing draft refuses auto /runs and shows warning banner

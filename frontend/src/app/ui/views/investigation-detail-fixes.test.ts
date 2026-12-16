@@ -783,8 +783,11 @@ describe('investigation-detail audit fixes', () => {
     expect(banner.textContent).not.toContain('当前工具：');
 
     const titleRow = container.querySelector('.inv-title-row')!;
-    expect(titleRow.textContent).toContain('本轮：调查中');
-    expect(titleRow.textContent).toContain('调查：进行中');
+    const chips = [...titleRow.querySelectorAll('.inv-state-chip')];
+    expect(chips[0]?.querySelector('.inv-state-label')?.textContent).toBe('本轮');
+    expect(chips[0]?.querySelector('app-badge')?.textContent?.trim()).toBe('调查中');
+    expect(chips[1]?.querySelector('.inv-state-label')?.textContent).toBe('调查');
+    expect(chips[1]?.querySelector('app-badge')?.textContent?.trim()).toBe('进行中');
 
     expect(container.textContent).toContain('未自动调用模型');
     const dismissBtn = [...container.querySelectorAll<HTMLButtonElement>('.inv-banner-link')].find(b => b.textContent?.trim() === '知道了')!;

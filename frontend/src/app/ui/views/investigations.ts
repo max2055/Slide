@@ -533,6 +533,8 @@ export class InvestigationsPage extends LitElement {
       investigations-page .inv-back-btn { width:32px; height:32px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--muted-strong); display:inline-flex; align-items:center; justify-content:center; text-decoration:none; flex-shrink:0; margin-top:2px; }
       investigations-page .inv-back-btn:hover { background:var(--bg-hover); color:var(--text-strong); }
       investigations-page .inv-title-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+      investigations-page .inv-state-chip { display:inline-flex; align-items:center; gap:4px; }
+      investigations-page .inv-state-label { font-size:11.5px; color:var(--muted); font-weight:500; white-space:nowrap; }
       investigations-page .inv-meta { margin-top:5px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:var(--text-sm); color:var(--muted); }
       investigations-page .inv-meta a { color:var(--accent-text); text-decoration:none; font-weight:500; }
       investigations-page .inv-meta a:hover { text-decoration:underline; }
