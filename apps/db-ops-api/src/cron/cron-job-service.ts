@@ -220,21 +220,12 @@ export class CronJobDatabaseService {
       const [rows] = await pool.execute('SELECT COUNT(*) as cnt FROM cron_jobs') as any;
       if (rows[0].cnt > 0) return;
 
+      // Seed only active, supported system-maintenance handlers (disabled by default);
+      // retired V1 monitoring/baseline/schema-snapshot/reserved seeds are no longer created on fresh installs (#1165).
       const defaults: Array<{name: string; task_description: string; cron_expr: string; handler_key?: string; description?: string; enabled?: boolean}> = [
-        { name: 'TopSQL 自动分析', cron_expr: '*/10 * * * * *', task_description: 'Every 10 seconds, scan all active database instances for slow queries with average execution time >= 10 seconds. For each new slow query found, perform an automated AI analysis to identify optimization opportunities. Skip queries that have already been analyzed within the last 30 minutes. Call slide_complete_cron with your findings summary.', description: '自动分析慢查询并给出优化建议' },
-        { name: '告警 RCA 分析', cron_expr: '*/10 * * * * *', task_description: 'Every 10 seconds, check for new alerts created within the last 30 seconds. For each alert matching configured severity levels and active time windows, perform automated root cause analysis. Call slide_complete_cron with the RCA findings.', description: '对告警进行根因分析' },
         { name: '故障自动诊断', cron_expr: '0 * * * * *', handler_key: 'fault.diagnose-unhealthy', task_description: 'Every 60 seconds, diagnose database instances that are reporting unhealthy status. For each affected instance, run comprehensive diagnostics: health check, performance analysis, connection check. Generate a diagnostic report. Call slide_complete_cron when diagnosis is complete.', description: '自动诊断不健康实例', enabled: false },
-        { name: '容量数据采集', cron_expr: '0 */5 * * * *', task_description: 'Every 5 minutes, collect capacity metrics from all active database instances. For each instance, query total storage size in GB, number of databases, and number of tables per database. Call slide_complete_cron with capacity summary.', description: '定期采集容量数据' },
-        { name: 'Schema 快照采集', cron_expr: '30 */30 * * * *', task_description: 'Every 30 minutes, collect complete schema snapshots from all active database instances. Detect and report schema changes since the last snapshot. Call slide_complete_cron with schema change summary.', description: '定期采集Schema快照' },
-        { name: '索引信息采集', cron_expr: '15,45 * * * *', task_description: 'Every 30 minutes at :15 and :45, collect index information from all active database instances. Gather index names, columns, types, and usage statistics. Call slide_complete_cron with the index inventory results.', description: '定期采集索引信息' },
-        { name: '基线计算', cron_expr: '0 2 * * *', task_description: 'Every day at 2:00 AM, calculate performance metric baselines for all database instances. For each instance, compute per-metric baselines for CPU usage, memory utilization, IOPS, query latency, and connection counts. Call slide_complete_cron with baseline computation results.', description: '每日计算性能基线' },
-        { name: '基线清理', cron_expr: '0 3 * * 0', task_description: 'Every Sunday at 3:00 AM, clean up baseline data older than 30 days. Call slide_complete_cron when cleanup is complete.', description: '每周清理过期基线' },
         { name: '数据库日志采集', cron_expr: '0 */5 * * * *', handler_key: DATABASE_LOG_COLLECTION_HANDLER,
           task_description: DATABASE_LOG_COLLECTION_DESCRIPTION, description: DATABASE_LOG_COLLECTION_DESCRIPTION, enabled: false },
-        { name: '静默过期清理', cron_expr: '0 * * * *', task_description: 'Every hour, check for expired alert silence rules. Remove any silence rules whose validity period has ended. Call slide_complete_cron with the count of expired rules cleaned.', description: '每小时清理过期静默规则' },
-        { name: '定时报表调度', cron_expr: '0 * * * * *', task_description: 'Every 60 seconds, scan all enabled report configurations. For each matching cron schedule, generate the scheduled report in the configured format. Call slide_complete_cron with the report generation results.', description: '按配置生成定时报表' },
-        { name: '(预留) 升级规则监控', cron_expr: '*/10 * * * * *', task_description: 'Every 10 seconds, check alert escalation rules for pending escalations. Process auto-escalation logic for unacknowledged alerts. Call slide_complete_cron with status.', description: '监控告警升级规则' },
-        { name: '(预留) 通知推送检查', cron_expr: '*/30 * * * * *', task_description: 'Every 30 seconds, check the notification queue for pending notifications. Process and deliver queued notifications. Call slide_complete_cron with status.', description: '检查通知推送队列' },
       ];
 
       for (const d of defaults) {

@@ -10,7 +10,6 @@ import { openWorkbenchRecord } from '../workbench-position.ts';
 import { displayTime } from '../views/diagnosis-presentation.ts';
 import { metricDisplayName } from './metric-display.ts';
 import { resourceDetailUrl, type ResourceType } from './resource-investigation-links.ts';
-import { isMetricAccessError, metricReadError, metricRequest } from './metric-api.ts';
 import './app-dialog.ts';
 import './app-badge.ts';
 
@@ -240,18 +239,9 @@ export class EventInvestigationRecord extends LitElement {
     this.telemetryLoading = false;
     const event = this.event;
     if (event?.source_type !== 'template-trigger' || this.invalidated) return;
-    const abort = this.request = new AbortController();
-    this.telemetryLoading = true;
-    try {
-      const data = await metricRequest<Telemetry>(`template-events/${readEventId(event.id)}`, undefined, abort.signal);
-      if (!data?.episode?.opened || !data.episode.last || !data.episode.resource
-        || !data.snapshot?.configuration?.rules?.some(rule => rule.rule_id === data.episode.rule_id && rule.metric)) throw new Error('INVALID_EVENT_EVIDENCE');
-      if (!abort.signal.aborted) this.telemetry = data;
-    } catch (error) {
-      if (!abort.signal.aborted) this.telemetryError = isMetricAccessError(error)
-        ? metricReadError(error, '正式监控证据') : '正式监控证据暂不可用。';
-    }
-    finally { if (!abort.signal.aborted) this.telemetryLoading = false; }
+    // Retired V1/V2 template-events endpoint was removed on HertzBeat cutover (#1165);
+    // never fire a guaranteed 404 request against /api/metrics/template-events/:id.
+    this.telemetryError = '历史模板监控证据接口已随监控架构收敛退役，仅保留归档事件元数据与关联调查。';
   }
   private get recovered() {
     return this.telemetry?.episode.state === 'closed' && !this.telemetry.episode.manual_close
@@ -465,9 +455,7 @@ export class EventInvestigationRecord extends LitElement {
       {id:'timeline' as const,label:'时间线'},
     ];
     return html`<header><div class="topline"><span class="record-id">事件 #${id}</span>
-      ${this.full ? html`${link ? this.entryLink(link) : nothing}
-        ${!this.archived && this.telemetry?.can_manual_close === true ? html`<template-event-close .eventId=${id}
-          @template-event-closed=${(event: CustomEvent<Telemetry>) => { this.telemetry = event.detail; this.focusHeading(); }}></template-event-close>` : nothing}`
+      ${this.full ? html`${link ? this.entryLink(link) : nothing}`
         : html`<a href=${detailHref}
           @click=${(event: MouseEvent) => this.openFromQueue?.(event, detailHref)}>查看事件详情</a>`}
       </div><h3 class="record-title" tabindex="-1">${eventDisplayTitle(event)}</h3>

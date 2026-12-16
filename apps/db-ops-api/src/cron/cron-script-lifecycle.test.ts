@@ -214,3 +214,27 @@ for (const operation of ['list', 'create-job', 'create-script'] as const) {
     }
   });
 }
+
+it('rejects retired non-creatable database types (mongodb/redis/elasticsearch) when creating cron scripts (#1165)', async () => {
+  const app = Fastify();
+  const createScript = vi.spyOn(scriptService, 'createScript');
+  const verifyToken = async (request: any) => {
+    request.user = { userId: 7, roles: ['admin'], permissions: ['*'] };
+  };
+  try {
+    registerCronRoutes(app, verifyToken, () => undefined);
+    for (const retiredType of ['mongodb', 'redis', 'elasticsearch']) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/cron/scripts',
+        payload: { name: `retired-${retiredType}`, content: 'SELECT 1', target_db_type: retiredType },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toContain('mysql, postgresql, oracle, dameng');
+    }
+    expect(createScript).not.toHaveBeenCalled();
+  } finally {
+    await app.close();
+    vi.restoreAllMocks();
+  }
+});

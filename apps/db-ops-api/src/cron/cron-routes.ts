@@ -548,7 +548,7 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
         if (!body.content || typeof body.content !== 'string' || !body.content.trim()) {
           return reply.code(400).send({ error: '缺少必要参数：content' });
         }
-        const validDbTypes = ['mysql', 'postgresql', 'oracle', 'dameng', 'mongodb', 'redis', 'elasticsearch'];
+        const validDbTypes = ['mysql', 'postgresql', 'oracle', 'dameng'];
         if (!body.target_db_type || !validDbTypes.includes(body.target_db_type)) {
           return reply.code(400).send({ error: `无效的 target_db_type，可选值：${validDbTypes.join(', ')}` });
         }

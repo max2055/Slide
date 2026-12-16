@@ -14,7 +14,7 @@ const hertzbeat = vi.hoisted(() => ({
 
 vi.mock('../../../monitoring/hertzbeat/investigation-monitoring.js', () => hertzbeat);
 
-import { getServerMetricsTool } from './server_tools.js';
+import { getServerDiagnosticsTool, getServerMetricsTool } from './server_tools.js';
 
 const actor = { userId: 1, username: 'metrics-test', roles: [], permissions: ['servers:view'],
   instanceScopes: {}, sessionVersion: 0, requestId: 'max404' };
@@ -86,7 +86,9 @@ describe('MAX-404 server metric tool names', () => {
     expect(hertzbeat.readInvestigationMetrics).not.toHaveBeenCalled();
   });
 
-  it('rejects 30d range outside HertzBeat retention window', async () => {
+  it('rejects 30d range outside HertzBeat retention window and omits dead args from advertised schemas (#1165)', async () => {
+    expect((getServerMetricsTool.parameters.properties as any).range.enum).toEqual(['1h', '6h', '24h', '7d']);
+    expect((getServerDiagnosticsTool.parameters.properties as any).refresh).toBeUndefined();
     expect(await getServerMetricsTool.handler({ serverId: 3, range: '30d' }, context))
       .toMatchObject({ success: false, errorCode: 'HERTZBEAT_RANGE_UNAVAILABLE' });
     expect(hertzbeat.readInvestigationMetrics).not.toHaveBeenCalled();

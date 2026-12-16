@@ -151,4 +151,47 @@ it('selects profileVersion 5 for new single-MySQL drafts while leaving non-MySQL
     expect(r.statusCode).toBe(200);
     expect(pg.create.mock.calls[0][3].profileVersion).toBe(3);
   } finally { await pg.app.close(); }
+
+  // Mixed on-demand MySQL (monitoring app undefined) + managed PG must resolve to ops v5, never downgrade to v3 (#1165)
+  vi.spyOn(snapshots, 'databaseMonitoringApp')
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValueOnce('postgresql');
+  const mixedApp = Fastify();
+  const mixedCreate = vi.fn().mockResolvedValue({ investigation: { id: '00000000-0000-4000-8000-000000000002' } });
+  const mixedStore = { transaction: (fn: (c: unknown, append: unknown) => unknown) => fn({}, vi.fn()), detail: vi.fn() };
+  const mixedBridge = {
+    createOnConnection: mixedCreate,
+    storeFor: () => mixedStore,
+    defaultOpsProfileVersion: vi.fn().mockResolvedValue(5),
+  };
+  vi.spyOn(InvestigationAuthorization.prototype, 'authorize').mockResolvedValue({} as never);
+  await registerInvestigationEntryRoutes(
+    mixedApp,
+    async r => { (r as any).user = { userId: 1, principalKind: 'user', permissions: ['*'] }; },
+    mixedBridge as never,
+    { observations: vi.fn().mockResolvedValue({ total: 0, observations: [] }), query: vi.fn().mockResolvedValue({ metrics: [] }) } as never,
+    vi.fn().mockResolvedValue(undefined),
+  );
+  try {
+    const mixedContext = {
+      schemaVersion: 1,
+      resourceRefs: [
+        { type: 'instance', id: 101, role: 'primary' },
+        { type: 'instance', id: 102, role: 'related' },
+      ],
+      from: '2026-10-30T00:00:00.000Z',
+      to: '2026-10-30T01:00:00.000Z',
+      sourceEventIds: [],
+      returnTo: '/instance-detail?id=101',
+    };
+    const r = await mixedApp.inject({
+      method: 'POST',
+      url: '/api/investigations/drafts',
+      payload: mixedContext,
+      headers: { 'idempotency-key': 'mixed-ondemand-mysql-pg-v5' },
+    });
+    expect(r.statusCode).toBe(200);
+    expect(mixedBridge.defaultOpsProfileVersion).toHaveBeenCalledWith(mixedContext.resourceRefs);
+    expect(mixedCreate.mock.calls[0][3].profileVersion).toBe(5);
+  } finally { await mixedApp.close(); }
 });

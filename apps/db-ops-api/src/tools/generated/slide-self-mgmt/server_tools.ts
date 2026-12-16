@@ -6,6 +6,7 @@ import { serverDiagnosticService } from '../../../server-diagnostic-service.js';
 import { monitoringToolFailure, readInvestigationAlerts, readInvestigationMetrics } from '../../../monitoring/hertzbeat/investigation-monitoring.js';
 
 const GROUP = 'slide_self_mgmt';
+const ADVERTISED_RANGES = ['1h', '6h', '24h', '7d'] as const;
 const RANGES = ['1h', '6h', '24h', '7d', '30d'] as const;
 const SECTIONS = ['services', 'listeningPorts', 'topProcesses', 'systemLogs', 'interfaceErrors'] as const;
 
@@ -73,7 +74,7 @@ export const getServerMetricsTool: AnyAgentTool = {
     properties: {
       serverId: { type: 'number' },
       metricName: { type: 'string' },
-      range: { type: 'string', enum: [...RANGES] },
+      range: { type: 'string', enum: [...ADVERTISED_RANGES] },
       maxRows: { type: 'number', default: 100 },
     },
     required: ['serverId'],
@@ -159,7 +160,6 @@ export const getServerDiagnosticsTool: AnyAgentTool = {
       serverId: { type: 'number' },
       section: { type: 'string', enum: [...SECTIONS] },
       maxRows: { type: 'number', default: 100 },
-      refresh: { type: 'boolean', default: false },
     },
     required: ['serverId'],
   },
