@@ -5,7 +5,11 @@ import { allocationHash, readExecutionAllocation, taskExecutionConfiguration, ty
 import {acknowledgeSummary, parseSummaryJson, summaryRejection, responseHash as canonicalReceiptHash} from '@slide/agent-core';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool } from 'mysql2/promise';
-import { MONITORING_ANALYSIS_POLICY } from './model-analysis.js';
+import {
+  MONITORING_ANALYSIS_POLICY,
+  buildDeterministicRepairPrompt,
+  diagnoseModelAnalysis,
+} from './model-analysis.js';
 import {
   AgentRunner,
   NoopHook,
@@ -1568,6 +1572,103 @@ export class InvestigationExecutor {
       state = decode(access.run.result_json).investigationExecution;
       if (state.provider) throw new Error('INVESTIGATION_PROVIDER_UNKNOWN');
       if (Object.values(state.tools).some((t) => t.status === 'running')) throw new Error('INVESTIGATION_TOOL_UNKNOWN');
+      let finalContent = redactSensitiveText(result.finalContent ?? '');
+      // Bounded 1-retry deterministic repair for rejected analysisVersion=2 drafts.
+      // Runs strictly inside the frozen budget, lease fence, live ACL, and tool=0 boundary;
+      // the repaired reply must pass the exact same strict diagnoseModelAnalysis gate.
+      if (
+        result.stopReason === 'completed'
+        && (!result.resolution || result.resolution.kind === 'response_ready')
+        && profile.id === 'ops'
+        && finalContent.length > 0
+        && !control.signal.aborted
+        && !state.provider
+        && (state.providerAttempts ?? 0) < executionBudget.maxProviderAttempts
+        && Date.now() + 5_000 < state.deadlineAt
+      ) {
+        const usedTokens = state.usage.inputTokens + state.usage.outputTokens;
+        const repairMaxTokens = Math.min(runtimeContext.maxTokens, Math.max(0, state.reservedTokens - usedTokens));
+        if (repairMaxTokens >= 512) {
+          const availableEvidence = await this.transaction(async (c) => {
+            await this.canonical.lockInvestigationExecution(c, actor, binding);
+            const [rows] = await c.query<any[]>(
+              `SELECT id, metadata_json, CAST(raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document, expires_at, expired_at
+               FROM investigation_evidence
+               WHERE investigation_id = ? AND request_id = ? AND run_id = ? ORDER BY id LIMIT 100`,
+              [binding.investigationId, binding.requestId, binding.runId],
+            );
+            return rows.filter((e: any) => !e.expired_at && (!e.expires_at || new Date(e.expires_at).getTime() > Date.now()));
+          });
+          if (availableEvidence.length > 0) {
+            const diagnosis = diagnoseModelAnalysis(finalContent, availableEvidence);
+            if (!diagnosis.accepted && diagnosis.analysisVersion === 2 && diagnosis.issues.length > 0) {
+              const feedbackMsg: Message = {
+                role: 'user',
+                content: buildDeterministicRepairPrompt(diagnosis, availableEvidence),
+              };
+              const baseHistory: Message[] = Array.isArray(result.messages) && result.messages.length > 0
+                ? [...result.messages]
+                : [...initialMessages, { role: 'assistant', content: finalContent }];
+              const lastMsg = baseHistory[baseHistory.length - 1];
+              if (!lastMsg || lastMsg.role !== 'assistant' || (lastMsg.content ?? '') !== result.finalContent) {
+                baseHistory.push({ role: 'assistant', content: finalContent });
+              }
+              const fullCandidate = provider.projectMessages
+                ? provider.projectMessages([...baseHistory, feedbackMsg], model)
+                : [...baseHistory, feedbackMsg];
+              const estimatePromptTokens = (msgs: readonly Message[]): number => {
+                if (actual.countPromptTokens) {
+                  try {
+                    const counted = actual.countPromptTokens(msgs as Message[], [], model);
+                    if (typeof counted === 'number' && Number.isFinite(counted)) return counted;
+                    if (counted && typeof counted === 'object' && typeof counted.tokens === 'number' && Number.isFinite(counted.tokens)) {
+                      return counted.tokens;
+                    }
+                  } catch { /* fallback to conservative byte estimate */ }
+                }
+                return Math.ceil(Buffer.byteLength(JSON.stringify(msgs), 'utf8') / 2);
+              };
+              const maxPromptBudget = Math.max(1024, runtimeContext.contextWindowTokens - repairMaxTokens);
+              let repairMessages: Message[] | null = estimatePromptTokens(fullCandidate) <= maxPromptBudget
+                ? fullCandidate
+                : null;
+              if (!repairMessages) {
+                const lastUser = [...initialMessages].reverse().find((m) => m.role === 'user');
+                const compactCandidate: Message[] = [
+                  { role: 'system', content: modelPrompt },
+                  ...(lastUser && typeof lastUser.content === 'string'
+                    ? [{ role: 'user' as const, content: lastUser.content.slice(0, 4000) }]
+                    : []),
+                  { role: 'assistant', content: finalContent },
+                  feedbackMsg,
+                ];
+                if (estimatePromptTokens(compactCandidate) <= maxPromptBudget) {
+                  repairMessages = compactCandidate;
+                }
+              }
+              if (repairMessages) {
+                modelMessageId = undefined;
+                modelSourceRequestId = undefined;
+                const repairResponse = await provider.chat(repairMessages, [], {
+                  model,
+                  maxTokens: repairMaxTokens,
+                  timeoutS: Math.max(1, (state.deadlineAt - Date.now()) / 1000),
+                  signal: control.signal,
+                });
+                await update((s) => {
+                  if (s.provider?.status === 'received') s.provider = null;
+                });
+                if (repairResponse.finishReason !== 'length' && typeof repairResponse.content === 'string' && repairResponse.content.trim()) {
+                  const repairedCandidate = redactSensitiveText(repairResponse.content);
+                  if (diagnoseModelAnalysis(repairedCandidate, availableEvidence).accepted) {
+                    finalContent = repairedCandidate;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
       await update(s => { s.terminal = investigationStop(result); });
       let terminal: AgentRun;
       if (result.stopReason === 'completed' && (!result.resolution || result.resolution.kind === 'response_ready')) {
@@ -1575,7 +1676,7 @@ export class InvestigationExecutor {
           this.runs.stageInvestigationCompletion(c, this.canonical, actor, binding, {
             type: 'complete',
             stopReason: 'completed',
-            finalContent: redactSensitiveText(result.finalContent ?? ''),
+            finalContent,
             resolution: result.resolution ?? {
               kind: 'response_ready',
               reasonCode: 'RUNTIME_RESPONSE_READY',

@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import {
   MODEL_ANALYSIS_POLICY,
   StructuredFactSchema,
+  buildDeterministicRepairPrompt,
+  diagnoseModelAnalysis,
   extractReceiptSnapshot,
   modelAnalysis,
   verifyStructuredFact,
@@ -905,5 +907,204 @@ describe('Wave 2 structured evidence claim slots (analysisVersion: 2)', () => {
         }],
       })).toBeNull();
     }
+  });
+
+  it('closes Stage A V2 contract gaps (note<=500, mysql_activity truncated, historicalLockSnapshot, empty_window/partial_scope, pinpoint diagnostics)', () => {
+    // 1. general_observation.note up to 500 chars accepted, >500 rejected
+    const d2ObsEv = makeEv('c_d2_obs', {
+      resource: { type: 'instance', id: 101 },
+      hertzBeatSnapshot: {
+        authorizedHistoricalSnapshot: {
+          capturedAt: '2026-11-29T04:29:00.000Z',
+          incidentWindow: { from: '2026-11-29T04:20:00.000Z', to: '2026-11-29T04:30:08.487Z' },
+          database: 'db_orders_17',
+          waiting_transactions: 5,
+          wait_edges: 15,
+          root_blocker_session_id: 's88',
+          trx_state: 'LOCK WAIT',
+        },
+        separateRetestReceipt: {
+          kind: 'retest_receipt',
+          retestObservedAt: '2026-11-29T04:38:00.000Z',
+          connections: 4,
+          waiting_transactions: 0,
+          active_alerts: 0,
+          autoCloseAllowed: false,
+        },
+      },
+    });
+    const note169 = 'retest_receipt retestObservedAt=2026-11-29T04:38:00Z connections=4 waiting_transactions=0 active_alerts=0 autoCloseAllowed=false; recorded separately from incident facts';
+    expect(note169.length).toBeGreaterThan(160);
+    expect(runV2([d2ObsEv], {
+      summary: '04:29:00Z 历史锁等待快照记录 db_orders_17 有 5 个等待事务、15 条等待边、根阻塞者 s88；04:38:00Z 复测回执为 4 连接、等待事务 0、活动告警 0，不构成自动关闭依据。',
+      claims: [
+        {
+          statement: '04:29:00Z 历史锁等待快照记录 db_orders_17 有 5 个等待事务、15 条等待边，根阻塞者为 s88。',
+          supportingToolCallIds: ['c_d2_obs'],
+          facts: [
+            { kind: 'mysql_activity_section', toolCallId: 'c_d2_obs', section: 'lock_wait_chains', instanceId: 101, observedAt: '2026-11-29T04:29:00Z', waitersCount: 5, waitEdgesCount: 15, rootBlockerSessionId: 's88' },
+            { kind: 'evidence_gap', toolCallId: 'c_d2_obs', gapType: 'partial_scope', section: 'lock_wait_chains' },
+          ],
+        },
+        {
+          statement: '04:38:00Z 处置后复测回执记录连接 4 个、等待事务 0、活动告警 0，不代表根因消除。',
+          supportingToolCallIds: ['c_d2_obs'],
+          facts: [{ kind: 'general_observation', toolCallId: 'c_d2_obs', note: note169 }],
+        },
+      ],
+    })).not.toBeNull();
+    // Over 500 chars still rejected
+    expect(StructuredFactSchema.safeParse({ kind: 'general_observation', toolCallId: 'c_d2_obs', note: 'a'.repeat(501) }).success).toBe(false);
+    // Forged values / wrong section / absent live-only fields on historicalLockSnapshot stay rejected
+    const histSnap = extractReceiptSnapshot('c_d2_obs', d2ObsEv);
+    expect(verifyStructuredFact({ kind: 'mysql_activity_section', toolCallId: 'c_d2_obs', section: 'sessions', sleepCount: 0 }, histSnap).ok).toBe(false);
+    expect(verifyStructuredFact({ kind: 'mysql_activity_section', toolCallId: 'c_d2_obs', section: 'lock_wait_chains', waitersCount: 0 }, histSnap).ok).toBe(false);
+    expect(verifyStructuredFact({ kind: 'mysql_activity_section', toolCallId: 'c_d2_obs', section: 'lock_wait_chains', waitersCount: 5, hasCycle: false }, histSnap).ok).toBe(false);
+    expect(verifyStructuredFact({ kind: 'mysql_activity_section', toolCallId: 'c_d2_obs', section: 'lock_wait_chains', waitersCount: 5, graphComplete: true }, histSnap).ok).toBe(false);
+    expect(verifyStructuredFact({ kind: 'mysql_activity_section', toolCallId: 'c_d2_obs', section: 'lock_wait_chains', rootBlockerSessionId: 's99' }, histSnap).ok).toBe(false);
+    // Explicit fake alert id=0 stays rejected even when retest has active_alerts=0
+    expect(runV2([d2ObsEv], {
+      summary: '告警 id=0 已恢复。',
+      claims: [{ statement: '告警 id=0 存在。', supportingToolCallIds: ['c_d2_obs'], facts: [{ kind: 'general_observation', toolCallId: 'c_d2_obs', note: 'bad' }] }],
+    })).toBeNull();
+
+    // 2. mysql_activity_section.truncated verified strictly against receipt
+    const actLiveEv = makeEv('c_act_live', {
+      instanceId: 101, observedAt: '2026-11-29T04:30:00.000Z', truncated: false, degraded_sections: [],
+      session_states: [{ command: 'Query', session_count: 1 }, { command: 'Sleep', session_count: 1 }],
+      active_transactions: [{ trx_id: 'w1', trx_state: 'LOCK WAIT' }],
+      lock_wait_chains: {
+        edges: [{ waiting_trx_id: 'w1', blocking_trx_id: 's41' }],
+        root_blockers: [{ session_id: 's41', command: 'Sleep' }],
+        has_cycle: false, graph_complete: true, truncated: false,
+      },
+    });
+    const actSnap = extractReceiptSnapshot('c_act_live', actLiveEv);
+    expect(verifyStructuredFact({
+      kind: 'mysql_activity_section', toolCallId: 'c_act_live', instanceId: 101,
+      section: 'lock_wait_chains', waitersCount: 1, waitEdgesCount: 1, hasCycle: false, graphComplete: true, rootBlockerSessionId: 's41', truncated: false,
+    }, actSnap).ok).toBe(true);
+    expect(verifyStructuredFact({
+      kind: 'mysql_activity_section', toolCallId: 'c_act_live', instanceId: 101,
+      section: 'lock_wait_chains', waitersCount: 1, truncated: true,
+    }, actSnap).ok).toBe(false);
+    // Healthy live activity still rejects partial_scope
+    expect(verifyStructuredFact({ kind: 'evidence_gap', toolCallId: 'c_act_live', gapType: 'partial_scope' }, actSnap).ok).toBe(false);
+    // Root blocker field-name label `根阻塞者 session_id 为 s41` accepted, fake `s99` rejected
+    expect(runV2([actLiveEv], {
+      summary: '根阻塞者 session_id 为 s41，存在 1 条等待边。',
+      claims: [{
+        statement: '根阻塞者 session_id 为 s41，存在 1 条等待边。',
+        supportingToolCallIds: ['c_act_live'],
+        facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act_live', section: 'lock_wait_chains', waitEdgesCount: 1, rootBlockerSessionId: 's41', truncated: false }],
+      }],
+    })).not.toBeNull();
+    expect(runV2([actLiveEv], {
+      summary: '根阻塞者 session_id 为 s99，存在 1 条等待边。',
+      claims: [{
+        statement: '根阻塞者 session_id 为 s99，存在 1 条等待边。',
+        supportingToolCallIds: ['c_act_live'],
+        facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act_live', section: 'lock_wait_chains', waitEdgesCount: 1, rootBlockerSessionId: 's41', truncated: false }],
+      }],
+    })).toBeNull();
+
+    // 3. evidence_gap(empty_window) accepts genuine leading/trailing uncovered window gap and rejects fully covered windows
+    const sparseWinEv = makeEv('c_sparse_win', {
+      source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'available', truncated: false,
+      window: { from: Date.parse('2026-11-29T03:30:00.000Z'), to: Date.parse('2026-11-29T04:30:00.000Z') },
+      metrics: [{
+        id: 'mysql.threads.connected', unit: '个', status: 'available',
+        series: [{ dimensionValue: null, points: [{ time: t20, value: 4 }, { time: t22, value: 16 }, { time: t24, value: 16 }, { time: t26, value: 4 }, { time: t28, value: 4 }] }],
+      }],
+    });
+    expect(verifyStructuredFact({ kind: 'evidence_gap', toolCallId: 'c_sparse_win', gapType: 'empty_window', metricId: 'mysql.threads.connected' }, extractReceiptSnapshot('c_sparse_win', sparseWinEv)).ok).toBe(true);
+    // Honest "未用 0 填充" disclosure publishes cleanly
+    expect(runV2([sparseWinEv], {
+      summary: '窗口 03:30:00Z–04:30:00Z 内仅返回 5 个点（未用 0 填充），全窗口峰值 16。',
+      claims: [{
+        statement: '03:30:00Z–04:20:00Z 无采样点（未用 0 填充），全窗口峰值 16。',
+        supportingToolCallIds: ['c_sparse_win'],
+        facts: [
+          { kind: 'metric_summary', toolCallId: 'c_sparse_win', metricId: 'mysql.threads.connected', stat: 'peak', value: 16, unit: '个' },
+          { kind: 'evidence_gap', toolCallId: 'c_sparse_win', gapType: 'empty_window', metricId: 'mysql.threads.connected' },
+        ],
+      }],
+    })).not.toBeNull();
+
+    const fullWinEv = makeEv('c_full_win', {
+      source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'available', truncated: false,
+      window: { from: t20, to: t24 },
+      metrics: [{
+        id: 'mysql.threads.connected', unit: '个', status: 'available',
+        series: [{ dimensionValue: null, points: [{ time: t20, value: 4 }, { time: t22, value: 16 }, { time: t24, value: 16 }] }],
+      }],
+    });
+    expect(verifyStructuredFact({ kind: 'evidence_gap', toolCallId: 'c_full_win', gapType: 'empty_window', metricId: 'mysql.threads.connected' }, extractReceiptSnapshot('c_full_win', fullWinEv)).ok).toBe(false);
+
+    // Complete alert receipt (partial=false) still rejects partial_scope
+    const completeAlertEv = makeEv('c_alert_complete', {
+      source: 'hertzbeat', resource: { type: 'instance', id: 101 },
+      alerts: [{ id: 9002, resource: { type: 'instance', id: 101 }, status: 'firing', severity: 'warning', startedAt: t22 }],
+      total: 1, partial: false, truncated: false,
+    }, { toolName: 'list_active_alerts' });
+    expect(verifyStructuredFact({ kind: 'evidence_gap', toolCallId: 'c_alert_complete', gapType: 'partial_scope' }, extractReceiptSnapshot('c_alert_complete', completeAlertEv)).ok).toBe(false);
+
+    // 4. Multi-series "50 个 database 维度（含 db_orders_17）" series count is accepted while forged count is rejected
+    const fiftySeriesEv = makeEv('c_fifty_series', {
+      source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'partial', truncated: true,
+      window: { from: t20, to: Date.parse('2026-11-29T04:40:00.000Z') },
+      metrics: [{
+        id: 'mysql.threads.connected', unit: '个', status: 'available', dimension: { id: 'database' },
+        series: Array.from({ length: 50 }, (_, idx) => ({
+          dimensionValue: idx === 17 ? 'db_orders_17' : `db_svc_${String(idx).padStart(2, '0')}`,
+          points: [{ time: t3950, value: 4 }],
+        })),
+      }],
+    });
+    expect(runV2([fiftySeriesEv], {
+      summary: '50 个 database 维度（含 db_orders_17）在 04:39:50Z 均为 4 个。',
+      claims: [{
+        statement: '50 个 database 维度（含 db_orders_17）在 04:39:50Z 均为 4 个。',
+        supportingToolCallIds: ['c_fifty_series'],
+        facts: [{ kind: 'metric_summary', toolCallId: 'c_fifty_series', metricId: 'mysql.threads.connected', stat: 'series_count', value: 50 }],
+      }],
+    })).not.toBeNull();
+    expect(runV2([fiftySeriesEv], {
+      summary: '99 个 database 维度（含 db_orders_17）在 04:39:50Z 均为 4 个。',
+      claims: [{
+        statement: '99 个 database 维度（含 db_orders_17）在 04:39:50Z 均为 4 个。',
+        supportingToolCallIds: ['c_fifty_series'],
+        facts: [{ kind: 'metric_summary', toolCallId: 'c_fifty_series', metricId: 'mysql.threads.connected', stat: 'series_count', value: 50 }],
+      }],
+    })).toBeNull();
+
+    // 5. diagnoseModelAnalysis + buildDeterministicRepairPrompt surface multiple pinpoint issues at once
+    const multiSlipDraft = JSON.stringify({
+      analysisVersion: 2,
+      summary: '实例 101 存在锁等待与告警 9002。',
+      claims: [
+        {
+          statement: '实例 101 存在 1 个等待事务。',
+          supportingToolCallIds: ['c_act_live'],
+          facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act_live', section: 'sessions', waitersCount: 1 }],
+        },
+        {
+          statement: '告警 9002 仍为 firing（limit=20）。',
+          supportingToolCallIds: ['c_act_live'],
+          facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act_live', section: 'lock_wait_chains', waitersCount: 1 }],
+        },
+      ],
+      hypotheses: [], unresolvedQuestions: [], recommendations: [],
+    });
+    const diag = diagnoseModelAnalysis(multiSlipDraft, [actLiveEv, completeAlertEv]);
+    expect(diag.accepted).toBe(false);
+    expect(diag.analysisVersion).toBe(2);
+    expect(diag.issues.some(i => i.includes('WRONG_FIELDS_FOR_SESSIONS_SECTION'))).toBe(true);
+    expect(diag.issues.some(i => i.includes('ALERT_ID_NOT_IN_CITED_RECEIPTS(alertId=9002)'))).toBe(true);
+    const repairPrompt = buildDeterministicRepairPrompt(diag, [actLiveEv, completeAlertEv]);
+    expect(repairPrompt).toContain('WRONG_FIELDS_FOR_SESSIONS_SECTION');
+    expect(repairPrompt).toContain('ALERT_ID_NOT_IN_CITED_RECEIPTS(alertId=9002)');
+    expect(repairPrompt).toContain('c_act_live');
+    expect(repairPrompt).toContain('c_alert_complete');
   });
 });

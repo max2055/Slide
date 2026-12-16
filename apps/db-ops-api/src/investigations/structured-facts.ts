@@ -263,6 +263,7 @@ function unitsAndValuesMatch(actualValue: number, actualUnit: string | undefined
 
 const refId = tb.string().trim().min(1).max(128);
 const shortStr = tb.string().trim().min(1).max(160);
+const observationNoteStr = tb.string().trim().min(1).max(500);
 const timestampInput = tbUnion([tb.number(), shortStr]);
 const alertIdInput = tbUnion([tb.number(), shortStr]);
 
@@ -371,6 +372,7 @@ const MysqlActivitySectionFactSchema = tb.strictObject({
   observedAt: timestampInput.optional(),
   section: tb.enum(MYSQL_SECTION_INPUT_ENUM),
   degraded: tb.boolean().optional(),
+  truncated: tb.boolean().optional(),
   sessionsTotal: tb.number().optional(),
   sleepCount: tb.number().optional(),
   queryCount: tb.number().optional(),
@@ -403,8 +405,37 @@ const GeneralObservationFactSchema = tb.strictObject({
   kind: tb.literal('general_observation'),
   toolCallId: refId,
   resource: shortStr.optional(),
-  note: shortStr.optional(),
+  note: observationNoteStr.optional(),
 });
+
+const FACT_SCHEMA_BY_KIND: Record<(typeof FACT_KINDS)[number], TbSchema<any>> = {
+  metric_point: MetricPointFactSchema,
+  metric_summary: MetricSummaryFactSchema,
+  alert_snapshot: AlertSnapshotFactSchema,
+  alert_item: AlertItemFactSchema,
+  mysql_activity_section: MysqlActivitySectionFactSchema,
+  relation_set: RelationSetFactSchema,
+  evidence_gap: EvidenceGapFactSchema,
+  general_observation: GeneralObservationFactSchema,
+};
+
+export function diagnoseStructuredFactSchema(rawFact: unknown): string | null {
+  if (!rawFact || typeof rawFact !== 'object' || Array.isArray(rawFact)) {
+    return 'must be an object with kind and toolCallId';
+  }
+  const obj = rawFact as Record<string, unknown>;
+  const kind = obj.kind;
+  if (typeof kind !== 'string' || !(kind in FACT_SCHEMA_BY_KIND)) {
+    return `invalid kind=${JSON.stringify(kind)} (allowed: ${FACT_KINDS.join('|')})`;
+  }
+  const schema = FACT_SCHEMA_BY_KIND[kind as (typeof FACT_KINDS)[number]];
+  const parsed = schema.safeParse(rawFact);
+  if (parsed.success) return null;
+  return parsed.error.issues
+    .slice(0, 3)
+    .map(i => `${i.path.length ? `${i.path.join('.')}: ` : ''}${i.message}`)
+    .join('; ');
+}
 
 export const StructuredFactSchema = tbUnion([
   MetricPointFactSchema,
@@ -516,6 +547,7 @@ export interface MysqlActivityReceiptSnapshot {
   resourceKey: string | null;
   observedAtMs: number | null;
   truncated: boolean;
+  lockGraphTruncated: boolean;
   sessionsDegraded: boolean;
   sessionsTotal: number | null;
   sleepCount: number | null;
@@ -541,6 +573,7 @@ export interface RelationsReceiptSnapshot {
 }
 
 export interface HistoricalLockSnapshot {
+  instanceId: number | null;
   resourceKey: string | null;
   capturedAtMs: number | null;
   windowFromMs: number | null;
@@ -990,6 +1023,7 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
     observedDurationsMs.push(...actDurationsMs);
     mysqlActivity = {
       instanceId, resourceKey: resKey, observedAtMs, truncated: topTruncated,
+      lockGraphTruncated: Boolean(lwc?.truncated === true || topTruncated),
       sessionsDegraded, sessionsTotal, sleepCount, queryCount,
       activeTrxDegraded, activeTrxCount, lockGraphDegraded, waitersCount, waitEdgesCount, hasActiveLockWait,
       hasCycle: typeof lwc?.has_cycle === 'boolean' ? lwc.has_cycle : null,
@@ -1033,8 +1067,14 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
     const rb = typeof rawHistSnap.root_blocker_session_id === 'string' && rawHistSnap.root_blocker_session_id.trim()
       ? rawHistSnap.root_blocker_session_id.trim() : null;
     if (rb) historicalRootBlockers.add(rb);
+    const histResourceKey = extractResourceScopeKey(rawHistSnap) ?? primaryResource;
+    const histInstRaw = Number(rawHistSnap.instanceId ?? rawHistSnap.instance_id);
+    const histInstanceId = Number.isInteger(histInstRaw) && histInstRaw > 0
+      ? histInstRaw
+      : (histResourceKey?.startsWith('instance:') ? Number(histResourceKey.slice(9)) : null);
     historicalLockSnapshot = {
-      resourceKey: extractResourceScopeKey(rawHistSnap) ?? primaryResource,
+      instanceId: histInstanceId,
+      resourceKey: histResourceKey,
       capturedAtMs,
       windowFromMs: hFrom,
       windowToMs: hTo,
@@ -1160,6 +1200,33 @@ function computeSeriesStat(
     return { ok: true, value: latest.value, validTimes: latest.time !== undefined ? [latest.time] : undefined };
   }
   return { ok: false };
+}
+
+function seriesHasUncoveredWindowGap(series: SeriesReceiptRecord): boolean {
+  if (series.points.length === 0) return true;
+  if ((series.projectionSummary?.leadingGapMs ?? 0) > 0 || (series.projectionSummary?.trailingGapMs ?? 0) > 0) {
+    return true;
+  }
+  if (series.windowFrom !== undefined && series.windowTo !== undefined && series.windowTo > series.windowFrom) {
+    const times = series.points
+      .map(p => p.time)
+      .filter((t): t is number => t !== undefined && Number.isFinite(t))
+      .sort((a, b) => a - b);
+    if (times.length === 0) return true;
+    let minStep = 60_000;
+    if (times.length >= 2) {
+      let best = Number.POSITIVE_INFINITY;
+      for (let i = 1; i < times.length; i++) {
+        const diff = times[i] - times[i - 1];
+        if (diff > 0 && diff < best) best = diff;
+      }
+      if (Number.isFinite(best)) minStep = best;
+    }
+    if (times[0] - series.windowFrom > minStep || series.windowTo - times[times.length - 1] > minStep) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function verifyStructuredFact(
@@ -1303,7 +1370,53 @@ export function verifyStructuredFact(
 
     case 'mysql_activity_section': {
       const act = receipt.mysqlActivity;
-      if (!act) return { ok: false, reason: 'NOT_A_MYSQL_ACTIVITY_RECEIPT' };
+      if (!act) {
+        const hist = receipt.historicalLockSnapshot;
+        if (!hist || fact.section !== 'lock_wait_chains') {
+          return { ok: false, reason: 'NOT_A_MYSQL_ACTIVITY_RECEIPT' };
+        }
+        if (fact.sessionsTotal !== undefined || fact.sleepCount !== undefined || fact.queryCount !== undefined || fact.activeTransactionsCount !== undefined) {
+          return { ok: false, reason: 'WRONG_FIELDS_FOR_LOCK_SECTION' };
+        }
+        if (fact.hasCycle !== undefined) return { ok: false, reason: 'HISTORICAL_LOCK_NO_CYCLE_FIELD' };
+        if (fact.graphComplete !== undefined) return { ok: false, reason: 'HISTORICAL_LOCK_NO_GRAPH_COMPLETE_FIELD' };
+        if (fact.degraded !== undefined) return { ok: false, reason: 'HISTORICAL_LOCK_NO_DEGRADED_FIELD' };
+        if (fact.truncated !== undefined) return { ok: false, reason: 'HISTORICAL_LOCK_NO_TRUNCATED_FIELD' };
+        if (fact.instanceId !== undefined) {
+          const parsedInstanceId = typeof fact.instanceId === 'number'
+            ? fact.instanceId
+            : (/^\d+$/.test(fact.instanceId.trim()) ? Number(fact.instanceId.trim()) : Number.NaN);
+          if (!Number.isSafeInteger(parsedInstanceId) || hist.instanceId === null || parsedInstanceId !== hist.instanceId) {
+            return { ok: false, reason: 'MYSQL_INSTANCE_MISMATCH' };
+          }
+        }
+        if (fact.resource !== undefined) {
+          const wanted = normalizeResourceRef(fact.resource);
+          if (!wanted || !hist.resourceKey || hist.resourceKey !== wanted) return { ok: false, reason: 'MYSQL_RESOURCE_MISMATCH' };
+        }
+        if (fact.observedAt !== undefined) {
+          const parsed = parseExplicitTimestampMs(fact.observedAt);
+          if (!parsed || hist.capturedAtMs === null || !timestampMatches(hist.capturedAtMs, parsed)) return { ok: false, reason: 'MYSQL_OBSERVED_AT_MISMATCH' };
+        }
+        if (fact.waitersCount !== undefined && (hist.waitingTransactions === null || fact.waitersCount !== hist.waitingTransactions)) {
+          return { ok: false, reason: 'MYSQL_WAITERS_COUNT_MISMATCH' };
+        }
+        if (fact.waitEdgesCount !== undefined && (hist.waitEdges === null || fact.waitEdgesCount !== hist.waitEdges)) {
+          return { ok: false, reason: 'MYSQL_WAIT_EDGES_COUNT_MISMATCH' };
+        }
+        if (fact.rootBlockerSessionId !== undefined && (!hist.rootBlockerSessionId || fact.rootBlockerSessionId !== hist.rootBlockerSessionId)) {
+          return { ok: false, reason: 'MYSQL_ROOT_BLOCKER_MISMATCH' };
+        }
+        if (
+          fact.waitersCount === undefined
+          && fact.waitEdgesCount === undefined
+          && fact.rootBlockerSessionId === undefined
+          && fact.observedAt === undefined
+        ) {
+          return { ok: false, reason: 'HISTORICAL_LOCK_NEEDS_FIELD' };
+        }
+        return { ok: true };
+      }
       if (fact.instanceId !== undefined) {
         const parsedInstanceId = typeof fact.instanceId === 'number'
           ? fact.instanceId
@@ -1325,6 +1438,7 @@ export function verifyStructuredFact(
         if (fact.activeTransactionsCount !== undefined || fact.waitersCount !== undefined || fact.waitEdgesCount !== undefined || fact.hasCycle !== undefined || fact.graphComplete !== undefined || fact.rootBlockerSessionId !== undefined) {
           return { ok: false, reason: 'WRONG_FIELDS_FOR_SESSIONS_SECTION' };
         }
+        if (fact.truncated !== undefined && fact.truncated !== act.truncated) return { ok: false, reason: 'MYSQL_ACTIVITY_TRUNCATED_MISMATCH' };
         if (fact.degraded !== undefined && fact.degraded !== act.sessionsDegraded) return { ok: false, reason: 'MYSQL_SESSIONS_DEGRADED_MISMATCH' };
         if (act.sessionsDegraded) {
           if (fact.sessionsTotal !== undefined || fact.sleepCount !== undefined || fact.queryCount !== undefined) return { ok: false, reason: 'MYSQL_SESSIONS_DEGRADED_NO_COUNTS' };
@@ -1339,6 +1453,7 @@ export function verifyStructuredFact(
         if (fact.sessionsTotal !== undefined || fact.sleepCount !== undefined || fact.queryCount !== undefined || fact.waitersCount !== undefined || fact.waitEdgesCount !== undefined || fact.hasCycle !== undefined || fact.graphComplete !== undefined || fact.rootBlockerSessionId !== undefined) {
           return { ok: false, reason: 'WRONG_FIELDS_FOR_ACTIVE_TRX_SECTION' };
         }
+        if (fact.truncated !== undefined && fact.truncated !== act.truncated) return { ok: false, reason: 'MYSQL_ACTIVITY_TRUNCATED_MISMATCH' };
         if (fact.degraded !== undefined && fact.degraded !== act.activeTrxDegraded) return { ok: false, reason: 'MYSQL_TRX_DEGRADED_MISMATCH' };
         if (act.activeTrxDegraded) {
           if (fact.activeTransactionsCount !== undefined) return { ok: false, reason: 'MYSQL_TRX_DEGRADED_NO_COUNT' };
@@ -1350,6 +1465,7 @@ export function verifyStructuredFact(
       if (fact.sessionsTotal !== undefined || fact.sleepCount !== undefined || fact.queryCount !== undefined || fact.activeTransactionsCount !== undefined) {
         return { ok: false, reason: 'WRONG_FIELDS_FOR_LOCK_SECTION' };
       }
+      if (fact.truncated !== undefined && fact.truncated !== act.lockGraphTruncated) return { ok: false, reason: 'MYSQL_LOCK_TRUNCATED_MISMATCH' };
       if (fact.degraded !== undefined && fact.degraded !== act.lockGraphDegraded) return { ok: false, reason: 'MYSQL_LOCK_DEGRADED_MISMATCH' };
       if (fact.graphComplete !== undefined && fact.graphComplete !== act.graphComplete) return { ok: false, reason: 'MYSQL_LOCK_GRAPH_COMPLETE_MISMATCH' };
       if (act.lockGraphDegraded) {
@@ -1392,16 +1508,44 @@ export function verifyStructuredFact(
           return (receipt.mysqlActivity.degradedSections.size > 0 || receipt.mysqlActivity.truncated) ? { ok: true } : { ok: false, reason: 'GAP_NO_DEGRADED_SECTION' };
         }
         case 'partial_scope':
-          return (receipt.partial || Boolean(receipt.alerts?.partial) || receipt.status === 'partial') ? { ok: true } : { ok: false, reason: 'GAP_NOT_PARTIAL' };
+          return (
+            receipt.partial
+            || Boolean(receipt.alerts?.partial)
+            || receipt.status === 'partial'
+            || receipt.historicalLockSnapshot !== null
+            || receipt.metrics.some(m => m.status === 'partial')
+            || (receipt.metrics.length > 0 && receipt.metrics.every(m => m.isCatalogOnly))
+            || (receipt.mysqlActivity !== null && (
+              receipt.mysqlActivity.degradedSections.size > 0
+              || receipt.mysqlActivity.truncated
+              || receipt.mysqlActivity.lockGraphTruncated
+            ))
+          )
+            ? { ok: true }
+            : { ok: false, reason: 'GAP_NOT_PARTIAL' };
         case 'truncated':
-          return (receipt.truncated || Boolean(receipt.alerts?.truncated) || Boolean(receipt.mysqlActivity?.truncated) || receipt.metrics.some(m => m.series.some(s => s.truncated)))
+          return (
+            receipt.truncated
+            || Boolean(receipt.alerts?.truncated)
+            || Boolean(receipt.mysqlActivity?.truncated)
+            || Boolean(receipt.mysqlActivity?.lockGraphTruncated)
+            || receipt.metrics.some(m => m.series.some(s => s.truncated))
+          )
             ? { ok: true } : { ok: false, reason: 'GAP_NOT_TRUNCATED' };
         case 'stale_metric':
           return receipt.metrics.some(m => m.status === 'stale' && (!fact.metricId || m.normalizedId === normalizeMetricId(fact.metricId)))
             ? { ok: true } : { ok: false, reason: 'GAP_NOT_STALE' };
-        case 'empty_window':
-          return (receipt.status === 'empty' || (receipt.metrics.length > 0 && receipt.metrics.every(m => m.series.length === 0 || m.series.every(s => s.points.length === 0))))
-            ? { ok: true } : { ok: false, reason: 'GAP_NOT_EMPTY_WINDOW' };
+        case 'empty_window': {
+          if (receipt.status === 'empty') return { ok: true };
+          const targetMetrics = fact.metricId
+            ? findMatchingMetrics(receipt, fact.metricId, fact.resource)
+            : receipt.metrics;
+          if (targetMetrics.length === 0) return { ok: false, reason: 'GAP_NOT_EMPTY_WINDOW' };
+          const hasEmptyOrUncovered = targetMetrics.some(m =>
+            !m.isCatalogOnly && (m.series.length === 0 || m.series.some(seriesHasUncoveredWindowGap)),
+          );
+          return hasEmptyOrUncovered ? { ok: true } : { ok: false, reason: 'GAP_NOT_EMPTY_WINDOW' };
+        }
         case 'catalog_only':
           return (receipt.metrics.length > 0 && receipt.metrics.every(m => m.isCatalogOnly)) ? { ok: true } : { ok: false, reason: 'GAP_NOT_CATALOG' };
         case 'missing_metric':
@@ -1587,11 +1731,11 @@ function durationTokenToMs(val: number, unit: string): number {
   return val * 1000;
 }
 
-export function violatesV2NarrativeGuardrails(
+export function diagnoseV2NarrativeGuardrails(
   text: string,
   verifiedFacts: readonly StructuredFact[],
   citedReceipts: readonly ReceiptSnapshot[],
-): boolean {
+): string | null {
   const allKnownTimestamps = new Set<number>();
   const allKnownResources = new Set<string>();
   const allAlertIds = new Set<number>();
@@ -1783,13 +1927,13 @@ export function violatesV2NarrativeGuardrails(
   // 1. Every explicit 13-digit epoch-ms timestamp MUST appear in cited receipts
   for (const m of text.matchAll(/(?<!\d)(\d{13})(?!\d)/g)) {
     const n = Number(m[1]);
-    if (isEpochMsTimestamp(n) && !allKnownTimestamps.has(n)) return true;
+    if (isEpochMsTimestamp(n) && !allKnownTimestamps.has(n)) return `UNGROUNDED_TIMESTAMP(${m[1]})`;
   }
 
   // 2. Every explicit resource mention MUST exist in cited receipts when receipts declare resources
   if (allKnownResources.size > 0) {
     for (const rm of extractResourceMentions(text)) {
-      if (!allKnownResources.has(rm.ref)) return true;
+      if (!allKnownResources.has(rm.ref)) return `UNGROUNDED_RESOURCE(${rm.ref})`;
     }
   }
 
@@ -1797,7 +1941,7 @@ export function violatesV2NarrativeGuardrails(
   const verifiedProjSpans: Array<{ start: number; end: number }> = [];
   for (const m of text.matchAll(new RegExp(PROJECTION_META_KV_RE.source, 'gi'))) {
     const observed = projectionMetaValues.get(m[1]);
-    if (!observed || !observed.has(Number(m[2]))) return true;
+    if (!observed || !observed.has(Number(m[2]))) return `PROJECTION_META_MISMATCH(${m[1]}=${m[2]})`;
     verifiedProjSpans.push({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length });
   }
   void verifiedProjSpans;
@@ -1816,7 +1960,7 @@ export function violatesV2NarrativeGuardrails(
       sentenceOffset = clauseOffset + clause.length;
 
       // 4. Unverified health / recovery / auto-close authority red line
-      if (UNVERIFIED_RECOVERY_AUTHORITY_RE.test(clause) && !NEGATION_PREFIX_RE.test(clause)) return true;
+      if (UNVERIFIED_RECOVERY_AUTHORITY_RE.test(clause) && !NEGATION_PREFIX_RE.test(clause)) return 'UNVERIFIED_RECOVERY_AUTHORITY';
 
       const verifiedSlotSpans: Array<{ start: number; end: number }> = [];
       const markVerifiedSpan = (m: RegExpMatchArray) => {
@@ -1826,7 +1970,7 @@ export function violatesV2NarrativeGuardrails(
 
       // 4b. Stale metric anti-masking (forbid claiming status=available / 实时指标正常 when only stale metrics exist — W2-P1-1 V2_5)
       if (hasStaleMetric && !hasAvailableMetric && !NEGATION_PREFIX_RE.test(clause)) {
-        if (/(?:\bstatus\s*=\s*available\b|(?:实时)?指标(?:正常|可用))/i.test(clause)) return true;
+        if (/(?:\bstatus\s*=\s*available\b|(?:实时)?指标(?:正常|可用))/i.test(clause)) return 'STALE_METRIC_MASKED_AS_AVAILABLE';
       }
 
       // 5. ALWAYS verify Alert IDs, thresholds, and alert counts/zero-alert claims (NEVER skip when no alert receipt was cited! — W2-P1-1 V2_4 & W2-P1-4)
@@ -1837,7 +1981,8 @@ export function violatesV2NarrativeGuardrails(
       ];
       for (const m of alertIdMatches) {
         const aid = Number(m[1]);
-        if (!Number.isSafeInteger(aid) || !allAlertIds.has(aid)) return true;
+        if (aid === 0 && !/(?:id|编号|号|#)/i.test(m[0])) continue;
+        if (!Number.isSafeInteger(aid) || !allAlertIds.has(aid)) return `ALERT_ID_NOT_IN_CITED_RECEIPTS(alertId=${m[1]})`;
         const boundRes = alertResourcesById.get(aid);
         if (boundRes && boundRes.size > 0) {
           const mStart = m.index ?? 0, mEnd = mStart + m[0].length;
@@ -1845,14 +1990,14 @@ export function violatesV2NarrativeGuardrails(
           const trailingParen = localRes.find(rm => rm.index >= mEnd && /^\s*[(（][^()（）]{0,16}$/.test(clause.slice(mEnd, rm.index)));
           const prevRes = [...localRes].reverse().find(rm => rm.end <= mStart);
           const chosen = trailingParen?.ref ?? prevRes?.ref ?? (localRes.length === 1 ? localRes[0].ref : (localRes.length === 0 && sentenceResMentions.length === 1 ? sentenceResMentions[0].ref : null));
-          if (chosen && !boundRes.has(chosen)) return true;
+          if (chosen && !boundRes.has(chosen)) return `ALERT_RESOURCE_MISMATCH(alertId=${aid},resource=${chosen})`;
         }
         markVerifiedSpan(m);
       }
       for (const m of clause.matchAll(new RegExp(THRESHOLD_TEXT_RE.source, 'gi'))) {
         if (/(?:无|没有|未返回|缺少|无法)/.test(clause.slice(0, m.index ?? 0))) continue;
         const tv = Number(m[1]);
-        if (Number.isFinite(tv) && ![...allAlertThresholds].some(obs => approxEqual(obs, tv))) return true;
+        if (Number.isFinite(tv) && ![...allAlertThresholds].some(obs => approxEqual(obs, tv))) return `ALERT_THRESHOLD_NOT_IN_CITED_RECEIPTS(threshold=${m[1]})`;
         markVerifiedSpan(m);
       }
 
@@ -1883,12 +2028,12 @@ export function violatesV2NarrativeGuardrails(
         return requireAll ? snapshots.every(s => s.returnedCount === val) : snapshots.some(s => s.returnedCount === val);
       };
       for (const m of clause.matchAll(/(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:总数|总计|数量|数)\s*(?:为|是|:|：|=)\s*(\d+)\s*条?/gi)) {
-        if (!verifyAlertTotalFor(m.index ?? 0, Number(m[1]))) return true;
+        if (!verifyAlertTotalFor(m.index ?? 0, Number(m[1]))) return `ALERT_TOTAL_MISMATCH(${m[0]})`;
         markVerifiedSpan(m);
       }
       if (sentenceHasAlert) {
         for (const m of clause.matchAll(/(?<![A-Za-z0-9_])total\s*(?:=|为|是|:|：)\s*(\d+)(?!\d)/gi)) {
-          if (!verifyAlertTotalFor(m.index ?? 0, Number(m[1]))) return true;
+          if (!verifyAlertTotalFor(m.index ?? 0, Number(m[1]))) return `ALERT_TOTAL_MISMATCH(${m[0]})`;
           markVerifiedSpan(m);
         }
       }
@@ -1898,14 +2043,14 @@ export function violatesV2NarrativeGuardrails(
         if (/(?:并非|不是|不代表|不意味|不得(?:视为|当作)|不能(?:视为|当作)|是否|不能凭|仅凭)/.test(prefix)) continue;
         const val = Number(m[1] ?? m[2] ?? m[3]);
         const isRet = /返回\s*$/.test(prefix);
-        if (val === 0) { if (isRet ? !verifyAlertReturnedFor(idx, 0) : !verifyAlertTotalFor(idx, 0)) return true; }
-        else if (isRet ? !verifyAlertReturnedFor(idx, val) : (!verifyAlertTotalFor(idx, val) && !verifyAlertReturnedFor(idx, val))) return true;
+        if (val === 0) { if (isRet ? !verifyAlertReturnedFor(idx, 0) : !verifyAlertTotalFor(idx, 0)) return `ALERT_COUNT_MISMATCH(${m[0]})`; }
+        else if (isRet ? !verifyAlertReturnedFor(idx, val) : (!verifyAlertTotalFor(idx, val) && !verifyAlertReturnedFor(idx, val))) return `ALERT_COUNT_MISMATCH(${m[0]})`;
         markVerifiedSpan(m);
       }
       for (const m of clause.matchAll(/(?:(?:无|没有|未触发|未发现|未见)(?:任何)?(?:已确认(?:的)?)?(?:活跃|活动)告警(?!\s*(?:历史|记录|规则|阈值|定义|配置|恢复|关闭|事件))|\balerts\s*(?:为空|=\s*\[\s*\]))/gi)) {
         const idx = m.index ?? 0;
         if (/(?:并非|不是|不代表|不意味|不能凭|仅凭|是否|无法确认|不能确认)/.test(clause.slice(0, idx))) continue;
-        if (!verifyAlertTotalFor(idx, 0)) return true;
+        if (!verifyAlertTotalFor(idx, 0)) return `EMPTY_ALERTS_NOT_VERIFIED(${m[0]})`;
       }
 
       // 6. Relations anti-contradiction (conjunction-aware)
@@ -1913,13 +2058,13 @@ export function violatesV2NarrativeGuardrails(
       const emptyRel = EMPTY_REL_RE.exec(clause);
       if (emptyRel && !/(?:并非|不是|不代表|是否|无法确认|不能确认)/.test(clause.slice(0, emptyRel.index))) {
         const { snapshots } = selectRelationsForClause(clause, emptyRel.index, citedReceipts, sentenceResMentions, clauseOffset);
-        if (snapshots.length === 0 || snapshots.some(r => r.count > 0)) return true;
+        if (snapshots.length === 0 || snapshots.some(r => r.count > 0)) return `EMPTY_RELATIONS_NOT_IN_CITED_RECEIPTS(${emptyRel[0]})`;
         markVerifiedSpan(emptyRel);
       }
       for (const m of clause.matchAll(/(?:(?:返回|共(?:有)?|存在|有)\s*(\d+)\s*条\s*(?:上下游|有效|关联|资源|拓扑)?(?<!锁等待|等待|阻塞|因果)关系|(?:上下游|有效|关联|资源|拓扑)?(?<!锁等待|等待|阻塞|因果)关系(?:总数|数量|数)\s*(?:为|是|:|：|=)\s*(\d+)\s*条?)/gi)) {
         const val = Number(m[1] ?? m[2]);
         const { snapshots, requireAll } = selectRelationsForClause(clause, m.index ?? 0, citedReceipts, sentenceResMentions, clauseOffset);
-        if (snapshots.length === 0 || (requireAll ? !snapshots.every(r => r.count === val) : !snapshots.some(r => r.count === val))) return true;
+        if (snapshots.length === 0 || (requireAll ? !snapshots.every(r => r.count === val) : !snapshots.some(r => r.count === val))) return `RELATIONS_COUNT_MISMATCH(${m[0]})`;
         markVerifiedSpan(m);
       }
 
@@ -1933,24 +2078,24 @@ export function violatesV2NarrativeGuardrails(
           if (kind === 'edges') return val !== undefined && val > 0 && historicalLockSnapshots.some(h => h.waitEdges === val);
           return val !== undefined && val > 0 && historicalLockSnapshots.some(h => h.waitingTransactions === val);
         };
-        // Root blocker fabrication guard (W2-P1-1 V2_6 + W2R2-P1-4 skip Sleep/Query modifiers)
-        const rbMatch = /(?:根阻塞者|root_blocker(?:_session_id)?)\s*(?:为|是|:|：|=)?\s*(?:(?:Sleep|Query|RUNNING|IDLE|空闲|活跃)\s+)?(?:(?:session|会话|事务)\s*)*([a-zA-Z][a-zA-Z0-9_-]{1,31})/i.exec(clause);
-        if (rbMatch && !/(?:无|没有|为空|未返回|未见|并非|不是)/.test(clause.slice(0, rbMatch.index))) {
+        // Root blocker fabrication guard (W2-P1-1 V2_6 + W2R2-P1-4 skip Sleep/Query modifiers & field-name labels)
+        const rbMatch = /(?:根阻塞者|root_blocker(?:_session_id)?)\s*(?:为|是|:|：|=)?\s*(?:(?:Sleep|Query|RUNNING|IDLE|空闲|活跃)\s+)?(?:(?:session_id|trx_id|session|会话|事务)\s*(?:为|是|:|：|=)?\s*)*([a-zA-Z][a-zA-Z0-9_-]{1,31})/i.exec(clause);
+        if (rbMatch && !/^(?:session_id|trx_id)$/i.test(rbMatch[1]) && !/(?:无|没有|为空|未返回|未见|并非|不是)/.test(clause.slice(0, rbMatch.index))) {
           const { snapshots, missingRef } = selectActivitySnapshotsForClause(clause, rbMatch.index, citedReceipts, sentenceResMentions, clauseOffset);
-          if (missingRef) return true;
-          if ((snapshots.length === 0 || snapshots.every(s => !s.hasActiveLockWait)) && !hasHistoricalLockMatch('active') && knownRootBlockers.size === 0) return true;
-          if (knownRootBlockers.size > 0 && !knownRootBlockers.has(rbMatch[1])) return true;
+          if (missingRef) return `MYSQL_ROOT_BLOCKER_MISSING_RECEIPT(${rbMatch[1]})`;
+          if ((snapshots.length === 0 || snapshots.every(s => !s.hasActiveLockWait)) && !hasHistoricalLockMatch('active') && knownRootBlockers.size === 0) return `MYSQL_ROOT_BLOCKER_UNOBSERVED(${rbMatch[1]})`;
+          if (knownRootBlockers.size > 0 && !knownRootBlockers.has(rbMatch[1])) return `MYSQL_ROOT_BLOCKER_MISMATCH(${rbMatch[1]})`;
         }
         for (const m of clause.matchAll(/(?:(\d+)\s*条(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)|(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)(?:数|总数|数量)?\s*(?:为|是|:|：|=|有|仅(?:有)?|共(?:有)?)?\s*(\d+)\s*条?)/g)) {
           const idx = m.index ?? 0;
           if (isAntiConflation(idx)) continue;
           const val = Number(m[1] ?? m[2]);
           const { snapshots, requireAll, missingRef } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-          if (missingRef) return true;
+          if (missingRef) return `MYSQL_WAIT_EDGES_MISSING_RECEIPT(${m[0]})`;
           const liveOk = snapshots.length > 0
             && !(val === 0 && snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait))
             && (requireAll ? snapshots.every(s => !s.lockGraphDegraded && s.waitEdgesCount === val) : snapshots.some(s => !s.lockGraphDegraded && s.waitEdgesCount === val));
-          if (!liveOk && !hasHistoricalLockMatch('edges', val)) return true;
+          if (!liveOk && !hasHistoricalLockMatch('edges', val)) return `MYSQL_WAIT_EDGES_MISMATCH(${m[0]})`;
           markVerifiedSpan(m);
         }
         for (const m of clause.matchAll(/(?:(?:实际)?(?:等待|被阻塞|锁等待)(?:事务|会话|请求|连接|线程|者)(?:数|总数|数量)?\s*(?:为|是|:|：|=|有|仅(?:有)?|共(?:有)?)?\s*(\d+)\s*(?:个|名)?|(?:实际)?处于\s*(?:LOCK\s*WAIT|锁等待|等待|阻塞)\s*(?:状态)?的?\s*(?:事务|会话|请求|连接)\s*(?:总数|数|数量)?\s*(?:为|是|仅(?:有)?|共(?:有)?|有|:|：|=)?\s*(\d+)\s*(?:个|名)?|(\d+)\s*(?:个|名)\s*(?:独立|实际)?(?:等待|被阻塞|锁等待)(?:事务|会话|请求))/gi)) {
@@ -1958,12 +2103,12 @@ export function violatesV2NarrativeGuardrails(
           if (isAntiConflation(idx)) continue;
           const val = Number(m[1] ?? m[2] ?? m[3]);
           const { snapshots, requireAll, missingRef } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-          if (missingRef) return true;
+          if (missingRef) return `MYSQL_WAITERS_MISSING_RECEIPT(${m[0]})`;
           const liveOk = snapshots.length > 0
             && !(val === 0 && snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait))
             && (requireAll ? snapshots.every(s => !s.lockGraphDegraded && s.waitersCount === val) : snapshots.some(s => !s.lockGraphDegraded && s.waitersCount === val));
           const retestOk = clauseHasRetestContext && retestReceipts.some(rr => rr.waitingTransactions === val);
-          if (!liveOk && !hasHistoricalLockMatch('waiters', val) && !retestOk) return true;
+          if (!liveOk && !hasHistoricalLockMatch('waiters', val) && !retestOk) return `MYSQL_WAITERS_MISMATCH(${m[0]})`;
           markVerifiedSpan(m);
         }
         for (const sub of clause.split(FAULT_CONJUNCT_SPLIT).map(s => s.trim()).filter(Boolean)) {
@@ -1971,14 +2116,14 @@ export function violatesV2NarrativeGuardrails(
           if (/(?:(?:无|没有|未观测到|未发现|未见)(?:任何)?(?:行锁|锁等待|锁阻塞|等待边|锁等待链)(?!\s*(?:\/|历史|快照|指标|定义|规则|阈值|证据))|锁等待图(?:为空|为\s*空)|lock_wait_chains\.edges\s*=\s*\[\s*\])/i.test(sub)) {
             if (/(?:并非|不是|不代表|不等于|是否|无法确认|不能确认|不能证明|不证明|不足以)/.test(sub)) continue;
             const { snapshots, missingRef } = selectActivitySnapshotsForClause(clause, clause.indexOf(sub), citedReceipts, sentenceResMentions, clauseOffset);
-            if (missingRef || snapshots.length === 0 || snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) return true;
+            if (missingRef || snapshots.length === 0 || snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) return `MYSQL_NO_LOCK_WAIT_CONTRADICTED(${sub.slice(0, 40)})`;
           }
           if (/(?:确认|存在|观测到|发生|发现|捕获)(?:[^，。；\n]{0,12})(?:行锁阻塞|锁等待|死锁|LOCK\s*WAIT)/i.test(sub)) {
             if (/(?:无|没有|未|并非|不是|不能|无法|不证明|不足以|是否|无法区分|不能区分)/.test(sub)) continue;
             const { snapshots, missingRef } = selectActivitySnapshotsForClause(clause, clause.indexOf(sub), citedReceipts, sentenceResMentions, clauseOffset);
-            if (missingRef) return true;
+            if (missingRef) return `MYSQL_LOCK_WAIT_MISSING_RECEIPT(${sub.slice(0, 40)})`;
             const liveHasLock = snapshots.length > 0 && snapshots.some(s => s.hasActiveLockWait);
-            if (!liveHasLock && !hasHistoricalLockMatch('active')) return true;
+            if (!liveHasLock && !hasHistoricalLockMatch('active')) return `MYSQL_LOCK_WAIT_UNOBSERVED(${sub.slice(0, 40)})`;
           }
         }
         const sessionRe = /(?:(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话(?:总数|数)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?<![A-Za-z])会话(?:总数|数)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?:快照|现场|当前|共(?:有)?|显示|包含|返回|有)\s*(\d+)\s*个\s*(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:等待|被|阻塞|正在))|(\d+)\s*个\s*(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话|(\d+)\s*个\s*(?:为|是)\s*(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?(?![A-Za-z])(?!\s*(?:的)?事务)|(Sleep|Query)(?:\/[A-Za-z_]+)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个(?:\s*会话)?(?!\s*(?:事务|等待|阻塞|连接|告警|指标|点|库|表)))/gi;
@@ -1987,11 +2132,11 @@ export function violatesV2NarrativeGuardrails(
           const cmdRaw = (m[1] ?? m[5] ?? m[7] ?? m[9] ?? m[10])?.toLowerCase();
           const val = Number(m[2] ?? m[3] ?? m[4] ?? m[6] ?? m[8] ?? m[11]);
           const { snapshots, requireAll, missingRef } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-          if (missingRef || snapshots.length === 0) return true;
+          if (missingRef || snapshots.length === 0) return `MYSQL_SESSION_COUNT_MISSING_RECEIPT(${m[0]})`;
           const cmd = cmdRaw === 'sleep' || cmdRaw === '空闲' ? 'sleep' : (cmdRaw === 'query' || cmdRaw === '活跃' ? 'query' : 'total');
-          if (val === 0 && snapshots.some(s => s.sessionsDegraded)) return true;
+          if (val === 0 && snapshots.some(s => s.sessionsDegraded)) return `MYSQL_SESSION_DEGRADED_ZERO(${m[0]})`;
           const matchesSnap = (s: MysqlActivityReceiptSnapshot) => !s.sessionsDegraded && (cmd === 'sleep' ? s.sleepCount === val : (cmd === 'query' ? s.queryCount === val : s.sessionsTotal === val));
-          if (requireAll ? !snapshots.every(matchesSnap) : !snapshots.some(matchesSnap)) return true;
+          if (requireAll ? !snapshots.every(matchesSnap) : !snapshots.some(matchesSnap)) return `MYSQL_SESSION_COUNT_MISMATCH(${m[0]})`;
           markVerifiedSpan(m);
         }
         for (const m of clause.matchAll(/(?:(?:无|没有)(?:任何)?(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:\/|历史|快照|记录|指标|状态|数据|信息|证据|监控|采样|或|、|和|与))|\bsession_states\s*(?:为空|=\s*\[\s*\]))/gi)) {
@@ -1999,23 +2144,23 @@ export function violatesV2NarrativeGuardrails(
           if (/(?:并非|不是|不代表|是否|无法确认|不能确认|非\s*Sleep)/.test(clause.slice(0, idx))) continue;
           const cmdRaw = m[1]?.toLowerCase();
           const { snapshots, missingRef } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-          if (missingRef || snapshots.length === 0 || snapshots.some(s => s.sessionsDegraded)) return true;
+          if (missingRef || snapshots.length === 0 || snapshots.some(s => s.sessionsDegraded)) return `MYSQL_EMPTY_SESSIONS_NOT_VERIFIED(${m[0]})`;
           const cmd = cmdRaw === 'sleep' || cmdRaw === '空闲' ? 'sleep' : (cmdRaw === 'query' || cmdRaw === '活跃' ? 'query' : 'total');
-          if (!snapshots.every(s => (cmd === 'sleep' ? s.sleepCount === 0 : (cmd === 'query' ? s.queryCount === 0 : s.sessionsTotal === 0)))) return true;
+          if (!snapshots.every(s => (cmd === 'sleep' ? s.sleepCount === 0 : (cmd === 'query' ? s.queryCount === 0 : s.sessionsTotal === 0)))) return `MYSQL_EMPTY_SESSIONS_CONTRADICTED(${m[0]})`;
         }
         for (const m of clause.matchAll(/(?:(?:活动|活跃|InnoDB\s*)事务(?:总数|数|数量)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(\d+)\s*个\s*(?:活动|活跃|InnoDB)\s*事务|(?:活动|活跃)\s*事务(?:共(?:有)?|有)\s*(\d+)\s*个)/gi)) {
           const idx = m.index ?? 0, val = Number(m[1] ?? m[2] ?? m[3]);
           const { snapshots, requireAll, missingRef } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-          if (missingRef || snapshots.length === 0) return true;
-          if (val === 0 && snapshots.some(s => s.activeTrxDegraded)) return true;
-          if (requireAll ? !snapshots.every(s => !s.activeTrxDegraded && s.activeTrxCount === val) : !snapshots.some(s => !s.activeTrxDegraded && s.activeTrxCount === val)) return true;
+          if (missingRef || snapshots.length === 0) return `MYSQL_ACTIVE_TRX_MISSING_RECEIPT(${m[0]})`;
+          if (val === 0 && snapshots.some(s => s.activeTrxDegraded)) return `MYSQL_ACTIVE_TRX_DEGRADED_ZERO(${m[0]})`;
+          if (requireAll ? !snapshots.every(s => !s.activeTrxDegraded && s.activeTrxCount === val) : !snapshots.some(s => !s.activeTrxDegraded && s.activeTrxCount === val)) return `MYSQL_ACTIVE_TRX_MISMATCH(${m[0]})`;
           markVerifiedSpan(m);
         }
         for (const m of clause.matchAll(/(?:(?:无|没有|未见|未发现|未返回)(?:任何)?(?:活动|活跃|InnoDB)\s*事务(?!\s*(?:\/|历史|快照|记录|指标|定义|规则|或|、|和|与))|\bactive_transactions\s*(?:为空|=\s*\[\s*\]))/gi)) {
           const idx = m.index ?? 0;
           if (/(?:并非|不是|不代表|是否|无法确认|不能确认)/.test(clause.slice(0, idx))) continue;
           const { snapshots, missingRef } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-          if (missingRef || snapshots.length === 0 || snapshots.some(s => s.activeTrxDegraded) || !snapshots.every(s => s.activeTrxCount === 0)) return true;
+          if (missingRef || snapshots.length === 0 || snapshots.some(s => s.activeTrxDegraded) || !snapshots.every(s => s.activeTrxCount === 0)) return `MYSQL_EMPTY_ACTIVE_TRX_NOT_VERIFIED(${m[0]})`;
         }
       }
 
@@ -2048,7 +2193,7 @@ export function violatesV2NarrativeGuardrails(
                 if (inSub.length === 0) continue;
                 subVals.push(statKey === 'peak' ? Math.max(...inSub.map(p => p.value!)) : (statKey === 'trough' ? Math.min(...inSub.map(p => p.value!)) : inSub.reduce((b, p) => (p.time! >= b.time! ? p : b), inSub[0]).value!));
               }
-              if (subVals.length > 0 && !subVals.some(v => approxEqual(v, stated))) return true;
+              if (subVals.length > 0 && !subVals.some(v => approxEqual(v, stated))) return `METRIC_SUBRANGE_MISMATCH(${sm[0]})`;
             }
           }
         }
@@ -2083,9 +2228,9 @@ export function violatesV2NarrativeGuardrails(
             if (NEGATION_PREFIX_RE.test(localBefore) || /(?:无|没有|未|是否)/.test(localBefore)) return false;
             return !observedFaultFlags.has(kind);
           };
-          if (checkFault(/(?:订单|请求|连接|查询|SQL|事务)?超时(?!\s*(?:指标|定义|规则|阈值|降级))|\btimed_out\b/i, 'timeout')) return true;
-          if (checkFault(/(?:死锁|\bdeadlock\b)(?!\s*(?:指标|定义|规则|阈值))/i, 'deadlock')) return true;
-          if (checkFault(/(?:内存溢出|内存耗尽|\bOOM\b)/i, 'oom')) return true;
+          if (checkFault(/(?:订单|请求|连接|查询|SQL|事务)?超时(?!\s*(?:指标|定义|规则|阈值|降级))|\btimed_out\b/i, 'timeout')) return 'UNOBSERVED_FAULT(timeout)';
+          if (checkFault(/(?:死锁|\bdeadlock\b)(?!\s*(?:指标|定义|规则|阈值))/i, 'deadlock')) return 'UNOBSERVED_FAULT(deadlock)';
+          if (checkFault(/(?:内存溢出|内存耗尽|\bOOM\b)/i, 'oom')) return 'UNOBSERVED_FAULT(oom)';
 
           // 9b. Unobserved metric domains when sub-clause contains numbers — local negation/catalog only
           if (/\d/.test(sub)) {
@@ -2096,7 +2241,7 @@ export function violatesV2NarrativeGuardrails(
               const afterDom = sub.slice(dm.index, dm.index + dm[0].length + 12);
               if (/(?:无|没有|未采集|未返回|未提供|未观测|未发现|缺少|不含)/.test(beforeDom)) continue;
               if (/(?:指标|定义|规则|阈值|类指标)/.test(afterDom)) continue;
-              if (!knownDomains.has(d.kind)) return true;
+              if (!knownDomains.has(d.kind)) return `UNOBSERVED_METRIC_DOMAIN(${d.kind})`;
             }
           }
 
@@ -2108,6 +2253,7 @@ export function violatesV2NarrativeGuardrails(
             .replace(/\b\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?\b/g, m => ' '.repeat(m.length))
             .replace(/\b(?:MySQL|MariaDB|PostgreSQL|Postgres|PG|Oracle|Redis|MongoDB|Linux|Ubuntu|Debian|CentOS|RHEL|Node\.?js|Lit|Fastify|HertzBeat|Slide|HTTP|TLS|SQL|v)\s*\/?\s*\d+\.\d+(?:\.\d+)?(?:[-+][a-zA-Z0-9.-]+)?\b/gi, m => ' '.repeat(m.length))
             .replace(/(?:不得|不可|不能)(?:把|将)?[^，。；\n]{0,16}(?:视为|当作|推定为|当成|补齐为|按)\s*0/g, m => ' '.repeat(m.length))
+            .replace(/(?:未|不|勿|没有)(?:用|以|按)\s*0\s*(?:填充|补齐|补全|替代|代替|充当|表示)/g, m => ' '.repeat(m.length))
             .replace(/(?:null|空值|缺失)不是\s*0|0\s*不是失败/gi, m => ' '.repeat(m.length))
             .replace(/(?:不得|不能)(?:将|把)[^，。；\n]{0,28}(?:等同于|视为|当作)\s*\d+/g, m => ' '.repeat(m.length))
             .replace(new RegExp(PROJECTION_META_KV_RE.source, 'gi'), m => ' '.repeat(m.length));
@@ -2122,13 +2268,13 @@ export function violatesV2NarrativeGuardrails(
           // Check & mask duration tokens (`45 分钟`, `4500ms`, `999 秒`, `2 分钟`, `10 秒`, `20 分钟`)
           for (const dm of [...scrubbed.matchAll(new RegExp(DURATION_SPAN_RE.source, 'gi'))]) {
             const ms = durationTokenToMs(Number(dm[1]), dm[2]);
-            if (!observedDurationsMs.some(obs => approxEqual(obs, ms))) return true;
+            if (!observedDurationsMs.some(obs => approxEqual(obs, ms))) return `UNGROUNDED_DURATION(${dm[0]})`;
             maskSpan(dm.index ?? 0, (dm.index ?? 0) + dm[0].length);
           }
           // Check & mask byte-size tokens (`1 GiB`, `512 MB`, `2 GiB`)
           for (const bm of [...scrubbed.matchAll(new RegExp(BYTE_SPAN_RE.source, 'gi'))]) {
             const cands = byteTokenToBytes(Number(bm[1]), bm[2]);
-            if (observedBytes.length === 0 || !cands.some(c => observedBytes.some(obs => approxEqual(obs, c, 0.015)))) return true;
+            if (observedBytes.length === 0 || !cands.some(c => observedBytes.some(obs => approxEqual(obs, c, 0.015)))) return `UNGROUNDED_BYTES(${bm[0]})`;
             maskSpan(bm.index ?? 0, (bm.index ?? 0) + bm[0].length);
           }
           // Fact-anchored single-dimension check (scoped per atomic sub-clause, also respects clause-level dim when sub has none)
@@ -2144,25 +2290,34 @@ export function violatesV2NarrativeGuardrails(
             const after = sub.slice(pos + nm[0].length);
             if (/^\s*个?\s*预览点/.test(after)) {
               const pv = projectionMetaValues.get('previewPointCount');
-              if (!pv || !pv.has(n)) return true;
+              if (!pv || !pv.has(n)) return `UNGROUNDED_PREVIEW_POINT_COUNT(${nm[1]})`;
               continue;
             }
             if (/^\s*(?:个|条)?(?:有效|原始|不同|实际)?(?:采样点|观测点|样本点|数据点|时间点|点)/.test(after)) {
-              if (!observedPointCounts.has(n)) return true;
+              if (!observedPointCounts.has(n)) return `UNGROUNDED_POINT_COUNT(${nm[1]})`;
               continue;
             }
-            const isSeriesCount = /^\s*(?:个|条|组)?(?:返回)?(?:库维度|数据库|序列|维度|维|库|series\b|dimensions?\b)/i.test(after);
+            const isSeriesCount = /^\s*(?:个|条|组)?\s*(?:返回)?\s*(?:库维度|数据库|database\s*维度|序列|维度|维|库|series\b|dimensions?\b)/i.test(after);
             if (singleDimPool && singleDimPool.length > 0 && !isSeriesCount) {
-              if (!singleDimPool.some(v => approxEqual(v, n))) return true;
+              if (!singleDimPool.some(v => approxEqual(v, n))) return `CROSS_DIMENSION_VALUE_MISMATCH(dim=${mentionedDims[0]},val=${nm[1]})`;
               continue;
             }
             if (knownNumList.some(k => approxEqual(k, n))) continue;
             if (sentenceDisclosesStale && staleNumList.some(sv => approxEqual(sv, n))) continue;
-            return true;
+            const snippet = sub.slice(Math.max(0, pos - 14), Math.min(sub.length, pos + nm[0].length + 14));
+            return `UNGROUNDED_NUMBER(${nm[1]} in "${snippet}")`;
           }
         }
       }
     }
   }
-  return false;
+  return null;
+}
+
+export function violatesV2NarrativeGuardrails(
+  text: string,
+  verifiedFacts: readonly StructuredFact[],
+  citedReceipts: readonly ReceiptSnapshot[],
+): boolean {
+  return diagnoseV2NarrativeGuardrails(text, verifiedFacts, citedReceipts) !== null;
 }

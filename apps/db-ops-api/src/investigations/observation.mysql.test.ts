@@ -2150,6 +2150,199 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
         const published = readback.items[0]?.result?.summary === tc.output.summary;
         expect(published, tc.key).toBe(tc.expectedPublished);
       }
+
+      // Stage A: Bounded 1-retry deterministic repair E2E on real MySQL 8.4 + InvestigationExecutor
+      {
+        const t30Iso = '2026-11-29T04:30:00.000Z';
+        const actReceipt = {
+          success: true,
+          status: 'success',
+          data: {
+            instanceId: 101,
+            observedAt: t30Iso,
+            truncated: false,
+            degraded_sections: [],
+            session_states: [
+              { command: 'Query', session_count: 1, max_duration_seconds: 12 },
+              { command: 'Sleep', session_count: 1, max_duration_seconds: 20 },
+            ],
+            active_transactions: [{ trx_id: 'w1', trx_state: 'LOCK WAIT' }],
+            lock_wait_chains: {
+              edges: [{ waiting_trx_id: 'w1', blocking_trx_id: 's41' }],
+              root_blockers: [{ session_id: 's41', command: 'Sleep' }],
+              has_cycle: false,
+              graph_complete: true,
+              truncated: false,
+            },
+          },
+        };
+        const alertReceipt = {
+          success: true,
+          status: 'success',
+          data: {
+            source: 'hertzbeat',
+            resource: { type: 'instance', id: 101 },
+            alerts: [{ id: 9002, resource: { type: 'instance', id: 101 }, status: 'firing', severity: 'warning', startedAt: Date.parse('2026-11-29T04:22:00.000Z') }],
+            total: 1,
+            partial: false,
+            truncated: false,
+          },
+        };
+        const badDraft = {
+          analysisVersion: 2,
+          summary: '实例 101 存在 1 个等待事务与告警 9002。',
+          claims: [
+            {
+              statement: '实例 101 存在 1 个等待事务，根阻塞者为 s41。',
+              supportingToolCallIds: ['c_act_repair'],
+              facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act_repair', instanceId: 101, section: 'sessions', waitersCount: 1 }],
+            },
+            {
+              statement: '告警 9002 仍为 firing。',
+              supportingToolCallIds: ['c_act_repair'],
+              facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act_repair', instanceId: 101, section: 'lock_wait_chains', waitersCount: 1, waitEdgesCount: 1, rootBlockerSessionId: 's41', truncated: false }],
+            },
+          ],
+          hypotheses: [],
+          unresolvedQuestions: [],
+          recommendations: [],
+        };
+        const fixedDraft = {
+          analysisVersion: 2,
+          summary: '实例 101 存在 1 个等待事务、1 条等待边（根阻塞者 s41）与 1 条 firing 告警 9002。',
+          claims: [
+            {
+              statement: '实例 101 存在 1 个等待事务、1 条等待边，根阻塞者为 s41。',
+              supportingToolCallIds: ['c_act_repair'],
+              facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act_repair', instanceId: 101, section: 'lock_wait_chains', waitersCount: 1, waitEdgesCount: 1, hasCycle: false, graphComplete: true, rootBlockerSessionId: 's41', truncated: false }],
+            },
+            {
+              statement: '告警 9002 仍为 firing。',
+              supportingToolCallIds: ['c_alert_repair'],
+              facts: [{ kind: 'alert_item', toolCallId: 'c_alert_repair', alertId: 9002, status: 'firing', severity: 'warning' }],
+            },
+          ],
+          hypotheses: [],
+          unresolvedQuestions: [],
+          recommendations: [],
+        };
+
+        for (const mode of ['recovers-in-one-retry', 'fail-closed-when-repair-still-invalid'] as const) {
+          const created = await bridge.create(
+            queryOwner,
+            {
+              idempotencyKey: randomUUID(),
+              title: `StageA repair ${mode}`,
+              goal: 'Verify bounded 1-retry deterministic repair',
+              profileId: 'ops',
+              profileVersion: 5,
+              resources: [{ type: 'instance', id: 101, role: 'primary' }],
+              context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } },
+            },
+            { message: `StageA ${mode}`, idempotencyKey: randomUUID() },
+          );
+          const reqId = created.acceptance!.requestId;
+          const workerId = `stage-a-worker-${randomUUID().slice(0, 8)}`;
+          const job = await wfStore.claim(workerId, 60, { types: ['investigation.execute'], exclude: false });
+          expect(job).not.toBeNull();
+          let calls = 0;
+          let repairSeenMessages: any[] = [];
+          let repairSeenTools: any[] = [];
+          const repairProvider: LLMProvider = {
+            getDefaultModel: () => 'controlled-stage-a',
+            getModelCapabilities: () => ({
+              model: 'controlled-stage-a', contextWindowTokens: 65536, preferredOutputTokens: 4096, maxOutputTokens: 4096, source: 'configuration', version: 'stage-a/v1',
+            }),
+            chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
+            chat: async (messages, toolDefs) => {
+              calls += 1;
+              if (calls === 1) {
+                return {
+                  content: null,
+                  finishReason: 'tool_calls',
+                  toolCalls: [
+                    { id: 'c_act_repair', name: 'read_mysql_activity', arguments: { instance_id: 101 } },
+                    { id: 'c_alert_repair', name: 'list_active_alerts', arguments: {} },
+                  ],
+                  hasToolCalls: true,
+                  shouldExecuteTools: true,
+                  usage: { prompt_tokens: 30, completion_tokens: 15 },
+                };
+              }
+              if (calls === 2) {
+                return {
+                  content: JSON.stringify(badDraft),
+                  finishReason: 'stop',
+                  toolCalls: [],
+                  hasToolCalls: false,
+                  shouldExecuteTools: false,
+                  usage: { prompt_tokens: 40, completion_tokens: 20 },
+                };
+              }
+              repairSeenMessages = messages;
+              repairSeenTools = toolDefs;
+              return {
+                content: JSON.stringify(mode === 'recovers-in-one-retry' ? fixedDraft : badDraft),
+                finishReason: 'stop',
+                toolCalls: [],
+                hasToolCalls: false,
+                shouldExecuteTools: false,
+                usage: { prompt_tokens: 50, completion_tokens: 25 },
+              };
+            },
+          };
+          const repairTools = new ToolRegistry();
+          repairTools.register({
+            name: 'read_mysql_activity', description: 'Live activity', parameters: { type: 'object', properties: {} },
+            readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => structuredClone(actReceipt),
+          });
+          repairTools.register({
+            name: 'list_active_alerts', description: 'Active alerts', parameters: { type: 'object', properties: {} },
+            readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => structuredClone(alertReceipt),
+          });
+          const executor = new InvestigationExecutor({
+            pool: () => pool, authorization, providerForPurpose: async () => repairProvider,
+            runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 },
+            toolsForActor: () => repairTools,
+            budget: { domain: `stage-a-${mode}`, policy: investigationBudgetConfiguration().policy },
+          });
+          const terminal = await executor.execute({
+            investigationId: created.investigation.id, requestId: reqId,
+            job: { id: job!.id, type: 'investigation.execute', payload: { investigationId: created.investigation.id, requestId: reqId }, attempts: 1, maxAttempts: 5, fencingToken: job!.fencingToken },
+            context: { workerId, fencingToken: job!.fencingToken, signal: new AbortController().signal },
+          });
+          expect(terminal.state, mode).toBe('completed');
+          // Strictly bounded to 1 repair retry (1 tool call + 1 rejected draft + 1 repair = 3 total)
+          expect(calls, mode).toBe(3);
+          expect(repairSeenTools, mode).toEqual([]);
+          const lastRepairMsg = String(repairSeenMessages[repairSeenMessages.length - 1]?.content ?? '');
+          expect(lastRepairMsg, mode).toContain('WRONG_FIELDS_FOR_SESSIONS_SECTION');
+          expect(lastRepairMsg, mode).toContain('ALERT_ID_NOT_IN_CITED_RECEIPTS(alertId=9002)');
+          expect(lastRepairMsg, mode).toContain('c_alert_repair');
+          // Verify ledger settled with full 3-call token accounting (30+40+50=120 input, 15+20+25=60 output => 180 total)
+          const [ledgerRow] = await pool.query<any[]>(
+            'SELECT state, charged_tokens FROM investigation_budget_ledger WHERE request_id = ?',
+            [reqId],
+          );
+          expect(ledgerRow[0]?.state, mode).toBe('settled');
+          expect(Number(ledgerRow[0]?.charged_tokens), mode).toBe(180);
+          // Verify provider intent was cleanly cleared
+          const [runRow] = await pool.query<any[]>('SELECT result_json FROM agent_runs WHERE id = ?', [terminal.id]);
+          const runJson = typeof runRow[0].result_json === 'string' ? JSON.parse(runRow[0].result_json) : runRow[0].result_json;
+          expect(runJson.investigationExecution.provider, mode).toBeNull();
+          expect(runJson.investigationExecution.providerAttempts, mode).toBe(3);
+          // Verify published vs fail-closed readback
+          const readback = await new InvestigationResultStore(() => pool, authorization).list(queryOwner, created.investigation.id);
+          expect(readback.items).toHaveLength(1);
+          if (mode === 'recovers-in-one-retry') {
+            expect(readback.items[0].result.summary).toBe(fixedDraft.summary);
+            expect(readback.items[0].result.claims).toHaveLength(2);
+          } else {
+            expect(readback.items[0].result.execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+            expect(readback.items[0].result.claims).toEqual([]);
+          }
+        }
+      }
     } finally {
       await pool.query("DELETE FROM role_permissions WHERE role_id = 101 AND permission_id IN (SELECT id FROM permissions WHERE code = 'instance:query')");
     }
