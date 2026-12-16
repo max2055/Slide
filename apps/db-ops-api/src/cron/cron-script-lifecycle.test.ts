@@ -238,3 +238,40 @@ it('rejects retired non-creatable database types (mongodb/redis/elasticsearch) w
     vi.restoreAllMocks();
   }
 });
+
+it('rejects retired database types on PUT /api/cron/scripts/:id while allowing legacy rename/content edits without target_db_type (#1165)', async () => {
+  const app = Fastify();
+  const getScript = vi.spyOn(scriptService, 'getScriptById').mockResolvedValue({
+    id: 99, name: 'legacy-script', description: '', script_type: 'sql', content: 'SELECT 1', target_db_type: 'redis' as any,
+  } as any);
+  const updateScript = vi.spyOn(scriptService, 'updateScript').mockResolvedValue(true);
+  const verifyToken = async (request: any) => {
+    request.user = { userId: 7, roles: ['admin'], permissions: ['*'] };
+  };
+  try {
+    registerCronRoutes(app, verifyToken, () => undefined);
+    for (const retiredType of ['mongodb', 'redis', 'elasticsearch', '']) {
+      const res = await app.inject({
+        method: 'PUT',
+        url: '/api/cron/scripts/99',
+        payload: { name: 'rewrite', target_db_type: retiredType },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toContain('mysql, postgresql, oracle, dameng');
+    }
+    expect(updateScript).not.toHaveBeenCalled();
+
+    // Editing name/content of a legacy script without changing target_db_type remains allowed.
+    const legacyEdit = await app.inject({
+      method: 'PUT',
+      url: '/api/cron/scripts/99',
+      payload: { name: 'legacy-script-renamed', content: 'SELECT 2' },
+    });
+    expect(legacyEdit.statusCode).toBe(200);
+    expect(getScript).toHaveBeenCalledWith(99);
+    expect(updateScript).toHaveBeenCalledTimes(1);
+  } finally {
+    await app.close();
+    vi.restoreAllMocks();
+  }
+});
