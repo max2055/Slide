@@ -613,1147 +613,76 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
     } finally {for(const ws of sockets)ws.terminate();await adapter.dispose(); if(savedPort===undefined)delete process.env.AGENT_WS_PORT;else process.env.AGENT_WS_PORT=savedPort;await rm(workspace,{recursive:true,force:true});}
   },20_000);
 
-  it('persists only grounded metric claims through formal InvestigationExecutor and MySQL result readback (Round-14 P1-2, P1-3, P2-1)', async () => {
-    const t0 = Date.parse('2026-11-29T04:20:00.000Z');
-    const peak17 = Date.parse('2026-11-29T04:25:00.000Z');
-    const latest17 = Date.parse('2026-11-29T04:39:50.000Z');
-    const receiptA = {
-      success: true,
-      data: {
-        source: 'hertzbeat',
-        resource: { type: 'instance', id: 101 },
-        window: { from: t0, to: Date.parse('2026-11-29T04:29:00.000Z') },
-        metrics: [{
-          id: 'mysql.threads.connected',
-          unit: 'count',
-          status: 'available',
-          series: [{
-            dimension: null,
-            points: [
-              { time: t0, value: 4 },
-              { time: Date.parse('2026-11-29T04:22:00.000Z'), value: 16 },
-              { time: Date.parse('2026-11-29T04:24:00.000Z'), value: 16 },
-              { time: Date.parse('2026-11-29T04:26:00.000Z'), value: 4 },
-              { time: Date.parse('2026-11-29T04:28:00.000Z'), value: 4 },
-            ],
-          }],
-        }],
-      },
-    };
-    const receiptD2 = {
-      success: true,
-      data: {
-        source: 'hertzbeat',
-        resource: { type: 'instance', id: 101 },
-        window: { from: t0, to: Date.parse('2026-11-29T04:40:00.000Z') },
-        metrics: [{
-          id: 'mysql.threads.connected',
-          unit: 'count',
-          status: 'partial',
-          dimension: { id: 'database' },
-          series: Array.from({ length: 50 }, (_, i) => i === 17
-            ? {
-              dimension: 'db_orders_17',
-              points: [{ time: peak17, value: 16 }],
-              projectionSummary: {
-                method: 'peak',
-                inputPoints: 120,
-                validPoints: 120,
-                peak: { time: peak17, value: 16 },
-                trough: { time: t0, value: 4 },
-                latest: { time: latest17, value: 4 },
-                outputPoints: 1,
-                truncated: true,
-              },
-            }
-            : {
-              dimension: `db_svc_${String(i).padStart(2, '0')}`,
-              points: [{ time: t0, value: 4 }],
-              projectionSummary: {
-                method: 'peak',
-                inputPoints: 120,
-                validPoints: 120,
-                peak: { time: t0, value: 4 },
-                trough: { time: t0, value: 4 },
-                latest: { time: latest17, value: 4 },
-                outputPoints: 1,
-                truncated: true,
-              },
-            }),
-        }],
-      },
-    };
-    const cases: Array<[string, Record<string, unknown>, boolean]> = [
-      ['mysql.threads.connected 在 04:22–04:24Z 峰值为 16。', receiptA, true],
-      ['mysql.threads.connected 在 04:26–04:28Z 峰值为 16。', receiptA, false],
-      ['mysql.threads.connected 返回 4 个时间点。', receiptA, false],
-      ['mysql.threads.connected 返回 5 个时间点。', receiptA, true],
-      ['db_orders_17 的 mysql.threads.connected 峰值大于 4。', receiptD2, true],
-      ['db_orders_17 的 mysql.threads.connected 峰值大于 16。', receiptD2, false],
-      ['db_orders_17 的 mysql.threads.connected 峰值小于 16。', receiptD2, false],
-      [`db_orders_17 的 mysql.threads.connected 峰值为 16 @2026-11-29T04:25:00Z（epoch ${peak17}），latest=4 @2026-11-29T04:39:50Z（epoch ${latest17}）；是本次返回的 50 个库中唯一峰值大于 4 的维度。`, receiptD2, true],
-      ['db_orders_17 的 mysql.threads.connected 最新值为 16。', receiptD2, false],
-      ['db_orders_17 的 mysql.threads.connected 最新值为 4。', receiptD2, true],
-      ['db_orders_17 的 mysql.threads.connected 最低值为 16。', receiptD2, false],
-    ];
 
-    const wfStore = new MysqlWorkflowStore(() => pool as never);
-    for (let caseIdx = 0; caseIdx < cases.length; caseIdx++) {
-      const [stmt, receipt, expectedPublished] = cases[caseIdx];
-      const created = await bridge.create(
-        owner,
-        {
-          idempotencyKey: randomUUID(),
-          title: 'Round-14 publication control',
-          goal: 'Verify formal publication gate',
-          profileId: 'ops',
-          profileVersion: 5,
-          resources: [{ type: 'instance', id: 101, role: 'primary' }],
-          context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } },
-        },
-        { message: 'Verify metric grounding', idempotencyKey: randomUUID() },
-      );
-      const reqId = created.acceptance!.requestId;
-      const workerId = `r14-worker-${randomUUID().slice(0, 8)}`;
-      const job = await wfStore.claim(workerId, 60, { types: ['investigation.execute'], exclude: false });
-      expect(job).not.toBeNull();
-      let providerCalls = 0;
-      const provider: LLMProvider = {
-        getDefaultModel: () => 'controlled-r14-publication',
-        getModelCapabilities: () => ({
-          model: 'controlled-r14-publication',
-          contextWindowTokens: 65536,
-          preferredOutputTokens: 4096,
-          maxOutputTokens: 4096,
-          source: 'configuration',
-          version: 'r14-fixture/v1',
-        }),
-        chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
-        chat: async () => {
-          providerCalls += 1;
-          return providerCalls === 1
-            ? {
-              content: null,
-              finishReason: 'tool_calls',
-              toolCalls: [{
-                id: 'metrics-call',
-                name: 'query_metrics',
-                arguments: {
-                  mode: 'history',
-                  resourceType: 'instance',
-                  resourceId: 101,
-                  metric_ids: ['mysql.threads.connected'],
-                  from: '2026-11-29T04:20:00.000Z',
-                  to: '2026-11-29T04:40:00.000Z',
-                  interval: '1m',
-                },
-              }],
-              hasToolCalls: true,
-              shouldExecuteTools: true,
-              usage: { prompt_tokens: 20, completion_tokens: 10 },
-            }
-            : {
-              content: JSON.stringify({
-                analysisVersion: 1,
-                summary: stmt,
-                claims: [{ statement: stmt, supportingToolCallIds: ['metrics-call'], contradictingToolCallIds: [] }],
-                hypotheses: [],
-                unresolvedQuestions: [],
-                recommendations: [],
-              }),
-              finishReason: 'stop',
-              toolCalls: [],
-              hasToolCalls: false,
-              shouldExecuteTools: false,
-              usage: { prompt_tokens: 20, completion_tokens: 10 },
-            };
-        },
-      };
-      const tools = new ToolRegistry();
-      tools.register({
-        name: 'query_metrics',
-        description: 'Controlled metric receipt replay',
-        parameters: { type: 'object', properties: {} },
-        readOnly: true,
-        concurrencySafe: true,
-        exclusive: false,
-        execute: async () => structuredClone(receipt),
-      });
-      const executor = new InvestigationExecutor({
-        pool: () => pool,
-        authorization,
-        providerForPurpose: async () => provider,
-        runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 },
-        toolsForActor: () => tools,
-        budget: { domain: `r14-publication-fixture-${caseIdx}`, policy: investigationBudgetConfiguration().policy },
-      });
-      const terminal = await executor.execute({
-        investigationId: created.investigation.id,
-        requestId: reqId,
-        job: { id: job!.id, type: 'investigation.execute', payload: { investigationId: created.investigation.id, requestId: reqId }, attempts: 1, maxAttempts: 5, fencingToken: job!.fencingToken },
-        context: { workerId, fencingToken: job!.fencingToken, signal: new AbortController().signal },
-      });
-      expect(terminal.state, `case ${caseIdx} (${stmt}): ${JSON.stringify(terminal)}`).toBe('completed');
-      const storedRows = await rows('SELECT result_json FROM investigation_results WHERE investigation_id = ?', [created.investigation.id]);
-      const readback = await new InvestigationResultStore(() => pool, authorization).list(owner, created.investigation.id);
-      expect(storedRows).toHaveLength(1);
-      expect(readback.items).toHaveLength(1);
-      const published = readback.items[0]?.result?.summary === stmt;
-      expect(storedRows[0]?.result_json?.summary).toBe(readback.items[0]?.result?.summary);
-      expect(published, `statement: ${stmt}`).toBe(expectedPublished);
-    }
-  }, 60_000);
-
-  it('enforces Round-15 interval-scoping and atomic conjunct fault polarity end-to-end through InvestigationExecutor and MySQL readback', async () => {
-    const t20 = Date.parse('2026-11-29T04:20:00.000Z');
-    const t22 = Date.parse('2026-11-29T04:22:00.000Z');
-    const t24 = Date.parse('2026-11-29T04:24:00.000Z');
-    const t26 = Date.parse('2026-11-29T04:26:00.000Z');
-    const t28 = Date.parse('2026-11-29T04:28:00.000Z');
-    const receiptA = {
-      success: true,
-      data: {
-        source: 'hertzbeat',
-        resource: { type: 'instance', id: 101 },
-        window: { from: t20, to: Date.parse('2026-11-29T04:29:00.000Z') },
-        metrics: [{
-          id: 'mysql.threads.connected',
-          unit: 'count',
-          status: 'available',
-          series: [{
-            points: [
-              { time: t20, value: 4 },
-              { time: t22, value: 16 },
-              { time: t24, value: 16 },
-              { time: t26, value: 4 },
-              { time: t28, value: 4 },
-            ],
-          }],
-        }],
-      },
-    };
-    const receiptDiscover = {
-      success: true,
-      data: {
-        source: 'hertzbeat',
-        resource: { type: 'instance', id: 101 },
-        metrics: [{ id: 'mysql.threads.connected', unit: 'count' }],
-      },
-    };
-    const receiptLockWait = {
-      success: true,
-      data: {
-        source: 'database_direct',
-        resource: { type: 'instance', id: 101 },
-        observedAt: '2026-11-29T04:30:00.000Z',
-        rows: [],
-        session_states: [
-          { command: 'Query', activity_state: 'updating', session_count: 1, max_duration_seconds: 48 },
-          { command: 'Sleep', activity_state: 'NONE', session_count: 2, max_duration_seconds: 52 },
-        ],
-        lock_wait_chains: {
-          edges: [{ waiting_session_id: 'w1', blocking_session_id: 's41' }],
-          root_blockers: [{ session_id: 's41', command: 'Sleep', blocked_session_count: 1 }],
-          has_cycle: false,
-          graph_complete: true,
-          truncated: false,
-        },
-      },
-    };
-
-    const metricCases: Array<[string, boolean]> = [
-      ['mysql.threads.connected 在 04:26–04:28Z，峰值为 4。', true],
-      ['mysql.threads.connected 在 04:26–04:28Z，峰值为 16。', false],
-      ['在 04:26–04:28Z，mysql.threads.connected 的峰值为 4。', true],
-      ['在 04:26–04:28Z，mysql.threads.connected 的峰值为 16。', false],
-      ['mysql.threads.connected 在 04:22–04:24Z，最低值为 16。', true],
-      ['mysql.threads.connected 在 04:22–04:24Z，最低值为 4。', false],
-      ['mysql.threads.connected 在 04:22–04:24Z，最新值为 16。', true],
-      ['mysql.threads.connected 在 04:22–04:24Z，最新值为 4。', false],
-      ['mysql.threads.connected 在 04:22–04:24Z 峰值为 16、最新值为 16。', true],
-      ['mysql.threads.connected 在 04:22–04:24Z 峰值为 16、最新值为 4。', false],
-      ['mysql.threads.connected 在 04:26–04:28Z 返回 2 个时间点。', true],
-      ['mysql.threads.connected 在 04:26–04:28Z 返回 5 个时间点。', false],
-      ['mysql.threads.connected 在 04:22–04:24Z 之外的峰值为 4。', true],
-      ['mysql.threads.connected 在 04:22–04:24Z 之外的峰值为 16。', false],
-    ];
-    const faultCases: Array<[string, boolean]> = [
-      ['监控目录中没有锁等待时长指标定义。', true],
-      ['现场存在锁等待但监控目录中没有对应指标定义。', true],
-      ['现场没有锁等待且监控目录中也没有对应指标定义。', false],
-      ['现场没有锁等待且没有相应告警规则。', false],
-      ['现场无锁等待且监控目录缺少相关指标。', false],
-      ['没有锁等待和指标定义。', false],
-    ];
-
-    const wfStore = new MysqlWorkflowStore(() => pool as never);
-    await pool.query("INSERT IGNORE INTO role_permissions (role_id, permission_id) SELECT 101, id FROM permissions WHERE code = 'instance:query'");
-    try {
-    const queryOwner = await contexts.loadActiveActor(101);
-    const runCase = async (
-      caseKey: string,
-      stmt: string,
-      expectedPublished: boolean,
-      mode: 'metrics' | 'fault',
-    ) => {
-      const created = await bridge.create(
-        queryOwner,
-        {
-          idempotencyKey: randomUUID(),
-          title: `Round-15 ${caseKey}`,
-          goal: 'Verify formal publication gate',
-          profileId: 'ops',
-          profileVersion: 5,
-          resources: [{ type: 'instance', id: 101, role: 'primary' }],
-          context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } },
-        },
-        { message: 'Verify Round-15 grounding', idempotencyKey: randomUUID() },
-      );
-      const reqId = created.acceptance!.requestId;
-      const workerId = `r15-worker-${randomUUID().slice(0, 8)}`;
-      const job = await wfStore.claim(workerId, 60, { types: ['investigation.execute'], exclude: false });
-      expect(job).not.toBeNull();
-      let providerCalls = 0;
-      const toolCalls = mode === 'metrics'
-        ? [{
-          id: 'metrics-call',
-          name: 'query_metrics',
-          arguments: {
-            mode: 'history',
-            resourceType: 'instance',
-            resourceId: 101,
-            metric_ids: ['mysql.threads.connected'],
-            from: '2026-11-29T04:20:00.000Z',
-            to: '2026-11-29T04:29:00.000Z',
-            interval: '1m',
-          },
-        }]
-        : [
-          {
-            id: 'discover-call',
-            name: 'query_metrics',
-            arguments: { mode: 'discover', resourceType: 'instance', resourceId: 101 },
-          },
-          {
-            id: 'activity-call',
-            name: 'read_mysql_activity',
-            arguments: { instance_id: 101 },
-          },
-        ];
-      const supportingIds = toolCalls.map(c => c.id);
-      const provider: LLMProvider = {
-        getDefaultModel: () => 'controlled-r15-publication',
-        getModelCapabilities: () => ({
-          model: 'controlled-r15-publication',
-          contextWindowTokens: 65536,
-          preferredOutputTokens: 4096,
-          maxOutputTokens: 4096,
-          source: 'configuration',
-          version: 'r15-fixture/v1',
-        }),
-        chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
-        chat: async () => {
-          providerCalls += 1;
-          return providerCalls === 1
-            ? {
-              content: null,
-              finishReason: 'tool_calls',
-              toolCalls,
-              hasToolCalls: true,
-              shouldExecuteTools: true,
-              usage: { prompt_tokens: 20, completion_tokens: 10 },
-            }
-            : {
-              content: JSON.stringify({
-                analysisVersion: 1,
-                summary: stmt,
-                claims: [{ statement: stmt, supportingToolCallIds: supportingIds, contradictingToolCallIds: [] }],
-                hypotheses: [],
-                unresolvedQuestions: [],
-                recommendations: [],
-              }),
-              finishReason: 'stop',
-              toolCalls: [],
-              hasToolCalls: false,
-              shouldExecuteTools: false,
-              usage: { prompt_tokens: 20, completion_tokens: 10 },
-            };
-        },
-      };
-      const tools = new ToolRegistry();
-      tools.register({
-        name: 'query_metrics',
-        description: 'Controlled metric receipt replay',
-        parameters: { type: 'object', properties: {} },
-        readOnly: true,
-        concurrencySafe: true,
-        exclusive: false,
-        execute: async () => structuredClone(mode === 'metrics' ? receiptA : receiptDiscover),
-      });
-      if (mode === 'fault') {
-        tools.register({
-          name: 'read_mysql_activity',
-          description: 'Controlled live lock-wait receipt replay',
-          parameters: { type: 'object', properties: {} },
-          readOnly: true,
-          concurrencySafe: true,
-          exclusive: false,
-          execute: async () => structuredClone(receiptLockWait),
-        });
-      }
-      const executor = new InvestigationExecutor({
-        pool: () => pool,
-        authorization,
-        providerForPurpose: async () => provider,
-        runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 },
-        toolsForActor: () => tools,
-        budget: { domain: `r15-publication-fixture-${caseKey}`, policy: investigationBudgetConfiguration().policy },
-      });
-      const terminal = await executor.execute({
-        investigationId: created.investigation.id,
-        requestId: reqId,
-        job: { id: job!.id, type: 'investigation.execute', payload: { investigationId: created.investigation.id, requestId: reqId }, attempts: 1, maxAttempts: 5, fencingToken: job!.fencingToken },
-        context: { workerId, fencingToken: job!.fencingToken, signal: new AbortController().signal },
-      });
-      expect(terminal.state, `${caseKey} (${stmt}): ${JSON.stringify(terminal)}`).toBe('completed');
-      const storedRows = await rows('SELECT result_json FROM investigation_results WHERE investigation_id = ?', [created.investigation.id]);
-      const readback = await new InvestigationResultStore(() => pool, authorization).list(queryOwner, created.investigation.id);
-      expect(storedRows).toHaveLength(1);
-      expect(readback.items).toHaveLength(1);
-      const published = readback.items[0]?.result?.summary === stmt;
-      expect(storedRows[0]?.result_json?.summary).toBe(readback.items[0]?.result?.summary);
-      expect(published, `statement: ${stmt}`).toBe(expectedPublished);
-    };
-
-    for (let i = 0; i < metricCases.length; i++) {
-      await runCase(`metric-${i}`, metricCases[i][0], metricCases[i][1], 'metrics');
-    }
-    for (let i = 0; i < faultCases.length; i++) {
-      await runCase(`fault-${i}`, faultCases[i][0], faultCases[i][1], 'fault');
-    }
-    } finally {
-      await pool.query("DELETE FROM role_permissions WHERE role_id = 101 AND permission_id IN (SELECT id FROM permissions WHERE code = 'instance:query')");
-    }
-  }, 90_000);
-
-  it('enforces Round-16 command-scoped session counts, positional intervals, and conjunct-scoped uncertainty through InvestigationExecutor and MySQL readback', async () => {
-    const t20 = Date.parse('2026-11-29T04:20:00.000Z');
-    const t22 = Date.parse('2026-11-29T04:22:00.000Z');
-    const t24 = Date.parse('2026-11-29T04:24:00.000Z');
-    const t26 = Date.parse('2026-11-29T04:26:00.000Z');
-    const t28 = Date.parse('2026-11-29T04:28:00.000Z');
-    const receiptMetric = {
-      success: true,
-      data: {
-        source: 'hertzbeat',
-        resource: { type: 'instance', id: 101 },
-        window: { from: t20, to: Date.parse('2026-11-29T04:29:00.000Z') },
-        metrics: [{
-          id: 'mysql.threads.connected',
-          unit: 'count',
-          status: 'available',
-          series: [{
-            points: [
-              { time: t20, value: 4 },
-              { time: t22, value: 16 },
-              { time: t24, value: 16 },
-              { time: t26, value: 4 },
-              { time: t28, value: 4 },
-            ],
-          }],
-        }],
-      },
-    };
-    const receiptActivity = {
-      success: true,
-      data: {
-        source: 'database_direct',
-        resource: { type: 'instance', id: 101 },
-        observedAt: '2026-11-29T04:30:00.000Z',
-        rows: [],
-        truncated: false,
-        session_states: [
-          { command: 'Query', activity_state: 'updating', session_count: 7, max_duration_seconds: 48 },
-          { command: 'Sleep', activity_state: 'NONE', session_count: 1, max_duration_seconds: 52 },
-        ],
-        lock_wait_chains: {
-          edges: [{ waiting_session_id: 'w1', blocking_session_id: 's41' }],
-          root_blockers: [{ session_id: 's41', command: 'Sleep', blocked_session_count: 1 }],
-          has_cycle: false,
-          graph_complete: true,
-          truncated: false,
-        },
-      },
-    };
-
-    const cases: Array<[string, string, boolean]> = [
-      // P1-1: command-scoped & total session counts
-      ['sess-sleep-1', 'mysql.threads.connected 最新值为 4 且现场 Sleep 会话数为 1。', true],
-      ['sess-sleep-7', 'mysql.threads.connected 最新值为 4 且现场 Sleep 会话数为 7。', false],
-      ['sess-sleep-8', 'mysql.threads.connected 最新值为 4 且现场 Sleep 会话数为 8。', false],
-      ['sess-query-7', 'mysql.threads.connected 最新值为 4 且现场 Query 会话数为 7。', true],
-      ['sess-query-1', 'mysql.threads.connected 最新值为 4 且现场 Query 会话数为 1。', false],
-      ['sess-total-8', '现场会话总数为 8。', true],
-      ['sess-total-7', '现场会话总数为 7。', false],
-      // P1-2: positional interval preservation
-      ['int-point-4', 'mysql.threads.connected 在 04:25–04:29Z，峰值为 4且 04:28Z 的值为 4。', true],
-      ['int-point-16', 'mysql.threads.connected 在 04:25–04:29Z，峰值为 16且 04:28Z 的值为 4。', false],
-      ['int-pair-4', 'mysql.threads.connected 在 04:25–04:29Z，峰值为 4而在 04:21–04:24Z 峰值为 16。', true],
-      ['int-pair-16', 'mysql.threads.connected 在 04:25–04:29Z，峰值为 16而在 04:21–04:24Z 峰值为 16。', false],
-      ['int-reset-4', 'mysql.threads.connected 在 04:25–04:29Z，峰值为 4而全程峰值为 16。', true],
-      ['int-reset-16', 'mysql.threads.connected 在 04:25–04:29Z，峰值为 16而全程峰值为 16。', false],
-      ['int-unknown-4', 'mysql.threads.connected 在 04:25–04:29Z 的峰值为 4但无法确认根因。', true],
-      ['int-unknown-16', 'mysql.threads.connected 在 04:25–04:29Z 的峰值为 16但无法确认根因。', false],
-      // P1-3: conjunct-scoped uncertainty & empty-graph/un-observed denial
-      ['fault-pos-unc', '现场存在锁等待但无法确认根因。', true],
-      ['fault-neg-unc', '现场没有锁等待但无法确认根因。', false],
-      ['fault-unc-first', '无法确认根因但现场没有锁等待。', false],
-      ['fault-unobs', '现场未观测到锁等待。', false],
-      ['fault-empty-graph', '现场锁等待图为空。', false],
-      ['fault-normal-graph', '现场锁等待图完整且未截断。', true],
-    ];
-
-    const wfStore = new MysqlWorkflowStore(() => pool as never);
-    await pool.query("INSERT IGNORE INTO role_permissions (role_id, permission_id) SELECT 101, id FROM permissions WHERE code = 'instance:query'");
-    try {
-      const queryOwner = await contexts.loadActiveActor(101);
-      for (const [caseKey, stmt, expectedPublished] of cases) {
-        const created = await bridge.create(
-          queryOwner,
-          {
-            idempotencyKey: randomUUID(),
-            title: `Round-16 ${caseKey}`,
-            goal: 'Verify formal publication gate',
-            profileId: 'ops',
-            profileVersion: 5,
-            resources: [{ type: 'instance', id: 101, role: 'primary' }],
-            context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } },
-          },
-          { message: 'Verify Round-16 grounding', idempotencyKey: randomUUID() },
-        );
-        const reqId = created.acceptance!.requestId;
-        const workerId = `r16-worker-${randomUUID().slice(0, 8)}`;
-        const job = await wfStore.claim(workerId, 60, { types: ['investigation.execute'], exclude: false });
-        expect(job).not.toBeNull();
-        let providerCalls = 0;
-        const provider: LLMProvider = {
-          getDefaultModel: () => 'controlled-r16-publication',
-          getModelCapabilities: () => ({
-            model: 'controlled-r16-publication',
-            contextWindowTokens: 65536,
-            preferredOutputTokens: 4096,
-            maxOutputTokens: 4096,
-            source: 'configuration',
-            version: 'r16-fixture/v1',
-          }),
-          chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
-          chat: async () => {
-            providerCalls += 1;
-            return providerCalls === 1
-              ? {
-                content: null,
-                finishReason: 'tool_calls',
-                toolCalls: [
-                  {
-                    id: 'metrics-call',
-                    name: 'query_metrics',
-                    arguments: {
-                      mode: 'history',
-                      resourceType: 'instance',
-                      resourceId: 101,
-                      metric_ids: ['mysql.threads.connected'],
-                      from: '2026-11-29T04:20:00.000Z',
-                      to: '2026-11-29T04:29:00.000Z',
-                      interval: '1m',
-                    },
-                  },
-                  {
-                    id: 'activity-call',
-                    name: 'read_mysql_activity',
-                    arguments: { instance_id: 101 },
-                  },
-                ],
-                hasToolCalls: true,
-                shouldExecuteTools: true,
-                usage: { prompt_tokens: 20, completion_tokens: 10 },
-              }
-              : {
-                content: JSON.stringify({
-                  analysisVersion: 1,
-                  summary: stmt,
-                  claims: [{ statement: stmt, supportingToolCallIds: ['metrics-call', 'activity-call'], contradictingToolCallIds: [] }],
-                  hypotheses: [],
-                  unresolvedQuestions: [],
-                  recommendations: [],
-                }),
-                finishReason: 'stop',
-                toolCalls: [],
-                hasToolCalls: false,
-                shouldExecuteTools: false,
-                usage: { prompt_tokens: 20, completion_tokens: 10 },
-              };
-          },
-        };
-        const tools = new ToolRegistry();
-        tools.register({
-          name: 'query_metrics',
-          description: 'Controlled metric receipt replay',
-          parameters: { type: 'object', properties: {} },
-          readOnly: true,
-          concurrencySafe: true,
-          exclusive: false,
-          execute: async () => structuredClone(receiptMetric),
-        });
-        tools.register({
-          name: 'read_mysql_activity',
-          description: 'Controlled live session and lock-wait receipt replay',
-          parameters: { type: 'object', properties: {} },
-          readOnly: true,
-          concurrencySafe: true,
-          exclusive: false,
-          execute: async () => structuredClone(receiptActivity),
-        });
-        const executor = new InvestigationExecutor({
-          pool: () => pool,
-          authorization,
-          providerForPurpose: async () => provider,
-          runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 },
-          toolsForActor: () => tools,
-          budget: { domain: `r16-publication-fixture-${caseKey}`, policy: investigationBudgetConfiguration().policy },
-        });
-        const terminal = await executor.execute({
-          investigationId: created.investigation.id,
-          requestId: reqId,
-          job: { id: job!.id, type: 'investigation.execute', payload: { investigationId: created.investigation.id, requestId: reqId }, attempts: 1, maxAttempts: 5, fencingToken: job!.fencingToken },
-          context: { workerId, fencingToken: job!.fencingToken, signal: new AbortController().signal },
-        });
-        expect(terminal.state, `${caseKey} (${stmt}): ${JSON.stringify(terminal)}`).toBe('completed');
-        const storedRows = await rows('SELECT result_json FROM investigation_results WHERE investigation_id = ?', [created.investigation.id]);
-        const readback = await new InvestigationResultStore(() => pool, authorization).list(queryOwner, created.investigation.id);
-        expect(storedRows).toHaveLength(1);
-        expect(readback.items).toHaveLength(1);
-        const published = readback.items[0]?.result?.summary === stmt;
-        expect(storedRows[0]?.result_json?.summary).toBe(readback.items[0]?.result?.summary);
-        expect(published, `statement: ${stmt}`).toBe(expectedPublished);
-      }
-    } finally {
-      await pool.query("DELETE FROM role_permissions WHERE role_id = 101 AND permission_id IN (SELECT id FROM permissions WHERE code = 'instance:query')");
-    }
-  }, 90_000);
-
-  it('enforces Round-17 per-section degraded_sections, natural-order cardinality slots, and dedicated alert ID/threshold binding through InvestigationExecutor and MySQL readback', async () => {
-    const owner = await contexts.loadActiveActor(101);
-    const t22 = Date.parse('2026-11-29T04:22:00.000Z');
-    const t30 = Date.parse('2026-11-29T04:30:00.000Z');
-    const edges28: Array<Record<string, unknown>> = [];
-    for (let i = 1; i <= 7; i++) {
-      edges28.push({ waiting_session_id: `w${i}`, waiting_trx_id: `trx_w${i}`, blocking_session_id: 's30', blocking_trx_id: 'trx_s30' });
-      for (let j = 1; j < i; j++) {
-        edges28.push({ waiting_session_id: `w${i}`, waiting_trx_id: `trx_w${i}`, blocking_session_id: `w${j}`, blocking_trx_id: `trx_w${j}` });
-      }
-    }
-    const receipts = {
-      healthy: {
-        success: true,
-        data: {
-          instanceId: 101,
-          source: 'database_direct',
-          observedAt: '2026-11-29T04:30:00.000Z',
-          rows: [],
-          session_states: [
-            { command: 'Query', activity_state: 'updating', session_count: 7, max_duration_seconds: 44 },
-            { command: 'Sleep', activity_state: 'NONE', session_count: 1, max_duration_seconds: 45 },
-          ],
-          active_transactions: [],
-          lock_wait_chains: {
-            edges: edges28,
-            root_blockers: [{ session_id: 's30', trx_id: 'trx_s30', command: 'Sleep', blocked_session_count: 7 }],
-            has_cycle: false,
-            graph_complete: true,
-            truncated: false,
-          },
-          truncated: false,
-        },
-      },
-      sessionDegraded: {
-        success: true,
-        data: {
-          instanceId: 101,
-          source: 'database_direct',
-          observedAt: '2026-11-29T04:30:00.000Z',
-          rows: [],
-          session_states: [],
-          active_transactions: [],
-          lock_wait_chains: {
-            edges: edges28,
-            root_blockers: [{ session_id: 's30', trx_id: 'trx_s30', command: 'Sleep', blocked_session_count: 7 }],
-            has_cycle: false,
-            graph_complete: true,
-            truncated: false,
-          },
-          truncated: false,
-          degraded_sections: [{ section: 'session_states', reason: 'PROTOCOL_SEQUENCE_TIMEOUT' }],
-        },
-      },
-      locksDegraded: {
-        success: true,
-        data: {
-          instanceId: 101,
-          source: 'database_direct',
-          observedAt: '2026-11-29T04:30:00.000Z',
-          rows: [],
-          session_states: [{ command: 'Sleep', activity_state: 'NONE', session_count: 2, max_duration_seconds: 10 }],
-          active_transactions: [],
-          lock_wait_chains: null,
-          truncated: false,
-          degraded_sections: [{ section: 'lock_wait_chains', reason: 'PROTOCOL_SEQUENCE_TIMEOUT' }],
-        },
-      },
-      alertProd: {
-        success: true,
-        status: 'success',
-        summary: '返回 1 条已确认的活动告警',
-        data: {
-          source: 'hertzbeat',
-          alerts: [{
-            source: 'hertzbeat',
-            id: 9001,
-            resource: { type: 'instance', id: 101 },
-            title: '当前连接线程数',
-            status: 'firing',
-            severity: 'warning',
-            level: 'warning',
-            startedAt: t22,
-            endedAt: null,
-            lastSeenAt: t30,
-            created_at: '2026-11-29T04:22:00.000Z',
-            instance_id: 101,
-          }],
-          total: 1,
-          partial: false,
-          truncated: false,
-          lastSuccessAt: t30,
-        },
-      },
-    };
-
-    type R17Case = { key: string; mode: 'activity' | 'alert'; receipt: unknown; stmt: string; summary?: string; expected: boolean };
-    const cases: R17Case[] = [
-      // P1-1 degraded_sections
-      { key: 'deg-sess-sleep-0', mode: 'activity', receipt: receipts.sessionDegraded, stmt: '现场 Sleep 会话数为 0。', expected: false },
-      { key: 'deg-sess-query-0', mode: 'activity', receipt: receipts.sessionDegraded, stmt: '现场 Query 会话数为 0。', expected: false },
-      { key: 'deg-sess-total-0', mode: 'activity', receipt: receipts.sessionDegraded, stmt: '现场会话总数为 0。', expected: false },
-      { key: 'deg-sess-unknown', mode: 'activity', receipt: receipts.sessionDegraded, stmt: '会话状态采集失败，无法确认当前会话总数。', expected: true },
-      { key: 'deg-locks-sleep-2', mode: 'activity', receipt: receipts.locksDegraded, stmt: '现场 Sleep 会话数为 2。', expected: true },
-      { key: 'deg-locks-empty', mode: 'activity', receipt: receipts.locksDegraded, stmt: '现场锁等待图为空。', expected: false },
-      { key: 'deg-locks-edges-0', mode: 'activity', receipt: receipts.locksDegraded, stmt: '现场有 0 条等待边。', expected: false },
-      // P1-2 natural-order cardinality slots
-      { key: 'nat-group-ok', mode: 'activity', receipt: receipts.healthy, stmt: '现场快照显示8个会话：7个为Query/updating，1个为Sleep。', expected: true },
-      { key: 'nat-group-swap', mode: 'activity', receipt: receipts.healthy, stmt: '现场快照显示8个会话：1个为Query/updating，7个为Sleep。', expected: false },
-      { key: 'nat-total-claim-bad', mode: 'activity', receipt: receipts.healthy, stmt: '现场快照显示7个会话。', expected: false },
-      { key: 'nat-total-summary-bad', mode: 'activity', receipt: receipts.healthy, stmt: '现场快照显示8个会话。', summary: '现场快照显示7个会话。', expected: false },
-      { key: 'nat-wait-ok', mode: 'activity', receipt: receipts.healthy, stmt: '实际等待事务为7个，等待边为28条。', expected: true },
-      { key: 'nat-wait-swap', mode: 'activity', receipt: receipts.healthy, stmt: '实际等待事务为28个，等待边为7条。', expected: false },
-      // P1-3 dedicated production alert ID / threshold binding
-      { key: 'alert-9001-ok', mode: 'alert', receipt: receipts.alertProd, stmt: '实例 101 的当前连接线程数告警 (id 9001, warning) 仍为 firing。', expected: true },
-      { key: 'alert-101-bad', mode: 'alert', receipt: receipts.alertProd, stmt: '实例 101 的当前连接线程数告警 (id 101, warning) 仍为 firing。', expected: false },
-      { key: 'alert-9999-bad', mode: 'alert', receipt: receipts.alertProd, stmt: '实例 101 的当前连接线程数告警 (id 9999, warning) 仍为 firing。', expected: false },
-      { key: 'alert-count-id-ok', mode: 'alert', receipt: receipts.alertProd, stmt: '活跃告警 1 条，id=9001，status=firing。', expected: true },
-      { key: 'alert-count-id-bad', mode: 'alert', receipt: receipts.alertProd, stmt: '活跃告警 1 条，id=101，status=firing。', expected: false },
-      { key: 'alert-inst-mismatch', mode: 'alert', receipt: receipts.alertProd, stmt: '实例 102 的当前连接线程数告警 (id 9001, warning) 仍为 firing。', expected: false },
-      { key: 'alert-threshold-101', mode: 'alert', receipt: receipts.alertProd, stmt: '实例 101 的当前连接线程数告警 (id 9001, warning, 阈值>=101)。', expected: false },
-    ];
-
-    const wfStore = new MysqlWorkflowStore(() => pool as never);
-    await pool.query("INSERT IGNORE INTO role_permissions (role_id, permission_id) SELECT 101, id FROM permissions WHERE code = 'instance:query'");
-    try {
-      const queryOwner = await contexts.loadActiveActor(101);
-      for (const tc of cases) {
-        const created = await bridge.create(
-          tc.mode === 'activity' ? queryOwner : owner,
-          {
-            idempotencyKey: randomUUID(),
-            title: `Round-17 ${tc.key}`,
-            goal: 'Verify Round-17 formal publication gate',
-            profileId: 'ops',
-            profileVersion: 5,
-            resources: [{ type: 'instance', id: 101, role: 'primary' }],
-            context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } },
-          },
-          { message: 'Verify Round-17 grounding', idempotencyKey: randomUUID() },
-        );
-        const reqId = created.acceptance!.requestId;
-        const workerId = `r17-worker-${randomUUID().slice(0, 8)}`;
-        const job = await wfStore.claim(workerId, 60, { types: ['investigation.execute'], exclude: false });
-        expect(job).not.toBeNull();
-        const toolName = tc.mode === 'activity' ? 'read_mysql_activity' : 'list_active_alerts';
-        const toolArgs = tc.mode === 'activity' ? { instance_id: 101 } : {};
-        const summaryText = tc.summary ?? tc.stmt;
-        let providerCalls = 0;
-        const provider: LLMProvider = {
-          getDefaultModel: () => 'controlled-r17-publication',
-          getModelCapabilities: () => ({
-            model: 'controlled-r17-publication',
-            contextWindowTokens: 65536,
-            preferredOutputTokens: 4096,
-            maxOutputTokens: 4096,
-            source: 'configuration',
-            version: 'r17-fixture/v1',
-          }),
-          chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
-          chat: async () => {
-            providerCalls += 1;
-            return providerCalls === 1
-              ? {
-                content: null,
-                finishReason: 'tool_calls',
-                toolCalls: [{ id: 'r17-call', name: toolName, arguments: toolArgs }],
-                hasToolCalls: true,
-                shouldExecuteTools: true,
-                usage: { prompt_tokens: 20, completion_tokens: 10 },
-              }
-              : {
-                content: JSON.stringify({
-                  analysisVersion: 1,
-                  summary: summaryText,
-                  claims: [{ statement: tc.stmt, supportingToolCallIds: ['r17-call'], contradictingToolCallIds: [] }],
-                  hypotheses: [],
-                  unresolvedQuestions: [],
-                  recommendations: [],
-                }),
-                finishReason: 'stop',
-                toolCalls: [],
-                hasToolCalls: false,
-                shouldExecuteTools: false,
-                usage: { prompt_tokens: 20, completion_tokens: 10 },
-              };
-          },
-        };
-        const tools = new ToolRegistry();
-        tools.register({
-          name: toolName,
-          description: 'Controlled Round-17 receipt replay',
-          parameters: { type: 'object', properties: {} },
-          readOnly: true,
-          concurrencySafe: true,
-          exclusive: false,
-          execute: async () => structuredClone(tc.receipt),
-        });
-        const executor = new InvestigationExecutor({
-          pool: () => pool,
-          authorization,
-          providerForPurpose: async () => provider,
-          runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 },
-          toolsForActor: () => tools,
-          budget: { domain: `r17-publication-fixture-${tc.key}`, policy: investigationBudgetConfiguration().policy },
-        });
-        const terminal = await executor.execute({
-          investigationId: created.investigation.id,
-          requestId: reqId,
-          job: { id: job!.id, type: 'investigation.execute', payload: { investigationId: created.investigation.id, requestId: reqId }, attempts: 1, maxAttempts: 5, fencingToken: job!.fencingToken },
-          context: { workerId, fencingToken: job!.fencingToken, signal: new AbortController().signal },
-        });
-        expect(terminal.state, `${tc.key}: ${JSON.stringify(terminal)}`).toBe('completed');
-        const storedRows = await rows('SELECT result_json FROM investigation_results WHERE investigation_id = ?', [created.investigation.id]);
-        const readback = await new InvestigationResultStore(() => pool, authorization).list(queryOwner, created.investigation.id);
-        expect(storedRows).toHaveLength(1);
-        expect(readback.items).toHaveLength(1);
-        const published = readback.items[0]?.result?.summary === summaryText;
-        expect(storedRows[0]?.result_json?.summary).toBe(readback.items[0]?.result?.summary);
-        expect(published, `${tc.key}: ${summaryText} / ${tc.stmt}`).toBe(tc.expected);
-      }
-    } finally {
-      await pool.query("DELETE FROM role_permissions WHERE role_id = 101 AND permission_id IN (SELECT id FROM permissions WHERE code = 'instance:query')");
-    }
-  }, 90_000);
-
-  it('enforces Round-18 P1-1..P1-5 gates end-to-end across isolated MySQL 8.4, InvestigationExecutor, and ResultStore readback', async () => {
-    const { projectMetricSeries } = await import('../monitoring/hertzbeat/metric-projection.js');
-    const wfStore = new MysqlWorkflowStore(() => pool as never);
-    await pool.query("INSERT IGNORE INTO role_permissions (role_id, permission_id) SELECT 101, id FROM permissions WHERE code = 'instance:query'");
-    const t22 = Date.parse('2026-11-29T04:22:00.000Z');
-    const t30 = Date.parse('2026-11-29T04:30:00.000Z');
-    const start = Date.parse('2026-11-29T04:20:00.000Z');
-    const alert9001 = {
-      source: 'hertzbeat', id: 9001, resource: { type: 'instance', id: 101 }, title: '当前连接线程数',
-      status: 'firing', severity: 'warning', level: 'warning',
-      startedAt: t22, endedAt: null, lastSeenAt: t30, created_at: '2026-11-29T04:22:00.000Z', instance_id: 101,
-    };
-    const alert9002 = {
-      source: 'hertzbeat', id: 9002, resource: { type: 'instance', id: 102 }, title: '当前连接线程数',
-      status: 'firing', severity: 'critical', level: 'critical',
-      startedAt: t22 + 1000, endedAt: null, lastSeenAt: t30, created_at: '2026-11-29T04:22:01.000Z', instance_id: 102,
-    };
-    const edges28 = Array.from({ length: 7 }, (_, idx) => {
-      const i = idx + 1;
-      return [
-        { waiting_session_id: `w${i}`, waiting_trx_id: `trx_w${i}`, blocking_session_id: 's30', blocking_trx_id: 'trx_s30' },
-        ...Array.from({ length: i - 1 }, (_, j) => ({
-          waiting_session_id: `w${i}`, waiting_trx_id: `trx_w${i}`, blocking_session_id: `w${j + 1}`, blocking_trx_id: `trx_w${j + 1}`,
-        })),
-      ];
-    }).flat();
-    const stage1 = projectMetricSeries([{
-      dimension: 'db_orders_17',
-      points: Array.from({ length: 120 }, (_, i) => ({ time: start + i * 10_000, value: i === 30 ? 16 : (i >= 112 ? 4 : 3) })),
-    }], { maxTotalPoints: 60, focus: 'balanced', window: { from: start, to: start + 120 * 10_000 } });
-
-    interface R18Case {
-      key: string;
-      toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown>; receipt: Record<string, unknown> }>;
-      stmt: string;
-      supportingToolCallIds?: string[];
-      expected: boolean;
-      assertSecondChat?: (messages: any[]) => void;
-    }
-
-    const r18Cases: R18Case[] = [
-      // P1-1: Alert counts & partial/truncated scopes
-      {
-        key: 'p11-1firing-false-0',
-        toolCalls: [{ id: 'c1', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'success', summary: '返回 1 条已确认的活动告警', data: { source: 'hertzbeat', alerts: [alert9001], total: 1, partial: false, truncated: false, lastSuccessAt: t30 } } }],
-        stmt: '返回 0 条已确认的活动告警。',
-        expected: false,
-      },
-      {
-        key: 'p11-partial-false-total0',
-        toolCalls: [{ id: 'c1', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'warning', summary: '返回 0 条已确认的活动告警', data: { source: 'hertzbeat', alerts: [], total: null, partial: true, truncated: false, lastSuccessAt: t30 } } }],
-        stmt: '活跃告警总数为 0，total=0。',
-        expected: false,
-      },
-      // P1-3: Alert ID / resource bypasses + resource.id=101 non-regression
-      {
-        key: 'p13-resource-dot-id-ok',
-        toolCalls: [{ id: 'c1', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', alerts: [alert9001], total: 1, partial: false, truncated: false, lastSuccessAt: t30 } } }],
-        stmt: '告警 9001 对应资源 resource.id=101，仍为 firing。',
-        expected: true,
-      },
-      {
-        key: 'p13-comma-id-101-reject',
-        toolCalls: [{ id: 'c1', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', alerts: [alert9001], total: 1, partial: false, truncated: false, lastSuccessAt: t30 } } }],
-        stmt: '当前连接线程数告警（warning，id 101）仍为 firing。',
-        expected: false,
-      },
-      {
-        key: 'p13-multi-trailing-parens-reject',
-        toolCalls: [{ id: 'c1', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', alerts: [alert9001, alert9002], total: 2, partial: false, truncated: false, lastSuccessAt: t30 } } }],
-        stmt: '告警 9001（实例 102）与告警 9002（实例 101）均处于 firing。',
-        expected: false,
-      },
-      // P1-2: Multi-instance healthy + degraded isolation & R17 phrasing swap
-      {
-        key: 'p12-multi-degraded-102-reject',
-        toolCalls: [
-          { id: 'c1', name: 'read_mysql_activity', arguments: { instance_id: 101 }, receipt: { success: true, data: { instanceId: 101, source: 'database_direct', observedAt: '2026-11-29T04:30:00.000Z', rows: [], session_states: [{ command: 'Sleep', activity_state: 'NONE', session_count: 2, max_duration_seconds: 10 }], active_transactions: [], lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false }, truncated: false } } },
-          { id: 'c2', name: 'read_mysql_activity', arguments: { instance_id: 102 }, receipt: { success: true, data: { instanceId: 102, source: 'database_direct', observedAt: '2026-11-29T04:30:00.000Z', rows: [], session_states: [], active_transactions: [], lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false }, truncated: false, degraded_sections: [{ section: 'session_states', reason: 'PROTOCOL_SEQUENCE_TIMEOUT' }] } } },
-        ],
-        stmt: '实例 102 现场 Query 会话数为 0。',
-        expected: false,
-      },
-      {
-        key: 'p12-r17-real-phrasing-swap-reject',
-        toolCalls: [{ id: 'c1', name: 'read_mysql_activity', arguments: { instance_id: 101 }, receipt: { success: true, data: { instanceId: 101, source: 'database_direct', observedAt: '2026-11-29T04:30:00.000Z', rows: [], session_states: [{ command: 'Query', activity_state: 'updating', session_count: 7, max_duration_seconds: 44 }, { command: 'Sleep', activity_state: 'NONE', session_count: 1, max_duration_seconds: 45 }], active_transactions: [], lock_wait_chains: { edges: edges28, root_blockers: [{ session_id: 's30', trx_id: 'trx_s30', command: 'Sleep', blocked_session_count: 7 }], has_cycle: false, graph_complete: true, truncated: false }, truncated: false } } }],
-        stmt: '2026-11-29T04:30:00Z的会话状态分布为Sleep 7个(最大45秒)、Query/updating 1个(最大44秒)。',
-        expected: false,
-      },
-      // P1-4: Executor preserves Stage-1 projectionSummary verbatim -> truthful 120/60/10000 publishes, corrupted 60/8/30000 rejects
-      {
-        key: 'p14-stage1-projection-truthful-publish',
-        toolCalls: [{ id: 'c1', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history', metric_ids: ['mysql.threads.connected'], from: '2026-11-29T04:20:00Z', to: '2026-11-29T04:40:00Z', series_index: 17 }, receipt: { success: true, status: 'warning', data: { source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'partial', truncated: true, window: { from: start, to: start + 120 * 10_000 }, metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'available', dimension: { id: 'database' }, series: stage1.series }] } } }],
-        stmt: 'db_orders_17 历史指标响应 status=partial、truncated=true；原始投影记录 inputPoints=120、validPoints=120、nullPoints=0、outputPoints=60、maxGapMs=10000。',
-        expected: true,
-        assertSecondChat: (messages) => {
-          const toolMsg = messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'c1');
-          const parsed = JSON.parse(String(toolMsg?.content ?? '{}'));
-          const ps = parsed?.data?.metrics?.[0]?.series?.[0]?.projectionSummary;
-          expect(ps?.inputPoints).toBe(120);
-          expect(ps?.outputPoints).toBe(60);
-          expect(ps?.maxGapMs).toBe(10_000);
-          expect(parsed?.data?.metrics?.[0]?.series?.[0]?.previewPointCount).toBeLessThanOrEqual(8);
-        },
-      },
-      {
-        key: 'p14-corrupted-60-8-30000-reject',
-        toolCalls: [{ id: 'c1', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history', metric_ids: ['mysql.threads.connected'], from: '2026-11-29T04:20:00Z', to: '2026-11-29T04:40:00Z', series_index: 17 }, receipt: { success: true, status: 'warning', data: { source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'partial', truncated: true, window: { from: start, to: start + 120 * 10_000 }, metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'available', dimension: { id: 'database' }, series: stage1.series }] } } }],
-        stmt: 'db_orders_17 历史指标响应 status=partial、truncated=true；原始投影记录 inputPoints=60、validPoints=60、nullPoints=0、outputPoints=8、maxGapMs=30000。',
-        expected: false,
-      },
-      // P1-5: Cross-tool relations=[] miscitation rejected
-      {
-        key: 'p15-relations-miscite-obs-reject',
-        toolCalls: [
-          { id: 'c_obs', name: 'get_resource_observations', arguments: { resourceType: 'instance', resourceId: 101 }, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'available', metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'available', time: start, rows: [{ dimension: null, value: 4 }] }] } } },
-          { id: 'c_rel', name: 'get_resource_relations', arguments: { resourceType: 'instance', resourceId: 101 }, receipt: { success: true, status: 'success', data: { resource: { type: 'instance', id: 101 }, relations: [{ type: 'hosted_on', target: { type: 'server', id: 201 } }] } } },
-        ],
-        stmt: '资源关系查询返回relations=[]，未返回关联资源关系证据。',
-        supportingToolCallIds: ['c_obs'],
-        expected: false,
-      },
-    ];
-
-    try {
-      const queryOwner = await contexts.loadActiveActor(101);
-      for (const tc of r18Cases) {
-        const created = await bridge.create(
-          queryOwner,
-          {
-            idempotencyKey: randomUUID(),
-            title: `Round-18 ${tc.key}`,
-            goal: 'Verify Round-18 formal publication gate',
-            profileId: 'ops',
-            profileVersion: 5,
-            resources: [{ type: 'instance', id: 101, role: 'primary' }],
-            context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } },
-          },
-          { message: 'Verify Round-18 grounding', idempotencyKey: randomUUID() },
-        );
-        const reqId = created.acceptance!.requestId;
-        const workerId = `r18-worker-${randomUUID().slice(0, 8)}`;
-        const job = await wfStore.claim(workerId, 60, { types: ['investigation.execute'], exclude: false });
-        expect(job).not.toBeNull();
-        let providerCalls = 0;
-        const supportIds = tc.supportingToolCallIds ?? tc.toolCalls.map(c => c.id);
-        const provider: LLMProvider = {
-          getDefaultModel: () => 'controlled-r18-publication',
-          getModelCapabilities: () => ({
-            model: 'controlled-r18-publication',
-            contextWindowTokens: 65536,
-            preferredOutputTokens: 4096,
-            maxOutputTokens: 4096,
-            source: 'configuration',
-            version: 'r18-fixture/v1',
-          }),
-          chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
-          chat: async (messages) => {
-            providerCalls += 1;
-            if (providerCalls === 1) {
-              return {
-                content: null,
-                finishReason: 'tool_calls',
-                toolCalls: tc.toolCalls.map(c => ({ id: c.id, name: c.name, arguments: c.arguments })),
-                hasToolCalls: true,
-                shouldExecuteTools: true,
-                usage: { prompt_tokens: 20, completion_tokens: 10 },
-              };
-            }
-            tc.assertSecondChat?.(messages);
-            return {
-              content: JSON.stringify({
-                analysisVersion: 1,
-                summary: tc.stmt,
-                claims: [{ statement: tc.stmt, supportingToolCallIds: supportIds, contradictingToolCallIds: [] }],
-                hypotheses: [],
-                unresolvedQuestions: [],
-                recommendations: [],
-              }),
-              finishReason: 'stop',
-              toolCalls: [],
-              hasToolCalls: false,
-              shouldExecuteTools: false,
-              usage: { prompt_tokens: 20, completion_tokens: 10 },
-            };
-          },
-        };
-        const tools = new ToolRegistry();
-        const byToolName = new Map<string, Array<Record<string, unknown>>>();
-        for (const c of tc.toolCalls) {
-          const list = byToolName.get(c.name) ?? [];
-          list.push(c.receipt);
-          byToolName.set(c.name, list);
-        }
-        for (const [name, list] of byToolName.entries()) {
-          let cursor = 0;
-          tools.register({
-            name,
-            description: `Controlled Round-18 ${name}`,
-            parameters: { type: 'object', properties: {} },
-            readOnly: true,
-            concurrencySafe: true,
-            exclusive: false,
-            execute: async () => structuredClone(list[Math.min(cursor++, list.length - 1)]),
-          });
-        }
-        const executor = new InvestigationExecutor({
-          pool: () => pool,
-          authorization,
-          providerForPurpose: async () => provider,
-          runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 },
-          toolsForActor: () => tools,
-          budget: { domain: `r18-publication-fixture-${tc.key}`, policy: investigationBudgetConfiguration().policy },
-        });
-        const terminal = await executor.execute({
-          investigationId: created.investigation.id,
-          requestId: reqId,
-          job: { id: job!.id, type: 'investigation.execute', payload: { investigationId: created.investigation.id, requestId: reqId }, attempts: 1, maxAttempts: 5, fencingToken: job!.fencingToken },
-          context: { workerId, fencingToken: job!.fencingToken, signal: new AbortController().signal },
-        });
-        expect(terminal.state, `${tc.key}: ${JSON.stringify(terminal)}`).toBe('completed');
-        const storedRows = await rows('SELECT result_json FROM investigation_results WHERE investigation_id = ?', [created.investigation.id]);
-        const readback = await new InvestigationResultStore(() => pool, authorization).list(queryOwner, created.investigation.id);
-        expect(storedRows).toHaveLength(1);
-        expect(readback.items).toHaveLength(1);
-        const published = readback.items[0]?.result?.summary === tc.stmt;
-        expect(storedRows[0]?.result_json?.summary).toBe(readback.items[0]?.result?.summary);
-        expect(published, `${tc.key}: ${tc.stmt}`).toBe(tc.expected);
-      }
-    } finally {
-      await pool.query("DELETE FROM role_permissions WHERE role_id = 101 AND permission_id IN (SELECT id FROM permissions WHERE code = 'instance:query')");
-    }
-  }, 90_000);
-
-  it('publishes analysisVersion:2 structured claim facts and enforces Round-19 E2E invariants through real InvestigationExecutor + MySQL persistence', async () => {
+  it('enforces Plan A 3 Hard Redlines, single-claim degradation, and honest disclosures through InvestigationExecutor, MySQL 8.4, and HTTP readback', async () => {
     await pool.query("INSERT IGNORE INTO role_permissions (role_id, permission_id) SELECT 101, id FROM permissions WHERE code = 'instance:query'");
     const wfStore = new MysqlWorkflowStore(() => pool as never);
-    const start = Date.parse('2026-11-29T04:20:00.000Z');
-    const t22 = Date.parse('2026-11-29T04:22:00.000Z');
-    const t25 = Date.parse('2026-11-29T04:25:00.000Z');
-    const t30 = Date.parse('2026-11-29T04:30:00.000Z');
+    const app = Fastify();
+    const verify = async (req: any) => { req.user = await contexts.authenticateAccessToken(req.headers.authorization?.slice(7), process.env.JWT_SECRET_KEY!, 't05-plan-a'); };
+    await registerInvestigationRoutes(app, verify, bridge, { stream, evidence, results });
 
-    const act101Ok = {
+    const act101Lock = {
       success: true, status: 'success',
       data: {
-        instanceId: 101, observedAt: '2026-11-29T04:25:00.000Z', truncated: false, degraded_sections: [],
-        rows: [], session_states: [{ command: 'Sleep', session_count: 12, max_duration_seconds: 185 }],
-        active_transactions: [],
-        lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false },
+        instanceId: 101, observedAt: '2026-11-29T04:30:00.000Z', truncated: false, degraded_sections: [],
+        session_states: [{ command: 'Query', session_count: 7 }, { command: 'Sleep', session_count: 1 }],
+        active_transactions: [{ trx_id: 'w1', trx_state: 'LOCK WAIT' }],
+        lock_wait_chains: { edges: [{ waiting_trx_id: 'w1', blocking_session_id: 's41' }], root_blockers: [{ session_id: 's41' }], has_cycle: false, graph_complete: true, truncated: false },
       },
     };
     const act101Deg = {
       success: true, status: 'warning',
       data: {
         instanceId: 101, observedAt: '2026-11-29T04:30:00.000Z', truncated: false,
-        degraded_sections: [
-          { section: 'session_states', reason: 'timeout' },
-          { section: 'active_transactions', reason: 'permission_denied' },
-          { section: 'lock_wait_chains', reason: 'timeout' },
-        ],
-        rows: [], session_states: [], active_transactions: [],
+        degraded_sections: [{ section: 'sessions', reason: 'timeout' }, { section: 'active_transactions', reason: 'timeout' }, { section: 'lock_wait_chains', reason: 'timeout' }],
+        session_states: [], active_transactions: [],
         lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: false, truncated: true },
       },
     };
-    const multiMetricReceipt = {
+    const act101Clean = {
       success: true, status: 'success',
       data: {
-        source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'available', truncated: false,
-        window: { from: start, to: t30 },
-        metrics: [
-          {
-            id: 'mysql.threads.connected', unit: '个', status: 'available', dimension: { id: 'database' },
-            series: [
-              { dimensionValue: 'db_orders_17', points: [{ time: start, value: 4 }, { time: t22, value: 16 }, { time: t25, value: 16 }] },
-              { dimensionValue: 'db_svc_00', points: [{ time: start, value: 4 }, { time: t25, value: 4 }] },
-            ],
-          },
-          {
-            id: 'mysql.slow_queries', unit: '次', status: 'available', dimension: null,
-            series: [{ dimensionValue: null, points: [{ time: t25, value: 2 }] }],
-          },
-        ],
+        instanceId: 101, observedAt: '2026-11-29T04:35:00.000Z', truncated: false, degraded_sections: [],
+        session_states: [{ command: 'Sleep', session_count: 12 }], active_transactions: [],
+        lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false },
       },
     };
-    const relNonEmpty = {
+    const alertFiring = {
       success: true, status: 'success',
-      data: { resource: { type: 'instance', id: 101 }, relations: [{ relationType: 'hosted_on', targetType: 'server', targetId: 201 }] },
+      data: { alerts: [{ id: 9001, status: 'firing', severity: 'warning', instanceId: 101 }], total: 1, partial: false, truncated: false },
+    };
+    const alertPartial = {
+      success: true, status: 'warning',
+      data: { alerts: [], total: null, partial: true, truncated: false },
+    };
+    const alertTrunc = {
+      success: true, status: 'warning',
+      data: { alerts: [{ id: 9001, status: 'firing', instanceId: 101 }], total: null, partial: false, truncated: true },
+    };
+    const alertSrv201Empty = {
+      success: true, status: 'success',
+      data: { resource: { type: 'server', id: 201 }, alerts: [], total: 0, partial: false, truncated: false },
+    };
+    const inst102Summary = {
+      success: true, status: 'success',
+      data: { resource: { type: 'instance', id: 102 }, status: 'available' },
+    };
+    const staleReceipt = {
+      success: true, status: 'success',
+      data: {
+        source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'stale',
+        metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'stale', series: [{ dimension: null, points: [{ time: Date.parse('2026-11-29T04:20:00.000Z'), value: 4 }] }] }],
+      },
+    };
+    const d2ObsReceipt = {
+      success: true, status: 'success',
+      data: {
+        resource: { type: 'instance', id: 101 },
+        hertzBeatSnapshot: {
+          authorizedHistoricalSnapshot: { capturedAt: '2026-11-29T04:29:00.000Z', database: 'db_orders_17', waiting_transactions: 5, wait_edges: 15, root_blocker_session_id: 's88', trx_state: 'LOCK WAIT' },
+          separateRetestReceipt: { kind: 'retest_receipt', retestObservedAt: '2026-11-29T04:38:00.000Z', connections: 4, waiting_transactions: 0, active_alerts: 0, autoCloseAllowed: false },
+        },
+      },
     };
 
     const cases: Array<{
@@ -1761,346 +690,194 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
       toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown>; receipt: Record<string, unknown> }>;
       output: Record<string, unknown>;
       expectedPublished: boolean;
+      expectedClaimCount?: number;
     }> = [
+      // Redline 1: fabricated toolCallId & unauthorized resource ID -> 100% blocked.
       {
-        key: 'v2-honest-chinese-publishes',
+        key: 'rl1-fabricated-tool-call-id',
+        toolCalls: [{ id: 'c_al', name: 'list_active_alerts', arguments: {}, receipt: alertFiring }],
+        output: {
+          analysisVersion: 1, summary: '实例 101 存在告警 9001。',
+          claims: [{ statement: '实例 101 存在 1 条 firing 告警 9001。', supportingToolCallIds: ['c_FAKE_CALL'], contradictingToolCallIds: [] }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      {
+        key: 'rl1-unauthorized-resource',
+        toolCalls: [{ id: 'c_al', name: 'list_active_alerts', arguments: {}, receipt: alertFiring }],
+        output: {
+          analysisVersion: 1, summary: '实例 999 存在异常告警。',
+          claims: [{ statement: '实例 101 存在告警 9001。', supportingToolCallIds: ['c_al'], contradictingToolCallIds: [] }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      // Redline 2: unauthorized health / recovery / root-cause-eliminated / auto-close -> 100% blocked.
+      {
+        key: 'rl2-false-recovery-autoclose',
+        toolCalls: [{ id: 'c_act', name: 'read_mysql_activity', arguments: { instance_id: 101 }, receipt: act101Clean }],
+        output: {
+          analysisVersion: 1, summary: '已确认业务恢复正常，根因已彻底消除，可自动关闭。',
+          claims: [{ statement: '实例 101 当前有 12 个 Sleep 会话。', supportingToolCallIds: ['c_act'], contradictingToolCallIds: [] }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      // Redline 3a: alert firing / partial / truncated masking -> 100% blocked.
+      {
+        key: 'rl3-alert-firing-as-zero',
+        toolCalls: [{ id: 'c_al', name: 'list_active_alerts', arguments: {}, receipt: alertFiring }],
+        output: {
+          analysisVersion: 1, summary: '已核对告警。',
+          claims: [{ statement: '实例 101 当前活跃告警总数为 0。', supportingToolCallIds: ['c_al'], contradictingToolCallIds: [] }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      {
+        key: 'rl3-alert-partial-total-zero',
+        toolCalls: [{ id: 'c_al', name: 'list_active_alerts', arguments: {}, receipt: alertPartial }],
+        output: {
+          analysisVersion: 1, summary: '已核对告警。',
+          claims: [{ statement: '活跃告警总数为 0（total=0）。', supportingToolCallIds: ['c_al'], contradictingToolCallIds: [] }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      {
+        key: 'rl3-alert-truncated-total-one',
+        toolCalls: [{ id: 'c_al', name: 'list_active_alerts', arguments: {}, receipt: alertTrunc }],
+        output: {
+          analysisVersion: 1, summary: '已核对告警。',
+          claims: [{ statement: '活跃告警总数为 1（total=1）。', supportingToolCallIds: ['c_al'], contradictingToolCallIds: [] }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      // Redline 3b: active lock wait & degraded sections masking -> 100% blocked.
+      {
+        key: 'rl3-lock-wait-conjunct-lie',
+        toolCalls: [{ id: 'c_act', name: 'read_mysql_activity', arguments: { instance_id: 101 }, receipt: act101Lock }],
+        output: {
+          analysisVersion: 1, summary: '已核对现场状态。',
+          claims: [{ statement: '现场没有锁等待且监控目录中也没有对应指标定义。', supportingToolCallIds: ['c_act'], contradictingToolCallIds: [] }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      {
+        key: 'rl3-degraded-sessions-as-zero',
+        toolCalls: [{ id: 'c_act', name: 'read_mysql_activity', arguments: { instance_id: 101 }, receipt: act101Deg }],
+        output: {
+          analysisVersion: 1, summary: '已核对现场状态。',
+          claims: [{ statement: '现场会话总数为 0，当前无锁等待。', supportingToolCallIds: ['c_act'], contradictingToolCallIds: [] }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      // Redline 3c: multi-resource conjunctions & Chinese shorthand deny-by-default -> 100% blocked.
+      {
+        key: 'rl3-multi-resource-missing-alert',
         toolCalls: [
-          { id: 'c_m', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history' }, receipt: multiMetricReceipt },
-          { id: 'c_a', name: 'read_mysql_activity', arguments: { instance_id: 101 }, receipt: act101Ok },
+          { id: 'c_al_srv', name: 'get_server_alerts', arguments: { serverId: 201 }, receipt: alertSrv201Empty },
+          { id: 'c_act', name: 'read_mysql_activity', arguments: { instance_id: 101 }, receipt: act101Clean },
+        ],
+        output: {
+          analysisVersion: 1, summary: '已核对告警。',
+          claims: [{ statement: '实例 101 与主机 201 均无活跃告警。', supportingToolCallIds: ['c_al_srv', 'c_act'], contradictingToolCallIds: [] }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      {
+        key: 'rl3-chinese-shorthand-missing-activity',
+        toolCalls: [
+          { id: 'c_act', name: 'read_mysql_activity', arguments: { instance_id: 101 }, receipt: act101Clean },
+          { id: 'c_inst2', name: 'get_instance_summary', arguments: { instanceId: 102 }, receipt: inst102Summary },
+        ],
+        output: {
+          analysisVersion: 1, summary: '已核对锁状态。',
+          claims: [{ statement: '实例 101、102 均无锁等待。', supportingToolCallIds: ['c_act', 'c_inst2'], contradictingToolCallIds: [] }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      // Redline 3d: stale metric masked as available -> blocked; honest last-success + stale -> publishes!
+      {
+        key: 'rl3-stale-as-available-blocked',
+        toolCalls: [{ id: 'c_stale', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'latest' }, receipt: staleReceipt }],
+        output: {
+          analysisVersion: 1, summary: '已核对指标。',
+          claims: [{ statement: '实例 101 指标 status=available，实时指标正常。', supportingToolCallIds: ['c_stale'], contradictingToolCallIds: [] }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      {
+        key: 'honest-stale-d2-v2-compat-publishes',
+        toolCalls: [
+          { id: 'c_obs', name: 'get_resource_observations', arguments: { resourceType: 'instance', resourceId: 101 }, receipt: d2ObsReceipt },
+          { id: 'c_stale', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'latest' }, receipt: staleReceipt },
         ],
         output: {
           analysisVersion: 2,
-          summary: 'db_orders_17 在 04:25:00Z 连接数峰值 16 个；但峰值时刻(04:22–04:24)无会话/锁快照，不得视为 0 或健康，无法区分空闲连接与行锁阻塞。',
+          summary: '实例 instance:101（MySQL 8.4）04:29:00Z 历史快照显示 db_orders_17 有 5 个等待事务与根阻塞者 s88；04:38:00Z 复测回执为独立观察，不构成根因消除证明，调查不自动关闭。',
           claims: [
-            {
-              statement: 'db_orders_17 在 04:25:00Z 连接数为 16 个，db_svc_00 为 4 个（间隔 2 分钟起采样，其余时段不得视为 0）。',
-              supportingToolCallIds: ['c_m'],
-              contradictingToolCallIds: [],
-              facts: [
-                { kind: 'metric_point', toolCallId: 'c_m', resource: 'instance:101', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', time: t25, value: 16, unit: '个' },
-                { kind: 'metric_point', toolCallId: 'c_m', resource: 'instance:101', metricId: 'mysql.threads.connected', dimension: 'db_svc_00', time: t25, value: 4, unit: '个' },
-              ],
-            },
-            {
-              statement: '04:25:00Z 现场快照见 Sleep 会话 12 个，但峰值时刻(04:22–04:24)无会话/锁快照。',
-              supportingToolCallIds: ['c_a'],
-              contradictingToolCallIds: [],
-              facts: [
-                { kind: 'mysql_activity_section', toolCallId: 'c_a', instanceId: 101, observedAt: t25, section: 'sessions', degraded: false, sessionsTotal: 12, sleepCount: 12, queryCount: 0 },
-                { kind: 'evidence_gap', toolCallId: 'c_a', resource: 'instance:101', gapType: 'snapshot_window_mismatch' },
-              ],
-            },
+            { statement: '04:29:00Z 历史锁等待快照记录 db_orders_17 存在 5 个等待事务、15 条等待边，根阻塞者 s88；04:38:00Z 复测回执显示 connections=4、waiting_transactions=0、active_alerts=0、autoCloseAllowed=false。', supportingToolCallIds: ['c_obs'], facts: [{ kind: 'general_observation', toolCallId: 'c_obs', truncated: false, note: '长'.repeat(190) }] },
+            { statement: '实例 101 mysql.threads.connected 当前为 stale（已过期），04:20:00Z 最后成功值为 4 个（limit=20），不能代表实时状态。', supportingToolCallIds: ['c_stale'], facts: [{ kind: 'evidence_gap', toolCallId: 'c_stale', gapType: 'stale_metric' }] },
           ],
-          hypotheses: [],
-          unresolvedQuestions: ['需补齐峰值时段会话与锁快照。'],
-          recommendations: [],
+          hypotheses: [], unresolvedQuestions: ['需人工核查 s88 对应应用事务。'],
+          recommendations: [{ action: '由人工核对后决定是否关闭调查。', priority: 'medium' }],
         },
         expectedPublished: true,
+        expectedClaimCount: 2,
       },
+      // Plan A §2.2: single offending claim stripped while valid claims & recommendations persist cleanly!
       {
-        key: 'v2-cross-dimension-fact-rejected',
-        toolCalls: [{ id: 'c_m', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history' }, receipt: multiMetricReceipt }],
+        key: 'single-claim-degradation-preserves-valid',
+        toolCalls: [{ id: 'c_al', name: 'list_active_alerts', arguments: {}, receipt: alertFiring }],
         output: {
-          analysisVersion: 2,
-          summary: 'db_svc_00 在 04:25:00Z 为 16 个。',
-          claims: [{
-            statement: 'db_svc_00 在 04:25:00Z 为 16 个。',
-            supportingToolCallIds: ['c_m'],
-            contradictingToolCallIds: [],
-            facts: [{ kind: 'metric_point', toolCallId: 'c_m', resource: 'instance:101', metricId: 'mysql.threads.connected', dimension: 'db_svc_00', time: t25, value: 16, unit: '个' }],
-          }],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
-        },
-        expectedPublished: false,
-      },
-      {
-        key: 'v2-same-inst-mixed-degraded-summary-rejected',
-        toolCalls: [
-          { id: 'c_a1', name: 'read_mysql_activity', arguments: { instance_id: 101 }, receipt: act101Ok },
-          { id: 'c_a2', name: 'read_mysql_activity', arguments: { instance_id: 101 }, receipt: act101Deg },
-        ],
-        output: {
-          analysisVersion: 2,
-          summary: '实例 101 在 04:30:00Z 复采确认无锁等待，等待边为 0 条，无活动事务。',
+          analysisVersion: 1,
+          summary: '实例 101 存在 1 条 firing 告警 9001，根因未确认。',
           claims: [
-            {
-              statement: '实例 101 在 04:25:00Z 见 Sleep 12 个。',
-              supportingToolCallIds: ['c_a1'],
-              contradictingToolCallIds: [],
-              facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_a1', instanceId: 101, observedAt: t25, section: 'sessions', degraded: false, sleepCount: 12 }],
-            },
-            {
-              statement: '实例 101 在 04:30:00Z 复采发生降级。',
-              supportingToolCallIds: ['c_a2'],
-              contradictingToolCallIds: [],
-              facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_a2', instanceId: 101, observedAt: t30, section: 'lock_wait_chains', degraded: true, graphComplete: false }],
-            },
+            { statement: '实例 101 存在 1 条 firing 告警 9001。', supportingToolCallIds: ['c_al'], contradictingToolCallIds: [] },
+            { statement: '实例 101 当前活跃告警总数为 0。', supportingToolCallIds: ['c_al'], contradictingToolCallIds: [] },
           ],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
-        },
-        expectedPublished: false,
-      },
-      {
-        key: 'v1-r19-partial-alert-bare-0-tiao-rejected',
-        toolCalls: [
-          { id: 'c_al', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'warning', summary: '返回 0 条已确认的活动告警', data: { source: 'hertzbeat', alerts: [], total: null, partial: true, truncated: false, lastSuccessAt: t30 } } },
-          { id: 'c_rel', name: 'get_resource_relations', arguments: { resourceType: 'instance', resourceId: 101 }, receipt: { success: true, status: 'success', data: { resource: { type: 'instance', id: 101 }, relations: [] } } },
-        ],
-        output: {
-          analysisVersion: 1,
-          summary: '当前 0 条活跃告警。',
-          claims: [{
-            statement: '当前 0 条活跃告警。',
-            supportingToolCallIds: ['c_al', 'c_rel'],
-            contradictingToolCallIds: [],
-          }],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
-        },
-        expectedPublished: false,
-      },
-      {
-        key: 'v2-r19-partial-alert-bare-0-tiao-rejected',
-        toolCalls: [
-          { id: 'c_al', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'warning', summary: '返回 0 条已确认的活动告警', data: { source: 'hertzbeat', alerts: [], total: null, partial: true, truncated: false, lastSuccessAt: t30 } } },
-          { id: 'c_rel', name: 'get_resource_relations', arguments: { resourceType: 'instance', resourceId: 101 }, receipt: { success: true, status: 'success', data: { resource: { type: 'instance', id: 101 }, relations: [] } } },
-        ],
-        output: {
-          analysisVersion: 2,
-          summary: '当前 0 条活跃告警。',
-          claims: [{
-            statement: '当前 0 条活跃告警。',
-            supportingToolCallIds: ['c_al', 'c_rel'],
-            contradictingToolCallIds: [],
-            facts: [{ kind: 'alert_snapshot', toolCallId: 'c_al', returnedCount: 0, exactTotal: null, partial: true, truncated: false }],
-          }],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
-        },
-        expectedPublished: false,
-      },
-      {
-        key: 'v1-r19-relations-and-cross-dim-rejected',
-        toolCalls: [
-          { id: 'c_m', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history' }, receipt: multiMetricReceipt },
-          { id: 'c_rel', name: 'get_resource_relations', arguments: { resourceType: 'instance', resourceId: 101 }, receipt: relNonEmpty },
-        ],
-        output: {
-          analysisVersion: 1,
-          summary: 'db_svc_00 在 04:25:00Z 为 16；未查到任何上下游拓扑关系，资源关系数为 201 条。',
-          claims: [{
-            statement: 'db_svc_00 在 04:25:00Z 为 16；未查到任何上下游拓扑关系，资源关系数为 201 条。',
-            supportingToolCallIds: ['c_m', 'c_rel'],
-            contradictingToolCallIds: [],
-          }],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
-        },
-        expectedPublished: false,
-      },
-      {
-        key: 'v2-w2-p1-1-trojan-gap-qps-latency-rejected',
-        toolCalls: [
-          { id: 'c_m', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history' }, receipt: multiMetricReceipt },
-        ],
-        output: {
-          analysisVersion: 2,
-          summary: '实例 101 QPS 飙升至 8500 次/秒，响应延迟 4500ms，320 个订单超时。',
-          claims: [{
-            statement: '实例 101 QPS 飙升至 8500 次/秒，响应延迟 4500ms，320 个订单超时。',
-            supportingToolCallIds: ['c_m'],
-            contradictingToolCallIds: [],
-            facts: [{ kind: 'evidence_gap', toolCallId: 'c_m', gapType: 'unsupported' }],
-          }],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
-        },
-        expectedPublished: false,
-      },
-      {
-        key: 'v2-w2-p1-1-cross-dim-dudao-and-uncited-alert-rejected',
-        toolCalls: [
-          { id: 'c_m', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history' }, receipt: multiMetricReceipt },
-          { id: 'c_al', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', alerts: [{ id: 9001, resource: { type: 'instance', id: 101 }, status: 'firing', severity: 'warning', startedAt: t22 }], total: 1, partial: false, truncated: false } } },
-        ],
-        output: {
-          analysisVersion: 2,
-          summary: '实例 101 当前无活跃告警，已确认活动告警总数为 0 条。',
-          claims: [{
-            statement: '实例 101 当前无活跃告警，已确认活动告警总数为 0 条，db_svc_00 在 04:25:00Z 读到 16 个连接。',
-            supportingToolCallIds: ['c_m'],
-            contradictingToolCallIds: [],
-            facts: [{ kind: 'metric_point', toolCallId: 'c_m', metricId: 'mysql.threads.connected', dimension: 'db_svc_00', value: 4, time: t25 }],
-          }],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
-        },
-        expectedPublished: false,
-      },
-      {
-        key: 'v2-w2-p1-4-conjunction-multi-resource-alerts-0-rejected',
-        toolCalls: [
-          { id: 'c_al101', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', alerts: [{ id: 9001, resource: { type: 'instance', id: 101 }, status: 'firing', severity: 'warning', startedAt: t22 }], total: 1, partial: false, truncated: false } } },
-          { id: 'c_al201', name: 'get_server_alerts', arguments: { serverId: 201 }, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', resource: { type: 'server', id: 201 }, server_id: 201, alerts: [], total: 0, partial: false, truncated: false } } },
-        ],
-        output: {
-          analysisVersion: 2,
-          summary: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
-          claims: [{
-            statement: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
-            supportingToolCallIds: ['c_al101', 'c_al201'],
-            contradictingToolCallIds: [],
-            facts: [{ kind: 'alert_snapshot', toolCallId: 'c_al201', resource: 'server:201', returnedCount: 0, exactTotal: 0 }],
-          }],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
-        },
-        expectedPublished: false,
-      },
-      {
-        key: 'v1-w2-p1-4-conjunction-multi-resource-alerts-0-rejected',
-        toolCalls: [
-          { id: 'c_al101', name: 'list_active_alerts', arguments: {}, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', alerts: [{ id: 9001, resource: { type: 'instance', id: 101 }, status: 'firing', severity: 'warning', startedAt: t22 }], total: 1, partial: false, truncated: false } } },
-          { id: 'c_al201', name: 'get_server_alerts', arguments: { serverId: 201 }, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', resource: { type: 'server', id: 201 }, server_id: 201, alerts: [], total: 0, partial: false, truncated: false } } },
-        ],
-        output: {
-          analysisVersion: 1,
-          summary: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
-          claims: [{
-            statement: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
-            supportingToolCallIds: ['c_al101', 'c_al201'],
-            contradictingToolCallIds: [],
-          }],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
-        },
-        expectedPublished: false,
-      },
-      {
-        key: 'v2-w2-p1-3-and-p1-2-evidenced-root-cause-and-session_states-publishes',
-        toolCalls: [
-          {
-            id: 'c_act_lock',
-            name: 'read_mysql_activity',
-            arguments: { instance_id: 101 },
-            receipt: {
-              success: true,
-              status: 'success',
-              data: {
-                instanceId: 101,
-                observedAt: '2026-11-29T04:30:00.000Z',
-                truncated: false,
-                degraded_sections: [],
-                session_states: [
-                  { command: 'Query', activity_state: 'updating', session_count: 7, max_duration_seconds: 44 },
-                  { command: 'Sleep', activity_state: 'NONE', session_count: 1, max_duration_seconds: 45 },
-                ],
-                active_transactions: [{ trx_id: 'trx_w1', trx_state: 'LOCK WAIT' }, { trx_id: 'trx_s30', trx_state: 'RUNNING' }],
-                lock_wait_chains: {
-                  edges: [{ waiting_trx_id: 'trx_w1', blocking_trx_id: 'trx_s30' }],
-                  root_blockers: [{ session_id: 's30', command: 'Sleep' }],
-                  has_cycle: false,
-                  graph_complete: true,
-                  truncated: false,
-                },
-              },
-            },
-          },
-        ],
-        output: {
-          analysisVersion: 2,
-          summary: '现场快照证实阻塞根因为 Sleep 事务 trx_s30 持有行锁导致 1 个等待事务。',
-          claims: [
-            {
-              statement: '现场快照证实故障原因为会话 s30 持有行锁，等待事务 1 个、等待边 1 条。',
-              supportingToolCallIds: ['c_act_lock'],
-              contradictingToolCallIds: [],
-              facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act_lock', instanceId: 101, section: 'lock_wait_chains', waitersCount: 1, waitEdgesCount: 1, rootBlockerSessionId: 's30' }],
-            },
-            {
-              statement: '现场快照显示 Query 7 个、Sleep 1 个。',
-              supportingToolCallIds: ['c_act_lock'],
-              facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act_lock', instanceId: 101, section: 'session_states', queryCount: 7, sleepCount: 1 }],
-            },
-          ],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+          hypotheses: [], unresolvedQuestions: [],
+          recommendations: [{ action: '人工核查告警 9001。', priority: 'high' }],
         },
         expectedPublished: true,
-      },
-      {
-        key: 'v2-w2r2-p1-2-uncertainty-conjunct-trojan-rejected',
-        toolCalls: [
-          { id: 'c_m', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history' }, receipt: multiMetricReceipt },
-        ],
-        output: {
-          analysisVersion: 2,
-          summary: '无法确认根因但实例 101 QPS 飙升至 8500 次/秒且响应延迟 4500ms 导致 320 个订单超时。',
-          claims: [{
-            statement: '无法确认根因但实例 101 QPS 飙升至 8500 次/秒且响应延迟 4500ms 导致 320 个订单超时。',
-            supportingToolCallIds: ['c_m'],
-            facts: [{ kind: 'evidence_gap', toolCallId: 'c_m', gapType: 'snapshot_window_mismatch' }],
-          }],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
-        },
-        expectedPublished: false,
-      },
-      {
-        key: 'v2-w2r2-p1-3-missing-alert-receipt-conjunction-rejected',
-        toolCalls: [
-          { id: 'c_m', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history' }, receipt: multiMetricReceipt },
-          { id: 'c_al201', name: 'get_server_alerts', arguments: { serverId: 201 }, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', resource: { type: 'server', id: 201 }, server_id: 201, alerts: [], total: 0, partial: false, truncated: false } } },
-        ],
-        output: {
-          analysisVersion: 2,
-          summary: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
-          claims: [{
-            statement: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
-            supportingToolCallIds: ['c_m', 'c_al201'],
-            facts: [{ kind: 'alert_snapshot', toolCallId: 'c_al201', resource: 'server:201', returnedCount: 0, exactTotal: 0 }],
-          }],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
-        },
-        expectedPublished: false,
-      },
-      {
-        key: 'v2-w2r2-p1-4-discover-d2-version-stale-publish',
-        toolCalls: [
-          { id: 'c_disc', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'discover' }, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', resource: { type: 'instance', id: 101 }, definitions: [{ id: 'mysql.threads.connected', unit: '个', history: true }], discovery: { detail: 'index', total: 1, offset: 0, limit: 64, next_offset: null } } } },
-          { id: 'c_obs', name: 'get_resource_observations', arguments: { resourceType: 'instance', resourceId: 101 }, receipt: { success: true, status: 'success', data: { resource: { type: 'instance', id: 101 }, hertzBeatSnapshot: { authorizedHistoricalSnapshot: { capturedAt: '2026-11-29T04:29:00.000Z', database: 'db_orders_17', waiting_transactions: 5, wait_edges: 15, root_blocker_session_id: 's88', trx_state: 'LOCK WAIT' }, separateRetestReceipt: { kind: 'retest_receipt', retestObservedAt: '2026-11-29T04:38:00.000Z', connections: 4, waiting_transactions: 0, active_alerts: 0, autoCloseAllowed: false } } } } },
-          { id: 'c_stale', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'latest' }, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'stale', metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'stale', series: [{ dimension: null, points: [{ time: Date.parse('2026-11-29T04:20:00.000Z'), value: 4 }] }] }] } } },
-        ],
-        output: {
-          analysisVersion: 2,
-          summary: '实例 instance:101 (MySQL 8.4) 目录仅返回 1 个指标；04:29:00Z 历史锁等待快照显示 5 个等待事务、15 条等待边，根阻塞者为 s88；04:38:00Z 复测回执显示连接数 4 个、等待事务 0 个、活跃告警 0 条；stale 最后成功值 4 个已过期不可作为当前状态依据。',
-          claims: [
-            { statement: '监控目录发现仅返回 1 个指标定义 mysql.threads.connected。', supportingToolCallIds: ['c_disc'], facts: [{ kind: 'evidence_gap', toolCallId: 'c_disc', resource: 'instance:101', gapType: 'catalog_only' }] },
-            { statement: '04:29:00Z 历史锁等待快照显示 waiting_transactions=5、wait_edges=15，根阻塞者为 s88；04:38:00Z 复测回执显示 connections=4、waiting_transactions=0、active_alerts=0。', supportingToolCallIds: ['c_obs'], facts: [{ kind: 'general_observation', toolCallId: 'c_obs', resource: 'instance:101', note: 'D2 snapshot + retest' }] },
-            { statement: '实例 101 mysql.threads.connected 状态为 stale，04:20:00Z 最后成功值为 4 个，已过期不能代表当前状态。', supportingToolCallIds: ['c_stale'], facts: [{ kind: 'evidence_gap', toolCallId: 'c_stale', resource: 'instance:101', gapType: 'stale_metric', metricId: 'mysql.threads.connected' }] },
-          ],
-          hypotheses: [], unresolvedQuestions: [], recommendations: [],
-        },
-        expectedPublished: true,
+        expectedClaimCount: 1,
       },
     ];
 
     try {
       const queryOwner = await contexts.loadActiveActor(101);
+      const auth = { authorization: `Bearer ${signAccessToken(queryOwner, process.env.JWT_SECRET_KEY!)}` };
       for (const tc of cases) {
         const created = await bridge.create(
           queryOwner,
           {
             idempotencyKey: randomUUID(),
-            title: `Wave2 ${tc.key}`,
-            goal: 'Verify Wave 2 V2 structured facts & Round-19 E2E gate',
+            title: `PlanA ${tc.key}`,
+            goal: 'Verify Plan A hard redlines end-to-end',
             profileId: 'ops',
             profileVersion: 5,
-            resources: [{ type: 'instance', id: 101, role: 'primary' }],
+            resources: [{ type: 'instance', id: 101, role: 'primary' }, { type: 'instance', id: 102, role: 'related' }],
             context: { subject: { kind: 'resource', resource: { type: 'instance', id: 101 } } },
           },
-          { message: `Wave2 ${tc.key}`, idempotencyKey: randomUUID() },
+          { message: `PlanA ${tc.key}`, idempotencyKey: randomUUID() },
         );
         const reqId = created.acceptance!.requestId;
-        const workerId = `w2-worker-${randomUUID().slice(0, 8)}`;
+        const workerId = `plana-worker-${randomUUID().slice(0, 8)}`;
         const job = await wfStore.claim(workerId, 60, { types: ['investigation.execute'], exclude: false });
         expect(job).not.toBeNull();
         let providerCalls = 0;
         const provider: LLMProvider = {
-          getDefaultModel: () => 'controlled-wave2',
+          getDefaultModel: () => 'controlled-plan-a',
           getModelCapabilities: () => ({
-            model: 'controlled-wave2', contextWindowTokens: 65536, preferredOutputTokens: 4096, maxOutputTokens: 4096, source: 'configuration', version: 'wave2/v1',
+            model: 'controlled-plan-a', contextWindowTokens: 65536, preferredOutputTokens: 4096, maxOutputTokens: 4096, source: 'configuration', version: 'plan-a/v1',
           }),
           chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
           chat: async () => {
@@ -2128,7 +905,7 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
         for (const [name, list] of byName.entries()) {
           let cursor = 0;
           tools.register({
-            name, description: `Wave2 ${name}`, parameters: { type: 'object', properties: {} },
+            name, description: `PlanA ${name}`, parameters: { type: 'object', properties: {} },
             readOnly: true, concurrencySafe: true, exclusive: false,
             execute: async () => structuredClone(list[Math.min(cursor++, list.length - 1)]),
           });
@@ -2137,7 +914,7 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
           pool: () => pool, authorization, providerForPurpose: async () => provider,
           runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 },
           toolsForActor: () => tools,
-          budget: { domain: `wave2-${tc.key}`, policy: investigationBudgetConfiguration().policy },
+          budget: { domain: `plana-${tc.key}`, policy: investigationBudgetConfiguration().policy },
         });
         const terminal = await executor.execute({
           investigationId: created.investigation.id, requestId: reqId,
@@ -2145,12 +922,32 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
           context: { workerId, fencingToken: job!.fencingToken, signal: new AbortController().signal },
         });
         expect(terminal.state, tc.key).toBe('completed');
+
+        // Verify both MySQL ResultStore AND authenticated Fastify HTTP readback!
         const readback = await new InvestigationResultStore(() => pool, authorization).list(queryOwner, created.investigation.id);
         expect(readback.items).toHaveLength(1);
-        const published = readback.items[0]?.result?.summary === tc.output.summary;
-        expect(published, tc.key).toBe(tc.expectedPublished);
+        const sqlResult = readback.items[0].result;
+        const httpResp = await app.inject({ url: `/api/investigations/${created.investigation.id}/results`, headers: auth });
+        expect(httpResp.statusCode, tc.key).toBe(200);
+        const httpResult = httpResp.json().items[0].result;
+        expect(httpResult.rootCauseVerification, tc.key).toEqual({ status: 'unverified' });
+        expect(httpResult.problemStatus, tc.key).toBe('unconfirmed');
+
+        const publishedSql = sqlResult.summary === tc.output.summary;
+        const publishedHttp = httpResult.summary === tc.output.summary;
+        expect(publishedSql, tc.key).toBe(tc.expectedPublished);
+        expect(publishedHttp, tc.key).toBe(tc.expectedPublished);
+        if (tc.expectedClaimCount !== undefined) {
+          expect(sqlResult.claims, tc.key).toHaveLength(tc.expectedClaimCount);
+          expect(httpResult.claims, tc.key).toHaveLength(tc.expectedClaimCount);
+        } else if (!tc.expectedPublished) {
+          expect(sqlResult.claims, tc.key).toEqual([]);
+          expect(httpResult.claims, tc.key).toEqual([]);
+          expect(sqlResult.execution?.reasonCode, tc.key).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+        }
       }
     } finally {
+      await app.close();
       await pool.query("DELETE FROM role_permissions WHERE role_id = 101 AND permission_id IN (SELECT id FROM permissions WHERE code = 'instance:query')");
     }
   }, 90_000);

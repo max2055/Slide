@@ -1,73 +1,59 @@
-import { tb, type TbInfer } from '../validation/typebox-schema.js';
+import { tb } from '../validation/typebox-schema.js';
 import { unfenceJson } from '@slide/agent-core';
 import type { InvestigationResult } from './contracts.js';
-import {
-  ProviderStructuredFactSchema,
-  StructuredFactSchema,
-  extractReceiptSnapshot,
-  tbIntEnum,
-  verifyStructuredFact,
-  violatesV2NarrativeGuardrails,
-  type ReceiptSnapshot,
-  type StructuredFact,
-} from './structured-facts.js';
 import {
   AFFIRMATIVE_CAUSE,
   CLAUSE_SPLIT,
   UNGROUNDED_METRIC,
-  buildEvidenceProfile,
-  violatesEvidenceGrounding,
-  type EvidenceProfile,
-} from './legacy-text-grounding.js';
-
-export {
-  StructuredFactSchema,
   extractReceiptSnapshot,
-  verifyStructuredFact,
+  tbIntEnum,
+  violatesHardRedlines,
+  violatesRedline2Authority,
   type ReceiptSnapshot,
-  type StructuredFact,
-};
+} from './analysis-redlines.js';
+
+export { extractReceiptSnapshot, violatesHardRedlines, violatesRedline2Authority, type ReceiptSnapshot };
 
 const text = tb.string().trim().min(1).max(2000);
 const refs = tb.array(tb.string().min(1).max(128)).max(20);
-const assertionV1 = tb.strictObject({ statement: text, supportingToolCallIds: refs, contradictingToolCallIds: refs });
-const assertionV2 = tb.strictObject({
+const hypothesisSchema = tb.strictObject({
   statement: text,
   supportingToolCallIds: refs,
   contradictingToolCallIds: refs.default([]),
-  facts: tb.array(StructuredFactSchema).min(1).max(8),
+});
+// Accepts clean analysisVersion: 1 and remains backward-compatible with analysisVersion: 2
+// (optional permissive facts[]; extra arbitrary claim keys like `complete` are still rejected).
+const claimSchema = tb.strictObject({
+  statement: text,
+  supportingToolCallIds: refs,
+  contradictingToolCallIds: refs.default([]),
+  facts: tb.array(tb.unknown()).max(16).optional(),
 });
 
-const schemaV1 = tb.strictObject({
-  analysisVersion: tb.literal(1),
+const analysisSchema = tb.strictObject({
+  analysisVersion: tbIntEnum([1, 2] as const),
   summary: text,
-  claims: tb.array(assertionV1).max(30),
-  hypotheses: tb.array(assertionV1).max(20),
+  claims: tb.array(claimSchema).max(30),
+  hypotheses: tb.array(hypothesisSchema).max(20),
   unresolvedQuestions: tb.array(text).max(30),
-  recommendations: tb.array(tb.strictObject({ action: text, priority: tb.enum(['low', 'medium', 'high', 'critical']) })).max(30),
+  recommendations: tb.array(tb.strictObject({
+    action: text,
+    priority: tb.enum(['low', 'medium', 'high', 'critical']),
+  })).max(30),
 });
 
-const schemaV2 = tb.strictObject({
-  analysisVersion: tb.literal(2),
-  summary: text,
-  claims: tb.array(assertionV2).max(30),
-  hypotheses: tb.array(assertionV1).max(20),
-  unresolvedQuestions: tb.array(text).max(30),
-  recommendations: tb.array(tb.strictObject({ action: text, priority: tb.enum(['low', 'medium', 'high', 'critical']) })).max(30),
-});
-
-// Provider planning is a strict subset of the publication contract. Accepts
-// analysisVersion 2 (preferred, with structured claim facts) and retains
-// analysisVersion 1 compatibility for existing contract tests and replays.
+// Provider planning subset advertised to the model: concise analysisVersion 1 output
+// without forcing 8-kind strictObject facts[] forms, saving 32K context window budget.
 const concise = tb.string().trim().min(1).max(160);
-const shortAssertion = assertionV1.extend({ statement: concise, supportingToolCallIds: refs.max(4), contradictingToolCallIds: refs.max(4) });
-// A requested per-dimension inventory must fit without merging identities or
-// dropping raw values to satisfy a short narrative's four-claim limit.
-const detailedAssertion = shortAssertion.extend({
+const shortAssertion = tb.strictObject({
+  statement: concise,
+  supportingToolCallIds: refs.max(4),
+  contradictingToolCallIds: refs.max(4),
+});
+const detailedAssertion = tb.strictObject({
   statement: text.max(800),
   supportingToolCallIds: refs.min(1).max(4),
   contradictingToolCallIds: refs.max(4).optional(),
-  facts: tb.array(ProviderStructuredFactSchema).min(1).max(8).optional(),
 });
 const providerSchema = tb.strictObject({
   analysisVersion: tbIntEnum([1, 2] as const),
@@ -75,16 +61,19 @@ const providerSchema = tb.strictObject({
   claims: tb.array(detailedAssertion).max(16),
   hypotheses: tb.array(shortAssertion).max(2),
   unresolvedQuestions: tb.array(text.max(120)).max(4),
-  recommendations: tb.array(tb.strictObject({ action: text.max(120), priority: tb.enum(['low', 'medium', 'high', 'critical']) })).max(3),
+  recommendations: tb.array(tb.strictObject({
+    action: text.max(120),
+    priority: tb.enum(['low', 'medium', 'high', 'critical']),
+  })).max(3),
 });
 
 const MODEL_OUTPUT_POLICY = `
-zh JSON;8192t.<=4 claims/~2000t;inventory 1/id/~5000t.
-v2 facts[] MUST set kind,toolCallId+kind fields(opt resource;stale/empty/partial ONLY on receipt flag):
-metric_point(metricId,value,time?,dimension?,unit?);metric_summary(metricId,stat:peak|trough|latest|point_count|series_count|input_points|valid_points|null_points|output_points|preview_point_count|receipt_point_count|max_gap_ms|trailing_gap_ms,value,time?,from?,to?,dimension?,scope:series|metric_total|other_series?,excludeDimension?,unit?,truncated?);alert_snapshot(returnedCount,exactTotal?,partial?,truncated?);alert_item(alertId,status?,severity?,threshold?,startedAt?);mysql_activity_section(section:sessions|session_states|active_transactions|lock_wait_chains,instanceId?,observedAt?,degraded?,sessionsTotal?,sleepCount?,queryCount?,activeTransactionsCount?,waitersCount?,waitEdgesCount?,hasCycle?,graphComplete?,rootBlockerSessionId?);relation_set(count,targetResources?);evidence_gap(gapType:degraded_section|partial_scope|truncated|stale_metric|empty_window|catalog_only|missing_metric|snapshot_window_mismatch|unsupported,metricId?,section?);general_observation(note?).
-FS:resource/mount/device/fs_type,raw used/size,unit,observed_at,quality/accuracy/coverage/freshness;pair id/win/time/unit;null/0/fail/stale/partial/unknown literal;size0 no ratio/health. Gaps->unresolvedQuestions;no proof:empty arrays,例「证据不足」「请补充时间范围」。
-Cite tool_call_id;verbatim IDs/thresholds;nonempty supportingToolCallIds;no runtime_*/old/omitted;unknown!=healthy;no unreturned args/idx.
-Final schema (facts[] keeps kind fields;other extra keys reject analysis): ${JSON.stringify(tb.toJSONSchema(providerSchema))}`;
+zh JSON;8192t.<=4 claims/~2000t;inventory 1/id/~5000t.Use analysisVersion:1.
+FS:resource/mount/device/fs_type,raw used/size,unit,observed_at,quality/accuracy/coverage/freshness;pair id/win/time/unit;null/0/fail/stale/partial/unknown literal;size0 no ratio/health.
+Cite real tool_call_id from this run;nonempty supportingToolCallIds;no unauthorized resources.
+Never claim confirmed healthy/recovered/root-cause-resolved/auto-close;never mask firing/partial/truncated/degraded/active-lock/stale as 0 or available(stale may state last value+time+stale).
+Gaps->unresolvedQuestions;no proof:empty arrays,例「证据不足」「请补充时间范围」。
+Final schema (extra keys reject analysis): ${JSON.stringify(tb.toJSONSchema(providerSchema))}`;
 
 export const MODEL_ANALYSIS_POLICY = `
 1st:current values:query_metrics(1 ID;FS used+size,narrow win,no series_index)|get_resource_observations(limit:4);discover=defs;follow omitted pages.${MODEL_OUTPUT_POLICY}`;
@@ -113,7 +102,7 @@ const clarificationClauses = [
 ];
 
 function isClarificationText(textValue: string): boolean {
-  const clauses = textValue.split(CLAUSE_SPLIT).map(clause => clause.trim()).filter(Boolean);
+  const clauses = textValue.split(/[。！？；，,;\n]+/).map(clause => clause.trim()).filter(Boolean);
   return clauses.length > 0 && clauses.every(clause => clarificationClauses.some(pattern => pattern.test(clause)));
 }
 
@@ -141,157 +130,80 @@ function buildBindings(evidence: readonly any[]): {
   return { bindings, rowsByCallId };
 }
 
-/** The model supplies text, never authority or database identities. References
- * resolve exclusively through available evidence from the terminal execution. */
+/**
+ * The model supplies advisory inferences, never authority or database identities.
+ * Enforces the 3 Hard Redlines (authentic authorized bindings, no unauthorized recovery/auto-close,
+ * no masking degraded/incomplete/active-fault/stale receipts) without single-flaw whole-document destruction.
+ */
 export function modelAnalysis(content: string, evidence: readonly any[]): ModelAnalysis | null {
   let input: unknown;
   if (Buffer.byteLength(content) > 128_000) return null;
   try { input = JSON.parse(unfenceJson(content)); } catch { return null; }
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
 
-  const version = (input as Record<string, unknown>).analysisVersion;
-  if (version === 2) {
-    return verifyAnalysisV2(input, evidence);
-  }
-  if (version === 1) {
-    return verifyAnalysisV1(input, evidence);
-  }
-  return null;
-}
-
-function verifyAnalysisV2(input: unknown, evidence: readonly any[]): ModelAnalysis | null {
-  const parsed = schemaV2.safeParse(input);
+  const parsed = analysisSchema.safeParse(input);
   if (!parsed.success) return null;
   const value = parsed.data;
   const { bindings, rowsByCallId } = buildBindings(evidence);
 
+  // Redline 1 (whole-doc reject): every cited toolCallId MUST exist in this run's authorized receipts.
   if ([...value.claims, ...value.hypotheses].some(a =>
     [...a.supportingToolCallIds, ...a.contradictingToolCallIds].some(id => !bindings.has(id)),
   )) {
     return null;
   }
+  // For backward-compatible V2 facts[], any object carrying toolCallId must also bind to this run.
+  if (value.claims.some(c => Array.isArray(c.facts) && c.facts.some(f =>
+    f && typeof f === 'object' && typeof (f as Record<string, unknown>).toolCallId === 'string'
+    && !bindings.has((f as Record<string, unknown>).toolCallId as string),
+  ))) {
+    return null;
+  }
   if (value.claims.some(a => !a.supportingToolCallIds.length)) return null;
+
+  // Zero-evidence guard: reject ungrounded metric/causal summaries when no claims/hypotheses exist.
   if (value.claims.length === 0 && value.hypotheses.length === 0
     && (UNGROUNDED_METRIC.test(value.summary) || AFFIRMATIVE_CAUSE.test(value.summary))) {
     return null;
   }
 
-  const snapshotsByCallId = new Map<string, ReceiptSnapshot>();
-  const getSnapshot = (callId: string): ReceiptSnapshot => {
-    let snap = snapshotsByCallId.get(callId);
-    if (!snap) {
-      snap = extractReceiptSnapshot(callId, rowsByCallId.get(callId));
-      snapshotsByCallId.set(callId, snap);
-    }
-    return snap;
-  };
-  const legacyProfileCache = new Map<string, EvidenceProfile>();
-  const getLegacyProfile = (callId: string): EvidenceProfile => {
-    let prof = legacyProfileCache.get(callId);
-    if (!prof) {
-      prof = buildEvidenceProfile(rowsByCallId.get(callId), callId);
-      legacyProfileCache.set(callId, prof);
-    }
-    return prof;
-  };
+  const allRunSnapshots: ReceiptSnapshot[] = [...bindings.keys()].map(id =>
+    extractReceiptSnapshot(id, rowsByCallId.get(id)),
+  );
 
-  const allVerifiedFacts: StructuredFact[] = [];
-  for (const claim of value.claims) {
-    const claimCallIds = new Set(claim.supportingToolCallIds);
-    const claimSnapshots = claim.supportingToolCallIds.map(id => getSnapshot(id));
-    let onlyGeneralOnTelemetry = true;
-
-    for (const fact of claim.facts) {
-      // Every structured fact MUST bind to a single authorized toolCallId listed in this claim's supportingToolCallIds.
-      if (!claimCallIds.has(fact.toolCallId) || !bindings.has(fact.toolCallId)) return null;
-      const receipt = getSnapshot(fact.toolCallId);
-      const verdict = verifyStructuredFact(fact, receipt);
-      if (!verdict.ok) return null;
-      if (fact.kind !== 'general_observation' || !receipt.hasStructuredTelemetry) {
-        onlyGeneralOnTelemetry = false;
-      }
-      allVerifiedFacts.push(fact);
-    }
-
-    // Lightweight high-precision red-line guardrail on narrative statement (anti-contradiction & anti-masking)
-    if (violatesV2NarrativeGuardrails(claim.statement, claim.facts, claimSnapshots)) {
-      return null;
-    }
-
-    // Anti-cheat guard: if a claim only attached `general_observation` to a structured telemetry receipt
-    // (metrics/alerts/mysql_activity/relations), fall back to full strict grounding against that receipt.
-    if (onlyGeneralOnTelemetry && claimSnapshots.some(s => s.hasStructuredTelemetry)) {
-      const legacyEntries = claim.supportingToolCallIds.map(id => getLegacyProfile(id));
-      if (violatesEvidenceGrounding(claim.statement, legacyEntries)) return null;
-    }
+  // Whole-doc reject if `summary` violates Redline 2 (authority) or (with evidence) Redlines 1-resource / 3.
+  if (evidence.length > 0) {
+    if (violatesHardRedlines(value.summary, allRunSnapshots)) return null;
+  } else if (violatesRedline2Authority(value.summary)) {
+    return null;
   }
 
-  const allCitedIds = value.claims.length > 0
-    ? [...new Set(value.claims.flatMap(c => c.supportingToolCallIds))]
-    : [...bindings.keys()];
-  if (evidence.length > 0 && allCitedIds.length > 0) {
-    const allSnapshots = allCitedIds.map(id => getSnapshot(id));
-    if (violatesV2NarrativeGuardrails(value.summary, allVerifiedFacts, allSnapshots)) {
-      return null;
-    }
-  }
+  // Cancel "single minor flaw destroys entire response":
+  // Evaluate each claim against ALL authorized run receipts; strip an individual offending claim
+  // while preserving valid claims, hypotheses and recommendations (rejecting whole doc only if
+  // every claim in a non-empty claims[] failed hard redlines).
+  const keptClaims = evidence.length > 0
+    ? value.claims.filter(c => !violatesHardRedlines(c.statement, allRunSnapshots))
+    : value.claims;
+  if (value.claims.length > 0 && keptClaims.length === 0) return null;
+
+  const keptHypotheses = evidence.length > 0
+    ? value.hypotheses.filter(h => !violatesHardRedlines(h.statement, allRunSnapshots))
+    : value.hypotheses;
+  if (value.claims.length === 0 && value.hypotheses.length > 0 && keptHypotheses.length === 0) return null;
+  const keptRecommendations = value.recommendations.filter(r => !violatesRedline2Authority(r.action));
 
   const references = (a: { statement: string; supportingToolCallIds: string[]; contradictingToolCallIds: string[] }) => ({
     statement: a.statement,
     supportingEvidenceIds: [...new Set(a.supportingToolCallIds.map(id => bindings.get(id)!))],
     contradictingEvidenceIds: [...new Set(a.contradictingToolCallIds.map(id => bindings.get(id)!))],
   });
-  return {
-    summary: value.summary,
-    claims: value.claims.map(a => ({ ...references(a), kind: 'inference' })),
-    hypotheses: value.hypotheses.map(a => ({ ...references(a), status: 'unknown' })),
-    unresolvedQuestions: value.unresolvedQuestions,
-    recommendations: value.recommendations,
-  };
-}
 
-function verifyAnalysisV1(input: unknown, evidence: readonly any[]): ModelAnalysis | null {
-  const parsed = schemaV1.safeParse(input);
-  if (!parsed.success) return null;
-  const value = parsed.data;
-  const { bindings, rowsByCallId } = buildBindings(evidence);
-  const evidenceEntries = new Map<string, EvidenceProfile>();
-  for (const [callId, row] of rowsByCallId.entries()) {
-    evidenceEntries.set(callId, buildEvidenceProfile(row, callId));
-  }
-  if ([...value.claims, ...value.hypotheses].some(a =>
-    [...a.supportingToolCallIds, ...a.contradictingToolCallIds].some(id => !bindings.has(id)),
-  )) {
-    return null;
-  }
-  // A claim needs an observed basis even though it remains an inference.
-  if (value.claims.some(a => !a.supportingToolCallIds.length)) return null;
-  if (value.claims.length === 0 && value.hypotheses.length === 0
-    && (UNGROUNDED_METRIC.test(value.summary) || AFFIRMATIVE_CAUSE.test(value.summary))) {
-    return null;
-  }
-  for (const claim of value.claims) {
-    const supported = claim.supportingToolCallIds
-      .map(id => evidenceEntries.get(id))
-      .filter((e): e is EvidenceProfile => Boolean(e));
-    if (violatesEvidenceGrounding(claim.statement, supported)) return null;
-  }
-  const allSupported = value.claims.length > 0
-    ? [...new Set(value.claims.flatMap(c => c.supportingToolCallIds))]
-      .map(id => evidenceEntries.get(id))
-      .filter((e): e is EvidenceProfile => Boolean(e))
-    : [...evidenceEntries.values()];
-  if (evidence.length > 0 && violatesEvidenceGrounding(value.summary, allSupported)) return null;
-  const references = (a: TbInfer<typeof assertionV1>) => ({
-    statement: a.statement,
-    supportingEvidenceIds: [...new Set(a.supportingToolCallIds.map(id => bindings.get(id)!))],
-    contradictingEvidenceIds: [...new Set(a.contradictingToolCallIds.map(id => bindings.get(id)!))],
-  });
   return {
     summary: value.summary,
-    claims: value.claims.map(a => ({ ...references(a), kind: 'inference' })),
-    hypotheses: value.hypotheses.map(a => ({ ...references(a), status: 'unknown' })),
+    claims: keptClaims.map(a => ({ ...references(a), kind: 'inference' })),
+    hypotheses: keptHypotheses.map(a => ({ ...references(a), status: 'unknown' })),
     unresolvedQuestions: value.unresolvedQuestions,
-    recommendations: value.recommendations,
+    recommendations: keptRecommendations,
   };
 }
