@@ -98,6 +98,7 @@ export class InvestigationHandoff extends LitElement {
   @property({attribute:false}) historyMessages: Array<{ role?: string; content?: string; runId?: string }> = [];
   @property({type:Boolean}) autoLoad = false;
   @property({type:Boolean}) embedded = false;
+  @property({type:Boolean}) canViewActions = true;
   @state() private copied = false;
   @state() private copying = false;
   @state() private error = '';
@@ -116,7 +117,7 @@ export class InvestigationHandoff extends LitElement {
     const id=encodeURIComponent(this.detail.id);
     const promise = Promise.allSettled([
       this.workflow.load(`/api/investigations/${id}/workflow`),
-      this.actions.load(`/api/operations/actions/plans?investigationId=${id}&limit=20`),
+      ...(this.canViewActions ? [this.actions.load(`/api/operations/actions/plans?investigationId=${id}&limit=20`)] : []),
       this.feedback.load(`/api/investigations/${id}/feedback`),
     ]).then(() => undefined).finally(() => {
       if (this.pendingReferences?.promise === promise) this.pendingReferences = null;
@@ -156,7 +157,9 @@ export class InvestigationHandoff extends LitElement {
     return [handoffText(this.detail,this.result,validConcluded),
       ...(userSupplements.length ? ['用户补充与人工输入（原对话记录，未独立验证）：', ...userSupplements] : []),
       '范围与无行动复测（原回执）：',...(this.workflow.data?this.workflow.data.receipts.map(r=>`- ${r.kind} · 调查 V${r.version} · ${r.createdAt} · ${r.conclusion??'范围已确认'} · ${r.from??''} — ${r.to??''}；缺口 ${(r.gaps??[]).join('、')}`):[this.workflow.error?'范围/复测记录读取失败。':'尚未读取范围与复测记录。']),...(this.workflow.data?.nextBefore?['范围/复测仅载入当前页。']:[]), '关联行动（原记录投影）：',
-      ...(plans?plans.items.length?plans.items.map(p=>`- 计划 ${p.id} V${p.version} · 来源结果 V${p.content.resultVersion} · ${operationLabels[p.state]??p.state}；执行记录 ${p.executions?.map(e=>`${e.id}：${operationLabels[e.state]??e.state}`).join('；')||'本页未载入'}；执行与恢复分别核对。`):['本次授权查询未返回计划，不推定没有不可见记录。']:[this.actions.error?'行动读取失败或无权限，请核对原记录。':'尚未读取关联行动。']),
+      ...(this.canViewActions
+        ? (plans ? plans.items.length ? plans.items.map(p => `- 计划 ${p.id} V${p.version} · 来源结果 V${p.content.resultVersion} · ${operationLabels[p.state] ?? p.state}；执行记录 ${p.executions?.map(e => `${e.id}：${operationLabels[e.state] ?? e.state}`).join('；') || '本页未载入'}；执行与恢复分别核对。`) : ['本次授权查询未返回计划，不推定没有不可见记录。'] : [this.actions.error ? '行动读取失败或无权限，请核对原记录。' : '尚未读取关联行动。'])
+        : ['当前账号无历史行动查看权限，相关记录未读取（复测与人工记录不受影响）。']),
       ...(plans?.nextCursor||plans?.partial?['行动仅载入当前页，存在未展开的记录。']:[]),
       '人工记录与核验测量值（原记录投影）：',
       ...(records?records.items.length?humanMeasurements.length?humanMeasurements:records.items.map(r=>`- 记录 ${r.id} · 结果 V${r.command.resultVersion} · ${r.command.kind} · ${r.createdAt}：${r.command.note}${r.staleResult?'（旧结果）':''}${r.staleVerification?'（验证已失效，不能证明当前恢复）':''}`):['当前页暂无人工记录。']:[this.feedback.error?'人工记录读取失败或无权限。':'尚未读取人工记录。']),
@@ -189,7 +192,7 @@ export class InvestigationHandoff extends LitElement {
     try {
       const needsLoad = !this.feedback.data || Boolean(this.feedback.error)
         || !this.workflow.data || Boolean(this.workflow.error)
-        || !this.actions.data || Boolean(this.actions.error);
+        || (this.canViewActions && (!this.actions.data || Boolean(this.actions.error)));
       if (this.pendingReferences && this.pendingReferences.epoch === startEpoch) {
         await this.pendingReferences.promise;
       } else if (needsLoad) {
@@ -214,8 +217,9 @@ export class InvestigationHandoff extends LitElement {
         <button class="btn btn-refresh" ?disabled=${this.actions.locked||this.feedback.locked||this.workflow.locked} @click=${this.readReferences}>刷新关联记录</button>
       </div>
       ${this.actions.loading||this.feedback.loading||this.workflow.loading?html`<p class="muted" role="status">正在读取原记录…</p>`:nothing}
-      ${this.actions.error?html`<p class="muted" role="status">${this.actions.error}</p>`:nothing}${this.feedback.error?html`<p class="muted" role="status">${this.feedback.error}</p>`:nothing}
-      ${this.actions.data?.items.length?html`<section class="handoff-plans" aria-label="原计划待办投影"><h3>关联原计划记录</h3>${this.actions.data.items.filter(p=>['pending_approval','approved'].includes(p.state)).map(p=>html`<p><a href=${planHref(p.id)} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, planHref(p.id))}>${p.content.resultVersion!==this.result?.version?'旧结果计划，仅供核对':p.state==='pending_approval'?'计划等待独立审批':'计划已批准，请核对原执行与验证状态'} · V${p.version}</a></p>`)}</section>`:nothing}
+      ${this.canViewActions && this.actions.error?html`<p class="muted" role="status">关联行动记录暂不可访问：${this.actions.error}</p>`:nothing}${this.feedback.error?html`<p class="muted" role="status">人工记录暂不可访问：${this.feedback.error}</p>`:nothing}
+      ${!this.canViewActions?html`<p class="muted" role="status">当前账号无历史行动查看权限，交接草案已保留已授权的复测与人工记录。</p>`:nothing}
+      ${this.canViewActions && this.actions.data?.items.length?html`<section class="handoff-plans" aria-label="原计划待办投影"><h3>关联原计划记录</h3>${this.actions.data.items.filter(p=>['pending_approval','approved'].includes(p.state)).map(p=>html`<p><a href=${planHref(p.id)} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, planHref(p.id))}>${p.content.resultVersion!==this.result?.version?'旧结果计划，仅供核对':p.state==='pending_approval'?'计划等待独立审批':'计划已批准，请核对原执行与验证状态'} · V${p.version}</a></p>`)}</section>`:nothing}
       <details class="handoff-fold" ?open=${this.embedded}><summary>核对交接内容</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${this.text()}</pre></details>
       <div class="handoff-footer">
         <button class="btn-primary btn-sm" ?disabled=${this.copying} @click=${this.copy}>${this.copying ? '读取并复制中…' : '复制交接草案'}</button>

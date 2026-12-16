@@ -310,3 +310,46 @@ it('blocks continuation while confirmed scope facts are being refreshed',async()
  const pending=c.refreshAfterWorkflow();expect(c.continuationUnavailable).toBe(true);await c.continue('new scope');expect(api).not.toHaveBeenCalled();
  done();await pending;expect(c.continuationUnavailable).toBe(false);
 });
+
+it('disconnect discards queued refreshAgain and never republishes sensitive content while offline (#1162)', async () => {
+  let receive!: (event: any) => void;
+  const releases: Array<(v: any) => void> = [];
+  api.mockImplementation(path => {
+    if (api.mock.calls.length <= 3) {
+      return Promise.resolve(path.endsWith('/facts') ? { documents: [], nextBefore: null }
+        : path.endsWith('/results') ? { items: [], nextBefore: null } : { id: 'one', version: 1, title: '初始调查' }) as any;
+    }
+    return new Promise(resolve => releases.push(resolve));
+  });
+  const c = new InvestigationsController(() => {}, observationClient(callback => receive = callback));
+  await c.select('one');
+  // Snapshot starts an HTTP refresh; a stream event queues refreshAgain before WS drops.
+  receive({ ...snapshot(), type: 'investigation.snapshot' });
+  await vi.waitFor(() => expect(releases.length).toBe(3));
+  receive({
+    type: 'investigation.event',
+    event: { investigationId: 'one', sequence: 1, type: 'investigation.changed', payload: { version: 2, lifecycle: 'open', problemStatus: 'unconfirmed' } },
+  });
+  receive({ type: 'investigation.disconnected', revoked: false });
+  expect(c.online).toBe(false);
+  expect(c.detail).toBeNull();
+  expect(c.snapshot).toBeNull();
+
+  // Releasing the pre-disconnect in-flight HTTP response must NOT launch a second offline fetch or republish detail.
+  const callsAtDisconnect = api.mock.calls.length;
+  releases[0]({ id: 'one', version: 2, title: '离线泄漏标题' });
+  releases[1]({ items: [], nextBefore: null });
+  releases[2]({ documents: [], nextBefore: null });
+  await (c as any).refreshing;
+  expect(api.mock.calls.length).toBe(callsAtDisconnect);
+  expect(c.online).toBe(false);
+  expect(c.detail).toBeNull();
+
+  // Only a fresh authorized snapshot restores content.
+  api.mockImplementation(path => Promise.resolve(path.endsWith('/facts') ? { documents: [], nextBefore: null }
+    : path.endsWith('/results') ? { items: [], nextBefore: null } : { id: 'one', version: 2, title: '重连恢复标题' }) as any);
+  receive({ ...snapshot(), watermark: 2, type: 'investigation.snapshot' });
+  await (c as any).refreshing;
+  expect(c.online).toBe(true);
+  expect(c.detail?.title).toBe('重连恢复标题');
+});

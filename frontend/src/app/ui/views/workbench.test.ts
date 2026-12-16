@@ -415,7 +415,7 @@ it('keeps fail-closed clearing on WS disconnect and restores reading tab/scroll 
     });
     await vi.waitFor(() => expect(invPage.textContent).toContain('敏感生产库故障'));
     expect(invPage.detailTab).toBe('process');
-    expect(scrollToSpy).toHaveBeenCalled();
+    await vi.waitFor(() => expect(scrollToSpy).toHaveBeenCalled());
 
     // Simulate revoked disconnect -> bookmark discarded and never restored
     listeners.get(invId)!({ type: 'investigation.disconnected', revoked: true });

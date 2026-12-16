@@ -25,6 +25,16 @@ export class WorkbenchPage extends LitElement {
   private selectedTab = false;
   private savedTabSearch: Partial<Record<'investigations' | 'actions', string>> = {};
   createRenderRoot() { return this; }
+  private rememberListSearch = (event: Event) => {
+    const raw = (event as CustomEvent<{ search?: string }>).detail?.search;
+    if (typeof raw !== 'string') return;
+    try {
+      const url = new URL(`/workbench${raw}`, location.origin);
+      if (url.searchParams.has('investigation') || url.searchParams.has('entry')) return;
+      url.searchParams.set('workspaceTab', 'investigations');
+      this.savedTabSearch.investigations = url.search;
+    } catch { /* ignore */ }
+  };
   private rememberCurrentTabSearch() {
     const url = new URL(location.href);
     if (!/\/workbench\/?$/.test(url.pathname)) return;
@@ -204,6 +214,6 @@ export class WorkbenchPage extends LitElement {
           ></investigation-create>
         `
         : this.actions ? html`<operations-actions .permissions=${this.permissions}></operations-actions>`
-        : html`<investigations-page .client=${this.client} .permissions=${this.permissions}></investigations-page>`)}${nothing}`;
+        : html`<investigations-page .client=${this.client} .permissions=${this.permissions} @workbench-remember-list-search=${this.rememberListSearch}></investigations-page>`)}${nothing}`;
   }
 }

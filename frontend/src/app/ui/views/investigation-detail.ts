@@ -49,23 +49,52 @@ const toolFriendlyLabels: Record<string, string> = {
 
 function describeActiveRunProgress(projection?: MessageProjection): string {
   if (!projection) return '';
-  const phaseLabel = runPhaseLabels[projection.phase] ?? '执行分析';
+  const settledToolIds = new Set(
+    projection.parts
+      .filter(row => row.part.type === 'tool_result')
+      .map(row => row.part.type === 'tool_result' ? row.part.toolCallId : ''),
+  );
   const toolParts = projection.parts.filter(row => row.part.type === 'tool_call');
-  const activeTool = [...toolParts].reverse().find(row => {
+  const isFinishedTool = (row: (typeof toolParts)[number]): boolean => {
+    if (row.part.type !== 'tool_call') return false;
+    const phase = row.part.tool?.phase;
+    return phase === 'settled'
+      || phase === 'persisted'
+      || row.part.status === 'completed'
+      || row.part.status === 'failed'
+      || row.part.status === 'discarded'
+      || Boolean(row.part.durable)
+      || settledToolIds.has(row.part.call.id);
+  };
+  const isActiveTool = (row: (typeof toolParts)[number]): boolean => {
+    if (row.part.type !== 'tool_call' || isFinishedTool(row)) return false;
     const phase = row.part.tool?.phase;
     return phase === 'running' || phase === 'queued' || phase === 'planned';
-  }) ?? toolParts.at(-1);
-  const completedTools = toolParts.filter(row => row.part.tool?.phase === 'settled' || row.part.tool?.phase === 'persisted').length;
-  const rawName = activeTool?.part.type === 'tool_call'
-    ? (activeTool.part.tool?.name || activeTool.part.call.function.name)
-    : '';
-  const friendlyTool = rawName ? (toolFriendlyLabels[rawName] ? `${toolFriendlyLabels[rawName]}（${rawName}）` : rawName) : '';
-  const toolSuffix = friendlyTool
-    ? ` · 当前工具：${friendlyTool}${completedTools > 0 ? `（已完成 ${completedTools} 项取证）` : ''}`
-    : completedTools > 0
-      ? `（已完成 ${completedTools} 项取证）`
-      : '';
-  return `当前步骤：${phaseLabel}${toolSuffix}`;
+  };
+  const activeTool = [...toolParts].reverse().find(isActiveTool);
+  const finishedTools = toolParts.filter(isFinishedTool);
+  const lastFinishedTool = finishedTools.at(-1);
+  const formatTool = (row: (typeof toolParts)[number] | undefined): string => {
+    if (!row || row.part.type !== 'tool_call') return '';
+    const rawName = row.part.tool?.name || row.part.call.function.name;
+    if (!rawName) return '';
+    return toolFriendlyLabels[rawName] ? `${toolFriendlyLabels[rawName]}（${rawName}）` : rawName;
+  };
+  const hydratedWithoutLivePhase = projection.phase === 'preparing' && projection.parts.length > 0 && !activeTool;
+  const phaseText = hydratedWithoutLivePhase
+    ? '当前阶段：分析进行中（实时阶段未同步）'
+    : `当前步骤：${runPhaseLabels[projection.phase] ?? '执行分析'}`;
+  const activeToolText = formatTool(activeTool);
+  const lastFinishedText = formatTool(lastFinishedTool);
+  const completedCount = finishedTools.length;
+  const toolSuffix = activeToolText
+    ? ` · 当前工具：${activeToolText}${completedCount > 0 ? `（已完成 ${completedCount} 项取证）` : ''}`
+    : lastFinishedText
+      ? ` · 最近一次取证：${lastFinishedText}（已完成 ${completedCount} 项取证）`
+      : completedCount > 0
+        ? `（已完成 ${completedCount} 项取证）`
+        : '';
+  return `${phaseText}${toolSuffix}`;
 }
 
 export const executionLabels: Record<string, string> = {
@@ -179,6 +208,8 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   onRequestClose?: () => void;
   feedbackPrefill?: InvestigationFeedbackPrefill | null;
   onPrefillRecoveryClose?: (prefill: RetestRecoveryPrefill) => void;
+  entryStartBlockedNotice?: string;
+  onDismissEntryStartBlockedNotice?: () => void;
   sourceEvidence?: TemplateResult;
   contextPanel?: unknown;
 }) {
@@ -381,8 +412,8 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           <div style="min-width:0;">
             <div class="inv-title-row">
               <h2 class="investigation-detail-title" tabindex="-1">${investigationSubject(detail.title, detail.context?.entry)}</h2>
-              <app-badge variant=${displayClarification ? 'warn' : executionBadgeVariant(displayExecution)}>${displayClarification ? '待补充线索' : displayExecution ? executionLabels[displayExecution] ?? '未知' : '未开始'}</app-badge>
-              <app-badge variant="muted">${lifecycleLabels[detail.lifecycle]}</app-badge>
+              <app-badge variant=${displayClarification ? 'warn' : executionBadgeVariant(displayExecution)}>本轮：${displayClarification ? '待补充线索' : displayExecution ? executionLabels[displayExecution] ?? '未知' : '未开始'}</app-badge>
+              <app-badge variant="muted">调查：${lifecycleLabels[detail.lifecycle]}</app-badge>
               ${detail.problemStatus !== 'not_applicable' ? html`<app-badge variant=${detail.problemStatus === 'resolved' ? 'ok' : 'warn'}>问题：${problemLabels[detail.problemStatus]}</app-badge>` : nothing}
             </div>
             <div class="inv-meta">
@@ -424,6 +455,13 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             @click=${() => options.onRequestClose?.()}>关闭调查</button>` : nothing}
         </div>
       </div>
+
+      ${options.entryStartBlockedNotice ? html`
+        <div class="inv-banner inv-banner--warn" role="status">
+          <span>${options.entryStartBlockedNotice}</span>
+          ${options.onDismissEntryStartBlockedNotice ? html`<button type="button" class="inv-banner-link" @click=${options.onDismissEntryStartBlockedNotice}>知道了</button>` : nothing}
+        </div>
+      ` : nothing}
 
       ${isHistorical && latestResult ? html`
         <div class="inv-banner inv-banner--warn" role="status">

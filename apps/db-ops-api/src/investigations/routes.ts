@@ -132,13 +132,20 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
       for (const item of result.items) {
         const entry = summaries.get(item.id);
         if (!entry) continue;
-        items.push({ ...item, canOperate: entry.canOperate, latestOutcome: entry.latestOutcome });
+        items.push({ ...item, canOperate: entry.canOperate, latestOutcome: entry.latestOutcome, derivedRunState: entry.derivedRunState });
       }
     } else {
       for (const item of result.items) {
         try {
-          const latest = await observation.results.list(actor, item.id, undefined, 1);
-          items.push({ ...item, canOperate: await workflow.canOperate(actor, item.id), latestOutcome: latest.items[0] ? { resultId: latest.items[0].id, resultVersion: latest.items[0].version, summary: latest.items[0].result.summary, gaps: latest.items[0].result.unresolvedQuestions } : null });
+          const [latest, snapshot] = await Promise.all([
+            observation.results.list(actor, item.id, undefined, 1),
+            observation.stream.snapshot(actor, item.id),
+          ]);
+          const run = item.activeRequestId
+            ? snapshot.runs.find(r => r.requestId === item.activeRequestId)
+            : snapshot.runs.at(-1);
+          const derivedRunState = run ? (run.resolution === 'outcome_unknown' ? 'unknown' : run.state) : item.activeRequestId ? 'queued' : null;
+          items.push({ ...item, canOperate: await workflow.canOperate(actor, item.id), derivedRunState, latestOutcome: latest.items[0] ? { resultId: latest.items[0].id, resultVersion: latest.items[0].version, summary: latest.items[0].result.summary, gaps: latest.items[0].result.unresolvedQuestions } : null });
         } catch (error) { if (error instanceof InvestigationStoreError && [403, 404].includes(error.statusCode)) continue; throw error; }
       }
     }

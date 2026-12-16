@@ -718,4 +718,77 @@ describe('investigation-detail audit fixes', () => {
     expect(container.querySelector('investigation-supplement')).not.toBeNull();
     expect(container.querySelector('textarea[aria-label="继续调查"]')).toBeNull();
   });
+
+  it('does not misreport finished hydrated tool as current tool or preparing phase, and labels round vs lifecycle badges (#1162)', () => {
+    const controller = makeController({
+      snapshot: {
+        investigationId: 'inv-1',
+        watermark: 3,
+        documents: [],
+        metadata: { version: 2, lifecycle: 'open', problemStatus: 'unconfirmed' },
+        runs: [{ requestId: 'req-hydrated', runId: 'run-hydrated', state: 'running', resolution: 'known' }],
+        projection: {
+          runs: {
+            'run-hydrated': {
+              runId: 'run-hydrated',
+              phase: 'preparing',
+              parts: [
+                {
+                  messageId: 'm-1',
+                  part: {
+                    id: 'p-call-1',
+                    type: 'tool_call',
+                    status: 'completed',
+                    durable: { kind: 'mysql', reference: 'm-1' },
+                    call: { id: 'tc-1', type: 'function', function: { name: 'read_mysql_activity', arguments: '{}' } },
+                    tool: { name: 'read_mysql_activity', phase: 'persisted' },
+                  },
+                },
+                {
+                  messageId: 'm-2',
+                  part: {
+                    id: 'p-res-1',
+                    type: 'tool_result',
+                    toolCallId: 'tc-1',
+                    status: 'completed',
+                  },
+                },
+              ],
+            },
+          },
+        },
+        evidenceIds: [],
+        results: [],
+        truncated: false,
+        nextBefore: null,
+      },
+    });
+    controller.detail.activeRequestId = 'req-hydrated';
+    controller.detail.lastRequestReconciliation = null;
+
+    const container = document.createElement('div');
+    const onDismiss = vi.fn();
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']),
+      draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {},
+      detailTab: 'evidence',
+      entryStartBlockedNotice: '该来源已关联已有调查且资源范围发生变化，未自动调用模型。',
+      onDismissEntryStartBlockedNotice: onDismiss,
+    }), container);
+
+    const banner = container.querySelector('[aria-label="运行中进度"]')!;
+    expect(banner.textContent).toContain('实时阶段未同步');
+    expect(banner.textContent).toContain('最近一次取证：读取 MySQL 会话与锁链');
+    expect(banner.textContent).not.toContain('当前步骤：准备上下文');
+    expect(banner.textContent).not.toContain('当前工具：');
+
+    const titleRow = container.querySelector('.inv-title-row')!;
+    expect(titleRow.textContent).toContain('本轮：调查中');
+    expect(titleRow.textContent).toContain('调查：进行中');
+
+    expect(container.textContent).toContain('未自动调用模型');
+    const dismissBtn = [...container.querySelectorAll<HTMLButtonElement>('.inv-banner-link')].find(b => b.textContent?.trim() === '知道了')!;
+    dismissBtn.click();
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
 });

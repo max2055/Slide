@@ -478,7 +478,10 @@ export class InvestigationActionList extends LitElement {
     const p = this.page;
     return html`${p.loading ? html`<p role="status">正在读取关联计划…</p>` : nothing}
       ${p.error ? html`<p role="alert">${p.error}</p>` : nothing}
-      ${p.data?.items.map(plan => html`<p><a href=${`/workbench?workspaceTab=actions&plan=${encodeURIComponent(plan.id)}&attentionPlanVersion=${plan.version}&attentionPlanHash=${plan.contentHash}&sourceInvestigation=${encodeURIComponent(this.investigationId)}&returnTo=${encodeURIComponent('/workbench?investigation='+this.investigationId)}`}>${plan.content.impact} · V${plan.version}</a> · ${operationLabels[plan.state]}</p>`)}
+      ${p.data?.items.map(plan => {
+        const href = `/workbench?workspaceTab=actions&plan=${encodeURIComponent(plan.id)}&attentionPlanVersion=${plan.version}&attentionPlanHash=${plan.contentHash}&sourceInvestigation=${encodeURIComponent(this.investigationId)}&returnTo=${encodeURIComponent('/workbench?investigation=' + this.investigationId)}`;
+        return html`<p><a href=${href} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, href)}>${plan.content.impact} · V${plan.version}</a> · ${operationLabels[plan.state]}</p>`;
+      })}
       ${p.data?.items.length === 0 ? html`<p>当前授权范围内暂无关联计划；无需行动时可继续只读复测。</p>` : nothing}
       ${p.data?.partial ? html`<p>本页仅为部分授权记录。</p>` : nothing}
       ${p.data?.nextCursor ? html`<button class="btn" ?disabled=${p.locked} @click=${() => this.read(p.data!.nextCursor!)}>下一页关联计划</button>` : nothing}

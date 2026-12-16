@@ -150,10 +150,23 @@ it('displays friendly resource names and local times, and distinguishes save-and
   expect(view.querySelector('dl')?.textContent).not.toContain('2026-10-30T00:00:00.000Z');
 
   vi.mocked(investigationApi).mockResolvedValueOnce({ id: '00000000-0000-4000-8000-000000000099' });
-  const events: Array<{ id: string; startAnalysis?: boolean }> = [];
+  const events: Array<{ id: string; startAnalysis?: boolean; context?: unknown }> = [];
   view.addEventListener('investigation-draft-created', (e: Event) => events.push((e as CustomEvent).detail));
   const startBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.trim() === '保存并开始分析') as HTMLButtonElement;
   startBtn.click();
   await vi.waitFor(() => expect(events).toHaveLength(1));
-  expect(events[0]).toEqual({ id: '00000000-0000-4000-8000-000000000099', startAnalysis: true });
+  expect(events[0]).toEqual({ id: '00000000-0000-4000-8000-000000000099', context, startAnalysis: true });
+});
+
+it('accepts /resource-diagnosis returnTo link in fallback and loaded entry view (#1162)', async () => {
+  const diagContext = { ...context, returnTo: '/resource-diagnosis?resourceType=instance&resourceId=7' };
+  vi.mocked(investigationApi).mockResolvedValueOnce({ context: diagContext, facts: [], modelInvoked: false });
+  const view = new InvestigationEntry();
+  view.context = diagContext;
+  document.body.append(view);
+  await view.updateComplete;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await view.updateComplete;
+  const link = view.querySelector<HTMLAnchorElement>('a');
+  expect(link?.getAttribute('href')).toBe('/resource-diagnosis?resourceType=instance&resourceId=7');
 });

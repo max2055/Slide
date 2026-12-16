@@ -146,6 +146,7 @@ export class InvestigationsController {
     onDisconnected?: (info: { investigationId: string; revoked: boolean }) => void;
     onFactsRestored?: (investigationId: string) => void;
   };
+  private disconnected = false;
   private disconnectedWaitingRestore = false;
   constructor(
     private update: () => void,
@@ -170,7 +171,7 @@ export class InvestigationsController {
     this.listLoaded = false; this.listError = ''; this.resourceCursors.clear();
     this.forbidden = true; this.loading = false; this.detailLoading = false; this.online = false; this.busy = false; this.cancelRequested = false; this.pending = undefined; this.submission = undefined;
     this.historyBefore = null; this.unsubscribe?.(); this.unsubscribe = undefined;
-    this.disconnectedWaitingRestore = false;
+    this.refreshAgain = false; this.disconnected = false; this.disconnectedWaitingRestore = false;
   }
   dispose() { this.disposed = true; this.clearSensitive(); }
   async loadList(filters = this.filters, more = false, resources = this.resourceFilters) {
@@ -206,6 +207,7 @@ export class InvestigationsController {
     this.generation++; this.contentEpoch++; this.id = ''; this.unsubscribe?.(); this.unsubscribe = undefined;
     this.detail = null; this.snapshot = null; this.history = []; this.evidence = []; this.historyBefore = null;
     this.results = { items: [], nextBefore: null }; this.detailLoading = false; this.online = false; this.cancelRequested = false;
+    this.refreshAgain = false; this.disconnected = false; this.disconnectedWaitingRestore = false;
     this.update();
   }
   async select(id: string, targetResultVersion?: number | null) {
@@ -214,6 +216,7 @@ export class InvestigationsController {
     const generation = ++this.generation; this.id = id;
     this.detail = null; this.snapshot = null; this.history = []; this.evidence = []; this.historyBefore = null;
     this.results = { items: [], nextBefore: null }; this.cancelRequested = false;
+    this.refreshAgain = false; this.disconnected = false; this.disconnectedWaitingRestore = false;
     this.detailLoading = true; this.forbidden = false; this.operationForbidden = false; this.error = ''; this.update();
     try {
       const [detail, facts, results] = await Promise.all([
@@ -239,6 +242,9 @@ export class InvestigationsController {
       if (this.results.nextBefore === beforeCursor) break;
     }
   }
+  private get offlineHidden(): boolean {
+    return this.disconnected || (Boolean(this.unsubscribe) && (!this.online || !this.snapshot));
+  }
   private receive(event: Record<string, unknown>, generation: number) {
     if (generation !== this.generation || this.disposed) return;
     if (event.type === 'investigation.disconnected') {
@@ -246,6 +252,8 @@ export class InvestigationsController {
       const revoked = Boolean(event.revoked);
       this.hooks?.onDisconnected?.({ investigationId: disconnectedId, revoked });
       this.contentEpoch++; this.listGeneration++;
+      this.refreshAgain = false;
+      this.disconnected = true;
       this.online = false;
       // A transport outage cannot prove continued authority. Drop content immediately.
       this.snapshot = null; this.history = []; this.evidence = []; this.results = { items: [], nextBefore: null };
@@ -261,6 +269,7 @@ export class InvestigationsController {
       // An authorized snapshot updates facts within the same content lifetime.
       // Only disconnect/revocation invalidate pending pages; otherwise an initial
       // or refreshed snapshot can discard a legitimate older HTTP page forever.
+      this.disconnected = false;
       this.snapshot = event as unknown as InvestigationSnapshot; this.online = true; this.error = '';
       void this.refreshFacts(generation);
     } else if (event.type === 'investigation.event' && this.snapshot) {
@@ -273,16 +282,17 @@ export class InvestigationsController {
     this.update();
   }
   refreshFacts(generation = this.generation): Promise<void> {
-    if (generation !== this.generation || this.disposed) return Promise.resolve();
+    if (generation !== this.generation || this.disposed || this.forbidden || this.offlineHidden) return Promise.resolve();
     if (this.refreshing) { this.refreshAgain = true; return this.refreshing; }
     this.refreshing = (async () => {
       do { this.refreshAgain = false; await this.readFacts(this.generation); }
-      while (this.refreshAgain && !this.disposed && !this.forbidden);
+      while (this.refreshAgain && !this.disposed && !this.forbidden && !this.offlineHidden);
     })().finally(() => this.refreshing = undefined);
     return this.refreshing;
   }
   private async readFacts(generation: number) {
     const id = this.id;
+    if (!id || this.disposed || this.forbidden || this.offlineHidden) return;
     const epoch = this.contentEpoch, ordinal = ++this.refreshOrdinal;
     try {
       const [detail, results, facts] = await Promise.all([
@@ -292,7 +302,7 @@ export class InvestigationsController {
       const latestRes = (results.items[0]?.result ?? (detail as InvestigationRecord & { latestResult?: { result?: InvestigationResult } }).latestResult?.result) ?? null;
       const evidenceIds = [...new Set([...(this.snapshot?.evidenceIds ?? []), ...resultEvidenceIdsOf(latestRes)])];
       const evidence = await Promise.all(evidenceIds.map(eid => investigationApi<InvestigationEvidence>(`/${id}/evidence/${eid}`)));
-      if (generation !== this.generation || epoch !== this.contentEpoch || ordinal !== this.refreshOrdinal || this.disposed) return;
+      if (generation !== this.generation || epoch !== this.contentEpoch || ordinal !== this.refreshOrdinal || this.disposed || this.forbidden || this.offlineHidden) return;
       this.detail = detail; this.operationForbidden=detail.canOperate===false; this.evidence = evidence;
       this.results = this.results.items.length ? {
         items: [...new Map([...results.items, ...this.results.items].map(r => [r.id, r])).values()],

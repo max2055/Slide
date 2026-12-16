@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { parseEntryContext } from '../../apps/db-ops-api/src/investigations/entry-contracts.ts';
 
 const STANDARD_OPS_PERMISSIONS = [
   'chat:view',
@@ -286,14 +287,19 @@ async function setupProductionWorkbenchFixture(page: Page, permissions: string[]
     }
 
     if (path === '/api/investigations/entry-facts' && method === 'POST') {
-      const requested = route.request().postDataJSON();
+      let validated;
+      try {
+        validated = parseEntryContext(route.request().postDataJSON());
+      } catch {
+        return route.fulfill({ status: 400, json: { error: 'INVESTIGATION_INPUT_INVALID' } });
+      }
       return route.fulfill({
         json: {
-          context: requested,
+          context: validated,
           modelInvoked: false,
           facts: [
             {
-              resource: { type: 'instance', id: 7 },
+              resource: validated.resourceRefs[0],
               source: 'hertzbeat',
               metrics: [
                 {
@@ -316,6 +322,10 @@ async function setupProductionWorkbenchFixture(page: Page, permissions: string[]
     }
 
     if (path === '/api/operations/actions/plans') {
+      const canActions = permissions.includes('*') || permissions.includes('operations:actions:view');
+      if (!canActions) {
+        return route.fulfill({ status: 404, json: { error: 'OPERATIONS_NOT_FOUND' } });
+      }
       return route.fulfill({ json: { items: [], partial: false, nextCursor: null } });
     }
 
@@ -628,6 +638,7 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
   await expect(page.locator('button[data-investigation]')).toHaveCount(1);
 
   // 3. Running investigation detail: live Hero progress + 查看过程 → + friendly resource names
+  // Also verify P2-8: navigating list(exec=running) -> detail -> 待处理 -> 调查 retains exec=running!
   await page.locator('button[data-investigation]').first().click();
   await expect(page).toHaveURL(new RegExp(`investigation=${INV_RUNNING_ID}`));
   await expect(page.locator('.inv-banner--info')).toContainText('read_mysql_activity');
@@ -636,10 +647,17 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
   await capture1162(page, '03-detail-running-1440x900');
   await page.locator('.inv-banner--info').getByRole('button', { name: /查看过程/ }).click();
   await expect(page.getByRole('tab', { name: /^执行过程/ })).toHaveAttribute('aria-selected', 'true');
+  await page.getByRole('tab', { name: '待处理', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
+  await page.getByRole('tab', { name: '调查', exact: true }).click();
+  await expect(page).toHaveURL(/exec=running/);
+  await expect(page.locator('button[data-investigation]')).toHaveCount(1);
 
   // 4. Completed DB detail: cleaned Tab 2「处置与复测」, unified Tab 3「继续排查」, Hero「交接草案」dialog
   await page.goto(`/workbench?investigation=${INV_DB_ID}`);
   await expect(page.getByRole('heading', { name: 'MySQL 主库锁等待飙升' })).toBeVisible();
+  await expect(page.locator('.inv-title-row')).toContainText('本轮：已完成');
+  await expect(page.locator('.inv-title-row')).toContainText('调查：进行中');
   await expect(page.locator('.inv-meta')).toContainText('mysql-prod-1');
   await capture1162(page, '04-detail-evidence-1440x900');
 
@@ -660,25 +678,24 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await capture1162(page, '07-detail-tab3-gap-1366x768');
 
-  // Hero「交接草案」auto-loading dialog
+  // Hero「交接草案」auto-loading dialog (without operations:actions:view -> skips plans API, zero 404)
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.locator('.inv-hero-actions').getByRole('button', { name: '交接草案', exact: true }).click();
   const handoffDialog = page.locator('app-dialog[title="交接草案"]');
   await expect(handoffDialog).toContainText('orders 库存在长事务持有行锁');
+  await expect(handoffDialog).toContainText('当前账号无历史行动查看权限');
+  await expect(handoffDialog).not.toContainText('记录不可访问');
   await capture1162(page, '08-detail-handoff-dialog-1440x900');
   await page.keyboard.press('Escape');
 
-  // 5. Isolated ?entry= confirmation mode (hides historical list & filters below, friendly resource name, dual actions)
+  // 5. Isolated ?entry= confirmation mode (strict InvestigationEntryContextSchema, friendly resource name, dual actions)
   const entryPayload = encodeURIComponent(JSON.stringify({
     schemaVersion: 1,
-    source: 'dashboard',
-    subject: { kind: 'resource', resource: { type: 'instance', id: 7 } },
     resourceRefs: [{ type: 'instance', id: 7, role: 'primary' }],
     sourceEventIds: [],
     from: '2026-12-15T08:00:00.000Z',
     to: '2026-12-15T09:00:00.000Z',
     returnTo: '/dashboard?scope=instance',
-    title: 'MySQL 主库连接数与锁等待确认',
   }));
   await page.goto(`/workbench?entry=${entryPayload}`);
   const entryEl = page.locator('investigation-entry');
@@ -693,5 +710,289 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
 
   expect(tracker.legacyCalls).toEqual([]);
   expect(tracker.apiErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test('review #1176 regressions: offline fail-closed, scope drift guard, 503 draft recovery, /resource-diagnosis entry, reconnect scroll & SPA action links', async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', error => pageErrors.push(error.message));
+  const perms = [...STANDARD_OPS_PERMISSIONS, 'operations:actions:view'];
+  const tracker = await setupProductionWorkbenchFixture(page, perms);
+
+  // Override WS & specific API endpoints to test disconnect race, scroll restore, scope drift, 503 detail, diagnosis entry, and SPA plan links
+  let wsServer: { send: (msg: string) => void; close: (opts?: { code?: number }) => void } | null = null;
+  let detailCalls = 0;
+  let failDetail503 = false;
+  let runStarts = 0;
+  let draftMode: 'widened' | 'fail503' | 'fresh' = 'widened';
+  const WIDENED_ID = '44444444-4444-4444-8444-444444444401';
+  const FAIL503_ID = '55555555-5555-4555-8555-555555555502';
+  const DIAG_DRAFT_ID = '66666666-6666-4666-8666-666666666603';
+  const isoNow = new Date().toISOString();
+
+  await page.routeWebSocket('**/agent-ws', socket => {
+    wsServer = { send: msg => socket.send(msg), close: opts => socket.close(opts) };
+    socket.onMessage(message => {
+      const parsed = JSON.parse(String(message));
+      if (parsed.type === 'auth') {
+        socket.send(JSON.stringify({ type: 'auth_ok' }));
+      } else if (parsed.type === 'investigation.watch') {
+        socket.send(JSON.stringify({
+          type: 'investigation.snapshot',
+          investigationId: parsed.id,
+          watermark: 1,
+          documents: [],
+          metadata: { version: 4, lifecycle: 'open', problemStatus: 'unconfirmed' },
+          runs: [],
+          projection: { runs: {}, documents: [] },
+          evidenceIds: parsed.id === INV_DB_ID ? ['ev-orig-1'] : [],
+          truncated: false,
+          nextBefore: null,
+        }));
+      }
+    });
+  });
+
+  await page.route(`**/api/investigations/${INV_DB_ID}/feedback`, async route => {
+    // Provide enough historical feedback rows so Tab 3 scrolls cleanly on 1366x768
+    const items = Array.from({ length: 10 }, (_, idx) => ({
+      id: `fb-scroll-${idx + 1}`,
+      createdAt: isoNow,
+      actorId: 10,
+      command: { kind: 'handling', resultId: 'res-db-1', resultVersion: 1, note: `第 ${idx + 1} 条人工复核记录，确认长事务来源并跟踪锁等待回落情况。` },
+      references: [],
+      staleResult: false,
+      staleVerification: false,
+    }));
+    await route.fulfill({ json: { items, nextBefore: null } });
+  });
+
+  await page.route('**/api/operations/actions/plans*', async route => {
+    const reqUrl = new URL(route.request().url());
+    if (reqUrl.pathname === '/api/operations/actions/plans') {
+      return route.fulfill({
+        json: {
+          items: [{
+            id: 'plan-spa-1',
+            investigationId: INV_DB_ID,
+            version: 1,
+            contentHash: 'h'.repeat(64),
+            state: 'approved',
+            content: { resultVersion: 1, impact: '历史只读演练计划' },
+            executions: [],
+            updatedAt: isoNow,
+          }],
+          partial: false,
+          nextCursor: null,
+        },
+      });
+    }
+    return route.fallback();
+  });
+
+  await page.route('**/api/investigations/drafts', async route => {
+    let validated;
+    try {
+      validated = parseEntryContext(route.request().postDataJSON());
+    } catch {
+      return route.fulfill({ status: 400, json: { error: 'INVESTIGATION_INPUT_INVALID' } });
+    }
+    const id = draftMode === 'widened' ? WIDENED_ID : draftMode === 'fail503' ? FAIL503_ID : DIAG_DRAFT_ID;
+    return route.fulfill({ json: { id, context: validated, modelInvoked: false } });
+  });
+
+  await page.route(`**/api/investigations/${WIDENED_ID}**`, async route => {
+    const p = new URL(route.request().url()).pathname;
+    if (p.endsWith('/runs')) { runStarts++; return route.fulfill({ status: 202, json: { id: WIDENED_ID, requestId: 'req-bad' } }); }
+    if (p.endsWith('/results') || p.endsWith('/feedback')) return route.fulfill({ json: { items: [], nextBefore: null } });
+    if (p.endsWith('/facts')) return route.fulfill({ json: { documents: [], nextBefore: null } });
+    if (p.endsWith('/workflow')) return route.fulfill({ json: { investigationId: WIDENED_ID, version: 2, scopeVersion: 's2', resources: [{ type: 'instance', id: 7, role: 'primary' }, { type: 'instance', id: 9, role: 'related' }], suggestions: [], partial: false, receipts: [], nextBefore: null } });
+    return route.fulfill({
+      json: {
+        id: WIDENED_ID, sessionId: 'sess-widened', title: '资源只读调查', goal: '核对所选资源与时间窗口内的授权事实，保留证据与缺口。',
+        profileId: 'ops', version: 2, lifecycle: 'open', problemStatus: 'unconfirmed', activeRequestId: null,
+        resources: [{ type: 'instance', id: 7, role: 'primary' }, { type: 'instance', id: 9, role: 'related' }],
+        owner: { kind: 'user', id: 10 }, canOperate: true, derivedRunState: null, createdAt: isoNow, updatedAt: isoNow,
+      },
+    });
+  });
+
+  await page.route(`**/api/investigations/${FAIL503_ID}**`, async route => {
+    const p = new URL(route.request().url()).pathname;
+    if (p.endsWith('/runs')) { runStarts++; return route.fulfill({ status: 202, json: { id: FAIL503_ID, requestId: 'req-503' } }); }
+    if (failDetail503) return route.fulfill({ status: 503, json: { error: 'TEMP_UNAVAILABLE' } });
+    if (p.endsWith('/results') || p.endsWith('/feedback')) return route.fulfill({ json: { items: [], nextBefore: null } });
+    if (p.endsWith('/facts')) return route.fulfill({ json: { documents: [], nextBefore: null } });
+    if (p.endsWith('/workflow')) return route.fulfill({ json: { investigationId: FAIL503_ID, version: 1, scopeVersion: 's1', resources: [{ type: 'instance', id: 7, role: 'primary' }], suggestions: [], partial: false, receipts: [], nextBefore: null } });
+    return route.fulfill({
+      json: {
+        id: FAIL503_ID, sessionId: 'sess-503', title: '资源只读调查', goal: '核对所选资源与时间窗口内的授权事实，保留证据与缺口。',
+        profileId: 'ops', version: 1, lifecycle: 'open', problemStatus: 'unconfirmed', activeRequestId: null,
+        resources: [{ type: 'instance', id: 7, role: 'primary' }],
+        owner: { kind: 'user', id: 10 }, canOperate: true, derivedRunState: null, createdAt: isoNow, updatedAt: isoNow,
+      },
+    });
+  });
+
+  await page.route(`**/api/investigations/${DIAG_DRAFT_ID}**`, async route => {
+    const p = new URL(route.request().url()).pathname;
+    if (p.endsWith('/runs')) { runStarts++; return route.fulfill({ status: 202, json: { id: DIAG_DRAFT_ID, requestId: 'req-diag' } }); }
+    if (p.endsWith('/results') || p.endsWith('/feedback')) return route.fulfill({ json: { items: [], nextBefore: null } });
+    if (p.endsWith('/facts')) return route.fulfill({ json: { documents: [], nextBefore: null } });
+    if (p.endsWith('/workflow')) return route.fulfill({ json: { investigationId: DIAG_DRAFT_ID, version: 1, scopeVersion: 's-diag', resources: [{ type: 'instance', id: 7, role: 'primary' }], suggestions: [], partial: false, receipts: [], nextBefore: null } });
+    return route.fulfill({
+      json: {
+        id: DIAG_DRAFT_ID, sessionId: 'sess-diag', title: '资源只读调查', goal: '核对所选资源与时间窗口内的授权事实，保留证据与缺口。',
+        profileId: 'ops', version: 1, lifecycle: 'open', problemStatus: 'unconfirmed', activeRequestId: null,
+        resources: [{ type: 'instance', id: 7, role: 'primary' }],
+        owner: { kind: 'user', id: 10 }, canOperate: true, derivedRunState: null, createdAt: isoNow, updatedAt: isoNow,
+      },
+    });
+  });
+
+  await page.route('**/api/resources/instance/7/evidence*', route => route.fulfill({
+    json: { generatedAt: isoNow, facts: [{ id: 'f-1', kind: 'observation', status: 'fact', quality: 'good', observedAt: isoNow, validUntil: isoNow, source: 'hertzbeat', correlationId: 'c1', provenance: {}, payload: { metricId: 'connections', value: 412 } }], inferences: [], hypotheses: [], gaps: [], truncated: false },
+  }));
+
+  // 1. Scenario I (P1-1): queued refreshAgain during disconnect MUST NOT republish detail while offline
+  let releaseHold!: () => void;
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await page.route(`**/api/investigations/${INV_DB_ID}`, async route => {
+    detailCalls++;
+    if (detailCalls === 2) {
+      await new Promise<void>(resolve => { releaseHold = resolve; });
+    }
+    await route.fallback();
+  });
+  await page.goto(`/workbench?investigation=${INV_DB_ID}`);
+  await expect.poll(() => typeof releaseHold).toBe('function');
+  // Queue a second refresh via investigation.event, then drop WS while first refresh is in flight
+  wsServer!.send(JSON.stringify({
+    type: 'investigation.event',
+    event: { investigationId: INV_DB_ID, sequence: 2, type: 'investigation.changed', payload: { version: 4, lifecycle: 'open', problemStatus: 'unconfirmed' } },
+  }));
+  await page.evaluate(() => {
+    const pageEl = document.querySelector('investigations-page') as any;
+    pageEl.controller.receive({ type: 'investigation.disconnected', revoked: false }, pageEl.controller.generation);
+  });
+  await expect(page.locator('.workspace-error[role="alert"]')).toContainText('连接中断');
+  await expect(page.locator('.investigation-detail-title')).toHaveCount(0);
+  const callsBeforeRelease = detailCalls;
+  releaseHold();
+  await page.waitForTimeout(250);
+  // Still offline -> zero new HTTP detail fetches and sensitive detail stays hidden!
+  expect(detailCalls).toBe(callsBeforeRelease);
+  await expect(page.locator('.investigation-detail-title')).toHaveCount(0);
+
+  // Restore via fresh authorized snapshot
+  wsServer!.send(JSON.stringify({
+    type: 'investigation.snapshot',
+    investigationId: INV_DB_ID,
+    watermark: 2,
+    documents: [],
+    metadata: { version: 4, lifecycle: 'open', problemStatus: 'unconfirmed' },
+    runs: [],
+    projection: { runs: {}, documents: [] },
+    evidenceIds: ['ev-orig-1'],
+    truncated: false,
+    nextBefore: null,
+  }));
+  await expect(page.locator('.investigation-detail-title')).toBeVisible();
+
+  // 2. Scenario H (P2-7): scroll Tab 3 to 435px on 1366x768, consecutive disconnects, restore exact tab & scrollTop
+  await page.getByRole('tab', { name: /^补充与协作/ }).click();
+  await expect(page.locator('investigation-feedback')).toContainText('第 10 条人工复核记录');
+  const targetScroll = await page.evaluate(() => {
+    const main = document.querySelector<HTMLElement>('main.content')!;
+    const maxScroll = Math.max(0, main.scrollHeight - main.clientHeight);
+    const want = Math.min(435, maxScroll);
+    main.scrollTop = want;
+    return main.scrollTop;
+  });
+  expect(targetScroll).toBeGreaterThan(200);
+  await page.evaluate(() => {
+    const pageEl = document.querySelector('investigations-page') as any;
+    const gen = pageEl.controller.generation;
+    // Two consecutive disconnects before restore must NOT overwrite bookmark with 0
+    pageEl.controller.receive({ type: 'investigation.disconnected', revoked: false }, gen);
+    pageEl.controller.receive({ type: 'investigation.disconnected', revoked: false }, gen);
+  });
+  await expect(page.locator('.investigation-detail-title')).toHaveCount(0);
+  wsServer!.send(JSON.stringify({
+    type: 'investigation.snapshot',
+    investigationId: INV_DB_ID,
+    watermark: 3,
+    documents: [],
+    metadata: { version: 4, lifecycle: 'open', problemStatus: 'unconfirmed' },
+    runs: [],
+    projection: { runs: {}, documents: [] },
+    evidenceIds: ['ev-orig-1'],
+    truncated: false,
+    nextBefore: null,
+  }));
+  await expect(page.getByRole('tab', { name: /^补充与协作/ })).toHaveAttribute('aria-selected', 'true');
+  await expect.poll(async () => page.evaluate(() => Math.round(document.querySelector<HTMLElement>('main.content')?.scrollTop ?? 0)))
+    .toBeGreaterThanOrEqual(targetScroll - 4);
+
+  // 3. Scenario D (P2-8): clicking concrete historical action plan in Tab 2 uses SPA navigation (zero document reload)
+  await page.getByRole('tab', { name: '处置与复测', exact: true }).click();
+  await expect(page.locator('investigation-action-list')).toContainText('历史只读演练计划');
+  await page.evaluate(() => { (window as any).__spaMarker1162 = 'alive'; });
+  await page.locator('investigation-action-list a').first().click();
+  await expect(page).toHaveURL(/workspaceTab=actions&plan=plan-spa-1/);
+  expect(await page.evaluate(() => (window as any).__spaMarker1162)).toBe('alive');
+
+  // 4. Scenario F (P1-2): save-and-start with widened existing draft refuses auto /runs and shows warning banner
+  draftMode = 'widened';
+  const strictEntry = encodeURIComponent(JSON.stringify({
+    schemaVersion: 1,
+    resourceRefs: [{ type: 'instance', id: 7, role: 'primary' }],
+    sourceEventIds: [],
+    from: '2026-12-15T08:00:00.000Z',
+    to: '2026-12-15T09:00:00.000Z',
+    returnTo: '/dashboard?scope=instance',
+  }));
+  await page.goto(`/workbench?entry=${strictEntry}`);
+  await page.locator('investigation-entry').getByRole('button', { name: '保存并开始分析', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`investigation=${WIDENED_ID}`));
+  await expect(page.locator('.inv-banner--warn')).toContainText('本次未自动调用模型');
+  expect(runStarts).toBe(0);
+
+  // 5. Scenario C (P1-4): draft saved ok -> detail GET 503 -> shows explicit recovery card (NOT silent list), retry restores read-only
+  draftMode = 'fail503';
+  failDetail503 = true;
+  const entry503 = encodeURIComponent(JSON.stringify({
+    schemaVersion: 1,
+    resourceRefs: [{ type: 'instance', id: 7, role: 'primary' }],
+    sourceEventIds: [],
+    from: '2026-12-15T08:10:00.000Z',
+    to: '2026-12-15T09:10:00.000Z',
+    returnTo: '/dashboard?scope=instance',
+  }));
+  await page.goto(`/workbench?entry=${entry503}`);
+  await page.locator('investigation-entry').getByRole('button', { name: '保存并开始分析', exact: true }).click();
+  await expect(page.locator('investigations-page')).toContainText('调查草案已保存，等待读取详情');
+  await expect(page.locator('investigations-page [role="alert"]')).toContainText('尚未启动模型分析');
+  expect(runStarts).toBe(0);
+  failDetail503 = false;
+  await page.getByRole('button', { name: '重试读取该调查', exact: true }).click();
+  await expect(page.locator('.investigation-detail-title')).toBeVisible();
+  expect(runStarts).toBe(0);
+
+  // 6. Scenario E (P1-3): /resource-diagnosis -> 开始只读诊断 passes real parseEntryContext and saves draft
+  draftMode = 'fresh';
+  await page.goto('/resource-diagnosis?resourceType=instance&resourceId=7');
+  await expect(page.locator('resource-diagnosis-page')).toBeVisible();
+  await page.locator('resource-diagnosis-page').getByRole('button', { name: '开始只读诊断', exact: true }).click();
+  await expect(page).toHaveURL(/\/workbench\?entry=/);
+  const diagEntry = page.locator('investigation-entry');
+  await expect(diagEntry).toContainText('mysql-prod-1');
+  await expect(diagEntry.getByRole('link', { name: '返回来源', exact: true })).toHaveAttribute('href', /\/resource-diagnosis\?/);
+  await expect(diagEntry.getByRole('button', { name: '保存并开始分析', exact: true })).toBeEnabled();
+  await diagEntry.getByRole('button', { name: '仅保存草案（不调模型）', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`investigation=${DIAG_DRAFT_ID}`));
+  await expect(page.locator('.investigation-detail-title')).toBeVisible();
+
+  expect(tracker.legacyCalls).toEqual([]);
   expect(pageErrors).toEqual([]);
 });
