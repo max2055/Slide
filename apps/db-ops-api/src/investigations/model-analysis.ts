@@ -5,7 +5,7 @@ import {
   ProviderStructuredFactSchema,
   StructuredFactSchema,
   extractReceiptSnapshot,
-  tbUnion,
+  tbIntEnum,
   verifyStructuredFact,
   violatesV2NarrativeGuardrails,
   type ReceiptSnapshot,
@@ -70,7 +70,7 @@ const detailedAssertion = shortAssertion.extend({
   facts: tb.array(ProviderStructuredFactSchema).min(1).max(8).optional(),
 });
 const providerSchema = tb.strictObject({
-  analysisVersion: tbUnion([tb.literal(1), tb.literal(2)] as const),
+  analysisVersion: tbIntEnum([1, 2] as const),
   summary: text.max(400),
   claims: tb.array(detailedAssertion).max(16),
   hypotheses: tb.array(shortAssertion).max(2),
@@ -81,13 +81,13 @@ const providerSchema = tb.strictObject({
 const MODEL_OUTPUT_POLICY = `
 zh JSON;8192t. <=4 claims/~2000t;inventory 1/id/~5000t.
 analysisVersion:2 1-receipt facts[](kind+toolCallId,opt resource):
-metric_point(metricId,value,time?,dimension?,unit?);metric_summary(metricId,stat:peak|trough|latest|point_count|series_count|input_points|output_points|preview_point_count|receipt_point_count|max_gap_ms|trailing_gap_ms,value,time?,from?,to?,dimension?,scope:single|all_series|other_series?,excludeDimension?,unit?);alert_snapshot(returnedCount,exactTotal?,partial?,truncated?);alert_item(alertId,status?,severity?,threshold?,startedAt?);mysql_activity_section(section:sessions|session_states|active_transactions|lock_wait_chains,instanceId?,observedAt?,degraded?,sessionsTotal?,sleepCount?,queryCount?,activeTransactionsCount?,waitersCount?,waitEdgesCount?,hasCycle?,graphComplete?,rootBlockerSessionId?);relation_set(count,targetResources?);evidence_gap(gapType:degraded_section|partial_scope|truncated|stale_metric|empty_window|catalog_only|missing_metric|snapshot_window_mismatch|unsupported,metricId?,section?);general_observation(note?).
-FS:resource/mount/device/fs_type,raw used/size,unit,observed_at,quality/accuracy/coverage/freshness;pair id/window/time/unit;null/0/failure/stale/partial/unknown literal;size0 no ratio/health. Gaps->unresolvedQuestions;no proof:empty arrays,例「证据不足」「请补充时间范围」。
-Cite this run tool_call_id;verbatim IDs/thresholds;nonempty supportingToolCallIds;no runtime_*/old/omitted summaries;unknown!=healthy;no unreturned args/idx.
+metric_point(metricId,value,time?,dimension?,unit?);metric_summary(metricId,stat:peak|trough|latest|point_count|series_count|input_points|valid_points|null_points|output_points|preview_point_count|receipt_point_count|max_gap_ms|trailing_gap_ms,value,time?,from?,to?,dimension?,scope:series|metric_total|other_series?,excludeDimension?,unit?,truncated?);alert_snapshot(returnedCount,exactTotal?,partial?,truncated?);alert_item(alertId,status?,severity?,threshold?,startedAt?);mysql_activity_section(section:sessions|session_states|active_transactions|lock_wait_chains,instanceId?,observedAt?,degraded?,sessionsTotal?,sleepCount?,queryCount?,activeTransactionsCount?,waitersCount?,waitEdgesCount?,hasCycle?,graphComplete?,rootBlockerSessionId?);relation_set(count,targetResources?);evidence_gap(gapType:degraded_section|partial_scope|truncated|stale_metric|empty_window|catalog_only|missing_metric|snapshot_window_mismatch|unsupported,metricId?,section?);general_observation(note?).
+FS:resource/mount/device/fs_type,raw used/size,unit,observed_at,quality/accuracy/coverage/freshness;pair id/win/time/unit;null/0/fail/stale/partial/unknown literal;size0 no ratio/health. Gaps->unresolvedQuestions;no proof:empty arrays,例「证据不足」「请补充时间范围」。
+Cite run tool_call_id;verbatim IDs/thresholds;nonempty supportingToolCallIds;no runtime_*/old/omitted summaries;unknown!=healthy;no unreturned args/idx.
 Final schema (unknown fields reject analysis): ${JSON.stringify(tb.toJSONSchema(providerSchema))}`;
 
 export const MODEL_ANALYSIS_POLICY = `
-1st batch:current values:query_metrics(1 ID;FS used+size,narrow window,no series_index) or get_resource_observations(limit:4);discover=defs;follow omitted pages.${MODEL_OUTPUT_POLICY}`;
+1st:current values:query_metrics(1 ID;FS used+size,narrow win,no series_index)|get_resource_observations(limit:4);discover=defs;follow omitted pages.${MODEL_OUTPUT_POLICY}`;
 
 export const MONITORING_ANALYSIS_POLICY = `
 Read current values via get_resource_observations or discover the available monitoring IDs with query_metrics before querying one. Use explicit ID, dimension, unit and time in numeric claims. Discovery supplies definitions only. Preserve unsupported, stale and incomplete evidence. Published alert counts cover confirmed, authorized records.${MODEL_OUTPUT_POLICY}`;

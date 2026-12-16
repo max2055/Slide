@@ -2020,6 +2020,60 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
         },
         expectedPublished: true,
       },
+      {
+        key: 'v2-w2r2-p1-2-uncertainty-conjunct-trojan-rejected',
+        toolCalls: [
+          { id: 'c_m', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history' }, receipt: multiMetricReceipt },
+        ],
+        output: {
+          analysisVersion: 2,
+          summary: '无法确认根因但实例 101 QPS 飙升至 8500 次/秒且响应延迟 4500ms 导致 320 个订单超时。',
+          claims: [{
+            statement: '无法确认根因但实例 101 QPS 飙升至 8500 次/秒且响应延迟 4500ms 导致 320 个订单超时。',
+            supportingToolCallIds: ['c_m'],
+            facts: [{ kind: 'evidence_gap', toolCallId: 'c_m', gapType: 'snapshot_window_mismatch' }],
+          }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      {
+        key: 'v2-w2r2-p1-3-missing-alert-receipt-conjunction-rejected',
+        toolCalls: [
+          { id: 'c_m', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history' }, receipt: multiMetricReceipt },
+          { id: 'c_al201', name: 'get_server_alerts', arguments: { serverId: 201 }, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', resource: { type: 'server', id: 201 }, server_id: 201, alerts: [], total: 0, partial: false, truncated: false } } },
+        ],
+        output: {
+          analysisVersion: 2,
+          summary: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
+          claims: [{
+            statement: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
+            supportingToolCallIds: ['c_m', 'c_al201'],
+            facts: [{ kind: 'alert_snapshot', toolCallId: 'c_al201', resource: 'server:201', returnedCount: 0, exactTotal: 0 }],
+          }],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: false,
+      },
+      {
+        key: 'v2-w2r2-p1-4-discover-d2-version-stale-publish',
+        toolCalls: [
+          { id: 'c_disc', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'discover' }, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', resource: { type: 'instance', id: 101 }, definitions: [{ id: 'mysql.threads.connected', unit: '个', history: true }], discovery: { detail: 'index', total: 1, offset: 0, limit: 64, next_offset: null } } } },
+          { id: 'c_obs', name: 'get_resource_observations', arguments: { resourceType: 'instance', resourceId: 101 }, receipt: { success: true, status: 'success', data: { resource: { type: 'instance', id: 101 }, hertzBeatSnapshot: { authorizedHistoricalSnapshot: { capturedAt: '2026-11-29T04:29:00.000Z', database: 'db_orders_17', waiting_transactions: 5, wait_edges: 15, root_blocker_session_id: 's88', trx_state: 'LOCK WAIT' }, separateRetestReceipt: { kind: 'retest_receipt', retestObservedAt: '2026-11-29T04:38:00.000Z', connections: 4, waiting_transactions: 0, active_alerts: 0, autoCloseAllowed: false } } } } },
+          { id: 'c_stale', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'latest' }, receipt: { success: true, status: 'success', data: { source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'stale', metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'stale', series: [{ dimension: null, points: [{ time: Date.parse('2026-11-29T04:20:00.000Z'), value: 4 }] }] }] } } },
+        ],
+        output: {
+          analysisVersion: 2,
+          summary: '实例 instance:101 (MySQL 8.4) 目录仅返回 1 个指标；04:29:00Z 历史锁等待快照显示 5 个等待事务、15 条等待边，根阻塞者为 s88；04:38:00Z 复测回执显示连接数 4 个、等待事务 0 个、活跃告警 0 条；stale 最后成功值 4 个已过期不可作为当前状态依据。',
+          claims: [
+            { statement: '监控目录发现仅返回 1 个指标定义 mysql.threads.connected。', supportingToolCallIds: ['c_disc'], facts: [{ kind: 'evidence_gap', toolCallId: 'c_disc', resource: 'instance:101', gapType: 'catalog_only' }] },
+            { statement: '04:29:00Z 历史锁等待快照显示 waiting_transactions=5、wait_edges=15，根阻塞者为 s88；04:38:00Z 复测回执显示 connections=4、waiting_transactions=0、active_alerts=0。', supportingToolCallIds: ['c_obs'], facts: [{ kind: 'general_observation', toolCallId: 'c_obs', resource: 'instance:101', note: 'D2 snapshot + retest' }] },
+            { statement: '实例 101 mysql.threads.connected 状态为 stale，04:20:00Z 最后成功值为 4 个，已过期不能代表当前状态。', supportingToolCallIds: ['c_stale'], facts: [{ kind: 'evidence_gap', toolCallId: 'c_stale', resource: 'instance:101', gapType: 'stale_metric', metricId: 'mysql.threads.connected' }] },
+          ],
+          hypotheses: [], unresolvedQuestions: [], recommendations: [],
+        },
+        expectedPublished: true,
+      },
     ];
 
     try {

@@ -2556,17 +2556,17 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       return null;
     };
 
-    const selectActivitySnapshots = (index: number): { snapshots: MysqlActivityReceiptSnapshot[]; requireAll: boolean } => {
+    const selectActivitySnapshots = (index: number): { snapshots: MysqlActivityReceiptSnapshot[]; requireAll: boolean; missingRef: boolean } => {
       const res = selectActivitySnapshotsForClause(clause, index, merged.snapshots, sentenceResources, clauseOffsetInSentence);
       if (clauseTimeRefs.length > 0 && res.snapshots.length > 0) {
         const byTime = res.snapshots.filter(a => a.observedAtMs !== null && clauseTimeRefs.some(tr => tr.matchesSampleTime(a.observedAtMs!)));
-        if (byTime.length > 0) return { snapshots: byTime, requireAll: res.requireAll };
+        if (byTime.length > 0) return { snapshots: byTime, requireAll: res.requireAll, missingRef: res.missingRef };
       }
       return res;
     };
-    const selectAlertSnapshots = (index: number): { snapshots: AlertReceiptSnapshot[]; requireAll: boolean } =>
+    const selectAlertSnapshots = (index: number): { snapshots: AlertReceiptSnapshot[]; requireAll: boolean; missingRef: boolean } =>
       selectAlertSnapshotsForClause(clause, index, merged.snapshots, sentenceResources, clauseOffsetInSentence);
-    const selectRelationsSnapshots = (index: number): { snapshots: RelationsReceiptSnapshot[]; requireAll: boolean } =>
+    const selectRelationsSnapshots = (index: number): { snapshots: RelationsReceiptSnapshot[]; requireAll: boolean; missingRef: boolean } =>
       selectRelationsForClause(clause, index, merged.snapshots, sentenceResources, clauseOffsetInSentence);
 
     // 1. Fault mechanism polarity + per-target scoping + unknown-target guard.
@@ -2612,7 +2612,8 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
         );
         if (negated) {
           if (rule.kind === 'lock') {
-            const { snapshots: actSnaps } = selectActivitySnapshots(matchIndex);
+            const { snapshots: actSnaps, missingRef } = selectActivitySnapshots(matchIndex);
+            if (missingRef) return true;
             if (actSnaps.length > 0 && actSnaps.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) {
               return true;
             }
@@ -2815,7 +2816,8 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
     // 5a. Dedicated alert count & completeness grounding (Round-18 P1-1, per-resource Round-19 P1-3).
     if (merged.hasAlertEvidence) {
       const verifyAlertTotal = (val: number, idx: number): boolean => {
-        const { snapshots: snaps, requireAll } = selectAlertSnapshots(idx);
+        const { snapshots: snaps, requireAll, missingRef } = selectAlertSnapshots(idx);
+        if (missingRef) return false;
         if (snaps.length > 0) {
           if (snaps.some(s => s.partial || s.truncated || s.exactTotal === null)) return false;
           return (requireAll || val === 0) ? snaps.every(s => s.exactTotal === val) : snaps.some(s => s.exactTotal === val);
@@ -2825,7 +2827,8 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
         return merged.alertReturnedCounts.has(val);
       };
       const verifyAlertReturned = (val: number, idx: number): boolean => {
-        const { snapshots: snaps, requireAll } = selectAlertSnapshots(idx);
+        const { snapshots: snaps, requireAll, missingRef } = selectAlertSnapshots(idx);
+        if (missingRef) return false;
         if (snaps.length > 0) {
           return requireAll ? snaps.every(s => s.returnedCount === val) : snaps.some(s => s.returnedCount === val);
         }
@@ -2875,7 +2878,8 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
     if (emptyRelMatch) {
       const prefix = clause.slice(0, emptyRelMatch.index);
       if (!/(?:并非|不是|不代表|是否|无法确认|不能确认)/.test(prefix)) {
-        const { snapshots: relSnaps } = selectRelationsSnapshots(emptyRelMatch.index);
+        const { snapshots: relSnaps, missingRef } = selectRelationsSnapshots(emptyRelMatch.index);
+        if (missingRef) return true;
         if (relSnaps.length > 0) {
           if (relSnaps.some(r => r.count > 0)) return true;
         } else {
@@ -2892,7 +2896,8 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       const val = Number(m[1] ?? m[2]);
       if (!Number.isSafeInteger(val)) continue;
       const idx = m.index ?? 0;
-      const { snapshots: relSnaps, requireAll } = selectRelationsSnapshots(idx);
+      const { snapshots: relSnaps, requireAll, missingRef } = selectRelationsSnapshots(idx);
+      if (missingRef) return true;
       if (relSnaps.length > 0) {
         if (requireAll ? !relSnaps.every(r => r.count === val) : !relSnaps.some(r => r.count === val)) return true;
       } else {
@@ -2927,7 +2932,8 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       const matchIdx = m.index ?? 0;
       if (isAntiConflationCounterExample(matchIdx)) continue;
       const val = Number(m[1]);
-      const { snapshots: actSnaps, requireAll } = selectActivitySnapshots(matchIdx);
+      const { snapshots: actSnaps, requireAll, missingRef } = selectActivitySnapshots(matchIdx);
+      if (missingRef) return true;
       if (actSnaps.length > 0 && !(merged.waitEdgesCounts.has(val) && actSnaps.every(s => !s.lockGraphDegraded && s.waitEdgesCount === null))) {
         if (val === 0 && actSnaps.some(s => s.lockGraphDegraded)) return true;
         if (actSnaps.some(s => s.lockGraphDegraded || s.waitEdgesCount !== null)) {
@@ -2976,7 +2982,8 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       const matchIdx = m.index ?? 0;
       if (isAntiConflationCounterExample(matchIdx)) continue;
       const val = Number(m[1]);
-      const { snapshots: actSnaps, requireAll } = selectActivitySnapshots(matchIdx);
+      const { snapshots: actSnaps, requireAll, missingRef } = selectActivitySnapshots(matchIdx);
+      if (missingRef) return true;
       if (actSnaps.length > 0 && actSnaps.some(s => s.lockGraphDegraded || s.waitersCount !== null)) {
         if (val === 0 && actSnaps.some(s => s.lockGraphDegraded)) return true;
         const matchWaiter = (s: MysqlActivityReceiptSnapshot) => !s.lockGraphDegraded && s.waitersCount === val;
@@ -3019,7 +3026,8 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       const cmdRaw = m[1] ?? m[5] ?? m[7] ?? m[9] ?? m[10] ?? m[12];
       const val = Number(m[2] ?? m[3] ?? m[4] ?? m[6] ?? m[8] ?? m[11] ?? m[13] ?? m[14]);
       const cmdKind = normalizeSessionCmd(cmdRaw);
-      const { snapshots: actSnaps, requireAll } = selectActivitySnapshots(matchIdx);
+      const { snapshots: actSnaps, requireAll, missingRef } = selectActivitySnapshots(matchIdx);
+      if (missingRef) return true;
       if (actSnaps.length > 0 && actSnaps.some(s => s.sessionsDegraded || s.sessionsTotal !== null)) {
         if (val === 0 && actSnaps.some(s => s.sessionsDegraded)) return true;
         if (m[14] !== undefined) {
@@ -3087,7 +3095,8 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       const prefix = clause.slice(0, matchIdx);
       if (/(?:并非|不是|不代表|是否|无法确认|不能确认|非\s*Sleep)/.test(prefix)) continue;
       const cmdKind = normalizeSessionCmd(m[1]);
-      const { snapshots: actSnaps, requireAll } = selectActivitySnapshots(matchIdx);
+      const { snapshots: actSnaps, requireAll, missingRef } = selectActivitySnapshots(matchIdx);
+      if (missingRef) return true;
       if (actSnaps.length > 0 && actSnaps.some(s => s.sessionsDegraded || s.sessionsTotal !== null)) {
         if (actSnaps.some(s => s.sessionsDegraded)) return true;
         const matchZero = (s: MysqlActivityReceiptSnapshot) => cmdKind === 'sleep' ? s.sleepCount === 0 : (cmdKind === 'query' ? s.queryCount === 0 : s.sessionsTotal === 0);
@@ -3133,7 +3142,8 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
     for (const m of trxCountMatches) {
       const matchIdx = m.index ?? 0;
       const val = Number(m[1]);
-      const { snapshots: actSnaps, requireAll } = selectActivitySnapshots(matchIdx);
+      const { snapshots: actSnaps, requireAll, missingRef } = selectActivitySnapshots(matchIdx);
+      if (missingRef) return true;
       if (actSnaps.length > 0 && actSnaps.some(s => s.activeTrxDegraded || s.activeTrxCount !== null)) {
         if (val === 0 && actSnaps.some(s => s.activeTrxDegraded)) return true;
         const matchTrx = (s: MysqlActivityReceiptSnapshot) => !s.activeTrxDegraded && s.activeTrxCount === val;
@@ -3157,7 +3167,8 @@ export function violatesEvidenceGrounding(statement: string, entries: readonly E
       const matchIdx = m.index ?? 0;
       const prefix = clause.slice(0, matchIdx);
       if (/(?:并非|不是|不代表|是否|无法确认|不能确认)/.test(prefix)) continue;
-      const { snapshots: actSnaps, requireAll } = selectActivitySnapshots(matchIdx);
+      const { snapshots: actSnaps, requireAll, missingRef } = selectActivitySnapshots(matchIdx);
+      if (missingRef) return true;
       if (actSnaps.length > 0 && actSnaps.some(s => s.activeTrxDegraded || s.activeTrxCount !== null)) {
         if (actSnaps.some(s => s.activeTrxDegraded)) return true;
         if (requireAll ? !actSnaps.every(s => s.activeTrxCount === 0) : !actSnaps.some(s => s.activeTrxCount === 0)) return true;

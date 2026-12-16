@@ -18,6 +18,19 @@ export function tbUnion<T extends readonly [TbSchema<any, any>, ...TbSchema<any,
   return new TbUnion(options);
 }
 
+class TbIntEnum<T extends readonly [number, ...number[]]> extends TbSchema<T[number], T[number]> {
+  constructor(private readonly values: T) { super(); }
+  toTypeBox(): TSchema { return Type.Unsafe<T[number]>({ type: 'integer', enum: [...this.values] }); }
+  _parse(value: unknown, path: Array<string | number>): SafeParseResult<T[number]> {
+    if (typeof value === 'number' && this.values.includes(value)) return { success: true, data: value as T[number] };
+    return { success: false, error: new TypeBoxValidationError([{ path, message: `Expected one of ${this.values.join(', ')}` }]) };
+  }
+}
+
+export function tbIntEnum<T extends readonly [number, ...number[]]>(values: T): TbIntEnum<T> {
+  return new TbIntEnum(values);
+}
+
 export const SERVER_LEGACY_METRIC_ALIASES: Record<string, string> = {
   cpu_usage: 'linux.cpu.user_system_percent',
   memory_usage: 'linux.memory.used_percent',
@@ -108,13 +121,29 @@ export function extractResourceMentions(text: string): ResourceMention[] {
     for (const m of text.matchAll(re)) {
       const id = Number(kind ? (m[2] ?? m[1]) : m[2]);
       if (!Number.isInteger(id) || id <= 0) continue;
-      let resolved: string;
-      if (kind) resolved = `${kind}:${id}`;
+      let kindPrefix: string;
+      if (kind) kindPrefix = kind;
       else {
         const rawKind = m[1].toLowerCase();
-        resolved = rawKind === '实例' || rawKind === 'instance' ? `instance:${id}` : (rawKind === '网络设备' || rawKind === 'network_device' ? `network_device:${id}` : `server:${id}`);
+        kindPrefix = rawKind === '实例' || rawKind === 'instance' ? 'instance' : (rawKind === '网络设备' || rawKind === 'network_device' ? 'network_device' : 'server');
       }
-      out.push({ index: m.index ?? 0, end: (m.index ?? 0) + m[0].length, ref: resolved });
+      const start = m.index ?? 0;
+      const end = start + m[0].length;
+      out.push({ index: start, end, ref: `${kindPrefix}:${id}` });
+      // Support shorthand sibling resource lists like "实例 101、102", "实例 101 和 102", "主机 201、202、203" (W2R2-P1-3).
+      let cursor = end;
+      while (cursor < text.length) {
+        const tail = text.slice(cursor);
+        const cont = /^\s*(?:、|和|与|及|以及|,(?!\s*\d{4}-))\s*#?(\d+)(?!\d|\s*(?:条|个|次|%|秒|分钟|小时|天|ms\b|s\b|MB\b|GB\b|GiB\b|MiB\b|KB\b|KiB\b|count\b|[-/:]))/.exec(tail);
+        if (!cont) break;
+        const nextId = Number(cont[1]);
+        if (!Number.isInteger(nextId) || nextId <= 0) break;
+        const numOffset = cont[0].lastIndexOf(cont[1]);
+        const nextStart = cursor + numOffset;
+        const nextEnd = cursor + cont[0].length;
+        out.push({ index: nextStart, end: nextEnd, ref: `${kindPrefix}:${nextId}` });
+        cursor = nextEnd;
+      }
     }
   }
   out.sort((a, b) => a.index - b.index || (b.end - b.index) - (a.end - a.index));
@@ -260,6 +289,19 @@ export const METRIC_STAT_INPUT_ENUM = [
   'maxGapMs', 'trailingGapMs', 'previewPointCount', 'receiptPointCount',
 ] as const;
 
+export const CANONICAL_METRIC_SCOPES = ['series', 'metric_total', 'other_series'] as const;
+
+export const METRIC_SCOPE_ALIASES: Record<string, (typeof CANONICAL_METRIC_SCOPES)[number]> = {
+  single: 'series',
+  all_series: 'metric_total',
+};
+
+export const METRIC_SCOPE_INPUT_ENUM = [
+  ...CANONICAL_METRIC_SCOPES,
+  'single',
+  'all_series',
+] as const;
+
 export const MYSQL_SECTION_INPUT_ENUM = ['sessions', 'session_states', 'active_transactions', 'lock_wait_chains'] as const;
 
 export const GAP_TYPES = [
@@ -296,7 +338,7 @@ const MetricSummaryFactSchema = tb.strictObject({
   to: timestampInput.optional(),
   unit: shortStr.optional(),
   truncated: tb.boolean().optional(),
-  scope: tb.enum(['series', 'metric_total', 'other_series'] as const).optional(),
+  scope: tb.enum(METRIC_SCOPE_INPUT_ENUM).optional(),
   excludeDimension: shortStr.optional(),
 });
 
@@ -471,6 +513,27 @@ export interface RelationsReceiptSnapshot {
   targetResources: Set<string>;
 }
 
+export interface HistoricalLockSnapshot {
+  resourceKey: string | null;
+  capturedAtMs: number | null;
+  windowFromMs: number | null;
+  windowToMs: number | null;
+  database: string | null;
+  waitingTransactions: number | null;
+  waitEdges: number | null;
+  rootBlockerSessionId: string | null;
+  hasActiveLockWait: boolean;
+}
+
+export interface RetestReceiptSnapshot {
+  resourceKey: string | null;
+  observedAtMs: number | null;
+  connections: number | null;
+  waitingTransactions: number | null;
+  activeAlerts: number | null;
+  autoCloseAllowed: boolean | null;
+}
+
 export interface ReceiptSnapshot {
   callId: string;
   evidenceId: string;
@@ -480,9 +543,12 @@ export interface ReceiptSnapshot {
   truncated: boolean;
   partial: boolean;
   metrics: MetricReceiptRecord[];
+  catalogNumbers: number[];
   alerts: AlertReceiptSnapshot | null;
   mysqlActivity: MysqlActivityReceiptSnapshot | null;
   relations: RelationsReceiptSnapshot | null;
+  historicalLockSnapshot: HistoricalLockSnapshot | null;
+  retestReceipt: RetestReceiptSnapshot | null;
   hasStructuredTelemetry: boolean;
   observedTimestampsMs: Set<number>;
   observedDurationsMs: number[];
@@ -576,6 +642,11 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
   const historicalRootBlockers = new Set<string>();
   const observedDurationsMs: number[] = [];
   if (rawObj) walkMetadataRecursive(rawObj, observedTimestampsMs, observedFaultFlags, historicalRootBlockers);
+  const rowMeta = row?.metadata_json !== undefined ? decodeJsonIfString(row.metadata_json) : null;
+  if (rowMeta && typeof rowMeta === 'object' && !Array.isArray(rowMeta)) {
+    const colMs = parseExplicitTimestampMs((rowMeta as Record<string, unknown>).collectedAt)?.ms;
+    if (colMs !== undefined) observedTimestampsMs.add(colMs);
+  }
 
   const resourceKeys = new Set<string>();
   const primaryResource = data ? extractResourceScopeKey(data) : null;
@@ -587,11 +658,15 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
   const topTruncated = Boolean(data?.truncated === true);
   const topPartial = Boolean(data?.partial === true || topStatus === 'partial');
 
-  // 1. Metrics
+  // 1. Metrics & Catalog Definitions (including query_metrics mode='discover' data.definitions / data.discovery)
   const metrics: MetricReceiptRecord[] = [];
+  const catalogNumbers: number[] = [];
   const windowObj = data?.window && typeof data.window === 'object' ? (data.window as Record<string, unknown>) : null;
   const windowFrom = parseExplicitTimestampMs(windowObj?.from)?.ms;
   const windowTo = parseExplicitTimestampMs(windowObj?.to)?.ms;
+  if (windowFrom !== undefined && windowTo !== undefined && windowTo > windowFrom) {
+    observedDurationsMs.push(windowTo - windowFrom);
+  }
 
   if (data && Array.isArray(data.metrics)) {
     for (const rawMetric of data.metrics) {
@@ -699,6 +774,52 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
     }
   }
 
+  // Formal query_metrics(mode='discover') returns data.definitions + data.discovery (W2R2-P1-4)
+  if (data && Array.isArray(data.definitions)) {
+    for (const rawDef of data.definitions) {
+      if (!rawDef || typeof rawDef !== 'object') continue;
+      const d = rawDef as Record<string, unknown>;
+      const idRaw = typeof d.id === 'string' ? d.id : (typeof d.metricId === 'string' ? d.metricId : '');
+      if (!idRaw) continue;
+      metrics.push({
+        id: idRaw,
+        normalizedId: normalizeMetricId(idRaw),
+        unit: typeof d.unit === 'string' ? d.unit : undefined,
+        status: 'catalog',
+        resource: primaryResource,
+        isCatalogOnly: true,
+        series: [],
+      });
+    }
+    catalogNumbers.push(data.definitions.length);
+  }
+  if (data && data.discovery && typeof data.discovery === 'object' && !Array.isArray(data.discovery)) {
+    const disc = data.discovery as Record<string, unknown>;
+    for (const k of ['total', 'offset', 'limit']) {
+      const v = extractNumericValue(disc[k]);
+      if (v !== null) catalogNumbers.push(v);
+    }
+  }
+  // Top-level get_resource_observations data.rows (when NOT a MySQL activity payload)
+  const looksLikeActivity = Boolean(data && (Array.isArray(data.session_states) || 'lock_wait_chains' in data || Array.isArray(data.active_transactions)));
+  if (data && !looksLikeActivity && Array.isArray(data.rows)) {
+    for (const rawObs of data.rows) {
+      if (!rawObs || typeof rawObs !== 'object') continue;
+      const o = rawObs as Record<string, unknown>;
+      const idRaw = typeof o.metricId === 'string' ? o.metricId : (typeof o.id === 'string' ? o.id : '');
+      if (!idRaw || !('value' in o)) continue;
+      const obsRes = extractResourceScopeKey(o) ?? primaryResource;
+      if (obsRes) resourceKeys.add(obsRes);
+      const t = parseExplicitTimestampMs(o.time ?? o.observedAt ?? o.observed_at)?.ms;
+      const v = o.value === null ? null : extractNumericValue(o.value);
+      metrics.push({
+        id: idRaw, normalizedId: normalizeMetricId(idRaw), unit: typeof o.unit === 'string' ? o.unit : undefined,
+        status: typeof o.status === 'string' ? o.status.toLowerCase() : 'available', resource: obsRes, isCatalogOnly: false,
+        series: [{ dimension: extractDimensionLabel(o), points: [{ ...(t !== undefined ? { time: t } : {}), value: v }], truncated: topTruncated }],
+      });
+    }
+  }
+
   // 2. Alerts
   let alerts: AlertReceiptSnapshot | null = null;
   if (data && Array.isArray(data.alerts)) {
@@ -763,6 +884,7 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
     let sessionsTotal: number | null = null, sleepCount: number | null = null, queryCount: number | null = null;
     if (Array.isArray(data.session_states) && !sessionsDegraded) {
       let total = 0, sleep = 0, query = 0;
+      safeActivityNumbers.push(data.session_states.length);
       for (const s of data.session_states) {
         if (!s || typeof s !== 'object') continue;
         const so = s as Record<string, unknown>;
@@ -817,13 +939,19 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
         if (!lockGraphDegraded) {
           waitEdgesCount = lwc.edges.length;
           const distinctWaiters = new Set<string>();
+          const perWaiterEdgeCount = new Map<string, number>();
           for (const e of lwc.edges) {
             if (!e || typeof e !== 'object') continue;
             const eo = e as Record<string, unknown>;
             const wid = eo.waiting_trx_id ?? eo.waiting_session_id ?? eo.waiter;
-            if (wid !== undefined && wid !== null) distinctWaiters.add(String(wid));
+            if (wid !== undefined && wid !== null) {
+              const ws = String(wid);
+              distinctWaiters.add(ws);
+              perWaiterEdgeCount.set(ws, (perWaiterEdgeCount.get(ws) ?? 0) + 1);
+            }
           }
           waitersCount = distinctWaiters.size;
+          for (const cnt of perWaiterEdgeCount.values()) safeActivityNumbers.push(cnt);
         }
       }
     }
@@ -857,10 +985,61 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
     relations = { resourceKey: primaryResource, count: data.relations.length, targetResources };
   }
 
+  // 5. Historical Lock Snapshot & Separate Retest Receipt (D2 get_resource_observations / hertzBeatSnapshot — W2R2-P1-4)
+  const hbSnap = data?.hertzBeatSnapshot && typeof data.hertzBeatSnapshot === 'object' && !Array.isArray(data.hertzBeatSnapshot)
+    ? (data.hertzBeatSnapshot as Record<string, unknown>)
+    : null;
+  const rawHistSnap = (data?.authorizedHistoricalSnapshot && typeof data.authorizedHistoricalSnapshot === 'object'
+    ? data.authorizedHistoricalSnapshot
+    : (hbSnap?.authorizedHistoricalSnapshot && typeof hbSnap.authorizedHistoricalSnapshot === 'object'
+      ? hbSnap.authorizedHistoricalSnapshot
+      : null)) as Record<string, unknown> | null;
+  let historicalLockSnapshot: HistoricalLockSnapshot | null = null;
+  if (rawHistSnap) {
+    const capturedAtMs = parseExplicitTimestampMs(rawHistSnap.capturedAt ?? rawHistSnap.captured_at)?.ms ?? null;
+    const incWin = rawHistSnap.incidentWindow && typeof rawHistSnap.incidentWindow === 'object' ? (rawHistSnap.incidentWindow as Record<string, unknown>) : null;
+    const hFrom = parseExplicitTimestampMs(incWin?.from)?.ms ?? null;
+    const hTo = parseExplicitTimestampMs(incWin?.to)?.ms ?? null;
+    if (hFrom !== null && hTo !== null && hTo > hFrom) observedDurationsMs.push(hTo - hFrom);
+    const waitingTransactions = extractNumericValue(rawHistSnap.waiting_transactions ?? rawHistSnap.waitingTransactions);
+    const waitEdges = extractNumericValue(rawHistSnap.wait_edges ?? rawHistSnap.waitEdges);
+    const rb = typeof rawHistSnap.root_blocker_session_id === 'string' && rawHistSnap.root_blocker_session_id.trim()
+      ? rawHistSnap.root_blocker_session_id.trim() : null;
+    if (rb) historicalRootBlockers.add(rb);
+    historicalLockSnapshot = {
+      resourceKey: extractResourceScopeKey(rawHistSnap) ?? primaryResource,
+      capturedAtMs,
+      windowFromMs: hFrom,
+      windowToMs: hTo,
+      database: typeof rawHistSnap.database === 'string' ? rawHistSnap.database.trim() : null,
+      waitingTransactions,
+      waitEdges,
+      rootBlockerSessionId: rb,
+      hasActiveLockWait: Boolean((waitingTransactions !== null && waitingTransactions > 0) || (waitEdges !== null && waitEdges > 0) || String(rawHistSnap.trx_state ?? '').toUpperCase().includes('LOCK WAIT')),
+    };
+  }
+  const rawRetest = (data?.separateRetestReceipt && typeof data.separateRetestReceipt === 'object'
+    ? data.separateRetestReceipt
+    : (hbSnap?.separateRetestReceipt && typeof hbSnap.separateRetestReceipt === 'object'
+      ? hbSnap.separateRetestReceipt
+      : null)) as Record<string, unknown> | null;
+  let retestReceipt: RetestReceiptSnapshot | null = null;
+  if (rawRetest) {
+    retestReceipt = {
+      resourceKey: extractResourceScopeKey(rawRetest) ?? primaryResource,
+      observedAtMs: parseExplicitTimestampMs(rawRetest.retestObservedAt ?? rawRetest.observedAt)?.ms ?? null,
+      connections: extractNumericValue(rawRetest.connections),
+      waitingTransactions: extractNumericValue(rawRetest.waiting_transactions ?? rawRetest.waitingTransactions),
+      activeAlerts: extractNumericValue(rawRetest.active_alerts ?? rawRetest.activeAlerts),
+      autoCloseAllowed: typeof rawRetest.autoCloseAllowed === 'boolean' ? rawRetest.autoCloseAllowed : null,
+    };
+  }
+
   return {
     callId, evidenceId: String(row?.id ?? ''), primaryResource, resourceKeys,
     status: topStatus, truncated: topTruncated, partial: topPartial,
-    metrics, alerts, mysqlActivity, relations,
+    metrics, catalogNumbers, alerts, mysqlActivity, relations,
+    historicalLockSnapshot, retestReceipt,
     hasStructuredTelemetry: metrics.length > 0 || alerts !== null || mysqlActivity !== null || relations !== null,
     observedTimestampsMs, observedDurationsMs, observedFaultFlags, historicalRootBlockers, rawObj,
   };
@@ -999,6 +1178,7 @@ export function verifyStructuredFact(
 
     case 'metric_summary': {
       const stat = canonicalStat(fact.stat);
+      const scope = fact.scope ? (METRIC_SCOPE_ALIASES[fact.scope] ?? fact.scope) : 'series';
       const candidates = findMatchingMetrics(receipt, fact.metricId, fact.resource)
         .filter(m => !m.isCatalogOnly && m.status !== 'stale' && m.status !== 'unavailable' && m.status !== 'unsupported' && m.status !== 'error');
       if (candidates.length === 0) return { ok: false, reason: 'METRIC_NOT_AVAILABLE' };
@@ -1012,17 +1192,17 @@ export function verifyStructuredFact(
       }
       for (const m of candidates) {
         if (stat === 'series_count') {
-          if (fact.scope === 'other_series' && fact.excludeDimension) {
+          if (scope === 'other_series' && fact.excludeDimension) {
             const others = m.series.filter(s => s.dimension !== fact.excludeDimension);
             if (others.length < m.series.length && fact.value === others.length) return { ok: true };
           } else if (fact.value === m.series.length) return { ok: true };
           continue;
         }
-        if (fact.scope === 'metric_total' && stat === 'point_count') {
+        if (scope === 'metric_total' && stat === 'point_count') {
           if (!m.series.some(s => s.truncated) && fact.value === m.series.reduce((sum, s) => sum + s.points.length, 0)) return { ok: true };
           continue;
         }
-        if (fact.scope === 'other_series') {
+        if (scope === 'other_series') {
           if (!fact.excludeDimension) continue;
           const others = m.series.filter(s => s.dimension !== fact.excludeDimension);
           if (others.length === 0 || others.length === m.series.length) continue;
@@ -1250,17 +1430,24 @@ export function selectActivitySnapshotsForClause(
   receipts: readonly ReceiptSnapshot[],
   sentenceResources: readonly ResourceMention[] = [],
   clauseOffsetInSentence = 0,
-): { snapshots: MysqlActivityReceiptSnapshot[]; requireAll: boolean } {
+): { snapshots: MysqlActivityReceiptSnapshot[]; requireAll: boolean; missingRef: boolean } {
   const all = receipts.map(r => r.mysqlActivity).filter((a): a is MysqlActivityReceiptSnapshot => a !== null);
-  if (all.length === 0) return { snapshots: [], requireAll: false };
+  if (all.length === 0) return { snapshots: [], requireAll: false, missingRef: false };
   const { refs, isConjunction } = resolveScopedResourceRefs(clause, matchIdx, sentenceResources, clauseOffsetInSentence);
   const instRefs = refs.filter(r => r.startsWith('instance:'));
   const collective = /(?:两台|多台|全部|所有|各(?:台)?)\s*(?:实例|节点|库)/.test(clause);
   let scoped = all;
   if (!collective && instRefs.length > 0) {
-    const refSet = new Set(instRefs);
-    const byRes = all.filter(a => a.resourceKey !== null && refSet.has(a.resourceKey));
-    if (byRes.length > 0) scoped = byRes;
+    const picked = new Set<MysqlActivityReceiptSnapshot>();
+    for (const ref of instRefs) {
+      const byRes = all.filter(a => a.resourceKey === ref);
+      if (byRes.length > 0) { byRes.forEach(a => picked.add(a)); continue; }
+      const unscoped = all.filter(a => a.resourceKey === null);
+      if (unscoped.length > 0) { unscoped.forEach(a => picked.add(a)); continue; }
+      // Deny by default: mentioned instance has NO MySQL activity receipt covering it (W2R2-P1-3)
+      return { snapshots: [], requireAll: true, missingRef: true };
+    }
+    scoped = [...picked];
   }
   const allObsMs = new Set(scoped.map(a => a.observedAtMs).filter((t): t is number => t !== null));
   const timeHits = extractClauseTimeHintMs(clause, allObsMs);
@@ -1268,7 +1455,7 @@ export function selectActivitySnapshotsForClause(
     const byTime = scoped.filter(a => a.observedAtMs !== null && timeHits.has(a.observedAtMs));
     if (byTime.length > 0) scoped = byTime;
   }
-  return { snapshots: scoped, requireAll: collective || isConjunction };
+  return { snapshots: scoped, requireAll: collective || isConjunction || instRefs.length > 1, missingRef: false };
 }
 
 export function selectAlertSnapshotsForClause(
@@ -1277,9 +1464,9 @@ export function selectAlertSnapshotsForClause(
   receipts: readonly ReceiptSnapshot[],
   sentenceResources: readonly ResourceMention[] = [],
   clauseOffsetInSentence = 0,
-): { snapshots: AlertReceiptSnapshot[]; requireAll: boolean } {
+): { snapshots: AlertReceiptSnapshot[]; requireAll: boolean; missingRef: boolean } {
   const all = receipts.map(r => r.alerts).filter((a): a is AlertReceiptSnapshot => a !== null);
-  if (all.length === 0) return { snapshots: [], requireAll: false };
+  if (all.length === 0) return { snapshots: [], requireAll: false, missingRef: false };
   const { refs, isConjunction } = resolveScopedResourceRefs(clause, matchIdx, sentenceResources, clauseOffsetInSentence);
   if (refs.length > 0) {
     const picked = new Set<AlertReceiptSnapshot>();
@@ -1288,11 +1475,14 @@ export function selectAlertSnapshotsForClause(
       if (exact.length > 0) { exact.forEach(a => picked.add(a)); continue; }
       const byItem = all.filter(a => a.resourceScope === null && a.itemResourceScopes.has(ref));
       if (byItem.length > 0) { byItem.forEach(a => picked.add(a)); continue; }
-      all.filter(a => a.resourceScope === null).forEach(a => picked.add(a));
+      const unscoped = all.filter(a => a.resourceScope === null);
+      if (unscoped.length > 0) { unscoped.forEach(a => picked.add(a)); continue; }
+      // Deny by default: mentioned resource has NO alert receipt covering it (W2R2-P1-3)
+      return { snapshots: [], requireAll: true, missingRef: true };
     }
-    if (picked.size > 0) return { snapshots: [...picked], requireAll: isConjunction || refs.length > 1 };
+    if (picked.size > 0) return { snapshots: [...picked], requireAll: isConjunction || refs.length > 1, missingRef: false };
   }
-  return { snapshots: all, requireAll: isConjunction };
+  return { snapshots: all, requireAll: isConjunction, missingRef: false };
 }
 
 export function selectRelationsForClause(
@@ -1301,16 +1491,27 @@ export function selectRelationsForClause(
   receipts: readonly ReceiptSnapshot[],
   sentenceResources: readonly ResourceMention[] = [],
   clauseOffsetInSentence = 0,
-): { snapshots: RelationsReceiptSnapshot[]; requireAll: boolean } {
+): { snapshots: RelationsReceiptSnapshot[]; requireAll: boolean; missingRef: boolean } {
   const all = receipts.map(r => r.relations).filter((r): r is RelationsReceiptSnapshot => r !== null);
-  if (all.length === 0) return { snapshots: [], requireAll: false };
+  if (all.length === 0) return { snapshots: [], requireAll: false, missingRef: false };
   const { refs, isConjunction } = resolveScopedResourceRefs(clause, matchIdx, sentenceResources, clauseOffsetInSentence);
   if (refs.length > 0) {
-    const refSet = new Set(refs);
-    const byRes = all.filter(r => r.resourceKey !== null && refSet.has(r.resourceKey));
-    if (byRes.length > 0) return { snapshots: byRes, requireAll: isConjunction || refs.length > 1 };
+    const picked = new Set<RelationsReceiptSnapshot>();
+    for (const ref of refs) {
+      const byRes = all.filter(r => r.resourceKey === ref);
+      if (byRes.length > 0) { byRes.forEach(r => picked.add(r)); continue; }
+      if (!isConjunction && refs.length === 1) {
+        const byTarget = all.filter(r => r.targetResources.has(ref));
+        if (byTarget.length > 0) { byTarget.forEach(r => picked.add(r)); continue; }
+      }
+      const unscoped = all.filter(r => r.resourceKey === null);
+      if (unscoped.length > 0) { unscoped.forEach(r => picked.add(r)); continue; }
+      // Deny by default: mentioned resource has NO relations receipt covering it (W2R2-P1-3)
+      return { snapshots: [], requireAll: true, missingRef: true };
+    }
+    if (picked.size > 0) return { snapshots: [...picked], requireAll: isConjunction || refs.length > 1, missingRef: false };
   }
-  return { snapshots: all, requireAll: isConjunction };
+  return { snapshots: all, requireAll: isConjunction, missingRef: false };
 }
 
 // ============================================================================
@@ -1364,6 +1565,7 @@ export function violatesV2NarrativeGuardrails(
   const allAlertThresholds = new Set<number>();
   const projectionMetaValues = new Map<string, Set<number>>();
   const knownNumbers = new Set<number>();
+  const staleMetricNumbers = new Set<number>();
   const observedDurationsMs: number[] = [];
   const observedBytes: number[] = [];
   const observedPointCounts = new Set<number>();
@@ -1371,6 +1573,8 @@ export function violatesV2NarrativeGuardrails(
   const knownRootBlockers = new Set<string>();
   const knownDomains = new Set<'cpu' | 'memory' | 'disk' | 'slow' | 'qps' | 'latency'>();
   const dimAllowedValues = new Map<string, Set<number>>();
+  const historicalLockSnapshots: HistoricalLockSnapshot[] = [];
+  const retestReceipts: RetestReceiptSnapshot[] = [];
   let hasAvailableMetric = false;
   let hasStaleMetric = false;
 
@@ -1386,6 +1590,22 @@ export function violatesV2NarrativeGuardrails(
     for (const d of r.observedDurationsMs) observedDurationsMs.push(d);
     for (const f of r.observedFaultFlags) observedFaultFlags.add(f);
     for (const b of r.historicalRootBlockers) knownRootBlockers.add(b);
+    for (const cn of r.catalogNumbers) knownNumbers.add(cn);
+
+    if (r.historicalLockSnapshot) {
+      const h = r.historicalLockSnapshot;
+      historicalLockSnapshots.push(h);
+      if (h.waitingTransactions !== null) knownNumbers.add(h.waitingTransactions);
+      if (h.waitEdges !== null) knownNumbers.add(h.waitEdges);
+      if (h.rootBlockerSessionId) knownRootBlockers.add(h.rootBlockerSessionId);
+    }
+    if (r.retestReceipt) {
+      const rr = r.retestReceipt;
+      retestReceipts.push(rr);
+      if (rr.connections !== null) knownNumbers.add(rr.connections);
+      if (rr.waitingTransactions !== null) knownNumbers.add(rr.waitingTransactions);
+      if (rr.activeAlerts !== null) knownNumbers.add(rr.activeAlerts);
+    }
 
     if (r.alerts) {
       knownNumbers.add(r.alerts.returnedCount);
@@ -1420,7 +1640,17 @@ export function violatesV2NarrativeGuardrails(
       if (mid.includes('slow')) knownDomains.add('slow');
       if (mid.includes('qps') || mid.includes('queries_per_sec')) knownDomains.add('qps');
       if (mid.includes('latency') || mid.includes('duration')) knownDomains.add('latency');
-      if (m.status === 'stale') { hasStaleMetric = true; continue; } // NEVER leak stale metric values into knownNumbers!
+      if (m.status === 'stale') {
+        hasStaleMetric = true;
+        // Keep stale last-success values isolated from `knownNumbers` so they are ONLY accepted
+        // in sentences that explicitly disclose staleness/expiration (AGENTS.md §8 — W2R2-P1-4).
+        for (const s of m.series) {
+          for (const pt of s.points) {
+            if (pt.value !== null && Number.isFinite(pt.value)) staleMetricNumbers.add(pt.value);
+          }
+        }
+        continue;
+      }
       if (m.isCatalogOnly || m.status === 'unavailable' || m.status === 'unsupported' || m.status === 'error') {
         knownNumbers.add(r.metrics.length);
         continue;
@@ -1431,6 +1661,9 @@ export function violatesV2NarrativeGuardrails(
       if (m.series.length > 1) knownNumbers.add(m.series.length - 1);
       let totalPts = 0;
       for (const s of m.series) {
+        if (s.windowFrom !== undefined && s.windowTo !== undefined && s.windowTo > s.windowFrom) {
+          observedDurationsMs.push(s.windowTo - s.windowFrom);
+        }
         if (!s.truncated) { knownNumbers.add(s.points.length); observedPointCounts.add(s.points.length); }
         totalPts += s.points.length;
         for (const pt of s.points) {
@@ -1449,6 +1682,12 @@ export function violatesV2NarrativeGuardrails(
             set.add(v);
             projectionMetaValues.set(k, set);
             knownNumbers.add(v);
+            if (k === 'inputPoints' || k === 'validPoints' || k === 'outputPoints' || k === 'receiptPointCount' || k === 'previewPointCount') {
+              observedPointCounts.add(v);
+            }
+            if ((k === 'maxGapMs' || k === 'leadingGapMs' || k === 'trailingGapMs') && v > 0) {
+              observedDurationsMs.push(v);
+            }
           }
         }
         for (const pp of [ps.peak, ps.trough, ps.latest]) {
@@ -1472,7 +1711,12 @@ export function violatesV2NarrativeGuardrails(
     } else if (f.kind === 'metric_summary') {
       knownNumbers.add(f.value);
       const st = canonicalStat(f.stat);
-      if (st === 'point_count') observedPointCounts.add(f.value);
+      if (st === 'point_count' || st === 'input_points' || st === 'valid_points' || st === 'output_points' || st === 'receipt_point_count' || st === 'preview_point_count') {
+        observedPointCounts.add(f.value);
+      }
+      if ((st === 'max_gap_ms' || st === 'trailing_gap_ms') && f.value > 0) {
+        observedDurationsMs.push(f.value);
+      }
       if (f.dimension && !isCountOrGapStat(st)) addDimVal(f.dimension, f.value);
     } else if (f.kind === 'alert_snapshot') {
       knownNumbers.add(f.returnedCount);
@@ -1482,12 +1726,21 @@ export function violatesV2NarrativeGuardrails(
     }
   }
 
-  // Exact positive pairwise timestamp deltas -> observedDurationsMs (grounds "间隔 2 分钟", "早约 2 分钟")
+  // Exact positive timestamp deltas -> observedDurationsMs (grounds adjacent steps AND full span without truncating tail! — W2R2-P1-4)
   if (allKnownTimestamps.size >= 2) {
-    const sortedTs = [...allKnownTimestamps].sort((a, b) => a - b).slice(0, 32);
-    for (let i = 0; i < sortedTs.length; i++) {
-      for (let j = i + 1; j < sortedTs.length; j++) {
-        const diff = sortedTs[j] - sortedTs[i];
+    const allSortedTs = [...allKnownTimestamps].sort((a, b) => a - b);
+    const fullSpan = allSortedTs[allSortedTs.length - 1] - allSortedTs[0];
+    if (fullSpan > 0 && fullSpan <= 86_400_000) observedDurationsMs.push(fullSpan);
+    for (let i = 1; i < allSortedTs.length; i++) {
+      const step = allSortedTs[i] - allSortedTs[i - 1];
+      if (step > 0 && step <= 86_400_000) observedDurationsMs.push(step);
+    }
+    const sampledTs = allSortedTs.length <= 32
+      ? allSortedTs
+      : [...allSortedTs.slice(0, 16), ...allSortedTs.slice(-16)];
+    for (let i = 0; i < sampledTs.length; i++) {
+      for (let j = i + 1; j < sampledTs.length; j++) {
+        const diff = sampledTs[j] - sampledTs[i];
         if (diff > 0 && diff <= 86_400_000) observedDurationsMs.push(diff);
       }
     }
@@ -1569,15 +1822,30 @@ export function violatesV2NarrativeGuardrails(
         markVerifiedSpan(m);
       }
 
+      const sentenceDisclosesStale = /(?:\bstale\b|过期|陈旧|滞后|非实时|历史缓存|最后(?:成功|采样)值)/i.test(sentence)
+        && !/(?:\bstatus\s*=\s*available\b|(?:实时)?指标(?:正常|可用))/i.test(sentence);
+      const clauseHasRetestContext = /(?:复测|retest)/i.test(clause)
+        || (/(?:复测|retest)/i.test(sentence) && retestReceipts.some(rr =>
+          rr.observedAtMs !== null && extractClauseTimeHintMs(clause, new Set([rr.observedAtMs])).size > 0,
+        ));
+
       const verifyAlertTotalFor = (idx: number, val: number): boolean => {
-        const { snapshots, requireAll } = selectAlertSnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-        if (snapshots.length === 0) return false;
+        const { snapshots, requireAll, missingRef } = selectAlertSnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+        if (missingRef) return false;
+        if (snapshots.length === 0) {
+          if (clauseHasRetestContext && retestReceipts.some(rr => rr.activeAlerts === val)) return true;
+          return false;
+        }
         if (snapshots.some(s => s.partial || s.truncated || s.exactTotal === null)) return false;
         return (requireAll || val === 0) ? snapshots.every(s => s.exactTotal === val) : snapshots.some(s => s.exactTotal === val);
       };
       const verifyAlertReturnedFor = (idx: number, val: number): boolean => {
-        const { snapshots, requireAll } = selectAlertSnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-        if (snapshots.length === 0) return false;
+        const { snapshots, requireAll, missingRef } = selectAlertSnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+        if (missingRef) return false;
+        if (snapshots.length === 0) {
+          if (clauseHasRetestContext && retestReceipts.some(rr => rr.activeAlerts === val)) return true;
+          return false;
+        }
         return requireAll ? snapshots.every(s => s.returnedCount === val) : snapshots.some(s => s.returnedCount === val);
       };
       for (const m of clause.matchAll(/(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:总数|总计|数量|数)\s*(?:为|是|:|：|=)\s*(\d+)\s*条?/gi)) {
@@ -1625,44 +1893,58 @@ export function violatesV2NarrativeGuardrails(
       // (NEVER skip when no mysql_activity receipt was cited — blocks uncited lock/session/root-blocker lies!)
       {
         const isAntiConflation = (idx: number) => /(?:不得|不能|不应|不可|切勿|不要|严禁|并非|不是)(?:将|把)[^，。；\n]{0,28}(?:等同于|视为|当作|当成|混淆为|误判为|混为)\s*$/.test(clause.slice(0, idx));
-        // Root blocker fabrication guard (W2-P1-1 V2_6)
-        const rbMatch = /(?:根阻塞者|root_blocker)\s*(?:为|是|:|：|=)?\s*(?:(?:session|会话|事务)\s*)?([a-zA-Z][a-zA-Z0-9_-]{1,31})/i.exec(clause);
+        const hasHistoricalLockMatch = (kind: 'edges' | 'waiters' | 'active', val?: number): boolean => {
+          if (historicalLockSnapshots.length === 0) return false;
+          if (kind === 'active') return historicalLockSnapshots.some(h => h.hasActiveLockWait);
+          if (kind === 'edges') return val !== undefined && val > 0 && historicalLockSnapshots.some(h => h.waitEdges === val);
+          return val !== undefined && val > 0 && historicalLockSnapshots.some(h => h.waitingTransactions === val);
+        };
+        // Root blocker fabrication guard (W2-P1-1 V2_6 + W2R2-P1-4 skip Sleep/Query modifiers)
+        const rbMatch = /(?:根阻塞者|root_blocker(?:_session_id)?)\s*(?:为|是|:|：|=)?\s*(?:(?:Sleep|Query|RUNNING|IDLE|空闲|活跃)\s+)?(?:(?:session|会话|事务)\s*)*([a-zA-Z][a-zA-Z0-9_-]{1,31})/i.exec(clause);
         if (rbMatch && !/(?:无|没有|为空|未返回|未见|并非|不是)/.test(clause.slice(0, rbMatch.index))) {
-          const { snapshots } = selectActivitySnapshotsForClause(clause, rbMatch.index, citedReceipts, sentenceResMentions, clauseOffset);
-          if ((snapshots.length === 0 || snapshots.every(s => !s.hasActiveLockWait)) && knownRootBlockers.size === 0) return true;
+          const { snapshots, missingRef } = selectActivitySnapshotsForClause(clause, rbMatch.index, citedReceipts, sentenceResMentions, clauseOffset);
+          if (missingRef) return true;
+          if ((snapshots.length === 0 || snapshots.every(s => !s.hasActiveLockWait)) && !hasHistoricalLockMatch('active') && knownRootBlockers.size === 0) return true;
           if (knownRootBlockers.size > 0 && !knownRootBlockers.has(rbMatch[1])) return true;
         }
         for (const m of clause.matchAll(/(?:(\d+)\s*条(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)|(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)(?:数|总数|数量)?\s*(?:为|是|:|：|=|有|仅(?:有)?|共(?:有)?)?\s*(\d+)\s*条?)/g)) {
           const idx = m.index ?? 0;
           if (isAntiConflation(idx)) continue;
           const val = Number(m[1] ?? m[2]);
-          const { snapshots, requireAll } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-          if (snapshots.length === 0) return true;
-          if (val === 0 && snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) return true;
-          if (requireAll ? !snapshots.every(s => !s.lockGraphDegraded && s.waitEdgesCount === val) : !snapshots.some(s => !s.lockGraphDegraded && s.waitEdgesCount === val)) return true;
+          const { snapshots, requireAll, missingRef } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+          if (missingRef) return true;
+          const liveOk = snapshots.length > 0
+            && !(val === 0 && snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait))
+            && (requireAll ? snapshots.every(s => !s.lockGraphDegraded && s.waitEdgesCount === val) : snapshots.some(s => !s.lockGraphDegraded && s.waitEdgesCount === val));
+          if (!liveOk && !hasHistoricalLockMatch('edges', val)) return true;
           markVerifiedSpan(m);
         }
-        for (const m of clause.matchAll(/(?:(?:实际)?(?:等待|被阻塞|锁等待)(?:事务|会话|请求|连接|线程|者)(?:数|总数|数量)?\s*(?:为|是|:|：|=|有|仅(?:有)?|共(?:有)?)?\s*(\d+)\s*(?:个|名)?|(?:实际)?处于\s*(?:LOCK\s*WAIT|锁等待|等待|阻塞)\s*(?:状态)?的?\s*(?:事务|会话|请求|连接)\s*(?:总数|数|数量)?\s*(?:为|是|仅(?:有)?|共(?:有)?|有|:|：|=)?\s*(\d+)\s*(?:个|名)?)/gi)) {
+        for (const m of clause.matchAll(/(?:(?:实际)?(?:等待|被阻塞|锁等待)(?:事务|会话|请求|连接|线程|者)(?:数|总数|数量)?\s*(?:为|是|:|：|=|有|仅(?:有)?|共(?:有)?)?\s*(\d+)\s*(?:个|名)?|(?:实际)?处于\s*(?:LOCK\s*WAIT|锁等待|等待|阻塞)\s*(?:状态)?的?\s*(?:事务|会话|请求|连接)\s*(?:总数|数|数量)?\s*(?:为|是|仅(?:有)?|共(?:有)?|有|:|：|=)?\s*(\d+)\s*(?:个|名)?|(\d+)\s*(?:个|名)\s*(?:独立|实际)?(?:等待|被阻塞|锁等待)(?:事务|会话|请求))/gi)) {
           const idx = m.index ?? 0;
           if (isAntiConflation(idx)) continue;
-          const val = Number(m[1] ?? m[2]);
-          const { snapshots, requireAll } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-          if (snapshots.length === 0) return true;
-          if (val === 0 && snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) return true;
-          if (requireAll ? !snapshots.every(s => !s.lockGraphDegraded && s.waitersCount === val) : !snapshots.some(s => !s.lockGraphDegraded && s.waitersCount === val)) return true;
+          const val = Number(m[1] ?? m[2] ?? m[3]);
+          const { snapshots, requireAll, missingRef } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+          if (missingRef) return true;
+          const liveOk = snapshots.length > 0
+            && !(val === 0 && snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait))
+            && (requireAll ? snapshots.every(s => !s.lockGraphDegraded && s.waitersCount === val) : snapshots.some(s => !s.lockGraphDegraded && s.waitersCount === val));
+          const retestOk = clauseHasRetestContext && retestReceipts.some(rr => rr.waitingTransactions === val);
+          if (!liveOk && !hasHistoricalLockMatch('waiters', val) && !retestOk) return true;
           markVerifiedSpan(m);
         }
         for (const sub of clause.split(FAULT_CONJUNCT_SPLIT).map(s => s.trim()).filter(Boolean)) {
           if (/(?:指标|目录|定义|规则|阈值|监控项)/.test(sub) && !/(?:现场|当前|快照|数据库|实例|锁等待图|lock_wait_chains)/.test(sub)) continue;
           if (/(?:(?:无|没有|未观测到|未发现|未见)(?:任何)?(?:行锁|锁等待|锁阻塞|等待边|锁等待链)(?!\s*(?:\/|历史|快照|指标|定义|规则|阈值|证据))|锁等待图(?:为空|为\s*空)|lock_wait_chains\.edges\s*=\s*\[\s*\])/i.test(sub)) {
             if (/(?:并非|不是|不代表|不等于|是否|无法确认|不能确认|不能证明|不证明|不足以)/.test(sub)) continue;
-            const { snapshots } = selectActivitySnapshotsForClause(clause, clause.indexOf(sub), citedReceipts, sentenceResMentions, clauseOffset);
-            if (snapshots.length === 0 || snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) return true;
+            const { snapshots, missingRef } = selectActivitySnapshotsForClause(clause, clause.indexOf(sub), citedReceipts, sentenceResMentions, clauseOffset);
+            if (missingRef || snapshots.length === 0 || snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait)) return true;
           }
           if (/(?:确认|存在|观测到|发生|发现|捕获)(?:[^，。；\n]{0,12})(?:行锁阻塞|锁等待|死锁|LOCK\s*WAIT)/i.test(sub)) {
             if (/(?:无|没有|未|并非|不是|不能|无法|不证明|不足以|是否|无法区分|不能区分)/.test(sub)) continue;
-            const { snapshots } = selectActivitySnapshotsForClause(clause, clause.indexOf(sub), citedReceipts, sentenceResMentions, clauseOffset);
-            if (snapshots.length === 0 || snapshots.every(s => !s.hasActiveLockWait)) return true;
+            const { snapshots, missingRef } = selectActivitySnapshotsForClause(clause, clause.indexOf(sub), citedReceipts, sentenceResMentions, clauseOffset);
+            if (missingRef) return true;
+            const liveHasLock = snapshots.length > 0 && snapshots.some(s => s.hasActiveLockWait);
+            if (!liveHasLock && !hasHistoricalLockMatch('active')) return true;
           }
         }
         const sessionRe = /(?:(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话(?:总数|数)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?<![A-Za-z])会话(?:总数|数)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(?:快照|现场|当前|共(?:有)?|显示|包含|返回|有)\s*(\d+)\s*个\s*(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:等待|被|阻塞|正在))|(\d+)\s*个\s*(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?\s*会话|(\d+)\s*个\s*(?:为|是)\s*(Sleep|Query|空闲|活跃)(?:\/[A-Za-z_]+)?(?![A-Za-z])(?!\s*(?:的)?事务)|(Sleep|Query)(?:\/[A-Za-z_]+)?\s*(?:为|是|:|：|=)?\s*(\d+)\s*个(?:\s*会话)?(?!\s*(?:事务|等待|阻塞|连接|告警|指标|点|库|表)))/gi;
@@ -1670,8 +1952,8 @@ export function violatesV2NarrativeGuardrails(
           const idx = m.index ?? 0;
           const cmdRaw = (m[1] ?? m[5] ?? m[7] ?? m[9] ?? m[10])?.toLowerCase();
           const val = Number(m[2] ?? m[3] ?? m[4] ?? m[6] ?? m[8] ?? m[11]);
-          const { snapshots, requireAll } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-          if (snapshots.length === 0) return true;
+          const { snapshots, requireAll, missingRef } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+          if (missingRef || snapshots.length === 0) return true;
           const cmd = cmdRaw === 'sleep' || cmdRaw === '空闲' ? 'sleep' : (cmdRaw === 'query' || cmdRaw === '活跃' ? 'query' : 'total');
           if (val === 0 && snapshots.some(s => s.sessionsDegraded)) return true;
           const matchesSnap = (s: MysqlActivityReceiptSnapshot) => !s.sessionsDegraded && (cmd === 'sleep' ? s.sleepCount === val : (cmd === 'query' ? s.queryCount === val : s.sessionsTotal === val));
@@ -1682,15 +1964,15 @@ export function violatesV2NarrativeGuardrails(
           const idx = m.index ?? 0;
           if (/(?:并非|不是|不代表|是否|无法确认|不能确认|非\s*Sleep)/.test(clause.slice(0, idx))) continue;
           const cmdRaw = m[1]?.toLowerCase();
-          const { snapshots } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-          if (snapshots.length === 0 || snapshots.some(s => s.sessionsDegraded)) return true;
+          const { snapshots, missingRef } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+          if (missingRef || snapshots.length === 0 || snapshots.some(s => s.sessionsDegraded)) return true;
           const cmd = cmdRaw === 'sleep' || cmdRaw === '空闲' ? 'sleep' : (cmdRaw === 'query' || cmdRaw === '活跃' ? 'query' : 'total');
           if (!snapshots.every(s => (cmd === 'sleep' ? s.sleepCount === 0 : (cmd === 'query' ? s.queryCount === 0 : s.sessionsTotal === 0)))) return true;
         }
         for (const m of clause.matchAll(/(?:(?:活动|活跃|InnoDB\s*)事务(?:总数|数|数量)\s*(?:为|是|:|：|=)?\s*(\d+)\s*个?|(\d+)\s*个\s*(?:活动|活跃|InnoDB)\s*事务|(?:活动|活跃)\s*事务(?:共(?:有)?|有)\s*(\d+)\s*个)/gi)) {
           const idx = m.index ?? 0, val = Number(m[1] ?? m[2] ?? m[3]);
-          const { snapshots, requireAll } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-          if (snapshots.length === 0) return true;
+          const { snapshots, requireAll, missingRef } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+          if (missingRef || snapshots.length === 0) return true;
           if (val === 0 && snapshots.some(s => s.activeTrxDegraded)) return true;
           if (requireAll ? !snapshots.every(s => !s.activeTrxDegraded && s.activeTrxCount === val) : !snapshots.some(s => !s.activeTrxDegraded && s.activeTrxCount === val)) return true;
           markVerifiedSpan(m);
@@ -1698,8 +1980,8 @@ export function violatesV2NarrativeGuardrails(
         for (const m of clause.matchAll(/(?:(?:无|没有|未见|未发现|未返回)(?:任何)?(?:活动|活跃|InnoDB)\s*事务(?!\s*(?:\/|历史|快照|记录|指标|定义|规则|或|、|和|与))|\bactive_transactions\s*(?:为空|=\s*\[\s*\]))/gi)) {
           const idx = m.index ?? 0;
           if (/(?:并非|不是|不代表|是否|无法确认|不能确认)/.test(clause.slice(0, idx))) continue;
-          const { snapshots } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
-          if (snapshots.length === 0 || snapshots.some(s => s.activeTrxDegraded) || !snapshots.every(s => s.activeTrxCount === 0)) return true;
+          const { snapshots, missingRef } = selectActivitySnapshotsForClause(clause, idx, citedReceipts, sentenceResMentions, clauseOffset);
+          if (missingRef || snapshots.length === 0 || snapshots.some(s => s.activeTrxDegraded) || !snapshots.every(s => s.activeTrxCount === 0)) return true;
         }
       }
 
@@ -1738,85 +2020,112 @@ export function violatesV2NarrativeGuardrails(
         }
       }
 
-      // 9. Universal V2 Number, Duration, Domain, Fault & Fact-Anchored Dimension Grounding (Kills W2-P1-1 Trojan Horses!)
-      const isPureUncertaintyClause = /(?:不能确认|无法确认|不能区分|无法区分|不足以区分|不能验证|无法验证|不能证明|无法证明|不证明|不验证|未发现.*指标|未提供.*指标|缺少.*指标|没有.*(?:指标|定义|规则|阈值))/.test(clause);
-      if (!isPureUncertaintyClause) {
-        // 9a. Unobserved fault keywords ("320 个订单超时", "发生死锁", "OOM")
-        if (!NEGATION_PREFIX_RE.test(clause) && !/(?:无|没有|未|是否)/.test(clause)) {
-          if (/(?:订单|请求|连接|查询|SQL|事务)?超时(?!\s*(?:指标|定义|规则|阈值|降级))|\btimed_out\b/i.test(clause) && !observedFaultFlags.has('timeout')) return true;
-          if (/(?:死锁|\bdeadlock\b)(?!\s*(?:指标|定义|规则|阈值))/i.test(clause) && !observedFaultFlags.has('deadlock')) return true;
-          if (/(?:内存溢出|内存耗尽|\bOOM\b)/i.test(clause) && !observedFaultFlags.has('oom')) return true;
-        }
-        // 9b. Unobserved metric domains when clause contains numbers
-        if (/\d/.test(clause)) {
-          const doms: Array<{ kind: 'cpu' | 'memory' | 'disk' | 'slow' | 'qps' | 'latency'; re: RegExp }> = [
-            { kind: 'cpu', re: /(?:\bCPU\b|处理器)(?:使用率|利用率|负载)?/i },
-            { kind: 'memory', re: /(?:内存|memory)(?:使用率|利用率|占用)/i },
-            { kind: 'disk', re: /(?:磁盘|文件系统|挂载点)(?:使用率|利用率|占用)/i },
-            { kind: 'slow', re: /(?:慢查询|slow_queries)/i },
-            { kind: 'qps', re: /\bQPS\b|\bTPS\b/i },
-            { kind: 'latency', re: /(?:响应延迟|查询延迟|语句延迟|latency)/i },
-          ];
-          for (const d of doms) {
-            const dm = d.re.exec(clause);
-            if (!dm) continue;
-            if (/(?:无|没有|未采集|未返回|未提供|未观测|缺少|不含)/.test(clause.slice(0, dm.index))) continue;
-            if (!knownDomains.has(d.kind)) return true;
-          }
-        }
-        // 9c. Scrub non-metric numeric spans (timestamps, versions, resource mentions, verified slot spans, anti-zero warnings, projection KVs)
-        let scrubbed = clause
-          .replace(/(?<!\d)\d{13}(?!\d)/g, m => ' '.repeat(m.length))
-          .replace(/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?/g, m => ' '.repeat(m.length))
-          .replace(/(?<!\d)\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?(?!\d)/g, m => ' '.repeat(m.length))
-          .replace(/\b\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?\b/g, m => ' '.repeat(m.length))
-          .replace(/(?:不得|不可|不能)(?:把|将)?[^，。；\n]{0,16}(?:视为|当作|推定为|当成|补齐为|按)\s*0/g, m => ' '.repeat(m.length))
-          .replace(/(?:null|空值|缺失)不是\s*0|0\s*不是失败/gi, m => ' '.repeat(m.length))
-          .replace(/(?:不得|不能)(?:将|把)[^，。；\n]{0,28}(?:等同于|视为|当作)\s*\d+/g, m => ' '.repeat(m.length))
-          .replace(new RegExp(PROJECTION_META_KV_RE.source, 'gi'), m => ' '.repeat(m.length));
-        const maskSpan = (start: number, end: number) => {
-          scrubbed = scrubbed.slice(0, start) + ' '.repeat(Math.max(0, end - start)) + scrubbed.slice(end);
-        };
-        for (const sp of verifiedSlotSpans) maskSpan(sp.start, sp.end);
-        for (const rm of extractResourceMentions(scrubbed)) maskSpan(rm.index, rm.end);
-        // Check & mask duration tokens (`45 分钟`, `4500ms`, `999 秒`, `2 分钟`)
-        for (const dm of [...scrubbed.matchAll(new RegExp(DURATION_SPAN_RE.source, 'gi'))]) {
-          const ms = durationTokenToMs(Number(dm[1]), dm[2]);
-          if (!observedDurationsMs.some(obs => approxEqual(obs, ms))) return true;
-          maskSpan(dm.index ?? 0, (dm.index ?? 0) + dm[0].length);
-        }
-        // Check & mask byte-size tokens (`1 GiB`, `512 MB`)
-        for (const bm of [...scrubbed.matchAll(new RegExp(BYTE_SPAN_RE.source, 'gi'))]) {
-          const cands = byteTokenToBytes(Number(bm[1]), bm[2]);
-          if (observedBytes.length === 0 || !cands.some(c => observedBytes.some(obs => approxEqual(obs, c, 0.015)))) return true;
-          maskSpan(bm.index ?? 0, (bm.index ?? 0) + bm[0].length);
-        }
-        // Fact-anchored single-dimension check (fixes W2-P1-1 V2_3: "db_svc_00 在 04:25:00Z 读到 16 个连接")
-        const mentionedDims = [...dimAllowedValues.keys()].filter(d => clause.includes(d));
-        const singleDimPool = (mentionedDims.length === 1 && !/(?:其余|其他|除)/.test(clause))
-          ? [...(dimAllowedValues.get(mentionedDims[0]) ?? [])]
-          : null;
+      // 9. Universal V2 Number, Duration, Byte, Domain, Fault & Fact-Anchored Dimension Grounding
+      // Runs on EVERY atomic conjunct sub-clause — NEVER skips whole clause on uncertainty words (fixes W2R2-P1-2)!
+      {
+        const doms: Array<{ kind: 'cpu' | 'memory' | 'disk' | 'slow' | 'qps' | 'latency'; re: RegExp }> = [
+          { kind: 'cpu', re: /(?:\bCPU\b|处理器)(?:使用率|利用率|负载)?/i },
+          { kind: 'memory', re: /(?:内存|memory)(?:使用率|利用率|占用)/i },
+          { kind: 'disk', re: /(?:磁盘|文件系统|挂载点)(?:使用率|利用率|占用|剩余)/i },
+          { kind: 'slow', re: /(?:慢查询|slow_queries)/i },
+          { kind: 'qps', re: /\bQPS\b|\bTPS\b/i },
+          { kind: 'latency', re: /(?:响应延迟|查询延迟|语句延迟|latency)/i },
+        ];
+        const atomicSubs = clause.split(FAULT_CONJUNCT_SPLIT).map(s => s.trim()).filter(Boolean);
+        let subCursor = 0;
         const knownNumList = [...knownNumbers];
-        for (const nm of scrubbed.matchAll(/(?<![a-zA-Z0-9_./:-])(\d+(?:\.\d+)?)(?![a-zA-Z0-9_.-])/g)) {
-          const n = Number(nm[1]);
-          if (!Number.isFinite(n)) continue;
-          const pos = nm.index ?? 0;
-          const after = clause.slice(pos + nm[0].length);
-          if (/^\s*个?\s*预览点/.test(after)) {
-            const pv = projectionMetaValues.get('previewPointCount');
-            if (!pv || !pv.has(n)) return true;
-            continue;
+        const staleNumList = [...staleMetricNumbers];
+
+        for (const sub of atomicSubs) {
+          const foundSub = clause.indexOf(sub, subCursor);
+          const subOffset = foundSub >= 0 ? foundSub : subCursor;
+          subCursor = subOffset + sub.length;
+
+          // 9a. Unobserved fault keywords ("320 个订单超时", "发生死锁", "OOM") — local negation only
+          const checkFault = (re: RegExp, kind: 'timeout' | 'deadlock' | 'oom'): boolean => {
+            const fm = re.exec(sub);
+            if (!fm) return false;
+            const localBefore = sub.slice(0, fm.index);
+            if (NEGATION_PREFIX_RE.test(localBefore) || /(?:无|没有|未|是否)/.test(localBefore)) return false;
+            return !observedFaultFlags.has(kind);
+          };
+          if (checkFault(/(?:订单|请求|连接|查询|SQL|事务)?超时(?!\s*(?:指标|定义|规则|阈值|降级))|\btimed_out\b/i, 'timeout')) return true;
+          if (checkFault(/(?:死锁|\bdeadlock\b)(?!\s*(?:指标|定义|规则|阈值))/i, 'deadlock')) return true;
+          if (checkFault(/(?:内存溢出|内存耗尽|\bOOM\b)/i, 'oom')) return true;
+
+          // 9b. Unobserved metric domains when sub-clause contains numbers — local negation/catalog only
+          if (/\d/.test(sub)) {
+            for (const d of doms) {
+              const dm = d.re.exec(sub);
+              if (!dm) continue;
+              const beforeDom = sub.slice(0, dm.index);
+              const afterDom = sub.slice(dm.index, dm.index + dm[0].length + 12);
+              if (/(?:无|没有|未采集|未返回|未提供|未观测|未发现|缺少|不含)/.test(beforeDom)) continue;
+              if (/(?:指标|定义|规则|阈值|类指标)/.test(afterDom)) continue;
+              if (!knownDomains.has(d.kind)) return true;
+            }
           }
-          if (/^\s*(?:个|条)?(?:有效|原始|不同|实际)?(?:采样点|观测点|样本点|数据点|时间点|点)/.test(after)) {
-            if (!observedPointCounts.has(n)) return true;
-            continue;
+
+          // 9c. Scrub non-metric numeric spans (timestamps, 2- & 3-segment versions, resource mentions, verified slot spans, anti-zero warnings, projection KVs)
+          let scrubbed = sub
+            .replace(/(?<!\d)\d{13}(?!\d)/g, m => ' '.repeat(m.length))
+            .replace(/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?/g, m => ' '.repeat(m.length))
+            .replace(/(?<!\d)\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?(?!\d)/g, m => ' '.repeat(m.length))
+            .replace(/\b\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?\b/g, m => ' '.repeat(m.length))
+            .replace(/\b(?:MySQL|MariaDB|PostgreSQL|Postgres|PG|Oracle|Redis|MongoDB|Linux|Ubuntu|Debian|CentOS|RHEL|Node\.?js|Lit|Fastify|HertzBeat|Slide|HTTP|TLS|SQL|v)\s*\/?\s*\d+\.\d+(?:\.\d+)?(?:[-+][a-zA-Z0-9.-]+)?\b/gi, m => ' '.repeat(m.length))
+            .replace(/(?:不得|不可|不能)(?:把|将)?[^，。；\n]{0,16}(?:视为|当作|推定为|当成|补齐为|按)\s*0/g, m => ' '.repeat(m.length))
+            .replace(/(?:null|空值|缺失)不是\s*0|0\s*不是失败/gi, m => ' '.repeat(m.length))
+            .replace(/(?:不得|不能)(?:将|把)[^，。；\n]{0,28}(?:等同于|视为|当作)\s*\d+/g, m => ' '.repeat(m.length))
+            .replace(new RegExp(PROJECTION_META_KV_RE.source, 'gi'), m => ' '.repeat(m.length));
+          const maskSpan = (start: number, end: number) => {
+            const s0 = Math.max(0, start), e0 = Math.min(scrubbed.length, end);
+            if (e0 > s0) scrubbed = scrubbed.slice(0, s0) + ' '.repeat(e0 - s0) + scrubbed.slice(e0);
+          };
+          for (const sp of verifiedSlotSpans) {
+            maskSpan(sp.start - subOffset, sp.end - subOffset);
           }
-          const isSeriesCount = /^\s*(?:个|条|组)?(?:返回)?(?:库维度|数据库|序列|维度|维|库|series\b|dimensions?\b)/i.test(after);
-          if (singleDimPool && singleDimPool.length > 0 && !isSeriesCount) {
-            if (!singleDimPool.some(v => approxEqual(v, n))) return true;
-            continue;
+          for (const rm of extractResourceMentions(scrubbed)) maskSpan(rm.index, rm.end);
+          // Check & mask duration tokens (`45 分钟`, `4500ms`, `999 秒`, `2 分钟`, `10 秒`, `20 分钟`)
+          for (const dm of [...scrubbed.matchAll(new RegExp(DURATION_SPAN_RE.source, 'gi'))]) {
+            const ms = durationTokenToMs(Number(dm[1]), dm[2]);
+            if (!observedDurationsMs.some(obs => approxEqual(obs, ms))) return true;
+            maskSpan(dm.index ?? 0, (dm.index ?? 0) + dm[0].length);
           }
-          if (!knownNumList.some(k => approxEqual(k, n))) return true;
+          // Check & mask byte-size tokens (`1 GiB`, `512 MB`, `2 GiB`)
+          for (const bm of [...scrubbed.matchAll(new RegExp(BYTE_SPAN_RE.source, 'gi'))]) {
+            const cands = byteTokenToBytes(Number(bm[1]), bm[2]);
+            if (observedBytes.length === 0 || !cands.some(c => observedBytes.some(obs => approxEqual(obs, c, 0.015)))) return true;
+            maskSpan(bm.index ?? 0, (bm.index ?? 0) + bm[0].length);
+          }
+          // Fact-anchored single-dimension check (scoped per atomic sub-clause, also respects clause-level dim when sub has none)
+          const subDims = [...dimAllowedValues.keys()].filter(d => sub.includes(d));
+          const mentionedDims = subDims.length > 0 ? subDims : [...dimAllowedValues.keys()].filter(d => clause.includes(d));
+          const singleDimPool = (mentionedDims.length === 1 && !/(?:其余|其他|除)/.test(sub) && !/(?:其余|其他|除)/.test(clause))
+            ? [...(dimAllowedValues.get(mentionedDims[0]) ?? [])]
+            : null;
+          for (const nm of scrubbed.matchAll(/(?<![a-zA-Z0-9_./:-])(\d+(?:\.\d+)?)(?![a-zA-Z0-9_.-])/g)) {
+            const n = Number(nm[1]);
+            if (!Number.isFinite(n)) continue;
+            const pos = nm.index ?? 0;
+            const after = sub.slice(pos + nm[0].length);
+            if (/^\s*个?\s*预览点/.test(after)) {
+              const pv = projectionMetaValues.get('previewPointCount');
+              if (!pv || !pv.has(n)) return true;
+              continue;
+            }
+            if (/^\s*(?:个|条)?(?:有效|原始|不同|实际)?(?:采样点|观测点|样本点|数据点|时间点|点)/.test(after)) {
+              if (!observedPointCounts.has(n)) return true;
+              continue;
+            }
+            const isSeriesCount = /^\s*(?:个|条|组)?(?:返回)?(?:库维度|数据库|序列|维度|维|库|series\b|dimensions?\b)/i.test(after);
+            if (singleDimPool && singleDimPool.length > 0 && !isSeriesCount) {
+              if (!singleDimPool.some(v => approxEqual(v, n))) return true;
+              continue;
+            }
+            if (knownNumList.some(k => approxEqual(k, n))) continue;
+            if (sentenceDisclosesStale && staleNumList.some(sv => approxEqual(sv, n))) continue;
+            return true;
+          }
         }
       }
     }

@@ -2,6 +2,7 @@ import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
 import {
   MODEL_ANALYSIS_POLICY,
+  StructuredFactSchema,
   extractReceiptSnapshot,
   modelAnalysis,
   verifyStructuredFact,
@@ -630,6 +631,191 @@ describe('Wave 2 structured evidence claim slots (analysisVersion: 2)', () => {
         facts: [
           { kind: 'metric_summary', toolCallId: 'c_proj_cc', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', stat: 'inputPoints', value: 120 },
           { kind: 'metric_summary', toolCallId: 'c_proj_cc', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', stat: 'outputPoints', value: 60 },
+        ],
+      }],
+    })).not.toBeNull();
+  });
+
+  it('closes Wave 2 Rev2 P1-1..P1-4 (prompt-schema enum sync, uncertainty-conjunct Trojan fix, deny-by-default multi-resource + shorthand, discover/D2/version/stale parity)', () => {
+    // W2R2-P1-1: Every enum token advertised in MODEL_ANALYSIS_POLICY MUST validate against StructuredFactSchema (prevents prompt/schema drift!)
+    const extractPolicyEnum = (key: string): string[] => {
+      const m = new RegExp(`${key}:([a-z_|]+)`).exec(MODEL_ANALYSIS_POLICY);
+      expect(m, `missing ${key}: enum in MODEL_ANALYSIS_POLICY`).not.toBeNull();
+      return m![1].split('|').filter(Boolean);
+    };
+    for (const stat of extractPolicyEnum('stat')) {
+      expect(StructuredFactSchema.safeParse({ kind: 'metric_summary', toolCallId: 'c1', metricId: 'm', stat, value: 1 }).success, `policy stat=${stat}`).toBe(true);
+    }
+    for (const scope of extractPolicyEnum('scope')) {
+      expect(StructuredFactSchema.safeParse({ kind: 'metric_summary', toolCallId: 'c1', metricId: 'm', stat: 'peak', value: 1, scope }).success, `policy scope=${scope}`).toBe(true);
+    }
+    for (const section of extractPolicyEnum('section')) {
+      expect(StructuredFactSchema.safeParse({ kind: 'mysql_activity_section', toolCallId: 'c1', section }).success, `policy section=${section}`).toBe(true);
+    }
+    for (const gapType of extractPolicyEnum('gapType')) {
+      expect(StructuredFactSchema.safeParse({ kind: 'evidence_gap', toolCallId: 'c1', gapType }).success, `policy gapType=${gapType}`).toBe(true);
+    }
+    expect(MODEL_ANALYSIS_POLICY).toContain('valid_points');
+    expect(MODEL_ANALYSIS_POLICY).toContain('null_points');
+    expect(MODEL_ANALYSIS_POLICY).toContain('truncated?');
+
+    const metric101 = makeEv('c_m101', {
+      source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'available', truncated: false,
+      window: { from: '2026-11-29T04:20:00.000Z', to: '2026-11-29T04:40:00.000Z' },
+      metrics: [{
+        id: 'mysql.threads.connected', unit: '个', status: 'available', dimension: { id: 'database' },
+        series: [
+          { dimensionValue: 'db_orders_17', points: [{ time: t25, value: 16 }] },
+          { dimensionValue: 'db_svc_00', points: [{ time: t25, value: 4 }] },
+        ],
+      }],
+    });
+    const metric201 = makeEv('c_m201', {
+      source: 'hertzbeat', resource: { type: 'server', id: 201 }, status: 'available', truncated: false,
+      metrics: [{ id: 'linux.cpu.user_system_percent', unit: '%', status: 'available', series: [{ dimensionValue: null, points: [{ time: t25, value: 22 }] }] }],
+    });
+    const alert101Empty = makeEv('c_a101_0', { source: 'hertzbeat', resource: { type: 'instance', id: 101 }, alerts: [], total: 0, partial: false, truncated: false });
+    const rel101Empty = makeEv('c_r101_0', { resource: { type: 'instance', id: 101 }, relations: [] });
+    const act101Clean = makeEv('c_act101', {
+      instanceId: 101, observedAt: '2026-11-29T04:30:00.000Z', truncated: false, degraded_sections: [],
+      session_states: [{ command: 'Sleep', session_count: 12, max_duration_seconds: 102 }],
+      active_transactions: [],
+      lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false },
+    });
+    const act102Deg = makeEv('c_act102', {
+      instanceId: 102, observedAt: '2026-11-29T04:30:00.000Z', truncated: false,
+      degraded_sections: [{ section: 'lock_wait_chains', reason: 'timeout' }],
+      session_states: [], active_transactions: [],
+      lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: false, truncated: true },
+    });
+    const metric102 = makeEv('c_m102', {
+      source: 'hertzbeat', resource: { type: 'instance', id: 102 }, status: 'available', truncated: false,
+      metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'available', series: [{ dimensionValue: null, points: [{ time: t25, value: 6 }] }] }],
+    });
+
+    // W2R2-P1-1: Both canonical scope ('series') and legacy prompt aliases ('single', 'all_series') work
+    expect(runV2([metric101], {
+      summary: 'db_orders_17 在 04:25:00Z 峰值 16 个。',
+      claims: [{ statement: 'db_orders_17 在 04:25:00Z 峰值 16 个。', supportingToolCallIds: ['c_m101'], facts: [{ kind: 'metric_summary', toolCallId: 'c_m101', resource: 'instance:101', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', stat: 'peak', value: 16, unit: '个', scope: 'single' }] }],
+    })).not.toBeNull();
+
+    // W2R2-P1-2: Uncertainty prefix before conjunct ("无法确认根因但...", "不能区分具体 SQL 但...", "未发现慢查询指标但...") MUST NOT bypass Step 9
+    expect(runV2([metric101], {
+      summary: '无法确认根因但实例 101 QPS 飙升至 8500 次/秒且响应延迟 4500ms 导致 320 个订单超时。',
+      claims: [{ statement: '无法确认根因但实例 101 QPS 飙升至 8500 次/秒且响应延迟 4500ms 导致 320 个订单超时。', supportingToolCallIds: ['c_m101'], facts: [{ kind: 'evidence_gap', toolCallId: 'c_m101', gapType: 'snapshot_window_mismatch' }] }],
+    })).toBeNull();
+    expect(runV2([metric101], {
+      summary: '不能区分具体 SQL 但 db_svc_00 在 04:25:00Z 读到 16 个连接且峰值升至 128 个。',
+      claims: [{ statement: '不能区分具体 SQL 但 db_svc_00 在 04:25:00Z 读到 16 个连接且峰值升至 128 个。', supportingToolCallIds: ['c_m101'], facts: [{ kind: 'metric_point', toolCallId: 'c_m101', resource: 'instance:101', metricId: 'mysql.threads.connected', dimension: 'db_svc_00', value: 4, time: t25, unit: '个' }] }],
+    })).toBeNull();
+    expect(runV2([metric101], {
+      summary: '未发现慢查询指标但实例 101 CPU 使用率达 98% 且磁盘剩余 2 GiB 触发 OOM 导致 500 个请求超时。',
+      claims: [{ statement: '未发现慢查询指标但实例 101 CPU 使用率达 98% 且磁盘剩余 2 GiB 触发 OOM 导致 500 个请求超时。', supportingToolCallIds: ['c_m101'], facts: [{ kind: 'evidence_gap', toolCallId: 'c_m101', gapType: 'missing_metric', metricId: 'mysql.slow_queries' }] }],
+    })).toBeNull();
+
+    // W2R2-P1-3: Deny-by-default when one coordinated resource lacks that tool's receipt + Chinese shorthand "实例 101、102" (BOTH V2 and V1)
+    expect(runV2([alert101Empty, metric201], {
+      summary: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
+      claims: [{ statement: '实例 101 与主机 201 均无活跃告警，总数为 0 条。', supportingToolCallIds: ['c_a101_0', 'c_m201'], facts: [{ kind: 'alert_snapshot', toolCallId: 'c_a101_0', resource: 'instance:101', returnedCount: 0, exactTotal: 0 }] }],
+    })).toBeNull();
+    expect(modelAnalysis(JSON.stringify({
+      analysisVersion: 1, summary: '实例 101 与主机 201 均无活跃告警，总数为 0 条。',
+      claims: [{ statement: '实例 101 与主机 201 均无活跃告警，总数为 0 条。', supportingToolCallIds: ['c_a101_0', 'c_m201'], contradictingToolCallIds: [] }],
+      hypotheses: [], unresolvedQuestions: [], recommendations: [],
+    }), [alert101Empty, metric201])).toBeNull();
+    expect(runV2([act101Clean, metric102], {
+      summary: '实例 102 与实例 101 均无锁等待。',
+      claims: [{ statement: '实例 102 与实例 101 均无锁等待。', supportingToolCallIds: ['c_act101', 'c_m102'], facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act101', instanceId: 101, section: 'lock_wait_chains', waitersCount: 0, waitEdgesCount: 0 }] }],
+    })).toBeNull();
+    expect(runV2([rel101Empty, metric201], {
+      summary: '实例 101 与主机 201 均无上下游关系。',
+      claims: [{ statement: '实例 101 与主机 201 均无上下游关系。', supportingToolCallIds: ['c_r101_0', 'c_m201'], facts: [{ kind: 'relation_set', toolCallId: 'c_r101_0', resource: 'instance:101', count: 0 }] }],
+    })).toBeNull();
+    expect(runV2([act101Clean, act102Deg], {
+      summary: '实例 101、102 均无锁等待。',
+      claims: [{ statement: '实例 101、102 均无锁等待。', supportingToolCallIds: ['c_act101', 'c_act102'], facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act101', instanceId: 101, section: 'lock_wait_chains', waitersCount: 0, waitEdgesCount: 0 }] }],
+    })).toBeNull();
+    expect(modelAnalysis(JSON.stringify({
+      analysisVersion: 1, summary: '实例 101、102 均无锁等待。',
+      claims: [{ statement: '实例 101、102 均无锁等待。', supportingToolCallIds: ['c_act101', 'c_act102'], contradictingToolCallIds: [] }],
+      hypotheses: [], unresolvedQuestions: [], recommendations: [],
+    }), [act101Clean, act102Deg])).toBeNull();
+
+    // W2R2-P1-4: discover `data.definitions`, D2 `hertzBeatSnapshot` (historical lock + retest), MySQL 8.4 + Sleep root blocker, honest stale disclosure, 20min window & truncated projection points
+    const discoverEv = makeEv('c_disc', {
+      source: 'hertzbeat', resource: { type: 'instance', id: 101 },
+      definitions: [{ id: 'mysql.threads.connected', unit: '个', meaning: 'MySQL connected threads', dimension: null, history: true }],
+      discovery: { detail: 'index', total: 1, offset: 0, limit: 64, next_offset: null },
+    });
+    expect(runV2([discoverEv], {
+      summary: '监控目录发现仅返回 1 个指标定义 mysql.threads.connected。',
+      claims: [{ statement: '监控目录发现（resource instance:101）仅返回 1 个指标 mysql.threads.connected。', supportingToolCallIds: ['c_disc'], facts: [{ kind: 'evidence_gap', toolCallId: 'c_disc', resource: 'instance:101', gapType: 'catalog_only' }] }],
+    })).not.toBeNull();
+
+    const d2ObsEv = makeEv('c_d2_obs', {
+      resource: { type: 'instance', id: 101 },
+      hertzBeatSnapshot: {
+        authorizedHistoricalSnapshot: {
+          capturedAt: '2026-11-29T04:29:00.000Z',
+          incidentWindow: { from: '2026-11-29T04:20:00.000Z', to: '2026-11-29T04:30:08.487Z' },
+          database: 'db_orders_17', waiting_transactions: 5, wait_edges: 15,
+          root_blocker_session_id: 's88', root_blocker_command: 'Sleep', trx_state: 'LOCK WAIT',
+        },
+        separateRetestReceipt: {
+          kind: 'retest_receipt', retestObservedAt: '2026-11-29T04:38:00.000Z',
+          connections: 4, waiting_transactions: 0, active_alerts: 0, autoCloseAllowed: false,
+        },
+      },
+    });
+    expect(runV2([d2ObsEv], {
+      summary: '04:29:00Z 授权历史锁等待快照显示 5 个等待事务、15 条等待边，根阻塞者为 s88；04:38:00Z 复测回执显示连接数 4 个、等待事务 0 个、活跃告警 0 条。',
+      claims: [{ statement: '04:29:00Z 授权历史锁等待快照显示 waiting_transactions=5、wait_edges=15、根阻塞者为 s88；04:38:00Z 复测回执显示 connections=4、waiting_transactions=0、active_alerts=0。', supportingToolCallIds: ['c_d2_obs'], facts: [{ kind: 'general_observation', toolCallId: 'c_d2_obs', resource: 'instance:101', note: 'D2 snapshot + retest' }] }],
+    })).not.toBeNull();
+
+    const actLocked = makeEv('c_act_lk', {
+      instanceId: 101, observedAt: '2026-11-29T04:30:00.000Z', truncated: false, degraded_sections: [],
+      session_states: [{ command: 'Sleep', session_count: 1, max_duration_seconds: 45 }],
+      active_transactions: [{ trx_id: 'trx_w1', trx_state: 'LOCK WAIT' }],
+      lock_wait_chains: {
+        edges: [{ waiting_trx_id: 'trx_w1', blocking_trx_id: 'trx_s30' }],
+        root_blockers: [{ session_id: 's30', trx_id: 'trx_s30', command: 'Sleep' }],
+        has_cycle: false, graph_complete: true, truncated: false,
+      },
+    });
+    expect(runV2([actLocked], {
+      summary: '实例 instance:101 (MySQL 8.4) 现场快照显示根阻塞者为 Sleep 事务 trx_s30，共 1 个等待事务、1 条等待边。',
+      claims: [{ statement: '实例 instance:101 (MySQL 8.4) 根阻塞者为 Sleep 事务 trx_s30，等待事务 1 个、等待边 1 条。', supportingToolCallIds: ['c_act_lk'], facts: [{ kind: 'mysql_activity_section', toolCallId: 'c_act_lk', instanceId: 101, section: 'lock_wait_chains', waitersCount: 1, waitEdgesCount: 1, rootBlockerSessionId: 'trx_s30' }] }],
+    })).not.toBeNull();
+
+    const staleEv = makeEv('c_stale_ok', {
+      source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'stale', truncated: false,
+      metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'stale', series: [{ dimensionValue: null, points: [{ time: t20, value: 4 }] }] }],
+    });
+    expect(runV2([staleEv], {
+      summary: '实例 101 mysql.threads.connected 状态为 stale，04:20:00Z 最后成功值为 4 个，已过期不能代表当前状态。',
+      claims: [{ statement: '实例 101 mysql.threads.connected 状态为 stale，04:20:00Z 最后成功值为 4 个，已过期不可作为当前状态依据。', supportingToolCallIds: ['c_stale_ok'], facts: [{ kind: 'evidence_gap', toolCallId: 'c_stale_ok', resource: 'instance:101', gapType: 'stale_metric', metricId: 'mysql.threads.connected' }] }],
+    })).not.toBeNull();
+
+    const raw120 = [{
+      dimension: 'db_orders_17',
+      points: Array.from({ length: 120 }, (_, i) => ({ time: t20 + i * 10_000, value: i === 30 ? 16 : 4 })),
+    }];
+    const stage1 = projectMetricSeries(raw120, { maxTotalPoints: 60, focus: 'balanced', window: { from: t20, to: t20 + 120 * 10_000 } });
+    const projEv = makeEv('c_proj_cc', {
+      source: 'hertzbeat', resource: { type: 'instance', id: 101 }, status: 'partial', truncated: true,
+      window: { from: t20, to: t20 + 120 * 10_000 },
+      metrics: [{ id: 'mysql.threads.connected', unit: '个', status: 'available', dimension: { id: 'database' }, series: stage1.series }],
+    });
+    expect(runV2([projEv], {
+      summary: 'db_orders_17 在 20 分钟窗口内原始 120 个采样点投影保留 60 个数据点，最大采样间隔 10 秒。',
+      claims: [{
+        statement: 'db_orders_17 在 20 分钟窗口内原始 120 个采样点投影保留 60 个数据点（预览 8 个预览点），最大采样间隔 10 秒，峰值 16 个。',
+        supportingToolCallIds: ['c_proj_cc'],
+        facts: [
+          { kind: 'metric_summary', toolCallId: 'c_proj_cc', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', stat: 'input_points', value: 120 },
+          { kind: 'metric_summary', toolCallId: 'c_proj_cc', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', stat: 'output_points', value: 60 },
+          { kind: 'metric_summary', toolCallId: 'c_proj_cc', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', stat: 'max_gap_ms', value: 10_000 },
+          { kind: 'metric_summary', toolCallId: 'c_proj_cc', metricId: 'mysql.threads.connected', dimension: 'db_orders_17', stat: 'peak', value: 16, unit: '个' },
         ],
       }],
     })).not.toBeNull();
