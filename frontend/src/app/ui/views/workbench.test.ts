@@ -216,3 +216,72 @@ it('displays unified HertzBeat source events in the investigation list and hides
     await vi.waitFor(() => expect(row()?.cells[0].textContent).not.toContain('告警 #42'));
   });
 });
+
+const badgeText = (el: Element | null) =>
+  el ? [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim() : '';
+
+it('workbench-active-alerts renders 待核对 badge instead of 0 when upstream is unavailable/stale with empty items', async () => {
+  await vi.mocked(authFetch).withImplementation(async (url) => {
+    if (String(url).startsWith('/api/monitoring/hertzbeat/events?')) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({ enabled: true, upstreamStatus: 'unavailable', lastSuccessAt: null, items: [], total: 0, nextOffset: null }),
+      } as Response;
+    }
+    return { ok: true, status: 200, json: async () => ({ items: [], partial: false, nextCursor: null }) } as Response;
+  }, async () => {
+    const page = await mount('/workbench', ['chat:view', 'alert:view']);
+    const alertsRoot = page.querySelector('workbench-active-alerts')!.shadowRoot!;
+    await vi.waitFor(() => expect(badgeText(alertsRoot.querySelector('.alerts-title app-badge'))).toBe('待核对'));
+    expect(alertsRoot.querySelector('app-empty-state')?.getAttribute('title')).toBe('实时告警状态待核对');
+  });
+});
+
+it('workbench-active-alerts shows total or 6+ when more than 6 active alerts exist and marks stale snapshot on refresh error', async () => {
+  const now = Date.parse('2026-12-16T00:00:00.000Z');
+  const sixItems = Array.from({ length: 6 }, (_, i) => ({
+    id: i + 1,
+    kind: 'alert',
+    status: 'firing',
+    severity: 'warning',
+    title: `活跃告警 #${i + 1}`,
+    resource: { type: 'instance', id: 7 },
+    startedAt: now - 60_000,
+    endedAt: null,
+    lastSeenAt: now,
+  }));
+  let calls = 0;
+  await vi.mocked(authFetch).withImplementation(async (url) => {
+    if (String(url).startsWith('/api/monitoring/hertzbeat/events?')) {
+      calls++;
+      if (calls === 1) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({ enabled: true, upstreamStatus: 'fresh', lastSuccessAt: now, items: sixItems, total: 12, nextOffset: 6 }),
+        } as Response;
+      }
+      if (calls === 2) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({ enabled: true, upstreamStatus: 'fresh', lastSuccessAt: now, items: sixItems, total: null, nextOffset: 6 }),
+        } as Response;
+      }
+      return { ok: false, status: 503, json: async () => ({ error: 'UPSTREAM_ERROR' }) } as Response;
+    }
+    return { ok: true, status: 200, json: async () => ({ items: [], partial: false, nextCursor: null }) } as Response;
+  }, async () => {
+    const page = await mount('/workbench', ['chat:view', 'alert:view']);
+    const alertsRoot = page.querySelector('workbench-active-alerts')!.shadowRoot!;
+    await vi.waitFor(() => expect(badgeText(alertsRoot.querySelector('.alerts-title app-badge'))).toBe('12'));
+
+    // Second refresh has total=null + nextOffset=6 -> renders 6+
+    alertsRoot.querySelector<HTMLButtonElement>('button.btn-refresh')!.click();
+    await vi.waitFor(() => expect(badgeText(alertsRoot.querySelector('.alerts-title app-badge'))).toBe('6+'));
+
+    // Third refresh fails -> retains prior rows with explicit expired-snapshot warning and timestamp
+    alertsRoot.querySelector<HTMLButtonElement>('button.btn-refresh')!.click();
+    await vi.waitFor(() => expect(alertsRoot.textContent).toContain('以下为最后成功采集的过期快照'));
+    expect(alertsRoot.textContent).toContain('不能代表当前实际告警状态');
+    expect(alertsRoot.textContent).toContain('活跃告警 #1');
+  });
+});

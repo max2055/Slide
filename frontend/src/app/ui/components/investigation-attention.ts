@@ -1,6 +1,6 @@
 import { LitElement, html, nothing, css } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
-import { OperationsResource, authorizedJson, operationLabels } from '../controllers/operations-api.ts';
+import { OperationsApiError, OperationsResource, authorizedJson, operationLabels, operationsErrorText } from '../controllers/operations-api.ts';
 import { operationsStyles } from '../views/operations-styles.ts';
 import './app-card.ts';
 import './app-badge.ts';
@@ -65,6 +65,7 @@ export class InvestigationAttention extends LitElement {
   private page=new OperationsResource<Page>(this,undefined,authorizedJson);
   @state() private accumulatedItems: WorkspaceAttentionItem[] = [];
   @state() private nextCursor: string | null = null;
+  @state() private hasLoadedMore = false;
   @state() private partialUnavailable = false;
   @state() private loadingMore = false;
   @state() private loadMoreError = '';
@@ -89,6 +90,7 @@ export class InvestigationAttention extends LitElement {
     }
     this.accumulatedItems = [];
     this.nextCursor = null;
+    this.hasLoadedMore = false;
     this.partialUnavailable = false;
     await this.page.load(`/api/operations/workspace-attention?limit=20${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`);
     if (generation !== this.loadGeneration) return;
@@ -112,9 +114,19 @@ export class InvestigationAttention extends LitElement {
       const appended = nextPage.items.filter(item => !seen.has(item.investigationId));
       this.accumulatedItems = [...this.accumulatedItems, ...appended];
       this.nextCursor = nextPage.nextCursor ?? null;
+      this.hasLoadedMore = true;
       this.partialUnavailable = this.partialUnavailable || Boolean(nextPage.unavailable);
     } catch (error) {
       if (generation !== this.loadGeneration) return;
+      if (error instanceof OperationsApiError && (error.status === 401 || error.status === 403)) {
+        this.accumulatedItems = [];
+        this.nextCursor = null;
+        this.hasLoadedMore = false;
+        this.partialUnavailable = false;
+        this.loadMoreError = '';
+        this.page.invalidate(operationsErrorText(error));
+        return;
+      }
       this.loadMoreError = error instanceof Error && error.message ? error.message : '加载更多待处理事项失败，请重试';
     } finally {
       if (generation === this.loadGeneration) this.loadingMore = false;
@@ -134,7 +146,7 @@ export class InvestigationAttention extends LitElement {
     const hasLoaded = Boolean(p.data) && !p.loading && !p.error && !p.accessInvalidated;
     const items = hasLoaded ? (this.accumulatedItems.length ? this.accumulatedItems : (p.data?.items ?? [])) : [];
     const unavailable = hasLoaded && (this.partialUnavailable || Boolean(p.data?.unavailable));
-    const nextCursor = hasLoaded ? (this.nextCursor ?? p.data?.nextCursor ?? null) : null;
+    const nextCursor = hasLoaded ? (this.hasLoadedMore ? this.nextCursor : (this.nextCursor ?? p.data?.nextCursor ?? null)) : null;
     const statusSummary = p.loading
       ? '正在加载待处理事项…'
       : p.error
@@ -152,7 +164,11 @@ export class InvestigationAttention extends LitElement {
               : '暂无待处理事项';
     return html`<div class="toolbar" style="justify-content:space-between;margin-bottom:var(--space-sm);">
         <span class="attention-summary">
-          ${hasLoaded ? html`<app-badge variant=${items.length > 0 ? 'info' : 'muted'}>${items.length}${nextCursor ? '+' : ''}</app-badge>` : nothing}
+          ${hasLoaded
+            ? unavailable && items.length === 0
+              ? html`<app-badge variant="warn">待核验</app-badge>`
+              : html`<app-badge variant=${items.length > 0 ? 'info' : 'muted'}>${items.length}${nextCursor ? '+' : ''}</app-badge>`
+            : nothing}
           <span class="facts">${statusSummary}</span>
         </span>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">

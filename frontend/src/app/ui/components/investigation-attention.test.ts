@@ -54,3 +54,56 @@ it('displays concise subject and action button for long conclusions', async () =
  await vi.waitFor(() => expect(view.shadowRoot!.querySelector('h3')?.textContent).toBe('事件 #22899 · 文件系统已用空间'));
  expect(view.shadowRoot!.querySelector('a[data-workbench-key="inv"]')?.textContent).toBe('继续调查');
 });
+
+const badgeText = (el: Element | null) =>
+  el ? [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim() : '';
+
+it('stops showing 加载更多 and + badge once the last page returns nextCursor: null', async () => {
+ const item2: WorkspaceAttentionItem = { ...item, investigationId: 'inv-2', title: '第二页调查' };
+ const api = vi.mocked(authFetch);
+ api.mockReset();
+ api
+  .mockResolvedValueOnce(reply({ items: [item], nextCursor: 'cursor-p2', unavailable: false }))
+  .mockResolvedValueOnce(reply({ items: [item2], nextCursor: null, unavailable: false }));
+ const view = new InvestigationAttention();
+ document.body.append(view);
+ await vi.waitFor(() => expect(view.shadowRoot!.textContent).toContain('跨页调查'));
+ await view.updateComplete;
+ expect(badgeText(view.shadowRoot!.querySelector('app-badge'))).toBe('1+');
+ const loadMoreBtn = [...view.shadowRoot!.querySelectorAll('button')].find(b => b.textContent === '加载更多')!;
+ expect(loadMoreBtn).toBeTruthy();
+ loadMoreBtn.click();
+ await vi.waitFor(() => expect(view.shadowRoot!.textContent).toContain('第二页调查'));
+ await view.updateComplete;
+ expect([...view.shadowRoot!.querySelectorAll('button')].find(b => b.textContent === '加载更多')).toBeUndefined();
+ expect(badgeText(view.shadowRoot!.querySelector('app-badge'))).toBe('2');
+});
+
+it('clears accumulated sensitive items when loadMore fails with 401/403', async () => {
+ const api = vi.mocked(authFetch);
+ api.mockReset();
+ api
+  .mockResolvedValueOnce(reply({ items: [item], nextCursor: 'cursor-p2', unavailable: false }))
+  .mockResolvedValueOnce({ ok: false, status: 403, json: async () => ({ error: 'FORBIDDEN' }) } as Response);
+ const view = new InvestigationAttention();
+ document.body.append(view);
+ await vi.waitFor(() => expect(view.shadowRoot!.textContent).toContain('跨页调查'));
+ await view.updateComplete;
+ const loadMoreBtn = [...view.shadowRoot!.querySelectorAll('button')].find(b => b.textContent === '加载更多')!;
+ loadMoreBtn.click();
+ await vi.waitFor(() => expect(view.shadowRoot!.querySelector('a[data-workbench-key]')).toBeNull());
+ expect(view.shadowRoot!.textContent).not.toContain('跨页调查');
+});
+
+it('renders 待核验 badge instead of 0 when unavailable is true and items is empty', async () => {
+ const api = vi.mocked(authFetch);
+ api.mockReset();
+ api.mockResolvedValueOnce(reply({ items: [], nextCursor: null, unavailable: true }));
+ const view = new InvestigationAttention();
+ document.body.append(view);
+ await vi.waitFor(() => expect(view.shadowRoot!.textContent).toContain('部分行动状态暂不可核验'));
+ await view.updateComplete;
+ const badge = view.shadowRoot!.querySelector('app-badge');
+ expect(badgeText(badge)).toBe('待核验');
+ expect(badge?.getAttribute('variant')).toBe('warn');
+});
