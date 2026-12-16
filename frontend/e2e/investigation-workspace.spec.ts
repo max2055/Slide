@@ -470,7 +470,7 @@ for (const entry of ['creation', 'conversion'] as const) {
       await expect(page.getByRole('dialog')).toHaveCount(0);
       expect(await page.evaluate(() => {
         const f = (window as any).httpForm;
-        return [f.open, f.investigationTitle, f.goal, f.ids, f.from, f.to, f.validation, f.controller.acceptanceUnknown];
+        return [f.open, f.investigationTitle, f.goal, f.advancedRefs, f.from, f.to, f.validation, f.controller.acceptanceUnknown];
       })).toEqual([false, '', '', '', '', '', '', false]);
       const [after] = await env.pool.query('SELECT COUNT(*) n FROM investigations'); expect(after).toEqual(before);
       if (session) {
@@ -873,8 +873,8 @@ for (const action of ['revocation', 'selection'] as const) {
         expect(await page.evaluate(() => { const c = (window as any).t06Page.controller; return [c.history.length, c.results.items.length, c.evidence.length]; })).toEqual([0, 0, 0]);
         expect(await page.evaluate(() => {
           const form = (window as any).t06Page.form;
-          return { open: form.open, goal: form.goal, title: form.investigationTitle, ids: form.ids };
-        })).toEqual({ open: false, goal: '', title: '', ids: '' });
+          return { open: form.open, goal: form.goal, title: form.investigationTitle, advancedRefs: form.advancedRefs };
+        })).toEqual({ open: false, goal: '', title: '', advancedRefs: '' });
       } else await expect(page).toHaveURL(new RegExp(`investigation=${other}`));
     } finally {
       release();
