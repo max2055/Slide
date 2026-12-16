@@ -259,6 +259,7 @@ test('three resource details consume real relationship and baseline services; in
     for(const width of [1600,1024,390])for(const theme of ['light','dark']){await page.setViewportSize({width,height:1000});await page.evaluate(t=>document.documentElement.dataset.themeMode=t,theme);expect(await baseline.evaluate(e=>e.scrollWidth<=e.clientWidth+1)).toBe(true);if(output){await baseline.scrollIntoViewIfNeeded();await page.screenshot({path:resolve(output,`resource-${type}-baseline-${width}-${theme}.png`)});}matrix.push({type,width,theme,source:'synthetic observation windows; real baseline store/HTTP/MySQL and product detail'});}
   }
   await page.goto(`${env.url}/investigations?investigation=${env.source.inv.id}`);
+  await page.locator('.inv-hero-actions').getByRole('button', { name: '案例与关联', exact: true }).click();
   const context=page.locator('investigation-operation-context');await expect(context).toBeVisible();await context.getByRole('button',{name:'评估当前关联事项'}).click();await expect(context).toContainText('关联事件');
   await context.getByLabel('人工关联或拆分依据').fill('SYNTHETIC 人工核对两个独立事件');await context.getByRole('button',{name:'人工拆分为独立事件'}).click();await expect(context.getByText('1 个关联事件',{exact:false})).toHaveCount(2);
   await context.getByLabel('人工关联或拆分依据').fill('SYNTHETIC 人工确认共同处理窗口');await context.getByRole('button',{name:'人工关联当前全部事件'}).click();await expect(context).toContainText('2 个关联事件');await accessibleControls(context);
@@ -312,12 +313,12 @@ test('MAX-683 closed investigation discovers both plans and long confirmation re
   await expect(view).toContainText(impact);
   await page.locator('.shell-nav').getByRole('link', { name: 'AI 工作台', exact: true }).click();
   await expect(page).toHaveURL(`${env.url}/workbench`);
-  await expect(page.getByRole('heading', { name: '运维工作台', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
   await page.goBack();
   await expect(page).toHaveURL(firstPlanUrl);
   await expect(view).toContainText(impact);
   await page.goForward();
-  await expect(page.getByRole('heading', { name: '运维工作台', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
   await page.goBack();
   for(const [width,height] of [[1440,900],[1366,768],[1920,1080]]) {
     await page.setViewportSize({width,height});

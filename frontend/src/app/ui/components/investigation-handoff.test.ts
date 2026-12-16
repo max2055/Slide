@@ -241,3 +241,33 @@ it('includes unified HertzBeat and legacy source events plus safe returnTo in ha
   expect(text).toContain('#901');
   expect(text).toContain('/events?view=active&hertzbeat=alert:42');
 });
+
+it('skips action-plan API and avoids generic 404 alert when canViewActions is false (#1162)', async () => {
+  const api = vi.mocked(authFetch);
+  api.mockImplementation(async url => {
+    if (String(url).includes('/operations/actions/plans')) {
+      return { ok: false, status: 404, json: async () => ({ error: 'OPERATIONS_NOT_FOUND' }) } as Response;
+    }
+    return {
+      ok: true, status: 200,
+      json: async () => String(url).includes('/workflow')
+        ? { receipts: [], nextBefore: null }
+        : { items: [{ id: 'fb-1', createdAt: '2026-01-02', command: { kind: 'handling', resultVersion: 3, note: '已复核复测结果' }, staleResult: false }], nextBefore: null },
+    } as Response;
+  });
+
+  const view = new InvestigationHandoff();
+  view.detail = detail;
+  view.result = result;
+  view.embedded = true;
+  view.autoLoad = true;
+  view.canViewActions = false;
+  document.body.append(view);
+  await view.updateComplete;
+  await vi.waitFor(() => expect(view.shadowRoot!.querySelector('pre')?.textContent).toContain('已复核复测结果'));
+
+  expect(api.mock.calls.some(call => String(call[0]).includes('/operations/actions/plans'))).toBe(false);
+  expect(view.shadowRoot!.textContent).toContain('当前账号无历史行动查看权限');
+  expect(view.shadowRoot!.textContent).not.toContain('记录不可访问');
+  expect(view.shadowRoot!.querySelector('pre')?.textContent).toContain('当前账号无历史行动查看权限');
+});

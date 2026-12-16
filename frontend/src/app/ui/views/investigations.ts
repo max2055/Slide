@@ -1,4 +1,4 @@
-import {rememberWorkbenchPosition, restoreWorkbenchPosition} from '../workbench-position.ts';
+import {navigateWorkbenchLink, rememberWorkbenchPosition, restoreWorkbenchPosition} from '../workbench-position.ts';
 import '../components/investigation-entry.ts';
 import { readInvestigationEntry } from '../controllers/investigation-entry.ts';
 import { LitElement, html, nothing } from 'lit';
@@ -6,10 +6,9 @@ import { keyed } from 'lit/directives/keyed.js';
 import { customElement, property, state } from 'lit/decorators.js';
 import { authFetch } from '../../../api/index.ts';
 import type { DirectGatewayClient } from '../direct-gateway.ts';
-import { InvestigationsController } from '../controllers/investigations.ts';
+import { friendlyResourceName, investigationMessages, InvestigationsController, loadWorkspaceResources, workspaceResourceKey } from '../controllers/investigations.ts';
 import { investigationApi, InvestigationApiError, investigationErrorText, type InvestigationRecord } from '../controllers/investigation-api.ts';
-import { resourceLabel } from '../controllers/operations-api.ts';
-import { renderInvestigationDetail, executionLabels, lifecycleLabels, type InvestigationDetailTab } from './investigation-detail.ts';
+import { renderInvestigationDetail, executionLabels, lifecycleLabels, type InvestigationContinueMode, type InvestigationDetailTab } from './investigation-detail.ts';
 import { extractInvestigationSourceEvents } from '../components/investigation-source-events.ts';
 import type { RetestRecoveryPrefill } from '../components/investigation-workflow.ts';
 import type { InvestigationFeedbackPrefill } from '../components/investigation-feedback.ts';
@@ -63,29 +62,145 @@ export class InvestigationsPage extends LitElement {
   @property({ attribute: false }) permissions: Set<string> | null = null;
   @state() private createOpen = false;
   @state() private evidenceOpen = false;
+  @state() private handoffOpen = false;
+  @state() private caseToolsOpen = false;
   @state() private closeDialogOpen = false;
   @state() private closeBusy = false;
   @state() private closeError = '';
   @state() private feedbackPrefill: InvestigationFeedbackPrefill | null = null;
   @state() private detailTab: InvestigationDetailTab = 'evidence';
+  @state() private continueMode: InvestigationContinueMode = 'freeform';
   private prefillSeq = 0;
   @state() private selectedResultVersion: number | null = null;
   @state() private selectedEvidenceId = '';
   @state() private selectedGapIndex: number | undefined = undefined;
   @state() private query = new URL(location.href).searchParams.get('query') ?? '';
   @state() private lifecycle = new URL(location.href).searchParams.get('state') ?? '';
+  @state() private execFilter = new URL(location.href).searchParams.get('exec') ?? '';
+  @state() private recoveryFilter = new URL(location.href).searchParams.get('recovery') ?? '';
   @state() private profile = new URL(location.href).searchParams.get('profile') ?? '';
   @state() private resource = '';
   @state() private draft = '';
   @state() private resources: string[] = new URL(location.href).searchParams.getAll('resource');
+  @state() private resourceNames: Record<string, string> = {};
   @state() private resourceFilterOpen = !!(this.profile || this.resources.length);
-  controller = new InvestigationsController(() => this.refreshControllerView(), null);
+  @state() private pendingSavedDraft: { id: string; startAnalysis: boolean } | null = null;
+  @state() private entryStartBlockedNotice = '';
+  private resourceNamesGeneration = 0;
+  private scrollRestoreGeneration = 0;
+  private scrollRestoreCleanup: (() => void) | null = null;
+  private reconnectBookmark: { investigationId: string; tab: InvestigationDetailTab; scrollY: number; mainScrollTop: number } | null = null;
+  private cancelScrollRestore() {
+    this.scrollRestoreGeneration++;
+    this.scrollRestoreCleanup?.();
+    this.scrollRestoreCleanup = null;
+  }
+  private scheduleReconnectScrollRestore(investigationId: string, bookmark: { tab: InvestigationDetailTab; scrollY: number; mainScrollTop: number }) {
+    this.cancelScrollRestore();
+    const token = this.scrollRestoreGeneration;
+    this.detailTab = bookmark.tab;
+    const applyScroll = (): 'done' | 'retry' | 'abort' => {
+      if (!this.isConnected || token !== this.scrollRestoreGeneration || this.controller.forbidden || !this.controller.online || this.controller.detail?.id !== investigationId) {
+        return 'abort';
+      }
+      const main = document.querySelector<HTMLElement>('main.content');
+      window.scrollTo(0, bookmark.scrollY);
+      if (main) main.scrollTop = bookmark.mainScrollTop;
+      const mainReady = !main || bookmark.mainScrollTop <= 0 || Math.abs(main.scrollTop - bookmark.mainScrollTop) <= 2;
+      const winReady = bookmark.scrollY <= 0 || Math.abs(window.scrollY - bookmark.scrollY) <= 2;
+      return mainReady && winReady ? 'done' : 'retry';
+    };
+    void (async () => {
+      await this.updateComplete;
+      const children = [...this.querySelectorAll('.workspace-main *')]
+        .filter((el): el is HTMLElement & { updateComplete: Promise<unknown> } => 'updateComplete' in el && typeof (el as { updateComplete?: unknown }).updateComplete === 'object');
+      if (children.length) await Promise.allSettled(children.map(el => el.updateComplete));
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      const initial = applyScroll();
+      if (initial !== 'retry') return;
+      const target = this.querySelector<HTMLElement>('.workspace-main');
+      const main = document.querySelector<HTMLElement>('main.content');
+      const stop = () => {
+        observer?.disconnect();
+        clearTimeout(timer);
+        window.removeEventListener('wheel', onUserInteract);
+        window.removeEventListener('pointerdown', onUserInteract);
+        window.removeEventListener('keydown', onUserInteract);
+        if (this.scrollRestoreCleanup === stop) this.scrollRestoreCleanup = null;
+      };
+      const onUserInteract = () => { this.scrollRestoreGeneration++; stop(); };
+      window.addEventListener('wheel', onUserInteract, { passive: true });
+      window.addEventListener('pointerdown', onUserInteract, { passive: true });
+      window.addEventListener('keydown', onUserInteract, { passive: true });
+      const observer = typeof ResizeObserver !== 'undefined' && target
+        ? new ResizeObserver(() => {
+          if (applyScroll() !== 'retry') stop();
+        })
+        : null;
+      if (observer && target) {
+        observer.observe(target);
+        if (main) observer.observe(main);
+      }
+      const timer = setTimeout(() => { applyScroll(); stop(); }, 1500);
+      this.scrollRestoreCleanup = stop;
+    })();
+  }
+  private createController(client: DirectGatewayClient | null) {
+    return new InvestigationsController(() => this.refreshControllerView(), client, {
+      onDisconnected: ({ investigationId, revoked }) => {
+        this.cancelScrollRestore();
+        if (revoked || !investigationId) {
+          this.reconnectBookmark = null;
+          return;
+        }
+        // Preserve the first valid reading position across consecutive disconnects before restore.
+        if (this.reconnectBookmark && this.reconnectBookmark.investigationId === investigationId) {
+          return;
+        }
+        if (this.controller.detail?.id !== investigationId) return;
+        this.reconnectBookmark = {
+          investigationId,
+          tab: this.detailTab,
+          scrollY: window.scrollY,
+          mainScrollTop: document.querySelector<HTMLElement>('main.content')?.scrollTop ?? 0,
+        };
+      },
+      onFactsRestored: (investigationId) => {
+        const bookmark = this.reconnectBookmark;
+        if (!bookmark || bookmark.investigationId !== investigationId || this.controller.forbidden || !this.controller.online || this.controller.detail?.id !== investigationId) {
+          return;
+        }
+        this.reconnectBookmark = null;
+        this.scheduleReconnectScrollRestore(investigationId, bookmark);
+      },
+    });
+  }
+  controller = this.createController(null);
   private refreshControllerView() {
     if (this.controller.forbidden) {
-      this.draft = ''; this.evidenceOpen = false; this.createOpen = false;
-      this.closeDialogOpen = false; this.closeError = ''; this.feedbackPrefill = null;
+      this.cancelScrollRestore();
+      this.draft = ''; this.evidenceOpen = false; this.handoffOpen = false; this.caseToolsOpen = false; this.createOpen = false;
+      this.closeDialogOpen = false; this.closeError = ''; this.feedbackPrefill = null; this.reconnectBookmark = null;
+      this.pendingSavedDraft = null; this.entryStartBlockedNotice = '';
     }
     this.requestUpdate();
+  }
+  private get canReadResourceInventory(): boolean {
+    return hasSlidePermission(this.permissions, 'resources:view')
+      || hasSlidePermission(this.permissions, 'instance:view')
+      || hasSlidePermission(this.permissions, 'servers:view')
+      || hasSlidePermission(this.permissions, 'network_devices:view');
+  }
+  private async loadResourceNames() {
+    if (!this.canReadResourceInventory) return;
+    const generation = ++this.resourceNamesGeneration;
+    try {
+      const inventory = await loadWorkspaceResources();
+      if (generation !== this.resourceNamesGeneration || !this.isConnected) return;
+      this.resourceNames = Object.fromEntries(inventory.items.map(item => [workspaceResourceKey(item.resource), item.label]));
+    } catch {
+      // Best-effort friendly naming only; fallback uses resourceLabel without blocking investigation access.
+    }
   }
   private restoringList = false;
   private listRestoreGeneration = 0;
@@ -97,25 +212,37 @@ export class InvestigationsPage extends LitElement {
     const tab = url.searchParams.get('workspaceTab');
     if (!/\/workbench\/?$/.test(url.pathname) || !url.search || tab === 'home' || tab === 'actions') {
       this.activeInvestigationId = '';
-      this.controller.deselect(); this.draft = ''; this.evidenceOpen = false;
+      this.cancelScrollRestore(); this.reconnectBookmark = null;
+      this.pendingSavedDraft = null; this.entryStartBlockedNotice = '';
+      this.controller.deselect(); this.draft = ''; this.evidenceOpen = false; this.handoffOpen = false; this.caseToolsOpen = false;
       this.closeDialogOpen = false; this.closeError = ''; this.feedbackPrefill = null;
       return;
     }
     this.query = url.searchParams.get('query') ?? ''; this.lifecycle = url.searchParams.get('state') ?? '';
+    this.execFilter = url.searchParams.get('exec') ?? ''; this.recoveryFilter = url.searchParams.get('recovery') ?? '';
     this.profile = url.searchParams.get('profile') ?? ''; this.resources = url.searchParams.getAll('resource'); this.resource = '';
     const id = url.searchParams.get('investigation');
     this.restoreListFocus = !id;
-    void this.filter(false);
-    if (id) void this.openInvestigation(id, false); else { this.activeInvestigationId = ''; this.controller.deselect(); this.draft = ''; this.evidenceOpen = false; this.closeDialogOpen = false; this.closeError = ''; this.feedbackPrefill = null; }
+    if (!url.searchParams.has('entry')) void this.filter(false);
+    if (id) void this.openInvestigation(id, false); else {
+      this.activeInvestigationId = ''; this.cancelScrollRestore(); this.reconnectBookmark = null;
+      this.pendingSavedDraft = null; this.entryStartBlockedNotice = '';
+      this.controller.deselect(); this.draft = ''; this.evidenceOpen = false; this.handoffOpen = false; this.caseToolsOpen = false;
+      this.closeDialogOpen = false; this.closeError = ''; this.feedbackPrefill = null;
+    }
   };
   private permissionsChanged = (e: Event) => {
     this.permissions = new Set((e as CustomEvent<{ permissions: string[] }>).detail.permissions);
-    this.controller.clearSensitive(); this.draft = ''; this.evidenceOpen = false; this.createOpen = false;
+    this.resourceNamesGeneration++; this.resourceNames = {}; this.cancelScrollRestore(); this.reconnectBookmark = null;
+    this.pendingSavedDraft = null; this.entryStartBlockedNotice = '';
+    this.controller.clearSensitive(); this.draft = ''; this.evidenceOpen = false; this.handoffOpen = false; this.caseToolsOpen = false; this.createOpen = false;
     this.closeDialogOpen = false; this.closeError = ''; this.feedbackPrefill = null; this.resources = []; this.resource = '';
     if (this.canView) this.reload(); this.requestUpdate();
   };
   private sessionExpired = () => {
-    this.controller.clearSensitive(); this.draft = ''; this.evidenceOpen = false; this.createOpen = false;
+    this.resourceNamesGeneration++; this.resourceNames = {}; this.cancelScrollRestore(); this.reconnectBookmark = null;
+    this.pendingSavedDraft = null; this.entryStartBlockedNotice = '';
+    this.controller.clearSensitive(); this.draft = ''; this.evidenceOpen = false; this.handoffOpen = false; this.caseToolsOpen = false; this.createOpen = false;
     this.closeDialogOpen = false; this.closeError = ''; this.feedbackPrefill = null; this.resources = []; this.resource = ''; this.requestUpdate();
   };
   createRenderRoot() { return this; }
@@ -128,6 +255,9 @@ export class InvestigationsPage extends LitElement {
   }
   disconnectedCallback() {
     this.listRestoreGeneration++;
+    this.resourceNamesGeneration++;
+    this.cancelScrollRestore();
+    this.reconnectBookmark = null;
     this.controller.dispose();
     window.removeEventListener('popstate', this.popState);
     window.removeEventListener('slide-permissions-loaded', this.permissionsChanged);
@@ -141,7 +271,7 @@ export class InvestigationsPage extends LitElement {
       void restoreWorkbenchPosition(this, undefined, { preserveHistory: true });
     }
     if (changed.has('client')) {
-      this.controller.dispose(); this.controller = new InvestigationsController(() => this.refreshControllerView(), this.client);
+      this.controller.dispose(); this.controller = this.createController(this.client);
       if (this.canView) this.reload();
     } else if (changed.has('permissions')) {
       if (!this.canView) this.sessionExpired();
@@ -149,8 +279,11 @@ export class InvestigationsPage extends LitElement {
     }
   }
   private reload() {
-    this.controller.forbidden = false; void this.filter(false);
-    const id = new URL(location.href).searchParams.get('investigation');
+    this.controller.forbidden = false;
+    void this.loadResourceNames();
+    const params = new URL(location.href).searchParams;
+    if (!params.has('entry')) void this.filter(false);
+    const id = params.get('investigation');
     if (id) void this.openInvestigation(id, false);
   }
   private async filter(push = true) {
@@ -164,8 +297,10 @@ export class InvestigationsPage extends LitElement {
     }
     if (push) {
       const url = new URL(location.href);
-      for (const key of ['query', 'state', 'profile', 'resource']) url.searchParams.delete(key);
+      for (const key of ['query', 'state', 'profile', 'resource', 'exec', 'recovery']) url.searchParams.delete(key);
       query.forEach((value, key) => url.searchParams.set(key, value)); resources.forEach(ref => url.searchParams.append('resource', ref));
+      if (this.execFilter) url.searchParams.set('exec', this.execFilter);
+      if (this.recoveryFilter) url.searchParams.set('recovery', this.recoveryFilter);
       if (url.href !== location.href) history.pushState({}, '', url);
     }
     const generation = ++this.listRestoreGeneration;
@@ -198,10 +333,18 @@ export class InvestigationsPage extends LitElement {
     const sameInvestigation = !push && this.activeInvestigationId === id;
     this.activeInvestigationId = id;
     if (!sameInvestigation) {
-      this.draft = ''; this.evidenceOpen = false; this.closeDialogOpen = false; this.closeError = ''; this.feedbackPrefill = null; this.detailTab = 'evidence';
+      this.cancelScrollRestore();
+      this.reconnectBookmark = null;
+      this.entryStartBlockedNotice = '';
+      this.draft = ''; this.evidenceOpen = false; this.handoffOpen = false; this.caseToolsOpen = false; this.closeDialogOpen = false; this.closeError = ''; this.feedbackPrefill = null; this.detailTab = 'evidence'; this.continueMode = 'freeform';
       this.selectedResultVersion = initialVersion; this.selectedEvidenceId = ''; this.selectedGapIndex = undefined;
     }
     if (push) {
+      this.dispatchEvent(new CustomEvent('workbench-remember-list-search', {
+        bubbles: true,
+        composed: true,
+        detail: { search: location.search },
+      }));
       history.replaceState({...history.state, investigationPages:this.loadedPages}, '', location.href);
       const origin=rememberWorkbenchPosition(id);
       const url = new URL(location.href);
@@ -231,11 +374,41 @@ export class InvestigationsPage extends LitElement {
     for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
     return records.map((row, index) => this.listRow(row, (counts.get(keys[index]) ?? 0) > 1));
   }
+  private matchesLocalFilters(row: InvestigationRecord): boolean {
+    if (this.execFilter) {
+      const hasGap = Boolean(row.latestOutcome?.gaps?.some(q => q.trim()));
+      const state = row.derivedRunState;
+      if (this.execFilter === 'running' && !(row.activeRequestId || state === 'running' || state === 'queued')) return false;
+      if (this.execFilter === 'needs_input' && !(hasGap || state === 'partial' || state === 'unknown')) return false;
+      if (this.execFilter === 'completed' && state !== 'completed') return false;
+      if (this.execFilter === 'failed' && !['failed', 'timed_out', 'cancelled'].includes(state ?? '')) return false;
+      if (this.execFilter === 'unknown' && !(state === 'unknown' || (!state && !row.activeRequestId))) return false;
+    }
+    if (this.recoveryFilter && row.problemStatus !== this.recoveryFilter) return false;
+    return true;
+  }
+  private resourcesMatchConfirmed(
+    actual: readonly { type: string; id: number; role: string }[],
+    confirmed: readonly { type: string; id: number; role: string }[],
+  ): boolean {
+    if (actual.length !== confirmed.length) return false;
+    const key = (r: { type: string; id: number; role: string }) => `${r.type}:${r.id}:${r.role}`;
+    const expected = new Set(confirmed.map(key));
+    return expected.size === actual.length && actual.every(ref => expected.has(key(ref)));
+  }
+  private syncLocalFilterUrl() {
+    const url = new URL(location.href);
+    if (this.execFilter) url.searchParams.set('exec', this.execFilter); else url.searchParams.delete('exec');
+    if (this.recoveryFilter) url.searchParams.set('recovery', this.recoveryFilter); else url.searchParams.delete('recovery');
+    if (url.href !== location.href) history.replaceState(history.state, '', url);
+  }
   private listRow(row: InvestigationRecord, timeClash: boolean) {
     const events = extractInvestigationSourceEvents(row, { permissions: this.permissions });
     const resources = row.resources ?? [];
     const primary = resources.find(ref => ref.role === 'primary') ?? resources[0];
-    const gap = row.latestOutcome?.gaps.find(question => question.trim());
+    const primaryName = primary ? friendlyResourceName(primary, this.resourceNames) : '';
+    const gap = row.latestOutcome?.gaps?.find(question => question.trim());
+    const outcomeSummary = row.latestOutcome?.summary?.trim() || '';
     const state = investigationListState(row, Boolean(gap));
     const precision = timeClash ? 'milliseconds' : undefined;
     const eventHeading = events.length
@@ -249,8 +422,8 @@ export class InvestigationsPage extends LitElement {
       : '';
     return {
       subject: html`<div class="investigation-list-cell">
-        <strong>${eventHeading || (primary ? resourceLabel(primary) : row.title)}</strong>
-        ${events.length && primary ? html`<small>${resourceLabel(primary)}${resources.length > 1 ? ` 等 ${resources.length} 项资源` : ''}</small>`
+        <strong>${eventHeading || (primaryName || row.title)}</strong>
+        ${events.length && primary ? html`<small title=${`${primary.type}:${primary.id}`}>${primaryName}${resources.length > 1 ? ` 等 ${resources.length} 项资源` : ''}</small>`
           : resources.length > 1 ? html`<small>共 ${resources.length} 项资源</small>` : nothing}
         ${events.length || primary ? html`<small>${row.title}</small>` : nothing}
       </div>`,
@@ -259,11 +432,14 @@ export class InvestigationsPage extends LitElement {
       time: html`<div class="investigation-list-cell">
         <span>创建 ${displayTime(row.createdAt, precision)}</span>
         <small>更新 ${displayTime(row.updatedAt, precision)}</small>
-        ${timeClash ? html`<small class="investigation-record-id">记录 ID ${row.id}</small>` : nothing}
+        ${timeClash ? html`<small class="investigation-record-id" title=${row.id}>记录 #${row.id.slice(0, 8)}</small>` : nothing}
       </div>`,
       gap: html`<div class="investigation-list-cell">
-        <span>${gap ? recordExcerpt(gap, 100) : row.activeRequestId ? '本次待保存结果' : row.latestOutcome ? '未记录具体缺口' : '暂无已保存结果'}</span>
-        ${gap && row.activeRequestId ? html`<small>来自上次已保存结果</small>` : nothing}
+        ${row.activeRequestId
+          ? html`<span>${gap ? recordExcerpt(gap, 100) : '本次待保存结果'}</span>${gap ? html`<small>来自上次已保存结果</small>` : nothing}`
+          : outcomeSummary
+            ? html`<span>${recordExcerpt(outcomeSummary, 96)}</span>${gap ? html`<small>缺口：${recordExcerpt(gap, 72)}</small>` : html`<small>无未决缺口</small>`}`
+            : html`<span>${gap ? recordExcerpt(gap, 100) : row.latestOutcome ? '未记录具体缺口' : '暂无已保存结果'}</span>`}
       </div>`,
       open: html`<button class="btn-ghost btn-sm" data-investigation=${row.id} data-workbench-key=${row.id}
         aria-label=${timeClash ? `查看调查 ${row.id}` : nothing}
@@ -323,20 +499,26 @@ export class InvestigationsPage extends LitElement {
     if(reminderStale)c.operationForbidden=true;
     let entry; let entryError = '';
     try { entry = readInvestigationEntry(location.search); } catch (e) { entryError = (e as Error).message; }
-    const filtered = !!(this.query.trim() || this.lifecycle || this.profile || this.resources.length || this.resource.trim());
+    const entryOnlyMode = Boolean((entry || entryError) && !c.detail && !c.detailLoading);
+    const localFiltered = Boolean(this.execFilter || this.recoveryFilter);
+    const filtered = !!(this.query.trim() || this.lifecycle || this.profile || this.resources.length || this.resource.trim() || localFiltered);
     const advancedCount = Number(!!this.profile) + this.resources.length + Number(!!this.resource.trim());
-    const firstUse = !entry && !entryError && c.listLoaded && !c.loading && !c.listError && !c.error && !c.list.items.length && !filtered && !c.detail && !c.detailLoading;
+    const visibleListItems = localFiltered ? c.list.items.filter(item => this.matchesLocalFilters(item)) : c.list.items;
+    const firstUse = !entryOnlyMode && c.listLoaded && !c.loading && !c.listError && !c.error && !c.list.items.length && !filtered && !c.detail && !c.detailLoading;
     const listFilters = html`<form class="workspace-filters" aria-label="调查筛选" @submit=${(e: Event) => { e.preventDefault(); void this.filter(); }}>
       <div class="workspace-filter-common">
         <label class="workspace-search"><span>调查名称或问题</span><input aria-label="搜索调查" placeholder="按调查名称或问题搜索" .value=${this.query} @input=${(e: Event) => this.query = (e.target as HTMLInputElement).value}></label>
         <label class="workspace-status"><span>记录状态</span><select aria-label="调查状态" .value=${this.lifecycle} @change=${(e: Event) => { this.lifecycle = (e.target as HTMLSelectElement).value; void this.filter(); }}><option value="">全部状态</option><option value="open">开放</option><option value="waiting">等待处理</option><option value="closed">已关闭</option><option value="archived">归档</option></select></label>
+        <label class="workspace-status"><span>执行态</span><select aria-label="执行态筛选" .value=${this.execFilter} @change=${(e: Event) => { this.execFilter = (e.target as HTMLSelectElement).value; this.syncLocalFilterUrl(); }}><option value="">全部执行态</option><option value="running">调查中</option><option value="needs_input">待补证 / 异常</option><option value="completed">已完成</option><option value="failed">失败 / 已取消</option><option value="unknown">未知 / 未执行</option></select></label>
+        <label class="workspace-status"><span>恢复态</span><select aria-label="恢复态筛选" .value=${this.recoveryFilter} @change=${(e: Event) => { this.recoveryFilter = (e.target as HTMLSelectElement).value; this.syncLocalFilterUrl(); }}><option value="">全部恢复态</option><option value="unconfirmed">未确认</option><option value="in_progress">处理中</option><option value="resolved">已恢复</option></select></label>
         <button class="btn" type="submit" ?disabled=${c.loading}>筛选</button>
+        <button class="btn btn-refresh" type="button" ?disabled=${c.loading} @click=${() => void this.filter(false)}>刷新</button>
         <button class="btn-ghost workspace-advanced-toggle" type="button" aria-expanded=${this.resourceFilterOpen} aria-controls="workspace-advanced-filters" @click=${() => this.resourceFilterOpen = !this.resourceFilterOpen}>${icons['chevron-right']}高级筛选${advancedCount ? ` · ${advancedCount}` : ''}</button>
-        ${filtered ? html`<button class="btn-ghost" type="button" @click=${() => { this.query = ''; this.lifecycle = ''; this.profile = ''; this.resources = []; this.resource = ''; void this.filter(); }}>清除筛选</button>` : nothing}
-        <p class="workspace-list-count" aria-live="polite">${c.loading ? '正在加载调查…' : c.listError ? '调查列表读取失败' : !c.listLoaded ? '等待读取调查' : c.multiResourceFilter ? `已加载 ${c.list.items.length} 项匹配调查${c.list.nextCursor ? '，可继续加载' : ''}（多资源去重）` : `${c.list.authorizedCounts.total} 项可访问调查`}</p>
+        ${filtered ? html`<button class="btn-ghost" type="button" @click=${() => { this.query = ''; this.lifecycle = ''; this.execFilter = ''; this.recoveryFilter = ''; this.profile = ''; this.resources = []; this.resource = ''; void this.filter(); }}>清除筛选</button>` : nothing}
+        <p class="workspace-list-count" aria-live="polite">${c.loading ? '正在加载调查…' : c.listError ? '调查列表读取失败' : !c.listLoaded ? '等待读取调查' : localFiltered ? `当前页筛选出 ${visibleListItems.length} / ${c.list.items.length} 项${c.list.nextCursor ? '（可加载更多继续筛选）' : ''}` : c.multiResourceFilter ? `已加载 ${c.list.items.length} 项匹配调查${c.list.nextCursor ? '，可继续加载' : ''}（多资源去重）` : `${c.list.authorizedCounts.total} 项可访问调查`}</p>
       </div>
       <div id="workspace-advanced-filters" class="workspace-filter-advanced" ?hidden=${!this.resourceFilterOpen}>
-        <app-form-field class="workspace-profile" label="调查类型"><select aria-label="调查类型" .value=${this.profile} @change=${(e: Event) => { this.profile = (e.target as HTMLSelectElement).value; void this.filter(); }}><option value="">全部类型</option><option value="ops">资源运维</option><option value="system">平台异常</option></select></app-form-field>
+        <app-form-field class="workspace-profile" label="调查对象"><select aria-label="调查类型" .value=${this.profile} @change=${(e: Event) => { this.profile = (e.target as HTMLSelectElement).value; void this.filter(); }}><option value="">全部对象</option><option value="ops">纳管资源</option><option value="system">Slide 平台</option></select></app-form-field>
         <h3>按资源名称 / 类型筛选${this.resources.length ? ` · 已选 ${this.resources.length} 项（匹配任一）` : ''}</h3>
         ${this.resourceFilterOpen ? html`<investigation-resource-picker .value=${this.resources} @resource-selection-change=${(e: CustomEvent<{ value: string[] }>) => { this.resources = e.detail.value; void this.filter(); }}></investigation-resource-picker>` : nothing}
         <app-form-field label="高级资源筛选" hint="instance:ID / server:ID / network_device:ID，逗号分隔；与所选资源合并。"><input aria-label="资源筛选" .value=${this.resource} @input=${(e: Event) => this.resource = (e.target as HTMLInputElement).value}></app-form-field>
@@ -351,6 +533,8 @@ export class InvestigationsPage extends LitElement {
       investigations-page .inv-back-btn { width:32px; height:32px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--muted-strong); display:inline-flex; align-items:center; justify-content:center; text-decoration:none; flex-shrink:0; margin-top:2px; }
       investigations-page .inv-back-btn:hover { background:var(--bg-hover); color:var(--text-strong); }
       investigations-page .inv-title-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+      investigations-page .inv-state-chip { display:inline-flex; align-items:center; gap:4px; }
+      investigations-page .inv-state-label { font-size:11.5px; color:var(--muted); font-weight:500; white-space:nowrap; }
       investigations-page .inv-meta { margin-top:5px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:var(--text-sm); color:var(--muted); }
       investigations-page .inv-meta a { color:var(--accent-text); text-decoration:none; font-weight:500; }
       investigations-page .inv-meta a:hover { text-decoration:underline; }
@@ -449,6 +633,10 @@ export class InvestigationsPage extends LitElement {
       investigations-page .inv-continue-box { display:grid; gap:12px; justify-items:stretch; }
       investigations-page .inv-continue-box app-form-field { width:100%; }
       investigations-page .inv-continue-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+      investigations-page .inv-mode-switch { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:12px; padding-bottom:10px; border-bottom:1px solid var(--border); }
+      investigations-page .inv-mode-switch button.active { background:var(--accent-subtle); color:var(--accent-text); border-color:color-mix(in srgb,var(--accent) 30%,var(--border)); font-weight:600; }
+      investigations-page .workspace-entry-header { display:flex; align-items:center; justify-content:space-between; gap:var(--space-md); flex-wrap:wrap; margin-bottom:var(--space-md); }
+      investigations-page .workspace-entry-header h2 { margin:0; font-size:var(--text-xl); }
       investigations-page .inv-tech-dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px 14px; margin:0; padding:12px 14px; border-radius:8px; background:#f8fafc; border:1px solid var(--border); }
       investigations-page .inv-tech-dl dd { font-family:var(--font-mono,monospace); font-size:12px; color:var(--text-strong); margin:2px 0 0; }
       investigations-page .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; }
@@ -539,28 +727,105 @@ export class InvestigationsPage extends LitElement {
       @media(max-width:1439px) { investigations-page .workspace { grid-template-columns:minmax(160px, 220px) minmax(0, 1fr); } }
       @media(max-width:767px) { investigations-page .workspace { grid-template-columns:minmax(0,1fr); } investigations-page .investigation-list { max-height:220px; overflow:auto; } }
     </style>
-    ${!this.canView ? html`<app-empty-state title="无访问权限" description="需要对话读取权限。"></app-empty-state>` : html`
-      ${!c.detail && !c.detailLoading ? html`<div class="workspace-header"><div><h2>调查列表</h2></div><button class="btn-primary" @click=${() => this.createOpen = true}>+ 新建调查</button></div>` : nothing}
+    ${!this.canView ? html`<app-empty-state title="无访问权限" description="需要对话读取权限。"></app-empty-state>` : entryOnlyMode ? html`
+      <div class="workspace-entry-only">
+        <div class="workspace-entry-header">
+          <div>
+            <h2>确认调查范围与授权事实</h2>
+            <p class="muted" style="margin:4px 0 0;">核对来源窗口的只读事实后，可直接保存并开始分析，或仅保存为调查草案。</p>
+          </div>
+          <a class="btn-ghost btn-sm" href="/workbench?workspaceTab=investigations" @click=${(e: MouseEvent) => navigateWorkbenchLink(e, '/workbench?workspaceTab=investigations')}>查看历史调查列表</a>
+        </div>
+        ${entryError ? html`<p role="alert">${entryError}</p>` : entry ? html`<investigation-entry
+          .context=${entry}
+          .resourceNames=${this.resourceNames}
+          @investigation-entry-denied=${() => { this.controller.clearSensitive(); this.refreshControllerView(); }}
+          @investigation-draft-created=${async (e: CustomEvent<{ id: string; startAnalysis?: boolean; context?: import('../controllers/investigation-entry.ts').InvestigationEntryContext }>) => {
+            const { id, startAnalysis, context: confirmedContext } = e.detail;
+            this.pendingSavedDraft = null;
+            this.entryStartBlockedNotice = '';
+            await this.openInvestigation(id, false);
+            const loaded = this.controller.detail;
+            if (!loaded || loaded.id !== id) {
+              this.pendingSavedDraft = { id, startAnalysis: Boolean(startAnalysis) };
+              return;
+            }
+            void this.filter(false);
+            if (!startAnalysis) return;
+            const exactFreshDraft = loaded.version === 1
+              && loaded.lifecycle === 'open'
+              && !loaded.activeRequestId
+              && !loaded.derivedRunState
+              && this.controller.results.items.length === 0
+              && !this.controller.operationForbidden
+              && (!confirmedContext || (
+                this.resourcesMatchConfirmed(loaded.resources ?? [], confirmedContext.resourceRefs)
+                && (!loaded.context?.from || loaded.context.from === confirmedContext.from)
+                && (!loaded.context?.to || loaded.context.to === confirmedContext.to)
+              ));
+            if (exactFreshDraft) {
+              void this.controller.continue(loaded.goal);
+            } else if (!loaded.activeRequestId && !this.controller.operationForbidden) {
+              this.entryStartBlockedNotice = '该来源已关联已有调查且资源范围或状态已发生变化，已为你打开原调查（本次未自动调用模型），请核对后再手动决定是否开始分析。';
+            }
+          }}></investigation-entry>` : nothing}
+      </div>
+    ` : this.pendingSavedDraft && !c.detail && !c.detailLoading ? html`
+      <div class="workspace-entry-only">
+        <div class="workspace-entry-bar">
+          <div>
+            <h2 style="margin:0;font-size:var(--text-xl);color:var(--text-strong);">调查草案已保存，等待读取详情</h2>
+            <p class="muted" style="margin:4px 0 0;">草案编号：<code>${this.pendingSavedDraft.id}</code></p>
+          </div>
+          <a class="btn-ghost btn-sm" href="/workbench?workspaceTab=investigations" @click=${(e: MouseEvent) => {
+            this.pendingSavedDraft = null;
+            navigateWorkbenchLink(e, '/workbench?workspaceTab=investigations');
+          }}>返回调查列表</a>
+        </div>
+        <app-card>
+          <span slot="header">详情读取暂不可用</span>
+          <p role="alert" style="margin:0 0 12px;color:var(--danger);">
+            调查草案已保存成功，但读取调查详情失败（${c.error || '服务暂不可用'}），<strong>尚未启动模型分析</strong>。请重试只读读取，核对范围后再手动开始分析。
+          </p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn-primary btn-sm" ?disabled=${c.detailLoading} @click=${async () => {
+              const savedId = this.pendingSavedDraft?.id;
+              if (!savedId) return;
+              await this.openInvestigation(savedId, false);
+              if (this.controller.detail?.id === savedId) {
+                this.pendingSavedDraft = null;
+                void this.filter(false);
+              }
+            }}>重试读取该调查</button>
+            <button type="button" class="btn btn-sm" @click=${() => {
+              this.pendingSavedDraft = null;
+              history.pushState({}, '', '/workbench?workspaceTab=investigations');
+              window.dispatchEvent(new PopStateEvent('popstate'));
+            }}>查看历史调查列表</button>
+          </div>
+        </app-card>
+      </div>
+    ` : html`
+      ${!c.detail && !c.detailLoading ? html`<div class="workspace-header"><div><h2>调查</h2></div><button class="btn-primary" @click=${() => this.createOpen = true}>+ 新建调查</button></div>` : nothing}
       ${c.error || c.acceptanceUnknown ? html`<div class="workspace-error" role="alert">${c.error || "提交结果尚未确认，请核对原请求。"}${c.acceptanceUnknown ? html`<button class="btn" ?disabled=${c.busy} @click=${() => void c.retryPending()}>核对原请求</button>` : nothing}<button class="btn" @click=${this.reload}>重试读取</button></div>` : nothing}
-      ${entryError ? html`<p role="alert">${entryError}</p>` : entry && !c.detail ? html`<investigation-entry
-        .context=${entry}
-        @investigation-entry-denied=${() => { this.controller.clearSensitive(); this.refreshControllerView(); }}
-        @investigation-draft-created=${(e: CustomEvent<{ id: string }>) => { void this.openInvestigation(e.detail.id, false); void this.filter(false); }}></investigation-entry>` : nothing}
-      ${reminder.has('attentionSourcePlan')&&reminder.has('attentionExecution')?html`<p>续查来源：原行动计划 V${reminder.get('attentionSourcePlanVersion')}。<a href=${`/workbench?workspaceTab=actions&plan=${encodeURIComponent(reminder.get('attentionSourcePlan')!)}&attentionExecution=${encodeURIComponent(reminder.get('attentionExecution')!)}`}>核对原执行与验证记录</a></p>`:nothing}
-      ${reminderStale?html`<p role="alert">提醒引用的原版本已变化。请先核对当前记录，再继续处理。<a href=${`/workbench?investigation=${encodeURIComponent(c.detail!.id)}`}>打开当前原调查并重新确认</a></p>`:nothing}
+      ${reminder.has('attentionSourcePlan')&&reminder.has('attentionExecution')?(() => { const href = `/workbench?workspaceTab=actions&plan=${encodeURIComponent(reminder.get('attentionSourcePlan')!)}&attentionExecution=${encodeURIComponent(reminder.get('attentionExecution')!)}`; return html`<p>续查来源：原行动计划 V${reminder.get('attentionSourcePlanVersion')}。<a href=${href} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, href)}>核对原执行与验证记录</a></p>`; })():nothing}
+      ${reminderStale?(() => { const href = `/workbench?investigation=${encodeURIComponent(c.detail!.id)}`; return html`<p role="alert">提醒引用的原版本已变化。请先核对当前记录，再继续处理。<a href=${href} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, href)}>打开当前原调查并重新确认</a></p>`; })():nothing}
       <div class="workspace ${c.detail || c.detailLoading ? 'workspace-detail' : 'workspace-list'}">
         <aside aria-label="调查导航"><app-card class="investigation-list-panel ${firstUse ? 'is-first-use' : ''}" .compact=${true}>
           ${listFilters}
           ${firstUse ? nothing : html`<app-data-table class="investigation-list-table" tabindex="0" role="region" aria-label="调查记录表"
             .striped=${false} .loading=${c.loading} .emptyMessage=${c.listError ? '调查列表暂不可用' : c.listLoaded ? '暂无匹配调查' : '等待读取调查'} .columns=${[
-              {key:'subject',label:'事件与资源',width:'26%'}, {key:'time',label:'本地时间',width:'20%'},
-              {key:'state',label:'调查阶段',width:'15%'}, {key:'gap',label:'主要证据缺口',width:'28%'}, {key:'open',label:'操作',width:'11%'}
-            ]} .rows=${c.listError ? [] : this.listRows(c.list.items)}></app-data-table>`}
+              {key:'subject',label:'事件与资源',width:'25%'}, {key:'time',label:'本地时间',width:'19%'},
+              {key:'state',label:'调查阶段',width:'15%'}, {key:'gap',label:'结论与缺口摘要',width:'30%'}, {key:'open',label:'操作',width:'11%'}
+            ]} .rows=${c.listError ? [] : this.listRows(visibleListItems)}></app-data-table>`}
           ${c.list.nextCursor && !c.listError ? html`<div class="investigation-list-footer"><button class="btn" ?disabled=${c.loading} @click=${() => void this.loadMore()}>加载更多调查</button></div>` : nothing}
         </app-card></aside>
         <section class="workspace-main" aria-label="执行协作">${renderInvestigationDetail(c, {
-          permissions: this.permissions, draft: this.draft, onDraft: v => this.draft = v,
+          permissions: this.permissions, resourceNames: this.resourceNames, draft: this.draft, onDraft: v => this.draft = v,
           detailTab: this.detailTab, onDetailTab: tab => { this.detailTab = tab; },
+          continueMode: this.continueMode, onContinueMode: mode => { this.continueMode = mode; },
+          onOpenHandoff: () => { this.handoffOpen = true; },
+          onOpenCaseTools: () => { this.caseToolsOpen = true; },
           selectedResultVersion: this.selectedResultVersion,
           onSelectResultVersion: v => {
             this.selectedResultVersion = v;
@@ -582,15 +847,21 @@ export class InvestigationsPage extends LitElement {
           selectedGapIndex: this.selectedGapIndex,
           onJumpToGap: index => {
             this.selectedGapIndex = index;
+            this.continueMode = 'gap';
             this.detailTab = 'notes';
+            void this.updateComplete.then(() => {
+              this.querySelector<HTMLElement>('.inv-continue-card')?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+            });
           },
+          entryStartBlockedNotice: this.entryStartBlockedNotice,
+          onDismissEntryStartBlockedNotice: () => { this.entryStartBlockedNotice = ''; },
           onRequestClose: () => {
             this.closeError = '';
             this.closeDialogOpen = true;
           },
           feedbackPrefill: this.feedbackPrefill,
           onPrefillRecoveryClose: prefill => this.openGuidedRecoveryClose(prefill),
-          sourceEvidence: c.detail?.context?.entry && !entryError ? html`<investigation-entry .investigationId=${c.detail.id}
+          sourceEvidence: c.detail?.context?.entry && !entryError ? html`<investigation-entry .investigationId=${c.detail.id} .resourceNames=${this.resourceNames}
             @investigation-entry-denied=${() => { this.controller.clearSensitive(); this.refreshControllerView(); }}></investigation-entry>` : undefined,
           contextPanel: c.detail ? keyed(c.detail.id, html`<investigation-context
             .embedded=${true} .selectedEvidenceId=${this.selectedEvidenceId}
@@ -610,6 +881,22 @@ export class InvestigationsPage extends LitElement {
       <app-dialog .open=${this.evidenceOpen && !c.forbidden} title="证据与成果" size="lg" @app-dialog-close=${() => this.evidenceOpen = false}>
         ${this.evidenceOpen && c.detail ? html`<investigation-context .results=${c.results} .evidence=${c.evidence} .evidenceState=${evidenceState}
           .onMore=${() => void c.loadResults()}></investigation-context>` : nothing}
+      </app-dialog>
+      <app-dialog .open=${this.handoffOpen && !c.forbidden && Boolean(c.detail)} title="交接草案" size="lg" @app-dialog-close=${() => { this.handoffOpen = false; }}>
+        ${this.handoffOpen && c.detail ? (() => {
+          const sorted = [...c.results.items].sort((a, b) => b.version - a.version);
+          const selectedRes = this.selectedResultVersion !== null ? c.results.items.find(r => r.version === this.selectedResultVersion) : sorted[0];
+          const messages = investigationMessages(c.snapshot, c.history);
+          return html`<investigation-handoff .embedded=${true} .autoLoad=${true} .canViewActions=${hasSlidePermission(this.permissions, 'operations:actions:view')} .detail=${c.detail} .result=${selectedRes} .results=${c.results.items} .historyMessages=${messages}></investigation-handoff>`;
+        })() : nothing}
+      </app-dialog>
+      <app-dialog .open=${this.caseToolsOpen && !c.forbidden && Boolean(c.detail)} title="案例整理与关联分析" size="lg" @app-dialog-close=${() => { this.caseToolsOpen = false; }}>
+        ${this.caseToolsOpen && c.detail ? (() => {
+          const sorted = [...c.results.items].sort((a, b) => b.version - a.version);
+          const selectedRes = this.selectedResultVersion !== null ? c.results.items.find(r => r.version === this.selectedResultVersion) : sorted[0];
+          const clarificationOnly = selectedRes?.result.execution?.reasonCode === 'INVESTIGATION_CLARIFICATION_ONLY';
+          return html`<investigation-operation-context .investigationId=${c.detail.id} .resultVersion=${clarificationOnly ? 0 : selectedRes?.version ?? 0} .resources=${c.detail.resources}></investigation-operation-context>`;
+        })() : nothing}
       </app-dialog>
       <app-dialog .open=${this.closeDialogOpen && !c.forbidden && Boolean(c.detail)} .closable=${!this.closeBusy} title="关闭调查" size="sm"
         @app-dialog-close=${() => { if (!this.closeBusy) { this.closeDialogOpen = false; this.closeError = ''; } }}>

@@ -94,8 +94,8 @@ test('existing data, resource filtering, no-match, back/refresh, evidence focus 
   await evidence.click(); await expect(page.getByRole('dialog', { name: '证据与成果' })).toBeVisible(); await page.keyboard.press('Escape'); await expect(evidence).toBeFocused();
   await page.getByRole('button', { name: '创建手动调查' }).click();
   await page.locator('investigation-create').getByRole('checkbox', { name: `${resourceName} · 数据库实例` }).check();
-  await page.getByLabel('调查 Profile', { exact: true }).selectOption('system'); await expect(page.locator('investigation-create')).toContainText('已清除资源选择');
-  await page.getByLabel('调查 Profile', { exact: true }).selectOption('ops'); await expect(page.locator('investigation-create').getByRole('checkbox').first()).not.toBeChecked();
+  await page.getByLabel('调查对象', { exact: true }).selectOption('system'); await expect(page.locator('investigation-create')).toContainText('已清除资源选择');
+  await page.getByLabel('调查对象', { exact: true }).selectOption('ops'); await expect(page.locator('investigation-create').getByRole('checkbox').first()).not.toBeChecked();
   await page.keyboard.press('Escape');
 });
 

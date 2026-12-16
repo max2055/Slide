@@ -555,7 +555,7 @@ test('a selected history series opens an authorized workspace draft with the sam
   expect(Number((await pool.query('SELECT COUNT(*) AS n FROM investigations'))[0][0].n)).toBe(0);
   expect(modelCalls).toBe(0);
   const entry = page.locator('investigation-entry');
-  await entry.getByRole('button', { name: '保存调查草案', exact: true }).click();
+  await entry.getByRole('button', { name: '仅保存草案（不调模型）', exact: true }).click();
   await expect(page).toHaveURL(/investigation=[a-f0-9-]+/);
   await expect(entry.getByRole('link', { name: '返回来源' })).toHaveAttribute('href', context.returnTo);
   const saved = Number((await pool.query('SELECT COUNT(*) AS n FROM investigations'))[0][0].n);

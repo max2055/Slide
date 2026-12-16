@@ -27,16 +27,16 @@ it('late inventory after revocation cannot restore names', async () => {
   resolve(new Response(JSON.stringify(inventory))); await vi.waitFor(() => expect(view.textContent).not.toContain('正在加载'));
   expect(view.textContent).not.toContain('生产订单长名称'); expect(view.value).toEqual([]);
 });
-it('mixed resources deduplicate, preserve explicit primary, session and time, and clear on Profile change', async () => {
+it('mixed resources deduplicate, preserve explicit primary, session and time, and clear on target change', async () => {
   const view = new InvestigationCreate(); document.body.append(view); const form = view as any;
   form.investigationTitle = '订单延迟'; form.goal = '核对证据'; form.selected = ['server:102', 'instance:101']; form.advancedRefs = 'instance:101, network_device:3';
-  form.ids = '101'; form.sessionId = 'agent:ops:original'; form.from = '2026-10-15T10:00'; form.to = '2026-10-15T11:00';
+  form.sessionId = 'agent:ops:original'; form.from = '2026-10-15T10:00'; form.to = '2026-10-15T11:00';
   vi.mocked(investigationApi).mockResolvedValue(undefined); await form.submit();
   const request = JSON.parse(vi.mocked(investigationApi).mock.calls[0][1]!.body as string);
   expect(request).toMatchObject({ sessionId: 'original', subject: { resource: { type: 'server', id: 102 } }, resourceRefs: [{ type: 'server', id: 102, role: 'primary' }, { type: 'instance', id: 101, role: 'related' }, { type: 'network_device', id: 3, role: 'related' }] });
   expect(Date.parse(request.to)).toBeGreaterThan(Date.parse(request.from)); await view.updateComplete;
-  const profile = view.querySelector('[aria-label="调查 Profile"]') as HTMLSelectElement; profile.value = 'system'; profile.dispatchEvent(new Event('change')); await view.updateComplete;
-  expect(form.selected).toEqual([]); expect(form.advancedRefs).toBe(''); expect(form.ids).toBe('');
+  const profile = view.querySelector('[aria-label="调查对象"]') as HTMLSelectElement; profile.value = 'system'; profile.dispatchEvent(new Event('change')); await view.updateComplete;
+  expect(form.selected).toEqual([]); expect(form.advancedRefs).toBe('');
 });
 it('multi-resource pagination deduplicates overlaps and preserves independent cursors', async () => {
   const row = (id: string) => ({ id, updatedAt: id });

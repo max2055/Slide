@@ -59,7 +59,7 @@ it('separates the summary homepage from the full investigation list',async()=>{
  const page=await mount('/workbench',['chat:view']);
  expect(page.querySelector('investigation-attention')).not.toBeNull();
  expect(page.querySelector('investigations-page')).toBeNull();
- const list=[...page.querySelectorAll<HTMLButtonElement>('nav button')].find(b=>b.textContent==='调查列表')!;
+ const list=[...page.querySelectorAll<HTMLButtonElement>('nav [role="tab"]')].find(b=>b.textContent==='调查')!;
  list.click();await page.updateComplete;
  expect(page.querySelector('investigation-attention')).toBeNull();
  expect(page.querySelector('investigations-page')).not.toBeNull();
@@ -78,7 +78,7 @@ it('renders investigation list subjects and outcome states from the authorized l
     ok: true, status: 200, json: async () => ({ items, authorizedCounts: { total: items.length }, nextCursor: null }),
   }) as Response, async () => {
     const page = await mount('/workbench?workspaceTab=investigations', ['chat:view', 'alert:view']);
-    const list = page.querySelector('investigations-page')!;
+    const list = page.querySelector('investigations-page') as HTMLElement & { updateComplete: Promise<boolean> };
     const row = (id: string) => list.querySelector(`[data-investigation="${id}"]`)?.closest('tr');
     await vi.waitFor(() => expect(row('active')).toBeTruthy());
     expect(row('active')?.cells[0].textContent).toContain('事件 #22899');
@@ -142,7 +142,7 @@ it('renders /workbench On-Duty Home with expanded attention, live HertzBeat aler
     return { ok: true, status: 200, json: async () => ({ items: [], partial: false, nextCursor: null }) } as Response;
   }, async () => {
     const page = await mount('/workbench', ['chat:view', 'alert:view', 'instance:query']);
-    expect(page.querySelector('h1')?.textContent).toContain('运维工作台');
+    expect(page.querySelector('h1')?.textContent).toContain('待处理');
     // Expanded by default (not hidden inside collapsed <details>)
     const attention = page.querySelector('investigation-attention');
     expect(attention).not.toBeNull();
@@ -208,7 +208,7 @@ it('displays unified HertzBeat source events in the investigation list and hides
     ok: true, status: 200, json: async () => ({ items, authorizedCounts: { total: 1 }, nextCursor: null }),
   }) as Response, async () => {
     const page = await mount('/workbench?workspaceTab=investigations', ['chat:view', 'alert:view']);
-    const list = page.querySelector('investigations-page')!;
+    const list = page.querySelector('investigations-page') as HTMLElement & { updateComplete: Promise<boolean> };
     const row = () => list.querySelector('[data-investigation="hb-list-1"]')?.closest('tr');
     await vi.waitFor(() => expect(row()).toBeTruthy());
     expect(row()?.cells[0].textContent).toContain('告警 #42');
@@ -284,4 +284,144 @@ it('workbench-active-alerts shows total or 6+ when more than 6 active alerts exi
     expect(alertsRoot.textContent).toContain('不能代表当前实际告警状态');
     expect(alertsRoot.textContent).toContain('活跃告警 #1');
   });
+});
+
+it('supports keyboard tab switching, preserves list filter context across tabs, isolates ?entry= mode, and filters conclusion/execution state (#1162)', async () => {
+  const items = [
+    {
+      id: 'done-1', title: '连接数突增', lifecycle: 'open', problemStatus: 'resolved', derivedRunState: 'completed',
+      createdAt: '2026-12-16T00:00:00Z', updatedAt: '2026-12-16T01:00:00Z',
+      resources: [{ type: 'instance', id: 10, role: 'primary' }],
+      latestOutcome: { resultId: 'r1', resultVersion: 1, summary: '慢查询堆积导致连接池耗尽。', gaps: [] },
+    },
+    {
+      id: 'run-2', title: '锁等待排查', lifecycle: 'open', problemStatus: 'unconfirmed', activeRequestId: 'req-2',
+      createdAt: '2026-12-16T00:10:00Z', updatedAt: '2026-12-16T01:10:00Z',
+      resources: [{ type: 'instance', id: 11, role: 'primary' }],
+      latestOutcome: null,
+    },
+  ];
+  await vi.mocked(authFetch).withImplementation(async (url) => {
+    if (String(url).startsWith('/api/investigations?')) {
+      return { ok: true, status: 200, json: async () => ({ items, authorizedCounts: { total: 2 }, nextCursor: null }) } as Response;
+    }
+    return { ok: true, status: 200, json: async () => ({ items: [], partial: false, nextCursor: null }) } as Response;
+  }, async () => {
+    const page = await mount('/workbench', ['chat:view']);
+    const nav = page.querySelector<HTMLElement>('nav[role="tablist"]')!;
+    const tabs = [...nav.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    expect(tabs.map(t => t.textContent?.trim())).toEqual(['待处理', '调查', '行动记录']);
+    expect(tabs[2].disabled).toBe(true);
+    // ArrowRight from 待处理 -> 调查; another ArrowRight skips disabled 行动记录 and wraps back to 待处理
+    tabs[0].focus();
+    tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    await page.updateComplete;
+    expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+    tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    await page.updateComplete;
+    expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+    tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    await page.updateComplete;
+    expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+
+    const list = page.querySelector('investigations-page') as HTMLElement & { updateComplete: Promise<boolean> };
+    await vi.waitFor(() => expect(list.querySelector('[data-investigation="done-1"]')).toBeTruthy());
+    // Conclusion summary visible for completed investigation without gaps
+    expect(list.querySelector('[data-investigation="done-1"]')?.closest('tr')?.textContent).toContain('慢查询堆积导致连接池耗尽');
+    // Execution state filter narrows loaded items without mutating backend API allowlist
+    const execSelect = list.querySelector<HTMLSelectElement>('select[aria-label="执行态筛选"]')!;
+    execSelect.value = 'completed';
+    execSelect.dispatchEvent(new Event('change'));
+    await list.updateComplete;
+    expect(list.querySelector('[data-investigation="done-1"]')).toBeTruthy();
+    expect(list.querySelector('[data-investigation="run-2"]')).toBeNull();
+    expect(new URL(location.href).searchParams.get('exec')).toBe('completed');
+
+    // Switch to 待处理 and back to 调查 -> filter URL context preserved
+    tabs[0].click();
+    await page.updateComplete;
+    tabs[1].click();
+    await page.updateComplete;
+    expect(new URL(location.href).searchParams.get('exec')).toBe('completed');
+  });
+
+  // ?entry= isolated confirmation mode hides history list
+  const entry = {
+    schemaVersion: 1,
+    resourceRefs: [{ type: 'instance', id: 7, role: 'primary' }],
+    from: '2026-12-16T00:00:00.000Z',
+    to: '2026-12-16T01:00:00.000Z',
+    sourceEventIds: [],
+    returnTo: '/instance-detail?id=7',
+  };
+  const entryPage = await mount(`/workbench?entry=${encodeURIComponent(JSON.stringify(entry))}`, ['chat:view']);
+  const invPage = entryPage.querySelector('investigations-page')!;
+  expect(invPage.querySelector('investigation-entry')).not.toBeNull();
+  expect(invPage.querySelector('.workspace-entry-only')).not.toBeNull();
+  expect(invPage.querySelector('.investigation-list-table')).toBeNull();
+});
+
+it('keeps fail-closed clearing on WS disconnect and restores reading tab/scroll only after authorized reconnect (#1162 P2-9)', async () => {
+  const listeners = new Map<string, (event: Record<string, unknown>) => void>();
+  const fakeClient = {
+    observeInvestigation: vi.fn((id: string, cb: (event: Record<string, unknown>) => void) => {
+      listeners.set(id, cb);
+      return () => { listeners.delete(id); };
+    }),
+    refreshInvestigation: vi.fn(),
+  } as any;
+  const invId = '22222222-2222-4222-8222-222222222222';
+  const detailPayload = {
+    id: invId, sessionId: 'sess-p29', title: '敏感生产库故障', goal: '排查锁等待',
+    profileId: 'ops', version: 2, lifecycle: 'open', problemStatus: 'unconfirmed',
+    activeRequestId: null, resources: [{ type: 'instance', id: 7, role: 'primary' }],
+    owner: { kind: 'user', id: 1 }, canOperate: true, derivedRunState: 'completed',
+    createdAt: '2026-12-16T00:00:00.000Z', updatedAt: '2026-12-16T00:10:00.000Z',
+  };
+  const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+  await vi.mocked(authFetch).withImplementation(async (url) => {
+    const s = String(url);
+    if (s === `/api/investigations/${invId}`) return { ok: true, status: 200, json: async () => detailPayload } as Response;
+    if (s === `/api/investigations/${invId}/facts`) return { ok: true, status: 200, json: async () => ({ documents: [], nextBefore: null }) } as Response;
+    if (s === `/api/investigations/${invId}/results`) return { ok: true, status: 200, json: async () => ({ items: [], nextBefore: null }) } as Response;
+    return { ok: true, status: 200, json: async () => ({ items: [], authorizedCounts: { total: 0 }, nextCursor: null }) } as Response;
+  }, async () => {
+    history.replaceState({}, '', `/workbench?investigation=${invId}`);
+    const page = new WorkbenchPage();
+    page.permissions = new Set(['chat:view']);
+    page.client = fakeClient;
+    document.body.append(page);
+    await page.updateComplete;
+    const invPage = page.querySelector('investigations-page') as any;
+    await vi.waitFor(() => expect(invPage.textContent).toContain('敏感生产库故障'));
+    // Switch to Tab 4 (执行过程)
+    const processTab = [...invPage.querySelectorAll('[role="tab"]')].find((t: Element) => t.textContent?.includes('执行过程')) as HTMLButtonElement;
+    processTab.click();
+    await invPage.updateComplete;
+    expect(invPage.detailTab).toBe('process');
+
+    // Simulate transient WS disconnect -> sensitive content MUST vanish immediately (fail-closed)
+    listeners.get(invId)!({ type: 'investigation.disconnected', revoked: false });
+    await invPage.updateComplete;
+    expect(invPage.controller.detail).toBeNull();
+    expect(invPage.textContent).not.toContain('敏感生产库故障');
+    expect(invPage.textContent).toContain('连接中断，内容已隐藏');
+
+    // Simulate authorized reconnect snapshot -> content returns and reading tab ('process') is restored
+    listeners.get(invId)!({
+      type: 'investigation.snapshot', investigationId: invId, watermark: 1,
+      documents: [], metadata: { version: 2, lifecycle: 'open', problemStatus: 'unconfirmed' },
+      runs: [], projection: { runs: {}, documents: [] }, evidenceIds: [], truncated: false, nextBefore: null,
+    });
+    await vi.waitFor(() => expect(invPage.textContent).toContain('敏感生产库故障'));
+    expect(invPage.detailTab).toBe('process');
+    await vi.waitFor(() => expect(scrollToSpy).toHaveBeenCalled());
+
+    // Simulate revoked disconnect -> bookmark discarded and never restored
+    listeners.get(invId)!({ type: 'investigation.disconnected', revoked: true });
+    await invPage.updateComplete;
+    expect(invPage.controller.forbidden).toBe(true);
+    expect(invPage.reconnectBookmark).toBeNull();
+  });
+  scrollToSpy.mockRestore();
 });

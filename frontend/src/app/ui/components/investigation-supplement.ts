@@ -23,6 +23,7 @@ export class InvestigationSupplement extends LitElement {
   @property({ attribute: false }) gaps: string[] = [];
   @property({ type: Number }) selectedGapIndex?: number;
   @property({ type: Boolean }) disabled = false;
+  @property({ type: Boolean }) embedded = false;
   @property({ attribute: false }) submit?: (message: string, supplement: Supplement) => Promise<unknown>;
   @state() private gapIndex = 0;
   @state() private kind = '';
@@ -65,8 +66,8 @@ export class InvestigationSupplement extends LitElement {
   }
   render() {
     const locked = this.disabled || this.submitting;
-    return html`<app-card><span slot="header">补充当前结果 V${this.resultVersion}</span>
-      <p class="sup-intro">选择当前结果中的证据缺口补充线索；补充作为待核实陈述保留，下一轮不覆盖原证据。</p>
+    const body = html`
+      <p class="sup-intro">选择当前结果（V${this.resultVersion}）中的证据缺口补充线索；补充作为待核实陈述保留，下一轮不覆盖原证据。</p>
       <div class="sup-form">
         ${this.gaps.length ? html`
           <app-form-field label="待核实缺口">
@@ -96,7 +97,7 @@ export class InvestigationSupplement extends LitElement {
               </select>
             </app-form-field>
           </div>` : nothing}
-        ` : html`<p class="sup-intro" style="margin:0;">当前结果未列出具体缺口，可通过下方“继续调查”描述新问题；不自动生成缺口或观察。</p>`}
+        ` : html`<p class="sup-intro" style="margin:0;">当前结果未列出具体缺口，可切换为自由追问描述新问题；不自动生成缺口或观察。</p>`}
         <app-form-field label="额外描述（选填）">
           <textarea aria-label="额外描述（选填）" maxlength="1000" rows="3" placeholder="可补充具体变更时间、日志片段或观察背景…" .value=${this.observation} ?disabled=${locked}
             @input=${(event: Event) => this.observation = (event.target as HTMLTextAreaElement).value}></textarea>
@@ -105,7 +106,8 @@ export class InvestigationSupplement extends LitElement {
           <button class="btn-primary btn-sm" ?disabled=${locked || !this.answer()} @click=${this.send}>保存补充并开始下一轮</button>
           <p class="sup-footnote">不会重放上一轮或更改采集与事件状态</p>
         </div>
-      </div>
-    </app-card>`;
+      </div>`;
+    if (this.embedded) return body;
+    return html`<app-card><span slot="header">补充当前结果 V${this.resultVersion}</span>${body}</app-card>`;
   }
 }

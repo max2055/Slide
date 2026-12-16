@@ -66,7 +66,7 @@ export class InvestigationResourcePicker extends LitElement {
       <select aria-label="筛选资源类型" .value=${this.type} ?disabled=${this.disabled} @change=${(e: Event) => this.type = (e.target as HTMLSelectElement).value}><option value="">全部资源类型</option>${Object.entries(workspaceResourceLabels).map(([key, label]) => html`<option value=${key}>${label}</option>`)}</select></div>
     ${this.loading ? html`<p role="status">正在加载有权限的资源…</p>` : this.error ? html`<p role="alert">${this.error}<button class="btn" ?disabled=${this.disabled} @click=${this.load}>重试资源列表</button></p>` : html`
       ${this.inventory?.dataQuality === 'partial' ? html`<p class="resource-note" role="status">资源列表不完整。${this.inventory.truncated ? '仅检索已返回的前 500 项；可在高级入口填写确切 ID。' : ''}${this.inventory.unavailableTypes?.length ? `暂不可用：${this.inventory.unavailableTypes.map(type => workspaceResourceLabels[type]).join('、')}。` : ''}</p>` : nothing}
-      ${items.length ? html`<div class="resource-options">${items.map(item => { const key = workspaceResourceKey(item.resource); return html`<label class="resource-option"><input type="checkbox" aria-label=${`${item.label} · ${workspaceResourceLabels[item.resource.type]}`} .checked=${this.value.includes(key)} ?disabled=${this.disabled} @change=${(e: Event) => this.change(key, (e.target as HTMLInputElement).checked)}><span>${item.label}<small>${workspaceResourceLabels[item.resource.type]} · ${key} · 状态：${item.status || '未知'}</small></span></label>`; })}</div>` : html`<app-empty-state title=${this.query || this.type ? '没有匹配资源' : '暂无可选资源'} description="仅显示当前可读取的资源；可更换搜索或核对权限。"></app-empty-state>`}
+      ${items.length ? html`<div class="resource-options">${items.map(item => { const key = workspaceResourceKey(item.resource); return html`<label class="resource-option"><input type="checkbox" aria-label=${`${item.label} · ${workspaceResourceLabels[item.resource.type]}`} .checked=${this.value.includes(key)} ?disabled=${this.disabled} @change=${(e: Event) => this.change(key, (e.target as HTMLInputElement).checked)}><span title=${key}>${item.label}<small>${workspaceResourceLabels[item.resource.type]} · #${item.resource.id} · 状态：${item.status || '未知'}</small></span></label>`; })}</div>` : html`<app-empty-state title=${this.query || this.type ? '没有匹配资源' : '暂无可选资源'} description="仅显示当前可读取的资源；可更换搜索或核对权限。"></app-empty-state>`}
       <p class="resource-note">已选 ${this.value.length} 项：${(this.inventory?.items ?? []).filter(item => this.value.includes(workspaceResourceKey(item.resource))).map(item => item.label).join('、') || '尚未选择'}。资源可见不等于可执行，提交时仍实时核验权限；离线或未知状态不代表没有历史证据。</p>`}`;
   }
 }
@@ -81,8 +81,6 @@ export class InvestigationCreate extends LitElement {
   @state() private scenario = 'fault';
   @state() private windowMinutes = 30;
   @state() private profile: 'ops' | 'system' = 'ops';
-  @state() private resource = 'instance';
-  @state() private ids = '';
   @state() private selected: string[] = [];
   @state() private resourceNames: Record<string, string> = {};
   @state() private advancedRefs = '';
@@ -101,8 +99,8 @@ export class InvestigationCreate extends LitElement {
   }
   createRenderRoot() { return this; }
   private clearDraft() {
-    this.investigationTitle = ''; this.goal = ''; this.scenario='fault';this.windowMinutes=30;this.ids = ''; this.from = ''; this.to = ''; this.validation = '';
-    this.profile = 'ops'; this.resource = 'instance'; this.selected = []; this.resourceNames = {}; this.advancedRefs = ''; this.advancedOpen = false;
+    this.investigationTitle = ''; this.goal = ''; this.scenario='fault';this.windowMinutes=30; this.from = ''; this.to = ''; this.validation = '';
+    this.profile = 'ops'; this.selected = []; this.resourceNames = {}; this.advancedRefs = ''; this.advancedOpen = false;
     this.controller.dispose(); this.controller = new InvestigationsController(() => this.controllerChanged(), this.client);
   }
   private authorityChanged = () => { this.clearDraft(); this.close(); };
@@ -127,11 +125,10 @@ export class InvestigationCreate extends LitElement {
       return;
     }
     this.validation = '';
-    const ids = this.ids.split(',').map(id => id.trim()).filter(Boolean);
-    const raw = [...this.selected, ...ids.map(id => `${this.resource}:${id}`), ...this.advancedRefs.split(',').map(ref => ref.trim()).filter(Boolean)];
+    const raw = [...this.selected, ...this.advancedRefs.split(',').map(ref => ref.trim()).filter(Boolean)];
     const invalid = raw.some(ref => !/^(instance|server|network_device):[1-9]\d*$/.test(ref) || !Number.isSafeInteger(Number(ref.split(':')[1])));
     if (this.scenario==='custom' && !this.goal.trim() || this.profile === 'ops' && (!raw.length || invalid)) {
-      this.validation = '请选择资源；自定义问题填写一段描述，高级 ID 必须为有效的正整数。'; return;
+      this.validation = '请选择资源；自定义问题填写一段描述，高级资源标识须形如 instance:1、server:3。'; return;
     }
     if ((!!this.from !== !!this.to) || this.from && (Date.parse(this.from) >= Date.parse(this.to) || !Number.isFinite(Date.parse(this.from)) || !Number.isFinite(Date.parse(this.to)))) {
       this.validation = '时间窗口需同时填写，结束时间晚于开始时间。'; return;
@@ -187,15 +184,13 @@ export class InvestigationCreate extends LitElement {
       </section>
       <section class="create-section" aria-label="资源范围">
       <h3>资源范围</h3>
-      <app-form-field label="调查 Profile"><select aria-label="调查 Profile" .value=${this.profile} @change=${(e: Event) => { this.profile = (e.target as HTMLSelectElement).value as 'ops' | 'system'; this.selected = []; this.resourceNames = {}; this.ids = ''; this.advancedRefs = ''; this.validation = ''; }}><option value="ops">Ops（资源只读调查）</option><option value="system">System（平台只读调查）</option></select></app-form-field>
+      <app-form-field label="调查对象"><select aria-label="调查对象" .value=${this.profile} @change=${(e: Event) => { this.profile = (e.target as HTMLSelectElement).value as 'ops' | 'system'; this.selected = []; this.resourceNames = {}; this.advancedRefs = ''; this.validation = ''; }}><option value="ops">纳管资源（数据库 / 服务器 / 网络设备）</option><option value="system">Slide 平台自身</option></select></app-form-field>
       ${this.profile === 'ops' ? html`<p>按名称选择，不默认包含其他资源。首个所选资源为主资源，其余为关联资源。</p>
         ${this.open ? html`<investigation-resource-picker .value=${this.selected} @resource-list-unavailable=${() => this.advancedOpen = true} .disabled=${this.controller.busy || this.controller.acceptanceUnknown} @resource-selection-change=${(e: CustomEvent<{ value: string[]; names: Record<string, string> }>) => { this.selected = e.detail.value; this.resourceNames = e.detail.names; }}></investigation-resource-picker>` : nothing}
-        ${this.selected.map((ref, index) => html`<div class="selected-resource"><span>${index ? '关联资源' : '主资源'} · ${this.resourceNames[ref] || ref}</span>${index ? html`<button type="button" class="btn-ghost" @click=${() => this.selected = [ref, ...this.selected.filter(value => value !== ref)]}>设为主资源</button>` : nothing}<button type="button" class="btn-ghost" aria-label=${`移除 ${ref}`} @click=${() => this.selected = this.selected.filter(value => value !== ref)}>移除</button></div>`)}
+        ${this.selected.map((ref, index) => html`<div class="selected-resource"><span title=${ref}>${index ? '关联资源' : '主资源'} · ${this.resourceNames[ref] || ref}</span>${index ? html`<button type="button" class="btn-ghost" @click=${() => this.selected = [ref, ...this.selected.filter(value => value !== ref)]}>设为主资源</button>` : nothing}<button type="button" class="btn-ghost" aria-label=${`移除 ${this.resourceNames[ref] || ref}`} @click=${() => this.selected = this.selected.filter(value => value !== ref)}>移除</button></div>`)}
         <details .open=${this.advancedOpen} @toggle=${(e: Event) => this.advancedOpen = (e.target as HTMLDetailsElement).open}><summary>高级：按资源标识补充</summary>
-          <app-form-field label="资源标识" hint="例如 instance:1, server:3；与名称选择合并去重，不自动授权。"><input aria-label="资源标识" .value=${this.advancedRefs} @input=${(e: Event) => this.advancedRefs = (e.target as HTMLInputElement).value}></app-form-field>
-          <app-form-field label="资源类型"><select aria-label="资源类型" .value=${this.resource} @change=${(e: Event) => this.resource = (e.target as HTMLSelectElement).value}>${Object.entries(workspaceResourceLabels).map(([key, label]) => html`<option value=${key}>${label}</option>`)}</select></app-form-field>
-          <app-form-field label="资源 ID" hint="兼容入口；多个 ID 用逗号分隔，全部资源均需当前访问权限。"><input aria-label="资源 ID" .value=${this.ids} @input=${(e: Event) => this.ids = (e.target as HTMLInputElement).value}></app-form-field>
-        </details>` : html`<p role="status">System 仅调查平台，已清除资源选择；不会把资源范围带入平台调查。</p>`}
+          <app-form-field label="资源标识" hint="例如 instance:1, server:3；多个用逗号分隔，与名称选择合并去重，不自动授权。"><input aria-label="资源标识" placeholder="instance:1, server:3" .value=${this.advancedRefs} @input=${(e: Event) => this.advancedRefs = (e.target as HTMLInputElement).value}></app-form-field>
+        </details>` : html`<p role="status">平台调查仅排查 Slide 自身组件，已清除资源选择；不会把纳管资源带入平台调查。</p>`}
       </section>
       <section class="create-section" aria-label="观察时段">
       <h3>观察时段</h3>

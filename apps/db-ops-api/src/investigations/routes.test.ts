@@ -312,4 +312,42 @@ describe.skipIf(!port)('T02-C real investigation HTTP/JWT/MySQL', () => {
     expect((await app.inject({url:'/api/investigations'})).statusCode).toBe(401);
     expect((await app.inject({method:'POST',url:'/api/investigations',headers,payload:payload()})).statusCode).toBe(400);
   });
+
+  it('GET /api/investigations returns derivedRunState matching GET /api/investigations/:id across states (#1162)', async () => {
+    const queued = (await post('list-state-queued')).json();
+    const completed = (await post('list-state-completed')).json();
+    const failed = (await post('list-state-failed')).json();
+    const unknown = (await post('list-state-unknown')).json();
+    const draft = (await bridge.create(owner, { ...create(), title: 'No run draft', idempotencyKey: 'list-state-draft' })).investigation;
+
+    const attachRun = async (invId: string, requestId: string, state: string, resultJson: unknown = null) => {
+      const [invRows] = await pool.execute<RowDataPacket[]>('SELECT session_id FROM investigations WHERE id = ?', [invId]);
+      const [reqRows] = await pool.execute<RowDataPacket[]>('SELECT message_id, actor_id FROM investigation_requests WHERE id = ?', [requestId]);
+      await pool.execute(
+        `INSERT INTO agent_runs (id, actor_id, session_id, message_id, idempotency_key, state, result_json, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 1 DAY))`,
+        [randomUUID(), reqRows[0].actor_id, invRows[0].session_id, reqRows[0].message_id, `investigation:${requestId}`, state, resultJson ? JSON.stringify(resultJson) : null],
+      );
+      await idle(invId);
+    };
+    await attachRun(completed.id, completed.requestId, 'completed');
+    await attachRun(failed.id, failed.requestId, 'failed');
+    await attachRun(unknown.id, unknown.requestId, 'partial', { resolution: { kind: 'outcome_unknown', reasonCode: 'PROVIDER_UNKNOWN' } });
+
+    const listResp = await app.inject({ method: 'GET', url: '/api/investigations?limit=20', headers });
+    expect(listResp.statusCode).toBe(200);
+    const byId = new Map<string, any>(listResp.json().items.map((item: any) => [item.id, item]));
+    for (const [id, expected] of [
+      [queued.id, 'queued'],
+      [completed.id, 'completed'],
+      [failed.id, 'failed'],
+      [unknown.id, 'unknown'],
+      [draft.id, null],
+    ] as const) {
+      const detailResp = await app.inject({ method: 'GET', url: `/api/investigations/${id}`, headers });
+      expect(detailResp.statusCode).toBe(200);
+      expect(detailResp.json().derivedRunState).toBe(expected);
+      expect(byId.get(id)?.derivedRunState).toBe(expected);
+    }
+  });
 });

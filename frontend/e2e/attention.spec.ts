@@ -48,7 +48,7 @@ test('workbench home, expanded attention and deep-link navigation on real HTTP',
   const workbench = page.locator('workbench-page');
   const sidebar = page.locator('.shell-nav');
   const entry = sidebar.getByRole('link', { name: 'AI 工作台', exact: true });
-  const home = workbench.getByRole('heading', { name: '运维工作台', exact: true });
+  const home = workbench.getByRole('heading', { name: '待处理', exact: true });
   const attention = workbench.locator('investigation-attention');
   const alerts = workbench.locator('workbench-active-alerts');
   const url = `${env.url}/workbench`;
@@ -60,7 +60,7 @@ test('workbench home, expanded attention and deep-link navigation on real HTTP',
   await expect(alerts).toBeVisible();
   expect(legacyCalls).toEqual([]);
 
-  await workbench.getByRole('button', { name: '调查列表', exact: true }).click();
+  await workbench.getByRole('tab', { name: '调查', exact: true }).click();
   await entry.click();
   await expect(page).toHaveURL(url);
   await expect(home).toBeVisible();
@@ -125,14 +125,14 @@ test('MAX-720 distinguishes same-name investigations at the same second and time
   });
   await page.goto(`${env.url}/feedback`);
   await page.locator('.shell-nav').getByRole('link', { name: 'AI 工作台', exact: true }).click();
-  await page.getByRole('button', { name: '调查列表', exact: true }).click();
+  await page.getByRole('tab', { name: '调查', exact: true }).click();
   const table = page.getByRole('region', { name: '调查记录表' });
   const rows = table.getByRole('row').filter({ hasText: `事件 #${eventId}` });
   await expect(rows).toHaveCount(3);
   for (const { id, fraction } of samples) {
-    const row = rows.filter({ hasText: id });
+    const row = rows.filter({ has: page.locator(`[data-investigation="${id}"]`) });
     await expect(row.getByText(title, { exact: true })).toBeVisible();
-    await expect(row).toContainText(`记录 ID ${id}`);
+    await expect(row).toContainText(`记录 #${id.slice(0, 8)}`);
     await expect(row).toContainText(`.${fraction}`);
     const open = row.getByRole('button', { name: `查看调查 ${id}`, exact: true });
     await open.focus();
@@ -173,7 +173,7 @@ test('MAX-720 opens expanded attention item from workbench home and returns clea
   await expect(page).toHaveURL(new RegExp(`investigation=${investigation.id}`));
   await expect(page.locator('.investigation-detail-title')).toContainText('合成待处理事项定位调查');
   await page.getByRole('link', { name: '返回来源页面', exact: true }).click();
-  await expect(workbench.getByRole('button', { name: '工作台', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(workbench.getByRole('tab', { name: '待处理', exact: true })).toHaveAttribute('aria-selected', 'true');
   await expect(attention).toContainText('合成待处理事项定位调查');
   expect(legacyCalls).toEqual([]);
   expect(writes).toEqual([]);

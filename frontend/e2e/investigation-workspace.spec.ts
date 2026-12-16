@@ -58,10 +58,10 @@ async function create(page: Page, title: string) {
   await page.getByRole('textbox', { name: '调查标题', exact: true }).fill(title);
   await page.getByLabel('常见场景', { exact: true }).selectOption('custom');
   await page.getByRole('textbox', { name: '调查目标', exact: true }).fill('读取合成只读指标，根因待验证');
-  if (!await page.getByRole('textbox', { name: '资源 ID', exact: true }).isVisible()) {
+  if (!await page.getByRole('textbox', { name: '资源标识', exact: true }).isVisible()) {
       await page.getByText('高级：按资源标识补充', { exact: true }).click();
     }
-    await page.getByRole('textbox', { name: '资源 ID', exact: true }).fill('101');
+    await page.getByRole('textbox', { name: '资源标识', exact: true }).fill('instance:101');
   await page.getByRole('button', { name: '提交调查', exact: true }).click();
   await expect(page.locator('.investigation-detail-title')).toHaveText(title);
   return new URL(page.url()).searchParams.get('investigation')!;
@@ -251,10 +251,10 @@ test('ordinary Chat sends directly; conversion preserves Session and message IDs
   await page.getByRole('textbox', { name: '调查标题', exact: true }).fill('对话关联调查');
   await page.getByLabel('常见场景', { exact: true }).selectOption('custom');
   await page.getByRole('textbox', { name: '调查目标', exact: true }).fill(investigationPrompt);
-  if (!await page.getByRole('textbox', { name: '资源 ID', exact: true }).isVisible()) {
+  if (!await page.getByRole('textbox', { name: '资源标识', exact: true }).isVisible()) {
       await page.getByText('高级：按资源标识补充', { exact: true }).click();
     }
-    await page.getByRole('textbox', { name: '资源 ID', exact: true }).fill('101');
+    await page.getByRole('textbox', { name: '资源标识', exact: true }).fill('instance:101');
   await page.getByRole('button', { name: '提交调查', exact: true }).click();
   await openProcess(page);
   await expect(page.locator('.inv-title-row')).toContainText('已完成');
@@ -449,10 +449,10 @@ for (const entry of ['creation', 'conversion'] as const) {
     await page.getByRole('button', { name: session ? '转为调查' : '+ 新建调查', exact: true }).click();
     await page.getByText('自定义标题（选填）', { exact: true }).click();
     await page.getByLabel('常见场景', { exact: true }).selectOption('custom');
-    if (!await page.getByRole('textbox', { name: '资源 ID', exact: true }).isVisible()) {
+    if (!await page.getByRole('textbox', { name: '资源标识', exact: true }).isVisible()) {
       await page.getByText('高级：按资源标识补充', { exact: true }).click();
     }
-    for (const [name, value] of [['调查标题', 'HTTP sensitive title'], ['调查目标', 'HTTP sensitive goal'], ['资源 ID', '101']]) {
+    for (const [name, value] of [['调查标题', 'HTTP sensitive title'], ['调查目标', 'HTTP sensitive goal'], ['资源标识', 'instance:101']]) {
       await page.getByRole('textbox', { name, exact: true }).fill(value);
     }
     await page.getByText('指定绝对窗口（可选）', { exact: true }).click();
@@ -470,7 +470,7 @@ for (const entry of ['creation', 'conversion'] as const) {
       await expect(page.getByRole('dialog')).toHaveCount(0);
       expect(await page.evaluate(() => {
         const f = (window as any).httpForm;
-        return [f.open, f.investigationTitle, f.goal, f.ids, f.from, f.to, f.validation, f.controller.acceptanceUnknown];
+        return [f.open, f.investigationTitle, f.goal, f.advancedRefs, f.from, f.to, f.validation, f.controller.acceptanceUnknown];
       })).toEqual([false, '', '', '', '', '', '', false]);
       const [after] = await env.pool.query('SELECT COUNT(*) n FROM investigations'); expect(after).toEqual(before);
       if (session) {
@@ -873,8 +873,8 @@ for (const action of ['revocation', 'selection'] as const) {
         expect(await page.evaluate(() => { const c = (window as any).t06Page.controller; return [c.history.length, c.results.items.length, c.evidence.length]; })).toEqual([0, 0, 0]);
         expect(await page.evaluate(() => {
           const form = (window as any).t06Page.form;
-          return { open: form.open, goal: form.goal, title: form.investigationTitle, ids: form.ids };
-        })).toEqual({ open: false, goal: '', title: '', ids: '' });
+          return { open: form.open, goal: form.goal, title: form.investigationTitle, advancedRefs: form.advancedRefs };
+        })).toEqual({ open: false, goal: '', title: '', advancedRefs: '' });
       } else await expect(page).toHaveURL(new RegExp(`investigation=${other}`));
     } finally {
       release();
@@ -998,7 +998,7 @@ test('same-event investigations are distinguishable by recorded time and open re
   });
   await login(page);
   await page.goto(`${env.url}/workbench`);
-  await page.getByRole('button', { name: '调查列表', exact: true }).click();
+  await page.getByRole('tab', { name: '调查', exact: true }).click();
   const create = page.getByRole('button', { name: '+ 新建调查', exact: true });
   await create.focus(); await page.keyboard.press('Enter');
   await expect(page.getByRole('dialog', { name: '创建手动调查' })).toBeVisible();
@@ -1014,7 +1014,7 @@ test('same-event investigations are distinguishable by recorded time and open re
   await expect(rows.last().getByText(title, { exact: true })).toBeVisible();
   const time = await rows.locator('td:nth-child(2)').allTextContents();
   expect(time[0]).not.toBe(time[1]);
-  await expect(table.getByRole('columnheader', { name: '主要证据缺口' })).toBeVisible();
+  await expect(table.getByRole('columnheader', { name: '结论与缺口摘要' })).toBeVisible();
   await page.locator(`[data-investigation="${later.investigation.id}"]`).focus();
   await page.keyboard.press('Enter');
   await expect(page).toHaveURL(new RegExp(later.investigation.id));

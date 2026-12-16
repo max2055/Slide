@@ -55,7 +55,7 @@ test.beforeAll(async () => {
   await env.pool.query("INSERT INTO users (id,username,password_hash) VALUES (103,'ui-reader','no-login')");
   await env.pool.query("INSERT INTO roles (id,name) VALUES (103,'ui-readonly')");
   await env.pool.query('INSERT INTO user_roles (user_id,role_id) VALUES (103,103)');
-  await env.pool.query("INSERT INTO role_permissions (role_id,permission_id) SELECT 103,id FROM permissions WHERE code IN ('servers:view','network_devices:view','metric:view','view_dashboard','config:view','chat:view','ai:view')");
+  await env.pool.query("INSERT INTO role_permissions (role_id,permission_id) SELECT 103,id FROM permissions WHERE code IN ('servers:view','network_devices:view','metric:view','view_dashboard','config:view','ai:view')");
   reader = await env.contexts.loadActiveActor(103);
   const headers = { Authorization: `Bearer ${env.token(actor)}`, 'Content-Type': 'application/json' };
   const config = await fetch(`${env.apiUrl}/api/platform/source/config`, { method: 'PUT', headers,

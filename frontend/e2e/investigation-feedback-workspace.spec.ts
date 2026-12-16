@@ -98,15 +98,17 @@ test('#1122: workspace displays a zero-evidence clarification without marking a 
   await gaps.getByRole('button', { name: '立即补充' }).click();
   await expect(page.getByRole('tab', { name: /^补充与协作/ })).toHaveAttribute('aria-selected', 'true');
 
-  await page.getByRole('tab', { name: '行动计划与验证' }).click();
+  await page.locator('.inv-hero-actions').getByRole('button', { name: '交接草案', exact: true }).click();
   const handoff = page.locator('investigation-handoff');
-  await handoff.getByText('核对交接内容', { exact: true }).click();
   const draft = handoff.locator('pre');
   await expect(draft).toContainText(`待澄清事项：${summary}`);
   await expect(draft).toContainText(`最近一条有效结论见 V1：${priorSummary}`);
+  await page.keyboard.press('Escape');
   await page.getByRole('combobox', { name: '结果版本' }).selectOption('1');
+  await page.locator('.inv-hero-actions').getByRole('button', { name: '交接草案', exact: true }).click();
   await expect(draft).toContainText(`当前判断（原结果）：${priorSummary}`);
   await expect(draft).not.toContainText('最新有效结论另有 V2');
+  await page.keyboard.press('Escape');
   expect(env.counts()).toEqual(counts);
 });
 

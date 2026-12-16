@@ -2,6 +2,7 @@ import { LitElement, css, html, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { OperationsResource, operationLabels, resourceLabel, type RelationGraph, type BaselineRecord, type ResourceRef, type AttentionPage } from '../controllers/operations-api.ts';
 import { resourceDetailUrl } from './resource-investigation-links.ts';
+import { navigateWorkbenchLink } from '../workbench-position.ts';
 import { operationsStyles } from '../views/operations-styles.ts';
 import './app-card.ts';
 import './app-badge.ts';
@@ -113,7 +114,8 @@ export class InvestigationOperationContext extends LitElement {
     return html`<app-card><span slot="header">案例参考与历史行动</span><p class="op-intro">历史案例与历史行动记录仅作只读核验参考，与当前事实分开核对；数据库受控处置请前往 SQL 工作台。</p>
       <div class="op-toolbar"><a class="btn btn-sm" href=${`/operations-knowledge?sourceInvestigation=${encodeURIComponent(this.investigationId)}`}>查找可信案例</a>
         ${this.resultVersion ? html`<a class="btn btn-sm" href=${`/operations-knowledge?sourceInvestigation=${encodeURIComponent(this.investigationId)}&resultVersion=${this.resultVersion}`}>从当前结果整理案例</a>` : nothing}
-        <a class="btn btn-sm" href=${`/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(this.investigationId)}`}>查看历史行动记录</a>
+        <a class="btn btn-sm" href=${`/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(this.investigationId)}`}
+          @click=${(e: MouseEvent) => navigateWorkbenchLink(e, `/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(this.investigationId)}`)}>查看历史行动记录</a>
       </div>
       <p class="op-note">演示动作已停用，保留历史行动计划、审批与执行回执供只读核验。</p>
     </app-card><app-card><span slot="header">关联事项与解释</span><p class="op-intro">按资源、当前时间窗口与可信关系关联，不将相关性解释为根因。</p>
@@ -124,7 +126,10 @@ export class InvestigationOperationContext extends LitElement {
         ${a.data.items.length ? a.data.items.map(group => html`<div class="row"><div class="row-head"><strong>${group.eventIds.length} 个关联事件 · ${operationLabels[group.severity] ?? group.severity}</strong><app-badge variant="warn">${group.currentValidity === 'current' ? '规则关联' : '有效性未知'}</app-badge></div>
           <p>已知分数 / 可能上界：${group.score.lower}–${group.score.upper} · 评分覆盖率 ${(group.score.coverage*100).toFixed(0)}%</p>
           <details><summary>关联理由与评分缺口</summary><p>关联不等于根因；未知分项不重分配权重。</p><pre>${JSON.stringify({reasons:group.reasons,components:group.score.components,missing:group.missing,ruleVersion:a.data!.ruleVersion},null,2)}</pre></details>
-          ${group.investigationIds.map(id => html`<a href=${`/workbench?investigation=${encodeURIComponent(id)}`}>打开关联调查</a> `)}</div>`)
+          ${group.investigationIds.map(id => {
+            const href = `/workbench?investigation=${encodeURIComponent(id)}`;
+            return html`<a href=${href} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, href)}>打开关联调查</a> `;
+          })}</div>`)
           : html`<app-empty-state title="当前窗口暂无关联事件" description="没有匹配记录不代表无异常。"></app-empty-state>`}
         ${a.data.items.length&&!a.data.nextCursor?html`<label>人工关联或拆分依据<textarea aria-label="人工关联或拆分依据" maxlength="1000" .value=${this.overrideReason} ?disabled=${a.locked} @input=${(e:Event)=>this.overrideReason=(e.target as HTMLTextAreaElement).value}></textarea></label><p class="muted">人工覆盖不改变原事件事实，保留原规则分组与理由。</p><div class="op-toolbar"><button class="btn btn-sm" ?disabled=${a.locked||!this.overrideReason.trim()} @click=${()=>this.override(false)}>人工关联当前全部事件</button><button class="btn btn-sm" ?disabled=${a.locked||!this.overrideReason.trim()} @click=${()=>this.override(true)}>人工拆分为独立事件</button></div>`:nothing}
         ${a.data.nextCursor ? html`<button class="btn btn-sm" ?disabled=${a.loading} @click=${() => void a.load(`/attention/${encodeURIComponent(a.data!.id)}?version=${a.data!.version}&cursor=${encodeURIComponent(a.data!.nextCursor!)}`)}>下一页关联事项</button>` : nothing}` : nothing}

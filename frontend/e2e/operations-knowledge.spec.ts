@@ -126,6 +126,7 @@ test('normal knowledge menu checks exact sources before preparation and after a 
     await expect(entry).toBeFocused();
 
     await page.goto(`${url}/workbench?investigation=${second.inv.id}`);
+    await page.locator('.inv-hero-actions').getByRole('button', { name: '案例与关联', exact: true }).click();
     const exactLink = page.getByRole('link', { name: '从当前结果整理案例', exact: true });
     await expect(exactLink).toHaveAttribute('href', `/operations-knowledge?sourceInvestigation=${second.inv.id}&resultVersion=2`);
     await exactLink.click();

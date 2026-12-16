@@ -1,4 +1,4 @@
-import {rememberWorkbenchPosition, restoreWorkbenchPosition, returnToWorkbench} from '../workbench-position.ts';
+import {navigateWorkbenchLink, rememberWorkbenchPosition, restoreWorkbenchPosition, returnToWorkbench} from '../workbench-position.ts';
 import { workspaceReturnTo } from '../workbench-routing.ts';
 import { LitElement, html, nothing, css } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
@@ -135,7 +135,7 @@ export class OperationsActions extends LitElement {
     if(p) this.bindApproval(p);
   }
   private bindApproval(p:PlanRecord) {
-    const binding=this.approvals.data?.items.filter(row=>row.kind==='agent').map(approvalPlanBinding).find(b=>b?.planId===p.id && b.version===p.version && b.contentHash===p.contentHash);
+    const binding=(this.approvals.data?.items ?? []).filter(row=>row.kind==='agent').map(approvalPlanBinding).find(b=>b?.planId===p.id && b.version===p.version && b.contentHash===p.contentHash);
     if(binding)this.approvalId=binding.approvalId;
   }
   protected updated() { if(this.discovery.data && !this.discovery.loading && !this.plans.data && !this.plans.loading) restoreWorkbenchPosition(this.shadowRoot!); }
@@ -145,6 +145,10 @@ export class OperationsActions extends LitElement {
     const focusedExecution=new URL(location.href).searchParams.get('attentionExecution');
     const result=await this.plans.load(focusedExecution?`/actions/execution-context/${encodeURIComponent(focusedExecution)}`:`/actions/plans/${encodeURIComponent(id)}`);
     if(result) {
+      if(!result.plan || typeof result.plan.id !== 'string' || !result.plan.content) {
+        this.plans.invalidate('计划数据格式异常，请重试。');
+        return;
+      }
       await this.updateComplete; this.shadowRoot?.querySelector<HTMLElement>('.plan-title')?.focus();
       if(focusedExecution){this.executionIds=[focusedExecution];}
       else {
@@ -337,25 +341,26 @@ export class OperationsActions extends LitElement {
     const destination=returnTo ? new URL(returnTo,location.origin) : null;
     const returnPermission=destination?.pathname==='/approval' ? 'approval:view' : destination?.pathname==='/events' ? 'alert:view' : destination?.searchParams.get('workspaceTab')==='actions' ? 'operations:actions:view' : 'chat:view';
     const canReturn=returnTo && hasSlidePermission(this.permissions,returnPermission);
-    const stale=!!this.plans.data&&(this.plans.data.plan.id!==this.planId||params.has('attentionPlanVersion')&&params.get('attentionPlanVersion')!==String(this.plans.data.plan.version)||params.has('attentionPlanHash')&&params.get('attentionPlanHash')!==this.plans.data.plan.contentHash||params.has('sourceInvestigation')&&params.get('sourceInvestigation')!==this.plans.data.plan.content.investigationId||params.has('attentionApproval')&&!!this.approvalId&&params.get('attentionApproval')!==this.approvalId||params.has('attentionExecution')&&!this.executionIds.includes(params.get('attentionExecution')!)||params.has('attentionReport')&&(params.get('attentionReport')!==this.plans.data.reportReference?.id||params.get('attentionReportVersion')!==String(this.plans.data.reportReference?.version)));
-    const p=this.plans, bindings=this.approvals.data?.items.filter(row=>row.kind==='agent').map(approvalPlanBinding).filter(b=>b!==null) ?? [];
+    const planRecord=this.plans.data?.plan ?? null;
+    const stale=!!planRecord&&(planRecord.id!==this.planId||params.has('attentionPlanVersion')&&params.get('attentionPlanVersion')!==String(planRecord.version)||params.has('attentionPlanHash')&&params.get('attentionPlanHash')!==planRecord.contentHash||params.has('sourceInvestigation')&&params.get('sourceInvestigation')!==planRecord.content.investigationId||params.has('attentionApproval')&&!!this.approvalId&&params.get('attentionApproval')!==this.approvalId||params.has('attentionExecution')&&!this.executionIds.includes(params.get('attentionExecution')!)||params.has('attentionReport')&&(params.get('attentionReport')!==this.plans.data?.reportReference?.id||params.get('attentionReportVersion')!==String(this.plans.data?.reportReference?.version)));
+    const p=this.plans, bindings=(this.approvals.data?.items ?? []).filter(row=>row.kind==='agent').map(approvalPlanBinding).filter(b=>b!==null);
     return html`
-      ${canReturn?html`<a href=${returnTo!} @click=${(e:MouseEvent)=>returnToWorkbench(e,returnTo!)}>返回来源页面</a>`:params.has("returnTo")?html`<p role="status">来源位置无效或当前无权访问。<a href="/workbench?workspaceTab=actions">返回授权行动计划列表</a></p>`:nothing}
-      ${p.data?html`<button class="btn btn-refresh" type="button" ?disabled=${p.loading||p.writing||p.accessInvalidated} @click=${()=>void this.open(p.data!.plan.id,false)}>刷新原计划</button>`:nothing}
+      ${canReturn?html`<a href=${returnTo!} @click=${(e:MouseEvent)=>returnToWorkbench(e,returnTo!)}>返回来源页面</a>`:params.has("returnTo")?html`<p role="status">来源位置无效或当前无权访问。<a href="/workbench?workspaceTab=actions" @click=${(e: MouseEvent) => navigateWorkbenchLink(e, '/workbench?workspaceTab=actions')}>返回授权行动计划列表</a></p>`:nothing}
+      ${planRecord?html`<button class="btn btn-refresh" type="button" ?disabled=${p.loading||p.writing||p.accessInvalidated} @click=${()=>void this.open(planRecord.id,false)}>刷新原计划</button>`:nothing}
       ${p.error?html`<p role="alert">${p.error}</p>`:nothing}${p.mutationUnknown?html`<p class="notice warn" role="status">操作接受结果未知。仅可只读刷新核对原计划，当前页面不会重发。</p>`:nothing}${p.loading?html`<div class="skeleton" role="status">正在读取计划…</div>`:nothing}
-      ${stale?html`<p role="alert">提醒引用的计划版本已变化，操作暂不可用。<a href=${`/workbench?workspaceTab=actions&plan=${encodeURIComponent(p.data!.plan.id)}${params.has("attentionExecution")?`&attentionExecution=${encodeURIComponent(params.get("attentionExecution")!)}`:""}`}>打开当前原计划并重新确认</a></p>`:p.data?this.renderPlan(p.data.plan):html`<div class="list-layout"><section>${this.discoveryView()}<details><summary>统一审批记录</summary><app-card><span slot="header">审批历史</span><p class="muted">审批记录保留审核历史；计划与执行请使用上方授权列表。</p>
+      ${stale&&planRecord?html`<p role="alert">提醒引用的计划版本已变化，操作暂不可用。<a href=${`/workbench?workspaceTab=actions&plan=${encodeURIComponent(planRecord.id)}${params.has("attentionExecution")?`&attentionExecution=${encodeURIComponent(params.get("attentionExecution")!)}`:""}`} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, `/workbench?workspaceTab=actions&plan=${encodeURIComponent(planRecord.id)}${params.has("attentionExecution")?`&attentionExecution=${encodeURIComponent(params.get("attentionExecution")!)}`:""}`)}>打开当前原计划并重新确认</a></p>`:planRecord?this.renderPlan(planRecord):html`<div class="list-layout"><section>${this.discoveryView()}<details><summary>统一审批记录</summary><app-card><span slot="header">审批历史</span><p class="muted">审批记录保留审核历史；计划与执行请使用上方授权列表。</p>
         ${hasSlidePermission(this.permissions,'approval:view')?html`<div class="toolbar"><label>审批状态<select aria-label="行动审批状态" .value=${this.filter} ?disabled=${this.approvals.loading||this.approvals.accessInvalidated} @change=${(e:Event)=>{this.filter=(e.target as HTMLSelectElement).value;void this.loadApprovals();}}><option value="pending">待审批</option><option value="processed">已处理</option></select></label><button class="btn btn-refresh" ?disabled=${this.approvals.loading||this.approvals.accessInvalidated} @click=${this.loadApprovals}>刷新已提交计划</button></div>`:html`<p>需要审批查看权限才能发现已提交记录；仍可按计划标识读取授权内容。</p>`}
         ${this.approvals.loading?html`<p role="status">正在读取审批记录…</p>`:nothing}${this.approvals.error ? html`<p role="alert">审批记录列表读取失败。${this.approvals.error}</p>` : nothing}
         ${bindings.map(b=>html`<div class="row"><button class="btn-ghost" @click=${()=>void this.open(b.planId)}>审批记录 ${b.approvalId} · 计划 ${b.planId} · v${b.version}</button><span class="muted">${operationLabels[b.status]??b.status} · 打开后核对当前版本</span></div>`)}
         ${this.approvals.data&&!bindings.length?html`<app-empty-state title="没有可见的已提交计划" description="此结果不包含未提交草稿，也不代表没有在途执行。"></app-empty-state>`:nothing}
-      </app-card></details></section><aside><app-card><span slot="header">历史行动记录（只读核验）</span><p>演练动作（restart_demo_service）已停用，本页仅用于核验历史行动计划、审批与执行回执。数据库受控变更请前往 SQL 工作台，并在调查页关联处置操作号复测恢复。</p><div class="toolbar">${hasSlidePermission(this.permissions,'instance:query') ? html`<a class="btn btn-sm" href="/sql-console">前往 SQL 工作台</a>` : nothing}${hasSlidePermission(this.permissions,'chat:view') ? html`<a class="btn-ghost btn-sm" href=${this.investigation ? `/workbench?investigation=${encodeURIComponent(this.investigation)}` : '/workbench'}>返回 AI 工作台</a>` : nothing}</div></app-card></aside></div>`}
+      </app-card></details></section><aside><app-card><span slot="header">历史行动记录（只读核验）</span><p>演练动作（restart_demo_service）已停用，本页仅用于核验历史行动计划、审批与执行回执。数据库受控变更请前往 SQL 工作台，并在调查页关联处置操作号复测恢复。</p><div class="toolbar">${hasSlidePermission(this.permissions,'instance:query') ? html`<a class="btn btn-sm" href="/sql-console">前往 SQL 工作台</a>` : nothing}${hasSlidePermission(this.permissions,'chat:view') ? (() => { const target = this.investigation ? `/workbench?investigation=${encodeURIComponent(this.investigation)}` : '/workbench'; return html`<a class="btn-ghost btn-sm" href=${target} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, target)}>返回 AI 工作台</a>`; })() : nothing}</div></app-card></aside></div>`}
       <details><summary>按计划标识打开（高级）</summary>
         ${!p.data ? html`<form class="toolbar" @submit=${(e:Event) => { e.preventDefault(); void this.loadSource(); void this.discover(); }}>
           <label>来源调查<input aria-label="计划来源调查" .value=${this.investigation} @input=${(e:Event) => {
             this.investigation = (e.target as HTMLInputElement).value; this.source.reset();
           }}></label><button class="btn" ?disabled=${this.discovery.locked}>按调查筛选</button></form>` : nothing}
         <form class="toolbar" @submit=${(e:Event)=>{e.preventDefault();if(this.planId.trim())void this.open(this.planId.trim());}}><label>打开计划<input aria-label="打开计划" placeholder="输入计划标识" required maxlength="128" .value=${this.planId} @input=${(e:Event)=>this.planId=(e.target as HTMLInputElement).value}></label><button class="btn" ?disabled=${p.loading||p.writing||p.accessInvalidated}>读取计划</button></form></details>
-      <app-dialog .open=${!!this.confirmAction} title="确认当前计划审批" @app-dialog-close=${()=>this.confirmAction=''}><p>目标：${p.data?resourceLabel(p.data.plan.content.target):''} · 版本 ${p.data?.plan.version}</p><p class="notice warn">${p.data?.plan.content.rollback.description}</p><p>此批准不执行动作；更改版本后需重新审批。</p>${p.data ? approvalConditions(p.data.plan) : nothing}<div slot="footer"><button class="btn" @click=${()=>this.confirmAction=''}>取消</button><button class="btn-primary" ?disabled=${p.locked} @click=${this.review}>确认${this.confirmAction==='approve'?'批准':'驳回'}当前版本</button></div></app-dialog>`;
+      <app-dialog .open=${!!this.confirmAction && !!planRecord} title="确认当前计划审批" @app-dialog-close=${()=>this.confirmAction=''}><p>目标：${planRecord?resourceLabel(planRecord.content.target):''} · 版本 ${planRecord?.version}</p><p class="notice warn">${planRecord?.content.rollback.description}</p><p>此批准不执行动作；更改版本后需重新审批。</p>${planRecord ? approvalConditions(planRecord) : nothing}<div slot="footer"><button class="btn" @click=${()=>this.confirmAction=''}>取消</button><button class="btn-primary" ?disabled=${p.locked} @click=${this.review}>确认${this.confirmAction==='approve'?'批准':'驳回'}当前版本</button></div></app-dialog>`;
   }
 }
 
@@ -478,7 +483,10 @@ export class InvestigationActionList extends LitElement {
     const p = this.page;
     return html`${p.loading ? html`<p role="status">正在读取关联计划…</p>` : nothing}
       ${p.error ? html`<p role="alert">${p.error}</p>` : nothing}
-      ${p.data?.items.map(plan => html`<p><a href=${`/workbench?workspaceTab=actions&plan=${encodeURIComponent(plan.id)}&attentionPlanVersion=${plan.version}&attentionPlanHash=${plan.contentHash}&sourceInvestigation=${encodeURIComponent(this.investigationId)}&returnTo=${encodeURIComponent('/workbench?investigation='+this.investigationId)}`}>${plan.content.impact} · V${plan.version}</a> · ${operationLabels[plan.state]}</p>`)}
+      ${p.data?.items.map(plan => {
+        const href = `/workbench?workspaceTab=actions&plan=${encodeURIComponent(plan.id)}&attentionPlanVersion=${plan.version}&attentionPlanHash=${plan.contentHash}&sourceInvestigation=${encodeURIComponent(this.investigationId)}&returnTo=${encodeURIComponent('/workbench?investigation=' + this.investigationId)}`;
+        return html`<p><a href=${href} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, href)}>${plan.content.impact} · V${plan.version}</a> · ${operationLabels[plan.state]}</p>`;
+      })}
       ${p.data?.items.length === 0 ? html`<p>当前授权范围内暂无关联计划；无需行动时可继续只读复测。</p>` : nothing}
       ${p.data?.partial ? html`<p>本页仅为部分授权记录。</p>` : nothing}
       ${p.data?.nextCursor ? html`<button class="btn" ?disabled=${p.locked} @click=${() => this.read(p.data!.nextCursor!)}>下一页关联计划</button>` : nothing}
