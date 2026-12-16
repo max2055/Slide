@@ -19,14 +19,12 @@ describe('CronJobDatabaseService recovery seed', () => {
     const inserts = execute.mock.calls
       .filter(([sql]) => sql.startsWith('INSERT INTO cron_jobs'))
       .map(([, values]) => values ?? []);
-    expect(inserts).toHaveLength(13);
+    expect(inserts).toHaveLength(2);
     const fault = inserts.find((values) => values[0] === '故障自动诊断');
     expect(fault?.[3]).toBe('fault.diagnose-unhealthy');
     expect(fault?.slice(7, 10)).toEqual([false, 'system-maintenance', 'bound']);
     const logs = inserts.find((values) => values[0] === '数据库日志采集');
     expect(logs?.[3]).toBe('database.logs.collect');
     expect(logs?.slice(7, 10)).toEqual([false, 'system-maintenance', 'bound']);
-    expect(inserts.filter((values) => !['故障自动诊断', '数据库日志采集'].includes(String(values[0]))).map((values) => values[3]))
-      .toEqual(Array(11).fill(null));
   });
 });

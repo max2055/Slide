@@ -232,20 +232,7 @@ export class ArchivedAlertDetailPage extends LitElement {
     if (!Number.isSafeInteger(id) || id <= 0) return;
     this.loading = true;
     try {
-      let response = await authFetch(`/api/alerts?alert_id=${encodeURIComponent(String(id))}&limit=1`, { cache: 'no-store' });
-      if (seq !== this.loadSeq) return;
-      if (response.ok) {
-        const body = await response.json();
-        if (seq !== this.loadSeq) return;
-        const item = Array.isArray(body?.items)
-          ? body.items.find((entry: any) => Number(entry?.id) === id) ?? body.items[0]
-          : null;
-        if (item) {
-          this.record = item;
-          return;
-        }
-      }
-      response = await authFetch(`/api/alerts/${encodeURIComponent(String(id))}`, { cache: 'no-store' });
+      const response = await authFetch(`/api/alerts?alert_id=${encodeURIComponent(String(id))}&limit=1`, { cache: 'no-store' });
       if (seq !== this.loadSeq) return;
       if (response.status === 401 || response.status === 403 || response.status === 404) {
         this.loadError = '无权查看此历史归档告警，或记录不存在。';
@@ -255,9 +242,16 @@ export class ArchivedAlertDetailPage extends LitElement {
         this.loadError = `读取告警详情失败（HTTP ${response.status}）。`;
         return;
       }
-      const data = await response.json();
+      const body = await response.json();
       if (seq !== this.loadSeq) return;
-      this.record = data;
+      const item = Array.isArray(body?.items)
+        ? body.items.find((entry: any) => Number(entry?.id) === id) ?? body.items[0]
+        : null;
+      if (item) {
+        this.record = item;
+        return;
+      }
+      this.loadError = '无权查看此历史归档告警，或记录不存在。';
     } catch {
       if (seq === this.loadSeq) this.loadError = '读取告警详情失败，请稍后重试。';
     } finally {

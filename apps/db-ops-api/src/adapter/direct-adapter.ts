@@ -252,6 +252,7 @@ export interface DirectAdapterOptions {
 export class DirectAdapter implements IAgentEngine {
   private readonly workspace: string;
   private readonly concurrentTools: boolean;
+  private readonly legacyCleanSessionKeys = new Set<string>();
   private investigationExecutor?: import('../investigations/executor.js').InvestigationExecutor;
 
   configureInvestigationExecutor(executor: import('../investigations/executor.js').InvestigationExecutor): void {
@@ -1445,20 +1446,18 @@ export class DirectAdapter implements IAgentEngine {
       session.appendFacts(page.messages);
       session.last_consolidated = 0;
       session.metadata.runtime_checkpoint = sessMeta?.canonicalRuntimeCheckpoint as Record<string, unknown> | undefined;
-      if (sessMeta?.canonicalRuntimeCheckpoint === undefined) {
+      if (sessMeta?.canonicalRuntimeCheckpoint === undefined && !this.legacyCleanSessionKeys.has(cacheKey)) {
         // Never promote legacy file history into actor-owned MySQL authority,
         // but detect any unmigrated pre-upgrade pending tool checkpoint so an
         // in-flight legacy tool call is never silently treated as a fresh task.
-        const memoryLegacy = (this.sessionManager as { _load?: (k: string) => Session | null })._load?.(sessionKey)?.metadata?.runtime_checkpoint as Record<string, unknown> | undefined;
-        const diskLegacyInspection = !memoryLegacy
-          ? (inspectLegacyPendingCheckpoint(this.workspace, cacheKey)
-            ?? inspectLegacyPendingCheckpoint(this.workspace, sessionKey))
-          : null;
+        // Cache confirmed-clean sessions to avoid repeating synchronous disk probes on every turn.
+        const diskLegacyInspection =
+          inspectLegacyPendingCheckpoint(this.workspace, cacheKey)
+          ?? inspectLegacyPendingCheckpoint(this.workspace, sessionKey);
         if (diskLegacyInspection?.corruptReason) {
           throw new Error(diskLegacyInspection.corruptReason);
         }
-        const diskLegacy = diskLegacyInspection?.runtimeCheckpoint;
-        const legacy = memoryLegacy ?? diskLegacy;
+        const legacy = diskLegacyInspection?.runtimeCheckpoint;
         const pendingLegacy = diskLegacyInspection?.pendingToolCalls?.length
           ? diskLegacyInspection.pendingToolCalls
           : (legacy?.pendingToolCalls ?? legacy?.pending_tool_calls);
@@ -1467,6 +1466,9 @@ export class DirectAdapter implements IAgentEngine {
           await canonicalStore.saveCheckpoint(_actor, sessionKey, legacy);
         } else if (Array.isArray(pendingLegacy) && pendingLegacy.length) {
           throw new Error('LEGACY_CHECKPOINT_RECONCILIATION_REQUIRED');
+        } else if (!legacy) {
+          if (this.legacyCleanSessionKeys.size >= 10_000) this.legacyCleanSessionKeys.clear();
+          this.legacyCleanSessionKeys.add(cacheKey);
         }
       }
     }

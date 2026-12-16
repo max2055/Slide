@@ -535,6 +535,8 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
     }
   });
 
+  const validScriptDbTypes = ['mysql', 'postgresql', 'oracle', 'dameng'];
+
   // 新建脚本
   fastify.post('/api/cron/scripts', {
     preHandler: [verifyToken, requirePermission('cron:manage')],
@@ -548,9 +550,8 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
         if (!body.content || typeof body.content !== 'string' || !body.content.trim()) {
           return reply.code(400).send({ error: '缺少必要参数：content' });
         }
-        const validDbTypes = ['mysql', 'postgresql', 'oracle', 'dameng', 'mongodb', 'redis', 'elasticsearch'];
-        if (!body.target_db_type || !validDbTypes.includes(body.target_db_type)) {
-          return reply.code(400).send({ error: `无效的 target_db_type，可选值：${validDbTypes.join(', ')}` });
+        if (!body.target_db_type || !validScriptDbTypes.includes(body.target_db_type)) {
+          return reply.code(400).send({ error: `无效的 target_db_type，可选值：${validScriptDbTypes.join(', ')}` });
         }
 
         const id = await scriptService.createScript({
@@ -575,6 +576,11 @@ export function registerCronRoutes(fastify: FastifyInstance, verifyToken: preHan
       try {
         const { id } = request.params as any;
         const body = request.body as any;
+
+        if (body.target_db_type !== undefined
+          && (typeof body.target_db_type !== 'string' || !validScriptDbTypes.includes(body.target_db_type))) {
+          return reply.code(400).send({ error: `无效的 target_db_type，可选值：${validScriptDbTypes.join(', ')}` });
+        }
 
         const existing = await scriptService.getScriptById(Number(id));
         if (!existing) return reply.code(404).send({ error: '脚本不存在' });

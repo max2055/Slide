@@ -19,7 +19,7 @@ export interface ContextRequest { memoryScope?: MemoryScope; memory?: MemoryRetr
 
 export class ContextBuilder {
   private workspace: string;
-  private memoryStore: MemoryStore;
+  private memoryStore?: MemoryStore;
   private skillsLoader: SkillsLoader;
   private disabledSkills: Set<string>;
   private systemPrompt?: string;
@@ -41,7 +41,7 @@ export class ContextBuilder {
   ) {
     this.workspace = workspace;
     this.systemPrompt = options?.systemPrompt?.trim() || undefined;
-    this.memoryStore = options?.memoryStore ?? new MemoryStore(workspace);
+    this.memoryStore = options?.memoryStore;
     this.memoryRetrieval = options?.memoryRetrieval;
     this.legacyMemoryScope = options?.legacyMemoryScope;
     this.memoryLimits = retrievalLimits(options?.memoryRetrievalLimits);
@@ -85,6 +85,7 @@ export class ContextBuilder {
         if (request.memory) memory = request.memory;
         else if (this.memoryRetrieval) memory = await this.memoryRetrieval(request.memoryScope, userMessage);
         else if (this.legacyMemoryScope && scopeKey(this.legacyMemoryScope) === scopeKey(request.memoryScope)) {
+          this.memoryStore ??= new MemoryStore(this.workspace);
           memory = await this.memoryStore.retrieveLegacy(request.memoryScope, { text: userMessage }, this.memoryLimits);
         }
       } catch { memory = emptyRetrieval(this.memoryLimits, 'degraded', 'MEMORY_RETRIEVAL_FAILED'); }
