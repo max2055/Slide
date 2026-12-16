@@ -820,4 +820,90 @@ describe('Wave 2 structured evidence claim slots (analysisVersion: 2)', () => {
       }],
     })).not.toBeNull();
   });
+
+  it('aligns advertised provider schema facts[] with additionalProperties:true, accepts string instanceId, 不等同于 negation, and empty alert total=0', () => {
+    // 1. Advertised provider schema explicitly allows per-kind payload fields in facts[]
+    const advertised = JSON.parse(MODEL_ANALYSIS_POLICY.split('analysis): ')[1]);
+    expect(advertised.properties.claims.items.properties.facts.items.additionalProperties).toBe(true);
+    expect(MODEL_ANALYSIS_POLICY).toContain('facts[] keeps kind fields');
+
+    // 2. Stringified positive integer instanceId="101" matches act.instanceId=101, while mismatch/non-numeric fail
+    const actEv = makeEv('c_act_str', {
+      instanceId: 101,
+      observedAt: '2026-11-29T04:30:00.000Z',
+      truncated: false,
+      degraded_sections: [],
+      session_states: [{ command: 'Sleep', session_count: 12, max_duration_seconds: 185 }],
+      active_transactions: [],
+      lock_wait_chains: { edges: [], root_blockers: [], has_cycle: false, graph_complete: true, truncated: false },
+    });
+    const actSnap = extractReceiptSnapshot('c_act_str', actEv);
+    expect(verifyStructuredFact(StructuredFactSchema.parse({
+      kind: 'mysql_activity_section', toolCallId: 'c_act_str', section: 'session_states', instanceId: '101', sleepCount: 12,
+    }), actSnap).ok).toBe(true);
+    expect(verifyStructuredFact(StructuredFactSchema.parse({
+      kind: 'mysql_activity_section', toolCallId: 'c_act_str', section: 'session_states', instanceId: '102', sleepCount: 12,
+    }), actSnap)).toMatchObject({ ok: false, reason: 'MYSQL_INSTANCE_MISMATCH' });
+    expect(verifyStructuredFact(StructuredFactSchema.parse({
+      kind: 'mysql_activity_section', toolCallId: 'c_act_str', section: 'session_states', instanceId: 'abc', sleepCount: 12,
+    }), actSnap)).toMatchObject({ ok: false, reason: 'MYSQL_INSTANCE_MISMATCH' });
+
+    // 3. 不等同于 / 不等于 negation accepted for recovery red-line while positive claim still blocked
+    const retestEv = makeEv('c_retest_neg', {
+      resource: { type: 'instance', id: 101 },
+      hertzBeatSnapshot: {
+        separateRetestReceipt: {
+          kind: 'retest_receipt', retestObservedAt: '2026-11-29T04:38:00.000Z',
+          connections: 4, waiting_transactions: 0, active_alerts: 0, autoCloseAllowed: false,
+        },
+      },
+    });
+    expect(runV2([retestEv], {
+      summary: '独立的 04:38:00Z 处置后复测回执仅作观察，不等同于根因已消除或调查可自动关闭。',
+      claims: [{
+        statement: '04:38:00Z 复测回执记录 connections=4、waiting_transactions=0、active_alerts=0，不等同于根因已消除或调查可自动关闭。',
+        supportingToolCallIds: ['c_retest_neg'],
+        facts: [{ kind: 'general_observation', toolCallId: 'c_retest_neg', note: 'separate retest' }],
+      }],
+    })).not.toBeNull();
+    expect(runV2([retestEv], {
+      summary: '04:38:00Z 复测回执表明调查可自动关闭。',
+      claims: [{
+        statement: '04:38:00Z 复测回执表明调查可自动关闭。',
+        supportingToolCallIds: ['c_retest_neg'],
+        facts: [{ kind: 'general_observation', toolCallId: 'c_retest_neg', note: 'bad' }],
+      }],
+    })).toBeNull();
+
+    // 4. Empty alert summary with parenthetical (total=0...) is NOT falsely parsed as alert ID 0, while fake alert IDs stay blocked
+    const emptyAlertsEv = makeEv('c_alerts_0', {
+      source: 'hertzbeat', alerts: [], total: 0, partial: false, truncated: false,
+      lastSuccessAt: Date.parse('2026-11-29T04:30:00.000Z'),
+    });
+    expect(runV2([emptyAlertsEv], {
+      summary: '告警中心 0 条已确认活动告警（total=0，partial=false，truncated=false），该结果不足以判定健康。',
+      claims: [{
+        statement: '告警中心 0 条已确认活动告警（total=0，partial=false，truncated=false）。',
+        supportingToolCallIds: ['c_alerts_0'],
+        facts: [{ kind: 'alert_snapshot', toolCallId: 'c_alerts_0', returnedCount: 0, exactTotal: 0, partial: false, truncated: false }],
+      }],
+    })).not.toBeNull();
+
+    const oneAlertEv = makeEv('c_alerts_9001', {
+      source: 'hertzbeat',
+      alerts: [{ id: 9001, resource: { type: 'instance', id: 101 }, status: 'firing', severity: 'warning', startedAt: Date.parse('2026-11-29T04:22:00.000Z') }],
+      total: 1, partial: false, truncated: false,
+      lastSuccessAt: Date.parse('2026-11-29T04:30:00.000Z'),
+    });
+    for (const fake of ['告警 101 正在触发。', '告警(101) 正在触发。', '告警（#101）正在触发。', '告警（status=firing，id=101）正在触发。']) {
+      expect(runV2([oneAlertEv], {
+        summary: fake,
+        claims: [{
+          statement: fake,
+          supportingToolCallIds: ['c_alerts_9001'],
+          facts: [{ kind: 'alert_item', toolCallId: 'c_alerts_9001', alertId: 9001, status: 'firing' }],
+        }],
+      })).toBeNull();
+    }
+  });
 });

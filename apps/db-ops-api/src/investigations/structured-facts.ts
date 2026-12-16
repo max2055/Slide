@@ -366,7 +366,7 @@ const AlertItemFactSchema = tb.strictObject({
 const MysqlActivitySectionFactSchema = tb.strictObject({
   kind: tb.literal('mysql_activity_section'),
   toolCallId: refId,
-  instanceId: tb.number().optional(),
+  instanceId: alertIdInput.optional(),
   resource: shortStr.optional(),
   observedAt: timestampInput.optional(),
   section: tb.enum(MYSQL_SECTION_INPUT_ENUM),
@@ -419,10 +419,37 @@ export const StructuredFactSchema = tbUnion([
 
 export type StructuredFact = TbInfer<typeof StructuredFactSchema>;
 
-export const ProviderStructuredFactSchema = tb.object({
-  kind: tb.enum(FACT_KINDS),
-  toolCallId: tb.string().min(1).max(128),
-});
+class TbOpenFactStub extends TbSchema<{ kind: (typeof FACT_KINDS)[number]; toolCallId: string } & Record<string, unknown>> {
+  toTypeBox(): TSchema {
+    return Type.Unsafe({
+      type: 'object',
+      required: ['kind', 'toolCallId'],
+      additionalProperties: true,
+      properties: {
+        kind: { type: 'string', enum: [...FACT_KINDS] },
+        toolCallId: { type: 'string' },
+      },
+    });
+  }
+  _parse(
+    value: unknown,
+    path: Array<string | number>,
+  ): SafeParseResult<{ kind: (typeof FACT_KINDS)[number]; toolCallId: string } & Record<string, unknown>> {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return { success: false, error: new TypeBoxValidationError([{ path, message: 'Expected object' }]) };
+    }
+    const obj = value as Record<string, unknown>;
+    if (typeof obj.kind !== 'string' || !(FACT_KINDS as readonly string[]).includes(obj.kind)) {
+      return { success: false, error: new TypeBoxValidationError([{ path: [...path, 'kind'], message: 'Invalid fact kind' }]) };
+    }
+    if (typeof obj.toolCallId !== 'string' || obj.toolCallId.length < 1 || obj.toolCallId.length > 128) {
+      return { success: false, error: new TypeBoxValidationError([{ path: [...path, 'toolCallId'], message: 'Invalid toolCallId' }]) };
+    }
+    return { success: true, data: obj as { kind: (typeof FACT_KINDS)[number]; toolCallId: string } & Record<string, unknown> };
+  }
+}
+
+export const ProviderStructuredFactSchema = new TbOpenFactStub();
 
 // ============================================================================
 // Single-Receipt Ground Truth Extractor
@@ -1277,7 +1304,14 @@ export function verifyStructuredFact(
     case 'mysql_activity_section': {
       const act = receipt.mysqlActivity;
       if (!act) return { ok: false, reason: 'NOT_A_MYSQL_ACTIVITY_RECEIPT' };
-      if (fact.instanceId !== undefined && (act.instanceId === null || fact.instanceId !== act.instanceId)) return { ok: false, reason: 'MYSQL_INSTANCE_MISMATCH' };
+      if (fact.instanceId !== undefined) {
+        const parsedInstanceId = typeof fact.instanceId === 'number'
+          ? fact.instanceId
+          : (/^\d+$/.test(fact.instanceId.trim()) ? Number(fact.instanceId.trim()) : Number.NaN);
+        if (!Number.isSafeInteger(parsedInstanceId) || act.instanceId === null || parsedInstanceId !== act.instanceId) {
+          return { ok: false, reason: 'MYSQL_INSTANCE_MISMATCH' };
+        }
+      }
       if (fact.resource !== undefined) {
         const wanted = normalizeResourceRef(fact.resource);
         if (!wanted || !act.resourceKey || act.resourceKey !== wanted) return { ok: false, reason: 'MYSQL_RESOURCE_MISMATCH' };
@@ -1523,9 +1557,9 @@ const CLAUSE_SPLIT = /[，。；;\n!?！？]+/;
 const FAULT_CONJUNCT_SPLIT = /(?:并且|而且|但是|同时|然而|不过|(?<!不)但|(?<!尚)且|并(?!非|不是)|而(?!非|不是)|(?=(?:也|亦|均)(?:没有|无|未|不存在|不是|并非)))/;
 // Evidenced root-cause phrases ("根因为", "故障原因为") are ALLOWED in V2 when backed by verified facts (W2-P1-3).
 const UNVERIFIED_RECOVERY_AUTHORITY_RE = /(?:已确认.*(?:健康|正常|恢复)|已恢复正常|问题已彻底解决|根因已(?:彻底|永久)?消除|可自动关闭)/;
-const NEGATION_PREFIX_RE = /(?:不能|无法|不可|不得|未(?:能|证实|验证|确认)?|尚待|并非|不是|不代表|不意味|不足以|禁止|拒绝|切勿|不应|无权|不构成|仍需|尚不能|不判定|不确认|不宣称|不验证|不证明)/;
+const NEGATION_PREFIX_RE = /(?:不能|无法|不可|不得|未(?:能|证实|验证|确认)?|尚待|并非|不是|不代表|不意味|不等同于?|不等于|不足以|禁止|拒绝|切勿|不应|无权|不构成|仍需|尚不能|不判定|不确认|不宣称|不验证|不证明)/;
 
-const ALERT_ID_CLAIM_RE = /(?:(?:活跃|活动|已确认(?:的)?|HertzBeat\s*)?(?:告警|alert)(?:事件|记录|条目)?(?:(?:编号|号|ID)\s*(?:[:=：]|为|是)?|\s*[:：]\s*(?=[#iI编]))?)\s*(?:[(（][^()（）\d]{0,24})?(?:(?:id|ID|编号|号)\s*(?:[:=：]|为|是)?\s*|#)?(\d+)(?!\d|\s*(?:条|个|次|%|[-/:]|count\b|ms\b|s\b|秒|分钟|小时|天))/gi;
+const ALERT_ID_CLAIM_RE = /(?:(?:活跃|活动|已确认(?:的)?|HertzBeat\s*)?(?:告警|alert)(?:事件|记录|条目)?(?:(?:编号|号|ID)\s*(?:[:=：]|为|是)?|\s*[:：]\s*(?=[#iI编]))?)\s*(?:(?:[(（][^()（）\d]{0,24}(?:(?:id|ID|编号|号)\s*(?:[:=：]|为|是)?\s*|#)|[(（]\s*)|(?:(?:id|ID|编号|号)\s*(?:[:=：]|为|是)?\s*|#)?)(?<!\d)(\d+)(?!\d|\s*(?:条|个|次|%|[-/:]|count\b|ms\b|s\b|秒|分钟|小时|天))/gi;
 const ALERT_ID_PREFIX_RE = /(?<!\d)(\d+)\s*号\s*(?:活跃|活动|已确认(?:的)?)?告警/gi;
 const ALERT_ID_KEY_RE = /\balert_?id\s*(?:[:=：]|为|是)?\s*(\d+)(?!\d)/gi;
 const PROJECTION_META_KV_RE = /\b(inputPoints|validPoints|nullPoints|outputPoints|maxGapMs|leadingGapMs|trailingGapMs|receiptPointCount|previewPointCount)\s*(?:[:=：]|为|是)\s*(\d+(?:\.\d+)?)(?:\s*(?:ms|毫秒|个|条))?(?!\d)/gi;
