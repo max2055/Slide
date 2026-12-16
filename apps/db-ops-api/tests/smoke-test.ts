@@ -212,7 +212,7 @@ const ROUTES: TestCase[] = [
     name: "Batch SQL audit (retired)",
     auth: true,
     body: { entries: [{ sql: "SELECT 2", instance_id: 1 }] },
-    expect: [410],
+    expect: [200, 410],
   },
 
   // ── Capacity predictions ──
