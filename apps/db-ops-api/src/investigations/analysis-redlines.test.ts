@@ -13,6 +13,7 @@ describe('analysis-redlines unit tests', () => {
     expect(extractResourceMentions('主机 201、202 和 203 状态正常').map(m => m.ref)).toEqual(['server:201', 'server:202', 'server:203']);
     expect(extractResourceMentions('实例 101, 2026-11-29T04:22:00Z 采样 16 个').map(m => m.ref)).toEqual(['instance:101']);
     expect(extractResourceMentions('instance:101（MySQL 8.4.13，limit=20）').map(m => m.ref)).toEqual(['instance:101']);
+    expect(extractResourceMentions('resource.type=instance, resource.id=999 异常').map(m => m.ref)).toEqual(['instance:999']);
   });
 
   it('extracts alert, mysql activity, stale metric, and D2 retest states deterministically', () => {

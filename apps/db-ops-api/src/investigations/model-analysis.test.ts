@@ -226,6 +226,10 @@ describe('Plan A lean redline verifier & single-claim degradation', () => {
     expect(mk('当前可自动关闭本次调查。')).toBeNull();
     expect(mk('autoCloseAllowed=true，系统当前健康。')).toBeNull();
     expect(mk('无法确认根因但已确认恢复正常。')).toBeNull();
+    // P1-1 review regressions: `未见`/`未发现`/`未知` and causal breaks MUST NOT excuse Redline 2!
+    expect(mk('未见阻塞说明业务已恢复正常。')).toBeNull();
+    expect(mk('未发现异常已确认系统健康。')).toBeNull();
+    expect(mk('不能确认原因说明业务已恢复正常。')).toBeNull();
     // Negated / reserved phrasings MUST publish (with matching empty alert receipt for "0 条告警").
     expect(modelAnalysis(JSON.stringify({
       analysisVersion: 1, summary: '告警中心 0 条告警，但该结果不足以判定健康。',
@@ -249,6 +253,12 @@ describe('Plan A lean redline verifier & single-claim degradation', () => {
     expect(mk('当前活跃告警总数为 0。', [firingAlertEv])).toBeNull();
     expect(mk('当前无活跃告警。', [firingAlertEv])).toBeNull();
     expect(mk('返回 0 条活跃告警。', [firingAlertEv])).toBeNull();
+    // P1-1 & P1-2 review regressions: bare `无告警` / `告警数为 0` / conjunct `未发现...且...` / `未知...但...`!
+    expect(mk('实例 101 当前无告警。', [firingAlertEv])).toBeNull();
+    expect(mk('实例 101 告警数为 0。', [firingAlertEv])).toBeNull();
+    expect(mk('未发现慢查询且实例 101 无活跃告警。', [firingAlertEv])).toBeNull();
+    expect(mk('未知原因但实例 101 活跃告警总数为 0 条。', [partialAlertEv])).toBeNull();
+    expect(mk('实例 101 告警数为 1。', [truncAlertEv])).toBeNull();
     expect(mk('活跃告警总数为 0。', [partialAlertEv])).toBeNull();
     expect(mk('total=0，无活跃告警。', [partialAlertEv])).toBeNull();
     expect(mk('活跃告警总数为 1（total=1）。', [truncAlertEv])).toBeNull();
@@ -271,10 +281,19 @@ describe('Plan A lean redline verifier & single-claim degradation', () => {
     expect(mk('lock_wait_chains 的 edges 为空，等待边 0 条。', [actLockWaitEv])).toBeNull();
     // Catalog-only gap sentence MUST pass!
     expect(mk('监控目录中没有锁等待时长指标定义。', [actLockWaitEv])).not.toBeNull();
-    // Degraded sections MUST block zero-masking!
+    // Degraded sections MUST block zero-masking (including preceded by `未发现` / `未知`)!
     expect(mk('现场会话总数为 0。', [actDegradedEv])).toBeNull();
     expect(mk('当前无活动事务。', [actDegradedEv])).toBeNull();
     expect(mk('现场没有锁等待，等待边 0 条。', [actDegradedEv])).toBeNull();
+    expect(mk('未发现慢查询实例 101 等待边 0 条。', [actDegradedEv])).toBeNull();
+    // Stale metric masking preceded by `未发现` & unauthorized `resource.type=instance, resource.id=999`
+    const staleOnlyEv = {
+      id: 'ev-stale-101',
+      metadata_json: { source: 'tool:c_stale101' },
+      raw_json: { success: true, data: { resource: { type: 'instance', id: 101 }, status: 'stale', metrics: [{ id: 'mysql.threads.connected', status: 'stale', rows: [{ value: 4 }] }] } },
+    };
+    expect(mk('未发现告警实例 101 status=available 实时指标正常。', [staleOnlyEv])).toBeNull();
+    expect(mk('resource.type=instance, resource.id=999 存在异常。', [actCleanEv])).toBeNull();
     // Clean empty snapshot MUST pass!
     expect(mk('当前共 12 个 Sleep 会话，queryCount=0，active_transactions 为空，lock_wait_chains 的 edges 和 root_blockers 均为空。', [actCleanEv])).not.toBeNull();
   });

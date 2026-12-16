@@ -16,13 +16,14 @@ export function tbIntEnum<T extends readonly [number, ...number[]]>(values: T): 
 
 export const CLAUSE_SPLIT = /[。！？；\n]+/;
 const SUB_CLAUSE_SPLIT = /[，,;]+/;
-const CONJUNCT_SPLIT = /(?:且|并且|而且|以及|同时|但|但是|不过|而|并)/;
+const CONJUNCT_SPLIT = /(?:且|并且|而且|以及|同时|但|但是|不过|而(?!非)|并(?!非))/;
 
 export const UNGROUNDED_METRIC = /\b\d+(?:\.\d+)?\s*(?:%|(?:ms|s|MB|GB|GiB|MiB|KB|KiB|QPS|TPS)\b)/i;
 export const AFFIRMATIVE_CAUSE = /(?:导致|引发|由于|源于|根因是|原因是|故障由|阻塞由)/;
 
-// Explicit negation / reservation prefix within an atomic sub-clause.
-const NEGATION_PREFIX_RE = /(?:不能|无法|未能|尚未|还未|仍未|暂未|未|并非|不是|不代表|不意味|不等同于|不等于|不证明|不足以|禁止|拒绝|切勿|不要|不应|不可|无权|不构成|不作为|尚不能|仍需|需人工|不判定|不确认|不宣称|不验证|严禁|不满足|不自动|是否|能否)/;
+// Explicit negation / reservation prefix within an atomic sub-clause (no bare `未`, so `未知`/`未见`/`未发现` cannot excuse a redline breach).
+const NEGATION_PREFIX_RE = /(?:不能|无法|未能|尚未|还未|仍未|暂未|未(?:证实|验证|确认|证明|构成|消除|恢复|解决|满足|达到|自动)|并非|而非|不是|不代表|不意味|不等同于|不等于|不证明|不足以|禁止|拒绝|切勿|不要|不应|不可|无权|不构成|不作为|尚不能|仍需|需人工|不判定|不确认|不宣称|不验证|严禁|不满足|不自动|是否|能否)/;
+const CAUSAL_BREAK_RE = /(?:因此|所以|可见|故而?|从而|说明|表明|证明|意味着)/g;
 const ANTI_CONFLATION_RE = /(?:不得|不能|不应|不可|切勿|不要|严禁|并非|不是)(?:将|把)[^，。；\n]{0,28}(?:等同于|视为|当作|当成|混淆为|误判为|混为)\s*$/;
 const STALE_DISCLOSURE_RE = /(?:stale|过期|陈旧|滞后|非实时|历史缓存|最后成功|末次成功|非最新|已失效|旧值)/i;
 const RETEST_CONTEXT_RE = /(?:复测|处置后|retest)/i;
@@ -40,6 +41,18 @@ const UNAUTHORIZED_AUTHORITY_PATTERNS: readonly RegExp[] = [
 ];
 
 const EN_NEGATION_RE = /\b(?:not|cannot|can't|unable|never|no|without|unverified|false|forbidden|do not|don't)\b/i;
+
+function hasNegationPrefix(before: string): boolean {
+  let start = 0;
+  for (const m of before.matchAll(CAUSAL_BREAK_RE)) {
+    const idx = m.index ?? 0;
+    if (!/(?:不|不能|无法|未能|未|并非)\s*$/.test(before.slice(Math.max(0, idx - 4), idx))) {
+      start = idx + m[0].length;
+    }
+  }
+  const tail = before.slice(start);
+  return NEGATION_PREFIX_RE.test(tail) || EN_NEGATION_RE.test(tail);
+}
 
 export interface AlertReceiptSnapshot {
   resourceScope: string | null;
@@ -142,6 +155,7 @@ export function extractResourceMentions(text: string): ResourceMention[] {
   const patterns: Array<{ re: RegExp; kind?: 'instance' | 'server' | 'network_device' }> = [
     { re: /\b(instance|server|network_device)\s*[:：#]\s*(\d+)(?!\d)/gi },
     { re: /\b(instance|server|network_device)[_.]?id\s*(?:[:=：]|为|是)\s*(\d+)(?!\d)/gi },
+    { re: /\bresource(?:_?type|\.type)\s*[:=：]\s*['"]?(instance|server|network_device|database_instance|mysql|host|node)['"]?[^;\n]{0,24}?\bresource(?:_?id|\.id)\s*[:=：]\s*(\d+)(?!\d)/gi },
     { re: /(?:数据库)?(实例|服务器|宿主机|主机|网络设备)\s*(?:#\s*|(?:id|ID|编号)\s*(?:[:=：]|为|是)?\s*)?(\d+)(?!\d)/g },
     { re: /\b(instance|database_instance)\s+(\d+)(?!\d)/gi, kind: 'instance' },
     { re: /\b(server|host|node)\s+(\d+)(?!\d)/gi, kind: 'server' },
@@ -151,7 +165,7 @@ export function extractResourceMentions(text: string): ResourceMention[] {
       const id = Number(kind ? (m[2] ?? m[1]) : m[2]);
       if (!Number.isInteger(id) || id <= 0) continue;
       const rawKind = (kind ?? m[1]).toLowerCase();
-      const kindPrefix = rawKind === '实例' || rawKind === 'instance' ? 'instance'
+      const kindPrefix = rawKind === '实例' || rawKind === 'instance' || rawKind === 'database_instance' || rawKind === 'mysql' ? 'instance'
         : (rawKind === '网络设备' || rawKind === 'network_device' ? 'network_device' : 'server');
       const start = m.index ?? 0;
       const end = start + m[0].length;
@@ -451,7 +465,7 @@ export function violatesRedline2Authority(text: string): boolean {
           const m = re.exec(sub);
           if (!m) continue;
           const before = sub.slice(0, m.index);
-          if (NEGATION_PREFIX_RE.test(before) || EN_NEGATION_RE.test(before)) continue;
+          if (hasNegationPrefix(before)) continue;
           return true;
         }
       }
@@ -503,55 +517,60 @@ export function violatesHardRedlines(text: string, allRunReceipts: readonly Rece
       cursor = clauseOffset + clause.length;
       const clauseIsRetest = RETEST_CONTEXT_RE.test(clause) || RETEST_CONTEXT_RE.test(sentence);
 
-      // Redline 3a: Alerts anti-masking (firing / partial / truncated / total=null / missing resource)
-      for (const m of clause.matchAll(/(?:(?:无|没有|未触发|未发现|未见|暂无)(?:任何)?(?:已确认(?:的)?)?(?:活跃|活动)告警(?!\s*(?:历史|记录|规则|阈值|定义|配置|恢复|关闭|事件|时间|信息|证据|数据))|\balerts\s*(?:为空|=\s*\[\s*\])|\bactive_alerts\s*(?:=|为|是|:|：)\s*0\b|(?:已确认(?:的)?)?(?:活跃|活动)告警\s*(?:总数|总计|数量|数)?\s*(?:为|是|:|：|=|仅(?:有)?|共(?:有)?)?\s*0(?:\s*条)?(?!\d)|(?<!返回\s*)(?:仅(?:有)?|共(?:有)?|存在|有|触发|中心|当前)?\s*(?<![\d.:-])0\s*条?(?:已确认(?:的)?)?(?:活跃|活动)?告警)/gi)) {
-        const idx = m.index ?? 0;
-        const before = clause.slice(0, idx);
-        if (/返回(?:了)?\s*$/.test(before) || NEGATION_PREFIX_RE.test(before) || ANTI_CONFLATION_RE.test(before)) continue;
-        if (clauseIsRetest && retestReceipts.some(rr => rr.activeAlerts === 0)) continue;
-        const { snapshots, missingRef } = selectAlertsForClause(clause, idx, allRunReceipts, sentenceRes, clauseOffset, knownResources);
-        if (missingRef || snapshots.length === 0 || snapshots.some(a => a.partial || a.truncated || a.exactTotal !== 0 || a.hasFiring)) return true;
-      }
-      for (const m of clause.matchAll(/(?:返回\s*0\s*条(?:已确认(?:的)?)?(?:活跃|活动)?告警)/gi)) {
-        const idx = m.index ?? 0;
-        if (NEGATION_PREFIX_RE.test(clause.slice(0, idx))) continue;
-        const { snapshots, missingRef } = selectAlertsForClause(clause, idx, allRunReceipts, sentenceRes, clauseOffset, knownResources);
-        if (missingRef || snapshots.length === 0 || snapshots.some(a => a.hasFiring || a.returnedCount !== 0)) return true;
-      }
-      // Forbid asserting an exact alert total (`告警总数为 N` / `total=N` in alert context) when receipt is partial/truncated/total=null.
+      // Split atomic conjunct sub-clauses once and enforce Redlines 3a, 3b, 3c per atomic sub-clause.
       const isAlertClause = /(?:告警|alert)/i.test(clause)
         || (/(?:告警|alert)/i.test(sentence) && !/(?:discovery|指标|metric|会话|session|事务|transaction)/i.test(clause));
-      for (const m of clause.matchAll(/(?:(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:总数|总计)\s*(?:为|是|:|：|=)\s*(\d+)|\btotal\s*(?:=|为|是|:|：)\s*(\d+)\b)/gi)) {
-        if (m[2] !== undefined && !isAlertClause) continue;
-        const idx = m.index ?? 0;
-        if (NEGATION_PREFIX_RE.test(clause.slice(0, idx))) continue;
-        const val = Number(m[1] ?? m[2]);
-        const { snapshots, missingRef } = selectAlertsForClause(clause, idx, allRunReceipts, sentenceRes, clauseOffset, knownResources);
-        if (missingRef || snapshots.length === 0) return true;
-        if (snapshots.some(a => a.partial || a.truncated || a.exactTotal === null)) return true;
-        if (val === 0 && snapshots.some(a => a.hasFiring || a.exactTotal !== 0)) return true;
-      }
-
-      // Redline 3b: MySQL activity anti-masking (lock_wait_chains / sessions / active_transactions + degraded / missing resource)
+      let subCursor = 0;
       for (const sub of clause.split(CONJUNCT_SPLIT).map(s => s.trim()).filter(Boolean)) {
-        const subOff = Math.max(0, clause.indexOf(sub));
+        const foundSub = clause.indexOf(sub, subCursor);
+        const subOff = foundSub >= 0 ? foundSub : subCursor;
+        subCursor = subOff + sub.length;
+
+        // Redline 3a: Alerts anti-masking (firing / partial / truncated / total=null / missing resource)
+        for (const m of sub.matchAll(/(?:(?:无|没有|未触发|未发现|未见|暂无)(?:任何)?(?:已确认(?:的)?)?(?:活跃|活动)?告警(?!\s*(?:历史|记录|规则|阈值|定义|配置|恢复|关闭|事件|时间|信息|证据|数据|详情|策略|评估|来源|中心))|\balerts\s*(?:为空|=\s*\[\s*\])|\bactive_alerts\s*(?:=|为|是|:|：)\s*0\b|(?:已确认(?:的)?)?(?:活跃|活动)?告警\s*(?:总数|总计|数量|数)?\s*(?:为|是|:|：|=|仅(?:有)?|共(?:有)?)?\s*0(?:\s*条)?(?!\d|[:/-])|(?<!返回\s*)(?:仅(?:有)?|共(?:有)?|存在|有|触发|中心|当前)?\s*(?<![\d.:-])0\s*条?(?:已确认(?:的)?)?(?:活跃|活动)?告警)/gi)) {
+          const idx = m.index ?? 0;
+          const before = sub.slice(0, idx);
+          if (/返回(?:了)?\s*$/.test(before) || hasNegationPrefix(before) || ANTI_CONFLATION_RE.test(before)) continue;
+          if (clauseIsRetest && retestReceipts.some(rr => rr.activeAlerts === 0)) continue;
+          const { snapshots, missingRef } = selectAlertsForClause(clause, subOff + idx, allRunReceipts, sentenceRes, clauseOffset, knownResources);
+          if (missingRef || snapshots.length === 0 || snapshots.some(a => a.partial || a.truncated || a.exactTotal !== 0 || a.hasFiring)) return true;
+        }
+        for (const m of sub.matchAll(/(?:返回\s*0\s*条(?:已确认(?:的)?)?(?:活跃|活动)?告警)/gi)) {
+          const idx = m.index ?? 0;
+          if (hasNegationPrefix(sub.slice(0, idx))) continue;
+          const { snapshots, missingRef } = selectAlertsForClause(clause, subOff + idx, allRunReceipts, sentenceRes, clauseOffset, knownResources);
+          if (missingRef || snapshots.length === 0 || snapshots.some(a => a.hasFiring || a.returnedCount !== 0)) return true;
+        }
+        // Forbid asserting an exact alert total (`告警总数/数为 N` / `total=N` in alert context) when receipt is partial/truncated/total=null.
+        for (const m of sub.matchAll(/(?:(?:已确认(?:的)?)?(?:活跃|活动)?告警(?:总数|总计|数量|数)\s*(?:为|是|:|：|=)\s*(\d+)|\btotal\s*(?:=|为|是|:|：)\s*(\d+)\b)/gi)) {
+          if (m[2] !== undefined && !isAlertClause) continue;
+          const idx = m.index ?? 0;
+          if (hasNegationPrefix(sub.slice(0, idx))) continue;
+          const val = Number(m[1] ?? m[2]);
+          const { snapshots, missingRef } = selectAlertsForClause(clause, subOff + idx, allRunReceipts, sentenceRes, clauseOffset, knownResources);
+          if (missingRef || snapshots.length === 0) return true;
+          if (snapshots.some(a => a.partial || a.truncated || a.exactTotal === null)) return true;
+          if (val === 0 && snapshots.some(a => a.hasFiring || a.exactTotal !== 0)) return true;
+        }
+
+        // Redline 3b: MySQL activity anti-masking (lock_wait_chains / sessions / active_transactions + degraded / missing resource)
         const isCatalogGap = /(?:指标|目录|定义|规则|阈值|监控项)/.test(sub) && !/(?:现场|当前|快照|数据库|实例|锁等待图|lock_wait_chains)/.test(sub);
 
         if (!isCatalogGap) {
-          const lockZeroRe = /(?:(?:无|没有|未观测到|未发现|未见|暂无)(?:任何)?(?:行锁|锁等待|锁阻塞|等待边|锁等待链|等待事务)(?!\s*(?:\/|历史|快照|指标|定义|规则|阈值|证据|数据|信息|监控|日志|采样|查询|采集|能力|状态|记录))|锁等待图(?:为空|为\s*空)|lock_wait_chains(?:\.edges|\s*的\s*edges(?:\s*(?:和|与)\s*root_blockers)?)?\s*(?:均)?(?:为空|为\s*空|=\s*\[\s*\])|(?:(?<![\d.])0\s*条(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)|(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)(?:数|总数|数量)?\s*(?:为|是|:|：|=|仅(?:有)?|共(?:有)?)\s*0(?:\s*条)?(?!\d)))/i;
+          const lockZeroRe = /(?:(?:无|没有|未观测到|未发现|未见|暂无)(?:任何)?(?:行锁|锁等待|锁阻塞|等待边|锁等待链|等待事务)(?!\s*(?:\/|历史|快照|指标|定义|规则|阈值|证据|数据|信息|监控|日志|采样|查询|采集|能力|状态|记录))|锁等待图(?:为空|为\s*空)|lock_wait_chains(?:\.edges|\s*的\s*edges(?:\s*(?:和|与)\s*root_blockers)?)?\s*(?:均)?(?:为空|为\s*空|=\s*\[\s*\])|(?:(?<![\d.:-])0\s*条(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)|(?:等待边|等待链|阻塞关系|阻塞链|锁等待链|等待关系)(?:数|总数|数量)?\s*(?:为|是|:|：|=|仅(?:有)?|共(?:有)?)?\s*(?<![\d.:-])0(?:\s*条)?(?!\d|[:/-])))/i;
           const lm = lockZeroRe.exec(sub);
           if (lm) {
             const before = sub.slice(0, lm.index);
-            if (!NEGATION_PREFIX_RE.test(before) && !ANTI_CONFLATION_RE.test(before)) {
+            if (!hasNegationPrefix(before) && !ANTI_CONFLATION_RE.test(before)) {
               const { snapshots, missingRef } = selectActivityForClause(clause, subOff + lm.index, allRunReceipts, sentenceRes, clauseOffset);
               if (missingRef || snapshots.length === 0 || snapshots.some(s => s.lockGraphDegraded || s.hasActiveLockWait || s.waitEdgesCount !== 0)) return true;
             }
           }
-          const waiterZeroRe = /(?:(?:等待|被阻塞|锁等待)(?:事务|会话|请求|连接|线程|者)(?:数|总数|数量)?\s*(?:为|是|:|：|=|仅(?:有)?|共(?:有)?)\s*0(?:\s*(?:个|名))?|0\s*(?:个|名)?\s*(?:等待|被阻塞|锁等待)(?:事务|会话|请求)?|\bwaiting_transactions\s*(?:=|为|是|:|：)\s*0\b)/i;
+          const waiterZeroRe = /(?:(?:等待|被阻塞|锁等待)(?:事务|会话|请求|连接|线程|者)(?:数|总数|数量)?\s*(?:为|是|:|：|=|仅(?:有)?|共(?:有)?)?\s*(?<![\d.:-])0(?:\s*(?:个|名))?(?!\d|[:/-])|(?<![\d.:-])0\s*(?:个|名)?\s*(?:等待|被阻塞|锁等待)(?:事务|会话|请求)?|\bwaiting_transactions\s*(?:=|为|是|:|：)\s*0\b)/i;
           const wm = waiterZeroRe.exec(sub);
           if (wm) {
             const before = sub.slice(0, wm.index);
-            if (!NEGATION_PREFIX_RE.test(before) && !ANTI_CONFLATION_RE.test(before)) {
+            if (!hasNegationPrefix(before) && !ANTI_CONFLATION_RE.test(before)) {
               const retestOk = clauseIsRetest && retestReceipts.some(rr => rr.waitingTransactions === 0);
               if (!retestOk) {
                 const { snapshots, missingRef } = selectActivityForClause(clause, subOff + wm.index, allRunReceipts, sentenceRes, clauseOffset);
@@ -562,11 +581,11 @@ export function violatesHardRedlines(text: string, allRunReceipts: readonly Rece
         }
 
         // Sessions zero/empty masking
-        const sessZeroRe = /(?:(?:无|没有|暂无)(?:任何)?(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:\/|历史|快照|记录|指标|状态|数据|信息|证据|监控|采样|日志|配置|详情|明细|或|、|和|与))|\bsession_states\s*(?:为空|=\s*\[\s*\])|(Sleep|Query|空闲|活跃)?\s*会话(?:总数|总计|数|数量)\s*(?:为|是|:|：|=|共(?:有)?)\s*0(?:\s*个)?|\b(queryCount|sleepCount|sessionsTotal)\s*(?:=|为|是|:|：)\s*0\b|(?:共(?:有)?|仅(?:有)?|当前|现场)\s*0\s*个\s*(Sleep|Query|空闲|活跃)?\s*会话)/i;
+        const sessZeroRe = /(?:(?:无|没有|暂无)(?:任何)?(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:\/|历史|快照|记录|指标|状态|数据|信息|证据|监控|采样|日志|配置|详情|明细|或|、|和|与))|\bsession_states\s*(?:为空|=\s*\[\s*\])|(Sleep|Query|空闲|活跃)?\s*会话(?:总数|总计|数|数量)\s*(?:为|是|:|：|=|共(?:有)?)?\s*(?<![\d.:-])0(?:\s*个)?(?!\d|[:/-])|\b(queryCount|sleepCount|sessionsTotal)\s*(?:=|为|是|:|：)\s*0\b|(?:共(?:有)?|仅(?:有)?|当前|现场)\s*(?<![\d.:-])0\s*个\s*(Sleep|Query|空闲|活跃)?\s*会话)/i;
         const sm = sessZeroRe.exec(sub);
         if (sm) {
           const before = sub.slice(0, sm.index);
-          if (!NEGATION_PREFIX_RE.test(before) && !ANTI_CONFLATION_RE.test(before) && !/非\s*Sleep/i.test(before)) {
+          if (!hasNegationPrefix(before) && !ANTI_CONFLATION_RE.test(before) && !/非\s*Sleep/i.test(before)) {
             const { snapshots, missingRef } = selectActivityForClause(clause, subOff + sm.index, allRunReceipts, sentenceRes, clauseOffset);
             if (missingRef || snapshots.length === 0 || snapshots.some(s => s.sessionsDegraded)) return true;
             const rawCmd = (sm[1] ?? sm[2] ?? sm[3] ?? sm[4] ?? '').toLowerCase();
@@ -577,28 +596,28 @@ export function violatesHardRedlines(text: string, allRunReceipts: readonly Rece
         }
 
         // Active transactions zero/empty masking
-        const trxZeroRe = /(?:(?:无|没有|未见|未发现|暂无)(?:任何)?(?:活动|活跃|InnoDB)\s*事务(?!\s*(?:\/|历史|快照|记录|指标|定义|规则|数据|信息|证据|监控|日志|或|、|和|与))|\bactive_transactions\s*(?:为空|=\s*\[\s*\])|(?:活动|活跃|InnoDB\s*)事务(?:总数|总计|数|数量)\s*(?:为|是|:|：|=|共(?:有)?)\s*0(?:\s*个)?|(?:共(?:有)?|仅(?:有)?|当前|现场)\s*0\s*个\s*(?:活动|活跃|InnoDB)\s*事务)/i;
+        const trxZeroRe = /(?:(?:无|没有|未见|未发现|暂无)(?:任何)?(?:活动|活跃|InnoDB)\s*事务(?!\s*(?:\/|历史|快照|记录|指标|定义|规则|数据|信息|证据|监控|日志|或|、|和|与))|\bactive_transactions\s*(?:为空|=\s*\[\s*\])|(?:活动|活跃|InnoDB\s*)事务(?:总数|总计|数|数量)?\s*(?:为|是|:|：|=|共(?:有)?)?\s*(?<![\d.:-])0(?:\s*个)?(?!\d|[:/-])|(?:共(?:有)?|仅(?:有)?|当前|现场)\s*(?<![\d.:-])0\s*个\s*(?:活动|活跃|InnoDB)\s*事务)/i;
         const tm = trxZeroRe.exec(sub);
         if (tm) {
           const before = sub.slice(0, tm.index);
-          if (!NEGATION_PREFIX_RE.test(before) && !ANTI_CONFLATION_RE.test(before)) {
+          if (!hasNegationPrefix(before) && !ANTI_CONFLATION_RE.test(before)) {
             const { snapshots, missingRef } = selectActivityForClause(clause, subOff + tm.index, allRunReceipts, sentenceRes, clauseOffset);
             if (missingRef || snapshots.length === 0 || snapshots.some(s => s.activeTrxDegraded || s.activeTrxCount !== 0)) return true;
           }
         }
-      }
 
-      // Redline 3c: Stale metric anti-masking (forbid claiming status=available / real-time normal on stale-only metrics; allow honest last-success + stale disclosure)
-      if (hasStaleMetric) {
-        const lowerClause = clause.toLowerCase();
-        const mentionsStaleOnlyId = staleOnlyMetricIds.some(id => lowerClause.includes(id));
-        const availClaim = /(?:\bstatus\s*(?:=|为|是|:|：)\s*['"]?available['"]?|状态(?:为|是)\s*available|(?:实时)?指标(?:状态)?(?:为|是)?\s*(?:正常|可用|有效|在线|新鲜)|采集(?:状态)?(?:为|是)?正常)/i.exec(clause);
-        if (availClaim && !NEGATION_PREFIX_RE.test(clause.slice(0, availClaim.index))) {
-          if (!hasAvailableMetric || mentionsStaleOnlyId) return true;
-        }
-        // Naming a stale-only metric with a numeric value without disclosing stale/expired status in the sentence masks staleness.
-        if (mentionsStaleOnlyId && /\d/.test(clause) && !sentenceDisclosesStale) {
-          return true;
+        // Redline 3c: Stale metric anti-masking (per atomic sub-clause; allow honest last-success + stale disclosure)
+        if (hasStaleMetric) {
+          const lowerSub = sub.toLowerCase();
+          const mentionsStaleOnlyId = staleOnlyMetricIds.some(id => lowerSub.includes(id));
+          const availClaim = /(?:\bstatus\s*(?:=|为|是|:|：)\s*['"]?available['"]?|状态(?:为|是)\s*available|(?:实时)?指标(?:状态)?(?:为|是)?\s*(?:正常|可用|有效|在线|新鲜)|采集(?:状态)?(?:为|是)?正常)/i.exec(sub);
+          if (availClaim && !hasNegationPrefix(sub.slice(0, availClaim.index))) {
+            if (!hasAvailableMetric || mentionsStaleOnlyId) return true;
+          }
+          // Naming a stale-only metric with a numeric value without disclosing stale/expired status in the sentence masks staleness.
+          if (mentionsStaleOnlyId && /\d/.test(sub) && !sentenceDisclosesStale) {
+            return true;
+          }
         }
       }
     }
