@@ -45,6 +45,7 @@ export class WorkbenchActiveAlerts extends LitElement {
   @property({ type: Boolean }) canInvestigate = false;
 
   @state() private page?: HertzBeatEventPage;
+  @state() private lastLoadedAt: string | null = null;
   @state() private loading = false;
   @state() private error = '';
   @state() private accessDenied = false;
@@ -112,6 +113,7 @@ export class WorkbenchActiveAlerts extends LitElement {
     this.loading = false;
     this.launchingKey = '';
     this.page = undefined;
+    this.lastLoadedAt = null;
     this.error = '';
     this.launchError = '';
   };
@@ -130,12 +132,16 @@ export class WorkbenchActiveAlerts extends LitElement {
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
       const page = await readHertzBeatEventPage({ kind: 'alert', status: 'open' }, MAX_RECENT_ALERTS, 0, signal);
-      if (current()) this.page = page;
+      if (current()) {
+        this.page = page;
+        this.lastLoadedAt = new Date().toISOString();
+      }
     } catch (error) {
       if (!current() || controller.signal.aborted) return;
       const status = (error as { status?: number })?.status;
       if (status === 401 || status === 403) {
         this.page = undefined;
+        this.lastLoadedAt = null;
         this.accessDenied = true;
         this.error = '当前账号无权读取实时告警或访问权限已变更。';
       } else {
@@ -227,13 +233,38 @@ export class WorkbenchActiveAlerts extends LitElement {
     const page = this.page;
     const items = page?.items ?? [];
     const syncNotice = hertzBeatSyncNotice(page);
+    const hasUnknownEmpty = Boolean(
+      page?.enabled && items.length === 0 && (
+        page.upstreamStatus === 'unavailable'
+        || page.upstreamStatus === 'stale'
+        || page.scanStatus === 'unavailable'
+        || Boolean(this.error)
+      ),
+    );
+    const hasIncompleteEmpty = Boolean(page?.enabled && items.length === 0 && !hasUnknownEmpty && page.scanStatus === 'incomplete');
+    const hasMore = Boolean(page && (page.nextOffset !== null || (typeof page.total === 'number' && page.total > items.length)));
+    const countLabel = page && typeof page.total === 'number' && page.total > items.length
+      ? String(page.total)
+      : hasMore
+        ? `${items.length}+`
+        : String(items.length);
+    const staleSnapshotTime = page?.lastSuccessAt
+      ? displayTime(new Date(page.lastSuccessAt).toISOString())
+      : (this.lastLoadedAt ? displayTime(this.lastLoadedAt) : null);
+    const errorNotice = this.error && page && !this.accessDenied
+      ? `${this.error} 以下为最后成功采集的过期快照${staleSnapshotTime ? `（${staleSnapshotTime}）` : ''}，不能代表当前实际告警状态。`
+      : this.error;
     return html`
       <app-card class="alerts-card">
         <div slot="header" class="alerts-header">
           <div class="alerts-title">
             <span>近期活跃告警</span>
             ${page?.enabled
-              ? html`<app-badge variant=${items.length > 0 ? 'warn' : 'muted'}>${items.length}</app-badge>`
+              ? hasUnknownEmpty
+                ? html`<app-badge variant="warn">待核对</app-badge>`
+                : hasIncompleteEmpty
+                  ? html`<app-badge variant="warn">扫描中</app-badge>`
+                  : html`<app-badge variant=${items.length > 0 ? 'warn' : 'muted'}>${countLabel}</app-badge>`
               : page?.enabled === false
                 ? html`<app-badge variant="muted">未启用</app-badge>`
                 : nothing}
@@ -244,7 +275,7 @@ export class WorkbenchActiveAlerts extends LitElement {
               @click=${() => void this.load()}>刷新</button>
           </div>
         </div>
-        ${this.error ? html`<div class="alerts-notice"><app-notice role="alert" severity="warning">${this.error}</app-notice></div>` : nothing}
+        ${errorNotice ? html`<div class="alerts-notice"><app-notice role="alert" severity="warning">${errorNotice}</app-notice></div>` : nothing}
         ${this.launchError ? html`<div class="alerts-notice"><app-notice role="alert" severity="warning">${this.launchError}</app-notice></div>` : nothing}
         ${syncNotice ? html`<div class="alerts-notice"><app-notice severity="warning">${syncNotice}</app-notice></div>` : nothing}
         ${this.loading && !page ? html`<p class="alerts-status" role="status">正在读取实时活跃告警…</p>`
@@ -253,7 +284,10 @@ export class WorkbenchActiveAlerts extends LitElement {
               ${items.map(item => this.renderRow(item))}
             </div>`
           : !this.error && !this.accessDenied && page ? html`
-              <app-empty-state title="暂无活跃告警" description=${page.upstreamStatus === 'fresh' ? '当前监控同步窗口内没有未恢复告警。' : '当前列表未返回活跃告警，上游状态仍待核对。'}></app-empty-state>
+              <app-empty-state
+                title=${hasUnknownEmpty ? '实时告警状态待核对' : hasIncompleteEmpty ? '实时告警扫描中' : '暂无活跃告警'}
+                description=${page.upstreamStatus === 'fresh' && !hasUnknownEmpty && !hasIncompleteEmpty ? '当前监控同步窗口内没有未恢复告警。' : '当前列表未返回活跃告警，上游状态仍待核对。'}
+              ></app-empty-state>
             ` : nothing}
       </app-card>
     `;

@@ -181,10 +181,17 @@ export class InvestigationWorkflowView extends LitElement {
   }
   render(){const locked=this.busy||!!this.pending||this.readonly||this.accessWithdrawn||this.data?.canOperate===false||this.active,d=this.data;
     const canConfirmRecovered = !this.readonly && !this.active && !this.accessWithdrawn && this.data?.canOperate !== false;
-    const latestRecoveredReceipt = d?.receipts.find(r =>
-      r.kind === 'retest' && r.conclusion === 'recovered' && Boolean(r.evidenceId) && Boolean(r.from) && Boolean(r.to)
-      && (!d.scopeVersion || !r.scopeVersion || r.scopeVersion === d.scopeVersion),
-    );
+    // Only the latest retest receipt on the current scopeVersion can authorize recovery confirm-close
+    // (never skip a newer not_improved / insufficient_evidence receipt to surface a stale recovered one).
+    const latestRetestReceipt = d?.receipts.find(r => r.kind === 'retest');
+    const latestRecoveredReceipt = latestRetestReceipt
+      && latestRetestReceipt.conclusion === 'recovered'
+      && Boolean(latestRetestReceipt.evidenceId)
+      && Boolean(latestRetestReceipt.from)
+      && Boolean(latestRetestReceipt.to)
+      && (!d?.scopeVersion || !latestRetestReceipt.scopeVersion || latestRetestReceipt.scopeVersion === d.scopeVersion)
+      ? latestRetestReceipt
+      : undefined;
     const hasEditableScope = Boolean(d && (d.suggestions.length > 0 || d.resources.some(r => r.role !== 'primary') || this.pending?.kind === 'scope'));
     return html`<app-card>
       <span slot="header">关联范围与无行动复测</span>
@@ -277,7 +284,7 @@ export class InvestigationWorkflowView extends LitElement {
             </div>
           ` : nothing}
           ${d.receipts.length?d.receipts.map(r=>{
-            const canUseReceipt = canConfirmRecovered && r.kind === 'retest' && r.conclusion === 'recovered' && Boolean(r.evidenceId) && Boolean(r.from) && Boolean(r.to);
+            const canUseReceipt = Boolean(canConfirmRecovered && latestRecoveredReceipt && r.id === latestRecoveredReceipt.id);
             return html`<details class="wf-receipt"><summary>${r.kind==='scope'?'范围确认':`${labels[r.conclusion as keyof typeof labels]??'待核对'}（观测结论，人工确认另记）`} · 调查 V${r.version} · ${displayTime(r.createdAt)}</summary><p>${r.from&&r.to?`${displayTime(r.from)} — ${displayTime(r.to)} · `:''}${r.observations?.length??0} 条观测</p>${r.kind==='retest'?html`<div class="wf-receipt-meta">
             ${r.disposalOperationId?html`<span>处置操作：${r.disposalOperationId}</span>`:html`<span>处置操作：未绑定</span>`}
             ${r.recoveryCriterion?.operator!==undefined&&r.recoveryCriterion?.threshold!==undefined?html`<span>判据：${operatorLabels[r.recoveryCriterion.operator]??r.recoveryCriterion.operator} ${r.recoveryCriterion.threshold}（来源：${r.recoveryCriterion.source==='operator_confirmed'?'操作员确认':'规则'}${r.recoveryCriterion.confirmedBy?` #${r.recoveryCriterion.confirmedBy}`:''}）</span>`:nothing}

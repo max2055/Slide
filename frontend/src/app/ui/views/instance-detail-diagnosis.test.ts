@@ -124,12 +124,13 @@ describe('Instance detail one-click diagnosis (POST /api/investigations)', () =>
     expect(body).not.toHaveProperty('start_execution');
   });
 
-  it('prevents double-click submission while request is in flight and uses unique Idempotency-Key per attempt', async () => {
+  it('prevents double-click submission while in flight and reuses Idempotency-Key across ambiguous 503/network retries', async () => {
     const el = await createMountedPage(42, 'orders-mysql');
 
     let resolveFirst!: (res: Response) => void;
     authFetch
       .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFirst = resolve; }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
       .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' }), { status: 202 }));
 
     const btn = diagnosisButton(el);
@@ -144,7 +145,7 @@ describe('Instance detail one-click diagnosis (POST /api/investigations)', () =>
     await el._startDiagnosis();
     expect(authFetch).toHaveBeenCalledTimes(1);
 
-    // First request fails -> re-enables button and allows a second distinct attempt.
+    // First request returns 503 (ambiguous outcome) -> re-enables button and retains Idempotency-Key for safe retry.
     resolveFirst(new Response(JSON.stringify({ error: 'INVESTIGATION_QUEUE_UNAVAILABLE' }), { status: 503 }));
     await vi.waitFor(() => expect(el.diagnosisSubmitting).toBe(false));
     await el.updateComplete;
@@ -153,16 +154,30 @@ describe('Instance detail one-click diagnosis (POST /api/investigations)', () =>
     expect(showToast).toHaveBeenCalledWith(expect.stringContaining('调查服务暂不可用'), 'error');
     expect(el.shadowRoot.querySelector('.rd-actions [role="alert"]')?.textContent).toContain('调查服务暂不可用');
 
-    // Second attempt succeeds with a distinct Idempotency-Key.
+    // Second attempt hits network error -> still retains the exact Idempotency-Key.
+    btn.click();
+    await vi.waitFor(() => expect(el.diagnosisSubmitting).toBe(false));
+    expect(authFetch).toHaveBeenCalledTimes(2);
+
+    // Third attempt succeeds with the SAME Idempotency-Key so the backend deduplicates any prior acceptance.
     btn.click();
     await vi.waitFor(() => expect(new URLSearchParams(location.search).get('investigation')).toBe('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'));
-    expect(authFetch).toHaveBeenCalledTimes(2);
+    expect(authFetch).toHaveBeenCalledTimes(3);
     const key1 = authFetch.mock.calls[0][1].headers['Idempotency-Key'];
     const key2 = authFetch.mock.calls[1][1].headers['Idempotency-Key'];
-    expect(key1).not.toBe(key2);
+    const key3 = authFetch.mock.calls[2][1].headers['Idempotency-Key'];
+    expect(key2).toBe(key1);
+    expect(key3).toBe(key1);
+
+    // After confirmed success, a new click rotates to a distinct Idempotency-Key.
+    authFetch.mockResolvedValueOnce(new Response(JSON.stringify({ id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff' }), { status: 202 }));
+    btn.click();
+    await vi.waitFor(() => expect(new URLSearchParams(location.search).get('investigation')).toBe('bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'));
+    const key4 = authFetch.mock.calls[3][1].headers['Idempotency-Key'];
+    expect(key4).not.toBe(key1);
   });
 
-  it('shows honest error toast and inline alert on API/network failure without opening instance-diagnosis-modal', async () => {
+  it('shows honest error toast and rotates Idempotency-Key after definite 403 client rejection', async () => {
     const el = await createMountedPage(7, 'pg-analytics');
 
     authFetch.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'INVESTIGATION_OPERATION_FORBIDDEN' }), { status: 403 }));
@@ -175,13 +190,16 @@ describe('Instance detail one-click diagnosis (POST /api/investigations)', () =>
     expect(el.shadowRoot.querySelector('.rd-actions [role="alert"]')?.textContent).toContain('当前用户没有调查操作权限');
     expect(location.pathname).toBe('/instance-detail');
 
-    // Missing investigation id in 202 payload must not navigate to /workbench?investigation=undefined.
+    // Missing investigation id in 202 payload must not navigate to /workbench?investigation=undefined;
+    // because the prior failure was definite 403, this attempt uses a fresh Idempotency-Key.
     authFetch.mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 202 }));
     diagnosisButton(el).click();
     await vi.waitFor(() => expect(showToast).toHaveBeenCalledTimes(2));
     expect(el.showDiagnosisModal).toBe(false);
     expect(location.pathname).toBe('/instance-detail');
     expect(showToast).toHaveBeenLastCalledWith(expect.stringContaining('未返回调查标识'), 'error');
+    const keyAfter403 = authFetch.mock.calls[1][1].headers['Idempotency-Key'];
+    expect(keyAfter403).not.toBe(authFetch.mock.calls[0][1].headers['Idempotency-Key']);
   });
 
   it('generates a valid fallback Idempotency-Key when crypto.randomUUID is unavailable', () => {

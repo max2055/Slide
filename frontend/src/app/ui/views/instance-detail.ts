@@ -213,7 +213,7 @@ export class InstanceDetailPage extends LitElement {
     this.capacityLoading = false; this.capacityError = '';
     this.diagnosisHistoryLoading = false; this.diagnosisHistoryError = '';
     this.capacity = null;
-    this.diagnosisSubmitting = false; this.diagnosisStartError = '';
+    this.diagnosisSubmitting = false; this.diagnosisStartError = ''; this._pendingDiagnosisKey = null;
     this._stopDiagnosisPolling(); this.diagnosisHistory = []; this.diagnosisResult = null;
     this.diagnosisStatus = 'idle'; this.diagnosisError = null;
     this.activeDiagnosisRecord = null; this.diagnosisExecutionTrace = null; this.showDiagnosisModal = false;
@@ -235,6 +235,7 @@ export class InstanceDetailPage extends LitElement {
   private readonly QUERY_MAX_AGE = 60_000;
   @state() private diagnosisSubmitting = false;
   @state() private diagnosisStartError = '';
+  private _pendingDiagnosisKey: { instanceId: number; key: string } | null = null;
   @state() private diagnosisStatus: "idle"|"running"|"completed"|"failed"|"unknown"|"pending_confirmation" = "idle";
   @state() private diagnosisTaskId: number | null = null;
   @state() private diagnosisChecking = false;
@@ -608,13 +609,17 @@ export class InstanceDetailPage extends LitElement {
     const current = () => version === this.contextVersion && instanceId === this.instanceId;
     this.diagnosisSubmitting = true;
     this.diagnosisStartError = "";
+    const idempotencyKey = this._pendingDiagnosisKey?.instanceId === instanceId
+      ? this._pendingDiagnosisKey.key
+      : this._createIdempotencyKey();
+    this._pendingDiagnosisKey = { instanceId, key: idempotencyKey };
     try {
       const label = this.instance?.name || `实例 #${instanceId}`;
       const res = await authFetch("/api/investigations", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Idempotency-Key": this._createIdempotencyKey(),
+          "Idempotency-Key": idempotencyKey,
         },
         body: JSON.stringify({
           title: `${label} 故障诊断调查`.slice(0, 200),
@@ -627,6 +632,11 @@ export class InstanceDetailPage extends LitElement {
       const data = await res.json().catch(() => null);
       if (!current()) return;
       if (!res.ok) {
+        // Definite client rejection (4xx except 408/429) creates no side effect -> rotate key on next attempt;
+        // 5xx / 408 / 429 outcomes are unknown -> retain the exact Idempotency-Key for safe retry!
+        if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+          this._pendingDiagnosisKey = null;
+        }
         const code = typeof data?.error === "string" && data.error.trim() ? data.error.trim() : `HTTP_${res.status}`;
         const detail = typeof data?.detail === "string" && data.detail.trim() ? data.detail.trim() : undefined;
         const message = typeof data?.message === "string" && data.message.trim()
@@ -639,6 +649,7 @@ export class InstanceDetailPage extends LitElement {
       if (!investigationId) {
         throw new Error("发起正式调查失败：未返回调查标识");
       }
+      this._pendingDiagnosisKey = null;
       const targetHref = this._investigationWorkbenchHref(investigationId);
       window.history.pushState({}, "", targetHref);
       window.dispatchEvent(new PopStateEvent("popstate"));

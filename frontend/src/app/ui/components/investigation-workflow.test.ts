@@ -154,3 +154,54 @@ it('emits investigation-retest-confirm-close with exact evidenceId and window fr
     disposalOperationId: 'op-sql-9',
   });
 });
+
+it('hides both recovery banner and per-receipt confirm-close button when a newer retest is not_improved', async () => {
+  const newerNotImproved = {
+    id: 'rcpt-new-fail',
+    kind: 'retest' as const,
+    version: 4,
+    scopeVersion: 'scope',
+    conclusion: 'not_improved' as const,
+    from: '2026-12-15T02:00:00.000Z',
+    to: '2026-12-15T02:05:00.000Z',
+    createdAt: '2026-12-15T02:05:10.000Z',
+    observations: [{ time: 1, value: 95 }],
+  };
+  const olderRecovered = {
+    id: 'rcpt-old-rec',
+    kind: 'retest' as const,
+    version: 3,
+    scopeVersion: 'scope',
+    conclusion: 'recovered' as const,
+    from: '2026-12-15T01:00:00.000Z',
+    to: '2026-12-15T01:05:00.000Z',
+    createdAt: '2026-12-15T01:05:10.000Z',
+    observations: [{ time: 1, value: 8 }],
+    disposalOperationId: 'op-sql-9',
+    evidenceId: 'ev-old-999',
+  };
+  api.mockResolvedValue({ ...page(), version: 4, receipts: [newerNotImproved, olderRecovered] });
+  await mount();
+  expect(view.shadowRoot!.textContent).not.toContain('最新复测回执已观测到恢复');
+  expect(button('基于本次复测确认恢复并关闭')).toBeUndefined();
+});
+
+it('hides recovery confirm-close banner and button when recovered receipt scopeVersion is stale', async () => {
+  const staleScopeRecovered = {
+    id: 'rcpt-stale-scope',
+    kind: 'retest' as const,
+    version: 3,
+    scopeVersion: 'scope-old',
+    conclusion: 'recovered' as const,
+    from: '2026-12-15T01:00:00.000Z',
+    to: '2026-12-15T01:05:00.000Z',
+    createdAt: '2026-12-15T01:05:10.000Z',
+    observations: [{ time: 1, value: 8 }],
+    disposalOperationId: 'op-sql-9',
+    evidenceId: 'ev-stale-scope',
+  };
+  api.mockResolvedValue({ ...page(), version: 4, scopeVersion: 'scope-current', receipts: [staleScopeRecovered] });
+  await mount();
+  expect(view.shadowRoot!.textContent).not.toContain('最新复测回执已观测到恢复');
+  expect(button('基于本次复测确认恢复并关闭')).toBeUndefined();
+});

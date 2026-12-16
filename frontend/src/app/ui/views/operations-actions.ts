@@ -33,7 +33,8 @@ function planBusinessRecoverySummary(
   verificationState: string | null | undefined,
   versionExecutions: NonNullable<PlanRecord['executions']>,
 ): string {
-  const latest = versionExecutions[versionExecutions.length - 1];
+  // Backend action_executions is ordered by created_at DESC (newest first).
+  const latest = versionExecutions[0];
   if (verificationState === 'passed' || verificationState === 'verified_recovered') {
     return '已通过恢复观测（人工确认见来源调查）';
   }
@@ -145,11 +146,33 @@ export class OperationsActions extends LitElement {
     const result=await this.plans.load(focusedExecution?`/actions/execution-context/${encodeURIComponent(focusedExecution)}`:`/actions/plans/${encodeURIComponent(id)}`);
     if(result) {
       await this.updateComplete; this.shadowRoot?.querySelector<HTMLElement>('.plan-title')?.focus();
-      if(focusedExecution){this.executionIds=[focusedExecution];return;}
-      this.bindApproval(result.plan);
-      if(result.plan.state==='approved' && this.filter!=='processed'){this.filter='processed';void this.loadApprovals();}
+      if(focusedExecution){this.executionIds=[focusedExecution];}
+      else {
+        this.bindApproval(result.plan);
+        if(result.plan.state==='approved' && this.filter!=='processed'){this.filter='processed';void this.loadApprovals();}
+      }
       const page=await this.discovery.load(`/actions/plans?planId=${encodeURIComponent(id)}`);
-      if(this.plans.data?.plan.id===id) {const current=page?.items?.find(p=>p.id===id);const expectedExecution=new URL(location.href).searchParams.get('attentionExecution');this.executionIds=current?.executions?.filter(e=>!expectedExecution||e.id===expectedExecution&&e.planVersion===result.plan.version).map(e=>e.id) ?? [];if(current?.approvalId)this.approvalId=current.approvalId;}
+      if(this.plans.data?.plan.id===id) {
+        const current=page?.items?.find(p=>p.id===id);
+        if(current) {
+          this.plans.data={
+            ...this.plans.data,
+            plan:{
+              ...this.plans.data.plan,
+              executions: current.executions ?? this.plans.data.plan.executions,
+              verificationState: current.verificationState !== undefined ? current.verificationState : this.plans.data.plan.verificationState,
+              targetName: current.targetName !== undefined ? current.targetName : this.plans.data.plan.targetName,
+              approvalId: current.approvalId !== undefined ? current.approvalId : this.plans.data.plan.approvalId,
+            },
+          };
+          if(!focusedExecution) {
+            const expectedExecution=new URL(location.href).searchParams.get('attentionExecution');
+            this.executionIds=current.executions?.filter(e=>!expectedExecution||e.id===expectedExecution&&e.planVersion===result.plan.version).map(e=>e.id) ?? [];
+            if(current.approvalId)this.approvalId=current.approvalId;
+          }
+          this.requestUpdate();
+        }
+      }
     }
   }
   private async discover(cursor?:string, push=true) {
@@ -252,7 +275,7 @@ export class OperationsActions extends LitElement {
     const actionTitle = planActionTitle(c.tool.name);
     const targetName = p.targetName || resourceLabel(c.target);
     const versionExecutions = (p.executions ?? []).filter(e => e.planVersion === p.version);
-    const latestExecution = versionExecutions[versionExecutions.length - 1];
+    const latestExecution = versionExecutions[0];
     const recoverySummary = planBusinessRecoverySummary(p.verificationState, versionExecutions);
     const phaseLabel = !fresh ? '已过期' : p.state === 'pending_approval' ? '待独立审批' : (operationLabels[p.state] || p.state);
     const phaseVariant = !fresh ? 'warn' : p.state === 'approved' ? 'ok' : p.state === 'pending_approval' ? 'warn' : 'muted';

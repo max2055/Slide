@@ -188,3 +188,56 @@ it.each([
   expect(strip).toContain(expectedText);
   expect(strip).not.toContain('未知');
 });
+
+it('merges executions and verificationState from /actions/plans?planId and selects newest DESC execution', async () => {
+  const bareDetail = { ...plan(), state: 'approved' };
+  const listEnriched = {
+    ...bareDetail,
+    verificationState: null,
+    // Backend returns executions ORDER BY created_at DESC (index 0 is newest).
+    executions: [
+      { id: 'exec-newest', planVersion: 3, state: 'outcome_unknown', startedAt: '2026-06-02T00:00:00Z' },
+      { id: 'exec-older', planVersion: 3, state: 'succeeded', startedAt: '2026-06-01T00:00:00Z' },
+    ],
+  };
+  api.mockImplementation((url) => {
+    const u = String(url);
+    if (u.includes('/unified')) return Promise.resolve(json({ items: [] }));
+    if (u.includes('/actions/plans?planId=p')) return Promise.resolve(json({ items: [listEnriched], authorizedCounts: { total: 1 }, nextCursor: null }));
+    return Promise.resolve(json({ plan: bareDetail }));
+  });
+  const root = await mount();
+  await vi.waitFor(() => {
+    const strip = root.querySelector('[aria-label="行动结果状态"]')?.textContent ?? '';
+    expect(strip).toContain('原执行结果未知，请先核对原回执');
+  });
+  const strip = root.querySelector('[aria-label="行动结果状态"]')?.textContent ?? '';
+  expect(strip).not.toContain('当前版本尚未执行');
+  expect(strip).toContain('执行结果未知');
+});
+
+it('merges execution list verificationState when opened via focusedExecution context', async () => {
+  history.replaceState({}, '', '/operations-actions?plan=p&attentionExecution=exec-1');
+  const bareContextPlan = { ...plan(), state: 'approved' };
+  const listEnriched = {
+    ...bareContextPlan,
+    verificationState: 'failed',
+    executions: [{ id: 'exec-1', planVersion: 3, state: 'succeeded', startedAt: '2026-06-02T00:00:00Z' }],
+  };
+  api.mockImplementation((url) => {
+    const u = String(url);
+    if (u.includes('/actions/execution-context/exec-1')) return Promise.resolve(json({ plan: bareContextPlan }));
+    if (u.includes('/actions/plans?planId=p')) return Promise.resolve(json({ items: [listEnriched], authorizedCounts: { total: 1 }, nextCursor: null }));
+    return Promise.resolve(json({ items: [] }));
+  });
+  view = document.createElement('operations-actions') as OperationsActions;
+  view.permissions = new Set(['operations:actions:view']);
+  document.body.append(view);
+  await flush();
+  const root = view.shadowRoot!;
+  await vi.waitFor(() => {
+    const strip = root.querySelector('[aria-label="行动结果状态"]')?.textContent ?? '';
+    expect(strip).toContain('验证未通过，未确认恢复');
+  });
+  expect(root.querySelector('[aria-label="行动结果状态"]')?.textContent).not.toContain('当前版本尚未执行');
+});
