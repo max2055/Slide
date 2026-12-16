@@ -195,4 +195,24 @@ describe('diagnostic pack validation', () => {
     expect(element.pack).toBeNull();
     expect(element.error).toContain('响应结构');
   });
+
+  it('aligns formal investigation handoff permission to chat:view instead of retired ai:manage', async () => {
+    await import('./resource-diagnosis.js');
+    localStorage.setItem('permissions', '["resources:view","chat:view"]');
+    history.replaceState({}, '', '/resource-diagnosis?resourceType=instance&resourceId=1');
+    authFetch.mockImplementation(async (url: string) => ({ ok: !url.endsWith('/evaluation'), json: async () => url === '/api/resources' ? { items: [] } : { facts: [], inferences: [], hypotheses: [], gaps: [], truncated: false } }));
+    const element = document.createElement('resource-diagnosis-page') as any;
+    document.body.append(element);
+    await vi.waitFor(() => expect(element.loading).toBe(false));
+    const btn = [...element.shadowRoot.querySelectorAll('button')].find((b: any) => b.textContent?.trim() === '开始只读诊断');
+    expect(btn).toBeTruthy();
+
+    // Without chat:view (even if ai:manage is present), button is hidden and notice cites chat:view
+    window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: ['resources:view', 'ai:manage'] } }));
+    await vi.waitFor(() => expect(element.loading).toBe(false));
+    await element.updateComplete;
+    const hiddenBtn = [...element.shadowRoot.querySelectorAll('button')].find((b: any) => b.textContent?.trim() === '开始只读诊断');
+    expect(hiddenBtn).toBeUndefined();
+    expect(element.shadowRoot.textContent).toContain('需要 chat:view');
+  });
 });

@@ -2,11 +2,13 @@ import { hasSlidePermission } from '../app-settings.ts';
 import './operations-actions.ts';
 import '../components/system-investigation-facts.ts';
 import { resourceDetailUrl } from '../components/resource-investigation-links.ts';
-import { openWorkbenchRecord, returnToWorkbench } from '../workbench-position.ts';
+import { navigateWorkbenchLink, openWorkbenchRecord, returnToWorkbench } from '../workbench-position.ts';
 import { workspaceReturnTo } from '../workbench-routing.ts';
 import { html, nothing, type TemplateResult } from 'lit';
 import { investigationSubject, recordExcerpt } from './record-summary.ts';
-import { investigationMessages, investigationRunMessages, resultEvidenceIdsOf, type InvestigationsController } from '../controllers/investigations.ts';
+import { friendlyResourceName, investigationMessages, investigationRunMessages, resultEvidenceIdsOf, type InvestigationsController } from '../controllers/investigations.ts';
+import { tabKeydown } from './workspace-ui.ts';
+import type { MessageProjection } from '../../../../../packages/agent-core/src/message-projection.ts';
 import { messagePartsRenderRows, messagePartsToolOutputs } from '../chat/message-normalizer.ts';
 import { renderMessageGroup } from '../chat/grouped-render.ts';
 import { displayTime } from './diagnosis-presentation.ts';
@@ -22,6 +24,49 @@ import type { RetestRecoveryPrefill } from '../components/investigation-workflow
 import type { InvestigationFeedbackPrefill } from '../components/investigation-feedback.ts';
 
 export type InvestigationDetailTab = 'evidence' | 'actions' | 'notes' | 'process';
+export type InvestigationContinueMode = 'freeform' | 'gap';
+
+const runPhaseLabels: Record<string, string> = {
+  preparing: '准备上下文',
+  waiting_model: '等待模型推理',
+  generating: '生成分析结论',
+  tools: '执行只读取证工具',
+  approval: '等待授权确认',
+  retrying: '重试恢复中',
+  saving: '保存调查结果',
+};
+
+const toolFriendlyLabels: Record<string, string> = {
+  query_metrics: '查询监控指标',
+  read_mysql_activity: '读取 MySQL 会话与锁链',
+  list_active_alerts: '查询活跃告警',
+  get_resource_observations: '读取资源观测',
+  list_resource_relations: '查询资源关系',
+  read_database_logs: '读取数据库日志',
+  read_host_metrics: '读取主机指标',
+  read_sql_explain: '分析 SQL 执行计划',
+};
+
+function describeActiveRunProgress(projection?: MessageProjection): string {
+  if (!projection) return '';
+  const phaseLabel = runPhaseLabels[projection.phase] ?? '执行分析';
+  const toolParts = projection.parts.filter(row => row.part.type === 'tool_call');
+  const activeTool = [...toolParts].reverse().find(row => {
+    const phase = row.part.tool?.phase;
+    return phase === 'running' || phase === 'queued' || phase === 'planned';
+  }) ?? toolParts.at(-1);
+  const completedTools = toolParts.filter(row => row.part.tool?.phase === 'settled' || row.part.tool?.phase === 'persisted').length;
+  const rawName = activeTool?.part.type === 'tool_call'
+    ? (activeTool.part.tool?.name || activeTool.part.call.function.name)
+    : '';
+  const friendlyTool = rawName ? (toolFriendlyLabels[rawName] ? `${toolFriendlyLabels[rawName]}（${rawName}）` : rawName) : '';
+  const toolSuffix = friendlyTool
+    ? ` · 当前工具：${friendlyTool}${completedTools > 0 ? `（已完成 ${completedTools} 项取证）` : ''}`
+    : completedTools > 0
+      ? `（已完成 ${completedTools} 项取证）`
+      : '';
+  return `当前步骤：${phaseLabel}${toolSuffix}`;
+}
 
 export const executionLabels: Record<string, string> = {
   queued: '排队中', running: '调查中', completed: '已完成', failed: '失败', cancelled: '已取消',
@@ -114,12 +159,17 @@ function executionBadgeVariant(execution?: string | null): 'ok' | 'danger' | 'wa
 
 export function renderInvestigationDetail(controller: InvestigationsController, options: {
   permissions?: Set<string> | null;
+  resourceNames?: Record<string, string>;
   draft: string;
   onDraft: (value: string) => void;
   onContinue: () => void;
   onEvidence: () => void;
   detailTab?: InvestigationDetailTab;
   onDetailTab?: (tab: InvestigationDetailTab) => void;
+  continueMode?: InvestigationContinueMode;
+  onContinueMode?: (mode: InvestigationContinueMode) => void;
+  onOpenHandoff?: () => void;
+  onOpenCaseTools?: () => void;
   selectedResultVersion?: number | null;
   onSelectResultVersion?: (version: number | null) => void;
   selectedEvidenceId?: string;
@@ -136,9 +186,11 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   if (controller.detailLoading) return html`<p role="status">正在加载调查…</p>`;
   if (!detail) return html`<app-empty-state title=${controller.forbidden ? '无访问权限' : '选择一个调查'} description="从列表打开已有调查或新建调查。"></app-empty-state>`;
 
-  const currentRun = detail.activeRequestId ? controller.snapshot?.runs.find(r => r.requestId === detail.activeRequestId) : undefined;
-  const execution = currentRun ? currentRun.resolution === 'outcome_unknown' ? 'unknown' : currentRun.state : detail.derivedRunState;
   const active = !!detail.activeRequestId;
+  const currentRun = detail.activeRequestId ? controller.snapshot?.runs.find(r => r.requestId === detail.activeRequestId) : undefined;
+  const activeProjection = currentRun ? controller.snapshot?.projection.runs[currentRun.runId] : undefined;
+  const activeProgressText = active ? describeActiveRunProgress(activeProjection) : '';
+  const execution = currentRun ? currentRun.resolution === 'outcome_unknown' ? 'unknown' : currentRun.state : detail.derivedRunState;
   const messages = investigationMessages(controller.snapshot, controller.history);
   const sortedResults = [...controller.results.items].sort((a, b) => b.version - a.version);
   const latestResult = sortedResults[0];
@@ -193,14 +245,14 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   const recommendation = active ? '分析进行中，等待结果产出。'
     : detail.lifecycle === 'archived'
       ? (recoveryVerified
-        ? '该调查已归档，已取得恢复验证回执，可在「行动计划与验证」回溯复测依据。'
+        ? '该调查已归档，已取得恢复验证回执，可在「处置与复测」回溯复测依据。'
         : '该调查已归档，未取得恢复验证依据，仅保留只读记录供回溯。')
     : detail.lifecycle === 'closed'
       ? (recoveryVerified
-        ? '已取得恢复验证回执并关闭调查，可在「行动计划与验证」回溯复测依据。'
+        ? '已取得恢复验证回执并关闭调查，可在「处置与复测」回溯复测依据。'
         : '该调查已关闭，但尚未取得复测或恢复验证依据。')
     : recoveryVerified
-      ? '已取得恢复验证回执，可在「行动计划与验证」核对复测依据后关闭调查。'
+      ? '已取得恢复验证回执，可在「处置与复测」核对复测依据后关闭调查。'
     : firstRecommendation && Array.from(firstRecommendation.trim()).length <= 120 ? firstRecommendation
     : clarificationOnly || gap ? '补充关键线索后重新分析，再决定后续处置。'
     : primaryDbInstance && canOpenSql ? '核对事实证据后，可前往 SQL 工作台执行受控处置并回填复测验证。'
@@ -335,7 +387,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             </div>
             <div class="inv-meta">
               <span>${detail.profileId === 'system' ? '平台调查' : '资源调查'}</span>
-              ${(detail.resources ?? []).map(ref => html`<span>·</span><a href=${resourceDetailUrl(ref.type, ref.id)}>${ref.type}:${ref.id}</a>`)}
+              ${(detail.resources ?? []).map(ref => html`<span>·</span><a href=${resourceDetailUrl(ref.type, ref.id)} title=${`${ref.type}:${ref.id}`}>${friendlyResourceName(ref, options.resourceNames)}</a>`)}
               ${sourceEvents.map(ref => html`<span>·</span>${renderEventLink(ref)}`)}
               ${detail.createdAt ? html`<span>·</span><span>创建于 ${displayTime(detail.createdAt)}</span>` : nothing}
             </div>
@@ -364,6 +416,8 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           ${lifecycleEnded && !active && !controller.operationForbidden && controller.online ? html`<button class="btn btn-sm" type="button" ?disabled=${controller.busy}
             @click=${() => void controller.reopen()}>重新打开调查</button>` : nothing}
           ${primaryDbInstance && !lifecycleEnded && !active && canOpenSql ? html`<a class="btn-primary btn-sm" href=${sqlConsoleHref(primaryDbInstance.id)}>前往 SQL 工作台处置</a>` : nothing}
+          ${options.onOpenHandoff ? html`<button class="btn-ghost btn-sm" type="button" @click=${options.onOpenHandoff}>交接草案</button>` : nothing}
+          ${options.onOpenCaseTools ? html`<button class="btn-ghost btn-sm" type="button" @click=${options.onOpenCaseTools}>案例与关联</button>` : nothing}
           ${!lifecycleEnded && !detail.legacyAnalysis && !controller.operationForbidden ? html`<button class="btn btn-sm" type="button"
             ?disabled=${active || controller.busy || !controller.online}
             title=${active ? '分析进行中，请等待结束或取消分析后再关闭调查' : !controller.online ? '连接中断，暂不可关闭调查' : '关闭当前调查'}
@@ -397,10 +451,14 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
       ` : nothing}
 
       ${active ? html`
-        <div class="inv-banner inv-banner--info" role="status">
-          <span class="inv-pulse-dot" aria-hidden="true"></span>
-          <span>${result ? (clarificationOnly ? '新一轮分析执行中，以下保留上一版澄清事项。' : '新一轮分析执行中，以下保留上一版结论供对照。') : '分析进行中，正在收集指标与只读工具证据…'}</span>
-          ${controller.cancelRequested ? html`<span class="muted">已发送取消请求，等待收尾…</span>` : nothing}
+        <div class="inv-banner inv-banner--info" role="status" aria-label="运行中进度">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
+            <span class="inv-pulse-dot" aria-hidden="true"></span>
+            <span>${activeProgressText || (result ? (clarificationOnly ? '新一轮分析执行中，以下保留上一版澄清事项。' : '新一轮分析执行中，以下保留上一版结论供对照。') : '分析进行中，正在收集指标与只读工具证据…')}</span>
+            ${activeProgressText && result ? html`<span class="muted">（以下保留上一版结论供对照）</span>` : nothing}
+            ${controller.cancelRequested ? html`<span class="muted">已发送取消请求，等待收尾…</span>` : nothing}
+          </div>
+          <button type="button" class="inv-banner-link" @click=${() => setTab('process')}>查看过程 →</button>
         </div>
       ` : nothing}
 
@@ -501,17 +559,17 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
     <!-- Zone 2: Unified 4-Tab Workspace -->
     <app-card class="inv-workspace-card" .compact=${true}>
       <div class="inv-tabs-bar">
-        <div class="inv-tabs" role="tablist" aria-label="调查内容分组">
-          <button role="tab" type="button" aria-selected=${String(activeTab === 'evidence')} class="inv-tab ${activeTab === 'evidence' ? 'active' : ''}" @click=${() => setTab('evidence')}>
+        <div class="inv-tabs" role="tablist" aria-label="调查内容分组" @keydown=${tabKeydown}>
+          <button role="tab" type="button" aria-selected=${String(activeTab === 'evidence')} tabindex=${activeTab === 'evidence' ? 0 : -1} class="inv-tab ${activeTab === 'evidence' ? 'active' : ''}" @click=${() => setTab('evidence')}>
             结论与证据${evidenceList.length || factsCount ? html`<span class="inv-tab-count">${evidenceList.length || factsCount}</span>` : nothing}
           </button>
-          <button role="tab" type="button" aria-selected=${String(activeTab === 'actions')} class="inv-tab ${activeTab === 'actions' ? 'active' : ''}" @click=${() => setTab('actions')}>
-            行动计划与验证
+          <button role="tab" type="button" aria-selected=${String(activeTab === 'actions')} tabindex=${activeTab === 'actions' ? 0 : -1} class="inv-tab ${activeTab === 'actions' ? 'active' : ''}" @click=${() => setTab('actions')}>
+            处置与复测
           </button>
-          <button role="tab" type="button" aria-selected=${String(activeTab === 'notes')} class="inv-tab ${activeTab === 'notes' ? 'active' : ''}" @click=${() => setTab('notes')}>
+          <button role="tab" type="button" aria-selected=${String(activeTab === 'notes')} tabindex=${activeTab === 'notes' ? 0 : -1} class="inv-tab ${activeTab === 'notes' ? 'active' : ''}" @click=${() => setTab('notes')}>
             补充与协作${gaps.length ? html`<span class="inv-tab-count warn">${gaps.length}</span>` : nothing}
           </button>
-          <button role="tab" type="button" aria-selected=${String(activeTab === 'process')} class="inv-tab ${activeTab === 'process' ? 'active' : ''}" @click=${() => setTab('process')}>
+          <button role="tab" type="button" aria-selected=${String(activeTab === 'process')} tabindex=${activeTab === 'process' ? 0 : -1} class="inv-tab ${activeTab === 'process' ? 'active' : ''}" @click=${() => setTab('process')}>
             执行过程<span class="inv-tab-count">${roundsCount} 轮</span>
           </button>
         </div>
@@ -626,49 +684,68 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
               ${options.contextPanel ?? nothing}
             </div>
           </div>
-        ` : activeTab === 'actions' ? html`
+        ` : activeTab === 'actions' ? (() => {
+          const actionsListHref = `/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(detail.id)}`;
+          return html`
           <div class="inv-two-col">
             <div class="inv-tab-stack">
               ${dbInstances.length > 0 ? html`<app-card aria-label="SQL 工作台处置">
                 <span slot="header">数据库受控处置（SQL 工作台）</span>
                 <p class="muted" style="margin:0 0 10px;">数据库排查与受控变更统一经由 SQL 工作台执行与审批。完成后返回本页，在下方「后续观测与处置后复测」绑定已提交的 SQL 操作号并核验恢复。</p>
                 ${canOpenSql ? html`<div class="investigation-next-actions">
-                  ${dbInstances.map(ref => html`<a class=${ref === primaryDbInstance ? 'btn-primary btn-sm' : 'btn btn-sm'} href=${sqlConsoleHref(ref.id)}>
-                    ${dbInstances.length === 1 ? '前往 SQL 工作台处置' : `前往 SQL 工作台处置（instance:${ref.id}${ref.role === 'primary' ? ' · 主对象' : ''}）`}
+                  ${dbInstances.map(ref => html`<a class=${ref === primaryDbInstance ? 'btn-primary btn-sm' : 'btn btn-sm'} href=${sqlConsoleHref(ref.id)} title=${`${ref.type}:${ref.id}`}>
+                    ${dbInstances.length === 1 ? '前往 SQL 工作台处置' : `前往 SQL 工作台处置（${friendlyResourceName(ref, options.resourceNames)}${ref.role === 'primary' ? ' · 主对象' : ''}）`}
                   </a>`)}
                 </div>` : html`<p class="muted" style="margin:0;">当前账号无 SQL 查询/执行权限（需要 instance:query）。</p>`}
               </app-card>` : nothing}
+              <investigation-workflow .investigationId=${detail.id} .version=${detail.version} .eventIds=${workflowEventIds} .originUntil=${detail.context?.to ?? ''} .resourceNames=${options.resourceNames ?? {}} .active=${active} .readonly=${controller.operationForbidden || !controller.online || controller.acceptanceUnknown || ['closed', 'archived'].includes(detail.lifecycle)} @investigation-workflow-saved=${() => void controller.refreshAfterWorkflow()} @investigation-retest-confirm-close=${(e: CustomEvent<RetestRecoveryPrefill>) => options.onPrefillRecoveryClose?.(e.detail)}></investigation-workflow>
+            </div>
+            <div class="inv-tab-stack">
               ${canViewActions ? html`<app-card aria-label="历史行动记录">
                 <span slot="header">历史行动记录（只读）</span>
+                <a slot="header" class="btn-ghost btn-sm" href=${actionsListHref} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, actionsListHref)}>查看历史行动记录</a>
                 <investigation-action-list .investigationId=${detail.id}></investigation-action-list>
               </app-card>` : html`<app-card><span slot="header">历史行动记录（只读）</span><p class="muted" style="margin:0;">当前账号无历史行动记录查看权限。</p></app-card>`}
-              <investigation-workflow .investigationId=${detail.id} .version=${detail.version} .eventIds=${workflowEventIds} .originUntil=${detail.context?.to ?? ''} .active=${active} .readonly=${controller.operationForbidden || !controller.online || controller.acceptanceUnknown || ['closed', 'archived'].includes(detail.lifecycle)} @investigation-workflow-saved=${() => void controller.refreshAfterWorkflow()} @investigation-retest-confirm-close=${(e: CustomEvent<RetestRecoveryPrefill>) => options.onPrefillRecoveryClose?.(e.detail)}></investigation-workflow>
             </div>
-            <div class="inv-tab-stack">
-              <investigation-handoff .detail=${detail} .result=${result} .results=${controller.results.items} .historyMessages=${messages}></investigation-handoff>
-              <investigation-operation-context .investigationId=${detail.id} .resultVersion=${clarificationOnly ? 0 : result?.version ?? 0} .resources=${detail.resources}></investigation-operation-context>
-            </div>
-          </div>
-        ` : activeTab === 'notes' ? html`
+          </div>`;
+        })() : activeTab === 'notes' ? (() => {
+          const canStructuredGap = Boolean(result && !detail.legacyAnalysis && gaps.length > 0);
+          const mode: InvestigationContinueMode = canStructuredGap && options.continueMode === 'gap' ? 'gap' : 'freeform';
+          return html`
           <div class="inv-two-col">
             <div class="inv-tab-stack">
-              ${result && !detail.legacyAnalysis ? html`<investigation-supplement .investigationId=${detail.id} .resultId=${result.id} .resultVersion=${result.version} .gaps=${result.result.unresolvedQuestions}
-                .selectedGapIndex=${options.selectedGapIndex}
-                .disabled=${active || controller.continuationUnavailable || controller.busy || controller.operationForbidden || controller.acceptanceUnknown || !controller.online || detail.lifecycle === 'archived' || detail.lifecycle === 'closed'}
-                .submit=${(message: string, supplement: NonNullable<import('../../../api/generated/public-api.ts').InvestigationRequest['supplement']>) => controller.continue(message, supplement)}></investigation-supplement>` : nothing}
               <app-card class="inv-continue-card">
-                <span slot="header">继续调查</span>
-                <div class="inv-continue-box">
-                  <app-form-field label="补充新现象或追问方向" hint=${active ? '当前分析结束后可提交补充问题。' : '系统将保留历史结果与证据，并基于新线索启动新一轮分析。'}>
-                    <textarea aria-label="继续调查" rows="3" maxlength="2000" placeholder="输入新的排查线索、变更单号或追问方向…" .value=${options.draft}
-                      @input=${(e: Event) => options.onDraft((e.target as HTMLTextAreaElement).value)}></textarea>
-                  </app-form-field>
-                  <div class="inv-continue-actions">
-                    <button class="btn-primary btn-sm" ?disabled=${active || controller.continuationUnavailable || controller.busy || controller.operationForbidden || controller.acceptanceUnknown || !controller.online || !options.draft.trim() || detail.lifecycle === 'archived' || detail.lifecycle === 'closed'}
-                      @click=${options.onContinue}>${execution === 'partial' ? '从部分结果继续' : '提交新一轮分析'}</button>
-                    ${unknownBlocker ? html`<span class="muted" role="status">存在未决模型请求回执${reconciliation?.requestId ? ` (${reconciliation.requestId})` : ''}，需先核对账本后才可继续。</span>` : nothing}
+                <span slot="header">继续排查</span>
+                ${canStructuredGap ? html`
+                  <div class="inv-mode-switch" role="group" aria-label="继续排查方式">
+                    <button type="button" class=${mode === 'freeform' ? 'btn btn-sm active' : 'btn-ghost btn-sm'} aria-pressed=${String(mode === 'freeform')} @click=${() => options.onContinueMode?.('freeform')}>自由追问</button>
+                    <button type="button" class=${mode === 'gap' ? 'btn btn-sm active' : 'btn-ghost btn-sm'} aria-pressed=${String(mode === 'gap')} @click=${() => options.onContinueMode?.('gap')}>针对缺口补充（${gaps.length}）</button>
                   </div>
-                </div>
+                ` : nothing}
+                ${mode === 'gap' && result ? html`
+                  <investigation-supplement
+                    .embedded=${true}
+                    .investigationId=${detail.id}
+                    .resultId=${result.id}
+                    .resultVersion=${result.version}
+                    .gaps=${result.result.unresolvedQuestions}
+                    .selectedGapIndex=${options.selectedGapIndex}
+                    .disabled=${active || controller.continuationUnavailable || controller.busy || controller.operationForbidden || controller.acceptanceUnknown || !controller.online || detail.lifecycle === 'archived' || detail.lifecycle === 'closed'}
+                    .submit=${(message: string, supplement: NonNullable<import('../../../api/generated/public-api.ts').InvestigationRequest['supplement']>) => controller.continue(message, supplement)}
+                  ></investigation-supplement>
+                ` : html`
+                  <div class="inv-continue-box">
+                    <app-form-field label="补充新现象或追问方向" hint=${active ? '当前分析结束后可提交补充问题。' : '系统将保留历史结果与证据，并基于新线索启动新一轮分析。'}>
+                      <textarea aria-label="继续调查" rows="3" maxlength="2000" placeholder="输入新的排查线索、变更单号或追问方向…" .value=${options.draft}
+                        @input=${(e: Event) => options.onDraft((e.target as HTMLTextAreaElement).value)}></textarea>
+                    </app-form-field>
+                    <div class="inv-continue-actions">
+                      <button class="btn-primary btn-sm" ?disabled=${active || controller.continuationUnavailable || controller.busy || controller.operationForbidden || controller.acceptanceUnknown || !controller.online || !options.draft.trim() || detail.lifecycle === 'archived' || detail.lifecycle === 'closed'}
+                        @click=${options.onContinue}>${execution === 'partial' ? '从部分结果继续' : '提交新一轮分析'}</button>
+                      ${unknownBlocker ? html`<span class="muted" role="status">存在未决模型请求回执${reconciliation?.requestId ? ` (${reconciliation.requestId})` : ''}，需先核对账本后才可继续。</span>` : nothing}
+                    </div>
+                  </div>
+                `}
               </app-card>
             </div>
             <div class="inv-tab-stack">
@@ -679,8 +756,8 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
                 .activeRequest=${active} .readonly=${controller.operationForbidden || !controller.online}
                 @investigation-feedback-saved=${() => { void controller.refreshFacts(); void controller.loadList(); }}></investigation-feedback>
             </div>
-          </div>
-        ` : html`
+          </div>`;
+        })() : html`
           <div class="inv-tab-stack" aria-label="执行过程与技术详情">
             <dl class="inv-tech-dl">
               <div><dt>会话标识</dt><dd>${detail.sessionId}</dd></div>

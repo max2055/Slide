@@ -128,7 +128,32 @@ it('shrinks oversized 90-day trend window to 31 days, updates entry URL, loads o
   expect(sent.resourceRefs).toEqual(oversized.resourceRefs);
   expect(JSON.parse(new URLSearchParams(location.search).get('entry')!)).toMatchObject({ from: expectedFrom, to });
 
-  const saveBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('保存调查草案')) as HTMLButtonElement;
+  const startBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('保存并开始分析')) as HTMLButtonElement;
+  const saveBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.includes('仅保存草案（不调模型）')) as HTMLButtonElement;
+  expect(startBtn).toBeTruthy();
+  expect(startBtn.disabled).toBe(false);
   expect(saveBtn).toBeTruthy();
   expect(saveBtn.disabled).toBe(false);
+});
+
+it('displays friendly resource names and local times, and distinguishes save-and-start from draft-only (#1162)', async () => {
+  const view = new InvestigationEntry();
+  view.context = structuredClone(context);
+  view.resourceNames = { 'instance:7': '核心交易主库' };
+  document.body.append(view);
+  await view.updateComplete;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await view.updateComplete;
+
+  expect(view.querySelector('dl')?.textContent).toContain('核心交易主库');
+  expect(view.querySelector('dl')?.textContent).not.toContain('instance:7');
+  expect(view.querySelector('dl')?.textContent).not.toContain('2026-10-30T00:00:00.000Z');
+
+  vi.mocked(investigationApi).mockResolvedValueOnce({ id: '00000000-0000-4000-8000-000000000099' });
+  const events: Array<{ id: string; startAnalysis?: boolean }> = [];
+  view.addEventListener('investigation-draft-created', (e: Event) => events.push((e as CustomEvent).detail));
+  const startBtn = [...view.querySelectorAll('button')].find(b => b.textContent?.trim() === '保存并开始分析') as HTMLButtonElement;
+  startBtn.click();
+  await vi.waitFor(() => expect(events).toHaveLength(1));
+  expect(events[0]).toEqual({ id: '00000000-0000-4000-8000-000000000099', startAnalysis: true });
 });

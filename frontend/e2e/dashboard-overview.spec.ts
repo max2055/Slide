@@ -130,7 +130,7 @@ test('alert evidence links the matching alert and diagnosis opens bounded worksp
   expect(entry.returnTo).toBe('/dashboard?scope=server&q=Payments');
   const workspace = page.locator('investigation-entry');
   await expect(workspace).toContainText('尚未进行模型分析');
-  await expect(workspace).toContainText('server:11');
+  await expect(workspace).toContainText('Payments host');
   expect(control.posts()).toBe(0);
   await workspace.getByRole('link', { name: '返回来源', exact: true }).click();
   await expect(page).toHaveURL(/scope=server&q=Payments/);

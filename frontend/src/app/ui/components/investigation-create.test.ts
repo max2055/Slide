@@ -7,7 +7,7 @@ afterEach(() => { document.body.replaceChildren(); vi.clearAllMocks(); });
 async function form() {
   const view = new InvestigationCreate(); view.sessionId = 'one'; document.body.append(view);
   view.open = true; await view.updateComplete;
-  for (const [name, value] of [['调查标题', 'sensitive title'], ['调查目标', 'sensitive goal'], ['资源 ID', '101']]) {
+  for (const [name, value] of [['调查标题', 'sensitive title'], ['调查目标', 'sensitive goal'], ['资源标识', 'instance:101']]) {
     const input = view.querySelector(`[aria-label="${name}"]`) as HTMLInputElement;
     input.value = value; input.dispatchEvent(new Event('input')); await view.updateComplete;
   }

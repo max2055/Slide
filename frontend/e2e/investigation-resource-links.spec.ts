@@ -50,7 +50,8 @@ for(const type of ['instance','server','network_device'] as const)test(`${type}:
   await page.getByRole('button',{name:'提交新一轮分析',exact:true}).click();
   await expect.poll(async()=>{const [rows]=await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?',[id]);return Number(rows[0].n);},{timeout:90_000}).toBe(2);
   await expect(page.locator('.inv-title-row')).toContainText('已完成',{timeout:90_000});
-  await page.getByRole('link',{name:`${type}:101`,exact:true}).click();
+  const friendlyName = { instance: '合成资源', server: '服务器受控夹具', network_device: '网络无数据夹具' }[type];
+  await page.getByRole('link',{name:friendlyName,exact:true}).click();
   const links=page.locator('resource-investigation-links');
   const record=links.getByRole('link',{name:/^调查记录/});
   await expect(record).toHaveAttribute('href', `/workbench?investigation=${id}`);

@@ -5,6 +5,7 @@ import {operationsStyles} from '../views/operations-styles.ts';
 import {displayTime} from '../views/diagnosis-presentation.ts';
 import type {InvestigationCreateRequest} from '../../../api/generated/public-api.ts';
 import {currentUserId} from '../controllers/operations-api.ts';
+import { friendlyResourceName } from '../controllers/investigations.ts';
 import { generateUUID } from '../uuid.ts';
 import './app-card.ts';import './app-badge.ts';import './app-form-field.ts';
 export interface WorkflowDisposalCandidate {
@@ -78,6 +79,7 @@ export class InvestigationWorkflowView extends LitElement {
   @property() originUntil='';
   @property({type:Boolean}) active=false;
   @property({type:Boolean}) readonly=false;
+  @property({attribute:false}) resourceNames: Record<string, string> = {};
   @state() private accessWithdrawn=false;
   @state() private data:WorkflowPage|null=null;
   @state() private selected:string[]=[];
@@ -201,13 +203,13 @@ export class InvestigationWorkflowView extends LitElement {
       ${d?html`<div class="wf-sections">
         <section class="wf-section">
           <h3>当前调查范围</h3>
-          <ul class="wf-scope-list">${d.resources.map(r=>html`<li class="wf-scope-item">
-            <span class="wf-scope-ref">${r.type}:${r.id}</span>
-            ${r.role==='primary'?html`<app-badge variant="info">主对象</app-badge>`:html`<label class="check"><input aria-label=${`移除关联对象 ${r.type}:${r.id}`} type="checkbox" .checked=${this.removed.includes(`${r.type}:${r.id}`)} ?disabled=${locked} @change=${(e:Event)=>{const key=`${r.type}:${r.id}`;this.removed=(e.target as HTMLInputElement).checked?[...this.removed,key]:this.removed.filter(k=>k!==key);this.scopeConfirmed=false;}}>下一范围移除此关联对象</label>`}
-          </li>`)}</ul>
+          <ul class="wf-scope-list">${d.resources.map(r=>{const label=friendlyResourceName(r,this.resourceNames);return html`<li class="wf-scope-item">
+            <span class="wf-scope-ref" title=${`${r.type}:${r.id}`}>${label}</span>
+            ${r.role==='primary'?html`<app-badge variant="info">主对象</app-badge>`:html`<label class="check"><input aria-label=${`移除关联对象 ${label}`} type="checkbox" .checked=${this.removed.includes(`${r.type}:${r.id}`)} ?disabled=${locked} @change=${(e:Event)=>{const key=`${r.type}:${r.id}`;this.removed=(e.target as HTMLInputElement).checked?[...this.removed,key]:this.removed.filter(k=>k!==key);this.scopeConfirmed=false;}}>下一范围移除此关联对象</label>`}
+          </li>`;})}</ul>
           ${d.suggestions.length?html`
             <h3 style="margin-top:4px;">有来源的关联建议</h3>
-            ${d.suggestions.map(s=>html`<app-form-field label=${`${s.resource.type}:${s.resource.id}`} hint=${`来源：${s.origin} · ${s.relationType} · ${s.state==='confirmed'?'关系已确认':'建议关系，纳入不代表事实确认'} · ${displayTime(s.observedAt)}`}><label class="check"><input aria-label=${`纳入关联对象 ${s.resource.type}:${s.resource.id}`} type="checkbox" .checked=${this.selected.includes(s.relationId)} ?disabled=${locked} @change=${(e:Event)=>{this.selected=(e.target as HTMLInputElement).checked?[...this.selected,s.relationId]:this.selected.filter(k=>k!==s.relationId);this.scopeConfirmed=false;}}>纳入下一调查范围</label></app-form-field>`)}
+            ${d.suggestions.map(s=>{const label=friendlyResourceName(s.resource,this.resourceNames);return html`<app-form-field label=${label} hint=${`来源：${s.origin} · ${s.relationType} · ${s.state==='confirmed'?'关系已确认':'建议关系，纳入不代表事实确认'} · ${displayTime(s.observedAt)}`}><label class="check"><input aria-label=${`纳入关联对象 ${label}`} type="checkbox" .checked=${this.selected.includes(s.relationId)} ?disabled=${locked} @change=${(e:Event)=>{this.selected=(e.target as HTMLInputElement).checked?[...this.selected,s.relationId]:this.selected.filter(k=>k!==s.relationId);this.scopeConfirmed=false;}}>纳入下一调查范围</label></app-form-field>`;})}
           `:html`<p>暂无可用的授权关联建议，不自动添加对象。</p>`}
           ${d.partial?html`<p>仅展示当前有界关联页，不推定已枚举全部关系。</p>`:nothing}
           ${hasEditableScope ? html`

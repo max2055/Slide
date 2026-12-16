@@ -128,12 +128,12 @@ for (const width of [1366, 1440, 1920]) test(`MAX-431/444/449 formal handoff, hi
   await h.view.getByRole('button', { name: '前往正式调查 (1)', exact: true }).click();
   await expect.poll(() => new URL(page.url()).pathname).toBe('/workbench');
   const entryEl = page.locator('investigation-entry');
-  await expect(entryEl).toContainText('instance:1（主资源）');
+  await expect(entryEl).toContainText('数据库实例 #1（主资源）');
   expect(h.entryContexts()).toHaveLength(1);
   expect(h.entryContexts()[0].returnTo).toBe('/instance-detail?id=1&detailTab=logs');
   expect(h.legacyPosts()).toBe(0);
 
-  const saveDraft = entryEl.getByRole('button', { name: '保存调查草案' });
+  const saveDraft = entryEl.getByRole('button', { name: '仅保存草案（不调模型）' });
   await expect(saveDraft).toBeEnabled();
   await saveDraft.click();
   await expect.poll(() => h.draftPosts()).toBe(1);

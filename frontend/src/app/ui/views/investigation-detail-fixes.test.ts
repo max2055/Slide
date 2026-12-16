@@ -606,4 +606,116 @@ describe('investigation-detail audit fixes', () => {
     }), container);
     expect([...container.querySelectorAll<HTMLButtonElement>('.inv-hero-actions button')].some(b => b.textContent?.trim() === '关闭调查')).toBe(false);
   });
+
+  it('shows live active phase/tool progress in Hero banner, focuses Tab 2 on disposal/retest, unifies Tab 3 continue card, and uses friendly resource names (#1162)', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const onDetailTab = vi.fn();
+    const onContinueMode = vi.fn();
+    const onOpenHandoff = vi.fn();
+    const onOpenCaseTools = vi.fn();
+    const controller = makeController({
+      snapshot: {
+        investigationId: 'inv-1', watermark: 3, documents: [],
+        metadata: { version: 3, lifecycle: 'open', problemStatus: 'unconfirmed' },
+        runs: [{ requestId: 'req-live', runId: 'run-live', state: 'running', resolution: 'known' }],
+        projection: {
+          runs: {
+            'run-live': {
+              version: 1, runId: 'run-live', attempt: 1, sequence: 3, phase: 'tools', runState: 'running',
+              parts: [
+                {
+                  messageId: 'm1',
+                  part: {
+                    id: 'tc-1', type: 'tool_call', source: 'fact', status: 'completed',
+                    call: { id: 'c1', type: 'function', function: { name: 'query_metrics', arguments: '{}' } },
+                    tool: { toolCallId: 'c1', name: 'query_metrics', phase: 'settled', occurredAt: 1000, outcome: 'ok' },
+                  },
+                },
+                {
+                  messageId: 'm1',
+                  part: {
+                    id: 'tc-2', type: 'tool_call', source: 'fact', status: 'partial',
+                    call: { id: 'c2', type: 'function', function: { name: 'read_mysql_activity', arguments: '{}' } },
+                    tool: { toolCallId: 'c2', name: 'read_mysql_activity', phase: 'running', occurredAt: 2000 },
+                  },
+                },
+              ],
+            },
+          },
+          documents: [],
+        },
+        evidenceIds: [], truncated: false, nextBefore: null,
+      },
+      results: {
+        items: [{
+          id: 'res-2', version: 2, requestId: 'req-0', runId: 'run-0',
+          result: {
+            summary: '初步发现锁等待。', facts: [], claims: [], hypotheses: [],
+            unresolvedQuestions: ['是否刚做过 DDL 变更？'],
+            recommendations: [], problemStatus: 'unconfirmed',
+            rootCauseVerification: { status: 'unverified' },
+            execution: { state: 'completed', reasonCode: 'RUNTIME_RESPONSE_READY' },
+            provenance: { modelVersion: 'deepseek', promptVersion: 'ops@5', toolVersions: {}, usageStatus: 'available' },
+            createdAt: '2026-12-16T00:00:00.000Z',
+          },
+        }],
+        nextBefore: null,
+      },
+    });
+    controller.detail.activeRequestId = 'req-live';
+    controller.detail.lastRequestReconciliation = null;
+
+    // 1. Running Hero banner shows live tool progress + jump to process + friendly resource name (no bare instance:1)
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']), resourceNames: { 'instance:1': '交易核心 MySQL' },
+      draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {},
+      detailTab: 'evidence', onDetailTab, onOpenHandoff, onOpenCaseTools,
+    }), container);
+    const meta = container.querySelector('.inv-meta')!;
+    expect(meta.textContent).toContain('交易核心 MySQL');
+    expect(meta.textContent).not.toContain('instance:1');
+    const banner = container.querySelector('[aria-label="运行中进度"]')!;
+    expect(banner.textContent).toContain('执行只读取证工具');
+    expect(banner.textContent).toContain('读取 MySQL 会话与锁链');
+    expect(banner.textContent).toContain('已完成 1 项取证');
+    banner.querySelector<HTMLButtonElement>('button')!.click();
+    expect(onDetailTab).toHaveBeenCalledWith('process');
+
+    // Hero secondary actions trigger Handoff & Case Tools drawers
+    const heroButtons = [...container.querySelectorAll<HTMLButtonElement>('.inv-hero-actions button')];
+    heroButtons.find(b => b.textContent?.trim() === '交接草案')!.click();
+    heroButtons.find(b => b.textContent?.trim() === '案例与关联')!.click();
+    expect(onOpenHandoff).toHaveBeenCalledOnce();
+    expect(onOpenCaseTools).toHaveBeenCalledOnce();
+
+    // 2. Tab 2 (处置与复测) contains workflow + SQL + read-only history, NO handoff/case clutter
+    controller.detail.activeRequestId = null;
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']), resourceNames: { 'instance:1': '交易核心 MySQL' },
+      draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {},
+      detailTab: 'actions', onDetailTab,
+    }), container);
+    expect(container.querySelector('investigation-workflow')).not.toBeNull();
+    expect(container.querySelector('investigation-handoff')).toBeNull();
+    expect(container.querySelector('investigation-operation-context')).toBeNull();
+
+    // 3. Tab 3 (补充与协作) renders ONE unified 继续排查 card switching cleanly between freeform and gap supplement
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {},
+      detailTab: 'notes', continueMode: 'freeform', onContinueMode,
+    }), container);
+    expect(container.querySelectorAll('.inv-continue-card')).toHaveLength(1);
+    expect(container.querySelector('investigation-supplement')).toBeNull();
+    expect(container.querySelector('textarea[aria-label="继续调查"]')).not.toBeNull();
+    const gapToggle = [...container.querySelectorAll<HTMLButtonElement>('.inv-mode-switch button')].find(b => b.textContent?.includes('针对缺口补充'))!;
+    gapToggle.click();
+    expect(onContinueMode).toHaveBeenCalledWith('gap');
+
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {},
+      detailTab: 'notes', continueMode: 'gap', onContinueMode,
+    }), container);
+    expect(container.querySelector('investigation-supplement')).not.toBeNull();
+    expect(container.querySelector('textarea[aria-label="继续调查"]')).toBeNull();
+  });
 });

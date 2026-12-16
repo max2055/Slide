@@ -5,6 +5,7 @@ import type { InvestigationResultPage } from '../../../api/generated/public-api.
 import type { InvestigationFeedbackRecord } from '../../../api/generated/public-api.ts';
 import {OperationsResource,authorizedJson,operationLabels,type PlanRecord} from '../controllers/operations-api.ts';
 import { formatHandoffReturnTo, formatHandoffSourceEvents } from './investigation-source-events.ts';
+import { navigateWorkbenchLink } from '../workbench-position.ts';
 import { operationsStyles } from '../views/operations-styles.ts';
 import './app-card.ts';
 
@@ -95,6 +96,8 @@ export class InvestigationHandoff extends LitElement {
   @property({attribute:false}) result?: Result;
   @property({attribute:false}) results: Result[] = [];
   @property({attribute:false}) historyMessages: Array<{ role?: string; content?: string; runId?: string }> = [];
+  @property({type:Boolean}) autoLoad = false;
+  @property({type:Boolean}) embedded = false;
   @state() private copied = false;
   @state() private copying = false;
   @state() private error = '';
@@ -169,6 +172,13 @@ export class InvestigationHandoff extends LitElement {
         ||changed.has('result')&&previousResult?.id!==this.result?.id){this.actions.reset();this.feedback.reset();this.workflow.reset();}
     }
   }
+  protected updated(changed: Map<string, unknown>) {
+    if (this.autoLoad && this.detail && (changed.has('autoLoad') || changed.has('detail'))) {
+      const hasData = Boolean(this.workflow.data || this.actions.data || this.feedback.data);
+      const loading = this.workflow.loading || this.actions.loading || this.feedback.loading;
+      if (!hasData && !loading && !this.pendingReferences) void this.readReferences();
+    }
+  }
   disconnectedCallback() {this.epoch++;this.copying=false;this.pendingReferences=null;super.disconnectedCallback();}
   private async copy() {
     if(!this.detail || this.copying)return;
@@ -197,19 +207,22 @@ export class InvestigationHandoff extends LitElement {
   }
   render() {
     if(!this.detail)return nothing;
-    return html`<app-card>
-      <span slot="header">交接草案</span>
-      <button slot="header" class="btn btn-refresh" ?disabled=${this.actions.locked||this.feedback.locked||this.workflow.locked} @click=${this.readReferences}>读取关联行动与人工记录</button>
-      <p class="handoff-intro">从当前已加载记录整理，交接前请核对原始证据与最新行动记录；不会调用模型或发布案例。</p>
+    const planHref = (id: string) => `/workbench?workspaceTab=actions&plan=${encodeURIComponent(id)}`;
+    const body = html`
+      <div class="handoff-footer" style="justify-content:space-between;margin-bottom:10px;">
+        <p class="handoff-intro" style="margin:0;">从当前已加载记录整理，交接前请核对原始证据与最新行动记录；不会调用模型或发布案例。</p>
+        <button class="btn btn-refresh" ?disabled=${this.actions.locked||this.feedback.locked||this.workflow.locked} @click=${this.readReferences}>刷新关联记录</button>
+      </div>
       ${this.actions.loading||this.feedback.loading||this.workflow.loading?html`<p class="muted" role="status">正在读取原记录…</p>`:nothing}
       ${this.actions.error?html`<p class="muted" role="status">${this.actions.error}</p>`:nothing}${this.feedback.error?html`<p class="muted" role="status">${this.feedback.error}</p>`:nothing}
-      ${this.actions.data?.items.length?html`<section class="handoff-plans" aria-label="原计划待办投影"><h3>关联原计划记录</h3>${this.actions.data.items.filter(p=>['pending_approval','approved'].includes(p.state)).map(p=>html`<p><a href=${`/workbench?workspaceTab=actions&plan=${encodeURIComponent(p.id)}`}>${p.content.resultVersion!==this.result?.version?'旧结果计划，仅供核对':p.state==='pending_approval'?'计划等待独立审批':'计划已批准，请核对原执行与验证状态'} · V${p.version}</a></p>`)}</section>`:nothing}
-      <details class="handoff-fold"><summary>核对交接内容</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${this.text()}</pre></details>
+      ${this.actions.data?.items.length?html`<section class="handoff-plans" aria-label="原计划待办投影"><h3>关联原计划记录</h3>${this.actions.data.items.filter(p=>['pending_approval','approved'].includes(p.state)).map(p=>html`<p><a href=${planHref(p.id)} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, planHref(p.id))}>${p.content.resultVersion!==this.result?.version?'旧结果计划，仅供核对':p.state==='pending_approval'?'计划等待独立审批':'计划已批准，请核对原执行与验证状态'} · V${p.version}</a></p>`)}</section>`:nothing}
+      <details class="handoff-fold" ?open=${this.embedded}><summary>核对交接内容</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${this.text()}</pre></details>
       <div class="handoff-footer">
-        <button class="btn btn-sm" ?disabled=${this.copying} @click=${this.copy}>${this.copying ? '读取并复制中…' : '复制交接草案'}</button>
+        <button class="btn-primary btn-sm" ?disabled=${this.copying} @click=${this.copy}>${this.copying ? '读取并复制中…' : '复制交接草案'}</button>
         ${this.copied?html`<span class="muted" role="status">已复制当前草案</span>`:nothing}
       </div>
-      ${this.error?html`<p role="alert">${this.error}</p>`:nothing}
-    </app-card>`;
+      ${this.error?html`<p role="alert">${this.error}</p>`:nothing}`;
+    if (this.embedded) return body;
+    return html`<app-card><span slot="header">交接草案</span>${body}</app-card>`;
   }
 }

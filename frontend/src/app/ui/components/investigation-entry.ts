@@ -2,6 +2,8 @@ import { LitElement, html, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { investigationApi, investigationErrorText, InvestigationApiError } from '../controllers/investigation-api.ts';
 import { readInvestigationEntry, type InvestigationEntryContext } from '../controllers/investigation-entry.ts';
+import { friendlyResourceName } from '../controllers/investigations.ts';
+import { displayTime } from '../views/diagnosis-presentation.ts';
 import { generateUUID } from '../uuid.ts';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import './app-card.ts';
@@ -44,10 +46,12 @@ interface EntryFacts { context: InvestigationEntryContext; facts: any[]; modelIn
 export class InvestigationEntry extends LitElement {
   @property() investigationId = '';
   @property({ attribute: false }) context: InvestigationEntryContext | null = null;
+  @property({ attribute: false }) resourceNames: Record<string, string> = {};
   @state() private value: EntryFacts | null = null;
   @state() private error = '';
   @state() private loading = false;
   @state() private saving = false;
+  @state() private savingStartAnalysis = false;
   @state() private unknown = false;
   @state() private denied = false;
   @state() private fallbackReturnTo = '';
@@ -57,6 +61,7 @@ export class InvestigationEntry extends LitElement {
   private scopeSignature = '';
   private pendingKey = '';
   private pendingContext: InvestigationEntryContext | null = null;
+  private pendingStartAnalysis = false;
   createRenderRoot() { return this; }
   connectedCallback() {
     super.connectedCallback();
@@ -73,7 +78,7 @@ export class InvestigationEntry extends LitElement {
   }
   private focusRead = () => { if (!this.denied && !this.saving) void this.load(); };
   private visibilityRead = () => { if (document.visibilityState === 'visible') this.focusRead(); };
-  private erase = () => { this.epoch++; this.readOrdinal++; this.value = null; this.context = null; this.pendingContext = null; this.pendingKey = ''; this.fallbackReturnTo = ''; this.oversizedContext = null; this.unknown = false; this.loading = false; this.saving = false; this.denied = true; this.error = '权限已变化，请返回来源重新确认。'; };
+  private erase = () => { this.epoch++; this.readOrdinal++; this.value = null; this.context = null; this.pendingContext = null; this.pendingKey = ''; this.pendingStartAnalysis = false; this.fallbackReturnTo = ''; this.oversizedContext = null; this.unknown = false; this.loading = false; this.saving = false; this.savingStartAnalysis = false; this.denied = true; this.error = '权限已变化，请返回来源重新确认。'; };
   protected updated(changed: Map<string, unknown>) {
     if (!changed.has('context') && !changed.has('investigationId') || this.denied) return;
     const signature = JSON.stringify([this.investigationId, this.context]);
@@ -82,15 +87,15 @@ export class InvestigationEntry extends LitElement {
     if (signature === this.scopeSignature) return;
     this.scopeSignature = signature;
     this.epoch++; this.readOrdinal++;
-    this.pendingKey = ''; this.pendingContext = null; this.unknown = false;
-    this.saving = false; this.loading = false; this.value = null;
+    this.pendingKey = ''; this.pendingContext = null; this.pendingStartAnalysis = false; this.unknown = false;
+    this.saving = false; this.savingStartAnalysis = false; this.loading = false; this.value = null;
     void this.load();
   }
   private fail(e: unknown) {
     this.value = null; this.error = investigationErrorText(e);
     if (e instanceof InvestigationApiError && [401, 403, 404].includes(e.status)) {
-      this.epoch++; this.readOrdinal++; this.saving = false; this.loading = false;
-      this.denied = true; this.context = null; this.pendingContext = null; this.pendingKey = ''; this.fallbackReturnTo = ''; this.oversizedContext = null; this.unknown = false;
+      this.epoch++; this.readOrdinal++; this.saving = false; this.savingStartAnalysis = false; this.loading = false;
+      this.denied = true; this.context = null; this.pendingContext = null; this.pendingKey = ''; this.pendingStartAnalysis = false; this.fallbackReturnTo = ''; this.oversizedContext = null; this.unknown = false;
       this.dispatchEvent(new CustomEvent('investigation-entry-denied', { bubbles: true, composed: true }));
     }
   }
@@ -149,19 +154,21 @@ export class InvestigationEntry extends LitElement {
     }
     return `slide-investigation-entry:fnv-${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}-${serialized.length}`;
   }
-  private async save() {
+  private async save(startAnalysis = false) {
     if (this.saving || this.denied || !this.value && !this.unknown) return;
     const context = this.pendingContext ?? this.value!.context;
-    const epoch = this.epoch; this.saving = true; this.error = '';
+    const shouldStart = this.unknown ? this.pendingStartAnalysis : startAnalysis;
+    const epoch = this.epoch; this.saving = true; this.savingStartAnalysis = shouldStart; this.error = '';
     if (!this.pendingKey) {
       this.pendingContext = structuredClone(context);
+      this.pendingStartAnalysis = shouldStart;
       try {
         const storageKey = await this.storageKey(context);
         if (epoch !== this.epoch) return;
         this.pendingKey = sessionStorage.getItem(storageKey) || generateUUID();
         // Write before send; storage failure must never allow an unrecoverable submission.
         sessionStorage.setItem(storageKey, this.pendingKey);
-      } catch { this.error = '无法保存重试标识，请允许会话存储后重试。'; this.pendingKey = ''; this.saving = false; return; }
+      } catch { this.error = '无法保存重试标识，请允许会话存储后重试。'; this.pendingKey = ''; this.saving = false; this.savingStartAnalysis = false; return; }
     }
     try {
       const result = await investigationApi<{ id: string }>('/drafts', { method: 'POST',
@@ -172,14 +179,18 @@ export class InvestigationEntry extends LitElement {
       const url = new URL(location.href); url.searchParams.delete('entry'); url.searchParams.set('investigation', result.id);
       history.replaceState({}, '', url);
       this.investigationId = result.id;
-      this.dispatchEvent(new CustomEvent('investigation-draft-created', { bubbles: true, composed: true, detail: result }));
+      this.dispatchEvent(new CustomEvent('investigation-draft-created', {
+        bubbles: true,
+        composed: true,
+        detail: { ...result, startAnalysis: shouldStart },
+      }));
     } catch (e) {
       if (epoch === this.epoch) {
         this.unknown = !(e instanceof InvestigationApiError) || e.status >= 500;
         this.fail(e);
         if (this.unknown && !this.denied) this.error = '保存结果未知。请核对原请求；保留原范围与重试标识。';
       }
-    } finally { if (epoch === this.epoch) this.saving = false; }
+    } finally { if (epoch === this.epoch) { this.saving = false; this.savingStartAnalysis = false; } }
   }
   render() {
     const c = this.value?.context;
@@ -199,11 +210,12 @@ export class InvestigationEntry extends LitElement {
       ${!this.investigationId ? html`<p>本页仅核对授权事实，尚未进行模型分析。缺少模型不影响查看；审批、执行与恢复验证尚未开始。</p>` : nothing}
       ${this.loading ? html`<p role="status">正在读取原窗口内的事实…</p>` : nothing}
       ${this.error ? html`<p role="alert">${this.error}</p>` : nothing}
-      ${c ? html`<dl><dt>资源范围</dt><dd>${c.resourceRefs.map(r => `${r.type}:${r.id}（${r.role === 'primary' ? '主资源' : '关联资源'}）`).join('、')}</dd>
-        <dt>绝对观察窗口</dt><dd>${c.from} → ${c.to}</dd>
-        <dt>来源事件</dt><dd>${c.sourceEventIds.join('、') || '资源 / 指标历史入口'}</dd>
-        ${c.metric ? html`<dt>指标身份</dt><dd>${c.metric.id} · ${c.metric.semantic_version} · ${JSON.stringify(c.dimensions ?? {})}</dd>` : nothing}</dl>
-        ${this.value!.facts.map(f => html`<section aria-label="授权事实"><h3>${f.resource.type}:${f.resource.id}</h3>
+      ${c ? html`<dl><dt>资源范围</dt><dd>${c.resourceRefs.map(r => html`<span title=${`${r.type}:${r.id}`}>${friendlyResourceName(r, this.resourceNames)}（${r.role === 'primary' ? '主资源' : '关联资源'}）</span>`).reduce((acc: unknown[], item, idx) => idx ? [...acc, '、', item] : [item], [])}</dd>
+        <dt>观察窗口（本地时间）</dt><dd><time datetime=${c.from}>${displayTime(c.from)}</time> → <time datetime=${c.to}>${displayTime(c.to)}</time></dd>
+        <dt>来源事件</dt><dd>${c.sourceEventIds.length ? c.sourceEventIds.map(id => `#${id}`).join('、') : '资源 / 指标历史入口'}</dd>
+        ${c.metric ? html`<dt>指标身份</dt><dd>${c.metric.id} · ${c.metric.semantic_version}${Object.keys(c.dimensions ?? {}).length ? ` · ${JSON.stringify(c.dimensions)}` : ''}</dd>` : nothing}</dl>
+        <details class="coverage-note"><summary>查看原始时间与资源标识（技术详情）</summary><pre>${JSON.stringify({ resourceRefs: c.resourceRefs, from: c.from, to: c.to, sourceEventIds: c.sourceEventIds }, null, 2)}</pre></details>
+        ${this.value!.facts.map(f => html`<section aria-label="授权事实"><h3 title=${`${f.resource.type}:${f.resource.id}`}>${friendlyResourceName(f.resource, this.resourceNames)}</h3>
           ${f.source === 'hertzbeat' ? html`${f.metrics.map((metric: any) => {
             const count = (metric.series ?? []).reduce((total: number, series: any) =>
               total + series.points.filter((point: any) => point.value !== null).length, 0);
@@ -220,7 +232,7 @@ export class InvestigationEntry extends LitElement {
               const missingCount = Math.max(0, allBuckets.length - validCount);
               const coverageText = COVERAGE_STATE_LABELS[String(m.state ?? '')] ?? String(m.state ?? '未知');
               return html`<h4>${m.definition.id} · ${m.definition.semantic_version}</h4>
-                <p><strong>窗口内历史观测：</strong>有效 ${validCount} 条，缺失 ${missingCount} 个时间桶（观察窗口 ${c.from} → ${c.to}）。</p>
+                <p><strong>窗口内历史观测：</strong>有效 ${validCount} 条，缺失 ${missingCount} 个时间桶（观察窗口 ${displayTime(c.from)} → ${displayTime(c.to)}）。</p>
                 <p class="coverage-note">当前模板配置覆盖：${coverageText}（仅表示当前配置具备采集能力，不代表历史窗口已有观测）。</p>
                 ${m.series.map((s: any) => html`<p class="coverage-note">维度：${Object.keys(s.dimensions ?? {}).length ? Object.entries(s.dimensions).map(([k, v]) => `${k}=${v}`).join('，') : '整体'}</p>${this.rows(s.buckets)}`)}`;
             })}
@@ -230,8 +242,13 @@ export class InvestigationEntry extends LitElement {
       <div class="entry-actions">
         ${this.oversizedContext ? html`<button class="btn-primary" type="button" @click=${() => this.shrinkOversizedWindow()}>缩短为窗口末尾 31 天继续</button>` : nothing}
         ${!this.denied && !this.oversizedContext ? html`<button class="btn btn-refresh" ?disabled=${this.loading || this.saving} @click=${this.load}>重试读取</button>` : nothing}
-        ${!this.investigationId && !this.denied && !this.oversizedContext ? html`<button class="btn-primary" ?disabled=${this.saving || !this.value && !this.unknown} @click=${this.save}>${this.saving ? '正在保存…' : this.unknown ? '核对原保存请求' : '保存调查草案'}</button>` : nothing}
-        ${returnTo ? html`<a class="btn" href=${returnTo}>返回来源</a>` : nothing}
+        ${!this.investigationId && !this.denied && !this.oversizedContext ? (this.unknown
+          ? html`<button class="btn-primary" ?disabled=${this.saving} @click=${() => void this.save(this.pendingStartAnalysis)}>${this.saving ? '正在核对…' : '核对原保存请求'}</button>`
+          : html`
+            <button class="btn-primary" ?disabled=${this.saving || !this.value} @click=${() => void this.save(true)}>${this.saving && this.savingStartAnalysis ? '正在保存并启动…' : '保存并开始分析'}</button>
+            <button class="btn" ?disabled=${this.saving || !this.value} @click=${() => void this.save(false)}>${this.saving && !this.savingStartAnalysis ? '正在保存…' : '仅保存草案（不调模型）'}</button>
+          `) : nothing}
+        ${returnTo ? html`<a class="btn-ghost" href=${returnTo}>返回来源</a>` : nothing}
       </div>
     </app-card>`;
   }

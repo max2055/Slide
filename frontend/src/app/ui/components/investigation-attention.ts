@@ -4,7 +4,7 @@ import { OperationsApiError, OperationsResource, authorizedJson, operationLabels
 import { operationsStyles } from '../views/operations-styles.ts';
 import './app-card.ts';
 import './app-badge.ts';
-import {openWorkbenchRecord, restoreWorkbenchPosition} from '../workbench-position.ts';
+import {navigateWorkbenchLink, openWorkbenchRecord, restoreWorkbenchPosition} from '../workbench-position.ts';
 import { displayTime } from '../views/diagnosis-presentation.ts';
 import { investigationSubject, recordExcerpt } from '../views/record-summary.ts';
 export interface WorkspaceDecisionSummary {
@@ -172,8 +172,8 @@ export class InvestigationAttention extends LitElement {
           <span class="facts">${statusSummary}</span>
         </span>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <a class="btn-ghost btn-sm" href="/workbench?workspaceTab=investigations">全部调查</a>
-          ${this.canViewActions ? html`<a class="btn-ghost btn-sm" href="/workbench?workspaceTab=actions">历史行动</a>` : nothing}
+          <a class="btn-ghost btn-sm" href="/workbench?workspaceTab=investigations" @click=${(e: MouseEvent) => navigateWorkbenchLink(e, '/workbench?workspaceTab=investigations')}>全部调查</a>
+          ${this.canViewActions ? html`<a class="btn-ghost btn-sm" href="/workbench?workspaceTab=actions" @click=${(e: MouseEvent) => navigateWorkbenchLink(e, '/workbench?workspaceTab=actions')}>历史行动</a>` : nothing}
           <button class="btn btn-refresh" ?disabled=${p.loading||this.loadingMore||p.accessInvalidated} @click=${()=>this.load()}>刷新</button>
         </div>
       </div>

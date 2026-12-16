@@ -186,7 +186,7 @@ for (const viewport of diagnosisViewports) {
 }
 
 async function diagnosisFixture(page: Page, options: { permissions?: string[]; stale?: boolean; empty?: boolean; evidenceStatus?: number } = {}) {
-  const permissions = options.permissions ?? ['resources:view', 'ai:view', 'ai:manage'];
+  const permissions = options.permissions ?? ['resources:view', 'ai:view', 'chat:view'];
   await page.addInitScript(permissions => {
     localStorage.setItem('token', 'fixture-token');
     localStorage.setItem('refreshToken', 'fixture-refresh');

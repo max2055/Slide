@@ -5,6 +5,7 @@ import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
 import { icons } from '../../../icons.js';
 import { alertLevelVariant } from '../alert-levels.js';
 import { workspaceReturnTo } from '../workbench-routing.ts';
+import { navigateWorkbenchLink } from '../workbench-position.ts';
 import { safeDashboardReturn } from '../views/dashboard-model.js';
 import { resourceDetailUrl } from './resource-investigation-links.js';
 import {
@@ -211,7 +212,11 @@ export class HertzBeatEventList extends LitElement {
         return;
       }
       const result = await response.json() as { investigationId: string };
-      if (current() && /^[a-f0-9-]{36}$/.test(result.investigationId)) location.assign(workbench(result.investigationId));
+      if (current() && /^[a-f0-9-]{36}$/.test(result.investigationId)) {
+        const target = workbench(result.investigationId);
+        history.pushState({ workbenchOrigin: location.pathname + location.search }, '', target);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      }
     } catch {
       if (current()) this.investigationError = '未收到调查回执，请刷新核对是否已创建。';
     } finally {
@@ -240,7 +245,8 @@ export class HertzBeatEventList extends LitElement {
 
   private investigationLink(record: HertzBeatEvent) {
     if (!record.investigationId || record.investigationBlock === 'platform' || record.resource?.type === 'platform') return '—';
-    return html`<a class="record-link action-link" href=${workbench(record.investigationId)}>查看调查</a>
+    const href = workbench(record.investigationId);
+    return html`<a class="record-link action-link" href=${href} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, href)}>查看调查</a>
       ${this.investigationProgress(record)}`;
   }
 

@@ -272,13 +272,13 @@ test('real JWT/API/DB browser: exact event/history context, zero-model draft and
   expect(preview.body.facts[0].observations[0].sources[0].versions).toBeTruthy();
   for (const size of [{ width: 1440, height: 900 }, { width: 1366, height: 768 }, { width: 1920, height: 1080 }]) {
     await page.setViewportSize(size);
-    const save = entry.getByRole('button', { name: '保存调查草案', exact: true });
+    const save = entry.getByRole('button', { name: '仅保存草案（不调模型）', exact: true });
     await save.focus(); await expect(save).toBeFocused();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await entry.evaluate(el => el.scrollIntoView({ block: 'start' }));
     await page.screenshot({ path: `${output}/entry-${size.width}.png`, fullPage: true });
   }
-  const save = entry.getByRole('button', { name: '保存调查草案', exact: true });
+  const save = entry.getByRole('button', { name: '仅保存草案（不调模型）', exact: true });
   await save.focus(); await page.keyboard.press('Enter');
   await expect(page).toHaveURL(/investigation=[a-f0-9-]+/);
   const id = new URL(page.url()).searchParams.get('investigation')!;
@@ -291,7 +291,7 @@ test('real JWT/API/DB browser: exact event/history context, zero-model draft and
   await page.reload(); await expect(page.locator('investigation-entry table')).toBeVisible();
   expect(await counts()).toEqual(persisted);
   // Back to the original link and save again: persisted session key recovers original.
-  await page.goto(entryUrl()); await page.locator('investigation-entry').getByRole('button', { name: '保存调查草案', exact: true }).click();
+  await page.goto(entryUrl()); await page.locator('investigation-entry').getByRole('button', { name: '仅保存草案（不调模型）', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`investigation=${id}`)); expect(await counts()).toEqual(persisted);
   await writeFile(`${output}/real-flow.json`, JSON.stringify({ context: entryContext(), before, after: persisted,
     source: 'controlled formal observations + production JWT/API/MySQL + browser', modelCalls, testedSource: process.env.MAX242_SOURCE_SHA }, null, 2));
@@ -308,13 +308,11 @@ test('R1 real parent rerender and fact refresh preserve a committed save, contex
     const response = await route.fetch(); reached(); await gate; await route.fulfill({ response });
   });
   const before = await counts();
-  await entry.getByRole('button', { name: '保存调查草案', exact: true }).click();
+  await entry.getByRole('button', { name: '仅保存草案（不调模型）', exact: true }).click();
   await committed;
   try {
-    // Use the actual list read/filter path; it re-renders the real parent with a new equal parsed context.
-    const listed = page.waitForResponse(r => new URL(r.url()).pathname === '/api/investigations' && r.request().method() === 'GET');
-    await page.locator('form[aria-label="调查筛选"]').getByRole('button', { name: '筛选', exact: true }).click();
-    await listed;
+    // Re-render the real parent while the draft save is in flight so a fresh equal parsed context is passed down.
+    await page.locator('investigations-page').evaluate(async (el: any) => { el.requestUpdate(); await el.updateComplete; });
     // Also overlap an explicit fact reread with this save; only reads may supersede reads.
     await entry.evaluate(async (element: any) => { await element.load(); });
   } finally { release(); }
@@ -390,12 +388,12 @@ test('unknown commit recovers the same draft, server revocation clears facts and
     if (!dropped) { dropped = true; await route.fetch(); await route.abort('failed'); } else await route.continue();
   });
   const before = await counts();
-  await page.locator('investigation-entry').getByRole('button', { name: '保存调查草案', exact: true }).click();
+  await page.locator('investigation-entry').getByRole('button', { name: '仅保存草案（不调模型）', exact: true }).click();
   await expect(page.locator('investigation-entry').getByRole('button', { name: '核对原保存请求', exact: true })).toBeEnabled();
   const unknown = await counts(); expect(unknown.investigations).toBe(before.investigations + 1);
   // Reload before recovery keeps the previously stored key.
   await page.reload(); await expect(page.locator('investigation-entry table')).toBeVisible();
-  await page.locator('investigation-entry').getByRole('button', { name: '保存调查草案', exact: true }).click();
+  await page.locator('investigation-entry').getByRole('button', { name: '仅保存草案（不调模型）', exact: true }).click();
   await expect(page).toHaveURL(/investigation=/); expect(await counts()).toEqual(unknown);
   const id = new URL(page.url()).searchParams.get('investigation')!;
   // Remove resource visibility without changing the JWT; API must reload live grants.

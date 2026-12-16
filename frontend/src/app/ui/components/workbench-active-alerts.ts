@@ -3,6 +3,7 @@ import { customElement, property, state } from 'lit/decorators.js';
 import { apiClient, authFetch, SESSION_EXPIRED_EVENT } from '../../../api/index.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import { alertLevelVariant } from '../alert-levels.ts';
+import { navigateWorkbenchLink } from '../workbench-position.ts';
 import { displayTime } from '../views/diagnosis-presentation.ts';
 import {
   hertzBeatEventsPath,
@@ -219,7 +220,7 @@ export class WorkbenchActiveAlerts extends LitElement {
           ${item.investigationBlock === 'platform'
             ? html`<a class="btn btn-sm" href="/health?view=observations">平台诊断</a>`
             : item.investigationId
-              ? html`<a class="btn btn-sm" href=${investigationHref}>查看调查</a>`
+              ? html`<a class="btn btn-sm" href=${investigationHref} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, investigationHref)}>查看调查</a>`
               : this.canInvestigate && !item.investigationBlock
                 ? html`<button type="button" class="btn-primary btn-sm" ?disabled=${Boolean(this.launchingKey)}
                     @click=${() => void this.launchInvestigation(item)}>${isLaunching ? '发起中…' : '发起调查'}</button>`

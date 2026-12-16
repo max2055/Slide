@@ -20,6 +20,15 @@ export function returnToWorkbench(event: MouseEvent, destination: string) {
   }
 }
 
+export function navigateWorkbenchLink(event: MouseEvent, destination: string) {
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  if (workspaceReturnTo(destination) !== destination) return;
+  event.preventDefault();
+  const origin = location.pathname + location.search;
+  history.pushState({ workbenchOrigin: origin }, '', destination);
+  window.dispatchEvent(new PopStateEvent('popstate'));
+}
+
 export function openWorkbenchRecord(event: MouseEvent, destination: string, key: string, fromQueue?: WorkbenchOrigin) {
   if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   if (workspaceReturnTo(destination) !== destination) return;

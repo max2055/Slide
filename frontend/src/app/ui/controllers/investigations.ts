@@ -24,6 +24,15 @@ export const workspaceResourceLabels: Record<WorkspaceResourceType, string> = { 
 export interface WorkspaceResource { resource: { type: WorkspaceResourceType; id: number }; label: string; status: string; }
 export interface WorkspaceInventory { items: WorkspaceResource[]; truncated?: boolean; unavailableTypes?: WorkspaceResourceType[]; dataQuality: 'complete' | 'partial' | 'empty'; }
 export const workspaceResourceKey = (item: WorkspaceResource['resource']) => `${item.type}:${item.id}`;
+export function friendlyResourceName(
+  ref: { type: WorkspaceResourceType; id: number },
+  names?: Record<string, string>,
+): string {
+  const key = workspaceResourceKey(ref);
+  const resolved = names?.[key]?.trim();
+  if (resolved) return resolved;
+  return `${workspaceResourceLabels[ref.type] ?? ref.type} #${ref.id}`;
+}
 export async function loadWorkspaceResources(): Promise<WorkspaceInventory> {
   const response = await authFetch('/api/resources', { cache: 'no-store' });
   if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? '资源访问受限，请重新确认权限。' : '资源列表读取失败，请重试。');
@@ -133,7 +142,21 @@ export class InvestigationsController {
   listError = '';
   get multiResourceFilter() { return this.resourceFilters.length > 1; }
   private id = '';
-  constructor(private update: () => void, private client: DirectGatewayClient | null) {}
+  private hooks?: {
+    onDisconnected?: (info: { investigationId: string; revoked: boolean }) => void;
+    onFactsRestored?: (investigationId: string) => void;
+  };
+  private disconnectedWaitingRestore = false;
+  constructor(
+    private update: () => void,
+    private client: DirectGatewayClient | null,
+    hooks?: {
+      onDisconnected?: (info: { investigationId: string; revoked: boolean }) => void;
+      onFactsRestored?: (investigationId: string) => void;
+    },
+  ) {
+    this.hooks = hooks;
+  }
 
   private fail(error: unknown) {
     this.error = investigationErrorText(error);
@@ -147,6 +170,7 @@ export class InvestigationsController {
     this.listLoaded = false; this.listError = ''; this.resourceCursors.clear();
     this.forbidden = true; this.loading = false; this.detailLoading = false; this.online = false; this.busy = false; this.cancelRequested = false; this.pending = undefined; this.submission = undefined;
     this.historyBefore = null; this.unsubscribe?.(); this.unsubscribe = undefined;
+    this.disconnectedWaitingRestore = false;
   }
   dispose() { this.disposed = true; this.clearSensitive(); }
   async loadList(filters = this.filters, more = false, resources = this.resourceFilters) {
@@ -218,13 +242,16 @@ export class InvestigationsController {
   private receive(event: Record<string, unknown>, generation: number) {
     if (generation !== this.generation || this.disposed) return;
     if (event.type === 'investigation.disconnected') {
+      const disconnectedId = this.id;
+      const revoked = Boolean(event.revoked);
+      this.hooks?.onDisconnected?.({ investigationId: disconnectedId, revoked });
       this.contentEpoch++; this.listGeneration++;
       this.online = false;
       // A transport outage cannot prove continued authority. Drop content immediately.
       this.snapshot = null; this.history = []; this.evidence = []; this.results = { items: [], nextBefore: null };
       this.detail = null; this.list = { items: [], authorizedCounts: { total: 0 }, nextCursor: null };
-      if (event.revoked) { this.clearSensitive(); this.error = '访问权限已撤销，请重新确认权限。'; }
-      else this.error = '连接中断，内容已隐藏；重新连接后从服务器恢复。';
+      if (revoked) { this.clearSensitive(); this.error = '访问权限已撤销，请重新确认权限。'; }
+      else { this.disconnectedWaitingRestore = Boolean(disconnectedId); this.error = '连接中断，内容已隐藏；重新连接后从服务器恢复。'; }
     } else if (event.type === 'investigation.error') {
       this.fail(new InvestigationApiError(event.code === 'INVESTIGATION_NOT_FOUND' ? 404 : 503, String(event.code)));
     } else if (event.type === 'investigation.replay_required') {
@@ -274,7 +301,10 @@ export class InvestigationsController {
       if (!this.history.length) this.historyBefore = facts.nextBefore;
       this.history = [...new Map([...this.history, ...factMessages(facts)].map(m => [m.id, m])).values()];
       if (!detail.activeRequestId) this.cancelRequested = false;
+      const restored = this.disconnectedWaitingRestore && this.online;
+      if (restored) this.disconnectedWaitingRestore = false;
       this.update();
+      if (restored) this.hooks?.onFactsRestored?.(id);
     } catch (error) { if (generation === this.generation && epoch === this.contentEpoch) this.fail(error); }
   }
   async loadHistory() {

@@ -192,7 +192,7 @@ export class ResourceDiagnosisPage extends LitElement {
   private startFormalInvestigation(allowWhenActive = false) {
     if (!this.ownsSession() || !this.selected || this.busy || this.loading || !this.contextReady) return;
     if (!allowWhenActive && this.taskActive()) return;
-    if (!permissionMatches(this.permissions, 'ai:manage')) return;
+    if (!permissionMatches(this.permissions, 'chat:view')) return;
     const href = this.formalInvestigationHref(this.selected);
     history.pushState({}, '', href);
     window.dispatchEvent(new PopStateEvent('popstate'));
@@ -272,7 +272,7 @@ export class ResourceDiagnosisPage extends LitElement {
       ${this.statusUnconfirmed ? html`<p>当前执行状态无法确认；上次记录为${({ pending: '排队', running: '运行中', completed: '完成', failed: '失败', unknown: '未知' } as Record<string, string>)[task.status] ?? '待确认'}。先查询任务状态，不要重复提交分析。</p>` : nothing}
       <p class="metadata">创建时间 ${displayTime(task.createdAt)} · 完成时间 ${task.completedAt ? displayTime(task.completedAt) : '尚未确认'}</p>
       ${task.status === 'unknown' ? html`<p class="error">供应商可能已执行并计费，但结果无法确认。系统不会自动再次调用。</p>
-        <button class="btn" .disabled=${this.busy || !permissionMatches(this.permissions, 'ai:manage')} @click=${() => { this.retryDialogOpen = true; }}>确认后重新分析</button>
+        <button class="btn" .disabled=${this.busy || !permissionMatches(this.permissions, 'chat:view')} @click=${() => { this.retryDialogOpen = true; }}>确认后重新分析</button>
         <app-dialog .open=${this.retryDialogOpen} title="确认前往工作台重新调查" @app-dialog-close=${() => { this.retryDialogOpen = false; }}>
           <p>历史任务 #${task.analysisId} 的执行结果未知，供应商可能已执行并计费。原记录会只读保留；如需继续排查，可前往 AI 工作台发起新的正式只读调查（具体费用取决于模型和用量，目前无法估算）。</p>
           <div slot="footer"><button class="btn" @click=${() => { this.retryDialogOpen = false; }}>取消</button><button class="btn-primary" .disabled=${this.busy} @click=${() => { this.retryDialogOpen = false; this.startFormalInvestigation(true); }}>前往工作台发起新调查</button></div>
@@ -284,7 +284,7 @@ export class ResourceDiagnosisPage extends LitElement {
         <h3>分析结论（待人工确认）</h3>${conclusions.length ? html`<ul>${conclusions.map(value => html`<li>${value}</li>`)}</ul>` : summary ? html`<pre>${summary}</pre>` : html`<p>历史结果未提供结论，不能据此判断异常。</p>`}
         <h3>建议下一步</h3>${recommendations.length ? html`<ul>${recommendations.map(value => html`<li>${value.action}</li>`)}</ul><p>建议尚未执行，操作及恢复仍需人工确认。</p>` : html`<p>刷新当前证据并核对缺口，再人工确认处理方案。</p>`}<a href="#evidence-facts" @click=${async (event: Event) => { event.preventDefault(); this.evidenceKind = 'facts'; this.switchTab('evidence'); await this.updateComplete; this.renderRoot.querySelector<HTMLElement>('#evidence-facts')?.focus(); }}>查看当前资源证据</a>` : nothing}
       <details><summary>查看任务技术详情</summary><p>任务 ID ${task.analysisId} · 原始状态 ${task.status}</p><pre>${JSON.stringify(task, null, 2)}</pre></details>
-      ${this.selected && permissionMatches(this.permissions, 'ai:manage') ? html`<a class="btn" href=${this.formalInvestigationHref(this.selected)}>前往工作台发起新调查</a>` : nothing}
+      ${this.selected && permissionMatches(this.permissions, 'chat:view') ? html`<a class="btn" href=${this.formalInvestigationHref(this.selected)}>前往工作台发起新调查</a>` : nothing}
       <button class="btn" .disabled=${this.statusController !== null || this.statusTimer !== null} @click=${this.startStatus}>查询任务状态</button></section>`;
   }
   private resourceName(ref: ResourceRef | null) {
@@ -300,9 +300,9 @@ export class ResourceDiagnosisPage extends LitElement {
     if (!this.selected) return nothing;
     const evidence = this.evidence;
     const fresh = evidence?.facts.filter(item => item.quality === 'good' && evidenceFreshness(item) === '新鲜').length ?? 0;
-    return html`<div class="diagnosis-context" data-diagnosis-overview><div><div class="row"><h2>${this.resourceName(this.selected)}</h2>${badge(resourceLabels[this.selected.type])}${badge(!evidence || !fresh ? '当前证据不可用' : evidence.gaps.length || evidence.truncated ? '存在待补充证据' : '已读取当前观测',!evidence || !fresh || evidence.gaps.length || evidence.truncated ? 'warn' : 'muted')}</div><p class="caption">证据读取时间 ${displayTime(evidence?.generatedAt)}（不是观测时间） · 配置状态不代表健康结论</p></div><div class="actions"><button class="btn" .disabled=${this.busy || this.loading || !this.contextReady} @click=${() => this.diagnose()}>获取关联证据</button>${permissionMatches(this.permissions,'ai:manage') ? html`<button class="btn-primary" .disabled=${this.busy || this.loading || !this.contextReady || this.taskActive()} @click=${() => this.diagnose(true)}>开始只读诊断</button>` : nothing}</div></div>
+    return html`<div class="diagnosis-context" data-diagnosis-overview><div><div class="row"><h2>${this.resourceName(this.selected)}</h2>${badge(resourceLabels[this.selected.type])}${badge(!evidence || !fresh ? '当前证据不可用' : evidence.gaps.length || evidence.truncated ? '存在待补充证据' : '已读取当前观测',!evidence || !fresh || evidence.gaps.length || evidence.truncated ? 'warn' : 'muted')}</div><p class="caption">证据读取时间 ${displayTime(evidence?.generatedAt)}（不是观测时间） · 配置状态不代表健康结论</p></div><div class="actions"><button class="btn" .disabled=${this.busy || this.loading || !this.contextReady} @click=${() => this.diagnose()}>获取关联证据</button>${permissionMatches(this.permissions,'chat:view') ? html`<button class="btn-primary" .disabled=${this.busy || this.loading || !this.contextReady || this.taskActive()} @click=${() => this.diagnose(true)}>开始只读诊断</button>` : nothing}</div></div>
       <p class="diagnosis-intro">${this.loading ? '正在读取证据，尚不能判断异常。' : !evidence || !fresh ? '缺少有效的当前事实，不能据此判断当前正常或异常。' : '已读取当前观测；异常需结合规则评估与业务场景人工确认。'} <span class="caption">刷新、关联证据与状态查询不调用模型；只读诊断可能产生费用，具体金额取决于模型和用量，目前无法估算。</span></p>
-      ${!permissionMatches(this.permissions,'ai:manage') ? html`<div class="notice neutral"><div><strong>当前仅有浏览权限</strong>无只读诊断权限，需要 ai:manage；可继续查看资源证据。</div></div>` : nothing}
+      ${!permissionMatches(this.permissions,'chat:view') ? html`<div class="notice neutral"><div><strong>当前仅有浏览权限</strong>无只读诊断权限，需要 chat:view；可继续查看资源证据。</div></div>` : nothing}
       ${this.agentResult ? html`<p class="caption" role="status">任务 #${this.agentResult.analysisId} · ${this.statusUnconfirmed ? '任务状态待确认' : this.taskMessage || this.agentResult.status} <button class="link" @click=${() => this.switchTab('result')}>查看分析结果 →</button></p>` : nothing}`;
   }
   private resourceHref(ref: ResourceRef) {

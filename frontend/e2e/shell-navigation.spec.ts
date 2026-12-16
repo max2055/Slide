@@ -110,7 +110,7 @@ test('clicking sidebar AI 工作台 from an investigation resets query params ba
 
   await page.locator('.sidebar-nav a[href="/workbench"]').click();
   await expect(page).toHaveURL(/\/workbench$/);
-  await expect(page.getByRole('heading', { name: '运维工作台', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
   await expect(page.locator('investigation-attention')).toBeVisible();
 });
 

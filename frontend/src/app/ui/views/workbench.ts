@@ -4,6 +4,7 @@ import { keyed } from 'lit/directives/keyed.js';
 import { hasSlidePermission } from '../app-settings.ts';
 import type { DirectGatewayClient } from '../direct-gateway.ts';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
+import { tabKeydown } from './workspace-ui.ts';
 import './investigations.ts';
 import '../components/app-card.ts';
 import '../components/app-empty-state.ts';
@@ -22,7 +23,23 @@ export class WorkbenchPage extends LitElement {
   @state() private expired = false;
   @state() private createOpen = false;
   private selectedTab = false;
+  private savedTabSearch: Partial<Record<'investigations' | 'actions', string>> = {};
   createRenderRoot() { return this; }
+  private rememberCurrentTabSearch() {
+    const url = new URL(location.href);
+    if (!/\/workbench\/?$/.test(url.pathname)) return;
+    if (!this.home && !this.actions) {
+      if (!url.searchParams.has('investigation') && !url.searchParams.has('entry')) {
+        url.searchParams.set('workspaceTab', 'investigations');
+        this.savedTabSearch.investigations = url.search;
+      }
+    } else if (this.actions) {
+      if (!url.searchParams.has('plan')) {
+        url.searchParams.set('workspaceTab', 'actions');
+        this.savedTabSearch.actions = url.search;
+      }
+    }
+  }
   private pop = () => {
     const url = new URL(location.href);
     if (!/\/workbench\/?$/.test(url.pathname)) return;
@@ -38,9 +55,16 @@ export class WorkbenchPage extends LitElement {
   private authority = (event: Event) => {
     this.permissions = new Set((event as CustomEvent<{permissions: string[]}>).detail.permissions);
     this.createOpen = false;
+    this.savedTabSearch = {};
     this.epoch++;
   };
-  private expire = () => { this.expired = true; this.permissions = null; this.createOpen = false; this.epoch++; };
+  private expire = () => {
+    this.expired = true;
+    this.permissions = null;
+    this.createOpen = false;
+    this.savedTabSearch = {};
+    this.epoch++;
+  };
   connectedCallback() {
     super.connectedCallback();
     window.addEventListener('popstate', this.pop);
@@ -65,16 +89,28 @@ export class WorkbenchPage extends LitElement {
     super.disconnectedCallback();
   }
   private choose(actions: boolean, replace = false, home = false) {
+    this.rememberCurrentTabSearch();
+    const wasSameTab = this.actions === actions && this.home === home;
+    const currentUrl = new URL(location.href);
+    const leavingSubView = currentUrl.searchParams.has('investigation') || currentUrl.searchParams.has('entry') || currentUrl.searchParams.has('plan');
     this.selectedTab = true;
     this.createOpen = false;
     const u = new URL(location.href);
-    u.search = '';
-    if (!home) u.searchParams.set('workspaceTab', actions ? 'actions' : 'investigations');
-    history[replace ? 'replaceState' : 'pushState']({}, '', u);
-    this.actions = actions; this.home = home; this.epoch++;
+    if (home) {
+      u.search = '';
+    } else if (actions) {
+      u.search = this.savedTabSearch.actions || '?workspaceTab=actions';
+    } else {
+      u.search = this.savedTabSearch.investigations || '?workspaceTab=investigations';
+    }
+    if (u.href !== location.href) history[replace ? 'replaceState' : 'pushState']({}, '', u);
+    this.actions = actions;
+    this.home = home;
+    if (!wasSameTab || leavingSubView) this.epoch++;
   }
   private openInvestigation(id: string) {
     if (!id) return;
+    this.rememberCurrentTabSearch();
     this.selectedTab = true;
     this.createOpen = false;
     const u = new URL(location.href);
@@ -91,13 +127,14 @@ export class WorkbenchPage extends LitElement {
     const allowed = can(this.actions ? 'operations:actions:view' : 'chat:view');
     const showActiveAlerts = can('alert:view');
     const showSqlLink = can('instance:query');
+    const currentTab: 'home' | 'investigations' | 'actions' = this.home ? 'home' : this.actions ? 'actions' : 'investigations';
     return html`<style>${sharedBtnStyles.cssText}
       workbench-page { display:block; min-width:0; max-width:1660px; margin:auto; }
       workbench-page > nav { display:flex; gap:var(--space-xs); border-bottom:1px solid var(--border); margin-bottom:var(--space-md); }
       workbench-page > nav button { border-radius:0; border:0; border-bottom:2px solid transparent; padding:var(--space-sm) var(--space-lg); background:transparent; color:var(--muted); font:inherit; cursor:pointer; }
       workbench-page > nav button:hover:not(:disabled) { color:var(--text); }
       workbench-page > nav button:focus-visible { outline:2px solid var(--ring); outline-offset:-2px; }
-      workbench-page > nav button[aria-pressed=true] { color:var(--accent-text); border-bottom-color:var(--accent); font-weight:600; }
+      workbench-page > nav button[aria-selected=true] { color:var(--accent-text); border-bottom-color:var(--accent); font-weight:600; }
       workbench-page > nav button:disabled { opacity:.5; cursor:default; }
       workbench-page investigations-page .workspace-header h2, workbench-page investigations-page .workspace-header p { display:none; }
       workbench-page investigations-page .workspace-header { justify-content:flex-end; }
@@ -122,22 +159,23 @@ export class WorkbenchPage extends LitElement {
       @media(max-width:1120px) {
         workbench-page .workbench-home-grid { grid-template-columns:minmax(0,1fr); }
       }
-      workbench-page:has(investigations-page .workspace-detail) > header { display:none; }
+      workbench-page:has(investigations-page .workspace-detail) > header,
+      workbench-page:has(investigations-page .workspace-entry-only) > header { display:none; }
     </style>
-      <nav aria-label="工作台页签">
-        <button type="button" aria-pressed=${String(this.home)} ?disabled=${!can('chat:view')} @click=${() => this.choose(false, false, true)}>工作台</button>
-        <button type="button" aria-pressed=${String(!this.actions && !this.home)} ?disabled=${!can('chat:view')} @click=${() => this.choose(false)}>调查列表</button>
-        <button type="button" aria-pressed=${String(this.actions)} ?disabled=${!can('operations:actions:view')} @click=${() => this.choose(true)}>行动列表</button>
+      <nav role="tablist" aria-label="工作台页签" @keydown=${tabKeydown}>
+        <button role="tab" type="button" aria-selected=${String(currentTab === 'home')} tabindex=${currentTab === 'home' ? 0 : -1} ?disabled=${!can('chat:view')} @click=${() => this.choose(false, false, true)}>待处理</button>
+        <button role="tab" type="button" aria-selected=${String(currentTab === 'investigations')} tabindex=${currentTab === 'investigations' ? 0 : -1} ?disabled=${!can('chat:view')} @click=${() => this.choose(false)}>调查</button>
+        <button role="tab" type="button" aria-selected=${String(currentTab === 'actions')} tabindex=${currentTab === 'actions' ? 0 : -1} ?disabled=${!can('operations:actions:view')} @click=${() => this.choose(true)}>行动记录</button>
       </nav>
       ${!this.home ? html`<header>
-        <h1>${this.actions ? '历史行动记录（只读核验）' : '调查列表'}</h1>
-        ${this.actions ? html`<p>演示动作已停用，以下仅保留历史行动计划、审批与执行回执的只读核验。</p>` : nothing}
+        <h1>${this.actions ? '行动记录（历史只读）' : '调查'}</h1>
+        ${this.actions ? html`<p>演练动作已停用，以下仅保留历史行动计划、审批与执行回执的只读核验。</p>` : nothing}
       </header>` : nothing}
       ${!allowed ? html`<app-empty-state title="无访问权限" description="当前页签需要独立授权，请选择可访问页签或联系管理员。"></app-empty-state>` : keyed(`${this.home}:${this.actions}:${this.epoch}`, this.home
         ? html`
           <section class="workbench-home-bar" aria-label="值班快速入口">
             <div class="workbench-home-title">
-              <h1>运维工作台</h1>
+              <h1>待处理</h1>
               <p>集中跟进待处理调查、查看实时活跃告警并按需发起只读排查。</p>
             </div>
             <div class="workbench-home-actions">

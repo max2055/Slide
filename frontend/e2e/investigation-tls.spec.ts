@@ -101,10 +101,10 @@ test('trusted HTTPS same-origin WSS authenticates, resumes without replay and wi
     await page.getByRole('textbox', { name: '调查标题', exact: true }).fill('可信 TLS 调查');
     await page.getByLabel('常见场景', { exact: true }).selectOption('custom');
     await page.getByRole('textbox', { name: '调查目标', exact: true }).fill('读取合成只读指标');
-    if (!await page.getByRole('textbox', { name: '资源 ID', exact: true }).isVisible()) {
+    if (!await page.getByRole('textbox', { name: '资源标识', exact: true }).isVisible()) {
       await page.getByText('高级：按资源标识补充', { exact: true }).click();
     }
-    await page.getByRole('textbox', { name: '资源 ID', exact: true }).fill('101');
+    await page.getByRole('textbox', { name: '资源标识', exact: true }).fill('instance:101');
     await page.getByRole('button', { name: '提交调查', exact: true }).click();
     await expect(page.locator('.inv-title-row')).toContainText('已完成');
     const id = new URL(page.url()).searchParams.get('investigation')!; expect(id).toBeTruthy();

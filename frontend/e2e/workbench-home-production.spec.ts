@@ -1,4 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 
 const STANDARD_OPS_PERMISSIONS = [
   'chat:view',
@@ -11,6 +13,7 @@ const STANDARD_OPS_PERMISSIONS = [
 
 const INV_DB_ID = '11111111-1111-4111-8111-111111111142';
 const INV_NO_RESULT_ID = '22222222-2222-4222-8222-222222222299';
+const INV_RUNNING_ID = '33333333-3333-4333-8333-333333333355';
 
 async function setupProductionWorkbenchFixture(page: Page, permissions: string[] = STANDARD_OPS_PERMISSIONS) {
   const now = Date.now();
@@ -37,6 +40,12 @@ async function setupProductionWorkbenchFixture(page: Page, permissions: string[]
     owner: { kind: 'user', id: 10 },
     canOperate: true,
     derivedRunState: 'completed',
+    latestOutcome: {
+      resultId: 'res-db-1',
+      resultVersion: 1,
+      summary: 'orders 库存在长事务持有行锁导致后续写入阻塞。',
+      gaps: ['确认事务 8841 来源应用节点及提交超时设置'],
+    },
     createdAt: '2026-12-15T09:00:00.000Z',
     updatedAt: isoNow,
     hertzBeatSource: {
@@ -75,6 +84,30 @@ async function setupProductionWorkbenchFixture(page: Page, permissions: string[]
     updatedAt: isoNow,
   });
 
+  const runningInvestigation = () => ({
+    id: INV_RUNNING_ID,
+    sessionId: 'sess-run-55',
+    title: 'MySQL 主库连接数突发打满',
+    goal: '核查当前活跃连接与慢查询堆积来源',
+    profileId: 'ops',
+    version: 3,
+    lifecycle: 'open',
+    problemStatus: 'unconfirmed',
+    activeRequestId: 'req-live-55',
+    resources: [{ type: 'instance', id: 7, role: 'primary' }],
+    owner: { kind: 'user', id: 10 },
+    canOperate: true,
+    derivedRunState: 'running',
+    latestOutcome: {
+      resultId: 'res-run-0',
+      resultVersion: 1,
+      summary: '旧轮次摘要（不应用于运行中行）',
+      gaps: ['待补齐当前活跃会话分组'],
+    },
+    createdAt: '2026-12-15T09:15:00.000Z',
+    updatedAt: isoNow,
+  });
+
   const dbResult = {
     id: 'res-db-1',
     version: 1,
@@ -87,7 +120,7 @@ async function setupProductionWorkbenchFixture(page: Page, permissions: string[]
       facts: [{ statement: 'INNODB_TRX 显示事务 8841 持锁超过 45 秒', evidenceIds: ['ev-orig-1'] }],
       claims: [{ statement: '长事务未提交引起锁等待链', kind: 'inference', supportingEvidenceIds: ['ev-orig-1'], contradictingEvidenceIds: [] }],
       hypotheses: [],
-      unresolvedQuestions: [],
+      unresolvedQuestions: ['确认事务 8841 来源应用节点及提交超时设置'],
       recommendations: [{ action: '前往 SQL 工作台核对阻塞会话并执行受控处置', priority: 'high' }],
       problemStatus: 'unconfirmed',
       rootCauseVerification: { status: 'unverified' },
@@ -114,18 +147,48 @@ async function setupProductionWorkbenchFixture(page: Page, permissions: string[]
       socket.send(JSON.stringify({ type: 'auth_ok' }));
     } else if (parsed.type === 'investigation.watch') {
       const isDb = parsed.id === INV_DB_ID;
+      const isRunning = parsed.id === INV_RUNNING_ID;
       socket.send(JSON.stringify({
         type: 'investigation.snapshot',
         investigationId: parsed.id,
         watermark: 1,
         documents: [],
         metadata: {
-          version: isDb ? 4 : noResultVersion,
-          lifecycle: isDb ? 'open' : noResultLifecycle,
+          version: isDb ? 4 : isRunning ? 3 : noResultVersion,
+          lifecycle: isDb ? 'open' : isRunning ? 'open' : noResultLifecycle,
           problemStatus: 'unconfirmed',
         },
-        runs: [],
-        projection: { runs: {}, documents: [] },
+        runs: isRunning ? [{ runId: 'run-live-55', state: 'running', requestId: 'req-live-55' }] : [],
+        projection: isRunning
+          ? {
+            runs: {
+              'run-live-55': {
+                runId: 'run-live-55',
+                sessionId: 'sess-run-55',
+                phase: 'tools',
+                parts: [
+                  {
+                    seq: 1,
+                    part: {
+                      type: 'tool_call',
+                      call: { id: 'tc-live-0', function: { name: 'query_metrics', arguments: '{}' } },
+                      tool: { name: 'query_metrics', phase: 'persisted' },
+                    },
+                  },
+                  {
+                    seq: 2,
+                    part: {
+                      type: 'tool_call',
+                      call: { id: 'tc-live-1', function: { name: 'read_mysql_activity', arguments: '{}' } },
+                      tool: { name: 'read_mysql_activity', phase: 'running' },
+                    },
+                  },
+                ],
+              },
+            },
+            documents: [],
+          }
+          : { runs: {}, documents: [] },
         evidenceIds: isDb ? ['ev-orig-1', 'ev-retest-99'] : [],
         truncated: false,
         nextBefore: null,
@@ -215,15 +278,58 @@ async function setupProductionWorkbenchFixture(page: Page, permissions: string[]
 
     if (path === '/api/investigations') {
       const resourceParam = reqUrl.searchParams.get('resource');
-      const all = [dbInvestigation(), noResultInvestigation()];
+      const all = [dbInvestigation(), runningInvestigation(), noResultInvestigation()];
       const filtered = resourceParam === 'instance:7'
         ? all.filter(item => item.lifecycle === 'open')
         : all;
       return route.fulfill({ json: { items: filtered, authorizedCounts: { total: filtered.length }, nextCursor: null } });
     }
 
+    if (path === '/api/investigations/entry-facts' && method === 'POST') {
+      const requested = route.request().postDataJSON();
+      return route.fulfill({
+        json: {
+          context: requested,
+          modelInvoked: false,
+          facts: [
+            {
+              resource: { type: 'instance', id: 7 },
+              source: 'hertzbeat',
+              metrics: [
+                {
+                  id: 'mysql.threads_connected',
+                  label: 'MySQL 活跃连接数',
+                  status: 'available',
+                  series: [{ points: [{ time: now - 180_000, value: 380 }, { time: now - 60_000, value: 412 }] }],
+                },
+                {
+                  id: 'mysql.innodb.lock_wait_time',
+                  label: 'InnoDB 锁等待时长',
+                  status: 'available',
+                  series: [{ points: [{ time: now - 180_000, value: 12 }, { time: now - 60_000, value: 35 }] }],
+                },
+              ],
+            },
+          ],
+        },
+      });
+    }
+
+    if (path === '/api/operations/actions/plans') {
+      return route.fulfill({ json: { items: [], partial: false, nextCursor: null } });
+    }
+
     if (path === `/api/investigations/${INV_DB_ID}`) {
       return route.fulfill({ json: dbInvestigation() });
+    }
+    if (path === `/api/investigations/${INV_RUNNING_ID}`) {
+      return route.fulfill({ json: runningInvestigation() });
+    }
+    if (path === `/api/investigations/${INV_RUNNING_ID}/results`) {
+      return route.fulfill({ json: { items: [], nextBefore: null } });
+    }
+    if (path === `/api/investigations/${INV_RUNNING_ID}/workflow`) {
+      return route.fulfill({ json: { investigationId: INV_RUNNING_ID, version: 3, scopeVersion: 's-run', resources: [{ type: 'instance', id: 7, role: 'primary' }], suggestions: [], partial: false, receipts: [], nextBefore: null } });
     }
     if (path === `/api/investigations/${INV_NO_RESULT_ID}`) {
       if (method === 'PATCH') {
@@ -370,7 +476,7 @@ for (const [width, height] of [[1366, 768], [1440, 900], [1920, 1080]]) {
     await page.setViewportSize({ width, height });
     await page.goto('/workbench');
 
-    await expect(page.getByRole('heading', { name: '运维工作台', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '新建调查', exact: true })).toBeVisible();
     await expect(page.locator('investigation-attention')).toBeVisible();
     await expect(page.locator('details investigation-attention')).toHaveCount(0);
@@ -424,7 +530,7 @@ test('standard ops end-to-end loop: /workbench -> DB investigation -> SQL Workbe
   await expect(page).toHaveURL(new RegExp(`investigation=${INV_DB_ID}`));
 
   // 4. Tab 2 recovered retest -> one-click prefill into Tab 3 recovery close
-  await page.getByRole('tab', { name: '行动计划与验证' }).click();
+  await page.getByRole('tab', { name: '处置与复测' }).click();
   const workflow = page.locator('investigation-workflow');
   await workflow.getByRole('button', { name: '基于本次复测确认恢复并关闭' }).first().click();
   const feedback = page.locator('investigation-feedback');
@@ -450,7 +556,7 @@ test('standard ops end-to-end loop: /workbench -> DB investigation -> SQL Workbe
   // 6. Clicking sidebar AI 工作台 resets back to /workbench home
   await page.locator('.sidebar-nav a[href="/workbench"]').click();
   await expect(page).toHaveURL(/\/workbench$/);
-  await expect(page.getByRole('heading', { name: '运维工作台', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
 
   // 7. Permission alignment: dashboard 只读诊断 enabled with chat:view (no ai:manage); /chat hidden without chat:view
   await page.goto('/dashboard');
@@ -464,6 +570,126 @@ test('standard ops end-to-end loop: /workbench -> DB investigation -> SQL Workbe
     window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: ['view_dashboard'] } }));
   });
   await expect(page.locator('.sidebar-nav a[href="/chat"]')).toHaveCount(0);
+
+  expect(tracker.legacyCalls).toEqual([]);
+  expect(tracker.apiErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+async function capture1162(page: Page, name: string) {
+  const dir = process.env.WORKBENCH_1162_SCREENSHOT_DIR;
+  if (!dir) return;
+  await mkdir(dir, { recursive: true });
+  await page.screenshot({ path: join(dir, `${name}.png`), fullPage: false, animations: 'disabled' });
+}
+
+test('workbench IA & UX upgrades: tabs, friendly names, running progress, unified continue, handoff dialog & isolated entry (#1162)', async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', error => pageErrors.push(error.message));
+  const tracker = await setupProductionWorkbenchFixture(page);
+
+  // 1. On-Duty Home across desktop viewports (1440, 1366, 1920)
+  for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
+    await page.setViewportSize({ width, height });
+    await page.goto('/workbench');
+    await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
+    await expect(page.getByRole('tablist', { name: '工作台页签' })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await capture1162(page, `01-home-${width}x${height}`);
+  }
+
+  // 2. Keyboard tab switch to「调查」+ col 4 summary/gap + friendly resource names + local filters + per-tab filter persistence
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/workbench');
+  const homeTab = page.getByRole('tab', { name: '待处理', exact: true });
+  await homeTab.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('tab', { name: '调查', exact: true })).toBeFocused();
+  await page.getByRole('tab', { name: '调查', exact: true }).click();
+  await expect(page).toHaveURL(/workspaceTab=investigations/);
+  await expect(page.getByRole('heading', { name: '调查', exact: true })).toBeVisible();
+  const table = page.locator('investigations-page table');
+  await expect(table).toContainText('结论与缺口摘要');
+  await expect(table).toContainText('mysql-prod-1');
+  await expect(table).not.toContainText('instance:7');
+  await expect(table).toContainText('orders 库存在长事务持有行锁');
+  await expect(table).not.toContainText('旧轮次摘要（不应用于运行中行）');
+  await capture1162(page, '02-investigations-list-1440x900');
+
+  // Filter by execution state & verify tab-switch preserves filter without page reload
+  await page.getByRole('combobox', { name: '执行态筛选', exact: true }).selectOption('running');
+  await expect(page.locator('button[data-investigation]')).toHaveCount(1);
+  await expect(page.locator('button[data-investigation]').first()).toHaveAttribute('data-investigation', INV_RUNNING_ID);
+  await expect(table).toContainText('MySQL 主库连接数突发打满');
+  await page.getByRole('tab', { name: '待处理', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
+  await page.getByRole('tab', { name: '调查', exact: true }).click();
+  await expect(page).toHaveURL(/exec=running/);
+  await expect(page.locator('button[data-investigation]')).toHaveCount(1);
+
+  // 3. Running investigation detail: live Hero progress + 查看过程 → + friendly resource names
+  await page.locator('button[data-investigation]').first().click();
+  await expect(page).toHaveURL(new RegExp(`investigation=${INV_RUNNING_ID}`));
+  await expect(page.locator('.inv-banner--info')).toContainText('read_mysql_activity');
+  await expect(page.locator('.inv-meta')).toContainText('mysql-prod-1');
+  await expect(page.locator('.inv-meta')).not.toContainText('instance:7');
+  await capture1162(page, '03-detail-running-1440x900');
+  await page.locator('.inv-banner--info').getByRole('button', { name: /查看过程/ }).click();
+  await expect(page.getByRole('tab', { name: /^执行过程/ })).toHaveAttribute('aria-selected', 'true');
+
+  // 4. Completed DB detail: cleaned Tab 2「处置与复测」, unified Tab 3「继续排查」, Hero「交接草案」dialog
+  await page.goto(`/workbench?investigation=${INV_DB_ID}`);
+  await expect(page.getByRole('heading', { name: 'MySQL 主库锁等待飙升' })).toBeVisible();
+  await expect(page.locator('.inv-meta')).toContainText('mysql-prod-1');
+  await capture1162(page, '04-detail-evidence-1440x900');
+
+  await page.getByRole('tab', { name: '处置与复测', exact: true }).click();
+  await expect(page.locator('investigation-workflow')).toBeVisible();
+  await expect(page.locator('investigation-handoff')).toHaveCount(0);
+  await expect(page.locator('investigation-operation-context')).toHaveCount(0);
+  await capture1162(page, '05-detail-tab2-workflow-1440x900');
+
+  // Unified Tab 3「继续排查」+ embedded gap supplement
+  await page.getByRole('tab', { name: /^补充与协作/ }).click();
+  await expect(page.locator('.inv-continue-card')).toHaveCount(1);
+  await expect(page.locator('investigation-supplement')).toHaveCount(0);
+  await capture1162(page, '06-detail-tab3-continue-1440x900');
+  await page.getByRole('button', { name: /^针对缺口补充/ }).click();
+  await expect(page.locator('investigation-supplement')).toBeVisible();
+  await page.setViewportSize({ width: 1366, height: 768 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await capture1162(page, '07-detail-tab3-gap-1366x768');
+
+  // Hero「交接草案」auto-loading dialog
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.locator('.inv-hero-actions').getByRole('button', { name: '交接草案', exact: true }).click();
+  const handoffDialog = page.locator('app-dialog[title="交接草案"]');
+  await expect(handoffDialog).toContainText('orders 库存在长事务持有行锁');
+  await capture1162(page, '08-detail-handoff-dialog-1440x900');
+  await page.keyboard.press('Escape');
+
+  // 5. Isolated ?entry= confirmation mode (hides historical list & filters below, friendly resource name, dual actions)
+  const entryPayload = encodeURIComponent(JSON.stringify({
+    schemaVersion: 1,
+    source: 'dashboard',
+    subject: { kind: 'resource', resource: { type: 'instance', id: 7 } },
+    resourceRefs: [{ type: 'instance', id: 7, role: 'primary' }],
+    sourceEventIds: [],
+    from: '2026-12-15T08:00:00.000Z',
+    to: '2026-12-15T09:00:00.000Z',
+    returnTo: '/dashboard?scope=instance',
+    title: 'MySQL 主库连接数与锁等待确认',
+  }));
+  await page.goto(`/workbench?entry=${entryPayload}`);
+  const entryEl = page.locator('investigation-entry');
+  await expect(entryEl).toContainText('mysql-prod-1');
+  await expect(entryEl).not.toContainText('instance:7');
+  await expect(entryEl.getByRole('button', { name: '保存并开始分析', exact: true })).toBeVisible();
+  await expect(entryEl.getByRole('button', { name: '仅保存草案（不调模型）', exact: true })).toBeVisible();
+  await expect(page.locator('form[aria-label="调查筛选"]')).toHaveCount(0);
+  await expect(page.locator('button[data-investigation]')).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await capture1162(page, '09-entry-isolated-1440x900');
 
   expect(tracker.legacyCalls).toEqual([]);
   expect(tracker.apiErrors).toEqual([]);
