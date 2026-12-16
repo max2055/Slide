@@ -199,6 +199,12 @@ export class EventCenterPage extends LitElement {
     window.history.replaceState(window.history.state, '', url);
   }
 
+  async refreshReadData(): Promise<void> {
+    const target = this.shadowRoot?.querySelector('hertzbeat-event-list, hertzbeat-delivery-receipts') as
+      (Element & { refreshReadData?: () => Promise<void> }) | null;
+    await target?.refreshReadData?.();
+  }
+
   private renderView() {
     if (this.activeView === 'notifications') {
       return html`

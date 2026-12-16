@@ -221,4 +221,13 @@ describe('database log availability', () => {
     });
     expect(mocks.withConnection).toHaveBeenCalledWith(392, expect.any(Function));
   });
+
+  it('returns connection-unavailable (never null) when on-demand withConnection returns null', async () => {
+    mocks.execute.mockResolvedValueOnce([[{ db_type: 'mysql', status: 'active', lifecycle_state: 'available', has_history: 0 }]]);
+    mocks.getConnection.mockReturnValue(null);
+    mocks.withConnection.mockResolvedValueOnce(null);
+    expect(await databaseLogService.getAvailability(392)).toEqual({
+      source: 'mysql_error', sourceStatus: 'connection-unavailable', hasHistory: false,
+    });
+  });
 });

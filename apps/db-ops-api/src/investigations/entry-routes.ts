@@ -48,33 +48,61 @@ async function resolveHertzBeatEventResource(pool: NonNullable<ReturnType<typeof
   }
 }
 
+const VALID_ENTRY_RESOURCE_TYPES = new Set(['instance', 'server', 'network_device'] as const);
+type EntryResourceType = 'instance' | 'server' | 'network_device';
+
+function parseLegacyResourceRef(
+  payload: unknown,
+  fallbackInstanceId: unknown,
+): { type: EntryResourceType; id: number } | null {
+  let candidate: { type?: unknown; id?: unknown } | null = null;
+  if (payload) {
+    try {
+      const parsed = typeof payload === 'string' ? JSON.parse(payload) : payload;
+      candidate = parsed && typeof parsed === 'object'
+        ? (parsed as { resource?: { type?: unknown; id?: unknown } }).resource ?? null
+        : null;
+    } catch {
+      return null;
+    }
+  } else {
+    candidate = { type: 'instance', id: fallbackInstanceId };
+  }
+  if (!candidate) return null;
+  const type = candidate.type;
+  const id = Number(candidate.id);
+  if (typeof type !== 'string' || !VALID_ENTRY_RESOURCE_TYPES.has(type as EntryResourceType)) return null;
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  return { type: type as EntryResourceType, id };
+}
+
 export async function checkEntryEvents(actor: ActorContext, context: InvestigationEntryContext) {
   if (!context.sourceEventIds.length) return;
   const live = await actorContextService.revalidateActor(actor, actor.requestId);
   if (!hasPermission(new Set(actor.permissions), 'alert:view') || !hasPermission(new Set(live.permissions), 'alert:view')) throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND');
   const pool = dbConnection.getPool();
   if (!pool) throw new InvestigationStoreError('INVESTIGATION_QUEUE_UNAVAILABLE');
+  const matchesContext = (ref: { type: EntryResourceType; id: number }) =>
+    context.resourceRefs.some(r => r.type === ref.type && r.id === ref.id);
   for (const id of context.sourceEventIds) {
+    let legacyReadable = false;
     const [eventRows] = await pool.execute<any[]>('SELECT id, instance_id FROM alert_events WHERE id = ? LIMIT 1', [id]);
     const event = eventRows[0];
-    let ref: { type: 'instance' | 'server' | 'network_device'; id: number } | null = null;
     if (event) {
       const [rows] = await pool.execute<any[]>('SELECT payload FROM metric_trigger_episodes WHERE event_id=?', [id]);
-      const payload = rows[0]?.payload;
-      const candidate = payload ? (typeof payload === 'string' ? JSON.parse(payload) : payload).resource
-        : { type: 'instance', id: Number(event.instance_id) };
-      if (candidate && Number.isSafeInteger(Number(candidate.id)) && Number(candidate.id) > 0) {
-        ref = { type: candidate.type, id: Number(candidate.id) };
+      const legacyRef = parseLegacyResourceRef(rows[0]?.payload, event.instance_id);
+      if (legacyRef && canReadResource(live, legacyRef)) {
+        legacyReadable = true;
+        if (matchesContext(legacyRef)) continue;
       }
-    } else {
-      ref = await resolveHertzBeatEventResource(pool, id);
     }
-    if (!ref || !Number.isSafeInteger(Number(ref.id)) || Number(ref.id) <= 0
-      || !canReadResource(live, { type: ref.type, id: Number(ref.id) })) {
-      throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND');
-    }
-    if (!context.resourceRefs.some(r => r.type === ref.type && r.id === Number(ref.id)))
+    const hertzBeatRef = await resolveHertzBeatEventResource(pool, id);
+    const hertzBeatReadable = Boolean(hertzBeatRef && canReadResource(live, hertzBeatRef));
+    if (hertzBeatRef && hertzBeatReadable && matchesContext(hertzBeatRef)) continue;
+    if (legacyReadable || hertzBeatReadable) {
       throw new InvestigationStoreError('INVESTIGATION_INPUT_INVALID');
+    }
+    throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND');
   }
   const final = await actorContextService.revalidateActor(actor, actor.requestId);
   if (!hasPermission(new Set(actor.permissions), 'alert:view') || !hasPermission(new Set(final.permissions), 'alert:view'))

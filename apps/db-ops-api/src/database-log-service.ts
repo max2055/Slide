@@ -570,7 +570,7 @@ ${logContent}
       const existing = databaseService.getConnection(instanceId);
       if (existing?.connected) {
         const status = await this.probeSourceConnection(existing, source);
-        return instanceAccessLifecycle.isRevoked(instanceId) ? 'not-configured' : status;
+        return instanceAccessLifecycle.isRevoked(instanceId) ? 'not-configured' : (status ?? 'connection-unavailable');
       }
       // On-demand connections do not keep idle persistent pools; probe via short-lived withConnection
       // instead of falsely reporting 'connection-unavailable' for reachable instances.
@@ -581,7 +581,7 @@ ${logContent}
           if (!conn?.connected) return 'connection-unavailable' as const;
           return this.probeSourceConnection(conn, source);
         });
-        return instanceAccessLifecycle.isRevoked(instanceId) ? 'not-configured' : status;
+        return instanceAccessLifecycle.isRevoked(instanceId) ? 'not-configured' : (status ?? 'connection-unavailable');
       } catch {
         return instanceAccessLifecycle.isRevoked(instanceId) ? 'not-configured' : 'connection-unavailable';
       }

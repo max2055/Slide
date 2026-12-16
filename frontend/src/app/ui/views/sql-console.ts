@@ -895,7 +895,8 @@ export class SqlConsolePage extends LitElement {
   }
 
   private async _openIndexDiagnostics() {
-    if (!this.selectedId) return;
+    const selected = this.instances.find(instance => instance.id === this.selectedId);
+    if (!selected || this._isRetiredLegacyInstance(selected)) return;
     this.indexDialogOpen = true;
     this.indexModuleError = '';
     if (!this.indexModuleReady) {
@@ -3240,8 +3241,8 @@ export class SqlConsolePage extends LitElement {
         </button>
         <button class="btn btn-format" ?disabled=${!this.activeTab?.editorView} @click=${this._formatSQL}>格式化</button>
         ${instance && this._canViewIndexes ? html`
-          <button type="button" class="btn" @click=${() => void this._openIndexDiagnostics()}>索引诊断</button>
-        ` : instance && this._canViewInstanceDetail ? html`
+          <button type="button" class="btn" ?disabled=${this._isRetiredLegacyInstance(instance)} @click=${() => void this._openIndexDiagnostics()}>索引诊断</button>
+        ` : instance && !this._isRetiredLegacyInstance(instance) && this._canViewInstanceDetail ? html`
           <a class="btn" href=${`/instance-detail?id=${instance.id}&detailTab=diagnosis`}>索引诊断</a>
         ` : nothing}
         <span style="font-size:12px;color:var(--muted)">${instance ? `${instance.db_type?.toUpperCase()} SQL` : ""}</span>
