@@ -50,3 +50,16 @@ it.each(["removed", "revoked"])("late link cannot navigate after %s", async (mod
   expect(navigate).not.toHaveBeenCalled();
   window.removeEventListener("slide-navigate", navigate);
 });
+it("handles disabled legacy bridge 503 without navigating", async () => {
+  vi.mocked(authFetch).mockResolvedValue(
+    new Response(JSON.stringify({ error: "INVESTIGATION_LEGACY_BRIDGE_DISABLED" }), { status: 503 }),
+  );
+  const navigate = vi.fn();
+  window.addEventListener("slide-navigate", navigate);
+  const element = await mount();
+  element.shadowRoot!.querySelector("button")!.click();
+  await vi.waitFor(() => expect(authFetch).toHaveBeenCalledTimes(1));
+  await new Promise((r) => setTimeout(r, 0));
+  expect(navigate).not.toHaveBeenCalled();
+  window.removeEventListener("slide-navigate", navigate);
+});

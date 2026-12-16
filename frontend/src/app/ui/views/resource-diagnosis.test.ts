@@ -66,14 +66,15 @@ describe('business diagnosis explanation', () => {
     const text = element.shadowRoot.querySelector('[data-analysis-id]').textContent;
     expect(text).toContain('部分完成'); expect(text).toContain('CPU 超出配置范围'); expect(text).toContain('检查采集连接'); expect(text).toContain('2026-10-01'); expect(text).toContain('未验证 Evidence ID');
   });
-  it('blocks normal submissions for unknown results and preserves confirmation retry payload', async () => {
+  it('blocks normal submissions for unknown results and routes confirmed handoff to /workbench without calling diagnose-agent', async () => {
     const element = await mount(); element.agentResult = { analysisId: 7, status: 'unknown' };
     await element.diagnose(true);
     expect(authFetch.mock.calls.some(([url]) => url.endsWith('/diagnose-agent'))).toBe(false);
-    authFetch.mockImplementation(async (url: string) => ({ ok: !url.endsWith('/evaluation'), json: async () => url.includes('diagnose-agent') || url.includes('/analyses/') ? { analysisId: 8, status: 'unknown' } : { items: [], gaps: [], truncated: false } }));
-    await element.diagnose(true, 7);
-    const call = authFetch.mock.calls.find(([url]) => url.endsWith('/diagnose-agent'));
-    expect(JSON.parse(call![1].body)).toEqual({ retryOf: 7, confirmUnknownRetry: true });
+    expect(location.pathname).not.toBe('/workbench');
+    element.startFormalInvestigation(true);
+    expect(authFetch.mock.calls.some(([url]) => url.endsWith('/diagnose-agent'))).toBe(false);
+    expect(location.pathname).toBe('/workbench');
+    expect(decodeURIComponent(location.search)).toContain('"type":"instance","id":1');
   });
   it('shows an unconfirmed query separately from the last running state', async () => {
     const element = await mount(); element.agentResult = { analysisId: 7, status: 'running' }; element.statusDeadline = Date.now() - 1;
@@ -104,15 +105,13 @@ describe('business diagnosis explanation', () => {
 });
 
 describe('tracked read-only diagnosis', () => {
-  it('stops polling unknown and sends a billable retry only after the confirmation button', async () => {
+  it('stops polling historical unknown and hands off to /workbench only after explicit confirmation', async () => {
     await import('./resource-diagnosis.js'); localStorage.setItem('permissions', '["*"]');
     history.replaceState({}, '', '/resource-diagnosis?resourceType=server&resourceId=3&analysisId=42');
     authFetch.mockImplementation(async (url: string) => ({ ok: !url.endsWith('/evaluation'), json: async () => {
       if (url === '/api/resources') return { items: [] };
       if (url.endsWith('/evidence')) return { facts: [], inferences: [], hypotheses: [], gaps: [], truncated: false };
       if (url.endsWith('/analyses/42')) return { analysisId: 42, status: 'unknown' };
-      if (url.endsWith('/diagnose-agent')) return { analysisId: 43, status: 'queued' };
-      if (url.endsWith('/analyses/43')) return { analysisId: 43, status: 'pending' };
       return { items: [], gaps: [], truncated: false };
     } }));
     const element = document.createElement('resource-diagnosis-page') as any;
@@ -121,35 +120,29 @@ describe('tracked read-only diagnosis', () => {
     const retry = [...element.shadowRoot.querySelectorAll('button')].find((button: any) => button.textContent.includes('确认后重新分析')) as HTMLButtonElement;
     retry.click(); await element.updateComplete;
     expect(authFetch.mock.calls.filter(([url]) => url.endsWith('/diagnose-agent'))).toHaveLength(0);
-    const confirm = [...element.shadowRoot.querySelectorAll('button')].find((button: any) => button.textContent.includes('接受可能再次计费并重试')) as HTMLButtonElement;
-    confirm.click(); await vi.waitFor(() => expect(authFetch.mock.calls.filter(([url]) => url.endsWith('/diagnose-agent'))).toHaveLength(1));
-    const call = authFetch.mock.calls.find(([url]) => url.endsWith('/diagnose-agent'));
-    expect(JSON.parse(call![1].body)).toEqual({ retryOf: 42, confirmUnknownRetry: true });
+    const confirm = [...element.shadowRoot.querySelectorAll('button')].find((button: any) => button.textContent.includes('前往工作台发起新调查')) as HTMLButtonElement;
+    confirm.click();
+    expect(location.pathname).toBe('/workbench');
+    expect(decodeURIComponent(location.search)).toContain('"type":"server","id":3');
+    expect(authFetch.mock.calls.filter(([url]) => url.endsWith('/diagnose-agent'))).toHaveLength(0);
   });
-  it.each(['instance', 'server', 'network_device'])('follows %s cached receipt to a real result without auto submitting', async type => {
+  it.each(['instance', 'server', 'network_device'])('routes %s read-only diagnosis to formal /workbench investigation without calling diagnose-agent', async type => {
     await import('./resource-diagnosis.js');
     localStorage.setItem('permissions', '["*"]');
     history.replaceState({}, '', `/resource-diagnosis?resourceType=${type}&resourceId=3&returnTo=%2Fdashboard%3Fscope%3Dserver`);
-    let status = 'running';
     authFetch.mockImplementation(async (url: string) => ({ ok: !url.endsWith('/evaluation'), json: async () => {
       if (url === '/api/resources') return { items: [] };
       if (url.endsWith('/evidence')) return { facts: [], inferences: [], hypotheses: [], gaps: [], truncated: false };
-      if (url.endsWith('/diagnose-agent')) return { analysisId: 42, status: 'cached' };
-      if (url.endsWith('/analyses/42')) return { analysisId: 42, status, result: status === 'completed' ? { summary: 'Real stored result' } : null };
       return { items: [], gaps: [], truncated: false };
     } }));
     const element = document.createElement('resource-diagnosis-page') as any;
-    document.body.append(element); await new Promise(resolve => setTimeout(resolve, 10));
+    document.body.append(element); await vi.waitFor(() => expect(element.loading).toBe(false));
     expect(authFetch.mock.calls.some(([url]) => url.endsWith('/diagnose-agent'))).toBe(false);
-    await element.diagnose(true); await new Promise(resolve => setTimeout(resolve, 0));
-    expect(element.agentResult.status).toBe('running');
-    expect(location.search).toContain('analysisId=42');
-    await element.diagnose(true);
-    expect(authFetch.mock.calls.filter(([url]) => url.endsWith('/diagnose-agent'))).toHaveLength(1);
-    status = 'completed'; element.startStatus(); await new Promise(resolve => setTimeout(resolve, 0)); await element.updateComplete;
-    expect(element.shadowRoot.textContent).toContain('Real stored result');
-    expect(element.shadowRoot.textContent).toContain('历史诊断上下文');
     expect(element.shadowRoot.querySelector('a[href="/dashboard?scope=server"]')).not.toBeNull();
+    await element.diagnose(true);
+    expect(location.pathname).toBe('/workbench');
+    expect(decodeURIComponent(location.search)).toContain(`"type":"${type}","id":3`);
+    expect(authFetch.mock.calls.some(([url]) => url.endsWith('/diagnose-agent'))).toBe(false);
     element.remove(); expect(element.statusTimer).toBeNull();
   });
   it('keeps pending identity on timeout and stops polling when leaving', async () => {
@@ -162,9 +155,29 @@ describe('tracked read-only diagnosis', () => {
     expect(element.taskMessage).toBe('等待超时，任务状态待确认'); expect(element.agentResult.status).toBe('running');
     element.statusTimer = setTimeout(() => {}, 3000); element.remove(); expect(element.statusTimer).toBeNull();
   });
+  it('reads historical completed archive via /analyses/:id and offers formal /workbench link instead of legacy bridge', async () => {
+    await import('./resource-diagnosis.js');
+    localStorage.setItem('permissions', '["*"]');
+    history.replaceState({}, '', '/resource-diagnosis?resourceType=instance&resourceId=3&analysisId=42');
+    authFetch.mockImplementation(async (url: string) => ({ ok: !url.endsWith('/evaluation'), json: async () => {
+      if (url === '/api/resources') return { items: [] };
+      if (url.endsWith('/evidence')) return { facts: [], inferences: [], hypotheses: [], gaps: [], truncated: false };
+      if (url.endsWith('/analyses/42')) return { analysisId: 42, status: 'completed', result: { summary: 'Real stored result' } };
+      return { items: [], gaps: [], truncated: false };
+    } }));
+    const element = document.createElement('resource-diagnosis-page') as any;
+    document.body.append(element);
+    await vi.waitFor(() => expect(element.agentResult?.status).toBe('completed'));
+    await element.updateComplete;
+    expect(element.shadowRoot.textContent).toContain('Real stored result');
+    expect(element.shadowRoot.textContent).toContain('历史诊断上下文');
+    expect(element.shadowRoot.querySelector('legacy-analysis-link')).toBeNull();
+    const link = element.shadowRoot.querySelector('a.btn') as HTMLAnchorElement | null;
+    expect(link?.getAttribute('href')).toMatch(/^\/workbench\?entry=/);
+  });
 });
 
-describe('MAX-432 error responses and MAX-442 navigation receipts', () => {
+describe('diagnostic pack validation', () => {
   async function mount() {
     await import('./resource-diagnosis.js');
     localStorage.setItem('permissions', '["*"]');
@@ -175,63 +188,6 @@ describe('MAX-432 error responses and MAX-442 navigation receipts', () => {
     await vi.waitFor(() => expect(element.loading).toBe(false));
     return element;
   }
-  it.each([403, 409, 503])('maps empty/non-JSON %s before parsing and retains a submission guard', async status => {
-    const element = await mount();
-    authFetch.mockResolvedValue({ ok: false, status, json: async () => { throw new SyntaxError('Unexpected token'); } });
-    await element.diagnose(true);
-    expect(element.error).toContain(({ 403: '无诊断权限', 409: '结果未知', 503: '暂不可用' } as Record<number, string>)[status]);
-    expect(element.error).not.toContain('SyntaxError');
-    if (status !== 403) {
-      await element.diagnose(true);
-      expect(authFetch.mock.calls.filter(([url]) => url.endsWith('/diagnose-agent'))).toHaveLength(1);
-    }
-    expect(element.busy).toBe(false);
-  });
-  it.each(['select', 'popstate'])('retains an in-flight receipt across %s and queries it on return', async navigation => {
-    const element = await mount();
-    let resolve!: (value: unknown) => void;
-    const pending = new Promise(done => { resolve = done; });
-    authFetch.mockImplementation(async (url: string) => url.endsWith('/diagnose-agent') ? pending : { ok: true, json: async () => url.includes('/analyses/') ? { analysisId: 42, status: 'unknown' } : { facts: [], inferences: [], hypotheses: [], gaps: [], truncated: false } });
-    const submission = element.diagnose(true);
-    if (navigation === 'select') element.selectResource('server:2');
-    else {
-      history.replaceState({}, '', '/resource-diagnosis?resourceType=server&resourceId=2');
-      window.dispatchEvent(new PopStateEvent('popstate'));
-    }
-    element.selectResource('instance:1');
-    await element.diagnose(true);
-    expect(authFetch.mock.calls.filter(([url]) => url.endsWith('/diagnose-agent'))).toHaveLength(1);
-    element.selectResource('server:2');
-    resolve({ ok: true, json: async () => ({ analysisId: 42, status: 'queued' }) });
-    await submission;
-    expect(location.search).not.toContain('analysisId=42');
-    element.selectResource('instance:1');
-    await vi.waitFor(() => expect(element.agentResult?.status).toBe('unknown'));
-    expect(location.search).toContain('analysisId=42');
-    expect(authFetch).toHaveBeenCalledWith('/api/resources/instance/1/analyses/42', expect.anything());
-    await element.diagnose(true);
-    expect(authFetch.mock.calls.filter(([url]) => url.endsWith('/diagnose-agent'))).toHaveLength(1);
-  });
-  it.each([409, 503])('retains task ID from a JSON %s error without resubmission', async status => {
-    const element = await mount();
-    authFetch.mockImplementation(async (url: string) => url.endsWith('/diagnose-agent')
-      ? { ok: false, status, json: async () => ({ analysisId: 42, status: 'unknown' }) }
-      : { ok: true, json: async () => ({ analysisId: 42, status: 'unknown' }) });
-    await element.diagnose(true);
-    await vi.waitFor(() => expect(element.agentResult?.status).toBe('unknown'));
-    expect(location.search).toContain('analysisId=42');
-    await element.diagnose(true);
-    expect(authFetch.mock.calls.filter(([url]) => url.endsWith('/diagnose-agent'))).toHaveLength(1);
-  });
-  it.each([null, { analysisId: -1 }, { analysisId: 42, status: 'unexpected' }])('guards malformed successful agent receipts %j', async body => {
-    const element = await mount();
-    authFetch.mockImplementation(async (url: string) => ({ ok: true, json: async () => url.includes('/analyses/') ? { analysisId: 42, status: 'unknown' } : body }));
-    await element.diagnose(true);
-    expect(element.error).toContain('响应结构');
-    await element.diagnose(true);
-    expect(authFetch.mock.calls.filter(([url]) => url.endsWith('/diagnose-agent'))).toHaveLength(1);
-    if (body?.analysisId === 42) expect(location.search).toContain('analysisId=42');
-  });
   it('rejects malformed successful packs without rendering them', async () => {
     const element = await mount();
     authFetch.mockResolvedValue({ ok: true, json: async () => null });
@@ -239,24 +195,4 @@ describe('MAX-432 error responses and MAX-442 navigation receipts', () => {
     expect(element.pack).toBeNull();
     expect(element.error).toContain('响应结构');
   });
-});
-
-it('MAX-442 reconnects the same session to a receipt that arrived after leaving the page', async () => {
-  await import('./resource-diagnosis.js');
-  localStorage.setItem('permissions', '["*"]');
-  localStorage.setItem('token', 'max442-reconnect');
-  history.replaceState({}, '', '/resource-diagnosis?resourceType=instance&resourceId=1');
-  let release!: (value: unknown) => void;
-  const pending = new Promise(resolve => { release = resolve; });
-  authFetch.mockImplementation(async (url: string) => url.endsWith('/diagnose-agent') ? pending : { ok: true, json: async () => url === '/api/resources' ? { items: [] } : url.includes('/analyses/') ? { analysisId: 99, status: 'unknown' } : { facts: [], inferences: [], hypotheses: [], gaps: [], truncated: false } });
-  const first = document.createElement('resource-diagnosis-page') as any;
-  document.body.append(first); await vi.waitFor(() => expect(first.loading).toBe(false));
-  const submission = first.diagnose(true); first.remove();
-  const second = document.createElement('resource-diagnosis-page') as any;
-  document.body.append(second); await vi.waitFor(() => expect(second.busy).toBe(true));
-  await second.diagnose(true);
-  release({ ok: true, json: async () => ({ analysisId: 99, status: 'queued' }) }); await submission;
-  await vi.waitFor(() => expect(second.agentResult?.status).toBe('unknown'));
-  expect(location.search).toContain('analysisId=99');
-  expect(authFetch.mock.calls.filter(([url]) => url.endsWith('/diagnose-agent'))).toHaveLength(1);
 });

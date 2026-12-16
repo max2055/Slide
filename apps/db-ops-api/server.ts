@@ -3890,56 +3890,14 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 批量审核慢查询
+  // 批量审核慢查询（已随旧版内置慢查询采集退役，单条 SQL 审核请使用 POST /api/sql/audit）
   fastify.post('/api/sql/audit/batch', {
     config: { rateLimit: expensiveOperationRateLimitConfig },
     preHandler: [verifyToken, requirePermission('sql:audit')],
-    handler: async (request, reply) => {
-      try {
-        const body = request.body as { slow_query_ids: number[]; instance_id: number };
-        const { slow_query_ids, instance_id } = body;
-
-        if (!slow_query_ids || !Array.isArray(slow_query_ids) || slow_query_ids.length === 0 || slow_query_ids.length > 50
-          || !slow_query_ids.every((id) => Number.isSafeInteger(id) && id > 0)) {
-          return reply.code(400).send({ error: '缺少必要参数：slow_query_ids（非空数组）' });
-        }
-        if (!instance_id || !Number.isInteger(instance_id) || instance_id <= 0) {
-          return reply.code(400).send({ error: '缺少必要参数：instance_id（正整数）' });
-        }
-        if (!hasInstanceAccess((request as any).user, instance_id, 'read-only')) {
-          return reply.code(403).send({ error: '无权访问该实例' });
-        }
-
-        const results: Array<{ slow_query_id: number; analysis_id: number; pre_audit_results: any[] }> = [];
-        const pool = dbConnection.getPool();
-        if (!pool) return reply.code(503).send({ error: 'DATABASE_UNAVAILABLE' });
-        const placeholders = slow_query_ids.map(() => '?').join(',');
-        const [slowQueryRows] = await pool.execute<any[]>(
-          `SELECT id, sql_text FROM slow_queries WHERE instance_id = ? AND id IN (${placeholders})`,
-          [instance_id, ...slow_query_ids],
-        );
-        const slowQueries = slowQueryRows as Array<{ id: number; sql_text: string }>;
-        for (const sqId of slow_query_ids) {
-          // 获取慢查询 SQL 文本
-          const sq = slowQueries.find((q) => q.id === sqId);
-          if (!sq) {
-            results.push({ slow_query_id: sqId, analysis_id: 0, pre_audit_results: [] });
-            continue;
-          }
-
-          const auditResult = await sqlAuditService.submitAudit(sq.sql_text, instance_id, (request as any).user);
-          results.push({
-            slow_query_id: sqId,
-            analysis_id: auditResult.analysisId,
-            pre_audit_results: auditResult.preAuditResults,
-          });
-        }
-
-        reply.send({ success: true, results });
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
-    }
+    handler: async (_request, reply) => reply.code(410).send({
+      error: SLIDE_MONITORING_CUTOVER,
+      message: '旧版慢查询批量审核已随内置慢查询采集退役，请通过 /api/sql/audit 或 SQL 工作台提交单条 SQL 审核。',
+    }),
   });
 
   // 容量预测（已随 HertzBeat 监控切换退役）

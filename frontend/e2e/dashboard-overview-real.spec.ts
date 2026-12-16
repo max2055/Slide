@@ -36,12 +36,10 @@ for (const resourceType of ['instance', 'server', 'network_device']) {
     console.info(resourceType, 'evidence opened'); const diagnosis = page.locator('resource-diagnosis-page');
     await expect(diagnosis.getByRole('combobox', { name: '资源', exact: true })).toHaveValue(`${resourceType}:${resource.resource.id}`);
     await expect(diagnosis.locator('[data-kind="facts"]')).toBeVisible();
-    console.info(resourceType, 'submitting read-only diagnosis'); await diagnosis.getByRole('button', { name: '开始只读诊断', exact: true }).click();
-    await expect(diagnosis.locator('[data-analysis-id]')).toBeVisible();
-    await expect(diagnosis.locator('[data-analysis-id]')).toContainText('历史诊断上下文', { timeout: 125_000 });
-    const analysisId = await diagnosis.locator('[data-analysis-id]').getAttribute('data-analysis-id');
-    await page.screenshot({ path: testInfo.outputPath(`real-${resourceType}-analysis-${analysisId}.png`), fullPage: true });
-    await testInfo.attach('real-analysis', { body: JSON.stringify({ resource: resource.resource, analysisId, resultPath: `/api/resources/${resourceType}/${resource.resource.id}/analyses/${analysisId}` }), contentType: 'application/json' });
+    console.info(resourceType, 'opening formal workbench investigation'); await diagnosis.getByRole('button', { name: '开始只读诊断', exact: true }).click();
+    await expect(page).toHaveURL(/\/workbench\?entry=/);
+    await page.screenshot({ path: testInfo.outputPath(`real-${resourceType}-workbench-handoff.png`), fullPage: true });
+    await page.goBack();
     await diagnosis.getByRole('link', { name: '返回原运维总览' }).click();
     await expect(page).toHaveURL(new RegExp(`dashboard\\?scope=${resourceType}`));
   });

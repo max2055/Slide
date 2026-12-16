@@ -138,6 +138,10 @@ export class HertzBeatEventList extends LitElement {
     this.investigationError = '';
   };
 
+  async refreshReadData(): Promise<void> {
+    if (!this.launching) await this.load(false);
+  }
+
   private async load(reset: boolean) {
     this.pending?.abort();
     const signal = new AbortController();

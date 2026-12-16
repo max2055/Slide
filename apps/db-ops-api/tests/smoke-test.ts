@@ -209,10 +209,10 @@ const ROUTES: TestCase[] = [
   {
     method: "POST",
     path: "/api/sql/audit/batch",
-    name: "Batch SQL audit",
+    name: "Batch SQL audit (retired)",
     auth: true,
     body: { entries: [{ sql: "SELECT 2", instance_id: 1 }] },
-    expect: [200, 201, 400, 404],
+    expect: [200, 410],
   },
 
   // ── Capacity predictions ──

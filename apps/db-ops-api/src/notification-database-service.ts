@@ -1,6 +1,10 @@
 import { actorContextService,type ActorContext } from './auth/actor-context.js';
 import { canReadResource } from './resources/resource-service.js';
 import { publicMaintenanceTags } from './maintenance-public-tags.js';
+import { boundMetricSource } from './monitoring/hertzbeat/bound-metrics.js';
+import { configuredRules } from './monitoring/hertzbeat/events-sync.js';
+import { alertAssociationBlocked } from './monitoring/hertzbeat/events-source.js';
+import { eventResource } from './monitoring/hertzbeat/events-read.js';
 /**
  * 通知数据库服务
  */
@@ -521,8 +525,176 @@ class NotificationDatabaseService {
     }
   }
 
+  private static hasActorPermission(actor: ActorContext, permission: string): boolean {
+    const [resource] = permission.split(':');
+    return actor.permissions.includes('*')
+      || actor.permissions.includes(permission)
+      || actor.permissions.includes(`${resource}:*`);
+  }
+
+  private static canViewNotificationRecord(live: ActorContext, r: any): boolean {
+    const ref = r.instance_id ? { type: 'instance' as const, id: Number(r.instance_id) }
+      : r.server_id ? { type: 'server' as const, id: Number(r.server_id) }
+        : r.network_device_id ? { type: 'network_device' as const, id: Number(r.network_device_id) }
+          : null;
+    return ref ? canReadResource(live, ref) : live.permissions.includes('*') && !live.resourceBoundary;
+  }
+
+  private static legacyVisibilityClause(live: ActorContext): { clause: string; params: any[] } | null {
+    const branches: string[] = [];
+    const params: any[] = [];
+    const boundary = live.resourceBoundary;
+
+    // 1. Instance-scoped legacy alerts (highest priority in canViewNotificationRecord)
+    const allInstances = live.permissions.includes('*') || live.permissions.includes('instance:*');
+    if (allInstances) {
+      if (boundary) {
+        if (boundary.instanceIds.length) {
+          branches.push(`a.instance_id IN (${boundary.instanceIds.map(() => '?').join(', ')})`);
+          params.push(...boundary.instanceIds);
+        }
+      } else {
+        branches.push('a.instance_id IS NOT NULL');
+      }
+    } else {
+      const scopedIds = Object.entries(live.instanceScopes)
+        .filter(([, scope]) => Boolean(scope))
+        .map(([id]) => Number(id))
+        .filter(id => Number.isSafeInteger(id) && id > 0 && (!boundary || boundary.instanceIds.includes(id)));
+      if (scopedIds.length) {
+        branches.push(`a.instance_id IN (${scopedIds.map(() => '?').join(', ')})`);
+        params.push(...scopedIds);
+      }
+    }
+
+    // 2. Server-scoped legacy alerts
+    if (NotificationDatabaseService.hasActorPermission(live, 'servers:view')) {
+      if (boundary) {
+        if (boundary.serverIds.length) {
+          branches.push(`(a.instance_id IS NULL AND a.server_id IN (${boundary.serverIds.map(() => '?').join(', ')}))`);
+          params.push(...boundary.serverIds);
+        }
+      } else {
+        branches.push('(a.instance_id IS NULL AND a.server_id IS NOT NULL)');
+      }
+    }
+
+    // 3. Network-device-scoped legacy alerts
+    if (NotificationDatabaseService.hasActorPermission(live, 'network_devices:view')) {
+      if (boundary) {
+        if (boundary.networkDeviceIds.length) {
+          branches.push(`(a.instance_id IS NULL AND a.server_id IS NULL AND a.network_device_id IN (${boundary.networkDeviceIds.map(() => '?').join(', ')}))`);
+          params.push(...boundary.networkDeviceIds);
+        }
+      } else {
+        branches.push('(a.instance_id IS NULL AND a.server_id IS NULL AND a.network_device_id IS NOT NULL)');
+      }
+    }
+
+    // 4. Unbound platform legacy alerts (superadmin without resourceBoundary only)
+    if (live.permissions.includes('*') && !boundary) {
+      branches.push('(a.instance_id IS NULL AND a.server_id IS NULL AND a.network_device_id IS NULL)');
+    }
+
+    if (!branches.length) return null;
+    return { clause: `(${branches.join(' OR ')})`, params };
+  }
+
+  private async readHertzBeatNotificationRecords(
+    pool: mysql.Pool,
+    filters?: { alert_id?: number; channel_id?: number; status?: string; limit?: number; offset?: number },
+    live?: ActorContext,
+  ): Promise<Array<NotificationRecord & { instance_id?: number | null; server_id?: number | null; network_device_id?: number | null; source?: string; attempt_id?: string; channel_name?: string }>> {
+    // Legacy numeric channel_id only applies to Slide notification_channels; skip HertzBeat string channels when filtered.
+    if (filters?.channel_id !== undefined) return [];
+    const limit = filters?.limit !== undefined && Number.isFinite(filters.limit) ? Math.max(0, Math.floor(filters.limit)) : 50;
+    const offset = filters?.offset !== undefined && Number.isFinite(filters.offset) ? Math.max(0, Math.floor(filters.offset)) : 0;
+    if (limit === 0) return [];
+    const statusMap: Record<string, 'sent' | 'failed' | 'pending'> = {
+      accepted: 'sent',
+      failed: 'failed',
+      unknown: 'pending',
+    };
+    if (filters?.status === 'suppressed') return [];
+    const outcomeFilter = filters?.status === 'sent' ? 'accepted'
+      : filters?.status === 'failed' ? 'failed'
+        : filters?.status === 'pending' ? 'unknown' : undefined;
+    try {
+      const config = await boundMetricSource();
+      const rules = await configuredRules({ ...config, pool: () => pool });
+      const ruleByKey = new Map<string, { type: 'instance' | 'server' | 'network_device'; id: number }>();
+      const allowedKeys: Buffer[] = [];
+      for (const rule of rules) {
+        if (rule.binding.resourceKind === 'platform') continue;
+        const ref = eventResource(rule.binding);
+        if (live && !canReadResource(live, ref)) continue;
+        const keyHex = rule.key.toString('hex');
+        if (!ruleByKey.has(keyHex)) {
+          ruleByKey.set(keyHex, ref);
+          allowedKeys.push(rule.key);
+        }
+      }
+      if (!allowedKeys.length) return [];
+      let sql = `
+        SELECT a.id AS alert_id, a.binding_key, r.attempt_id, r.channel, r.observed_ms, r.outcome, r.http_status, r.provider_code
+        FROM hertzbeat_delivery_receipts r
+        JOIN hertzbeat_delivery_receipt_members m ON m.source_id = r.source_id AND m.attempt_id = r.attempt_id
+        JOIN hertzbeat_alert_occurrences a ON a.source_id = m.source_id AND a.upstream_id = m.upstream_id
+          AND a.started_ms = m.started_ms AND a.fingerprint_hash = m.fingerprint_hash
+        WHERE r.source_id = ? AND a.verification_pending <> ?
+          AND a.binding_key IN (${allowedKeys.map(() => '?').join(', ')})
+      `;
+      const params: any[] = [config.sourceId, alertAssociationBlocked, ...allowedKeys];
+      if (filters?.alert_id !== undefined) {
+        sql += ' AND a.id = ?';
+        params.push(filters.alert_id);
+      }
+      if (outcomeFilter) {
+        sql += ' AND r.outcome = ?';
+        params.push(outcomeFilter);
+      }
+      sql += ' ORDER BY r.observed_ms DESC, r.attempt_id DESC, a.id DESC LIMIT ?';
+      params.push(limit + offset);
+      const [rows] = await pool.execute(sql, params) as any;
+      if (!Array.isArray(rows)) return [];
+      const mapped: Array<NotificationRecord & { instance_id?: number | null; server_id?: number | null; network_device_id?: number | null; source?: string; attempt_id?: string; channel_name?: string }> = [];
+      for (const row of rows) {
+        if (typeof row?.attempt_id !== 'string' || !row.binding_key) continue;
+        const keyHex = Buffer.isBuffer(row.binding_key) ? row.binding_key.toString('hex') : Buffer.from(row.binding_key).toString('hex');
+        const ref = ruleByKey.get(keyHex);
+        if (!ref) continue;
+        const observed = new Date(Number(row.observed_ms));
+        const outcome = String(row.outcome);
+        const status = statusMap[outcome] ?? 'pending';
+        const error = status === 'failed'
+          ? `HTTP ${row.http_status ?? 'unknown'}${row.provider_code != null ? ` (code ${row.provider_code})` : ''}`
+          : status === 'sent'
+            ? null
+            : `投递结果未知${row.http_status != null ? ` (HTTP ${row.http_status})` : ''}${row.provider_code != null ? ` (code ${row.provider_code})` : ''}`;
+        mapped.push({
+          id: Number(row.alert_id),
+          alert_id: Number(row.alert_id),
+          channel_id: 0,
+          status,
+          error,
+          sent_at: status === 'sent' ? observed : null,
+          created_at: observed,
+          source: 'hertzbeat',
+          attempt_id: row.attempt_id,
+          channel_name: String(row.channel),
+          instance_id: ref.type === 'instance' ? ref.id : null,
+          server_id: ref.type === 'server' ? ref.id : null,
+          network_device_id: ref.type === 'network_device' ? ref.id : null,
+        });
+      }
+      return mapped;
+    } catch {
+      return [];
+    }
+  }
+
   /**
-   * 查询通知记录（支持过滤）
+   * 查询通知记录（支持过滤，合并 HertzBeat 投递回执与历史归档通知记录）
    */
   async getRecords(filters?: {
     alert_id?: number;
@@ -535,6 +707,69 @@ class NotificationDatabaseService {
     if (!pool) throw Error('DELIVERY_QUERY_UNAVAILABLE');
 
     try {
+      if (filters?.status) {
+        const VALID_STATUSES = ['pending', 'sent', 'failed', 'suppressed'];
+        if (!VALID_STATUSES.includes(filters.status)) {
+          // 使用 throw 让上层 catch 捕获（与 pool.execute 失败的处理一致）
+          throw new Error(`Invalid status filter: ${filters.status}. Valid values: ${VALID_STATUSES.join(', ')}`);
+        }
+      }
+      const live = actor ? await actorContextService.revalidateActor(actor) : undefined;
+      // Query HertzBeat delivery receipts before legacy notification_records so
+      // legacy SQL call order/assertions stay deterministic when HertzBeat is disabled.
+      const hertzBeatRows = await this.readHertzBeatNotificationRecords(pool, filters, live);
+
+      if (hertzBeatRows.length) {
+        const limit = filters?.limit !== undefined && Number.isFinite(filters.limit) ? Math.max(0, Math.floor(filters.limit)) : 50;
+        const offset = filters?.offset !== undefined && Number.isFinite(filters.offset) ? Math.max(0, Math.floor(filters.offset)) : 0;
+        const fetchWindow = limit + offset;
+        let legacyRows: any[] = [];
+        const visibility = live ? NotificationDatabaseService.legacyVisibilityClause(live) : { clause: '', params: [] };
+        if (visibility && fetchWindow > 0) {
+          let sql = `
+            SELECT n.id, n.alert_id, n.channel_id, n.status, n.error, n.sent_at, n.created_at, a.instance_id,a.server_id,a.network_device_id
+            FROM notification_records n JOIN alerts a ON a.id=n.alert_id
+            WHERE 1=1
+          `;
+          const params: any[] = [];
+          if (filters?.alert_id !== undefined) {
+            sql += ' AND n.alert_id = ?';
+            params.push(filters.alert_id);
+          }
+          if (filters?.channel_id !== undefined) {
+            sql += ' AND n.channel_id = ?';
+            params.push(filters.channel_id);
+          }
+          if (filters?.status) {
+            sql += ' AND n.status = ?';
+            params.push(filters.status);
+          }
+          if (visibility.clause) {
+            sql += ` AND ${visibility.clause}`;
+            params.push(...visibility.params);
+          }
+          sql += ' ORDER BY n.created_at DESC, n.id DESC LIMIT ?';
+          params.push(fetchWindow);
+          const [rows] = await pool.execute(sql, params) as any;
+          if (Array.isArray(rows)) legacyRows = rows;
+        }
+        const merged = [...legacyRows, ...hertzBeatRows];
+        const authorized = live
+          ? merged.filter((r: any) => NotificationDatabaseService.canViewNotificationRecord(live, r))
+          : merged;
+        authorized.sort((a: any, b: any) => {
+          const createdDiff = new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime();
+          if (createdDiff !== 0) return createdDiff;
+          const attemptA = String(a.attempt_id ?? '');
+          const attemptB = String(b.attempt_id ?? '');
+          if (attemptA !== attemptB) return attemptB > attemptA ? 1 : -1;
+          return Number(b.id ?? 0) - Number(a.id ?? 0);
+        });
+        return authorized
+          .slice(offset, offset + limit)
+          .map(({ instance_id, server_id, network_device_id, ...r }: any) => r);
+      }
+
       let sql = `
         SELECT n.id, n.alert_id, n.channel_id, n.status, n.error, n.sent_at, n.created_at, a.instance_id,a.server_id,a.network_device_id
         FROM notification_records n JOIN alerts a ON a.id=n.alert_id
@@ -551,11 +786,6 @@ class NotificationDatabaseService {
         params.push(filters.channel_id);
       }
       if (filters?.status) {
-        const VALID_STATUSES = ['pending', 'sent', 'failed', 'suppressed'];
-        if (!VALID_STATUSES.includes(filters.status)) {
-          // 使用 throw 让上层 catch 捕获（与 pool.execute 失败的处理一致）
-          throw new Error(`Invalid status filter: ${filters.status}. Valid values: ${VALID_STATUSES.join(', ')}`);
-        }
         sql += ' AND n.status = ?';
         params.push(filters.status);
       }
@@ -572,9 +802,10 @@ class NotificationDatabaseService {
       }
 
       const [rows] = await pool.execute(sql, params) as any;
-      if(!actor)return rows.map(({instance_id,server_id,network_device_id,...r}:any)=>r);
-      const live=await actorContextService.revalidateActor(actor);
-      return rows.filter((r:any)=>{const ref=r.instance_id?{type:'instance' as const,id:Number(r.instance_id)}:r.server_id?{type:'server' as const,id:Number(r.server_id)}:r.network_device_id?{type:'network_device' as const,id:Number(r.network_device_id)}:null;return ref?canReadResource(live,ref):live.permissions.includes('*')&&!live.resourceBoundary;}).map(({instance_id,server_id,network_device_id,...r}:any)=>r);
+      if (!live) return rows.map(({ instance_id, server_id, network_device_id, ...r }: any) => r);
+      return rows
+        .filter((r: any) => NotificationDatabaseService.canViewNotificationRecord(live, r))
+        .map(({ instance_id, server_id, network_device_id, ...r }: any) => r);
     } catch (error) {
       throw Error('DELIVERY_QUERY_UNAVAILABLE');
     }

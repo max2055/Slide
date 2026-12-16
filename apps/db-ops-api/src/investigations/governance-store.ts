@@ -55,6 +55,21 @@ type ResourceType = keyof typeof RESOURCE_PERMISSION;
 type ResourceIds = Record<ResourceType, number[]>;
 const QUOTA_REASONS = ['AUTOMATIC_FREQUENCY', 'AUTOMATIC_DAILY_TOKENS', 'TOTAL_DAILY_TOKENS'] as const;
 const CAPACITY_REASONS = ['GLOBAL_CONCURRENCY', 'MANUAL_CAPACITY_RESERVED', 'RESOURCE_CONCURRENCY'] as const;
+/** Scope predicate for investigation_resources joined on HertzBeat service investigations. */
+function investigationScopePredicate(ids: ResourceIds): { sql: string; values: unknown[] } | null {
+  const parts: string[] = [];
+  const values: unknown[] = [];
+  for (const type of Object.keys(RESOURCE_KEY_PREFIX) as ResourceType[]) {
+    if (!ids[type].length) continue;
+    parts.push(`(res.resource_type = ? AND res.resource_id IN (${ids[type].map(() => '?').join(',')}))`);
+    values.push(RESOURCE_KEY_PREFIX[type], ...ids[type]);
+  }
+  return parts.length ? { sql: `(${parts.join(' OR ')})`, values } : null;
+}
+function investigationResourceTypeCase(): string {
+  return `CASE res.resource_type WHEN 'instance' THEN 'database' WHEN 'server' THEN 'server' WHEN 'network_device' THEN 'network_device' ELSE NULL END`;
+}
+
 /** Only alerts whose resource is in the currently configured scope can say
  * anything about that scope; global history never stands in for it. */
 function scopePredicate(ids: ResourceIds): { sql: string; values: unknown[] } | null {
@@ -327,6 +342,23 @@ export class InvestigationGovernanceStore {
       ? status : null;
     result.lastReason = typeof last?.reason === 'string' && REASON_CODE.test(last.reason) ? last.reason : null;
     result.lastAttemptAt = typeof last?.attempted_at === 'string' && ISO_INSTANT.test(last.attempted_at) ? last.attempted_at : null;
+    // Also observe service-owned HertzBeat alert investigations so HertzBeat
+    // automatic trigger receipts are reflected alongside historical alerts archive.
+    const [hbRow] = await rows(c, `SELECT COUNT(*) AS n,
+      DATE_FORMAT(MAX(i.created_at), '%Y-%m-%dT%H:%i:%s.000Z') AS latest_at
+      FROM hertzbeat_alert_investigations h
+      JOIN investigations i ON i.id = h.investigation_id AND i.owner_kind = 'service'`);
+    const hbCount = number(hbRow?.n ?? 0);
+    if (hbCount > 0) {
+      result.total = number(result.total + hbCount);
+      result.accepted = number(result.accepted + hbCount);
+      const hbAt = typeof hbRow?.latest_at === 'string' && ISO_INSTANT.test(hbRow.latest_at) ? hbRow.latest_at : null;
+      if (hbAt && (!result.lastAttemptAt || hbAt > result.lastAttemptAt)) {
+        result.lastStatus = 'accepted';
+        result.lastReason = null;
+        result.lastAttemptAt = hbAt;
+      }
+    }
     return result;
   }
 
@@ -334,12 +366,21 @@ export class InvestigationGovernanceStore {
    * scopes the observation; it still does not prove durable execution. */
   private async scopedReceiptFacts(c: PoolConnection, ids: ResourceIds): Promise<{ count: number; lastAttemptAt: string | null }> {
     const scope = scopePredicate(ids);
-    if (!scope) return { count: 0, lastAttemptAt: null };
+    const invScope = investigationScopePredicate(ids);
+    if (!scope || !invScope) return { count: 0, lastAttemptAt: null };
     const [row] = await rows(c, `SELECT COUNT(*) AS n,
       MAX(JSON_UNQUOTE(JSON_EXTRACT(a.tags, '$.auto_analysis.attemptedAt'))) AS attempted_at
       FROM alerts a WHERE JSON_TYPE(JSON_EXTRACT(a.tags, '$.auto_analysis')) = 'OBJECT' AND ${scope.sql}`, scope.values);
-    return { count: number(row?.n),
-      lastAttemptAt: typeof row?.attempted_at === 'string' && ISO_INSTANT.test(row.attempted_at) ? row.attempted_at : null };
+    const [hbRow] = await rows(c, `SELECT COUNT(DISTINCT h.investigation_id) AS n,
+      DATE_FORMAT(MAX(i.created_at), '%Y-%m-%dT%H:%i:%s.000Z') AS attempted_at
+      FROM hertzbeat_alert_investigations h
+      JOIN investigations i ON i.id = h.investigation_id AND i.owner_kind = 'service'
+      JOIN investigation_resources res ON res.investigation_id = i.id AND res.role = 'primary'
+      WHERE ${invScope.sql}`, invScope.values);
+    const legacyAt = typeof row?.attempted_at === 'string' && ISO_INSTANT.test(row.attempted_at) ? row.attempted_at : null;
+    const hbAt = typeof hbRow?.attempted_at === 'string' && ISO_INSTANT.test(hbRow.attempted_at) ? hbRow.attempted_at : null;
+    const lastAttemptAt = legacyAt && hbAt ? (hbAt > legacyAt ? hbAt : legacyAt) : (hbAt ?? legacyAt);
+    return { count: number(number(row?.n) + number(hbRow?.n ?? 0)), lastAttemptAt };
   }
 
   /** Durable automatic executions. The owner row froze the lane before any
@@ -402,6 +443,52 @@ export class InvestigationGovernanceStore {
     if (last) {
       result.lastStatus = executionStatus(last.investigation_id, last.request_id, last.job_state, last.run_state);
       result.lastAt = typeof last.observed_at === 'string' && ISO_INSTANT.test(last.observed_at) ? last.observed_at : null;
+    }
+    // Also observe durable service-owned HertzBeat alert investigations in the configured scope.
+    const invScope = investigationScopePredicate(ids);
+    if (invScope) {
+      const hbJoins = `FROM hertzbeat_alert_investigations h
+        JOIN investigations i ON i.id = h.investigation_id AND i.owner_kind = 'service'
+        JOIN investigation_resources res ON res.investigation_id = i.id AND res.role = 'primary'
+        LEFT JOIN investigation_requests r ON r.id = (
+          SELECT q.id FROM investigation_requests q WHERE q.investigation_id = h.investigation_id
+          ORDER BY q.accepted_version DESC, q.created_at DESC, q.id DESC LIMIT 1)
+        LEFT JOIN workflow_jobs j ON j.id COLLATE utf8mb4_unicode_ci = r.job_id
+        LEFT JOIN agent_runs run ON run.idempotency_key = CONCAT('investigation:', r.id)
+          AND run.actor_id = r.actor_id AND run.session_id = i.session_id
+        WHERE ${invScope.sql}`;
+      const hbGroups = await rows(c, `SELECT ${investigationResourceTypeCase()} AS resource_type, COUNT(*) AS observed,
+        0 AS suppressed,
+        SUM(r.id IS NULL) AS no_request,
+        SUM(r.id IS NOT NULL AND (run.state = 'running' OR run.id IS NULL AND j.state = 'running')) AS running,
+        SUM(run.state = 'completed') AS completed,
+        SUM(run.state = 'failed' OR run.id IS NULL AND j.state = 'dead_letter') AS failed,
+        SUM(run.state = 'partial') AS partial,
+        SUM(run.state = 'timed_out') AS timed_out,
+        SUM(run.state = 'cancelled' OR run.id IS NULL AND j.state = 'cancelled') AS cancelled,
+        SUM(r.id IS NOT NULL AND run.id IS NULL AND j.state IN ('queued','retry')) AS accepted,
+        SUM(r.id IS NOT NULL AND run.id IS NULL
+          AND (j.id IS NULL OR j.state IS NULL OR j.state NOT IN ('queued','retry','running','cancelled','dead_letter'))) AS indeterminate
+        ${hbJoins} GROUP BY resource_type`, invScope.values);
+      for (const group of hbGroups) {
+        const type = String(group.resource_type ?? '') as ResourceType;
+        if (type in ALERT_COLUMN) witness.add(type);
+        result.unknown = number(result.unknown + number(group.no_request) + number(group.indeterminate));
+        for (const key of ['observed', 'suppressed', 'accepted', 'running', 'completed', 'failed',
+          'partial', 'timed_out', 'cancelled'] as const)
+          result[key] = number(result[key] + number(group[key]));
+      }
+      const [hbLast] = await rows(c, `SELECT h.investigation_id, r.id AS request_id, j.state AS job_state,
+        run.state AS run_state,
+        DATE_FORMAT(COALESCE(run.finished_at, run.created_at, r.created_at, i.created_at), '%Y-%m-%dT%H:%i:%s.000Z') AS observed_at
+        ${hbJoins} ORDER BY COALESCE(r.created_at, i.created_at) DESC, i.created_at DESC LIMIT 1`, invScope.values);
+      if (hbLast) {
+        const hbAt = typeof hbLast.observed_at === 'string' && ISO_INSTANT.test(hbLast.observed_at) ? hbLast.observed_at : null;
+        if (!result.lastAt || (hbAt && hbAt > result.lastAt)) {
+          result.lastStatus = executionStatus(hbLast.investigation_id, hbLast.request_id, hbLast.job_state, hbLast.run_state);
+          result.lastAt = hbAt;
+        }
+      }
     }
     return { facts: result, witnessTypes: [...witness] };
   }

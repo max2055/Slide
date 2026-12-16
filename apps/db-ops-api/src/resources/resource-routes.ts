@@ -6,6 +6,7 @@ import type { ResourceOverviewMonitoringReader } from '../monitoring/hertzbeat/m
 import type { ActorContext } from '../auth/actor-context.js';
 import { resourceDiagnosticService, type ResourceDiagnosticService } from './resource-diagnostic-service.js';
 import { resourceAgentDiagnosisService, type ResourceAgentDiagnosisService } from './resource-agent-diagnosis-service.js';
+import { canReadResource } from './resource-service.js';
 import type { ResourceRef, ResourceType } from './types.js';
 
 const RESOURCE_TYPES = new Set<ResourceType>(['instance', 'server', 'network_device']);
@@ -119,6 +120,8 @@ export async function registerResourceRoutes(
     catch (error) { return reply.code(errorStatus(error)).send({ error: errorStatus(error) === 500 ? 'ANALYSIS_READ_FAILED' : (error as Error).message }); }
   });
 
+  // 旧版跨资源 AI 诊断写路径已并入正式调查体系，禁止继续向 ai_analysis 写入新记录；
+  // 历史分析结果仍通过上方 GET /api/resources/:type/:id/analyses/:analysisId 只读查看。
   fastify.post('/api/resources/:type/:id/diagnose-agent', { preHandler }, async (request, reply) => {
     const ref = parseRef(request.params as Record<string, unknown>);
     if (!ref) return reply.code(400).send({ error: 'RESOURCE_REF_INVALID' });
@@ -126,18 +129,12 @@ export async function registerResourceRoutes(
     if (!hasAiPermission(currentActor, 'ai:manage')) {
       return reply.code(403).send({ error: 'AI_DIAGNOSIS_FORBIDDEN' });
     }
-    try {
-      const body = (request.body ?? {}) as { retryOf?: unknown; confirmUnknownRetry?: unknown };
-      if (body.retryOf !== undefined && (!Number.isSafeInteger(body.retryOf) || Number(body.retryOf) <= 0 || body.confirmUnknownRetry !== true)) {
-        return reply.code(400).send({ error: 'ANALYSIS_RETRY_CONFIRMATION_REQUIRED：供应商可能已经执行，重试可能再次计费' });
-      }
-      const result = body.retryOf === undefined ? await agentDiagnosis.diagnose(currentActor, ref)
-        : await agentDiagnosis.diagnose(currentActor, ref, Number(body.retryOf));
-      if (result.status === 'unknown') return reply.code(409).send(result);
-      if (!result.success) return reply.code(503).send(result);
-      return reply.code(result.status === 'cached' ? 200 : 202).send(result);
-    } catch (error) {
-      return reply.code(errorStatus(error)).send({ error: error instanceof Error ? error.message : 'RESOURCE_AGENT_DIAGNOSIS_FAILED' });
+    if (!canReadResource(currentActor, ref)) {
+      return reply.code(403).send({ error: 'RESOURCE_FORBIDDEN' });
     }
+    return reply.code(410).send({
+      error: 'LEGACY_AI_ANALYSIS_RETIRED',
+      message: '旧版资源 AI 诊断写入口已并入正式调查体系，请通过 /workbench 或 /api/investigations 发起只读调查。',
+    });
   });
 }

@@ -40,8 +40,6 @@ type SettingsHost = {
   basePath: string;
   agentsList?: AgentsListResult | null;
   agentsSelectedId?: string | null;
-  pendingGatewayUrl?: string | null;
-  pendingGatewayToken?: string | null;
 };
 
 type SettingsAppHost = SettingsHost &
@@ -98,8 +96,6 @@ export function applySettingsFromUrl(host: SettingsHost) {
   const hashParams = new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
 
   const gatewayUrlRaw = params.get("gatewayUrl") ?? hashParams.get("gatewayUrl");
-  const nextGatewayUrl = normalizeOptionalString(gatewayUrlRaw) ?? "";
-  const gatewayUrlChanged = Boolean(nextGatewayUrl && nextGatewayUrl !== host.settings.gatewayUrl);
   // Prefer fragment tokens over query tokens. Fragments avoid server-side request
   // logs and referrer leakage; query-param tokens remain a one-time legacy fallback
   // for compatibility with older deep links.
@@ -108,7 +104,7 @@ export function applySettingsFromUrl(host: SettingsHost) {
   const hasTokenParam = hashToken != null || queryToken != null;
   const token = normalizeOptionalString(hashToken ?? queryToken);
   const session = normalizeOptionalString(params.get("session") ?? hashParams.get("session"));
-  const shouldResetSessionForToken = Boolean(token && !session && !gatewayUrlChanged);
+  const shouldResetSessionForToken = Boolean(token && !session);
   let shouldCleanUrl = false;
 
   if (params.has("token")) {
@@ -123,9 +119,7 @@ export function applySettingsFromUrl(host: SettingsHost) {
         "[slide] Auth token passed as query parameter (?token=). Use URL fragment instead: #token=<token>. Query parameters may appear in server logs.",
       );
     }
-    if (token && gatewayUrlChanged) {
-      host.pendingGatewayToken = token;
-    } else if (token && token !== host.settings.username) {
+    if (token && token !== host.settings.username) {
       applySettings(host, { ...host.settings, username: token });
     }
     hashParams.delete("token");
@@ -153,8 +147,7 @@ export function applySettingsFromUrl(host: SettingsHost) {
   }
 
   if (gatewayUrlRaw != null) {
-    host.pendingGatewayUrl = gatewayUrlChanged ? nextGatewayUrl : null;
-    host.pendingGatewayToken = gatewayUrlChanged ? (token ?? null) : null;
+    // Legacy external gateway URL switching is retired; strip parameter from URL.
     params.delete("gatewayUrl");
     hashParams.delete("gatewayUrl");
     shouldCleanUrl = true;
@@ -214,11 +207,12 @@ export async function refreshActiveTab(host: SettingsHost) {
     case "servers":
     case "network-devices":
     case "alerts":
+    case "events":
     case "reports":
       // Only explicit read refresh entrypoints participate. Never remount a
       // page or replay the failed action; local editors and filters survive.
       const selector = { 'instances-db': 'instances-page', servers: 'servers-page',
-        'network-devices': 'network-devices-page', alerts: 'alerts-page', reports: 'reports-page' }[host.tab];
+        'network-devices': 'network-devices-page', alerts: 'event-center-page', events: 'event-center-page', reports: 'reports-page' }[host.tab];
       const page = host.querySelector?.(selector) as (Element & { refreshReadData?: () => Promise<void> }) | null;
       await page?.refreshReadData?.();
       return;

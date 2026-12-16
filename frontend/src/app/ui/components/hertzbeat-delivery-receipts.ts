@@ -87,6 +87,10 @@ export class HertzBeatDeliveryReceipts extends LitElement {
     this.busy = false;
   };
 
+  async refreshReadData(): Promise<void> {
+    await this.load(this.offset);
+  }
+
   private async load(offset: number) {
     this.pending?.abort();
     const read = new AbortController();

@@ -195,3 +195,104 @@ it('selects profileVersion 5 for new single-MySQL drafts while leaving non-MySQL
     expect(mixedCreate.mock.calls[0][3].profileVersion).toBe(5);
   } finally { await mixedApp.close(); }
 });
+
+import * as boundMetrics from '../monitoring/hertzbeat/bound-metrics.js';
+import * as eventsSync from '../monitoring/hertzbeat/events-sync.js';
+
+it('validates HertzBeat alert occurrence sourceEventIds via binding_key and enforces resource match', async () => {
+  const actor = { userId: 1, principalKind: 'user', permissions: ['chat:view', 'instance:view', 'alert:view'], instanceScopes: { 7: 'read-only' }, roles: [] } as any;
+  const bindingKey = Buffer.alloc(32, 0xab);
+  vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue(actor);
+  vi.spyOn(boundMetrics, 'boundMetricSource').mockResolvedValue({ sourceId: 'hb-main', bindings: [], rules: [] } as any);
+  vi.spyOn(eventsSync, 'configuredRules').mockResolvedValue([{
+    key: bindingKey,
+    ruleId: 11,
+    metricId: 'mysql.threads.connected',
+    metricLabel: 'Threads',
+    metricGroup: 'threads',
+    verifiedFromMs: 1,
+    binding: { sourceId: 'hb-main', monitorId: 501, app: 'mysql', resourceKind: 'instance', resourceId: 7 },
+  }] as any);
+  vi.spyOn(dbConnection, 'getPool').mockReturnValue({
+    execute: async (sql: string) => {
+      if (sql.includes('FROM alert_events')) return [[]];
+      if (sql.includes('FROM hertzbeat_alert_occurrences')) {
+        return [[{ id: 9001, source_id: 'hb-main', binding_key: bindingKey, verification_pending: 0 }]];
+      }
+      return [[]];
+    },
+  } as any);
+
+  // Permitted & matches context.resourceRefs -> passes cleanly
+  await expect(checkEntryEvents(actor, { ...context, sourceEventIds: [9001] } as any)).resolves.toBeUndefined();
+
+  // Mismatched resourceRefs -> rejects with INVESTIGATION_INPUT_INVALID
+  await expect(checkEntryEvents(actor, {
+    ...context,
+    resourceRefs: [{ type: 'instance', id: 99, role: 'primary' }],
+    sourceEventIds: [9001],
+  } as any)).rejects.toMatchObject({ code: 'INVESTIGATION_INPUT_INVALID' });
+
+  // Revoked instance access -> rejects with INVESTIGATION_NOT_FOUND
+  vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue({ ...actor, instanceScopes: {} } as any);
+  await expect(checkEntryEvents(actor, { ...context, sourceEventIds: [9001] } as any))
+    .rejects.toMatchObject({ code: 'INVESTIGATION_NOT_FOUND' });
+});
+
+it('resolves HertzBeat alert occurrence even when legacy alert_events shares the same numeric id (P1-2)', async () => {
+  const bindingKey20 = Buffer.alloc(32, 0x20);
+  vi.spyOn(boundMetrics, 'boundMetricSource').mockResolvedValue({ sourceId: 'hb-main', bindings: [], rules: [] } as any);
+  vi.spyOn(eventsSync, 'configuredRules').mockResolvedValue([{
+    key: bindingKey20,
+    ruleId: 20,
+    metricId: 'mysql.threads.connected',
+    metricLabel: 'Threads',
+    metricGroup: 'threads',
+    verifiedFromMs: 1,
+    binding: { sourceId: 'hb-main', monitorId: 520, app: 'mysql', resourceKind: 'instance', resourceId: 20 },
+  }] as any);
+  vi.spyOn(dbConnection, 'getPool').mockReturnValue({
+    execute: async (sql: string) => {
+      if (sql.includes('FROM alert_events')) return [[{ id: 1, instance_id: 10 }]];
+      if (sql.includes('FROM metric_trigger_episodes')) return [[]];
+      if (sql.includes('FROM hertzbeat_alert_occurrences')) {
+        return [[{ id: 1, source_id: 'hb-main', binding_key: bindingKey20, verification_pending: 0 }]];
+      }
+      return [[]];
+    },
+  } as any);
+
+  const ctx20 = { ...context, resourceRefs: [{ type: 'instance', id: 20, role: 'primary' }], sourceEventIds: [1] } as any;
+
+  // 1. Superadmin can read both legacy inst:10 and HertzBeat inst:20 -> HertzBeat match succeeds
+  const admin = { userId: 1, principalKind: 'user', permissions: ['*'], instanceScopes: {}, roles: [] } as any;
+  vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue(admin);
+  await expect(checkEntryEvents(admin, ctx20)).resolves.toBeUndefined();
+
+  // 2. Restricted operator with access only to inst:20 (cannot read legacy inst:10) -> HertzBeat match succeeds
+  const op20 = { userId: 2, principalKind: 'user', permissions: ['chat:view', 'instance:view', 'alert:view'], instanceScopes: { 20: 'read-only' }, roles: [] } as any;
+  vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue(op20);
+  await expect(checkEntryEvents(op20, ctx20)).resolves.toBeUndefined();
+
+  // 3. Mismatched context inst:30 for superadmin (both readable, neither matches) -> 400 INVESTIGATION_INPUT_INVALID
+  const ctx30 = { ...context, resourceRefs: [{ type: 'instance', id: 30, role: 'primary' }], sourceEventIds: [1] } as any;
+  vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue(admin);
+  await expect(checkEntryEvents(admin, ctx30)).rejects.toMatchObject({ code: 'INVESTIGATION_INPUT_INVALID' });
+
+  // 4. Restricted operator with access only to inst:30 (cannot read inst:10 or inst:20) -> 404 INVESTIGATION_NOT_FOUND
+  const op30 = { userId: 3, principalKind: 'user', permissions: ['chat:view', 'instance:view', 'alert:view'], instanceScopes: { 30: 'read-only' }, roles: [] } as any;
+  vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue(op30);
+  await expect(checkEntryEvents(op30, ctx30)).rejects.toMatchObject({ code: 'INVESTIGATION_NOT_FOUND' });
+
+  // 5. Malformed legacy payload.resource.type is safely rejected instead of forwarded to canReadResource
+  vi.spyOn(dbConnection, 'getPool').mockReturnValue({
+    execute: async (sql: string) => {
+      if (sql.includes('FROM alert_events')) return [[{ id: 2, instance_id: 20 }]];
+      if (sql.includes('FROM metric_trigger_episodes')) return [[{ payload: JSON.stringify({ resource: { type: 'platform', id: 20 } }) }]];
+      return [[]];
+    },
+  } as any);
+  vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue(admin);
+  await expect(checkEntryEvents(admin, { ...ctx20, sourceEventIds: [2] } as any))
+    .rejects.toMatchObject({ code: 'INVESTIGATION_NOT_FOUND' });
+});

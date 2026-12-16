@@ -409,4 +409,24 @@ describe("event center navigation", () => {
       element.remove();
     }
   });
+
+  it('delegates refreshReadData to the active HertzBeat list and delivery receipts views', async () => {
+    const request = vi.spyOn(api, 'authFetch').mockImplementation(async path => {
+      if (path.startsWith('/api/monitoring/hertzbeat/delivery-receipts')) {
+        return Response.json({ enabled: true, items: [], nextOffset: null });
+      }
+      return normalized();
+    });
+    const element = await renderAt('/events?view=active', ['alert:view', 'notification:view']);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    await element.refreshReadData();
+    expect(request).toHaveBeenCalledTimes(2);
+
+    const tabs = element.shadowRoot!.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    [...tabs].find(tab => tab.textContent?.trim() === '通知投递')!.click();
+    await element.updateComplete;
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+    await element.refreshReadData();
+    expect(request).toHaveBeenCalledTimes(4);
+  });
 });

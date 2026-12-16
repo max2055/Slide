@@ -34023,6 +34023,7 @@
     },
     "/api/resources/{type}/{id}/diagnose-agent": {
       "post": {
+        "deprecated": true,
         "operationId": "diagnoseResourceWithAgent",
         "parameters": [
           {
@@ -34048,52 +34049,7 @@
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "additionalProperties": false,
-                "dependentRequired": {
-                  "retryOf": [
-                    "confirmUnknownRetry"
-                  ]
-                },
-                "properties": {
-                  "confirmUnknownRetry": {
-                    "type": "boolean"
-                  },
-                  "retryOf": {
-                    "minimum": 1,
-                    "type": "integer"
-                  }
-                },
-                "type": "object"
-              }
-            }
-          },
-          "required": false
-        },
         "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceAgentDiagnosisResponse"
-                }
-              }
-            },
-            "description": "Cached diagnosis reused"
-          },
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResourceAgentDiagnosisResponse"
-                }
-              }
-            },
-            "description": "Read-only Agent diagnosis queued"
-          },
           "403": {
             "content": {
               "application/json": {
@@ -34102,17 +34058,17 @@
                 }
               }
             },
-            "description": "AI diagnosis permission required"
+            "description": "AI diagnosis or resource permission required"
           },
-          "409": {
+          "410": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ResourceAgentDiagnosisResponse"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
-            "description": "Provider result unknown; explicit confirmation required before a potentially billable retry"
+            "description": "Legacy ai_analysis write entrypoint retired; start formal read-only investigations via /api/investigations"
           }
         },
         "security": [

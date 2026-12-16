@@ -106,6 +106,9 @@ export class ScoringSettingsPage extends LitElement {
         <h1>评分权重</h1>
         <p>调整各维度在实例健康评分中的占比，总和需为 100%</p>
       </div>
+      <app-notice severity="info">
+        当前监控已切换至 HertzBeat，旧版内置健康评分权重已归档且暂无活跃消费者；本页保留历史配置读写兼容。
+      </app-notice>
       <section data-read-results aria-label="评分权重结果" aria-busy=${String(this.loading)} tabindex="-1">
         ${this.loading ? html`<div class="skeleton skeleton-block" role="status" aria-label="正在加载评分权重"></div>`
           : this.weights ? this.renderWeights()
