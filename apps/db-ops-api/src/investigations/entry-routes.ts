@@ -1,5 +1,9 @@
 import { readInvestigationMetrics } from '../monitoring/hertzbeat/investigation-monitoring.js';
 import { databaseMonitoringApp } from '../monitoring/hertzbeat/database-snapshots.js';
+import { boundMetricSource } from '../monitoring/hertzbeat/bound-metrics.js';
+import { configuredRules } from '../monitoring/hertzbeat/events-sync.js';
+import { alertAssociationBlocked } from '../monitoring/hertzbeat/events-source.js';
+import { eventResource } from '../monitoring/hertzbeat/events-read.js';
 import type { TransactionConnection } from '../workflows/outbox-service.js';
 import { InvestigationAuthorization } from './authorization.js';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
@@ -18,6 +22,32 @@ export interface EntryMetricReader {
   query(actor: ActorContext, query: Record<string, unknown>): Promise<unknown>;
 }
 
+async function resolveHertzBeatEventResource(pool: NonNullable<ReturnType<typeof dbConnection.getPool>>, id: number) {
+  let rows: any[];
+  try {
+    const [found] = await pool.execute<any[]>(
+      'SELECT id, source_id, binding_key, verification_pending FROM hertzbeat_alert_occurrences WHERE id = ? LIMIT 1',
+      [id],
+    );
+    rows = found;
+  } catch {
+    return null;
+  }
+  const occ = rows[0];
+  if (!occ || !occ.binding_key || Number(occ.verification_pending) === alertAssociationBlocked) return null;
+  const keyBuf = Buffer.isBuffer(occ.binding_key) ? occ.binding_key : Buffer.from(occ.binding_key);
+  try {
+    const config = await boundMetricSource();
+    if (config.sourceId !== String(occ.source_id)) return null;
+    const rules = await configuredRules({ ...config, pool: () => pool });
+    const matched = rules.find(rule => rule.binding.resourceKind !== 'platform' && rule.key.equals(keyBuf));
+    if (!matched || matched.binding.resourceKind === 'platform') return null;
+    return eventResource(matched.binding);
+  } catch {
+    return null;
+  }
+}
+
 export async function checkEntryEvents(actor: ActorContext, context: InvestigationEntryContext) {
   if (!context.sourceEventIds.length) return;
   const live = await actorContextService.revalidateActor(actor, actor.requestId);
@@ -27,11 +57,18 @@ export async function checkEntryEvents(actor: ActorContext, context: Investigati
   for (const id of context.sourceEventIds) {
     const [eventRows] = await pool.execute<any[]>('SELECT id, instance_id FROM alert_events WHERE id = ? LIMIT 1', [id]);
     const event = eventRows[0];
-    if (!event) throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND');
-    const [rows] = await pool.execute<any[]>('SELECT payload FROM metric_trigger_episodes WHERE event_id=?', [id]);
-    const payload = rows[0]?.payload;
-    const ref = payload ? (typeof payload === 'string' ? JSON.parse(payload) : payload).resource
-      : { type: 'instance', id: Number(event.instance_id) };
+    let ref: { type: 'instance' | 'server' | 'network_device'; id: number } | null = null;
+    if (event) {
+      const [rows] = await pool.execute<any[]>('SELECT payload FROM metric_trigger_episodes WHERE event_id=?', [id]);
+      const payload = rows[0]?.payload;
+      const candidate = payload ? (typeof payload === 'string' ? JSON.parse(payload) : payload).resource
+        : { type: 'instance', id: Number(event.instance_id) };
+      if (candidate && Number.isSafeInteger(Number(candidate.id)) && Number(candidate.id) > 0) {
+        ref = { type: candidate.type, id: Number(candidate.id) };
+      }
+    } else {
+      ref = await resolveHertzBeatEventResource(pool, id);
+    }
     if (!ref || !Number.isSafeInteger(Number(ref.id)) || Number(ref.id) <= 0
       || !canReadResource(live, { type: ref.type, id: Number(ref.id) })) {
       throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND');

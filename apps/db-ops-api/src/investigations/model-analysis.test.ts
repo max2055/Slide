@@ -237,6 +237,7 @@ describe('Plan A lean redline verifier & single-claim degradation', () => {
       hypotheses: [], unresolvedQuestions: [], recommendations: [{ action: '继续观察并由人工确认。', priority: 'medium' }],
     }), [actCleanEv, emptyAlertEv])).not.toBeNull();
     expect(mk('不能确认业务已恢复正常，不构成根因消除证明，不满足自动关闭条件。')).not.toBeNull();
+    expect(mk('04:38:00Z 复测回执单独记录、不可自动关闭。')).not.toBeNull();
     // Auto-close recommendation gets stripped even if summary & claims are clean.
     const withAutoCloseRec = mk('仅观察到当前快照，根因未确认。', '实例 101 当前有 12 个 Sleep 会话。', '建议立即自动关闭该告警。');
     expect(withAutoCloseRec).not.toBeNull();

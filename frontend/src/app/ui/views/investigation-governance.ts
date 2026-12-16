@@ -109,11 +109,12 @@ const blockerSections: Record<PolicyBlocker['code'], string> = {
 };
 const remediationLabels: Record<PolicyBlocker['remediation'], string> = {
   analysis_settings: '前往自动分析设置', budget_settings: '前往有效预算', user_permissions: '前往用户与权限',
-  deployment_environment: '需由运维调整部署环境', alert_engine: '检查告警引擎运行状态', none: '' };
+  deployment_environment: '需由运维调整部署环境', alert_engine: '前往 HertzBeat 事件中心检查告警', none: '' };
 const remediationPaths: Partial<Record<PolicyBlocker['remediation'], string>> = {
   analysis_settings: '/settings/monitoring/analysis?view=automatic',
   budget_settings: '/settings/ai/budget',
   user_permissions: '/settings/access/users?view=accounts',
+  alert_engine: '/events',
 };
 const masterStatusLabels = { persisted: '已保存配置', defaulted: '未保存，使用默认值', invalid: '配置无效' } as const;
 
@@ -474,12 +475,12 @@ export class InvestigationGovernancePage extends LitElement {
           ${pairs([['入口状态', entryLabels[facts.entry.status]], ['当前范围回执', `${fmt(facts.entry.observedReceiptCount)} 条`],
             ['最近回执时间', facts.entry.lastObservedAt ?? '无'],
             ['已观察接线的资源类型', facts.entry.witnessTypes.length ? facts.entry.witnessTypes.map(type => coverageLabels[type]).join('、') : '无']])}
-          <p class="caption">接线证据来自 investigation_alert_owners 的自动调查接管记录；任意历史告警标签或已删除资源都不能证明当前范围已接线。</p></div>
+          <p class="caption">接线证据来自 HertzBeat 自动调查接管记录与历史 investigation_alert_owners 记录；任意历史告警标签或已删除资源都不能证明当前范围已接线。</p></div>
         <div><h3>历史回执（全部告警）</h3>${pairs([['已受理', fmt(facts.receipts.accepted)], ['已抑制', fmt(facts.receipts.suppressed)],
             ['待处理', fmt(facts.receipts.pending)], ['未知', fmt(facts.receipts.unknown)], ['回执总数', fmt(facts.receipts.total)],
             ['最近状态', facts.receipts.lastStatus ? receiptStatusLabels[facts.receipts.lastStatus] : '无'],
             ['最近原因', facts.receipts.lastReason ?? '无'], ['最近尝试', facts.receipts.lastAttemptAt ?? '无']])}
-          <p class="caption">alerts.tags.auto_analysis 只证明入口曾尝试，不证明模型执行或成功。</p></div>
+          <p class="caption">包含 HertzBeat 服务自动接管与历史 alerts.tags.auto_analysis 归档回执，仅证明入口曾尝试，不证明模型执行或成功。</p></div>
       </div></app-card>
       <div class="section-head"><h2>最近执行结果</h2><span class="caption">来自持久接管、调查请求与工作流任务的真实终态</span></div>
       <app-card><div class="definitions-grid"><div>

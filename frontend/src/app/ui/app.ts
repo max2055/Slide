@@ -44,7 +44,6 @@ import { normalizeAssistantIdentity } from "./assistant-identity.ts";
 import { exportChatMarkdown } from "./chat/export.ts";
 import type { ChatSideResult } from "./chat/side-result.ts";
 import type { DirectGatewayClient } from "./direct-gateway.ts";
-import type { ExecApprovalRequest } from "./controllers/exec-approval.ts";
 import { pathForTab, tabFromPath, type Tab } from "./navigation.ts";
 import type { SidebarContent } from "./sidebar-content.ts";
 import { loadSettings, type UiSettings } from "./storage.ts";
@@ -189,19 +188,6 @@ export class SlideApp extends LitElement {
   @state() sidebarError: string | null = null;
   @state() splitRatio = this.settings.splitRatio;
 
-  @state() execApprovalsLoading = false;
-  @state() execApprovalsSaving = false;
-  @state() execApprovalsDirty = false;
-  @state() execApprovalsSnapshot: Record<string, unknown> | null = null;
-  @state() execApprovalsForm: Record<string, unknown> | null = null;
-  @state() execApprovalsSelectedAgent: string | null = null;
-  @state() execApprovalsTarget: "gateway" | "node" = "gateway";
-  @state() execApprovalsTargetNodeId: string | null = null;
-  @state() execApprovalQueue: ExecApprovalRequest[] = [];
-  @state() execApprovalBusy = false;
-  @state() execApprovalError: string | null = null;
-  @state() pendingGatewayUrl: string | null = null;
-
   @state() configLoading = false;
   @state() configRaw = "{\n}\n";
   @state() configRawOriginal = "";
@@ -209,7 +195,6 @@ export class SlideApp extends LitElement {
   @state() configIssues: unknown[] = [];
   @state() configSaving = false;
   @state() configApplying = false;
-  @state() updateRunning = false;
   @state() applySessionKey = this.settings.lastActiveSessionKey;
   @state() configSnapshot: ConfigSnapshot | null = null;
   @state() configSchema: unknown = null;
@@ -360,8 +345,6 @@ export class SlideApp extends LitElement {
   @state() cronRunsSortDir: import("./types.js").CronSortDir = "desc";
   @state() cronModelSuggestions: string[] = [];
   @state() cronBusy = false;
-
-  @state() updateAvailable: import("./types.js").UpdateAvailable | null = null;
 
   // Overview dashboard state
   @state() attentionItems: import("./types.js").AttentionItem[] = [];
@@ -663,44 +646,6 @@ export class SlideApp extends LitElement {
       messageOverride,
       opts,
     );
-  }
-
-  async handleExecApprovalDecision(decision: "allow-once" | "allow-always" | "deny") {
-    const active = this.execApprovalQueue[0];
-    if (!active || !this.client || this.execApprovalBusy) {
-      return;
-    }
-    this.execApprovalBusy = true;
-    this.execApprovalError = null;
-    try {
-      const method = active.kind === "plugin" ? "plugin.approval.resolve" : "exec.approval.resolve";
-      await this.client.request(method, {
-        id: active.id,
-        decision,
-      });
-      this.execApprovalQueue = this.execApprovalQueue.filter((entry) => entry.id !== active.id);
-    } catch (err) {
-      this.execApprovalError = `Approval failed: ${String(err)}`;
-    } finally {
-      this.execApprovalBusy = false;
-    }
-  }
-
-  handleGatewayUrlConfirm() {
-    const nextGatewayUrl = this.pendingGatewayUrl;
-    if (!nextGatewayUrl) {
-      return;
-    }
-    this.pendingGatewayUrl = null;
-    applySettingsInternal(this as unknown as Parameters<typeof applySettingsInternal>[0], {
-      ...this.settings,
-      gatewayUrl: nextGatewayUrl,
-    });
-    this.connect();
-  }
-
-  handleGatewayUrlCancel() {
-    this.pendingGatewayUrl = null;
   }
 
   setPassword(next: string) {

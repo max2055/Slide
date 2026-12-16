@@ -25,7 +25,6 @@ import "./ai-analysis-result.js";
 import "./schema-management.ts";
 import "./index-management.ts";
 import "./database-log-tab.js";
-import "./query-analysis-tab.js";
 import "./health-score-tab.js";
 import { authFetch } from "../../../api/index.js";
 

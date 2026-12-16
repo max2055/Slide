@@ -195,3 +195,46 @@ it('selects profileVersion 5 for new single-MySQL drafts while leaving non-MySQL
     expect(mixedCreate.mock.calls[0][3].profileVersion).toBe(5);
   } finally { await mixedApp.close(); }
 });
+
+import * as boundMetrics from '../monitoring/hertzbeat/bound-metrics.js';
+import * as eventsSync from '../monitoring/hertzbeat/events-sync.js';
+
+it('validates HertzBeat alert occurrence sourceEventIds via binding_key and enforces resource match', async () => {
+  const actor = { userId: 1, principalKind: 'user', permissions: ['chat:view', 'instance:view', 'alert:view'], instanceScopes: { 7: 'read-only' }, roles: [] } as any;
+  const bindingKey = Buffer.alloc(32, 0xab);
+  vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue(actor);
+  vi.spyOn(boundMetrics, 'boundMetricSource').mockResolvedValue({ sourceId: 'hb-main', bindings: [], rules: [] } as any);
+  vi.spyOn(eventsSync, 'configuredRules').mockResolvedValue([{
+    key: bindingKey,
+    ruleId: 11,
+    metricId: 'mysql.threads.connected',
+    metricLabel: 'Threads',
+    metricGroup: 'threads',
+    verifiedFromMs: 1,
+    binding: { sourceId: 'hb-main', monitorId: 501, app: 'mysql', resourceKind: 'instance', resourceId: 7 },
+  }] as any);
+  vi.spyOn(dbConnection, 'getPool').mockReturnValue({
+    execute: async (sql: string) => {
+      if (sql.includes('FROM alert_events')) return [[]];
+      if (sql.includes('FROM hertzbeat_alert_occurrences')) {
+        return [[{ id: 9001, source_id: 'hb-main', binding_key: bindingKey, verification_pending: 0 }]];
+      }
+      return [[]];
+    },
+  } as any);
+
+  // Permitted & matches context.resourceRefs -> passes cleanly
+  await expect(checkEntryEvents(actor, { ...context, sourceEventIds: [9001] } as any)).resolves.toBeUndefined();
+
+  // Mismatched resourceRefs -> rejects with INVESTIGATION_INPUT_INVALID
+  await expect(checkEntryEvents(actor, {
+    ...context,
+    resourceRefs: [{ type: 'instance', id: 99, role: 'primary' }],
+    sourceEventIds: [9001],
+  } as any)).rejects.toMatchObject({ code: 'INVESTIGATION_INPUT_INVALID' });
+
+  // Revoked instance access -> rejects with INVESTIGATION_NOT_FOUND
+  vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue({ ...actor, instanceScopes: {} } as any);
+  await expect(checkEntryEvents(actor, { ...context, sourceEventIds: [9001] } as any))
+    .rejects.toMatchObject({ code: 'INVESTIGATION_NOT_FOUND' });
+});

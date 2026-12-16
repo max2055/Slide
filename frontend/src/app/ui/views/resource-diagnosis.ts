@@ -9,12 +9,12 @@ import { icons } from '../../../icons.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
 import { permissionMatches } from '../settings-navigation.js';
 import { diagnosisLabels, displayTime, evidenceFreshness, gapExplanation } from './diagnosis-presentation.js';
+import { investigationEntryHref } from '../controllers/investigation-entry.js';
 import '../components/app-card.js';
 import '../components/app-form-field.js';
 import '../components/app-empty-state.js';
 import '../components/app-badge.js';
 import '../components/app-dialog.js';
-import '../components/legacy-analysis-link.ts';
 import './resource-evaluation.js';
 import './source-manifest.js';
 
@@ -33,13 +33,6 @@ const key = (ref: ResourceRef) => `${ref.type}:${ref.id}`;
 const evidenceLabels: Record<string, string> = { good: '有效', degraded: '质量降级', partial: '部分可用', invalid: '无效', unknown: '未知', fact: '事实', inference: '推论', hypothesis: '假设', online: '在线', offline: '离线', active: '配置启用', unreachable: '不可达', error: '异常', NO_EVIDENCE_IN_WINDOW: '有效窗口内没有证据', EVIDENCE_QUALITY_UNKNOWN: '证据质量未知', OBSERVATIONS_EMPTY: '缺少观测', OBSERVATIONS_STALE: '观测已过期', OBSERVATIONS_UNAVAILABLE: '观测读取失败', RELATIONS_EMPTY: '未建立关系', ALERTS_EMPTY: '未读取到告警', EVIDENCE_PACK_TRUNCATED: '证据包已截断' };
 
 type DiagnosisTask = { analysisId: number; status: string; result?: unknown; resource?: ResourceRef; createdAt?: string; completedAt?: string; error?: string };
-const newTracking = () => ({ revoked: false, tasks: new Map<string, DiagnosisTask>(), pending: new Set<string>(), unconfirmed: new Set<string>() });
-let trackedSession: { context: number; tracking: ReturnType<typeof newTracking> } | undefined;
-function sessionTracking(context: number) {
-  if (!localStorage.getItem('token')) return newTracking();
-  if (trackedSession?.context !== context || trackedSession.tracking.revoked) trackedSession = { context, tracking: newTracking() };
-  return trackedSession.tracking;
-}
 function validResourceRef(value: unknown): value is ResourceRef {
   if (!value || typeof value !== 'object') return false;
   const ref = value as ResourceRef;
@@ -69,41 +62,29 @@ export class ResourceDiagnosisPage extends LitElement {
   @state() private search = '';
   @state() private permissions: Set<string> = new Set();
   private requestVersion = 0;
-  private submissionVersion = 0;
-  // Navigation changes evidence, never the lifetime of a billable request.
   private readonly sessionContext = apiClient.getSessionContext();
-  private readonly tracking = sessionTracking(this.sessionContext);
-  private ownsSession() { return !this.tracking.revoked && this.sessionContext === apiClient.getSessionContext(); }
-  private readonly tasks = this.tracking.tasks;
-  private readonly pendingSubmissions = this.tracking.pending;
-  private readonly unconfirmedSubmissions = this.tracking.unconfirmed;
-  private readonly onReceipt = (event: Event) => {
-    if (!this.ownsSession() || (event as CustomEvent).detail !== this.tracking || !this.selected) return;
-    void this.loadEvidence();
-  };
-  private submitting = false;
+  private sessionRevoked = false;
+  private ownsSession() { return !this.sessionRevoked && this.sessionContext === apiClient.getSessionContext(); }
   @state() private contextReady = false;
   private readonly onPopState = () => { this.readSelection(); void this.loadEvidence(); };
   private listVersion = 0;
-  // Facts belong to a successful list/permission generation. Task receipts have a
-  // separate lifetime: invalidating facts must never permit a duplicate paid call.
+  // Facts belong to a successful list/permission generation. Historical task IDs
+  // remain visible only as unconfirmed references until refreshed with live auth.
   private invalidateFacts() {
     this.requestVersion++; this.stopStatus(); this.contextReady = false;
     this.resources = []; this.evidence = null; this.pack = null;
     this.dialog = ''; this.selectedEvidence = null; this.retryDialogOpen = false;
-    for (const [resourceKey, task] of this.tasks) this.tasks.set(resourceKey, { analysisId: task.analysisId, status: task.status });
     if (this.agentResult) this.agentResult = { analysisId: this.agentResult.analysisId, status: this.agentResult.status };
-    this.busy = this.submitting;
-    this.statusUnconfirmed = this.agentResult !== null || this.submitting;
+    this.busy = false;
+    this.statusUnconfirmed = this.agentResult !== null;
     this.taskMessage = this.statusUnconfirmed ? '任务状态待确认，请先查询原任务' : '';
   }
   private clearSensitive() {
     this.invalidateFacts(); this.listVersion++; this.error = ''; this.loading = false;
   }
   private readonly onExpired = () => {
-    this.tracking.revoked = true; trackedSession = undefined;
-    this.tasks.clear(); this.pendingSubmissions.clear(); this.unconfirmedSubmissions.clear();
-    this.agentResult = null; this.submitting = false;
+    this.sessionRevoked = true;
+    this.agentResult = null;
     this.permissions = new Set(); this.clearSensitive();
   };
   private readonly onPermissions = (event: Event) => {
@@ -122,14 +103,12 @@ export class ResourceDiagnosisPage extends LitElement {
   override connectedCallback() {
     super.connectedCallback();
     this.readPermissions(); this.readSelection();
-    window.addEventListener('slide-diagnosis-receipt', this.onReceipt);
     window.addEventListener('popstate', this.onPopState); window.addEventListener('slide-session-expired', this.onExpired);
     window.addEventListener('slide-permissions-loaded', this.onPermissions);
     void this.load();
   }
   override disconnectedCallback() {
-    this.requestVersion++; this.submissionVersion++; this.listVersion++; this.stopStatus();
-    window.removeEventListener('slide-diagnosis-receipt', this.onReceipt);
+    this.requestVersion++; this.listVersion++; this.stopStatus();
     window.removeEventListener('popstate', this.onPopState); window.removeEventListener('slide-session-expired', this.onExpired);
     window.removeEventListener('slide-permissions-loaded', this.onPermissions);
     super.disconnectedCallback();
@@ -164,14 +143,11 @@ export class ResourceDiagnosisPage extends LitElement {
   private async loadEvidence(preserveTask = false) {
     const version = ++this.requestVersion;
     this.stopStatus(); this.retryDialogOpen = false;
-    if (!preserveTask || (!this.agentResult && this.selected && (this.tasks.has(key(this.selected)) || this.pendingSubmissions.has(key(this.selected)) || this.unconfirmedSubmissions.has(key(this.selected))))) {
-      const resourceKey = this.selected ? key(this.selected) : '';
-      this.agentResult = this.tasks.get(resourceKey) ?? null;
-      this.submitting = this.pendingSubmissions.has(resourceKey);
-      this.busy = this.submitting;
-      this.statusUnconfirmed = this.unconfirmedSubmissions.has(resourceKey);
-      this.taskMessage = this.statusUnconfirmed ? '诊断请求回执待确认，请核对分析历史，不要重复提交' : '';
-      if (this.agentResult) this.persistAnalysisId(this.agentResult.analysisId);
+    if (!preserveTask) {
+      this.agentResult = null;
+      this.busy = false;
+      this.statusUnconfirmed = false;
+      this.taskMessage = '';
     }
     this.dialog = ''; this.selectedEvidence = null; this.evidence = null; this.pack = null; this.error = '';
     if (!this.selected) { this.loading = false; return; }
@@ -201,80 +177,60 @@ export class ResourceDiagnosisPage extends LitElement {
     url.searchParams.set('resourceType', type); url.searchParams.set('resourceId', id); url.searchParams.delete('analysisId'); url.searchParams.delete('diagnosisTab'); url.searchParams.delete('evidenceKind');
     history.pushState({}, '', url); this.readSelection(); void this.loadEvidence();
   }
-  private async diagnose(agent = false, retryOf?: number) {
+  private formalInvestigationHref(ref: ResourceRef): string {
+    const to = new Date();
+    const from = new Date(to.getTime() - 60 * 60_000);
+    return investigationEntryHref({
+      schemaVersion: 1,
+      resourceRefs: [{ type: ref.type, id: ref.id, role: 'primary' }],
+      from: from.toISOString(),
+      to: to.toISOString(),
+      sourceEventIds: [],
+      returnTo: `${location.pathname}${location.search}`,
+    });
+  }
+  private startFormalInvestigation(allowWhenActive = false) {
+    if (!this.ownsSession() || !this.selected || this.busy || this.loading || !this.contextReady) return;
+    if (!allowWhenActive && this.taskActive()) return;
+    if (!permissionMatches(this.permissions, 'ai:manage')) return;
+    const href = this.formalInvestigationHref(this.selected);
+    history.pushState({}, '', href);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }
+  private async diagnose(agent = false) {
     if (!this.ownsSession()) return;
-    if (agent && !permissionMatches(this.permissions, 'ai:manage')) return;
-    if (!this.selected || this.busy || (agent && this.taskActive() && retryOf === undefined)) return;
+    if (agent) {
+      this.startFormalInvestigation();
+      return;
+    }
+    if (!this.selected || this.busy) return;
     const resource = { ...this.selected };
-    const resourceKey = key(resource);
-    if (agent && (this.pendingSubmissions.has(resourceKey) || this.unconfirmedSubmissions.has(resourceKey))) return;
     const version = this.requestVersion;
-    const isCurrent = () => this.ownsSession() && this.isConnected && (agent ? this.selected !== null && key(this.selected) === resourceKey : version === this.requestVersion);
-    if (agent) { this.pendingSubmissions.add(resourceKey); this.unconfirmedSubmissions.add(resourceKey); }
-    const retainReceipt = (result: Record<string, unknown>) => {
-      if (!this.ownsSession() || !agent || !Number.isSafeInteger(result.analysisId) || Number(result.analysisId) <= 0) return false;
-      const receipt = { analysisId: Number(result.analysisId), status: typeof result.status === 'string' ? result.status : 'unconfirmed', resource };
-      this.tasks.set(resourceKey, receipt);
-      this.unconfirmedSubmissions.delete(resourceKey);
-      if (isCurrent()) { this.agentResult = receipt; this.persistAnalysisId(receipt.analysisId); }
-      return true;
-    };
-    this.busy = true; this.submitting = agent; this.error = ''; this.switchTab(agent ? 'result' : 'relations');
+    const isCurrent = () => this.ownsSession() && this.isConnected && version === this.requestVersion;
+    this.busy = true; this.error = ''; this.switchTab('relations');
     try {
-      const response = await authFetch(`/api/resources/${resource.type}/${resource.id}/${agent ? 'diagnose-agent' : 'diagnose'}`, { method: 'POST', ...(retryOf !== undefined ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ retryOf, confirmUnknownRetry: true }) } : {}) });
-      // Error bodies may be empty or supplied by a proxy; HTTP status still
-      // determines the actionable message. A parseable receipt survives errors.
+      const response = await authFetch(`/api/resources/${resource.type}/${resource.id}/diagnose`, { method: 'POST' });
       let result: Record<string, unknown> | null = null;
       try {
         const body: unknown = await response.json();
         if (body !== null && typeof body === 'object' && !Array.isArray(body)) result = body as Record<string, unknown>;
-      } catch { /* Status mapping and uncertain-submission protection below. */ }
-      const hasReceipt = result !== null && retainReceipt(result);
+      } catch { /* Handled by status mapping below. */ }
       if (!response.ok) {
-        if (agent && !hasReceipt && [400, 401, 403, 404, 422].includes(response.status)) this.unconfirmedSubmissions.delete(resourceKey);
-        if (hasReceipt && isCurrent()) this.followReceipt();
-        throw new Error(response.status === 409 ? '供应商可能已经执行，结果未知；重试可能再次计费，需要明确确认' : response.status === 403 ? '无诊断权限，资源与证据浏览仍可用' : response.status === 503 ? 'Agent 或模型暂不可用，请检查配置；已创建的任务可查询状态' : `诊断请求失败 (${response.status})`);
+        throw new Error(response.status === 403 ? '无诊断权限，资源与证据浏览仍可用' : response.status === 503 ? '关联证据服务暂不可用，请稍后重试' : `诊断请求失败 (${response.status})`);
       }
       if (!isCurrent()) return;
-      if (agent) {
-        if (!hasReceipt) throw new Error('诊断响应结构无效，未取得有效任务 ID；请核对分析历史，不要重复提交');
-        if (!['pending', 'queued', 'running', 'completed', 'cached', 'unknown', 'failed'].includes(String(result?.status))) {
-          this.agentResult = { ...this.agentResult!, status: 'unconfirmed' };
-          this.followReceipt();
-          throw new Error('诊断响应结构无效，已保留任务 ID，请查询任务状态');
-        }
-        this.taskMessage = result?.status === 'cached' || result?.cached === true ? '已复用任务，正在查询真实状态' : '已受理，正在查询真实状态';
-        this.followReceipt();
-      } else {
-        if (!result || !Array.isArray(result.relations) || !Array.isArray(result.relatedEvidence) || !Array.isArray(result.gaps) || typeof result.truncated !== 'boolean'
-          || !result.relatedEvidence.every(item => item && typeof item === 'object' && validResourceRef(item.resource?.resource) && typeof item.resource.label === 'string')
-          || !result.relations.every(item => item && typeof item === 'object' && validResourceRef(item.source) && validResourceRef(item.target) && typeof item.relationType === 'string')
-          || !result.gaps.every(item => item && typeof item === 'object' && typeof item.code === 'string')) throw new Error('诊断响应结构无效，请检查服务状态');
-        this.pack = result as unknown as DiagnosticPack;
-      }
+      if (!result || !Array.isArray(result.relations) || !Array.isArray(result.relatedEvidence) || !Array.isArray(result.gaps) || typeof result.truncated !== 'boolean'
+        || !result.relatedEvidence.every(item => item && typeof item === 'object' && validResourceRef(item.resource?.resource) && typeof item.resource.label === 'string')
+        || !result.relations.every(item => item && typeof item === 'object' && validResourceRef(item.source) && validResourceRef(item.target) && typeof item.relationType === 'string')
+        || !result.gaps.every(item => item && typeof item === 'object' && typeof item.code === 'string')) throw new Error('诊断响应结构无效，请检查服务状态');
+      this.pack = result as unknown as DiagnosticPack;
     } catch (error) { if (isCurrent()) this.error = String(error); }
     finally {
-      if (agent) {
-        this.pendingSubmissions.delete(resourceKey);
-        if (!this.isConnected) window.dispatchEvent(new CustomEvent('slide-diagnosis-receipt', { detail: this.tracking }));
-      }
-      if (isCurrent()) {
-        this.busy = false;
-        if (agent) {
-          this.submitting = false;
-          this.statusUnconfirmed = this.statusUnconfirmed || this.unconfirmedSubmissions.has(resourceKey);
-          if (this.unconfirmedSubmissions.has(resourceKey)) this.taskMessage = '诊断请求回执待确认，请核对分析历史，不要重复提交';
-        }
-      }
+      if (isCurrent()) this.busy = false;
       this.requestUpdate();
     }
   }
-  private followReceipt() {
-    if (this.contextReady) this.startStatus();
-    else { this.statusUnconfirmed = true; this.taskMessage = '任务状态待确认，请先刷新资源后查询原任务'; }
-  }
   private taskActive() { return this.statusUnconfirmed || (this.agentResult !== null && !['completed', 'failed'].includes(this.agentResult.status)); }
-  private persistAnalysisId(id: number) { const url = new URL(location.href); url.searchParams.set('analysisId', String(id)); history.replaceState(history.state, '', url); }
   private stopStatus() {
     if (this.statusTimer !== null) clearTimeout(this.statusTimer);
     this.statusTimer = null; this.statusController?.abort(); this.statusController = null;
@@ -294,7 +250,6 @@ export class ResourceDiagnosisPage extends LitElement {
       if (!this.ownsSession() || version !== this.requestVersion || !this.isConnected || controller.signal.aborted) return;
       if (result.analysisId !== analysisId || !['pending', 'running', 'completed', 'failed', 'unknown'].includes(result.status)) throw new Error('任务状态暂不可用，可重试查询');
       this.agentResult = result;
-      this.tasks.set(key(this.selected!), result);
       this.statusUnconfirmed = false;
       this.taskMessage = ({ pending: '排队中，等待执行', running: '运行中，尚无最终结论', completed: '执行完成', failed: '执行失败', unknown: '结果未知，已停止自动重试' } as Record<string, string>)[result.status];
       if (['pending', 'running'].includes(result.status)) this.statusTimer = setTimeout(() => { this.statusTimer = null; void this.checkStatus(); }, 3000);
@@ -318,9 +273,9 @@ export class ResourceDiagnosisPage extends LitElement {
       <p class="metadata">创建时间 ${displayTime(task.createdAt)} · 完成时间 ${task.completedAt ? displayTime(task.completedAt) : '尚未确认'}</p>
       ${task.status === 'unknown' ? html`<p class="error">供应商可能已执行并计费，但结果无法确认。系统不会自动再次调用。</p>
         <button class="btn" .disabled=${this.busy || !permissionMatches(this.permissions, 'ai:manage')} @click=${() => { this.retryDialogOpen = true; }}>确认后重新分析</button>
-        <app-dialog .open=${this.retryDialogOpen} title="确认重新分析" @app-dialog-close=${() => { this.retryDialogOpen = false; }}>
-          <p>原任务 #${task.analysisId} 的执行结果未知，供应商可能已执行并计费。重新分析将创建新任务，可能再次计费；具体费用取决于模型和用量，目前无法估算。原记录会保留。</p>
-          <div slot="footer"><button class="btn" @click=${() => { this.retryDialogOpen = false; }}>取消</button><button class="btn-primary" .disabled=${this.busy} @click=${() => { this.retryDialogOpen = false; void this.diagnose(true, task.analysisId); }}>接受可能再次计费并重试</button></div>
+        <app-dialog .open=${this.retryDialogOpen} title="确认前往工作台重新调查" @app-dialog-close=${() => { this.retryDialogOpen = false; }}>
+          <p>历史任务 #${task.analysisId} 的执行结果未知，供应商可能已执行并计费。原记录会只读保留；如需继续排查，可前往 AI 工作台发起新的正式只读调查（具体费用取决于模型和用量，目前无法估算）。</p>
+          <div slot="footer"><button class="btn" @click=${() => { this.retryDialogOpen = false; }}>取消</button><button class="btn-primary" .disabled=${this.busy} @click=${() => { this.retryDialogOpen = false; this.startFormalInvestigation(true); }}>前往工作台发起新调查</button></div>
         </app-dialog>` : nothing}
       ${task.status === 'failed' ? html`<p class="error">诊断执行失败，尚无可用结论。下一步：检查模型配置与任务记录；再次分析可能产生新的模型费用。</p>` : nothing}
       ${task.status === 'completed' ? html`<p>历史诊断上下文：未验证 Evidence ID 关联的结果不作为已验证证据。关联关系不代表因果。</p>
@@ -329,7 +284,7 @@ export class ResourceDiagnosisPage extends LitElement {
         <h3>分析结论（待人工确认）</h3>${conclusions.length ? html`<ul>${conclusions.map(value => html`<li>${value}</li>`)}</ul>` : summary ? html`<pre>${summary}</pre>` : html`<p>历史结果未提供结论，不能据此判断异常。</p>`}
         <h3>建议下一步</h3>${recommendations.length ? html`<ul>${recommendations.map(value => html`<li>${value.action}</li>`)}</ul><p>建议尚未执行，操作及恢复仍需人工确认。</p>` : html`<p>刷新当前证据并核对缺口，再人工确认处理方案。</p>`}<a href="#evidence-facts" @click=${async (event: Event) => { event.preventDefault(); this.evidenceKind = 'facts'; this.switchTab('evidence'); await this.updateComplete; this.renderRoot.querySelector<HTMLElement>('#evidence-facts')?.focus(); }}>查看当前资源证据</a>` : nothing}
       <details><summary>查看任务技术详情</summary><p>任务 ID ${task.analysisId} · 原始状态 ${task.status}</p><pre>${JSON.stringify(task, null, 2)}</pre></details>
-      ${this.selected?.type === 'instance' ? html`<legacy-analysis-link .analysisId=${task.analysisId} .status=${task.status}></legacy-analysis-link>` : nothing}
+      ${this.selected && permissionMatches(this.permissions, 'ai:manage') ? html`<a class="btn" href=${this.formalInvestigationHref(this.selected)}>前往工作台发起新调查</a>` : nothing}
       <button class="btn" .disabled=${this.statusController !== null || this.statusTimer !== null} @click=${this.startStatus}>查询任务状态</button></section>`;
   }
   private resourceName(ref: ResourceRef | null) {
@@ -401,10 +356,6 @@ export class ResourceDiagnosisPage extends LitElement {
       <div class="page-header"><div><h1>跨资源诊断</h1><p class="muted small">围绕资源核对当前证据、关联关系与只读分析结果。</p></div><button aria-busy=${String(this.loading)} class="btn btn-refresh" title="刷新" aria-label="刷新" .disabled=${this.loading} @click=${this.load}>刷新</button></div>
       <app-card .compact=${true}><div class="diagnosis-picker"><app-form-field label="搜索资源"><input aria-label="搜索资源" type="search" placeholder="搜索名称或资源标识" .value=${this.search} @input=${(event: Event) => { this.search = (event.target as HTMLInputElement).value; }}></app-form-field><app-form-field label="诊断对象"><select aria-label="资源" .value=${this.selected ? key(this.selected) : ''} @change=${(event: Event) => this.selectResource((event.target as HTMLSelectElement).value)}><option value="" .disabled=${true}>选择资源</option>${this.selected && !selectedListed ? html`<option .selected=${true} value=${key(this.selected)}>${resourceLabels[this.selected.type]} #${this.selected.id}</option>` : nothing}${Object.entries(resourceLabels).map(([type,label]) => html`<optgroup label=${label}>${filtered.filter(item => item.resource.type === type).map(item => html`<option .selected=${this.selected !== null && key(item.resource) === key(this.selected)} value=${key(item.resource)}>${item.label || `${resourceLabels[item.resource.type]} #${item.resource.id}`} · #${item.resource.id}</option>`)}</optgroup>`)}</select></app-form-field><span class="caption">支持数据库、服务器及网络设备</span></div></app-card>
       ${returnResource && /^(instance|server|network_device):[1-9]\d*$/.test(returnResource) ? html`<button class="btn-ghost diagnosis-return" @click=${() => { const url = new URL(location.href); url.searchParams.delete('returnResource'); history.replaceState({},'',url); this.selectResource(returnResource); }}>← 返回 ${this.resourceName({type:returnResource.split(':')[0] as ResourceType,id:Number(returnResource.split(':')[1])})}</button>` : nothing}
-      ${[...new Set([...this.tasks.keys(), ...this.pendingSubmissions, ...this.unconfirmedSubmissions])].filter(resourceKey => !this.selected || resourceKey !== key(this.selected)).map(resourceKey => html`<p role="status">
-        ${resourceKey} ${this.tasks.has(resourceKey) ? `任务 #${this.tasks.get(resourceKey)!.analysisId}` : '诊断请求回执待确认'}
-        <button class="btn-ghost" @click=${() => this.selectResource(resourceKey)}>查看原诊断任务</button>
-      </p>`)}
       ${this.statusUnconfirmed && !this.agentResult ? html`<p role="status">${this.taskMessage}</p>` : nothing}
       ${this.renderOverview()}${this.error ? html`<p class="error" role="alert">${this.error}</p>` : nothing}
       ${this.evidence?.truncated || this.pack?.truncated ? html`<div class="notice" role="status"><div><strong>返回证据已截断</strong>当前列表不代表完整证据，请核对缺口与采集范围。</div></div>` : nothing}

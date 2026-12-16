@@ -159,9 +159,6 @@ class DatabaseLogService {
       // 只分析已确认新插入的行；失败行及幂等重取不产生分析。
       if (newLogs.length && !signal?.aborted && !instanceAccessLifecycle.isRevoked(instance.id)) {
         console.log(`[日志] [${instance.name}] 采集 ${newLogs.length} 条 MySQL 错误日志`);
-        this.triggerLogAnalysis(newLogs, instance.id).catch((err) => {
-          console.error(`[日志] [${instance.name}] AI 分析触发失败:`, err);
-        });
       }
     }
   }
@@ -322,11 +319,6 @@ class DatabaseLogService {
 
       if (newLogs.length > 0 && !signal?.aborted && !instanceAccessLifecycle.isRevoked(instance.id)) {
         console.log(`[日志] [${instance.name}] 采集 ${newLogs.length} 条 PostgreSQL 异常信号`);
-
-        // 触发 AI 分析（fire-and-forget）
-        this.triggerLogAnalysis(newLogs, instance.id).catch((err) => {
-          console.error(`[日志] [${instance.name}] AI 分析触发失败:`, err);
-        });
       }
       return true;
     } catch (error) {
@@ -550,29 +542,48 @@ ${logContent}
     return result;
   }
 
+  private async probeSourceConnection(conn: any, source: NonNullable<DatabaseLogAvailability['source']>): Promise<DatabaseLogAvailability['sourceStatus']> {
+    try {
+      if (source === 'mysql_error' && conn.pool) {
+        await conn.pool.query({ sql: 'SELECT LOGGED, ERROR_CODE, PRIO, DATA FROM performance_schema.error_log LIMIT 0', timeout: 3000 });
+      } else if (source === 'pg_log' && conn.pgClient) {
+        // LIMIT 0 verifies the collector's required columns and SELECT privileges without reading history.
+        const query = {
+          text: 'SELECT datname, xact_commit, xact_rollback, deadlocks, temp_files, temp_bytes, blk_read_time, blk_write_time, stats_reset FROM pg_stat_database LIMIT 0',
+          query_timeout: 3000,
+        };
+        await conn.pgClient.query(query);
+      } else return 'connection-unavailable';
+      return 'available';
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (code && ['ER_TABLEACCESS_DENIED_ERROR', 'ER_DBACCESS_DENIED_ERROR', 'ER_COLUMNACCESS_DENIED_ERROR', '42501'].includes(code)) return 'source-forbidden';
+      if (code && ['ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR', '42P01', '42703'].includes(code)) return 'source-unavailable';
+      if (code && (code.startsWith('08') || ['ECONNRESET', 'ECONNREFUSED', 'PROTOCOL_CONNECTION_LOST'].includes(code))) return 'connection-unavailable';
+      return 'unknown';
+    }
+  }
+
   private async checkSource(instanceId: number, source: NonNullable<DatabaseLogAvailability['source']>): Promise<DatabaseLogAvailability['sourceStatus']> {
     return instanceAccessLifecycle.track(instanceId, async () => {
       if (instanceAccessLifecycle.isRevoked(instanceId)) return 'not-configured';
-      const conn = databaseService.getConnection(instanceId);
-      if (!conn?.connected) return 'connection-unavailable';
+      const existing = databaseService.getConnection(instanceId);
+      if (existing?.connected) {
+        const status = await this.probeSourceConnection(existing, source);
+        return instanceAccessLifecycle.isRevoked(instanceId) ? 'not-configured' : status;
+      }
+      // On-demand connections do not keep idle persistent pools; probe via short-lived withConnection
+      // instead of falsely reporting 'connection-unavailable' for reachable instances.
+      if (typeof databaseService.withConnection !== 'function') return 'connection-unavailable';
       try {
-        if (source === 'mysql_error' && conn.pool) {
-          await conn.pool.query({ sql: 'SELECT LOGGED, ERROR_CODE, PRIO, DATA FROM performance_schema.error_log LIMIT 0', timeout: 3000 });
-        } else if (source === 'pg_log' && conn.pgClient) {
-          // LIMIT 0 verifies the collector's required columns and SELECT privileges without reading history.
-          const query = {
-            text: 'SELECT datname, xact_commit, xact_rollback, deadlocks, temp_files, temp_bytes, blk_read_time, blk_write_time, stats_reset FROM pg_stat_database LIMIT 0',
-            query_timeout: 3000,
-          };
-          await conn.pgClient.query(query);
-        } else return 'connection-unavailable';
-        return instanceAccessLifecycle.isRevoked(instanceId) ? 'not-configured' : 'available';
-      } catch (error) {
-        const code = (error as { code?: string } | null)?.code;
-        if (code && ['ER_TABLEACCESS_DENIED_ERROR', 'ER_DBACCESS_DENIED_ERROR', 'ER_COLUMNACCESS_DENIED_ERROR', '42501'].includes(code)) return 'source-forbidden';
-        if (code && ['ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR', '42P01', '42703'].includes(code)) return 'source-unavailable';
-        if (code && (code.startsWith('08') || ['ECONNRESET', 'ECONNREFUSED', 'PROTOCOL_CONNECTION_LOST'].includes(code))) return 'connection-unavailable';
-        return 'unknown';
+        const status = await databaseService.withConnection(instanceId, async (conn) => {
+          if (instanceAccessLifecycle.isRevoked(instanceId)) return 'not-configured' as const;
+          if (!conn?.connected) return 'connection-unavailable' as const;
+          return this.probeSourceConnection(conn, source);
+        });
+        return instanceAccessLifecycle.isRevoked(instanceId) ? 'not-configured' : status;
+      } catch {
+        return instanceAccessLifecycle.isRevoked(instanceId) ? 'not-configured' : 'connection-unavailable';
       }
     });
   }

@@ -1,10 +1,10 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
-  query: vi.fn(), execute: vi.fn(), getConnection: vi.fn(), getPool: vi.fn(), getAllInstances: vi.fn(),
+  query: vi.fn(), execute: vi.fn(), getConnection: vi.fn(), withConnection: vi.fn(), getPool: vi.fn(), getAllInstances: vi.fn(),
 }));
 vi.mock('./db-connection.js', () => ({ dbConnection: { getPool: mocks.getPool } }));
-vi.mock('./database-service.js', () => ({ databaseService: { getConnection: mocks.getConnection } }));
+vi.mock('./database-service.js', () => ({ databaseService: { getConnection: mocks.getConnection, withConnection: mocks.withConnection } }));
 vi.mock('./instance-database-service.js', () => ({ instanceDatabaseService: { getAllInstances: mocks.getAllInstances } }));
 vi.mock('./llm-service.js', () => ({ llmService: {} }));
 vi.mock('./ai-analysis-database-service.js', () => ({ aiAnalysisDatabaseService: {} }));
@@ -59,7 +59,7 @@ describe('PostgreSQL log collection baseline', () => {
       expect.stringContaining('事务回滚'), expect.stringContaining('死锁'),
       expect.stringContaining('临时文件'), expect.stringContaining('I/O'),
     ]);
-    expect(databaseLogService.triggerLogAnalysis).toHaveBeenCalledTimes(1);
+    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
     mocks.execute.mockClear();
     await collect([next]);
     expect(mocks.execute).not.toHaveBeenCalled();
@@ -84,7 +84,7 @@ describe('PostgreSQL log collection baseline', () => {
     };
     expect(inserted()).toEqual(directions.map(direction => expected[direction]));
     expect(mocks.execute).toHaveBeenCalledTimes(directions.length ? 1 : 0);
-    expect(databaseLogService.triggerLogAnalysis).toHaveBeenCalledTimes(directions.length ? 1 : 0);
+    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
 
     await collect([next]);
     expect(mocks.execute).toHaveBeenCalledTimes(directions.length ? 1 : 0);
@@ -138,10 +138,10 @@ describe('PostgreSQL log collection baseline', () => {
     mocks.execute.mockClear();
     await collect([next]);
     expect(inserted().map(log => log.raw.delta)).toEqual([25, 2, 1400, 2000]);
-    expect(databaseLogService.triggerLogAnalysis).toHaveBeenCalledTimes(1);
+    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
     await collect([next]);
     expect(mocks.execute).toHaveBeenCalledTimes(1);
-    expect(databaseLogService.triggerLogAnalysis).toHaveBeenCalledTimes(1);
+    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
   });
   it('preserves the baseline if the destination pool disappears', async () => {
     await collect([row()]);
@@ -207,5 +207,18 @@ describe('database log availability', () => {
     expect(await databaseLogService.getAvailability(392)).toEqual({ source: 'mysql_error', sourceStatus: 'source-forbidden', hasHistory: true });
     expect(mocks.query).toHaveBeenNthCalledWith(1, expect.objectContaining({ text: expect.stringMatching(/pg_stat_database LIMIT 0$/) }));
     expect(mocks.query).toHaveBeenNthCalledWith(2, expect.objectContaining({ sql: expect.stringMatching(/error_log LIMIT 0$/) }));
+  });
+
+  it('probes via on-demand withConnection when no persistent connection is held', async () => {
+    mocks.execute.mockResolvedValueOnce([[{ db_type: 'mysql', status: 'active', lifecycle_state: 'available', has_history: 0 }]]);
+    mocks.getConnection.mockReturnValue(null);
+    mocks.withConnection.mockImplementation(async (_id: number, fn: (conn: any) => Promise<any>) =>
+      fn({ connected: true, pool: { query: mocks.query } }),
+    );
+    mocks.query.mockResolvedValueOnce([[]]);
+    expect(await databaseLogService.getAvailability(392)).toEqual({
+      source: 'mysql_error', sourceStatus: 'available', hasHistory: false,
+    });
+    expect(mocks.withConnection).toHaveBeenCalledWith(392, expect.any(Function));
   });
 });

@@ -35,7 +35,16 @@ export class LegacyAnalysisLink extends LitElement {
     this.busy = true;
     try {
       const response = await authFetch(`/api/ai/analysis/${id}/investigation`, { method: "POST" });
-      if (!response.ok) throw new Error("LEGACY_LINK_UNAVAILABLE");
+      if (!response.ok) {
+        const body = await response.json().catch(() => null) as { error?: string } | null;
+        if (response.status === 503 && body?.error === "INVESTIGATION_LEGACY_BRIDGE_DISABLED") {
+          if (generation === this.generation && this.isConnected) {
+            showToast("历史归档桥接未开启，请留在当前只读结果页查看或前往工作台发起新调查", "info");
+          }
+          return;
+        }
+        throw new Error("LEGACY_LINK_UNAVAILABLE");
+      }
       const value = await response.json();
       if (generation !== this.generation || !this.isConnected || id !== this.analysisId) return;
       this.dispatchEvent(

@@ -8,21 +8,21 @@ afterEach(() => {
   localStorage.clear(); sessionStorage.clear(); history.replaceState({}, '', '/');
 });
 
-it.each(['rotation', 'logout', 'switch-user'] as const)('MAX-432 review: %s preserves only the owning session receipt', async change => {
+it.each(['rotation', 'logout', 'switch-user'] as const)('MAX-432 review: %s keeps historical analysis queries scoped to the owning session and never posts diagnose-agent', async change => {
   apiClient.setToken('session-before'); apiClient.setRefreshToken('refresh-before');
   localStorage.setItem('permissions', '["*"]');
-  history.replaceState({}, '', '/resource-diagnosis?resourceType=instance&resourceId=1');
+  history.replaceState({}, '', '/resource-diagnosis?resourceType=instance&resourceId=1&analysisId=99');
   let release!: (response: Response) => void;
   const pending = new Promise<Response>(resolve => { release = resolve; });
   let posts = 0;
   const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
-  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = String(input);
-    if (url.endsWith('/diagnose-agent')) { posts++; return pending; }
+    if (url.endsWith('/diagnose-agent')) { posts++; return json({ error: 'LEGACY_AI_ANALYSIS_RETIRED' }, 410); }
     if (url.endsWith('/auth/refresh')) return json({ token: 'session-after', refreshToken: 'refresh-after' });
     if (url.endsWith('/rotation-probe')) return json({}, new Headers(init?.headers).get('Authorization') === 'Bearer session-before' ? 401 : 200);
     if (url === '/api/resources') return json({ items: [] });
-    if (url.includes('/analyses/')) return json({ analysisId: 99, status: 'unknown' });
+    if (url.includes('/analyses/')) return pending;
     return json({ facts: [], inferences: [], hypotheses: [], gaps: [], truncated: false });
   });
   const mount = async () => {
@@ -31,8 +31,6 @@ it.each(['rotation', 'logout', 'switch-user'] as const)('MAX-432 review: %s pres
     return view;
   };
   const first = await mount();
-  const submission = first.diagnose(true);
-  await vi.waitFor(() => expect(posts).toBe(1));
   const context = apiClient.getSessionContext();
   if (change === 'rotation') {
     await authFetch('/api/rotation-probe');
@@ -44,23 +42,14 @@ it.each(['rotation', 'logout', 'switch-user'] as const)('MAX-432 review: %s pres
     localStorage.setItem('permissions', '["*"]');
     expect(apiClient.getSessionContext()).not.toBe(context);
   }
-  first.remove();
-  const second = await mount();
+  release(json({ analysisId: 99, status: 'completed', result: { summary: 'previous-session-secret' } }));
+  await new Promise(resolve => setTimeout(resolve, 10));
   if (change === 'rotation') {
-    expect(second.busy).toBe(true);
-    await second.diagnose(true); expect(posts).toBe(1);
+    expect(first.agentResult?.status).toBe('completed');
   } else {
-    expect(second.busy).toBe(false);
-    expect(second.agentResult).toBeNull();
+    expect(first.agentResult?.status).not.toBe('completed');
+    expect(first.shadowRoot?.textContent ?? '').not.toContain('previous-session-secret');
   }
-  release(json({ analysisId: 99, status: 'queued' })); await submission;
-  if (change === 'rotation') {
-    await vi.waitFor(() => expect(second.agentResult?.status).toBe('unknown'));
-    expect(location.search).toContain('analysisId=99');
-    await second.diagnose(true); expect(posts).toBe(1);
-  } else {
-    expect(second.agentResult).toBeNull();
-    expect(location.search).not.toContain('analysisId=99');
-    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/analyses/99'))).toBe(false);
-  }
+  await first.diagnose(true);
+  expect(posts).toBe(0);
 });

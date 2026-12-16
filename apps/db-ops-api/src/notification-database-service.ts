@@ -1,6 +1,10 @@
 import { actorContextService,type ActorContext } from './auth/actor-context.js';
 import { canReadResource } from './resources/resource-service.js';
 import { publicMaintenanceTags } from './maintenance-public-tags.js';
+import { boundMetricSource } from './monitoring/hertzbeat/bound-metrics.js';
+import { configuredRules } from './monitoring/hertzbeat/events-sync.js';
+import { alertAssociationBlocked } from './monitoring/hertzbeat/events-source.js';
+import { eventResource } from './monitoring/hertzbeat/events-read.js';
 /**
  * 通知数据库服务
  */
@@ -521,8 +525,83 @@ class NotificationDatabaseService {
     }
   }
 
+  private async readHertzBeatNotificationRecords(
+    pool: mysql.Pool,
+    filters?: { alert_id?: number; channel_id?: number; status?: string; limit?: number; offset?: number },
+  ): Promise<Array<NotificationRecord & { instance_id?: number | null; server_id?: number | null; network_device_id?: number | null; source?: string; attempt_id?: string; channel_name?: string }>> {
+    // Legacy numeric channel_id only applies to Slide notification_channels; skip HertzBeat string channels when filtered.
+    if (filters?.channel_id !== undefined) return [];
+    const statusMap: Record<string, 'sent' | 'failed' | 'pending'> = {
+      accepted: 'sent',
+      failed: 'failed',
+      unknown: 'pending',
+    };
+    if (filters?.status === 'suppressed') return [];
+    const outcomeFilter = filters?.status === 'sent' ? 'accepted'
+      : filters?.status === 'failed' ? 'failed'
+        : filters?.status === 'pending' ? 'unknown' : undefined;
+    try {
+      const config = await boundMetricSource();
+      const rules = await configuredRules({ ...config, pool: () => pool });
+      const ruleByKey = new Map<string, { type: 'instance' | 'server' | 'network_device'; id: number }>();
+      for (const rule of rules) {
+        if (rule.binding.resourceKind === 'platform') continue;
+        ruleByKey.set(rule.key.toString('hex'), eventResource(rule.binding));
+      }
+      if (!ruleByKey.size) return [];
+      let sql = `
+        SELECT a.id AS alert_id, a.binding_key, r.attempt_id, r.channel, r.observed_ms, r.outcome, r.http_status, r.provider_code
+        FROM hertzbeat_delivery_receipts r
+        JOIN hertzbeat_delivery_receipt_members m ON m.source_id = r.source_id AND m.attempt_id = r.attempt_id
+        JOIN hertzbeat_alert_occurrences a ON a.source_id = m.source_id AND a.upstream_id = m.upstream_id
+          AND a.started_ms = m.started_ms AND a.fingerprint_hash = m.fingerprint_hash
+        WHERE r.source_id = ? AND a.verification_pending <> ?
+      `;
+      const params: any[] = [config.sourceId, alertAssociationBlocked];
+      if (filters?.alert_id !== undefined) {
+        sql += ' AND a.id = ?';
+        params.push(filters.alert_id);
+      }
+      if (outcomeFilter) {
+        sql += ' AND r.outcome = ?';
+        params.push(outcomeFilter);
+      }
+      sql += ' ORDER BY r.observed_ms DESC, r.attempt_id DESC LIMIT ?';
+      params.push((filters?.limit ?? 50) + (filters?.offset ?? 0));
+      const [rows] = await pool.execute(sql, params) as any;
+      if (!Array.isArray(rows)) return [];
+      const mapped: Array<NotificationRecord & { instance_id?: number | null; server_id?: number | null; network_device_id?: number | null; source?: string; attempt_id?: string; channel_name?: string }> = [];
+      for (const row of rows) {
+        if (typeof row?.attempt_id !== 'string' || !row.binding_key) continue;
+        const keyHex = Buffer.isBuffer(row.binding_key) ? row.binding_key.toString('hex') : Buffer.from(row.binding_key).toString('hex');
+        const ref = ruleByKey.get(keyHex);
+        if (!ref) continue;
+        const observed = new Date(Number(row.observed_ms));
+        const status = statusMap[String(row.outcome)] ?? 'pending';
+        mapped.push({
+          id: Number(row.alert_id),
+          alert_id: Number(row.alert_id),
+          channel_id: 0,
+          status,
+          error: status === 'failed' ? `HTTP ${row.http_status ?? 'unknown'}${row.provider_code != null ? ` (code ${row.provider_code})` : ''}` : null,
+          sent_at: status === 'sent' ? observed : null,
+          created_at: observed,
+          source: 'hertzbeat',
+          attempt_id: row.attempt_id,
+          channel_name: String(row.channel),
+          instance_id: ref.type === 'instance' ? ref.id : null,
+          server_id: ref.type === 'server' ? ref.id : null,
+          network_device_id: ref.type === 'network_device' ? ref.id : null,
+        });
+      }
+      return mapped;
+    } catch {
+      return [];
+    }
+  }
+
   /**
-   * 查询通知记录（支持过滤）
+   * 查询通知记录（支持过滤，合并 HertzBeat 投递回执与历史归档通知记录）
    */
   async getRecords(filters?: {
     alert_id?: number;
@@ -535,6 +614,17 @@ class NotificationDatabaseService {
     if (!pool) throw Error('DELIVERY_QUERY_UNAVAILABLE');
 
     try {
+      if (filters?.status) {
+        const VALID_STATUSES = ['pending', 'sent', 'failed', 'suppressed'];
+        if (!VALID_STATUSES.includes(filters.status)) {
+          // 使用 throw 让上层 catch 捕获（与 pool.execute 失败的处理一致）
+          throw new Error(`Invalid status filter: ${filters.status}. Valid values: ${VALID_STATUSES.join(', ')}`);
+        }
+      }
+      // Query HertzBeat delivery receipts before legacy notification_records so
+      // legacy SQL call order/assertions stay deterministic when HertzBeat is disabled.
+      const hertzBeatRows = await this.readHertzBeatNotificationRecords(pool, filters);
+
       let sql = `
         SELECT n.id, n.alert_id, n.channel_id, n.status, n.error, n.sent_at, n.created_at, a.instance_id,a.server_id,a.network_device_id
         FROM notification_records n JOIN alerts a ON a.id=n.alert_id
@@ -551,11 +641,6 @@ class NotificationDatabaseService {
         params.push(filters.channel_id);
       }
       if (filters?.status) {
-        const VALID_STATUSES = ['pending', 'sent', 'failed', 'suppressed'];
-        if (!VALID_STATUSES.includes(filters.status)) {
-          // 使用 throw 让上层 catch 捕获（与 pool.execute 失败的处理一致）
-          throw new Error(`Invalid status filter: ${filters.status}. Valid values: ${VALID_STATUSES.join(', ')}`);
-        }
         sql += ' AND n.status = ?';
         params.push(filters.status);
       }
@@ -572,9 +657,14 @@ class NotificationDatabaseService {
       }
 
       const [rows] = await pool.execute(sql, params) as any;
-      if(!actor)return rows.map(({instance_id,server_id,network_device_id,...r}:any)=>r);
+      const combined = hertzBeatRows.length
+        ? [...rows, ...hertzBeatRows]
+          .sort((a: any, b: any) => new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime())
+          .slice(0, filters?.limit ?? 50)
+        : rows;
+      if(!actor)return combined.map(({instance_id,server_id,network_device_id,...r}:any)=>r);
       const live=await actorContextService.revalidateActor(actor);
-      return rows.filter((r:any)=>{const ref=r.instance_id?{type:'instance' as const,id:Number(r.instance_id)}:r.server_id?{type:'server' as const,id:Number(r.server_id)}:r.network_device_id?{type:'network_device' as const,id:Number(r.network_device_id)}:null;return ref?canReadResource(live,ref):live.permissions.includes('*')&&!live.resourceBoundary;}).map(({instance_id,server_id,network_device_id,...r}:any)=>r);
+      return combined.filter((r:any)=>{const ref=r.instance_id?{type:'instance' as const,id:Number(r.instance_id)}:r.server_id?{type:'server' as const,id:Number(r.server_id)}:r.network_device_id?{type:'network_device' as const,id:Number(r.network_device_id)}:null;return ref?canReadResource(live,ref):live.permissions.includes('*')&&!live.resourceBoundary;}).map(({instance_id,server_id,network_device_id,...r}:any)=>r);
     } catch (error) {
       throw Error('DELIVERY_QUERY_UNAVAILABLE');
     }

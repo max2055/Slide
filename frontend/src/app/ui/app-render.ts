@@ -10,7 +10,6 @@ import { ACCESS_EXPIRED_MESSAGE } from "./direct-gateway.ts";
 import { shouldRenderLoginGate } from "./auth-gate.ts";
 import { canAccessSettingsItem, settingsItemById } from "./settings-navigation.ts";
 
-function runUpdate(_state: unknown) { /* noop */ }
 import { renderChatComposerSelectors, renderChatControls, renderChatMobileToggle, renderChatSessionSelect } from "./app-render.helpers.ts";
 import {
   hasSlidePermission, sqlConsoleAccess,
@@ -34,7 +33,6 @@ import { agentLogoUrl } from "./views/agents-utils.ts";
 import { chatSessionHost } from "./chat-session-state.ts";
 import "./views/legacy-runtime-logs.ts";
 import { renderChat } from "./views/chat.ts";
-import { renderGatewayUrlConfirmation } from "./views/gateway-url-confirmation.ts";
 import { renderLoginGate } from "./views/login-gate.ts";
 import {
   renderTab,
@@ -128,67 +126,6 @@ function lazyRender<M>(view: ReturnType<typeof createLazy<M>>, render: (mod: M) 
   return mod !== null ? render(mod) : lazyStatus(view);
 }
 
-const UPDATE_BANNER_DISMISS_KEY = "slide:control-ui:update-banner-dismissed:v1";
-
-
-type DismissedUpdateBanner = {
-  latestVersion: string;
-  channel: string | null;
-  dismissedAtMs: number;
-};
-
-function loadDismissedUpdateBanner(): DismissedUpdateBanner | null {
-  try {
-    const raw = getSafeLocalStorage()?.getItem(UPDATE_BANNER_DISMISS_KEY);
-    if (!raw) {
-      return null;
-    }
-    const parsed = JSON.parse(raw) as Partial<DismissedUpdateBanner>;
-    if (!parsed || typeof parsed.latestVersion !== "string") {
-      return null;
-    }
-    return {
-      latestVersion: parsed.latestVersion,
-      channel: typeof parsed.channel === "string" ? parsed.channel : null,
-      dismissedAtMs: typeof parsed.dismissedAtMs === "number" ? parsed.dismissedAtMs : Date.now(),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function isUpdateBannerDismissed(updateAvailable: unknown): boolean {
-  const dismissed = loadDismissedUpdateBanner();
-  if (!dismissed) {
-    return false;
-  }
-  const info = updateAvailable as { latestVersion?: unknown; channel?: unknown };
-  const latestVersion = info && typeof info.latestVersion === "string" ? info.latestVersion : null;
-  const channel = info && typeof info.channel === "string" ? info.channel : null;
-  return Boolean(
-    latestVersion && dismissed.latestVersion === latestVersion && dismissed.channel === channel,
-  );
-}
-
-function dismissUpdateBanner(updateAvailable: unknown) {
-  const info = updateAvailable as { latestVersion?: unknown; channel?: unknown };
-  const latestVersion = info && typeof info.latestVersion === "string" ? info.latestVersion : null;
-  if (!latestVersion) {
-    return;
-  }
-  const channel = info && typeof info.channel === "string" ? info.channel : null;
-  const payload: DismissedUpdateBanner = {
-    latestVersion,
-    channel,
-    dismissedAtMs: Date.now(),
-  };
-  try {
-    getSafeLocalStorage()?.setItem(UPDATE_BANNER_DISMISS_KEY, JSON.stringify(payload));
-  } catch {
-    // ignore
-  }
-}
-
 const AVATAR_DATA_RE = /^data:/i;
 const AVATAR_HTTP_RE = /^https?:\/\//i;
 
@@ -230,7 +167,7 @@ export function renderApp(state: AppViewState) {
   let authToken: string | null = null;
   try { authToken = getSafeLocalStorage()?.getItem('token') ?? null; } catch { /* Treat inaccessible credentials as signed out. */ }
   if (shouldRenderLoginGate(state.connected, authToken)) {
-    return html` ${renderLoginGate(state)} ${renderGatewayUrlConfirmation(state)} `;
+    return html`${renderLoginGate(state)}`;
   }
 
   const chatDisabledReason = state.connectionError ?? null;
@@ -495,33 +432,6 @@ export function renderApp(state: AppViewState) {
       </${navTag}>`}
       <main class="content ${isChat ? "content--chat" : ""}">
         ${renderPermissionsError(state)}
-        ${state.updateAvailable &&
-        state.updateAvailable.latestVersion !== state.updateAvailable.currentVersion &&
-        !isUpdateBannerDismissed(state.updateAvailable)
-          ? html`<div class="update-banner callout danger" role="alert">
-              <strong>Update available:</strong> v${state.updateAvailable.latestVersion} (running
-              v${state.updateAvailable.currentVersion}).
-              <button
-                class="btn btn--sm update-banner__btn"
-                ?disabled=${state.updateRunning || !state.connected}
-                @click=${() => runUpdate(state)}
-              >
-                ${state.updateRunning ? "Updating…" : "Update now"}
-              </button>
-              <button
-                class="update-banner__close"
-                type="button"
-                title="Dismiss"
-                aria-label="Dismiss update banner"
-                @click=${() => {
-                  dismissUpdateBanner(state.updateAvailable);
-                  state.updateAvailable = null;
-                }}
-              >
-                ${icons['x']}
-              </button>
-            </div>`
-          : nothing}
         ${canAccessTab(state.tab) ? html`
         ${heavyView && heavyModule === null ? lazyStatus(heavyView) : nothing}
         ${isChat
@@ -942,7 +852,6 @@ export function renderApp(state: AppViewState) {
         ` : html`<app-empty-state icon="info" title=${legacyPermissions
           ? "当前账号无权访问此页面" : "正在确认页面访问权限"}></app-empty-state>`}
       </main>
-      ${renderGatewayUrlConfirmation(state)} ${nothing}
       <app-toast-container></app-toast-container>
     </div>
   `;

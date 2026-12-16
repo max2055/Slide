@@ -74,16 +74,14 @@ describe('MySQL durable log collection', () => {
       expect(persisted.size).toBe(expected);
     }
     expect([...persisted.keys()]).toEqual(source.map(row => row.source_position));
-    expect(databaseLogService.triggerLogAnalysis).toHaveBeenCalledTimes(3);
+    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
   });
   it('stops at a partial write failure, reports it and resumes from the confirmed prefix', async () => {
     source = [event(1), event(2), event(3)]; failPosition = event(2).source_position;
     await databaseLogService.collectLogs();
     expect([...persisted.keys()]).toEqual([event(1).source_position]);
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining('日志失败'), expect.any(Error));
-    expect(databaseLogService.triggerLogAnalysis).toHaveBeenCalledWith([
-      expect.objectContaining({ message: 'event 1' }),
-    ], instance.id);
+    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
     failPosition = undefined;
     await databaseLogService.collectLogs();
     expect(persisted.size).toBe(3);
@@ -104,7 +102,7 @@ describe('MySQL durable log collection', () => {
     await databaseLogService.collectLogs();
     await Promise.all([databaseLogService.collectLogs(), databaseLogService.collectLogs()]);
     expect(persisted.size).toBe(2);
-    expect(databaseLogService.triggerLogAnalysis).toHaveBeenCalledTimes(1);
+    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
   });
   it('propagates source, cursor and destination failures without advancing or analysing', async () => {
     source = [event(1)];

@@ -809,9 +809,16 @@ export class SqlConsolePage extends LitElement {
     }
   }
 
+  private static readonly RETIRED_SQL_DB_TYPES = new Set(['mongodb', 'redis', 'elasticsearch']);
+
+  private _isRetiredLegacyInstance(instance?: InstanceOption | null): boolean {
+    return Boolean(instance && SqlConsolePage.RETIRED_SQL_DB_TYPES.has(String(instance.db_type ?? '').toLowerCase()));
+  }
+
   private get _canQuery(): boolean {
+    const selected = this.instances.find(instance => instance.id === this.selectedId);
     return this.canQuery && !this.sessionInvalidated && !this.showAudit && !this.instanceListLoading
-      && this.instances.some(instance => instance.id === this.selectedId)
+      && Boolean(selected) && !this._isRetiredLegacyInstance(selected)
       && Boolean(this.activeTab?.editorView);
   }
 
@@ -3106,17 +3113,18 @@ export class SqlConsolePage extends LitElement {
   }
 
   private _instanceSelect(instance?: InstanceOption) {
+    const visibleInstances = this.instances.filter(i => !this._isRetiredLegacyInstance(i) || i.id === this.selectedId);
     return html`
       <select id="sql-instance" aria-label="数据库实例"
-              ?disabled=${this.instanceListLoading || !this.instances.length}
+              ?disabled=${this.instanceListLoading || !visibleInstances.length}
               @change=${(e: Event) => {
                 const id = Number((e.target as HTMLSelectElement).value);
                 if (id > 0 && this.showAudit) this.requestedInstanceError = '';
                 void this._selectInstance(id);
               }}>
         <option value="0" ?selected=${!instance}>选择数据库实例...</option>
-        ${this.instances.map(i => html`
-          <option value=${i.id} ?selected=${i.id === this.selectedId}>${i.name} (${i.db_type?.toUpperCase()} @ ${i.host}:${i.port})</option>
+        ${visibleInstances.map(i => html`
+          <option value=${i.id} ?selected=${i.id === this.selectedId}>${i.name} (${i.db_type?.toUpperCase()} @ ${i.host}:${i.port}${this._isRetiredLegacyInstance(i) ? ' · 历史只读归档，不支持 SQL 执行' : ''})</option>
         `)}
       </select>`;
   }
