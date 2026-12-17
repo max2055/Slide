@@ -48,8 +48,8 @@ describe('MAX-615 / #361 confirmed creation receipt', () => {
     const end = source.indexOf('  // 更新报表配置', start);
     expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
     const code = ts.transpileModule(source.slice(start, end), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-    new Function('fastify', 'verifyToken', 'requirePermission', 'hasInstanceAccess', 'reportConfigService', 'notificationDatabaseService', 'InvalidReportCronError', 'ReportConfigCreateOutcomeUnknownError', 'assertReportTarget', 'canReadResource', code)(
-      app, async () => {}, () => async () => {}, () => true, reportConfigService, {}, InvalidReportCronError, ReportConfigCreateOutcomeUnknownError, assertReportTarget, () => true,
+    new Function('fastify', 'verifyToken', 'requirePermission', 'hasInstanceAccess', 'reportConfigService', 'notificationDatabaseService', 'InvalidReportCronError', 'ReportConfigCreateOutcomeUnknownError', 'assertReportTarget', 'canReadResource', 'serverDatabaseService', code)(
+      app, async () => {}, () => async () => {}, () => true, reportConfigService, {}, InvalidReportCronError, ReportConfigCreateOutcomeUnknownError, assertReportTarget, () => true, { getServerById: async () => ({ id: 1 }) },
     );
     const execute = vi.fn().mockResolvedValueOnce([{ insertId: 42, affectedRows: 1 }]).mockRejectedValueOnce(Error('unknown write'));
     vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute } as any);
