@@ -8,8 +8,7 @@ import {
   HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery, type HertzBeatMonitoringSummaryItem, type ResourceMonitoringOverview,
 } from './contract.js';
 import { canReadEvent, countFiringResourceAlerts, eventExecutor, type OverviewAlertCount } from './events-read.js';
-import { readAlertRuleBindings } from './events-source.js';
-import { readHertzBeatEventStatus, type HertzBeatEventOptions } from './events-sync.js';
+import { configuredRules, readHertzBeatEventStatus, type HertzBeatEventOptions } from './events-sync.js';
 import { createHertzBeatMetricReader } from './metrics.js';
 import { hasHertzBeatResourceEndpoint, hasHertzBeatResourceGrant } from './resource-access.js';
 import type { ActiveHertzBeatRuntime } from './runtime.js';
@@ -140,7 +139,12 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
       : eventOptions;
     const configured = new Map<string, HertzBeatBinding>(current.map(binding => [`${binding.resourceKind}:${binding.resourceId}`, binding]));
     const rules = activeEventOptions && activeEventOptions.sourceId === activeSourceId
-      ? (activeEventOptions.rules ?? readAlertRuleBindings(activeEventOptions.sourceId, current))
+      ? await configuredRules({
+        sourceId: activeEventOptions.sourceId,
+        bindings: current,
+        pool: activeEventOptions.pool,
+        rules: activeEventOptions.rules,
+      })
       : [];
     const budget = AbortSignal.timeout(10_000);
     const result = new Map<string, ResourceMonitoringOverview>();

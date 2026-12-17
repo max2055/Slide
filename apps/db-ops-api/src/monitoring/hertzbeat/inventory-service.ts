@@ -18,6 +18,11 @@ import {
   SERVER_HAS_HISTORICAL_REPORTS,
   serverDatabaseService,
 } from '../../server-database-service.js';
+import type { HertzBeatConfigExecutor } from './config-service.js';
+import {
+  alertRuleBindingsService,
+  type AlertRuleBindingsService,
+} from './alert-rule-bindings-service.js';
 import {
   ALLOWED_HERTZBEAT_APPS,
   appResourceKind,
@@ -238,24 +243,6 @@ export function extractMonitorOverrides(body: Record<string, unknown> | null | u
   };
 }
 
-function parseAlertRuleMonitorIds(env: NodeJS.ProcessEnv): { ok: true; ids: Set<number> } | { ok: false; ids?: undefined } {
-  const raw = env.SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS?.trim();
-  if (!raw) return { ok: true, ids: new Set() };
-  try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return { ok: false };
-    const ids = new Set<number>();
-    for (const item of parsed) {
-      if (item && typeof item === 'object' && isPositiveInt((item as { monitorId?: unknown }).monitorId)) {
-        ids.add(Number((item as { monitorId: number }).monitorId));
-      }
-    }
-    return { ok: true, ids };
-  } catch {
-    return { ok: false };
-  }
-}
-
 export class ManagedInventoryService {
   readonly mutex = new AsyncKeyMutex();
 
@@ -264,6 +251,7 @@ export class ManagedInventoryService {
     private readonly poolProvider: () => Pool | null = () => dbConnection.getPool(),
     private readonly envProvider: () => NodeJS.ProcessEnv = () => process.env,
     private readonly now: () => number = Date.now,
+    private readonly alertRuleBindings: Pick<AlertRuleBindingsService, 'readBoundMonitorIdsStrict'> = alertRuleBindingsService,
   ) {}
 
   private requirePool(): Pool {
@@ -986,7 +974,10 @@ export class ManagedInventoryService {
     const forceLocal = options.forceLocal === true;
     if (monitorId === null || !deleteRemote) return { ok: true, deletedRemote: false };
 
-    const boundRuleMonitors = parseAlertRuleMonitorIds(this.envProvider());
+    const boundRuleMonitors = await this.alertRuleBindings.readBoundMonitorIdsStrict(
+      this.poolProvider() as unknown as HertzBeatConfigExecutor | null,
+      this.envProvider(),
+    );
     if (!boundRuleMonitors.ok || !boundRuleMonitors.ids) {
       return { ok: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_CONFIG_INVALID' };
     }
@@ -1422,7 +1413,6 @@ export class ManagedInventoryService {
         let resourceId: number;
         let finalSlideHost = slideHost;
         let finalSlidePort = slidePort;
-        let boundDatabase: string | null = info.database;
 
         if (input.mode === 'create') {
           const monitorHost = info.host !== slideHost ? info.host : null;
@@ -1527,11 +1517,6 @@ export class ManagedInventoryService {
               await conn.rollback();
               throw new InventoryActionError(403, 'FORBIDDEN');
             }
-          }
-          if (info.resourceKind === 'instance') {
-            boundDatabase = typeof target.database_name === 'string' && target.database_name.trim()
-              ? target.database_name.trim()
-              : null;
           }
           const monitorHost = info.host !== finalSlideHost ? info.host : null;
           const monitorPort = info.port !== finalSlidePort ? info.port : null;

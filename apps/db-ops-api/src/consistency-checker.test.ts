@@ -254,42 +254,34 @@ describe('ConsistencyChecker', () => {
   });
 
   describe('_checkHertzBeatBindingIntegrity', () => {
-    it('passes when managed and static bindings are consistent', async () => {
-      const hbChecker = new ConsistencyChecker({
-        readConnection: () => fixtureConnection,
-        readStaticBindings: () => [makeBinding('server', 2)],
-        endpointMatches: async () => true,
-      });
-      mockExecute.mockResolvedValueOnce([[
-        { instance_id: 1, source_id: 'hb-main', state: 'active', monitor_id: 101, has_binding: 1, live_instance_id: 1, lifecycle_state: 'available' },
-      ], []]);
-      expect(await hbChecker._checkHertzBeatBindingIntegrity()).toMatchObject({
+    it('passes when 188 resource-table bindings are consistent', async () => {
+      mockExecute
+        .mockResolvedValueOnce([[{ id: 1, lifecycle_state: 'available', hertzbeat_sync_status: 'synced', hertzbeat_monitor_id: 101, hertzbeat_app: 'mysql' }], []])
+        .mockResolvedValueOnce([[{ id: 2, lifecycle_state: 'available', hertzbeat_sync_status: 'synced', hertzbeat_monitor_id: 102, hertzbeat_app: 'linux' }], []])
+        .mockResolvedValueOnce([[], []]);
+      expect(await checker._checkHertzBeatBindingIntegrity()).toMatchObject({
         id: 'hertzbeat_binding_integrity', status: 'pass', severity: 'info',
       });
     });
 
-    it('warns on stuck creating/retiring managed monitors and fails on broken/orphaned/mismatched bindings', async () => {
-      mockExecute.mockResolvedValueOnce([[
-        { instance_id: 1, source_id: 'hb-main', state: 'creating', monitor_id: null, has_binding: 0, live_instance_id: 1, lifecycle_state: 'available' },
-      ], []]);
+    it('warns on stuck creating or degraded bindings and fails on broken or orphaned bindings', async () => {
+      mockExecute
+        .mockResolvedValueOnce([[{ id: 1, lifecycle_state: 'available', hertzbeat_sync_status: 'creating', hertzbeat_monitor_id: null, hertzbeat_app: null }], []])
+        .mockResolvedValueOnce([[], []])
+        .mockResolvedValueOnce([[], []]);
       expect(await checker._checkHertzBeatBindingIntegrity()).toMatchObject({
         status: 'warn', severity: 'minor',
       });
 
-      const hbChecker = new ConsistencyChecker({
-        readConnection: () => fixtureConnection,
-        readStaticBindings: () => [makeBinding('server', 9)],
-        endpointMatches: async () => false,
-      });
-      mockExecute.mockResolvedValueOnce([[
-        { instance_id: 2, source_id: 'hb-main', state: 'active', monitor_id: null, has_binding: 0, live_instance_id: null, lifecycle_state: null },
-      ], []]);
-      const failed = await hbChecker._checkHertzBeatBindingIntegrity();
+      mockExecute
+        .mockResolvedValueOnce([[{ id: 2, lifecycle_state: 'available', hertzbeat_sync_status: 'synced', hertzbeat_monitor_id: null, hertzbeat_app: 'mysql' }], []])
+        .mockResolvedValueOnce([[{ id: 9, lifecycle_state: 'deleted', hertzbeat_sync_status: 'synced', hertzbeat_monitor_id: 109, hertzbeat_app: 'linux' }], []])
+        .mockResolvedValueOnce([[], []]);
+      const failed = await checker._checkHertzBeatBindingIntegrity();
       expect(failed).toMatchObject({ status: 'fail', severity: 'major' });
       expect(failed.details).toMatchObject({
-        broken_active: [{ instance_id: 2, monitor_id: null, has_binding: false }],
-        orphaned: [{ instance_id: 2, state: 'active', lifecycle_state: null }],
-        mismatched_static: [{ resourceKind: 'server', resourceId: 9, monitorId: 109 }],
+        broken_active: [{ kind: 'instance', id: 2, monitor_id: null, app: 'mysql' }],
+        orphaned: [{ kind: 'server', id: 9, state: 'synced', lifecycle_state: 'deleted' }],
       });
     });
   });

@@ -160,6 +160,10 @@ const removedLegacyHertzBeatVars = [
   'SLIDE_HERTZBEAT_BINDINGS',
   'SLIDE_HERTZBEAT_MANAGED_POSTGRES',
   'SLIDE_HERTZBEAT_MANAGED_MYSQL84',
+  'SLIDE_HERTZBEAT_SOURCE_ID',
+  'SLIDE_HERTZBEAT_ADMIN_UI_ORIGIN',
+  'SLIDE_HERTZBEAT_WRITE_TOKEN',
+  'SLIDE_HERTZBEAT_WRITE_TOKEN_FILE',
 ];
 requireInvariant(
   removedLegacyHertzBeatVars.every((key) => !(key in environment(api))),

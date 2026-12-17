@@ -134,11 +134,10 @@ describe.skipIf(!port)('HertzBeat resource health truth & binding integrity on r
     await connection.query(`CREATE DATABASE ${database}`);
     await connection.query(`USE ${database}`);
     pool = fixturePool(database);
-    await connection.query("CREATE TABLE database_instances (id INT UNSIGNED PRIMARY KEY, host VARCHAR(255), port INT, db_type VARCHAR(32), database_name VARCHAR(128), status VARCHAR(32), lifecycle_state VARCHAR(32) DEFAULT 'available')");
-    await connection.query("CREATE TABLE servers (id INT UNSIGNED PRIMARY KEY, host VARCHAR(255), port INT, os_type VARCHAR(32), status VARCHAR(32), collection_enabled BOOLEAN, lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available')");
+    await connection.query("CREATE TABLE database_instances (id INT UNSIGNED PRIMARY KEY, host VARCHAR(255), port INT, db_type VARCHAR(32), database_name VARCHAR(128), status VARCHAR(32), lifecycle_state VARCHAR(32) DEFAULT 'available', hertzbeat_sync_status VARCHAR(32) NOT NULL DEFAULT 'none', hertzbeat_monitor_id BIGINT NULL, hertzbeat_app VARCHAR(64) NULL)");
+    await connection.query("CREATE TABLE servers (id INT UNSIGNED PRIMARY KEY, host VARCHAR(255), port INT, os_type VARCHAR(32), status VARCHAR(32), collection_enabled BOOLEAN, lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available', hertzbeat_sync_status VARCHAR(32) NOT NULL DEFAULT 'none', hertzbeat_monitor_id BIGINT NULL, hertzbeat_app VARCHAR(64) NULL)");
+    await connection.query("CREATE TABLE network_devices (id BIGINT UNSIGNED PRIMARY KEY, host VARCHAR(255), snmp_port INT, lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available', hertzbeat_sync_status VARCHAR(32) NOT NULL DEFAULT 'none', hertzbeat_monitor_id BIGINT NULL, hertzbeat_app VARCHAR(64) NULL)");
     await connection.query("CREATE TABLE cron_job_logs (status VARCHAR(32), started_at DATETIME)");
-    const managedSql = readFileSync(new URL('../sql/migrations/182_hertzbeat_managed_monitors.sql', import.meta.url), 'utf8');
-    await connection.query(managedSql);
     const eventsSql = readFileSync(new URL('../sql/migrations/177_hertzbeat_events.sql', import.meta.url), 'utf8');
     const syncDdl = eventsSql.match(/CREATE TABLE IF NOT EXISTS hertzbeat_alert_sync[\s\S]*?;/);
     if (!syncDdl) throw new Error('Missing hertzbeat_alert_sync DDL');
@@ -149,7 +148,7 @@ describe.skipIf(!port)('HertzBeat resource health truth & binding integrity on r
     if (connection) { await connection.query(`DROP DATABASE IF EXISTS ${database}`); await connection.end(); }
   });
   beforeEach(async () => {
-    for (const table of ['hertzbeat_managed_monitors', 'hertzbeat_alert_sync', 'database_instances', 'servers', 'cron_job_logs']) {
+    for (const table of ['hertzbeat_alert_sync', 'database_instances', 'servers', 'network_devices', 'cron_job_logs']) {
       await connection.query(`DELETE FROM ${table}`);
     }
   });
@@ -207,13 +206,11 @@ describe.skipIf(!port)('HertzBeat resource health truth & binding integrity on r
     });
   }
 
-  it('validates hertzbeat_managed_monitors and hertzbeat_alert_sync directly against real MySQL tables', async () => {
+  it('validates 188 resource-table bindings and hertzbeat_alert_sync directly against real MySQL tables', async () => {
     await seed('instance', 1);
-    const binding = makeBinding('instance', 1, '10.0.0.1', 3306);
+    await seed('server', 2);
     await connection.execute(
-      `INSERT INTO hertzbeat_managed_monitors (instance_id, source_id, monitor_endpoint, owner_key, state, monitor_id, binding, collection_interval)
-       VALUES (1, ?, '10.0.0.1:3306', '00000000-0000-4000-8000-000000000001', 'active', 501, ?, 60)`,
-      [hbConnection.sourceId, JSON.stringify({ ...binding, managed: true })],
+      "UPDATE database_instances SET hertzbeat_sync_status = 'synced', hertzbeat_monitor_id = 501, hertzbeat_app = 'mysql' WHERE id = 1",
     );
     const now = Date.now();
     await connection.execute(
@@ -229,8 +226,11 @@ describe.skipIf(!port)('HertzBeat resource health truth & binding integrity on r
     expect((await checker._checkHertzBeatBindingIntegrity()).status).toBe('pass');
     expect((await checker._checkHertzBeatAlertSync()).status).toBe('pass');
 
-    await connection.execute("UPDATE hertzbeat_managed_monitors SET state = 'creating' WHERE instance_id = 1");
+    await connection.execute("UPDATE database_instances SET hertzbeat_sync_status = 'creating', hertzbeat_monitor_id = NULL WHERE id = 1");
     expect((await checker._checkHertzBeatBindingIntegrity()).status).toBe('warn');
+
+    await connection.execute("UPDATE servers SET lifecycle_state = 'deleted', hertzbeat_sync_status = 'synced', hertzbeat_monitor_id = 502, hertzbeat_app = 'linux' WHERE id = 2");
+    expect((await checker._checkHertzBeatBindingIntegrity()).status).toBe('fail');
   });
 
   it('MAX-2: serves retained checks over HTTP after a real resource SQL error and recovers', async () => {

@@ -473,129 +473,46 @@ export class ConsistencyChecker {
     const pool = dbConnection.getPool();
     if (!pool) throw new Error('数据库未连接');
 
-    const activeConnection = await this.resolveHertzBeatConnection();
-    const activeRuntime = activeConnection ? this.runtimesByConn.get(activeConnection) : undefined;
-
-    if (activeRuntime?.mode === 'db' || !this.customReadConnection) {
-      const [instRows] = await this.execute(pool, `
-        SELECT id, lifecycle_state, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
-        FROM database_instances
-        WHERE hertzbeat_sync_status <> 'none' OR hertzbeat_monitor_id IS NOT NULL
-      `, []) as any;
-      const [srvRows] = await this.execute(pool, `
-        SELECT id, lifecycle_state, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
-        FROM servers
-        WHERE hertzbeat_sync_status <> 'none' OR hertzbeat_monitor_id IS NOT NULL
-      `, []) as any;
-      const [devRows] = await this.execute(pool, `
-        SELECT id, lifecycle_state, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
-        FROM network_devices
-        WHERE hertzbeat_sync_status <> 'none' OR hertzbeat_monitor_id IS NOT NULL
-      `, []) as any;
-
-      const stuck: Array<{ kind: string; id: number; state: string }> = [];
-      const brokenActive: Array<{ kind: string; id: number; monitor_id: number | null; app: string | null }> = [];
-      const orphaned: Array<{ kind: string; id: number; state: string; lifecycle_state: string | null }> = [];
-      const degraded: Array<{ kind: string; id: number; state: string }> = [];
-
-      const inspect = (kind: string, rows: any[], hasLifecycle: boolean) => {
-        for (const row of rows ?? []) {
-          const id = Number(row.id);
-          const state = String(row.hertzbeat_sync_status ?? '');
-          const monitorId = row.hertzbeat_monitor_id == null ? null : Number(row.hertzbeat_monitor_id);
-          const app = row.hertzbeat_app == null ? null : String(row.hertzbeat_app);
-          if (state === 'creating') stuck.push({ kind, id, state });
-          if (state === 'synced' && (monitorId === null || !app)) brokenActive.push({ kind, id, monitor_id: monitorId, app });
-          if (state === 'remote_missing' || state === 'sync_failed') degraded.push({ kind, id, state });
-          if (hasLifecycle && row.lifecycle_state !== 'available' && (state !== 'none' || monitorId !== null)) {
-            orphaned.push({ kind, id, state, lifecycle_state: row.lifecycle_state ?? null });
-          }
-        }
-      };
-      inspect('instance', instRows, true);
-      inspect('server', srvRows, true);
-      inspect('network_device', devRows, true);
-
-      if (!brokenActive.length && !orphaned.length && !stuck.length && !degraded.length) {
-        return {
-          id: 'hertzbeat_binding_integrity',
-          label: 'HertzBeat 监控绑定一致性',
-          category: 'platform',
-          status: 'pass',
-          severity: 'info',
-          summary: 'HertzBeat 监控绑定状态一致，无悬空或异常记录',
-        };
-      }
-      const parts: string[] = [];
-      if (brokenActive.length) parts.push(`${brokenActive.length} 个已同步资源缺少任务 ID 或模板`);
-      if (orphaned.length) parts.push(`${orphaned.length} 个已绑定资源处于非可用生命周期`);
-      if (stuck.length) parts.push(`${stuck.length} 个资源处于创建同步中间态`);
-      if (degraded.length) parts.push(`${degraded.length} 个资源监控缺失或同步失败`);
-      const hasMajor = brokenActive.length > 0 || orphaned.length > 0;
-      return {
-        id: 'hertzbeat_binding_integrity',
-        label: 'HertzBeat 监控绑定一致性',
-        category: 'platform',
-        status: hasMajor ? 'fail' : 'warn',
-        severity: hasMajor ? 'major' : 'minor',
-        summary: parts.join('；'),
-        details: { broken_active: brokenActive, orphaned, stuck, degraded },
-        recommendation: '请在资源页面执行「核对状态」「重试同步」或「重建监控」',
-      };
-    }
-
-    const [managedRows] = await this.execute(pool, `
-      SELECT m.instance_id, m.source_id, m.state, m.monitor_id,
-             (m.binding IS NOT NULL) AS has_binding,
-             di.id AS live_instance_id, di.lifecycle_state
-      FROM hertzbeat_managed_monitors m
-      LEFT JOIN database_instances di ON di.id = m.instance_id
+    const [instRows] = await this.execute(pool, `
+      SELECT id, lifecycle_state, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
+      FROM database_instances
+      WHERE hertzbeat_sync_status <> 'none' OR hertzbeat_monitor_id IS NOT NULL
+    `, []) as any;
+    const [srvRows] = await this.execute(pool, `
+      SELECT id, lifecycle_state, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
+      FROM servers
+      WHERE hertzbeat_sync_status <> 'none' OR hertzbeat_monitor_id IS NOT NULL
+    `, []) as any;
+    const [devRows] = await this.execute(pool, `
+      SELECT id, lifecycle_state, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
+      FROM network_devices
+      WHERE hertzbeat_sync_status <> 'none' OR hertzbeat_monitor_id IS NOT NULL
     `, []) as any;
 
-    const stuck: Array<{ instance_id: number; state: string }> = [];
-    const brokenActive: Array<{ instance_id: number; monitor_id: number | null; has_binding: boolean }> = [];
-    const orphaned: Array<{ instance_id: number; state: string; lifecycle_state: string | null }> = [];
+    const stuck: Array<{ kind: string; id: number; state: string }> = [];
+    const brokenActive: Array<{ kind: string; id: number; monitor_id: number | null; app: string | null }> = [];
+    const orphaned: Array<{ kind: string; id: number; state: string; lifecycle_state: string | null }> = [];
+    const degraded: Array<{ kind: string; id: number; state: string }> = [];
 
-    for (const row of managedRows) {
-      const instanceId = Number(row.instance_id);
-      const state = String(row.state ?? '');
-      const hasBinding = Boolean(row.has_binding);
-      const monitorId = row.monitor_id == null ? null : Number(row.monitor_id);
-      if (state === 'creating' || state === 'retiring') {
-        stuck.push({ instance_id: instanceId, state });
-      }
-      if (state === 'active' && (monitorId === null || !hasBinding)) {
-        brokenActive.push({ instance_id: instanceId, monitor_id: monitorId, has_binding: hasBinding });
-      }
-      if (state !== 'retired' && (row.live_instance_id == null || row.lifecycle_state !== 'available')) {
-        orphaned.push({ instance_id: instanceId, state, lifecycle_state: row.lifecycle_state ?? null });
-      }
-    }
-
-    const mismatchedStatic: Array<{ resourceKind: string; resourceId: number; monitorId: number }> = [];
-    const connection = await this.resolveHertzBeatConnection();
-    if (connection) {
-      const staticBindings = this.hertzBeat.readStaticBindings()
-        .filter(binding => binding.sourceId === connection.sourceId);
-      const checks = await mapBounded(staticBindings, hertzBeatConcurrency, async binding => {
-        try {
-          return { binding, matched: await this.hertzBeat.endpointMatches(binding, pool) };
-        } catch {
-          return { binding, matched: false };
-        }
-      });
-      for (const { binding, matched } of checks) {
-        if (!matched) {
-          mismatchedStatic.push({
-            resourceKind: binding.resourceKind,
-            resourceId: binding.resourceId,
-            monitorId: binding.monitorId,
-          });
+    const inspect = (kind: string, rows: any[]) => {
+      for (const row of rows ?? []) {
+        const id = Number(row.id);
+        const state = String(row.hertzbeat_sync_status ?? '');
+        const monitorId = row.hertzbeat_monitor_id == null ? null : Number(row.hertzbeat_monitor_id);
+        const app = row.hertzbeat_app == null ? null : String(row.hertzbeat_app);
+        if (state === 'creating') stuck.push({ kind, id, state });
+        if (state === 'synced' && (monitorId === null || !app)) brokenActive.push({ kind, id, monitor_id: monitorId, app });
+        if (state === 'remote_missing' || state === 'sync_failed') degraded.push({ kind, id, state });
+        if (row.lifecycle_state !== 'available' && (state !== 'none' || monitorId !== null)) {
+          orphaned.push({ kind, id, state, lifecycle_state: row.lifecycle_state ?? null });
         }
       }
-    }
+    };
+    inspect('instance', instRows);
+    inspect('server', srvRows);
+    inspect('network_device', devRows);
 
-    if (brokenActive.length === 0 && orphaned.length === 0 && mismatchedStatic.length === 0 && stuck.length === 0) {
+    if (!brokenActive.length && !orphaned.length && !stuck.length && !degraded.length) {
       return {
         id: 'hertzbeat_binding_integrity',
         label: 'HertzBeat 监控绑定一致性',
@@ -605,14 +522,12 @@ export class ConsistencyChecker {
         summary: 'HertzBeat 监控绑定状态一致，无悬空或异常记录',
       };
     }
-
     const parts: string[] = [];
-    if (brokenActive.length > 0) parts.push(`${brokenActive.length} 个活跃受管监控缺少任务或绑定快照`);
-    if (orphaned.length > 0) parts.push(`${orphaned.length} 个受管监控关联的实例不可用`);
-    if (mismatchedStatic.length > 0) parts.push(`${mismatchedStatic.length} 个静态监控绑定与资源端点不匹配`);
-    if (stuck.length > 0) parts.push(`${stuck.length} 个受管监控处于创建/退役中间态`);
-
-    const hasMajor = brokenActive.length > 0 || orphaned.length > 0 || mismatchedStatic.length > 0;
+    if (brokenActive.length) parts.push(`${brokenActive.length} 个已同步资源缺少任务 ID 或模板`);
+    if (orphaned.length) parts.push(`${orphaned.length} 个已绑定资源处于非可用生命周期`);
+    if (stuck.length) parts.push(`${stuck.length} 个资源处于创建同步中间态`);
+    if (degraded.length) parts.push(`${degraded.length} 个资源监控缺失或同步失败`);
+    const hasMajor = brokenActive.length > 0 || orphaned.length > 0;
     return {
       id: 'hertzbeat_binding_integrity',
       label: 'HertzBeat 监控绑定一致性',
@@ -620,15 +535,8 @@ export class ConsistencyChecker {
       status: hasMajor ? 'fail' : 'warn',
       severity: hasMajor ? 'major' : 'minor',
       summary: parts.join('；'),
-      details: {
-        broken_active: brokenActive,
-        orphaned,
-        mismatched_static: mismatchedStatic,
-        stuck,
-      },
-      recommendation: hasMajor
-        ? '请核对 HertzBeat 受管与静态监控绑定及目标资源端点配置'
-        : '请检查处于中间态的 HertzBeat 受管监控任务是否卡滞',
+      details: { broken_active: brokenActive, orphaned, stuck, degraded },
+      recommendation: '请在资源页面执行「核对状态」「重试同步」或「重建监控」',
     };
   }
 

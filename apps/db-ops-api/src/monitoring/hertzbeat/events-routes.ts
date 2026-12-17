@@ -172,9 +172,9 @@ export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHa
     const pool = opts.pool();
     if (!pool) throw new Error('HERTZBEAT_EVENT_STORE_UNAVAILABLE');
     const status = await readHertzBeatEventStatus(pool, opts.sourceId, now());
-    const rules = await configuredRules(opts);
-    const platformRuleIds = rules.filter(rule => rule.binding.resourceKind === 'platform').map(rule => rule.ruleId);
     return readInTransaction(pool, async connection => {
+      const rules = await configuredRules(opts, connection);
+      const platformRuleIds = rules.filter(rule => rule.binding.resourceKind === 'platform').map(rule => rule.ruleId);
       const live = await liveActor(actor, kind, connection);
       if (scope && !await access.readScope(live, scope, connection)) throw absent();
       const allowed = kind === 'unmapped' ? [] : await visibleRules(opts, actor, live, connection, window);
@@ -191,6 +191,7 @@ export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHa
       }
       const final = await liveActor(actor, kind, connection);
       if (scope && !await access.readScope(final, scope, connection)
+        || !sameRules(rules, await configuredRules(opts, connection))
         || kind !== 'unmapped' && !sameRules(allowed, await visibleRules(opts, actor, final, connection, window))
         || kind === 'unmapped' && allowPlatform && !canReadPlatform(actor, final)
         || items.some(item => item.investigationId) && !canReadEvent(final, 'chat:view')) throw absent();
