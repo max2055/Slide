@@ -138,11 +138,45 @@ describe('ManagedInventoryService', () => {
     const svcBound = new ManagedInventoryService(
       { resolve: async () => ({ mode: 'db', client: { getMonitor, deleteMonitors } } as never), inspectConfigState: async () => 'enabled' },
       () => pool,
-      () => ({ SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: JSON.stringify([{ ruleId: 1, monitorId: 42 }]) }),
+      () => ({
+        SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: JSON.stringify([
+          { ruleId: 1, monitorId: 42, metricId: 'huawei_switch.availability', verifiedFromMs: 1 },
+        ]),
+      }),
     );
     const boundRes = await svcBound.deleteNetworkDevice(3);
     expect(boundRes).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BOUND' });
     expect(getMonitor).not.toHaveBeenCalled();
+
+    const dbBoundPool = {
+      execute: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM network_devices')) return [[{ id: 3, hertzbeat_monitor_id: 42 }], []];
+        if (sql.includes('FROM system_config')) {
+          return [[{ config_value: JSON.stringify([{ ruleId: 2, monitorId: 42, metricId: 'huawei_switch.availability', verifiedFromMs: 1 }]) }], []];
+        }
+        return [[], []];
+      }),
+    } as unknown as Pool;
+    const svcDbBound = new ManagedInventoryService(
+      { resolve: async () => ({ mode: 'db', client: { getMonitor, deleteMonitors } } as never), inspectConfigState: async () => 'enabled' },
+      () => dbBoundPool,
+      () => ({}),
+    );
+    expect(await svcDbBound.deleteNetworkDevice(3)).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BOUND' });
+
+    const dbErrPool = {
+      execute: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM network_devices')) return [[{ id: 3, hertzbeat_monitor_id: 42 }], []];
+        if (sql.includes('FROM system_config')) throw new Error('db down');
+        return [[], []];
+      }),
+    } as unknown as Pool;
+    const svcDbErr = new ManagedInventoryService(
+      { resolve: async () => ({ mode: 'db', client: { getMonitor, deleteMonitors } } as never), inspectConfigState: async () => 'enabled' },
+      () => dbErrPool,
+      () => ({}),
+    );
+    expect(await svcDbErr.deleteNetworkDevice(3)).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' });
 
     const svcMalformed = new ManagedInventoryService(
       { resolve: async () => ({ mode: 'db', client: { getMonitor, deleteMonitors } } as never), inspectConfigState: async () => 'enabled' },

@@ -8,8 +8,7 @@ import {
   HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery, type HertzBeatMonitoringSummaryItem, type ResourceMonitoringOverview,
 } from './contract.js';
 import { canReadEvent, countFiringResourceAlerts, eventExecutor, type OverviewAlertCount } from './events-read.js';
-import { readAlertRuleBindings } from './events-source.js';
-import { readHertzBeatEventStatus, type HertzBeatEventOptions } from './events-sync.js';
+import { configuredRules, readHertzBeatEventStatus, type HertzBeatEventOptions } from './events-sync.js';
 import { createHertzBeatMetricReader } from './metrics.js';
 import { hasHertzBeatResourceEndpoint, hasHertzBeatResourceGrant } from './resource-access.js';
 import type { ActiveHertzBeatRuntime } from './runtime.js';
@@ -135,13 +134,10 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
       ? (rt ? await rt.bindings() : [])
       : bindings;
     const activePool = eventOptions?.pool ?? poolProvider;
-    const activeEventOptions: Pick<HertzBeatEventOptions, 'sourceId' | 'pool' | 'rules'> | undefined = resolveRuntime
+    const activeEventOptions: Pick<HertzBeatEventOptions, 'sourceId' | 'pool' | 'rules' | 'env'> | undefined = resolveRuntime
       ? (rt && activePool ? { sourceId: rt.sourceId, pool: activePool } : undefined)
       : eventOptions;
     const configured = new Map<string, HertzBeatBinding>(current.map(binding => [`${binding.resourceKind}:${binding.resourceId}`, binding]));
-    const rules = activeEventOptions && activeEventOptions.sourceId === activeSourceId
-      ? (activeEventOptions.rules ?? readAlertRuleBindings(activeEventOptions.sourceId, current))
-      : [];
     const budget = AbortSignal.timeout(10_000);
     const result = new Map<string, ResourceMonitoringOverview>();
     const candidates = refs.flatMap(ref => {
@@ -157,15 +153,22 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
     const verified = (await mapSnapshot(candidates, async item =>
       await endpointMatches(item.binding) ? item : null)).filter(item => item !== null);
     const scopes = new Map(verified.map(item => [item.binding.monitorId, item.binding]));
-    const selected = rules.filter(({ binding }) => {
-      const candidate = scopes.get(binding.monitorId);
-      return candidate && candidate.sourceId === binding.sourceId
-        && candidate.resourceKind === binding.resourceKind && candidate.resourceId === binding.resourceId;
-    });
     const readCounts = async () => {
       if (!canReadEvent(actor) || !activeEventOptions || activeEventOptions.sourceId !== activeSourceId) return null;
       const pool = activeEventOptions.pool();
       if (!pool) return null;
+      const rules = await configuredRules({
+        sourceId: activeEventOptions.sourceId,
+        bindings: current,
+        pool: activeEventOptions.pool,
+        rules: activeEventOptions.rules,
+        env: activeEventOptions.env,
+      });
+      const selected = rules.filter(({ binding }) => {
+        const candidate = scopes.get(binding.monitorId);
+        return candidate && candidate.sourceId === binding.sourceId
+          && candidate.resourceKind === binding.resourceKind && candidate.resourceId === binding.resourceId;
+      });
       const checkedAt = now();
       const status = await readHertzBeatEventStatus(pool, activeEventOptions.sourceId, checkedAt);
       if (status.upstreamStatus !== 'fresh') return null;

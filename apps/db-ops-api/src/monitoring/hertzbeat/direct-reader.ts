@@ -6,7 +6,7 @@ import {
 } from './app-profiles.js';
 import type { HertzBeatClient, HertzBeatMonitorDetail, HertzBeatResult } from './client.js';
 import { hertzBeatMetricRanges, type HertzBeatMetricRange, type HertzBeatMonitorCard } from './contract.js';
-import { readAlertRuleBindings } from './events-source.js';
+import { readAlertRuleBindings, type AlertRuleBinding } from './events-source.js';
 import { describeHertzBeatMetrics, findHertzBeatAlertMetric, findHertzBeatMetric, type MetricDefinition } from './metric-catalog.js';
 import {
   displayId,
@@ -188,6 +188,7 @@ export interface DirectHertzBeatReaderOptions {
   now?: () => number;
   allowMappedAlerts?: boolean;
   onMonitorNotFound?: (monitorId: number) => void;
+  readAlertRules?: (bindings: readonly HertzBeatBinding[]) => Promise<readonly AlertRuleBinding[]>;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -580,7 +581,9 @@ export function createDirectHertzBeatReader(options: DirectHertzBeatReaderOption
             const { ruleId } = args as HertzBeatReadArguments['alertRule'];
             if (!options.allowMappedAlerts) throw new Error('HERTZBEAT_READ_INVALID');
             const bindings = await currentBindings();
-            const rules = readAlertRuleBindings(sourceId, bindings, env);
+            const rules = options.readAlertRules
+              ? await options.readAlertRules(bindings)
+              : readAlertRuleBindings(sourceId, bindings, env);
             const approved = rules.filter((r) => r.ruleId === ruleId);
             if (!approved.length) throw new Error('HERTZBEAT_READ_INVALID');
             const native = object(unwrap(await client.getAlertRule(ruleId, signal)));

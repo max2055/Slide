@@ -1,6 +1,7 @@
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { auditLogManager } from '../../audit/audit-log.js';
 import { dbConnection } from '../../db-connection.js';
+import { alertRuleBindingsService } from './alert-rule-bindings-service.js';
 import { formatMonitorInstance, isAllowedHertzBeatApp, MAX_MONITOR_INSTANCE_LENGTH } from './app-profiles.js';
 import type { HertzBeatBinding, HertzBeatMetricApp, HertzBeatResourceKind } from './bindings.js';
 import { HertzBeatClient } from './client.js';
@@ -11,6 +12,7 @@ import {
   type StoredHertzBeatConfig,
 } from './config-service.js';
 import { createDirectHertzBeatReader } from './direct-reader.js';
+import { resolveAlertRuleBindings } from './events-source.js';
 import type { HertzBeatReader } from './transport.js';
 
 export type HertzBeatSyncStatus = 'none' | 'creating' | 'synced' | 'remote_missing' | 'sync_failed';
@@ -293,6 +295,11 @@ export class HertzBeatRuntimeManager {
         signal,
         allowMappedAlerts: true,
         env,
+        readAlertRules: async (currentBindings) => {
+          const target = executorOverride ?? (this.poolProvider() as HertzBeatConfigExecutor | null);
+          const entries = await alertRuleBindingsService.readEffectiveEntries(target, env);
+          return resolveAlertRuleBindings(sourceId, currentBindings, entries, env);
+        },
         onMonitorNotFound: (monitorId) => { void lazyMarkRemoteMissing(this.poolProvider(), monitorId); },
       });
       return {

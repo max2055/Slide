@@ -122,12 +122,26 @@ export function parseEventPage(kind: EventKind, value: unknown, page: number, no
     firstId: data.content.length ? [...seen][0] : null, lastId: data.content.length ? previous : null };
 }
 
-const ruleSchema = Type.Object({
+export const alertRuleBindingInputSchema = Type.Object({
   ruleId: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   monitorId: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   metricId: Type.String({ pattern: '^[a-z][a-z0-9_.-]{0,127}$' }),
   verifiedFromMs: Type.Integer({ minimum: 1, maximum: 8_640_000_000_000_000 }),
 }, { additionalProperties: false });
+export interface AlertRuleBindingInput {
+  ruleId: number;
+  monitorId: number;
+  metricId: string;
+  verifiedFromMs: number;
+}
+export function parseAlertRuleBindingInputs(value: unknown): AlertRuleBindingInput[] {
+  if (!Value.Check(Type.Array(alertRuleBindingInputSchema, { maxItems: 100 }), value)) {
+    throw new Error('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID');
+  }
+  return value.map(({ ruleId, monitorId, metricId, verifiedFromMs }) => ({
+    ruleId, monitorId, metricId, verifiedFromMs,
+  }));
+}
 export interface AlertRuleBinding {
   key: Buffer;
   ruleId: number;
@@ -139,17 +153,19 @@ export interface AlertRuleBinding {
   binding: HertzBeatBinding | HertzBeatPlatformBinding;
 }
 
-/** Enrollment is deployment-owned. Native 1.9.1 has no authoritative
- * task ID on a single alert; approve each rule + exact endpoint together. */
-export function readAlertRuleBindings(sourceId: string, bindings: readonly HertzBeatBinding[],
-  env: NodeJS.ProcessEnv = process.env): readonly AlertRuleBinding[] {
-  const raw = env.SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS;
+/** Resolve explicit alert rule bindings (from system_config or env) plus
+ * platform probe alerts against the current bound resource inventory. */
+export function resolveAlertRuleBindings(
+  sourceId: string,
+  bindings: readonly HertzBeatBinding[],
+  entries: readonly AlertRuleBindingInput[],
+  env: NodeJS.ProcessEnv = process.env,
+): readonly AlertRuleBinding[] {
   const platforms = readHertzBeatPlatformBindings(sourceId, env);
   try {
-    const config: unknown = raw ? JSON.parse(raw) : [];
-    if (!Value.Check(Type.Array(ruleSchema, { maxItems: 100 }), config)) throw new Error();
+    const validated = parseAlertRuleBindingInputs(entries);
     const rules: AlertRuleBinding[] = [];
-    for (const { ruleId, monitorId, metricId, verifiedFromMs } of config) {
+    for (const { ruleId, monitorId, metricId, verifiedFromMs } of validated) {
       const binding = bindings.find(candidate => candidate.sourceId === sourceId && candidate.monitorId === monitorId);
       if (!binding) {
         console.warn('[HertzBeat] Skipping alert rule binding for missing monitor binding', { ruleId, monitorId });
@@ -176,6 +192,21 @@ export function readAlertRuleBindings(sourceId: string, bindings: readonly Hertz
   } catch {
     throw new Error('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID');
   }
+}
+
+/** Env-only entrypoint preserved for tests and callers without a DB handle. */
+export function readAlertRuleBindings(sourceId: string, bindings: readonly HertzBeatBinding[],
+  env: NodeJS.ProcessEnv = process.env): readonly AlertRuleBinding[] {
+  const raw = env.SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS?.trim();
+  let entries: AlertRuleBindingInput[] = [];
+  if (raw) {
+    try {
+      entries = parseAlertRuleBindingInputs(JSON.parse(raw));
+    } catch {
+      throw new Error('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID');
+    }
+  }
+  return resolveAlertRuleBindings(sourceId, bindings, entries, env);
 }
 
 export function matchAlertRule(alert: SourceAlert, rules: readonly AlertRuleBinding[]): AlertRuleBinding | undefined {

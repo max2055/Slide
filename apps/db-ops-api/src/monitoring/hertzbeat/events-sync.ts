@@ -1,9 +1,11 @@
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
+import { alertRuleBindingsService } from './alert-rule-bindings-service.js';
 import type { HertzBeatBinding } from './bindings.js';
+import type { HertzBeatConfigExecutor } from './config-service.js';
 import { createHertzBeatMetricReader } from './metrics.js';
 import type { HertzBeatReader } from './transport.js';
 import {
-  alertAssociationBlocked, alertDimensionKey, assertAlertRule, digest, eventPageSize, eventPollIntervalMs, matchAlertRule, maxEventPage, parseEventPage, readAlertRuleBindings,
+  alertAssociationBlocked, alertDimensionKey, assertAlertRule, digest, eventPageSize, eventPollIntervalMs, matchAlertRule, maxEventPage, parseEventPage, resolveAlertRuleBindings,
   type AlertRuleBinding, type EventKind, type EventPage, type SourceAlert, type SourceGroup,
 } from './events-source.js';
 
@@ -15,6 +17,7 @@ export interface HertzBeatEventOptions {
   dynamicBindings?: boolean;
   pool: () => Pool | null;
   rules?: readonly AlertRuleBinding[];
+  env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   now?: () => number;
   tailProgressPage?: Map<EventKind, number>;
@@ -43,9 +46,16 @@ const samePage = (left: Page, right: Page) => left.count === right.count && left
 const lanes = ['alert', 'group'] as const;
 const staleMs = eventPollIntervalMs * 4;
 const table = { alert: 'hertzbeat_alert_occurrences', group: 'hertzbeat_alert_groups' } as const;
-export const configuredRules = async (options: HertzBeatEventOptions, _executor?: unknown) => {
+export const configuredRules = async (
+  options: Pick<HertzBeatEventOptions, 'sourceId' | 'bindings' | 'pool' | 'rules' | 'env'>,
+  executor?: unknown,
+): Promise<readonly AlertRuleBinding[]> => {
   if (options.rules) return options.rules;
-  return readAlertRuleBindings(options.sourceId, options.bindings);
+  const exec = (executor && typeof (executor as HertzBeatConfigExecutor).execute === 'function'
+    ? executor as HertzBeatConfigExecutor
+    : options.pool() as unknown as HertzBeatConfigExecutor | null);
+  const entries = await alertRuleBindingsService.readEffectiveEntries(exec, options.env);
+  return resolveAlertRuleBindings(options.sourceId, options.bindings, entries, options.env);
 };
 
 export async function readHertzBeatEventStatus(pool: Pool, sourceId: string, now?: number): Promise<HertzBeatEventSyncStatus> {

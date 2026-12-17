@@ -35,7 +35,7 @@ const DENIED_METADATA_SUFFIXES = [
 
 const NUMERIC_OR_HEX_LABEL = /^(?:\d+|0x[0-9a-f]+)$/u;
 
-// All 6 source_id tables from migrations 177-181 plus 182 managed monitors (removed with 182 in PR C).
+// All 6 source_id tables from migrations 177-181 (hertzbeat_managed_monitors dropped in migration 190).
 export const HISTORICAL_SOURCE_ID_TABLES = [
   'hertzbeat_alert_sync',
   'hertzbeat_alert_occurrences',
@@ -43,7 +43,6 @@ export const HISTORICAL_SOURCE_ID_TABLES = [
   'hertzbeat_alert_investigations',
   'hertzbeat_delivery_receipts',
   'hertzbeat_delivery_receipt_members',
-  'hertzbeat_managed_monitors',
 ] as const;
 
 const ALWAYS_DENIED_CIDRS = [

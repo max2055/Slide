@@ -4,6 +4,12 @@ import { requirePermission } from '../../auth/require-permission.js';
 import { auditLogManager } from '../../audit/audit-log.js';
 import { sensitiveOperationRateLimitConfig } from '../../security/http-security.js';
 import {
+  ALERT_RULE_BINDINGS_CONFIG_KEY,
+  AlertRuleBindingsError,
+  alertRuleBindingsService,
+  type AlertRuleBindingsService,
+} from './alert-rule-bindings-service.js';
+import {
   HERTZBEAT_CONFIG_KEY,
   HertzBeatConfigError,
   hertzBeatConfigService,
@@ -12,6 +18,7 @@ import {
 
 const CONFIG_PATH = '/api/monitoring/hertzbeat/config';
 const TEST_PATH = '/api/monitoring/hertzbeat/config/test';
+const ALERT_RULE_BINDINGS_PATH = '/api/monitoring/hertzbeat/alert-rule-bindings';
 const BODY_LIMIT = 32_768;
 
 type AuthedRequest = FastifyRequest & { user?: ActorContext };
@@ -45,10 +52,18 @@ function sendConfigError(reply: FastifyReply, error: unknown) {
   return reply.code(503).send({ error: 'HERTZBEAT_CONFIG_UNAVAILABLE' });
 }
 
+function sendAlertRuleBindingsError(reply: FastifyReply, error: unknown) {
+  if (error instanceof AlertRuleBindingsError) {
+    return reply.code(error.status).send({ error: error.code });
+  }
+  return reply.code(503).send({ error: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' });
+}
+
 export function registerHertzBeatConfigRoutes(
   app: FastifyInstance,
   verifyToken: preHandlerHookHandler,
   service: Pick<HertzBeatConfigService, 'getPublic' | 'save' | 'testConnection'> = hertzBeatConfigService,
+  alertRuleBindings: Pick<AlertRuleBindingsService, 'getPublic' | 'save' | 'reset'> = alertRuleBindingsService,
 ): void {
   app.get(CONFIG_PATH, {
     onRequest: noStore,
@@ -115,6 +130,94 @@ export function registerHertzBeatConfigRoutes(
       return sendConfigError(reply, error);
     } finally {
       scrubBodySecrets(request.body);
+    }
+  });
+
+  app.get(ALERT_RULE_BINDINGS_PATH, {
+    onRequest: noStore,
+    preHandler: [verifyToken, rejectServiceActor, requirePermission('config:view', 'admin:*')],
+  }, async (_request, reply) => {
+    try {
+      return reply.send(await alertRuleBindings.getPublic());
+    } catch (error) {
+      return sendAlertRuleBindingsError(reply, error);
+    }
+  });
+
+  app.put(ALERT_RULE_BINDINGS_PATH, {
+    onRequest: noStore,
+    bodyLimit: BODY_LIMIT,
+    preHandler: [verifyToken, rejectServiceActor, requirePermission('config:manage', 'admin:*')],
+    config: { rateLimit: sensitiveOperationRateLimitConfig },
+  }, async (request, reply) => {
+    const actor = (request as AuthedRequest).user!;
+    try {
+      const { bindings, changed, count } = await alertRuleBindings.save(request.body, actor.userId);
+      if (changed) {
+        await auditLogManager.logConfigChange({
+          userId: String(actor.userId),
+          username: actor.username,
+          configKey: ALERT_RULE_BINDINGS_CONFIG_KEY,
+          oldValue: null,
+          newValue: { count },
+          clientIp: request.ip,
+        }).catch(() => request.log.error(
+          { reasonCode: 'HERTZBEAT_ALERT_RULE_BINDINGS_AUDIT_FAILED' },
+          'Failed to persist HertzBeat alert rule bindings audit',
+        ));
+      }
+      return reply.send(bindings);
+    } catch (error) {
+      const code = error instanceof AlertRuleBindingsError ? error.code : 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE';
+      await auditLogManager.logConfigChange({
+        userId: String(actor.userId),
+        username: actor.username,
+        configKey: ALERT_RULE_BINDINGS_CONFIG_KEY,
+        oldValue: null,
+        newValue: null,
+        clientIp: request.ip,
+        result: 'failure',
+        errorMessage: code,
+      }).catch(() => undefined);
+      return sendAlertRuleBindingsError(reply, error);
+    }
+  });
+
+  app.delete(ALERT_RULE_BINDINGS_PATH, {
+    onRequest: noStore,
+    preHandler: [verifyToken, rejectServiceActor, requirePermission('config:manage', 'admin:*')],
+    config: { rateLimit: sensitiveOperationRateLimitConfig },
+  }, async (request, reply) => {
+    const actor = (request as AuthedRequest).user!;
+    try {
+      const { bindings, changed } = await alertRuleBindings.reset();
+      if (changed) {
+        await auditLogManager.logConfigChange({
+          userId: String(actor.userId),
+          username: actor.username,
+          configKey: ALERT_RULE_BINDINGS_CONFIG_KEY,
+          oldValue: null,
+          newValue: { reset: true, source: bindings.source },
+          clientIp: request.ip,
+        }).catch(() => request.log.error(
+          { reasonCode: 'HERTZBEAT_ALERT_RULE_BINDINGS_AUDIT_FAILED' },
+          'Failed to persist HertzBeat alert rule bindings reset audit',
+        ));
+      }
+      return reply.send(bindings);
+    } catch (error) {
+      const code = error instanceof AlertRuleBindingsError ? error.code : 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE';
+      await auditLogManager.logConfigChange({
+        userId: String(actor.userId),
+        username: actor.username,
+        configKey: ALERT_RULE_BINDINGS_CONFIG_KEY,
+        oldValue: null,
+        newValue: null,
+        clientIp: request.ip,
+        result: 'failure',
+        errorMessage: code,
+      }).catch(() => undefined);
+      return sendAlertRuleBindingsError(reply, error);
     }
   });
 }
