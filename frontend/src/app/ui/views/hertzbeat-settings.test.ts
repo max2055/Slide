@@ -69,6 +69,9 @@ describe('hertzbeat-settings-page', () => {
     const root = page.shadowRoot!;
     expect(root.querySelector('button[data-action="save"]')).toBeNull();
     expect(root.querySelector('button[data-action="test"]')).toBeNull();
+    const refreshBtn = root.querySelector<HTMLButtonElement>('button.btn-refresh')!;
+    expect(refreshBtn.querySelector('svg')).toBeNull();
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('false');
     const apiInput = root.querySelector<HTMLInputElement>('input[aria-label="API 地址"]')!;
     expect(apiInput.disabled).toBe(true);
     expect(root.textContent).toContain('仅具查看权限');

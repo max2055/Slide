@@ -100,6 +100,7 @@ export class HertzbeatSettingsPage extends LitElement {
 
   static styles = [sharedSettingsPageStyles, settingsManagementHeaderStyles, sharedFieldStyles, sharedBtnStyles, css`
     :host { color: var(--text); max-width: 56rem; }
+    .page-header { margin-bottom: 0; }
     .header-meta { display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; }
     .stack { display: grid; gap: var(--space-lg); }
     .banner {
@@ -114,6 +115,7 @@ export class HertzbeatSettingsPage extends LitElement {
     .banner--error { border-color: var(--danger); color: var(--danger); }
     .banner--ok { border-color: var(--accent); color: var(--text-strong); }
     .field-grid { display: grid; gap: var(--space-md); }
+    .field-grid app-form-field { margin-bottom: 0; }
     input:not([type="checkbox"]), select, textarea {
       box-sizing: border-box;
       width: 100%;
@@ -138,6 +140,7 @@ export class HertzbeatSettingsPage extends LitElement {
       color: var(--text-strong);
     }
     .toggle-row input { width: 1rem; height: 1rem; flex: 0 0 auto; }
+    .toggle-row .inline-note { margin-top: 0; }
     .inline-note { margin: var(--space-xs) 0 0; color: var(--muted); font-size: var(--text-xs); line-height: 1.5; }
     .inline-note--warn { color: var(--danger); }
     details.advanced {
@@ -149,6 +152,8 @@ export class HertzbeatSettingsPage extends LitElement {
       color: var(--text-strong);
       font-size: var(--text-sm);
       font-weight: 600;
+    }
+    details.advanced[open] summary {
       margin-bottom: var(--space-md);
     }
     .actions {
@@ -344,9 +349,10 @@ export class HertzbeatSettingsPage extends LitElement {
           <button
             type="button"
             class="btn btn-refresh"
+            aria-busy=${String(this.loading)}
             ?disabled=${this.busy}
             @click=${() => void this.load()}
-          >${icons['refresh-cw']} 刷新</button>
+          >刷新</button>
         </div>
 
         ${this.saved?.legacyEnvActive ? html`
