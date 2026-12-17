@@ -1,5 +1,6 @@
 import { recordRuntimeEvent } from '../platform/runtime-events.js';
 import { resolveRuntimePolicy, runtimeSpec } from '../adapter/runtime-policy.js';
+import { applyDbAgentEnvOverrides, runtimeSettingsService } from '../platform/runtime-settings-service.js';
 /**
  * CronExecutor — AI Agent 驱动定时任务执行引擎
  *
@@ -69,7 +70,8 @@ export class CronExecutor {
   ): Promise<CronExecutionResult> {
     const registry = typeof this.registry === 'function'
       ? await this.registry(authority!) : this.registry;
-    const policy = resolveRuntimePolicy('cron', { cronTimeoutSeconds: timeoutSeconds });
+    const applied = applyDbAgentEnvOverrides(process.env, await runtimeSettingsService.resolveSafe());
+    const policy = resolveRuntimePolicy('cron', { env: applied.env, cronTimeoutSeconds: timeoutSeconds, overrides: applied.overrides });
     const sessionKey = `cron:${jobId}:${completionBinding?.runId ?? Date.now()}`;
     const hook = new CronHook();
     const controller = new AbortController();

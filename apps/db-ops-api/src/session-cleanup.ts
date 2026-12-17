@@ -1,5 +1,6 @@
 import { ChatMaintenanceCapDeadlockError, ChatRetentionDeniedError, ChatSessionNotFoundError, chatDatabaseService } from './chat-database-service.js';
-import { parseSessionRetentionDays } from './session-retention.js';
+import { runtimeSettingsService } from './platform/runtime-settings-service.js';
+import { assertSessionRetentionDays, parseSessionRetentionDays } from './session-retention.js';
 
 const DEFAULT_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const DEFAULT_MAX_MESSAGES_PER_SESSION = 2000;
@@ -16,10 +17,10 @@ export function startSessionCleanup(intervalMs: number = DEFAULT_INTERVAL_MS): v
     return;
   }
 
-  const retentionDays = parseSessionRetentionDays(process.env.SESSION_RETENTION_DAYS);
-  const maxMessages = parseInt(process.env.SESSION_MAX_MESSAGES || String(DEFAULT_MAX_MESSAGES_PER_SESSION), 10);
+  const initialRetentionDays = parseSessionRetentionDays(process.env.SESSION_RETENTION_DAYS);
+  const initialMaxMessages = parseInt(process.env.SESSION_MAX_MESSAGES || String(DEFAULT_MAX_MESSAGES_PER_SESSION), 10);
 
-  console.log(`[SessionCleanup] Starting (retention: ${retentionDays}d, maxMsgs: ${maxMessages}, interval: ${intervalMs}ms)`);
+  console.log(`[SessionCleanup] Starting (retention: ${initialRetentionDays}d, maxMsgs: ${initialMaxMessages}, interval: ${intervalMs}ms)`);
 
   const batchSize = parseBatchSize(process.env.SESSION_CLEANUP_BATCH_SIZE);
   const controller = new AbortController();
@@ -30,6 +31,15 @@ export function startSessionCleanup(intervalMs: number = DEFAULT_INTERVAL_MS): v
     if (running || controller.signal.aborted) return;
     running = true;
     try {
+      const settings = await runtimeSettingsService.resolveSafe();
+      if (controller.signal.aborted) return;
+      const retentionDays = settings.sources.sessionRetentionDays === 'db'
+        ? settings.effective.sessionRetentionDays
+        : initialRetentionDays;
+      assertSessionRetentionDays(retentionDays);
+      const maxMessages = settings.sources.sessionMaxMessages === 'db'
+        ? settings.effective.sessionMaxMessages
+        : initialMaxMessages;
       await runCleanup(retentionDays, maxMessages, { batchSize, signal: controller.signal });
     } catch (err) {
       if (!controller.signal.aborted) console.error('[SessionCleanup] Error during cleanup:', err);

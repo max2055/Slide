@@ -13,6 +13,7 @@ import { registerResourceIdentityRoutes } from './src/resources/resource-identit
 import { databaseMonitoringOnly } from './src/monitoring/hertzbeat/database-snapshots.js';
 import { registerHertzBeatMetricRoutes } from './src/monitoring/hertzbeat/routes.js';
 import { registerHertzBeatConfigRoutes } from './src/monitoring/hertzbeat/config-routes.js';
+import { registerRuntimeSettingsRoutes } from './src/platform/runtime-settings-routes.js';
 import { registerHertzBeatInventoryRoutes } from './src/monitoring/hertzbeat/inventory-routes.js';
 import {
   extractMonitorOverrides,
@@ -472,6 +473,7 @@ async function start() {
     poolProvider: () => dbConnection.getPool(),
   });
   registerHertzBeatConfigRoutes(fastify, verifyToken);
+  registerRuntimeSettingsRoutes(fastify, verifyToken);
   registerHertzBeatInventoryRoutes(fastify, verifyToken);
   await registerResourceRoutes(fastify, verifyToken, undefined, undefined, readHertzBeatOverview);
   const hertzBeatReceiptConfig = readHertzBeatReceiptConfig();

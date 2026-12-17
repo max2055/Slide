@@ -6,6 +6,7 @@ import { canReadResource } from '../resources/resource-service.js';
 import { llmDatabaseService } from '../llm-database-service.js';
 import { resolveSceneModel } from '../llm/scene-routing.js';
 import { dbConnection } from '../db-connection.js';
+import { runtimeSettingsService } from '../platform/runtime-settings-service.js';
 import { analysisHash, type AnalysisRequest } from './analysis-dispatch-store.js';
 
 export function analysisAuthorizationVersion(actor?: ActorContext): string {
@@ -19,9 +20,16 @@ export async function analysisConfigurationVersion(purpose: string, prompt: stri
     getSceneBindings: () => llmDatabaseService.getSceneBindings(connection),
   } : llmDatabaseService;
   const { provider, model } = await resolveSceneModel(store, purpose, { requiresFunctionCall: true });
+  const rtSettings = await runtimeSettingsService.resolveSafe();
+  const effectiveRunTimeout = rtSettings.sources.agentRunTimeoutMs === 'db'
+    ? String(rtSettings.effective.agentRunTimeoutMs)
+    : (process.env.AGENT_RUN_TIMEOUT_MS ?? null);
+  const effectiveMaxIterations = rtSettings.sources.agentMaxIterations === 'db'
+    ? String(rtSettings.effective.agentMaxIterations)
+    : (process.env.AGENT_MAX_ITERATIONS ?? null);
   return analysisHash([provider.id, provider.updated_at, model, provider.enabled, provider.api_format,
     analysisHash(provider.api_base_url), provider.context_window, provider.max_tokens, provider.timeout_ms,
-    provider.models_supported, prompt, process.env.AGENT_RUN_TIMEOUT_MS ?? null, process.env.AGENT_MAX_ITERATIONS ?? null]);
+    provider.models_supported, prompt, effectiveRunTimeout, effectiveMaxIterations]);
 }
 
 export async function authorizeAnalysisRequest(request: AnalysisRequest): Promise<void> {
