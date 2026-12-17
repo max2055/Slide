@@ -1,6 +1,6 @@
 import { dbConnection } from '../../db-connection.js';
 import type { HertzBeatMetricApp } from './bindings.js';
-import { ALLOWED_HERTZBEAT_APPS, formatMonitorInstance } from './app-profiles.js';
+import { formatMonitorInstance, isAllowedHertzBeatApp } from './app-profiles.js';
 import {
   DEFAULT_HERTZBEAT_SOURCE_ID,
   HERTZBEAT_CONFIG_KEY,
@@ -16,7 +16,6 @@ import { readHertzBeatPlatformBindings } from './platform-alerts.js';
 export const ALERT_RULE_BINDINGS_CONFIG_KEY = 'hertzbeat.alert_rule_bindings';
 const CACHE_TTL_MS = 5_000;
 const DESCRIPTION = 'HertzBeat 告警规则与监控任务/指标的显式绑定（JSON 数组；存在时优先于 SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS）';
-const ALLOWED_APPS = new Set<string>(ALLOWED_HERTZBEAT_APPS);
 
 export class AlertRuleBindingsError extends Error {
   constructor(
@@ -35,7 +34,7 @@ export interface PublicAlertRuleBindings {
 }
 
 export type BoundMonitorIdsResult =
-  | { ok: true; ids: Set<number> }
+  | { ok: true; ids: Set<number>; reason?: undefined }
   | { ok: false; reason: 'invalid' | 'unavailable'; ids?: undefined };
 
 interface CacheEntry {
@@ -66,10 +65,16 @@ function assertUniqueRuleMonitor(items: readonly AlertRuleBindingInput[]): void 
   }
 }
 
+function cloneItems(items: readonly AlertRuleBindingInput[]): AlertRuleBindingInput[] {
+  return items.map((item) => ({ ...item }));
+}
+
 function parseRawJsonColumn(raw: unknown): AlertRuleBindingInput[] {
   try {
     const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    return canonicalize(parseAlertRuleBindingInputs(parsed));
+    const validated = parseAlertRuleBindingInputs(parsed);
+    assertUniqueRuleMonitor(validated);
+    return canonicalize(validated);
   } catch {
     throw new AlertRuleBindingsError('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID', 503);
   }
@@ -79,9 +84,11 @@ function parseEnvFallback(env: NodeJS.ProcessEnv): { present: boolean; items: Al
   const raw = env.SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS?.trim();
   if (!raw) return { present: false, items: [] };
   try {
-    return { present: true, items: canonicalize(parseAlertRuleBindingInputs(JSON.parse(raw))) };
+    const validated = parseAlertRuleBindingInputs(JSON.parse(raw));
+    assertUniqueRuleMonitor(validated);
+    return { present: true, items: canonicalize(validated) };
   } catch {
-    throw new AlertRuleBindingsError('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID', 400);
+    throw new AlertRuleBindingsError('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID', 503);
   }
 }
 
@@ -107,7 +114,9 @@ function validateSavePayload(rawBody: unknown): AlertRuleBindingInput[] {
 interface LiveMonitorRow {
   monitor_id: number;
   app: string | null;
+  monitor_host: string | null;
   host: string | null;
+  monitor_port: number | null;
   port: number | null;
 }
 
@@ -192,13 +201,15 @@ export class AlertRuleBindingsService {
     executor: HertzBeatConfigExecutor,
     items: readonly AlertRuleBindingInput[],
   ): Promise<void> {
+    // Allow saving an explicit empty override even if SLIDE_HERTZBEAT_PLATFORM_ALERTS is malformed.
+    if (!items.length) return;
     const env = this.envProvider();
     const sourceId = await this.resolveSourceId(executor);
-    let platforms: ReturnType<typeof readHertzBeatPlatformBindings> = [];
+    let platforms: ReturnType<typeof readHertzBeatPlatformBindings>;
     try {
       platforms = readHertzBeatPlatformBindings(sourceId, env);
     } catch {
-      platforms = [];
+      throw new AlertRuleBindingsError('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID', 503);
     }
     const platformRuleIds = new Set(platforms.map((p) => p.ruleId));
     const platformMonitorIds = new Set(platforms.map((p) => p.monitorId));
@@ -207,33 +218,44 @@ export class AlertRuleBindingsService {
         throw new AlertRuleBindingsError('HERTZBEAT_ALERT_RULE_BINDINGS_CONFLICT', 400);
       }
     }
-    if (!items.length) return;
 
     const monitorIds = [...new Set(items.map((item) => item.monitorId))];
     const placeholders = monitorIds.map(() => '?').join(', ');
     let rows: LiveMonitorRow[];
     try {
-      const [rawRows] = await executor.execute(
-        `SELECT hertzbeat_monitor_id AS monitor_id, hertzbeat_app AS app,
-                COALESCE(hertzbeat_monitor_host, host) AS host,
-                COALESCE(hertzbeat_monitor_port, port) AS port
-           FROM database_instances
-          WHERE lifecycle_state <> 'deleted' AND hertzbeat_sync_status <> 'none' AND hertzbeat_monitor_id IN (${placeholders})
-         UNION ALL
-         SELECT hertzbeat_monitor_id AS monitor_id, hertzbeat_app AS app,
-                COALESCE(hertzbeat_monitor_host, host) AS host,
-                COALESCE(hertzbeat_monitor_port, port) AS port
-           FROM servers
-          WHERE lifecycle_state <> 'deleted' AND hertzbeat_sync_status <> 'none' AND hertzbeat_monitor_id IN (${placeholders})
-         UNION ALL
-         SELECT hertzbeat_monitor_id AS monitor_id, hertzbeat_app AS app,
-                COALESCE(hertzbeat_monitor_host, host) AS host,
-                COALESCE(hertzbeat_monitor_port, snmp_port) AS port
-           FROM network_devices
-          WHERE lifecycle_state <> 'deleted' AND hertzbeat_sync_status <> 'none' AND hertzbeat_monitor_id IN (${placeholders})`,
-        [...monitorIds, ...monitorIds, ...monitorIds],
-      );
-      rows = Array.isArray(rawRows) ? rawRows as LiveMonitorRow[] : [];
+      // Query the three tables separately and coalesce host/port in JS to avoid
+      // mixing ascii_bin (hertzbeat_monitor_host) and utf8mb4_unicode_ci (host) in SQL.
+      const [instRes, srvRes, devRes] = await Promise.all([
+        executor.execute(
+          `SELECT hertzbeat_monitor_id AS monitor_id, hertzbeat_app AS app,
+                  hertzbeat_monitor_host AS monitor_host, host,
+                  hertzbeat_monitor_port AS monitor_port, port
+             FROM database_instances
+            WHERE lifecycle_state <> 'deleted' AND hertzbeat_sync_status <> 'none' AND hertzbeat_monitor_id IN (${placeholders})`,
+          monitorIds,
+        ),
+        executor.execute(
+          `SELECT hertzbeat_monitor_id AS monitor_id, hertzbeat_app AS app,
+                  hertzbeat_monitor_host AS monitor_host, host,
+                  hertzbeat_monitor_port AS monitor_port, port
+             FROM servers
+            WHERE lifecycle_state <> 'deleted' AND hertzbeat_sync_status <> 'none' AND hertzbeat_monitor_id IN (${placeholders})`,
+          monitorIds,
+        ),
+        executor.execute(
+          `SELECT hertzbeat_monitor_id AS monitor_id, hertzbeat_app AS app,
+                  hertzbeat_monitor_host AS monitor_host, host,
+                  hertzbeat_monitor_port AS monitor_port, snmp_port AS port
+             FROM network_devices
+            WHERE lifecycle_state <> 'deleted' AND hertzbeat_sync_status <> 'none' AND hertzbeat_monitor_id IN (${placeholders})`,
+          monitorIds,
+        ),
+      ]);
+      rows = [
+        ...(Array.isArray(instRes[0]) ? instRes[0] as LiveMonitorRow[] : []),
+        ...(Array.isArray(srvRes[0]) ? srvRes[0] as LiveMonitorRow[] : []),
+        ...(Array.isArray(devRes[0]) ? devRes[0] as LiveMonitorRow[] : []),
+      ];
     } catch {
       throw new AlertRuleBindingsError('HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE', 503);
     }
@@ -250,12 +272,14 @@ export class AlertRuleBindingsService {
     for (const item of items) {
       const live = byMonitor.get(item.monitorId);
       if (!live) continue;
-      if (!live.app || !ALLOWED_APPS.has(live.app)
+      if (!live.app || !isAllowedHertzBeatApp(live.app)
         || !findHertzBeatAlertMetric(live.app as HertzBeatMetricApp, item.metricId)) {
         throw new AlertRuleBindingsError('HERTZBEAT_ALERT_RULE_METRIC_INVALID', 400);
       }
-      if (live.host && live.port != null) {
-        const instance = formatMonitorInstance(String(live.host), Number(live.port));
+      const effectiveHost = live.monitor_host || live.host;
+      const effectivePort = live.monitor_port ?? live.port;
+      if (effectiveHost && effectivePort != null) {
+        const instance = formatMonitorInstance(String(effectiveHost), Number(effectivePort));
         const key = `${item.ruleId}:${instance}`;
         if (seenRuleInstance.has(key)) {
           throw new AlertRuleBindingsError('HERTZBEAT_ALERT_RULE_BINDINGS_CONFLICT', 400);
@@ -269,7 +293,7 @@ export class AlertRuleBindingsService {
     const pool = this.requirePool();
     const stored = await this.loadStoredStrict(pool, true);
     if (stored.hasRow) {
-      return { items: [...stored.items], source: 'db', hasDbOverride: true };
+      return { items: cloneItems(stored.items), source: 'db', hasDbOverride: true };
     }
     const envParsed = parseEnvFallback(this.envProvider());
     return {
@@ -284,14 +308,17 @@ export class AlertRuleBindingsService {
     envOverride?: NodeJS.ProcessEnv,
   ): Promise<readonly AlertRuleBindingInput[]> {
     const env = envOverride ?? this.envProvider();
-    const bypassCache = executor != null;
-    const target = executor ?? this.poolProvider();
+    const defaultPool = this.poolProvider();
+    // Bypass cache for explicit transactional connections or injected pools,
+    // while keeping the 5s TTL cache active on the default singleton pool.
+    const bypassCache = executor != null && executor !== defaultPool;
+    const target = executor ?? defaultPool;
     if (!target) {
       return parseEnvFallback(env).items;
     }
     const stored = await this.loadStoredStrict(target, bypassCache);
     if (stored.hasRow) {
-      return stored.items;
+      return cloneItems(stored.items);
     }
     return parseEnvFallback(env).items;
   }
@@ -302,14 +329,12 @@ export class AlertRuleBindingsService {
   ): Promise<BoundMonitorIdsResult> {
     const env = envOverride ?? this.envProvider();
     const target = executor ?? this.poolProvider();
+    if (!target) {
+      return { ok: false, reason: 'unavailable' };
+    }
     try {
-      let entries: readonly AlertRuleBindingInput[];
-      if (target) {
-        const stored = await this.loadStoredStrict(target, true);
-        entries = stored.hasRow ? stored.items : parseEnvFallback(env).items;
-      } else {
-        entries = parseEnvFallback(env).items;
-      }
+      const stored = await this.loadStoredStrict(target, true);
+      const entries = stored.hasRow ? stored.items : parseEnvFallback(env).items;
       return { ok: true, ids: new Set(entries.map((item) => item.monitorId)) };
     } catch (error) {
       if (error instanceof AlertRuleBindingsError && error.code === 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE') {
@@ -341,7 +366,7 @@ export class AlertRuleBindingsService {
             this.cacheGeneration += 1;
             this.cache = { hasRow: true, items: normalized, expiresAt: this.now() + CACHE_TTL_MS };
             return {
-              bindings: { items: normalized, source: 'db', hasDbOverride: true },
+              bindings: { items: cloneItems(normalized), source: 'db', hasDbOverride: true },
               changed: false,
               count: normalized.length,
             };
@@ -369,7 +394,7 @@ export class AlertRuleBindingsService {
       this.cacheGeneration += 1;
       this.cache = { hasRow: true, items: normalized, expiresAt: this.now() + CACHE_TTL_MS };
       return {
-        bindings: { items: normalized, source: 'db', hasDbOverride: true },
+        bindings: { items: cloneItems(normalized), source: 'db', hasDbOverride: true },
         changed: true,
         count: normalized.length,
       };
@@ -378,6 +403,10 @@ export class AlertRuleBindingsService {
 
   async reset(): Promise<{ bindings: PublicAlertRuleBindings; changed: boolean }> {
     return this.runSerialized(async () => {
+      // Validate the env fallback BEFORE deleting the DB override so a malformed env
+      // var cannot leave a committed delete paired with a failure response/audit entry.
+      // Operators can still clear a corrupt DB row via save({ items: [] }).
+      const envParsed = parseEnvFallback(this.envProvider());
       const pool = this.requirePool();
       // Check raw existence without parsing so DELETE can always clear a corrupt row.
       const existing = await this.queryRawRow(pool);
@@ -387,10 +416,9 @@ export class AlertRuleBindingsService {
         } catch {
           throw new AlertRuleBindingsError('HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE', 503);
         }
-        this.cacheGeneration += 1;
-        this.cache = { hasRow: false, items: [], expiresAt: this.now() + CACHE_TTL_MS };
       }
-      const envParsed = parseEnvFallback(this.envProvider());
+      this.cacheGeneration += 1;
+      this.cache = { hasRow: false, items: [], expiresAt: this.now() + CACHE_TTL_MS };
       return {
         bindings: {
           items: envParsed.items,

@@ -119,6 +119,7 @@ const SYNC_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   HERTZBEAT_INVENTORY_UNAVAILABLE: '监控纳管服务暂时不可用，请稍后重试。',
   HERTZBEAT_ALERT_RULE_BOUND: '该监控任务仍被告警规则绑定引用（hertzbeat.alert_rule_bindings），请先移除绑定后再删除。',
   HERTZBEAT_ALERT_RULE_CONFIG_INVALID: '告警规则绑定配置 JSON 格式无效，为防止误删已阻止删除，请先修正配置。',
+  HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE: '无法读取告警规则绑定配置（数据库暂不可用），为防止误删已阻止删除，请稍后重试。',
   HERTZBEAT_APP_NOT_DELETABLE: '该监控任务类型不在允许自动删除的 9 类纳管白名单内（例如 website），已阻止删除。',
   HERTZBEAT_REMOTE_DELETE_FAILED: '无法删除 HertzBeat 中的监控任务（可能认证失效或服务不可达）。',
   HERTZBEAT_ADOPT_INVALID: '导入参数无效，请检查表单内容。',

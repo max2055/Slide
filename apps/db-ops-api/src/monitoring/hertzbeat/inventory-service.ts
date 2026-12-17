@@ -964,6 +964,7 @@ export class ManagedInventoryService {
   }
 
   private async removeRemoteMonitorIfNeeded(
+    pool: Pool,
     monitorId: number | null,
     options: DeleteOptions,
   ): Promise<
@@ -975,10 +976,13 @@ export class ManagedInventoryService {
     if (monitorId === null || !deleteRemote) return { ok: true, deletedRemote: false };
 
     const boundRuleMonitors = await this.alertRuleBindings.readBoundMonitorIdsStrict(
-      this.poolProvider() as unknown as HertzBeatConfigExecutor | null,
+      pool as unknown as HertzBeatConfigExecutor,
       this.envProvider(),
     );
-    if (!boundRuleMonitors.ok || !boundRuleMonitors.ids) {
+    if (!boundRuleMonitors.ok) {
+      if (boundRuleMonitors.reason === 'unavailable') {
+        return { ok: false, statusCode: 503, error: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' };
+      }
       return { ok: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_CONFIG_INVALID' };
     }
     if (boundRuleMonitors.ids.has(monitorId)) {
@@ -1039,7 +1043,7 @@ export class ManagedInventoryService {
             });
           } else {
             // Run remote delete OUTSIDE instanceRemovalService's 5000ms cleanupDeadline.
-            const remote = await this.removeRemoteMonitorIfNeeded(monitorId, options);
+            const remote = await this.removeRemoteMonitorIfNeeded(pool, monitorId, options);
             if (!remote.ok) {
               return {
                 success: false,
@@ -1101,7 +1105,7 @@ export class ManagedInventoryService {
         );
         if (reports.length > 0) return { success: false, statusCode: 409, error: SERVER_HAS_HISTORICAL_REPORTS };
 
-        const remote = await this.removeRemoteMonitorIfNeeded(monitorId, options);
+        const remote = await this.removeRemoteMonitorIfNeeded(pool, monitorId, options);
         if (!remote.ok) {
           return { success: false, statusCode: remote.statusCode, error: remote.error, forceLocalAllowed: remote.forceLocalAllowed };
         }
@@ -1149,7 +1153,7 @@ export class ManagedInventoryService {
         );
         if (rels.length > 0) return { success: false, statusCode: 409, error: 'NETWORK_DEVICE_HAS_RELATIONS' };
 
-        const remote = await this.removeRemoteMonitorIfNeeded(monitorId, options);
+        const remote = await this.removeRemoteMonitorIfNeeded(pool, monitorId, options);
         if (!remote.ok) {
           return { success: false, statusCode: remote.statusCode, error: remote.error, forceLocalAllowed: remote.forceLocalAllowed };
         }

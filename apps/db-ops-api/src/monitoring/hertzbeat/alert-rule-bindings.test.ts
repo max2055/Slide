@@ -13,17 +13,19 @@ import type { HertzBeatConfigExecutor } from './config-service.js';
 
 function createMemoryPool(options: {
   initial?: string | null;
-  liveMonitors?: Array<{ monitor_id: number; app: string; host: string; port: number }>;
+  liveMonitors?: Array<{ monitor_id: number; app: string; monitor_host?: string | null; host: string; monitor_port?: number | null; port: number }>;
   failConfig?: boolean;
 } = {}) {
   let stored: string | null = options.initial ?? null;
   let writes = 0;
   let deletes = 0;
+  let configReads = 0;
   const liveMonitors = options.liveMonitors ?? [];
   const execute: HertzBeatConfigExecutor['execute'] = vi.fn(async (sql: string, values: unknown[] = []): Promise<[any, unknown?]> => {
     if (sql.includes('SELECT config_value FROM system_config')) {
       const key = values[0];
       if (key === ALERT_RULE_BINDINGS_CONFIG_KEY) {
+        configReads += 1;
         if (options.failConfig) throw new Error('db down');
         return [stored === null ? [] : [{ config_value: stored }], []];
       }
@@ -41,9 +43,19 @@ function createMemoryPool(options: {
       stored = null;
       return [{ affectedRows: 1 }, []];
     }
-    if (sql.includes('FROM database_instances') && sql.includes('UNION ALL')) {
+    if (sql.includes('FROM database_instances')) {
       const ids = new Set(values.map(Number));
-      return [liveMonitors.filter((m) => ids.has(m.monitor_id)), []];
+      return [liveMonitors.filter((m) => ids.has(m.monitor_id)).map((m) => ({
+        monitor_id: m.monitor_id,
+        app: m.app,
+        monitor_host: m.monitor_host ?? null,
+        host: m.host,
+        monitor_port: m.monitor_port ?? null,
+        port: m.port,
+      })), []];
+    }
+    if (sql.includes('FROM servers') || sql.includes('FROM network_devices')) {
+      return [[], []];
     }
     throw new Error(`Unexpected SQL: ${sql}`);
   });
@@ -54,6 +66,7 @@ function createMemoryPool(options: {
     setStored: (val: string | null) => { stored = val; },
     getWrites: () => writes,
     getDeletes: () => deletes,
+    getConfigReads: () => configReads,
   };
 }
 
@@ -141,6 +154,44 @@ describe('AlertRuleBindingsService', () => {
     const broken = createMemoryPool({ failConfig: true });
     const brokenSvc = new AlertRuleBindingsService(() => broken.pool, () => ({}));
     expect(await brokenSvc.readBoundMonitorIdsStrict(broken.pool)).toEqual({ ok: false, reason: 'unavailable' });
+
+    const nullPoolSvc = new AlertRuleBindingsService(() => null, () => ({}));
+    expect(await nullPoolSvc.readBoundMonitorIdsStrict()).toEqual({ ok: false, reason: 'unavailable' });
+  });
+
+  it('aborts reset() without deleting the DB row when env fallback is malformed, and fails closed on malformed platform alerts', async () => {
+    const mem = createMemoryPool({ initial: JSON.stringify([sampleA]) });
+    const badEnvSvc = new AlertRuleBindingsService(() => mem.pool, () => ({
+      SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: '{bad-env',
+      SLIDE_HERTZBEAT_PLATFORM_ALERTS: '{bad-platform',
+    }));
+    await expect(badEnvSvc.reset()).rejects.toMatchObject({ code: 'HERTZBEAT_ALERT_RULE_BINDINGS_INVALID', status: 503 });
+    expect(mem.getDeletes()).toBe(0);
+    expect(mem.getStored()).toBe(JSON.stringify([sampleA]));
+
+    // Non-empty save fails closed when platform alerts JSON is malformed; empty override still succeeds.
+    await expect(badEnvSvc.save({ items: [sampleA] }, 1))
+      .rejects.toMatchObject({ code: 'HERTZBEAT_ALERT_RULE_BINDINGS_INVALID', status: 503 });
+    const cleared = await badEnvSvc.save({ items: [] }, 1);
+    expect(cleared.bindings).toEqual({ items: [], source: 'db', hasDbOverride: true });
+  });
+
+  it('hits 5s TTL cache when passed the default pool, bypasses cache for distinct executors, and returns defensive clones', async () => {
+    const mem = createMemoryPool({ initial: JSON.stringify([sampleA]) });
+    const other = createMemoryPool({ initial: JSON.stringify([sampleB]) });
+    const svc = new AlertRuleBindingsService(() => mem.pool, () => ({}));
+    const first = await svc.readEffectiveEntries(mem.pool);
+    (first as unknown as Array<{ ruleId: number }>)[0].ruleId = 9999;
+    const second = await svc.readEffectiveEntries(mem.pool);
+    expect(second).toEqual([sampleA]);
+    expect(mem.getConfigReads()).toBe(1);
+
+    const txRead = await svc.readEffectiveEntries(other.pool);
+    expect(txRead).toEqual([sampleB]);
+    expect(other.getConfigReads()).toBe(1);
+    // Default cache untouched.
+    expect(await svc.readEffectiveEntries(mem.pool)).toEqual([sampleA]);
+    expect(mem.getConfigReads()).toBe(1);
   });
 
   it('prevents a stale in-flight read from overwriting cache populated by save()', async () => {
@@ -157,7 +208,6 @@ describe('AlertRuleBindingsService', () => {
         return [[], []];
       }
       if (sql.includes('INSERT INTO system_config')) return [{ affectedRows: 1 }, []];
-      if (sql.includes('UNION ALL')) return [[], []];
       return [[], []];
     });
     const svc = new AlertRuleBindingsService(() => ({ execute }), () => ({}));
@@ -243,7 +293,7 @@ describe('alert-rule-bindings HTTP routes', () => {
       await app.close();
     }
 
-    // Verify PUBLIC_5XX_ERROR_CODES preserves HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE under production security middleware.
+    // Verify PUBLIC_5XX_ERROR_CODES preserves both 503 error codes under production security middleware.
     const app503 = Fastify();
     await registerHttpSecurity(app503, { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' });
     const brokenSvc = new AlertRuleBindingsService(() => null, () => ({}));
@@ -259,6 +309,44 @@ describe('alert-rule-bindings HTTP routes', () => {
       expect(res503.json()).toEqual({ error: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' });
     } finally {
       await app503.close();
+    }
+
+    const appCorrupt = Fastify();
+    await registerHttpSecurity(appCorrupt, { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' });
+    const corruptMem = createMemoryPool({ initial: '{corrupt' });
+    const corruptSvc = new AlertRuleBindingsService(() => corruptMem.pool, () => ({}));
+    registerHertzBeatConfigRoutes(
+      appCorrupt,
+      async (req) => { (req as any).user = { userId: 5, username: 'ops', roles: ['operator'], permissions: ['config:view'], instanceScopes: {}, sessionVersion: 1, requestId: 'r' }; },
+      baseConfigService as any,
+      corruptSvc,
+    );
+    try {
+      const resCorrupt = await appCorrupt.inject({ method: 'GET', url: path });
+      expect(resCorrupt.statusCode).toBe(503);
+      expect(resCorrupt.json()).toEqual({ error: 'HERTZBEAT_ALERT_RULE_BINDINGS_INVALID' });
+
+      corruptMem.setStored(null);
+      const badEnvApp = Fastify();
+      await registerHttpSecurity(badEnvApp, { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' });
+      const badEnvSvc = new AlertRuleBindingsService(() => corruptMem.pool, () => ({
+        SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: '{bad-env',
+      }));
+      registerHertzBeatConfigRoutes(
+        badEnvApp,
+        async (req) => { (req as any).user = { userId: 5, username: 'ops', roles: ['operator'], permissions: ['config:view'], instanceScopes: {}, sessionVersion: 1, requestId: 'r' }; },
+        baseConfigService as any,
+        badEnvSvc,
+      );
+      try {
+        const resBadEnv = await badEnvApp.inject({ method: 'GET', url: path });
+        expect(resBadEnv.statusCode).toBe(503);
+        expect(resBadEnv.json()).toEqual({ error: 'HERTZBEAT_ALERT_RULE_BINDINGS_INVALID' });
+      } finally {
+        await badEnvApp.close();
+      }
+    } finally {
+      await appCorrupt.close();
     }
   });
 });

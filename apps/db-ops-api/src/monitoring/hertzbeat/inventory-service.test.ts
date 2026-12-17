@@ -176,7 +176,7 @@ describe('ManagedInventoryService', () => {
       () => dbErrPool,
       () => ({}),
     );
-    expect(await svcDbErr.deleteNetworkDevice(3)).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_CONFIG_INVALID' });
+    expect(await svcDbErr.deleteNetworkDevice(3)).toMatchObject({ success: false, statusCode: 503, error: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' });
 
     const svcMalformed = new ManagedInventoryService(
       { resolve: async () => ({ mode: 'db', client: { getMonitor, deleteMonitors } } as never), inspectConfigState: async () => 'enabled' },
