@@ -67,7 +67,6 @@ const networkTargetColumns: Record<string, string[]> = {
 };
 
 const networkRequiredIndexes: Array<[string, string]> = [
-  ['network_devices', 'uk_network_device_physical_occupancy'],
   ['network_device_credentials', 'uq_network_device_credential_protocol'],
   ['network_device_interfaces', 'uq_network_device_interface'],
   ['network_device_observations', 'idx_network_device_observation_latest'],
@@ -133,8 +132,19 @@ export async function assertSchemaInvariants(pool: MigrationQuery): Promise<void
   );
   const presentIndexes = new Set(indexes.map((index) => `${index.table_name}.${index.index_name}`));
   const missingIndexes = requiredIndexes.filter(([table, index]) => !presentIndexes.has(`${table}.${index}`)).map(([table, index]) => `${table}.${index}`);
+  // Migration 189 replaces uq_network_device_host_snmp with the soft-delete occupancy
+  // index uk_network_device_physical_occupancy. Keep pre-189 upgrade prefixes valid
+  // until network_devices.lifecycle_state is installed.
+  const networkOccupancyIndex: [string, string] = [
+    'network_devices',
+    present.has('network_devices.lifecycle_state')
+      ? 'uk_network_device_physical_occupancy'
+      : 'uq_network_device_host_snmp',
+  ];
   const networkMissingIndexes = networkInstalled
-    ? networkRequiredIndexes.filter(([table, index]) => !presentIndexes.has(`${table}.${index}`)).map(([table, index]) => `${table}.${index}`)
+    ? [networkOccupancyIndex, ...networkRequiredIndexes]
+      .filter(([table, index]) => !presentIndexes.has(`${table}.${index}`))
+      .map(([table, index]) => `${table}.${index}`)
     : [];
   const [foreignKeys] = await pool.query<Array<{ table_name: string; constraint_name: string }>>(
     `SELECT TABLE_NAME AS table_name, CONSTRAINT_NAME AS constraint_name

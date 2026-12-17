@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { dbConnection } from '../db-connection.js';
-import { assertSchemaInvariants, SchemaInvariantError } from '../migrations/invariants.js';
+import { assertSchemaInvariants } from '../migrations/invariants.js';
 import { MigrationRunner } from '../migrations/runner.js';
 import type { MigrationPool } from '../migrations/types.js';
 import { hasHertzBeatResourceEndpoint } from '../monitoring/hertzbeat/resource-access.js';
@@ -66,13 +66,7 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
           symlinkSync(join(migSource, file), join(preDir, file));
         }
       }
-      await new MigrationRunner(pool as unknown as MigrationPool, preDir).run().catch((error: unknown) => {
-        // Post-189 invariants reject pre-189 schemas that still hold uq_network_device_host_snmp.
-        if (!(error instanceof SchemaInvariantError)
-          || !error.message.includes('network_devices.uk_network_device_physical_occupancy')) {
-          throw error;
-        }
-      });
+      await new MigrationRunner(pool as unknown as MigrationPool, preDir).run();
     } finally {
       rmSync(preDir, { recursive: true, force: true });
       if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
@@ -123,6 +117,16 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
       else process.env.NODE_ENV = prevNodeEnv;
     }
     await assertSchemaInvariants(pool as any);
+    const [idxRows] = await pool.query<RowDataPacket[]>(
+      `SELECT TABLE_NAME AS tbl, INDEX_NAME AS idx
+         FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('servers', 'network_devices')`,
+    );
+    const idxSet = new Set(idxRows.map((r) => `${r.tbl}.${r.idx}`));
+    expect(idxSet.has('servers.uk_server_physical_occupancy')).toBe(true);
+    expect(idxSet.has('servers.uq_host_port')).toBe(false);
+    expect(idxSet.has('network_devices.uk_network_device_physical_occupancy')).toBe(true);
+    expect(idxSet.has('network_devices.uq_network_device_host_snmp')).toBe(false);
 
     (dbConnection as any).getPool = () => pool;
     (dbConnection as any).isConnected = () => true;

@@ -37,7 +37,7 @@ describe('server credential migration availability', () => {
   it('migrates a real CBC envelope to v2 using the observed ciphertext as the CAS predicate', async () => {
     expect(await servers.getDecryptedCredentials(318)).toEqual(credentials);
     const [sql, values] = execute.mock.calls[0];
-    expect(sql).toBe('UPDATE servers SET credential_encrypted = ? WHERE id = ? AND credential_encrypted = ?');
+    expect(sql).toBe("UPDATE servers SET credential_encrypted = ? WHERE id = ? AND credential_encrypted = ? AND lifecycle_state <> 'deleted'");
     expect(values.slice(1)).toEqual([318, envelope]);
     expect(values[0]).toMatch(/^v2:/);
     expect(JSON.parse(decryptData(values[0]))).toEqual(credentials);
