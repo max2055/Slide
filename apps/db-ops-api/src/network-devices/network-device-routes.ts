@@ -301,6 +301,7 @@ export async function registerNetworkDeviceRoutes(
     const id = routeId(request);
     if (id === null) return reply.code(400).send({ error: '资源 ID 无效' });
     if (!canReadIdentity(actor(request), { type: 'network_device', id })) return reply.code(403).send({ error: 'RESOURCE_FORBIDDEN' });
+    if (!await networkDeviceDatabaseService.getDeviceById(id)) return reply.code(404).send({ error: '网络设备不存在' });
     const pool = dbConnection.getPool();
     if (!pool) return reply.code(500).send({ error: '数据库未连接' });
     const [rows] = await pool.execute<any[]>(

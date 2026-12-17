@@ -3129,6 +3129,9 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         if (server_id != null && !canReadResource((request as any).user, { type: 'server', id: server_id })) {
           return reply.code(403).send({ error: '无权访问该服务器' });
         }
+        if (server_id != null && !await serverDatabaseService.getServerById(Number(server_id))) {
+          return reply.code(404).send({ error: '服务器不存在' });
+        }
         if (instance_id != null && !hasInstanceAccess((request as any).user, Number(instance_id), 'read-only')) {
           return reply.code(403).send({ error: '无权访问该实例' });
         }
@@ -3209,6 +3212,10 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         }
         if (target.server_id != null && !canReadResource((request as any).user, { type: 'server', id: target.server_id })) {
           return reply.code(403).send({ error: '无权访问该服务器' });
+        }
+        if (target.server_id != null && (body.server_id != null || body.enabled === true)
+          && !await serverDatabaseService.getServerById(Number(target.server_id))) {
+          return reply.code(404).send({ error: '服务器不存在' });
         }
 
         // Validate format if provided

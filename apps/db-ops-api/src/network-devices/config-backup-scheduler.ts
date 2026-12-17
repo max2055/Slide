@@ -55,8 +55,12 @@ export class MysqlBackupScheduleStore implements BackupScheduleStore {
     };
   }
   async save(deviceId: number, input: BackupScheduleInput): Promise<void> {
-    await this.pool().execute(`INSERT INTO network_config_backup_schedules (device_id, enabled, daily_time) VALUES (?, ?, ?)
-      ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), daily_time = VALUES(daily_time)`, [deviceId, input.enabled ? 1 : 0, input.dailyTime]);
+    await this.pool().execute(
+      `INSERT INTO network_config_backup_schedules (device_id, enabled, daily_time)
+       SELECT d.id, ?, ? FROM network_devices d WHERE d.id = ? AND d.lifecycle_state <> 'deleted' FOR SHARE
+       ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), daily_time = VALUES(daily_time)`,
+      [input.enabled ? 1 : 0, input.dailyTime, deviceId],
+    );
   }
   async targets(): Promise<BackupTarget[]> {
     const [rows] = await this.pool().execute<Array<{ id: number; daily_time: string }>>(`

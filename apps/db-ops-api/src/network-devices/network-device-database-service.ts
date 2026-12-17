@@ -87,7 +87,7 @@ export class NetworkDeviceDatabaseService {
   async getCredentials(id: number, protocol?: NetworkDeviceCredentialProtocol): Promise<NetworkDeviceCredentials | null> {
     const pool = this.pool();
     const values: unknown[] = [id];
-    const where = protocol ? ' AND protocol = ?' : " AND protocol IN ('snmpv2c','snmpv3')";
+    const where = protocol ? ' AND c.protocol = ?' : " AND c.protocol IN ('snmpv2c','snmpv3')";
     if (protocol) values.push(protocol);
     const [rows] = await pool.execute<Array<any>>(
       `SELECT c.protocol, c.username, c.security_level, c.auth_protocol, c.privacy_protocol,
@@ -95,7 +95,7 @@ export class NetworkDeviceDatabaseService {
               c.credential_encrypted, c.host_key_fingerprint, c.ssh_trust_mode
        FROM network_device_credentials c
        INNER JOIN network_devices d ON d.id = c.device_id AND d.lifecycle_state <> 'deleted'
-       WHERE c.device_id = ?${where.replace('protocol', 'c.protocol')} ORDER BY c.protocol`, values,
+       WHERE c.device_id = ?${where} ORDER BY c.protocol`, values,
     );
     const row = rows[0];
     if (!row) return null;
@@ -244,6 +244,7 @@ export class NetworkDeviceDatabaseService {
         [actorId, id],
       );
       if (!updated?.affectedRows) { await connection.rollback(); return { success: false, error: '网络设备不存在' }; }
+      await connection.execute('UPDATE report_configs SET enabled = 0 WHERE network_device_id = ? AND enabled = 1', [id]);
       await connection.commit();
       return { success: true };
     } catch (error: any) {

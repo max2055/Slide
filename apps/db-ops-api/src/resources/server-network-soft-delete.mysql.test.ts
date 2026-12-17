@@ -12,7 +12,10 @@ import type { MigrationPool } from '../migrations/types.js';
 import { hasHertzBeatResourceEndpoint } from '../monitoring/hertzbeat/resource-access.js';
 import { loadResourceBindings } from '../monitoring/hertzbeat/runtime.js';
 import { MysqlBackupScheduleStore } from '../network-devices/config-backup-scheduler.js';
+import { ConfigBackupError, createSqlStore } from '../network-devices/config-backup-service.js';
+import { MysqlNetworkDeviceCollectionStore } from '../network-devices/network-device-collector.js';
 import { NetworkDeviceDatabaseService } from '../network-devices/network-device-database-service.js';
+import { reportDatabaseService } from '../report-database-service.js';
 import { SERVER_HAS_HISTORICAL_REPORTS, serverDatabaseService } from '../server-database-service.js';
 import { publicServerDto } from '../security/public-dto.js';
 
@@ -27,9 +30,11 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
   let devices: NetworkDeviceDatabaseService;
   const originalGetPool = dbConnection.getPool.bind(dbConnection);
   const originalIsConnected = dbConnection.isConnected.bind(dbConnection);
+  let previousEncryptionKey: string | undefined;
 
   beforeAll(async () => {
-    process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || randomBytes(32).toString('hex');
+    previousEncryptionKey = process.env.ENCRYPTION_KEY;
+    process.env.ENCRYPTION_KEY = previousEncryptionKey || randomBytes(32).toString('hex');
     admin = await mysql.createConnection({
       host: '127.0.0.1',
       port,
@@ -125,6 +130,8 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
   }, 60_000);
 
   afterAll(async () => {
+    if (previousEncryptionKey === undefined) delete process.env.ENCRYPTION_KEY;
+    else process.env.ENCRYPTION_KEY = previousEncryptionKey;
     (dbConnection as any).getPool = originalGetPool;
     (dbConnection as any).isConnected = originalIsConnected;
     await pool?.end();
@@ -132,7 +139,7 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
       await admin.query(`DROP DATABASE IF EXISTS \`${schema}\``);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('soft-deletes a server, clears hertzbeat_* columns, hides from active reads, and releases host:port', async () => {
     expect(await serverDatabaseService.getServerById(10)).not.toBeNull();
@@ -148,10 +155,30 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
        VALUES ('10.10.0.10', 22, 'rhel', 'password', '')`,
     )).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
 
+    // Seed an enabled scheduled report_config for server 10; soft delete must disable it.
+    await pool.execute(
+      `INSERT INTO report_configs (name, cron, type, server_id, format, enabled)
+       VALUES ('srv-10-daily', '0 0 * * *', 'server_health', 10, 'html', 1)`,
+    );
+
     const deleted = await serverDatabaseService.deleteServer(10, 1);
     expect(deleted).toEqual({ success: true });
     // Second delete reports not found.
     expect(await serverDatabaseService.deleteServer(10, 1)).toEqual({ success: false, error: '服务器不存在' });
+
+    // P1-3: report_configs for server 10 are disabled on soft delete.
+    const [[srvCfg]] = await pool.query<RowDataPacket[]>('SELECT enabled FROM report_configs WHERE server_id = 10');
+    expect(Number(srvCfg.enabled)).toBe(0);
+
+    // P1-4: creating a new report targeting a soft-deleted server is rejected.
+    await expect(reportDatabaseService.createReport({
+      name: 'late-srv-10',
+      type: 'server_health',
+      format: 'json',
+      server_id: 10,
+      content: '{}',
+      status: 'completed',
+    })).rejects.toThrow('REPORT_SERVER_NOT_FOUND:10');
 
     const [[raw]] = await pool.query<RowDataPacket[]>('SELECT * FROM servers WHERE id = 10');
     expect(raw.lifecycle_state).toBe('deleted');
@@ -224,8 +251,54 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
       `UPDATE resource_relations SET valid_until = '2000-01-01 00:00:00.000000' WHERE source_type = 'network_device' AND source_id = 20`,
     );
 
+    // Seed an enabled scheduled report_config for device 20; soft delete must disable it.
+    await pool.execute(
+      `INSERT INTO report_configs (name, cron, type, network_device_id, format, enabled)
+       VALUES ('net-20-daily', '0 0 * * *', 'health', 20, 'html', 1)`,
+    );
+
     expect(await devices.deleteDevice(20, 1)).toEqual({ success: true });
     expect(await devices.deleteDevice(20, 1)).toEqual({ success: false, error: '网络设备不存在' });
+
+    // P1-3: report_configs for device 20 are disabled on soft delete.
+    const [[netCfg]] = await pool.query<RowDataPacket[]>('SELECT enabled FROM report_configs WHERE network_device_id = 20');
+    expect(Number(netCfg.enabled)).toBe(0);
+
+    // P1-2: concurrent config backup insert onto a soft-deleted device throws ConfigBackupError (404, not 502).
+    const backupStore = createSqlStore(() => pool as any);
+    await expect(backupStore.insert({
+      deviceId: 20,
+      contentEncrypted: 'cipher-late',
+      contentSha256: 'b'.repeat(64),
+      sourceProtocol: 'ssh',
+      collectedAt: new Date(),
+      sizeBytes: 11,
+      redactionStatus: 'redacted',
+      createdBy: 1,
+    })).rejects.toThrow(ConfigBackupError);
+    await expect(backupStore.insert({
+      deviceId: 20,
+      contentEncrypted: 'cipher-late',
+      contentSha256: 'b'.repeat(64),
+      sourceProtocol: 'ssh',
+      collectedAt: new Date(),
+      sizeBytes: 11,
+      redactionStatus: 'redacted',
+      createdBy: 1,
+    })).rejects.toThrow('NETWORK_DEVICE_NOT_FOUND');
+
+    // P1-5: upsertInterface does not mutate network_device_interfaces for a soft-deleted device.
+    const collectorStore = new MysqlNetworkDeviceCollectionStore(() => pool as any);
+    await collectorStore.upsertInterface(20, {
+      ifIndex: 1, name: 'GE0/0/1', alias: 'uplink', speedBps: 1_000_000_000, adminStatus: 'up', operStatus: 'up',
+    } as any, new Date());
+    const [ifRows] = await pool.query<RowDataPacket[]>('SELECT id FROM network_device_interfaces WHERE device_id = 20');
+    expect(ifRows).toHaveLength(0);
+
+    // P2-3: scheduleStore.save does not create a schedule row for a soft-deleted device.
+    await scheduleStore.save(20, { enabled: true, dailyTime: '02:00' });
+    const [schedRows] = await pool.query<RowDataPacket[]>('SELECT device_id FROM network_config_backup_schedules WHERE device_id = 20');
+    expect(schedRows).toHaveLength(0);
 
     const [[raw]] = await pool.query<RowDataPacket[]>('SELECT * FROM network_devices WHERE id = 20');
     expect(raw.lifecycle_state).toBe('deleted');

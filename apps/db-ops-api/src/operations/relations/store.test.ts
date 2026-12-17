@@ -52,10 +52,10 @@ describe.skipIf(!port)('relations: real SQL / JWT / HTTP B05', () => {
       'CREATE TABLE role_permissions (role_id INT, permission_id INT)',
       'CREATE TABLE instance_permissions (user_id INT, instance_id INT, access_level VARCHAR(32), grant_expiry DATETIME NULL)',
       "CREATE TABLE database_instances (id INT PRIMARY KEY, lifecycle_state VARCHAR(32) DEFAULT 'available', name VARCHAR(64) DEFAULT 'synthetic-db', db_type VARCHAR(32) DEFAULT 'mysql', environment VARCHAR(32) DEFAULT 'testing', status VARCHAR(32) DEFAULT 'online', health_status VARCHAR(32) DEFAULT 'unknown')",
-      'CREATE TABLE servers (id INT PRIMARY KEY)', 'CREATE TABLE network_devices (id INT PRIMARY KEY)',
+      "CREATE TABLE servers (id INT PRIMARY KEY, lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available')", "CREATE TABLE network_devices (id INT PRIMARY KEY, lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available')",
       "INSERT INTO users VALUES(1,'p02-author','disabled','active',1),(2,'p02-reviewer','disabled','active',1)",
       "INSERT INTO roles VALUES(1,'p02-operator')", 'INSERT INTO user_roles VALUES(1,1,NULL),(2,1,NULL)',
-      'INSERT INTO database_instances(id) VALUES(1),(2)', 'INSERT INTO network_devices VALUES(1)',
+      'INSERT INTO database_instances(id) VALUES(1),(2)', 'INSERT INTO network_devices(id) VALUES(1)',
     ]) await pool.query(sql);
     const codes = ['instance:view', 'instance:manage', 'servers:view', 'servers:manage', 'network_devices:view', 'network_devices:manage',
       OPERATIONS_PERMISSIONS['context:read'], OPERATIONS_PERMISSIONS['context:manage']];
@@ -63,7 +63,7 @@ describe.skipIf(!port)('relations: real SQL / JWT / HTTP B05', () => {
       await pool.execute('INSERT INTO permissions VALUES(?,?)', [index + 1, code]);
       await pool.execute('INSERT INTO role_permissions VALUES(1,?)', [index + 1]);
     }
-    for (let id = 1; id <= 110; id++) await pool.execute('INSERT INTO servers VALUES(?)', [id]);
+    for (let id = 1; id <= 110; id++) await pool.execute('INSERT INTO servers(id) VALUES(?)', [id]);
     for (const sql of readFileSync(new URL('../../../sql/migrations/029_resource_observations.sql', import.meta.url), 'utf8').split(';').filter(s => s.trim())) await pool.query(sql);
     for (const sql of readFileSync(new URL('../../../sql/migrations/060_instance_host_relations.sql', import.meta.url), 'utf8').split(';').filter(s => s.trim())) await pool.query(sql);
     for (const sql of readFileSync(new URL('../../../sql/migrations/061_instance_host_relation_time_precision.sql', import.meta.url), 'utf8').split(';').filter(s => s.trim())) await pool.query(sql);
@@ -217,7 +217,7 @@ describe.skipIf(!port)('relations: real SQL / JWT / HTTP B05', () => {
     expect(await service.graph(actor, ref(1))).toMatchObject({ edges: [], partial: true });
     const [rows] = await pool.query<any[]>('SELECT version,state FROM resource_relation_revisions WHERE relation_id=? ORDER BY version', [value.id]);
     expect(rows.map(r => r.state)).toEqual(['suggested', 'confirmed', 'withdrawn']);
-    await pool.query('INSERT INTO servers VALUES(110)');
+    await pool.query('INSERT INTO servers(id) VALUES(110)');
   });
 
   it('never turns transient evidence unavailability into withdrawal', async () => {

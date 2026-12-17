@@ -36,7 +36,7 @@ export async function authorizeAnalysisRequest(request: AnalysisRequest): Promis
   const pool = dbConnection.getPool();
   if (!pool) throw new Error('ANALYSIS_AUTHORITY_UNAVAILABLE');
   const table = request.subject.type === 'instance' ? 'database_instances' : request.subject.type === 'server' ? 'servers' : 'network_devices';
-  const [resources] = await pool.execute<any[]>(`SELECT id FROM ${table} WHERE id = ?`, [request.subject.id]);
+  const [resources] = await pool.execute<any[]>(`SELECT id FROM ${table} WHERE id = ? AND lifecycle_state = 'available'`, [request.subject.id]);
   if (!resources.length) throw new Error('ANALYSIS_SUBJECT_DELETED');
   if (request.actor && request.actor.userId > 0) {
     const current = await actorContextService.revalidateActor(request.actor).catch(() => { throw new Error('ANALYSIS_AUTHORITY_REVOKED'); });

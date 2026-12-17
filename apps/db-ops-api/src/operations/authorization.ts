@@ -65,7 +65,7 @@ export class OperationsAuthorization {
     // Resource checks are current locking reads; missing/deleted objects reveal no content.
     for (const ref of [...new Map(refs.map(ref => [`${ref.type}:${ref.id}`, ref])).values()]
       .sort((a, b) => a.type.localeCompare(b.type) || a.id - b.id)) {
-      const [rows] = await connection.execute(`SELECT id FROM ${types[ref.type].table} WHERE id = ?${ref.type === 'instance' ? " AND lifecycle_state = 'available'" : ''} FOR SHARE`, [ref.id]);
+      const [rows] = await connection.execute(`SELECT id FROM ${types[ref.type].table} WHERE id = ? AND lifecycle_state = 'available' FOR SHARE`, [ref.id]);
       if (!Array.isArray(rows) || rows.length !== 1) throw denied();
     }
     // Return exact permissions/resources needed for this operation, never an

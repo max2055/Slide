@@ -443,7 +443,8 @@ describe.skipIf(!realMysql)('MAX-368 real delete service on isolated mysql3308',
       'SERVER_HAS_HISTORICAL_REPORTS', 'SERVER_HISTORICAL_REPORT_DELETE_ERROR',
       route,
     )(app, verifyToken, requirePermission, servers, {
-      deleteServer: (serverId: number) => servers.deleteServer(serverId),
+      deleteServer: (serverId: number, _opts?: unknown, deleteLocal?: (id: number) => ReturnType<typeof servers.deleteServer>) =>
+        (deleteLocal ? deleteLocal(serverId) : servers.deleteServer(serverId)),
     }, SERVER_HAS_HISTORICAL_REPORTS, SERVER_HISTORICAL_REPORT_DELETE_ERROR);
     try {
       const response = await app.inject({ method: 'DELETE', url: `/api/servers/${id}` });

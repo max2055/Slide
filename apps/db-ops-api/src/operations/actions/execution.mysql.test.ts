@@ -150,11 +150,11 @@ describe.skipIf(!port)('P07 production SQL execution boundary', () => {
       CREATE TABLE roles(id INT PRIMARY KEY,name VARCHAR(64));CREATE TABLE permissions(id INT PRIMARY KEY,code VARCHAR(128));
       CREATE TABLE user_roles(user_id INT,role_id INT,grant_expiry DATETIME NULL);CREATE TABLE role_permissions(role_id INT,permission_id INT);
       CREATE TABLE instance_permissions(user_id INT,instance_id INT,access_level VARCHAR(32),grant_expiry DATETIME NULL);
-      CREATE TABLE servers(id INT PRIMARY KEY);CREATE TABLE network_devices(id INT PRIMARY KEY);CREATE TABLE database_instances(id INT PRIMARY KEY,lifecycle_state VARCHAR(32));
+      CREATE TABLE servers(id INT PRIMARY KEY,lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available');CREATE TABLE network_devices(id INT PRIMARY KEY,lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available');CREATE TABLE database_instances(id INT PRIMARY KEY,lifecycle_state VARCHAR(32));
       CREATE TABLE chat_sessions(session_id VARCHAR(100) PRIMARY KEY);
       INSERT INTO users VALUES(1,'author','disabled','active',1),(2,'reviewer','disabled','active',1);
       INSERT INTO roles VALUES(1,'author'),(2,'reviewer');INSERT INTO user_roles VALUES(1,1,NULL),(2,2,NULL);
-      INSERT INTO servers VALUES(1);INSERT INTO chat_sessions VALUES('p07');`);
+      INSERT INTO servers(id) VALUES(1);INSERT INTO chat_sessions VALUES('p07');`);
     for (const [i, code] of [
       'chat:view',
       'servers:view',
@@ -332,7 +332,7 @@ describe.skipIf(!port)('P07 production SQL execution boundary', () => {
     expect((await store.enqueue(reviewer, next)).state).toBe('queued');
   });
   it('unknown global lock blocks an independently approved different server without consuming it', async () => {
-    await sql('INSERT INTO servers VALUES(2)');
+    await sql('INSERT INTO servers(id) VALUES(2)');
     await sql("INSERT INTO investigation_resources VALUES(?,'server',2,'related')", [ids.investigation]);
     try {
       const e = await queued();

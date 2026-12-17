@@ -159,10 +159,13 @@ export class MysqlNetworkDeviceCollectionStore implements NetworkDeviceCollectio
     await this.pool().execute(
       `INSERT INTO network_device_interfaces
        (device_id, if_index, if_name, if_alias, speed_bps, admin_status, oper_status, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       SELECT d.id, ?, ?, ?, ?, ?, ?, ?
+         FROM network_devices d
+        WHERE d.id = ? AND d.lifecycle_state <> 'deleted'
+       FOR SHARE
        ON DUPLICATE KEY UPDATE if_name = VALUES(if_name), if_alias = VALUES(if_alias), speed_bps = VALUES(speed_bps),
          admin_status = VALUES(admin_status), oper_status = VALUES(oper_status), last_seen_at = VALUES(last_seen_at)`,
-      [id, snapshot.ifIndex, snapshot.name, snapshot.alias ?? null, snapshot.speedBps, snapshot.adminStatus, snapshot.operStatus, observedAt],
+      [snapshot.ifIndex, snapshot.name, snapshot.alias ?? null, snapshot.speedBps, snapshot.adminStatus, snapshot.operStatus, observedAt, id],
     );
   }
 

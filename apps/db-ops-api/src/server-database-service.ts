@@ -597,9 +597,10 @@ class ServerDatabaseService {
         await connection.rollback();
         return { success: false, error: 'SERVER_HAS_INSTANCE_RELATIONS' };
       }
-      // The server row lock is already held. A normal report insert needs a
-      // shared lock on that parent, so it cannot commit until this transaction
-      // ends. Lock matching report rows too, then refuse before soft delete.
+      // The server row lock is already held. Report writers take FOR SHARE on the
+      // same server row before inserting (checking lifecycle_state <> 'deleted'),
+      // so a concurrent report either commits before this lock (and is caught below)
+      // or observes lifecycle_state = 'deleted' after this transaction commits.
       // fk_report_server_restrict remains ON DELETE RESTRICT against raw deletes.
       const [reports] = await connection.execute(
         'SELECT id FROM reports WHERE server_id = ? LIMIT 1 FOR UPDATE',
@@ -632,6 +633,7 @@ class ServerDatabaseService {
         await connection.rollback();
         return { success: false, error: '服务器不存在' };
       }
+      await connection.execute('UPDATE report_configs SET enabled = 0 WHERE server_id = ? AND enabled = 1', [id]);
       await connection.commit();
       return { success: true };
     } catch (error: any) {
