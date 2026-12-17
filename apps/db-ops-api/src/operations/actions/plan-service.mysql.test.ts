@@ -177,7 +177,7 @@ describe.skipIf(!port)('P06 SQL + JWT domain composition', () => {
       CREATE TABLE roles(id INT PRIMARY KEY,name VARCHAR(64));CREATE TABLE permissions(id INT PRIMARY KEY,code VARCHAR(128));
       CREATE TABLE user_roles(user_id INT,role_id INT,grant_expiry DATETIME NULL);CREATE TABLE role_permissions(role_id INT,permission_id INT);
       CREATE TABLE instance_permissions(user_id INT,instance_id INT,access_level VARCHAR(32),grant_expiry DATETIME NULL);
-      CREATE TABLE servers(id INT PRIMARY KEY);CREATE TABLE network_devices(id INT PRIMARY KEY);
+      CREATE TABLE servers(id INT PRIMARY KEY,lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available');CREATE TABLE network_devices(id INT PRIMARY KEY,lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available');
       CREATE TABLE database_instances(id INT PRIMARY KEY,lifecycle_state VARCHAR(32));
       CREATE TABLE chat_sessions(session_id VARCHAR(100) PRIMARY KEY);
       INSERT INTO users VALUES(1,'admin','disabled','active',1),(2,'reviewer','disabled','active',1),(3,'outsider','disabled','active',1);

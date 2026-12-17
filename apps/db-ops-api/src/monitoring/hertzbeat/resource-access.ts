@@ -36,8 +36,8 @@ interface ResourceEndpointRow {
 }
 const endpointQueries = {
   instance: "SELECT host, port, db_type AS type, database_name FROM database_instances WHERE id = ? AND lifecycle_state = 'available'",
-  server: 'SELECT host, port, os_type AS type FROM servers WHERE id = ?',
-  'network-device': 'SELECT host, snmp_port AS port, vendor AS type FROM network_devices WHERE id = ?',
+  server: "SELECT host, port, os_type AS type FROM servers WHERE id = ? AND lifecycle_state = 'available'",
+  'network-device': "SELECT host, snmp_port AS port, vendor AS type FROM network_devices WHERE id = ? AND lifecycle_state = 'available'",
 } as const;
 
 async function readResourceEndpoint(target: ResourceTarget, connection?: ResourceEndpointExecutor): Promise<ResourceEndpointRow | undefined> {

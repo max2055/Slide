@@ -153,6 +153,8 @@ export function publicInstanceDto(instance: Record<string, unknown>) {
 export function publicServerDto(server: Record<string, unknown>) {
   const {
     credential_encrypted,
+    lifecycle_state: _ls, removal_requested_at: _rra, removed_at: _ra,
+    removed_by: _rb, physical_occupancy_slot: _pos,
     hertzbeat_monitor_id: _hmid, hertzbeat_app: _happ, hertzbeat_sync_status: _hst,
     hertzbeat_owner_key: _hok, hertzbeat_monitor_host: _hmh, hertzbeat_monitor_port: _hmp,
     hertzbeat_collection_interval: _hci, hertzbeat_bound_at_ms: _hba, hertzbeat_last_error: _hle,

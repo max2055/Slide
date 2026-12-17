@@ -18,7 +18,7 @@ let created = false;
 try {
   await admin.query(`CREATE DATABASE \`${schema}\``); created = true;
   pool = mysql.createPool({ ...config, database: schema, connectionLimit: 4 });
-  await pool.query('CREATE TABLE network_devices (id BIGINT UNSIGNED PRIMARY KEY) ENGINE=InnoDB');
+  await pool.query("CREATE TABLE network_devices (id BIGINT UNSIGNED PRIMARY KEY, lifecycle_state ENUM('available','deleting','deleted') NOT NULL DEFAULT 'available') ENGINE=InnoDB");
   await pool.query('CREATE TABLE network_device_credentials (device_id BIGINT UNSIGNED NOT NULL, protocol VARCHAR(16) NOT NULL) ENGINE=InnoDB');
   const migrate = async (file: string) => {
     const sql = await readFile(new URL(`../sql/migrations/${file}`, import.meta.url), 'utf8');
@@ -26,7 +26,7 @@ try {
   };
   await migrate('065_persistent_audit_log.sql');
   await migrate('091_network_config_backup_schedule.sql');
-  await pool.query('INSERT INTO network_devices VALUES (7), (8), (9)');
+  await pool.query('INSERT INTO network_devices (id) VALUES (7), (8), (9)');
   await pool.query("INSERT INTO network_device_credentials VALUES (7, 'ssh'), (8, 'ssh'), (9, 'snmpv3')");
   await pool.query(`INSERT INTO network_config_backup_runs (device_id, scheduled_date, status, error_code, finished_at)
     VALUES (9, '2026-09-14', 'running', 'SSH_COMMAND_FAILED', CURRENT_TIMESTAMP)`);

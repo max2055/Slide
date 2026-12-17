@@ -134,7 +134,7 @@ export class MysqlNetworkDeviceCollectionStore implements NetworkDeviceCollectio
 
   async getDevice(id: number): Promise<NetworkDeviceCollectionTarget | null> {
     const [rows] = await this.pool().execute<Array<any>>(
-      'SELECT id, host, snmp_port AS snmpPort, model, os_version AS osVersion, collection_enabled AS collectionEnabled FROM network_devices WHERE id = ? LIMIT 1', [id],
+      "SELECT id, host, snmp_port AS snmpPort, model, os_version AS osVersion, collection_enabled AS collectionEnabled FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1", [id],
     );
     const row = rows[0];
     return row ? { ...row, id: Number(row.id), snmpPort: Number(row.snmpPort), collectionEnabled: Boolean(row.collectionEnabled) } : null;
@@ -142,7 +142,7 @@ export class MysqlNetworkDeviceCollectionStore implements NetworkDeviceCollectio
 
   async getCollectionEnabledDevices(): Promise<NetworkDeviceCollectionTarget[]> {
     const [rows] = await this.pool().execute<Array<any>>(
-      'SELECT id, host, snmp_port AS snmpPort, model, os_version AS osVersion, collection_enabled AS collectionEnabled FROM network_devices WHERE collection_enabled = 1 ORDER BY id',
+      "SELECT id, host, snmp_port AS snmpPort, model, os_version AS osVersion, collection_enabled AS collectionEnabled FROM network_devices WHERE collection_enabled = 1 AND lifecycle_state <> 'deleted' ORDER BY id",
     );
     return rows.map((row) => ({ ...row, id: Number(row.id), snmpPort: Number(row.snmpPort), collectionEnabled: true }));
   }
@@ -159,10 +159,13 @@ export class MysqlNetworkDeviceCollectionStore implements NetworkDeviceCollectio
     await this.pool().execute(
       `INSERT INTO network_device_interfaces
        (device_id, if_index, if_name, if_alias, speed_bps, admin_status, oper_status, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       SELECT d.id, ?, ?, ?, ?, ?, ?, ?
+         FROM network_devices d
+        WHERE d.id = ? AND d.lifecycle_state <> 'deleted'
+       FOR SHARE
        ON DUPLICATE KEY UPDATE if_name = VALUES(if_name), if_alias = VALUES(if_alias), speed_bps = VALUES(speed_bps),
          admin_status = VALUES(admin_status), oper_status = VALUES(oper_status), last_seen_at = VALUES(last_seen_at)`,
-      [id, snapshot.ifIndex, snapshot.name, snapshot.alias ?? null, snapshot.speedBps, snapshot.adminStatus, snapshot.operStatus, observedAt],
+      [snapshot.ifIndex, snapshot.name, snapshot.alias ?? null, snapshot.speedBps, snapshot.adminStatus, snapshot.operStatus, observedAt, id],
     );
   }
 

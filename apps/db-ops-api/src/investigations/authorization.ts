@@ -126,10 +126,9 @@ export class InvestigationAuthorization {
     const tables = { instance: 'database_instances', server: 'servers', network_device: 'network_devices' } as const;
     for (const type of ['instance', 'server', 'network_device'] as const) {
       const ids = [...needed[type]];
-      const predicate = type === 'instance' ? " AND lifecycle_state = 'available'" : '';
       for (let offset = 0; offset < ids.length; offset += 1000) {
         const chunk = ids.slice(offset, offset + 1000);
-        const found = await rows(connection, `SELECT id FROM ${tables[type]} WHERE id IN (${chunk.map(() => '?').join(',')})${predicate} FOR SHARE`, chunk);
+        const found = await rows(connection, `SELECT id FROM ${tables[type]} WHERE id IN (${chunk.map(() => '?').join(',')}) AND lifecycle_state = 'available' FOR SHARE`, chunk);
         for (const row of found) facts.live.add(`${type}:${Number(row.id)}`);
       }
     }
@@ -229,7 +228,7 @@ export class InvestigationAuthorization {
         if (!facts.live.has(`${ref.type}:${ref.id}`)) throw invisible();
       } else {
         const table = ref.type === 'instance' ? 'database_instances' : ref.type === 'server' ? 'servers' : 'network_devices';
-        const found = await rows(connection, `SELECT id FROM ${table} WHERE id = ?${ref.type === 'instance' ? " AND lifecycle_state = 'available'" : ''} FOR SHARE`, [ref.id]);
+        const found = await rows(connection, `SELECT id FROM ${table} WHERE id = ? AND lifecycle_state = 'available' FOR SHARE`, [ref.id]);
         if (!found.length) throw invisible();
       }
     }

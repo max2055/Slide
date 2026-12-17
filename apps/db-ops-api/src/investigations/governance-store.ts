@@ -209,8 +209,7 @@ async function resourceCoverageFacts(c: PoolConnection, ids: Record<keyof typeof
     const configured = ids[type];
     const existing = new Set<number>();
     if (configured.length) {
-      const found = await rows(c, `SELECT id FROM ${RESOURCE_TABLE[type]} WHERE id IN (${configured.map(() => '?').join(',')})`
-        + (type === 'database' ? " AND lifecycle_state = 'available'" : ''), configured);
+      const found = await rows(c, `SELECT id FROM ${RESOURCE_TABLE[type]} WHERE id IN (${configured.map(() => '?').join(',')}) AND lifecycle_state = 'available'`, configured);
       for (const row of found) existing.add(Number(row.id));
     }
     const typePermission = identity.status === 'ready' && hasPermission(new Set(identity.permissions), RESOURCE_PERMISSION[type]);
@@ -553,8 +552,7 @@ export class InvestigationGovernanceStore {
     const keys: string[] = [];
     for (const type of Object.keys(RESOURCE_TABLE) as ResourceType[]) {
       if (!ids[type].length) continue;
-      const existing = await rows(c, `SELECT id FROM ${RESOURCE_TABLE[type]} WHERE id IN (${ids[type].map(() => '?').join(',')})`
-        + (type === 'database' ? " AND lifecycle_state = 'available'" : ''), ids[type]);
+      const existing = await rows(c, `SELECT id FROM ${RESOURCE_TABLE[type]} WHERE id IN (${ids[type].map(() => '?').join(',')}) AND lifecycle_state = 'available'`, ids[type]);
       for (const row of existing) keys.push(`${RESOURCE_KEY_PREFIX[type]}:${Number(row.id)}`);
     }
     if (!keys.length) return false;

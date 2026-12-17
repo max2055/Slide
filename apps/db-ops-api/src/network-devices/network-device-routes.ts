@@ -272,10 +272,11 @@ export async function registerNetworkDeviceRoutes(
     const id = routeId(request);
     if (id === null) return reply.code(400).send({ error: '资源 ID 无效' });
     const query = (request.query ?? {}) as { deleteRemote?: string; forceLocal?: string };
+    const removedBy = Number((request as any).user?.userId) || null;
     const result = await managedInventoryService.deleteNetworkDevice(id, {
       deleteRemote: query.deleteRemote !== 'false',
       forceLocal: query.forceLocal === 'true',
-    });
+    }, (deviceId) => networkDeviceDatabaseService.deleteDevice(deviceId, removedBy));
     if (!result.success) {
       const status = result.statusCode ?? (result.error === '网络设备不存在' ? 404 : result.error === 'NETWORK_DEVICE_HAS_RELATIONS' ? 409 : 400);
       return reply.code(status).send({ error: result.error, ...(result.forceLocalAllowed ? { forceLocalAllowed: true } : {}) });
@@ -302,6 +303,7 @@ export async function registerNetworkDeviceRoutes(
     if (!canReadIdentity(actor(request), { type: 'network_device', id })) return reply.code(403).send({ error: 'RESOURCE_FORBIDDEN' });
     const pool = dbConnection.getPool();
     if (!pool) return reply.code(500).send({ error: '数据库未连接' });
+    if (!await networkDeviceDatabaseService.getDeviceById(id)) return reply.code(404).send({ error: '网络设备不存在' });
     const [rows] = await pool.execute<any[]>(
       `SELECT id, device_id AS deviceId, if_index AS ifIndex, if_name AS ifName, if_alias AS ifAlias, speed_bps AS speedBps, admin_status AS adminStatus, oper_status AS operStatus, last_seen_at AS lastSeenAt
        FROM network_device_interfaces WHERE device_id = ? ORDER BY if_index`, [id]);

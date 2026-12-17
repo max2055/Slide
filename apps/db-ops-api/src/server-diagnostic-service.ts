@@ -517,7 +517,7 @@ class ServerDiagnosticService {
         const pool = dbConnection.getPool();
         if (!pool) return [] as any[];
         const limit = Math.min(Math.max(maxRows, 1), 100);
-        const [rows] = await (pool as any).execute(`SELECT id, host, port, label, os_type, status, last_check_at, collection_enabled FROM servers ORDER BY host LIMIT ${limit}`);
+        const [rows] = await (pool as any).execute(`SELECT id, host, port, label, os_type, status, last_check_at, collection_enabled FROM servers WHERE lifecycle_state <> 'deleted' ORDER BY host LIMIT ${limit}`);
         return rows as any[];
       })()
       : [];

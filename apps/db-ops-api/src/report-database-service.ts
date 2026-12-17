@@ -80,26 +80,50 @@ class ReportDatabaseService {
       throw new Error('数据库未连接');
     }
 
-    try {
-      const [result] = await pool.execute(
-        `INSERT INTO reports
+    const insertSql = `INSERT INTO reports
          (name, type, format, instance_id, server_id, content, data, generated_by, status, server_target_ids)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          data.name,
-          data.type,
-          data.format || 'html',
-          data.instance_id || null,
-          data.server_id || null,
-          data.content || null,
-          data.data ? JSON.stringify(data.data) : null,
-          data.generated_by || null,
-          data.status || 'pending',
-          data.server_target_ids === undefined ? null : JSON.stringify(data.server_target_ids),
-        ]
-      ) as any;
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    const insertValues = [
+      data.name,
+      data.type,
+      data.format || 'html',
+      data.instance_id || null,
+      data.server_id || null,
+      data.content || null,
+      data.data ? JSON.stringify(data.data) : null,
+      data.generated_by || null,
+      data.status || 'pending',
+      data.server_target_ids === undefined ? null : JSON.stringify(data.server_target_ids),
+    ];
 
-      return this.getReportById((result as any).insertId);
+    try {
+      let insertId: number;
+      if (data.server_id != null) {
+        const connection = await pool.getConnection();
+        try {
+          await connection.beginTransaction();
+          const [liveServers] = await connection.execute(
+            "SELECT id FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' FOR SHARE",
+            [data.server_id],
+          ) as any;
+          if (!Array.isArray(liveServers) || liveServers.length === 0) {
+            throw new Error(`REPORT_SERVER_NOT_FOUND:${data.server_id}`);
+          }
+          const [result] = await connection.execute(insertSql, insertValues) as any;
+          insertId = Number(result.insertId);
+          await connection.commit();
+        } catch (innerError) {
+          await connection.rollback().catch(() => undefined);
+          throw innerError;
+        } finally {
+          connection.release();
+        }
+      } else {
+        const [result] = await pool.execute(insertSql, insertValues) as any;
+        insertId = Number(result.insertId);
+      }
+
+      return this.getReportById(insertId);
     } catch (error: any) {
       console.error('创建报表记录失败:', error);
       throw error;

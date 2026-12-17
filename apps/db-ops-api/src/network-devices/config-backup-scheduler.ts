@@ -55,14 +55,18 @@ export class MysqlBackupScheduleStore implements BackupScheduleStore {
     };
   }
   async save(deviceId: number, input: BackupScheduleInput): Promise<void> {
-    await this.pool().execute(`INSERT INTO network_config_backup_schedules (device_id, enabled, daily_time) VALUES (?, ?, ?)
-      ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), daily_time = VALUES(daily_time)`, [deviceId, input.enabled ? 1 : 0, input.dailyTime]);
+    await this.pool().execute(
+      `INSERT INTO network_config_backup_schedules (device_id, enabled, daily_time)
+       SELECT d.id, ?, ? FROM network_devices d WHERE d.id = ? AND d.lifecycle_state <> 'deleted' FOR SHARE
+       ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), daily_time = VALUES(daily_time)`,
+      [input.enabled ? 1 : 0, input.dailyTime, deviceId],
+    );
   }
   async targets(): Promise<BackupTarget[]> {
     const [rows] = await this.pool().execute<Array<{ id: number; daily_time: string }>>(`
       SELECT d.id, COALESCE(s.daily_time, '00:00') AS daily_time FROM network_devices d
       LEFT JOIN network_config_backup_schedules s ON s.device_id = d.id
-      WHERE COALESCE(s.enabled, 1) = 1
+      WHERE d.lifecycle_state <> 'deleted' AND COALESCE(s.enabled, 1) = 1
       AND EXISTS (SELECT 1 FROM network_device_credentials c WHERE c.device_id = d.id AND c.protocol = 'ssh')`);
     return rows.map(row => ({ deviceId: row.id, dailyTime: row.daily_time, enabled: true }));
   }
@@ -72,7 +76,7 @@ export class MysqlBackupScheduleStore implements BackupScheduleStore {
       INSERT IGNORE INTO network_config_backup_runs (device_id, scheduled_date, status)
       SELECT d.id, ?, 'running' FROM network_devices d
       LEFT JOIN network_config_backup_schedules s ON s.device_id = d.id
-      WHERE d.id = ? AND COALESCE(s.enabled, 1) = 1 AND COALESCE(s.daily_time, '00:00') = ?
+      WHERE d.id = ? AND d.lifecycle_state <> 'deleted' AND COALESCE(s.enabled, 1) = 1 AND COALESCE(s.daily_time, '00:00') = ?
       AND EXISTS (SELECT 1 FROM network_device_credentials c WHERE c.device_id = d.id AND c.protocol = 'ssh')`,
     [date, target.deviceId, target.dailyTime]);
     return result.affectedRows === 1;

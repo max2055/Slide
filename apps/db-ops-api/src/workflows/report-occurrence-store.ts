@@ -115,6 +115,15 @@ export class MysqlReportOccurrenceStore implements ReportOccurrenceStore {
       const saved = await this.report(connection, row.staged_report_id);
       if (saved?.status === 'completed') return saved;
       if (row.staged_report_id && !saved) throw new Error('REPORT_OCCURRENCE_CONTENT_MISSING');
+      if (data.server_id != null) {
+        const [liveServers] = await connection.execute<any[]>(
+          "SELECT id FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' FOR SHARE",
+          [data.server_id],
+        );
+        if (!Array.isArray(liveServers) || liveServers.length === 0) {
+          throw new Error(`REPORT_SERVER_NOT_FOUND:${data.server_id}`);
+        }
+      }
       const values = [data.name, data.type, data.format ?? 'html', data.instance_id ?? null, data.server_id ?? null,
         data.content ?? null, data.data == null ? null : JSON.stringify(data.data), data.generated_by ?? null, data.status ?? 'pending'];
       let id = saved?.id;

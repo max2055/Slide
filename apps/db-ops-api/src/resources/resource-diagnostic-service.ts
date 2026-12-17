@@ -968,7 +968,7 @@ export async function readHertzBeatBindingStates(
         if (!q.ids.length) continue;
         const placeholders = q.ids.map(() => '?').join(',');
         const [rows] = await pool.execute<any[]>(
-          `SELECT id, hertzbeat_sync_status, hertzbeat_monitor_id FROM ${q.table} WHERE id IN (${placeholders})`,
+          `SELECT id, hertzbeat_sync_status, hertzbeat_monitor_id FROM ${q.table} WHERE id IN (${placeholders}) AND lifecycle_state <> 'deleted'`,
           q.ids,
         );
         for (const row of rows) {

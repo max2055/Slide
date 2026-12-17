@@ -69,7 +69,7 @@ function resourceVisibility(ceiling: ActorContext, current: ActorContext): { sql
       }
     }
     const table = type === 'instance' ? 'database_instances' : type === 'server' ? 'servers' : 'network_devices';
-    terms.push(`EXISTS(SELECT 1 FROM ${table} target WHERE target.id=r.resource_id${type === 'instance' ? " AND target.lifecycle_state='available'" : ''})`);
+    terms.push(`EXISTS(SELECT 1 FROM ${table} target WHERE target.id=r.resource_id AND target.lifecycle_state='available')`);
     predicates.push(`(${terms.join(' AND ')})`);
   }
   return {sql: predicates.join(' OR '),values};

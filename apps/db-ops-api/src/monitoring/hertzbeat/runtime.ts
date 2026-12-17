@@ -110,14 +110,14 @@ export async function loadResourceBindings(
       `SELECT id, host, port, hertzbeat_monitor_id, hertzbeat_app,
               hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_bound_at_ms
          FROM servers
-        WHERE hertzbeat_monitor_id IS NOT NULL AND hertzbeat_sync_status <> 'none'
+        WHERE lifecycle_state <> 'deleted' AND hertzbeat_monitor_id IS NOT NULL AND hertzbeat_sync_status <> 'none'
         ORDER BY id`,
     ),
     executor.execute(
       `SELECT id, host, snmp_port AS port, hertzbeat_monitor_id, hertzbeat_app,
               hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_bound_at_ms
          FROM network_devices
-        WHERE hertzbeat_monitor_id IS NOT NULL AND hertzbeat_sync_status <> 'none'
+        WHERE lifecycle_state <> 'deleted' AND hertzbeat_monitor_id IS NOT NULL AND hertzbeat_sync_status <> 'none'
         ORDER BY id`,
     ),
   ]);
@@ -151,8 +151,8 @@ export async function lazyMarkRemoteMissing(pool: Pool | null, monitorId: number
   try {
     const tables = [
       { table: 'database_instances', kind: 'instance', extra: " AND lifecycle_state <> 'deleted'" },
-      { table: 'servers', kind: 'server', extra: '' },
-      { table: 'network_devices', kind: 'network_device', extra: '' },
+      { table: 'servers', kind: 'server', extra: " AND lifecycle_state <> 'deleted'" },
+      { table: 'network_devices', kind: 'network_device', extra: " AND lifecycle_state <> 'deleted'" },
     ] as const;
     for (const entry of tables) {
       const [res] = await pool.execute(

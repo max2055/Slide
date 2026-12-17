@@ -95,7 +95,7 @@ function createMemoryPool() {
       if (failDriver) {
         throw driverError('ER_NO_SUCH_TABLE', 1146, "Table 'max371.servers' doesn't exist; marker max371-driver-secret");
       }
-      const assignments = sql.slice('UPDATE servers SET '.length).replace(/ WHERE id = \?$/, '').split(', ');
+      const assignments = sql.slice('UPDATE servers SET '.length).replace(/ WHERE id = \?(?: AND lifecycle_state <> 'deleted')?$/, '').split(', ');
       const id = Number(values[values.length - 1]);
       const row = table.find(item => item.id === id);
       if (!row) return [{ affectedRows: 0 }, []];
@@ -408,7 +408,7 @@ function createLifecyclePool() {
       }
       if (!sql.startsWith('UPDATE servers SET ')) throw new Error(`unexpected sql ${sql}`);
       if (failStatement) throw driverError('ER_NO_SUCH_TABLE', 1146, 'max371-r1-statement');
-      const assignments = sql.slice('UPDATE servers SET '.length).replace(/ WHERE id = \?$/, '').split(', ');
+      const assignments = sql.slice('UPDATE servers SET '.length).replace(/ WHERE id = \?(?: AND lifecycle_state <> 'deleted')?$/, '').split(', ');
       const id = Number(values[values.length - 1]);
       const row = table.find(item => item.id === id);
       if (!row) return [{ affectedRows: 0 }, []];
@@ -737,18 +737,19 @@ describe.skipIf(!realMysql)('MAX-371 real mysql3308 server edit', () => {
     });
     expect(duplicateCreate.success).toBe(false);
     expect(duplicateCreate.error).not.toContain('uq_host_port');
+    expect(duplicateCreate.error).not.toContain('uk_server_physical_occupancy');
     expect(duplicateCreate.error).not.toContain('Duplicate entry');
 
     const conflict = await servers.updateServer(moving, { host: '192.0.2.72', port: 22, label: 'lost' });
     expect(conflict).toEqual({ success: false, error: SERVER_ADDRESS_ALREADY_MANAGED });
-    assertNoDriverLeak(conflict, ['uq_host_port', 'Duplicate entry', 'ER_DUP_ENTRY']);
+    assertNoDriverLeak(conflict, ['uq_host_port', 'uk_server_physical_occupancy', 'Duplicate entry', 'ER_DUP_ENTRY']);
     expect(await read(moving)).toMatchObject({ host: '192.0.2.73', label: 'moving' });
     expect((await read(kept)).label).toBe('kept');
 
     currentUser = { permissions: ['servers:manage'], username: 'max371-manager' };
     const httpConflict = await put(moving, { host: '192.0.2.74', port: 22 });
     expect(httpConflict).toMatchObject({ status: 400, body: { error: SERVER_ADDRESS_ALREADY_MANAGED } });
-    assertNoDriverLeak(httpConflict.body, ['uq_host_port', 'Duplicate entry']);
+    assertNoDriverLeak(httpConflict.body, ['uq_host_port', 'uk_server_physical_occupancy', 'Duplicate entry']);
     currentUser = { permissions: ['servers:view'] };
     expect((await put(moving, { label: 'nope' })).status).toBe(403);
     expect((await read(moving)).label).toBe('moving');

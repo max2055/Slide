@@ -98,7 +98,7 @@ export class RegisteredActionEnvironment implements ActionEnvironment {
       || content.rollback.capability !== 'none' || content.risk !== 'medium'
       || content.preconditions.length !== 1 || content.preconditions[0].kind !== 'target_config_hash'
       || content.preconditions[0].expected !== operationsContentHash(target)) throw invalid();
-    const [server] = await planRows(c, 'SELECT id,host,port,host_key_fingerprint FROM servers WHERE id=? FOR SHARE', [target.serverId]);
+    const [server] = await planRows(c, "SELECT id,host,port,host_key_fingerprint FROM servers WHERE id=? AND lifecycle_state = 'available' FOR SHARE", [target.serverId]);
     if (!server || server.host !== target.host || Number(server.port) !== target.port
       || server.host_key_fingerprint !== target.hostFingerprint) throw invalid();
     let observation: TbInfer<typeof inspectionSchema>;

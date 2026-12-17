@@ -340,7 +340,7 @@ export class ManagedInventoryService {
     }
     if (!sets.length) return;
     values.push(id);
-    await pool.execute(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ?`, values);
+    await pool.execute(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ? AND lifecycle_state <> 'deleted'`, values);
   }
 
   private async setSyncColumns(
@@ -368,10 +368,10 @@ export class ManagedInventoryService {
     values.push(id);
     if (patch.expectedMonitorId !== undefined) {
       values.push(patch.expectedMonitorId);
-      await pool.execute(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ? AND hertzbeat_monitor_id = ?`, values);
+      await pool.execute(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ? AND hertzbeat_monitor_id = ? AND lifecycle_state <> 'deleted'`, values);
       return;
     }
-    await pool.execute(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ?`, values);
+    await pool.execute(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ? AND lifecycle_state <> 'deleted'`, values);
   }
 
   private async readSnmpCredentialsSafe(deviceId: number): Promise<NetworkDeviceCredentials | null> {
@@ -830,7 +830,7 @@ export class ManagedInventoryService {
     const runtime = await this.resolveDbRuntime();
     if (overrides.hasOverrideChange) {
       if (overrides.monitorHost) {
-        const [[devCheck]] = await pool.execute<RowDataPacket[]>('SELECT snmp_port FROM network_devices WHERE id = ? LIMIT 1', [id]);
+        const [[devCheck]] = await pool.execute<RowDataPacket[]>("SELECT snmp_port FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1", [id]);
         const portCheck = overrides.monitorPort ?? (devCheck ? Number(devCheck.snmp_port) : 161);
         try {
           await this.validateMonitorHost('network-device', overrides.monitorHost, portCheck, runtime?.allowedMonitorHosts ?? []);
@@ -844,7 +844,7 @@ export class ManagedInventoryService {
     if (!runtime) return { synced: false, syncStatus: 'none' };
 
     return this.mutex.runExclusive([`resource:network-device:${id}`], async () => {
-      const [[row]] = await pool.execute<RowDataPacket[]>('SELECT * FROM network_devices WHERE id = ? LIMIT 1', [id]);
+      const [[row]] = await pool.execute<RowDataPacket[]>("SELECT * FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1", [id]);
       if (!row) return { synced: false, syncStatus: 'none' };
       if (row.hertzbeat_monitor_id != null || (row.hertzbeat_sync_status && row.hertzbeat_sync_status !== 'none')) {
         return {
@@ -887,12 +887,12 @@ export class ManagedInventoryService {
     if (!pool) return { synced: false, syncStatus: 'none' };
     const runtime = await this.resolveDbRuntime();
     for (let attempt = 0; attempt < 2; attempt++) {
-      const [[before]] = await pool.execute<RowDataPacket[]>('SELECT * FROM network_devices WHERE id = ? LIMIT 1', [id]);
+      const [[before]] = await pool.execute<RowDataPacket[]>("SELECT * FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1", [id]);
       if (!before) return { synced: false, syncStatus: 'none' };
       const peekMonitorId = before.hertzbeat_monitor_id != null ? Number(before.hertzbeat_monitor_id) : null;
       const locks = peekMonitorId ? [`monitor:${peekMonitorId}`, `resource:network-device:${id}`] : [`resource:network-device:${id}`];
       const outcome = await this.mutex.runExclusive<SyncOutcome | 'retry'>(locks, async () => {
-        const [[row]] = await pool.execute<RowDataPacket[]>('SELECT * FROM network_devices WHERE id = ? LIMIT 1', [id]);
+        const [[row]] = await pool.execute<RowDataPacket[]>("SELECT * FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1", [id]);
         if (!row) return { synced: false, syncStatus: 'none' };
         const currentMonitorId = row.hertzbeat_monitor_id != null ? Number(row.hertzbeat_monitor_id) : null;
         if (currentMonitorId !== null && currentMonitorId !== peekMonitorId) return 'retry';
@@ -1083,14 +1083,14 @@ export class ManagedInventoryService {
     const pool = this.requirePool();
     for (let attempt = 0; attempt < 2; attempt++) {
       const [[peek]] = await pool.execute<RowDataPacket[]>(
-        'SELECT id, hertzbeat_monitor_id FROM servers WHERE id = ? LIMIT 1',
+        "SELECT id, hertzbeat_monitor_id FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1",
         [id],
       );
       const peekMonitorId = peek?.hertzbeat_monitor_id != null ? Number(peek.hertzbeat_monitor_id) : null;
       const locks = peekMonitorId ? [`monitor:${peekMonitorId}`, `resource:server:${id}`] : [`resource:server:${id}`];
       const outcome = await this.mutex.runExclusive<DeleteOutcome | 'retry'>(locks, async () => {
         const [[row]] = await pool.execute<RowDataPacket[]>(
-          'SELECT id, hertzbeat_monitor_id FROM servers WHERE id = ? LIMIT 1',
+          "SELECT id, hertzbeat_monitor_id FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1",
           [id],
         );
         if (!row) return { success: false, statusCode: 400, error: '服务器不存在' };
@@ -1137,14 +1137,14 @@ export class ManagedInventoryService {
     const pool = this.requirePool();
     for (let attempt = 0; attempt < 2; attempt++) {
       const [[peek]] = await pool.execute<RowDataPacket[]>(
-        'SELECT id, hertzbeat_monitor_id FROM network_devices WHERE id = ? LIMIT 1',
+        "SELECT id, hertzbeat_monitor_id FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1",
         [id],
       );
       const peekMonitorId = peek?.hertzbeat_monitor_id != null ? Number(peek.hertzbeat_monitor_id) : null;
       const locks = peekMonitorId ? [`monitor:${peekMonitorId}`, `resource:network-device:${id}`] : [`resource:network-device:${id}`];
       const outcome = await this.mutex.runExclusive<DeleteOutcome | 'retry'>(locks, async () => {
         const [[row]] = await pool.execute<RowDataPacket[]>(
-          'SELECT id, hertzbeat_monitor_id FROM network_devices WHERE id = ? LIMIT 1',
+          "SELECT id, hertzbeat_monitor_id FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1",
           [id],
         );
         if (!row) return { success: false, statusCode: 404, error: '网络设备不存在' };
@@ -1213,9 +1213,9 @@ export class ManagedInventoryService {
     const [rows] = await executor.execute<RowDataPacket[]>(
       `SELECT 1 AS hit FROM database_instances WHERE hertzbeat_monitor_id = ? AND lifecycle_state <> 'deleted'
        UNION ALL
-       SELECT 1 AS hit FROM servers WHERE hertzbeat_monitor_id = ?
+       SELECT 1 AS hit FROM servers WHERE hertzbeat_monitor_id = ? AND lifecycle_state <> 'deleted'
        UNION ALL
-       SELECT 1 AS hit FROM network_devices WHERE hertzbeat_monitor_id = ?
+       SELECT 1 AS hit FROM network_devices WHERE hertzbeat_monitor_id = ? AND lifecycle_state <> 'deleted'
        LIMIT 1`,
       [monitorId, monitorId, monitorId],
     );
@@ -1242,9 +1242,9 @@ export class ManagedInventoryService {
     const [boundRows] = await pool.execute<RowDataPacket[]>(
       `SELECT hertzbeat_monitor_id AS mid FROM database_instances WHERE hertzbeat_monitor_id IS NOT NULL AND lifecycle_state <> 'deleted'
        UNION
-       SELECT hertzbeat_monitor_id AS mid FROM servers WHERE hertzbeat_monitor_id IS NOT NULL
+       SELECT hertzbeat_monitor_id AS mid FROM servers WHERE hertzbeat_monitor_id IS NOT NULL AND lifecycle_state <> 'deleted'
        UNION
-       SELECT hertzbeat_monitor_id AS mid FROM network_devices WHERE hertzbeat_monitor_id IS NOT NULL`,
+       SELECT hertzbeat_monitor_id AS mid FROM network_devices WHERE hertzbeat_monitor_id IS NOT NULL AND lifecycle_state <> 'deleted'`,
     );
     const boundIds = new Set(boundRows.map((r) => Number(r.mid)));
 
@@ -1253,10 +1253,10 @@ export class ManagedInventoryService {
         "SELECT id, name, host, port FROM database_instances WHERE lifecycle_state = 'available' AND hertzbeat_monitor_id IS NULL",
       ).then(([r]) => r) : Promise.resolve([]),
       allowSrv ? pool.execute<RowDataPacket[]>(
-        'SELECT id, COALESCE(label, host) AS name, host, port FROM servers WHERE hertzbeat_monitor_id IS NULL',
+        "SELECT id, COALESCE(label, host) AS name, host, port FROM servers WHERE lifecycle_state = 'available' AND hertzbeat_monitor_id IS NULL",
       ).then(([r]) => r) : Promise.resolve([]),
       allowNet ? pool.execute<RowDataPacket[]>(
-        'SELECT id, name, host, snmp_port AS port FROM network_devices WHERE hertzbeat_monitor_id IS NULL',
+        "SELECT id, name, host, snmp_port AS port FROM network_devices WHERE lifecycle_state = 'available' AND hertzbeat_monitor_id IS NULL",
       ).then(([r]) => r) : Promise.resolve([]),
     ]);
 
@@ -1391,7 +1391,7 @@ export class ManagedInventoryService {
         }
       } else {
         const peekTable = tableForKind(info.resourceKind);
-        const peekExtra = info.resourceKind === 'instance' ? " AND lifecycle_state = 'available'" : '';
+        const peekExtra = " AND lifecycle_state = 'available'";
         const peekPortCol = info.resourceKind === 'network-device' ? 'snmp_port' : 'port';
         const [[peekTarget]] = await pool.execute<RowDataPacket[]>(
           `SELECT host, ${peekPortCol} AS port FROM ${peekTable} WHERE id = ?${peekExtra} LIMIT 1`,
@@ -1490,7 +1490,7 @@ export class ManagedInventoryService {
         } else {
           resourceId = input.resourceId!;
           const table = tableForKind(info.resourceKind);
-          const extra = info.resourceKind === 'instance' ? " AND lifecycle_state = 'available'" : '';
+          const extra = " AND lifecycle_state = 'available'";
           const [[target]] = await conn.execute<RowDataPacket[]>(
             `SELECT * FROM ${table} WHERE id = ?${extra} FOR UPDATE`,
             [resourceId],
@@ -1575,7 +1575,7 @@ export class ManagedInventoryService {
     if (!runtime) throw new InventoryActionError(409, 'HERTZBEAT_NOT_ENABLED');
     const pool = this.requirePool();
     const table = tableForKind(kind);
-    const extra = kind === 'instance' ? " AND lifecycle_state = 'available'" : '';
+    const extra = " AND lifecycle_state = 'available'";
 
     type ProbeDecision =
       | { action: 'done'; result: SyncOutcome & { taskStatus?: 'up' | 'down' | 'paused' | 'unknown' } }
@@ -1644,7 +1644,7 @@ export class ManagedInventoryService {
     if (!runtime) throw new InventoryActionError(409, 'HERTZBEAT_NOT_ENABLED');
     const pool = this.requirePool();
     const table = tableForKind(kind);
-    const extra = kind === 'instance' ? " AND lifecycle_state = 'available'" : '';
+    const extra = " AND lifecycle_state = 'available'";
 
     return this.mutex.runExclusive([`resource:${kind}:${id}`], async () => {
       const [[row]] = await pool.execute<RowDataPacket[]>(`SELECT * FROM ${table} WHERE id = ?${extra} LIMIT 1`, [id]);

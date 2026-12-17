@@ -30,14 +30,15 @@ const deleteMethod = serviceSource.slice(serviceSource.indexOf('async deleteServ
 describe('MAX-368 server deletion keeps historical reports', () => {
   it('checks reports inside the server lock and leaves the runs_on guard ahead of delete', () => {
     expect(deleteMethod).toContain('beginTransaction()');
-    expect(deleteMethod).toMatch(/SELECT id FROM servers WHERE id = \? FOR UPDATE/);
+    expect(deleteMethod).toMatch(/SELECT id FROM servers WHERE id = \? AND lifecycle_state <> 'deleted' FOR UPDATE/);
     expect(deleteMethod).toContain("relation_type = 'runs_on'");
     expect(deleteMethod).toContain('SELECT id FROM reports WHERE server_id = ? LIMIT 1 FOR UPDATE');
     expect(deleteMethod).toContain('SERVER_HAS_HISTORICAL_REPORTS');
     expect(deleteMethod).toContain('ER_ROW_IS_REFERENCED_2');
     const relationAt = deleteMethod.indexOf("relation_type = 'runs_on'");
     const reportAt = deleteMethod.indexOf('SELECT id FROM reports WHERE server_id = ? LIMIT 1 FOR UPDATE');
-    const deleteAt = deleteMethod.indexOf('DELETE FROM servers WHERE id = ?');
+    const deleteAt = deleteMethod.indexOf("UPDATE servers");
+    expect(deleteMethod).toContain("lifecycle_state = 'deleted'");
     expect(relationAt).toBeGreaterThan(-1);
     expect(relationAt).toBeLessThan(reportAt);
     expect(reportAt).toBeLessThan(deleteAt);
@@ -298,8 +299,10 @@ describe.skipIf(!realMysql)('MAX-368 real delete service on isolated mysql3308',
     const removed = await callDelete(endedId, { permissions: ['servers:manage'] });
     expect(removed.status).toBe(200);
     expect(await servers.deleteServer(endedId)).toEqual({ success: false, error: '服务器不存在' });
-    const [endedLeft] = await pool.query<RowDataPacket[]>('SELECT id FROM servers WHERE id = ?', [endedId]);
-    expect(endedLeft).toHaveLength(0);
+    const [endedLeft] = await pool.query<RowDataPacket[]>('SELECT id, lifecycle_state, removed_at FROM servers WHERE id = ?', [endedId]);
+    expect(endedLeft).toHaveLength(1);
+    expect(endedLeft[0].lifecycle_state).toBe('deleted');
+    expect(endedLeft[0].removed_at).not.toBeNull();
     evidence.no_report_delete = { active_relation: 'SERVER_HAS_INSTANCE_RELATIONS', ended_relation_deleted: true, repeat: '服务器不存在' };
   });
 
@@ -440,7 +443,8 @@ describe.skipIf(!realMysql)('MAX-368 real delete service on isolated mysql3308',
       'SERVER_HAS_HISTORICAL_REPORTS', 'SERVER_HISTORICAL_REPORT_DELETE_ERROR',
       route,
     )(app, verifyToken, requirePermission, servers, {
-      deleteServer: (serverId: number) => servers.deleteServer(serverId),
+      deleteServer: (serverId: number, _opts?: unknown, deleteLocal?: (id: number) => ReturnType<typeof servers.deleteServer>) =>
+        (deleteLocal ? deleteLocal(serverId) : servers.deleteServer(serverId)),
     }, SERVER_HAS_HISTORICAL_REPORTS, SERVER_HISTORICAL_REPORT_DELETE_ERROR);
     try {
       const response = await app.inject({ method: 'DELETE', url: `/api/servers/${id}` });

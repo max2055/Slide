@@ -146,7 +146,7 @@ export class AttentionStore {
           terms.push(ids.length ? `r.resource_id IN (${ids.map(() => '?').join(',')})` : 'FALSE'); scopeValues.push(...ids);
         }
       }
-      terms.push(`EXISTS(SELECT 1 FROM ${table} target WHERE target.id=r.resource_id${type === 'instance' ? " AND target.lifecycle_state='available'" : ''})`);
+      terms.push(`EXISTS(SELECT 1 FROM ${table} target WHERE target.id=r.resource_id AND target.lifecycle_state='available')`);
       scopeTerms.push(`(${terms.join(' AND ')})`);
     }
     const memberAllowed = [actor, current].every(a => hasPermission(new Set(a.permissions), 'chat:view'));

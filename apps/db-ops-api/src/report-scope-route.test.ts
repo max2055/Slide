@@ -179,9 +179,10 @@ it('preserves explicit nulls and omitted targets when editing a report plan', as
   const app = Fastify();
   new Function('fastify', 'verifyToken', 'requirePermission', 'reportConfigService', 'getReportAccessScope',
     'hasInstanceAccess', 'canReadResource', 'assertReportTarget', 'notificationDatabaseService', 'InvalidReportCronError',
-    'ReportConfigTargetConflictError', code)(
+    'ReportConfigTargetConflictError', 'serverDatabaseService', code)(
     app, async (req: any) => { req.user = actor; }, requirePermission, service, getReportAccessScope,
     hasInstanceAccess, canReadResource, assertReportTarget, {}, InvalidReportCronError, ReportConfigTargetConflictError,
+    { getServerById: async (id: number) => (id === 9 ? { id: 9 } : null) },
   );
   const edit = (payload: object) => app.inject({ method: 'PUT', url: '/api/reports/configs/12', payload });
   const scope = { instanceIds: [4], serverIds: [9] };
@@ -193,6 +194,10 @@ it('preserves explicit nulls and omitted targets when editing a report plan', as
     expect(service.updateConfig).toHaveBeenLastCalledWith(12, expect.objectContaining({ instance_id: undefined, server_id: undefined }), scope, original);
     expect((await edit({ type: 'server_health', instance_id: null, server_id: 9 })).statusCode).toBe(200);
     expect(service.updateConfig).toHaveBeenLastCalledWith(12, expect.objectContaining({ instance_id: null, server_id: 9 }), scope, original);
+    // Reject soft-deleted/missing server inside actor's resourceBoundary.
+    actor.resourceBoundary.serverIds.push(11);
+    expect((await edit({ type: 'server_health', instance_id: null, server_id: 11 })).statusCode).toBe(404);
+    actor.resourceBoundary.serverIds.pop();
     expect((await edit({ type: 'server_health', instance_id: null, server_id: 10 })).statusCode).toBe(403);
     expect((await edit({ instance_id: 5, server_id: null })).statusCode).toBe(403);
     expect((await edit({ instance_id: null, server_id: null })).statusCode).toBe(400);
@@ -241,9 +246,10 @@ it.each([{ type: 'capacity' }, { instance_id: 5 }])('rejects stale partial updat
   const app = Fastify();
   new Function('fastify', 'verifyToken', 'requirePermission', 'reportConfigService', 'getReportAccessScope',
     'hasInstanceAccess', 'canReadResource', 'assertReportTarget', 'notificationDatabaseService', 'InvalidReportCronError',
-    'ReportConfigTargetConflictError', code)(
+    'ReportConfigTargetConflictError', 'serverDatabaseService', code)(
     app, async (req: any) => { req.user = actor; }, requirePermission, reportConfigService, getReportAccessScope,
     hasInstanceAccess, canReadResource, assertReportTarget, {}, InvalidReportCronError, ReportConfigTargetConflictError,
+    { getServerById: async (id: number) => (id === 9 ? { id: 9 } : null) },
   );
   const edit = (payload: object) => app.inject({ method: 'PUT', url: '/api/reports/configs/12', payload });
   try {

@@ -666,7 +666,7 @@ export class NetworkDevicesPage extends LitElement {
     const monitorId = device.hertzbeat?.monitorId ?? null;
     const isAdopted = device.hertzbeat?.ownership === 'adopted';
     return html`<app-dialog .open=${true} size="sm" title="确认删除网络设备" .closeOnOverlay=${false} @app-dialog-close=${this.closeDeleteDialog}>
-      <p>确定物理删除“${device.label || device.name}”吗？若仍有关联资源将被阻止；删除后不可撤销。</p>
+      <p>确定删除“${device.label || device.name}”吗？若仍有关联资源将被阻止；历史告警、配置备份与报表将保留，地址可重新纳管。</p>
       ${monitorId !== null ? html`
         <label class="hb-delete-option">
           <input type="checkbox" .checked=${this.deleteRemote} ?disabled=${this.deleting}

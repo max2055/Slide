@@ -225,5 +225,15 @@ describe('assertSchemaInvariants', () => {
     };
 
     await expect(assertSchemaInvariants(pool)).rejects.toThrow('missing network_device_observations.idx_network_device_observation_latest');
+
+    // Post-189: once network_devices.lifecycle_state is present, require uk_network_device_physical_occupancy.
+    networkColumns.push({ table_name: 'network_devices', column_name: 'lifecycle_state' });
+    indexes.push(
+      { table_name: 'network_device_observations', index_name: 'idx_network_device_observation_latest' },
+      { table_name: 'network_device_observations', index_name: 'idx_network_device_observation_time' },
+    );
+    await expect(assertSchemaInvariants(pool)).rejects.toThrow('missing network_devices.uk_network_device_physical_occupancy');
+    indexes.push({ table_name: 'network_devices', index_name: 'uk_network_device_physical_occupancy' });
+    await expect(assertSchemaInvariants(pool)).resolves.toBeUndefined();
   });
 });

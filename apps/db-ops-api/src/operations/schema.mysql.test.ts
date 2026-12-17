@@ -27,13 +27,13 @@ describe.skipIf(!port)('operations draft schema / real MySQL', () => {
       'CREATE TABLE role_permissions (role_id INT, permission_id INT)',
       'CREATE TABLE instance_permissions (user_id INT, instance_id INT, access_level VARCHAR(32), grant_expiry DATETIME NULL)',
       "CREATE TABLE database_instances (id INT PRIMARY KEY, lifecycle_state VARCHAR(32) DEFAULT 'available')",
-      'CREATE TABLE servers (id INT PRIMARY KEY)', 'CREATE TABLE network_devices (id INT PRIMARY KEY)',
+      "CREATE TABLE servers (id INT PRIMARY KEY, lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available')", "CREATE TABLE network_devices (id INT PRIMARY KEY, lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available')",
       "INSERT INTO users VALUES (1,'author','disabled','active',1),(2,'reviewer','disabled','active',1)",
       "INSERT INTO roles VALUES (1,'p01-reviewer')", 'INSERT INTO user_roles VALUES (1,1,NULL),(2,1,NULL)',
       "INSERT INTO permissions VALUES (1,'instance:view'),(2,'instance:manage'),(3,'servers:view'),(4,'servers:manage')",
       'INSERT INTO role_permissions VALUES (1,1),(1,2),(1,3),(1,4)',
       "INSERT INTO instance_permissions VALUES (1,1,'read-write',NULL),(2,1,'read-write',NULL)",
-      'INSERT INTO database_instances(id) VALUES(1)', 'INSERT INTO servers VALUES(1)',
+      'INSERT INTO database_instances(id) VALUES(1)', 'INSERT INTO servers(id) VALUES(1)',
     ]) await db.query(sql);
     for (const [i, code] of Object.values(OPERATIONS_PERMISSIONS).entries()) {
       await db.execute('INSERT INTO permissions VALUES (?, ?)', [i + 10, code]);

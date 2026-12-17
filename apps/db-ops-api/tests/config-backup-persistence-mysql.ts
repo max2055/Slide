@@ -30,7 +30,7 @@ try {
   await admin.query(`CREATE DATABASE \`${schema}\``); created = true;
   pool = mysql.createPool({ ...config, database: schema, connectionLimit: 2 });
   await pool.query('CREATE TABLE users (id INT UNSIGNED PRIMARY KEY) ENGINE=InnoDB');
-  await pool.query('CREATE TABLE network_devices (id BIGINT UNSIGNED PRIMARY KEY) ENGINE=InnoDB');
+  await pool.query("CREATE TABLE network_devices (id BIGINT UNSIGNED PRIMARY KEY, lifecycle_state ENUM('available','deleting','deleted') NOT NULL DEFAULT 'available') ENGINE=InnoDB");
   await pool.query('CREATE TABLE network_device_credentials (device_id BIGINT UNSIGNED NOT NULL, protocol VARCHAR(16) NOT NULL) ENGINE=InnoDB');
   const foundation = await readFile(new URL('../sql/migrations/070_network_device_resource_foundation.sql', import.meta.url), 'utf8');
   const backupTable = splitSqlStatements(foundation).find(sql => sql.startsWith('CREATE TABLE IF NOT EXISTS `network_device_config_backups`'));
@@ -40,7 +40,7 @@ try {
     const sql = await readFile(new URL(`../sql/migrations/${file}`, import.meta.url), 'utf8');
     for (const statement of splitSqlStatements(sql)) await pool.query(statement);
   }
-  await pool.query('INSERT INTO network_devices VALUES (7)');
+  await pool.query('INSERT INTO network_devices (id) VALUES (7)');
   await pool.query("INSERT INTO network_device_credentials VALUES (7, 'ssh')");
 
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs1', format: 'pem' }, publicKeyEncoding: { type: 'pkcs1', format: 'pem' } });

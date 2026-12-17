@@ -216,7 +216,7 @@ export class ConsistencyChecker {
     const [servers] = await this.execute(pool, `
       SELECT s.id
       FROM servers s
-      WHERE s.collection_enabled = 1
+      WHERE s.collection_enabled = 1 AND s.lifecycle_state = 'available'
     `, []) as any;
 
     const resources: Array<{ type: 'instance' | 'server'; id: number }> = [
@@ -483,12 +483,12 @@ export class ConsistencyChecker {
         WHERE hertzbeat_sync_status <> 'none' OR hertzbeat_monitor_id IS NOT NULL
       `, []) as any;
       const [srvRows] = await this.execute(pool, `
-        SELECT id, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
+        SELECT id, lifecycle_state, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
         FROM servers
         WHERE hertzbeat_sync_status <> 'none' OR hertzbeat_monitor_id IS NOT NULL
       `, []) as any;
       const [devRows] = await this.execute(pool, `
-        SELECT id, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
+        SELECT id, lifecycle_state, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
         FROM network_devices
         WHERE hertzbeat_sync_status <> 'none' OR hertzbeat_monitor_id IS NOT NULL
       `, []) as any;
@@ -513,8 +513,8 @@ export class ConsistencyChecker {
         }
       };
       inspect('instance', instRows, true);
-      inspect('server', srvRows, false);
-      inspect('network_device', devRows, false);
+      inspect('server', srvRows, true);
+      inspect('network_device', devRows, true);
 
       if (!brokenActive.length && !orphaned.length && !stuck.length && !degraded.length) {
         return {
@@ -528,7 +528,7 @@ export class ConsistencyChecker {
       }
       const parts: string[] = [];
       if (brokenActive.length) parts.push(`${brokenActive.length} 个已同步资源缺少任务 ID 或模板`);
-      if (orphaned.length) parts.push(`${orphaned.length} 个已绑定实例处于非可用生命周期`);
+      if (orphaned.length) parts.push(`${orphaned.length} 个已绑定资源处于非可用生命周期`);
       if (stuck.length) parts.push(`${stuck.length} 个资源处于创建同步中间态`);
       if (degraded.length) parts.push(`${degraded.length} 个资源监控缺失或同步失败`);
       const hasMajor = brokenActive.length > 0 || orphaned.length > 0;

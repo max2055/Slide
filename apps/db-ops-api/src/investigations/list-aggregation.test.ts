@@ -43,7 +43,7 @@ describe('investigation list authority aggregation', () => {
     { investigation_id: id(1), user_id: 104, role: 'viewer', expires_at: null as Date | null },
   ];
   const instances = [{ id: 101, lifecycle_state: 'available' }, { id: 102, lifecycle_state: 'available' }, { id: 50, lifecycle_state: 'retired' }];
-  const servers = [{ id: 7 }];
+  const servers = [{ id: 7, lifecycle_state: 'available' }, { id: 5, lifecycle_state: 'deleted' }];
   const snapshots = new Map<string, { context: { subject: { kind: 'platform'; component: string } } }>([
     [id(6), { context: { subject: { kind: 'platform', component: 'api' } } }],
     [id(3), { context: { subject: { kind: 'platform', component: 'hidden' } } }],
@@ -102,7 +102,8 @@ describe('investigation list authority aggregation', () => {
       if (statement.includes('network_devices')) return [[]];
       if (statement.includes('servers')) {
         const ids = statement.includes('IN (') ? values.map(Number) : [Number(values[0])];
-        return [servers.filter(item => ids.includes(item.id)).map(item => ({ id: item.id }))];
+        const requireAvailable = statement.includes("lifecycle_state = 'available'");
+        return [servers.filter(item => ids.includes(item.id) && (!requireAvailable || item.lifecycle_state === 'available')).map(item => ({ id: item.id }))];
       }
       throw new Error(`unexpected SQL: ${statement}`);
     };

@@ -53,12 +53,12 @@ describe.skipIf(!port)('analysis durable recovery in isolated MySQL', () => {
       'CREATE TABLE user_roles (user_id INT, role_id INT, grant_expiry DATETIME)',
       'CREATE TABLE role_permissions (role_id INT, permission_id INT)',
       'CREATE TABLE instance_permissions (user_id INT, instance_id INT, access_level VARCHAR(32), grant_expiry DATETIME)',
-      'CREATE TABLE database_instances (id INT PRIMARY KEY)',
+      "CREATE TABLE database_instances (id INT PRIMARY KEY, lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available')",
     ]) await pool.query(sql);
     await pool.query("INSERT INTO users VALUES (7,'operator','not-a-login-hash','active',1)");
     await pool.query("INSERT INTO roles VALUES (1,'operator')");
     await pool.query("INSERT INTO permissions VALUES (1,'ai:manage'),(2,'instance:view')");
-    await pool.query('INSERT INTO database_instances VALUES (42)');
+    await pool.query('INSERT INTO database_instances (id) VALUES (42)');
   });
   beforeEach(async () => {
     await pool.query('DROP TRIGGER IF EXISTS fail_analysis_intent');

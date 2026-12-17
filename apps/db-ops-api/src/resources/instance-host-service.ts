@@ -162,7 +162,7 @@ export class MysqlInstanceHostStore implements InstanceHostStore {
   async serversExist(ids: number[]): Promise<number[]> {
     if (ids.length === 0) return [];
     const placeholders = ids.map(() => '?').join(', ');
-    const [rows] = await this.pool().execute<any[]>(`SELECT id FROM servers WHERE id IN (${placeholders})`, ids);
+    const [rows] = await this.pool().execute<any[]>(`SELECT id FROM servers WHERE id IN (${placeholders}) AND lifecycle_state = 'available'`, ids);
     return rows.map((row) => Number(row.id));
   }
 
@@ -181,7 +181,7 @@ export class MysqlInstanceHostStore implements InstanceHostStore {
         const serverIds = mappings.map((mapping) => mapping.serverId).sort((left, right) => left - right);
         const placeholders = serverIds.map(() => '?').join(', ');
         const [servers] = await connection.execute<any[]>(
-          `SELECT id FROM servers WHERE id IN (${placeholders}) ORDER BY id FOR UPDATE`, serverIds,
+          `SELECT id FROM servers WHERE id IN (${placeholders}) AND lifecycle_state = 'available' ORDER BY id FOR UPDATE`, serverIds,
         );
         const existingIds = new Set(servers.map((row) => Number(row.id)));
         if (serverIds.some((id) => !existingIds.has(id))) throw new Error('SERVER_NOT_FOUND');
@@ -222,7 +222,7 @@ export class MysqlInstanceHostStore implements InstanceHostStore {
       const [enrichedRows] = await connection.execute<any[]>(
         `SELECT rr.target_id AS server_id, rr.metadata, rr.valid_from,
                 s.host, s.port, s.label, s.os_type, s.status, s.collection_enabled
-         FROM resource_relations rr JOIN servers s ON s.id = rr.target_id
+         FROM resource_relations rr JOIN servers s ON s.id = rr.target_id AND s.lifecycle_state <> 'deleted'
          WHERE rr.source_type = 'instance' AND rr.source_id = ? AND rr.target_type = 'server'
            AND rr.relation_type = 'runs_on' AND rr.valid_from <= ?
            AND (rr.valid_until IS NULL OR rr.valid_until > ?)
@@ -279,7 +279,7 @@ export class MysqlInstanceHostStore implements InstanceHostStore {
     const [rows] = await this.pool().execute<any[]>(
       `SELECT rr.target_id AS server_id, rr.metadata, rr.valid_from,
               s.host, s.port, s.label, s.os_type, s.status, s.collection_enabled
-       FROM resource_relations rr JOIN servers s ON s.id = rr.target_id
+       FROM resource_relations rr JOIN servers s ON s.id = rr.target_id AND s.lifecycle_state <> 'deleted'
        WHERE rr.source_type = 'instance' AND rr.source_id = ? AND rr.target_type = 'server'
          AND rr.relation_type = 'runs_on' AND rr.valid_from <= NOW(6)
          AND (rr.valid_until IS NULL OR rr.valid_until > NOW(6))
