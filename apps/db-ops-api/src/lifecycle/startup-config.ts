@@ -31,8 +31,6 @@ export function startupConfig(env: NodeJS.ProcessEnv = process.env) {
     } catch {
       throw new Error('HERTZBEAT_CREDENTIAL_UNAVAILABLE');
     }
-  } else if (env.NODE_ENV === 'production' && allowUnconfigured !== 'true') {
-    throw new Error('HERTZBEAT_MONITORING_SOURCE_REQUIRED');
   }
   const value = env.SLIDE_MEMORY_PIPELINE_ENABLED;
   if (value !== undefined && value !== 'true' && value !== 'false') throw new Error('MEMORY_PIPELINE_ENABLED_INVALID');

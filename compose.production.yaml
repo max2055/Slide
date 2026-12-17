@@ -118,8 +118,6 @@ services:
       LD_LIBRARY_PATH: ${LD_LIBRARY_PATH:-/opt/oracle/instantclient}
       SANDBOX_CONTROLLER_URL: http://sandbox-controller:3010
       SANDBOX_CONTROLLER_SECRET: ${SANDBOX_CONTROLLER_SECRET:?SANDBOX_CONTROLLER_SECRET is required}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     expose: ["3000", "28888"]
     user: "10001:10001"
     read_only: true

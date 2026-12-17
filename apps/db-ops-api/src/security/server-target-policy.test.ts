@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { authorizeServerTarget, ServerTargetPolicyError } from './server-target-policy.js';
 
 const lookup = async (hostname: string) => {
@@ -38,5 +38,17 @@ describe('server target policy', () => {
       { host: 'public.example', port: 3306 },
       { lookup },
     )).resolves.toMatchObject({ address: '203.0.113.10', port: 3306 });
+  });
+
+  it('fails closed when DNS lookup hangs past 5s', async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = authorizeServerTarget({ host: 'slow.example', port: 22 }, { lookup: () => new Promise(() => {}) });
+      const assertion = expect(pending).rejects.toMatchObject({ reasonCode: 'SERVER_TARGET_DNS_FAILED' });
+      await vi.advanceTimersByTimeAsync(5_001);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -27,6 +27,7 @@ export type SettingsPageId =
   | "branding"
   | "notifications"
   | "analysis"
+  | "hertzbeat"
   | "models"
   | "profiles"
   | "policies"
@@ -62,6 +63,13 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
           { id: "automatic", label: "自动分析", requiredPermission: "ai:view" },
           { id: "scoring", label: "评分权重", requiredPermission: "scoring:view" },
         ],
+      },
+      {
+        id: "hertzbeat",
+        label: "HertzBeat 集成",
+        path: "/settings/monitoring/hertzbeat",
+        icon: "heart-pulse",
+        requiredPermissions: ["config:view"],
       },
     ],
   },

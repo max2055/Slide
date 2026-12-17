@@ -21,6 +21,7 @@ import "./investigation-governance.ts";
 import "./llm-config.ts";
 import "./feishu-notification-settings.ts";
 import "./ai-settings.ts";
+import "./hertzbeat-settings.ts";
 import "./agent-sessions.ts";
 import "./legacy-runtime-logs.ts";
 import "./agent-skills.ts";
@@ -441,6 +442,7 @@ export class SettingsShell extends LitElement {
       case "analysis": return this.activeView === "scoring"
         ? html`<scoring-settings-page></scoring-settings-page>`
         : html`<ai-settings-page></ai-settings-page>`;
+      case "hertzbeat": return html`<hertzbeat-settings-page .permissions=${this.permissions}></hertzbeat-settings-page>`;
       case "models": return html`<llm-config-page .activeTab=${this.activeView}>
         ${this.renderContentTabs(settingsItemById("models"))}
       </llm-config-page>`;

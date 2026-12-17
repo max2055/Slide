@@ -49,7 +49,7 @@ export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHa
   const rulesForRequest = (executor?: EventConnection) => options ? configuredRules(options, executor) : Promise.resolve([]);
   const launch = options && createHertzBeatEventInvestigation(options);
   const now = options?.now ?? Date.now;
-  const sourceUiOrigin = readOrigin(options?.sourceUiOrigin, true);
+  const sourceUiOrigin = readOrigin(options?.sourceUiOrigin, false);
   const canReadUnmapped = (actor: ActorContext) => canReadEvent(actor, 'config:manage');
   const canReadPlatform = (actor: ActorContext, live: ActorContext) =>
     canReadEvent(actor, 'config:view') && canReadEvent(live, 'config:view');
