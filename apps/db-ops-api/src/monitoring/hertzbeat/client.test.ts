@@ -166,4 +166,32 @@ describe('HertzBeatClient', () => {
     expect(r2).toEqual({ kind: 'found', data: { apps: [] } });
     expect(loginCount).toBe(1);
   });
+
+  it('uses a longer default write timeout for createMonitor/updateMonitor while honoring explicit timeoutMs', async () => {
+    const spy = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      const mockFetch = vi.fn<typeof fetch>(async () => jsonResponse({ code: 0, data: 42 }));
+      const defaultClient = new HertzBeatClient({
+        origin: 'http://127.0.0.1:1157',
+        auth: { mode: 'token', token: 'tok' },
+        request: mockFetch,
+      });
+      await defaultClient.createMonitor('huawei_switch', { monitor: {} }, 'owner-1');
+      await defaultClient.updateMonitor({ monitor: { id: 42 } });
+      await defaultClient.getMonitor(42);
+      expect(spy.mock.calls.map((c) => c[0])).toEqual([25_000, 25_000, 8_500]);
+
+      spy.mockClear();
+      const customClient = new HertzBeatClient({
+        origin: 'http://127.0.0.1:1157',
+        auth: { mode: 'token', token: 'tok' },
+        request: mockFetch,
+        timeoutMs: 1_234,
+      });
+      await customClient.createMonitor('huawei_switch', { monitor: {} }, 'owner-2');
+      expect(spy.mock.calls.map((c) => c[0])).toEqual([1_234]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

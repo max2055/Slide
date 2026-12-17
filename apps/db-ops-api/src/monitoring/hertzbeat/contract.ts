@@ -114,8 +114,6 @@ export const HertzBeatResourceSummarySchema = Type.Object({
 export type HertzBeatResourceSummary = Static<typeof HertzBeatResourceSummarySchema>;
 
 export const HertzBeatCapabilities = Type.Object({
-  managedPostgres: Type.Optional(Type.Boolean()),
-  managedMysql84: Type.Optional(Type.Boolean()),
   configured: Type.Optional(Type.Boolean()),
   managedInventory: Type.Optional(Type.Boolean()),
   uiOrigin: Type.Optional(Type.String()),

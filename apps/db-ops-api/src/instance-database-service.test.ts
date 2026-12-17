@@ -95,12 +95,12 @@ vi.mock('./db-connection.js', () => ({
   needsEncryptionMigration: mocks.needsEncryptionMigration,
 }));
 
-vi.mock('./monitoring/hertzbeat/managed-bindings.js', async importOriginal => ({
-  ...await importOriginal<typeof import('./monitoring/hertzbeat/managed-bindings.js')>(),
+vi.mock('./monitoring/hertzbeat/database-snapshots.js', async importOriginal => ({
+  ...await importOriginal<typeof import('./monitoring/hertzbeat/database-snapshots.js')>(),
   isManagedMysqlEndpoint: vi.fn(async () => false),
 }));
 
-import { isManagedMysqlEndpoint } from './monitoring/hertzbeat/managed-bindings.js';
+import { isManagedMysqlEndpoint } from './monitoring/hertzbeat/database-snapshots.js';
 import { instanceDatabaseService } from './instance-database-service.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
 

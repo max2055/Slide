@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { readHertzBeatBindings, type HertzBeatBinding } from './bindings.js';
+import type { HertzBeatBinding } from './bindings.js';
 import { createHertzBeatMetricReader } from './metrics.js';
 import { hasHertzBeatResourceEndpoint, hasHertzBeatResourceGrant } from './resource-access.js';
 import type { HertzBeatReader } from './transport.js';
@@ -274,22 +274,6 @@ describe('HertzBeat metric reader', () => {
 });
 
 describe('HertzBeat resource configuration', () => {
-  const parse = (bindings: object[]) => readHertzBeatBindings({ SLIDE_HERTZBEAT_BINDINGS: JSON.stringify(bindings) });
-  it('rejects duplicates, type mismatches, raw query paths and Oracle without an exact service', () => {
-    expect(parse([postgres, linux, ifMib])).toHaveLength(3);
-    expect(parse([postgres, { ...postgres, resourceId: 9, monitorId: 777 }])).toEqual([]);
-    expect(parse([postgres, { ...postgres, monitorInstance: 'other:5432' }])).toEqual([]);
-    expect(parse([{ ...postgres, resourceKind: 'server' }])).toEqual([]);
-    expect(parse([{ ...postgres, monitorInstance: 'host/../other' }])).toEqual([]);
-    expect(parse([{ ...oracle, database: undefined }])).toEqual([]);
-    expect(parse([{ ...postgres, monitorRevision: undefined }])).toEqual([]);
-    expect(parse([{ ...postgres, monitorRevision: '2026-08-17T12:14:11.704739\n' }])).toEqual([]);
-    expect(parse([{ ...postgres, verifiedFromMs: undefined }])).toEqual([]);
-    expect(parse([{ ...postgres, verifiedFromMs: '1787000000000' }])).toEqual([]);
-    expect(parse([{ ...postgres, resourceHost: 'localhost\\r' }])).toEqual([]);
-    expect(Object.isFrozen(parse([postgres])[0])).toBe(true);
-  });
-
   it('checks the actual endpoint, template and Oracle service within the held transaction', async () => {
     const execute = vi.fn().mockResolvedValueOnce([[{ host: oracle.resourceHost, port: 1521, type: 'oracle', database_name: 'OTHER' }]])
       .mockResolvedValueOnce([[{ host: oracle.resourceHost, port: 1521, type: 'oracle', database_name: oracle.database }]])

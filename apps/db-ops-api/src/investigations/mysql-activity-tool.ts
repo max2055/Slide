@@ -4,7 +4,6 @@ import { hasInstanceAccess } from '../auth/require-instance-access.js';
 import { hasPermission } from '../auth/require-permission.js';
 import { databaseService } from '../database-service.js';
 import { instanceDatabaseService } from '../instance-database-service.js';
-import { managedMysql84Enabled } from '../monitoring/hertzbeat/managed-bindings.js';
 import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 import { instanceAccessLifecycle } from '../resources/instance-access-lifecycle.js';
 import { authorizeDatabaseTarget } from '../security/database-target-policy.js';
@@ -183,12 +182,9 @@ export function createReadMysqlActivityTool(options: { profileVersion?: 4 | 5 } 
     async handler(args, context) {
       const id = args.instance_id;
       const actor = context?.actor;
-      // Preserve strict v4 boundary: old v4 requests only activate under managedMysql84Enabled().
       const hbDbEnabled = extendedDiagnostics
         && (hertzBeatRuntime.isCachedDbEnabled() || await hertzBeatRuntime.resolve().then(r => r?.mode === 'db', () => false));
-      const directInvestigationAllowed = extendedDiagnostics
-        ? (managedMysql84Enabled() || hbDbEnabled || databaseService.isOnDemandMode())
-        : managedMysql84Enabled();
+      const directInvestigationAllowed = extendedDiagnostics && (hbDbEnabled || databaseService.isOnDemandMode());
       if (!directInvestigationAllowed || !context?.sessionId || !context.investigationId || !context.policyDecision?.allow || !actor
         || actor.principalKind === 'service' || typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) return denied;
       if (!actor.resourceBoundary?.instanceIds.includes(id)) return denied;
@@ -201,7 +197,7 @@ export function createReadMysqlActivityTool(options: { profileVersion?: 4 | 5 } 
         if (!extendedDiagnostics) {
           return (await databaseMonitoringApp(id, undefined, true)) === 'mysql';
         }
-        if (managedMysql84Enabled() || hbDbEnabled) {
+        if (hbDbEnabled) {
           const app = await databaseMonitoringApp(id, undefined, true);
           if (app === 'mysql') return true;
           if (!databaseService.isOnDemandMode()) return false;

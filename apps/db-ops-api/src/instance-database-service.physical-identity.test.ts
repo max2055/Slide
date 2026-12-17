@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dbConnection } from './db-connection.js';
-vi.mock('./monitoring/hertzbeat/managed-bindings.js', async importOriginal => ({
-  ...await importOriginal<typeof import('./monitoring/hertzbeat/managed-bindings.js')>(),
+vi.mock('./monitoring/hertzbeat/database-snapshots.js', async importOriginal => ({
+  ...await importOriginal<typeof import('./monitoring/hertzbeat/database-snapshots.js')>(),
   isManagedMysqlEndpoint: vi.fn(async () => false),
 }));
 

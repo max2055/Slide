@@ -7,13 +7,12 @@ import * as net from 'net';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { aggregateHealth, statusFromCounts, type HealthDimension, type HealthTruth } from './health-truth.js';
 import { withTimeout } from './promise-timeout.js';
-import { readHertzBeatBindings, type HertzBeatBinding } from './monitoring/hertzbeat/bindings.js';
+import type { HertzBeatBinding } from './monitoring/hertzbeat/bindings.js';
 import type { HertzBeatMonitoringSummaryItem } from './monitoring/hertzbeat/contract.js';
 import { readHertzBeatSyncObservation } from './monitoring/hertzbeat/events-sync.js';
-import { platformManagedBindings } from './monitoring/hertzbeat/managed-bindings.js';
 import { createHertzBeatMetricReader } from './monitoring/hertzbeat/metrics.js';
 import { hasHertzBeatResourceEndpoint } from './monitoring/hertzbeat/resource-access.js';
-import { createHertzBeatReader, readHertzBeatConnection, type HertzBeatConnection } from './monitoring/hertzbeat/transport.js';
+import { createHertzBeatReader, type HertzBeatConnection } from './monitoring/hertzbeat/transport.js';
 import { hertzBeatRuntime, type ActiveHertzBeatRuntime } from './monitoring/hertzbeat/runtime.js';
 
 const queryTimeoutMs = 2_000;
@@ -116,19 +115,16 @@ export class ConsistencyChecker {
       hertzBeatRuntime.onChange(() => { this.overviewCache = null; });
     }
     this.hertzBeat = {
-      readConnection: deps.readConnection ?? (() => readHertzBeatConnection()),
-      readStaticBindings: deps.readStaticBindings ?? (() => readHertzBeatBindings()),
+      readConnection: deps.readConnection ?? (() => undefined),
+      readStaticBindings: deps.readStaticBindings ?? (() => []),
       readBindings: deps.readBindings ?? (async (pool, sourceId) => {
         const executor = { execute: (sql: string, values?: unknown[]) => this.execute(pool, sql, values as Array<string | number | Date> | undefined) };
         if (!this.customReadConnection) {
           const runtime = await hertzBeatRuntime.resolve(executor);
           if (!runtime) return [];
-          if (runtime.mode === 'db') {
-            return (await runtime.bindings(executor)).filter(binding => binding.sourceId === sourceId);
-          }
+          return (await runtime.bindings(executor)).filter(binding => binding.sourceId === sourceId);
         }
-        const bindings = await platformManagedBindings(this.hertzBeat.readStaticBindings(), executor);
-        return bindings.filter(binding => binding.sourceId === sourceId);
+        return this.hertzBeat.readStaticBindings().filter(binding => binding.sourceId === sourceId);
       }),
       endpointMatches: deps.endpointMatches ?? (async (binding, pool) => {
         const executor = { execute: (sql: string, values: [number]) => this.execute(pool, sql, values) };
@@ -480,7 +476,7 @@ export class ConsistencyChecker {
     const activeConnection = await this.resolveHertzBeatConnection();
     const activeRuntime = activeConnection ? this.runtimesByConn.get(activeConnection) : undefined;
 
-    if (activeRuntime?.mode === 'db' || (!this.customReadConnection && await hertzBeatRuntime.isDbSingleSourceActive())) {
+    if (activeRuntime?.mode === 'db' || !this.customReadConnection) {
       const [instRows] = await this.execute(pool, `
         SELECT id, lifecycle_state, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
         FROM database_instances

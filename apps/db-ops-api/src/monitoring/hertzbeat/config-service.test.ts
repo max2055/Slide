@@ -173,7 +173,7 @@ describe('HertzBeatConfigService', () => {
     vi.restoreAllMocks();
   });
 
-  it('pre-fills sourceId from legacy env and marks legacyEnvActive when unconfigured', async () => {
+  it('ignores legacy .env variables and defaults sourceId to default when unconfigured', async () => {
     const { executor } = createMemoryExecutor({ hasHistorical: true });
     const service = new HertzBeatConfigService(() => executor, () => ({
       SLIDE_HERTZBEAT_SOURCE_ID: 'hertzbeat-local-final',
@@ -181,8 +181,8 @@ describe('HertzBeatConfigService', () => {
       SLIDE_HERTZBEAT_READ_TOKEN: 'dummy-token',
     }));
     const pub = await service.getPublic();
-    expect(pub.sourceId).toBe('hertzbeat-local-final');
-    expect(pub.legacyEnvActive).toBe(true);
+    expect(pub.sourceId).toBe('default');
+    expect(pub.legacyEnvActive).toBe(false);
     expect(pub.hasHistoricalEvents).toBe(true);
     expect(pub.enabled).toBe(false);
   });

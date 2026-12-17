@@ -1,6 +1,5 @@
 import { databaseService } from './database-service.js';
-import { managedPostgresEnabled, managedMysql84Enabled, isManagedMysqlEndpoint } from './monitoring/hertzbeat/managed-bindings.js';
-import { hertzBeatRuntime } from './monitoring/hertzbeat/runtime.js';
+import { isManagedMysqlEndpoint } from './monitoring/hertzbeat/database-snapshots.js';
 import { DATABASE_PASSWORD_TOO_LONG, isDatabasePasswordWithinLimit } from './monitoring/hertzbeat/app-profiles.js';
 import { instanceRemovalService } from './resources/instance-removal-service.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
@@ -588,10 +587,7 @@ class InstanceDatabaseService {
     description?: string;
     tags?: any;
     created_by?: number;
-  }, executor?: Pick<mysql.Pool, 'execute'>, options?: { allowManagedMysql?: boolean }): Promise<{ success: boolean; instanceId?: number; error?: string }> {
-    if (!executor && !options?.allowManagedMysql && data.db_type === 'mysql' && managedMysql84Enabled()) {
-      return { success: false, error: 'MANAGED_MONITOR_CREATE_REQUIRED' };
-    }
+  }, executor?: Pick<mysql.Pool, 'execute'>): Promise<{ success: boolean; instanceId?: number; error?: string }> {
     const pool = executor ?? this.getPool();
     if (!pool) {
       return { success: false, error: '数据库未连接' };
@@ -715,7 +711,6 @@ class InstanceDatabaseService {
       if (identityChanged && (
         (current.hertzbeat_sync_status !== undefined && current.hertzbeat_sync_status !== 'none')
         || (current.db_type === 'mysql' && await isManagedMysqlEndpoint(current.host, current.port))
-        || (managedPostgresEnabled() && current.db_type === 'postgresql' && !(await hertzBeatRuntime.isDbSingleSourceActive().catch(() => false)))
       )) {
         return { success: false, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' };
       }
@@ -878,13 +873,6 @@ class InstanceDatabaseService {
     if (this.directConnectionTestsDisabled) return { success: false, message: '连接验证由监控任务执行，请使用监控试采。' };
     assertCreatableDatabaseType(config.db_type);
     const onDemandDirect = databaseService.isOnDemandMode();
-    if (!onDemandDirect && config.db_type === 'postgresql' && managedPostgresEnabled()) {
-      return { success: false, message: 'PostgreSQL 请从资源表单试采。' };
-    }
-
-    if (!onDemandDirect && config.db_type === 'mysql' && instanceId === undefined && managedMysql84Enabled()) {
-      return { success: false, message: 'MySQL 请从资源表单试采。' };
-    }
 
     try {
       assertCredentialUsable(config.password);

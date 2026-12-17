@@ -33,7 +33,7 @@ function baseDto(overrides: Partial<HertzBeatConfigDto> = {}): HertzBeatConfigDt
     passwordUnusable: false,
     tokenUnusable: false,
     allowedMonitorHosts: [],
-    legacyEnvActive: true,
+    legacyEnvActive: false,
     hasHistoricalEvents: true,
     ...overrides,
   };

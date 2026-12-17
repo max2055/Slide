@@ -64,7 +64,7 @@ async function runShapeChecks(
     '/api/auth/login': { token: signAccessToken(actor, secret) },
     '/api/reports/generate': report,
     '/api/reports/17': report,
-    '/api/monitoring/hertzbeat/capabilities': { managedPostgres: false, managedMysql84: false },
+    '/api/monitoring/hertzbeat/capabilities': { configured: false, managedInventory: false },
     '/api/users': [{ id: 1, username: 'fixture-user', status: 'active' }],
   };
   const server = Fastify();

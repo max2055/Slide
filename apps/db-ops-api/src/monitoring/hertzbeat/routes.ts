@@ -2,7 +2,7 @@ import { Value } from '@sinclair/typebox/value';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { ActorContext } from '../../auth/actor-context.js';
 import { instanceAccessLifecycle } from '../../resources/instance-access-lifecycle.js';
-import { readHertzBeatBindings, type HertzBeatBinding } from './bindings.js';
+import type { HertzBeatBinding } from './bindings.js';
 import {
   HertzBeatCapabilities, HertzBeatMetricProfile, HertzBeatMetricQuery, HertzBeatMetricResult,
 } from './contract.js';
@@ -11,9 +11,8 @@ import { createHertzBeatMetricReader, HertzBeatCatalogChanged } from './metrics.
 import type { HertzBeatEventOptions } from './events-sync.js';
 import { registerHertzBeatMonitoringSummary, type ResourceOverviewMonitoringReader } from './monitoring-summary.js';
 import { hasHertzBeatResourceEndpoint, hasHertzBeatResourceGrant } from './resource-access.js';
-import { createHertzBeatReader, readHertzBeatConnection, type HertzBeatConnection } from './transport.js';
+import { createHertzBeatReader, type HertzBeatConnection } from './transport.js';
 
-import { managedPostgresEnabled, managedMysql84Enabled, platformManagedBindings } from './managed-bindings.js';
 import type { ActiveHertzBeatRuntime } from './runtime.js';
 
 const metricsPath = '/api/resources/:kind/:id/hertzbeat/metrics';
@@ -41,9 +40,9 @@ export function registerHertzBeatMetricRoutes(
   app: FastifyInstance,
   verifyToken: VerifyToken,
   {
-    connection, bindings = readHertzBeatBindings(), request: upstreamFetch, available = hasHertzBeatResourceEndpoint,
+    connection, bindings = [], request: upstreamFetch, available = hasHertzBeatResourceEndpoint,
     now = Date.now, eventOptions, resolveRuntime, onConfigChange, poolProvider,
-  }: MetricOptions = { connection: readHertzBeatConnection() },
+  }: MetricOptions = { connection: undefined },
 ): ResourceOverviewMonitoringReader {
   const staticViewerOrigin = connection?.viewerOrigin;
   const staticReader = connection && createHertzBeatMetricReader(createHertzBeatReader(connection, upstreamFetch), now);
@@ -61,18 +60,13 @@ export function registerHertzBeatMetricRoutes(
   }, async (_request, reply) => {
     if (resolveRuntime) {
       const rt = await resolveRuntime().catch(() => null);
-      const legacyActive = rt?.mode === 'legacy';
       return reply.send({
-        managedPostgres: legacyActive && managedPostgresEnabled(),
-        managedMysql84: legacyActive && managedMysql84Enabled(),
         configured: Boolean(rt),
         managedInventory: rt?.mode === 'db',
         ...(rt?.uiOrigin ? { uiOrigin: rt.uiOrigin } : {}),
       });
     }
     return reply.send({
-      managedPostgres: managedPostgresEnabled(),
-      managedMysql84: managedMysql84Enabled(),
       configured: Boolean(connection),
       managedInventory: false,
     });
@@ -99,8 +93,7 @@ export function registerHertzBeatMetricRoutes(
         viewerOrigin: rt.viewerOrigin,
       };
     }
-    const current = await platformManagedBindings(bindings);
-    const binding = current.find(candidate => candidate.sourceId === connection?.sourceId && candidate.resourceKind === request.params.kind
+    const binding = bindings.find(candidate => candidate.sourceId === connection?.sourceId && candidate.resourceKind === request.params.kind
       && String(candidate.resourceId) === request.params.id);
     if (!binding || !staticReader || (staticViewerOrigin === undefined && !binding.managed)) {
       reply.code(404).send({ error: 'HERTZBEAT_BINDING_UNAVAILABLE' });

@@ -2,7 +2,7 @@ import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { auditLogManager } from '../../audit/audit-log.js';
 import { dbConnection } from '../../db-connection.js';
 import { formatMonitorInstance, isAllowedHertzBeatApp, MAX_MONITOR_INSTANCE_LENGTH } from './app-profiles.js';
-import { readHertzBeatBindings, type HertzBeatBinding, type HertzBeatMetricApp, type HertzBeatResourceKind } from './bindings.js';
+import type { HertzBeatBinding, HertzBeatMetricApp, HertzBeatResourceKind } from './bindings.js';
 import { HertzBeatClient } from './client.js';
 import {
   hertzBeatConfigService,
@@ -11,18 +11,12 @@ import {
   type StoredHertzBeatConfig,
 } from './config-service.js';
 import { createDirectHertzBeatReader } from './direct-reader.js';
-import { platformManagedBindings } from './managed-bindings.js';
-import {
-  createHertzBeatReader,
-  readHertzBeatConnection,
-  readOrigin,
-  type HertzBeatReader,
-} from './transport.js';
+import type { HertzBeatReader } from './transport.js';
 
 export type HertzBeatSyncStatus = 'none' | 'creating' | 'synced' | 'remote_missing' | 'sync_failed';
 
 export interface ActiveHertzBeatRuntime {
-  mode: 'db' | 'legacy';
+  mode: 'db';
   sourceId: string;
   apiOrigin?: string;
   uiOrigin?: string;
@@ -276,8 +270,7 @@ export class HertzBeatRuntimeManager {
       resolvedToken = resolved.token;
       dbRowChecked = true;
     } catch {
-      // Fall back to legacy .env only when pool is absent (e.g. isolated unit tests).
-      if (this.poolProvider()) return null;
+      return null;
     }
 
     if (dbRowChecked && stored !== null) {
@@ -316,24 +309,7 @@ export class HertzBeatRuntimeManager {
       };
     }
 
-    // Legacy .env single-source fallback (until PR 4 removal).
-    const connection = readHertzBeatConnection(env);
-    if (!connection) return null;
-    const createReader = (signal?: AbortSignal) => createHertzBeatReader(connection, this.request, signal);
-    const uiOrigin = readOrigin(env.SLIDE_HERTZBEAT_ADMIN_UI_ORIGIN, false);
-    const staticBindings = readHertzBeatBindings(env);
-    return {
-      mode: 'legacy',
-      sourceId: connection.sourceId,
-      apiOrigin: connection.origin,
-      uiOrigin,
-      viewerOrigin: connection.viewerOrigin,
-      allowedMonitorHosts: [],
-      reader: createReader(),
-      createReader,
-      bindings: (exec?: HertzBeatConfigExecutor) =>
-        platformManagedBindings(staticBindings, (exec ?? executorOverride) as Parameters<typeof platformManagedBindings>[1]),
-    };
+    return null;
   }
 }
 

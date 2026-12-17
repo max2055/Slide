@@ -395,26 +395,31 @@ describe('single-resource overview and unified 4-state observation health', () =
     expect(unbound.item.status).toBe('unknown');
   });
 
-  it('readHertzBeatBindingStates derives bound/stopped/unbound/unknown from HertzBeat static & managed monitors', async () => {
+  it('readHertzBeatBindingStates derives bound/stopped/unbound/unknown from resource HertzBeat columns', async () => {
     const connection = { sourceId: 'hb-main', origin: 'http://127.0.0.1:18080', token: () => 'tok' };
-    const staticBinding = {
-      sourceId: 'hb-main', resourceKind: 'server' as const, resourceId: 3,
-      resourceHost: '10.0.0.3', resourcePort: 22, app: 'linux' as const,
-      monitorId: 301, monitorRevision: '2026-12-15T00:00:00Z', verifiedFromMs: 1_700_000_000_000,
-      monitorHost: '10.0.0.3', monitorPort: 22, monitorInstance: '10.0.0.3:22',
-    };
 
     // Unconfigured HertzBeat -> null (unknown)
     expect(await readHertzBeatBindingStates([{ type: 'server', id: 3 }], {
       readConnection: () => undefined,
     })).toBeNull();
 
-    // Static binding + managed monitor lifecycle states (active / retiring / creating / unbound)
-    const execute = vi.fn(async (_sql: string, _values?: unknown[]) => [[
-      { instance_id: 10, state: 'active', binding: { monitorId: 101 } },
-      { instance_id: 11, state: 'retired', binding: { monitorId: 102 } },
-      { instance_id: 12, state: 'creating', binding: null },
-    ]]);
+    // 188 resource columns across database_instances and servers
+    const execute = vi.fn(async (sql: string) => {
+      if (sql.includes('FROM database_instances')) {
+        return [[
+          { id: 10, hertzbeat_sync_status: 'synced', hertzbeat_monitor_id: 101 },
+          { id: 11, hertzbeat_sync_status: 'remote_missing', hertzbeat_monitor_id: 102 },
+          { id: 12, hertzbeat_sync_status: 'sync_failed', hertzbeat_monitor_id: null },
+        ]];
+      }
+      if (sql.includes('FROM servers')) {
+        return [[
+          { id: 3, hertzbeat_sync_status: 'synced', hertzbeat_monitor_id: 301 },
+          { id: 4, hertzbeat_sync_status: 'none', hertzbeat_monitor_id: null },
+        ]];
+      }
+      return [[]];
+    });
     const states = await readHertzBeatBindingStates([
       { type: 'server', id: 3 },
       { type: 'server', id: 4 },
@@ -424,8 +429,6 @@ describe('single-resource overview and unified 4-state observation health', () =
       { type: 'instance', id: 13 },
     ], {
       readConnection: () => connection,
-      readStaticBindings: () => [staticBinding],
-      managedEnabled: () => true,
       getPool: () => ({ execute }) as any,
     });
 
@@ -433,16 +436,14 @@ describe('single-resource overview and unified 4-state observation health', () =
     expect(states?.get('server:4')).toBe('unbound');
     expect(states?.get('instance:10')).toBe('bound');
     expect(states?.get('instance:11')).toBe('stopped');
-    expect(states?.get('instance:12')).toBe('unbound');
+    expect(states?.get('instance:12')).toBe('unknown');
     expect(states?.get('instance:13')).toBe('unbound');
-    expect(execute.mock.calls[0][0]).toContain('FROM hertzbeat_managed_monitors');
-    expect(execute.mock.calls[0][0]).not.toContain('metric_policy_bindings');
+    expect(execute.mock.calls.some(([sql]) => String(sql).includes('hertzbeat_managed_monitors'))).toBe(false);
+    expect(execute.mock.calls.some(([sql]) => String(sql).includes('metric_policy_bindings'))).toBe(false);
 
-    // DB failure during managed lookup fails honest to null (unknown)
+    // DB failure during lookup fails honest to null (unknown)
     expect(await readHertzBeatBindingStates([{ type: 'instance', id: 10 }], {
       readConnection: () => connection,
-      readStaticBindings: () => [],
-      managedEnabled: () => true,
       getPool: () => ({ execute: vi.fn().mockRejectedValue(new Error('db down')) }) as any,
     })).toBeNull();
   });

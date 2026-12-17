@@ -3,7 +3,6 @@ import { Value } from '@sinclair/typebox/value';
 import type { ActorContext } from '../../auth/actor-context.js';
 import type { ResourceRef } from '../../resources/types.js';
 import { instanceAccessLifecycle } from '../../resources/instance-access-lifecycle.js';
-import { platformManagedBindings } from './managed-bindings.js';
 import type { HertzBeatBinding, HertzBeatResourceKind } from './bindings.js';
 import {
   HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery, type HertzBeatMonitoringSummaryItem, type ResourceMonitoringOverview,
@@ -134,7 +133,7 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
       : readSnapshot;
     const current: readonly HertzBeatBinding[] = resolveRuntime
       ? (rt ? await rt.bindings() : [])
-      : await platformManagedBindings(bindings);
+      : bindings;
     const activePool = eventOptions?.pool ?? poolProvider;
     const activeEventOptions: Pick<HertzBeatEventOptions, 'sourceId' | 'pool' | 'rules'> | undefined = resolveRuntime
       ? (rt && activePool ? { sourceId: rt.sourceId, pool: activePool } : undefined)

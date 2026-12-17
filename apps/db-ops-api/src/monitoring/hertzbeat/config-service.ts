@@ -3,7 +3,7 @@ import { BlockList, isIP } from 'node:net';
 import { readApiProbe } from '../../config/api-listen.js';
 import { dbConnection, decryptData, encryptData } from '../../db-connection.js';
 import { withTimeout } from '../../promise-timeout.js';
-import { readHertzBeatConnection, readOrigin } from './transport.js';
+import { readOrigin } from './transport.js';
 
 export const HERTZBEAT_CONFIG_KEY = 'hertzbeat.integration';
 export const DEFAULT_HERTZBEAT_SOURCE_ID = 'default';
@@ -516,16 +516,10 @@ export class HertzBeatConfigService {
   }
 
   private toPublic(stored: StoredHertzBeatConfig | null, hasHistoricalEvents: boolean): PublicHertzBeatConfig {
-    const env = this.envProvider();
-    const legacy = readHertzBeatConnection(env);
     if (!stored) {
-      const envSourceId = env.SLIDE_HERTZBEAT_SOURCE_ID?.trim();
-      const sourceId = envSourceId && SOURCE_ID_PATTERN.test(envSourceId)
-        ? envSourceId
-        : DEFAULT_HERTZBEAT_SOURCE_ID;
       return {
         enabled: false,
-        sourceId,
+        sourceId: DEFAULT_HERTZBEAT_SOURCE_ID,
         apiOrigin: '',
         uiOrigin: null,
         authMode: 'password',
@@ -535,7 +529,7 @@ export class HertzBeatConfigService {
         passwordUnusable: false,
         tokenUnusable: false,
         allowedMonitorHosts: [],
-        legacyEnvActive: Boolean(legacy),
+        legacyEnvActive: false,
         hasHistoricalEvents,
       };
     }
@@ -553,7 +547,7 @@ export class HertzBeatConfigService {
       passwordUnusable: pw.present && !pw.usable,
       tokenUnusable: tok.present && !tok.usable,
       allowedMonitorHosts: [...stored.allowedMonitorHosts],
-      legacyEnvActive: Boolean(legacy),
+      legacyEnvActive: false,
       hasHistoricalEvents,
     };
   }
@@ -611,13 +605,9 @@ export class HertzBeatConfigService {
     }
     const enabled = body.enabled ?? saved?.enabled ?? false;
 
-    const envSourceId = env.SLIDE_HERTZBEAT_SOURCE_ID?.trim();
-    const defaultSourceId = envSourceId && SOURCE_ID_PATTERN.test(envSourceId)
-      ? envSourceId
-      : DEFAULT_HERTZBEAT_SOURCE_ID;
     const sourceId = body.sourceId !== undefined
       ? validateSourceId(body.sourceId)
-      : (saved?.sourceId ?? defaultSourceId);
+      : (saved?.sourceId ?? DEFAULT_HERTZBEAT_SOURCE_ID);
 
     const rawApiOrigin = body.apiOrigin !== undefined ? body.apiOrigin : (saved?.apiOrigin ?? '');
     if (typeof rawApiOrigin !== 'string') throw new HertzBeatConfigError('HERTZBEAT_ORIGIN_INVALID');

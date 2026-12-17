@@ -342,7 +342,10 @@ export function mergeMonitorParams(
       if (options.updateSecrets) {
         if (desired && typeof desired.paramValue === 'string' && desired.paramValue.length > 0) {
           merged.push({ ...existing, paramValue: desired.paramValue, type: existing.type ?? desired.type ?? 1 });
-        } else if (!options.clearFields?.has(field) && existing.paramValue !== null && existing.paramValue !== undefined) {
+        } else if (options.clearFields?.has(field)) {
+          // HertzBeat v2.0 PUT /api/monitor retains omitted hzb_param rows; send paramValue: null to clear.
+          merged.push({ ...existing, paramValue: null, type: existing.type ?? 1 });
+        } else if (existing.paramValue !== null && existing.paramValue !== undefined) {
           merged.push({ ...existing });
         }
       } else if (existing.paramValue !== null && existing.paramValue !== undefined) {
@@ -352,6 +355,7 @@ export function mergeMonitorParams(
     }
 
     if (options.updateSecrets && options.clearFields?.has(field) && !desired) {
+      merged.push({ ...existing, paramValue: null });
       continue;
     }
 

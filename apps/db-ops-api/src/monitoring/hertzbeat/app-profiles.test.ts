@@ -139,11 +139,18 @@ describe('app-profiles', () => {
     expect(withSecretUpdate.find((p) => p.field === 'authPassphrase')).toMatchObject({ id: 3, paramValue: 'rotated-auth' });
     expect(withSecretUpdate.find((p) => p.field === 'community')).toMatchObject({ id: 4, paramValue: 'existing-comm' });
 
-    const cleared = mergeMonitorParams(existing, [
-      { field: 'host', type: 1, paramValue: '192.0.2.51' },
-      { field: 'authPassphrase', type: 1, paramValue: 'rotated-auth' },
-    ], { updateSecrets: true, clearFields: SNMP_CREDENTIAL_PARAM_FIELDS });
-    expect(cleared.find((p) => p.field === 'community')).toBeUndefined();
+    const cleared = mergeMonitorParams(
+      [...existing, { id: 5, monitorId: 10, field: 'username', type: 1, paramValue: 'old-snmp-user' }],
+      [
+        { field: 'host', type: 1, paramValue: '192.0.2.51' },
+        { field: 'authPassphrase', type: 1, paramValue: 'rotated-auth' },
+      ],
+      { updateSecrets: true, clearFields: SNMP_CREDENTIAL_PARAM_FIELDS },
+    );
+    // HertzBeat v2.0 PUT /api/monitor retains omitted hzb_param rows; clearing emits paramValue: null.
+    expect(cleared.find((p) => p.field === 'community')).toMatchObject({ id: 4, monitorId: 10, type: 1, paramValue: null });
+    expect(cleared.find((p) => p.field === 'username')).toMatchObject({ id: 5, monitorId: 10, paramValue: null });
+    expect(cleared.find((p) => p.field === 'password')).toBeUndefined();
     expect(cleared.find((p) => p.field === 'authPassphrase')).toMatchObject({ id: 3, paramValue: 'rotated-auth' });
   });
 });
