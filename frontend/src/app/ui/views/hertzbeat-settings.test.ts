@@ -152,4 +152,49 @@ describe('hertzbeat-settings-page', () => {
     expect(sent.uiOrigin).toBe('http://localhost:1157');
     expect(mocks.toast).toHaveBeenCalledWith('HertzBeat 配置已加密保存', 'success');
   });
+
+  // PR 1 independent review P1-6 regression
+  it('clears and omits inactive credential when switching authMode before submit', async () => {
+    const page = await renderPage(['admin:*'], {
+      enabled: true,
+      apiOrigin: 'HTTP://127.0.0.1:1157',
+      authMode: 'password',
+      username: 'admin',
+      hasHistoricalEvents: false,
+      legacyEnvActive: false,
+    });
+    const root = page.shadowRoot!;
+    expect(root.textContent).toContain('当前使用 HTTP');
+
+    const pwInput = root.querySelector<HTMLInputElement>('input[aria-label="密码"]')!;
+    pwInput.value = 'typed-before-switch';
+    pwInput.dispatchEvent(new Event('input'));
+    await page.updateComplete;
+
+    const modeSelect = root.querySelector<HTMLSelectElement>('select[aria-label="认证方式"]')!;
+    modeSelect.value = 'token';
+    modeSelect.dispatchEvent(new Event('change'));
+    await page.updateComplete;
+
+    const tokInput = root.querySelector<HTMLInputElement>('input[aria-label="API Token"]')!;
+    tokInput.value = 'val-after-switch';
+    tokInput.dispatchEvent(new Event('input'));
+    await page.updateComplete;
+
+    mocks.authFetch.mockResolvedValueOnce(jsonResponse(200, baseDto({
+      enabled: true,
+      apiOrigin: 'http://127.0.0.1:1157',
+      authMode: 'token',
+      hasToken: true,
+      hasHistoricalEvents: false,
+      legacyEnvActive: false,
+    })));
+    root.querySelector<HTMLFormElement>('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flush(page);
+    const [, init] = mocks.authFetch.mock.calls[1] as [string, RequestInit];
+    const sent = JSON.parse(String(init.body));
+    expect(sent.authMode).toBe('token');
+    expect(sent.token).toBe('val-after-switch');
+    expect(sent).not.toHaveProperty('password');
+  });
 });

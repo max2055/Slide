@@ -239,8 +239,8 @@ export class HertzbeatSettingsPage extends LitElement {
       username: this.username.trim(),
       allowedMonitorHosts,
     };
-    if (this.password.length > 0) payload.password = this.password;
-    if (this.token.trim().length > 0) payload.token = this.token.trim();
+    if (this.authMode === 'password' && this.password.length > 0) payload.password = this.password;
+    if (this.authMode === 'token' && this.token.trim().length > 0) payload.token = this.token.trim();
     return payload;
   }
 
@@ -403,7 +403,7 @@ export class HertzbeatSettingsPage extends LitElement {
                       ?disabled=${disabled}
                       @input=${(e: Event) => { this.apiOrigin = (e.target as HTMLInputElement).value; this.testResult = null; }}
                     />
-                    ${this.apiOrigin.trim().startsWith('http://') ? html`
+                    ${this.apiOrigin.trim().toLowerCase().startsWith('http://') ? html`
                       <p class="inline-note" role="note">当前使用 HTTP，凭据与指标在内网明文传输，请确保仅部署于受控内网。</p>
                     ` : nothing}
                   </app-form-field>
@@ -427,7 +427,12 @@ export class HertzbeatSettingsPage extends LitElement {
                       aria-label="认证方式"
                       .value=${this.authMode}
                       ?disabled=${disabled}
-                      @change=${(e: Event) => { this.authMode = (e.target as HTMLSelectElement).value as HertzBeatAuthMode; this.testResult = null; }}
+                      @change=${(e: Event) => {
+                        this.authMode = (e.target as HTMLSelectElement).value as HertzBeatAuthMode;
+                        this.password = '';
+                        this.token = '';
+                        this.testResult = null;
+                      }}
                     >
                       <option value="password">账号密码（自动登录）</option>
                       <option value="token">API Token（固定 Bearer）</option>

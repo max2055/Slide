@@ -18,14 +18,33 @@ const TEST_REQUEST_TIMEOUT_MS = 8_500;
 const MAX_TEST_RESPONSE_BYTES = 2 * 1024 * 1024;
 const CACHE_TTL_MS = 5_000;
 
-const DENIED_MONITOR_HOSTNAMES = new Set([
-  'localhost',
+const DENIED_METADATA_EXACT = new Set([
   'metadata',
   'metadata.goog',
   'metadata.google.internal',
   'instance-data',
   'instance-data.ec2.internal',
 ]);
+
+const DENIED_METADATA_SUFFIXES = [
+  '.metadata.goog',
+  '.metadata.google.internal',
+  '.instance-data',
+  '.instance-data.ec2.internal',
+] as const;
+
+const NUMERIC_OR_HEX_LABEL = /^(?:\d+|0x[0-9a-f]+)$/u;
+
+// All 6 source_id tables from migrations 177-181 plus 182 managed monitors (removed with 182 in PR C).
+export const HISTORICAL_SOURCE_ID_TABLES = [
+  'hertzbeat_alert_sync',
+  'hertzbeat_alert_occurrences',
+  'hertzbeat_alert_groups',
+  'hertzbeat_alert_investigations',
+  'hertzbeat_delivery_receipts',
+  'hertzbeat_delivery_receipt_members',
+  'hertzbeat_managed_monitors',
+] as const;
 
 const ALWAYS_DENIED_CIDRS = [
   '64:ff9b::/96', '2002::/16',
@@ -197,20 +216,47 @@ function collectSelfPorts(env: NodeJS.ProcessEnv, override?: readonly number[]):
  * Note: for 2-5 trusted internal admins, residual DNS rebinding on apiOrigin is
  * an accepted intranet risk unless Undici IP pinning is explicitly added later.
  */
+function isDeniedMetadataHost(canonicalHost: string): boolean {
+  if (DENIED_METADATA_EXACT.has(canonicalHost)) return true;
+  return DENIED_METADATA_SUFFIXES.some((suffix) => canonicalHost.endsWith(suffix));
+}
+
+function isLocalhostHost(canonicalHost: string): boolean {
+  return canonicalHost === 'localhost' || canonicalHost.endsWith('.localhost');
+}
+
+function isAllowedMonitorHost(host: string): boolean {
+  if (!ALLOWED_HOST_PATTERN.test(host) || isIP(host) !== 0) return false;
+  if (isLocalhostHost(host) || isDeniedMetadataHost(host)) return false;
+  const lastLabel = host.slice(host.lastIndexOf('.') + 1);
+  if (NUMERIC_OR_HEX_LABEL.test(lastLabel)) return false;
+  try {
+    const parsed = new URL(`http://${host}`);
+    if (isIP(unbracket(parsed.hostname)) !== 0) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 export async function authorizeHertzBeatOrigin(
   raw: unknown,
   options: AuthorizeOriginOptions = {},
 ): Promise<string> {
   if (typeof raw !== 'string') throw new HertzBeatConfigError('HERTZBEAT_ORIGIN_INVALID');
-  const origin = readOrigin(raw.trim(), false);
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s@]/u.test(trimmed)) throw new HertzBeatConfigError('HERTZBEAT_ORIGIN_INVALID');
+  const origin = readOrigin(trimmed, false);
   if (!origin) throw new HertzBeatConfigError('HERTZBEAT_ORIGIN_INVALID');
   const parsed = new URL(origin);
   if (parsed.username || parsed.password) throw new HertzBeatConfigError('HERTZBEAT_ORIGIN_INVALID');
   const hostname = unbracket(parsed.hostname.toLowerCase());
-  if (!hostname || hostname.length > 253) throw new HertzBeatConfigError('HERTZBEAT_ORIGIN_INVALID');
-  if (DENIED_MONITOR_HOSTNAMES.has(hostname) && hostname !== 'localhost') {
+  const canonicalHost = hostname.replace(/\.+$/u, '');
+  if (!canonicalHost || hostname.length > 253) throw new HertzBeatConfigError('HERTZBEAT_ORIGIN_INVALID');
+  if (isDeniedMetadataHost(canonicalHost)) {
     throw new HertzBeatConfigError('HERTZBEAT_ORIGIN_DENIED');
   }
+  const localhostName = isLocalhostHost(canonicalHost);
   const port = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new HertzBeatConfigError('HERTZBEAT_ORIGIN_INVALID');
@@ -237,7 +283,7 @@ export async function authorizeHertzBeatOrigin(
     if (deniedBlockList.check(address, family)) {
       throw new HertzBeatConfigError('HERTZBEAT_ORIGIN_DENIED');
     }
-    if ((hostname === 'localhost' || loopbackBlockList.check(address, family)) && selfPorts.has(port)) {
+    if ((localhostName || loopbackBlockList.check(address, family)) && selfPorts.has(port)) {
       throw new HertzBeatConfigError('HERTZBEAT_ORIGIN_DENIED');
     }
   }
@@ -249,6 +295,7 @@ export function normalizeHertzBeatUiOrigin(raw: unknown): string | null {
   if (typeof raw !== 'string') throw new HertzBeatConfigError('HERTZBEAT_UI_ORIGIN_INVALID');
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  if (/[\s@]/u.test(trimmed)) throw new HertzBeatConfigError('HERTZBEAT_UI_ORIGIN_INVALID');
   const origin = readOrigin(trimmed, false);
   if (!origin) throw new HertzBeatConfigError('HERTZBEAT_UI_ORIGIN_INVALID');
   const parsed = new URL(origin);
@@ -265,12 +312,7 @@ export function validateAllowedMonitorHosts(raw: unknown): string[] {
     if (typeof item !== 'string') throw new HertzBeatConfigError('HERTZBEAT_ALLOWED_HOSTS_INVALID');
     const host = item.trim().toLowerCase();
     if (!host) continue;
-    if (
-      !ALLOWED_HOST_PATTERN.test(host)
-      || isIP(host) !== 0
-      || DENIED_MONITOR_HOSTNAMES.has(host)
-      || host.endsWith('.localhost')
-    ) {
+    if (!isAllowedMonitorHost(host)) {
       throw new HertzBeatConfigError('HERTZBEAT_ALLOWED_HOSTS_INVALID');
     }
     if (!seen.has(host)) {
@@ -285,11 +327,30 @@ export function validateAllowedMonitorHosts(raw: unknown): string[] {
 }
 
 function validateSourceId(raw: unknown): string {
-  if (raw === undefined || raw === null || raw === '') return DEFAULT_HERTZBEAT_SOURCE_ID;
   if (typeof raw !== 'string') throw new HertzBeatConfigError('HERTZBEAT_SOURCE_ID_INVALID');
   const trimmed = raw.trim();
-  if (!trimmed) return DEFAULT_HERTZBEAT_SOURCE_ID;
-  if (!SOURCE_ID_PATTERN.test(trimmed)) throw new HertzBeatConfigError('HERTZBEAT_SOURCE_ID_INVALID');
+  if (!trimmed || !SOURCE_ID_PATTERN.test(trimmed)) {
+    throw new HertzBeatConfigError('HERTZBEAT_SOURCE_ID_INVALID');
+  }
+  return trimmed;
+}
+
+function validatePasswordInput(raw: unknown): string {
+  if (raw === undefined) return '';
+  if (typeof raw !== 'string') throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
+  if (raw.length > 512 || CONTROL_CHAR_PATTERN.test(raw)) {
+    throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
+  }
+  return raw;
+}
+
+function validateTokenInput(raw: unknown): string {
+  if (raw === undefined) return '';
+  if (typeof raw !== 'string') throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
+  const trimmed = raw.trim();
+  if (trimmed.length > 8192 || /\s/u.test(trimmed) || CONTROL_CHAR_PATTERN.test(trimmed)) {
+    throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
+  }
   return trimmed;
 }
 
@@ -330,7 +391,9 @@ function parseStored(raw: unknown): StoredHertzBeatConfig | null {
   const apiOrigin = typeof obj.apiOrigin === 'string' ? (readOrigin(obj.apiOrigin, false) ?? '') : '';
   const uiOrigin = typeof obj.uiOrigin === 'string' ? (readOrigin(obj.uiOrigin, false) ?? null) : null;
   const allowedMonitorHosts = Array.isArray(obj.allowedMonitorHosts)
-    ? obj.allowedMonitorHosts.filter((v): v is string => typeof v === 'string' && ALLOWED_HOST_PATTERN.test(v))
+    ? obj.allowedMonitorHosts
+      .filter((v): v is string => typeof v === 'string' && isAllowedMonitorHost(v))
+      .slice(0, MAX_ALLOWED_MONITOR_HOSTS)
     : [];
   return {
     enabled: obj.enabled === true,
@@ -436,18 +499,13 @@ export class HertzBeatConfigService {
   }
 
   private async hasHistoricalEvents(executor: HertzBeatConfigExecutor): Promise<boolean> {
+    const clauses = HISTORICAL_SOURCE_ID_TABLES.map((table) => `EXISTS(SELECT 1 FROM ${table} LIMIT 1)`).join('\n          OR ');
     try {
-      const [rows] = await executor.execute(
-        `SELECT (
-          EXISTS(SELECT 1 FROM hertzbeat_alert_occurrences LIMIT 1)
-          OR EXISTS(SELECT 1 FROM hertzbeat_alert_groups LIMIT 1)
-          OR EXISTS(SELECT 1 FROM hertzbeat_delivery_receipts LIMIT 1)
-        ) AS has_rows`,
-      );
+      const [rows] = await executor.execute(`SELECT (\n          ${clauses}\n        ) AS has_rows`);
       const row = Array.isArray(rows) ? rows[0] as { has_rows?: unknown } | undefined : undefined;
       return Number(row?.has_rows) === 1;
     } catch {
-      return false;
+      throw new HertzBeatConfigError('HERTZBEAT_CONFIG_UNAVAILABLE', 503);
     }
   }
 
@@ -543,7 +601,7 @@ export class HertzBeatConfigService {
       ? normalizeHertzBeatUiOrigin(body.uiOrigin)
       : (saved?.uiOrigin ?? null);
 
-    const authModeRaw = body.authMode ?? saved?.authMode ?? 'password';
+    const authModeRaw = body.authMode !== undefined ? body.authMode : (saved?.authMode ?? 'password');
     if (authModeRaw !== 'password' && authModeRaw !== 'token') {
       throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
     }
@@ -557,20 +615,8 @@ export class HertzBeatConfigService {
       throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
     }
 
-    if (body.password !== undefined && typeof body.password !== 'string') {
-      throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
-    }
-    if (body.token !== undefined && typeof body.token !== 'string') {
-      throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
-    }
-    const newPassword = body.password ?? '';
-    const newToken = (body.token ?? '').trim();
-    if (newPassword.length > 512 || CONTROL_CHAR_PATTERN.test(newPassword)) {
-      throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
-    }
-    if (newToken.length > 8192 || /\s/u.test(newToken) || CONTROL_CHAR_PATTERN.test(newToken)) {
-      throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
-    }
+    const newPassword = validatePasswordInput(body.password);
+    const newToken = validateTokenInput(body.token);
 
     const allowedMonitorHosts = body.allowedMonitorHosts !== undefined
       ? validateAllowedMonitorHosts(body.allowedMonitorHosts)
@@ -648,7 +694,8 @@ export class HertzBeatConfigService {
     }
 
     this.invalidate();
-    const historical = await this.hasHistoricalEvents(executor);
+    // Write already committed: fail closed to locked (true) if the post-write probe fails.
+    const historical = await this.hasHistoricalEvents(executor).catch(() => true);
     return { config: this.toPublic(next, historical), changedFields };
   }
 
@@ -666,7 +713,7 @@ export class HertzBeatConfigService {
     }
     const apiOrigin = await authorizeHertzBeatOrigin(rawApiOrigin, { ...this.originOptions, env });
 
-    const authModeRaw = body.authMode ?? saved?.authMode ?? 'password';
+    const authModeRaw = body.authMode !== undefined ? body.authMode : (saved?.authMode ?? 'password');
     if (authModeRaw !== 'password' && authModeRaw !== 'token') {
       throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
     }
@@ -680,15 +727,11 @@ export class HertzBeatConfigService {
       if (body.username !== undefined && typeof body.username !== 'string') {
         throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
       }
-      if (body.password !== undefined && typeof body.password !== 'string') {
-        throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
-      }
       const username = (body.username !== undefined ? body.username : (saved?.username ?? '')).trim();
       if (!username || username.length > 128 || CONTROL_CHAR_PATTERN.test(username)) {
         throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
       }
-      const inputSecret = body.password ?? '';
-      let resolvedSecret = inputSecret;
+      let resolvedSecret = validatePasswordInput(body.password);
       if (!resolvedSecret) {
         const savedPw = sameOrigin ? inspectSecret(saved?.passwordEncrypted ?? null) : { present: false, usable: false };
         if (!savedPw.usable || !savedPw.value) {
@@ -729,10 +772,7 @@ export class HertzBeatConfigService {
         return { ok: false, latencyMs: this.now() - started, errorCode: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' };
       }
     } else {
-      if (body.token !== undefined && typeof body.token !== 'string') {
-        throw new HertzBeatConfigError('HERTZBEAT_AUTH_INVALID');
-      }
-      bearerToken = (body.token ?? '').trim();
+      bearerToken = validateTokenInput(body.token);
       if (!bearerToken) {
         const savedTok = sameOrigin ? inspectSecret(saved?.tokenEncrypted ?? null) : { present: false, usable: false };
         if (!savedTok.usable || !savedTok.value) {

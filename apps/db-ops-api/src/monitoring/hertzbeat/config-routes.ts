@@ -34,8 +34,8 @@ async function rejectServiceActor(request: FastifyRequest, reply: FastifyReply):
 function scrubBodySecrets(body: unknown): void {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return;
   const record = body as Record<string, unknown>;
-  if ('password' in record) record.password = '';
-  if ('token' in record) record.token = '';
+  if (Object.hasOwn(record, 'password')) record.password = '';
+  if (Object.hasOwn(record, 'token')) record.token = '';
 }
 
 function sendConfigError(reply: FastifyReply, error: unknown) {
@@ -109,7 +109,8 @@ export function registerHertzBeatConfigRoutes(
     config: { rateLimit: sensitiveOperationRateLimitConfig },
   }, async (request, reply) => {
     try {
-      return reply.send(await service.testConnection(request.body ?? {}));
+      const payload = request.body === undefined ? {} : request.body;
+      return reply.send(await service.testConnection(payload));
     } catch (error) {
       return sendConfigError(reply, error);
     } finally {
