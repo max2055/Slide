@@ -245,7 +245,10 @@ export async function registerNetworkDeviceRoutes(
       const { stripped, overrides } = extractMonitorOverrides(check.body as Record<string, unknown>);
       if (overrides.monitorHost) {
         const current = await networkDeviceDatabaseService.getDeviceById(id);
-        const port = overrides.monitorPort ?? Number(stripped.snmpPort ?? stripped.snmp_port ?? current?.hertzbeat?.monitorPort ?? current?.snmp_port ?? 161);
+        const effectiveFallbackPort = overrides.monitorPort === null
+          ? Number(stripped.snmpPort ?? stripped.snmp_port ?? current?.snmp_port ?? 161)
+          : Number(stripped.snmpPort ?? stripped.snmp_port ?? current?.hertzbeat?.monitorPort ?? current?.snmp_port ?? 161);
+        const port = overrides.monitorPort ?? effectiveFallbackPort;
         await managedInventoryService.assertMonitorHostAllowed('network-device', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 161);
       }
       await recordSshTrustRequest(Number((request as any).user?.userId), 'network_device', String(id), (stripped as any).sshTrust?.mode ?? ((stripped as any).ssh?.credentialType === 'key' ? (stripped as any).ssh?.sshTrustMode : undefined));

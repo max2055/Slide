@@ -10,6 +10,7 @@ import {
   isDatabasePasswordWithinLimit,
   mergeMonitorParams,
   MAX_DB_PASSWORD_UTF8_BYTES,
+  SNMP_CREDENTIAL_PARAM_FIELDS,
   assertDatabasePasswordLength,
 } from './app-profiles.js';
 
@@ -136,5 +137,13 @@ describe('app-profiles', () => {
     ], { updateSecrets: true });
     expect(withSecretUpdate.find((p) => p.field === 'password')).toMatchObject({ id: 2, paramValue: 'rotated-val' });
     expect(withSecretUpdate.find((p) => p.field === 'authPassphrase')).toMatchObject({ id: 3, paramValue: 'rotated-auth' });
+    expect(withSecretUpdate.find((p) => p.field === 'community')).toMatchObject({ id: 4, paramValue: 'existing-comm' });
+
+    const cleared = mergeMonitorParams(existing, [
+      { field: 'host', type: 1, paramValue: '192.0.2.51' },
+      { field: 'authPassphrase', type: 1, paramValue: 'rotated-auth' },
+    ], { updateSecrets: true, clearFields: SNMP_CREDENTIAL_PARAM_FIELDS });
+    expect(cleared.find((p) => p.field === 'community')).toBeUndefined();
+    expect(cleared.find((p) => p.field === 'authPassphrase')).toMatchObject({ id: 3, paramValue: 'rotated-auth' });
   });
 });

@@ -31,6 +31,16 @@ export const PLAINTEXT_SECRET_PARAM_FIELDS: ReadonlySet<string> = new Set([
   'privPassphrase',
 ]);
 
+// Fields cleared when absent during a full SNMP credential replacement (protocol/level downgrade).
+export const SNMP_CREDENTIAL_PARAM_FIELDS: ReadonlySet<string> = new Set([
+  'community',
+  'username',
+  'authPasswordEncryption',
+  'authPassphrase',
+  'privPasswordEncryption',
+  'privPassphrase',
+]);
+
 export type CatalogMetricApp = 'mysql' | 'postgresql' | 'oracle' | 'dm' | 'linux' | 'huawei_switch' | 'snmp_if_mib';
 
 export function catalogApp(app: HertzBeatMetricApp): CatalogMetricApp {
@@ -110,7 +120,11 @@ export function resolveServerApp(osType: string, existingApp?: string | null): '
 
 export function parseCollectionInterval(raw: unknown, fallback = DEFAULT_COLLECTION_INTERVAL): number {
   if (raw === undefined || raw === null) return fallback;
-  const num = typeof raw === 'number' ? raw : Number(raw);
+  const num = typeof raw === 'number'
+    ? raw
+    : typeof raw === 'string' && /^\d+$/u.test(raw.trim())
+      ? Number(raw.trim())
+      : Number.NaN;
   if (!Number.isInteger(num) || num < MIN_COLLECTION_INTERVAL || num > MAX_COLLECTION_INTERVAL) {
     throw new Error('MONITOR_INTERVAL_INVALID');
   }
@@ -238,8 +252,10 @@ export function buildNetworkMonitorParams(input: NetworkProfileInput): BuildPara
     if (
       creds.protocol !== 'snmpv3'
       || creds.securityLevel !== 'authPriv'
-      || (creds.authProtocol && creds.authProtocol !== 'SHA')
-      || (creds.privacyProtocol && creds.privacyProtocol !== 'AES')
+      || creds.authProtocol !== 'SHA'
+      || creds.privacyProtocol !== 'AES'
+      || !creds.authSecret
+      || !creds.privacySecret
     ) {
       return { supported: false, reason: 'SNMP_IF_MIB_REQUIRES_V3_AUTHPRIV_SHA_AES' };
     }
@@ -292,7 +308,7 @@ export function buildNetworkMonitorParams(input: NetworkProfileInput): BuildPara
 export function mergeMonitorParams(
   existingParams: readonly HertzBeatMonitorParam[],
   desiredParams: readonly HertzBeatMonitorParam[],
-  options: { updateSecrets: boolean },
+  options: { updateSecrets: boolean; clearFields?: ReadonlySet<string> },
 ): HertzBeatMonitorParam[] {
   const existingByField = new Map<string, HertzBeatMonitorParam>();
   for (const param of existingParams) {
@@ -323,11 +339,19 @@ export function mergeMonitorParams(
     }
 
     if (isPlainSecret) {
-      if (options.updateSecrets && desired && typeof desired.paramValue === 'string' && desired.paramValue.length > 0) {
-        merged.push({ ...existing, paramValue: desired.paramValue, type: existing.type ?? desired.type ?? 1 });
+      if (options.updateSecrets) {
+        if (desired && typeof desired.paramValue === 'string' && desired.paramValue.length > 0) {
+          merged.push({ ...existing, paramValue: desired.paramValue, type: existing.type ?? desired.type ?? 1 });
+        } else if (!options.clearFields?.has(field) && existing.paramValue !== null && existing.paramValue !== undefined) {
+          merged.push({ ...existing });
+        }
       } else if (existing.paramValue !== null && existing.paramValue !== undefined) {
         merged.push({ ...existing });
       }
+      continue;
+    }
+
+    if (options.updateSecrets && options.clearFields?.has(field) && !desired) {
       continue;
     }
 
@@ -396,7 +420,7 @@ export function extractAdoptableMonitorInfo(detail: HertzBeatMonitorDetail): Ado
     monitorId: monitor.id,
     app: monitor.app,
     resourceKind: appResourceKind(monitor.app),
-    name: typeof monitor.name === 'string' ? monitor.name.trim() : `${monitor.app}-${monitor.id}`,
+    name: typeof monitor.name === 'string' && monitor.name.trim() ? monitor.name.trim() : `${monitor.app}-${monitor.id}`,
     instance,
     host: unbracketHost(host),
     port,

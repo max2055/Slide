@@ -3,6 +3,7 @@ import { dbConnection } from '../../db-connection.js';
 import { openBoundMetrics } from './bound-metrics.js';
 import { HertzBeatAccessChanged } from './metrics.js';
 import { managedPostgresEnabled, managedMysql84Enabled, type ManagedDatabaseApp } from './managed-bindings.js';
+import { hertzBeatRuntime } from './runtime.js';
 import type { RowDataPacket } from 'mysql2/promise';
 
 export async function databaseMonitoringApp(
@@ -14,11 +15,15 @@ export async function databaseMonitoringApp(
     FROM database_instances i LEFT JOIN hertzbeat_managed_monitors m ON m.instance_id=i.id WHERE i.id=?`, [id]) as [RowDataPacket[]];
   const has188 = row?.hertzbeat_sync_status !== undefined && row.hertzbeat_sync_status !== 'none';
   const active188 = row?.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null;
-  if (row?.db_type === 'postgresql' && (managedPostgresEnabled() || (activeOnly ? active188 : has188))) return 'postgresql';
-  if (row?.db_type === 'mysql' && (
-    (row.managed && (!activeOnly || (managedMysql84Enabled() && row.monitor_state === 'active')))
-    || (activeOnly ? active188 : has188)
-  )) return 'mysql';
+  if (row?.db_type === 'postgresql') {
+    if (activeOnly ? active188 : has188) return 'postgresql';
+    if (managedPostgresEnabled() && !(await hertzBeatRuntime.isDbSingleSourceActive().catch(() => false))) return 'postgresql';
+  }
+  if (row?.db_type === 'mysql') {
+    if (activeOnly ? active188 : has188) return 'mysql';
+    if (row.managed && (!activeOnly || (managedMysql84Enabled() && row.monitor_state === 'active'))
+      && !(await hertzBeatRuntime.isDbSingleSourceActive().catch(() => false))) return 'mysql';
+  }
 }
 
 export const databaseMonitoringOnly = async (id: number, executor?: Parameters<typeof databaseMonitoringApp>[1]) =>

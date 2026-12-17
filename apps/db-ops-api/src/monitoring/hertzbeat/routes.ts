@@ -61,9 +61,10 @@ export function registerHertzBeatMetricRoutes(
   }, async (_request, reply) => {
     if (resolveRuntime) {
       const rt = await resolveRuntime().catch(() => null);
+      const legacyActive = rt?.mode === 'legacy';
       return reply.send({
-        managedPostgres: managedPostgresEnabled(),
-        managedMysql84: managedMysql84Enabled(),
+        managedPostgres: legacyActive && managedPostgresEnabled(),
+        managedMysql84: legacyActive && managedMysql84Enabled(),
         configured: Boolean(rt),
         managedInventory: rt?.mode === 'db',
         ...(rt?.uiOrigin ? { uiOrigin: rt.uiOrigin } : {}),

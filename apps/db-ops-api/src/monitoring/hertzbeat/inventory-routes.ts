@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify';
 import type { ActorContext } from '../../auth/actor-context.js';
+import { requirePermission } from '../../auth/require-permission.js';
 import { sensitiveOperationRateLimitConfig } from '../../security/http-security.js';
 import type { HertzBeatResourceKind } from './bindings.js';
 import {
@@ -18,6 +19,17 @@ const ALLOWED_ADOPT_KEYS = new Set([
 
 async function noStore(_request: FastifyRequest, reply: FastifyReply): Promise<void> {
   reply.header('Cache-Control', 'private, no-store');
+}
+
+async function rejectServiceActor(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const actor = (request as AuthedRequest).user;
+  if (!actor) {
+    await reply.code(401).send({ error: 'ACTOR_REQUIRED' });
+    return;
+  }
+  if (actor.principalKind === 'service' || actor.resourceBoundary) {
+    await reply.code(403).send({ error: 'FORBIDDEN' });
+  }
 }
 
 function requireActor(request: FastifyRequest, reply: FastifyReply): ActorContext | null {
@@ -58,7 +70,7 @@ export function registerHertzBeatInventoryRoutes(
 ): void {
   app.get('/api/monitoring/hertzbeat/unclaimed', {
     onRequest: noStore,
-    preHandler: [verifyToken],
+    preHandler: [verifyToken, rejectServiceActor, requirePermission('instance:manage', 'servers:manage', 'network_devices:manage')],
   }, async (request, reply) => {
     const actor = requireActor(request, reply);
     if (!actor) return;
@@ -78,7 +90,7 @@ export function registerHertzBeatInventoryRoutes(
   app.post('/api/monitoring/hertzbeat/adopt', {
     onRequest: noStore,
     bodyLimit: 8_192,
-    preHandler: [verifyToken],
+    preHandler: [verifyToken, rejectServiceActor, requirePermission('instance:manage', 'servers:manage', 'network_devices:manage')],
     config: { rateLimit: sensitiveOperationRateLimitConfig },
   }, async (request, reply) => {
     const actor = requireActor(request, reply);
@@ -103,7 +115,7 @@ export function registerHertzBeatInventoryRoutes(
   app.post<{ Params: { kind: string; id: string } }>('/api/monitoring/hertzbeat/resources/:kind/:id/sync', {
     onRequest: noStore,
     bodyLimit: 1_024,
-    preHandler: [verifyToken],
+    preHandler: [verifyToken, rejectServiceActor, requirePermission('instance:update', 'instance:manage', 'servers:manage', 'network_devices:manage')],
     config: { rateLimit: sensitiveOperationRateLimitConfig },
   }, async (request, reply) => {
     const actor = requireActor(request, reply);
@@ -121,7 +133,7 @@ export function registerHertzBeatInventoryRoutes(
   app.post<{ Params: { kind: string; id: string } }>('/api/monitoring/hertzbeat/resources/:kind/:id/rebuild', {
     onRequest: noStore,
     bodyLimit: 1_024,
-    preHandler: [verifyToken],
+    preHandler: [verifyToken, rejectServiceActor, requirePermission('instance:update', 'instance:manage', 'servers:manage', 'network_devices:manage')],
     config: { rateLimit: sensitiveOperationRateLimitConfig },
   }, async (request, reply) => {
     const actor = requireActor(request, reply);

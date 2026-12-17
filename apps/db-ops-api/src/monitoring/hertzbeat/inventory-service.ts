@@ -36,6 +36,7 @@ import {
   mergeMonitorParams,
   parseCollectionInterval,
   sanitizeMonitorName,
+  SNMP_CREDENTIAL_PARAM_FIELDS,
   type AdoptableMonitorInfo,
 } from './app-profiles.js';
 import {
@@ -156,6 +157,10 @@ export class AsyncKeyMutex {
   }
 }
 
+function isRoleAdmin(actor: ActorContext): boolean {
+  return actor.username?.toLowerCase?.() === 'admin' || actor.roles?.includes('admin') === true;
+}
+
 function isPositiveInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
@@ -201,7 +206,9 @@ export function extractMonitorOverrides(body: Record<string, unknown> | null | u
       if (raw === null || raw === '') {
         monitorHost = null;
       } else if (typeof raw === 'string' && raw.trim().length <= 253 && !/[\u0000-\u001f\u007f\s/\\]/u.test(raw.trim())) {
-        monitorHost = unbracketHost(raw.trim());
+        const bare = unbracketHost(raw.trim());
+        if (!bare) throw new Error('MONITOR_HOST_INVALID');
+        monitorHost = bare;
       } else {
         throw new Error('MONITOR_HOST_INVALID');
       }
@@ -216,7 +223,11 @@ export function extractMonitorOverrides(body: Record<string, unknown> | null | u
       if (raw === null || raw === '') {
         monitorPort = null;
       } else {
-        const port = typeof raw === 'number' ? raw : Number(raw);
+        const port = typeof raw === 'number'
+          ? raw
+          : typeof raw === 'string' && /^\d+$/u.test(raw.trim())
+            ? Number(raw.trim())
+            : Number.NaN;
         if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('MONITOR_PORT_INVALID');
         monitorPort = port;
       }
@@ -230,21 +241,21 @@ export function extractMonitorOverrides(body: Record<string, unknown> | null | u
   };
 }
 
-function parseAlertRuleMonitorIds(env: NodeJS.ProcessEnv): Set<number> {
-  const raw = env.SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS;
-  if (!raw) return new Set();
+function parseAlertRuleMonitorIds(env: NodeJS.ProcessEnv): { ok: true; ids: Set<number> } | { ok: false; ids?: undefined } {
+  const raw = env.SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS?.trim();
+  if (!raw) return { ok: true, ids: new Set() };
   try {
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return new Set();
+    if (!Array.isArray(parsed)) return { ok: false };
     const ids = new Set<number>();
     for (const item of parsed) {
       if (item && typeof item === 'object' && isPositiveInt((item as { monitorId?: unknown }).monitorId)) {
         ids.add(Number((item as { monitorId: number }).monitorId));
       }
     }
-    return ids;
+    return { ok: true, ids };
   } catch {
-    return new Set();
+    return { ok: false };
   }
 }
 
@@ -293,7 +304,7 @@ export class ManagedInventoryService {
   readonly mutex = new AsyncKeyMutex();
 
   constructor(
-    private readonly runtimeManager: Pick<HertzBeatRuntimeManager, 'resolve'> = hertzBeatRuntime,
+    private readonly runtimeManager: Pick<HertzBeatRuntimeManager, 'resolve' | 'inspectConfigState'> = hertzBeatRuntime,
     private readonly poolProvider: () => Pool | null = () => dbConnection.getPool(),
     private readonly envProvider: () => NodeJS.ProcessEnv = () => process.env,
     private readonly now: () => number = Date.now,
@@ -318,6 +329,9 @@ export class ManagedInventoryService {
     dbType?: string,
   ): Promise<void> {
     if (!monitorHost) return;
+    if (formatMonitorInstance(monitorHost, effectivePort).length > MAX_MONITOR_INSTANCE_LENGTH) {
+      throw new InventoryActionError(400, 'MONITOR_INSTANCE_TOO_LONG');
+    }
     const runtime = await this.resolveDbRuntime();
     await this.validateMonitorHost(kind, monitorHost, effectivePort, runtime?.allowedMonitorHosts ?? [], dbType);
   }
@@ -331,6 +345,7 @@ export class ManagedInventoryService {
   ): Promise<void> {
     if (!monitorHost) return;
     const bare = unbracketHost(monitorHost.trim()).toLowerCase();
+    if (!bare) throw new InventoryActionError(400, 'MONITOR_HOST_DENIED');
     if (allowedHosts.includes(bare)) return;
     try {
       if (kind === 'instance') {
@@ -383,6 +398,7 @@ export class ManagedInventoryService {
       ownerKey?: string | null;
       boundAtMs?: number | null;
       lastError?: string | null;
+      expectedMonitorId?: number;
     },
   ): Promise<void> {
     const table = tableForKind(kind);
@@ -394,6 +410,11 @@ export class ManagedInventoryService {
     if (patch.boundAtMs !== undefined) { sets.push('hertzbeat_bound_at_ms = ?'); values.push(patch.boundAtMs); }
     if (patch.lastError !== undefined) { sets.push('hertzbeat_last_error = ?'); values.push(patch.lastError); }
     values.push(id);
+    if (patch.expectedMonitorId !== undefined) {
+      values.push(patch.expectedMonitorId);
+      await pool.execute(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ? AND hertzbeat_monitor_id = ?`, values);
+      return;
+    }
     await pool.execute(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ?`, values);
   }
 
@@ -494,28 +515,32 @@ export class ManagedInventoryService {
     interval: number,
     desiredParams: HertzBeatMonitorParam[],
     updateSecrets: boolean,
+    clearFields?: ReadonlySet<string>,
   ): Promise<SyncOutcome> {
+    const failCode = (code: string) =>
+      updateSecrets && !code.startsWith('CREDENTIAL_') ? `CREDENTIAL_${code}`.slice(0, 64) : code;
     const instance = formatMonitorInstance(effectiveHost, effectivePort);
     if (instance.length > MAX_MONITOR_INSTANCE_LENGTH) {
-      await this.setSyncColumns(pool, kind, id, { syncStatus: 'sync_failed', lastError: 'MONITOR_INSTANCE_TOO_LONG' });
+      await this.setSyncColumns(pool, kind, id, { syncStatus: 'sync_failed', lastError: failCode('MONITOR_INSTANCE_TOO_LONG'), expectedMonitorId: monitorId });
       return { synced: false, syncStatus: 'sync_failed', warning: 'MONITOR_INSTANCE_TOO_LONG' };
     }
     const detailRes = await client.getMonitor(monitorId);
     if (detailRes.kind === 'not_found') {
-      await this.setSyncColumns(pool, kind, id, { syncStatus: 'remote_missing', lastError: 'MONITOR_NOT_FOUND' });
+      await this.setSyncColumns(pool, kind, id, { syncStatus: 'remote_missing', lastError: 'MONITOR_NOT_FOUND', expectedMonitorId: monitorId });
       return { synced: false, syncStatus: 'remote_missing', monitorId, warning: 'MONITOR_NOT_FOUND' };
     }
     if (detailRes.kind !== 'found') {
-      const code = resultErrorCode(detailRes);
-      await this.setSyncColumns(pool, kind, id, { syncStatus: 'sync_failed', lastError: code });
+      const code = failCode(resultErrorCode(detailRes));
+      await this.setSyncColumns(pool, kind, id, { syncStatus: 'sync_failed', lastError: code, expectedMonitorId: monitorId });
       return { synced: false, syncStatus: 'sync_failed', monitorId, warning: code };
     }
     const detail = detailRes.data;
     if (!isAllowedHertzBeatApp(detail.monitor.app)) {
-      await this.setSyncColumns(pool, kind, id, { syncStatus: 'sync_failed', lastError: 'MONITOR_APP_NOT_ALLOWED' });
-      return { synced: false, syncStatus: 'sync_failed', monitorId, warning: 'MONITOR_APP_NOT_ALLOWED' };
+      const code = failCode('MONITOR_APP_NOT_ALLOWED');
+      await this.setSyncColumns(pool, kind, id, { syncStatus: 'sync_failed', lastError: code, expectedMonitorId: monitorId });
+      return { synced: false, syncStatus: 'sync_failed', monitorId, warning: code };
     }
-    const mergedParams = mergeMonitorParams(detail.params, desiredParams, { updateSecrets });
+    const mergedParams = mergeMonitorParams(detail.params, desiredParams, { updateSecrets, clearFields });
     const instanceChanged = detail.monitor.instance !== instance;
     const updated = await client.updateMonitor({
       monitor: {
@@ -529,11 +554,11 @@ export class ManagedInventoryService {
       ...(detail.collector !== undefined ? { collector: detail.collector } : {}),
     });
     if (updated.kind !== 'found') {
-      const code = resultErrorCode(updated);
-      await this.setSyncColumns(pool, kind, id, { syncStatus: 'sync_failed', lastError: code });
+      const code = failCode(resultErrorCode(updated));
+      await this.setSyncColumns(pool, kind, id, { syncStatus: 'sync_failed', lastError: code, expectedMonitorId: monitorId });
       return { synced: false, syncStatus: 'sync_failed', monitorId, warning: code };
     }
-    await this.setSyncColumns(pool, kind, id, { syncStatus: 'synced', lastError: null });
+    await this.setSyncColumns(pool, kind, id, { syncStatus: 'synced', lastError: null, expectedMonitorId: monitorId });
     return { synced: true, syncStatus: 'synced', monitorId, ...(instanceChanged ? { bindingKeyRotated: true } : {}) };
   }
 
@@ -559,6 +584,9 @@ export class ManagedInventoryService {
     return this.mutex.runExclusive([`resource:instance:${id}`], async () => {
       const inst = await instanceDatabaseService.getInstanceById(id);
       if (!inst || inst.lifecycle_state !== 'available') return { synced: false, syncStatus: 'none' };
+      if (inst.hertzbeat_monitor_id != null || (inst.hertzbeat_sync_status && inst.hertzbeat_sync_status !== 'none')) {
+        return { synced: inst.hertzbeat_sync_status === 'synced', syncStatus: inst.hertzbeat_sync_status ?? 'none', monitorId: inst.hertzbeat_monitor_id ?? null };
+      }
       const effectiveHost = inst.hertzbeat_monitor_host || inst.host;
       const effectivePort = inst.hertzbeat_monitor_port ?? inst.port;
       try {
@@ -595,73 +623,94 @@ export class ManagedInventoryService {
   ): Promise<SyncOutcome> {
     const pool = this.poolProvider();
     if (!pool) return { synced: false, syncStatus: 'none' };
-    const instBefore = await instanceDatabaseService.getInstanceById(id);
-    if (!instBefore || instBefore.lifecycle_state !== 'available') return { synced: false, syncStatus: 'none' };
     const runtime = await this.resolveDbRuntime();
-    const status = instBefore.hertzbeat_sync_status ?? 'none';
-    const monitorId = instBefore.hertzbeat_monitor_id ?? null;
-    if (opts.overrides?.hasOverrideChange) {
-      const nextPort = opts.overrides.monitorPort !== undefined ? (opts.overrides.monitorPort ?? instBefore.port) : (instBefore.hertzbeat_monitor_port ?? instBefore.port);
-      if (opts.overrides.monitorHost) {
-        try {
-          await this.validateMonitorHost('instance', opts.overrides.monitorHost, nextPort, runtime?.allowedMonitorHosts ?? [], instBefore.db_type);
-        } catch (err) {
-          if (err instanceof InventoryActionError) return { synced: false, syncStatus: status, monitorId, warning: err.code };
-          throw err;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const instBefore = await instanceDatabaseService.getInstanceById(id);
+      if (!instBefore || instBefore.lifecycle_state !== 'available') return { synced: false, syncStatus: 'none' };
+      const peekMonitorId = instBefore.hertzbeat_monitor_id ?? null;
+      const locks = peekMonitorId ? [`monitor:${peekMonitorId}`, `resource:instance:${id}`] : [`resource:instance:${id}`];
+      const outcome = await this.mutex.runExclusive<SyncOutcome | 'retry'>(locks, async () => {
+        const inst = await instanceDatabaseService.getInstanceById(id);
+        if (!inst || inst.lifecycle_state !== 'available') return { synced: false, syncStatus: 'none' };
+        const currentMonitorId = inst.hertzbeat_monitor_id ?? null;
+        if (currentMonitorId !== null && currentMonitorId !== peekMonitorId) return 'retry';
+        const status = inst.hertzbeat_sync_status ?? 'none';
+        let effectiveHost = inst.hertzbeat_monitor_host || inst.host;
+        let effectivePort = inst.hertzbeat_monitor_port ?? inst.port;
+        let effectiveInterval = inst.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL;
+        if (opts.overrides?.hasOverrideChange) {
+          const nextPort = opts.overrides.monitorPort !== undefined ? (opts.overrides.monitorPort ?? inst.port) : (inst.hertzbeat_monitor_port ?? inst.port);
+          if (opts.overrides.monitorHost) {
+            try {
+              await this.validateMonitorHost('instance', opts.overrides.monitorHost, nextPort, runtime?.allowedMonitorHosts ?? [], inst.db_type);
+            } catch (err) {
+              if (err instanceof InventoryActionError) return { synced: false, syncStatus: status, monitorId: currentMonitorId, warning: err.code };
+              throw err;
+            }
+          }
+          await this.persistOverrides(pool, 'instance', id, opts.overrides);
+          if (opts.overrides.monitorHost !== undefined) effectiveHost = opts.overrides.monitorHost || inst.host;
+          if (opts.overrides.monitorPort !== undefined) effectivePort = opts.overrides.monitorPort ?? inst.port;
+          if (opts.overrides.collectionInterval !== undefined) effectiveInterval = opts.overrides.collectionInterval;
         }
-      }
-      await this.persistOverrides(pool, 'instance', id, opts.overrides);
-    }
-    if (status === 'none' || (!monitorId && !instBefore.hertzbeat_owner_key)) {
-      return { synced: false, syncStatus: 'none' };
-    }
-    const relevant = Boolean(opts.monitorRelevantChanged || opts.credentialsChanged || opts.overrides?.hasOverrideChange);
-    if (!relevant) return { synced: false, syncStatus: status, monitorId };
-    if (!runtime) return { synced: false, syncStatus: status, monitorId, warning: 'HERTZBEAT_DISABLED' };
-
-    const locks = monitorId ? [`monitor:${monitorId}`, `resource:instance:${id}`] : [`resource:instance:${id}`];
-    return this.mutex.runExclusive(locks, async () => {
-      const inst = await instanceDatabaseService.getInstanceById(id);
-      if (!inst || inst.lifecycle_state !== 'available') return { synced: false, syncStatus: 'none' };
-      const effectiveHost = inst.hertzbeat_monitor_host || inst.host;
-      const effectivePort = inst.hertzbeat_monitor_port ?? inst.port;
-      const password = opts.credentialsChanged
-        ? (await instanceDatabaseService.getInstancePassword(id).catch(() => null))
-        : null;
-      const built = buildDatabaseMonitorParams({
-        dbType: inst.db_type,
-        host: effectiveHost,
-        port: effectivePort,
-        databaseName: inst.database_name,
-        username: inst.username || undefined,
-        password: password || undefined,
-      });
-      if (!built.supported) {
-        await this.setSyncColumns(pool, 'instance', id, { syncStatus: 'sync_failed', lastError: built.reason });
-        return { synced: false, syncStatus: 'sync_failed', monitorId: inst.hertzbeat_monitor_id, warning: built.reason };
-      }
-      if (!inst.hertzbeat_monitor_id) {
-        const fullPw = password ?? (await instanceDatabaseService.getInstancePassword(id).catch(() => null));
-        if (!fullPw) {
-          return { synced: false, syncStatus: inst.hertzbeat_sync_status ?? 'sync_failed', warning: 'CREDENTIAL_REQUIRED_FOR_MONITOR' };
+        if (status === 'none' || (!currentMonitorId && !inst.hertzbeat_owner_key)) {
+          return { synced: false, syncStatus: 'none' };
         }
-        const fullBuilt = buildDatabaseMonitorParams({
-          dbType: inst.db_type, host: effectiveHost, port: effectivePort, databaseName: inst.database_name,
-          username: inst.username, password: fullPw,
+        const relevant = Boolean(opts.monitorRelevantChanged || opts.credentialsChanged || opts.overrides?.hasOverrideChange);
+        if (!relevant) return { synced: false, syncStatus: status, monitorId: currentMonitorId };
+        if (!runtime) return { synced: false, syncStatus: status, monitorId: currentMonitorId, warning: 'HERTZBEAT_DISABLED' };
+        const persistedMonitorHost = opts.overrides?.monitorHost !== undefined ? opts.overrides.monitorHost : inst.hertzbeat_monitor_host;
+        if (persistedMonitorHost) {
+          try {
+            await this.validateMonitorHost('instance', persistedMonitorHost, effectivePort, runtime.allowedMonitorHosts, inst.db_type);
+          } catch (err) {
+            if (err instanceof InventoryActionError) {
+              await this.setSyncColumns(pool, 'instance', id, { syncStatus: 'sync_failed', lastError: err.code, ...(currentMonitorId ? { expectedMonitorId: currentMonitorId } : {}) });
+              return { synced: false, syncStatus: 'sync_failed', monitorId: currentMonitorId, warning: err.code };
+            }
+            throw err;
+          }
+        }
+        const dbSecret = opts.credentialsChanged
+          ? (await instanceDatabaseService.getInstancePassword(id).catch(() => null))
+          : null;
+        const built = buildDatabaseMonitorParams({
+          dbType: inst.db_type,
+          host: effectiveHost,
+          port: effectivePort,
+          databaseName: inst.database_name,
+          username: inst.username || undefined,
+          password: dbSecret || undefined,
         });
-        if (!fullBuilt.supported) return { synced: false, syncStatus: 'sync_failed', warning: fullBuilt.reason };
-        return this.pushCreateOrDedup(
-          pool, runtime.client, 'instance', id, inst.name, inst.hertzbeat_owner_key || randomUUID(),
-          fullBuilt.value.app, effectiveHost, effectivePort, inst.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL,
-          fullBuilt.value.params,
+        if (!built.supported) {
+          await this.setSyncColumns(pool, 'instance', id, { syncStatus: 'sync_failed', lastError: built.reason, ...(currentMonitorId ? { expectedMonitorId: currentMonitorId } : {}) });
+          return { synced: false, syncStatus: 'sync_failed', monitorId: currentMonitorId, warning: built.reason };
+        }
+        if (!currentMonitorId) {
+          const fullSecret = dbSecret ?? (await instanceDatabaseService.getInstancePassword(id).catch(() => null));
+          if (!fullSecret) {
+            return { synced: false, syncStatus: inst.hertzbeat_sync_status ?? 'sync_failed', warning: 'CREDENTIAL_REQUIRED_FOR_MONITOR' };
+          }
+          const fullBuilt = buildDatabaseMonitorParams({
+            dbType: inst.db_type, host: effectiveHost, port: effectivePort, databaseName: inst.database_name,
+            username: inst.username, password: fullSecret,
+          });
+          if (!fullBuilt.supported) return { synced: false, syncStatus: 'sync_failed', warning: fullBuilt.reason };
+          return this.pushCreateOrDedup(
+            pool, runtime.client, 'instance', id, inst.name, inst.hertzbeat_owner_key || randomUUID(),
+            fullBuilt.value.app, effectiveHost, effectivePort, effectiveInterval,
+            fullBuilt.value.params,
+          );
+        }
+        return this.pushUpdateExisting(
+          pool, runtime.client, 'instance', id, currentMonitorId,
+          effectiveHost, effectivePort, effectiveInterval,
+          built.value.params, Boolean(opts.credentialsChanged && dbSecret),
         );
-      }
-      return this.pushUpdateExisting(
-        pool, runtime.client, 'instance', id, inst.hertzbeat_monitor_id,
-        effectiveHost, effectivePort, inst.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL,
-        built.value.params, Boolean(opts.credentialsChanged && password),
-      );
-    });
+      });
+      if (outcome !== 'retry') return outcome;
+    }
+    return { synced: false, syncStatus: 'sync_failed', warning: 'RESOURCE_STATE_CHANGED' };
   }
 
   async syncServerCreate(id: number, overrides: MonitorOverrideInput): Promise<SyncOutcome> {
@@ -686,6 +735,9 @@ export class ManagedInventoryService {
     return this.mutex.runExclusive([`resource:server:${id}`], async () => {
       const srv = await serverDatabaseService.getServerById(id);
       if (!srv) return { synced: false, syncStatus: 'none' };
+      if (srv.hertzbeat_monitor_id != null || (srv.hertzbeat_sync_status && srv.hertzbeat_sync_status !== 'none')) {
+        return { synced: srv.hertzbeat_sync_status === 'synced', syncStatus: srv.hertzbeat_sync_status ?? 'none', monitorId: srv.hertzbeat_monitor_id ?? null };
+      }
       const effectiveHost = srv.hertzbeat_monitor_host || srv.host;
       const effectivePort = srv.hertzbeat_monitor_port ?? srv.port;
       try {
@@ -724,72 +776,94 @@ export class ManagedInventoryService {
   ): Promise<SyncOutcome> {
     const pool = this.poolProvider();
     if (!pool) return { synced: false, syncStatus: 'none' };
-    const before = await serverDatabaseService.getServerById(id);
-    if (!before) return { synced: false, syncStatus: 'none' };
     const runtime = await this.resolveDbRuntime();
-    const status = before.hertzbeat_sync_status ?? 'none';
-    const monitorId = before.hertzbeat_monitor_id ?? null;
-    if (opts.overrides?.hasOverrideChange) {
-      const nextPort = opts.overrides.monitorPort !== undefined ? (opts.overrides.monitorPort ?? before.port) : (before.hertzbeat_monitor_port ?? before.port);
-      if (opts.overrides.monitorHost) {
-        try {
-          await this.validateMonitorHost('server', opts.overrides.monitorHost, nextPort, runtime?.allowedMonitorHosts ?? []);
-        } catch (err) {
-          if (err instanceof InventoryActionError) return { synced: false, syncStatus: status, monitorId, warning: err.code };
-          throw err;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const before = await serverDatabaseService.getServerById(id);
+      if (!before) return { synced: false, syncStatus: 'none' };
+      const peekMonitorId = before.hertzbeat_monitor_id ?? null;
+      const locks = peekMonitorId ? [`monitor:${peekMonitorId}`, `resource:server:${id}`] : [`resource:server:${id}`];
+      const outcome = await this.mutex.runExclusive<SyncOutcome | 'retry'>(locks, async () => {
+        const srv = await serverDatabaseService.getServerById(id);
+        if (!srv) return { synced: false, syncStatus: 'none' };
+        const currentMonitorId = srv.hertzbeat_monitor_id ?? null;
+        if (currentMonitorId !== null && currentMonitorId !== peekMonitorId) return 'retry';
+        const status = srv.hertzbeat_sync_status ?? 'none';
+        let effectiveHost = srv.hertzbeat_monitor_host || srv.host;
+        let effectivePort = srv.hertzbeat_monitor_port ?? srv.port;
+        let effectiveInterval = srv.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL;
+        if (opts.overrides?.hasOverrideChange) {
+          const nextPort = opts.overrides.monitorPort !== undefined ? (opts.overrides.monitorPort ?? srv.port) : (srv.hertzbeat_monitor_port ?? srv.port);
+          if (opts.overrides.monitorHost) {
+            try {
+              await this.validateMonitorHost('server', opts.overrides.monitorHost, nextPort, runtime?.allowedMonitorHosts ?? []);
+            } catch (err) {
+              if (err instanceof InventoryActionError) return { synced: false, syncStatus: status, monitorId: currentMonitorId, warning: err.code };
+              throw err;
+            }
+          }
+          await this.persistOverrides(pool, 'server', id, opts.overrides);
+          if (opts.overrides.monitorHost !== undefined) effectiveHost = opts.overrides.monitorHost || srv.host;
+          if (opts.overrides.monitorPort !== undefined) effectivePort = opts.overrides.monitorPort ?? srv.port;
+          if (opts.overrides.collectionInterval !== undefined) effectiveInterval = opts.overrides.collectionInterval;
         }
-      }
-      await this.persistOverrides(pool, 'server', id, opts.overrides);
-    }
-    if (status === 'none' || (!monitorId && !before.hertzbeat_owner_key)) {
-      return { synced: false, syncStatus: 'none' };
-    }
-    const relevant = Boolean(opts.monitorRelevantChanged || opts.credentialsChanged || opts.overrides?.hasOverrideChange);
-    if (!relevant) return { synced: false, syncStatus: status, monitorId };
-    if (!runtime) return { synced: false, syncStatus: status, monitorId, warning: 'HERTZBEAT_DISABLED' };
-
-    const locks = monitorId ? [`monitor:${monitorId}`, `resource:server:${id}`] : [`resource:server:${id}`];
-    return this.mutex.runExclusive(locks, async () => {
-      const srv = await serverDatabaseService.getServerById(id);
-      if (!srv) return { synced: false, syncStatus: 'none' };
-      const effectiveHost = srv.hertzbeat_monitor_host || srv.host;
-      const effectivePort = srv.hertzbeat_monitor_port ?? srv.port;
-      const creds = await serverDatabaseService.getDecryptedCredentials(id).catch(() => null);
-      const nextCred = opts.credentialsChanged ? creds?.password : undefined;
-      const built = buildServerMonitorParams({
-        osType: srv.os_type,
-        existingApp: srv.hertzbeat_app,
-        host: effectiveHost,
-        port: effectivePort,
-        credentialType: srv.credential_type,
-        username: creds?.username,
-        password: nextCred,
-      });
-      if (!built.supported) {
-        await this.setSyncColumns(pool, 'server', id, { syncStatus: 'sync_failed', lastError: built.reason });
-        return { synced: false, syncStatus: 'sync_failed', monitorId: srv.hertzbeat_monitor_id, warning: built.reason };
-      }
-      if (!srv.hertzbeat_monitor_id) {
-        if (!creds?.password || !creds.username) {
-          return { synced: false, syncStatus: srv.hertzbeat_sync_status ?? 'sync_failed', warning: 'CREDENTIAL_REQUIRED_FOR_MONITOR' };
+        if (status === 'none' || (!currentMonitorId && !srv.hertzbeat_owner_key)) {
+          return { synced: false, syncStatus: 'none' };
         }
-        const full = buildServerMonitorParams({
-          osType: srv.os_type, existingApp: srv.hertzbeat_app, host: effectiveHost, port: effectivePort,
-          credentialType: srv.credential_type, username: creds.username, password: creds.password,
+        const relevant = Boolean(opts.monitorRelevantChanged || opts.credentialsChanged || opts.overrides?.hasOverrideChange);
+        if (!relevant) return { synced: false, syncStatus: status, monitorId: currentMonitorId };
+        if (!runtime) return { synced: false, syncStatus: status, monitorId: currentMonitorId, warning: 'HERTZBEAT_DISABLED' };
+        const persistedMonitorHost = opts.overrides?.monitorHost !== undefined ? opts.overrides.monitorHost : srv.hertzbeat_monitor_host;
+        if (persistedMonitorHost) {
+          try {
+            await this.validateMonitorHost('server', persistedMonitorHost, effectivePort, runtime.allowedMonitorHosts);
+          } catch (err) {
+            if (err instanceof InventoryActionError) {
+              await this.setSyncColumns(pool, 'server', id, { syncStatus: 'sync_failed', lastError: err.code, ...(currentMonitorId ? { expectedMonitorId: currentMonitorId } : {}) });
+              return { synced: false, syncStatus: 'sync_failed', monitorId: currentMonitorId, warning: err.code };
+            }
+            throw err;
+          }
+        }
+        const creds = await serverDatabaseService.getDecryptedCredentials(id).catch(() => null);
+        const srvSecret = creds ? creds.password : undefined;
+        const nextCred = opts.credentialsChanged ? srvSecret : undefined;
+        const built = buildServerMonitorParams({
+          osType: srv.os_type,
+          existingApp: srv.hertzbeat_app,
+          host: effectiveHost,
+          port: effectivePort,
+          credentialType: srv.credential_type,
+          username: creds?.username,
+          password: nextCred,
         });
-        if (!full.supported) return { synced: false, syncStatus: 'sync_failed', warning: full.reason };
-        return this.pushCreateOrDedup(
-          pool, runtime.client, 'server', id, srv.label || srv.host, srv.hertzbeat_owner_key || randomUUID(),
-          full.value.app, effectiveHost, effectivePort, srv.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL,
-          full.value.params,
+        if (!built.supported) {
+          await this.setSyncColumns(pool, 'server', id, { syncStatus: 'sync_failed', lastError: built.reason, ...(currentMonitorId ? { expectedMonitorId: currentMonitorId } : {}) });
+          return { synced: false, syncStatus: 'sync_failed', monitorId: currentMonitorId, warning: built.reason };
+        }
+        if (!currentMonitorId) {
+          if (!srvSecret || !creds?.username) {
+            return { synced: false, syncStatus: srv.hertzbeat_sync_status ?? 'sync_failed', warning: 'CREDENTIAL_REQUIRED_FOR_MONITOR' };
+          }
+          const full = buildServerMonitorParams({
+            osType: srv.os_type, existingApp: srv.hertzbeat_app, host: effectiveHost, port: effectivePort,
+            credentialType: srv.credential_type, username: creds.username, password: srvSecret,
+          });
+          if (!full.supported) return { synced: false, syncStatus: 'sync_failed', warning: full.reason };
+          return this.pushCreateOrDedup(
+            pool, runtime.client, 'server', id, srv.label || srv.host, srv.hertzbeat_owner_key || randomUUID(),
+            full.value.app, effectiveHost, effectivePort, effectiveInterval,
+            full.value.params,
+          );
+        }
+        return this.pushUpdateExisting(
+          pool, runtime.client, 'server', id, currentMonitorId,
+          effectiveHost, effectivePort, effectiveInterval,
+          built.value.params, Boolean(opts.credentialsChanged && srvSecret),
         );
-      }
-      return this.pushUpdateExisting(
-        pool, runtime.client, 'server', id, srv.hertzbeat_monitor_id,
-        effectiveHost, effectivePort, srv.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL,
-        built.value.params, Boolean(opts.credentialsChanged && creds?.password),
-      );
-    });
+      });
+      if (outcome !== 'retry') return outcome;
+    }
+    return { synced: false, syncStatus: 'sync_failed', warning: 'RESOURCE_STATE_CHANGED' };
   }
 
   async syncNetworkDeviceCreate(id: number, overrides: MonitorOverrideInput): Promise<SyncOutcome> {
@@ -814,6 +888,13 @@ export class ManagedInventoryService {
     return this.mutex.runExclusive([`resource:network-device:${id}`], async () => {
       const [[row]] = await pool.execute<RowDataPacket[]>('SELECT * FROM network_devices WHERE id = ? LIMIT 1', [id]);
       if (!row) return { synced: false, syncStatus: 'none' };
+      if (row.hertzbeat_monitor_id != null || (row.hertzbeat_sync_status && row.hertzbeat_sync_status !== 'none')) {
+        return {
+          synced: row.hertzbeat_sync_status === 'synced',
+          syncStatus: (row.hertzbeat_sync_status ?? 'none') as HertzBeatSyncStatus,
+          monitorId: row.hertzbeat_monitor_id != null ? Number(row.hertzbeat_monitor_id) : null,
+        };
+      }
       const effectiveHost = row.hertzbeat_monitor_host || row.host;
       const effectivePort = Number(row.hertzbeat_monitor_port ?? row.snmp_port);
       try {
@@ -846,110 +927,128 @@ export class ManagedInventoryService {
   ): Promise<SyncOutcome> {
     const pool = this.poolProvider();
     if (!pool) return { synced: false, syncStatus: 'none' };
-    const [[before]] = await pool.execute<RowDataPacket[]>('SELECT * FROM network_devices WHERE id = ? LIMIT 1', [id]);
-    if (!before) return { synced: false, syncStatus: 'none' };
     const runtime = await this.resolveDbRuntime();
-    const status = (before.hertzbeat_sync_status ?? 'none') as HertzBeatSyncStatus;
-    const monitorId = before.hertzbeat_monitor_id != null ? Number(before.hertzbeat_monitor_id) : null;
-    if (opts.overrides?.hasOverrideChange) {
-      const nextPort = opts.overrides.monitorPort !== undefined ? (opts.overrides.monitorPort ?? Number(before.snmp_port)) : Number(before.hertzbeat_monitor_port ?? before.snmp_port);
-      if (opts.overrides.monitorHost) {
-        try {
-          await this.validateMonitorHost('network-device', opts.overrides.monitorHost, nextPort, runtime?.allowedMonitorHosts ?? []);
-        } catch (err) {
-          if (err instanceof InventoryActionError) return { synced: false, syncStatus: status, monitorId, warning: err.code };
-          throw err;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const [[before]] = await pool.execute<RowDataPacket[]>('SELECT * FROM network_devices WHERE id = ? LIMIT 1', [id]);
+      if (!before) return { synced: false, syncStatus: 'none' };
+      const peekMonitorId = before.hertzbeat_monitor_id != null ? Number(before.hertzbeat_monitor_id) : null;
+      const locks = peekMonitorId ? [`monitor:${peekMonitorId}`, `resource:network-device:${id}`] : [`resource:network-device:${id}`];
+      const outcome = await this.mutex.runExclusive<SyncOutcome | 'retry'>(locks, async () => {
+        const [[row]] = await pool.execute<RowDataPacket[]>('SELECT * FROM network_devices WHERE id = ? LIMIT 1', [id]);
+        if (!row) return { synced: false, syncStatus: 'none' };
+        const currentMonitorId = row.hertzbeat_monitor_id != null ? Number(row.hertzbeat_monitor_id) : null;
+        if (currentMonitorId !== null && currentMonitorId !== peekMonitorId) return 'retry';
+        const status = (row.hertzbeat_sync_status ?? 'none') as HertzBeatSyncStatus;
+        let effectiveHost = row.hertzbeat_monitor_host || row.host;
+        let effectivePort = Number(row.hertzbeat_monitor_port ?? row.snmp_port);
+        let effectiveInterval = Number(row.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL);
+        if (opts.overrides?.hasOverrideChange) {
+          const nextPort = opts.overrides.monitorPort !== undefined ? (opts.overrides.monitorPort ?? Number(row.snmp_port)) : Number(row.hertzbeat_monitor_port ?? row.snmp_port);
+          if (opts.overrides.monitorHost) {
+            try {
+              await this.validateMonitorHost('network-device', opts.overrides.monitorHost, nextPort, runtime?.allowedMonitorHosts ?? []);
+            } catch (err) {
+              if (err instanceof InventoryActionError) return { synced: false, syncStatus: status, monitorId: currentMonitorId, warning: err.code };
+              throw err;
+            }
+          }
+          await this.persistOverrides(pool, 'network-device', id, opts.overrides);
+          if (opts.overrides.monitorHost !== undefined) effectiveHost = opts.overrides.monitorHost || row.host;
+          if (opts.overrides.monitorPort !== undefined) effectivePort = opts.overrides.monitorPort ?? Number(row.snmp_port);
+          if (opts.overrides.collectionInterval !== undefined) effectiveInterval = opts.overrides.collectionInterval;
         }
-      }
-      await this.persistOverrides(pool, 'network-device', id, opts.overrides);
-    }
-    if (status === 'none' || (!monitorId && !before.hertzbeat_owner_key)) {
-      return { synced: false, syncStatus: 'none' };
-    }
-    const relevant = Boolean(opts.monitorRelevantChanged || opts.credentialsChanged || opts.overrides?.hasOverrideChange);
-    if (!relevant) return { synced: false, syncStatus: status, monitorId };
-    if (!runtime) return { synced: false, syncStatus: status, monitorId, warning: 'HERTZBEAT_DISABLED' };
-
-    const locks = monitorId ? [`monitor:${monitorId}`, `resource:network-device:${id}`] : [`resource:network-device:${id}`];
-    return this.mutex.runExclusive(locks, async () => {
-      const [[row]] = await pool.execute<RowDataPacket[]>('SELECT * FROM network_devices WHERE id = ? LIMIT 1', [id]);
-      if (!row) return { synced: false, syncStatus: 'none' };
-      const effectiveHost = row.hertzbeat_monitor_host || row.host;
-      const effectivePort = Number(row.hertzbeat_monitor_port ?? row.snmp_port);
-      const creds = await this.readSnmpCredentialsSafe(id);
-      if (opts.credentialsChanged || !row.hertzbeat_monitor_id || creds) {
-        const built = buildNetworkMonitorParams({
-          vendor: row.vendor,
-          existingApp: row.hertzbeat_app,
-          host: effectiveHost,
-          snmpPort: effectivePort,
-          credentials: creds,
-        });
-        if (!built.supported) {
-          // If adopted without Slide SNMP creds and only interval/monitorHost changed, update non-secret params only.
-          if (!opts.credentialsChanged && !creds && row.hertzbeat_monitor_id) {
-            return this.pushUpdateExisting(
-              pool, runtime.client, 'network-device', id, Number(row.hertzbeat_monitor_id),
-              effectiveHost, effectivePort, Number(row.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL),
-              [
-                { field: 'host', type: 1, paramValue: unbracketHost(effectiveHost) },
-                { field: 'port', type: 0, paramValue: String(effectivePort) },
-              ],
-              false,
+        if (status === 'none' || (!currentMonitorId && !row.hertzbeat_owner_key)) {
+          return { synced: false, syncStatus: 'none' };
+        }
+        const relevant = Boolean(opts.monitorRelevantChanged || opts.credentialsChanged || opts.overrides?.hasOverrideChange);
+        if (!relevant) return { synced: false, syncStatus: status, monitorId: currentMonitorId };
+        if (!runtime) return { synced: false, syncStatus: status, monitorId: currentMonitorId, warning: 'HERTZBEAT_DISABLED' };
+        const persistedMonitorHost = opts.overrides?.monitorHost !== undefined ? opts.overrides.monitorHost : row.hertzbeat_monitor_host;
+        if (persistedMonitorHost) {
+          try {
+            await this.validateMonitorHost('network-device', persistedMonitorHost, effectivePort, runtime.allowedMonitorHosts);
+          } catch (err) {
+            if (err instanceof InventoryActionError) {
+              await this.setSyncColumns(pool, 'network-device', id, { syncStatus: 'sync_failed', lastError: err.code, ...(currentMonitorId ? { expectedMonitorId: currentMonitorId } : {}) });
+              return { synced: false, syncStatus: 'sync_failed', monitorId: currentMonitorId, warning: err.code };
+            }
+            throw err;
+          }
+        }
+        const creds = await this.readSnmpCredentialsSafe(id);
+        if (opts.credentialsChanged || !currentMonitorId || creds) {
+          const built = buildNetworkMonitorParams({
+            vendor: row.vendor,
+            existingApp: row.hertzbeat_app,
+            host: effectiveHost,
+            snmpPort: effectivePort,
+            credentials: creds,
+          });
+          if (!built.supported) {
+            await this.setSyncColumns(pool, 'network-device', id, { syncStatus: 'sync_failed', lastError: built.reason, ...(currentMonitorId ? { expectedMonitorId: currentMonitorId } : {}) });
+            return { synced: false, syncStatus: 'sync_failed', monitorId: currentMonitorId, warning: built.reason };
+          }
+          if (!currentMonitorId) {
+            return this.pushCreateOrDedup(
+              pool, runtime.client, 'network-device', id, row.name || row.host, row.hertzbeat_owner_key || randomUUID(),
+              built.value.app, effectiveHost, effectivePort, effectiveInterval,
+              built.value.params,
             );
           }
-          await this.setSyncColumns(pool, 'network-device', id, { syncStatus: 'sync_failed', lastError: built.reason });
-          return { synced: false, syncStatus: 'sync_failed', monitorId: row.hertzbeat_monitor_id ? Number(row.hertzbeat_monitor_id) : null, warning: built.reason };
-        }
-        if (!row.hertzbeat_monitor_id) {
-          return this.pushCreateOrDedup(
-            pool, runtime.client, 'network-device', id, row.name || row.host, row.hertzbeat_owner_key || randomUUID(),
-            built.value.app, effectiveHost, effectivePort, Number(row.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL),
-            built.value.params,
+          return this.pushUpdateExisting(
+            pool, runtime.client, 'network-device', id, currentMonitorId,
+            effectiveHost, effectivePort, effectiveInterval,
+            built.value.params, Boolean(opts.credentialsChanged),
+            opts.credentialsChanged ? SNMP_CREDENTIAL_PARAM_FIELDS : undefined,
           );
         }
         return this.pushUpdateExisting(
-          pool, runtime.client, 'network-device', id, Number(row.hertzbeat_monitor_id),
-          effectiveHost, effectivePort, Number(row.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL),
-          built.value.params, Boolean(opts.credentialsChanged),
+          pool, runtime.client, 'network-device', id, currentMonitorId,
+          effectiveHost, effectivePort, effectiveInterval,
+          [
+            { field: 'host', type: 1, paramValue: unbracketHost(effectiveHost) },
+            { field: 'port', type: 0, paramValue: String(effectivePort) },
+          ],
+          false,
         );
-      }
-      return this.pushUpdateExisting(
-        pool, runtime.client, 'network-device', id, Number(row.hertzbeat_monitor_id),
-        effectiveHost, effectivePort, Number(row.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL),
-        [
-          { field: 'host', type: 1, paramValue: unbracketHost(effectiveHost) },
-          { field: 'port', type: 0, paramValue: String(effectivePort) },
-        ],
-        false,
-      );
-    });
+      });
+      if (outcome !== 'retry') return outcome;
+    }
+    return { synced: false, syncStatus: 'sync_failed', warning: 'RESOURCE_STATE_CHANGED' };
   }
 
   private async removeRemoteMonitorIfNeeded(
     monitorId: number | null,
     options: DeleteOptions,
   ): Promise<
-    | { ok: true; statusCode?: undefined; error?: undefined; forceLocalAllowed?: undefined }
-    | { ok: false; statusCode: number; error: string; forceLocalAllowed?: boolean }
+    | { ok: true; deletedRemote: boolean; statusCode?: undefined; error?: undefined; forceLocalAllowed?: undefined }
+    | { ok: false; deletedRemote?: false; statusCode: number; error: string; forceLocalAllowed?: boolean }
   > {
     const deleteRemote = options.deleteRemote !== false;
     const forceLocal = options.forceLocal === true;
-    if (monitorId === null || !deleteRemote) return { ok: true };
+    if (monitorId === null || !deleteRemote) return { ok: true, deletedRemote: false };
 
     const boundRuleMonitors = parseAlertRuleMonitorIds(this.envProvider());
-    if (boundRuleMonitors.has(monitorId)) {
+    if (!boundRuleMonitors.ok || !boundRuleMonitors.ids) {
+      return { ok: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_CONFIG_INVALID' };
+    }
+    if (boundRuleMonitors.ids.has(monitorId)) {
       return { ok: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BOUND' };
     }
 
     const runtime = await this.resolveDbRuntime();
-    if (!runtime) return { ok: true };
+    if (!runtime) {
+      if (forceLocal) return { ok: true, deletedRemote: false };
+      const state = await this.runtimeManager.inspectConfigState();
+      if (state === 'absent') return { ok: true, deletedRemote: false };
+      return { ok: false, statusCode: 409, error: 'HERTZBEAT_REMOTE_DELETE_FAILED', forceLocalAllowed: true };
+    }
 
     // Verify monitor app is within the 9-app whitelist before deleting (never delete `website`!).
     const detail = await runtime.client.getMonitor(monitorId);
-    if (detail.kind === 'not_found') return { ok: true };
+    if (detail.kind === 'not_found') return { ok: true, deletedRemote: true };
     if (detail.kind !== 'found') {
-      if (forceLocal) return { ok: true };
+      if (forceLocal) return { ok: true, deletedRemote: false };
       return { ok: false, statusCode: 409, error: 'HERTZBEAT_REMOTE_DELETE_FAILED', forceLocalAllowed: true };
     }
     if (!isAllowedHertzBeatApp(detail.data.monitor.app)) {
@@ -957,10 +1056,10 @@ export class ManagedInventoryService {
     }
     const deleted = await runtime.client.deleteMonitors([monitorId]);
     if (deleted.kind !== 'found' && deleted.kind !== 'not_found') {
-      if (forceLocal) return { ok: true };
+      if (forceLocal) return { ok: true, deletedRemote: false };
       return { ok: false, statusCode: 409, error: 'HERTZBEAT_REMOTE_DELETE_FAILED', forceLocalAllowed: true };
     }
-    return { ok: true };
+    return { ok: true, deletedRemote: true };
   }
 
   async deleteInstance(
@@ -1059,6 +1158,9 @@ export class ManagedInventoryService {
         }
         const res = await deleteLocal(id);
         if (!res.success) {
+          if (remote.deletedRemote && monitorId !== null) {
+            await this.setSyncColumns(pool, 'server', id, { syncStatus: 'remote_missing', lastError: 'MONITOR_DELETED_LOCAL_FAILED', expectedMonitorId: monitorId }).catch(() => undefined);
+          }
           const statusCode = res.error === 'SERVER_HAS_INSTANCE_RELATIONS' || res.error === SERVER_HAS_HISTORICAL_REPORTS ? 409 : 400;
           return { success: false, statusCode, error: res.error };
         }
@@ -1104,6 +1206,9 @@ export class ManagedInventoryService {
         }
         const res = await deleteLocal(id);
         if (!res.success) {
+          if (remote.deletedRemote && monitorId !== null) {
+            await this.setSyncColumns(pool, 'network-device', id, { syncStatus: 'remote_missing', lastError: 'MONITOR_DELETED_LOCAL_FAILED', expectedMonitorId: monitorId }).catch(() => undefined);
+          }
           const statusCode = res.error === '网络设备不存在' ? 404 : res.error === 'NETWORK_DEVICE_HAS_RELATIONS' ? 409 : 400;
           return { success: false, statusCode, error: res.error };
         }
@@ -1120,12 +1225,18 @@ export class ManagedInventoryService {
     }
   }
 
-  private assertResourceWritePermission(actor: ActorContext, kind: HertzBeatResourceKind, resourceId?: number): void {
+  private assertResourceWritePermission(
+    actor: ActorContext,
+    kind: HertzBeatResourceKind,
+    resourceId?: number,
+    options?: { requireManage?: boolean },
+  ): void {
     const perms = new Set(actor.permissions);
-    const isAdmin = perms.has('admin:*') || perms.has('*');
+    const isAdmin = isRoleAdmin(actor);
     if (kind === 'instance') {
       if (resourceId !== undefined) {
-        if ((!isAdmin && !hasPermission(perms, 'instance:update')) || !hasInstanceAccess(actor, resourceId, 'read-write')) {
+        const required = options?.requireManage ? 'instance:manage' : 'instance:update';
+        if ((!isAdmin && !hasPermission(perms, required)) || !hasInstanceAccess(actor, resourceId, 'read-write')) {
           throw new InventoryActionError(403, 'FORBIDDEN');
         }
       } else if (!isAdmin && !(hasPermission(perms, 'instance:create') && hasPermission(perms, 'instance:manage'))) {
@@ -1155,12 +1266,8 @@ export class ManagedInventoryService {
 
   async listUnclaimed(actor: ActorContext, options: { includePaused?: boolean } = {}): Promise<UnclaimedMonitorItem[]> {
     this.assertHumanUnboundedActor(actor);
-    const runtime = await this.resolveDbRuntime();
-    if (!runtime) throw new InventoryActionError(409, 'HERTZBEAT_NOT_ENABLED');
-    const pool = this.requirePool();
-
     const perms = new Set(actor.permissions);
-    const isAdmin = perms.has('admin:*') || perms.has('*');
+    const isAdmin = isRoleAdmin(actor);
     const allowDb = isAdmin || (hasPermission(perms, 'instance:create') && hasPermission(perms, 'instance:manage'));
     const allowSrv = isAdmin || hasPermission(perms, 'servers:manage');
     const allowNet = isAdmin || hasPermission(perms, 'network_devices:manage');
@@ -1169,6 +1276,10 @@ export class ManagedInventoryService {
       (isDatabaseApp(app) && allowDb) || (isServerApp(app) && allowSrv) || (isNetworkApp(app) && allowNet),
     );
     if (!apps.length) throw new InventoryActionError(403, 'FORBIDDEN');
+
+    const runtime = await this.resolveDbRuntime();
+    if (!runtime) throw new InventoryActionError(409, 'HERTZBEAT_NOT_ENABLED');
+    const pool = this.requirePool();
 
     const [boundRows] = await pool.execute<RowDataPacket[]>(
       `SELECT hertzbeat_monitor_id AS mid FROM database_instances WHERE hertzbeat_monitor_id IS NOT NULL AND lifecycle_state <> 'deleted'
@@ -1247,7 +1358,7 @@ export class ManagedInventoryService {
     }
     if (input.mode === 'link') {
       if (!isPositiveInt(input.resourceId)) throw new InventoryActionError(400, 'RESOURCE_ID_INVALID');
-      this.assertResourceWritePermission(actor, input.resourceKind, input.resourceId);
+      this.assertResourceWritePermission(actor, input.resourceKind, input.resourceId, { requireManage: true });
     } else {
       this.assertResourceWritePermission(actor, input.resourceKind);
     }
@@ -1280,12 +1391,18 @@ export class ManagedInventoryService {
         throw new InventoryActionError(400, 'MONITOR_INSTANCE_TOO_LONG');
       }
 
-      // Validate Slide-side target before opening DB transaction (no DNS/IO inside SQL txn).
+      // Validate Slide-side target and monitorHost before opening DB transaction (no DNS/IO inside SQL txn).
       let slideHost = info.host;
       let slidePort = info.port;
       let vendor: 'huawei' | 'cisco' | undefined;
+      let peekLinkHost: string | null = null;
+      const infoDbType = isDatabaseApp(info.app) ? databaseTypeForApp(info.app) : undefined;
       if (input.mode === 'create') {
-        if (input.host !== undefined && input.host.trim()) slideHost = unbracketHost(input.host.trim());
+        if (input.host !== undefined && input.host.trim()) {
+          const parsedHost = unbracketHost(input.host.trim());
+          if (!parsedHost) throw new InventoryActionError(400, 'HERTZBEAT_ADOPT_INVALID');
+          slideHost = parsedHost;
+        }
         if (input.port !== undefined) {
           if (!Number.isInteger(input.port) || input.port < 1 || input.port > 65_535) {
             throw new InventoryActionError(400, 'RESOURCE_PORT_INVALID');
@@ -1293,8 +1410,7 @@ export class ManagedInventoryService {
           slidePort = input.port;
         }
         if (info.resourceKind === 'instance') {
-          const dbType = databaseTypeForApp(info.app as 'mysql' | 'postgresql' | 'oracle' | 'dm');
-          try { await authorizeDatabaseTarget({ host: slideHost, port: slidePort, dbType }); }
+          try { await authorizeDatabaseTarget({ host: slideHost, port: slidePort, dbType: infoDbType! }); }
           catch { throw new InventoryActionError(400, 'DB_TARGET_DENIED'); }
         } else if (info.resourceKind === 'server') {
           try { await authorizeServerTarget({ host: slideHost, port: slidePort }); }
@@ -1309,6 +1425,31 @@ export class ManagedInventoryService {
           vendor = input.vendor;
           try { slideHost = validateNetworkHost(slideHost); }
           catch { throw new InventoryActionError(400, 'NETWORK_DEVICE_HOST_INVALID'); }
+          try { await authorizeNetworkDeviceTarget({ host: slideHost, port: slidePort }); }
+          catch { throw new InventoryActionError(400, 'NETWORK_DEVICE_TARGET_DENIED'); }
+        }
+        if (unbracketHost(info.host).toLowerCase() !== unbracketHost(slideHost).toLowerCase()) {
+          await this.validateMonitorHost(info.resourceKind, info.host, info.port, runtime.allowedMonitorHosts, infoDbType);
+        }
+      } else {
+        const peekTable = tableForKind(info.resourceKind);
+        const peekExtra = info.resourceKind === 'instance' ? " AND lifecycle_state = 'available'" : '';
+        const peekPortCol = info.resourceKind === 'network-device' ? 'snmp_port' : 'port';
+        const [[peekTarget]] = await pool.execute<RowDataPacket[]>(
+          `SELECT host, ${peekPortCol} AS port FROM ${peekTable} WHERE id = ?${peekExtra} LIMIT 1`,
+          [input.resourceId!],
+        );
+        if (!peekTarget) throw new InventoryActionError(404, 'RESOURCE_NOT_FOUND');
+        peekLinkHost = String(peekTarget.host);
+        if (info.resourceKind === 'instance' && !hasUnrestrictedInstanceAccess(actor)) {
+          const hostMatches = unbracketHost(info.host).toLowerCase() === unbracketHost(peekLinkHost).toLowerCase();
+          const portMatches = info.port === Number(peekTarget.port);
+          if (!hostMatches || !portMatches) {
+            throw new InventoryActionError(403, 'FORBIDDEN');
+          }
+        }
+        if (unbracketHost(info.host).toLowerCase() !== unbracketHost(peekLinkHost).toLowerCase()) {
+          await this.validateMonitorHost(info.resourceKind, info.host, info.port, runtime.allowedMonitorHosts, infoDbType);
         }
       }
 
@@ -1323,6 +1464,7 @@ export class ManagedInventoryService {
         let resourceId: number;
         let finalSlideHost = slideHost;
         let finalSlidePort = slidePort;
+        let boundDatabase: string | null = info.database;
 
         if (input.mode === 'create') {
           const monitorHost = info.host !== slideHost ? info.host : null;
@@ -1382,7 +1524,7 @@ export class ManagedInventoryService {
                   hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
                   hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval, hertzbeat_bound_at_ms)
                VALUES (?, ?, ?, ?, ?, ?, 22, 1, ?, ?, 'synced', NULL, ?, ?, ?, 1)`,
-              [name, input.label?.trim() ?? null, slideHost, input.site?.trim() ?? null, vendor!, slidePort,
+              [name, input.label?.trim().slice(0, 128) || null, slideHost, input.site?.trim().slice(0, 128) || null, vendor!, slidePort,
                 info.monitorId, info.app, monitorHost, monitorPort, info.intervals],
             ) as [{ insertId: number }, unknown];
             resourceId = Number(res.insertId);
@@ -1417,6 +1559,22 @@ export class ManagedInventoryService {
           }
           finalSlideHost = String(target.host);
           finalSlidePort = Number(info.resourceKind === 'network-device' ? target.snmp_port : target.port);
+          if (peekLinkHost !== null && finalSlideHost !== peekLinkHost) {
+            await conn.rollback();
+            throw new InventoryActionError(409, 'RESOURCE_STATE_CHANGED');
+          }
+          if (info.resourceKind === 'instance' && !hasUnrestrictedInstanceAccess(actor)) {
+            const hostMatches = unbracketHost(info.host).toLowerCase() === unbracketHost(finalSlideHost).toLowerCase();
+            if (!hostMatches || info.port !== finalSlidePort) {
+              await conn.rollback();
+              throw new InventoryActionError(403, 'FORBIDDEN');
+            }
+          }
+          if (info.resourceKind === 'instance') {
+            boundDatabase = typeof target.database_name === 'string' && target.database_name.trim()
+              ? target.database_name.trim()
+              : null;
+          }
           const monitorHost = info.host !== finalSlideHost ? info.host : null;
           const monitorPort = info.port !== finalSlidePort ? info.port : null;
           await conn.execute(
@@ -1443,7 +1601,7 @@ export class ManagedInventoryService {
           monitorHost: info.host,
           monitorPort: info.port,
           monitorInstance,
-          ...(info.database && ['mysql', 'postgresql', 'oracle'].includes(info.app) ? { database: info.database } : {}),
+          ...(boundDatabase && ['mysql', 'postgresql', 'oracle'].includes(info.app) ? { database: boundDatabase } : {}),
           managed: true,
         };
         await migrateLegacyAlertBindingKeys(conn, runtime.sourceId, newBinding, this.envProvider());
@@ -1478,44 +1636,65 @@ export class ManagedInventoryService {
     const pool = this.requirePool();
     const table = tableForKind(kind);
     const extra = kind === 'instance' ? " AND lifecycle_state = 'available'" : '';
-    const [[row]] = await pool.execute<RowDataPacket[]>(`SELECT * FROM ${table} WHERE id = ?${extra} LIMIT 1`, [id]);
-    if (!row) throw new InventoryActionError(404, 'RESOURCE_NOT_FOUND');
 
-    const status = (row.hertzbeat_sync_status ?? 'none') as HertzBeatSyncStatus;
-    const monitorId = row.hertzbeat_monitor_id != null ? Number(row.hertzbeat_monitor_id) : null;
+    type ProbeDecision =
+      | { action: 'done'; result: SyncOutcome & { taskStatus?: 'up' | 'down' | 'paused' | 'unknown' } }
+      | { action: 'create' }
+      | { action: 'update'; retryCredentials: boolean; taskStatus?: 'up' | 'down' | 'paused' | 'unknown' }
+      | { action: 'retry' };
 
-    if (monitorId === null) {
-      if (status === 'none') {
-        const empty: MonitorOverrideInput = { hasOverrideChange: false, hostOrPortChanged: false };
-        return kind === 'instance' ? this.syncInstanceCreate(id, empty)
-          : kind === 'server' ? this.syncServerCreate(id, empty)
-          : this.syncNetworkDeviceCreate(id, empty);
-      }
-      return kind === 'instance' ? this.syncInstanceUpdate(id, { monitorRelevantChanged: true })
-        : kind === 'server' ? this.syncServerUpdate(id, { monitorRelevantChanged: true })
-        : this.syncNetworkDeviceUpdate(id, { monitorRelevantChanged: true });
+    let decision: ProbeDecision = { action: 'retry' };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const [[peek]] = await pool.execute<RowDataPacket[]>(`SELECT id, hertzbeat_monitor_id FROM ${table} WHERE id = ?${extra} LIMIT 1`, [id]);
+      if (!peek) throw new InventoryActionError(404, 'RESOURCE_NOT_FOUND');
+      const peekMonitorId = peek.hertzbeat_monitor_id != null ? Number(peek.hertzbeat_monitor_id) : null;
+      const locks = peekMonitorId ? [`monitor:${peekMonitorId}`, `resource:${kind}:${id}`] : [`resource:${kind}:${id}`];
+      decision = await this.mutex.runExclusive<ProbeDecision>(locks, async () => {
+        const [[row]] = await pool.execute<RowDataPacket[]>(`SELECT * FROM ${table} WHERE id = ?${extra} LIMIT 1`, [id]);
+        if (!row) throw new InventoryActionError(404, 'RESOURCE_NOT_FOUND');
+        const monitorId = row.hertzbeat_monitor_id != null ? Number(row.hertzbeat_monitor_id) : null;
+        if (monitorId !== null && monitorId !== peekMonitorId) return { action: 'retry' };
+        const status = (row.hertzbeat_sync_status ?? 'none') as HertzBeatSyncStatus;
+        if (monitorId === null) {
+          return status === 'none' ? { action: 'create' } : { action: 'update', retryCredentials: true };
+        }
+        const detail = await runtime.client.getMonitor(monitorId);
+        if (detail.kind === 'not_found') {
+          await this.setSyncColumns(pool, kind, id, { syncStatus: 'remote_missing', lastError: 'MONITOR_NOT_FOUND', expectedMonitorId: monitorId });
+          return { action: 'done', result: { synced: false, syncStatus: 'remote_missing', monitorId, warning: 'MONITOR_NOT_FOUND' } };
+        }
+        if (detail.kind !== 'found') {
+          return { action: 'done', result: { synced: false, syncStatus: status, monitorId, warning: resultErrorCode(detail), taskStatus: 'unknown' } };
+        }
+        const rawTask = detail.data.monitor.status;
+        const taskStatus: 'up' | 'down' | 'paused' | 'unknown' = rawTask === 1 ? 'up' : rawTask === 2 ? 'down' : rawTask === 0 ? 'paused' : 'unknown';
+        if (status === 'sync_failed') {
+          const retryCredentials = Boolean(row.hertzbeat_owner_key)
+            || (typeof row.hertzbeat_last_error === 'string' && row.hertzbeat_last_error.startsWith('CREDENTIAL_'));
+          return { action: 'update', retryCredentials, taskStatus };
+        }
+        if (status !== 'synced') {
+          await this.setSyncColumns(pool, kind, id, { syncStatus: 'synced', lastError: null, expectedMonitorId: monitorId });
+        }
+        return { action: 'done', result: { synced: true, syncStatus: 'synced', monitorId, taskStatus } };
+      });
+      if (decision.action !== 'retry') break;
     }
 
-    const detail = await runtime.client.getMonitor(monitorId);
-    if (detail.kind === 'not_found') {
-      await this.setSyncColumns(pool, kind, id, { syncStatus: 'remote_missing', lastError: 'MONITOR_NOT_FOUND' });
-      return { synced: false, syncStatus: 'remote_missing', monitorId, warning: 'MONITOR_NOT_FOUND' };
+    if (decision.action === 'done') return decision.result;
+    if (decision.action === 'retry') throw new InventoryActionError(409, 'RESOURCE_STATE_CHANGED');
+    if (decision.action === 'create') {
+      const empty: MonitorOverrideInput = { hasOverrideChange: false, hostOrPortChanged: false };
+      return kind === 'instance' ? this.syncInstanceCreate(id, empty)
+        : kind === 'server' ? this.syncServerCreate(id, empty)
+        : this.syncNetworkDeviceCreate(id, empty);
     }
-    if (detail.kind !== 'found') {
-      return { synced: false, syncStatus: status, monitorId, warning: resultErrorCode(detail), taskStatus: 'unknown' };
-    }
-    const rawTask = detail.data.monitor.status;
-    const taskStatus = rawTask === 1 ? 'up' : rawTask === 2 ? 'down' : rawTask === 0 ? 'paused' : 'unknown';
-    if (status === 'sync_failed') {
-      const updated = kind === 'instance' ? await this.syncInstanceUpdate(id, { monitorRelevantChanged: true })
-        : kind === 'server' ? await this.syncServerUpdate(id, { monitorRelevantChanged: true })
-        : await this.syncNetworkDeviceUpdate(id, { monitorRelevantChanged: true });
-      return { ...updated, taskStatus };
-    }
-    if (status !== 'synced') {
-      await this.setSyncColumns(pool, kind, id, { syncStatus: 'synced', lastError: null });
-    }
-    return { synced: true, syncStatus: 'synced', monitorId, taskStatus };
+    const updated = kind === 'instance'
+      ? await this.syncInstanceUpdate(id, { monitorRelevantChanged: true, credentialsChanged: decision.retryCredentials })
+      : kind === 'server'
+        ? await this.syncServerUpdate(id, { monitorRelevantChanged: true, credentialsChanged: decision.retryCredentials })
+        : await this.syncNetworkDeviceUpdate(id, { monitorRelevantChanged: true, credentialsChanged: decision.retryCredentials });
+    return { ...updated, ...(decision.taskStatus ? { taskStatus: decision.taskStatus } : {}) };
   }
 
   async rebuildResource(actor: ActorContext, kind: HertzBeatResourceKind, id: number): Promise<SyncOutcome> {

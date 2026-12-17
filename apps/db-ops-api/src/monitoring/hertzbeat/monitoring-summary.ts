@@ -88,7 +88,12 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
 }: MonitoringSummaryOptions): ResourceOverviewMonitoringReader {
   const inFlight = new Map<string, Promise<Snapshot>>();
   const cache = new Map<string, { until: number; result: Snapshot }>();
-  onConfigChange?.(() => { cache.clear(); });
+  let configGeneration = 0;
+  onConfigChange?.(() => {
+    configGeneration += 1;
+    cache.clear();
+    inFlight.clear();
+  });
 
   async function snapshot(
     binding: HertzBeatBinding,
@@ -106,10 +111,15 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
       if (!budget || await beforeTimeout(Promise.race(inFlight.values()), budget) === undefined) return unknownSnapshot;
       return snapshot(binding, activeSourceId, readerFn, budget);
     }
+    const gen = configGeneration;
     const pending = readerFn(binding).catch(() => unknownSnapshot).then(result => {
-      cache.set(key, { result, until: now() + (result.task === 'unknown' ? 2_000 : 10_000) });
+      if (gen === configGeneration) {
+        cache.set(key, { result, until: now() + (result.task === 'unknown' ? 2_000 : 10_000) });
+      }
       return result;
-    }).finally(() => { inFlight.delete(key); });
+    }).finally(() => {
+      if (inFlight.get(key) === pending) inFlight.delete(key);
+    });
     inFlight.set(key, pending);
     return budget ? await beforeTimeout(pending, budget) ?? unknownSnapshot : pending;
   }

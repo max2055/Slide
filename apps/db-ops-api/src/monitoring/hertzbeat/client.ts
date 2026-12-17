@@ -287,7 +287,10 @@ export class HertzBeatClient {
         const parsed = object(JSON.parse(text));
         if (parsed.code === 3) return { kind: 'not_found' };
         if (parsed.code !== 0) {
-          return { kind: 'upstream_unavailable', reason: `UPSTREAM_CODE_${String(parsed.code)}` };
+          const codeText = typeof parsed.code === 'number' && Number.isFinite(parsed.code)
+            ? String(parsed.code)
+            : 'INVALID';
+          return { kind: 'upstream_unavailable', reason: `UPSTREAM_CODE_${codeText}` };
         }
         return { kind: 'found', data: parsed.data as T };
       } catch {
@@ -364,15 +367,13 @@ export class HertzBeatClient {
   async findMonitorByOwnerKey(
     app: string,
     ownerKey: string,
-    expectedName?: string,
+    _expectedName?: string,
     signal?: AbortSignal,
   ): Promise<HertzBeatResult<HertzBeatMonitorRecord | null>> {
     const listed = await this.listMonitorsByApp(app, signal);
     if (listed.kind !== 'found') return listed;
-    const matches = listed.data.filter((item) =>
-      hasOwnerLabel(item.labels, ownerKey)
-      && (expectedName === undefined || item.name === expectedName || item.name.includes(ownerKey)),
-    );
+    // Match solely on unique UUIDv4 slide_owner label so renames never break idempotent dedup.
+    const matches = listed.data.filter((item) => hasOwnerLabel(item.labels, ownerKey));
     if (matches.length === 0) return { kind: 'found', data: null };
     if (matches.length > 1 || !isPositiveSafeId(matches[0].id)) {
       return { kind: 'upstream_unavailable', reason: 'OWNER_LOOKUP_AMBIGUOUS' };

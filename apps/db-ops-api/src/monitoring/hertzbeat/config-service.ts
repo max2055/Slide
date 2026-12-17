@@ -572,9 +572,15 @@ export class HertzBeatConfigService {
     };
   }
 
-  /** Fast non-blocking hint used by sync callers when cache is already warm. */
+  /** Fast non-blocking hint used by sync callers when cache is already warm and fresh. */
   isCachedDbEnabled(): boolean {
-    return Boolean(this.cache?.value?.enabled && this.cache.value.apiOrigin);
+    if (!this.cache || this.cache.expiresAt <= this.now()) return false;
+    const stored = this.cache.value;
+    if (!stored || !stored.enabled || !stored.apiOrigin) return false;
+    const activeSecret = stored.authMode === 'password'
+      ? inspectSecret(stored.passwordEncrypted)
+      : inspectSecret(stored.tokenEncrypted);
+    return activeSecret.usable;
   }
 
   async getPublic(): Promise<PublicHertzBeatConfig> {

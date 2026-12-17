@@ -105,7 +105,7 @@ describe.skipIf(!port)('instance removal / isolated MySQL', () => {
     register(app, async (request: { user?: unknown }) => {
       request.user = { permissions: ['instance:delete'], instanceScopes: { [instanceId]: level } };
     }, requirePermission, requireInstanceAccess, service, InstanceRemovalResponseSchema, isManagedMonitor,
-    { resolve: async () => null },
+    { resolve: async () => null, isDbSingleSourceActive: async () => false },
     { deleteInstance: (id: number, _opts: unknown, del: (x: number) => unknown) => del(id) });
     return app;
   }

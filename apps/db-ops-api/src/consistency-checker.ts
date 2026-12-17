@@ -122,7 +122,8 @@ export class ConsistencyChecker {
         const executor = { execute: (sql: string, values?: unknown[]) => this.execute(pool, sql, values as Array<string | number | Date> | undefined) };
         if (!this.customReadConnection) {
           const runtime = await hertzBeatRuntime.resolve(executor);
-          if (runtime?.mode === 'db') {
+          if (!runtime) return [];
+          if (runtime.mode === 'db') {
             return (await runtime.bindings(executor)).filter(binding => binding.sourceId === sourceId);
           }
         }
@@ -479,7 +480,7 @@ export class ConsistencyChecker {
     const activeConnection = await this.resolveHertzBeatConnection();
     const activeRuntime = activeConnection ? this.runtimesByConn.get(activeConnection) : undefined;
 
-    if (activeRuntime?.mode === 'db') {
+    if (activeRuntime?.mode === 'db' || (!this.customReadConnection && await hertzBeatRuntime.isDbSingleSourceActive())) {
       const [instRows] = await this.execute(pool, `
         SELECT id, lifecycle_state, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
         FROM database_instances

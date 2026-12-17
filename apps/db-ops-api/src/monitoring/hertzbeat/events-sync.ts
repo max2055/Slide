@@ -19,6 +19,7 @@ export interface HertzBeatEventOptions {
   signal?: AbortSignal;
   now?: () => number;
   tailProgressPage?: Map<EventKind, number>;
+  sourceKey?: string;
 }
 export interface HertzBeatEventSyncStatus {
   upstreamStatus: 'fresh' | 'stale' | 'unavailable';
@@ -382,7 +383,7 @@ export function createDynamicHertzBeatEventSync(
   resolveOptions: () => Promise<HertzBeatEventOptions | undefined>,
   signal?: AbortSignal,
 ) {
-  let activeSourceId: string | null = null;
+  let activeSourceKey: string | null = null;
   const tailProgressPage = new Map<EventKind, number>();
   let running: Promise<HertzBeatEventSyncStatus | null> | undefined;
 
@@ -390,12 +391,13 @@ export function createDynamicHertzBeatEventSync(
     signal?.throwIfAborted();
     const resolved = await resolveOptions();
     if (!resolved) {
-      activeSourceId = null;
+      activeSourceKey = null;
       tailProgressPage.clear();
       return null;
     }
-    if (activeSourceId !== resolved.sourceId) {
-      activeSourceId = resolved.sourceId;
+    const nextKey = resolved.sourceKey ?? resolved.sourceId;
+    if (activeSourceKey !== nextKey) {
+      activeSourceKey = nextKey;
       tailProgressPage.clear();
     }
     // Preserve tailProgressPage across ticks while sourceId is unchanged,

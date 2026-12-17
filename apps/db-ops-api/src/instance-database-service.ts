@@ -1,5 +1,6 @@
 import { databaseService } from './database-service.js';
 import { managedPostgresEnabled, managedMysql84Enabled, isManagedMysqlEndpoint } from './monitoring/hertzbeat/managed-bindings.js';
+import { hertzBeatRuntime } from './monitoring/hertzbeat/runtime.js';
 import { DATABASE_PASSWORD_TOO_LONG, isDatabasePasswordWithinLimit } from './monitoring/hertzbeat/app-profiles.js';
 import { instanceRemovalService } from './resources/instance-removal-service.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
@@ -587,8 +588,8 @@ class InstanceDatabaseService {
     description?: string;
     tags?: any;
     created_by?: number;
-  }, executor?: Pick<mysql.Pool, 'execute'>): Promise<{ success: boolean; instanceId?: number; error?: string }> {
-    if (!executor && data.db_type === 'mysql' && managedMysql84Enabled()) {
+  }, executor?: Pick<mysql.Pool, 'execute'>, options?: { allowManagedMysql?: boolean }): Promise<{ success: boolean; instanceId?: number; error?: string }> {
+    if (!executor && !options?.allowManagedMysql && data.db_type === 'mysql' && managedMysql84Enabled()) {
       return { success: false, error: 'MANAGED_MONITOR_CREATE_REQUIRED' };
     }
     const pool = executor ?? this.getPool();
@@ -708,11 +709,14 @@ class InstanceDatabaseService {
       const nextHost = data.host ?? current.host;
       const nextPort = Number(data.port ?? current.port);
       const nextDatabaseName = data.database_name !== undefined ? (data.database_name || null) : current.database_name;
-      if ((managedPostgresEnabled() && current.db_type === 'postgresql'
-        || current.db_type === 'mysql' && await isManagedMysqlEndpoint(current.host, current.port)
-        || (current.hertzbeat_sync_status !== undefined && current.hertzbeat_sync_status !== 'none'))
-        && (nextHost !== current.host || nextPort !== current.port || nextDatabaseName !== current.database_name
-          || data.db_type !== undefined && data.db_type !== current.db_type)) {
+      const identityChanged = nextHost !== current.host || nextPort !== current.port
+        || nextDatabaseName !== current.database_name
+        || (data.db_type !== undefined && data.db_type !== current.db_type);
+      if (identityChanged && (
+        (current.hertzbeat_sync_status !== undefined && current.hertzbeat_sync_status !== 'none')
+        || (current.db_type === 'mysql' && await isManagedMysqlEndpoint(current.host, current.port))
+        || (managedPostgresEnabled() && current.db_type === 'postgresql' && !(await hertzBeatRuntime.isDbSingleSourceActive().catch(() => false)))
+      )) {
         return { success: false, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' };
       }
       identity = {

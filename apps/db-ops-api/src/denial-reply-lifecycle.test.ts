@@ -46,7 +46,7 @@ function registerInline(deps: Record<string, unknown>, ...starts: string[]) {
   });
   const bindings = {
     hertzBeatMonitoringCutover: false,
-    hertzBeatRuntime: { resolve: async () => null },
+    hertzBeatRuntime: { resolve: async () => null, isDbSingleSourceActive: async () => false },
     extractMonitorOverrides: (body: Record<string, unknown> | null | undefined) => ({
       stripped: { ...(body ?? {}) },
       overrides: { hasOverrideChange: false, hostOrPortChanged: false },

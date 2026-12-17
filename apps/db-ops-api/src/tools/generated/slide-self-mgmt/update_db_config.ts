@@ -158,8 +158,16 @@ export const updateDbConfigTool: AnyAgentTool = {
         };
       }
 
-      if ((typedArgs.host !== undefined || typedArgs.port !== undefined) && await databaseMonitoringOnly(instanceId)) {
-        return { success: false, errorCode: 'MANAGED_MONITOR_IDENTITY_LOCKED', error: '请在 Slide 资源页维护纳管身份' };
+      if (typedArgs.host !== undefined || typedArgs.port !== undefined) {
+        const monitoringOnly = await databaseMonitoringOnly(instanceId);
+        const existingRow = monitoringOnly ? null : await instanceDatabaseService.getInstanceById(instanceId);
+        const hasColumnBinding = Boolean(existingRow?.hertzbeat_sync_status && existingRow.hertzbeat_sync_status !== 'none');
+        if (monitoringOnly || (hasColumnBinding && (
+          (typedArgs.host !== undefined && typedArgs.host !== existingRow?.host)
+          || (typedArgs.port !== undefined && Number(typedArgs.port) !== Number(existingRow?.port))
+        ))) {
+          return { success: false, errorCode: 'MANAGED_MONITOR_IDENTITY_LOCKED', error: '请在 Slide 资源页维护纳管身份' };
+        }
       }
 
       // 2. 构建更新数据
@@ -182,10 +190,15 @@ export const updateDbConfigTool: AnyAgentTool = {
             if (!password.trim()) throw new Error('EMPTY_PASSWORD');
             if (!isDatabasePasswordWithinLimit(password)) throw new Error(DATABASE_PASSWORD_TOO_LONG);
             const [rows] = await executor.execute(
-              "SELECT host, port, db_type FROM database_instances WHERE id = ? AND lifecycle_state = 'available' FOR UPDATE",
+              "SELECT host, port, db_type, hertzbeat_sync_status FROM database_instances WHERE id = ? AND lifecycle_state = 'available' FOR UPDATE",
               [instanceId],
             );
             if (!rows[0]) throw new Error('INSTANCE_NOT_AVAILABLE');
+            if (rows[0].hertzbeat_sync_status && rows[0].hertzbeat_sync_status !== 'none'
+              && ((typedArgs.host !== undefined && typedArgs.host !== rows[0].host)
+                || (typedArgs.port !== undefined && Number(typedArgs.port) !== Number(rows[0].port)))) {
+              throw new Error('MANAGED_MONITOR_IDENTITY_LOCKED');
+            }
             await authorizeDatabaseTarget({
               host: typedArgs.host ?? rows[0].host,
               port: typedArgs.port ?? Number(rows[0].port),

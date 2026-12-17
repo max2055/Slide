@@ -94,6 +94,9 @@ const PUBLIC_5XX_ERROR_CODES = new Set([
   'HERTZBEAT_ENCRYPTION_UNAVAILABLE',
   'HERTZBEAT_CONFIG_UNAVAILABLE',
   'HERTZBEAT_INVENTORY_UNAVAILABLE',
+  'HERTZBEAT_AUTH_FAILED',
+  'HERTZBEAT_UPSTREAM_UNAVAILABLE',
+  'ADOPT_FAILED',
 ]);
 
 export async function registerHttpSecurity(fastify: FastifyInstance, env: NodeJS.ProcessEnv = process.env): Promise<void> {

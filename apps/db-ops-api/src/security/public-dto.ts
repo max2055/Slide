@@ -17,7 +17,7 @@ function projectHertzBeatSummary(row: Record<string, unknown>): HertzBeatResourc
       app: typeof existing.app === 'string' && existing.app ? existing.app : null,
       syncStatus,
       ownership,
-      collectionInterval: typeof existing.collectionInterval === 'number' && Number.isInteger(existing.collectionInterval) && existing.collectionInterval >= 1
+      collectionInterval: typeof existing.collectionInterval === 'number' && Number.isInteger(existing.collectionInterval) && existing.collectionInterval >= 1 && existing.collectionInterval <= 86_400
         ? existing.collectionInterval : 60,
       monitorHost: typeof existing.monitorHost === 'string' && existing.monitorHost ? existing.monitorHost : null,
       monitorPort: typeof existing.monitorPort === 'number' && Number.isInteger(existing.monitorPort) && existing.monitorPort >= 1 && existing.monitorPort <= 65_535

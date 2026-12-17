@@ -16,6 +16,7 @@ export async function boundMetricSource(signal?: AbortSignal) {
     sourceId: runtime.sourceId,
     reader: runtime.createReader(signal),
     bindings: (await runtime.bindings()).filter(binding => binding.sourceId === runtime.sourceId),
+    dynamicBindings: true,
   };
 }
 

@@ -227,6 +227,25 @@ export class HertzBeatRuntimeManager {
     return this.configService.isCachedDbEnabled();
   }
 
+  async inspectConfigState(): Promise<'enabled' | 'disabled' | 'unusable' | 'absent' | 'error'> {
+    try {
+      const resolved = await this.configService.resolveStoredWithSecrets();
+      if (resolved.stored === null) return 'absent';
+      if (!resolved.stored.enabled || !resolved.stored.apiOrigin) return 'disabled';
+      const hasUsableCred = resolved.stored.authMode === 'password'
+        ? Boolean(resolved.stored.username && resolved.password)
+        : Boolean(resolved.token);
+      return hasUsableCred ? 'enabled' : 'unusable';
+    } catch {
+      return this.poolProvider() ? 'error' : 'absent';
+    }
+  }
+
+  async isDbSingleSourceActive(): Promise<boolean> {
+    const state = await this.inspectConfigState();
+    return state === 'enabled' || state === 'disabled' || state === 'unusable';
+  }
+
   private getOrCreateClient(
     stored: StoredHertzBeatConfig,
     password: string | undefined,

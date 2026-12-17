@@ -313,7 +313,7 @@ async function start() {
     return true;
   };
   const hertzBeatConnection = readHertzBeatConnection();
-  if (managedDatabasesEnabled() && !hertzBeatConnection) throw new Error('HERTZBEAT_MONITORING_SOURCE_REQUIRED');
+  if (managedDatabasesEnabled() && !hertzBeatConnection && !(await hertzBeatRuntime.isDbSingleSourceActive())) throw new Error('HERTZBEAT_MONITORING_SOURCE_REQUIRED');
   const hertzBeatEventOptions = hertzBeatConnection && {
     sourceId: hertzBeatConnection.sourceId,
     reader: createHertzBeatReader(hertzBeatConnection),
@@ -326,10 +326,11 @@ async function start() {
     if (!runtime) return undefined;
     return {
       sourceId: runtime.sourceId,
+      sourceKey: `${runtime.sourceId}|${runtime.apiOrigin ?? ''}`,
       sourceUiOrigin: runtime.uiOrigin,
       reader: runtime.createReader(signal),
       bindings: await runtime.bindings(),
-      dynamicBindings: runtime.mode === 'db',
+      dynamicBindings: true,
       pool: () => dbConnection.getPool(),
       signal,
     };
@@ -1372,8 +1373,8 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const bodyError = warnUnknown(data, ['name','environment','db_type','host','port','username','password','database_name','max_connections','connection_timeout_ms','description','tags','created_by','hertzbeat_collection_interval','hertzbeat_monitor_host','hertzbeat_monitor_port'], 'POST /api/database/instances');
       if (bodyError) return reply.code(400).send(bodyError);
       const { stripped, overrides } = extractMonitorOverrides(data);
-      const runtime = await hertzBeatRuntime.resolve().catch(() => null);
-      if (runtime?.mode !== 'db') {
+      const dbSingleSource = await hertzBeatRuntime.isDbSingleSourceActive().catch(() => false);
+      if (!dbSingleSource) {
         if (managedPostgresEnabled() && stripped.db_type === 'postgresql') return reply.code(409).send({ error: 'MANAGED_POSTGRES_CREATE_REQUIRED' });
         if (managedMysql84Enabled() && stripped.db_type === 'mysql') return reply.code(409).send({ error: 'MANAGED_MONITOR_CREATE_REQUIRED' });
       }
@@ -1381,7 +1382,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         const port = overrides.monitorPort ?? Number(stripped.port ?? 3306);
         await managedInventoryService.assertMonitorHostAllowed('instance', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 3306, typeof stripped.db_type === 'string' ? stripped.db_type : undefined);
       }
-      const result = await instanceDatabaseService.createInstance(stripped as any);
+      const result = await instanceDatabaseService.createInstance(stripped as any, undefined, { allowManagedMysql: dbSingleSource });
       if (result.success) {
         const sync = await managedInventoryService.syncInstanceCreate(result.instanceId!, overrides).catch((): SyncOutcome => ({ synced: false, syncStatus: 'none' }));
         return reply.send({ id: result.instanceId, message: '创建成功', ...(sync.syncStatus !== 'none' || sync.warning ? { hertzbeat: sync } : {}) });
@@ -1419,7 +1420,10 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       }
       if (overrides.monitorHost) {
         const current = await instanceDatabaseService.getInstanceById(instId);
-        const port = overrides.monitorPort ?? Number(stripped.port ?? current?.hertzbeat_monitor_port ?? current?.port ?? 3306);
+        const fallbackPort = overrides.monitorPort === null
+          ? Number(stripped.port ?? current?.port ?? 3306)
+          : Number(stripped.port ?? current?.hertzbeat_monitor_port ?? current?.port ?? 3306);
+        const port = overrides.monitorPort ?? fallbackPort;
         await managedInventoryService.assertMonitorHostAllowed('instance', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 3306, typeof stripped.db_type === 'string' ? stripped.db_type : current?.db_type);
       }
       const result = await instanceDatabaseService.updateInstance(instId, stripped as any);
@@ -1427,7 +1431,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         if (['host', 'port', 'username', 'password', 'database_name', 'db_type'].some(k => stripped && Object.prototype.hasOwnProperty.call(stripped, k))) {
           await databaseService.removeConnection(instId).catch(() => undefined);
         }
-        const credentialsChanged = typeof stripped.password === 'string' && stripped.password.length > 0;
+        const credentialsChanged = typeof stripped.password === 'string' && stripped.password.trim().length > 0;
         const monitorRelevantChanged = credentialsChanged || overrides.hasOverrideChange || ['host', 'port', 'username', 'database_name', 'db_type'].some(k => Object.prototype.hasOwnProperty.call(stripped, k));
         const sync = await managedInventoryService.syncInstanceUpdate(instId, { overrides, credentialsChanged, monitorRelevantChanged }).catch((): SyncOutcome => ({ synced: false, syncStatus: 'none' }));
         reply.send({ message: '更新成功', ...(sync.syncStatus !== 'none' || sync.warning || sync.bindingKeyRotated ? { hertzbeat: sync } : {}) });
@@ -1450,7 +1454,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const query = (request.query ?? {}) as { deleteRemote?: string; forceLocal?: string };
       const deleteRemote = query.deleteRemote !== 'false';
       const forceLocal = query.forceLocal === 'true';
-      if (await isManagedMonitor(instId) && (await hertzBeatRuntime.resolve().catch(() => null))?.mode !== 'db') {
+      if (await isManagedMonitor(instId) && !(await hertzBeatRuntime.isDbSingleSourceActive().catch(() => false))) {
         return reply.code(409).send({ error: 'MANAGED_MONITOR_RETIRE_REQUIRED', lifecycle_state: 'deleting' });
       }
       const result = await managedInventoryService.deleteInstance(
@@ -1587,7 +1591,10 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const serverId = Number(id);
       if (overrides.monitorHost) {
         const current = await serverDatabaseService.getServerById(serverId);
-        const port = overrides.monitorPort ?? Number(stripped.port ?? current?.hertzbeat_monitor_port ?? current?.port ?? 22);
+        const fallbackPort = overrides.monitorPort === null
+          ? Number(stripped.port ?? current?.port ?? 22)
+          : Number(stripped.port ?? current?.hertzbeat_monitor_port ?? current?.port ?? 22);
+        const port = overrides.monitorPort ?? fallbackPort;
         await managedInventoryService.assertMonitorHostAllowed('server', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 22);
       }
       if (stripped.ssh_trust_mode === 'insecure' && (stripped.credential_type ?? (await serverDatabaseService.getServerById(serverId))?.credential_type) === 'key') {
@@ -4355,17 +4362,29 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     () => resolveHertzBeatEventOptions(startup.signal),
     startup.signal,
   );
-  const pollHertzBeat = () => {
-    if (hertzBeatRun || stopWorkersPromise || startup.signal.aborted) return;
+  let hertzBeatRepoll = false;
+  const pollHertzBeat = (queueIfRunning = false) => {
+    if (stopWorkersPromise || startup.signal.aborted) return;
+    if (hertzBeatRun) {
+      if (queueIfRunning) hertzBeatRepoll = true;
+      return;
+    }
+    hertzBeatRepoll = false;
     hertzBeatRun = startup.assertOwned().then(() => hertzBeatSync.run()).catch(() => {
       console.warn('HertzBeat event synchronization unavailable');
-    }).finally(() => { hertzBeatRun = undefined; });
+    }).finally(() => {
+      hertzBeatRun = undefined;
+      if (hertzBeatRepoll && !stopWorkersPromise && !startup.signal.aborted) {
+        hertzBeatRepoll = false;
+        pollHertzBeat(false);
+      }
+    });
   };
   await startup.step(async () => {
-    hertzBeatTimer = setInterval(pollHertzBeat, eventPollIntervalMs);
+    hertzBeatTimer = setInterval(() => pollHertzBeat(false), eventPollIntervalMs);
     hertzBeatTimer?.unref?.();
-    hertzBeatUnsubscribe = hertzBeatRuntime.onChange(() => { pollHertzBeat(); });
-    pollHertzBeat();
+    hertzBeatUnsubscribe = hertzBeatRuntime.onChange(() => { pollHertzBeat(true); });
+    pollHertzBeat(false);
   }, async () => {
     hertzBeatUnsubscribe?.();
     hertzBeatUnsubscribe = undefined;

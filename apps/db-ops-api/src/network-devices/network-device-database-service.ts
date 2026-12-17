@@ -302,7 +302,7 @@ export class NetworkDeviceDatabaseService {
       app: typeof row.hertzbeat_app === 'string' && row.hertzbeat_app ? row.hertzbeat_app : null,
       syncStatus: row.hertzbeat_sync_status ?? 'none',
       ownership: hasOwner ? 'managed' : monitorId !== null ? 'adopted' : 'none',
-      collectionInterval: Number.isInteger(rawInterval) && rawInterval >= 1 ? rawInterval : 60,
+      collectionInterval: Number.isInteger(rawInterval) && rawInterval >= 1 && rawInterval <= 86_400 ? rawInterval : 60,
       monitorHost: typeof row.hertzbeat_monitor_host === 'string' && row.hertzbeat_monitor_host ? row.hertzbeat_monitor_host : null,
       monitorPort: rawPort !== null && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65_535 ? rawPort : null,
       lastError: typeof row.hertzbeat_last_error === 'string' && row.hertzbeat_last_error ? row.hertzbeat_last_error : null,

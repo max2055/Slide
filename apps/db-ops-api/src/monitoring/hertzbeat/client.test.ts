@@ -106,6 +106,10 @@ describe('HertzBeatClient', () => {
 
     const res = await client.createMonitor('mysql', { monitor: { app: 'mysql', name: expectedName }, params: [] }, owner, expectedName);
     expect(res).toEqual({ kind: 'found', data: 99 });
+
+    // Renamed monitor or missing name still matches uniquely by slide_owner label (P1-9).
+    const renamed = await client.findMonitorByOwnerKey('mysql', owner, 'totally-different-name');
+    expect(renamed).toMatchObject({ kind: 'found', data: { id: 99 } });
   });
 
   it('passes query param ids on DELETE /api/monitors in chunks of 50 with no JSON body', async () => {

@@ -47,6 +47,8 @@ describe('HertzBeatRuntimeManager', () => {
     });
     const mgr = new HertzBeatRuntimeManager(cfg.service, () => null, () => legacyEnv);
     expect(await mgr.resolve()).toBeNull();
+    expect(await mgr.inspectConfigState()).toBe('disabled');
+    expect(await mgr.isDbSingleSourceActive()).toBe(true);
   });
 
   it('falls back to legacy .env only when no DB row exists', async () => {
@@ -56,6 +58,8 @@ describe('HertzBeatRuntimeManager', () => {
     expect(rt?.mode).toBe('legacy');
     expect(rt?.sourceId).toBe('legacy-src');
     expect(rt?.viewerOrigin).toBe('https://hb.example.internal');
+    expect(await mgr.inspectConfigState()).toBe('absent');
+    expect(await mgr.isDbSingleSourceActive()).toBe(false);
   });
 
   it('hot-reloads from unconfigured/disabled to enabled DB mode and notifies listeners', async () => {
