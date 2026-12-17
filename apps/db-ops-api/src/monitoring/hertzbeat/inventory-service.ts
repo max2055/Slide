@@ -981,7 +981,9 @@ export class ManagedInventoryService {
     );
     if (!boundRuleMonitors.ok) {
       if (boundRuleMonitors.reason === 'unavailable') {
-        return { ok: false, statusCode: 503, error: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' };
+        // Keep 409 to match all other removeRemoteMonitorIfNeeded precheck denials
+        // and avoid http-security stripping required lifecycle_state on 5xx responses.
+        return { ok: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' };
       }
       return { ok: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_CONFIG_INVALID' };
     }
