@@ -9,6 +9,7 @@ import {
   type RuntimeSettingsExecutor,
 } from './runtime-settings-service.js';
 import { registerRuntimeSettingsRoutes } from './runtime-settings-routes.js';
+import { registerHttpSecurity } from '../security/http-security.js';
 import { resolveRuntimePolicy, runtimeSpec } from '../adapter/runtime-policy.js';
 
 function createMemoryExecutor() {
@@ -170,6 +171,56 @@ describe('RuntimeSettingsService', () => {
     expect(cronPolicy.runTimeoutMs).toBe(90_000);
     expect(cronPolicy.llmTimeoutS).toBe(90);
   });
+
+  it('rejects agentMaxIterations > 200 when agentLongChat is false, including toggling longChat off (P1-1)', async () => {
+    const { executor } = createMemoryExecutor();
+    const svc = new RuntimeSettingsService(() => executor, () => ({}));
+    await expect(svc.save({ agentMaxIterations: 250 }, 1))
+      .rejects.toMatchObject({ code: 'AGENT_MAX_ITERATIONS_REQUIRES_LONG_CHAT', status: 400, field: 'agentMaxIterations' });
+    await svc.save({ agentLongChat: true, agentMaxIterations: 250 }, 1);
+    await expect(svc.save({ agentLongChat: false }, 1))
+      .rejects.toMatchObject({ code: 'AGENT_MAX_ITERATIONS_REQUIRES_LONG_CHAT', status: 400, field: 'agentMaxIterations' });
+    // Lowering iterations alongside disabling longChat succeeds
+    const ok = await svc.save({ agentLongChat: false, agentMaxIterations: 150 }, 1);
+    expect(ok.snapshot.effective.agentMaxIterations).toBe(150);
+  });
+
+  it('preserves fail-open cache on failed save, guards stale reads with generation, serializes concurrent saves, and skips no-op writes (P1-4 / P2-7)', async () => {
+    const { executor, execute } = createMemoryExecutor();
+    let clock = 1_000;
+    const svc = new RuntimeSettingsService(() => executor, () => ({}), () => clock);
+
+    await svc.save({ sessionRetentionDays: 90 }, 1);
+    // Transient DB error during save must preserve existing cache
+    execute.mockRejectedValueOnce(new Error('transient'));
+    await expect(svc.save({ sessionRetentionDays: 10 }, 1)).rejects.toMatchObject({ status: 503 });
+    expect((await svc.resolveSafe()).effective.sessionRetentionDays).toBe(90);
+
+    // No-op save performs no INSERT/DELETE
+    execute.mockClear();
+    const noop = await svc.save({ sessionRetentionDays: 90 }, 1);
+    expect(noop.changedFields).toEqual([]);
+    expect(execute.mock.calls.some(([sql]) => String(sql).startsWith('INSERT') || String(sql).startsWith('DELETE'))).toBe(false);
+
+    // Stale read started before save must not overwrite cache
+    clock += 10_000; // expire TTL
+    let releaseRead!: (val: [unknown, unknown]) => void;
+    execute.mockImplementationOnce(() => new Promise((r) => { releaseRead = r; }));
+    const staleRead = svc.getSnapshot();
+    await svc.save({ sessionRetentionDays: 120 }, 1);
+    releaseRead([[{ config_value: JSON.stringify({ sessionRetentionDays: 1 }) }], undefined]);
+    await staleRead;
+    expect((await svc.resolveSafe()).effective.sessionRetentionDays).toBe(120);
+
+    // Concurrent disjoint saves do not lose updates
+    await Promise.all([
+      svc.save({ llmTimeoutS: 100 }, 1),
+      svc.save({ streamIdleTimeoutS: 20 }, 1),
+    ]);
+    const final = await svc.getSnapshot();
+    expect(final.effective.llmTimeoutS).toBe(100);
+    expect(final.effective.streamIdleTimeoutS).toBe(20);
+  });
 });
 
 describe('runtime-settings HTTP routes', () => {
@@ -216,5 +267,16 @@ describe('runtime-settings HTTP routes', () => {
     expect(delRes.statusCode).toBe(200);
     expect(delRes.json().effective.sessionRetentionDays).toBe(30);
     await manager.close();
+  });
+
+  it('preserves RUNTIME_SETTINGS_UNAVAILABLE 503 code through registerHttpSecurity (P1-2)', async () => {
+    const app = Fastify();
+    await registerHttpSecurity(app, { NODE_ENV: 'production', CORS_ORIGINS: 'http://localhost:5173' });
+    const unavailableSvc = new RuntimeSettingsService(() => null, () => ({}));
+    registerRuntimeSettingsRoutes(app, async (req: any) => { req.user = baseActor; }, unavailableSvc);
+    const res = await app.inject({ method: 'GET', url: '/api/config/runtime-settings' });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toEqual({ error: 'RUNTIME_SETTINGS_UNAVAILABLE' });
+    await app.close();
   });
 });

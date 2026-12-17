@@ -124,4 +124,66 @@ describe('runtime-settings-page', () => {
     expect(mocks.authFetch).toHaveBeenCalledTimes(2);
     expect(root.querySelector('[role="alert"]')?.textContent).toContain('工作区 ID');
   });
+
+  it('sets novalidate, rejects badInput numeric draft instead of clearing override, and blocks agentMaxIterations > 200 without longChat (P1-1 / P1-5)', async () => {
+    const snap = baseSnapshot();
+    snap.effective.agentChatRunTimeoutMs = 172_800_000; // 48h from env (> 24h UI max)
+    snap.sources.agentChatRunTimeoutMs = 'env';
+    mocks.authFetch.mockResolvedValueOnce(jsonResponse(200, snap));
+
+    const page = document.createElement('runtime-settings-page') as Page;
+    page.permissions = new Set(['config:manage']);
+    document.body.append(page);
+    await flush(page);
+    const root = page.shadowRoot!;
+
+    const form = root.querySelector('form')!;
+    expect(form.hasAttribute('novalidate')).toBe(true);
+
+    // badInput must NOT submit null
+    const llmInput = root.querySelector<HTMLInputElement>('input[aria-label="模型请求超时（秒）"]')!;
+    Object.defineProperty(llmInput, 'validity', { configurable: true, value: { badInput: true } });
+    llmInput.value = '';
+    llmInput.dispatchEvent(new Event('input'));
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flush(page);
+    expect(mocks.authFetch).toHaveBeenCalledTimes(1);
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('非负整数');
+
+    // Fix llmInput and test agentMaxIterations > 200 without longChat
+    Object.defineProperty(llmInput, 'validity', { configurable: true, value: { badInput: false } });
+    llmInput.value = '120';
+    llmInput.dispatchEvent(new Event('input'));
+    const maxIter = root.querySelector<HTMLInputElement>('input[aria-label="最大迭代步数"]')!;
+    maxIter.value = '250';
+    maxIter.dispatchEvent(new Event('input'));
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flush(page);
+    expect(mocks.authFetch).toHaveBeenCalledTimes(1);
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('200');
+  });
+
+  it('preserves other dirty edits when clearing a single field override (P2-1)', async () => {
+    const snap = baseSnapshot({ hasStoredOverrides: true, overrides: { llmTimeoutS: 180 } });
+    snap.effective.llmTimeoutS = 180;
+    snap.sources.llmTimeoutS = 'db';
+    mocks.authFetch.mockResolvedValueOnce(jsonResponse(200, snap));
+
+    const page = document.createElement('runtime-settings-page') as Page;
+    page.permissions = new Set(['config:manage']);
+    document.body.append(page);
+    await flush(page);
+    const root = page.shadowRoot!;
+
+    const retention = root.querySelector<HTMLInputElement>('input[aria-label="会话保留天数"]')!;
+    retention.value = '77';
+    retention.dispatchEvent(new Event('input'));
+
+    mocks.authFetch.mockResolvedValueOnce(jsonResponse(200, baseSnapshot()));
+    root.querySelector<HTMLButtonElement>('button[data-clear="llmTimeoutS"]')!.click();
+    await flush(page);
+
+    expect(retention.value).toBe('77');
+    expect(root.querySelector<HTMLInputElement>('input[aria-label="模型请求超时（秒）"]')!.value).toBe('');
+  });
 });

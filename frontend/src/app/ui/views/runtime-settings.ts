@@ -57,8 +57,13 @@ type NumField = Exclude<RuntimeSettingKey, BoolField | 'memoryWorkspaceId'>;
 const ERROR_MESSAGES: Readonly<Record<string, string>> = {
   RUNTIME_SETTINGS_INVALID: '部分参数格式或取值范围无效，请检查高亮提示。',
   MEMORY_WORKSPACE_ID_REQUIRED: '启用记忆管线时必须填写工作区 ID（SLIDE_MEMORY_WORKSPACE_ID）。',
+  AGENT_MAX_ITERATIONS_REQUIRES_LONG_CHAT: '未启用长对话模式时，最大迭代步数不能超过 200（请开启长对话模式或将步数调回 1–200）。',
   RUNTIME_SETTINGS_UNAVAILABLE: '无法访问平台配置存储，请稍后重试。',
   FORBIDDEN: '当前账号无权执行此操作。',
+};
+
+const FIELD_LABELS: Readonly<Partial<Record<RuntimeSettingKey, string>>> = {
+  memoryWorkspaceId: '工作区 ID',
 };
 
 const SOURCE_LABELS: Readonly<Record<RuntimeSettingSource, { text: string; variant: 'ok' | 'info' | 'muted' }>> = {
@@ -115,6 +120,7 @@ export class RuntimeSettingsPage extends LitElement {
 
   // Track which fields the user explicitly touched so untouched env/default values stay inherited.
   private dirty = new Set<RuntimeSettingKey>();
+  private badInputs = new Set<NumField>();
   private loadSeq = 0;
 
   static styles = [sharedSettingsPageStyles, settingsManagementHeaderStyles, sharedFieldStyles, sharedBtnStyles, css`
@@ -199,23 +205,46 @@ export class RuntimeSettingsPage extends LitElement {
     void this.load();
   }
 
-  private syncFromSnapshot(dto: RuntimeSettingsSnapshotDto): void {
-    this.snapshot = dto;
-    this.dirty.clear();
+  override disconnectedCallback(): void {
+    this.loadSeq += 1;
+    super.disconnectedCallback();
+  }
+
+  private applyFieldFromSnapshot(key: RuntimeSettingKey, dto: RuntimeSettingsSnapshotDto): void {
     const eff = dto.effective;
-    this.memoryPipelineEnabled = eff.memoryPipelineEnabled;
-    this.memoryWorkspaceId = eff.memoryWorkspaceId;
-    this.memoryRetrievalMaxCount = String(eff.memoryRetrievalMaxCount);
-    this.memoryRetrievalMaxTokens = String(eff.memoryRetrievalMaxTokens);
-    this.agentLongChat = eff.agentLongChat;
-    this.agentChatRunTimeoutMs = eff.agentChatRunTimeoutMs === null ? '' : String(eff.agentChatRunTimeoutMs);
-    this.agentRunTimeoutMs = eff.agentRunTimeoutMs === null ? '' : String(eff.agentRunTimeoutMs);
-    this.agentMaxIterations = eff.agentMaxIterations === null ? '' : String(eff.agentMaxIterations);
-    this.agentLoopThreshold = eff.agentLoopThreshold === null ? '' : String(eff.agentLoopThreshold);
-    this.llmTimeoutS = eff.llmTimeoutS === null ? '' : String(eff.llmTimeoutS);
-    this.streamIdleTimeoutS = eff.streamIdleTimeoutS === null ? '' : String(eff.streamIdleTimeoutS);
-    this.sessionRetentionDays = String(eff.sessionRetentionDays);
-    this.sessionMaxMessages = String(eff.sessionMaxMessages);
+    switch (key) {
+      case 'memoryPipelineEnabled': this.memoryPipelineEnabled = eff.memoryPipelineEnabled; break;
+      case 'memoryWorkspaceId': this.memoryWorkspaceId = eff.memoryWorkspaceId; break;
+      case 'memoryRetrievalMaxCount': this.memoryRetrievalMaxCount = String(eff.memoryRetrievalMaxCount); break;
+      case 'memoryRetrievalMaxTokens': this.memoryRetrievalMaxTokens = String(eff.memoryRetrievalMaxTokens); break;
+      case 'agentLongChat': this.agentLongChat = eff.agentLongChat; break;
+      case 'agentChatRunTimeoutMs': this.agentChatRunTimeoutMs = eff.agentChatRunTimeoutMs === null ? '' : String(eff.agentChatRunTimeoutMs); break;
+      case 'agentRunTimeoutMs': this.agentRunTimeoutMs = eff.agentRunTimeoutMs === null ? '' : String(eff.agentRunTimeoutMs); break;
+      case 'agentMaxIterations': this.agentMaxIterations = eff.agentMaxIterations === null ? '' : String(eff.agentMaxIterations); break;
+      case 'agentLoopThreshold': this.agentLoopThreshold = eff.agentLoopThreshold === null ? '' : String(eff.agentLoopThreshold); break;
+      case 'llmTimeoutS': this.llmTimeoutS = eff.llmTimeoutS === null ? '' : String(eff.llmTimeoutS); break;
+      case 'streamIdleTimeoutS': this.streamIdleTimeoutS = eff.streamIdleTimeoutS === null ? '' : String(eff.streamIdleTimeoutS); break;
+      case 'sessionRetentionDays': this.sessionRetentionDays = String(eff.sessionRetentionDays); break;
+      case 'sessionMaxMessages': this.sessionMaxMessages = String(eff.sessionMaxMessages); break;
+    }
+  }
+
+  private syncFromSnapshot(dto: RuntimeSettingsSnapshotDto, preserveDirty = false): void {
+    this.snapshot = dto;
+    if (!preserveDirty) {
+      this.dirty.clear();
+      this.badInputs.clear();
+    }
+    const keys: RuntimeSettingKey[] = [
+      'memoryPipelineEnabled', 'memoryWorkspaceId', 'memoryRetrievalMaxCount', 'memoryRetrievalMaxTokens',
+      'agentLongChat', 'agentChatRunTimeoutMs', 'agentRunTimeoutMs', 'agentMaxIterations',
+      'agentLoopThreshold', 'llmTimeoutS', 'streamIdleTimeoutS', 'sessionRetentionDays', 'sessionMaxMessages',
+    ];
+    for (const key of keys) {
+      if (!preserveDirty || !this.dirty.has(key)) {
+        this.applyFieldFromSnapshot(key, dto);
+      }
+    }
   }
 
   private async load(): Promise<void> {
@@ -225,18 +254,20 @@ export class RuntimeSettingsPage extends LitElement {
     this.errorMessage = '';
     try {
       const res = await authFetch('/api/config/runtime-settings');
-      if (seq !== this.loadSeq) return;
+      if (seq !== this.loadSeq || !this.isConnected) return;
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
+        if (seq !== this.loadSeq || !this.isConnected) return;
         this.loadError = ERROR_MESSAGES[String((body as { error?: unknown }).error ?? '')] ?? `加载失败（HTTP ${res.status}）`;
         return;
       }
       const dto = await res.json() as RuntimeSettingsSnapshotDto;
+      if (seq !== this.loadSeq || !this.isConnected) return;
       this.syncFromSnapshot(dto);
     } catch {
-      if (seq === this.loadSeq) this.loadError = '网络异常，无法读取运行参数配置。';
+      if (seq === this.loadSeq && this.isConnected) this.loadError = '网络异常，无法读取运行参数配置。';
     } finally {
-      if (seq === this.loadSeq) this.loading = false;
+      if (seq === this.loadSeq && this.isConnected) this.loading = false;
     }
   }
 
@@ -244,8 +275,10 @@ export class RuntimeSettingsPage extends LitElement {
     return this[key];
   }
 
-  private writeNumDraft(key: NumField, value: string): void {
-    this[key] = value;
+  private writeNumDraft(key: NumField, input: HTMLInputElement): void {
+    this[key] = input.value;
+    if (input.validity?.badInput) this.badInputs.add(key);
+    else this.badInputs.delete(key);
     this.dirty.add(key);
     this.errorMessage = '';
   }
@@ -261,16 +294,19 @@ export class RuntimeSettingsPage extends LitElement {
         body: JSON.stringify({ [key]: null }),
       });
       const body = await res.json().catch(() => ({})) as Record<string, unknown>;
+      if (!this.isConnected) return;
       if (!res.ok) {
         this.errorMessage = ERROR_MESSAGES[String(body.error ?? '')] ?? `清除失败（HTTP ${res.status}）`;
         return;
       }
-      this.syncFromSnapshot(body as unknown as RuntimeSettingsSnapshotDto);
+      this.dirty.delete(key);
+      this.badInputs.delete(key as NumField);
+      this.syncFromSnapshot(body as unknown as RuntimeSettingsSnapshotDto, true);
       showToast('已恢复为环境变量或默认值', 'success');
     } catch {
-      this.errorMessage = '网络异常，未能清除覆盖。';
+      if (this.isConnected) this.errorMessage = '网络异常，未能清除覆盖。';
     } finally {
-      this.saving = false;
+      if (this.isConnected) this.saving = false;
     }
   }
 
@@ -287,6 +323,10 @@ export class RuntimeSettingsPage extends LitElement {
         const trimmed = this.memoryWorkspaceId.trim();
         payload[key] = trimmed === '' ? null : trimmed;
       } else {
+        if (this.badInputs.has(key)) {
+          this.errorMessage = `「${NUM_BOUNDS[key].label}」必须为非负整数。`;
+          return;
+        }
         const parsed = parseOptionalInt(this.readNumDraft(key));
         if (parsed === 'invalid') {
           this.errorMessage = `「${NUM_BOUNDS[key].label}」必须为非负整数。`;
@@ -303,8 +343,21 @@ export class RuntimeSettingsPage extends LitElement {
       }
     }
 
-    if (this.memoryPipelineEnabled && !this.memoryWorkspaceId.trim()) {
+    const clearingDbWorkspace = this.dirty.has('memoryWorkspaceId')
+      && this.memoryWorkspaceId.trim() === ''
+      && this.snapshot.sources.memoryWorkspaceId === 'db';
+    if (this.memoryPipelineEnabled && !this.memoryWorkspaceId.trim() && !clearingDbWorkspace) {
       this.errorMessage = ERROR_MESSAGES.MEMORY_WORKSPACE_ID_REQUIRED;
+      return;
+    }
+    const maxIterWillBeDb = this.dirty.has('agentMaxIterations')
+      ? payload.agentMaxIterations !== null
+      : this.snapshot.sources.agentMaxIterations === 'db';
+    const nextMaxIter = this.dirty.has('agentMaxIterations')
+      ? (payload.agentMaxIterations as number | null)
+      : this.snapshot.effective.agentMaxIterations;
+    if (!this.agentLongChat && maxIterWillBeDb && nextMaxIter !== null && nextMaxIter > 200) {
+      this.errorMessage = ERROR_MESSAGES.AGENT_MAX_ITERATIONS_REQUIRES_LONG_CHAT;
       return;
     }
     if (Object.keys(payload).length === 0) {
@@ -320,19 +373,22 @@ export class RuntimeSettingsPage extends LitElement {
         body: JSON.stringify(payload),
       });
       const body = await res.json().catch(() => ({})) as Record<string, unknown>;
+      if (!this.isConnected) return;
       if (!res.ok) {
-        const field = typeof body.field === 'string' && Object.hasOwn(NUM_BOUNDS, body.field)
-          ? `（${NUM_BOUNDS[body.field as NumField].label}）`
-          : '';
+        const rawField = typeof body.field === 'string' ? body.field : '';
+        const fieldLabel = Object.hasOwn(NUM_BOUNDS, rawField)
+          ? NUM_BOUNDS[rawField as NumField].label
+          : FIELD_LABELS[rawField as RuntimeSettingKey];
+        const field = fieldLabel ? `（${fieldLabel}）` : '';
         this.errorMessage = `${ERROR_MESSAGES[String(body.error ?? '')] ?? `保存失败（HTTP ${res.status}）`}${field}`;
         return;
       }
       this.syncFromSnapshot(body as unknown as RuntimeSettingsSnapshotDto);
       showToast('运行参数已保存并生效', 'success');
     } catch {
-      this.errorMessage = '网络异常，保存失败。';
+      if (this.isConnected) this.errorMessage = '网络异常，保存失败。';
     } finally {
-      this.saving = false;
+      if (this.isConnected) this.saving = false;
     }
   }
 
@@ -344,6 +400,7 @@ export class RuntimeSettingsPage extends LitElement {
     try {
       const res = await authFetch('/api/config/runtime-settings', { method: 'DELETE' });
       const body = await res.json().catch(() => ({})) as Record<string, unknown>;
+      if (!this.isConnected) return;
       if (!res.ok) {
         this.errorMessage = ERROR_MESSAGES[String(body.error ?? '')] ?? `重置失败（HTTP ${res.status}）`;
         return;
@@ -351,9 +408,9 @@ export class RuntimeSettingsPage extends LitElement {
       this.syncFromSnapshot(body as unknown as RuntimeSettingsSnapshotDto);
       showToast('已清除全部数据库覆盖项', 'success');
     } catch {
-      this.errorMessage = '网络异常，重置失败。';
+      if (this.isConnected) this.errorMessage = '网络异常，重置失败。';
     } finally {
-      this.saving = false;
+      if (this.isConnected) this.saving = false;
     }
   }
 
@@ -401,7 +458,7 @@ export class RuntimeSettingsPage extends LitElement {
           placeholder=${placeholder}
           .value=${this.readNumDraft(key)}
           ?disabled=${disabled}
-          @input=${(e: Event) => this.writeNumDraft(key, (e.target as HTMLInputElement).value)}
+          @input=${(e: Event) => this.writeNumDraft(key, e.target as HTMLInputElement)}
         />
       </app-form-field>
     `;
@@ -437,7 +494,7 @@ export class RuntimeSettingsPage extends LitElement {
         ${this.loading ? html`<div class="skeleton" role="status" aria-label="正在加载运行参数"></div>`
           : this.loadError ? html`<app-card><div class="banner banner--error">${this.loadError}</div></app-card>`
           : html`
-            <form class="stack" @submit=${(e: Event) => void this.save(e)}>
+            <form class="stack" novalidate @submit=${(e: Event) => void this.save(e)}>
               ${this.errorMessage ? html`<div class="banner banner--error" role="alert">${this.errorMessage}</div>` : nothing}
 
               <app-card>
@@ -508,7 +565,7 @@ export class RuntimeSettingsPage extends LitElement {
 
                   ${this.renderNumField('agentChatRunTimeoutMs', '对话单次运行超时（ms）', 'AGENT_CHAT_RUN_TIMEOUT_MS', '未设置（不限）', '仅作用于 chat，范围 5000–86400000（24 小时）。留空恢复默认。', disabled)}
                   ${this.renderNumField('agentRunTimeoutMs', '通用运行超时（ms）', 'AGENT_RUN_TIMEOUT_MS', '120000', '范围 5000–1800000（30 分钟），默认 120000。', disabled)}
-                  ${this.renderNumField('agentMaxIterations', '最大迭代步数', 'AGENT_MAX_ITERATIONS', '40（长对话 1000）', '范围 1–1000，留空恢复默认。', disabled)}
+                  ${this.renderNumField('agentMaxIterations', '最大迭代步数', 'AGENT_MAX_ITERATIONS', '40（长对话 1000）', '标准模式 1–200，长对话模式 1–1000（cron 上限 40，invoke 上限 8）。留空恢复默认。', disabled)}
                   ${this.renderNumField('agentLoopThreshold', '工具循环保护阈值', 'AGENT_LOOP_THRESHOLD', '5', '范围 1–1000，默认 5。', disabled)}
                   ${this.renderNumField('llmTimeoutS', '模型请求超时（秒）', 'SLIDE_LLM_TIMEOUT_S', '300', '范围 1–3600，默认 300（Cron 仍受任务自身超时上限约束）。', disabled)}
                   ${this.renderNumField('streamIdleTimeoutS', '流式空闲超时（秒）', 'SLIDE_STREAM_IDLE_TIMEOUT_S', '跟随模型超时 / 60', '范围 1–3600，留空恢复默认。', disabled)}

@@ -282,6 +282,8 @@ export class DirectAdapter implements IAgentEngine {
   private readonly memoryProvider: () => Promise<import('@slide/agent-core').LLMProvider>;
   private memoryOverrideActive = false;
   private memorySettingsKey = '';
+  private memoryPipelineWorkspace = '';
+  private readonly retiredMemoryCloses = new Set<Promise<void>>();
   private providerForPurpose?: DirectAdapterOptions['providerForPurpose'];
   private registry: ToolRegistry;
   private toolsForActor?: (actor: ActorContext) => ToolRegistry;
@@ -360,7 +362,9 @@ export class DirectAdapter implements IAgentEngine {
     this.explicitMemoryLimits = opts.memoryRetrievalLimits;
     this.hasCustomContextBuilder = Boolean(opts.contextBuilder);
     this.memoryProvider = async () => guardedChatProvider(this.providerForPurpose ? await this.providerForPurpose('memory') : this.provider);
-    this.businessMemory = new BusinessMemoryService(workspace, opts.memoryWorkspaceId ?? process.env.SLIDE_MEMORY_WORKSPACE_ID,
+    const initialWorkspace = opts.memoryWorkspaceId ?? process.env.SLIDE_MEMORY_WORKSPACE_ID;
+    this.memoryPipelineWorkspace = initialWorkspace ?? '';
+    this.businessMemory = new BusinessMemoryService(workspace, initialWorkspace,
       this.memoryProvider, opts.memoryPipeline, opts.memoryRetrievalLimits);
     this.skillsLoader = opts.skillsLoader || new SkillsLoader(workspace);
     this.sessionManager = opts.sessionManager || new InMemorySessionStore();
@@ -409,29 +413,36 @@ export class DirectAdapter implements IAgentEngine {
         ...(maxCount !== undefined ? { maxCount } : {}),
         ...(maxTokens !== undefined ? { maxTokens } : {}),
       };
+      const nextEnabled = hasDbOverride ? enabled : process.env.SLIDE_MEMORY_PIPELINE_ENABLED === 'true';
+      const previous = this.businessMemory;
+      const reusePipeline = nextEnabled === previous.pipeline.enabled && (workspaceId ?? '') === this.memoryPipelineWorkspace;
       const next = new BusinessMemoryService(
         this.workspace,
         workspaceId,
         this.memoryProvider,
-        undefined,
+        reusePipeline ? previous.pipeline : undefined,
         limits,
         hasDbOverride ? enabled : undefined,
       );
-      const previous = this.businessMemory;
       this.businessMemory = next;
       this.memoryOverrideActive = hasDbOverride;
       this.memorySettingsKey = key;
+      this.memoryPipelineWorkspace = workspaceId ?? '';
       if (!this.hasCustomContextBuilder) {
         this.contextBuilder = new ContextBuilder(this.workspace, {
           skillsLoader: this.skillsLoader,
           memoryRetrievalLimits: next.retriever.limits,
         });
       }
-      if (!enabled) {
-        void previous.close().catch(() => undefined);
+      if (!reusePipeline) {
+        const closing = previous.close().catch(() => undefined).finally(() => {
+          this.retiredMemoryCloses.delete(closing);
+        });
+        this.retiredMemoryCloses.add(closing);
       }
     } catch {
-      // Keep the existing instance if a persisted override cannot construct a valid memory pipeline.
+      this.memorySettingsKey = key;
+      console.warn('[DirectAdapter] Failed to apply runtime memory settings override; retaining existing instance');
     }
     return this.businessMemory;
   }
@@ -2164,6 +2175,9 @@ ${result.finalContent || ''}`
       }
       await Promise.all([...this.sessionLocks.values()]);
       await this.businessMemory.close();
+      if (this.retiredMemoryCloses.size > 0) {
+        await Promise.allSettled([...this.retiredMemoryCloses]);
+      }
       await closed;
       this.wsServer = null;
     })();

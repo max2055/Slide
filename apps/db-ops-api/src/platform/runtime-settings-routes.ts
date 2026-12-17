@@ -112,10 +112,24 @@ export function registerRuntimeSettingsRoutes(
           oldValue: null,
           newValue: { reset: true, changedFields },
           clientIp: request.ip,
-        }).catch(() => undefined);
+        }).catch(() => request.log.error(
+          { reasonCode: 'RUNTIME_SETTINGS_AUDIT_FAILED' },
+          'Failed to persist runtime settings reset audit',
+        ));
       }
       return reply.send(snapshot);
     } catch (error) {
+      const code = error instanceof RuntimeSettingsError ? error.code : 'RUNTIME_SETTINGS_UNAVAILABLE';
+      await auditLogManager.logConfigChange({
+        userId: String(actor.userId),
+        username: actor.username,
+        configKey: RUNTIME_SETTINGS_CONFIG_KEY,
+        oldValue: null,
+        newValue: null,
+        clientIp: request.ip,
+        result: 'failure',
+        errorMessage: code,
+      }).catch(() => undefined);
       return sendError(reply, error);
     }
   });

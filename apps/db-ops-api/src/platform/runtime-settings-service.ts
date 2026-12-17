@@ -15,6 +15,7 @@ export const DEFAULT_STREAM_IDLE_TIMEOUT_S = 60;
 
 export const MAX_AGENT_CHAT_TIMEOUT_MS = 24 * 60 * 60 * 1000; // 24h
 export const MAX_AGENT_RUN_TIMEOUT_MS = 30 * 60 * 1000; // 30m (matches agent-runtime-limits.ts)
+export const MAX_STANDARD_AGENT_ITERATIONS = 200; // matches agent-runtime-limits.ts when agentLongChat=false
 export const MAX_AGENT_ITERATIONS = 1000;
 export const MAX_AGENT_LOOP_THRESHOLD = 1000;
 export const MAX_LLM_TIMEOUT_S = 3600;
@@ -298,6 +299,8 @@ export function applyDbAgentEnvOverrides(
 
 export class RuntimeSettingsService {
   private cache: { overrides: RuntimeSettingsOverrides; expiresAt: number } | null = null;
+  private cacheGeneration = 0;
+  private mutationChain: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<() => void>();
 
   constructor(
@@ -312,19 +315,31 @@ export class RuntimeSettingsService {
     return () => { this.listeners.delete(listener); };
   }
 
-  invalidate(): void {
-    this.cache = null;
+  private notifyListeners(): void {
     for (const listener of this.listeners) {
       try { listener(); } catch { /* Isolate listener errors. */ }
     }
   }
 
-  private async loadStoredStrict(): Promise<RuntimeSettingsOverrides> {
-    if (this.cache && this.cache.expiresAt > this.now()) {
+  invalidate(): void {
+    this.cacheGeneration += 1;
+    this.cache = null;
+    this.notifyListeners();
+  }
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutationChain.then(fn, fn);
+    this.mutationChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async loadStoredStrict(bypassCache = false): Promise<RuntimeSettingsOverrides> {
+    if (!bypassCache && this.cache && this.cache.expiresAt > this.now()) {
       return this.cache.overrides;
     }
     const executor = this.executorProvider();
     if (!executor) throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
+    const gen = this.cacheGeneration;
     try {
       const [rows] = await executor.execute(
         'SELECT config_value FROM system_config WHERE config_key = ? LIMIT 1',
@@ -332,7 +347,9 @@ export class RuntimeSettingsService {
       );
       const row = Array.isArray(rows) ? rows[0] as { config_value?: unknown } | undefined : undefined;
       const overrides = row ? parseStoredOverrides(row.config_value) : {};
-      this.cache = { overrides, expiresAt: this.now() + CACHE_TTL_MS };
+      if (!bypassCache && gen === this.cacheGeneration) {
+        this.cache = { overrides, expiresAt: this.now() + CACHE_TTL_MS };
+      }
       return overrides;
     } catch {
       throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
@@ -379,75 +396,99 @@ export class RuntimeSettingsService {
     if (unknownKeys.length > 0) {
       throw new RuntimeSettingsError('RUNTIME_SETTINGS_INVALID', 400);
     }
-    const executor = this.executorProvider();
-    if (!executor) throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
-
-    this.cache = null;
-    const current = await this.loadStoredStrict();
-    const next: RuntimeSettingsOverrides = { ...current };
-    const changedFields: RuntimeSettingKey[] = [];
-
+    // Validate incoming field types and bounds before querying DB or mutating cache.
+    const parsedIncoming = new Map<RuntimeSettingKey, RuntimeSettingsOverrides[RuntimeSettingKey] | null>();
     for (const key of RUNTIME_SETTING_KEYS) {
       if (!Object.hasOwn(record, key) || record[key] === undefined) continue;
       const incoming = record[key];
-      if (incoming === null) {
-        if (Object.hasOwn(next, key)) {
-          delete (next as Record<string, unknown>)[key];
+      parsedIncoming.set(key, incoming === null ? null : validateSingleField(key, incoming));
+    }
+
+    return this.runSerialized(async () => {
+      const executor = this.executorProvider();
+      if (!executor) throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
+
+      const current = await this.loadStoredStrict(true);
+      const next: RuntimeSettingsOverrides = { ...current };
+      const changedFields: RuntimeSettingKey[] = [];
+
+      for (const [key, value] of parsedIncoming) {
+        if (value === null) {
+          if (Object.hasOwn(next, key)) {
+            delete (next as Record<string, unknown>)[key];
+            changedFields.push(key);
+          }
+          continue;
+        }
+        if (next[key] !== value) {
+          (next as Record<string, unknown>)[key] = value;
           changedFields.push(key);
         }
-        continue;
       }
-      const validated = validateSingleField(key, incoming);
-      if (next[key] !== validated) {
-        (next as Record<string, unknown>)[key] = validated;
-        changedFields.push(key);
+
+      const env = this.envProvider();
+      const candidate = buildSnapshot(next, env);
+      if (candidate.effective.memoryPipelineEnabled && !candidate.effective.memoryWorkspaceId.trim()) {
+        throw new RuntimeSettingsError('MEMORY_WORKSPACE_ID_REQUIRED', 400, 'memoryWorkspaceId');
       }
-    }
-
-    const env = this.envProvider();
-    const candidate = buildSnapshot(next, env);
-    if (candidate.effective.memoryPipelineEnabled && !candidate.effective.memoryWorkspaceId.trim()) {
-      throw new RuntimeSettingsError('MEMORY_WORKSPACE_ID_REQUIRED', 400, 'memoryWorkspaceId');
-    }
-
-    try {
-      if (Object.keys(next).length === 0) {
-        await executor.execute('DELETE FROM system_config WHERE config_key = ?', [RUNTIME_SETTINGS_CONFIG_KEY]);
-      } else {
-        await executor.execute(
-          `INSERT INTO system_config (config_key, config_value, value_type, description, updated_by)
-           VALUES (?, ?, 'json', ?, ?)
-           ON DUPLICATE KEY UPDATE
-             config_value = VALUES(config_value),
-             value_type = VALUES(value_type),
-             description = VALUES(description),
-             updated_by = VALUES(updated_by)`,
-          [RUNTIME_SETTINGS_CONFIG_KEY, JSON.stringify(next), CONFIG_DESCRIPTION, actorId],
-        );
+      if (
+        candidate.sources.agentMaxIterations === 'db'
+        && !candidate.effective.agentLongChat
+        && candidate.effective.agentMaxIterations !== null
+        && candidate.effective.agentMaxIterations > MAX_STANDARD_AGENT_ITERATIONS
+      ) {
+        throw new RuntimeSettingsError('AGENT_MAX_ITERATIONS_REQUIRES_LONG_CHAT', 400, 'agentMaxIterations');
       }
-    } catch {
-      throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
-    }
 
-    this.invalidate();
-    this.cache = { overrides: next, expiresAt: this.now() + CACHE_TTL_MS };
-    return { snapshot: candidate, changedFields };
+      if (changedFields.length === 0) {
+        return { snapshot: candidate, changedFields };
+      }
+
+      try {
+        if (Object.keys(next).length === 0) {
+          await executor.execute('DELETE FROM system_config WHERE config_key = ?', [RUNTIME_SETTINGS_CONFIG_KEY]);
+        } else {
+          await executor.execute(
+            `INSERT INTO system_config (config_key, config_value, value_type, description, updated_by)
+             VALUES (?, ?, 'json', ?, ?)
+             ON DUPLICATE KEY UPDATE
+               config_value = VALUES(config_value),
+               value_type = VALUES(value_type),
+               description = VALUES(description),
+               updated_by = VALUES(updated_by)`,
+            [RUNTIME_SETTINGS_CONFIG_KEY, JSON.stringify(next), CONFIG_DESCRIPTION, actorId],
+          );
+        }
+      } catch {
+        throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
+      }
+
+      this.cacheGeneration += 1;
+      this.cache = { overrides: next, expiresAt: this.now() + CACHE_TTL_MS };
+      this.notifyListeners();
+      return { snapshot: candidate, changedFields };
+    });
   }
 
   async resetAll(): Promise<{ snapshot: RuntimeSettingsSnapshot; changedFields: RuntimeSettingKey[] }> {
-    const executor = this.executorProvider();
-    if (!executor) throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
-    this.cache = null;
-    const current = await this.loadStoredStrict();
-    const changedFields = Object.keys(current) as RuntimeSettingKey[];
-    try {
-      await executor.execute('DELETE FROM system_config WHERE config_key = ?', [RUNTIME_SETTINGS_CONFIG_KEY]);
-    } catch {
-      throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
-    }
-    this.invalidate();
-    this.cache = { overrides: {}, expiresAt: this.now() + CACHE_TTL_MS };
-    return { snapshot: buildSnapshot({}, this.envProvider()), changedFields };
+    return this.runSerialized(async () => {
+      const executor = this.executorProvider();
+      if (!executor) throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
+      const current = await this.loadStoredStrict(true);
+      const changedFields = Object.keys(current) as RuntimeSettingKey[];
+      if (changedFields.length === 0) {
+        return { snapshot: buildSnapshot({}, this.envProvider()), changedFields };
+      }
+      try {
+        await executor.execute('DELETE FROM system_config WHERE config_key = ?', [RUNTIME_SETTINGS_CONFIG_KEY]);
+      } catch {
+        throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
+      }
+      this.cacheGeneration += 1;
+      this.cache = { overrides: {}, expiresAt: this.now() + CACHE_TTL_MS };
+      this.notifyListeners();
+      return { snapshot: buildSnapshot({}, this.envProvider()), changedFields };
+    });
   }
 }
 
