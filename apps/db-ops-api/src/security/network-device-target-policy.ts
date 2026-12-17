@@ -1,6 +1,7 @@
 import { promises as dns } from 'node:dns';
 import { BlockList, isIP } from 'node:net';
 import { securityEventService } from './security-event-service.js';
+import { withTimeout } from '../promise-timeout.js';
 
 /** Stable denial reasons deliberately contain no target or credential data. */
 export type NetworkDeviceTargetReason =
@@ -44,6 +45,7 @@ const ALWAYS_DENIED_CIDRS = [
   'ff00::/8',
   'fd00:ec2::254/128',
 ];
+const NETWORK_DEVICE_DNS_TIMEOUT_MS = 5_000;
 
 function deny(reasonCode: NetworkDeviceTargetReason): NetworkDeviceTargetPolicyError {
   void securityEventService.record({ eventType: 'network_device_target_denied', reasonCode }).catch(() => undefined);
@@ -120,7 +122,11 @@ export async function authorizeNetworkDeviceTarget(
 
   const addresses = isIP(hostname)
     ? [{ address: hostname }]
-    : await (options.lookup ?? ((host) => dns.lookup(host, { all: true, verbatim: true })))(hostname)
+    : await withTimeout(
+      (options.lookup ?? ((host) => dns.lookup(host, { all: true, verbatim: true })))(hostname),
+      NETWORK_DEVICE_DNS_TIMEOUT_MS,
+      'SNMP_TARGET_DNS_FAILED',
+    )
       .catch(() => { throw deny('SNMP_TARGET_DNS_FAILED'); });
   if (!Array.isArray(addresses) || addresses.length === 0 || addresses.some((entry) => !entry || typeof entry.address !== 'string')) {
     throw deny('SNMP_TARGET_DNS_FAILED');

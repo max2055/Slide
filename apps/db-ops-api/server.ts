@@ -14,6 +14,7 @@ import { managedDatabasesEnabled, managedPostgresEnabled, managedMysql84Enabled,
 import { databaseMonitoringOnly } from './src/monitoring/hertzbeat/database-snapshots.js';
 import { registerManagedDatabases } from './src/monitoring/hertzbeat/managed-routes.js';
 import { registerHertzBeatMetricRoutes } from './src/monitoring/hertzbeat/routes.js';
+import { registerHertzBeatConfigRoutes } from './src/monitoring/hertzbeat/config-routes.js';
 import { readHertzBeatBindings } from './src/monitoring/hertzbeat/bindings.js';
 import { registerHertzBeatEventRoutes } from './src/monitoring/hertzbeat/events-routes.js';
 import { registerAlertListRoute } from './src/alert-list-route.js';
@@ -309,7 +310,7 @@ async function start() {
     sourceId: hertzBeatConnection.sourceId,
     reader: createHertzBeatReader(hertzBeatConnection),
     bindings: readHertzBeatBindings(),
-    sourceUiOrigin: readOrigin(process.env.SLIDE_HERTZBEAT_ADMIN_UI_ORIGIN, true),
+    sourceUiOrigin: readOrigin(process.env.SLIDE_HERTZBEAT_ADMIN_UI_ORIGIN, false),
     pool: () => dbConnection.getPool(),
   };
   let hertzBeatTimer: ReturnType<typeof setInterval> | undefined;
@@ -455,6 +456,7 @@ async function start() {
   const readHertzBeatOverview = registerHertzBeatMetricRoutes(fastify, verifyToken, {
     connection: hertzBeatConnection, eventOptions: hertzBeatEventOptions,
   });
+  registerHertzBeatConfigRoutes(fastify, verifyToken);
   await registerResourceRoutes(fastify, verifyToken, undefined, undefined, readHertzBeatOverview);
   const hertzBeatReceiptConfig = readHertzBeatReceiptConfig();
   registerHertzBeatEventRoutes(fastify, verifyToken, hertzBeatEventOptions, undefined, hertzBeatReceiptConfig,

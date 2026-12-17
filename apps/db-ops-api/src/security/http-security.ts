@@ -91,6 +91,8 @@ const PUBLIC_5XX_ERROR_CODES = new Set([
   'CAPABILITY_EVIDENCE_INVALID',
   'CAPABILITY_EVIDENCE_UNAVAILABLE',
   'CAPABILITY_EVIDENCE_COMMIT_UNKNOWN',
+  'HERTZBEAT_ENCRYPTION_UNAVAILABLE',
+  'HERTZBEAT_CONFIG_UNAVAILABLE',
 ]);
 
 export async function registerHttpSecurity(fastify: FastifyInstance, env: NodeJS.ProcessEnv = process.env): Promise<void> {

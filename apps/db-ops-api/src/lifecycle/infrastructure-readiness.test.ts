@@ -35,7 +35,8 @@ it('keeps optional features disabled, enforces HertzBeat takeover in production,
   expect(config).toMatchObject({ memoryPipelineEnabled: true, memoryWorkspaceConfigured: true, memoryRetrievalMaxCount: 3,
     memoryRetrievalMaxTokens: 512, hertzBeatMonitoringConfigured: true });
   expect(JSON.stringify(config)).not.toContain('private');
-  expect(() => startupConfig({ NODE_ENV: 'production' })).toThrow('HERTZBEAT_MONITORING_SOURCE_REQUIRED');
+  expect(startupConfig({ NODE_ENV: 'production' }))
+    .toMatchObject({ hertzBeatMonitoringConfigured: false });
   expect(startupConfig({ NODE_ENV: 'production', SLIDE_ALLOW_MONITORING_UNCONFIGURED: 'true' }))
     .toMatchObject({ hertzBeatMonitoringConfigured: false });
   expect(() => startupConfig({ NODE_ENV: 'production', SLIDE_ALLOW_MONITORING_UNCONFIGURED: 'yes' }))

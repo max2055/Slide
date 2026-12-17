@@ -259,14 +259,9 @@ if [[ "$scenario" == "startup-negative" ]]; then
     JWT_SECRET_KEY=secret ENCRYPTION_KEY="$enc" INITIAL_ADMIN_USERNAME=qualification INITIAL_ADMIN_PASSWORD="$pw" \
     pnpm --filter slide-api exec tsx server.ts
 
-  # Production startup without HertzBeat or with removed legacy monitoring flags
-  # must fail closed specifically at startupConfig(), not security-config validation.
-  assert_process_rejects_startup missing-hertzbeat-production \
-    "HERTZBEAT_MONITORING_SOURCE_REQUIRED" \
-    "FATAL_UNCAUGHT_EXCEPTION|SecurityConfigurationError" \
-    env NODE_ENV=production PORT=3004 AGENT_WS_PORT=28891 DB_HOST="$host" DB_PORT="$port" DB_USER="$user" DB_PASSWORD="$password" DB_NAME="$database" \
-    JWT_SECRET_KEY="$jwt" ENCRYPTION_KEY="$enc" INITIAL_ADMIN_USERNAME=qualification INITIAL_ADMIN_PASSWORD="$pw" \
-    pnpm --filter slide-api exec tsx server.ts
+  # Production startup with removed legacy monitoring flags must fail closed
+  # specifically at startupConfig(), not security-config validation.
+  # (Unconfigured HertzBeat is allowed so operators can configure it via UI.)
 
   assert_process_rejects_startup legacy-monitoring-cutover-flag \
     "LEGACY_SLIDE_MONITORING_REMOVED" \

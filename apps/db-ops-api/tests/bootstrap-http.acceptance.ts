@@ -178,9 +178,6 @@ async function assertHertzBeatTakeover(token: string) {
 
 async function assertMonitoringUpgradeGuards() {
   for (const [name, overrides] of [
-    ['missing HertzBeat in production (legacy base compose)', {
-      SLIDE_HERTZBEAT_SOURCE_ID: '', SLIDE_HERTZBEAT_READ_ORIGIN: '', SLIDE_HERTZBEAT_READ_TOKEN: '',
-    }],
     ['legacy SLIDE_HERTZBEAT_MONITORING_CUTOVER=false', { SLIDE_HERTZBEAT_MONITORING_CUTOVER: 'false' }],
     ['legacy METRICS_COLLECTION_ENABLED=true', { METRICS_COLLECTION_ENABLED: 'true' }],
     ['partial HertzBeat configuration', { SLIDE_HERTZBEAT_READ_ORIGIN: '' }],
