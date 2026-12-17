@@ -122,7 +122,7 @@ describe('instance detail capacity and diagnosis history', () => {
     const root = content(el);
     expect(root.textContent).toContain('10.00 GiB');
     expect(root.textContent).toContain('当前连接容器，含系统表空间');
-    expect(root.textContent).toContain('查看历史趋势');
+    expect(root.textContent).toContain('查看监控数据');
     expect(root.textContent).toContain('HertzBeat');
     expect(root.querySelector('metric-chart')).toBeNull();
   });

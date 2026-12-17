@@ -23,9 +23,9 @@ it('renders unassociated HertzBeat monitoring state without falling back to Slid
   expect(content).not.toContain('SQL 控制台');
   const root = roots[0];
   document.body.append(root);
-  const viewer = root.querySelector('hertzbeat-viewer');
-  await vi.waitFor(() => expect(viewer?.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
-  expect(viewer?.shadowRoot?.querySelector('resource-metric-browser')).toBeNull();
+  const summary = root.querySelector('hertzbeat-kpi-summary');
+  await vi.waitFor(() => expect(summary?.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
+  expect(summary?.shadowRoot?.querySelector('resource-metric-browser')).toBeNull();
   expect(fetch).toHaveBeenCalledWith('/api/resources/instance/1/hertzbeat/metrics', expect.anything());
 });
 it.each([

@@ -45,7 +45,7 @@ for (const width of [390, 1280]) for (const canBackup of [true, false]) {
     await page.goto('/network-schedule-fixture');
     await expect(page.getByRole('heading', { name: '测试交换机' })).toBeVisible();
     await expect(page.getByRole('tab', { name: '监控数据', exact: true })).toHaveAttribute('aria-selected', 'true');
-    await expect(page.locator('hertzbeat-viewer')).toBeVisible();
+    await expect(page.locator('hertzbeat-kpi-summary')).toBeVisible();
     await page.getByRole('tab', { name: '配置备份', exact: true }).click();
     await expect(page.getByLabel('每日执行时间', { exact: true })).toHaveValue('00:00');
     await expect(page.getByLabel('启用每日定时备份')).toBeChecked();

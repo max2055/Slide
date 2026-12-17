@@ -7,7 +7,7 @@ vi.mock('../../../api/index.js', () => ({ authFetch: vi.fn() }));
 vi.mock('../components/investigation-operation-context.ts', () => ({}));
 vi.mock('../components/resource-investigation-links.js', () => ({}));
 vi.mock('../components/resource-metric-browser.js', () => ({}));
-vi.mock('../components/hertzbeat-viewer.js', () => ({}));
+vi.mock('../components/hertzbeat-kpi-summary.js', () => ({}));
 vi.mock('../components/instance-diagnosis-modal.js', () => ({}));
 
 afterEach(() => {

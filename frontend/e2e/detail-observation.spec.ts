@@ -84,8 +84,8 @@ for (const kind of ['instance', 'server'] as const) for (const [width, height] o
 
   await expect(view.getByRole('tab', { name: '监控数据', exact: true })).toBeVisible();
   await expect(view.getByRole('tab', { name: '指标与趋势', exact: true })).toHaveCount(0);
-  const viewer = view.locator('hertzbeat-viewer');
-  await expect(viewer).toBeVisible();
+  const summary = view.locator('hertzbeat-kpi-summary');
+  await expect(summary).toBeVisible();
   await expect(view.locator('resource-metric-browser')).toHaveCount(0);
 
   const refresh = view.locator('.rd-actions').getByRole('button', { name: '刷新', exact: true });

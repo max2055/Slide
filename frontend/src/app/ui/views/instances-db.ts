@@ -8,30 +8,41 @@ import { LitElement, html, css, nothing } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { sharedResourceToolbarStyles } from "../../styles/shared-resource-toolbar-styles.ts";
 import { customElement, property, state } from "lit/decorators.js";
+import "../components/app-badge.js";
 import "../components/app-dialog.js";
 import "../components/app-form-field.js";
 import "../components/app-empty-state.js";
+import "../components/hertzbeat-adopt-dialog.js";
 import "../components/instance-host-field.js";
 import { icons } from "../../../icons.js";
 import { authFetch } from "../../../api/index.js";
 import { showToast } from "../components/app-toast-container.js";
 import type {
   DatabaseInstance,
+  HertzBeatResourceSummary,
   InstanceHostMapping,
   InstanceHostsResponse,
   ReplaceInstanceHostsRequest,
   ReplaceInstanceHostsResponse,
 } from "../../../api/generated/public-api.js";
+import {
+  appendMonitorOverrides,
+  buildDeleteQuery,
+  describeSyncToast,
+  EMPTY_HERTZBEAT_CAPABILITIES,
+  fetchHertzBeatCapabilities,
+  formatHertzBeatSyncError,
+  hasAdminOrPermission,
+  hertzbeatSyncBadge,
+  isHertzBeatBound,
+  mysqlVersionNotice,
+  utf8ByteLength,
+  validateMonitorOverrides,
+  type HertzBeatCapabilitiesState,
+  type HertzBeatSyncOutcomeDto,
+} from "../components/hertzbeat-resource-helpers.js";
 
 import { monitoringFilter, monitoringOptions } from '../components/resource-monitoring-status.js';
-
-type ManagedMonitor = { state: 'creating' | 'active' | 'retiring' | 'retired'; interval: number; unsupportedVersion?: boolean };
-const managedPostgresPath = '/api/database/instances/managed-postgres';
-const managedMysql84Path = '/api/database/instances/managed-mysql84';
-const managedMonitorPath = (id: number) => `/api/database/instances/${id}/managed-monitor`;
-const managedMonitorLabels: Record<ManagedMonitor['state'], string> = {
-  creating: '待确认', active: '已纳管', retiring: '退役待确认', retired: '已退役',
-};
 
 interface InstanceFormData {
   name: string;
@@ -149,86 +160,38 @@ function hasStoredPermission(required: string, includeActionWildcard = false): b
 
 @customElement("instances-page")
 export class InstancesPage extends LitElement {
-  @state() private managedPostgres = false;
-  @state() private managedMysql84 = false;
-  @state() private managedMonitors: Record<number, ManagedMonitor> = {};
-  @state() private monitorInterval = 30;
-  @state() private investigationUsername = '';
-  @state() private investigationPassword = '';
+  @state() private hertzbeatCapabilities: HertzBeatCapabilitiesState = { ...EMPTY_HERTZBEAT_CAPABILITIES };
+  @state() private showAdoptDialog = false;
+  @state() private monitorInterval = '60';
+  @state() private monitorHost = '';
+  @state() private monitorPort = '';
+  @state() private syncingInstanceId: number | null = null;
+  @state() private deleteRemote = true;
+  @state() private canForceLocalDelete = false;
+  private initialMonitorOverrides = { interval: '60', host: '', port: '' };
 
-  private get managedCreatePath() {
-    if (this.managedPostgres && this.formData.db_type === 'postgresql') return managedPostgresPath;
-    if (this.managedMysql84 && this.formData.db_type === 'mysql') return managedMysql84Path;
-  }
-
-  private get usesManagedEditor() {
-    return this.editingInstance ? !!this.managedMonitors[this.editingInstance.id] : !!this.managedCreatePath;
-  }
-
-  private managedPayload() {
-    const { password } = this.formData;
-    return { host: this.formData.host.trim(), port: this.formData.port,
-      database: this.formData.database_name.trim(), username: this.formData.username.trim(),
-      password, interval: this.monitorInterval };
-  }
-
-  private async reconcileMonitor(inst: DatabaseInstance) {
+  private async syncInstanceMonitor(inst: DatabaseInstance) {
+    if (this.syncingInstanceId !== null) return;
+    this.syncingInstanceId = inst.id;
     try {
-      const response = await authFetch(managedMonitorPath(inst.id) + '/reconcile', { method: 'POST' });
-      if (!response.ok) throw new Error();
-      const result: ManagedMonitor = await response.json();
-      showToast(result.unsupportedVersion ? '数据库版本超出 MySQL 8.4 试点范围，已停止采集' : result.state === 'active' ? '监控任务已确认' : '监控任务仍待确认', result.state === 'active' ? 'success' : 'warning');
+      const response = await authFetch(`/api/monitoring/hertzbeat/resources/instance/${inst.id}/sync`, { method: 'POST' });
+      const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+      if (!response.ok) {
+        showToast(formatHertzBeatSyncError(typeof body?.error === 'string' ? body.error : undefined, '监控同步核对失败'), 'error');
+        return;
+      }
+      if (body?.synced === false && typeof body?.warning === 'string') {
+        showToast(formatHertzBeatSyncError(body.warning, '同步未完成'), 'warning');
+      } else if (body?.syncStatus === 'remote_missing') {
+        showToast('HertzBeat 中未找到对应监控任务，请到详情页核对或重建', 'warning');
+      } else {
+        showToast('监控任务已核对同步', 'success');
+      }
       await this.loadInstances();
     } catch {
       showToast('暂时无法核对监控任务', 'error');
-    }
-  }
-
-  private async saveManagedInstance(isEdit: boolean) {
-    if (this.isSubmitting) return;
-    const target = this.editingInstance;
-    this.saveError = '';
-    if (!this.formData.name.trim() || !Number.isInteger(this.monitorInterval) || this.monitorInterval < 30 || this.monitorInterval > 3600
-      || (!isEdit && (!this.formData.host || !this.formData.database_name || !this.formData.username || !this.formData.password))) {
-      this.saveError = '请填写实例名称、监控连接和 30～3600 秒的采集周期';
-      return;
-    }
-    this.isSubmitting = true;
-    try {
-      const payload = this.managedPayload();
-      const body = isEdit ? { interval: this.monitorInterval, ...(payload.password ? {
-        username: payload.username, password: payload.password,
-      } : {}) } : { ...payload, name: this.formData.name, environment: this.formData.environment,
-        description: this.formData.description, investigationUsername: this.investigationUsername,
-        investigationPassword: this.investigationPassword };
-      const response = await authFetch(isEdit ? managedMonitorPath(target!.id) : this.managedCreatePath!, {
-        method: isEdit ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-      });
-      if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        if (error.error === 'MANAGED_MONITOR_TARGET_CONFLICT' || error.error === 'MANAGED_RESOURCE_CONFLICT') {
-          this.saveError = '此资源或监控地址已存在，请到资源列表检查';
-        } else if (error.error === 'MONITOR_TARGET_INVALID') {
-          this.saveError = '请使用可达的 IPv4 地址和有效的数据库名';
-        } else this.saveError = '保存失败，请确认权限、监控设置及两套凭据';
-        return;
-      }
-      const result: ManagedMonitor = await response.json();
-      if (isEdit && target) {
-        const metadata = await authFetch(`/api/database/instances/${target.id}`, {
-          method: 'PUT', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: this.formData.name, description: this.formData.description, environment: this.formData.environment }),
-        });
-        if (!metadata.ok) { this.saveError = '采集配置已同步，资产资料保存失败'; return; }
-      }
-      this._resetDialogs();
-      await this.loadInstances();
-      showToast(result.unsupportedVersion ? '数据库版本超出 MySQL 8.4 试点范围，已停止采集' : result.state === 'active' ? '监控配置已同步' : '资源已保存，监控任务待确认',
-        result.state === 'active' ? 'success' : 'warning');
-    } catch {
-      this.saveError = '暂时无法确认保存结果，请刷新资源列表核对';
     } finally {
-      this.isSubmitting = false;
+      this.syncingInstanceId = null;
     }
   }
   static styles = [sharedFieldStyles, sharedBtnStyles, sharedResourceToolbarStyles, css`
@@ -613,6 +576,45 @@ export class InstancesPage extends LitElement {
       color: var(--muted);
       overflow-wrap: anywhere;
     }
+
+    details.advanced-monitor {
+      border-top: 1px solid var(--border);
+      padding-top: var(--space-md);
+      margin-top: var(--space-sm);
+    }
+    details.advanced-monitor summary {
+      cursor: pointer;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--text-strong);
+    }
+    details.advanced-monitor[open] summary {
+      margin-bottom: var(--space-md);
+    }
+    .monitor-note {
+      margin: var(--space-xs) 0 0;
+      font-size: var(--text-xs);
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .monitor-note--warn { color: var(--warn); }
+    .delete-option {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--space-sm);
+      margin-top: var(--space-md);
+      padding: var(--space-sm) var(--space-md);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      text-align: left;
+      font-size: var(--text-sm);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .delete-option input { margin-top: 3px; flex-shrink: 0; }
+    .delete-option small { display: block; color: var(--muted); font-size: var(--text-xs); margin-top: 2px; }
+    .name-cell { display: inline-flex; align-items: center; gap: var(--space-xs); flex-wrap: wrap; min-width: 0; }
   `];
 
   @state() private searchResultCount: number | null = null;
@@ -680,6 +682,10 @@ export class InstancesPage extends LitElement {
     return hasStoredPermission('instance:update', true);
   }
 
+  private get canImportInstance(): boolean {
+    return this.canCreateInstance && hasAdminOrPermission('instance:manage');
+  }
+
   private get canManageHostRelations(): boolean {
     return hasStoredPermission("instance:manage")
       && this.canViewHostRelations
@@ -732,19 +738,9 @@ export class InstancesPage extends LitElement {
       if (!Array.isArray(instances)) throw new Error();
       if (request !== this.instancesRequest) return;
       this.instances = instances;
-      const capabilities = await authFetch('/api/monitoring/hertzbeat/capabilities', { signal: AbortSignal.timeout(5000) })
-        .then(response => response.ok ? response.json() : null).catch(() => null);
+      const capabilities = await fetchHertzBeatCapabilities();
       if (request !== this.instancesRequest) return;
-      this.managedPostgres = capabilities?.managedPostgres === true;
-      this.managedMysql84 = capabilities?.managedMysql84 === true;
-      const pairs = await Promise.all(this.instances.filter(row => this.managedPostgres && row.db_type === 'postgresql'
-        || this.managedMysql84 && row.db_type === 'mysql').map(async row => {
-        const state = await authFetch(managedMonitorPath(row.id), { signal: AbortSignal.timeout(5000) })
-          .then(response => response.ok ? response.json() as Promise<ManagedMonitor> : null).catch(() => null);
-        return [row.id, state] as const;
-      }));
-      if (request !== this.instancesRequest) return;
-      this.managedMonitors = Object.fromEntries(pairs.filter((pair): pair is readonly [number, ManagedMonitor] => pair[1] !== null));
+      this.hertzbeatCapabilities = capabilities;
       this.loading = false;
       this.metricRefreshVersion++;
       const url = new URL(window.location.href), editId = Number(url.searchParams.get('edit'));
@@ -851,6 +847,11 @@ export class InstancesPage extends LitElement {
               <button aria-busy=${String(this.loading || this.refreshing || this.metricsLoading)} class="btn btn-refresh resource-action resource-action--refresh" type="button" .disabled=${this.loading || this.refreshing || this.metricsLoading} @click=${this.refreshInstances}>
                  刷新
               </button>
+              ${this.hertzbeatCapabilities.managedInventory && this.canImportInstance ? html`
+                <button class="btn resource-action" type="button" @click=${() => { this.showAdoptDialog = true; }}>
+                  ${icons['download']} 从 HertzBeat 导入
+                </button>
+              ` : nothing}
               <button class="btn-primary resource-action resource-action--add" type="button" .disabled=${!this.canCreateInstance} title=${this.canCreateInstance ? '添加实例' : '需要实例创建权限'} @click=${() => this.canCreateInstance && this._addInstance()}>
                 ${icons['plus']} 添加实例
               </button>
@@ -869,19 +870,22 @@ export class InstancesPage extends LitElement {
             this.error ? html`<div class="loading" role="alert">${this.error} <button class="btn btn-refresh" @click=${this.refreshInstances}>重试读取清单</button></div>` : nothing}
           <resource-metrics-table resourceType="instance" .statusFilter=${monitoringFilter(this.filter)} ?hidden=${!listReady} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.searchQuery}
             .columns=${[{ key: 'name', label: '实例' }, { key: 'address', label: '地址' }, { key: 'version', label: '版本' }, { key: 'actions', label: '操作', width: '15rem' }]}
-            .entries=${filtered.map(inst => ({ id: inst.id, type: inst.db_type, version: inst.db_version,
-              searchValues: [inst.name, inst.host],
-              name: html`<span class="resource-name"><button class="btn-ghost" title=${inst.name} @click=${() => this._viewDetail(inst)}>${inst.name}</button><span class="full-value" aria-hidden="true">${inst.name}</span></span>`,
-              address: `${inst.host}:${inst.port}`,
-              actions: html`<div class="actions instance-actions">
-                <button type="button" class="btn-sm" data-resource-detail-id=${inst.id} @click=${() => this._viewDetail(inst)}>详情</button>
-                ${this.managedMonitors[inst.id]?.state === 'creating' ? html`<button type="button" class="btn-sm" ?disabled=${!hasListPermission("instance:update")} @click=${() => this.reconcileMonitor(inst)}>核对监控</button>` : nothing}
-                <button type="button" class="btn-sm" title=${hasListPermission("instance:update") ? "编辑实例" : "需要实例修改权限"} .disabled=${!hasListPermission("instance:update") || Boolean(this.managedMonitors[inst.id] && this.managedMonitors[inst.id].state !== "active")} data-resource-edit-id=${inst.id} @click=${() => this._editInstance(inst)}>编辑</button>
-                ${this.managedMonitors[inst.id]?.state === 'retired' ? html`<span>${this.managedMonitors[inst.id]?.unsupportedVersion ? '版本不符，已停止采集' : '已退役'}</span>` :
-                  this.managedMonitors[inst.id] ? html`<button type="button" class="btn-sm danger" ?disabled=${!hasListPermission("instance:delete") || this.managedMonitors[inst.id].state === 'creating'} @click=${() => this._deleteInstance(inst)}>${this.managedMonitors[inst.id].state === 'retiring' ? '核对退役' : '退役'}</button>` :
-                  html`<button type="button" class="btn-sm danger" title=${hasListPermission("instance:delete") ? "删除实例" : "需要实例删除权限"} .disabled=${!hasListPermission("instance:delete")} @click=${() => this._deleteInstance(inst)}>删除</button>`}
-              </div>`
-            }))}
+            .entries=${filtered.map(inst => {
+              const hb = inst.hertzbeat as HertzBeatResourceSummary | undefined;
+              const badge = hertzbeatSyncBadge(hb);
+              const showSyncAction = hb?.syncStatus === 'creating' || hb?.syncStatus === 'sync_failed';
+              return { id: inst.id, type: inst.db_type, version: inst.db_version,
+                searchValues: [inst.name, inst.host],
+                name: html`<span class="name-cell"><span class="resource-name"><button class="btn-ghost" title=${inst.name} @click=${() => this._viewDetail(inst)}>${inst.name}</button><span class="full-value" aria-hidden="true">${inst.name}</span></span>${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}</span>`,
+                address: `${inst.host}:${inst.port}`,
+                actions: html`<div class="actions instance-actions">
+                  <button type="button" class="btn-sm" data-resource-detail-id=${inst.id} @click=${() => this._viewDetail(inst)}>详情</button>
+                  ${showSyncAction ? html`<button type="button" class="btn-sm" ?disabled=${!hasListPermission("instance:update") || this.syncingInstanceId === inst.id} @click=${() => void this.syncInstanceMonitor(inst)}>${this.syncingInstanceId === inst.id ? '同步中…' : hb?.syncStatus === 'sync_failed' ? '重试同步' : '核对监控'}</button>` : nothing}
+                  <button type="button" class="btn-sm" title=${hasListPermission("instance:update") ? "编辑实例" : "需要实例修改权限"} .disabled=${!hasListPermission("instance:update")} data-resource-edit-id=${inst.id} @click=${() => this._editInstance(inst)}>编辑</button>
+                  <button type="button" class="btn-sm danger" title=${hasListPermission("instance:delete") ? "删除实例" : "需要实例删除权限"} .disabled=${!hasListPermission("instance:delete")} @click=${() => this._deleteInstance(inst)}>删除</button>
+                </div>`
+              };
+            })}
             @resource-metric-open=${(e: CustomEvent<{ id: number }>) => { const inst = this.instances.find(i => i.id === e.detail.id); if (inst) this._viewDetail(inst); }}
           ></resource-metrics-table>
         </app-card>
@@ -890,6 +894,20 @@ export class InstancesPage extends LitElement {
       ${this._renderAddDialog()}
       ${this._renderEditDialog()}
       ${this._renderDeleteDialog()}
+      <hertzbeat-adopt-dialog
+        .open=${this.showAdoptDialog}
+        resourceKind="instance"
+        .existingResources=${this.instances.map((inst) => ({
+          id: inst.id,
+          name: inst.name,
+          host: inst.host,
+          port: inst.port,
+          dbType: inst.db_type,
+          bound: isHertzBeatBound(inst.hertzbeat as HertzBeatResourceSummary | undefined),
+        }))}
+        @close=${() => { this.showAdoptDialog = false; }}
+        @adopted=${() => void this.loadInstances()}
+      ></hertzbeat-adopt-dialog>
     `;
   }
 
@@ -907,9 +925,10 @@ export class InstancesPage extends LitElement {
   }
 
   private _addInstance() {
-    this.monitorInterval = 30;
-    this.investigationUsername = '';
-    this.investigationPassword = '';
+    this.monitorInterval = '60';
+    this.monitorHost = '';
+    this.monitorPort = '';
+    this.initialMonitorOverrides = { interval: '60', host: '', port: '' };
     this.hostRelationRequestVersion += 1;
     this.formData = {
       name: "",
@@ -936,9 +955,11 @@ export class InstancesPage extends LitElement {
   }
 
   private _editInstance(inst: DatabaseInstance) {
-    this.monitorInterval = this.managedMonitors[inst.id]?.interval ?? 30;
-    this.investigationUsername = '';
-    this.investigationPassword = '';
+    const hb = inst.hertzbeat as HertzBeatResourceSummary | undefined;
+    this.monitorInterval = String(hb?.collectionInterval ?? 60);
+    this.monitorHost = hb?.monitorHost ?? '';
+    this.monitorPort = hb?.monitorPort ? String(hb.monitorPort) : '';
+    this.initialMonitorOverrides = { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort };
     this.hostRelationRequestVersion += 1;
     this.editingInstance = inst;
     this.editorReturnId = inst.id;
@@ -1011,14 +1032,16 @@ export class InstancesPage extends LitElement {
   private _deleteInstance(inst: DatabaseInstance) {
     if (this.isDeleting) return;
     this.deleteError = "";
+    this.deleteRemote = true;
+    this.canForceLocalDelete = false;
     this.deletingInstance = inst;
     this.showDeleteDialog = true;
   }
 
   private _resetDialogs() {
     this.formData = { ...this.formData, password: '' };
-    this.investigationUsername = '';
-    this.investigationPassword = '';
+    this.deleteRemote = true;
+    this.canForceLocalDelete = false;
     this.hostRelationRequestVersion += 1;
     this.showAddDialog = false;
     this.showEditDialog = false;
@@ -1062,7 +1085,6 @@ export class InstancesPage extends LitElement {
 
   private async _handleSubmit(isEdit: boolean) {
     if (this.isSubmitting) return;
-    if (this.usesManagedEditor) return this.saveManagedInstance(isEdit);
 
     this.formErrors = this.validateForm();
     this.saveError = "";
@@ -1074,6 +1096,11 @@ export class InstancesPage extends LitElement {
       control?.focus();
       return;
     }
+    const overrideError = validateMonitorOverrides(this.monitorInterval, this.monitorPort);
+    if (overrideError) {
+      this.saveError = overrideError;
+      return;
+    }
 
     const canManageHostRelations = this.canManageHostRelations;
     if (canManageHostRelations && (this.hostRelationLoading || this.instanceHosts === null)) {
@@ -1081,12 +1108,19 @@ export class InstancesPage extends LitElement {
       return;
     }
 
-    const formData = { ...this.formData };
+    const formData: Record<string, unknown> = { ...this.formData };
+    appendMonitorOverrides(
+      formData,
+      { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort },
+      this.initialMonitorOverrides,
+      isEdit,
+    );
     const instanceHosts = (this.instanceHosts ?? []).map((host) => ({ ...host }));
     const editingInstanceId = this.editingInstance?.id ?? null;
     const pendingCreatedInstanceId = this.pendingCreatedInstanceId;
 
     this.isSubmitting = true;
+    let syncOutcome: HertzBeatSyncOutcomeDto | null = null;
 
     try {
       let instanceId: number;
@@ -1100,8 +1134,10 @@ export class InstancesPage extends LitElement {
         });
         if (!response.ok) {
           const error = await response.json().catch(() => ({}));
-          throw new Error(normalizeDatabaseTargetPolicyMessage(error.error) || error.error || "实例保存失败");
+          throw new Error(normalizeDatabaseTargetPolicyMessage(error.error) || formatHertzBeatSyncError(error.error, "实例保存失败"));
         }
+        const updated = await response.json().catch(() => null) as { hertzbeat?: HertzBeatSyncOutcomeDto } | null;
+        syncOutcome = updated?.hertzbeat ?? null;
       } else if (pendingCreatedInstanceId !== null) {
         instanceId = pendingCreatedInstanceId;
       } else {
@@ -1112,11 +1148,12 @@ export class InstancesPage extends LitElement {
         });
         if (!response.ok) {
           const error = await response.json().catch(() => ({}));
-          throw new Error(normalizeDatabaseTargetPolicyMessage(error.error) || error.error || "实例创建失败");
+          throw new Error(normalizeDatabaseTargetPolicyMessage(error.error) || formatHertzBeatSyncError(error.error, "实例创建失败"));
         }
-        const created = await response.json() as { id: number };
+        const created = await response.json() as { id: number; hertzbeat?: HertzBeatSyncOutcomeDto };
         if (!Number.isInteger(created.id) || created.id <= 0) throw new Error("实例创建响应缺少有效 ID");
         instanceId = created.id;
+        syncOutcome = created.hertzbeat ?? null;
         if (canManageHostRelations) this.pendingCreatedInstanceId = created.id;
       }
 
@@ -1136,7 +1173,8 @@ export class InstancesPage extends LitElement {
 
       this._resetDialogs();
       await this.loadInstances();
-      showToast('连接信息已保存', 'success');
+      const toast = describeSyncToast(syncOutcome, '连接信息已保存');
+      showToast(toast.message, toast.type);
     } catch (err: any) {
       this.saveError = `保存失败：${err instanceof Error ? err.message : '请稍后重试'}`;
       showToast(this.saveError, "error");
@@ -1145,31 +1183,29 @@ export class InstancesPage extends LitElement {
     }
   }
 
-  private async _handleDelete() {
+  private async _handleDelete(forceLocal = false) {
     if (!this.deletingInstance || this.isDeleting) return;
     const instance = this.deletingInstance;
-    const managed = this.managedMonitors[instance.id];
+    const hb = instance.hertzbeat as HertzBeatResourceSummary | undefined;
+    const hasMonitor = Boolean(hb?.monitorId);
+    const query = buildDeleteQuery({ deleteRemote: !hasMonitor || this.deleteRemote, forceLocal });
     this.isDeleting = true;
     this.deleteError = "";
 
     try {
-      const res = await authFetch(
-        managed ? managedMonitorPath(instance.id) + "/retire" : `/api/database/instances/${instance.id}`,
-        {
-          method: managed ? "POST" : "DELETE",
-        }
-      );
+      const res = await authFetch(`/api/database/instances/${instance.id}${query}`, { method: "DELETE" });
 
       if (!res.ok) {
-        const error = await res.json();
-        throw new Error(error.error || "删除失败");
+        const error = await res.json().catch(() => null) as { error?: string; forceLocalAllowed?: boolean } | null;
+        if (error?.error === 'HERTZBEAT_REMOTE_DELETE_FAILED' || error?.forceLocalAllowed === true) {
+          this.canForceLocalDelete = true;
+        }
+        throw new Error(formatHertzBeatSyncError(error?.error, "删除失败"));
       }
 
-      const result = managed ? await res.json() as ManagedMonitor : null;
       this._finishCloseDialogs();
       await this.loadInstances();
-      showToast(result ? result.state === 'retired' ? '监控已退役' : '退役结果待确认' : '实例删除成功',
-        result?.state === 'retiring' ? 'warning' : 'success');
+      showToast('实例删除成功', 'success');
       await this.updateComplete;
       this.renderRoot.querySelector<HTMLInputElement>('.search-input')?.focus();
     } catch (err: unknown) {
@@ -1180,27 +1216,21 @@ export class InstancesPage extends LitElement {
     }
   }
 
-  private async _handleTestConnection() {
-    if (!this.usesManagedEditor || this.editingInstance) return;
-    this.testStatus = 'testing';
-    try {
-      const res = await authFetch(this.managedCreatePath + '/detect', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.managedPayload()),
-      });
-      this.testStatus = res.ok && (await res.json()).detected === true ? 'success' : 'error';
-      this.testMessage = this.testStatus === 'success' ? '试采成功' : '试采失败，请核对数据库地址、名称和监控账号';
-    } catch {
-      this.testStatus = 'error';
-      this.testMessage = '暂时无法完成试采';
-    }
-  }
-
   private validateForm(): Partial<Record<keyof InstanceFormData, string>> {
     const errors: Partial<Record<keyof InstanceFormData, string>> = {};
     if (!this.formData.name.trim()) errors.name = '请输入实例名称';
     if (!Number.isInteger(this.formData.port) || this.formData.port < 1 || this.formData.port > 65535) errors.port = '请输入 1～65535 之间的整数端口';
     if (!this.formData.host.trim()) errors.host = '请输入主机地址';
-    if (!this.formData.username.trim()) errors.username = '请输入用户名';
+    const editingHb = this.editingInstance?.hertzbeat as HertzBeatResourceSummary | undefined;
+    const allowEmptyAdoptedUsername = Boolean(
+      this.editingInstance && editingHb?.ownership === 'adopted' && !this.editingInstance.username && !this.formData.password,
+    );
+    if (!this.formData.username.trim() && !allowEmptyAdoptedUsername) errors.username = '请输入用户名';
+    if (this.formData.password && utf8ByteLength(this.formData.password) > 90) {
+      const lengthMsg = '密码 UTF-8 编码长度不能超过 90 字节';
+      const fieldKey: keyof InstanceFormData = 'password';
+      errors[fieldKey] = lengthMsg;
+    }
     return errors;
   }
 
@@ -1222,8 +1252,14 @@ export class InstancesPage extends LitElement {
 
   private _renderFormDialog(title: string, isEdit: boolean) {
     const baseFieldsLocked = this.pendingCreatedInstanceId !== null || this.isSubmitting;
-    const managed = this.usesManagedEditor;
-    const identityLocked = baseFieldsLocked || isEdit && (managed || this.managedPostgres && this.formData.db_type === 'postgresql');
+    const editingHb = this.editingInstance?.hertzbeat as HertzBeatResourceSummary | undefined;
+    const bound = isEdit && isHertzBeatBound(editingHb);
+    const identityLocked = baseFieldsLocked || bound;
+    const monitorTargetChanged = bound && (
+      this.monitorHost.trim() !== this.initialMonitorOverrides.host.trim()
+      || this.monitorPort.trim() !== this.initialMonitorOverrides.port.trim()
+    );
+    const versionNote = isEdit ? mysqlVersionNotice(this.editingInstance?.db_type, this.editingInstance?.db_version) : '';
     const canViewHostRelations = this.canViewHostRelations;
     const canManageHostRelations = this.canManageHostRelations;
     const relationUnavailable = canManageHostRelations
@@ -1288,14 +1324,14 @@ export class InstancesPage extends LitElement {
           </app-form-field>
         </div>
 
-        ${isEdit && managed ? nothing : html`<div class="form-row">
-          <app-form-field .error=${this.formErrors.username ?? ""} label=${managed ? "监控用户名" : "用户名"} required .inline=${true}>
-            <input name="username" aria-label=${managed ? "监控用户名" : "用户名"} class="form-input" type="text" autocomplete="off" .value=${this.formData.username} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("username", e.target.value)} />
+        <div class="form-row">
+          <app-form-field .error=${this.formErrors.username ?? ""} label="用户名" required .inline=${true}>
+            <input name="username" aria-label="用户名" class="form-input" type="text" autocomplete="off" .value=${this.formData.username} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("username", e.target.value)} />
           </app-form-field>
-          <app-form-field label="${managed ? "监控密码" : "密码"}${isEdit ? ' (留空不修改)' : ''}" .required=${!isEdit} .inline=${true}>
-            <input aria-label=${managed ? "监控密码" : "密码"} class="form-input" type="password" autocomplete="new-password" .value=${this.formData.password} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("password", e.target.value)} placeholder=${isEdit ? "留空表示不修改" : ""} />
+          <app-form-field .error=${this.formErrors.password ?? ""} label="密码${isEdit ? ' (留空不修改)' : ''}" hint="单套凭据供监控与按需操作复用；UTF-8 编码不超过 90 字节" .inline=${true}>
+            <input name="password" aria-label="密码" class="form-input" type="password" autocomplete="new-password" .value=${this.formData.password} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("password", e.target.value)} placeholder=${isEdit ? "留空表示不修改" : "不超过 90 UTF-8 字节"} />
           </app-form-field>
-        </div>`}
+        </div>
 
         <div class="form-row">
           <app-form-field label="${this.formData.db_type === 'oracle' ? 'Oracle 数据库标识 (SID/Service Name)' : '数据库名'}" hint="${this.formData.db_type === 'oracle' ? '用于 Easy Connect 格式的数据库标识，支持 SID 或 Service Name' : '连接后默认使用的数据库'}" .inline=${true}>
@@ -1309,21 +1345,28 @@ export class InstancesPage extends LitElement {
           </app-form-field>
         </div>
 
-        ${managed ? html`<div class="form-row">
-          <app-form-field label="采集周期（秒）" required .inline=${true}>
-            <input class="form-input" aria-label="采集周期" type="number" min="30" max="3600" .value=${String(this.monitorInterval)}
-              ?disabled=${this.isSubmitting} @input=${(event: Event) => this.monitorInterval = (event.target as HTMLInputElement).valueAsNumber}>
-          </app-form-field>
-        </div>
-        ${!isEdit ? html`<details><summary>独立调查凭据（可选）</summary><div class="form-row">
-          <app-form-field label="调查用户名" .inline=${true}><input class="form-input" aria-label="调查用户名"
-              autocomplete="off" .value=${this.investigationUsername}
-              @input=${(event: Event) => this.investigationUsername = (event.target as HTMLInputElement).value}></app-form-field>
-          <app-form-field label="调查密码" .inline=${true}><input class="form-input" aria-label="调查密码"
-              type="password" autocomplete="new-password" .value=${this.investigationPassword}
-              @input=${(event: Event) => this.investigationPassword = (event.target as HTMLInputElement).value}></app-form-field>
-        </div></details>` : nothing}` : nothing}
-        ${canViewHostRelations && !managed ? html`<div class="form-row">
+        ${versionNote ? html`<p class="monitor-note monitor-note--warn" role="note">${versionNote}</p>` : nothing}
+        ${bound ? html`<p class="monitor-note">该实例已关联 HertzBeat 监控任务${editingHb?.monitorId ? `（#${editingHb.monitorId}）` : ''}，数据库类型、主机、端口与数据库名已锁定；如需变更目标请删除后重建。</p>` : nothing}
+
+        <details class="advanced-monitor" ?open=${Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60')}>
+          <summary>高级监控选项</summary>
+          <div class="form-row">
+            <app-form-field label="采集周期（秒）" hint="30–3600 秒，默认 60 秒" .inline=${true}>
+              <input class="form-input" aria-label="采集周期（秒）" type="number" min="30" max="3600" .value=${this.monitorInterval}
+                .disabled=${baseFieldsLocked} @input=${(e: Event) => { this.monitorInterval = (e.target as HTMLInputElement).value; this.saveError = ''; }} />
+            </app-form-field>
+            <app-form-field label="采集主机覆盖（可选）" hint="仅当 HertzBeat 需经不同地址采集时填写（如 host.docker.internal），留空沿用上方主机" .inline=${true}>
+              <input class="form-input" aria-label="采集主机覆盖" type="text" .value=${this.monitorHost} placeholder="留空沿用主机地址"
+                .disabled=${baseFieldsLocked} @input=${(e: Event) => { this.monitorHost = (e.target as HTMLInputElement).value; this.saveError = ''; }} />
+            </app-form-field>
+            <app-form-field label="采集端口覆盖（可选）" hint="1–65535，留空沿用上方端口" .inline=${true}>
+              <input class="form-input" aria-label="采集端口覆盖" type="number" min="1" max="65535" .value=${this.monitorPort} placeholder="留空沿用端口"
+                .disabled=${baseFieldsLocked} @input=${(e: Event) => { this.monitorPort = (e.target as HTMLInputElement).value; this.saveError = ''; }} />
+            </app-form-field>
+          </div>
+          ${monitorTargetChanged ? html`<p class="monitor-note monitor-note--warn" role="note">修改采集主机或端口会旋转告警绑定键（binding_key），并在 HertzBeat 中开启新的历史序列。</p>` : nothing}
+        </details>
+        ${canViewHostRelations ? html`<div class="form-row">
           <instance-host-field
             style="grid-column: 1 / -1;"
             .value=${this.instanceHosts}
@@ -1340,14 +1383,11 @@ export class InstancesPage extends LitElement {
         <div slot="footer">
         ${this.saveError ? html`<p role="alert" style="color:var(--danger);overflow-wrap:anywhere">${this.saveError}。输入已保留，请修正后重试。</p>` : nothing}
         <div class="basic-actions" aria-busy=${String(this.isSubmitting)}>
-          ${!managed || isEdit ? nothing : html`<button class="btn" @click=${this._handleTestConnection} .disabled=${this.testStatus === 'testing' || this.isSubmitting || baseFieldsLocked}>
-            ${this.testStatus === 'testing' ? '测试中...' : '试采'}
-          </button>`}
           <button class="btn" @click=${this._closeDialogs} .disabled=${this.isSubmitting}>取消</button>
           <button
             class="btn-primary"
             @click=${() => this._handleSubmit(isEdit)}
-            .disabled=${this.isSubmitting || !managed && relationUnavailable || managed && !hasListPermission("instance:manage")}
+            .disabled=${this.isSubmitting || relationUnavailable}
           >${this.isSubmitting ? '保存中...' : baseFieldsLocked ? '重试关联' : isEdit ? '保存修改' : '添加实例'}</button>
         </div></div>
         </app-card></div>
@@ -1358,23 +1398,39 @@ export class InstancesPage extends LitElement {
   private _renderDeleteDialog() {
     if (!this.showDeleteDialog || !this.deletingInstance) return html``;
 
-    const managed = this.managedMonitors[this.deletingInstance.id];
+    const hb = this.deletingInstance.hertzbeat as HertzBeatResourceSummary | undefined;
+    const monitorId = hb?.monitorId ?? null;
+    const isAdopted = hb?.ownership === 'adopted';
     return html`
-      <app-dialog .open=${true} .closable=${!this.isDeleting} size="sm" .title=${managed ? '确认退役实例？' : '确认删除实例？'} @app-dialog-close=${(event: Event) => {
+      <app-dialog .open=${true} .closable=${!this.isDeleting} size="sm" title="确认删除实例？" @app-dialog-close=${(event: Event) => {
         if (this.isDeleting) { event.preventDefault(); return; }
         this._closeDialogs();
       }}>
         <div style="text-align:center;padding:var(--space-md) 0">
           <div class="confirm-icon">${icons['triangle-alert']}</div>
           <div class="confirm-text" style="font-size:var(--text-md);color:var(--muted);margin-top:var(--space-md)">
-            ${managed ? `退役将暂停「${this.deletingInstance.name}」的监控，历史告警仍可查看。` :
-              `您即将删除实例「${this.deletingInstance.name}」，此操作不可恢复。`}
+            您即将删除数据库实例「${this.deletingInstance.name}」。实例将进入软删流程并释放主机端口占用，历史审计与告警记录保留。
           </div>
+          ${monitorId !== null ? html`
+            <label class="delete-option">
+              <input type="checkbox" .checked=${this.deleteRemote} ?disabled=${this.isDeleting}
+                @change=${(e: Event) => { this.deleteRemote = (e.target as HTMLInputElement).checked; this.canForceLocalDelete = false; }} />
+              <span>
+                同时删除 HertzBeat 中的既有监控任务（#${monitorId}）
+                ${isAdopted ? html`<small>该任务为导入认领，取消勾选将仅在 Slide 解绑并保留 HertzBeat 监控任务。</small>` : nothing}
+              </span>
+            </label>
+          ` : nothing}
         </div>
         ${this.deleteError ? html`<p role="alert">${this.deleteError}</p>` : nothing}
-        <div slot="footer" aria-busy=${String(this.isDeleting)} style="justify-content:center;display:flex;gap:var(--space-md)">
+        <div slot="footer" aria-busy=${String(this.isDeleting)} style="justify-content:center;display:flex;gap:var(--space-md);flex-wrap:wrap;">
           <button class="btn" .disabled=${this.isDeleting} @click=${this._closeDialogs}>取消</button>
-          <button class="btn danger" .disabled=${this.isDeleting} @click=${this._handleDelete}>${this.isDeleting ? '处理中…' : managed ? '确认退役' : '确认删除'}</button>
+          ${this.canForceLocalDelete ? html`
+            <button class="btn-danger-outline" .disabled=${this.isDeleting} @click=${() => void this._handleDelete(true)}>
+              ${this.isDeleting ? '处理中…' : '仅删除本地记录（强制）'}
+            </button>
+          ` : nothing}
+          <button class="btn danger" .disabled=${this.isDeleting} @click=${() => void this._handleDelete(false)}>${this.isDeleting ? '处理中…' : '确认删除'}</button>
         </div>
       </app-dialog>
     `;

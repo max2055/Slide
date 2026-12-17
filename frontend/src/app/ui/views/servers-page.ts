@@ -17,9 +17,24 @@ import "../components/app-empty-state.js";
 import "../components/app-data-table.js";
 import "../components/app-card.js";
 import "../components/app-ssh-auth-selector.js";
+import "../components/hertzbeat-adopt-dialog.js";
 import { icons } from "../../../icons.js";
 import { authFetch } from "../../../api/index.js";
+import type { HertzBeatResourceSummary } from "../../../api/generated/public-api.js";
 import { showToast } from "../components/app-toast-container.js";
+import {
+  appendMonitorOverrides,
+  buildDeleteQuery,
+  describeSyncToast,
+  EMPTY_HERTZBEAT_CAPABILITIES,
+  fetchHertzBeatCapabilities,
+  formatHertzBeatSyncError,
+  hertzbeatSyncBadge,
+  isHertzBeatBound,
+  validateMonitorOverrides,
+  type HertzBeatCapabilitiesState,
+  type HertzBeatSyncOutcomeDto,
+} from "../components/hertzbeat-resource-helpers.js";
 import { SERVER_ENVIRONMENT_OPTIONS } from './server-environment.js';
 
 interface ServerRow {
@@ -39,6 +54,7 @@ interface ServerRow {
   ssh_trust_mode?: string | null;
   environment?: string | null;
   related_instance_count?: number;
+  hertzbeat?: HertzBeatResourceSummary;
 }
 
 interface ServerFormData {
@@ -203,6 +219,44 @@ export class ServersPage extends LitElement {
       color: var(--danger);
     }
 
+    details.advanced-monitor {
+      border-top: 1px solid var(--border);
+      padding-top: var(--space-md);
+      margin-top: var(--space-sm);
+    }
+    details.advanced-monitor summary {
+      cursor: pointer;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--text-strong);
+    }
+    details.advanced-monitor[open] summary {
+      margin-bottom: var(--space-md);
+    }
+    .monitor-note {
+      margin: var(--space-xs) 0 0;
+      font-size: var(--text-xs);
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .monitor-note--warn { color: var(--warn); }
+    .delete-option {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--space-sm);
+      margin-top: var(--space-md);
+      padding: var(--space-sm) var(--space-md);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      text-align: left;
+      font-size: var(--text-sm);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .delete-option input { margin-top: 3px; flex-shrink: 0; }
+    .delete-option small { display: block; color: var(--muted); font-size: var(--text-xs); margin-top: 2px; }
+
   `];
 
   @state() private searchResultCount = 0;
@@ -251,6 +305,15 @@ export class ServersPage extends LitElement {
   @state() private metricRefreshVersion = 0;
   @state() private metricsLoading = false;
   @state() private canManageServerEditor = false;
+  @state() private hertzbeatCapabilities: HertzBeatCapabilitiesState = { ...EMPTY_HERTZBEAT_CAPABILITIES };
+  @state() private showAdoptDialog = false;
+  @state() private monitorInterval = '60';
+  @state() private monitorHost = '';
+  @state() private monitorPort = '';
+  @state() private deleteRemote = true;
+  @state() private canForceLocalDelete = false;
+  private initialMonitorOverrides = { interval: '60', host: '', port: '' };
+  private _editingServer: ServerRow | null = null;
 
   private openColumnSettings() {
     this.renderRoot.querySelector<ResourceMetricsTable>('resource-metrics-table')?.openColumnSettings();
@@ -264,6 +327,7 @@ export class ServersPage extends LitElement {
     this.canManageServerEditor = false;
     if (this._editingId !== null) {
       this._editingId = null;
+      this._editingServer = null;
       this._showDialog = false;
     }
     this._deletingServer = null;
@@ -298,7 +362,7 @@ export class ServersPage extends LitElement {
     const request = ++this.inventoryRequest;
     this.canManageServerEditor = false;
     const management = readCurrentPermissions().then(permissions =>
-      ['servers:manage', 'servers:*', '*:manage', '*'].some(permission => permissions.includes(permission)), () => false);
+      ['servers:manage', 'servers:*', '*:manage', 'admin:*', '*'].some(permission => permissions.includes(permission)), () => false);
     void management.then(allowed => {
       if (request === this.inventoryRequest) this.canManageServerEditor = allowed;
     });
@@ -321,6 +385,9 @@ export class ServersPage extends LitElement {
       if (!Array.isArray(servers)) throw new Error();
       if (request !== this.inventoryRequest) return;
       this._servers = servers;
+      const capabilities = await fetchHertzBeatCapabilities();
+      if (request !== this.inventoryRequest) return;
+      this.hertzbeatCapabilities = capabilities;
       const url = new URL(location.href), editId = Number(url.searchParams.get('edit'));
       const edit = this._servers.find(server => server.id === editId);
       if (url.searchParams.has('edit') && !this._showDialog) {
@@ -344,6 +411,11 @@ export class ServersPage extends LitElement {
 
   private _openAddDialog() {
     this._editingId = null;
+    this._editingServer = null;
+    this.monitorInterval = '60';
+    this.monitorHost = '';
+    this.monitorPort = '';
+    this.initialMonitorOverrides = { interval: '60', host: '', port: '' };
     this._osTouched = false;
     this._editOriginalOs = null;
     this._form = {
@@ -366,6 +438,11 @@ export class ServersPage extends LitElement {
   private async _openEditDialog(server: ServerRow) {
     const request = ++this.editorRequest;
     this._editingId = server.id;
+    this._editingServer = server;
+    this.monitorInterval = String(server.hertzbeat?.collectionInterval ?? 60);
+    this.monitorHost = server.hertzbeat?.monitorHost ?? '';
+    this.monitorPort = server.hertzbeat?.monitorPort ? String(server.hertzbeat.monitorPort) : '';
+    this.initialMonitorOverrides = { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort };
     // Fetch detail to get credential_username (stripped from list response)
     let credentialUsername = "";
     try {
@@ -407,8 +484,12 @@ export class ServersPage extends LitElement {
 
   private _hasBasicFormChanges(): boolean {
     if (!this._editInitialForm) return false;
-    return (['host', 'port', 'label', 'environment', 'os_type', 'host_key_fingerprint', 'ssh_trust_mode', 'credential_type', 'credential_username', 'credential_value'] as const)
+    const baseChanged = (['host', 'port', 'label', 'environment', 'os_type', 'host_key_fingerprint', 'ssh_trust_mode', 'credential_type', 'credential_username', 'credential_value'] as const)
       .some((key) => this._form[key] !== this._editInitialForm![key]);
+    return baseChanged
+      || this.monitorInterval.trim() !== this.initialMonitorOverrides.interval.trim()
+      || this.monitorHost.trim() !== this.initialMonitorOverrides.host.trim()
+      || this.monitorPort.trim() !== this.initialMonitorOverrides.port.trim();
   }
 
   private _closeDialog() {
@@ -431,6 +512,7 @@ export class ServersPage extends LitElement {
     const id = this._editingId;
     this._showDialog = false;
     this._editingId = null;
+    this._editingServer = null;
     this._editOriginalOs = null;
     this._testConnectionMessage = "";
     this._testConnectionSuccess = null;
@@ -463,12 +545,21 @@ export class ServersPage extends LitElement {
   private async _handleSubmit() {
     if (this._isSubmitting) return;
 
-    if (!this._form.host || !this._form.credential_username) {
+    const allowEmptyAdoptedUsername = Boolean(
+      this._editingId !== null && this._editingServer?.hertzbeat?.ownership === 'adopted'
+      && !this._editOriginalCredentialUsername && !this._form.credential_value,
+    );
+    if (!this._form.host || (!this._form.credential_username && !allowEmptyAdoptedUsername)) {
       showToast("请填写主机地址和SSH用户名", "warning");
       return;
     }
     if (!this._editingId && !this._form.credential_value) {
       showToast("请输入SSH密码或私钥", "warning");
+      return;
+    }
+    const overrideError = validateMonitorOverrides(this.monitorInterval, this.monitorPort);
+    if (overrideError) {
+      showToast(overrideError, "warning");
       return;
     }
 
@@ -492,6 +583,12 @@ export class ServersPage extends LitElement {
         // centos would overwrite it.
         if (!this._shouldSendEditedOsType()) delete body.os_type;
       }
+      appendMonitorOverrides(
+        body,
+        { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort },
+        this.initialMonitorOverrides,
+        isEdit,
+      );
 
       const res = await authFetch(url, {
         method: isEdit ? "PUT" : "POST",
@@ -501,15 +598,18 @@ export class ServersPage extends LitElement {
 
       if (!res.ok) {
         if (res.status === 403) this.canManageServerEditor = false;
-        const err = await res.json();
-        throw new Error(err.error || "保存失败");
+        const err = await res.json().catch(() => ({}));
+        throw new Error(formatHertzBeatSyncError(err.error, "保存失败"));
       }
+      const saved = await res.json().catch(() => null) as { hertzbeat?: HertzBeatSyncOutcomeDto } | null;
 
       if (isEdit && this._shouldSendEditedOsType()) this._editOriginalOs = null;
       this._editInitialForm = { ...this._form };
+      this.initialMonitorOverrides = { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort };
       await this._finishCloseDialog();
       await this._loadServers();
-      showToast('连接信息已保存', 'success');
+      const toast = describeSyncToast(saved?.hertzbeat, '连接信息已保存');
+      showToast(toast.message, toast.type);
     } catch (err: any) {
       showToast(`保存失败: ${err.message}`, "error");
     } finally {
@@ -520,6 +620,8 @@ export class ServersPage extends LitElement {
   private _confirmDelete(server: ServerRow) {
     if (this._isDeleting) return;
     this._deleteError = "";
+    this.deleteRemote = true;
+    this.canForceLocalDelete = false;
     this._deletingServer = server;
     this._showDeleteDialog = true;
   }
@@ -529,24 +631,33 @@ export class ServersPage extends LitElement {
     this._showDeleteDialog = false;
     this._deletingServer = null;
     this._deleteError = "";
+    this.deleteRemote = true;
+    this.canForceLocalDelete = false;
   }
 
-  private async _handleDelete() {
+  private async _handleDelete(forceLocal = false) {
     if (!this._deletingServer || this._isDeleting) return;
     const server = this._deletingServer;
+    const hasMonitor = Boolean(server.hertzbeat?.monitorId);
+    const query = buildDeleteQuery({ deleteRemote: !hasMonitor || this.deleteRemote, forceLocal });
     this._isDeleting = true;
     this._deleteError = "";
 
     try {
-      const res = await authFetch(`/api/servers/${server.id}`, {
+      const res = await authFetch(`/api/servers/${server.id}${query}`, {
         method: "DELETE",
       });
       if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || "删除失败");
+        const err = await res.json().catch(() => null) as { error?: string; forceLocalAllowed?: boolean } | null;
+        if (err?.error === 'HERTZBEAT_REMOTE_DELETE_FAILED' || err?.forceLocalAllowed === true) {
+          this.canForceLocalDelete = true;
+        }
+        throw new Error(formatHertzBeatSyncError(err?.error, "删除失败"));
       }
       this._showDeleteDialog = false;
       this._deletingServer = null;
+      this.deleteRemote = true;
+      this.canForceLocalDelete = false;
       await this._loadServers();
       showToast("服务器已删除", "success");
       await this.updateComplete;
@@ -675,7 +786,10 @@ export class ServersPage extends LitElement {
       return {
         id: srv.id, type: canonicalOsLabel(srv.os_type), version: srv.os_version,
         searchValues: [srv.label, srv.host, srv.os_type],
-        host: html`<span class="resource-name"><button class="btn-ghost" title=${srv.label?.trim() || srv.host} @click=${() => this._navigateToDetail(srv.id)}>${srv.label?.trim() || srv.host}</button><span class="full-value" aria-hidden="true">${srv.label?.trim() || srv.host}</span></span>${srv.credential_type === "key" ? html`<app-badge variant=${srv.host_key_fingerprint ? "ok" : "warn"}>${srv.host_key_fingerprint ? "SSH 指纹校验" : srv.ssh_trust_mode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}`,
+        host: (() => {
+          const badge = hertzbeatSyncBadge(srv.hertzbeat);
+          return html`<span class="resource-name"><button class="btn-ghost" title=${srv.label?.trim() || srv.host} @click=${() => this._navigateToDetail(srv.id)}>${srv.label?.trim() || srv.host}</button><span class="full-value" aria-hidden="true">${srv.label?.trim() || srv.host}</span></span>${srv.credential_type === "key" ? html`<app-badge variant=${srv.host_key_fingerprint ? "ok" : "warn"}>${srv.host_key_fingerprint ? "SSH 指纹校验" : srv.ssh_trust_mode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}`;
+        })(),
         address: `${srv.host}:${srv.port ?? 22}`,
         label: srv.label || html`<span style="color:var(--muted);">—</span>`,
         os_type: html`<app-badge variant="muted">${canonicalOsLabel(srv.os_type)}</app-badge>`,
@@ -705,6 +819,11 @@ export class ServersPage extends LitElement {
                 <button aria-busy=${String(this._loading || this.metricsLoading)} class="btn btn-refresh resource-action resource-action--refresh" type="button" .disabled=${this._loading || this.metricsLoading} @click=${this._loadServers}>
                    刷新
                 </button>
+                ${this.hertzbeatCapabilities.managedInventory && this.canManageServerEditor ? html`
+                  <button class="btn resource-action" type="button" @click=${() => { this.showAdoptDialog = true; }}>
+                    ${icons['download']} 从 HertzBeat 导入
+                  </button>
+                ` : nothing}
                 <button class="btn-primary resource-action resource-action--add" type="button" .disabled=${!this.canManageServerEditor} title=${this.canManageServerEditor ? '添加服务器' : '需要服务器管理权限'} @click=${() => this.canManageServerEditor && this._openAddDialog()}>
                   ${icons['plus']} 添加服务器
                 </button>
@@ -724,6 +843,7 @@ export class ServersPage extends LitElement {
 
           <!-- Delete Confirmation Dialog -->
           ${this._renderDeleteDialog()}
+          ${this._renderAdoptDialog()}
         </div>
       `;
     }
@@ -773,6 +893,11 @@ export class ServersPage extends LitElement {
               <button aria-busy=${String(this._loading || this.metricsLoading)} class="btn btn-refresh resource-action resource-action--refresh" type="button" .disabled=${this._loading || this.metricsLoading} @click=${this._loadServers}>
                  刷新
               </button>
+              ${this.hertzbeatCapabilities.managedInventory && this.canManageServerEditor ? html`
+                <button class="btn resource-action" type="button" @click=${() => { this.showAdoptDialog = true; }}>
+                  ${icons['download']} 从 HertzBeat 导入
+                </button>
+              ` : nothing}
               <button class="btn-primary resource-action resource-action--add" type="button" .disabled=${!this.canManageServerEditor} title=${this.canManageServerEditor ? '添加服务器' : '需要服务器管理权限'} @click=${() => this.canManageServerEditor && this._openAddDialog()}>
                 ${icons['plus']} 添加服务器
               </button>
@@ -794,7 +919,26 @@ export class ServersPage extends LitElement {
 
         <!-- Delete Confirmation Dialog -->
         ${this._renderDeleteDialog()}
+        ${this._renderAdoptDialog()}
       </div>
+    `;
+  }
+
+  private _renderAdoptDialog() {
+    return html`
+      <hertzbeat-adopt-dialog
+        .open=${this.showAdoptDialog}
+        resourceKind="server"
+        .existingResources=${this._servers.map((srv) => ({
+          id: srv.id,
+          name: srv.label?.trim() || srv.host,
+          host: srv.host,
+          port: srv.port ?? 22,
+          bound: isHertzBeatBound(srv.hertzbeat),
+        }))}
+        @close=${() => { this.showAdoptDialog = false; }}
+        @adopted=${() => void this._loadServers()}
+      ></hertzbeat-adopt-dialog>
     `;
   }
 
@@ -803,6 +947,12 @@ export class ServersPage extends LitElement {
 
     const title = this._editingId ? "编辑服务器" : "添加服务器";
     const originalOs = this._editOriginalOs;
+    const bound = this._editingId !== null && isHertzBeatBound(this._editingServer?.hertzbeat);
+    const identityLocked = this._isSubmitting || bound;
+    const monitorTargetChanged = bound && (
+      this.monitorHost.trim() !== this.initialMonitorOverrides.host.trim()
+      || this.monitorPort.trim() !== this.initialMonitorOverrides.port.trim()
+    );
 
     return html`
       <resource-editor-shell .heading=${title} .caption=${`${this._form.label || this._form.host || '新资源'} · ${this._form.os_type} · ${this._form.host}:${this._form.port}`} .busy=${this._isSubmitting}
@@ -812,12 +962,14 @@ export class ServersPage extends LitElement {
           <div class="form-row">
             <app-form-field label="IP/主机名" required .inline=${true}>
               <input class="form-input" type="text" .value=${this._form.host}
+                .disabled=${identityLocked}
                 @input=${(e: any) => this._updateForm("host", e.target.value)}
                 placeholder="192.168.1.100" />
             </app-form-field>
 
             <app-form-field label="SSH端口" .inline=${true}>
               <input class="form-input" type="number" .value=${this._form.port}
+                .disabled=${identityLocked}
                 @input=${(e: any) => this._updateForm("port", parseInt(e.target.value) || 22)}
                 placeholder="22" />
             </app-form-field>
@@ -890,10 +1042,58 @@ export class ServersPage extends LitElement {
             }
           </app-form-field>
 
+          ${this._form.credential_type === "key" ? html`<p class="monitor-note monitor-note--warn">提示：HertzBeat 暂不支持自动推送 SSH 私钥认证，该服务器将仅在 Slide 本地保存用于按需诊断。</p>` : nothing}
+          ${bound ? html`<p class="monitor-note">该服务器已关联 HertzBeat 监控任务${this._editingServer?.hertzbeat?.monitorId ? `（#${this._editingServer.hertzbeat.monitorId}）` : ''}，主机与 SSH 端口已锁定；如需变更目标请删除后重建。</p>` : nothing}
+          <details class="advanced-monitor" ?open=${Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60')}>
+            <summary>高级监控选项</summary>
+            <div class="form-grid">
+              <app-form-field label="采集周期（秒）" hint="30–3600 秒，默认 60 秒" .inline=${true}>
+                <input class="form-input" aria-label="采集周期（秒）" type="number" min="30" max="3600"
+                  .value=${this.monitorInterval} .disabled=${this._isSubmitting}
+                  @input=${(e: Event) => { this.monitorInterval = (e.target as HTMLInputElement).value; }} />
+              </app-form-field>
+              <app-form-field label="采集主机覆盖（可选）" hint="仅当 HertzBeat 需经不同地址采集时填写（如 host.docker.internal）" .inline=${true}>
+                <input class="form-input" aria-label="采集主机覆盖" type="text" placeholder="留空沿用主机地址"
+                  .value=${this.monitorHost} .disabled=${this._isSubmitting}
+                  @input=${(e: Event) => { this.monitorHost = (e.target as HTMLInputElement).value; }} />
+              </app-form-field>
+              <app-form-field label="采集端口覆盖（可选）" hint="1–65535，留空沿用 SSH 端口" .inline=${true}>
+                <input class="form-input" aria-label="采集端口覆盖" type="number" min="1" max="65535" placeholder="留空沿用端口"
+                  .value=${this.monitorPort} .disabled=${this._isSubmitting}
+                  @input=${(e: Event) => { this.monitorPort = (e.target as HTMLInputElement).value; }} />
+              </app-form-field>
+            </div>
+            ${monitorTargetChanged ? html`<p class="monitor-note monitor-note--warn" role="note">修改采集主机或端口会旋转告警绑定键（binding_key），并在 HertzBeat 中开启新的历史序列。</p>` : nothing}
+          </details>
+
           ${this._testConnectionMessage
             ? html`
                 <div class="test-result ${this._testConnectionSuccess ? "success" : "error"}">
-                  ${this._testConnectionMessage}
+                  ${this._form.credential_type === "key" ? html`<p class="monitor-note monitor-note--warn">提示：HertzBeat 暂不支持自动推送 SSH 私钥认证，该服务器将仅在 Slide 本地保存用于按需诊断。</p>` : nothing}
+          ${bound ? html`<p class="monitor-note">该服务器已关联 HertzBeat 监控任务${this._editingServer?.hertzbeat?.monitorId ? `（#${this._editingServer.hertzbeat.monitorId}）` : ''}，主机与 SSH 端口已锁定；如需变更目标请删除后重建。</p>` : nothing}
+          <details class="advanced-monitor" ?open=${Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60')}>
+            <summary>高级监控选项</summary>
+            <div class="form-grid">
+              <app-form-field label="采集周期（秒）" hint="30–3600 秒，默认 60 秒" .inline=${true}>
+                <input class="form-input" aria-label="采集周期（秒）" type="number" min="30" max="3600"
+                  .value=${this.monitorInterval} .disabled=${this._isSubmitting}
+                  @input=${(e: Event) => { this.monitorInterval = (e.target as HTMLInputElement).value; }} />
+              </app-form-field>
+              <app-form-field label="采集主机覆盖（可选）" hint="仅当 HertzBeat 需经不同地址采集时填写（如 host.docker.internal）" .inline=${true}>
+                <input class="form-input" aria-label="采集主机覆盖" type="text" placeholder="留空沿用主机地址"
+                  .value=${this.monitorHost} .disabled=${this._isSubmitting}
+                  @input=${(e: Event) => { this.monitorHost = (e.target as HTMLInputElement).value; }} />
+              </app-form-field>
+              <app-form-field label="采集端口覆盖（可选）" hint="1–65535，留空沿用 SSH 端口" .inline=${true}>
+                <input class="form-input" aria-label="采集端口覆盖" type="number" min="1" max="65535" placeholder="留空沿用端口"
+                  .value=${this.monitorPort} .disabled=${this._isSubmitting}
+                  @input=${(e: Event) => { this.monitorPort = (e.target as HTMLInputElement).value; }} />
+              </app-form-field>
+            </div>
+            ${monitorTargetChanged ? html`<p class="monitor-note monitor-note--warn" role="note">修改采集主机或端口会旋转告警绑定键（binding_key），并在 HertzBeat 中开启新的历史序列。</p>` : nothing}
+          </details>
+
+          ${this._testConnectionMessage}
                 </div>`
             : nothing}
         </div>
@@ -917,6 +1117,8 @@ export class ServersPage extends LitElement {
 
   private _renderDeleteDialog() {
     if (!this._showDeleteDialog || !this._deletingServer) return nothing;
+    const monitorId = this._deletingServer.hertzbeat?.monitorId ?? null;
+    const isAdopted = this._deletingServer.hertzbeat?.ownership === 'adopted';
 
     return html`
       <app-dialog .open=${true} .closable=${!this._isDeleting} size="sm" .closeOnOverlay=${false} title="确认删除" @app-dialog-close=${this._closeDeleteDialog}>
@@ -925,13 +1127,28 @@ export class ServersPage extends LitElement {
             ${icons['triangle-alert']}
           </div>
           <div style="font-size:var(--text-md);color:var(--muted);">
-            确定要删除服务器 ${this._deletingServer.host} 吗？此操作不可撤销。
+            确定要物理删除服务器 ${this._deletingServer.host} 吗？若存在关联数据库实例或历史巡检报告将被阻止；删除后不可撤销。
           </div>
+          ${monitorId !== null ? html`
+            <label class="delete-option">
+              <input type="checkbox" .checked=${this.deleteRemote} ?disabled=${this._isDeleting}
+                @change=${(e: Event) => { this.deleteRemote = (e.target as HTMLInputElement).checked; this.canForceLocalDelete = false; }} />
+              <span>
+                同时删除 HertzBeat 中的既有监控任务（#${monitorId}）
+                ${isAdopted ? html`<small>该任务为导入认领，取消勾选将仅在 Slide 解绑并保留 HertzBeat 监控任务。</small>` : nothing}
+              </span>
+            </label>
+          ` : nothing}
           ${this._deleteError ? html`<p role="alert">${this._deleteError}</p>` : nothing}
         </div>
-        <div slot="footer" aria-busy=${String(this._isDeleting)} style="display:flex;justify-content:center;gap:var(--space-md);">
+        <div slot="footer" aria-busy=${String(this._isDeleting)} style="display:flex;justify-content:center;gap:var(--space-md);flex-wrap:wrap;">
           <button class="btn" .disabled=${this._isDeleting} @click=${this._closeDeleteDialog}>取消</button>
-          <button class="btn danger" .disabled=${this._isDeleting} @click=${this._handleDelete}
+          ${this.canForceLocalDelete ? html`
+            <button class="btn-danger-outline" .disabled=${this._isDeleting} @click=${() => void this._handleDelete(true)}>
+              ${this._isDeleting ? '删除中...' : '仅删除本地记录（强制）'}
+            </button>
+          ` : nothing}
+          <button class="btn danger" .disabled=${this._isDeleting} @click=${() => void this._handleDelete(false)}
             >${this._isDeleting ? '删除中...' : '确认删除'}</button>
         </div>
       </app-dialog>

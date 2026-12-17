@@ -8,7 +8,7 @@ const { authFetch, showToast } = vi.hoisted(() => ({
 }));
 vi.mock('../../../api/index.js', () => ({ authFetch }));
 vi.mock('../components/app-toast-container.js', () => ({ showToast }));
-vi.mock('../components/hertzbeat-viewer.js', () => ({}));
+vi.mock('../components/hertzbeat-kpi-summary.js', () => ({}));
 vi.mock('../components/resource-investigation-links.js', () => ({}));
 vi.mock('../components/investigation-operation-context.ts', () => ({}));
 
