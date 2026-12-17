@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatDatabaseService, ChatMaintenanceCapDeadlockError, ChatRetentionDeniedError, ChatSessionNotFoundError, chatDatabaseService } from './chat-database-service.js';
 import { runCleanup, startSessionCleanup, stopSessionCleanup } from './session-cleanup.js';
+import { runtimeSettingsService } from './platform/runtime-settings-service.js';
 
 // GitHub #283 / MAX-622: invalid retention must never reach destructive SQL.
 describe('session retention safety', () => {
@@ -74,6 +75,31 @@ describe('session retention safety', () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(cap).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('re-reads DB-overridden retentionDays and maxMessages before each scheduled run', async () => {
+    vi.mocked(chatDatabaseService.getSessionsForMaintenance).mockResolvedValue([{ id: 1, session_id: 's1' }] as any);
+    const cap = vi.spyOn(chatDatabaseService, 'enforceMessageCapForMaintenance').mockResolvedValue(0);
+    const resolveSpy = vi.spyOn(runtimeSettingsService, 'resolveSafe')
+      .mockResolvedValueOnce({
+        overrides: { sessionRetentionDays: 45, sessionMaxMessages: 500 },
+        hasStoredOverrides: true,
+        effective: { sessionRetentionDays: 45, sessionMaxMessages: 500 } as any,
+        sources: { sessionRetentionDays: 'db', sessionMaxMessages: 'db' } as any,
+      })
+      .mockResolvedValueOnce({
+        overrides: { sessionRetentionDays: 90, sessionMaxMessages: 1200 },
+        hasStoredOverrides: true,
+        effective: { sessionRetentionDays: 90, sessionMaxMessages: 1200 } as any,
+        sources: { sessionRetentionDays: 'db', sessionMaxMessages: 'db' } as any,
+      });
+    startSessionCleanup(1000);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(resolveSpy).toHaveBeenCalledTimes(2);
+    expect(chatDatabaseService.deleteOldSessionsForMaintenance).toHaveBeenNthCalledWith(1, 45);
+    expect(chatDatabaseService.deleteOldSessionsForMaintenance).toHaveBeenNthCalledWith(2, 90);
+    expect(cap).toHaveBeenNthCalledWith(1, 's1', 500);
+    expect(cap).toHaveBeenNthCalledWith(2, 's1', 1200);
   });
 });
 

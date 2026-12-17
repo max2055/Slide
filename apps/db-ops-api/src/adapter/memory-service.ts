@@ -13,8 +13,8 @@ export class BusinessMemoryService {
   readonly pipeline: MemoryPipeline;
   readonly retriever: MemoryRetriever;
   constructor(_workspace: string, private workspaceId: string | undefined, provider: () => Promise<LLMProvider>, pipeline?: MemoryPipeline,
-    limits: Partial<MemoryRetrievalLimits> = {}) {
-    const enabled = process.env.SLIDE_MEMORY_PIPELINE_ENABLED === 'true';
+    limits: Partial<MemoryRetrievalLimits> = {}, enabledOverride?: boolean) {
+    const enabled = enabledOverride !== undefined ? enabledOverride : process.env.SLIDE_MEMORY_PIPELINE_ENABLED === 'true';
     if ((enabled || pipeline?.enabled) && !workspaceId?.trim()) throw new Error('MEMORY_WORKSPACE_ID_REQUIRED');
     const reader: MemorySourceReader = async (scope, ids) => {
         if (scope.workspaceId !== this.workspaceId || !/^\d+$/.test(scope.actorId)) throw new Error('MEMORY_SCOPE_INVALID');

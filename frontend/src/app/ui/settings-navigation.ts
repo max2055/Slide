@@ -35,6 +35,7 @@ export type SettingsPageId =
   | "usage"
   | "prompts"
   | "sessions"
+  | "runtime"
   | "capabilities"
   | "security"
   | "users"
@@ -90,6 +91,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       { id: "budget", label: "有效预算", path: "/settings/ai/budget", icon: "gauge", requiredPermissions: ['ai:view', 'config:manage'] },
       { id: "usage", label: "Token 用量", path: "/settings/ai/usage", icon: "chart", requiredPermissions: ['ai:view', 'config:manage'] },
       { id: "sessions", label: "Agent 会话", path: "/settings/ai/sessions", icon: "clipboard", requiredPermission: "ai:view" },
+      { id: "runtime", label: "运行参数", path: "/settings/ai/runtime", icon: "cpu", requiredPermissions: ["config:view"] },
       {
         id: "capabilities",
         label: "Agent 能力",

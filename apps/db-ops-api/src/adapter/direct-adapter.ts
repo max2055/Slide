@@ -17,6 +17,7 @@ import { orderedChatConsumer } from './chat-event-consumer.js';
 import { BusinessMemoryService } from './memory-service.js';
 import { inspectLegacyPendingCheckpoint } from './legacy-state-migration.js';
 import { resolveRuntimePolicy, runtimeSpec } from './runtime-policy.js';
+import { applyDbAgentEnvOverrides, runtimeSettingsService } from '../platform/runtime-settings-service.js';
 import { PlatformUnavailableError } from '../lifecycle/platform-unavailable.js';
 import jwt from 'jsonwebtoken';
 /**
@@ -274,6 +275,15 @@ export class DirectAdapter implements IAgentEngine {
   private readonly socketWriter: BoundedSocketWriter;
   private readonly streamingLimits?: import('@slide/agent-core').StreamingLimits;
   private businessMemory: BusinessMemoryService;
+  private readonly hasCustomMemoryPipeline: boolean;
+  private readonly explicitMemoryWorkspaceId?: string;
+  private readonly explicitMemoryLimits?: Partial<import('@slide/agent-core').MemoryRetrievalLimits>;
+  private readonly hasCustomContextBuilder: boolean;
+  private readonly memoryProvider: () => Promise<import('@slide/agent-core').LLMProvider>;
+  private memoryOverrideActive = false;
+  private memorySettingsKey = '';
+  private memoryPipelineWorkspace = '';
+  private readonly retiredMemoryCloses = new Set<Promise<void>>();
   private providerForPurpose?: DirectAdapterOptions['providerForPurpose'];
   private registry: ToolRegistry;
   private toolsForActor?: (actor: ActorContext) => ToolRegistry;
@@ -347,8 +357,15 @@ export class DirectAdapter implements IAgentEngine {
 
     const workspace = opts.workspace || process.cwd();
     this.workspace = workspace;
-    this.businessMemory = new BusinessMemoryService(workspace, opts.memoryWorkspaceId ?? process.env.SLIDE_MEMORY_WORKSPACE_ID,
-      async () => guardedChatProvider(this.providerForPurpose ? await this.providerForPurpose('memory') : this.provider), opts.memoryPipeline, opts.memoryRetrievalLimits);
+    this.hasCustomMemoryPipeline = Boolean(opts.memoryPipeline);
+    this.explicitMemoryWorkspaceId = opts.memoryWorkspaceId;
+    this.explicitMemoryLimits = opts.memoryRetrievalLimits;
+    this.hasCustomContextBuilder = Boolean(opts.contextBuilder);
+    this.memoryProvider = async () => guardedChatProvider(this.providerForPurpose ? await this.providerForPurpose('memory') : this.provider);
+    const initialWorkspace = opts.memoryWorkspaceId ?? process.env.SLIDE_MEMORY_WORKSPACE_ID;
+    this.memoryPipelineWorkspace = initialWorkspace ?? '';
+    this.businessMemory = new BusinessMemoryService(workspace, initialWorkspace,
+      this.memoryProvider, opts.memoryPipeline, opts.memoryRetrievalLimits);
     this.skillsLoader = opts.skillsLoader || new SkillsLoader(workspace);
     this.sessionManager = opts.sessionManager || new InMemorySessionStore();
     this.contextBuilder = opts.contextBuilder || new ContextBuilder(workspace, {
@@ -357,13 +374,87 @@ export class DirectAdapter implements IAgentEngine {
     });
   }
 
+  private async resolvePolicy(entry: 'chat' | 'invoke') {
+    const snapshot = await runtimeSettingsService.resolveSafe();
+    const applied = applyDbAgentEnvOverrides(process.env, snapshot);
+    if (applied.env === process.env && !applied.overrides) {
+      return this.policies[entry];
+    }
+    try {
+      return resolveRuntimePolicy(entry, { env: applied.env, overrides: applied.overrides });
+    } catch {
+      return this.policies[entry];
+    }
+  }
+
+  private async getBusinessMemory(): Promise<BusinessMemoryService> {
+    if (this.hasCustomMemoryPipeline) return this.businessMemory;
+    const snapshot = await runtimeSettingsService.resolveSafe();
+    const hasDbOverride = snapshot.sources.memoryPipelineEnabled === 'db'
+      || snapshot.sources.memoryWorkspaceId === 'db'
+      || snapshot.sources.memoryRetrievalMaxCount === 'db'
+      || snapshot.sources.memoryRetrievalMaxTokens === 'db';
+    if (!hasDbOverride && !this.memoryOverrideActive) return this.businessMemory;
+    const enabled = snapshot.effective.memoryPipelineEnabled;
+    const workspaceId = snapshot.sources.memoryWorkspaceId === 'db'
+      ? (snapshot.effective.memoryWorkspaceId || undefined)
+      : (this.explicitMemoryWorkspaceId ?? process.env.SLIDE_MEMORY_WORKSPACE_ID);
+    const maxCount = snapshot.sources.memoryRetrievalMaxCount === 'db'
+      ? snapshot.effective.memoryRetrievalMaxCount
+      : this.explicitMemoryLimits?.maxCount;
+    const maxTokens = snapshot.sources.memoryRetrievalMaxTokens === 'db'
+      ? snapshot.effective.memoryRetrievalMaxTokens
+      : this.explicitMemoryLimits?.maxTokens;
+    const key = JSON.stringify([hasDbOverride, enabled, workspaceId ?? '', maxCount ?? null, maxTokens ?? null]);
+    if (key === this.memorySettingsKey) return this.businessMemory;
+    try {
+      const limits: Partial<import('@slide/agent-core').MemoryRetrievalLimits> = {
+        ...(this.explicitMemoryLimits ?? {}),
+        ...(maxCount !== undefined ? { maxCount } : {}),
+        ...(maxTokens !== undefined ? { maxTokens } : {}),
+      };
+      const nextEnabled = hasDbOverride ? enabled : process.env.SLIDE_MEMORY_PIPELINE_ENABLED === 'true';
+      const previous = this.businessMemory;
+      const reusePipeline = nextEnabled === previous.pipeline.enabled && (workspaceId ?? '') === this.memoryPipelineWorkspace;
+      const next = new BusinessMemoryService(
+        this.workspace,
+        workspaceId,
+        this.memoryProvider,
+        reusePipeline ? previous.pipeline : undefined,
+        limits,
+        hasDbOverride ? enabled : undefined,
+      );
+      this.businessMemory = next;
+      this.memoryOverrideActive = hasDbOverride;
+      this.memorySettingsKey = key;
+      this.memoryPipelineWorkspace = workspaceId ?? '';
+      if (!this.hasCustomContextBuilder) {
+        this.contextBuilder = new ContextBuilder(this.workspace, {
+          skillsLoader: this.skillsLoader,
+          memoryRetrievalLimits: next.retriever.limits,
+        });
+      }
+      if (!reusePipeline) {
+        const closing = previous.close().catch(() => undefined).finally(() => {
+          this.retiredMemoryCloses.delete(closing);
+        });
+        this.retiredMemoryCloses.add(closing);
+      }
+    } catch {
+      this.memorySettingsKey = key;
+      console.warn('[DirectAdapter] Failed to apply runtime memory settings override; retaining existing instance');
+    }
+    return this.businessMemory;
+  }
+
   /** Post-commit maintenance cannot change chat's durable terminal outcome. */
   async extractCompletedMemory(actor: ActorContext, sessionId: string, runId: string, signal?: AbortSignal): Promise<void> {
     try {
       assertChatCredential(actor);
       await chatDatabaseService.authorizeSession(actor, sessionId, 'append');
       const scope = new ChatExecution(actor, sessionId, runId, () => chatDatabaseService.authorizeSession(actor, sessionId, 'append'), signal);
-      try { await withChatExecution(scope, () => this.businessMemory.completed(actor, sessionId, runId, scope.controller.signal)); }
+      const memory = await this.getBusinessMemory();
+      try { await withChatExecution(scope, () => memory.completed(actor, sessionId, runId, scope.controller.signal)); }
       finally { scope.release(); }
     }
     catch { platformLogs.record({ component: 'agent', eventType: 'memory.extraction_failed', status: 'failed', correlationId: runId }); }
@@ -1020,13 +1111,13 @@ export class DirectAdapter implements IAgentEngine {
               }
             }
 
+            const chatPolicy = await this.resolvePolicy('chat');
             if (!this.runLimiter.acquire(messageActor.userId)) {
               this.sendSocketEvent(ws, { type: 'protocol.error', code: 'RUN_CONCURRENCY_LIMIT' });
               return;
             }
 
             const controller = new AbortController();
-            const chatPolicy = this.policies.chat;
             const runTimeout = chatPolicy.runTimeoutMs === undefined ? undefined : setTimeout(() => controller.abort(new Error('CHAT_TIMED_OUT')), chatPolicy.runTimeoutMs);
 
             let persistentRun: { run: AgentRun; created: boolean } | undefined;
@@ -1223,13 +1314,14 @@ export class DirectAdapter implements IAgentEngine {
           case 'memory.retry': {
             try {
               const memorySession = String(msg.sessionKey ?? '');
+              const memory = await this.getBusinessMemory();
               let result: unknown;
-              if (msg.type === 'memory.stop') result = await this.businessMemory.request(connectionActor, memorySession, msg.type, msg);
+              if (msg.type === 'memory.stop') result = await memory.request(connectionActor, memorySession, msg.type, msg);
               else {
                 const memoryActor = connectionActor;
                 const scope = new ChatExecution(memoryActor, memorySession, randomUUID(),
                   () => chatDatabaseService.authorizeSession(memoryActor, memorySession, 'append'));
-                try { result = await withChatExecution(scope, () => this.businessMemory.request(memoryActor, memorySession, msg.type!, msg)); }
+                try { result = await withChatExecution(scope, () => memory.request(memoryActor, memorySession, msg.type!, msg)); }
                 finally { scope.release(); }
               }
               if (ws.readyState === WebSocket.OPEN) this.sendSocketEvent(ws, { type: 'memory.result', operation: msg.type, messageId: msg.messageId, sessionKey: String(msg.sessionKey ?? ''), result });
@@ -1434,7 +1526,7 @@ export class DirectAdapter implements IAgentEngine {
     runtimeRunId?: string,
     persistedUserId?: string,
   ): Promise<ChatResult> {
-    const policy = this.policies.chat;
+    const policy = await this.resolvePolicy('chat');
     // Actor-owned facts and checkpoints come strictly from MySQL — never read or fall back to .jsonl files.
     const cacheKey = _actor ? `db:${_actor.userId}:${sessionKey}` : sessionKey;
     const requestKey = idempotencyKey ? createHash('sha256').update(idempotencyKey).digest('hex') : randomUUID();
@@ -1528,8 +1620,9 @@ export class DirectAdapter implements IAgentEngine {
 
     // Build messages with ContextBuilder (D-12)
     const skillNames = this.skillsLoader.listSkills().map(s => s.name);
-    const memoryScope = _actor ? this.businessMemory.contextScope(_actor, sessionKey) : undefined;
-    const retrieved = memoryScope && _actor ? await this.businessMemory.retrieve(_actor, sessionKey, message, runId) : undefined;
+    const memory = _actor ? await this.getBusinessMemory() : null;
+    const memoryScope = _actor && memory ? memory.contextScope(_actor, sessionKey) : undefined;
+    const retrieved = memoryScope && _actor && memory ? await memory.retrieve(_actor, sessionKey, message, runId) : undefined;
     const contextMessages = await this.contextBuilder.buildMessages(
       historyBeforeCurrentMessage,
       message,
@@ -1929,7 +2022,7 @@ export class DirectAdapter implements IAgentEngine {
     const cancel = () => controller.abort(options?.signal?.reason);
     options?.signal?.addEventListener('abort', cancel, { once: true });
     if (options?.signal?.aborted) cancel();
-    const policy = this.policies.invoke;
+    const policy = await this.resolvePolicy('invoke');
     const timeout = setTimeout(() => controller.abort(new Error('ANALYSIS_TIMED_OUT')), policy.runTimeoutMs);
     try {
       const selectedProvider = this.providerForPurpose ? await this.providerForPurpose(options?.purpose || 'default') : this.provider;
@@ -2082,6 +2175,9 @@ ${result.finalContent || ''}`
       }
       await Promise.all([...this.sessionLocks.values()]);
       await this.businessMemory.close();
+      if (this.retiredMemoryCloses.size > 0) {
+        await Promise.allSettled([...this.retiredMemoryCloses]);
+      }
       await closed;
       this.wsServer = null;
     })();

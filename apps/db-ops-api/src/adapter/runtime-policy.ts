@@ -13,6 +13,7 @@ export interface RuntimePolicy {
   toolTimeoutMs?: number;
   llmTimeoutS?: number;
   streamIdleTimeoutS?: number;
+  loopGuardThreshold?: number;
   budgetLimits?: RuntimeBudgetLimits;
 }
 function positive(env: NodeJS.ProcessEnv, name: string): number | undefined {
@@ -28,7 +29,12 @@ export function validateCronTimeoutSeconds(seconds: number): void {
     throw new Error(`Invalid cron timeout: expected positive milliseconds, at most ${MAX_TIMEOUT_MS / 1000}s`);
   }
 }
-export function resolveRuntimePolicy(entry: RuntimeEntry, options: { env?: NodeJS.ProcessEnv; cronTimeoutSeconds?: number; maxIterations?: number; parentRemaining?: RuntimePolicy } = {}): Readonly<RuntimePolicy> {
+export interface RuntimePolicyOverrides {
+  llmTimeoutS?: number;
+  streamIdleTimeoutS?: number;
+  loopGuardThreshold?: number;
+}
+export function resolveRuntimePolicy(entry: RuntimeEntry, options: { env?: NodeJS.ProcessEnv; cronTimeoutSeconds?: number; maxIterations?: number; parentRemaining?: RuntimePolicy; overrides?: RuntimePolicyOverrides } = {}): Readonly<RuntimePolicy> {
   const env = options.env ?? process.env;
   const legacy = loadAgentRuntimeLimits(env);
   const supervisorMode = env.AGENT_RUNTIME_SUPERVISOR_MODE ?? 'enforce';
@@ -62,6 +68,22 @@ export function resolveRuntimePolicy(entry: RuntimeEntry, options: { env?: NodeJ
     policy.toolTimeoutMs = 60_000;
     policy.budgetLimits = Object.freeze({ maxToolCalls: 500, maxProviderAttempts: 600, maxTotalTokens: 1_000_000, maxNoProgressSteps: 12 });
   }
+  if (options.overrides) {
+    if (options.overrides.llmTimeoutS !== undefined) {
+      if (entry === 'cron') {
+        const cap = options.cronTimeoutSeconds === undefined ? 300 : options.cronTimeoutSeconds;
+        policy.llmTimeoutS = Math.min(options.overrides.llmTimeoutS, cap);
+      } else {
+        policy.llmTimeoutS = options.overrides.llmTimeoutS;
+      }
+    }
+    if (options.overrides.streamIdleTimeoutS !== undefined) {
+      policy.streamIdleTimeoutS = options.overrides.streamIdleTimeoutS;
+    }
+    if (options.overrides.loopGuardThreshold !== undefined) {
+      policy.loopGuardThreshold = options.overrides.loopGuardThreshold;
+    }
+  }
   const parent = options.parentRemaining;
   if (parent) {
     policy.maxIterations = Math.min(policy.maxIterations, parent.maxIterations);
@@ -74,7 +96,10 @@ export function resolveRuntimePolicy(entry: RuntimeEntry, options: { env?: NodeJ
   if (!Number.isSafeInteger(policy.maxIterations) || policy.maxIterations < 1 || (policy.runTimeoutMs !== undefined && policy.runTimeoutMs <= 0) || (policy.budgetLimits && Object.values(policy.budgetLimits).some(n => !Number.isSafeInteger(n) || n <= 0))) throw new Error('Runtime parent allowance exhausted or invalid');
   return Object.freeze(policy);
 }
-export function runtimeSpec(policy: RuntimePolicy): Pick<AgentRunSpec, 'maxIterations' | 'runTimeoutMs' | 'llmTimeoutS' | 'streamIdleTimeoutS' | 'toolTimeoutMs' | 'budgetLimits' | 'supervisorMode'> {
-  return { supervisorMode: policy.supervisorMode, maxIterations: policy.maxIterations, runTimeoutMs: policy.runTimeoutMs, llmTimeoutS: policy.llmTimeoutS,
-    streamIdleTimeoutS: policy.streamIdleTimeoutS, toolTimeoutMs: policy.toolTimeoutMs, budgetLimits: policy.budgetLimits };
+export function runtimeSpec(policy: RuntimePolicy): Pick<AgentRunSpec, 'maxIterations' | 'runTimeoutMs' | 'llmTimeoutS' | 'streamIdleTimeoutS' | 'toolTimeoutMs' | 'budgetLimits' | 'supervisorMode' | 'loopGuardThreshold'> {
+  return {
+    supervisorMode: policy.supervisorMode, maxIterations: policy.maxIterations, runTimeoutMs: policy.runTimeoutMs, llmTimeoutS: policy.llmTimeoutS,
+    streamIdleTimeoutS: policy.streamIdleTimeoutS, toolTimeoutMs: policy.toolTimeoutMs, budgetLimits: policy.budgetLimits,
+    ...(policy.loopGuardThreshold !== undefined ? { loopGuardThreshold: policy.loopGuardThreshold } : {}),
+  };
 }
