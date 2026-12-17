@@ -138,7 +138,7 @@ for (const kind of ['instance', 'server'] as const) for (const [width, height] o
   await page.route(path, route => route.fulfill({ status: 403, body: '{}' }));
   await refresh.click();
   await expect(view).toContainText('无权读取');
-  await expect(viewer).toHaveCount(0);
+  await expect(summary).toHaveCount(0);
   await evidence('detail-forbidden');
   expect(errors).toEqual([]);
   await writeFile(`${output}/${kind}-${width}-fields.json`, JSON.stringify({
