@@ -43,7 +43,6 @@ import {
 import { executeToolWithPolicy } from '../tools/policy.js';
 import { readPostgresActivityTool } from './postgres-activity-tool.js';
 import { createReadMysqlActivityTool, readMysqlActivityTool } from './mysql-activity-tool.js';
-import { managedPostgresEnabled, managedMysql84Enabled } from '../monitoring/hertzbeat/managed-bindings.js';
 import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
 import { resolveToolResourceFromArgs } from '../tools/resource-resolver.js';
@@ -1322,15 +1321,11 @@ export class InvestigationExecutor {
           });
         };
         if (profile.id === 'ops') {
-          if ((profile.version === 3 || profile.version === 5) && (managedPostgresEnabled() || hbDbEnabled)) {
+          if ((profile.version === 3 || profile.version === 5) && hbDbEnabled) {
             registerDirectActivity(readPostgresActivityTool);
           }
-          // Preserve strict v4 compatibility boundary: old v4 requests only activate under
-          // managedMysql84Enabled() and only execute the original v4 active-sessions query;
           // v5 unlocks extended lock-wait chain diagnostics and on-demand DB reads.
-          if (profile.version === 4 && managedMysql84Enabled()) {
-            registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 4 }));
-          } else if (profile.version === 5 && (managedMysql84Enabled() || hbDbEnabled || databaseService.isOnDemandMode())) {
+          if (profile.version === 5 && (hbDbEnabled || databaseService.isOnDemandMode())) {
             registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 5 }));
           }
         }

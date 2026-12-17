@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Pool } from 'mysql2/promise';
 import type { HertzBeatBinding } from './bindings.js';
 import { createHertzBeatEventSync } from './events-sync.js';
-import { createManagedBindingCache } from './managed-binding-cache.js';
 import { monitoringSummaryCacheKey } from './monitoring-summary.js';
 
 const sourceId = 'hb-liveness';
@@ -195,29 +194,7 @@ describe('2A HertzBeat event sync liveness under continuous head churn', () => {
   });
 });
 
-describe('2A Managed binding cache (reader-server) & summary composite key', () => {
-  it('coalesces 10 consecutive /v1/read binding checks into 1 SQL query and invalidates immediately on write', async () => {
-    let clock = 10_000;
-    const execute = vi.fn(async () => [[]]);
-    const cache = createManagedBindingCache({ execute }, [], { ttlMs: 2_000, now: () => clock });
-
-    for (let i = 0; i < 10; i++) {
-      const res = await cache.load();
-      expect(res.bindings).toEqual([]);
-    }
-    expect(execute).toHaveBeenCalledTimes(1);
-
-    // Write invalidation forces immediate fresh read even within TTL
-    cache.invalidate();
-    await cache.load();
-    expect(execute).toHaveBeenCalledTimes(2);
-
-    // After TTL expiry, loads fresh bindings
-    clock += 2_500;
-    await cache.load();
-    expect(execute).toHaveBeenCalledTimes(3);
-  });
-
+describe('2A Monitoring summary composite key', () => {
   it('produces identical composite keys for freshly deserialized managed binding copies and distinct keys on revision/host change', () => {
     const copyA = structuredClone(baseBinding);
     const copyB = structuredClone(baseBinding);

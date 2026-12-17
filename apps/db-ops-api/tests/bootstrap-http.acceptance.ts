@@ -28,41 +28,60 @@ const httpPort = await freePort(), wsPort = await freePort();
 const originDirectory = mkdtempSync(join(tmpdir(), 'slide-bootstrap-origins-'));
 const hertzBeatToken = randomBytes(24).toString('hex');
 const hertzBeatOps = new Set<string>();
+const probeRevision = '2026-12-10T00:00:00Z';
+const probeMonitors = new Map<number, { uri: string; ruleId: number; probe: 'liveness' | 'readiness' }>([
+  [501, { uri: '/api/health', ruleId: 601, probe: 'liveness' }],
+  [502, { uri: '/api/health/ready', ruleId: 602, probe: 'readiness' }],
+]);
 const hertzBeatReader = createHttpServer((req, res) => {
-  if (req.method !== 'POST' || req.url !== '/v1/read' || req.headers.authorization !== `Bearer ${hertzBeatToken}`) {
+  if (req.method !== 'GET' || req.headers.authorization !== `Bearer ${hertzBeatToken}`) {
     res.writeHead(401, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ error: 'UNAUTHORIZED' }));
+    res.end(JSON.stringify({ code: 401, msg: 'UNAUTHORIZED' }));
     return;
   }
-  const chunks: Buffer[] = [];
-  req.on('data', chunk => chunks.push(chunk));
-  req.on('end', () => {
-    try {
-      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { sourceId?: string; operation?: string; args?: { page?: number } };
-      if (payload.sourceId !== 'hb-bootstrap-qual') {
-        res.writeHead(403, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: 'SOURCE_MISMATCH' }));
-        return;
-      }
-      if (payload.operation) hertzBeatOps.add(payload.operation);
-      const now = Date.now();
-      let data: unknown;
-      if (payload.operation === 'alerts' || payload.operation === 'groups') {
-        data = { content: [], size: 25, number: payload.args?.page ?? 0, last: true, totalElements: 0 };
-      } else if (payload.operation === 'platformProbe') {
-        data = { state: 'up', checkedAt: now, lastSuccessAt: now };
-      } else {
-        res.writeHead(400, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: 'UNSUPPORTED_OPERATION' }));
-        return;
-      }
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ data }));
-    } catch {
-      res.writeHead(400, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'INVALID_REQUEST' }));
+  const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+  const now = Date.now();
+  const send = (data: unknown) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ code: 0, msg: 'success', data }));
+  };
+  if (parsedUrl.pathname === '/api/alerts' || parsedUrl.pathname === '/api/alerts/group') {
+    hertzBeatOps.add(parsedUrl.pathname === '/api/alerts' ? 'alerts' : 'groups');
+    const pageIndex = Number(parsedUrl.searchParams.get('pageIndex') ?? '0');
+    return send({ content: [], size: 25, number: pageIndex, totalPages: 0, last: true, totalElements: 0 });
+  }
+  const summaryMatch = /^\/api\/monitor\/(\d+)\/metrics\/summary$/.exec(parsedUrl.pathname);
+  if (summaryMatch) {
+    const id = Number(summaryMatch[1]);
+    if (probeMonitors.has(id)) {
+      return send({
+        id, app: 'website', metrics: 'summary', time: now,
+        fields: [{ name: 'responseTime', type: 0, label: false }],
+        valueRows: [{ values: [{ origin: '5' }] }],
+      });
     }
-  });
+  }
+  const monitorMatch = /^\/api\/monitor\/(\d+)$/.exec(parsedUrl.pathname);
+  if (monitorMatch) {
+    const id = Number(monitorMatch[1]);
+    const probe = probeMonitors.get(id);
+    if (probe) {
+      return send({
+        monitor: {
+          id, app: 'website', type: 0, scrape: 'static', instance: `127.0.0.1:${httpPort}`,
+          status: 1, scheduleType: 'interval', intervals: 30, gmtUpdate: probeRevision,
+        },
+        params: [
+          { field: 'host', paramValue: '127.0.0.1' },
+          { field: 'port', paramValue: String(httpPort) },
+          { field: 'uri', paramValue: probe.uri },
+          { field: 'ssl', paramValue: 'false' },
+        ],
+      });
+    }
+  }
+  res.writeHead(404, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ code: 3, msg: 'NOT_FOUND' }));
 });
 const hertzBeatPort = await new Promise<number>((resolvePort, rejectPort) => {
   hertzBeatReader.once('error', rejectPort);
@@ -70,7 +89,11 @@ const hertzBeatPort = await new Promise<number>((resolvePort, rejectPort) => {
 });
 const env = { ...process.env, NODE_ENV: 'production', DB_HOST: config.host, DB_PORT: String(port), DB_USER: 'root', DB_PASSWORD: config.password, DB_NAME: database,
  ...(scenario === 'all' ? {} : { AGENT_WORKSPACE: join(originDirectory, 'agent') }),
- SLIDE_HERTZBEAT_SOURCE_ID: 'hb-bootstrap-qual', SLIDE_HERTZBEAT_READ_ORIGIN: `http://127.0.0.1:${hertzBeatPort}`, SLIDE_HERTZBEAT_READ_TOKEN: hertzBeatToken,
+ SLIDE_HERTZBEAT_PLATFORM_ALERTS: JSON.stringify([...probeMonitors.entries()].map(([monitorId, p]) => ({
+  probe: p.probe, monitorId, ruleId: p.ruleId, verifiedFromMs: 1_700_000_000_000,
+  monitorHost: '127.0.0.1', monitorPort: httpPort, monitorInstance: `127.0.0.1:${httpPort}`,
+  monitorRevision: probeRevision, https: false,
+ }))),
  JWT_SECRET_KEY: '\n' + randomBytes(32).toString('hex') + '\n', ENCRYPTION_KEY: randomBytes(32).toString('base64'), INITIAL_ADMIN_USERNAME: 'operator', INITIAL_ADMIN_PASSWORD: 'synthetic-operator-password', PORT: String(httpPort), AGENT_WS_HOST: '127.0.0.1', AGENT_WS_PORT: String(wsPort), PROMPT_HOT_RELOAD: 'false', CORS_ORIGINS: `http://127.0.0.1:${httpPort}` };
 let sequence = 0;
 let applicationReady = false;
@@ -153,6 +176,19 @@ async function assertInvalidJwtStartups() {
 }
 
 async function assertHertzBeatTakeover(token: string) {
+  hertzBeatOps.clear();
+  const cfgRes = await fetch(`${base}/api/monitoring/hertzbeat/config`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      enabled: true,
+      sourceId: 'hb-bootstrap-qual',
+      apiOrigin: `http://127.0.0.1:${hertzBeatPort}`,
+      authMode: 'token',
+      token: hertzBeatToken,
+    }),
+  });
+  assert.equal(cfgRes.status, 200, 'HertzBeat DB config save must succeed');
   let platformStatus: any;
   for (let attempt = 0; attempt < 60; attempt++) {
     const res = await fetch(`${base}/api/platform/status`, { headers: { authorization: `Bearer ${token}` } });
@@ -180,7 +216,6 @@ async function assertMonitoringUpgradeGuards() {
   for (const [name, overrides] of [
     ['legacy SLIDE_HERTZBEAT_MONITORING_CUTOVER=false', { SLIDE_HERTZBEAT_MONITORING_CUTOVER: 'false' }],
     ['legacy METRICS_COLLECTION_ENABLED=true', { METRICS_COLLECTION_ENABLED: 'true' }],
-    ['partial HertzBeat configuration', { SLIDE_HERTZBEAT_READ_ORIGIN: '' }],
   ] as const) {
     let listenerSeen = false;
     const blocked = launch(['start'], overrides);

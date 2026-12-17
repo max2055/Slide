@@ -1,5 +1,4 @@
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
-import { platformManagedBindings } from './managed-bindings.js';
 import type { HertzBeatBinding } from './bindings.js';
 import { createHertzBeatMetricReader } from './metrics.js';
 import type { HertzBeatReader } from './transport.js';
@@ -44,10 +43,9 @@ const samePage = (left: Page, right: Page) => left.count === right.count && left
 const lanes = ['alert', 'group'] as const;
 const staleMs = eventPollIntervalMs * 4;
 const table = { alert: 'hertzbeat_alert_occurrences', group: 'hertzbeat_alert_groups' } as const;
-export const configuredRules = async (options: HertzBeatEventOptions, executor?: Parameters<typeof platformManagedBindings>[1]) => {
+export const configuredRules = async (options: HertzBeatEventOptions, _executor?: unknown) => {
   if (options.rules) return options.rules;
-  const bindings = options.dynamicBindings ? options.bindings : await platformManagedBindings(options.bindings, executor);
-  return readAlertRuleBindings(options.sourceId, bindings);
+  return readAlertRuleBindings(options.sourceId, options.bindings);
 };
 
 export async function readHertzBeatEventStatus(pool: Pool, sourceId: string, now?: number): Promise<HertzBeatEventSyncStatus> {

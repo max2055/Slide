@@ -65,6 +65,7 @@ export interface HertzBeatMonitorDetail {
 }
 
 const DEFAULT_TIMEOUT_MS = 8_500;
+const DEFAULT_WRITE_TIMEOUT_MS = 25_000;
 const TOKEN_REFRESH_LEAD_MS = 60_000;
 const DEFAULT_TOKEN_TTL_MS = 10 * 60_000;
 const MAX_LIST_PAGES = 100;
@@ -146,6 +147,7 @@ export class HertzBeatClient {
   private readonly request: typeof fetch;
   private readonly now: () => number;
   private readonly timeoutMs: number;
+  private readonly writeTimeoutMs: number;
   private cachedToken: string | null = null;
   private cachedExpiresAt = 0;
   private refreshPromise: Promise<HertzBeatResult<string>> | null = null;
@@ -156,6 +158,7 @@ export class HertzBeatClient {
     this.request = options.request ?? fetch;
     this.now = options.now ?? Date.now;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.writeTimeoutMs = options.timeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS;
   }
 
   clearToken(): void {
@@ -394,7 +397,12 @@ export class HertzBeatClient {
     expectedName?: string,
     signal?: AbortSignal,
   ): Promise<HertzBeatResult<number>> {
-    const res = await this.requestEnvelope<unknown>('/api/monitor', { method: 'POST', body: payload, signal });
+    const res = await this.requestEnvelope<unknown>('/api/monitor', {
+      method: 'POST',
+      body: payload,
+      signal,
+      timeoutMs: this.writeTimeoutMs,
+    });
     if (res.kind !== 'found') return res;
     if (isPositiveSafeId(res.data)) return { kind: 'found', data: res.data };
     if (res.data && typeof res.data === 'object' && isPositiveSafeId((res.data as { id?: unknown }).id)) {
@@ -408,7 +416,12 @@ export class HertzBeatClient {
   }
 
   async updateMonitor(payload: unknown, signal?: AbortSignal): Promise<HertzBeatResult<true>> {
-    const res = await this.requestEnvelope('/api/monitor', { method: 'PUT', body: payload, signal });
+    const res = await this.requestEnvelope('/api/monitor', {
+      method: 'PUT',
+      body: payload,
+      signal,
+      timeoutMs: this.writeTimeoutMs,
+    });
     if (res.kind !== 'found') return res;
     return { kind: 'found', data: true };
   }

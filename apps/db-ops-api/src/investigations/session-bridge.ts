@@ -1,5 +1,4 @@
 import { databaseService } from '../database-service.js';
-import { managedMysql84Enabled, managedPostgresEnabled } from '../monitoring/hertzbeat/managed-bindings.js';
 import { InvestigationWorkflow } from './workflow.js';
 import { freezeExecutionAllocation, readExecutionAllocation, taskExecutionConfiguration, type TaskExecutionConfiguration } from './execution-allocation.js';
 import { InvestigationEffectiveBudgetService, resolveAdmissionConfiguration, type InvestigationAdmissionConfiguration } from './effective-budget.js';
@@ -83,22 +82,18 @@ export class InvestigationSessionBridge {
     if (!pool) return 1;
     const placeholders = instanceIds.map(() => '?').join(',');
     const [rows] = await pool.execute(
-      `SELECT i.id, i.db_type, i.hertzbeat_sync_status, i.hertzbeat_monitor_id, m.instance_id AS managed, m.state AS monitor_state
-         FROM database_instances i
-         LEFT JOIN hertzbeat_managed_monitors m ON m.instance_id = i.id
-        WHERE i.id IN (${placeholders})`,
+      `SELECT id, db_type, hertzbeat_sync_status, hertzbeat_monitor_id
+         FROM database_instances
+        WHERE id IN (${placeholders})`,
       instanceIds,
     ) as [RowDataPacket[], unknown];
     const hasMysql = rows.some(row => row.db_type === 'mysql' && (
       databaseService.isOnDemandMode()
-      || (Boolean(row.managed) && managedMysql84Enabled() && row.monitor_state === 'active')
       || (row.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null)
     ));
     if (hasMysql) return 5;
-    const hasPg = rows.some(row => row.db_type === 'postgresql' && (
-      managedPostgresEnabled()
-      || (row.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null)
-    ));
+    const hasPg = rows.some(row => row.db_type === 'postgresql'
+      && row.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null);
     if (hasPg) return 3;
     return 1;
   }

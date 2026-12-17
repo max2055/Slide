@@ -3,7 +3,6 @@ import { actorContextService } from '../auth/actor-context.js';
 import { hasInstanceAccess } from '../auth/require-instance-access.js';
 import { hasPermission } from '../auth/require-permission.js';
 import { instanceDatabaseService } from '../instance-database-service.js';
-import { managedPostgresEnabled } from '../monitoring/hertzbeat/managed-bindings.js';
 import { databaseMonitoringApp } from '../monitoring/hertzbeat/database-snapshots.js';
 import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 import { instanceAccessLifecycle } from '../resources/instance-access-lifecycle.js';
@@ -26,8 +25,7 @@ export const readPostgresActivityTool: AnyAgentTool = {
     const actor = context?.actor;
     if (!context?.sessionId || !context.investigationId || !context.policyDecision?.allow || !actor
       || actor.principalKind === 'service' || typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) return denied;
-    const pgAllowed = managedPostgresEnabled()
-      || hertzBeatRuntime.isCachedDbEnabled()
+    const pgAllowed = hertzBeatRuntime.isCachedDbEnabled()
       || await hertzBeatRuntime.resolve().then(r => r?.mode === 'db', () => false)
       || await databaseMonitoringApp(id, undefined, true).then(app => app === 'postgresql', () => false);
     if (!pgAllowed) return denied;

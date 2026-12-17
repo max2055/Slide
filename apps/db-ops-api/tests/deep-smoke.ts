@@ -86,8 +86,8 @@ async function main() {
       path: "/api/monitoring/hertzbeat/capabilities",
       label: "hertzbeat-capabilities",
       fields: [
-        { field: "managedPostgres", type: "boolean" },
-        { field: "managedMysql84", type: "boolean" },
+        { field: "configured", type: "boolean" },
+        { field: "managedInventory", type: "boolean" },
       ],
     },
     {

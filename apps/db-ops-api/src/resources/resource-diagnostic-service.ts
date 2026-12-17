@@ -10,13 +10,12 @@ import { serverDatabaseService } from '../server-database-service.js';
 import { networkDeviceDatabaseService } from '../network-devices/network-device-database-service.js';
 import { publicInstanceDto, publicNetworkDeviceDto, publicServerDto } from '../security/public-dto.js';
 
-import { readHertzBeatBindings } from '../monitoring/hertzbeat/bindings.js';
+import type { HertzBeatBinding } from '../monitoring/hertzbeat/bindings.js';
 import type { ResourceMonitoringOverview } from '../monitoring/hertzbeat/contract.js';
-import { managedDatabasesEnabled } from '../monitoring/hertzbeat/managed-bindings.js';
 import { HertzBeatAccessChanged } from '../monitoring/hertzbeat/metrics.js';
 import type { ResourceOverviewMonitoringReader } from '../monitoring/hertzbeat/monitoring-summary.js';
 import { monitoringToolFailure, readInvestigationAlerts, readInvestigationMetrics } from '../monitoring/hertzbeat/investigation-monitoring.js';
-import { readHertzBeatConnection } from '../monitoring/hertzbeat/transport.js';
+import type { HertzBeatConnection } from '../monitoring/hertzbeat/transport.js';
 import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 
 export interface PostgresqlHealthEvidence {
@@ -932,9 +931,8 @@ export function mapInvestigationMetricsToObservations(
 export async function readHertzBeatBindingStates(
   refs: ResourceRef[],
   deps: {
-    readConnection?: typeof readHertzBeatConnection;
-    readStaticBindings?: typeof readHertzBeatBindings;
-    managedEnabled?: typeof managedDatabasesEnabled;
+    readConnection?: () => HertzBeatConnection | undefined;
+    readStaticBindings?: () => readonly HertzBeatBinding[];
     getPool?: typeof dbConnection.getPool;
   } = {},
 ): Promise<Map<string, BindingState> | null> {
@@ -945,11 +943,12 @@ export async function readHertzBeatBindingStates(
     const connection = deps.readConnection();
     if (!connection) return null;
     sourceId = connection.sourceId;
+    dbMode = !deps.readStaticBindings;
   } else {
     const runtime = await hertzBeatRuntime.resolve();
     if (!runtime) return null;
     sourceId = runtime.sourceId;
-    dbMode = runtime.mode === 'db';
+    dbMode = true;
   }
 
   const keys = [...new Set(refs.map(ref => `${ref.type}:${ref.id}`))];
@@ -989,35 +988,12 @@ export async function readHertzBeatBindingStates(
     }
   }
 
-  const staticBindings = (deps.readStaticBindings ?? readHertzBeatBindings)()
+  const staticBindings = (deps.readStaticBindings ?? (() => []))()
     .filter(binding => binding.sourceId === sourceId);
   for (const binding of staticBindings) {
     const type: ResourceType = binding.resourceKind === 'network-device' ? 'network_device' : binding.resourceKind;
     const key = `${type}:${binding.resourceId}`;
     if (map.has(key)) map.set(key, 'bound');
-  }
-
-  const instanceIds = [...new Set(refs.filter(ref => ref.type === 'instance').map(ref => ref.id))];
-  if (instanceIds.length > 0 && (deps.managedEnabled ?? managedDatabasesEnabled)()) {
-    const pool = (deps.getPool ?? (() => dbConnection.getPool()))();
-    if (!pool) return null;
-    try {
-      const placeholders = instanceIds.map(() => '?').join(',');
-      const [rows] = await pool.execute<any[]>(
-        `SELECT instance_id, state, binding FROM hertzbeat_managed_monitors WHERE source_id = ? AND instance_id IN (${placeholders})`,
-        [sourceId, ...instanceIds],
-      );
-      for (const row of rows) {
-        const key = `instance:${Number(row.instance_id)}`;
-        if (!map.has(key)) continue;
-        if (row.state === 'active' && row.binding) map.set(key, 'bound');
-        else if (row.state === 'retiring' || row.state === 'retired') map.set(key, 'stopped');
-        else if (row.state === 'active' && !row.binding) map.set(key, 'unknown');
-        else map.set(key, 'unbound');
-      }
-    } catch {
-      return null;
-    }
   }
   return map;
 }

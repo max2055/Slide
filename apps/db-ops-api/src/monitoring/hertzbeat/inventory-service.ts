@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
+import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { auditLogManager } from '../../audit/audit-log.js';
 import type { ActorContext } from '../../auth/actor-context.js';
 import { hasInstanceAccess, hasUnrestrictedInstanceAccess } from '../../auth/require-instance-access.js';
@@ -40,14 +40,11 @@ import {
   type AdoptableMonitorInfo,
 } from './app-profiles.js';
 import {
-  readHertzBeatBindings,
   unbracketHost,
-  type HertzBeatBinding,
   type HertzBeatMetricApp,
   type HertzBeatResourceKind,
 } from './bindings.js';
 import type { HertzBeatClient, HertzBeatMonitorParam, HertzBeatResult } from './client.js';
-import { digest, readAlertRuleBindings } from './events-source.js';
 import { hertzBeatRuntime, type ActiveHertzBeatRuntime, type HertzBeatRuntimeManager, type HertzBeatSyncStatus } from './runtime.js';
 
 export const HERTZBEAT_OVERRIDE_FIELDS = [
@@ -259,47 +256,6 @@ function parseAlertRuleMonitorIds(env: NodeJS.ProcessEnv): { ok: true; ids: Set<
   }
 }
 
-function computeAlertBindingKey(sourceId: string, ruleId: number, metricId: string, verifiedFromMs: number, binding: HertzBeatBinding): Buffer {
-  const identity = [
-    sourceId, ruleId, binding.monitorId, metricId, verifiedFromMs,
-    binding.app, binding.monitorInstance, binding.monitorHost, binding.monitorPort,
-    binding.managed ? null : binding.monitorRevision,
-    binding.historyFromMs && binding.managed ? binding.historyFromMs : binding.verifiedFromMs,
-    binding.resourceKind, binding.resourceId, binding.resourceHost, binding.resourcePort,
-    binding.database ?? null,
-  ];
-  return digest(identity);
-}
-
-async function migrateLegacyAlertBindingKeys(
-  conn: PoolConnection,
-  sourceId: string,
-  newBinding: HertzBeatBinding,
-  env: NodeJS.ProcessEnv,
-): Promise<void> {
-  if (!env.SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS || !env.SLIDE_HERTZBEAT_BINDINGS) return;
-  const legacyBindings = readHertzBeatBindings(env).filter(
-    (b) => b.sourceId === sourceId && b.monitorId === newBinding.monitorId,
-  );
-  if (!legacyBindings.length) return;
-  let legacyRules;
-  try {
-    legacyRules = readAlertRuleBindings(sourceId, legacyBindings, env);
-  } catch {
-    return;
-  }
-  for (const rule of legacyRules) {
-    if (rule.binding.resourceKind === 'platform' || rule.binding.monitorId !== newBinding.monitorId) continue;
-    const oldKey = rule.key;
-    const newKey = computeAlertBindingKey(sourceId, rule.ruleId, rule.metricId, rule.verifiedFromMs, newBinding);
-    if (oldKey.equals(newKey)) continue;
-    await conn.execute(
-      'UPDATE hertzbeat_alert_occurrences SET binding_key = ? WHERE source_id = ? AND binding_key = ?',
-      [newKey, sourceId, oldKey],
-    );
-  }
-}
-
 export class ManagedInventoryService {
   readonly mutex = new AsyncKeyMutex();
 
@@ -479,6 +435,7 @@ export class ManagedInventoryService {
           labels: { slide_owner: ownerKey },
         },
         params,
+        detected: false,
       }, ownerKey, monitorName);
       if (created.kind !== 'found') {
         const code = resultErrorCode(created);
@@ -540,7 +497,8 @@ export class ManagedInventoryService {
       await this.setSyncColumns(pool, kind, id, { syncStatus: 'sync_failed', lastError: code, expectedMonitorId: monitorId });
       return { synced: false, syncStatus: 'sync_failed', monitorId, warning: code };
     }
-    const mergedParams = mergeMonitorParams(detail.params, desiredParams, { updateSecrets, clearFields });
+    const mergedParams = mergeMonitorParams(detail.params, desiredParams, { updateSecrets, clearFields })
+      .map((param) => (param.monitorId === undefined ? { ...param, monitorId } : param));
     const instanceChanged = detail.monitor.instance !== instance;
     const updated = await client.updateMonitor({
       monitor: {
@@ -1587,24 +1545,6 @@ export class ManagedInventoryService {
           );
         }
 
-        const newBinding: HertzBeatBinding = {
-          sourceId: runtime.sourceId,
-          resourceKind: info.resourceKind,
-          resourceId,
-          resourceHost: finalSlideHost,
-          resourcePort: finalSlidePort,
-          app: info.app,
-          monitorId: info.monitorId,
-          monitorRevision: '1970-01-01T00:00:00Z',
-          verifiedFromMs: 1,
-          historyFromMs: 1,
-          monitorHost: info.host,
-          monitorPort: info.port,
-          monitorInstance,
-          ...(boundDatabase && ['mysql', 'postgresql', 'oracle'].includes(info.app) ? { database: boundDatabase } : {}),
-          managed: true,
-        };
-        await migrateLegacyAlertBindingKeys(conn, runtime.sourceId, newBinding, this.envProvider());
         await conn.commit();
 
         await auditLogManager.logConfigChange({

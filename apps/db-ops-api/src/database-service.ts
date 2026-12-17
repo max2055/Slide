@@ -1,4 +1,4 @@
-import { managedPostgresEnabled, isManagedMysqlEndpoint } from './monitoring/hertzbeat/managed-bindings.js';
+import { isManagedMysqlEndpoint } from './monitoring/hertzbeat/database-snapshots.js';
 import { instanceAccessLifecycle, cleanupDeadline } from './resources/instance-access-lifecycle.js';
 /**
  * 数据库服务模块 - 真实的数据库连接和数据采集
@@ -358,7 +358,6 @@ class DatabaseService {
   ): Promise<boolean> {
     if (this.persistentConnectionsDisabled) return false;
     const dbType = config.db_type || 'mysql';
-    if (!this.onDemandMode && dbType === 'postgresql' && managedPostgresEnabled()) return false;
     let candidate: Partial<DatabaseConnection> | undefined;
     try {
       const target = await authorizeDatabaseTarget(

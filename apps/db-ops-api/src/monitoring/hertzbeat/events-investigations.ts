@@ -1,5 +1,4 @@
 import { databaseMonitoringApp } from './database-snapshots.js';
-import { managedPostgresEnabled } from './managed-bindings.js';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { actorContextService, type ActorContext } from '../../auth/actor-context.js';
 import { InvestigationAuthorization } from '../../investigations/authorization.js';
@@ -225,7 +224,7 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
       const hasMysqlMember = memberApps.has('mysql');
       const hasManagedPgRule = current.members.some(({ rule }) =>
         rule.binding.app === 'postgresql' && 'managed' in rule.binding && rule.binding.managed === true);
-      const hasPgMember = memberApps.has('postgresql') && (managedPostgresEnabled() || primaryApp === 'postgresql' || hasManagedPgRule);
+      const hasPgMember = memberApps.has('postgresql') && (primaryApp === 'postgresql' || hasManagedPgRule);
       // Order-invariant profile selection (§7.1): any new HertzBeat investigation
       // involving MySQL (single-MySQL or mixed MySQL+PostgreSQL in any order)
       // selects v5 so extended lock-wait/transaction diagnostics are reachable

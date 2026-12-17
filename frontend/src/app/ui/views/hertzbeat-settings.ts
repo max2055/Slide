@@ -305,9 +305,6 @@ export class HertzbeatSettingsPage extends LitElement {
     if (this.saved.enabled && this.saved.apiOrigin) {
       return html`<app-badge variant="ok">已启用（数据库配置）</app-badge>`;
     }
-    if (this.saved.legacyEnvActive) {
-      return html`<app-badge variant="warn">过渡中（沿用 .env）</app-badge>`;
-    }
     return html`<app-badge variant="muted">未启用</app-badge>`;
   }
 
@@ -354,12 +351,6 @@ export class HertzbeatSettingsPage extends LitElement {
             @click=${() => void this.load()}
           >刷新</button>
         </div>
-
-        ${this.saved?.legacyEnvActive ? html`
-          <div class="banner" role="note">
-            当前检测到环境变量中的旧版 <code>SLIDE_HERTZBEAT_*</code> 过渡配置。此处保存后会加密写入平台数据库（<code>system_config</code>）并立即生效，可在「测试连接」中先完成校验；完成资源导入后即可移除旧环境变量。
-          </div>
-        ` : nothing}
 
         ${!this.editable && this.permissions !== null ? html`
           <div class="banner" role="note">当前账号仅具查看权限（需要 <code>config:manage</code> 或管理员权限才能修改或测试连接）。</div>

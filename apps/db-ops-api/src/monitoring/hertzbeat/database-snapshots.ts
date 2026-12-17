@@ -2,28 +2,36 @@ import { ActorAuthenticationError, type ActorContext } from '../../auth/actor-co
 import { dbConnection } from '../../db-connection.js';
 import { openBoundMetrics } from './bound-metrics.js';
 import { HertzBeatAccessChanged } from './metrics.js';
-import { managedPostgresEnabled, managedMysql84Enabled, type ManagedDatabaseApp } from './managed-bindings.js';
-import { hertzBeatRuntime } from './runtime.js';
 import type { RowDataPacket } from 'mysql2/promise';
+
+export type ManagedDatabaseApp = 'postgresql' | 'mysql';
+
+export async function isManagedMysqlEndpoint(host: string, port: number): Promise<boolean> {
+  const pool = dbConnection.getPool();
+  if (!pool) throw new Error('PLATFORM_UNAVAILABLE');
+  const [[colRow]] = await pool.execute<RowDataPacket[]>(
+    `SELECT id FROM database_instances
+      WHERE db_type = 'mysql' AND lifecycle_state <> 'deleted' AND hertzbeat_sync_status <> 'none'
+        AND COALESCE(hertzbeat_monitor_host, host) = ? AND COALESCE(hertzbeat_monitor_port, port) = ?
+      LIMIT 1`,
+    [host, port],
+  );
+  return Boolean(colRow);
+}
 
 export async function databaseMonitoringApp(
   id: number, executor?: { execute(sql: string, values: unknown[]): Promise<unknown> }, activeOnly = false,
 ): Promise<ManagedDatabaseApp | undefined> {
   const pool = executor ?? dbConnection.getPool();
   if (!pool) throw new Error('PLATFORM_UNAVAILABLE');
-  const [[row]] = await pool.execute(`SELECT i.db_type, i.hertzbeat_sync_status, i.hertzbeat_monitor_id, m.instance_id AS managed, m.state AS monitor_state
-    FROM database_instances i LEFT JOIN hertzbeat_managed_monitors m ON m.instance_id=i.id WHERE i.id=?`, [id]) as [RowDataPacket[]];
+  const [[row]] = await pool.execute(
+    'SELECT db_type, hertzbeat_sync_status, hertzbeat_monitor_id FROM database_instances WHERE id=?',
+    [id],
+  ) as [RowDataPacket[]];
   const has188 = row?.hertzbeat_sync_status !== undefined && row.hertzbeat_sync_status !== 'none';
   const active188 = row?.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null;
-  if (row?.db_type === 'postgresql') {
-    if (activeOnly ? active188 : has188) return 'postgresql';
-    if (managedPostgresEnabled() && !(await hertzBeatRuntime.isDbSingleSourceActive().catch(() => false))) return 'postgresql';
-  }
-  if (row?.db_type === 'mysql') {
-    if (activeOnly ? active188 : has188) return 'mysql';
-    if (row.managed && (!activeOnly || (managedMysql84Enabled() && row.monitor_state === 'active'))
-      && !(await hertzBeatRuntime.isDbSingleSourceActive().catch(() => false))) return 'mysql';
-  }
+  if (row?.db_type === 'postgresql' && (activeOnly ? active188 : has188)) return 'postgresql';
+  if (row?.db_type === 'mysql' && (activeOnly ? active188 : has188)) return 'mysql';
 }
 
 export const databaseMonitoringOnly = async (id: number, executor?: Parameters<typeof databaseMonitoringApp>[1]) =>

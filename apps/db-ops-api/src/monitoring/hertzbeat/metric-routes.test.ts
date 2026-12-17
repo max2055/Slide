@@ -6,7 +6,6 @@ import type { HertzBeatBinding } from './bindings.js';
 import { registerHertzBeatMetricRoutes } from './routes.js';
 import type { HertzBeatEventOptions } from './events-sync.js';
 import { registerHertzBeatMonitoringSummary } from './monitoring-summary.js';
-import { readHertzBeatConnection } from './transport.js';
 
 const sourceId = 'verified-fixture';
 const viewerOrigin = 'https://viewer.test';
@@ -73,10 +72,7 @@ function fixture(sourceOverride = sourceId, eventOptions?: HertzBeatEventOptions
   const app = Fastify();
   appFixtures.push(app);
   const grant = { valid: true, available: true, scoped: true, permissions: ['instance:view', 'servers:view', 'network_devices:view'] };
-  const connection = readHertzBeatConnection({
-    SLIDE_HERTZBEAT_SOURCE_ID: sourceOverride, SLIDE_HERTZBEAT_VIEWER_ORIGIN: viewerOrigin,
-    SLIDE_HERTZBEAT_READ_ORIGIN: readOrigin, SLIDE_HERTZBEAT_READ_TOKEN: token,
-  });
+  const connection = { sourceId: sourceOverride, viewerOrigin, origin: readOrigin, token: () => token };
   const catalogRevision = 'a'.repeat(64);
   const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async (_url, options) => {
     const { operation, args } = JSON.parse(String(options?.body));

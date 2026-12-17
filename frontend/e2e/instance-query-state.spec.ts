@@ -1,7 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import Fastify from '../../apps/db-ops-api/node_modules/fastify/fastify.js';
 import mysql from '../../apps/db-ops-api/node_modules/mysql2/promise.js';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -13,6 +13,8 @@ import { createVerifyToken } from '../../apps/db-ops-api/src/auth-middleware.js'
 import { requirePermission } from '../../apps/db-ops-api/src/auth/require-permission.js';
 import { requireInstanceAccess } from '../../apps/db-ops-api/src/auth/require-instance-access.js';
 import { MigrationRunner } from '../../apps/db-ops-api/src/migrations/runner.js';
+import { hertzBeatConfigService } from '../../apps/db-ops-api/src/monitoring/hertzbeat/config-service.js';
+import { hertzBeatRuntime } from '../../apps/db-ops-api/src/monitoring/hertzbeat/runtime.js';
 import { desktopViewport, includeLayoutMatrix, scopeBaseline } from './fixtures/browser-scope.ts';
 
 // Uses an explicitly isolated MySQL fixture for platform permissions and a loopback HertzBeat reader for snapshots.
@@ -27,7 +29,6 @@ const sourceId = 'hb-edge-query-qual';
 const monitorId = 9910;
 const monitorRevision = '2026-12-10T00:00:00Z';
 const verifiedFromMs = 1_700_000_000_000;
-const catalogRevision = 'a'.repeat(64);
 const savedEnv: Record<string, string | undefined> = {};
 
 const workloadRankGroup = {
@@ -67,12 +68,16 @@ test.beforeAll(async () => {
   await pool.query("INSERT INTO roles (id,name) VALUES (991,'max163-readonly')");
   await pool.query("INSERT INTO role_permissions (role_id,permission_id) SELECT 991,id FROM permissions WHERE code='instance:view'");
   await pool.query('INSERT INTO user_roles (user_id,role_id) VALUES (991,991)');
-  await pool.query("INSERT INTO database_instances (id,name,db_type,host,port,username,password_encrypted,status,lifecycle_state) VALUES (991,'MAX-163 隔离 MySQL','mysql','fixture.invalid',3306,'fixture','unused','active','available')");
+  await pool.query(
+    `INSERT INTO database_instances (id,name,db_type,host,port,username,password_encrypted,status,lifecycle_state,hertzbeat_monitor_id,hertzbeat_app,hertzbeat_sync_status,hertzbeat_bound_at_ms)
+     VALUES (991,'MAX-163 隔离 MySQL','mysql','fixture.invalid',3306,'fixture','unused','active','available',?,'mysql','synced',?)`,
+    [monitorId, verifiedFromMs],
+  );
   await pool.query("INSERT INTO instance_permissions (user_id,instance_id,access_level) VALUES (991,991,'read-only')");
 
   const monitorDetail = {
     monitor: {
-      id: monitorId, app: 'mysql', instance: 'fixture.invalid:3306', status: 1,
+      id: monitorId, app: 'mysql', name: 'fixture-mysql-monitor', instance: 'fixture.invalid:3306', status: 1,
       scheduleType: 'interval', intervals: 30, gmtCreate: monitorRevision, gmtUpdate: monitorRevision,
       jobId: 1001 * 4096, scrape: 'static', type: 0,
     },
@@ -83,92 +88,65 @@ test.beforeAll(async () => {
   };
 
   hertzBeatReader = createHttpServer((req, res) => {
-    if (req.method !== 'POST' || req.url !== '/v1/read' || req.headers.authorization !== `Bearer ${readerToken}`) {
+    if (req.method !== 'GET' || req.headers.authorization !== `Bearer ${readerToken}`) {
       res.writeHead(401, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'UNAUTHORIZED' }));
+      res.end(JSON.stringify({ code: 401, msg: 'UNAUTHORIZED' }));
       return;
     }
-    const chunks: Buffer[] = [];
-    req.on('data', chunk => chunks.push(chunk));
-    req.on('end', () => {
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
-        sourceId?: string; operation?: string; args?: { monitorId?: number; group?: string };
-      };
-      if (body.sourceId !== sourceId) {
-        res.writeHead(403, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: 'SOURCE_MISMATCH' }));
-        return;
-      }
-      const now = Date.now();
-      let data: unknown;
-      if (body.operation === 'monitor') {
-        data = monitorDetail;
-      } else if (body.operation === 'displayCatalog') {
-        data = {
-          catalogRevision,
-          monitor: monitorDetail.monitor,
-          summary: { id: monitorId, name: 'fixture-mysql-monitor', intervalSeconds: 30, status: 'up' },
-          data: [workloadRankGroup, sessionSnapshotGroup],
-        };
-      } else if (body.operation === 'latestGroup') {
-        if (body.args?.group === 'workload-rank') {
-          const time = topSqlMode === 'stale' ? now - 600_000 : now - 1_000;
-          const rows = topSqlMode === 'populated'
-            ? [{ dimension: sampleDigest, values: [sampleDigest, 12, 42.5, 510] }]
-            : topSqlMode === 'unavailable'
-              ? [{ dimension: 'unavailable', values: ['unavailable', 0, 0, 0] }]
-              : [{ dimension: 'none', values: ['none', 0, 0, 0] }];
-          data = {
-            catalogRevision,
-            monitor: monitorDetail.monitor,
-            data: { group: workloadRankGroup, sample: { id: monitorId, app: 'mysql', metrics: 'workload_rank', time, rows } },
-          };
-        } else if (body.args?.group === 'session-snapshot') {
-          const time = sessionMode === 'stale' ? now - 600_000 : now - 1_000;
-          const rows = sessionMode === 'populated'
-            ? [{ dimension: '4201', values: ['4201', 'orders_db', 'active', 'wait/io/table/sql/handler', 3.4] }]
-            : sessionMode === 'unavailable'
-              ? [{ dimension: 'unavailable', values: ['unavailable', '', '', '', 0] }]
-              : [{ dimension: 'none', values: ['none', '', '', '', 0] }];
-          data = {
-            catalogRevision,
-            monitor: monitorDetail.monitor,
-            data: { group: sessionSnapshotGroup, sample: { id: monitorId, app: 'mysql', metrics: 'session_snapshot', time, rows } },
-          };
-        }
-      }
+    const now = Date.now();
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    const send = (data: unknown) => {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ data }));
-    });
+      res.end(JSON.stringify({ code: 0, msg: 'success', data }));
+    };
+    if (pathname === `/api/monitor/${monitorId}`) {
+      return send(monitorDetail);
+    }
+    if (pathname === `/api/monitor/${monitorId}/metrics/workload_rank`) {
+      const time = topSqlMode === 'stale' ? now - 600_000 : now - 1_000;
+      const rows = topSqlMode === 'populated'
+        ? [{ dimension: sampleDigest, values: [sampleDigest, 12, 42.5, 510] }]
+        : topSqlMode === 'unavailable'
+          ? [{ dimension: 'unavailable', values: ['unavailable', 0, 0, 0] }]
+          : [{ dimension: 'none', values: ['none', 0, 0, 0] }];
+      return send({
+        id: monitorId, app: 'mysql', metrics: 'workload_rank', time,
+        fields: workloadRankGroup.columns.map(c => ({ name: c.name, type: c.type, label: c.dimension, unit: c.unit })),
+        valueRows: rows.map(r => ({ labels: { statement_id: r.dimension }, values: r.values.map(v => ({ origin: String(v) })) })),
+      });
+    }
+    if (pathname === `/api/monitor/${monitorId}/metrics/session_snapshot`) {
+      const time = sessionMode === 'stale' ? now - 600_000 : now - 1_000;
+      const rows = sessionMode === 'populated'
+        ? [{ dimension: '4201', values: ['4201', 'orders_db', 'active', 'wait/io/table/sql/handler', 3.4] }]
+        : sessionMode === 'unavailable'
+          ? [{ dimension: 'unavailable', values: ['unavailable', '', '', '', 0] }]
+          : [{ dimension: 'none', values: ['none', '', '', '', 0] }];
+      return send({
+        id: monitorId, app: 'mysql', metrics: 'session_snapshot', time,
+        fields: sessionSnapshotGroup.columns.map(c => ({ name: c.name, type: c.type, label: c.dimension, unit: c.unit })),
+        valueRows: rows.map(r => ({ labels: { session_id: r.dimension }, values: r.values.map(v => ({ origin: String(v) })) })),
+      });
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ code: 3, msg: 'NOT_FOUND' }));
   });
   const readerPort = await new Promise<number>((resolvePort, rejectPort) => {
     hertzBeatReader.once('error', rejectPort);
     hertzBeatReader.listen(0, '127.0.0.1', () => resolvePort((hertzBeatReader.address() as any).port));
   });
 
-  const envUpdates = {
-    SLIDE_HERTZBEAT_SOURCE_ID: sourceId,
-    SLIDE_HERTZBEAT_READ_ORIGIN: `http://127.0.0.1:${readerPort}`,
-    SLIDE_HERTZBEAT_READ_TOKEN: readerToken,
-    SLIDE_HERTZBEAT_BINDINGS: JSON.stringify([{
-      sourceId,
-      resourceKind: 'instance',
-      resourceId: 991,
-      resourceHost: 'fixture.invalid',
-      resourcePort: 3306,
-      app: 'mysql',
-      monitorId,
-      monitorHost: 'fixture.invalid',
-      monitorPort: 3306,
-      monitorInstance: 'fixture.invalid:3306',
-      monitorRevision,
-      verifiedFromMs,
-    }]),
-  };
-  for (const [key, value] of Object.entries(envUpdates)) {
-    savedEnv[key] = process.env[key];
-    process.env[key] = value;
+  savedEnv.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY;
+  if (!process.env.ENCRYPTION_KEY) {
+    process.env.ENCRYPTION_KEY = randomBytes(32).toString('base64');
   }
+  await hertzBeatConfigService.save({
+    enabled: true,
+    sourceId,
+    apiOrigin: `http://127.0.0.1:${readerPort}`,
+    authMode: 'token',
+    token: readerToken,
+  }, 991);
 
   const contexts = new ActorContextService(() => pool as any), secret = randomUUID();
   token = signAccessToken(await contexts.loadActiveActor(991), secret);
@@ -190,6 +168,8 @@ test.beforeAll(async () => {
   await mkdir(output, { recursive: true });
 });
 test.afterAll(async () => {
+  hertzBeatConfigService.invalidate();
+  hertzBeatRuntime.invalidate();
   for (const [key, value] of Object.entries(savedEnv)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;

@@ -10,9 +10,7 @@ import { resolveEffectiveTargetDatabase } from './src/security/sql-target-bindin
 import { recordSshTrustRequest } from './src/security/ssh-trust-audit.js';
 import { SystemEventWorkflow } from './src/investigations/system-event-workflow.js';
 import { registerResourceIdentityRoutes } from './src/resources/resource-identity-routes.js';
-import { managedDatabasesEnabled, managedPostgresEnabled, managedMysql84Enabled, isManagedMonitor } from './src/monitoring/hertzbeat/managed-bindings.js';
 import { databaseMonitoringOnly } from './src/monitoring/hertzbeat/database-snapshots.js';
-import { registerManagedDatabases } from './src/monitoring/hertzbeat/managed-routes.js';
 import { registerHertzBeatMetricRoutes } from './src/monitoring/hertzbeat/routes.js';
 import { registerHertzBeatConfigRoutes } from './src/monitoring/hertzbeat/config-routes.js';
 import { registerHertzBeatInventoryRoutes } from './src/monitoring/hertzbeat/inventory-routes.js';
@@ -23,14 +21,12 @@ import {
   type SyncOutcome,
 } from './src/monitoring/hertzbeat/inventory-service.js';
 import { hertzBeatRuntime } from './src/monitoring/hertzbeat/runtime.js';
-import { readHertzBeatBindings } from './src/monitoring/hertzbeat/bindings.js';
 import { registerHertzBeatEventRoutes } from './src/monitoring/hertzbeat/events-routes.js';
 import { registerAlertListRoute } from './src/alert-list-route.js';
 import { registerArchivedEventCutoverRoutes, registerEventReadRoutes } from './src/alert-event-access.js';
 import { readHertzBeatReceiptConfig, registerHertzBeatReceiptIngest } from './src/monitoring/hertzbeat/delivery-receipts.js';
 import { SLIDE_MONITORING_CUTOVER } from './src/monitoring/hertzbeat/cutover.js';
 import { createDynamicHertzBeatEventSync, type HertzBeatEventOptions } from './src/monitoring/hertzbeat/events-sync.js';
-import { createHertzBeatReader, readHertzBeatConnection, readOrigin } from './src/monitoring/hertzbeat/transport.js';
 import { eventPollIntervalMs } from './src/monitoring/hertzbeat/events-source.js';
 import { deliveryStore } from './src/workflows/delivery-store.js';
 import { registerMaintenanceRoutes } from './src/maintenance-routes.js';
@@ -312,15 +308,6 @@ async function start() {
     await controlPool.query('SELECT id, state, lease_owner, lease_expires_at FROM workflow_jobs LIMIT 0');
     return true;
   };
-  const hertzBeatConnection = readHertzBeatConnection();
-  if (managedDatabasesEnabled() && !hertzBeatConnection && !(await hertzBeatRuntime.isDbSingleSourceActive())) throw new Error('HERTZBEAT_MONITORING_SOURCE_REQUIRED');
-  const hertzBeatEventOptions = hertzBeatConnection && {
-    sourceId: hertzBeatConnection.sourceId,
-    reader: createHertzBeatReader(hertzBeatConnection),
-    bindings: readHertzBeatBindings(),
-    sourceUiOrigin: readOrigin(process.env.SLIDE_HERTZBEAT_ADMIN_UI_ORIGIN, false),
-    pool: () => dbConnection.getPool(),
-  };
   const resolveHertzBeatEventOptions = async (signal?: AbortSignal): Promise<HertzBeatEventOptions | undefined> => {
     const runtime = await hertzBeatRuntime.resolve();
     if (!runtime) return undefined;
@@ -479,8 +466,7 @@ async function start() {
   await registerAgentSecurityRoutes(fastify, verifyToken);
   await registerNetworkDeviceRoutes(fastify, verifyToken);
   const readHertzBeatOverview = registerHertzBeatMetricRoutes(fastify, verifyToken, {
-    connection: hertzBeatConnection,
-    eventOptions: hertzBeatEventOptions,
+    connection: undefined,
     resolveRuntime: () => hertzBeatRuntime.resolve(),
     onConfigChange: (listener) => hertzBeatRuntime.onChange(listener),
     poolProvider: () => dbConnection.getPool(),
@@ -844,7 +830,6 @@ async function start() {
     }
   });
 
-  registerManagedDatabases(fastify, verifyToken, hertzBeatConnection);
   await registerInstanceListRoutes(fastify, verifyToken);
   await registerInstanceQueryRoutes(fastify, verifyToken);
   await registerQueryAnalysisRoutes(fastify, verifyToken);
@@ -1373,16 +1358,11 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const bodyError = warnUnknown(data, ['name','environment','db_type','host','port','username','password','database_name','max_connections','connection_timeout_ms','description','tags','created_by','hertzbeat_collection_interval','hertzbeat_monitor_host','hertzbeat_monitor_port'], 'POST /api/database/instances');
       if (bodyError) return reply.code(400).send(bodyError);
       const { stripped, overrides } = extractMonitorOverrides(data);
-      const dbSingleSource = await hertzBeatRuntime.isDbSingleSourceActive().catch(() => false);
-      if (!dbSingleSource) {
-        if (managedPostgresEnabled() && stripped.db_type === 'postgresql') return reply.code(409).send({ error: 'MANAGED_POSTGRES_CREATE_REQUIRED' });
-        if (managedMysql84Enabled() && stripped.db_type === 'mysql') return reply.code(409).send({ error: 'MANAGED_MONITOR_CREATE_REQUIRED' });
-      }
       if (overrides.monitorHost) {
         const port = overrides.monitorPort ?? Number(stripped.port ?? 3306);
         await managedInventoryService.assertMonitorHostAllowed('instance', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 3306, typeof stripped.db_type === 'string' ? stripped.db_type : undefined);
       }
-      const result = await instanceDatabaseService.createInstance(stripped as any, undefined, { allowManagedMysql: dbSingleSource });
+      const result = await instanceDatabaseService.createInstance(stripped as any);
       if (result.success) {
         const sync = await managedInventoryService.syncInstanceCreate(result.instanceId!, overrides).catch((): SyncOutcome => ({ synced: false, syncStatus: 'none' }));
         return reply.send({ id: result.instanceId, message: '创建成功', ...(sync.syncStatus !== 'none' || sync.warning ? { hertzbeat: sync } : {}) });
@@ -1454,9 +1434,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const query = (request.query ?? {}) as { deleteRemote?: string; forceLocal?: string };
       const deleteRemote = query.deleteRemote !== 'false';
       const forceLocal = query.forceLocal === 'true';
-      if (await isManagedMonitor(instId) && !(await hertzBeatRuntime.isDbSingleSourceActive().catch(() => false))) {
-        return reply.code(409).send({ error: 'MANAGED_MONITOR_RETIRE_REQUIRED', lifecycle_state: 'deleting' });
-      }
       const result = await managedInventoryService.deleteInstance(
         instId,
         { deleteRemote, forceLocal },

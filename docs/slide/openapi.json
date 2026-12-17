@@ -4103,12 +4103,6 @@
           "managedInventory": {
             "type": "boolean"
           },
-          "managedMysql84": {
-            "type": "boolean"
-          },
-          "managedPostgres": {
-            "type": "boolean"
-          },
           "uiOrigin": {
             "type": "string"
           }

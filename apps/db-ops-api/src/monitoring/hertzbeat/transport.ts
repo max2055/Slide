@@ -52,15 +52,6 @@ export function credential(env: NodeJS.ProcessEnv, name: string): () => string {
   };
 }
 
-export function readHertzBeatConnection(env: NodeJS.ProcessEnv = process.env): HertzBeatConnection | undefined {
-  const sourceId = env.SLIDE_HERTZBEAT_SOURCE_ID;
-  const origin = readOrigin(env.SLIDE_HERTZBEAT_READ_ORIGIN);
-  const viewerOrigin = readOrigin(env.SLIDE_HERTZBEAT_VIEWER_ORIGIN, true);
-  if (!sourceId || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/u.test(sourceId) || !origin || origin === viewerOrigin
-    || !(env.SLIDE_HERTZBEAT_READ_TOKEN_FILE || env.SLIDE_HERTZBEAT_READ_TOKEN)) return;
-  return { sourceId, viewerOrigin, origin, token: credential(env, 'SLIDE_HERTZBEAT_READ_TOKEN') };
-}
-
 export function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('HERTZBEAT_RESPONSE_INVALID');
   return value as Record<string, unknown>;

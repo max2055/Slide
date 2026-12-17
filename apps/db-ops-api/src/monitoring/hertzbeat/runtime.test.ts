@@ -51,13 +51,10 @@ describe('HertzBeatRuntimeManager', () => {
     expect(await mgr.isDbSingleSourceActive()).toBe(true);
   });
 
-  it('falls back to legacy .env only when no DB row exists', async () => {
+  it('returns null when no DB row exists even if legacy .env variables are present', async () => {
     const cfg = makeConfigService({ stored: null });
     const mgr = new HertzBeatRuntimeManager(cfg.service, () => null, () => legacyEnv);
-    const rt = await mgr.resolve();
-    expect(rt?.mode).toBe('legacy');
-    expect(rt?.sourceId).toBe('legacy-src');
-    expect(rt?.viewerOrigin).toBe('https://hb.example.internal');
+    expect(await mgr.resolve()).toBeNull();
     expect(await mgr.inspectConfigState()).toBe('absent');
     expect(await mgr.isDbSingleSourceActive()).toBe(false);
   });
