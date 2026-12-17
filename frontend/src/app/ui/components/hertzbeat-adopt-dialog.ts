@@ -65,11 +65,12 @@ export class HertzbeatAdoptDialog extends LitElement {
   @state() private host = '';
   @state() private port = '';
   @state() private environment: 'development' | 'testing' | 'staging' | 'production' = 'production';
-  @state() private vendor: 'huawei' | 'cisco' = 'huawei';
+  @state() private vendor: '' | 'huawei' | 'cisco' = '';
   @state() private submitting = false;
   @state() private submitError = '';
 
   private requestSeq = 0;
+  private abortController: AbortController | null = null;
 
   static override styles = [sharedFieldStyles, sharedBtnStyles, css`
     .toolbar {
@@ -207,9 +208,24 @@ export class HertzbeatAdoptDialog extends LitElement {
     }
   `];
 
+  override disconnectedCallback(): void {
+    this.requestSeq++;
+    this.abortController?.abort();
+    this.abortController = null;
+    super.disconnectedCallback();
+  }
+
   override willUpdate(changed: Map<string, unknown>): void {
     if (changed.has('open') && this.open && !changed.get('open')) {
       this.includePaused = false;
+      this.submitError = '';
+      this.selectedMonitorId = null;
+      void this.loadUnclaimed();
+    } else if (changed.has('open') && !this.open && changed.get('open')) {
+      this.requestSeq++;
+      this.abortController?.abort();
+      this.abortController = null;
+    } else if (changed.has('resourceKind') && this.open) {
       this.submitError = '';
       this.selectedMonitorId = null;
       void this.loadUnclaimed();
@@ -226,11 +242,12 @@ export class HertzbeatAdoptDialog extends LitElement {
     this.name = item.name || `${item.app}-${item.monitorId}`;
     this.host = '';
     this.port = '';
-    this.vendor = 'huawei';
+    this.vendor = item.app === 'huawei_switch' ? 'huawei' : '';
     const compatible = this.compatibleExistingResources(item);
-    if (item.candidates.length > 0) {
+    const matchingCandidate = item.candidates.find((c) => compatible.some((res) => res.id === c.id));
+    if (matchingCandidate) {
       this.mode = 'link';
-      this.targetResourceId = String(item.candidates[0].id);
+      this.targetResourceId = String(matchingCandidate.id);
     } else if (compatible.length > 0 && this.mode === 'link') {
       this.targetResourceId = String(compatible[0].id);
     } else {
@@ -243,21 +260,34 @@ export class HertzbeatAdoptDialog extends LitElement {
     const candidateIds = new Set(item.candidates.map((c) => c.id));
     const expectedDbType = this.resourceKind === 'instance' ? dbTypeForApp(item.app) : null;
     const expectedVendor = this.resourceKind === 'network-device' && item.app === 'huawei_switch' ? 'huawei' : null;
-    return this.existingResources
-      .filter((res) => !res.bound)
-      .filter((res) => !expectedDbType || !res.dbType || res.dbType === expectedDbType)
-      .filter((res) => !expectedVendor || !res.vendor || res.vendor === expectedVendor)
-      .sort((a, b) => Number(candidateIds.has(b.id)) - Number(candidateIds.has(a.id)));
+    const byId = new Map<number, AdoptExistingResource>();
+    for (const res of this.existingResources) {
+      if (res.bound) continue;
+      if (expectedDbType && res.dbType && res.dbType !== expectedDbType) continue;
+      if (expectedVendor && res.vendor && res.vendor !== expectedVendor) continue;
+      byId.set(res.id, res);
+    }
+    for (const c of item.candidates) {
+      if (!byId.has(c.id)) {
+        byId.set(c.id, { id: c.id, name: c.name, host: c.host, port: c.port, bound: false });
+      }
+    }
+    return [...byId.values()].sort((a, b) => Number(candidateIds.has(b.id)) - Number(candidateIds.has(a.id)));
   }
 
   private async loadUnclaimed(): Promise<void> {
+    this.abortController?.abort();
+    const controller = new AbortController();
+    this.abortController = controller;
     const seq = ++this.requestSeq;
     this.loading = true;
     this.loadError = '';
     try {
-      const response = await authFetch(`/api/monitoring/hertzbeat/unclaimed?includePaused=${this.includePaused ? 'true' : 'false'}`);
+      const response = await authFetch(`/api/monitoring/hertzbeat/unclaimed?includePaused=${this.includePaused ? 'true' : 'false'}`, {
+        signal: controller.signal,
+      });
       const body = await response.json().catch(() => null) as { items?: unknown; error?: string } | null;
-      if (seq !== this.requestSeq) return;
+      if (seq !== this.requestSeq || !this.open) return;
       if (!response.ok || !body || !Array.isArray(body.items)) {
         this.loadError = formatHertzBeatSyncError(body?.error, '读取未认领监控任务失败');
         this.items = [];
@@ -267,12 +297,20 @@ export class HertzbeatAdoptDialog extends LitElement {
       this.items = filtered;
       if (filtered.length > 0) {
         const keep = filtered.find((item) => item.monitorId === this.selectedMonitorId);
-        this.selectItem(keep ?? filtered[0]);
+        if (!keep) {
+          this.selectItem(filtered[0]);
+        } else {
+          // Preserve user-typed create fields; only repair targetResourceId if no longer in options.
+          const compatible = this.compatibleExistingResources(keep);
+          if (this.mode === 'link' && !compatible.some((r) => String(r.id) === this.targetResourceId)) {
+            this.targetResourceId = compatible[0] ? String(compatible[0].id) : '';
+          }
+        }
       } else {
         this.selectedMonitorId = null;
       }
     } catch {
-      if (seq !== this.requestSeq) return;
+      if (seq !== this.requestSeq || controller.signal.aborted) return;
       this.loadError = '无法读取 HertzBeat 未认领列表，请检查网络连接';
       this.items = [];
     } finally {
@@ -320,7 +358,13 @@ export class HertzbeatAdoptDialog extends LitElement {
         payload.port = parsedPort;
       }
       if (this.resourceKind === 'instance') payload.environment = this.environment;
-      if (this.resourceKind === 'network-device') payload.vendor = this.vendor;
+      if (this.resourceKind === 'network-device') {
+        if (this.vendor !== 'huawei' && this.vendor !== 'cisco') {
+          this.submitError = '请选择网络设备厂商（Huawei / Cisco）';
+          return;
+        }
+        payload.vendor = this.vendor;
+      }
     }
 
     this.submitting = true;
@@ -470,9 +514,10 @@ export class HertzbeatAdoptDialog extends LitElement {
                     ${this.resourceKind === 'network-device' ? html`
                       <app-form-field label="厂商" required>
                         <select aria-label="厂商" .value=${this.vendor} ?disabled=${this.submitting || selected.app === 'huawei_switch'}
-                          @change=${(e: Event) => { this.vendor = (e.target as HTMLSelectElement).value as 'huawei' | 'cisco'; }}>
-                          <option value="huawei">Huawei</option>
-                          <option value="cisco">Cisco</option>
+                          @change=${(e: Event) => { this.vendor = (e.target as HTMLSelectElement).value as '' | 'huawei' | 'cisco'; }}>
+                          ${selected.app !== 'huawei_switch' ? html`<option value="" ?selected=${this.vendor === ''}>请选择厂商</option>` : nothing}
+                          <option value="huawei" ?selected=${this.vendor === 'huawei'}>Huawei</option>
+                          <option value="cisco" ?selected=${this.vendor === 'cisco'}>Cisco</option>
                         </select>
                       </app-form-field>
                     ` : nothing}
@@ -512,7 +557,7 @@ export class HertzbeatAdoptDialog extends LitElement {
           <button
             type="button"
             class="btn-primary"
-            ?disabled=${this.submitting || this.loading || !selected || (this.mode === 'link' && !this.targetResourceId)}
+            ?disabled=${this.submitting || this.loading || !selected || (this.mode === 'link' && !this.targetResourceId) || (this.mode === 'create' && this.resourceKind === 'network-device' && !this.vendor)}
             @click=${() => void this.submit()}
           >${this.submitting ? '导入中…' : '确认导入'}</button>
         </div>

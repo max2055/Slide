@@ -112,6 +112,7 @@ export class HertzbeatKpiSummary extends LitElement {
   @state() private actionError = '';
 
   private requestSeq = 0;
+  private actionSeq = 0;
   private abortController: AbortController | null = null;
   private loadedKey = '';
   private queriedForProfile = false;
@@ -297,6 +298,7 @@ export class HertzbeatKpiSummary extends LitElement {
 
   override disconnectedCallback(): void {
     this.requestSeq++;
+    this.actionSeq++;
     this.abortController?.abort();
     this.abortController = null;
     super.disconnectedCallback();
@@ -307,17 +309,26 @@ export class HertzbeatKpiSummary extends LitElement {
       const nextKey = `${this.resourceKind}:${this.resourceId ?? ''}`;
       if (nextKey !== this.loadedKey) {
         this.loadedKey = nextKey;
+        this.actionSeq++;
         this.queriedForProfile = false;
+        this.loadState = this.resourceId ? 'loading' : 'idle';
+        this.loadError = '';
+        this.metrics = [];
+        this.monitor = null;
+        this.values = {};
+        this.querying = false;
+        this.actionBusy = '';
         this.actionError = '';
-        void this.loadProfile(true);
+        void this.loadProfile(true, true);
       }
     } else if (changed.has('active') && this.active && this.loadState === 'bound' && !this.queriedForProfile) {
-      void this.queryLatestMetrics(this.requestSeq, this.abortController?.signal, true);
+      void this.queryLatestMetrics(this.requestSeq, this.abortController?.signal, true, true);
     }
   }
 
   async refresh(refreshAccess = true): Promise<void> {
-    await this.loadProfile(refreshAccess);
+    if (!this.resolvedUiOrigin) this.capabilitiesFetched = false;
+    await this.loadProfile(refreshAccess, false);
   }
 
   private emitBinding(bound: boolean): void {
@@ -330,13 +341,13 @@ export class HertzbeatKpiSummary extends LitElement {
 
   private async ensureUiOrigin(seq: number, signal: AbortSignal): Promise<void> {
     if (safeHttpOrigin(this.uiOrigin) || this.resolvedUiOrigin || this.capabilitiesFetched) return;
-    this.capabilitiesFetched = true;
     const caps = await fetchHertzBeatCapabilities(signal);
-    if (seq !== this.requestSeq) return;
+    if (!caps.ok || seq !== this.requestSeq || signal.aborted) return;
+    this.capabilitiesFetched = true;
     this.resolvedUiOrigin = caps.uiOrigin;
   }
 
-  private async loadProfile(refreshAccess: boolean): Promise<void> {
+  private async loadProfile(refreshAccess: boolean, resetValues: boolean): Promise<void> {
     this.abortController?.abort();
     const id = this.resourceId;
     const kind = this.resourceKind;
@@ -346,11 +357,12 @@ export class HertzbeatKpiSummary extends LitElement {
       this.metrics = [];
       this.monitor = null;
       this.values = {};
+      this.querying = false;
       return;
     }
     const controller = new AbortController();
     this.abortController = controller;
-    if (this.loadState === 'idle') this.loadState = 'loading';
+    if (this.loadState === 'idle' || resetValues) this.loadState = 'loading';
     this.loadError = '';
     try {
       const response = await authFetch(`/api/resources/${kind}/${id}/hertzbeat/metrics`, {
@@ -389,8 +401,12 @@ export class HertzbeatKpiSummary extends LitElement {
         return;
       }
       const parsedMetrics: ProfileMetric[] = [];
+      const seenIds = new Set<string>();
       for (const entry of body.metrics) {
         if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.label !== 'string') continue;
+        // Skip native display catalog entries (not registered for operation:'latest' in metric-catalog.ts).
+        if (entry.id.startsWith('native.') || seenIds.has(entry.id)) continue;
+        seenIds.add(entry.id);
         parsedMetrics.push({
           id: entry.id,
           label: entry.label,
@@ -422,28 +438,36 @@ export class HertzbeatKpiSummary extends LitElement {
         void this.ensureUiOrigin(seq, controller.signal);
       }
       if (this.active) {
-        await this.queryLatestMetrics(seq, controller.signal, refreshAccess);
+        await this.queryLatestMetrics(seq, controller.signal, refreshAccess, resetValues);
       } else {
+        if (resetValues) this.values = {};
         this.queriedForProfile = false;
       }
     } catch {
       if (seq !== this.requestSeq || controller.signal.aborted) return;
       this.loadState = 'error';
       this.loadError = '无法连接 Slide 监控接口，请稍后重试';
+      this.querying = false;
     }
   }
 
-  private async queryLatestMetrics(seq: number, signal: AbortSignal | undefined, refreshAccess: boolean): Promise<void> {
+  private async queryLatestMetrics(seq: number, signal: AbortSignal | undefined, refreshAccess: boolean, resetValues: boolean): Promise<void> {
     const id = this.resourceId;
     const kind = this.resourceKind;
     if (!id || !this.metrics.length) {
       this.values = {};
+      this.querying = false;
       this.queriedForProfile = true;
       return;
     }
     this.querying = true;
     this.queriedForProfile = true;
-    const nextValues: Record<string, LatestMetricState> = { ...this.values };
+    const nextValues: Record<string, LatestMetricState> = {};
+    if (!resetValues) {
+      for (const metric of this.metrics) {
+        if (Object.hasOwn(this.values, metric.id)) nextValues[metric.id] = this.values[metric.id];
+      }
+    }
     await Promise.allSettled(this.metrics.map(async (metric) => {
       try {
         const response = await authFetch(`/api/resources/${kind}/${id}/hertzbeat/metrics/query`, {
@@ -488,6 +512,9 @@ export class HertzbeatKpiSummary extends LitElement {
 
   private async runResourceAction(action: 'sync' | 'rebuild'): Promise<void> {
     if (!this.canManage || !this.resourceId || this.actionBusy) return;
+    const aSeq = ++this.actionSeq;
+    const targetKey = this.loadedKey;
+    const isCurrent = () => aSeq === this.actionSeq && this.isConnected && targetKey === this.loadedKey;
     this.actionBusy = action;
     this.actionError = '';
     try {
@@ -495,6 +522,7 @@ export class HertzbeatKpiSummary extends LitElement {
         method: 'POST',
       });
       const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+      if (!isCurrent()) return;
       if (!response.ok) {
         const message = formatHertzBeatSyncError(typeof body?.error === 'string' ? body.error : undefined, action === 'rebuild' ? '重建监控失败' : '同步核对失败');
         this.actionError = message;
@@ -510,13 +538,17 @@ export class HertzbeatKpiSummary extends LitElement {
       } else {
         showToast(action === 'rebuild' ? '监控任务已重建并同步' : '监控状态已核对同步', 'success');
       }
-      this.dispatchEvent(new CustomEvent('hertzbeat-updated', { bubbles: true, composed: true }));
-      await this.loadProfile(true);
+      const event = new CustomEvent('hertzbeat-updated', { bubbles: true, composed: true, cancelable: true });
+      this.dispatchEvent(event);
+      if (!event.defaultPrevented && isCurrent()) {
+        await this.loadProfile(true, false);
+      }
     } catch {
+      if (!isCurrent()) return;
       this.actionError = '请求失败，请检查网络连接';
       showToast(this.actionError, 'error');
     } finally {
-      this.actionBusy = '';
+      if (isCurrent()) this.actionBusy = '';
     }
   }
 
@@ -744,6 +776,7 @@ export class HertzbeatKpiSummary extends LitElement {
     if (this.loadState === 'forbidden') {
       return html`
         <app-card>
+          <span slot="header">监控数据摘要</span>
           <app-empty-state title="无权查看监控数据" description="当前账号缺少读取该资源监控指标的权限。"></app-empty-state>
         </app-card>
       `;
@@ -751,6 +784,7 @@ export class HertzbeatKpiSummary extends LitElement {
     if (this.loadState === 'error') {
       return html`
         <app-card>
+          <span slot="header">监控数据摘要</span>
           <div class="notice notice--danger" role="alert">${this.loadError || '读取监控数据失败'}</div>
           <div class="empty-actions">
             <button type="button" class="btn btn-refresh" @click=${() => void this.refresh(true)}>重试</button>
@@ -769,6 +803,7 @@ export class HertzbeatKpiSummary extends LitElement {
         : '关联或导入 HertzBeat 监控任务后可在此查看关键指标摘要并跳转完整图表。';
       return html`
         <app-card>
+          <span slot="header">监控数据摘要</span>
           ${this.hertzbeat?.lastError ? html`<div class="notice notice--danger" role="alert">${formatHertzBeatSyncError(this.hertzbeat.lastError)}</div>` : nothing}
           ${this.actionError ? html`<div class="notice notice--danger" role="alert">${this.actionError}</div>` : nothing}
           <app-empty-state title="未关联监控" description=${description}></app-empty-state>

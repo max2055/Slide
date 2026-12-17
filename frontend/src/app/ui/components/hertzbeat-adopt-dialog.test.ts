@@ -84,11 +84,42 @@ describe('hertzbeat-adopt-dialog', () => {
     el.open = true;
 
     await vi.waitFor(() => expect(el.shadowRoot?.textContent).toContain('sw-1'));
-    expect(el.shadowRoot?.querySelector('select[aria-label="厂商"]')).not.toBeNull();
+    const vendorSelect = el.shadowRoot?.querySelector<HTMLSelectElement>('select[aria-label="厂商"]');
+    expect(vendorSelect).not.toBeNull();
+    expect(vendorSelect?.value).toBe('');
     expect(el.shadowRoot?.querySelector('app-form-field[label*="主机地址覆盖"]')?.getAttribute('hint')).toContain('Docker/回环别名');
 
-    const submitBtn = [...el.shadowRoot!.querySelectorAll('button')].find((b) => b.textContent?.includes('确认导入'))!;
+    const submitBtn = [...el.shadowRoot!.querySelectorAll('button')].find((b) => b.textContent?.includes('确认导入')) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+
+    vendorSelect!.value = 'cisco';
+    vendorSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    await el.updateComplete;
+    expect(submitBtn.disabled).toBe(false);
+
     submitBtn.click();
     await vi.waitFor(() => expect(el.shadowRoot?.querySelector('[role="alert"]')?.textContent).toContain('已关联到其他资源'));
+  });
+
+  it('merges concurrently created server candidates into the link dropdown', async () => {
+    authFetch.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/monitoring/hertzbeat/unclaimed')) {
+        return jsonRes({
+          items: [
+            { monitorId: 30, app: 'linux', resourceKind: 'server', name: 'new-srv', instance: '10.0.0.9:22', status: 1, intervals: 60, candidates: [{ id: 99, name: '并发新建服务器', host: '10.0.0.9', port: 22 }] },
+          ],
+        });
+      }
+      return jsonRes({});
+    });
+    const el = document.createElement('hertzbeat-adopt-dialog') as HertzbeatAdoptDialog;
+    el.resourceKind = 'server';
+    el.existingResources = [];
+    document.body.append(el);
+    el.open = true;
+
+    await vi.waitFor(() => expect(el.shadowRoot?.textContent).toContain('并发新建服务器'));
+    const select = el.shadowRoot?.querySelector<HTMLSelectElement>('select[aria-label="选择已有服务器"]');
+    expect(select?.value).toBe('99');
   });
 });

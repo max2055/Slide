@@ -5,7 +5,7 @@ import '../components/resource-investigation-links.js';
 import type { ResourceInvestigationLinks } from '../components/resource-investigation-links.js';
 import type { HertzbeatKpiSummary } from '../components/hertzbeat-kpi-summary.js';
 import '../components/hertzbeat-kpi-summary.js';
-import { hasAdminOrPermission, normalizeDetailTab } from '../components/hertzbeat-resource-helpers.js';
+import { normalizeDetailTab } from '../components/hertzbeat-resource-helpers.js';
 import { returnToDashboard } from './dashboard-model.js';
 import { LitElement, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
@@ -200,9 +200,9 @@ export class NetworkDeviceDetail extends LitElement {
     return html`<hertzbeat-kpi-summary .resourceKind=${'network-device'} .resourceId=${id}
       .active=${normalizeDetailTab(this.activeTab) === 'metrics'}
       .hertzbeat=${this.device?.hertzbeat ?? null}
-      .canManage=${hasAdminOrPermission('network_devices:manage')}
+      .canManage=${hasListPermission('network_devices:manage')}
       @hertzbeat-binding=${(event: CustomEvent<boolean>) => { this.hertzbeatBound = event.detail; }}
-      @hertzbeat-updated=${() => void this.loadContext(true)}></hertzbeat-kpi-summary>`;
+      @hertzbeat-updated=${(event: Event) => { event.preventDefault(); void this.loadContext(true); }}></hertzbeat-kpi-summary>`;
   }
 
   private async loadMonitoring(id: number, version: number) {

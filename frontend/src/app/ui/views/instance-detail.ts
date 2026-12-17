@@ -6,7 +6,7 @@ import type { ResourceInvestigationLinks } from '../components/resource-investig
 import type { HertzBeatResourceSummary } from '../../../api/generated/public-api.js';
 import type { HertzbeatKpiSummary } from '../components/hertzbeat-kpi-summary.js';
 import '../components/hertzbeat-kpi-summary.js';
-import { hasAdminOrPermission, mysqlVersionNotice, normalizeDetailTab } from '../components/hertzbeat-resource-helpers.js';
+import { mysqlVersionNotice, normalizeDetailTab } from '../components/hertzbeat-resource-helpers.js';
 import { returnToDashboard } from './dashboard-model.js';
 import { monitoringPresentation, readMonitoringSummaries, type MonitoringSummary } from '../components/resource-monitoring-status.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
@@ -944,10 +944,10 @@ export class InstanceDetailPage extends LitElement {
         ${supportsViewer ? html`<hertzbeat-kpi-summary .resourceKind=${'instance'} .resourceId=${this.instanceId}
           .active=${activeTab === 'metrics'}
           .hertzbeat=${this.instance.hertzbeat ?? null}
-          .canManage=${hasAdminOrPermission('instance:update') || hasAdminOrPermission('instance:manage')}
+          .canManage=${hasListPermission('instance:update')}
           .note=${mysqlVersionNotice(this.instance.db_type, this.instance.db_version)}
           @hertzbeat-binding=${(event: CustomEvent<boolean>) => { this.hertzbeatBound = event.detail; }}
-          @hertzbeat-updated=${() => void this.refreshCurrentTab(true)}></hertzbeat-kpi-summary>`
+          @hertzbeat-updated=${(event: Event) => { event.preventDefault(); void this.refreshCurrentTab(true); }}></hertzbeat-kpi-summary>`
           : activeTab === 'metrics' ? this._renderNativeMetrics() : nothing}
         ${this._renderTabContent()}
 

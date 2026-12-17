@@ -165,6 +165,7 @@ export class InstancesPage extends LitElement {
   @state() private monitorInterval = '60';
   @state() private monitorHost = '';
   @state() private monitorPort = '';
+  @state() private advancedMonitorOpen = false;
   @state() private syncingInstanceId: number | null = null;
   @state() private deleteRemote = true;
   @state() private canForceLocalDelete = false;
@@ -880,7 +881,7 @@ export class InstancesPage extends LitElement {
                 address: `${inst.host}:${inst.port}`,
                 actions: html`<div class="actions instance-actions">
                   <button type="button" class="btn-sm" data-resource-detail-id=${inst.id} @click=${() => this._viewDetail(inst)}>详情</button>
-                  ${showSyncAction ? html`<button type="button" class="btn-sm" ?disabled=${!hasListPermission("instance:update") || this.syncingInstanceId === inst.id} @click=${() => void this.syncInstanceMonitor(inst)}>${this.syncingInstanceId === inst.id ? '同步中…' : hb?.syncStatus === 'sync_failed' ? '重试同步' : '核对监控'}</button>` : nothing}
+                  ${showSyncAction ? html`<button type="button" class="btn-sm" ?disabled=${!hasListPermission("instance:update") || this.syncingInstanceId !== null} @click=${() => void this.syncInstanceMonitor(inst)}>${this.syncingInstanceId === inst.id ? '同步中…' : hb?.syncStatus === 'sync_failed' ? '重试同步' : '核对监控'}</button>` : nothing}
                   <button type="button" class="btn-sm" title=${hasListPermission("instance:update") ? "编辑实例" : "需要实例修改权限"} .disabled=${!hasListPermission("instance:update")} data-resource-edit-id=${inst.id} @click=${() => this._editInstance(inst)}>编辑</button>
                   <button type="button" class="btn-sm danger" title=${hasListPermission("instance:delete") ? "删除实例" : "需要实例删除权限"} .disabled=${!hasListPermission("instance:delete")} @click=${() => this._deleteInstance(inst)}>删除</button>
                 </div>`
@@ -928,6 +929,7 @@ export class InstancesPage extends LitElement {
     this.monitorInterval = '60';
     this.monitorHost = '';
     this.monitorPort = '';
+    this.advancedMonitorOpen = false;
     this.initialMonitorOverrides = { interval: '60', host: '', port: '' };
     this.hostRelationRequestVersion += 1;
     this.formData = {
@@ -959,6 +961,7 @@ export class InstancesPage extends LitElement {
     this.monitorInterval = String(hb?.collectionInterval ?? 60);
     this.monitorHost = hb?.monitorHost ?? '';
     this.monitorPort = hb?.monitorPort ? String(hb.monitorPort) : '';
+    this.advancedMonitorOpen = Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60');
     this.initialMonitorOverrides = { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort };
     this.hostRelationRequestVersion += 1;
     this.editingInstance = inst;
@@ -1096,7 +1099,7 @@ export class InstancesPage extends LitElement {
       control?.focus();
       return;
     }
-    const overrideError = validateMonitorOverrides(this.monitorInterval, this.monitorPort);
+    const overrideError = validateMonitorOverrides(this.monitorInterval, this.monitorPort, this.monitorHost);
     if (overrideError) {
       this.saveError = overrideError;
       return;
@@ -1348,7 +1351,7 @@ export class InstancesPage extends LitElement {
         ${versionNote ? html`<p class="monitor-note monitor-note--warn" role="note">${versionNote}</p>` : nothing}
         ${bound ? html`<p class="monitor-note">该实例已关联 HertzBeat 监控任务${editingHb?.monitorId ? `（#${editingHb.monitorId}）` : ''}，数据库类型、主机、端口与数据库名已锁定；如需变更目标请删除后重建。</p>` : nothing}
 
-        <details class="advanced-monitor" ?open=${Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60')}>
+        <details class="advanced-monitor" ?open=${this.advancedMonitorOpen} @toggle=${(e: Event) => { this.advancedMonitorOpen = (e.target as HTMLDetailsElement).open; }}>
           <summary>高级监控选项</summary>
           <div class="form-row">
             <app-form-field label="采集周期（秒）" hint="30–3600 秒，默认 60 秒" .inline=${true}>

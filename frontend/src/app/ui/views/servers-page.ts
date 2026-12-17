@@ -310,6 +310,7 @@ export class ServersPage extends LitElement {
   @state() private monitorInterval = '60';
   @state() private monitorHost = '';
   @state() private monitorPort = '';
+  @state() private advancedMonitorOpen = false;
   @state() private deleteRemote = true;
   @state() private canForceLocalDelete = false;
   private initialMonitorOverrides = { interval: '60', host: '', port: '' };
@@ -362,7 +363,7 @@ export class ServersPage extends LitElement {
     const request = ++this.inventoryRequest;
     this.canManageServerEditor = false;
     const management = readCurrentPermissions().then(permissions =>
-      ['servers:manage', 'servers:*', '*:manage', 'admin:*', '*'].some(permission => permissions.includes(permission)), () => false);
+      ['servers:manage', 'servers:*', '*:manage', '*'].some(permission => permissions.includes(permission)), () => false);
     void management.then(allowed => {
       if (request === this.inventoryRequest) this.canManageServerEditor = allowed;
     });
@@ -415,6 +416,7 @@ export class ServersPage extends LitElement {
     this.monitorInterval = '60';
     this.monitorHost = '';
     this.monitorPort = '';
+    this.advancedMonitorOpen = false;
     this.initialMonitorOverrides = { interval: '60', host: '', port: '' };
     this._osTouched = false;
     this._editOriginalOs = null;
@@ -442,6 +444,7 @@ export class ServersPage extends LitElement {
     this.monitorInterval = String(server.hertzbeat?.collectionInterval ?? 60);
     this.monitorHost = server.hertzbeat?.monitorHost ?? '';
     this.monitorPort = server.hertzbeat?.monitorPort ? String(server.hertzbeat.monitorPort) : '';
+    this.advancedMonitorOpen = Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60');
     this.initialMonitorOverrides = { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort };
     // Fetch detail to get credential_username (stripped from list response)
     let credentialUsername = "";
@@ -557,7 +560,7 @@ export class ServersPage extends LitElement {
       showToast("请输入SSH密码或私钥", "warning");
       return;
     }
-    const overrideError = validateMonitorOverrides(this.monitorInterval, this.monitorPort);
+    const overrideError = validateMonitorOverrides(this.monitorInterval, this.monitorPort, this.monitorHost);
     if (overrideError) {
       showToast(overrideError, "warning");
       return;
@@ -1044,7 +1047,7 @@ export class ServersPage extends LitElement {
 
           ${this._form.credential_type === "key" ? html`<p class="monitor-note monitor-note--warn">提示：HertzBeat 暂不支持自动推送 SSH 私钥认证，该服务器将仅在 Slide 本地保存用于按需诊断。</p>` : nothing}
           ${bound ? html`<p class="monitor-note">该服务器已关联 HertzBeat 监控任务${this._editingServer?.hertzbeat?.monitorId ? `（#${this._editingServer.hertzbeat.monitorId}）` : ''}，主机与 SSH 端口已锁定；如需变更目标请删除后重建。</p>` : nothing}
-          <details class="advanced-monitor" ?open=${Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60')}>
+          <details class="advanced-monitor" ?open=${this.advancedMonitorOpen} @toggle=${(e: Event) => { this.advancedMonitorOpen = (e.target as HTMLDetailsElement).open; }}>
             <summary>高级监控选项</summary>
             <div class="form-grid">
               <app-form-field label="采集周期（秒）" hint="30–3600 秒，默认 60 秒" .inline=${true}>
@@ -1069,31 +1072,7 @@ export class ServersPage extends LitElement {
           ${this._testConnectionMessage
             ? html`
                 <div class="test-result ${this._testConnectionSuccess ? "success" : "error"}">
-                  ${this._form.credential_type === "key" ? html`<p class="monitor-note monitor-note--warn">提示：HertzBeat 暂不支持自动推送 SSH 私钥认证，该服务器将仅在 Slide 本地保存用于按需诊断。</p>` : nothing}
-          ${bound ? html`<p class="monitor-note">该服务器已关联 HertzBeat 监控任务${this._editingServer?.hertzbeat?.monitorId ? `（#${this._editingServer.hertzbeat.monitorId}）` : ''}，主机与 SSH 端口已锁定；如需变更目标请删除后重建。</p>` : nothing}
-          <details class="advanced-monitor" ?open=${Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60')}>
-            <summary>高级监控选项</summary>
-            <div class="form-grid">
-              <app-form-field label="采集周期（秒）" hint="30–3600 秒，默认 60 秒" .inline=${true}>
-                <input class="form-input" aria-label="采集周期（秒）" type="number" min="30" max="3600"
-                  .value=${this.monitorInterval} .disabled=${this._isSubmitting}
-                  @input=${(e: Event) => { this.monitorInterval = (e.target as HTMLInputElement).value; }} />
-              </app-form-field>
-              <app-form-field label="采集主机覆盖（可选）" hint="仅当 HertzBeat 需经不同地址采集时填写（如 host.docker.internal）" .inline=${true}>
-                <input class="form-input" aria-label="采集主机覆盖" type="text" placeholder="留空沿用主机地址"
-                  .value=${this.monitorHost} .disabled=${this._isSubmitting}
-                  @input=${(e: Event) => { this.monitorHost = (e.target as HTMLInputElement).value; }} />
-              </app-form-field>
-              <app-form-field label="采集端口覆盖（可选）" hint="1–65535，留空沿用 SSH 端口" .inline=${true}>
-                <input class="form-input" aria-label="采集端口覆盖" type="number" min="1" max="65535" placeholder="留空沿用端口"
-                  .value=${this.monitorPort} .disabled=${this._isSubmitting}
-                  @input=${(e: Event) => { this.monitorPort = (e.target as HTMLInputElement).value; }} />
-              </app-form-field>
-            </div>
-            ${monitorTargetChanged ? html`<p class="monitor-note monitor-note--warn" role="note">修改采集主机或端口会旋转告警绑定键（binding_key），并在 HertzBeat 中开启新的历史序列。</p>` : nothing}
-          </details>
-
-          ${this._testConnectionMessage}
+                  ${this._testConnectionMessage}
                 </div>`
             : nothing}
         </div>

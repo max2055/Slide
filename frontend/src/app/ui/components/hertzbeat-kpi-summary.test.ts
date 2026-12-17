@@ -144,4 +144,76 @@ describe('hertzbeat-kpi-summary', () => {
     rebuildBtn.click();
     await vi.waitFor(() => expect(authFetch).toHaveBeenCalledWith('/api/monitoring/hertzbeat/resources/instance/5/rebuild', expect.objectContaining({ method: 'POST' })));
   });
+
+  it('filters out native.* display-catalog metrics, clears state on resource switch, ignores stale action, and retries failed capabilities', async () => {
+    let capsAttempts = 0;
+    let resolveSyncA!: (v: unknown) => void;
+    const queriedIds: string[] = [];
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/monitoring/hertzbeat/capabilities') {
+        capsAttempts++;
+        return capsAttempts === 1 ? jsonRes({}, 503) : jsonRes({ configured: true, managedInventory: true, uiOrigin: 'http://127.0.0.1:1157' });
+      }
+      if (url === '/api/resources/instance/1/hertzbeat/metrics') {
+        return jsonRes({
+          source: 'hertzbeat',
+          profileVersion: 1,
+          monitor: { id: 101, name: 'db-a', intervalSeconds: 60, status: 'up' },
+          metrics: [
+            { id: 'mysql.threads.connected', label: '连接线程', unit: '个', valueType: 'number', dimension: null, history: true },
+            { id: 'native.status.uptime', label: '原生uptime', unit: 's', valueType: 'number', dimension: null, history: true },
+            { id: 'native.innodb.reads', label: '原生reads', unit: '次', valueType: 'number', dimension: null, history: true },
+          ],
+        });
+      }
+      if (url === '/api/resources/instance/2/hertzbeat/metrics') {
+        return jsonRes({
+          source: 'hertzbeat',
+          profileVersion: 1,
+          monitor: { id: 202, name: 'db-b', intervalSeconds: 60, status: 'up' },
+          metrics: [{ id: 'postgresql.connections.total', label: '连接总数', unit: '个', valueType: 'number', dimension: null, history: true }],
+        });
+      }
+      if (url.endsWith('/hertzbeat/metrics/query')) {
+        const body = JSON.parse(String(init?.body)) as { metricId: string };
+        queriedIds.push(body.metricId);
+        return jsonRes({ code: 0, data: { operation: 'latest', metricId: body.metricId, status: 'available', time: Date.now() - 1000, staleAfterMs: 60000, rows: [{ dimension: null, value: body.metricId.startsWith('mysql') ? 11 : 22 }] } });
+      }
+      if (url === '/api/monitoring/hertzbeat/resources/instance/1/sync') {
+        return new Promise((resolve) => { resolveSyncA = resolve; });
+      }
+      return jsonRes({}, 404);
+    });
+
+    const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+    el.resourceKind = 'instance';
+    el.resourceId = 1;
+    el.canManage = true;
+    el.hertzbeat = { monitorId: 101, app: 'mysql', syncStatus: 'synced', ownership: 'managed', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null };
+    document.body.append(el);
+
+    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('[data-metric-id="mysql.threads.connected"]')?.textContent).toContain('11'));
+    expect(queriedIds).toEqual(['mysql.threads.connected']);
+    expect(el.shadowRoot?.querySelector('[data-metric-id^="native."]')).toBeNull();
+    // Capabilities failed with 503 on first attempt, so no link yet
+    expect(el.shadowRoot?.querySelector('a[href]')).toBeNull();
+
+    // Start sync on resource 1, then immediately switch to resource 2
+    const syncBtn = [...el.shadowRoot!.querySelectorAll('button')].find((b) => b.textContent?.includes('核对状态'))!;
+    syncBtn.click();
+    await vi.waitFor(() => expect(resolveSyncA).toBeTypeOf('function'));
+
+    el.resourceId = 2;
+    el.hertzbeat = { monitorId: 202, app: 'postgresql', syncStatus: 'synced', ownership: 'managed', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null };
+    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('[data-metric-id="postgresql.connections.total"]')?.textContent).toContain('22'));
+    // Old MySQL tile must be gone, and capabilities retry on attempt 2 must render link for 202
+    expect(el.shadowRoot?.querySelector('[data-metric-id="mysql.threads.connected"]')).toBeNull();
+    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('a[href]')?.getAttribute('href')).toBe('http://127.0.0.1:1157/monitors/202'));
+
+    // Resolve stale sync from resource 1 with an error; must NOT pollute resource 2
+    resolveSyncA(jsonRes({ error: 'HERTZBEAT_AUTH_FAILED' }, 502));
+    await new Promise((r) => setTimeout(r, 10));
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('[role="alert"]')).toBeNull();
+  });
 });

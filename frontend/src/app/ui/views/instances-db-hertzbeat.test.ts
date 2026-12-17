@@ -5,6 +5,7 @@ vi.mock('../../../api/index.js', () => ({ authFetch }));
 vi.mock('../components/app-toast-container.js', () => ({ showToast }));
 
 import './instances-db.js';
+import { formatHertzBeatSyncError } from '../components/hertzbeat-resource-helpers.js';
 
 const jsonRes = (body: unknown, status = 200) => ({
   ok: status >= 200 && status < 300,
@@ -143,5 +144,40 @@ describe('instances-page HertzBeat v3 integration', () => {
     await page._handleDelete(false);
     await vi.waitFor(() => expect(page.showDeleteDialog).toBe(false));
     expect(authFetch).toHaveBeenCalledWith('/api/database/instances/12?deleteRemote=false', { method: 'DELETE' });
+  });
+
+  it('keeps advanced monitor details open when clearing override inputs and maps backend error codes accurately', async () => {
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/database/instances') return jsonRes([]);
+      if (url === '/api/monitoring/hertzbeat/capabilities') return jsonRes({ configured: true, managedInventory: true });
+      return jsonRes({ items: [] });
+    });
+    const page = document.createElement('instances-page') as any;
+    document.body.append(page);
+    await settle(page);
+    page._addInstance();
+    await settle(page);
+
+    const details = page.shadowRoot.querySelector('details.advanced-monitor') as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    details.open = true;
+    details.dispatchEvent(new Event('toggle'));
+    await settle(page);
+
+    const hostInput = page.shadowRoot.querySelector('input[aria-label="采集主机覆盖"]') as HTMLInputElement;
+    hostInput.value = 'a';
+    hostInput.dispatchEvent(new Event('input'));
+    await settle(page);
+    hostInput.value = '';
+    hostInput.dispatchEvent(new Event('input'));
+    await settle(page);
+    expect(details.open).toBe(true);
+
+    expect(formatHertzBeatSyncError('DATABASE_PASSWORD_TOO_LONG')).toContain('90 字节');
+    expect(formatHertzBeatSyncError('DB_TARGET_DENIED')).toContain('host.docker.internal');
+    expect(formatHertzBeatSyncError('MONITOR_UNSUPPORTED_OR_INCOMPLETE')).toContain('不受支持');
+    expect(formatHertzBeatSyncError('CREDENTIAL_REQUIRED_FOR_MONITOR')).toContain('缺少可用的监控凭据');
+    expect(formatHertzBeatSyncError('SNMP_IF_MIB_REQUIRES_V3_AUTHPRIV_SHA_AES')).toContain('authPriv');
+    expect(formatHertzBeatSyncError('HERTZBEAT_ALERT_RULE_CONFIG_INVALID')).toContain('JSON');
   });
 });

@@ -107,6 +107,7 @@ export class NetworkDevicesPage extends LitElement {
   @state() private monitorInterval = '60';
   @state() private monitorHost = '';
   @state() private monitorPort = '';
+  @state() private advancedMonitorOpen = false;
   @state() private deleteRemote = true;
   @state() private canForceLocalDelete = false;
   private initialMonitorOverrides = { interval: '60', host: '', port: '' };
@@ -155,7 +156,7 @@ export class NetworkDevicesPage extends LitElement {
     const request = ++this.inventoryRequest;
     this.canManageDeviceEditor = false;
     const management = readCurrentPermissions().then(permissions =>
-      ['network_devices:manage', 'network_devices:*', '*:manage', 'admin:*', '*'].some(permission => permissions.includes(permission)), () => false);
+      ['network_devices:manage', 'network_devices:*', '*:manage', '*'].some(permission => permissions.includes(permission)), () => false);
     void management.then(allowed => {
       if (request === this.inventoryRequest) this.canManageDeviceEditor = allowed;
     });
@@ -229,6 +230,7 @@ export class NetworkDevicesPage extends LitElement {
     this.monitorInterval = '60';
     this.monitorHost = '';
     this.monitorPort = '';
+    this.advancedMonitorOpen = false;
     this.initialMonitorOverrides = { interval: '60', host: '', port: '' };
     this.savedSnmpVersion = null;
     this.savedSnmpSettings = EMPTY_FORM;
@@ -244,6 +246,7 @@ export class NetworkDevicesPage extends LitElement {
     this.monitorInterval = String(device.hertzbeat?.collectionInterval ?? 60);
     this.monitorHost = device.hertzbeat?.monitorHost ?? '';
     this.monitorPort = device.hertzbeat?.monitorPort ? String(device.hertzbeat.monitorPort) : '';
+    this.advancedMonitorOpen = Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60');
     this.initialMonitorOverrides = { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort };
     this.savedSnmpVersion = device.snmpVersion ?? 2;
     this.savedSnmpSettings = EMPTY_FORM;
@@ -382,7 +385,7 @@ export class NetworkDevicesPage extends LitElement {
       this.formError = "请完整填写 SSH 用户名和凭据，或全部留空";
       return;
     }
-    const overrideError = validateMonitorOverrides(this.monitorInterval, this.monitorPort);
+    const overrideError = validateMonitorOverrides(this.monitorInterval, this.monitorPort, this.monitorHost);
     if (overrideError) { this.formError = overrideError; return; }
     const payload: Record<string, unknown> = this.requestPayload();
     appendMonitorOverrides(
@@ -616,7 +619,7 @@ export class NetworkDevicesPage extends LitElement {
           ${ciscoUnsupportedSnmp ? html`<p class="hb-note hb-note--warn">提示：当前 HertzBeat <code>snmp_if_mib</code> 模板仅支持 Cisco SNMPv3 <code>authPriv</code>（SHA/AES），其他组合将仅在 Slide 本地保存，不会自动创建监控任务。</p>` : nothing}
         </section>
         ${bound ? html`<p class="hb-note">该设备已关联 HertzBeat 监控任务${this.editingDevice?.hertzbeat?.monitorId ? `（#${this.editingDevice.hertzbeat.monitorId}）` : ''}，主机、厂商与 SNMP 端口已锁定；如需变更目标请删除后重建。</p>` : nothing}
-        <details class="hb-advanced" ?open=${Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60')}>
+        <details class="hb-advanced" ?open=${this.advancedMonitorOpen} @toggle=${(e: Event) => { this.advancedMonitorOpen = (e.target as HTMLDetailsElement).open; }}>
           <summary>高级监控选项</summary>
           <div class="hb-advanced-grid">
             <app-form-field label="采集周期（秒）" hint="30–3600 秒，默认 60 秒" .inline=${true}><input class="field" aria-label="采集周期（秒）" type="number" min="30" max="3600" .value=${this.monitorInterval} .disabled=${this.saving} @input=${(e: Event) => { this.monitorInterval = (e.target as HTMLInputElement).value; }}></app-form-field>

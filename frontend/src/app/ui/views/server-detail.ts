@@ -5,7 +5,7 @@ import '../components/resource-investigation-links.js';
 import type { ResourceInvestigationLinks } from '../components/resource-investigation-links.js';
 import type { HertzbeatKpiSummary } from '../components/hertzbeat-kpi-summary.js';
 import '../components/hertzbeat-kpi-summary.js';
-import { hasAdminOrPermission, normalizeDetailTab } from '../components/hertzbeat-resource-helpers.js';
+import { normalizeDetailTab } from '../components/hertzbeat-resource-helpers.js';
 import { returnToDashboard } from './dashboard-model.js';
 import { LitElement, html, css, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
@@ -545,9 +545,9 @@ export class ServerDetailPage extends LitElement {
         <hertzbeat-kpi-summary .resourceKind=${'server'} .resourceId=${this.serverId}
           .active=${activeTab === 'metrics'}
           .hertzbeat=${this.server.hertzbeat ?? null}
-          .canManage=${hasAdminOrPermission('servers:manage')}
+          .canManage=${hasListPermission('servers:manage')}
           @hertzbeat-binding=${(event: CustomEvent<boolean>) => { this.hertzbeatBound = event.detail; }}
-          @hertzbeat-updated=${() => void this.refreshCurrentTab()}></hertzbeat-kpi-summary>
+          @hertzbeat-updated=${(event: Event) => { event.preventDefault(); void this.refreshCurrentTab(); }}></hertzbeat-kpi-summary>
         ${this._renderTabContent()}
       </div>
     `;
