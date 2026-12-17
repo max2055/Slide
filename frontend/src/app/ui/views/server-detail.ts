@@ -3,9 +3,9 @@ import { hasListPermission } from '../components/resource-list-access.js';
 import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
 import type { ResourceInvestigationLinks } from '../components/resource-investigation-links.js';
-import type { HertzbeatViewer } from '../components/hertzbeat-viewer.js';
-import { activeMetricDetailTab, metricDetailTabs, metricViewerMode, openViewerHistory, type ViewerSelection } from '../components/hertzbeat-detail-navigation.js';
-import '../components/hertzbeat-viewer.js';
+import type { HertzbeatKpiSummary } from '../components/hertzbeat-kpi-summary.js';
+import '../components/hertzbeat-kpi-summary.js';
+import { normalizeDetailTab } from '../components/hertzbeat-resource-helpers.js';
 import { returnToDashboard } from './dashboard-model.js';
 import { LitElement, html, css, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
@@ -22,7 +22,7 @@ import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
 import { resourceDetailHeaderStyles } from "../components/resource-detail-header-styles.js";
 import { monitoringPresentation, readMonitoringSummaries, type MonitoringSummary } from '../components/resource-monitoring-status.js';
 import { evidenceTime } from './health-score-state.js';
-import type { HostedInstance, HostedInstancesResponse } from "../../../api/generated/public-api.js";
+import type { HertzBeatResourceSummary, HostedInstance, HostedInstancesResponse } from "../../../api/generated/public-api.js";
 import type { ServerDiagnosticEvidence, ServerDiagnosticGroup } from "../components/server-diagnostic-panel.js";
 
 interface ServerDetail {
@@ -39,13 +39,14 @@ interface ServerDetail {
   collection_enabled: number;
   created_at: string;
   updated_at: string;
+  hertzbeat?: HertzBeatResourceSummary;
 }
 
 const serverDetailTabs = [
   { key: "diagnostics", label: "诊断" },
   { key: "related", label: "关联资源" },
 ];
-const serverDetailTabKeys = ['metrics', 'live', 'history', ...serverDetailTabs.map(tab => tab.key)];
+const serverDetailTabKeys = ['metrics', ...serverDetailTabs.map(tab => tab.key)];
 const diagnosticGroups: Array<{ key: ServerDiagnosticGroup | null; label: string }> = [
   { key: null, label: "全部" },
   { key: "network", label: "网络现场" },
@@ -224,11 +225,11 @@ export class ServerDetailPage extends LitElement {
       this.diagnosticSection = explicit as ServerDiagnosticGroup;
       return;
     }
-    if (explicit === "collection") {
+    if (explicit === "collection" || explicit === "live" || explicit === "history" || explicit === "overview") {
       this.activeTab = "metrics";
       return;
     }
-    this.activeTab = readDetailTab("server", id, serverDetailTabKeys);
+    this.activeTab = normalizeDetailTab(readDetailTab("server", id, [...serverDetailTabKeys, 'live', 'history']));
   }
 
   override willUpdate(changed: Map<string, unknown>): void {
@@ -384,7 +385,7 @@ export class ServerDetailPage extends LitElement {
       // must retain its original evidence/time instead of triggering collection.
       await Promise.all([
         this.loadMonitoring(serverId, version),
-        this.renderRoot.querySelector<HertzbeatViewer>('hertzbeat-viewer')?.refresh(true),
+        this.renderRoot.querySelector<HertzbeatKpiSummary>('hertzbeat-kpi-summary')?.refresh(true),
         this.renderRoot.querySelector<ResourceInvestigationLinks>('resource-investigation-links')?.refreshRecentEvents(),
       ]);
     } catch {
@@ -444,10 +445,10 @@ export class ServerDetailPage extends LitElement {
     }));
   }
 
-  private _setTab(tab: string, fromHistory = false, viewerSelection?: ViewerSelection) {
+  private _setTab(rawTab: string, fromHistory = false) {
+    const tab = normalizeDetailTab(rawTab);
     selectDetailTab(this, this.activeTab, tab, () => {
       this.activeTab = tab;
-      if (viewerSelection) openViewerHistory(this, 'server', this.serverId, viewerSelection);
     }, fromHistory);
   }
 
@@ -494,8 +495,8 @@ export class ServerDetailPage extends LitElement {
       return html`<div class="page"><div class="loading">服务器不存在</div></div>`;
     }
 
-    const activeTab = activeMetricDetailTab(this.activeTab, this.hertzbeatBound, false);
-    const tabs = [...metricDetailTabs(this.hertzbeatBound, activeTab), ...serverDetailTabs];
+    const activeTab = normalizeDetailTab(this.activeTab);
+    const tabs = [{ key: 'metrics', label: '监控数据' }, ...serverDetailTabs];
     const monitor = monitoringPresentation(this.monitoring);
     const monitorLabel = monitor.label;
     const canManage = hasListPermission('servers:manage');
@@ -541,9 +542,12 @@ export class ServerDetailPage extends LitElement {
           </div>
         </div>
 
-        <hertzbeat-viewer .resourceKind=${'server'} .resourceId=${this.serverId} .mode=${metricViewerMode(this.activeTab, false)}
+        <hertzbeat-kpi-summary .resourceKind=${'server'} .resourceId=${this.serverId}
+          .active=${activeTab === 'metrics'}
+          .hertzbeat=${this.server.hertzbeat ?? null}
+          .canManage=${hasListPermission('servers:manage')}
           @hertzbeat-binding=${(event: CustomEvent<boolean>) => { this.hertzbeatBound = event.detail; }}
-          @hertzbeat-open-history=${(event: CustomEvent<ViewerSelection>) => this._setTab('history', false, event.detail)}></hertzbeat-viewer>
+          @hertzbeat-updated=${(event: Event) => { event.preventDefault(); void this.refreshCurrentTab(); }}></hertzbeat-kpi-summary>
         ${this._renderTabContent()}
       </div>
     `;

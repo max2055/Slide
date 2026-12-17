@@ -27,7 +27,7 @@ it.each(cases)('%s has one refresh for inventory and HertzBeat monitoring summar
   let finish: ((value: unknown) => void) | undefined;
   let holdMetrics = false;
   authFetch.mockImplementation(async (url: string) => {
-    if (url === '/api/monitoring/hertzbeat/capabilities') return response({ managedPostgres: false, managedMysql84: false });
+    if (url === '/api/monitoring/hertzbeat/capabilities') return response({ configured: false, managedInventory: false });
     if (url.endsWith('/monitoring-summary')) {
       return holdMetrics ? new Promise(resolve => { finish = resolve; }) : response({ items: [{ id: entry.id, source: 'none' }] });
     }
@@ -56,7 +56,7 @@ it.each(cases)('%s has one refresh for inventory and HertzBeat monitoring summar
   await vi.waitFor(() => expect(refresh.disabled).toBe(false));
   const type = tag === 'instances-page' ? 'instance' : tag === 'servers-page' ? 'server' : 'network_device';
   expect(authFetch.mock.calls.map(call => call[0]).sort()).toEqual([
-    endpoint, ...(tag === 'instances-page' ? ['/api/monitoring/hertzbeat/capabilities'] : []),
+    endpoint, '/api/monitoring/hertzbeat/capabilities',
     `/api/resources/${type.replace('_', '-')}/hertzbeat/monitoring-summary`,
   ].sort());
   expect(table.shadowRoot.querySelector('.desktop-resources app-data-table').columns[0].label).toBe('序号');

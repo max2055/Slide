@@ -1,6 +1,54 @@
 import { authFetch } from '../../../api/index.js';
-import { isRecord, parseGroups, type ViewerGroup } from './hertzbeat-viewer-protocol.js';
 import type { ResourceType } from '../views/dashboard-model.js';
+
+interface ViewerColumn {
+  id: string;
+  label: string;
+  unit: string | null;
+  type: 'number' | 'text';
+  historyMetricId?: string;
+}
+
+interface ViewerGroup {
+  id: string;
+  label: string;
+  columns: ViewerColumn[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128;
+}
+
+function parseGroups(input: unknown): ViewerGroup[] | undefined {
+  if (!Array.isArray(input) || input.length > 96) return;
+  const groups: ViewerGroup[] = [];
+  const groupIds = new Set<string>();
+  for (const entry of input as unknown[]) {
+    if (!isRecord(entry)) return;
+    const { id, label, columns } = entry;
+    if (!isText(id) || !/^[a-z0-9][a-z0-9._-]*$/.test(id) || groupIds.has(id) || !isText(label)
+      || !Array.isArray(columns) || !columns.length || columns.length > 96) return;
+    const columnIds = new Set<string>();
+    const parsed: ViewerColumn[] = [];
+    for (const column of columns as unknown[]) {
+      if (!isRecord(column) || !isText(column.id) || columnIds.has(column.id) || !isText(column.label)
+        || (column.unit !== null && !isText(column.unit)) || (column.type !== 'number' && column.type !== 'text')
+        || (column.historyMetricId !== undefined && (column.type !== 'number' || !isText(column.historyMetricId)))) return;
+      columnIds.add(column.id);
+      parsed.push({
+        id: column.id, label: column.label, unit: typeof column.unit === 'string' ? column.unit : null, type: column.type,
+        ...(typeof column.historyMetricId === 'string' ? { historyMetricId: column.historyMetricId } : {}),
+      });
+    }
+    groupIds.add(id);
+    groups.push({ id, label, columns: parsed });
+  }
+  return groups;
+}
 
 export type ListMetricKey = 'database_size' | 'uptime' | 'disk' | 'network' | 'interfaces';
 export type ListMetricCell = { text: string; title?: string; sample?: true };

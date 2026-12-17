@@ -14,7 +14,7 @@ import "./network-device-detail.js";
 import "./instance-detail.js";
 import "./server-detail.js";
 import "../components/resource-event-context.js";
-import type { HertzbeatViewer } from "../components/hertzbeat-viewer.js";
+import type { HertzbeatKpiSummary } from "../components/hertzbeat-kpi-summary.js";
 const response = (body: unknown, status = 200) => ({
   ok: status < 400,
   status,
@@ -158,55 +158,52 @@ function mockDetails(bound = true) {
   });
 }
 
-it.each(['instance-detail', 'server-detail', 'network-device-detail'])('makes live and history primary tabs on bound %s', async tag => {
-  history.replaceState(null, '', `/${tag}?id=4&detailTab=metrics`);
+it.each(['instance-detail', 'server-detail', 'network-device-detail'])('collapses metrics into a single leading tab on bound %s and normalizes legacy detailTab', async tag => {
+  history.replaceState(null, '', `/${tag}?id=4&detailTab=live`);
   mockDetails();
   const el = document.body.appendChild(document.createElement(tag === 'instance-detail' ? 'instance-detail-page' : tag));
   const root = () => el.shadowRoot ?? el;
   const selectedTab = () => root().querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim();
-  await vi.waitFor(() => expect(selectedTab()).toBe('实时数据'));
-  expect([...root().querySelectorAll('[role="tab"]')].slice(0, 2).map(button => button.textContent?.trim())).toEqual(['实时数据', '历史趋势']);
-  expect(root().querySelector('[role="tablist"]')?.textContent).not.toContain('指标与趋势');
-  const viewer = root().querySelector<HertzbeatViewer>('hertzbeat-viewer')!;
-  expect(viewer.mode).toBe('live');
-  const frame = viewer.shadowRoot!.querySelector('iframe');
-  expect(frame).not.toBeNull();
+  await vi.waitFor(() => expect(selectedTab()).toBe('监控数据'));
+  const labels = [...root().querySelectorAll('[role="tab"]')].map(button => button.textContent?.trim());
+  expect(labels[0]).toBe('监控数据');
+  expect(labels).not.toContain('实时数据');
+  expect(labels).not.toContain('历史趋势');
+  expect(labels).not.toContain('指标与趋势');
+  const summary = root().querySelector<HertzbeatKpiSummary>('hertzbeat-kpi-summary')!;
+  expect(summary).not.toBeNull();
+  expect(summary.active).toBe(true);
+  expect(summary.shadowRoot?.querySelector('iframe')).toBeNull();
 
-  const range = { metricId: monitor.metrics[0].id, range: '6h', dimension: 'fixture-row' };
-  viewer.dispatchEvent(new CustomEvent('hertzbeat-open-history', { detail: range }));
-  await vi.waitFor(() => expect(selectedTab()).toBe('历史趋势'));
-  expect(viewer.mode).toBe('history');
-  expect(viewer.shadowRoot!.querySelector('iframe')).toBe(frame);
-  expect(new URLSearchParams(location.search).get('detailTab')).toBe('history');
-  expect(history.state.hertzbeatViewerSelection.history).toEqual(range);
+  // Switch to another tab and verify metrics tab becomes inactive
+  const secondTab = root().querySelectorAll<HTMLButtonElement>('[role="tab"]')[1]!;
+  secondTab.click();
+  await vi.waitFor(() => expect(summary.active).toBe(false));
 
   history.back();
-  await vi.waitFor(() => expect(selectedTab()).toBe('实时数据'));
-  expect(viewer.mode).toBe('live');
-  history.forward();
-  await vi.waitFor(() => expect(selectedTab()).toBe('历史趋势'));
-  expect(viewer.mode).toBe('history');
-  expect(history.state.hertzbeatViewerSelection.history).toEqual(range);
+  await vi.waitFor(() => expect(summary.active).toBe(true));
+  expect(selectedTab()).toBe('监控数据');
 });
 
-it('ignores legacy native metric deep links in favor of HertzBeat and shows unassociated state when unbound', async () => {
-  history.replaceState(null, '', '/instance-detail?id=4&metricResource=instance%3A4&metric=old.metric&detailTab=metrics');
+it('ignores legacy native metric deep links in favor of HertzBeat KPI summary and shows unassociated state when unbound', async () => {
+  history.replaceState(null, '', '/instance-detail?id=4&metricResource=instance%3A4&metric=old.metric&detailTab=history');
   mockDetails();
   const linked = document.body.appendChild(document.createElement('instance-detail-page'));
-  const viewer = await vi.waitFor(() => {
-    const component = linked.shadowRoot?.querySelector<HertzbeatViewer>('hertzbeat-viewer');
-    expect(component?.shadowRoot?.querySelector('iframe')).not.toBeNull();
-    expect(component?.mode).toBe('live');
+  const summary = await vi.waitFor(() => {
+    const component = linked.shadowRoot?.querySelector<HertzbeatKpiSummary>('hertzbeat-kpi-summary');
+    expect(component?.active).toBe(true);
+    expect(component?.shadowRoot?.querySelector('[data-metric-id="activity.total"]')).not.toBeNull();
     return component!;
   });
-  expect(viewer.shadowRoot!.querySelector('resource-metric-browser')).toBeNull();
+  expect(summary.shadowRoot!.querySelector('iframe')).toBeNull();
+  expect(summary.shadowRoot!.querySelector('resource-metric-browser')).toBeNull();
   linked.remove();
 
   history.replaceState(null, '', '/instance-detail?id=4');
   mockDetails(false);
   const unbound = document.body.appendChild(document.createElement('instance-detail-page'));
-  await vi.waitFor(() => expect(unbound.shadowRoot?.querySelector('hertzbeat-viewer')?.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
-  expect(unbound.shadowRoot?.querySelector('hertzbeat-viewer')?.shadowRoot?.querySelector('resource-metric-browser')).toBeNull();
+  await vi.waitFor(() => expect(unbound.shadowRoot?.querySelector('hertzbeat-kpi-summary')?.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
+  expect(unbound.shadowRoot?.querySelector('hertzbeat-kpi-summary')?.shadowRoot?.querySelector('resource-metric-browser')).toBeNull();
   expect(unbound.shadowRoot?.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim()).toBe('监控数据');
 });
 

@@ -3,9 +3,10 @@ import { hasListPermission } from '../components/resource-list-access.js';
 import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
 import type { ResourceInvestigationLinks } from '../components/resource-investigation-links.js';
-import type { HertzbeatViewer } from '../components/hertzbeat-viewer.js';
-import { activeMetricDetailTab, metricDetailTabs, metricViewerMode, openViewerHistory, type ViewerSelection } from '../components/hertzbeat-detail-navigation.js';
-import '../components/hertzbeat-viewer.js';
+import type { HertzBeatResourceSummary } from '../../../api/generated/public-api.js';
+import type { HertzbeatKpiSummary } from '../components/hertzbeat-kpi-summary.js';
+import '../components/hertzbeat-kpi-summary.js';
+import { mysqlVersionNotice, normalizeDetailTab } from '../components/hertzbeat-resource-helpers.js';
 import { returnToDashboard } from './dashboard-model.js';
 import { monitoringPresentation, readMonitoringSummaries, type MonitoringSummary } from '../components/resource-monitoring-status.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
@@ -30,7 +31,7 @@ import { authFetch } from "../../../api/index.js";
 
 import { evidenceTime, evidenceTimeState } from './health-score-state.js';
 
-interface InstanceDetail { hasCredential?: boolean; db_version?: string | null; id: number; name: string; db_type: string; host: string; port: number; database_name: string; username: string; environment: string; description: string; health_status: "healthy"|"warning"|"critical"|"unknown"|"error"; health_score: number; status: string; lifecycle_state?: 'available' | 'deleting' | 'deleted'; removed_at?: string | null; created_at: string; updated_at: string; }
+interface InstanceDetail { hasCredential?: boolean; hertzbeat?: HertzBeatResourceSummary; db_version?: string | null; id: number; name: string; db_type: string; host: string; port: number; database_name: string; username: string; environment: string; description: string; health_status: "healthy"|"warning"|"critical"|"unknown"|"error"; health_score: number; status: string; lifecycle_state?: 'available' | 'deleting' | 'deleted'; removed_at?: string | null; created_at: string; updated_at: string; }
 interface SlowQuery { total_time_ms?: number; id: string; sql_text: string; avg_time_ms: number; max_time_ms: number | null; execution_count: number; first_seen: string | null; last_seen: string | null; }
 interface Session { wait_kind?: string; id: number; user: string; host: string; database: string; command: string; time_seconds: number; state: string; query: string | null; }
 type ReadStatus = 'idle' | 'loading' | 'success' | 'error' | 'forbidden' | 'unavailable' | 'connection-unavailable' | 'source-unavailable' | 'source-forbidden' | 'source-stale' | 'source-not-bound' | 'source-not-collected';
@@ -281,7 +282,7 @@ export class InstanceDetailPage extends LitElement {
     const params = new URLSearchParams(location.search);
     const explicit = params.get('detailTab');
     const explicitSection = params.get('detailSection');
-    if (explicit === 'collection') {
+    if (explicit === 'collection' || explicit === 'live' || explicit === 'history' || explicit === 'overview') {
       this.activeTab = 'metrics';
       return;
     }
@@ -305,7 +306,7 @@ export class InstanceDetailPage extends LitElement {
       this.diagnosisSection = 'health';
       return;
     }
-    this.activeTab = readDetailTab('instance', id, [...instanceDetailTabs, 'live', 'history']);
+    this.activeTab = normalizeDetailTab(readDetailTab('instance', id, [...instanceDetailTabs, 'live', 'history']));
     if (this.activeTab === 'storage') {
       this.storageSection = 'capacity';
     } else if (this.activeTab === 'performance' && explicitSection && ['topsql', 'sessions'].includes(explicitSection)) {
@@ -410,7 +411,7 @@ export class InstanceDetailPage extends LitElement {
           this.renderRoot.querySelector<ResourceInvestigationLinks>('resource-investigation-links')?.refreshRecentEvents()] : []),
       ]);
       if (instanceId === this.instanceId && version === this.contextVersion) {
-        await this.renderRoot.querySelector<HertzbeatViewer>('hertzbeat-viewer')?.refresh(refreshAccess);
+        await this.renderRoot.querySelector<HertzbeatKpiSummary>('hertzbeat-kpi-summary')?.refresh(refreshAccess);
       }
     } catch { if (instanceId === this.instanceId && version === this.contextVersion) { this._invalidateQueryReads('error'); this.detailReadError = '实例详情读取失败'; } }
     finally { if (version === this.contextVersion) this.isRefreshing = false; }
@@ -466,7 +467,8 @@ export class InstanceDetailPage extends LitElement {
   }
 
   private _goBack() { if (returnToResourceList('instance')) return; if (returnToDashboard()) return; const u = new URL(window.location.href); u.searchParams.set("tab", "instances-db"); u.searchParams.delete("id"); window.history.pushState({}, "", u); window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "instances-db" } })); }
-  private _setTab(tab: string, fromHistory = false, viewerSelection?: ViewerSelection) {
+  private _setTab(rawTab: string, fromHistory = false) {
+    const tab = normalizeDetailTab(rawTab);
     if (tab === this.activeTab) {
       if (!fromHistory) void this.loadTabData();
       return;
@@ -478,7 +480,6 @@ export class InstanceDetailPage extends LitElement {
           : tab === 'storage' ? this.storageSection : tab === 'diagnosis' ? this.diagnosisSection : undefined;
         this.writeSectionUrl(section);
       }
-      if (viewerSelection) openViewerHistory(this, 'instance', this.instanceId, viewerSelection);
       void this.loadTabData();
     }, fromHistory);
   }
@@ -873,7 +874,7 @@ export class InstanceDetailPage extends LitElement {
     if (this.error) return html`<div class="empty"><div class="empty-state"><div class="empty-title">加载失败</div><button class="btn btn-refresh" @click=${this.loadData}>重试</button><button class="btn" @click=${this._goBack}>返回列表</button><div class="empty-desc">${this.error}</div></div></div>`;
     if (!this.instance) return html`<div class="empty"><div class="empty-state"><div class="empty-title">实例不存在</div></div></div>`;
     if (this.instance.lifecycle_state === 'deleted') {
-      const viewingHistory = metricViewerMode(this.activeTab, true) !== 'inactive';
+      const viewingHistory = normalizeDetailTab(this.activeTab) === 'metrics';
       return html`<div class="page">
         <div class="header"><div class="header-left">
           <button class="btn" @click=${this._goBack}>${icons['chevron-left']} 返回列表</button>
@@ -890,10 +891,9 @@ export class InstanceDetailPage extends LitElement {
     }
 
     const supportsViewer = this.instance.lifecycle_state !== 'deleting';
-    const bound = supportsViewer && this.hertzbeatBound;
-    const activeTab = activeMetricDetailTab(this.activeTab, bound, false);
+    const activeTab = normalizeDetailTab(this.activeTab);
     const tabs = [
-      ...metricDetailTabs(bound, activeTab),
+      { key: 'metrics', label: '监控数据' },
       ...instanceDetailTabs.slice(1).map(key => ({ key, label: key === 'logs' ? this.logTabLabel : instanceDetailTabLabels[key] })).filter(tab => tab.label),
     ];
     const monitor = monitoringPresentation(this.monitoring);
@@ -941,10 +941,13 @@ export class InstanceDetailPage extends LitElement {
           </div>
         </div>
 
-        ${supportsViewer ? html`<hertzbeat-viewer .resourceKind=${'instance'} .resourceId=${this.instanceId}
-          .mode=${metricViewerMode(this.activeTab, false)}
+        ${supportsViewer ? html`<hertzbeat-kpi-summary .resourceKind=${'instance'} .resourceId=${this.instanceId}
+          .active=${activeTab === 'metrics'}
+          .hertzbeat=${this.instance.hertzbeat ?? null}
+          .canManage=${hasListPermission('instance:update')}
+          .note=${mysqlVersionNotice(this.instance.db_type, this.instance.db_version)}
           @hertzbeat-binding=${(event: CustomEvent<boolean>) => { this.hertzbeatBound = event.detail; }}
-          @hertzbeat-open-history=${(event: CustomEvent<ViewerSelection>) => this._setTab('history', false, event.detail)}></hertzbeat-viewer>`
+          @hertzbeat-updated=${(event: Event) => { event.preventDefault(); void this.refreshCurrentTab(true); }}></hertzbeat-kpi-summary>`
           : activeTab === 'metrics' ? this._renderNativeMetrics() : nothing}
         ${this._renderTabContent()}
 
@@ -1112,8 +1115,8 @@ export class InstanceDetailPage extends LitElement {
       ? html`<app-card><div role="alert"><p>${this.capacityError}</p><button class="btn btn-refresh" @click=${() => this.loadCapacity()}>重试容量读取</button></div></app-card>`
       : nothing;
     const capacityHistory = this.hertzbeatBound
-      ? html`<p class="overview-note" role="status">旧版 Slide 容量历史采样已随 HertzBeat 监控切换退役，历史容量趋势请在「历史趋势」页签查看。 <button type="button" class="btn btn-sm" @click=${() => this._setTab('history')}>查看历史趋势</button></p>`
-      : html`<p class="overview-note" role="status">旧版 Slide 容量历史采样已随 HertzBeat 监控切换退役；关联 HertzBeat 监控任务后可在「历史趋势」页签查看历史容量趋势。</p>`;
+      ? html`<p class="overview-note" role="status">旧版 Slide 容量历史采样已随 HertzBeat 监控切换退役，历史容量趋势请在「监控数据」页签跳转 HertzBeat 查看。 <button type="button" class="btn btn-sm" @click=${() => this._setTab('metrics')}>查看监控数据</button></p>`
+      : html`<p class="overview-note" role="status">旧版 Slide 容量历史采样已随 HertzBeat 监控切换退役；关联 HertzBeat 监控任务后可在「监控数据」页签跳转查看历史容量趋势。</p>`;
     if (!this.capacity) return html`${errors}${capacityHistory}${this.capacityError ? nothing : html`<app-card><app-empty-state title="暂无容量数据" description="容量接口未返回数据"></app-empty-state></app-card>`}`;
     const cap = this.capacity;
     return html`

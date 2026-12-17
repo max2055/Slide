@@ -18,9 +18,9 @@ async function settle(element: HTMLElement & { updateComplete: Promise<unknown> 
 }
 
 function expectMetricsInactive(element: HTMLElement) {
-  const viewer = element.querySelector('hertzbeat-viewer');
-  expect(viewer?.getAttribute('mode')).toBe('inactive');
-  expect(viewer?.shadowRoot?.querySelector('iframe, resource-metric-browser')).toBeNull();
+  const summary = element.querySelector('hertzbeat-kpi-summary');
+  expect(summary?.hasAttribute('active')).toBe(false);
+  expect(summary?.shadowRoot?.querySelector('iframe, resource-metric-browser')).toBeNull();
 }
 
 describe("network-device-detail", () => {
@@ -30,9 +30,9 @@ describe("network-device-detail", () => {
     document.body.append(element);
     await settle(element);
 
-    const viewer = element.querySelector('hertzbeat-viewer');
-    await vi.waitFor(() => expect(viewer?.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
-    expect(viewer?.shadowRoot?.querySelector('resource-metric-browser')).toBeNull();
+    const summary = element.querySelector('hertzbeat-kpi-summary');
+    await vi.waitFor(() => expect(summary?.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
+    expect(summary?.shadowRoot?.querySelector('resource-metric-browser')).toBeNull();
     expect(authFetch.mock.calls.some(([url]) => String(url) === '/api/resources/network-device/4/hertzbeat/metrics')).toBe(true);
     expect(authFetch.mock.calls.some(([url]) => String(url) === '/api/network-devices/4/metrics')).toBe(false);
     expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/interfaces'))).toBe(false);
@@ -66,9 +66,9 @@ describe("network-device-detail", () => {
       element.deviceId = 4;
       document.body.append(element);
       await settle(element);
-      const viewer = element.querySelector('hertzbeat-viewer');
-      await vi.waitFor(() => expect(viewer?.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
-      expect(viewer?.shadowRoot?.querySelector('resource-metric-browser')).toBeNull();
+      const summary = element.querySelector('hertzbeat-kpi-summary');
+      await vi.waitFor(() => expect(summary?.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
+      expect(summary?.shadowRoot?.querySelector('resource-metric-browser')).toBeNull();
       expect(authFetch.mock.calls.some(([url]) => String(url).startsWith('/api/metrics/'))).toBe(false);
     } finally {
       history.replaceState({}, '', '/');

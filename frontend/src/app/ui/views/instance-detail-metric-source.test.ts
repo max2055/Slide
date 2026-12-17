@@ -5,8 +5,9 @@ import { resolve } from 'path';
 const source = readFileSync(resolve(import.meta.dirname, 'instance-detail.ts'), 'utf8');
 
 describe('instance detail HertzBeat metrics source', () => {
-  it('renders hertzbeat-viewer without a legacy Slide metric fallback', () => {
-    expect(source).toContain('<hertzbeat-viewer');
+  it('renders hertzbeat-kpi-summary without a legacy Slide metric fallback', () => {
+    expect(source).toContain('<hertzbeat-kpi-summary');
+    expect(source).not.toContain('<hertzbeat-viewer');
     expect(source).not.toContain('<resource-metric-browser');
     expect(source).not.toContain('metricSource');
     expect(source).not.toContain('source_contract');

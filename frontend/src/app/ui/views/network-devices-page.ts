@@ -19,6 +19,18 @@ import "../components/app-dialog.js";
 import "../components/app-empty-state.js";
 import "../components/app-form-field.js";
 import "../components/app-ssh-auth-selector.js";
+import "../components/hertzbeat-adopt-dialog.js";
+import {
+  appendMonitorOverrides,
+  buildDeleteQuery,
+  EMPTY_HERTZBEAT_CAPABILITIES,
+  fetchHertzBeatCapabilities,
+  formatHertzBeatSyncError,
+  hertzbeatSyncBadge,
+  isHertzBeatBound,
+  validateMonitorOverrides,
+  type HertzBeatCapabilitiesState,
+} from "../components/hertzbeat-resource-helpers.js";
 
 type DeviceForm = {
   name: string;
@@ -90,6 +102,16 @@ export class NetworkDevicesPage extends LitElement {
   @state() private metricRefreshVersion = 0;
   @state() private metricsLoading = false;
   @state() private canManageDeviceEditor = false;
+  @state() private hertzbeatCapabilities: HertzBeatCapabilitiesState = { ...EMPTY_HERTZBEAT_CAPABILITIES };
+  @state() private showAdoptDialog = false;
+  @state() private monitorInterval = '60';
+  @state() private monitorHost = '';
+  @state() private monitorPort = '';
+  @state() private advancedMonitorOpen = false;
+  @state() private deleteRemote = true;
+  @state() private canForceLocalDelete = false;
+  private initialMonitorOverrides = { interval: '60', host: '', port: '' };
+  private editingDevice: NetworkDevice | null = null;
 
   private openColumnSettings() {
     this.renderRoot.querySelector<ResourceMetricsTable>('resource-metrics-table')?.openColumnSettings();
@@ -102,6 +124,7 @@ export class NetworkDevicesPage extends LitElement {
     this.canManageDeviceEditor = false;
     if (this.editingId !== null) {
       this.editingId = null;
+      this.editingDevice = null;
       this.showDialog = false;
       this.showSshPrivateKey = false;
     }
@@ -149,6 +172,9 @@ export class NetworkDevicesPage extends LitElement {
       const value = await response.json();
       if (request !== this.inventoryRequest) return;
       this.devices = Array.isArray(value) ? value as NetworkDevice[] : [];
+      const capabilities = await fetchHertzBeatCapabilities();
+      if (request !== this.inventoryRequest) return;
+      this.hertzbeatCapabilities = capabilities;
       const url = new URL(location.href);
       if (url.searchParams.has('edit') && !this.showDialog) {
         const editId = Number(url.searchParams.get('edit'));
@@ -200,6 +226,12 @@ export class NetworkDevicesPage extends LitElement {
   private openCreate() {
     this.showSshPrivateKey = false;
     this.editingId = null;
+    this.editingDevice = null;
+    this.monitorInterval = '60';
+    this.monitorHost = '';
+    this.monitorPort = '';
+    this.advancedMonitorOpen = false;
+    this.initialMonitorOverrides = { interval: '60', host: '', port: '' };
     this.savedSnmpVersion = null;
     this.savedSnmpSettings = EMPTY_FORM;
     this.form = { ...EMPTY_FORM };
@@ -210,6 +242,12 @@ export class NetworkDevicesPage extends LitElement {
   private openEdit(device: NetworkDevice) {
     this.showSshPrivateKey = false;
     this.editingId = device.id;
+    this.editingDevice = device;
+    this.monitorInterval = String(device.hertzbeat?.collectionInterval ?? 60);
+    this.monitorHost = device.hertzbeat?.monitorHost ?? '';
+    this.monitorPort = device.hertzbeat?.monitorPort ? String(device.hertzbeat.monitorPort) : '';
+    this.advancedMonitorOpen = Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60');
+    this.initialMonitorOverrides = { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort };
     this.savedSnmpVersion = device.snmpVersion ?? 2;
     this.savedSnmpSettings = EMPTY_FORM;
     this.form = {
@@ -242,6 +280,7 @@ export class NetworkDevicesPage extends LitElement {
     this.showSshPrivateKey = false;
     const id = this.editingId;
     this.showDialog = false;
+    this.editingDevice = null;
     await this.updateComplete;
     const table = this.renderRoot.querySelector<ResourceMetricsTable>('resource-metrics-table');
     await table?.updateComplete;
@@ -346,22 +385,36 @@ export class NetworkDevicesPage extends LitElement {
       this.formError = "请完整填写 SSH 用户名和凭据，或全部留空";
       return;
     }
+    const overrideError = validateMonitorOverrides(this.monitorInterval, this.monitorPort, this.monitorHost);
+    if (overrideError) { this.formError = overrideError; return; }
+    const payload: Record<string, unknown> = this.requestPayload();
+    appendMonitorOverrides(
+      payload,
+      { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort },
+      this.initialMonitorOverrides,
+      this.editingId !== null,
+    );
     this.saving = true;
     this.formError = null;
     try {
       const response = await authFetch(this.editingId ? `/api/network-devices/${this.editingId}` : "/api/network-devices", {
         method: this.editingId ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(this.requestPayload()),
+        body: JSON.stringify(payload),
       });
       if (!response.ok) {
         if (response.status === 403) this.canManageDeviceEditor = false;
         const body = await responseBody(response);
-        throw new Error(String(body.error || "保存网络设备失败"));
+        throw new Error(formatHertzBeatSyncError(typeof body.error === 'string' ? body.error : undefined, "保存网络设备失败"));
       }
+      const saved = await response.json().catch(() => null) as NetworkDevice | null;
       await this.finishCloseDialog();
       await this.loadDevices();
-      showToast('连接信息已保存', 'success');
+      if (saved?.hertzbeat?.syncStatus === 'sync_failed') {
+        showToast(`连接信息已保存，但 ${formatHertzBeatSyncError(saved.hertzbeat.lastError, 'HertzBeat 监控同步失败')}`, 'warning');
+      } else {
+        showToast('连接信息已保存', 'success');
+      }
     } catch (error) {
       this.formError = error instanceof Error ? error.message : "保存网络设备失败";
     } finally {
@@ -445,27 +498,41 @@ export class NetworkDevicesPage extends LitElement {
 
   private confirmDelete(device: NetworkDevice) {
     this.deleteError = "";
+    this.deleteRemote = true;
+    this.canForceLocalDelete = false;
     this.deletingDevice = device;
   }
 
   private closeDeleteDialog() {
-    if (!this.deleting) this.deletingDevice = null;
+    if (!this.deleting) {
+      this.deletingDevice = null;
+      this.deleteRemote = true;
+      this.canForceLocalDelete = false;
+    }
   }
 
-  private async deleteDevice() {
+  private async deleteDevice(forceLocal = false) {
     const device = this.deletingDevice;
     if (!device || this.deleting) return;
+    const hasMonitor = Boolean(device.hertzbeat?.monitorId);
+    const query = buildDeleteQuery({ deleteRemote: !hasMonitor || this.deleteRemote, forceLocal });
     this.deleting = true;
     this.deleteError = "";
     try {
-      const response = await authFetch(`/api/network-devices/${device.id}`, { method: "DELETE" });
+      const response = await authFetch(`/api/network-devices/${device.id}${query}`, { method: "DELETE" });
       if (!response.ok) {
+        const body = await responseBody(response);
+        if (body.error === 'HERTZBEAT_REMOTE_DELETE_FAILED' || body.forceLocalAllowed === true) {
+          this.canForceLocalDelete = true;
+        }
         this.deleteError = response.status === 408 || response.status >= 500
-          ? deleteReceiptUnknown : String((await responseBody(response)).error || "删除失败");
+          ? deleteReceiptUnknown : formatHertzBeatSyncError(typeof body.error === 'string' ? body.error : undefined, "删除失败");
         showToast(this.deleteError, "error");
         return;
       }
       this.deletingDevice = null;
+      this.deleteRemote = true;
+      this.canForceLocalDelete = false;
       await this.loadDevices();
       showToast("网络设备已删除", "success");
     } catch {
@@ -493,7 +560,10 @@ export class NetworkDevicesPage extends LitElement {
     return this.filteredDevices().map((device) => ({
       id: device.id, type: null, model: device.model, version: device.os_version,
       searchValues: [device.name, device.label, device.host, device.site],
-      device: html`<span class="resource-name"><button class="btn-ghost" type="button" title=${device.label || device.name} @click=${() => this.navigate(device.id)}>${device.label || device.name}</button><span class="full-value" aria-hidden="true">${device.label || device.name}</span></span>${device.sshCredentialType === "key" ? html`<app-badge variant=${device.hostKeyFingerprint ? "ok" : "warn"}>${device.hostKeyFingerprint ? "SSH 指纹校验" : device.sshTrustMode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}`,
+      device: (() => {
+        const badge = hertzbeatSyncBadge(device.hertzbeat);
+        return html`<span class="resource-name"><button class="btn-ghost" type="button" title=${device.label || device.name} @click=${() => this.navigate(device.id)}>${device.label || device.name}</button><span class="full-value" aria-hidden="true">${device.label || device.name}</span></span>${device.sshCredentialType === "key" ? html`<app-badge variant=${device.hostKeyFingerprint ? "ok" : "warn"}>${device.hostKeyFingerprint ? "SSH 指纹校验" : device.sshTrustMode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}`;
+      })(),
       address: device.host,
       site: device.site || "--",
       actions: html`<div class="actions">
@@ -507,6 +577,16 @@ export class NetworkDevicesPage extends LitElement {
 
   private renderDialog() {
     if (!this.showDialog) return nothing;
+    const bound = this.editingId !== null && isHertzBeatBound(this.editingDevice?.hertzbeat);
+    const identityLocked = this.saving || bound;
+    const monitorTargetChanged = bound && (
+      this.monitorHost.trim() !== this.initialMonitorOverrides.host.trim()
+      || this.monitorPort.trim() !== this.initialMonitorOverrides.port.trim()
+    );
+    const ciscoUnsupportedSnmp = this.form.vendor === 'cisco' && (
+      this.form.snmpVersion !== 3 || this.form.securityLevel !== 'authPriv'
+      || this.form.authProtocol !== 'SHA' || this.form.privacyProtocol !== 'AES'
+    );
     return html`<resource-editor-shell .heading=${this.editingId ? "编辑网络设备" : "添加网络设备"} .caption=${`${this.form.label || this.form.name || '新资源'} · ${this.form.vendor} · ${this.form.host}`} .busy=${this.saving}
       @editor-close=${this.closeDialog}>
       ${this.editingId ? html`<button slot="actions" class="btn btn-ghost" @click=${() => this.navigate(this.editingId!)}>查看资源详情 ↗</button>` : nothing}
@@ -517,11 +597,11 @@ export class NetworkDevicesPage extends LitElement {
             <span>用于识别和定位网络设备</span>
           </div>
           <div class="device-form-row"><app-form-field label="名称" required .inline=${true}><input class="field" .value=${this.form.name} @input=${(e: Event) => this.updateForm("name", (e.target as HTMLInputElement).value)}></app-form-field>
-          <app-form-field label="主机" required .inline=${true}><input class="field" .value=${this.form.host} @input=${(e: Event) => this.updateForm("host", (e.target as HTMLInputElement).value)}></app-form-field></div>
-          <div class="device-form-row"><app-form-field label="厂商" .inline=${true}><select class="field" .value=${this.form.vendor} @change=${(e: Event) => this.updateForm("vendor", (e.target as HTMLSelectElement).value as NetworkDeviceVendor)}><option value="huawei">Huawei</option><option value="cisco">Cisco</option></select></app-form-field>
+          <app-form-field label="主机" required .inline=${true}><input class="field" .value=${this.form.host} .disabled=${identityLocked} @input=${(e: Event) => this.updateForm("host", (e.target as HTMLInputElement).value)}></app-form-field></div>
+          <div class="device-form-row"><app-form-field label="厂商" .inline=${true}><select class="field" .value=${this.form.vendor} .disabled=${identityLocked} @change=${(e: Event) => this.updateForm("vendor", (e.target as HTMLSelectElement).value as NetworkDeviceVendor)}><option value="huawei">Huawei</option><option value="cisco">Cisco</option></select></app-form-field>
           <app-form-field label="型号（可选）" .inline=${true}><input class="field" .value=${this.form.model} @input=${(e: Event) => this.updateForm("model", (e.target as HTMLInputElement).value)}></app-form-field></div>
           <div class="device-form-row"><app-form-field label="OS 版本（可选）" .inline=${true}><input class="field" .value=${this.form.osVersion} @input=${(e: Event) => this.updateForm("osVersion", (e.target as HTMLInputElement).value)}></app-form-field></div>
-          <div class="device-form-row"><app-form-field label="SNMP 端口" .inline=${true}><input class="field" type="number" min="1" max="65535" step="1" .value=${this.form.snmpPort} @input=${(e: Event) => this.updateForm("snmpPort", (e.target as HTMLInputElement).value)}></app-form-field>
+          <div class="device-form-row"><app-form-field label="SNMP 端口" .inline=${true}><input class="field" type="number" min="1" max="65535" step="1" .value=${this.form.snmpPort} .disabled=${identityLocked} @input=${(e: Event) => this.updateForm("snmpPort", (e.target as HTMLInputElement).value)}></app-form-field>
           <app-form-field label="SSH 端口" .inline=${true}><input class="field" type="number" min="1" max="65535" step="1" .value=${this.form.sshPort} @input=${(e: Event) => this.updateForm("sshPort", (e.target as HTMLInputElement).value)}></app-form-field></div>
         </section>
         <section class="device-form-section">
@@ -533,9 +613,21 @@ export class NetworkDevicesPage extends LitElement {
           ${this.form.snmpVersion === 2 ? html`<app-form-field label="Community" required .inline=${true}><input class="field" autocomplete="off" type="password" .value=${this.form.community} @input=${(e: Event) => this.updateForm("community", (e.target as HTMLInputElement).value)}></app-form-field>` : html`<app-form-field label="SNMPv3 用户名" required .inline=${true}><input class="field" autocomplete="off" .value=${this.form.username} @input=${(e: Event) => this.updateForm("username", (e.target as HTMLInputElement).value)}></app-form-field>`}</div>
           ${this.form.snmpVersion === 3 ? html`<div class="device-form-row"><app-form-field label="安全级别" .inline=${true}><select class="field" .value=${this.form.securityLevel} @change=${(e: Event) => this.updateForm("securityLevel", (e.target as HTMLSelectElement).value as DeviceForm["securityLevel"])}><option value="authPriv">authPriv</option><option value="authNoPriv">authNoPriv</option><option value="noAuthNoPriv">noAuthNoPriv</option></select></app-form-field>
           <app-form-field label="认证协议" .inline=${true}><select class="field" .value=${this.form.authProtocol} @change=${(e: Event) => this.updateForm("authProtocol", (e.target as HTMLSelectElement).value as DeviceForm["authProtocol"])}><option value="SHA">SHA</option><option value="MD5">MD5</option></select></app-form-field></div>
-          <div class="device-form-row"><app-form-field label="认证密钥" .inline=${true}><input class="field" type="password" autocomplete="new-password" .value=${this.form.authSecret} @input=${(e: Event) => this.updateForm("authSecret", (e.target as HTMLInputElement).value)}></app-form-field>
-          <app-form-field label="隐私密钥" .inline=${true}><input class="field" type="password" autocomplete="new-password" .value=${this.form.privacySecret} @input=${(e: Event) => this.updateForm("privacySecret", (e.target as HTMLInputElement).value)}></app-form-field></div>` : nothing}
+          <div class="device-form-row"><app-form-field label="隐私协议" .inline=${true}><select class="field" aria-label="隐私协议" .value=${this.form.privacyProtocol} @change=${(e: Event) => this.updateForm("privacyProtocol", (e.target as HTMLSelectElement).value as DeviceForm["privacyProtocol"])}><option value="AES">AES</option><option value="DES">DES</option></select></app-form-field>
+          <app-form-field label="认证密钥" .inline=${true}><input class="field" type="password" autocomplete="new-password" .value=${this.form.authSecret} @input=${(e: Event) => this.updateForm("authSecret", (e.target as HTMLInputElement).value)}></app-form-field></div>
+          <div class="device-form-row"><app-form-field label="隐私密钥" .inline=${true}><input class="field" type="password" autocomplete="new-password" .value=${this.form.privacySecret} @input=${(e: Event) => this.updateForm("privacySecret", (e.target as HTMLInputElement).value)}></app-form-field></div>` : nothing}
+          ${ciscoUnsupportedSnmp ? html`<p class="hb-note hb-note--warn">提示：当前 HertzBeat <code>snmp_if_mib</code> 模板仅支持 Cisco SNMPv3 <code>authPriv</code>（SHA/AES），其他组合将仅在 Slide 本地保存，不会自动创建监控任务。</p>` : nothing}
         </section>
+        ${bound ? html`<p class="hb-note">该设备已关联 HertzBeat 监控任务${this.editingDevice?.hertzbeat?.monitorId ? `（#${this.editingDevice.hertzbeat.monitorId}）` : ''}，主机、厂商与 SNMP 端口已锁定；如需变更目标请删除后重建。</p>` : nothing}
+        <details class="hb-advanced" ?open=${this.advancedMonitorOpen} @toggle=${(e: Event) => { this.advancedMonitorOpen = (e.target as HTMLDetailsElement).open; }}>
+          <summary>高级监控选项</summary>
+          <div class="hb-advanced-grid">
+            <app-form-field label="采集周期（秒）" hint="30–3600 秒，默认 60 秒" .inline=${true}><input class="field" aria-label="采集周期（秒）" type="number" min="30" max="3600" .value=${this.monitorInterval} .disabled=${this.saving} @input=${(e: Event) => { this.monitorInterval = (e.target as HTMLInputElement).value; }}></app-form-field>
+            <app-form-field label="采集主机覆盖（可选）" hint="仅当 HertzBeat 需经不同地址采集时填写" .inline=${true}><input class="field" aria-label="采集主机覆盖" type="text" placeholder="留空沿用主机地址" .value=${this.monitorHost} .disabled=${this.saving} @input=${(e: Event) => { this.monitorHost = (e.target as HTMLInputElement).value; }}></app-form-field>
+            <app-form-field label="采集端口覆盖（可选）" hint="1–65535，留空沿用 SNMP 端口" .inline=${true}><input class="field" aria-label="采集端口覆盖" type="number" min="1" max="65535" placeholder="留空沿用端口" .value=${this.monitorPort} .disabled=${this.saving} @input=${(e: Event) => { this.monitorPort = (e.target as HTMLInputElement).value; }}></app-form-field>
+          </div>
+          ${monitorTargetChanged ? html`<p class="hb-note hb-note--warn" role="note">修改采集主机或端口会旋转告警绑定键（binding_key），并在 HertzBeat 中开启新的历史序列。</p>` : nothing}
+        </details>
         <section class="device-form-section device-form-section--ssh credential-section">
           <div class="section-heading">
             <h3 tabindex="-1">SSH 凭据</h3>
@@ -571,12 +663,25 @@ export class NetworkDevicesPage extends LitElement {
   private renderDeleteDialog() {
     const device = this.deletingDevice;
     if (!device) return nothing;
+    const monitorId = device.hertzbeat?.monitorId ?? null;
+    const isAdopted = device.hertzbeat?.ownership === 'adopted';
     return html`<app-dialog .open=${true} size="sm" title="确认删除网络设备" .closeOnOverlay=${false} @app-dialog-close=${this.closeDeleteDialog}>
-      <p>确定删除“${device.label || device.name}”吗？此操作不可撤销。</p>
-      ${this.deleteError ? html`<p role="alert">${this.deleteError}</p>` : nothing}
-      <div slot="footer" class="dialog-actions">
+      <p>确定物理删除“${device.label || device.name}”吗？若仍有关联资源将被阻止；删除后不可撤销。</p>
+      ${monitorId !== null ? html`
+        <label class="hb-delete-option">
+          <input type="checkbox" .checked=${this.deleteRemote} ?disabled=${this.deleting}
+            @change=${(e: Event) => { this.deleteRemote = (e.target as HTMLInputElement).checked; this.canForceLocalDelete = false; }} />
+          <span>
+            同时删除 HertzBeat 中的既有监控任务（#${monitorId}）
+            ${isAdopted ? html`<small>该任务为导入认领，取消勾选将仅在 Slide 解绑并保留 HertzBeat 监控任务。</small>` : nothing}
+          </span>
+        </label>
+      ` : nothing}
+      ${this.deleteError ? html`<p role="alert" class="form-error">${this.deleteError}</p>` : nothing}
+      <div slot="footer" class="dialog-actions" style="flex-wrap:wrap;">
         <button class="btn" type="button" @click=${this.closeDeleteDialog} .disabled=${this.deleting}>取消</button>
-        <button class="btn-primary btn-danger" type="button" @click=${this.deleteDevice} .disabled=${this.deleting}>${this.deleting ? "删除中…" : "确认删除"}</button>
+        ${this.canForceLocalDelete ? html`<button class="btn-danger-outline" type="button" @click=${() => void this.deleteDevice(true)} .disabled=${this.deleting}>${this.deleting ? "删除中…" : "仅删除本地记录（强制）"}</button>` : nothing}
+        <button class="btn-primary btn-danger" type="button" @click=${() => void this.deleteDevice(false)} .disabled=${this.deleting}>${this.deleting ? "删除中…" : "确认删除"}</button>
       </div>
     </app-dialog>`;
   }
@@ -610,6 +715,16 @@ export class NetworkDevicesPage extends LitElement {
       .dialog-actions .btn-primary { min-height:40px; }
       .dialog-actions .btn-primary { min-width:88px; }
       .form-error { color:var(--danger); font-size:var(--text-sm); overflow-wrap:anywhere; }
+      network-devices-page details.hb-advanced { border:1px solid var(--border); border-radius:var(--radius-md); padding:var(--space-md); background:var(--bg-elevated); }
+      network-devices-page details.hb-advanced summary { cursor:pointer; font-size:var(--text-sm); font-weight:600; color:var(--text-strong); }
+      network-devices-page details.hb-advanced[open] summary { margin-bottom:var(--space-md); }
+      network-devices-page .hb-advanced-grid { display:grid; gap:var(--space-md); }
+      network-devices-page .hb-advanced-grid .field { width:100%; min-width:0; }
+      network-devices-page .hb-note { margin:0; font-size:var(--text-xs); color:var(--muted); line-height:1.5; }
+      network-devices-page .hb-note--warn { color:var(--warn); }
+      network-devices-page .hb-delete-option { display:flex; align-items:flex-start; gap:var(--space-sm); margin:var(--space-md) 0; padding:var(--space-sm) var(--space-md); border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--bg-elevated); font-size:var(--text-sm); cursor:pointer; }
+      network-devices-page .hb-delete-option input { margin-top:3px; flex-shrink:0; }
+      network-devices-page .hb-delete-option small { display:block; color:var(--muted); font-size:var(--text-xs); margin-top:2px; }
       @media (max-width:680px) {
         .network-device-table .data-table th:nth-child(2),
         .network-device-table .data-table td:nth-child(2) { display:none; }
@@ -642,6 +757,7 @@ export class NetworkDevicesPage extends LitElement {
               <button class="btn resource-action" type="button" aria-haspopup="dialog" @click=${this.openColumnSettings} .disabled=${filtered.length === 0}>列设置</button>
             ${this.activeFilterCount > 0 ? html`<button class="btn-ghost resource-filter-reset" type="button" @click=${this.resetFilters}>重置筛选</button>` : nothing}
             <button aria-busy=${String(this.loading || this.metricsLoading)} class="btn btn-refresh resource-action resource-action--refresh" type="button" .disabled=${this.loading || this.metricsLoading} @click=${this.loadDevices}> 刷新</button>
+            ${this.hertzbeatCapabilities.managedInventory && this.canManageDeviceEditor ? html`<button class="btn resource-action" type="button" @click=${() => { this.showAdoptDialog = true; }}>${icons.download} 从 HertzBeat 导入</button>` : nothing}
             <button class="btn-primary resource-action resource-action--add" type="button" .disabled=${!this.canManageDeviceEditor} title=${this.canManageDeviceEditor ? '添加设备' : '需要网络设备管理权限'} @click=${() => this.canManageDeviceEditor && this.openCreate()}>${icons.plus} 添加设备</button>
           </div>
         </div>
@@ -658,6 +774,20 @@ export class NetworkDevicesPage extends LitElement {
               </div>`
             : html`<app-empty-state title="暂无网络设备" description="添加网络设备以开始只读采集。" icon="globe"></app-empty-state>`}
       </app-card>`}
-      ${this.renderDeleteDialog()}`}`;
+      ${this.renderDeleteDialog()}
+      <hertzbeat-adopt-dialog
+        .open=${this.showAdoptDialog}
+        resourceKind="network-device"
+        .existingResources=${this.devices.map((device) => ({
+          id: device.id,
+          name: device.label || device.name,
+          host: device.host,
+          port: device.snmp_port,
+          vendor: device.vendor,
+          bound: isHertzBeatBound(device.hertzbeat),
+        }))}
+        @close=${() => { this.showAdoptDialog = false; }}
+        @adopted=${() => void this.loadDevices()}
+      ></hertzbeat-adopt-dialog>`}`;
   }
 }

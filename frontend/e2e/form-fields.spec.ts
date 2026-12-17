@@ -300,7 +300,7 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
 
   test('active and aggregate event views retain accessible tabs and status controls', async ({ page }, info) => {
     await openPage(page, '/events', {
-      '/api/monitoring/hertzbeat/capabilities': { managedPostgres: false, managedMysql84: false },
+      '/api/monitoring/hertzbeat/capabilities': { configured: false, managedInventory: false },
       '/api/monitoring/hertzbeat/events': { enabled: true, upstreamStatus: 'fresh', items: [], nextOffset: null },
       '/api/servers': [{ id: 7, host: 'server-test' }],
     });

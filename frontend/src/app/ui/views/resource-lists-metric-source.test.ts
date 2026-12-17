@@ -23,9 +23,10 @@ describe('resource pages use the formal formal metrics source', () => {
     expect(text).not.toContain('_metricSummary');
   });
 
-  it('uses hertzbeat-viewer exclusively on the server detail page', () => {
+  it('uses hertzbeat-kpi-summary exclusively on the server detail page', () => {
     const text = source('server-detail.ts');
-    expect(text).toContain('<hertzbeat-viewer');
+    expect(text).toContain('<hertzbeat-kpi-summary');
+    expect(text).not.toContain('<hertzbeat-viewer');
     expect(text).not.toContain('<resource-metric-browser');
     expect(text).not.toContain('/metrics/history');
     expect(text).not.toMatch(/\/api\/servers\/\$\{[^}]+\}\/metrics/);
@@ -33,9 +34,10 @@ describe('resource pages use the formal formal metrics source', () => {
     expect(text).not.toContain('旧版趋势');
   });
 
-  it('uses hertzbeat-viewer for trends and the interface inventory API for interfaces', () => {
+  it('uses hertzbeat-kpi-summary for metrics and the interface inventory API for interfaces', () => {
     const text = source('network-device-detail.ts');
-    expect(text).toContain('<hertzbeat-viewer');
+    expect(text).toContain('<hertzbeat-kpi-summary');
+    expect(text).not.toContain('<hertzbeat-viewer');
     expect(text).not.toContain('<resource-metric-browser');
     expect(text).not.toContain('概览来自兼容采集');
     expect(text).not.toContain('`/api/network-devices/${id}/metrics`');

@@ -3,9 +3,9 @@ import { hasListPermission } from '../components/resource-list-access.js';
 import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
 import type { ResourceInvestigationLinks } from '../components/resource-investigation-links.js';
-import type { HertzbeatViewer } from '../components/hertzbeat-viewer.js';
-import { activeMetricDetailTab, metricDetailTabs, metricViewerMode, openViewerHistory, type ViewerSelection } from '../components/hertzbeat-detail-navigation.js';
-import '../components/hertzbeat-viewer.js';
+import type { HertzbeatKpiSummary } from '../components/hertzbeat-kpi-summary.js';
+import '../components/hertzbeat-kpi-summary.js';
+import { normalizeDetailTab } from '../components/hertzbeat-resource-helpers.js';
 import { returnToDashboard } from './dashboard-model.js';
 import { LitElement, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
@@ -34,7 +34,7 @@ import "../components/app-empty-state.js";
 import "../components/app-form-field.js";
 
 const networkDetailTabs = [{ key: 'interfaces', label: '接口' }, { key: 'relations', label: '关联资源' }, { key: 'backups', label: '配置备份' }];
-const networkDetailTabKeys = ['metrics', 'live', 'history', ...networkDetailTabs.map(tab => tab.key)];
+const networkDetailTabKeys = ['metrics', ...networkDetailTabs.map(tab => tab.key)];
 
 const backupTimeZone = '北京时间（UTC+8）';
 const backupTimeFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -113,11 +113,11 @@ export class NetworkDeviceDetail extends LitElement {
   private syncDetailTab() {
     const id = this.validId();
     const explicit = new URLSearchParams(location.search).get('detailTab');
-    if (explicit === 'collection') {
+    if (explicit === 'collection' || explicit === 'live' || explicit === 'history' || explicit === 'overview') {
       this.activeTab = 'metrics';
       return;
     }
-    this.activeTab = id === null ? 'metrics' : readDetailTab('network_device', id, networkDetailTabKeys);
+    this.activeTab = id === null ? 'metrics' : normalizeDetailTab(readDetailTab('network_device', id, [...networkDetailTabKeys, 'live', 'history']));
   }
 
   private onPopState = () => {
@@ -130,10 +130,10 @@ export class NetworkDeviceDetail extends LitElement {
     }
   };
 
-  private setDetailTab(tab: string, fromHistory = false, viewerSelection?: ViewerSelection) {
+  private setDetailTab(rawTab: string, fromHistory = false) {
+    const tab = normalizeDetailTab(rawTab);
     selectDetailTab(this, this.activeTab, tab, () => {
       this.activeTab = tab;
-      if (viewerSelection) openViewerHistory(this, 'network_device', this.validId(), viewerSelection);
       if (tab === 'interfaces') void this.loadInterfaces();
     }, fromHistory);
   }
@@ -185,7 +185,7 @@ export class NetworkDeviceDetail extends LitElement {
       this.relations=relations.status==='fulfilled'&&Array.isArray(relations.value.relations)?relations.value.relations:[];
       if (sameDevice) {
         await Promise.all([
-          this.querySelector<HertzbeatViewer>('hertzbeat-viewer')?.refresh(true),
+          this.querySelector<HertzbeatKpiSummary>('hertzbeat-kpi-summary')?.refresh(true),
           this.querySelector<ResourceInvestigationLinks>('resource-investigation-links')?.refreshRecentEvents(),
         ]);
       }
@@ -197,9 +197,12 @@ export class NetworkDeviceDetail extends LitElement {
   }
 
   private renderMetrics(id: number | null) {
-    return html`<hertzbeat-viewer .resourceKind=${'network-device'} .resourceId=${id} .mode=${metricViewerMode(this.activeTab, false)}
+    return html`<hertzbeat-kpi-summary .resourceKind=${'network-device'} .resourceId=${id}
+      .active=${normalizeDetailTab(this.activeTab) === 'metrics'}
+      .hertzbeat=${this.device?.hertzbeat ?? null}
+      .canManage=${hasListPermission('network_devices:manage')}
       @hertzbeat-binding=${(event: CustomEvent<boolean>) => { this.hertzbeatBound = event.detail; }}
-      @hertzbeat-open-history=${(event: CustomEvent<ViewerSelection>) => this.setDetailTab('history', false, event.detail)}></hertzbeat-viewer>`;
+      @hertzbeat-updated=${(event: Event) => { event.preventDefault(); void this.loadContext(true); }}></hertzbeat-kpi-summary>`;
   }
 
   private async loadMonitoring(id: number, version: number) {
@@ -241,14 +244,14 @@ export class NetworkDeviceDetail extends LitElement {
       <label>名称或别名 <input aria-label="接口名称或别名" .value=${this.interfaceSearch} @input=${(e:Event)=>this.interfaceSearch=(e.target as HTMLInputElement).value}></label>
       <label>运行状态 <select aria-label="接口运行状态" .value=${this.interfaceStatus} @change=${(e:Event)=>this.interfaceStatus=(e.target as HTMLSelectElement).value}><option value="">全部状态</option>${[...new Set([...this.interfaces.map(row=>row.operStatus), this.interfaceStatus].filter(Boolean))].map(value=>html`<option value=${value}>${operStatusLabel(value)}</option>`)}</select></label>
       <button aria-busy=${String(this.interfacesLoading)} class="btn btn-refresh" ?disabled=${this.interfacesLoading} @click=${()=>this.loadInterfaces()}>${this.interfacesError ? "重试读取接口" : "刷新接口"}</button>
-    </div>${!this.interfacesLoading && !this.interfacesError ? html`<p class="meta">显示 ${rows.length} / ${this.interfaces.length} 个已保存接口。${this.hertzbeatBound ? '实测流量见「实时数据」。' : ''}最后发现时间不代表当前在线。</p>` : nothing}
+    </div>${!this.interfacesLoading && !this.interfacesError ? html`<p class="meta">显示 ${rows.length} / ${this.interfaces.length} 个已保存接口。${this.hertzbeatBound ? '实测指标见「监控数据」。' : ''}最后发现时间不代表当前在线。</p>` : nothing}
       ${this.interfacesError ? html`<p role="alert" class="error">${this.interfacesError}</p>` : this.interfacesLoading ? html`<p role="status">正在读取接口…</p>` : rows.length ? html`<app-data-table tabindex="0" role="region" aria-label="接口列表，可横向滚动" .dense=${true} .columns=${[{key:'name',label:'接口 / 别名'},{key:'status',label:'管理 / 运行状态（发现时）'},{key:'speed',label:'标称容量'},{key:'seen',label:'最后发现'},{key:'actions',label:'操作'}]}
         .rows=${rows.map(row => ({
             name: html`<strong>${row.ifName}</strong><div>${row.ifAlias || '无别名'} · #${row.ifIndex}</div>`,
             status: `${adminStatusLabel(row.adminStatus)} / ${operStatusLabel(row.operStatus)}`,
             speed: row.speedBps === null ? '未知' : `${row.speedBps} bit/s`,
             seen: html`${row.lastSeenAt ? html`<time datetime=${row.lastSeenAt}>${new Date(row.lastSeenAt).toLocaleString('zh-CN')}</time>` : '未知'}`,
-            actions: html`<button class="btn-ghost" type="button" @click=${() => this.setDetailTab(this.hertzbeatBound ? 'live' : 'metrics')}>查看指标</button>`,
+            actions: html`<button class="btn-ghost" type="button" @click=${() => this.setDetailTab('metrics')}>查看指标</button>`,
           }))}></app-data-table>` : html`<app-empty-state title=${this.interfaces.length ? '没有匹配的接口' : '设备没有已保存的接口记录'} description="接口记录缺失不代表设备没有接口，也不能推断设备健康。"></app-empty-state>`}
     </app-card>`;
   }
@@ -449,8 +452,8 @@ export class NetworkDeviceDetail extends LitElement {
 
   render() {
     const id = this.validId();
-    const activeTab = activeMetricDetailTab(this.activeTab, this.hertzbeatBound, false);
-    const tabs = [...metricDetailTabs(this.hertzbeatBound, activeTab), ...networkDetailTabs];
+    const activeTab = normalizeDetailTab(this.activeTab);
+    const tabs = [{ key: 'metrics', label: '监控数据' }, ...networkDetailTabs];
     const monitor = monitoringPresentation(this.monitoring);
     const monitorLabel = monitor.label;
     const vendorLabel = this.device ? [this.device.vendor === 'cisco' ? 'Cisco' : 'Huawei', this.device.model].filter(Boolean).join(' ') : '';

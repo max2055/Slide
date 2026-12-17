@@ -357,7 +357,7 @@ export class HertzbeatSettingsPage extends LitElement {
 
         ${this.saved?.legacyEnvActive ? html`
           <div class="banner" role="note">
-            当前检测到环境变量中的旧版 <code>SLIDE_HERTZBEAT_*</code> 过渡配置。此处保存后会加密写入平台数据库（<code>system_config</code>），可在「测试连接」中立即校验；监控读链路与告警同步的动态切换将在 PR 2 接通。
+            当前检测到环境变量中的旧版 <code>SLIDE_HERTZBEAT_*</code> 过渡配置。此处保存后会加密写入平台数据库（<code>system_config</code>）并立即生效，可在「测试连接」中先完成校验；完成资源导入后即可移除旧环境变量。
           </div>
         ` : nothing}
 
