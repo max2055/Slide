@@ -1106,7 +1106,7 @@ export class ServersPage extends LitElement {
             ${icons['triangle-alert']}
           </div>
           <div style="font-size:var(--text-md);color:var(--muted);">
-            确定要物理删除服务器 ${this._deletingServer.host} 吗？若存在关联数据库实例或历史巡检报告将被阻止；删除后不可撤销。
+            确定要删除服务器 ${this._deletingServer.host} 吗？若存在关联数据库实例或历史巡检报告将被阻止；历史告警记录将保留，地址可重新纳管。
           </div>
           ${monitorId !== null ? html`
             <label class="delete-option">

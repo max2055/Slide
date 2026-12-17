@@ -135,7 +135,7 @@ describe.skipIf(!port)('HertzBeat resource health truth & binding integrity on r
     await connection.query(`USE ${database}`);
     pool = fixturePool(database);
     await connection.query("CREATE TABLE database_instances (id INT UNSIGNED PRIMARY KEY, host VARCHAR(255), port INT, db_type VARCHAR(32), database_name VARCHAR(128), status VARCHAR(32), lifecycle_state VARCHAR(32) DEFAULT 'available')");
-    await connection.query("CREATE TABLE servers (id INT UNSIGNED PRIMARY KEY, host VARCHAR(255), port INT, os_type VARCHAR(32), status VARCHAR(32), collection_enabled BOOLEAN)");
+    await connection.query("CREATE TABLE servers (id INT UNSIGNED PRIMARY KEY, host VARCHAR(255), port INT, os_type VARCHAR(32), status VARCHAR(32), collection_enabled BOOLEAN, lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available')");
     await connection.query("CREATE TABLE cron_job_logs (status VARCHAR(32), started_at DATETIME)");
     const managedSql = readFileSync(new URL('../sql/migrations/182_hertzbeat_managed_monitors.sql', import.meta.url), 'utf8');
     await connection.query(managedSql);

@@ -253,7 +253,8 @@ export function createSqlStore(poolProvider: () => Pick<Pool, 'execute' | 'getCo
       try {
         await connection.beginTransaction();
         // Serialize all versions for a device, including its very first backup.
-        await connection.execute('SELECT id FROM network_devices WHERE id = ? FOR UPDATE', [input.deviceId]);
+        const [deviceRows] = await connection.execute("SELECT id FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' FOR UPDATE", [input.deviceId]);
+        if (!Array.isArray(deviceRows) || deviceRows.length === 0) throw new Error('NETWORK_DEVICE_NOT_FOUND');
         const [existing] = await connection.execute('SELECT id, device_id AS deviceId, version_no AS versionNo, content_sha256 AS contentSha256, source_protocol AS sourceProtocol, collected_at AS collectedAt, size_bytes AS sizeBytes, redaction_status AS redactionStatus FROM network_device_config_backups WHERE device_id = ? AND content_sha256 = ? LIMIT 1 FOR UPDATE', [input.deviceId, input.contentSha256]);
         const duplicate = (existing as any[])[0];
         let summary: ConfigBackupSummary;

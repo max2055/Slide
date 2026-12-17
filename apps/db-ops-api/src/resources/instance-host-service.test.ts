@@ -404,10 +404,11 @@ describe('MysqlInstanceHostStore current relation integrity', () => {
     const method = source.slice(source.indexOf('async deleteServer'), source.indexOf('async testConnection'));
     expect(method).toContain('getConnection()');
     expect(method).toContain('beginTransaction()');
-    expect(method).toMatch(/SELECT id FROM servers WHERE id = \? FOR UPDATE/);
+    expect(method).toMatch(/SELECT id FROM servers WHERE id = \? AND lifecycle_state <> 'deleted' FOR UPDATE/);
     expect(method).toContain("relation_type = 'runs_on'");
     expect(method).toMatch(/valid_until IS NULL OR valid_until > NOW\(6\)/);
     expect(method).not.toContain('valid_from <=');
-    expect(method.indexOf('FOR UPDATE')).toBeLessThan(method.indexOf('DELETE FROM servers'));
+    expect(method).toContain("lifecycle_state = 'deleted'");
+    expect(method.indexOf('FOR UPDATE')).toBeLessThan(method.indexOf('UPDATE servers'));
   });
 });

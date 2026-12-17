@@ -67,7 +67,7 @@ const networkTargetColumns: Record<string, string[]> = {
 };
 
 const networkRequiredIndexes: Array<[string, string]> = [
-  ['network_devices', 'uq_network_device_host_snmp'],
+  ['network_devices', 'uk_network_device_physical_occupancy'],
   ['network_device_credentials', 'uq_network_device_credential_protocol'],
   ['network_device_interfaces', 'uq_network_device_interface'],
   ['network_device_observations', 'idx_network_device_observation_latest'],

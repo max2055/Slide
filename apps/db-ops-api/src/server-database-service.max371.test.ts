@@ -95,7 +95,7 @@ function createMemoryPool() {
       if (failDriver) {
         throw driverError('ER_NO_SUCH_TABLE', 1146, "Table 'max371.servers' doesn't exist; marker max371-driver-secret");
       }
-      const assignments = sql.slice('UPDATE servers SET '.length).replace(/ WHERE id = \?$/, '').split(', ');
+      const assignments = sql.slice('UPDATE servers SET '.length).replace(/ WHERE id = \?(?: AND lifecycle_state <> 'deleted')?$/, '').split(', ');
       const id = Number(values[values.length - 1]);
       const row = table.find(item => item.id === id);
       if (!row) return [{ affectedRows: 0 }, []];
@@ -408,7 +408,7 @@ function createLifecyclePool() {
       }
       if (!sql.startsWith('UPDATE servers SET ')) throw new Error(`unexpected sql ${sql}`);
       if (failStatement) throw driverError('ER_NO_SUCH_TABLE', 1146, 'max371-r1-statement');
-      const assignments = sql.slice('UPDATE servers SET '.length).replace(/ WHERE id = \?$/, '').split(', ');
+      const assignments = sql.slice('UPDATE servers SET '.length).replace(/ WHERE id = \?(?: AND lifecycle_state <> 'deleted')?$/, '').split(', ');
       const id = Number(values[values.length - 1]);
       const row = table.find(item => item.id === id);
       if (!row) return [{ affectedRows: 0 }, []];

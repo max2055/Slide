@@ -139,7 +139,7 @@ describe('SNMP replacement transaction', () => {
   it('default collector lookup excludes SSH credentials', async () => {
     const execute = vi.fn().mockResolvedValue([[]]);
     await new NetworkDeviceDatabaseService(() => poolFor(execute)).getCredentials(7);
-    expect(execute.mock.calls[0][0]).toContain("AND protocol IN ('snmpv2c','snmpv3')");
+    expect(execute.mock.calls[0][0]).toContain("AND c.protocol IN ('snmpv2c','snmpv3')");
   });
 });
 
@@ -150,7 +150,7 @@ describe('nullable network device metadata SQL', () => {
     const service = new NetworkDeviceDatabaseService(() => poolFor(execute));
     expect(await service.updateDevice(7, input)).toEqual({ success: true });
     expect(execute.mock.calls.find(([sql]) => String(sql).startsWith('UPDATE network_devices'))).toEqual([
-      'UPDATE network_devices SET os_version = ?, serial_number = ? WHERE id = ?', [null, null, 7],
+      "UPDATE network_devices SET os_version = ?, serial_number = ? WHERE id = ? AND lifecycle_state <> 'deleted'", [null, null, 7],
     ]);
   });
 });

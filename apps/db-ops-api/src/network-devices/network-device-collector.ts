@@ -134,7 +134,7 @@ export class MysqlNetworkDeviceCollectionStore implements NetworkDeviceCollectio
 
   async getDevice(id: number): Promise<NetworkDeviceCollectionTarget | null> {
     const [rows] = await this.pool().execute<Array<any>>(
-      'SELECT id, host, snmp_port AS snmpPort, model, os_version AS osVersion, collection_enabled AS collectionEnabled FROM network_devices WHERE id = ? LIMIT 1', [id],
+      "SELECT id, host, snmp_port AS snmpPort, model, os_version AS osVersion, collection_enabled AS collectionEnabled FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1", [id],
     );
     const row = rows[0];
     return row ? { ...row, id: Number(row.id), snmpPort: Number(row.snmpPort), collectionEnabled: Boolean(row.collectionEnabled) } : null;
@@ -142,7 +142,7 @@ export class MysqlNetworkDeviceCollectionStore implements NetworkDeviceCollectio
 
   async getCollectionEnabledDevices(): Promise<NetworkDeviceCollectionTarget[]> {
     const [rows] = await this.pool().execute<Array<any>>(
-      'SELECT id, host, snmp_port AS snmpPort, model, os_version AS osVersion, collection_enabled AS collectionEnabled FROM network_devices WHERE collection_enabled = 1 ORDER BY id',
+      "SELECT id, host, snmp_port AS snmpPort, model, os_version AS osVersion, collection_enabled AS collectionEnabled FROM network_devices WHERE collection_enabled = 1 AND lifecycle_state <> 'deleted' ORDER BY id",
     );
     return rows.map((row) => ({ ...row, id: Number(row.id), snmpPort: Number(row.snmpPort), collectionEnabled: true }));
   }

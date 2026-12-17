@@ -120,6 +120,7 @@ describe.skipIf(!acceptanceEnabled())('MAX-380 unknown os_type survives the real
         status ENUM('online','offline','error','unreachable') NOT NULL DEFAULT 'offline',
         last_check_at DATETIME DEFAULT NULL,
         collection_enabled TINYINT(1) NOT NULL DEFAULT 0,
+        lifecycle_state ENUM('available','deleting','deleted') NOT NULL DEFAULT 'available',
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         PRIMARY KEY (id),

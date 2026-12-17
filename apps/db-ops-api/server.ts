@@ -1602,10 +1602,11 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     try {
       const serverId = Number((request.params as any).id);
       const query = (request.query ?? {}) as { deleteRemote?: string; forceLocal?: string };
+      const removedBy = Number((request as any).user?.userId) || null;
       const result = await managedInventoryService.deleteServer(
         serverId,
         { deleteRemote: query.deleteRemote !== 'false', forceLocal: query.forceLocal === 'true' },
-        (targetId) => serverDatabaseService.deleteServer(targetId),
+        (targetId) => serverDatabaseService.deleteServer(targetId, removedBy),
       );
       if (result.success) {
         reply.send({ message: '删除成功' });

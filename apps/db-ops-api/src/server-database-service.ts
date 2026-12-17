@@ -182,6 +182,7 @@ class ServerDatabaseService {
                 hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
                 hertzbeat_bound_at_ms, hertzbeat_last_error
          FROM servers
+         WHERE lifecycle_state <> 'deleted'
          ORDER BY host`
       ) as any;
 
@@ -211,7 +212,7 @@ class ServerDatabaseService {
                 hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
                 hertzbeat_bound_at_ms, hertzbeat_last_error
          FROM servers
-         WHERE id = ?`,
+         WHERE id = ? AND lifecycle_state <> 'deleted'`,
         [id]
       ) as any;
 
@@ -240,7 +241,7 @@ class ServerDatabaseService {
                 credential_encrypted, host_key_fingerprint, ssh_trust_mode, status,
                 last_check_at, collection_enabled, created_at, updated_at
          FROM servers
-         WHERE collection_enabled = 1
+         WHERE collection_enabled = 1 AND lifecycle_state <> 'deleted'
          ORDER BY host`
       ) as any;
 
@@ -265,7 +266,7 @@ class ServerDatabaseService {
 
     try {
       const [result] = await pool.execute(
-        `UPDATE servers SET status = ?, last_check_at = NOW() WHERE id = ?`,
+        `UPDATE servers SET status = ?, last_check_at = NOW() WHERE id = ? AND lifecycle_state <> 'deleted'`,
         [status, id]
       ) as any;
 
@@ -311,7 +312,7 @@ class ServerDatabaseService {
       const hostKeyFingerprint = normalizeOptionalSshHostKeyFingerprint(data.host_key_fingerprint) ?? null;
       // Check for duplicate host+port
       const [existing] = await pool.execute(
-        'SELECT id, host, label FROM servers WHERE host = ? AND port = ?',
+        "SELECT id, host, label FROM servers WHERE host = ? AND port = ? AND lifecycle_state <> 'deleted'",
         [target.hostname, target.port]
       ) as any;
 
@@ -353,7 +354,7 @@ class ServerDatabaseService {
 
       return { success: true, serverId: result.insertId };
     } catch (error: any) {
-      // Handle duplicate entry from UNIQUE INDEX uq_host_port (TOCTOU race fallback)
+      // Handle duplicate entry from UNIQUE INDEX uk_server_physical_occupancy (TOCTOU race fallback)
       if (duplicateServerAddress(error)) {
         return { success: false, error: SERVER_ADDRESS_ALREADY_MANAGED };
       }
@@ -394,7 +395,7 @@ class ServerDatabaseService {
         `SELECT id, host, port, label, os_type, credential_type,
                 credential_encrypted, host_key_fingerprint, ssh_trust_mode, status,
                 last_check_at, collection_enabled, created_at, updated_at, hertzbeat_sync_status
-         FROM servers WHERE id = ? FOR UPDATE`,
+         FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' FOR UPDATE`,
         [id],
       ) as [ServerRow[], unknown];
       const existingServer = Array.isArray(rows) ? rows[0] : undefined;
@@ -512,7 +513,7 @@ class ServerDatabaseService {
 
       values.push(id);
       const [result] = await sql.execute(
-        `UPDATE servers SET ${updates.join(', ')} WHERE id = ?`,
+        `UPDATE servers SET ${updates.join(', ')} WHERE id = ? AND lifecycle_state <> 'deleted'`,
         values,
       ) as [{ affectedRows?: number }, unknown];
       if (!result || result.affectedRows === 0) {
@@ -569,9 +570,9 @@ class ServerDatabaseService {
   }
 
   /**
-   * Delete a server
+   * Soft-delete a server (preserves tombstone for historical references while releasing host:port).
    */
-  async deleteServer(id: number): Promise<{ success: boolean; error?: string }> {
+  async deleteServer(id: number, removedBy: number | null = null): Promise<{ success: boolean; error?: string }> {
     const pool = this.getPool();
     if (!pool) {
       return { success: false, error: '数据库未连接' };
@@ -580,7 +581,7 @@ class ServerDatabaseService {
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
-      const [servers] = await connection.execute('SELECT id FROM servers WHERE id = ? FOR UPDATE', [id]) as any;
+      const [servers] = await connection.execute("SELECT id FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' FOR UPDATE", [id]) as any;
       if (!Array.isArray(servers) || servers.length === 0) {
         await connection.rollback();
         return { success: false, error: '服务器不存在' };
@@ -598,9 +599,8 @@ class ServerDatabaseService {
       }
       // The server row lock is already held. A normal report insert needs a
       // shared lock on that parent, so it cannot commit until this transaction
-      // ends. Lock matching report rows too, then refuse before DELETE.
-      // fk_report_server_restrict is ON DELETE RESTRICT, so a report that still
-      // appears at DELETE time fails the statement instead of being cascaded.
+      // ends. Lock matching report rows too, then refuse before soft delete.
+      // fk_report_server_restrict remains ON DELETE RESTRICT against raw deletes.
       const [reports] = await connection.execute(
         'SELECT id FROM reports WHERE server_id = ? LIMIT 1 FOR UPDATE',
         [id],
@@ -609,7 +609,25 @@ class ServerDatabaseService {
         await connection.rollback();
         return { success: false, error: SERVER_HAS_HISTORICAL_REPORTS };
       }
-      const [result] = await connection.execute('DELETE FROM servers WHERE id = ?', [id]) as any;
+      const actorId = typeof removedBy === 'number' && Number.isSafeInteger(removedBy) && removedBy > 0 ? removedBy : null;
+      const [result] = await connection.execute(
+        `UPDATE servers
+            SET lifecycle_state = 'deleted',
+                removal_requested_at = COALESCE(removal_requested_at, NOW(6)),
+                removed_at = NOW(6),
+                removed_by = ?,
+                collection_enabled = 0,
+                hertzbeat_monitor_id = NULL,
+                hertzbeat_app = NULL,
+                hertzbeat_sync_status = 'none',
+                hertzbeat_owner_key = NULL,
+                hertzbeat_monitor_host = NULL,
+                hertzbeat_monitor_port = NULL,
+                hertzbeat_bound_at_ms = NULL,
+                hertzbeat_last_error = NULL
+          WHERE id = ? AND lifecycle_state <> 'deleted'`,
+        [actorId, id],
+      ) as any;
       if (result.affectedRows === 0) {
         await connection.rollback();
         return { success: false, error: '服务器不存在' };
@@ -727,10 +745,13 @@ class ServerDatabaseService {
       const encrypted = encryptData(JSON.stringify(credentialPayload));
 
       // Credential rotation must not change the independently trusted host key.
-      await pool.execute(
-        `UPDATE servers SET credential_encrypted = ?, credential_type = ? WHERE id = ?`,
+      const [updated] = await pool.execute(
+        `UPDATE servers SET credential_encrypted = ?, credential_type = ? WHERE id = ? AND lifecycle_state <> 'deleted'`,
         [encrypted, newCredentialType, serverId]
-      );
+      ) as [{ affectedRows?: number }, unknown];
+      if (!updated?.affectedRows) {
+        return { success: false, message: '服务器不存在' };
+      }
 
       return { success: true, message: '密钥轮换成功' };
     } catch (error: any) {
@@ -773,7 +794,7 @@ class ServerDatabaseService {
       if (needsEncryptionMigration(server.credential_encrypted)) {
         try {
           await this.getPool()?.execute(
-            'UPDATE servers SET credential_encrypted = ? WHERE id = ? AND credential_encrypted = ?',
+            "UPDATE servers SET credential_encrypted = ? WHERE id = ? AND credential_encrypted = ? AND lifecycle_state <> 'deleted'",
             [encryptData(JSON.stringify(credentials)), serverId, server.credential_encrypted],
           );
         } catch {

@@ -63,7 +63,7 @@ export class NetworkDeviceDatabaseService {
               (SELECT c.credential_type FROM network_device_credentials c WHERE c.device_id=d.id AND c.protocol='ssh') AS ssh_credential_type,
               (SELECT c.ssh_trust_mode FROM network_device_credentials c WHERE c.device_id=d.id AND c.protocol='ssh') AS ssh_trust_mode,
               (SELECT c.host_key_fingerprint FROM network_device_credentials c WHERE c.device_id=d.id AND c.protocol='ssh') AS ssh_host_key_fingerprint
-       FROM network_devices d ORDER BY d.host, d.id`,
+       FROM network_devices d WHERE d.lifecycle_state <> 'deleted' ORDER BY d.host, d.id`,
     );
     return rows.map((row) => this.publicDto(row));
   }
@@ -78,7 +78,7 @@ export class NetworkDeviceDatabaseService {
               (SELECT c.credential_type FROM network_device_credentials c WHERE c.device_id=d.id AND c.protocol='ssh') AS ssh_credential_type,
               (SELECT c.ssh_trust_mode FROM network_device_credentials c WHERE c.device_id=d.id AND c.protocol='ssh') AS ssh_trust_mode,
               (SELECT c.host_key_fingerprint FROM network_device_credentials c WHERE c.device_id=d.id AND c.protocol='ssh') AS ssh_host_key_fingerprint
-       FROM network_devices d WHERE d.id = ? LIMIT 1`, [id],
+       FROM network_devices d WHERE d.id = ? AND d.lifecycle_state <> 'deleted' LIMIT 1`, [id],
     );
     return rows[0] ? this.publicDto(rows[0]) : null;
   }
@@ -90,10 +90,12 @@ export class NetworkDeviceDatabaseService {
     const where = protocol ? ' AND protocol = ?' : " AND protocol IN ('snmpv2c','snmpv3')";
     if (protocol) values.push(protocol);
     const [rows] = await pool.execute<Array<any>>(
-      `SELECT protocol, username, security_level, auth_protocol, privacy_protocol,
-              auth_secret_encrypted, privacy_secret_encrypted, community_encrypted, credential_type,
-              credential_encrypted, host_key_fingerprint, ssh_trust_mode
-       FROM network_device_credentials WHERE device_id = ?${where} ORDER BY protocol`, values,
+      `SELECT c.protocol, c.username, c.security_level, c.auth_protocol, c.privacy_protocol,
+              c.auth_secret_encrypted, c.privacy_secret_encrypted, c.community_encrypted, c.credential_type,
+              c.credential_encrypted, c.host_key_fingerprint, c.ssh_trust_mode
+       FROM network_device_credentials c
+       INNER JOIN network_devices d ON d.id = c.device_id AND d.lifecycle_state <> 'deleted'
+       WHERE c.device_id = ?${where.replace('protocol', 'c.protocol')} ORDER BY c.protocol`, values,
     );
     const row = rows[0];
     if (!row) return null;
@@ -160,7 +162,7 @@ export class NetworkDeviceDatabaseService {
       await connection.beginTransaction();
       // Lock the parent even for credential-only updates: concurrent switches must serialize.
       const [devices] = await executor.execute<Array<{ id: number; host: string; snmp_port: number; vendor: string; hertzbeat_sync_status?: string }>>(
-        'SELECT id, host, snmp_port, vendor, hertzbeat_sync_status FROM network_devices WHERE id = ? FOR UPDATE',
+        "SELECT id, host, snmp_port, vendor, hertzbeat_sync_status FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' FOR UPDATE",
         [id],
       );
       if (!devices.length) { await connection.rollback(); return { success: false, error: '网络设备不存在' }; }
@@ -186,7 +188,7 @@ export class NetworkDeviceDatabaseService {
       if (input.collectionEnabled !== undefined) { updates.push('collection_enabled = ?'); values.push(input.collectionEnabled ? 1 : 0); }
       if (updates.length > 0) {
         values.push(id);
-        await executor.execute(`UPDATE network_devices SET ${updates.join(', ')} WHERE id = ?`, values);
+        await executor.execute(`UPDATE network_devices SET ${updates.join(', ')} WHERE id = ? AND lifecycle_state <> 'deleted'`, values);
       }
       if (input.snmpv3) await this.saveSnmpCredentials(executor, id, input.snmpv3);
       if (input.snmpv2c) await this.saveSnmpV2Credentials(executor, id, input.snmpv2c);
@@ -208,13 +210,13 @@ export class NetworkDeviceDatabaseService {
     } finally { connection?.release(); }
   }
 
-  async deleteDevice(id: number): Promise<{ success: boolean; error?: string }> {
+  async deleteDevice(id: number, removedBy: number | null = null): Promise<{ success: boolean; error?: string }> {
     const pool = this.pool();
     if (!pool.getConnection) throw new Error('RESOURCE_STORE_UNAVAILABLE');
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
-      const [devices] = await connection.execute<Array<{ id: number }>>('SELECT id FROM network_devices WHERE id = ? FOR UPDATE', [id]);
+      const [devices] = await connection.execute<Array<{ id: number }>>("SELECT id FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' FOR UPDATE", [id]);
       if (!devices.length) { await connection.rollback(); return { success: false, error: '网络设备不存在' }; }
       const [relations] = await connection.execute<Array<{ id: number }>>(
         `SELECT id FROM resource_relations
@@ -222,7 +224,26 @@ export class NetworkDeviceDatabaseService {
            AND (valid_until IS NULL OR valid_until > NOW(6)) LIMIT 1`, [id, id],
       );
       if (relations.length) { await connection.rollback(); return { success: false, error: 'NETWORK_DEVICE_HAS_RELATIONS' }; }
-      await connection.execute('DELETE FROM network_devices WHERE id = ?', [id]);
+      const actorId = typeof removedBy === 'number' && Number.isSafeInteger(removedBy) && removedBy > 0 ? removedBy : null;
+      const [updated] = await connection.execute<{ affectedRows?: number }>(
+        `UPDATE network_devices
+            SET lifecycle_state = 'deleted',
+                removal_requested_at = COALESCE(removal_requested_at, NOW(6)),
+                removed_at = NOW(6),
+                removed_by = ?,
+                collection_enabled = 0,
+                hertzbeat_monitor_id = NULL,
+                hertzbeat_app = NULL,
+                hertzbeat_sync_status = 'none',
+                hertzbeat_owner_key = NULL,
+                hertzbeat_monitor_host = NULL,
+                hertzbeat_monitor_port = NULL,
+                hertzbeat_bound_at_ms = NULL,
+                hertzbeat_last_error = NULL
+          WHERE id = ? AND lifecycle_state <> 'deleted'`,
+        [actorId, id],
+      );
+      if (!updated?.affectedRows) { await connection.rollback(); return { success: false, error: '网络设备不存在' }; }
       await connection.commit();
       return { success: true };
     } catch (error: any) {
@@ -232,11 +253,11 @@ export class NetworkDeviceDatabaseService {
   }
 
   async updateStatus(id: number, status: NetworkDeviceRow['status']): Promise<void> {
-    await this.pool().execute('UPDATE network_devices SET status = ?, last_check_at = NOW() WHERE id = ?', [status, id]);
+    await this.pool().execute("UPDATE network_devices SET status = ?, last_check_at = NOW() WHERE id = ? AND lifecycle_state <> 'deleted'", [status, id]);
   }
 
   private async exists(id: number): Promise<boolean> {
-    const [rows] = await this.pool().execute<Array<{ id: number }>>('SELECT id FROM network_devices WHERE id = ? LIMIT 1', [id]);
+    const [rows] = await this.pool().execute<Array<{ id: number }>>("SELECT id FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1", [id]);
     return rows.length > 0;
   }
 

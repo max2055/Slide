@@ -164,7 +164,7 @@ describe('assertSchemaInvariants', () => {
       { table_name: 'agent_security_policy_history', index_name: 'uq_agent_security_policy_history_version' },
       { table_name: 'agent_evidence', index_name: 'idx_agent_evidence_resource_time' },
       { table_name: 'agent_evidence', index_name: 'idx_agent_evidence_correlation' },
-      { table_name: 'network_devices', index_name: 'uq_network_device_host_snmp' },
+      { table_name: 'network_devices', index_name: 'uk_network_device_physical_occupancy' },
       { table_name: 'network_device_credentials', index_name: 'uq_network_device_credential_protocol' },
       { table_name: 'network_device_interfaces', index_name: 'uq_network_device_interface' },
       { table_name: 'network_device_observations', index_name: 'idx_network_device_observation_latest' },

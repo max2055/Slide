@@ -272,10 +272,11 @@ export async function registerNetworkDeviceRoutes(
     const id = routeId(request);
     if (id === null) return reply.code(400).send({ error: '资源 ID 无效' });
     const query = (request.query ?? {}) as { deleteRemote?: string; forceLocal?: string };
+    const removedBy = Number((request as any).user?.userId) || null;
     const result = await managedInventoryService.deleteNetworkDevice(id, {
       deleteRemote: query.deleteRemote !== 'false',
       forceLocal: query.forceLocal === 'true',
-    });
+    }, (deviceId) => networkDeviceDatabaseService.deleteDevice(deviceId, removedBy));
     if (!result.success) {
       const status = result.statusCode ?? (result.error === '网络设备不存在' ? 404 : result.error === 'NETWORK_DEVICE_HAS_RELATIONS' ? 409 : 400);
       return reply.code(status).send({ error: result.error, ...(result.forceLocalAllowed ? { forceLocalAllowed: true } : {}) });

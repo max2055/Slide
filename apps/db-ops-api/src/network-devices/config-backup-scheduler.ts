@@ -62,7 +62,7 @@ export class MysqlBackupScheduleStore implements BackupScheduleStore {
     const [rows] = await this.pool().execute<Array<{ id: number; daily_time: string }>>(`
       SELECT d.id, COALESCE(s.daily_time, '00:00') AS daily_time FROM network_devices d
       LEFT JOIN network_config_backup_schedules s ON s.device_id = d.id
-      WHERE COALESCE(s.enabled, 1) = 1
+      WHERE d.lifecycle_state <> 'deleted' AND COALESCE(s.enabled, 1) = 1
       AND EXISTS (SELECT 1 FROM network_device_credentials c WHERE c.device_id = d.id AND c.protocol = 'ssh')`);
     return rows.map(row => ({ deviceId: row.id, dailyTime: row.daily_time, enabled: true }));
   }
@@ -72,7 +72,7 @@ export class MysqlBackupScheduleStore implements BackupScheduleStore {
       INSERT IGNORE INTO network_config_backup_runs (device_id, scheduled_date, status)
       SELECT d.id, ?, 'running' FROM network_devices d
       LEFT JOIN network_config_backup_schedules s ON s.device_id = d.id
-      WHERE d.id = ? AND COALESCE(s.enabled, 1) = 1 AND COALESCE(s.daily_time, '00:00') = ?
+      WHERE d.id = ? AND d.lifecycle_state <> 'deleted' AND COALESCE(s.enabled, 1) = 1 AND COALESCE(s.daily_time, '00:00') = ?
       AND EXISTS (SELECT 1 FROM network_device_credentials c WHERE c.device_id = d.id AND c.protocol = 'ssh')`,
     [date, target.deviceId, target.dailyTime]);
     return result.affectedRows === 1;
