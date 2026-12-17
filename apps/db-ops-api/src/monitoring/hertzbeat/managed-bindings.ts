@@ -25,6 +25,15 @@ export const managedAppEnabled = (app: string): app is ManagedDatabaseApp =>
 export async function isManagedMysqlEndpoint(host: string, port: number): Promise<boolean> {
   const pool = dbConnection.getPool();
   if (!pool) throw new Error('PLATFORM_UNAVAILABLE');
+  const [[colRow]] = await pool.execute<RowDataPacket[]>(
+    `SELECT id FROM database_instances
+      WHERE db_type = 'mysql' AND lifecycle_state <> 'deleted' AND hertzbeat_sync_status <> 'none'
+        AND COALESCE(hertzbeat_monitor_host, host) = ? AND COALESCE(hertzbeat_monitor_port, port) = ?
+      LIMIT 1`,
+    [host, port],
+  );
+  if (colRow) return true;
+  if (!managedDatabasesEnabled()) return false;
   const [[row]] = await pool.execute<RowDataPacket[]>(`SELECT m.instance_id FROM hertzbeat_managed_monitors m
     JOIN database_instances i ON i.id=m.instance_id WHERE m.monitor_endpoint=? AND i.db_type='mysql' LIMIT 1`, [`${host}:${port}`]);
   return Boolean(row);
@@ -50,6 +59,7 @@ export async function platformManagedBindings(configured = readHertzBeatBindings
 }
 
 export async function isManagedMonitor(id: number): Promise<boolean> {
+  if (!managedDatabasesEnabled()) return false;
   const pool = dbConnection.getPool();
   if (!pool) throw new Error('PLATFORM_UNAVAILABLE');
   const [[row]] = await pool.execute<RowDataPacket[]>('SELECT instance_id FROM hertzbeat_managed_monitors WHERE instance_id=?', [id]);

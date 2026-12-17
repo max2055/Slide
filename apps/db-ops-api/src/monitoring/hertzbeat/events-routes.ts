@@ -45,11 +45,10 @@ function scopedWindow(query: Record<string, unknown>, kind: EventListKind): Scop
 }
 
 export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHandlerHookHandler,
-  options?: HertzBeatEventOptions, access = defaultAccess, receipts?: ReceiptConfig, readHistoricalReceipts = false): void {
-  const rulesForRequest = (executor?: EventConnection) => options ? configuredRules(options, executor) : Promise.resolve([]);
-  const launch = options && createHertzBeatEventInvestigation(options);
-  const now = options?.now ?? Date.now;
-  const sourceUiOrigin = readOrigin(options?.sourceUiOrigin, false);
+  options?: HertzBeatEventOptions | (() => Promise<HertzBeatEventOptions | undefined>),
+  access = defaultAccess, receipts?: ReceiptConfig, readHistoricalReceipts = false): void {
+  const resolveOpts = async (): Promise<HertzBeatEventOptions | undefined> =>
+    typeof options === 'function' ? options() : options;
   const canReadUnmapped = (actor: ActorContext) => canReadEvent(actor, 'config:manage');
   const canReadPlatform = (actor: ActorContext, live: ActorContext) =>
     canReadEvent(actor, 'config:view') && canReadEvent(live, 'config:view');
@@ -60,11 +59,17 @@ export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHa
     return live;
   }
 
-  async function visibleRules(actor: ActorContext, live: ActorContext, connection: EventConnection, window?: ScopedEventWindow) {
+  async function visibleRules(
+    opts: HertzBeatEventOptions,
+    actor: ActorContext,
+    live: ActorContext,
+    connection: EventConnection,
+    window?: ScopedEventWindow,
+  ) {
     // No SQL resource lookup for disallowed bindings. A changed grant cannot
     // be introduced mid-request even if it is broader than the verified caller.
     const bindingChecks = new Map<number, Promise<boolean>>();
-    const rules = await rulesForRequest(connection);
+    const rules = await configuredRules(opts, connection);
     const checked = await Promise.all(rules.map(async rule => {
       const { binding } = rule;
       if (window) {
@@ -130,15 +135,16 @@ export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHa
     if (Object.keys(query).some(key => key !== 'offset')) throw invalid();
     const offset = pageInteger(query.offset, 0, 0, 100_000);
     const limit = 25;
-    if (!options || (!receipts && !readHistoricalReceipts)) return { enabled: false, items: [], nextOffset: null };
-    const pool = options.pool();
+    const opts = await resolveOpts();
+    if (!opts || (!receipts && !readHistoricalReceipts)) return { enabled: false, items: [], nextOffset: null };
+    const pool = opts.pool();
     if (!pool) throw new Error('HERTZBEAT_EVENT_STORE_UNAVAILABLE');
     return readInTransaction(pool, async connection => {
       const live = await liveActor(actor, 'alert', connection);
-      const allowed = await visibleRules(actor, live, connection);
-      const items = await readVisibleHertzBeatReceipts(connection, options.sourceId, allowed, offset, limit + 1, receipts?.channelSettings);
+      const allowed = await visibleRules(opts, actor, live, connection);
+      const items = await readVisibleHertzBeatReceipts(connection, opts.sourceId, allowed, offset, limit + 1, receipts?.channelSettings);
       const final = await liveActor(actor, 'alert', connection);
-      if (!sameRules(allowed, await visibleRules(actor, final, connection))) throw absent();
+      if (!sameRules(allowed, await visibleRules(opts, actor, final, connection))) throw absent();
       return { enabled: true, items: items.slice(0, limit), nextOffset: items.length > limit && offset + limit <= 100_000 ? offset + limit : null };
     });
   });
@@ -157,35 +163,38 @@ export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHa
     if (scope && !hasHertzBeatResourceGrant(actor, scope)) throw absent();
     const offset = pageInteger(query.offset, 0, 0, 100_000);
     const limit = pageInteger(query.limit, 50, 1, 50);
-    if (!options) return { enabled: false, sourceId: null, upstreamStatus: 'disabled', lastSuccessAt: null,
+    const opts = await resolveOpts();
+    if (!opts) return { enabled: false, sourceId: null, upstreamStatus: 'disabled', lastSuccessAt: null,
       lastCompleteAt: null, scanStatus: 'unavailable' as const, items: [], nextOffset: null,
       ...(window ? { total: 0 } : {}) };
-    const pool = options.pool();
+    const now = opts.now ?? Date.now;
+    const sourceUiOrigin = readOrigin(opts.sourceUiOrigin, false);
+    const pool = opts.pool();
     if (!pool) throw new Error('HERTZBEAT_EVENT_STORE_UNAVAILABLE');
-    const status = await readHertzBeatEventStatus(pool, options.sourceId, now());
-    const rules = await rulesForRequest();
+    const status = await readHertzBeatEventStatus(pool, opts.sourceId, now());
+    const rules = await configuredRules(opts);
     const platformRuleIds = rules.filter(rule => rule.binding.resourceKind === 'platform').map(rule => rule.ruleId);
     return readInTransaction(pool, async connection => {
       const live = await liveActor(actor, kind, connection);
       if (scope && !await access.readScope(live, scope, connection)) throw absent();
-      const allowed = kind === 'unmapped' ? [] : await visibleRules(actor, live, connection, window);
+      const allowed = kind === 'unmapped' ? [] : await visibleRules(opts, actor, live, connection, window);
       const allowPlatform = canReadPlatform(actor, live);
       const excludedRuleIds = kind === 'unmapped' && !allowPlatform ? platformRuleIds : undefined;
-      const profiles = await readEventProfiles(connection, options.sourceId, kind, allowed, rules, now(),
+      const profiles = await readEventProfiles(connection, opts.sourceId, kind, allowed, rules, now(),
         status.upstreamStatus === 'fresh', { offset, limit: limit + 1, status: statusFilter, window, excludedRuleIds },
         false, sourceUiOrigin);
-      const total = window && await countEventWindow(connection, options.sourceId, allowed, window);
+      const total = window && await countEventWindow(connection, opts.sourceId, allowed, window);
       const items = [];
       for (const profile of profiles.slice(0, limit)) {
-        const link = kind !== 'unmapped' ? await readLinkedInvestigation(connection, linkKeys(options.sourceId, profile, actor), live) : undefined;
+        const link = kind !== 'unmapped' ? await readLinkedInvestigation(connection, linkKeys(opts.sourceId, profile, actor), live) : undefined;
         items.push(link ? { ...profile.item, investigationId: link.investigationId, investigationStatus: link.status } : profile.item);
       }
       const final = await liveActor(actor, kind, connection);
       if (scope && !await access.readScope(final, scope, connection)
-        || kind !== 'unmapped' && !sameRules(allowed, await visibleRules(actor, final, connection, window))
+        || kind !== 'unmapped' && !sameRules(allowed, await visibleRules(opts, actor, final, connection, window))
         || kind === 'unmapped' && allowPlatform && !canReadPlatform(actor, final)
         || items.some(item => item.investigationId) && !canReadEvent(final, 'chat:view')) throw absent();
-      return { enabled: true, sourceId: options.sourceId, ...status, items,
+      return { enabled: true, sourceId: opts.sourceId, ...status, items,
         nextOffset: profiles.length > limit && offset + limit <= 100_000 ? offset + limit : null,
         ...(total !== undefined ? { total } : {}) };
     });
@@ -195,20 +204,23 @@ export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHa
     const { kind, id: rawId } = request.params as { kind: EventListKind; id: string };
     if (kind !== 'alert' && kind !== 'group' || Object.keys(request.query as object).length) throw invalid();
     const id = pageInteger(rawId, 0, 1, Number.MAX_SAFE_INTEGER);
-    if (!options) throw absent();
-    const pool = options.pool();
+    const opts = await resolveOpts();
+    if (!opts) throw absent();
+    const now = opts.now ?? Date.now;
+    const sourceUiOrigin = readOrigin(opts.sourceUiOrigin, false);
+    const pool = opts.pool();
     if (!pool) throw new Error('HERTZBEAT_EVENT_STORE_UNAVAILABLE');
-    const status = await readHertzBeatEventStatus(pool, options.sourceId, now());
+    const status = await readHertzBeatEventStatus(pool, opts.sourceId, now());
     async function read(connection: EventConnection) {
-      const rules = await rulesForRequest(connection);
+      const rules = await configuredRules(opts!, connection);
       const live = await liveActor(actor, kind, connection);
-      const allowed = await visibleRules(actor, live, connection);
-      const [profile] = await readEventProfiles(connection, options!.sourceId, kind, allowed, rules, now(),
+      const allowed = await visibleRules(opts!, actor, live, connection);
+      const [profile] = await readEventProfiles(connection, opts!.sourceId, kind, allowed, rules, now(),
         status.upstreamStatus === 'fresh', { id }, true, sourceUiOrigin);
       if (!profile) throw absent();
       return { profile, allowed, live };
     }
-    return { read, pool, sourceId: options.sourceId };
+    return { read, pool, sourceId: opts.sourceId, opts };
   }
 
   route('GET', `${path}/:kind/:id`, async (request, actor) => {
@@ -228,8 +240,8 @@ export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHa
   route('POST', `${path}/:kind/:id/investigation`, async (request, actor, reply) => {
     if (request.body !== undefined && (!request.body || typeof request.body !== 'object'
       || Array.isArray(request.body) || Object.keys(request.body).length)) throw invalid();
-    if (!launch) throw absent();
-    const { pool, read } = await eventDetail(request, actor);
+    const { pool, read, opts } = await eventDetail(request, actor);
+    const launch = createHertzBeatEventInvestigation(opts);
     const { profile } = await readInTransaction(pool, read);
     const result = await launch(actor, profile, async connection => (await read(connection)).profile);
     return reply.code(202).send(result);

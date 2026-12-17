@@ -80,7 +80,9 @@ async function readSync(source?: EventSource): Promise<PlatformStatus['sync']> {
 
 export function registerPlatformStatusRoutes(
   app: FastifyInstance, verifyToken: preHandlerHookHandler,
-  observeQueue: () => Promise<QueueObservation>, source?: EventSource, observeRuntime?: () => RuntimeStates,
+  observeQueue: () => Promise<QueueObservation>,
+  source?: EventSource | (() => Promise<EventSource | undefined>),
+  observeRuntime?: () => RuntimeStates,
 ) {
   const configView: preHandlerHookHandler = async (request, reply) => {
     const user = (request as FastifyRequest & { user?: { permissions?: string[] } }).user;
@@ -92,8 +94,9 @@ export function registerPlatformStatusRoutes(
     preHandler: [verifyToken, configView], schema: { response: { 200: PlatformStatusSchema } },
   }, async (_request, reply) => {
     reply.header('Cache-Control', 'private, no-store');
+    const resolvedSource = typeof source === 'function' ? await source().catch(() => undefined) : source;
     const [liveness, readiness, queue, sync] = await Promise.all([
-      readProbe(source, 'liveness'), readProbe(source, 'readiness'), readQueue(observeQueue), readSync(source),
+      readProbe(resolvedSource, 'liveness'), readProbe(resolvedSource, 'readiness'), readQueue(observeQueue), readSync(resolvedSource),
     ]);
     return { liveness, readiness, queue, sync, ...readRuntime(observeRuntime) };
   });

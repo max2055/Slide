@@ -9,6 +9,8 @@ const templateKinds = {
   oracle: 'instance',
   dm: 'instance',
   linux: 'server',
+  ubuntu: 'server',
+  centos: 'server',
   huawei_switch: 'network-device',
   snmp_if_mib: 'network-device',
 } as const;
@@ -28,7 +30,8 @@ const bindingSchema = Type.Object({
   resourcePort: port,
   app: Type.Union([
     Type.Literal('postgresql'), Type.Literal('mysql'), Type.Literal('oracle'), Type.Literal('dm'),
-    Type.Literal('linux'), Type.Literal('huawei_switch'), Type.Literal('snmp_if_mib'),
+    Type.Literal('linux'), Type.Literal('ubuntu'), Type.Literal('centos'),
+    Type.Literal('huawei_switch'), Type.Literal('snmp_if_mib'),
   ]),
   monitorId: id,
   monitorRevision: Type.String({ minLength: 19, maxLength: 35 }),

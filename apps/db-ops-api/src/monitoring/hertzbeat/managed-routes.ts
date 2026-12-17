@@ -10,6 +10,7 @@ import { loadManagedBindings, managedDatabasesEnabled, managedAppEnabled, manage
 import { monitorInterval, databaseMonitorConfig, type ManagedSnapshot, type DatabaseMonitorTarget } from './managed-native.js';
 import { credential, object, readBoundedBody, type HertzBeatConnection } from './transport.js';
 import type { HertzBeatBinding } from './bindings.js';
+import { hertzBeatRuntime } from './runtime.js';
 
 const base = '/api/database/instances';
 const scoped = base + '/:id/managed-monitor';
@@ -42,9 +43,12 @@ export function registerManagedDatabases(app: FastifyInstance, verify: preHandle
     return result.data as T;
   };
 
-  const authorize = (request: FastifyRequest) => {
+  const authorize = async (request: FastifyRequest) => {
     if (!enabled) throw new MonitorActionError(404, 'MANAGED_MONITOR_UNAVAILABLE');
     if (!actorOf(request) || actorOf(request).principalKind === 'service') throw new MonitorActionError(403, 'MANAGED_MONITOR_FORBIDDEN');
+    const state = await hertzBeatRuntime.inspectConfigState();
+    if (state === 'error') throw new MonitorActionError(503, 'PLATFORM_UNAVAILABLE');
+    if (state !== 'absent') throw new MonitorActionError(404, 'MANAGED_MONITOR_UNAVAILABLE');
     const pool = dbConnection.getPool();
     if (!pool) throw new MonitorActionError(503, 'PLATFORM_UNAVAILABLE');
     return pool;
@@ -80,7 +84,7 @@ export function registerManagedDatabases(app: FastifyInstance, verify: preHandle
   }
 
   async function locked<T>(request: FastifyRequest, id: number, work: (db: PoolConnection, row: TargetRow) => Promise<T>) {
-    const db = await authorize(request).getConnection();
+    const db = await (await authorize(request)).getConnection();
     let lock: string | undefined;
     try {
       lock = await acquire(db, id);
@@ -140,12 +144,12 @@ export function registerManagedDatabases(app: FastifyInstance, verify: preHandle
     if (!managedAppEnabled(engine)) continue;
     const endpoint = base + (engine === 'mysql' ? '/managed-mysql84' : '/managed-postgres');
     app.post(endpoint + '/detect', { preHandler: createAccess, bodyLimit: 2048 }, action(async request => {
-      authorize(request);
+      await authorize(request);
       return send<{ detected: boolean }>(engine, { ...databaseMonitorConfig(object(request.body)), operation: 'detect' });
     }));
 
     app.post(endpoint, { preHandler: createAccess, bodyLimit: 4096 }, action(async request => {
-      const pool = authorize(request);
+      const pool = await authorize(request);
       const raw = object(request.body);
       const config = databaseMonitorConfig(raw);
       const name = typeof raw.name === 'string' ? raw.name.trim() : '';
@@ -213,7 +217,7 @@ export function registerManagedDatabases(app: FastifyInstance, verify: preHandle
   }
 
   app.get(scoped, { preHandler: [verify, requirePermission('instance:view'), requireInstanceAccess()] }, action(async request =>
-    publicState(await readTarget(authorize(request), params(request)))));
+    publicState(await readTarget(await authorize(request), params(request)))));
 
   app.post(scoped + '/reconcile', { preHandler: updateAccess }, action(request =>
     locked(request, params(request), async (db, row) => {

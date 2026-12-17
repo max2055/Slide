@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { catalogApp } from './app-profiles.js';
 import type { HertzBeatBinding } from './bindings.js';
 import { displayId, nativeDisplayTemplate, nativeMetricId, type NativeGroup } from './native-display-catalog.js';
 import { nativeCollectorBaseline } from './native-collector-baseline.js';
@@ -160,8 +161,9 @@ export function buildNativeDisplayCatalog(
     if (binding.managed && binding.app === 'mysql' && name === 'slow_sql') continue;
     if (!trustedIdentifier(name) || !uniqueGroups.has(displayId(name)) || group.visible !== true || !visible.has(name)) continue;
     const revision = collectorRevision(group);
-    const approved = Object.hasOwn(nativeCollectorBaseline[binding.app], name)
-      && nativeCollectorBaseline[binding.app][name] === revision;
+    const baselineApp = catalogApp(binding.app);
+    const approved = Object.hasOwn(nativeCollectorBaseline[baselineApp], name)
+      && nativeCollectorBaseline[baselineApp][name] === revision;
     if (!safeCollector(group, binding, approved)) continue;
     const originalGroup = defaults.get(name);
     const entries = readList(group.fields, 128);

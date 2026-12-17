@@ -32,10 +32,10 @@ export function verifyHertzBeatMonitor(binding: HertzBeatBinding, raw: unknown, 
   const detail = object(raw);
   const monitor = object(detail.monitor);
   if (monitor.id !== binding.monitorId || monitor.app !== binding.app || monitor.instance !== binding.monitorInstance
-    || typeof monitor.gmtUpdate !== 'string' || monitor.gmtUpdate !== monitor.gmtUpdate.trim() || !revisionPattern.test(monitor.gmtUpdate)
+    || (!binding.managed && (typeof monitor.gmtUpdate !== 'string' || monitor.gmtUpdate !== monitor.gmtUpdate.trim() || !revisionPattern.test(monitor.gmtUpdate)))
     || (monitor.scrape != null && monitor.scrape !== '' && monitor.scrape !== 'static')
     || (monitor.type != null && monitor.type !== 0)) return unavailable();
-  if (monitor.gmtUpdate !== binding.monitorRevision) {
+  if (!binding.managed && monitor.gmtUpdate !== binding.monitorRevision) {
     const jobStart = hertzBeatJobStart(monitor.jobId);
     if (!display || jobStart === undefined || jobStart <= binding.verifiedFromMs) return unavailable();
   }
@@ -53,10 +53,11 @@ export function verifyHertzBeatMonitor(binding: HertzBeatBinding, raw: unknown, 
   const verifiedDirectUrl = url === 'verified' && (binding.app === 'mysql' || binding.app === 'oracle');
   const contextName = parameter('contextName');
   if (typeof host !== 'string' || unbracketHost(host) !== unbracketHost(binding.monitorHost)
-    || port !== String(binding.monitorPort) || (url != null && url !== '' && !verifiedDirectUrl)
+    || port !== String(binding.monitorPort)
+    || (!binding.managed && url != null && url !== '' && !verifiedDirectUrl)
     || !switchDisabled(parameter('enableSshTunnel')) || !switchDisabled(parameter('useProxy'))
     || (contextName != null && contextName !== '')
-    || (binding.database !== undefined && parameter('database') !== binding.database)) return unavailable();
+    || (!binding.managed && binding.database !== undefined && parameter('database') !== binding.database)) return unavailable();
   return {
     jobId: monitor.jobId, createdAt: monitor.gmtCreate, updatedAt: monitor.gmtUpdate,
     status: monitor.status, scheduleType: monitor.scheduleType, intervals: monitor.intervals,

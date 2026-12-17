@@ -11,8 +11,9 @@ import {
 import { canReadEvent, countFiringResourceAlerts, eventExecutor, type OverviewAlertCount } from './events-read.js';
 import { readAlertRuleBindings } from './events-source.js';
 import { readHertzBeatEventStatus, type HertzBeatEventOptions } from './events-sync.js';
-import type { createHertzBeatMetricReader } from './metrics.js';
+import { createHertzBeatMetricReader } from './metrics.js';
 import { hasHertzBeatResourceEndpoint, hasHertzBeatResourceGrant } from './resource-access.js';
+import type { ActiveHertzBeatRuntime } from './runtime.js';
 
 type VerifyToken = (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
 type MetricReader = ReturnType<typeof createHertzBeatMetricReader>;
@@ -64,6 +65,9 @@ interface MonitoringSummaryOptions {
   readSnapshot?: MetricReader['monitoringSummary'];
   sourceId?: string;
   eventOptions?: HertzBeatEventOptions;
+  resolveRuntime?: () => Promise<ActiveHertzBeatRuntime | null>;
+  onConfigChange?: (listener: () => void) => () => void;
+  poolProvider?: () => ReturnType<HertzBeatEventOptions['pool']>;
 }
 
 export function monitoringSummaryCacheKey(binding: HertzBeatBinding): string {
@@ -80,25 +84,42 @@ export function monitoringSummaryCacheKey(binding: HertzBeatBinding): string {
 }
 
 export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyToken: VerifyToken, {
-  bindings, available, now, readSnapshot, sourceId, eventOptions,
+  bindings, available, now, readSnapshot, sourceId, eventOptions, resolveRuntime, onConfigChange, poolProvider,
 }: MonitoringSummaryOptions): ResourceOverviewMonitoringReader {
   const inFlight = new Map<string, Promise<Snapshot>>();
   const cache = new Map<string, { until: number; result: Snapshot }>();
-  async function snapshot(binding: HertzBeatBinding, budget?: AbortSignal): Promise<Snapshot> {
-    if (!readSnapshot || binding.sourceId !== sourceId || budget?.aborted) return unknownSnapshot;
+  let configGeneration = 0;
+  onConfigChange?.(() => {
+    configGeneration += 1;
+    cache.clear();
+    inFlight.clear();
+  });
+
+  async function snapshot(
+    binding: HertzBeatBinding,
+    activeSourceId: string | undefined,
+    readerFn: MetricReader['monitoringSummary'] | undefined,
+    budget?: AbortSignal,
+  ): Promise<Snapshot> {
+    if (!readerFn || binding.sourceId !== activeSourceId || budget?.aborted) return unknownSnapshot;
     const key = monitoringSummaryCacheKey(binding);
-    const cached = binding.managed ? undefined : cache.get(key);
+    const cached = cache.get(key);
     if (cached && now() < cached.until) return cached.result;
     const existing = inFlight.get(key);
     if (existing) return budget ? await beforeTimeout(existing, budget) ?? unknownSnapshot : existing;
     if (inFlight.size >= concurrency) {
       if (!budget || await beforeTimeout(Promise.race(inFlight.values()), budget) === undefined) return unknownSnapshot;
-      return snapshot(binding, budget);
+      return snapshot(binding, activeSourceId, readerFn, budget);
     }
-    const pending = readSnapshot(binding).catch(() => unknownSnapshot).then(result => {
-      if (!binding.managed) cache.set(key, { result, until: now() + (result.task === 'unknown' ? 2_000 : 10_000) });
+    const gen = configGeneration;
+    const pending = readerFn(binding).catch(() => unknownSnapshot).then(result => {
+      if (gen === configGeneration) {
+        cache.set(key, { result, until: now() + (result.task === 'unknown' ? 2_000 : 10_000) });
+      }
       return result;
-    }).finally(() => { inFlight.delete(key); });
+    }).finally(() => {
+      if (inFlight.get(key) === pending) inFlight.delete(key);
+    });
     inFlight.set(key, pending);
     return budget ? await beforeTimeout(pending, budget) ?? unknownSnapshot : pending;
   }
@@ -106,10 +127,21 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
   const endpointMatches = (binding: HertzBeatBinding) => available(binding).catch(() => false);
 
   const overview: ResourceOverviewMonitoringReader = async (actor, refs) => {
-    const current = await platformManagedBindings(bindings);
-    const configured = new Map(current.map(binding => [`${binding.resourceKind}:${binding.resourceId}`, binding]));
-    const rules = eventOptions && eventOptions.sourceId === sourceId
-      ? (eventOptions.rules ?? readAlertRuleBindings(eventOptions.sourceId, current))
+    const rt = resolveRuntime ? await resolveRuntime().catch(() => null) : undefined;
+    const activeSourceId = resolveRuntime ? rt?.sourceId : sourceId;
+    const activeReadSnapshot = resolveRuntime
+      ? (rt ? ((b: HertzBeatBinding) => createHertzBeatMetricReader(rt.createReader(AbortSignal.timeout(5_000)), now).monitoringSummary(b)) : undefined)
+      : readSnapshot;
+    const current: readonly HertzBeatBinding[] = resolveRuntime
+      ? (rt ? await rt.bindings() : [])
+      : await platformManagedBindings(bindings);
+    const activePool = eventOptions?.pool ?? poolProvider;
+    const activeEventOptions: Pick<HertzBeatEventOptions, 'sourceId' | 'pool' | 'rules'> | undefined = resolveRuntime
+      ? (rt && activePool ? { sourceId: rt.sourceId, pool: activePool } : undefined)
+      : eventOptions;
+    const configured = new Map<string, HertzBeatBinding>(current.map(binding => [`${binding.resourceKind}:${binding.resourceId}`, binding]));
+    const rules = activeEventOptions && activeEventOptions.sourceId === activeSourceId
+      ? (activeEventOptions.rules ?? readAlertRuleBindings(activeEventOptions.sourceId, current))
       : [];
     const budget = AbortSignal.timeout(10_000);
     const result = new Map<string, ResourceMonitoringOverview>();
@@ -120,7 +152,7 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
       const key = resourceKey(ref);
       result.set(key, { ...unknownSnapshot, ...unknownAlertCount,
         ...(!binding ? { task: 'unbound' as const, sample: 'empty' as const } : {}) });
-      return binding && binding.sourceId === sourceId ? [{ key, binding }] : [];
+      return binding && binding.sourceId === activeSourceId ? [{ key, binding }] : [];
     });
     if (!result.size) return result;
     const verified = (await mapSnapshot(candidates, async item =>
@@ -132,16 +164,16 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
         && candidate.resourceKind === binding.resourceKind && candidate.resourceId === binding.resourceId;
     });
     const readCounts = async () => {
-      if (!canReadEvent(actor) || !eventOptions || eventOptions.sourceId !== sourceId) return null;
-      const pool = eventOptions.pool();
+      if (!canReadEvent(actor) || !activeEventOptions || activeEventOptions.sourceId !== activeSourceId) return null;
+      const pool = activeEventOptions.pool();
       if (!pool) return null;
       const checkedAt = now();
-      const status = await readHertzBeatEventStatus(pool, eventOptions.sourceId, checkedAt);
+      const status = await readHertzBeatEventStatus(pool, activeEventOptions.sourceId, checkedAt);
       if (status.upstreamStatus !== 'fresh') return null;
-      return countFiringResourceAlerts(eventExecutor(pool), eventOptions.sourceId, selected, checkedAt);
+      return countFiringResourceAlerts(eventExecutor(pool), activeEventOptions.sourceId, selected, checkedAt);
     };
     const [snapshots, counts] = await Promise.all([
-      mapSnapshot(verified, item => snapshot(item.binding, budget)),
+      mapSnapshot(verified, item => snapshot(item.binding, activeSourceId, activeReadSnapshot, budget)),
       readCounts().catch(() => null),
     ]);
     // Only verified bindings and known unbound resources can be known empty.

@@ -270,7 +270,10 @@ export class MysqlInstanceRemovalStore implements RemovalStore {
   async complete(id: number): Promise<void> {
     await this.pool().execute(`UPDATE database_instances SET lifecycle_state = 'deleted', status = 'inactive',
       removed_at = COALESCE(removed_at, NOW(6)), removal_reasons = NULL,
-      password_encrypted = '', connection_string = NULL WHERE id = ?`, [id]);
+      password_encrypted = '', connection_string = NULL,
+      hertzbeat_monitor_id = NULL, hertzbeat_app = NULL, hertzbeat_sync_status = 'none',
+      hertzbeat_owner_key = NULL, hertzbeat_monitor_host = NULL, hertzbeat_monitor_port = NULL,
+      hertzbeat_bound_at_ms = NULL, hertzbeat_last_error = NULL WHERE id = ?`, [id]);
   }
   async available(id: number): Promise<boolean> {
     const [rows] = await this.pool().execute<any[]>(`SELECT id FROM database_instances WHERE id = ? AND lifecycle_state = 'available'`, [id]);

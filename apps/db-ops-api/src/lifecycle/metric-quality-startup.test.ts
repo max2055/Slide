@@ -57,6 +57,11 @@ async function startWorkers(pool: Pick<Pool, 'execute'>) {
     // supplies the same disabled dependency without installing producers.
     apiInitialized: true, systemComposition: { enabled: false, toolsForInvestigation: vi.fn() },
     hertzBeatEventOptions: undefined,
+    hertzBeatTimer: undefined, hertzBeatRun: undefined, hertzBeatUnsubscribe: undefined,
+    eventPollIntervalMs: 30_000,
+    createDynamicHertzBeatEventSync: () => ({ run: vi.fn(async () => null) }),
+    resolveHertzBeatEventOptions: vi.fn(async () => undefined),
+    hertzBeatRuntime: { onChange: vi.fn(() => () => {}) },
     registerAnalysisDispatchHandler: vi.fn(), registerAnalysisRecoveryHandler: vi.fn(),
     authorizeAnalysisRequest: vi.fn(), analysisConfigurationVersion: vi.fn(), createAnalysisRecoveryJob: vi.fn(),
     workflowConcurrency: () => 3, excludeActionJobs,

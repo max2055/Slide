@@ -101,10 +101,12 @@ describe.skipIf(!port)('instance removal / isolated MySQL', () => {
       source.indexOf("  fastify.delete('/api/database/instances/:id'"),
       source.indexOf("  fastify.post('/api/database/instances/:id/reload'"),
     );
-    const register = new Function('fastify', 'verifyToken', 'requirePermission', 'requireInstanceAccess', 'instanceDatabaseService', 'InstanceRemovalResponseSchema', 'isManagedMonitor', transpileModule(routes, {}).outputText);
+    const register = new Function('fastify', 'verifyToken', 'requirePermission', 'requireInstanceAccess', 'instanceDatabaseService', 'InstanceRemovalResponseSchema', 'isManagedMonitor', 'hertzBeatRuntime', 'managedInventoryService', transpileModule(routes, {}).outputText);
     register(app, async (request: { user?: unknown }) => {
       request.user = { permissions: ['instance:delete'], instanceScopes: { [instanceId]: level } };
-    }, requirePermission, requireInstanceAccess, service, InstanceRemovalResponseSchema, isManagedMonitor);
+    }, requirePermission, requireInstanceAccess, service, InstanceRemovalResponseSchema, isManagedMonitor,
+    { resolve: async () => null, isDbSingleSourceActive: async () => false },
+    { deleteInstance: (id: number, _opts: unknown, del: (x: number) => unknown) => del(id) });
     return app;
   }
 

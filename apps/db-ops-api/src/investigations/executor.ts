@@ -44,6 +44,7 @@ import { executeToolWithPolicy } from '../tools/policy.js';
 import { readPostgresActivityTool } from './postgres-activity-tool.js';
 import { createReadMysqlActivityTool, readMysqlActivityTool } from './mysql-activity-tool.js';
 import { managedPostgresEnabled, managedMysql84Enabled } from '../monitoring/hertzbeat/managed-bindings.js';
+import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
 import { resolveToolResourceFromArgs } from '../tools/resource-resolver.js';
 import { redactSensitiveText } from '../security/log-redaction.js';
@@ -1301,6 +1302,8 @@ export class InvestigationExecutor {
           frozen,
         ),
       );
+      const hbDbEnabled = profile.id === 'ops'
+        && (hertzBeatRuntime.isCachedDbEnabled() || await hertzBeatRuntime.resolve().then(r => r?.mode === 'db', () => false));
       const scopedRegistry = (actor: ActorContext) => {
         if (profile.id === 'system') return this.options.systemToolsForInvestigation?.(actor, snapshot) ?? new ToolRegistry();
         const base = runtime.toolsForActor(actor), registry = new ToolRegistry();
@@ -1319,7 +1322,7 @@ export class InvestigationExecutor {
           });
         };
         if (profile.id === 'ops') {
-          if ((profile.version === 3 || profile.version === 5) && managedPostgresEnabled()) {
+          if ((profile.version === 3 || profile.version === 5) && (managedPostgresEnabled() || hbDbEnabled)) {
             registerDirectActivity(readPostgresActivityTool);
           }
           // Preserve strict v4 compatibility boundary: old v4 requests only activate under
@@ -1327,7 +1330,7 @@ export class InvestigationExecutor {
           // v5 unlocks extended lock-wait chain diagnostics and on-demand DB reads.
           if (profile.version === 4 && managedMysql84Enabled()) {
             registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 4 }));
-          } else if (profile.version === 5 && (managedMysql84Enabled() || databaseService.isOnDemandMode())) {
+          } else if (profile.version === 5 && (managedMysql84Enabled() || hbDbEnabled || databaseService.isOnDemandMode())) {
             registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 5 }));
           }
         }

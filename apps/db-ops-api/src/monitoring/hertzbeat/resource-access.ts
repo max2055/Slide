@@ -65,7 +65,9 @@ export async function hasHertzBeatResourceEndpoint(
   const row = await readResourceEndpoint(binding, connection);
   if (!row) return false;
   if (unbracketHost(row.host) !== unbracketHost(binding.resourceHost) || row.port !== binding.resourcePort) return false;
-  if (binding.resourceKind === 'server') return normalizeServerOs(row.type) !== null;
+  if (binding.resourceKind === 'server') {
+    return row.type.trim().toLowerCase() === 'ubuntu' || normalizeServerOs(row.type) !== null;
+  }
   if (binding.resourceKind === 'network-device') {
     if (binding.app === 'huawei_switch') return row.type === 'huawei';
     return binding.app === 'snmp_if_mib' && (row.type === 'huawei' || row.type === 'cisco');

@@ -148,15 +148,20 @@ export function readAlertRuleBindings(sourceId: string, bindings: readonly Hertz
   try {
     const config: unknown = raw ? JSON.parse(raw) : [];
     if (!Value.Check(Type.Array(ruleSchema, { maxItems: 100 }), config)) throw new Error();
-    const rules: AlertRuleBinding[] = config.map(({ ruleId, monitorId, metricId, verifiedFromMs }) => {
+    const rules: AlertRuleBinding[] = [];
+    for (const { ruleId, monitorId, metricId, verifiedFromMs } of config) {
       const binding = bindings.find(candidate => candidate.sourceId === sourceId && candidate.monitorId === monitorId);
-      const metric = binding && findHertzBeatAlertMetric(binding.app, metricId);
-      if (!binding || !metric) throw new Error();
+      if (!binding) {
+        console.warn('[HertzBeat] Skipping alert rule binding for missing monitor binding', { ruleId, monitorId });
+        continue;
+      }
+      const metric = findHertzBeatAlertMetric(binding.app, metricId);
+      if (!metric) throw new Error();
       const identity = [sourceId, ruleId, monitorId, metricId, verifiedFromMs, binding.app, binding.monitorInstance,
         binding.monitorHost, binding.monitorPort, binding.managed ? null : binding.monitorRevision, binding.historyFromMs && binding.managed ? binding.historyFromMs : binding.verifiedFromMs, binding.resourceKind, binding.resourceId, binding.resourceHost, binding.resourcePort, binding.database ?? null];
-      return { key: digest(identity), ruleId, metricId, verifiedFromMs, binding, metricLabel: metric.label, metricGroup: metric.group,
-        ...(metric.dimension ? { dimension: { dimension: metric.dimension, readDimension: metric.readDimension } } : {}) };
-    });
+      rules.push({ key: digest(identity), ruleId, metricId, verifiedFromMs, binding, metricLabel: metric.label, metricGroup: metric.group,
+        ...(metric.dimension ? { dimension: { dimension: metric.dimension, readDimension: metric.readDimension } } : {}) });
+    }
     for (const binding of platforms) {
       if (bindings.some(resource => resource.sourceId === sourceId && resource.monitorId === binding.monitorId)
         || rules.some(rule => rule.ruleId === binding.ruleId)) throw new Error();

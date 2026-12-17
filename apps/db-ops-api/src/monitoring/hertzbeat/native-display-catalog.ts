@@ -1,4 +1,5 @@
 import type { HertzBeatMetricApp } from './bindings.js';
+import { catalogApp, type CatalogMetricApp } from './app-profiles.js';
 import type { HertzBeatDisplayGroup, HertzBeatMetricDescription } from './contract.js';
 
 export interface NativeColumn {
@@ -38,7 +39,7 @@ const operationalSnapshotGroups: readonly NativeGroup[] = [
 
 // Reviewed display fields and Chinese labels from Apache HertzBeat v1.9.1 (Apache-2.0).
 // Live definitions determine which fields exist. These entries preserve approved semantics.
-const catalog: Record<HertzBeatMetricApp, NativeDisplayTemplate> = {
+const catalog: Record<CatalogMetricApp, NativeDisplayTemplate> = {
   postgresql: {
     groups: [
       ...operationalSnapshotGroups,
@@ -490,7 +491,7 @@ export const nativeDisplayGroupIdPattern = /^[a-z][a-z0-9-]{0,63}$/u;
 export const nativeDisplayMetricIdPattern = /^native\.[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*$/u;
 
 export function nativeDisplayTemplate(app: HertzBeatMetricApp): NativeDisplayTemplate {
-  return catalog[app];
+  return catalog[catalogApp(app)];
 }
 
 export function describeNativeDisplay(groupsToDisplay: readonly NativeGroup[]) {

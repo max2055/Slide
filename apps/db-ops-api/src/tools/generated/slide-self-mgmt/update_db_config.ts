@@ -5,6 +5,8 @@
  */
 
 import { databaseMonitoringOnly } from '../../../monitoring/hertzbeat/database-snapshots.js';
+import { DATABASE_PASSWORD_TOO_LONG, isDatabasePasswordWithinLimit } from '../../../monitoring/hertzbeat/app-profiles.js';
+import { managedInventoryService } from '../../../monitoring/hertzbeat/inventory-service.js';
 import type { ActorContext } from '../../../auth/actor-context.js';
 import { encryptData } from '../../../db-connection.js';
 import { authorizeDatabaseTarget } from '../../../security/database-target-policy.js';
@@ -156,8 +158,16 @@ export const updateDbConfigTool: AnyAgentTool = {
         };
       }
 
-      if ((typedArgs.host !== undefined || typedArgs.port !== undefined) && await databaseMonitoringOnly(instanceId)) {
-        return { success: false, errorCode: 'MANAGED_MONITOR_IDENTITY_LOCKED', error: '请在 Slide 资源页维护纳管身份' };
+      if (typedArgs.host !== undefined || typedArgs.port !== undefined) {
+        const monitoringOnly = await databaseMonitoringOnly(instanceId);
+        const existingRow = monitoringOnly ? null : await instanceDatabaseService.getInstanceById(instanceId);
+        const hasColumnBinding = Boolean(existingRow?.hertzbeat_sync_status && existingRow.hertzbeat_sync_status !== 'none');
+        if (monitoringOnly || (hasColumnBinding && (
+          (typedArgs.host !== undefined && typedArgs.host !== existingRow?.host)
+          || (typedArgs.port !== undefined && Number(typedArgs.port) !== Number(existingRow?.port))
+        ))) {
+          return { success: false, errorCode: 'MANAGED_MONITOR_IDENTITY_LOCKED', error: '请在 Slide 资源页维护纳管身份' };
+        }
       }
 
       // 2. 构建更新数据
@@ -178,11 +188,17 @@ export const updateDbConfigTool: AnyAgentTool = {
           typedArgs.credential_ref, context.actor.userId, updateDbConfigTool.name,
           async (executor, password) => {
             if (!password.trim()) throw new Error('EMPTY_PASSWORD');
+            if (!isDatabasePasswordWithinLimit(password)) throw new Error(DATABASE_PASSWORD_TOO_LONG);
             const [rows] = await executor.execute(
-              "SELECT host, port, db_type FROM database_instances WHERE id = ? AND lifecycle_state = 'available' FOR UPDATE",
+              "SELECT host, port, db_type, hertzbeat_sync_status FROM database_instances WHERE id = ? AND lifecycle_state = 'available' FOR UPDATE",
               [instanceId],
             );
             if (!rows[0]) throw new Error('INSTANCE_NOT_AVAILABLE');
+            if (rows[0].hertzbeat_sync_status && rows[0].hertzbeat_sync_status !== 'none'
+              && ((typedArgs.host !== undefined && typedArgs.host !== rows[0].host)
+                || (typedArgs.port !== undefined && Number(typedArgs.port) !== Number(rows[0].port)))) {
+              throw new Error('MANAGED_MONITOR_IDENTITY_LOCKED');
+            }
             await authorizeDatabaseTarget({
               host: typedArgs.host ?? rows[0].host,
               port: typedArgs.port ?? Number(rows[0].port),
@@ -208,11 +224,20 @@ export const updateDbConfigTool: AnyAgentTool = {
           };
         }
         updateData.password = true; // Response field name only; never retain the secret here.
+        await managedInventoryService.syncInstanceUpdate(instanceId, {
+          credentialsChanged: true,
+          monitorRelevantChanged: true,
+        }).catch(() => undefined);
       } else {
         updateSubmitted = true;
         const result = await instanceDatabaseService.updateInstance(instanceId, updateData);
         if (!result.success) {
           return { success: false, status: 'error', error: '更新结果未确认，请先核对实例配置', errorCode: 'UPDATE_FAILED', details: { instanceId, retryable: false }, next_actions: ['先对账确认更新结果，再决定后续操作；不要盲目重试'] };
+        }
+        if (typedArgs.username !== undefined) {
+          await managedInventoryService.syncInstanceUpdate(instanceId, {
+            monitorRelevantChanged: true,
+          }).catch(() => undefined);
         }
       }
       const updatedFields = Object.keys(updateData);

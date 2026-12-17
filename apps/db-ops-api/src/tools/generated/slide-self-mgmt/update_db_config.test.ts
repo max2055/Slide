@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const instanceService = vi.hoisted(() => ({
   getAllInstances: vi.fn(),
+  getInstanceById: vi.fn(),
   listAvailableInstancesByNormalizedName: vi.fn(),
   updateInstance: vi.fn(),
   getInstanceWithDecryptedPassword: vi.fn(),
@@ -21,6 +22,7 @@ describe('slide_update_db_config boundary scenarios', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     instanceService.updateInstance.mockResolvedValue({ success: true });
+    instanceService.getInstanceById.mockResolvedValue({ id: 42, db_type: 'mysql', host: 'db.internal', port: 3306, hertzbeat_sync_status: 'none' });
     instanceService.getInstanceWithDecryptedPassword.mockResolvedValue({
       id: 42, db_type: 'mysql', host: 'db.internal', port: 3306, username: 'root', password: 'secret',
     });

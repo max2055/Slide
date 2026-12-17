@@ -109,7 +109,8 @@ function projectLatest(
   if (sample.id !== binding.monitorId || sample.app !== binding.app || sample.metrics !== metric.group) return unavailable();
   const time = sampleTime(sample.time);
   // HertzBeat caches latest by monitor ID, including samples retained after target edits.
-  if (!Number.isSafeInteger(binding.verifiedFromMs) || binding.verifiedFromMs <= 0 || time < binding.verifiedFromMs) return unavailable();
+  if (!Number.isSafeInteger(binding.verifiedFromMs) || binding.verifiedFromMs <= 0) return unavailable();
+  if (time < binding.verifiedFromMs) return binding.managed ? empty : unavailable();
   const fields = array(sample.fields).map(object);
   const metricIndex = fieldIndex(fields, metric.field, metric.nativeType ?? (metric.valueType === 'number' ? 0 : 1), false);
   if (metric.numericType === 'percent' || metric.numericType === 'duration') {
@@ -156,7 +157,7 @@ function projectDisplayGroup(
   const sample = object(raw);
   if (sample.id !== binding.monitorId || sample.app !== binding.app || sample.metrics !== group.name) return unavailable();
   const time = sampleTime(sample.time);
-  if (time < binding.verifiedFromMs) return unavailable();
+  if (time < binding.verifiedFromMs) return binding.managed ? empty : unavailable();
   const rows = uniqueDimensions(array(sample.rows).map(rawRow => {
     const row = object(rawRow);
     const values = array(row.values);
@@ -275,6 +276,12 @@ export function createHertzBeatMetricReader(reader: HertzBeatReader, now: () => 
   ) {
     await authorized(reauthorize);
     const before = await readBoundMonitor(binding);
+    if (binding.managed) {
+      if (historical) await assertExclusiveHistoryKey(binding);
+      const raw = await read();
+      await authorized(reauthorize);
+      return { raw, after: before };
+    }
     if (historical) {
       await authorized(reauthorize);
       await assertExclusiveHistoryKey(binding);
@@ -344,14 +351,14 @@ export function createHertzBeatMetricReader(reader: HertzBeatReader, now: () => 
       if (metric && !groups.has(metric.group)) groups.set(metric.group, metric);
     }
     try {
-      const reads = before.updatedAt === binding.monitorRevision
+      const reads = (binding.managed || before.updatedAt === binding.monitorRevision)
         ? await Promise.allSettled([...groups.values()].map(async metric => projectLatest(
           await reader.read('latest', { monitorId: binding.monitorId, group: metric.group }), binding, metric, before, now())))
         : await readEditedSummary(binding, before, groups).catch(() => []);
 
-      const after = await checked();
-      if (!sameHertzBeatMonitor(before, after) || before.status !== after.status
-        || before.scheduleType !== after.scheduleType || before.intervals !== after.intervals) return { task: 'unknown', ...unknown };
+      const after = binding.managed ? before : await checked();
+      if (!binding.managed && (!sameHertzBeatMonitor(before, after) || before.status !== after.status
+        || before.scheduleType !== after.scheduleType || before.intervals !== after.intervals)) return { task: 'unknown', ...unknown };
 
       const time = now();
       const newest = reads.flatMap(read => read.status === 'fulfilled' && read.value.status !== 'empty'

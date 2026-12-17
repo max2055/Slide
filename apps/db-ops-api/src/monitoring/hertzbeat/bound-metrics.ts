@@ -1,9 +1,8 @@
 import { actorContextService, type ActorContext } from '../../auth/actor-context.js';
 import type { ResourceRef } from '../../resources/types.js';
-import { platformManagedBindings } from './managed-bindings.js';
 import { createHertzBeatMetricReader } from './metrics.js';
 import { canReadHertzBeatResource, hasHertzBeatResourceEndpoint, hasHertzBeatResourceGrant, type HertzBeatResourceAccessOptions } from './resource-access.js';
-import { createHertzBeatReader, readHertzBeatConnection } from './transport.js';
+import { hertzBeatRuntime } from './runtime.js';
 
 export const hertzBeatTarget = (ref: ResourceRef) => ({
   resourceKind: ref.type === 'network_device' ? 'network-device' as const : ref.type,
@@ -11,12 +10,13 @@ export const hertzBeatTarget = (ref: ResourceRef) => ({
 });
 
 export async function boundMetricSource(signal?: AbortSignal) {
-  const connection = readHertzBeatConnection();
-  if (!connection) throw new Error('HERTZBEAT_MONITORING_UNAVAILABLE');
+  const runtime = await hertzBeatRuntime.resolve();
+  if (!runtime) throw new Error('HERTZBEAT_MONITORING_UNAVAILABLE');
   return {
-    sourceId: connection.sourceId,
-    reader: createHertzBeatReader(connection, fetch, signal),
-    bindings: (await platformManagedBindings()).filter(binding => binding.sourceId === connection.sourceId),
+    sourceId: runtime.sourceId,
+    reader: runtime.createReader(signal),
+    bindings: (await runtime.bindings()).filter(binding => binding.sourceId === runtime.sourceId),
+    dynamicBindings: true,
   };
 }
 

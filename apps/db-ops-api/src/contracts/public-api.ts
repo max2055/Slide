@@ -10,7 +10,7 @@ import { InvestigationObservationSchemas } from '../investigations/observation-c
 import { InvestigationBridgeSchemas } from '../investigations/bridge-contracts.js';
 import { SystemHttpSchemas } from '../investigations/system-http-contracts.js';
 
-import { ResourceMonitoringOverview } from '../monitoring/hertzbeat/contract.js';
+import { HertzBeatResourceSummarySchema, ResourceMonitoringOverview } from '../monitoring/hertzbeat/contract.js';
 
 export const InfrastructureReadinessSchema = Type.Object({ ready: Type.Boolean() }, { $id: 'InfrastructureReadiness', additionalProperties: false });
 
@@ -103,6 +103,7 @@ export const NetworkDeviceSchema = Type.Object({
   sshCredentialType: Type.Optional(Type.Union([Type.String(), Type.Null()])),
   sshTrustMode: Type.Optional(Type.Union([Type.String(), Type.Null()])),
   hostKeyFingerprint: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+  hertzbeat: Type.Optional(HertzBeatResourceSummarySchema),
 }, { $id: 'NetworkDevice', additionalProperties: false });
 
 export const NetworkDevicesResponseSchema = Type.Array(NetworkDeviceSchema, { $id: 'NetworkDevicesResponse' });
@@ -391,7 +392,7 @@ export const DatabaseInstanceSchema = Type.Object({
   data_size_gb: Type.Optional(Type.Union([Type.Number(), Type.Null()])),
   host: Type.String(),
   port: Type.Number(),
-  database_name: Type.String(),
+  database_name: Type.Union([Type.String(), Type.Null()]),
   username: Type.Optional(Type.Union([Type.String(), Type.Null()])),
   health_status: Type.Union([
     Type.Literal('healthy'), Type.Literal('warning'), Type.Literal('critical'), Type.Literal('unknown'), Type.Literal('error'),
@@ -407,6 +408,7 @@ export const DatabaseInstanceSchema = Type.Object({
   removal_requested_at: Type.Optional(Type.Union([Type.String(), Type.Null()])),
   removed_at: Type.Optional(Type.Union([Type.String(), Type.Null()])),
   removal_reasons: Type.Optional(Type.Union([Type.Array(Type.String()), Type.Null()])),
+  hertzbeat: Type.Optional(HertzBeatResourceSummarySchema),
 }, { $id: 'DatabaseInstance', additionalProperties: true });
 
 export const InstanceRemovalResponseSchema = Type.Object({

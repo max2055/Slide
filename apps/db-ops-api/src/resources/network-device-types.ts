@@ -1,6 +1,7 @@
 import { createCredentialSshHostVerifier } from '../security/ssh-host-key.js';
 import { isIP } from 'node:net';
 import { SNMP_AUTH_PROTOCOLS, SNMP_PRIVACY_PROTOCOLS } from '../network-devices/snmp-types.js';
+import type { HertzBeatResourceSummary } from '../monitoring/hertzbeat/contract.js';
 
 export type NetworkDeviceVendor = 'huawei' | 'cisco';
 export type NetworkDeviceStatus = 'unknown' | 'online' | 'offline' | 'error' | 'unreachable';
@@ -97,6 +98,7 @@ export interface NetworkDevicePublicDto extends Omit<NetworkDeviceRow, 'collecti
   sshCredentialType?: string | null;
   sshTrustMode?: string | null;
   hostKeyFingerprint?: string | null;
+  hertzbeat?: HertzBeatResourceSummary;
 }
 
 export interface ConfigBackupSummary {

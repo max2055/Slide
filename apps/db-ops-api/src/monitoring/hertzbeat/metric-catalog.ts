@@ -1,4 +1,5 @@
 import type { HertzBeatMetricApp } from './bindings.js';
+import { catalogApp, isServerApp, type CatalogMetricApp } from './app-profiles.js';
 import type { HertzBeatMetricDescription } from './contract.js';
 
 export interface MetricDefinition extends HertzBeatMetricDescription {
@@ -28,7 +29,7 @@ function count(id: string, label: string, group: string, field: string, unit: st
   return { id, label, group, field, unit, valueType: 'number', history: true, dimension: null, numericType: 'count' };
 }
 
-const catalog: Readonly<Record<HertzBeatMetricApp, readonly MetricDefinition[]>> = {
+const catalog: Readonly<Record<CatalogMetricApp, readonly MetricDefinition[]>> = {
   postgresql: [
     {
       ...count('postgresql.connections.by-database', '按库连接数', 'connection_db', 'active', '个'),
@@ -93,18 +94,18 @@ const catalog: Readonly<Record<HertzBeatMetricApp, readonly MetricDefinition[]>>
 };
 
 export function findHertzBeatMetric(app: HertzBeatMetricApp, metricId: string): MetricDefinition | undefined {
-  return catalog[app].find(metric => metric.id === metricId);
+  return catalog[catalogApp(app)].find(metric => metric.id === metricId);
 }
 
 export function findHertzBeatAlertMetric(app: HertzBeatMetricApp, metricId: string): MetricDefinition | undefined {
   if (metricId !== `${app}.availability`) return findHertzBeatMetric(app, metricId);
   const group = app === 'snmp_if_mib' || app === 'huawei_switch' ? 'system' : 'basic';
-  const label = group === 'system' ? 'SNMP 采集可用性' : app === 'linux' ? 'SSH 采集可用性' : '数据库连接可用性';
+  const label = group === 'system' ? 'SNMP 采集可用性' : isServerApp(app) ? 'SSH 采集可用性' : '数据库连接可用性';
   return { id: metricId, label, group, field: '__available__', unit: null, valueType: 'state', history: false, dimension: null };
 }
 
 export function describeHertzBeatMetrics(app: HertzBeatMetricApp, historyEnabled: boolean): HertzBeatMetricDescription[] {
-  return catalog[app].map(({ id, label, unit, valueType, dimension, history }) => ({
+  return catalog[catalogApp(app)].map(({ id, label, unit, valueType, dimension, history }) => ({
     id, label, unit, valueType, dimension, history: history && historyEnabled,
   }));
 }

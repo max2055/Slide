@@ -93,7 +93,33 @@ export const HertzBeatMonitorCard = Type.Object({
 
 export type HertzBeatMonitorCard = Static<typeof HertzBeatMonitorCard>;
 
-export const HertzBeatCapabilities = Type.Object({ managedPostgres: Type.Optional(Type.Boolean()), managedMysql84: Type.Optional(Type.Boolean()) }, strict);
+export const HertzBeatSyncStatusSchema = Type.Union([
+  Type.Literal('none'),
+  Type.Literal('creating'),
+  Type.Literal('synced'),
+  Type.Literal('remote_missing'),
+  Type.Literal('sync_failed'),
+]);
+
+export const HertzBeatResourceSummarySchema = Type.Object({
+  monitorId: Type.Union([timestamp, Type.Null()]),
+  app: nullableString,
+  syncStatus: HertzBeatSyncStatusSchema,
+  ownership: Type.Union([Type.Literal('managed'), Type.Literal('adopted'), Type.Literal('none')]),
+  collectionInterval: Type.Integer({ minimum: 1, maximum: 86_400 }),
+  monitorHost: nullableString,
+  monitorPort: Type.Union([Type.Integer({ minimum: 1, maximum: 65_535 }), Type.Null()]),
+  lastError: nullableString,
+}, { ...strict, $id: 'HertzBeatResourceSummary' });
+export type HertzBeatResourceSummary = Static<typeof HertzBeatResourceSummarySchema>;
+
+export const HertzBeatCapabilities = Type.Object({
+  managedPostgres: Type.Optional(Type.Boolean()),
+  managedMysql84: Type.Optional(Type.Boolean()),
+  configured: Type.Optional(Type.Boolean()),
+  managedInventory: Type.Optional(Type.Boolean()),
+  uiOrigin: Type.Optional(Type.String()),
+}, strict);
 
 export const monitoringSummaryMaxResources = 20;
 export const HertzBeatMonitoringSummaryQuery = Type.Object({
@@ -130,7 +156,7 @@ export type HertzBeatMonitoringSummaryItem = Static<typeof hertzBeatMonitoringSu
 export const HertzBeatMetricProfile = Type.Object({
   source: Type.Literal('hertzbeat'),
   profileVersion: Type.Literal(1),
-  viewerOrigin: Type.String(),
+  viewerOrigin: Type.Optional(Type.String()),
   metrics: Type.Array(metricDescription),
   groups: Type.Optional(Type.Array(nativeDisplayGroup)),
   catalogRevision: Type.Optional(catalogRevision),
