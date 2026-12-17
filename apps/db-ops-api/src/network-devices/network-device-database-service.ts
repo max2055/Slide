@@ -1,4 +1,5 @@
 import { isCredentialRotationRequired } from '../credential-rotation.js';
+import type { HertzBeatResourceSummary } from '../monitoring/hertzbeat/contract.js';
 import { dbConnection, decryptData, encryptData, needsEncryptionMigration } from '../db-connection.js';
 import { normalizeSshHostKeyFingerprint } from '../security/ssh-host-key.js';
 import {
@@ -44,7 +45,10 @@ export interface NetworkDeviceCredentials {
 }
 
 const DEVICE_COLUMNS = `d.id, d.name, d.label, d.host, d.site, d.vendor, d.model, d.os_version, d.serial_number,
-  d.snmp_port, d.ssh_port, d.status, d.last_check_at, d.collection_enabled, d.created_at, d.updated_at`;
+  d.snmp_port, d.ssh_port, d.status, d.last_check_at, d.collection_enabled, d.created_at, d.updated_at,
+  d.hertzbeat_monitor_id, d.hertzbeat_app, d.hertzbeat_sync_status, d.hertzbeat_owner_key,
+  d.hertzbeat_monitor_host, d.hertzbeat_monitor_port, d.hertzbeat_collection_interval,
+  d.hertzbeat_bound_at_ms, d.hertzbeat_last_error`;
 
 export class NetworkDeviceDatabaseService {
   constructor(private readonly poolProvider: () => SqlPool | null = () => dbConnection.getPool() as unknown as SqlPool | null) {}
@@ -95,15 +99,22 @@ export class NetworkDeviceDatabaseService {
     if (!row) return null;
     if (row.credential_encrypted && isCredentialRotationRequired(this.decryptSecret(row.credential_encrypted))) return null;
     if (row.protocol === 'snmpv3') {
+      const authSecret = row.auth_secret_encrypted ? this.decryptSecret(row.auth_secret_encrypted) : undefined;
+      const privacySecret = row.privacy_secret_encrypted ? this.decryptSecret(row.privacy_secret_encrypted) : undefined;
+      if ((authSecret && isCredentialRotationRequired(authSecret)) || (privacySecret && isCredentialRotationRequired(privacySecret))) {
+        return null;
+      }
       return {
         protocol: 'snmpv3', username: row.username, securityLevel: row.security_level,
         authProtocol: row.auth_protocol ?? undefined, privacyProtocol: row.privacy_protocol ?? undefined,
-        authSecret: row.auth_secret_encrypted ? this.decryptSecret(row.auth_secret_encrypted) : undefined,
-        privacySecret: row.privacy_secret_encrypted ? this.decryptSecret(row.privacy_secret_encrypted) : undefined,
+        authSecret,
+        privacySecret,
       };
     }
     if (row.protocol === 'snmpv2c') {
-      return { protocol: 'snmpv2c', username: '', community: row.community_encrypted ? this.decryptSecret(row.community_encrypted) : undefined };
+      const community = row.community_encrypted ? this.decryptSecret(row.community_encrypted) : undefined;
+      if (community && isCredentialRotationRequired(community)) return null;
+      return { protocol: 'snmpv2c', username: '', community };
     }
     const encrypted = row.credential_encrypted;
     const value = encrypted ? this.decryptSecret(encrypted) : undefined;
@@ -148,8 +159,21 @@ export class NetworkDeviceDatabaseService {
       const executor = connection = await pool.getConnection();
       await connection.beginTransaction();
       // Lock the parent even for credential-only updates: concurrent switches must serialize.
-      const [devices] = await executor.execute<Array<{ id: number }>>('SELECT id FROM network_devices WHERE id = ? FOR UPDATE', [id]);
+      const [devices] = await executor.execute<Array<{ id: number; host: string; snmp_port: number; vendor: string; hertzbeat_sync_status?: string }>>(
+        'SELECT id, host, snmp_port, vendor, hertzbeat_sync_status FROM network_devices WHERE id = ? FOR UPDATE',
+        [id],
+      );
       if (!devices.length) { await connection.rollback(); return { success: false, error: '网络设备不存在' }; }
+      const existing = devices[0];
+      if (existing.hertzbeat_sync_status !== undefined && existing.hertzbeat_sync_status !== 'none') {
+        const hostChanged = input.host !== undefined && input.host.trim().toLowerCase() !== String(existing.host ?? '').trim().toLowerCase();
+        const portChanged = input.snmpPort !== undefined && Number(input.snmpPort) !== Number(existing.snmp_port);
+        const vendorChanged = input.vendor !== undefined && input.vendor !== existing.vendor;
+        if (hostChanged || portChanged || vendorChanged) {
+          await connection.rollback();
+          return { success: false, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' };
+        }
+      }
       const updates: string[] = [];
       const values: unknown[] = [];
       const fields: Array<[keyof NetworkDeviceUpdateInput, string]> = [
@@ -263,7 +287,30 @@ export class NetworkDeviceDatabaseService {
     return decrypted;
   }
 
+  private projectHertzBeat(row: Record<string, any>): HertzBeatResourceSummary | undefined {
+    if (!Object.prototype.hasOwnProperty.call(row, 'hertzbeat_sync_status')
+      && !Object.prototype.hasOwnProperty.call(row, 'hertzbeat_monitor_id')) {
+      return undefined;
+    }
+    const rawId = row.hertzbeat_monitor_id != null ? Number(row.hertzbeat_monitor_id) : null;
+    const monitorId = rawId !== null && Number.isSafeInteger(rawId) && rawId > 0 ? rawId : null;
+    const hasOwner = typeof row.hertzbeat_owner_key === 'string' && row.hertzbeat_owner_key.trim().length > 0;
+    const rawPort = row.hertzbeat_monitor_port != null ? Number(row.hertzbeat_monitor_port) : null;
+    const rawInterval = row.hertzbeat_collection_interval != null ? Number(row.hertzbeat_collection_interval) : 60;
+    return {
+      monitorId,
+      app: typeof row.hertzbeat_app === 'string' && row.hertzbeat_app ? row.hertzbeat_app : null,
+      syncStatus: row.hertzbeat_sync_status ?? 'none',
+      ownership: hasOwner ? 'managed' : monitorId !== null ? 'adopted' : 'none',
+      collectionInterval: Number.isInteger(rawInterval) && rawInterval >= 1 ? rawInterval : 60,
+      monitorHost: typeof row.hertzbeat_monitor_host === 'string' && row.hertzbeat_monitor_host ? row.hertzbeat_monitor_host : null,
+      monitorPort: rawPort !== null && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65_535 ? rawPort : null,
+      lastError: typeof row.hertzbeat_last_error === 'string' && row.hertzbeat_last_error ? row.hertzbeat_last_error : null,
+    };
+  }
+
   private publicDto(row: Record<string, any>): NetworkDevicePublicDto {
+    const hertzbeat = this.projectHertzBeat(row);
     return {
       id: Number(row.id), name: row.name, label: row.label ?? null, host: row.host, site: row.site ?? null,
       vendor: row.vendor, model: row.model ?? null, os_version: row.os_version ?? null, serial_number: row.serial_number ?? null,
@@ -273,6 +320,7 @@ export class NetworkDeviceDatabaseService {
       sshCredentialType: row.ssh_credential_type ?? null, sshTrustMode: row.ssh_trust_mode ?? null, hostKeyFingerprint: row.ssh_host_key_fingerprint ?? null,
       snmpVersion: row.snmp_protocol === 'snmpv2c' ? 2 : row.snmp_protocol === 'snmpv3' ? 3 : null,
       hasSnmpCredential: Boolean(row.has_snmp_credential), hasSshCredential: Boolean(row.has_ssh_credential),
+      ...(hertzbeat ? { hertzbeat } : {}),
     };
   }
 

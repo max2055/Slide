@@ -3,6 +3,12 @@ import {canReadIdentity, revalidateIdentityRead} from '../resources/identity-rea
 import { ActorAuthenticationError, actorContextService } from '../auth/actor-context.js';
 import { PolicyError } from '../resources/policy-primitives.js';
 import { resourceMetricRead } from '../monitoring/hertzbeat/resource-metric-read.js';
+import {
+  extractMonitorOverrides,
+  HERTZBEAT_OVERRIDE_FIELDS,
+  InventoryActionError,
+  managedInventoryService,
+} from '../monitoring/hertzbeat/inventory-service.js';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import { requirePermission } from '../auth/require-permission.js';
 import { strictBody, warnUnknown } from '../utils/strict-body.js';
@@ -211,35 +217,66 @@ export async function registerNetworkDeviceRoutes(
 
   fastify.post('/api/network-devices', { preHandler: manage }, async (request, reply) => {
     try {
-      const check = strictBody(request.body as Record<string, unknown>, ['name', 'label', 'host', 'site', 'vendor', 'model', 'osVersion', 'os_version', 'serialNumber', 'serial_number', 'snmpPort', 'snmp_port', 'sshPort', 'ssh_port', 'collectionEnabled', 'version', 'snmpv3', 'snmpv2c', 'snmpv2', 'snmp', 'ssh'], 'POST /api/network-devices');
+      const check = strictBody(request.body as Record<string, unknown>, ['name', 'label', 'host', 'site', 'vendor', 'model', 'osVersion', 'os_version', 'serialNumber', 'serial_number', 'snmpPort', 'snmp_port', 'sshPort', 'ssh_port', 'collectionEnabled', 'version', 'snmpv3', 'snmpv2c', 'snmpv2', 'snmp', 'ssh', ...HERTZBEAT_OVERRIDE_FIELDS], 'POST /api/network-devices');
       if (check.error) return reply.code(400).send(check.error);
-      await recordSshTrustRequest(Number((request as any).user?.userId), 'network_device', String((check.body as any).host), (check.body as any).ssh?.credentialType === 'key' ? (check.body as any).ssh?.sshTrustMode : undefined);
-      const result = await networkDeviceDatabaseService.createDevice(check.body);
+      const { stripped, overrides } = extractMonitorOverrides(check.body as Record<string, unknown>);
+      if (overrides.monitorHost) {
+        const port = overrides.monitorPort ?? Number(stripped.snmpPort ?? stripped.snmp_port ?? 161);
+        await managedInventoryService.assertMonitorHostAllowed('network-device', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 161);
+      }
+      await recordSshTrustRequest(Number((request as any).user?.userId), 'network_device', String((stripped as any).host), (stripped as any).ssh?.credentialType === 'key' ? (stripped as any).ssh?.sshTrustMode : undefined);
+      const result = await networkDeviceDatabaseService.createDevice(stripped as any);
       if (!result.success) return reply.code(result.error?.includes('已被纳管') ? 409 : 400).send({ error: result.error });
+      await managedInventoryService.syncNetworkDeviceCreate(result.deviceId!, overrides).catch(() => undefined);
       const created = await networkDeviceDatabaseService.getDeviceById(result.deviceId!);
       return reply.code(201).send(publicNetworkDeviceDto(created as any));
-    } catch (error: any) { return reply.code(400).send({ error: error?.message || '网络设备参数无效' }); }
+    } catch (error: any) {
+      if (error instanceof InventoryActionError) return reply.code(error.status).send({ error: error.code });
+      return reply.code(400).send({ error: error?.message || '网络设备参数无效' });
+    }
   });
 
   fastify.put('/api/network-devices/:id', { preHandler: manage }, async (request, reply) => {
     const id = routeId(request);
     if (id === null) return reply.code(400).send({ error: '资源 ID 无效' });
     try {
-      const check = strictBody(request.body as Record<string, unknown>, ['name', 'label', 'host', 'site', 'vendor', 'model', 'osVersion', 'os_version', 'serialNumber', 'serial_number', 'snmpPort', 'snmp_port', 'sshPort', 'ssh_port', 'collectionEnabled', 'version', 'snmpv3', 'snmpv2c', 'snmpv2', 'snmp', 'ssh', 'sshTrust'], 'PUT /api/network-devices/:id');
+      const check = strictBody(request.body as Record<string, unknown>, ['name', 'label', 'host', 'site', 'vendor', 'model', 'osVersion', 'os_version', 'serialNumber', 'serial_number', 'snmpPort', 'snmp_port', 'sshPort', 'ssh_port', 'collectionEnabled', 'version', 'snmpv3', 'snmpv2c', 'snmpv2', 'snmp', 'ssh', 'sshTrust', ...HERTZBEAT_OVERRIDE_FIELDS], 'PUT /api/network-devices/:id');
       if (check.error) return reply.code(400).send(check.error);
-      await recordSshTrustRequest(Number((request as any).user?.userId), 'network_device', String(id), (check.body as any).sshTrust?.mode ?? ((check.body as any).ssh?.credentialType === 'key' ? (check.body as any).ssh?.sshTrustMode : undefined));
-      const result = await networkDeviceDatabaseService.updateDevice(id, check.body);
-      if (!result.success) return reply.code(result.error === '网络设备不存在' ? 404 : 400).send({ error: result.error });
+      const { stripped, overrides } = extractMonitorOverrides(check.body as Record<string, unknown>);
+      if (overrides.monitorHost) {
+        const current = await networkDeviceDatabaseService.getDeviceById(id);
+        const port = overrides.monitorPort ?? Number(stripped.snmpPort ?? stripped.snmp_port ?? current?.hertzbeat?.monitorPort ?? current?.snmp_port ?? 161);
+        await managedInventoryService.assertMonitorHostAllowed('network-device', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 161);
+      }
+      await recordSshTrustRequest(Number((request as any).user?.userId), 'network_device', String(id), (stripped as any).sshTrust?.mode ?? ((stripped as any).ssh?.credentialType === 'key' ? (stripped as any).ssh?.sshTrustMode : undefined));
+      const result = await networkDeviceDatabaseService.updateDevice(id, stripped as any);
+      if (!result.success) {
+        const status = result.error === '网络设备不存在' ? 404 : result.error === 'MANAGED_MONITOR_IDENTITY_LOCKED' ? 409 : 400;
+        return reply.code(status).send({ error: result.error });
+      }
+      const credentialsChanged = ['version', 'snmpv3', 'snmpv2c', 'snmpv2', 'snmp'].some((k) => Object.hasOwn(stripped, k) && stripped[k] !== undefined);
+      const monitorRelevantChanged = credentialsChanged || overrides.hasOverrideChange || ['host', 'snmpPort', 'snmp_port', 'vendor'].some((k) => Object.hasOwn(stripped, k));
+      await managedInventoryService.syncNetworkDeviceUpdate(id, { overrides, credentialsChanged, monitorRelevantChanged }).catch(() => undefined);
       const updated = await networkDeviceDatabaseService.getDeviceById(id);
       return reply.send(publicNetworkDeviceDto(updated as any));
-    } catch (error: any) { return reply.code(400).send({ error: error?.message || '网络设备参数无效' }); }
+    } catch (error: any) {
+      if (error instanceof InventoryActionError) return reply.code(error.status).send({ error: error.code });
+      return reply.code(400).send({ error: error?.message || '网络设备参数无效' });
+    }
   });
 
   fastify.delete('/api/network-devices/:id', { preHandler: manage }, async (request, reply) => {
     const id = routeId(request);
     if (id === null) return reply.code(400).send({ error: '资源 ID 无效' });
-    const result = await networkDeviceDatabaseService.deleteDevice(id);
-    if (!result.success) return reply.code(result.error === '网络设备不存在' ? 404 : result.error === 'NETWORK_DEVICE_HAS_RELATIONS' ? 409 : 400).send({ error: result.error });
+    const query = (request.query ?? {}) as { deleteRemote?: string; forceLocal?: string };
+    const result = await managedInventoryService.deleteNetworkDevice(id, {
+      deleteRemote: query.deleteRemote !== 'false',
+      forceLocal: query.forceLocal === 'true',
+    });
+    if (!result.success) {
+      const status = result.statusCode ?? (result.error === '网络设备不存在' ? 404 : result.error === 'NETWORK_DEVICE_HAS_RELATIONS' ? 409 : 400);
+      return reply.code(status).send({ error: result.error, ...(result.forceLocalAllowed ? { forceLocalAllowed: true } : {}) });
+    }
     return reply.send({ ok: true });
   });
 

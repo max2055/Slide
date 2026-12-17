@@ -14,6 +14,7 @@ import { platformManagedBindings } from './monitoring/hertzbeat/managed-bindings
 import { createHertzBeatMetricReader } from './monitoring/hertzbeat/metrics.js';
 import { hasHertzBeatResourceEndpoint } from './monitoring/hertzbeat/resource-access.js';
 import { createHertzBeatReader, readHertzBeatConnection, type HertzBeatConnection } from './monitoring/hertzbeat/transport.js';
+import { hertzBeatRuntime, type ActiveHertzBeatRuntime } from './monitoring/hertzbeat/runtime.js';
 
 const queryTimeoutMs = 2_000;
 const queryTimeoutMessage = '数据库检查超时';
@@ -104,15 +105,27 @@ export class ConsistencyChecker {
   private overviewCache: { value: HealthOverview; expiresAt: number } | null = null;
   private overviewInFlight: Promise<HealthOverview> | null = null;
   private readonly now: () => number;
+  private readonly customReadConnection: boolean;
+  private readonly runtimesByConn = new WeakMap<HertzBeatConnection, ActiveHertzBeatRuntime>();
   private readonly hertzBeat: Required<Omit<ConsistencyCheckerHertzBeatDeps, 'now'>>;
 
   constructor(deps: ConsistencyCheckerHertzBeatDeps = {}) {
     this.now = deps.now ?? (() => Date.now());
+    this.customReadConnection = Boolean(deps.readConnection);
+    if (!this.customReadConnection) {
+      hertzBeatRuntime.onChange(() => { this.overviewCache = null; });
+    }
     this.hertzBeat = {
       readConnection: deps.readConnection ?? (() => readHertzBeatConnection()),
       readStaticBindings: deps.readStaticBindings ?? (() => readHertzBeatBindings()),
       readBindings: deps.readBindings ?? (async (pool, sourceId) => {
-        const executor = { execute: (sql: string) => this.execute(pool, sql) };
+        const executor = { execute: (sql: string, values?: unknown[]) => this.execute(pool, sql, values as Array<string | number | Date> | undefined) };
+        if (!this.customReadConnection) {
+          const runtime = await hertzBeatRuntime.resolve(executor);
+          if (runtime?.mode === 'db') {
+            return (await runtime.bindings(executor)).filter(binding => binding.sourceId === sourceId);
+          }
+        }
         const bindings = await platformManagedBindings(this.hertzBeat.readStaticBindings(), executor);
         return bindings.filter(binding => binding.sourceId === sourceId);
       }),
@@ -123,10 +136,9 @@ export class ConsistencyChecker {
       readMonitoringSummary: deps.readMonitoringSummary ?? (async (connection, binding, signal) => {
         const timeout = AbortSignal.timeout(hertzBeatSummaryBudgetMs);
         const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-        return createHertzBeatMetricReader(
-          createHertzBeatReader(connection, fetch, combined),
-          this.now,
-        ).monitoringSummary(binding);
+        const runtime = this.runtimesByConn.get(connection);
+        const reader = runtime ? runtime.createReader(combined) : createHertzBeatReader(connection, fetch, combined);
+        return createHertzBeatMetricReader(reader, this.now).monitoringSummary(binding);
       }),
       readAlertSync: deps.readAlertSync ?? (async (pool, sourceId, now) => {
         const executor = {
@@ -231,7 +243,7 @@ export class ConsistencyChecker {
       });
     }
 
-    const connection = this.hertzBeat.readConnection();
+    const connection = await this.resolveHertzBeatConnection();
     if (!connection) {
       const failedRefs = resources.map(({ type, id }) => ({ type, id }));
       const unconfigured: HealthDimension = {
@@ -446,9 +458,94 @@ export class ConsistencyChecker {
 
   // ── 2. HertzBeat binding integrity ───────────────────
 
+  private async resolveHertzBeatConnection(): Promise<HertzBeatConnection | undefined> {
+    if (this.customReadConnection) return this.hertzBeat.readConnection();
+    const runtime = await hertzBeatRuntime.resolve();
+    if (!runtime) return undefined;
+    const conn: HertzBeatConnection = {
+      sourceId: runtime.sourceId,
+      origin: runtime.apiOrigin ?? '',
+      ...(runtime.viewerOrigin ? { viewerOrigin: runtime.viewerOrigin } : {}),
+      token: () => '',
+    };
+    this.runtimesByConn.set(conn, runtime);
+    return conn;
+  }
+
   async _checkHertzBeatBindingIntegrity(): Promise<ConsistencyCheck> {
     const pool = dbConnection.getPool();
     if (!pool) throw new Error('数据库未连接');
+
+    const activeConnection = await this.resolveHertzBeatConnection();
+    const activeRuntime = activeConnection ? this.runtimesByConn.get(activeConnection) : undefined;
+
+    if (activeRuntime?.mode === 'db') {
+      const [instRows] = await this.execute(pool, `
+        SELECT id, lifecycle_state, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
+        FROM database_instances
+        WHERE hertzbeat_sync_status <> 'none' OR hertzbeat_monitor_id IS NOT NULL
+      `, []) as any;
+      const [srvRows] = await this.execute(pool, `
+        SELECT id, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
+        FROM servers
+        WHERE hertzbeat_sync_status <> 'none' OR hertzbeat_monitor_id IS NOT NULL
+      `, []) as any;
+      const [devRows] = await this.execute(pool, `
+        SELECT id, hertzbeat_sync_status, hertzbeat_monitor_id, hertzbeat_app
+        FROM network_devices
+        WHERE hertzbeat_sync_status <> 'none' OR hertzbeat_monitor_id IS NOT NULL
+      `, []) as any;
+
+      const stuck: Array<{ kind: string; id: number; state: string }> = [];
+      const brokenActive: Array<{ kind: string; id: number; monitor_id: number | null; app: string | null }> = [];
+      const orphaned: Array<{ kind: string; id: number; state: string; lifecycle_state: string | null }> = [];
+      const degraded: Array<{ kind: string; id: number; state: string }> = [];
+
+      const inspect = (kind: string, rows: any[], hasLifecycle: boolean) => {
+        for (const row of rows ?? []) {
+          const id = Number(row.id);
+          const state = String(row.hertzbeat_sync_status ?? '');
+          const monitorId = row.hertzbeat_monitor_id == null ? null : Number(row.hertzbeat_monitor_id);
+          const app = row.hertzbeat_app == null ? null : String(row.hertzbeat_app);
+          if (state === 'creating') stuck.push({ kind, id, state });
+          if (state === 'synced' && (monitorId === null || !app)) brokenActive.push({ kind, id, monitor_id: monitorId, app });
+          if (state === 'remote_missing' || state === 'sync_failed') degraded.push({ kind, id, state });
+          if (hasLifecycle && row.lifecycle_state !== 'available' && (state !== 'none' || monitorId !== null)) {
+            orphaned.push({ kind, id, state, lifecycle_state: row.lifecycle_state ?? null });
+          }
+        }
+      };
+      inspect('instance', instRows, true);
+      inspect('server', srvRows, false);
+      inspect('network_device', devRows, false);
+
+      if (!brokenActive.length && !orphaned.length && !stuck.length && !degraded.length) {
+        return {
+          id: 'hertzbeat_binding_integrity',
+          label: 'HertzBeat 监控绑定一致性',
+          category: 'platform',
+          status: 'pass',
+          severity: 'info',
+          summary: 'HertzBeat 监控绑定状态一致，无悬空或异常记录',
+        };
+      }
+      const parts: string[] = [];
+      if (brokenActive.length) parts.push(`${brokenActive.length} 个已同步资源缺少任务 ID 或模板`);
+      if (orphaned.length) parts.push(`${orphaned.length} 个已绑定实例处于非可用生命周期`);
+      if (stuck.length) parts.push(`${stuck.length} 个资源处于创建同步中间态`);
+      if (degraded.length) parts.push(`${degraded.length} 个资源监控缺失或同步失败`);
+      const hasMajor = brokenActive.length > 0 || orphaned.length > 0;
+      return {
+        id: 'hertzbeat_binding_integrity',
+        label: 'HertzBeat 监控绑定一致性',
+        category: 'platform',
+        status: hasMajor ? 'fail' : 'warn',
+        severity: hasMajor ? 'major' : 'minor',
+        summary: parts.join('；'),
+        details: { broken_active: brokenActive, orphaned, stuck, degraded },
+        recommendation: '请在资源页面执行「核对状态」「重试同步」或「重建监控」',
+      };
+    }
 
     const [managedRows] = await this.execute(pool, `
       SELECT m.instance_id, m.source_id, m.state, m.monitor_id,
@@ -479,7 +576,7 @@ export class ConsistencyChecker {
     }
 
     const mismatchedStatic: Array<{ resourceKind: string; resourceId: number; monitorId: number }> = [];
-    const connection = this.hertzBeat.readConnection();
+    const connection = await this.resolveHertzBeatConnection();
     if (connection) {
       const staticBindings = this.hertzBeat.readStaticBindings()
         .filter(binding => binding.sourceId === connection.sourceId);
@@ -544,7 +641,7 @@ export class ConsistencyChecker {
     const pool = dbConnection.getPool();
     if (!pool) throw new Error('数据库未连接');
 
-    const connection = this.hertzBeat.readConnection();
+    const connection = await this.resolveHertzBeatConnection();
     if (!connection) {
       return {
         id: 'metrics_freshness',
@@ -658,7 +755,7 @@ export class ConsistencyChecker {
     const pool = dbConnection.getPool();
     if (!pool) throw new Error('数据库未连接');
 
-    const connection = this.hertzBeat.readConnection();
+    const connection = await this.resolveHertzBeatConnection();
     if (!connection) {
       return {
         id: 'hertzbeat_alert_sync',

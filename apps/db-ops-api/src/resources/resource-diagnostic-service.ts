@@ -17,6 +17,7 @@ import { HertzBeatAccessChanged } from '../monitoring/hertzbeat/metrics.js';
 import type { ResourceOverviewMonitoringReader } from '../monitoring/hertzbeat/monitoring-summary.js';
 import { monitoringToolFailure, readInvestigationAlerts, readInvestigationMetrics } from '../monitoring/hertzbeat/investigation-monitoring.js';
 import { readHertzBeatConnection } from '../monitoring/hertzbeat/transport.js';
+import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 
 export interface PostgresqlHealthEvidence {
   value: Observation[];
@@ -938,15 +939,58 @@ export async function readHertzBeatBindingStates(
   } = {},
 ): Promise<Map<string, BindingState> | null> {
   if (!refs.length) return new Map();
-  const connection = (deps.readConnection ?? readHertzBeatConnection)();
-  if (!connection) return null;
+  let sourceId: string;
+  let dbMode = false;
+  if (deps.readConnection) {
+    const connection = deps.readConnection();
+    if (!connection) return null;
+    sourceId = connection.sourceId;
+  } else {
+    const runtime = await hertzBeatRuntime.resolve();
+    if (!runtime) return null;
+    sourceId = runtime.sourceId;
+    dbMode = runtime.mode === 'db';
+  }
 
   const keys = [...new Set(refs.map(ref => `${ref.type}:${ref.id}`))];
   const map = new Map<string, BindingState>();
   for (const key of keys) map.set(key, 'unbound');
 
+  if (dbMode) {
+    const pool = (deps.getPool ?? (() => dbConnection.getPool()))();
+    if (!pool) return null;
+    const queries: Array<{ type: ResourceType; table: string; ids: number[] }> = [
+      { type: 'instance', table: 'database_instances', ids: [...new Set(refs.filter(r => r.type === 'instance').map(r => r.id))] },
+      { type: 'server', table: 'servers', ids: [...new Set(refs.filter(r => r.type === 'server').map(r => r.id))] },
+      { type: 'network_device', table: 'network_devices', ids: [...new Set(refs.filter(r => r.type === 'network_device').map(r => r.id))] },
+    ];
+    try {
+      for (const q of queries) {
+        if (!q.ids.length) continue;
+        const placeholders = q.ids.map(() => '?').join(',');
+        const [rows] = await pool.execute<any[]>(
+          `SELECT id, hertzbeat_sync_status, hertzbeat_monitor_id FROM ${q.table} WHERE id IN (${placeholders})`,
+          q.ids,
+        );
+        for (const row of rows) {
+          const key = `${q.type}:${Number(row.id)}`;
+          if (!map.has(key)) continue;
+          const status = row.hertzbeat_sync_status;
+          const hasId = row.hertzbeat_monitor_id != null;
+          if (status === 'synced' && hasId) map.set(key, 'bound');
+          else if (status === 'remote_missing') map.set(key, 'stopped');
+          else if (status === 'sync_failed' || (status === 'synced' && !hasId)) map.set(key, 'unknown');
+          else map.set(key, 'unbound');
+        }
+      }
+      return map;
+    } catch {
+      return null;
+    }
+  }
+
   const staticBindings = (deps.readStaticBindings ?? readHertzBeatBindings)()
-    .filter(binding => binding.sourceId === connection.sourceId);
+    .filter(binding => binding.sourceId === sourceId);
   for (const binding of staticBindings) {
     const type: ResourceType = binding.resourceKind === 'network-device' ? 'network_device' : binding.resourceKind;
     const key = `${type}:${binding.resourceId}`;
@@ -961,7 +1005,7 @@ export async function readHertzBeatBindingStates(
       const placeholders = instanceIds.map(() => '?').join(',');
       const [rows] = await pool.execute<any[]>(
         `SELECT instance_id, state, binding FROM hertzbeat_managed_monitors WHERE source_id = ? AND instance_id IN (${placeholders})`,
-        [connection.sourceId, ...instanceIds],
+        [sourceId, ...instanceIds],
       );
       for (const row of rows) {
         const key = `instance:${Number(row.instance_id)}`;

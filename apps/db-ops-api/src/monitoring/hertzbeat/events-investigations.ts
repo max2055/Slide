@@ -223,7 +223,9 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
       }
       if (primaryApp) memberApps.add(primaryApp);
       const hasMysqlMember = memberApps.has('mysql');
-      const hasPgMember = managedPostgresEnabled() && memberApps.has('postgresql');
+      const hasManagedPgRule = current.members.some(({ rule }) =>
+        rule.binding.app === 'postgresql' && 'managed' in rule.binding && rule.binding.managed === true);
+      const hasPgMember = memberApps.has('postgresql') && (managedPostgresEnabled() || primaryApp === 'postgresql' || hasManagedPgRule);
       // Order-invariant profile selection (§7.1): any new HertzBeat investigation
       // involving MySQL (single-MySQL or mixed MySQL+PostgreSQL in any order)
       // selects v5 so extended lock-wait/transaction diagnostics are reachable

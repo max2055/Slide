@@ -1,8 +1,8 @@
-import type { HertzBeatMetricApp } from './bindings.js';
+import type { CatalogMetricApp } from './app-profiles.js';
 
 // Fingerprints of the reviewed HertzBeat 1.9.1 definitions and Slide database summary groups.
 // An unchanged collector can retain its previously approved text and dimensions.
-export const nativeCollectorBaseline: Record<HertzBeatMetricApp, Readonly<Record<string, string>>> = {
+export const nativeCollectorBaseline: Record<CatalogMetricApp, Readonly<Record<string, string>>> = {
   postgresql: {
     session_snapshot: '7353eda9249111901aa1e49105d36a1fb0946f5af515fa02f5d594c751ee4e20',
     workload_rank: '36683c5ca753cdb0e90eb455a6450a6881ee006f564e12e9b57c104111da3a94',

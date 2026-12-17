@@ -25,8 +25,10 @@ const route = ts.transpileModule(source.slice(start, end), {
 async function put(id: number, payload: Record<string, unknown>) {
   const logs: string[] = [];
   const app = Fastify({ logger: { stream: { write: (line: string) => { logs.push(line); } } } });
-  new Function('fastify', 'verifyToken', 'requirePermission', 'warnUnknown', 'serverDatabaseService', 'recordSshTrustRequest', route)(
+  new Function('fastify', 'verifyToken', 'requirePermission', 'warnUnknown', 'serverDatabaseService', 'recordSshTrustRequest', 'extractMonitorOverrides', 'managedInventoryService', route)(
     app, async () => {}, () => async () => {}, () => {}, servers, recordSshTrustRequest,
+    (body: Record<string, unknown>) => ({ stripped: { ...body }, overrides: { hasOverrideChange: false, hostOrPortChanged: false } }),
+    { assertMonitorHostAllowed: async () => {}, syncServerUpdate: async () => ({ synced: false, syncStatus: 'none' }) },
   );
   try {
     const response = await app.inject({ method: 'PUT', url: `/api/servers/${id}`, payload });

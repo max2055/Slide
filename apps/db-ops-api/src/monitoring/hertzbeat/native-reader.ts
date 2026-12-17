@@ -375,7 +375,7 @@ export function createNativeHertzBeatReader(options: {
     if (!candidate) throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
     if (candidate.metricId === `${candidate.binding.app}.availability`) {
       const define = object(await get(`/api/apps/${candidate.binding.app}/define`));
-      const expectedProtocol = candidate.binding.app === 'linux' ? 'ssh'
+      const expectedProtocol = candidate.binding.app === 'linux' || candidate.binding.app === 'ubuntu' || candidate.binding.app === 'centos' ? 'ssh'
         : candidate.binding.resourceKind === 'network-device' ? 'snmp' : 'jdbc';
       const groups = list(define.metrics).map(object).filter(entry => entry.name === head[2]);
       if (define.app !== candidate.binding.app || groups.length !== 1

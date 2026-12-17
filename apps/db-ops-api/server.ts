@@ -15,13 +15,21 @@ import { databaseMonitoringOnly } from './src/monitoring/hertzbeat/database-snap
 import { registerManagedDatabases } from './src/monitoring/hertzbeat/managed-routes.js';
 import { registerHertzBeatMetricRoutes } from './src/monitoring/hertzbeat/routes.js';
 import { registerHertzBeatConfigRoutes } from './src/monitoring/hertzbeat/config-routes.js';
+import { registerHertzBeatInventoryRoutes } from './src/monitoring/hertzbeat/inventory-routes.js';
+import {
+  extractMonitorOverrides,
+  InventoryActionError,
+  managedInventoryService,
+  type SyncOutcome,
+} from './src/monitoring/hertzbeat/inventory-service.js';
+import { hertzBeatRuntime } from './src/monitoring/hertzbeat/runtime.js';
 import { readHertzBeatBindings } from './src/monitoring/hertzbeat/bindings.js';
 import { registerHertzBeatEventRoutes } from './src/monitoring/hertzbeat/events-routes.js';
 import { registerAlertListRoute } from './src/alert-list-route.js';
 import { registerArchivedEventCutoverRoutes, registerEventReadRoutes } from './src/alert-event-access.js';
 import { readHertzBeatReceiptConfig, registerHertzBeatReceiptIngest } from './src/monitoring/hertzbeat/delivery-receipts.js';
 import { SLIDE_MONITORING_CUTOVER } from './src/monitoring/hertzbeat/cutover.js';
-import { createHertzBeatEventSync } from './src/monitoring/hertzbeat/events-sync.js';
+import { createDynamicHertzBeatEventSync, type HertzBeatEventOptions } from './src/monitoring/hertzbeat/events-sync.js';
 import { createHertzBeatReader, readHertzBeatConnection, readOrigin } from './src/monitoring/hertzbeat/transport.js';
 import { eventPollIntervalMs } from './src/monitoring/hertzbeat/events-source.js';
 import { deliveryStore } from './src/workflows/delivery-store.js';
@@ -313,8 +321,22 @@ async function start() {
     sourceUiOrigin: readOrigin(process.env.SLIDE_HERTZBEAT_ADMIN_UI_ORIGIN, false),
     pool: () => dbConnection.getPool(),
   };
+  const resolveHertzBeatEventOptions = async (signal?: AbortSignal): Promise<HertzBeatEventOptions | undefined> => {
+    const runtime = await hertzBeatRuntime.resolve();
+    if (!runtime) return undefined;
+    return {
+      sourceId: runtime.sourceId,
+      sourceUiOrigin: runtime.uiOrigin,
+      reader: runtime.createReader(signal),
+      bindings: await runtime.bindings(),
+      dynamicBindings: runtime.mode === 'db',
+      pool: () => dbConnection.getPool(),
+      signal,
+    };
+  };
   let hertzBeatTimer: ReturnType<typeof setInterval> | undefined;
   let hertzBeatRun: Promise<unknown> | undefined;
+  let hertzBeatUnsubscribe: (() => void) | undefined;
   let stopWorkersPromise: Promise<void> | undefined;
   const waitForDrain = async (stop: () => Promise<boolean>) => {
     // A bounded shutdown result of false is NOT permission to replace a worker.
@@ -324,6 +346,8 @@ async function start() {
     dispatchAvailable = false;
     notificationWorkflowStore = undefined;
     if (workflowTimer) clearInterval(workflowTimer);
+    hertzBeatUnsubscribe?.();
+    hertzBeatUnsubscribe = undefined;
     if (hertzBeatTimer) clearInterval(hertzBeatTimer);
     hertzBeatTimer = undefined;
     await drainWorkers([
@@ -454,22 +478,36 @@ async function start() {
   await registerAgentSecurityRoutes(fastify, verifyToken);
   await registerNetworkDeviceRoutes(fastify, verifyToken);
   const readHertzBeatOverview = registerHertzBeatMetricRoutes(fastify, verifyToken, {
-    connection: hertzBeatConnection, eventOptions: hertzBeatEventOptions,
+    connection: hertzBeatConnection,
+    eventOptions: hertzBeatEventOptions,
+    resolveRuntime: () => hertzBeatRuntime.resolve(),
+    onConfigChange: (listener) => hertzBeatRuntime.onChange(listener),
+    poolProvider: () => dbConnection.getPool(),
   });
   registerHertzBeatConfigRoutes(fastify, verifyToken);
+  registerHertzBeatInventoryRoutes(fastify, verifyToken);
   await registerResourceRoutes(fastify, verifyToken, undefined, undefined, readHertzBeatOverview);
   const hertzBeatReceiptConfig = readHertzBeatReceiptConfig();
-  registerHertzBeatEventRoutes(fastify, verifyToken, hertzBeatEventOptions, undefined, hertzBeatReceiptConfig,
+  registerHertzBeatEventRoutes(fastify, verifyToken, () => resolveHertzBeatEventOptions(), undefined, hertzBeatReceiptConfig,
     process.env.SLIDE_HERTZBEAT_RECEIPTS_READ === 'true');
   await registerAlertListRoute(fastify, verifyToken);
   await registerEventReadRoutes(fastify, verifyToken);
   await registerArchivedEventCutoverRoutes(fastify, verifyToken);
-  if (hertzBeatEventOptions && hertzBeatReceiptConfig) {
-    registerHertzBeatReceiptIngest(fastify, hertzBeatEventOptions.sourceId, hertzBeatEventOptions.pool, hertzBeatReceiptConfig);
+  if (hertzBeatReceiptConfig) {
+    registerHertzBeatReceiptIngest(
+      fastify,
+      async () => (await hertzBeatRuntime.resolve())?.sourceId,
+      () => dbConnection.getPool(),
+      hertzBeatReceiptConfig,
+    );
   }
   const observePlatformQueue = () => new MysqlWorkflowStore(() => dbConnection.getPool() as any).observeQueue();
   await installPlatformObservation(fastify, verifyToken, undefined, observePlatformQueue, () => systemComposition!.observation());
-  registerPlatformStatusRoutes(fastify, verifyToken, observePlatformQueue, hertzBeatEventOptions, () => ({
+  registerPlatformStatusRoutes(fastify, verifyToken, observePlatformQueue, async () => {
+    const runtime = await hertzBeatRuntime.resolve();
+    if (!runtime) return undefined;
+    return { sourceId: runtime.sourceId, reader: runtime.reader, pool: () => dbConnection.getPool() };
+  }, () => ({
     agent: recovery.ready && engine ? 'running' : recovery.state === 'standby' ? 'standby' : 'unknown',
     websocket: engine instanceof DirectAdapter
       ? engine.isWebSocketListening() ? 'listening' : 'not_listening'
@@ -1331,17 +1369,30 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.post('/api/database/instances', { preHandler: [verifyToken, requirePermission('instance:create')] }, async (request, reply) => {
     try {
       const data = request.body as any;
-      const bodyError = warnUnknown(data, ['name','environment','db_type','host','port','username','password','database_name','max_connections','connection_timeout_ms','description','tags','created_by'], 'POST /api/database/instances');
+      const bodyError = warnUnknown(data, ['name','environment','db_type','host','port','username','password','database_name','max_connections','connection_timeout_ms','description','tags','created_by','hertzbeat_collection_interval','hertzbeat_monitor_host','hertzbeat_monitor_port'], 'POST /api/database/instances');
       if (bodyError) return reply.code(400).send(bodyError);
-      if (managedPostgresEnabled() && data.db_type === 'postgresql') return reply.code(409).send({ error: 'MANAGED_POSTGRES_CREATE_REQUIRED' });
-      if (managedMysql84Enabled() && data.db_type === 'mysql') return reply.code(409).send({ error: 'MANAGED_MONITOR_CREATE_REQUIRED' });
-      const result = await instanceDatabaseService.createInstance(data);
+      const { stripped, overrides } = extractMonitorOverrides(data);
+      const runtime = await hertzBeatRuntime.resolve().catch(() => null);
+      if (runtime?.mode !== 'db') {
+        if (managedPostgresEnabled() && stripped.db_type === 'postgresql') return reply.code(409).send({ error: 'MANAGED_POSTGRES_CREATE_REQUIRED' });
+        if (managedMysql84Enabled() && stripped.db_type === 'mysql') return reply.code(409).send({ error: 'MANAGED_MONITOR_CREATE_REQUIRED' });
+      }
+      if (overrides.monitorHost) {
+        const port = overrides.monitorPort ?? Number(stripped.port ?? 3306);
+        await managedInventoryService.assertMonitorHostAllowed('instance', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 3306, typeof stripped.db_type === 'string' ? stripped.db_type : undefined);
+      }
+      const result = await instanceDatabaseService.createInstance(stripped as any);
       if (result.success) {
-        return reply.send({ id: result.instanceId, message: '创建成功' });
+        const sync = await managedInventoryService.syncInstanceCreate(result.instanceId!, overrides).catch((): SyncOutcome => ({ synced: false, syncStatus: 'none' }));
+        return reply.send({ id: result.instanceId, message: '创建成功', ...(sync.syncStatus !== 'none' || sync.warning ? { hertzbeat: sync } : {}) });
       } else {
         return reply.code(400).send({ error: result.error });
       }
     } catch (error: any) {
+      if (error instanceof InventoryActionError) return reply.code(error.status).send({ error: error.code });
+      if (['MONITOR_HOST_INVALID', 'MONITOR_PORT_INVALID', 'MONITOR_INTERVAL_INVALID'].includes(error?.message)) {
+        return reply.code(400).send({ error: error.message });
+      }
       return reply.code(500).send({ error: '创建实例失败：' + error.message });
     }
   });
@@ -1355,25 +1406,39 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     try {
       const { id } = request.params as any;
       const data = request.body as any;
-      const bodyError = warnUnknown(data, ['name','environment','db_type','host','port','username','password','database_name','max_connections','connection_timeout_ms','description','tags'], 'PUT /api/database/instances/:id');
+      const bodyError = warnUnknown(data, ['name','environment','db_type','host','port','username','password','database_name','max_connections','connection_timeout_ms','description','tags','hertzbeat_collection_interval','hertzbeat_monitor_host','hertzbeat_monitor_port'], 'PUT /api/database/instances/:id');
       if (bodyError) return reply.code(400).send(bodyError);
-      if (await databaseMonitoringOnly(Number(id))) {
-        const current = await instanceDatabaseService.getPublicConnectionMetadata(Number(id));
+      const { stripped, overrides } = extractMonitorOverrides(data);
+      const instId = Number(id);
+      if (await databaseMonitoringOnly(instId)) {
+        const current = await instanceDatabaseService.getPublicConnectionMetadata(instId);
         if (!current || (['host', 'port', 'database_name', 'db_type'] as const).some(key =>
-          data[key] !== undefined && String(data[key] ?? '') !== String(current[key] ?? ''))) {
+          stripped[key] !== undefined && String(stripped[key] ?? '') !== String(current[key] ?? ''))) {
           return reply.code(409).send({ error: 'MANAGED_MONITOR_IDENTITY_LOCKED' });
         }
       }
-      const result = await instanceDatabaseService.updateInstance(Number(id), data);
+      if (overrides.monitorHost) {
+        const current = await instanceDatabaseService.getInstanceById(instId);
+        const port = overrides.monitorPort ?? Number(stripped.port ?? current?.hertzbeat_monitor_port ?? current?.port ?? 3306);
+        await managedInventoryService.assertMonitorHostAllowed('instance', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 3306, typeof stripped.db_type === 'string' ? stripped.db_type : current?.db_type);
+      }
+      const result = await instanceDatabaseService.updateInstance(instId, stripped as any);
       if (result.success) {
-        if (['host', 'port', 'username', 'password', 'database_name', 'db_type'].some(k => data && Object.prototype.hasOwnProperty.call(data, k))) {
-          await databaseService.removeConnection(Number(id)).catch(() => undefined);
+        if (['host', 'port', 'username', 'password', 'database_name', 'db_type'].some(k => stripped && Object.prototype.hasOwnProperty.call(stripped, k))) {
+          await databaseService.removeConnection(instId).catch(() => undefined);
         }
-        reply.send({ message: '更新成功' });
+        const credentialsChanged = typeof stripped.password === 'string' && stripped.password.length > 0;
+        const monitorRelevantChanged = credentialsChanged || overrides.hasOverrideChange || ['host', 'port', 'username', 'database_name', 'db_type'].some(k => Object.prototype.hasOwnProperty.call(stripped, k));
+        const sync = await managedInventoryService.syncInstanceUpdate(instId, { overrides, credentialsChanged, monitorRelevantChanged }).catch((): SyncOutcome => ({ synced: false, syncStatus: 'none' }));
+        reply.send({ message: '更新成功', ...(sync.syncStatus !== 'none' || sync.warning || sync.bindingKeyRotated ? { hertzbeat: sync } : {}) });
       } else {
-        reply.code(400).send({ error: result.error });
+        reply.code(result.error === 'MANAGED_MONITOR_IDENTITY_LOCKED' ? 409 : 400).send({ error: result.error });
       }
     } catch (error: any) {
+      if (error instanceof InventoryActionError) return reply.code(error.status).send({ error: error.code });
+      if (['MONITOR_HOST_INVALID', 'MONITOR_PORT_INVALID', 'MONITOR_INTERVAL_INVALID'].includes(error?.message)) {
+        return reply.code(400).send({ error: error.message });
+      }
       reply.code(500).send({ error: '更新实例失败：' + error.message });
     }
   });
@@ -1381,13 +1446,23 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   // 删除实例
   fastify.delete('/api/database/instances/:id', { preHandler: [verifyToken, requirePermission('instance:delete'), requireInstanceAccess('admin')], schema: { response: { 200: InstanceRemovalResponseSchema, 400: InstanceRemovalResponseSchema, 404: InstanceRemovalResponseSchema, 409: InstanceRemovalResponseSchema, 503: InstanceRemovalResponseSchema } } }, async (request, reply) => {
     try {
-      const { id } = request.params as any;
-      if (await isManagedMonitor(Number(id))) return reply.code(409).send({ error: 'MANAGED_MONITOR_RETIRE_REQUIRED' });
-      const result = await instanceDatabaseService.deleteInstance(Number(id));
+      const instId = Number((request.params as any).id);
+      const query = (request.query ?? {}) as { deleteRemote?: string; forceLocal?: string };
+      const deleteRemote = query.deleteRemote !== 'false';
+      const forceLocal = query.forceLocal === 'true';
+      if (await isManagedMonitor(instId) && (await hertzBeatRuntime.resolve().catch(() => null))?.mode !== 'db') {
+        return reply.code(409).send({ error: 'MANAGED_MONITOR_RETIRE_REQUIRED', lifecycle_state: 'deleting' });
+      }
+      const result = await managedInventoryService.deleteInstance(
+        instId,
+        { deleteRemote, forceLocal },
+        (targetId) => instanceDatabaseService.deleteInstance(targetId),
+      );
       if (result.success) {
-        return reply.send({ message: '删除成功', lifecycle_state: result.state });
+        return reply.send({ message: '删除成功', lifecycle_state: result.state ?? 'deleted' });
       } else {
-        return reply.code(result.statusCode ?? 409).send({ error: result.error, lifecycle_state: result.state, reasons: result.reasons ?? [] });
+        const code = result.statusCode === 400 || result.statusCode === 404 || result.statusCode === 409 || result.statusCode === 503 ? result.statusCode : 409;
+        return reply.code(code).send({ error: result.error, lifecycle_state: result.state ?? 'deleting', reasons: result.reasons ?? [] });
       }
     } catch (error: any) {
       return reply.code(503).send({ error: 'INSTANCE_REMOVAL_FAILED', lifecycle_state: 'deleting' });
@@ -1472,21 +1547,31 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   fastify.post('/api/servers', { preHandler: [verifyToken, requirePermission('servers:manage')] }, async (request, reply) => {
     try {
       const data = request.body as any;
-      const bodyError = warnUnknown(data, ['host','port','label','environment','os_type','credential_type','credential_username','credential_value','host_key_fingerprint','ssh_trust_mode','created_by'], 'POST /api/servers');
+      const bodyError = warnUnknown(data, ['host','port','label','environment','os_type','credential_type','credential_username','credential_value','host_key_fingerprint','ssh_trust_mode','created_by','hertzbeat_collection_interval','hertzbeat_monitor_host','hertzbeat_monitor_port'], 'POST /api/servers');
       if (bodyError) return reply.code(400).send(bodyError);
-      if (!data.host) return reply.code(400).send({ error: '缺少必填字段：host' });
-      if (!data.os_type) return reply.code(400).send({ error: '缺少必填字段：os_type' });
-      if (!data.credential_type) return reply.code(400).send({ error: '缺少必填字段：credential_type' });
-      if (!data.credential_username) return reply.code(400).send({ error: '缺少必填字段：credential_username' });
-      if (!data.credential_value) return reply.code(400).send({ error: '缺少必填字段：credential_value' });
-      if (data.credential_type === 'key') await recordSshTrustRequest(Number((request as any).user?.userId), 'server', String(data.host), data.ssh_trust_mode);
-      const result = await serverDatabaseService.createServer(data);
+      const { stripped, overrides } = extractMonitorOverrides(data);
+      if (!stripped.host) return reply.code(400).send({ error: '缺少必填字段：host' });
+      if (!stripped.os_type) return reply.code(400).send({ error: '缺少必填字段：os_type' });
+      if (!stripped.credential_type) return reply.code(400).send({ error: '缺少必填字段：credential_type' });
+      if (!stripped.credential_username) return reply.code(400).send({ error: '缺少必填字段：credential_username' });
+      if (!stripped.credential_value) return reply.code(400).send({ error: '缺少必填字段：credential_value' });
+      if (overrides.monitorHost) {
+        const port = overrides.monitorPort ?? Number(stripped.port ?? 22);
+        await managedInventoryService.assertMonitorHostAllowed('server', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 22);
+      }
+      if (stripped.credential_type === 'key') await recordSshTrustRequest(Number((request as any).user?.userId), 'server', String(stripped.host), stripped.ssh_trust_mode as any);
+      const result = await serverDatabaseService.createServer(stripped as any);
       if (result.success) {
-        return reply.send({ id: result.serverId, message: '创建成功' });
+        const sync = await managedInventoryService.syncServerCreate(result.serverId!, overrides).catch((): SyncOutcome => ({ synced: false, syncStatus: 'none' }));
+        return reply.send({ id: result.serverId, message: '创建成功', ...(sync.syncStatus !== 'none' || sync.warning ? { hertzbeat: sync } : {}) });
       } else {
         return reply.code(400).send({ error: result.error });
       }
     } catch (error: any) {
+      if (error?.name === 'InventoryActionError' && typeof error?.status === 'number') return reply.code(error.status).send({ error: error.code });
+      if (['MONITOR_HOST_INVALID', 'MONITOR_PORT_INVALID', 'MONITOR_INTERVAL_INVALID'].includes(error?.message)) {
+        return reply.code(400).send({ error: error.message });
+      }
       return reply.code(500).send({ error: '创建服务器失败：' + error.message });
     }
   });
@@ -1496,18 +1581,32 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     try {
       const { id } = request.params as any;
       const data = request.body as any;
-      const bodyError = warnUnknown(data, ['host','port','label','environment','os_type','credential_type','credential_username','credential_value','host_key_fingerprint','ssh_trust_mode','collection_enabled'], 'PUT /api/servers/:id');
+      const bodyError = warnUnknown(data, ['host','port','label','environment','os_type','credential_type','credential_username','credential_value','host_key_fingerprint','ssh_trust_mode','collection_enabled','hertzbeat_collection_interval','hertzbeat_monitor_host','hertzbeat_monitor_port'], 'PUT /api/servers/:id');
       if (bodyError) return reply.code(400).send(bodyError);
-      if (data.ssh_trust_mode === 'insecure' && (data.credential_type ?? (await serverDatabaseService.getServerById(Number(id)))?.credential_type) === 'key') {
-        await recordSshTrustRequest(Number((request as any).user?.userId), 'server', String(id), data.ssh_trust_mode);
+      const { stripped, overrides } = extractMonitorOverrides(data);
+      const serverId = Number(id);
+      if (overrides.monitorHost) {
+        const current = await serverDatabaseService.getServerById(serverId);
+        const port = overrides.monitorPort ?? Number(stripped.port ?? current?.hertzbeat_monitor_port ?? current?.port ?? 22);
+        await managedInventoryService.assertMonitorHostAllowed('server', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 22);
       }
-      const result = await serverDatabaseService.updateServer(Number(id), data);
+      if (stripped.ssh_trust_mode === 'insecure' && (stripped.credential_type ?? (await serverDatabaseService.getServerById(serverId))?.credential_type) === 'key') {
+        await recordSshTrustRequest(Number((request as any).user?.userId), 'server', String(id), stripped.ssh_trust_mode as any);
+      }
+      const result = await serverDatabaseService.updateServer(serverId, stripped as any);
       if (result.success) {
-        return reply.send({ message: '更新成功' });
+        const credentialsChanged = typeof stripped.credential_value === 'string' && stripped.credential_value.length > 0;
+        const monitorRelevantChanged = credentialsChanged || overrides.hasOverrideChange || ['host', 'port', 'os_type', 'credential_type', 'credential_username'].some(k => Object.prototype.hasOwnProperty.call(stripped, k));
+        const sync = await managedInventoryService.syncServerUpdate(serverId, { overrides, credentialsChanged, monitorRelevantChanged }).catch((): SyncOutcome => ({ synced: false, syncStatus: 'none' }));
+        return reply.send({ message: '更新成功', ...(sync.syncStatus !== 'none' || sync.warning || sync.bindingKeyRotated ? { hertzbeat: sync } : {}) });
       } else {
-        return reply.code(400).send({ error: result.error });
+        return reply.code(result.error === 'MANAGED_MONITOR_IDENTITY_LOCKED' ? 409 : 400).send({ error: result.error });
       }
     } catch (error: any) {
+      if (error?.name === 'InventoryActionError' && typeof error?.status === 'number') return reply.code(error.status).send({ error: error.code });
+      if (['MONITOR_HOST_INVALID', 'MONITOR_PORT_INVALID', 'MONITOR_INTERVAL_INVALID'].includes(error?.message)) {
+        return reply.code(400).send({ error: error.message });
+      }
       reply.code(500).send({ error: '更新服务器失败：' + error.message });
     }
   });
@@ -1515,8 +1614,13 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   // 删除服务器
   fastify.delete('/api/servers/:id', { preHandler: [verifyToken, requirePermission('servers:manage')] }, async (request, reply) => {
     try {
-      const { id } = request.params as any;
-      const result = await serverDatabaseService.deleteServer(Number(id));
+      const serverId = Number((request.params as any).id);
+      const query = (request.query ?? {}) as { deleteRemote?: string; forceLocal?: string };
+      const result = await managedInventoryService.deleteServer(
+        serverId,
+        { deleteRemote: query.deleteRemote !== 'false', forceLocal: query.forceLocal === 'true' },
+        (targetId) => serverDatabaseService.deleteServer(targetId),
+      );
       if (result.success) {
         reply.send({ message: '删除成功' });
       } else {
@@ -1529,7 +1633,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
             code: SERVER_HAS_HISTORICAL_REPORTS,
           });
         }
-        reply.code(400).send({ error: result.error });
+        reply.code(result.statusCode ?? 400).send({ error: result.error, ...(result.forceLocalAllowed ? { forceLocalAllowed: true } : {}) });
       }
     } catch (error: any) {
       reply.code(500).send({ error: '删除服务器失败：' + error.message });
@@ -1568,6 +1672,10 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       if (!result.success) {
         return reply.code(400).send({ error: result.message || '密钥轮换失败' });
       }
+      await managedInventoryService.syncServerUpdate(Number(id), {
+        credentialsChanged: true,
+        monitorRelevantChanged: true,
+      }).catch(() => undefined);
       reply.send(result);
     } catch (error: any) {
       reply.code(500).send({ error: '密钥轮换失败：' + error.message });
@@ -2556,8 +2664,8 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         });
       }
 
-      const connection = readHertzBeatConnection();
-      if (!connection) {
+      const runtime = await hertzBeatRuntime.resolve();
+      if (!runtime) {
         return reply.send({
           source: 'hertzbeat',
           status: 'unavailable',
@@ -4243,25 +4351,27 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     if (!result.success) console.warn('[InstanceRemoval]', id, result.error, result.reasons);
   }
   await startup.step(() => cronManager!.start());
-  if (hertzBeatEventOptions && hertzBeatConnection) {
-    const hertzBeatSync = createHertzBeatEventSync({
-      ...hertzBeatEventOptions, signal: startup.signal, reader: createHertzBeatReader(hertzBeatConnection, fetch, startup.signal),
-    });
-    const poll = () => {
-      if (hertzBeatRun) return;
-      hertzBeatRun = startup.assertOwned().then(() => hertzBeatSync.run()).catch(() => {
-        console.warn('HertzBeat event synchronization unavailable');
-      }).finally(() => { hertzBeatRun = undefined; });
-    };
-    await startup.step(async () => {
-      hertzBeatTimer = setInterval(poll, eventPollIntervalMs);
-      hertzBeatTimer.unref();
-      poll();
-    }, async () => {
-      if (hertzBeatTimer) clearInterval(hertzBeatTimer);
-      hertzBeatTimer = undefined;
-    });
-  }
+  const hertzBeatSync = createDynamicHertzBeatEventSync(
+    () => resolveHertzBeatEventOptions(startup.signal),
+    startup.signal,
+  );
+  const pollHertzBeat = () => {
+    if (hertzBeatRun || stopWorkersPromise || startup.signal.aborted) return;
+    hertzBeatRun = startup.assertOwned().then(() => hertzBeatSync.run()).catch(() => {
+      console.warn('HertzBeat event synchronization unavailable');
+    }).finally(() => { hertzBeatRun = undefined; });
+  };
+  await startup.step(async () => {
+    hertzBeatTimer = setInterval(pollHertzBeat, eventPollIntervalMs);
+    hertzBeatTimer?.unref?.();
+    hertzBeatUnsubscribe = hertzBeatRuntime.onChange(() => { pollHertzBeat(); });
+    pollHertzBeat();
+  }, async () => {
+    hertzBeatUnsubscribe?.();
+    hertzBeatUnsubscribe = undefined;
+    if (hertzBeatTimer) clearInterval(hertzBeatTimer);
+    hertzBeatTimer = undefined;
+  });
   await startup.assertOwned();
   let workflowAdmission: Promise<void> | undefined;
   workflowTimer = setInterval(() => {

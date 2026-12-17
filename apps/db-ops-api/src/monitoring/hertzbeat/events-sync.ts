@@ -13,10 +13,12 @@ export interface HertzBeatEventOptions {
   sourceUiOrigin?: string;
   reader: HertzBeatReader;
   bindings: readonly HertzBeatBinding[];
+  dynamicBindings?: boolean;
   pool: () => Pool | null;
   rules?: readonly AlertRuleBinding[];
   signal?: AbortSignal;
   now?: () => number;
+  tailProgressPage?: Map<EventKind, number>;
 }
 export interface HertzBeatEventSyncStatus {
   upstreamStatus: 'fresh' | 'stale' | 'unavailable';
@@ -41,8 +43,11 @@ const samePage = (left: Page, right: Page) => left.count === right.count && left
 const lanes = ['alert', 'group'] as const;
 const staleMs = eventPollIntervalMs * 4;
 const table = { alert: 'hertzbeat_alert_occurrences', group: 'hertzbeat_alert_groups' } as const;
-export const configuredRules = async (options: HertzBeatEventOptions, executor?: Parameters<typeof platformManagedBindings>[1]) =>
-  options.rules ?? readAlertRuleBindings(options.sourceId, await platformManagedBindings(options.bindings, executor));
+export const configuredRules = async (options: HertzBeatEventOptions, executor?: Parameters<typeof platformManagedBindings>[1]) => {
+  if (options.rules) return options.rules;
+  const bindings = options.dynamicBindings ? options.bindings : await platformManagedBindings(options.bindings, executor);
+  return readAlertRuleBindings(options.sourceId, bindings);
+};
 
 export async function readHertzBeatEventStatus(pool: Pool, sourceId: string, now?: number): Promise<HertzBeatEventSyncStatus> {
   const { upstreamStatus, lastSuccessAt, lastCompleteAt, scanStatus } = await readHertzBeatSyncObservation(pool, sourceId, now);
@@ -128,7 +133,7 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
   const now = options.now ?? Date.now;
   const metricReader = createHertzBeatMetricReader(reader);
   let running: Promise<HertzBeatEventSyncStatus> | undefined;
-  const tailProgressPage = new Map<EventKind, number>();
+  const tailProgressPage = options.tailProgressPage ?? new Map<EventKind, number>();
 
   async function poll(): Promise<HertzBeatEventSyncStatus> {
     signal?.throwIfAborted();
@@ -363,6 +368,49 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
   return {
     run(): Promise<HertzBeatEventSyncStatus> {
       running ??= poll().finally(() => { running = undefined; });
+      return running;
+    },
+  };
+}
+
+/**
+ * Wraps createHertzBeatEventSync with a per-tick dynamic resolver so enabling
+ * or rotating HertzBeat config/sourceId takes effect without restarting.
+ * Recreating the inner sync on sourceId change automatically clears tailProgressPage.
+ */
+export function createDynamicHertzBeatEventSync(
+  resolveOptions: () => Promise<HertzBeatEventOptions | undefined>,
+  signal?: AbortSignal,
+) {
+  let activeSourceId: string | null = null;
+  const tailProgressPage = new Map<EventKind, number>();
+  let running: Promise<HertzBeatEventSyncStatus | null> | undefined;
+
+  async function pollOnce(): Promise<HertzBeatEventSyncStatus | null> {
+    signal?.throwIfAborted();
+    const resolved = await resolveOptions();
+    if (!resolved) {
+      activeSourceId = null;
+      tailProgressPage.clear();
+      return null;
+    }
+    if (activeSourceId !== resolved.sourceId) {
+      activeSourceId = resolved.sourceId;
+      tailProgressPage.clear();
+    }
+    // Preserve tailProgressPage across ticks while sourceId is unchanged,
+    // while picking up the latest reader and dynamic bindings on each tick.
+    const sync = createHertzBeatEventSync({
+      ...resolved,
+      signal: resolved.signal ?? signal,
+      tailProgressPage,
+    });
+    return sync.run();
+  }
+
+  return {
+    run(): Promise<HertzBeatEventSyncStatus | null> {
+      running ??= pollOnce().finally(() => { running = undefined; });
       return running;
     },
   };

@@ -35,6 +35,8 @@ const UPDATE_BUSINESS_ERRORS = new Set([
   '服务器不存在',
   '更换认证方式时必须提供新的凭据值',
   '重新录入凭据时必须提供 SSH 用户名',
+  '已导入服务器尚无保存的 SSH 凭据，修改用户名时须同时补录密码或私钥',
+  'MANAGED_MONITOR_IDENTITY_LOCKED',
   '数据库未连接',
   'SERVER_CREDENTIALS_INVALID',
 ]);
@@ -110,6 +112,15 @@ export interface ServerRow {
   collection_enabled: number;
   created_at: Date;
   updated_at: Date;
+  hertzbeat_monitor_id?: number | null;
+  hertzbeat_app?: string | null;
+  hertzbeat_sync_status?: 'none' | 'creating' | 'synced' | 'remote_missing' | 'sync_failed';
+  hertzbeat_owner_key?: string | null;
+  hertzbeat_monitor_host?: string | null;
+  hertzbeat_monitor_port?: number | null;
+  hertzbeat_collection_interval?: number;
+  hertzbeat_bound_at_ms?: number | null;
+  hertzbeat_last_error?: string | null;
 }
 
 export interface DecryptedCredentials {
@@ -166,7 +177,10 @@ class ServerDatabaseService {
       const [rows] = await pool.execute(
         `SELECT id, host, port, label, os_type, credential_type,
                 credential_encrypted, host_key_fingerprint, ssh_trust_mode, status,
-                last_check_at, collection_enabled, created_at, updated_at, environment
+                last_check_at, collection_enabled, created_at, updated_at, environment,
+                hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
+                hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
+                hertzbeat_bound_at_ms, hertzbeat_last_error
          FROM servers
          ORDER BY host`
       ) as any;
@@ -192,7 +206,10 @@ class ServerDatabaseService {
       const [rows] = await pool.execute(
         `SELECT id, host, port, label, os_type, credential_type,
                 credential_encrypted, host_key_fingerprint, ssh_trust_mode, status,
-                last_check_at, collection_enabled, created_at, updated_at, environment
+                last_check_at, collection_enabled, created_at, updated_at, environment,
+                hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
+                hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
+                hertzbeat_bound_at_ms, hertzbeat_last_error
          FROM servers
          WHERE id = ?`,
         [id]
@@ -376,17 +393,24 @@ class ServerDatabaseService {
       const [rows] = await sql.execute(
         `SELECT id, host, port, label, os_type, credential_type,
                 credential_encrypted, host_key_fingerprint, ssh_trust_mode, status,
-                last_check_at, collection_enabled, created_at, updated_at
+                last_check_at, collection_enabled, created_at, updated_at, hertzbeat_sync_status
          FROM servers WHERE id = ? FOR UPDATE`,
         [id],
       ) as [ServerRow[], unknown];
       const existingServer = Array.isArray(rows) ? rows[0] : undefined;
       if (!existingServer) return { success: false, error: '服务器不存在' };
-      const canonicalOs = data.os_type === undefined ? undefined : normalizeServerOs(data.os_type);
+      const osUnchanged = data.os_type !== undefined
+        && data.os_type.trim().toLowerCase() === String(existingServer.os_type ?? '').trim().toLowerCase();
+      const canonicalOs = data.os_type === undefined
+        ? undefined
+        : osUnchanged ? existingServer.os_type : normalizeServerOs(data.os_type);
       if (data.os_type !== undefined && !canonicalOs) {
         return { success: false, error: 'HOST_OS_UNSUPPORTED' };
       }
       const targetUnchanged = serverTargetUnchanged(existingServer.host, existingServer.port, data);
+      if (!targetUnchanged && existingServer.hertzbeat_sync_status !== undefined && existingServer.hertzbeat_sync_status !== 'none') {
+        return { success: false, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' };
+      }
       const target = targetUnchanged ? null : await authorizeServerTarget({
         host: data.host !== undefined ? data.host : existingServer.host,
         port: data.port !== undefined ? Number(data.port) : existingServer.port,
@@ -443,6 +467,9 @@ class ServerDatabaseService {
           updates.push('credential_encrypted = ?');
           values.push(encryptData(JSON.stringify(credPayload)));
         } else {
+          if (!existingServer.credential_encrypted) {
+            return { success: false, error: '已导入服务器尚无保存的 SSH 凭据，修改用户名时须同时补录密码或私钥' };
+          }
           const decrypted = this.decryptCredentials(existingServer.credential_encrypted);
           const credPayload: Record<string, string> = {
             username: data.credential_username || decrypted.username,
@@ -737,7 +764,7 @@ class ServerDatabaseService {
    */
   async getDecryptedCredentials(serverId: number): Promise<DecryptedCredentials | null> {
     const server = await this.getServerById(serverId);
-    if (!server) {
+    if (!server || !server.credential_encrypted) {
       return null;
     }
 

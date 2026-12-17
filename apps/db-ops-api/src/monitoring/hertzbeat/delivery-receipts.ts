@@ -143,7 +143,12 @@ async function persist(pool: Pool, sourceId: string, receipt: Receipt): Promise<
   }
 }
 
-export function registerHertzBeatReceiptIngest(app: FastifyInstance, sourceId: string, pool: () => Pool | null, config: ReceiptConfig) {
+export function registerHertzBeatReceiptIngest(
+  app: FastifyInstance,
+  sourceId: string | (() => Promise<string | undefined>),
+  pool: () => Pool | null,
+  config: ReceiptConfig,
+) {
   app.post(hertzBeatReceiptsPath, {
     bodyLimit: 131_072,
     onRequest: async (request, reply) => {
@@ -168,9 +173,11 @@ export function registerHertzBeatReceiptIngest(app: FastifyInstance, sourceId: s
       return reply.code(400).send({ error: 'RECEIPT_INVALID' });
     }
     try {
+      const activeSourceId = typeof sourceId === 'function' ? await sourceId() : sourceId;
+      if (!activeSourceId) return reply.code(503).send({ error: 'RECEIPT_UNAVAILABLE' });
       const connection = pool();
       if (!connection) throw new Error('RECEIPT_STORE_UNAVAILABLE');
-      if (!await persist(connection, sourceId, receipt)) return reply.code(409).send({ error: 'RECEIPT_CONFLICT' });
+      if (!await persist(connection, activeSourceId, receipt)) return reply.code(409).send({ error: 'RECEIPT_CONFLICT' });
       return reply.code(204).send();
     } catch {
       request.log.warn({ requestId: request.id }, 'Monitoring delivery receipt persistence failed');

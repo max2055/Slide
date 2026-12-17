@@ -88,6 +88,17 @@ async function fixture(method: string, path: string) {
     createLoginIpRateLimit: () => async () => {}, loginRateLimitConfig: {},
     authDatabaseService: service, instanceDatabaseService: service, serverDatabaseService: service, llmDatabaseService: service,
     auditLogManager: { logLogin: async () => {} }, PlatformUnavailableError: class extends Error {},
+    extractMonitorOverrides: (body: Record<string, unknown> | null | undefined) => ({
+      stripped: { ...(body ?? {}) },
+      overrides: { hasOverrideChange: false, hostOrPortChanged: false },
+    }),
+    managedInventoryService: {
+      assertMonitorHostAllowed: async () => {},
+      syncInstanceCreate: async () => ({ synced: false, syncStatus: 'none' }),
+      syncInstanceUpdate: async () => ({ synced: false, syncStatus: 'none' }),
+      syncServerCreate: async () => ({ synced: false, syncStatus: 'none' }),
+      syncServerUpdate: async () => ({ synced: false, syncStatus: 'none' }),
+    },
   };
   new Function(...Object.keys(dependencies), ts.transpileModule(registration, {}).outputText)(...Object.values(dependencies));
   return { app, service };

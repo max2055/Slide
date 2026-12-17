@@ -180,3 +180,32 @@ it('MAX-590 never returns encrypted URLs, unknown aliases, or credentials owned 
   expect(dto.config).toMatchObject({ hasWebhook: true, hasCredential: true });
   expect(JSON.stringify(dto)).not.toContain('sentinel');
 });
+
+it('strips all 9 raw hertzbeat_* columns including owner_key and projects summary DTO', () => {
+  const rawCols = {
+    hertzbeat_monitor_id: 99,
+    hertzbeat_app: 'mysql',
+    hertzbeat_sync_status: 'synced',
+    hertzbeat_owner_key: 'internal-owner-uuid-must-not-leak',
+    hertzbeat_collection_interval: 60,
+    hertzbeat_monitor_host: 'host.docker.internal',
+    hertzbeat_monitor_port: 3306,
+    hertzbeat_bound_at_ms: 1700000000000,
+    hertzbeat_last_error: null,
+  };
+  const inst = publicInstanceDto({ id: 1, name: 'orders', ...rawCols });
+  const srv = publicServerDto({ id: 2, host: '192.0.2.2', port: 22, ...rawCols, hertzbeat_owner_key: null });
+  const net = publicNetworkDeviceDto({ id: 3, name: 'sw1', host: '192.0.2.3', ...rawCols });
+
+  for (const dto of [inst, srv, net]) {
+    for (const key of Object.keys(rawCols)) {
+      expect(dto).not.toHaveProperty(key);
+    }
+    expect(JSON.stringify(dto)).not.toContain('internal-owner-uuid-must-not-leak');
+  }
+  expect((inst as Record<string, unknown>).hertzbeat).toMatchObject({
+    monitorId: 99, app: 'mysql', syncStatus: 'synced', ownership: 'managed',
+    collectionInterval: 60, monitorHost: 'host.docker.internal', monitorPort: 3306, lastError: null,
+  });
+  expect((srv as Record<string, unknown>).hertzbeat).toMatchObject({ ownership: 'adopted' });
+});

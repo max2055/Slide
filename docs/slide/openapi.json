@@ -2841,7 +2841,14 @@
             ]
           },
           "database_name": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "db_type": {
             "anyOf": [
@@ -2934,6 +2941,122 @@
                 "type": "string"
               }
             ]
+          },
+          "hertzbeat": {
+            "$id": "HertzBeatResourceSummary",
+            "additionalProperties": false,
+            "properties": {
+              "app": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "collectionInterval": {
+                "maximum": 86400,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "lastError": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "monitorHost": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "monitorId": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "monitorPort": {
+                "anyOf": [
+                  {
+                    "maximum": 65535,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "ownership": {
+                "anyOf": [
+                  {
+                    "const": "managed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "adopted",
+                    "type": "string"
+                  },
+                  {
+                    "const": "none",
+                    "type": "string"
+                  }
+                ]
+              },
+              "syncStatus": {
+                "anyOf": [
+                  {
+                    "const": "none",
+                    "type": "string"
+                  },
+                  {
+                    "const": "creating",
+                    "type": "string"
+                  },
+                  {
+                    "const": "synced",
+                    "type": "string"
+                  },
+                  {
+                    "const": "remote_missing",
+                    "type": "string"
+                  },
+                  {
+                    "const": "sync_failed",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "monitorId",
+              "app",
+              "syncStatus",
+              "ownership",
+              "collectionInterval",
+              "monitorHost",
+              "monitorPort",
+              "lastError"
+            ],
+            "type": "object"
           },
           "host": {
             "type": "string"
@@ -3049,7 +3172,14 @@
               ]
             },
             "database_name": {
-              "type": "string"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "db_type": {
               "anyOf": [
@@ -3142,6 +3272,122 @@
                   "type": "string"
                 }
               ]
+            },
+            "hertzbeat": {
+              "$id": "HertzBeatResourceSummary",
+              "additionalProperties": false,
+              "properties": {
+                "app": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "collectionInterval": {
+                  "maximum": 86400,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "lastError": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "monitorHost": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "monitorId": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "monitorPort": {
+                  "anyOf": [
+                    {
+                      "maximum": 65535,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "ownership": {
+                  "anyOf": [
+                    {
+                      "const": "managed",
+                      "type": "string"
+                    },
+                    {
+                      "const": "adopted",
+                      "type": "string"
+                    },
+                    {
+                      "const": "none",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "syncStatus": {
+                  "anyOf": [
+                    {
+                      "const": "none",
+                      "type": "string"
+                    },
+                    {
+                      "const": "creating",
+                      "type": "string"
+                    },
+                    {
+                      "const": "synced",
+                      "type": "string"
+                    },
+                    {
+                      "const": "remote_missing",
+                      "type": "string"
+                    },
+                    {
+                      "const": "sync_failed",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "monitorId",
+                "app",
+                "syncStatus",
+                "ownership",
+                "collectionInterval",
+                "monitorHost",
+                "monitorPort",
+                "lastError"
+              ],
+              "type": "object"
             },
             "host": {
               "type": "string"
@@ -3851,11 +4097,20 @@
       "HertzBeatCapabilities": {
         "additionalProperties": false,
         "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "managedInventory": {
+            "type": "boolean"
+          },
           "managedMysql84": {
             "type": "boolean"
           },
           "managedPostgres": {
             "type": "boolean"
+          },
+          "uiOrigin": {
+            "type": "string"
           }
         },
         "type": "object"
@@ -5232,7 +5487,6 @@
         "required": [
           "source",
           "profileVersion",
-          "viewerOrigin",
           "metrics"
         ],
         "type": "object"
@@ -5794,6 +6048,122 @@
         },
         "required": [
           "ids"
+        ],
+        "type": "object"
+      },
+      "HertzBeatResourceSummary": {
+        "$id": "HertzBeatResourceSummary",
+        "additionalProperties": false,
+        "properties": {
+          "app": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "collectionInterval": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "lastError": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "monitorHost": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "monitorId": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "monitorPort": {
+            "anyOf": [
+              {
+                "maximum": 65535,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ownership": {
+            "anyOf": [
+              {
+                "const": "managed",
+                "type": "string"
+              },
+              {
+                "const": "adopted",
+                "type": "string"
+              },
+              {
+                "const": "none",
+                "type": "string"
+              }
+            ]
+          },
+          "syncStatus": {
+            "anyOf": [
+              {
+                "const": "none",
+                "type": "string"
+              },
+              {
+                "const": "creating",
+                "type": "string"
+              },
+              {
+                "const": "synced",
+                "type": "string"
+              },
+              {
+                "const": "remote_missing",
+                "type": "string"
+              },
+              {
+                "const": "sync_failed",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [
+          "monitorId",
+          "app",
+          "syncStatus",
+          "ownership",
+          "collectionInterval",
+          "monitorHost",
+          "monitorPort",
+          "lastError"
         ],
         "type": "object"
       },
@@ -18612,6 +18982,122 @@
           "hasSshCredential": {
             "type": "boolean"
           },
+          "hertzbeat": {
+            "$id": "HertzBeatResourceSummary",
+            "additionalProperties": false,
+            "properties": {
+              "app": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "collectionInterval": {
+                "maximum": 86400,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "lastError": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "monitorHost": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "monitorId": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "monitorPort": {
+                "anyOf": [
+                  {
+                    "maximum": 65535,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "ownership": {
+                "anyOf": [
+                  {
+                    "const": "managed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "adopted",
+                    "type": "string"
+                  },
+                  {
+                    "const": "none",
+                    "type": "string"
+                  }
+                ]
+              },
+              "syncStatus": {
+                "anyOf": [
+                  {
+                    "const": "none",
+                    "type": "string"
+                  },
+                  {
+                    "const": "creating",
+                    "type": "string"
+                  },
+                  {
+                    "const": "synced",
+                    "type": "string"
+                  },
+                  {
+                    "const": "remote_missing",
+                    "type": "string"
+                  },
+                  {
+                    "const": "sync_failed",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "monitorId",
+              "app",
+              "syncStatus",
+              "ownership",
+              "collectionInterval",
+              "monitorHost",
+              "monitorPort",
+              "lastError"
+            ],
+            "type": "object"
+          },
           "host": {
             "minLength": 1,
             "type": "string"
@@ -20046,6 +20532,122 @@
             },
             "hasSshCredential": {
               "type": "boolean"
+            },
+            "hertzbeat": {
+              "$id": "HertzBeatResourceSummary",
+              "additionalProperties": false,
+              "properties": {
+                "app": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "collectionInterval": {
+                  "maximum": 86400,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "lastError": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "monitorHost": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "monitorId": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "monitorPort": {
+                  "anyOf": [
+                    {
+                      "maximum": 65535,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "ownership": {
+                  "anyOf": [
+                    {
+                      "const": "managed",
+                      "type": "string"
+                    },
+                    {
+                      "const": "adopted",
+                      "type": "string"
+                    },
+                    {
+                      "const": "none",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "syncStatus": {
+                  "anyOf": [
+                    {
+                      "const": "none",
+                      "type": "string"
+                    },
+                    {
+                      "const": "creating",
+                      "type": "string"
+                    },
+                    {
+                      "const": "synced",
+                      "type": "string"
+                    },
+                    {
+                      "const": "remote_missing",
+                      "type": "string"
+                    },
+                    {
+                      "const": "sync_failed",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "monitorId",
+                "app",
+                "syncStatus",
+                "ownership",
+                "collectionInterval",
+                "monitorHost",
+                "monitorPort",
+                "lastError"
+              ],
+              "type": "object"
             },
             "host": {
               "minLength": 1,

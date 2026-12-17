@@ -80,6 +80,7 @@ function registerDashboardRoutes(options: {
     capacityInstanceIds,
     dbConnection: { getPool: () => ({ execute: options.execute }) },
     readHertzBeatConnection: () => options.connection,
+    hertzBeatRuntime: { resolve: async () => options.connection ? { mode: 'legacy', ...options.connection } : null },
     ActorAuthenticationError,
     analysisAccessSql,
     hasPermission,

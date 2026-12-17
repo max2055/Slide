@@ -1,5 +1,6 @@
 import { databaseService } from './database-service.js';
 import { managedPostgresEnabled, managedMysql84Enabled, isManagedMysqlEndpoint } from './monitoring/hertzbeat/managed-bindings.js';
+import { DATABASE_PASSWORD_TOO_LONG, isDatabasePasswordWithinLimit } from './monitoring/hertzbeat/app-profiles.js';
 import { instanceRemovalService } from './resources/instance-removal-service.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
 /**
@@ -47,6 +48,15 @@ export interface DatabaseInstance {
   created_by: number | null;
   created_at: Date;
   updated_at: Date;
+  hertzbeat_monitor_id?: number | null;
+  hertzbeat_app?: string | null;
+  hertzbeat_sync_status?: 'none' | 'creating' | 'synced' | 'remote_missing' | 'sync_failed';
+  hertzbeat_owner_key?: string | null;
+  hertzbeat_monitor_host?: string | null;
+  hertzbeat_monitor_port?: number | null;
+  hertzbeat_collection_interval?: number;
+  hertzbeat_bound_at_ms?: number | null;
+  hertzbeat_last_error?: string | null;
 }
 
 export interface DecryptedInstance extends Omit<DatabaseInstance, 'password_encrypted'> {
@@ -332,6 +342,9 @@ class InstanceDatabaseService {
                 max_connections, connection_timeout_ms, status, lifecycle_state, removal_requested_at, removed_at, removal_reasons,
                 health_score, health_status, last_health_check_at,
                 db_version, data_size_gb,
+                hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
+                hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
+                hertzbeat_bound_at_ms, hertzbeat_last_error,
                 tags, description, created_by, created_at, updated_at
          FROM database_instances
          WHERE status = 'active' AND lifecycle_state = 'available'
@@ -378,6 +391,9 @@ class InstanceDatabaseService {
                 max_connections, connection_timeout_ms, status, lifecycle_state, removal_requested_at, removed_at, removal_reasons,
                 health_score, health_status, last_health_check_at,
                 db_version, data_size_gb,
+                hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
+                hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
+                hertzbeat_bound_at_ms, hertzbeat_last_error,
                 tags, description, created_by, created_at, updated_at
          FROM database_instances
          WHERE lifecycle_state <> 'deleted'
@@ -406,6 +422,9 @@ class InstanceDatabaseService {
                 max_connections, connection_timeout_ms, status, lifecycle_state, removal_requested_at, removed_at, removal_reasons,
                 health_score, health_status, last_health_check_at,
                 db_version, data_size_gb,
+                hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
+                hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
+                hertzbeat_bound_at_ms, hertzbeat_last_error,
                 tags, description, created_by, created_at, updated_at
          FROM database_instances
          WHERE id = ?`,
@@ -602,6 +621,9 @@ class InstanceDatabaseService {
       // encrypt it into a non-empty ciphertext, otherwise public DTOs would
       // incorrectly report hasCredential=true.
       const password = typeof data.password === 'string' ? data.password : '';
+      if (password.trim().length > 0 && !isDatabasePasswordWithinLimit(password)) {
+        return { success: false, error: DATABASE_PASSWORD_TOO_LONG };
+      }
       const encryptedPassword = password.trim().length > 0
         ? encryptData(password)
         : '';
@@ -687,7 +709,8 @@ class InstanceDatabaseService {
       const nextPort = Number(data.port ?? current.port);
       const nextDatabaseName = data.database_name !== undefined ? (data.database_name || null) : current.database_name;
       if ((managedPostgresEnabled() && current.db_type === 'postgresql'
-        || current.db_type === 'mysql' && await isManagedMysqlEndpoint(current.host, current.port))
+        || current.db_type === 'mysql' && await isManagedMysqlEndpoint(current.host, current.port)
+        || (current.hertzbeat_sync_status !== undefined && current.hertzbeat_sync_status !== 'none'))
         && (nextHost !== current.host || nextPort !== current.port || nextDatabaseName !== current.database_name
           || data.db_type !== undefined && data.db_type !== current.db_type)) {
         return { success: false, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' };
@@ -734,6 +757,9 @@ class InstanceDatabaseService {
       }
       // 只在密码非空时更新密码
       if (typeof data.password === 'string' && data.password.trim().length > 0) {
+        if (!isDatabasePasswordWithinLimit(data.password)) {
+          return { success: false, error: DATABASE_PASSWORD_TOO_LONG };
+        }
         updates.push('password_encrypted = ?');
         values.push(encryptData(data.password));
       }

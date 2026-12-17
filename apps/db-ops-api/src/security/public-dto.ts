@@ -1,5 +1,57 @@
 import { applicableNotificationConfig } from '../notification-channel-config.js';
 import { decryptData } from '../db-connection.js';
+import type { HertzBeatResourceSummary } from '../monitoring/hertzbeat/contract.js';
+
+const HERTZBEAT_SYNC_STATUSES = new Set(['none', 'creating', 'synced', 'remote_missing', 'sync_failed']);
+
+function projectHertzBeatSummary(row: Record<string, unknown>): HertzBeatResourceSummary | undefined {
+  if (row.hertzbeat && typeof row.hertzbeat === 'object' && !Array.isArray(row.hertzbeat)) {
+    const existing = row.hertzbeat as Record<string, unknown>;
+    const syncStatus = typeof existing.syncStatus === 'string' && HERTZBEAT_SYNC_STATUSES.has(existing.syncStatus)
+      ? existing.syncStatus as HertzBeatResourceSummary['syncStatus']
+      : 'none';
+    const ownership = existing.ownership === 'managed' || existing.ownership === 'adopted' ? existing.ownership : 'none';
+    return {
+      monitorId: typeof existing.monitorId === 'number' && Number.isSafeInteger(existing.monitorId) && existing.monitorId > 0
+        ? existing.monitorId : null,
+      app: typeof existing.app === 'string' && existing.app ? existing.app : null,
+      syncStatus,
+      ownership,
+      collectionInterval: typeof existing.collectionInterval === 'number' && Number.isInteger(existing.collectionInterval) && existing.collectionInterval >= 1
+        ? existing.collectionInterval : 60,
+      monitorHost: typeof existing.monitorHost === 'string' && existing.monitorHost ? existing.monitorHost : null,
+      monitorPort: typeof existing.monitorPort === 'number' && Number.isInteger(existing.monitorPort) && existing.monitorPort >= 1 && existing.monitorPort <= 65_535
+        ? existing.monitorPort : null,
+      lastError: typeof existing.lastError === 'string' && existing.lastError ? existing.lastError : null,
+    };
+  }
+  if (!Object.prototype.hasOwnProperty.call(row, 'hertzbeat_sync_status')
+    && !Object.prototype.hasOwnProperty.call(row, 'hertzbeat_monitor_id')) {
+    return undefined;
+  }
+  const rawMonitorId = row.hertzbeat_monitor_id != null ? Number(row.hertzbeat_monitor_id) : null;
+  const monitorId = rawMonitorId !== null && Number.isSafeInteger(rawMonitorId) && rawMonitorId > 0 ? rawMonitorId : null;
+  const rawStatus = typeof row.hertzbeat_sync_status === 'string' ? row.hertzbeat_sync_status : 'none';
+  const syncStatus = (HERTZBEAT_SYNC_STATUSES.has(rawStatus) ? rawStatus : 'none') as HertzBeatResourceSummary['syncStatus'];
+  const hasOwner = typeof row.hertzbeat_owner_key === 'string' && row.hertzbeat_owner_key.trim().length > 0;
+  const ownership: HertzBeatResourceSummary['ownership'] = hasOwner
+    ? 'managed'
+    : monitorId !== null ? 'adopted' : 'none';
+  const rawInterval = row.hertzbeat_collection_interval != null ? Number(row.hertzbeat_collection_interval) : 60;
+  const collectionInterval = Number.isInteger(rawInterval) && rawInterval >= 1 && rawInterval <= 86_400 ? rawInterval : 60;
+  const rawPort = row.hertzbeat_monitor_port != null ? Number(row.hertzbeat_monitor_port) : null;
+  const monitorPort = rawPort !== null && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65_535 ? rawPort : null;
+  return {
+    monitorId,
+    app: typeof row.hertzbeat_app === 'string' && row.hertzbeat_app ? row.hertzbeat_app : null,
+    syncStatus,
+    ownership,
+    collectionInterval,
+    monitorHost: typeof row.hertzbeat_monitor_host === 'string' && row.hertzbeat_monitor_host ? row.hertzbeat_monitor_host : null,
+    monitorPort,
+    lastError: typeof row.hertzbeat_last_error === 'string' && row.hertzbeat_last_error ? row.hertzbeat_last_error : null,
+  };
+}
 
 interface CredentialAssessment {
   /** A secret is stored, even if it cannot currently be decrypted. */
@@ -60,7 +112,15 @@ function assessCredential(instance: Record<string, unknown>, encrypted: unknown)
 }
 
 export function publicInstanceDto(instance: Record<string, unknown>) {
-  const { password_encrypted, connection_string, password: _password, ...publicFields } = instance;
+  const {
+    password_encrypted, connection_string, password: _password,
+    hertzbeat_monitor_id: _hmid, hertzbeat_app: _happ, hertzbeat_sync_status: _hst,
+    hertzbeat_owner_key: _hok, hertzbeat_monitor_host: _hmh, hertzbeat_monitor_port: _hmp,
+    hertzbeat_collection_interval: _hci, hertzbeat_bound_at_ms: _hba, hertzbeat_last_error: _hle,
+    hertzbeat: _hb,
+    ...publicFields
+  } = instance;
+  const hertzbeat = projectHertzBeatSummary(instance);
   const credential = assessCredential(instance, password_encrypted);
   const hasCredential = credential.hasCredential;
   const healthStatus = publicFields.health_status ?? 'unknown';
@@ -86,12 +146,26 @@ export function publicInstanceDto(instance: Record<string, unknown>) {
     health_score: readyForHealthScore ? publicFields.health_score : 0,
     hasCredential,
     credentialVersion: hasCredential ? 1 : 0,
+    ...(hertzbeat ? { hertzbeat } : {}),
   };
 }
 
 export function publicServerDto(server: Record<string, unknown>) {
-  const { credential_encrypted, ...publicFields } = server;
-  return { ...publicFields, hasCredential: Boolean(credential_encrypted), credentialVersion: credential_encrypted ? 1 : 0 };
+  const {
+    credential_encrypted,
+    hertzbeat_monitor_id: _hmid, hertzbeat_app: _happ, hertzbeat_sync_status: _hst,
+    hertzbeat_owner_key: _hok, hertzbeat_monitor_host: _hmh, hertzbeat_monitor_port: _hmp,
+    hertzbeat_collection_interval: _hci, hertzbeat_bound_at_ms: _hba, hertzbeat_last_error: _hle,
+    hertzbeat: _hb,
+    ...publicFields
+  } = server;
+  const hertzbeat = projectHertzBeatSummary(server);
+  return {
+    ...publicFields,
+    hasCredential: Boolean(credential_encrypted),
+    credentialVersion: credential_encrypted ? 1 : 0,
+    ...(hertzbeat ? { hertzbeat } : {}),
+  };
 }
 
 /** Network device DTOs never include credential rows or encrypted material. */
@@ -116,6 +190,8 @@ export function publicNetworkDeviceDto(device: Record<string, unknown>) {
   dto.collection_enabled = Boolean(device.collection_enabled ?? device.collectionEnabled);
   dto.hasSnmpCredential = Boolean(device.hasSnmpCredential ?? device.has_snmp_credential);
   dto.hasSshCredential = Boolean(device.hasSshCredential ?? device.has_ssh_credential);
+  const hertzbeat = projectHertzBeatSummary(device);
+  if (hertzbeat) dto.hertzbeat = hertzbeat;
   return dto;
 }
 

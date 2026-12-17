@@ -83,7 +83,7 @@ export class InvestigationSessionBridge {
     if (!pool) return 1;
     const placeholders = instanceIds.map(() => '?').join(',');
     const [rows] = await pool.execute(
-      `SELECT i.id, i.db_type, m.instance_id AS managed, m.state AS monitor_state
+      `SELECT i.id, i.db_type, i.hertzbeat_sync_status, i.hertzbeat_monitor_id, m.instance_id AS managed, m.state AS monitor_state
          FROM database_instances i
          LEFT JOIN hertzbeat_managed_monitors m ON m.instance_id = i.id
         WHERE i.id IN (${placeholders})`,
@@ -92,9 +92,13 @@ export class InvestigationSessionBridge {
     const hasMysql = rows.some(row => row.db_type === 'mysql' && (
       databaseService.isOnDemandMode()
       || (Boolean(row.managed) && managedMysql84Enabled() && row.monitor_state === 'active')
+      || (row.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null)
     ));
     if (hasMysql) return 5;
-    const hasPg = rows.some(row => row.db_type === 'postgresql' && managedPostgresEnabled());
+    const hasPg = rows.some(row => row.db_type === 'postgresql' && (
+      managedPostgresEnabled()
+      || (row.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null)
+    ));
     if (hasPg) return 3;
     return 1;
   }

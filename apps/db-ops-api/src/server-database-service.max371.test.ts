@@ -165,9 +165,13 @@ async function put(id: number, payload: Record<string, unknown>) {
   const app = Fastify();
   const verifyToken = async (request: { user?: unknown }) => { request.user = currentUser; };
   new Function(
-    'fastify', 'verifyToken', 'requirePermission', 'warnUnknown', 'serverDatabaseService', 'recordSshTrustRequest',
+    'fastify', 'verifyToken', 'requirePermission', 'warnUnknown', 'serverDatabaseService', 'recordSshTrustRequest', 'extractMonitorOverrides', 'managedInventoryService',
     routeJs,
-  )(app, verifyToken, requirePermission, () => {}, servers, async () => {});
+  )(
+    app, verifyToken, requirePermission, () => {}, servers, async () => {},
+    (body: Record<string, unknown>) => ({ stripped: { ...body }, overrides: { hasOverrideChange: false, hostOrPortChanged: false } }),
+    { assertMonitorHostAllowed: async () => {}, syncServerUpdate: async () => ({ synced: false, syncStatus: 'none' }) },
+  );
   try {
     const response = await app.inject({ method: 'PUT', url: `/api/servers/${id}`, payload });
     return { status: response.statusCode, body: response.json() };

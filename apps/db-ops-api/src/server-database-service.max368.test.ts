@@ -436,10 +436,12 @@ describe.skipIf(!realMysql)('MAX-368 real delete service on isolated mysql3308',
       if (user) request.user = user;
     };
     new Function(
-      'fastify', 'verifyToken', 'requirePermission', 'serverDatabaseService',
+      'fastify', 'verifyToken', 'requirePermission', 'serverDatabaseService', 'managedInventoryService',
       'SERVER_HAS_HISTORICAL_REPORTS', 'SERVER_HISTORICAL_REPORT_DELETE_ERROR',
       route,
-    )(app, verifyToken, requirePermission, servers, SERVER_HAS_HISTORICAL_REPORTS, SERVER_HISTORICAL_REPORT_DELETE_ERROR);
+    )(app, verifyToken, requirePermission, servers, {
+      deleteServer: (serverId: number) => servers.deleteServer(serverId),
+    }, SERVER_HAS_HISTORICAL_REPORTS, SERVER_HISTORICAL_REPORT_DELETE_ERROR);
     try {
       const response = await app.inject({ method: 'DELETE', url: `/api/servers/${id}` });
       return { status: response.statusCode, body: response.json() };

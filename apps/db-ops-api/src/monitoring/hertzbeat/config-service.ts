@@ -453,6 +453,12 @@ function safeCancel(response: Response): Promise<void> {
   return response.body ? response.body.cancel().catch(() => undefined) : Promise.resolve();
 }
 
+export interface ResolvedStoredHertzBeatConfig {
+  stored: StoredHertzBeatConfig | null;
+  password?: string;
+  token?: string;
+}
+
 export class HertzBeatConfigService {
   private cache: { value: StoredHertzBeatConfig | null; expiresAt: number } | null = null;
   private readonly listeners = new Set<() => void>();
@@ -550,6 +556,25 @@ export class HertzBeatConfigService {
       legacyEnvActive: Boolean(legacy),
       hasHistoricalEvents,
     };
+  }
+
+  async resolveStoredWithSecrets(): Promise<ResolvedStoredHertzBeatConfig> {
+    const stored = await this.loadStored();
+    if (!stored || !stored.enabled || !stored.apiOrigin) {
+      return { stored };
+    }
+    const pw = inspectSecret(stored.passwordEncrypted);
+    const tok = inspectSecret(stored.tokenEncrypted);
+    return {
+      stored,
+      ...(pw.usable && pw.value ? { password: pw.value } : {}),
+      ...(tok.usable && tok.value ? { token: tok.value } : {}),
+    };
+  }
+
+  /** Fast non-blocking hint used by sync callers when cache is already warm. */
+  isCachedDbEnabled(): boolean {
+    return Boolean(this.cache?.value?.enabled && this.cache.value.apiOrigin);
   }
 
   async getPublic(): Promise<PublicHertzBeatConfig> {

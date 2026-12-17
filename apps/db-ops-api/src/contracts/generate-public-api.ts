@@ -14,7 +14,7 @@ import { InvestigationGovernanceSchemas } from '../investigations/governance-con
 import { InvestigationBridgeSchemas } from '../investigations/bridge-contracts.js';
 import { SystemHttpSchemas } from '../investigations/system-http-contracts.js';
 import { EventInvestigationResponse, EventInvestigationsResponse, MAX_EVENT_INVESTIGATION_IDS } from './event-investigation.js';
-import { HertzBeatCapabilities, HertzBeatMetricProfile, HertzBeatMetricQuery, HertzBeatMetricResult, HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery } from '../monitoring/hertzbeat/contract.js';
+import { HertzBeatCapabilities, HertzBeatMetricProfile, HertzBeatMetricQuery, HertzBeatMetricResult, HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery, HertzBeatResourceSummarySchema } from '../monitoring/hertzbeat/contract.js';
 import { hertzBeatAlertListStatuses, HertzBeatEventSchemas } from '../monitoring/hertzbeat/events-contract.js';
 
 const DatabaseLogAvailability = Type.Object({
@@ -25,6 +25,7 @@ const DatabaseLogAvailability = Type.Object({
 
 const hertzBeatSchemas = {
   HertzBeatCapabilities, HertzBeatMetricProfile, HertzBeatMetricQuery, HertzBeatMetricResult, HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery,
+  HertzBeatResourceSummary: HertzBeatResourceSummarySchema,
   DatabaseLogAvailability, ...HertzBeatEventSchemas };
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');

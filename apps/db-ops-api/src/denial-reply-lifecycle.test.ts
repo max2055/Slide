@@ -44,7 +44,22 @@ function registerInline(deps: Record<string, unknown>, ...starts: string[]) {
   const { outputText } = ts.transpileModule(statements.join('\n'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   });
-  const bindings = { hertzBeatMonitoringCutover: false, ...deps };
+  const bindings = {
+    hertzBeatMonitoringCutover: false,
+    hertzBeatRuntime: { resolve: async () => null },
+    extractMonitorOverrides: (body: Record<string, unknown> | null | undefined) => ({
+      stripped: { ...(body ?? {}) },
+      overrides: { hasOverrideChange: false, hostOrPortChanged: false },
+    }),
+    managedInventoryService: {
+      assertMonitorHostAllowed: async () => {},
+      syncInstanceCreate: async () => ({ synced: false, syncStatus: 'none' }),
+      syncInstanceUpdate: async () => ({ synced: false, syncStatus: 'none' }),
+      syncServerCreate: async () => ({ synced: false, syncStatus: 'none' }),
+      syncServerUpdate: async () => ({ synced: false, syncStatus: 'none' }),
+    },
+    ...deps,
+  };
   new Function(...Object.keys(bindings), outputText)(...Object.values(bindings));
 }
 
