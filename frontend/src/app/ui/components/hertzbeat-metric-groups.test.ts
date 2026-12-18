@@ -253,4 +253,71 @@ describe('<hertzbeat-metric-groups>', () => {
     expect(peak).toBe(6);
     while (resolvers.length) resolvers.shift()!({ status: 'empty', time: null, rows: [] });
   });
+
+  it('marks sibling pending groups stale when retryGroup hits catalogChanged, updates sample time on error, and guards __proto__ table columns', async () => {
+    const resolvers = new Map<string, (res: HertzBeatMetricGroupFetchResult) => void>();
+    const rejectors = new Map<string, (err: Error) => void>();
+    let changedEvents = 0;
+    const sampleTimes: Array<number | null> = [];
+    const el = document.createElement('hertzbeat-metric-groups') as HertzbeatMetricGroups;
+    el.addEventListener('catalog-changed', () => { changedEvents += 1; });
+    el.addEventListener('sample-time-change', (e) => sampleTimes.push((e as CustomEvent<number | null>).detail));
+    el.concurrency = 2;
+    el.groups = [makeGroup('g0'), makeGroup('g1')];
+    el.fetcher = vi.fn(async (groupId: string) => new Promise<HertzBeatMetricGroupFetchResult>((resolve, reject) => {
+      resolvers.set(groupId, resolve);
+      rejectors.set(groupId, reject);
+    }));
+    document.body.append(el);
+
+    // g0 fails while g1 stays pending; retrying g0 returns catalogChanged and must not leave g1 stuck on skeleton.
+    await vi.waitFor(() => expect(resolvers.size).toBe(2));
+    rejectors.get('g0')!(new Error('HTTP 502'));
+    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('[data-group-id="g0"] button')).toBeTruthy());
+    resolvers.delete('g0');
+    el.shadowRoot!.querySelector<HTMLButtonElement>('[data-group-id="g0"] button')!.click();
+    await vi.waitFor(() => expect(resolvers.has('g0')).toBe(true));
+    resolvers.get('g0')!({ catalogChanged: true });
+    await vi.waitFor(() => expect(changedEvents).toBe(1));
+    expect(el.shadowRoot?.querySelector('[data-group-id="g1"] [role="alert"]')?.textContent).toContain('监控模板已变更');
+    expect(el.shadowRoot?.querySelector('[data-group-id="g1"] [role="status"]')).toBeNull();
+
+    // Soft refresh error clears stale sample time via sample-time-change.
+    const t1 = Date.now() - 1000;
+    let mode: 'ok' | 'fail' = 'ok';
+    el.groups = [makeGroup('single')];
+    el.resetKey = 2;
+    el.fetchKey = 1;
+    el.fetcher = vi.fn(async () => {
+      if (mode === 'fail') throw new Error('HTTP 503');
+      return { status: 'available' as const, time: t1, rows: [{ dimension: null, values: [1, 'ok'] }] };
+    });
+    await vi.waitFor(() => expect(sampleTimes.at(-1)).toBe(t1));
+    mode = 'fail';
+    el.fetchKey = 2;
+    await vi.waitFor(() => expect(sampleTimes.at(-1)).toBeNull());
+
+    // Table rendering with a `__proto__` column ID never pollutes Object.prototype.
+    el.groups = [{
+      id: 'proto-tbl',
+      label: '原型防护表',
+      columns: [
+        { id: '__proto__', label: '危险列', unit: null, type: 'text' },
+        { id: 'name', label: '名称', unit: null, type: 'text' },
+      ],
+    }];
+    el.resetKey = 3;
+    el.fetchKey = 3;
+    el.fetcher = vi.fn(async () => ({
+      status: 'available' as const,
+      time: t1,
+      rows: [
+        { dimension: 'a', values: ['val-a', 'row-a'] },
+        { dimension: 'b', values: ['val-b', 'row-b'] },
+      ],
+    }));
+    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('[data-group-id="proto-tbl"] app-data-table')?.textContent).toContain('row-b'));
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+  });
 });

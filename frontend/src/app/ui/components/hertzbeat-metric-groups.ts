@@ -281,6 +281,7 @@ export class HertzbeatMetricGroups extends LitElement {
   @state() private groupStates: Record<string, GroupRuntimeState> = {};
 
   private requestSeq = 0;
+  private catalogChangedSeq = -1;
   private abortController: AbortController | null = null;
   private lastResetKey: number | undefined = undefined;
   private lastStartedBatchKey = '';
@@ -544,6 +545,43 @@ export class HertzbeatMetricGroups extends LitElement {
     }
   }
 
+  private handleBatchCatalogChanged(
+    seq: number,
+    triggerGroupId: string,
+    controller: AbortController,
+    visible: readonly HertzBeatMetricGroup[] = selectVisibleMetricGroups(this.groups, this.hiddenGroupIds),
+  ): void {
+    if (seq !== this.requestSeq) return;
+    const isFirstForSeq = this.catalogChangedSeq !== seq;
+    this.catalogChangedSeq = seq;
+    controller.abort();
+    const next: Record<string, GroupRuntimeState> = { ...this.groupStates };
+    let changed = false;
+    for (const group of visible) {
+      if (group.id === triggerGroupId || !Object.hasOwn(next, group.id)) {
+        next[group.id] = {
+          status: 'error',
+          time: null,
+          staleAfterMs: null,
+          rows: [],
+          reason: '监控模板已变更，请刷新重试',
+          catalogStale: true,
+        };
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.groupStates = next;
+      this.reportSampleTime();
+    }
+    if (isFirstForSeq) {
+      this.dispatchEvent(new CustomEvent<void>('catalog-changed', {
+        bubbles: true,
+        composed: true,
+      }));
+    }
+  }
+
   private async runBatch(visible: readonly HertzBeatMetricGroup[]): Promise<void> {
     this.abortController?.abort();
     const controller = new AbortController();
@@ -554,36 +592,13 @@ export class HertzbeatMetricGroups extends LitElement {
     const revision = this.catalogRevision;
     const limit = Math.min(this.effectiveConcurrency, visible.length);
     let cursor = 0;
-    let catalogChangedEmitted = false;
-
-    const onCatalogChanged = (triggerGroupId: string) => {
-      if (catalogChangedEmitted || seq !== this.requestSeq) return;
-      catalogChangedEmitted = true;
-      controller.abort();
-      const next: Record<string, GroupRuntimeState> = { ...this.groupStates };
-      for (const group of visible) {
-        if (group.id === triggerGroupId || !Object.hasOwn(next, group.id)) {
-          next[group.id] = {
-            status: 'error',
-            time: null,
-            staleAfterMs: null,
-            rows: [],
-            reason: '监控模板已变更，请刷新重试',
-            catalogStale: true,
-          };
-        }
-      }
-      this.groupStates = next;
-      this.dispatchEvent(new CustomEvent<void>('catalog-changed', {
-        bubbles: true,
-        composed: true,
-      }));
-    };
 
     const worker = async () => {
-      while (cursor < visible.length && !controller.signal.aborted && !catalogChangedEmitted && seq === this.requestSeq) {
+      while (cursor < visible.length && !controller.signal.aborted && this.catalogChangedSeq !== seq && seq === this.requestSeq) {
         const group = visible[cursor++];
-        await this.fetchSingle(group.id, fetcher, revision, controller.signal, seq, () => onCatalogChanged(group.id));
+        await this.fetchSingle(group.id, fetcher, revision, controller.signal, seq, () => {
+          this.handleBatchCatalogChanged(seq, group.id, controller, visible);
+        });
       }
     };
 
@@ -625,6 +640,7 @@ export class HertzbeatMetricGroups extends LitElement {
           reason: sanitizeErrorReason(error),
         },
       };
+      this.reportSampleTime();
     }
   }
 
@@ -644,21 +660,9 @@ export class HertzbeatMetricGroups extends LitElement {
       this.abortController = controller;
     }
     const seq = this.requestSeq;
-    await this.fetchSingle(groupId, this.fetcher, this.catalogRevision, controller.signal, seq, () => {
-      if (seq !== this.requestSeq) return;
-      controller!.abort();
-      this.groupStates = {
-        ...this.groupStates,
-        [groupId]: {
-          status: 'error',
-          time: null,
-          staleAfterMs: null,
-          rows: [],
-          reason: '监控模板已变更，请刷新重试',
-          catalogStale: true,
-        },
-      };
-      this.dispatchEvent(new CustomEvent<void>('catalog-changed', { bubbles: true, composed: true }));
+    const activeController = controller;
+    await this.fetchSingle(groupId, this.fetcher, this.catalogRevision, activeController.signal, seq, () => {
+      this.handleBatchCatalogChanged(seq, groupId, activeController);
     });
   }
 
@@ -716,7 +720,7 @@ export class HertzbeatMetricGroups extends LitElement {
       textAlign: column.type === 'number' ? 'right' : 'left',
     }));
     const tableRows = rows.map((row) => {
-      const record: Record<string, unknown> = {};
+      const record = Object.create(null) as Record<string, unknown>;
       group.columns.forEach((column, index) => {
         const raw = index < row.values.length ? row.values[index] : null;
         const formatted = formatMetricValue(raw, column.type, column.unit, missingLabel);

@@ -149,4 +149,108 @@ describe('HertzBeatRuntimeManager', () => {
     expect(defineCalls).toBe(2);
     expect(detailCalls).toBe(2);
   });
+
+  it('prevents a pre-invalidation runtime from poisoning the post-change runtime cache and clears cache when disabled', async () => {
+    let releaseDetailA!: () => void;
+    let holdDetailA = true;
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(String(input));
+      const isOriginA = url.origin === 'http://127.0.0.1:1157';
+      const tag = isOriginA ? 'origin-a' : 'origin-b';
+      if (url.pathname === '/api/monitor/55') {
+        if (isOriginA && holdDetailA) {
+          holdDetailA = false;
+          await new Promise<void>((r) => { releaseDetailA = r; });
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            monitor: { id: 55, app: 'mysql', name: `db-${tag}`, instance: '192.0.2.5:3306', status: isOriginA ? 2 : 1, intervals: isOriginA ? 30 : 120 },
+            params: [{ field: 'community', paramValue: `secret-${tag}` }],
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.pathname === '/api/apps/mysql/define') {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            app: 'mysql',
+            metrics: [{ name: 'basic', priority: 0, i18n: { 'zh-CN': `基础-${tag}` }, fields: [{ field: 'version', type: 1, label: false }] }],
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('nope', { status: 404 });
+    });
+    const pool = {
+      execute: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM database_instances')) {
+          return [[{
+            id: 5, host: '192.0.2.5', port: 3306, database_name: 'app',
+            hertzbeat_monitor_id: 55, hertzbeat_app: 'mysql',
+            hertzbeat_monitor_host: null, hertzbeat_monitor_port: null, hertzbeat_bound_at_ms: 1_700_000_000_000,
+          }]];
+        }
+        return [[]];
+      }),
+    };
+    const storedA: StoredHertzBeatConfig = {
+      enabled: true,
+      sourceId: 'default',
+      apiOrigin: 'http://127.0.0.1:1157',
+      uiOrigin: null,
+      authMode: 'token',
+      username: '',
+      passwordEncrypted: null,
+      tokenEncrypted: 'cipher-a',
+      allowedMonitorHosts: [],
+    };
+    const storedB: StoredHertzBeatConfig = {
+      ...storedA,
+      apiOrigin: 'http://127.0.0.1:1158',
+      tokenEncrypted: 'cipher-b',
+    };
+    let current = { stored: storedA as StoredHertzBeatConfig | null, token: 'tok-a' };
+    const cfg = makeConfigService(current);
+    const mgr = new HertzBeatRuntimeManager(cfg.service, () => pool as any, () => ({}), mockFetch);
+
+    // 1. Start a read on rt1 (origin A), pause inside fetchMonitorDetail, switch config to origin B, then resume rt1.
+    const rt1 = (await mgr.resolve())!;
+    const rt1InFlight = rt1.reader.read('displayCatalog', { monitorId: 55 });
+    await vi.waitFor(() => expect(releaseDetailA).toBeTypeOf('function'));
+
+    cfg.setState({ stored: storedB, token: 'tok-b' });
+    const rt2 = (await mgr.resolve())!;
+    expect(rt1.readCache).not.toBe(rt2.readCache);
+    expect(rt1.client).not.toBe(rt2.client);
+
+    releaseDetailA();
+    await rt1InFlight;
+
+    // 2. Also start a brand-new read on rt1 *after* invalidation; it must not poison rt2's cache.
+    await rt1.createReader().read('displayCatalog', { monitorId: 55 });
+
+    // rt2 must observe origin B's monitor detail and define, never origin A's.
+    const rt2Catalog = await rt2.reader.read('displayCatalog', { monitorId: 55 }) as {
+      monitor: { status: number; intervals: number };
+      summary: { name: string | null };
+      data: Array<{ label: string }>;
+    };
+    expect(rt2Catalog.monitor).toMatchObject({ status: 1, intervals: 120 });
+    expect(rt2Catalog.summary.name).toBe('db-origin-b');
+    expect(rt2Catalog.data.map((g) => g.label)).toEqual(['基础-origin-b']);
+    expect(JSON.stringify(rt2Catalog)).not.toContain('origin-a');
+
+    // 3. Disabling config without firing onChange clears the cached client/cache on resolve() -> null.
+    const clearSpy = vi.spyOn(rt2.readCache!, 'clear');
+    current = { stored: { ...storedB, enabled: false }, token: 'tok-b' };
+    (cfg.service.resolveStoredWithSecrets as ReturnType<typeof vi.fn>).mockImplementation(async () => current);
+    expect(await mgr.resolve()).toBeNull();
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+
+    // Re-enabling gets a fresh client and readCache.
+    current = { stored: storedB, token: 'tok-b' };
+    const rt3 = (await mgr.resolve())!;
+    expect(rt3.readCache).not.toBe(rt2.readCache);
+    expect(rt3.client).not.toBe(rt2.client);
+  });
 });

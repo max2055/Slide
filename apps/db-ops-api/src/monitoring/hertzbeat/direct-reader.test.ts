@@ -561,4 +561,78 @@ describe('createDirectHertzBeatReader', () => {
     expect(fresh.data.map((g) => g.name)).toEqual(['new_group']);
     expect(after.data.map((g) => g.name)).toEqual(['new_group']);
   });
+
+  it('partitions shared DirectHertzBeatReaderCache entries by HertzBeatClient instance and filters sensitive field variants', async () => {
+    let callsA = 0;
+    let callsB = 0;
+    const makeFetch = (tag: 'a' | 'b', bump: () => void) => vi.fn<typeof fetch>(async (input) => {
+      bump();
+      const { pathname } = new URL(String(input));
+      if (pathname === '/api/monitor/99') {
+        return json({
+          code: 0,
+          data: {
+            monitor: { id: 99, app: 'mysql', name: `mon-${tag}`, status: 1, intervals: tag === 'a' ? 30 : 90 },
+            params: [{ field: 'community', paramValue: `cred-${tag}` }],
+          },
+        });
+      }
+      if (pathname === '/api/apps/mysql/define') {
+        return json({
+          code: 0,
+          data: {
+            app: 'mysql',
+            metrics: [{
+              name: 'basic',
+              priority: 0,
+              i18n: { 'zh-CN': `basic-${tag}` },
+              fields: [
+                { field: 'version', type: 1, label: false },
+                { field: 'command_line', type: 1, label: false },
+                { field: 'full_command', type: 1, label: false },
+                { field: 'process_command', type: 1, label: false },
+                { field: 'sql_fulltext', type: 1, label: false },
+                { field: 'digest_text', type: 1, label: false },
+              ],
+            }],
+          },
+        });
+      }
+      return new Response('nope', { status: 404 });
+    });
+
+    const sharedCache = createDirectHertzBeatReaderCache();
+    const clientA = new HertzBeatClient({ origin: 'http://127.0.0.1:1157', auth: { mode: 'token', token: 'a' }, request: makeFetch('a', () => { callsA += 1; }) });
+    const clientB = new HertzBeatClient({ origin: 'http://127.0.0.1:1158', auth: { mode: 'token', token: 'b' }, request: makeFetch('b', () => { callsB += 1; }) });
+
+    const [defA, defB, detA, detB] = await Promise.all([
+      getAppDefineGroups(clientA, 'mysql', { cache: sharedCache }),
+      getAppDefineGroups(clientB, 'mysql', { cache: sharedCache }),
+      getCachedMonitorDetail(clientA, 99, { cache: sharedCache }),
+      getCachedMonitorDetail(clientB, 99, { cache: sharedCache }),
+    ]);
+
+    expect(defA.kind === 'found' && defA.data[0].label).toBe('basic-a');
+    expect(defB.kind === 'found' && defB.data[0].label).toBe('basic-b');
+    expect(defA.kind === 'found' && defA.data[0].columns.map((c) => c.name)).toEqual(['version']);
+    expect(detA.kind === 'found' && detA.data.params[0].paramValue).toBe('cred-a');
+    expect(detB.kind === 'found' && detB.data.params[0].paramValue).toBe('cred-b');
+    expect(callsA).toBe(2);
+    expect(callsB).toBe(2);
+
+    // Repeat reads stay cached per client without cross-talk.
+    const repeatA = await getCachedMonitorDetail(clientA, 99, { cache: sharedCache });
+    const repeatB = await getCachedMonitorDetail(clientB, 99, { cache: sharedCache });
+    expect(repeatA.kind === 'found' && repeatA.data.monitor.intervals).toBe(30);
+    expect(repeatB.kind === 'found' && repeatB.data.monitor.intervals).toBe(90);
+    expect(callsA).toBe(2);
+    expect(callsB).toBe(2);
+
+    // Clearing the shared cache invalidates every client bucket.
+    sharedCache.clear();
+    await getAppDefineGroups(clientA, 'mysql', { cache: sharedCache });
+    await getAppDefineGroups(clientB, 'mysql', { cache: sharedCache });
+    expect(callsA).toBe(3);
+    expect(callsB).toBe(3);
+  });
 });

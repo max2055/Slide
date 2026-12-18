@@ -45,7 +45,7 @@ const MAX_DEFINE_RAW_FIELDS = 256;
 const MAX_DEFINE_GROUPS = 96;
 const MAX_DEFINE_COLUMNS = 96;
 const SAFE_TEMPLATE_IDENTIFIER = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/u;
-const SENSITIVE_FIELD_SUBSTRING = /password|passwd|passphrase|authentication|authstring|credential|secret|token|apikey|accesskey|privatekey|authorization|cookie|community|cmdline|argv|sqltext|sqlquery|querytext|processargs|statementtext|payload/iu;
+const SENSITIVE_FIELD_SUBSTRING = /password|passwd|passphrase|authentication|authstring|credential|secret|token|apikey|accesskey|privatekey|authorization|cookie|community|command|cmdline|argv|sqltext|sqlfulltext|digesttext|sqlquery|querytext|processargs|statementtext|payload/iu;
 const SENSITIVE_FIELD_EXACT = /^(?:access|auth|bearer|cmd|command|dsn|hash|jwt|key|pwd|query|sql|statement|text|userpassword)$/iu;
 
 /**
@@ -79,12 +79,16 @@ interface TtlEntry<T> {
   expiresAt: number;
 }
 
-interface ReaderCacheState {
-  generation: number;
+interface ClientCacheBucket {
   defineValues: Map<string, TtlEntry<readonly ParsedDefineGroup[]>>;
   defineInFlight: Map<string, Promise<HertzBeatResult<readonly ParsedDefineGroup[]>>>;
   detailValues: Map<number, TtlEntry<HertzBeatMonitorDetail>>;
   detailInFlight: Map<number, Promise<HertzBeatResult<HertzBeatMonitorDetail>>>;
+}
+
+interface ReaderCacheState {
+  generation: number;
+  buckets: WeakMap<HertzBeatClient, ClientCacheBucket>;
 }
 
 const cacheStates = new WeakMap<DirectHertzBeatReaderCache, ReaderCacheState>();
@@ -96,18 +100,12 @@ export interface DirectHertzBeatReaderCache {
 export function createDirectHertzBeatReaderCache(): DirectHertzBeatReaderCache {
   const state: ReaderCacheState = {
     generation: 0,
-    defineValues: new Map(),
-    defineInFlight: new Map(),
-    detailValues: new Map(),
-    detailInFlight: new Map(),
+    buckets: new WeakMap(),
   };
   const cache: DirectHertzBeatReaderCache = {
     clear() {
       state.generation += 1;
-      state.defineValues.clear();
-      state.defineInFlight.clear();
-      state.detailValues.clear();
-      state.detailInFlight.clear();
+      state.buckets = new WeakMap();
     },
   };
   cacheStates.set(cache, state);
@@ -118,6 +116,20 @@ function getCacheState(cache: DirectHertzBeatReaderCache): ReaderCacheState {
   const state = cacheStates.get(cache);
   if (!state) throw new Error('HERTZBEAT_CACHE_INVALID');
   return state;
+}
+
+function getClientBucket(state: ReaderCacheState, client: HertzBeatClient): ClientCacheBucket {
+  let bucket = state.buckets.get(client);
+  if (!bucket) {
+    bucket = {
+      defineValues: new Map(),
+      defineInFlight: new Map(),
+      detailValues: new Map(),
+      detailInFlight: new Map(),
+    };
+    state.buckets.set(client, bucket);
+  }
+  return bucket;
 }
 
 function pruneTtlMap<K, V>(map: Map<K, TtlEntry<V>>, currentTime: number, maxEntries: number): void {
@@ -384,14 +396,15 @@ export async function getAppDefineGroups(
   const { cache, now = Date.now, ttlMs = APP_DEFINE_CACHE_TTL_MS, signal, fallbackGroups } = options;
   if (signal?.aborted) throw signal.reason ?? new Error('ABORTED');
   const state = getCacheState(cache);
+  const bucket = getClientBucket(state, client);
   const currentTime = now();
-  const cached = state.defineValues.get(app);
+  const cached = bucket.defineValues.get(app);
   if (cached && cached.expiresAt > currentTime) {
     return { kind: 'found', data: cached.value };
   }
-  if (cached) state.defineValues.delete(app);
+  if (cached) bucket.defineValues.delete(app);
 
-  let pending = state.defineInFlight.get(app);
+  let pending = bucket.defineInFlight.get(app);
   if (!pending) {
     const generation = state.generation;
     // Do not bind a single caller's AbortSignal to the shared upstream request.
@@ -399,18 +412,18 @@ export async function getAppDefineGroups(
       if (result.kind !== 'found') return result;
       const groups = parseAppDefineGroups(result.data, app, fallbackGroups);
       if (!groups) return { kind: 'upstream_unavailable', reason: 'DEFINE_INVALID' };
-      if (state.generation === generation && ttlMs > 0) {
+      if (state.generation === generation && state.buckets.get(client) === bucket && ttlMs > 0) {
         const storedAt = now();
-        pruneTtlMap(state.defineValues, storedAt, MAX_DEFINE_CACHE_ENTRIES);
-        state.defineValues.set(app, { value: groups, expiresAt: storedAt + ttlMs });
+        pruneTtlMap(bucket.defineValues, storedAt, MAX_DEFINE_CACHE_ENTRIES);
+        bucket.defineValues.set(app, { value: groups, expiresAt: storedAt + ttlMs });
       }
       return { kind: 'found', data: groups };
     }).finally(() => {
-      if (state.defineInFlight.get(app) === pending) {
-        state.defineInFlight.delete(app);
+      if (bucket.defineInFlight.get(app) === pending) {
+        bucket.defineInFlight.delete(app);
       }
     });
-    state.defineInFlight.set(app, pending);
+    bucket.defineInFlight.set(app, pending);
     void pending.catch(() => undefined);
   }
   return awaitWithSignal(pending, signal);
@@ -434,29 +447,30 @@ export async function getCachedMonitorDetail(
   const { cache, now = Date.now, ttlMs = MONITOR_DETAIL_CACHE_TTL_MS, signal } = options;
   if (signal?.aborted) throw signal.reason ?? new Error('ABORTED');
   const state = getCacheState(cache);
+  const bucket = getClientBucket(state, client);
   const currentTime = now();
-  const cached = state.detailValues.get(monitorId);
+  const cached = bucket.detailValues.get(monitorId);
   if (cached && cached.expiresAt > currentTime) {
     return { kind: 'found', data: cached.value };
   }
-  if (cached) state.detailValues.delete(monitorId);
+  if (cached) bucket.detailValues.delete(monitorId);
 
-  let pending = state.detailInFlight.get(monitorId);
+  let pending = bucket.detailInFlight.get(monitorId);
   if (!pending) {
     const generation = state.generation;
     pending = client.getMonitor(monitorId).then((result) => {
-      if (result.kind === 'found' && state.generation === generation && ttlMs > 0) {
+      if (result.kind === 'found' && state.generation === generation && state.buckets.get(client) === bucket && ttlMs > 0) {
         const storedAt = now();
-        pruneTtlMap(state.detailValues, storedAt, MAX_DETAIL_CACHE_ENTRIES);
-        state.detailValues.set(monitorId, { value: result.data, expiresAt: storedAt + ttlMs });
+        pruneTtlMap(bucket.detailValues, storedAt, MAX_DETAIL_CACHE_ENTRIES);
+        bucket.detailValues.set(monitorId, { value: result.data, expiresAt: storedAt + ttlMs });
       }
       return result;
     }).finally(() => {
-      if (state.detailInFlight.get(monitorId) === pending) {
-        state.detailInFlight.delete(monitorId);
+      if (bucket.detailInFlight.get(monitorId) === pending) {
+        bucket.detailInFlight.delete(monitorId);
       }
     });
-    state.detailInFlight.set(monitorId, pending);
+    bucket.detailInFlight.set(monitorId, pending);
     void pending.catch(() => undefined);
   }
   return awaitWithSignal(pending, signal);

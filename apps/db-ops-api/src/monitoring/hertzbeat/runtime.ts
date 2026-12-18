@@ -196,9 +196,14 @@ function clientFingerprint(stored: StoredHertzBeatConfig): string {
   ].join('|');
 }
 
+interface CachedHertzBeatClient {
+  fingerprint: string;
+  client: HertzBeatClient;
+  readCache: DirectHertzBeatReaderCache;
+}
+
 export class HertzBeatRuntimeManager {
-  private cachedClient: { fingerprint: string; client: HertzBeatClient } | null = null;
-  private readonly readerCache = createDirectHertzBeatReaderCache();
+  private cachedClient: CachedHertzBeatClient | null = null;
   private readonly listeners = new Set<() => void>();
 
   constructor(
@@ -217,10 +222,14 @@ export class HertzBeatRuntimeManager {
     return () => { this.listeners.delete(listener); };
   }
 
-  invalidate(): void {
+  private clearCachedClient(): void {
     this.cachedClient?.client.clearToken();
+    this.cachedClient?.readCache.clear();
     this.cachedClient = null;
-    this.readerCache.clear();
+  }
+
+  invalidate(): void {
+    this.clearCachedClient();
     for (const listener of this.listeners) {
       try { listener(); } catch { /* Isolate listener errors. */ }
     }
@@ -248,18 +257,23 @@ export class HertzBeatRuntimeManager {
     stored: StoredHertzBeatConfig,
     password: string | undefined,
     token: string | undefined,
-  ): HertzBeatClient | null {
+  ): { client: HertzBeatClient; readCache: DirectHertzBeatReaderCache } | null {
     const auth = stored.authMode === 'password'
       ? (stored.username && password ? { mode: 'password' as const, username: stored.username, password } : null)
       : (token ? { mode: 'token' as const, token } : null);
-    if (!auth) return null;
+    if (!auth) {
+      this.clearCachedClient();
+      return null;
+    }
     const fp = clientFingerprint(stored);
-    if (this.cachedClient?.fingerprint === fp) return this.cachedClient.client;
-    this.cachedClient?.client.clearToken();
-    this.readerCache.clear();
+    if (this.cachedClient?.fingerprint === fp) {
+      return { client: this.cachedClient.client, readCache: this.cachedClient.readCache };
+    }
+    this.clearCachedClient();
     const client = new HertzBeatClient({ origin: stored.apiOrigin, auth, request: this.request });
-    this.cachedClient = { fingerprint: fp, client };
-    return client;
+    const readCache = createDirectHertzBeatReaderCache();
+    this.cachedClient = { fingerprint: fp, client, readCache };
+    return { client, readCache };
   }
 
   async resolve(executorOverride?: HertzBeatConfigExecutor): Promise<ActiveHertzBeatRuntime | null> {
@@ -280,9 +294,13 @@ export class HertzBeatRuntimeManager {
 
     if (dbRowChecked && stored !== null) {
       // Once a row exists in system_config, never fall back to or merge with legacy .env.
-      if (!stored.enabled || !stored.apiOrigin) return null;
-      const client = this.getOrCreateClient(stored, resolvedSecret, resolvedToken);
-      if (!client) return null;
+      if (!stored.enabled || !stored.apiOrigin) {
+        this.clearCachedClient();
+        return null;
+      }
+      const entry = this.getOrCreateClient(stored, resolvedSecret, resolvedToken);
+      if (!entry) return null;
+      const { client, readCache } = entry;
       const sourceId = stored.sourceId;
       const uiOrigin = stored.uiOrigin ?? stored.apiOrigin;
       const allowedMonitorHosts = Object.freeze([...stored.allowedMonitorHosts]);
@@ -296,7 +314,7 @@ export class HertzBeatRuntimeManager {
         sourceId,
         bindings: () => loadBindings(),
         signal,
-        cache: this.readerCache,
+        cache: readCache,
         allowMappedAlerts: true,
         env,
         readAlertRules: async (currentBindings) => {
@@ -314,13 +332,14 @@ export class HertzBeatRuntimeManager {
         viewerOrigin: undefined,
         allowedMonitorHosts,
         client,
-        readCache: this.readerCache,
+        readCache,
         reader: createReader(),
         createReader,
         bindings: loadBindings,
       };
     }
 
+    this.clearCachedClient();
     return null;
   }
 }

@@ -394,6 +394,8 @@ export class HertzbeatKpiSummary extends LitElement {
         return;
       }
 
+      const previousMonitorId = this.monitor?.id ?? null;
+      const wasBound = this.loadState === 'bound';
       const rawMonitor = isRecord(body.monitor) ? body.monitor : null;
       const monitorId = rawMonitor && typeof rawMonitor.id === 'number' && Number.isSafeInteger(rawMonitor.id) && rawMonitor.id > 0
         ? rawMonitor.id
@@ -412,7 +414,9 @@ export class HertzbeatKpiSummary extends LitElement {
         ? body.catalogRevision
         : undefined;
       this.groupFetcher = this.createGroupFetcher(kind, id, refreshAccess);
-      if (resetValues) {
+      const monitorChanged = (previousMonitorId !== null && monitorId !== previousMonitorId)
+        || (wasBound && previousMonitorId !== monitorId);
+      if (resetValues || monitorChanged) {
         this.latestSampleTime = null;
         this.groupResetKey += 1;
       }

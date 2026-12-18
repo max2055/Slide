@@ -369,4 +369,47 @@ describe('hertzbeat-kpi-summary', () => {
     expect(el.shadowRoot?.textContent).toContain('目标不可达');
     expect(el.shadowRoot?.textContent).toContain('HertzBeat 认证失败');
   });
+
+  it('resets displayed metric values and sample time during refresh when monitor.id changes for the same resourceId', async () => {
+    let monitorId = 101;
+    let resolveSecondQuery!: (v: unknown) => void;
+    const t1 = Date.now() - 10_000;
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/resources/instance/6/hertzbeat/metrics') {
+        return jsonRes({
+          source: 'hertzbeat',
+          profileVersion: 1,
+          catalogRevision: REV_A,
+          monitor: { id: monitorId, name: `db-${monitorId}`, intervalSeconds: 60, status: 'up' },
+          metrics: [],
+          groups: [{ id: 'status', label: '状态', columns: [{ id: 'threads', label: '连接', unit: null, type: 'number' }] }],
+        });
+      }
+      if (url === '/api/resources/instance/6/hertzbeat/metrics/query') {
+        if (monitorId === 101) {
+          return jsonRes({ code: 0, data: { operation: 'latest-group', metricId: 'status', status: 'available', time: t1, staleAfterMs: 60_000, rows: [{ dimension: null, values: [77] }] } });
+        }
+        return new Promise((resolve) => { resolveSecondQuery = resolve; });
+      }
+      return jsonRes({ configured: false, managedInventory: false });
+    });
+
+    const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+    el.resourceKind = 'instance';
+    el.resourceId = 6;
+    document.body.append(el);
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="status"]')?.textContent).toContain('77'));
+    expect(el.shadowRoot?.querySelector('.header-meta')?.textContent).toContain('最近采样');
+
+    // Simulate monitor rebuild (same resourceId, same catalogRevision, new monitor.id) during soft refresh.
+    monitorId = 202;
+    await el.refresh(true);
+    await vi.waitFor(() => expect(resolveSecondQuery).toBeTypeOf('function'));
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="status"] [role="status"]')).toBeTruthy());
+    expect(groupsRoot(el)?.querySelector('[data-group-id="status"]')?.textContent).not.toContain('77');
+    expect(el.shadowRoot?.querySelector('.header-meta')?.textContent).not.toContain('最近采样');
+
+    resolveSecondQuery(jsonRes({ code: 0, data: { operation: 'latest-group', metricId: 'status', status: 'available', time: t1 + 5000, staleAfterMs: 60_000, rows: [{ dimension: null, values: [5] }] } }));
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="status"]')?.textContent).toContain('5'));
+  });
 });
