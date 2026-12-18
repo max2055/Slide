@@ -208,11 +208,24 @@ export async function registerChatRoutes(
       return reply.send({
         ok: true,
         sessions: filtered.map((session) => {
-          const metadata = session.metadata
-            ? typeof session.metadata === 'string'
-              ? JSON.parse(session.metadata)
-              : session.metadata
-            : null;
+          let metadata: Record<string, unknown> | null = null;
+          if (session.metadata) {
+            if (typeof session.metadata === 'string') {
+              try {
+                const parsed: unknown = JSON.parse(session.metadata);
+                metadata = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                  ? parsed as Record<string, unknown>
+                  : null;
+              } catch {
+                request.log.warn(
+                  { code: 'CHAT_SESSION_METADATA_INVALID', sessionId: session.session_id },
+                  'Chat session metadata is invalid JSON',
+                );
+              }
+            } else {
+              metadata = session.metadata;
+            }
+          }
           return {
             key: session.session_id,
             kind: 'direct',
