@@ -8,6 +8,7 @@ import './app-badge.ts';
 import './app-card.js';
 import './app-empty-state.js';
 import { showToast } from './app-toast-container.js';
+import { buildHertzBeatJumpPath } from '../hertzbeat-jump-path.js';
 import {
   fetchHertzBeatCapabilities,
   formatHertzBeatSyncError,
@@ -117,7 +118,6 @@ export class HertzbeatKpiSummary extends LitElement {
   private loadedKey = '';
   private queriedForProfile = false;
   private capabilitiesFetched = false;
-  private openingExternal = false;
 
   static override styles = [sharedBtnStyles, css`
     :host { display: block; min-width: 0; }
@@ -553,78 +553,16 @@ export class HertzbeatKpiSummary extends LitElement {
     }
   }
 
-  private get externalMonitorUrl(): string | null {
+  private get externalMonitorTarget(): { directUrl: string; jumpUrl: string } | null {
     const monitorId = this.monitor?.id ?? this.hertzbeat?.monitorId ?? null;
     if (!monitorId || !Number.isSafeInteger(monitorId) || monitorId <= 0) return null;
     const origin = safeHttpOrigin(this.uiOrigin) ?? safeHttpOrigin(this.resolvedUiOrigin);
-    return origin ? `${origin}/monitors/${monitorId}` : null;
-  }
-
-  private async openExternalMonitor(event: MouseEvent, fallbackUrl: string): Promise<void> {
-    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
-      return;
-    }
-    const monitorId = this.monitor?.id ?? this.hertzbeat?.monitorId ?? null;
-    const origin = safeHttpOrigin(this.uiOrigin) ?? safeHttpOrigin(this.resolvedUiOrigin);
-    if (!monitorId || !Number.isSafeInteger(monitorId) || monitorId <= 0 || !origin) return;
-    if (this.openingExternal) {
-      event.preventDefault();
-      return;
-    }
-
-    // Open synchronously before preventDefault so a blocked popup lets the native <a target="_blank">
-    // handle navigation without minting an unused SSO session.
-    const popup = window.open('about:blank', '_blank');
-    if (!popup) return;
-    event.preventDefault();
-    try { popup.opener = null; } catch { /* ignore cross-context */ }
-
-    const navigate = (url: string) => {
-      if (popup.closed) return;
-      try {
-        popup.location.replace(url);
-      } catch {
-        try { popup.close(); } catch { /* ignore cross-context */ }
-      }
+    if (!origin) return null;
+    const basePath = (window as { __SLIDE_CONTROL_UI_BASE_PATH__?: string }).__SLIDE_CONTROL_UI_BASE_PATH__;
+    return {
+      directUrl: `${origin}/monitors/${monitorId}`,
+      jumpUrl: buildHertzBeatJumpPath(monitorId, origin, basePath),
     };
-
-    this.openingExternal = true;
-    try {
-      const res = await authFetch('/api/monitoring/hertzbeat/sso-session', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: '{}',
-      });
-      if (!res.ok) {
-        navigate(fallbackUrl);
-        return;
-      }
-      const data = await res.json().catch(() => null) as {
-        token?: unknown;
-        refreshToken?: unknown;
-        user?: unknown;
-        uiOrigin?: unknown;
-      } | null;
-      const mintedOrigin = typeof data?.uiOrigin === 'string' ? safeHttpOrigin(data.uiOrigin) : null;
-      if (!data || typeof data.token !== 'string' || !data.token || !mintedOrigin || mintedOrigin !== origin) {
-        navigate(fallbackUrl);
-        return;
-      }
-      const hash = new URLSearchParams();
-      hash.set('t', data.token);
-      if (typeof data.refreshToken === 'string' && data.refreshToken) {
-        hash.set('r', data.refreshToken);
-      }
-      if (data.user && typeof data.user === 'object' && !Array.isArray(data.user)) {
-        hash.set('u', JSON.stringify(data.user));
-      }
-      const next = `/monitors/${monitorId}`;
-      navigate(`${mintedOrigin}/slide-sso.html?next=${encodeURIComponent(next)}#${hash.toString()}`);
-    } catch {
-      navigate(fallbackUrl);
-    } finally {
-      this.openingExternal = false;
-    }
   }
 
   private get latestSampleTime(): number | null {
@@ -796,11 +734,11 @@ export class HertzbeatKpiSummary extends LitElement {
 
   private renderSyncActions() {
     const syncStatus = this.hertzbeat?.syncStatus;
-    const externalUrl = this.externalMonitorUrl;
+    const externalTarget = this.externalMonitorTarget;
     const showRetry = this.canManage && (syncStatus === 'sync_failed' || syncStatus === 'creating');
     const showRebuild = this.canManage && syncStatus === 'remote_missing';
     const showVerify = this.canManage && (syncStatus === 'synced' || syncStatus === 'remote_missing');
-    if (!showRetry && !showRebuild && !showVerify && !externalUrl) return nothing;
+    if (!showRetry && !showRebuild && !showVerify && !externalTarget) return nothing;
     return html`
       <div class="header-actions">
         ${showRetry ? html`
@@ -818,13 +756,13 @@ export class HertzbeatKpiSummary extends LitElement {
             ${this.actionBusy === 'sync' ? '核对中…' : '核对状态'}
           </button>
         ` : nothing}
-        ${externalUrl ? html`
+        ${externalTarget ? html`
           <a
             class="btn-primary btn-sm"
-            href=${externalUrl}
+            href=${externalTarget.jumpUrl}
+            title=${externalTarget.directUrl}
             target="_blank"
             rel="noopener noreferrer"
-            @click=${(e: MouseEvent) => void this.openExternalMonitor(e, externalUrl)}
           >
             在 HertzBeat 中查看完整图表 ${icons['external-link']}
           </a>

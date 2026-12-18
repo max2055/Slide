@@ -1,0 +1,45 @@
+.hb-jump-shell {
+  min-height: 100vh;
+  margin: 0;
+  padding: var(--space-lg);
+  display: grid;
+  place-items: center;
+  background: var(--bg);
+  color: var(--text);
+  box-sizing: border-box;
+}
+
+.hb-jump-card {
+  width: min(440px, 100%);
+  padding: var(--space-xl);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  display: grid;
+  gap: var(--space-sm);
+}
+
+.hb-jump-title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.hb-jump-detail {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.hb-jump-actions {
+  display: flex;
+  gap: var(--space-sm);
+  margin-top: var(--space-xs);
+  flex-wrap: wrap;
+}
+
+.hb-jump-actions a {
+  text-decoration: none;
+}

@@ -52,8 +52,8 @@ volumes:
   - ./deploy/hertzbeat/slide-sso.html:/opt/hertzbeat/dist/slide-sso.html:ro
 ```
 
-- 点击跳转时，Slide 后端 `POST /api/monitoring/hertzbeat/sso-session` 会先检测 `slide-sso.html` 是否存在（含标记 `<!-- slide-hb-sso -->`），再以密码模式向 HertzBeat 签发新会话，并通过 URL fragment（`#t=...&r=...&u=...`，不会发送给 HTTP 服务端）交由 `slide-sso.html` 写入 `localStorage` 后 `location.replace` 至目标 `/monitors/<id>`。
-- 若未放置 `slide-sso.html`、处于静态 `token` 模式或请求失败，前端会自动回退到直接打开 `<uiOrigin>/monitors/<id>`。
+- 点击跳转时，前端通过原生 `<a target="_blank" rel="noopener noreferrer">` 在新标签页打开同源轻量中转页 `/hertzbeat-jump?monitorId=<id>&expectedOrigin=<uiOrigin>`（避免 `window.open` 在嵌入式 WebView 中被打开为独立弹窗，且不启动主应用壳与 WebSocket）。中转页调用 `POST /api/monitoring/hertzbeat/sso-session`：后端先检测 `slide-sso.html` 是否存在（含标记 `<!-- slide-hb-sso -->`），再以密码模式向 HertzBeat 签发新会话并返回 `uiOrigin`；中转页核对 `expectedOrigin` 一致后，通过 `location.replace` 将 URL fragment（`#t=...&r=...&u=...`，不会发送给 HTTP 服务端）交由 `slide-sso.html` 写入 `localStorage` 后跳转至目标 `/monitors/<id>`。
+- 若未放置 `slide-sso.html`、处于静态 `token` 模式或 `sso-session` 失败，中转页会查询 `GET /api/monitoring/hertzbeat/capabilities` 获取服务端 `uiOrigin` 并自动回退至 `<uiOrigin>/monitors/<id>`；若 `expectedOrigin` 与服务端最新 `uiOrigin` 不一致，则停止跳转并提示返回 Slide 刷新。
 - **适用边界**：
   - 浏览器会拿到当前已配置 HertzBeat 账号的真实 JWT（若为 `admin` 账号则具备对应完整权限），仅建议用于互信的内网小团队。
   - `POST /api/monitoring/hertzbeat/sso-session` 会拒绝服务主体（`principalKind === 'service'`）与带 `resourceBoundary` 的委托上下文；但实例级 `instanceScopes` 不触发 `resourceBoundary`，因此任意持有查看权限（`metric:view` / `instance:view` / `servers:view` / `network_devices:view` / `config:view` / `admin:*`）的人类用户均可获取该共享 HertzBeat JWT。
