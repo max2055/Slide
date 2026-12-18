@@ -134,6 +134,15 @@ export const sharedResourceToolbarStyles = css`
     min-width: 128px;
   }
 
+  .resource-toolbar .resource-action-badge {
+    padding: 2px 7px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .resource-toolbar .resource-action-badge::before {
+    display: none;
+  }
+
   .resource-toolbar-meta {
     display: flex;
     align-items: center;

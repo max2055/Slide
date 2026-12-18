@@ -18,6 +18,7 @@ export interface UnclaimedMonitorItem {
   instance: string;
   status: number;
   intervals: number;
+  hasSlideOwner?: boolean;
   candidates: Array<{ id: number; name: string; host: string; port: number }>;
 }
 
@@ -68,6 +69,9 @@ export class HertzbeatAdoptDialog extends LitElement {
   @state() private vendor: '' | 'huawei' | 'cisco' = '';
   @state() private submitting = false;
   @state() private submitError = '';
+  @state() private deleteTarget: UnclaimedMonitorItem | null = null;
+  @state() private deleting = false;
+  @state() private deleteError = '';
 
   private requestSeq = 0;
   private abortController: AbortController | null = null;
@@ -102,13 +106,12 @@ export class HertzbeatAdoptDialog extends LitElement {
     }
     .monitor-row {
       display: flex;
-      align-items: flex-start;
+      align-items: center;
       gap: var(--space-sm);
       padding: var(--space-sm) var(--space-md);
       border: 1px solid transparent;
       border-radius: var(--radius-sm);
       background: var(--card);
-      cursor: pointer;
       text-align: left;
       width: 100%;
       box-sizing: border-box;
@@ -120,7 +123,16 @@ export class HertzbeatAdoptDialog extends LitElement {
       border-color: var(--accent);
       background: var(--accent-subtle);
     }
-    .monitor-row input[type="radio"] { margin-top: 3px; flex-shrink: 0; }
+    .monitor-select {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--space-sm);
+      min-width: 0;
+      flex: 1;
+      cursor: pointer;
+    }
+    .monitor-select input[type="radio"] { margin-top: 3px; flex-shrink: 0; }
+    .monitor-delete-btn { flex-shrink: 0; }
     .monitor-body { display: grid; gap: 2px; min-width: 0; flex: 1; }
     .monitor-title {
       display: flex;
@@ -191,6 +203,48 @@ export class HertzbeatAdoptDialog extends LitElement {
       font-size: var(--text-sm);
       overflow-wrap: anywhere;
     }
+    .delete-confirm-body {
+      display: grid;
+      gap: var(--space-md);
+      font-size: var(--text-sm);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .delete-confirm-body p { margin: 0; }
+    .delete-confirm-warning {
+      color: var(--danger);
+      font-weight: 600;
+    }
+    .delete-confirm-remnant {
+      padding: var(--space-sm) var(--space-md);
+      border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+      border-radius: var(--radius-sm);
+      background: var(--warn-subtle);
+      color: var(--warn);
+      font-size: var(--text-xs);
+      line-height: 1.5;
+    }
+    .delete-confirm-summary {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: var(--space-xs) var(--space-md);
+      margin: 0;
+      padding: var(--space-sm) var(--space-md);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      font-size: var(--text-xs);
+    }
+    .delete-confirm-summary dt {
+      color: var(--muted);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .delete-confirm-summary dd {
+      margin: 0;
+      color: var(--text-strong);
+      overflow-wrap: anywhere;
+    }
     .loading-state {
       padding: var(--space-xl);
       text-align: center;
@@ -219,14 +273,23 @@ export class HertzbeatAdoptDialog extends LitElement {
     if (changed.has('open') && this.open && !changed.get('open')) {
       this.includePaused = false;
       this.submitError = '';
+      this.deleteTarget = null;
+      this.deleteError = '';
+      this.deleting = false;
       this.selectedMonitorId = null;
       void this.loadUnclaimed();
     } else if (changed.has('open') && !this.open && changed.get('open')) {
       this.requestSeq++;
       this.abortController?.abort();
       this.abortController = null;
+      this.deleteTarget = null;
+      this.deleteError = '';
+      this.deleting = false;
     } else if (changed.has('resourceKind') && this.open) {
       this.submitError = '';
+      this.deleteTarget = null;
+      this.deleteError = '';
+      this.deleting = false;
       this.selectedMonitorId = null;
       void this.loadUnclaimed();
     }
@@ -319,8 +382,61 @@ export class HertzbeatAdoptDialog extends LitElement {
   }
 
   private close(): void {
-    if (this.submitting) return;
+    if (this.submitting || this.deleting || this.deleteTarget) return;
     this.dispatchEvent(new CustomEvent('close', { bubbles: true, composed: true }));
+  }
+
+  private openDeleteConfirm(item: UnclaimedMonitorItem): void {
+    if (this.submitting || this.deleting) return;
+    this.deleteTarget = item;
+    this.deleteError = '';
+  }
+
+  private closeDeleteConfirm(): void {
+    if (this.deleting) return;
+    this.deleteTarget = null;
+    this.deleteError = '';
+  }
+
+  private async confirmDelete(): Promise<void> {
+    const target = this.deleteTarget;
+    if (!target || this.deleting || this.submitting) return;
+    this.deleting = true;
+    this.deleteError = '';
+    try {
+      const response = await authFetch(`/api/monitoring/hertzbeat/unclaimed/${target.monitorId}`, {
+        method: 'DELETE',
+      });
+      const body = await response.json().catch(() => null) as { error?: unknown } | null;
+      if (!this.isConnected) return;
+      if (!response.ok) {
+        const code = typeof body?.error === 'string' ? body.error : undefined;
+        this.deleteError = code === 'MONITOR_ALREADY_BOUND'
+          ? '该监控任务已关联到其他资源，不能从此处删除，请通过对应资源页处理。'
+          : formatHertzBeatSyncError(code, '删除远端监控任务失败');
+        return;
+      }
+      this.deleteTarget = null;
+      this.deleteError = '';
+      if (this.selectedMonitorId === target.monitorId) {
+        this.selectedMonitorId = null;
+      }
+      showToast(`已删除远端监控任务 #${target.monitorId}`, 'success');
+      this.dispatchEvent(new CustomEvent('unclaimed-deleted', {
+        detail: { monitorId: target.monitorId },
+        bubbles: true,
+        composed: true,
+      }));
+      this.deleting = false;
+      if (this.open) {
+        await this.loadUnclaimed();
+      }
+    } catch {
+      if (!this.isConnected) return;
+      this.deleteError = '删除请求失败，请检查网络连接后刷新核对';
+    } finally {
+      this.deleting = false;
+    }
   }
 
   private async submit(): Promise<void> {
@@ -399,7 +515,7 @@ export class HertzbeatAdoptDialog extends LitElement {
     return html`
       <app-dialog
         .open=${true}
-        .closable=${!this.submitting}
+        .closable=${!this.submitting && !this.deleting && !this.deleteTarget}
         size="lg"
         title=${`从 HertzBeat 导入${kindLabel}`}
         @app-dialog-close=${() => this.close()}
@@ -409,7 +525,7 @@ export class HertzbeatAdoptDialog extends LitElement {
             <input
               type="checkbox"
               .checked=${this.includePaused}
-              ?disabled=${this.loading || this.submitting}
+              ?disabled=${this.loading || this.submitting || this.deleting}
               @change=${(e: Event) => {
                 this.includePaused = (e.target as HTMLInputElement).checked;
                 void this.loadUnclaimed();
@@ -421,7 +537,7 @@ export class HertzbeatAdoptDialog extends LitElement {
             type="button"
             class="btn btn-refresh btn-sm"
             aria-busy=${String(this.loading)}
-            ?disabled=${this.loading || this.submitting}
+            ?disabled=${this.loading || this.submitting || this.deleting}
             @click=${() => void this.loadUnclaimed()}
           >刷新</button>
         </div>
@@ -438,27 +554,38 @@ export class HertzbeatAdoptDialog extends LitElement {
               ${this.items.map((item) => {
                 const isSelected = item.monitorId === this.selectedMonitorId;
                 return html`
-                  <label class="monitor-row ${isSelected ? 'monitor-row--selected' : ''}">
-                    <input
-                      type="radio"
-                      name="hertzbeat-adopt-monitor"
-                      .checked=${isSelected}
-                      ?disabled=${this.submitting}
-                      @change=${() => this.selectItem(item)}
-                    />
-                    <span class="monitor-body">
-                      <span class="monitor-title">
-                        <span>${item.name || `#${item.monitorId}`}</span>
-                        <app-badge variant="muted">${item.app}</app-badge>
-                        ${item.status === 0 ? html`<app-badge variant="warn">已暂停</app-badge>` : nothing}
-                        ${item.candidates.length > 0 ? html`<app-badge variant="info">匹配到已有资源</app-badge>` : nothing}
+                  <div class="monitor-row ${isSelected ? 'monitor-row--selected' : ''}">
+                    <label class="monitor-select">
+                      <input
+                        type="radio"
+                        name="hertzbeat-adopt-monitor"
+                        .checked=${isSelected}
+                        ?disabled=${this.submitting || this.deleting}
+                        @change=${() => this.selectItem(item)}
+                      />
+                      <span class="monitor-body">
+                        <span class="monitor-title">
+                          <span>${item.name || `#${item.monitorId}`}</span>
+                          <app-badge variant="muted">${item.app}</app-badge>
+                          ${item.status === 0 ? html`<app-badge variant="warn">已暂停</app-badge>` : nothing}
+                          ${item.candidates.length > 0 ? html`<app-badge variant="info">匹配到已有资源</app-badge>` : nothing}
+                          ${item.hasSlideOwner ? html`<app-badge variant="muted" title="带有 slide_owner 标签，疑似历史残留">疑似残留</app-badge>` : nothing}
+                        </span>
+                        <span class="monitor-meta">
+                          #${item.monitorId} · ${item.instance || '目标未提供'} · 周期 ${item.intervals}s
+                          ${item.candidates.length > 0 ? ` · 候选：${item.candidates.map((c) => c.name).join('、')}` : ''}
+                        </span>
                       </span>
-                      <span class="monitor-meta">
-                        #${item.monitorId} · ${item.instance || '目标未提供'} · 周期 ${item.intervals}s
-                        ${item.candidates.length > 0 ? ` · 候选：${item.candidates.map((c) => c.name).join('、')}` : ''}
-                      </span>
-                    </span>
-                  </label>
+                    </label>
+                    <button
+                      type="button"
+                      class="btn-sm btn-danger-outline monitor-delete-btn"
+                      aria-label=${`删除远端监控 ${item.name || `#${item.monitorId}`}`}
+                      title="仅删除 HertzBeat 中的远端监控任务"
+                      ?disabled=${this.submitting || this.deleting}
+                      @click=${() => this.openDeleteConfirm(item)}
+                    >删除远端</button>
+                  </div>
                 `;
               })}
             </div>
@@ -553,13 +680,59 @@ export class HertzbeatAdoptDialog extends LitElement {
         ${this.submitError ? html`<div class="error-banner" role="alert" style="margin-top:var(--space-md);">${this.submitError}</div>` : nothing}
 
         <div slot="footer" class="footer-actions">
-          <button type="button" class="btn" ?disabled=${this.submitting} @click=${() => this.close()}>取消</button>
+          <button type="button" class="btn" ?disabled=${this.submitting || this.deleting} @click=${() => this.close()}>取消</button>
           <button
             type="button"
             class="btn-primary"
-            ?disabled=${this.submitting || this.loading || !selected || (this.mode === 'link' && !this.targetResourceId) || (this.mode === 'create' && this.resourceKind === 'network-device' && !this.vendor)}
+            ?disabled=${this.submitting || this.deleting || this.loading || !selected || (this.mode === 'link' && !this.targetResourceId) || (this.mode === 'create' && this.resourceKind === 'network-device' && !this.vendor)}
             @click=${() => void this.submit()}
           >${this.submitting ? '导入中…' : '确认导入'}</button>
+        </div>
+      </app-dialog>
+      ${this._renderDeleteConfirmDialog()}
+    `;
+  }
+
+  private _renderDeleteConfirmDialog() {
+    const target = this.deleteTarget;
+    if (!target) return nothing;
+    return html`
+      <app-dialog
+        data-testid="hertzbeat-delete-unclaimed-dialog"
+        .open=${true}
+        .closable=${!this.deleting}
+        size="md"
+        title="确认删除远端监控任务"
+        @app-dialog-close=${(e: Event) => {
+          e.stopPropagation();
+          this.closeDeleteConfirm();
+        }}
+      >
+        <div class="delete-confirm-body">
+          <p class="delete-confirm-warning">仅删除 HertzBeat 中的监控任务，不可撤销。</p>
+          <dl class="delete-confirm-summary">
+            <dt>监控 ID</dt>
+            <dd>#${target.monitorId}</dd>
+            <dt>任务名称</dt>
+            <dd>${target.name || `#${target.monitorId}`}</dd>
+            <dt>监控类型</dt>
+            <dd>${target.app}</dd>
+            <dt>采集目标</dt>
+            <dd>${target.instance || '目标未提供'}</dd>
+          </dl>
+          ${target.hasSlideOwner ? html`
+            <p class="delete-confirm-remnant">检测到该监控任务带有 slide_owner 标签，疑似历史残留任务，删除前请确认未在其他环境或外部告警规则中使用。</p>
+          ` : nothing}
+          ${this.deleteError ? html`<div class="error-banner" role="alert">${this.deleteError}</div>` : nothing}
+        </div>
+        <div slot="footer" class="footer-actions">
+          <button type="button" class="btn" ?disabled=${this.deleting} @click=${() => this.closeDeleteConfirm()}>取消</button>
+          <button
+            type="button"
+            class="btn-primary btn-danger"
+            ?disabled=${this.deleting}
+            @click=${() => void this.confirmDelete()}
+          >${this.deleting ? '删除中…' : '确认删除远端'}</button>
         </div>
       </app-dialog>
     `;

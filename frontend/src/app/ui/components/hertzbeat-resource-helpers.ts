@@ -11,6 +11,13 @@ export interface HertzBeatCapabilitiesState {
   uiOrigin: string | null;
 }
 
+export interface HertzBeatUnclaimedKindCount {
+  total: number;
+  paused: number;
+}
+
+export type HertzBeatUnclaimedCounts = Partial<Record<HertzBeatResourceKind, HertzBeatUnclaimedKindCount>>;
+
 export interface HertzBeatSyncOutcomeDto {
   synced?: boolean;
   syncStatus?: string;
@@ -79,6 +86,49 @@ export async function fetchHertzBeatCapabilities(signal?: AbortSignal): Promise<
   } catch {
     return { ...EMPTY_HERTZBEAT_CAPABILITIES };
   }
+}
+
+function parseUnclaimedKindCount(raw: unknown): HertzBeatUnclaimedKindCount | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as { total?: unknown; paused?: unknown };
+  if (
+    typeof rec.total !== 'number' || !Number.isInteger(rec.total) || rec.total < 0
+    || typeof rec.paused !== 'number' || !Number.isInteger(rec.paused) || rec.paused < 0
+  ) {
+    return null;
+  }
+  return { total: rec.total, paused: rec.paused };
+}
+
+export async function fetchHertzBeatUnclaimedCounts(signal?: AbortSignal): Promise<HertzBeatUnclaimedCounts | null> {
+  try {
+    const response = await authFetch('/api/monitoring/hertzbeat/unclaimed/counts', {
+      signal: signal ?? (typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(5000) : undefined),
+    });
+    if (!response.ok) return null;
+    const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const counts: HertzBeatUnclaimedCounts = {};
+    let hasAny = false;
+    for (const kind of ['instance', 'server', 'network-device'] as const) {
+      const parsed = parseUnclaimedKindCount(body[kind]);
+      if (parsed) {
+        counts[kind] = parsed;
+        hasAny = true;
+      }
+    }
+    return hasAny ? counts : null;
+  } catch {
+    return null;
+  }
+}
+
+export function formatUnclaimedCountHint(count: HertzBeatUnclaimedKindCount | null | undefined): string {
+  if (!count || count.total <= 0) return '';
+  if (count.paused > 0) {
+    return `有 ${count.total} 个未纳管监控任务（含 ${count.paused} 个已暂停）`;
+  }
+  return `有 ${count.total} 个未纳管监控任务`;
 }
 
 export function hertzbeatSyncBadge(summary?: HertzBeatResourceSummary | null): {

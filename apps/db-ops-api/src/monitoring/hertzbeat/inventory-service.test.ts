@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
-import type { ActorContext } from '../../auth/actor-context.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Pool } from 'mysql2/promise';
+import { auditLogManager } from '../../audit/audit-log.js';
+import type { ActorContext } from '../../auth/actor-context.js';
 import { AsyncKeyMutex, extractMonitorOverrides, InventoryActionError, ManagedInventoryService } from './inventory-service.js';
 
 const adminActor: ActorContext = {
@@ -361,5 +362,423 @@ describe('ManagedInventoryService', () => {
         expect.objectContaining({ field: 'username', monitorId: 77, paramValue: 'snmp-v3-user' }),
       ]),
     }));
+  });
+});
+
+describe('ManagedInventoryService unclaimed counts & deletion (#1194)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const makeActor = (overrides: Partial<ActorContext>): ActorContext => ({
+    ...adminActor,
+    userId: 20,
+    username: 'ops',
+    roles: ['operator'],
+    permissions: [],
+    ...overrides,
+  });
+
+  it('marks hasSlideOwner on listUnclaimed and ignores mismatched/non-allowlist app entries', async () => {
+    const listMonitorsByApp = vi.fn(async (app: string) => {
+      if (app === 'mysql') {
+        return {
+          kind: 'found' as const,
+          data: [
+            { id: 1, app: 'mysql', name: 'm-obj', instance: '10.0.0.1:3306', status: 1, intervals: 60, labels: { slide_owner: 'uuid-1' } },
+            { id: 2, app: 'mysql', name: 'm-arr', instance: '10.0.0.2:3306', status: 0, intervals: 60, labels: [{ name: 'slide_owner', value: 'uuid-2' }] },
+            { id: 3, app: 'mysql', name: 'm-none', instance: '10.0.0.3:3306', status: 1, intervals: 60, labels: { env: 'prod', slide_owner: '  ' } },
+            { id: 4, app: 'website', name: 'web-probe', instance: 'https://example.com', status: 1, intervals: 60 },
+          ],
+        };
+      }
+      return { kind: 'found' as const, data: [] };
+    });
+    const pool = { execute: vi.fn(async () => [[], []]) } as unknown as Pool;
+    const svc = new ManagedInventoryService({
+      resolve: async () => ({ mode: 'db', sourceId: 'hb-1', client: { listMonitorsByApp } } as never),
+      inspectConfigState: async () => 'enabled',
+    }, () => pool);
+
+    const items = await svc.listUnclaimed(adminActor, { includePaused: true });
+    expect(items.map((i) => ({ id: i.monitorId, hasSlideOwner: i.hasSlideOwner }))).toEqual([
+      { id: 1, hasSlideOwner: true },
+      { id: 2, hasSlideOwner: true },
+      { id: 3, hasSlideOwner: false },
+    ]);
+  });
+
+  it('enforces RBAC before resolve and returns only permitted resourceKind counts including paused', async () => {
+    const resolve = vi.fn(async () => ({
+      mode: 'db',
+      sourceId: 'hb-1',
+      client: {
+        listMonitorsByApp: vi.fn(async (app: string) => {
+          const map: Record<string, unknown[]> = {
+            mysql: [
+              { id: 10, app: 'mysql', status: 1 },
+              { id: 11, app: 'mysql', status: 0 },
+              { id: 99, app: 'mysql', status: 1 }, // bound
+              { id: 100, app: 'website', status: 1 }, // non-allowlist leaked by upstream
+            ],
+            postgresql: [{ id: 12, app: 'postgresql', status: 2 }],
+            linux: [{ id: 20, app: 'linux', status: 0 }],
+            huawei_switch: [{ id: 30, app: 'huawei_switch', status: 1 }],
+          };
+          return { kind: 'found' as const, data: map[app] ?? [] };
+        }),
+      },
+    } as never));
+    const pool = {
+      execute: vi.fn(async () => [[{ mid: 99 }], []]),
+    } as unknown as Pool;
+
+    const svc = new ManagedInventoryService({ resolve, inspectConfigState: async () => 'enabled' }, () => pool);
+    await expect(svc.getUnclaimedCounts({ ...adminActor, principalKind: 'service' })).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    await expect(svc.getUnclaimedCounts({ ...adminActor, resourceBoundary: { instanceIds: [1], serverIds: [], networkDeviceIds: [] } })).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    await expect(svc.getUnclaimedCounts(makeActor({ permissions: ['instance:view'] }))).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    await expect(svc.getUnclaimedCounts(makeActor({ permissions: ['admin:*'] }))).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(resolve).not.toHaveBeenCalled();
+
+    const dbOnly = await svc.getUnclaimedCounts(makeActor({ permissions: ['instance:manage'] }));
+    expect(dbOnly).toEqual({ instance: { total: 3, paused: 1 } });
+
+    const srvOnly = await svc.getUnclaimedCounts(makeActor({ permissions: ['servers:manage'] }));
+    expect(srvOnly).toEqual({ server: { total: 1, paused: 1 } });
+
+    const netOnly = await svc.getUnclaimedCounts(makeActor({ permissions: ['network_devices:manage'] }));
+    expect(netOnly).toEqual({ 'network-device': { total: 1, paused: 0 } });
+
+    const all = await svc.getUnclaimedCounts(adminActor);
+    expect(all).toEqual({
+      instance: { total: 3, paused: 1 },
+      server: { total: 1, paused: 1 },
+      'network-device': { total: 1, paused: 0 },
+    });
+  });
+
+  it('never fakes 0 when HertzBeat is disabled, unreadable, auth fails, or upstream is unavailable', async () => {
+    const pool = { execute: vi.fn(async () => [[], []]) } as unknown as Pool;
+    const disabled = new ManagedInventoryService(
+      { resolve: async () => null, inspectConfigState: async () => 'disabled' },
+      () => pool,
+    );
+    await expect(disabled.getUnclaimedCounts(adminActor)).rejects.toMatchObject({ status: 409, code: 'HERTZBEAT_NOT_ENABLED' });
+
+    const cfgErr = new ManagedInventoryService(
+      { resolve: async () => null, inspectConfigState: async () => 'error' },
+      () => pool,
+    );
+    await expect(cfgErr.getUnclaimedCounts(adminActor)).rejects.toMatchObject({ status: 503, code: 'HERTZBEAT_CONFIG_UNAVAILABLE' });
+
+    const noPool = new ManagedInventoryService(
+      { resolve: async () => ({ mode: 'db', sourceId: 'hb-1', client: {} } as never), inspectConfigState: async () => 'enabled' },
+      () => null,
+    );
+    await expect(noPool.getUnclaimedCounts(adminActor)).rejects.toMatchObject({ status: 503, code: 'HERTZBEAT_INVENTORY_UNAVAILABLE' });
+
+    let mode: 'unavail' | 'auth' | 'throw' | 'ok' = 'unavail';
+    const listMonitorsByApp = vi.fn(async (app: string) => {
+      if (mode === 'unavail') return { kind: 'upstream_unavailable' as const, reason: 'TIMEOUT' };
+      if (mode === 'auth') return { kind: 'auth_failed' as const };
+      if (mode === 'throw') throw new Error('ECONNREFUSED');
+      return { kind: 'found' as const, data: app === 'linux' ? [{ id: 5, app: 'linux', status: 1 }] : [] };
+    });
+    const svc = new ManagedInventoryService(
+      { resolve: async () => ({ mode: 'db', sourceId: 'hb-1', client: { listMonitorsByApp } } as never), inspectConfigState: async () => 'enabled' },
+      () => pool,
+    );
+    const srvActor = makeActor({ permissions: ['servers:manage'] });
+    await expect(svc.getUnclaimedCounts(srvActor)).rejects.toMatchObject({ status: 503, code: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' });
+    mode = 'auth';
+    await expect(svc.getUnclaimedCounts(srvActor)).rejects.toMatchObject({ status: 502, code: 'HERTZBEAT_AUTH_FAILED' });
+    mode = 'throw';
+    await expect(svc.getUnclaimedCounts(srvActor)).rejects.toMatchObject({ status: 503, code: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' });
+    // Failed calls must not cache stale or zero counts.
+    mode = 'ok';
+    await expect(svc.getUnclaimedCounts(srvActor)).resolves.toEqual({ server: { total: 1, paused: 0 } });
+  });
+
+  it('caches counts within TTL, expires afterwards, and invalidates on config change, delete, create, and adopt', async () => {
+    vi.spyOn(auditLogManager, 'logConfigChange').mockResolvedValue();
+    let now = 1_000_000;
+    let sourceId = 'hb-1';
+    let onChangeListener: (() => void) | undefined;
+    let linuxMonitors = [{ id: 50, app: 'linux', name: 'srv-50', status: 1 }];
+    const listMonitorsByApp = vi.fn(async (app: string) => ({
+      kind: 'found' as const,
+      data: app === 'linux' ? [...linuxMonitors] : [],
+    }));
+    const client = {
+      listMonitorsByApp,
+      getMonitor: vi.fn(async () => ({ kind: 'found' as const, data: { monitor: { id: 50, app: 'linux', name: 'srv-50' }, params: [] } })),
+      deleteMonitors: vi.fn(async () => {
+        linuxMonitors = [];
+        return { kind: 'found' as const, data: true as const };
+      }),
+      findMonitorByOwnerKey: vi.fn(async () => ({ kind: 'found' as const, data: null })),
+      createMonitor: vi.fn(async () => ({ kind: 'found' as const, data: 60 })),
+    };
+    const conn = {
+      beginTransaction: vi.fn(async () => undefined),
+      execute: vi.fn(async (sql: string) => {
+        if (sql.includes('UNION ALL')) return [[], []];
+        if (sql.includes('INSERT INTO servers')) return [{ insertId: 7 }, []];
+        return [[], []];
+      }),
+      commit: vi.fn(async () => undefined),
+      rollback: vi.fn(async () => undefined),
+      release: vi.fn(),
+    };
+    const pool = {
+      execute: vi.fn(async (sql: string) => {
+        if (sql.includes('SELECT id, hertzbeat_monitor_id FROM servers')) return [[{ id: 7, hertzbeat_monitor_id: 60 }], []];
+        return [[], []];
+      }),
+      getConnection: vi.fn(async () => conn),
+    } as unknown as Pool;
+
+    const svc = new ManagedInventoryService(
+      {
+        resolve: async () => ({ mode: 'db', sourceId, allowedMonitorHosts: ['192.0.2.10'], client } as never),
+        inspectConfigState: async () => 'enabled',
+        onChange: (listener) => { onChangeListener = listener; return () => { onChangeListener = undefined; }; },
+      },
+      () => pool,
+      () => ({}),
+      () => now,
+      { readBoundMonitorIdsStrict: async () => ({ ok: true, ids: new Set() }) },
+    );
+
+    const srvActor = makeActor({ permissions: ['servers:manage'] });
+    expect(await svc.getUnclaimedCounts(srvActor)).toEqual({ server: { total: 1, paused: 0 } });
+    const callsAfterFirst = listMonitorsByApp.mock.calls.length;
+    expect(callsAfterFirst).toBe(3); // linux, ubuntu, centos
+
+    // Within 20s TTL -> cached
+    now += 10_000;
+    expect(await svc.getUnclaimedCounts(srvActor)).toEqual({ server: { total: 1, paused: 0 } });
+    expect(listMonitorsByApp.mock.calls.length).toBe(callsAfterFirst);
+
+    // Admin reuses cached server kind and fetches only instance (4) + network-device (2) = 6 apps
+    expect(await svc.getUnclaimedCounts(adminActor)).toEqual({
+      instance: { total: 0, paused: 0 },
+      server: { total: 1, paused: 0 },
+      'network-device': { total: 0, paused: 0 },
+    });
+    expect(listMonitorsByApp.mock.calls.length).toBe(9);
+    listMonitorsByApp.mockClear();
+
+    // Past 20s TTL -> refetched
+    now += 11_000;
+    await svc.getUnclaimedCounts(srvActor);
+    expect(listMonitorsByApp.mock.calls.length).toBe(3);
+
+    // Config change -> invalidated
+    onChangeListener?.();
+    await svc.getUnclaimedCounts(srvActor);
+    expect(listMonitorsByApp.mock.calls.length).toBe(6);
+
+    // sourceId switch -> invalidated
+    sourceId = 'hb-2';
+    await svc.getUnclaimedCounts(srvActor);
+    expect(listMonitorsByApp.mock.calls.length).toBe(9);
+
+    // deleteUnclaimedMonitor -> invalidated
+    await svc.deleteUnclaimedMonitor(srvActor, 50, '10.1.1.1');
+    expect(await svc.getUnclaimedCounts(srvActor)).toEqual({ server: { total: 0, paused: 0 } });
+    expect(listMonitorsByApp.mock.calls.length).toBe(12);
+
+    // pushCreateOrDedup (create) -> invalidated
+    await (svc as any).pushCreateOrDedup(pool, client, 'server', 7, 's', 'owner-7', 'linux', '192.0.2.10', 22, 60, []);
+    await svc.getUnclaimedCounts(srvActor);
+    expect(listMonitorsByApp.mock.calls.length).toBe(15);
+
+    // deleteServer (deleteRemote: false) -> invalidated
+    await svc.deleteServer(7, { deleteRemote: false }, async () => ({ success: true }));
+    await svc.getUnclaimedCounts(srvActor);
+    expect(listMonitorsByApp.mock.calls.length).toBe(18);
+
+    // adoptMonitor -> invalidated
+    client.getMonitor.mockResolvedValueOnce({
+      kind: 'found',
+      data: {
+        monitor: { id: 51, app: 'linux', name: 'srv-51', instance: '192.0.2.10:22', status: 1, intervals: 60 },
+        params: [{ field: 'host', paramValue: '192.0.2.10' }, { field: 'port', paramValue: '22' }],
+      },
+    } as never);
+    await svc.adoptMonitor(adminActor, { monitorId: 51, mode: 'create', resourceKind: 'server', name: 'srv-51' });
+    await svc.getUnclaimedCounts(srvActor);
+    expect(listMonitorsByApp.mock.calls.length).toBe(21);
+  });
+
+  it('does not repopulate cache from an in-flight getUnclaimedCounts after invalidation', async () => {
+    let releaseFirst!: () => void;
+    let firstCall = true;
+    const listMonitorsByApp = vi.fn(async (app: string) => {
+      if (app === 'linux' && firstCall) {
+        firstCall = false;
+        await new Promise<void>((r) => { releaseFirst = r; });
+        return { kind: 'found' as const, data: [{ id: 1, app: 'linux', status: 1 }] };
+      }
+      return { kind: 'found' as const, data: [] };
+    });
+    const pool = { execute: vi.fn(async () => [[], []]) } as unknown as Pool;
+    const svc = new ManagedInventoryService(
+      { resolve: async () => ({ mode: 'db', sourceId: 'hb-1', client: { listMonitorsByApp } } as never), inspectConfigState: async () => 'enabled' },
+      () => pool,
+    );
+    const srvActor = makeActor({ permissions: ['servers:manage'] });
+    const pending = svc.getUnclaimedCounts(srvActor);
+    await vi.waitFor(() => expect(releaseFirst).toBeTypeOf('function'));
+    svc.invalidateUnclaimedCountsCache();
+    releaseFirst();
+    await pending;
+    expect(await svc.getUnclaimedCounts(srvActor)).toEqual({ server: { total: 0, paused: 0 } });
+  });
+
+  it('enforces deletion guards in order: auth, allowlist, per-kind perm, 3-table binding, alert rules fail-closed', async () => {
+    const deleteMonitors = vi.fn(async () => ({ kind: 'found' as const, data: true as const }));
+    const getMonitor = vi.fn();
+    let boundHit = false;
+    const executedSql: string[] = [];
+    const pool = {
+      execute: vi.fn(async (sql: string) => {
+        executedSql.push(sql);
+        if (sql.includes('UNION ALL')) return [boundHit ? [{ hit: 1 }] : [], []];
+        return [[], []];
+      }),
+    } as unknown as Pool;
+    const readBoundMonitorIdsStrict = vi.fn(async () => ({ ok: true as const, ids: new Set<number>() }));
+    const resolve = vi.fn(async () => ({ mode: 'db', sourceId: 'hb-prod', client: { getMonitor, deleteMonitors } } as never));
+    const svc = new ManagedInventoryService(
+      { resolve, inspectConfigState: async () => 'enabled' },
+      () => pool,
+      () => ({}),
+      Date.now,
+      { readBoundMonitorIdsStrict },
+    );
+
+    // Pre-resolve checks
+    await expect(svc.deleteUnclaimedMonitor({ ...adminActor, principalKind: 'service' }, 10)).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    await expect(svc.deleteUnclaimedMonitor({ ...adminActor, resourceBoundary: { instanceIds: [1], serverIds: [], networkDeviceIds: [] } }, 10)).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    await expect(svc.deleteUnclaimedMonitor(adminActor, 0)).rejects.toMatchObject({ status: 400, code: 'MONITOR_ID_INVALID' });
+    await expect(svc.deleteUnclaimedMonitor(makeActor({ permissions: ['instance:view'] }), 10)).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(resolve).not.toHaveBeenCalled();
+
+    // Not found
+    getMonitor.mockResolvedValueOnce({ kind: 'not_found' });
+    await expect(svc.deleteUnclaimedMonitor(adminActor, 10)).rejects.toMatchObject({ status: 404, code: 'MONITOR_NOT_FOUND' });
+
+    // Non-allowlist apps (website, api, redis)
+    for (const app of ['website', 'api', 'redis']) {
+      getMonitor.mockResolvedValueOnce({ kind: 'found', data: { monitor: { id: 10, app, name: 'x' }, params: [] } });
+      await expect(svc.deleteUnclaimedMonitor(adminActor, 10)).rejects.toMatchObject({ status: 409, code: 'HERTZBEAT_APP_NOT_DELETABLE' });
+    }
+    expect(executedSql).toHaveLength(0);
+
+    // Cross-kind manage permission mismatch
+    getMonitor.mockResolvedValueOnce({ kind: 'found', data: { monitor: { id: 10, app: 'mysql', name: 'db' }, params: [] } });
+    await expect(svc.deleteUnclaimedMonitor(makeActor({ permissions: ['servers:manage'] }), 10)).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(executedSql).toHaveLength(0);
+
+    // Bound in any of the 3 tables (lifecycle_state <> 'deleted')
+    boundHit = true;
+    getMonitor.mockResolvedValueOnce({ kind: 'found', data: { monitor: { id: 10, app: 'mysql', name: 'db' }, params: [] } });
+    await expect(svc.deleteUnclaimedMonitor(makeActor({ permissions: ['instance:manage'] }), 10)).rejects.toMatchObject({ status: 409, code: 'MONITOR_ALREADY_BOUND' });
+    expect(executedSql[0]).toContain('database_instances');
+    expect(executedSql[0]).toContain('servers');
+    expect(executedSql[0]).toContain('network_devices');
+    expect(executedSql[0]).toContain("lifecycle_state <> 'deleted'");
+    expect(readBoundMonitorIdsStrict).not.toHaveBeenCalled();
+
+    // Alert rule bound / unavailable / invalid (fail-closed 409)
+    boundHit = false;
+    getMonitor.mockResolvedValue({ kind: 'found', data: { monitor: { id: 10, app: 'mysql', name: 'db' }, params: [] } });
+    readBoundMonitorIdsStrict.mockResolvedValueOnce({ ok: true, ids: new Set([10]) });
+    await expect(svc.deleteUnclaimedMonitor(adminActor, 10)).rejects.toMatchObject({ status: 409, code: 'HERTZBEAT_ALERT_RULE_BOUND' });
+
+    readBoundMonitorIdsStrict.mockResolvedValueOnce({ ok: false, reason: 'unavailable' } as never);
+    await expect(svc.deleteUnclaimedMonitor(adminActor, 10)).rejects.toMatchObject({ status: 409, code: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' });
+
+    readBoundMonitorIdsStrict.mockResolvedValueOnce({ ok: false, reason: 'invalid' } as never);
+    await expect(svc.deleteUnclaimedMonitor(adminActor, 10)).rejects.toMatchObject({ status: 409, code: 'HERTZBEAT_ALERT_RULE_CONFIG_INVALID' });
+
+    expect(deleteMonitors).not.toHaveBeenCalled();
+  });
+
+  it('writes audit log without credentials and serializes concurrent deletion on monitor:${id}', async () => {
+    const auditSpy = vi.spyOn(auditLogManager, 'logConfigChange').mockResolvedValue();
+    let releaseDelete!: () => void;
+    let exists = true;
+    const getMonitor = vi.fn(async () => {
+      if (!exists) return { kind: 'not_found' as const };
+      return {
+        kind: 'found' as const,
+        data: {
+          monitor: {
+            id: 77,
+            app: 'huawei_switch',
+            name: 'orphan-sw',
+            labels: { slide_owner: 'owner-secret-uuid' },
+          },
+          params: [
+            { field: 'community', paramValue: 'super-secret-community' },
+            { field: 'authPassphrase', paramValue: 'super-secret-auth' },
+            { field: 'privPassphrase', paramValue: 'super-secret-priv' },
+          ],
+        },
+      };
+    });
+    const deleteMonitors = vi.fn(async () => {
+      await new Promise<void>((r) => { releaseDelete = r; });
+      exists = false;
+      return { kind: 'found' as const, data: true as const };
+    });
+    const pool = { execute: vi.fn(async () => [[], []]) } as unknown as Pool;
+    const svc = new ManagedInventoryService(
+      { resolve: async () => ({ mode: 'db', sourceId: 'hb-main', client: { getMonitor, deleteMonitors } } as never), inspectConfigState: async () => 'enabled' },
+      () => pool,
+      () => ({}),
+      Date.now,
+      { readBoundMonitorIdsStrict: async () => ({ ok: true, ids: new Set() }) },
+    );
+
+    const netActor = makeActor({ userId: 42, username: 'netops', permissions: ['network_devices:manage'] });
+    const first = svc.deleteUnclaimedMonitor(netActor, 77, '192.0.2.55');
+    await vi.waitFor(() => expect(releaseDelete).toBeTypeOf('function'));
+
+    // Second concurrent delete must wait behind mutex monitor:77.
+    const second = svc.deleteUnclaimedMonitor(netActor, 77, '192.0.2.56');
+    await Promise.resolve();
+    expect(getMonitor).toHaveBeenCalledTimes(1);
+
+    releaseDelete();
+    await expect(first).resolves.toEqual({ deleted: true, monitorId: 77, app: 'huawei_switch', resourceKind: 'network-device' });
+    await expect(second).rejects.toMatchObject({ status: 404, code: 'MONITOR_NOT_FOUND' });
+    expect(deleteMonitors).toHaveBeenCalledTimes(1);
+    expect(deleteMonitors).toHaveBeenCalledWith([77]);
+
+    expect(auditSpy).toHaveBeenCalledTimes(1);
+    const entry = auditSpy.mock.calls[0][0];
+    expect(entry).toMatchObject({
+      userId: '42',
+      username: 'netops',
+      configKey: 'hertzbeat.unclaimed.delete.network-device',
+      oldValue: null,
+      newValue: {
+        monitorId: 77,
+        app: 'huawei_switch',
+        name: 'orphan-sw',
+        sourceId: 'hb-main',
+        resourceKind: 'network-device',
+      },
+      clientIp: '192.0.2.55',
+    });
+    const serialized = JSON.stringify(entry);
+    expect(serialized).not.toContain('super-secret-community');
+    expect(serialized).not.toContain('super-secret-auth');
+    expect(serialized).not.toContain('super-secret-priv');
+    expect(serialized).not.toContain('owner-secret-uuid');
   });
 });

@@ -28,12 +28,15 @@ import {
   describeSyncToast,
   EMPTY_HERTZBEAT_CAPABILITIES,
   fetchHertzBeatCapabilities,
+  fetchHertzBeatUnclaimedCounts,
   formatHertzBeatSyncError,
+  formatUnclaimedCountHint,
   hertzbeatSyncBadge,
   isHertzBeatBound,
   validateMonitorOverrides,
   type HertzBeatCapabilitiesState,
   type HertzBeatSyncOutcomeDto,
+  type HertzBeatUnclaimedKindCount,
 } from "../components/hertzbeat-resource-helpers.js";
 import { SERVER_ENVIRONMENT_OPTIONS } from './server-environment.js';
 
@@ -306,6 +309,7 @@ export class ServersPage extends LitElement {
   @state() private metricsLoading = false;
   @state() private canManageServerEditor = false;
   @state() private hertzbeatCapabilities: HertzBeatCapabilitiesState = { ...EMPTY_HERTZBEAT_CAPABILITIES };
+  @state() private unclaimedCount: HertzBeatUnclaimedKindCount | null = null;
   @state() private showAdoptDialog = false;
   @state() private monitorInterval = '60';
   @state() private monitorHost = '';
@@ -320,10 +324,14 @@ export class ServersPage extends LitElement {
     this.renderRoot.querySelector<ResourceMetricsTable>('resource-metrics-table')?.openColumnSettings();
   }
 
+  private unclaimedCountRequest = 0;
+
   private readonly listAccessChanged = (event: Event) => {
     this.inventoryRequest++;
     this.editorRequest++;
+    this.unclaimedCountRequest++;
     this._servers = [];
+    this.unclaimedCount = null;
     this.metricsLoading = false;
     this.canManageServerEditor = false;
     if (this._editingId !== null) {
@@ -348,6 +356,7 @@ export class ServersPage extends LitElement {
   override disconnectedCallback() {
     this.inventoryRequest++;
     this.editorRequest++;
+    this.unclaimedCountRequest++;
     window.removeEventListener('slide-permissions-loaded', this.listAccessChanged);
     window.removeEventListener('slide-session-expired', this.listAccessChanged);
     super.disconnectedCallback();
@@ -358,6 +367,17 @@ export class ServersPage extends LitElement {
   }
 
   async refreshReadData() { await this._loadServers(true); }
+
+  private async _refreshUnclaimedCount() {
+    const request = ++this.unclaimedCountRequest;
+    if (!this.hertzbeatCapabilities.managedInventory || !this.canManageServerEditor) {
+      this.unclaimedCount = null;
+      return;
+    }
+    const counts = await fetchHertzBeatUnclaimedCounts();
+    if (request !== this.unclaimedCountRequest || !this.isConnected) return;
+    this.unclaimedCount = counts?.server ?? null;
+  }
 
   private async _loadServers(background = false) {
     const request = ++this.inventoryRequest;
@@ -389,6 +409,20 @@ export class ServersPage extends LitElement {
       const capabilities = await fetchHertzBeatCapabilities();
       if (request !== this.inventoryRequest) return;
       this.hertzbeatCapabilities = capabilities;
+      if (capabilities.managedInventory) {
+        void management.then(allowed => {
+          if (request !== this.inventoryRequest || !this.isConnected) return;
+          if (allowed) {
+            void this._refreshUnclaimedCount();
+          } else {
+            this.unclaimedCountRequest++;
+            this.unclaimedCount = null;
+          }
+        });
+      } else {
+        this.unclaimedCountRequest++;
+        this.unclaimedCount = null;
+      }
       const url = new URL(location.href), editId = Number(url.searchParams.get('edit'));
       const edit = this._servers.find(server => server.id === editId);
       if (url.searchParams.has('edit') && !this._showDialog) {
@@ -404,6 +438,8 @@ export class ServersPage extends LitElement {
     } catch {
       if (request !== this.inventoryRequest) return;
       this._servers = [];
+      this.unclaimedCountRequest++;
+      this.unclaimedCount = null;
       this.inventoryError = failure;
     } finally {
       if (request === this.inventoryRequest) this._loading = false;
@@ -822,11 +858,7 @@ export class ServersPage extends LitElement {
                 <button aria-busy=${String(this._loading || this.metricsLoading)} class="btn btn-refresh resource-action resource-action--refresh" type="button" .disabled=${this._loading || this.metricsLoading} @click=${this._loadServers}>
                    刷新
                 </button>
-                ${this.hertzbeatCapabilities.managedInventory && this.canManageServerEditor ? html`
-                  <button class="btn resource-action" type="button" @click=${() => { this.showAdoptDialog = true; }}>
-                    ${icons['download']} 从 HertzBeat 导入
-                  </button>
-                ` : nothing}
+                ${this._renderImportButton()}
                 <button class="btn-primary resource-action resource-action--add" type="button" .disabled=${!this.canManageServerEditor} title=${this.canManageServerEditor ? '添加服务器' : '需要服务器管理权限'} @click=${() => this.canManageServerEditor && this._openAddDialog()}>
                   ${icons['plus']} 添加服务器
                 </button>
@@ -896,11 +928,7 @@ export class ServersPage extends LitElement {
               <button aria-busy=${String(this._loading || this.metricsLoading)} class="btn btn-refresh resource-action resource-action--refresh" type="button" .disabled=${this._loading || this.metricsLoading} @click=${this._loadServers}>
                  刷新
               </button>
-              ${this.hertzbeatCapabilities.managedInventory && this.canManageServerEditor ? html`
-                <button class="btn resource-action" type="button" @click=${() => { this.showAdoptDialog = true; }}>
-                  ${icons['download']} 从 HertzBeat 导入
-                </button>
-              ` : nothing}
+              ${this._renderImportButton()}
               <button class="btn-primary resource-action resource-action--add" type="button" .disabled=${!this.canManageServerEditor} title=${this.canManageServerEditor ? '添加服务器' : '需要服务器管理权限'} @click=${() => this.canManageServerEditor && this._openAddDialog()}>
                 ${icons['plus']} 添加服务器
               </button>
@@ -927,6 +955,23 @@ export class ServersPage extends LitElement {
     `;
   }
 
+  private _renderImportButton() {
+    if (!this.hertzbeatCapabilities.managedInventory || !this.canManageServerEditor) return nothing;
+    return html`
+      <button
+        class="btn resource-action"
+        type="button"
+        title=${formatUnclaimedCountHint(this.unclaimedCount) || nothing}
+        @click=${() => { this.showAdoptDialog = true; }}
+      >
+        ${icons['download']} 从 HertzBeat 导入
+        ${this.unclaimedCount && this.unclaimedCount.total > 0
+          ? html`<app-badge class="resource-action-badge" variant="info">${this.unclaimedCount.total}</app-badge>`
+          : nothing}
+      </button>
+    `;
+  }
+
   private _renderAdoptDialog() {
     return html`
       <hertzbeat-adopt-dialog
@@ -941,6 +986,7 @@ export class ServersPage extends LitElement {
         }))}
         @close=${() => { this.showAdoptDialog = false; }}
         @adopted=${() => void this._loadServers()}
+        @unclaimed-deleted=${() => void this._refreshUnclaimedCount()}
       ></hertzbeat-adopt-dialog>
     `;
   }

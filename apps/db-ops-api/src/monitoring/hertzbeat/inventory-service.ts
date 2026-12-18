@@ -35,8 +35,6 @@ import {
   formatMonitorInstance,
   isAllowedHertzBeatApp,
   isDatabaseApp,
-  isNetworkApp,
-  isServerApp,
   MAX_MONITOR_INSTANCE_LENGTH,
   mergeMonitorParams,
   parseCollectionInterval,
@@ -111,8 +109,26 @@ export interface UnclaimedMonitorItem {
   instance: string;
   status: number;
   intervals: number;
+  hasSlideOwner?: boolean;
   candidates: Array<{ id: number; name: string; host: string; port: number }>;
 }
+
+export interface UnclaimedKindCount {
+  total: number;
+  paused: number;
+}
+
+export type UnclaimedCounts = Partial<Record<HertzBeatResourceKind, UnclaimedKindCount>>;
+
+export interface DeleteUnclaimedOutcome {
+  deleted: true;
+  monitorId: number;
+  app: HertzBeatMetricApp;
+  resourceKind: HertzBeatResourceKind;
+}
+
+const UNCLAIMED_COUNTS_CACHE_TTL_MS = 20_000;
+const ALL_RESOURCE_KINDS: readonly HertzBeatResourceKind[] = ['instance', 'server', 'network-device'] as const;
 
 export class InventoryActionError extends Error {
   constructor(readonly status: number, readonly code: string, readonly extra?: Record<string, unknown>) {
@@ -165,6 +181,23 @@ function isRoleAdmin(actor: ActorContext): boolean {
 
 function isPositiveInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function hasAnySlideOwnerLabel(labels: unknown): boolean {
+  if (!labels) return false;
+  if (Array.isArray(labels)) {
+    return labels.some((entry) => {
+      if (!entry || typeof entry !== 'object') return false;
+      const rec = entry as { name?: unknown; key?: unknown; value?: unknown };
+      const isOwner = rec.name === 'slide_owner' || rec.key === 'slide_owner';
+      return isOwner && typeof rec.value === 'string' && rec.value.trim().length > 0;
+    });
+  }
+  if (typeof labels === 'object') {
+    const val = (labels as Record<string, unknown>).slide_owner;
+    return typeof val === 'string' && val.trim().length > 0;
+  }
+  return false;
 }
 
 function sanitizeErrorCode(code: string): string {
@@ -245,14 +278,28 @@ export function extractMonitorOverrides(body: Record<string, unknown> | null | u
 
 export class ManagedInventoryService {
   readonly mutex = new AsyncKeyMutex();
+  private unclaimedCountsGeneration = 0;
+  private unclaimedCountsSourceId: string | null = null;
+  private readonly unclaimedCountsCache = new Map<HertzBeatResourceKind, { count: UnclaimedKindCount; expiresAt: number }>();
 
   constructor(
-    private readonly runtimeManager: Pick<HertzBeatRuntimeManager, 'resolve' | 'inspectConfigState'> = hertzBeatRuntime,
+    private readonly runtimeManager: Pick<HertzBeatRuntimeManager, 'resolve' | 'inspectConfigState'>
+      & Partial<Pick<HertzBeatRuntimeManager, 'onChange'>> = hertzBeatRuntime,
     private readonly poolProvider: () => Pool | null = () => dbConnection.getPool(),
     private readonly envProvider: () => NodeJS.ProcessEnv = () => process.env,
     private readonly now: () => number = Date.now,
     private readonly alertRuleBindings: Pick<AlertRuleBindingsService, 'readBoundMonitorIdsStrict'> = alertRuleBindingsService,
-  ) {}
+  ) {
+    this.runtimeManager.onChange?.(() => {
+      this.invalidateUnclaimedCountsCache();
+    });
+  }
+
+  invalidateUnclaimedCountsCache(): void {
+    this.unclaimedCountsGeneration += 1;
+    this.unclaimedCountsSourceId = null;
+    this.unclaimedCountsCache.clear();
+  }
 
   private requirePool(): Pool {
     const pool = this.poolProvider();
@@ -431,6 +478,7 @@ export class ManagedInventoryService {
         return { synced: false, syncStatus: 'sync_failed', warning: code };
       }
       monitorId = created.data;
+      this.invalidateUnclaimedCountsCache();
     }
 
     const boundAtMs = Math.max(1, this.now() - 60_000);
@@ -446,6 +494,7 @@ export class ManagedInventoryService {
       await this.setSyncColumns(pool, kind, id, { syncStatus: 'sync_failed', lastError: 'MONITOR_ID_CONFLICT' });
       return { synced: false, syncStatus: 'sync_failed', warning: 'MONITOR_ID_CONFLICT' };
     }
+    this.invalidateUnclaimedCountsCache();
     return { synced: true, syncStatus: 'synced', monitorId };
   }
 
@@ -1014,6 +1063,7 @@ export class ManagedInventoryService {
       if (forceLocal) return { ok: true, deletedRemote: false };
       return { ok: false, statusCode: 409, error: 'HERTZBEAT_REMOTE_DELETE_FAILED', forceLocalAllowed: true };
     }
+    this.invalidateUnclaimedCountsCache();
     return { ok: true, deletedRemote: true };
   }
 
@@ -1047,6 +1097,7 @@ export class ManagedInventoryService {
             await this.setSyncColumns(pool, 'instance', id, {
               monitorId: null, app: null, syncStatus: 'none', ownerKey: null, boundAtMs: null, lastError: null,
             });
+            this.invalidateUnclaimedCountsCache();
           } else {
             // Run remote delete OUTSIDE instanceRemovalService's 5000ms cleanupDeadline.
             const remote = await this.removeRemoteMonitorIfNeeded(pool, monitorId, options);
@@ -1063,6 +1114,9 @@ export class ManagedInventoryService {
           }
         }
         const res = await deleteLocal(id);
+        if (res.success && monitorId !== null) {
+          this.invalidateUnclaimedCountsCache();
+        }
         return {
           success: res.success,
           statusCode: res.statusCode,
@@ -1123,6 +1177,9 @@ export class ManagedInventoryService {
           const statusCode = res.error === 'SERVER_HAS_INSTANCE_RELATIONS' || res.error === SERVER_HAS_HISTORICAL_REPORTS ? 409 : 400;
           return { success: false, statusCode, error: res.error };
         }
+        if (monitorId !== null) {
+          this.invalidateUnclaimedCountsCache();
+        }
         return { success: true };
       });
       if (outcome !== 'retry') return outcome;
@@ -1170,6 +1227,9 @@ export class ManagedInventoryService {
           }
           const statusCode = res.error === '网络设备不存在' ? 404 : res.error === 'NETWORK_DEVICE_HAS_RELATIONS' ? 409 : 400;
           return { success: false, statusCode, error: res.error };
+        }
+        if (monitorId !== null) {
+          this.invalidateUnclaimedCountsCache();
         }
         return { success: true };
       });
@@ -1223,22 +1283,47 @@ export class ManagedInventoryService {
     return rows.length > 0;
   }
 
-  async listUnclaimed(actor: ActorContext, options: { includePaused?: boolean } = {}): Promise<UnclaimedMonitorItem[]> {
-    this.assertHumanUnboundedActor(actor);
+  private canManageKind(actor: ActorContext, kind: HertzBeatResourceKind): boolean {
+    if (isRoleAdmin(actor)) return true;
     const perms = new Set(actor.permissions);
-    const isAdmin = isRoleAdmin(actor);
-    const allowDb = isAdmin || (hasPermission(perms, 'instance:create') && hasPermission(perms, 'instance:manage'));
-    const allowSrv = isAdmin || hasPermission(perms, 'servers:manage');
-    const allowNet = isAdmin || hasPermission(perms, 'network_devices:manage');
+    if (kind === 'instance') return hasPermission(perms, 'instance:manage');
+    if (kind === 'server') return hasPermission(perms, 'servers:manage');
+    return hasPermission(perms, 'network_devices:manage');
+  }
 
-    const apps = ALLOWED_HERTZBEAT_APPS.filter((app) =>
-      (isDatabaseApp(app) && allowDb) || (isServerApp(app) && allowSrv) || (isNetworkApp(app) && allowNet),
-    );
-    if (!apps.length) throw new InventoryActionError(403, 'FORBIDDEN');
+  private manageableKinds(actor: ActorContext): HertzBeatResourceKind[] {
+    return ALL_RESOURCE_KINDS.filter((kind) => this.canManageKind(actor, kind));
+  }
 
-    const runtime = await this.resolveDbRuntime();
-    if (!runtime) throw new InventoryActionError(409, 'HERTZBEAT_NOT_ENABLED');
-    const pool = this.requirePool();
+  private async resolveEnabledDbRuntime(): Promise<ActiveHertzBeatRuntime & { client: HertzBeatClient }> {
+    let runtime: (ActiveHertzBeatRuntime & { client: HertzBeatClient }) | null;
+    try {
+      runtime = await this.resolveDbRuntime();
+    } catch {
+      this.invalidateUnclaimedCountsCache();
+      throw new InventoryActionError(503, 'HERTZBEAT_CONFIG_UNAVAILABLE');
+    }
+    if (!runtime) {
+      this.invalidateUnclaimedCountsCache();
+      const state = await this.runtimeManager.inspectConfigState().catch(() => 'error' as const);
+      if (state === 'error') throw new InventoryActionError(503, 'HERTZBEAT_CONFIG_UNAVAILABLE');
+      throw new InventoryActionError(409, 'HERTZBEAT_NOT_ENABLED');
+    }
+    return runtime;
+  }
+
+  private async listUnclaimedForKinds(
+    actor: ActorContext,
+    runtime: ActiveHertzBeatRuntime & { client: HertzBeatClient },
+    pool: Pool,
+    kinds: readonly HertzBeatResourceKind[],
+    options: { includePaused: boolean; includeCandidates: boolean; normalizeUpstreamError: boolean },
+  ): Promise<UnclaimedMonitorItem[]> {
+    const kindSet = new Set(kinds);
+    const allowDb = kindSet.has('instance');
+    const allowSrv = kindSet.has('server');
+    const allowNet = kindSet.has('network-device');
+    const apps = ALLOWED_HERTZBEAT_APPS.filter((app) => kindSet.has(appResourceKind(app)));
 
     const [boundRows] = await pool.execute<RowDataPacket[]>(
       `SELECT hertzbeat_monitor_id AS mid FROM database_instances WHERE hertzbeat_monitor_id IS NOT NULL AND lifecycle_state <> 'deleted'
@@ -1249,37 +1334,53 @@ export class ManagedInventoryService {
     );
     const boundIds = new Set(boundRows.map((r) => Number(r.mid)));
 
-    const [dbRows, srvRows, netRows] = await Promise.all([
-      allowDb ? pool.execute<RowDataPacket[]>(
-        "SELECT id, name, host, port FROM database_instances WHERE lifecycle_state = 'available' AND hertzbeat_monitor_id IS NULL",
-      ).then(([r]) => r) : Promise.resolve([]),
-      allowSrv ? pool.execute<RowDataPacket[]>(
-        "SELECT id, COALESCE(label, host) AS name, host, port FROM servers WHERE lifecycle_state = 'available' AND hertzbeat_monitor_id IS NULL",
-      ).then(([r]) => r) : Promise.resolve([]),
-      allowNet ? pool.execute<RowDataPacket[]>(
-        "SELECT id, name, host, snmp_port AS port FROM network_devices WHERE lifecycle_state = 'available' AND hertzbeat_monitor_id IS NULL",
-      ).then(([r]) => r) : Promise.resolve([]),
-    ]);
+    const [dbRows, srvRows, netRows] = options.includeCandidates
+      ? await Promise.all([
+          allowDb ? pool.execute<RowDataPacket[]>(
+            "SELECT id, name, host, port FROM database_instances WHERE lifecycle_state = 'available' AND hertzbeat_monitor_id IS NULL",
+          ).then(([r]) => r) : Promise.resolve([]),
+          allowSrv ? pool.execute<RowDataPacket[]>(
+            "SELECT id, COALESCE(label, host) AS name, host, port FROM servers WHERE lifecycle_state = 'available' AND hertzbeat_monitor_id IS NULL",
+          ).then(([r]) => r) : Promise.resolve([]),
+          allowNet ? pool.execute<RowDataPacket[]>(
+            "SELECT id, name, host, snmp_port AS port FROM network_devices WHERE lifecycle_state = 'available' AND hertzbeat_monitor_id IS NULL",
+          ).then(([r]) => r) : Promise.resolve([]),
+        ])
+      : [[], [], []] as [RowDataPacket[], RowDataPacket[], RowDataPacket[]];
 
     const items: UnclaimedMonitorItem[] = [];
     for (const app of apps) {
-      const listed = await runtime.client.listMonitorsByApp(app);
+      let listed: Awaited<ReturnType<HertzBeatClient['listMonitorsByApp']>>;
+      try {
+        listed = await runtime.client.listMonitorsByApp(app);
+      } catch {
+        if (options.normalizeUpstreamError) {
+          throw new InventoryActionError(503, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+        }
+        throw new InventoryActionError(502, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+      }
       if (listed.kind !== 'found') {
+        if (options.normalizeUpstreamError) {
+          if (listed.kind === 'auth_failed') throw new InventoryActionError(502, 'HERTZBEAT_AUTH_FAILED');
+          throw new InventoryActionError(503, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+        }
         throw new InventoryActionError(502, resultErrorCode(listed));
       }
       const kind = appResourceKind(app);
       for (const m of listed.data) {
-        if (!isPositiveInt(m.id) || boundIds.has(m.id)) continue;
+        if (!m || !isPositiveInt(m.id) || boundIds.has(m.id)) continue;
+        if (typeof m.app === 'string' && m.app !== app) continue;
         const status = typeof m.status === 'number' ? m.status : 0;
         if (!options.includePaused && status === 0) continue;
         const instance = typeof m.instance === 'string' ? m.instance : '';
-        const poolRows = kind === 'instance' ? dbRows : kind === 'server' ? srvRows : netRows;
-        const candidates = poolRows
-          .filter((r) => {
-            if (kind === 'instance' && !hasInstanceAccess(actor, Number(r.id), 'read-write')) return false;
-            return formatMonitorInstance(String(r.host), Number(r.port)) === instance;
-          })
-          .map((r) => ({ id: Number(r.id), name: String(r.name), host: String(r.host), port: Number(r.port) }));
+        const candidates = options.includeCandidates
+          ? (kind === 'instance' ? dbRows : kind === 'server' ? srvRows : netRows)
+              .filter((r) => {
+                if (kind === 'instance' && !hasInstanceAccess(actor, Number(r.id), 'read-write')) return false;
+                return formatMonitorInstance(String(r.host), Number(r.port)) === instance;
+              })
+              .map((r) => ({ id: Number(r.id), name: String(r.name), host: String(r.host), port: Number(r.port) }))
+          : [];
         items.push({
           monitorId: m.id,
           app,
@@ -1288,11 +1389,190 @@ export class ManagedInventoryService {
           instance,
           status,
           intervals: typeof m.intervals === 'number' ? m.intervals : DEFAULT_COLLECTION_INTERVAL,
+          hasSlideOwner: hasAnySlideOwnerLabel(m.labels),
           candidates,
         });
       }
     }
     return items.sort((a, b) => a.monitorId - b.monitorId);
+  }
+
+  async listUnclaimed(actor: ActorContext, options: { includePaused?: boolean } = {}): Promise<UnclaimedMonitorItem[]> {
+    this.assertHumanUnboundedActor(actor);
+    const perms = new Set(actor.permissions);
+    const isAdmin = isRoleAdmin(actor);
+    const kinds: HertzBeatResourceKind[] = [];
+    if (isAdmin || (hasPermission(perms, 'instance:create') && hasPermission(perms, 'instance:manage'))) {
+      kinds.push('instance');
+    }
+    if (isAdmin || hasPermission(perms, 'servers:manage')) kinds.push('server');
+    if (isAdmin || hasPermission(perms, 'network_devices:manage')) kinds.push('network-device');
+    if (!kinds.length) throw new InventoryActionError(403, 'FORBIDDEN');
+
+    const runtime = await this.resolveDbRuntime();
+    if (!runtime) throw new InventoryActionError(409, 'HERTZBEAT_NOT_ENABLED');
+    const pool = this.requirePool();
+
+    return this.listUnclaimedForKinds(actor, runtime, pool, kinds, {
+      includePaused: Boolean(options.includePaused),
+      includeCandidates: true,
+      normalizeUpstreamError: false,
+    });
+  }
+
+  async getUnclaimedCounts(actor: ActorContext): Promise<UnclaimedCounts> {
+    this.assertHumanUnboundedActor(actor);
+    const kinds = this.manageableKinds(actor);
+    if (!kinds.length) throw new InventoryActionError(403, 'FORBIDDEN');
+
+    const runtime = await this.resolveEnabledDbRuntime();
+    const pool = this.poolProvider();
+    if (!pool) throw new InventoryActionError(503, 'HERTZBEAT_INVENTORY_UNAVAILABLE');
+
+    const sourceId = runtime.sourceId ?? '';
+    if (this.unclaimedCountsSourceId !== sourceId) {
+      this.unclaimedCountsCache.clear();
+      this.unclaimedCountsSourceId = sourceId;
+    }
+
+    const now = this.now();
+    const result: UnclaimedCounts = {};
+    const missingKinds: HertzBeatResourceKind[] = [];
+    for (const kind of kinds) {
+      const cached = this.unclaimedCountsCache.get(kind);
+      if (cached && cached.expiresAt > now) {
+        result[kind] = { ...cached.count };
+      } else {
+        missingKinds.push(kind);
+      }
+    }
+    if (!missingKinds.length) return result;
+
+    const generation = this.unclaimedCountsGeneration;
+    const items = await this.listUnclaimedForKinds(actor, runtime, pool, missingKinds, {
+      includePaused: true,
+      includeCandidates: false,
+      normalizeUpstreamError: true,
+    });
+    const fresh = new Map<HertzBeatResourceKind, UnclaimedKindCount>();
+    for (const kind of missingKinds) {
+      fresh.set(kind, { total: 0, paused: 0 });
+    }
+    for (const item of items) {
+      const entry = fresh.get(item.resourceKind);
+      if (!entry) continue;
+      entry.total += 1;
+      if (item.status === 0) entry.paused += 1;
+    }
+
+    const expiresAt = this.now() + UNCLAIMED_COUNTS_CACHE_TTL_MS;
+    const canStore = this.unclaimedCountsGeneration === generation && this.unclaimedCountsSourceId === sourceId;
+    for (const kind of missingKinds) {
+      const count = fresh.get(kind) ?? { total: 0, paused: 0 };
+      if (canStore) {
+        this.unclaimedCountsCache.set(kind, { count: { ...count }, expiresAt });
+      }
+      result[kind] = { ...count };
+    }
+    return result;
+  }
+
+  async deleteUnclaimedMonitor(
+    actor: ActorContext,
+    monitorId: number,
+    clientIp = '127.0.0.1',
+  ): Promise<DeleteUnclaimedOutcome> {
+    this.assertHumanUnboundedActor(actor);
+    if (!isPositiveInt(monitorId)) throw new InventoryActionError(400, 'MONITOR_ID_INVALID');
+    if (this.manageableKinds(actor).length === 0) {
+      throw new InventoryActionError(403, 'FORBIDDEN');
+    }
+
+    const runtime = await this.resolveEnabledDbRuntime();
+    const pool = this.poolProvider();
+    if (!pool) throw new InventoryActionError(503, 'HERTZBEAT_INVENTORY_UNAVAILABLE');
+
+    return this.mutex.runExclusive([`monitor:${monitorId}`], async () => {
+      let detailRes: Awaited<ReturnType<HertzBeatClient['getMonitor']>>;
+      try {
+        detailRes = await runtime.client.getMonitor(monitorId);
+      } catch {
+        throw new InventoryActionError(503, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+      }
+      if (detailRes.kind === 'not_found') throw new InventoryActionError(404, 'MONITOR_NOT_FOUND');
+      if (detailRes.kind === 'auth_failed') throw new InventoryActionError(502, 'HERTZBEAT_AUTH_FAILED');
+      if (detailRes.kind !== 'found') throw new InventoryActionError(503, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+
+      const monitor = detailRes.data.monitor;
+      if (!isAllowedHertzBeatApp(monitor.app)) {
+        throw new InventoryActionError(409, 'HERTZBEAT_APP_NOT_DELETABLE');
+      }
+      const resourceKind = appResourceKind(monitor.app);
+      if (!this.canManageKind(actor, resourceKind)) {
+        throw new InventoryActionError(403, 'FORBIDDEN');
+      }
+
+      if (await this.isMonitorBoundAnywhere(pool, monitorId)) {
+        throw new InventoryActionError(409, 'MONITOR_ALREADY_BOUND');
+      }
+
+      const boundRuleMonitors = await this.alertRuleBindings.readBoundMonitorIdsStrict(
+        pool as unknown as HertzBeatConfigExecutor,
+        this.envProvider(),
+      );
+      if (!boundRuleMonitors.ok) {
+        if (boundRuleMonitors.reason === 'unavailable') {
+          throw new InventoryActionError(409, 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE');
+        }
+        throw new InventoryActionError(409, 'HERTZBEAT_ALERT_RULE_CONFIG_INVALID');
+      }
+      if (boundRuleMonitors.ids.has(monitorId)) {
+        throw new InventoryActionError(409, 'HERTZBEAT_ALERT_RULE_BOUND');
+      }
+
+      let deleted: Awaited<ReturnType<HertzBeatClient['deleteMonitors']>>;
+      try {
+        deleted = await runtime.client.deleteMonitors([monitorId]);
+      } catch {
+        this.invalidateUnclaimedCountsCache();
+        throw new InventoryActionError(503, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+      }
+      if (deleted.kind === 'auth_failed') {
+        throw new InventoryActionError(502, 'HERTZBEAT_AUTH_FAILED');
+      }
+      if (deleted.kind === 'not_found') {
+        this.invalidateUnclaimedCountsCache();
+        throw new InventoryActionError(404, 'MONITOR_NOT_FOUND');
+      }
+      if (deleted.kind !== 'found') {
+        this.invalidateUnclaimedCountsCache();
+        throw new InventoryActionError(503, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+      }
+
+      this.invalidateUnclaimedCountsCache();
+      const monitorName = typeof monitor.name === 'string' ? monitor.name.slice(0, 200) : '';
+      await auditLogManager.logConfigChange({
+        userId: String(actor.userId),
+        username: actor.username,
+        configKey: `hertzbeat.unclaimed.delete.${resourceKind}`,
+        oldValue: null,
+        newValue: {
+          monitorId,
+          app: monitor.app,
+          name: monitorName,
+          sourceId: runtime.sourceId,
+          resourceKind,
+        },
+        clientIp,
+      }).catch(() => undefined);
+
+      return {
+        deleted: true,
+        monitorId,
+        app: monitor.app,
+        resourceKind,
+      };
+    });
   }
 
   async adoptMonitor(
@@ -1541,6 +1821,7 @@ export class ManagedInventoryService {
         }
 
         await conn.commit();
+        this.invalidateUnclaimedCountsCache();
 
         await auditLogManager.logConfigChange({
           userId: String(actor.userId),
