@@ -15,8 +15,12 @@ let disposed = false;
 
 if (isHertzBeatJumpPath(window.location.pathname, configuredBasePath)) {
   void import('./app/ui/hertzbeat-jump.js')
-    .then(({ runHertzBeatJump }) => runHertzBeatJump(window))
+    .then(({ runHertzBeatJump }) => {
+      if (disposed) return;
+      return runHertzBeatJump(window);
+    })
     .catch(() => {
+      if (disposed) return;
       document.body.textContent = '加载 HertzBeat 跳转页失败，请返回 Slide 重试。';
     });
 } else {

@@ -2,10 +2,8 @@ export const HERTZBEAT_JUMP_PATH = '/hertzbeat-jump';
 
 export function normalizeJumpBasePath(raw?: string): string {
   if (!raw) return '';
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed === '/') return '';
-  const prefixed = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-  return prefixed.replace(/\/+$/, '');
+  const trimmed = raw.trim().replace(/^\/+|\/+$/g, '');
+  return trimmed ? `/${trimmed}` : '';
 }
 
 export function isHertzBeatJumpPath(pathname: string, basePath?: string): boolean {
