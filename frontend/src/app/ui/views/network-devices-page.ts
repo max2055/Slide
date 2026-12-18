@@ -25,11 +25,14 @@ import {
   buildDeleteQuery,
   EMPTY_HERTZBEAT_CAPABILITIES,
   fetchHertzBeatCapabilities,
+  fetchHertzBeatUnclaimedCounts,
   formatHertzBeatSyncError,
+  formatUnclaimedCountHint,
   hertzbeatSyncBadge,
   isHertzBeatBound,
   validateMonitorOverrides,
   type HertzBeatCapabilitiesState,
+  type HertzBeatUnclaimedKindCount,
 } from "../components/hertzbeat-resource-helpers.js";
 
 type DeviceForm = {
@@ -103,6 +106,7 @@ export class NetworkDevicesPage extends LitElement {
   @state() private metricsLoading = false;
   @state() private canManageDeviceEditor = false;
   @state() private hertzbeatCapabilities: HertzBeatCapabilitiesState = { ...EMPTY_HERTZBEAT_CAPABILITIES };
+  @state() private unclaimedCount: HertzBeatUnclaimedKindCount | null = null;
   @state() private showAdoptDialog = false;
   @state() private monitorInterval = '60';
   @state() private monitorHost = '';
@@ -117,9 +121,13 @@ export class NetworkDevicesPage extends LitElement {
     this.renderRoot.querySelector<ResourceMetricsTable>('resource-metrics-table')?.openColumnSettings();
   }
 
+  private unclaimedCountRequest = 0;
+
   private readonly listAccessChanged = (event: Event) => {
     this.inventoryRequest++;
+    this.unclaimedCountRequest++;
     this.devices = [];
+    this.unclaimedCount = null;
     this.metricsLoading = false;
     this.canManageDeviceEditor = false;
     if (this.editingId !== null) {
@@ -143,6 +151,7 @@ export class NetworkDevicesPage extends LitElement {
   }
   override disconnectedCallback() {
     this.inventoryRequest++;
+    this.unclaimedCountRequest++;
     window.removeEventListener('slide-permissions-loaded', this.listAccessChanged);
     window.removeEventListener('slide-session-expired', this.listAccessChanged);
     super.disconnectedCallback();
@@ -151,6 +160,17 @@ export class NetworkDevicesPage extends LitElement {
   override firstUpdated() { void this.loadDevices(); }
 
   async refreshReadData() { await this.loadDevices(true); }
+
+  private async refreshUnclaimedCount() {
+    const request = ++this.unclaimedCountRequest;
+    if (!this.hertzbeatCapabilities.managedInventory || !this.canManageDeviceEditor) {
+      this.unclaimedCount = null;
+      return;
+    }
+    const counts = await fetchHertzBeatUnclaimedCounts();
+    if (request !== this.unclaimedCountRequest || !this.isConnected) return;
+    this.unclaimedCount = counts?.['network-device'] ?? null;
+  }
 
   async loadDevices(background = false): Promise<void> {
     const request = ++this.inventoryRequest;
@@ -175,6 +195,20 @@ export class NetworkDevicesPage extends LitElement {
       const capabilities = await fetchHertzBeatCapabilities();
       if (request !== this.inventoryRequest) return;
       this.hertzbeatCapabilities = capabilities;
+      if (capabilities.managedInventory) {
+        void management.then(allowed => {
+          if (request !== this.inventoryRequest || !this.isConnected) return;
+          if (allowed) {
+            void this.refreshUnclaimedCount();
+          } else {
+            this.unclaimedCountRequest++;
+            this.unclaimedCount = null;
+          }
+        });
+      } else {
+        this.unclaimedCountRequest++;
+        this.unclaimedCount = null;
+      }
       const url = new URL(location.href);
       if (url.searchParams.has('edit') && !this.showDialog) {
         const editId = Number(url.searchParams.get('edit'));
@@ -200,6 +234,8 @@ export class NetworkDevicesPage extends LitElement {
     } catch (error) {
       if (request !== this.inventoryRequest) return;
       this.devices = [];
+      this.unclaimedCountRequest++;
+      this.unclaimedCount = null;
       this.error = error instanceof Error ? error.message : "加载网络设备失败";
     } finally {
       if (request === this.inventoryRequest) this.loading = false;
@@ -757,7 +793,7 @@ export class NetworkDevicesPage extends LitElement {
               <button class="btn resource-action" type="button" aria-haspopup="dialog" @click=${this.openColumnSettings} .disabled=${filtered.length === 0}>列设置</button>
             ${this.activeFilterCount > 0 ? html`<button class="btn-ghost resource-filter-reset" type="button" @click=${this.resetFilters}>重置筛选</button>` : nothing}
             <button aria-busy=${String(this.loading || this.metricsLoading)} class="btn btn-refresh resource-action resource-action--refresh" type="button" .disabled=${this.loading || this.metricsLoading} @click=${this.loadDevices}> 刷新</button>
-            ${this.hertzbeatCapabilities.managedInventory && this.canManageDeviceEditor ? html`<button class="btn resource-action" type="button" @click=${() => { this.showAdoptDialog = true; }}>${icons.download} 从 HertzBeat 导入</button>` : nothing}
+            ${this.hertzbeatCapabilities.managedInventory && this.canManageDeviceEditor ? html`<button class="btn resource-action" type="button" title=${formatUnclaimedCountHint(this.unclaimedCount) || nothing} @click=${() => { this.showAdoptDialog = true; }}>${icons.download} 从 HertzBeat 导入${this.unclaimedCount && this.unclaimedCount.total > 0 ? html`<app-badge class="resource-action-badge" variant="info">${this.unclaimedCount.total}</app-badge>` : nothing}</button>` : nothing}
             <button class="btn-primary resource-action resource-action--add" type="button" .disabled=${!this.canManageDeviceEditor} title=${this.canManageDeviceEditor ? '添加设备' : '需要网络设备管理权限'} @click=${() => this.canManageDeviceEditor && this.openCreate()}>${icons.plus} 添加设备</button>
           </div>
         </div>
@@ -788,6 +824,7 @@ export class NetworkDevicesPage extends LitElement {
         }))}
         @close=${() => { this.showAdoptDialog = false; }}
         @adopted=${() => void this.loadDevices()}
+        @unclaimed-deleted=${() => void this.refreshUnclaimedCount()}
       ></hertzbeat-adopt-dialog>`}`;
   }
 }

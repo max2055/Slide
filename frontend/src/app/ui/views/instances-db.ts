@@ -31,7 +31,9 @@ import {
   describeSyncToast,
   EMPTY_HERTZBEAT_CAPABILITIES,
   fetchHertzBeatCapabilities,
+  fetchHertzBeatUnclaimedCounts,
   formatHertzBeatSyncError,
+  formatUnclaimedCountHint,
   hasAdminOrPermission,
   hertzbeatSyncBadge,
   isHertzBeatBound,
@@ -40,6 +42,7 @@ import {
   validateMonitorOverrides,
   type HertzBeatCapabilitiesState,
   type HertzBeatSyncOutcomeDto,
+  type HertzBeatUnclaimedKindCount,
 } from "../components/hertzbeat-resource-helpers.js";
 
 import { monitoringFilter, monitoringOptions } from '../components/resource-monitoring-status.js';
@@ -161,6 +164,7 @@ function hasStoredPermission(required: string, includeActionWildcard = false): b
 @customElement("instances-page")
 export class InstancesPage extends LitElement {
   @state() private hertzbeatCapabilities: HertzBeatCapabilitiesState = { ...EMPTY_HERTZBEAT_CAPABILITIES };
+  @state() private unclaimedCount: HertzBeatUnclaimedKindCount | null = null;
   @state() private showAdoptDialog = false;
   @state() private monitorInterval = '60';
   @state() private monitorHost = '';
@@ -658,7 +662,9 @@ export class InstancesPage extends LitElement {
   private hostRelationRequestVersion = 0;
   private readonly handlePermissionsLoaded = (event: Event) => {
     this.instancesRequest++;
+    this.unclaimedCountRequest++;
     this.instances = [];
+    this.unclaimedCount = null;
     this.metricsLoading = false;
     this.searchResultCount = null;
     this.refreshing = false;
@@ -703,6 +709,7 @@ export class InstancesPage extends LitElement {
 
   override disconnectedCallback(): void {
     this.instancesRequest++;
+    this.unclaimedCountRequest++;
     clearInterval(this.ageTimer);
     window.removeEventListener("slide-permissions-loaded", this.handlePermissionsLoaded);
     window.removeEventListener("slide-session-expired", this.handlePermissionsLoaded);
@@ -721,6 +728,18 @@ export class InstancesPage extends LitElement {
   }
 
   private instancesRequest = 0;
+  private unclaimedCountRequest = 0;
+
+  private async refreshUnclaimedCount() {
+    const request = ++this.unclaimedCountRequest;
+    if (!this.hertzbeatCapabilities.managedInventory || !this.canImportInstance) {
+      this.unclaimedCount = null;
+      return;
+    }
+    const counts = await fetchHertzBeatUnclaimedCounts();
+    if (request !== this.unclaimedCountRequest || !this.isConnected) return;
+    this.unclaimedCount = counts?.instance ?? null;
+  }
 
   private async loadInstances(refresh = false) {
     const request = ++this.instancesRequest;
@@ -742,6 +761,12 @@ export class InstancesPage extends LitElement {
       const capabilities = await fetchHertzBeatCapabilities();
       if (request !== this.instancesRequest) return;
       this.hertzbeatCapabilities = capabilities;
+      if (capabilities.managedInventory && this.canImportInstance) {
+        void this.refreshUnclaimedCount();
+      } else {
+        this.unclaimedCountRequest++;
+        this.unclaimedCount = null;
+      }
       this.loading = false;
       this.metricRefreshVersion++;
       const url = new URL(window.location.href), editId = Number(url.searchParams.get('edit'));
@@ -756,6 +781,8 @@ export class InstancesPage extends LitElement {
     } catch {
       if (request !== this.instancesRequest) return;
       this.instances = [];
+      this.unclaimedCountRequest++;
+      this.unclaimedCount = null;
       this.error = failure;
       this.loading = false;
       this.refreshing = false;
@@ -849,8 +876,16 @@ export class InstancesPage extends LitElement {
                  刷新
               </button>
               ${this.hertzbeatCapabilities.managedInventory && this.canImportInstance ? html`
-                <button class="btn resource-action" type="button" @click=${() => { this.showAdoptDialog = true; }}>
+                <button
+                  class="btn resource-action"
+                  type="button"
+                  title=${formatUnclaimedCountHint(this.unclaimedCount) || nothing}
+                  @click=${() => { this.showAdoptDialog = true; }}
+                >
                   ${icons['download']} 从 HertzBeat 导入
+                  ${this.unclaimedCount && this.unclaimedCount.total > 0
+                    ? html`<app-badge class="resource-action-badge" variant="info">${this.unclaimedCount.total}</app-badge>`
+                    : nothing}
                 </button>
               ` : nothing}
               <button class="btn-primary resource-action resource-action--add" type="button" .disabled=${!this.canCreateInstance} title=${this.canCreateInstance ? '添加实例' : '需要实例创建权限'} @click=${() => this.canCreateInstance && this._addInstance()}>
@@ -908,6 +943,7 @@ export class InstancesPage extends LitElement {
         }))}
         @close=${() => { this.showAdoptDialog = false; }}
         @adopted=${() => void this.loadInstances()}
+        @unclaimed-deleted=${() => void this.refreshUnclaimedCount()}
       ></hertzbeat-adopt-dialog>
     `;
   }
