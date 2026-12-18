@@ -161,4 +161,84 @@ describe('app-profiles', () => {
     );
     expect(clearedType2).toEqual([{ id: 6, monitorId: 10, field: 'authPassphrase', type: 2, paramValue: null }]);
   });
+
+  it('clears all omitted huawei_switch type=1 SNMP fields to null and retains already-null rows across non-secret updates', () => {
+    const existingV3 = [
+      { id: 1, monitorId: 77, field: 'host', type: 1, paramValue: '192.0.2.1' },
+      { id: 2, monitorId: 77, field: 'port', type: 0, paramValue: '161' },
+      { id: 3, monitorId: 77, field: 'timeout', type: 0, paramValue: '6000' },
+      { id: 4, monitorId: 77, field: 'snmpVersion', type: 1, paramValue: '3' },
+      { id: 5, monitorId: 77, field: 'username', type: 1, paramValue: 'dummy-snmp-user' },
+      { id: 6, monitorId: 77, field: 'authPasswordEncryption', type: 1, paramValue: '1' },
+      { id: 7, monitorId: 77, field: 'authPassphrase', type: 1, paramValue: 'dummy-auth-val-1' },
+      { id: 8, monitorId: 77, field: 'privPasswordEncryption', type: 1, paramValue: '1' },
+      { id: 9, monitorId: 77, field: 'privPassphrase', type: 1, paramValue: 'dummy-priv-val-1' },
+      { id: 10, monitorId: 77, field: 'contextName', type: 1, paramValue: 'dummy-ctx' },
+      { id: 11, monitorId: 77, field: 'community', type: 1, paramValue: null },
+    ];
+
+    const v2Desired = buildNetworkMonitorParams({
+      vendor: 'huawei',
+      host: '192.0.2.1',
+      snmpPort: 161,
+      credentials: { protocol: 'snmpv2c', username: '', community: 'dummy-comm-1' },
+    });
+    expect(v2Desired.supported).toBe(true);
+
+    const switchedToV2 = mergeMonitorParams(existingV3, v2Desired.value!.params, {
+      updateSecrets: true,
+      clearFields: SNMP_CREDENTIAL_PARAM_FIELDS,
+    });
+    const byField = (params: typeof switchedToV2) => new Map(params.map((p) => [p.field, p]));
+    const v2Map = byField(switchedToV2);
+    for (const [field, id] of [
+      ['username', 5],
+      ['authPasswordEncryption', 6],
+      ['authPassphrase', 7],
+      ['privPasswordEncryption', 8],
+      ['privPassphrase', 9],
+    ] as const) {
+      expect(v2Map.get(field)).toEqual({ id, monitorId: 77, field, type: 1, paramValue: null });
+    }
+    // Re-populates previously null community row in place (preserving id to avoid unique key conflict).
+    expect(v2Map.get('community')).toEqual({ id: 11, monitorId: 77, field: 'community', type: 1, paramValue: 'dummy-comm-1' });
+    // Preserves non-type=1 (type=0) and unrelated unchanged type=1 fields.
+    expect(v2Map.get('port')).toEqual({ id: 2, monitorId: 77, field: 'port', type: 0, paramValue: '161' });
+    expect(v2Map.get('timeout')).toEqual({ id: 3, monitorId: 77, field: 'timeout', type: 0, paramValue: '6000' });
+    expect(v2Map.get('snmpVersion')).toEqual({ id: 4, monitorId: 77, field: 'snmpVersion', type: 1, paramValue: '1' });
+    expect(v2Map.get('contextName')).toEqual({ id: 10, monitorId: 77, field: 'contextName', type: 1, paramValue: 'dummy-ctx' });
+
+    // Explicit empty string or null in desired for a clearFields plaintext secret also normalizes to null.
+    const normalized = mergeMonitorParams(
+      existingV3,
+      [
+        { field: 'authPassphrase', type: 1, paramValue: '' },
+        { field: 'privPassphrase', type: 1, paramValue: null },
+      ],
+      { updateSecrets: true, clearFields: SNMP_CREDENTIAL_PARAM_FIELDS },
+    );
+    expect(byField(normalized).get('authPassphrase')).toEqual({ id: 7, monitorId: 77, field: 'authPassphrase', type: 1, paramValue: null });
+    expect(byField(normalized).get('privPassphrase')).toEqual({ id: 9, monitorId: 77, field: 'privPassphrase', type: 1, paramValue: null });
+
+    // Already-null type=1 plaintext secrets stay present as paramValue: null on non-secret updates
+    // (and when updateSecrets: true without clearFields), matching non-secret cleared rows.
+    const nonSecret = mergeMonitorParams(
+      switchedToV2,
+      [{ field: 'timeout', type: 0, paramValue: '9000' }],
+      { updateSecrets: false },
+    );
+    const nsMap = byField(nonSecret);
+    expect(nsMap.get('authPassphrase')).toEqual({ id: 7, monitorId: 77, field: 'authPassphrase', type: 1, paramValue: null });
+    expect(nsMap.get('privPassphrase')).toEqual({ id: 9, monitorId: 77, field: 'privPassphrase', type: 1, paramValue: null });
+    expect(nsMap.get('community')).toEqual({ id: 11, monitorId: 77, field: 'community', type: 1, paramValue: 'dummy-comm-1' });
+    expect(nsMap.get('timeout')).toEqual({ id: 3, monitorId: 77, field: 'timeout', type: 0, paramValue: '9000' });
+
+    const noClear = mergeMonitorParams(
+      switchedToV2,
+      [{ field: 'timeout', type: 0, paramValue: '9000' }],
+      { updateSecrets: true },
+    );
+    expect(byField(noClear).get('authPassphrase')).toEqual({ id: 7, monitorId: 77, field: 'authPassphrase', type: 1, paramValue: null });
+    expect(byField(noClear).get('privPassphrase')).toEqual({ id: 9, monitorId: 77, field: 'privPassphrase', type: 1, paramValue: null });
+  });
 });

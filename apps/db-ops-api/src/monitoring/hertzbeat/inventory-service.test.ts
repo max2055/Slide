@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Pool } from 'mysql2/promise';
 import { auditLogManager } from '../../audit/audit-log.js';
 import type { ActorContext } from '../../auth/actor-context.js';
+import { networkDeviceDatabaseService } from '../../network-devices/network-device-database-service.js';
 import { AsyncKeyMutex, extractMonitorOverrides, InventoryActionError, ManagedInventoryService } from './inventory-service.js';
 
 const adminActor: ActorContext = {
@@ -362,6 +363,97 @@ describe('ManagedInventoryService', () => {
         expect.objectContaining({ field: 'username', monitorId: 77, paramValue: 'snmp-v3-user' }),
       ]),
     }));
+  });
+
+  it('clears omitted huawei_switch type=1 SNMP fields to null on syncNetworkDeviceUpdate and keeps null rows on non-credential edits', async () => {
+    const deviceRow = {
+      id: 4,
+      name: 'sw-core-1',
+      host: '192.0.2.1',
+      vendor: 'huawei',
+      snmp_port: 161,
+      lifecycle_state: 'available',
+      hertzbeat_monitor_id: 77,
+      hertzbeat_app: 'huawei_switch',
+      hertzbeat_sync_status: 'synced',
+      hertzbeat_owner_key: 'owner-4',
+      hertzbeat_collection_interval: 60,
+      hertzbeat_monitor_host: null,
+      hertzbeat_monitor_port: null,
+    };
+    const pool = {
+      execute: vi.fn(async (sql: string) => {
+        if (sql.includes('SELECT * FROM network_devices')) return [[deviceRow], []];
+        return [{ affectedRows: 1 }, []];
+      }),
+    } as unknown as Pool;
+    let remoteParams = [
+      { id: 1, monitorId: 77, field: 'host', type: 1, paramValue: '192.0.2.1' },
+      { id: 2, monitorId: 77, field: 'port', type: 0, paramValue: '161' },
+      { id: 3, monitorId: 77, field: 'timeout', type: 0, paramValue: '6000' },
+      { id: 4, monitorId: 77, field: 'snmpVersion', type: 1, paramValue: '3' },
+      { id: 5, monitorId: 77, field: 'username', type: 1, paramValue: 'dummy-snmp-user' },
+      { id: 6, monitorId: 77, field: 'authPasswordEncryption', type: 1, paramValue: '1' },
+      { id: 7, monitorId: 77, field: 'authPassphrase', type: 1, paramValue: 'dummy-auth-val-1' },
+      { id: 8, monitorId: 77, field: 'privPasswordEncryption', type: 1, paramValue: '1' },
+      { id: 9, monitorId: 77, field: 'privPassphrase', type: 1, paramValue: 'dummy-priv-val-1' },
+    ];
+    const getMonitor = vi.fn(async () => ({
+      kind: 'found' as const,
+      data: {
+        monitor: { id: 77, app: 'huawei_switch', name: 'sw-core-1', instance: '192.0.2.1:161', status: 0, intervals: 60 },
+        params: remoteParams.map((p) => ({ ...p })),
+      },
+    }));
+    const updateMonitor = vi.fn(async (payload: { params: typeof remoteParams }) => {
+      remoteParams = payload.params.map((p, idx) => ({ ...p, id: p.id ?? 100 + idx }));
+      return { kind: 'found' as const, data: true as const };
+    });
+    const svc = new ManagedInventoryService({
+      resolve: async () => ({ mode: 'db', sourceId: 'default', allowedMonitorHosts: [], client: { getMonitor, updateMonitor } } as never),
+      inspectConfigState: async () => 'enabled',
+    }, () => pool);
+
+    const credSpy = vi.spyOn(networkDeviceDatabaseService, 'getCredentials');
+    try {
+      // 1. SNMPv3 authPriv -> SNMPv2c: all 5 v3 fields cleared explicitly to null with id/monitorId/type preserved.
+      credSpy.mockImplementation(async (_id, protocol) => (
+        protocol === 'snmpv2c' ? { protocol: 'snmpv2c', username: '', community: 'dummy-comm-1' } : null
+      ));
+      const v2Outcome = await svc.syncNetworkDeviceUpdate(4, { credentialsChanged: true });
+      expect(v2Outcome).toMatchObject({ synced: true, syncStatus: 'synced', monitorId: 77 });
+      const v2Payload = updateMonitor.mock.calls[0][0];
+      expect(v2Payload.params).toEqual(expect.arrayContaining([
+        { id: 1, monitorId: 77, field: 'host', type: 1, paramValue: '192.0.2.1' },
+        { id: 2, monitorId: 77, field: 'port', type: 0, paramValue: '161' },
+        { id: 3, monitorId: 77, field: 'timeout', type: 0, paramValue: '6000' },
+        { id: 4, monitorId: 77, field: 'snmpVersion', type: 1, paramValue: '1' },
+        { id: 5, monitorId: 77, field: 'username', type: 1, paramValue: null },
+        { id: 6, monitorId: 77, field: 'authPasswordEncryption', type: 1, paramValue: null },
+        { id: 7, monitorId: 77, field: 'authPassphrase', type: 1, paramValue: null },
+        { id: 8, monitorId: 77, field: 'privPasswordEncryption', type: 1, paramValue: null },
+        { id: 9, monitorId: 77, field: 'privPassphrase', type: 1, paramValue: null },
+        { monitorId: 77, field: 'community', type: 1, paramValue: 'dummy-comm-1' },
+      ]));
+
+      // 2. Non-credential update (credentialsChanged: false): preserves community and already-null v3 passphrases.
+      credSpy.mockImplementation(async (_id, protocol) => (
+        protocol === 'snmpv2c' ? { protocol: 'snmpv2c', username: '', community: 'should-not-replace' } : null
+      ));
+      const intervalOutcome = await svc.syncNetworkDeviceUpdate(4, {
+        credentialsChanged: false,
+        overrides: { collectionInterval: 120, hasOverrideChange: true, hostOrPortChanged: false },
+      });
+      expect(intervalOutcome).toMatchObject({ synced: true, syncStatus: 'synced', monitorId: 77 });
+      const intervalPayload = updateMonitor.mock.calls[1][0];
+      expect(intervalPayload.params).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: 7, monitorId: 77, field: 'authPassphrase', type: 1, paramValue: null }),
+        expect.objectContaining({ id: 9, monitorId: 77, field: 'privPassphrase', type: 1, paramValue: null }),
+        expect.objectContaining({ monitorId: 77, field: 'community', type: 1, paramValue: 'dummy-comm-1' }),
+      ]));
+    } finally {
+      credSpy.mockRestore();
+    }
   });
 });
 
