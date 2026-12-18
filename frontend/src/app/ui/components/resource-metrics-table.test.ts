@@ -66,6 +66,61 @@ it('projects approved database summaries using byte and second units', async () 
   expect(cells.database_size).toMatchObject({ text: '16 KiB', title: expect.stringContaining('当前数据库大小'), sample: true });
   expect(cells.uptime).toMatchObject({ text: '1 小时 1 分钟', sample: true });
 });
+it('projects server interface metrics for both MB and legacy Mb units and rejects other units', async () => {
+  const time = Date.now() - 1000;
+  for (const unit of ['MB', 'Mb'] as const) {
+    authFetch.mockImplementation(async (path: string) => {
+      if (!path.endsWith('/query')) {
+        return response({
+          source: 'hertzbeat',
+          catalogRevision: '2'.repeat(64),
+          groups: [{
+            id: 'interface',
+            label: '网卡信息',
+            columns: [
+              { id: 'interface-name', label: '网卡名称', type: 'text', unit: null },
+              { id: 'receive-bytes', label: '入站数据流量（累计）', type: 'number', unit },
+              { id: 'transmit-bytes', label: '出站数据流量（累计）', type: 'number', unit },
+            ],
+          }],
+        });
+      }
+      return response({
+        code: 0,
+        data: {
+          operation: 'latest-group',
+          metricId: 'interface',
+          status: 'available',
+          time,
+          rows: [{ dimension: 'eth0:', values: ['eth0:', '12.5', '3.25'] }],
+        },
+      });
+    });
+    const cells = await readHertzBeatListMetrics('server', 7, ['network'], new AbortController().signal);
+    expect(cells.network).toMatchObject({
+      text: '1 个接口',
+      title: expect.stringContaining('eth0 收 12.5 MiB / 发 3.25 MiB'),
+      sample: true,
+    });
+    authFetch.mockReset();
+  }
+
+  authFetch.mockResolvedValueOnce(response({
+    source: 'hertzbeat',
+    catalogRevision: '3'.repeat(64),
+    groups: [{
+      id: 'interface',
+      label: '网卡信息',
+      columns: [
+        { id: 'interface-name', label: '网卡名称', type: 'text', unit: null },
+        { id: 'receive-bytes', label: '入站数据流量', type: 'number', unit: 'KB' },
+        { id: 'transmit-bytes', label: '出站数据流量', type: 'number', unit: 'KB' },
+      ],
+    }],
+  }));
+  const unsupported = await readHertzBeatListMetrics('server', 7, ['network'], new AbortController().signal);
+  expect(unsupported.network).toEqual({ text: '未采集此项' });
+});
 it('distinguishes zero from missing and retains stale and partial evidence', () => {
   expect(metricSummary(sample(), 'db.uptime_seconds')).toBe('0 天 0 小时');
   expect(collectionState(sample())).toBe('available');
